@@ -311,6 +311,9 @@ func (e *Engine) decideAgentToken(ctx context.Context, account int64, id, by, ac
 	}
 	var out AgentToken
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		if err := lockSessionsBeside(ctx, tx, account, id); err != nil {
+			return err
+		}
 		t, err := e.lockAgentToken(ctx, tx, account, id)
 		if err != nil {
 			return err

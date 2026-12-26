@@ -139,6 +139,19 @@ func (s *Store) TurnContainer(ctx context.Context, account int64, host, id strin
 	return runtime, container, active, err
 }
 
+// TurnBot is the bot whose turn id host has run or runs, whatever became of the turn.
+func (s *Store) TurnBot(ctx context.Context, account int64, host, id string) (string, error) {
+	if !uuidRe.MatchString(id) {
+		return "", ErrNotFound
+	}
+	var bot string
+	err := s.DB.QueryRow(ctx, `SELECT bot_id::text FROM bot_turns WHERE id = $1 AND account_id = $2 AND host = $3`, id, account, host).Scan(&bot)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return bot, err
+}
+
 // BindContainer records the container a container turn's run credential is bound to: the first
 // one minted, by the host running the turn. A turn keeps that container.
 func (s *Store) BindContainer(ctx context.Context, account int64, host, id, container string) error {

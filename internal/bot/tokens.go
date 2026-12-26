@@ -102,7 +102,7 @@ func tokenMayChange(actor Actor, b Bot, actions []string) error {
 	return nil
 }
 
-// useTokenWithActions, for an agent's actor, checks under the token's row lock that it is still
+// useTokenWithActions, for an agent's actor in change or changeSettings, checks under the token's row lock that it is still
 // live and allows action, records the use on botID ("": on no bot) in agent_approval_token_uses in tx, and returns
 // the token's granted actions. For anyone else it does nothing.
 func (s *Store) useTokenWithActions(ctx context.Context, tx pgx.Tx, account int64, actor Actor, action, botID string) ([]string, error) {
@@ -113,7 +113,7 @@ func (s *Store) useTokenWithActions(ctx context.Context, tx pgx.Tx, account int6
 	var actions []string
 	var claimed, revoked, expires *time.Time
 	err := tx.QueryRow(ctx, `SELECT status, coalesce(scope, ''), coalesce(actions, '{}'), claimed_at, revoked_at, expires_at FROM agent_approval_tokens
-		WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`, actor.TokenID, account).Scan(&status, &scope, &actions, &claimed, &revoked, &expires)
+		WHERE id = $1::uuid AND account_id = $2 FOR NO KEY UPDATE`, actor.TokenID, account).Scan(&status, &scope, &actions, &claimed, &revoked, &expires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrTokenInvalid
 	}

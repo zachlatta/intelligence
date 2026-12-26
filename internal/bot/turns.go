@@ -436,7 +436,7 @@ func (s *Store) Fail(ctx context.Context, account int64, host, turnID, why strin
 
 // CancelTurn cancels the account's unfinished turn turnID of the bot ref names.
 func (s *Store) CancelTurn(ctx context.Context, account int64, actor Actor, ref, turnID string) (Turn, error) {
-	return s.changeBotTurn(ctx, account, actor, ActionBotTurnCancel, ref, turnID, func(tx pgx.Tx, _ Bot, t Turn, now time.Time) error {
+	return s.changeBotTurn(ctx, account, actor, ActionBotTurnCancel, ref, turnID, false, func(tx pgx.Tx, _ Bot, t Turn, now time.Time) error {
 		switch t.Status {
 		case TurnQueued, TurnStarting, TurnRunning:
 		default:

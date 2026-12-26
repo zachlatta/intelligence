@@ -429,7 +429,8 @@ func (e *Engine) DeleteWorkflow(ctx context.Context, account int64, id string) e
 	})
 }
 
-// Lock the account before workflows/proposals, including email/default validation.
+// Lock the account before workflows/proposals, including email/default validation, and after any token
+// (LockForBotChange has the whole order).
 func lockWorkflowAccount(ctx context.Context, tx pgx.Tx, account int64) error {
 	_, err := tx.Exec(ctx, "SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE", account)
 	return err

@@ -413,7 +413,7 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 		return Routine{}, err
 	}
 	var out Routine
-	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err = s.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, true)
 		if err != nil {
 			return err
@@ -668,8 +668,8 @@ func (s *Store) HostDeleteRoutine(ctx context.Context, account int64, host, turn
 
 func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, ref, id string, fn func(tx pgx.Tx, r *Routine, now time.Time) error) (Routine, error) {
 	var out Routine
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		b, err := loadBot(ctx, tx, account, ref, false)
+	err := s.change(ctx, account, actor, func(tx pgx.Tx) error {
+		b, err := loadBotShared(ctx, tx, account, ref) // before its routine
 		if err != nil {
 			return err
 		}
@@ -717,8 +717,8 @@ func changedRoutineFields(before, after Routine) []string {
 
 // DeleteRoutine removes the account's routine id of the bot ref names, with its firings.
 func (s *Store) DeleteRoutine(ctx context.Context, account int64, actor Actor, ref, id string) error {
-	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		b, err := loadBot(ctx, tx, account, ref, false)
+	return s.change(ctx, account, actor, func(tx pgx.Tx) error {
+		b, err := loadBotShared(ctx, tx, account, ref) // before its routine
 		if err != nil {
 			return err
 		}
@@ -879,8 +879,8 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 // RunRoutine fires the account's routine id of the bot ref names now, by hand.
 func (s *Store) RunRoutine(ctx context.Context, account int64, actor Actor, ref, id string) (string, error) {
 	var turn string
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		b, err := loadBot(ctx, tx, account, ref, false)
+	err := s.change(ctx, account, actor, func(tx pgx.Tx) error {
+		b, err := loadBotShared(ctx, tx, account, ref) // before its routine
 		if err != nil {
 			return err
 		}

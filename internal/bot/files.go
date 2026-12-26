@@ -168,7 +168,7 @@ func (s *Store) PutFile(ctx context.Context, account int64, actor Actor, ref, pa
 		return File{}, err
 	}
 	var out File
-	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err = s.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, true)
 		if err != nil {
 			return err
@@ -202,7 +202,7 @@ func (s *Store) DeleteFile(ctx context.Context, account int64, actor Actor, ref,
 	if err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	return s.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, true)
 		if err != nil {
 			return err

@@ -303,6 +303,19 @@ func loadBot(ctx context.Context, q querier, account int64, ref string, lock boo
 	return scanBot(q.QueryRow(ctx, sql, account, ref))
 }
 
+// loadBotShared is loadBot under the share of its row that a record naming the bot takes too: it is not archived or
+// saved until tx ends, while other work of the bot's goes on.
+func loadBotShared(ctx context.Context, tx pgx.Tx, account int64, ref string) (Bot, error) {
+	b, err := loadBot(ctx, tx, account, ref, false)
+	if err != nil {
+		return b, err
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM bots WHERE id = $1 FOR KEY SHARE`, b.ID); err != nil {
+		return b, err
+	}
+	return loadBot(ctx, tx, account, b.ID, false) // as it is now that nothing changes it
+}
+
 // Get is the account's live bot ref names (its id or slug), or ErrNotFound.
 func (s *Store) Get(ctx context.Context, account int64, ref string) (Bot, error) {
 	return loadBot(ctx, s.DB, account, ref, false)
@@ -715,7 +728,7 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	}
 	now := s.now()
 	var out Bot
-	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err = s.changeSettings(ctx, account, actor, "", func(tx pgx.Tx) error {
 		var tokenRef any
 		if actor.TokenID != "" {
 			tokenRef = actor.TokenID
@@ -827,7 +840,7 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 // Update applies p to the account's bot ref names (owner only: a browser).
 func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref string, p Patch) (Bot, error) {
 	var out Bot
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err := s.changeSettings(ctx, account, actor, "", func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, true)
 		if err != nil {
 			return err
@@ -948,7 +961,7 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 // turns are canceled and its routines end; its files, threads and history stay readable, and
 // Unarchive brings it back.
 func (s *Store) Delete(ctx context.Context, account int64, actor Actor, ref string) error {
-	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	return s.changeSettings(ctx, account, actor, strings.TrimSpace(ref), func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, true)
 		if err != nil {
 			return err
@@ -1027,7 +1040,7 @@ func (s *Store) CreateThread(ctx context.Context, account int64, actor Actor, re
 		return Thread{}, err
 	}
 	var out Thread
-	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err = s.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, true)
 		if err != nil {
 			return err
@@ -1263,7 +1276,7 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 	if clientID != "" && !clientMessageIDRe.MatchString(clientID) {
 		return Message{}, false, bad("clientMessageId is 1 to 64 letters, digits, - or _")
 	}
-	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err = s.change(ctx, account, actor, func(tx pgx.Tx) error {
 		if in.PostID != "" && actor.Origin == OriginOwner {
 			if err := lockPostTopicTx(ctx, tx, account, in.PostID); err != nil {
 				return err

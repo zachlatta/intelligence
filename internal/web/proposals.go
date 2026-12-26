@@ -132,10 +132,20 @@ func (a *app) tokenPreapproval(r *http.Request, account int64) (workflow.Preappr
 }
 
 // hostPreapproval is what a request with host's key shows for having its proposal approved at once: a token, or
-// the turn of a bot that host runs, whose session then counts.
+// the turn of a bot that host runs, whose session then counts. The bot of a turn it names is the filer on record
+// (workflow.WithFilingBot) all the same when the turn is over or in a container, or a token is shown.
 func (a *app) hostPreapproval(r *http.Request, account int64, host string, req *workflow.ProposalRequest) (context.Context, workflow.Preapproval, error) {
 	ctx := r.Context()
 	id := strings.TrimSpace(r.Header.Get(workflow.BotTurnHeader))
+	if id != "" {
+		filer, err := a.bots.TurnBot(ctx, account, host, id)
+		if err != nil && !errors.Is(err, bot.ErrNotFound) {
+			return ctx, workflow.Preapproval{}, err
+		}
+		if filer != "" {
+			ctx = workflow.WithFilingBot(ctx, filer)
+		}
+	}
 	if r.Header.Get(workflow.AgentTokenHeader) != "" || id == "" {
 		with, err := a.tokenPreapproval(r, account)
 		return ctx, with, err
@@ -165,7 +175,7 @@ func (a *app) hostPreapproval(r *http.Request, account int64, host string, req *
 
 // turnPreapproval is the live session of b, whose turn files req, or the last one that ended with Err set.
 func (a *app) turnPreapproval(r *http.Request, account int64, turn bot.Turn, b bot.Bot, req *workflow.ProposalRequest) (context.Context, workflow.Preapproval, error) {
-	ctx := workflow.WithTurnCallerAgent(workflow.WithBotTurn(r.Context(), turn.ID), r.Header.Get(workflow.AgentHeader))
+	ctx := workflow.WithTurnCallerAgent(workflow.WithBotTurn(workflow.WithFilingBot(r.Context(), b.ID), turn.ID), r.Header.Get(workflow.AgentHeader))
 	as := workflow.BotSessionAgentID(b.Slug)
 	if strings.TrimSpace(req.ProposedBy) == "" {
 		req.ProposedBy = as

@@ -140,7 +140,7 @@ func (e *Engine) Withdraw(ctx context.Context, account int64, proposer, id, reas
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
 		}
-		return e.withdrawTx(ctx, tx, account, proposer, id, reason)
+		return e.withdrawTx(ctx, tx, account, proposer, id, reason, false)
 	})
 	if err == nil {
 		e.reconcileDependenciesBestEffort(ctx)
@@ -148,10 +148,12 @@ func (e *Engine) Withdraw(ctx context.Context, account int64, proposer, id, reas
 	return err
 }
 
-func (e *Engine) withdrawTx(ctx context.Context, tx pgx.Tx, account int64, proposer, id, reason string) error {
-	var by, status string
+// withdrawTx withdraws proposer's pending proposal id. When a new one is to replace it, the bot that files that (none
+// for a host's agent) must be the bot that filed this: the bots and agents of a host share the proposer.
+func (e *Engine) withdrawTx(ctx context.Context, tx pgx.Tx, account int64, proposer, id, reason string, replacing bool) error {
+	var by, status, bot string
 	var expired bool
-	err := tx.QueryRow(ctx, "SELECT proposer,status,expires_at<=$3 FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE", id, account, e.Now()).Scan(&by, &status, &expired)
+	err := tx.QueryRow(ctx, "SELECT proposer,status,expires_at<=$3,coalesce(filed_by_bot_id::text,'') FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE", id, account, e.Now()).Scan(&by, &status, &expired, &bot)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -160,6 +162,9 @@ func (e *Engine) withdrawTx(ctx context.Context, tx pgx.Tx, account int64, propo
 	}
 	if by != proposer {
 		return ErrNotFound
+	}
+	if replacing && bot != filingBotOf(ctx) {
+		return forbidden("nothing was filed: a bot's turn may replace only a proposal that the same bot filed, and only that bot replaces one of its own. Leave replacesId out to file this beside proposal %s", id)
 	}
 	if status != "pending" || expired {
 		return conflict("withdrawal or replacement requires your own pending, unexpired proposal")
@@ -513,7 +518,7 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 			slotsJSON, _ = json.Marshal(r.SecretSlots)
 		}
 		if r.ReplacesID != "" {
-			if err := e.withdrawTx(ctx, tx, account, proposer, r.ReplacesID, "Replaced: "+r.Summary); err != nil {
+			if err := e.withdrawTx(ctx, tx, account, proposer, r.ReplacesID, "Replaced: "+r.Summary, true); err != nil {
 				return err
 			}
 		}
@@ -522,13 +527,16 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 		if r.Operation == "run" {
 			var oerr error
 			sessionBot, _ := ownerBotFrom(ctx)
+			if sessionBot == "" {
+				sessionBot = filingBotOf(ctx)
+			}
 			ownerBotID, ownerBotSlug, oerr = resolveBotOwnerTx(ctx, tx, account, sessionBot, filedByAgent, r.ProposedBy, proposer)
 			if oerr != nil {
 				return oerr
 			}
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots,filed_by_agent_id,bot_id,owner_bot_id,owner_bot_slug,reason)
-   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid,NULLIF($18,'')::uuid,$19,$20) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent, botID, ownerBotID, ownerBotSlug, r.Reason).Scan(&id); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots,filed_by_agent_id,bot_id,owner_bot_id,owner_bot_slug,reason,filed_by_bot_id)
+   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid,NULLIF($18,'')::uuid,$19,$20,NULLIF($21,'')::uuid) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent, botID, ownerBotID, ownerBotSlug, r.Reason, filingBotOf(ctx)).Scan(&id); err != nil {
 			return err
 		}
 		if len(deps) > 0 {
@@ -652,6 +660,9 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 	posted := false
 	err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		if err := lockGroupSchedulesTx(ctx, tx, account, id); err != nil {
+			return err
+		}
+		if err := lockSessionsOfProposal(ctx, tx, account, "", id); err != nil {
 			return err
 		}
 		// Account lock serializes proposal creates/restores and default restoration.

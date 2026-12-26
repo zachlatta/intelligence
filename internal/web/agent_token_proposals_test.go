@@ -1116,3 +1116,18 @@ func TestProposalApprovalFromAContainerTurn(t *testing.T) {
 		t.Errorf("another agent's proposal: %d %s", code, body)
 	}
 }
+
+// inContainer makes turn a container turn and is the headers of a request from its container.
+func inContainer(t *testing.T, h http.Handler, d dbtest.DB, key, turn string) map[string]string {
+	t.Helper()
+	container := "ir-" + strings.ReplaceAll(turn, "-", "")[:12] + "-g0"
+	needsExec(t, d, `UPDATE bot_turns SET runtime = 'container', agent_id = '', container_id = $2 WHERE id = $1`, turn, container)
+	ts := h.(*testServer)
+	tok, _, err := ts.srv.runCreds.Mint(t.Context(), runcreds.MintRequest{AccountID: ts.acct.ID, Host: "host-1", Owner: runcreds.Owner{BotTurnID: turn}, ContainerID: container})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := hostJSON(key)
+	hdr[runner.ContainerHeader], hdr[runTokenHeader] = container, tok.Reveal()
+	return hdr
+}

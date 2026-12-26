@@ -124,7 +124,7 @@ func (e *Engine) routeProposalTx(ctx context.Context, tx pgx.Tx, account int64, 
 	// A later edit or replacement must neither reset the clock nor erase
 	// an explicit owner requirement or a previous handoff.
 	var first time.Time
-	var prior, summary, reason, workflowID, repo, proposer, claims, agent string
+	var prior, summary, reason, workflowID, repo, proposer, claims, agent, filingBot string
 	var revision int
 	var before []byte
 	var pass *string
@@ -139,11 +139,11 @@ func (e *Engine) routeProposalTx(ctx context.Context, tx pgx.Tx, account int64, 
    FROM lineage l LEFT JOIN workflow_proposal_routes d ON d.proposal_id=l.id
  )
  SELECT h.first,h.need,h.passed,p.revision,p.summary,p.reason,p.workflow_id::text,p.repo,p.before_state,
-   p.proposer,p.proposed_by,p.filed_by_agent_id,jsonb_array_length(p.secret_slots)>0,
+   p.proposer,p.proposed_by,p.filed_by_agent_id,coalesce(p.filed_by_bot_id::text,''),jsonb_array_length(p.secret_slots)>0,
    EXISTS (SELECT 1 FROM hosts b WHERE b.name=coalesce(nullif(p.host,''),p.before_state->'definition'->>'host') AND b.ephemeral),
    EXISTS (SELECT 1 FROM bot_owner_posts o WHERE o.request_id=p.id AND o.request_kind='proposal' AND o.status IN ('posted','waiting'))
  FROM workflow_proposals p CROSS JOIN history h WHERE p.account_id=$1 AND p.id=$2`, account, id).Scan(
-		&first, &prior, &pass, &revision, &summary, &reason, &workflowID, &repo, &before, &proposer, &claims, &agent, &secrets, &rented, &posted)
+		&first, &prior, &pass, &revision, &summary, &reason, &workflowID, &repo, &before, &proposer, &claims, &agent, &filingBot, &secrets, &rented, &posted)
 	if err != nil {
 		return err
 	}
@@ -163,7 +163,7 @@ func (e *Engine) routeProposalTx(ctx context.Context, tx pgx.Tx, account int64, 
 	}
 	if need == "" && !rented && !posted && pass == nil && now.Before(first.Add(2*time.Hour)) &&
 		!cardNeedsOwner(summary) && !cardNeedsOwner(reason) {
-		by, err := proposalByTx(ctx, tx, account, id, proposer, claims, agent)
+		by, err := proposalByTx(ctx, tx, account, id, proposer, claims, agent, filingBot)
 		if err != nil {
 			return err
 		}

@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -73,6 +74,7 @@ type Filing struct {
 type proposalRow struct {
 	id, status, op                       string
 	proposer, proposedBy, filedByAgentID string
+	filedByBotID                         string
 	summary, input, host, repo           string
 	ownerBotID, ownerBotSlug             string
 	wid, bid                             *string
@@ -91,10 +93,10 @@ func (p proposalRow) workflowID() string {
 func lockProposalTx(ctx context.Context, tx pgx.Tx, account int64, id string, now time.Time) (proposalRow, error) {
 	p := proposalRow{id: id}
 	err := tx.QueryRow(ctx, `SELECT status, operation, proposer, proposed_by, filed_by_agent_id, workflow_id::text, bot_id::text, summary, input, host, repo,
-		before_state, proposed_state, expires_at <= $3, revision, coalesce(jsonb_array_length(secret_slots), 0) > 0, coalesce(owner_bot_id::text, ''), owner_bot_slug
+		before_state, proposed_state, expires_at <= $3, revision, coalesce(jsonb_array_length(secret_slots), 0) > 0, coalesce(owner_bot_id::text, ''), owner_bot_slug, coalesce(filed_by_bot_id::text, '')
 		FROM workflow_proposals WHERE id = $1 AND account_id = $2 FOR UPDATE`, id, account, now).Scan(
 		&p.status, &p.op, &p.proposer, &p.proposedBy, &p.filedByAgentID, &p.wid, &p.bid, &p.summary, &p.input, &p.host, &p.repo,
-		&p.before, &p.proposed, &p.expired, &p.rev, &p.hasSecretSlots, &p.ownerBotID, &p.ownerBotSlug)
+		&p.before, &p.proposed, &p.expired, &p.rev, &p.hasSecretSlots, &p.ownerBotID, &p.ownerBotSlug, &p.filedByBotID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrNotFound
 	}
@@ -171,7 +173,12 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 	var out Filing
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		cur, notLive := with.Token, with.Err
-		if cur.ID != "" && notLive == nil { // before the account, as every use of a token locks them
+		if r.Operation == "bot_delete" { // it ends the bot's sessions
+			if err := lockAgentTokens(ctx, tx, account, cur.ID, cmp.Or(strings.TrimSpace(r.BotID), strings.TrimSpace(r.BotSlug))); err != nil {
+				return err
+			}
+		}
+		if cur.ID != "" && notLive == nil { // before the account (LockForBotChange)
 			var err error
 			if cur, err = e.lockAgentToken(ctx, tx, account, with.Token.ID); err != nil {
 				return err
@@ -185,7 +192,7 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 		}
 		if key != "" {
 			var err error
-			if out, err = filedBefore(ctx, tx, account, proposer, proposalFilerAgentOf(ctx), key, hash); err != nil || out.Replayed {
+			if out, err = filedBefore(ctx, tx, account, proposer, proposalFilerAgentOf(ctx), filingBotOf(ctx), key, hash); err != nil || out.Replayed {
 				return err
 			}
 		}
@@ -313,12 +320,13 @@ func (r ProposalRequest) each() ([]ProposalRequest, error) {
 	return out, nil
 }
 
-// filedBefore is what the same agent filed with key before (Replayed), or nothing.
-func filedBefore(ctx context.Context, tx pgx.Tx, account int64, proposer, agent, key, hash string) (Filing, error) {
+// filedBefore is what the same agent, of the same bot if it is a bot's, filed with key before (Replayed), or nothing.
+func filedBefore(ctx context.Context, tx pgx.Tx, account int64, proposer, agent, bot, key, hash string) (Filing, error) {
 	rows, err := tx.Query(ctx, `SELECT p.id::text, p.status, coalesce(p.started_run_id::text, ''), coalesce(p.workflow_id::text, ''), coalesce(p.bot_id::text, ''),
 			CASE WHEN p.auto_approved_action <> '' THEN coalesce(p.decided_agent_token_id::text, '') ELSE '' END, p.auto_approved_action, p.request_hash, coalesce(b.slug, '')
 		FROM workflow_proposals p LEFT JOIN bots b ON b.id = p.bot_id
-		WHERE p.account_id = $1 AND p.proposer = $2 AND p.filed_by_agent_id = $3 AND p.idempotency_key = $4 ORDER BY p.created_at, p.id`, account, proposer, agent, key)
+		WHERE p.account_id = $1 AND p.proposer = $2 AND p.filed_by_agent_id = $3 AND p.idempotency_key = $4
+			AND p.filed_by_bot_id IS NOT DISTINCT FROM $5 ORDER BY p.created_at, p.id`, account, proposer, agent, key, nullableUUID(bot))
 	if err != nil {
 		return Filing{}, err
 	}
@@ -719,11 +727,11 @@ func RecordDirectWriteTx(ctx context.Context, tx pgx.Tx, now time.Time, w Direct
 	var id string
 	if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals (account_id, proposer, operation, workflow_id, bot_id, summary, input, repo,
 			before_state, proposed_state, after_state, status, created_at, expires_at, decided_at, approved_at, approved_by, decided_by,
-			decided_agent_token_id, decided_agent_id, filed_by_agent_id, proposed_by, started_run_id, auto_approved_action, asker_told_at, owner_bot_id, owner_bot_slug)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'applied', $12, $12, $12, $12, $13, $13, $14, $15, $15, $16, $17, $18, $12, $19, $20)
+			decided_agent_token_id, decided_agent_id, filed_by_agent_id, proposed_by, started_run_id, auto_approved_action, asker_told_at, owner_bot_id, owner_bot_slug, filed_by_bot_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'applied', $12, $12, $12, $12, $13, $13, $14, $15, $15, $16, $17, $18, $12, $19, $20, $21)
 		RETURNING id::text`,
 		w.Account, "agent-token:"+w.TokenID, w.Operation, nullableUUID(w.WorkflowID), nullableUUID(w.BotID), shortSummary(w.Summary), w.Input, w.Repo,
-		w.Before, w.Proposed, w.After, now, actor, w.TokenID, agentID, proposedBy, nullableUUID(w.RunID), w.Grant, nullableUUID(w.OwnerBotID), w.OwnerBotSlug).Scan(&id); err != nil {
+		w.Before, w.Proposed, w.After, now, actor, w.TokenID, agentID, proposedBy, nullableUUID(w.RunID), w.Grant, nullableUUID(w.OwnerBotID), w.OwnerBotSlug, nullableUUID(w.TokenBotID)).Scan(&id); err != nil {
 		return err
 	}
 	if err := approvedWithTokenTx(ctx, tx, AgentToken{ID: w.TokenID, Account: w.Account, BotID: w.TokenBotID}, actor, agentID, id, 1, now); err != nil {

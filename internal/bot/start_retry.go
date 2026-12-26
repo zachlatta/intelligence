@@ -626,7 +626,7 @@ func (s *Store) RetryTurn(ctx context.Context, account int64, actor Actor, ref, 
 // (ActionBotUpdate); tokens without it are refused with 403 before anything changes.
 func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Actor, ref, turnID string, resume bool) (Turn, error) {
 	retry := ""
-	out, err := s.changeBotTurn(ctx, account, actor, ActionBotTurnRetry, ref, turnID, func(tx pgx.Tx, b Bot, t Turn, now time.Time) error {
+	out, err := s.changeBotTurn(ctx, account, actor, ActionBotTurnRetry, ref, turnID, resume, func(tx pgx.Tx, b Bot, t Turn, now time.Time) error {
 		// changeBotTurn holds the row for both kinds of retry.
 		var dismissed bool
 		if err := tx.QueryRow(ctx, `SELECT dismissed_at IS NOT NULL FROM bot_turns WHERE id=$1`, t.ID).Scan(&dismissed); err != nil {
@@ -641,27 +641,20 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 				return err
 			}
 			if b.Status == StatusPaused {
-				locked, err := loadBot(ctx, tx, account, b.ID, true)
-				if err != nil {
+				was := b
+				b.Status = StatusActive
+				if err := saveSettings(ctx, tx, b, now); err != nil {
 					return err
 				}
-				b = locked
-				if b.Status == StatusPaused {
-					was := b
-					b.Status = StatusActive
-					if err := saveSettings(ctx, tx, b, now); err != nil {
-						return err
-					}
-					if b, err = loadBot(ctx, tx, account, b.ID, false); err != nil {
-						return err
-					}
-					if err := auditBot(ctx, tx, "bot.update", &was, b, now); err != nil {
-						return err
-					}
-					before := snapshotFromBot(was, false, nil)
-					if err := s.recordDirect(ctx, tx, account, actor, actions, ActionBotUpdate, ActionBotUpdate, "Resume the bot "+b.Name, &before, snapshotFromBot(b, false, nil)); err != nil {
-						return err
-					}
+				if b, err = loadBot(ctx, tx, account, b.ID, false); err != nil {
+					return err
+				}
+				if err := auditBot(ctx, tx, "bot.update", &was, b, now); err != nil {
+					return err
+				}
+				before := snapshotFromBot(was, false, nil)
+				if err := s.recordDirect(ctx, tx, account, actor, actions, ActionBotUpdate, ActionBotUpdate, "Resume the bot "+b.Name, &before, snapshotFromBot(b, false, nil)); err != nil {
+					return err
 				}
 			}
 		}
@@ -815,7 +808,7 @@ func retryFailedTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time)
 // DismissTurn takes the account's turn turnID of the bot ref names, which failed to answer a message,
 // off the owner's Needs you list: they need no answer any more. Doing it again changes nothing.
 func (s *Store) DismissTurn(ctx context.Context, account int64, actor Actor, ref, turnID string) (Turn, error) {
-	return s.changeBotTurn(ctx, account, actor, "", ref, turnID, func(tx pgx.Tx, _ Bot, t Turn, now time.Time) error {
+	return s.changeBotTurn(ctx, account, actor, "", ref, turnID, false, func(tx pgx.Tx, _ Bot, t Turn, now time.Time) error {
 		if t.Status != TurnFailed || t.Kind != "message" {
 			return conflict("turn %s is a %s that is %s: only a message that a bot failed to answer is dismissed", t.ID, t.Kind, t.Status)
 		}
@@ -868,12 +861,13 @@ func (s *Store) DismissTurn(ctx context.Context, account int64, actor Actor, ref
 }
 
 // changeBotTurn runs fn on the account's turn turnID of the bot ref names, under the turn's row
-// lock, as actor (whose token, if any, must allow action), and returns the turn as fn left it.
-func (s *Store) changeBotTurn(ctx context.Context, account int64, actor Actor, action, ref, turnID string,
+// lock, as actor (whose token, if any, must allow action), and returns the turn as fn left it. When fn changesBot,
+// the bot is locked, before the turn.
+func (s *Store) changeBotTurn(ctx context.Context, account int64, actor Actor, action, ref, turnID string, changesBot bool,
 	fn func(tx pgx.Tx, b Bot, t Turn, now time.Time) error) (Turn, error) {
 	var out Turn
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		b, err := loadBot(ctx, tx, account, ref, false)
+	err := s.change(ctx, account, actor, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, ref, changesBot)
 		if err != nil {
 			return err
 		}

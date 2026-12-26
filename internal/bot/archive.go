@@ -42,7 +42,8 @@ type archivedState struct {
 // canceled, its routines end, and its agent session (README, Bots: Agent sessions) ends with it,
 // with a request still waiting denied, so approving it later never revives an archived bot's
 // reach. What it was is kept in bot_archives for restoreBot. It answers the routines it ended with
-// their prior status (nil when none), as a bot_delete proposal keeps them too.
+// their prior status (nil when none), as a bot_delete proposal keeps them too. The caller has locked the bot's
+// sessions before the bot (workflow.LockForBotChange).
 func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName string, now time.Time) (map[string]string, error) {
 	var was archivedState
 	var slug, name string
@@ -427,7 +428,7 @@ type Unarchived struct {
 // that is not empty.
 func (s *Store) Unarchive(ctx context.Context, account int64, actor Actor, ref, slug string) (Unarchived, error) {
 	out := Unarchived{Notes: []string{}}
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err := s.changeSettings(ctx, account, actor, "", func(tx pgx.Tx) error {
 		b, archived, err := lockArchivedOr(ctx, tx, account, ref)
 		if err != nil {
 			return err

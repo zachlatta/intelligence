@@ -58,7 +58,7 @@ func (e *Engine) gateTestWait() time.Duration {
 // (ActionBotGateTestCommand), which also runs only where it may change the bot's routines.
 func (e *Engine) TestGate(ctx context.Context, account int64, actor Actor, ref, routineID, command string) (GateTest, error) {
 	var d Dispatch
-	err := pgx.BeginFunc(ctx, e.Store.DB, func(tx pgx.Tx) error {
+	err := e.Store.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, false)
 		if err != nil {
 			return err

@@ -3,10 +3,13 @@ package web
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -675,5 +678,383 @@ func TestEndedBotSessionLogsARefusedClaim(t *testing.T) {
 				t.Errorf("%d refusals logged, want 1", n)
 			}
 		})
+	}
+}
+
+// Tests for what the server itself knows of the bot that files a proposal (workflow_proposals.filed_by_bot_id), and
+// for the one order in which direct bot changes and proposals take their locks. Every name here is invented.
+
+func with(hdr map[string]string, more ...string) map[string]string {
+	out := map[string]string{}
+	for k, v := range hdr {
+		out[k] = v
+	}
+	for i := 0; i < len(more); i += 2 {
+		out[more[i]] = more[i+1]
+	}
+	return out
+}
+
+// proposal-approve never lets a bot approve what its own turn filed, whatever agent or name the request claimed.
+func TestBotNeverApprovesWhatItsTurnFiled(t *testing.T) {
+	t.Parallel()
+	for _, runtime := range []string{"container", "host"} {
+		t.Run(runtime, func(t *testing.T) {
+			t.Parallel()
+			h, d := dbServer(t)
+			sendReport(t, h, wfReport())
+			key := keyOf(t, h, "host-1")
+			wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+			b, turn := startedBotTurn(t, h, "reviewer-bot")
+			_, otherTurn := startedBotTurn(t, h, "writer-bot")
+			grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-approve"],"ttl":"1d"}`)
+			_, unrelated := issueAgentToken(t, h, key, `{"scope":"repo","scopeValue":"/w/other","actions":["proposal-auto-approve"],"ttl":"1h"}`)
+			as := hostJSON(key)
+			if runtime == "container" {
+				as = inContainer(t, h, d, key, turn)
+			} else {
+				needsExec(t, d, `INSERT INTO agents (host, id, workspace_id, created_at) VALUES ('host-1', 'agent-reviewer', 'w-app', now())`)
+				needsExec(t, d, `UPDATE bot_turns SET agent_id = 'agent-reviewer' WHERE id = $1`, turn)
+			}
+			body := proposalJSON(t, map[string]any{"operation": "run", "workflowId": wf, "summary": "Print the signs", "input": "Do it", "proposedBy": "Someone else"})
+			approve := func(id string) (int, string) {
+				rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/proposals/"+id+"/approve", `{}`, as)
+				return rec.Code, rec.Body.String()
+			}
+			viaHeader := with(hostJSON(key), workflow.BotTurnHeader, turn, workflow.AgentHeader, knownFiler)
+			for name, file := range map[string]func() (preapproved, string){
+				"turn route": func() (preapproved, string) {
+					return proposeAt(t, h, "/api/bot-turns/"+turn+"/proposals", body, with(as, workflow.AgentHeader, knownFiler), http.StatusCreated)
+				},
+				"host route": func() (preapproved, string) {
+					return proposeWith(t, h, body, viaHeader, http.StatusCreated)
+				},
+				"host route with a token too": func() (preapproved, string) {
+					return proposeWith(t, h, body, with(viaHeader, workflow.AgentTokenHeader, unrelated), http.StatusCreated)
+				},
+			} {
+				out, raw := file()
+				if out.Status != "pending" {
+					t.Fatalf("%s: filed = %s", name, raw)
+				}
+				if code, said := approve(out.ID); code != http.StatusForbidden || !strings.Contains(said, "its own agent or bot filed") {
+					t.Errorf("%s: the bot approves its own proposal = %d %s", name, code, said)
+				}
+				if status := scalar[string](t, d, `SELECT status FROM workflow_proposals WHERE id = $1`, out.ID); status != "pending" {
+					t.Errorf("%s: the proposal is %s", name, status)
+				}
+				if by := scalar[string](t, d, `SELECT coalesce(filed_by_bot_id::text, '') FROM workflow_proposal_status WHERE id = $1`, out.ID); by != b.ID {
+					t.Errorf("%s: filed by bot %q on record, want %s", name, by, b.ID)
+				}
+			}
+			// another bot's is still its to approve
+			out, _ := proposeAt(t, h, "/api/bot-turns/"+otherTurn+"/proposals", body, with(hostJSON(key), workflow.AgentHeader, knownFiler), http.StatusCreated)
+			if code, said := approve(out.ID); code != http.StatusOK {
+				t.Errorf("another bot's proposal = %d %s", code, said)
+			}
+		})
+	}
+}
+
+// replacesId withdraws only what the same bot filed: never a proposal of its host's, its owner's agents' or another
+// bot's. A refusal files nothing and leaves the other as it was.
+func TestBotReplacesOnlyItsOwnProposals(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	_, turn := startedBotTurn(t, h, "contained-bot")
+	_, otherTurn := startedBotTurn(t, h, "other-bot")
+	contained := inContainer(t, h, d, key, turn)
+	path, otherPath := "/api/bot-turns/"+turn+"/proposals", "/api/bot-turns/"+otherTurn+"/proposals"
+	body := func(replaces string) string {
+		m := map[string]any{"operation": "run", "workflowId": wf, "summary": "Do it", "input": "Do it"}
+		if replaces != "" {
+			m["replacesId"] = replaces
+			m["proposedBy"] = "bot:other-bot"
+		}
+		return proposalJSON(t, m)
+	}
+	hosts, _ := proposeWith(t, h, body(""), with(hostJSON(key), workflow.AgentHeader, knownFiler), http.StatusCreated)
+	others, _ := proposeAt(t, h, otherPath, body(""), hostJSON(key), http.StatusCreated)
+	own, _ := proposeAt(t, h, path, body(""), contained, http.StatusCreated)
+	status := func(id string) string {
+		return scalar[string](t, d, `SELECT status FROM workflow_proposals WHERE id = $1`, id)
+	}
+	refused := func(what, path, target string, hdr map[string]string) {
+		t.Helper()
+		before := scalar[int](t, d, `SELECT count(*)::int FROM workflow_proposals`)
+		rec := call(t, anon(h), http.MethodPost, path, body(target), hdr)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "replace") {
+			t.Errorf("%s = %d %s, want 403", what, rec.Code, rec.Body)
+		}
+		if s := status(target); s != "pending" {
+			t.Errorf("%s: the other proposal is %s", what, s)
+		}
+		if n := scalar[int](t, d, `SELECT count(*)::int FROM workflow_proposals`); n != before {
+			t.Errorf("%s filed %d proposals", what, n-before)
+		}
+	}
+	spoof := with(contained, workflow.AgentHeader, knownFiler)
+	refused("a host agent's, in its name", path, hosts.ID, spoof)
+	refused("another bot's", path, others.ID, contained)
+	viaHeader := with(hostJSON(key), workflow.BotTurnHeader, otherTurn, workflow.AgentHeader, knownFiler)
+	refused("a host agent's, by the header", "/api/workflow-proposals", hosts.ID, viaHeader)
+	refused("another bot's, by the header", "/api/workflow-proposals", own.ID, viaHeader)
+	refused("a bot's, with no turn named", "/api/workflow-proposals", own.ID, hostJSON(key))
+
+	next, _ := proposeAt(t, h, path, body(own.ID), contained, http.StatusCreated)
+	if s := status(own.ID); s != "withdrawn" || status(next.ID) != "pending" {
+		t.Errorf("its own is %s, and what replaced it %s", s, status(next.ID))
+	}
+	proposeWith(t, h, body(hosts.ID), hostJSON(key), http.StatusCreated) // a host's own, as before
+	if s := status(hosts.ID); s != "withdrawn" {
+		t.Errorf("the host's own replaced proposal is %s", s)
+	}
+}
+
+// Two bots of one host that file with the same idempotency key are two filers.
+func TestIdempotencyKeyIsTheFilingBots(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	body := proposalJSON(t, map[string]any{"operation": "run", "workflowId": wf, "summary": "Do it", "input": "Do it", "proposedBy": "x"})
+	var ids []string
+	for _, slug := range []string{"one-bot", "two-bot"} {
+		_, turn := startedBotTurn(t, h, slug)
+		out, _ := proposeAt(t, h, "/api/bot-turns/"+turn+"/proposals", body, with(hostJSON(key), "Idempotency-Key", "k"), http.StatusCreated)
+		ids = append(ids, out.ID)
+	}
+	if ids[0] == ids[1] {
+		t.Error("one bot was given the other's proposal")
+	}
+}
+
+// Every change to a bot waits for its token, and one that may touch more for the account, before it holds a bot or a
+// routine: the order a pre-approved proposal takes them in (workflow.LockForBotChange).
+func TestBotChangesTakeLocksInOneOrder(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	ts := h.(*testServer)
+	token := botToken(t, h, ts.acct.ID, "bot_edit", "bot_delete", "bot_unarchive", "create", "launch", "input")
+	tokenID := scalar[string](t, d, `SELECT id::text FROM agent_approval_tokens`)
+	hdr := tokenJSON(token)
+	b, turn := startedBotTurn(t, h, "lock-bot")
+	session := grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["approve"],"ttl":"1d"}`)
+	var routine struct {
+		ID string `json:"id"`
+	}
+	rec := call(t, h, http.MethodPost, "/api/bots/lock-bot/routines", `{"name":"Rounds","instructions":"Look","every":"2h"}`, sameOriginFetch)
+	decodeBotBody(t, rec.Body.Bytes(), &routine)
+	failed := scalar[string](t, d, `INSERT INTO bot_turns (account_id, bot_id, thread_id, lane_id, kind, status, host, finished_at)
+		SELECT account_id, bot_id, thread_id, lane_id, 'message', 'failed', 'host-1', now() FROM bot_turns WHERE id = $1 RETURNING id::text`, turn)
+
+	const (
+		lockToken   = `SELECT 1 FROM agent_approval_tokens WHERE id = $1 FOR NO KEY UPDATE`
+		lockAccount = `SELECT 1 FROM accounts WHERE id = $1::bigint FOR NO KEY UPDATE`
+		lockBot     = `SELECT 1 FROM bots WHERE id = $1 FOR UPDATE`
+		lockRoutine = `SELECT 1 FROM bot_routines WHERE id = $1 FOR UPDATE`
+		lockTurn    = `SELECT 1 FROM bot_turns WHERE id = $1 FOR UPDATE`
+	)
+	account := fmt.Sprint(ts.acct.ID)
+	bots := "/api/bots/lock-bot"
+	propose := func(op, bot string) string {
+		return `{"operation":"` + op + `","botId":"` + b.ID + `","summary":"Change it"` + bot + `}`
+	}
+	// While first is held, the request waits, and holds none of free.
+	type row struct{ lock, id string }
+	for _, c := range []struct {
+		name, method, path, body string
+		first                    row
+		free                     []row
+	}{
+		{"settings, token", "PUT", bots, `{"role":"Tends"}`, row{lockToken, tokenID}, []row{{lockAccount, account}, {lockBot, b.ID}}},
+		{"settings, account", "PUT", bots, `{"role":"Tends"}`, row{lockAccount, account}, []row{{lockBot, b.ID}}},
+		{"file", "PUT", bots + "/files", `{"path":"notes.md","content":"One"}`, row{lockToken, tokenID}, []row{{lockBot, b.ID}}},
+		{"file removed", "DELETE", bots + "/files?path=notes.md", ``, row{lockToken, tokenID}, []row{{lockBot, b.ID}}},
+		{"routine made", "POST", bots + "/routines", `{"name":"More","instructions":"Look","every":"3h"}`, row{lockToken, tokenID}, []row{{lockBot, b.ID}}},
+		{"routine changed, token", "PUT", bots + "/routines/" + routine.ID, `{"instructions":"Look twice"}`, row{lockToken, tokenID}, []row{{lockBot, b.ID}, {lockRoutine, routine.ID}}},
+		{"routine changed, bot", "PUT", bots + "/routines/" + routine.ID, `{"instructions":"Look again"}`, row{lockBot, b.ID}, []row{{lockRoutine, routine.ID}}},
+		{"routine run, token", "POST", bots + "/routines/" + routine.ID + "/run", `{}`, row{lockToken, tokenID}, []row{{lockBot, b.ID}, {lockRoutine, routine.ID}}},
+		{"routine deleted, bot", "DELETE", bots + "/routines/" + routine.ID, ``, row{lockBot, b.ID}, []row{{lockRoutine, routine.ID}}},
+		{"message", "POST", bots + "/messages", `{"text":"Hello"}`, row{lockToken, tokenID}, []row{{lockBot, b.ID}}},
+		{"thread", "POST", bots + "/threads", `{"title":"Side"}`, row{lockToken, tokenID}, []row{{lockBot, b.ID}}},
+		{"goal", "POST", bots + "/goals", `{"objective":"Weed the beds"}`, row{lockToken, tokenID}, []row{{lockBot, b.ID}}},
+		{"retry with resume, token", "POST", bots + "/turns/" + failed + "/retry", `{"resume":true}`, row{lockToken, tokenID}, []row{{lockBot, b.ID}, {lockTurn, failed}}},
+		{"retry with resume, bot", "POST", bots + "/turns/" + failed + "/retry", `{"resume":true}`, row{lockBot, b.ID}, []row{{lockTurn, failed}}},
+		{"proposal, token", "POST", "/api/workflow-proposals", propose("bot_update", `,"bot":{"role":"Rakes"}`), row{lockToken, tokenID}, []row{{lockAccount, account}, {lockBot, b.ID}}},
+		{"proposed archive, session", "POST", "/api/workflow-proposals", propose("bot_delete", ``), row{lockToken, session}, []row{{lockAccount, account}, {lockBot, b.ID}}},
+		{"unarchive, account", "POST", "/api/bots/" + b.ID + "/unarchive", `{}`, row{lockAccount, account}, []row{{lockBot, b.ID}}},
+		{"archive, account", "DELETE", bots, ``, row{lockAccount, account}, []row{{lockBot, b.ID}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			as := hdr
+			if c.path == "/api/workflow-proposals" {
+				as = withPreapproval(key, token, "")
+			}
+			code, body := whileHeld(t, h, d, c.first.lock, c.first.id, func() (int, string) {
+				rec := call(t, anon(h), c.method, c.path, c.body, as)
+				return rec.Code, rec.Body.String()
+			}, func() {
+				for _, f := range c.free {
+					if _, err := d.Owner.Exec(t.Context(), f.lock+" NOWAIT", f.id); err != nil {
+						t.Errorf("it waits while it holds what comes later (%s): %v", f.lock, err)
+					}
+				}
+			})
+			if strings.HasPrefix(c.name, "retry") && code == http.StatusConflict {
+				return // no message of the invented turn's waits to be answered
+			}
+			if code/100 != 2 {
+				t.Errorf("then = %d %s", code, body)
+			}
+		})
+	}
+
+	// The owner's own archive waits for the bot's session too, by the button and by approving a proposal.
+	_, turn = startedBotTurn(t, h, "session-bot")
+	session = grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["approve"],"ttl":"1d"}`)
+	b2 := scalar[string](t, d, `SELECT id::text FROM bots WHERE slug = 'session-bot'`)
+	out, _ := proposeWith(t, h, `{"operation":"bot_delete","botId":"`+b2+`","summary":"Archive it"}`, hostJSON(key), http.StatusCreated)
+	for _, c := range []struct{ name, method, path string }{
+		{"owner approves an archive", "POST", "/api/workflow-proposals/" + out.ID + "/approve"},
+		{"owner archives", "DELETE", "/api/bots/session-bot"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if code, body := whileHeld(t, h, d, lockToken, session, func() (int, string) {
+				rec := call(t, h, c.method, c.path, `{}`, sameOriginFetch)
+				return rec.Code, rec.Body.String()
+			}, func() {
+				for _, f := range []row{{lockAccount, account}, {lockBot, b2}} {
+					if _, err := d.Owner.Exec(t.Context(), f.lock+" NOWAIT", f.id); err != nil {
+						t.Errorf("it waits while it holds what comes later (%s): %v", f.lock, err)
+					}
+				}
+			}); code/100 != 2 {
+				t.Errorf("then = %d %s", code, body)
+			}
+			if c.method == "POST" {
+				if rec := call(t, h, http.MethodPost, "/api/bots/"+b2+"/unarchive", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+					t.Fatalf("unarchive = %d %s", rec.Code, rec.Body)
+				}
+				session = scalar[string](t, d, `UPDATE agent_approval_tokens SET revoked_at = NULL, revoked_by = '', revoke_reason = '' WHERE id = $1 RETURNING id::text`, session)
+			}
+		})
+	}
+}
+
+// whileHeld runs request while another transaction holds what lock (with id) locks, check once request waits for it,
+// and then lets request go on, and is its answer.
+func whileHeld(t *testing.T, _ http.Handler, d dbtest.DB, lock, id string, request func() (int, string), check func()) (int, string) {
+	t.Helper()
+	tx, err := d.Owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(t.Context()) }()
+	if _, err := tx.Exec(t.Context(), lock, id); err != nil {
+		t.Fatal(err)
+	}
+	type answer struct {
+		code int
+		body string
+	}
+	done := make(chan answer, 1)
+	go func() {
+		code, body := request()
+		done <- answer{code, body}
+	}()
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		select {
+		case a := <-done:
+			t.Errorf("it did not wait: %d %s", a.code, a.body)
+			return a.code, a.body
+		default:
+		}
+		if scalar[bool](t, d, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')`) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the request never waited for the lock")
+		}
+	}
+	check()
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	a := <-done
+	return a.code, a.body
+}
+
+// Direct changes and pre-approved proposals for one bot, with one token, all at once: each has its turn and none is
+// ended by a deadlock.
+func TestDirectBotWritesAndProposalsDoNotDeadlock(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	token := botToken(t, h, h.(*testServer).acct.ID, "bot_edit", "bot_delete", "bot_unarchive", "create")
+	b, turn := startedBotTurn(t, h, "busy-bot")
+	other, _ := startedBotTurn(t, h, "calm-bot")
+	grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["approve"],"ttl":"1d"}`)
+	var routine struct {
+		ID string `json:"id"`
+	}
+	rec := call(t, h, http.MethodPost, "/api/bots/busy-bot/routines", `{"name":"Rounds","instructions":"Look","every":"2h"}`, sameOriginFetch)
+	decodeBotBody(t, rec.Body.Bytes(), &routine)
+	direct, filing := tokenJSON(token), withPreapproval(key, token, "")
+	update := func(id, bot string) string {
+		return `{"operation":"bot_update","botId":"` + id + `","summary":"Change it","bot":` + bot + `}`
+	}
+	writes := []struct {
+		method, path, body string
+		hdr                map[string]string
+	}{
+		{"PUT", "/api/bots/" + b.ID, `{"role":"Direct %d"}`, direct},
+		{"PUT", "/api/bots/" + b.ID, `{"primary":true}`, direct},
+		{"PUT", "/api/bots/" + b.ID + "/files", `{"path":"direct.md","content":"%d"}`, direct},
+		{"PUT", "/api/bots/" + b.ID + "/routines/" + routine.ID, `{"instructions":"Look %d"}`, direct},
+		{"POST", "/api/workflow-proposals", update(b.ID, `{"role":"Proposed %d"}`), filing},
+		{"POST", "/api/workflow-proposals", update(b.ID, `{"files":{"proposed.md":"%d"}}`), filing},
+		{"POST", "/api/workflow-proposals", update(other.ID, `{"primary":true}`), filing},
+	}
+	const rounds = 6
+	var wg sync.WaitGroup
+	for n, w := range writes {
+		wg.Go(func() {
+			for i := range rounds {
+				body := strings.ReplaceAll(w.body, "%d", fmt.Sprint(i))
+				if rec := call(t, anon(h), w.method, w.path, body, w.hdr); rec.Code/100 != 2 {
+					t.Errorf("write %d, round %d: %s %s = %d %s", n, i, w.method, w.path, rec.Code, rec.Body)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if n := scalar[int](t, d, `SELECT count(*)::int FROM workflow_proposals WHERE status = 'applied'`); n != len(writes)*rounds {
+		t.Errorf("%d changes on record, want %d", n, len(writes)*rounds)
+	}
+
+	// Archived and brought back while others write: what comes too late is refused, and nothing fails.
+	for i := range rounds {
+		for _, w := range append(writes[:4:4], struct {
+			method, path, body string
+			hdr                map[string]string
+		}{"POST", "/api/workflow-proposals", `{"operation":"bot_delete","botId":"` + b.ID + `","summary":"Archive it"}`, filing}) {
+			wg.Go(func() {
+				if rec := call(t, anon(h), w.method, w.path, strings.ReplaceAll(w.body, "%d", fmt.Sprint(i)), w.hdr); rec.Code >= 500 {
+					t.Errorf("archive round %d: %s %s = %d %s", i, w.method, w.path, rec.Code, rec.Body)
+				}
+			})
+		}
+		wg.Wait()
+		if rec := call(t, h, http.MethodPost, "/api/bots/"+b.ID+"/unarchive", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+			t.Fatalf("unarchive = %d %s", rec.Code, rec.Body)
+		}
 	}
 }

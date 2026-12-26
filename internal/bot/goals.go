@@ -567,7 +567,7 @@ func createGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, in Creat
 // CreateGoal creates a new goal for the account's bot ref names.
 func (s *Store) CreateGoal(ctx context.Context, account int64, actor Actor, botRef string, in CreateGoalInput) (Goal, error) {
 	var out Goal
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err := s.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, botRef, true)
 		if err != nil {
 			return err
@@ -680,7 +680,7 @@ func loadGoalEventsTx(ctx context.Context, tx pgx.Tx, goalID string, limit int) 
 // UpdateGoal updates title, objective, criteria, maxRounds or stallLimit on a goal.
 func (s *Store) UpdateGoal(ctx context.Context, account int64, actor Actor, botRef, idOrPrefix string, in UpdateGoalInput) (Goal, error) {
 	var out Goal
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err := s.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, botRef, true)
 		if err != nil {
 			return err
@@ -820,7 +820,7 @@ func pauseGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, i
 // PauseGoal pauses an active, auditing, needs_input or queued goal.
 func (s *Store) PauseGoal(ctx context.Context, account int64, actor Actor, botRef, idOrPrefix, reason string) (Goal, error) {
 	var out Goal
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err := s.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, botRef, true)
 		if err != nil {
 			return err
@@ -896,7 +896,7 @@ func resumeGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, 
 // ResumeGoal resumes a paused, needs_input or queued goal.
 func (s *Store) ResumeGoal(ctx context.Context, account int64, actor Actor, botRef, idOrPrefix string, preempt bool) (Goal, error) {
 	var out Goal
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err := s.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, botRef, true)
 		if err != nil {
 			return err
@@ -948,7 +948,7 @@ func cancelGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, 
 // CancelGoal cancels an open goal and promotes the next queued goal if any.
 func (s *Store) CancelGoal(ctx context.Context, account int64, actor Actor, botRef, idOrPrefix, reason string) (Goal, error) {
 	var out Goal
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err := s.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, botRef, true)
 		if err != nil {
 			return err

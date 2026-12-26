@@ -677,6 +677,9 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 	var out AgentTokenProposalResult
 	var refusal error
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		if err := lockSessionsOfProposal(ctx, tx, t.Account, t.ID, proposalID); err != nil {
+			return err
+		}
 		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
 		if err != nil {
 			return err
@@ -692,7 +695,7 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		if err != nil {
 			return err
 		}
-		by, err := proposalByTx(ctx, tx, cur.Account, proposalID, p.proposer, p.proposedBy, p.filedByAgentID)
+		by, err := proposalByTx(ctx, tx, cur.Account, proposalID, p.proposer, p.proposedBy, p.filedByAgentID, p.filedByBotID)
 		if err != nil {
 			return err
 		}

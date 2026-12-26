@@ -2176,10 +2176,15 @@ the browser or through a review card's link (Threat model, above), are not check
   the turn's host. In the first moments of a turn the server may not have it yet; the refusal says to try again
   in a minute or two. A container turn has no agent that a host reports, so the run token of the turn's own
   container stands for it.
+- *A bot that files* from one of its turns is on record by that turn, not by what the request says of its filer
+  (`filed_by_bot_id`). No session or token of that bot approves the proposal, whatever agent or `proposedBy` the
+  request named, and only a turn of that bot replaces it: `replacesId` from a turn that names any other proposal, or from
+  no turn that names a bot's, is refused (403), files nothing and leaves the other pending.
 - What an agent calls itself when it approves can refuse, never permit.
 - An agent whose record is gone, or that was started by one whose record is gone, is not on record.
 - *How far that goes.* V1 host keys are shared by all the agents on a host, so the key proves the host, not the
-  agent.
+  agent: an agent that leaves out the turn it works in is one more agent of the host. A container has no host
+  key, so its turn is always on record.
 - *Its own.* A bot is its session, the agents of its turns and of all their starts (also one that was replaced or
   came late), the agents those started and the tokens any of them asked for. While a start that was sent may have
   made an agent and names none, an agent made on its host from 10 minutes before the start was asked for to an hour
@@ -2231,12 +2236,12 @@ an agent does in work under way is no such change: *Not proposals*, below.
   `autoApprovalNote`. `true` claims the approval: without a grant that covers it the request is refused and nothing is
   filed (401 for an expired or revoked token or no live session, 403 out of scope), and the refusal is in
   `agent_approval_token_uses` when the token is known: for a bot whose session has ended, that session's. `false` has Zach review it all the same.
-- *Retries.* `idempotencyKey`, or an `Idempotency-Key` header, makes the same request from the same agent answer with
+- *Retries.* `idempotencyKey`, or an `Idempotency-Key` header, makes the same request from the same agent and bot answer with
   the proposal it filed first (200, `replayed`); for another request it is refused (409).
 - *The answer.* `status` (`applied` or `pending`), `autoApproved`, `onBehalfOf`, `agentTokenId`, `grant`, and
   `startedRunId`, `workflowId` or `botId`.
 - *On record.* `workflow_proposals.auto_approved_action` is the grant, with `decided_agent_token_id`, `decided_agent_id`,
-  `filed_by_agent_id`, `before_state` and `after_state`; its `approved` event has `on_behalf_of`, the token, and the bot and turn; the
+  `filed_by_agent_id`, `filed_by_bot_id`, `before_state` and `after_state`; its `approved` event has `on_behalf_of`, the token, and the bot and turn; the
   token's use names the proposal. Undo works as for any other, but for a routine's change. A bot's files written so are kept as an agent's words, not the owner's.
 - *Direct routes.* A launch, a workflow made with `create`, and a token's change to a bot's settings (also one that a retry
   with `resume` makes), files, routines or archive leave the same record (`proposer` `agent-token:<id>`). A workflow made
@@ -2249,8 +2254,11 @@ an agent does in work under way is no such change: *Not proposals*, below.
   routine or testing its gate now, and having it reflect. What a bot changes of its own in its turn uses no
   token either: its files are in `bot_file_revisions`, its routines in `audit_log`.
 
+Direct changes and proposals take their row locks in one order (agent tokens, the account, the bot, what is the bot's:
+`internal/workflow/lock_order.go`), so one waits for the other and neither waits for a lock the other cannot let go of.
+
 What agents approved of their own, and the grant for each:
-`SELECT id, operation, filed_by_agent_id, auto_approved_action, decided_agent_token_id FROM workflow_proposal_status
+`SELECT id, operation, filed_by_agent_id, filed_by_bot_id, auto_approved_action, decided_agent_token_id FROM workflow_proposal_status
 WHERE auto_approved_action <> '' ORDER BY decided_at DESC`.
 
 **A selection of workflows.** A `workflows` scope names one to 50 of the account's workflows (by

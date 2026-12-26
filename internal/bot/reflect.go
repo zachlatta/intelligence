@@ -141,7 +141,7 @@ func queueReflectionTx(ctx context.Context, tx pgx.Tx, b Bot, by string, now tim
 // so by itself. One that waits or runs already is the answer (queued is false), and one that waits for
 // another try is tried at once.
 func (s *Store) Reflect(ctx context.Context, account int64, actor Actor, ref string) (turn string, queued bool, err error) {
-	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err = s.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, true)
 		if err != nil {
 			return err

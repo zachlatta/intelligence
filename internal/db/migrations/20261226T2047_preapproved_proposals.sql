@@ -34,11 +34,13 @@ ALTER TABLE workflow_proposals
     ADD COLUMN auto_approved_action text NOT NULL DEFAULT '',
     ADD COLUMN idempotency_key      text NOT NULL DEFAULT '',
     ADD COLUMN request_hash         text NOT NULL DEFAULT '',
+    ADD COLUMN filed_by_bot_id      uuid REFERENCES bots (id) ON DELETE SET NULL,
     ADD CONSTRAINT workflow_proposals_auto_approved_check CHECK (auto_approved_action = '' OR status IN ('applied', 'undone'));
 CREATE INDEX workflow_proposals_idempotency ON workflow_proposals (account_id, proposer, idempotency_key) WHERE idempotency_key <> '';
 COMMENT ON COLUMN workflow_proposals.auto_approved_action IS 'The granted action (agent_approval_tokens.actions of decided_agent_token_id) that pre-approved this proposal, so it was applied in the request that filed it; empty for one that was decided after it was filed, or waits';
 COMMENT ON COLUMN workflow_proposals.idempotency_key IS 'Idempotency-Key it was filed with: the same agent filing the same request with it again gets this proposal. Proposals of one request for several bots share it';
 COMMENT ON COLUMN workflow_proposals.request_hash IS 'SHA-256 of the request filed with idempotency_key, to refuse the key for another one';
+COMMENT ON COLUMN workflow_proposals.filed_by_bot_id IS 'The bot whose turn or session filed it, as the server knows it (the turn that the request was made for), whatever the request said of itself; null when no bot is known to have. That bot never approves it, and only that bot replaces it';
 
 -- workflow_proposal_status, as 20261224T1601 has it, with what pre-approved the proposal.
 CREATE OR REPLACE VIEW workflow_proposal_status WITH (security_invoker = true) AS
@@ -79,7 +81,8 @@ END AS effective_status,
     coalesce(b.slug, p.proposed_state->>'slug', p.before_state->>'slug', '') AS bot_slug,
     coalesce(b.name, p.proposed_state->>'name', p.before_state->>'name', '') AS bot_name,
     p.reason,
-    p.auto_approved_action
+    p.auto_approved_action,
+    p.filed_by_bot_id
 FROM workflow_proposals p
 LEFT JOIN workflows w ON w.id = p.workflow_id
 LEFT JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version

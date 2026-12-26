@@ -193,6 +193,9 @@ func AgentTokenEffectiveStatus(t AgentToken, now time.Time) string {
 func (e *Engine) EndBotAgentSession(ctx context.Context, account int64, botID, by string) error {
 	now := e.Now().UTC()
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		if err := lockAgentTokens(ctx, tx, account, "", botID); err != nil {
+			return err
+		}
 		revoked, err := endAgentTokensTx(ctx, tx, "agent_token.revoke", now, "given_up_by_bot", `UPDATE agent_approval_tokens SET revoked_at = $3, revoked_by = $4, revoke_reason = 'given up by the bot'
 			WHERE bot_id = $1 AND account_id = $2 AND status = 'approved' AND revoked_at IS NULL AND expires_at > $3`, botID, account, now, by)
 		if err != nil {

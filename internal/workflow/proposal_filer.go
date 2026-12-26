@@ -24,8 +24,25 @@ import (
 // agent made on that host about then (partyTx has the window) may be the bot's, and counts as it. Agents are one
 // with those that started them, and so with others the same agent started.
 //
+// The bot whose turn filed a proposal is on it (filed_by_bot_id), from the turn that the request was made for. It
+// refuses that bot's approval even when the request named another agent, or none.
+//
 // What a request says of itself beyond that (proposed_by, the agent header) can refuse an approval, never
 // permit one.
+
+type filingBotKey struct{}
+
+// WithFilingBot marks ctx as of a request to propose from a turn of bot botID. Only a route that looked the turn up
+// for the calling host sets it, never from what the request says of its filer.
+func WithFilingBot(ctx context.Context, botID string) context.Context {
+	return context.WithValue(ctx, filingBotKey{}, botID)
+}
+
+// filingBotOf is the bot whose turn files with ctx, or "" when none is known to.
+func filingBotOf(ctx context.Context) string {
+	id, _ := ctx.Value(filingBotKey{}).(string)
+	return id
+}
 
 type turnCallerKey struct{}
 
@@ -287,11 +304,14 @@ type proposalEdit struct {
 }
 
 // proposalByTx reads who filed and edited the proposal, once for both checks.
-func proposalByTx(ctx context.Context, tx pgx.Tx, account int64, proposalID, proposer, claims, filedBy string) (proposalBy, error) {
+func proposalByTx(ctx context.Context, tx pgx.Tx, account int64, proposalID, proposer, claims, filedBy, filingBot string) (proposalBy, error) {
 	by := proposalBy{proposer: proposer, claims: claims, filedBy: filedBy}
 	var err error
 	if by.filer, err = partyTx(ctx, tx, account, filingHost(proposer), filedBy); err != nil {
 		return by, err
+	}
+	if filingBot != "" {
+		by.filer.bots = append(by.filer.bots, filingBot)
 	}
 	rows, err := tx.Query(ctx, `SELECT DISTINCT lower(coalesce(x.agent_token_id::text, '')), coalesce(coalesce(x.bot_id, t.bot_id)::text, ''), x.actor_agent_id,
 			coalesce(t.requested_host, ''), coalesce(t.requested_agent_id, '')

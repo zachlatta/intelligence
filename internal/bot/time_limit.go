@@ -175,7 +175,7 @@ func (s *Store) LimitTurn(ctx context.Context, account int64, actor Actor, ref, 
 	if err := checkTurnLimit("minutes", minutes); err != nil {
 		return Turn{}, err
 	}
-	return s.changeBotTurn(ctx, account, actor, "", ref, turnID, func(tx pgx.Tx, _ Bot, t Turn, _ time.Time) error {
+	return s.changeBotTurn(ctx, account, actor, "", ref, turnID, false, func(tx pgx.Tx, _ Bot, t Turn, _ time.Time) error {
 		switch t.Status {
 		case TurnQueued, TurnStarting, TurnRunning:
 		default:

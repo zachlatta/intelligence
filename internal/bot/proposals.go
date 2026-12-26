@@ -924,6 +924,28 @@ func (s *Store) CheckProposalFreshTx(ctx context.Context, tx pgx.Tx, account int
 	return true, nil
 }
 
+// change runs fn, a direct change to one bot by actor, in a transaction that has actor's token locked first, though fn
+// checks it (useToken) after the bot: workflow.LockForBotChange has the order, and why.
+func (s *Store) change(ctx context.Context, account int64, actor Actor, fn func(tx pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		if err := workflow.LockAgentToken(ctx, tx, account, actor.TokenID); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+
+// changeSettings is change for what may touch a second bot, or a bot's name: it locks the account too, and the
+// sessions of bot archived ("" for none), which end with it.
+func (s *Store) changeSettings(ctx context.Context, account int64, actor Actor, archived string, fn func(tx pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		if err := workflow.LockForBotChange(ctx, tx, account, actor.TokenID, archived); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+
 // recordDirect keeps a change an agent's token made directly (op, allowed by the token action that grants what) as
 // a proposal that grant pre-approved, so every change is on one record; anyone else's leaves none here. before is nil for
 // a new bot.
