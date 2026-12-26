@@ -60,6 +60,13 @@ func (f *engineFixture) run(id, agent string) hostclient.BotTurnStartArgs {
 // end ends the running turn id with done and reports what its agent changed in its folder.
 func (f *engineFixture) end(id string, changed map[string]string, deleted ...string) {
 	f.t.Helper()
+	f.done(id)
+	f.collect(id, changed, deleted...)
+}
+
+// done ends the running turn id with done, and has its agent stop: only then are its files synced.
+func (f *engineFixture) done(id string) {
+	f.t.Helper()
 	t, err := f.s.Done(f.ctx, f.ann, "host-1", id, "done")
 	if err != nil {
 		f.t.Fatal(err)
@@ -71,7 +78,6 @@ func (f *engineFixture) end(id string, changed map[string]string, deleted ...str
 	}
 	f.clock.Add(2 * time.Second)
 	f.pass()
-	f.collect(id, changed, deleted...)
 }
 
 // collect reports turn id's workspace sync, which must be queued.

@@ -27,11 +27,13 @@ func stays(path, reason, folder, content string, more int) map[string]any {
 // endLeaving ends the running turn id, whose collect reports changed as saved and unsaved as not.
 func (f *engineFixture) endLeaving(id string, changed map[string]string, unsaved ...map[string]any) {
 	f.t.Helper()
-	if _, err := f.s.Done(f.ctx, f.ann, "host-1", id, "done"); err != nil {
-		f.t.Fatal(err)
-	}
-	f.clock.Add(2 * time.Second)
-	f.pass()
+	f.done(id)
+	f.reportLeft(id, changed, unsaved...)
+}
+
+// reportLeft reports turn id's workspace sync, which must be queued.
+func (f *engineFixture) reportLeft(id string, changed map[string]string, unsaved ...map[string]any) {
+	f.t.Helper()
 	for _, c := range f.commands(hostclient.BotWorkspaceCollectKind) {
 		var a hostclient.BotWorkspaceCollectArgs
 		if err := json.Unmarshal(c.Args, &a); err != nil {
@@ -318,5 +320,59 @@ func TestAFileLeftInPlaceIsToldAgainWhenItChanges(t *testing.T) {
 	f.endLeaving(id, nil)
 	if n := f.count(`SELECT count(*) FROM bot_unsaved_files WHERE resolved_at IS NULL AND kept_path = $1`, keptNote); n != 1 || open() != 1 {
 		t.Errorf("%d open, %d of them the copy, want the copy alone", open(), n)
+	}
+}
+
+// A turn that ended itself may work on for a while. Its files are read once its agent stops, and until they are
+// back the next turn of its thread waits, so it is told what was not saved. A turn of another thread does not
+// wait: it is not told, and takes nothing from the one that is.
+func TestTheNextTurnOfAThreadWaitsForWhatWasNotSaved(t *testing.T) {
+	t.Parallel()
+	for name, stops := range map[string]func(f *engineFixture, agent string){
+		"its agent stops": func(f *engineFixture, agent string) {
+			now := f.clock.Now()
+			f.report(agent, "idle", &now)
+			f.synced(agent)
+			f.pass()
+			f.clock.Add(2 * time.Second)
+		},
+		"its host never says so": func(f *engineFixture, _ string) { f.clock.Add(doneWaitMax) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.laneHosts()
+			f.busyBot(f.ann, "helper")
+			id, _ := f.next("helper", "")
+			if _, err := f.s.Done(f.ctx, f.ann, "host-1", id, "done"); err != nil {
+				t.Fatal(err)
+			}
+			waits := f.say("helper", "", "Go on.")
+			held := func(when string, syncs int) {
+				t.Helper()
+				f.pass()
+				if _, _, ok := f.started(waits); ok {
+					t.Fatalf("%s the next turn started before the files were back", when)
+				}
+				if n := len(f.commands(hostclient.BotWorkspaceCollectKind)); n != syncs {
+					t.Fatalf("%s %d syncs are queued, want %d", when, n, syncs)
+				}
+			}
+			f.clock.Add(20 * time.Second)
+			held("while its agent works on", 0)
+
+			other, prompt := f.next("helper", f.thread("helper", "Another matter"))
+			says(t, "a turn beside it", prompt, false, "not saved")
+
+			stops(f, "agent-"+id[:8])
+			held("once its agent stopped", 1)
+			f.reportLeft(id, nil, left(dayNote, "too_large", keptNote, 300<<10))
+			f.pass()
+			says(t, "the thread's next turn", f.run(waits, "agent-next").Prompt, true, "not saved", "300.0 KiB", "`"+keptNote+"`")
+
+			f.endLeaving(other, nil)
+			_, prompt = f.next("helper", f.thread("helper", "A third matter"))
+			says(t, "the turn after it", prompt, false, "not saved")
+		})
 	}
 }
