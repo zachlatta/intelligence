@@ -10015,7 +10015,9 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   A command that names every package (`./...`) is a full suite whatever it says. A running
   suite takes one of the two slots, so a host runs one suite and one package, or two packages, never
   three heavy commands: `make test` bounds its concurrency and Go heap (`GOGC=50 GOMEMLIMIT=384MiB -p
-  6 -parallel 12`) for two at once. A suite that has the lock and lacks a slot gets the next one,
+  6 -parallel 12`) for two at once. The heap limits are for the test programs: `-toolexec='env -u GOGC
+  -u GOMEMLIMIT'` takes them off the compiler, which would spend four times the CPU on `internal/web`.
+  A suite that has the lock and lacks a slot gets the next one,
   ahead of the packages in line. Narrow tests with `-run` can run directly.
 - **One package's budget.** `make test-pkg` sets `-p 2`. The package wrapper appends `-p=2`
   to `GOFLAGS` so each `go test` runs at most two test programs at once by default, even

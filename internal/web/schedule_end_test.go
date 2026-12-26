@@ -37,7 +37,8 @@ var cliBinary = sync.OnceValues(func() (string, error) {
 	cliDir = dir
 	bin := filepath.Join(dir, "intelligence")
 	build := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-o", bin, "../../cmd/intelligence")
-	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=")
+	// Without the heap limits the Makefile gives this test binary: they slow the compiler down.
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=", "GOGC=", "GOMEMLIMIT=")
 	if out, err := build.CombinedOutput(); err != nil {
 		return "", errors.New(err.Error() + ": " + string(out))
 	}

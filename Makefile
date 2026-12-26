@@ -20,6 +20,11 @@ GO_TEST_P := $(shell n=$(NPROC); if [ "$$n" -ge 12 ]; then echo 6; elif [ "$$n" 
 GO_TEST_PARALLEL := $(shell if [ "$(NPROC)" -lt 12 ]; then echo "$(NPROC)"; else echo 12; fi)
 GO_TEST_ENV := GORACE=atexit_sleep_ms=0 GOGC=50 GOMEMLIMIT=384MiB
 GO_TEST_FLAGS = -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -parallel $(GO_TEST_PARALLEL) -timeout=30m
+# The heap limits are for the test binaries, but the compiler inherits go test's environment too:
+# internal/web needs far more than 384 MiB to compile, and under that limit the compiler mostly
+# collected garbage (473 s of CPU instead of 116 s). So -toolexec takes them off the compiler and the
+# linker. Not -exec for the test binaries: with it go test never caches a result.
+GO_TEST_FLAGS += -toolexec='env -u GOGC -u GOMEMLIMIT'
 
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
