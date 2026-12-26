@@ -311,6 +311,14 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 		return p, nil
 	}
 	if t.TimedOut { // whatever else it did, the owner hears that it was stopped
+		known, err := toldHostDiedTx(ctx, tx, t, now)
+		if err != nil {
+			return nil, err
+		}
+		if known {
+			_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
+			return nil, err
+		}
 		return tryRetryFailedAlertTx(ctx, tx, account, t, why, providerErr, UrgencyNormal, now)
 	}
 	unansweredOwnerMsg, err := hasUnansweredOwnerMessageTx(ctx, tx, t)

@@ -7194,8 +7194,8 @@ neither a repository nor the container runtime (409). Such a turn is *away* (`bo
 
 - It waits for its own routine's turns, and for another away turn: one of a bot's is away at a time
   (the unique index `bot_turns_one_away`). It waits for nothing else, and nothing else waits for it, also with one turn at
-  a time. It takes none of the places of `max_turns`. So a turn stuck on a dead computer (it ends after 2 hours) holds back
-  only what runs there.
+  a time. It takes none of the places of `max_turns`. So a turn stuck on a dead computer (it ends at
+  its time limit, 20 minutes by default) holds back only what runs there.
 - It always has its lane's own folder, gets the bot's files as they are when it starts, and what it changed is merged as
   any lane's is.
 - While its computer is not connected (no report for a minute) its run stays `queued`, holds no place, and starts once
@@ -7940,7 +7940,9 @@ turn settling asks for the next as soon as it is due:
   ORDER BY created_at DESC`.
 - **How long a turn may run** (`internal/bot/time_limit.go`). A chat's messages wait behind its running
   turn, so a chat, routine or topic turn is stopped at 20 minutes (`timed_out`), and the owner gets
-  one `bot_alert` that says so (or its routine's pause, when that is what it led to). It has normal urgency:
+  one `bot_alert` that says so (or its routine's pause, when that is what it led to; or nothing more, when
+  they were told that the routine's own computer is not connected, it still is not, and the routine will run
+  again, which a one-time, paused or ended one does not). It has normal urgency:
   quiet hours hold it until they end, and `notify_policy` `urgent_only` lets it through all the same. With
   `none` no alert is sent, as for any other notice: the failed turn shows only in the app and in
   `bot_turns`. At 10 minutes its agent is told once, by a steer, to hand heavy work to a

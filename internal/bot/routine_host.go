@@ -131,6 +131,16 @@ func diedAwayTx(ctx context.Context, tx pgx.Tx, id, why string, now time.Time) (
 	return why, err
 }
 
+// toldHostDiedTx: the owner knows all there is to know of turn t, an away one, being stopped. Its host was not
+// connected when they were told of it (alertAway) and is not yet, and its routine runs again, as they were told. One
+// that does not (a one-time routine, which ended as this turn started, or a paused one) lost this run: they hear so.
+func toldHostDiedTx(ctx context.Context, tx pgx.Tx, t Turn, now time.Time) (known bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns t JOIN bot_routines r ON r.id = t.routine_id
+		WHERE t.id = $1 AND t.away AND r.host_alerted_at IS NOT NULL
+		  AND r.status = 'active' AND r.next_at IS NOT NULL AND host_off(t.host, $2) <> '')`, t.ID, now).Scan(&known)
+	return known, err
+}
+
 // checkNewRoutineHostTx checks the new host against the bot's settings and holds them until the edit commits.
 func checkNewRoutineHostTx(ctx context.Context, tx pgx.Tx, r Routine) error {
 	var account int64 // the lock holds until the routine is saved: its bot takes no repository meanwhile

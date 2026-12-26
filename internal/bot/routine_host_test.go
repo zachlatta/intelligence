@@ -54,7 +54,8 @@ func watched(t *testing.T, way string) *engineFixture {
 			t.Fatal(err)
 		}
 	}
-	f.exec(`UPDATE bots SET host = 'host-1', ` + way)
+	// a turn that hangs keeps its place for 2 hours here, longer than by default (time_limit.go)
+	f.exec(`UPDATE bots SET host = 'host-1', turn_limit_minutes = 120, ` + way)
 	return f
 }
 
@@ -211,7 +212,7 @@ func TestARoutineOnItsOwnHostStillRunsHalfADayLater(t *testing.T) {
 			t.Fatalf("after %s it did not run: %v", jump, f.late(r))
 		}
 	}
-	if x, _ := f.turn(turn); x.Status != TurnFailed || !strings.Contains(x.Error, "timed out after 2h") {
+	if x, _ := f.turn(turn); x.Status != TurnFailed || !strings.Contains(x.Error, "timed out after 120 minutes") {
 		t.Errorf("the bot's own turn = %s %q", x.Status, x.Error)
 	}
 	// the bot's own work on the dead computer waited behind that turn as ever, and none of it moved
@@ -586,8 +587,72 @@ func TestARunWhoseHostDiedIsTold(t *testing.T) {
 	f.clock.Add(2 * time.Hour)
 	f.pass()
 	turn, _ := f.turn(f.oldestTurn(r.ID))
-	if turn.Status != TurnFailed || !strings.Contains(turn.Error, "timed out after 2h") || !strings.Contains(turn.Error, "attic-box is not connected") {
+	if turn.Status != TurnFailed || !strings.Contains(turn.Error, "timed out after 120 minutes") || !strings.Contains(turn.Error, "attic-box is not connected") {
 		t.Fatalf("the turn = %s %q", turn.Status, turn.Error)
+	}
+}
+
+// With the default limit its turn is stopped 10 minutes after the owner heard that its computer is off. That is
+// no news while it still is and the routine runs again. It is news when the computer came back, or went off too
+// late to be told of, and when nothing runs again: a one-time routine's run is lost, as is a stopped routine's.
+func TestARunStoppedWhileItsHostIsDeadIsToldOnce(t *testing.T) {
+	t.Parallel()
+	const dead, stopped = "Chief: routine cannot run", "Chief was stopped after 20 minutes"
+	for name, c := range map[string]struct {
+		diesAt, backAt int // minutes into the turn; 0: never
+		once           bool
+		meanwhile      string // done to the routine as its run is under way
+		want           []string
+	}{
+		"dead from the start": {diesAt: 1, want: []string{dead}},
+		"back before the end": {diesAt: 1, backAt: 15, want: []string{dead, stopped}},
+		"dead near the end":   {diesAt: 15, want: []string{stopped}},
+		"a one-time routine":  {diesAt: 1, once: true, want: []string{dead, stopped}},
+		"paused meanwhile":    {diesAt: 1, meanwhile: `status = 'paused', next_at = NULL`, want: []string{dead, stopped}},
+		"paused by failures":  {diesAt: 1, meanwhile: `status = 'auto_paused', next_at = NULL, pause_alerted_at = now()`, want: []string{dead, stopped}},
+		"ended meanwhile":     {diesAt: 1, meanwhile: `status = 'ended', next_at = NULL`, want: []string{dead, stopped}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := watched(t, ways["one turn at a time"])
+			f.exec(`UPDATE bots SET turn_limit_minutes = NULL`)
+			var r Routine
+			if c.once {
+				r = f.once("watcher", "Boiler", 2*time.Hour, "")
+				if _, err := f.s.UpdateRoutine(f.ctx, f.ann, owner, "watcher", r.ID, RoutineSpec{Host: str(attic)}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				r = f.repeats("Boiler", "2h", attic, "")
+			}
+			f.clock.Add(2 * time.Hour)
+			f.pass()
+			f.run(f.routineTurn(r.ID), "agent-away")
+			f.inAttic("agent-away")
+			if c.meanwhile != "" {
+				f.exec(`UPDATE bot_routines SET `+c.meanwhile+` WHERE id = $1`, r.ID)
+			}
+			for minute := 1; minute <= 25; minute++ {
+				switch minute {
+				case c.diesAt:
+					f.die(attic)
+				case c.backAt:
+					f.comeBack(attic)
+				}
+				f.clock.Add(time.Minute)
+				f.pass()
+			}
+			if turn, _ := f.turn(f.oldestTurn(r.ID)); turn.Status != TurnFailed || !strings.Contains(turn.Error, "timed out after 20 minutes") {
+				t.Fatalf("the turn = %s %q", turn.Status, turn.Error)
+			}
+			var titles []string
+			for _, m := range f.push.msgs {
+				titles = append(titles, m.Title)
+			}
+			if !slices.Equal(titles, c.want) {
+				t.Errorf("alerts = %q, want %q", titles, c.want)
+			}
+		})
 	}
 }
 

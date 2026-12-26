@@ -156,7 +156,8 @@ func timedOutNotice(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why string, u
 			body += " It kept failing, so it is paused: fix it, then resume it."
 		}
 	}
-	return b.Name + " was stopped after " + strings.TrimPrefix(why, timedOutPrefix), body + " What it had already done stays done.", nil
+	ran, _, _ := strings.Cut(strings.TrimPrefix(why, timedOutPrefix), ";") // without its host's outage (diedAwayTx)
+	return b.Name + " was stopped after " + ran, body + " What it had already done stays done.", nil
 }
 
 // LimitTurn gives the account's unfinished turn turnID of the bot ref names minutes to run, counted from
