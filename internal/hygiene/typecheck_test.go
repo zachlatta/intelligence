@@ -121,7 +121,7 @@ func TestCIRunsTheDockerTestStage(t *testing.T) {
 	if !regexp.MustCompile(`(?m)^test-docker:\n\t(scripts/with-test-capacity )?docker build --target test \.$`).MatchString(read("Makefile")) {
 		t.Error("the Makefile's test-docker target does not run `docker build --target test .`")
 	}
-	if !regexp.MustCompile(`(?m)^\s+run: docker build --target test \.$`).MatchString(read(".github/workflows/ci.yml")) {
+	if !regexp.MustCompile(`(?m)^\s+run: docker build --target test (--build-arg TEST_SHARD=\S+ matrix\.shard \S+ --output type=cacheonly )?\.$`).MatchString(read(".github/workflows/ci.yml")) {
 		t.Error("CI (.github/workflows/ci.yml) does not run `docker build --target test .`, the Dockerfile's test stage")
 	}
 }

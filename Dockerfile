@@ -49,6 +49,10 @@ ENV PATH=/usr/local/go/bin:$PATH GOPATH=/go GOCACHE=/root/.cache/go-build GOTOOL
 # Coolify passes the deployed commit (include_source_commit_in_build); every binary carries it
 ARG SOURCE_COMMIT=dev
 WORKDIR /src
+# CI alone passes 1/3, 2/3 and 3/3, to run the tests in three jobs (cmd/testshard; without it, each
+# runs them all). Empty, as in production, runs every test. A shard never makes /tests-passed, so no
+# image can come from one, and only the first builds the release binaries (-first: their time).
+ARG TEST_SHARD=
 RUN --mount=type=bind,from=go,source=/usr/local/go,target=/usr/local/go \
     --mount=type=bind,from=modules,source=/go/pkg/mod,target=/go/pkg/mod,rw \
     --mount=type=bind,from=source,source=/src,target=/src,rw \
@@ -64,15 +68,21 @@ RUN --mount=type=bind,from=go,source=/usr/local/go,target=/usr/local/go \
       -c autovacuum=off -c jit=off -c shared_buffers=256MB -c scram_iterations=1 \
       -c dynamic_shared_memory_type=mmap'"; \
     ldflags="-s -w -X main.buildCommit=${SOURCE_COMMIT}"; mkdir -p /out/host; pids=""; \
-    for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \
+    shard=""; platforms="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64"; \
+    if [ -n "$TEST_SHARD" ]; then \
+      if [ -d cmd/testshard ]; then shard="go run ./cmd/testshard -first 160 $TEST_SHARD"; fi; \
+      case "$TEST_SHARD" in 1/*) ;; *) platforms="" ;; esac; \
+    fi; \
+    for p in $platforms; do \
       GOOS=${p%/*} GOARCH=${p#*/} nice -n 19 go build -trimpath -ldflags="$ldflags" -o /out/host/intelligence-${p%/*}-${p#*/} ./cmd/intelligence & pids="$pids $!"; \
     done; \
-    TEST_DATABASE_URL="postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable" go test -tags=lint -count=1 -trimpath \
+    TEST_DATABASE_URL="postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable" $shard go test -tags=lint -count=1 -trimpath \
       ./internal/db ./internal/dbtest ./internal/web ./internal/preflight ./internal/devbox \
       ./deploy/devbox ./internal/hostwatch ./internal/fleet ./internal/scheduler ./...; \
     echo "test Postgres tmpfs used: $(du -sk /run/pgtest | cut -f1) KiB"; \
     su postgres -c "pg_ctl -D /run/pgtest/data -m fast stop >/dev/null"; \
     for pid in $pids; do wait "$pid"; done; \
+    [ -z "$TEST_SHARD" ] || exit 0; \
     cp "/out/host/intelligence-$(go env GOOS)-$(go env GOARCH)" /out/intelligence; \
     touch /tests-passed
 # the test stage, and so the image, needs the type check to have passed; it ran beside the tests

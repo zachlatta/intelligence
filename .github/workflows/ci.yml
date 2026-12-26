@@ -90,13 +90,18 @@ jobs:
   # where sha256sum, sed, grep, tar and find are BusyBox's. A GNU-only option in a script a test
   # runs passes the job above and fails here, before it reaches main and stops every deploy.
   docker-test:
+    # Its tests in shards too. Production's build passes no TEST_SHARD and runs them all in one.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: the Dockerfile's test stage (make test-docker)
-        run: docker build --target test .
+        run: docker build --target test --build-arg TEST_SHARD=${{ matrix.shard }}/3 --output type=cacheonly .
   # Secrets anywhere in history, not only in the files internal/hygiene checks.
   secrets:
     runs-on: ubuntu-latest

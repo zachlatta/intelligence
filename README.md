@@ -9000,8 +9000,11 @@ this host's own containers, networks, runner configuration and run fence are unc
 The image build runs the suite again in the Dockerfile's `test` stage, on Alpine, where
 `sha256sum`, `sed`, `grep`, `tar`, `find` and the other tools are BusyBox's, not GNU's. A test that
 runs a shell script can pass on a GNU host and fail there, and then no image is built and nothing
-deploys. CI runs that stage as its own job (`docker build --target test .`, which `make test-docker`
-runs under the host's full-suite lock), so such a failure fails the branch. The stage bind-mounts
+deploys. CI runs that stage too (`docker build --target test .`, which `make test-docker`
+runs under the host's full-suite lock), so such a failure fails the branch. CI runs it in 3 jobs, each
+with one shard of the tests (`--build-arg TEST_SHARD=2/3`) and no image to export. Without that
+argument, as in production, a build runs every test; with it, a build never makes `/tests-passed`,
+which the image needs (`TestOnlyTheWholeSuiteMakesTheImage`). The stage bind-mounts
 the Go toolchain, the module cache and the source, each from a stage of its own (`go`, `modules`,
 `source`), rather than copying them. Its throwaway Postgres is tuned like
 `scripts/with-test-postgres`'s (data on a tmpfs mount, durability off;
