@@ -336,6 +336,10 @@ func (r *Registry) AccountPrivate(ctx context.Context, host string) (*hostclient
 			WHERE p.account_id = me.account_id
 			UNION ALL
 			SELECT e.secret_name FROM secret_events e, me WHERE e.account_id = me.account_id
+			  -- Git credentials, proxy reads and pushes, and even denied fetches can name
+			  -- a repository. Match the broker's normalized address, as preflight does.
+			  AND NOT (e.secret_name COLLATE "C" ~ '^github[.]com/[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}$'
+			           AND e.secret_name !~ '(/[.]{1,2}|[.]git)$')
 		) names
 		WHERE btrim(coalesce(name, '')) <> ''
 		ORDER BY name

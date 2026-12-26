@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -27,6 +28,37 @@ func storeT(t *testing.T, r *Registry, b hostclient.TranscriptBatch) {
 	t.Helper()
 	if err := r.StoreTranscript(ctx, b, time.Now()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAccountPrivateOmitsGitHubRepositories(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	dbtest.Reader(t, d, "host-1")
+	_, err := d.Owner.Exec(ctx, `INSERT INTO secret_events (account_id, kind, delivery, secret_name)
+		SELECT account_id, kind, delivery, name FROM host_keys CROSS JOIN (VALUES
+			('mint', 'credential_helper', 'github.com/example-org/widgets'),
+			('fetch', 'credential_helper', 'github.com/example-org/widgets'),
+			('fetch', 'proxy', 'github.com/example-org/tools'),
+			('deny', 'proxy', 'github.com/example-org/other'),
+			('deny', '', 'github.com/example-org/denied'),
+			('fetch', 'proxy', 'billing/API_KEY'),
+			('fetch', 'proxy', 'github.com/TOKEN'),
+			('fetch', 'proxy', 'github.com/example-org/widgets/TOKEN'),
+			('fetch', 'exec_env', 'build/SIGNING_KEY'),
+			('fetch', 'tmpfs_file', 'app/CONFIG')
+		) AS e(kind, delivery, name) WHERE host = 'host-1'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := New(d.Owner).AccountPrivate(ctx, "host-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"app/CONFIG", "billing/API_KEY", "build/SIGNING_KEY", "github.com/TOKEN", "github.com/example-org/widgets/TOKEN"}
+	slices.Sort(got.Secrets)
+	if !reflect.DeepEqual(got.Secrets, want) {
+		t.Errorf("secret names = %q, want %q", got.Secrets, want)
 	}
 }
 

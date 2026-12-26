@@ -129,6 +129,15 @@ const idMin = 8
 // production rather than made up for a test.
 const productionWindow = 30 * 24 * time.Hour
 
+// Older secret-names files include GitHub addresses from the broker's audit log.
+// Match only the form secretbroker.normalizeRepo writes. Private owner/name
+// pairs are checked independently through the private repositories list.
+var githubRepo = regexp.MustCompile(`^github\.com/[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}$`)
+
+func brokerRepo(n string) bool {
+	return githubRepo.MatchString(n) && !strings.HasSuffix(n, "/.") && !strings.HasSuffix(n, "/..") && !strings.HasSuffix(n, ".git")
+}
+
 // scanner is what o says must not be published. A word that tree (the public repository as
 // published: the base, or HEAD for a hook; "" for none) already holds is an ordinary word there, or
 // a public repository sharing a private fork's name, that every edit of a line holding it would
@@ -161,7 +170,7 @@ func (o Options) scanner(g gitRunner, tree string) scanner {
 	for _, n := range o.Secrets {
 		n = strings.TrimSpace(n)
 		// a name with spaces ("Stripe key") is prose, not a catalog entry's name
-		if n == "" || strings.ContainsAny(n, " \t") || containsFold(s.secrets, n) {
+		if n == "" || strings.ContainsAny(n, " \t") || brokerRepo(n) || containsFold(s.secrets, n) {
 			continue
 		}
 		if group, name, ok := strings.Cut(n, "/"); ok && group != "" && name != "" || distinctive(n) && !published(g, tree, n) {

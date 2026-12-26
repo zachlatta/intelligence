@@ -245,6 +245,26 @@ func TestGitMergeSubjectNamingAWorkflowBranchIsNotRefused(t *testing.T) {
 	wantOK(t, run(t, o), CheckPrivate)
 }
 
+func TestHookIgnoresGitHubRepositoriesInSecretNames(t *testing.T) {
+	r := newRepo(t)
+	o := fleetOpts(r)
+	secrets := []string{"billing/API_KEY", "github.com/TOKEN", "github.com/example-org/widgets/TOKEN",
+		"other.example/org/repo", "github.com/-org/repo", "github.com/org/..", "github.com/org/repo.git"}
+	o.Secrets = append(secrets, "github.com/example-org/widgets", "github.com/example-org/example-private")
+	r.write("main.go", "package main\n\nimport \"github.com/example-org/widgets/internal/app\"\n")
+	r.git("add", ".")
+	res, err := Hook(context.Background(), o, HookPreCommit, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOK(t, res, CheckPrivate)
+	wantProblem(t, hookMsg(t, o, "See github.com/example-org/example-private/pkg"), CheckPrivate,
+		"commit message:1", `private repository "example-org/example-private"`)
+	for _, name := range secrets {
+		wantProblem(t, hookMsg(t, o, name), CheckPrivate, "commit message:1", `secret name "`+name+`"`)
+	}
+}
+
 // A name in the account's secret catalog (a --secret ask's or a secret slot's, such as a
 // group/NAME pair) is refused, never its value, which no one here has: a group/NAME pair always,
 // a bare name unless the published repository already holds it. A name with spaces is prose.
