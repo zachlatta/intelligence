@@ -193,6 +193,12 @@ func TestOwnerOnlySignoffStaysTheOwnersThroughAHold(t *testing.T) {
 		t.Fatalf("owner's approval with a hold = %d %s", rec.Code, rec.Body)
 	}
 	g.refusesAgents("money", workflow.Waiting)
+	if err := g.h.(*testServer).srv.botEngine.Pass(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if countRows(t, g.d, `SELECT count(*) FROM notification_events WHERE card_id=$1 AND kind='workflow_ask' AND card_closed_at IS NOT NULL`, g.run) != 1 || needOf(needsRows(t, g.h), g.run) != nil {
+		t.Fatal("the approved ask survived its hold")
+	}
 
 	if rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+other+"/cancel", `{}`, sameOriginFetch); rec.Code/100 != 2 {
 		t.Fatalf("cancel = %d %s", rec.Code, rec.Body)

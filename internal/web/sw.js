@@ -220,15 +220,30 @@ self.addEventListener("install", (event) => {
 // The app asks for the static page to be kept, once it has nothing better to do.
 self.addEventListener("message", (event) => {
   const ev = /** @type {any} */ (event);
+  if (ev.data?.type === "confirm-card-close") ev.waitUntil(confirmCardClose());
   if (ev.data?.type === "shell" && typeof caches !== "undefined") ev.waitUntil(refreshShell());
 });
 
+// A page can be newer than its controller. The worker itself confirms
+// the capability, for the device already subscribed to this account.
+const worker = /** @type {ServiceWorkerGlobalScope} */ (/** @type {unknown} */ (self));
+async function confirmCardClose() {
+  try {
+    if (!worker.registration.getNotifications || !worker.registration.pushManager) return;
+    const sub = await worker.registration.pushManager.getSubscription();
+    if (sub) await fetch("/api/push-subscriptions/card-close", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint: sub.endpoint }),
+    });
+  } catch { /* Offline. The account page can ask the active worker again. */ }
+}
+
 // Navigation preload: the browser sends a page's request while this worker starts, rather than
 // after, so a navigation does not wait for the worker to boot before it reaches the server.
-self.addEventListener("activate", (event) => {
+worker.addEventListener("activate", (event) => {
   const reg = /** @type {any} */ (self).registration;
   const preload = reg && reg.navigationPreload;
-  event.waitUntil(Promise.all([self.clients.claim(), preload ? preload.enable() : Promise.resolve()]));
+  event.waitUntil(Promise.all([self.clients.claim(), confirmCardClose(), preload ? preload.enable() : Promise.resolve()]));
 });
 
 self.addEventListener("fetch", (event) => {
@@ -304,13 +319,53 @@ function openPath(raw) {
   });
 }
 
-self.addEventListener("push", (event) => {
+// Web Push can deliver a close first. Persist keys for longer than the
+// one-day push TTL, including across restarts. Keep them out of shell data.
+const CARD_CACHE = "intelligence-card-notices-v1";
+const CARD_INDEX = "/__closed_cards";
+const closedCards = new Map();
+let delivery = Promise.resolve();
+
+async function handleCardPush(keys, key, show) {
+  const cache = typeof caches !== "undefined" ? await caches.open(CARD_CACHE).catch(() => null) : null;
+  const old = await cache?.match(CARD_INDEX).catch(() => null);
+  const records = old ? await old.json().catch(() => ({})) : {};
+  if (keys) {
+    const now = Date.now();
+    const cutoff = now - 2 * 86400000;
+    for (const [id, time] of closedCards) if (time < cutoff) closedCards.delete(id);
+    for (const id of Object.keys(records)) if (records[id] < cutoff) delete records[id];
+    const exact = new Set(keys.filter((id) => typeof id === "string" && /^(event|digest):[0-9]+$/.test(id)));
+    for (const id of exact) {
+      records[id] = now;
+      closedCards.set(id, now);
+    }
+    await cache?.put(CARD_INDEX, new Response(JSON.stringify(records))).catch(() => {});
+    for (const notice of await worker.registration.getNotifications()) {
+      if (exact.has(notice.data?.cardKey)) notice.close();
+    }
+    return;
+  }
+  if (key && (records[key] || closedCards.has(key))) return;
+  if (key && worker.registration.getNotifications) {
+    const visible = await worker.registration.getNotifications().catch(() => []);
+    if (visible.some((notice) => notice.data?.cardKey === key)) return;
+  }
+  await show();
+}
+
+worker.addEventListener("push", (event) => {
+  let key = "";
+  /** @type {string[] | undefined} */
+  let closing;
   /** @type {{title: string, body: string, url: string, tag?: string, actions: {action: string, title: string, url: string}[]}} */
   let payload = { title: "Intelligence", body: "", url: "/", actions: [] };
   if (event.data) {
     try {
       const parsed = event.data.json();
       if (parsed && typeof parsed === "object") {
+        if (Array.isArray(parsed.closeCards)) closing = parsed.closeCards;
+        if (typeof parsed.cardKey === "string") key = parsed.cardKey;
         payload = {
           title: typeof parsed.title === "string" && parsed.title ? parsed.title : "Intelligence",
           body: typeof parsed.body === "string" ? parsed.body : "",
@@ -324,16 +379,20 @@ self.addEventListener("push", (event) => {
       if (text) payload.body = text;
     }
   }
-  event.waitUntil(
-    self.registration.showNotification(payload.title, {
+  const show = () => worker.registration.showNotification(payload.title, /** @type {NotificationOptions} */ ({
       body: payload.body,
       icon: "/icon-192.png",
       badge: "/notification-badge.png",
       tag: payload.tag,
       actions: payload.actions.map((a) => ({ action: a.action, title: a.title })),
-      data: { url: payload.url, actions: payload.actions },
-    })
-  );
+      data: { url: payload.url, actions: payload.actions, ...(key ? { cardKey: key } : {}) },
+    }));
+  if (!closing && !key) {
+    event.waitUntil(show());
+    return;
+  }
+  delivery = delivery.catch(() => {}).then(() => handleCardPush(closing, key, show));
+  event.waitUntil(delivery);
 });
 
 self.addEventListener("notificationclick", (e) => {

@@ -30,14 +30,19 @@ func (c *clock) Now() time.Time      { c.mu.Lock(); defer c.mu.Unlock(); return 
 func (c *clock) Add(d time.Duration) { c.mu.Lock(); defer c.mu.Unlock(); c.t = c.t.Add(d) }
 
 type pushed struct {
-	mu   sync.Mutex
-	msgs []webpush.Message
+	mu     sync.Mutex
+	msgs   []webpush.Message
+	closed []string
 }
 
 func (p *pushed) SendAccount(_ context.Context, _ int64, msg webpush.Message) (int, int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.msgs = append(p.msgs, msg)
+	if len(msg.CloseCards) > 0 {
+		p.closed = append(p.closed, msg.CloseCards...)
+	} else {
+		p.msgs = append(p.msgs, msg)
+	}
 	return 1, 0, nil
 }
 

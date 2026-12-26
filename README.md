@@ -402,7 +402,11 @@ The hierarchy is hosts > workspaces > agents:
   the bot notices the account has read on any device: the notice's own message (`message_id`, or
   what the turn `turn_id` posts after it) is read, not just another chat of the bot. The stream
   tells phones of them (`conversation_read` with `eventIds`), so a notice read elsewhere does not
-  sound there and clears its bubble/notice. An event's `actions` are its
+  sound there and clears its bubble/notice. A settled owner question also closes
+  its exact notices, including emergencies. The server records `card_closed_at`, excludes closed
+  events from both replay paths and sends `card_closed` with the event IDs on the stream. Only
+  subscriptions whose active worker confirmed support receive Web Push close commands.
+  An event's `actions` are its
   buttons (`{action, title, url}`, `url` a same-origin `/api/` route): a run that failed before any
   agent started carries Retry, which the app POSTs, then opens the new run. While an Android
   SSE client is connected with `suppress_phone_web_push = true` and a fresh heartbeat, Android
@@ -6885,7 +6889,7 @@ cannot have it (400), as its two sides would share the checkout. With it on:
   `urgent` (harm or a missed deadline if they do not see it today; also what `--urgency urgent`
   without a reason means). It links to the messages it is about (`--about`, else the turn's own). A
   bot has one open `decision` at a time (an emergency one goes past it, below); the next is `waiting`, and is posted once the owner answers or
-  dismisses that one, or the bot takes it back (`--withdraw <post id>`), or the request it is about is settled. A
+  dismisses that one, or the bot takes it back (`--withdraw <post id>` with an optional `--why <reason>`), or the request it is about is settled. A
   goal that needs input asks in the same way.
 - *A decision about a request that waits by itself* (`internal/bot/post_requests.go`): a proposal, a permission
   request or a run at its sign-off. The bot names it with `--request <id>` (400 for what is no whole id or goes with
@@ -7560,7 +7564,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
 | `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` proxy for app-visible read-only tools (`query` for Intelligence via read-only `/api/sql`, or PDW tools verified as `readOnlyHint` + `visibility: ["app"]`) |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
-| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?}`, or `{"withdraw"}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; `request` is the id of the proposal, permission request or run at its sign-off that a `decision` is about; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary, 1 urgent and 1 emergency a turn (429); `emergency` needs `allow_emergency_notices` (403) |
+| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?}`, or `{"withdraw", "withdrawReason"?}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; `request` is the id of the proposal, permission request or run at its sign-off that a `decision` is about; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary, 1 urgent and 1 emergency a turn (429); `emergency` needs `allow_emergency_notices` (403) |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
 | `GET /api/bot-turns/{id}/owner-profile`, `POST` `{"op": "get"\|"append"\|"write"\|"note"\|"dismiss", ...}` | the turn's host | About you: any bot reads it; the primary bot appends (`text`, `reason`), writes (`content`, `expectSha256`, `reason`), both with `evidenceMessage`? and `notes`? (a pending note is needed unless the turn answers only the owner), and dismisses `notes`; any other bot leaves a `note` (`text`, `ownerMessage`?), in a turn that answers only the owner. 403 when it does not rest on the owner's own words (About you, above) |
 | `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |

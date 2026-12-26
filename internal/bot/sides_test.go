@@ -557,6 +557,48 @@ func TestAGoalsQuestionIsAnsweredInTheMainChat(t *testing.T) {
 	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE goal_id = $1 AND status = 'withdrawn'`, g.ID); n != 1 {
 		t.Error("the question of a goal that is over is still open")
 	}
+	if n := f.count(`SELECT count(DISTINCT e.card_post_id) FROM notification_events e JOIN bot_owner_posts p ON p.id=e.card_post_id WHERE p.goal_id=$1 AND e.card_closed_at IS NOT NULL`, g.ID); n != 3 {
+		t.Errorf("closed %d round notices, want 3", n)
+	}
+}
+
+func TestCardNoticeGoal(t *testing.T) {
+	t.Parallel()
+	for _, how := range []string{"paused", "completed", "canceled", "withdrawn", "joined", "archived"} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			b := f.onBot("helper", "Helper")
+			g := f.askingGoal(b, "Sort seeds", "", "Which tray?")
+			post := f.openPost(b)
+			const owners = "SELECT count(*) FROM bot_messages WHERE origin_class='owner' AND role='user'"
+			before := f.count(owners)
+			switch how {
+			case "withdrawn":
+				f.exec(`UPDATE bot_owner_posts SET status='withdrawn',closed_at=now() WHERE id=$1`, post)
+			case "archived":
+				f.exec(`UPDATE bots SET status='archived',deleted_at=now() WHERE id=$1`, b.ID)
+			case "joined":
+				f.exec(`UPDATE bot_owner_posts SET goal_turn_id=turn_id,turn_id=NULL WHERE id=$1`, post)
+				f.exec(`UPDATE bot_goals SET status='paused' WHERE id=$1`, g.ID)
+			default:
+				f.exec(`UPDATE bot_goals SET status=$2 WHERE id=$1`, g.ID, how)
+			}
+			f.pass()
+			if f.count(owners) != before {
+				t.Fatal("manufactured an owner reply")
+			}
+			if n := f.count(`SELECT count(*) FROM notification_events WHERE card_post_id=$1 AND card_closed_at IS NULL`, post); (n == 1) != (how == "joined") {
+				t.Fatalf("%d open alerts", n)
+			}
+			if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE id=$1 AND status='posted'`, post); (n == 1) != (how == "joined") {
+				t.Fatalf("%d open posts", n)
+			}
+			if n := f.count(`SELECT count(*) FROM needs_you WHERE kind='goal' AND id=$1`, g.ID); (n == 1) != (how == "withdrawn") {
+				t.Fatalf("%d goal questions", n)
+			}
+		})
+	}
 }
 
 func (f *engineFixture) askGoalAgain(b Bot, g Goal, question string) Goal {

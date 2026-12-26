@@ -7,7 +7,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
-// askingGoal makes a goal of bot b that waits on the owner's answer to question.
+// askingGoal checkpoints a question for the owner. A delegated proposal must pause it first.
 func (f *engineFixture) askingGoal(b Bot, title, thread, question string) Goal {
 	f.t.Helper()
 	g, err := f.s.CreateGoal(f.ctx, f.ann, owner, b.ID, CreateGoalInput{Title: title, Objective: title, ThreadID: thread})
@@ -19,6 +19,10 @@ func (f *engineFixture) askingGoal(b Bot, title, thread, question string) Goal {
 			f.t.Fatal(err)
 		}
 	}, "")
+	if f.count(`SELECT count(*) FROM workflow_proposal_bot_waits
+		WHERE account_id=$1 AND strpos($2, '/workflow-proposals/' || proposal_id)>0`, f.ann, question) > 0 {
+		return f.goal(b, g.ID, GoalPaused)
+	}
 	return f.goal(b, g.ID, GoalNeedsInput)
 }
 

@@ -360,6 +360,21 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 	return tryRetryFailedAlertTx(ctx, tx, account, t, why, providerErr, UrgencyNormal, now)
 }
 
+// failureCardTx distinguishes a failed owner message from routine, goal
+// and peer work. Reuse the card's answer, retry and archival predicates.
+func failureCardTx(ctx context.Context, tx pgx.Tx, t Turn) (id string, settled bool, err error) {
+	if t.Kind != "message" {
+		return "", false, nil
+	}
+	var owner, open bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM bot_messages WHERE turn_id=$1 AND role='user' AND origin_class='owner'),
+ EXISTS(SELECT 1 FROM needs_you_candidates WHERE kind='failed' AND id=$1)`, t.ID).Scan(&owner, &open)
+	if !owner || err != nil {
+		return "", false, err
+	}
+	return t.ID, !open, nil
+}
+
 // tryRetryFailedAlertTx tries to deliver the failed-retry owner notice at urgency, marking
 // retry_alerted_at only when the notice is actually recorded (or when the bot never notifies).
 func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string, providerErr bool, urgency string, now time.Time) (*pending, error) {
@@ -371,8 +386,19 @@ func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 		_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
 		return nil, err
 	}
+	card, settled, err := failureCardTx(ctx, tx, t)
+	if err != nil {
+		return nil, err
+	}
+	if settled {
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at=$2 WHERE id=$1`, t.ID, now)
+		return nil, err
+	}
 	p, err := retryFailedNoticeTx(ctx, tx, b, t, why, providerErr, urgency, now)
 	if err != nil || p == nil {
+		return nil, err
+	}
+	if err := p.linkCardTx(ctx, tx, "failed", card, ""); err != nil {
 		return nil, err
 	}
 	_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2, start_alerted = true, start_delayed_since = NULL WHERE id = $1`, t.ID, now)

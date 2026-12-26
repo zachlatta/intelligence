@@ -52,6 +52,9 @@ func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName 
 	if _, err := tx.Exec(ctx, `UPDATE bots SET status = 'archived', is_primary = false, deleted_at = $2, updated_at = $2 WHERE id = $1`, botID, now); err != nil {
 		return nil, err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET status='withdrawn',closed_at=$2 WHERE bot_id=$1 AND reason='decision' AND status IN ('waiting','posted')`, botID, now); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3
 		WHERE bot_id = $1 AND status IN ('queued', 'starting', 'running')`, botID, actorName, now); err != nil {
 		return nil, err

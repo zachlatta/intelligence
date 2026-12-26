@@ -71,7 +71,7 @@ func (e *Engine) pushBestEffort(ctx context.Context, items ...pendingPush) {
 // ONLY when the event was recorded cleanly, so callers know whether it is safe to suppress
 // duplicate Android Chrome Web Push. It works in a savepoint, so a
 // failed lookup or insert is logged and rolled back without aborting the caller's transaction.
-func (e *Engine) recordRunNotification(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg webpush.Message) bool {
+func (e *Engine) recordRunNotification(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg *webpush.Message) bool {
 	if accountID == 0 {
 		return false
 	}
@@ -92,12 +92,12 @@ func (e *Engine) recordRunNotification(ctx context.Context, tx pgx.Tx, accountID
 	return emitted
 }
 
-func (e *Engine) recordRunNotificationIn(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg webpush.Message) (bool, error) {
+func (e *Engine) recordRunNotificationIn(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg *webpush.Message) (bool, error) {
 	convTitle := webpush.PlainTitle(label)
 	if convTitle == "" {
 		convTitle = "Workflow run"
 	}
-	if _, err := webpush.RecordEvent(ctx, tx, accountID, webpush.NotificationEvent{
+	event, err := webpush.RecordEvent(ctx, tx, accountID, webpush.NotificationEvent{
 		Kind:              kind,
 		ConversationID:    "workflow-" + runID,
 		ConversationTitle: clipRunes(convTitle, 60),
@@ -107,8 +107,15 @@ func (e *Engine) recordRunNotificationIn(ctx context.Context, tx pgx.Tx, account
 		Tag:               msg.Tag,
 		Actions:           msg.Actions,
 		CreatedAt:         e.Now(),
-	}); err != nil {
+	})
+	if err != nil {
 		return false, err
+	}
+	if kind == "workflow_ask" {
+		msg.CardKey, err = webpush.LinkCard(ctx, tx, accountID, event, "run", runID, "")
+		if err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }

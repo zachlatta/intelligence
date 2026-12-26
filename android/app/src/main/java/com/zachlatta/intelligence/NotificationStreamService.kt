@@ -283,10 +283,14 @@ class NotificationStreamService : Service() {
                                             coordinator.onNotificationEvent(ev)
                                         }
                                     }
-                                    "conversation_read" -> {
+                                    "conversation_read", "card_closed" -> {
                                         val readEv = SseParser.parseConversationReadEvent(frame.data)
                                         if (readEv != null) {
-                                            coordinator.onConversationReadElsewhere(readEv.conversationId, readEv.eventIds)
+                                            if (frame.event == "card_closed") {
+                                                coordinator.onCardClosed(readEv.conversationId, readEv.eventIds)
+                                            } else {
+                                                coordinator.onConversationReadElsewhere(readEv.conversationId, readEv.eventIds)
+                                            }
                                         }
                                     }
                                     "unread_replay" -> {

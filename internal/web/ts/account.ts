@@ -403,6 +403,7 @@ if (mcpCreate && mcpSecret && mcpValue && mcpOut && mcpTokens && mcpUrl) {
         const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
         await navigator.serviceWorker.ready;
         currentSub = await reg.pushManager.getSubscription();
+        if (currentSub) reg.active?.postMessage({ type: "confirm-card-close" });
         renderState();
       } catch (err) {
         toggle!.disabled = true;
@@ -447,6 +448,7 @@ if (mcpCreate && mcpSecret && mcpValue && mcpOut && mcpTokens && mcpUrl) {
             throw new Error(await res.text());
           }
           currentSub = sub;
+          reg.active?.postMessage({ type: "confirm-card-close" });
           setMsg("Notifications enabled on this device.", false);
         }
         renderState();

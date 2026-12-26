@@ -36,7 +36,7 @@ func (e *Engine) recordFailureAlert(ctx context.Context, tx pgx.Tx, r run, errMs
 	if r.nothingRan() {
 		p = nothingRanPush(r.Account, r.ID, label, errMsg)
 	}
-	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_failed", label, p.msg)
+	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_failed", label, &p.msg)
 	if e.Push != nil {
 		addPush(ctx, p)
 	}

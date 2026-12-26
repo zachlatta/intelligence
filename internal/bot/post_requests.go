@@ -38,13 +38,7 @@ var requestLinkRe = regexp.MustCompile(`(?i)/(?:workflow-proposals/|workflow-run
 // Check before either a chat post or a phone notice is written. A direct
 // notice can bypass postRequestTx, and an explicit id can accompany other links.
 func proposalNoticeHeldTx(ctx context.Context, tx pgx.Tx, account int64, named, text string) (bool, error) {
-	var ids []string
-	if id := strings.ToLower(strings.TrimSpace(named)); uuidRe.MatchString(id) {
-		ids = append(ids, id)
-	}
-	for _, m := range requestLinkRe.FindAllStringSubmatch(text, -1) {
-		ids = append(ids, m[1])
-	}
+	ids := proposalNoticeIDs(named, text)
 	if len(ids) == 0 {
 		return false, nil
 	}
@@ -52,6 +46,17 @@ func proposalNoticeHeldTx(ctx context.Context, tx pgx.Tx, account int64, named, 
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_proposal_bot_waits
  WHERE account_id=$1 AND proposal_id=ANY($2::uuid[]))`, account, ids).Scan(&held)
 	return held, err
+}
+
+func proposalNoticeIDs(named, text string) []string {
+	var ids []string
+	if id := strings.ToLower(strings.TrimSpace(named)); uuidRe.MatchString(id) {
+		ids = append(ids, id)
+	}
+	for _, m := range requestLinkRe.FindAllStringSubmatch(text, -1) {
+		ids = append(ids, m[1])
+	}
+	return ids
 }
 
 // requestsSQL is account $1's requests with ids $2, and what became of each, empty while it waits for the owner.
@@ -167,6 +172,10 @@ func moveGroupPostsTx(ctx context.Context, tx pgx.Tx, b Bot) error {
 
 // settledWords says what became of the request of a post that closed with it (ownerPost.Outcome).
 func (p ownerPost) settledWords() string {
+	return p.Request.settledWords(p.Outcome)
+}
+
+func (q postRequest) settledWords(outcome string) string {
 	did := map[string]string{
 		"approved":  "was approved",
 		"not_now":   "was not approved: not now",
@@ -175,8 +184,8 @@ func (p ownerPost) settledWords() string {
 		"expired":   "expired before the owner decided",
 		"stale":     "is out of date: what it would change has changed since",
 		"canceled":  "ended: the run was canceled",
-	}[p.Outcome]
-	return p.Request.words() + " " + did
+	}[outcome]
+	return q.words() + " " + did
 }
 
 // toldByRequest is how long a goal waits to hear of its request from what settled it (workflow's TellAskers,

@@ -16,6 +16,10 @@ import (
 // next_round_after has passed (calling wakeIn when one is due soon). A goal the bot made itself
 // waits for the turn that made it, which may still be at work on it.
 func (e *Engine) advanceGoals(ctx context.Context) error {
+	var errs []error
+	if err := e.advanceProposalGoals(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	now := e.Store.now()
 	// 1. Promote oldest queued goal for active bots without an active/auditing goal.
 	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT g.bot_id::text, g.account_id
@@ -37,7 +41,6 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var errs []error
 	for _, ref := range toPromote {
 		if err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 			if err := lockBot(ctx, tx, ref.botID); err != nil {
@@ -240,16 +243,6 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		}
 	}
 
-	// alertOwner tells the owner of something the goal needs them for: the turn's messages count as
-	// unread even when its notice is held back or the turn already sent one.
-	alertOwner := func(title, body string) error {
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET asked_owner = true WHERE id = $1`, t.ID); err != nil {
-			return err
-		}
-		p, err := turnNoticeTx(ctx, tx, b, t.ID, g.ThreadID, "bot_alert", title, body, now)
-		pushes = addPending(pushes, p)
-		return err
-	}
 	pauseGoal := func(reason, eventKind, noticeMsg string) error {
 		unansweredOwner, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
 		if err != nil {
@@ -481,8 +474,12 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		}
 		if told != toldNobody {
 			pushes = addPending(pushes, p)
-		} else if err := alertOwner(b.Name+": goal completed", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(cpSummary, 240)))); err != nil {
-			return false, nil, false, err
+		} else {
+			p, err := goalAlertTx(ctx, tx, b, t, g, b.Name+": goal completed", cpSummary, now)
+			if err != nil {
+				return false, nil, false, err
+			}
+			pushes = addPending(pushes, p)
 		}
 		promoted, err := promoteNextGoalTx(ctx, tx, account, g.BotID, now)
 		if err != nil {
@@ -493,41 +490,24 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 	case GoalDecisionNeedsInput:
 		g.RoundCount++
 		blocked := cmp.Or(strings.TrimSpace(cpReason), cpSummary)
-		if _, err := tx.Exec(ctx, `UPDATE bot_goals
-			SET status = 'needs_input', round_count = $2, blocked_reason = $3, next_round_after = NULL, updated_at = $4
-			WHERE id = $1::uuid`, g.ID, g.RoundCount, clipText(blocked, maxGoalProgressBytes), now); err != nil {
-			return false, nil, false, err
-		}
-		if err := insertGoalEventTx(ctx, tx, account, g.ID, g.BotID, t.ID, g.RoundCount, "needs_input", GoalDecisionNeedsInput, true, blocked, cpSummary, now); err != nil {
-			return false, nil, false, err
-		}
-		if !t.Replied {
-			msg := fmt.Sprintf("Goal `%s` (**%s**) needs your input: %s", g.ID[:8], g.Title, blocked)
-			if err := postGoalNoticeMessageTx(ctx, tx, account, g, t.ID, msg, now); err != nil {
-				return false, nil, false, err
-			}
-		}
-		if b.OwnerMain && g.ThreadID != b.DefaultThreadID {
-			p, err := goalAsksTx(ctx, tx, b, t, g, blocked, now)
-			if err != nil {
-				return false, nil, false, err
-			}
-			return true, addPending(pushes, p), false, publish(ctx, tx, account, g.BotID)
-		}
-		held, err := proposalNoticeHeldTx(ctx, tx, account, "", g.Title+"\n"+blocked)
+		id, err := goalReviewTx(ctx, tx, account, t, g.Title+"\n"+blocked)
 		if err != nil {
 			return false, nil, false, err
 		}
-		if held {
-			return true, pushes, false, publish(ctx, tx, account, g.BotID)
+		if id != "" {
+			// Defer the question until review ends. Even the
+			// needs_input state itself would publish a card in Needs you.
+			if _, err := tx.Exec(ctx, `UPDATE bot_goals SET status='paused', pause_reason='proposal_review',
+				round_count=$2, next_round_after=NULL, updated_at=$3 WHERE id=$1`, g.ID, g.RoundCount, now); err != nil {
+				return false, nil, false, err
+			}
+			if err := insertGoalEventTx(ctx, tx, account, g.ID, b.ID, t.ID, g.RoundCount, "paused", decision, true, id, "Waiting for proposal review", now); err != nil {
+				return false, nil, false, err
+			}
+			return true, nil, false, publish(ctx, tx, account, b.ID)
 		}
-		if err := goalNoteTx(ctx, tx, b, g, "Needs your input on", blocked, now); err != nil {
-			return false, nil, false, err
-		}
-		if err := alertOwner(b.Name+": needs your input", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(blocked, 240)))); err != nil {
-			return false, nil, false, err
-		}
-		return true, pushes, false, publish(ctx, tx, account, g.BotID)
+		out, err := askGoalQuestionTx(ctx, tx, b, t, g, blocked, cpSummary, now)
+		return true, out, false, err
 	}
 	return false, nil, false, nil
 }

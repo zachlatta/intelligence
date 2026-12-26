@@ -54,10 +54,11 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/hosts/{host}/commands":     {Trail: "audit_events"},
 
 	// --- Connected devices (Web Push) ---
-	"POST /api/push-subscriptions":        {Trail: "audit_events"},
-	"DELETE /api/push-subscriptions":      {Trail: "audit_events"},
-	"DELETE /api/push-subscriptions/{id}": {Trail: "audit_events"},
-	"POST /api/push-subscriptions/test":   {ExemptReason: "sends a test notification without changing account configuration"},
+	"POST /api/push-subscriptions":            {Trail: "audit_events"},
+	"DELETE /api/push-subscriptions":          {Trail: "audit_events"},
+	"DELETE /api/push-subscriptions/{id}":     {Trail: "audit_events"},
+	"POST /api/push-subscriptions/card-close": {ExemptReason: "worker capability signal for an existing device, no enrollment or permission change"},
+	"POST /api/push-subscriptions/test":       {ExemptReason: "sends a test notification without changing account configuration"},
 
 	// --- Agent approval tokens ---
 	"POST /api/agent-tokens":                        {Trail: "audit_events"},

@@ -218,6 +218,33 @@ class AlertCoordinatorTest {
     }
 
     @Test
+    fun closingAnOlderCardLeavesANewerAlertRinging() {
+        val h = Harness()
+        h.coordinator.onNotificationEvent(h.urgentEvent(4))
+        h.coordinator.onNotificationEvent(h.urgentEvent(5, body = "Another question"))
+        h.coordinator.onCardClosed("bot-1", setOf(4L))
+        assertEquals(listOf(5L), h.store.allPending().map { it.eventId })
+        assertTrue(h.sink.cancelled.isEmpty())
+        assertEquals(1, h.scheduler.silenceTimers.size)
+    }
+
+    @Test
+    fun explicitClosureIncludesEmergencyAndIgnoresLateCopies() {
+        val h = Harness()
+        h.coordinator.onNotificationEvent(h.emergencyEvent(101))
+        h.coordinator.onNotificationEvent(h.normalEvent(102))
+        h.coordinator.onCardClosed("bot-1", setOf(101L, 103L))
+        h.coordinator.onCardClosed("bot-1", setOf(101L))
+        assertEquals(1, h.sink.alarmPosts().size)
+        h.appStartsAnew()
+        h.coordinator.onNotificationEvent(h.emergencyEvent(103))
+        h.coordinator.onUnreadReplayEvent(h.emergencyEvent(101))
+        assertEquals(listOf(102L), h.store.allPending().map { it.eventId })
+        assertTrue(h.sink.alarmPosts().isEmpty())
+        assertTrue(h.scheduler.silenceTimers.isEmpty())
+    }
+
+    @Test
     fun quietWindowEdges1059pm1100pm759am800am() {
         val la = ZoneId.of("America/Los_Angeles")
         fun at(h: Int, m: Int) = ZonedDateTime.of(2026, 12, 23, h, m, 0, 0, la).toInstant()

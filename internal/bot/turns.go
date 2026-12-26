@@ -433,12 +433,13 @@ type Notice struct {
 	Urgency string `json:"urgency"`
 
 	// With OwnerMain it is a post in the main chat too, from a turn that works elsewhere (turnPostTx).
-	Reason   string  `json:"reason"`   // decision, asked or urgent: why it needs the owner
-	About    []int64 `json:"about"`    // the messages it is about; the turn's newest when none
-	Asked    int64   `json:"asked"`    // the owner's message it is the outcome of; the turn's own when 0
-	Request  string  `json:"request"`  // the proposal, permission request or run at its sign-off a decision is about (postRequestTx)
-	Withdraw string  `json:"withdraw"` // a post of the bot's it needs answered no more (WithdrawPost), and nothing else
-	PassOn   string  `json:"passOn"`   // a post that the owner's messages of this turn answer (PassAnswerOn), and nothing else
+	Reason         string  `json:"reason"`  // decision, asked or urgent: why it needs the owner
+	About          []int64 `json:"about"`   // the messages it is about; the turn's newest when none
+	Asked          int64   `json:"asked"`   // the owner's message it is the outcome of; the turn's own when 0
+	Request        string  `json:"request"` // the proposal, permission request or run at its sign-off a decision is about (postRequestTx)
+	WithdrawReason string  `json:"withdrawReason,omitempty"`
+	Withdraw       string  `json:"withdraw"` // a post of the bot's it needs answered no more (WithdrawPost), and nothing else
+	PassOn         string  `json:"passOn"`   // a post that the owner's messages of this turn answer (PassAnswerOn), and nothing else
 }
 
 // Notified is what became of a notice: delivered (a notification_events row, and a Web Push)
@@ -527,7 +528,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	}
 	var out Notified
 	var b Bot
-	var formattedTitle, formattedBody, noticeURL string
+	var formattedTitle, formattedBody, noticeURL, cardKey string
 	_, err = s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
 		if b, err = loadBot(ctx, tx, account, t.BotID, false); err != nil {
@@ -571,6 +572,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			return err
 		}
 		thread, msgID := t.ThreadID, int64(0)
+		var cardKind, cardID string
 		if t.Kind == KindComms && reason == ReasonDecision {
 			if err := askInTopicTx(ctx, tx, account, b, *t, title, body, now); err != nil {
 				return err
@@ -581,6 +583,9 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 				return err
 			}
 			out.PostID, out.Post = p.ID, p.Status
+			if reason == ReasonDecision {
+				cardKind, cardID = p.card()
+			}
 			thread, msgID = b.DefaultThreadID, p.Message
 			if err := publish(ctx, tx, account, b.ID); err != nil {
 				return err
@@ -593,6 +598,13 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 				out.Reason = "an earlier decision is still open: this one is posted, and told, once that is answered"
 				return nil
 			}
+		}
+		if reason == ReasonDecision && t.Kind != KindComms && out.PostID == "" {
+			q, err := postRequestTx(ctx, tx, account, n.Request, title+"\n"+body)
+			if err != nil {
+				return err
+			}
+			cardKind, cardID = q.Kind, q.ID
 		}
 		postMsgID := msgID // the turn's own message comes when it ends
 		if msgID == 0 {
@@ -622,6 +634,10 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		if err != nil {
 			return err
 		}
+		cardKey, err = webpush.LinkCard(ctx, tx, account, id, cardKind, cardID, out.PostID)
+		if err != nil {
+			return err
+		}
 		out.Notified, out.EventID = true, id
 		_, err = tx.Exec(ctx, `UPDATE bot_turns
 			SET notify_count = notify_count + 1,
@@ -635,7 +651,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		return out, err
 	}
 	if _, _, perr := s.Push.SendAccount(ctx, account, webpush.Message{Title: formattedTitle, Body: formattedBody, URL: noticeURL,
-		Tag: "bot-" + b.ID, SuppressAndroidBrowserIfSSE: true}); perr != nil {
+		Tag: "bot-" + b.ID, CardKey: cardKey, SuppressAndroidBrowserIfSSE: true}); perr != nil {
 		log.Printf("bot %s: push: %v", b.ID, perr)
 	}
 	return out, nil

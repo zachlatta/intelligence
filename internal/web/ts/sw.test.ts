@@ -53,8 +53,47 @@ function loadWorker(opts: { windows?: unknown[]; opened?: string[]; preload?: bo
     if (!fn) throw new Error("sw.js adds no " + type + " listener");
     return fn;
   };
-  return { on, enabled, fetched };
+  return { on, enabled, fetched, registration: self.registration };
 }
+
+test("only a worker able to close notices confirms its current subscription", async () => {
+  const w = loadWorker();
+  const request = () => new Promise<void>(resolve => {
+    w.on("message")({ data: { type: "confirm-card-close" }, waitUntil: resolve });
+  });
+  w.registration.pushManager = { getSubscription: async () => ({ endpoint: "https://example.com/device" }) };
+  await request();
+  expect(w.fetched).toEqual([]);
+  w.registration.getNotifications = async () => [];
+  await request();
+  expect(w.fetched).toEqual(["/api/push-subscriptions/card-close"]);
+});
+
+test("card close targets an exact notice and survives duplicate delivery and worker restart", async () => {
+  const caches = new Map<string, unknown>();
+  const shown = new Set<any>();
+  async function deliver(payload: object) {
+    const w = loadWorker({caches});
+    w.registration.getNotifications = async () => [...shown];
+    w.registration.showNotification = async (_: string, opts: any) => {
+      const entry = {data: opts.data, close: () => shown.delete(entry)};
+      shown.add(entry);
+    };
+    const waits: Promise<unknown>[] = [];
+    w.on("push")({data:{json:()=>payload},waitUntil:(p: Promise<unknown>)=>waits.push(p)});
+    await Promise.all(waits);
+  }
+  const notice = {title:"Review",tag:"same",cardKey:"event:12"};
+  await deliver(notice);
+  await deliver(notice);
+  expect(shown.size).toBe(1);
+  await deliver({...notice,cardKey:"event:13"});
+  await deliver({closeCards:["event:12","digest:24"]});
+  await deliver({closeCards:["event:12"]});
+  await deliver(notice);
+  await deliver({...notice,cardKey:"digest:24"});
+  expect([...shown].map(n=>n.data.cardKey)).toEqual(["event:13"]);
+});
 
 // the static Bots page and its files, of version v, as the server has them and as a device keeps them
 const V1 = "1111111111111111", V2 = "2222222222222222";

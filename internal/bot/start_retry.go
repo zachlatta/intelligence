@@ -213,9 +213,16 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 	if err != nil {
 		return nil, err
 	}
+	card, settled, err := failureCardTx(ctx, tx, t)
+	if err != nil || settled {
+		return nil, err
+	}
 	p, err := noticeMessageTx(ctx, tx, b, t.ThreadID, turnMessageIDTx(ctx, tx, t.ID), "bot_alert", b.Name+" could not start", body, UrgencyNormal, now)
 	if err != nil || p == nil {
 		return p, err
+	}
+	if err := p.linkCardTx(ctx, tx, "failed", card, ""); err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true, retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
 		return nil, err

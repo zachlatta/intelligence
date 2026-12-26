@@ -255,6 +255,14 @@ func TestASettledRequestClosesItsPost(t *testing.T) {
 			func(r *postRig, id string) {
 				r.owner(http.MethodPost, "/api/workflow-proposals/"+id+"/approve", `{}`, http.StatusOK, nil)
 			}, "approved"},
+		"undone": {func(r *postRig) string {
+			body := map[string]any{"operation": "update", "baseVersion": 1, "input": "", "workflow": json.RawMessage(wfBody(r.t, "Revised plan", workflow.Starting))}
+			return needsProposal(r.t, r.h, r.key, r.wf, "Revise the plan", body, nil)
+		},
+			func(r *postRig, id string) {
+				r.owner(http.MethodPost, "/api/workflow-proposals/"+id+"/approve", `{}`, http.StatusOK, nil)
+				r.owner(http.MethodPost, "/api/workflow-proposals/"+id+"/undo", `{}`, http.StatusOK, nil)
+			}, "approved"},
 		"turned down": {func(r *postRig) string { return r.proposal("Print the garden signs") },
 			func(r *postRig, id string) {
 				r.owner(http.MethodPost, "/api/workflow-proposals/"+id+"/reject", `{"reason":"Not now"}`, http.StatusOK, nil)
@@ -300,6 +308,15 @@ func TestASettledRequestClosesItsPost(t *testing.T) {
 			func(r *postRig, id string) {
 				r.owner(http.MethodPost, "/api/workflow-runs/"+id+"/reply", `{"text":"Make it green first"}`, http.StatusNoContent, nil)
 			}, "answered"},
+		"a sign-off denied": {func(r *postRig) string { return r.signoff("the new gate", "agent-gate") },
+			func(r *postRig, id string) {
+				needsExec(r.t, r.d, `INSERT INTO workflow_run_events(run_id,account_id,kind,at) SELECT id,account_id,'denied',now() FROM workflow_runs WHERE id=$1`, id)
+				needsExec(r.t, r.d, "UPDATE workflow_runs SET status='running' WHERE id=$1", id)
+			}, "not_now"},
+		"a terminated run": {func(r *postRig) string { return r.signoff("the new gate", "agent-gate") },
+			func(r *postRig, id string) {
+				needsExec(r.t, r.d, "UPDATE workflow_runs SET status='failed' WHERE id=$1", id)
+			}, "withdrawn"},
 		"a sign-off canceled": {func(r *postRig) string { return r.signoff("the new gate", "agent-gate") },
 			func(r *postRig, id string) {
 				r.owner(http.MethodPost, "/api/workflow-runs/"+id+"/cancel", `{}`, http.StatusNoContent, nil)
@@ -317,6 +334,7 @@ func TestASettledRequestClosesItsPost(t *testing.T) {
 			if rows := needsRows(t, r.h); len(rows) != 1 || rows[0].ID != id || rows[0].Waiting != 1 {
 				t.Fatalf("rows = %+v, want the request's, and that one more waits", rows)
 			}
+			r.wantNotice(post.EventID, false)
 			c.settle(r, id)
 			if c.want != "expired" { // the clock writes nothing: the engine's next pass sees it
 				if got := r.state(post.PostID); got != "withdrawn "+c.want {
@@ -329,6 +347,10 @@ func TestASettledRequestClosesItsPost(t *testing.T) {
 			r.pass()
 			if got := r.state(post.PostID); got != "withdrawn "+c.want {
 				t.Errorf("the post is %q, want it closed as %s", got, c.want)
+			}
+			r.wantNotice(post.EventID, true)
+			if needOf(needsRows(t, r.h), id) != nil {
+				t.Error("closed card reappeared")
 			}
 			if got := r.state(next.PostID); got != "posted " {
 				t.Errorf("the next decision is %q, want it posted", got)

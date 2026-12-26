@@ -110,34 +110,40 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			return
 		}
 
-		// Each notice read on any device is sent once: all of the past week's on connecting, so a phone
-		// that was offline does not sound for one, then each as it is read.
-		sentReads := []int64{}
-		flushReads := func() error {
-			rows, err := v.pool.Query(ctx, `SELECT conversation_id, array_agg(event_id ORDER BY event_id)
-				FROM notification_event_reads
-				WHERE created_at >= $1 AND event_id <> ALL ($2::bigint[])
-				GROUP BY conversation_id
-				ORDER BY min(event_id)`, a.cfg.Now().Add(-notificationReadWindow), sentReads)
-			if err != nil {
-				return err
-			}
-			type readEvt struct {
-				ConversationID string  `json:"conversationId"`
-				EventIDs       []int64 `json:"eventIds"`
-			}
-			updates, err := pgx.CollectRows(rows, pgx.RowToStructByPos[readEvt])
-			if err != nil {
-				return err
-			}
-			for _, u := range updates {
-				if err := writeSSE(w, flusher, "conversation_read", "", u); err != nil {
+		// Replay the past week on connect and each exact change once while
+		// connected. Settlement also ends emergencies that passive reads leave.
+		changes := func(event, query string) func() error {
+			sent := []int64{}
+			return func() error {
+				rows, err := v.pool.Query(ctx, query, a.cfg.Now().Add(-notificationReadWindow), sent)
+				if err != nil {
 					return err
 				}
-				sentReads = append(sentReads, u.EventIDs...)
+				type change struct {
+					ConversationID string  `json:"conversationId"`
+					EventIDs       []int64 `json:"eventIds"`
+				}
+				updates, err := pgx.CollectRows(rows, pgx.RowToStructByPos[change])
+				if err != nil {
+					return err
+				}
+				for _, u := range updates {
+					if err := writeSSE(w, flusher, event, "", u); err != nil {
+						return err
+					}
+					sent = append(sent, u.EventIDs...)
+				}
+				return nil
 			}
-			return nil
 		}
+		flushReads := changes("conversation_read", `SELECT conversation_id, array_agg(event_id ORDER BY event_id)
+			FROM notification_event_reads
+			WHERE created_at >= $1 AND event_id <> ALL ($2::bigint[])
+			GROUP BY conversation_id ORDER BY min(event_id)`)
+		flushClosed := changes("card_closed", `SELECT conversation_id, array_agg(id ORDER BY id)
+			FROM notification_events
+			WHERE card_closed_at >= $1 AND id <> ALL ($2::bigint[])
+			GROUP BY conversation_id ORDER BY min(id)`)
 
 		// The bot notices still unread, for an app that was just updated. Never a run's: runs have no
 		// read state, so every failed one of the week would come back after each update.
@@ -149,7 +155,7 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 					SELECT DISTINCT ON (ev.conversation_id, ev.urgency, ev.alert_level)
 					       ev.id, ev.kind, ev.conversation_id, ev.conversation_title, ev.title, ev.body, ev.url, ev.tag, ev.urgency, ev.alert_level, ev.created_at, ev.actions
 					FROM notification_events ev
-					WHERE ev.id <= $1
+					WHERE ev.id <= $1 AND ev.card_closed_at IS NULL
 					  AND ev.created_at >= $2
 					  AND ev.conversation_id LIKE 'bot-%'
 					  AND NOT EXISTS (
@@ -198,7 +204,7 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 					coalesce(b.emoji, ''), coalesce(b.slug, '')
 				FROM notification_events e
 				LEFT JOIN bots b ON e.conversation_id = 'bot-' || b.id::text
-				WHERE e.id > $1
+				WHERE e.id > $1 AND e.card_closed_at IS NULL
 				ORDER BY e.id ASC
 				LIMIT $2`, lastID, notificationReplayLimit)
 			if err != nil {
@@ -231,6 +237,9 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			return nil
 		}
 
+		if err := flushClosed(); err != nil {
+			return
+		}
 		if err := flushReads(); err != nil {
 			return
 		}
@@ -257,6 +266,9 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			case <-ctx.Done():
 				return
 			case <-wake:
+				if err := flushClosed(); err != nil {
+					return
+				}
 				if err := flushNew(); err != nil {
 					return
 				}

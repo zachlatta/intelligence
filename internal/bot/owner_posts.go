@@ -130,6 +130,13 @@ func newPostTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, 
 	return p, nil
 }
 
+func (p ownerPost) card() (kind, id string) {
+	if p.Request.ID != "" {
+		return p.Request.Kind, p.Request.ID
+	}
+	return "decision", p.ID
+}
+
 // postItTx puts waiting post p in b's main chat.
 func postItTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, now time.Time) (ownerPost, error) {
 	// Automatic goal questions can arrive before a bot hands off the
@@ -453,12 +460,21 @@ func goalAnsweredTx(ctx context.Context, tx pgx.Tx, goal string, m Message, now 
 // DismissPost closes post id of the account's bot ref names, which the owner will not answer: the next
 // decision need not wait for it. What asked is told in its next turn's prompt; a goal that waited for it is paused.
 func (s *Store) DismissPost(ctx context.Context, account int64, actor Actor, ref, id string) error {
-	return s.closePost(ctx, account, id, PostDismissed, func(tx pgx.Tx) (Bot, error) { return loadBot(ctx, tx, account, ref, true) })
+	return s.closePost(ctx, account, id, PostDismissed, "", func(tx pgx.Tx) (Bot, error) { return loadBot(ctx, tx, account, ref, true) })
 }
 
 // WithdrawPost closes post id of the bot whose turn host is running: it needs the owner no more.
 func (s *Store) WithdrawPost(ctx context.Context, account int64, host, turnID, id string) error {
-	return s.closePost(ctx, account, id, PostWithdrawn, func(tx pgx.Tx) (Bot, error) {
+	return s.WithdrawPostWithReason(ctx, account, host, turnID, id, "")
+}
+
+// WithdrawPostWithReason keeps the bot's optional explanation on the post it took back.
+func (s *Store) WithdrawPostWithReason(ctx context.Context, account int64, host, turnID, id, reason string) error {
+	reason = strings.TrimSpace(reason)
+	if len(reason) > 500 || strings.ContainsRune(reason, 0) {
+		return bad("withdrawal reason must be at most 500 bytes")
+	}
+	return s.closePost(ctx, account, id, PostWithdrawn, reason, func(tx pgx.Tx) (Bot, error) {
 		t, err := lockTurn(ctx, tx, account, turnID)
 		if err != nil {
 			return Bot{}, err
@@ -473,7 +489,7 @@ func (s *Store) WithdrawPost(ctx context.Context, account int64, host, turnID, i
 	})
 }
 
-func (s *Store) closePost(ctx context.Context, account int64, id, status string, bot func(tx pgx.Tx) (Bot, error)) error {
+func (s *Store) closePost(ctx context.Context, account int64, id, status, reason string, bot func(tx pgx.Tx) (Bot, error)) error {
 	id = strings.TrimSpace(id)
 	if !uuidRe.MatchString(id) {
 		return ErrNotFound
@@ -493,7 +509,7 @@ func (s *Store) closePost(ctx context.Context, account int64, id, status string,
 		if p.Status != PostPosted && p.Status != PostWaiting {
 			return conflict("this post was %s already", p.Status)
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET status = $2, closed_at = $3 WHERE id = $1`, p.ID, status, s.now()); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET status = $2, closed_at = $3,withdraw_reason=nullif($4,'') WHERE id = $1`, p.ID, status, s.now(), reason); err != nil {
 			return err
 		}
 		if status == PostDismissed && p.GoalID != "" { // it would wait for ever, with nothing to show for it
@@ -514,9 +530,15 @@ func (s *Store) closePost(ctx context.Context, account int64, id, status string,
 // tendPosts closes the decisions whose request was settled (settlePostsTx) and those of goals that wait for
 // the owner no more, and posts the oldest that waits of each bot with none open, telling the owner.
 func (e *Engine) tendPosts(ctx context.Context) error {
+	// Catch posts left open by an older writer, including waiting decisions.
+	if _, err := e.Store.DB.Exec(ctx, `UPDATE bot_owner_posts p SET status='withdrawn',closed_at=now() FROM bots b
+ WHERE p.bot_id=b.id AND p.reason='decision' AND p.status IN ('waiting','posted')
+ AND (b.deleted_at IS NOT NULL OR NOT b.owner_main)`); err != nil {
+		return err
+	}
 	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT p.bot_id::text, p.account_id FROM bot_owner_posts p JOIN bots b ON b.id = p.bot_id AND b.deleted_at IS NULL
 			LEFT JOIN bot_goals g ON g.id = p.goal_id
-		WHERE p.status = 'posted' AND p.reason = 'decision' AND g.status <> 'needs_input'
+		WHERE p.status IN ('posted','waiting') AND p.reason = 'decision' AND g.status <> 'needs_input'
 		   OR p.status = 'waiting' AND NOT EXISTS (SELECT 1 FROM workflow_proposal_bot_waits w WHERE w.proposal_id=p.request_id)
               AND NOT EXISTS (SELECT 1 FROM bot_owner_posts o WHERE o.bot_id = p.bot_id AND o.reason = 'decision' AND o.status = 'posted')
 		   OR p.request_id IS NOT NULL AND p.status IN ('waiting', 'posted') AND owner_request_outcome(p.request_kind, p.request_id, p.request_ask_id) <> ''
@@ -578,6 +600,10 @@ func (s *Store) tendPostsTx(ctx context.Context, tx pgx.Tx, account int64, id st
 	if err != nil {
 		return nil, err
 	}
+	kind, source := p.card()
+	if err := n.linkCardTx(ctx, tx, kind, source, p.ID); err != nil {
+		return nil, err
+	}
 	return addPending(nil, n), publish(ctx, tx, account, b.ID)
 }
 
@@ -596,6 +622,11 @@ func goalAsksTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, g Goal, question 
 	if err != nil || p.Status != PostPosted {
 		return nil, err
 	}
-	return turnNoticeMessageTx(ctx, tx, b, t.ID, b.DefaultThreadID, p.Message, "bot_alert", b.Name+": needs your input",
+	notice, err := turnNoticeMessageTx(ctx, tx, b, t.ID, b.DefaultThreadID, p.Message, "bot_alert", b.Name+": needs your input",
 		fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(question, 240))), now)
+	if err != nil {
+		return nil, err
+	}
+	kind, id := p.card()
+	return notice, notice.linkCardTx(ctx, tx, kind, id, p.ID)
 }

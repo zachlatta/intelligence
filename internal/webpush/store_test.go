@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -148,5 +149,19 @@ func TestStoreUpsertSendAndExpire(t *testing.T) {
 	ok, exp, err = store.SendSubscription(ctx, a2.ID, idA, webpush.Message{Title: "Wrong acct"})
 	if err != nil || ok || exp || hits.Load() != 1 {
 		t.Fatalf("SendSubscription cross-account = (%v, %v, %v), hits=%d", ok, exp, err, hits.Load())
+	}
+	// A close packet must never look like a new default notification on an old worker.
+	var closeMsg webpush.Message
+	if err := json.Unmarshal([]byte(`{"closeCards":["event:1"]}`), &closeMsg); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := store.SendAccount(ctx, a1.ID, closeMsg); err != nil || n != 0 {
+		t.Fatalf("old worker got close: %d %v", n, err)
+	}
+	if _, err := d.Owner.Exec(ctx, "UPDATE push_subscriptions SET supports_card_close=true WHERE id=$1", idB); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := store.SendAccount(ctx, a1.ID, closeMsg); err != nil || n != 1 {
+		t.Fatalf("capable workers=%d %v", n, err)
 	}
 }

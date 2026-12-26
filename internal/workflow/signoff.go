@@ -323,6 +323,7 @@ func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 		return nil
 	}
 	type digest struct {
+		id      int64
 		account int64
 		ids     []string
 		labels  []string
@@ -380,11 +381,11 @@ func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 		}
 		for _, acct := range acctOrder {
 			g := *byAcct[acct]
-			out = append(out, g)
-			if _, err := tx.Exec(ctx, `INSERT INTO signoff_digests (account_id, sent_at, run_ids) VALUES ($1, $2, $3::uuid[])`,
-				g.account, now, g.ids); err != nil {
+			if err := tx.QueryRow(ctx, `INSERT INTO signoff_digests (account_id, sent_at, run_ids) VALUES ($1, $2, $3::uuid[]) RETURNING id`,
+				g.account, now, g.ids).Scan(&g.id); err != nil {
 				return err
 			}
+			out = append(out, g)
 		}
 		return nil
 	})
@@ -392,7 +393,9 @@ func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 		return err
 	}
 	for _, g := range out {
-		e.pushBestEffort(ctx, signoffDigestPush(g.account, g.ids, g.labels))
+		p := signoffDigestPush(g.account, g.ids, g.labels)
+		p.msg.CardKey = fmt.Sprintf("digest:%d", g.id)
+		e.pushBestEffort(ctx, p)
 	}
 	return nil
 }

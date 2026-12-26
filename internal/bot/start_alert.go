@@ -123,18 +123,21 @@ const delayedTurn = `(t.status = 'queued' AND t.start_delayed_since <= $1
 // has not taken yet waits too, but not a gate whose next try is only its next slot, far off: whether
 // a host can run it is not known until then. What waits for a routine's own host is alertAway's. A goal's round counts while it holds a message, and a
 // reflection never: nobody waits for it.
-var delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.msg_id, d.topic FROM (
+var delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.msg_id, d.topic, d.failed FROM (
 		SELECT t.account_id, t.bot_id, coalesce(t.start_delayed_since, t.started_at) AS since, '' AS gate, t.thread_id::text AS thread,
-			coalesce(t.trigger_message_id, (SELECT id FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user' ORDER BY m.id DESC LIMIT 1), 0) AS msg_id, t.kind = 'comms' AS topic FROM bot_turns t
+			coalesce(t.trigger_message_id, (SELECT id FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user' ORDER BY m.id DESC LIMIT 1), 0) AS msg_id, t.kind = 'comms' AS topic,
+			CASE WHEN t.kind='message' AND EXISTS(SELECT 1 FROM bot_messages u WHERE u.turn_id=t.id AND u.role='user' AND u.origin_class='owner') THEN t.id END AS failed,
+			t.status='failed' AS finished FROM bot_turns t
 		 WHERE ` + delayedTurn + `
 		   AND NOT ` + awayTurn("t") + ` AND t.kind <> 'reflect' AND (t.kind <> 'goal' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
 		UNION ALL
-		SELECT r.account_id, r.bot_id, r.gate_failing_since, r.name, '', 0::bigint, false FROM bot_routines r
+		SELECT r.account_id, r.bot_id, r.gate_failing_since, r.name, '', 0::bigint, false, NULL::uuid, false FROM bot_routines r
 		 WHERE r.status IN ('active', 'ended') AND r.gate_failing_since <= $1 AND r.gate_alerted_at IS NULL
 		   AND NOT EXISTS (SELECT 1 FROM bots ab WHERE ab.id = r.bot_id AND r.host <> ab.host)
 		   AND (r.next_at IS NULL OR r.next_at <= $2::timestamptz + interval '20 minutes'
 		     OR EXISTS (SELECT 1 FROM bot_routine_firings f WHERE f.routine_id = r.id AND f.status = 'gating'))) d
-	JOIN bots b ON b.id = d.bot_id AND b.status = 'active' AND b.deleted_at IS NULL`
+	JOIN bots b ON b.id = d.bot_id AND b.status = 'active' AND b.deleted_at IS NULL
+ AND (NOT d.finished OR d.failed IS NULL OR EXISTS (SELECT 1 FROM needs_you_candidates n WHERE n.kind='failed' AND n.id=d.failed))`
 
 // alertDelayed alerts the owner of each account with something delayed (delayedSQL) that no alert
 // of the outage covers yet, and of the expired routines a bot has been unable to hear of (alertMissedTx).
@@ -172,6 +175,7 @@ func (e *Engine) alertDelayed(ctx context.Context) error {
 // delayedBot is a bot with something delayed: since when, the gate it is, if it is one, and the
 // thread the turn it else is posts to, whose chat says why.
 type delayedBot struct {
+	failed           string
 	id, gate, thread string
 	msgID            int64
 	since            time.Time
@@ -188,7 +192,7 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 		return nil, err
 	}
 	// Each bot's newest delay decides: one that began after an outage passed is of another.
-	rows, err := tx.Query(ctx, `SELECT x.bot_id::text, x.since, x.gate, x.thread, x.msg_id, x.topic, o.bot_id IS NOT NULL, o.told_at IS NOT NULL, o.passed_at,
+	rows, err := tx.Query(ctx, `SELECT x.bot_id::text, x.since, x.gate, x.thread, x.msg_id, x.topic,coalesce(x.failed::text,''), o.bot_id IS NOT NULL, o.told_at IS NOT NULL, o.passed_at,
 			EXISTS (SELECT 1 FROM bot_start_outages a WHERE a.account_id = $3 AND a.told_at IS NOT NULL AND a.passed_at IS NULL)
 		FROM (SELECT DISTINCT ON (bot_id) * FROM (`+delayedSQL+`) d WHERE account_id = $3 ORDER BY bot_id, since DESC) x
 		LEFT JOIN bot_start_outages o ON o.bot_id = x.bot_id ORDER BY x.since, x.bot_id`, now.Add(-alertAfter), now, account)
@@ -202,7 +206,7 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 		var d delayedBot
 		var known, told bool
 		var passed *time.Time
-		if err := rows.Scan(&d.id, &d.since, &d.gate, &d.thread, &d.msgID, &d.topic, &known, &told, &passed, &open); err != nil {
+		if err := rows.Scan(&d.id, &d.since, &d.gate, &d.thread, &d.msgID, &d.topic, &d.failed, &known, &told, &passed, &open); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -261,6 +265,11 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 			return nil, err
 		}
 		if p != nil {
+			if len(tell) == 1 {
+				if err := p.linkCardTx(ctx, tx, "failed", tell[i].failed, ""); err != nil {
+					return nil, err
+				}
+			}
 			if _, err := tx.Exec(ctx, `UPDATE bot_turns
 				SET start_alerted = true,
 				    retry_alerted_at = CASE WHEN retry_of_turn_id IS NOT NULL AND status = 'failed' THEN $2 ELSE retry_alerted_at END

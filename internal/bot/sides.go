@@ -88,7 +88,13 @@ func (b Bot) handoffFrom(lane string) string {
 //
 // Off: the database posts the decisions that waited behind an open one, as nothing will make them wait any more.
 func switchSidesTx(ctx context.Context, tx pgx.Tx, id string, was, on bool, now time.Time) error {
-	if was == on || !on { // off is the trigger bot_owner_main_off's
+	if was && !on {
+		// The database trigger releases waiting posts. The one already displayed
+		// must not become a new question if the main chat is enabled again.
+		_, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET status='released',closed_at=$2 WHERE bot_id=$1 AND reason='decision' AND status='posted'`, id, now)
+		return err
+	}
+	if was == on {
 		return nil
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_background, created_by, created_at)

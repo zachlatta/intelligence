@@ -344,6 +344,9 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, actorUserna
 			SELECT id, account_id, 'edited', $2, revision, false, $3, $4::jsonb FROM workflow_proposals WHERE id = $1`, proposalID, actor, now, audit.Caller(ctx)); err != nil {
 			return err
 		}
+		if err := retireProposalPostsTx(ctx, tx, proposalID); err != nil {
+			return err
+		}
 		if err := e.routeProposalTx(ctx, tx, account, proposalID, ""); err != nil {
 			return err
 		}

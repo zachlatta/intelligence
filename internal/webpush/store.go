@@ -174,12 +174,9 @@ func (s *Store) SendAccountExcept(ctx context.Context, accountID int64, excludeI
 			return 0, 0, err
 		}
 	}
-	var rows pgx.Rows
-	if len(excludeIDs) == 0 {
-		rows, err = s.DB.Query(ctx, `SELECT id::text, user_agent, subscription_sealed FROM push_subscriptions WHERE account_id = $1 ORDER BY created_at, id`, accountID)
-	} else {
-		rows, err = s.DB.Query(ctx, `SELECT id::text, user_agent, subscription_sealed FROM push_subscriptions WHERE account_id = $1 AND NOT (id::text = ANY($2::text[])) ORDER BY created_at, id`, accountID, excludeIDs)
-	}
+	rows, err := s.DB.Query(ctx, `SELECT id::text, user_agent, subscription_sealed FROM push_subscriptions
+ WHERE account_id=$1 AND NOT (id::text=ANY(coalesce($2::text[],'{}')))
+ AND (NOT $3 OR supports_card_close IS TRUE) ORDER BY created_at,id`, accountID, excludeIDs, len(msg.CloseCards) > 0)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -230,8 +227,8 @@ func (s *Store) SendSubscription(ctx context.Context, accountID int64, subscript
 	}
 	var userAgent string
 	var sealed []byte
-	err = s.DB.QueryRow(ctx, `SELECT user_agent, subscription_sealed FROM push_subscriptions WHERE account_id = $1 AND id = $2::uuid`,
-		accountID, subscriptionID).Scan(&userAgent, &sealed)
+	err = s.DB.QueryRow(ctx, `SELECT user_agent, subscription_sealed FROM push_subscriptions WHERE account_id = $1 AND id = $2::uuid AND (NOT $3 OR supports_card_close IS TRUE)`,
+		accountID, subscriptionID, len(msg.CloseCards) > 0).Scan(&userAgent, &sealed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, false, nil
 	}

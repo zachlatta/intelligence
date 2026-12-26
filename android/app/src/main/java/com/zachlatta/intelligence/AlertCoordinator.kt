@@ -122,6 +122,7 @@ class AlertCoordinator(
 
     @Synchronized
     fun onNotificationEvent(event: NotificationEvent) {
+        if (store.isClosed(event.id)) return
         val level = QuietWindow.classify(event)
         val now = nowProvider()
         val isLate = event.createdAtMs > 0L &&
@@ -455,11 +456,22 @@ class AlertCoordinator(
     @Synchronized
     fun onConversationReadElsewhere(conversationId: String, eventIds: Set<Long>) {
         readElsewhere.addAll(eventIds)
+        clearEvents(conversationId, eventIds, settled = false)
+    }
+
+    /** Settlement ends even an emergency. Remember it if the original event arrives later. */
+    @Synchronized
+    fun onCardClosed(conversationId: String, eventIds: Set<Long>) {
+        store.recordClosed(eventIds)
+        clearEvents(conversationId, eventIds, settled = true)
+    }
+
+    private fun clearEvents(conversationId: String, eventIds: Set<Long>, settled: Boolean) {
         sink.forgetReadEvents(eventIds)
         lateBatch.removeAll { it.eventId in eventIds }
-        val removed = store.removeRead(eventIds)
+        val removed = if (settled) store.removeByEventIds(eventIds) else store.removeRead(eventIds)
         if (removed.isNotEmpty()) {
-            store.recordDismissed(removed.map { it.eventId })
+            if (!settled) store.recordDismissed(removed.map { it.eventId })
             val left = store.allPending().filter { it.conversationId == conversationId }
             for ((level, gone) in removed.groupBy { QuietWindow.classify(it.toEvent()) }) {
                 val id = ConversationNotifier.notificationIdFor(conversationId, level)
@@ -472,7 +484,9 @@ class AlertCoordinator(
                     repostSilently(shown, zoneProvider())
                 }
             }
-            silenceSummaries()
+            if (!settled || store.allPending().none { QuietWindow.classify(it.toEvent()) == AlertLevel.URGENT }) {
+                silenceSummaries()
+            }
         }
         if (store.awaitingMorningNotices().isEmpty()) {
             scheduler.cancelMorningWake()
@@ -572,7 +586,7 @@ class AlertCoordinator(
      */
     @Synchronized
     fun onUnreadReplayEvent(event: NotificationEvent) {
-        if (store.isDismissed(event.id) || store.containsEventId(event.id)) return
+        if (store.isClosed(event.id) || store.isDismissed(event.id) || store.containsEventId(event.id)) return
         val now = nowProvider()
         val zone = zoneProvider()
         val soundsAt = if (QuietWindow.classify(event) == AlertLevel.URGENT) soundsAgainAt(now) else null

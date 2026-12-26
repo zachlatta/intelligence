@@ -455,6 +455,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/push-subscriptions", a.write(a.savePushSubscription))
 	mux.HandleFunc("DELETE /api/push-subscriptions", a.write(a.deletePushSubscriptionByEndpoint))
 	mux.HandleFunc("DELETE /api/push-subscriptions/{id}", a.write(a.deletePushSubscriptionByID))
+	mux.HandleFunc("POST /api/push-subscriptions/card-close", a.write(a.confirmCardClose))
 	mux.HandleFunc("POST /api/push-subscriptions/test", a.write(a.testPushNotification))
 	mux.HandleFunc("GET /api/notifications/stream", a.read(a.notificationStream))
 	mux.HandleFunc("GET /ui.css", stylesheet)

@@ -133,6 +133,8 @@ func TestAPostAboutOneOfAGroupIsTheGroupsRow(t *testing.T) {
 	if got := r.state(post.PostID); got != "posted " {
 		t.Errorf("the others approved, the post is %q, want it open", got)
 	}
+	r.pass()
+	r.wantNotice(post.EventID, false)
 	rows = needsRows(t, r.h)
 	if len(rows) != 1 || rows[0].ID != ids[about] || rows[0].GroupCount != 1 || rows[0].PostID != post.PostID {
 		t.Fatalf("rows = %+v, want the one left, with the words", rows)
@@ -143,6 +145,7 @@ func TestAPostAboutOneOfAGroupIsTheGroupsRow(t *testing.T) {
 		t.Errorf("turned down, the post is %q", got)
 	}
 	r.pass()
+	r.wantNotice(post.EventID, true)
 	if n := needOf(needsRows(t, r.h), next.PostID); n == nil || n.Kind != "decision" {
 		t.Errorf("the next decision's row = %+v", n)
 	}

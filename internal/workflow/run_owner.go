@@ -206,7 +206,7 @@ func (e *Engine) alertAskTx(ctx context.Context, tx pgx.Tx, r run, note string) 
 	}
 	label := runPushLabel(summary, r.Title)
 	p := askPush(r.Account, r.ID, label, note)
-	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
+	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, &p.msg)
 	if e.Push != nil {
 		addPush(ctx, p)
 	}

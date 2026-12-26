@@ -204,6 +204,22 @@ func TestPushSubscriptionsAPIAndTestNotification(t *testing.T) {
 		t.Fatalf("created = %+v, err=%v", created, err)
 	}
 
+	// The worker confirms only its own endpoint, even if another account uses it.
+	needsExec(t, d, `WITH other AS (INSERT INTO accounts(username,password_hash,role_name) VALUES('example','unused','example_role') RETURNING id)
+ INSERT INTO push_subscriptions(account_id, endpoint_hash, endpoint_host, user_agent, subscription_sealed, created_at)
+ SELECT other.id,endpoint_hash,endpoint_host,user_agent,subscription_sealed,created_at FROM push_subscriptions CROSS JOIN other WHERE push_subscriptions.id=$1`, created.ID)
+	if needsValue[int](t, d, "SELECT count(*) FROM push_subscriptions WHERE supports_card_close") != 0 {
+		t.Fatal("unconfirmed worker")
+	}
+	ack, _ := json.Marshal(map[string]string{"endpoint": pushSrv.URL + "/push/dev1"})
+	for range 2 {
+		if got := call(t, h, http.MethodPost, "/api/push-subscriptions/card-close", string(ack), map[string]string{"Content-Type": "application/json"}, c); got.Code != http.StatusNoContent {
+			t.Fatal(got.Code)
+		}
+	}
+	if needsValue[string](t, d, "SELECT id::text FROM push_subscriptions WHERE supports_card_close") != created.ID || needsValue[int](t, d, "SELECT count(*) FROM push_subscriptions WHERE supports_card_close") != 1 {
+		t.Fatal("wrong worker")
+	}
 	// Readable through /api/sql without exposing the endpoint URL.
 	sqlRec := call(t, h, http.MethodPost, "/api/sql",
 		`{"query":"SELECT id, endpoint_host, user_agent FROM push_subscriptions"}`,

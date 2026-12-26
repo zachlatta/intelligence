@@ -59,6 +59,25 @@ func serviceWorkerScript(w http.ResponseWriter, r *http.Request) {
 
 var pushSubIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
+// Only an active worker sends this acknowledgement. It can neither enroll
+// a device nor transfer a subscription between accounts.
+func (a *app) confirmCardClose(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Endpoint string `json:"endpoint"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		if _, err := a.cfg.DB.Exec(r.Context(), `UPDATE push_subscriptions SET supports_card_close=true
+ WHERE account_id=$1 AND endpoint_hash=$2 AND supports_card_close IS DISTINCT FROM true`, v.acct.ID, webpush.EndpointHash(req.Endpoint)); err != nil {
+			http.Error(w, "cannot confirm notification support", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 // savePushSubscription is POST /api/push-subscriptions {"endpoint", "keys": {"p256dh", "auth"}}.
 func (a *app) savePushSubscription(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

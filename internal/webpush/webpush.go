@@ -35,10 +35,12 @@ var ErrBadSubscription = errors.New("invalid push subscription")
 
 // Message is one push notification sent to a subscribed device's service worker.
 type Message struct {
-	Title string `json:"title"`
-	Body  string `json:"body,omitempty"`
-	URL   string `json:"url,omitempty"`
-	Tag   string `json:"tag,omitempty"`
+	CardKey    string   `json:"cardKey,omitempty"`
+	CloseCards []string `json:"closeCards,omitempty"`
+	Title      string   `json:"title"`
+	Body       string   `json:"body,omitempty"`
+	URL        string   `json:"url,omitempty"`
+	Tag        string   `json:"tag,omitempty"`
 	// Actions are the notification's buttons: the service worker shows them and, when one is
 	// tapped, POSTs to its URL, a same-origin API route, then opens the page that route names.
 	Actions []Action `json:"actions,omitempty"`

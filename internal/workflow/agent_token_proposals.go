@@ -602,6 +602,9 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 			cur.ID, cur.Account, wid, proposalID, AgentTokenProposalEdit, agentID, now, botTurnOf(ctx)); err != nil {
 			return err
 		}
+		if err := retireProposalPostsTx(ctx, tx, proposalID); err != nil {
+			return err
+		}
 		if op == "run" {
 			if err := e.routeProposalTx(ctx, tx, cur.Account, proposalID, ""); err != nil {
 				return err

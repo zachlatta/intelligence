@@ -71,6 +71,18 @@ var proposalNeedsOwner = regexp.MustCompile(`(?i)(?:[$€£¥]|\b(?:` +
 	`two (?:factor|step)|multi factor|2 (?:fa|factor|step)|otp|totp|security|secure|vulnerabilit(?:y|ies)|breach|authentication|authorization|auth|oauth|mfa|2fa|encryption|firewall|malware|exploit` +
 	`)\b)`)
 
+// retireProposalPostsTx retires the previous revision's question even when
+// the new revision still needs review. A goal can ask again on its own row.
+func retireProposalPostsTx(ctx context.Context, tx pgx.Tx, id string) error {
+	_, err := tx.Exec(ctx, `WITH closed AS (
+ UPDATE bot_owner_posts SET status='withdrawn',closed_at=now()
+ WHERE request_kind='proposal' AND request_id=$1 AND status IN ('waiting','posted')
+ RETURNING bot_id,account_id)
+ SELECT pg_notify('fleet','botposts'), pg_notify('fleet','bot:'||bot_id), pg_notify('fleet','bots:'||account_id)
+ FROM closed`, id)
+	return err
+}
+
 // routeProposalTx runs once after filing or recording a new run revision,
 // under the same account and proposal locks as the write. An explicit
 // replacement carries the original deadline even across pre-upgrade filings.

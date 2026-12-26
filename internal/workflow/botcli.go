@@ -137,7 +137,7 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
       --urgency emergency (only for bots explicitly granted emergency permission by the owner; sounds even at night,
       never held back): ONLY for real emergencies — a guest cannot get in; heat failing with guests or a pet inside,
       or pipes about to freeze; fire, flood, a break-in or someone in danger. Never a failed bot, a login or a deploy.
-  intelligence bot notify --turn <id> --withdraw <post id>     (the owner is needed for it no more)
+  intelligence bot notify --turn <id> --withdraw <post id> [--why <reason>]     (the owner is needed for it no more)
   intelligence bot notify --turn <id> --pass-on <post id>      (in the main chat: the owner's messages of this turn
       answer that decision; what asked gets them word for word)
   intelligence bot file ls|read|write|rm|search --turn <id> [--path <path>] [--content <text>|@<file>|-]
@@ -923,7 +923,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	case "quiet":
 		return withKey("/quiet", map[string]string{"summary": *summary})
 	case "notify":
-		req, err := botNotifyRequest(botNotifyArgs{title: *title, body: *body, urgency: *urgency, withdraw: *withdrawPost, passOn: *passOn,
+		req, err := botNotifyRequest(botNotifyArgs{title: *title, body: *body, urgency: *urgency, withdraw: *withdrawPost, why: *why, passOn: *passOn,
 			reason: *reason, request: *request, asked: *asked, about: *about}, readText)
 		if err != nil {
 			return usage(err)
@@ -1133,8 +1133,8 @@ func (c agentTokenClient) botSQL(query string) int {
 }
 
 type botNotifyArgs struct {
-	title, body, urgency, withdraw, passOn, reason, request, about string
-	asked                                                          int64
+	title, body, urgency, withdraw, why, passOn, reason, request, about string
+	asked                                                               int64
 }
 
 // botNotifyRequest is what bot notify sends: taking a post back or passing one on stands alone.
@@ -1144,7 +1144,15 @@ func botNotifyRequest(a botNotifyArgs, readText func(name, v string) (string, er
 		return nil, err
 	}
 	if a.withdraw != "" {
-		return map[string]any{"withdraw": a.withdraw}, nil
+		req := map[string]any{"withdraw": a.withdraw}
+		if a.why != "" {
+			why, err := readText("--why", a.why)
+			if err != nil {
+				return nil, err
+			}
+			req["withdrawReason"] = why
+		}
+		return req, nil
 	}
 	if a.passOn != "" {
 		return map[string]any{"passOn": a.passOn}, nil

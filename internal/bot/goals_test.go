@@ -279,6 +279,9 @@ func TestGoalNeedsInputAutoResumesOnOwnerReply(t *testing.T) {
 		t.Fatalf("status=%s blocked=%q", got.Status, got.BlockedReason)
 	}
 
+	if f.count(`SELECT count(*) FROM notification_events WHERE card_kind='goal' AND card_id=$1 AND card_closed_at IS NULL`, g.ID) != 1 {
+		t.Fatal("missing goal notice")
+	}
 	// Owner sends a normal reply in the same thread -> auto-resumes goal and queues a goal turn!
 	msg, err := f.s.PostMessage(f.ctx, f.ann, Owner("ann"), b.ID, g.ThreadID, "Keep it under $150 per person.")
 	if err != nil {
@@ -297,6 +300,9 @@ func TestGoalNeedsInputAutoResumesOnOwnerReply(t *testing.T) {
 	}
 	// Dispatch the turn and verify the prompt carries BOTH the Active Goal and the owner's reply.
 	f.pass()
+	if f.count(`SELECT count(*) FROM notification_events WHERE card_kind='goal' AND card_id=$1 AND card_closed_at IS NOT NULL`, g.ID) != 1 {
+		t.Fatal("goal notice still open")
+	}
 	cmds := f.commands(hostclient.BotTurnStartKind)
 	var args hostclient.BotTurnStartArgs
 	_ = json.Unmarshal(cmds[len(cmds)-1].Args, &args)

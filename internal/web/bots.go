@@ -749,7 +749,7 @@ func (a *app) botTurnNotify(acct accounts.Account, host string) http.HandlerFunc
 			return
 		}
 		if req.Withdraw != "" {
-			if err := a.bots.WithdrawPost(r.Context(), acct.ID, host, r.PathValue("id"), req.Withdraw); err != nil {
+			if err := a.bots.WithdrawPostWithReason(r.Context(), acct.ID, host, r.PathValue("id"), req.Withdraw, req.WithdrawReason); err != nil {
 				botAnswer(w, err)
 				return
 			}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
 // Tick is how often the engine runs a pass on its own; Kick runs one at once.
@@ -151,7 +152,8 @@ func (e *Engine) Pass(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.tellRunOutcomes(ctx), e.tellSilentEnds(ctx), e.tellTurnsOut(ctx), e.queueReflections(ctx), e.dispatch(ctx), e.tellRunning(ctx), e.postHeld(ctx), e.reconcile(ctx), e.settleFinished(ctx),
-		e.tendPosts(ctx), e.alertDelayed(ctx), e.alertAway(ctx), e.tellStalled(ctx), e.alertPendingFailures(ctx))
+		e.tendPosts(ctx), e.alertDelayed(ctx), e.alertAway(ctx), e.tellStalled(ctx), e.alertPendingFailures(ctx),
+		webpush.CloseCards(ctx, e.Store.DB, e.Store.Push))
 	return errors.Join(errs...)
 }
 

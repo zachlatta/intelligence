@@ -459,6 +459,7 @@ func (e *Engine) timeout() time.Duration {
 
 // pending is a Web Push to send once the change that recorded its notice commits.
 type pending struct {
+	eventID int64
 	account int64
 	msg     webpush.Message
 }
@@ -472,6 +473,16 @@ func (s *Store) sendPushes(ctx context.Context, ps []pending) {
 			log.Printf("bot push: %v", err)
 		}
 	}
+}
+
+// linkCardTx is a no-op when notification policy held the notice back.
+func (p *pending) linkCardTx(ctx context.Context, tx pgx.Tx, kind, id, post string) error {
+	if p == nil {
+		return nil
+	}
+	key, err := webpush.LinkCard(ctx, tx, p.account, p.eventID, kind, id, post)
+	p.msg.CardKey = key
+	return err
 }
 
 // noticeTitle formats a plain-text notice title with the bot's name first.
@@ -518,11 +529,12 @@ func noticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID
 		eventUrgency = UrgencyUrgent
 		alertLevel = webpush.AlertLevelEmergency
 	}
-	if _, err := webpush.RecordEvent(ctx, tx, b.Account, webpush.NotificationEvent{Kind: kind, ConversationID: "bot-" + b.ID,
-		ConversationTitle: b.Name, Title: title, Body: body, URL: url, Tag: "bot-" + b.ID, Urgency: eventUrgency, AlertLevel: alertLevel, CreatedAt: now, MessageID: msgID}); err != nil {
+	eventID, err := webpush.RecordEvent(ctx, tx, b.Account, webpush.NotificationEvent{Kind: kind, ConversationID: "bot-" + b.ID,
+		ConversationTitle: b.Name, Title: title, Body: body, URL: url, Tag: "bot-" + b.ID, Urgency: eventUrgency, AlertLevel: alertLevel, CreatedAt: now, MessageID: msgID})
+	if err != nil {
 		return nil, err
 	}
-	return &pending{account: b.Account, msg: webpush.Message{Title: title, Body: body, URL: url, Tag: "bot-" + b.ID,
+	return &pending{eventID: eventID, account: b.Account, msg: webpush.Message{Title: title, Body: body, URL: url, Tag: "bot-" + b.ID,
 		SuppressAndroidBrowserIfSSE: true}}, nil
 }
 

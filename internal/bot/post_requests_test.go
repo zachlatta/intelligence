@@ -51,6 +51,12 @@ func TestAGoalGoesOnAsItsRequestIsSettled(t *testing.T) {
 			state := func(id string) string {
 				return f.count1(`SELECT status || ' ' || request_outcome FROM bot_owner_posts WHERE id = '` + id + `'`)
 			}
+			if f.count(`SELECT count(*) FROM notification_events WHERE card_post_id=$1 AND card_closed_at IS NOT NULL`, post) != 1 {
+				t.Error("linked notice remained")
+			}
+			if f.count(`SELECT count(*) FROM notification_events WHERE card_post_id=$1 AND card_closed_at IS NULL`, next) != 1 {
+				t.Error("promoted notice missing")
+			}
 			if got := state(post); got != "withdrawn "+c.outcome {
 				t.Fatalf("its post is %q", got)
 			}

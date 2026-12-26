@@ -179,6 +179,19 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
         writeStringList(KEY_ACTIVE_FINGERPRINTS, fps.takeLast(MAX_HISTORY_IDS))
     }
 
+    // Reconnect can replay a week of closures. Keep that history separate so
+    // it never pushes local swipes out of the dismissal history.
+    @Synchronized
+    fun recordClosed(ids: Set<Long>) {
+        val old = readLongList(KEY_CLOSED_IDS)
+        val merged = (old + ids).distinct().sorted().takeLast(MAX_HISTORY_IDS)
+        if (old != merged) writeLongList(KEY_CLOSED_IDS, merged)
+    }
+
+    @Synchronized
+    fun isClosed(eventId: Long): Boolean =
+        eventId > 0L && eventId in readLongList(KEY_CLOSED_IDS)
+
     @Synchronized
     fun isDismissed(eventId: Long): Boolean =
         eventId > 0L && eventId in readLongList(KEY_DISMISSED_IDS)
@@ -329,6 +342,7 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
         private const val KEY_PENDING_NOTICES = "pending_notices_v1"
         private const val KEY_ALERTED_IDS = "alerted_event_ids_v1"
         private const val KEY_ACTIVE_FINGERPRINTS = "active_alert_fingerprints_v1"
+        private const val KEY_CLOSED_IDS = "closed_event_ids_v1"
         private const val KEY_DISMISSED_IDS = "dismissed_event_ids_v1"
         private const val MAX_PENDING = 50
         private const val MAX_HISTORY_IDS = 250

@@ -188,6 +188,12 @@ func TestStartRetriesAreLimitedThenTheOwnerIsToldAndMayRetry(t *testing.T) {
 		t.Fatalf("a second retry: %v", err)
 	}
 	f.pass()
+	if f.count(`SELECT count(*) FROM notification_events WHERE card_kind='failed' AND card_id=$1 AND card_closed_at IS NOT NULL`, m.TurnID) != 1 {
+		t.Fatal("a requeued start still has a notice")
+	}
+	if len(f.push.closed) != 1 || f.push.closed[0] != f.push.msgs[0].CardKey {
+		t.Fatalf("wrong close packet %v", f.push.closed)
+	}
 	if f.starts() != n+1 {
 		t.Fatalf("starts = %d after the retry, want %d", f.starts(), n+1)
 	}
