@@ -2102,7 +2102,8 @@ bot, schedule, secret, or token unless Zach separately grants `proposal-approve-
 proposals are the main case and need only `proposal-approve`), and a bot session never approves a
 bot proposal (`bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`) at all. It never issues secrets or approves tokens, never answers a run
 waiting on secrets or one whose ask is blocked by credential, money, destructive or security,
-never retries or moves a run, and never cancels another's or Zach's own runs:
+never approves the sign-off of a run its own agent works in (Act, below), never retries or moves a
+run, and never cancels another's or Zach's own runs:
 those stay with Zach in Intelligence (a token or bot session with `launch` may cancel only live
 runs it started or its bot owns, with a reason). Every proposal edit records a new revision in `workflow_proposal_revisions` and
 resets any prior approval; every proposal action records which token or session acted, on Zach's
@@ -2278,7 +2279,11 @@ selected its repository yet is covered by no repo scope.
    iapt_...`). The token comes from `INTELLIGENCE_AGENT_TOKEN`, `--token-file`, `--token <id>`, or
    the only saved one. `approve` (needs approve) approves a waiting run's sign-off step, including a
    `requireHumanSignoff` or V2 one: it records `signoff_approved` with the token, which the step's
-   check accepts as Zach's delegated approval. `deny` (needs deny) refuses what the waiting run
+   check accepts as Zach's delegated approval. It is refused (403) when the agent that asked for the token
+   (`requested_agent_id`, not the one the request names), or one that started that agent, however far up, works
+   in the run: its orchestrator or project finder, a worker, one of theirs, or an agent made in its workspace since
+   it started. Agents are compared, not bots: the agent that launched a run and the bot that owns it approve it as
+   any other. `deny` (needs deny) refuses what the waiting run
    asked, and its orchestrator is told not to go ahead or past the step (a `denied` event). `reply`
    answers an ask without approving and `input` sends a live run more input (both need input; input
    alone is refused on a human sign-off step, 403, unless the token also allows approve, and past 10

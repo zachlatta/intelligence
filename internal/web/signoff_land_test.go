@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -1119,4 +1120,153 @@ func TestTheCopiedGitTemplatesHaveMaintenanceOff(t *testing.T) {
 			}
 		}
 	}
+}
+
+// ownRunRig is a run at its sign-off, and the agents its host reports: those of the run, one that was
+// there before it, and one of another workspace.
+type ownRunRig struct {
+	t            *testing.T
+	h            http.Handler
+	d            dbtest.DB
+	host         *rawHost
+	key, wf, run string
+}
+
+func newOwnRunRig(t *testing.T) *ownRunRig {
+	t.Helper()
+	h, d := dbServer(t)
+	g := &ownRunRig{t: t, h: h, d: d, host: sendReport(t, h, wfReport()), key: keyOf(t, h, "host-1")}
+	g.wf = agentTokenSignoffWorkflow(t, h, "/w/app")
+	return g
+}
+
+// agents has the host report these agents, {id, parent, workspace}, "before" ones as older than the run.
+func (g *ownRunRig) agents(list ...[3]string) {
+	g.t.Helper()
+	rep := wfReport()
+	rep.Paseo.Workspaces = append(rep.Paseo.Workspaces, hostclient.Workspace{ID: "w-orch-1", Name: "Run", Kind: "worktree", Directory: "/w/run"},
+		hostclient.Workspace{ID: "w-else", Name: "Else", Kind: "worktree", Directory: "/w/else"})
+	for _, a := range list {
+		made := time.Now().Add(time.Minute)
+		if strings.HasPrefix(a[0], "before-") {
+			made = time.Now().Add(-time.Hour)
+		}
+		rep.Paseo.Agents = append(rep.Paseo.Agents, hostclient.Agent{ID: a[0], ParentID: a[1], WorkspaceID: a[2], Status: "running", CreatedAt: made})
+	}
+	if ack := g.host.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+		g.t.Fatal(ack.Error)
+	}
+}
+
+// token is an approval token that agent asked for.
+func (g *ownRunRig) token(agent string) string {
+	g.t.Helper()
+	as := hostJSON(g.key)
+	as[workflow.AgentHeader] = agent
+	rec := call(g.t, anon(g.h), http.MethodPost, "/api/agent-tokens", `{"scope":"workflow","scopeValue":"`+g.wf+`","actions":["approve","deny","input","launch"],"ttl":"1h"}`, as)
+	var req agentTokenRequested
+	decodeBotBody(g.t, rec.Body.Bytes(), &req)
+	if rec := approveToken(g.t, g.h, req.ID, `{}`); rec.Code != http.StatusOK {
+		g.t.Fatalf("approve token = %d %s", rec.Code, rec.Body)
+	}
+	return claimed(g.t, g.h, g.key, req)
+}
+
+// signoff takes the run to its sign-off's question.
+func (g *ownRunRig) signoff() {
+	g.t.Helper()
+	for _, m := range []workflow.Move{{Move: "next", Summary: "Built."}, {Move: "ask", Note: "Approve the change?"}} {
+		if code, msg := moveAny(g.t, g.h, g.key, g.run, m); code != http.StatusOK {
+			g.t.Fatalf("%s = %d %s", m.Move, code, msg)
+		}
+	}
+}
+
+// act uses token on the run; the agent it says it is, agent-helper, is never the one that asked for it.
+func (g *ownRunRig) act(token, action string) (int, string) {
+	g.t.Helper()
+	rec := call(g.t, anon(g.h), http.MethodPost, "/api/agent-token/runs/"+g.run+"/"+action, `{"text":"Looks right."}`, tokenJSON(token))
+	return rec.Code, rec.Body.String()
+}
+
+// TestAgentTokenDoesNotApproveItsOwnAgentsRun: a run's sign-off is not approved with the token of an agent
+// that works in it, whoever the request says it is from: its orchestrator, a worker, one of theirs, one
+// that is gone since, or one started on its own in the run's workspace.
+func TestAgentTokenDoesNotApproveItsOwnAgentsRun(t *testing.T) {
+	t.Parallel()
+	g := newOwnRunRig(t)
+	g.run = launchedRun(t, g.h, g.host, g.wf, "Fix the docs", "orch-1")
+	all := [][3]string{{"orch-1", "", "w-orch-1"}, {"worker-1", "orch-1", "w-orch-1"}, {"sub-1", "worker-1", "w-else"},
+		{"gone-1", "orch-1", "w-orch-1"}, {"under-gone", "gone-1", "w-else"}, {"alone-1", "", "w-orch-1"}, {"other-1", "", "w-else"}}
+	g.agents(all...)
+	g.agents(append(all[:3:3], all[4:]...)...) // gone-1 is archived
+	g.signoff()
+	own := []string{"orch-1", "ORCH-1", "worker-1", "sub-1", "gone-1", "under-gone", "alone-1"}
+	for _, agent := range own {
+		if code, msg := g.act(g.token(agent), "approve"); code != http.StatusForbidden || !strings.Contains(msg, "works in") {
+			t.Errorf("approve with the token of %s = %d %s, want 403", agent, code, msg)
+		}
+	}
+	if n := countRows(t, g.d, `SELECT count(*) FROM agent_approval_token_uses WHERE run_id = $1 AND action = 'approve' AND NOT allowed AND refusal LIKE '%works in%'`, g.run); n != len(own) {
+		t.Errorf("%d refusals recorded, want %d", n, len(own))
+	}
+	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind IN ('reply', 'signoff_approved')`, g.run); n != 0 || runStatus(t, g.h, g.run) != workflow.Waiting {
+		t.Errorf("a refused approval left %d answers and the run %s", n, runStatus(t, g.h, g.run))
+	}
+	// An agent of no run of these approves it.
+	if code, msg := g.act(g.token("other-1"), "approve"); code != http.StatusOK {
+		t.Errorf("approve with another agent's token = %d %s", code, msg)
+	}
+}
+
+// TestAgentTokenOfItsOwnRunStillDeniesAndReplies: only the approval needs another agent.
+func TestAgentTokenOfItsOwnRunStillDeniesAndReplies(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"deny", "reply"} {
+		t.Run(action, func(t *testing.T) {
+			t.Parallel()
+			g := newOwnRunRig(t)
+			g.run = launchedRun(t, g.h, g.host, g.wf, "Fix the docs", "orch-1")
+			g.agents([3]string{"orch-1", "", "w-orch-1"}, [3]string{"worker-1", "orch-1", "w-orch-1"})
+			g.signoff()
+			if code, msg := g.act(g.token("worker-1"), action); code != http.StatusOK {
+				t.Errorf("%s = %d %s", action, code, msg)
+			}
+		})
+	}
+}
+
+// TestLauncherAndOwnerBotStillApproveTheirRun: the agent that started a run approves it as before, also from
+// the workspace the run works in, and so does the bot that owns one.
+func TestLauncherAndOwnerBotStillApproveTheirRun(t *testing.T) {
+	t.Parallel()
+	t.Run("launcher", func(t *testing.T) {
+		t.Parallel()
+		g := newOwnRunRig(t)
+		token := g.token("before-1")
+		rec := call(t, anon(g.h), http.MethodPost, "/api/agent-token/workflows/"+g.wf+"/runs", `{"input":"Fix the docs"}`, keyed(tokenJSON(token), "own-1"))
+		var out struct {
+			RunID string `json:"runId"`
+		}
+		decodeBotBody(t, rec.Body.Bytes(), &out)
+		g.run = out.RunID
+		succeed(t, g.host, g.host.command(), `{"workspaceId":"w-orch-1","agentId":"orch-1"}`)
+		g.agents([3]string{"before-1", "", "w-orch-1"}, [3]string{"orch-1", "", "w-orch-1"})
+		g.signoff()
+		if code, msg := g.act(token, "approve"); code != http.StatusOK {
+			t.Errorf("the launcher's approve = %d %s", code, msg)
+		}
+	})
+	t.Run("owner bot", func(t *testing.T) {
+		t.Parallel()
+		g := newOwnRunRig(t)
+		_, turn, _ := setupBotWithSession(t, g.h, g.key, "own-bot", "Own Bot", g.wf, []string{"approve", "launch"}, "7d")
+		g.run = launchBotRun(t, g.h, g.key, turn, g.wf, "Fix the docs", "own-2")
+		succeed(t, g.host, g.host.command(), `{"workspaceId":"w-orch-1","agentId":"orch-1"}`)
+		g.agents([3]string{"orch-1", "", "w-orch-1"})
+		g.signoff()
+		if rec := call(t, anon(g.h), http.MethodPost, "/api/bot-turns/"+turn+"/runs/"+g.run+"/approve", `{"text":"Looks right."}`, hostJSON(g.key)); rec.Code != http.StatusOK {
+			t.Errorf("the owner bot's approve = %d %s", rec.Code, rec.Body)
+		}
+	})
 }

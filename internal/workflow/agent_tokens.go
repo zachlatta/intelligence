@@ -847,6 +847,11 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 			}
 			return forbidden("this run is outside the agent approval token's scope (%s; the run works in %s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue), orNone(runAgentTokenRepo(r.Repo, repoURL)))
 		}
+		if action == AgentTokenApprove {
+			if err := tokenAgentNotInRun(ctx, tx, cur, r); err != nil {
+				return err
+			}
+		}
 		actx := withAgentTokenActor(ctx, agentTokenActor{TokenID: cur.ID, AgentID: agentID, Deny: action == AgentTokenDeny})
 		switch action {
 		case AgentTokenApprove, AgentTokenDeny, "reply":
@@ -907,6 +912,30 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 		return false, refuse(err)
 	}
 	return storedAsSecret, nil
+}
+
+// tokenAgentNotInRun refuses an approval of r's sign-off with token t when the agent that asked for t (as stored
+// with it, not as the request says), or one that started that agent, however far up, works in r: it is r's
+// orchestrator or project finder, an agent r's host reported at one of its steps, or one captured with r that
+// was made after r was. An older one captured with r was only in the same workspace, as r's launcher may be. A
+// bot's session has no agent stored, so a bot that owns r approves it.
+func tokenAgentNotInRun(ctx context.Context, tx pgx.Tx, t AgentToken, r run) error {
+	p, err := partyTx(ctx, tx, t.Account, t.RequestedHost, t.RequestedAgentID)
+	if err != nil {
+		return err
+	}
+	var own bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = $1 AND (
+		lower(r.orchestrator_id) = ANY($2::text[]) OR lower(r.project_agent_id) = ANY($2::text[])
+		OR EXISTS (SELECT 1 FROM workflow_run_step_agents s WHERE s.run_id = r.id AND lower(s.agent_id) = ANY($2::text[]))
+		OR EXISTS (SELECT 1 FROM workflow_run_agents a WHERE a.run_id = r.id AND lower(a.agent_id) = ANY($2::text[])
+			AND (a.agent->>'created_at')::timestamptz >= r.created_at)))`, r.ID, p.agents).Scan(&own); err != nil {
+		return err
+	}
+	if own {
+		return forbidden("an agent approval token cannot approve the sign-off of a run its own agent works in: another agent's token, the bot that owns the run or Zach approves it")
+	}
+	return nil
 }
 
 // recordAgentTokenRefusal records that t was refused for action (on runRef and wfRef, when they
