@@ -32,7 +32,12 @@ func (f *engineFixture) liveStart() string {
 	return id
 }
 
-func (f *engineFixture) starts() int { return len(f.commands(hostclient.BotTurnStartKind)) }
+// starts counts the starts in the database: each holds its whole prompt, and a day of retries looks
+// after every step.
+func (f *engineFixture) starts() int {
+	f.t.Helper()
+	return f.count(`SELECT count(*) FROM commands WHERE kind = $1`, hostclient.BotTurnStartKind)
+}
 
 // retryUntilFailed refuses every start of turn id until the engine gives up, and says how long
 // that took and how many starts it made.
