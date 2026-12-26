@@ -796,3 +796,26 @@ func TestSecretRoutesSayWhatWasNotSent(t *testing.T) {
 		t.Errorf("no secret: %d, not sent %v", got, notSent)
 	}
 }
+
+// The broker's word that PDW will not take a bot's name reaches the caller as an error of its own,
+// so it is not taken for a turn that is over, and says nothing was sent.
+func TestSecretRoutesSayWhenABotHasNoName(t *testing.T) {
+	t.Parallel()
+	h, toks := newSecretHarness(t, nil, [][]string{{"pdw"}}, func(s *SecretRoutes) {
+		s.Source = refusingSecrets{&secretbroker.DeniedError{Reason: "PDW's issuer may not assert bot:alpha-bot", Code: secretbroker.DeniedNoBotName}}
+	})
+	res, body := h.do(t, "POST", "", "/pdw/api/tools/propose_mutation", toks[0], strings.NewReader("{}"))
+	if res.StatusCode != http.StatusForbidden || res.Header.Get(gatewayrelay.NotSentHeader) == "" ||
+		!strings.Contains(body, gatewayrelay.NoBotNameError) || !strings.Contains(body, "may not assert bot:alpha-bot") {
+		t.Errorf("%d %v %s", res.StatusCode, res.Header, body)
+	}
+	if len(h.seen) != 0 {
+		t.Errorf("sent %v", h.seen)
+	}
+}
+
+type refusingSecrets struct{ err error }
+
+func (r refusingSecrets) Secret(context.Context, SecretRequest) (Secret, error) {
+	return Secret{}, r.err
+}

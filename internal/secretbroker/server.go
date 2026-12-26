@@ -356,6 +356,7 @@ type evaluateJSON struct {
 
 type errorJSON struct {
 	Error      string `json:"error"`
+	Code       string `json:"code,omitempty"`   // a DeniedError's
 	Status     string `json:"status,omitempty"` // pending
 	ApprovalID string `json:"approval_id,omitempty"`
 	Scope      string `json:"scope,omitempty"`
@@ -548,7 +549,7 @@ func writeError(w http.ResponseWriter, err error) {
 	case errors.As(err, &pending):
 		writeJSON(w, http.StatusAccepted, errorJSON{Error: err.Error(), Status: "pending", ApprovalID: pending.ApprovalID, Scope: pending.Scope})
 	case errors.As(err, &denied):
-		writeJSON(w, http.StatusForbidden, errorJSON{Error: err.Error()})
+		writeJSON(w, http.StatusForbidden, errorJSON{Error: err.Error(), Code: denied.Code})
 	case errors.Is(err, ErrUnauthorized):
 		writeJSON(w, http.StatusUnauthorized, errorJSON{Error: err.Error()})
 	case errors.Is(err, ErrBadRequest):
@@ -605,7 +606,7 @@ func (c *Client) post(ctx context.Context, path string, in, out any) error {
 	case http.StatusAccepted:
 		return &PendingError{ApprovalID: e.ApprovalID, Scope: e.Scope}
 	case http.StatusForbidden:
-		return &DeniedError{Reason: strings.TrimPrefix(e.Error, "secret refused: ")}
+		return &DeniedError{Reason: strings.TrimPrefix(e.Error, "secret refused: "), Code: e.Code}
 	case http.StatusUnauthorized:
 		return ErrUnauthorized
 	case http.StatusBadRequest:

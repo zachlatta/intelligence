@@ -35,6 +35,10 @@ var ErrNoBotTurn = errors.New("no active bot turn")
 // sent upstream: the caller may do it another way without doing it twice.
 const NotSentHeader = "X-Intelligence-Not-Sent"
 
+// NoBotNameError is the gateway's error type for a bot's proposal that PDW would not take in the
+// bot's own name, and so was not sent.
+const NoBotNameError = "intelligence_no_bot_name"
+
 var botPathRe = regexp.MustCompile(`^/bot/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(/.*)$`)
 var botUUIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 

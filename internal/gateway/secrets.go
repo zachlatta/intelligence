@@ -697,6 +697,8 @@ func (s *SecretRoutes) brokerRefusal(rt secretRoute, err error) (int, string, st
 	case errors.As(err, &pending):
 		return http.StatusForbidden, errApprovalPending, rt.provider() + " waits for approval " + pending.ApprovalID +
 			" (" + pending.Scope + "); once approved, retry with the header " + approvalHeader + ": " + pending.ApprovalID
+	case errors.As(err, &denied) && denied.Code == secretbroker.DeniedNoBotName:
+		return http.StatusForbidden, gatewayrelay.NoBotNameError, denied.Reason
 	case errors.As(err, &denied):
 		return http.StatusForbidden, errForbidden, "the secret broker refused: " + denied.Reason
 	case errors.Is(err, secretbroker.ErrUnauthorized):

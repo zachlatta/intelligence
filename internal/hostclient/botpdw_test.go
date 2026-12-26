@@ -165,6 +165,31 @@ var unattributed = map[string]struct {
 	"the turn over, one held": {notSentBy(403), nil, false, 1, 409, "next turn"},
 }
 
+// A proposal PDW will not take in the bot's name is refused once, with the reason the broker gave,
+// and never as a turn that is over or a thing to try again. So is a request for an approval token.
+func TestBotPDWSaysWhyPDWTakesNoName(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{proposePath, "/api/tools/onepassword_request_credential", "/api/approval-token-requests"} {
+		g := newBotPDWRig(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(gatewayrelay.NotSentHeader, "1")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"`+gatewayrelay.NoBotNameError+`","message":"PDW's issuer may not assert bot:alpha-bot"}}`)
+		})
+		code, body := g.call(t, testBotID, "POST", path, placeholderBearer, `{}`)
+		if code != http.StatusForbidden || !strings.Contains(body, "no_bot_name") || !strings.Contains(body, "not sent") || !strings.Contains(body, "may not assert bot:alpha-bot") {
+			t.Errorf("%s: %d %s", path, code, body)
+		}
+		for _, wrong := range []string{"turn", "try again shortly"} {
+			if strings.Contains(body, wrong) {
+				t.Errorf("%s: says %q: %s", path, wrong, body)
+			}
+		}
+		if got := g.saw(); len(got) != 1 || !strings.HasPrefix(got[0], "gateway ") {
+			t.Errorf("%s: sent %q", path, got)
+		}
+	}
+}
+
 func callBody(big bool) string {
 	if big {
 		return strings.Repeat("x", botPDWMaxBody+10)

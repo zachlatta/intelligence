@@ -37,9 +37,10 @@ import (
 // says the issuer may not assert it: the child then works as a plain agent token, its proposals
 // reviewed). A bot turn's is intelligence-bot-<turn>, labelled with the bot's slug, the turn and
 // the host, and asserts bot:<slug>, in a container (by its run credential) or on Paseo (by the
-// turn). It is replaced before it would expire or idle out, and at once when the gateway
-// reports PDW refused it, so an agent never sees an expiry. Every child is a derived_credentials
-// row (kind pdw_token, upstream_ref PDW's token id); a replaced child, an expired one and every
+// turn). A Paseo turn's nameless child serves its reads alone: what it proposes goes by its name or
+// is refused (pdwNeedsName). A child is replaced before it would expire or idle out, and at once
+// when the gateway reports PDW refused it, so an agent never sees an expiry. Every child is a
+// derived_credentials row (kind pdw_token, upstream_ref PDW's token id); a replaced child, an expired one and every
 // child of a revoked run credential is revoked through the issuer by the sweep, with backoff on
 // failure until it would have expired anyway.
 const (
@@ -127,6 +128,7 @@ type pdwHeld struct {
 	credID, tokenID, clientName string
 	token                       Value
 	expires, lastUsed, written  time.Time
+	nameless                    bool // PDW would not take its principal: it asserts none
 }
 
 type pdwRetry struct {
@@ -423,6 +425,17 @@ func PDWBotAllows(method, path string) error {
 	return PDWAllows("write", method, path)
 }
 
+// PDWProposals are the calls that make a mutation request in PDW, in the caller's name: these tools,
+// by no other name. PDW's MCP endpoint makes them too, but does not take a pdw login.
+var PDWProposals = []string{"/api/tools/propose_mutation", "/api/tools/onepassword_request_credential"}
+
+// pdwNeedsName is whether a Paseo bot makes this call in its own name or not at all: a proposal, or
+// asking for, claiming or taking back an approval token. PDW could match a proposal with no
+// principal to an approval token bound to none, and approve it with no person looking.
+func pdwNeedsName(method, path string) bool {
+	return method == http.MethodPost && (slices.Contains(PDWProposals, path) || pdwApprovalAskRE.MatchString(path))
+}
+
 // pdwPolicy is what a run or bot turn may do with PDW: the account's pdw catalog entry, requested
 // by the run and granted to its workflow, repository or account (requested ∩ granted), with its
 // access. Every live bot turn gets full PDW write access (PDW's own review gate and auto-approval
@@ -556,7 +569,9 @@ func (b *Broker) PDWToken(ctx context.Context, req PDWRequest) (PDWToken, error)
 	if b.PDW == nil {
 		return PDWToken{}, ErrEngine
 	}
-	return b.pdwChild(ctx, rt, pol, req.Rejected)
+	paseo := rt.ID == "" // a Paseo bot turn: only it has no run credential
+	tok, err := b.pdwChild(ctx, rt, pol, req.Rejected, paseo && pdwNeedsName(req.Method, req.Path))
+	return tok, deny(pol.name, err)
 }
 
 // pdwTTL is a new child's life: the run credential's remaining life, at most PDWMaxTTL.
@@ -564,7 +579,10 @@ func pdwTTL(rt root, now time.Time) time.Duration {
 	return min(rt.HardExpiresAt.Sub(now), PDWMaxTTL).Truncate(time.Second)
 }
 
-func (b *Broker) pdwChild(ctx context.Context, rt root, pol pdwPolicy, rejected string) (PDWToken, error) {
+// pdwChild is the live child of rt, minted when there is none to use. named wants one that asserts
+// its principal: a nameless one held is not used, and PDW is asked for the name again, since it may
+// have been allowed meanwhile; refused still, the nameless one stays for the turn's reads.
+func (b *Broker) pdwChild(ctx context.Context, rt root, pol pdwPolicy, rejected string, named bool) (PDWToken, error) {
 	e := b.PDW
 	s := e.slot(rt.key())
 	s.mint.Lock()
@@ -590,13 +608,15 @@ func (b *Broker) pdwChild(ctx context.Context, rt root, pol pdwPolicy, rejected 
 			why = "idle: replaces " + h.credID
 		case h.expires.Sub(now) < pdwRefreshBefore && now.Add(pdwTTL(rt, now)).After(h.expires):
 			why = "refresh before expiry: replaces " + h.credID
+		case named && h.nameless:
+			why = "a proposal needs a principal: replaces " + h.credID
 		default:
 			why = ""
 		}
 	}
 	if why != "" {
 		var err error
-		if h, err = b.pdwMint(ctx, rt, pol, now, why); err != nil {
+		if h, err = b.pdwMint(ctx, rt, pol, now, why, named); err != nil {
 			return PDWToken{}, err
 		}
 		e.hold(s, h)
@@ -612,8 +632,9 @@ func (b *Broker) pdwChild(ctx context.Context, rt root, pol pdwPolicy, rejected 
 
 // pdwMint mints a child through the account's issuer and records it, retiring (for the sweep to
 // revoke in PDW) every other live child of the run credential: the one it replaces, and any a
-// previous broker process held.
-func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.Time, why string) (*pdwHeld, error) {
+// previous broker process held. When PDW will not take the principal, named refuses (noBotName) and
+// mints nothing; otherwise the child is minted without one.
+func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.Time, why string, named bool) (*pdwHeld, error) {
 	issuer, err := b.Root(ctx, rt.AccountID, PDWRootName)
 	if errors.Is(err, ErrNotFound) {
 		return nil, ErrEngine
@@ -639,6 +660,9 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 	req.ParentPrincipal = principal
 	child, err := b.PDW.mintChild(ctx, issuer, req)
 	var pe *pdwError
+	if named && errors.As(err, &pe) && (pe.status == http.StatusForbidden || pe.status == http.StatusBadRequest) {
+		return nil, noBotName(principal, pe)
+	}
 	if errors.As(err, &pe) && pe.status == http.StatusForbidden {
 		// The issuer may not assert this principal: mint a plain agent child, whose proposals PDW reviews.
 		req.ParentPrincipal = ""
@@ -661,7 +685,7 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 	if req.ParentPrincipal != "" {
 		asserted = "principal " + req.ParentPrincipal
 	}
-	h := &pdwHeld{tokenID: child.ID, clientName: req.Name, token: child.Token, expires: expires, lastUsed: now}
+	h := &pdwHeld{tokenID: child.ID, clientName: req.Name, token: child.Token, expires: expires, lastUsed: now, nameless: req.ParentPrincipal == ""}
 	err = pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $2
 			WHERE (run_credential_id = $1::uuid OR bot_turn_id = $3::uuid) AND kind = 'pdw_token' AND revoked_at IS NULL`,
@@ -691,6 +715,19 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 		return nil, err
 	}
 	return h, nil
+}
+
+// noBotName is the refusal of a Paseo bot's proposal when PDW will not take the bot's name.
+func noBotName(principal string, pe *pdwError) error {
+	why := "PDW's issuer may not assert " + principal + ": ask the owner to allow it in PDW, then try again"
+	if pe.status == http.StatusBadRequest {
+		why = "PDW did not accept a token that asserts " + principal + ", as one too old for bots' names does not: ask the owner to update PDW, then try again"
+	}
+	said := strconv.Itoa(pe.status)
+	if pe.msg != "" {
+		said += ", " + pe.msg
+	}
+	return &DeniedError{Reason: why + " (PDW answered " + said + ")", Code: DeniedNoBotName}
 }
 
 // turnOf is the turn a derived credential names itself: only one with no run credential does.

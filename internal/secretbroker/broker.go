@@ -43,7 +43,13 @@ var (
 
 // DeniedError is a refusal by policy: not requested, not granted, denied by Zach, the wrong
 // delivery. Its reason names the secret, never its value.
-type DeniedError struct{ Reason string }
+type DeniedError struct {
+	Reason string
+	Code   string // which refusal, for a caller that treats it apart (DeniedNoBotName); mostly ""
+}
+
+// DeniedNoBotName is a Paseo bot's proposal that PDW would not take in the bot's own name.
+const DeniedNoBotName = "no_bot_name"
 
 func (e *DeniedError) Error() string { return "secret refused: " + e.Reason }
 

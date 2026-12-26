@@ -31,7 +31,9 @@ type fakePDW struct {
 	// beforeBots: a PDW from before bot children, which refuses their name, labels and principal
 	// (400). Without it, a child is a run's or a bot turn's, never a mix of the two (400).
 	beforeBots bool
-	srv        *httptest.Server
+	// refuseNames, when set, is the status of every mint that asserts a principal.
+	refuseNames int
+	srv         *httptest.Server
 }
 
 type fakeMint struct {
@@ -125,6 +127,9 @@ func (p *fakePDW) mint(w http.ResponseWriter, r *http.Request) {
 		kind, labels, named = "bot:", []string{"bot_id", "host", "turn_id"}, "bot_id"
 	}
 	switch {
+	case body.ParentPrincipal != "" && p.refuseNames != 0:
+		http.Error(w, "no principal from this issuer", p.refuseNames)
+		return
 	case kind == "workflow:" && !strings.HasPrefix(body.Name, "intelligence-run-") || len(body.Name) > 64 || strings.Contains(body.Name, ":"):
 		http.Error(w, "name must start with intelligence-run-", http.StatusBadRequest)
 		return

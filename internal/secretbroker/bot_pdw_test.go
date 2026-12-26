@@ -3,6 +3,7 @@ package secretbroker
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/runcreds"
@@ -304,5 +305,177 @@ func TestRunPDWBeforeTheBotTurnGrant(t *testing.T) {
 	_, _, gw := f.gateway(t, 0, "pdw")
 	if _, err := f.b.PDWToken(ctx, sqlCall(gw)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// noNames is each way PDW refuses a child the principal bot:<slug>, and what a bot is told of it.
+var noNames = map[string]struct {
+	set  func(*fakePDW)
+	says string
+}{
+	"403, the issuer may not": {func(*fakePDW) {}, "may not assert bot:alpha-bot"},
+	"400, an older PDW":       {func(p *fakePDW) { p.beforeBots = true }, "bot:alpha-bot"},
+}
+
+// namedCalls are the calls a Paseo bot makes in its own name or not at all.
+var namedCalls = []string{"/api/tools/propose_mutation", "/api/tools/onepassword_request_credential",
+	"/api/approval-token-requests", "/api/approval-token-requests/abcdefghij234567/claim", "/api/approval-token-requests/abcdefghij234567/withdraw"}
+
+func botPost(gw, path string) PDWRequest {
+	return PDWRequest{GatewayToken: gw, Host: "host-a", Method: http.MethodPost, Path: path}
+}
+
+// When PDW will not take a Paseo bot's name, what the bot proposes is refused, saying why, and gets
+// no child; its reads go on with a child that has no principal. So it is in either order.
+func TestPaseoBotTurnPDWProposesByNameOrNotAtAll(t *testing.T) {
+	t.Parallel()
+	for name, c := range noNames {
+		for _, readFirst := range []bool{true, false} {
+			t.Run(name+map[bool]string{true: ", a read first", false: ", a proposal first"}[readFirst], func(t *testing.T) {
+				t.Parallel()
+				f := setupBotTurn(t)
+				f.pdw.set(c.set)
+				turn, gw := f.paseoTurn(t, "alpha-bot", "agent-a")
+				client := serveBroker(t, f.b)
+				read := func() PDWToken {
+					t.Helper()
+					tok, err := client.PDW(ctx, toolCall(gw, "sql"))
+					if err != nil || !f.pdw.use(tok.Authorization()) {
+						t.Fatalf("a read: %v", err)
+					}
+					f.pdw.set(func(p *fakePDW) {
+						if who := p.children[tok.TokenID].principal; who != "" {
+							t.Errorf("a read as %q", who)
+						}
+					})
+					return tok
+				}
+				refused := func(mints int) {
+					t.Helper()
+					for _, path := range namedCalls {
+						tok, err := client.PDW(ctx, botPost(gw, path))
+						var denied *DeniedError
+						if !errors.As(err, &denied) || denied.Code != DeniedNoBotName || !strings.Contains(denied.Reason, c.says) || tok.Token.Reveal() != "" {
+							t.Errorf("%s: %+v %v", path, tok, err)
+						}
+					}
+					if got := f.pdw.mintCount(); got != mints {
+						t.Errorf("%d children after the proposals, want %d", got, mints)
+					}
+				}
+				if !readFirst {
+					refused(0)
+				}
+				first := read()
+				refused(1)
+				if again := read(); again.TokenID != first.TokenID {
+					t.Error("a refused proposal cost the turn's reads their child")
+				}
+				var n int
+				if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_events WHERE kind = 'deny' AND detail LIKE '%bot:alpha-bot%'`).Scan(&n); err != nil || n < len(namedCalls) {
+					t.Errorf("%d refusals in the audit, %v", n, err)
+				}
+				if _, err := client.PDW(ctx, PDWRequest{GatewayToken: gw, Host: "host-a", Method: http.MethodGet, Path: "/api/approval-token-requests/abcdefghij234567"}); err != nil {
+					t.Errorf("reading a request: %v", err)
+				}
+
+				// Once PDW takes the name, the same turn proposes with it, and its nameless child ends.
+				f.pdw.set(func(p *fakePDW) { p.beforeBots, p.allowed = false, append(p.allowed, "bot:alpha-bot") })
+				tok, err := client.PDW(ctx, toolCall(gw, "propose_mutation"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if m := f.pdw.lastMint(); m.ParentPrincipal != "bot:alpha-bot" || tok.ClientName != "intelligence-bot-"+turn {
+					t.Errorf("proposes with %+v", m)
+				}
+				if n, err := f.b.Sweep(ctx); err != nil || n != 1 || !f.pdw.revoked(first.TokenID) {
+					t.Errorf("the nameless child: swept %d, %v", n, err)
+				}
+				if again, err := client.PDW(ctx, toolCall(gw, "sql")); err != nil || again.TokenID != tok.TokenID {
+					t.Errorf("a read after it: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// PDW refuses a named child in use (401), and then the name: the retried proposal gets no other.
+func TestPaseoBotTurnPDWLosesItsNameAtARetry(t *testing.T) {
+	t.Parallel()
+	f := setupBotTurn(t)
+	f.pdw.set(func(p *fakePDW) { p.allowed = append(p.allowed, "bot:alpha-bot") })
+	_, gw := f.paseoTurn(t, "alpha-bot", "agent-a")
+	tok, err := f.b.PDWToken(ctx, toolCall(gw, "propose_mutation"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pdw.set(func(p *fakePDW) { p.allowed = nil })
+	retry := toolCall(gw, "propose_mutation")
+	retry.Rejected = tok.CredentialID
+	var denied *DeniedError
+	if _, err := f.b.PDWToken(ctx, retry); !errors.As(err, &denied) || denied.Code != DeniedNoBotName || f.pdw.mintCount() != 1 {
+		t.Fatalf("%v, %d children", err, f.pdw.mintCount())
+	}
+}
+
+// PDW failing is not PDW refusing the name: the proposal may be tried again.
+func TestPaseoBotTurnPDWFailureIsNoRefusal(t *testing.T) {
+	t.Parallel()
+	f := setupBotTurn(t)
+	_, gw := f.paseoTurn(t, "alpha-bot", "agent-a")
+	f.pdw.set(func(p *fakePDW) { p.refuseAll = true })
+	var denied *DeniedError
+	if _, err := f.b.PDWToken(ctx, toolCall(gw, "propose_mutation")); !errors.Is(err, ErrPDW) || errors.As(err, &denied) {
+		t.Fatalf("%v, want ErrPDW", err)
+	}
+}
+
+// A container bot and a workflow run are as ever when PDW will not take their name: a nameless
+// child serves both reads and proposals. Only a run's 400 is a failure, since no PDW gives it for
+// a run's shape.
+func TestOtherPDWCallersProposeNameless(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		set   func(*fakePDW)
+		run   bool
+		fails bool
+	}{
+		"a container bot, 403": {func(p *fakePDW) { p.refuseNames = http.StatusForbidden }, false, false},
+		"a container bot, 400": {func(p *fakePDW) { p.beforeBots = true }, false, false},
+		"a workflow run, 403":  {func(p *fakePDW) { p.refuseNames = http.StatusForbidden }, true, false},
+		"a workflow run, 400":  {func(p *fakePDW) { p.refuseNames = http.StatusBadRequest }, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := setupBotTurn(t)
+			gw := f.gw
+			if c.run {
+				_, _, gw = f.gateway(t, 0, "pdw")
+			}
+			f.pdw.set(c.set)
+			for _, tool := range []string{"propose_mutation", "sql", "onepassword_request_credential", "propose_mutation"} {
+				tok, err := f.b.PDWToken(ctx, toolCall(gw, tool))
+				if c.fails {
+					var pe *pdwError
+					if !errors.As(err, &pe) || pe.status != http.StatusBadRequest {
+						t.Errorf("%s: %v, want PDW's 400", tool, err)
+					}
+					continue
+				}
+				if err != nil || !f.pdw.use(tok.Authorization()) {
+					t.Fatalf("%s: %v", tool, err)
+				}
+			}
+			want := 1
+			if c.fails {
+				want = 0
+			}
+			if got := f.pdw.mintCount(); got != want {
+				t.Fatalf("%d children, want %d", got, want)
+			}
+			if want == 1 && f.pdw.lastMint().ParentPrincipal != "" {
+				t.Errorf("mint %+v", f.pdw.lastMint())
+			}
+		})
 	}
 }

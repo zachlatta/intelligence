@@ -45,13 +45,10 @@ var (
 	errTurnOver      = errors.New("the turn has ended")
 	errNoAgent       = errors.New("the caller is not the bot's agent")
 	errTooLarge      = errors.New("it is over 1 MiB")
+	errNoBotName     = errors.New("PDW does not take the bot's name")
 )
 
 const notSentTryAgain = "not sent, try again shortly"
-
-// pdwProposals are the calls that make a mutation request in PDW, in the caller's name: these tools,
-// by no other name. PDW's MCP endpoint makes them too, but does not take a pdw login.
-var pdwProposals = []string{"/api/tools/propose_mutation", "/api/tools/onepassword_request_credential"}
 
 // PDWLogin is a pdw CLI login: its config.json.
 type PDWLogin struct {
@@ -81,7 +78,7 @@ func HostPDWLogin(home string) func() (PDWLogin, error) {
 // every bot's did before, and so with no principal. It never goes as another bot. An agent asking
 // on another's path is refused.
 //
-// A proposal (pdwProposals) goes out as the bot or not at all: an approval token granted to the
+// A proposal (secretbroker.PDWProposals) goes out as the bot or not at all: an approval token granted to the
 // host's login, and bound to no bot, would approve a nameless one with no person looking. The
 // refusal says what to do (refuseProposal).
 type BotPDW struct {
@@ -354,6 +351,10 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 	}
 	b.logf("bot pdw: bot %s turn %s: %s %s has no principal: %v", turn.bot, turn.turn, r.Method, path, err)
 	if strings.HasPrefix(path, "/api/approval-token-requests") {
+		if errors.Is(err, errNoBotName) {
+			botPDWError(w, http.StatusForbidden, "no_bot_name", "this approval token request was not sent, since a bot asks only in its own name: "+err.Error())
+			return
+		}
 		// what PDW granted the host's login would be no use to the bot, whose proposals are its own
 		botPDWError(w, http.StatusServiceUnavailable, "no_identity", "this approval token request was not sent, since PDW could not be told which bot asks ("+err.Error()+"): try again shortly")
 		return
@@ -361,11 +362,11 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 	b.direct(w, r, path, body)
 }
 
-// proposes is the one of pdwProposals that a call on path would reach PDW as, "" for none: direct's
+// proposes is the one of secretbroker.PDWProposals that a call on path would reach PDW as, "" for none: direct's
 // JoinPath decodes and cleans the path once more, so it is what that makes of it that counts.
 func proposes(path string) string {
 	to := strings.TrimRight((&url.URL{Path: "/"}).JoinPath(path).Path, "/")
-	if slices.Contains(pdwProposals, to) {
+	if slices.Contains(secretbroker.PDWProposals, to) {
 		return to
 	}
 	return ""
@@ -380,6 +381,8 @@ func (b *BotPDW) refuseProposal(w http.ResponseWriter, turn botTurnRef, err erro
 		botPDWError(w, http.StatusRequestEntityTooLarge, "too_large", "this proposal was not sent: "+err.Error()+", the most a bot's proposal may be. Trim it, or split it into proposals under 1 MiB each")
 	case errors.Is(err, errNoAgent):
 		botPDWError(w, http.StatusForbidden, "no_agent", "this proposal was not sent, since PDW could not be told which bot proposes ("+err.Error()+"): run pdw directly from the bot's own turn, not from a sub-agent, a detached or background process, or a terminal")
+	case errors.Is(err, errNoBotName):
+		botPDWError(w, http.StatusForbidden, "no_bot_name", "this proposal was not sent, since a bot proposes only in its own name: "+err.Error())
 	case errors.Is(err, errTurnOver):
 		botPDWError(w, http.StatusConflict, "turn_over", "this proposal was not sent, since a bot proposes only while its turn runs ("+err.Error()+"): propose it in the bot's next turn, before `intelligence bot done`")
 	default:
@@ -433,7 +436,11 @@ func (b *BotPDW) attributed(w http.ResponseWriter, r *http.Request, key, turn, a
 				refused = tok
 				continue
 			}
-			err := fmt.Errorf("the gateway refused it: %s %s", res.Status, gatewayMessage(msg))
+			typ, said := gatewayRefusal(msg)
+			if typ == gatewayrelay.NoBotNameError {
+				return false, fmt.Errorf("%w: %s", errNoBotName, said)
+			}
+			err := fmt.Errorf("the gateway refused it: %s %s", res.Status, said)
 			if res.StatusCode == http.StatusForbidden { // the broker's word on a turn that is over
 				err = fmt.Errorf("%w, or may not reach PDW: %w", errTurnOver, err)
 			}
@@ -449,14 +456,15 @@ func (b *BotPDW) attributed(w http.ResponseWriter, r *http.Request, key, turn, a
 	}
 }
 
-func gatewayMessage(body []byte) string {
+func gatewayRefusal(body []byte) (typ, msg string) {
 	var out struct {
 		Error struct {
+			Type    string `json:"type"`
 			Message string `json:"message"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(body, &out)
-	return out.Error.Message
+	return out.Error.Type, out.Error.Message
 }
 
 // pdwHeaders copies what PDW reads of a call, and none of its credentials.

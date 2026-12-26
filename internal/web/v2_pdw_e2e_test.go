@@ -43,7 +43,10 @@ type fakePDWUpstream struct {
 	children map[string]string // bearer credential "<name>:<token>" → the child's name (intelligence-run-<run>-<generation>)
 	proposed []string          // the principal of each propose_mutation, as PDW records requested_by_principal
 	who      map[string]string // child's name → its principal
-	calls    []string          // "<tool> <child name>" for each tools call PDW answered ("list" for the tool list)
+	// refuseBots is how PDW refuses to name a bot: 403, its issuer may not assert the principal, or
+	// 400, it knows no child of a bot's shape. 0: it takes the name.
+	refuseBots int
+	calls      []string // "<tool> <child name>" for each tools call PDW answered ("list" for the tool list)
 }
 
 func newFakePDWUpstream(t *testing.T) *fakePDWUpstream {
@@ -73,6 +76,11 @@ func (p *fakePDWUpstream) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		if bot, ok := strings.CutPrefix(in.Principal, "bot:"); ok && (!strings.HasPrefix(in.Name, "intelligence-bot-") || in.Labels["bot_id"] != bot) {
 			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if p.refuseBots == http.StatusForbidden && strings.HasPrefix(in.Principal, "bot:") ||
+			p.refuseBots == http.StatusBadRequest && strings.HasPrefix(in.Name, "intelligence-bot-") {
+			w.WriteHeader(p.refuseBots)
 			return
 		}
 		p.who[in.Name] = in.Principal

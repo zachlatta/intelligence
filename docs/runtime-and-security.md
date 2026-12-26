@@ -572,7 +572,13 @@ PDW's master secret and seals it in the broker: `intelligence secret-broker put-
   `run_id`, `workflow_id` and `host`, asserting `parent_principal: workflow:<id>` (when Zach has not
   let the issuer assert it, the child is minted without one and its proposals go to review). A bot
   turn's is named `intelligence-bot-<turn>`, labelled `bot_id` (the bot's slug), `turn_id` and
-  `host`, and asserts `bot:<slug>`, minted without it in the same way. PDW takes no mix of the two
+  `host`, and asserts `bot:<slug>`. When PDW will not take that name, because the issuer may not
+  assert it (403) or PDW is older than bots' names (400), a container bot's child is minted without
+  it, as a run's is on a 403, and serves reads and proposals alike. A Paseo bot turn's nameless child
+  serves its reads alone: a proposal (`propose_mutation`, `onepassword_request_credential`), or
+  asking for, claiming or withdrawing an approval token, is refused with a 403 that says why
+  (`no_bot_name`) and never sent, even when a read has already minted that child. Each such call asks
+  PDW for the name again, so once it is allowed the same turn can propose. PDW takes no mix of the two
   shapes. A new bot may take an archived one's slug, and with it what PDW still grants that
   principal: revoke an archived bot's grants in PDW. The token lives in the broker's memory only; the child is a
   `derived_credentials` row (`pdw_token`, `upstream_ref` PDW's token id) with a `mint` event.

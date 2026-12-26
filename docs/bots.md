@@ -1251,10 +1251,13 @@ turn settling asks for the next as soon as it is due:
       looking. What passes is a 503, `not sent, try again shortly`. What does not says what to do
       instead: over 1 MiB (413), trim or split it; a process that is no agent's (403), run `pdw`
       directly from the bot's own turn, not from a sub-agent, a detached process or a terminal; a
-      turn that has ended (409), propose it in the next turn, before `done`. This is so whatever
+      turn that has ended (409), propose it in the next turn, before `done`; a name PDW will not
+      take (403, `no_bot_name`: its issuer may not assert `bot:<slug>`, or PDW is too old), ask the
+      owner to allow it or to update PDW. The bot's reads go on in that last case, through the
+      gateway with a child that has no principal. This is so whatever
       credential or spelling of the path the proposal comes with.
-    - *A request for an approval token* is refused too (503): granted to the host it would not cover
-      the bot.
+    - *A request for an approval token* is refused too (503, or that 403): granted to the host it
+      would not cover the bot.
     - *Any other call*, reads above all, goes to PDW with the host's own pdw login, as every bot's
       did before, and so with no principal. So do commands beside the tools API. A command that
       carries a credential of its own (an approval token) keeps it.
@@ -1311,7 +1314,7 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   enforced by the broker (`PDWAllows`), and only while the turn is `starting` or `running` and the
   bot is not archived. Its PDW child is
   `intelligence-bot-<turn>` and asserts `bot:<slug>` (secret broker's pdw engine, in `docs/runtime-and-security.md`); an issuer
-  that may not assert that principal mints the child without one.
+  that may not assert that principal mints the child without one, for proposals too.
 - **Its end.** The host watches the agent: idle twice in a row, it reads the container's Paseo
   timeline in transcript order and posts `POST /api/bot-turns/{id}/finish` with the last text, the ids
   of the replies its tool calls show, in order (`replyIds`), and how many of them come before that text
