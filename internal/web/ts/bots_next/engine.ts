@@ -678,7 +678,7 @@ export class Engine {
         return;
       }
       next = this.opened(chat, next);
-    } else if (name === "message" && was.ready && next !== was && (chat.entry || this.away(chat)) && next.messages.some((m) => m.id === next.unreadId)) {
+    } else if (name === "message" && was.ready && next !== was && !chat.linked && (chat.entry || this.away(chat)) && next.messages.some((m) => m.id === next.unreadId)) {
       next = this.opened(chat, next, true);
     }
     this.publish(threadId, next);
@@ -912,7 +912,9 @@ export class Engine {
       chat.lacksPlace = false;
     }
     if (linked) {
-      this.jump(null);
+      // all is here now: a linked message that is not was deleted, or never was in this chat
+      const lost = !chat.catching && !t.messages.some((m) => m.id === linked);
+      this.jump(lost ? { threadId: chat.threadId, id: linked, failed: true } : null);
       return linked === shownLink && !t.windowed ? t : openAt(t, linked, true, true);
     }
     if (!entry && !away) return t;

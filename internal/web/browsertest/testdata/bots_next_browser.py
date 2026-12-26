@@ -4526,6 +4526,73 @@ def device(browser):
     app.ctx.close()
 
 
+# from the first message shown on: whether ever a frame had none, and what the header said until the message that the address names was there
+NOTICE = """() => {
+    const seen = window.seen = { gaps: 0, said: [], at: 0 }, want = new URL(location.href).searchParams.get('message');
+    const frame = () => {
+        const chat = document.querySelector('section[data-shown]'), rows = chat?.querySelectorAll('article[data-message-id]').length ?? 0;
+        if (rows) seen.at ||= performance.now();
+        if (seen.at && !rows) seen.gaps++;
+        const there = [...chat?.querySelectorAll('article[data-message-id]') ?? []].some(a => a.dataset.messageId === want);
+        const says = chat?.querySelector('[data-updating], [data-status]')?.textContent ?? '';
+        if (rows && !there && seen.said.at(-1) !== says) seen.said.push(says);
+        requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+}"""
+
+
+def notice(browser):
+    """A new message's notice opens its chat from the device at once, though the message is not saved there: what is saved shows as not
+    up to date, nothing counts as read, and the message is gone to once it is here. One that never comes is said not to have loaded."""
+    chief = main_thread("chief")
+    api("POST", "/api/bots/chief/read")
+    app = App(browser, f"{ROOT}/chief", **PHONE)
+    app.page.add_init_script(f"({LOOK})()")
+    app.page.add_init_script(f"({NOTICE})()")
+    expect(app.row("Answer 40.")).to_have_count(1)
+    kept_chat(app, "chief")
+    reads = []
+    app.page.on("request", lambda r: reads.append(r.url) if r.url.endswith("/read") else None)
+    unread = lambda: sql("SELECT unread_count FROM bot_status WHERE slug = 'chief'")[0][0]
+    row = app.chat.locator("article[data-message-id]")
+    for address in [f"{ROOT}/chief?", f"{ROOT}/chief?thread={chief}&"]:
+        app.page.goto("about:blank")  # which saves what was read
+        reads.clear()
+        was = sql(f"SELECT max(id) FROM bot_messages WHERE thread_id = '{chief}'")[0][0]
+        long = "\n\n".join(f"Line {n} of the news" for n in range(60))  # more than a screen follows its start
+        control("say", thread=chief, text=f"The shelf is tidy.\n\n{long}")
+        new = sql(f"SELECT max(id) FROM bot_messages WHERE thread_id = '{chief}'")[0][0]
+        control("lag", ms=5000)
+        print(f"{address}: shown after {soon(app, f'{address}message={new}', 5000):.0f} ms with the server 5 s away")
+        check(app.page.evaluate("document.getElementById('bots-next').dataset.offlineShell") == "saved", "it is not the static page")
+        expect(app.chat.locator("[data-status]")).to_have_text("Updating…")
+        expect(app.chat.locator(f"article[data-message-id='{was}']")).to_have_count(1)
+        expect(app.chat.locator(f"article[data-message-id='{new}']")).to_have_count(0)
+        app.page.evaluate("window.dispatchEvent(new Event('focus'))")
+        shoot(app, "notice-updating")
+        check(not reads and unread() == 1, f"read before it was here: {reads}, {unread()} unread")
+        expect(app.chat.locator(f"article[data-message-id='{new}']")).to_have_count(1, timeout=30000)
+        control("lag", ms=0)
+        app.live()
+        top = app.chat.locator(f"article[data-message-id='{new}']").evaluate("a => a.getBoundingClientRect().top - a.closest('[data-chat]').getBoundingClientRect().top")
+        check(0 <= top <= 120, f"the message's start is {top} px below the chat's top")
+        expect(app.chat.locator("[data-jump]")).to_have_count(0)
+        seen = app.page.evaluate("window.seen")
+        check(seen["gaps"] == 0 and seen["said"][0] == "Updating…" and set(seen["said"]) <= {"Updating…", "Reconnecting…"}, f"on the way it was {seen}")
+        app.until(lambda: unread() == 0, "read once it is here")
+        eventually(lambda: new in app.page.evaluate("async () => (await (await caches.match('/__offline_has_copy')).json()).chats.flatMap(c => c.messages)"), "the new message is saved")
+    # one that is not there, as when it was deleted, or the id is wrong
+    app.page.goto("about:blank")
+    ask(app, f"{ROOT}/chief?message={new + 100000}")
+    check(app.page.evaluate("document.getElementById('bots-next').dataset.offlineShell") == "saved", "it is not the static page")
+    app.live()
+    expect(app.chat.locator("[data-jump]")).to_contain_text("That message did not load.")
+    expect(row).not_to_have_count(0)
+    check(not app.errors, f"page errors: {app.errors}")
+    app.ctx.close()
+
+
 def kept_chat(app, slug):
     """Waits until the static page and slug's chat are kept, as the service worker sees it."""
     kept = lambda: app.page.evaluate("""async () => [Boolean(await caches.match('/bots-shell')), ((await (await caches.match('/__offline_has_copy'))?.json())?.chats ?? []).flatMap(c => c.bots)]""")

@@ -91,10 +91,10 @@ describe("in a page", () => {
     const cache = new OfflineCache(local);
     cache.saveThread(account, bot, TH, t);
   };
-  const begin = (path = "/bots/chief", offlineSnapshot?: OfflineSnapshot): void => {
+  const begin = (path = "/bots/chief", offlineSnapshot?: OfflineSnapshot, online = false): void => {
     window.history.replaceState(null, "", path);
     const bots = ["chief", "scout"].map((slug) => ({ id: slug, slug, name: slug, model: "example-model", archived: false, defaultThreadId: `th-${slug}` }) as BotRosterRow);
-    engine = new Engine({ boot: { version: "v", account: "1", roster: { bots }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 }, local, session, offlineSnapshot });
+    engine = new Engine({ boot: { version: "v", account: "1", roster: { bots }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 }, local, session, offlineSnapshot, online });
     engine.start();
   };
   const draw = (): HTMLElement => {
@@ -207,6 +207,46 @@ describe("in a page", () => {
     expect(shown().open.id).toBe(0);
     come(last(), [3, 4, 5, 6].map((id) => msg(id)), 6);
     expect([shown().open.id, shown().open.jump, shown().open.linked]).toEqual([6, true, true]);
+  });
+
+  // as the static page starts the app (bots_next.tsx) when sw.js answered for the chat
+  const fromDevice = (path: string): void => {
+    new OfflineCache(local).saveRoster("1", [{ id: "chief", slug: "chief", name: "chief", defaultThreadId: TH } as BotRosterRow]);
+    save(thread([3, 4, 5]));
+    const snap = new OfflineCache(local).load({ bot: "chief", thread: "" });
+    if (!snap) throw new Error("not saved");
+    begin(path, snap, true);
+  };
+
+  test("the static page, opened at a message newer than the copy, shows the copy until the stream brings that, and reads nothing before", () => {
+    fromDevice("/bots/chief?message=7");
+    const el = draw();
+    const rows = (): (string | undefined)[] => [...el.querySelectorAll<HTMLElement>("article[data-message-id]")].map((a) => a.dataset.messageId);
+    engine.reachedTail("chief", TH);
+    window.dispatchEvent(new Event("focus"));
+    flushSync(() => last().emit("history", { firstId: 1, lastId: 8, unreadId: 6 }));
+    for (const id of [3, 4, 5, 6, 7]) flushSync(() => last().emit("message", msg(id)));
+    expect([rows(), el.querySelector("[data-updating]")?.textContent, reads()]).toEqual([["3", "4", "5"], "Updating…", []]);
+    expect(engine.store.get().jump).toEqual({ threadId: TH, id: 7, failed: false });
+    flushSync(() => {
+      last().emit("message", msg(8));
+      last().emit("ready", state());
+    });
+    expect([rows(), el.querySelector("[data-updating]"), engine.store.get().jump]).toEqual([["3", "4", "5", "6", "7", "8"], null, null]);
+    expect([shown().open.id, shown().open.jump, shown().open.linked]).toEqual([7, true, true]);
+  });
+
+  test("a linked message that never comes is said not to have loaded, and the chat is there all the same", async () => {
+    for (const [path, there] of [["/bots/chief?message=900", [3, 4, 5, 6]], ["/bots/chief?message=6", [3, 4, 5, 7]]] as const) { // a wrong id, and one deleted since
+      fromDevice(path);
+      const el = draw();
+      flushSync(() => come(last(), there.map((id) => msg(id))));
+      flushSync(() => {});
+      expect([path, ids(), shown().updating, el.querySelector<HTMLElement>("[data-jump]")?.dataset.jump]).toEqual([path, [...there], undefined, "failed"]);
+      flushSync(() => root?.unmount());
+      root = null;
+      engine.stop();
+    }
   });
 
   test("a reader who scrolled up in the copy is not moved: the line shows where new messages begin", () => {
@@ -669,6 +709,18 @@ describe("in a page", () => {
     expect([ids(), shown().open.linked ?? false, el.querySelector<HTMLElement>("[data-jump]")?.dataset.jump]).toEqual([[80, 81, 90], false, "failed"]);
     flushSync(() => engine.router.go({ bot: "scout" }));
     expect(engine.store.get().jump).toBe(null); // it goes with the chat
+  });
+
+  test("a new message that comes while a link's older one is loading does not end the way there", async () => {
+    begin("/bots/chief?message=4");
+    come(last(), tail, 90);
+    // the chat's own stream goes on, and what is unread is in it
+    const live = FakeEventSource.sources.findLast((x) => x.url.includes(`stream?thread=${TH}`) && !x.url.includes("around"));
+    live?.emit("message", msg(91));
+    expect(engine.store.get().jump).toEqual({ threadId: TH, id: 4, failed: false });
+    page(around(4)[0], [3, 4, 5]);
+    await settle();
+    expect([ids(), shown().open.id, engine.store.get().jump]).toEqual([[3, 4, 5], 4, null]);
   });
 
   // An old part of the chat, opened by a link to message 4, with a live card in it that someone types in.

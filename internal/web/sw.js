@@ -107,14 +107,16 @@ async function savedChats() {
   return { chats: Array.isArray(saved?.chats) ? saved.chats : [] };
 }
 
-// isSavedChat says whether address url is a chat that saved has, at a message (?message=) only if it has that.
+// isSavedChat says whether address url is a chat that saved has. At a message (?message=) it is when that is saved,
+// or newer than all that is, as in a new message's notice: the app shows what is saved and goes to it once it comes.
 function isSavedChat(url, saved) {
   const u = new URL(url);
   const [, , ref = "", ...rest] = u.pathname.split("/");
   if (!ref || rest.length || [...u.searchParams.keys()].some((k) => k !== "thread" && k !== "message" && k !== "find")) return false;
   const thread = (u.searchParams.get("thread") || "").toLowerCase();
-  const message = u.searchParams.get("message");
-  return saved.chats.some((c) => c.bots.includes(ref) && (thread ? c.thread === thread : c.main) && (!message || c.messages.includes(Number(message))));
+  const message = u.searchParams.get("message") || "";
+  const newer = (ids) => /^[1-9]\d{0,14}$/.test(message) && ids.length > 0 && ids.every((id) => id < Number(message));
+  return saved.chats.some((c) => c.bots.includes(ref) && (thread ? c.thread === thread : c.main) && (!message || c.messages.includes(Number(message)) || newer(c.messages)));
 }
 
 function isProxyFailure(res) {

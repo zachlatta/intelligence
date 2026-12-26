@@ -8527,7 +8527,10 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     page in two parts, letting those rows paint before the browser starts the app scripts. It waits
     at most half a second for the page to answer. The app takes over, including the composer, and
     fetches the live bots, settings (`Engine.hydrateBoot`) and chat behind it. The worker
-    does so only for `/bots/{slug}` (`?thread=`, and `?message=` when that message is saved too), by the
+    does so only for `/bots/{slug}` (`?thread=`, and `?message=` when that message is saved too, or is newer
+    than all that is saved, as in a new message's notice: the saved end of the chat shows under
+    **Updating…**, and the app goes to the message once the stream has brought it, or says that it did
+    not load; an older one that is not saved comes from the server), by the
     list of saved chats that the app keeps beside the static page (`tellSavedChats`: ids and short names,
     gone with the copy). Every other address goes to the server. The app says nothing of being offline
     unless the request fails, or 15 s pass without a word from the server.

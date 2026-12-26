@@ -9,7 +9,7 @@ import { parseRoute } from "./bots_next/router";
 
 function showSaved(root: HTMLElement): HTMLElement | undefined {
   const route = parseRoute(location);
-  if (!route.bot || route.message || route.tab || route.page || !navigator.onLine) return;
+  if (!route.bot || route.tab || route.page || !navigator.onLine) return;
   const snap = new OfflineCache(browserStore(() => localStorage)).load(route, 10);
   if (!snap) return;
   const bot = snap.roster.find((b) => b.id === route.bot || (!b.archived && b.slug === route.bot));
@@ -18,6 +18,8 @@ function showSaved(root: HTMLElement): HTMLElement | undefined {
   if (!new ScrollPlaces(browserStore(() => sessionStorage)).get(id).end) return;
   const messages = snap.threads[id]?.messages;
   if (!messages?.length) return;
+  // The app opens the copy at a message that is in it, or before it. One newer than all of it comes later: until then its end shows.
+  if (route.message && messages.some((m) => m.id >= route.message)) return;
 
   const pane = document.createElement("section");
   pane.className = "saved-chat";

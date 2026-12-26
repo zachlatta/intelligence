@@ -740,7 +740,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	// Longest parts first (LPT) so slow tests start at t=0 and do not stretch the tail.
 	parts := []string{
 		"device", "needs_phone", "needs_desktop", "work_cut_desktop", "work_cut_phone",
-		"openings", "search", "stored", "needs_fold", "needs_cut", "older",
+		"openings", "notice", "search", "stored", "needs_fold", "needs_cut", "older",
 		"outliner_password_desktop", "outliner_password_phone",
 		"typed_card", "instant", "work_scroll",
 		"contrast_dark", "contrast_light",

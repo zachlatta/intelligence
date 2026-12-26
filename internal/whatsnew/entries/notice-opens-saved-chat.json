@@ -1,0 +1,8 @@
+{
+  "id": "notice-opens-saved-chat",
+  "released": "2026-12-27",
+  "title": "A tapped notice opens the bot's chat at once",
+  "summary": "Tap a notice about a bot's new message and its chat opens at once from what is saved on your device, instead of waiting for the server. It says Updating while the new message loads, then goes to that message and marks it. If the message is gone, the chat says that it did not load.",
+  "media": "notice-opens-saved-chat.gif",
+  "mediaAlt": "A saved chat with a bot called Garden Helper about a herb bed shows at once while its header says Updating. Then the bot's new message about seeds that are in stock again appears under it, highlighted."
+}

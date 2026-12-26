@@ -673,7 +673,7 @@
   // internal/web/ts/bots_saved.ts
   function showSaved(root) {
     const route = parseRoute(location);
-    if (!route.bot || route.message || route.tab || route.page || !navigator.onLine)
+    if (!route.bot || route.tab || route.page || !navigator.onLine)
       return;
     const snap = new OfflineCache(browserStore(() => localStorage)).load(route, 10);
     if (!snap)
@@ -686,6 +686,8 @@
       return;
     const messages = snap.threads[id]?.messages;
     if (!messages?.length)
+      return;
+    if (route.message && messages.some((m) => m.id >= route.message))
       return;
     const pane = document.createElement("section");
     pane.className = "saved-chat";

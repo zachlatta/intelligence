@@ -334,6 +334,16 @@ describe("a saved chat", () => {
     expect(await (await answer)?.text()).toContain('data-offline-shell="saved"');
   });
 
+  test("opens from the device at once, too, at a message newer than all that is saved, as a new message's notice links to", async () => {
+    for (const path of ["/bots/chief?message=6", "/bots/chief?thread=t1&message=900"]) {
+      const w = loadWorker({ fetch: serves(() => V1, () => new Promise(() => {})), caches: kept(V1, [CHIEF]) }); // the server never answers
+      let answer: Promise<Response> | undefined;
+      w.on("fetch")({ request: { mode: "navigate", method: "GET", url: at(path) }, respondWith: (p: Promise<Response>) => { answer = p; }, waitUntil: () => {} });
+      const late = new Promise<Response>((r) => setTimeout(() => r(new Response("nothing yet")), 500));
+      expect([path, (await (await Promise.race([answer, late]))?.text())?.includes('data-offline-shell="saved"')]).toEqual([path, true]);
+    }
+  });
+
   test("opens from the device also when the server answers first, but not when the device's storage hangs", async () => {
     const live = new Response("the server's page", { headers: { "X-Intelligence-App": "1" } });
     const slowly = kept(V1, [CHIEF]);
@@ -349,8 +359,10 @@ describe("a saved chat", () => {
 
   test("any other address goes to the server", async () => {
     for (const path of ["/bots", "/bots?about=1", "/bots/", "/bots/scout", "/bots/channels", "/bots/channels/general", "/bots/chief/pages/plan", "/bots/chief?thread=t2",
-      "/bots/chief?message=9", "/bots/chief?other=1"]) expect([path, await opens(path)]).toEqual([path, "the server's page"]);
+      "/bots/chief?message=2", "/bots/chief?thread=t2&message=9", "/bots/chief?message=9&other=1", "/bots/chief?message=words", "/bots/chief?message=-9", "/bots/chief?message=9e3", "/bots/chief?other=1"]) expect([path, await opens(path)]).toEqual([path, "the server's page"]);
     expect(await opens("/bots/chief", [{ ...CHIEF, main: false }])).toBe("the server's page");
+    // a list that does not say which messages are saved cannot say that one is newer
+    expect(await opens("/bots/chief?message=9", [{ ...CHIEF, messages: [] }])).toBe("the server's page");
     // what an older version wrote says of no chat
     const w = loadWorker({ fetch: async () => new Response("the server's page", { headers: { "X-Intelligence-App": "1" } }), caches: kept(V1).set(SAVED_CHATS, new Response("1")) });
     expect(await ((await navigate(w, undefined, at("/bots/chief"))) as Response).text()).toBe("the server's page");
