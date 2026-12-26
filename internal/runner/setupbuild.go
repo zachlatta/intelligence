@@ -151,8 +151,11 @@ func (m *Manager) saveSetup(ctx context.Context, r *run) {
 		}
 	}
 	lock, err := m.lockSetupBuild()
-	if err != nil || lock == nil {
-		m.cfg.Logf("runner: run %s: not saving the setup of %s now: another is being made (%v)", r.st.RunID, r.copy.id.Name, err)
+	if err == nil && lock == nil {
+		err = errors.New("another is being made")
+	}
+	if err != nil {
+		m.cfg.Logf("runner: run %s: not saving the setup of %s now: %v", r.st.RunID, r.copy.id.Name, err)
 		return
 	}
 	defer func() { _ = lock.Close() }()

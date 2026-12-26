@@ -260,12 +260,8 @@ func TestARunWithNoAccessGetsNoSavedSetup(t *testing.T) {
 	}
 	says := func(what, want string) {
 		t.Helper()
-		given := false
-		g.eng.mu.Lock()
-		g.eng.environ = append(g.eng.environ, "TEST_WHAT="+what)
-		g.eng.mu.Unlock()
 		s := g.start(t)
-		given = g.read(s, "how") != "cold"
+		given := g.read(s, "how") != "cold"
 		if d := g.setupDetails(s.run); given || !slices.Equal(d, []string{"setup from nothing: " + want}) {
 			t.Errorf("%s: %q, given %v", what, d, given)
 		}
@@ -624,8 +620,7 @@ func TestWhatASavedSetupIsKnownBy(t *testing.T) {
 	t.Parallel()
 	const image = "ghcr.io/acme/runtime@sha256:"
 	base := map[string]string{EnvironmentFile: "version: 1\nsetup: [make]\n", "uv.lock": "one\n", "main.py": "print()\n", "app/go.sum": "h1\n", "data/a/x": "x\n"}
-	repo, src := repoWith(t, maps.Clone(base))
-	_ = repo
+	_, src := repoWith(t, maps.Clone(base))
 	id := func(account int64, name, digest string, change map[string]string) string {
 		t.Helper()
 		files := maps.Clone(base)
