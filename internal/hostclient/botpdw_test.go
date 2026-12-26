@@ -288,6 +288,10 @@ func TestBotPDWProposalsByAnyOtherSpelling(t *testing.T) {
 	}
 	g := newBotPDWRig(t, nil)
 	g.agent = ""
+	// PDW's other tool that makes a request for review, in the caller's name
+	if code, body := g.call(t, testBotID, "POST", "/api/tools/onepassword_request_credential", placeholderBearer, `{}`); code != http.StatusForbidden || len(g.saw()) != 0 {
+		t.Errorf("a request for a credential: %d %s, sent %q", code, body, g.saw())
+	}
 	if code, body := g.call(t, testBotID, "POST", "/api/tools/propose_mutation_help", placeholderBearer, `{}`); code != 200 || body != "from pdw" {
 		t.Errorf("the help, a read: %d %s", code, body)
 	}

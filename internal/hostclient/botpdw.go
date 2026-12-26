@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,12 +47,11 @@ var (
 	errTooLarge      = errors.New("it is over 1 MiB")
 )
 
-const (
-	notSentTryAgain = "not sent, try again shortly"
-	// pdwProposePath is the one call by which an agent proposes a mutation: pdw has no other command
-	// for it, and PDW takes neither this login on its MCP endpoint nor another name for the tool.
-	pdwProposePath = "/api/tools/propose_mutation"
-)
+const notSentTryAgain = "not sent, try again shortly"
+
+// pdwProposals are the calls that make a mutation request in PDW, in the caller's name: these tools,
+// by no other name. PDW's MCP endpoint makes them too, but does not take a pdw login.
+var pdwProposals = []string{"/api/tools/propose_mutation", "/api/tools/onepassword_request_credential"}
 
 // PDWLogin is a pdw CLI login: its config.json.
 type PDWLogin struct {
@@ -81,7 +81,7 @@ func HostPDWLogin(home string) func() (PDWLogin, error) {
 // every bot's did before, and so with no principal. It never goes as another bot. An agent asking
 // on another's path is refused.
 //
-// A proposal (propose_mutation) goes out as the bot or not at all: an approval token granted to the
+// A proposal (pdwProposals) goes out as the bot or not at all: an approval token granted to the
 // host's login, and bound to no bot, would approve a nameless one with no person looking. The
 // refusal says what to do (refuseProposal).
 type BotPDW struct {
@@ -309,9 +309,10 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 	}
 	turn, known := b.turnOf(key)
 	// Only a bot turned on was ever given this path: one whose bot is not known is taken for one.
-	proposal := r.Method == http.MethodPost && proposes(path) && (turn.bot == "" || b.Enabled(turn.bot))
+	as := proposes(path)
+	proposal := r.Method == http.MethodPost && as != "" && (turn.bot == "" || b.Enabled(turn.bot))
 	if proposal {
-		path = pdwProposePath
+		path = as
 	} else if !b.noneOfItsOwn(bearer) {
 		b.direct(w, r, path, nil) // a credential of its own, such as an approval token
 		return
@@ -360,10 +361,14 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 	b.direct(w, r, path, body)
 }
 
-// proposes is whether a call on path reaches PDW as a proposal: direct's JoinPath decodes and cleans
-// the path once more, so it is asked of what that makes of it.
-func proposes(path string) bool {
-	return strings.TrimRight((&url.URL{Path: "/"}).JoinPath(path).Path, "/") == pdwProposePath
+// proposes is the one of pdwProposals that a call on path would reach PDW as, "" for none: direct's
+// JoinPath decodes and cleans the path once more, so it is what that makes of it that counts.
+func proposes(path string) string {
+	to := strings.TrimRight((&url.URL{Path: "/"}).JoinPath(path).Path, "/")
+	if slices.Contains(pdwProposals, to) {
+		return to
+	}
+	return ""
 }
 
 // refuseProposal answers a proposal that has no name to go by, of which nothing was sent: what

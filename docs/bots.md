@@ -1245,13 +1245,14 @@ turn settling asks for the next as soon as it is due:
   - *What cannot be attributed.* A call has no name to go by when its process is no agent's, its turn
     has ended, its body is over 1 MiB, the host does not know its turn, or the server, gateway,
     broker or Paseo daemon cannot be reached. What happens then depends on the call:
-    - *A proposal* (`propose_mutation`) is refused and never sent. It would otherwise go with the
-      host's login, where an approval token granted to that login and bound to no bot could approve
-      it with no person looking. What passes is a 503, `not sent, try again shortly`. What does not
-      says what to do instead: over 1 MiB (413), trim or split it; a process that is no agent's
-      (403), run `pdw` directly from the bot's own turn, not from a sub-agent, a detached process or
-      a terminal; a turn that has ended (409), propose it in the next turn, before `done`. This is
-      so whatever credential or spelling of the path the proposal comes with.
+    - *A proposal* (`propose_mutation`, or `onepassword_request_credential`, which makes a request
+      for review too) is refused and never sent. It would otherwise go with the host's login, where
+      an approval token granted to that login and bound to no bot could approve it with no person
+      looking. What passes is a 503, `not sent, try again shortly`. What does not says what to do
+      instead: over 1 MiB (413), trim or split it; a process that is no agent's (403), run `pdw`
+      directly from the bot's own turn, not from a sub-agent, a detached process or a terminal; a
+      turn that has ended (409), propose it in the next turn, before `done`. This is so whatever
+      credential or spelling of the path the proposal comes with.
     - *A request for an approval token* is refused too (503): granted to the host it would not cover
       the bot.
     - *Any other call*, reads above all, goes to PDW with the host's own pdw login, as every bot's
