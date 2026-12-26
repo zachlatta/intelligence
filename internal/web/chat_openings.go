@@ -52,7 +52,7 @@ func (a *app) recordBotChatOpening(v viewer) http.HandlerFunc {
 			}
 			*m = min(*m, maxPageLoadMS)
 		}
-		if err := timing.RecordChatOpening(r.Context(), a.cfg.DB, timing.ChatOpening{At: a.cfg.Now(), AccountID: v.acct.ID,
+		if err := timing.RecordChatOpening(r.Context(), a.cfg.DB, timing.ChatOpening{At: a.cfg.Now(), AccountID: v.acct.ID, Client: timingClient(r),
 			Opened: o.Opened, Source: o.Source, Outcome: o.Outcome, ShownMS: o.ShownMS, ReadyMS: o.ReadyMS, EndedMS: o.EndedMS}); err != nil {
 			log.Print(err)
 			http.Error(w, "could not record the opening", http.StatusInternalServerError)

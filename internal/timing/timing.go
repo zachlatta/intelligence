@@ -45,6 +45,7 @@ type Request struct {
 type PageLoad struct {
 	At                 time.Time
 	AccountID          int64
+	Client             string
 	Route              string
 	NavigationType     string
 	TTFBMS             float64
@@ -145,10 +146,10 @@ func (r *Recorder) Run(ctx context.Context, flushEvery time.Duration) {
 
 // RecordPageLoad writes p synchronously: page loads are few, and the beacon hears if it failed.
 func RecordPageLoad(ctx context.Context, db *pgxpool.Pool, p PageLoad) error {
-	_, err := db.Exec(ctx, `INSERT INTO page_loads (at, account_id, route, navigation_type, ttfb_ms, dom_content_loaded_ms, load_ms, duration_ms, worker_start_ms, connect_ms, server_wait_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+	_, err := db.Exec(ctx, `INSERT INTO page_loads (at, account_id, route, navigation_type, ttfb_ms, dom_content_loaded_ms, load_ms, duration_ms, worker_start_ms, connect_ms, server_wait_ms, client)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 		p.At, p.AccountID, p.Route, p.NavigationType, p.TTFBMS, p.DOMContentLoadedMS, p.LoadMS, p.DurationMS,
-		p.WorkerStartMS, p.ConnectMS, p.ServerWaitMS)
+		p.WorkerStartMS, p.ConnectMS, p.ServerWaitMS, p.Client)
 	if err != nil {
 		return fmt.Errorf("record page load: %w", err)
 	}

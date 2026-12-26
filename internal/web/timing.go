@@ -125,6 +125,15 @@ type pageLoadReport struct {
 	ServerWaitMS       *float64 `json:"serverWaitMs,omitempty"`
 }
 
+// Both Android variants append this marker in WebViewConfigurator. Classify
+// the report here so even a cached page can use the same JSON as before.
+func timingClient(r *http.Request) string {
+	if strings.Contains(strings.ToLower(r.UserAgent()), "intelligenceandroid/") {
+		return "app"
+	}
+	return "browser"
+}
+
 // recordPageLoad stores a page's own navigation timing (POST /api/page-loads), under the route
 // pattern that serves its path; the path itself is not stored.
 func (a *app) recordPageLoad(v viewer) http.HandlerFunc {
@@ -161,7 +170,7 @@ func (a *app) recordPageLoad(v viewer) http.HandlerFunc {
 		}
 		_, pattern := a.routes.Handler(&http.Request{Method: http.MethodGet, URL: &url.URL{Path: u.Path}, Host: r.Host})
 		err = timing.RecordPageLoad(r.Context(), a.cfg.DB, timing.PageLoad{At: a.cfg.Now(), AccountID: v.acct.ID,
-			Route: routeOf(pattern), NavigationType: p.NavigationType,
+			Client: timingClient(r), Route: routeOf(pattern), NavigationType: p.NavigationType,
 			TTFBMS: p.TTFBMS, DOMContentLoadedMS: p.DOMContentLoadedMS, LoadMS: p.LoadMS, DurationMS: p.DurationMS,
 			WorkerStartMS: p.WorkerStartMS, ConnectMS: p.ConnectMS, ServerWaitMS: p.ServerWaitMS})
 		if err != nil {

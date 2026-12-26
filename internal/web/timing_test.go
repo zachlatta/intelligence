@@ -106,6 +106,44 @@ func TestRequestTimingIsReadableBySQL(t *testing.T) {
 	}
 }
 
+func TestTimingClients(t *testing.T) {
+	t.Parallel()
+	h, _ := timedServer(t)
+	for _, ua := range []string{"Example Android Browser", "Example IntelligenceAndroid/1.0 IntelligenceBotsAndroid/1.0"} {
+		for path, body := range map[string]string{
+			openingsPath:      `{"opened":"load","source":"saved","outcome":"ready","shownMs":32,"readyMs":90}`,
+			"/api/page-loads": `{"path":"/bots","navigationType":"navigate"}`,
+		} {
+			headers := map[string]string{"Sec-Fetch-Site": "same-origin", "User-Agent": ua}
+			if res := call(t, h, http.MethodPost, path, body, headers); res.Code != http.StatusNoContent {
+				t.Fatalf("%s: %d %s", path, res.Code, res.Body)
+			}
+		}
+	}
+	// The previous server can still write both reports. No client can be inferred for those rows.
+	for table, insert := range map[string]string{
+		"page_loads": `INSERT INTO page_loads (at, account_id, route, navigation_type, ttfb_ms, dom_content_loaded_ms, load_ms, duration_ms)
+			VALUES (now(), $1, '/bots', 'navigate', 1, 2, 3, 4)`,
+		"bot_chat_openings": `INSERT INTO bot_chat_openings (at, account_id, opened, source, outcome, ended_ms)
+			VALUES (now(), $1, 'load', 'stream', 'left', 1)`,
+	} {
+		if _, err := h.d.Owner.Exec(t.Context(), insert, h.acct.ID); err != nil {
+			t.Fatal(err)
+		}
+		res := call(t, h, http.MethodPost, "/api/sql", `{"query":"SELECT client FROM `+table+` ORDER BY id"}`, sameOriginFetch)
+		if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `[["browser"],["app"],[null]]`) {
+			t.Errorf("%s: %d %s", table, res.Code, res.Body)
+		}
+		if _, err := h.d.Owner.Exec(t.Context(), "UPDATE "+table+" SET client = 'Example Browser'"); err == nil {
+			t.Errorf("%s accepted a raw user agent", table)
+		}
+	}
+	res := call(t, h, http.MethodPost, "/api/sql", `{"query":"SELECT client, openings FROM bot_chat_opening_times WHERE source = 'saved' ORDER BY client"}`, sameOriginFetch)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `[["app",1],["browser",1]]`) {
+		t.Errorf("view: %d %s", res.Code, res.Body)
+	}
+}
+
 // A page's own load timing is stored with the route pattern of the page, not its path, and is
 // readable by its account through the SQL API. Older payloads without the TTFB breakdown columns
 // remain valid (stored as NULL) and ttfb_ms is unchanged.

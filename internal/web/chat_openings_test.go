@@ -100,7 +100,7 @@ func TestBotChatOpeningsHoldOnlyWordsAndTimes(t *testing.T) {
 		FROM information_schema.columns WHERE table_name = 'bot_chat_openings'`).Scan(&columns); err != nil {
 		t.Fatal(err)
 	}
-	if want := "id bigint, at timestamp with time zone, account_id bigint, opened text, source text, outcome text, shown_ms double precision, ready_ms double precision, ended_ms double precision"; columns != want {
+	if want := "id bigint, at timestamp with time zone, account_id bigint, opened text, source text, outcome text, shown_ms double precision, ready_ms double precision, ended_ms double precision, client text"; columns != want {
 		t.Errorf("columns are %s, want %s", columns, want)
 	}
 	for _, column := range []string{"opened", "source", "outcome"} {

@@ -130,7 +130,7 @@ func TestPrune(t *testing.T) {
 		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO page_loads (at, account_id, route, navigation_type, ttfb_ms, dom_content_loaded_ms, load_ms, duration_ms) VALUES ($1, $2, '/', 'navigate', 1, 2, 3, 3)`, at, acct); err != nil {
 			t.Fatal(err)
 		}
-		if err := RecordChatOpening(t.Context(), d.Owner, ChatOpening{At: at, AccountID: acct, Opened: "load", Source: "stream", Outcome: "left", EndedMS: new(1.0)}); err != nil {
+		if err := RecordChatOpening(t.Context(), d.Owner, ChatOpening{At: at, AccountID: acct, Client: "browser", Opened: "load", Source: "stream", Outcome: "left", EndedMS: new(1.0)}); err != nil {
 			t.Fatal(err)
 		}
 	}
