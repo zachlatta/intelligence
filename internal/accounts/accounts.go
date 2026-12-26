@@ -68,11 +68,14 @@ type Store struct {
 	p     *pgxpool.Pool
 	roles *db.AccountRoles
 	Now   func() time.Time
+	// SignInKey keys the hashes that failed sign-ins of unknown usernames are counted under.
+	SignInKey []byte
+	hasher    *passwordHasher
 }
 
 // New keeps accounts in owner's database, each reading through its role from roles.
 func New(owner *pgxpool.Pool, roles *db.AccountRoles) *Store {
-	return &Store{p: owner, roles: roles, Now: time.Now}
+	return &Store{p: owner, roles: roles, Now: time.Now, SignInKey: []byte(randomToken()), hasher: sharedHasher}
 }
 
 // Reader is the pool a's pages read through: it sees only a's own rows.
@@ -106,7 +109,7 @@ func (s *Store) Create(ctx context.Context, username, password string) (Account,
 	if err := checkPassword(password); err != nil {
 		return Account{}, err
 	}
-	hash, err := hashPassword(password)
+	hash, err := s.hasher.hash(ctx, password)
 	if err != nil {
 		return Account{}, err
 	}
@@ -158,13 +161,17 @@ func (s *Store) Authenticate(ctx context.Context, username, password string) (Ac
 	var hash string
 	err := s.p.QueryRow(ctx, "SELECT id, role_name, password_hash FROM accounts WHERE username = $1", a.Username).Scan(&a.ID, &a.Role, &hash)
 	if errors.Is(err, pgx.ErrNoRows) {
-		_ = verifyPassword(dummyHash(), password) // take as long as for a real account
+		if _, err := s.hasher.verify(ctx, dummyHash, password); err != nil { // take as long as for a real account
+			return Account{}, err
+		}
 		return Account{}, ErrBadCredentials
 	}
 	if err != nil {
 		return Account{}, err
 	}
-	if !verifyPassword(hash, password) {
+	if ok, err := s.hasher.verify(ctx, hash, password); err != nil {
+		return Account{}, err
+	} else if !ok {
 		return Account{}, ErrBadCredentials
 	}
 	return a, nil
@@ -207,13 +214,15 @@ func (s *Store) ChangePassword(ctx context.Context, id int64, current, next stri
 	if err := s.p.QueryRow(ctx, "SELECT password_hash FROM accounts WHERE id = $1", id).Scan(&hash); err != nil {
 		return err
 	}
-	if !verifyPassword(hash, current) {
+	if ok, err := s.hasher.verify(ctx, hash, current); err != nil {
+		return err
+	} else if !ok {
 		return ErrBadCredentials
 	}
 	if err := checkPassword(next); err != nil {
 		return err
 	}
-	newHash, err := hashPassword(next)
+	newHash, err := s.hasher.hash(ctx, next)
 	if err != nil {
 		return err
 	}

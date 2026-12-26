@@ -261,17 +261,22 @@ func TestAuditRecordsRefusedAttemptsUpToALimit(t *testing.T) {
 		return n, last
 	}
 
-	for range 15 {
-		if rec := call(t, anon(h), http.MethodPost, "/api/session", `{"username":"`+h.acct.Username+`","password":"wrong-password-123456"}`, phone); rec.Code != http.StatusUnauthorized {
-			t.Fatalf("bad sign-in = %d, want 401", rec.Code)
+	for i := range 15 {
+		want := http.StatusUnauthorized
+		if i >= 5 { // from then on the address has to wait
+			want = http.StatusTooManyRequests
+		}
+		if rec := call(t, anon(h), http.MethodPost, "/api/session", `{"username":"`+h.acct.Username+`","password":"wrong-password-123456"}`, phone); rec.Code != want {
+			t.Fatalf("bad sign-in %d = %d, want %d", i, rec.Code, want)
 		}
 	}
-	want := fmt.Sprintf("%d|anonymous|%s|session.sign_in|session||Safari on iPhone|198.51.100.77|bad_credentials", h.acct.ID, h.acct.Username)
+	want := fmt.Sprintf("%d|anonymous|%s|session.sign_in|session||Safari on iPhone|198.51.100.77|too_many_attempts", h.acct.ID, h.acct.Username)
 	if n, got := row("action = 'session.sign_in'"); n != 10 || got != want {
 		t.Fatalf("%d refused sign-ins recorded, the last %q; want 10 of %q", n, got, want)
 	}
 
 	// Someone types a password into the username field: it is not kept.
+	phone["X-Forwarded-For"] = "198.51.100.78"
 	call(t, anon(h), http.MethodPost, "/api/session", `{"username":"typed-my-password-here","password":"x"}`, phone)
 	if n, got := row("summary->>'reason' = 'unknown_username'"); n != 1 || strings.Contains(got, "typed-my-password") {
 		t.Fatalf("sign-in with an unknown username recorded %d times, as %q", n, got)

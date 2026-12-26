@@ -103,14 +103,19 @@ func (a *app) recordRefusalOf(r *http.Request, account *int64, actor audit.Actor
 // recordFailedSignIn records a wrong password for username, on that account's log when there is
 // one. A username nobody has is left out: people type passwords there.
 func (a *app) recordFailedSignIn(r *http.Request, username string) {
+	a.recordRefusedSignIn(r, username, "bad_credentials", "unknown_username")
+}
+
+// recordRefusedSignIn is recordFailedSignIn for reason, or for unknown when nobody has username.
+func (a *app) recordRefusedSignIn(r *http.Request, username, reason, unknown string) {
 	actor := anonymousCaller(r)
 	id, found, err := a.store.LookupAccountID(r.Context(), username)
 	if err != nil || !found {
-		a.recordRefusalOf(r, nil, actor, "session.sign_in", "session", "", "unknown_username")
+		a.recordRefusalOf(r, nil, actor, "session.sign_in", "session", "", unknown)
 		return
 	}
 	actor.ID = strings.ToLower(strings.TrimSpace(username))
-	a.recordRefusalOf(r, audit.AccountID(id), actor, "session.sign_in", "session", "", "bad_credentials")
+	a.recordRefusalOf(r, audit.AccountID(id), actor, "session.sign_in", "session", "", reason)
 }
 
 // refusalReason is why a request about workflows or tokens was refused, never its message, which

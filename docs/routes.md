@@ -289,7 +289,8 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
 - `POST /api/accounts` with `{"username", "password"}`: makes an account and signs the browser in
   (201); 409 for a taken username, 400 for one that cannot be used or a password under 12 characters.
 - `POST /api/session` with `{"username", "password"}`: signs a browser in (204, with the session
-  cookie); 401 for a wrong username or password. `DELETE /api/session` signs it out.
+  cookie); 401 for a wrong username or password, 429 with `Retry-After` after several failures
+  ([Accounts and host keys](architecture.md#accounts-and-host-keys)). `DELETE /api/session` signs it out.
   `DELETE /api/sessions/{id}` signs out any one browser of the account by its `sessions.id` (204;
   404 for one the account does not have).
   Both sign-in and account creation accept an optional `next` local path for session diagnostics.

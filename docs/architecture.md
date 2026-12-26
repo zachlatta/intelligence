@@ -221,6 +221,11 @@ The hierarchy is hosts > workspaces > agents:
   tokens** via `POST /api/sql-tokens` and `POST /api/sql-tokens/{id}/revoke`, and all revoked by a
   password change) and
   `host_enrollments` (hosts waiting for their code to be entered). An account reads only its own.
+- `sign_in_backoffs`: failed sign-ins per client address, per account and per address on one account
+  (`failures`, `last_failed_at`), until when the next attempt is refused (`retry_at`), the turns of
+  addresses waiting for an account (`turn_at`, `next_turn_at`) and when it last signed in from each
+  address (`signed_in_at`). An account reads its own rows; no account reads those of
+  addresses alone and of usernames nobody has. Accounts and host keys, below.
 - `audit_events` and the unified view `audit_log`: append-only audit trail answering "who did this,
   when, and from where?" across the whole account without touching secrets, tokens, passwords, key
   hashes, message text or file contents. `audit_events` records state changes not already covered by
@@ -232,7 +237,8 @@ The hierarchy is hosts > workspaces > agents:
   browser's session, device and address), what (`action`, `object_type`, `object_id`), names and
   metadata before and after (`summary`; a field that can hold a secret or text is only named, in
   `changed_fields`) and how much was deleted (`deleted_counts`). A refused attempt (401, 403, 404, 409,
-  410, 412 or 423) is recorded too, up to 10 at once and 6 a minute per caller, and 100 at once and one
+  410, 412 or 423, or a sign-in that has to wait, 429) is recorded too, up to 10 at once
+  and 6 a minute per caller, and 100 at once and one
   a minute per account, with as much again for callers who are not signed in, so failed sign-ins never
   hide what an account's own callers were refused; the next row says how many were left out
   (`left_out_before`). A refusal of a caller nobody could name is on no account's log, except a failed
@@ -630,6 +636,31 @@ cookie when opening a top-level link from email. A direct visit with an existing
 updates its attributes and preserves the token and expiration. Postgres keeps only the token hash.
 The fixed expiry is 30 days from sign-in. Signing out ends that session, and changing the password
 ends all of them, and revokes the account's MCP tokens and read-only SQL tokens.
+
+Passwords are hashed and checked at most four at a time (`internal/accounts/password.go`; 19 MiB
+each), and a request that is canceled while it waits for its turn leaves the line. Failed sign-ins
+make the next ones wait (`internal/accounts/sign_in.go`, table `sign_in_backoffs`):
+
+- *Per client address*, from the fifth failure: 2 seconds, doubling with each failure up to 15
+  minutes. A successful sign-in there clears it, whichever account it was to.
+- *Per address on one account*, the same waits. Only that account's own success at that address clears
+  it, so signing in to one account does not reset the count on another.
+- *Per account*, from the tenth, whatever the address: 2 seconds, doubling up to one minute. The
+  addresses that wait for an account queue. Each is given its own turn (`turn_at`), one wait after the
+  turn before it, so an account's passwords are checked about once a minute however many addresses
+  try. Later failures do not move a turn, and one not used within two minutes of its time is gone.
+- *An address the account has signed in from* in the last year (`signed_in_at`, kept after the session
+  ends) does not queue: its turn is at most a minute away. One it has not signed in from waits for
+  those ahead of it, which can be long, and is given no turn more than a day ahead. Either way an
+  address's own failures, by whoever shares it, still make it wait as above before it is given a turn.
+- An attempt before its time is 429 with `Retry-After`, checks no password and does not lengthen the
+  wait. It is recorded in `audit_events` like any refused sign-in (`too_many_attempts`). A day
+  with no failure starts the count again.
+- A username nobody has waits just the same. What was typed is never stored: its failures are
+  counted under a hash keyed by the server.
+- The address is the last `X-Forwarded-For` entry (`audit.ClientAddr`), which the proxy in front
+  (`tailscale serve`) sets to the caller's own; a second proxy between them would have to pass that
+  on as the last entry, or all callers would count as one. A public IPv6 address counts as its /64.
 
 The `sessions` table exposes `user_agent` and `created_from_path` through read-only SQL. The path
 records the page the browser was trying to reach when it signed in or created an account. It keeps

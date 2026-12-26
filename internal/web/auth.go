@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -401,9 +402,16 @@ func (a *app) signIn(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	acct, err := a.store.Authenticate(r.Context(), req.Username, req.Password)
+	acct, err := a.store.SignIn(r.Context(), req.Username, req.Password, audit.ClientAddr(r))
 	if err != nil {
-		if errors.Is(err, accounts.ErrBadCredentials) {
+		var wait *accounts.TooManyAttemptsError
+		switch {
+		case errors.As(err, &wait):
+			a.recordRefusedSignIn(r, req.Username, "too_many_attempts", "too_many_attempts")
+			w.Header().Set("Retry-After", strconv.Itoa(wait.Seconds()))
+			http.Error(w, err.Error(), http.StatusTooManyRequests)
+			return
+		case errors.Is(err, accounts.ErrBadCredentials):
 			a.recordFailedSignIn(r, req.Username)
 		}
 		accountError(w, err)

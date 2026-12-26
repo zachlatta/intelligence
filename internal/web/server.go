@@ -305,6 +305,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	context.AfterFunc(cfg.Context, roles.Close)
 	store := accounts.New(cfg.DB, roles)
 	store.Now = cfg.Now
+	store.SignInKey = deriveServerKey(cfg, "intelligence-sign-in-backoff:v1")
 	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), refusals: audit.DefaultRefusalLimiter(cfg.Now), waits: newPageWaits(time.Now)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
 	a.wf.Version = cfg.Version

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
 func TestSessionOnCrossSiteNavigation(t *testing.T) {
@@ -164,5 +166,52 @@ func TestSessionCreationMetadataIsReadableViaSQL(t *testing.T) {
 		if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"rows":[["`+ua+`","`+req.source+`",true]]`) {
 			t.Errorf("session metadata for %s: %d %s", req.path, res.Code, res.Body)
 		}
+	}
+}
+
+// After several failed sign-ins an address waits: even the right password is 429 with Retry-After,
+// and recorded, until its time comes. Other addresses sign in as ever.
+func TestFailedSignInsMakeTheirAddressWait(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = func() time.Time { return now } })
+	signIn := func(addr, username, password string, want int) http.Header {
+		t.Helper()
+		// The caller sends an entry of its own, which the proxy's follows.
+		rec := call(t, anon(h), http.MethodPost, "/api/session", fmt.Sprintf(`{"username":%q,"password":%q}`, username, password),
+			map[string]string{"Sec-Fetch-Site": "same-origin", "X-Forwarded-For": "203.0.113.99, " + addr})
+		if rec.Code != want {
+			t.Fatalf("sign in as %s from %s: %d %s, want %d", username, addr, rec.Code, rec.Body, want)
+		}
+		return rec.Header()
+	}
+	const here, there = "192.0.2.10", "192.0.2.11"
+	for _, username := range []string{"someone", "nobody-by-this-name"} {
+		for range 5 {
+			signIn(here, username, "not the password", http.StatusUnauthorized)
+		}
+		for _, name := range []string{"someone", "nobody-by-this-name"} {
+			got := signIn(here, name, testPassword, http.StatusTooManyRequests)
+			if got.Get("Retry-After") != "2" || got.Get("Set-Cookie") != "" {
+				t.Errorf("%s: headers %v, want Retry-After 2 and no cookie", name, got)
+			}
+		}
+		signIn(there, "someone", testPassword, http.StatusNoContent)
+		now = now.Add(2 * time.Second)
+		signIn(here, "someone", testPassword, http.StatusNoContent)
+	}
+
+	var known, unknown int
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE account_id = $1), count(*) FILTER (WHERE account_id IS NULL) FROM audit_events
+		WHERE action = 'session.sign_in' AND result = 'refused' AND client_addr = $2 AND summary->>'reason' = 'too_many_attempts'`, h.acct.ID, here).Scan(&known, &unknown); err != nil || known != 2 || unknown != 2 {
+		t.Errorf("recorded %d refusals on the account and %d on none (%v), want 2 and 2", known, unknown, err)
+	}
+	if n := countRows(t, d, `SELECT count(*) FROM audit_events e WHERE to_jsonb(e)::text LIKE '%nobody-by%'`) +
+		countRows(t, d, `SELECT count(*) FROM sign_in_backoffs b WHERE to_jsonb(b)::text LIKE '%nobody-by%'`); n != 0 {
+		t.Errorf("a username nobody has is stored in %d rows", n)
+	}
+	if says := strings.Join(auditSays(t, h, "/audit"), "\n"); !strings.Contains(says, "Someone tried to sign in as someone") || !strings.Contains(says, "too many attempts") {
+		t.Errorf("the audit log page does not say who tried to sign in and why it was refused:\n%s", says)
 	}
 }

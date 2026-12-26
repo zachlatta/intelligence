@@ -63,6 +63,11 @@ var (
 // deriveEmbedSignKey is the key embed links are signed with, from Config.EmbedSigningKey or else a
 // database password. Changing the setting or the version in the label ends every link handed out before.
 func deriveEmbedSignKey(cfg Config) []byte {
+	return deriveServerKey(cfg, "intelligence-mcp-embed-signing-key:v2")
+}
+
+// deriveServerKey is the server's key for the one use label names.
+func deriveServerKey(cfg Config, label string) []byte {
 	var seed []byte
 	switch {
 	case len(cfg.EmbedSigningKey) > 0:
@@ -76,7 +81,7 @@ func deriveEmbedSignKey(cfg Config) []byte {
 		_, _ = rand.Read(seed)
 	}
 	mac := hmac.New(sha256.New, seed)
-	_, _ = mac.Write([]byte("intelligence-mcp-embed-signing-key:v2"))
+	_, _ = mac.Write([]byte(label))
 	return mac.Sum(nil)
 }
 
