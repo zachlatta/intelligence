@@ -723,3 +723,94 @@ func TestWaitingQueueDemoScreenshot(t *testing.T) {
 		t.Fatalf("screenshot failed: %v\n%s", err, output)
 	}
 }
+
+// A report from before the run last left the queue is its last one, not what it does now, until it
+// reports again. A run that was never queued after its report, and simply works on, is not affected.
+func TestAReportFromBeforeTheQueueIsNotCurrent(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute).Add(-5 * time.Minute)}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.QueueInterval = time.Hour
+		c.Now = clock.Now
+	})
+	b := sendReport(t, h, wfReport())
+	wf := fixedWorkflow(t, h)
+	key := keyOf(t, h, "host-1")
+	must := func(run string, m map[string]string) {
+		t.Helper()
+		if code, msg := move(t, h, key, run, m); code != http.StatusOK {
+			t.Fatalf("%v: %d %s", m, code, msg)
+		}
+	}
+	shown := func(name, run, line, by string) {
+		t.Helper()
+		var got string
+		var current bool
+		if err := d.Owner.QueryRow(t.Context(), `SELECT a.activity_superseded_by, f.status_current
+			FROM workflow_run_activity a JOIN workflow_runs_in_flight f USING (run_id) WHERE run_id = $1`, run).Scan(&got, &current); err != nil || got != by || current != (by == "") {
+			t.Errorf("%s: activity_superseded_by is %q and status_current %t (%v), want %q", name, got, current, err, by)
+		}
+		label, lead := `class="now-label">Now<`, "<div>"
+		switch by {
+		case "queued":
+			label, lead = `class="now-label">Last<`, "<div>Queued now. Last report: "
+		case "resumed":
+			label, lead = `class="now-label">Last<`, "<div>At work again. Last report: "
+		}
+		page := get(t, h, "/workflow-runs/"+run, nil).Body.String()
+		if !strings.Contains(page, label) || !strings.Contains(page, lead+line+"</div>") {
+			t.Errorf("%s: the page does not head it with %s and %q", name, label, lead)
+		}
+		// in progress, and in the table of runs
+		if list := get(t, h, "/workflows", nil).Body.String(); strings.Count(list, lead+line+"</div>") != 2 {
+			t.Errorf("%s: the lists of runs do not both say %q", name, lead+line)
+		}
+	}
+
+	memMinute(t, b, clock.Now(), 16*gib, 8*gib)
+	runA := startRun(t, h, wf, "Paint the fence")
+	succeed(t, b, b.command(), `{"workspaceId":"w-a","agentId":"orch-a"}`)
+	clock.Add(time.Second)
+	must(runA, map[string]string{"move": "status", "now": "Mixing the paint"})
+	shown("at work", runA, "Mixing the paint", "")
+
+	// It asks, another run takes its room, and its answer waits in the queue.
+	must(runA, map[string]string{"move": "ask", "note": "Which color?"})
+	park := b.command()
+	succeed(t, b, park, `{"workspaceId":"w-a","agentId":"orch-a","archivedAgents":1,"parkedAgents":["orch-a"]}`)
+	clock.Add(time.Second)
+	runB := startRun(t, h, wf, "Lay the path")
+	succeed(t, b, b.command(), `{"workspaceId":"w-b","agentId":"orch-b"}`)
+	clock.Add(time.Second)
+	must(runB, map[string]string{"move": "status", "now": "Laying the stones"})
+	clock.Add(time.Minute)
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO agent_minutes (host, agent_id, minute, mem_max) VALUES ('host-1', 'orch-b', $1, $2)`, clock.Now(), 4*gib); err != nil {
+		t.Fatal(err)
+	}
+	memMinute(t, b, clock.Now(), 16*gib, 4*gib)
+	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+runA+"/reply", `{"text":"Blue please"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("reply = %d %s", rec.Code, rec.Body)
+	}
+	shown("queued", runA, "Mixing the paint", "queued")
+	must(runB, map[string]string{"move": "next", "summary": "The stones lie"})
+	shown("a run that works on", runB, "Laying the stones", "")
+
+	// The other run ends, and it leaves the queue.
+	must(runB, map[string]string{"move": "done", "summary": "Finished"})
+	succeed(t, b, b.command(), `{"workspaceId":"w-b"}`)
+	clock.Add(time.Minute)
+	memMinute(t, b, clock.Now(), 16*gib, 8*gib)
+	if got := runField(t, h, runA, "status"); got != workflow.Running {
+		t.Fatalf("status = %v (%v), want running", got, runField(t, h, runA, "queue_reason"))
+	}
+	shown("at work again", runA, "Mixing the paint", "resumed")
+	clock.Add(time.Second)
+	must(runA, map[string]string{"move": "next", "summary": "The paint is mixed"})
+	shown("at its next step, with nothing new said", runA, "Mixing the paint", "resumed")
+	must(runA, map[string]string{"move": "status", "now": "Painting the fence blue"})
+	shown("a new report", runA, "Painting the fence blue", "")
+	clock.Add(time.Minute)
+	must(runA, map[string]string{"move": "next", "summary": "One coat is on"})
+	shown("working on", runA, "Painting the fence blue", "")
+}

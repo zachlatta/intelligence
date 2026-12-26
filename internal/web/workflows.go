@@ -690,7 +690,7 @@ type runAnswerRow struct {
 type runRow struct {
 	ActivityETAEstimated                                                 bool
 	ActivityWaitingOn                                                    string
-	ActivitySupersededBy                                                 string // workflow_run_activity: queued, held, waiting, stalled or ended; "" at work
+	ActivitySupersededBy                                                 string // workflow_run_activity: queued, held, waiting, stalled, ended or resumed; "" at work
 	CurrentActivity                                                      string
 	ActivityUpdatedAt, ActivityETA                                       *time.Time
 	PausedAt                                                             *time.Time // workflow_runs.paused_at
@@ -899,6 +899,8 @@ func (r runRow) ActivityLead() string {
 		return "Last activity: "
 	case "held":
 		return "Held for another run now. Last report: "
+	case "resumed":
+		return "At work again. Last report: "
 	}
 	return strings.ToUpper(r.ActivitySupersededBy[:1]) + r.ActivitySupersededBy[1:] + " now. Last report: "
 }

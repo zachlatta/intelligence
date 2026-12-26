@@ -5225,7 +5225,9 @@ not end it, unless the run was waiting on that one.
 Lines older than 30 minutes are marked stale. Ended runs show “Last activity”. A run that was queued,
 held for another run, parked on an ask or stalled is no longer doing what it last reported, so its
 line reads “Queued now. Last report: …” (Held for another run, Waiting, Stalled), and its page heads the line **Last**
-rather than **Now**, as it does a stale one. `workflow_run_activity.activity_superseded_by` is that
+rather than **Now**, as it does a stale one. So does a run that is at work again but has not reported
+since it last left the queue ("At work again. Last report: …"): a report from before `dequeued_at` is its last
+one until a new one comes, and a run that simply works on keeps its line. `workflow_run_activity.activity_superseded_by` is that
 rule in SQL.
 
 What is in flight, and what does it wait for, is one query:
