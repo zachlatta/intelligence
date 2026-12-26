@@ -19,7 +19,7 @@ func TestNotificationAskMigrationLinksPastAlertsToTheirAsks(t *testing.T) {
 		}
 	}
 	exec(`DROP SCHEMA public CASCADE; CREATE SCHEMA public`)
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "20261225T1830_notification_ask_event.sql")); err != nil {
+	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "20261227T1031_notification_ask_event.sql")); err != nil {
 		t.Fatalf("previous schema: %v", err)
 	}
 	exec(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'upgrade', 'x', 'upgrade_reader') ON CONFLICT (id) DO NOTHING;
