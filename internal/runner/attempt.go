@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -242,6 +243,8 @@ type attemptMeta struct {
 	Container string    `json:"container"`
 	Sha       string    `json:"sha"`
 	StartedAt time.Time `json:"startedAt"`
+	// Services: a repair run's checks, with services of their own until the attempt is over (checkHold).
+	Services bool `json:"services,omitempty"`
 }
 
 type attemptOutcome struct {
@@ -952,15 +955,20 @@ func cleanupAttempt(r *run, kind, cmdID string) {
 	_ = os.Remove(attemptMetaPath(r, kind, cmdID))
 }
 
-// runTrackedAttempt executes or rejoins an idempotent tracked attempt (gate or verify) for cmdID.
+// runTrackedAttempt executes or rejoins an idempotent tracked attempt (gate or verify) for cmdID, argv
+// with vars and the environment of the checks of sha, which only a new attempt starts services for.
 // When ctx is canceled or liveness is unknown, out and its metadata are preserved on disk so a
 // restarted host can rejoin; otherwise the returned cleanup func removes them after the caller
 // reads the result file.
-func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sha string, argv []string) (attemptOutcome, string, func(), error) {
+func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sha string, vars, argv []string) (attemptOutcome, string, func(), error) {
 	ioDir := filepath.Join(r.dir, "io")
 	dirName := attemptDirName(kind, cmdID)
 	out := filepath.Join(ioDir, dirName)
 	cleanup := func() { cleanupAttempt(r, kind, cmdID) }
+	over := func(outcome attemptOutcome) (attemptOutcome, string, func(), error) {
+		r.awaitChecksOver(ctx, dirName)
+		return outcome, out, cleanup, nil
+	}
 
 	unlock, err := lockFile(ctx, attemptLockPath(r, kind))
 	if err != nil {
@@ -985,7 +993,7 @@ func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sh
 	switch st {
 	case attemptStateFinished:
 		release()
-		return outcome, out, cleanup, nil
+		return over(outcome)
 	case attemptStateRunning:
 		release()
 		outcome, err := m.waitAttempt(ctx, r, meta, dirName)
@@ -995,7 +1003,7 @@ func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sh
 			}
 			return attemptOutcome{}, "", nil, err
 		}
-		return outcome, out, cleanup, nil
+		return over(outcome)
 	case attemptStateDead:
 		cleanup()
 	case attemptStateNone:
@@ -1007,6 +1015,16 @@ func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sh
 	if err := m.stopPriorAttempts(ctx, r, kind, cmdID); err != nil {
 		return attemptOutcome{}, "", nil, err
 	}
+	env, hold, err := m.checkEnvironmentFor(ctx, r, sha)
+	if err != nil {
+		return attemptOutcome{}, "", nil, err
+	}
+	following := false
+	defer func() {
+		if !following {
+			m.endChecks(ctx, r, hold)
+		}
+	}()
 	ioRoot, subRoot, dirInfo, err := prepareAttemptDir(ioDir, dirName)
 	if err != nil {
 		return attemptOutcome{}, "", nil, err
@@ -1019,12 +1037,14 @@ func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sh
 	}
 	_ = ioRoot.Close()
 
-	meta = attemptMeta{Kind: kind, CommandID: cmdID, Container: r.st.Container, Sha: sha, StartedAt: m.now().UTC()}
+	meta = attemptMeta{Kind: kind, CommandID: cmdID, Container: r.st.Container, Sha: sha, StartedAt: m.now().UTC(), Services: hold != nil}
 	if err := writeAttemptMeta(attemptMetaPath(r, kind, cmdID), meta); err != nil {
 		removeAttemptDirSafe(ioDir, dirName, false)
 		return attemptOutcome{}, "", nil, err
 	}
-	if err := m.launchAttempt(ctx, r, kind, cmdID, argv); err != nil {
+	following = true
+	m.followChecks(r, hold, meta)
+	if err := m.launchAttempt(ctx, r, kind, cmdID, withVars(argv, slices.Concat(vars, env))); err != nil {
 		if !errors.Is(ctx.Err(), context.Canceled) {
 			cleanup()
 		}
@@ -1045,7 +1065,7 @@ func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sh
 		}
 		return attemptOutcome{}, "", nil, err
 	}
-	return outcome, out, cleanup, nil
+	return over(outcome)
 }
 
 func isAttemptPrefix(name string) (kind, suffix string, ok bool) {

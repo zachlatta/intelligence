@@ -2461,8 +2461,9 @@ checks) get that commit's environment: the host asks the server for the file of 
 room), starts the services beside the run container, fenced like any run's, and passes the file's
 values with the command. Before the required checks of a gate or a land the runner runs the file's setup once, in a checkout of its
 own; a setup that fails is a failed check, `environment-setup`. As the checks do, it runs in the run's
-container, with the run's logins there. The services and their booking go when the checks end, and
-the run itself still has none. So try a commit before entering a gate with it: a commit with no
+container, with the run's logins there. The services and their booking go when the checks end, not when the
+host client does: one that restarts while the checks go on keeps their services, and starts no second set. Checks
+of another kind wait until then. The run itself still has none. So try a commit before entering a gate with it: a commit with no
 passed try has its checks run without the services, and `intelligence workflow next --recheck` runs them
 again after a try. `internal/runner/environment_checks.go` has this.
 

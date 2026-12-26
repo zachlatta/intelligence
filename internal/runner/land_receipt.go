@@ -346,6 +346,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		removeAttemptToken(ioDir, dirName)
 		l, lerr := ReadLandResult(out)
 		cleanupAttempt(r, attemptKindLand, q.CommandID)
+		r.awaitChecksOver(ctx, dirName)
 		uncertain := func(why string) LandResult {
 			res := finish(started, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol,
 				Detail: why + ": the land may have pushed before it stopped, and nothing ran again"})
@@ -516,17 +517,22 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		}
 		return finish(started, notRun("stopping a prior land attempt: "+Redact(err.Error()))), nil
 	}
-	env, checksOver, err := m.checkEnvironmentFor(ctx, r, q.Sha)
-	if err != nil {
-		return finish(started, notRun("the environment of the land's checks: "+redactOutput(err.Error()))), nil
-	}
-	defer checksOver()
 	// Whether the environment file it lands passed a try: the server's record, not the container's word.
-	// Asked before there is a token, so a refusal leaves none in the container.
+	// Asked before there is a token or a service, so a refusal leaves none.
 	tried, err := m.api.triedEnvironment(ctx, r, q.Sha, q.RequestID)
 	if err != nil {
 		return finish(started, notRun("asking the server for the commit's environment try: "+Redact(err.Error()))), nil
 	}
+	env, hold, err := m.checkEnvironmentFor(ctx, r, q.Sha)
+	if err != nil {
+		return finish(started, notRun("the environment of the land's checks: "+redactOutput(err.Error()))), nil
+	}
+	following := false
+	defer func() {
+		if !following {
+			m.endChecks(ctx, r, hold)
+		}
+	}()
 	// Derive the land token and marshal approval BEFORE creating io/land-<cmdID> so the container
 	// has no window to swap out the directory during the network round-trip.
 	var tokenBytes []byte
@@ -556,7 +562,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		_ = subRoot.Close()
 		_ = ioRoot.Close()
 	}
-	meta := attemptMeta{Kind: attemptKindLand, CommandID: q.CommandID, Container: r.st.Container, Sha: q.Sha, StartedAt: m.now().UTC()}
+	meta := attemptMeta{Kind: attemptKindLand, CommandID: q.CommandID, Container: r.st.Container, Sha: q.Sha, StartedAt: m.now().UTC(), Services: hold != nil}
 	if err := writeAttemptMeta(attemptMetaPath(r, attemptKindLand, q.CommandID), meta); err != nil {
 		closeRoots()
 		removeAttemptDirSafe(ioDir, dirName, true)
@@ -596,6 +602,8 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		argv = append(argv, "--attested", q.Attested)
 	}
 	argv = append(argv, "--out", attemptContainerDir(attemptKindLand, q.CommandID))
+	following = true
+	m.followChecks(r, hold, meta)
 	if err := m.launchAttempt(ctx, r, attemptKindLand, q.CommandID, withVars(argv, append(vars, env...))); err != nil {
 		return checkLandMaybeInFlight(started, err, false, "running the land in the container failed")
 	}

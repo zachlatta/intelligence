@@ -14,8 +14,9 @@ import (
 // branch). A run started without its environment has no services and none of the file's values, so a
 // required check that needs them could never pass, and the repaired file never land. For a commit
 // that passed a try of the run, its checks therefore get that commit's environment: the host starts
-// the file's services beside the run container for as long as the checks take, and the runner runs
-// the file's setup first, in a checkout of its own, then every check as it always does.
+// the file's services beside the run container for as long as the checks take, over a restart of the host
+// client too, and the runner runs the file's setup first, in a checkout of its own, then every check as
+// it always does.
 //
 // The file is the server's record of the passed try, never the container's word. The services are
 // ones any run of that commit would have, fenced, labelled and removed with the run's; what the run
@@ -30,28 +31,28 @@ const (
 	checkRoomEvery = 10 * time.Second
 )
 
-// checkEnvironmentFor is the `env` arguments for the checks of commit sha in r's container, whose
-// services run until done is called. For all but a repair run that is checkEnv, and nothing starts.
-func (m *Manager) checkEnvironmentFor(ctx context.Context, r *run, sha string) (vars []string, done func(), err error) {
+// checkHold is the services of a repair run's checks. They are the tracked attempt's they were started
+// for (attempt.go), not of the command that waits for it nor of this host client: they go when the attempt
+// is over, whoever started it (followChecks).
+type checkHold struct {
+	attempt string        // attemptDirName, once there is one
+	over    chan struct{} // closed once the services are gone
+}
+
+// checkEnvironmentFor is the `env` arguments for the checks of commit sha in r's container, for an attempt
+// that is about to start. For all but a repair run that is checkEnv, and hold is nil: nothing starts. The
+// caller ends hold (endChecks), or has it follow the attempt (followChecks).
+func (m *Manager) checkEnvironmentFor(ctx context.Context, r *run, sha string) (vars []string, hold *checkHold, err error) {
 	if !r.repairs() {
-		return r.checkEnv(), func() {}, nil
+		return r.checkEnv(), nil, nil
 	}
-	select {
-	case r.checking <- struct{}{}: // a gate's checks and a land's would take each other's services away
-	case <-ctx.Done():
-		return nil, nil, ctx.Err()
+	if hold, err = r.holdChecks(ctx); err != nil { // a gate's checks and a land's would take each other's services away
+		return nil, nil, err
 	}
-	free := func() { <-r.checking }
 	source, err := m.bookChecks(ctx, r, sha)
 	if err != nil || source == "" {
-		free()
-		return nil, func() {}, err
-	}
-	done = func() {
-		defer free()
-		cctx, cancel := m.cleanupContext(ctx)
-		defer cancel()
-		m.dropCheckServices(cctx, r)
+		r.releaseChecks(hold)
+		return nil, nil, err
 	}
 	e, err := ParseEnvironment([]byte(source))
 	if err == nil {
@@ -64,7 +65,7 @@ func (m *Manager) checkEnvironmentFor(ctx context.Context, r *run, sha string) (
 		cancel()
 	}
 	if err != nil {
-		done()
+		m.endChecks(ctx, r, hold)
 		return nil, nil, fmt.Errorf("the services of %s at %s, for its checks: %w", EnvironmentFile, short(sha), err)
 	}
 	c := e.forChecks()
@@ -74,10 +75,110 @@ func (m *Manager) checkEnvironmentFor(ctx context.Context, r *run, sha string) (
 	}
 	b, err := json.Marshal(c)
 	if err != nil {
-		done()
+		m.endChecks(ctx, r, hold)
 		return nil, nil, err
 	}
-	return []string{EnvCheckEnvironment + "=" + string(b)}, done, nil
+	return []string{EnvCheckEnvironment + "=" + string(b)}, hold, nil
+}
+
+// holdChecks waits until no checks of r have services, and has the next ones be the caller's.
+func (r *run) holdChecks(ctx context.Context) (*checkHold, error) {
+	select {
+	case r.checking <- struct{}{}:
+		return &checkHold{over: make(chan struct{})}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *run) releaseChecks(hold *checkHold) {
+	close(hold.over)
+	<-r.checking
+}
+
+// endChecks removes the services of hold, nil for none.
+func (m *Manager) endChecks(ctx context.Context, r *run, hold *checkHold) {
+	if hold == nil {
+		return
+	}
+	cctx, cancel := m.cleanupContext(ctx)
+	defer cancel()
+	m.dropCheckServices(cctx, r)
+	r.releaseChecks(hold)
+}
+
+// followChecks ends hold, nil for none, once the attempt meta names is over. When this host client stops
+// first, the services stay beside the attempt, for the next one to follow (resumeChecks).
+func (m *Manager) followChecks(r *run, hold *checkHold, meta attemptMeta) {
+	if hold == nil {
+		return
+	}
+	hold.attempt = attemptDirName(meta.Kind, meta.CommandID)
+	r.held.Store(hold)
+	m.background(func(ctx context.Context) {
+		if m.awaitAttemptOver(ctx, r, meta) {
+			m.endChecks(ctx, r, hold)
+		}
+	})
+}
+
+// awaitAttemptOver waits until the attempt has ended, died or been removed; false when ctx ended first.
+// One that cannot be told dead is running.
+func (m *Manager) awaitAttemptOver(ctx context.Context, r *run, meta attemptMeta) bool {
+	ioDir, dirName := filepath.Join(r.dir, "io"), attemptDirName(meta.Kind, meta.CommandID)
+	metaPath := attemptMetaPath(r, meta.Kind, meta.CommandID)
+	tick := time.NewTicker(m.attemptPoll())
+	defer tick.Stop()
+	// It may be starting still, with no pid yet.
+	probe := time.Now().Add(max(attemptStartTimeout, m.attemptLiveness()))
+	for {
+		if _, ended := readAttemptOutcomeIn(ioDir, dirName); ended || !exists(metaPath) || !attemptDirExistsNoFollow(ioDir, dirName) {
+			return true
+		}
+		if time.Now().After(probe) {
+			st, _, _, _ := m.inspectAttempt(ctx, r, meta.Kind, meta.CommandID, meta.Sha)
+			if ctx.Err() == nil && st != attemptStateRunning && st != attemptStateUnknown {
+				return true
+			}
+			probe = time.Now().Add(m.attemptLiveness())
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tick.C:
+		}
+	}
+}
+
+// awaitChecksOver waits for the services of the attempt dirName, which is over, to be gone.
+func (r *run) awaitChecksOver(ctx context.Context, dirName string) {
+	if hold := r.held.Load(); hold != nil && hold.attempt == dirName {
+		select {
+		case <-hold.over:
+		case <-ctx.Done():
+		}
+	}
+}
+
+// resumeChecks is for a run a restarted host client found: the services of checks that go on in its
+// container stay until those are over, and any others, of checks that are not running, go.
+func (m *Manager) resumeChecks(ctx context.Context, r *run) {
+	hold, err := r.holdChecks(ctx)
+	if err != nil {
+		return
+	}
+	metas, _ := filepath.Glob(filepath.Join(r.dir, attemptsDirName, "*.json"))
+	for _, path := range metas {
+		meta, err := readAttemptMeta(path)
+		if err != nil || !meta.Services || meta.Container != r.st.Container {
+			continue
+		}
+		if _, ended := readAttemptOutcomeIn(filepath.Join(r.dir, "io"), attemptDirName(meta.Kind, meta.CommandID)); !ended {
+			m.followChecks(r, hold, meta)
+			return
+		}
+	}
+	m.endChecks(ctx, r, hold)
 }
 
 // bookChecks is the environment file that passed a try of r at sha, its services' memory booked; "" when

@@ -281,6 +281,8 @@ type run struct {
 	try   *envTry
 	// checking holds the services a repair run's checks have for now (checkEnvironmentFor): one at a time.
 	checking chan struct{}
+	// held is the newest services that followed an attempt (followChecks).
+	held atomic.Pointer[checkHold]
 }
 
 // Manager keeps one container per run on this host; each run's state is also on disk (run.json),
@@ -1232,12 +1234,7 @@ func (m *Manager) Gate(ctx context.Context, runID, cmdID, sha string, reviewed [
 	if len(ok) > 0 {
 		vars = append(vars, GateReviewedEnv+"="+strings.Join(ok, ","))
 	}
-	env, done, err := m.checkEnvironmentFor(ctx, r, sha)
-	if err != nil {
-		return GateResult{}, err
-	}
-	defer done()
-	res, out, cleanup, err := m.runTrackedAttempt(ctx, r, attemptKindGate, cmdID, sha, withVars(argv, append(vars, env...)))
+	res, out, cleanup, err := m.runTrackedAttempt(ctx, r, attemptKindGate, cmdID, sha, vars, argv)
 	if err != nil {
 		return GateResult{}, err
 	}
@@ -1282,12 +1279,7 @@ func (m *Manager) Verify(ctx context.Context, runID, cmdID, sha, base string) (V
 		argv = append(argv, "--base", base)
 	}
 	argv = append(argv, "--out", attemptContainerDir(attemptKindVerify, cmdID))
-	env, done, err := m.checkEnvironmentFor(ctx, r, sha)
-	if err != nil {
-		return VerifyResult{}, err
-	}
-	defer done()
-	res, out, cleanup, err := m.runTrackedAttempt(ctx, r, attemptKindVerify, cmdID, sha, withVars(argv, env))
+	res, out, cleanup, err := m.runTrackedAttempt(ctx, r, attemptKindVerify, cmdID, sha, nil, argv)
 	if err != nil {
 		return VerifyResult{}, err
 	}
@@ -1946,7 +1938,7 @@ func (m *Manager) Resume(ctx context.Context) error {
 		}
 		m.pruneRunAttempts(ctx, r, true)
 		if r.repairs() {
-			m.dropCheckServices(ctx, r) // of checks the last host client was running
+			m.resumeChecks(ctx, r)
 		}
 		if err := m.serveAgentSock(r); err != nil {
 			errs = append(errs, err)
