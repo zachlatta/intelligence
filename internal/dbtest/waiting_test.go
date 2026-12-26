@@ -30,7 +30,7 @@ func TestTheReserveGrowsWithTheDatabases(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.Close(context.Background())
-	const enough = databaseBytes + maxReserve + databases*growthBytes
+	const enough = databaseBytes + baseReserve + databases*growthBytes
 	sp.disk = says(enough)
 	if err := sp.makeRoom(t.Context(), admin, false); err != nil {
 		t.Errorf("with room for %d databases to grow: %v", databases, err)
@@ -51,7 +51,7 @@ func TestOnlyTheFirstDatabaseOfAProcessTakesFromTheReserve(t *testing.T) {
 	if err := sp.ensureSchemaInfo(t.Context()); err != nil { // the template first
 		t.Fatal(err)
 	}
-	sp.disk = says(databaseBytes + maxReserve*3/4)
+	sp.disk = says(databaseBytes + baseReserve*3/4)
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second) // far below when waiting makes a test urgent
 	defer stop()
 	var got atomic.Int32
@@ -92,21 +92,35 @@ func TestAMadeDatabaseDoesNotWaitForALookForRoom(t *testing.T) {
 		}
 		return diskSpace{}, false
 	}
+	// Ends the test's waits, at once when a database cannot be made.
+	ctx, stop := context.WithTimeout(t.Context(), time.Minute)
+	defer stop()
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	wg.Go(func() {
-		if _, err := sp.acquire(t.Context()); err != nil {
-			t.Error(err)
+		if _, err := sp.acquire(ctx); err != nil {
+			t.Errorf("the first test's database: %v", err)
+			stop()
+			return
 		}
-		<-looking
-		close(made)
+		select {
+		case <-looking:
+			close(made)
+		case <-ctx.Done():
+			t.Error("the second test never looked for room")
+		}
 	})
 	for looks.Load() == 0 {
+		if ctx.Err() != nil {
+			t.Error("the first test never looked for room")
+			return
+		}
 		time.Sleep(time.Millisecond)
 	}
 	wg.Go(func() {
-		if _, err := sp.acquire(t.Context()); err != nil {
-			t.Error(err)
+		if _, err := sp.acquire(ctx); err != nil {
+			t.Errorf("the second test's database: %v", err)
+			stop()
 		}
 	})
 }

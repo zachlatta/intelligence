@@ -24,9 +24,9 @@ const (
 	// growthBytes is what stays free for each database there is, since they grow while tests use
 	// them: by up to 6 MB each on average, measured over whole suites.
 	growthBytes = 10 << 20
-	// maxReserve is what stays free beside that on a disk of 4 GB or more, and an eighth on a
+	// baseReserve is what stays free beside that on a disk of 4 GB or more, and an eighth on a
 	// smaller one: for the write-ahead log (max_wal_size is 256 MB) and Postgres's temporary files.
-	maxReserve = 512 << 20
+	baseReserve = 512 << 20
 
 	minPause = 50 * time.Millisecond
 	maxPause = time.Second
@@ -123,7 +123,7 @@ func (sp *slotPool) makeRoom(ctx context.Context, admin *pgx.Conn, urgent bool) 
 		}
 		d, ok := sp.disk(ctx, admin)
 		d.free -= promised * databaseBytes
-		reserve := min(d.total/8, maxReserve) + databases*growthBytes
+		reserve := min(d.total/8, baseReserve) + databases*growthBytes
 		if urgent {
 			reserve /= 2
 		}
