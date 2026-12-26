@@ -51,6 +51,11 @@ A change to the gateway reaches traffic only when a new tag is released as above
 from `main` never carries it, for V1 hosts in gateway mode and V2 runs alike, since both reach the
 providers through this one resource. Until the release, the running gateway behaves as its tag did.
 
+- **Prompt cache writes by lifetime.** The gateway records how much of a Claude response's cache write
+  is kept for 5 minutes and how much for an hour (`cache_write_5m_tokens`, `cache_write_1h_tokens`;
+  main README, Prompt cache lifetimes). Deploy the server first, since its migration adds the
+  columns, then release as above. A gateway released before this leaves both 0; the sessions get
+  their lifetimes either way.
 - **Codex streams without an event-stream media type.** The gateway reads the usage of a
   successful `POST /backend-api/codex/responses` whose media type arrives as `text/plain` (gzip or
   not) or not at all as the event stream it is. A gateway released before this records such
