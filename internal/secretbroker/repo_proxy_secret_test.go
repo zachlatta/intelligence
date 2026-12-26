@@ -309,3 +309,46 @@ func TestARepositorysRequestIsDeliveredByProxyOnly(t *testing.T) {
 		t.Fatalf("an account-wide proxy grant: %s", got)
 	}
 }
+
+// Standing full PDW, which opens to a workflow's run recorded with write, opens nothing to a
+// repository: not to its request for pdw, nor to a run whose only request for it was its repository's,
+// though that one is recorded with write. The workflow's own request keeps what it is entitled to.
+func TestStandingFullPDWIsNotARepositorys(t *testing.T) {
+	t.Parallel()
+	f := setupStanding(t)
+	f.turnOnRead(t)
+	f.turnOnFull(t)
+	wf := f.workflow(t, "")
+	ask := func(run string) Decision {
+		t.Helper()
+		ds, err := f.b.Evaluate(ctx, 1, Owner{RunID: run}, []Requested{{Name: "pdw", Source: "repo", Delivery: "proxy", Access: "write"}})
+		if err != nil || len(ds) != 1 {
+			t.Fatalf("evaluate: %+v %v", ds, err)
+		}
+		return ds[0]
+	}
+	run, d := f.start(t, wf, "")
+	if d.Status != "granted" || !d.StandingFull {
+		t.Fatalf("the workflow's own: %+v", d)
+	}
+	f.expect(t, "the workflow's own", run, "read write")
+	if d := ask(run); d.Status != "ungranted" || d.StandingFull || d.Access != "" {
+		t.Errorf("its repository's: %+v", d)
+	}
+	f.expect(t, "after its repository asked", run, "read write")
+
+	alone := f.runAt(t, 1, wf, "container", f.clk.now())
+	if _, err := f.d.Owner.Exec(ctx, `INSERT INTO secret_requests (account_id, run_id, name, delivery, source, access, admitted_access)
+		VALUES (1, $1, 'pdw', 'proxy', 'repo', 'write', 'write')`, alone); err != nil {
+		t.Fatal(err)
+	}
+	if d := ask(alone); d.Status != "ungranted" || d.StandingFull {
+		t.Errorf("a run only its repository asked for: %+v", d)
+	}
+	tok, _, err := f.creds.Mint(ctx, runcredsMint(alone))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.gw[alone] = f.gatewayFor(t, tok.Reveal())
+	f.expect(t, "a run only its repository asked for", alone, "")
+}

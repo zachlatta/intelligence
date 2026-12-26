@@ -139,6 +139,89 @@ func TestPinnedEnvironmentRequestsItsSecrets(t *testing.T) {
 	}
 }
 
+// A run started without its environment asks for no repository secret, whatever its host pins or an
+// environment kept for it lists, and the server's own answer to its host has no file.
+func TestARunWithoutItsEnvironmentRequestsNoRepositorySecret(t *testing.T) {
+	t.Parallel()
+	f := &fakeSecretRequests{}
+	g := newPinRig(t, func(c *Config) { c.SecretRequests = f })
+	without := func(run string) {
+		t.Helper()
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET without_environment = true WHERE id = $1`, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := g.run()
+	without(run)
+	g.pin(run, g.admit(run, 0), 0, demoEnvironment)
+	g.admit(run, 1)
+	if got := f.Of(run); len(got) != 0 {
+		t.Errorf("it asked for %+v", got)
+	}
+	if n := countRows(t, g.d, `SELECT count(*) FROM run_environments WHERE run_id = $1`, run); n != 0 {
+		t.Errorf("it pinned %d environments", n)
+	}
+	kept := g.run()
+	g.pin(kept, g.admit(kept, 0), 0, demoEnvironment)
+	if got := f.Of(kept); len(got) != 2 {
+		t.Fatalf("a run with its environment asked for %+v", got)
+	}
+	without(kept)
+	g.admit(kept, 1)
+	if got := f.Of(kept); len(got) != 2 {
+		t.Errorf("a later container of it asked again: %+v", got)
+	}
+}
+
+// grantingRequests is a secret broker that says a repository may have full PDW, and a workflow read.
+type grantingRequests struct{ fakeSecretRequests }
+
+func (f *grantingRequests) Evaluate(ctx context.Context, account int64, o secretbroker.Owner, reqs []secretbroker.Requested) ([]secretbroker.Decision, error) {
+	ds, err := f.fakeSecretRequests.Evaluate(ctx, account, o, reqs)
+	for i, r := range reqs {
+		ds[i] = secretbroker.Decision{Name: r.Name, Status: "granted", Access: "read"}
+		if r.Source == "repo" {
+			ds[i].Access, ds[i].StandingFull = "write", true
+		}
+	}
+	return ds, err
+}
+
+// A run's PDW access is recorded from its workflow's own request only: an answer to its repository's
+// request of the same name changes nothing, whatever it says.
+func TestARepositorysRequestNeverRecordsPDWAccess(t *testing.T) {
+	t.Parallel()
+	f := &grantingRequests{}
+	g := newPinRig(t, func(c *Config) { c.SecretRequests = f })
+	if rec := call(t, g.h, http.MethodPost, "/api/secret-catalog", `{"name":"pdw","engine":"pdw","sensitivity":"low"}`, sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatalf("catalog: %d %s", rec.Code, rec.Body)
+	}
+	run := g.run()
+	if _, err := g.d.Owner.Exec(t.Context(), `INSERT INTO secret_requests (account_id, run_id, name, delivery, source, why, access)
+		VALUES ($1, $2, 'pdw', 'proxy', 'workflow', 'The workflow reads PDW.', 'read')`, g.h.fixture.acct.ID, run); err != nil {
+		t.Fatal(err)
+	}
+	admitted := func(when string) {
+		t.Helper()
+		if n := countRows(t, g.d, `SELECT count(*) FROM secret_requests WHERE run_id = $1 AND name = 'pdw' AND admitted_access = 'read'`, run); n != 1 {
+			t.Errorf("%s: the run is not recorded with read", when)
+		}
+	}
+	root := g.admit(run, 0)
+	admitted("admitted")
+	g.pin(run, root, 0, "version: 1\nsecrets: [{name: pdw, why: the tests read it}]\n")
+	admitted("its repository asked")
+	g.admit(run, 1)
+	admitted("a later container")
+	sources := map[string]int{}
+	for _, r := range f.Of(run) {
+		sources[r.Source]++
+	}
+	if sources["repo"] != 2 || sources["workflow"] != 2 {
+		t.Errorf("asked %v", sources)
+	}
+}
+
 // With no broker, or one that does not answer, the pin and the later admission work as ever, and
 // the run's page says what the repository asks for and links to where it is granted.
 func TestPinnedEnvironmentWithoutABroker(t *testing.T) {

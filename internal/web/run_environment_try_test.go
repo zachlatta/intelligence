@@ -218,6 +218,52 @@ func TestV2RunRepairsABadEnvironmentFile(t *testing.T) {
 	}
 }
 
+// The secrets a file lists are for runs of it. A try of a commit whose file lists one passes and asks
+// the secret broker for nothing; so does a run started without its environment, which holds no token
+// for the secrets route; a run that starts with the file asks.
+func TestATryAndARepairRunAskForNoSecret(t *testing.T) {
+	t.Parallel()
+	const lists = "secrets: [{name: example/maps-key, why: the map tests call the live service}]\n"
+	g, _ := newEnvironmentRig(t, map[string]string{runner.EnvironmentFile: environmentYAML("64", lists)})
+	f := &fakeSecretRequests{}
+	g.h.srv.cfg.SecretRequests = f
+	routed := func(run string) int {
+		t.Helper()
+		return g.count(`SELECT count(*) FROM derived_credentials d JOIN run_credentials c ON c.id = d.run_credential_id
+			WHERE c.run_id = $1 AND 'secrets' = ANY(d.routes)`, run)
+	}
+	wf := g.workflow("Ship it", landDefinition(g.repo))
+	body, _ := json.Marshal(map[string]any{"workflowId": wf, "input": "Repair it", "withoutEnvironment": true})
+	rec := call(t, g.h, http.MethodPost, "/api/workflow-runs", string(body), sameOriginFetch)
+	var out struct{ ID string }
+	if _ = json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != http.StatusCreated {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	g.pass()
+	g.deliver()
+	if status, _, _ := g.run(out.ID); status != workflow.Running {
+		t.Fatalf("the run is %s", status)
+	}
+	r := g.landing(out.ID)
+	commit := r.commit(t, "another check", map[string]string{runner.EnvironmentFile: environmentYAML("64", lists+"check: test -f README.md\n")})
+	if said, res := g.tryEnvironment(out.ID, commit); res.Result != runner.TryPassed {
+		t.Fatalf("the try: %+v\n%s", res, said)
+	}
+	var try string
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT id::text FROM run_environment_tries WHERE run_id = $1`, out.ID).Scan(&try); err != nil {
+		t.Fatal(err)
+	}
+	if asked := append(f.Of(out.ID), f.Of(try)...); len(asked) != 0 || routed(out.ID) != 0 {
+		t.Errorf("asked for %+v, %d tokens with the secrets route", asked, routed(out.ID))
+	}
+	with := g.start(wf, "Add a feature")
+	g.pass()
+	g.deliver()
+	if got := f.Of(with); len(got) != 1 || got[0].Source != "repo" || got[0].Name != "example/maps-key" || routed(with) == 0 {
+		t.Errorf("a run with its environment asked for %+v, %d tokens with the secrets route", got, routed(with))
+	}
+}
+
 // Only V2 runs start with an environment, so only they start without one; and the choice is each
 // run's own.
 func TestStartingWithoutTheEnvironment(t *testing.T) {

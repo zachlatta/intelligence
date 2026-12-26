@@ -1,9 +1,11 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,9 +13,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/gatewayauth"
 )
 
 // tryRig is a V2 run of a repository without an environment file, ready, on a host whose containers
@@ -979,5 +984,66 @@ func TestAStatusReplacedAsItIsReadIsRead(t *testing.T) {
 	close(stop)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A file that lists a secret passes its try like any other: the try keeps the setup's token, which
+// opens tunnels only, to its end. No token it is given has the secrets route, and nothing asks the
+// server for a secret.
+func TestATryOfAFileThatListsASecretKeepsTheSetupsToken(t *testing.T) {
+	t.Parallel()
+	rig, eng := newServiceRig(t)
+	var mu sync.Mutex
+	var paths, routes []string
+	rig.cfg.Client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		paths = append(paths, r.URL.Path)
+		if strings.HasSuffix(r.URL.Path, "/gateway-tokens") {
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			r.Body = io.NopCloser(bytes.NewReader(b))
+			var in struct{ Routes []string }
+			if err := json.Unmarshal(b, &in); err != nil {
+				return nil, err
+			}
+			routes = append(routes, strings.Join(in.Routes, ","))
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	rig.restart(t)
+	repo, src := repoWith(t, map[string]string{"README.md": "hello\n"})
+	if _, err := rig.m.Create(t.Context(), envSpec(repo, 0)); err != nil {
+		t.Fatal(err)
+	}
+	g := &tryRig{startRig: rig, eng: eng, work: filepath.Join(rig.dir, "work", "app"), bare: filepath.Join(filepath.Dir(src), "app.git"),
+		socket: filepath.Join(rig.dir, "io", AgentSockName)}
+	out := filepath.Dir(g.bare)
+	copyTo := func(name string) string { return "cp \"$TEST_IO/" + GatewayName + "\" " + filepath.Join(out, name) }
+	commit := g.commit(t, map[string]string{EnvironmentFile: "version: 1\nsecrets: [{name: example/maps-key, why: live maps}]\n" +
+		"setup:\n  - " + copyTo("in-setup") + "\ncheck: " + copyTo("in-check") + "\n"})
+	mu.Lock()
+	paths, routes = nil, nil // of the try only, from here
+	mu.Unlock()
+	if said, res := g.try(t, commit); res.Result != TryPassed || res.Error != "" {
+		t.Fatalf("%+v\n%s", res, said)
+	}
+	g.assertGone(t)
+	for _, name := range []string{"in-setup", "in-check"} {
+		if b, err := os.ReadFile(filepath.Join(out, name)); err != nil || !strings.Contains(string(b), "igt_setup") {
+			t.Errorf("%s: the try's token is %s (%v)", name, b, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(routes, []string{gatewayauth.RouteEgress}) {
+		t.Errorf("the try's tokens are for %q, want one for %s", routes, gatewayauth.RouteEgress)
+	}
+	for _, p := range paths {
+		if strings.Contains(p, "secret") || strings.HasSuffix(p, "/credentials") || strings.HasSuffix(p, "/environment") {
+			t.Errorf("the try asked %s", p)
+		}
 	}
 }
