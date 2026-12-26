@@ -92,7 +92,6 @@ type LiveCheck struct {
 	Finish *FinishReport `json:"finish,omitempty"`
 }
 
-// LiveCheckResult closes an open check.
 type LiveCheckResult struct {
 	Result string `json:"result"`
 	Link   string `json:"link,omitempty"`

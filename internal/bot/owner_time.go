@@ -74,6 +74,15 @@ func (in PromptInput) timeNote() string {
 		"Commands, schedules and files keep the format they need.\n"
 }
 
+// weekdayTime and dateTime are the times of the live facts, which are only in prompts: a page never shows them.
+func weekdayTime(t time.Time, zone *time.Location) string {
+	return t.In(zone).Format("Mon Jan 2, 3:04 PM MST")
+}
+
+func dateTime(t time.Time, zone *time.Location) string {
+	return t.In(zone).Format("Jan 2, 3:04 PM MST")
+}
+
 func zoneOffset(t time.Time) int {
 	_, offset := t.Zone()
 	return offset

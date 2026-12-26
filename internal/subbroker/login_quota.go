@@ -22,7 +22,6 @@ type LoginQuota struct {
 	Windows      []LoginWindow
 }
 
-// LoginWindow is a quota window's newest reading.
 type LoginWindow struct {
 	ID         string
 	UsedPct    float64
@@ -31,7 +30,6 @@ type LoginWindow struct {
 	Stale      bool // too old to say what is used now, or of a window that has reset since
 }
 
-// Querier is a pool or a transaction.
 type Querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
