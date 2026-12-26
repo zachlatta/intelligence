@@ -177,6 +177,19 @@ func (e *serviceEngine) pulls() (n int) {
 	return n
 }
 
+// Memory is a stand-in for what a run's containers use: 1 MiB for each service there, and 2 GiB.
+func (e *serviceEngine) Memory(_ context.Context, runID string) (int64, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := int64(2 << 30)
+	for _, s := range e.specs {
+		if s.RunID == runID {
+			n += 1 << 20
+		}
+	}
+	return n, nil
+}
+
 func (e *serviceEngine) RunService(_ context.Context, s ServiceSpec) error {
 	if e.onRun != nil {
 		e.onRun()

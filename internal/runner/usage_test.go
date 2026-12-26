@@ -50,3 +50,29 @@ func TestCgroupCPUUsage(t *testing.T) {
 		t.Fatal("a cgroup path outside /sys/fs/cgroup was read")
 	}
 }
+
+// A container's memory is what the kernel cannot take back of it: no file cache or reclaimable slab.
+func TestCgroupMemory(t *testing.T) {
+	t.Parallel()
+	for what, c := range map[string]struct {
+		cgroup, dir, stat string
+		want              int64 // -1 for an error
+	}{
+		"v2": {"0::/docker/abc\n", "docker/abc", "anon 1000\nfile 900000\nkernel 5000\nkernel_stack 10\npagetables 20\npercpu 1\nsock 2\nshmem 300\nfile_mapped 7\n" +
+			"slab_reclaimable 4000\nslab_unreclaimable 40\nslab 4040\n", 1373},
+		"v1":              {"9:memory:/docker/abc\n1:name=systemd:/docker/abc\n", "memory/docker/abc", "cache 900000\nrss 1\ntotal_cache 900000\ntotal_rss 1000\ntotal_shmem 300\n", 1300},
+		"no reading":      {"0::/docker/abc\n", "docker/abc", "file 1\n", -1},
+		"another's files": {"0::/../../../etc\n", "x", "anon 1\n", -1},
+	} {
+		root := t.TempDir()
+		writeFiles(t, root, map[string]string{"proc/42/cgroup": c.cgroup, "sys/fs/cgroup/" + c.dir + "/memory.stat": c.stat})
+		got, err := cgroupMemory(root, 42)
+		if (err != nil) != (c.want < 0) || (err == nil && got != c.want) {
+			t.Errorf("%s: %d %v, want %d", what, got, err, c.want)
+		}
+		// Beside one that has ended, and one Docker has no process of any more.
+		if got, err := cgroupsMemory(root, []string{"43", "42", "0"}); (err != nil) != (c.want < 0) || (err == nil && got != c.want) {
+			t.Errorf("%s, of several: %d %v, want %d", what, got, err, c.want)
+		}
+	}
+}

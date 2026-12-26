@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -269,10 +271,12 @@ func randomRunID(t *testing.T) string {
 type runImageEngine struct {
 	Docker
 	image string
+	env   map[string]string // more of the run containers' environment
 }
 
 func (e runImageEngine) Run(ctx context.Context, s ContainerSpec) error {
 	s.Image = e.image
+	maps.Copy(s.Env, e.env)
 	return e.Docker.Run(ctx, s)
 }
 
@@ -282,11 +286,12 @@ type dockerRig struct {
 	server   *stubServer
 	image    string // the test Postgres, by digest
 	runImage string // what run containers run
+	state    string // the host's state directory
 }
 
 // newDockerRig is a dockerRig whose runs are runs, removed when the test ends. It skips where there
 // is no Docker or no fence.
-func newDockerRig(t *testing.T, runs *[]string) *dockerRig {
+func newDockerRig(t *testing.T, runs *[]string, change ...func(*HostConfig)) *dockerRig {
 	t.Helper()
 	image := dockerPostgresByDigest(t)
 	nft := strings.Fields(os.Getenv("INTELLIGENCE_NETFW_NFT"))
@@ -320,9 +325,13 @@ func newDockerRig(t *testing.T, runs *[]string) *dockerRig {
 	server := &stubServer{gen: -1, tryTime: 600}
 	hs := httptest.NewServer(http.HandlerFunc(server.handler))
 	t.Cleanup(hs.Close)
-	m, err := NewManager(HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil },
+	cfg := HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil },
 		Engine: runImageEngine{image: runImage}, Network: fence, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
-		Binary: bin, Heartbeat: time.Hour, StopGrace: 5 * time.Second, Logf: t.Logf})
+		Binary: bin, Heartbeat: time.Hour, StopGrace: 5 * time.Second, Logf: t.Logf}
+	for _, f := range change {
+		f(&cfg)
+	}
+	m, err := NewManager(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +347,7 @@ func newDockerRig(t *testing.T, runs *[]string) *dockerRig {
 		}
 		_ = os.RemoveAll(state)
 	})
-	return &dockerRig{m: m, server: server, image: image, runImage: runImage}
+	return &dockerRig{m: m, server: server, image: image, runImage: runImage, state: cfg.StateDir}
 }
 
 // TestEnvironmentOnDocker is the whole of it on a real host: a repository whose file asks for
@@ -572,5 +581,120 @@ func TestTryOnDocker(t *testing.T) {
 	}
 	if now, err := os.ReadFile(filepath.Join(dir, "io", EnvPinnedName)); err != nil || !bytes.Equal(now, pinned) {
 		t.Errorf("the run's pinned file became %s (%v)", now, err)
+	}
+}
+
+// relayScript passes each connection to port 8000 on to the Unix socket /relay/sock. The Postgres image has perl.
+const relayScript = `use IO::Socket::INET; use IO::Socket::UNIX; $SIG{CHLD} = "IGNORE";
+my $l = IO::Socket::INET->new(LocalPort => 8000, Listen => 64, ReuseAddr => 1) or die;
+sub pass { my ($from, $to, $b) = @_; while (sysread($from, $b, 65536)) { my $at = 0;
+  while ($at < length $b) { my $n = syswrite($to, $b, length($b) - $at, $at); exit unless $n; $at += $n } } shutdown($to, 1) }
+while (1) { my $c = $l->accept or next; next if fork; my $u = IO::Socket::UNIX->new(Peer => "/relay/sock") or exit;
+  if (fork) { pass($c, $u) } else { pass($u, $c) } exit }`
+
+// onDockerBridge serves h where run containers may reach it, in place of the gateway, and returns its address. A
+// host's own firewall may keep them from the host's ports, so a container that has one published passes it on.
+func onDockerBridge(t *testing.T, h http.Handler, cfg *HostConfig) string {
+	t.Helper()
+	dir := t.TempDir()
+	ln, err := net.Listen("unix", filepath.Join(dir, "sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.Chmod(dir, 0o755), os.Chmod(filepath.Join(dir, "sock"), 0o666)); err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: time.Minute}
+	go func() { _ = srv.Serve(ln) }()
+	bridge := dockerT(t, "network", "inspect", "bridge", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}")
+	name := "environment-test-relay-" + randomRunID(t)[:8]
+	dockerT(t, "run", "-d", "--name", name, "-p", bridge+"::8000", "--mount", "type=bind,source="+dir+",target=/relay", "--entrypoint", "perl", dockerPostgres, "-e", relayScript)
+	t.Cleanup(func() {
+		_ = exec.Command("docker", "rm", "-f", "-v", name).Run()
+		_ = srv.Close()
+	})
+	addr := netip.MustParseAddrPort(dockerT(t, "port", name, "8000/tcp"))
+	cfg.Policy.Gateway = append(cfg.Policy.Gateway, netfw.Endpoint{Prefix: netip.PrefixFrom(addr.Addr(), 32), Ports: []uint16{addr.Port()}})
+	return addr.String()
+}
+
+// withSavedSetups has cfg keep setups, and its containers and the host itself take g for GitHub.
+func withSavedSetups(t *testing.T, g *fakeGitHub, cfg *HostConfig) {
+	t.Helper()
+	at := onDockerBridge(t, g, cfg)
+	cfg.SavedCopies, cfg.SavedSetups, cfg.BuildPoll = true, true, 50*time.Millisecond
+	cfg.gitConfig = [][2]string{{"url." + g.url + "/.insteadOf", "https://github.com/"}}
+	eng, ok := cfg.Engine.(runImageEngine)
+	if !ok {
+		t.Fatal("the containers run no local image")
+	}
+	eng.env = map[string]string{"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "url.http://x-access-token:" + copyLogin + "@" + at + "/.insteadOf",
+		"GIT_CONFIG_VALUE_0": "https://github.com/"}
+	cfg.Engine = eng
+}
+
+// TestSavedSetupOnDocker is a saved setup for real: one run's start finds none, the host makes one in a container
+// of its own on a network of its own, and the next run's start has it, with a Python virtual environment's
+// kind of links, read-only directories and a database of its own. Nothing of the making is left. It needs what
+// TestEnvironmentOnDocker needs.
+//
+//	INTELLIGENCE_NETFW_NFT="sudo -n nft" go test -run TestSavedSetupOnDocker -v ./internal/runner
+func TestSavedSetupOnDocker(t *testing.T) {
+	runs := []string{randomRunID(t), randomRunID(t)}
+	g := newFakeGitHub(t)
+	rig := newDockerRig(t, &runs, func(cfg *HostConfig) { withSavedSetups(t, g, cfg) })
+	rig.server.account, rig.server.login = 7, copyLogin
+	g.write(t, ".gitignore", "how\nvenv/\n")
+	g.write(t, "setup.sh", `set -e
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE TABLE widgets (n int)'
+if [ -x venv/bin/sh ] && [ -e "$HOME/go/pkg/mod/m@v1/go.mod" ]; then echo warm > how; exit 0; fi
+echo cold > how
+mkdir -p venv/bin "$HOME/go/pkg/mod/m@v1" "$HOME/.cache"
+ln -s /usr/bin/env venv/bin/env; ln -s /bin/sh venv/bin/sh; ln -s "$HOME/go/pkg/mod/m@v1" venv/mod
+echo 'module m' > "$HOME/go/pkg/mod/m@v1/go.mod"; chmod 444 "$HOME/go/pkg/mod/m@v1/go.mod"; chmod 555 "$HOME/go/pkg/mod/m@v1"
+head -c 20000000 /dev/urandom > "$HOME/.cache/big"
+`)
+	if err := os.MkdirAll(filepath.Join(g.src, ".intelligence"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g.write(t, EnvironmentFile, "version: 1\nservices:\n  - name: postgres\n    image: "+rig.image+"\n"+
+		"    env: {POSTGRES_PASSWORD: postgres, POSTGRES_DB: app}\n    command: [postgres, -c, fsync=off]\n"+
+		"    ready: pg_isready -h 127.0.0.1 -U postgres -d app\n    memoryMB: 256\n"+
+		"env: {DATABASE_URL: \"postgresql://postgres:postgres@postgres:5432/app\"}\n"+
+		"setup: [sh ./setup.sh]\ncheck: venv/bin/sh -c 'cat venv/mod/go.mod' && test \"$(psql \"$DATABASE_URL\" -tAc 'SELECT count(*) FROM widgets')\" = 0\n")
+	g.push(t, "an environment")
+	for i, want := range []struct{ detail, how string }{{"setup from nothing: " + noSavedSetup, "cold"}, {"setup from the saved copy: ", "warm"}} {
+		rig.server.mu.Lock()
+		rig.server.gen, rig.server.row, rig.server.reports = -1, nil, nil
+		rig.server.mu.Unlock()
+		if _, err := rig.m.Create(t.Context(), CreateSpec{RunID: runs[i], Image: "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64),
+			Repo: "https://github.com/acme/app", Branch: "wf-task-1", CPUs: 1, MemoryMB: 1024, NoPaseo: true}); err != nil {
+			t.Fatal(err)
+		}
+		rig.m.bgDone.Wait()
+		rig.server.mu.Lock()
+		j := slices.IndexFunc(rig.server.reports, func(r phaseRow) bool { return r.Phase == PhaseSetup })
+		detail := rig.server.reports[j].Detail
+		rig.server.mu.Unlock()
+		dir, _ := rig.m.runDir(runs[i])
+		how, _ := os.ReadFile(filepath.Join(dir, "work/app/how"))
+		if !strings.HasPrefix(detail, want.detail) || strings.TrimSpace(string(how)) != want.how {
+			t.Fatalf("start %d: %q, %s", i+1, detail, how)
+		}
+		t.Logf("start %d: %s", i+1, detail)
+	}
+	built := rig.server.built()
+	if len(built) != 1 || built[0].Result != SetupSaved || built[0].Bytes < 20e6 || !built[0].Removed || built[0].Memory <= 0 || built[0].Memory > 4<<30 {
+		t.Fatalf("made %+v", built)
+	}
+	if left := dockerT(t, "ps", "-aq", "--filter", "label="+LabelRun+"="+built[0].ID); left != "" {
+		t.Errorf("the making left containers %s", left)
+	}
+	n, _ := netfw.NamesFor(built[0].ID)
+	if exec.Command("docker", "network", "inspect", n.Network).Run() == nil {
+		t.Error("the making left its network")
+	}
+	if exists(filepath.Join(rig.m.setupBuildDir(), tryDirName)) {
+		t.Error("the making left its directory")
 	}
 }

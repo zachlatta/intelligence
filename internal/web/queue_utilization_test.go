@@ -493,3 +493,55 @@ func createWorkflowWithPriority(t *testing.T, h http.Handler, name, repo, priori
 	}
 	return out.ID
 }
+
+// A V1 run ends the making of a saved setup on its host as it asks for room, and starts at once where only that
+// making's memory is in its way, in the newest minute too: it finds the host as if it were not there.
+func TestASavedSetupDelaysNoV1Run(t *testing.T) {
+	t.Parallel()
+	for what, c := range map[string]struct {
+		uses, avail int64 // GiB of 16
+		gone        time.Duration
+		status      string
+	}{
+		"while it is made":            {uses: 11, avail: 1, status: "starting"},
+		"just after":                  {uses: 11, avail: 1, gone: 20 * time.Second, status: "starting"},
+		"gone before the minute":      {uses: 11, avail: 1, gone: 2 * time.Minute, status: "queued"},
+		"when others have the memory": {uses: 1, avail: 1, status: "queued"},
+	} {
+		t.Run(what, func(t *testing.T) {
+			t.Parallel()
+			d := dbtest.New(t)
+			clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute).Add(10 * time.Second)}
+			h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+			b := sendReport(t, h, wfReport())
+			wf := fixedWorkflow(t, h)
+			minute := clock.Now().Truncate(time.Minute).Add(-time.Minute)
+			var id string
+			if err := d.Owner.QueryRow(t.Context(), `INSERT INTO saved_setup_builds (account_id, host, pool, repo, commit_sha, fingerprint, mem, started_at, expires_at)
+				SELECT account_id, 'host-1', 'default', 'github.com/acme/app', repeat('a', 40), repeat('b', 64), $1, $2, $2::timestamptz + interval '1 hour'
+				FROM host_keys WHERE host = 'host-1' RETURNING id::text`, 12*gib, minute.Add(-3*time.Minute)).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.Owner.Exec(t.Context(), `INSERT INTO saved_setup_build_minutes (build_id, account_id, minute, mem)
+				SELECT id, account_id, $1, $2 FROM saved_setup_builds`, minute, c.uses*gib); err != nil {
+				t.Fatal(err)
+			}
+			want := "yielded"
+			if c.gone > 0 {
+				want = "saved"
+				if _, err := d.Owner.Exec(t.Context(), `UPDATE saved_setup_builds SET result = 'saved', finished_at = $1, removed_at = $1`, clock.Now().Add(-c.gone)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			memMinute(t, b, minute, 16*gib, c.avail*gib)
+			run := startRun(t, h, wf, "a task")
+			if got := runField(t, h, run, "status"); got != c.status {
+				t.Errorf("the run is %v, want %s: %v", got, c.status, runField(t, h, run, "queue_reason"))
+			}
+			var got string
+			if err := d.Owner.QueryRow(t.Context(), `SELECT result FROM saved_setup_builds WHERE id = $1`, id).Scan(&got); err != nil || got != want {
+				t.Errorf("the making is %s (%v), want %s", got, err, want)
+			}
+		})
+	}
+}

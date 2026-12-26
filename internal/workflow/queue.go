@@ -14,6 +14,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/repolimit"
+	"github.com/zachlatta/intelligence/internal/scheduler"
 )
 
 // HostAdmissionOverride is an alias for fleet.AdmissionOverride so queue admission and host
@@ -433,7 +434,8 @@ func (c *capacity) charge(workflow string) (cpuPct, load float64) {
 }
 
 // loadCapacity reads host's capacity (see roomDecision), to judge the runs on it and a candidate of
-// workflowID ("" when the candidate is one of them).
+// workflowID ("" when the candidate is one of them). A run asks for room, so it ends the making of a
+// saved setup there.
 func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID string) (*capacity, error) {
 	ov, err := loadHostOverride(ctx, tx, host)
 	if err != nil {
@@ -449,6 +451,9 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 	if away != "" {
 		c.away = away
 		return c, nil
+	}
+	if err := scheduler.YieldBuild(ctx, tx, host, now); err != nil {
+		return nil, err
 	}
 	diskFree, err := loadHostDiskFree(ctx, tx, host)
 	if err != nil {
@@ -506,6 +511,12 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		c.hold = fmt.Sprintf("%s takes no work: it keeps CPUs free for other work, and its newest measurement has no reading of its %s", host, c.m.unread())
 		return c.unmeasured(ctx, tx)
 	}
+	// What the making of a saved setup used in that minute is no run's loss: it goes (scheduler.YieldBuild).
+	build, err := scheduler.BuildMemory(ctx, tx, host, c.m.At)
+	if err != nil {
+		return nil, err
+	}
+	c.m.MemMin = max(c.m.MemMin, min(c.m.MemMin+build, c.m.MemTotal))
 	if c.cores, err = e.workflowCores(ctx, tx, host, workflowID); err != nil {
 		return nil, err
 	}

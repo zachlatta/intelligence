@@ -50,12 +50,95 @@ func (d Docker) Usage(ctx context.Context, container string) (Usage, error) {
 	return Usage{Running: true, CPUUsageUsec: usec}, nil
 }
 
-// cgroupCPUUsage is pid's cgroup's CPU time in microseconds, reading root's /proc and
-// /sys/fs/cgroup: cpu.stat's usage_usec on the unified hierarchy (v2), else cpuacct.usage (v1).
-func cgroupCPUUsage(root string, pid int) (int64, error) {
-	f, err := os.Open(filepath.Join(root, "proc", strconv.Itoa(pid), "cgroup"))
+// MemoryReader is an Engine that can say what memory a run's containers use.
+type MemoryReader interface {
+	Memory(ctx context.Context, runID string) (int64, error)
+}
+
+// Memory is the bytes that runID's running containers, its services included, hold and the kernel cannot take
+// back: what the host has less of for them. It too reads their cgroups on the host.
+func (d Docker) Memory(ctx context.Context, runID string) (int64, error) {
+	out, err := d.cmd(ctx, "ps", "-q", "--filter", "label="+LabelRun+"="+runID)
 	if err != nil {
 		return 0, err
+	}
+	ids := strings.Fields(string(out))
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	if out, err = d.cmd(ctx, append([]string{"inspect", "--format", "{{.State.Pid}}"}, ids...)...); err != nil {
+		return 0, err
+	}
+	return cgroupsMemory("/", strings.Fields(string(out)))
+}
+
+// cgroupsMemory is the cgroupMemory of containers with the init processes pids together. One that ended
+// meanwhile holds nothing.
+func cgroupsMemory(root string, pids []string) (sum int64, err error) {
+	for _, f := range pids {
+		pid, err := strconv.Atoi(f)
+		if err != nil {
+			return 0, fmt.Errorf("docker inspect: unexpected %q", f)
+		}
+		if pid <= 0 {
+			continue
+		}
+		n, err := cgroupMemory(root, pid)
+		if err != nil {
+			if _, gone := os.Stat(filepath.Join(root, "proc", f)); errors.Is(gone, os.ErrNotExist) {
+				continue
+			}
+			return 0, err
+		}
+		sum += n
+	}
+	return sum, nil
+}
+
+// cgroupMemory is what pid's cgroup holds and cannot be taken back: no file cache, and no slab the kernel can
+// free.
+func cgroupMemory(root string, pid int) (int64, error) {
+	v2, v1, err := cgroupDirs(root, pid, "memory")
+	if err != nil {
+		return 0, err
+	}
+	dir, fields := v2, []string{"anon", "shmem", "kernel_stack", "pagetables", "percpu", "sock", "slab_unreclaimable"}
+	if v1 != "" {
+		dir, fields = v1, []string{"total_rss", "total_shmem"}
+	}
+	if dir == "" {
+		return 0, errors.New("no memory cgroup for the process")
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "memory.stat"))
+	if err != nil {
+		return 0, err
+	}
+	var sum int64
+	found := false
+	for line := range strings.SplitSeq(string(b), "\n") {
+		name, v, _ := strings.Cut(line, " ")
+		if !slices.Contains(fields, name) {
+			continue
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("memory.stat: %w", err)
+		}
+		sum += n
+		found = found || name == fields[0]
+	}
+	if !found {
+		return 0, fmt.Errorf("memory.stat has no %s", fields[0])
+	}
+	return sum, nil
+}
+
+// cgroupDirs are pid's cgroup's directories below root's /sys/fs/cgroup, by root's /proc: on the unified
+// hierarchy (v2), and on the one that has controller (v1). Either is "" when it has none.
+func cgroupDirs(root string, pid int, controller string) (v2, v1 string, err error) {
+	f, err := os.Open(filepath.Join(root, "proc", strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return "", "", err
 	}
 	defer func() { _ = f.Close() }()
 	fs := filepath.Join(root, "sys", "fs", "cgroup")
@@ -66,7 +149,6 @@ func cgroupCPUUsage(root string, pid int) (int64, error) {
 		}
 		return full, nil
 	}
-	var v2, v1 string
 	s := bufio.NewScanner(f)
 	for s.Scan() {
 		// hierarchy-id:controllers:path
@@ -76,17 +158,24 @@ func cgroupCPUUsage(root string, pid int) (int64, error) {
 		}
 		if parts[0] == "0" && parts[1] == "" {
 			if v2, err = inside(parts[2]); err != nil {
-				return 0, err
+				return "", "", err
 			}
 			continue
 		}
-		if slices.Contains(strings.Split(parts[1], ","), "cpuacct") {
+		if slices.Contains(strings.Split(parts[1], ","), controller) {
 			if v1, err = inside(filepath.Join(parts[1], parts[2])); err != nil {
-				return 0, err
+				return "", "", err
 			}
 		}
 	}
-	if err := s.Err(); err != nil {
+	return v2, v1, s.Err()
+}
+
+// cgroupCPUUsage is pid's cgroup's CPU time in microseconds, reading root's /proc and
+// /sys/fs/cgroup: cpu.stat's usage_usec on the unified hierarchy (v2), else cpuacct.usage (v1).
+func cgroupCPUUsage(root string, pid int) (int64, error) {
+	v2, v1, err := cgroupDirs(root, pid, "cpuacct")
+	if err != nil {
 		return 0, err
 	}
 	// A hybrid host's unified hierarchy may lack the cpu controller: then v1's cpuacct.

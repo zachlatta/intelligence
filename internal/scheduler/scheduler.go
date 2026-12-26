@@ -250,8 +250,14 @@ func BookServices(ctx context.Context, tx pgx.Tx, runID string, mem int64, at ti
 		return "", err
 	}
 	for _, h := range hosts {
-		if h.name == name && mem > h.freeMem() {
+		if h.name != name {
+			continue
+		}
+		if mem > h.freeMem() {
 			return fmt.Sprintf("they need %s memory, and %s only has %s free", gibs(mem), name, gibs(h.freeMem())), nil
+		}
+		if err := h.claim(ctx, tx, mem, at); err != nil {
+			return "", err
 		}
 	}
 	return "", nil
@@ -407,6 +413,9 @@ func (s *Scheduler) Pass(ctx context.Context) error {
 	}
 	if err := s.endTries(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("environment tries: %w", err))
+	}
+	if err := s.endBuilds(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("saved setups being made: %w", err))
 	}
 	rows, err := s.DB.Query(ctx, `SELECT p.account_id, p.pool FROM run_placements p
 		JOIN workflow_runs r ON r.id = p.run_id
@@ -681,6 +690,9 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 			best.giveBack(gpus)
 			continue
 		case err != nil:
+			return launchErrs, err
+		}
+		if err := best.claim(ctx, tx, run.req.memory(), now); err != nil {
 			return launchErrs, err
 		}
 		best.book(run.req)

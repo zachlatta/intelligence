@@ -44,6 +44,7 @@ type stubServer struct {
 	reports []phaseRow
 	revoked []string
 	env     map[string]any // the run's pinned environment; nil for none
+	envOf   string         // the run that asked about it last: another one has none
 	pins    int
 	noRoom  string
 	account int64  // the runs' account, as a credential's answer names it
@@ -52,10 +53,28 @@ type stubServer struct {
 	tries   []stubTry
 	noTry   string // why there is no room for a try
 	tryTime int    // a try's limit in seconds; 0: a minute
+
+	builds  []stubBuild
+	noBuild string // why there is no room to save a setup
+	over    bool   // a run needs the room of the one being made
 }
 
 // stubTry is a try as the server has it.
 type stubTry struct{ ID, Commit, Source, Result, Error string }
+
+// stubBuild is the making of a saved setup as the server has it.
+type stubBuild struct {
+	ID, Run, Commit, Source, Result, Error string
+	Bytes                                  float64
+	Memory                                 float64 // the most its host said it uses
+	Removed                                bool    // its host said that its containers are gone
+}
+
+func (s *stubServer) built() []stubBuild {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]stubBuild(nil), s.builds...)
+}
 
 func (s *stubServer) tried() []stubTry {
 	s.mu.Lock()
@@ -81,6 +100,14 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 	gen := 0
 	if g, ok := in["generation"].(float64); ok {
 		gen = int(g)
+	}
+	if p := r.URL.Path; strings.HasSuffix(p, "/environment/pinned") || strings.HasSuffix(p, "/environment") {
+		if run := strings.Split(p, "/")[4]; run != s.envOf {
+			if s.envOf != "" {
+				s.env = nil
+			}
+			s.envOf = run
+		}
 	}
 	switch p := r.URL.Path; {
 	case strings.HasSuffix(p, "/credentials"):
@@ -138,6 +165,34 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 		id := fmt.Sprintf("%08x-0000-4000-8000-00000000c0de", 0xfeed0000+len(s.tries))
 		s.tries = append(s.tries, stubTry{ID: id, Commit: in["commit"].(string), Source: in["source"].(string)})
 		answer(map[string]any{"id": id, "memory_mb": 4096, "cpus": 2, "limit_seconds": cmp.Or(s.tryTime, 60)})
+	case strings.HasSuffix(p, "/environment/setup-builds"):
+		if s.noBuild != "" {
+			answer(map[string]any{"no_room": s.noBuild})
+			return
+		}
+		id := fmt.Sprintf("%08x-0000-4000-8000-00000000b11d", 0xb0110000+len(s.builds))
+		s.builds = append(s.builds, stubBuild{ID: id, Run: strings.Split(p, "/")[4], Commit: in["commit"].(string), Source: in["source"].(string)})
+		answer(map[string]any{"id": id, "memory_mb": 4096, "cpus": 2, "limit_seconds": cmp.Or(s.tryTime, 60), "token": buildToken, "expires_at": time.Now().Add(time.Hour)})
+	case strings.HasPrefix(p, "/api/v2/setup-builds/") && strings.HasSuffix(p, "/alive"):
+		for i := range s.builds {
+			if b := &s.builds[i]; strings.HasSuffix(p, "/"+b.ID+"/alive") {
+				n, _ := in["memory_bytes"].(float64)
+				b.Memory = max(b.Memory, n)
+			}
+		}
+		answer(map[string]any{"over": s.over})
+	case strings.HasPrefix(p, "/api/v2/setup-builds/") && strings.HasSuffix(p, "/finish"):
+		for i := range s.builds {
+			b := &s.builds[i]
+			if !strings.HasSuffix(p, "/"+b.ID+"/finish") {
+				continue
+			}
+			b.Removed = b.Removed || in["removed"].(bool)
+			if b.Result == "" {
+				b.Result, b.Error, b.Bytes = in["result"].(string), in["error"].(string), in["bytes"].(float64)
+			}
+		}
+		answer(map[string]any{})
 	case strings.HasSuffix(p, "/finish"):
 		for i := range s.tries {
 			if strings.HasSuffix(p, "/tries/"+s.tries[i].ID+"/finish") {

@@ -134,6 +134,9 @@ type Status struct {
 	At       time.Time `json:"at"`
 	// Checkout is how this container made its checkout; nil when it found one.
 	Checkout *Checkout `json:"checkout,omitempty"`
+	// SetupAgain is why the environment is made ready a second time, from nothing: the saved setup did not
+	// serve.
+	SetupAgain string `json:"setup_again,omitempty"`
 }
 
 // Meta describes a checkpoint: the commit it restores to and the files that hold it.
@@ -198,6 +201,8 @@ type Config struct {
 	// environment the one the run uses, once Prepare settled it (pinEnvironment); nil for none.
 	Environment bool
 	environment *Environment
+	// setupCopied: the setup started from the host's saved setup (useSetupCopy).
+	setupCopied bool
 	// Try makes this a try of the commit the host left in TryCommitDir (EnvTry): the start of a run
 	// up to its passed check, and no further.
 	Try bool
@@ -465,6 +470,22 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 			return st, err
 		}
 	}
+	if err := c.configureGit(ctx); err != nil {
+		return st, err
+	}
+	if kept {
+		// The volume outlived its container (a restart): its checkout is at least as new as any
+		// checkpoint, so it is kept as it is.
+		st.Head, _ = git(ctx, c.gitEnv(), repo, "rev-parse", "HEAD")
+		st.Base = c.Base
+		return st, c.keptEnvironment()
+	}
+	// With no repository yet (a V2 run's project finder) git is configured, and that is all.
+	return st, nil
+}
+
+// configureGit writes the run's global git configuration in its HOME.
+func (c *Config) configureGit(ctx context.Context) error {
 	env := c.gitEnv()
 	for _, kv := range [][2]string{
 		{"credential.https://github.com.helper", ""}, // clear any helper before ours
@@ -472,29 +493,21 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 		{"init.defaultBranch", "main"},
 	} {
 		if _, err := git(ctx, env, c.Work, "config", "--global", "--replace-all", kv[0], kv[1]); err != nil {
-			return st, err
+			return err
 		}
 	}
 	if _, err := git(ctx, env, c.Work, "config", "--global", "--add", "credential.https://github.com.helper", "!intelligence git-credential"); err != nil {
-		return st, err
+		return err
 	}
 	for k, v := range map[string]string{"user.name": c.GitName, "user.email": c.GitEmail} {
 		if v == "" {
 			continue
 		}
 		if _, err := git(ctx, env, c.Work, "config", "--global", k, v); err != nil {
-			return st, err
+			return err
 		}
 	}
-	if kept {
-		// The volume outlived its container (a restart): its checkout is at least as new as any
-		// checkpoint, so it is kept as it is.
-		st.Head, _ = git(ctx, env, repo, "rev-parse", "HEAD")
-		st.Base = c.Base
-		return st, c.keptEnvironment()
-	}
-	// With no repository yet (a V2 run's project finder) git is configured, and that is all.
-	return st, nil
+	return nil
 }
 
 // cleanGitEnv is gitEnv with a HOME and a git configuration of its own, in dir: the credential helper
@@ -1227,6 +1240,17 @@ func (c *Config) stopPaseo(ctx context.Context, home string, env []string) error
 	return cmd.Run()
 }
 
+// writeStartup tells the run's agents, as a host's are told, to read start-here through their pdw.
+func (c *Config) writeStartup() error {
+	if !c.PDW {
+		return nil
+	}
+	if err := writeStartup(c.home()); err != nil {
+		return fmt.Errorf("the agents' startup instructions: %w", err)
+	}
+	return nil
+}
+
 // Supervise is the container's life: prepare the checkout, start the Paseo daemon and bridge it to
 // IO/paseo.sock, report ready, and when ctx ends (SIGTERM) stop the daemon and write the last
 // checkpoint to IO/collect. It returns the error that failed the run, after reporting it.
@@ -1246,11 +1270,8 @@ func Supervise(ctx context.Context, c *Config) error {
 	if err != nil {
 		return fail(err)
 	}
-	if c.PDW {
-		// Its agents start as a host's do: told to read start-here through their pdw.
-		if err := writeStartup(c.home()); err != nil {
-			return fail(fmt.Errorf("the agents' startup instructions: %w", err))
-		}
+	if err := c.writeStartup(); err != nil {
+		return fail(err)
 	}
 	if err := c.readyEnvironment(ctx, &st); err != nil {
 		return fail(err)

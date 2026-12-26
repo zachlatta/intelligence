@@ -38,6 +38,7 @@ type ContainerSpec struct {
 	Network   []string // netfw.ContainerArgs
 	Hosts     []string // /etc/hosts entries, name:addr (--add-host): the gateway's names, which a run network cannot resolve
 	CPUs      float64
+	CPUShares int // its weight when the host's CPUs are short; 0: Docker's own, 1024
 	MemoryMB  int
 	PidsLimit int
 	Cmd       []string
@@ -61,6 +62,9 @@ func DockerRunArgs(s ContainerSpec) []string {
 	}
 	if s.CPUs > 0 {
 		args = append(args, "--cpus", strconv.FormatFloat(s.CPUs, 'f', -1, 64))
+	}
+	if s.CPUShares > 0 {
+		args = append(args, "--cpu-shares", strconv.Itoa(s.CPUShares))
 	}
 	if s.MemoryMB > 0 {
 		m := strconv.Itoa(s.MemoryMB) + "m"

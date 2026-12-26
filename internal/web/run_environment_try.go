@@ -94,16 +94,36 @@ func (a *app) startEnvironmentTry(acct accounts.Account, host string) http.Handl
 	}
 }
 
+// tryEnd is how a host says that a try, or the making of a saved setup, ended.
+type tryEnd struct {
+	Result string            `json:"result"`
+	Error  string            `json:"error"`
+	Phases []runner.TryPhase `json:"phases"`
+}
+
+// recorded is the phases as they are kept, with Error made fit to keep; ok false when either is too long.
+func (e *tryEnd) recorded() (phases []byte, ok bool) {
+	if len(e.Phases) > 20 || len(e.Error) > 16<<10 {
+		return nil, false
+	}
+	if err := agenttext.Validate(e.Error); err != nil {
+		e.Error = "(withheld: " + err.Error() + ")"
+	}
+	if e.Phases == nil {
+		e.Phases = []runner.TryPhase{}
+	}
+	phases, err := json.Marshal(e.Phases)
+	return phases, err == nil
+}
+
 // finishEnvironmentTry is POST /api/v2/runs/{id}/environment/tries/{try}/finish {"container_id",
 // "result": "passed"|"failed"|"error"|"interrupted", "error", "phases"}: how the try ended, once. A
 // try that is over already keeps what it has (409).
 func (a *app) finishEnvironmentTry(_ accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			ContainerID string            `json:"container_id"`
-			Result      string            `json:"result"`
-			Error       string            `json:"error"`
-			Phases      []runner.TryPhase `json:"phases"`
+			ContainerID string `json:"container_id"`
+			tryEnd
 		}
 		if !decodeJSON(w, r, &in) {
 			return
@@ -113,19 +133,9 @@ func (a *app) finishEnvironmentTry(_ accounts.Account, host string) http.Handler
 		case runner.TryPassed, runner.TryFailed, runner.TryError, runner.TryInterrupted:
 			known = true
 		}
-		if !known || !uuidPattern.MatchString(try) || len(in.Phases) > 20 || len(in.Error) > 16<<10 {
+		phases, ok := in.recorded()
+		if !known || !uuidPattern.MatchString(try) || !ok {
 			workflowMessage(w, http.StatusBadRequest, "want a try's id, its result and its phases")
-			return
-		}
-		if err := agenttext.Validate(in.Error); err != nil {
-			in.Error = "(withheld: " + err.Error() + ")"
-		}
-		if in.Phases == nil {
-			in.Phases = []runner.TryPhase{}
-		}
-		phases, err := json.Marshal(in.Phases)
-		if err != nil {
-			runCredentialError(w, err)
 			return
 		}
 		runID := r.PathValue("id")
@@ -315,4 +325,167 @@ func readEnvironmentTries(ctx context.Context, p *pgxpool.Pool, run string) ([]e
 		}
 		return t, nil
 	})
+}
+
+// The making of saved setups (README, Saved setups). A host asks for one with the credential of the run whose
+// start found none, which shows that the run is there and whose it is. After that it is the host's own:
+// it goes on when that run ends, and the host key alone says that it lives and how it ended.
+
+// startSetupBuild is POST /api/v2/runs/{id}/environment/setup-builds {"container_id", "commit", "source"}: the
+// run's host is about to set up commit, the default branch's, whose environment file is source, to
+// save what that makes. It records it, books its memory and mints the gateway token its setup downloads with,
+// which opens tunnels and nothing else, and answers {"id", "memory_mb", "cpus", "limit_seconds", "token",
+// "expires_at"}; {"no_room"} says why not now, and nothing is booked. A host makes one at a time, so
+// one still open there is over, and its container gone.
+func (a *app) startSetupBuild(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+			Commit      string `json:"commit"`
+			Source      string `json:"source"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		if !gitSHARE.MatchString(in.Commit) {
+			workflowMessage(w, http.StatusBadRequest, "want the full id of the commit to set up")
+			return
+		}
+		env, err := runner.ParseEnvironment([]byte(in.Source))
+		if err != nil {
+			workflowMessage(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		runID := r.PathValue("id")
+		if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
+			return
+		}
+		limit := runner.TryLimit(env)
+		var id, noRoom string
+		var room scheduler.BuildRoom
+		err = pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
+			if err := placedContainerRun(r.Context(), tx, acct.ID, runID, host); err != nil {
+				return err
+			}
+			now := a.now()
+			if _, err := tx.Exec(r.Context(), `UPDATE saved_setup_builds SET removed_at = $2, finished_at = coalesce(finished_at, $2),
+					result = CASE WHEN finished_at IS NULL THEN 'interrupted' ELSE result END,
+					error = CASE WHEN finished_at IS NULL THEN 'the host started another' ELSE error END
+				WHERE host = $1 AND removed_at IS NULL`, host, now); err != nil {
+				return err
+			}
+			services := int64(env.ServicesMemoryMB()) << 20
+			if room, noRoom, err = scheduler.SetupBuildRoom(r.Context(), tx, runID, services, now); err != nil || noRoom != "" {
+				return err
+			}
+			return tx.QueryRow(r.Context(), `INSERT INTO saved_setup_builds (account_id, host, pool, run_id, repo, commit_sha, fingerprint, mem, started_at, expires_at)
+				SELECT account_id, host, $2, id, repo, $3, $4, $5, $6, $7 FROM workflow_runs WHERE id = $1::uuid RETURNING id::text`,
+				runID, room.Pool, in.Commit, runner.EnvironmentFingerprint(in.Source), room.Mem+services, now, now.Add(limit+tryReportMargin)).Scan(&id)
+		})
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		if noRoom != "" {
+			writeJSON(w, map[string]string{"no_room": noRoom})
+			return
+		}
+		tok, g, err := a.runCreds.MintHostGateway(r.Context(), acct.ID, host, runcreds.GatewaySpec{Routes: []string{runner.SetupRoute}, TTL: limit + tryReportMargin})
+		if err == nil {
+			_, err = a.cfg.DB.Exec(r.Context(), `UPDATE saved_setup_builds SET credential_id = $2::uuid WHERE id = $1::uuid`, id, g.ID)
+		}
+		if err != nil {
+			_, _ = a.cfg.DB.Exec(r.Context(), `UPDATE saved_setup_builds SET result = 'error', finished_at = $2, error = 'it got no gateway token'
+				WHERE id = $1::uuid AND finished_at IS NULL`, id, a.now())
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, map[string]any{"id": id, "memory_mb": room.Mem >> 20, "cpus": room.CPUs, "limit_seconds": int64(limit / time.Second),
+			"token": tok.Reveal(), "expires_at": g.ExpiresAt})
+	}
+}
+
+// setupBuildAlive is POST /api/v2/setup-builds/{build}/alive {"memory_bytes"}: what its container and services
+// use now, when the host could read it. {"over": true} when the host is to stop making it, for a run needs
+// its room or its time is up.
+func (a *app) setupBuildAlive(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Memory *int64 `json:"memory_bytes"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		if in.Memory != nil && *in.Memory < 0 {
+			workflowMessage(w, http.StatusBadRequest, "memory_bytes is below 0")
+			return
+		}
+		id, over, now := r.PathValue("build"), false, a.now()
+		err := pgx.ErrNoRows
+		if uuidPattern.MatchString(id) {
+			err = a.cfg.DB.QueryRow(r.Context(), `SELECT finished_at IS NOT NULL OR expires_at <= $4 FROM saved_setup_builds
+				WHERE id = $1::uuid AND account_id = $2 AND host = $3`, id, acct.ID, host, now).Scan(&over)
+		}
+		if err == nil && in.Memory != nil {
+			_, err = a.cfg.DB.Exec(r.Context(), `INSERT INTO saved_setup_build_minutes (build_id, account_id, minute, mem)
+				VALUES ($1::uuid, $2, date_trunc('minute', $3::timestamptz), $4)
+				ON CONFLICT (build_id, minute) DO UPDATE SET mem = greatest(saved_setup_build_minutes.mem, EXCLUDED.mem)`, id, acct.ID, now, *in.Memory)
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = runcreds.ErrNotFound
+		}
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, map[string]bool{"over": over})
+	}
+}
+
+// finishSetupBuild is POST /api/v2/setup-builds/{build}/finish {"result":
+// "saved"|"failed"|"error"|"interrupted"|"yielded", "error", "bytes", "phases", "removed"}: how it ended,
+// and its gateway token ends with it. One that is over already keeps the result it has. "removed" says that its
+// container and services are gone.
+func (a *app) finishSetupBuild(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			tryEnd
+			Bytes   int64 `json:"bytes"`
+			Removed bool  `json:"removed"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		id, known := r.PathValue("build"), false
+		switch in.Result {
+		case runner.SetupSaved, runner.SetupFailed, runner.SetupError, runner.SetupInterrupted, runner.SetupYielded:
+			known = true
+		}
+		phases, ok := in.recorded()
+		if !known || !uuidPattern.MatchString(id) || !ok || in.Bytes < 0 {
+			workflowMessage(w, http.StatusBadRequest, "want the id of the making of a saved setup, its result, size and phases")
+			return
+		}
+		var credential string
+		err := a.cfg.DB.QueryRow(r.Context(), `UPDATE saved_setup_builds SET bytes = $4, phases = $5,
+				result = CASE WHEN finished_at IS NULL THEN $6 ELSE result END,
+				error = CASE WHEN finished_at IS NULL THEN $7 ELSE error END,
+				finished_at = coalesce(finished_at, $8),
+				removed_at = coalesce(removed_at, CASE WHEN $9 THEN $8::timestamptz END)
+			WHERE id = $1::uuid AND account_id = $2 AND host = $3
+			RETURNING coalesce(credential_id::text, ''), result`, id, acct.ID, host, in.Bytes, phases, in.Result, in.Error, a.now(), in.Removed).Scan(&credential, &in.Result)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = runcreds.ErrNotFound
+		}
+		if err == nil && credential != "" {
+			if err = a.runCreds.RevokeHostGateway(r.Context(), acct.ID, host, credential); errors.Is(err, runcreds.ErrNotFound) {
+				err = nil // it ended already
+			}
+		}
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, map[string]string{"id": id, "result": in.Result})
+	}
 }

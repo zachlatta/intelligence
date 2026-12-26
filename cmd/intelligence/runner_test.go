@@ -62,7 +62,20 @@ func TestHostRunnerConfig(t *testing.T) {
 			t.Fatalf("HOST_RUNNER_SAVED_COPIES=%q: %+v %v", v, r, err)
 		}
 	}
-	for k, v := range map[string]string{"HOST_RUNNER": "yes", "HOST_RUNNER_SAVED_COPIES": "no", "HOST_RUNNER_GATEWAY_URL": "ftp://gw", "HOST_RUNNER_GATEWAY_ADDRS": "",
+	// And from saved setups, which are made of the copies, unless it says off for either.
+	for _, c := range []struct {
+		copies, setups string
+		want           bool
+	}{{"", "", true}, {"on", "on", true}, {"", "off", false}, {"off", "", false}, {"off", "on", false}} {
+		with := map[string]string{"HOST_RUNNER_SAVED_COPIES": c.copies, "HOST_RUNNER_SAVED_SETUPS": c.setups}
+		for k2, v2 := range on {
+			with[k2] = v2
+		}
+		if r, err := hostRunnerConfig(env(with), exe); err != nil || r.managerConfig().SavedSetups != c.want || r.managerConfig().SavedCopies != (c.copies != "off") {
+			t.Fatalf("%+v: %+v %v", c, r, err)
+		}
+	}
+	for k, v := range map[string]string{"HOST_RUNNER": "yes", "HOST_RUNNER_SAVED_COPIES": "no", "HOST_RUNNER_SAVED_SETUPS": "no", "HOST_RUNNER_GATEWAY_URL": "ftp://gw", "HOST_RUNNER_GATEWAY_ADDRS": "",
 		"HOST_RUNNER_STATE_DIR": "relative", "HOST_RUNNER_GATEWAY_PROXY": "nope",
 		"HOST_RUNNER_TRANSCRIPTS_DIR": "relative", "HOST_RUNNER_TOOLS_DIR": "relative"} {
 		bad := map[string]string{}

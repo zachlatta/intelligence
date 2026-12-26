@@ -192,6 +192,13 @@ type envTry struct {
 	phase  string
 	since  time.Time
 	phases []TryPhase
+
+	// beforeCheck, when set, runs between the setup and the check, while nothing in the container does.
+	beforeCheck func(context.Context) error
+}
+
+func newEnvTry(commit string, cancel context.CancelFunc) *envTry {
+	return &envTry{commit: commit, cancel: cancel, done: make(chan struct{}), more: make(chan struct{})}
 }
 
 func (t *envTry) ended() bool {
@@ -266,7 +273,7 @@ func (m *Manager) startTry(r *run, commit string) (*envTry, error) {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &envTry{commit: commit, cancel: cancel, done: make(chan struct{}), more: make(chan struct{})}
+	t := newEnvTry(commit, cancel)
 	r.tries.cur = t
 	go func() {
 		defer cancel()
@@ -390,7 +397,9 @@ func (m *Manager) recordTry(ctx context.Context, r *run, id string, out TryResul
 func (m *Manager) tryIn(ctx context.Context, r *run, t *envTry, booked tryBooking, copyIn func(name, to string) error) TryResult {
 	lctx, cancel := context.WithTimeout(ctx, booked.limit())
 	defer cancel()
-	tr, err := m.makeTry(lctx, r, t, booked, copyIn)
+	spec := trySpec{dir: r.dir, image: r.st.Image, repo: r.st.Repo, branch: r.st.Branch, base: r.st.Base, copyIn: copyIn,
+		giveToken: func(ctx context.Context, tr *run) error { return m.giveTryToken(ctx, r, tr, r.currentRoot()) }}
+	tr, err := m.makeTry(lctx, spec, t, booked)
 	if err == nil {
 		stop := m.keepTryOnline(lctx, r, tr)
 		_, err = m.waitReady(lctx, tr)
@@ -409,15 +418,24 @@ func (m *Manager) tryIn(ctx context.Context, r *run, t *envTry, booked tryBookin
 	return TryResult{Result: TryError, Error: redactOutput(err.Error())}
 }
 
+// trySpec is what a try is of, and where it is: a run's, or the host's own (setupbuild.go).
+type trySpec struct {
+	dir                       string // tryDirName in it is the try's
+	image, repo, branch, base string
+	cpuShares                 int                                      // ContainerSpec's
+	copyIn                    func(name, to string) error              // copies one packed file of the commit
+	giveToken                 func(ctx context.Context, tr *run) error // leaves the setup's gateway token in its io directory
+}
+
 // makeTry starts the try's container. Its record comes before anything that would need removing.
-func (m *Manager) makeTry(ctx context.Context, r *run, t *envTry, booked tryBooking, copyIn func(name, to string) error) (*run, error) {
+func (m *Manager) makeTry(ctx context.Context, spec trySpec, t *envTry, booked tryBooking) (*run, error) {
 	name, err := ContainerName(booked.ID, 0)
 	if err != nil {
 		return nil, err
 	}
 	// Everything the container is told of the run: its repository, branch and image. No credential.
-	tr := &run{dir: filepath.Join(r.dir, tryDirName), env: envStart{on: true, cpus: booked.CPUs}, try: t,
-		st: state{RunID: booked.ID, Container: name, Image: r.st.Image, Repo: r.st.Repo, Branch: r.st.Branch, Base: r.st.Base, Isolated: true}}
+	tr := &run{dir: filepath.Join(spec.dir, tryDirName), env: envStart{on: true, cpus: booked.CPUs}, try: t,
+		st: state{RunID: booked.ID, Container: name, Image: spec.image, Repo: spec.repo, Branch: spec.branch, Base: spec.base, Isolated: true}}
 	tr.closed.Store(true)
 	commit := filepath.Join(tr.dir, "io", TryCommitDir)
 	if err := os.Mkdir(tr.dir, 0o700); err != nil {
@@ -436,14 +454,14 @@ func (m *Manager) makeTry(ctx context.Context, r *run, t *envTry, booked tryBook
 		}
 	}
 	for _, f := range []string{tryCommitName, tryHistoryName, tryFilesName} {
-		if err := copyIn(f, filepath.Join(commit, f)); err != nil {
+		if err := spec.copyIn(f, filepath.Join(commit, f)); err != nil {
 			return nil, fmt.Errorf("copying the commit: %w", err)
 		}
 	}
 	if err := m.giveProof(tr); err != nil {
 		return nil, err
 	}
-	if err := m.giveTryToken(ctx, r, tr, r.currentRoot()); err != nil {
+	if err := spec.giveToken(ctx, tr); err != nil {
 		return nil, err
 	}
 	t.began("container", m.now())
@@ -456,6 +474,7 @@ func (m *Manager) makeTry(ctx context.Context, r *run, t *envTry, booked tryBook
 	if err != nil {
 		return nil, err
 	}
+	cs.CPUShares = spec.cpuShares
 	return tr, m.cfg.Engine.Run(ctx, cs)
 }
 
@@ -466,11 +485,15 @@ func (m *Manager) giveTryToken(ctx context.Context, r, tr *run, root string) err
 	if err != nil {
 		return fmt.Errorf("the try's gateway token: %w", err)
 	}
+	return writeGateway(tr, g)
+}
+
+func writeGateway(r *run, g GatewayToken) error {
 	b, err := json.Marshal(g)
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(tr.dir, "io", GatewayName), b, 0o600)
+	return writeFileAtomic(filepath.Join(r.dir, "io", GatewayName), b, 0o600)
 }
 
 // keepTryOnline gives the try a new token when the run's credential is renewed, which ends the
@@ -614,14 +637,20 @@ func (a api) startTry(ctx context.Context, r *run, commit, source string) (tryBo
 	return out, err
 }
 
+// reportable is a try's error and phases within what the server takes: one it refused would stay running
+// there.
+func reportable(msg string, phases []TryPhase) (string, []TryPhase) {
+	if len(phases) > maxTryPhases {
+		phases = phases[:maxTryPhases]
+	}
+	if msg = strings.ReplaceAll(strings.ToValidUTF8(msg, "?"), "\x00", ""); len(msg) > maxTryError {
+		msg = strings.ToValidUTF8(msg[:maxTryError-len("…")], "") + "…"
+	}
+	return msg, phases
+}
+
 func (a api) finishTry(ctx context.Context, r *run, id string, res TryResult) error {
-	// Within what the server takes: one it refused would stay running there.
-	if len(res.Phases) > maxTryPhases {
-		res.Phases = res.Phases[:maxTryPhases]
-	}
-	if res.Error = strings.ReplaceAll(strings.ToValidUTF8(res.Error, "?"), "\x00", ""); len(res.Error) > maxTryError {
-		res.Error = strings.ToValidUTF8(res.Error[:maxTryError-len("…")], "") + "…"
-	}
+	res.Error, res.Phases = reportable(res.Error, res.Phases)
 	return a.post(ctx, r.st.owner()+"/environment/tries/"+id+"/finish", r.currentRoot(), map[string]any{"container_id": r.st.Container,
 		"result": res.Result, "error": res.Error, "phases": res.Phases}, nil)
 }

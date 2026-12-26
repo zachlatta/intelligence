@@ -72,7 +72,11 @@ type HostConfig struct {
 	// SavedCopies has the host keep a copy of each repository its workflow runs use and start them from
 	// it (repocopy.go). Off, every start downloads its repository, and what copies there are go.
 	SavedCopies bool
-	gitConfig   [][2]string // tests: more configuration for the git the host itself runs
+	// SavedSetups has it also keep what each repository's setup made (setupcopy.go). It needs SavedCopies.
+	SavedSetups bool
+	// BuildPoll is how often the making of one asks the server whether a run needs its room; default 5s.
+	BuildPoll time.Duration
+	gitConfig [][2]string // tests: more configuration for the git the host itself runs
 	// AttemptPoll is how often tracked gate/land/verify attempts poll for completion; default 100ms.
 	AttemptPoll time.Duration
 	// AttemptLiveness is how often tracked gate/land/verify attempts probe container liveness; default 10s.
@@ -274,6 +278,8 @@ type run struct {
 	env envStart
 	// copy is the start's part in the host's saved copies.
 	copy *startCopy
+	// setup is the start's part in its saved setups.
+	setup *startSetup
 	// sessionsSent is the last agent-sessions report the server took (sessionsKey), so an
 	// unchanged one is not sent again every heartbeat.
 	sessionsSent string
@@ -345,7 +351,7 @@ func NewManager(cfg HostConfig) (*Manager, error) {
 	for _, d := range []struct {
 		v   *time.Duration
 		def time.Duration
-	}{{&cfg.ReadyTimeout, 30 * time.Minute}, {&cfg.Heartbeat, time.Minute}, {&cfg.RenewBefore, time.Hour}, {&cfg.StopGrace, 30 * time.Second}, {&cfg.TryStop, time.Minute}} {
+	}{{&cfg.ReadyTimeout, 30 * time.Minute}, {&cfg.Heartbeat, time.Minute}, {&cfg.RenewBefore, time.Hour}, {&cfg.StopGrace, 30 * time.Second}, {&cfg.TryStop, time.Minute}, {&cfg.BuildPoll, 5 * time.Second}} {
 		if *d.v <= 0 {
 			*d.v = d.def
 		}
@@ -699,6 +705,10 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if err := m.serveAgentSock(r); err != nil {
 		return fail(err)
 	}
+	if r.env.on && r.env.settled && m.saved != nil && m.cfg.SavedSetups {
+		r.setup = &startSetup{why: notANewRun}
+	}
+	_ = removeTree(filepath.Join(work, SetupCopyDir)) // a start before this one left it; with it there this one gets none
 	if r.env.on && !isCheckout(filepath.Join(work, repoName)) {
 		r.copy = m.giveCopy(ctx, r, root.AccountID, work)
 	}
@@ -735,6 +745,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	m.mu.Unlock()
 	release()
 	status, err := m.waitReady(ctx, r)
+	r.setup.stop()
 	if err != nil {
 		return fail(err)
 	}
@@ -829,8 +840,18 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 				return s, fmt.Errorf(containerFailed+"%s", s.Error)
 			default:
 				detail := ""
-				if s.Phase == PhaseCloning {
+				switch s.Phase {
+				case PhaseCloning:
 					detail = r.copy.cloningDetail()
+				case PhaseServices:
+					if again, err := m.setupAgain(ctx, r, s.SetupAgain); err != nil {
+						return s, err
+					} else if again {
+						limit += m.startAllowance(r)
+						detail = "again, from nothing"
+					}
+				case PhaseSetup:
+					detail = r.setup.detail()
 				}
 				if r.try != nil {
 					r.try.began(s.Phase, m.now())
@@ -1499,7 +1520,7 @@ func hasKeptCheckout(dir, name string) bool {
 }
 
 // keepOnlyCheckout removes all of the run directory dir but its work directory, and from that the
-// saved copy a start did not get to use (RepoCopyDir) and, for the checkout name ("" unknown), the
+// saved copies a start did not get to use (givenDirs) and, for the checkout name ("" unknown), the
 // clone in progress beside it (<name>.clone, Prepare). What stays is the work directory and a note
 // naming its checkout (keptName), with no record or credential.
 func keepOnlyCheckout(dir, name string) error {
@@ -1513,7 +1534,7 @@ func keepOnlyCheckout(dir, name string) error {
 			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
 		}
 	}
-	errs = append(errs, os.RemoveAll(filepath.Join(dir, "work", RepoCopyDir)))
+	errs = append(errs, removeGiven(filepath.Join(dir, "work")))
 	if name != "" {
 		errs = append(errs, os.RemoveAll(filepath.Join(dir, "work", name+".clone")))
 		b, err := json.Marshal(keptCheckout{Checkout: name})
@@ -1603,8 +1624,8 @@ func (m *Manager) teardownWithStatus(ctx context.Context, r *run, reason string,
 		if err := os.RemoveAll(filepath.Join(r.dir, "io")); err != nil {
 			errs = append(errs, fmt.Errorf("removing its io directory: %w", err))
 		}
-		if err := os.RemoveAll(filepath.Join(r.dir, "work", RepoCopyDir)); err != nil {
-			errs = append(errs, fmt.Errorf("removing its saved copy: %w", err))
+		if err := removeGiven(filepath.Join(r.dir, "work")); err != nil {
+			errs = append(errs, fmt.Errorf("removing its saved copies: %w", err))
 		}
 		r.st.Failed = true
 		if err := m.save(r); err != nil {
@@ -1895,8 +1916,12 @@ func (m *Manager) Resume(ctx context.Context) error {
 	pruneRemoveReceipts(m.removeReceiptsDir(), m.now().UTC(), m.removeReceiptTTL(), maxRemoveReceipts, "")
 	pruneRecoveredDirs(m.recoveredRootDir(), m.now().UTC(), m.recoveredTTL(), maxRecoveredDirs, "")
 	m.pruneServiceImages(ctx)
+	m.resumeSetupBuild(ctx)
 	if m.saved != nil {
 		m.background(m.saved.sweep)
+		if !m.cfg.SavedSetups {
+			m.background(m.dropSetups)
+		}
 	} else if err := newSavedCopies(m.cfg.StateDir, m.now, m.cfg.Logf).clear(ctx); err != nil {
 		m.cfg.Logf("runner: throwing away the saved copies: %v", err)
 	}
@@ -1906,7 +1931,7 @@ func (m *Manager) Resume(ctx context.Context) error {
 	}
 	var errs []error
 	for _, e := range entries {
-		if e.Name() == removeReceiptsDirName || e.Name() == recoveredDirName || e.Name() == savedCopiesDirName {
+		if e.Name() == removeReceiptsDirName || e.Name() == recoveredDirName || e.Name() == savedCopiesDirName || e.Name() == setupBuildDirName {
 			continue
 		}
 		// A try the last host client was running is over: nothing waits for it any more.

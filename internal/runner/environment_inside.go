@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -43,7 +44,7 @@ const (
 	// record, so what an agent does to the container's files does not change it.
 	EnvCheckEnvironment = "INTELLIGENCE_CHECK_ENVIRONMENT"
 
-	// EnvFoundName is the file the runner found, in IODir (PinnedEnvironment).
+	// EnvFoundName is the file the runner found, in IODir (foundEnvironment).
 	EnvFoundName = "environment-found.json"
 	// EnvPinnedName is the run's pinned environment, in IODir, written by the host.
 	EnvPinnedName = "environment.json"
@@ -127,7 +128,7 @@ func (c *Config) pinEnvironment(ctx context.Context, env []string, repo, commit 
 		// A run with a checkpoint and none pinned began before environments did, and goes on without.
 		return c.keptEnvironment()
 	}
-	found, err := findEnvironment(ctx, env, repo, commit)
+	found, err := findSetup(ctx, env, repo, commit)
 	if err != nil {
 		return err
 	}
@@ -328,15 +329,18 @@ func (c *Config) readyEnvironment(ctx context.Context, st *Status) error {
 	return c.finishEnvironment()
 }
 
-func (c *Config) runEnvironment(ctx context.Context, st *Status, e *Environment) error {
-	phase := func(p string) error {
-		st.Phase = p
-		c.report(*st)
-		_, err := c.awaitFile(ctx, envGoName(p))
-		return err
-	}
-	if len(e.Services) > 0 {
-		if err := phase(PhaseServices); err != nil {
+// envPhase reports phase p and waits for the host's go.
+func (c *Config) envPhase(ctx context.Context, st *Status, p string) error {
+	st.Phase = p
+	c.report(*st)
+	_, err := c.awaitFile(ctx, envGoName(p))
+	return err
+}
+
+// readyOnce is one go at the services, the setup and the check.
+func (c *Config) readyOnce(ctx context.Context, st *Status, e *Environment) error {
+	if len(e.Services) > 0 && st.SetupAgain == "" { // the second time they are there already
+		if err := c.envPhase(ctx, st, PhaseServices); err != nil {
 			return err
 		}
 	}
@@ -356,7 +360,10 @@ func (c *Config) runEnvironment(ctx context.Context, st *Status, e *Environment)
 	defer stop()
 	env := c.setupEnv(proxy)
 	if len(setup) > 0 {
-		if err := phase(PhaseSetup); err != nil {
+		if err := c.envPhase(ctx, st, PhaseSetup); err != nil {
+			return err
+		}
+		if err := c.useSetupCopy(st); err != nil {
 			return err
 		}
 		sctx, cancel := context.WithTimeout(ctx, limit)
@@ -368,7 +375,7 @@ func (c *Config) runEnvironment(ctx context.Context, st *Status, e *Environment)
 		}
 	}
 	if e.Check != nil {
-		if err := phase(PhaseCheck); err != nil {
+		if err := c.envPhase(ctx, st, PhaseCheck); err != nil {
 			return err
 		}
 		limit := time.Duration(e.Check.TimeoutSeconds) * time.Second
@@ -381,27 +388,74 @@ func (c *Config) runEnvironment(ctx context.Context, st *Status, e *Environment)
 	return nil
 }
 
-// runEnvironmentCommand runs one setup or check command in dir, under a process that ends only once
-// everything the command started has (confine): nothing of the setup's outlives the time the container
-// holds no login. A command that succeeded but could not be confined is a failure.
-func runEnvironmentCommand(ctx context.Context, env []string, dir, what, command string, limit time.Duration) error {
+// stoppedAtLimit starts what a command that took too long is said to have done.
+const stoppedAtLimit = "was stopped at its limit, "
+
+// confined is the shell command under a process that ends only once everything it started has (confine).
+func confined(ctx context.Context, env []string, dir, command string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, confineExe)
 	cmd.Args = []string{confineArg0, command}
 	cmd.Dir, cmd.Env = dir, env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 15 * time.Second // over confine's own limit
+	return cmd
+}
+
+// confinedMark is what confine writes once nothing that its command started is left.
+const confinedMark = "nothing is left"
+
+// errNotConfined is a command of which something may still run. The container is not to be used any more: what
+// runs there would be beside the run's logins.
+var errNotConfined = errors.New("what it started could not be confirmed stopped")
+
+// runConfined runs cmd, one of confined's. Its error is errNotConfined, whatever cmd's own end, unless
+// confine left its mark.
+func runConfined(cmd *exec.Cmd) error {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("%w: %w", errNotConfined, err)
+	}
+	defer func() { _ = r.Close() }()
+	cmd.ExtraFiles = []*os.File{w}
+	err = cmd.Start()
+	_ = w.Close() // confine has the only other one
+	if err == nil {
+		err = cmd.Wait()
+	}
+	mark := make([]byte, len(confinedMark))
+	merr := r.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if merr == nil {
+		_, merr = io.ReadFull(r, mark)
+	}
+	if merr == nil && string(mark) == confinedMark {
+		return err
+	}
+	if err == nil {
+		err = errors.New("it left no mark")
+	}
+	return fmt.Errorf("%w: %w", errNotConfined, err)
+}
+
+// runEnvironmentCommand runs one setup or check command in dir, under a process that ends only once
+// everything the command started has (confine): nothing of the setup's outlives the time the container
+// holds no login. A command that succeeded but could not be confined is a failure, and any that could not is
+// errNotConfined.
+func runEnvironmentCommand(ctx context.Context, env []string, dir, what, command string, limit time.Duration) error {
+	cmd := confined(ctx, env, dir, command)
 	out := &tailBuffer{max: maxGateOutput}
 	cmd.Stdout, cmd.Stderr = out, out
-	err := cmd.Run()
+	err := runConfined(cmd)
 	if err == nil {
 		return nil
 	}
 	how := err.Error()
 	var ee *exec.ExitError
 	switch {
+	case errors.Is(err, errNotConfined):
+		how = "failed: " + how
 	case ctx.Err() != nil:
-		how = "was stopped at its limit, " + seconds(int(limit/time.Second))
+		how = stoppedAtLimit + seconds(int(limit/time.Second))
 		if what == "setup" {
 			how += " for the whole setup"
 		}
@@ -412,8 +466,17 @@ func runEnvironmentCommand(ctx context.Context, env []string, dir, what, command
 	if t := outputTail(out.String()); t != "" {
 		msg += ":\n" + t
 	}
+	if errors.Is(err, errNotConfined) {
+		return environmentError(notConfined(msg))
+	}
 	return environmentError(errors.New(msg))
 }
+
+// notConfined is an errNotConfined that says what it is of.
+type notConfined string
+
+func (e notConfined) Error() string { return string(e) }
+func (notConfined) Unwrap() error   { return errNotConfined }
 
 const (
 	maxFailureLines = 20

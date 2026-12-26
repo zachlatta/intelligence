@@ -168,6 +168,9 @@ type runEnvironmentView struct {
 	Commit     string
 	Parts      []environmentPart
 	NotApplied []string
+	// Setup is where the newest container's setup started from, "from the saved copy: ..." or "from nothing:
+	// ..." with why, as its setup phase has it (runner's startSetup); "" when that says nothing.
+	Setup string
 }
 
 // readRunCheckout is how run's newest container made its checkout, "from the saved copy in 14.2 s" say, as
@@ -199,10 +202,10 @@ func readRunEnvironment(ctx context.Context, p *pgxpool.Pool, run string) (*runE
 		return nil, err
 	}
 	// How long each part took in the run's newest container: to the phase after it.
-	rows, err := p.Query(ctx, `SELECT phase, extract(epoch FROM next - at)::float8 FROM (
+	rows, err := p.Query(ctx, `SELECT phase, sum(extract(epoch FROM next - at))::float8 FROM (
 			SELECT phase, at, lead(at) OVER (ORDER BY id) AS next, generation, max(generation) OVER () AS newest
 			FROM run_container_events WHERE run_id = $1::uuid) e
-		WHERE generation = newest AND phase IN ('services', 'setup', 'check') AND next IS NOT NULL`, run)
+		WHERE generation = newest AND phase IN ('services', 'setup', 'check') AND next IS NOT NULL GROUP BY phase`, run)
 	if err != nil {
 		return nil, err
 	}
@@ -213,6 +216,11 @@ func readRunEnvironment(ctx context.Context, p *pgxpool.Pool, run string) (*runE
 		took[phase] = humanDuration(time.Duration(seconds * float64(time.Second)))
 		return nil
 	}); err != nil {
+		return nil, err
+	}
+	err = p.QueryRow(ctx, `SELECT substr(detail, length('setup ') + 1) FROM run_container_events
+		WHERE run_id = $1::uuid AND phase = 'setup' ORDER BY id DESC LIMIT 1`, run).Scan(&v.Setup)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
 	for i, s := range e.Services {

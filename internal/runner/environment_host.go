@@ -84,10 +84,11 @@ func (m *Manager) pinFound(ctx context.Context, r *run) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	var found PinnedEnvironment
-	if err := json.Unmarshal([]byte(b), &found); err != nil || !shaRE.MatchString(found.Commit) {
+	var left foundEnvironment
+	if err := json.Unmarshal([]byte(b), &left); err != nil || !shaRE.MatchString(left.Commit) {
 		return 0, errors.New("the runner's " + EnvFoundName + " is not an environment")
 	}
+	found := left.PinnedEnvironment
 	// The host reads the file itself, before anything acts on it.
 	if _, err := found.Environment(); err != nil {
 		return 0, err
@@ -104,7 +105,13 @@ func (m *Manager) pinFound(ctx context.Context, r *run) (time.Duration, error) {
 	if ans.NoRoom != "" {
 		return 0, errors.New(NoServiceRoom + ans.NoRoom)
 	}
-	return m.startAllowance(r), m.setEnvironment(r, ans.PinnedEnvironment)
+	if err := m.setEnvironment(r, ans.PinnedEnvironment); err != nil {
+		return 0, err
+	}
+	if ans.PinnedEnvironment == found {
+		m.giveSetup(ctx, r, left)
+	}
+	return m.startAllowance(r), nil
 }
 
 // startAllowance is how much longer a start may take for the run's environment.
@@ -138,7 +145,20 @@ func (m *Manager) environmentPhase(ctx context.Context, r *run, phase string) er
 	if err := m.isolate(ctx, r); err != nil {
 		return err
 	}
-	if phase == PhaseServices {
+	if r.setup != nil {
+		r.setup.begun = true
+	}
+	switch {
+	case phase == PhaseSetup && r.setup.given() && r.setup.again == "":
+		if err := writeFileAtomic(filepath.Join(r.dir, "io", EnvSetupCopyName), nil, 0o600); err != nil {
+			return err
+		}
+	case phase == PhaseCheck && r.try != nil && r.try.beforeCheck != nil:
+		// The setup is over and nothing of it runs (confine): what it left stays as it is until the go.
+		if err := r.try.beforeCheck(ctx); err != nil {
+			return err
+		}
+	case phase == PhaseServices:
 		if err := m.startServices(ctx, r, *e, r.env.cpus); err != nil {
 			if ctx.Err() != nil || errors.Is(err, errRunRemoved) || m.stillStarting(r) != nil {
 				return err
@@ -312,8 +332,11 @@ func (a api) pinEnvironment(ctx context.Context, owner, root, container string, 
 	return out, err
 }
 
-// deriveSetupToken derives a gateway token that opens the gateway's CONNECT port and nothing else
-// (gatewayauth.RouteEgress names no route of its own).
+// SetupRoute is the only route of a setup's gateway token, which opens the gateway's CONNECT port and
+// nothing else (RouteEgress names no route of its own).
+const SetupRoute = gatewayauth.RouteEgress
+
+// deriveSetupToken derives a setup's gateway token from a run's credential.
 func (a api) deriveSetupToken(ctx context.Context, root, container string, ttl time.Duration) (GatewayToken, error) {
-	return a.deriveRoutes(ctx, root, container, []string{gatewayauth.RouteEgress}, ttl)
+	return a.deriveRoutes(ctx, root, container, []string{SetupRoute}, ttl)
 }

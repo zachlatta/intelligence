@@ -23,6 +23,10 @@ import (
 // command started is its descendant, and so is dead. That process is this same binary under the
 // name confineArg0, which works in a test's binary too; a subreaper inside the runner itself would
 // have to tell its own children from the command's.
+//
+// The command has the same user and can kill that process, which then stops nothing, and can have it end with
+// any exit code. So how it ended says nothing of what is left. Only its mark does: once nothing is left it
+// writes confinedMark to a pipe from the runner that the command never has, and runConfined asks for it.
 
 const (
 	confineArg0 = "intelligence-confine"
@@ -32,6 +36,7 @@ const (
 	// confineFailed is the exit code of a command that could not be confined, as env's and timeout's own
 	// failures have it.
 	confineFailed = 125
+	confinedFD    = 3 // the pipe for the mark: the first of ExtraFiles
 )
 
 func init() {
@@ -40,12 +45,16 @@ func init() {
 	}
 }
 
-// confine runs command with sh, stops everything it left running and returns its exit code. A
-// SIGTERM stops the command itself too.
+// confine runs command with sh, stops everything it left running, leaves its mark that it did and returns the
+// command's exit code. A SIGTERM stops the command itself too.
 func confine(command string) int {
 	fail := func(err error) int {
 		_, _ = fmt.Fprintln(os.Stderr, "[the command could not be confined: "+err.Error()+"]")
 		return confineFailed
+	}
+	// Before anything of the command's runs: it neither inherits the pipe nor can open it in /proc.
+	if _, err := unix.FcntlInt(confinedFD, unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
+		return fail(fmt.Errorf("no pipe for its mark: %w", err))
 	}
 	if err := errors.Join(unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0), keepMemoryPrivate()); err != nil {
 		return fail(err)
@@ -74,6 +83,9 @@ func confine(command string) int {
 	}
 	if serr := stopDescendants(time.Now().Add(confineKill)); serr != nil {
 		return fail(serr)
+	}
+	if _, werr := unix.Write(confinedFD, []byte(confinedMark)); werr != nil {
+		return fail(fmt.Errorf("leaving its mark: %w", werr))
 	}
 	var ee *exec.ExitError
 	switch {

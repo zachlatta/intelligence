@@ -2396,9 +2396,10 @@ setup: # from the top of the checkout, in order; or just the list
 
 check: make smoke # one command that proves it works; or {run: ..., timeout: 5m}
 
+inputs: [uv.lock, app/go.sum] # files whose change makes a saved setup out of date (default: the lock files at the top)
+
 # Read, checked and recorded, but not applied yet:
 packages: [libpq-dev] # Debian or Ubuntu packages the work needs
-inputs: [uv.lock, package-lock.json] # files whose change makes the setup's result out of date
 resources: {cpus: 4, memoryMB: 8192, diskGB: 40}
 secrets:
   - {name: maps-key, why: the map tests call the live service}
@@ -2420,6 +2421,10 @@ secrets:
   `PDW_CLIENT_NAME`, `PDW_NO_AUTO_UPDATE`), and names that start with `INTELLIGENCE_`, `GIT_`, `LD_`,
   `DOCKER_`, `ANTHROPIC_`, `CLAUDE_`, `CODEX_`, `OPENAI_`, `GEMINI_` or `PASEO_`.
 - **`.agents/setup`.** With no `setup` key, an executable `.agents/setup` in the checkout is the setup.
+- **`inputs`** are files or directories, by their paths in the repository. A saved setup (Saved setups
+  (V2), below) is used only while every one of them is as it was. With no `inputs` they are the lock files
+  at the top of the checkout: `uv.lock`, `package-lock.json`, `go.sum`, `Cargo.lock` and the like
+  (`lockFiles` in `internal/runner/setupcopy.go`). An input that is not there counts as that.
 - **`secrets`** are a name and a reason. There is no key for a value; a run asks for nothing, is
   granted nothing and is given nothing because of them.
 
@@ -2446,8 +2451,10 @@ a setup calls are the checkout's own, so a restarted container runs them as the 
    before and still on the host is not asked for again, even after the host client restarts (Service
    images on disk, below). A service with no `ready` is ready when it runs. For Postgres give
    `-h 127.0.0.1`: while its entrypoint initializes, a server answers on the Unix socket only.
-2. `setup`: the commands, each with `sh -c`. Whatever a command leaves running, in a session of its
-   own too, is killed with it before the start goes on (`internal/runner/confine_linux.go`).
+2. `setup`: first the files of the repository's saved setup, if the host has one (Saved setups (V2),
+   below), then all of the commands, each with `sh -c`. Whatever a command leaves running, in a session of its
+   own too, is killed with it before the start goes on (`internal/runner/confine_linux.go`). If the runner
+   cannot be sure of that, for the command killed what holds it, the start fails, whatever its exit code.
 3. `check`.
 
 The container's `/tmp` is `noexec`, for setup, gates and agents alike: work that writes a script there
@@ -2607,7 +2614,8 @@ gets the repository's data from it and only what is new from GitHub. The run sta
 with the same refs, configuration and files, as with a whole download. `HOST_RUNNER_SAVED_COPIES=off`
 turns it off: every start downloads, nothing is asked or said about copies, and those there are go when
 the host client starts. V1 runs, bots' turns and repositories that are not on github.com have no part in
-it. `internal/runner/savedcopy.go` is the store; `repocopy.go` fills it with repositories.
+it. `internal/runner/savedcopy.go` is the store; `repocopy.go` fills it with repositories. It also holds what
+their setups made (Saved setups (V2), below).
 
 **A start.** Before the container exists, the host asks the server for the run's own login to the
 repository, as the run's `git-credential` does, and has GitHub answer it (`git ls-remote`, the login sent
@@ -2663,6 +2671,100 @@ WHERE e.phase = 'ready' AND e.detail LIKE 'checkout %' GROUP BY 1, 2, 3 ORDER BY
 SELECT split_part(detail, ' s: ', 2) AS why, count(*) FROM run_container_events
 WHERE phase = 'ready' AND detail LIKE 'checkout downloaded%' GROUP BY 1 ORDER BY 2 DESC;
 ```
+
+### Saved setups (V2)
+
+A host also keeps what a repository's setup made, so that the next new run there starts its setup from it:
+the package and build caches in the home and what the setup left in the checkout. The run's setup and
+check always run after that, whole, so a saved setup that is stale or missing costs time and nothing else.
+`HOST_RUNNER_SAVED_SETUPS=off` turns it off: nothing is made, given or said, and those there are go when the
+host client starts. They are made from the saved copies of repositories, so `HOST_RUNNER_SAVED_COPIES=off`
+turns both off. `internal/runner/setupcopy.go` gives them, `setupbuild.go` makes them and `setuparchive.go`
+packs and unpacks them.
+
+**What one is of.** One account, repository, run image (its digest), environment file (its SHA-256) and set of
+`inputs` (each one's SHA-256; Repository environments (V2)). A change of any of them is another saved setup, and
+once that is made the repository's earlier ones go. The scripts a setup calls are not in it unless
+`inputs` names them: they run again anyway.
+
+**A start.** The runner reads the file and the inputs at the commit it clones, before anything of the
+repository's runs, and leaves their checksums for the host. Only when GitHub took the run's own login to the
+repository in this start (Saved copies of repositories (V2)) does the host look for a saved setup. It
+unpacks it into the run's work directory (`/work/.saved-setup`) while the runner checks out and the services
+start, checking each archive's SHA-256 as it reads it, and once both are whole the runner moves the files into
+place as the `setup` phase begins. A file the run has already stays as it is. A run with no access hears what it would hear if there were none.
+Only a new run gets one: one with a checkout or a checkpoint keeps what it has, and a try of a file
+always starts from nothing.
+
+**When it does not serve.** If the setup or the check fails after a saved setup, or it cannot be put in place,
+the runner takes away all that it brought and the setup made (the home, and what Git does not track in the
+checkout; Git runs there confined, as a setup does, for the setup could configure what it runs), the host
+starts the services anew, and setup and check run once more from nothing. (Not if something of the first go
+may still run: that fails the start.) Only that decides whether the run starts. When it does, the saved setup
+is thrown away and another is made.
+
+**Making one.** Once a run that found none is ready, and the repository's saved copy is up to date, the host
+makes one beside it:
+
+- **From the default branch's commit**, as the host itself fetched it from GitHub, in an empty container like a
+  try's (Trying a file): its own network and services, and no login, secret, PDW, agent socket or run credential.
+  Nothing of any run's container, checkout, home or branch is in it. The one token there opens tunnels
+  through the gateway and nothing else, is no run's, and ends with the container.
+- **Through its setup and a passed check.** The host packs what is there between the two, when no
+  process of the setup's is left, so nothing the check makes is in it, and keeps it only once the check has
+  passed.
+- **Not the run's.** It goes on when that run ends. The host has one place for it
+  (`<HOST_RUNNER_STATE_DIR>/setup-build`) with its record, and a host client that starts removes what one that
+  stopped left there. One is made at a time on a host.
+- **Never in a run's way.** The server books its memory (the run's own size, and the services') only when the
+  host has it to spare and no run waits. Every run, its services and its try find the host's memory as if it
+  were not there; when one takes the room, the server ends it in the same step and the host stops it within
+  seconds (`internal/scheduler/builds.go`). A V1 run that asks for room on the host books none, so it always
+  ends it, in that same step. Until its container is gone both hold memory, for seconds. Its container has a
+  sixteenth of a run's CPU weight, but what CPU it uses counts in the host's load, by which V1 runs queue.
+- **What it uses is given back.** A host's newest minute (`host_minutes`) was measured with it. So its host says every
+  5 seconds what memory its container and services hold that the kernel cannot take back, and the server
+  keeps the most of each minute (`saved_setup_build_minutes`). A run is given that minute's, and never more than was
+  booked, from the first minute it was there to the last, also once it is over: until a minute that began after its
+  container was removed (`removed_at`). While its host has said nothing, nothing is given.
+- **Once.** One whose setup or check fails, or that cannot be kept, is not made again from the same commit
+  for 72 hours. One that only ran out of time is: the host may have been busy.
+
+**What is in it.** Two plain tar files in the store of the saved copies, under the same locks, checksums and
+limits: 72 hours, here from when it was made, so that it is made anew at least that often; 20 GiB for all, or a
+tenth of the disk; a quarter of that for one. They have directories, files and links, no more. Left out are
+the repository's own files, Git's directories and configuration, logins and the agents' settings
+(`notSaved` in `setupbuild.go`), service data, the io directory, special files, and links to anywhere but the
+run's checkout and home or the image's programs. If the token of the making is in any file, name or link, as it
+is or as a proxy login has it, there is no saved setup.
+
+**A run cannot change one, and one cannot reach out of a run.** No container has the store mounted, and a run gets
+files of its own. The host unpacks into a directory it has just made, and only through directories it opened
+without following a link: a name that is absolute or has `..`, a hard link, a link that leaves, a device, a FIFO,
+a set-id bit or a `.git` ends it, and the setup goes from nothing. No file is written through a link.
+
+**State.** The `setup` phase in `run_container_events` says where the setup started: `setup from the saved copy:
+1830 MB, made at 2026-01-02 03:04 UTC from 0123456789ab`, or `setup from nothing: no saved setup yet for this
+file, run image and inputs` with the reason. The run's page says it under Environment. A start on a host with
+the setting off says nothing. `saved_setup_builds` has each making: host, repository, commit, `result`
+(`running`, `saved`, `failed`, `error`, `interrupted`, `yielded`), `error`, `bytes`, times and `phases`, and
+`saved_setup_build_minutes` the memory it used.
+
+```sql
+-- how long setups take from a saved one and from nothing
+SELECT r.repo, split_part(e.detail, ':', 1) AS start, count(*) AS starts,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM e.next - e.at)) AS median_s
+FROM (SELECT run_id, phase, detail, at, lead(at) OVER (PARTITION BY run_id, generation ORDER BY id) AS next FROM run_container_events) e
+JOIN workflow_runs r ON r.id = e.run_id
+WHERE e.phase = 'setup' AND e.detail LIKE 'setup from %' GROUP BY 1, 2 ORDER BY 1, 2;
+
+-- what became of each making
+SELECT started_at, host, repo, left(commit_sha, 12) AS commit, result, finished_at - started_at AS took, pg_size_pretty(bytes) AS size, error
+FROM saved_setup_builds ORDER BY started_at DESC LIMIT 20;
+```
+
+`go test -run TestSavedSetupOnDocker`, with what `TestEnvironmentOnDocker` needs, makes one and starts a run
+from it in real containers.
 
 ### Run container liveness (V2)
 
@@ -4000,7 +4102,8 @@ order (started by hand, immediate, runs whose host was lost, answered, oldest), 
   a container engine, a capacity frame, the run's labels, architecture, OCI runtime and free GPUs,
   a free run slot, and room. Room is the tighter of the host's book (`host_capacity`'s allocatable
   less what its placed, room-holding container runs booked, their services included) and its newest complete minute of the last 3 (memory available
-  less the reserves, less what runs still starting will take, less 5% of allocatable). A host that
+  less the reserves, less what runs still starting will take, less 5% of allocatable). A saved setup being
+  made (Saved setups (V2)) takes none of it: a run that needs its room ends it. A host that
   sent minutes, none of them complete, takes no run, nor does one with its own memory or CPU floor
   that sent none.
 - **Scores** the hosts that fit: 25 × fit (free memory left after it, of allocatable: spread on
@@ -10738,6 +10841,9 @@ Host (in `~/.config/intelligence/host.env`):
   (Run containers (V2), Tools and PDW); unset mounts none.
 - `HOST_RUNNER_SAVED_COPIES`: `off` has every V2 run download its repository; default `on`, and the
   host keeps a copy of each to start runs from (Saved copies of repositories (V2)).
+- `HOST_RUNNER_SAVED_SETUPS`: `off` has every V2 run set its repository up from nothing; default `on`, and
+  the host keeps what each setup made for the next run (Saved setups (V2)). `HOST_RUNNER_SAVED_COPIES=off`
+  turns this off too.
 - `HOST_RUNNER_TRANSCRIPTS_DIR`: where the agents' session files are copied out of run containers
   (Run containers (V2), Agent transcripts), an absolute path; default `HOME`, so they land among the
   host's own `~/.claude/projects` and `~/.codex/sessions`; `off` copies none.

@@ -1,0 +1,8 @@
+{
+  "id": "saved-setups",
+  "released": "2026-12-26",
+  "title": "V2 runs start from what a repository's setup already made",
+  "summary": "After a V2 run of a repository with an .intelligence/environment.yaml starts, its host sets the default branch up once more in a container of its own and keeps the package and build caches. The next new run there starts from them. Its setup and check still run in full, so an old copy can only cost time. The run's page (/workflow-runs) says under Environment whether the setup started from a saved copy, or why not. List the files that make a copy out of date under inputs; without it, the lock files count.",
+  "media": "saved-setups.png",
+  "mediaAlt": "The Environment card of a workflow run's page on a local instance with throwaway data. It lists a postgres service, the setup command uv sync --frozen, which took 9 seconds, and the check make smoke, and says: Setup from the saved copy: 1240 MB, made at 2026-12-26 08:15 UTC from a commit."
+}

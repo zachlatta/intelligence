@@ -35,8 +35,15 @@ func TryRoom(ctx context.Context, tx pgx.Tx, runID string, services int64, at ti
 		return 0, 0, "", err
 	}
 	for _, h := range hosts {
-		if need := own + services; h.name == name && need > h.freeMem() {
+		if h.name != name {
+			continue
+		}
+		need := own + services
+		if need > h.freeMem() {
 			return cpus, own, fmt.Sprintf("a try needs %s memory, and this run's host only has %s free", gibs(need), gibs(h.freeMem())), nil
+		}
+		if err := h.claim(ctx, tx, need, at); err != nil {
+			return 0, 0, "", err
 		}
 	}
 	return cpus, own, "", nil

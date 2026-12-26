@@ -21,8 +21,8 @@ import (
 
 // Saved copies: what a host keeps so that a start need not download it again, in savedCopiesDirName
 // under its state directory, which no container is given. This file is the store, which knows of what a
-// copy holds only the branch and commit it is of; repocopy.go fills it with repositories, the only kind
-// there is.
+// copy holds only the branch and commit it is of. There are two kinds: repocopy.go fills it with
+// repositories, and setupcopy.go with what a repository's setup made.
 //
 //   - A copy is a directory named by its copyID, with a record (savedCopyRecord) that lists its files
 //     with their sizes and SHA-256. A file the record does not list is not part of the copy, so one
@@ -59,6 +59,7 @@ var (
 	errNoSavedCopy      = errors.New("no saved copy yet")
 	errSavedCopyDamaged = errors.New("the saved copy was damaged")
 	errSavedCopyTooBig  = errors.New("over the size a saved copy may have")
+	errSavedCopyUnmade  = errors.New("the last try at making a saved copy failed")
 	errDiskLow          = errors.New("the host's disk is low")
 	errDiskUnread       = errors.New("the host's disk could not be read")
 
@@ -95,7 +96,13 @@ type savedCopyRecord struct {
 	// TooBig: it passed the limit when it was last filled, so it holds nothing and is not filled again
 	// until this record is as old as a copy may be.
 	TooBig bool `json:"too_big,omitempty"`
+	// Unmade is why it could not be made from Commit (a setup's only): it holds nothing, and is made again
+	// from another commit, or once this record is as old as a copy may be.
+	Unmade string `json:"unmade,omitempty"`
 }
+
+// empty reports a record that only says why there is no copy.
+func (c savedCopyRecord) empty() bool { return c.TooBig || c.Unmade != "" }
 
 func (c savedCopyRecord) bytes() (n int64) {
 	for _, f := range c.Files {
@@ -164,7 +171,7 @@ func (s *savedCopies) record(id copyID) (savedCopyRecord, error) {
 	defer func() { _ = root.Close() }()
 	b, err := readRootRegularBounded(root, savedCopyRecordName, maxSavedCopyRecord)
 	if err != nil || json.Unmarshal([]byte(b), &c) != nil || c.copyID != id || len(c.Files) > maxSavedCopyFiles ||
-		(!c.TooBig && (len(c.Files) == 0 || !shaRE.MatchString(c.Commit) || !ValidBranch(c.Branch))) {
+		(!c.empty() && (len(c.Files) == 0 || !shaRE.MatchString(c.Commit) || !ValidBranch(c.Branch))) {
 		return savedCopyRecord{}, errSavedCopyDamaged
 	}
 	for _, f := range c.Files {
@@ -192,11 +199,17 @@ func (s *savedCopies) old(c savedCopyRecord) bool {
 // give copies id's files into dst, a directory it makes. The caller has seen to it that the start may
 // have them. A damaged copy is thrown away, and dst with it.
 func (s *savedCopies) give(ctx context.Context, id copyID, dst string) (savedCopyRecord, error) {
-	c, err := s.copyOut(ctx, id, dst)
+	return s.giveAs(ctx, id, dst, copyChecked)
+}
+
+// giveAs is give with put to make what the start gets of each file, which must be errSavedCopyDamaged
+// when the file is not want.
+func (s *savedCopies) giveAs(ctx context.Context, id copyID, dst string, put putFile) (savedCopyRecord, error) {
+	c, err := s.copyOut(ctx, id, dst, put)
 	if err == nil {
 		return c, nil
 	}
-	_ = os.RemoveAll(dst)
+	_ = removeTree(dst)
 	if errors.Is(err, errSavedCopyDamaged) {
 		s.logf("runner: the saved copy of %s: %v", id.Name, err)
 		if derr := s.discardDamaged(ctx, id, c); derr != nil {
@@ -206,7 +219,9 @@ func (s *savedCopies) give(ctx context.Context, id copyID, dst string) (savedCop
 	return savedCopyRecord{}, err
 }
 
-func (s *savedCopies) copyOut(ctx context.Context, id copyID, dst string) (savedCopyRecord, error) {
+type putFile func(ctx context.Context, src, dst string, want File) error
+
+func (s *savedCopies) copyOut(ctx context.Context, id copyID, dst string, put putFile) (savedCopyRecord, error) {
 	read, err := s.lock(ctx, "read.lock", syscall.LOCK_SH)
 	if err != nil {
 		return savedCopyRecord{}, err
@@ -217,13 +232,16 @@ func (s *savedCopies) copyOut(ctx context.Context, id copyID, dst string) (saved
 		return c, err
 	}
 	if c.TooBig {
-		return c, fmt.Errorf("the repository is %w", errSavedCopyTooBig)
+		return c, fmt.Errorf("the %s is %w", id.Kind, errSavedCopyTooBig)
+	}
+	if c.Unmade != "" {
+		return c, errSavedCopyUnmade
 	}
 	if err := os.Mkdir(dst, 0o700); err != nil {
 		return c, err
 	}
 	for _, f := range c.Files {
-		if err := copyChecked(ctx, filepath.Join(s.path(id), savedCopyData, f.Name), filepath.Join(dst, f.Name), f.File); err != nil {
+		if err := put(ctx, filepath.Join(s.path(id), savedCopyData, f.Name), filepath.Join(dst, f.Name), f.File); err != nil {
 			return c, err
 		}
 	}
@@ -234,14 +252,11 @@ func (s *savedCopies) copyOut(ctx context.Context, id copyID, dst string) (saved
 // the kernel does by itself (and, on a filesystem that can, shares the blocks until either is written
 // to), and then checks what the start got.
 func copyChecked(ctx context.Context, src, dst string, want File) error {
-	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	in, err := openSaved(src, want)
 	if err != nil {
-		return fmt.Errorf("%w: %v", errSavedCopyDamaged, err)
+		return err
 	}
 	defer func() { _ = in.Close() }()
-	if fi, err := in.Stat(); err != nil || !fi.Mode().IsRegular() || fi.Size() != want.Bytes {
-		return fmt.Errorf("%w: %s is not what was saved", errSavedCopyDamaged, filepath.Base(src))
-	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o444)
 	if err != nil {
 		return err
@@ -259,6 +274,19 @@ func copyChecked(ctx context.Context, src, dst string, want File) error {
 		return fmt.Errorf("%w: %v", errSavedCopyDamaged, err)
 	}
 	return nil
+}
+
+// openSaved opens the store's file src, which must have want's size.
+func openSaved(src string, want File) (*os.File, error) {
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errSavedCopyDamaged, err)
+	}
+	if fi, err := in.Stat(); err != nil || !fi.Mode().IsRegular() || fi.Size() != want.Bytes {
+		_ = in.Close()
+		return nil, fmt.Errorf("%w: %s is not what was saved", errSavedCopyDamaged, filepath.Base(src))
+	}
+	return in, nil
 }
 
 // save writes c, whose files are in dir's data already. The caller holds fill.lock.
@@ -488,6 +516,24 @@ func (s *savedCopies) pruneOnce(ctx context.Context) error {
 	}
 	defer func() { _ = fill.Close() }()
 	return s.prune(ctx, "")
+}
+
+// drop throws away the copies that are gone reports, all but keep (a key). The caller holds fill.lock.
+func (s *savedCopies) drop(ctx context.Context, keep string, gone func(copyID) bool) error {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range entries {
+		if !e.IsDir() || e.Name() == keep || !copyKeyRE.MatchString(e.Name()) {
+			continue
+		}
+		if c, err := s.recordAt(e.Name()); err == nil && gone(c.copyID) {
+			errs = append(errs, s.discardKey(ctx, e.Name()))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // clear throws every copy away: the host's setting is off.

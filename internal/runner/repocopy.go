@@ -122,7 +122,7 @@ func (m *Manager) giveCopy(ctx context.Context, r *run, account int64, work stri
 
 // copyRefusal is why a start got no copy, in words that say nothing of the host's files.
 func copyRefusal(err error) string {
-	for _, known := range []error{errNoSavedCopy, errSavedCopyDamaged, errSavedCopyTooBig} {
+	for _, known := range []error{errNoSavedCopy, errSavedCopyDamaged, errSavedCopyTooBig, errSavedCopyUnmade} {
 		if errors.Is(err, known) {
 			return known.Error()
 		}
@@ -240,14 +240,15 @@ func (g hostGit) env() []string {
 	return withEnv(env, set...)
 }
 
-// refreshCopyLater brings c's copy up to date once the run is ready, beside it.
+// refreshCopyLater brings c's copy up to date once the run is ready, beside it, and then has the setup saved
+// if the run found none (saveSetup).
 // A copy that did not serve the start, though its files are as they were saved, is made anew.
 func (m *Manager) refreshCopyLater(r *run, c *startCopy, done *Checkout) {
 	if m.saved == nil || c == nil || c.login == "" {
 		return
 	}
-	m.background(func(ctx context.Context) {
-		ctx, cancel := context.WithTimeout(ctx, fillCopyTimeout)
+	m.background(func(bg context.Context) {
+		ctx, cancel := context.WithTimeout(bg, fillCopyTimeout)
 		defer cancel()
 		began := time.Now()
 		unfit := ""
@@ -259,6 +260,8 @@ func (m *Manager) refreshCopyLater(r *run, c *startCopy, done *Checkout) {
 			return
 		}
 		m.cfg.Logf("runner: the saved copy of %s is at %s (%.1fs)", c.id.Name, short(c.tip.Commit), time.Since(began).Seconds())
+		cancel()
+		m.saveSetup(bg, r)
 	})
 }
 

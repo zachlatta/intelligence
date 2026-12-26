@@ -481,3 +481,152 @@ func TestV2RepairRunsChecksGetTheTriedEnvironment(t *testing.T) {
 		t.Errorf("the run has %d environments and %v", n, eng.names())
 	}
 }
+
+// Only the host of a live run has a saved setup made, with that run's credential: it gets a gateway token that
+// opens tunnels and is no run's, and memory booked. From then on the host key alone says that it lives and
+// how it ended, whatever became of the run; ended, its token is dead.
+func TestSetupBuildRoutes(t *testing.T) {
+	t.Parallel()
+	g, _ := newEnvironmentRig(t, map[string]string{"x": "x\n"})
+	run, other := g.startFixed(t), g.startFixed(t)
+	root := func(run string) (string, string) {
+		var st struct{ Root, Container string }
+		b, err := os.ReadFile(filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12], "run.json"))
+		if err != nil || json.Unmarshal(b, &st) != nil {
+			t.Fatal(err)
+		}
+		return st.Root, st.Container
+	}
+	token, container := root(run)
+	otherToken, _ := root(other)
+	post := func(path, tok string, body map[string]any, want int) map[string]any {
+		t.Helper()
+		hd := map[string]string{"Authorization": "Bearer " + g.key}
+		if tok != "" {
+			hd[runTokenHeader] = tok
+		}
+		b, _ := json.Marshal(body)
+		rec := call(t, anon(g.h), http.MethodPost, path, string(b), hd)
+		if rec.Code != want {
+			t.Fatalf("%s %s: %d %s, want %d", path, b, rec.Code, rec.Body, want)
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	base, commit, source := "/api/v2/runs/"+run+"/environment/setup-builds", strings.Repeat("c", 40), environmentYAML("1024", "setup: [make]\ncheck: {run: make, timeout: 5m}\n")
+	begin := map[string]any{"container_id": container, "commit": commit, "source": source}
+	post(base, "", begin, http.StatusUnauthorized)
+	post(base, otherToken, begin, http.StatusForbidden)
+	post(base, token, map[string]any{"container_id": container, "commit": "main", "source": source}, http.StatusBadRequest)
+	post(base, token, map[string]any{"container_id": container, "commit": commit, "source": "version: 2\n"}, http.StatusBadRequest)
+
+	first := post(base, token, begin, http.StatusOK)
+	id, _ := first["id"].(string)
+	igt, _ := first["token"].(string)
+	if first["memory_mb"] != 4096.0 || first["limit_seconds"] != (10+10+20+5+1)*60.0 || !strings.HasPrefix(igt, "igt_") {
+		t.Fatalf("booked %v", first)
+	}
+	var host, repo, got string
+	var mem int64
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT host, repo, mem, result FROM saved_setup_builds WHERE id = $1 AND run_id = $2 AND commit_sha = $3`, id, run, commit).
+		Scan(&host, &repo, &mem, &got); err != nil || mem != 5<<30 || got != "running" || repo == "" {
+		t.Fatalf("recorded %s %s %d %s (%v)", host, repo, mem, got, err)
+	}
+	may := func() (s string) {
+		t.Helper()
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT concat_ws(' ', d.host, d.providers, d.routes, d.run_credential_id, CASE WHEN d.revoked_at IS NULL THEN 'live' ELSE 'revoked' END)
+			FROM derived_credentials d JOIN saved_setup_builds b ON b.credential_id = d.id WHERE b.id = $1 AND d.expires_at = $2`, id, first["expires_at"]).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if got := may(); got != host+" {} {"+runner.SetupRoute+"} live" { // and no run's
+		t.Errorf("its token: %s", got)
+	}
+	alive := func(id string) any {
+		return post("/api/v2/setup-builds/"+id+"/alive", "", map[string]any{}, http.StatusOK)["over"]
+	}
+	if alive(id) != false {
+		t.Error("it is over as it begins")
+	}
+	said := "/api/v2/setup-builds/" + id + "/alive"
+	for _, n := range []int{3 << 20, 5 << 20, 4 << 20} { // the most of a minute stays
+		post(said, "", map[string]any{"memory_bytes": n}, http.StatusOK)
+	}
+	post(said, "", map[string]any{"memory_bytes": -1}, http.StatusBadRequest)
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT max(mem) FROM saved_setup_build_minutes WHERE build_id = $1`, id).Scan(&mem); err != nil || mem != 5<<20 {
+		t.Errorf("it used %d (%v)", mem, err)
+	}
+	removed := func(id string) (s string) {
+		t.Helper()
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT result || CASE WHEN removed_at IS NULL THEN '' ELSE ' removed' END FROM saved_setup_builds WHERE id = $1`, id).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	post("/api/v2/setup-builds/"+run+"/alive", "", map[string]any{}, http.StatusNotFound)
+	post("/api/v2/setup-builds/x/alive", "", map[string]any{}, http.StatusNotFound)
+
+	// The run ends, and it goes on; its host then says how it went.
+	g.move(run, `{"move":"fail","why":"done with it"}`)
+	g.deliver()
+	g.pass()
+	if alive(id) != false {
+		t.Error("it ended with its run")
+	}
+	end := "/api/v2/setup-builds/" + id + "/finish"
+	post(end, "", map[string]any{"result": "passed"}, http.StatusBadRequest)
+	post(end, "", map[string]any{"result": runner.SetupSaved, "bytes": -1}, http.StatusBadRequest)
+	post(end, "", map[string]any{"result": runner.SetupSaved, "bytes": 4096, "error": "", "phases": []map[string]any{{"phase": "setup", "seconds": 4.5}}}, http.StatusOK)
+	if got := removed(id); got != "saved" {
+		t.Errorf("with its container still there: %s", got)
+	}
+	if out := post(end, "", map[string]any{"result": runner.SetupFailed, "bytes": 4096, "removed": true}, http.StatusOK); out["result"] != runner.SetupSaved || removed(id) != "saved removed" {
+		t.Errorf("said twice, it became %v, %s", out, removed(id))
+	}
+	if alive(id) != true {
+		t.Error("it is not over")
+	}
+	if got := may(); !strings.HasSuffix(got, " revoked") {
+		t.Errorf("its token still works: %s", got)
+	}
+	post(base, token, begin, http.StatusUnauthorized) // the ended run's credential
+
+	// A host makes one at a time: another means that the first is over.
+	begin["container_id"] = "ir-" + strings.ReplaceAll(other, "-", "")[:12] + "-g0"
+	again := "/api/v2/runs/" + other + "/environment/setup-builds"
+	second := post(again, otherToken, begin, http.StatusOK)["id"].(string)
+	third := post(again, otherToken, begin, http.StatusOK)["id"].(string)
+	if alive(second) != true || alive(third) != false {
+		t.Error("two are being made on one host")
+	}
+	if a, b := removed(second), removed(third); a != "interrupted removed" || b != "running" {
+		t.Errorf("the first is %s, the other %s", a, b)
+	}
+	rec := call(t, g.h, http.MethodPost, "/api/sql", q("SELECT result, bytes FROM saved_setup_builds ORDER BY started_at, result"), sameOriginFetch)
+	if rows := rec.Body.String(); !strings.Contains(rows, "saved") || !strings.Contains(rows, "4096") {
+		t.Errorf("read with SQL: %s", rows)
+	}
+}
+
+// The run's page says where its setup started from, and why not from a saved one.
+func TestRunPageSaysWhereItsSetupStartedFrom(t *testing.T) {
+	t.Parallel()
+	g, _ := newEnvironmentRig(t, map[string]string{runner.EnvironmentFile: environmentYAML("64", "setup: ['true']\n")})
+	run := g.startFixed(t)
+	if page := g.page(run); strings.Contains(page, `id="run-setup-copy"`) {
+		t.Error("a host with saved setups off says something of them")
+	}
+	for detail, want := range map[string]string{
+		"setup from nothing: no saved setup yet for this file, run image and inputs":         "Setup from nothing: no saved setup yet for this file, run image and inputs.",
+		"setup from the saved copy: 1830 MB, made at 2026-01-02 03:04 UTC from 0123456789ab": "Setup from the saved copy: 1830 MB, made at 2026-01-02 03:04 UTC from 0123456789ab.",
+	} {
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE run_container_events SET detail = $2 WHERE run_id = $1 AND phase = 'setup'`, run, detail); err != nil {
+			t.Fatal(err)
+		}
+		if page := g.page(run); !strings.Contains(page, want) {
+			t.Errorf("the page lacks %q", want)
+		}
+	}
+}

@@ -22,9 +22,10 @@ type host struct {
 	runtimes                                    []string
 	allocCPUs                                   float64
 	allocMem, allocDisk, diskFree               int64
-	// measuredMem is what the newest complete minute (of the last 3) had available less the reserves; valid
-	// when measured.
+	// measuredMem is what the newest complete minute (of the last 3), minute, had available less the reserves;
+	// both are valid when measured.
 	measuredMem int64
+	minute      *time.Time
 	// unread: no minute of the last 3 is complete (fleet.CompleteMinute), though the host sent some or
 	// has its own floor of free memory or CPUs.
 	unread     bool
@@ -37,8 +38,11 @@ type host struct {
 	bookedCPUs            float64
 	bookedMem, bookedDisk int64
 	startingMem           int64
-	hasCapacity           bool
-	capacityAt            *time.Time
+	// buildMem is what the making of a saved setup booked, which is in none of the above, and
+	// measuredBuildMem what those that minute measured used in it, also of one that is over (BuildMemory).
+	buildMem, measuredBuildMem int64
+	hasCapacity                bool
+	capacityAt                 *time.Time
 }
 
 type gpu struct {
@@ -56,10 +60,10 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 			coalesce(c.allocatable_disk, 0), coalesce(c.disk_free, 0), m.mem_available_min IS NOT NULL,
 			coalesce(least(c.allocatable_mem, m.mem_available_min - (c.mem_total - c.allocatable_mem)), 0), c.slots, c.active_runs,
 			coalesce(greatest(m.psi_cpu_some, m.psi_mem_some), 0), coalesce(NOT m.complete, EXISTS (
-				SELECT 1 FROM host_admission_overrides o WHERE o.host = h.name AND (o.reserved_memory_bytes > 0 OR o.reserved_cpus > 0)))
+				SELECT 1 FROM host_admission_overrides o WHERE o.host = h.name AND (o.reserved_memory_bytes > 0 OR o.reserved_cpus > 0))), m.minute
 		FROM host_capacity c JOIN hosts h ON h.name = c.host
 		LEFT JOIN LATERAL (
-			SELECT hm.mem_available_min, hm.psi_cpu_some, hm.psi_mem_some, `+fleet.CompleteMinute+` AS complete FROM host_minutes hm
+			SELECT hm.minute, hm.mem_available_min, hm.psi_cpu_some, hm.psi_mem_some, `+fleet.CompleteMinute+` AS complete FROM host_minutes hm
 			WHERE hm.host = h.name AND hm.minute > $3::timestamptz - interval '3 minutes' ORDER BY complete DESC, hm.minute DESC LIMIT 1
 		) m ON c.capacity_at IS NOT NULL
 		WHERE c.pool = $2 AND c.runtime IN ('container', 'both')
@@ -73,7 +77,7 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 		var labels []byte
 		var pressure float64
 		err := row.Scan(&h.name, &h.lifecycle, &h.availability, &h.arch, &h.docker, &h.ephemeral, &labels, &h.runtimes, &h.capacityAt,
-			&h.allocCPUs, &h.allocMem, &h.allocDisk, &h.diskFree, &h.measured, &h.measuredMem, &h.slots, &h.activeRuns, &pressure, &h.unread)
+			&h.allocCPUs, &h.allocMem, &h.allocDisk, &h.diskFree, &h.measured, &h.measuredMem, &h.slots, &h.activeRuns, &pressure, &h.unread, &h.minute)
 		if err != nil {
 			return nil, err
 		}
@@ -132,6 +136,26 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 	}); err != nil {
 		return nil, err
 	}
+	builds, err := tx.Query(ctx, `SELECT host, mem FROM saved_setup_builds WHERE host = ANY($1) AND finished_at IS NULL AND expires_at > $2`, names, now)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := pgx.ForEachRow(builds, []any{&name, &mem}, func() error {
+		if h, ok := byName[name]; ok && h != nil {
+			h.buildMem += mem
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	for _, h := range hosts {
+		if h.minute == nil {
+			continue
+		}
+		if h.measuredBuildMem, err = BuildMemory(ctx, tx, h.name, *h.minute); err != nil {
+			return nil, err
+		}
+	}
 	gpus, err := tx.Query(ctx, `SELECT g.host, g.uuid, g.idx, g.model, g.vram_bytes,
 			EXISTS (SELECT 1 FROM run_placements p JOIN workflow_runs r ON r.id = p.run_id
 			        WHERE p.host = g.host AND g.uuid = ANY(p.gpu_uuids) AND `+holdsRoom+`)
@@ -155,11 +179,12 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 
 // freeMem is the memory the host can still give: the tighter of its book (allocatable less what
 // placed runs booked) and its newest minute (what was free, less what starting runs will take and a
-// safety share).
+// safety share). The room of a saved setup being made counts as free, for it goes when a run takes it (claim): it
+// is not in the book, and what it used in that minute is given back.
 func (h *host) freeMem() int64 {
 	free := h.allocMem - h.bookedMem
 	if h.measured {
-		free = min(free, h.measuredMem-h.startingMem-int64(safetyShare*float64(h.allocMem)))
+		free = min(free, h.measuredMem+h.measuredBuildMem-h.startingMem-int64(safetyShare*float64(h.allocMem)))
 	}
 	return max(free, 0)
 }

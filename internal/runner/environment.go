@@ -55,10 +55,12 @@ type Environment struct {
 	Env      map[string]string `json:"env,omitempty"` // for setup, check, gates and agents; never a secret
 	Setup    *EnvSetup         `json:"setup,omitempty"`
 	Check    *EnvCommand       `json:"check,omitempty"`
+	// Inputs are files whose change makes a saved setup out of date (setupcopy.go); none: the lock files at
+	// the top of the checkout.
+	Inputs []string `json:"inputs,omitempty"`
 
 	// Parsed, checked and recorded, but not applied yet (NotApplied).
 	Packages  []string      `json:"packages,omitempty"`
-	Inputs    []string      `json:"inputs,omitempty"`
 	Resources *EnvResources `json:"resources,omitempty"`
 	Secrets   []SecretNeed  `json:"secrets,omitempty"`
 }
@@ -105,7 +107,7 @@ func (e Environment) NotApplied() []string {
 	for _, k := range []struct {
 		name string
 		set  bool
-	}{{"packages", len(e.Packages) > 0}, {"inputs", len(e.Inputs) > 0}, {"resources", e.Resources != nil}, {"secrets", len(e.Secrets) > 0}} {
+	}{{"packages", len(e.Packages) > 0}, {"resources", e.Resources != nil}, {"secrets", len(e.Secrets) > 0}} {
 		if k.set {
 			out = append(out, k.name)
 		}
@@ -483,13 +485,17 @@ func (e Environment) Plan() string {
 	} else {
 		p("Check: none")
 	}
+	if e.Setup == nil || len(e.Setup.Run) > 0 {
+		inputs := "the lock files at the top of the checkout"
+		if len(e.Inputs) > 0 {
+			inputs = strings.Join(e.Inputs, ", ")
+		}
+		p("Saved setup: made again when this file, the run image or an input changes. Inputs: %s", inputs)
+	}
 	if len(e.NotApplied()) > 0 {
 		p("Not applied yet (read, checked and recorded, but nothing acts on it):")
 		if len(e.Packages) > 0 {
 			p("  packages: %s", strings.Join(e.Packages, ", "))
-		}
-		if len(e.Inputs) > 0 {
-			p("  inputs: %s", strings.Join(e.Inputs, ", "))
 		}
 		if r := e.Resources; r != nil {
 			var parts []string

@@ -75,7 +75,7 @@ secrets:
 	if !reflect.DeepEqual(e, want) {
 		t.Fatalf("parsed\n%+v\nwant\n%+v", e, want)
 	}
-	if got := e.NotApplied(); !reflect.DeepEqual(got, []string{"packages", "inputs", "resources", "secrets"}) {
+	if got := e.NotApplied(); !reflect.DeepEqual(got, []string{"packages", "resources", "secrets"}) {
 		t.Fatalf("not applied %v", got)
 	}
 	if got := e.ServicesMemoryMB(); got != 1024+DefaultServiceMemoryMB {
