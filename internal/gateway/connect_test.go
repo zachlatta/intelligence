@@ -779,7 +779,7 @@ func TestConnectShutdownClosesIdleTunnelsAndWaitsForBusyOnes(t *testing.T) {
 	t.Parallel()
 	h := &connectHarness{dns: newFakeDNS("example.com"), whois: &fakeWhoIs{host: "host-a"}, logs: &lockedBuffer{}, token: newGatewayToken(t)}
 	h.verifier = &fakeVerifier{grants: map[string]gatewayauth.Grant{h.token: {AccountID: 1, Host: "host-a"}}}
-	p := &ConnectProxy{Verifier: h.verifier, WhoIs: h.whois, Resolve: h.dns.resolve, AllowPrivate: true, DrainIdle: 300 * time.Millisecond,
+	p := &ConnectProxy{Verifier: h.verifier, WhoIs: h.whois, Resolve: h.dns.resolve, AllowPrivate: true, DrainIdle: time.Minute,
 		Logf: h.logs.logf}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -789,51 +789,78 @@ func TestConnectShutdownClosesIdleTunnelsAndWaitsForBusyOnes(t *testing.T) {
 	served := make(chan error, 1)
 	go func() { served <- p.Serve(ln) }()
 
-	// The upstream sends a byte every 100 ms for a second: busy, never idle for DrainIdle.
 	up, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = up.Close() }()
+	accepted := make(chan net.Conn, 1)
 	go func() {
-		for {
-			c, err := up.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer func() { _ = c.Close() }()
-				for range 10 {
-					time.Sleep(100 * time.Millisecond)
-					if _, err := c.Write([]byte("x")); err != nil {
-						return
-					}
-				}
-			}()
+		if c, err := up.Accept(); err == nil {
+			accepted <- c
 		}
 	}()
 	_, port, _ := net.SplitHostPort(up.Addr().String())
 	_, busy, busyR := h.connect(t, "example.com:"+port, basic("run", h.token))
 	_, idle, _ := h.connect(t, "example.com:"+strconv.Itoa(mustListenIdle(t)), basic("run", h.token))
+	busyUp := <-accepted
+	defer func() { _ = busyUp.Close() }()
 
-	began := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Both tunnels have been quiet for an hour, well past DrainIdle; then one carries a byte. No pause
+	// of the machine, short of DrainIdle's minute, makes the busy one look idle.
+	quiet := func(client net.Conn) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for c := range p.conns {
+			if c.conn.RemoteAddr().String() == client.LocalAddr().String() {
+				c.last.Store(time.Now().Add(-time.Hour).UnixNano())
+			}
+		}
+	}
+	send := func() {
+		t.Helper()
+		if _, err := busyUp.Write([]byte("x")); err != nil {
+			t.Fatalf("the busy tunnel's upstream: %v", err)
+		}
+		if _, err := busyR.ReadByte(); err != nil {
+			t.Fatalf("the busy tunnel was cut: %v", err)
+		}
+	}
+	_ = busy.SetReadDeadline(time.Now().Add(30 * time.Second))
+	quiet(busy)
+	send()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := p.Shutdown(ctx); err != nil {
-		t.Fatalf("Shutdown: %v", err)
+	stopped := make(chan error, 1)
+	go func() { stopped <- p.Shutdown(ctx) }()
+	for {
+		quiet(idle) // again each time: the proxy may still be noting the CONNECT it answered
+		_ = idle.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		_, err := idle.Read(make([]byte, 1))
+		if errors.Is(err, io.EOF) {
+			break // closed by the drain
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) || ctx.Err() != nil {
+			t.Fatalf("idle tunnel read: %v, want EOF: closed by the drain", err)
+		}
 	}
-	if took := time.Since(began); took < 800*time.Millisecond {
-		t.Errorf("Shutdown returned after %v, while the busy tunnel was still sending", took)
+	for range 9 {
+		send()
 	}
-	b, _ := io.ReadAll(busyR)
-	if len(b) != 10 {
-		t.Errorf("the busy tunnel got %d bytes, want all 10", len(b))
+	select {
+	case err := <-stopped:
+		t.Fatalf("Shutdown returned (%v) while the busy tunnel was still sending", err)
+	default:
 	}
-	_ = idle.SetReadDeadline(time.Now().Add(time.Second))
-	if _, err := idle.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-		t.Errorf("idle tunnel read: %v, want EOF: closed by the drain", err)
+	_ = busyUp.Close()
+	if rest, err := io.ReadAll(busyR); err != nil || len(rest) != 0 {
+		t.Errorf("the busy tunnel ended with %q, %v, want a clean end", rest, err)
 	}
 	_ = busy.Close()
+	if err := <-stopped; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
 	if err := <-served; err != nil {
 		t.Errorf("Serve: %v", err)
 	}
