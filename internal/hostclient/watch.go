@@ -69,8 +69,9 @@ type Watcher struct {
 	// BotsDir is where each bot's own directory is (bots.go); "" is
 	// ~/.local/share/intelligence/bots.
 	BotsDir        string
-	botGateTimeout time.Duration // a gate command's limit; default 30s (tests shorten it)
-	botDirLocks    sync.Map      // bot folder -> *sync.Mutex (lockBotDir)
+	botGateTimeout time.Duration                    // a gate command's limit; default 30s (tests shorten it)
+	botDirLocks    sync.Map                         // bot folder -> *sync.Mutex (lockBotDir)
+	logf           func(format string, args ...any) // default log.Printf
 
 	visOnce    sync.Once
 	visibility *visibilityCache
@@ -106,6 +107,8 @@ type Watcher struct {
 	agySeeded   bool
 	agyLeaseGen uint64
 	agyAgentGen map[string]uint64
+
+	turnEnds map[string]time.Time // when each agent's last turn was seen to end (setAgentLocked)
 
 	agentLocks map[string]*agentLockEntry // lockAgent's, one per agent in use
 
@@ -361,7 +364,7 @@ func (w *Watcher) apply(e paseo.Event) {
 		if e.Agent.Labels[LiveLabel] == LiveFast && (!had || old.Status != e.Agent.Status) {
 			fast = true
 		}
-		w.agents[e.Agent.ID] = *e.Agent
+		w.setAgentLocked(*e.Agent)
 		delete(w.settling, e.Agent.ID) // word of the turn a queued message started
 	case e.AgentRemoved != "":
 		if old, had := w.agents[e.AgentRemoved]; had && old.Labels[LiveLabel] == LiveFast {
@@ -369,6 +372,7 @@ func (w *Watcher) apply(e paseo.Event) {
 		}
 		delete(w.agents, e.AgentRemoved)
 		delete(w.agyAgentGen, e.AgentRemoved)
+		delete(w.turnEnds, e.AgentRemoved)
 	case e.Workspace != nil:
 		w.workspaces[e.Workspace.ID] = *e.Workspace
 	case e.WorkspaceRemoved != "":

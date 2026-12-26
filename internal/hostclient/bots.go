@@ -656,14 +656,10 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 	case ag.Labels[botEnvHashLabel] != envHash:
 		return CommandResult{}, "env_changed", false, nil
 	}
-	if ag.Status == "closed" || !ag.ArchivedAt.IsZero() ||
-		(ag.Provider == "antigravity" && ag.Status == "idle" && w.antigravityAgentStale(ag.ID)) {
-		gen := w.antigravityLeaseGen()
-		if err := c.RefreshAgent(ctx, ag.ID); err != nil {
+	reload := w.turnReload(ag)
+	if reload != ReloadNone {
+		if err := w.reloadForTurn(ctx, c, ag); err != nil {
 			return CommandResult{}, "refresh_failed", false, nil
-		}
-		if ag.Provider == "antigravity" {
-			w.noteAntigravityAgentFresh(ag.ID, gen)
 		}
 		if refreshed, ierr := c.InspectAgent(ctx, ag.ID); ierr == nil && refreshed != nil {
 			ag = refreshed
@@ -679,7 +675,7 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 		w.mu.Lock()
 		if w.agents != nil {
 			ag.ArchivedAt = time.Time{}
-			w.agents[ag.ID] = *ag
+			w.setAgentLocked(*ag)
 		}
 		w.mu.Unlock()
 	}
