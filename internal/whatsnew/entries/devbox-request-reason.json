@@ -1,0 +1,8 @@
+{
+  "id": "devbox-request-reason",
+  "released": "2026-12-27",
+  "title": "See why each devbox was asked for",
+  "summary": "A devbox request on Hosts (/hosts#devboxes), by hand or automatic, now says what waited for a box and how full each of your machines was at that moment, with the age of each reading. An old or missing reading counts as unknown, never as full. The Propose burst devbox form has a field for a short reason: you need one only when nothing is waiting and no machine is full.",
+  "media": "devbox-request-reason.png",
+  "mediaAlt": "The Devboxes section of a local Hosts page with throwaway data. The form has a Why? field that says when a reason is needed. The proposed box below says who asked, for a test of the new build, that nothing was waiting, that host-alpha was at 43% memory and 21% CPU a minute earlier, and that host-beta was unknown."
+}

@@ -536,7 +536,7 @@
       expires_at: r.expiresAt
     };
   }
-  var PROPOSE_FORM = `<input type="text" name="repo" placeholder="owner/repo (optional)" aria-label="Repository to clone (optional)" autocomplete="off">` + `<input type="text" name="directory" placeholder="/path (optional)" aria-label="Target directory (optional)" autocomplete="off">` + `<div class="dbx-specs" role="group" aria-label="Specs and price">` + `<label>RAM ≥ <input type="number" name="min_ram_gib" min="1" step="1" inputmode="numeric" aria-label="Minimum RAM (GiB)"> GiB</label>` + `<label>Threads ≥ <input type="number" name="min_cpus" min="1" step="1" inputmode="numeric" aria-label="Minimum CPU threads"></label>` + `<label>Max $ <input type="number" name="max_hourly_usd" min="0" step="any" inputmode="decimal" aria-label="Maximum price (USD per hour)">/h</label>` + `<span class="dbx-per-lifetime meta"></span>` + `<span class="dbx-locs" role="group" aria-label="Locations"></span>` + `<label><input type="checkbox" name="prefer_fast"> Fastest CPU under the ceiling</label>` + `<label><input type="checkbox" name="save_default"> Save as my default</label>` + `<button type="button" class="btn sm dbx-reset-defaults" hidden>Reset to server defaults</button>` + `</div>` + `<button type="submit" class="btn sm primary">Propose burst devbox</button>` + `<span class="dbx-propose-msg meta" role="status"></span>` + `<div class="dbx-nomatch" role="status" hidden></div>`;
+  var PROPOSE_FORM = `<input type="text" name="repo" placeholder="owner/repo (optional)" aria-label="Repository to clone (optional)" autocomplete="off">` + `<input type="text" name="directory" placeholder="/path (optional)" aria-label="Target directory (optional)" autocomplete="off">` + `<div class="dbx-why"><input type="text" name="reason" maxlength="140" placeholder="Why? For example: a test, or big work planned" ` + `aria-label="Why you want this devbox" aria-describedby="dbx-why-help" autocomplete="off">` + `<span id="dbx-why-help" class="meta">A short reason is needed when nothing is waiting and no machine is full.</span></div>` + `<div class="dbx-specs" role="group" aria-label="Specs and price">` + `<label>RAM ≥ <input type="number" name="min_ram_gib" min="1" step="1" inputmode="numeric" aria-label="Minimum RAM (GiB)"> GiB</label>` + `<label>Threads ≥ <input type="number" name="min_cpus" min="1" step="1" inputmode="numeric" aria-label="Minimum CPU threads"></label>` + `<label>Max $ <input type="number" name="max_hourly_usd" min="0" step="any" inputmode="decimal" aria-label="Maximum price (USD per hour)">/h</label>` + `<span class="dbx-per-lifetime meta"></span>` + `<span class="dbx-locs" role="group" aria-label="Locations"></span>` + `<label><input type="checkbox" name="prefer_fast"> Fastest CPU under the ceiling</label>` + `<label><input type="checkbox" name="save_default"> Save as my default</label>` + `<button type="button" class="btn sm dbx-reset-defaults" hidden>Reset to server defaults</button>` + `</div>` + `<button type="submit" class="btn sm primary">Propose burst devbox</button>` + `<span class="dbx-propose-msg meta" role="status"></span>` + `<div class="dbx-nomatch" role="status" hidden></div>`;
   var KNOWN_LOCATIONS = ["fsn1", "nbg1", "hel1"];
   function noMatchHTML(r) {
     const note = r.note || "No auction listing matches these specs right now";
@@ -670,6 +670,8 @@
         fastTouched = true;
       if (el?.name === "max_hourly_usd")
         perLifetime();
+      if (el?.name === "reason")
+        el.removeAttribute("aria-invalid");
     };
     const resetDefaults = async (btn) => {
       const msgEl = proposeForm.querySelector(".dbx-propose-msg");
@@ -876,6 +878,8 @@
         say(read, true);
         return;
       }
+      const reasonIn = input("reason");
+      const reason = (reasonIn?.value ?? "").trim();
       const save = input("save_default");
       proposing = true;
       if (btn)
@@ -893,6 +897,8 @@
         const req = repo ? { repos: [directory ? { repo, directory } : { repo }] } : {};
         if (Object.keys(read.quote).length > 0)
           req.quote = read.quote;
+        if (reason)
+          req.reason = reason;
         const r = await proposeDevbox(req);
         if (!r.proposalId && Array.isArray(r.matches) && r.matches.length === 0) {
           say("", false);
@@ -906,6 +912,8 @@
           repoIn.value = "";
         if (dirIn)
           dirIn.value = "";
+        if (reasonIn)
+          reasonIn.value = "";
         say(`Proposed ${r.cpus}c · ${r.ramGiB} GB at ${usd(r.hourlyUsd)}/h. Approve it below to provision it.`, false);
         const base = last ?? { configured: true, month_spent_usd: 0, month_budget_usd: 0, proposals: [], boxes: [] };
         const proposals = Array.isArray(base.proposals) ? base.proposals : [];
@@ -914,6 +922,10 @@
         }
       } catch (err) {
         say(err instanceof Error ? err.message.trim() : String(err), true);
+        if (err instanceof APIError && err.status === 422) {
+          reasonIn?.setAttribute("aria-invalid", "true");
+          reasonIn?.focus();
+        }
       } finally {
         proposing = false;
         if (btn)

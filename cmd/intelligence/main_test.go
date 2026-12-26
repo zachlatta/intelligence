@@ -744,6 +744,9 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 	if c.DevboxReconciler.Images.Store.Bucket != "devbox-images" || c.DevboxReconciler.Images.Keep != devbox.DefaultImageKeep {
 		t.Errorf("image catalog store/keep = %+v", c.DevboxReconciler.Images)
 	}
+	if l := c.DevboxDetector.QueueLimits; l == nil || *l != c.QueueLimits {
+		t.Errorf("Detector.QueueLimits = %+v, want the workflow queue's", l)
+	}
 	if c.DevboxDetector.Reconciler != c.DevboxReconciler {
 		t.Error("Detector.Reconciler does not point to Reconciler")
 	}

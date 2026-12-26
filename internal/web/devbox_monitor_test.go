@@ -290,7 +290,7 @@ func TestDevboxesAPIListsPendingProposals(t *testing.T) {
 		c.DevboxReconciler = rec
 		c.DevboxDetector = det
 	})
-	propRec := call(t, h, http.MethodPost, "/api/devbox/proposals", `{"repos":[{"repo":"acme/one"}]}`, sameOriginFetch)
+	propRec := call(t, h, http.MethodPost, "/api/devbox/proposals", `{"repos":[{"repo":"acme/one"}],"reason":"a test"}`, sameOriginFetch)
 	if propRec.Code != http.StatusOK {
 		t.Fatalf("propose: %d %s", propRec.Code, propRec.Body)
 	}

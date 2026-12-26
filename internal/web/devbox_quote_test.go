@@ -60,7 +60,7 @@ func TestDevboxProposeQuoteSpecs(t *testing.T) {
 		{Provider: "hetzner_auction", ProductID: "1000006", Location: "fsn1", CPUs: 12, RAMGiB: 64, HourlyUSD: 0.24},
 		{Provider: "hetzner_auction", ProductID: "1000004", Location: "fsn1", CPUs: 32, RAMGiB: 128, HourlyUSD: 0.52},
 	}
-	w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{"quote":{"minRamGiB":128,"minCpus":4,"maxHourlyUsd":0.30,"locations":["fsn1"]}}`, sameOriginFetch)
+	w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{"quote":{"minRamGiB":128,"minCpus":4,"maxHourlyUsd":0.30,"locations":["fsn1"]},"reason":"a test"}`, sameOriginFetch)
 	if w.Code != http.StatusOK {
 		t.Fatalf("no-match propose = %d %s, want 200", w.Code, w.Body.String())
 	}
@@ -80,13 +80,13 @@ func TestDevboxProposeQuoteSpecs(t *testing.T) {
 	// The auction cannot be reached: a real error.
 	fake.NoMatch = false
 	fake.QuoteErr = errors.New("robot answered 503")
-	if w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{}`, sameOriginFetch); w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "try again") {
+	if w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{"reason":"a test"}`, sameOriginFetch); w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "try again") {
 		t.Fatalf("unreachable propose = %d %q, want 502 saying try again", w.Code, w.Body.String())
 	}
 	fake.QuoteErr = nil
 
 	// A match: the proposal stores and shows the specs and price it used.
-	w = call(t, h, http.MethodPost, "/api/devbox/proposals", `{"quote":{"minRamGiB":128,"minCpus":16,"maxHourlyUsd":0.5,"locations":["hel1"],"preferFast":true}}`, sameOriginFetch)
+	w = call(t, h, http.MethodPost, "/api/devbox/proposals", `{"quote":{"minRamGiB":128,"minCpus":16,"maxHourlyUsd":0.5,"locations":["hel1"],"preferFast":true},"reason":"a test"}`, sameOriginFetch)
 	if w.Code != http.StatusOK {
 		t.Fatalf("propose = %d %s", w.Code, w.Body.String())
 	}
@@ -136,7 +136,7 @@ func TestDevboxProposeQuoteSpecs(t *testing.T) {
 		t.Errorf("saved_fields on the wire: %s", w.Body.String())
 	}
 	before := len(fake.QuoteReqs())
-	if w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{}`, sameOriginFetch); w.Code != http.StatusOK {
+	if w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{"reason":"a test"}`, sameOriginFetch); w.Code != http.StatusOK {
 		t.Fatalf("propose with saved defaults = %d %s", w.Code, w.Body.String())
 	}
 	if got := fake.QuoteReqs()[before]; got.MinRAMGiB != 96 || got.MaxHourlyUSD != 0.4 || !slices.Equal(got.Locations, []string{"nbg1"}) {

@@ -449,6 +449,8 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 	}
 	if c.DevboxDetector != nil {
 		c.DevboxDetector.RepositoryLimit = c.QueueLimits.RepositoryLimit
+		limits := c.QueueLimits
+		c.DevboxDetector.QueueLimits = &limits
 	}
 	if c.DevboxPDW, err = pdwtokens.ParseConfig(getenv); err != nil {
 		return c, err

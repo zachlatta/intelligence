@@ -429,6 +429,60 @@ describe("hosts/devboxes.ts", () => {
       expect(section.querySelector(".dbx-proposal")).toBeNull();
     });
 
+    const reason = (): HTMLInputElement => form().querySelector<HTMLInputElement>('input[name="reason"]')!;
+
+    test("sends the reason typed, clears it once proposed, and says when one is needed", async () => {
+      stream().emit("devboxes", payload([]));
+      expect(reason().maxLength).toBe(140);
+      const help = document.getElementById(reason().getAttribute("aria-describedby")!)!;
+      expect(help.textContent).toContain("nothing is waiting and no machine is full");
+      reason().value = "  big work planned ";
+      submit();
+      await settle();
+      expect(JSON.parse(calls[0]!.body)).toEqual({ reason: "big work planned" });
+      expect(reason().value).toBe("");
+    });
+
+    test("a request that needs a reason marks the field and keeps the draft", async () => {
+      reply = async () => new Response("nothing is waiting: add a short reason\n", { status: 422 });
+      stream().emit("devboxes", payload([]));
+      form().querySelector<HTMLInputElement>('input[name="repo"]')!.value = "acme/app";
+      submit();
+      await settle();
+      expect(text(".dbx-propose-msg")).toContain("short reason");
+      expect(section.querySelector(".dbx-propose-msg")!.classList.contains("is-err")).toBe(true);
+      expect(reason().getAttribute("aria-invalid")).toBe("true");
+      expect(document.activeElement).toBe(reason());
+      expect(form().querySelector<HTMLInputElement>('input[name="repo"]')!.value).toBe("acme/app");
+      // typing one clears the mark
+      reason().value = "a test";
+      reason().dispatchEvent(new Event("input", { bubbles: true }));
+      expect(reason().hasAttribute("aria-invalid")).toBe(false);
+      // another failure does not blame the reason
+      reply = async () => new Response("a devbox proposal is already pending\n", { status: 409 });
+      submit();
+      await settle();
+      expect(reason().hasAttribute("aria-invalid")).toBe(false);
+      expect(reason().value).toBe("a test");
+    });
+
+    test("a reason with HTML in it shows as text, from the answer and from the stream", async () => {
+      const evil = `Proposed by Alex for "<img src=x onerror=alert(1)><script>alert(1)</script>" with nothing waiting.`;
+      reply = async () => new Response(JSON.stringify({ ...proposed, triggerReason: evil }), { status: 200 });
+      stream().emit("devboxes", payload([]));
+      reason().value = "<img src=x onerror=alert(1)>";
+      submit();
+      await settle();
+      const check = (): void => {
+        const card = section.querySelector<HTMLElement>(`.dbx-proposal[data-proposal="${PROPOSAL_ID}"]`)!;
+        expect(card.querySelector("img, script")).toBeNull();
+        expect(card.querySelector(".dbx-reason")!.textContent).toBe(evil);
+      };
+      check();
+      stream().emit("devboxes", payload([], { proposals: [proposal({ id: PROPOSAL_ID, trigger_reason: evil })] }));
+      check();
+    });
+
     const DEFAULTS = {
       defaults: { minRamGiB: 128, minCpus: 4, maxHourlyUsd: 0.3125, locations: ["fsn1", "nbg1", "hel1"], preferFast: false },
       saved: false, saved_fields: {}, max_hourly_limit_usd: 1, locations: ["fsn1", "nbg1", "hel1"], hard_lifetime_min: 480,

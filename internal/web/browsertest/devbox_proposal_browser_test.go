@@ -36,7 +36,7 @@ func TestDevboxProposalBrowser(t *testing.T) {
 		c.DevboxReconciler = rec
 		c.DevboxDetector = det
 	})
-	if r := webtest.Call(t, h, "POST", "/api/devbox/proposals", `{"repos":[{"repo":"acme/app"}]}`, webtest.SameOriginFetch); r.Code != 200 {
+	if r := webtest.Call(t, h, "POST", "/api/devbox/proposals", `{"repos":[{"repo":"acme/app"}],"reason":"a test"}`, webtest.SameOriginFetch); r.Code != 200 {
 		t.Fatalf("propose: %d %s", r.Code, r.Body)
 	}
 	srv := webtest.Serve(t, h)

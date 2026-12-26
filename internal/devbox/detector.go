@@ -22,6 +22,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/repolimit"
 	"github.com/zachlatta/intelligence/internal/webpush"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 const (
@@ -98,6 +99,9 @@ type ProposeOpts struct {
 	Repos []RepoSpec
 	// Quote overrides the account's saved quote defaults (and the env's) for this one proposal.
 	Quote QuoteOverrides
+	// Reason is why they want one, as typed (normalizeReason): needed when nothing waits for a box and
+	// no machine is full (ErrReasonRequired).
+	Reason string
 }
 
 // ApprovalOpts carries optional human-edited guardrails and repositories submitted when approving a proposal.
@@ -133,6 +137,9 @@ type Detector struct {
 	// DefaultHostNamePrefix. Keep it the same as the provider's, whose shared-account sweep matches it.
 	HostNamePrefix string
 	Now            func() time.Time
+	// QueueLimits say when a machine is full, as they do for the workflow queue; nil is
+	// workflow.DefaultLimits.
+	QueueLimits *workflow.Limits
 }
 
 func (d *Detector) now() time.Time {
@@ -324,22 +331,28 @@ func (d *Detector) detectAccount(ctx context.Context, prov Provider, accountID i
 
 // byHand is a proposal a person asked for: by names them.
 type byHand struct {
-	by    string
-	repos []RepoSpec
-	quote QuoteOverrides // normalized
+	by     string
+	reason string // normalized; "" when none was typed
+	repos  []RepoSpec
+	quote  QuoteOverrides // normalized
 }
 
 // Propose quotes and records a pending proposal now, for a person (by) who asked for one: the
 // detector's quote, spend-cap, monthly-budget, active-box and one-pending checks, without its
 // queue threshold or denial cooldown. Each check that fails is an error (ErrBoxSpendCapExceeded,
-// ErrMonthlyBudgetExceeded, ErrMaxActiveBoxes, ErrProposalPending). No Web Push.
-func (d *Detector) Propose(ctx context.Context, accountID int64, by string) (Proposal, error) {
-	return d.ProposeWithOpts(ctx, accountID, by, ProposeOpts{})
+// ErrMonthlyBudgetExceeded, ErrMaxActiveBoxes, ErrProposalPending). It needs a reason when nothing
+// waits for a box and no machine is full (ErrReasonRequired). No Web Push.
+func (d *Detector) Propose(ctx context.Context, accountID int64, by, reason string) (Proposal, error) {
+	return d.ProposeWithOpts(ctx, accountID, by, ProposeOpts{Reason: reason})
 }
 
 // ProposeWithOpts is Propose with optional explicit repositories to clone on the devbox.
 func (d *Detector) ProposeWithOpts(ctx context.Context, accountID int64, by string, opts ProposeOpts) (Proposal, error) {
 	prov, err := d.provider()
+	if err != nil {
+		return Proposal{}, err
+	}
+	reason, err := normalizeReason(opts.Reason)
 	if err != nil {
 		return Proposal{}, err
 	}
@@ -354,7 +367,7 @@ func (d *Detector) ProposeWithOpts(ctx context.Context, accountID int64, by stri
 	if err != nil {
 		return Proposal{}, err
 	}
-	p, _, err := d.propose(ctx, prov, accountID, d.now(), &byHand{by: by, repos: repos, quote: quote})
+	p, _, err := d.propose(ctx, prov, accountID, d.now(), &byHand{by: by, reason: reason, repos: repos, quote: quote})
 	return p, err
 }
 
@@ -544,6 +557,12 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 	if err != nil || !eligible {
 		return Proposal{}, false, err
 	}
+	// Why, as things stand at the request: work that arrives while the box is quoted or set up does
+	// not change it.
+	reason, err := d.requestReason(ctx, d.DB, accountID, queued, now, hand)
+	if err != nil {
+		return Proposal{}, false, err
+	}
 
 	bounds := prov.QuoteBounds()
 	quoteReq, _, _, err := d.quoteRequest(ctx, d.DB, bounds, accountID, len(queued), hand)
@@ -612,7 +631,6 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 	if err != nil {
 		return Proposal{}, false, err
 	}
-	reason := triggerReason(queued, now, hand)
 	runIDs := make([]string, len(queued))
 	for i, q := range queued {
 		runIDs[i] = q.ID
@@ -629,7 +647,6 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 		if err != nil || !ok {
 			return err
 		}
-		reason = triggerReason(latestQueued, now, hand)
 		runIDs = make([]string, len(latestQueued))
 		for i, q := range latestQueued {
 			runIDs[i] = q.ID
@@ -696,7 +713,7 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 		msg := webpush.Message{
 			Title: "Approve burst devbox?",
 			Body: fmt.Sprintf("%s · %dc · %d GB · $%.2f/h (~$%.2f est.) — %s",
-				providerLabel(spec.Provider), spec.CPUs, spec.RAMGiB, spec.HourlyUSD, estTotal, reason),
+				providerLabel(spec.Provider), spec.CPUs, spec.RAMGiB, spec.HourlyUSD, estTotal, formatTriggerReason(queued, now)),
 			URL: url,
 			Tag: "devbox-proposal-" + prop.ID,
 		}
@@ -1144,24 +1161,11 @@ func (d *Detector) notifyProposalChanged(ctx context.Context, accountID int64) {
 	_, _ = d.DB.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID))
 }
 
-// triggerReason is the detector's queue summary, or for a proposal by hand who asked for it and
-// what is queued (if anything).
-func triggerReason(queued []queuedCandidate, now time.Time, hand *byHand) string {
-	q := formatTriggerReason(queued, now)
-	if hand == nil {
-		return q
-	}
-	who := cmp.Or(hand.by, "hand")
-	if q == "" {
-		return "Proposed by " + who
-	}
-	return "Proposed by " + who + " · " + q
-}
-
 var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 func isUUID(s string) bool { return uuidRE.MatchString(s) }
 
+// formatTriggerReason is the queue in a proposal's reason and push; "" when nothing waits.
 func formatTriggerReason(queued []queuedCandidate, now time.Time) string {
 	if len(queued) == 0 {
 		return ""

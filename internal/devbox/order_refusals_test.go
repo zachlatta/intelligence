@@ -181,7 +181,7 @@ func TestARefusedListingIsNotOfferedAgain(t *testing.T) {
 	if got := fake.QuoteReqs(); !slices.Equal(got[len(got)-1].Skip, []string{"900001"}) {
 		t.Errorf("quote skips %v, want the refused listing", got[len(got)-1].Skip)
 	}
-	if _, err := det.Propose(ctx, f.accountID, "zach"); !errors.Is(err, devbox.ErrNoListing) {
+	if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrNoListing) {
 		t.Errorf("a proposal by hand of the refused listing: %v, want ErrNoListing", err)
 	}
 
@@ -194,7 +194,7 @@ func TestARefusedListingIsNotOfferedAgain(t *testing.T) {
 	}
 	fake.DefaultSpec.ProductID = "900001"
 	now = t0.Add(24*time.Hour + time.Minute)
-	if _, err := det.Propose(ctx, f.accountID, "zach"); err != nil {
+	if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); err != nil {
 		t.Errorf("the listing a day later: %v", err)
 	}
 }
@@ -252,7 +252,7 @@ func TestRepeatedRefusalsPauseTheDetector(t *testing.T) {
 		now = now.Add(15 * time.Minute)
 		proposes(false, "during the pause")
 	}
-	if p, err := det.Propose(ctx, f.accountID, "zach"); err != nil {
+	if p, err := det.Propose(ctx, f.accountID, "zach", "a test"); err != nil {
 		t.Errorf("a person's proposal during the pause: %v", err)
 	} else {
 		f.exec(`UPDATE devbox_proposals SET status = 'superseded' WHERE id = $1`, p.ID)
@@ -287,7 +287,7 @@ func TestApprovalChecksTheListingIsForSale(t *testing.T) {
 	fake := devbox.NewFakeProvider("hetzner_auction")
 	_, det := newTestDetector(f, fake, &fakePush{}, &now)
 	ctx := context.Background()
-	p, err := det.Propose(ctx, f.accountID, "zach")
+	p, err := det.Propose(ctx, f.accountID, "zach", "a test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +320,7 @@ func TestApprovalChecksTheListingIsForSale(t *testing.T) {
 		t.Errorf("then: proposal %s, %d boxes, %d orders; want none", s, boxes(), len(fake.CreateReqs()))
 	}
 	fake.CheckErr = nil
-	if p, err = det.Propose(ctx, f.accountID, "zach"); err != nil {
+	if p, err = det.Propose(ctx, f.accountID, "zach", "a test"); err != nil {
 		t.Fatalf("proposing again: %v", err)
 	}
 	if _, err := det.ApproveProposal(ctx, f.accountID, p.ID, "zach", devbox.ApprovalOpts{}); err != nil {

@@ -184,6 +184,9 @@ type proposeDevboxRequest struct {
 	// Quote is the specs and price ceiling for this proposal; each unset field takes the account's
 	// saved default, else the server's.
 	Quote *devbox.QuoteOverrides `json:"quote,omitempty"`
+	// Reason is why the person wants the box, at most devbox.MaxReasonLen characters. Needed when
+	// nothing waits for one and no machine is full.
+	Reason string `json:"reason,omitempty"`
 }
 
 type proposeDevboxResponse struct {

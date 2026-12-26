@@ -159,7 +159,7 @@ func TestSavedMaxActiveGatesDetectingProposingAndApproving(t *testing.T) {
 		return props
 	}
 	detect("one box, the server's limit of 1", 0)
-	if _, err := det.Propose(ctx, f.accountID, "zach"); !errors.Is(err, devbox.ErrMaxActiveBoxes) || !strings.Contains(err.Error(), "at most 1") {
+	if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrMaxActiveBoxes) || !strings.Contains(err.Error(), "at most 1") {
 		t.Errorf("Propose at the server's limit = %v, want ErrMaxActiveBoxes naming it", err)
 	}
 
@@ -182,12 +182,12 @@ func TestSavedMaxActiveGatesDetectingProposingAndApproving(t *testing.T) {
 		t.Fatalf("approving after raising to 2 again: %v", err)
 	}
 	ordered("approved", 2)
-	if _, err := det.Propose(ctx, f.accountID, "zach"); !errors.Is(err, devbox.ErrMaxActiveBoxes) {
+	if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrMaxActiveBoxes) {
 		t.Errorf("Propose with 2 of 2 = %v, want ErrMaxActiveBoxes", err)
 	}
 
 	saveMaxActive(t, rec, f, ptr(3))
-	if _, err := det.Propose(ctx, f.accountID, "zach"); err != nil {
+	if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); err != nil {
 		t.Errorf("Propose with 2 of 3: %v", err)
 	}
 }
@@ -203,7 +203,7 @@ func TestRaisingMaxActiveNeverPassesTheSpendLimits(t *testing.T) {
 	ctx := context.Background()
 	saveMaxActive(t, rec, f, ptr(devbox.MaxMaxActive))
 
-	p, err := det.Propose(ctx, f.accountID, "zach")
+	p, err := det.Propose(ctx, f.accountID, "zach", "a test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,13 +220,13 @@ func TestRaisingMaxActiveNeverPassesTheSpendLimits(t *testing.T) {
 	if props, err := det.Detect(ctx); err != nil || len(props) != 0 {
 		t.Errorf("Detect over the monthly limit = %d proposals, %v; want none", len(props), err)
 	}
-	if _, err := det.Propose(ctx, f.accountID, "zach"); !errors.Is(err, devbox.ErrMonthlyBudgetExceeded) {
+	if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrMonthlyBudgetExceeded) {
 		t.Errorf("Propose over the monthly limit = %v, want ErrMonthlyBudgetExceeded", err)
 	}
 
 	saveLimit(t, rec, f, devbox.LimitMonthly, nil)
 	saveLimit(t, rec, f, devbox.LimitBox, ptr(0.20))
-	if _, err := det.Propose(ctx, f.accountID, "zach"); !errors.Is(err, devbox.ErrBoxSpendCapExceeded) {
+	if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrBoxSpendCapExceeded) {
 		t.Errorf("Propose a $0.25/h box under $0.20 = %v, want ErrBoxSpendCapExceeded", err)
 	}
 	if n := len(fake.CreateReqs()); n != 0 {
@@ -271,12 +271,12 @@ func TestLoweringMaxActiveStopsNoRunningBox(t *testing.T) {
 		}
 	}
 	for left := 3; left > 0; left-- {
-		if _, err := det.Propose(ctx, f.accountID, "zach"); !errors.Is(err, devbox.ErrMaxActiveBoxes) {
+		if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrMaxActiveBoxes) {
 			t.Errorf("Propose with %d running of 1 = %v, want ErrMaxActiveBoxes", left, err)
 		}
 		f.exec(`UPDATE devbox_instances SET state = 'deleted' WHERE id = $1`, ids[left-1])
 	}
-	if _, err := det.Propose(ctx, f.accountID, "zach"); err != nil {
+	if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); err != nil {
 		t.Errorf("Propose once none runs: %v", err)
 	}
 }

@@ -12,6 +12,7 @@ import {
   saveDevboxQuoteDefaults,
   verifyDevbox,
 } from "../api/devboxes";
+import { APIError } from "../api/client";
 import { openSSEStream, type SSEStream } from "../api/sse";
 import type {
   DevboxesPayload,
@@ -366,6 +367,9 @@ export function proposalFromResponse(r: ProposeDevboxResponse, createdAt: string
 const PROPOSE_FORM =
   `<input type="text" name="repo" placeholder="owner/repo (optional)" aria-label="Repository to clone (optional)" autocomplete="off">` +
   `<input type="text" name="directory" placeholder="/path (optional)" aria-label="Target directory (optional)" autocomplete="off">` +
+  `<div class="dbx-why"><input type="text" name="reason" maxlength="140" placeholder="Why? For example: a test, or big work planned" ` +
+  `aria-label="Why you want this devbox" aria-describedby="dbx-why-help" autocomplete="off">` +
+  `<span id="dbx-why-help" class="meta">A short reason is needed when nothing is waiting and no machine is full.</span></div>` +
   `<div class="dbx-specs" role="group" aria-label="Specs and price">` +
   `<label>RAM ≥ <input type="number" name="min_ram_gib" min="1" step="1" inputmode="numeric" aria-label="Minimum RAM (GiB)"> GiB</label>` +
   `<label>Threads ≥ <input type="number" name="min_cpus" min="1" step="1" inputmode="numeric" aria-label="Minimum CPU threads"></label>` +
@@ -512,6 +516,7 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     if (el?.name === "location") locsTouched = true;
     if (el?.name === "prefer_fast") fastTouched = true;
     if (el?.name === "max_hourly_usd") perLifetime();
+    if (el?.name === "reason") el.removeAttribute("aria-invalid");
   };
 
   const resetDefaults = async (btn: HTMLButtonElement): Promise<void> => {
@@ -707,6 +712,8 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
       say(read, true);
       return;
     }
+    const reasonIn = input("reason");
+    const reason = (reasonIn?.value ?? "").trim();
     const save = input("save_default");
     proposing = true;
     if (btn) btn.disabled = true;
@@ -721,6 +728,7 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
       say("Quoting a server… this can take a few seconds.", false);
       const req: ProposeDevboxRequest = repo ? { repos: [directory ? { repo, directory } : { repo }] } : {};
       if (Object.keys(read.quote).length > 0) req.quote = read.quote;
+      if (reason) req.reason = reason;
       const r = await proposeDevbox(req);
       if (!r.proposalId && Array.isArray(r.matches) && r.matches.length === 0) {
         // Nothing meets the specs right now: an answer, not an error.
@@ -733,6 +741,7 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
       }
       if (repoIn) repoIn.value = "";
       if (dirIn) dirIn.value = "";
+      if (reasonIn) reasonIn.value = "";
       say(`Proposed ${r.cpus}c · ${r.ramGiB} GB at ${usd(r.hourlyUsd)}/h. Approve it below to provision it.`, false);
       const base = last ?? { configured: true, month_spent_usd: 0, month_budget_usd: 0, proposals: [], boxes: [] };
       const proposals = Array.isArray(base.proposals) ? base.proposals : [];
@@ -741,6 +750,11 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
       }
     } catch (err) {
       say(err instanceof Error ? err.message.trim() : String(err), true);
+      if (err instanceof APIError && err.status === 422) {
+        // The server wants a reason: nothing is waiting and no machine is full.
+        reasonIn?.setAttribute("aria-invalid", "true");
+        reasonIn?.focus();
+      }
     } finally {
       proposing = false;
       if (btn) btn.disabled = false;

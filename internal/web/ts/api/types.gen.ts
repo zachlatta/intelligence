@@ -1059,6 +1059,7 @@ export interface DevboxReadinessReport {
 export interface ProposeDevboxRequest {
   repos?: DevboxRepoSpec[];
   quote?: DevboxQuoteOverrides | null;
+  reason?: string;
 }
 
 export interface ProposeDevboxResponse {

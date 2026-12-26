@@ -160,7 +160,7 @@ func TestSavedMonthlyLimitGatesProposingApprovingAndOrdering(t *testing.T) {
 	ctx := context.Background()
 	f.spend("devbox-spent", 20)
 
-	p, err := det.Propose(ctx, f.accountID, "zach")
+	p, err := det.Propose(ctx, f.accountID, "zach", "a test")
 	if err != nil {
 		t.Fatalf("Propose at $20 of $50: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestSavedMonthlyLimitGatesProposingApprovingAndOrdering(t *testing.T) {
 	if err := det.DenyProposal(ctx, f.accountID, p.ID, "zach"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := det.Propose(ctx, f.accountID, "zach"); !errors.Is(err, devbox.ErrMonthlyBudgetExceeded) {
+	if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrMonthlyBudgetExceeded) {
 		t.Errorf("proposing over the lowered limit: %v, want ErrMonthlyBudgetExceeded", err)
 	}
 	now = now.Add(devbox.DefaultDenyCooldown)
@@ -211,7 +211,7 @@ func TestSavedBoxLimitCapsEveryNewBox(t *testing.T) {
 	rec, det := newTestDetector(f, fake, &fakePush{}, &now)
 	ctx := context.Background()
 
-	before, err := det.Propose(ctx, f.accountID, "zach")
+	before, err := det.Propose(ctx, f.accountID, "zach", "a test")
 	if err != nil || before.SpendCapUSD != devbox.DefaultBoxSpendCapUSD {
 		t.Fatalf("proposal under the server's limit: cap $%v, %v", before.SpendCapUSD, err)
 	}
@@ -229,7 +229,7 @@ func TestSavedBoxLimitCapsEveryNewBox(t *testing.T) {
 	}
 	f.exec(`UPDATE devbox_instances SET state = 'deleted'`)
 
-	p, err := det.ProposeWithOpts(ctx, f.accountID, "zach", devbox.ProposeOpts{Quote: devbox.QuoteOverrides{MaxHourlyUSD: ptr(0.90)}})
+	p, err := det.ProposeWithOpts(ctx, f.accountID, "zach", devbox.ProposeOpts{Reason: "a test", Quote: devbox.QuoteOverrides{MaxHourlyUSD: ptr(0.90)}})
 	if err != nil || p.SpendCapUSD != 1 {
 		t.Errorf("proposal with a dearer ceiling: cap $%v, %v; want the saved $1", p.SpendCapUSD, err)
 	}
@@ -243,7 +243,7 @@ func TestSavedBoxLimitCapsEveryNewBox(t *testing.T) {
 
 	// A box whose first hour costs more than the limit is not proposed or ordered at all.
 	saveLimit(t, rec, f, devbox.LimitBox, ptr(0.20))
-	if _, err := det.Propose(ctx, f.accountID, "zach"); !errors.Is(err, devbox.ErrBoxSpendCapExceeded) {
+	if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrBoxSpendCapExceeded) {
 		t.Errorf("proposing a $0.25/h box under $0.20: %v, want ErrBoxSpendCapExceeded", err)
 	}
 	if _, err := rec.Provision(ctx, f.accountID, "devbox-dear", fake.DefaultSpec, devbox.ProvisionOpts{}); !errors.Is(err, devbox.ErrBoxSpendCapExceeded) {
@@ -253,7 +253,7 @@ func TestSavedBoxLimitCapsEveryNewBox(t *testing.T) {
 	// The monthly limit bounds a box too.
 	saveLimit(t, rec, f, devbox.LimitBox, ptr(40.0))
 	saveLimit(t, rec, f, devbox.LimitMonthly, ptr(6.0))
-	if p, err := det.Propose(ctx, f.accountID, "zach"); err != nil || p.SpendCapUSD != 6 {
+	if p, err := det.Propose(ctx, f.accountID, "zach", "a test"); err != nil || p.SpendCapUSD != 6 {
 		t.Errorf("cap with $40 per box and $6 a month: $%v, %v; want $6", p.SpendCapUSD, err)
 	}
 }

@@ -114,7 +114,8 @@ func devboxImageHTTPError(w http.ResponseWriter, err error) {
 }
 
 // devboxPropose quotes a burst devbox now, for the person asking: the detector's checks without its
-// queue threshold. The pending proposal shows as a card to approve or deny like any other.
+// queue threshold. With nothing waiting and no machine full it needs a reason (422 without one).
+// The pending proposal shows as a card to approve or deny like any other.
 func (a *app) devboxPropose(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if a.devboxDet == nil {
@@ -128,7 +129,7 @@ func (a *app) devboxPropose(v viewer) http.HandlerFunc {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		opts := devbox.ProposeOpts{Repos: req.Repos}
+		opts := devbox.ProposeOpts{Repos: req.Repos, Reason: req.Reason}
 		if req.Quote != nil {
 			opts.Quote = *req.Quote
 		}
@@ -352,7 +353,9 @@ func devboxHTTPError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, devbox.ErrAuctionUnreachable):
 		http.Error(w, err.Error()+"; try again in a minute", http.StatusBadGateway)
-	case errors.Is(err, devbox.ErrInvalidQuote), errors.Is(err, devbox.ErrInvalidLimit):
+	case errors.Is(err, devbox.ErrReasonRequired):
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+	case errors.Is(err, devbox.ErrInvalidQuote), errors.Is(err, devbox.ErrInvalidLimit), errors.Is(err, devbox.ErrInvalidReason):
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, devbox.ErrProposalNotFound),
 		errors.Is(err, devbox.ErrDevboxNotFound):

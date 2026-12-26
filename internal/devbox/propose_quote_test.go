@@ -26,7 +26,7 @@ func TestProposeWithQuoteOverridesStoresAndApprovesThem(t *testing.T) {
 	_, det := newTestDetector(f, fake, &fakePush{}, &now)
 	ctx := context.Background()
 
-	p, err := det.ProposeWithOpts(ctx, f.accountID, "zach", devbox.ProposeOpts{Quote: devbox.QuoteOverrides{
+	p, err := det.ProposeWithOpts(ctx, f.accountID, "zach", devbox.ProposeOpts{Reason: "a test", Quote: devbox.QuoteOverrides{
 		MinRAMGiB: ptr(128), MinCPUs: ptr(16), MaxHourlyUSD: ptr(0.50), Locations: []string{"hel1", "fsn1"}, PreferFast: ptr(true),
 	}})
 	if err != nil {
@@ -92,7 +92,7 @@ func TestProposeRefusesOutOfRangeQuoteOverrides(t *testing.T) {
 		{"over the hard limit", devbox.QuoteOverrides{MaxHourlyUSD: ptr(1.50)}, "$1.00"},
 		{"unknown location", devbox.QuoteOverrides{Locations: []string{"fsn1", "ash"}}, "ash"},
 	} {
-		_, err := det.ProposeWithOpts(context.Background(), f.accountID, "zach", devbox.ProposeOpts{Quote: tc.q})
+		_, err := det.ProposeWithOpts(context.Background(), f.accountID, "zach", devbox.ProposeOpts{Reason: "a test", Quote: tc.q})
 		if !errors.Is(err, devbox.ErrInvalidQuote) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want ErrInvalidQuote naming %q", tc.name, err, tc.want)
 		}
@@ -139,7 +139,7 @@ func TestSavedQuoteDefaults(t *testing.T) {
 		t.Fatalf("saved defaults = %+v, %v", d, err)
 	}
 
-	p, err := det.ProposeWithOpts(ctx, f.accountID, "zach", devbox.ProposeOpts{Quote: devbox.QuoteOverrides{MinCPUs: ptr(8)}})
+	p, err := det.ProposeWithOpts(ctx, f.accountID, "zach", devbox.ProposeOpts{Reason: "a test", Quote: devbox.QuoteOverrides{MinCPUs: ptr(8)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestProposeNoMatchAndUnreachable(t *testing.T) {
 	_, det := newTestDetector(f, fake, &fakePush{}, &now)
 	ctx := context.Background()
 
-	_, err := det.ProposeWithOpts(ctx, f.accountID, "zach", devbox.ProposeOpts{Quote: devbox.QuoteOverrides{MinRAMGiB: ptr(256)}})
+	_, err := det.ProposeWithOpts(ctx, f.accountID, "zach", devbox.ProposeOpts{Reason: "a test", Quote: devbox.QuoteOverrides{MinRAMGiB: ptr(256)}})
 	var nl *devbox.NoListingError
 	if !errors.As(err, &nl) || len(nl.Closest) != 1 || nl.Request.MinRAMGiB != 256 {
 		t.Fatalf("err = %v, want a NoListingError for 256 GiB with 1 closest listing", err)
@@ -183,7 +183,7 @@ func TestProposeNoMatchAndUnreachable(t *testing.T) {
 
 	fake.NoMatch = false
 	fake.QuoteErr = errors.New("robot is down")
-	if _, err := det.Propose(ctx, f.accountID, "zach"); !errors.Is(err, devbox.ErrAuctionUnreachable) || !strings.Contains(err.Error(), "robot is down") {
+	if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrAuctionUnreachable) || !strings.Contains(err.Error(), "robot is down") {
 		t.Fatalf("err = %v, want ErrAuctionUnreachable", err)
 	}
 }
@@ -235,7 +235,7 @@ func TestSavedQuoteDefaultsKeepTheFallbacks(t *testing.T) {
 	for range devbox.DefaultHeavyQueueRuns {
 		f.queueForBox(now.Add(-12 * time.Minute))
 	}
-	p, err := det.Propose(ctx, f.accountID, "zach")
+	p, err := det.Propose(ctx, f.accountID, "zach", "a test")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -105,6 +105,7 @@
   .dbx-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .65rem; }
   .dbx-name { font-weight: 600; font-size: 14.5px; color: var(--fg); overflow-wrap: anywhere; }
   .dbx-age, .dbx-reason { font-size: 12.5px; color: var(--muted); }
+  .dbx-reason { overflow-wrap: anywhere; }
   .dbx-state { display: inline-flex; align-items: center; gap: .32rem; height: 1.35rem; padding: 0 .55rem; border-radius: 999px;
     border: 1px solid var(--line-strong); background: var(--bg-subtle); color: var(--fg-2); font-size: 11.5px; font-weight: 600; }
   .dbx-state::before { content: ""; width: .4rem; height: .4rem; border-radius: 50%; background: currentColor; }
@@ -121,6 +122,9 @@
   .dbx-propose { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; padding: .7rem 1.1rem; border-bottom: 1px solid var(--line); background: var(--bg-subtle); }
   .dbx-propose[hidden] { display: none; }
   .dbx-propose input { font: inherit; font-size: 12.5px; padding: .28rem .5rem; border: 1px solid var(--line-strong); border-radius: var(--control-radius); background: var(--bg); color: var(--fg); width: auto; flex: 0 1 13rem; min-width: 0; }
+  .dbx-why { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .6rem; flex-basis: 100%; }
+  .dbx-propose .dbx-why input { flex: 0 1 26.45rem; min-width: 0; }
+  .dbx-propose .dbx-why input[aria-invalid="true"] { border-color: var(--red); }
   .dbx-propose[aria-busy="true"] button[type="submit"] { cursor: progress; }
   .dbx-propose-msg { flex-basis: 100%; font-size: 12.5px; }
   .dbx-propose-msg:empty { display: none; }

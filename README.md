@@ -9916,7 +9916,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   and open without sign-in; `?shell=<hash>` on a script or style sheet asks for that content of it, else 404 (Bots, Pages, above).
 - `GET /bots/channels`, `/bots/channels/{channel}`, `/bots/channels/{channel}/{topic}`, `GET /api/comms/stream`
   (`?topic=<id>`) and `/api/comms/...`: Channels, its live stream and its writes (Bots, Channels, above).
-- `POST /api/devbox/proposals` `{"repos"?, "quote"?: {"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?,
+- `POST /api/devbox/proposals` `{"reason"?, "repos"?, "quote"?: {"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?,
   "locations"?, "preferFast"?}}`: quotes a burst devbox now, by hand. It makes the
   detector's checks (a quote, from auction listings read at most 5 minutes ago, within the per-box spend cap, monthly budget headroom, the active-box
   limit, no other pending proposal) but needs no queue pressure, with no Web Push. `quote` overrides
@@ -9930,7 +9930,14 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   "matches", "closest"}`; when no listing matches, 200 with no proposal, `matches: []`, a `note`
   and `closest` (up to 3 listings, cheapest first: the cheapest over the ceiling, the biggest with
   less RAM or fewer threads, one that fits in another location); 502 when the auction cannot be
-  reached; 409 with the check that failed; 503 on a server without devboxes.
+  reached; 409 with the check that failed; 503 on a server without devboxes. `reason` is one short
+  line on why (at most 140 characters, else 400), needed only when nothing waits that a box could take
+  and no machine is full: 422 without it. Every proposal, by hand or not, keeps in `trigger_reason` one
+  sentence written at the request: who asked and their reason, what waited, and how full each of the
+  account's own machines was, with the reading's age. A machine is full at the workflow queue's CPU,
+  memory or load limit (`WORKFLOW_QUEUE_CPU_PCT` and the rest, or the host's own) in its
+  newest complete minute (one with no failed reading, as for the queue); with none in the last
+  3 minutes it is unknown, never full. Work that arrives later does not change it.
 - `POST /api/devbox/allowed-work` `{"workflowId", "repository"}` (a GitHub `owner/name`): that
   workflow's runs there need no login, so they may go to a burst devbox. `DELETE
   /api/devbox/allowed-work/{workflow id}/{owner}/{name}` takes it back: a run that has started on a box stays,
@@ -10006,7 +10013,8 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
 - `GET /hosts`: at the top, **Devboxes** (`/hosts#devboxes`), shown when the server provisions
   devboxes or the account had one in the last 24 hours: first a **Propose burst devbox** button
   (shown when the server provisions devboxes), with an optional repository and directory to clone,
-  and the specs and price to quote (minimum RAM and threads, maximum $/h, locations, fastest CPU;
+  a short reason (needed when nothing is waiting and no machine is full), and the specs and price
+  to quote (minimum RAM and threads, maximum $/h, locations, fastest CPU;
   empty fields keep the defaults shown as placeholders; **Save as my default** saves them first)
   (`POST /api/devbox/proposals`): it shows the new pending proposal at once, or, when no listing
   matches, a note with the closest listings and **Use these specs** to fill the form, or why it could not
@@ -11196,8 +11204,9 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   its project (Burst devboxes and logins, above). While a run on an active devbox is waiting on a human
   reply, both the ask card on `/workflow-runs/{id}` and the Needs you tray on `/workflows` show the
   devbox's teardown time so the deadline is visible. To try a box without waiting for queue
-  pressure, click **Propose burst devbox** on `/hosts#devboxes` (or `POST /api/devbox/proposals`)
-  and approve the proposal there; the box provisions on the server whether or not the page stays
+  pressure, click **Propose burst devbox** on `/hosts#devboxes` (or `POST /api/devbox/proposals`),
+  with a short `reason` when nothing is waiting and no machine is full, and approve the proposal
+  there; the box provisions on the server whether or not the page stays
   open.
 
 ## License

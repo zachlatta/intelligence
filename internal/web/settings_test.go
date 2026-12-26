@@ -146,7 +146,7 @@ func TestDevboxSpendLimitsAPI(t *testing.T) {
 	if err := json.Unmarshal(call(t, h, http.MethodGet, "/api/devboxes", "", nil).Body.Bytes(), &p); err != nil || p.MonthBudgetUSD != 4 {
 		t.Errorf("/hosts shows a $%v budget (%v), want the saved $4", p.MonthBudgetUSD, err)
 	}
-	if r := call(t, h, http.MethodPost, "/api/devbox/proposals", `{}`, sameOriginFetch); r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), "$4.00") {
+	if r := call(t, h, http.MethodPost, "/api/devbox/proposals", `{"reason":"a test"}`, sameOriginFetch); r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), "$4.00") {
 		t.Errorf("proposing over the limit = %d %s, want 409 naming $4.00", r.Code, r.Body)
 	}
 
@@ -196,7 +196,7 @@ func TestDevboxMaxActiveAPI(t *testing.T) {
 	}
 	propose := func(want int) {
 		t.Helper()
-		if r := call(t, h, http.MethodPost, "/api/devbox/proposals", `{}`, sameOriginFetch); r.Code != want {
+		if r := call(t, h, http.MethodPost, "/api/devbox/proposals", `{"reason":"a test"}`, sameOriginFetch); r.Code != want {
 			t.Fatalf("proposing = %d %s, want %d", r.Code, r.Body, want)
 		}
 	}

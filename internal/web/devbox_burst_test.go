@@ -172,8 +172,14 @@ func TestDevboxProposeByHand(t *testing.T) {
 		t.Fatalf("unknown field = %d %s, want 400", w.Code, w.Body.String())
 	}
 
-	// Nothing queued, and a person still gets a quote.
-	w = call(t, h, http.MethodPost, "/api/devbox/proposals", `{}`, sameOriginFetch)
+	// Nothing queued and no machine full: a person says why, and still gets a quote.
+	if w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{}`, sameOriginFetch); w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "short reason") {
+		t.Fatalf("propose with no reason = %d %s, want 422 asking for one", w.Code, w.Body.String())
+	}
+	if w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{"reason":"`+strings.Repeat("x", devbox.MaxReasonLen+1)+`"}`, sameOriginFetch); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "140") {
+		t.Fatalf("propose with a reason too long = %d %s, want 400 naming the limit", w.Code, w.Body.String())
+	}
+	w = call(t, h, http.MethodPost, "/api/devbox/proposals", `{"reason":"a <b>test</b>"}`, sameOriginFetch)
 	if w.Code != http.StatusOK {
 		t.Fatalf("propose = %d %s, want 200", w.Code, w.Body.String())
 	}
@@ -181,7 +187,7 @@ func TestDevboxProposeByHand(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &prop); err != nil {
 		t.Fatal(err)
 	}
-	if prop.ProposalID == "" || prop.HourlyUSD != fake.DefaultSpec.HourlyUSD || prop.RAMGiB != 64 || !strings.Contains(prop.TriggerReason, "Proposed by") {
+	if prop.ProposalID == "" || prop.HourlyUSD != fake.DefaultSpec.HourlyUSD || prop.RAMGiB != 64 || !strings.Contains(prop.TriggerReason, `for "a <b>test</b>" with nothing waiting`) {
 		t.Fatalf("propose response = %+v", prop)
 	}
 	code, sr := sqlPost(t, h, q(`SELECT effective_status FROM devbox_proposal_status WHERE id = '`+prop.ProposalID+`'`))

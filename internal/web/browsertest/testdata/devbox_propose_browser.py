@@ -1,10 +1,12 @@
 """Headless check of the Propose burst devbox button on /hosts#devboxes (TestDevboxProposeBrowser).
 
 Arguments: base URL, cookie name, cookie value, output directory. It loads /hosts#devboxes, checks
-the spec and price fields, asks for 512 GiB (more than any listing) and waits for the no-match note
+the spec and price fields, submits with no reason and waits for the server to ask for one, types
+one with HTML in it, asks for 512 GiB (more than any listing) and waits for the no-match note
 with the closest listings (saving devbox-propose-nomatch.png), clicks Use these specs, fills a
 repository, clicks Propose burst devbox and waits for the pending proposal's card with Approve
-and Deny. It saves devbox-propose.png of the Devboxes section, then clicks Propose again and waits
+and Deny. It saves devbox-propose.png of the Devboxes section, and devbox-propose-phone.png and
+devbox-propose-phone-card.png as a phone shows them, then clicks Propose again and waits
 for the conflict (one proposal at a time) to show inline. It never clicks Approve. Any script
 error fails it. Exit 77 skips.
 """
@@ -72,6 +74,15 @@ with sync_playwright() as p:
         print("FAIL: RAM placeholder is not the default 64")
         sys.exit(1)
 
+    # Nothing waits and no machine is full: the server asks for a reason.
+    reason = form.locator('input[name="reason"]')
+    form.locator('button[type="submit"]').click()
+    form.locator(".dbx-propose-msg.is-err").wait_for(timeout=15000)
+    if "add a short reason" not in form.locator(".dbx-propose-msg").inner_text() or reason.get_attribute("aria-invalid") != "true":
+        print("FAIL: no reason was not refused at its field")
+        sys.exit(1)
+    reason.fill("a test of <b>big</b> work")
+
     # More RAM than any listing has: a note and the closest listings, not an error.
     form.locator('input[name="min_ram_gib"]').fill("512")
     form.locator('button[type="submit"]').click()
@@ -106,6 +117,10 @@ with sync_playwright() as p:
     if "acme/app" not in card.inner_text():
         print("FAIL: the card does not name acme/app")
         sys.exit(1)
+    why = card.locator(".dbx-reason").inner_text()
+    if 'for "a test of <b>big</b> work"' not in why or "host-alpha was at 43% memory" not in why or "host-beta was unknown" not in why:
+        print(f"FAIL: the card's reason says {why!r}")
+        sys.exit(1)
     if "Asked for ≥128 GB" not in card.inner_text():
         print(f"FAIL: the card does not show the specs asked for: {card.inner_text()!r}")
         sys.exit(1)
@@ -119,6 +134,22 @@ with sync_playwright() as p:
     section.scroll_into_view_if_needed()
     page.wait_for_timeout(300)
     section.screenshot(path=os.path.join(out_dir, "devbox-propose.png"))
+
+    phone_ctx = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, has_touch=True, is_mobile=True, color_scheme="light")
+    phone_ctx.add_cookies([{"name": cookie_name, "value": cookie_val, "domain": host, "path": "/"}])
+    phone = phone_ctx.new_page()
+    phone.on("pageerror", lambda e: errors.append(str(e)))
+    phone.goto(base + "/hosts#devboxes")
+    phone.locator(".dbx-proposal").wait_for(timeout=15000)
+    phone.locator('input[name="reason"]').fill("big work planned")
+    phone.evaluate("document.activeElement.blur(); document.querySelector('#devboxes').scrollIntoView()")
+    phone.wait_for_timeout(300)
+    if phone.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth"):
+        print("FAIL: the page is wider than a phone")
+        sys.exit(1)
+    phone.screenshot(path=os.path.join(out_dir, "devbox-propose-phone.png"))
+    phone.locator(".dbx-proposal").screenshot(path=os.path.join(out_dir, "devbox-propose-phone-card.png"))
+    phone_ctx.close()
 
     form.locator('button[type="submit"]').click()
     page.locator(".dbx-propose-msg.is-err").wait_for(timeout=15000)

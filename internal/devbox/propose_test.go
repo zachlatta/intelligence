@@ -23,7 +23,7 @@ func TestProposeByHandSkipsOnlyTheQueueThreshold(t *testing.T) {
 	if props, err := det.Detect(context.Background()); err != nil || len(props) != 0 {
 		t.Fatalf("Detect with an empty queue: %v, len=%d", err, len(props))
 	}
-	p, err := det.Propose(context.Background(), f.accountID, "zach")
+	p, err := det.Propose(context.Background(), f.accountID, "zach", "a test")
 	if err != nil {
 		t.Fatalf("Propose: %v", err)
 	}
@@ -38,7 +38,7 @@ func TestProposeByHandSkipsOnlyTheQueueThreshold(t *testing.T) {
 	}
 
 	// One pending proposal at a time.
-	if _, err := det.Propose(context.Background(), f.accountID, "zach"); !errors.Is(err, devbox.ErrProposalPending) {
+	if _, err := det.Propose(context.Background(), f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrProposalPending) {
 		t.Fatalf("second Propose = %v, want ErrProposalPending", err)
 	}
 	if err := det.DenyProposal(context.Background(), f.accountID, p.ID, "zach"); err != nil {
@@ -46,7 +46,7 @@ func TestProposeByHandSkipsOnlyTheQueueThreshold(t *testing.T) {
 	}
 
 	// A denial's cooldown is about queued runs, so it does not block a proposal by hand.
-	p2, err := det.Propose(context.Background(), f.accountID, "zach")
+	p2, err := det.Propose(context.Background(), f.accountID, "zach", "a test")
 	if err != nil {
 		t.Fatalf("Propose after a denial: %v", err)
 	}
@@ -56,14 +56,14 @@ func TestProposeByHandSkipsOnlyTheQueueThreshold(t *testing.T) {
 
 	// The quote must fit the per-box spend cap.
 	fake.DefaultSpec.HourlyUSD = 3.00
-	if _, err := det.Propose(context.Background(), f.accountID, "zach"); !errors.Is(err, devbox.ErrBoxSpendCapExceeded) {
+	if _, err := det.Propose(context.Background(), f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrBoxSpendCapExceeded) {
 		t.Fatalf("Propose over the spend cap = %v, want ErrBoxSpendCapExceeded", err)
 	}
 	fake.DefaultSpec.HourlyUSD = 0.18
 
 	// A quote that fails is an error, not a silent no.
 	fake.QuoteErr = errors.New("robot is down")
-	if _, err := det.Propose(context.Background(), f.accountID, "zach"); err == nil || !strings.Contains(err.Error(), "robot is down") {
+	if _, err := det.Propose(context.Background(), f.accountID, "zach", "a test"); err == nil || !strings.Contains(err.Error(), "robot is down") {
 		t.Fatalf("Propose with a failing quote = %v", err)
 	}
 	fake.QuoteErr = nil
@@ -72,14 +72,14 @@ func TestProposeByHandSkipsOnlyTheQueueThreshold(t *testing.T) {
 	if _, err := rec.Provision(context.Background(), f.accountID, "devbox-active-1", fake.DefaultSpec, devbox.ProvisionOpts{}); err != nil {
 		t.Fatalf("Provision: %v", err)
 	}
-	if _, err := det.Propose(context.Background(), f.accountID, "zach"); !errors.Is(err, devbox.ErrMaxActiveBoxes) {
+	if _, err := det.Propose(context.Background(), f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrMaxActiveBoxes) {
 		t.Fatalf("Propose with a box running = %v, want ErrMaxActiveBoxes", err)
 	}
 
 	// The monthly budget.
 	rec.MaxActiveBoxes = 2
 	f.exec(`UPDATE devbox_instances SET accrued_usd = 50.0 WHERE host_name = 'devbox-active-1'`)
-	if _, err := det.Propose(context.Background(), f.accountID, "zach"); !errors.Is(err, devbox.ErrMonthlyBudgetExceeded) {
+	if _, err := det.Propose(context.Background(), f.accountID, "zach", "a test"); !errors.Is(err, devbox.ErrMonthlyBudgetExceeded) {
 		t.Fatalf("Propose at the budget ceiling = %v, want ErrMonthlyBudgetExceeded", err)
 	}
 }
@@ -103,7 +103,7 @@ func TestApproveProvisionsInTheBackground(t *testing.T) {
 		return nil
 	})
 
-	p, err := det.Propose(context.Background(), f.accountID, "zach")
+	p, err := det.Propose(context.Background(), f.accountID, "zach", "a test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestCreateFailureRemovesTheEphemeralHostAndKey(t *testing.T) {
 		t.Fatalf("instance = %q/%q/%q", state, reason, lastErr)
 	}
 
-	p, err := det.Propose(context.Background(), f.accountID, "zach")
+	p, err := det.Propose(context.Background(), f.accountID, "zach", "a test")
 	if err != nil {
 		t.Fatal(err)
 	}
