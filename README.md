@@ -9030,6 +9030,12 @@ this section name. A digest bump never lands without that table matching. The we
 `scripts/base-images drift` against the latest upstream images and fails when the table no longer
 holds there; it gates no push and no deploy, so a red run is the signal to bump.
 
+**CI** (`.github/workflows/ci.yml`) has a job for each kind of check, side by side: `test` (the race
+suite, with the formal state-machine models), `lint` (gofmt, `go vet`, the repo-wide checks and the
+strictness wall), `web` (type check, bundle check, browser script tests), `docker-test` (the image
+build's test stage) and `secrets` (gitleaks). Together they are what `make test` runs, and more, with
+no step in two jobs; `TestCIRunsEachCheckOnce` keeps it so.
+
 Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get an isolated
 migrated database and read-only role (`internal/dbtest`) on the server in `TEST_DATABASE_URL`,
 which `scripts/with-test-postgres` sets when it is empty. By default, `scripts/with-test-postgres`
@@ -9186,7 +9192,7 @@ when a script such as `WORKFLOW_MAP_SCRIPT` is set, still drive a real browser t
 `make typecheck`, `make build-web`, `make check-web-dist` and `make test-web` install the toolchain first
 (`scripts/bun install --frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`) when it
 is missing or old. `make test` and `make test-full` install it once before either `test-race` or
-`test-checks` starts. CI and the image build always type-check: CI before `make test`, and the image
+`test-checks` starts. CI and the image build always type-check: CI in its `web` job, and the image
 build in a `typecheck` stage that the test stage needs, so a type error fails the build and nothing
 deploys.
 
