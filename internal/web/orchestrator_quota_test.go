@@ -165,6 +165,51 @@ func (f *quotaRun) concurrentPass() {
 	}
 }
 
+func TestOrchestratorQuotaLiveCheck(t *testing.T) {
+	t.Parallel()
+	f := newQuotaRun(t, false)
+	post := func(agent, path, body string, want int) string {
+		t.Helper()
+		headers := map[string]string{"Authorization": "Bearer " + keyOf(t, f.h, "host-1")}
+		if agent != "" {
+			headers[workflow.AgentHeader] = agent
+		}
+		rec := call(t, anon(f.h), "POST", "/api/workflow-runs/"+f.id+"/"+path, body, headers)
+		if rec.Code != want {
+			t.Errorf("%s by %q: got %d %s, want %d", path, agent, rec.Code, rec.Body, want)
+		}
+		return rec.Body.String()
+	}
+	const done = `{"done":"The page loaded."}`
+	const open = `{"open":"Inspect the page","owner":"reviewer","by":"1h"}`
+	for _, phase := range []string{"waiting", "archiving", "creating", "held"} {
+		f.exec(`UPDATE workflow_runs SET status='stalled',
+ orchestrator_recovery=jsonb_build_object('old','first','phase',$2::text) WHERE id=$1`, f.id, phase)
+		post("first", "live-checks", done, 409)
+	}
+
+	f.clock.Add(time.Second)
+	f.exec(`UPDATE workflow_runs SET status='running',step=2,orchestrator_id='second',
+ orchestrator_recovery='{"phase":"replaced","old":"first"}' WHERE id=$1`, f.id)
+	f.exec(`INSERT INTO workflow_run_events(run_id,account_id,at,kind,step,text)
+ SELECT id,account_id,$2,'landed',1,'Change landed' FROM workflow_runs WHERE id=$1`, f.id, f.clock.Now())
+	const finish = `{"move":"next","summary":"Reported","finish":{"noCode":true}}`
+	requireCheck := func() {
+		t.Helper()
+		if msg := post("second", "moves", finish, 409); !strings.Contains(msg, "live check") {
+			t.Fatalf("expected the live check to block finishing, got %s", msg)
+		}
+	}
+	requireCheck()
+	post("first", "live-checks", done, 409)
+	requireCheck()
+	post("builder", "live-checks", open, 409)
+	post("", "live-checks", done, 409)
+	requireCheck()
+	post("second", "live-checks", done, 200)
+	f.move("second", finish, 200)
+}
+
 func TestOrchestratorQuotaHandoff(t *testing.T) {
 	t.Parallel()
 	f := newQuotaRun(t, false)

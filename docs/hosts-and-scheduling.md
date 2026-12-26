@@ -120,9 +120,10 @@ standalone `workflow next` call matching the step event, command and result with
 seconds. Archival and promptless creation each get ten minutes for a subsequent host
 report and safety checks. Only after confirming archival can the watchdog create a
 dormant agent on an eligible alternative in the same workspace. It verifies eligibility
-again before binding and prompting that agent at the saved step. Host-key moves,
-suggestions and answers then require the new agent's identity. Only that agent and
-its live descendants can fetch run secrets.
+again before binding and prompting that agent at the saved step. Host-key requests
+to move the run, suggest models, record answers or record live checks then require
+the new agent's identity.
+Only that agent and its live descendants can fetch run secrets.
 
 After a day waiting, another exhaustion, a failed command or a handoff timeout, the
 phase becomes `held`. Inspect the command result, sessions and external outcomes,

@@ -147,6 +147,9 @@ func (e *Engine) RecordLiveCheck(ctx context.Context, host, id string, c LiveChe
 		if err != nil {
 			return err
 		}
+		if err := r.checkWriter(ctx); err != nil {
+			return err
+		}
 		commits := []string{}
 		if landed := runnerReportFrom(ctx).Landed; r.Runtime == RuntimeContainer && landed != "" {
 			commits = append(commits, landed)
