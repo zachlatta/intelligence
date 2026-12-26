@@ -29,13 +29,21 @@ type signoffRig struct {
 	seed      string
 	getenv    func(agent, dir string) func(string) string
 	srv       *httptest.Server
+	client    *http.Client
 	runsSoFar int
 }
 
 func newSignoffRig(t *testing.T, name string) *signoffRig {
 	t.Helper()
-	h, d := dbServer(t)
-	sendReport(t, h, wfReport())
+	return newSignoffRigOf(t, name, wfReport())
+}
+
+// newSignoffRigOf is newSignoffRig with host-1's report and the server's configuration as given.
+func newSignoffRigOf(t *testing.T, name string, rep hostclient.Report, mod ...func(*Config)) *signoffRig {
+	t.Helper()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", mod...)
+	sendReport(t, h, rep)
 	srv := httptest.NewServer(anon(h))
 	t.Cleanup(srv.Close)
 	dir := t.TempDir()
@@ -43,7 +51,7 @@ func newSignoffRig(t *testing.T, name string) *signoffRig {
 	if err := os.WriteFile(keyFile, []byte(keyOf(t, h, "host-1")), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	g := &signoffRig{t: t, h: h, d: d, b: openStream(t, h, "host-1"), srv: srv, origin: filepath.Join(dir, name+".git"), seed: filepath.Join(dir, "seed")}
+	g := &signoffRig{t: t, h: h, d: d, b: openStream(t, h, "host-1"), srv: srv, client: srv.Client(), origin: filepath.Join(dir, name+".git"), seed: filepath.Join(dir, "seed")}
 	g.getenv = func(agent, dir string) func(string) string {
 		env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile, "PASEO_AGENT_ID": agent, "PWD": dir, "HOME": filepath.Dir(keyFile)}
 		return func(k string) string { return env[k] }
@@ -149,7 +157,7 @@ func (r *v1Land) cli(agent string, args ...string) (int, string) {
 	r.g.t.Helper()
 	var out, errb bytes.Buffer
 	args = append([]string{args[0], "--run", r.id}, args[1:]...)
-	code := workflow.CLI(r.g.t.Context(), args, r.g.getenv(agent, r.work), strings.NewReader("Please approve."), &out, &errb, r.g.srv.Client())
+	code := workflow.CLI(r.g.t.Context(), args, r.g.getenv(agent, r.work), strings.NewReader("Please approve."), &out, &errb, r.g.client)
 	return code, out.String() + errb.String()
 }
 

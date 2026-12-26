@@ -502,6 +502,10 @@ The hierarchy is hosts > workspaces > agents:
 - Approved changes and holds: `signoff_changes` (what each sign-off ask showed, its approval and its
   hold), `land_checks` (each commit about to land against the approved change) and the view
   `land_approvals` (the approval each run lands on).
+- The merge queue: the view `repo_merge_queue` (each signed change now: its train, or why it stays
+  out), `repo_merge_trains`, `repo_merge_train_items` and `repo_merge_train_steps` (the plans),
+  `repo_queue_settings`, `repo_queue_items`, `repo_queue_events` and `repo_change_bundles` (Merge queue,
+  below).
 - Who is next to land: `landing_places` (the run of each repository whose full test suite goes first
   on its host, since when, when the place runs out, and why it ended: at most one unreleased row per
   repository) and the view `landing_place_directories` (the checkouts of the runs that hold one now,
@@ -6070,6 +6074,84 @@ approval each run lands on now). Whether an approved run still went back:
 SELECT outcome, why, count(*) FROM land_checks GROUP BY 1, 2 ORDER BY 3 DESC;
 ```
 
+#### Merge queue
+
+Signed changes that merge cleanly can go live together, as a train: one test run, one push and one
+watch for all of them, each with its own commits. For now the queue runs in **shadow mode**: it plans
+trains from real sign-offs and shows them on `/queue`, and does nothing else. It runs no tests, pushes
+nothing, writes no `repo_land_requests` row and takes no `repo_land_leases` lease. Every run lands as it
+did before (Approved changes and holds, above; Land service (V2)).
+`internal/workflow/merge_queue*.go` keeps the line; `internal/runner/queue_*.go` plans it.
+
+- **Turning it on.** A repository opts in with a file of its own, `.intelligence/queue.txt`, read on the
+  base branch, so a run's own copy decides nothing:
+
+  ```
+  mode shadow
+  solo internal/login/ # who can sign in
+  ```
+
+  `mode` is `off`, `shadow` or `land` (`land` plans as `shadow` does: no version lands trains yet). A
+  `solo` line names a path (a folder ends in `/`, `*` matches within one name) whose changes go in a
+  train of their own, and why. Without the file, or with a line it cannot read, a repository has no
+  queue. The words are not in `gates.yaml` or `landing.txt`, as older clients refuse a file with a word
+  they do not know.
+- **Off without a deploy.** The mode in effect is the lower of the file's and the account's setting on
+  `/queue` (`repo_queue_settings.mode`). Off drops the plans at once, also one that a machine is making.
+- **What is in the line.** Each live run of the repository whose latest sign-off stands
+  (`land_approvals`, with no denial since), V1 and V2 alike, in the order they were signed. A run that
+  asks again leaves the line until that ask is approved. A run that landed or ended is out.
+- **How the commits come.** A V2 run's are in its checkpoints. A V1 run hands its over as it asks for
+  its sign-off: the CLI makes a Git bundle of the change and uploads it to the private object storage
+  that holds checkpoints. It does so after the ask is made and answered, within five seconds, and says
+  so if it fails: an ask never waits for it, nor fails by it. A change whose commits did not come is
+  shown as such.
+- **The upload.** `POST /api/workflow-runs/{id}/change-bundle` gives a host one URL, for one object, for
+  a live run of its own (403 for any other), for the commit that run last asked its sign-off for. The
+  bundle has at most 50 MiB and the URL lasts five minutes. No route lists bundles. Only the machine
+  that is making a plan reads those the plan names, while it makes it. The machine checks each one's
+  size, checksum, commit and patch (`signoff_changes`): anything but the signed change stays out.
+- **When a bundle is deleted.** As its run ends; once the run has handed over a newer one; an hour after
+  an upload that never finished; and 14 days after it was made in any case. The server looks each
+  minute, once a bundle's upload URL is over, and `repo_change_bundles` keeps when and why.
+- **The plan.** The server asks a machine that stays on, is online, has a checkout of the repository and
+  runs the least (`merge_queue_plan`); after a plan that failed, another one. It works in a copy of its
+  own with no remote and runs none of the repository's code. For each change, in order:
+  - its commits are rebased on the ones before it. A conflict leaves out that change alone, with its
+    files and the change it conflicts with; the others go on;
+  - it is compared with the signed change, by the same rule as a land. Where that rule has the review
+    run again, the change stays in the train and is marked for a second review, with the reason;
+  - migrations it adds are given a new time when the base branch has a newer one, in the train's order,
+    and the names they are called by in the change go with them;
+  - a migration that the live version could not run on stays out with its change: one that drops or
+    renames a table, column, view or function, changes a column's type, or adds a column that must be
+    filled. A deploy migrates while the version before it still serves. The plan reads the statements,
+    and does not run them;
+  - it is taken out of the finished train again, as a rollback of it alone would do. Migrations stay in
+    that, and the README and release notes do not count.
+- **Alone in a train.** A change goes alone when its owner asked (`intelligence workflow ask --solo
+  '<why>'` at the sign-off), when it changes a `solo` path, when its migration deletes rows, or when
+  taking it back conflicts. The page says which.
+- **The next train** is planned on top of the current one. What fits in neither waits.
+- **When it plans.** As the line changes, and every ten minutes if the base branch moved. The plan
+  that stands is shown until the next one is made, without the changes that are no longer signed.
+- **Restarts.** A plan under way is a `repo_merge_trains` row in state `assembling` with its command, at
+  most one for a repository. The next server goes on from it. A plan that is lost is asked for again
+  after five minutes, and one made of a line that has changed since is dropped.
+- **Who may do what.** The owner, in a browser, may do everything. The bot that owns a run may take its
+  change out and put it back. Bots the owner names in `stop_bot_slugs` may stop and start the queue, and
+  those in `reorder_bot_slugs` may put a change first: one gives no right to the other. Both lists are
+  empty until the owner fills them, and only the owner changes them or the mode. There are no hours at
+  which the queue does not run.
+
+SQL: `repo_merge_queue` (each change now: its train and place, or why it stays out),
+`repo_merge_trains`, `repo_merge_train_items` and `repo_merge_train_steps` (the plans of the last 14
+days), `repo_queue_settings`, `repo_queue_items`, `repo_queue_events` and `repo_change_bundles`.
+
+```sql
+SELECT train, place, title, state, why FROM repo_merge_queue ORDER BY train NULLS LAST, place;
+```
+
 #### Model groups
 
 Plans and Workflows share a model group editor. Each group generates a token, such as
@@ -9410,6 +9492,18 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   `serverMonthlyUsd` and the same for `box`); 400 for an amount that is not whole cents above 0; 409
   `{"error", "confirmNeeded": true, "fromUsd", "toUsd"}` for a large raise sent without `confirm`;
   503 on a server without devboxes.
+- `POST /api/queue/items/{run_id}/remove` `{"why"?, "undo"?: true}`: takes a run's change out of the
+  merge queue, or puts it back; `POST /api/queue/items/{run_id}/prioritize` `{}`: puts it first;
+  `POST /api/queue/stop` and `/start` `{"repo", "why"?}`; `POST /api/queue/settings` `{"repo", "mode"?,
+  "stopBotSlugs"?, "reorderBotSlugs"?}`, the owner's only. From the owner's browser, or with a bot's own
+  agent session that allows `input` (Merge queue, above, says who may do what): 200 `{"message"}`, 403,
+  or 404 for a change or repository in no queue.
+- `POST /api/workflow-runs/{id}/change-bundle` `{"head", "base", "bytes", "sha256"}` with the key of the
+  run's host: 200 `{"id", "url", "expiresAt"}`, a URL to PUT that one bundle to; without `url` when it is
+  there already. `POST .../change-bundle/{bundle}/complete` `{}` once it is. 400 over 50 MiB, 403 for
+  another host's run, 409 for a commit the run asked no sign-off for, 503 without object storage.
+- `POST /api/queue/plans/{command}/bundles/{bundle}` `{}` with the key of the host that plan was asked
+  of: 200 `{"url"}`, to read a bundle the plan names while it is made; 404 for any other.
 - `PUT /api/devbox/max-active` `{"count": 3, "confirm"?: true}`: saves how many of the account's
   devboxes may be active at once, 1 to 50; `"count": null` brings the server's value back. The same
   caller, answer (`maxActive`, `savedMaxActive`, `serverMaxActive`) and errors as the spend limits

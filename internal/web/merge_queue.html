@@ -1,0 +1,97 @@
+{{define "queue"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Merge queue · Intelligence</title>
+{{template "css"}}
+<script src="/merge_queue.js" defer></script>
+<style>
+  .card-head h3 { margin: 0; }
+  .queue-changes { list-style: none; margin: 0; padding: 0; }
+  .queue-changes > li { padding: .65rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .queue-changes > li:first-child { border-top: 0; }
+  .queue-line { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; }
+  .queue-line a { font-weight: 550; }
+  .queue-line .grow { flex: 1 1 14rem; min-width: 0; }
+  .queue-changes p { margin: .25rem 0 0; font-size: 13px; }
+  .queue-steps { margin: .6rem 0 0; padding: 0; list-style: none; font-size: 13px; color: var(--fg-2); }
+  .queue-steps li { padding: .15rem 0; overflow-wrap: anywhere; }
+  .queue-form { display: flex; flex-wrap: wrap; gap: .6rem 1.2rem; align-items: end; }
+  .queue-form label { margin: 0 0 .25rem; }
+  .queue-form select, .queue-form input { min-width: 14rem; }
+</style>
+</head>
+<body>
+{{template "top" "/queue"}}
+<main class="container page mid" data-page="queue">
+<div class="page-head">
+  <div><h1>Merge queue</h1><p class="sub">Signed changes that merge cleanly, put together in trains.</p></div>
+</div>
+<p class="progress" id="queue-progress" role="status"></p>
+{{range $q := .Repos}}
+<section class="card" data-queue="{{.Repo}}">
+  <div class="card-head"><h2>{{.Repo}}</h2>
+    <span class="badge{{if .Stopped}} red{{else if .Shadow}} blue{{end}}">{{if .Stopped}}Stopped{{else if .Shadow}}Shadow mode{{else}}Off{{end}}</span></div>
+  <div class="card-body">
+    {{if .Stopped}}<p class="banner">Stopped by {{.StoppedBy}}{{with .StoppedAt}}, {{at . "minute"}}{{end}}{{with .StoppedReason}}: {{.}}{{end}}. No new train is planned until it is started again.</p>{{end}}
+    {{if .Shadow}}<p class="meta">Shadow mode: this is what the queue would do. It tests and pushes nothing, and every run lands as it did before.</p>
+    {{else}}<p class="meta">{{if eq .Mode "off"}}The queue is turned off here.{{else if .FileError}}The queue is off: {{.FileError}}.{{else}}The queue is off: .intelligence/queue.txt on the base branch does not turn it on.{{end}}</p>{{end}}
+    <p class="meta">{{with .PlannedAt}}Planned {{at . "minute"}}.{{else}}Not planned yet.{{end}}{{if .Planning}} A new plan is being made.{{end}}{{with .PlanError}} The last plan could not be made: {{.}}.{{end}}</p>
+    <div class="form-actions">{{if .Stopped}}<button class="btn" type="button" data-act="start">Start the queue</button>{{else}}<button class="btn danger" type="button" data-act="stop">Stop the queue</button>{{end}}</div>
+  </div>
+</section>
+{{range .Trains}}
+<section class="card">
+  <div class="card-head"><h3>{{.Name}}</h3><span class="meta">{{len .Changes}} {{if eq (len .Changes) 1}}change{{else}}changes{{end}} on {{short .Base}}</span></div>
+  <div class="card-body">
+    {{with .SoloWhy}}<p><span class="badge orange">Alone</span> {{.}}</p>{{end}}
+    <ol class="queue-changes">{{range .Changes}}{{template "queuechange" .}}{{end}}</ol>
+    <details><summary>How it was put together</summary><ul class="queue-steps">{{range .Steps}}<li>{{if .OK}}✓{{else}}•{{end}} <b>{{.Kind}}</b>: {{.Detail}}</li>{{end}}</ul></details>
+  </div>
+</section>
+{{else}}{{if $q.Shadow}}<section class="card"><div class="card-body"><p class="meta">No train is planned.</p></div></section>{{end}}
+{{end}}
+{{if .Out}}<section class="card">
+  <div class="card-head"><h3>Not in these trains</h3><span class="meta">{{len .Out}}</span></div>
+  <div class="card-body"><ul class="queue-changes">{{range .Out}}{{template "queuechange" .}}{{end}}</ul></div>
+</section>{{end}}
+<section class="card" data-queue-settings="{{.Repo}}">
+  <div class="card-head"><h3>Settings</h3></div>
+  <div class="card-body">
+    <form class="queue-form" novalidate>
+      <div><label for="mode-{{.Repo}}">Mode</label><select id="mode-{{.Repo}}" name="mode">
+        <option value="shadow"{{if ne .Mode "off"}} selected{{end}}>Shadow: plan and show</option>
+        <option value="off"{{if eq .Mode "off"}} selected{{end}}>Off</option></select></div>
+      <div><label for="stop-{{.Repo}}">Bots that may stop and start it</label><input id="stop-{{.Repo}}" name="stop" value="{{words .StopBots}}" placeholder="none" autocomplete="off" list="queue-bots"></div>
+      <div><label for="reorder-{{.Repo}}">Bots that may put a change first</label><input id="reorder-{{.Repo}}" name="reorder" value="{{words .ReorderBots}}" placeholder="none" autocomplete="off" list="queue-bots"></div>
+      <button class="btn primary" type="submit">Save</button>
+    </form>
+    <p class="meta">Only you change these. Names go with commas between them. A run's own bot may always take its change out.</p>
+    {{if .Events}}<details><summary>What happened</summary><ul class="queue-steps">{{range .Events}}<li>{{at .At "minute"}}: {{with .Actor}}{{.}} {{end}}{{.Words}}{{with .Text}}: {{.}}{{end}}{{with .RunID}} (<a href="/workflow-runs/{{.}}">run</a>){{end}}</li>{{end}}</ul></details>{{end}}
+  </div>
+</section>
+{{else}}
+<section class="card"><div class="card-body"><p>No repository has a merge queue yet.</p>
+  <p class="meta">A repository gets one with a file .intelligence/queue.txt that says <code>mode shadow</code>, and shows here with the first change that asks for a sign-off after that.</p></div></section>
+{{end}}
+<datalist id="queue-bots">{{range .Bots}}<option value="{{.}}"></option>{{end}}</datalist>
+</main>
+</body>
+</html>
+{{end}}
+{{define "queuechange"}}<li data-change="{{.RunID}}">
+  <div class="queue-line">
+    <div class="grow"><a href="/workflow-runs/{{.RunID}}">{{.Title}}</a></div>
+    {{if ne .State "train"}}<span class="badge{{with .Level}} {{.}}{{end}}">{{.StateWord}}</span>{{end}}
+    {{if .SecondReview}}<span class="badge orange">Second review</span>{{end}}
+    {{if .PrioritizedBy}}<span class="badge blue">Put first</span>{{end}}
+    {{if eq .State "taken_out"}}<button class="btn sm" type="button" data-act="undo">Put back</button>
+    {{else}}<button class="btn sm" type="button" data-act="first">Put first</button><button class="btn sm" type="button" data-act="remove">Take out</button>{{end}}
+  </div>
+  <p class="meta">{{with .Bot}}{{.}} · {{end}}{{if .Sha}}{{short .Sha}}{{end}}{{if .Commits}} · {{.Commits}} {{if eq .Commits 1}}commit{{else}}commits{{end}}{{end}}{{with .SignedAt}} · signed {{at . "minute"}}{{end}}</p>
+  {{with .Why}}<p>{{.}}</p>{{end}}
+  {{if and .AloneWhy (ne .State "train")}}<p>Alone: {{.AloneWhy}}</p>{{end}}
+  {{with .ReviewWhy}}<p>Review again: {{.}}</p>{{end}}
+  {{range .Migrations}}<p class="meta">{{.From}} → {{.To}}</p>{{end}}
+</li>{{end}}

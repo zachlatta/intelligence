@@ -315,6 +315,16 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/login-incidents/{id}/resolve": {ExemptReason: "login recovery incident resolution already persisted in login_incidents"},
 	"/mcp":                                   {Trail: "audit_events"},
 	"/mcp/{$}":                               {Trail: "audit_events"},
+
+	// --- The merge queue ---
+	"POST /api/queue/items/{run_id}/remove":                        {Trail: "audit_events"},
+	"POST /api/queue/items/{run_id}/prioritize":                    {Trail: "audit_events"},
+	"POST /api/queue/stop":                                         {Trail: "audit_events"},
+	"POST /api/queue/start":                                        {Trail: "audit_events"},
+	"POST /api/queue/settings":                                     {Trail: "audit_events"},
+	"POST /api/workflow-runs/{id}/change-bundle":                   {ExemptReason: "a run's own host hands over the commits its ask (a workflow_run_events row) shows; repo_change_bundles keeps each"},
+	"POST /api/workflow-runs/{id}/change-bundle/{bundle}/complete": {ExemptReason: "the end of that upload, kept in repo_change_bundles"},
+	"POST /api/queue/plans/{command}/bundles/{bundle}":             {ExemptReason: "reads: a short-lived URL for a bundle that a plan asked of this host names"},
 }
 
 type discoveredRoute struct {

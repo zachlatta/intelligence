@@ -1123,6 +1123,23 @@ export interface DevboxLargeRaise {
   toUsd: number;
 }
 
+export interface RemoveFromQueueRequest {
+  why?: string;
+  undo?: boolean;
+}
+
+export interface StopQueueRequest {
+  repo: string;
+  why?: string;
+}
+
+export interface QueueSettingsChange {
+  repo: string;
+  mode?: string | null;
+  stopBotSlugs?: string[] | null;
+  reorderBotSlugs?: string[] | null;
+}
+
 export interface SaveDevboxMaxActiveRequest {
   count: number | null;
   confirm?: boolean;

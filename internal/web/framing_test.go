@@ -116,6 +116,7 @@ func TestPagesAreFramedOnlyByThisSite(t *testing.T) {
 	pages := map[string]string{
 		"/agent-tokens":                "/agent-tokens",
 		"/settings":                    "/settings",
+		"/queue":                       "/queue",
 		"/settings/pdw":                "/settings/pdw",
 		"/proxy-secrets":               "/proxy-secrets",
 		"/whats-new":                   "/whats-new",

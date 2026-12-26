@@ -1,0 +1,267 @@
+package workflow
+
+// Who may do what to the merge queue (README, Merge queue):
+//
+//   - the owner, in a browser: everything;
+//   - the bot that owns a run: take that run's change out, and put it back;
+//   - a bot the owner named in stop_bot_slugs: stop and start the queue;
+//   - a bot the owner named in reorder_bot_slugs: put a change first.
+//
+// Both lists are empty until the owner fills them, and only the owner changes them or the mode, so no
+// bot gives itself more. A bot acts with its own agent session, which must allow input.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/audit"
+	"github.com/zachlatta/intelligence/internal/runner"
+)
+
+// QueueActor is who acts on a queue: the account's owner, or a bot.
+type QueueActor struct {
+	Account  int64
+	Username string // the owner's
+	BotID    string // "" for the owner
+	slug     string
+}
+
+func (a QueueActor) name() string {
+	if a.BotID == "" {
+		return "account:" + a.Username
+	}
+	return "bot:" + a.slug
+}
+
+// QueueBot is the bot whose session t is, if t lets it act on a queue at all.
+func (e *Engine) QueueBot(ctx context.Context, t AgentToken) (QueueActor, error) {
+	a := QueueActor{Account: t.Account, BotID: t.BotID}
+	if t.BotID == "" {
+		return a, forbidden("only the owner, or a bot in its own session, acts on the merge queue")
+	}
+	if !t.HasAction(AgentTokenInput) {
+		return a, forbidden("this session does not allow input, which the merge queue needs")
+	}
+	err := e.p.QueryRow(ctx, `SELECT slug FROM bots WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL`, t.BotID, t.Account).Scan(&a.slug)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return a, forbidden("this session's bot is gone")
+	}
+	return a, err
+}
+
+var (
+	queueRepoRe = regexp.MustCompile(`^[a-z0-9.-]+/[a-z0-9-]{1,39}/[a-z0-9._-]{1,100}$`)
+	botSlugRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
+	sha256Re    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+const maxQueueWhy = 300
+
+// queueWhy is a reason fit to keep: one line of a bounded length.
+func queueWhy(s string) (string, error) {
+	s = oneLine(strings.TrimSpace(s))
+	if err := agenttext.Validate(s); err != nil {
+		return "", bad("%s", err)
+	}
+	if len(s) > maxQueueWhy {
+		return "", bad("give the reason in one line of at most %d characters", maxQueueWhy)
+	}
+	return s, nil
+}
+
+// changeQueue makes a change to k's queue in one transaction with its record, then a pass over the line.
+func (e *Engine) changeQueue(ctx context.Context, k queueRepo, a QueueActor, action, event, runID, text string, change func(tx pgx.Tx, s queueSettings) error) error {
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		if err := k.lock(ctx, tx); err != nil {
+			return err
+		}
+		s, err := readQueueSettings(ctx, tx, k)
+		if err != nil {
+			return err
+		}
+		if err := change(tx, s); err != nil {
+			return err
+		}
+		if err := e.queueEvent(ctx, tx, k, event, a.name(), runID, "", text); err != nil {
+			return err
+		}
+		summary := map[string]any{"by": a.name()}
+		if runID != "" {
+			summary["run_id"] = runID
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{CreatedAt: e.Now(), AccountID: audit.AccountID(k.account), Action: action, ObjectType: "merge_queue", ObjectID: k.repo, Summary: summary})
+	})
+	if err != nil {
+		return err
+	}
+	e.reconcileQueueBestEffort(ctx, k)
+	return nil
+}
+
+// StopQueue stops repo's queue, or starts it again: no new train is planned while it is stopped.
+func (e *Engine) StopQueue(ctx context.Context, a QueueActor, repo string, stop bool, why string) error {
+	if !queueRepoRe.MatchString(repo) {
+		return ErrNotFound
+	}
+	why, err := queueWhy(why)
+	if err != nil {
+		return err
+	}
+	event, action := "started", "merge_queue.start"
+	if stop {
+		event, action = "stopped", "merge_queue.stop"
+	}
+	return e.changeQueue(ctx, queueRepo{a.Account, repo}, a, action, event, "", why, func(tx pgx.Tx, s queueSettings) error {
+		if a.BotID != "" && !slices.Contains(s.stopBots, a.slug) {
+			return forbidden("the owner has not named %s among the bots that may stop this queue", a.slug)
+		}
+		if !stop {
+			_, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET stopped = false, stopped_reason = '', stopped_by = '', stopped_at = NULL WHERE account_id = $1 AND repo = $2`, a.Account, repo)
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET stopped = true, stopped_reason = $3, stopped_by = $4, stopped_at = $5 WHERE account_id = $1 AND repo = $2`,
+			a.Account, repo, why, a.name(), e.Now())
+		return err
+	})
+}
+
+// queueItem is the queue run runID's change is in, and the bot that owns the run.
+func (e *Engine) queueItem(ctx context.Context, account int64, runID string) (k queueRepo, ownerBot string, err error) {
+	if !uuidRe.MatchString(runID) {
+		return k, "", ErrNotFound
+	}
+	k.account = account
+	err = e.p.QueryRow(ctx, `SELECT i.repo, coalesce(r.owner_bot_id::text, '') FROM repo_queue_items i JOIN workflow_runs r ON r.id = i.run_id
+		WHERE i.run_id = $1 AND i.account_id = $2 AND i.state <> 'left'`, runID, account).Scan(&k.repo, &ownerBot)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return k, "", ErrNotFound
+	}
+	return k, ownerBot, err
+}
+
+// RemoveFromQueue takes run runID's change out of its queue, or with back puts it in again. The run and
+// its sign-off are as they were.
+func (e *Engine) RemoveFromQueue(ctx context.Context, a QueueActor, runID string, back bool, why string) error {
+	why, err := queueWhy(why)
+	if err != nil {
+		return err
+	}
+	k, owner, err := e.queueItem(ctx, a.Account, runID)
+	if err != nil {
+		return err
+	}
+	if a.BotID != "" && a.BotID != owner {
+		return forbidden("only its own bot, or the owner, takes a run's change out of the queue")
+	}
+	event, action := "taken_out", "merge_queue.take_out"
+	if back {
+		event, action = "put_back", "merge_queue.put_back"
+	}
+	return e.changeQueue(ctx, k, a, action, event, runID, why, func(tx pgx.Tx, _ queueSettings) error {
+		if back {
+			_, err := tx.Exec(ctx, `UPDATE repo_queue_items SET removed_at = NULL, removed_by = '', removed_why = '' WHERE run_id = $1`, runID)
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE repo_queue_items SET removed_at = $2, removed_by = $3, removed_why = $4 WHERE run_id = $1`, runID, e.Now(), a.name(), why)
+		return err
+	})
+}
+
+// PutFirst puts run runID's change before every other in its queue.
+func (e *Engine) PutFirst(ctx context.Context, a QueueActor, runID string) error {
+	k, _, err := e.queueItem(ctx, a.Account, runID)
+	if err != nil {
+		return err
+	}
+	return e.changeQueue(ctx, k, a, "merge_queue.put_first", "put_first", runID, "", func(tx pgx.Tx, s queueSettings) error {
+		if a.BotID != "" && !slices.Contains(s.reorderBots, a.slug) {
+			return forbidden("the owner has not named %s among the bots that may put a change first", a.slug)
+		}
+		_, err := tx.Exec(ctx, `UPDATE repo_queue_items SET prioritized_by = $4, prioritized_at = $5,
+			priority_rank = (SELECT coalesce(min(priority_rank), 0) - 1 FROM repo_queue_items WHERE account_id = $2 AND repo = $3 AND state <> 'left')
+			WHERE run_id = $1`, runID, k.account, k.repo, a.name(), e.Now())
+		return err
+	})
+}
+
+// QueueSettingsChange is what the owner sets for a repository's queue; nil leaves a field as it is.
+type QueueSettingsChange struct {
+	Repo            string    `json:"repo"`
+	Mode            *string   `json:"mode,omitempty"`
+	StopBotSlugs    *[]string `json:"stopBotSlugs,omitempty"`
+	ReorderBotSlugs *[]string `json:"reorderBotSlugs,omitempty"`
+}
+
+// SetQueue saves the owner's choices for a queue. No bot may: the lists say what bots may do.
+func (e *Engine) SetQueue(ctx context.Context, a QueueActor, c QueueSettingsChange) error {
+	if a.BotID != "" {
+		return forbidden("only the owner changes the merge queue's settings")
+	}
+	if !queueRepoRe.MatchString(c.Repo) {
+		return ErrNotFound
+	}
+	if c.Mode == nil && c.StopBotSlugs == nil && c.ReorderBotSlugs == nil {
+		return bad("nothing to change: send mode, stopBotSlugs or reorderBotSlugs")
+	}
+	if c.Mode != nil && !slices.Contains([]string{runner.QueueOff, runner.QueueShadow, runner.QueueLand}, *c.Mode) {
+		return bad("mode is off, shadow or land")
+	}
+	said, _ := json.Marshal(c)
+	return e.changeQueue(ctx, queueRepo{a.Account, c.Repo}, a, "merge_queue.settings", "settings", "", string(said), func(tx pgx.Tx, _ queueSettings) error {
+		for _, l := range []*[]string{c.StopBotSlugs, c.ReorderBotSlugs} {
+			if l == nil {
+				continue
+			}
+			slices.Sort(*l)
+			*l = slices.Compact(*l)
+			for _, slug := range *l {
+				var known bool
+				if botSlugRe.MatchString(slug) {
+					if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bots WHERE account_id = $1 AND slug = $2 AND deleted_at IS NULL)`, a.Account, slug).Scan(&known); err != nil {
+						return err
+					}
+				}
+				if !known {
+					return bad("there is no bot %q", truncate(slug, 60))
+				}
+			}
+			if *l == nil {
+				*l = []string{}
+			}
+		}
+		_, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET mode = coalesce($3, mode), stop_bot_slugs = coalesce($4, stop_bot_slugs), reorder_bot_slugs = coalesce($5, reorder_bot_slugs),
+			updated_by = $6, updated_at = $7 WHERE account_id = $1 AND repo = $2`, a.Account, c.Repo, c.Mode, c.StopBotSlugs, c.ReorderBotSlugs, a.name(), e.Now())
+		return err
+	})
+}
+
+// recordSolo keeps why r's owner wants its change in a train of its own, from the ask it makes for its
+// sign-off now: with none, an earlier ask's no longer counts.
+func (e *Engine) recordSolo(ctx context.Context, tx pgx.Tx, r run, why string) error {
+	if why != "" && !onSignoffStep(r) {
+		return bad("--solo goes with the ask at a sign-off step")
+	}
+	why, err := queueWhy(why)
+	if err != nil {
+		return err
+	}
+	if why == "" {
+		_, err := tx.Exec(ctx, `UPDATE repo_queue_items SET solo_why = '' WHERE run_id = $1 AND solo_why <> ''`, r.ID)
+		return err
+	}
+	var origin string
+	if err := tx.QueryRow(ctx, `SELECT coalesce(max(origin_url), '') FROM host_repositories WHERE host = $1 AND directory = $2`, r.Host, r.Repo).Scan(&origin); err != nil {
+		return err
+	}
+	repo, _ := repoIdentity(r.Repo, r.Host, origin)
+	_, err = tx.Exec(ctx, `INSERT INTO repo_queue_items (run_id, account_id, repo, solo_why, updated_at) VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (run_id) DO UPDATE SET solo_why = $4`, r.ID, r.Account, repo, why, e.Now())
+	return err
+}

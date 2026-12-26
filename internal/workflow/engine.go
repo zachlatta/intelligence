@@ -73,6 +73,9 @@ type Engine struct {
 	// BotProposals validates, applies, undoes and checks freshness of bot lifecycle proposals
 	// (bot_create, bot_update, bot_delete, bot_unarchive). Implemented by *bot.Store and wired by the web server.
 	BotProposals BotProposalHandler
+	// Bundles is the object storage signed changes are handed over in for the merge queue
+	// (merge_queue_bundles.go); nil: they are not.
+	Bundles BundleStore
 }
 
 // afterCommit runs work, which follows a committed change, through Deferred, or inline with ctx.
@@ -1574,6 +1577,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	if c.Kind == hostclient.RunContainerLandKind {
 		return e.landCommandUpdated(ctx, c, res) // land.go
 	}
+	if c.Kind == hostclient.MergeQueuePlanKind {
+		return e.finishPlan(ctx, c) // merge_queue.go
+	}
 	if c.Kind == hostclient.RunContainerVerifyKind {
 		return e.verifyCommandUpdated(ctx, c, res) // verify.go
 	}
@@ -1747,6 +1753,8 @@ type Move struct {
 	// ask and skip at a sign-off step, review at a V1 run's land step: the change the worktree holds,
 	// read by the CLI; nil outside a git checkout
 	Change *SignoffChange `json:"change,omitempty"`
+	// ask at a sign-off step: why the change goes in a train of its own in the merge queue
+	Solo string `json:"solo,omitempty"`
 	// land: how a V1 run's rebased commit stands against the approved change, read by the CLI in its
 	// worktree (land_rule.go)
 	Check *runner.LandCheck `json:"check,omitempty"`
@@ -2381,6 +2389,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if answeredAsk(lost) {
 			// The reply never reached this orchestrator: the ask it is repeating is answered.
 			return answeredAskMessageFor(lost) + redelivery(lost), e.carried(ctx, tx, r, lost, "ask", nil)
+		}
+		if err := e.recordSolo(ctx, tx, r, m.Solo); err != nil {
+			return "", err
 		}
 		if m.ForStep != "" {
 			return e.askAhead(ctx, tx, r, m)

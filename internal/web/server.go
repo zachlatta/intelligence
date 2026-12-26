@@ -305,6 +305,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.wf.Notify = cfg.HostAlerts
 	a.wf.NotifyAccount = cfg.PDWAccount
 	a.wf.SecretBox = cfg.SecretBox
+	if cfg.RunCheckpoints != nil {
+		a.wf.Bundles = cfg.RunCheckpoints // signed changes for the merge queue go where checkpoints go
+	}
 	a.wf.Logf = cfg.AdmissionLogf
 	a.schedules = &schedule.Service{DB: cfg.DB, Engine: a.wf, Now: cfg.Now, Started: a.kickQueue}
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
@@ -592,6 +595,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.runContainerRoutes(mux)
 	a.secretBrokerRoutes(mux)
 	a.settingsRoutes(mux)
+	a.mergeQueueRoutes(mux)
 	a.pdwSettingsRoutes(mux)
 	a.proxySecretRoutes(mux)
 	a.sshAccessRoutes(mux)

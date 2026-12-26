@@ -507,14 +507,15 @@ func (e *Engine) RunStartRetries(ctx context.Context) {
 // a proposal or permission of its decision (TellAskers), ends sign-off holds that are over
 // (ReconcileHolds) and pushes sign-off digests (SendSignoffDigests) and the morning list of ended runs (SendEndedRunDigests), then gives free land leases to waiting land requests and follows
 // lands that finished unheard (ReconcileLand), and records agent stops no host answered
-// (ReconcileAgentStops).
+// (ReconcileAgentStops), and last plans the merge queue's trains and deletes the change bundles that are
+// over (ReconcileMergeQueue, SweepChangeBundles).
 func (e *Engine) RunStallWatchdog(ctx context.Context) {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
 	runStallWatchdog(ctx, tick.C, func(ctx context.Context) error {
 		return errors.Join(e.ReconcileStalls(ctx), e.ReconcileContainerStalls(ctx), e.ReconcileContainerWaits(ctx),
 			e.ReconcileSignoffReviews(ctx), e.ReconcileBotWaitFallbacks(ctx), e.SendAgentAskAlerts(ctx), e.TellAskers(ctx), e.WakePrimaryBotForAdvice(ctx), e.ReconcileHolds(ctx), e.SendSignoffDigests(ctx), e.SendEndedRunDigests(ctx), e.ReconcileLand(ctx),
-			e.ReconcileAgentStops(ctx))
+			e.ReconcileAgentStops(ctx), e.ReconcileMergeQueue(ctx), e.SweepChangeBundles(ctx))
 	})
 }
 

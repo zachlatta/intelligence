@@ -62,10 +62,12 @@ The agents of a workflow run move it with these, on the run's host:
                                        even without --secret. When an input pre-approved the run, an ask needs
                                        --blocked-by (a --secret counts as credential), shown to Zach above the note;
                                        without it the ask is refused: decide, record it, and continue
-            [--for-step <later step id>]
+            [--for-step <later step id>] [--solo '<why>']
                                        --for-step: ask now for what a later step needs that only Zach can give (a token,
                                        a login, access, a paid account); the run keeps running and waits on it only if it
-                                       reaches that step unanswered
+                                       reaches that step unanswered.
+                                       --solo, at a sign-off step: the change goes in a train of its own in the
+                                       merge queue, and why
   done      --run <id> [--summary <text>|@<file>|-]  finish the run now
   fail      --run <id> --why <text>|@<file>|- [--blocked-by credential]
                                        --blocked-by credential: a login is missing; on a burst devbox the run goes back,
@@ -127,6 +129,8 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 	var warnings []string
 	var err error
 	rawOut := false
+	var asked *SignoffChange // a V1 run's ask: the change it shows, for the merge queue
+	var askedRun string
 	if len(args) > 0 && args[0] == "suggest" && !hasRunFlag(args[1:]) {
 		path, body, rawOut, err = parseGroupSuggestCLI(args[1:])
 		if err == nil && agentSock(getenv) != "" {
@@ -177,6 +181,9 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		}
 		if err == nil && (m.Move == "ask" || m.Move == "review" || m.Move == "skip") {
 			m.Change = repoChange(ctx, getenv("PWD"))
+			if m.Move == "ask" && m.ForStep == "" && agentSock(getenv) == "" {
+				asked, askedRun = m.Change, run
+			}
 		}
 		if err == nil && m.Test != "" && agentSock(getenv) != "" {
 			err = errors.New("--test is for a V1 run: the land service runs the checks a V2 run's repository declares")
@@ -249,6 +256,11 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		return 0
 	}
 	fmt.Fprintln(stdout, out.Message)
+	if asked != nil {
+		if err := handOverChange(ctx, server, key, askedRun, getenv("PWD"), *asked, HostClient(getenv, client), client); err != nil {
+			fmt.Fprintf(stderr, "The ask is made. The merge queue did not get this change's commits (%v), so it plans no train with it; there is nothing to do about that.\n", err)
+		}
+	}
 	return 0
 }
 
@@ -549,6 +561,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 	fs.StringVar(&m.BlockedBy, "blocked-by", "", "ask: what truly blocks the run, required when Zach pre-approved it")
 	fs.StringVar(&m.ForStep, "for-step", "", "ask: a later step's id: ask now for what it needs; the run keeps running")
 	fs.BoolVar(&m.Recheck, "recheck", false, "next: run a V2 gate's failed checks again at the same commit")
+	fs.StringVar(&m.Solo, "solo", "", "ask at a sign-off step: why the change goes in a train of its own")
 	fs.StringVar(&m.Test, "test", "", "land: the test command of a repository that declares no checks")
 	landedRange := fs.String("range", "", "landed: <base>..<pushed commit>")
 	fs.StringVar(&m.By, "by", "", "landed: the run that landed this run's commits")
@@ -673,6 +686,9 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 	}
 	if err == nil && m.Test != "" && m.Move != "land" {
 		err = errors.New("--test goes with land")
+	}
+	if err == nil && m.Solo != "" && (m.Move != "ask" || m.ForStep != "") {
+		err = errors.New("--solo goes with ask at a sign-off step")
 	}
 	if err == nil && m.ForStep != "" && m.Move != "ask" {
 		err = errors.New("--for-step goes with ask")

@@ -151,6 +151,18 @@ type devboxLargeRaise struct {
 	ToUSD         float64 `json:"toUsd"`
 }
 
+// removeFromQueueRequest is POST /api/queue/items/{run_id}/remove: with undo the change comes back.
+type removeFromQueueRequest struct {
+	Why  string `json:"why,omitempty"`
+	Undo bool   `json:"undo,omitempty"`
+}
+
+// stopQueueRequest is POST /api/queue/stop and /api/queue/start.
+type stopQueueRequest struct {
+	Repo string `json:"repo"`
+	Why  string `json:"why,omitempty"`
+}
+
 // saveDevboxMaxActiveRequest is PUT /api/devbox/max-active: count is required, and null brings the
 // server's value back. confirm answers a 409 with confirmNeeded.
 type saveDevboxMaxActiveRequest struct {

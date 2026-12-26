@@ -1,0 +1,8 @@
+{
+  "id": "merge-queue-shadow",
+  "released": "2026-12-26",
+  "title": "See which finished changes could go live together",
+  "summary": "Merge queue (/queue, in the menu) shows the signed changes of a repository put together in trains: the current one, the next one, and what stays out and why, such as a conflict and its files. It only plans for now: it tests and pushes nothing, and every run lands as before. A repository turns it on with a file, .intelligence/queue.txt. There you can take a change out, put one first, stop the queue, or turn it off at once, and name the bots that may stop or reorder it.",
+  "media": "merge-queue-shadow.png",
+  "mediaAlt": "The Merge queue page on a local instance with throwaway data: a current train of three changes, one marked for a second review, a next train with one change that goes alone because it changes who can sign in, and a change that stays out because of a conflict."
+}
