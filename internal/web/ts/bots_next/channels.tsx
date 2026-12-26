@@ -257,7 +257,7 @@ function Thread({ live, overview, channel, id }: { live: ChannelsLive; overview:
         <div className="mx-auto flex max-w-[46rem] flex-col gap-5 px-4 py-5 md:px-6">
           {!thread && <p role="status" className="py-8 text-center text-muted">{gone ? "This topic is not here, or cannot be reached now." : "Loading…"}</p>}
           {thread && thread.earlier > 0 && <p className="text-center text-[12.5px] text-muted">{thread.earlier} earlier {thread.earlier === 1 ? "message is" : "messages are"} not shown here.</p>}
-          {thread && <OutlinerPlaces messages={thread.messages}>{thread.messages.map((m) => <Message key={m.id} m={m} live={live} topic={id} />)}</OutlinerPlaces>}
+          {thread && <OutlinerPlaces messages={thread.messages}>{thread.messages.map((m) => <Message key={m.id} m={m} live={live} />)}</OutlinerPlaces>}
           {t && <AtWork t={t} />}
           {t?.status === "resolved" && <p data-decision className="rounded-xl bg-green-bg px-3.5 py-2 text-[13.5px] text-fg"><strong className="text-green">Resolved.</strong> {t.decision}</p>}
           {t?.status === "waiting_owner" && <Questions list={thread?.questions ?? []} />}
@@ -320,7 +320,7 @@ function AtWork({ t }: { t: CommsTopic }): ReactNode {
   );
 }
 
-const Message = memo(function Message({ m, live, topic }: { m: CommsMessage; live: ChannelsLive; topic: string }): ReactNode {
+const Message = memo(function Message({ m, live }: { m: CommsMessage; live: ChannelsLive }): ReactNode {
   const roster = useApp((s) => s.roster);
   if (m.sender === "system") {
     return <p data-message={m.id} data-sender="system" className="mx-auto max-w-[34rem] text-center text-[13px] text-muted wrap-anywhere">{m.body} <Time at={m.createdAt} className="whitespace-nowrap text-xs" /></p>;
@@ -341,12 +341,12 @@ const Message = memo(function Message({ m, live, topic }: { m: CommsMessage; liv
           Written by {m.proposed.by || "an agent"}{m.proposed.claimed && " (as it calls itself)"}, approved by {m.proposed.approvedBy || "you"} · <a href={`/workflow-proposals/${encodeURIComponent(m.proposed.id)}`}>Proposal</a></p>}
         <TopicText html={m.html} names={[...m.mentions, ...m.silent, "owner"]} mine={mine} />
         {m.refs.length > 0 && <ul aria-label="What it rests on" className="mt-2 flex flex-col items-start gap-1.5">{m.refs.map((r, i) => <li key={i} className="max-w-full"><RefChip r={r} /></li>)}</ul>}
-        {m.cards.map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} saved={false} send={async (text) => { await live.reply(topic, text); }} />))}
+        {m.cards.map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} saved={false} />))}
         <Reactions m={m} live={live} />
       </div>
     </article>
   );
-}, (a, b) => a.live === b.live && a.topic === b.topic && sameMessage(a.m, b.m));
+}, (a, b) => a.live === b.live && sameMessage(a.m, b.m));
 
 /** A stream sends the topic whole each time; the links of its cards are fresh in each, and mean nothing new. */
 function sameMessage(a: CommsMessage, b: CommsMessage): boolean {

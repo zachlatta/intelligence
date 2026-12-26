@@ -94,13 +94,11 @@ function dress(n: ChildNode): ChildNode {
  * knows nothing of the copy's. A live card that a saved copy shows again for a while (Engine.jumpToLatest)
  * is only held meanwhile: its frame, and what was typed in it, stay.
  */
-export const McpApp = memo(function McpApp({ card, saved, send, onUse }: { card: BotStreamCard; onUse?: (active: boolean) => void; saved: boolean; send: (text: string) => Promise<void> }): ReactNode {
+export const McpApp = memo(function McpApp({ card, saved, onUse }: { card: BotStreamCard; onUse?: (active: boolean) => void; saved: boolean }): ReactNode {
   const engine = useEngine();
   const ref = useRef<HTMLDivElement>(null);
   const useRefCallback = useRef(onUse);
   useRefCallback.current = onUse;
-  const sendRef = useRef(send);
-  sendRef.current = send;
   const cardRef = useRef(card);
   cardRef.current = card;
   const appRef = useRef<MountedMCPApp | null>(null);
@@ -110,7 +108,6 @@ export const McpApp = memo(function McpApp({ card, saved, send, onUse }: { card:
   const fromCopy = copy.current;
   useLayoutEffect(() => {
     const app = mountMCPAppCard(cardRef.current, {
-      sendMessage: (text) => sendRef.current(text),
       renew: () => engine.reconnect(),
       onUse: (active) => useRefCallback.current?.(active),
       onDecision: (outcome, key) => { engine.haptics.once(key, outcome); },
@@ -224,7 +221,7 @@ function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; save
 }
 
 /** BotReply is a bot's reply, live (turn), posted (message) or, with neither, cut short with its turn (did). One for another bot (to) shows only what is being done: it will be folded. */
-function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; earlier: boolean; did?: BotStreamTurn; to?: string; agentUrl: string; saved: boolean; send: (text: string) => Promise<void>; chat: Chat; post?: BotStreamPost; find?: string; foundAt?: number }): ReactNode {
+function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; earlier: boolean; did?: BotStreamTurn; to?: string; agentUrl: string; saved: boolean; chat: Chat; post?: BotStreamPost; find?: string; foundAt?: number }): ReactNode {
   const { message, turn, steps, did, to, chat, post } = props;
   const results = useApp((s) => message?.cards?.length ? s.needs.groupResults : undefined);
   const html = to ? "" : props.html;
@@ -237,7 +234,7 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
       {post && <PostReason post={post} chat={chat} />}
       {html && <ReplyText html={html} arrives={arrives.current} find={props.find ?? ""} foundAt={props.foundAt ?? 0} />}
       {post && <PostFoot post={post} chat={chat} saved={props.saved} />}
-      {withGroupResults(message?.cards ?? [], results).map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} saved={props.saved} send={props.send} />))}
+      {withGroupResults(message?.cards ?? [], results).map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} saved={props.saved} />))}
       {message?.backupModel && (
         <p className="mt-1.5 text-xs text-muted wrap-anywhere" data-backup>Answered by the backup model {message.backupModel}: {message.backupFor} could not run.</p>
       )}
@@ -381,7 +378,7 @@ export const FoldRow = memo(function FoldRow({ item, open, toggle }: { item: Fol
   );
 }, (a, b) => a.open === b.open && a.toggle === b.toggle && (["key", "who", "about", "count", "failed", "from", "to"] as const).every((k) => a.item[k] === b.item[k]));
 
-export const Row = memo(function Row({ chat, item, saved = false, highlighted = false, find = "", foundAt = 0, send, retry, retryLabel = "Retry" }: { chat: Chat; item: Exclude<ChatItem, FoldItem>; saved?: boolean; highlighted?: boolean; find?: string; foundAt?: number; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
+export const Row = memo(function Row({ chat, item, saved = false, highlighted = false, find = "", foundAt = 0, retry, retryLabel = "Retry" }: { chat: Chat; item: Exclude<ChatItem, FoldItem>; saved?: boolean; highlighted?: boolean; find?: string; foundAt?: number; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
   const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : item.kind === "start" || item.kind === "stop" ? "system" : "bot";
   const id = item.kind === "message" ? item.message.id : undefined;
   const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.kind === "start" ? item.start.turnId : item.kind === "stop" ? item.stop.turnId : item.turn.id;
@@ -394,10 +391,10 @@ export const Row = memo(function Row({ chat, item, saved = false, highlighted = 
   else if (role === "user") body = <UserMessage chat={chat} message={item.kind === "message" ? item.message : null} out={item.kind === "out" ? item.out : null}
     start={item.kind === "message" ? item.start : undefined} next={item.kind === "message" && item.next} change={item.kind === "message" && item.change} retry={retry} retryLabel={retryLabel} />;
   else if (role === "bot") {
-    body = item.kind === "ended" ? <BotReply chat={chat} message={null} turn={null} did={item.turn} html={item.html} doing="" steps={item.steps} earlier={false} agentUrl="" saved={saved} send={send} />
+    body = item.kind === "ended" ? <BotReply chat={chat} message={null} turn={null} did={item.turn} html={item.html} doing="" steps={item.steps} earlier={false} agentUrl="" saved={saved} />
       : item.kind === "message"
-      ? <BotReply chat={chat} post={item.post} message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} earlier={false} did={item.did} agentUrl={item.agentUrl} saved={saved} send={send} find={find} foundAt={foundAt} />
-      : item.kind === "live" && <BotReply chat={chat} message={null} turn={item.turn} html={item.activity?.html ?? ""} doing={item.activity?.doing ?? ""} steps={item.activity?.steps ?? []} earlier={item.activity?.earlier === true} to={item.to} agentUrl="" saved={saved} send={send} />;
+      ? <BotReply chat={chat} post={item.post} message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} earlier={false} did={item.did} agentUrl={item.agentUrl} saved={saved} find={find} foundAt={foundAt} />
+      : item.kind === "live" && <BotReply chat={chat} message={null} turn={item.turn} html={item.activity?.html ?? ""} doing={item.activity?.doing ?? ""} steps={item.activity?.steps ?? []} earlier={item.activity?.earlier === true} to={item.to} agentUrl="" saved={saved} />;
   } else if (item.kind === "message") body = <Html html={item.message.html} className="text-center text-[13px] text-muted" />;
   return (
     <article data-key={item.key} data-role={role} data-kind={item.kind} data-message-id={id} data-from={other ? "other" : undefined} data-turn-id={turn || undefined} data-post={item.kind === "message" ? item.post?.reason : undefined} data-post-status={item.kind === "message" ? item.post?.status : undefined} data-highlighted={highlighted || undefined}
@@ -405,7 +402,7 @@ export const Row = memo(function Row({ chat, item, saved = false, highlighted = 
       {body}
     </article>
   );
-}, (a, b) => a.chat === b.chat && a.saved === b.saved && a.highlighted === b.highlighted && a.find === b.find && a.foundAt === b.foundAt && a.send === b.send && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
+}, (a, b) => a.chat === b.chat && a.saved === b.saved && a.highlighted === b.highlighted && a.find === b.find && a.foundAt === b.foundAt && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
 
 function sameItem(a: ChatItem, b: ChatItem): boolean {
   if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && a.next === b.next && a.change === b.change && a.post === b.post && a.did?.id === b.did?.id && a.did?.status === b.did?.status && sameWork(a.did?.work, b.did?.work) && (a.steps === b.steps || (!a.steps.length && !b.steps.length));

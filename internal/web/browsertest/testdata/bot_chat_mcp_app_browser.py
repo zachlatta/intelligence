@@ -4,13 +4,11 @@ Verifies both:
 1. Same-origin /bots/chief (127.0.0.1 -> 127.0.0.1): inline MCP App review card for a pending
    agent token request mounts via /api/bots/mcp/resource, renders the nested /embed/agent-tokens
    panel, and clicking Approve succeeds (303/200, zero 403 cross-site request refused).
-2. Cross-origin host /bots/chief (localhost -> 127.0.0.1 PUBLIC_URL): reproduces the exact
-   production header combination (Sec-Fetch-Site: cross-site + Origin: null) when
-   clicking Approve inside the nested /embed/agent-tokens panel on /bots/chief, verifying it
-   succeeds with zero 403 responses.
+2. Another host for the page (localhost) than PUBLIC_URL's (127.0.0.1): the panel's host has no proof
+   of the browser, so it shows a link to the request's own page and no decision, and nothing is posted.
 Exit 77 skips when Playwright/Chromium is unavailable.
 """
-import glob, time
+import glob
 from urllib.parse import urlsplit
 import json
 import sys
@@ -63,33 +61,6 @@ def run_approval_on_bots_page(browser, page_origin, bot_slug):
     ctx.add_cookies([{"name": name, "value": value, "url": page_origin}])
     page = ctx.new_page()
 
-    if bot_slug.endswith("cross"):
-        # Hold the panel back, then finish laying out advice during the press.
-        def delayed(route):
-            time.sleep(0.35)
-            route.continue_()
-        page.route("**/embed/agent-tokens/**", delayed)
-        page.add_init_script("""
-          addEventListener("message", e => {
-            if (e.data?.type?.startsWith("intelligence:embed-")) console.log("probe panel",e.data.type,e.origin,window.origin,e.source===document.querySelector(".embed-frame")?.contentWindow);
-          });
-          addEventListener("pointerdown", e => {
-            if(e.target.closest("button[data-action=approve]")) parent.postMessage("test-advice-ready", "*")
-          }, true)
-          addEventListener("message", e => {
-            if(e.data!=="test-advice-ready" || e.source!==document.querySelector(".embed-frame")?.contentWindow)return;
-            const panel = document.querySelector(".embed-frame");
-            const before = panel.getBoundingClientRect();
-            setTimeout(()=>{
-              const advice=document.querySelector(".card-advice");
-              if (!advice) return;
-              advice.textContent="Advice: read the access requested before you decide. ".repeat(5);
-              const after = panel.getBoundingClientRect();
-              console.log("probe redraw",before.top,after.top,
-                before.top === after.top && before.left === after.left ? "steady" : "moved");
-            }, 25);
-          })
-        """)
     page.on("request",lambda r: print("request",r.method,urlsplit(r.url).path) if "/embed/" in r.url else None)
     page_errors = []
     console_msgs = []
@@ -111,6 +82,13 @@ def run_approval_on_bots_page(browser, page_origin, bot_slug):
     card.locator(".card-summary").first.wait_for(timeout=15000)
 
     inner = card.frame_locator("iframe.embed-frame")
+    if bot_slug.endswith("cross"):
+        inner.get_by_text("To decide here, open this request in your signed-in browser.").wait_for(timeout=15000)
+        check(inner.locator("form, button").count() == 0, "a panel with no proof of its browser shows a decision")
+        check(inner.get_by_role("link", name="Open in Intelligence").count() == 1, "no link to the request's own page")
+        check(not [f for f in form_statuses if f[1] == "POST"], f"it posted {form_statuses}")
+        ctx.close()
+        return
     approve_btn = inner.get_by_role("button", name="Approve")
     try:
         approve_btn.wait_for(timeout=15000)
@@ -148,8 +126,6 @@ def run_approval_on_bots_page(browser, page_origin, bot_slug):
             print("DIAG inner text err:", e)
         raise
     print("answers",form_statuses)
-    if bot_slug.endswith("cross"):
-        check(any("probe redraw" in m and m.endswith("steady") for m in console_msgs), "the forced redraw must leave the panel in place")
     check(len(forbidden) == 0, f"got 403 on /embed/form/: {forbidden}")
     submits = [s for s, method, path in form_statuses if method == "POST" and "/embed/form/" in path]
     check(submits == [303], f"expected a single redirect from the decision, got {form_statuses}")

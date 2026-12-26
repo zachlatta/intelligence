@@ -484,6 +484,29 @@ no network access of its own. Tests:
 `TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser`, `TestMCPAgentTokenBrowser`, `TestMCPSignoffBrowser` (390 and 760 px; set `MCP_APP_BROWSER_OUT`), `TestBotChatApprovalCardsBrowser` (the compact cards at 412x915 and desktop; set `APPROVAL_CARDS_SHOT_OUT`), `TestBotChatWaitingCardsBrowser` (every kind of compact card, short and long, approved and rejected with one tap on a phone and a desktop, and read back from the database), `TestBotChatSecretSignoffBrowser` (all four cards in light and dark at 390 px and desktop, and a sign-off's secrets given in the chat) and `TestBotChatMCPAppApprovalBrowser` (run offline when `uv` has Playwright and Chromium cached; set `BOT_CHAT_MCP_APP_BROWSER=1` to require it to run and fail when unprovisioned) in headless
 Chromium.
 
+**Panels in Bots** decide only in the signed-in browser that shows them (`internal/web/bots_panel_proof.go`).
+A decision takes three things that name one live browser session: the panel's signed address (`b1.`), a proof
+cookie and a form token.
+
+- The cookie, `intelligence_panel_proof` (`SameSite=None; Secure; HttpOnly`, path `/embed`), comes with signed-in
+  Bots pages and `/api/bots` and `/api/comms` answers, never with a panel, `/mcp` or a request that has an
+  `Authorization` header. It holds the account, the session's ID and its end, signed, and opens nothing else.
+  It ends with the session, on sign-out and with a new password. The main session cookie stays `SameSite=Lax`.
+- Each decision button has a form token of its own, made when the panel is drawn: for one account, session,
+  request, version and decision. It works once and lasts 15 minutes; an idle panel loads again before that. The
+  server keeps them in memory, so after a restart a panel loads again too.
+- Without the cookie the panel has no decision buttons and links to the request's own signed-in page. A decision
+  without all three is refused (403) and records nothing.
+- The buttons start off and the forms without an address. The panel's script turns them on only when
+  `location.ancestorOrigins` is exactly a frame with no origin (the card) in a page of this site. In a browser
+  without `ancestorOrigins` the panel links to the request's own page instead.
+- A Bots page frames only this site and the Outliner it is set to, so a card stays where it is, and no card but
+  the review card may frame this site (`validFrameOrigin`).
+
+Panels in other apps (`m1.` addresses) use none of this. Tests: `TestBotsPanel*`, `TestOtherAppsPanelsNeedNoBrowserProof`,
+`TestPanelActionsAreBounded`, `TestValidFrameOrigin`, `TestBotsPagesFrameOnlyThisSiteAndTheOutliner`, `TestBotMCPResourceAndToolsCallProxy` and `TestBotsPanelProofBrowser`
+(desktop and phone; set `BOT_CHAT_MCP_APP_BROWSER=1`).
+
 Decisions record `via` and the browser session ID (`bots_chat`, `session_id`) or the MCP
 token ID (`mcp_card`, `mcp_token_id`) in the event caller or audit summary. To count decisions
 in Bots, including Undo and Revoke, run this read-only query.

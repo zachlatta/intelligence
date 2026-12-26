@@ -409,3 +409,83 @@ for (const [kind, action] of [["schedule", "delete"], ["agent_token", "revoke"]]
     await tick();
   });
 }
+
+describe("a panel in Bots", () => {
+  const ORIGIN = "https://intel.example.test";
+  const DECIDE = `/embed/form/workflow-proposals/${PROPOSAL_ID}/approve`;
+  const DENY = `/embed/form/agent-tokens/${PROPOSAL_ID}/deny`;
+
+  function open(above: string[] | undefined): { posted: unknown[]; submit: () => boolean; approve: HTMLButtonElement; form: HTMLFormElement } {
+    dom = installDom({
+      url: `${ORIGIN}/embed/workflow-proposals/${PROPOSAL_ID}?token=b1.x`,
+      html: `<body><div id="embed" data-bots data-state="ready" data-proposal-id="${PROPOSAL_ID}" data-revision="1" data-token="b1.x" data-status="pending">
+        <div data-framed><p>To decide this, open the request in Intelligence.</p><a href="/workflow-proposals/${PROPOSAL_ID}" target="_blank" data-action="open">Open in Intelligence</a></div>
+        <form id="approve-form" method="dialog" data-post="${DECIDE}"><button type="submit" data-action="approve" disabled name="once" value="t1">Approve</button></form>
+        <form id="reject-form" method="dialog" data-post="${DENY}"><button type="submit" data-action="deny" disabled name="once" value="t2" data-post="${DENY}">Not now</button></form>
+        <p id="err"></p></div></body>`,
+    });
+    Object.defineProperty(window, "origin", { configurable: true, value: "null" });
+    if (above) Object.defineProperty(window.location, "ancestorOrigins", { configurable: true, value: above });
+    const posted: unknown[] = [];
+    Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => posted.push(msg) } });
+    loadTSModule("mcp_embed.ts");
+    const form = document.getElementById("approve-form") as unknown as HTMLFormElement;
+    return {
+      posted, form, approve: form.querySelector("button")!,
+      submit: () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+    };
+  }
+  const settled = (): Promise<unknown> => new Promise((resolve) => setTimeout(resolve, 420));
+
+  test("in a card of a page of this site it takes one tap", async () => {
+    const p = open(["null", ORIGIN]);
+    expect(p.approve.disabled).toBe(true);
+    expect(p.submit()).toBe(false); // not before it settles
+    await settled();
+    expect(p.approve.disabled).toBe(false);
+    expect([p.form.getAttribute("method"), p.form.getAttribute("action")]).toEqual(["post", DECIDE]);
+    expect(document.querySelector("#reject-form button")!.getAttribute("formaction")).toBe(DENY);
+    expect(document.querySelector("[data-framed]")).toBe(null);
+    expect(p.submit()).toBe(true);
+    expect(p.submit()).toBe(false); // the second of a double tap
+    await tick();
+    expect(p.approve.disabled).toBe(true);
+  });
+
+  for (const [where, above] of [
+    ["a browser that does not say", undefined],
+    ["a page of its own", []],
+    ["one frame", [ORIGIN]],
+    ["one frame with no origin", ["null"]],
+    ["another site", ["null", "https://other.example"]],
+    ["another site's plain frame", ["https://other.example"]],
+    ["another site between", ["https://other.example", ORIGIN]],
+    ["a frame too many", ["null", "https://other.example", ORIGIN]],
+    ["a third frame of this site", ["null", ORIGIN, ORIGIN]],
+    ["the order turned round", [ORIGIN, "null"]],
+    ["a name that begins the same", ["null", ORIGIN + ".other.example"]],
+  ] as [string, string[] | undefined][]) {
+    test("it stays off in " + where, async () => {
+      const p = open(above);
+      await settled();
+      expect([...document.querySelectorAll<HTMLButtonElement>("button")].map((b) => b.disabled)).toEqual([true, true]);
+      expect([p.form.getAttribute("action"), p.form.getAttribute("method")]).toEqual([null, "dialog"]);
+      expect(p.submit()).toBe(false);
+      expect(document.querySelector("[data-framed]")!.textContent).toContain("open the request in Intelligence");
+      const link = document.querySelector("a")!;
+      expect(link.getAttribute("href")).toBe("/workflow-proposals/" + PROPOSAL_ID);
+      link.click();
+      expect(p.posted).toContainEqual({ type: "intelligence:embed-open" });
+    });
+  }
+
+  test("a panel another app shows is not asked where it is", async () => {
+    dom = installDom({ url: `${ORIGIN}/embed/workflow-proposals/${PROPOSAL_ID}?token=m1.x`, html: pendingEmbedHTML() });
+    Object.defineProperty(window, "origin", { configurable: true, value: "null" });
+    Object.defineProperty(window.location, "ancestorOrigins", { configurable: true, get: () => { throw new Error("asked"); } });
+    loadTSModule("mcp_embed.ts");
+    await settled();
+    expect(document.querySelector<HTMLButtonElement>("[data-action=approve]")!.disabled).toBe(false);
+    expect(document.getElementById("approve-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))).toBe(true);
+  });
+});

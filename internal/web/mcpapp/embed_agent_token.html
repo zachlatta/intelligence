@@ -18,7 +18,7 @@
 .any-repo { color: var(--i-bad); font-size: 11px; font-weight: 600; }
 .narrow-row .wf-list { display: flex; flex-direction: column; gap: 2px; flex: 1 1 100%; }
 </style>
-<div id="embed" class="panel{{if .Compact}} compact{{end}}"
+<div id="embed" class="panel{{if .Compact}} compact{{end}}"{{if .Bots}} data-bots{{end}}
   data-kind="agent_token"
   data-state="{{.State}}"
   data-agent-token-id="{{.TokenID}}"
@@ -34,18 +34,19 @@
 {{else if eq .State "not-found"}}
   <p class="muted">Agent token request not found in {{.Username}}’s account.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
-{{else if .CanRevoke}}
-  <form method="post" data-native action="/embed/form/agent-tokens/{{.TokenID}}/revoke">
+{{else if .NeedsProof}}{{template "needs-proof" .}}
+{{else if .CanRevoke}}{{template "framed-elsewhere" .}}
+  <form data-native {{.Form "revoke"}}>
     <input type="hidden" name="token" value="{{.Token}}">
     <input type="hidden" name="version" value="{{.Version}}">
     <input type="hidden" name="compact" value="1">
-    <button type="submit" data-action="revoke" data-confirm="Revoke access?">Revoke</button>
+    <button type="submit" data-action="revoke" data-confirm="Revoke access?" {{.Button "revoke"}}>Revoke</button>
   </form>
   <p id="err" role="alert">{{.Error}}</p>
-{{else if and .Compact .Pending}}
+{{else if and .Compact .Pending}}{{template "framed-elsewhere" .}}
   <p id="err" class="error" role="alert">{{.Error}}</p>
   {{if .Unfamiliar}}<p class="warn-box">This request has permissions this panel cannot show ({{range $i, $u := .Unfamiliar}}{{if $i}}, {{end}}{{$u}}{{end}}). Open it in Intelligence to review it all.</p>{{end}}
-  <form id="decide-form" class="narrow" style="border-top:0;padding-top:0;" method="POST" action="/embed/form/agent-tokens/{{.TokenID}}/deny" autocomplete="off">
+  <form id="decide-form" class="narrow" style="border-top:0;padding-top:0;" {{.Form "deny"}} autocomplete="off">
     <input type="hidden" name="token" value="{{.Token}}">
     <input type="hidden" name="theme" value="{{.Theme}}">
     <input type="hidden" name="compact" value="1">
@@ -56,8 +57,8 @@
     {{if .Asked.Launch}}<input type="hidden" name="launchReposShown" value="1">{{end}}
     {{end}}
     <div class="compact-actions">
-      <button type="submit" data-action="deny" formaction="/embed/form/agent-tokens/{{.TokenID}}/deny">Not now</button>
-      {{if not .Unfamiliar}}<button type="submit" class="primary" data-action="approve" formaction="/embed/form/agent-tokens/{{.TokenID}}/approve">Approve</button>{{end}}
+      <button type="submit" data-action="deny" {{.FormButton "deny"}}>Not now</button>
+      {{if not .Unfamiliar}}<button type="submit" class="primary" data-action="approve" {{.FormButton "approve"}}>Approve</button>{{end}}
     </div>
     <details class="compact-more">
       <summary>Narrow or add note</summary>
@@ -137,8 +138,8 @@
   {{end}}
   {{if .DecidedAt}}<p class="muted">Decided {{.DecidedAt}} by <span class="mono">{{.DecidedBy}}</span>{{with .DecidedVia}} {{.}}{{end}}{{with .Note}}: {{.}}{{end}}</p>{{end}}
   {{if .Unfamiliar}}<p class="warn-box">This request has permissions this panel cannot show ({{range $i, $u := .Unfamiliar}}{{if $i}}, {{end}}{{$u}}{{end}}), so it cannot approve it here. Open it in Intelligence to review it all.</p>{{end}}
-  {{if .Pending}}
-  <form id="decide-form" class="narrow" method="POST" action="/embed/form/agent-tokens/{{.TokenID}}/deny" autocomplete="off">
+  {{if .Pending}}{{template "framed-elsewhere" .}}
+  <form id="decide-form" class="narrow" {{.Form "deny"}} autocomplete="off">
     <input type="hidden" name="token" value="{{.Token}}">
     <input type="hidden" name="theme" value="{{.Theme}}">
     <input type="hidden" name="version" value="{{.Version}}">
@@ -177,8 +178,8 @@
     {{end}}
     <div class="narrow-row"><input class="grow" type="text" name="note" maxlength="2000" placeholder="Optional note for the record" aria-label="Note"></div>
     <div class="confirm">
-      {{if not .Unfamiliar}}<button type="submit" class="primary" data-action="approve" formaction="/embed/form/agent-tokens/{{.TokenID}}/approve">Approve</button>{{end}}
-      <button type="submit" class="danger" data-action="deny" formaction="/embed/form/agent-tokens/{{.TokenID}}/deny">Deny</button>
+      {{if not .Unfamiliar}}<button type="submit" class="primary" data-action="approve" {{.FormButton "approve"}}>Approve</button>{{end}}
+      <button type="submit" class="danger" data-action="deny" {{.FormButton "deny"}}>Deny</button>
     </div>
     <p class="muted">Approving grants exactly what is checked above, for {{.Username}}’s account.</p>
   </form>

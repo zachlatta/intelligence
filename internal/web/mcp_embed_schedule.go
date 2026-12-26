@@ -44,6 +44,7 @@ func parseScheduleVersion(v string) (time.Time, bool) {
 }
 
 type embedSchedulePageData struct {
+	panelControls
 	Compact        bool
 	State          string
 	Theme          string
@@ -190,7 +191,17 @@ func (a *app) embedSchedulePage(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Query().Get("decided") == "keep-model" && !data.NeedsApproval {
 				data.Decided = "keep-model"
 			}
+			var decisions []string
 			if data.NeedsApproval {
+				decisions = []string{"approve"}
+				if data.ModelAsked != "" {
+					decisions = append(decisions, "keep-model")
+				} else if data.CanDelete {
+					decisions = append(decisions, "delete")
+				}
+			}
+			data.panelControls = a.controls(r, v, "workflow-schedules", id, data.Version, decisions...)
+			if data.NeedsApproval && !data.NeedsProof {
 				data.Token = tok
 			}
 			if r.URL.Query().Get("decided") == "approve" && s.ApprovedAt != nil {
@@ -267,6 +278,9 @@ func (a *app) embedFormApproveSchedule(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, embedRedirectURL("/embed/workflow-schedules/"+id, tok, r.PostForm.Get("theme"), keepCompact(r, extra)), http.StatusSeeOther)
 	}
 	action := r.PathValue("action")
+	if !a.usePanelAction(w, r, v, "workflow-schedules", id, r.PostForm.Get("version"), action) {
+		return
+	}
 	if a.decidePanelSchedule(w, r, v, id, action, r.PostForm.Get("version")) {
 		back(url.Values{"decided": {action}})
 	}

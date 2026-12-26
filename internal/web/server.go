@@ -205,6 +205,8 @@ type app struct {
 	sseTerminalGrace time.Duration  // override for tests; default defaultSSETerminalGrace
 	queueKicks       chan struct{}  // pending background queue pass (kickQueue); nil: passes run inline
 	botsSignKey      []byte
+	panelProofKey    []byte // signs the browser proof cookie of Bots panels
+	panelActions     panelActions
 	embedSignKey     []byte      // 32-byte HMAC-SHA256 key for presigned /embed/* tokens
 	bots             *bot.Store  // bots: their definitions, files, threads, turns and routines
 	botEngine        *bot.Engine // runs bots' turns and routines (internal/bot/engine.go)
@@ -315,7 +317,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	store := accounts.New(cfg.DB, roles)
 	store.Now = cfg.Now
 	store.SignInKey = deriveServerKey(cfg, "intelligence-sign-in-backoff:v1")
-	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), botsSignKey: deriveServerKey(cfg, "intelligence-bots-panel:v1"), refusals: audit.DefaultRefusalLimiter(cfg.Now), waits: newPageWaits(time.Now)}
+	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), botsSignKey: deriveServerKey(cfg, "intelligence-bots-panel:v1"), panelProofKey: deriveServerKey(cfg, "intelligence-bots-panel-cookie:v1"), refusals: audit.DefaultRefusalLimiter(cfg.Now), waits: newPageWaits(time.Now)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
 	a.wf.RepositoryAccess = a.requireRepositoryAccess
 	a.wf.FixedActionsOff = cfg.FixedActionsOff

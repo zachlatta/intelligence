@@ -59,7 +59,7 @@ var shellFileRe = regexp.MustCompile(`((?:src|href)="/)([\w.-]+\.(?:js|css))"`)
 // botsShellPage makes the static page, which is the same for every reader.
 func botsShellPage(cfg Config) ([]byte, error) {
 	var b bytes.Buffer
-	if err := botsNextTmpl.ExecuteTemplate(&b, "botsnext", map[string]any{"Title": "Bots", "Dictation": dictationPath(cfg), "Shell": true}); err != nil {
+	if err := botsNextTmpl.ExecuteTemplate(&b, "botsnext", map[string]any{"Title": "Bots", "Dictation": dictationPath(cfg), "Outliner": cfg.OutlinerURL, "Shell": true}); err != nil {
 		return nil, fmt.Errorf("the static Bots page: %w", err)
 	}
 	var unknown error

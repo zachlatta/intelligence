@@ -386,6 +386,7 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 			fail(err)
 			return
 		}
+		data["Outliner"] = a.cfg.OutlinerURL
 		data["Boot"] = template.JS(b) //nolint:gosec // json.Marshal output, inert in a type="application/json" script
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if err := botsNextTmpl.ExecuteTemplate(w, "botsnext", data); err != nil {

@@ -1707,9 +1707,9 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   MCP Apps Host (`ts/bots/mcp_host.ts`, `io.modelcontextprotocol/ui`, protocol `2026-01-26`),
   fetching `ui://` resources from `GET /api/bots/mcp/resource` with freshly minted presigned
   `embedURL`s on read (`bot_mcp_app_invocations` keeps none, and a stored transcript hides their tokens). A card sent again reaches its running app only when
-  what it says changed or the app's link has expired, so a panel being filled in is not reloaded. First-party `ui://intelligence/review` apps
-  forward read-only `query` calls through `/api/sql`, `ui/message` thread replies, deciding one change for
-  the ticked bots of a group, and undoing a proposal or revoking an agent token, and draw compactly (Inline review cards in MCP Apps hosts); external /
+  what it says changed or the app's link has expired, so a panel being filled in is not reloaded. The first-party `ui://intelligence/review` app
+  draws compactly (Inline review cards in MCP Apps hosts). Its `query` calls go to `POST /api/bots/mcp/tools/call`, which runs only the card's own
+  statements (`ts/mcp_reads/*.sql`) and refuses any other. No card posts to the chat (`ui/message` is refused). External /
   PDW MCP Apps run in an opaque-origin sandbox (`sandbox="allow-scripts allow-forms"`), forward
   `tools/call` strictly to app-visible read-only tools via `POST /api/bots/mcp/tools/call`, and
   confirm before opening external links. A proposal in the Outliner has a card of its own kind (The

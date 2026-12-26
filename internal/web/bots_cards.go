@@ -4,13 +4,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,10 +63,11 @@ func (a *app) pdwConfiguredFor(acct accounts.Account) bool {
 // First-party ui://intelligence/review frames only Intelligence's own embedOrigin (PUBLIC_URL).
 // External / PDW MCP Apps always run in an opaque-origin sandbox (no allow-same-origin), with
 // frame-src restricted to validated origins declared in the resource's _meta.ui.csp.frameDomains.
-func botMCPResourceCSP(frameDomains []string) string {
+// It frames none of the own origins or hosts, of whatever card.
+func botMCPResourceCSP(frameDomains []string, own ...string) string {
 	var validFrames []string
 	for _, raw := range frameDomains {
-		if o := validFrameOrigin(raw); o != "" && !slices.Contains(validFrames, o) {
+		if o := validFrameOrigin(raw, own...); o != "" && !slices.Contains(validFrames, o) {
 			validFrames = append(validFrames, o)
 		}
 	}
@@ -76,21 +81,100 @@ func botMCPResourceCSP(frameDomains []string) string {
 		"frame-src " + frameSrc + "; frame-ancestors 'self'"
 }
 
-func validFrameOrigin(raw string) string {
+// validFrameOrigin returns raw's origin, written one way, when a card may frame it: https, or http on
+// this machine, and one exact host. A wildcard, a host a browser would read as another, and any of
+// own (origins or hosts of this server) are refused.
+func validFrameOrigin(raw string, own ...string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" || u.User != nil {
+	if err != nil || u.User != nil || u.Scheme != "https" && u.Scheme != "http" {
 		return ""
 	}
-	if u.Scheme == "https" {
-		return u.Scheme + "://" + u.Host
+	host, port, ok := frameHost(u.Host)
+	if !ok || u.Scheme == "http" && host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+		return ""
 	}
-	if u.Scheme == "http" {
-		h := u.Hostname()
-		if h == "127.0.0.1" || h == "localhost" || h == "::1" {
-			return u.Scheme + "://" + u.Host
+	for _, o := range own {
+		for one := range strings.SplitSeq(o, ",") { // X-Forwarded-Host may list several
+			if _, after, found := strings.Cut(one, "://"); found {
+				one = after
+			}
+			if h, p, ok := frameHost(strings.TrimSpace(one)); ok && h == host && p == port {
+				return ""
+			}
 		}
 	}
-	return ""
+	if port != "" {
+		host += ":" + port
+	}
+	return u.Scheme + "://" + host
+}
+
+var frameHostRe = regexp.MustCompile(`^[a-z0-9_-]+(\.[a-z0-9_-]+)*$`)
+
+// frameHost splits a host as browsers compare it: lower case, no dot at the end, an IP address in its
+// shortest form, and no port when it is a default one.
+func frameHost(raw string) (host, port string, ok bool) {
+	u := url.URL{Host: strings.ToLower(raw)}
+	host, port = u.Hostname(), u.Port()
+	if strings.HasSuffix(u.Host, ":") || port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if port != "" && (err != nil || n == 0) {
+			return "", "", false
+		}
+		port = strconv.FormatUint(n, 10)
+		if port == "0" || port == "80" || port == "443" {
+			port = ""
+		}
+	}
+	host = strings.TrimSuffix(host, ".")
+	if addr, err := netip.ParseAddr(host); err == nil && addr.Zone() == "" {
+		if addr = addr.Unmap(); addr.Is6() {
+			return "[" + addr.String() + "]", port, true
+		}
+		return addr.String(), port, true
+	}
+	// A browser reads a last label that starts with a digit as a number, so as an address.
+	last := host[strings.LastIndex(host, ".")+1:]
+	if !frameHostRe.MatchString(host) || last[0] >= '0' && last[0] <= '9' {
+		return "", "", false
+	}
+	return host, port, true
+}
+
+// The review card's reads (ts/mcp_app.ts), the only ones it can make in Bots: $ID stands for a UUID
+// and $ASK for an event's number.
+//
+//go:embed ts/mcp_reads/*.sql
+var reviewReadFiles embed.FS
+
+const maxReviewReadRows = 5
+
+var reviewReads = func() map[string]*regexp.Regexp {
+	files, err := reviewReadFiles.ReadDir("ts/mcp_reads")
+	if err != nil {
+		panic(err)
+	}
+	reads := map[string]*regexp.Regexp{}
+	for _, f := range files {
+		b, err := reviewReadFiles.ReadFile("ts/mcp_reads/" + f.Name())
+		if err != nil {
+			panic(err)
+		}
+		re := regexp.QuoteMeta(strings.TrimSpace(string(b)))
+		re = strings.Replace(re, `\$ID`, `[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}`, 1)
+		re = strings.Replace(re, `\$ASK`, `[0-9]{1,18}`, 1)
+		reads[strings.TrimSuffix(f.Name(), ".sql")] = regexp.MustCompile(`\A` + re + `\z`)
+	}
+	return reads
+}()
+
+func isReviewRead(query string) bool {
+	for _, re := range reviewReads {
+		if re.MatchString(query) {
+			return true
+		}
+	}
+	return false
 }
 
 // botMCPResource is GET /api/bots/mcp/resource?server=...&uri=...: standard MCP resources/read
@@ -136,7 +220,7 @@ func (a *app) botMCPResource(v viewer) http.HandlerFunc {
 				http.Error(w, "could not read MCP app resource", http.StatusBadGateway)
 				return
 			}
-			w.Header().Set("Content-Security-Policy", botMCPResourceCSP(frameDomains))
+			w.Header().Set("Content-Security-Policy", botMCPResourceCSP(frameDomains, embedOrigin(a.cfg), r.Host, r.Header.Get("X-Forwarded-Host")))
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = w.Write([]byte(htmlDoc))
 			return
@@ -283,39 +367,29 @@ func (a *app) botMCPToolsCall(v viewer) http.HandlerFunc {
 
 		switch server {
 		case bot.MCPServerIntelligence:
-			// Only the app-visible read-only `query` tool is permitted.
+			// Only the app-visible read-only `query` tool is permitted, with the review card's own reads.
 			if name != "query" && name != "intelligence__query" {
 				http.Error(w, "only app-visible read-only query tool is allowed", http.StatusForbidden)
 				return
 			}
 			var args struct {
 				Query string `json:"query"`
-				SQL   string `json:"sql"`
-				Limit int    `json:"limit"`
 			}
 			if len(req.Arguments) > 0 && json.Unmarshal(req.Arguments, &args) != nil {
 				http.Error(w, "invalid arguments", http.StatusBadRequest)
 				return
 			}
 			q := strings.TrimSpace(args.Query)
-			if q == "" {
-				q = strings.TrimSpace(args.SQL)
-			}
-			if q == "" {
-				http.Error(w, "query is required", http.StatusBadRequest)
+			if !isReviewRead(q) {
+				http.Error(w, "only the review card's own reads are allowed", http.StatusForbidden)
 				return
 			}
-			limit := args.Limit
-			if limit <= 0 {
-				limit = defaultSQLLimit
-			}
-			limit = min(limit, maxSQLLimit)
 			pool, err := a.store.SQLReader(r.Context(), v.acct)
 			if err != nil {
 				http.Error(w, "reader unavailable", http.StatusInternalServerError)
 				return
 			}
-			res, err := runReadonly(r.Context(), a.cfg, pool, sqlRequest{Query: q, Limit: limit})
+			res, err := runReadonly(r.Context(), a.cfg, pool, sqlRequest{Query: q, Limit: maxReviewReadRows})
 			if err != nil {
 				writeJSON(w, map[string]any{
 					"isError": true,

@@ -1,14 +1,14 @@
 {{template "embedhead" .}}
 <body>
-<div id="embed" class="panel compact" data-kind="group" data-version="{{.Version}}" data-decided="{{.Decided}}">
-{{if .Decided}}<p>Decision saved.</p>{{else}}
-<form id="group-form" method="post" action="/embed/form/bot-groups/{{.ID}}/reject">
+<div id="embed" class="panel compact"{{if .Bots}} data-bots{{end}} data-kind="group" data-version="{{.Version}}" data-decided="{{.Decided}}">
+{{if .Decided}}<p>Decision saved.</p>{{else if .NeedsProof}}{{template "needs-proof" .}}{{else}}{{template "framed-elsewhere" .}}
+<form id="group-form" {{.Form "reject"}}>
   <input type="hidden" name="token" value="{{.Token}}">
   <input type="hidden" name="version" value="{{.Version}}">
   <input type="hidden" name="theme" value="{{.Theme}}">
   <div class="compact-actions">
-    <button type="submit" data-action="reject">Not now</button>
-    <button type="submit" class="primary" data-action="approve" formaction="/embed/form/bot-groups/{{.ID}}/approve">Approve selected</button>
+    <button type="submit" data-action="reject" {{.Button "reject"}}>Not now</button>
+    <button type="submit" class="primary" data-action="approve" {{.FormButton "approve"}}>Approve selected</button>
   </div>
   {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
   <div style="max-height:88px;overflow:auto" aria-label="Bots to change">

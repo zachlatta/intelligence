@@ -363,10 +363,46 @@ func TestBotMCPResourceAndToolsCallProxy(t *testing.T) {
 		t.Fatalf("bob GET pdw resource = %d, want 404", rec.Code)
 	}
 
-	// 4. POST /api/bots/mcp/tools/call: intelligence allows only read-only query.
-	rec = call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"intelligence","name":"query","arguments":{"query":"SELECT 1 AS n"}}`, sameOriginFetch)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"rowCount":1`) {
-		t.Fatalf("intelligence query = %d %s", rec.Code, rec.Body)
+	// 4. POST /api/bots/mcp/tools/call: intelligence allows only the review card's own reads, exactly as
+	// they are written.
+	read := func(query string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{"server": "intelligence", "name": "query", "arguments": map[string]any{"query": query, "limit": 5000}})
+		return call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", string(body), sameOriginFetch)
+	}
+	const noRow = "11111111-2222-4333-8444-555555555555"
+	if len(reviewReads) != 8 {
+		t.Errorf("the card has %d reads, want 8", len(reviewReads))
+	}
+	for name := range reviewReads {
+		b, err := reviewReadFiles.ReadFile("ts/mcp_reads/" + name + ".sql")
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.Replace(string(b), "$ASK", "7", 1)
+		good := strings.Replace(text, "$ID", noRow, 1)
+		if rec := read(good); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"isError":false`) || !strings.Contains(rec.Body.String(), `"rowCount":0`) {
+			t.Errorf("%s = %d %s", name, rec.Code, rec.Body)
+		}
+		for what, changed := range map[string]string{
+			"no id":             text,
+			"an id that is not": strings.Replace(text, "$ID", "' OR true --", 1),
+			"a statement more":  good + "; SELECT 1",
+			"a comment more":    good + " -- x",
+			"another limit":     strings.Replace(good, "LIMIT 1", "LIMIT 100", 1),
+			"upper case":        strings.ToUpper(good),
+		} {
+			if changed == good {
+				continue
+			}
+			if rec := read(changed); rec.Code != http.StatusForbidden {
+				t.Errorf("%s with %s = %d, want 403", name, what, rec.Code)
+			}
+		}
+	}
+	for _, query := range []string{"", "SELECT 1 AS n", "SELECT id FROM sessions", "SELECT /* mcp-app:run */ body FROM bot_messages"} {
+		if rec := read(query); rec.Code != http.StatusForbidden {
+			t.Errorf("%q = %d, want 403", query, rec.Code)
+		}
 	}
 	rec = call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"intelligence","name":"propose_mutation","arguments":{}}`, sameOriginFetch)
 	if rec.Code != http.StatusForbidden {

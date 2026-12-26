@@ -36,6 +36,9 @@ type viewer struct {
 	pool         *pgxpool.Pool   // the account's read-only pool: its pages' or, for a key's or token's SQL, its SQL pool
 	reg          *fleet.Registry // reads through pool
 	legacyCookie *http.Cookie    // same token and expiry with the current cookie attributes
+
+	sessionExpires  time.Time // of a viewer signed in by the session cookie
+	passwordChanged time.Time // of a viewer from a panel address
 }
 
 func (v viewer) actor() audit.Actor {
@@ -107,7 +110,7 @@ func (a *app) viewerOf(r *http.Request) (viewer, error) {
 	if clientAddr == "" {
 		clientAddr = session.ClientIP
 	}
-	v := viewer{acct: session.Account, sessionID: session.SessionID, device: device, clientAddr: clientAddr, pool: p, reg: fleet.New(p)}
+	v := viewer{acct: session.Account, sessionID: session.SessionID, device: device, clientAddr: clientAddr, pool: p, reg: fleet.New(p), sessionExpires: session.ExpiresAt}
 	if session.CreatedFromPath == "" && r.Method == http.MethodGet {
 		v.legacyCookie = sessionCookieFor(c.Value, session.ExpiresAt)
 	}
@@ -151,6 +154,7 @@ func (a *app) page(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 			// with the original expiry so subsequent external links work.
 			http.SetCookie(w, v.legacyCookie)
 		}
+		a.issuePanelProof(w, r, v)
 		response := a.answersWithPage(w, r, v)
 		h(v)(w, r)
 		if navigated(r) {
@@ -272,6 +276,7 @@ func (a *app) signedIn(w http.ResponseWriter, r *http.Request) (viewer, bool) {
 		return v, false
 	}
 	actAs(r, v.acct.ID, v.actor())
+	a.issuePanelProof(w, r, v)
 	return v, true
 }
 
@@ -442,6 +447,7 @@ func (a *app) signOut(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", MaxAge: -1, HttpOnly: true, Secure: true,
 		SameSite: http.SameSiteLaxMode})
+	clearPanelProof(w)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -476,6 +482,7 @@ func (a *app) changePassword(v viewer) http.HandlerFunc {
 			accountError(w, err)
 			return
 		}
+		clearPanelProof(w)
 		if !a.startBrowserSession(w, r, v.acct, "/account") {
 			return
 		}

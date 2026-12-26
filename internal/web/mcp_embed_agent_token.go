@@ -87,6 +87,7 @@ type embedAgentTokenGrant struct {
 type embedChoice struct{ Value, Label string }
 
 type embedAgentTokenPageData struct {
+	panelControls
 	CanRevoke                       bool
 	Compact                         bool
 	State, Theme, Username, TokenID string
@@ -276,7 +277,17 @@ func (a *app) fillEmbedAgentToken(r *http.Request, v viewer, t workflow.AgentTok
 	data.Unfamiliar = unfamiliar
 	data.Pending = data.Status == "pending"
 	data.CanRevoke = v.sessionID != "" && (data.Status == "approved" || data.Status == "active")
-	if data.Pending || data.CanRevoke {
+	var decisions []string
+	switch {
+	case data.CanRevoke:
+		decisions = []string{"revoke"}
+	case data.Pending && len(unfamiliar) > 0:
+		decisions = []string{"deny"}
+	case data.Pending:
+		decisions = []string{"approve", "deny"}
+	}
+	data.panelControls = a.controls(r, v, "agent-tokens", t.ID, data.Version, decisions...)
+	if len(decisions) > 0 && !data.NeedsProof {
 		data.Token = tok
 		a.embedAgentTokenChoices(r, v, t, data)
 	}
@@ -381,8 +392,9 @@ func agentTokenEmbedError(code string) string {
 // post from the panel with the presigned token, the version shown and any narrowing (scope,
 // scopeValue, actions, workflows, launchRepos, ttl; each *Shown field says the panel showed that
 // choice, so an empty one is the owner's) and note, answered with a 303 back to the panel. Like
-// the other mutations' panels it never asks for the account password: the presigned link, the
-// native-form origin checks and the version shown are what it takes.
+// the other mutations' panels it never asks for the account password. In another app's panel the
+// presigned link, the native-form origin checks and the version shown are what it takes. A panel in
+// Bots also needs the proof cookie of the signed-in browser and the form's one-time token.
 func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -407,6 +419,13 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 			writeEmbedTokenError(w, err)
 			return
 		}
+		if action == "revoke" && v.sessionID == "" {
+			http.Error(w, "revoke requires Bots", http.StatusForbidden)
+			return
+		}
+		if !a.usePanelAction(w, r, v, "agent-tokens", id, r.PostForm.Get("version"), action) {
+			return
+		}
 		ctx := r.Context()
 		back := func(key, value string) {
 			http.Redirect(w, r, embedRedirectURL("/embed/agent-tokens/"+id, tok, r.PostForm.Get("theme"), keepCompact(r, url.Values{key: {value}})), http.StatusSeeOther)
@@ -417,10 +436,6 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 			}
 		}
 		if action == "revoke" {
-			if v.sessionID == "" {
-				http.Error(w, "revoke requires Bots", http.StatusForbidden)
-				return
-			}
 			if err := a.wf.RevokeLiveAgentToken(ctx, v.acct.ID, id, agentTokenBy(v.acct), r.PostForm.Get("version")); err != nil {
 				panelConflict(w)
 				return

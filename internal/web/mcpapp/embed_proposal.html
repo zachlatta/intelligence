@@ -74,6 +74,7 @@ button {
   padding: 6px 12px; border: 1px solid var(--i-control); background: transparent; color: var(--i-fg);
 }
 input::placeholder, textarea::placeholder { color: var(--i-muted); opacity: 1; }
+a { color: var(--i-info); }
 button:disabled { opacity: .5; cursor: default; }
 button.primary { background: var(--i-primary); color: var(--i-primary-fg); border-color: var(--i-primary); }
 button.danger { color: var(--i-bad); border-color: var(--i-bad); }
@@ -93,9 +94,17 @@ details.compact-more > summary::-webkit-details-marker { display: none; }
 details.compact-more[open] > summary { margin-bottom: 6px; }
 </style>
 </head>
-{{end}}{{template "embedhead" .}}
+{{end}}{{define "needs-proof"}}
+  <p class="muted" id="needs-proof">To decide here, open this request in your signed-in browser.</p>
+  <p class="actions"><a href="{{.ReviewPage}}" target="_blank" rel="noopener" data-action="open">Open in Intelligence</a></p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{end}}{{define "framed-elsewhere"}}{{if .Bots}}
+  <div data-framed>
+    <p class="muted">To decide this, open the request in Intelligence.</p>
+    <p class="actions"><a href="{{.ReviewPage}}" target="_blank" rel="noopener" data-action="open">Open in Intelligence</a></p>
+  </div>{{end}}{{end}}{{template "embedhead" .}}
 <body>
-<div id="embed" class="panel{{if .Compact}} compact{{end}}"
+<div id="embed" class="panel{{if .Compact}} compact{{end}}"{{if .Bots}} data-bots{{end}}
   data-state="{{.State}}"
   data-proposal-id="{{.ProposalID}}"
   data-revision="{{.Revision}}"
@@ -112,15 +121,16 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
 {{else if eq .State "not-found"}}
   <p class="muted">Proposal not found in {{.Username}}’s account.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
-{{else if .CanUndo}}
-  <form method="post" data-native action="/embed/form/workflow-proposals/{{.ProposalID}}/undo">
+{{else if .NeedsProof}}{{template "needs-proof" .}}
+{{else if .CanUndo}}{{template "framed-elsewhere" .}}
+  <form data-native {{.Form "undo"}}>
     <input type="hidden" name="token" value="{{.Token}}">
     <input type="hidden" name="revision" value="{{.Revision}}">
     <input type="hidden" name="compact" value="1">
-    <button type="submit" data-action="undo">Undo</button>
+    <button type="submit" data-action="undo" {{.Button "undo"}}>Undo</button>
   </form>
   <p id="err" role="alert">{{.Error}}</p>
-{{else if and .Compact .Pending}}
+{{else if and .Compact .Pending}}{{template "framed-elsewhere" .}}
   {{if .SecretSlots}}
   <div class="slots">
     {{if not .SecretsConfigured}}
@@ -142,20 +152,20 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
   {{end}}
   {{with .HostWarning}}<p class="status-bad" id="host-warning">{{.}}</p>{{end}}
   <div class="compact-actions">
-    <form id="reject-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/reject">
+    <form id="reject-form" class="action-form" {{.Form "reject"}}>
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="compact" value="1">
       <input type="hidden" name="revision" value="{{.Revision}}">
-      <button type="submit" data-action="reject">Not now</button>
+      <button type="submit" data-action="reject" {{.Button "reject"}}>Not now</button>
     </form>
-    <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/approve">
+    <form id="approve-form" class="action-form" {{.Form "approve"}}>
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="compact" value="1">
       <input type="hidden" name="revision" value="{{.Revision}}">
       {{if .HostWarning}}<input type="hidden" name="acceptNoLogins" value="true">{{end}}
-      <button type="submit" class="primary" data-action="approve">Approve</button>
+      <button type="submit" class="primary" data-action="approve" {{.Button "approve"}}>Approve</button>
     </form>
   </div>
   <details class="compact-more">
@@ -163,7 +173,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
     <input id="reject-reason" class="reject-reason" name="reason" form="reject-form" type="text" placeholder="Optional reason if declining" aria-label="Optional reason">
   </details>
   <p id="err" class="error" role="alert">{{.Error}}</p>
-{{else if .Pending}}
+{{else if .Pending}}{{template "framed-elsewhere" .}}
   <div class="row">
     <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if eq .Operation "run"}}Approving starts one run.{{else if or (eq .Operation "bot_create") (eq .Operation "bot_update") (eq .Operation "bot_delete") (eq .Operation "bot_unarchive")}}Approving applies this bot change.{{else if .Post}}Approving posts this message in your name. It cannot be undone.{{else}}Approving applies this workflow change.{{end}}</p>
   </div>
@@ -221,18 +231,18 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
   {{end}}
   {{with .HostWarning}}<p class="status-bad" id="host-warning">{{.}}</p>{{end}}
   <div class="actions">
-    <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/approve">
+    <form id="approve-form" class="action-form" {{.Form "approve"}}>
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="revision" value="{{.Revision}}">
       {{if .HostWarning}}<input type="hidden" name="acceptNoLogins" value="true">{{end}}
-      <button type="submit" class="primary" data-action="approve">Approve</button>
+      <button type="submit" class="primary" data-action="approve" {{.Button "approve"}}>Approve</button>
     </form>
-    <form id="reject-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/reject">
+    <form id="reject-form" class="action-form" {{.Form "reject"}}>
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="revision" value="{{.Revision}}">
-      <button type="submit" class="danger" data-action="reject">Reject</button>
+      <button type="submit" class="danger" data-action="reject" {{.Button "reject"}}>Reject</button>
     </form>
     <input id="reject-reason" class="reject-reason" name="reason" form="reject-form" type="text" placeholder="Rejection reason (optional)" aria-label="Rejection reason (optional)">
   </div>

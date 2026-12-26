@@ -66,6 +66,7 @@ func parseAsk(raw string) int64 {
 }
 
 type embedSignoffPageData struct {
+	panelControls
 	Compact                        bool
 	State, Theme, Username, RunID  string
 	Ask                            int64
@@ -184,7 +185,12 @@ func (a *app) embedSignoffPage(w http.ResponseWriter, r *http.Request) {
 			data.SecretsConfigured = a.cfg.SecretBox != nil
 			data.Version = s.Version()
 			data.Decide = s.Decidable()
+			var decisions []string
 			if data.Decide {
+				decisions = []string{workflow.SignoffInlineApprove, workflow.SignoffInlineReply}
+			}
+			data.panelControls = a.controls(r, vw, "signoffs", id, data.Version, decisions...)
+			if data.Decide && !data.NeedsProof {
 				data.Token = tok
 			}
 			switch d := r.URL.Query().Get("decided"); d {
@@ -266,6 +272,9 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 		v, err := a.embedViewerFor(r, signoffScope(ask), id, tok)
 		if err != nil {
 			writeEmbedTokenError(w, err)
+			return
+		}
+		if !a.usePanelAction(w, r, v, "signoffs", id, version, action) {
 			return
 		}
 		ctx := r.Context()

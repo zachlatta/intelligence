@@ -13,6 +13,12 @@ interface Window {
   webkitAudioContext?: typeof AudioContext;
 }
 
+/** A read of the review card, imported as text (ts/mcp_app.ts). */
+declare module "*.sql" {
+  const text: string;
+  export default text;
+}
+
 /** Set by localtime.ts: formats instants in the reader's zone and localizes added content. */
 declare var localTime:
   | {

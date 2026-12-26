@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -75,11 +76,17 @@ func TestBotsPanelStreamAuthentication(t *testing.T) {
 	}
 }
 
-type waitingCardSeeder struct{ *webtest.WaitingCards }
+// waitingCardSeeder also holds what a signed-in browser does: its proof cookie, and the form token of
+// each decision on the panels it read last.
+type waitingCardSeeder struct {
+	*webtest.WaitingCards
+	proof *http.Cookie
+	once  map[string]string
+}
 
 func waitingCardServer(t *testing.T) *waitingCardSeeder {
 	t.Helper()
-	return &waitingCardSeeder{webtest.NewWaitingCards(t, func(url string) http.Handler {
+	return &waitingCardSeeder{once: map[string]string{}, WaitingCards: webtest.NewWaitingCards(t, func(url string) http.Handler {
 		h, _ := dbServerWithPublicURL(t, url, func(c *Config) { c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!") })
 		return h
 	})}
@@ -119,6 +126,35 @@ func (s *waitingCardSeeder) cardCounts(t *testing.T) map[string]float64 {
 	return out
 }
 
+// proofCookie is the cookie the Bots page gives the signed-in browser.
+func (s *waitingCardSeeder) proofCookie(t *testing.T) *http.Cookie {
+	t.Helper()
+	if s.proof == nil {
+		s.proof = proofCookieOf(get(t, s.Handler, "/bots", nil))
+		if s.proof == nil {
+			t.Fatal("the Bots page gave no proof cookie")
+		}
+	}
+	return s.proof
+}
+
+func proofCookieOf(rec *httptest.ResponseRecorder) *http.Cookie {
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == panelProofCookie {
+			return c
+		}
+	}
+	return nil
+}
+
+var onceRe = regexp.MustCompile(`data-action="([a-z-]+)"[^>]* name="once" value="([^"]+)"`)
+
+func (s *waitingCardSeeder) keepOnce(path, id, body string) {
+	for _, m := range onceRe.FindAllStringSubmatch(body, -1) {
+		s.once[path+"/"+id+"/"+m[1]] = m[2]
+	}
+}
+
 // reviewPanel opens the same address a signed-in browser receives and reads the version in the form.
 func (s *waitingCardSeeder) reviewPanel(t *testing.T, path, id string) (string, url.Values) {
 	t.Helper()
@@ -129,6 +165,28 @@ func (s *waitingCardSeeder) reviewPanel(t *testing.T, path, id string) (string, 
 	if _, ok := a.signedIn(httptest.NewRecorder(), r); !ok {
 		t.Fatal("no session")
 	}
+	address := s.address(t, r, path, id)
+	u, err := url.Parse(address)
+	if err != nil {
+		t.Fatal("bad address")
+	}
+	page := call(t, anon(s.Handler), "GET", u.RequestURI()+"&compact=1", "", nil, s.proofCookie(t))
+	field := "version"
+	if path == "workflow-proposals" {
+		field = "revision"
+	}
+	version := regexp.MustCompile(`name="` + field + `" value="([^"]+)"`).FindStringSubmatch(page.Body.String())
+	if len(version) != 2 || page.Code != 200 {
+		t.Fatalf("%s: no %s on panel (%d)", path, field, page.Code)
+	}
+	s.keepOnce(path, id, page.Body.String())
+	return u.RequestURI(), url.Values{"token": {u.Query().Get("token")}, field: {version[1]}}
+}
+
+// address is the panel address the server signs for r's viewer.
+func (s *waitingCardSeeder) address(t *testing.T, r *http.Request, path, id string) string {
+	t.Helper()
+	a := s.Handler.(*testServer).srv
 	var address string
 	switch path {
 	case "workflow-proposals":
@@ -146,26 +204,22 @@ func (s *waitingCardSeeder) reviewPanel(t *testing.T, path, id string) (string, 
 		}
 		address = a.groupURL(r, s.AccountID, id, members)
 	}
-	u, err := url.Parse(address)
-	if err != nil {
-		t.Fatal("bad address")
-	}
-	page := call(t, anon(s.Handler), "GET", u.RequestURI()+"&compact=1", "", nil)
-	field := "version"
-	if path == "workflow-proposals" {
-		field = "revision"
-	}
-	version := regexp.MustCompile(`name="` + field + `" value="([^"]+)"`).FindStringSubmatch(page.Body.String())
-	if len(version) != 2 || page.Code != 200 {
-		t.Fatalf("%s: no %s on panel (%d)", path, field, page.Code)
-	}
-	return u.RequestURI(), url.Values{"token": {u.Query().Get("token")}, field: {version[1]}}
+	return address
 }
 
 func (s *waitingCardSeeder) submitPanel(t *testing.T, path, id, action string, form url.Values, want int) string {
 	t.Helper()
 	headers := map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}
-	rec := call(t, anon(s.Handler), "POST", "/embed/form/"+path+"/"+id+"/"+action, form.Encode(), headers)
+	var cookies []*http.Cookie
+	if strings.HasPrefix(form.Get("token"), "b1.") {
+		cookies = append(cookies, s.proofCookie(t))
+		if !form.Has("once") {
+			form = maps.Clone(form)
+			form.Set("once", s.once[path+"/"+id+"/"+action])
+		}
+	}
+	rec := call(t, anon(s.Handler), "POST", "/embed/form/"+path+"/"+id+"/"+action, form.Encode(), headers, cookies...)
+	s.keepOnce(path, id, rec.Body.String())
 	if rec.Code != want || want == 303 && !strings.Contains(rec.Header().Get("Location"), "decided="+action) {
 		t.Errorf("%s/%s: status %d, want %d and the expected outcome", path, action, rec.Code, want)
 	}
@@ -188,8 +242,13 @@ func TestBotCardDecisionsAreCounted(t *testing.T) {
 		}
 		shown := form.Get(field)
 		form.Del(field)
-		s.submitPanel(t, path, id, action, form, 409)
+		want := 403
+		if path == "bot-groups" || path == "signoffs" {
+			want = 409 // the address itself is for one version
+		}
+		s.submitPanel(t, path, id, action, form, want)
 		form.Set(field, shown)
+		s.reviewPanel(t, path, id)
 		form.Set("unexpected", "yes")
 		s.submitPanel(t, path, id, action, form, 400)
 		form.Del("unexpected")
@@ -295,6 +354,7 @@ func TestBotCardGroupAndDoubleSubmission(t *testing.T) {
 	_, form := s.reviewPanel(t, "bot-groups", ids[0])
 	form["selected"] = []string{ids[0], "11111111-2222-4333-8444-555555555555"}
 	s.submitPanel(t, "bot-groups", ids[0], "approve", form, 400)
+	s.reviewPanel(t, "bot-groups", ids[0])
 	form["selected"] = ids[:]
 	if _, err := s.DB.Owner.Exec(t.Context(), "UPDATE workflow_proposals SET revision=revision+1 WHERE id=$1", ids[1]); err != nil {
 		t.Fatal(err)
@@ -312,10 +372,11 @@ func TestBotCardGroupAndDoubleSubmission(t *testing.T) {
 	run := s.Card(t, "run", "short", "")
 	_, form = s.reviewPanel(t, "workflow-proposals", run.ID)
 	form.Set("revision", "2")
-	s.submitPanel(t, "workflow-proposals", run.ID, "approve", form, 409)
+	s.submitPanel(t, "workflow-proposals", run.ID, "approve", form, 403)
 	form.Set("revision", "1")
+	s.reviewPanel(t, "workflow-proposals", run.ID)
 	s.submitPanel(t, "workflow-proposals", run.ID, "approve", form, 303)
-	s.submitPanel(t, "workflow-proposals", run.ID, "approve", form, 409)
+	s.submitPanel(t, "workflow-proposals", run.ID, "approve", form, 403)
 	if s.SQL(t, "SELECT count(*)::text FROM workflow_proposal_events WHERE proposal_id=$1 AND kind='approved'", run.ID) != "1" {
 		t.Fatal("expected one approval")
 	}
@@ -385,11 +446,11 @@ func TestBotCardScheduleState(t *testing.T) {
 		t.Fatalf("edit schedule: %d %s", rec.Code, rec.Body)
 	}
 	page, form := s.reviewPanel(t, path, id)
-	rec := call(t, anon(s.Handler), "GET", page+"&compact=1", "", nil)
+	rec := call(t, anon(s.Handler), "GET", page+"&compact=1", "", nil, s.proofCookie(t))
 	if strings.Contains(rec.Body.String(), `data-action="delete"`) || !strings.Contains(rec.Body.String(), `data-action="open"`) {
 		t.Fatal("an edited schedule should open in Intelligence")
 	}
-	s.submitPanel(t, path, id, "delete", form, 409)
+	s.submitPanel(t, path, id, "delete", form, 403) // it offers no such decision
 }
 
 func TestBotCardMCPIdentity(t *testing.T) {

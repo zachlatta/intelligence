@@ -729,8 +729,7 @@ describe("in a page", () => {
     for (const [how, leave] of [
       ["Latest", (el) => el.querySelector<HTMLButtonElement>("[data-to-end]")?.click()],
       ["a message sent", () => void engine.send("chief", TH, "Sent from there", [])],
-      ["a message the card sends", (_, say) => say({ jsonrpc: "2.0", id: 1, method: "ui/message", params: { text: "Sent from the card" } })],
-    ] as [string, (el: HTMLElement, say: (data: unknown) => void) => void][]) {
+    ] as [string, (el: HTMLElement) => void][]) {
       test(`a card someone types in keeps its frame on leaving an old part of the chat by ${how}, ${copy ? "with" : "without"} a saved copy`, async () => {
         const asks = (over: Record<string, unknown> = {}): BotStreamMessage => msg(5, { turnId: "t-old", cards: [card("c", { status: "asks", ...over })] });
         // the copy is from before the card came
@@ -752,7 +751,7 @@ describe("in a page", () => {
         say({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
         const results = (): number => told.filter((m) => m.method === "ui/notifications/tool-result").length;
 
-        flushSync(() => leave(el, say));
+        flushSync(() => leave(el));
         expect(shown().updating).toBe(copy ? true : undefined);
         expect([frame(el, "c") === live, live.isConnected, usable(live), results()]).toEqual([true, true, !copy, 1]); // held while the copy shows, as every card in one
         flushSync(() => come(last(), [msg(4), asks(), msg(6), msg(7), msg(8)]));

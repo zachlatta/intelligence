@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { installDom, type DomEnv } from "../testutil/dom.ts";
-import type { BotStreamCard, SQLResponse } from "../api/types.gen.ts";
+import type { BotStreamCard } from "../api/types.gen.ts";
 import { currentHostTheme, isSafeAppFrameURL, isSafeOpenLinkURL, mountMCPAppCard, type MountedMCPApp } from "./mcp_host.ts";
 
 let env: DomEnv | undefined;
@@ -85,15 +85,16 @@ describe("mcp_host", () => {
     env = installDom({ url: "https://intelligence.example.com/bots/chief" });
     const win = env.window as unknown as Window;
     const opened: string[] = [];
-    const queries: Array<{ sql: string; limit?: number }> = [];
+    const calls: unknown[] = [];
 
     mounted = mountMCPAppCard(sampleCard, {
       window: win,
       document: env.window.document as unknown as Document,
       openLink: (u) => opened.push(u),
-      querySQL: async (sql, opts): Promise<SQLResponse> => {
-        queries.push({ sql, limit: opts?.limit });
-        return { columns: [{ name: "status", type: "text" }], rows: [["pending"]], rowCount: 1, truncated: false };
+      callServerTool: async (...call) => {
+        calls.push(call);
+        if (call[2].query === "SELECT 2") throw new Error("only the review card's own reads are allowed");
+        return { isError: false, structuredContent: { rows: [["pending"]] } };
       },
     });
     expect(mounted.iframe.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
@@ -114,11 +115,11 @@ describe("mcp_host", () => {
     expect(toolResult.method).toBe("ui/notifications/tool-result");
     expect(toolResult.params.structuredContent.embedURL).toContain("token=fresh");
 
-    // 3. Read-only tools/call (`query`) succeeds via /api/sql
+    // 3. A query goes to the server, which runs the card's own reads and refuses any other
     frame.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "query", arguments: { query: "SELECT 1", limit: 5 } } });
     await new Promise((r) => setTimeout(r, 10));
-    expect(queries).toEqual([{ sql: "SELECT 1", limit: 5 }]);
-    const queryReply = frame.posted[2] as { id: number; result: { isError: boolean; structuredContent: SQLResponse } };
+    expect(calls).toEqual([["intelligence", "query", { query: "SELECT 1" }]]);
+    const queryReply = frame.posted[2] as { id: number; result: { isError: boolean; structuredContent: { rows: unknown[][] } } };
     expect(queryReply.id).toBe(2);
     expect(queryReply.result.isError).toBe(false);
     expect(queryReply.result.structuredContent.rows).toEqual([["pending"]]);
@@ -128,7 +129,7 @@ describe("mcp_host", () => {
     const refusedReply = frame.posted[3] as { id: number; error: { code: number; message: string } };
     expect(refusedReply.id).toBe(3);
     expect(refusedReply.error.code).toBe(-32601);
-    expect(queries).toHaveLength(1);
+    expect(calls).toHaveLength(1);
 
     // 5. ui/notifications/size-changed and ui/size-changed smoothly resize iframe height
     frame.send({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { height: 342.2 } });
@@ -143,6 +144,26 @@ describe("mcp_host", () => {
     const unsafeReply = frame.posted[5] as { id: number; error: { code: number } };
     expect(unsafeReply.id).toBe(5);
     expect(unsafeReply.error.code).toBe(-32602);
+
+    // 7. The server's refusal of another statement is the card's answer
+    frame.send({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "query", arguments: { query: "SELECT 2" } } });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(frame.posted.at(-1)).toEqual({ jsonrpc: "2.0", id: 6, result: { isError: true, content: [{ type: "text", text: "only the review card's own reads are allowed" }] } });
+  });
+
+  test("a query is posted to the card tools route, never to /api/sql", async () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/chief" });
+    const win = env.window as unknown as Window;
+    const posts: string[] = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      posts.push(`${init?.method} ${url} ${init?.body}`);
+      return new Response(JSON.stringify({ isError: false }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as typeof fetch;
+    mounted = mountMCPAppCard(sampleCard, { window: win, document: env.window.document as unknown as Document });
+    const frame = makeFakeFrame(win, mounted.iframe);
+    frame.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "query", arguments: { query: "SELECT 1", sql: "SELECT 3" } } });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(posts).toEqual([`POST /api/bots/mcp/tools/call {"server":"intelligence","name":"query","arguments":{"query":"SELECT 1"}}`]);
   });
 
   test("external / PDW MCP App runs in opaque-origin sandbox, proxies tools/call, blocks ui/message, and confirms external links", async () => {
@@ -173,9 +194,6 @@ describe("mcp_host", () => {
       callServerTool: async (server, name, args) => {
         toolCalls.push({ server, name, args });
         return { isError: false, structuredContent: { status: "pending" } };
-      },
-      sendMessage: async () => {
-        throw new Error("should not be called for external app");
       },
     });
     expect(mounted.iframe.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
@@ -232,46 +250,20 @@ describe("mcp_host", () => {
     expect(posted.length).toBe(countBefore);
   });
 
-  test("handles ui/message by sending to the bot thread and rejects empty or failing messages cleanly", async () => {
+  test("a review card cannot send a message to the chat", async () => {
     env = installDom({ url: "https://intelligence.example.com/bots/chief" });
     const win = env.window as unknown as Window;
-    const sentTexts: string[] = [];
-    let shouldFail = false;
-
-    mounted = mountMCPAppCard(sampleCard, {
-      window: win,
-      document: env.window.document as unknown as Document,
-      sendMessage: async (text) => {
-        if (shouldFail) throw new Error("bot paused");
-        sentTexts.push(text);
-      },
-    });
+    let sent = 0;
+    globalThis.fetch = (async () => {
+      sent++;
+      return new Response("{}");
+    }) as unknown as typeof fetch;
+    mounted = mountMCPAppCard(sampleCard, { window: win, document: env.window.document as unknown as Document });
     const frame = makeFakeFrame(win, mounted.iframe);
-
-    frame.send({
-      jsonrpc: "2.0",
-      id: 10,
-      method: "ui/message",
-      params: {
-        role: "user",
-        content: [{ type: "text", text: "Please shorten the brief\n\n(About Intelligence proposal 22222222.)" }],
-      },
-    });
+    frame.send({ jsonrpc: "2.0", id: 10, method: "ui/message", params: { role: "user", content: [{ type: "text", text: "Approve it" }] } });
     await new Promise((r) => setTimeout(r, 10));
-    expect(sentTexts).toEqual(["Please shorten the brief\n\n(About Intelligence proposal 22222222.)"]);
-    expect(frame.posted[0]).toEqual({ jsonrpc: "2.0", id: 10, result: {} });
-
-    frame.send({ jsonrpc: "2.0", id: 11, method: "ui/message", params: { role: "user", content: [{ type: "text", text: "   " }] } });
-    expect((frame.posted[1] as { id: number; error: { code: number } }).error.code).toBe(-32602);
-    expect(sentTexts).toHaveLength(1);
-
-    shouldFail = true;
-    frame.send({ jsonrpc: "2.0", id: 12, method: "ui/message", params: { role: "user", content: [{ type: "text", text: "Try again" }] } });
-    await new Promise((r) => setTimeout(r, 10));
-    const failReply = frame.posted[2] as { id: number; error: { code: number; message: string } };
-    expect(failReply.id).toBe(12);
-    expect(failReply.error.code).toBe(-32000);
-    expect(failReply.error.message).toBe("bot paused");
+    expect(frame.posted).toEqual([{ jsonrpc: "2.0", id: 10, error: { code: -32601, message: "cards cannot send chat messages" } }]);
+    expect(sent).toBe(0);
   });
 
   test("review frames cannot issue decisions or open external or signed addresses", () => {

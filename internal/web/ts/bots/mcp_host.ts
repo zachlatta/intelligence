@@ -5,8 +5,9 @@
 // - Every MCP App runs inside a sandboxed iframe loaded from same-origin
 //   /api/bots/mcp/resource?server=...&uri=... (backed by standard MCP resources/read).
 // - First-party Intelligence MCP App (ui://intelligence/review) runs with
-//   sandbox="allow-scripts allow-forms" and proxies read-only `query` tools/call
-//   via the owner's read-only /api/sql endpoint.
+//   sandbox="allow-scripts allow-forms". Its `query` tools/call goes to POST
+//   /api/bots/mcp/tools/call too, which runs only the card's own fixed reads (ts/mcp_reads).
+// - No MCP App posts to the chat: ui/message is refused.
 // - External / PDW MCP Apps run in an opaque-origin sandbox (sandbox="allow-scripts allow-forms",
 //   no allow-same-origin) and proxy tools/call through POST /api/bots/mcp/tools/call, which
 //   enforces server-side app-visible read-only tool allowlisting.
@@ -15,8 +16,8 @@
 // - The Outliner's proposal card is not an MCP App and shares none of the above but the link check:
 //   mountOutlinerCard, at the end, has its rules.
 
-import { fetchJSON, querySQL } from "../api/client";
-import type { BotStreamCard, SQLResponse } from "../api/types.gen";
+import { fetchJSON } from "../api/client";
+import type { BotStreamCard } from "../api/types.gen";
 
 export const MCP_APPS_PROTOCOL = "2026-01-26";
 const MIN_FRAME_HEIGHT = 40;
@@ -112,11 +113,9 @@ export function currentHostTheme(doc: Document = document, win: Window = window)
 }
 
 export interface MCPAppHostOptions {
-  querySQL?: (query: string, opts?: { limit?: number; redirectOnUnauthorized?: boolean }) => Promise<SQLResponse>;
   callServerTool?: (server: string, name: string, args: Obj) => Promise<Obj>;
   openLink?: (url: string) => void;
   confirmOpenLink?: (url: string) => boolean;
-  sendMessage?: (text: string) => Promise<void>;
   renew?: () => void;
   onUse?: (active: boolean) => void;
   onDecision?: (outcome: "confirm" | "reject", key: string) => void;
@@ -131,23 +130,6 @@ const FIRST_PARTY_REVIEW_APP_URL =
 
 function isFirstPartyReviewApp(card: BotStreamCard): boolean {
   return card.server === FIRST_PARTY_SERVER && card.resourceUri === FIRST_PARTY_REVIEW_URI && card.appUrl === FIRST_PARTY_REVIEW_APP_URL;
-}
-
-function extractUIMessageText(params: Obj): string {
-  const parts: string[] = [];
-  const content = params.content;
-  if (Array.isArray(content)) {
-    for (const item of content) {
-      if (isObj(item) && item.type === "text" && typeof item.text === "string" && item.text.trim()) {
-        parts.push(item.text.trim());
-      }
-    }
-  } else if (typeof content === "string" && content.trim()) {
-    parts.push(content.trim());
-  } else if (typeof params.text === "string" && params.text.trim()) {
-    parts.push(params.text.trim());
-  }
-  return parts.join("\n").trim();
 }
 
 /**
@@ -196,7 +178,6 @@ export interface MountedMCPApp {
 export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {}): MountedMCPApp {
   const win = opts.window ?? window;
   const doc = opts.document ?? document;
-  const runSQL = opts.querySQL ?? querySQL;
   const callServerTool =
     opts.callServerTool ??
     (async (server: string, name: string, args: Obj): Promise<Obj> => {
@@ -332,31 +313,9 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
         if (id !== undefined) replyResult(id, {});
         return;
       }
-      case "ui/message": {
-        // Only first-party ui://intelligence/review apps may post to the owner's bot thread.
-        if (!firstParty) {
-          if (id !== undefined) replyError(id, -32601, "ui/message is only available to first-party apps");
-          return;
-        }
-        const text = extractUIMessageText(params);
-        if (!text) {
-          if (id !== undefined) replyError(id, -32602, "message text is required");
-          return;
-        }
-        if (!opts.sendMessage) {
-          if (id !== undefined) replyError(id, -32601, "chat messaging is unavailable");
-          return;
-        }
-        void opts.sendMessage(text)
-          .then(() => {
-            if (id !== undefined) replyResult(id, {});
-          })
-          .catch((err: unknown) => {
-            const message = err instanceof Error ? err.message : String(err);
-            if (id !== undefined) replyError(id, -32000, message || "could not send message");
-          });
+      case "ui/message":
+        if (id !== undefined) replyError(id, -32601, "cards cannot send chat messages");
         return;
-      }
       case "intelligence/panel-activity":
         if (firstParty) {
           if (params.renew === true) {
@@ -401,26 +360,14 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
             if (id !== undefined) replyError(id, -32601, "only read-only query tool is allowed");
             return;
           }
-          const sql = typeof args.query === "string" ? args.query : typeof args.sql === "string" ? args.sql : "";
-          const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
-          void runSQL(sql, { limit, redirectOnUnauthorized: true })
+          const query = typeof args.query === "string" ? args.query : "";
+          void callServerTool(FIRST_PARTY_SERVER, "query", { query })
             .then((res) => {
-              if (id !== undefined) {
-                replyResult(id, {
-                  isError: false,
-                  structuredContent: res,
-                  content: [{ type: "text", text: JSON.stringify(res) }],
-                });
-              }
+              if (id !== undefined) replyResult(id, res);
             })
             .catch((err: unknown) => {
               const text = err instanceof Error ? err.message : String(err);
-              if (id !== undefined) {
-                replyResult(id, {
-                  isError: true,
-                  content: [{ type: "text", text }],
-                });
-              }
+              if (id !== undefined) replyResult(id, { isError: true, content: [{ type: "text", text }] });
             });
           return;
         }

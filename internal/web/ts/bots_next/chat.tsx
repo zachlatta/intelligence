@@ -227,13 +227,12 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const retry = useCallback((turnId: string) => engine.retryTurn(botId, turnId, paused), [engine, botId, paused]);
   const chat = useMemo(() => bot && { bot, threadId }, [bot, threadId]);
   const retryLabel = bot?.archived ? "" : paused ? "Resume and retry" : "Retry";
-  const sendFromCard = useCallback((text: string) => engine.send(botId, threadId, text, []), [engine, botId, threadId]);
 
   if (!bot || !chat) return null;
   const row = (i: Exclude<ChatItem, FoldItem>, key?: string): ReactNode => {
     const id = i.kind === "message" ? i.message.id : 0;
     return <Row key={key} chat={chat} item={i} saved={thread.updating === true && i.kind === "message" && Boolean(i.post || i.message.cards?.length)} highlighted={id > 0 && highlighted === id} find={id > 0 && linked === id ? find : ""} foundAt={id > 0 && linked === id ? open.n : 0}
-      send={sendFromCard} retry={retry} retryLabel={retryLabel} />;
+      retry={retry} retryLabel={retryLabel} />;
   };
   const main = threadId === bot.defaultThreadId;
   const goals = threadGoals(thread, threadId, main);

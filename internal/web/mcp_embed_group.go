@@ -60,7 +60,16 @@ func (a *app) embedGroup(w http.ResponseWriter, r *http.Request) {
 		writeEmbedTokenError(w, err)
 		return
 	}
+	action := r.PathValue("action")
+	if post && action != "approve" && action != "reject" {
+		http.NotFound(w, r)
+		return
+	}
+	if post && !a.usePanelAction(w, r, v, "bot-groups", id, version, action) {
+		return
+	}
 	data := struct {
+		panelControls
 		ID, Token, Theme, Version, Decided, Error string
 		Selected                                  map[string]bool
 		Members                                   []workflow.BotChange
@@ -78,13 +87,11 @@ func (a *app) embedGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		data.Members = group
+		if !post {
+			data.panelControls = a.controls(r, v, "bot-groups", id, version, "approve", "reject")
+		}
 	}
 	if post {
-		action := r.PathValue("action")
-		if action != "approve" && action != "reject" {
-			http.NotFound(w, r)
-			return
-		}
 		var seen []workflow.SeenProposal
 		for _, m := range data.Members {
 			if slices.Contains(args["selected"], m.ID) {
@@ -122,6 +129,7 @@ func (a *app) embedGroup(w http.ResponseWriter, r *http.Request) {
 			for _, m := range seen {
 				data.Selected[m.ID] = true
 			}
+			data.panelControls = a.controls(r, v, "bot-groups", id, version, "approve", "reject")
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(status)
 			_ = embedGroupTmpl.Execute(w, data)
@@ -148,6 +156,9 @@ func panelConflict(w http.ResponseWriter) {
 
 func panelFields(r *http.Request) bool {
 	common := "token theme compact"
+	if strings.HasPrefix(r.PostForm.Get("token"), "b1.") {
+		common += " " + panelActionField
+	}
 	fields := ""
 	switch {
 	case strings.HasPrefix(r.URL.Path, "/embed/form/workflow-proposals/"):

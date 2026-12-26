@@ -164,7 +164,8 @@ the decision buttons together. Choose **Show the whole request** to read a long 
 Every decision names the version shown. Each MCP tool puts the panel address in
 `structuredContent.embedURL`. Bots supplies its own address in
 `_meta["intelligence/review"].embedURL`, valid for 24 hours while the session is live and
-the password unchanged. In Bots you can tick a group of bot changes to decide together,
+the password unchanged. That address decides only in the signed-in browser it was made for; anywhere
+else it links to the request's own page. In Bots you can tick a group of bot changes to decide together,
 undo an applied change or confirm revocation of a live agent token.
 
 The card shows a proposal (operation, workflow, host, repo, summary, run brief, a definition diff
@@ -173,7 +174,7 @@ recommendation), and its live status. It reads only through `query` over the hos
 this token, polling for a while (and on Refresh). `workflow_prefill` results include `reviewURL`
 (the proposal's review page or the run page) next to `approvalURL` from `propose_mutation`. The
 card's Open in Intelligence button asks the host to open that page (`ui/open-link`); Send to chat
-posts the human's note into the conversation (`ui/message`).
+posts the human's note into the conversation (`ui/message`). In Bots the card has no Send to chat.
 
 The outer card calls no write tool itself (no approval, undo, sign-off or answer MCP tool exists).
 When `PUBLIC_URL` is configured, `propose_mutation` and proposal-targeted `workflow_prefill` return

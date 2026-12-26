@@ -864,6 +864,10 @@ func TestMCPReviewAppQueriesMatchTheSchema(t *testing.T) {
 	for _, m := range mcpAppSQLRe.FindAllStringSubmatch(mcpReviewAppHTML, -1) {
 		name := m[2]
 		found[name] = true
+		// In Bots the server runs these statements and no others.
+		if id := "11111111-2222-4333-8444-555555555555"; !isReviewRead(strings.NewReplacer(`\\`, `\`, "$ID", id, "$ASK", "7").Replace(strings.TrimSpace(m[1]))) {
+			t.Errorf("the server refuses the app's own %s query", name)
+		}
 		if len(ids[name]) == 0 {
 			t.Errorf("no fixture for the app's %s query", name)
 		}

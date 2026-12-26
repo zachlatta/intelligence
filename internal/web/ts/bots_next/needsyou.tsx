@@ -115,7 +115,7 @@ export function NeedsYou(): ReactNode {
       {groups?.map((group) => (
         <section key={group.cards[0]?.id} data-group-result aria-label="Recently decided bot changes" className="mt-2 rounded-[14px] border border-solid border-line bg-raised">
           {group.cards.map((card) => (
-            <McpApp key={card.id} card={card} saved={false} send={async () => { throw new Error("Open the chat to send a message."); }} />
+            <McpApp key={card.id} card={card} saved={false} />
           ))}
         </section>
       ))}
@@ -227,7 +227,7 @@ function Review({ need, saved, onUse }: { need: Need; saved: boolean; onUse?: (a
   return (
     <>
       {need.passReason && <p data-pass-reason className="m-0 px-3 pt-2 text-[12.5px] leading-snug text-fg-2 wrap-anywhere"><strong className="font-semibold text-fg">Passed to you:</strong> {need.passReason}</p>}
-      <McpApp onUse={onUse} key={need.card.id} saved={saved} card={need.card} send={async () => { throw new Error("Open the chat to send a message."); }} />
+      <McpApp onUse={onUse} key={need.card.id} saved={saved} card={need.card} />
     </>
   );
 }
@@ -316,8 +316,8 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
       {expandable && opened && <RunAnswer need={n} card={card} busy={busy} act={act} close={() => setOpened(false)} />}
       <div className="flex flex-wrap gap-2 empty:hidden">
         {["preview", "decide", "review"].includes(n.action) && (n.link
-          ? <Link to={parseRoute(new URL(n.link, location.origin))} className={quietPill}>Open</Link>
-          : <a data-review href={card} onClick={open} className={quietPill}>Open</a>)}
+          ? <Link to={parseRoute(new URL(n.link, location.origin))} label={`Open: ${n.text}`} className={quietPill}>Open</Link>
+          : <a data-review href={card} onClick={open} aria-label={`Open: ${n.text}`} className={quietPill}>Open</a>)}
         {n.action === "answer" && (n.kind === "goal"
           ? bot && <AnswerButton bot={bot} goal={{ id: n.id, threadId: n.threadId, title: n.text }} />
           : !opened && <button type="button" data-answer-run aria-label={`Answer: ${n.text}`} onClick={toggle} className={primaryPill}>Answer</button>)}

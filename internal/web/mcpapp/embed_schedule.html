@@ -1,6 +1,6 @@
 {{template "embedhead" .}}
 <body>
-<div id="embed" class="panel{{if .Compact}} compact{{end}}"
+<div id="embed" class="panel{{if .Compact}} compact{{end}}"{{if .Bots}} data-bots{{end}}
   data-kind="schedule"
   data-state="{{.State}}"
   data-schedule-id="{{.ScheduleID}}"
@@ -17,19 +17,20 @@
 {{else if eq .State "not-found"}}
   <p class="muted">Schedule not found in {{.Username}}’s account. It may have been deleted.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
-{{else if and .Compact .NeedsApproval}}
+{{else if .NeedsProof}}{{template "needs-proof" .}}
+{{else if and .Compact .NeedsApproval}}{{template "framed-elsewhere" .}}
   <div class="compact-actions">
     {{template "turnDownSchedule" .}}
-    <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-schedules/{{.ScheduleID}}/approve">
+    <form id="approve-form" class="action-form" {{.Form "approve"}}>
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="compact" value="1">
       <input type="hidden" name="version" value="{{.Version}}">
-      <button type="submit" class="primary" data-action="approve">Approve</button>
+      <button type="submit" class="primary" data-action="approve" {{.Button "approve"}}>Approve</button>
     </form>
   </div>
   <p id="err" class="error" role="alert">{{.Error}}</p>
-{{else if .NeedsApproval}}
+{{else if .NeedsApproval}}{{template "framed-elsewhere" .}}
   <div class="row">
     <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if .ModelAsked}}Approving changes only its model. It keeps running on the current one until then.{{else if .Staged}}Approving lets its agent start it: it stays paused until its host resumes it.{{else}}Approving lets it start a run at each slot.{{end}}</p>
   </div>
@@ -54,11 +55,11 @@
   </section>
   <div class="actions">
     {{template "turnDownSchedule" .}}
-    <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-schedules/{{.ScheduleID}}/approve">
+    <form id="approve-form" class="action-form" {{.Form "approve"}}>
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="version" value="{{.Version}}">
-      <button type="submit" class="primary" data-action="approve">Approve</button>
+      <button type="submit" class="primary" data-action="approve" {{.Button "approve"}}>Approve</button>
     </form>
   </div>
   <p id="err" class="error" role="alert">{{.Error}}</p>
@@ -75,13 +76,13 @@
 
 {{define "turnDownSchedule"}}
 {{if or .ModelAsked .CanDelete}}
-  <form data-native class="action-form" method="post" action="/embed/form/workflow-schedules/{{.ScheduleID}}/{{if .ModelAsked}}keep-model{{else}}delete{{end}}">
+  <form data-native class="action-form" {{if .ModelAsked}}{{.Form "keep-model"}}{{else}}{{.Form "delete"}}{{end}}>
     <input type="hidden" name="token" value="{{.Token}}">
     <input type="hidden" name="theme" value="{{.Theme}}">
     <input type="hidden" name="version" value="{{.Version}}">
     {{if .Compact}}<input type="hidden" name="compact" value="1">{{end}}
-    {{if .ModelAsked}}<button type="submit" data-action="keep-model">Keep current</button>
-    {{else}}<button type="submit" data-action="delete" data-confirm="Delete schedule?">{{if .Compact}}Delete{{else}}Turn down{{end}}</button>{{end}}
+    {{if .ModelAsked}}<button type="submit" data-action="keep-model" {{.Button "keep-model"}}>Keep current</button>
+    {{else}}<button type="submit" data-action="delete" data-confirm="Delete schedule?" {{.Button "delete"}}>{{if .Compact}}Delete{{else}}Turn down{{end}}</button>{{end}}
   </form>
 {{else}}
   <button type="button" data-action="open">Open in Intelligence</button>

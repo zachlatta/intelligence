@@ -7,6 +7,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+{{/* In the document, so that a page kept on a device has it too. No card can take its frame to another site. */ -}}
+<meta http-equiv="Content-Security-Policy" content="frame-src 'self'{{with .Outliner}} {{.}}{{end}}">
 <title>{{.Title}} · Intelligence</title>
 {{template "styles"}}
 <link rel="stylesheet" href="/bots_next.css">

@@ -119,11 +119,11 @@ func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
 	if skipped {
 		t.Skip(out)
 	}
-	t.Logf("bot chat MCP app browser approval passed (same-origin and cross-origin): %s", strings.TrimSpace(out))
-	for name, tokID := range map[string]string{"same-origin": tokSame, "cross-origin": tokCross} {
+	t.Logf("bot chat MCP app browser approval passed: %s", strings.TrimSpace(out))
+	for tokID, want := range map[string]string{tokSame: "approved", tokCross: "pending"} {
 		var status string
-		if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM agent_approval_tokens WHERE id = $1`, tokID).Scan(&status); err != nil || status != "approved" {
-			t.Errorf("%s token %s status = %q %v, want approved", name, tokID, status, err)
+		if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM agent_approval_tokens WHERE id = $1`, tokID).Scan(&status); err != nil || status != want {
+			t.Errorf("token %s status = %q %v, want %s", tokID, status, err, want)
 		}
 	}
 }
@@ -864,6 +864,36 @@ func TestBotChatPanelSessionBrowser(t *testing.T) {
 	}
 	if got := s.Decided(t, c); got != "ask" {
 		t.Errorf("an ended session decided: %s", got)
+	}
+}
+
+// TestBotsPanelProofBrowser runs testdata/bots_panel_proof_browser.py on a desktop and a phone: a panel
+// decides in the chat of the signed-in browser, once for a double tap, and its address decides nothing
+// in a program, another browser or another site's page.
+func TestBotsPanelProofBrowser(t *testing.T) {
+	t.Parallel()
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	for _, size := range []string{"desktop", "phone"} {
+		t.Run(size, func(t *testing.T) {
+			s := cardServer(t)
+			kept, tapped := s.Card(t, "run", "short", ""), s.Card(t, "workflow_change", "short", "")
+			s.Show(t, s.Bot(t, "inbox", "Reviews the garden."), []webtest.WaitingCard{kept})
+			s.Show(t, s.Bot(t, "other", "Reviews changes."), []webtest.WaitingCard{tapped})
+			skipped, out, err := runner.RunDriver(t.Context(), filepath.Join("testdata", "bots_panel_proof_browser.py"), s.BaseURL, "someone", webtest.Password, size, kept.ID, tapped.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if skipped {
+				t.Skip(out)
+			}
+			t.Log(strings.TrimSpace(out))
+			if got := s.Decided(t, kept); got != "pending" {
+				t.Errorf("the request that nobody decided is %s", got)
+			}
+			if got := s.Decided(t, tapped); got != "applied" {
+				t.Errorf("the request that was approved is %s", got)
+			}
+		})
 	}
 }
 

@@ -98,7 +98,7 @@ def posts(app, *but, to=""):
     return made
 
 
-READS = ("/api/sql", "/api/bots/[^/]+/read")
+READS = ("/api/sql", "/api/bots/[^/]+/read", "/api/bots/mcp/tools/call")
 
 
 RESTED = """limit => new Promise((done, fail) => {
@@ -3090,13 +3090,15 @@ def needs_fold(browser):
     expect(page.locator("[data-needs-count]")).to_have_text("17", timeout=5000)
     expect(need(newer[1])).to_be_visible()
     expect(asks).to_have_count(4)
-    # Submit a stale version to exercise the server's real conflict document
-    # and the redraw in the nested frame.
+    # The request changes while the approval is on its way: the server's own conflict document
+    # comes back, nothing is decided, and the panel is drawn again for the new version.
     req = held[0].request
     check("revision=1" in req.post_data, "the panel did not name the revision")
     with page.expect_response(lambda r: r.url == req.url and r.request.method == "POST") as reply:
-        held[0].continue_(post_data=req.post_data.replace("revision=1", "revision=2"))
-    check(reply.value.status == 409, "the stale version was not refused")
+        control("sql", q=f"UPDATE workflow_proposals SET revision = 2 WHERE id = '{newer[1]}'")
+        held[0].continue_()
+    check(reply.value.status == 409, f"the stale version was answered {reply.value.status}")
+    check(sql(f"SELECT status FROM workflow_proposals WHERE id = '{newer[1]}'") == [["pending"]], "the stale version was decided")
     redrawn = decision_panel(need(newer[1]))
     try:
         expect(redrawn.get_by_role("button", name="Approve")).to_be_enabled()
@@ -3105,7 +3107,7 @@ def needs_fold(browser):
             "e => [e.className, e.textContent, e.querySelector('iframe')?.className]"))
         print("Panel states:", [f.locator("#embed").get_attribute("data-state") for f in page.frames if f.locator("#embed").count()])
         raise
-    expect(redrawn.locator("#approve-form input[name=revision]")).to_have_value("1")
+    expect(redrawn.locator("#approve-form input[name=revision]")).to_have_value("2")
     expect(need(newer[1])).to_be_visible()
     page.unroute("**/embed/form/workflow-proposals/*/approve")
     app.done()
@@ -3982,7 +3984,7 @@ def openings(browser):
 
 
 def typed_card(browser):
-    """What someone types in a card in an old part of the chat is still there once they leave it by Latest, or by sending a message, also from the card."""
+    """What someone types in a card in an old part of the chat is still there once they leave it by Latest, or by sending a message."""
     chief = main_thread("chief")
     control("sql", q=f"DELETE FROM bot_messages WHERE thread_id = '{chief}'")
     control("sql", q=f"""INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
@@ -4006,12 +4008,9 @@ def typed_card(browser):
         app.box.fill(words)
         app.chat.get_by_role("button", name="Send").tap()
 
-    def from_card(app, words):
-        app.chat.frame_locator("iframe.mcp-app-frame").locator("#app").evaluate("(_, text) => parent.postMessage({ jsonrpc: '2.0', id: 'typed-card', method: 'ui/message', params: { content: [{ type: 'text', text }] } }, '*')", words)
-
     lost = []
     for copy in [True, False]:
-        for leave in [latest, send, from_card]:
+        for leave in [latest, send]:
             what = f"{leave.__name__}, {'with' if copy else 'without'} a saved copy"
             app = App(browser, f"{ROOT}/chief" if copy else ROOT, ahead=copy, viewport={"width": 412, "height": 915}, has_touch=True, is_mobile=True)
             if copy:
@@ -4067,7 +4066,7 @@ def saved_posts(browser):
     app.page.evaluate("window.samePage = true")
     expect(app.roster("scout")).to_be_visible()
     app.page.route(re.compile(r"/api/bots/[^/]+/stream\?"), lambda route: held.append(route) if slow[0] else route.continue_())
-    asked = posts(app, "/api/sql")
+    asked = posts(app, "/api/sql", "/api/bots/mcp/tools/call")  # a card's fixed reads change nothing
     app.roster("scout").locator("a").tap()
     expect(app.chat.locator("[data-status]")).to_have_text("Updating…")
     expect(line).to_have_count(0)

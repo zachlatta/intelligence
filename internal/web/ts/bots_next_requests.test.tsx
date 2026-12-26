@@ -40,7 +40,6 @@ describe("a decision about a request", () => {
   const message = { id: 7, threadId: "th-1", role: "bot", originClass: "bot", author: "owner-post", fromOwner: false, sender: "", body: "x", html: "<p>The old ones faded.</p>",
     turnId: "", createdAt: "2026-01-02T03:04:05Z" } as BotStreamMessage;
   const memory = (): KeyValue => ({ read: () => null, write: () => {}, keys: () => [] });
-  const send = async (): Promise<void> => {};
   const retry = async (): Promise<boolean> => true;
   let asked: { method: string; url: string; body: string }[];
 
@@ -76,7 +75,7 @@ describe("a decision about a request", () => {
     root.render(
       <EngineContext.Provider value={engine}>
         <NeedsYou />
-        {p && <Row chat={chat} item={{ kind: "message", key: "m7", message, steps: [], agentUrl: "", post: p }} send={send} retry={retry} />}
+        {p && <Row chat={chat} item={{ kind: "message", key: "m7", message, steps: [], agentUrl: "", post: p }} retry={retry} />}
       </EngineContext.Provider>,
     );
   });

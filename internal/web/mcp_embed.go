@@ -214,7 +214,7 @@ func (a *app) verifyEmbedToken(ctx context.Context, scope, id, token string) (vi
 	if err != nil {
 		return viewer{}, err
 	}
-	return viewer{acct: acct, sessionID: session, mcpTokenID: mcp, pool: p, reg: fleet.New(p)}, nil
+	return viewer{acct: acct, sessionID: session, mcpTokenID: mcp, passwordChanged: pwChanged, pool: p, reg: fleet.New(p)}, nil
 }
 
 func (a *app) embedViewerFor(r *http.Request, scope, id, token string) (viewer, error) {
@@ -395,6 +395,7 @@ func embedErrorMessage(code string) string {
 }
 
 type embedProposalPageData struct {
+	panelControls
 	Compact           bool
 	State             string
 	Theme             string
@@ -578,7 +579,15 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 			data.OperationLabel = embedOperationLabel(data.Operation)
 			data.Pending = data.Status == "pending"
 			data.CanUndo = v.sessionID != "" && data.Status == "applied" && data.Operation != "run"
-			if data.Pending || data.CanUndo {
+			var decisions []string
+			switch {
+			case data.CanUndo:
+				decisions = []string{"undo"}
+			case data.Pending:
+				decisions = []string{"approve", "reject"}
+			}
+			data.panelControls = a.controls(r, v, "workflow-proposals", id, strconv.Itoa(data.Revision), decisions...)
+			if len(decisions) > 0 && !data.NeedsProof {
 				data.Token = tok
 			}
 			switch r.URL.Query().Get("decided") {
@@ -833,6 +842,9 @@ func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 		theme := r.PostForm.Get("theme")
 		if action == "undo" && v.sessionID == "" {
 			http.Error(w, "undo requires Bots", http.StatusForbidden)
+			return
+		}
+		if !a.usePanelAction(w, r, v, "workflow-proposals", id, r.PostForm.Get("revision"), action) {
 			return
 		}
 		rev, err := strconv.Atoi(r.PostForm.Get("revision"))

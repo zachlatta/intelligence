@@ -6,6 +6,7 @@ import json
 import sys
 
 sys.dont_write_bytecode = True
+import bots_next_browser as bots  # noqa: E402  (its base changes with each part a kept browser runs)
 from bots_next_browser import OUT, PHONE, App, api, check, control, eventually, expect, main_thread, run, sql  # noqa: E402
 
 CHANNELS = "/bots/channels"
@@ -380,6 +381,10 @@ def cards(browser):
     app = open_app(browser, f"{CHANNELS}/engineering/{ids['late']}")
     frame = app.page.locator("article[data-sender=scout] iframe").first
     expect(frame).to_be_visible()
+    # its panel is where a chat's is: in a card in this page, and nothing between
+    panel = frame.content_frame.locator("iframe.embed-frame").content_frame
+    expect(panel.locator("button[type=submit]:enabled").first).to_be_visible()
+    check(panel.locator("#embed").evaluate("() => [...location.ancestorOrigins]") == ["null", bots.base], "a topic's panel is somewhere else")
     app.mark(frame)
     control("comms", turn=ids["chief"], topic=ids["late"], text="More news.")
     expect(app.page.locator("[data-thread]")).to_contain_text("More news.")

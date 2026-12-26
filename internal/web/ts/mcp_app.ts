@@ -30,6 +30,22 @@
 
 import { botSummaries, botWords, lineDiff, longChange, NO_REASON, TOO_LARGE_DIFF } from "./lib/botchange";
 import { PANEL_PX } from "./lib/review_size";
+// The app's reads. Each is one whole statement in a file of its own: a Go test runs it against the
+// schema, and in Bots the server runs these and nothing else (bots_cards.go). $ID is replaced with a
+// checked UUID. PROPOSAL_DETAILS_SQL and PROPOSAL_STATUS_SQL read a proposal. SIGNOFF_SQL reads a run
+// on its sign-off step, with the ask it waits on now (ask_event_id, on this visit to the step) and, of
+// the ask the card was shown for ($ASK), its words, the secrets it asks for and the sign-off policy's
+// review before it. AGENT_TOKEN_SQL reads a request as a whole row of agent_approval_token_status (so
+// a column added later is seen, not silently dropped), with the names of the workflow or run its
+// scopes name and every workflow it names (agent_approval_token_workflows).
+import PROPOSAL_DETAILS_SQL from "./mcp_reads/proposal-details.sql" with { type: "text" };
+import PROPOSAL_STATUS_SQL from "./mcp_reads/proposal-status.sql" with { type: "text" };
+import RUN_SQL from "./mcp_reads/run.sql" with { type: "text" };
+import SIGNOFF_SQL from "./mcp_reads/signoff.sql" with { type: "text" };
+import PREFILL_SQL from "./mcp_reads/prefill.sql" with { type: "text" };
+import PROPOSAL_PREFILL_SQL from "./mcp_reads/proposal-prefill.sql" with { type: "text" };
+import SCHEDULE_SQL from "./mcp_reads/schedule.sql" with { type: "text" };
+import AGENT_TOKEN_SQL from "./mcp_reads/agent-token.sql" with { type: "text" };
 
 const APP_PROTOCOL = "2026-01-26";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -352,175 +368,6 @@ async function query(sql: string): Promise<Row[]> {
     return row;
   });
 }
-
-// The app's reads. Each is one whole statement, marked so a Go test can run it against the
-// schema; $ID is replaced with a checked UUID.
-const PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.operation, p.summary, p.reason, p.input, p.host, p.repo,
-       p.proposer, p.revision, p.secret_slots, p.created_at, p.expires_at, p.effective_status, p.reject_reason, p.decided_at, p.started_run_id,
-       md5(coalesce(p.summary, '') || E'\x1f' || coalesce(p.input, '') || E'\x1f' || coalesce(p.host, '') || E'\x1f' || coalesce(p.repo, '') || E'\x1f' || coalesce(p.proposed_state::text, '')) AS content_hash,
-       r.status AS run_status,
-       p.bot_id, p.bot_slug, p.bot_name,
-       pa.asker_kind, pa.asker_name AS pa_asker_name, pa.asker_verified, coalesce(pa.asker_run_id::text, '') AS asker_run_id, pa.asker_host,
-       coalesce(
-         CASE WHEN pa.asker_verified AND pa.asker_name <> '' THEN pa.asker_name END,
-         (SELECT o.name FROM bots o WHERE o.id = k.bot_id),
-         (SELECT nullif(btrim(a.title), '') FROM agents a WHERE wp.filed_by_agent_id <> '' AND a.id = wp.filed_by_agent_id AND 'host:' || a.host = wp.proposer LIMIT 1),
-         substring(btrim(wp.proposed_by) FROM '^[[:alpha:]][[:alpha:] .''-]{0,39}$'),
-         'An agent') AS asker_name,
-       coalesce(nullif(p.bot_name, ''), p.proposed_state->>'name', p.before_state->>'name', w.name) AS workflow_name,
-       p.proposed_state->'definition'->>'host' AS workflow_host,
-       p.before_state->'definition'->>'host' AS before_host,
-       p.before_state->'definition'->'project'->>'mode' AS project_mode,
-       p.before_state->'definition'->'project'->>'directory' AS project_directory,
-       (SELECT count(*) FROM workflow_proposal_dependencies d WHERE d.proposal_id = p.id) AS dep_count,
-       EXISTS (SELECT 1 FROM hosts h WHERE h.name = p.host AND h.ephemeral) AS on_devbox,
-       CASE WHEN p.before_state IS NULL THEN NULL
-            WHEN p.operation LIKE 'bot_%' OR p.operation = 'channel_post' THEN p.before_state - 'updatedAt'
-            ELSE jsonb_build_object('name', p.before_state->'name',
-              'description', p.before_state->'description', 'definition', p.before_state->'definition') END AS before_doc,
-       CASE WHEN p.proposed_state IS NULL THEN NULL
-            WHEN p.operation LIKE 'bot_%' OR p.operation = 'channel_post' THEN p.proposed_state - 'updatedAt'
-            ELSE jsonb_build_object('name', p.proposed_state->'name',
-              'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc,
-       CASE WHEN p.operation = 'bot_update' THEN bot_setting_effects(bot_update_diff(p.before_state, p.proposed_state)) ELSE '[]'::jsonb END AS bot_effects,
-       CASE WHEN p.operation = 'bot_update' AND p.effective_status = 'pending' THEN coalesce(
-         (SELECT jsonb_agg(jsonb_build_object(
-            'proposalId', m.proposal_id::text, 'revision', m.revision,
-            'botId', coalesce(m.bot_id::text, ''), 'botSlug', m.bot_slug, 'botName', m.bot_name,
-            'summary', m.summary, 'reason', m.reason,
-            'adviceBotName', m.advice_bot_name, 'adviceVerdict', m.advice_verdict,
-            'adviceReason', m.advice_reason, 'adviceAboutSelf', m.advice_about_self,
-            'fromPrimaryBot', m.from_primary_bot
-          ) ORDER BY lower(m.bot_name), m.created_at DESC, m.proposal_id)
-          FROM bot_update_proposal_groups g
-          JOIN bot_update_proposal_groups m ON m.account_id = g.account_id AND m.group_key = g.group_key
-          WHERE g.proposal_id = p.id), '[]'::jsonb) ELSE '[]'::jsonb END AS group_members,
-       coalesce(adv.bot_name, '') AS advice_bot_name,
-       coalesce(adv.recommendation, '') AS advice_verdict,
-       coalesce(adv.note, '') AS advice_reason,
-       coalesce(adv.about_self, false) AS advice_about_self,
-       coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
-FROM workflow_proposal_status p
-LEFT JOIN workflow_proposals wp ON wp.id = p.id
-CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at, p.id) pa
-LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at, wp.id) k ON true
-LEFT JOIN LATERAL (
-  SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
-  FROM workflow_prefills pf
-  WHERE pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id
-  ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
-) adv ON true
-LEFT JOIN workflows w ON w.id = p.workflow_id
-LEFT JOIN workflow_runs r ON r.id = p.started_run_id
-WHERE p.id = '$ID' LIMIT 1`;
-
-const PROPOSAL_STATUS_SQL = `SELECT /* mcp-app:proposal-status */ p.id, p.operation, p.revision, p.effective_status, p.reject_reason,
-       p.decided_at, p.started_run_id, r.status AS run_status,
-       coalesce(adv.bot_name, '') AS advice_bot_name,
-       coalesce(adv.recommendation, '') AS advice_verdict,
-       coalesce(adv.note, '') AS advice_reason,
-       coalesce(adv.about_self, false) AS advice_about_self,
-       md5(coalesce(p.summary, '') || E'\x1f' || coalesce(p.input, '') || E'\x1f' || coalesce(p.host, '') || E'\x1f' || coalesce(p.repo, '') || E'\x1f' || coalesce(p.proposed_state::text, '')) AS content_hash
-FROM workflow_proposal_status p
-LEFT JOIN LATERAL (
-  SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
-  FROM workflow_prefills pf
-  WHERE pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id
-  ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
-) adv ON true
-LEFT JOIN workflow_runs r ON r.id = p.started_run_id
-WHERE p.id = '$ID' LIMIT 1`;
-
-const RUN_SQL = `SELECT /* mcp-app:run */ r.id, coalesce(nullif(r.task_summary, ''), r.title) AS title, r.host,
-       r.requested_repo, w.name AS workflow_name, v.definition->'steps'->r.step->>'title' AS step_title,
-       r.requested_at, r.status, r.note, r.error, r.answer_expected
-FROM workflow_runs r
-LEFT JOIN workflows w ON w.id = r.workflow_id
-LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
-WHERE r.id = '$ID' LIMIT 1`;
-
-// A run on its sign-off step, with the ask it waits on now (ask_event_id, on this visit to the
-// step) and, of the ask the card was shown for ($ASK), its words, the secrets it asks for and the
-// sign-off policy's review before it.
-const SIGNOFF_SQL = `SELECT /* mcp-app:signoff */ r.id, coalesce(nullif(r.task_summary, ''), r.title) AS title, r.host,
-       coalesce(nullif(r.repo, ''), r.requested_repo) AS repo, r.runtime, w.name AS workflow_name, r.step,
-       v.definition->'steps'->r.step->>'title' AS step_title, v.definition->'steps'->r.step->>'kind' AS step_kind,
-       coalesce((v.definition->'steps'->r.step->>'requireHumanSignoff')::boolean, false) AS require_human,
-       r.status, r.error,
-       (SELECT e.id FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask' AND e.step = r.step
-          AND e.id > (SELECT coalesce(max(x.id), 0) FROM workflow_run_events x WHERE x.run_id = r.id AND x.to_step = r.step)
-        ORDER BY e.id DESC LIMIT 1) AS ask_event_id,
-       a.text AS ask_text, a.at AS asked_at,
-       (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'signoff_approved' AND e.step = a.step ORDER BY e.id ASC LIMIT 1) AS approved_at,
-       (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'reply' AND e.step = a.step ORDER BY e.id ASC LIMIT 1) AS replied_at,
-       (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'cancel' ORDER BY e.id ASC LIMIT 1) AS canceled_at,
-       r.finished_at,
-       (SELECT count(*) FROM workflow_run_secrets s WHERE s.run_id = r.id AND s.ask_event_id = a.id AND s.status = 'pending' AND NOT s.inferred) AS secrets_pending,
-       (SELECT jsonb_build_object('decision', sr.decision, 'reasons', sr.reasons, 'files', coalesce(jsonb_array_length(sr.files), 0))
-          FROM signoff_reviews sr WHERE sr.run_id = r.id AND sr.step = a.step AND sr.created_at <= a.at
-         ORDER BY sr.id DESC LIMIT 1) AS review
-FROM workflow_runs r
-LEFT JOIN workflows w ON w.id = r.workflow_id
-LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
-LEFT JOIN workflow_run_events a ON a.id = coalesce(nullif($ASK, 0), (SELECT e.id FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask' ORDER BY e.id DESC LIMIT 1)) AND a.run_id = r.id AND a.kind = 'ask'
-WHERE r.id = '$ID' LIMIT 1`;
-
-const PREFILL_SQL = `SELECT /* mcp-app:prefill */ id, target_kind, recommendation, note, summary, input, reply_text,
-       repo, host, status, active, created_by
-FROM workflow_prefills WHERE id = '$ID' LIMIT 1`;
-
-const PROPOSAL_PREFILL_SQL = `SELECT /* mcp-app:proposal-prefill */ id, target_kind, recommendation, note, summary, input,
-       reply_text, repo, host, status, active, created_by
-FROM workflow_prefills WHERE proposal_id = '$ID' AND target_kind = 'proposal' AND active AND source <> 'primary_bot'
-ORDER BY created_at DESC, id LIMIT 1`;
-
-const SCHEDULE_SQL = `SELECT /* mcp-app:schedule */ s.id, s.name, s.status, s.approved_at, w.name AS workflow_name,
-       s.cron, s.timezone, s.every_seconds, s.run_at, s.host, s.repo, s.input, s.overlap, s.max_runs,
-       s.expires_at, s.next_fire_at, s.created_by, s.updated_by, s.source, s.end_reason, s.runs_may_end,
-       s.queue_priority, s.catch_up_seconds, jsonb_build_object('modelGroup', s.orchestrator_model_group,
-         'provider', s.orchestrator_provider, 'model', s.orchestrator_model, 'thinking', s.orchestrator_thinking) AS model_now,
-       s.pending_model, (SELECT jsonb_object_agg(t, g.name) FROM model_groups g, unnest(g.token || g.token_aliases) t WHERE g.deleted_at IS NULL) AS group_names,
-       floor(extract(epoch from s.updated_at) * 1000000)::bigint::text AS version_us,
-       coalesce(
-         (SELECT o.name FROM bots o WHERE o.id = k.bot_id),
-         substring(btrim(s.created_by) FROM '^[[:alpha:]][[:alpha:] .''-]{0,39}$'),
-         'An agent') AS asker_name
-FROM workflow_schedules s
-LEFT JOIN LATERAL asking_bot(s.account_id, NULL, CASE WHEN s.created_by LIKE 'host:%' THEN substr(s.created_by, 6) END, '', s.created_by, s.created_at) k ON true
-LEFT JOIN workflows w ON w.id = s.workflow_id
-WHERE s.id = '$ID' LIMIT 1`;
-
-// An agent token request, as a whole row of agent_approval_token_status (so a column added later is
-// seen, not silently dropped), with the names of the workflow or run its scopes name and every
-// workflow it names (agent_approval_token_workflows: asked for, granted, and each one's project).
-const AGENT_TOKEN_SQL = `SELECT /* mcp-app:agent-token */ to_jsonb(t) AS request,
-       coalesce(
-         (SELECT o.name FROM bots o WHERE o.id = k.bot_id),
-         (SELECT nullif(btrim(a.title), '') FROM agents a WHERE a.host = t.requested_host AND a.id = t.requested_agent_id),
-         'An agent') AS asker_name,
-       (SELECT w.name FROM workflows w WHERE t.requested_scope = 'workflow' AND w.id::text = t.requested_scope_value) AS requested_workflow_name,
-       (SELECT coalesce(nullif(r.task_summary, ''), r.title) FROM workflow_runs r
-         WHERE t.requested_scope = 'run' AND r.id::text = t.requested_scope_value) AS requested_run_title,
-       (SELECT w.name FROM workflows w WHERE t.scope = 'workflow' AND w.id::text = t.scope_value) AS workflow_name,
-       (SELECT coalesce(nullif(r.task_summary, ''), r.title) FROM workflow_runs r
-         WHERE t.scope = 'run' AND r.id::text = t.scope_value) AS run_title,
-       (SELECT coalesce(jsonb_agg(jsonb_build_object('id', w.workflow_id, 'name', w.workflow_name, 'deleted', w.workflow_deleted,
-               'requested', w.requested, 'granted', w.granted, 'project', w.project, 'host', w.workflow_host,
-               'runtime', w.workflow_runtime) ORDER BY lower(w.workflow_name), w.workflow_id), '[]'::jsonb)
-         FROM agent_approval_token_workflows w WHERE w.token_id = t.id) AS workflows,
-       coalesce(adv.bot_name, '') AS advice_bot_name,
-       coalesce(adv.recommendation, '') AS advice_verdict,
-       coalesce(adv.note, '') AS advice_reason,
-       coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
-FROM agent_approval_token_status t
-LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) k ON true
-LEFT JOIN LATERAL (
-  SELECT pf.bot_name, pf.recommendation, pf.note
-  FROM workflow_prefills pf
-  WHERE pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'permission' AND pf.token_id = t.id
-  ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
-) adv ON true
-WHERE t.id = '$ID' LIMIT 1`;
 
 // Every column of agent_approval_token_status the card knows how to show. Any other column that
 // holds a value (a permission added later), or a scope or action it does not know, makes the card

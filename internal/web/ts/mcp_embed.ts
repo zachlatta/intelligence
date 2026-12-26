@@ -12,10 +12,23 @@
 // Security boundary: this script never accepts approve/reject commands over postMessage.
 // Only direct user clicks in this document call /embed/api/* (or submit /embed/form/* in
 // opaque-origin sandboxes) using the presigned, proposal-scoped token rendered into this page.
-// No cookies are read or required.
+// No cookies are read here.
+//
+// A panel in Bots (data-bots) arrives with its buttons off and its forms without an address. This
+// script turns them on only where Bots puts a panel: in a card, itself in a page of this site.
 
 const rootEl = document.getElementById("embed");
 const errEl = document.getElementById("err");
+const inBots = rootEl?.dataset.bots !== undefined;
+
+// framedByBots says that the frames above this one are a card (which has no origin) and a page of
+// this site, and nothing else. A browser that does not say what is above decides nothing here.
+function framedByBots(): boolean {
+  const above = window.location.ancestorOrigins as DOMStringList | undefined;
+  return !!above && above.length === 2 && above[0] === "null" && above[1] === window.location.origin;
+}
+
+const locked = inBots && !framedByBots();
 
 function postToParent(msg: Record<string, unknown>): void {
   if (window.parent && window.parent !== window) {
@@ -38,7 +51,7 @@ function reportHeight(): void {
 
 function setButtonsDisabled(disabled: boolean): void {
   document.querySelectorAll<HTMLButtonElement>("button:not([hidden])").forEach((b) => {
-    b.disabled = disabled;
+    b.disabled = disabled || (locked && b.type === "submit");
   });
 }
 
@@ -56,9 +69,40 @@ function formatLocalTimes(): void {
   });
 }
 
+// unlock gives a Bots panel's forms their addresses.
+function unlock(): void {
+  document.querySelector("[data-framed]")?.remove();
+  document.querySelectorAll<HTMLElement>("[data-post]").forEach((el) => {
+    const to = el.dataset.post ?? "";
+    if (el instanceof HTMLFormElement) {
+      el.setAttribute("method", "post");
+      el.setAttribute("action", to);
+    } else {
+      el.setAttribute("formaction", to);
+    }
+  });
+}
+
+// A Bots panel's form tokens last 15 minutes, so it loads again before then, unless it is in use.
+const RENEW_MS = 12 * 60 * 1000;
+
 function init(): void {
   if (!rootEl) return;
   formatLocalTimes();
+  if (locked) {
+    document.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }, true);
+  } else if (inBots) {
+    unlock();
+  }
+  document.querySelectorAll('[data-action="open"]').forEach((el) => el.addEventListener("click", (ev) => {
+    // A card's frame cannot open a tab, so there the card is asked to; a page of its own just follows the link.
+    if (el instanceof HTMLAnchorElement && window.origin !== "null") return;
+    ev.preventDefault();
+    postToParent({ type: "intelligence:embed-open" });
+  }));
 
   document.querySelectorAll<HTMLButtonElement>('[data-action="not-now"]').forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -144,7 +188,6 @@ function init(): void {
       reportHeight();
     });
   });
-  document.querySelector('[data-action="open"]')?.addEventListener("click", () => postToParent({ type: "intelligence:embed-open" }));
   document.querySelectorAll<HTMLFormElement>("form[data-native], #group-form").forEach((form) => {
     form.addEventListener("submit", guardNativeSubmit);
   });
@@ -158,6 +201,21 @@ function init(): void {
     activity();
     setTimeout(() => { clearSecrets(); setButtonsDisabled(true); }, 0);
     return true;
+  }
+
+  if (inBots && !locked && document.querySelector("button[name=once]")) {
+    let typed = false;
+    const loaded = Date.now();
+    document.addEventListener("input", () => { typed = true; });
+    const renew = (): void => {
+      if (typed || pressing || submitting || Date.now() - loaded < RENEW_MS) return;
+      const u = new URL(window.location.href);
+      if (u.pathname.startsWith("/embed/form/")) return postToParent({ type: "intelligence:embed-changed" });
+      for (const k of ["decided", "err", "changed"]) u.searchParams.delete(k);
+      window.location.replace(u.toString());
+    };
+    window.setTimeout(renew, RENEW_MS);
+    document.addEventListener("visibilitychange", renew);
   }
 
   // Accept ONLY validated light/dark theme hints from the outer card; never actions.
