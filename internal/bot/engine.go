@@ -376,6 +376,8 @@ type Engine struct {
 	// PublicURL is the server's address (PUBLIC_URL), for the full links of the live facts; "": it gives paths.
 	PublicURL string
 
+	liveFactsTimeout time.Duration // tests can allow more time for live facts
+
 	kick chan struct{}
 
 	wakeMu sync.Mutex

@@ -22,6 +22,7 @@ const (
 func factsFixture(t *testing.T) (*engineFixture, Bot) {
 	t.Helper()
 	f := commsFixture(t)
+	f.e.liveFactsTimeout = 15 * time.Second // check the text even on a busy machine
 	f.clock.Add(time.Now().UTC().Truncate(time.Second).Sub(f.clock.Now()))
 	f.e.PublicURL = "https://intelligence.example.com/"
 	sp := spec("chief")
@@ -316,6 +317,7 @@ func TestTablesTheTurnReadsTooFailAlone(t *testing.T) {
 func TestASlowLiveFactIsCutOff(t *testing.T) {
 	t.Parallel()
 	f, b := factsFixture(t)
+	f.e.liveFactsTimeout = 0 // exercise the production deadlines
 	tx, err := f.d.Owner.Begin(f.ctx)
 	if err != nil {
 		t.Fatal(err)

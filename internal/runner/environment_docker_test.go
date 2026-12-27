@@ -150,11 +150,27 @@ func TestDockerServiceIsConfined(t *testing.T) {
 // run on the host: it keeps the end and no more.
 func TestDockerOutputIsBounded(t *testing.T) {
 	t.Parallel()
+	// HeapSys counts the whole process. Only the child measures it, away from parallel tests.
+	const container = "INTELLIGENCE_TEST_OUTPUT_CONTAINER"
+	if name := os.Getenv(container); name != "" {
+		checkDockerOutput(t, name)
+		return
+	}
 	image := dockerPostgresByDigest(t)
-	d, name := Docker{}, "environment-test-output-"+randomRunID(t)[:8]
+	name := "environment-test-output-" + randomRunID(t)[:8]
 	dockerT(t, "run", "-d", "--name", name, "--network", "none", "--log-driver", "local", "--entrypoint", "sh", image, "-c",
 		"head -c 40000000 /dev/zero | tr '\\0' x; echo the end; sleep 60")
 	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", name).Run() })
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDockerOutputIsBounded$")
+	cmd.Env = append(os.Environ(), container+"="+name)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("checking output: %v\n%s", err, out)
+	}
+}
+
+func checkDockerOutput(t *testing.T, name string) {
+	t.Helper()
+	d := Docker{}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -171,7 +187,8 @@ func TestDockerOutputIsBounded(t *testing.T) {
 		return err == nil && strings.HasSuffix(strings.TrimSpace(out), "the end")
 	})
 	runtime.ReadMemStats(&after)
-	if grew := (int64(after.HeapSys) - int64(before.HeapSys)) >> 20; grew > 64 { // the heap can shrink too
+	// Even one copy of the 40 MB log is too much. The heap can shrink too.
+	if grew := (int64(after.HeapSys) - int64(before.HeapSys)) >> 20; grew > 32 {
 		t.Errorf("the heap grew by %d MB", grew)
 	}
 }

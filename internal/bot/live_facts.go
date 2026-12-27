@@ -192,9 +192,13 @@ func readLiveMachines(ctx context.Context, q subbroker.Querier, account int64) (
 	})
 }
 
-// readLiveFacts reads each source by itself, all within liveFactsWithin.
+func (e *Engine) liveFactsBudget() time.Duration {
+	return max(liveFactsWithin, e.liveFactsTimeout)
+}
+
+// readLiveFacts reads each source by itself, all within one budget.
 func (e *Engine) readLiveFacts(ctx context.Context, account int64) liveFacts {
-	ctx, cancel := context.WithTimeout(ctx, liveFactsWithin)
+	ctx, cancel := context.WithTimeout(ctx, e.liveFactsBudget())
 	defer cancel()
 	f := liveFacts{at: e.Store.now(), base: strings.TrimRight(e.PublicURL, "/")}
 	var wg sync.WaitGroup
@@ -224,7 +228,7 @@ func readLive[T any](ctx context.Context, e *Engine, wg *sync.WaitGroup, places 
 		case places <- struct{}{}:
 			err = pgx.BeginTxFunc(ctx, e.Store.DB, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 				// Postgres stops too
-				if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d", (liveFactsWithin-50*time.Millisecond).Milliseconds())); err != nil {
+				if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d", (e.liveFactsBudget()-50*time.Millisecond).Milliseconds())); err != nil {
 					return err
 				}
 				var err error
