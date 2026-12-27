@@ -6,11 +6,27 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
 // BrowserEnv, set, makes the tests that skip without uv, Playwright or Chromium fail instead.
 const BrowserEnv = "BOT_CHAT_MCP_APP_BROWSER"
+
+// UseBrowserHelp makes Python load testdata/sitecustomize.py for both direct uv
+// commands and PlaywrightRunner. Call it once in TestMain, before tests run.
+func UseBrowserHelp(dir string) {
+	path, err := filepath.Abs(dir)
+	if err != nil {
+		panic(err)
+	}
+	if old := os.Getenv("PYTHONPATH"); old != "" {
+		path += string(os.PathListSeparator) + old
+	}
+	if err := os.Setenv("PYTHONPATH", path); err != nil {
+		panic(err)
+	}
+}
 
 // BrowserRequired is whether val, BrowserEnv's value, turns it on.
 func BrowserRequired(val string) bool {

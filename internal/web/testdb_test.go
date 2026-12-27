@@ -16,6 +16,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/gitcredential"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -35,6 +36,7 @@ func TestMain(m *testing.M) {
 			os.Exit(runWebGroups(parallel))
 		}
 	}
+	webtest.UseBrowserHelp("testdata")
 	code := dbtest.RunWithTemplate(m)
 	if cliDir != "" {
 		_ = os.RemoveAll(cliDir)

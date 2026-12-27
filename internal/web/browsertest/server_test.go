@@ -25,6 +25,7 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 	}
+	webtest.UseBrowserHelp("../testdata")
 	os.Exit(dbtest.RunWithTemplate(m))
 }
 

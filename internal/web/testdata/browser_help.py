@@ -21,6 +21,7 @@ except Exception:
 # When a network interface of the computer comes or goes, as with every container that starts or ends, Chromium drops all requests
 # under way with this error, and has no switch against it. It says nothing of the page that is tested.
 NETWORK_CHANGED = "net::ERR_NETWORK_CHANGED"
+LOAD_CHANGED = re.compile(r"^(?:Page\.(?:goto|reload): )?" + re.escape(NETWORK_CHANGED) + r"(?:\s|$)")
 network_changes = []  # when it was seen, and on what
 offline = set()  # the contexts that a test has in offline mode
 
@@ -36,7 +37,7 @@ def loads_again(load):
         try:
             return load(page, *args, **kwargs)
         except PlaywrightError as err:
-            if NETWORK_CHANGED not in str(err) or page.context in offline:
+            if page.context in offline or not LOAD_CHANGED.match(str(err)):
                 raise
             network_changed(f"a load by the test, now done once more: {str(err).splitlines()[0]}")
             print("NETWORK CHANGED", network_changes[-1])
@@ -54,6 +55,8 @@ def notes_offline(set_offline):
 def listens(new_context):
     def made(browser, **kwargs):
         ctx = new_context(browser, **kwargs)
+        if kwargs.get("offline"):
+            offline.add(ctx)
         ctx.on("requestfailed", lambda r: network_changed(f"{r.method} {r.url}") if NETWORK_CHANGED in (r.failure or "") else None)
         return ctx
     return made

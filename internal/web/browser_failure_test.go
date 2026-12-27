@@ -5,12 +5,26 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/web/webtest"
 )
+
+func TestBrowserNetworkChanged(t *testing.T) {
+	t.Parallel()
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	skipped, out, err := runner.Run(t.Context(), filepath.Join("testdata", "network_changed_browser.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped {
+		t.Skip(out)
+	}
+	t.Log(out)
+}
 
 func TestAFailedBrowserTestSaysWhatItsServerDid(t *testing.T) {
 	t.Parallel()
