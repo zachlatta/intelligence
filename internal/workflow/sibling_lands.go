@@ -258,6 +258,10 @@ func landNoticeFrom(ctx context.Context) bool {
 const liveNoticeStatuses = "('" + Running + "','" + Waiting + "','" + Stalled + "','" + WaitingGateway + "','" + WaitingQuota + "','" +
 	WaitingBudget + "','" + ParkedSignoff + "')"
 
+// noticeReachesSQL is true of a run (alias r) that a notice reaches: a live one, or one queued to go
+// on, whose saved prompt takes the notice.
+const noticeReachesSQL = `(r.status IN ` + liveNoticeStatuses + ` OR (r.status = '` + Queued + `' AND r.resume_queued_at IS NOT NULL))`
+
 // tellSiblings sends n to the orchestrator of each other live run on n's repository, except those
 // at their land step (they rebase as they land) that are not waiting on an open ask or on the
 // landing run (status --waiting-on, as a refused ask about its claim says: claim_wait.go), each in a
@@ -277,7 +281,7 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 		coalesce((SELECT max(h.origin_url) FROM host_repositories h WHERE h.host = r.host AND h.directory = r.repo), ''),
 		(v.definition->'steps'->r.step->>'id') IS NOT DISTINCT FROM $3
 		FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version)
-		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.repo <> '' AND r.orchestrator_id <> '' AND (r.status IN `+liveNoticeStatuses+` OR (r.status='queued' AND r.resume_queued_at IS NOT NULL))
+		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.repo <> '' AND r.orchestrator_id <> '' AND `+noticeReachesSQL+`
 		AND ((v.definition->'steps'->r.step->>'id') IS DISTINCT FROM $3 OR r.status = $4 OR lower(btrim(r.activity_waiting_on)) = $2)
 		ORDER BY r.created_at LIMIT 500`, n.account, n.runID, LandStepID, Waiting)
 	if err != nil {

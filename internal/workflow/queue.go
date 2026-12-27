@@ -268,7 +268,8 @@ func lockQueue(ctx context.Context, tx pgx.Tx, host string) error {
 }
 
 // tryLockQueue takes host's queue lock if it is free now, and says whether it did: for a
-// transaction that holds another host's already and must not wait out of name order.
+// transaction that holds another host's already and must not wait out of name order, or that holds a
+// run or another row the queue lock comes before.
 func tryLockQueue(ctx context.Context, tx pgx.Tx, host string) (bool, error) {
 	var ok bool
 	err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended('workflow-queue/' || $1, 0))", host).Scan(&ok)

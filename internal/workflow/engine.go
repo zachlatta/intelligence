@@ -3237,6 +3237,7 @@ func (e *Engine) MessageTx(ctx context.Context, tx pgx.Tx, account int64, runID,
 	return e.messageLocked(ctx, tx, r, what, text)
 }
 
+// messageLocked is MessageTx for r, locked under its host's queue lock.
 func (e *Engine) messageLocked(ctx context.Context, tx pgx.Tx, r run, what, text string) error {
 	if err := agenttext.Validate(what + "\n" + text); err != nil {
 		return bad("%s", err)

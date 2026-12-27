@@ -10377,7 +10377,8 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
 - `GET /api/hosts/{host}/stream`: a host's stream (WebSocket). Needs `Authorization: Bearer
   <the host's key>`, a key for that host name; else 401.
 - `POST /api/hosts/{host}/commands` with `{"kind": "...", "args": {...}, "ttl": "10m"}`: queue a
-  command (kinds above; `ttl` from 1s to 24h) for one of the account's hosts. 202 with the command
+  command (kinds above; `ttl` from 1s to 24h) for one of the account's hosts. A `send_message` to a
+  run without room stays `queued` until it has some, and its `ttl` starts then (The run queue). 202 with the command
   and its `Location`; 400 for a kind or args that do not parse, 404 for a host that is not the
   account's.
 - `GET /api/hosts/{host}/commands/{id}`, optionally `?wait=30s` (at most 1m): the command, after

@@ -81,8 +81,8 @@ func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.Raw
 	return r.EnqueueWithAdmission(ctx, host, kind, args, ttl, at, nil)
 }
 
-// EnqueueWithAdmission lets the workflow queue hold a transcript message
-// until its orchestrator has room. Keep the original command and its TTL.
+// EnqueueWithAdmission is Enqueue for a message that may wake a run. admit, given the host and
+// agent, returns the id of the run to hold it for until that run has room, or "" to send it at once.
 func (r *Registry) EnqueueWithAdmission(ctx context.Context, host, kind string, args json.RawMessage, ttl time.Duration, at time.Time,
 	admit func(context.Context, pgx.Tx, string, string) (string, error)) (Command, error) {
 	if kind == hostclient.MergeQueueReleaseKind {

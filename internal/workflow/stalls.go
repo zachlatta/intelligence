@@ -19,6 +19,7 @@ import (
 // missed wake surfaces as a stall.
 const notWaitingOnLiveRun = `NOT EXISTS (` + waitedRunSQL + ` AND w.status NOT IN ` + overStatuses + `)`
 
+// waitedRunSQL finds the run that r names with --waiting-on, live or over.
 const waitedRunSQL = `SELECT 1 FROM workflow_runs w WHERE w.account_id = r.account_id AND w.id <> r.id
   AND w.id = CASE WHEN lower(btrim(r.activity_waiting_on)) ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
    THEN btrim(r.activity_waiting_on)::uuid END`

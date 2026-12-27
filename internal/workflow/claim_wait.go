@@ -161,7 +161,7 @@ func (e *Engine) wakeWaiters(ctx context.Context, account int64, endedRunID, tit
 	}
 	rows, err := e.p.Query(ctx, `SELECT r.id::text FROM workflow_runs r
 		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.orchestrator_id <> ''
-		AND (r.status IN `+liveNoticeStatuses+` OR (r.status='queued' AND r.resume_queued_at IS NOT NULL))
+		AND `+noticeReachesSQL+`
 		AND lower(btrim(r.activity_waiting_on)) = $2
 		ORDER BY r.created_at LIMIT 500`, account, target)
 	if err != nil {
