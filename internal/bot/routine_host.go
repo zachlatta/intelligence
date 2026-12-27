@@ -165,6 +165,10 @@ func retryOnNewHostTx(ctx context.Context, tx pgx.Tx, id string) error {
 	if err := ranAwayTx(ctx, tx, id); err != nil {
 		return err
 	}
+	// Where its gate passed until now is not where it belongs.
+	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET gate_good_host = '' WHERE id = $1`, id); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, `UPDATE bot_turns SET start_retry_at = NULL, start_delayed_since = NULL, agent_wait_since = NULL WHERE routine_id = $1 AND status = 'queued'
 		AND (start_retry_at IS NOT NULL OR start_delayed_since IS NOT NULL)`, id)
 	return err

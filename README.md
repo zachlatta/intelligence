@@ -7822,6 +7822,29 @@ turn settling asks for the next as soon as it is due:
   gate is tried again, up to 15 minutes apart, for 24 hours from its slot (a recurring routine's until
   its next slot at most), `status_reason` says so, and the owner is alerted after 10 minutes (a turn
   that cannot start, below). A manual run skips the gate.
+
+  *A gate's tools* (`internal/hostclient/gatetools.go`). The host starts `/bin/sh` for a gate, on
+  Linux and macOS alike, whatever `PATH` its service has. The gate's `PATH` is `~/.local/bin`, the
+  directory of the running host client, the service's `PATH`, then the system's directories
+  (`/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`): so it finds `intelligence` and
+  `pdw`, as a turn does, and `cat` or `grep`. A tool that is only in another directory of the Paseo
+  daemon's `PATH`, which a turn has and the host cannot read apart from the rest of the daemon's
+  environment, must be called by its full path. No login shell is asked, so nothing that a profile
+  sets reaches a gate. Without `intelligence` on that `PATH` the host does not run the gate, and
+  says so: that is a gate that never ran.
+
+  A quiet verdict fails (`gate_failed`, counted as any error) when stderr has a line in which a
+  shell, or `env`, says that it did not find a command: `sh: 4: x: not found`,
+  `gate.sh: 4: x: not found`, `gate: line 4: x: command not found`, `gate: 4: exec: x: not found`,
+  `zsh:4: command not found: x`, `env: 'x': No such file or directory`. A shell on another computer,
+  whose `.bashrc` says so over SSH, counts too. Send such a line to `/dev/null` when it does not
+  matter, as when a gate runs an optional tool to see if it is there. A probe with `command -v`,
+  `type`, `hash` or `which` is none. A false alarm would be worse than a miss, so a line that a
+  program may print as well (`page: 404: x: not found`) counts only when it starts with a shell's
+  name or a script's that ends like `.sh`. Not seen: a command missing in a dash or BusyBox script
+  with no such ending, a missing file named by its path in bash or zsh (they say the same of a file
+  to read), a missing program that another one, such as a Python script, reports in its own words,
+  and a verdict given after a tool ran and failed. A waking verdict still wakes.
 - **Which host** (`internal/bot/host_choice.go`). First, a host must be allowed to run bots: `hosts.bot_turns_allowed`,
   off for a new host, because a turn carries the bot's private files and chats. Set it with **Bot turns** on
   the account page, `intelligence hosts bot-turns <host> on|off` or `POST /api/hosts/{host}/bot-turns`. Only the owner's signed-in
@@ -7844,8 +7867,30 @@ turn settling asks for the next as soon as it is due:
   These stay where they are however full that is: a bot with a `host` or a routine with one; a bot with `keep_host` (`keepHost` in the API,
   `intelligence bot update <bot> --keep-host[=false]`; true for every bot from before hosts were chosen by room), which goes to the host of its last
   turn or, when that is down or not allowed, the first allowed one by name; a bot whose repository is a checkout on its host; a turn whose agent is still at work there, or whose gate
-  just ran there (of a bot without `keep_host`). A gate goes to the host of its routine's own last successful turn, if that is not short of room,
-  or of the bot's when the routine has none. A lane's warm agent keeps its next turn only while its host is allowed, connected and not short of room.
+  just ran there (of a bot without `keep_host`). A lane's warm agent keeps its next turn only while its host is allowed, connected and not short of room.
+
+  A routine's gate, which is light, goes to its *good host* (`bot_routines.gate_good_host`), however
+  full that is, and its turn follows it as above: a bot that may move for room does not take its
+  gated routines along. The first good verdict (exit 0, quiet or waking, with nothing on stderr)
+  makes its host the good one; until then a gate goes to the host of its routine's own last
+  successful turn, or of the bot's when the routine has none, if that is not short of room. While
+  the good host is down the gate runs on another allowed one, chosen by room, so that no watch goes
+  silent, and a failure there is reported as any other. It goes back as soon as its good host is up,
+  also when it passed meanwhile: a gate that could not read what it watches, because a tool is
+  missing or SSH is refused, may answer quietly all the same, and the server cannot tell that from a
+  pass. The same goes for a good host that is up but not always on (`intermittent`, `ephemeral`) or
+  draining: the gate runs on another one by room, and settles there only by the bot's `host`.
+
+  A good verdict changes the good host only when the gate was sent to a host set by hand (the bot's
+  `host`), or when the old one was archived or no longer allowed by then
+  (`bot_routine_firings.gate_settles_over`, settled as the gate is sent). It does not when the
+  routine's own `host` or its gate command was changed before the answer, even if it was changed
+  back. To move a gate, set the bot's `host`, wait until a scheduled run has passed there and
+  `gate_good_host` names it, then clear the bot's `host`. Only a scheduled run's pass moves a gate;
+  a test of it (**Test gate**) never does. To see where each belongs:
+  `intelligence sql "SELECT name, gate_good_host FROM bot_routines WHERE gate_command <> '' AND status = 'active' ORDER BY name"`.
+  A host set by hand comes first: a gate runs on its routine's `host` or its bot's. A routine with a
+  `host` has no good host, and changing that `host` forgets one.
 
   A bot that moves keeps its bot files (the next turn waits until the last one's are back) and gets a handoff from its last
   session in the new one's prompt. Other files in its folder stay behind: keep the host of a bot that has some. A lane never has agents at work on two hosts: while
@@ -7869,7 +7914,7 @@ turn settling asks for the next as soon as it is due:
   (or the routine's own, if it has one: Lanes, above), else on the best always-on host of the account that can run
   its model (Which host, below). None up that may run bots: it stays
   queued, saying why; some up, but none that can run the model: the turn cannot start (below), saying so.
-  A gate, which runs no model, goes to the best always-on host. `container` runs it in a run container (V2 container turns, below) while the server has the V2 runtime on
+  A gate goes to its good host or, before it has one or while that is down, to another allowed always-on one. `container` runs it in a run container (V2 container turns, below) while the server has the V2 runtime on
   (`WORKFLOW_CONTAINER_RUNTIME`), and fails it with `container runtime for bots is wired in V2`
   while it is off. A chat turn
   runs on the foreground model, a routine's on its model class (background by default:

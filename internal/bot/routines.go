@@ -457,12 +457,17 @@ func (s *Store) UpdateRoutine(ctx context.Context, account int64, actor Actor, r
 // updateRoutineTx applies spec to r. Its run that waits to be tried again goes when spec pauses the
 // routine or gives it other times.
 func updateRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, spec RoutineSpec, actor Actor, now time.Time) error {
-	was := r.Host
+	was, wasGate := r.Host, r.GateCommand
 	if err := applyRoutineUpdate(r, spec, now); err != nil {
 		return err
 	}
 	if r.Host != was {
 		if err := checkNewRoutineHostTx(ctx, tx, *r); err != nil {
+			return err
+		}
+	}
+	if r.Host != was || r.GateCommand != wasGate { // a gate still out was sent for what the routine was, though it be that again by the answer
+		if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET gate_settles_over = NULL WHERE routine_id = $1 AND status = 'gating'`, r.ID); err != nil {
 			return err
 		}
 	}
@@ -746,8 +751,14 @@ const gateWaits = "waiting for its gate command"
 // botIs starts the reason of a firing whose bot is not active.
 const botIs = "the bot is "
 
-// GateFunc queues routine r's gate command in tx and returns its command's id (Engine.gate).
-type GateFunc func(ctx context.Context, tx pgx.Tx, account int64, r Routine, now time.Time) (string, error)
+// GateSent is a queued gate: its command's id, and the good host that its pass replaces, if any (gateMaySettle).
+type GateSent struct {
+	Command string
+	Over    *string
+}
+
+// GateFunc queues routine r's gate command in tx (Engine.gate).
+type GateFunc func(ctx context.Context, tx pgx.Tx, account int64, r Routine, now time.Time) (GateSent, error)
 
 // routineBlocked is the thread r's turns post to, and why r's turn cannot be queued now ("" when it
 // can): its bot is not active, or (overlap skip) an earlier turn of it is unfinished or, with
@@ -802,6 +813,7 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 	}
 	status, turn := "skipped", ""
 	var gateCmd any
+	var gateOver *string
 	said := "" // the firing's reason, when it says more than what is returned
 	off, err := routineHostOff(ctx, tx, r.ID, now)
 	if err != nil {
@@ -818,7 +830,7 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 			reason += "; " + off
 		}
 	case gate != nil && r.GateCommand != "" && kind == "scheduled":
-		cmd, err := gate(ctx, tx, account, r, now)
+		sent, err := gate(ctx, tx, account, r, now)
 		var refused *Error
 		switch {
 		case errors.As(err, &refused):
@@ -826,7 +838,7 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 		case err != nil:
 			return "", "", err
 		default:
-			status, gateCmd, reason = "gating", cmd, gateWaits
+			status, gateCmd, gateOver, reason = "gating", sent.Command, sent.Over, gateWaits
 			if off != "" {
 				said = gateWaits + "; " + off
 			}
@@ -843,8 +855,8 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 	if turn != "" {
 		turnRef = turn
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO bot_routine_firings (account_id, bot_id, routine_id, kind, slot, status, reason, turn_id, fired_by, at, gate_command_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, account, r.BotID, r.ID, kind, slot, status, cmp.Or(said, reason), turnRef, by, now, gateCmd); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO bot_routine_firings (account_id, bot_id, routine_id, kind, slot, status, reason, turn_id, fired_by, at, gate_command_id, gate_settles_over)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`, account, r.BotID, r.ID, kind, slot, status, cmp.Or(said, reason), turnRef, by, now, gateCmd, gateOver); err != nil {
 		return "", "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET last_fired_at = $2 WHERE id = $1`, r.ID, now); err != nil {

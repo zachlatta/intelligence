@@ -86,7 +86,7 @@ func (e *Engine) TestGate(ctx context.Context, account int64, actor Actor, ref, 
 				return err
 			}
 		}
-		prefer, err := gateHost(ctx, tx, b.ID, strings.TrimSpace(routineID))
+		prefer, stay, err := gatePlace(ctx, tx, b.ID, strings.TrimSpace(routineID))
 		if err != nil {
 			return err
 		}
@@ -104,7 +104,7 @@ func (e *Engine) TestGate(ctx context.Context, account int64, actor Actor, ref, 
 			}
 			b.Host = cmp.Or(away, b.Host)
 		}
-		d, err = e.launcher(b.Runtime).RunGate(ctx, tx, GateSpec{Account: account, Bot: b, Now: e.Store.now(), PreferHost: prefer,
+		d, err = e.launcher(b.Runtime).RunGate(ctx, tx, GateSpec{Account: account, Bot: b, Now: e.Store.now(), PreferHost: prefer, Stay: stay,
 			TTL: gateTestTTL, Args: args})
 		return err
 	})

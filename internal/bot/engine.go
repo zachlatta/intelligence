@@ -152,12 +152,13 @@ type CollectSpec struct {
 	Args    hostclient.BotWorkspaceCollectArgs
 }
 
-// GateSpec runs a routine's gate command, preferably on PreferHost (where the bot's directory is).
+// GateSpec runs a routine's gate command, preferably on PreferHost: its good host or, before it has one, where the bot's directory is (gatePlace).
 type GateSpec struct {
 	Account    int64
 	Bot        Bot
 	Now        time.Time
 	PreferHost string
+	Stay       bool          // on PreferHost while it is up and allowed, however full: it is the gate's good host (gatePlace)
 	TTL        time.Duration // how long the command waits for the host: gateTTL when 0
 	Before     *time.Time    // as StartSpec.Before
 	Args       hostclient.BotGateRunArgs
@@ -331,7 +332,7 @@ func (PaseoLauncher) CollectWorkspace(ctx context.Context, tx pgx.Tx, s CollectS
 }
 
 func (p PaseoLauncher) RunGate(ctx context.Context, tx pgx.Tx, s GateSpec) (Dispatch, error) {
-	host, err := p.pickHost(ctx, tx, s.Account, placing{bot: s.Bot, prefer: s.PreferHost, warm: true}, s.Now)
+	host, err := p.pickHost(ctx, tx, s.Account, placing{bot: s.Bot, prefer: s.PreferHost, warm: true, stay: s.Stay}, s.Now)
 	if err != nil {
 		return Dispatch{}, err
 	}

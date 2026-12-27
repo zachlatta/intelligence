@@ -187,36 +187,44 @@ func (e *Engine) Pass(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// gate queues routine r's gate command (Store.Gate), on the host of the routine's warm agent if it
-// can, or of its bot's (gateHost): the bot's directory is there.
-func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, now time.Time) (string, error) {
+// gate queues routine r's gate command (Store.Gate), on its good host, else that of the
+// routine's warm agent or of its bot's, where the bot's directory is (gatePlace).
+func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, now time.Time) (GateSent, error) {
 	b, err := loadBot(ctx, tx, account, r.BotID, false)
 	if err != nil {
-		return "", err
+		return GateSent{}, err
 	}
-	prefer, err := gateHost(ctx, tx, b.ID, r.ID)
+	prefer, stay, err := gatePlace(ctx, tx, b.ID, r.ID)
 	if err != nil {
-		return "", err
+		return GateSent{}, err
 	}
 	args, err := e.gateArgs(ctx, tx, b, r.ID, r.GateCommand, now)
 	if err != nil {
-		return "", err
+		return GateSent{}, err
 	}
 	away, err := awayHost(ctx, tx, b, Turn{RoutineID: &r.ID})
 	if err != nil {
-		return "", err
+		return GateSent{}, err
 	}
 	if err := checkRoutineHost(ctx, tx, b, away); err != nil {
-		return "", err
+		return GateSent{}, err
+	}
+	good := ""
+	if stay {
+		good = prefer
+	}
+	over, err := gateMaySettle(ctx, tx, r, b.Host, good)
+	if err != nil {
+		return GateSent{}, err
 	}
 	b.Host = cmp.Or(away, b.Host)
 	var d Dispatch
 	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
 		var err error
-		d, err = e.launcher(b.Runtime).RunGate(ctx, sp, GateSpec{Account: account, Bot: b, Now: now, PreferHost: prefer, Args: args, Before: r.deadline()})
+		d, err = e.launcher(b.Runtime).RunGate(ctx, sp, GateSpec{Account: account, Bot: b, Now: now, PreferHost: prefer, Stay: stay, Args: args, Before: r.deadline()})
 		return err
 	})
-	return d.CommandID, err
+	return GateSent{d.CommandID, over}, err
 }
 
 // gateHost is the host a gate of the bot's routine prefers: the one the routine's own last succeeded turn ran on, as the
@@ -227,6 +235,48 @@ func gateHost(ctx context.Context, tx pgx.Tx, botID, routine string) (string, er
 	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT host FROM bot_turns WHERE bot_id = $1 AND host <> '' AND NOT away AND status = 'succeeded'
 		ORDER BY routine_id IS NOT DISTINCT FROM nullif($2, '')::uuid AND $2 <> '' DESC, finished_at DESC LIMIT 1), '')`, botID, routine).Scan(&host)
 	return host, err
+}
+
+// gatePlace is the host that the gate of routine prefers. stay: it goes there however full that is, as that is its good
+// host (gatePassedTx); before it has one it is gateHost's, while that has room.
+func gatePlace(ctx context.Context, tx pgx.Tx, botID, routine string) (host string, stay bool, err error) {
+	if routine != "" {
+		if err := tx.QueryRow(ctx, `SELECT gate_good_host FROM bot_routines WHERE id = $1`, routine).Scan(&host); err != nil || host != "" {
+			return host, true, err
+		}
+	}
+	host, err = gateHost(ctx, tx, botID, routine)
+	return host, false, err
+}
+
+// gateMaySettle is the good host that a pass of routine r's gate, about to be sent, replaces ("" for none yet), or nil: then it changes
+// nothing. It may when the gate has no good host, when its bot's host (pinned) was set by hand, or when the good one is archived or may no longer run bots.
+// It may not on a stand-in, while the good host is only down: a gate that could not read what it watches (a tool is missing, SSH
+// is refused) may answer quietly all the same, and nothing in a verdict tells the two apart. A routine with a host of its own needs no good one.
+func gateMaySettle(ctx context.Context, tx pgx.Tx, r Routine, pinned, good string) (*string, error) {
+	switch {
+	case r.Host != "":
+		return nil, nil
+	case good == "" || pinned != "":
+		return &good, nil
+	}
+	var stands bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM hosts WHERE name = $1 AND bot_turns_allowed AND archived_at IS NULL)`, good).Scan(&stands); err != nil || stands {
+		return nil, err
+	}
+	return &good, nil
+}
+
+// gatePassedTx confirms, with the good verdict of firing's gate, what was settled when it was sent (gateMaySettle): its host is
+// now the gate's good one. Not with anything on stderr, nor when another gate has settled since. One sent
+// before the routine's own host or gate command was changed may not either (updateRoutineTx).
+func gatePassedTx(ctx context.Context, tx pgx.Tx, firing int64, g *hostclient.BotGateResult) error {
+	if g.Stderr != "" {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `UPDATE bot_routines r SET gate_good_host = c.host FROM bot_routine_firings f JOIN commands c ON c.id = f.gate_command_id
+		WHERE f.id = $1 AND r.id = f.routine_id AND r.gate_good_host = f.gate_settles_over`, firing)
+	return err
 }
 
 // gateOutcome is what the engine makes of a finished bot_gate_run, failing closed: wake the agent
@@ -289,6 +339,10 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 		var firing int64
 		var account int64
 		var routineID, botID string
+		// The routine before its firing, as an edit of it (updateRoutineTx) and FireDue lock them: the other way round two could wait for each other.
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM bot_routines WHERE id = (SELECT routine_id FROM bot_routine_firings WHERE gate_command_id = $1 AND status = 'gating') FOR UPDATE`, commandID); err != nil {
+			return nil, err
+		}
 		err := tx.QueryRow(ctx, `SELECT id, account_id, routine_id::text, bot_id::text FROM bot_routine_firings
 			WHERE gate_command_id = $1 AND status = 'gating' FOR UPDATE`, commandID).Scan(&firing, &account, &routineID, &botID)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -363,6 +417,9 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 			return addPending(nil, p), publish(ctx, tx, account, botID)
 		}
 		g := c.result.Gate
+		if err := gatePassedTx(ctx, tx, firing, g); err != nil {
+			return nil, err
+		}
 		summary := clipText(g.Summary, 2000)
 		if !wake {
 			if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET status = 'gate_skipped', reason = $2, gate_summary = $2 WHERE id = $1`,

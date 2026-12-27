@@ -194,7 +194,8 @@ const (
 
 // ParseBotGate reads a finished gate's verdict from its exit code and output. The verdict is
 // stdout's last non-empty line: a JSON object with a boolean "wakeAgent", an optional string
-// "summary" and optional "data" (any JSON). Anything else, or a nonzero exit, fails closed.
+// "summary" and optional "data" (any JSON). Anything else, or a nonzero exit, fails closed, and so does a quiet
+// verdict when stderr says that a shell did not find a command (missedCommand).
 func ParseBotGate(exitCode int, stdout, stderr string) BotGateResult {
 	g := BotGateResult{ExitCode: exitCode, Stdout: clipRunes(tail(stdout, botGateOutputTail), botGateOutputTail),
 		Stderr: clipRunes(tail(stderr, botGateOutputTail), botGateOutputTail)}
@@ -211,6 +212,8 @@ func ParseBotGate(exitCode int, stdout, stderr string) BotGateResult {
 		}
 	case why != "":
 		g.Error = why
+	case !verdict.wake && missedCommand(stderr) != "": // it may have found nothing to do only because it could not look
+		g.Error = fmt.Sprintf("gate said there is nothing to do, but did not find a command that it runs: %.100s", missedCommand(stderr))
 	default:
 		g.WakeAgent = verdict.wake
 	}
@@ -427,6 +430,10 @@ func (w *Watcher) botsDir() (string, error) {
 func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (CommandResult, error) {
 	switch a := parsed.(type) {
 	case BotGateRunArgs:
+		path := gatePath()
+		if err := checkGateTools(path); err != nil {
+			return CommandResult{}, err
+		}
 		dir, err := w.botDir(botLane{a.BotID, a.LaneID})
 		if err != nil {
 			return CommandResult{}, err
@@ -436,7 +443,7 @@ func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (Comm
 				return CommandResult{}, err
 			}
 		}
-		g := w.runBotGate(ctx, dir, a)
+		g := w.runBotGate(ctx, dir, path, a)
 		return CommandResult{Gate: &g}, nil
 	case BotWorkspaceCollectArgs:
 		if a.Container {
@@ -1023,17 +1030,18 @@ func (b *capBuffer) Write(p []byte) (int, error) {
 
 // runBotGate runs a's command with sh -c in dir, in its own process group, for at most 30s, and
 // reads its verdict (ParseBotGate). A gate that times out, prints too much or cannot start fails
-// closed with why; its result still carries what it printed.
-func (w *Watcher) runBotGate(ctx context.Context, dir string, a BotGateRunArgs) BotGateResult {
+// closed with why; its result still carries what it printed. path is its PATH (gatePath).
+func (w *Watcher) runBotGate(ctx context.Context, dir, path string, a BotGateRunArgs) BotGateResult {
 	limit := w.botGateTimeout
 	if limit <= 0 {
 		limit = botGateDefaultLimit
 	}
 	cctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "sh", "-c", a.Command)
+	cmd := exec.CommandContext(cctx, gateShell, "-c", a.Command)
+	cmd.Args[0] = "sh" // as its messages name it
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), botIDEnv+"="+a.BotID, botDirEnv+"="+dir)
+	cmd.Env = append(os.Environ(), "PATH="+path, botIDEnv+"="+a.BotID, botDirEnv+"="+dir)
 	cmd.Stdin = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
