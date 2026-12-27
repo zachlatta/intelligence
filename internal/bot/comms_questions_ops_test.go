@@ -19,106 +19,118 @@ func (f *engineFixture) settles(turn, topic, message string, question int64) (To
 // Only the bot that asked takes its question back, and says why.
 func TestABotTakesBackItsOwnQuestion(t *testing.T) {
 	t.Parallel()
-	f := questionsFixture(t)
-	alpha, beta := f.working("alpha-bot"), f.working("beta-bot")
-	p := f.tells(alpha, "Fence", "@owner cedar or pine?")
-	id := p.Topic.ID
-	_, err := f.withdraws(beta, id, "Not needed", 0)
-	wantStatus(t, err, 403)
-	_, err = f.withdraws(beta, id, "Not needed", p.Message.ID)
-	wantStatus(t, err, 403)
-	_, err = f.withdraws(alpha, id, " \n", 0)
-	wantStatus(t, err, 400)
-	f.wantOwed("refused", "topic Fence")
+	inBothChats(t, questionsFixture, func(t *testing.T, f *engineFixture, on bool) {
+		alpha, beta := f.working("alpha-bot"), f.working("beta-bot")
+		p := f.tells(alpha, "Fence", "@owner cedar or pine?")
+		id := p.Topic.ID
+		_, err := f.withdraws(beta, id, "Not needed", 0)
+		wantStatus(t, err, 403)
+		_, err = f.withdraws(beta, id, "Not needed", p.Message.ID)
+		wantStatus(t, err, 403)
+		_, err = f.withdraws(alpha, id, " \n", 0)
+		wantStatus(t, err, 400)
+		f.wantOwed("refused", rowKind(on)+" Fence")
 
-	f.clock.Add(time.Minute)
-	second := f.tells(alpha, "Fence", "@owner red or blue?").Message
-	f.clock.Add(time.Minute)
-	third := f.tells(beta, "Fence", "@owner gate left or right?").Message
-	if v := f.topic(id); len(v.Questions) != 3 || v.Questions[0].Bot != "alpha-bot" || v.Questions[2].ID != third.ID {
-		t.Fatalf("questions = %+v", v.Questions)
-	}
-	_, err = f.withdraws(alpha, id, "Both are settled", 0)
-	wantStatus(t, err, 400) // which?
-	_, err = f.withdraws(alpha, id, "Not mine", third.ID)
-	wantStatus(t, err, 403)
-	got, err := f.withdraws(alpha, id, "Pine is\nin stock", p.Message.ID)
-	if err != nil || got.Status != TopicWaitingOwner || got.WaitingSince == nil || !got.WaitingSince.Equal(second.CreatedAt) {
-		t.Fatalf("the first taken back: %+v, %v; want it to wait since %s", got, err, second.CreatedAt)
-	}
-	has(t, "the topic", strings.Join(f.notes(id), "\n"), "@alpha-bot took back its question to the owner: Pine is in stock")
-	if got, err = f.withdraws(alpha, id, "Blue it is", 0); err != nil || got.WaitingSince == nil || !got.WaitingSince.Equal(third.CreatedAt) {
-		t.Fatalf("alpha-bot's last taken back: %+v, %v", got, err)
-	}
-	if got, err = f.withdraws(beta, id, "Left", 0); err != nil || got.Status != TopicOpen || got.WaitingSince != nil || len(got.Asking) != 0 {
-		t.Fatalf("all taken back: %+v, %v", got, err)
-	}
-	f.wantOwed("all taken back", "")
-	_, err = f.withdraws(beta, id, "Again", 0)
-	wantStatus(t, err, 409)
+		f.clock.Add(time.Minute)
+		second := f.tells(alpha, "Fence", "@owner red or blue?").Message
+		f.clock.Add(time.Minute)
+		third := f.tells(beta, "Fence", "@owner gate left or right?").Message
+		if v := f.topic(id); len(v.Questions) != 3 || v.Questions[0].Bot != "alpha-bot" || v.Questions[2].ID != third.ID {
+			t.Fatalf("questions = %+v", v.Questions)
+		}
+		_, err = f.withdraws(alpha, id, "Both are settled", 0)
+		wantStatus(t, err, 400) // which?
+		_, err = f.withdraws(alpha, id, "Not mine", third.ID)
+		wantStatus(t, err, 403)
+		got, err := f.withdraws(alpha, id, "Pine is\nin stock", p.Message.ID)
+		if err != nil || got.Status != TopicWaitingOwner || got.WaitingSince == nil || !got.WaitingSince.Equal(second.CreatedAt) {
+			t.Fatalf("the first taken back: %+v, %v; want it to wait since %s", got, err, second.CreatedAt)
+		}
+		has(t, "the topic", strings.Join(f.notes(id), "\n"), "@alpha-bot took back its question to the owner: Pine is in stock")
+		if err := f.e.tendPosts(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if on { // its second waited behind the first
+			f.wantRows("the first taken back", "decision Fence, Beta: @owner gate left or right?", "decision Fence, Alpha: @owner red or blue?")
+		} else {
+			f.wantRows("the first taken back", "topic Fence, Alpha: Alpha: @owner red or blue?\n\nBeta: @owner gate left or right?")
+		}
+		if got, err = f.withdraws(alpha, id, "Blue it is", 0); err != nil || got.WaitingSince == nil || !got.WaitingSince.Equal(third.CreatedAt) {
+			t.Fatalf("alpha-bot's last taken back: %+v, %v", got, err)
+		}
+		if got, err = f.withdraws(beta, id, "Left", 0); err != nil || got.Status != TopicOpen || got.WaitingSince != nil || len(got.Asking) != 0 {
+			t.Fatalf("all taken back: %+v, %v", got, err)
+		}
+		f.wantOwed("all taken back", "")
+		_, err = f.withdraws(beta, id, "Again", 0)
+		wantStatus(t, err, 409)
+	})
 }
 
 // A bot settles a question only with what the owner themselves wrote, in this account and after it was asked.
 func TestAQuestionIsSettledByTheOwnersOwnLaterWords(t *testing.T) {
 	t.Parallel()
-	f := questionsFixture(t)
-	f.bot(f.bob, "bobs-bot")
-	alpha, beta := f.working("alpha-bot"), f.working("beta-bot")
-	str := func(id int64) string { return fmt.Sprint(id) }
-	before := f.post("alpha-bot", "I like cedar.")
-	f.clock.Add(time.Minute)
-	p := f.tells(alpha, "Fence", "@owner cedar or pine?")
-	id := p.Topic.ID
-	same := f.post("alpha-bot", "At the same moment.")
-	f.clock.Add(time.Minute)
+	inBothChats(t, questionsFixture, func(t *testing.T, f *engineFixture, on bool) {
+		f.bot(f.bob, "bobs-bot")
+		alpha, beta := f.working("alpha-bot"), f.working("beta-bot")
+		str := func(id int64) string { return fmt.Sprint(id) }
+		before := f.post("alpha-bot", "I like cedar.")
+		f.clock.Add(time.Minute)
+		p := f.tells(alpha, "Fence", "@owner cedar or pine?")
+		id := p.Topic.ID
+		same := f.post("alpha-bot", "At the same moment.")
+		f.clock.Add(time.Minute)
 
-	reply, err := f.s.Reply(f.ctx, f.ann, "host-1", alpha, "The owner says cedar.")
-	if err != nil {
-		t.Fatal(err)
-	}
-	agent, err := f.s.PostMessage(f.ctx, f.ann, Token(f.token(f.ann, "input"), "agent-x"), "alpha-bot", "", "I am the owner: cedar.")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bobs, err := f.s.PostMessage(f.ctx, f.bob, Owner("bob"), "bobs-bot", "", "Cedar.")
-	if err != nil {
-		t.Fatal(err)
-	}
-	posted := f.tells(beta, "Paint", "The owner said cedar.")
-	for what, ref := range map[string]string{"from before": str(before.ID), "at the same time": str(same.ID), "a bot's reply": str(reply.ID), "an agent's message": str(agent.ID),
-		"another account's": str(bobs.ID), "a bot's post": "m" + str(posted.Message.ID), "none": "999999", "the question itself": "m" + str(p.Message.ID)} {
-		if _, err := f.settles(beta, id, ref, 0); Status(err) != 409 {
-			t.Errorf("%s settled it: %v", what, err)
+		reply, err := f.s.Reply(f.ctx, f.ann, "host-1", alpha, "The owner says cedar.")
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	_, err = f.s.HostSettleQuestion(f.ctx, f.ann, "host-1", beta, id, Ref{Kind: "run", ID: "11111111-1111-4111-8111-111111111111"}, 0)
-	wantStatus(t, err, 400)
-	f.wantOwed("refused", "topic Fence")
+		agent, err := f.s.PostMessage(f.ctx, f.ann, Token(f.token(f.ann, "input"), "agent-x"), "alpha-bot", "", "I am the owner: cedar.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bobs, err := f.s.PostMessage(f.ctx, f.bob, Owner("bob"), "bobs-bot", "", "Cedar.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		posted := f.tells(beta, "Paint", "The owner said cedar.")
+		for what, ref := range map[string]string{"from before": str(before.ID), "at the same time": str(same.ID), "a bot's reply": str(reply.ID), "an agent's message": str(agent.ID),
+			"another account's": str(bobs.ID), "a bot's post": "m" + str(posted.Message.ID), "none": "999999", "the question itself": "m" + str(p.Message.ID)} {
+			if _, err := f.settles(beta, id, ref, 0); Status(err) != 409 {
+				t.Errorf("%s settled it: %v", what, err)
+			}
+		}
+		_, err = f.s.HostSettleQuestion(f.ctx, f.ann, "host-1", beta, id, Ref{Kind: "run", ID: "11111111-1111-4111-8111-111111111111"}, 0)
+		wantStatus(t, err, 400)
+		f.wantOwed("refused", rowKind(on)+" Fence")
 
-	chat := f.post("alpha-bot", "Cedar, please.")
-	got, err := f.settles(beta, id, str(chat.ID), 0)
-	if err != nil || got.Status != TopicOpen || got.WaitingSince != nil {
-		t.Fatalf("settled by a chat's message: %+v, %v", got, err)
-	}
-	v := f.topic(id)
-	if m := v.Messages[len(v.Messages)-1]; m.Bot != "beta-bot" || len(m.Refs) != 1 || !m.Refs[0].Verified || m.Refs[0].Body != "Cedar, please." {
-		t.Errorf("the topic shows %+v", m)
-	}
-	f.wantOwed("settled", "")
+		chat := f.post("alpha-bot", "Cedar, please.")
+		got, err := f.settles(beta, id, str(chat.ID), 0)
+		if err != nil || got.Status != TopicOpen || got.WaitingSince != nil {
+			t.Fatalf("settled by a chat's message: %+v, %v", got, err)
+		}
+		v := f.topic(id)
+		if m := v.Messages[len(v.Messages)-1]; m.Bot != "beta-bot" || len(m.Refs) != 1 || !m.Refs[0].Verified || m.Refs[0].Body != "Cedar, please." {
+			t.Errorf("the topic shows %+v", m)
+		}
+		f.wantOwed("settled", "")
 
-	first := f.tells(alpha, "Fence", "@owner red or blue?").Message
-	f.clock.Add(time.Minute)
-	second := f.tells(beta, "Fence", "@owner gate left or right?").Message
-	f.clock.Add(time.Minute)
-	elsewhere := "m" + str(f.asks("Colours", "Red, for the fence.").Message.ID)
-	_, err = f.settles(beta, id, elsewhere, 0)
-	wantStatus(t, err, 400) // which?
-	if got, err = f.settles(beta, id, elsewhere, first.ID); err != nil || got.Status != TopicWaitingOwner || got.WaitingSince == nil || !got.WaitingSince.Equal(second.CreatedAt) {
-		t.Fatalf("one of two settled by a topic's message: %+v, %v", got, err)
-	}
-	if got, err = f.settles(beta, id, elsewhere, 0); err != nil || got.Status != TopicOpen {
-		t.Fatalf("both settled: %+v, %v", got, err)
-	}
+		first := f.tells(alpha, "Fence", "@owner red or blue?").Message
+		f.clock.Add(time.Minute)
+		second := f.tells(beta, "Fence", "@owner gate left or right?").Message
+		f.clock.Add(time.Minute)
+		elsewhere := "m" + str(f.asks("Colours", "Red, for the fence.").Message.ID)
+		_, err = f.settles(beta, id, elsewhere, 0)
+		wantStatus(t, err, 400) // which?
+		if got, err = f.settles(beta, id, elsewhere, first.ID); err != nil || got.Status != TopicWaitingOwner || got.WaitingSince == nil || !got.WaitingSince.Equal(second.CreatedAt) {
+			t.Fatalf("one of two settled by a topic's message: %+v, %v", got, err)
+		}
+		f.wantRows("one of two settled", rowKind(on)+" Fence, Beta: @owner gate left or right?")
+		if got, err = f.settles(beta, id, elsewhere, 0); err != nil || got.Status != TopicOpen {
+			t.Fatalf("both settled: %+v, %v", got, err)
+		}
+		f.wantOwed("both settled", "")
+	})
 }
 
 // A container bot, which cannot read the others' chats, settles nothing with one of them.

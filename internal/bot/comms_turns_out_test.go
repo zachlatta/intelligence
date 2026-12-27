@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 	"testing"
@@ -116,27 +117,66 @@ func TestOutOfTurnsIsToldOnceHoweverManyWakesAreRefused(t *testing.T) {
 	}
 }
 
-// The note stands once beside a bot's question, hides none of it, and goes alone when the primary bot gives turns.
+// The note stands once beside a bot's question, hides none of it, says none of it again, and goes alone when the primary
+// bot gives turns. In the owner's main chat the question is the decision's row, and the topic's has the note alone.
 func TestTheOutOfTurnsNoteStandsOnceBesideAQuestion(t *testing.T) {
 	t.Parallel()
-	f := questionsFixture(t)
-	alpha, chief := f.working("alpha-bot"), f.working("chief")
-	id := f.tells(alpha, "Hoses", "@owner long or short?").Topic.ID
-	f.outOfTurnsHere(alpha, "Hoses")
-	f.pass()
-	if n := f.chiefTold(); n != 1 {
-		t.Fatalf("chief was told %d times", n)
-	}
-	f.exec(`UPDATE bots SET status = 'paused' WHERE slug = 'chief'`)
-	for range 2 {
-		f.withOwner("beside a question", id, f.refusedWake(alpha, "Hoses"), 2)
-		has(t, "Needs you", f.askedOfOwner(), "Alpha: @owner long or short?", "Channels: Topic paused at 12/12 bot turns: waiting for the owner")
-	}
-	f.exec(`UPDATE bots SET status = 'active' WHERE slug = 'chief'`)
-	if _, err := f.s.HostMoreTurns(f.ctx, f.ann, "host-1", chief, id); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.askedOfOwner(); got != "Alpha: @owner long or short?" {
-		t.Errorf("with more turns Needs you has %q", got)
-	}
+	inBothChats(t, questionsFixture, func(t *testing.T, f *engineFixture, on bool) {
+		alpha, chief := f.working("alpha-bot"), f.working("chief")
+		id := f.tells(alpha, "Hoses", "@owner long or short?").Topic.ID
+		question := rowKind(on) + " Hoses, Alpha: @owner long or short?"
+		f.outOfTurnsHere(alpha, "Hoses")
+		f.pass()
+		if n := f.chiefTold(); n != 1 {
+			t.Fatalf("chief was told %d times", n)
+		}
+		f.wantRows("the primary bot has it", question)
+		f.exec(`UPDATE bots SET status = 'paused' WHERE slug = 'chief'`)
+		var note string // the first, which asks: a later refusal adds no second one
+		for range 2 {
+			said := f.refusedWake(alpha, "Hoses")
+			note = cmp.Or(note, said)
+			if n := len(f.topic(id).Topic.Asking); n != 2 || !strings.HasPrefix(said, "Topic paused at 12/12 bot turns: waiting for the owner") {
+				t.Errorf("beside a question: %d questions, want 2; the topic says %q", n, said)
+			}
+			if on {
+				f.wantRows("beside a question", question, "topic Hoses, Channels: "+note)
+			} else {
+				f.wantRows("beside a question", "topic Hoses, Alpha: Alpha: @owner long or short?\n\nChannels: "+note)
+			}
+		}
+		f.exec(`UPDATE bots SET status = 'active' WHERE slug = 'chief'`)
+		if _, err := f.s.HostMoreTurns(f.ctx, f.ann, "host-1", chief, id); err != nil {
+			t.Fatal(err)
+		}
+		f.wantRows("with more turns", question)
+	})
+}
+
+// The note was there first and stays when the question that came beside it is taken back, until there are turns.
+func TestTheOutOfTurnsNoteOutlivesTheQuestionBesideIt(t *testing.T) {
+	t.Parallel()
+	inBothChats(t, questionsFixture, func(t *testing.T, f *engineFixture, on bool) {
+		f.exec(`UPDATE bots SET is_primary = false`)
+		alpha, chief := f.working("alpha-bot"), f.working("chief")
+		p := f.outOfTurns(alpha, "Hoses")
+		note := "topic Hoses, Channels: " + p.Notice
+		f.wantRows("out of turns", note)
+		f.clock.Add(time.Minute)
+		f.tells(alpha, "Hoses", "@owner long or short?")
+		if on {
+			f.wantRows("and a question", "decision Hoses, Alpha: @owner long or short?", note)
+		} else {
+			f.wantRows("and a question", "topic Hoses, Channels: Channels: "+p.Notice+"\n\nAlpha: @owner long or short?")
+		}
+		if _, err := f.withdraws(alpha, p.Topic.ID, "Measured it", 0); err != nil {
+			t.Fatal(err)
+		}
+		f.wantRows("the question taken back", note)
+		f.exec(`UPDATE bots SET is_primary = true WHERE slug = 'chief'`)
+		if _, err := f.s.HostMoreTurns(f.ctx, f.ann, "host-1", chief, p.Topic.ID); err != nil {
+			t.Fatal(err)
+		}
+		f.wantRows("with more turns")
+	})
 }

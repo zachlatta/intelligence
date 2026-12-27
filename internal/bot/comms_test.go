@@ -487,40 +487,53 @@ func TestABotsPostHasLimits(t *testing.T) {
 
 func TestATopicWaitsOnTheOwnerOnceAndResolves(t *testing.T) {
 	t.Parallel()
-	f := commsFixture(t)
-	alpha := f.working("alpha-bot")
-	needs := func() int {
-		return f.count(`SELECT count(*) FROM needs_you WHERE kind = 'topic' AND link LIKE '/bots/channels/general/%'
-			AND asker_kind = 'bot' AND asker_verified AND group_key = '' AND group_count = 1 AND group_ids = ARRAY[id]`)
-	}
-	p := f.tells(alpha, "Budget", "@owner may I spend 20?")
-	if !p.Escalated || p.Topic.Status != TopicWaitingOwner || len(p.Unknown) != 0 || needs() != 1 {
-		t.Fatalf("posted = %+v, %d in needs_you", p, needs())
-	}
-	since := *p.Topic.WaitingSince
-	f.clock.Add(time.Minute)
-	if p = f.tells(alpha, "Budget", "@ann it is for the example feed"); !p.Topic.WaitingSince.Equal(since) || needs() != 1 {
-		t.Fatalf("asked again: %+v, %d in needs_you", p.Topic, needs())
-	}
-	f.tells(alpha, "Budget", "Telling @_owner in passing")
-	if len(f.push.msgs) != 0 || f.count(`SELECT count(*) FROM notification_events`) != 0 {
-		t.Error("a topic that waits told a phone")
-	}
-	if q := f.asks("Budget", "Yes, 20."); q.Topic.Status != TopicOpen || needs() != 0 {
-		t.Fatalf("after the owner's answer: %+v, %d in needs_you", q.Topic, needs())
-	}
-	got, err := f.s.HostResolveTopic(f.ctx, f.ann, "host-1", alpha, p.Topic.ID, "Spend up to 20.")
-	if err != nil || got.Status != TopicResolved || got.Decision != "Spend up to 20." {
-		t.Fatalf("resolved = %+v, %v", got, err)
-	}
-	_, err = f.s.HostPostTopic(f.ctx, f.ann, "host-1", alpha, CommsPost{Topic: p.Topic.ID, Text: "One more thing"})
-	wantStatus(t, err, 409)
-	if q := f.tells(alpha, "Budget", "A new one"); q.Topic.ID == p.Topic.ID {
-		t.Error("a bot's post by title went to the resolved topic")
-	}
-	if got, err = f.s.ReopenTopic(f.ctx, f.ann, p.Topic.ID); err != nil || got.Status != TopicOpen {
-		t.Fatalf("reopened = %+v, %v", got, err)
-	}
+	inBothChats(t, commsFixture, func(t *testing.T, f *engineFixture, on bool) {
+		alpha := f.working("alpha-bot")
+		link := "/bots/channels/general/%"
+		if on {
+			link = "" // the main chat, by its thread
+		}
+		needs := func() int {
+			return f.count(`SELECT count(*) FROM needs_you WHERE kind = $1 AND link LIKE $2
+				AND asker_kind = 'bot' AND asker_verified AND group_key = '' AND group_count = 1 AND group_ids = ARRAY[id]`, rowKind(on), link)
+		}
+		p := f.tells(alpha, "Budget", "@owner may I spend 20?")
+		if !p.Escalated || p.Topic.Status != TopicWaitingOwner || len(p.Unknown) != 0 || needs() != 1 {
+			t.Fatalf("posted = %+v, %d in needs_you", p, needs())
+		}
+		f.wantOwed("asked", rowKind(on)+" Budget")
+		since := *p.Topic.WaitingSince
+		f.clock.Add(time.Minute)
+		if p = f.tells(alpha, "Budget", "@ann it is for the example feed"); !p.Topic.WaitingSince.Equal(since) || needs() != 1 {
+			t.Fatalf("asked again: %+v, %d in needs_you", p.Topic, needs())
+		}
+		f.wantOwed("asked again", rowKind(on)+" Budget")
+		if on {
+			f.wantMore("asked again", 1)
+		} else {
+			f.wantMore("asked again", 0)
+		}
+		f.tells(alpha, "Budget", "Telling @_owner in passing")
+		if len(f.push.msgs) != 0 || f.count(`SELECT count(*) FROM notification_events`) != 0 {
+			t.Error("a topic that waits told a phone")
+		}
+		if q := f.asks("Budget", "Yes, 20."); q.Topic.Status != TopicOpen || needs() != 0 {
+			t.Fatalf("after the owner's answer: %+v, %d in needs_you", q.Topic, needs())
+		}
+		f.wantOwed("answered", "")
+		got, err := f.s.HostResolveTopic(f.ctx, f.ann, "host-1", alpha, p.Topic.ID, "Spend up to 20.")
+		if err != nil || got.Status != TopicResolved || got.Decision != "Spend up to 20." {
+			t.Fatalf("resolved = %+v, %v", got, err)
+		}
+		_, err = f.s.HostPostTopic(f.ctx, f.ann, "host-1", alpha, CommsPost{Topic: p.Topic.ID, Text: "One more thing"})
+		wantStatus(t, err, 409)
+		if q := f.tells(alpha, "Budget", "A new one"); q.Topic.ID == p.Topic.ID {
+			t.Error("a bot's post by title went to the resolved topic")
+		}
+		if got, err = f.s.ReopenTopic(f.ctx, f.ann, p.Topic.ID); err != nil || got.Status != TopicOpen {
+			t.Fatalf("reopened = %+v, %v", got, err)
+		}
+	})
 }
 
 // Whoever resolves a topic, what they decided is one line of what Intelligence says there, after who it was.

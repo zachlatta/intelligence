@@ -60,6 +60,47 @@ func (f *engineFixture) closeCards() {
 	}
 }
 
+// inBothChats runs fn for bots whose main chat is the owner's alone (on), and for bots with one chat for all. It sets
+// the switch of each itself: what a new bot starts with decides nothing here.
+func inBothChats(t *testing.T, fixture func(*testing.T) *engineFixture, fn func(t *testing.T, f *engineFixture, on bool)) {
+	t.Helper()
+	for name, on := range map[string]bool{"owner's main chat": true, "one chat for all": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := fixture(t)
+			for _, slug := range strings.Split(f.count1(`SELECT string_agg(slug, ',' ORDER BY slug) FROM bots`), ",") {
+				f.ownerMain(slug, on)
+			}
+			fn(t, f, on)
+		})
+	}
+}
+
+// rowKind is the kind of the one row of Needs you that a topic's question has.
+func rowKind(on bool) string {
+	if on {
+		return "decision"
+	}
+	return "topic"
+}
+
+// wantRows checks every row of Needs you, with its words: "kind title, asker: detail", by kind, title and detail.
+func (f *engineFixture) wantRows(when string, want ...string) {
+	f.t.Helper()
+	got := f.count1(`SELECT coalesce(string_agg(kind || ' ' || title || ', ' || asker || ': ' || detail, E'\n--\n' ORDER BY kind, title, detail), '') FROM needs_you`)
+	if all := strings.Join(want, "\n--\n"); got != all {
+		f.t.Errorf("%s: Needs you has\n%s\nwant\n%s", when, got, all)
+	}
+}
+
+// wantMore checks how many questions Needs you says wait behind those it shows.
+func (f *engineFixture) wantMore(when string, want int) {
+	f.t.Helper()
+	if got := f.count(`SELECT coalesce(sum(more_waiting), 0) FROM needs_you`); got != want {
+		f.t.Errorf("%s: %d more wait, want %d", when, got, want)
+	}
+}
+
 // A topic's question is one post in the asking bot's main chat, one row and one notice. The answer in the
 // chat goes to the topic, which waits no more.
 func TestATopicsQuestionIsAnsweredInTheMainChat(t *testing.T) {
@@ -254,28 +295,91 @@ func TestAnUrgentQuestionAnsweredWhileItWaitsClosesItsNotice(t *testing.T) {
 	f.wantPosts("answered", "posted Which park?; answered Shut the water off?")
 }
 
-// A bot with one chat for all has a record of its question too, released from the start: the topic has the row.
+// Wherever its row is, a topic's question has a record and one notice. Of a bot with one chat for all it is released from
+// the start: the topic has the row, and nothing is in the chat.
 func TestAQuestionOfABotWithOneChatHasARecord(t *testing.T) {
 	t.Parallel()
-	f := commsFixture(t)
-	topic, turn, n := f.question("alpha-bot", "Budget", "Spend 20?", "")
-	f.says(turn, "Asked.")
-	f.pass()
-	f.wantPosts("asked", "released Spend 20?")
-	f.wantOwed("asked", "topic Budget")
-	if !n.Notified || f.noticed() != 1 || !strings.HasSuffix(f.told(), "/bots/channels/general/"+topic) {
-		t.Errorf("notified = %+v, notices = %q", n, f.told())
-	}
-	if got := f.count(`SELECT count(*) FROM bot_messages WHERE role = 'bot'`); got != 0 {
-		t.Errorf("%d messages in its chat", got)
-	}
-	f.asks("Budget", "Yes.")
-	f.wantPosts("answered", "answered Spend 20?")
-	f.wantOwed("answered", "")
-	f.closeCards()
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE card_closed_at IS NULL`); n != 0 {
-		t.Errorf("%d notices still open", n)
-	}
+	inBothChats(t, commsFixture, func(t *testing.T, f *engineFixture, on bool) {
+		topic, turn, n := f.question("alpha-bot", "Budget", "Spend 20?", "")
+		f.says(turn, "Asked.")
+		f.pass()
+		status, row, link, messages := PostReleased, "topic Budget", "/bots/channels/general/"+topic, 0
+		if on {
+			status, row, messages = PostPosted, "decision Spend 20?", 1
+			link = f.count1(`SELECT '/bots/alpha-bot?message=' || message_id FROM bot_owner_posts`)
+		}
+		f.wantPosts("asked", status+" Spend 20?")
+		f.wantOwed("asked", row)
+		if !n.Notified || n.Post != status || f.noticed() != 1 || !strings.HasSuffix(f.told(), " -> "+link) {
+			t.Errorf("notified = %+v, notices = %q", n, f.told())
+		}
+		if got := f.count(`SELECT count(*) FROM bot_messages WHERE role = 'bot'`); got != messages {
+			t.Errorf("%d messages in its chat, want %d", got, messages)
+		}
+		f.asks("Budget", "Yes.")
+		f.wantPosts("answered", "answered Spend 20?")
+		f.wantOwed("answered", "")
+		f.closeCards()
+		if n := f.count(`SELECT count(*) FROM notification_events WHERE card_closed_at IS NULL`); n != 0 {
+			t.Errorf("%d notices still open", n)
+		}
+	})
+}
+
+// A bot's second question in a topic is in Needs you while the first waits: counted behind it in the bot's main chat, and
+// posted there, and told, once the first is answered; with one chat for all, both are in the topic's row.
+func TestASecondQuestionIsCountedThenPosted(t *testing.T) {
+	t.Parallel()
+	inBothChats(t, questionsFixture, func(t *testing.T, f *engineFixture, on bool) {
+		alpha := f.working("alpha-bot")
+		first := f.tells(alpha, "Fence", "@owner cedar or pine?")
+		id := first.Topic.ID
+		f.clock.Add(time.Minute)
+		f.tells(alpha, "Fence", "@owner red or blue?")
+		if err := f.e.tendPosts(f.ctx); err != nil { // the first is open still
+			t.Fatal(err)
+		}
+		before := f.noticed()
+		if on {
+			f.wantPosts("both asked", "posted Fence; waiting Fence")
+			f.wantRows("both asked", "decision Fence, Alpha: @owner cedar or pine?")
+			f.wantMore("both asked", 1)
+		} else {
+			f.wantPosts("both asked", "released Fence; released Fence")
+			f.wantRows("both asked", "topic Fence, Alpha: Alpha: @owner cedar or pine?\n\nAlpha: @owner red or blue?")
+			f.wantMore("both asked", 0)
+		}
+		f.wantTopic("both asked", id, TopicWaitingOwner, 2)
+
+		f.clock.Add(time.Minute)
+		if on {
+			post := f.count1(`SELECT id::text FROM bot_owner_posts WHERE status = 'posted'`)
+			f.post1("alpha-bot", owner, NewMessage{Text: "Cedar.", PostID: post})
+		} else if _, err := f.settles(alpha, id, fmt.Sprint(f.post("alpha-bot", "Cedar.").ID), first.Message.ID); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := f.e.tendPosts(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.wantRows("the first answered", rowKind(on)+" Fence, Alpha: @owner red or blue?")
+		f.wantMore("the first answered", 0)
+		f.wantTopic("the first answered", id, TopicWaitingOwner, 1)
+		told := 0
+		if on {
+			told = 1
+			f.wantPosts("the first answered", "answered Fence; posted Fence")
+		} else {
+			f.wantPosts("the first answered", "answered Fence; released Fence")
+		}
+		if got := f.noticed() - before; got != told {
+			t.Errorf("%d notices as the second came up, want %d", got, told)
+		}
+		f.asks("Fence", "Blue.")
+		f.wantRows("both answered")
+		f.wantPosts("both answered", "answered Fence; answered Fence")
+	})
 }
 
 // The primary bot's live facts have a topic's question once too, wherever it is: posted, behind the bot's open

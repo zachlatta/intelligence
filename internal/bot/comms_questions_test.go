@@ -46,34 +46,35 @@ func (f *engineFixture) phones() int {
 // What the topic asks stays what Needs you and the phone say it asks, whoever writes there since.
 func TestAQuestionStaysWhateverIsSaidSince(t *testing.T) {
 	t.Parallel()
-	f := questionsFixture(t)
-	id := f.asks("Fence", "@alpha-bot plan it").Wakes[0].TurnID
-	f.atWork(id, "agent-1")
-	f.clock.Add(time.Minute)
-	f.notify(id, Notice{Title: "Which wood?", Body: "Cedar or pine?", Reason: ReasonDecision})
-	beta, gamma := f.working("beta-bot"), f.working("gamma-bot")
-	for i, turn := range []string{beta, gamma, beta} {
+	inBothChats(t, questionsFixture, func(t *testing.T, f *engineFixture, on bool) {
+		id := f.asks("Fence", "@alpha-bot plan it").Wakes[0].TurnID
+		f.atWork(id, "agent-1")
 		f.clock.Add(time.Minute)
-		f.tells(turn, "Fence", fmt.Sprintf("Noted %d.", i))
-	}
-	const question = "Alpha: **Which wood?**\n\nCedar or pine?"
-	if got := f.askedOfOwner(); got != question {
-		t.Errorf("Needs you has %q, want %q", got, question)
-	}
-	if got := f.count1(`SELECT string_agg(title || ' ' || body, '; ') FROM notification_events`); !strings.Contains(got, "Which wood?") || strings.Contains(got, "Noted") {
-		t.Errorf("the phone was told %q", got)
-	}
-	since := f.count1(`SELECT waiting_since::text FROM comms_topics`)
-	f.clock.Add(time.Minute)
-	f.tells(beta, "Fence", "@owner red or blue?")
-	if got, want := f.askedOfOwner(), "Alpha: "+question+"\n\nBeta: @owner red or blue?"; got != want {
-		t.Errorf("with a second question Needs you has %q, want %q", got, want)
-	}
-	if got := f.count1(`SELECT waiting_since::text FROM comms_topics`); got != since {
-		t.Errorf("it waits since %s, want %s", got, since)
-	}
-	f.asks("Fence", "Cedar, and blue.")
-	f.wantOwed("answered", "")
+		f.notify(id, Notice{Title: "Which wood?", Body: "Cedar or pine?", Reason: ReasonDecision})
+		beta, gamma := f.working("beta-bot"), f.working("gamma-bot")
+		for i, turn := range []string{beta, gamma, beta} {
+			f.clock.Add(time.Minute)
+			f.tells(turn, "Fence", fmt.Sprintf("Noted %d.", i))
+		}
+		question, second := "topic Fence, Alpha: **Which wood?**\n\nCedar or pine?", []string{"topic Fence, Alpha: Alpha: **Which wood?**\n\nCedar or pine?\n\nBeta: @owner red or blue?"}
+		if on { // each in the main chat of the bot that asked
+			question = "decision Which wood?, Alpha: Cedar or pine?"
+			second = []string{"decision Fence, Beta: @owner red or blue?", question}
+		}
+		f.wantRows("asked", question)
+		if got := f.count1(`SELECT string_agg(title || ' ' || body, '; ') FROM notification_events`); !strings.Contains(got, "Which wood?") || strings.Contains(got, "Noted") {
+			t.Errorf("the phone was told %q", got)
+		}
+		since := f.count1(`SELECT waiting_since::text FROM comms_topics`)
+		f.clock.Add(time.Minute)
+		f.tells(beta, "Fence", "@owner red or blue?")
+		f.wantRows("with a second question", second...)
+		if got := f.count1(`SELECT waiting_since::text FROM comms_topics`); got != since {
+			t.Errorf("it waits since %s, want %s", got, since)
+		}
+		f.asks("Fence", "Cedar, and blue.")
+		f.wantOwed("answered", "")
+	})
 }
 
 // That bots' turns are used up is for the primary bot, once; the owner is asked nothing.
@@ -106,16 +107,18 @@ func TestOutOfTurnsIsForThePrimaryBotOnce(t *testing.T) {
 // A question in a topic that has no turns left either still waits on the owner, and is what they see.
 func TestAQuestionInATopicOutOfTurnsStaysTheOwners(t *testing.T) {
 	t.Parallel()
-	f := questionsFixture(t)
-	alpha := f.working("alpha-bot")
-	f.tells(alpha, "Hoses", "@owner long or short?")
-	f.exec(`UPDATE comms_topics SET bot_turns_used = max_bot_turns`)
-	f.clock.Add(time.Minute)
-	f.tells(alpha, "Hoses", "@gamma-bot measure it.")
-	f.pass()
-	if got := f.askedOfOwner(); got != "Alpha: @owner long or short?" || f.chiefTold() != 1 {
-		t.Errorf("Needs you has %q, chief was told %d times", got, f.chiefTold())
-	}
+	inBothChats(t, questionsFixture, func(t *testing.T, f *engineFixture, on bool) {
+		alpha := f.working("alpha-bot")
+		f.tells(alpha, "Hoses", "@owner long or short?")
+		f.exec(`UPDATE comms_topics SET bot_turns_used = max_bot_turns`)
+		f.clock.Add(time.Minute)
+		f.tells(alpha, "Hoses", "@gamma-bot measure it.")
+		f.pass()
+		f.wantRows("out of turns", rowKind(on)+" Hoses, Alpha: @owner long or short?")
+		if n := f.chiefTold(); n != 1 {
+			t.Errorf("chief was told %d times", n)
+		}
+	})
 }
 
 // Where no primary bot can be told, the owner is, in words that say what is the matter.
