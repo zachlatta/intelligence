@@ -19,6 +19,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/gittest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -59,7 +60,7 @@ var (
 	v2BareTmplErr  error
 )
 
-func runGit(dir string, args ...string) error {
+func runGit(t *testing.T, dir string, args ...string) error {
 	home, err := os.MkdirTemp("", "git-home-*")
 	if err != nil {
 		return err
@@ -67,7 +68,7 @@ func runGit(dir string, args ...string) error {
 	defer os.RemoveAll(home)
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "HOME="+home, "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.com",
+	cmd.Env = append(os.Environ(), "HOME="+home, "GIT_TEMPLATE_DIR="+gittest.Template(t), "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.com",
 		"GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.com")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -91,7 +92,7 @@ func copyV2BareTemplate(t *testing.T, dst string) {
 		for _, step := range [][]string{
 			{"init", "-q", "-b", "main", src},
 		} {
-			if err := runGit(root, step...); err != nil {
+			if err := runGit(t, root, step...); err != nil {
 				v2BareTmplErr = err
 				return
 			}
@@ -100,15 +101,15 @@ func copyV2BareTemplate(t *testing.T, dst string) {
 			v2BareTmplErr = err
 			return
 		}
-		if err := runGit(src, "add", "."); err != nil {
+		if err := runGit(t, src, "add", "."); err != nil {
 			v2BareTmplErr = err
 			return
 		}
-		if err := runGit(src, "commit", "-q", "-m", "first"); err != nil {
+		if err := runGit(t, src, "commit", "-q", "-m", "first"); err != nil {
 			v2BareTmplErr = err
 			return
 		}
-		if err := runGit(root, "clone", "-q", "--bare", src, bare); err != nil {
+		if err := runGit(t, root, "clone", "-q", "--bare", src, bare); err != nil {
 			v2BareTmplErr = err
 			return
 		}

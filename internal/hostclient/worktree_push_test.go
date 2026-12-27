@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/gittest"
 	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
@@ -23,7 +24,7 @@ func setupPushRepo(t *testing.T) (originDir, mainDir, wtDir string) {
 		t.Helper()
 		cmd := exec.Command("git", args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		cmd.Env = append(os.Environ(), "GIT_TEMPLATE_DIR="+gittest.Template(t), "GIT_TERMINAL_PROMPT=0")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)

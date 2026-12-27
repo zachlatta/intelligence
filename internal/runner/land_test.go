@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/gittest"
 )
 
 // landRig is a fake remote (a bare repository) and a run's clone of it.
@@ -25,7 +27,7 @@ func newLandRig(t *testing.T, gates string) *landRig {
 	t.Helper()
 	root := t.TempDir()
 	src, bare := filepath.Join(root, "src"), filepath.Join(root, "app.git")
-	gitT(t, root, "init", "-q", "-b", "main", src)
+	gitT(t, root, "init", "-q", "--template="+gittest.Template(t), "-b", "main", src)
 	files := map[string]string{"README.md": "hello\n"}
 	if gates != "" {
 		files[GatesFile] = gates
@@ -38,10 +40,10 @@ func newLandRig(t *testing.T, gates string) *landRig {
 	}
 	gitT(t, src, "add", ".")
 	gitT(t, src, "commit", "-q", "-m", "first")
-	gitT(t, root, "clone", "-q", "--bare", src, bare)
+	gitT(t, root, "clone", "-q", "--template="+gittest.Template(t), "--bare", src, bare)
 	g := &landRig{t: t, remote: bare, clone: filepath.Join(root, "run"), other: filepath.Join(root, "other")}
-	gitT(t, root, "clone", "-q", bare, g.clone)
-	gitT(t, root, "clone", "-q", bare, g.other)
+	gitT(t, root, "clone", "-q", "--template="+gittest.Template(t), bare, g.clone)
+	gitT(t, root, "clone", "-q", "--template="+gittest.Template(t), bare, g.other)
 	return g
 }
 

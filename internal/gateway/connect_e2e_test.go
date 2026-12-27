@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
+	"github.com/zachlatta/intelligence/internal/gittest"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 )
 
@@ -112,7 +113,7 @@ func TestGitCloneThroughTheConnectProxy(t *testing.T) {
 	}
 	e := newConnectE2E(t)
 	tmp := t.TempDir()
-	env := toolEnv(tmp)
+	env := append(toolEnv(tmp), "GIT_TEMPLATE_DIR="+gittest.Template(t))
 	work := filepath.Join(tmp, "work")
 	run(t, tmp, env, "git", "init", "-q", work)
 	content := strings.Repeat("through the gateway\n", 5000)

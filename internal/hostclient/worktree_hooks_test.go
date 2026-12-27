@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/gittest"
 	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
@@ -33,7 +34,7 @@ func hookRepo(t *testing.T, withHooks bool) (main, worktree string) {
 		return strings.TrimSpace(string(out))
 	}
 	os.MkdirAll(main, 0o755)
-	git(main, "init", "-q", "-b", "main")
+	git(main, "init", "-q", "--template="+gittest.Template(t), "-b", "main")
 	os.WriteFile(filepath.Join(main, "README.md"), []byte("x\n"), 0o644)
 	if withHooks {
 		os.MkdirAll(filepath.Join(main, ".githooks"), 0o755)

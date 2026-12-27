@@ -61,11 +61,11 @@ func copySignoffTemplate(t *testing.T, origin, seed string) {
 		}
 		signoffTmplRoot = root
 		orig, sd := filepath.Join(root, "origin.git"), filepath.Join(root, "seed")
-		if err := runGit(root, "init", "-q", "--bare", "-b", "main", orig); err != nil {
+		if err := runGit(t, root, "init", "-q", "--bare", "-b", "main", orig); err != nil {
 			signoffTmplErr = err
 			return
 		}
-		if err := runGit(root, "clone", "-q", orig, sd); err != nil {
+		if err := runGit(t, root, "clone", "-q", orig, sd); err != nil {
 			signoffTmplErr = err
 			return
 		}
@@ -88,15 +88,15 @@ func copySignoffTemplate(t *testing.T, origin, seed string) {
 				return
 			}
 		}
-		if err := runGit(sd, "add", "."); err != nil {
+		if err := runGit(t, sd, "add", "."); err != nil {
 			signoffTmplErr = err
 			return
 		}
-		if err := runGit(sd, "commit", "-q", "-m", "start"); err != nil {
+		if err := runGit(t, sd, "commit", "-q", "-m", "start"); err != nil {
 			signoffTmplErr = err
 			return
 		}
-		if err := runGit(sd, "push", "-q", "origin", "HEAD:main"); err != nil {
+		if err := runGit(t, sd, "push", "-q", "origin", "HEAD:main"); err != nil {
 			signoffTmplErr = err
 			return
 		}
@@ -1011,4 +1011,21 @@ func TestLandedFlagsUncheckedPushOnSignoffRuns(t *testing.T) {
 			t.Fatalf("land_unchecked events = %q, want 1 naming %s", evs, pushed2)
 		}
 	})
+}
+
+// Git tidies none of the repositories that the rigs copy while they are copied: each has maintenance
+// off in its own config, so nothing that commits there or pushes to it starts any.
+func TestTheCopiedGitTemplatesHaveMaintenanceOff(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	origin, seed, bare := filepath.Join(dir, "origin.git"), filepath.Join(dir, "seed"), filepath.Join(dir, "app.git")
+	copySignoffTemplate(t, origin, seed)
+	copyV2BareTemplate(t, bare)
+	for _, repo := range []string{origin, seed, bare} {
+		for key, want := range map[string]string{"gc.auto": "0", "maintenance.auto": "false"} {
+			if got := e2eGit(t, repo, "config", "--local", "--default", "unset", "--get", key); got != want {
+				t.Errorf("%s in %s is %s, want %s", key, filepath.Base(repo), got, want)
+			}
+		}
+	}
 }

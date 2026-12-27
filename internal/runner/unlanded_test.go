@@ -6,6 +6,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/gittest"
 )
 
 // unlandedRig is a checkout of an origin with branch, where a run works on branch run since start.
@@ -22,7 +24,7 @@ func newUnlandedRig(t *testing.T, base string) *unlandedRig {
 	root := t.TempDir()
 	g := &unlandedRig{t: t, origin: filepath.Join(root, "origin.git"), dir: filepath.Join(root, "run"), dirOther: filepath.Join(root, "other"),
 		start: time.Now().Add(-time.Hour), base: base, env: os.Environ()}
-	gitT(t, root, "init", "-q", "--bare", "-b", base, g.origin)
+	gitT(t, root, "init", "-q", "--template="+gittest.Template(t), "--bare", "-b", base, g.origin)
 	gitT(t, root, "clone", "-q", g.origin, g.dirOther)
 	g.write(g.dirOther, "a.txt", "a\n")
 	gitT(t, g.dirOther, "checkout", "-q", "-B", base)

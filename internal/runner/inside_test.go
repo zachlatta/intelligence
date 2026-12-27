@@ -12,13 +12,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/gittest"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 )
 
 const testRun = "0123abcd-0000-4000-8000-000000000001"
 
-// gitT runs git for a test, as a committer with a name, outside any user config.
+// gitT runs git for a test, as a committer with a name, outside any user config. It leaves git's own
+// maintenance on, which TestTheFetchesOfARestoreStartNoGitMaintenance needs: make a repository that a
+// test then clones by its path with --template=gittest.Template(t).
 func gitT(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
@@ -38,13 +41,13 @@ func origin(t *testing.T) string {
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	bare := filepath.Join(root, "app.git")
-	gitT(t, root, "init", "-q", "-b", "main", src)
+	gitT(t, root, "init", "-q", "--template="+gittest.Template(t), "-b", "main", src)
 	if err := os.WriteFile(filepath.Join(src, "README.md"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	gitT(t, src, "add", ".")
 	gitT(t, src, "commit", "-q", "-m", "first")
-	gitT(t, root, "clone", "-q", "--bare", src, bare)
+	gitT(t, root, "clone", "-q", "--template="+gittest.Template(t), "--bare", src, bare)
 	return (&url.URL{Scheme: "file", Path: bare}).String()
 }
 

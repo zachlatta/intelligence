@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/gittest"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
@@ -38,7 +39,7 @@ func (g *releaseRig) git(dir string, args ...string) string {
 	g.t.Helper()
 	c := exec.CommandContext(g.t.Context(), "git", args...)
 	c.Dir = dir
-	c.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=file", "GIT_AUTHOR_NAME=Builder", "GIT_AUTHOR_EMAIL=builder@example.com", "GIT_COMMITTER_NAME=Builder", "GIT_COMMITTER_EMAIL=builder@example.com"}
+	c.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TEMPLATE_DIR=" + gittest.Template(g.t), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=file", "GIT_AUTHOR_NAME=Builder", "GIT_AUTHOR_EMAIL=builder@example.com", "GIT_COMMITTER_NAME=Builder", "GIT_COMMITTER_EMAIL=builder@example.com"}
 	out, err := c.CombinedOutput()
 	if err != nil {
 		g.t.Fatalf("%v %s %v", args, out, err)

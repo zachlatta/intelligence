@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/gittest"
 	"github.com/zachlatta/intelligence/internal/signoff"
 )
 
@@ -635,7 +636,7 @@ func upstream(t *testing.T) (bare, u, a, b string) {
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	bare = filepath.Join(root, "app.git")
-	gitT(t, root, "init", "-q", "-b", "main", src)
+	gitT(t, root, "init", "-q", "--template="+gittest.Template(t), "-b", "main", src)
 	if err := os.WriteFile(filepath.Join(src, "README.md"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -648,7 +649,7 @@ func upstream(t *testing.T) (bare, u, a, b string) {
 	gitT(t, src, "add", ".")
 	gitT(t, src, "commit", "-q", "-m", "B")
 	b = gitT(t, src, "rev-parse", "HEAD")
-	gitT(t, root, "clone", "-q", "--bare", src, bare)
+	gitT(t, root, "clone", "-q", "--template="+gittest.Template(t), "--bare", src, bare)
 	return bare, (&url.URL{Scheme: "file", Path: bare}).String(), a, b
 }
 

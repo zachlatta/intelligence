@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/gittest"
 )
 
 // repoWith makes a bare repository whose main has files (path to content; a path ending in * is
@@ -24,11 +26,11 @@ func repoWith(t *testing.T, files map[string]string) (repoURL, src string) {
 	root := t.TempDir()
 	src = filepath.Join(root, "src")
 	bare := filepath.Join(root, "app.git")
-	gitT(t, root, "init", "-q", "-b", "main", src)
+	gitT(t, root, "init", "-q", "--template="+gittest.Template(t), "-b", "main", src)
 	writeFiles(t, src, files)
 	gitT(t, src, "add", ".")
 	gitT(t, src, "commit", "-q", "-m", "first")
-	gitT(t, root, "clone", "-q", "--bare", src, bare)
+	gitT(t, root, "clone", "-q", "--template="+gittest.Template(t), "--bare", src, bare)
 	gitT(t, src, "remote", "add", "origin", bare)
 	return (&url.URL{Scheme: "file", Path: bare}).String(), src
 }

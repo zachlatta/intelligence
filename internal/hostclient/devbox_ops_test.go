@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
+	"github.com/zachlatta/intelligence/internal/gittest"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 )
@@ -47,7 +48,7 @@ func makeBareRepo(t *testing.T) string {
 		if dir != "" {
 			cmd.Dir = dir
 		}
-		cmd.Env = append(cleanHomeEnv(os.Environ(), t.TempDir()),
+		cmd.Env = append(cleanHomeEnv(os.Environ(), t.TempDir()), "GIT_TEMPLATE_DIR="+gittest.Template(t),
 			"GIT_AUTHOR_NAME=Tester", "GIT_AUTHOR_EMAIL=test@example.com",
 			"GIT_COMMITTER_NAME=Tester", "GIT_COMMITTER_EMAIL=test@example.com")
 		if out, err := cmd.CombinedOutput(); err != nil {
