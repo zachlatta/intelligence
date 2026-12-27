@@ -18,10 +18,15 @@ import (
 
 // runWaitsSQL names runs that can give back their place. A declaration alone
 // never suffices. Check idleWaiterSQL in the same snapshot. Runs allowed to
-// wake without queueing retain their place.
+// wake without queueing retain their place. Claims are normalized names
+// (DeliverableKey) held for the life of the run. Keep a deploy holder
+// reachable unless it yielded to another live run that may need the place.
 const runWaitsSQL = `(r.runtime = 'paseo' AND r.schedule_id IS NULL AND NOT r.started_by_hand
- AND r.priority <> 'immediate' AND (r.status = 'stalled' OR
- (r.status = 'running' AND (r.paused_at IS NOT NULL OR NOT ` + notWaitingOnLiveRun + `))))`
+ AND r.priority <> 'immediate' AND (
+   (r.status = 'running' AND NOT ` + notWaitingOnLiveRun + `)
+   OR ((r.status = 'stalled' OR (r.status = 'running' AND r.paused_at IS NOT NULL))
+     AND NOT EXISTS (SELECT 1 FROM workflow_run_claims c WHERE c.run_id = r.id
+       AND c.deliverable NOT LIKE '%://%' AND c.deliverable ~ '(^|[- ])deploy$'))))`
 
 const freshOrchestratorSQL = `SELECT 1 FROM hosts h JOIN agents o ON o.host=h.name AND o.id=r.orchestrator_id
  WHERE h.name=r.host AND h.connected AND h.status_error='' AND h.stream_id IS NOT NULL

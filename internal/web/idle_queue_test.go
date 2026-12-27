@@ -55,6 +55,65 @@ func TestIdleQueueDeploy(t *testing.T) {
 	}
 }
 
+func TestIdleQueueDeployHolder(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		claim                    string
+		stalled, liveWait, keeps bool
+	}{
+		{"app deploy", false, false, true},
+		{"app-deploy", true, false, true},
+		{"app deploy", false, true, false},
+		{"app deployment", false, false, false},
+		{"https://example.com/app-deploy", false, false, false},
+	} {
+		t.Run(tc.claim, func(t *testing.T) {
+			t.Parallel()
+			f := newBurstHost(t)
+			wf := fixedWorkflow(t, f.h)
+			holder := f.going(wf, "holder")
+			f.capRuns(1)
+			next := startRun(t, f.h, wf, "next")
+			ownerExec(t, f.d, `INSERT INTO workflow_run_claims(run_id,account_id,deliverable,claimed_at) VALUES($1,$2,$3,$4)`, holder, f.h.acct.ID, tc.claim, f.clock.Now())
+			f.pauseRun(holder)
+			if tc.stalled {
+				setRun(t, f.d, holder, "status='stalled'")
+			} else if tc.liveWait {
+				setRun(t, f.d, holder, "activity_waiting_on=$2", next)
+			}
+			f.showAgents(map[string]string{"holder": "idle"})
+			f.report(48*gib, 3*gib, nil)
+			e := workflow.NewEngine(f.d.Owner, f.clock.Now)
+			if err := e.StartQueued(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.status(next); (got == workflow.Queued) != tc.keeps {
+				t.Fatalf("next run is %s, want holder keeping its place = %t", got, tc.keeps)
+			}
+			if !tc.keeps {
+				return
+			}
+			if err := e.AddInput(t.Context(), f.h.acct.ID, holder, "stop the push"); err != nil {
+				t.Fatal(err)
+			}
+			if f.status(holder) != workflow.Running || !strings.Contains(f.message("holder"), "stop the push") {
+				t.Fatal("claim holder did not get its message at once")
+			}
+			f.clock.Add(time.Second)
+			f.pauseRun(holder)
+			f.showAgents(map[string]string{"holder": "idle"})
+			// Simulate relinquishing the claim while still paused.
+			ownerExec(t, f.d, "DELETE FROM workflow_run_claims WHERE run_id=$1", holder)
+			if err := e.StartQueued(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if f.status(next) == workflow.Queued {
+				t.Fatal("idle pause kept a place after the claim was gone")
+			}
+		})
+	}
+}
+
 func TestIdleQueueEvidence(t *testing.T) {
 	t.Parallel()
 	for _, why := range []string{"worker", "command", "test line", "stale", "missing", "no minute", "no minute stale", "self-start", "reported progress", "login", "login resumed"} {

@@ -6792,7 +6792,9 @@ to come; the memory they do use is in the measured minute and still counts:
 - an idle Paseo run that declared a pause (`status --paused`), stalled, or waits for another
   live run (`status --waiting-on <run id>`). Other waiting text alone keeps its room. The agents
   stay in place. Scheduled runs, immediate runs and runs started by hand keep their place and
-  their existing right to go on. A deploy claim gives no extra priority or capacity.
+  their existing right to go on. A paused or stalled run with a deploy claim (`deploy`,
+  `<repo> deploy` or `<repo>-deploy`) keeps its place too, unless it is running and waiting
+  on another live run. A queued claim holder still waits for room.
 - runs whose commands wait for the host's full-suite lock (Test capacity, below). One suite runs at
   a time, so all of those in the line keep room for one peak, the largest of theirs. The host reads
   the line itself and reports it (`agent_minutes.waits_for_tests`, Linux hosts); nothing is guessed
