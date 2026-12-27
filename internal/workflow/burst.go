@@ -57,6 +57,7 @@ const runWorkSQL = `EXISTS (
      (SELECT report_received_at FROM hosts WHERE name=r.host)))
    AND (i.run_id=r.id OR i.agent_id IN (SELECT id FROM members))
  UNION ALL SELECT 1 FROM commands c WHERE c.host=r.host AND c.status IN ('queued','sent','running')
+   AND NOT EXISTS (SELECT 1 FROM workflow_run_held_commands h WHERE h.command_id=c.id)
    AND c.expires_at>clock.at AND (c.args->>'agentId' IN (SELECT id FROM members)
      OR c.args->>'workspaceId'=nullif(r.workspace_id,'') OR c.args->>'runId'=r.id::text)
  UNION ALL SELECT 1 FROM agent_minutes m WHERE m.host=r.host AND m.waits_for_tests

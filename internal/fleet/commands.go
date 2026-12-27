@@ -78,6 +78,13 @@ func scanCommand(row pgx.Row) (Command, error) {
 // Enqueue queues a command someone sends host, created at at, that expires ttl later, and audits
 // who sent it: the commands row does not say, and goes with the host.
 func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.RawMessage, ttl time.Duration, at time.Time) (Command, error) {
+	return r.EnqueueWithAdmission(ctx, host, kind, args, ttl, at, nil)
+}
+
+// EnqueueWithAdmission lets the workflow queue hold a transcript message
+// until its orchestrator has room. Keep the original command and its TTL.
+func (r *Registry) EnqueueWithAdmission(ctx context.Context, host, kind string, args json.RawMessage, ttl time.Duration, at time.Time,
+	admit func(context.Context, pgx.Tx, string, string) (string, error)) (Command, error) {
 	if kind == hostclient.MergeQueueReleaseKind {
 		return Command{}, &BadCommandError{errReleaseAuthority}
 	}
@@ -104,6 +111,7 @@ func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.Raw
 			hostclient.DevboxUploadSessionsKind:
 			return &BadCommandError{fmt.Errorf("%s is queued only by devbox management", kind)}
 		}
+		var heldFor string
 		if a, ok := parsed.(hostclient.AgentArgs); ok {
 			var archived bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM archived_workflow_agents WHERE host=$1 AND agent_id=$2)
@@ -113,10 +121,21 @@ func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.Raw
 			if archived {
 				return ErrArchivedAgent
 			}
+			if kind == hostclient.SendMessageKind && admit != nil {
+				heldFor, err = admit(ctx, tx, host, a.AgentID)
+				if err != nil {
+					return err
+				}
+			}
 		}
 		c, err = EnqueueTx(ctx, tx, host, kind, args, ttl, at)
 		if err != nil {
 			return err
+		}
+		if heldFor != "" {
+			if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_held_commands(command_id,run_id) VALUES ($1,$2)`, c.ID, heldFor); err != nil {
+				return err
+			}
 		}
 		return auditCommand(ctx, tx, c)
 	})
@@ -296,6 +315,7 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 		UPDATE commands SET status = CASE WHEN status = 'queued' THEN 'sent' ELSE status END,
 		sent_at = coalesce(sent_at, $2), attempts = attempts + 1
 		WHERE id IN (SELECT id FROM commands WHERE host = $1 AND expires_at > $2
+			AND NOT EXISTS (SELECT 1 FROM workflow_run_held_commands h WHERE h.command_id=commands.id)
 			AND (status = 'running' OR deliver_by IS NULL OR deliver_by > $2)
 			AND ($4 = '' OR EXISTS (SELECT 1 FROM current))
 			-- a bot's turn or gate goes to no host that has stopped being allowed to run them since it was queued

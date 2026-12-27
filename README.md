@@ -6806,10 +6806,12 @@ the place, even on a host without resource measurements.
 When a message, reply, model suggestion, Resume or notice wakes an idle run, Intelligence
 checks room again under the host's queue lock. With room it counts as starting immediately.
 Otherwise it rejoins the queue as an answered run does, with its prompt saved until there is
-room. Later inputs wait with it. A run already at work gets the message directly. An agent can
-also start working independently, for example when a background command finishes. Its work
-counts as soon as the host reports it, even while a prompt is queued. This can take the host
-above its cap until work drains. The queue does not interrupt work already under way.
+room. Later inputs wait with it. Transcript messages keep their original command, delivery
+options and expiry while held (`workflow_run_held_commands`). A run already at work gets
+the message directly. An agent can also start working independently, for example when a
+background command finishes. Its work counts as soon as the host reports it, even while a
+prompt is queued. This can take the host above its cap until work drains. The queue does
+not interrupt work already under way.
 
 What a run adds to CPU and load is its own workflow's measured CPU (`workflow_cpu_estimate`,
 readable with SQL): a run's cores are the CPU time its recorded agents used together, averaged over

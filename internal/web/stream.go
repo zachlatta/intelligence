@@ -397,7 +397,7 @@ func enqueueCommand(a *app, v viewer) http.HandlerFunc {
 			ttl = d
 		}
 		host := r.PathValue("host")
-		c, err := reg.Enqueue(r.Context(), host, req.Kind, req.Args, ttl, cfg.Now())
+		c, err := reg.EnqueueWithAdmission(r.Context(), host, req.Kind, req.Args, ttl, cfg.Now(), a.wf.AdmitChat)
 		var bad *fleet.BadCommandError
 		switch {
 		case errors.As(err, &bad):

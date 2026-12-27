@@ -3143,6 +3143,36 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 // resumeAnswered dequeues a previously answered waiting run, unparking its orchestrator and any
 // parked sub-agents, and delivering the saved reply prompt.
 func (e *Engine) resumeAnswered(ctx context.Context, tx pgx.Tx, r run) error {
+	held, err := tx.Exec(ctx, "DELETE FROM workflow_run_held_commands WHERE run_id=$1", r.ID)
+	if err != nil {
+		return err
+	}
+	if held.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.CommandsTopic(r.Host)); err != nil {
+			return err
+		}
+	}
+	if err := e.sendResumePrompt(ctx, tx, r); err != nil {
+		return err
+	}
+	now := e.Now()
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs
+		SET status = $2, park_command = NULL, resume_queued_at = NULL, resume_prompt = '', resume_event_id = NULL,
+		    queue_reason = '', idle_since = NULL, idle_observation = '', updated_at = $3
+		WHERE id = $1`, r.ID, Running, now); err != nil {
+		return err
+	}
+	r.Status = Running
+	r.ResumeQueuedAt = nil
+	return e.refreshActivity(ctx, tx, r)
+}
+
+// A transcript chat already has its own command. Only send an additional
+// prompt when the workflow has saved one, then deliver any further inputs.
+func (e *Engine) sendResumePrompt(ctx context.Context, tx pgx.Tx, r run) error {
+	if r.ResumePrompt == "" {
+		return e.deliverQueuedInputs(ctx, tx, r, nil)
+	}
 	afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)
 	if err != nil {
 		return err
@@ -3168,19 +3198,7 @@ func (e *Engine) resumeAnswered(ctx context.Context, tx pgx.Tx, r run) error {
 			return err
 		}
 	}
-	if err := e.deliverQueuedInputs(ctx, tx, r, &c.ID); err != nil {
-		return err
-	}
-	now := e.Now()
-	if _, err := tx.Exec(ctx, `UPDATE workflow_runs
-		SET status = $2, park_command = NULL, resume_queued_at = NULL, resume_prompt = '', resume_event_id = NULL,
-		    queue_reason = '', idle_since = NULL, idle_observation = '', updated_at = $3
-		WHERE id = $1`, r.ID, Running, now); err != nil {
-		return err
-	}
-	r.Status = Running
-	r.ResumeQueuedAt = nil
-	return e.refreshActivity(ctx, tx, r)
+	return e.deliverQueuedInputs(ctx, tx, r, &c.ID)
 }
 
 // MessageTx gives account's live run more to go on: what arrived later in the thread that started

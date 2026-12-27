@@ -267,6 +267,45 @@ func TestIdleQueueWakeBeforeNextReport(t *testing.T) {
 	}
 }
 
+func TestIdleQueueTranscriptChat(t *testing.T) {
+	t.Parallel()
+	f := newBurstHost(t)
+	wf := fixedWorkflow(t, f.h)
+	run := f.going(wf, "orch")
+	f.going(wf, "other")
+	f.showAgents(map[string]string{"orch": "idle", "other": "running"})
+	f.pauseRun(run)
+	f.capRuns(1)
+	for _, word := range []string{"first", "second"} {
+		f.clock.Add(time.Second)
+		code, _, msg := enqueue(t, f.h, "host-1", "op", `{"kind":"send_message","args":{"agentId":"orch","text":"`+word+`","behavior":"queue"}}`)
+		if code != http.StatusAccepted {
+			t.Fatalf("chat: %d %s", code, msg)
+		}
+	}
+	if f.status(run) != workflow.Queued {
+		t.Fatal("chat bypassed admission")
+	}
+	if n := countRows(t, f.d, "SELECT count(*) FROM commands WHERE kind='send_message' AND status='queued'"); n != 2 {
+		t.Fatalf("%d held messages", n)
+	}
+	f.capRuns(2)
+	if err := workflow.NewEngine(f.d.Owner, f.clock.Now).StartQueued(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.status(run) != workflow.Running {
+		t.Fatal(f.reason(run))
+	}
+	for _, word := range []string{"first", "second"} {
+		if text := f.message("orch"); text != word {
+			t.Fatalf("got %q, want %q", text, word)
+		}
+	}
+	if n := countRows(t, f.d, "SELECT count(*) FROM commands WHERE kind='send_message'"); n != 2 {
+		t.Fatalf("%d messages", n)
+	}
+}
+
 func TestIdleQueueModelQuota(t *testing.T) {
 	t.Parallel()
 	h, d, clock, e, b, wf, _ := setupModelQuotaFixture(t)

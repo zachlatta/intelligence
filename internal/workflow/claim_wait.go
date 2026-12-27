@@ -225,6 +225,41 @@ func (e *Engine) wakeWaiters(ctx context.Context, account int64, endedRunID, tit
 	return len(woken), errors.Join(errs...)
 }
 
+// AdmitChat runs before the transcript command is inserted, so the command
+// cannot make its own target look busy. Return the run to hold it for, if any.
+func (e *Engine) AdmitChat(ctx context.Context, tx pgx.Tx, host, agent string) (string, error) {
+	if err := lockQueue(ctx, tx, host); err != nil {
+		return "", err
+	}
+	r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.host=$1 AND r.orchestrator_id=$2
+		AND r.runtime='paseo' AND r.finished_at IS NULL
+		AND r.account_id=(SELECT account_id FROM host_keys WHERE host=$1)
+		ORDER BY r.created_at DESC LIMIT 1 FOR UPDATE OF r`, host, agent))
+	if errors.Is(err, ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if r.ResumeQueuedAt != nil {
+		return r.ID, nil
+	}
+	if !r.Waits {
+		return "", nil
+	}
+	queued, err := e.wakeRun(ctx, tx, r, "", "", "")
+	if err != nil {
+		return "", err
+	}
+	if queued {
+		return r.ID, nil
+	}
+	if err := e.unstall(ctx, tx, r, "Resumed by a transcript message."); err != nil {
+		return "", err
+	}
+	return "", goesOn(ctx, tx, r.ID)
+}
+
 // wakeRun takes back an idle run's place. The caller holds the host queue
 // lock, then the run row. Return true when the queue owns delivery from here.
 // Keep the original prompt alone: resumeAnswered adds failed inputs at send
