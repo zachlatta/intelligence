@@ -76,7 +76,9 @@ type HostConfig struct {
 	SavedSetups bool
 	// BuildPoll is how often the making of one asks the server whether a run needs its room; default 5s.
 	BuildPoll time.Duration
-	gitConfig [][2]string // tests: more configuration for the git the host itself runs
+	// SetupRetryAfter supplies the next retry tick for a deferred saved setup. Default five minutes.
+	SetupRetryAfter func() <-chan time.Time
+	gitConfig       [][2]string // tests: more configuration for the git the host itself runs
 	// AttemptPoll is how often tracked gate/land/verify attempts poll for completion; default 100ms.
 	AttemptPoll time.Duration
 	// AttemptLiveness is how often tracked gate/land/verify attempts probe container liveness; default 10s.
@@ -319,6 +321,9 @@ type Manager struct {
 	images sync.Mutex
 	// saved are the host's saved copies; nil when they are off.
 	saved *savedCopies
+	// setupWaits holds at most one waiter per account and repository under mu.
+	setupWaits map[copyID][]*run
+	setupDone  sync.WaitGroup
 	// bg is what the manager does beside its commands, until Close.
 	bg       context.Context
 	bgCancel context.CancelFunc
@@ -355,6 +360,9 @@ func NewManager(cfg HostConfig) (*Manager, error) {
 		if *d.v <= 0 {
 			*d.v = d.def
 		}
+	}
+	if cfg.SetupRetryAfter == nil {
+		cfg.SetupRetryAfter = func() <-chan time.Time { return time.After(5 * time.Minute) }
 	}
 	if cfg.PullWaits == nil {
 		cfg.PullWaits = defaultPullWaits
@@ -1400,6 +1408,7 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect, prior
 		return removeOutcome{res, kept, cpOutcome, rmErr == nil}, err
 	}
 	r.removed.Store(true) // a start still waiting for this container stops (Create)
+	r.copy.stop()         // do not wait for the final checkpoint to cancel a refresh
 	g := r.st.Generation
 	res := RemoveResult{Container: r.st.Container, Generation: &g}
 	// The agents' sessions, once more before the daemon goes (best effort).
@@ -1667,6 +1676,7 @@ func (m *Manager) teardownWithStatus(ctx context.Context, r *run, reason string,
 // itself holds (its renewal loop, agent socket and Paseo connection).
 func (m *Manager) detachRun(r *run) {
 	m.mu.Lock()
+	r.copy.stop()
 	if m.runs[r.st.RunID] == r {
 		delete(m.runs, r.st.RunID)
 	}
@@ -1678,7 +1688,10 @@ func (m *Manager) detachRun(r *run) {
 func (m *Manager) detach(runID string) {
 	m.mu.Lock()
 	r := m.runs[runID]
-	delete(m.runs, runID)
+	if r != nil {
+		r.copy.stop()
+		delete(m.runs, runID)
+	}
 	m.mu.Unlock()
 	if r == nil {
 		return
@@ -2091,6 +2104,7 @@ func (m *Manager) Close() {
 	m.bgCancel()
 	m.mu.Unlock()
 	m.bgDone.Wait()
+	m.setupDone.Wait()
 }
 
 // collectTranscripts copies the agents' sessions for r's removal and brings its receipts

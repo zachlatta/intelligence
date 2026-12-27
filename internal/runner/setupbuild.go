@@ -94,7 +94,7 @@ func (m *Manager) endSetupBuild(ctx context.Context) {
 		return
 	}
 	if id != "" {
-		if err := m.api.finishSetupBuild(ctx, id, setupOutcome{Result: SetupInterrupted, Error: "the host client restarted", Removed: true}); err != nil {
+		if _, err := m.api.finishSetupBuild(ctx, id, setupOutcome{Result: SetupInterrupted, Error: "the host client restarted", Removed: true}); err != nil {
 			m.cfg.Logf("runner: recording the end of a saved setup's making: %v", err)
 		}
 	}
@@ -140,7 +140,14 @@ func (m *Manager) dropSetups(ctx context.Context) {
 // the manager's commands, after the repository's copy was refreshed with r's login.
 func (m *Manager) saveSetup(ctx context.Context, r *run) {
 	s := r.setup
-	if s == nil || s.done == nil || (s.why == "" && s.again == "") || ctx.Err() != nil {
+	if s == nil || s.done == nil || ctx.Err() != nil {
+		return
+	}
+	if s.given() && s.again == "" {
+		// A previous container of this run may have left a refusal behind.
+		if errors.Is(m.api.setupStatus(ctx, r, "fresh"), errSetupWait) {
+			m.waitForSetup(r)
+		}
 		return
 	}
 	if s.again != "" {
@@ -150,20 +157,41 @@ func (m *Manager) saveSetup(ctx context.Context, r *run) {
 			return
 		}
 	}
-	lock, err := m.lockSetupBuild()
-	if err == nil && lock == nil {
-		err = errors.New("another is being made")
+	if m.askSetup(ctx, r) {
+		m.waitForSetup(r)
 	}
+}
+
+// askSetup owns the build lock for just one attempt. Nothing returned to the
+// waiter holds a lock, a Git login, a build token or a copy of the source.
+func (m *Manager) askSetup(ctx context.Context, r *run) bool {
+	lock, err := m.lockSetupBuild()
 	if err != nil {
-		m.cfg.Logf("runner: run %s: not saving the setup of %s now: %v", r.st.RunID, r.copy.id.Name, err)
-		return
+		m.cfg.Logf("runner: saving the setup of %s: %v", r.copy.id.Name, err)
+		return canRetrySetup(m.api.setupStatus(ctx, r, "error"))
+	}
+	if lock == nil {
+		return canRetrySetup(m.api.setupStatus(ctx, r, "busy"))
 	}
 	defer func() { _ = lock.Close() }()
 	b := &setupBuild{m: m, r: r, repo: r.copy.id}
-	if err := b.make(ctx); err != nil {
-		m.cfg.Logf("runner: saving the setup of %s: %v", b.repo.Name, err)
+	err = b.make(ctx)
+	if errors.Is(err, errDiskLow) {
+		return canRetrySetup(m.api.setupStatus(ctx, r, "disk"))
 	}
+	if err != nil && !errors.Is(err, errSetupWait) {
+		m.cfg.Logf("runner: saving the setup of %s: %v", b.repo.Name, err)
+		if b.booked.ID == "" && ctx.Err() == nil {
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				return errors.Is(m.api.setupStatus(ctx, r, "error"), errSetupWait)
+			}
+		}
+	}
+	return errors.Is(err, errSetupWait)
 }
+
+var errSetupWait = errors.New("waiting to retry the saved setup")
 
 type setupBuild struct {
 	m    *Manager
@@ -179,6 +207,7 @@ type setupBuild struct {
 	modules map[string]bool // its submodules
 	booked  setupBooking
 	packed  bool
+	staged  string // a private copy under source until the server confirms the result
 }
 
 func (b *setupBuild) make(ctx context.Context) error {
@@ -188,12 +217,24 @@ func (b *setupBuild) make(ctx context.Context) error {
 	}
 	b.source = filepath.Join(m.setupBuildDir(), "source")
 	defer func() { _ = removeRunDir(b.source) }()
-	if err := b.readSource(ctx); err != nil || !b.found.Setup {
+	if err := b.readSource(ctx); err != nil {
+		if IsEnvironmentFailure(err.Error()) {
+			return m.api.setupStatus(ctx, b.r, "invalid")
+		}
 		return err
+	}
+	if _, err := b.found.Environment(); err != nil {
+		return m.api.setupStatus(ctx, b.r, "invalid")
+	}
+	if !b.found.Setup {
+		return m.api.setupStatus(ctx, b.r, "missing")
 	}
 	b.id = setupCopyID(b.repo, b.r.st.Image, b.found)
 	if have, err := m.saved.fresh(b.id); err == nil && (have.Unmade == "" || have.Commit == b.commit) {
-		return nil // another start's, or it cannot be made from this commit
+		if have.Unmade != "" {
+			return m.api.setupStatus(ctx, b.r, "unmade")
+		}
+		return m.api.setupStatus(ctx, b.r, "fresh")
 	}
 	if err := m.saved.room(0); err != nil {
 		return err
@@ -202,22 +243,74 @@ func (b *setupBuild) make(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// The run may have gone while Git was packing the commit. Once booked,
+	// the making is the host's and can outlive the run.
+	if !m.setupRunHere(b.r) {
+		return nil
+	}
 	if b.booked, err = m.api.startSetupBuild(ctx, b.r, b.commit, b.found.Source); err != nil {
+		if canRetrySetup(err) {
+			return errors.Join(errSetupWait, err)
+		}
 		return err
 	}
 	if b.booked.NoRoom != "" {
 		m.cfg.Logf("runner: not saving the setup of %s now: %s", b.repo.Name, b.booked.NoRoom)
-		return nil
+		return errSetupWait
 	}
 	m.cfg.Logf("runner: saving the setup of %s at %s", b.repo.Name, short(b.commit))
-	out := b.run(ctx)
-	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), setupBuildEnd)
+	// Admission gives the build its own gateway token. The requesting run
+	// can end while the host makes, finishes and publishes the setup.
+	out := b.run(m.bg)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(m.bg), setupBuildEnd)
 	defer cancel()
 	err = m.dropTryNow(cctx, m.setupBuildDir())
 	if out.Removed = err == nil; err != nil {
 		m.background(m.retrySetupBuild)
 	}
-	return errors.Join(err, m.api.finishSetupBuild(cctx, b.booked.ID, out))
+	result, finishErr := m.api.finishSetupBuild(cctx, b.booked.ID, out)
+	// The server can take the room between the final poll and finish. Neither
+	// a saved copy nor an Unmade record may become visible on that path.
+	if result == SetupYielded || (result == "" && out.Result == SetupYielded) {
+		return errors.Join(errSetupWait, err, finishErr)
+	}
+	if finishErr != nil || result == "" {
+		if canRetrySetup(finishErr) {
+			return errors.Join(errSetupWait, err, finishErr)
+		}
+		return errors.Join(err, finishErr)
+	}
+	if result == SetupError || result == SetupInterrupted ||
+		(result == SetupFailed && strings.Contains(out.Error, stoppedAtLimit)) {
+		return errors.Join(errSetupWait, err)
+	}
+	if b.staged != "" && result == out.Result {
+		if publishErr := b.publish(cctx); publishErr != nil {
+			m.cfg.Logf("runner: publishing the saved setup of %s: %v", b.repo.Name, publishErr)
+			// The accepted finish cleared the run's reason. The store lock
+			// may have exhausted cctx, so report with the requester's context.
+			return errors.Join(err, publishErr, b.reportPublicationFailure(ctx))
+		}
+	}
+	return err
+}
+
+func (b *setupBuild) reportPublicationFailure(ctx context.Context) error {
+	// Give a rotated credential or a temporary server failure one immediate
+	// retry before leaving the next attempt to the ordinary setup waiter.
+	for range 2 {
+		if !b.m.setupRunHere(b.r) {
+			return nil
+		}
+		err := b.m.api.setupStatus(ctx, b.r, "publish")
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errSetupWait) {
+			return err
+		}
+	}
+	return errSetupWait
 }
 
 // readSource makes a repository of the saved copy's, and reads what the default branch's commit has to
@@ -278,7 +371,7 @@ func (b *setupBuild) packSource(ctx context.Context) error {
 	return err
 }
 
-// run makes the container, follows it to its passed check and puts what its setup made in the store.
+// run makes the container and stages the result for publication after finish.
 func (b *setupBuild) run(ctx context.Context) setupOutcome {
 	lctx, cancel := context.WithTimeout(ctx, b.booked.limit())
 	defer cancel()
@@ -309,7 +402,7 @@ func (b *setupBuild) run(ctx context.Context) setupOutcome {
 		if !strings.Contains(out.Error, stoppedAtLimit) { // a busy host's fault as well as its own
 			keep = "its setup or check failed"
 		}
-	case lctx.Err() != nil:
+	case errors.Is(cause, context.DeadlineExceeded):
 		out.Result, out.Error = SetupFailed, "it "+stoppedAtLimit+seconds(b.booked.LimitSeconds)+" in all"
 	default:
 		out.Result, out.Error = SetupError, redactOutput(err.Error())
@@ -318,7 +411,7 @@ func (b *setupBuild) run(ctx context.Context) setupOutcome {
 		now := b.m.saved.now().UTC()
 		rec := savedCopyRecord{copyID: b.id, Branch: b.branch, Commit: b.commit, FilledAt: now, RefreshedAt: now, Unmade: keep}
 		rec.TooBig = errors.Is(err, errSavedCopyTooBig)
-		if _, err := b.m.saved.put(ctx, rec, ""); err != nil {
+		if _, err := b.stage(ctx, rec, ""); err != nil {
 			b.m.cfg.Logf("runner: recording that the setup of %s cannot be saved: %v", b.repo.Name, err)
 		}
 	}
@@ -358,7 +451,7 @@ func (b *setupBuild) memory(ctx context.Context) *int64 {
 	return &n
 }
 
-// follow is the making itself. It returns the size of what the store got.
+// follow is the making itself. It returns the size of the staged copy.
 func (b *setupBuild) follow(ctx context.Context, t *envTry) (int64, error) {
 	m := b.m
 	out := filepath.Join(m.setupBuildDir(), tryDirName, "archives")
@@ -385,7 +478,8 @@ func (b *setupBuild) follow(ctx context.Context, t *envTry) (int64, error) {
 		return 0, err
 	}
 	now := m.saved.now().UTC()
-	return m.saved.put(ctx, savedCopyRecord{copyID: b.id, Branch: b.branch, Commit: b.commit, FilledAt: now, RefreshedAt: now}, out)
+	rec := savedCopyRecord{copyID: b.id, Branch: b.branch, Commit: b.commit, FilledAt: now, RefreshedAt: now}
+	return b.stage(ctx, rec, out)
 }
 
 func copyNew(from, to string) error {
@@ -464,20 +558,19 @@ func (s *savedCopies) room(n int64) error {
 	return nil
 }
 
-// put makes c a copy of the files in from, which it takes away ("" for a record that only says why there is
-// none), in the place of the one there is and of those of the repository's earlier files, images and
-// inputs. It returns the copy's size.
-func (s *savedCopies) put(ctx context.Context, c savedCopyRecord, from string) (int64, error) {
+// stage checks and saves the archives (or just an Unmade record) outside the
+// shared store. Removing the build's source also removes any unpublished result.
+func (b *setupBuild) stage(ctx context.Context, c savedCopyRecord, from string) (int64, error) {
+	s := b.m.saved
 	fill, err := s.lockFill(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = fill.Close() }()
-	dir, err := s.newDir()
+	dir, err := os.MkdirTemp(b.source, "staged-*")
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
 	if from != "" {
 		if err := os.Rename(from, filepath.Join(dir, savedCopyData)); err != nil {
 			return 0, err
@@ -489,12 +582,26 @@ func (s *savedCopies) put(ctx context.Context, c savedCopyRecord, from string) (
 	if err := errors.Join(s.room(c.bytes()), s.save(dir, c)); err != nil {
 		return 0, err
 	}
-	if err := s.place(ctx, c.copyID, dir); err != nil {
-		return 0, err
+	b.staged = dir
+	return c.bytes(), nil
+}
+
+// publish replaces the earlier copies only after the server accepts this one.
+func (b *setupBuild) publish(ctx context.Context) error {
+	s := b.m.saved
+	fill, err := s.lockFill(ctx)
+	if err != nil {
+		return err
 	}
-	repo, _, _ := strings.Cut(c.Name, "@")
-	of := copyID{Kind: repoCopyKind, Account: c.Account, Name: repo}
-	return c.bytes(), errors.Join(s.drop(ctx, c.key(), func(id copyID) bool { return id.ofRepo(of) }), s.prune(ctx, c.key()))
+	defer func() { _ = fill.Close() }()
+	if err := s.place(ctx, b.id, b.staged); err != nil {
+		return err
+	}
+	// Once placed, a cleanup failure does not mean the new copy is missing.
+	if err := errors.Join(s.drop(ctx, b.id.key(), func(id copyID) bool { return id.ofRepo(b.repo) }), s.prune(ctx, b.id.key())); err != nil {
+		b.m.cfg.Logf("runner: cleaning up after saving the setup of %s: %v", b.repo.Name, err)
+	}
+	return nil
 }
 
 // The server's part.
@@ -524,7 +631,7 @@ type setupOutcome struct {
 // its gateway token.
 func (a api) startSetupBuild(ctx context.Context, r *run, commit, source string) (setupBooking, error) {
 	var out setupBooking
-	err := a.post(ctx, r.st.owner()+"/environment/setup-builds", r.currentRoot(), map[string]any{"container_id": r.st.Container,
+	err := a.postSetup(ctx, r, ownerPath(r.st.RunID)+"/environment/setup-builds", map[string]any{"container_id": r.st.Container,
 		"commit": commit, "source": source}, &out)
 	if err == nil && out.NoRoom == "" && (!runIDRE.MatchString(out.ID) || out.LimitSeconds <= 0 || !strings.HasPrefix(out.Token, "igt_")) {
 		err = errors.New("the server booked no making of a saved setup")
@@ -545,7 +652,11 @@ func (a api) setupBuildOver(ctx context.Context, id string, memory *int64) (bool
 	return out.Over, err
 }
 
-func (a api) finishSetupBuild(ctx context.Context, id string, o setupOutcome) error {
+func (a api) finishSetupBuild(ctx context.Context, id string, o setupOutcome) (string, error) {
 	o.Error, o.Phases = reportable(o.Error, o.Phases)
-	return a.post(ctx, "/api/v2/setup-builds/"+id+"/finish", "", o, nil)
+	var out struct {
+		Result string `json:"result"`
+	}
+	err := a.post(ctx, "/api/v2/setup-builds/"+id+"/finish", "", o, &out)
+	return out.Result, err
 }

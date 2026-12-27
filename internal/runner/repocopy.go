@@ -70,12 +70,22 @@ func repoCopyID(account int64, repo string) (copyID, bool) {
 // startCopy is a start's part in the saved copies: nil for one that has none (a bot's, a run with no
 // repository or with its checkout still here, a host with them off).
 type startCopy struct {
+	// ctx bounds background work that uses this run's credentials. Detaching
+	// or removing the run cancels it, including any Git subprocesses.
+	ctx    context.Context
+	cancel context.CancelFunc
 	id     copyID
 	login  string // the run's own, once GitHub has taken it
 	tip    originTip
 	commit string        // the copy's, "" when the container got none
 	why    string        // why it got none
 	took   time.Duration // on the host
+}
+
+func (c *startCopy) stop() {
+	if c != nil && c.cancel != nil {
+		c.cancel()
+	}
 }
 
 // originTip is a repository's default branch and its commit.
@@ -108,6 +118,7 @@ func (m *Manager) giveCopy(ctx context.Context, r *run, account int64, work stri
 		m.cfg.Logf("runner: run %s: its login to %s: %v", r.st.RunID, id.Name, err)
 		return c
 	}
+	c.ctx, c.cancel = context.WithCancel(m.bg)
 	c.login, c.tip = login, tip
 	gctx, cancel := context.WithTimeout(ctx, giveCopyTimeout)
 	defer cancel()
@@ -137,7 +148,7 @@ func (m *Manager) runLogin(ctx context.Context, r *run, id copyID) (string, orig
 		Token string `json:"token"`
 	}
 	host, path, _ := strings.Cut(id.Name, "/")
-	if err := m.api.post(ctx, "/api/v2/run-credentials/git-credential", r.currentRoot(),
+	if err := m.api.postSetup(ctx, r, "/api/v2/run-credentials/git-credential",
 		map[string]string{"container_id": r.st.Container, "host": host, "path": path}, &t); err != nil {
 		return "", originTip{}, err
 	}
@@ -247,21 +258,26 @@ func (m *Manager) refreshCopyLater(r *run, c *startCopy, done *Checkout) {
 	if m.saved == nil || c == nil || c.login == "" {
 		return
 	}
-	m.background(func(bg context.Context) {
-		ctx, cancel := context.WithTimeout(bg, fillCopyTimeout)
+	m.background(func(_ context.Context) {
+		ctx, cancel := context.WithTimeout(c.ctx, fillCopyTimeout)
 		defer cancel()
 		began := time.Now()
 		unfit := ""
 		if c.commit != "" && done != nil && !done.Copied {
 			unfit = c.commit
 		}
-		if err := m.saved.refreshRepo(ctx, c.id, c.login, c.tip, unfit, m.cfg.gitConfig); err != nil {
+		err := m.saved.refreshRepo(ctx, c.id, c.login, c.tip, unfit, m.cfg.gitConfig)
+		c.login = "" // no retry may keep the login from this start
+		if err != nil {
+			if errors.Is(err, errDiskLow) && r.setup != nil && r.setup.done != nil && !r.setup.given() {
+				m.deferSetupForDisk(c.ctx, r)
+			}
 			m.cfg.Logf("runner: run %s: refreshing the saved copy of %s: %v", r.st.RunID, c.id.Name, err)
 			return
 		}
 		m.cfg.Logf("runner: the saved copy of %s is at %s (%.1fs)", c.id.Name, short(c.tip.Commit), time.Since(began).Seconds())
 		cancel()
-		m.saveSetup(bg, r)
+		m.saveSetup(c.ctx, r)
 	})
 }
 

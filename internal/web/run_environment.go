@@ -179,7 +179,8 @@ type runEnvironmentView struct {
 	NotApplied []string
 	// Setup is where the newest container's setup started from, "from the saved copy: ..." or "from nothing:
 	// ..." with why, as its setup phase has it (runner's startSetup); "" when that says nothing.
-	Setup string
+	Setup       string
+	SetupReason string
 }
 
 // readRunCheckout is how run's newest container made its checkout, "from the saved copy in 14.2 s" say, as
@@ -198,8 +199,8 @@ func readRunCheckout(ctx context.Context, p *pgxpool.Pool, run string) (string, 
 func readRunEnvironment(ctx context.Context, p *pgxpool.Pool, run string) (*runEnvironmentView, error) {
 	var definition []byte
 	v := &runEnvironmentView{}
-	err := p.QueryRow(ctx, `SELECT commit_sha, definition, not_applied FROM run_environments WHERE run_id = $1::uuid AND found`, run).
-		Scan(&v.Commit, &definition, &v.NotApplied)
+	err := p.QueryRow(ctx, `SELECT commit_sha, definition, not_applied, coalesce(setup_build_reason, '') FROM run_environments WHERE run_id = $1::uuid AND found`, run).
+		Scan(&v.Commit, &definition, &v.NotApplied, &v.SetupReason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

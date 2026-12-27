@@ -684,6 +684,7 @@
 {{with .Environment}}<section class="card side-card" id="run-environment"><div class="card-head"><h2>Environment</h2><span class="meta grow" title=".intelligence/environment.yaml at {{.Commit}}">declared at <span class="mono">{{short .Commit}}</span></span></div><div class="card-body">
   <ul class="env-parts">{{range .Parts}}<li><b>{{.Name}}</b><span class="env-what">{{.What}}</span>{{with .Took}}<span class="meta">{{.}}</span>{{end}}</li>{{end}}</ul>
   {{with .Setup}}<p class="meta side-line" id="run-setup-copy">Setup {{.}}.</p>{{end}}
+  {{with .SetupReason}}<p class="meta side-line" id="run-setup-reason">No saved setup made because {{.}}.</p>{{end}}
   {{with .NotApplied}}<p class="meta side-line">Not applied yet: {{join . ", "}}. Read and recorded; nothing acts on them.</p>{{end}}</div></section>{{end}}
 {{with .EnvironmentTries}}<section class="card side-card" id="run-environment-tries"><div class="card-head"><h2>Environment tries</h2><span class="meta grow">started for real</span></div><div class="card-body"><ul class="env-tries">{{range .}}<li>
   <div class="env-try"><span class="badge {{.Badge}}">{{.Result}}</span> <span class="mono" title="commit {{.Commit}}, environment.yaml {{.Fingerprint}}">{{short .Commit}}</span> <span class="meta">{{with .For}}for its {{.}}’s checks · {{end}}{{at .StartedAt "short"}}{{with .Took}} · {{.}}{{end}}</span></div>

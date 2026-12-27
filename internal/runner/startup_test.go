@@ -202,6 +202,8 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 			if b.Result == "" {
 				b.Result, b.Error, b.Bytes = in["result"].(string), in["error"].(string), in["bytes"].(float64)
 			}
+			answer(map[string]string{"result": b.Result})
+			return
 		}
 		answer(map[string]any{})
 	case strings.HasSuffix(p, "/finish"):

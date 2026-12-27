@@ -2905,6 +2905,13 @@ makes one beside it:
   keeps the most of each minute (`saved_setup_build_minutes`). A run is given that minute's, and never more than was
   booked, from the first minute it was there to the last, also once it is over: until a minute that began after its
   container was removed (`removed_at`). While its host has said nothing, nothing is given.
+- **When it has to wait.** If there is no room, another setup is being made or a run takes the room,
+  the host asks again about every five minutes. It also retries temporary server failures and timeouts.
+  Only one ask waits per account and repository on the host. The build lock is free between asks.
+  If the requesting run ends or loses access, another run that asked can take its place. Each retry uses
+  that run's current credential to fetch the default branch again and checks that commit's file and
+  inputs. Waiting never renews a credential or keeps a Git login. A fresh setup or lasting failure
+  ends the request. A host client restart can forget the wait.
 - **Once.** One whose setup or check fails, or that cannot be kept, is not made again from the same commit
   for 72 hours. One that only ran out of time is: the host may have been busy.
 
@@ -2929,6 +2936,11 @@ file, run image and inputs` with the reason. The run's page says it under Enviro
 the setting off says nothing. `saved_setup_builds` has each making: host, repository, commit, `result`
 (`running`, `saved`, `failed`, `error`, `interrupted`, `yielded`), `error`, `bytes`, times and `phases`, and
 `saved_setup_build_minutes` the memory it used.
+
+The Environment section of the run's page also shows the latest reason the host could not make a
+saved setup. Read it with `SELECT run_id, setup_build_reason FROM run_environments`. Each ask updates
+the same row. The reason clears when a build starts or a fresh setup is available. The host reports
+local decisions through `POST /api/v2/runs/{id}/environment/setup-status` with the run credential.
 
 ```sql
 -- how long setups take from a saved one and from nothing

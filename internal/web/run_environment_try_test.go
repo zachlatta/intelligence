@@ -667,16 +667,12 @@ func TestSetupBuildRoutes(t *testing.T) {
 	}
 	post(base, token, begin, http.StatusUnauthorized) // the ended run's credential
 
-	// A host makes one at a time: another means that the first is over.
+	// A second ask leaves the active making alone.
 	begin["container_id"] = "ir-" + strings.ReplaceAll(other, "-", "")[:12] + "-g0"
 	again := "/api/v2/runs/" + other + "/environment/setup-builds"
 	second := post(again, otherToken, begin, http.StatusOK)["id"].(string)
-	third := post(again, otherToken, begin, http.StatusOK)["id"].(string)
-	if alive(second) != true || alive(third) != false {
-		t.Error("two are being made on one host")
-	}
-	if a, b := removed(second), removed(third); a != "interrupted removed" || b != "running" {
-		t.Errorf("the first is %s, the other %s", a, b)
+	if busy := post(again, otherToken, begin, http.StatusOK); busy["no_room"] == nil || alive(second) != false || removed(second) != "running" {
+		t.Error("the second ask interrupted an active build")
 	}
 	rec := call(t, g.h, http.MethodPost, "/api/sql", q("SELECT result, bytes FROM saved_setup_builds ORDER BY started_at, result"), sameOriginFetch)
 	if rows := rec.Body.String(); !strings.Contains(rows, "saved") || !strings.Contains(rows, "4096") {

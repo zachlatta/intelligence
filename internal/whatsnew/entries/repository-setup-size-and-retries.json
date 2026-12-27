@@ -1,0 +1,8 @@
+{
+  "id": "repository-setup-size-and-retries",
+  "released": "2026-12-27",
+  "title": "Set a run’s size in the repository and see why a saved setup is waiting",
+  "summary": "Use resources in .intelligence/environment.yaml to raise CPU, memory or disk for V2 runs. If a saved setup has to wait for room, the host tries again about every five minutes while the run is there. Open Environment on the run’s page to see the latest reason.",
+  "media": "repository-setup-size-and-retries.png",
+  "mediaAlt": "The Environment section of a workflow run shows why the host could not make a saved setup."
+}

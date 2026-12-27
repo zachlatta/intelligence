@@ -407,8 +407,8 @@ func readEnvironmentTries(ctx context.Context, p *pgxpool.Pool, run string) ([]e
 // run's host is about to set up commit, the default branch's, whose environment file is source, to
 // save what that makes. It records it, books its memory and mints the gateway token its setup downloads with,
 // which opens tunnels and nothing else, and answers {"id", "memory_mb", "cpus", "limit_seconds", "token",
-// "expires_at"}; {"no_room"} says why not now, and nothing is booked. A host makes one at a time, so
-// one still open there is over, and its container gone.
+// "expires_at"}; {"no_room"} says why not now, and nothing is booked. A host makes one at a time.
+// An active booking makes another ask wait.
 func (a *app) startSetupBuild(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -435,7 +435,17 @@ func (a *app) startSetupBuild(acct accounts.Account, host string) http.HandlerFu
 		limit := runner.TryLimit(env)
 		var id, noRoom string
 		var room scheduler.BuildRoom
-		err = pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
+		err = pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) (bookingErr error) {
+			// The reason and the booking become visible together, including refusals
+			// that do not create a saved_setup_builds row.
+			defer func() {
+				if bookingErr == nil {
+					bookingErr = recordSetupAsk(r.Context(), tx, runID, id, noRoom)
+				}
+			}()
+			if err := setupRunActive(r.Context(), tx, runID); err != nil {
+				return err
+			}
 			if err := placedContainerRun(r.Context(), tx, acct.ID, runID, host); err != nil {
 				return err
 			}
@@ -448,6 +458,15 @@ func (a *app) startSetupBuild(acct accounts.Account, host string) http.HandlerFu
 				return err
 			}
 			now := a.now()
+			var busy bool
+			if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM saved_setup_builds
+				WHERE host = $1 AND finished_at IS NULL AND expires_at > $2)`, host, now).Scan(&busy); err != nil {
+				return err
+			}
+			if busy {
+				noRoom = setupBusy
+				return nil
+			}
 			if _, err := tx.Exec(r.Context(), `UPDATE saved_setup_builds SET removed_at = $2, finished_at = coalesce(finished_at, $2),
 					result = CASE WHEN finished_at IS NULL THEN 'interrupted' ELSE result END,
 					error = CASE WHEN finished_at IS NULL THEN 'the host started another' ELSE error END

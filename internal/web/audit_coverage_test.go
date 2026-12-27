@@ -274,6 +274,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/v2/runs/{id}/environment/tries/{try}/finish":    {ExemptReason: "a V2 run's own host says how its try ended, once; run_environment_tries keeps the result and time"},
 	"POST /api/v2/runs/{id}/environment/checks":                {ExemptReason: "a V2 run's own host books memory for the services of a repair run's checks, for as long as they take"},
 	"POST /api/v2/runs/{id}/environment/checks/finish":         {ExemptReason: "a V2 run's own host frees the memory booked for a repair run's checks"},
+	"POST /api/v2/runs/{id}/environment/setup-status":          {ExemptReason: "a host reports why it could not save a setup. The latest reason is in run_environments"},
 	"POST /api/v2/runs/{id}/environment/setup-builds":          {Trail: "secret_events"},
 	"POST /api/v2/setup-builds/{build}/alive":                  {ExemptReason: "a host asks every few seconds whether the making of a saved setup is to stop and says what memory it uses; saved_setup_build_minutes keeps that"},
 	"POST /api/v2/setup-builds/{build}/finish":                 {ExemptReason: "a host says how the making of a saved setup ended, once; saved_setup_builds keeps the result and time"},
