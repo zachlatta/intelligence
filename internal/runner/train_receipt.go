@@ -115,6 +115,7 @@ func (h GitHubTrain) detached(ctx context.Context, path, head string) (func(), e
 	}
 	unlock, err := useCheckout(path)
 	if err != nil {
+		_ = os.RemoveAll(path) // a later try makes it again
 		return nil, errTrainRead
 	}
 	local := h.local()

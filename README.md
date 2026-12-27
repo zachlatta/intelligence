@@ -6387,9 +6387,10 @@ did before (Approved changes and holds, above; Land service (V2)).
     (comments, quotes and dollar-quoted bodies too), and does not run them. It takes only those it knows
     to add: a new table, view, function, type or plain index, a column that rows may leave out, new rows,
     and whatever changes only what the same change made. A new function is taken only when its name is
-    nowhere on the base branch, in any case, also when a later migration of the change drops it: an overload of a function the live version calls could
-    answer its calls. Everything else is refused, harmless or not: a
-    drop, rename, new type or constraint on what the live version has, also when it is made again after;
+    nowhere on the base branch, in any case, also when a later migration of the change drops it: an
+    overload of a function the live version calls could answer its calls. Everything else is refused,
+    harmless or not: a drop, rename, new type or constraint on what the live version has, also when it is
+    made again after;
     `CREATE OR REPLACE` of a view or function; a unique index or trigger on an old table; a `TRUNCATE` of
     a table the live version has, or of one a key references (it skips `ON DELETE` and cascades); any
     name starting with `pg_` (Postgres looks in its catalogs first); code it does
@@ -6463,7 +6464,8 @@ Only the current orchestrator at the active land step could hand over a clean, f
 change. Changes to `.intelligence/environment.yaml` must land the ordinary way. Progress reports
 keep the request alive. A pause or a new approval ends the old handover. A run that waits for its model
 quota, the Agent API gateway or its way back from a devbox leaves its release with the request open,
-while the other changes rebuild and repeat their checks. Evidence a host has not given yet only waits; a run stopped at its model budget needs its owner, so its request ends.
+while the other changes rebuild and repeat their checks. Evidence a host has not given yet only waits;
+a run stopped at its model budget needs its owner, so its request ends.
 One command to the host holds 512 KiB. When the signed file lists of the changes are longer, the
 release takes as many changes as fit, in order, and the rest go in the next one. A change whose own
 list does not fit is refused and lands the ordinary way.
@@ -6474,8 +6476,9 @@ triage that fails or cannot tell which change does, or an assembly or a check th
 or its command's time) is tried at most three times for one handover, over all the releases that change
 is in (`repo_land_requests.release_tries`). Each is recorded in `repo_merge_train_steps` as
 `no_verdict` or `time_limit`; at the third the queue stops, with the reason in `stopped_reason`, and
-the changes are refused with that reason. A host that went away with the work does not count. The service reserves the lease
-and rechecks the members, reviews, stop setting and exact passing receipt before sending.
+the changes are refused with that reason. A host that went away with the work does not count. The
+service reserves the lease and rechecks the members, reviews, stop setting and exact passing receipt
+before sending.
 An uncertain push keeps the lease until the outcome is established. When the branch has moved on
 since, the train is delivered if the branch's history has its exact tip, and is never sent again; the
 queue then stops for a person to check the deployment, as its watch cannot tell the two changes apart.
@@ -6505,7 +6508,9 @@ The queue tells the runs. When its release's watch passes or fails, or the relea
 out, that change's orchestrator is woken with the outcome, the reason and what to do next. The runs
 whose changes go on without it hear that it is out, and the other runs on the repository hear once
 that the branch moved. A paused run gets the message and stays paused. `repo_land_requests.release_told`
-is the outcome a run was last told, so a restart neither loses a message nor repeats it.
+is the outcome a run was last told, so a restart neither loses that message nor repeats it. A crash
+while the other runs are being told can lose the note that the branch moved, or repeat the one that a
+change is out.
 
 #### Model groups
 

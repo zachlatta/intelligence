@@ -558,7 +558,7 @@ func stopRelease(ctx context.Context, tx pgx.Tx, k queueRepo, why string, now ti
 	return err
 }
 
-func (e *Engine) trainOnline(ctx context.Context, tx trainReader, k queueRepo, a trainAuthority) (bool, error) {
+func (e *Engine) trainOnline(ctx context.Context, tx rowQuerier, k queueRepo, a trainAuthority) (bool, error) {
 	if a.signer != nil && !a.bound(k, e.Version) {
 		return false, nil
 	}

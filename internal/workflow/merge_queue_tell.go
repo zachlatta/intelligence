@@ -34,7 +34,9 @@ func (o releaseOutcome) reached() bool { return o.Landed != "" || o.Lease }
 // it landed, failed or was left out; the runs of the changes that go on without it hear that it is out;
 // and the other runs on the repository hear that its branch moved. It is a step of its own, after the
 // release's records are saved and with no lock of theirs held, so no run can hold a release up. What
-// is still to be told is in the database, so a restart loses none of it.
+// is still to be told is in the database, so it survives a restart. A change's own run is told in the
+// transaction that marks it. The others are not: a crash in between can lose the note that the branch
+// moved, or repeat the one that a change is out.
 func (e *Engine) tellTrains(ctx context.Context, k queueRepo, a trainAuthority) error {
 	key := trainSubject{k: k, id: "tell"}
 	if _, busy := a.sampling.active.LoadOrStore(key, true); busy {

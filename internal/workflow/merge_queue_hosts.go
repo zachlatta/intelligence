@@ -19,10 +19,6 @@ const (
 	cleanEvery    = 10 * time.Minute
 )
 
-type trainReader interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}
-
 // on is the authority bound to host: only that host's identity signs for what runs there.
 func (a trainAuthority) on(host string) (trainAuthority, bool) {
 	if a.host.Name == host {
@@ -48,7 +44,7 @@ func (a trainAuthority) hosts() []string {
 }
 
 // onlineHost is a bound to its first host that can work now, or a itself when none can.
-func (e *Engine) onlineHost(ctx context.Context, q trainReader, k queueRepo, a trainAuthority) (trainAuthority, error) {
+func (e *Engine) onlineHost(ctx context.Context, q rowQuerier, k queueRepo, a trainAuthority) (trainAuthority, error) {
 	if len(a.others) == 0 {
 		return a, nil
 	}
