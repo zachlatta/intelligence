@@ -19,8 +19,11 @@ not touched by server deploys.
 If the new server never becomes healthy it is stopped, and the old one never noticed.
 
 A migration marked `-- deploy: restart (why)` cannot run beside the old server. The new one then has
-the old one step aside first, and callers get the restarting answer until the migration is done. If it
-fails, the old server goes on by itself.
+the old one step aside first: it says 503 to `/readyz`, and once the proxy has moved away it ends its
+streams and answers nothing, then lets the migration run. Callers get the restarting answer until it is
+done. If it fails, the old server goes on by itself. A container's restart policy then starts the new one
+again and again, but it finds its earlier try in `deploy_restarts` (by container and version) and leaves the
+old server alone. A new deploy is a new container, and may try once more.
 
 ## What callers see when no server is ready
 

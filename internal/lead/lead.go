@@ -61,7 +61,7 @@ type Lead struct {
 	state State
 	conn  *pgx.Conn // TakeOver's, for Run
 	work  []func(context.Context)
-	aside func()
+	aside func(aside bool)
 
 	tick      time.Duration // how often the leader looks after its lock
 	stopWait  time.Duration // the longest it waits for its work to end
@@ -80,8 +80,10 @@ func (l *Lead) Do(work func(context.Context)) {
 	l.work = append(l.work, work)
 }
 
-// OnAside is called as the server steps aside, to end its long-lived streams.
-func (l *Lead) OnAside(f func()) {
+// OnAside is called with true once the server has stepped aside and the proxy has moved away, before
+// the other one migrates: from then on it must answer nothing, and hold no stream. It is called with
+// false when it leads again after all.
+func (l *Lead) OnAside(f func(aside bool)) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.aside = f
@@ -229,6 +231,12 @@ func (l *Lead) take(ctx context.Context) (*pgx.Conn, error) {
 // term is one time as leader. It returns when ctx ends, when the lock may be lost (an error), or
 // when another server asked it to step aside, with its work ended.
 func (l *Lead) term(ctx context.Context, conn *pgx.Conn) error {
+	l.mu.Lock()
+	work, aside := l.work, l.aside
+	l.mu.Unlock()
+	if aside != nil {
+		aside(false)
+	}
 	l.set(Leading)
 	// after TakeOver: the server that stepped aside may stand by now
 	if _, err := conn.Exec(ctx, "SELECT pg_advisory_unlock($1) WHERE EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objid::bigint = ($1::bigint & 4294967295))", int64(asideKey)); err != nil {
@@ -236,9 +244,6 @@ func (l *Lead) term(ctx context.Context, conn *pgx.Conn) error {
 	}
 	workCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	l.mu.Lock()
-	work, aside := l.work, l.aside
-	l.mu.Unlock()
 	var running sync.WaitGroup
 	for _, w := range work {
 		running.Go(func() { w(workCtx) })
@@ -273,13 +278,13 @@ func (l *Lead) term(ctx context.Context, conn *pgx.Conn) error {
 		}
 		if asked {
 			l.set(Aside)
-			if aside != nil {
-				aside()
-			}
 			end()
-			select { // for the proxy to see it, and for requests under way
+			select { // for the proxy to see it: a stream that ended sooner would come back here
 			case <-ctx.Done():
 			case <-time.After(l.leaveWait):
+			}
+			if aside != nil {
+				aside(true)
 			}
 			return nil
 		}

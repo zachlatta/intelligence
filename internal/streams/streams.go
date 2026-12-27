@@ -23,7 +23,9 @@ import (
 type Tracker struct {
 	mu    sync.Mutex
 	ended bool
-	open  map[*writer]struct{}
+	// refusing: the server stepped aside, and answers nothing until Resume
+	refusing bool
+	open     map[*writer]struct{}
 	// idle is closed while no stream is open; nil means none is (made when the first one opens)
 	idle chan struct{}
 }
@@ -32,6 +34,13 @@ type Tracker struct {
 // to be a stream; an ordinary response keeps its context to the end.
 func (s *Tracker) Wrap(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.refuses() {
+			w.Header().Set("Retry-After", "2")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Intelligence-Restarting", "1") // as the proxy says it: not done, so safe to send again
+			http.Error(w, "Intelligence is restarting. Try again in a few seconds.", http.StatusServiceUnavailable)
+			return
+		}
 		ctx, cancel := context.WithCancel(r.Context())
 		sw := &writer{ResponseWriter: w, tracker: s, cancel: cancel}
 		defer func() {
@@ -53,13 +62,29 @@ func (s *Tracker) End() {
 	}
 }
 
-// EndOpen cancels every open stream's context; those that start later go on.
-func (s *Tracker) EndOpen() {
+// Refuse ends every open stream, waits until ctx ends for their handlers to return, and has every
+// request answered 503 until Resume. A stream whose request came just before ends as it opens.
+func (s *Tracker) Refuse(ctx context.Context) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.refusing = true
 	for w := range s.open {
 		w.cancel()
 	}
+	s.mu.Unlock()
+	return s.Wait(ctx)
+}
+
+// Resume has requests answered again after Refuse.
+func (s *Tracker) Resume() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refusing = false
+}
+
+func (s *Tracker) refuses() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.refusing
 }
 
 // Wait returns once no stream's handler is running, or with ctx's error when it ends first.
@@ -82,7 +107,7 @@ func (s *Tracker) Wait(ctx context.Context) error {
 func (s *Tracker) add(w *writer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ended {
+	if s.ended || s.refusing {
 		w.cancel()
 	}
 	if s.open == nil {

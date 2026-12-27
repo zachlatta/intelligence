@@ -139,11 +139,14 @@ embed and are not checked or applied.
 A deploy starts the new server, which migrates, while the old one still answers. So a migration must
 leave the running server working: only add, and hold no lock for long; otherwise mark it. Adding a
 table, a column (nullable or with a constant default) or an index on a small table is fine. Dropping or
-renaming what the old version uses, tightening a constraint, or rewriting or indexing one of the
+renaming what the old version uses, adding or dropping a constraint (an old upsert may name it), making
+a new column with a default unique, or rewriting or indexing one of the
 largest tables is not, nor is anything the check cannot judge. Add a mark, on a line of its own:
 
 - `-- deploy: restart (why)`: the old server stops answering before the migration runs, and callers
-  get a "restarting" answer until the new one is up (`deploy/proxy/README.md`). Always safe.
+  get a "restarting" answer until the new one is up (`deploy/proxy/README.md`). A new server has the old
+  one step aside once: `deploy_restarts` records it, and a container started again after a failure leaves
+  the old server alone. Deploy again to try again.
 - `-- deploy: overlap (why)`: the check is wrong about this one, and the old server can live with it.
 
 `make preflight` refuses a new migration that breaks the rule and has no mark

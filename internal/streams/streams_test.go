@@ -282,27 +282,33 @@ func TestWrapperKeepsFlusherAndUnwrap(t *testing.T) {
 	_ = resp.Body.Close()
 }
 
-// EndOpen ends the streams open now; one that starts later goes on.
-func TestEndOpenLeavesLaterStreams(t *testing.T) {
+// Refuse ends the streams open now and answers nothing until Resume.
+func TestRefuseUntilResume(t *testing.T) {
 	t.Parallel()
 	var s Tracker
 	var ended atomic.Bool
 	srv := httptest.NewServer(s.Wrap(sse(&ended)))
 	t.Cleanup(srv.Close)
+	bounded, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	first := openSSE(t, srv.URL)
-	s.EndOpen()
+	if err := s.Refuse(bounded); err != nil || !ended.Load() {
+		t.Fatalf("Refuse returned %v, the stream's handler ended: %v", err, ended.Load())
+	}
 	if _, err := io.ReadAll(first.Body); err != nil {
 		t.Fatalf("the open stream: %v", err)
 	}
-	ended.Store(false)
-	openSSE(t, srv.URL)
-	time.Sleep(50 * time.Millisecond)
-	if ended.Load() {
-		t.Error("a stream that started later ended")
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
 	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Errorf("a stream opened meanwhile: %d %v", resp.StatusCode, resp.Header)
+	}
+	s.Resume()
+	openSSE(t, srv.URL)
 	s.End()
-	bounded, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	if err := s.Wait(bounded); err != nil {
 		t.Error(err)
 	}

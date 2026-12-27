@@ -130,3 +130,28 @@ func TestMigrateBesideHoldsNoLocksForLong(t *testing.T) {
 		t.Errorf("what it made is still there: %v, %v", there, err)
 	}
 }
+
+func TestRestartTriedIsForTheSameServerAndVersion(t *testing.T) {
+	t.Parallel()
+	p, ctx := emptyDB(t), context.Background()
+	if tried, err := RestartTried(ctx, p, "a", "1"); err != nil || tried {
+		t.Fatalf("before the table: %v, %v", tried, err)
+	}
+	if err := RecordRestart(ctx, p, "a", "1", []string{"m"}); err != nil {
+		t.Fatalf("before the table: %v", err)
+	}
+	if err := Migrate(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordRestart(ctx, p, "a", "1", []string{"m"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		server, version string
+		want            bool
+	}{{"a", "1", true}, {"b", "1", false}, {"a", "2", false}} {
+		if tried, err := RestartTried(ctx, p, c.server, c.version); err != nil || tried != c.want {
+			t.Errorf("%s at %s: %v, %v", c.server, c.version, tried, err)
+		}
+	}
+}

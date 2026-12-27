@@ -229,6 +229,11 @@ func startServer(t *testing.T, d dbtest.DB, version, ip string, port int, env ..
 	if err != nil {
 		t.Fatal(err)
 	}
+	return startBinary(t, bin, d, version, ip, port, env...)
+}
+
+func startBinary(t *testing.T, bin string, d dbtest.DB, version, ip string, port int, env ...string) *server {
+	t.Helper()
 	host := t.TempDir()
 	if err := os.WriteFile(filepath.Join(host, "intelligence-linux-amd64"), []byte(version), 0o600); err != nil {
 		t.Fatal(err)

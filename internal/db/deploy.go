@@ -81,6 +81,31 @@ func pendingRestart(ctx context.Context, p *pgxpool.Pool, dir fs.FS) ([]string, 
 	return out, nil
 }
 
+// RestartTried says whether server, running version, has had the running server step aside before.
+// Both are the same when a container is started again after it failed.
+func RestartTried(ctx context.Context, p *pgxpool.Pool, server, version string) (tried bool, err error) {
+	if made, err := restartsMade(ctx, p); err != nil || !made {
+		return false, err
+	}
+	err = p.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM deploy_restarts WHERE server = $1 AND version = $2)", server, version).Scan(&tried)
+	return tried, err
+}
+
+// RecordRestart notes that server is about to have the running one step aside for migrations.
+func RecordRestart(ctx context.Context, p *pgxpool.Pool, server, version string, migrations []string) error {
+	if made, err := restartsMade(ctx, p); err != nil || !made {
+		return err
+	}
+	_, err := p.Exec(ctx, "INSERT INTO deploy_restarts (server, version, migrations) VALUES ($1, $2, $3)", server, version, migrations)
+	return err
+}
+
+// restartsMade is false only on a database from before the table, where no server leads either.
+func restartsMade(ctx context.Context, p *pgxpool.Pool) (made bool, err error) {
+	err = p.QueryRow(ctx, "SELECT to_regclass('public.deploy_restarts') IS NOT NULL").Scan(&made)
+	return made, err
+}
+
 const (
 	// besideLimit is the longest one migration may take beside a server that answers: what it locks
 	// is held for that long, and that server's requests wait.

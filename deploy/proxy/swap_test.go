@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -497,5 +498,112 @@ func TestANewServerThatFails(t *testing.T) {
 			t.Fatalf("API write %d with no server: %d %s", i, resp.StatusCode, body)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// marked builds the server with one more migration, which no older server may run beside. It takes two
+// seconds, and fails until there is an attachment named "go".
+func marked(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	sql, overlay, bin := filepath.Join(dir, "marked.sql"), filepath.Join(dir, "overlay.json"), filepath.Join(dir, "intelligence")
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replace, err := json.Marshal(map[string]any{"Replace": map[string]string{filepath.Join(root, "internal/db/migrations", markedMigration+".sql"): sql}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, content := range map[string]string{overlay: string(replace),
+		sql: "-- deploy: restart (a test)\nSELECT pg_sleep(2);\nSELECT 1 / count(*) FROM attachments WHERE name = 'go';\n"} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-overlay", overlay, "-o", bin, "../../cmd/intelligence").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	return bin
+}
+
+const markedMigration = "29991231T0000_marked"
+
+// A migration that needs the old server out of the way and fails: Docker starts the container again and
+// again, but the old server steps aside only once and then goes on. When a later deploy's works, the old
+// server holds no stream and answers nothing while it runs.
+func TestAMigrationThatNeedsARestart(t *testing.T) {
+	t.Parallel()
+	d, n, port := dbtest.New(t), newNames(t), freePort(t)
+	proxy := startProxy(t, n, port)
+	bin := marked(t)
+	t.Cleanup(func() {
+		if _, err := d.Owner.Exec(context.Background(), "DELETE FROM schema_migrations WHERE version = $1", markedMigration); err != nil {
+			t.Error(err)
+		}
+	})
+	old := startServer(t, d, oldVersion, "127.0.0.2", port)
+	n.set("127.0.0.2", "127.0.0.3")
+	eventually(t, "the proxy sends requests to the server", func() bool { code, _ := status(proxy + "/healthz"); return code == 200 })
+	l := startLoad(t, proxy)
+	time.Sleep(500 * time.Millisecond)
+
+	began := time.Now()
+	var again time.Time
+	for try, wait := 0, 100*time.Millisecond; try < 6; try, wait = try+1, wait*2 {
+		failed := startBinary(t, bin, d, newVersion, "127.0.0.3", port)
+		select {
+		case <-failed.exited:
+		case <-time.After(30 * time.Second):
+			t.Fatal("a server whose migration fails still runs")
+		}
+		if try == 0 {
+			old.answers(t, "/readyz")
+			time.Sleep(time.Second) // for the proxy to see it
+			again = time.Now()
+		}
+		time.Sleep(wait)
+	}
+	if asides := strings.Count(old.log.String(), "lead: aside"); asides != 1 {
+		t.Errorf("the old server stepped aside %d times for one failing deploy", asides)
+	}
+	l.mu.Lock()
+	failures := 0
+	for _, a := range l.answers {
+		if a.failure != "" && a.begin.After(again) {
+			failures++
+		}
+	}
+	l.mu.Unlock()
+	t.Logf("6 starts in %v; the old server answered again within %v", time.Since(began).Round(time.Millisecond), again.Sub(began).Round(time.Millisecond))
+	if failures > 0 {
+		t.Errorf("%d requests failed after the first try", failures)
+	}
+
+	l.must(t, "POST", "/api/attachments", `{"name":"go","data":"aGVsbG8K"}`, nil)
+	next := startBinary(t, bin, d, "cccccccccccc", "127.0.0.3", port)
+	eventually(t, "the migration runs", func() bool {
+		var running bool
+		err := d.Owner.QueryRow(t.Context(), "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%pg_sleep(2)%' AND pid <> pg_backend_pid())").Scan(&running)
+		return err == nil && running
+	})
+	migrating := time.Now()
+	for time.Since(migrating) < time.Second {
+		if code, body := status(old.base + "/login"); code != 503 {
+			t.Fatalf("the old server answered %d %.80s while the migration runs", code, body)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	next.answers(t, "/readyz")
+	old.stop(t)
+	time.Sleep(time.Second)
+	r := l.stop(t, d)
+	for _, a := range l.answers {
+		if strings.HasSuffix(a.kind, "stream") && a.version == oldVersion && a.end.After(migrating) {
+			t.Errorf("the old server held the %s until %v into the migration", a.kind, a.end.Sub(migrating))
+		}
+	}
+	if len(r.twice)+len(r.lost) > 0 {
+		t.Errorf("writes done twice: %v; lost: %v", r.twice, r.lost)
 	}
 }

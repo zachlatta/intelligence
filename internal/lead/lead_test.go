@@ -124,7 +124,15 @@ func TestTakeOverAndItsFailure(t *testing.T) {
 	var working, most atomic.Int32
 	a := start(t, d.Owner, &working, &most)
 	var asides atomic.Int32
-	a.OnAside(func() { asides.Add(1) })
+	a.OnAside(func(aside bool) {
+		if !aside {
+			return
+		}
+		asides.Add(1)
+		if other, err := Other(ctx, d.Owner); err != nil || !other || a.State() != Aside || working.Load() != 0 {
+			t.Errorf("as it ends its streams it is %v, holds the lead: %v (%v), %d working", a.State(), other, err, working.Load())
+		}
+	})
 	wait(t, "the first leads", is(a, Leading))
 
 	failed := New(dbtest.Pool(t, d))
