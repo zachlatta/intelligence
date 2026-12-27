@@ -495,29 +495,18 @@ func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
 	}
 }
 
-// TestBotChatApprovalCardsBrowser verifies all 4 approval card types (proposal, schedule, sign-off,
-// agent token) in Bot Chat at 412x915 and desktop: <=400px height before decision, side-by-side
-// Not now / Approve with Approve the only filled button, no full IDs / Z times / raw JSON outside
-// Details, live folding within 5s when decided elsewhere, 1-tap Revoke, password step-up error
-// recovery, and /workflow-proposals unaffected.
-func TestBotChatApprovalCardsBrowser(t *testing.T) {
-	t.Parallel()
-	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
-	if skipped, reason, err := runner.Check(t.Context()); err != nil {
-		t.Fatal(err)
-	} else if skipped {
-		t.Skip(reason)
-	}
+func seedApprovalCardsServer(t *testing.T) (baseURL string, watched *webtest.WatchedServer, args []string) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseURL := "http://" + ln.Addr().String()
+	baseURL = "http://" + ln.Addr().String()
 	h, d := dbServerWithPublicURL(t, baseURL, func(c *Config) {
 		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
 	})
 	ts := h.(*testServer)
-	watched := webtest.WatchServer(t, anon(h))
+	watched = webtest.WatchServer(t, anon(h))
 	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: watched}}
 	srv.Start()
 	t.Cleanup(srv.Close)
@@ -723,25 +712,16 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 	seedSignoffCase("Replied without approving", "running", 0, []string{"ask", "reply"}, 3)
 	seedSignoffCase("Canceled without approving", "canceled", 0, []string{"ask", "cancel"}, 4)
 
-	args := []string{baseURL, "someone", testPassword, tokID, propID, schedID, runID, longPropResp.ID, depPropResp.ID}
-	if shotDir := os.Getenv("APPROVAL_CARDS_SHOT_OUT"); shotDir != "" {
-		args = append(args, shotDir)
-	}
-	skipped, out, err := runner.RunWatched(t.Context(), watched, filepath.Join("testdata", "bot_chat_approval_cards_browser.py"), args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if skipped {
-		t.Skip(out)
-	}
-	t.Log(strings.TrimSpace(out))
+	args = []string{baseURL, "someone", testPassword, tokID, propID, schedID, runID, longPropResp.ID, depPropResp.ID, os.Getenv("APPROVAL_CARDS_SHOT_OUT")}
+	return baseURL, watched, args
 }
 
-// TestBotChatSecretSignoffBrowser runs testdata/bot_chat_secret_signoff_browser.py: the cards of one
-// bot turn, captured from its transcript as in real use (a sign-off asking for secrets among them),
-// in light and dark at 390 px and on a desktop. Every card and panel has the Bots page's own colours,
-// nothing scrolls sideways, and the sign-off's secrets are given in the chat.
-func TestBotChatSecretSignoffBrowser(t *testing.T) {
+// TestBotChatApprovalCardsBrowser verifies all 4 approval card types (proposal, schedule, sign-off,
+// agent token) in Bot Chat at 412x915 and desktop: <=400px height before decision, side-by-side
+// Not now / Approve with Approve the only filled button, no full IDs / Z times / raw JSON outside
+// Details, live folding within 5s when decided elsewhere, 1-tap Revoke, password step-up error
+// recovery, and /workflow-proposals unaffected.
+func TestBotChatApprovalCardsBrowser(t *testing.T) {
 	t.Parallel()
 	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
 	if skipped, reason, err := runner.Check(t.Context()); err != nil {
@@ -749,22 +729,40 @@ func TestBotChatSecretSignoffBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
+	for _, section := range []string{"cards", "whole"} {
+		t.Run(section, func(t *testing.T) {
+			t.Parallel()
+			_, watched, args := seedApprovalCardsServer(t)
+			skipped, out, err := runner.RunWatched(t.Context(), watched, filepath.Join("testdata", "bot_chat_approval_cards_browser.py"), append(args, section)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if skipped {
+				t.Skip(out)
+			}
+			t.Log(strings.TrimSpace(out))
+		})
+	}
+}
+
+func seedSecretSignoffServer(t *testing.T) (baseURL string, h http.Handler, d dbtest.DB, watched *webtest.WatchedServer, hostKey, runID string) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseURL := "http://" + ln.Addr().String()
-	h, d := dbServerWithPublicURL(t, baseURL, func(c *Config) {
+	baseURL = "http://" + ln.Addr().String()
+	h, d = dbServerWithPublicURL(t, baseURL, func(c *Config) {
 		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
 		c.SecretBox = testSecretBox(t)
 	})
 	ts := h.(*testServer)
-	watched := webtest.WatchServer(t, anon(h))
+	watched = webtest.WatchServer(t, anon(h))
 	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: watched}}
 	srv.Start()
 	t.Cleanup(srv.Close)
 
-	hostKey, runID := setupRunningWorkflowWith(t, h, d, workflow.Step{ID: "signoff", Kind: workflow.KindSignoff, Title: "Sign-off", Instructions: "Ask."})
+	hostKey, runID = setupRunningWorkflowWith(t, h, d, workflow.Step{ID: "signoff", Kind: workflow.KindSignoff, Title: "Sign-off", Instructions: "Ask."})
 	if code, msg := moveAny(t, h, hostKey, runID, map[string]any{"move": "ask", "note": "Release the docs site?", "secrets": []map[string]any{
 		{"name": "Deploy token", "purpose": "Publishes the docs site"}, {"name": "Signing key", "multiline": true},
 	}}); code != http.StatusOK {
@@ -800,30 +798,53 @@ func TestBotChatSecretSignoffBrowser(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+asked.TurnID+"/reply", `{"text":"These four wait on you."}`, hostJSON(hostKey)); rec.Code != http.StatusCreated {
 		t.Fatalf("reply = %d %s", rec.Code, rec.Body)
 	}
+	return baseURL, h, d, watched, hostKey, runID
+}
 
-	skipped, out, err := runner.RunWatched(t.Context(), watched, filepath.Join("testdata", "bot_chat_secret_signoff_browser.py"),
-		baseURL, "someone", testPassword, slotToken, slotPEM, os.Getenv("APPROVAL_CARDS_SHOT_OUT"))
-	if err != nil {
+// TestBotChatSecretSignoffBrowser runs testdata/bot_chat_secret_signoff_browser.py: the cards of one
+// bot turn, captured from its transcript as in real use (a sign-off asking for secrets among them),
+// in light and dark at 390 px and on a desktop. Every card and panel has the Bots page's own colours,
+// nothing scrolls sideways, and the sign-off's secrets are given in the chat.
+func TestBotChatSecretSignoffBrowser(t *testing.T) {
+	t.Parallel()
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	if skipped, reason, err := runner.Check(t.Context()); err != nil {
 		t.Fatal(err)
+	} else if skipped {
+		t.Skip(reason)
 	}
-	if skipped {
-		t.Skip(out)
+	for _, section := range []string{"look", "interactive"} {
+		t.Run(section, func(t *testing.T) {
+			t.Parallel()
+			baseURL, h, d, watched, hostKey, runID := seedSecretSignoffServer(t)
+			skipped, out, err := runner.RunWatched(t.Context(), watched, filepath.Join("testdata", "bot_chat_secret_signoff_browser.py"),
+				baseURL, "someone", testPassword, slotToken, slotPEM, os.Getenv("APPROVAL_CARDS_SHOT_OUT"), section)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if skipped {
+				t.Skip(out)
+			}
+			t.Log(strings.TrimSpace(out))
+			if section != "interactive" {
+				return
+			}
+			if ev := signoffEvents(t, h, runID); ev != "ask,reply,signoff_approved" {
+				t.Errorf("events = %s", ev)
+			}
+			for i, want := range []string{slotToken, slotPEM} {
+				if _, got, msg := fetchSecretAs(t, h, hostKey, runID, secretIDs(t, d, runID)[i]); got != want {
+					t.Errorf("secret %d stored as %q (%s), want %q", i, got, msg, want)
+				}
+			}
+			var said string
+			if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT string_agg(m::text, ' ') FROM bot_messages m) || (SELECT string_agg(i::text, ' ') FROM bot_mcp_app_invocations i) ||
+				(SELECT string_agg(e::text, ' ') FROM transcript_entries e) || (SELECT string_agg(a::text, ' ') FROM signoff_inline_attempts a)`).Scan(&said); err != nil {
+				t.Fatal(err)
+			}
+			assertNoLeak(t, d, runID, map[string]string{"the chat, its cards, transcript and attempts": said}, slotToken, "NEVER_LEAK_PEM", testPassword)
+		})
 	}
-	t.Log(strings.TrimSpace(out))
-	if ev := signoffEvents(t, h, runID); ev != "ask,reply,signoff_approved" {
-		t.Errorf("events = %s", ev)
-	}
-	for i, want := range []string{slotToken, slotPEM} {
-		if _, got, msg := fetchSecretAs(t, h, hostKey, runID, secretIDs(t, d, runID)[i]); got != want {
-			t.Errorf("secret %d stored as %q (%s), want %q", i, got, msg, want)
-		}
-	}
-	var said string
-	if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT string_agg(m::text, ' ') FROM bot_messages m) || (SELECT string_agg(i::text, ' ') FROM bot_mcp_app_invocations i) ||
-		(SELECT string_agg(e::text, ' ') FROM transcript_entries e) || (SELECT string_agg(a::text, ' ') FROM signoff_inline_attempts a)`).Scan(&said); err != nil {
-		t.Fatal(err)
-	}
-	assertNoLeak(t, d, runID, map[string]string{"the chat, its cards, transcript and attempts": said}, slotToken, "NEVER_LEAK_PEM", testPassword)
 }
 
 func TestBotChatMCPAppBrowserRunner(t *testing.T) {

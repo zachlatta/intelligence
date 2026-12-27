@@ -567,8 +567,9 @@ func startBotsNextWorker(ctx context.Context, script string) (*botsNextWorker, b
 	return w, false, "", nil
 }
 
-func (w *botsNextWorker) runPart(url, cookieName, cookieValue, part string) (out string, partErr string, ioErr error) {
+func (w *botsNextWorker) runPart(suite, url, cookieName, cookieValue, part string) (out string, partErr string, ioErr error) {
 	req, err := json.Marshal(map[string]string{
+		"suite":        suite,
 		"url":          url,
 		"cookie_name":  cookieName,
 		"cookie_value": cookieValue,
@@ -670,6 +671,58 @@ func (p *botsNextPool) closeAll() {
 	}
 }
 
+var (
+	sharedPoolMu sync.Mutex
+	sharedPool   *botsNextPool
+)
+
+// sharedBotsPool returns a package-wide warm Chromium worker pool shared by
+// TestBotsNextBrowser and TestChannelsBrowser so both suites reuse the same browsers
+// instead of cold-launching Chromium per subtest or per test.
+func sharedBotsPool(require bool) *botsNextPool {
+	sharedPoolMu.Lock()
+	defer sharedPoolMu.Unlock()
+	if sharedPool == nil {
+		maxWorkers := min(max(runtime.GOMAXPROCS(0)/2, 2), maxBrowsers)
+		sharedPool = newBotsNextPool(context.Background(), filepath.Join("testdata", "bots_next_browser.py"), maxWorkers, require)
+	} else if require {
+		sharedPool.require = true
+	}
+	return sharedPool
+}
+
+func closeSharedBotsPool() {
+	sharedPoolMu.Lock()
+	p := sharedPool
+	sharedPool = nil
+	sharedPoolMu.Unlock()
+	if p != nil {
+		p.closeAll()
+	}
+}
+
+func runPooledBotsPart(t *testing.T, pool *botsNextPool, suite, part string) {
+	t.Helper()
+	demo := newBotsNextDemo(t)
+	w, skipped, reason, err := pool.acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped {
+		t.Skip(reason)
+	}
+	out, partErr, ioErr := w.runPart(suite, demo.URL, demo.CookieName, demo.CookieValue, part)
+	if ioErr != nil {
+		pool.release(w, false)
+		t.Fatalf("bots_next browser worker failed: %v\n%s", ioErr, demo.watched.Said())
+	}
+	pool.release(w, true)
+	if partErr != "" {
+		t.Fatalf("bot chat MCP app browser test failed:\n%s\n%s\n%s", out, partErr, demo.watched.Said())
+	}
+	t.Log(strings.TrimSpace(out))
+}
+
 // TestBotsNextBrowser runs testdata/bots_next_browser.py in headless Chromium against the Bots
 // app: each part on a server of its own, with throwaway bots, reusing a small pool of warm
 // Chromium workers so every part starts in a fresh BrowserContext without cold-launching uv or
@@ -683,30 +736,29 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	maxWorkers := min(max(runtime.GOMAXPROCS(0)/4, 2), 6)
-	pool := newBotsNextPool(t.Context(), filepath.Join("testdata", "bots_next_browser.py"), maxWorkers, require)
-	t.Cleanup(pool.closeAll)
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "studio", "about", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "reply_details", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs_phone", "needs_desktop", "needs_fold", "needs_cut", "offline", "instant", "openings", "saved_cards", "typed_card", "saved_posts", "live", "search", "jumps", "stored", "dropped", "device", "deployed", "newest_first", "ahead", "broken", "owner_main", "requests", "outliner", "outliner_password", "archived", "work", "work_scroll", "work_cut_phone", "work_cut_desktop", "quick_replies", "waiting_message", "stopped", "lightbox", "arriving", "copying", "coloured"} {
+	pool := sharedBotsPool(require)
+	// Longest parts first (LPT) so slow tests start at t=0 and do not stretch the tail.
+	parts := []string{
+		"device", "needs_phone", "needs_desktop", "work_cut_desktop", "work_cut_phone",
+		"openings", "search", "stored", "needs_fold", "needs_cut", "older",
+		"outliner_password_desktop", "outliner_password_phone",
+		"typed_card", "instant", "work_scroll",
+		"contrast_dark", "contrast_light",
+		"outliner", "lightbox", "requests", "arriving",
+		"reply_details_phone", "reply_details_desktop", "reply_details_saved",
+		"jumps", "archived", "thousand", "workspace", "live",
+		"reconnecting", "owner_main", "quick_replies", "unread", "folds",
+		"copying_desktop", "copying_phone",
+		"waiting_message", "phone", "scrolling", "offline", "work", "ahead",
+		"questions", "sending", "switching", "creating", "studio", "about",
+		"details", "reading", "tabs", "starts", "threads", "reply", "addresses",
+		"waiting", "senders", "following", "saved_cards", "saved_posts",
+		"dropped", "deployed", "newest_first", "broken", "stopped", "streaming", "coloured",
+	}
+	for _, part := range parts {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
-			demo := newBotsNextDemo(t)
-			w, skipped, reason, err := pool.acquire()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if skipped {
-				t.Skip(reason)
-			}
-			out, partErr, ioErr := w.runPart(demo.URL, demo.CookieName, demo.CookieValue, part)
-			if ioErr != nil {
-				pool.release(w, false)
-				t.Fatalf("bots_next browser worker failed: %v\n%s", ioErr, demo.watched.Said())
-			}
-			pool.release(w, true)
-			if partErr != "" {
-				t.Fatalf("bot chat MCP app browser test failed:\n%s\n%s\n%s", out, partErr, demo.watched.Said())
-			}
-			t.Log(strings.TrimSpace(out))
+			runPooledBotsPart(t, pool, "", part)
 		})
 	}
 }

@@ -1,9 +1,7 @@
 package browsertest
 
 import (
-	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,8 +13,11 @@ import (
 // a phone and as a desktop (testdata/audit_browser.py). Skipped without uv or Chromium.
 func TestAuditBrowser(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("uv"); err != nil {
-		t.Skip("uv not available")
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	if skipped, reason, err := runner.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if skipped {
+		t.Skip(reason)
 	}
 	h, d := dbServer(t)
 	webtest.SendReport(t, h, webtest.SampleReport)
@@ -28,15 +29,12 @@ func TestAuditBrowser(t *testing.T) {
 	webtest.AddAudit(t, d, h.Account.ID, 1, "browser", h.Account.Username, "host.remove", "host", long, "done", `{"host":"`+long+`"}`, `{"transcripts":312}`, "Chrome on Mac")
 
 	srv := webtest.Serve(t, h)
-	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", filepath.Join("testdata", "audit_browser.py"), srv.URL, h.Cookie.Name, h.Cookie.Value)
-	cmd.Env = os.Environ()
-	b, err := cmd.CombinedOutput()
+	skipped, out, err := runner.RunDriver(t.Context(), filepath.Join("testdata", "audit_browser.py"), srv.URL, h.Cookie.Name, h.Cookie.Value)
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 77 {
-			t.Skipf("playwright/chromium unavailable: %s", strings.TrimSpace(string(b)))
-		}
-		t.Fatalf("audit log browser check failed: %v\n%s", err, b)
+		t.Fatalf("audit log browser check failed: %v\n%s", err, out)
+	}
+	if skipped {
+		t.Skip(out)
 	}
 	var archived, there bool
 	if err := d.Owner.QueryRow(t.Context(), `SELECT archived_at IS NOT NULL, EXISTS (SELECT 1 FROM transcripts WHERE host = 'host-1') FROM hosts WHERE name = 'host-1'`).Scan(&archived, &there); err != nil {

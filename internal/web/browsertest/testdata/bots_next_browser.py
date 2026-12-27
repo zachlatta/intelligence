@@ -2267,10 +2267,9 @@ pump status
 ```"""
 
 
-def reply_details(browser):
-    """A reply's details are one quiet line that opens in place, live and posted; a copy and a search have what is in them."""
+def _reply_details_screens(browser, screens):
     chief = main_thread("chief")
-    for screen in [TALL, {}]:
+    for screen in screens:
         app = App(browser, f"{ROOT}/chief", permissions=["clipboard-read", "clipboard-write"], **screen)
         app.box.fill("Is the pump on?")
         app.chat.get_by_role("button", name="Send").click()  # Enter is a new line on touch
@@ -2344,6 +2343,9 @@ def reply_details(browser):
         page.evaluate("window.samePage = true")
         app.done()
 
+
+def _reply_details_saved(browser):
+    chief = main_thread("chief")
     # in a chat that fits its screen, open or closed, there is nothing to scroll to
     control("sql", q=f"DELETE FROM bot_messages WHERE thread_id = '{chief}'")
     add(chief, "bot", "bot", "seed", DETAILS_TEXT)
@@ -2404,6 +2406,24 @@ def reply_details(browser):
     app.done()
 
 
+def reply_details_phone(browser):
+    _reply_details_screens(browser, [TALL])
+
+
+def reply_details_desktop(browser):
+    _reply_details_screens(browser, [{}])
+
+
+def reply_details_saved(browser):
+    _reply_details_saved(browser)
+
+
+def reply_details(browser):
+    """A reply's details are one quiet line that opens in place, live and posted; a copy and a search have what is in them."""
+    _reply_details_screens(browser, [TALL, {}])
+    _reply_details_saved(browser)
+
+
 def luminance(css):
     f = lambda v: v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4
     r, g, b = (f(int(v) / 255) for v in re.match(r"rgb\((\d+), (\d+), (\d+)\)$", css).groups())
@@ -2415,7 +2435,7 @@ def ratio(a, b):
     return (b + .05) / (a + .05)
 
 
-def contrast(browser):
+def _contrast(browser, schemes, notice_views):
     chief, scout = main_thread("chief"), main_thread("scout")
     api("POST", "/api/bots/chief/goals", {"title": "Pick a room", "objective": "Pick a room", "threadId": main_thread("chief")})
     control("sql", q="UPDATE bot_goals SET status = 'needs_input', blocked_reason = 'Which floor?'")
@@ -2430,7 +2450,7 @@ def contrast(browser):
         control("sql", q=f"""UPDATE bot_turns SET status = '{status}', host = 'host-1', error = '{'exit status 1' if status == 'failed' else ''}', started_at = {'NULL' if status == 'queued' else 'now()'},
             finished_at = {'now()' if status == 'failed' else 'NULL'} WHERE id = (SELECT turn_id FROM bot_messages WHERE body = '{text}')""")
     worst = {}
-    for scheme in ["dark", "light"]:
+    for scheme in schemes:
         for screen in [{}, PHONE]:
             app = App(browser, f"{ROOT}/scout", color_scheme=scheme, permissions=["microphone"], calm=True, **screen)
             app.page.route_web_socket(re.compile("assemblyai"), hear)
@@ -2508,7 +2528,7 @@ def contrast(browser):
             app.done()
     # the notice of a broken login, which is above every page
     control("sql", q="INSERT INTO login_incidents (host, provider, login, reason, source, opened_at, last_seen_at) VALUES ('host-1', 'codex', 'sam@example.com', 'login_expired', 'transcript', now(), now())")
-    for scheme, screen in [("dark", PHONE), ("dark", {}), ("light", PHONE)]:
+    for scheme, screen in notice_views:
         app = App(browser, ROOT, color_scheme=scheme, calm=True, **screen)
         lost = []  # its own style sheet, the first time, as when the network changes while the page loads
         app.page.route("**/bots_next.css", lambda route: route.continue_() if lost else (lost.append(route.request.url), route.abort("connectionreset")))
@@ -2533,6 +2553,18 @@ def contrast(browser):
             app.page.screenshot(path=f"{OUT}/notice-{scheme}-{'phone' if screen else 'desktop'}.png")
         app.done()
     print({k: {"text": min(t for t, _ in v), "borders": min(b for _, b in v)} for k, v in worst.items()})
+
+
+def contrast_dark(browser):
+    _contrast(browser, ["dark"], [("dark", PHONE), ("dark", {})])
+
+
+def contrast_light(browser):
+    _contrast(browser, ["light"], [("light", PHONE)])
+
+
+def contrast(browser):
+    _contrast(browser, ["dark", "light"], [("dark", PHONE), ("dark", {}), ("light", PHONE)])
 
 
 def settle_all():
@@ -5176,8 +5208,7 @@ def outliner(browser):
     app.done()
 
 
-def outliner_password(browser):
-    """What the reader types in a card stays in it: a password typed there just after they wrote to the bot never reaches the message box or the bot."""
+def _outliner_password(browser, cases):
     chief = main_thread("chief")
     control("outliner")
     api("POST", "/api/bots/chief/messages", {"text": "Propose the example contract"})
@@ -5191,7 +5222,7 @@ def outliner_password(browser):
         box = locator.bounding_box()
         return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
 
-    for name, screen, start in [("desktop", {}, f"{ROOT}/scout"), ("phone", PHONE, ROOT)]:
+    for name, screen, start in cases:
         secret = f"example-secret-{name}"
         # The first visit reads what is new, the second finds where things are. The third has only raw input
         # between its start and its end: a browser takes Playwright's locators and evaluate for the reader's
@@ -5241,6 +5272,19 @@ def outliner_password(browser):
                    "messages": sql(f"SELECT body FROM bot_messages WHERE body LIKE '%{secret}%' OR body LIKE 'hi%'")}
             check(got == {"message box": "hi ", "password field": secret, "messages": []}, f"{name}: the password went astray: {got}")
             app.done()
+
+
+def outliner_password_desktop(browser):
+    _outliner_password(browser, [("desktop", {}, f"{ROOT}/scout")])
+
+
+def outliner_password_phone(browser):
+    _outliner_password(browser, [("phone", PHONE, ROOT)])
+
+
+def outliner_password(browser):
+    """What the reader types in a card stays in it: a password typed there just after they wrote to the bot never reaches the message box or the bot."""
+    _outliner_password(browser, [("desktop", {}, f"{ROOT}/scout"), ("phone", PHONE, ROOT)])
 
 
 # What the page and the card in it say by themselves, on the console: nothing has to be asked of them.
@@ -6357,12 +6401,11 @@ def arriving(browser):
         app.done()
 
 
-def copying(browser):
-    """A whole message, a table and code each have a Copy, which ticks once it has worked."""
+def _copying(browser, screens):
     chief = main_thread("chief")
     ref = attach("menu.txt", b"tea")
     body = "Two options, with **prices**:\n\n| Option | Price |\n| --- | --- |\n| Tea | $2.00 |\n| `Cocoa` with cream | $3.50 |\n\n- Order by Friday\n\n```sh\norder tea\n```"
-    for screen in [{}, PHONE]:
+    for screen in screens:
         phone, where = bool(screen), "phone" if screen else "desktop"
         control("say", thread=chief, text=f"{body}\n\n{ref}\n\nDetails\n\nPrices are from {where}.")
         api("POST", "/api/bots/chief/messages", {"text": f"Copy me,\nboth lines ({where})"})
@@ -6431,6 +6474,19 @@ def copying(browser):
         expect(reply.get_by_role("button", name="Copy failed")).to_have_count(1)
         expect(reply.locator("[data-copied]")).to_have_count(0)
         app.done()
+
+
+def copying_desktop(browser):
+    _copying(browser, [{}])
+
+
+def copying_phone(browser):
+    _copying(browser, [PHONE])
+
+
+def copying(browser):
+    """A whole message, a table and code each have a Copy, which ticks once it has worked."""
+    _copying(browser, [{}, PHONE])
 
 
 CODES = {
@@ -6537,6 +6593,7 @@ def run_worker(parts):
     spawning uv, Python, Playwright, and Chromium per part."""
     global base, cookie_name, cookie_value, part
     proto_out = sys.stdout
+    comms_parts = None
     with sync_playwright() as p:
         exe = cached_chromium()
         args = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]
@@ -6556,6 +6613,7 @@ def run_worker(parts):
                 cookie_name = req["cookie_name"]
                 cookie_value = req["cookie_value"]
                 part = req["part"]
+                suite = req.get("suite", "")
                 browser_help.network_changes.clear()
                 browser_help.offline.clear()
                 buf = io.StringIO()
@@ -6564,7 +6622,14 @@ def run_worker(parts):
                 err_text = ""
                 try:
                     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-                        parts[part](chromium)
+                        if suite == "comms":
+                            if comms_parts is None:
+                                sys.modules.setdefault("bots_next_browser", sys.modules[__name__])
+                                import bots_comms_browser
+                                comms_parts = vars(bots_comms_browser)
+                            comms_parts[part](chromium)
+                        else:
+                            parts[part](chromium)
                         print(f"ok {part} in {time.time() - began:.1f}s")
                 except Exception:
                     ok = False

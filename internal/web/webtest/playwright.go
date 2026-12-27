@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // BrowserEnv, set, makes the tests that skip without uv, Playwright or Chromium fail instead.
@@ -60,9 +61,50 @@ func (r PlaywrightRunner) cmdEnv() []string {
 	return os.Environ()
 }
 
+// defaultPlaywrightCheck caches the default runner's offline probe once per test binary
+// so parallel browser tests do not each cold-spawn `uv run ... python -c "import playwright"`.
+var (
+	defaultPlaywrightCheckOnce sync.Once
+	defaultPlaywrightCheckRes  struct {
+		uvMissing bool
+		probeOut  string
+		probeErr  error
+	}
+)
+
 // Check verifies uv and an offline-cached Playwright package are available without
 // downloading anything from PyPI or fetching Python.
 func (r PlaywrightRunner) Check(ctx context.Context) (skipped bool, reason string, err error) {
+	if r.UVBin == "" && r.Env == nil {
+		defaultPlaywrightCheckOnce.Do(func() {
+			uvPath, lookErr := r.bin()
+			if lookErr != nil {
+				defaultPlaywrightCheckRes.uvMissing = true
+				defaultPlaywrightCheckRes.probeErr = lookErr
+				return
+			}
+			probe := exec.CommandContext(context.Background(), uvPath, "run", "--offline", "--no-python-downloads", "--with", "playwright", "python", "-c", "import playwright")
+			probe.Env = os.Environ()
+			out, runErr := probe.CombinedOutput()
+			defaultPlaywrightCheckRes.probeOut = strings.TrimSpace(string(out))
+			defaultPlaywrightCheckRes.probeErr = runErr
+		})
+		if defaultPlaywrightCheckRes.uvMissing {
+			if r.Require {
+				return false, "", fmt.Errorf("uv not available (%s set): %w", BrowserEnv, defaultPlaywrightCheckRes.probeErr)
+			}
+			return true, "uv not available", nil
+		}
+		if defaultPlaywrightCheckRes.probeErr != nil {
+			msg := defaultPlaywrightCheckRes.probeOut
+			if r.Require {
+				return false, msg, fmt.Errorf("playwright not cached offline for uv (%s set; provision with 'uv run --with playwright playwright install chromium'): %w\n%s",
+					BrowserEnv, defaultPlaywrightCheckRes.probeErr, msg)
+			}
+			return true, fmt.Sprintf("playwright not cached offline for uv: %s", msg), nil
+		}
+		return false, "", nil
+	}
 	uvPath, err := r.bin()
 	if err != nil {
 		if r.Require {

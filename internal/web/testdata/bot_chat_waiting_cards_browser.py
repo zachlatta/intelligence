@@ -102,11 +102,11 @@ class Chat:
         frame = self.page.locator("iframe.mcp-app-frame").nth(i)
         frame.wait_for(timeout=15000)
         inside = self.page.frame_locator("iframe.mcp-app-frame").nth(i)
-        for _ in range(60):  # the chat may move while it settles: scroll to the card again, as a reader would
+        for _ in range(300):  # the chat may move while it settles: scroll to the card again, as a reader would
             frame.scroll_into_view_if_needed()
             if inside.locator(".card-summary, .decided-line").count():
                 break
-            self.page.wait_for_timeout(500)
+            self.page.wait_for_timeout(50)
         else:
             print(f"card {i} was not drawn: {frame.bounding_box()} {frame.get_attribute('src')}", self.page.evaluate("""i => {
                 const d = document.querySelectorAll('iframe.mcp-app-frame')[i].contentDocument;
@@ -169,7 +169,7 @@ def decide(chat, i, card, where):
     frame, inside, panel = chat.card(i)
     approving = card["decide"] == "approve"
     button = panel.get_by_role("button", name="Approve" if approving else "Not now")
-    chat.page.wait_for_timeout(450)  # its buttons just came
+    inside.locator(".embed-slot:not(.settling)").wait_for(timeout=5000)  # wait until button grace period ends
     if card["kind"] == "signoff" and approving:
         # the sign-off still takes the account password: not without one, not with a wrong one
         chat.tap(button)
@@ -218,12 +218,12 @@ def not_loading(browser, slug, card):
     check("The buttons have not loaded." in outside_details(inside), "failed panel: the card does not say so")
     check(inside.get_by_role("button", name="Open in Intelligence").first.is_visible(), "failed panel: no link")
     check(panel.get_by_role("button", name="Approve").count() == 0, "failed panel: has Approve")
-    chat.page.wait_for_timeout(450)
+    inside.locator(".embed-slot:not(.settling)").wait_for(timeout=5000)
     high = frame.bounding_box()["height"]
     chat.tap(retry)  # still broken
     inside.get_by_text("Loading the buttons").wait_for(timeout=3000)
     retry.wait_for(timeout=9000)
-    chat.page.wait_for_timeout(450)
+    inside.locator(".embed-slot:not(.settling)").wait_for(timeout=5000)
     broken["on"] = False
     at = retry.bounding_box()
     x, y = at["x"] + at["width"] / 2, at["y"] + at["height"] / 2

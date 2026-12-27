@@ -14,9 +14,10 @@ import (
 	"github.com/zachlatta/intelligence/internal/web/webtest"
 )
 
-// maxBrowsers is how many tests run at once: each has a Chromium of its own, several processes, and
-// internal/web's tests run beside them. More only makes pages miss their deadlines.
-const maxBrowsers = 6
+// maxBrowsers is how many browser tests run at once: TestBotsNextBrowser and TestChannelsBrowser
+// reuse a shared warm Chromium worker pool so parallel subtests mostly wait on timers and DOM
+// checks without cold-launching Chromium per subtest.
+const maxBrowsers = 10
 
 func TestMain(m *testing.M) {
 	flag.Parse()
@@ -26,7 +27,9 @@ func TestMain(m *testing.M) {
 		}
 	}
 	webtest.UseBrowserHelp("../testdata")
-	os.Exit(dbtest.RunWithTemplate(m))
+	code := dbtest.RunWithTemplate(m)
+	closeSharedBotsPool()
+	os.Exit(code)
 }
 
 // testServer is the app on a test database, its account signed in. No background worker runs.

@@ -402,4 +402,5 @@ def contrast(browser):
                 app.done()
 
 
-run(globals())
+if __name__ == "__main__":
+    run(globals())

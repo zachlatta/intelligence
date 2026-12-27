@@ -25,24 +25,11 @@ import (
 // runner's agent socket, the server's route, the scheduler and Postgres, with disposable accounts,
 // hosts, clocks and repositories.
 
-// cliDir is where cliBinary built, "" until it did. TestMain removes it.
-var cliDir string
-
-// cliBinary builds cmd/intelligence once for the package's tests.
+// cliBinary returns this test binary, whose TestMain dispatches "schedule" / "schedules"
+// directly to workflow.ScheduleCLI so schedule end-to-end tests exercise the real CLI
+// process without compiling cmd/intelligence on every test run.
 var cliBinary = sync.OnceValues(func() (string, error) {
-	dir, err := os.MkdirTemp("", "intelligence-cli")
-	if err != nil {
-		return "", err
-	}
-	cliDir = dir
-	bin := filepath.Join(dir, "intelligence")
-	build := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-o", bin, "../../cmd/intelligence")
-	// Without the heap limits the Makefile gives this test binary: they slow the compiler down.
-	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=", "GOGC=", "GOMEMLIMIT=")
-	if out, err := build.CombinedOutput(); err != nil {
-		return "", errors.New(err.Error() + ": " + string(out))
-	}
-	return bin, nil
+	return os.Executable()
 })
 
 // endRig is a V2 rig whose schedules fire on a clock the test sets.

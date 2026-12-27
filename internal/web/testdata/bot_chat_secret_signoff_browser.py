@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 from browser_help import frame_fits, pictured  # noqa: E402
 
 base, username, password, secret_token, secret_pem, shots = sys.argv[1:7]
+section = sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] else "all"
 shot_dir = Path(shots) if shots else None
 if shot_dir:
     shot_dir.mkdir(parents=True, exist_ok=True)
@@ -142,16 +143,27 @@ with sync_playwright() as p, pictured("secret signoff") as browsers:
         sys.exit(77)
     browsers.append(browser)
     cookie = login_cookie()
-    for scheme in ("light", "dark"):
-        for width, height in ((1100, 800), (390, 844)):
-            ctx = browser.new_context(viewport={"width": width, "height": height}, color_scheme=scheme, device_scale_factor=2)
-            ctx.add_cookies([cookie])
-            page = ctx.new_page()
-            page.goto(base + "/bots/release-bot", wait_until="domcontentloaded")
-            wait_live(page)
-            looks(page, scheme, width)
-            if (scheme, width) != ("dark", 390):
-                ctx.close()
+    if section == "look":
+        views = [("light", 1100, 800), ("light", 390, 844), ("dark", 1100, 800)]
+    elif section == "interactive":
+        views = [("dark", 390, 844)]
+    else:
+        views = [("light", 1100, 800), ("light", 390, 844), ("dark", 1100, 800), ("dark", 390, 844)]
+    page = None
+    for scheme, width, height in views:
+        ctx = browser.new_context(viewport={"width": width, "height": height}, color_scheme=scheme, device_scale_factor=2)
+        ctx.add_cookies([cookie])
+        page = ctx.new_page()
+        page.goto(base + "/bots/release-bot", wait_until="domcontentloaded")
+        wait_live(page)
+        looks(page, scheme, width)
+        if section == "look" or (scheme, width) != ("dark", 390):
+            ctx.close()
+
+    if section == "look":
+        browser.close()
+        print("ok")
+        sys.exit(0)
 
     # Another chat and back; then the cached copy, its links ended.
     page.get_by_role("button", name="Back to Bots").click()
