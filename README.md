@@ -7554,18 +7554,21 @@ the last one and folds verified lessons into its files and skills.
 - *How.* It runs in a lane of its own, in a new session that nothing continues, on the bot's background
   model, after everything else the bot has queued, topics in Channels included. A bot with `max_turns` over 1 chats on meanwhile; one that runs
   one turn at a time runs the reflection as that one, so a message sent then waits for it to end.
-- *What it is told* (`ReflectDigest`). The reflection has a 32,000-character budget. Direct chat gets up to
-  16,000 characters for the latest 60 messages from the signed-in owner and the bot's replies to them.
+- *What it is told* (`ReflectDigest`). The reflection has a 32,000-character budget. Direct chat fits the
+  remaining space after the other sections, up to 16,000 characters for the latest 60 messages from the
+  signed-in owner and the bot's replies to them.
   When older messages are left out, a bot on a Paseo host gets an `intelligence sql` query that includes
   each message's role, origin and author. It also sees up to 12 failures, gates included, and up to 60
   file sizes in 3,000 characters, with large files marked (a `SKILL.md` over 16 KiB, `MEMORY.md` over 8 KiB).
-- *Channels* gets 4,000 characters when enabled for the bot. It covers topics the bot worked in successfully
-  during the interval, including topics it posted in from other turns. The owner's posts come first,
-  newest first across all those topics (up to 16 posts, 300 characters each). The remaining space shows
-  up to 16 topics ordered by their newest post, with room reserved for at least ten if available.
+- *Channels*, when enabled, covers topics the bot worked in successfully during the interval, including
+  topics it posted in from other turns. The owner's posts come first, newest first across all those topics,
+  with their own 4,000 characters (up to 16 posts, 300 characters each, with 256 characters reserved for
+  topic IDs for omitted posts). Topic records get a separate 4,000 characters for up to 16 topics
+  ordered by their newest post, with room for at least ten if available.
   Each record (up to 310 characters) gives the topic ID, quoted title and decision, post count in the
   interval and up to 120 characters of the bot's newest post, or the newest post with its author if
-  the bot posted nothing. One line counts omitted topics and owner posts. The bot can read more with
+  the bot posted nothing. One line counts omitted topics and owner posts and lists up to six distinct
+  topic IDs for omitted owner posts, even beyond the 16-post limit. The bot can read more with
   `intelligence bot comms read <topic id>` without advancing its read cursor.
 - *Successful work* gets another 4,000 characters for up to 12 results of 350 characters each, including
   routine summaries, goal checkpoints and background replies. Empty results are skipped. A quiet round

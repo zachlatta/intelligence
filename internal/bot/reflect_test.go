@@ -834,6 +834,64 @@ func TestReflectionDirectChatReadMore(t *testing.T) {
 	hasNot(t, "container reflection", turn, "intelligence sql")
 }
 
+func TestReflectionKeepsOwnerPostsAheadOfFullTopics(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ posts, size int }{{5, 200}, {5, 100}, {16, 100}} {
+		t.Run(fmt.Sprintf("%d-by-%d", tc.posts, tc.size), func(t *testing.T) {
+			t.Parallel()
+			d := &ReflectDigest{Since: t0}
+			for i := range 10 {
+				id := fmt.Sprintf("00000000-0000-4000-8000-%012d", i)
+				d.Channels = append(d.Channels, reflectTopic{ID: id, Title: strings.Repeat("t", 100),
+					Decision: strings.Repeat("d", 100), Posts: 3, Author: "you", Body: strings.Repeat("p", 200), Total: 10})
+			}
+			for i := range tc.posts {
+				d.ChannelOwners = append(d.ChannelOwners, reflectOwnerPost{Topic: d.Channels[i%10].ID, ID: int64(100 - i),
+					Body: fmt.Sprintf("%02d", i) + strings.Repeat("o", tc.size-2), Total: tc.posts})
+			}
+			_, turn := BuildPrompt(PromptInput{Turn: Turn{Kind: KindReflect}, Reflect: d})
+			before, _, _ := strings.Cut(turn, "\n[topic ")
+			owners, topics := strings.Count(before, "\n[owner, topic "), strings.Count(turn, "\n[topic ")
+			t.Logf("%d owner posts before %d topics in %d characters", owners, topics, len([]rune(turn)))
+			if owners != tc.posts || topics < 10 || len([]rune(turn)) > 32000 {
+				t.Fatalf("want all %d owner posts, at least 10 topics and at most 32000 characters", tc.posts)
+			}
+			for _, p := range d.ChannelOwners {
+				has(t, "before topic records", before, fmt.Sprintf("[owner, topic %s, message %d]\n> %s\n", p.Topic, p.ID, p.Body))
+			}
+		})
+	}
+}
+
+func TestReflectionLinksOwnerTopicsBeyondPostLimit(t *testing.T) {
+	t.Parallel()
+	f := commsFixture(t)
+	f.clock.Add(time.Minute)
+	work := f.working("alpha-bot")
+	old := f.tells(work, "Earlier", "Initial report").Topic.ID
+	recent := f.tells(work, "Recent", "Next report").Topic.ID
+	// Repeated posts beyond the 16-post limit must not hide a second topic.
+	f.exec(`INSERT INTO comms_messages (account_id, topic_id, sender_type, body, created_at)
+		SELECT $1, CASE WHEN i = 1 THEN $2::uuid ELSE $3::uuid END, 'owner', 'Update ' || i, $4::timestamptz + i * interval '1 second'
+		FROM generate_series(1, 24) i`, f.ann, old, recent, f.clock.Now())
+	f.clock.Add(time.Minute)
+	if _, err := f.s.Done(f.ctx, f.ann, "host-1", work, "Filed reports."); err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := f.s.Reflect(f.ctx, f.ann, owner, "alpha-bot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	turn := asks(f.run(id, "agent-review").Prompt)
+	_, rest, _ := strings.Cut(turn, "8 owner posts left out")
+	line, _, _ := strings.Cut(rest, "\n")
+	has(t, "owner omission line", line, old, recent)
+	if strings.Count(line, recent) != 1 || len([]rune(turn)) > 32000 {
+		t.Error("expected compact, distinct topic IDs for omitted posts")
+	}
+}
+
 func TestReflectionPromptIsBounded(t *testing.T) {
 	t.Parallel()
 	in := PromptInput{Bot: Bot{Slug: "helper", Runtime: RuntimePaseo}, Turn: Turn{ID: "t", Kind: KindReflect}, Files: map[string]string{}, Now: t0,
@@ -880,7 +938,7 @@ func TestReflectionPromptIsBounded(t *testing.T) {
 		t.Error("topics should be newest first and work highest priority last")
 	}
 	for i := range reflectChannelOwners {
-		in.Reflect.ChannelOwners = append(in.Reflect.ChannelOwners, reflectOwnerPost{Topic: in.Reflect.Channels[0].ID,
+		in.Reflect.ChannelOwners = append(in.Reflect.ChannelOwners, reflectOwnerPost{Topic: in.Reflect.Channels[i].ID,
 			ID: int64(100 - i), Body: strings.Repeat("owner\n", 200), Total: 20})
 	}
 	_, withOwners := BuildPrompt(in)
@@ -888,10 +946,24 @@ func TestReflectionPromptIsBounded(t *testing.T) {
 	_, section, _ := strings.Cut(withOwners, "## Channels")
 	section, _, _ = strings.Cut(section, "## Your successful work")
 	owners, topics := strings.Count(section, "\n[owner, topic "), strings.Count(section, "\n[topic ")
-	if owners < 1 || topics < 10 || len([]rune("## Channels"+section)) > 4000 || len([]rune(withOwners)) > 32000 {
+	if owners < 5 || owners >= reflectChannelOwners || topics < 10 || len([]rune(withOwners)) > 32000 {
 		t.Fatalf("wrong Channels allocation: %d owners and %d topics in %d characters", owners, topics, len([]rune(section)))
 	}
-	has(t, "Channels", section, fmt.Sprintf("(%d topics left out, %d owner posts left out)", reflectTopics-topics, 20-owners))
+	_, rest, _ := strings.Cut(section, fmt.Sprintf("(%d topics left out, %d owner posts left out", reflectTopics-topics, 20-owners))
+	hints, _, _ := strings.Cut(rest, "\n")
+	for _, post := range in.Reflect.ChannelOwners[owners:min(owners+6, reflectChannelOwners)] {
+		has(t, "owner overflow", hints, post.Topic)
+	}
+	if len([]rune(hints)) > 256 {
+		t.Error("owner topic hints exceeded 256 characters")
+	}
+	start, end := strings.Index(section, "\n[owner, topic "), strings.Index(section, "\n[topic ")
+	ownerSize := len([]rune(section[start:end])) + len([]rune(hints))
+	topicSize := len([]rune("## Channels"+section)) - ownerSize
+	t.Logf("%d owner posts in %d characters, %d topics in %d characters", owners, ownerSize, topics, topicSize)
+	if ownerSize > 4000 || topicSize > 4000 {
+		t.Error("owner posts and topic records must each fit their own 4000 characters")
+	}
 	// Long paths, failure labels and messages that fill the chat budget nearly
 	// exactly should still leave room for the instructions and both samples.
 	packedInput := in

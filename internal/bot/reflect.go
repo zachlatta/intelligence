@@ -43,7 +43,9 @@ const (
 	reflectTopicPostCap    = 120
 	reflectChannelOwners   = 16
 	reflectChannelOwnerCap = 300
-	reflectEvidenceBudget  = 4000 // per section, including labels and quoting
+	reflectOwnerPostBudget = 4000 // separate from topic records
+	reflectOwnerTopicHints = 6
+	reflectEvidenceBudget  = 4000 // each of topic records and work results
 	reflectFailures        = 12
 	reflectFailureCap      = 300
 	reflectFilesListed     = 60
@@ -330,11 +332,16 @@ func (d *ReflectDigest) loadChannels(ctx context.Context, tx pgx.Tx, b Bot) erro
 			SELECT m.* FROM topics JOIN comms_messages m USING (topic_id)
 			WHERE m.account_id = $3 AND m.created_at > $2 AND m.sender_type IN ('owner', 'bot')
 		) `
-	// The server sets sender_type. Take the owner's posts across all eligible
-	// topics before sampling, including topics that won't fit in the prompt.
-	rows, err := tx.Query(ctx, posts+`SELECT topic_id::text, id, left(body, $5), count(*) OVER ()
-		FROM posts WHERE sender_type = 'owner' ORDER BY created_at DESC, id DESC LIMIT $4`,
-		b.ID, d.Since, b.Account, reflectChannelOwners, reflectChannelOwnerCap+1)
+	// The server sets sender_type. Beyond the post limit, keep only the newest
+	// omitted post per topic for a bounded list of distinct read-more IDs.
+	rows, err := tx.Query(ctx, posts+`, owners AS (
+			SELECT topic_id, id, count(*) OVER () AS total, row_number() OVER (ORDER BY created_at DESC, id DESC) AS pos
+			FROM posts WHERE sender_type = 'owner'
+		)
+		SELECT o.topic_id::text, o.id, coalesce(left(m.body, $5), ''), o.total
+		FROM owners o LEFT JOIN comms_messages m ON m.id = o.id AND o.pos <= $4
+		WHERE o.pos <= $4 OR o.pos IN (SELECT min(pos) FROM owners WHERE pos > $4 GROUP BY topic_id ORDER BY min(pos) LIMIT $6)
+		ORDER BY o.pos`, b.ID, d.Since, b.Account, reflectChannelOwners, reflectChannelOwnerCap+1, reflectOwnerTopicHints)
 	if err != nil {
 		return err
 	}
@@ -462,20 +469,12 @@ func (d *ReflectDigest) writeChannels(t *strings.Builder) {
 	}
 	const heading = "\n## Channels\nTo read more, run `intelligence bot comms read <topic id>`\n"
 	t.WriteString(heading)
-	remaining := reflectEvidenceBudget - len(heading) - 96 // leave room for both counts
-	// Reserve ten complete records. Give the owner first claim on the rest,
-	// even if the topic their post belongs to falls outside the sample.
-	var records []string
-	ownerBudget := remaining
-	for i, topic := range d.Channels {
-		record := topic.record()
-		records = append(records, record)
-		if i < 10 {
-			ownerBudget -= utf8.RuneCountInString(record)
-		}
-	}
+	ownerBudget := reflectOwnerPostBudget - 256 // room for six topic IDs on the omission line
 	var owners, topics, ownerTotal, topicTotal int
 	for _, post := range d.ChannelOwners {
+		if owners == reflectChannelOwners {
+			break
+		}
 		ownerTotal = post.Total
 		entry := fmt.Sprintf("\n[owner, topic %s, message %d]\n%s\n", post.Topic, post.ID,
 			clipText(quotedLines(post.Body, reflectChannelOwnerCap), reflectChannelOwnerCap+2))
@@ -486,10 +485,11 @@ func (d *ReflectDigest) writeChannels(t *strings.Builder) {
 		t.WriteString(entry)
 		owners++
 		ownerBudget -= n
-		remaining -= n
 	}
-	for i, record := range records {
-		topicTotal = d.Channels[i].Total
+	remaining := reflectEvidenceBudget - len(heading) - 96 // leave room for both counts
+	for _, topic := range d.Channels {
+		topicTotal = topic.Total
+		record := topic.record()
 		remaining -= utf8.RuneCountInString(record)
 		if remaining < 0 {
 			break
@@ -498,7 +498,20 @@ func (d *ReflectDigest) writeChannels(t *strings.Builder) {
 		topics++
 	}
 	if topics < topicTotal || owners < ownerTotal {
-		fmt.Fprintf(t, "(%d topics left out, %d owner posts left out)\n", topicTotal-topics, ownerTotal-owners)
+		fmt.Fprintf(t, "(%d topics left out, %d owner posts left out", topicTotal-topics, ownerTotal-owners)
+		var ids []string
+		for _, post := range d.ChannelOwners[owners:] {
+			if !slices.Contains(ids, post.Topic) {
+				ids = append(ids, post.Topic)
+				if len(ids) == reflectOwnerTopicHints {
+					break
+				}
+			}
+		}
+		if len(ids) > 0 {
+			t.WriteString(", including topics " + strings.Join(ids, ", "))
+		}
+		t.WriteString(")\n")
 	}
 }
 
