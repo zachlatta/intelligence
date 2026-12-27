@@ -70,7 +70,7 @@ test-suite-gate:
 	$(GO_TEST_ENV) go run ./cmd/testgate suite $(GO_TEST_FLAGS)
 
 test-checks: typecheck-if-available
-	scripts/skip-unchanged fmt-vet ':(glob)**/*.go' go.mod go.sum Makefile -- $(MAKE) --no-print-directory fmt-vet
+	scripts/skip-unchanged fmt-vet ':(glob)**/*.go' go.mod go.sum Makefile scripts/gofmt-check -- $(MAKE) --no-print-directory fmt-vet
 	$(MAKE) --no-print-directory lint
 
 # Split the web test binary into balanced parallel groups on larger hosts (internal/web/testdb_test.go
@@ -84,11 +84,12 @@ test-go: $(WEB_DEPS)
 		scripts/with-test-postgres env INTELLIGENCE_WEB_GROUPS=$${INTELLIGENCE_WEB_GROUPS:-$(WEB_GROUPS)} $(GO_TEST_ENV) $(TEST_SHARD_CMD) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
 	fi
 
-# gofmt and go vet over every package. make test skips them when no Go file, go.mod, go.sum or this
-# Makefile changed since they last passed (scripts/skip-unchanged): their 0.7 s is mostly loading
-# packages, even when go vet's own cache hits.
+# gofmt and go vet over every package. make test skips them when no Go file, go.mod, go.sum, this
+# Makefile or scripts/gofmt-check changed since they last passed (scripts/skip-unchanged): their
+# 0.7 s is mostly loading packages, even when go vet's own cache hits. gofmt reads the Go files Git
+# tracks or would add, the ones that key the skip, so a file in an ignored folder fails nothing.
 fmt-vet:
-	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo "gofmt needed"; exit 1; }
+	@scripts/gofmt-check
 	go vet ./...
 
 # Forced uncached full run (pre-land / CI): identical flags plus -count=1, and every check runs

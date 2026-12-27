@@ -413,6 +413,13 @@ func recheckNeeded(ctx context.Context, env []string, repo string, o LandOptions
 
 // runCheckList runs checks in dir, quick ones first; after a required failure the rest are skipped.
 func runCheckList(ctx context.Context, env []string, dir string, checks []GateCheck) ([]GateOutcome, bool) {
+	return runChecksWith(checks, func(c GateCheck) GateOutcome {
+		return runCheck(ctx, withEnv(env, "INTELLIGENCE_GATE_CHECK="+c.Name), dir, c)
+	})
+}
+
+// runChecksWith runs checks with run, quick ones first; after a required failure the rest are skipped.
+func runChecksWith(checks []GateCheck, run func(GateCheck) GateOutcome) ([]GateOutcome, bool) {
 	var out []GateOutcome
 	ok := true
 	for _, heavy := range []bool{false, true} {
@@ -422,7 +429,7 @@ func runCheckList(ctx context.Context, env []string, dir string, checks []GateCh
 			}
 			o := GateOutcome{Name: c.Name, Run: c.Run, Required: c.Required, Heavy: c.Heavy, Result: GateSkipped}
 			if ok {
-				o = runCheck(ctx, withEnv(env, "INTELLIGENCE_GATE_CHECK="+c.Name), dir, c)
+				o = run(c)
 				if c.Required && o.Result != GatePass {
 					ok = false
 				}

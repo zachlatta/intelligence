@@ -48,9 +48,13 @@ key() {
     # what is tracked, anywhere (a tracked work/ file is a finding even though no walk reads it)
     state=$(git rev-parse HEAD && { git rev-parse -q --verify origin/main || true; } && git ls-files -s) || return 1
   fi
-  tracked=$(git ls-files -s -- "${scope[@]}") || return 1
+  tracked=$(git -c core.quotePath=false ls-files -s -- "${scope[@]}") || return 1
+  # The lists below are lines with tab-separated fields. A name with a newline or a tab would break
+  # them, and git quotes such a tracked name (and one with a quote or a backslash): no key, CMD runs.
+  case "$tracked" in *$'\t"'*) return 1 ;; esac
   changed=$(git diff-files --name-only -z -- "${scope[@]}" | tr '\0' '\n') || return 1
-  others=$(git ls-files -z -o "${untracked[@]}" -- "${scope[@]}" | tr '\0' '\n') || return 1
+  others=$(git ls-files -z -o "${untracked[@]}" -- "${scope[@]}" | tr '\n\0' '\t\n') || return 1
+  case "$others" in *$'\t'*) return 1 ;; esac
   # A deleted tracked file is in $changed but has no bytes: hash only the files that exist.
   present=$(printf '%s\n' "$changed" "$others" | while IFS= read -r f; do
     if [ -n "$f" ] && [ -f "$f" ]; then printf '%s\n' "$f"; fi

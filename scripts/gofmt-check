@@ -1,0 +1,31 @@
+#!/bin/sh
+# scripts/gofmt-check: gofmt -l over the Go files Git tracks or would add (untracked and not
+# ignored), the files scripts/skip-unchanged keys make fmt-vet on, so a leftover file in an ignored
+# folder such as .factory-scratch fails nothing. It lists the files gofmt would change, then
+# "gofmt needed", and fails; it fails too when git or gofmt cannot do its part. Where the source has
+# no .git (the image build), it reads the whole folder, as make fmt-vet did before.
+set -eu
+
+if [ ! -e .git ]; then
+  out=$(gofmt -l .) || { echo "gofmt-check: gofmt failed" >&2; exit 1; }
+else
+  # Names end in NUL, so any name Git takes is read as it is. A file, not a pipe, holds them: sh says
+  # nothing of a git that fails in a pipe.
+  list=$(mktemp)
+  trap 'rm -f "$list"' EXIT
+  git ls-files -z --cached --others --exclude-standard -- ':(glob)**/*.go' >"$list" ||
+    { echo "gofmt-check: git could not list the Go files" >&2; exit 1; }
+  # A tracked file that is gone has nothing to check. With no name left gofmt would read its input.
+  out=$(xargs -0 sh -c '
+    for f do
+      shift
+      if [ -f "$f" ]; then set -- "$@" "$f"; fi
+    done
+    if [ $# -gt 0 ]; then exec gofmt -l -- "$@"; fi
+  ' gofmt-check <"$list") || { echo "gofmt-check: gofmt failed" >&2; exit 1; }
+fi
+if [ -n "$out" ]; then
+  printf '%s\n' "$out"
+  echo "gofmt needed"
+  exit 1
+fi

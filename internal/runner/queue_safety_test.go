@@ -161,6 +161,8 @@ func TestQueueSoloCoverage(t *testing.T) {
 		"scripts/with-test-capacity",
 		"scripts/with-test-postgres",
 		"scripts/skip-unchanged",
+		"scripts/gofmt-check",
+		"internal/runner/checklog.go",
 		"scripts/bun",
 		"scripts/bun.sha256",
 		"scripts/typecheck.mjs",

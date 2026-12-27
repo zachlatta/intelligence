@@ -107,6 +107,7 @@ solo internal/workflow/delivery.go # requires proof of delivery
 solo internal/workflow/api.go # caller identity for workflow moves
 solo internal/workflow/container_runs.go # container credential scope
 solo internal/runner/repocopy.go # repository read tokens
+solo internal/runner/checklog.go # hides tokens in the check logs
 solo internal/runner/setupbuild.go # setup gateway credentials
 solo internal/runner/rebuild.go # rebase and check execution
 solo internal/runner/verify.go # deployment and revert
@@ -205,6 +206,7 @@ solo cmd/preflight/ # preflight command
 solo scripts/with-test-capacity # suite launcher
 solo scripts/with-test-postgres # database suite launcher
 solo scripts/skip-unchanged # check caching
+solo scripts/gofmt-check # formatting check
 solo scripts/bun # pinned checker runtime
 solo scripts/bun.sha256 # checker integrity
 solo scripts/typecheck.mjs # TypeScript checks

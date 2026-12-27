@@ -232,8 +232,14 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 			"the repository's normal test command as its AGENTS.md or README names it. Do not push before", ErrTestsNotRun, short(c.Head), GatesFile)
 	}
 	_, _ = fmt.Fprintf(progress, "Running the repository's checks (%s) at %s: %s\n", source, short(c.Head), ran)
-	out, ok := runCheckList(ctx, withEnv(env, "INTELLIGENCE_GATE_SHA="+c.Head, "INTELLIGENCE_LAND_BASE="+c.Base, "INTELLIGENCE_LAND_RANGE="+c.Base+".."+c.Head), dir, checks)
+	out, logs, ok := runLoggedChecks(ctx, withEnv(env, "INTELLIGENCE_GATE_SHA="+c.Head, "INTELLIGENCE_LAND_BASE="+c.Base, "INTELLIGENCE_LAND_RANGE="+c.Base+".."+c.Head), dir, checks, progress)
 	if ctx.Err() != nil {
+		// Stopped: nothing else says what the check that ran said.
+		for _, o := range out {
+			if o.Result != GatePass && o.Result != GateSkipped {
+				_, _ = fmt.Fprintf(progress, "%s (%s) was stopped:\n%s\n", o.Name, o.Run, checkFailure(o, logs[o.Name]))
+			}
+		}
 		return ctx.Err()
 	}
 	if ok {
@@ -259,11 +265,55 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 		if o.Required && o.Result != GatePass && o.Result != GateSkipped {
 			if test != "" && o.Run == test && (o.ExitCode == 126 || o.ExitCode == 127) { // sh found no such command
 				return fmt.Errorf("%w (%s): --test '%s' is not a command here. Run this again with the right one\n%s",
-					ErrTestsNotRun, short(c.Head), test, lastLines(strings.TrimSpace(o.Output), 20))
+					ErrTestsNotRun, short(c.Head), test, checkFailure(o, logs[o.Name]))
 			}
-			c.Failed = strings.TrimSpace(fmt.Sprintf("%s (%s): %s\n\n%s", o.Name, o.Run, o.Result, lastLines(strings.TrimSpace(o.Output), 20)))
+			c.Failed = strings.TrimSpace(fmt.Sprintf("%s (%s): %s\n\n%s", o.Name, o.Run, o.Result, checkFailure(o, logs[o.Name])))
 			break
 		}
 	}
 	return nil
+}
+
+// runLoggedChecks runs checks in dir as runCheckList does, each one's whole output kept in a log in
+// dir's git folder (checkLogs). progress hears where the log of a check that did not pass is, what an
+// optional one that failed said (no one else tells it), and that a log could not be kept, or not all
+// of it, which changes no check's result.
+func runLoggedChecks(ctx context.Context, env []string, dir string, checks []GateCheck, progress io.Writer) ([]GateOutcome, map[string]*checkLog, bool) {
+	return runChecksLoggedIn(ctx, env, dir, checks, progress, openCheckLogs(ctx, env, dir))
+}
+
+func runChecksLoggedIn(ctx context.Context, env []string, dir string, checks []GateCheck, progress io.Writer, logs *checkLogs) ([]GateOutcome, map[string]*checkLog, bool) {
+	kept := map[string]*checkLog{}
+	out, ok := runChecksWith(checks, func(k GateCheck) GateOutcome {
+		lg := logs.open(k.Name)
+		o := runLoggedCheck(ctx, withEnv(env, "INTELLIGENCE_GATE_CHECK="+k.Name), dir, k, lg)
+		kept[k.Name] = lg
+		switch err := lg.Close(); {
+		case err != nil && lg.path == "":
+			_, _ = fmt.Fprintf(progress, "The output of %s (%s) could not be kept in a file: %s. Its result counts all the same\n", k.Name, k.Run, Redact(err.Error()))
+		case err != nil:
+			_, _ = fmt.Fprintf(progress, "Only part of the output of %s (%s) could be kept, in %s: %s. Its result counts all the same\n", k.Name, k.Run, lg.path, Redact(err.Error()))
+		case o.Result != GatePass && lg.leftOut() > 0:
+			_, _ = fmt.Fprintf(progress, "%s (%s): %s; the start and the end of its output are in %s\n", k.Name, k.Run, o.Result, lg.path)
+		case o.Result != GatePass:
+			_, _ = fmt.Fprintf(progress, "%s (%s): %s; its whole output is in %s\n", k.Name, k.Run, o.Result, lg.path)
+		}
+		// A required check's failure is LandCheck.Failed, and a stopped one's is said by landChecks.
+		if !k.Required && o.Result != GatePass && ctx.Err() == nil {
+			_, _ = fmt.Fprintf(progress, "%s (%s), an optional check: %s\n\n%s\n\n", k.Name, k.Run, o.Result, checkFailure(o, lg))
+		}
+		return o
+	})
+	return out, kept, ok
+}
+
+// checkFailure is what a check that did not pass says: the lines of its output that name the failure,
+// else its last lines, as before.
+func checkFailure(o GateOutcome, lg *checkLog) string {
+	if lg != nil {
+		if s := lg.failure(); s != "" {
+			return cleanOutput(s)
+		}
+	}
+	return lastLines(strings.TrimSpace(o.Output), failureLines)
 }

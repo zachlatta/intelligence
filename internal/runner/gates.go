@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -508,6 +509,12 @@ func RunGates(ctx context.Context, env []string, repo, sha, scratch string) (Gat
 }
 
 func runCheck(ctx context.Context, env []string, dir string, c GateCheck) GateOutcome {
+	return runLoggedCheck(ctx, env, dir, c, nil)
+}
+
+// runLoggedCheck is runCheck that also writes the check's whole output to log, when it is not nil.
+// The outcome keeps only the tail, as runCheck's does.
+func runLoggedCheck(ctx context.Context, env []string, dir string, c GateCheck, log io.Writer) GateOutcome {
 	o := GateOutcome{Name: c.Name, Run: c.Run, Required: c.Required, Heavy: c.Heavy}
 	// The run's environment: a check finds the services and values its setup did.
 	env, err := withCheckEnvironment(env)
@@ -524,7 +531,13 @@ func runCheck(ctx context.Context, env []string, dir string, c GateCheck) GateOu
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
 	out := &tailBuffer{max: maxGateOutput}
-	cmd.Stdout, cmd.Stderr = out, out
+	// Redacted before it is cut: a token cut in two is no longer known as one.
+	tail := &redactWriter{w: out}
+	var w io.Writer = tail
+	if log != nil {
+		w = io.MultiWriter(tail, log) // neither returns an error
+	}
+	cmd.Stdout, cmd.Stderr = w, w
 	start := time.Now()
 	err = cmd.Run()
 	o.DurationMS = time.Since(start).Milliseconds()
@@ -532,15 +545,16 @@ func runCheck(ctx context.Context, env []string, dir string, c GateCheck) GateOu
 	switch {
 	case cctx.Err() != nil && ctx.Err() == nil:
 		o.Result, o.ExitCode = GateTimeout, -1
-		out.WriteString(fmt.Sprintf("\n[stopped after its timeout, %s]", c.Timeout))
+		_, _ = fmt.Fprintf(w, "\n[stopped after its timeout, %s]", c.Timeout)
 	case err == nil:
 		o.Result = GatePass
 	case errors.As(err, &ee):
 		o.Result, o.ExitCode = GateFail, ee.ExitCode()
 	default:
 		o.Result, o.ExitCode = GateError, -1
-		out.WriteString("\n" + err.Error())
+		_, _ = io.WriteString(w, "\n"+err.Error())
 	}
+	tail.Close()
 	o.Output = cleanOutput(out.String())
 	return o
 }

@@ -190,6 +190,7 @@ shift
 exec "$@"
 `)
 		writeExec(t, filepath.Join(dir, "scripts", "typecheck.mjs"), "// stub\n")
+		writeExec(t, filepath.Join(dir, "scripts", "gofmt-check"), "#!/bin/sh\nexit 0\n")
 
 		binDir := filepath.Join(dir, "bin")
 		if err := os.MkdirAll(binDir, 0o755); err != nil {

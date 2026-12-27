@@ -6291,6 +6291,20 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   never starts them: with no recorded pass it stops, says so and names `intelligence workflow checks`.
   It decides nothing then: no push, no repeated review, no `land_checks` row. So on a machine that must
   not run the suite, run neither `checks` nor `land`: a base branch that moved makes `land` start it.
+- **A check that fails names what failed, and keeps its whole output.** `checks` and `land` write
+  each check's output, tokens redacted, to a file in the checkout's own git folder (`git rev-parse
+  --git-path intelligence-check-logs`, a linked worktree's own), readable only by its owner, where
+  Git never shows, stages, commits or bundles it. A log keeps at most 16 MiB, its start and its end,
+  and only the newest 10 logs stay, with any that a check still writes. A check that fails or is
+  stopped prints its log's path and, within 20 lines, the lines that name the failure: Go's `---
+  FAIL` with the start of what the test said and the error a traceback in it ends in, `FAIL` with
+  its package, `panic:`, `DATA RACE`, build errors, the files before `gofmt needed`, and make's `***
+  ... Error` (with what came just before it, when nothing else names the failure); with none of
+  them, its last lines. A Docker build's lines are read too, each step's by itself. Those lines are
+  what `land_checks.detail` keeps, no larger than before; the log stays on the machine. An optional
+  check that fails says the same, and still fails nothing. A log that cannot be written, or not all
+  of it, is said to be so, and the check's result counts all the same. A check that passes prints
+  what it did.
 - **A check's time limit includes its wait for a test slot.** The limit is its `timeout` in
   `gates.yaml` (60 minutes for this repository's `suite`), or 45 minutes for a `make test` that
   `AGENTS.md` asks for and for `--test`. It starts with the command (`runCheck` in
@@ -10166,6 +10180,9 @@ and CI run them via `make lint` (`LINT_TESTS`). The Docker image build runs
 `go test -tags=lint -count=1 ./...`. `make test` skips `make lint`, the
 type check and gofmt + `go vet` when their inputs' bytes match a run that passed
 (`scripts/skip-unchanged`, keyed in the Git directory); `make test-full` and CI always run them.
+gofmt reads the Go files that key that skip, the ones Git tracks or would add
+(`scripts/gofmt-check`), so a leftover file in an ignored folder such as `.factory-scratch/` fails
+nothing; where the source has no `.git`, it reads the whole folder.
 On hosts with at least eight CPUs, `make test-full` splits the web package into two
 processes under the same lease. They share the original parallel-test budget.
 Use `make test-full WEB_GROUPS=1` for a single process. For one group, use
