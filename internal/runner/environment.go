@@ -57,12 +57,12 @@ type Environment struct {
 	Check    *EnvCommand       `json:"check,omitempty"`
 	// Inputs are files whose change makes a saved setup out of date (setupcopy.go); none: the lock files at
 	// the top of the checkout.
-	Inputs []string `json:"inputs,omitempty"`
+	Inputs    []string      `json:"inputs,omitempty"`
+	Resources *EnvResources `json:"resources,omitempty"`
 
 	// Parsed, checked and recorded, but not applied yet (NotApplied).
-	Packages  []string      `json:"packages,omitempty"`
-	Resources *EnvResources `json:"resources,omitempty"`
-	Secrets   []SecretNeed  `json:"secrets,omitempty"`
+	Packages []string     `json:"packages,omitempty"`
+	Secrets  []SecretNeed `json:"secrets,omitempty"`
 }
 
 // Service is a container the host starts beside the run's, reachable there by its name.
@@ -107,7 +107,7 @@ func (e Environment) NotApplied() []string {
 	for _, k := range []struct {
 		name string
 		set  bool
-	}{{"packages", len(e.Packages) > 0}, {"resources", e.Resources != nil}, {"secrets", len(e.Secrets) > 0}} {
+	}{{"packages", len(e.Packages) > 0}, {"secrets", len(e.Secrets) > 0}} {
 		if k.set {
 			out = append(out, k.name)
 		}
@@ -387,6 +387,13 @@ func (e *Environment) readSetup(n *ynode) error {
 
 func validCommand(s string) bool { return strings.TrimSpace(s) != "" }
 
+// Only the repository file has these ceilings. A workflow or a service has its own.
+const (
+	maxEnvironmentCPUs     = 16
+	maxEnvironmentMemoryMB = 32 << 10
+	maxEnvironmentDiskGB   = 100
+)
+
 func (e *Environment) readResources(n *ynode) error {
 	if _, err := n.mapping("resources"); err != nil {
 		return err
@@ -399,18 +406,18 @@ func (e *Environment) readResources(n *ynode) error {
 	if v := n.get("cpus"); v != nil {
 		s, serr := v.scalar("cpus")
 		c, perr := strconv.ParseFloat(s, 64)
-		if serr != nil || perr != nil || !(c > 0 && c <= 256) {
-			return v.errorf("cpus: want a number over 0, up to 256")
+		if serr != nil || perr != nil || !(c > 0 && c <= maxEnvironmentCPUs) {
+			return v.errorf("cpus: want a number over 0, up to %d", maxEnvironmentCPUs)
 		}
 		r.CPUs = c
 	}
 	if v := n.get("memoryMB"); v != nil {
-		if r.MemoryMB, err = v.integer("memoryMB", 1, 1<<21); err != nil {
+		if r.MemoryMB, err = v.integer("memoryMB", 1, maxEnvironmentMemoryMB); err != nil {
 			return err
 		}
 	}
 	if v := n.get("diskGB"); v != nil {
-		if r.DiskGB, err = v.integer("diskGB", 1, 1<<14); err != nil {
+		if r.DiskGB, err = v.integer("diskGB", 1, maxEnvironmentDiskGB); err != nil {
 			return err
 		}
 	}
@@ -511,23 +518,23 @@ func (e Environment) Plan() string {
 		}
 		p("Saved setup: made again when this file, the run image or an input changes. Inputs: %s", inputs)
 	}
+	if r := e.Resources; r != nil {
+		var parts []string
+		if r.CPUs > 0 {
+			parts = append(parts, fmt.Sprintf("cpus %g", r.CPUs))
+		}
+		if r.MemoryMB > 0 {
+			parts = append(parts, fmt.Sprintf("memoryMB %d", r.MemoryMB))
+		}
+		if r.DiskGB > 0 {
+			parts = append(parts, fmt.Sprintf("diskGB %d", r.DiskGB))
+		}
+		p("Minimum resources: %s", strings.Join(parts, ", "))
+	}
 	if len(e.NotApplied()) > 0 {
 		p("Not applied yet (read, checked and recorded, but nothing acts on it):")
 		if len(e.Packages) > 0 {
 			p("  packages: %s", strings.Join(e.Packages, ", "))
-		}
-		if r := e.Resources; r != nil {
-			var parts []string
-			if r.CPUs > 0 {
-				parts = append(parts, fmt.Sprintf("cpus %g", r.CPUs))
-			}
-			if r.MemoryMB > 0 {
-				parts = append(parts, fmt.Sprintf("memoryMB %d", r.MemoryMB))
-			}
-			if r.DiskGB > 0 {
-				parts = append(parts, fmt.Sprintf("diskGB %d", r.DiskGB))
-			}
-			p("  resources: %s", strings.Join(parts, ", "))
 		}
 		for _, s := range e.Secrets {
 			p("  secret %s: %s (no request is made and no value is given)", s.Name, s.Why)

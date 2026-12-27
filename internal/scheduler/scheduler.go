@@ -161,7 +161,10 @@ type Scheduler struct {
 	// container lifecycle's container_create). An error rolls that run's placement back; it waits
 	// for the next pass.
 	Launch func(context.Context, pgx.Tx, Placement) error
-	Logf   func(format string, args ...any)
+	// QueueFailure records the workflow effects of a permanent refusal in the
+	// pool transaction. Its notifications run only after the transaction commits.
+	QueueFailure func(context.Context, pgx.Tx, string, string) (afterCommit func(), err error)
+	Logf         func(format string, args ...any)
 	// RepositoryLimit makes new runs that agents launch wait while their repository has as many open
 	// runs as it lands in a day. Off, which of them would have waited is only recorded (repolimit).
 	RepositoryLimit bool
@@ -223,44 +226,71 @@ func Enqueue(ctx context.Context, tx pgx.Tx, runID string, req Request, at time.
 	return err
 }
 
-// BookServices books mem beside container run runID's own memory, for the services its environment
-// starts, from now on: on the host it is on, and in every later placement. It answers why that
-// host has no room for them beside what it already holds, "" when it has.
-func BookServices(ctx context.Context, tx pgx.Tx, runID string, mem int64, at time.Time) (noRoom string, err error) {
-	if mem < 0 {
+// BookServices sets the memory beside the run for temporary checks.
+func BookServices(ctx context.Context, tx pgx.Tx, runID string, mem int64, at time.Time) (string, error) {
+	return bookEnvironment(ctx, tx, runID, Request{}, mem, at, false)
+}
+
+// BookEnvironment raises a run's placement and books its services in the transaction that
+// first pins the file. Even a refusal keeps the larger request for the next placement.
+// While placed, queue_reason carries that refusal for replay. Requeue and place clear it.
+func BookEnvironment(ctx context.Context, tx pgx.Tx, runID string, file Request, services int64, at time.Time) error {
+	_, err := bookEnvironment(ctx, tx, runID, file, services, at, true)
+	return err
+}
+
+func bookEnvironment(ctx context.Context, tx pgx.Tx, runID string, file Request, services int64, at time.Time, pin bool) (string, error) {
+	if services < 0 {
 		return "", ErrBadRequest
 	}
-	var account int64
+	if err := LockRunPool(ctx, tx, runID); err != nil {
+		return "", err
+	}
+	var account, mem, disk, oldServices int64
+	var cpus float64
 	var pool, name string
-	err = tx.QueryRow(ctx, `SELECT account_id, pool, coalesce(host, '') FROM run_placements WHERE run_id = $1`, runID).Scan(&account, &pool, &name)
+	err := tx.QueryRow(ctx, `SELECT account_id, pool, coalesce(host, ''), req_cpus, req_mem, req_disk, services_mem
+		FROM run_placements WHERE run_id = $1 FOR UPDATE`, runID).Scan(&account, &pool, &name, &cpus, &mem, &disk, &oldServices)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil // a run no scheduler placed: nothing is booked for it
+		return "", nil // a run no scheduler placed
 	}
 	if err != nil {
 		return "", err
 	}
-	if err := lockPool(ctx, tx, account, pool); err != nil {
-		return "", err
-	}
-	hosts, err := loadHosts(ctx, tx, account, pool, at)
-	if err != nil {
-		return "", err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE run_placements SET services_mem = $2 WHERE run_id = $1`, runID, mem); err != nil {
-		return "", err
-	}
-	for _, h := range hosts {
-		if h.name != name {
-			continue
-		}
-		if mem > h.freeMem() {
-			return fmt.Sprintf("they need %s memory, and %s only has %s free", gibs(mem), name, gibs(h.freeMem())), nil
-		}
-		if err := h.claim(ctx, tx, mem, at); err != nil {
+	next := Request{CPUs: max(cpus, file.CPUs), Mem: max(mem, file.Mem), Disk: max(disk, file.Disk)}
+	extra := next.Mem - mem + services - oldServices
+	why := ""
+	if extra > 0 || next.CPUs > cpus || next.Disk > disk {
+		hosts, err := loadHosts(ctx, tx, account, pool, at)
+		if err != nil {
 			return "", err
 		}
+		why = "the host is no longer in the pool"
+		for _, h := range hosts {
+			if h.name != name {
+				continue
+			}
+			// loadHosts already counted the workflow's placement.
+			switch {
+			case extra > h.freeMem():
+				why = fmt.Sprintf("they need %s memory, and %s only has %s free", gibs(extra), name, gibs(h.freeMem()))
+			case next.CPUs-cpus > h.freeCPUs():
+				why = fmt.Sprintf("need %g more CPUs, and %s only has %g free", next.CPUs-cpus, name, h.freeCPUs())
+			case next.Disk-disk > h.freeDisk():
+				why = fmt.Sprintf("need %s more disk, and %s only has %s free", gibs(next.Disk-disk), name, gibs(h.freeDisk()))
+			default:
+				why = ""
+				if err := h.claim(ctx, tx, extra, at); err != nil {
+					return "", err
+				}
+			}
+			break
+		}
 	}
-	return "", nil
+	_, err = tx.Exec(ctx, `UPDATE run_placements SET req_cpus = $2, req_mem = $3, req_disk = $4, services_mem = $5,
+		queue_reason = CASE WHEN $6 THEN $7 ELSE queue_reason END WHERE run_id = $1`,
+		runID, next.CPUs, next.Mem, next.Disk, services, pin, why)
+	return why, err
 }
 
 // Requeue puts a placed run back in its pool, to be placed with what it now needs. A run no host
@@ -437,13 +467,20 @@ func (s *Scheduler) Pass(ctx context.Context) error {
 	}
 	for _, p := range pools {
 		var launchErrs []error
+		var notifications []func()
 		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 			var err error
-			launchErrs, err = s.placePool(ctx, tx, p.account, p.name)
+			launchErrs, err = s.placePool(ctx, tx, p.account, p.name, func(send func()) {
+				notifications = append(notifications, send)
+			})
 			return err
 		})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("pool %q of account %d: %w", p.name, p.account, err))
+		} else {
+			for _, send := range notifications {
+				send()
+			}
 		}
 		errs = append(errs, launchErrs...)
 	}
@@ -528,7 +565,7 @@ func (s *Scheduler) reapLost(ctx context.Context, tx pgx.Tx) error {
 			if err := ArmAbandonedCleanupTx(ctx, tx, g.account, g.run, g.host, CleanupReasonTerminalLoss, now); err != nil {
 				return err
 			}
-			if err := event(ctx, tx, g.run, g.account, now, why+": failed"); err != nil {
+			if err := event(ctx, tx, g.run, g.account, now, "host_lost", why+": failed"); err != nil {
 				return err
 			}
 			if err := decide(ctx, tx, now, g.account, subject{run: g.run}, g.pool, "failed", g.host, why, nil, s.weights()); err != nil {
@@ -546,7 +583,7 @@ func (s *Scheduler) reapLost(ctx context.Context, tx pgx.Tx) error {
 			g.run, why, now); err != nil {
 			return err
 		}
-		if err := event(ctx, tx, g.run, g.account, now, why); err != nil {
+		if err := event(ctx, tx, g.run, g.account, now, "host_lost", why); err != nil {
 			return err
 		}
 		if err := decide(ctx, tx, now, g.account, subject{run: g.run}, g.pool, "lost", g.host, why, nil, s.weights()); err != nil {
@@ -557,13 +594,13 @@ func (s *Scheduler) reapLost(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-func event(ctx context.Context, tx pgx.Tx, run string, account int64, at time.Time, text string) error {
+func event(ctx context.Context, tx pgx.Tx, run string, account int64, at time.Time, kind, text string) error {
 	var step int
 	if err := tx.QueryRow(ctx, `SELECT step FROM workflow_runs WHERE id = $1`, run).Scan(&step); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text) VALUES ($1, $2, $3, 'host_lost', $4, $5)`,
-		run, account, at, step, text)
+	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text) VALUES ($1, $2, $3, $4, $5, $6)`,
+		run, account, at, kind, step, text)
 	return err
 }
 
@@ -597,10 +634,41 @@ type waiting struct {
 
 func (w waiting) subject() subject { return subject{run: w.id} }
 
+// impossibleSize checks only known ceilings. A host can start measuring memory
+// while a run waits, so the safety share can change after enqueue or requeue.
+// Only architecture and labels can exclude a pool candidate here. Its reported
+// runtimes and GPUs can change with the next probe.
+func impossibleSize(hosts []*host, req Request) error {
+	var why []string
+	for _, h := range hosts {
+		if req.Host != "" && req.Host != h.name || h.lifecycle == "retired" || h.availability == "archived" {
+			continue
+		}
+		if !h.hasCapacity {
+			return nil
+		}
+		if !h.matchesArch(req) || h.labelReason(req) != "" {
+			continue
+		}
+		if h.docker == "" || req.GPUs > 0 && h.gpuReadFailed {
+			return nil
+		}
+		reason := h.sizeReason(req)
+		if reason == "" {
+			return nil
+		}
+		why = append(why, h.name+" "+reason)
+	}
+	if len(why) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrNoEligibleHost, strings.Join(why, "; "))
+}
+
 // placePool places account's waiting runs of pool in order, each on the best host that fits. A run
 // no host fits waits and says why; later, lighter runs may still go (backfill). It returns the
 // Launch errors (each rolled back alone) apart from the transaction's.
-func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, pool string) ([]error, error) {
+func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, pool string, afterCommit func(func())) ([]error, error) {
 	if err := lockPool(ctx, tx, account, pool); err != nil {
 		return nil, err
 	}
@@ -640,6 +708,36 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 	w := s.weights()
 	var launchErrs []error
 	for _, run := range queue {
+		if refusal := impossibleSize(hosts, run.req); refusal != nil {
+			why := refusal.Error()
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = 'failed', error = $2, queue_reason = '',
+				pending_command = NULL, finished_at = $3, updated_at = $3 WHERE id = $1`, run.id, why, now); err != nil {
+				return launchErrs, err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE run_placements SET queue_reason = '' WHERE run_id = $1`, run.id); err != nil {
+				return launchErrs, err
+			}
+			if run.rescheduled {
+				if err := ArmAbandonedCleanupTx(ctx, tx, account, run.id, run.lostHost, CleanupReasonTerminalLoss, now); err != nil {
+					return launchErrs, err
+				}
+			}
+			if s.QueueFailure != nil {
+				send, err := s.QueueFailure(ctx, tx, run.id, why)
+				if err != nil {
+					return launchErrs, err
+				}
+				if send != nil {
+					afterCommit(send)
+				}
+			} else if err := event(ctx, tx, run.id, account, now, "error", why); err != nil {
+				return launchErrs, err
+			}
+			if err := decide(ctx, tx, now, account, run.subject(), pool, "failed", "", why, nil, w); err != nil {
+				return launchErrs, err
+			}
+			continue
+		}
 		hold, err := s.repositoryHold(ctx, tx, run, now)
 		if err != nil {
 			return launchErrs, err

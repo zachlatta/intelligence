@@ -73,7 +73,10 @@ func (m *Manager) checkEnvironmentFor(ctx context.Context, r *run, sha string) (
 	}
 	if err == nil {
 		sctx, cancel := context.WithTimeout(ctx, pullAllowance+e.timeouts())
-		err = m.startServices(sctx, r, e, r.env.cpus)
+		r.mu.Lock()
+		cpus := r.env.cpus
+		r.mu.Unlock()
+		err = m.startServices(sctx, r, e, cpus)
 		cancel()
 	}
 	if err != nil {

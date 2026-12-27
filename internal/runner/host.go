@@ -637,7 +637,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	report := func(phase, detail, head, restored string) { reportWith(ctx, phase, detail, head, restored) }
 	report(PhaseCreating, "", "", "")
-	r := &run{checking: make(chan struct{}, 1), st: st, dir: dir, env: envStart{on: spec.Repo != "" && spec.BotID == "", cpus: spec.CPUs}}
+	r := &run{checking: make(chan struct{}, 1), st: st, dir: dir, env: envStart{on: spec.Repo != "" && spec.BotID == "", cpus: spec.CPUs, memoryMB: spec.MemoryMB}}
 	fail := func(err error) (CreateResult, error) {
 		lock() // no newer generation's start acts on the run while this one tears down
 		if r.removed.Load() {
@@ -677,8 +677,8 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	if r.env.on {
 		// The environment an earlier container of the run settled on, on this host or another.
-		if err := m.loadEnvironment(ctx, r); err != nil {
-			return fail(fmt.Errorf("the run's environment: %w", err))
+		if err := m.loadEnvironment(ctx, r, r.currentRoot(), false); err != nil {
+			return fail(err)
 		}
 		if err := m.giveProof(r); err != nil {
 			return fail(fmt.Errorf("the run's environment: %w", err))
@@ -733,7 +733,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if slices.Contains(spec.Routes, "pdw") {
 		env[EnvPDW] = "on" // the runner points its agents' pdw at the gateway's /pdw/ route
 	}
-	cs, err := m.containerSpec(r, env, ttl, spec.CPUs, spec.MemoryMB, spec.PidsLimit)
+	cs, err := m.containerSpec(r, env, ttl, r.env.cpus, r.env.memoryMB, spec.PidsLimit)
 	if err != nil {
 		return fail(err)
 	}
@@ -1984,6 +1984,21 @@ func (m *Manager) Resume(ctx context.Context) error {
 			continue
 		}
 		m.pruneRunAttempts(ctx, r, true)
+		reconcile := false
+		if r.st.Repo != "" && r.st.BotID == "" {
+			if err := m.loadEnvironment(ctx, r, r.currentRoot(), true); err != nil {
+				// A lost host can return with a revoked run still awaiting cleanup.
+				// Leave its state on disk for removal without reconnecting the agent.
+				if adoptionRefused(err) {
+					if strings.HasPrefix(err.Error(), NoServiceRoom) {
+						errs = append(errs, err)
+					}
+					continue
+				}
+				m.cfg.Logf("runner: run %s: retrying limits after adoption: %v", r.st.RunID, err)
+				reconcile = true
+			}
+		}
 		if r.repairs() {
 			m.resumeChecks(ctx, r)
 		}
@@ -2000,8 +2015,71 @@ func (m *Manager) Resume(ctx context.Context) error {
 			}
 		}
 		m.startRenewal(r)
+		if reconcile {
+			m.background(func(ctx context.Context) { m.retryAdoptedLimits(ctx, r) })
+		}
 	}
 	return errors.Join(errs...)
+}
+
+func adoptionRefused(err error) bool {
+	var ae *APIError
+	return strings.HasPrefix(err.Error(), NoServiceRoom) || adoptionAuthRefused(err) ||
+		errors.As(err, &ae) && ae.Status == http.StatusConflict
+}
+
+func adoptionAuthRefused(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && (ae.Status == http.StatusUnauthorized || ae.Status == http.StatusForbidden)
+}
+
+// Retry independently of renewal. The start lock keeps an old reconciliation
+// from updating a replacement container with the same name on a Create replay.
+func (m *Manager) retryAdoptedLimits(ctx context.Context, r *run) {
+	for delay := time.Second; ; delay = min(2*delay, time.Minute) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.done:
+			return
+		case <-time.After(delay):
+		}
+		unlock := m.lockRun(r.st.RunID)
+		m.mu.Lock()
+		current := m.runs[r.st.RunID] == r && !r.removed.Load()
+		m.mu.Unlock()
+		if !current {
+			unlock()
+			return
+		}
+		lookup, cancel := context.WithTimeout(ctx, 10*time.Second)
+		usedRoot := r.currentRoot()
+		err := m.loadEnvironment(lookup, r, usedRoot, true)
+		cancel()
+		if err != nil && adoptionRefused(err) {
+			// The server revokes the old root before renew receives its replacement.
+			// Wait for renew to publish it, or stop renewal before releasing r.mu.
+			// detach waits for the renewal loop, so it must run outside r.mu.
+			r.mu.Lock()
+			superseded := adoptionAuthRefused(err) && usedRoot != r.currentRoot()
+			if !superseded {
+				r.cancel()
+			}
+			r.mu.Unlock()
+			if superseded {
+				unlock()
+				continue
+			}
+			m.detach(r.st.RunID)
+			unlock()
+			return
+		}
+		unlock()
+		if err == nil {
+			return
+		}
+		m.cfg.Logf("runner: run %s: retrying booked limits: %v", r.st.RunID, err)
+	}
 }
 
 // Close detaches every run (their containers keep running; Resume picks them up again).

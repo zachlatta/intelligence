@@ -16,7 +16,11 @@ func (f *fixture) build(run string, services int64) string {
 	f.t.Helper()
 	var why string
 	if err := pgx.BeginFunc(ctx, f.d.Owner, func(tx pgx.Tx) error {
-		r, noRoom, err := SetupBuildRoom(ctx, tx, run, services, f.now)
+		size, _, _, err := request(ctx, tx, run)
+		if err != nil {
+			return err
+		}
+		r, noRoom, err := SetupBuildRoom(ctx, tx, run, size, services, f.now)
 		if why = noRoom; err != nil || why != "" {
 			return err
 		}
@@ -86,7 +90,7 @@ func TestARunTakesTheRoomOfASavedSetup(t *testing.T) {
 		}, "yielded"},
 		"a run's try": {func(f *fixture, run string) {
 			if err := pgx.BeginFunc(ctx, f.d.Owner, func(tx pgx.Tx) error {
-				_, _, why, err := TryRoom(ctx, tx, run, 2*gib, f.now)
+				_, _, why, err := TryRoom(ctx, tx, run, Request{CPUs: 1, Mem: 4 * gib}, 2*gib, f.now)
 				if why != "" {
 					f.t.Errorf("no room for it: %s", why)
 				}

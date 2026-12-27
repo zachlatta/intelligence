@@ -10,19 +10,20 @@ import (
 )
 
 // TryRoom is what an environment try of container run runID takes on the run's host: a container
-// as large as the run's own, with services memory beside it. noRoom is why the host cannot take both
+// of the tried commit's size, with services memory beside it. noRoom is why the host cannot take both
 // now, "" when it can. The caller books the try in the same transaction, which holds the pool's lock
 // from here on, with its run_environment_tries row (loadHosts counts the running ones).
-func TryRoom(ctx context.Context, tx pgx.Tx, runID string, services int64, at time.Time) (cpus float64, own int64, noRoom string, err error) {
-	if services < 0 {
+func TryRoom(ctx context.Context, tx pgx.Tx, runID string, size Request, services int64, at time.Time) (cpus float64, own int64, noRoom string, err error) {
+	if services < 0 || size.Mem <= 0 || size.CPUs <= 0 {
 		return 0, 0, "", ErrBadRequest
 	}
 	var account int64
 	var pool, name string
-	err = tx.QueryRow(ctx, `SELECT account_id, pool, coalesce(host, ''), req_cpus, req_mem FROM run_placements WHERE run_id = $1`, runID).
-		Scan(&account, &pool, &name, &cpus, &own)
+	cpus, own = size.CPUs, size.Mem
+	err = tx.QueryRow(ctx, `SELECT account_id, pool, coalesce(host, '') FROM run_placements WHERE run_id = $1`, runID).
+		Scan(&account, &pool, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return DefaultCPUs, DefaultMem, "", nil // a run no scheduler placed: nothing is booked for it
+		return cpus, own, "", nil // a run no scheduler placed: nothing is booked for it
 	}
 	if err != nil {
 		return 0, 0, "", err

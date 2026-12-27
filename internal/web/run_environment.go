@@ -23,11 +23,13 @@ import (
 // for good: every later container of it, on any host, gets that one.
 
 type runEnvironmentJSON struct {
-	Pinned bool   `json:"pinned"`
-	Found  bool   `json:"found"`
-	Commit string `json:"commit,omitempty"`
-	Source string `json:"source,omitempty"`
-	NoRoom string `json:"no_room,omitempty"`
+	Pinned   bool    `json:"pinned"`
+	Found    bool    `json:"found"`
+	Commit   string  `json:"commit,omitempty"`
+	Source   string  `json:"source,omitempty"`
+	NoRoom   string  `json:"no_room,omitempty"`
+	CPUs     float64 `json:"cpus,omitempty"`
+	MemoryMB int     `json:"memory_mb,omitempty"`
 	// Without: the run was started without its environment.
 	Without bool `json:"without,omitempty"`
 }
@@ -41,10 +43,15 @@ func withoutEnvironment(ctx context.Context, q interface {
 	return without, err
 }
 
-const selectRunEnvironment = `SELECT true, found, commit_sha, source FROM run_environments WHERE run_id = $1`
+// The placement, including a refusal until the scheduler places the run again, is
+// authoritative even when a host replays an older create command.
+const selectRunEnvironment = `SELECT true, e.found, e.commit_sha, e.source, coalesce(p.req_cpus, 0),
+	coalesce(p.req_mem >> 20, 0), coalesce(p.queue_reason, '')
+	FROM run_environments e LEFT JOIN run_placements p ON p.run_id = e.run_id AND p.host = $2
+	WHERE e.run_id = $1`
 
 func (e *runEnvironmentJSON) scan(row pgx.Row) error {
-	return row.Scan(&e.Pinned, &e.Found, &e.Commit, &e.Source)
+	return row.Scan(&e.Pinned, &e.Found, &e.Commit, &e.Source, &e.CPUs, &e.MemoryMB, &e.NoRoom)
 }
 
 // pinnedRunEnvironment is POST /api/v2/runs/{id}/environment/pinned {"container_id"} with the
@@ -72,7 +79,7 @@ func (a *app) pinnedRunEnvironment(_ accounts.Account, host string) http.Handler
 			return
 		}
 		var out runEnvironmentJSON
-		if err := out.scan(a.cfg.DB.QueryRow(r.Context(), selectRunEnvironment, runID)); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if err := out.scan(a.cfg.DB.QueryRow(r.Context(), selectRunEnvironment, runID, host)); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			runCredentialError(w, err)
 			return
 		}
@@ -140,17 +147,12 @@ func (a *app) pinRunEnvironment(acct accounts.Account, host string) http.Handler
 			if err != nil {
 				return err
 			}
-			noRoom := ""
-			if made.RowsAffected() == 1 && mem > 0 {
-				if noRoom, err = scheduler.BookServices(r.Context(), tx, runID, mem, a.now()); err != nil {
+			if made.RowsAffected() == 1 && env != nil && (mem > 0 || env.Resources != nil) {
+				if err := scheduler.BookEnvironment(r.Context(), tx, runID, environmentRequest(*env), mem, a.now()); err != nil {
 					return err
 				}
 			}
-			if err := out.scan(tx.QueryRow(r.Context(), selectRunEnvironment, runID)); err != nil {
-				return err
-			}
-			out.NoRoom = noRoom
-			return nil
+			return out.scan(tx.QueryRow(r.Context(), selectRunEnvironment, runID, host))
 		})
 		if err != nil {
 			runCredentialError(w, err)
@@ -158,6 +160,13 @@ func (a *app) pinRunEnvironment(acct accounts.Account, host string) http.Handler
 		}
 		writeJSON(w, out)
 	}
+}
+
+func environmentRequest(env runner.Environment) scheduler.Request {
+	if r := env.Resources; r != nil {
+		return scheduler.Request{CPUs: r.CPUs, Mem: int64(r.MemoryMB) << 20, Disk: int64(r.DiskGB) << 30}
+	}
+	return scheduler.Request{}
 }
 
 // environmentPart is one part of a run's environment on its page: a service, the setup or the check.

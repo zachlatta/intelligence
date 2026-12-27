@@ -33,14 +33,15 @@ func LockRunPool(ctx context.Context, tx pgx.Tx, runID string) error {
 
 // SetupBuildRoom is TryRoom for the making of a saved setup that run runID's start asked for: noRoom also
 // while any run waits for the pool or the host.
-func SetupBuildRoom(ctx context.Context, tx pgx.Tx, runID string, services int64, at time.Time) (r BuildRoom, noRoom string, err error) {
-	if services < 0 {
+func SetupBuildRoom(ctx context.Context, tx pgx.Tx, runID string, size Request, services int64, at time.Time) (r BuildRoom, noRoom string, err error) {
+	if services < 0 || size.Mem <= 0 || size.CPUs <= 0 {
 		return r, "", ErrBadRequest
 	}
 	var account int64
 	var name string
-	err = tx.QueryRow(ctx, `SELECT account_id, pool, coalesce(host, ''), req_cpus, req_mem FROM run_placements WHERE run_id = $1`, runID).
-		Scan(&account, &r.Pool, &name, &r.CPUs, &r.Mem)
+	r.CPUs, r.Mem = size.CPUs, size.Mem
+	err = tx.QueryRow(ctx, `SELECT account_id, pool, coalesce(host, '') FROM run_placements WHERE run_id = $1`, runID).
+		Scan(&account, &r.Pool, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, "no scheduler placed its run, so nothing says what its host has", nil
 	}
@@ -75,7 +76,7 @@ func SetupBuildRoom(ctx context.Context, tx pgx.Tx, runID string, services int64
 	return r, "its host is gone", nil
 }
 
-// BuildRoom is what the making of a saved setup takes: a container as large as the run's.
+// BuildRoom is what the making of a saved setup takes: the default branch's setup container.
 type BuildRoom struct {
 	Pool string
 	CPUs float64

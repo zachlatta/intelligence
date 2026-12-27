@@ -75,7 +75,7 @@ secrets:
 	if !reflect.DeepEqual(e, want) {
 		t.Fatalf("parsed\n%+v\nwant\n%+v", e, want)
 	}
-	if got := e.NotApplied(); !reflect.DeepEqual(got, []string{"packages", "resources", "secrets"}) {
+	if got := e.NotApplied(); !reflect.DeepEqual(got, []string{"packages", "secrets"}) {
 		t.Fatalf("not applied %v", got)
 	}
 	if got := e.ServicesMemoryMB(); got != 1024+DefaultServiceMemoryMB {
@@ -247,5 +247,18 @@ func TestTheREADMEsEnvironmentParses(t *testing.T) {
 	}
 	if len(e.Services) != 1 || reflect.ValueOf(e.Services[0]).FieldByName("Ready").IsNil() {
 		t.Errorf("the example's service: %+v", e.Services)
+	}
+}
+
+func TestEnvironmentResourceLimits(t *testing.T) {
+	t.Parallel()
+	e := parseEnv(t, "version: 1\nresources: {cpus: 16, memoryMB: 32768, diskGB: 100}\n")
+	if plan := e.Plan(); strings.Contains(plan, "Not applied") || !strings.Contains(plan, "cpus 16, memoryMB 32768, diskGB 100") {
+		t.Fatal(plan)
+	}
+	for field, limit := range map[string]string{"cpus: 16.01": "16", "memoryMB: 32769": "32768", "diskGB: 101": "100"} {
+		if _, err := ParseEnvironment([]byte("version: 1\nresources: {" + field + "}\n")); err == nil || !strings.Contains(err.Error(), limit) {
+			t.Errorf("%s should name its limit %s: %v", field, limit, err)
+		}
 	}
 }

@@ -47,6 +47,7 @@ type stubServer struct {
 	envOf   string         // the run that asked about it last: another one has none
 	pins    int
 	noRoom  string
+	booked  EnvResources
 	account int64  // the runs' account, as a credential's answer names it
 	login   string // the runs' login to their repository; "" for none
 	logins  int    // times one was asked for
@@ -151,6 +152,9 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(p, "/environment"):
 		if s.env == nil {
 			s.env = map[string]any{"pinned": true, "found": in["found"], "commit": in["commit"], "source": in["source"]}
+		}
+		if s.booked.CPUs != 0 {
+			s.env["cpus"], s.env["memory_mb"] = s.booked.CPUs, s.booked.MemoryMB
 		}
 		s.pins++
 		if s.noRoom != "" {

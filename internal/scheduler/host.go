@@ -42,6 +42,7 @@ type host struct {
 	// measuredBuildMem what those that minute measured used in it, also of one that is over (BuildMemory).
 	buildMem, measuredBuildMem int64
 	hasCapacity                bool
+	gpuReadFailed              bool
 	capacityAt                 *time.Time
 }
 
@@ -56,7 +57,7 @@ type gpu struct {
 // their availability at now, what their room-holding container runs booked, and their GPUs.
 func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now time.Time) ([]*host, error) {
 	rows, err := tx.Query(ctx, `SELECT c.host, c.lifecycle, host_availability(h, $3), coalesce(c.arch, ''), c.docker_version, h.ephemeral,
-			c.labels, c.runtimes, c.capacity_at, coalesce(c.allocatable_cpus, 0), coalesce(c.allocatable_mem, 0),
+			c.labels, c.runtimes, c.capacity_at, c.gpu_error <> '', coalesce(c.allocatable_cpus, 0), coalesce(c.allocatable_mem, 0),
 			coalesce(c.allocatable_disk, 0), coalesce(c.disk_free, 0), m.mem_available_min IS NOT NULL,
 			coalesce(least(c.allocatable_mem, m.mem_available_min - (c.mem_total - c.allocatable_mem)), 0), c.slots, c.active_runs,
 			coalesce(greatest(m.psi_cpu_some, m.psi_mem_some), 0), coalesce(NOT m.complete, EXISTS (
@@ -76,7 +77,7 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 		h := &host{}
 		var labels []byte
 		var pressure float64
-		err := row.Scan(&h.name, &h.lifecycle, &h.availability, &h.arch, &h.docker, &h.ephemeral, &labels, &h.runtimes, &h.capacityAt,
+		err := row.Scan(&h.name, &h.lifecycle, &h.availability, &h.arch, &h.docker, &h.ephemeral, &labels, &h.runtimes, &h.capacityAt, &h.gpuReadFailed,
 			&h.allocCPUs, &h.allocMem, &h.allocDisk, &h.diskFree, &h.measured, &h.measuredMem, &h.slots, &h.activeRuns, &pressure, &h.unread, &h.minute)
 		if err != nil {
 			return nil, err
@@ -177,6 +178,15 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 	return hosts, gpus.Err()
 }
 
+// memoryMargin counts only on hosts whose memory is measured. Even an idle host
+// cannot give this part of its allocatable memory to a starting run.
+func (h *host) memoryMargin() int64 {
+	if !h.measured {
+		return 0
+	}
+	return int64(safetyShare * float64(h.allocMem))
+}
+
 // freeMem is the memory the host can still give: the tighter of its book (allocatable less what
 // placed runs booked) and its newest minute (what was free, less what starting runs will take and a
 // safety share). The room of a saved setup being made counts as free, for it goes when a run takes it (claim): it
@@ -184,7 +194,7 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 func (h *host) freeMem() int64 {
 	free := h.allocMem - h.bookedMem
 	if h.measured {
-		free = min(free, h.measuredMem+h.measuredBuildMem-h.startingMem-int64(safetyShare*float64(h.allocMem)))
+		free = min(free, h.measuredMem+h.measuredBuildMem-h.startingMem-h.memoryMargin())
 	}
 	return max(free, 0)
 }
@@ -206,22 +216,33 @@ func (g gpu) fits(req Request) bool {
 	return err == nil && ok
 }
 
-// staticReason is why the host could never take req, however idle; "" when it could.
+func (h *host) matchesArch(req Request) bool {
+	return req.Arch == "" || h.arch == req.Arch
+}
+
+func (h *host) labelReason(req Request) string {
+	for k, v := range req.Labels {
+		if got, ok := h.labels[k]; !ok || got != v {
+			return fmt.Sprintf("lacks label %s=%s", k, v)
+		}
+	}
+	return ""
+}
+
+// staticReason checks whether the host could take req if idle, given its latest report.
 func (h *host) staticReason(req Request) string {
 	switch {
 	case h.docker == "":
 		return "has no container engine"
 	case !h.hasCapacity:
 		return "has sent no capacity yet"
-	case req.Arch != "" && h.arch != req.Arch:
+	case !h.matchesArch(req):
 		return fmt.Sprintf("is %s, not %s", h.arch, req.Arch)
 	case req.OCIRuntime != "" && !slices.Contains(h.runtimes, req.OCIRuntime):
 		return fmt.Sprintf("has no %s runtime", req.OCIRuntime)
 	}
-	for k, v := range req.Labels {
-		if got, ok := h.labels[k]; !ok || got != v {
-			return fmt.Sprintf("lacks label %s=%s", k, v)
-		}
+	if why := h.labelReason(req); why != "" {
+		return why
 	}
 	if req.GPUs > 0 {
 		n := 0
@@ -234,13 +255,18 @@ func (h *host) staticReason(req Request) string {
 			return fmt.Sprintf("has %d GPU%s that fit, not %d", n, plural(n), req.GPUs)
 		}
 	}
+	return h.sizeReason(req)
+}
+
+func (h *host) sizeReason(req Request) string {
 	switch {
-	case req.memory() > h.allocMem:
-		return fmt.Sprintf("has %s memory to give in all", gibs(h.allocMem))
+	case req.memory() > h.allocMem-h.memoryMargin():
+		ceiling := h.allocMem - h.memoryMargin()
+		return fmt.Sprintf("has %s memory to give in all (%d bytes), need %s (%d bytes)", gibs(ceiling), ceiling, gibs(req.memory()), req.memory())
 	case req.CPUs > h.allocCPUs:
-		return fmt.Sprintf("has %s CPUs to give in all", cpus(h.allocCPUs))
+		return fmt.Sprintf("has %g CPUs to give in all, need %g", h.allocCPUs, req.CPUs)
 	case req.Disk > h.allocDisk:
-		return fmt.Sprintf("has %s disk to give in all", gibs(h.allocDisk))
+		return fmt.Sprintf("has %s disk to give in all, need %s", gibs(h.allocDisk), gibs(req.Disk))
 	}
 	return ""
 }

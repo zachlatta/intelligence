@@ -391,6 +391,15 @@ func (f *fakeEngine) RemoveContainer(_ context.Context, container string) error 
 	return nil
 }
 
+func (f *fakeEngine) UpdateLimits(_ context.Context, container string, cpus float64, memoryMB int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.specs[container]
+	s.CPUs, s.MemoryMB = cpus, memoryMB
+	f.specs[container] = s
+	return nil
+}
+
 func (f *fakeEngine) Running(_ context.Context, container string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -541,12 +541,15 @@ func TestV2RepairRunsChecksGetTheTriedEnvironment(t *testing.T) {
 	if code, out := g.sockMove(run, r.orch, `{"move":"next","summary":"checked"}`); code != http.StatusOK {
 		t.Fatalf("out of the gate: %d %s", code, out)
 	}
+	if b, err := os.ReadFile(seen); err != nil || string(b) != "ran\n" {
+		t.Fatalf("after the gate, the check ran %q (%v)", b, err)
+	}
 	if status, detail := g.askToLand(r); status != "landed" || g.remoteGit("rev-parse", "main") != fix {
 		t.Fatalf("the fix: %s %s", status, detail)
 	}
 	// At the gate, and again at the land: no earlier pass stands in for the checks of a changed file.
 	if b, err := os.ReadFile(seen); err != nil || string(b) != "ran\nran\n" {
-		t.Errorf("the check ran %q (%v)", b, err)
+		t.Errorf("after the gate and land, the check ran %q (%v)", b, err)
 	}
 	if n := g.count(`SELECT count(*) FROM run_environments WHERE run_id = $1`, run); n != 0 || len(eng.names()) != 0 {
 		t.Errorf("the run has %d environments and %v", n, eng.names())

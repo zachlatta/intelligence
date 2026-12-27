@@ -36,19 +36,53 @@ const setupTokenTTL = 3 * time.Hour
 
 // envStart is what a start knows of its run's environment, while it waits for the container.
 type envStart struct {
-	on      bool // the runner looks for the repository's file
-	settled bool // r.st.Environment is what the run uses (nil: none), and nothing the container says changes it
-	cpus    float64
-	proof   string // what the runner has to hand back before the logins do (giveProof)
+	on       bool // the runner looks for the repository's file
+	settled  bool // r.st.Environment is what the run uses (nil: none), and nothing the container says changes it
+	cpus     float64
+	memoryMB int
+	proof    string // what the runner has to hand back before the logins do (giveProof)
 }
 
 // loadEnvironment gives a new container the environment the run has pinned already, if it has.
-func (m *Manager) loadEnvironment(ctx context.Context, r *run) error {
-	pin, ok, err := m.api.pinnedEnvironment(ctx, r.st.owner(), r.st.Root, r.st.Container)
+func (m *Manager) loadEnvironment(ctx context.Context, r *run, root string, adopt bool) error {
+	pin, ok, err := m.api.pinnedEnvironment(ctx, ownerPath(r.st.RunID), root, r.st.Container)
 	if err != nil || !ok {
 		return err
 	}
-	return m.setEnvironment(r, pin)
+	if err := m.applyLimits(ctx, r, pin, adopt); err != nil {
+		return err
+	}
+	if adopt {
+		// Only Create drives the setup handshake. Its replay replaces this container.
+		return nil
+	}
+	return m.setEnvironment(r, pin.PinnedEnvironment)
+}
+
+// applyLimits runs before the runner gets the pin. On replay the container has yet
+// to start. On adoption we have no local record of which limits reached the engine.
+func (m *Manager) applyLimits(ctx context.Context, r *run, pin pinAnswer, running bool) error {
+	if pin.NoRoom != "" {
+		return errors.New(NoServiceRoom + pin.NoRoom)
+	}
+	if pin.CPUs <= 0 || pin.MemoryMB <= 0 {
+		return nil // an older server or a run outside the scheduler
+	}
+	if running && (r.env.cpus != pin.CPUs || r.env.memoryMB != pin.MemoryMB) {
+		eng, ok := m.cfg.Engine.(interface {
+			UpdateLimits(context.Context, string, float64, int) error
+		})
+		if !ok {
+			return errors.New("the container engine cannot update run limits")
+		}
+		if err := eng.UpdateLimits(ctx, r.st.Container, pin.CPUs, pin.MemoryMB); err != nil {
+			return fmt.Errorf("updating the run's CPU and memory limits: %w", err)
+		}
+	}
+	r.mu.Lock()
+	r.env.cpus, r.env.memoryMB = pin.CPUs, pin.MemoryMB
+	r.mu.Unlock()
+	return nil
 }
 
 // setEnvironment records pin as the run's and hands it to its runner.
@@ -102,8 +136,8 @@ func (m *Manager) pinFound(ctx context.Context, r *run) (time.Duration, error) {
 		m.cfg.Logf("runner: run %s: recording that it has no environment: %v", r.st.RunID, err)
 		ans = pinAnswer{PinnedEnvironment: found}
 	}
-	if ans.NoRoom != "" {
-		return 0, errors.New(NoServiceRoom + ans.NoRoom)
+	if err := m.applyLimits(ctx, r, ans, true); err != nil {
+		return 0, err
 	}
 	if err := m.setEnvironment(r, ans.PinnedEnvironment); err != nil {
 		return 0, err
@@ -307,18 +341,20 @@ type pinAnswer struct {
 	Pinned bool `json:"pinned"`
 	PinnedEnvironment
 	// NoRoom is why the run's host cannot take its services beside what it already holds.
-	NoRoom string `json:"no_room,omitempty"`
+	NoRoom   string  `json:"no_room,omitempty"`
+	CPUs     float64 `json:"cpus,omitempty"`
+	MemoryMB int     `json:"memory_mb,omitempty"`
 }
 
 // pinnedEnvironment is the environment the run has pinned; ok false when it has settled none.
-func (a api) pinnedEnvironment(ctx context.Context, owner, root, container string) (PinnedEnvironment, bool, error) {
+func (a api) pinnedEnvironment(ctx context.Context, owner, root, container string) (pinAnswer, bool, error) {
 	var out pinAnswer
 	err := a.post(ctx, owner+"/environment/pinned", root, map[string]string{"container_id": container}, &out)
 	var ae *APIError
 	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
-		return PinnedEnvironment{}, false, nil // a server from before environments
+		return pinAnswer{}, false, nil // a server from before environments
 	}
-	return out.PinnedEnvironment, err == nil && out.Pinned, err
+	return out, err == nil && out.Pinned, err
 }
 
 // pinEnvironment pins found for the run unless it has one, and answers with the one it has.

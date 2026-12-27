@@ -2487,9 +2487,10 @@ check: make smoke # one command that proves it works; or {run: ..., timeout: 5m}
 
 inputs: [uv.lock, app/go.sum] # files whose change makes a saved setup out of date (default: the lock files at the top)
 
+resources: {cpus: 4, memoryMB: 8192, diskGB: 40}
+
 # Read, checked and recorded, but not applied yet:
 packages: [libpq-dev] # Debian or Ubuntu packages the work needs
-resources: {cpus: 4, memoryMB: 8192, diskGB: 40}
 secrets:
   - {name: maps-key, why: the map tests call the live service}
 ```
@@ -2515,6 +2516,10 @@ secrets:
   (V2), below) is used only while every one of them is as it was. With no `inputs` they are the lock files
   at the top of the checkout: `uv.lock`, `package-lock.json`, `go.sum`, `Cargo.lock` and the like
   (`lockFiles` in `internal/runner/setupcopy.go`). An input that is not there counts as that.
+- **`resources`** sets minimums. Each value is the larger of the workflow's and the file's. The file
+  may ask for up to 16 CPUs, 32 GiB of memory (`memoryMB: 32768`) and 100 GB of disk. A larger
+  request fails validation. Workflows and services keep their own limits.
+- **`packages`** is recorded. The host does not install the packages.
 - **`secrets`** are a name and a reason. There is no key for a value; a run asks for nothing, is
   granted nothing and is given nothing because of them.
 
@@ -2582,7 +2587,7 @@ and try again. It exits 0 for a pass, 1 for a failure and 3 when the commit coul
   client starts and finds one left. A removal that fails is tried again each minute and fails the
   run container's own removal, which is run again.
 - **Room.** A run has one try at a time. The server books it on the run's host for as long as it runs:
-  the run container's own memory again, and the services'. A host with no room for both starts
+  the try container's memory and the services'. A host with no room for both starts
   nothing, and the command says `no room now, try again later`. The run itself is not moved, and while
   it waits for its try it counts as working (Run container liveness (V2), below).
 - **The record.** The host, not the agent, tells the server how a try ended, with its host key and the
@@ -2743,11 +2748,20 @@ host client starts, and after each pull, it removes those that no service has st
 but never one that the host had before, that has a tag or another name, or that a container uses,
 running or stopped. The runtime image is not among them.
 
-**Booking.** Pinning an environment books its services' memory beside the run's own
-(`run_placements.services_mem`; `req_mem` stays the run container's own limit), on its host and
-wherever it is placed next. A host with no room for both starts none of them, and the run goes back to
-its pool to wait for one that has; when no host of the pool could ever take both, the run fails and
-says so.
+**Booking.** A run starts at the workflow's size. After cloning, pinning the file raises
+`run_placements.req_cpus`, `req_mem` and `req_disk` where needed and books service memory separately
+in `services_mem`. With room for the increase the host raises CPU and memory limits in place with
+`docker update` before starting services or setup. Disk is only booked. Without room the run returns
+to its pool. Every later container starts at the booked size, even on another host. A run too large
+for any host fails. A host with measured memory keeps 5% of allocatable memory free even when idle.
+The scheduler checks the size again while a run waits, including when a host starts measuring
+memory. After a restart, the host reconnects to a live container and retries any temporary failure
+reading or applying its booked limits.
+
+A try uses the tried commit's file and a saved setup uses the default branch's file. In both cases the
+floor for each value is the original workflow version's size, independent of the running container.
+The scheduler books only memory, including services. CPU and disk are not booked for tries or saved
+setups. Docker limits CPU and memory.
 
 **Gates and agents.** The agents' daemon starts with the file's `env`. But for a commit that changes the file
 (above), gate checks, a land's rechecks
@@ -2880,7 +2894,7 @@ makes one beside it:
 - **Not the run's.** It goes on when that run ends. The host has one place for it
   (`<HOST_RUNNER_STATE_DIR>/setup-build`) with its record, and a host client that starts removes what one that
   stopped left there. One is made at a time on a host.
-- **Never in a run's way.** The server books its memory (the run's own size, and the services') only when the
+- **Never in a run's way.** The server books its memory (the setup container's and its services') only when the
   host has it to spare and no run waits. Every run, its services and its try find the host's memory as if it
   were not there; when one takes the room, the server ends it in the same step and the host stops it within
   seconds (`internal/scheduler/builds.go`). A V1 run that asks for room on the host books none, so it always

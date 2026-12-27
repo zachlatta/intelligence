@@ -373,6 +373,30 @@ func (e *Engine) releaseContainerRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	return e.queuedInPool(ctx, tx, r, affinity)
 }
 
+// ContainerQueueFailure records a failure the scheduler has just written while
+// holding the queued run's row. There is no placed container to archive. The
+// scheduler handles cleanup on a previously lost host in the same transaction.
+func (e *Engine) ContainerQueueFailure(ctx context.Context, tx pgx.Tx, id, reason string) (func(), error) {
+	r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
+	if err != nil {
+		return nil, err
+	}
+	ctx, flushPushes := e.CollectPushes(ctx)
+	ctx, flushEnded := e.collectEndedRuns(ctx)
+	if err := e.event(ctx, tx, r, "error", nil, nil, reason); err != nil {
+		return nil, err
+	}
+	if err := e.recordFailureAlert(ctx, tx, r, reason); err != nil {
+		return nil, err
+	}
+	noteEndedRun(ctx, r, Failed)
+	return func() {
+		flushEnded()
+		e.sendFailureAlertsBestEffort(ctx)
+		flushPushes()
+	}, nil
+}
+
 // LaunchContainer starts a placed V2 run's container on its host (the pool scheduler's Launch, in
 // its placing transaction). An error rolls the placement back: the run waits for the next pass.
 func (e *Engine) LaunchContainer(ctx context.Context, tx pgx.Tx, p scheduler.Placement) error {

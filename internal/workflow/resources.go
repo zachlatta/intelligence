@@ -56,8 +56,8 @@ func (d Definition) checkResources() error {
 	return nil
 }
 
-// effectiveResources is d's resources with the defaults filled in.
-func (d Definition) effectiveResources() ContainerResources {
+// EffectiveResources is d's resources with the defaults filled in.
+func (d Definition) EffectiveResources() ContainerResources {
 	r := DefaultContainerResources()
 	if d.Resources == nil {
 		return r
@@ -76,7 +76,7 @@ func (d Definition) effectiveResources() ContainerResources {
 
 // containerRequest is what a run of d asks its pool for, on host ("" for any).
 func (d Definition) containerRequest(host string) scheduler.Request {
-	r := d.effectiveResources()
+	r := d.EffectiveResources()
 	return scheduler.Request{Host: host, CPUs: r.CPUs, Mem: int64(r.MemoryMB) << 20, Disk: int64(r.DiskGB) << 30}
 }
 
@@ -90,7 +90,7 @@ func (d Definition) ResourcesText() string {
 	if d.Resources != nil {
 		named = *d.Resources
 	}
-	r := d.effectiveResources()
+	r := d.EffectiveResources()
 	cpus := strconv.FormatFloat(r.CPUs, 'f', -1, 64) + " CPUs"
 	if r.CPUs == 1 {
 		cpus = "1 CPU"

@@ -384,7 +384,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	if cfg.QueueInterval == 0 {
 		cfg.QueueInterval = workflow.QueueEvery
 	}
-	a.sched = &scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now, RepositoryLimit: a.wf.Limits.RepositoryLimit}
+	a.sched = &scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now, RepositoryLimit: a.wf.Limits.RepositoryLimit, QueueFailure: a.wf.ContainerQueueFailure}
 	if cfg.WorkflowContainerRuntime {
 		a.sched.Launch = a.wf.LaunchContainer
 	}

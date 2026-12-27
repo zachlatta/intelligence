@@ -50,6 +50,65 @@ func TestServicesMemoryIsBooked(t *testing.T) {
 	}
 }
 
+func TestPermanentMemoryCeiling(t *testing.T) {
+	t.Parallel()
+	for name, ceiling := range map[string]int64{"measured": 19 * gib, "unmeasured": 20 * gib} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			f.host("small", hostSpec{mem: 8 * gib})
+			f.host("best", hostSpec{mem: 22 * gib})
+			if name == "measured" {
+				f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
+					VALUES ('best', $1, 6, 16, 10, 1, $2, $2)`, f.now, 22*gib)
+			}
+			check := func(mem int64) error {
+				return pgx.BeginFunc(ctx, f.d.Owner, func(tx pgx.Tx) error {
+					return checkEligible(ctx, tx, 1, Request{Pool: DefaultPool, Mem: mem - gib, services: gib}, f.now)
+				})
+			}
+			for _, mem := range []int64{ceiling - 1, ceiling} {
+				if err := check(mem); err != nil {
+					t.Fatalf("%d: %v", mem, err)
+				}
+			}
+			for _, mem := range []int64{ceiling + 1, ceiling + gib} {
+				err := check(mem)
+				if !errors.Is(err, ErrNoEligibleHost) || !strings.Contains(err.Error(), gibs(mem)) ||
+					!strings.Contains(err.Error(), "best") || !strings.Contains(err.Error(), gibs(ceiling)) {
+					t.Fatalf("%d: %v", mem, err)
+				}
+			}
+		})
+	}
+}
+
+func TestTemporaryShortagesStillWait(t *testing.T) {
+	t.Parallel()
+	for _, why := range []string{"busy", "pressure", "away"} {
+		t.Run(why, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			f.host("only", hostSpec{mem: 22 * gib})
+			switch why {
+			case "busy":
+				f.enqueue("first", Request{Mem: 4 * gib}, time.Minute)
+				f.pass()
+			case "pressure":
+				f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min, psi_mem_some)
+					VALUES ('only', $1, 6, 16, 10, 1, $2, 0, 97)`, f.now, 22*gib)
+			case "away":
+				f.exec(`UPDATE hosts SET stream_id = NULL, last_seen = $1`, f.now.Add(-2*time.Minute))
+			}
+			run := f.enqueue("wait", Request{Mem: 18 * gib}, 0)
+			f.pass()
+			if got := f.str(`SELECT status FROM workflow_runs WHERE id = $1`, run); got != "queued" {
+				t.Fatalf("%s host: %s", why, got)
+			}
+		})
+	}
+}
+
 // Services the host has no room for are booked all the same and the run goes back to its pool,
 // where it waits for room for both; a pool that could never take both says so.
 func TestServicesWithNoRoomSendTheRunBack(t *testing.T) {
@@ -98,7 +157,7 @@ func TestTriesAreBooked(t *testing.T) {
 	room := func(services int64) (cpus float64, own int64, why string) {
 		t.Helper()
 		if err := pgx.BeginFunc(ctx, f.d.Owner, func(tx pgx.Tx) (err error) {
-			cpus, own, why, err = TryRoom(ctx, tx, run, services, f.now)
+			cpus, own, why, err = TryRoom(ctx, tx, run, Request{CPUs: 2, Mem: 4 * gib}, services, f.now)
 			return err
 		}); err != nil {
 			t.Fatal(err)

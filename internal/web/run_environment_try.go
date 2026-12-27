@@ -16,6 +16,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/scheduler"
 	"github.com/zachlatta/intelligence/internal/signoff"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // Environment tries (README, Repository environments, Trying a file). A run's host calls these with
@@ -28,6 +29,22 @@ const (
 	// and say how it ended.
 	tryReportMargin = 5 * time.Minute
 )
+
+// A separate setup takes its floor from the workflow version that started the run.
+// Its own commit can ask for more, independently of the run's pinned environment.
+func setupRequest(ctx context.Context, tx pgx.Tx, run string, env runner.Environment) (scheduler.Request, error) {
+	var d workflow.Definition
+	if err := tx.QueryRow(ctx, `SELECT v.definition FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version)
+		WHERE r.id = $1`, run).Scan(&d); err != nil {
+		return scheduler.Request{}, err
+	}
+	base, file := d.EffectiveResources(), environmentRequest(env)
+	return scheduler.Request{
+		CPUs: max(base.CPUs, file.CPUs),
+		Mem:  max(int64(base.MemoryMB)<<20, file.Mem),
+		Disk: max(int64(base.DiskGB)<<30, file.Disk),
+	}, nil
+}
 
 // startEnvironmentTry is POST /api/v2/runs/{id}/environment/tries {"container_id", "generation",
 // "commit", "source"}: the run's host is about to try commit, whose environment file is source. It
@@ -95,8 +112,12 @@ func (a *app) startEnvironmentTry(acct accounts.Account, host string) http.Handl
 				WHERE run_id = $1 AND finished_at IS NULL`, runID, now); err != nil {
 				return err
 			}
+			size, err := setupRequest(r.Context(), tx, runID, env)
+			if err != nil {
+				return err
+			}
 			services := int64(env.ServicesMemoryMB()) << 20
-			cpus, own, noRoom, err := scheduler.TryRoom(r.Context(), tx, runID, services, now)
+			cpus, own, noRoom, err := scheduler.TryRoom(r.Context(), tx, runID, size, services, now)
 			if err != nil || noRoom != "" {
 				out["no_room"] = noRoom
 				return err
@@ -418,6 +439,10 @@ func (a *app) startSetupBuild(acct accounts.Account, host string) http.HandlerFu
 			if err := placedContainerRun(r.Context(), tx, acct.ID, runID, host); err != nil {
 				return err
 			}
+			size, err := setupRequest(r.Context(), tx, runID, env)
+			if err != nil {
+				return err
+			}
 			// Before the rows of the makings there, as a pass that places a run does (scheduler, claim).
 			if err := scheduler.LockRunPool(r.Context(), tx, runID); err != nil {
 				return err
@@ -430,7 +455,7 @@ func (a *app) startSetupBuild(acct accounts.Account, host string) http.HandlerFu
 				return err
 			}
 			services := int64(env.ServicesMemoryMB()) << 20
-			if room, noRoom, err = scheduler.SetupBuildRoom(r.Context(), tx, runID, services, now); err != nil || noRoom != "" {
+			if room, noRoom, err = scheduler.SetupBuildRoom(r.Context(), tx, runID, size, services, now); err != nil || noRoom != "" {
 				return err
 			}
 			return tx.QueryRow(r.Context(), `INSERT INTO saved_setup_builds (account_id, host, pool, run_id, repo, commit_sha, fingerprint, mem, started_at, expires_at)

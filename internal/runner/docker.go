@@ -153,6 +153,25 @@ func (d Docker) cmd(ctx context.Context, args ...string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// UpdateLimits also repairs a container adopted after a restart. Avoid disturbing
+// a running container that already has the booked limits.
+func (d Docker) UpdateLimits(ctx context.Context, name string, cpus float64, memoryMB int) error {
+	out, err := d.cmd(ctx, "inspect", "--format", "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}", name)
+	if err != nil {
+		return err
+	}
+	var nano, memory, swap int64
+	if _, err := fmt.Fscan(bytes.NewReader(out), &nano, &memory, &swap); err != nil {
+		return err
+	}
+	if nano >= int64(cpus*1e9) && memory >= int64(memoryMB)<<20 && memory == swap {
+		return nil
+	}
+	mb := strconv.Itoa(memoryMB) + "m"
+	_, err = d.cmd(ctx, "update", "--cpus", strconv.FormatFloat(cpus, 'f', -1, 64), "--memory", mb, "--memory-swap", mb, name)
+	return err
+}
+
 func (d Docker) Run(ctx context.Context, s ContainerSpec) error {
 	_, err := d.cmd(ctx, DockerRunArgs(s)...)
 	return err
