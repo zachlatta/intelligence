@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -168,15 +170,31 @@ func eventually(t *testing.T, what string, ok func() bool) {
 	}
 }
 
-// freePort is a port free on every loopback address.
+// lastPort is the port freePort gave last. It starts anywhere, for another run beside this one.
+var lastPort atomic.Int32
+
+func init() { lastPort.Store(10000 + rand.Int32N(20000)) }
+
+// freePort is a port free on every loopback address, and given once. It is below the ones Linux gives
+// to outgoing connections (32768 and up): one of those could be taken again before the test listens.
 func freePort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "0.0.0.0:0")
-	if err != nil {
-		t.Fatal(err)
+	// a process another test starts meanwhile would hold a copy of the listener, open after it is closed here
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	for range 1000 {
+		port := 10000 + int(lastPort.Add(1)-10000)%22000
+		ln, err := net.Listen("tcp4", "0.0.0.0:"+strconv.Itoa(port))
+		if err != nil {
+			continue
+		}
+		if err := ln.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return port
 	}
-	defer func() { _ = ln.Close() }()
-	return ln.Addr().(*net.TCPAddr).Port
+	t.Fatal("no free port")
+	return 0
 }
 
 // status is GET url's status and body; 0 when it failed.
