@@ -192,7 +192,7 @@ func TestQueueSoloCoverage(t *testing.T) {
 		{"internal/usage/", "internal/usage/usage.go", "internal/usage/new_entry.go"},
 		{"internal/db/accounts*", "internal/db/accounts.go", "internal/db/accounts_grants.go"},
 		{"internal/db/*[pr]o[lo]*.go", "internal/db/pool.go", "internal/db/access_roles.go"},
-		{"internal/db/migrations/", "internal/db/migrations/20261227T1006_train_release.sql", "internal/db/migrations/new_entry.sql"},
+		{"internal/db/migrations/", "internal/db/migrations/20261227T1704_train_release.sql", "internal/db/migrations/new_entry.sql"},
 		{"internal/workflow/gate*.go", "internal/workflow/gates.go", "internal/workflow/gate_reviews.go"},
 		{"internal/*/*token*.go", "internal/bot/tokens.go", "internal/workflow/review_token_rules.go"},
 		{"internal/*/*secret*.go", "internal/workflow/secrets.go", "internal/workflow/review_secret_rules.go"},
