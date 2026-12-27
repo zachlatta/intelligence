@@ -414,6 +414,9 @@ that ref. The commit hooks never fetch.
   branch renames or deletes no migration that is on `origin/main` (one main added since the branch
   began is not missing, only not merged yet). The fix for one ordered too early is a
   `git mv` to the current UTC time, which is safe because it has not landed.
+  The version before it must also be able to serve while it runs (see [State](architecture.md#state-and-the-read-only-sql-contract)): one that breaks
+  that version, or locks a large table for long, needs a `-- deploy: restart (why)` or
+  `-- deploy: overlap (why)` line.
 - **bundle** rejects tracked generated files in `internal/web/dist/`. When `internal/web/ts/`,
   `scripts/build-web.mjs`, `.bun-version`, `package.json` or `bun.lock` changes, `make preflight-bundle`
   installs the pinned dependencies if needed and runs `scripts/bun scripts/build-web.mjs --dry-run`.

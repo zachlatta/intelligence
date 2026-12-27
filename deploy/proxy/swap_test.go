@@ -442,7 +442,6 @@ func TestSwapUnderLoad(t *testing.T) {
 // load does see the gap.
 func TestStopThenStartFails(t *testing.T) {
 	t.Parallel()
-	newNames(t)
 	d, port := dbtest.New(t), freePort(t)
 	startProxy(t, newNames(t), port) // only for its reasons to skip
 	old := startServer(t, d, oldVersion, "127.0.0.2", port)

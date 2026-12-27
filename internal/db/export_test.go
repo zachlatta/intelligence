@@ -7,4 +7,8 @@ var (
 	ShippedMigrations  = func() ([]string, error) { return migrationNames(migrationDir()) }
 	ScramSecretMatches = scramSecretMatches
 	MigrationDir       = migrationDir
+	MigrateWithin      = migrateWithin
+	PendingRestartIn   = pendingRestart
 )
+
+const BesideLockWait = besideLockWait
