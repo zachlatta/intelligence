@@ -26,7 +26,9 @@ type BotRoom struct {
 //
 // A turn counts as a run's orchestrator does, an agent that starts, and so does each other bot's turn too
 // new for the host's newest minute to show. A turn is no run: the most runs a host takes at once does not hold it, nor
-// do the peaks that its runs may yet come to. It takes no queue lock and holds no room, so that the start of a turn never waits for the queue.
+// do the peaks that its runs may yet come to. But whether a host is short is said by the check that decides for its runs
+// (decidedBy): with the dynamic check on, a host whose runs someone capped by hand is judged by the static one for turns too.
+// It takes no queue lock and holds no room, so that the start of a turn never waits for the queue.
 func (e *Engine) BotRoomsTx(ctx context.Context, tx pgx.Tx, hosts []string) ([]BotRoom, error) {
 	ctx = withCPUReads(ctx)
 	turn := candidate{Memory: finderMemory}
@@ -52,6 +54,7 @@ func (e *Engine) BotRoomsTx(ctx context.Context, tx pgx.Tx, hosts []string) ([]B
 		r := BotRoom{Host: host}
 		mem, cpu, ok := c.roomLeft(turn)
 		r.Left, r.Measured = math.Round(min(mem, cpu)), ok
+		c.limits.DynamicAdmission = c.decidedBy() == decidedDynamic // said before the cap goes, which would change it
 		c.limits.MaxConcurrentRuns, c.limits.MemPeakPct = 0, 0
 		if r.Short, _ = c.fitsLimits(turn, false); r.Short == "" && c.short {
 			r.Short = host + " is short of memory: programs have been waiting for it, or swap has grown fast"

@@ -1138,3 +1138,46 @@ func TestAProposalCannotChangeKeepHost(t *testing.T) {
 		t.Fatalf("a proposal of keepHost = %v", err)
 	}
 }
+
+// A host is judged for a turn by the check that decides for its runs: the static one where someone set a cap
+// on its runs by hand, else the dynamic one. The cap itself holds no turn.
+func TestATurnsHostIsJudgedByTheCheckThatDecidesForItsRuns(t *testing.T) {
+	t.Parallel()
+	const pressure = "CPU pressure 60% now"
+	for name, c := range map[string]struct {
+		runCap *int // set by hand on host-1, which has two runs going
+		load   load
+		short  string // in why host-1 is short of room; "" when it is not
+	}{
+		"no cap, under pressure":           {nil, calm, pressure},
+		"a cap of 0 is none":               {new(0), calm, pressure},
+		"at its cap, under pressure":       {new(2), calm, ""},
+		"over its cap, under pressure":     {new(1), calm, ""},
+		"under its cap, under pressure":    {new(5), calm, ""},
+		"capped, at a limit of the static": {new(5), load{30, 95}, "CPU 95% now"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newRunsFixture(t, false)
+			f.minute("host-1", c.load, 0)
+			f.exec(`UPDATE host_minutes SET psi_cpu_some = 60`)
+			f.owned("Fix the page")
+			f.owned("Fix the form")
+			f.exec(`INSERT INTO host_admission_overrides (host, max_concurrent_runs) VALUES ('host-1', $1)`, c.runCap)
+			e := workflow.NewEngine(f.d.Owner, f.clock.Now)
+			e.Limits.DynamicAdmission = true
+			tx, err := f.d.Owner.Begin(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(f.ctx) }()
+			rooms, err := e.BotRoomsTx(f.ctx, tx, []string{"host-1"})
+			if err != nil || len(rooms) != 1 {
+				t.Fatalf("rooms = %+v, %v", rooms, err)
+			}
+			if got := rooms[0].Short; (got == "") != (c.short == "") || !strings.Contains(got, c.short) || strings.Contains(got, "concurrency") {
+				t.Errorf("short = %q, want %q", got, c.short)
+			}
+		})
+	}
+}

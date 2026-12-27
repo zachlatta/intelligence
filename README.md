@@ -7796,7 +7796,8 @@ turn settling asks for the next as soon as it is due:
   the one with the most room, by the numbers a workflow run's host is chosen by (`workflow.Engine.BotRoomsTx`): the tighter of the
   memory and the processors left with the turn on it, counting bot turns that the newest minute does not show yet. A host
   short of room (at a limit that queues a run, or with programs waiting for memory) comes after those that are
-  not, and one without measurements after the measured. When all are short, the roomiest takes it. A tie goes to the host of the bot's last
+  not, and one without measurements after the measured. The check that decides for its runs, the static or the dynamic one, says whether it is
+  short; a cap on its runs holds no turn by itself. When all are short, the roomiest takes it. A tie goes to the host of the bot's last
   turn, then by name.
 
   These stay where they are however full that is: a bot with a `host` or a routine with one; a bot with `keep_host` (`keepHost` in the API,
