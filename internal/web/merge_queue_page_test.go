@@ -64,6 +64,55 @@ func TestQueueShowsReleases(t *testing.T) {
 	}
 }
 
+// TestQueueSaysWhetherItIsOn: whether releases are on is what the settings say, not whether there ever was
+// a release: past ones stay on the page after they are turned off, and there are none at first.
+func TestQueueSaysWhetherItIsOn(t *testing.T) {
+	t.Parallel()
+	const pushes, plansOnly, before = "tested together, pushed as one release", "tests and pushes nothing", "from before"
+	for name, tc := range map[string]struct {
+		seed, mode, badge string
+		says              []string
+		not               []string
+	}{
+		"off, one ended":    {"closed", "off", "Off", []string{"turned off here", before}, []string{pushes, plansOnly}},
+		"shadow, one ended": {"closed", "shadow", "Shadow mode", []string{plansOnly, before}, []string{pushes}},
+		"off, one watched":  {"watching", "off", "Off", []string{"turned off here", before}, []string{pushes, plansOnly}},
+		"on, none yet":      {"planned", "land", "Releases on", []string{pushes}, []string{plansOnly, before}},
+		"on, one ended":     {"closed", "land", "Releases on", []string{pushes}, []string{plansOnly, before}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h, d := dbServer(t)
+			webtest.SeedReleases(t, d, h.(*testServer).acct.ID, tc.seed)
+			file := tc.mode
+			if file == "off" {
+				file = "land"
+			}
+			if _, err := d.Owner.Exec(t.Context(), "UPDATE repo_queue_settings SET mode=$1, file_mode=$2", tc.mode, file); err != nil {
+				t.Fatal(err)
+			}
+			page := html.UnescapeString(get(t, h, "/queue", nil).Body.String())
+			badge := regexp.MustCompile(`(?s)<section class="card" data-queue=.*?<span class="badge[^>]*>([^<]*)</span>`).FindStringSubmatch(page)
+			if badge == nil || badge[1] != tc.badge {
+				t.Errorf("the badge says %q, want %q", badge, tc.badge)
+			}
+			for _, part := range tc.says {
+				if !strings.Contains(page, part) {
+					t.Errorf("the page does not say %q", part)
+				}
+			}
+			for _, part := range tc.not {
+				if strings.Contains(page, part) {
+					t.Errorf("the page says %q", part)
+				}
+			}
+			if shown := strings.Contains(page, "data-release"); shown != (tc.seed != "planned") {
+				t.Errorf("a release is shown: %v", shown)
+			}
+		})
+	}
+}
+
 // TestQueuePlanIsNoRelease: a plan says it is one, and nothing of a release shows.
 func TestQueuePlanIsNoRelease(t *testing.T) {
 	t.Parallel()

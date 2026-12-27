@@ -252,8 +252,10 @@ type queueRepoView struct {
 	Events                                    []queueEventView
 }
 
-// Shadow says trains are planned and nothing is landed.
-func (q queueRepoView) Shadow() bool { return q.InEffect != runner.QueueOff }
+// On says trains are planned. Releasing says the queue also tests and pushes what is handed over; without
+// it, nothing is landed. Neither looks at the releases there are: those may be from before.
+func (q queueRepoView) On() bool        { return q.InEffect != runner.QueueOff }
+func (q queueRepoView) Releasing() bool { return q.InEffect == runner.QueueLand }
 
 func (q queueRepoView) BotNames(list []string) string { return strings.Join(list, ", ") }
 
@@ -554,9 +556,6 @@ func (q *queueRepoView) readReleases(ctx context.Context, p *pgxpool.Pool) error
 	q.Waiting, err = pgx.CollectRows(rows, pgx.RowToStructByPos[queueReleaseChange])
 	return err
 }
-
-// Releasing says this repository's changes go through releases, or lately did.
-func (q queueRepoView) Releasing() bool { return len(q.Releases) > 0 || len(q.Waiting) > 0 }
 
 func (a *app) mergeQueuePage(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

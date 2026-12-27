@@ -1,7 +1,7 @@
 """Headless browser check of the merge queue page (TestMergeQueueBrowser), on synthetic local data.
 
 Arguments: base URL, cookie name, cookie value, output directory, viewport (desktop or phone), state
-(planned, testing, stopped or failed), the title of a change in it.
+(planned, testing, stopped, failed, off or on), the title of a change in it.
 
 It checks that a release says its phase, why, its changes, its steps and the stop, that the page fits
 its width, and that Stop asks why, stops the queue and leaves only Start. It saves
@@ -23,11 +23,13 @@ base, cookie_name, cookie_val, out_dir, viewport, state, change = sys.argv[1:8]
 os.makedirs(out_dir, exist_ok=True)
 phone = viewport == "phone"
 size = {"width": 390, "height": 844} if phone else {"width": 1100, "height": 900}
-BADGE = {"testing": "Testing", "stopped": "Stopped", "failed": "Failed"}
+BADGE = {"testing": "Testing", "stopped": "Stopped", "failed": "Failed", "off": "Landed"}
+QUEUE = {"planned": "Shadow mode", "testing": "Releases on", "stopped": "Stopped", "failed": "Stopped", "off": "Off", "on": "Releases on"}
 WHY = {
     "testing": "testing on release worker",
     "stopped": "failed deployment check: post:smoke",
     "failed": "second full check failed: suite",
+    "off": "watch passed",
 }
 
 
@@ -68,7 +70,8 @@ with sync_playwright() as p:
     page.goto(base + "/queue", wait_until="load")
     release = page.locator("[data-release]")
     press = (lambda b: b.tap()) if phone else (lambda b: b.click())
-    if state == "planned":
+    expect(page.locator("section[data-queue] .card-head .badge").first).to_have_text(QUEUE[state])
+    if state in ("planned", "on"):
         expect(release).to_have_count(0)
         expect(page.locator(".badge", has_text="Planned")).to_have_count(1)
         expect(page.get_by_role("link", name=change)).to_be_visible()
@@ -78,7 +81,7 @@ with sync_playwright() as p:
         expect(release).to_contain_text(WHY[state])
         expect(release.get_by_role("link", name=change)).to_be_visible()
         steps = release.locator("details")
-        if state == "testing":
+        if state in ("testing", "off"):
             press(steps.locator("summary"))
         expect(steps.get_by_text("make preflight")).to_be_visible()
         expect(steps.get_by_text("Full suite")).to_be_visible()
