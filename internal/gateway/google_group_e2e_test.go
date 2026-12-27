@@ -136,6 +136,21 @@ func (f *groupFixture) want(t *testing.T, r routedResponse, status int, upstream
 	}
 }
 
+// meter stores a reading of login a's window, observed age ago and resetting in left.
+func (f *groupFixture) meter(t *testing.T, window string, used float64, age, left time.Duration) {
+	t.Helper()
+	seconds := map[string]int{"5h": 5 * 3600, "7d": 7 * 86400}[window[strings.LastIndexByte(window, '/')+1:]]
+	at := f.clk.now().Add(-age)
+	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO usage_accounts (provider, account, label, first_seen, last_seen)
+		VALUES ('antigravity', 'a@example.com', 'a', $1, $1) ON CONFLICT DO NOTHING`, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO usage_readings (provider, account, window_id, window_seconds, used_pct, resets_at, first_observed, last_observed)
+		VALUES ('antigravity', 'a@example.com', $1, $2, $3, $4, $5, $5)`, window, seconds, used, f.clk.now().Add(left), at); err != nil {
+		t.Fatal(err)
+	}
+}
+
 const (
 	claudeModel = "claude-opus-5-5-medium"
 	geminiModel = "gemini-4-neon-medium"
@@ -143,11 +158,13 @@ const (
 )
 
 // One used-up model group refuses only its own generations: with one login, Google's 429 to a
-// Claude model leaves Gemini generations and every other call working, and the next Claude
+// Claude model leaves Gemini generations and every other call working, and the group's next
 // generation is refused here, saying which group is used up and until when.
 func TestAUsedUpModelGroupLeavesTheRestOfTheLoginWorking(t *testing.T) {
 	t.Parallel()
 	f := newGroupFixture(t, "a")
+	f.meter(t, "claude-gpt/5h", 100, time.Minute, 2*time.Hour)
+	f.meter(t, "gemini/5h", 11, time.Minute, 2*time.Hour)
 	f.refuses("a", "claude", bareRefusal)
 	if r := f.generate(t, claudeModel); r.status != 429 {
 		t.Fatalf("the used-up model: %d %s", r.status, r.body)
@@ -159,19 +176,19 @@ func TestAUsedUpModelGroupLeavesTheRestOfTheLoginWorking(t *testing.T) {
 	}
 	r := f.generate(t, claudeModel)
 	f.want(t, r, 429, "")
-	until := f.clk.now().Add(time.Minute).UTC().Format(time.RFC3339)
+	until := f.clk.now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
 	var e struct {
 		Error struct{ Message, Status string }
 	}
 	if err := json.Unmarshal([]byte(r.body), &e); err != nil || e.Error.Status != "intelligence_no_login" ||
-		!strings.Contains(e.Error.Message, "claude-gpt") || !strings.Contains(e.Error.Message, "used up") ||
-		!strings.Contains(e.Error.Message, until) || r.header.Get("Retry-After") != "60" {
+		!strings.Contains(e.Error.Message, "claude-gpt model group") || !strings.Contains(e.Error.Message, "used up") ||
+		!strings.Contains(e.Error.Message, until) || r.header.Get("Retry-After") != "7200" {
 		t.Fatalf("the refusal (%v): retry-after %q, %s", err, r.header.Get("Retry-After"), r.body)
 	}
 	f.want(t, f.call(t, "generateContent", `{"model":"gpt-oss-120b-medium"}`), 429, "") // the group's other models too
 
 	// The hold ends by itself.
 	f.refuses("a", "claude", "")
-	f.clk.add(time.Minute + time.Second)
+	f.clk.add(2*time.Hour + time.Second)
 	f.want(t, f.generate(t, claudeModel), 200, "a streamGenerateContent "+claudeModel)
 }

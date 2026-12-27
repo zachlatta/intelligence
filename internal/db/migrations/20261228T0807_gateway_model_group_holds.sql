@@ -1,47 +1,51 @@
--- Holds of one model group of a login. Google meters an Antigravity login in two groups
--- (usage_readings windows claude-gpt/... and gemini/...), so a rate limit on one must not stop the
--- other, nor calls that spend no quota. gateway_login_state.cooling_until stays the whole login's.
+-- Holds of one model, or of one quota group, of a login. Google refuses an Antigravity model that is
+-- out of capacity while others of its group go on, and meters a login in two groups (usage_readings
+-- windows claude-gpt/... and gemini/...). Neither must stop the rest of the login, nor calls that
+-- spend no quota. gateway_login_state.cooling_until stays the whole login's.
 --
 -- Everything here is added beside what is there: a gateway from before this neither reads nor
 -- writes the table, and goes on holding whole logins, which newer gateways honour.
-CREATE TABLE gateway_login_group_holds (
-    login_id    uuid NOT NULL REFERENCES broker_provider_logins(id) ON DELETE CASCADE,
-    account_id  bigint NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    model_group text NOT NULL CHECK (model_group <> ''),
-    held_until  timestamptz NOT NULL,
-    source      text NOT NULL CHECK (source IN ('upstream', 'meter', 'default')),
-    window_id   text NOT NULL DEFAULT '',
-    reason      text NOT NULL DEFAULT '',
-    updated_at  timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (login_id, model_group),
+CREATE TABLE gateway_login_holds (
+    login_id   uuid NOT NULL REFERENCES broker_provider_logins(id) ON DELETE CASCADE,
+    account_id bigint NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    scope      text NOT NULL CHECK (scope IN ('model', 'group')),
+    name       text NOT NULL CHECK (name <> '' AND length(name) <= 200),
+    held_until timestamptz NOT NULL,
+    source     text NOT NULL CHECK (source IN ('upstream', 'meter', 'default')),
+    window_id  text NOT NULL DEFAULT '',
+    reason     text NOT NULL DEFAULT '',
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (login_id, scope, name),
+    CHECK ((scope = 'group') = (source = 'meter')),
     CHECK ((source = 'meter') = (window_id <> ''))
 );
 
-COMMENT ON TABLE gateway_login_group_holds IS
-    'Each model group of a subscription login the gateway last held after a rate limit: until when, and how that is known. gateway_group_holds says which are in force';
-COMMENT ON COLUMN gateway_login_group_holds.model_group IS 'the group as usage windows name it (claude-gpt, gemini), or unknown: models whose group could not be read';
-COMMENT ON COLUMN gateway_login_group_holds.source IS 'upstream: the provider said when; meter: the reset of window_id, which a reading showed used up; default: a short pause';
+COMMENT ON TABLE gateway_login_holds IS
+    'Models and quota groups of a subscription login the gateway holds after a rate limit: until when, and how that is known. Ended ones are deleted, and a login has at most 32 models. gateway_holds says which are in force';
+COMMENT ON COLUMN gateway_login_holds.scope IS 'model: one model by its exact name; group: every model of a quota group';
+COMMENT ON COLUMN gateway_login_holds.name IS 'the model, or unknown for requests whose model the gateway cannot place; or the group as usage windows name it (claude-gpt, gemini)';
+COMMENT ON COLUMN gateway_login_holds.source IS 'upstream: the provider said when; default: a short pause; meter (every group''s): the reset of window_id, which a reading showed used up';
 
-ALTER TABLE gateway_login_group_holds ENABLE ROW LEVEL SECURITY;
-CREATE POLICY own_rows ON gateway_login_group_holds FOR SELECT
+ALTER TABLE gateway_login_holds ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_rows ON gateway_login_holds FOR SELECT
     USING (account_id = (SELECT current_account_id()));
 
--- A hold by the meter stands only while the window's newest reading is fresh and still says it is
--- used up (confirmed), so neither a wrong nor an old reading can hold a group for hours.
-CREATE VIEW gateway_group_holds WITH (security_invoker = true) AS
+-- A group's hold stands only while the window's newest reading is fresh and still says it is used up
+-- (confirmed), so neither a wrong nor an old reading can hold a group for hours.
+CREATE VIEW gateway_holds WITH (security_invoker = true) AS
 SELECT g.*, g.held_until > now() AND g.confirmed AS held
 FROM (
-    SELECT h.account_id, h.login_id, l.provider, l.login, h.model_group, h.held_until, h.source, h.window_id, h.reason, h.updated_at,
+    SELECT h.account_id, h.login_id, l.provider, l.login, h.scope, h.name, h.held_until, h.source, h.window_id, h.reason, h.updated_at,
            h.source <> 'meter' OR EXISTS (SELECT 1 FROM usage_current u
                WHERE u.provider = l.provider AND u.account = l.login AND u.window_id = h.window_id
                  AND u.used_pct >= 100 AND NOT u.stale AND NOT u.elapsed) AS confirmed
-    FROM gateway_login_group_holds h JOIN broker_provider_logins l ON l.id = h.login_id
+    FROM gateway_login_holds h JOIN broker_provider_logins l ON l.id = h.login_id
 ) g;
 
-COMMENT ON VIEW gateway_group_holds IS
-    'Each model group hold with its login; held says it is in force now: not over, and, for one by the meter, still confirmed by a fresh reading (security_invoker: account rows only)';
+COMMENT ON VIEW gateway_holds IS
+    'Each model''s or quota group''s hold with its login; held says it is in force now: not over, and, for a group''s, still confirmed by a fresh reading (security_invoker: account rows only)';
 
--- As before, with the model groups held on each login.
+-- As before, with the models and groups held on each login.
 CREATE OR REPLACE VIEW gateway_health WITH (security_invoker = true) AS
 WITH recent AS (
     SELECT g.login_id,
@@ -76,17 +80,18 @@ SELECT l.account_id,
        coalesce(st.cooling_until > now(), false) AS cooling,
        st.last_status,
        st.last_seen_at,
-       coalesce((SELECT jsonb_agg(jsonb_build_object('group', gh.model_group, 'until', gh.held_until, 'source', gh.source) ORDER BY gh.model_group)
-                 FROM gateway_group_holds gh WHERE gh.login_id = l.id AND gh.held), '[]'::jsonb) AS group_holds
+       coalesce((SELECT jsonb_agg(jsonb_build_object('scope', gh.scope, 'name', gh.name, 'until', gh.held_until, 'source', gh.source) ORDER BY gh.scope, gh.name)
+                 FROM gateway_holds gh WHERE gh.login_id = l.id AND gh.held), '[]'::jsonb) AS holds
 FROM broker_provider_logins l
 LEFT JOIN recent s ON s.login_id = l.id
 LEFT JOIN gateway_login_state st ON st.login_id = l.id;
 
 COMMENT ON VIEW gateway_health IS
-    'Each subscription login''s gateway health over the last hour: requests, errors, rate limits, failovers, TTFB p50/p95, duration p95, whether it is cooling, and the model groups held on it (security_invoker: account rows only)';
+    'Each subscription login''s gateway health over the last hour: requests, errors, rate limits, failovers, TTFB p50/p95, duration p95, whether it is cooling, and the models and quota groups held on it (security_invoker: account rows only)';
 
--- As 20261225T0619 made it, but a login on which the member's model group is held is no stale-meter
--- fallback either, as a cooling one is not.
+-- As 20261225T0619 made it, but a login on which the member's quota group is held is no stale-meter
+-- fallback either, as a cooling one is not. A model's own hold says nothing of its group, and does
+-- not count.
 CREATE OR REPLACE VIEW model_group_candidates WITH (security_invoker = true) AS
 WITH cur AS MATERIALIZED (
  SELECT u.*,
@@ -239,9 +244,9 @@ WITH cur AS MATERIALIZED (
    AND NOT EXISTS (SELECT 1 FROM broker_provider_logins b LEFT JOIN gateway_login_state st ON st.login_id=b.id
                    WHERE b.account_id=m.account_id AND b.provider=m.provider AND b.login=m.login
                      AND (b.status<>'active' OR b.login_expires_at <= now() OR st.cooling_until > now()))
-   AND NOT EXISTS (SELECT 1 FROM gateway_group_holds gh
+   AND NOT EXISTS (SELECT 1 FROM gateway_holds gh
                    WHERE gh.account_id=m.account_id AND gh.provider=m.provider AND gh.login=m.login
-                     AND starts_with(m.long_window, gh.model_group || '/') AND gh.held)
+                     AND gh.scope='group' AND starts_with(m.long_window, gh.name || '/') AND gh.held)
    AND NOT EXISTS (SELECT 1 FROM login_incidents li JOIN host_keys ik ON ik.host=li.host AND ik.account_id=m.account_id
                    WHERE li.provider=m.provider AND li.login IN (m.login, '') AND li.resolved_at IS NULL) AS used
  ) fallback

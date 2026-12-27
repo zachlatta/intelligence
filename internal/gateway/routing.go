@@ -57,9 +57,10 @@ type RouteKey struct {
 	Host      string
 	Session   string
 	Expires   time.Time
-	// Group is the model group whose quota the request spends (Provider.modelGroup), so a pick
-	// skips the logins the group is held on: "" for one that spends none's.
-	Group string
+	// Model is what an Antigravity generation generates with, and Group the quota group it spends
+	// (Provider.generationOf), so a pick skips the logins either is held on. Both are "" for any other
+	// request, and Group for a model the gateway cannot place.
+	Model, Group string
 }
 
 // scope is the run, or for a host-scoped token the host, that the concurrency cap and the token
@@ -80,12 +81,17 @@ func (k RouteKey) affinityHost() string {
 }
 
 // NoLoginError: no login can serve the provider now. RetryAt is the soonest a cooling login comes
-// back; zero when none will by itself (none enrolled, all disabled or waiting for a sign-in). Group,
-// if set, is the model group whose hold ends then (the login serves everything else), and Source how
-// that hold's end is known.
+// back; zero when none will by itself (none enrolled, all disabled or waiting for a sign-in).
+//
+// The rest is for refusal's message. Scope is what keeps the request off the logins: "" they are
+// cooling, holdModel its Model is held on each, holdGroup its Group is, holdMixed not the same on all.
+// Known: the hold that ends at RetryAt ends when Google or the meter says, not after a default pause.
+// OthersServe: a login could serve the group's other models, OtherGroupsServe: those of others.
 type NoLoginError struct {
-	RetryAt       time.Time
-	Group, Source string
+	RetryAt                       time.Time
+	Scope, Model, Group           string
+	Known                         bool
+	OthersServe, OtherGroupsServe bool
 }
 
 func (e *NoLoginError) Error() string {
@@ -120,9 +126,9 @@ func (e *ThrottledError) Error() string { return "throttled for " + e.Wait.Strin
 //     Eligible: enabled, not needs_enroll, a live access token, not cooling.
 //   - Cooling: Cool marks a login rate-limited until the provider's reset; a session bound to it is
 //     rebound to the next best login on its next pick.
-//   - Model groups: HoldGroup does so for one model group of an Antigravity login alone. Only that
-//     group's generations skip the login, and a session bound to it keeps it for everything else:
-//     the group gets a binding of its own (RouteKey.groupSession).
+//   - Models and groups: Hold does so for one model, or one quota group, of an Antigravity login
+//     alone. Only its generations skip the login, and a session bound to it keeps it for everything
+//     else: each model that has to leave gets a binding of its own (RouteKey.modelSession).
 //   - Fairness: Admit caps each run's requests in flight, and Throttle is each run's token bucket
 //     on each login, so one runaway run cannot drain a shared login for everything else.
 //
@@ -150,6 +156,8 @@ type Router struct {
 	mu      sync.Mutex
 	runs    map[string]*runSlots
 	buckets map[bucketKey]*bucket
+
+	unreadLogged time.Time // when noteUnread last logged
 }
 
 func (r *Router) now() time.Time {
@@ -190,29 +198,31 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 	if err != nil {
 		return Upstream{}, err
 	}
-	var holds map[string]groupHold // of the request's model group, by login
-	own := ""                      // the login the group is bound to apart from its session, if any
-	if key.Group != "" {
-		if own, err = r.boundLogin(ctx, key, key.groupSession(), now); err != nil {
+	var holds map[string]loginHolds // on the request's model and its group, by login
+	own := ""                       // the login the model is bound to apart from its session, if any
+	if key.Model != "" {
+		if own, err = r.boundLogin(ctx, key, key.modelSession(), now); err != nil {
 			return Upstream{}, err
 		}
-		holds = r.groupHolds(ctx, key, now)
+		holds = r.holdsOn(ctx, key, now)
 	}
 	var eligible []*candidate
 	none := &NoLoginError{}
-	split := own != "" // the group is, or is to be, bound apart from its session
+	split := own != "" // the model is, or is to be, bound apart from its session
 	for _, c := range cands {
-		back, blocked := c.cooling, NoLoginError{RetryAt: c.cooling}
-		if h, held := holds[c.id]; held && h.until.After(back) {
-			back, blocked = h.until, NoLoginError{RetryAt: h.until, Group: key.Group, Source: h.source}
-		}
-		if key.Group != "" && c.id == bound && !c.cooling.After(now) && (back.After(now) || c.id == avoid) {
-			split = true // the session's login serves all but this group
-		}
-		if back.After(now) {
-			if none.RetryAt.IsZero() || back.Before(none.RetryAt) {
-				*none = blocked
+		// The login serves the request once the latest of these is over.
+		on, cooling, by := holds[c.id], c.cooling.After(now), hold{until: c.cooling}
+		for _, h := range []hold{on.model, on.group} {
+			if h.scope != "" && !h.until.Before(by.until) {
+				by = h
 			}
+		}
+		blocked := by.until.After(now)
+		if key.Model != "" && c.id == bound && !cooling && (blocked || c.id == avoid) {
+			split = true // the session's login goes on serving its other requests
+		}
+		if blocked {
+			none.add(key, by, cooling, on.group.scope != "")
 			continue
 		}
 		if c.id == avoid {
@@ -221,7 +231,7 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 		eligible = append(eligible, c)
 	}
 	if split {
-		session, bound = key.groupSession(), own
+		session, bound = key.modelSession(), own
 	}
 	var held *candidate // the login the session is bound to, if it is eligible
 	for _, c := range eligible {
@@ -370,9 +380,9 @@ func (r *Router) Cool(ctx context.Context, account int64, loginID string, until 
 	return err
 }
 
-// ClearCooling ends a login's cooling and its model groups' holds at once, so picks take it again:
+// ClearCooling ends a login's cooling and its models' and groups' holds at once, so picks take it again:
 // after a Codex reset credit is redeemed (the hub's reset-quota). Its quota headers, read before
-// the reset, go too, so its quota is read afresh. cleared says whether it was cooling or a group was
+// the reset, go too, so its quota is read afresh. cleared says whether it was cooling or anything on it was
 // held. ErrNoLogin: the account has no such login.
 func (r *Router) ClearCooling(ctx context.Context, account int64, loginID string) (cleared bool, err error) {
 	var exists bool
@@ -383,7 +393,7 @@ func (r *Router) ClearCooling(ctx context.Context, account int64, loginID string
 	if err != nil {
 		return false, err
 	}
-	if cleared, err = r.clearGroupHolds(ctx, account, loginID); err != nil {
+	if cleared, err = r.clearHolds(ctx, account, loginID); err != nil {
 		return false, err
 	}
 	var was *time.Time
@@ -414,13 +424,16 @@ func (r *Router) Prune(ctx context.Context) (int64, error) {
 	return tag.RowsAffected(), err
 }
 
-// Run prunes ended bindings every ten minutes until ctx ends.
+// Run prunes ended bindings and holds every ten minutes until ctx ends.
 func (r *Router) Run(ctx context.Context) {
 	t := time.NewTicker(10 * time.Minute)
 	defer t.Stop()
 	for {
 		if _, err := r.Prune(ctx); err != nil && ctx.Err() == nil {
 			r.logf("gateway: prune session bindings: %v", err)
+		}
+		if err := r.PruneHolds(ctx); err != nil && ctx.Err() == nil {
+			r.logf("gateway: prune model and group holds: %v", err)
 		}
 		select {
 		case <-ctx.Done():

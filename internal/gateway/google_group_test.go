@@ -12,7 +12,7 @@ import (
 )
 
 // refusalUntil makes Google refuse a Claude generation with h, and returns when the gateway then
-// says the group comes back.
+// says the model comes back.
 func (f *groupFixture) refusalUntil(t *testing.T, h http.HandlerFunc) time.Duration {
 	t.Helper()
 	f.mu.Lock()
@@ -29,7 +29,7 @@ func (f *groupFixture) refusalUntil(t *testing.T, h http.HandlerFunc) time.Durat
 	return d
 }
 
-func TestGroupHoldLastsAsLongAsGoogleSays(t *testing.T) {
+func TestModelHoldLastsAsLongAsGoogleSays(t *testing.T) {
 	t.Parallel()
 	f := newGroupFixture(t, "a")
 	body := `{"error":{"code":429,"message":"You have exhausted your capacity on this model.","status":"RESOURCE_EXHAUSTED","details":[
@@ -85,21 +85,6 @@ func TestGoogleRetryAt(t *testing.T) {
 		if ok != (c.want > 0) || ok && at.Sub(now) != c.want {
 			t.Errorf("%s: %v %v, want %v", c.name, at.Sub(now), ok, c.want)
 		}
-	}
-}
-
-// meter stores a reading of login a's window, observed age ago and resetting in left.
-func (f *groupFixture) meter(t *testing.T, window string, used float64, age, left time.Duration) {
-	t.Helper()
-	seconds := map[string]int{"5h": 5 * 3600, "7d": 7 * 86400}[window[strings.LastIndexByte(window, '/')+1:]]
-	at := f.clk.now().Add(-age)
-	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO usage_accounts (provider, account, label, first_seen, last_seen)
-		VALUES ('antigravity', 'a@example.com', 'a', $1, $1) ON CONFLICT DO NOTHING`, at); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO usage_readings (provider, account, window_id, window_seconds, used_pct, resets_at, first_observed, last_observed)
-		VALUES ('antigravity', 'a@example.com', $1, $2, $3, $4, $5, $5)`, window, seconds, used, f.clk.now().Add(left), at); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -165,6 +150,7 @@ func TestAMeterHoldEndsWhenTheMeterNoLongerConfirmsIt(t *testing.T) {
 			f.refuses("a", "claude", bareRefusal)
 			f.generate(t, claudeModel)
 			f.upstream()
+			f.clk.add(61 * time.Second)                    // the model's own hold is over
 			f.want(t, f.generate(t, claudeModel), 429, "") // held by the reading
 			c.change(t, f)
 			// Google is asked again. It still refuses: now nothing says for how long, so a minute.
@@ -172,7 +158,7 @@ func TestAMeterHoldEndsWhenTheMeterNoLongerConfirmsIt(t *testing.T) {
 			r := f.generate(t, claudeModel)
 			f.want(t, r, 429, "")
 			if r.header.Get("Retry-After") != "60" {
-				t.Fatalf("retry-after %s, want 60: the void hold must give way to the new one", r.header.Get("Retry-After"))
+				t.Fatalf("retry-after %s, want 60: the group's hold no longer counts", r.header.Get("Retry-After"))
 			}
 			f.refuses("a", "claude", "")
 			f.clk.add(61 * time.Second)
@@ -181,9 +167,9 @@ func TestAMeterHoldEndsWhenTheMeterNoLongerConfirmsIt(t *testing.T) {
 	}
 }
 
-// With two logins, only the used-up group moves to the other one, and stays there; the session's
+// With two logins, only the refused model moves to the other one, and stays there; the session's
 // other calls stay where they were.
-func TestAUsedUpGroupAloneFailsOver(t *testing.T) {
+func TestARefusedModelStaysWhereItMoved(t *testing.T) {
 	t.Parallel()
 	f := newGroupFixture(t, "a", "b")
 	f.want(t, f.call(t, "loadCodeAssist", `{}`), 200, "a loadCodeAssist")
@@ -194,7 +180,7 @@ func TestAUsedUpGroupAloneFailsOver(t *testing.T) {
 	f.want(t, f.generate(t, geminiModel), 200, "a streamGenerateContent "+geminiModel)
 	f.want(t, f.call(t, "fetchAvailableModels", `{}`), 200, "a fetchAvailableModels")
 
-	// The hold's end does not move the group back: its prompt cache is on b now.
+	// The hold's end does not move the model back: its prompt cache is on b now.
 	f.refuses("a", "claude", "")
 	f.clk.add(2 * time.Minute)
 	f.want(t, f.generate(t, claudeModel), 200, "b streamGenerateContent "+claudeModel)
@@ -213,8 +199,22 @@ func TestAUsedUpGroupAloneFailsOver(t *testing.T) {
 	f.want(t, f.generate(t, geminiModel), 200, "a streamGenerateContent "+geminiModel)
 }
 
-// A generation whose group cannot be read is held on its own, for a minute at most whatever Google
-// says, and blocks nothing that can be read; nor does a held group block it.
+// A used-up group moves to the other login model by model, as each is asked for, without asking the
+// first login again; the other group stays.
+func TestAUsedUpGroupAloneFailsOver(t *testing.T) {
+	t.Parallel()
+	f := newGroupFixture(t, "a", "b")
+	f.meter(t, "claude-gpt/5h", 100, time.Minute, 2*time.Hour)
+	f.want(t, f.call(t, "loadCodeAssist", `{}`), 200, "a loadCodeAssist")
+	f.refuses("a", "claude", bareRefusal)
+	f.want(t, f.generate(t, claudeModel), 200, "a streamGenerateContent "+claudeModel+", b streamGenerateContent "+claudeModel)
+	f.want(t, f.generate(t, gptModel), 200, "b streamGenerateContent "+gptModel)
+	f.want(t, f.generate(t, geminiModel), 200, "a streamGenerateContent "+geminiModel)
+	f.want(t, f.call(t, "fetchAvailableModels", `{}`), 200, "a fetchAvailableModels")
+}
+
+// A generation whose model cannot be placed is held on its own, for a minute at most whatever Google
+// says, and blocks nothing that can be read; nor does a held model block it.
 func TestAnUnreadableModelHoldsOnlyItsOwnKind(t *testing.T) {
 	t.Parallel()
 	f := newGroupFixture(t, "a")
@@ -248,6 +248,11 @@ func TestGenerationModel(t *testing.T) {
 		{"an escaped value", `{"model":"claude\u002dx"}`, ""},
 		{"not a string", `{"model":7}`, ""},
 		{"too long", `{"model":"` + strings.Repeat("x", 201) + `"}`, ""},
+		{"the longest", `{"model":"` + strings.Repeat("x", 200) + `"}`, strings.Repeat("x", 200)},
+		{"empty name", `{"model":""}`, ""},
+		{"a space in the name", `{"model":"claude x"}`, ""},
+		{"not ASCII", `{"model":"claude-é"}`, ""},
+		{"markup", `{"model":"claude<b>"}`, ""},
 		{"cut short", `{"model":"claude-x","request":{`, ""},
 		{"trailing", `{"model":"claude-x"}{}`, ""},
 		{"empty object", `{}`, ""},
@@ -269,7 +274,7 @@ func TestGenerationModelCopiesNoPrompt(t *testing.T) {
 	}
 }
 
-func TestModelGroupOfARequest(t *testing.T) {
+func TestGenerationOfARequest(t *testing.T) {
 	t.Parallel()
 	google, claude, codex := Google(nil), Anthropic(nil), OpenAI(nil)
 	req := func(method string, hdr ...string) *http.Request {
@@ -279,35 +284,88 @@ func TestModelGroupOfARequest(t *testing.T) {
 		}
 		return r
 	}
-	body := []byte(`{"model":"` + claudeModel + `"}`)
+	body := `{"model":"` + claudeModel + `"}`
+	const generate = "/v1internal:generateContent"
 	for _, c := range []struct {
-		name       string
-		prov       *Provider
-		r          *http.Request
-		rest       string
-		replayable bool
-		want       string
+		name         string
+		prov         *Provider
+		r            *http.Request
+		rest, body   string
+		replayable   bool
+		model, group string
+		unread       string // a word of why the model could not be read
 	}{
-		{"streaming", google, req("POST"), "/v1internal:streamGenerateContent", true, "claude-gpt"},
-		{"not streaming", google, req("POST"), "/v1internal:generateContent", true, "claude-gpt"},
-		{"not a generation", google, req("POST"), "/v1internal:loadCodeAssist", true, ""},
-		{"past the replay buffer", google, req("POST"), "/v1internal:generateContent", false, unknownGroup},
-		{"encoded", google, req("POST", "Content-Encoding", "gzip"), "/v1internal:generateContent", true, unknownGroup},
-		{"claude", claude, req("POST"), "/v1/messages", true, ""},
-		{"codex", codex, req("POST"), "/backend-api/codex/responses", true, ""},
+		{"streaming", google, req("POST"), "/v1internal:streamGenerateContent", body, true, claudeModel, "claude-gpt", ""},
+		{"not streaming", google, req("POST"), generate, body, true, claudeModel, "claude-gpt", ""},
+		{"not a generation", google, req("POST"), "/v1internal:loadCodeAssist", body, true, "", "", ""},
+		{"of neither group", google, req("POST"), generate, `{"model":"mystery-1"}`, true, unknownModel, "", ""},
+		{"past the replay buffer", google, req("POST"), generate, body, false, unknownModel, "", "large"},
+		{"encoded", google, req("POST", "Content-Encoding", "gzip"), generate, body, true, unknownModel, "", "compressed"},
+		{"no model", google, req("POST"), generate, `{}`, true, unknownModel, "", "JSON"},
+		{"claude", claude, req("POST"), "/v1/messages", body, true, "", "", ""},
+		{"codex", codex, req("POST"), "/backend-api/codex/responses", body, true, "", "", ""},
 	} {
-		if got := c.prov.modelGroup(c.r, c.rest, body, c.replayable); got != c.want {
-			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		model, group, unread := c.prov.generationOf(c.r, c.rest, []byte(c.body), c.replayable)
+		if model != c.model || group != c.group || (unread == "") != (c.unread == "") || !strings.Contains(unread, c.unread) {
+			t.Errorf("%s: %q %q %q, want %q %q %q", c.name, model, group, unread, c.model, c.group, c.unread)
 		}
 	}
 }
 
-func TestClearCoolingClearsGroupHolds(t *testing.T) {
+// Should generations stop being readable, the log says so, once an hour at most, with nothing of
+// the request in it.
+func TestAnUnreadableModelIsLoggedOnceAnHour(t *testing.T) {
+	t.Parallel()
+	f := newGroupFixture(t, "a")
+	logs := &lockedBuffer{}
+	f.router.Logf = logs.logf
+	lines := func(want int, when string) {
+		t.Helper()
+		if got := strings.Count(logs.String(), "model cannot be read"); got != want {
+			t.Fatalf("%s: %d lines, want %d:\n%s", when, got, want, logs.String())
+		}
+	}
+	f.generate(t, geminiModel)
+	f.generate(t, "mystery-1") // read, though of neither group
+	lines(0, "readable")
+	for range 3 {
+		if r := f.call(t, "generateContent", `{"model":"private words"}`); r.status != 200 {
+			t.Fatalf("an unreadable model: %d %s", r.status, r.body)
+		}
+	}
+	lines(1, "three unreadable")
+	f.clk.add(59 * time.Minute)
+	f.call(t, "generateContent", `{}`)
+	lines(1, "within the hour")
+	f.clk.add(time.Minute)
+	f.call(t, "generateContent", `{}`)
+	lines(2, "an hour on")
+	if strings.Contains(logs.String(), "private") {
+		t.Fatalf("the request is in the log:\n%s", logs.String())
+	}
+}
+
+// heldOn is the login's holds in force, as "scope name" in order.
+func (f *groupFixture) heldOn(t *testing.T, name string) string {
+	t.Helper()
+	var held string
+	if err := f.d.Owner.QueryRow(t.Context(), `SELECT coalesce(string_agg(scope || ' ' || name, ', ' ORDER BY scope, name), '')
+		FROM gateway_holds WHERE held AND login_id = $1::uuid`, f.logins[name].ID).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	return held
+}
+
+func TestClearCoolingClearsModelAndGroupHolds(t *testing.T) {
 	t.Parallel()
 	f := newGroupFixture(t, "a", "b")
+	f.meter(t, "claude-gpt/5h", 100, time.Minute, 2*time.Hour)
 	f.refuses("a", "claude", bareRefusal)
 	f.refuses("b", "claude", bareRefusal)
 	f.want(t, f.generate(t, claudeModel), 429, "a streamGenerateContent "+claudeModel+", b streamGenerateContent "+claudeModel)
+	if got, want := f.heldOn(t, "a"), "group claude-gpt, model "+claudeModel; got != want {
+		t.Fatalf("held on a: %q, want %q", got, want)
+	}
 	f.refuses("a", "claude", "")
 	for i, want := range []bool{true, false} {
 		if cleared, err := f.router.ClearCooling(t.Context(), 1, f.logins["a"].ID); err != nil || cleared != want {
@@ -318,10 +376,13 @@ func TestClearCoolingClearsGroupHolds(t *testing.T) {
 		t.Fatal("another account cleared the login")
 	}
 	f.want(t, f.generate(t, claudeModel), 200, "a streamGenerateContent "+claudeModel)
-	var held string
-	if err := f.d.Owner.QueryRow(t.Context(), `SELECT string_agg(login || ' ' || model_group, ',') FROM gateway_group_holds WHERE held`).Scan(&held); err != nil || held != "b@example.com claude-gpt" {
-		t.Fatalf("held: %q (%v), want b's alone", held, err)
+	if a, b := f.heldOn(t, "a"), f.heldOn(t, "b"); a != "" || b != "model "+claudeModel {
+		t.Fatalf("held on a %q and b %q, want b's model alone", a, b)
 	}
+}
+
+func modelHold(name string, until time.Time) hold {
+	return hold{scope: holdModel, name: name, until: until, source: holdByUpstream}
 }
 
 // A whole login's hold (one an older gateway wrote, or a refusal of a call that is no generation)
@@ -330,23 +391,65 @@ func TestWholeLoginHoldsAndLongerHoldsStand(t *testing.T) {
 	t.Parallel()
 	f := newGroupFixture(t, "a")
 	now := f.clk.now()
-	hour := groupHold{until: now.Add(time.Hour), source: holdByUpstream}
-	minute := groupHold{until: now.Add(time.Minute), source: holdByDefault}
-	for _, h := range []groupHold{hour, minute} {
-		if err := f.router.HoldGroup(t.Context(), 1, f.logins["a"].ID, "gemini", h, "test"); err != nil {
+	for _, d := range []time.Duration{time.Hour, time.Minute} {
+		if err := f.router.Hold(t.Context(), 1, f.logins["a"].ID, []hold{modelHold(geminiModel, now.Add(d))}, "test"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	r := f.generate(t, geminiModel)
-	f.want(t, r, 429, "")
-	if r.header.Get("Retry-After") != "3600" {
-		t.Fatalf("retry-after %s, want 3600", r.header.Get("Retry-After"))
-	}
+	f.wantRefusal(t, f.generate(t, geminiModel), time.Hour, "the model "+geminiModel, "model group")
 	if err := f.router.Cool(t.Context(), 1, f.logins["a"].ID, now.Add(time.Minute), "test"); err != nil {
 		t.Fatal(err)
 	}
 	f.want(t, f.call(t, "loadCodeAssist", `{}`), 429, "")
-	f.want(t, f.generate(t, claudeModel), 429, "")
+	f.wantRefusal(t, f.generate(t, claudeModel), time.Minute, "every antigravity subscription login", "used up")
+}
+
+// Model names come from clients: a login holds at most maxModelHolds of them, dropping the ones
+// that end soonest, never a group's; and ended holds are deleted.
+func TestModelHoldsAreBoundedAndPruned(t *testing.T) {
+	t.Parallel()
+	f := newGroupFixture(t, "a", "b")
+	now := f.clk.now()
+	put := func(login string, holds ...hold) {
+		t.Helper()
+		if err := f.router.Hold(t.Context(), 1, f.logins[login].ID, holds, "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := func(login string) (n int, first string) {
+		t.Helper()
+		if err := f.d.Owner.QueryRow(t.Context(), `SELECT count(*), coalesce(min(name) FILTER (WHERE scope = 'model'), '')
+			FROM gateway_login_holds WHERE login_id = $1::uuid`, f.logins[login].ID).Scan(&n, &first); err != nil {
+			t.Fatal(err)
+		}
+		return n, first
+	}
+	put("b", modelHold("gemini-b", now.Add(time.Minute)))
+	put("a", hold{scope: holdGroup, name: "gemini", until: now.Add(time.Second), source: holdByMeter, window: "gemini/5h"})
+	for i := range maxModelHolds + 5 {
+		put("a", modelHold(fmt.Sprintf("gemini-%03d", i), now.Add(time.Hour+time.Duration(i)*time.Minute)))
+	}
+	if n, first := rows("a"); n != maxModelHolds+1 || first != "gemini-005" {
+		t.Fatalf("%d holds from %s, want the group's and the %d models that end last", n, first, maxModelHolds)
+	}
+	// A new hold is kept though it ends before every other.
+	put("a", modelHold("gemini-new", now.Add(time.Minute)))
+	if n, first := rows("a"); n != maxModelHolds+1 || first != "gemini-006" || !strings.Contains(f.heldOn(t, "a"), "gemini-new") {
+		t.Fatalf("%d holds from %s: %s", n, first, f.heldOn(t, "a"))
+	}
+	// Writing one on a login deletes its ended ones, and pruning everyone's.
+	f.clk.add(24 * time.Hour)
+	put("a", modelHold("gemini-later", f.clk.now().Add(time.Minute)))
+	if n, first := rows("a"); n != 1 || first != "gemini-later" {
+		t.Fatalf("%d holds from %s after a day, want the new one", n, first)
+	}
+	if err := f.router.PruneHolds(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := rows("a")
+	if b, _ := rows("b"); a != 1 || b != 0 {
+		t.Fatalf("after pruning a has %d and b %d, want 1 and 0", a, b)
+	}
 }
 
 // Until the server has run the migration that adds the holds' table, this gateway serves as if
@@ -354,7 +457,7 @@ func TestWholeLoginHoldsAndLongerHoldsStand(t *testing.T) {
 func TestTheGatewayServesBeforeTheHoldsMigration(t *testing.T) {
 	t.Parallel()
 	f := newGroupFixture(t, "a")
-	if _, err := f.d.Owner.Exec(t.Context(), `DROP TABLE gateway_login_group_holds CASCADE`); err != nil {
+	if _, err := f.d.Owner.Exec(t.Context(), `DROP TABLE gateway_login_holds CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	f.want(t, f.generate(t, claudeModel), 200, "a streamGenerateContent "+claudeModel)
@@ -367,6 +470,9 @@ func TestTheGatewayServesBeforeTheHoldsMigration(t *testing.T) {
 	f.want(t, f.call(t, "loadCodeAssist", `{}`), 200, "a loadCodeAssist")
 	if _, err := f.router.ClearCooling(t.Context(), 1, f.logins["a"].ID); err != nil {
 		t.Fatalf("clear: %v", err)
+	}
+	if err := f.router.PruneHolds(t.Context()); err != nil {
+		t.Fatalf("prune: %v", err)
 	}
 }
 
@@ -402,23 +508,44 @@ func TestAStalledRefusalStillFailsOver(t *testing.T) {
 	}
 }
 
-func TestNoLoginErrorNamesTheGroup(t *testing.T) {
+// The refusal names what keeps the request off every login: the group only when it is the group on
+// each, else the model; and says others work only where they do.
+func TestTheRefusalNamesWhatIsHeld(t *testing.T) {
 	t.Parallel()
 	at := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	const when = "2030-01-02T03:04:05Z"
+	type login struct {
+		by                 hold
+		cooling, groupHeld bool
+	}
+	model := login{by: modelHold(geminiModel, at)}
+	pause := login{by: hold{scope: holdModel, name: geminiModel, until: at, source: holdByDefault}}
+	group := login{by: hold{scope: holdGroup, name: "gemini", until: at, source: holdByMeter}, groupHeld: true}
+	later := func(l login) login { l.by.until = at.Add(time.Hour); return l }
+	whole := login{by: hold{until: at}, cooling: true}
+	gemini := RouteKey{Model: geminiModel, Group: "gemini"}
 	for _, c := range []struct {
-		e    NoLoginError
-		want []string
+		name   string
+		key    RouteKey
+		logins []login
+		want   string
 	}{
-		{NoLoginError{RetryAt: at, Group: "claude-gpt", Source: holdByMeter}, []string{"claude-gpt", "is used up", "2030-01-02T03:04:05Z", "other"}},
-		{NoLoginError{RetryAt: at, Group: "gemini", Source: holdByDefault}, []string{"gemini", "used up or rate-limited", "2030-01-02T03:04:05Z", "other"}},
-		{NoLoginError{RetryAt: at, Group: unknownGroup, Source: holdByDefault}, []string{"cannot tell", "2030-01-02T03:04:05Z"}},
-		{NoLoginError{RetryAt: at}, []string{"every antigravity subscription login is rate-limited until 2030-01-02T03:04:05Z"}},
+		{"model", gemini, []login{model}, "the model gemini-4-neon-medium of antigravity is used up or rate-limited on every login that could serve it, until " + when + ". Other models still work"},
+		{"model, for a default pause", gemini, []login{pause}, "the model gemini-4-neon-medium of antigravity is used up or rate-limited on every login that could serve it. Its reset time is not known: the gateway tries again at " + when + ". Other models still work"},
+		{"model, its group held for less", gemini, []login{{by: model.by, groupHeld: true}}, "the model gemini-4-neon-medium of antigravity is used up or rate-limited on every login that could serve it, until " + when + ". Models of other groups still work"},
+		{"group", gemini, []login{group, later(group)}, "the gemini model group of antigravity is used up on every login that could serve it, until " + when + ". Models of other groups still work"},
+		{"group on one, model on the other", gemini, []login{later(group), model}, "no antigravity login can serve the model gemini-4-neon-medium until " + when + ". Other models still work"},
+		{"group on one, the other cooling", gemini, []login{group, later(whole)}, "no antigravity login can serve the model gemini-4-neon-medium until " + when + ". Models of other groups still work"},
+		{"cooling", gemini, []login{whole}, "every antigravity subscription login is rate-limited until " + when},
+		{"no generation", RouteKey{}, []login{whole}, "every antigravity subscription login is rate-limited until " + when},
+		{"unknown", RouteKey{Model: unknownModel}, []login{pause}, "antigravity rate-limited a model the gateway cannot tell from the request; it refuses such requests until " + when},
 	} {
-		msg := c.e.refusal(antigravity)
-		for _, w := range c.want {
-			if !strings.Contains(msg, w) {
-				t.Errorf("%s: %q lacks %q", fmt.Sprint(c.e.Group), msg, w)
-			}
+		e := &NoLoginError{}
+		for _, l := range c.logins {
+			e.add(c.key, l.by, l.cooling, l.groupHeld)
+		}
+		if got := e.refusal(antigravity); got != c.want {
+			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
 		}
 	}
 }

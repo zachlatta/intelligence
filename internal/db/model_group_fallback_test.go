@@ -74,11 +74,14 @@ func TestStaleMeterFallback(t *testing.T) {
 	}
 	week := func(used float64, age string) window { return window{"7d", used, age, "3 days"} }
 	short := func(used float64, age string) window { return window{"5h", used, age, "1 hour"} }
+	poolWeek := func(used float64) []window {
+		return []window{{"pool/5h", 20, "1 hour", "1 hour"}, {"pool/7d", used, "1 minute", "3 days"}}
+	}
 	cases := []struct {
 		name    string
 		windows []window
 		fable   bool
-		pool    bool   // the member's own window is pool/7d
+		pool    bool   // the member's own window is pool/5h
 		also    string // SQL about login $1
 		want    string
 	}{
@@ -116,12 +119,18 @@ func TestStaleMeterFallback(t *testing.T) {
 			also: `INSERT INTO gateway_login_state(login_id,account_id,cooling_until) SELECT id,account_id,now()+interval '1 minute' FROM broker_provider_logins WHERE login=$1`},
 		{name: "cooled", windows: []window{week(20, "1 hour")}, want: fallbackReason,
 			also: `INSERT INTO gateway_login_state(login_id,account_id,cooling_until) SELECT id,account_id,now() FROM broker_provider_logins WHERE login=$1`},
-		{name: "its model group held", windows: []window{week(20, "1 hour"), {"pool/7d", 20, "1 hour", "3 days"}}, pool: true, want: staleReason,
-			also: `INSERT INTO gateway_login_group_holds(login_id,account_id,model_group,held_until,source) SELECT id,account_id,'pool',now()+interval '1 minute','default' FROM broker_provider_logins WHERE login=$1`},
-		{name: "another model group held", windows: []window{week(20, "1 hour"), {"pool/7d", 20, "1 hour", "3 days"}}, pool: true, want: fallbackReason,
-			also: `INSERT INTO gateway_login_group_holds(login_id,account_id,model_group,held_until,source) SELECT id,account_id,'other',now()+interval '1 minute','default' FROM broker_provider_logins WHERE login=$1`},
-		{name: "its model group's hold over", windows: []window{week(20, "1 hour"), {"pool/7d", 20, "1 hour", "3 days"}}, pool: true, want: fallbackReason,
-			also: `INSERT INTO gateway_login_group_holds(login_id,account_id,model_group,held_until,source) SELECT id,account_id,'pool',now(),'default' FROM broker_provider_logins WHERE login=$1`},
+		// The member's own window is the pool's 5 hours, so only a hold of the group says its week is used up.
+		{name: "group's week used up, not held", windows: poolWeek(100), pool: true, want: fallbackReason},
+		{name: "group held", windows: poolWeek(100), pool: true, want: staleReason,
+			also: `INSERT INTO gateway_login_holds(login_id,account_id,scope,name,held_until,source,window_id) SELECT id,account_id,'group','pool',now()+interval '1 hour','meter','pool/7d' FROM broker_provider_logins WHERE login=$1`},
+		{name: "group's hold no longer confirmed", windows: poolWeek(60), pool: true, want: fallbackReason,
+			also: `INSERT INTO gateway_login_holds(login_id,account_id,scope,name,held_until,source,window_id) SELECT id,account_id,'group','pool',now()+interval '1 hour','meter','pool/7d' FROM broker_provider_logins WHERE login=$1`},
+		{name: "group's hold over", windows: poolWeek(100), pool: true, want: fallbackReason,
+			also: `INSERT INTO gateway_login_holds(login_id,account_id,scope,name,held_until,source,window_id) SELECT id,account_id,'group','pool',now(),'meter','pool/7d' FROM broker_provider_logins WHERE login=$1`},
+		{name: "another group held", windows: poolWeek(100), pool: true, want: fallbackReason,
+			also: `INSERT INTO gateway_login_holds(login_id,account_id,scope,name,held_until,source,window_id) SELECT id,account_id,'group','other',now()+interval '1 hour','meter','pool/7d' FROM broker_provider_logins WHERE login=$1`},
+		{name: "only a model of the group held", windows: poolWeek(100), pool: true, want: fallbackReason,
+			also: `INSERT INTO gateway_login_holds(login_id,account_id,scope,name,held_until,source,window_id) SELECT id,account_id,'model','claude-opus-5-5',now()+interval '1 hour','upstream','' FROM broker_provider_logins WHERE login=$1`},
 		{name: "needs a new sign-in", windows: []window{week(20, "1 hour")}, want: "Login broken",
 			also: `UPDATE broker_provider_logins SET status='needs_enroll' WHERE login=$1`},
 		{name: "refresh failing", windows: []window{week(20, "1 hour")}, want: staleReason,
@@ -151,7 +160,7 @@ func TestStaleMeterFallback(t *testing.T) {
 			model, long = "claude-fable-5-2", "fable/7d"
 		}
 		if c.pool {
-			long = "pool/7d"
+			long = "pool/5h"
 		}
 		exec(`INSERT INTO model_group_members(account_id,group_id,position,provider,model,thinking,login,long_window)
 			SELECT 1,id,$1,'claude',$2,'',$3,$4 FROM model_groups`, i, model, login, long)

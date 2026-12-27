@@ -20,11 +20,11 @@ import (
 var gatewayTables = []string{
 	"run_credentials", "derived_credentials", "secret_events", "gateway_requests",
 	"gateway_login_state", "gateway_affinity", "gateway_egress", "gateway_budget_events", "gateway_revocations",
-	"gateway_login_group_holds",
+	"gateway_login_holds",
 }
 
 var gatewayViews = []string{"run_llm_usage", "workflow_llm_usage", "login_llm_usage_hourly", "gateway_health",
-	"gateway_token_budgets", "run_gateway_budgets", "gateway_group_holds"}
+	"gateway_token_budgets", "run_gateway_budgets", "gateway_holds"}
 
 type gatewayRows struct {
 	run, login, credential, gateway string
@@ -70,7 +70,7 @@ func seedGateway(t *testing.T, d dbtest.DB, id int64, name string) gatewayRows {
 		nil, id, r.run, host, r.login)
 	one(`INSERT INTO gateway_login_state (login_id, account_id, cooling_until, last_headers, last_seen_at)
 		VALUES ($1, $2, NULL, '{"anthropic-ratelimit-unified-5h-utilization":"0.2"}'::jsonb, now())`, nil, r.login, id)
-	one(`INSERT INTO gateway_login_group_holds (login_id, account_id, model_group, held_until, source) VALUES ($1, $2, 'gemini', now(), 'default')`, nil, r.login, id)
+	one(`INSERT INTO gateway_login_holds (login_id, account_id, scope, name, held_until, source) VALUES ($1, $2, 'model', 'gemini-x', now(), 'default')`, nil, r.login, id)
 	one(`INSERT INTO gateway_affinity (account_id, provider, run_id, session_key, login_id, expires_at)
 		VALUES ($1, 'claude', $2, 'session-1', $3, now() + interval '1 day')`, nil, id, r.run, r.login)
 	one(`INSERT INTO gateway_egress (account_id, run_id, host, host_sni, minute, bytes_up, bytes_down, connections)
@@ -343,23 +343,37 @@ func TestGatewayUsageViews(t *testing.T) {
 	if err := ann.QueryRow(ctx, `SELECT cooling FROM gateway_health WHERE login_id = $1`, r.login).Scan(&cooling); err != nil || !cooling {
 		t.Errorf("a cooling login reads cooling = %v (%v)", cooling, err)
 	}
-	groups := func() string {
+	holds := func() string {
 		t.Helper()
 		var s string
-		if err := ann.QueryRow(ctx, `SELECT coalesce(string_agg(g->>'group' || ' ' || (g->>'source'), ','), '')
-			FROM gateway_health, jsonb_array_elements(group_holds) g WHERE login_id = $1`, r.login).Scan(&s); err != nil {
+		if err := ann.QueryRow(ctx, `SELECT coalesce(string_agg(concat_ws(' ', g->>'scope', g->>'name', g->>'source'), ', '), '')
+			FROM gateway_health, jsonb_array_elements(holds) g WHERE login_id = $1`, r.login).Scan(&s); err != nil {
 			t.Fatal(err)
 		}
 		return s
 	}
-	if got := groups(); got != "" {
-		t.Errorf("an ended group hold shows as %q", got)
+	if got := holds(); got != "" {
+		t.Errorf("an ended hold shows as %q", got)
 	}
-	if _, err := d.Owner.Exec(ctx, `UPDATE gateway_login_group_holds SET held_until = now() + interval '5 minutes' WHERE login_id = $1`, r.login); err != nil {
-		t.Fatal(err)
+	for _, q := range []string{
+		`UPDATE gateway_login_holds SET held_until = now() + interval '5 minutes' WHERE login_id = $1`,
+		// No reading confirms this one, so it is not in force.
+		`INSERT INTO gateway_login_holds (login_id, account_id, scope, name, held_until, source, window_id)
+			SELECT id, account_id, 'group', 'gemini', now() + interval '1 hour', 'meter', 'gemini/5h' FROM broker_provider_logins WHERE id = $1`,
+	} {
+		if _, err := d.Owner.Exec(ctx, q, r.login); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := groups(); got != "gemini default" {
-		t.Errorf("gateway_health's group holds = %q", got)
+	if got := holds(); got != "model gemini-x default" {
+		t.Errorf("gateway_health's holds = %q", got)
+	}
+	// A group is held by the meter alone, and a model never is.
+	for _, bad := range []string{`'group', 'claude-gpt', now(), 'default', ''`, `'model', 'm', now(), 'meter', 'gemini/5h'`, `'group', 'claude-gpt', now(), 'meter', ''`} {
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO gateway_login_holds (login_id, account_id, scope, name, held_until, source, window_id)
+			SELECT id, account_id, `+bad+` FROM broker_provider_logins WHERE id = $1`, r.login); err == nil {
+			t.Errorf("a hold of %s was taken", bad)
+		}
 	}
 	if got := strings1(t, ann, fmt.Sprintf(`SELECT login FROM gateway_health WHERE login_id <> '%s'`, r.login)); len(got) != 0 {
 		t.Errorf("ann's gateway_health shows other logins %v", got)
