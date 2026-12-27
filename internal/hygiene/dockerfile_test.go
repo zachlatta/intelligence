@@ -133,7 +133,7 @@ func TestDockerTestStageRunsTheSlowestPackagesFirst(t *testing.T) {
 		t.Fatal("the test stage's go test does not name its slowest packages before ./...")
 	}
 	pkgs := strings.Fields(m[1])
-	for _, want := range []string{"./internal/web", "./internal/db"} {
+	for _, want := range []string{"./internal/web", "./internal/bot", "./internal/db"} {
 		if !slices.Contains(pkgs, want) {
 			t.Errorf("the test stage's go test does not start %s early", want)
 		}
@@ -233,7 +233,7 @@ func TestLocalRaceSuiteStartsSlowPackagesFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !regexp.MustCompile(`(?m)^TEST_PACKAGES := .*\./internal/web \./internal/web/browsertest .*\./internal/db .*\./\.\.\.$`).Match(data) ||
+	if !regexp.MustCompile(`(?m)^TEST_PACKAGES := .*\./internal/web \./internal/bot \./internal/web/browsertest .*\./internal/db .*\./\.\.\.$`).Match(data) ||
 		strings.Count(string(data), "go test $(GO_TEST_FLAGS) $(TEST_PACKAGES)") != 2 {
 		t.Error("both local race commands must use the complete, slowest-first package list")
 	}

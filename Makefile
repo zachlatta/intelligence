@@ -11,12 +11,12 @@
 #   GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12:      1287 MiB peak Go RSS (fastest, ~32s @ load 25)
 # The shared warm Postgres container adds about 2.1 GiB of databases on tmpfs for a suite's 72 slots;
 # dbtest drops what other migration versions left before it makes more.
-# When checks overlap, budget one package per two CPUs, up to six. Each package
+# When checks overlap, budget one package per two CPUs, up to twelve. Each package
 # can run many database tests at once. Small CI runners keep serial checks
-# and one package per CPU. Cap per-package parallelism at twelve.
+# and one package per CPU. Cap per-package parallelism at sixteen.
 NPROC := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-GO_TEST_P := $(shell n=$(NPROC); if [ "$$n" -ge 12 ]; then echo 6; elif [ "$$n" -ge 6 ]; then echo $$((n / 2)); else echo "$$n"; fi)
-GO_TEST_PARALLEL := $(shell if [ "$(NPROC)" -lt 12 ]; then echo "$(NPROC)"; else echo 12; fi)
+GO_TEST_P := $(shell n=$(NPROC); if [ "$$n" -ge 24 ]; then echo 12; elif [ "$$n" -ge 6 ]; then echo $$((n / 2)); else echo "$$n"; fi)
+GO_TEST_PARALLEL := $(shell if [ "$(NPROC)" -lt 16 ]; then echo "$(NPROC)"; else echo 16; fi)
 GO_TEST_ENV := GOGC=50 GOMEMLIMIT=384MiB
 GO_TEST_FLAGS = -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -parallel $(GO_TEST_PARALLEL) -timeout=30m
 # The heap limits are for the test binaries, but the compiler inherits go test's environment too:
@@ -47,7 +47,7 @@ test:
 # suite only on larger hosts. Make waits for both and propagates either failure.
 TEST_JOBS := $(shell if [ "$(NPROC)" -ge 6 ]; then echo 2; else echo 1; fi)
 # Start long packages first, as in the image build. Go deduplicates ./... .
-TEST_PACKAGES := ./internal/web ./internal/web/browsertest ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
+TEST_PACKAGES := ./internal/web ./internal/bot ./internal/web/browsertest ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
 # CI runs the race suite in shards, TEST_SHARD=2/4 the second of four (internal/testshard). Anywhere
 # else the suite is whole.
 TEST_SHARD_CMD = $(if $(TEST_SHARD),$(if $(CI),go run ./cmd/testshard $(TEST_SHARD),$(error TEST_SHARD runs part of the suite: it is for CI)))
@@ -81,8 +81,9 @@ fmt-vet:
 
 # Forced uncached full run (pre-land / CI): identical flags plus -count=1, and every check runs
 # (INTELLIGENCE_NO_SKIP: scripts/skip-unchanged never skips; CI never skips either).
-# Split the web race binary only for uncached runs on larger hosts.
-WEB_GROUPS := $(if $(filter 8 9 10 11 12,$(GO_TEST_PARALLEL)),2,1)
+# Split the web test binary only for uncached runs on larger hosts: Go's test cache shares one
+# -test.testlogfile across the parent binary, which two child processes would truncate concurrently.
+WEB_GROUPS := $(shell if [ "$(GO_TEST_PARALLEL)" -ge 8 ] 2>/dev/null; then echo 2; else echo 1; fi)
 test-full:
 	scripts/with-test-capacity env INTELLIGENCE_NO_SKIP=1 INTELLIGENCE_WEB_GROUPS=$(WEB_GROUPS) $(MAKE) -j$(TEST_JOBS) test-suite GO_TEST_FLAGS="$(GO_TEST_FLAGS) -count=1"
 

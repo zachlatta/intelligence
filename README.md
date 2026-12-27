@@ -10275,8 +10275,8 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   `make whatsnew-shot` and `scripts/with-test-capacity --package <command>`.
   A command that names every package (`./...`) is a full suite whatever it says. A running
   suite takes one of the two slots, so a host runs one suite and one package, or two packages, never
-  three heavy commands: `make test` bounds its concurrency and Go heap (`GOGC=50 GOMEMLIMIT=384MiB -p
-  6 -parallel 12`) for two at once. The heap limits are for the test programs: `-toolexec='env -u GOGC
+  three heavy commands: `make test` bounds its concurrency and Go heap (`GOGC=50 GOMEMLIMIT=384MiB`,
+  up to `-p 12 -parallel 16`) for two at once. The heap limits are for the test programs: `-toolexec='env -u GOGC
   -u GOMEMLIMIT'` takes them off the compiler, which would spend four times the CPU on `internal/web`.
   A suite that has the lock and lacks a slot gets the next one,
   ahead of the packages in line. Narrow tests with `-run` can run directly.

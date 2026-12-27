@@ -29,7 +29,9 @@ Read `README.md` first.
   PKG=./internal/whatsnew` (the shared warm Postgres, or ephemeral with
   `INTELLIGENCE_TEST_PG_EPHEMERAL=1`), or `scripts/with-test-capacity --package go test ...`. The whole
   web package and `internal/web/browsertest` are heavy: run them that way. Narrow package tests with
-  `-run` can run directly while iterating. Run `make test` before committing.
+  `-run` can run directly while iterating. Do not run 10–20x repeat loops over a whole package to
+  check for flakes: run `-run='^TestName$' -count=3` on the changed test instead. Run `make test`
+  before committing.
 - Run `make preflight` before you hand off (end a step, ask for review, push), and fix everything it
   reports: private strings in any outgoing commit, a missing What's New entry, a migration ordered
   before ones on `origin/main`, a stale `internal/web/dist`, a GNU-only option added to a shell
