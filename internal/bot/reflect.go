@@ -202,7 +202,7 @@ type ReflectDigest struct {
 	Since        time.Time
 	Messages     []Message         // the owner's, and the bot's replies to them, oldest first
 	MessagesMore int               // older ones left out
-	Work         []reflectEvidence // newest first
+	Work         []reflectEvidence // newest first within each priority, quiet summaries last
 	Channels     []reflectEvidence
 	Failures     []ReflectFailure
 }
@@ -267,21 +267,25 @@ func loadReflectDigest(ctx context.Context, tx pgx.Tx, b Bot) (*ReflectDigest, e
 }
 
 // reflectWork reads the result of the actual round, never a goal's current progress.
-// A quiet turn can have only a summary, a normal one only a reply. Owner chats
-// and posts in Channels have their own budgets.
+// Skip empty results before limiting. Quiet summaries get only the slots and
+// character budget left after other work, even when the quiet turns are newer.
 func reflectWork(ctx context.Context, tx pgx.Tx, b Bot, since time.Time) ([]reflectEvidence, error) {
-	rows, err := tx.Query(ctx, `SELECT t.finished_at, t.kind || ' turn ' || t.id || ', ' || t.outcome,
-		left(coalesce(
-			(SELECT e.summary FROM bot_goal_events e WHERE e.goal_id = t.goal_id AND e.turn_id = t.id AND e.bot_id = t.bot_id
+	rows, err := tx.Query(ctx, `WITH results AS (
+		SELECT t.id, t.finished_at, t.kind, t.outcome, coalesce(
+			(SELECT nullif(btrim(e.summary, $5), '') FROM bot_goal_events e WHERE e.goal_id = t.goal_id AND e.turn_id = t.id AND e.bot_id = t.bot_id
 				AND e.kind = 'checkpoint' AND e.created_at > $2 ORDER BY e.id DESC LIMIT 1),
-			nullif(t.summary, ''),
-			(SELECT m.body FROM bot_messages m WHERE m.turn_id = t.id AND m.bot_id = t.bot_id AND m.role = 'bot'
-				AND NOT m.ack AND m.created_at > $2 ORDER BY m.id DESC LIMIT 1), ''), $4)
+			nullif(btrim(t.summary, $5), ''),
+			(SELECT btrim(m.body, $5) FROM bot_messages m WHERE m.turn_id = t.id AND m.bot_id = t.bot_id AND m.role = 'bot'
+				AND NOT m.ack AND m.created_at > $2 ORDER BY m.id DESC LIMIT 1)) AS body
 		FROM bot_turns t WHERE t.bot_id = $1 AND t.status = 'succeeded' AND t.finished_at > $2
 			AND t.kind NOT IN ('reflect', 'comms')
 			AND (t.kind <> 'message' OR NOT EXISTS (SELECT 1 FROM bot_messages m
 				WHERE m.bot_id = t.bot_id AND m.turn_id = t.id AND `+ownerWroteSQL+`))
-		ORDER BY t.finished_at DESC, t.id DESC LIMIT $3`, b.ID, since, reflectWorkTurns, reflectEvidenceCap+1)
+		)
+		SELECT finished_at, kind || ' turn ' || id || ', ' || outcome, left(body, $4)
+		FROM results WHERE body <> ''
+		ORDER BY outcome = 'no_change', finished_at DESC, id DESC LIMIT $3`,
+		b.ID, since, reflectWorkTurns, reflectEvidenceCap+1, " \t\r\n\v\f")
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +368,7 @@ End with `+"`intelligence bot done --summary \"<what you changed, or no changes 
 `, in.Bot.Slug, in.Turn.ID, hostclient.BotSkillPath("<name>"))
 }
 
-// Keep whole records, newest first for selection, oldest first for reading.
+// Keep whole records in priority order and show the highest priority last.
 // Charge the rendered text so line breaks and attachment markers cannot inflate the prompt.
 func writeEvidence(t *strings.Builder, title string, items []reflectEvidence) {
 	if len(items) == 0 {

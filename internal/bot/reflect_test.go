@@ -648,6 +648,34 @@ func TestReflectionLearnsFromSuccessfulWorkWithoutChat(t *testing.T) {
 	}
 }
 
+func TestReflectionQuietTurnsLeaveRoomForWork(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.reflecting("helper")
+	goal := f.past(b, "goal", TurnSucceeded, "")
+	f.exec(`UPDATE bot_turns SET summary = 'Verified the export.' WHERE id = $1`, goal)
+	quiet := func(summary string) {
+		f.clock.Add(time.Minute)
+		id := f.past(b, "routine", TurnSucceeded, "")
+		f.exec(`UPDATE bot_turns SET outcome = 'no_change', summary = $2 WHERE id = $1`, id, summary)
+	}
+	for i := range reflectWorkTurns {
+		quiet(fmt.Sprintf("Quiet check %02d", i))
+	}
+	quiet(" \t\n ")
+	for range reflectWorkTurns {
+		quiet("")
+	}
+	f.pass()
+	id := f.wantReflections(b, 1, "after quiet routines")[0]
+	turn := asks(f.run(id, "agent-review").Prompt)
+	has(t, "reflection", turn, "> Verified the export.", fmt.Sprintf("> Quiet check %02d", reflectWorkTurns-1))
+	hasNot(t, "reflection", turn, "\n> \n", "Quiet check 00")
+	if n := strings.Count(turn, "> Quiet check "); n != reflectWorkTurns-1 {
+		t.Errorf("got %d quiet summaries, want %d filling the remaining slots", n, reflectWorkTurns-1)
+	}
+}
+
 func TestReflectionPromptIsBounded(t *testing.T) {
 	t.Parallel()
 	in := PromptInput{Bot: Bot{Slug: "helper", Runtime: RuntimePaseo}, Turn: Turn{ID: "t", Kind: KindReflect}, Files: map[string]string{}, Now: t0,
