@@ -164,8 +164,21 @@ func (e *Engine) quotaHold(ctx context.Context, tx pgx.Tx, r run) (bool, error) 
 	return true, e.waitQuota(ctx, tx, r, q, "waiting", "Checking the current step, workers and available models.")
 }
 
+// The owning bot wakes once per stall event. Wake it again when automatic
+// recovery stops and someone needs to inspect the run.
+func (r run) quotaWaitEvent(phase, why string) string {
+	if r.Status == Running || (phase == "held" && (r.Recovery == nil || r.Recovery.Phase != "held")) {
+		return "stalled"
+	}
+	if r.Recovery != nil && r.Recovery.Phase == phase && r.Recovery.Reason == why {
+		return ""
+	}
+	return "model_wait"
+}
+
 func (e *Engine) waitQuota(ctx context.Context, tx pgx.Tx, r run, q *quotaRecovery, phase, why string) error {
-	if q.Phase == phase && q.Reason == why {
+	kind := r.quotaWaitEvent(phase, why)
+	if kind == "" {
 		return nil
 	}
 	q.Phase, q.Reason = phase, why
@@ -177,11 +190,7 @@ func (e *Engine) waitQuota(ctx context.Context, tx pgx.Tx, r run, q *quotaRecove
  idle_since=NULL,idle_observation='',updated_at=$4 WHERE id=$1`, r.ID, reason, q, e.Now()); err != nil {
 		return err
 	}
-	// Each new stall wakes the owning bot once. Phase changes share that stall.
-	if r.Status == Running {
-		return e.event(ctx, tx, r, "stalled", ptr(r.Step), nil, reason)
-	}
-	return e.event(ctx, tx, r, "model_wait", ptr(r.Step), nil, reason)
+	return e.event(ctx, tx, r, kind, ptr(r.Step), nil, reason)
 }
 
 // The host can timestamp the completed CLI tool just after the server's
@@ -275,12 +284,16 @@ func loadQuotaCommand(ctx context.Context, tx pgx.Tx, r run) (quotaCommand, erro
 // Explicit Resume authorizes a checked continuation, never a new switch.
 // Only the watchdog can initiate archival within the evidence window.
 func (e *Engine) recheckQuota(ctx context.Context, tx pgx.Tx, r run, manual bool) error {
-	q := r.Recovery
+	// Keep the locked row's phase for waitQuota while the safety checks
+	// use the stage inferred from the command result.
+	saved := r
+	q := *r.Recovery
+	r.Recovery = &q
 	wait := func(phase, why string) error {
 		if manual {
 			return conflict("Orchestrator quota recovery: %s", why)
 		}
-		return e.waitQuota(ctx, tx, r, q, phase, why)
+		return e.waitQuota(ctx, tx, saved, &q, phase, why)
 	}
 	now := e.Now()
 	if r.Orchestrator != q.Old || r.Step != q.Step || r.Step < 0 || r.Step >= len(r.Def.Steps) {
@@ -494,7 +507,7 @@ func (e *Engine) recheckQuota(ctx context.Context, tx pgx.Tx, r run, manual bool
 		return err
 	}
 	q.Command, q.StageAt = c.ID, now
-	return e.waitQuota(ctx, tx, r, q, "creating", "Waiting for the replacement agent to be verified.")
+	return e.waitQuota(ctx, tx, saved, &q, "creating", "Waiting for the replacement agent to be verified.")
 }
 
 // Bind and queue the first turn atomically. Creation itself has no prompt.

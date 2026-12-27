@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -44,6 +45,58 @@ func (f *quotaRun) meter(used int) {
 func (f *quotaRun) operator() error {
 	f.report()
 	return f.e.Resume(f.t.Context(), 1, f.id)
+}
+
+func TestOrchestratorQuotaHeldWake(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"waiting", "direct"} {
+		t.Run(name, func(t *testing.T) {
+			f := newQuotaRun(t, true)
+			bots := bot.NewEngine(&bot.Store{DB: f.h.d.Owner, Now: f.clock.Now})
+			owner, err := bots.Store.Create(t.Context(), f.h.acct.ID, bot.Owner("owner"), bot.Spec{
+				Slug: "helper", Name: "Helper", Provider: "claude", Model: "claude-opus-5-5",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.exec("UPDATE workflow_runs SET owner_bot_id=$2, owner_bot_slug=$3 WHERE id=$1", f.id, owner.ID, owner.Slug)
+			check := func(phase string, want int) {
+				t.Helper()
+				f.pass()
+				f.phase(phase)
+				f.clock.Add(20 * time.Second) // let the bot's runs fall quiet
+				if err := bots.Pass(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if n := countRows(t, f.h.d, "SELECT count(*) FROM workflow_run_events WHERE run_id=$1 AND kind='stalled'", f.id); n != want {
+					t.Errorf("%s: %d stall events, want %d", phase, n, want)
+				}
+				if n := countRows(t, f.h.d, `SELECT count(DISTINCT m.id) FROM bot_run_wakes w
+					JOIN bot_messages m ON m.id=w.message_id AND m.bot_id=w.bot_id
+					JOIN workflow_run_events v ON v.id=w.event_id AND v.run_id=w.run_id
+					WHERE w.run_id=$1 AND w.bot_id=$2 AND w.kind='stalled' AND v.kind='stalled'`, f.id, owner.ID); n != want {
+					t.Errorf("%s: %d bot wakes, want %d", phase, n, want)
+				}
+			}
+			want := 1
+			if name == "direct" {
+				f.exec(`UPDATE workflow_runs SET orchestrator_recovery='{"phase":"resumed","old":"first"}' WHERE id=$1`, f.id)
+			} else {
+				check("waiting", 1)
+				check("waiting", 1) // pinned, still waiting for quota
+				if got := needsValue[string](t, f.h.d, "SELECT kind FROM workflow_run_events WHERE run_id=$1 ORDER BY id DESC LIMIT 1", f.id); got != "model_wait" {
+					t.Errorf("waiting again: got %s, want model_wait", got)
+				}
+				f.exec(`UPDATE workflow_runs SET orchestrator_recovery=jsonb_set(orchestrator_recovery,'{at}',to_jsonb($2::timestamptz))
+					WHERE id=$1`, f.id, f.clock.Now().Add(-25*time.Hour))
+				want = 2
+			}
+			check("held", want)
+			check("held", want)
+			f.exec(`UPDATE workflow_runs SET error='Still held', orchestrator_recovery=jsonb_set(orchestrator_recovery,'{reason}','"Still held"') WHERE id=$1`, f.id)
+			check("held", want)
+		})
+	}
 }
 
 func TestOrchestratorQuotaBeforeStoppedRecovery(t *testing.T) {

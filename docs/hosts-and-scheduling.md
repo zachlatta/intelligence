@@ -103,9 +103,11 @@ it, so that what they carry goes along with the retry.
 **Repeated provider exhaustion on Paseo.** For Antigravity's Claude/GPT pool the watchdog
 checks for two recent failed turns separated by a successful Intelligence continuation.
 The exact terminal warnings must agree with gateway refusals and fresh exhausted usage.
-The run becomes **Stalled** with a reason in `error` and a `model_wait` event. Read
-`workflow_runs.orchestrator_recovery` for the phase and command. Input and replies queue
-during this wait. Resume and other wakes cannot bypass it.
+The change from `running` to **Stalled** records the reason in `error` and writes
+one `stalled` event. Later phase changes write `model_wait`, except that entering
+`held` writes one more `stalled` event to wake the owning bot. Read
+`workflow_runs.orchestrator_recovery` for the phase and command. Input and replies
+queue during this wait. Resume and other wakes cannot bypass it.
 
 An explicit model stays pinned. Once both quota windows are freshly above reserve, the
 original eligible session can continue with its own context, including completed and
@@ -122,8 +124,7 @@ report and safety checks. Only after confirming archival can the watchdog create
 dormant agent on an eligible alternative in the same workspace. It verifies eligibility
 again before binding and prompting that agent at the saved step. Host-key requests
 to move the run, suggest models, record answers or record live checks then require
-the new agent's identity.
-Only that agent and its live descendants can fetch run secrets.
+the new agent's identity. Only that agent and its live descendants can fetch run secrets.
 
 After a day waiting, another exhaustion, a failed command or a handoff timeout, the
 phase becomes `held`. Inspect the command result, sessions and external outcomes,
