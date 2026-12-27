@@ -1,0 +1,8 @@
+{
+  "id": "android-restart-screen",
+  "released": "2026-12-29",
+  "title": "The Android app opens your page after a restart",
+  "summary": "When you open a page in the Android app while Intelligence is restarting, the app says so and opens the page by itself once it is back.",
+  "media": "android-restart-screen.png",
+  "mediaAlt": "The Android app says Intelligence is restarting, with the buttons Try again and Back."
+}
