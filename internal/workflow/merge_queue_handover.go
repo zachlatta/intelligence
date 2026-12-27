@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,25 +36,64 @@ type handover struct {
 	Item                             runner.PlanItem
 }
 
-func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
-	if serviceMoveFrom(ctx) || r.Orchestrator == "" || r.Orchestrator != callerAgentIDFrom(ctx) {
-		return "", conflict("Only the current orchestrator may hand over a train change.")
+// Keep the watchdog's continuation budget, but start a fresh idle interval
+// on progress. Record a pause separately so a resume cannot erase it.
+func (e *Engine) trainProgress(ctx context.Context, tx pgx.Tx, r run, paused bool) error {
+	var open bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_requests
+		WHERE run_id = $1 AND handover IS NOT NULL AND status = 'landing')`, r.ID).Scan(&open); err != nil || !open {
+		return err
+	}
+	if paused {
+		return e.event(ctx, tx, r, "train_paused", ptr(r.Step), nil, "The run paused after handing over its change.")
+	}
+	_, err := tx.Exec(ctx, "UPDATE workflow_runs SET idle_since = NULL WHERE id = $1", r.ID)
+	return err
+}
+
+// Lock settings before member runs, runs in ID order before their requests.
+// Discover the repository without a lock, then verify it under the run lock.
+func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string, m Move) (string, error) {
+	initial, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 AND r.host = $2", runID, host))
+	if err != nil {
+		return "", err
 	}
 	if len(e.trains) == 0 {
 		return "", conflict("Train releases are disabled.")
 	}
-	var origin string
-	if err := tx.QueryRow(ctx, `SELECT coalesce(max(origin_url),'') FROM host_repositories WHERE host=$1 AND directory=$2`, r.Host, r.Repo).Scan(&origin); err != nil {
+	k, err := e.workerRepo(ctx, tx, initial)
+	if err != nil {
 		return "", err
 	}
-	repo, _ := repoIdentity(r.Repo, r.Host, origin)
-	k := queueRepo{r.Account, repo}
 	a, ok := e.trains[k]
 	if !ok {
 		return "", conflict("No release authority for this repository.")
 	}
 	if err := queueEnabled(ctx, tx, k); err != nil {
 		return "", err
+	}
+	r, err := e.lockRun(ctx, tx, k.account, runID)
+	if err != nil {
+		return "", err
+	}
+	if r.Host != host {
+		return "", ErrNotFound
+	}
+	if current, err := e.workerRepo(ctx, tx, r); err != nil {
+		return "", err
+	} else if current != k {
+		return "", conflict("The run changed repositories.")
+	}
+	if serviceMoveFrom(ctx) || r.Orchestrator == "" || r.Orchestrator != callerAgentIDFrom(ctx) {
+		return "", conflict("Only the current orchestrator may hand over a train change.")
+	}
+	if m.Move != "land" || m.Paused {
+		return "", conflict("A train needs an active land step.")
+	}
+	if old, err := latestLandRequest(ctx, tx, r.ID); err != nil {
+		return "", err
+	} else if old != nil && old.open() {
+		return "", conflict("A land is already in progress.")
 	}
 	line, err := e.queueLine(ctx, tx, k)
 	if err != nil {
@@ -74,11 +115,6 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, r run, m Move) (str
 		return "", err
 	} else if status != "" {
 		return "", conflict("%s", msg)
-	}
-	if old, err := latestLandRequest(ctx, tx, r.ID); err != nil {
-		return "", err
-	} else if old != nil && old.open() {
-		return "", conflict("A land is already in progress.")
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO repo_land_requests(account_id,run_id,repo,step,sha,requested_at,status,handover,detail)
  VALUES($1,$2,$3,$4,$5,$6,'landing',$7,'waiting for train assembly')`, r.Account, r.ID, k.repo, r.Step, h.Item.Sha, e.Now(), h); err != nil {
@@ -114,10 +150,27 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 		return h, conflict("Run ended (%s).", r.Status)
 	case paused:
 		return h, conflict("Run paused.")
+	case r.Status == WaitingQuota:
+		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for model quota."}
 	case r.Status != Running:
 		return h, conflict("Run status changed to %s.", r.Status)
 	case !onLandStep(r) || r.Def.Steps[r.Step].Kind != KindStep:
 		return h, conflict("No active landing step.")
+	}
+	if wait, err := hasOpenModelWait(ctx, tx, r.ID); err != nil {
+		return h, err
+	} else if wait {
+		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for model quota."}
+	}
+	if moving, err := goingHome(ctx, tx, r); err != nil {
+		return h, err
+	} else if moving {
+		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for the run to return from its devbox."}
+	}
+	if box, err := IsDevbox(ctx, tx, r.Host); err != nil {
+		return h, err
+	} else if box {
+		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for a permanent run host."}
 	}
 	for _, c := range line {
 		if c.run != r.ID {
@@ -128,9 +181,6 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 		}
 		if c.change != nil {
 			h.Item = c.item
-			if len(h.Item.Patch) == 0 {
-				h.Item.Patch = nil
-			}
 			h.Change = *c.change
 			break
 		}
@@ -138,21 +188,39 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 	if h.Change == 0 || h.Item.Sha == "" {
 		return h, conflict("No current signed change in this repository.")
 	}
+	// PatchIDs omits built outputs and summarizes oversized changes. The
+	// host also checks the actual changed paths before assembly and push.
+	if len(h.Item.Patch) == 0 {
+		return h, conflict("Missing signed file list. Land the ordinary way.")
+	}
+	for _, entry := range h.Item.Patch {
+		_, path, ok := strings.Cut(entry, " ")
+		if !ok || path == "" || strings.HasPrefix(path, "(") && strings.HasSuffix(path, " files)") {
+			return h, conflict("Incomplete signed file list. Land the ordinary way.")
+		}
+		if path == runner.EnvironmentFile {
+			return h, conflict("%s", runner.EnvironmentLandReason)
+		}
+	}
 	if head := a.head(ctx, r.ID); head == "" {
 		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for a clean checkout report."}
 	} else if head != h.Item.Sha {
 		return h, conflict("Change edited after sign-off.")
 	}
 	var sign int
-	err := tx.QueryRow(ctx, `SELECT c.step,c.approved_event_id,
- (SELECT coalesce(max(id),0) FROM workflow_run_events e WHERE e.run_id=r.id AND (e.to_step IS NOT NULL OR e.kind IN ('stalled','status','denied','ask')))
- FROM workflow_runs r JOIN signoff_changes c ON c.run_id=r.id
- JOIN workflow_run_events approved ON approved.run_id=r.id AND approved.id=c.approved_event_id AND approved.step=c.step
- WHERE r.id=$1 AND c.id=$2 AND r.status='running' AND r.finished_at IS NULL AND r.paused_at IS NULL
- AND r.step=$3 AND c.created_at>$4 AND c.approved_at>$4 AND approved.at>$4
- AND approved.kind IN ('signoff_approved','signoff_auto')
- AND EXISTS(SELECT 1 FROM workflow_run_events x WHERE x.run_id=r.id AND x.to_step=r.step AND x.kind='next' AND x.id>approved.id)
- FOR UPDATE OF c`, r.ID, h.Change, r.Step, a.since).Scan(&sign, &h.Approval, &h.Entry)
+	err := tx.QueryRow(ctx, `SELECT c.step, c.approved_event_id,
+		(SELECT coalesce(max(id), 0) FROM workflow_run_events e
+		 WHERE e.run_id = r.id AND ((e.to_step IS NOT NULL AND e.to_step IS DISTINCT FROM e.step)
+		   OR e.kind IN ('train_paused', 'denied', 'ask', 'next', 'back', 'skip', 'done', 'fail', 'cancel',
+		                 'signoff_approved', 'signoff_auto')))
+		FROM workflow_runs r JOIN signoff_changes c ON c.run_id = r.id
+		JOIN workflow_run_events approved ON approved.run_id = r.id AND approved.id = c.approved_event_id AND approved.step = c.step
+		WHERE r.id = $1 AND c.id = $2 AND r.status = 'running' AND r.finished_at IS NULL AND r.paused_at IS NULL
+		  AND r.step = $3 AND c.created_at > $4 AND c.approved_at > $4 AND approved.at > $4
+		  AND approved.kind IN ('signoff_approved', 'signoff_auto')
+		  AND EXISTS (SELECT 1 FROM workflow_run_events x WHERE x.run_id = r.id AND x.to_step = r.step
+		              AND x.kind = 'next' AND x.id > approved.id)
+		FOR UPDATE OF c`, r.ID, h.Change, r.Step, a.since).Scan(&sign, &h.Approval, &h.Entry)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return h, conflict("No fresh sign-off and active landing step.")
 	}
@@ -247,10 +315,36 @@ type trainRequest struct {
 // must account for the entire build, even if a request has disappeared.
 func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority, t releaseTrain) ([]runner.PlanItem, error) {
 	assembling := t.Phase == "assembling"
-	rows, err := tx.Query(ctx, `SELECT q.id,q.run_id::text,q.sha,coalesce(q.lease_id::text,''),q.step,q.handover
- FROM repo_land_requests q LEFT JOIN repo_queue_items i ON i.run_id=q.run_id
- WHERE q.account_id=$1 AND q.repo=$2 AND q.handover IS NOT NULL AND q.status='landing'
- AND (q.train_id=$3 OR (q.train_id IS NULL AND $4)) ORDER BY i.priority_rank NULLS LAST,q.id LIMIT $5 FOR UPDATE OF q`, k.account, k.repo, t.ID, assembling && t.Attempt == 1, maxQueueItems)
+	const candidates = ` FROM repo_land_requests q LEFT JOIN repo_queue_items i ON i.run_id = q.run_id
+		WHERE q.account_id = $1 AND q.repo = $2 AND q.handover IS NOT NULL AND q.status = 'landing'
+		  AND (q.train_id = $3 OR (q.train_id IS NULL AND $4))`
+	args := []any{k.account, k.repo, t.ID, assembling && t.Attempt == 1}
+	rows, err := tx.Query(ctx, "SELECT q.id, q.run_id::text"+candidates+
+		" ORDER BY i.priority_rank NULLS LAST, q.id LIMIT $5", append(args, maxQueueItems)...)
+	if err != nil {
+		return nil, err
+	}
+	type candidate struct {
+		ID    int64
+		RunID string
+	}
+	selected, err := pgx.CollectRows(rows, pgx.RowToStructByPos[candidate])
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(selected, func(x, y candidate) int { return strings.Compare(x.RunID, y.RunID) })
+	ids := make([]int64, 0, len(selected))
+	runs := make(map[string]run, len(selected))
+	for _, q := range selected {
+		r, err := e.lockRun(ctx, tx, k.account, q.RunID)
+		if err != nil {
+			return nil, err
+		}
+		runs[q.RunID] = r
+		ids = append(ids, q.ID)
+	}
+	rows, err = tx.Query(ctx, `SELECT q.id, q.run_id::text, q.sha, coalesce(q.lease_id::text, ''), q.step, q.handover`+
+		candidates+" AND q.id = ANY($5) ORDER BY i.priority_rank NULLS LAST, q.id FOR UPDATE OF q", append(args, ids)...)
 	if err != nil {
 		return nil, err
 	}
@@ -267,15 +361,13 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 			return nil, conflict("Stored train requests do not match the build.")
 		}
 	}
-	runs := make([]run, len(requests))
-	for i, q := range requests {
+	for _, q := range requests {
+		if _, ok := runs[q.RunID]; !ok {
+			return nil, conflict("The request changed runs.")
+		}
 		if !assembling && (q.SHA != expected[q.RunID].Sha || q.Lease != t.Lease ||
 			q.Saved.Item.RunID != q.RunID || q.Saved.Step != q.Step || q.Saved.Item.Sha != q.SHA) {
 			return nil, conflict("Stored request does not match the train.")
-		}
-		runs[i], err = e.lockRun(ctx, tx, k.account, q.RunID)
-		if err != nil {
-			return nil, err
 		}
 	}
 	line, err := e.queueLine(ctx, tx, k)
@@ -284,8 +376,8 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 	}
 	var items []runner.PlanItem
 	var waiting *Refusal
-	for i, q := range requests {
-		current, err := trainEligibility(ctx, tx, a, k, runs[i], line)
+	for _, q := range requests {
+		current, err := trainEligibility(ctx, tx, a, k, runs[q.RunID], line)
 		var refusal *Refusal
 		var why string
 		switch {
@@ -294,7 +386,7 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 				return nil, err
 			}
 			if refusal.HostNotReady {
-				// This checkout belongs to one run. Leave its handover open
+				// This wait belongs to one run. Leave its handover open
 				// for a later assembly without tying up the other members.
 				if _, err := tx.Exec(ctx, `UPDATE repo_land_requests
  SET train_id=NULL,lease_id=NULL,started_at=NULL,detail=$2 WHERE id=$1 AND status='landing'

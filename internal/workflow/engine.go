@@ -1830,20 +1830,17 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		if err := lockQueue(ctx, tx, host); err != nil {
 			return err
 		}
+		if m.Train {
+			var err error
+			msg, err = e.handToTrain(ctx, tx, host, runID, m)
+			return err
+		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 FOR UPDATE OF r", runID))
 		if err != nil {
 			return err
 		}
 		if r.Host != host {
 			return ErrNotFound
-		}
-		if m.Train {
-			// No ordinary move, wake or branch transfer precedes authorization.
-			if m.Move != "land" || m.Paused || r.Status != Running || !onLandStep(r) {
-				return conflict("A train needs an active land step.")
-			}
-			msg, err = e.handToTrain(ctx, tx, r, m)
-			return err
 		}
 		if r.Status == Stalled {
 			// Move validation below shares this transaction: an invalid move rolls
@@ -2023,6 +2020,11 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if m.Paused {
 			text += " · paused"
 			saved += " The run shows as paused until it reports again without --paused, moves or is told to go on."
+		}
+		if len(e.trains) != 0 && onLandStep(r) {
+			if err := e.trainProgress(ctx, tx, r, m.Paused); err != nil {
+				return "", err
+			}
 		}
 		return saved, e.event(ctx, tx, r, "status", nil, nil, text)
 	}

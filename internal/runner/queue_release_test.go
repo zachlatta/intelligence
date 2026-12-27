@@ -21,6 +21,44 @@ func releaseRig(t *testing.T, suite string) (*planRig, TrainHost) {
 	return g, TrainHost{Dir: g.dir, Remote: g.remote, Name: "builder", Rules: rules, Bundle: func(_ context.Context, id string) (string, error) { return g.files[id], nil }}
 }
 
+func TestReleaseRefusesEnvironmentFile(t *testing.T) {
+	t.Parallel()
+	g, h := releaseRig(t, "true")
+	g.signed("setup", map[string]string{EnvironmentFile: "version: 1\n"})
+	g.items[0].Patch = nil // the host must inspect the actual change too
+	g.signed("ordinary", map[string]string{"one": "a"})
+	b, err := h.Assemble(t.Context(), g.items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Out) != 1 || b.Out[0].RunID != g.items[0].RunID || b.Out[0].Why != EnvironmentLandReason ||
+		len(b.Train.Items) != 1 || b.Train.Items[0].RunID != g.items[1].RunID {
+		t.Fatalf("unexpected assembly: %+v", b)
+	}
+	setup := PlannedTrain{Base: g.items[0].Base, Tip: g.items[0].Sha}
+	if _, _, err := h.commands(t.Context(), setup); err == nil || !strings.Contains(err.Error(), EnvironmentFile) || !strings.Contains(err.Error(), "ordinary way") {
+		t.Fatalf("expected the assembled range to require ordinary land, got %v", err)
+	}
+}
+
+func TestPlanKeepsEnvironmentFileSolo(t *testing.T) {
+	t.Parallel()
+	// Even a repository that requests land mode can be planned in shadow.
+	for _, mode := range []string{QueueShadow, QueueLand} {
+		t.Run(mode, func(t *testing.T) {
+			g := newPlanRig(t, map[string]string{QueueFile: "mode " + mode + "\nsolo .intelligence/ # repository policy\n"})
+			g.signed("setup", map[string]string{EnvironmentFile: "version: 1\n"})
+			g.signed("ordinary", map[string]string{"one": "a"})
+			res := g.plan(nil)
+			wantCars(t, res, 0, 1)
+			wantCars(t, res, 1, 2)
+			if len(res.Out) != 0 || res.Trains[0].SoloWhy != "repository policy (.intelligence/)" {
+				t.Fatalf("expected a solo plan for the signed setup change: %+v", res)
+			}
+		})
+	}
+}
+
 func TestReleaseExactGreen(t *testing.T) {
 	t.Parallel()
 	g, h := releaseRig(t, "test -f one")
@@ -74,6 +112,10 @@ func TestReleaseExactGreen(t *testing.T) {
 	revert, err := h.TakeBack(ctx, build, build.Train.Items[0].RunID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	const identity = "Intelligence <intelligence@local>"
+	if got := gitT(t, h.repo(), "show", "-s", "--format=%an <%ae> %cn <%ce>", revert); got != identity+" "+identity {
+		t.Fatalf("revert identity: %s", got)
 	}
 	paths := gitT(t, h.repo(), "diff", "--name-only", build.Train.Tip, revert)
 	if paths != "one" || g.remoteMain() != build.Train.Tip {

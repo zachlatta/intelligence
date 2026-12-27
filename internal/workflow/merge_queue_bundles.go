@@ -54,11 +54,15 @@ type ChangeBundleUpload struct {
 var ErrNoBundleStore = errors.New("handing over commits is not configured on this server (RUN_CHECKPOINTS_S3_*)")
 
 // bundleRun is run runID, live and V1, if host runs it: only its own machine hands over its commits.
-func bundleRun(ctx context.Context, tx pgx.Tx, account int64, host, runID string) (run, error) {
+func bundleRun(ctx context.Context, tx pgx.Tx, account int64, host, runID string, lock bool) (run, error) {
 	if !uuidRe.MatchString(runID) {
 		return run{}, ErrNotFound
 	}
-	r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 AND r.account_id = $2 FOR UPDATE OF r", runID, account))
+	q := runSelect + "WHERE r.id = $1 AND r.account_id = $2"
+	if lock {
+		q += " FOR UPDATE OF r"
+	}
+	r, err := scanRun(tx.QueryRow(ctx, q, runID, account))
 	switch {
 	case err != nil:
 		return r, err
@@ -85,9 +89,40 @@ func (e *Engine) StartChangeBundle(ctx context.Context, account int64, host, run
 		return out, bad("a bundle has 1 byte to %d MiB", runner.MaxChangeBundle>>20)
 	}
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		r, err := bundleRun(ctx, tx, account, host, runID)
+		// Discover the queue before locking the run, as for land handover.
+		initial, err := bundleRun(ctx, tx, account, host, runID, false)
 		if err != nil {
 			return err
+		}
+		address := func(r run) (string, error) {
+			var origin string
+			if err := tx.QueryRow(ctx, `SELECT coalesce(max(origin_url), '') FROM host_repositories WHERE host = $1 AND directory = $2`, r.Host, r.Repo).Scan(&origin); err != nil {
+				return "", err
+			}
+			repo, ok := remoteKey(origin)
+			if !ok {
+				return "", conflict("this run's repository has no address the merge queue knows it by")
+			}
+			return repo, nil
+		}
+		repo, err := address(initial)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO repo_queue_settings (account_id, repo) VALUES ($1, $2) ON CONFLICT DO NOTHING`, account, repo); err != nil {
+			return err
+		}
+		if _, err := readQueueSettings(ctx, tx, queueRepo{account, repo}); err != nil {
+			return err
+		}
+		r, err := bundleRun(ctx, tx, account, host, runID, true)
+		if err != nil {
+			return err
+		}
+		if current, err := address(r); err != nil {
+			return err
+		} else if current != repo {
+			return conflict("the run changed repositories")
 		}
 		var signed bool
 		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT sha = $2 FROM signoff_changes WHERE run_id = $1 ORDER BY id DESC LIMIT 1), false)`, r.ID, q.Head).Scan(&signed); err != nil {
@@ -95,17 +130,6 @@ func (e *Engine) StartChangeBundle(ctx context.Context, account int64, host, run
 		}
 		if !signed {
 			return conflict("%s is not the commit this run asked its sign-off for", shortSha(q.Head))
-		}
-		var origin string
-		if err := tx.QueryRow(ctx, `SELECT coalesce(max(origin_url), '') FROM host_repositories WHERE host = $1 AND directory = $2`, r.Host, r.Repo).Scan(&origin); err != nil {
-			return err
-		}
-		repo, ok := remoteKey(origin)
-		if !ok {
-			return conflict("this run's repository has no address the merge queue knows it by")
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO repo_queue_settings (account_id, repo) VALUES ($1, $2) ON CONFLICT DO NOTHING`, account, repo); err != nil {
-			return err
 		}
 		err = tx.QueryRow(ctx, `SELECT id::text FROM repo_change_bundles WHERE run_id = $1 AND head = $2 AND sha256 = $3 AND uploaded_at IS NOT NULL AND deleted_at IS NULL AND expires_at > $4`,
 			r.ID, q.Head, q.SHA256, e.Now()).Scan(&out.ID)
@@ -143,7 +167,7 @@ func (e *Engine) FinishChangeBundle(ctx context.Context, account int64, host, ru
 	var key, repo string
 	var size int64
 	find := func(tx pgx.Tx) error {
-		if _, err := bundleRun(ctx, tx, account, host, runID); err != nil {
+		if _, err := bundleRun(ctx, tx, account, host, runID, true); err != nil {
 			return err
 		}
 		err := tx.QueryRow(ctx, `SELECT object_key, size_bytes, repo FROM repo_change_bundles WHERE id = $1 AND run_id = $2 AND host = $3 AND deleted_at IS NULL`, id, runID, host).Scan(&key, &size, &repo)

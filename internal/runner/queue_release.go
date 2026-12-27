@@ -19,6 +19,9 @@ import (
 // server's independently pinned policy. No deployed host has a release adapter.
 const ReleaseFile = ".intelligence/release.json"
 
+// Only the ordinary land service can authorize a change to the setup file.
+const EnvironmentLandReason = "Changes to " + EnvironmentFile + " must land the ordinary way, without --train."
+
 type ReleaseRules struct {
 	Branch, Lane, Watch                     string
 	Hosts, Schema, Ancestors                []string
@@ -70,7 +73,8 @@ func (p TrainProof) Green(b TrainBuild) bool {
 
 func (h TrainHost) repo() string { return queueRepoDir(h.Dir, h.Remote) }
 func (h TrainHost) env() []string {
-	return []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=file", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_COMMITTER_NAME=Builder", "GIT_COMMITTER_EMAIL=builder@example.com", "GIT_AUTHOR_NAME=Builder", "GIT_AUTHOR_EMAIL=builder@example.com"}
+	return queueIdentity([]string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_ALLOW_PROTOCOL=file", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1"})
 }
 
 // Current verifies the actual target and protections on every observation.
@@ -172,7 +176,7 @@ func (h TrainHost) Assemble(ctx context.Context, items []PlanItem) (TrainBuild, 
 		return b, errors.New("no changes or bundle reader")
 	}
 	q := PlanRequest{Remote: h.Remote, Branch: h.Rules.Branch, Items: items}
-	res, err := PlanQueue(ctx, q, PlanOptions{Dir: h.Dir, Env: h.env(), Bundle: h.Bundle, schema: h.Rules.Schema, migrations: h.Rules.Migrations, migrationOrder: h.Rules.MigrationOrder, Rebase: func(ctx context.Context, env []string, dir, head, onto string) (RebaseResult, error) {
+	rebase := func(ctx context.Context, env []string, dir, head, onto string) (RebaseResult, error) {
 		if _, err := git(ctx, env, dir, "checkout", "-q", "--detach", "--force", head); err != nil {
 			return RebaseResult{}, err
 		}
@@ -185,7 +189,11 @@ func (h TrainHost) Assemble(ctx context.Context, items []PlanItem) (TrainBuild, 
 		}
 		r, err := ontoBase(ctx, env, dir, onto, head, merges, RebaseOptions{ListAt: base})
 		return RebaseResult{Head: r.Head, Conflicts: r.Conflict}, err
-	}})
+	}
+	res, err := PlanQueue(ctx, q, PlanOptions{
+		Dir: h.Dir, Env: h.env(), Bundle: h.Bundle, Rebase: rebase,
+		release: true, schema: h.Rules.Schema, migrations: h.Rules.Migrations, migrationOrder: h.Rules.MigrationOrder,
+	})
 	if err != nil {
 		return b, err
 	}
@@ -221,6 +229,9 @@ func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, [
 	files, err := changedPaths(ctx, h.env(), h.repo(), t.Base, t.Tip)
 	if err != nil {
 		return nil, nil, err
+	}
+	if slices.Contains(files, EnvironmentFile) {
+		return nil, nil, errors.New("train changes " + EnvironmentFile + ", which must land the ordinary way")
 	}
 	if len(files) == 0 {
 		return nil, nil, errors.New("empty train")
@@ -310,7 +321,10 @@ func (h TrainHost) CheckRange(ctx context.Context, b TrainBuild) error {
 		return errors.New("not a fast-forward")
 	}
 	checks, post, err := h.commands(ctx, b.Train)
-	if err != nil || !slices.Equal(checks, b.Checks) || !slices.Equal(post, b.Post) {
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(checks, b.Checks) || !slices.Equal(post, b.Post) {
 		return errors.New("release checks changed")
 	}
 	return nil

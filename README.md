@@ -501,12 +501,13 @@ The hierarchy is hosts > workspaces > agents:
   `workflow_runs.repo_url` (a V2 run's canonical repository, `github.com/<owner>/<repo>`, written
   with its `repo` when it starts or its finder chooses; NULL for V1 runs, whose `repo` stays the
   checkout's directory, and for a V2 run with no GitHub repository), `repo_land_leases` (the per-repository
-  land lease: the run that holds it, when it was taken, its expiry and its release; at most one
-  unreleased lease per repository; the land service writes it) and `secret_github_tokens` (each
-  installation token the broker minted, beside its `derived_credentials` row: repository, profile
-  `read` or `land`, installation, permissions, land lease and expiry, and the token itself only
-  sealed with `BROKER_SEALING_KEY` until it is deleted upstream, then NULL; a check refuses the
-  `workflows`, `administration` and `secrets` permissions and `actions:write`).
+  land lease, its acquisition, expiry and release times, with at most one unreleased lease per repository).
+  Only a container lease has a broker-authorized `run_id`. A worktree reservation uses `worker_run_id`
+  and a train uses `train_id`. Neither grants a run a write token. For each installation token the
+  broker mints, `secret_github_tokens` records the repository, profile (`read` or `land`), installation,
+  permissions, land lease and expiry alongside the `derived_credentials` row. It stores the token
+  sealed with `BROKER_SEALING_KEY` until deletion upstream, then NULL. A check refuses the
+  `workflows`, `administration` and `secrets` permissions and `actions:write`.
 - Approved changes and holds: `signoff_changes` (what each sign-off ask showed, its approval and its
   hold), `land_checks` (each commit about to land against the approved change) and the view
   `land_approvals` (the approval each run lands on).
@@ -6361,6 +6362,11 @@ did before (Approved changes and holds, above; Land service (V2)).
 - **Alone in a train.** A change goes alone when its owner asked (`intelligence workflow ask --solo
   '<why>'` at the sign-off), when it changes a `solo` path, when its migration deletes rows, or when
   taking it back conflicts. The page says which.
+  This repository isolates migrations, access and credential handling, approval and landing code,
+  and the checks that judge a train. In mixed directories the list names individual files and
+  filename patterns. An edit to a shared engine, server, runner or command entry point can still
+  travel with other changes. Review what the edit does and request `--solo` at sign-off if it
+  changes access, secret handling, approvals, push authority or the checks themselves.
 - **The next train** is planned on top of the current one. What fits in neither waits.
 - **When it plans.** As the line changes, and every ten minutes if the base branch moved. The plan
   that stands is shown until the next one is made, without the changes that are no longer signed. A plan
@@ -6388,6 +6394,35 @@ days), `repo_queue_settings`, `repo_queue_items`, `repo_queue_events` and `repo_
 ```sql
 SELECT train, place, title, state, why FROM repo_merge_queue ORDER BY train NULLS LAST, place;
 ```
+
+##### Releases (off)
+
+No production server has train release authority. The server refuses
+`intelligence workflow land --run <id> --train`. Even if both queue settings say `land`, the
+queue only plans. A repository file, an existing approval or the release of a hold cannot turn
+releases on. Ordinary landing still uses the existing commands.
+
+Release authority would bind an account and repository to a trusted host and a policy pinned
+by the service. The base branch would also need `mode land` and a matching
+`.intelligence/release.json`. Its fields specify the default `Branch`, allowed `Hosts`, shared
+deployment `Lane`, required `Ancestors`, `Schema` patterns, `Migrations` directories and
+`MigrationOrder` (`timestamp` or `timestamp-legacy`). The policy must name all four commands.
+Every release runs `Preflight`, `Suite` and `Docker`. Schema changes also run `Compatibility`. Deployment needs `CI` checks,
+`Conditional` path-to-check mappings, `Health`, `BotStart`, additional `Post` checks and a
+positive `Watch` duration such as `5m`.
+
+Only the current orchestrator at the active land step could hand over a clean, freshly signed
+change. Changes to `.intelligence/environment.yaml` must land the ordinary way. Progress reports
+keep the request alive. A pause or a new approval ends the old handover. A temporary quota or
+host wait leaves the request open while eligible changes rebuild and repeat their checks.
+
+Read `repo_land_requests.handover` and `train_id` alongside `repo_merge_trains.release_phase`.
+Assembly, testing and any failure triage precede a ready train. The service reserves the lease
+and rechecks the members, reviews, stop setting and exact passing receipt before sending.
+An uncertain push keeps the lease until the outcome is established. A delivered train stays
+under verification during deployment and the watch. Observation gaps restart the watch.
+A failure stops the queue and holds the lease for owner review. See the queue settings API
+for recovery. A successful watch closes the train and releases the lease.
 
 #### Model groups
 
@@ -9971,7 +10006,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   mapping is required for every submitted slug when saving `mode` with grants. A missing or stale
   ID returns 409. Reload before retrying. An unknown slug returns 400. A standalone grant change
   without `mode` or `botIds` explicitly grants rights to the current holders of the submitted names.
-- To resolve a held land lease for a repository with release authority, the owner must stop the queue,
+- Lease recovery requires the release authority described under Releases (off). The owner must stop the queue,
   stop all senders and inspect the protected branch. Send a separate `POST /api/queue/settings`
   with `{"repo", "resolveLease", "observedTip", "sendersDrained": true, "resolution"}` giving the
   lease UUID, observed commit SHA and a reason. The server checks the tip and refuses an active

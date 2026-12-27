@@ -52,6 +52,7 @@ The agents of a workflow run move it with these, on the run's host:
                                        its AGENTS.md) needs --test, its normal test command: land runs it on the rebased
                                        commit and decides nothing until it has. A V2 run (no --test): the land service lands the run's commit (one run of a repository
                                        at a time: rebase, recheck, compare, public checks, push); it says where it stands
+  land      --run <id> --train           hand this signed change to the land service. Train releases are disabled, so this is refused.
   checks    [--test '<command>']        before a V1 run's sign-off, in its worktree, with everything committed: runs the
                                        repository's checks and records a pass there, for this commit on its base with these
                                        commands. land takes that pass and does not run them again; it takes no approval, and

@@ -76,6 +76,11 @@ func (t releaseTrain) abort(ctx context.Context, tx pgx.Tx, why string, again bo
 // Commit observations independently, even if later preparation fails.
 func (e *Engine) pollTrains(ctx context.Context, k queueRepo, a trainAuthority) error {
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		if _, err := readQueueSettings(ctx, tx, k); errors.Is(err, ErrNotFound) {
+			return nil
+		} else if err != nil {
+			return err
+		}
 		rows, err := tx.Query(ctx, `SELECT `+releaseColumns+` FROM repo_merge_trains WHERE account_id=$1 AND repo=$2 AND state='releasing'
  AND release_phase IN ('reserved','pushing','uncertain','deploying','watching') FOR UPDATE SKIP LOCKED`, k.account, k.repo)
 		if err != nil {
@@ -119,6 +124,13 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))`, fmt.Sprintf("prepare:%d:%s", k.account, k.repo)).Scan(&ok); err != nil || !ok {
 			return err
 		}
+		settings, err := readQueueSettings(ctx, tx, k)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 		rows, err := tx.Query(ctx, `SELECT `+releaseColumns+` FROM repo_merge_trains WHERE account_id=$1 AND repo=$2 AND state='releasing' AND release_phase IN ('assembling','testing','checking','triage','ready','stopped') ORDER BY created_at,id FOR UPDATE`, k.account, k.repo)
 		if err != nil {
 			return err
@@ -130,10 +142,7 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 		if slices.ContainsFunc(active, func(t releaseTrain) bool { return t.Phase == "stopped" }) {
 			return nil
 		}
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_queue_settings WHERE account_id=$1 AND repo=$2 AND NOT stopped AND mode='land' AND file_mode='land')`, k.account, k.repo).Scan(&ok); err != nil {
-			return err
-		}
-		if !ok {
+		if settings.stopped || settings.mode != runner.QueueLand || settings.fileMode != runner.QueueLand {
 			if err := cancelTrainRequests(ctx, tx, e.Now(), "release disabled or stopped", "account_id=$3 AND repo=$4 AND handover IS NOT NULL AND train_id IS NULL", k.account, k.repo); err != nil {
 				return err
 			}
@@ -330,6 +339,9 @@ func (e *Engine) armTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAu
 func (e *Engine) beginTrainPush(ctx context.Context, k queueRepo, a trainAuthority, id string) (releaseTrain, error) {
 	var send releaseTrain
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		if _, err := readQueueSettings(ctx, tx, k); err != nil {
+			return err
+		}
 		rows, err := tx.Query(ctx, `SELECT `+releaseColumns+` FROM repo_merge_trains WHERE account_id=$1 AND repo=$2 AND id=$3 AND release_phase='reserved' AND state='releasing' FOR UPDATE`, k.account, k.repo, id)
 		if err != nil {
 			return err
@@ -435,6 +447,9 @@ func (e *Engine) runTrainJob(a trainAuthority, k queueRepo, job trainCheck) {
 	ctx, finish := context.WithTimeout(context.WithoutCancel(work), 10*time.Second)
 	defer finish()
 	if saveErr := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		if _, err := readQueueSettings(ctx, tx, k); err != nil {
+			return err
+		}
 		now := e.Now()
 		var valid bool
 		if scan := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_merge_trains WHERE id=$1 AND release_phase='checking' AND release_epoch=$2 AND release_until>$3 FOR UPDATE)`, t.ID, job.epoch, now).Scan(&valid); scan != nil || !valid {

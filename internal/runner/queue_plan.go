@@ -201,6 +201,7 @@ type PlanOptions struct {
 	migrationOrder string
 	migrations     []string // literal migration directories on the pinned base
 	schema         []string // additional paths requiring isolated compatibility checks on release
+	release        bool     // only TrainHost.Assemble, independent of the repository's requested mode
 
 	takeBack func(ctx context.Context, env []string, repo, tip, from, to string) ([]string, error) // tests; nil: revertConflicts
 }
@@ -271,8 +272,7 @@ func PlanQueue(ctx context.Context, q PlanRequest, o PlanOptions) (PlanResult, e
 		return res, nil
 	}
 	// From here on no login and no configuration of the host's is needed, nor its hooks and filters.
-	env := withEnv(netEnv, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true",
-		"GIT_COMMITTER_NAME=Intelligence", "GIT_COMMITTER_EMAIL=intelligence@local")
+	env := queueIdentity(withEnv(netEnv, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true"))
 	cfg, err := queueConfigAt(ctx, env, repo, res.Base)
 	res.Mode = cfg.Mode
 	if res.NoFile = errors.Is(err, errNoQueueFile); err != nil && !res.NoFile {
@@ -293,6 +293,13 @@ func PlanQueue(ctx context.Context, q PlanRequest, o PlanOptions) (PlanResult, e
 	}
 	_, _ = git(ctx, env, repo, "gc", "--auto", "-q")
 	return res, nil
+}
+
+// Git keeps the original authors on rebase. Supply the service identity
+// for the committer and for new commits such as merges and reverts.
+func queueIdentity(env []string) []string {
+	return withEnv(env, "GIT_AUTHOR_NAME=Intelligence", "GIT_AUTHOR_EMAIL=intelligence@local",
+		"GIT_COMMITTER_NAME=Intelligence", "GIT_COMMITTER_EMAIL=intelligence@local")
 }
 
 type planner struct {
@@ -469,6 +476,9 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 	}
 	if w.files, err = changedPaths(ctx, p.env, p.repo, w.base, it.Sha); err != nil {
 		return w, nil, err
+	}
+	if p.o.release && slices.Contains(w.files, EnvironmentFile) {
+		return out(PlanChanged, "%s", EnvironmentLandReason)
 	}
 	// Bound expanded migrations before asking Git for the signed patch.
 	policy := migrationPolicy{roots: p.o.migrations, schema: p.o.schema, orderName: p.o.migrationOrder}
@@ -722,7 +732,6 @@ func rebaseChange(ctx context.Context, env []string, dir, commit, onto string) (
 			return RebaseResult{}, err
 		}
 		how = []string{"merge", "-q", "--no-edit", "--no-ff", commit}
-		env = withEnv(env, "GIT_AUTHOR_NAME=Intelligence", "GIT_AUTHOR_EMAIL=intelligence@local")
 	}
 	if out, rerr := gitOutput(ctx, env, dir, append([]string{"-c", "core.hooksPath=/dev/null"}, how...)...); rerr != nil {
 		files, _ := gitPaths(ctx, env, dir, "diff", "-z", "--name-only", "--diff-filter=U")

@@ -129,7 +129,12 @@ func (g *releaseRig) add(folder, name, body string) string {
  VALUES(1,$1,1,'builder','task','in','running',1,$2,$3,now(),now(),'operator') RETURNING id::text`, g.wf, folder, runtime)
 	g.heads[id] = sha
 	event := g.one(`INSERT INTO workflow_run_events(run_id,account_id,at,kind,step,text) VALUES($1,1,now(),'signoff_approved',0,'') RETURNING id::text`, id)
-	g.exec("INSERT INTO signoff_changes(account_id,run_id,step,sha,base,created_at,approved_at,approved_event_id) VALUES(1,$1,0,$2,$3,now(),now(),$4::text::bigint)", id, sha, base, event)
+	patch, err := runner.PatchIDs(t.Context(), []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"}, dir, base, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.exec(`INSERT INTO signoff_changes(account_id, run_id, step, sha, base, created_at, approved_at, approved_event_id, patch)
+		VALUES (1, $1, 0, $2, $3, now(), now(), $4::text::bigint, $5)`, id, sha, base, event, patch)
 	g.exec("INSERT INTO workflow_run_events(run_id,account_id,at,kind,step,to_step,text) VALUES($1,1,now(),'next',0,1,'')", id)
 	sum := fmt.Sprintf("%x", sha256.Sum256(b))
 	var bundle string
@@ -634,6 +639,9 @@ func (g *releaseRig) reserve() string {
 	ctx := g.t.Context()
 	e := g.engine()
 	if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
+		if _, err := readQueueSettings(ctx, tx, g.k); err != nil {
+			return err
+		}
 		rows, err := tx.Query(ctx, "SELECT "+releaseColumns+" FROM repo_merge_trains WHERE release_phase='ready' FOR UPDATE")
 		if err != nil {
 			return err
@@ -1186,5 +1194,291 @@ func TestTrainOwnerResolution(t *testing.T) {
 				t.Fatal("lane stayed wedged")
 			}
 		})
+	}
+}
+
+func (g *releaseRig) progress(id string, paused bool) {
+	g.t.Helper()
+	m := Move{Move: "status", Now: "Waiting for the changes to pass their checks", Paused: paused}
+	if paused {
+		m.WaitingOn = "owner"
+	}
+	ctx := WithCallerAgentID(g.t.Context(), "operator")
+	if _, err := g.engine().MoveRun(ctx, "builder", id, m); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+func TestTrainProgress(t *testing.T) {
+	t.Parallel()
+	for _, watch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("watch=%t", watch), func(t *testing.T) {
+			t.Parallel()
+			g := releaseFixture(t, "true")
+			id := g.add("first", "one", "a")
+			g.hand(id)
+			if watch {
+				g.exec("INSERT INTO workspaces(host, id) VALUES ('builder', 'work')")
+				g.exec("INSERT INTO agents(host, id, workspace_id, status) VALUES ('builder', 'operator', 'work', 'idle')")
+				g.exec("UPDATE hosts SET report_received_at = $1, last_seen = $1", g.now)
+				if err := g.engine().ReconcileStalls(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				// Without progress the next pass would exhaust the two continuations.
+				g.exec(`INSERT INTO workflow_run_continuations(run_id, account_id, event_id, attempt, created_at)
+					SELECT run_id, 1, event_id, n, now() FROM workflow_run_latest_transition
+					CROSS JOIN generate_series(1, 2) n WHERE run_id = $1`, id)
+				g.exec("UPDATE workflow_runs SET idle_since = now() - interval '15 minutes'")
+			}
+			g.progress(id, false)
+			if watch {
+				if err := g.engine().ReconcileStalls(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if g.one("SELECT status FROM workflow_runs WHERE idle_since >= $1 AND stall_checked_at IS NOT NULL", g.now) != Running {
+					t.Fatal("progress did not restart the idle interval")
+				}
+			}
+			g.until("ready")
+			train := g.reserve()
+			g.progress(id, false)
+			if err := g.engine().dispatchTrain(t.Context(), g.k, g.a, train); err != nil {
+				t.Fatal(err)
+			}
+			if g.tip() == g.base {
+				t.Fatal("progress invalidated the handover")
+			}
+			g.wantCompleteChecks(1)
+		})
+	}
+}
+
+func TestTrainVisitEnds(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"pause", "denied", "ask", "back", "next", "skip", "done", "fail", "cancel", "signoff_approved", "signoff_auto", "step"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			g := releaseFixture(t, "true")
+			id := g.add("first", "one", "a")
+			g.hand(id)
+			switch kind {
+			case "pause":
+				g.progress(id, true)
+				g.progress(id, false)
+			case "step":
+				g.exec("UPDATE workflow_runs SET step = 0 WHERE id = $1", id)
+			default:
+				g.exec(`INSERT INTO workflow_run_events(run_id, account_id, kind, step, at, text)
+					VALUES ($1, 1, $2, 0, now(), '')`, id, kind)
+			}
+			g.until("assembling")
+			g.tick()
+			if g.one("SELECT status FROM repo_land_requests") != landCanceled || g.tip() != g.base {
+				t.Fatal("the previous handover survived", kind)
+			}
+		})
+	}
+}
+
+func TestTrainMemberWaits(t *testing.T) {
+	t.Parallel()
+	for _, cause := range []string{"model", "waiting_quota", "returned", "landing", "scheduled_landing", "unmarked"} {
+		for _, phase := range []string{"ready", "reserved"} {
+			t.Run(cause+"/"+phase, func(t *testing.T) {
+				t.Parallel()
+				g := releaseFixture(t, "true")
+				first := g.add("first", "one", "a")
+				id := g.add("second", "two", "b")
+				g.exec(`INSERT INTO hosts(stream_id, name, client_version, last_seen, connected, projects)
+					SELECT gen_random_uuid(), 'other', client_version, last_seen, connected, projects FROM hosts WHERE name = 'builder'`)
+				g.exec("INSERT INTO host_keys(host, account_id, key_hash, created_at) VALUES ('other', 1, 'other', now())")
+				g.exec("UPDATE workflow_runs SET host = 'other' WHERE id = $1", id)
+				g.exec("UPDATE repo_change_bundles SET host = 'other' WHERE run_id = $1", id)
+				g.exec("INSERT INTO model_groups(account_id, name, token) VALUES (1, 'Review', 'review_model')")
+				setWait := func(wait bool) {
+					switch cause {
+					case "model":
+						if wait {
+							g.exec(`INSERT INTO workflow_model_waits(account_id, run_id, host, step, group_id, token, since, last_checked_at)
+								SELECT 1, $1, 'other', 1, id, token, now(), now() FROM model_groups WHERE token = 'review_model'`, id)
+						} else {
+							g.exec("UPDATE workflow_model_waits SET resolved_at = now(), resolved_reason = 'available'")
+						}
+					case "waiting_quota":
+						status := Running
+						if wait {
+							status = WaitingQuota
+						}
+						g.exec("UPDATE workflow_runs SET status = $2 WHERE id = $1", id, status)
+					default:
+						mark := ""
+						if wait && cause != "unmarked" {
+							mark = cause
+						}
+						g.exec("UPDATE hosts SET ephemeral = $1 WHERE name = 'other'", wait)
+						g.exec("UPDATE workflow_runs SET burst_barred = $2 WHERE id = $1", id, mark)
+					}
+				}
+				ask := func() error {
+					ctx := WithCallerAgentID(t.Context(), "operator")
+					_, err := g.engine().MoveRun(ctx, "other", id, Move{Move: "land", Train: true, Change: &SignoffChange{Head: g.heads[id]}})
+					return err
+				}
+				want := "return from its devbox"
+				switch cause {
+				case "model", "waiting_quota":
+					want = "model quota"
+				case "unmarked":
+					want = "permanent run host"
+				}
+				setWait(true)
+				if err := ask(); err == nil || !strings.Contains(err.Error(), want) || g.one("SELECT count(*)::text FROM repo_land_requests") != "0" {
+					t.Fatalf("expected refusal for %s, got %v", cause, err)
+				}
+				setWait(false)
+				g.hand(first)
+				if err := ask(); err != nil {
+					t.Fatal(err)
+				}
+				const saved = "SELECT id::text || handover::text FROM repo_land_requests WHERE run_id = $1"
+				before := g.one(saved, id)
+				g.until("ready")
+				var train string
+				if phase == "reserved" {
+					train = g.reserve()
+				}
+				setWait(true)
+				if train == "" {
+					g.tick()
+				} else if err := g.engine().dispatchTrain(t.Context(), g.k, g.a, train); err != nil {
+					t.Fatal(err)
+				}
+				if g.tip() != g.base || g.one(`SELECT status FROM repo_land_requests
+					WHERE run_id = $1 AND train_id IS NULL AND lease_id IS NULL AND finished_at IS NULL`, id) != "landing" {
+					t.Fatal("the wait lost the handover or allowed a push")
+				}
+				if detail := g.one("SELECT detail FROM repo_land_requests WHERE run_id = $1", id); !strings.Contains(detail, want) {
+					t.Fatalf("expected wait for %s, got %s", cause, detail)
+				}
+				g.until("watching")
+				g.watchTicks()
+				if g.one("SELECT status FROM repo_land_requests WHERE run_id = $1", first) != landLanded ||
+					g.git(g.a.host.Remote, "ls-tree", "--name-only", "HEAD", "--", "one", "two") != "one" {
+					t.Fatal("the eligible member did not land alone")
+				}
+				setWait(false)
+				g.until("watching")
+				g.watchTicks()
+				if g.one(saved, id) != before || g.one("SELECT status FROM repo_land_requests WHERE run_id = $1", id) != landLanded {
+					t.Fatal("the original handover did not resume")
+				}
+			})
+		}
+	}
+}
+
+func TestTrainEnvironmentChange(t *testing.T) {
+	t.Parallel()
+	for _, folder := range []string{"first", "container"} {
+		t.Run(folder, func(t *testing.T) {
+			g := releaseFixture(t, "true")
+			id := g.add(folder, runner.EnvironmentFile, "version: 1\n")
+			if err := g.ask(id); err == nil || !strings.Contains(err.Error(), runner.EnvironmentFile) || !strings.Contains(err.Error(), "ordinary") {
+				t.Fatalf("expected ordinary landing instructions, got %v", err)
+			}
+			if g.one("SELECT count(*)::text FROM repo_land_requests") != "0" {
+				t.Fatal("queued an environment change")
+			}
+		})
+	}
+	t.Run("recheck", func(t *testing.T) {
+		g := releaseFixture(t, "true")
+		id := g.add("first", "one", "a")
+		g.hand(id)
+		g.until("ready")
+		g.exec("UPDATE signoff_changes SET patch = ARRAY[repeat('a', 40) || ' ' || $1::text] WHERE run_id = $2", runner.EnvironmentFile, id)
+		g.tick()
+		if detail := g.one("SELECT detail FROM repo_land_requests WHERE status = 'canceled'"); !strings.Contains(detail, runner.EnvironmentFile) || g.tip() != g.base {
+			t.Fatalf("expected setup change refusal before dispatch, got %s", detail)
+		}
+	})
+}
+
+func TestTrainStopDuringHandover(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "true")
+	id := g.add("first", "one", "a")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	// Hold the run while the handover locks settings. A concurrent stop
+	// cannot pass the handover, even before the latter acquires the run.
+	gate, err := g.p.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gate.Rollback(context.Background()) }()
+	if _, err := gate.Exec(ctx, "SELECT id FROM workflow_runs WHERE id = $1 FOR UPDATE", id); err != nil {
+		t.Fatal(err)
+	}
+	e := g.engine()
+	handed, stopped := make(chan error, 1), make(chan error, 1)
+	var holder int
+	if err := gate.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&holder); err != nil {
+		t.Fatal(err)
+	}
+	waitLocked := func(done <-chan error, blocker int) int {
+		t.Helper()
+		for {
+			var pid int
+			if err := g.p.QueryRow(ctx, `SELECT coalesce(min(pid), 0) FROM pg_stat_activity
+				WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))`, blocker).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			if pid != 0 {
+				return pid
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("returned before acquiring locks: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	go func() {
+		_, err := e.MoveRun(WithCallerAgentID(ctx, "operator"), "builder", id, Move{Move: "land", Train: true, Change: &SignoffChange{Head: g.heads[id]}})
+		handed <- err
+	}()
+	handoverPID := waitLocked(handed, holder)
+	go func() {
+		stopped <- e.StopQueue(ctx, QueueActor{Account: 1, Username: "owner"}, g.k.repo, true, "hold")
+	}()
+	waitLocked(stopped, handoverPID)
+	if err := gate.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-handed; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	g.tick()
+	if g.tip() != g.base || g.one("SELECT status FROM repo_land_requests") != landCanceled {
+		t.Fatal("stop did not fence the handover")
+	}
+}
+
+func TestTrainWithoutQueueSettings(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "true")
+	g.exec("DELETE FROM repo_queue_settings WHERE account_id = $1 AND repo = $2", g.k.account, g.k.repo)
+	g.tick()
+	g.tick()
+	if g.one("SELECT count(*)::text FROM repo_queue_settings") != "0" ||
+		g.one("SELECT count(*)::text FROM repo_merge_trains") != "0" ||
+		g.one("SELECT count(*)::text FROM repo_land_leases") != "0" || g.tip() != g.base {
+		t.Fatal("reconciliation started a release without queue settings")
 	}
 }

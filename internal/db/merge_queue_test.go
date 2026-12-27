@@ -228,8 +228,44 @@ func TestTrainPriorLandContract(t *testing.T) {
 	const repo = "example.com/group/app"
 	f.exec("INSERT INTO repo_queue_settings(account_id,repo,mode) VALUES(1,$1,'land')", repo)
 	f.exec("INSERT INTO repo_merge_trains(account_id,repo,mode,state,created_at) VALUES(1,$1,'shadow','assembling',now())", repo)
-	f.exec("UPDATE repo_merge_trains SET state='planned'")
-	f.exec("UPDATE repo_merge_trains SET state='dropped',ended_at=now()")
+	for _, phase := range []any{nil, "misspelled", "closed"} {
+		if _, err := d.Owner.Exec(ctx, "UPDATE repo_merge_trains SET state = 'releasing', mode = 'land', release_phase = $1", phase); err == nil {
+			t.Fatalf("accepted active release with phase %v", phase)
+		}
+	}
+	for _, phase := range []string{"assembling", "testing", "checking", "triage", "ready", "reserved", "pushing", "uncertain", "deploying", "watching", "stopped"} {
+		f.exec("UPDATE repo_merge_trains SET state = 'releasing', mode = 'land', release_phase = $1", phase)
+	}
+	f.exec("UPDATE repo_merge_trains SET state = 'superseded', ended_at = now(), release_phase = 'closed'")
+	for _, phase := range []string{"blocked", "restarted"} {
+		f.exec("UPDATE repo_merge_trains SET state = 'failed', release_phase = $1", phase)
+	}
+	for table, columns := range map[string][]string{
+		"repo_queue_settings": {"stop_bot_ids", "reorder_bot_ids"},
+		"repo_land_leases":    {"train_id", "worker_run_id", "worker_base", "worker_head", "release_lane"},
+		"repo_land_requests":  {"handover", "train_id"},
+		"repo_merge_trains": {
+			"release_phase", "release_epoch", "release_until", "release_build", "release_proof", "release_lane",
+			"release_attempt", "watch_since", "watch_last", "release_samples", "release_lease",
+		},
+	} {
+		for _, column := range columns {
+			if f.text(`SELECT coalesce(col_description(attrelid, attnum), '') FROM pg_attribute
+				WHERE attrelid = $1::text::regclass AND attname = $2`, table, column) == "" {
+				t.Errorf("missing comment for %s.%s", table, column)
+			}
+		}
+	}
+	for _, table := range []string{"repo_land_leases", "repo_land_requests"} {
+		if f.text(`SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a
+			ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+			WHERE i.indrelid = $1::text::regclass AND i.indisvalid AND a.attname = 'train_id')::text`, table) != "true" {
+			t.Errorf("no index on %s.train_id", table)
+		}
+	}
+	f.exec("INSERT INTO repo_merge_trains(account_id,repo,mode,state,created_at) VALUES(1,$1,'shadow','assembling',now())", repo)
+	f.exec("UPDATE repo_merge_trains SET state='planned' WHERE state = 'assembling'")
+	f.exec("UPDATE repo_merge_trains SET state='dropped',ended_at=now() WHERE state = 'planned'")
 	f.exec("INSERT INTO repo_land_requests(account_id,run_id,repo,step,sha,attested,requested_at) VALUES(1,$1,$2,2,repeat('a',40),'',now())", id, repo)
 	if f.text("SELECT status FROM repo_land_requests WHERE handover IS NULL AND train_id IS NULL") != "waiting" {
 		t.Fatal("legacy request converted")
