@@ -206,12 +206,13 @@ func TestABotNoHostCanRunSaysSoAndStartsOnceOneCan(t *testing.T) {
 			t.Fatalf("%d suggestions and %d starts left behind", n, f.starts())
 		}
 
-		// Every host going away meanwhile does not lose why.
+		// Every host going away meanwhile is what it waits for then: it says that, and no more what the last try met.
 		f.exec(`UPDATE hosts SET connected = false`)
 		f.clock.Add(turn.StartRetryAt.Sub(f.clock.Now()))
 		f.pass()
-		turn, _ = f.turn(m.TurnID)
-		check(turn)
+		if turn, _ = f.turn(m.TurnID); turn.Status != TurnQueued || turn.StartFailures != 1 || !strings.HasPrefix(turn.Error, couldNotStart+ErrNoHost.Msg+": ") || strings.Contains(turn.Error, "can run the bot's model") {
+			t.Fatalf("with every host gone, turn = %+v", turn)
+		}
 
 		f.exec(`UPDATE hosts SET connected = true`)
 		f.exec(`UPDATE hosts SET providers = $1 WHERE name = 'always-on-c'`, []byte(testCatalog))
