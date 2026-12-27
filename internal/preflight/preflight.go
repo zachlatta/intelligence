@@ -9,7 +9,8 @@
 //     its own (internal/whatsnew/entries/<id>.json) is well formed; a new entry's demo is in
 //     internal/whatsnew/media and under 1.5 MiB.
 //   - migrations: a new migration is well named and orders after every migration on the base,
-//     which production has applied already; no migration on the base is renamed or deleted.
+//     which production has applied already; no migration on the base is renamed or deleted; and
+//     the version before it can serve while it runs, or it says that the deploy must restart.
 //   - bundle: when the browser scripts' sources change, internal/web/dist matches a fresh build.
 //   - busybox: the lines the branch adds to shell scripts a Go test runs use no GNU-only option
 //     that BusyBox, which the Dockerfile's test stage runs the tests with, rejects.
@@ -37,7 +38,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/hygiene"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/whatsnew/notes"
 )
 
@@ -776,6 +779,31 @@ const migrationsDir = "internal/db/migrations"
 // are closed.
 var migrationName = regexp.MustCompile(`^([0-9]{8}T[0-9]{4})_([a-z0-9]+(?:_[a-z0-9]+)*)\.sql$`)
 
+// checkOverlap refuses a migration that the version before it cannot live with while a deploy has both
+// running, unless its file says how to deploy it (db.DeployMark). It judges only the ones the branch
+// adds, each with those before it: one may change what another of the branch made.
+func checkOverlap(o Options, added []string, res *Result) error {
+	var before []string
+	for _, name := range added {
+		b, err := os.ReadFile(filepath.Join(o.Root, filepath.FromSlash(migrationsDir), name))
+		if err != nil {
+			return err
+		}
+		sql := string(b)
+		why := runner.OverlapProblems(sql, before...)
+		before = append(before, sql)
+		if mode, _ := db.DeployMark(sql); mode != "" || why == "" {
+			continue
+		}
+		res.Problems = append(res.Problems, Problem{Check: CheckMigrations, Where: migrationsDir + "/" + name,
+			Reason: "the version before it still serves while a deploy migrates, and may not live with this: " + why,
+			Fix: "only add, and do slow work outside the migration; what goes away goes in a later change, once nothing uses it. " +
+				"If it must be so, add the line `-- deploy: restart (<why>)`: the server then stops answering while that deploy migrates. " +
+				"If this check is wrong about it, add `-- deploy: overlap (<why the old version is safe>)`."})
+	}
+	return nil
+}
+
 // checkMigrations compares the working tree's migrations with base's, which production has
 // applied, and with mergeBase's, the ones the branch started from (and so may not rename or delete).
 func checkMigrations(g gitRunner, o Options, mergeBase string) (Result, error) {
@@ -838,6 +866,11 @@ func checkMigrations(g gitRunner, o Options, mergeBase string) (Result, error) {
 			res.Problems = append(res.Problems, Problem{Check: CheckMigrations, Where: p,
 				Reason: fmt.Sprintf("orders before %s, which is on %s and applied in production already, so it would run out of order", newest, o.Base),
 				Fix:    fmt.Sprintf("it has not landed, so rename it to the current UTC time: git mv %s %s/%s_%s.sql", p, migrationsDir, stamp, m[2])})
+		}
+	}
+	if len(res.Problems) == 0 {
+		if err := checkOverlap(o, added, &res); err != nil {
+			return res, err
 		}
 	}
 	var gone []string

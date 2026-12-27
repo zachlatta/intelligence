@@ -539,10 +539,87 @@ func TestMigrationsComparesWithMainThatMovedOn(t *testing.T) {
 
 func TestMigrationsPassesNewerOne(t *testing.T) {
 	r := newRepo(t)
-	r.write("internal/db/migrations/20261129T1200_gadgets.sql", "SELECT 1;\n")
+	r.write("internal/db/migrations/20261129T1200_gadgets.sql", "CREATE TABLE gadgets (id bigint PRIMARY KEY);\n")
 	r.write("internal/db/migrations/.notes", "ignored by embed\n")
 	r.commit("add gadgets")
 	wantOK(t, run(t, r.opts()), CheckMigrations)
+}
+
+// The server before a deploy still answers while the new one migrates, so a migration it cannot live
+// with, or that would keep its requests waiting, is refused until the file says how to deploy it.
+func TestMigrationsRefusesOneTheOldServerCannotLiveWith(t *testing.T) {
+	const file = "internal/db/migrations/20261129T1200_gadgets.sql"
+	for _, tt := range []struct{ name, sql, want string }{
+		{"adds only", "ALTER TABLE widgets ADD COLUMN colour text;\nCREATE INDEX widgets_colour ON widgets (colour);\n", ""},
+		{"takes a column away", "ALTER TABLE widgets DROP COLUMN name;\n", "DROP COLUMN on widgets"},
+		{"takes a constraint away", "ALTER TABLE widgets DROP CONSTRAINT widgets_name_key;\n", "DROP CONSTRAINT on widgets"},
+		{"makes a default unique", "ALTER TABLE widgets ADD COLUMN slot int NOT NULL DEFAULT 0;\nCREATE UNIQUE INDEX widgets_slot ON widgets (name, slot);\n", "a UNIQUE index on widgets"},
+		{"makes a new column unique", "ALTER TABLE widgets ADD COLUMN slot int;\nCREATE UNIQUE INDEX widgets_slot ON widgets (name, slot);\n", ""},
+		{"locks a large table", "CREATE INDEX entries_kind ON transcript_entries (kind);\n", "locks transcript_entries"},
+		{"says to restart", "-- deploy: restart (the old version reads name)\nALTER TABLE widgets DROP COLUMN name;\n", ""},
+		{"says it may overlap", "-- deploy: overlap (nothing has read name since the last release)\nALTER TABLE widgets DROP COLUMN name;\n", ""},
+		{"gives no reason", "-- deploy: restart\nALTER TABLE widgets DROP COLUMN name;\n", "DROP COLUMN on widgets"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newRepo(t)
+			r.write(file, tt.sql)
+			r.commit("add gadgets")
+			if tt.want == "" {
+				wantOK(t, run(t, r.opts()), CheckMigrations)
+				return
+			}
+			if p := wantProblem(t, run(t, r.opts()), CheckMigrations, file, tt.want); !strings.Contains(p.Fix, "-- deploy: restart (") {
+				t.Errorf("fix %q should name the mark", p.Fix)
+			}
+		})
+	}
+}
+
+// What an earlier migration of the same branch made is nobody else's yet.
+func TestMigrationsReadsABranchsOwnTogether(t *testing.T) {
+	r := newRepo(t)
+	r.write("internal/db/migrations/20261129T1200_gadgets.sql", "CREATE TABLE gadgets (id bigint PRIMARY KEY, name text);\n")
+	r.write("internal/db/migrations/20261129T1201_gadgets_names.sql", "ALTER TABLE gadgets DROP COLUMN name;\n")
+	r.commit("add gadgets")
+	wantOK(t, run(t, r.opts()), CheckMigrations)
+}
+
+// An earlier migration's mark is for itself: the next one with the same problem needs its own.
+func TestMigrationsMarkIsForOneFile(t *testing.T) {
+	const second = "internal/db/migrations/20261129T1201_more.sql"
+	r := newRepo(t)
+	r.write("internal/db/migrations/20261129T1200_gadgets.sql", "-- deploy: overlap (nothing reads name)\nALTER TABLE widgets DROP COLUMN name;\n")
+	r.write(second, "ALTER TABLE widgets DROP COLUMN colour;\n")
+	r.commit("drop two columns")
+	wantProblem(t, run(t, r.opts()), CheckMigrations, second, "DROP COLUMN on widgets")
+}
+
+// Only the migrations a branch adds are judged. One the base has already, with no mark, holds nobody up.
+func TestMigrationsJudgesOnlyTheOnesTheBranchAdds(t *testing.T) {
+	const landed = "internal/db/migrations/20261128T1200_no_name.sql"
+	const sql = "ALTER TABLE widgets DROP COLUMN name;\n"
+	r := newRepo(t)
+	r.git("checkout", "-q", "main")
+	r.write(landed, sql)
+	r.commit("land one with no mark")
+	r.git("update-ref", "refs/remotes/origin/main", "HEAD")
+	r.git("checkout", "-q", "-B", "feature")
+	r.write("internal/db/migrations/20261129T1200_gadgets.sql", "CREATE TABLE gadgets (id bigint PRIMARY KEY);\n")
+	r.commit("add gadgets")
+	wantOK(t, run(t, r.opts()), CheckMigrations)
+
+	const added = "internal/db/migrations/20261129T1201_again.sql" // the same, from the branch
+	r.write(added, sql)
+	r.commit("add one with no mark")
+	res := run(t, r.opts())
+	wantProblem(t, res, CheckMigrations, added, "DROP COLUMN on widgets")
+	for _, c := range res {
+		for _, p := range c.Problems {
+			if p.Where == landed {
+				t.Errorf("the base's own migration is judged: %+v", p)
+			}
+		}
+	}
 }
 
 // fakeBun writes a stand-in for bun that records it ran and exits with code.
@@ -764,9 +841,9 @@ func remoteRepo(t *testing.T) (local, other *repo) {
 // after the branch last fetched: only a fresh origin/main shows it, so preflight fetches.
 func TestMigrationsCatchesOneLandedOnMainSinceTheLastFetch(t *testing.T) {
 	local, other := remoteRepo(t)
-	local.write("internal/db/migrations/20261125T0800_gadgets.sql", "SELECT 1;\n")
+	local.write("internal/db/migrations/20261125T0800_gadgets.sql", "CREATE TABLE made (id bigint PRIMARY KEY);\n")
 	local.commit("add gadgets")
-	other.write("internal/db/migrations/20261126T0900_sprockets.sql", "SELECT 1;\n")
+	other.write("internal/db/migrations/20261126T0900_sprockets.sql", "CREATE TABLE made (id bigint PRIMARY KEY);\n")
 	other.commit("land sprockets")
 	other.git("push", "-q", "origin", "main")
 
