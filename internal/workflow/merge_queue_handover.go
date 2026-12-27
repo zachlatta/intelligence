@@ -149,8 +149,8 @@ func queueEnabled(ctx context.Context, tx pgx.Tx, k queueRepo) error {
 	return nil
 }
 
-// runWait is the wait of one run, which the server knows by itself: for its model, or for its way home. It
-// is not missing evidence from a host: the run's change leaves its release, with its handover open, and the
+// runWait is the wait of one run, which the server knows by itself: for its model, for a place on its host,
+// or for its way home. It is not missing evidence from a host: the run's change leaves its release, with its handover open, and the
 // others go on.
 type runWait struct{ refusal *Refusal }
 
@@ -189,6 +189,10 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 		// run at once: canceling would throw all their handovers away. A run at its model budget is
 		// not like that: it needs its owner, and its handover ends below.
 		return h, runWaits("Waiting for the Agent API gateway.")
+	case r.Status == Queued && r.ResumeQueuedAt != nil:
+		// A message waits for a place on its host (wakeRun), such as the one that another change left its
+		// release. The run goes on by itself, and says nothing against the change.
+		return h, runWaits("Waiting for room on the run's host.")
 	case r.Status != Running:
 		return h, conflict("Run status changed to %s.", r.Status)
 	case !onLandStep(r) || r.Def.Steps[r.Step].Kind != KindStep:

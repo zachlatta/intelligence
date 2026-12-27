@@ -155,7 +155,8 @@ func (g *releaseRig) add(folder, name, body string) string {
 	return id
 }
 func (g *releaseRig) ask(id string) error {
-	ctx := WithRunnerReport(WithCallerAgentID(g.t.Context(), "operator"), RunnerReport{Head: g.heads[id], HasDelivery: true})
+	caller := g.one("SELECT orchestrator_id FROM workflow_runs WHERE id=$1", id)
+	ctx := WithRunnerReport(WithCallerAgentID(g.t.Context(), caller), RunnerReport{Head: g.heads[id], HasDelivery: true})
 	_, err := g.engine().MoveRun(ctx, "builder", id, Move{Move: "land", Train: true, Change: &SignoffChange{Head: g.heads[id]}})
 	return err
 }

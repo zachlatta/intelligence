@@ -6462,10 +6462,11 @@ positive `Watch` duration such as `5m`.
 
 Only the current orchestrator at the active land step could hand over a clean, freshly signed
 change. Changes to `.intelligence/environment.yaml` must land the ordinary way. Progress reports
-keep the request alive. A pause or a new approval ends the old handover. A run that waits for its model
-quota, the Agent API gateway or its way back from a devbox leaves its release with the request open,
-while the other changes rebuild and repeat their checks. Evidence a host has not given yet only waits;
-a run stopped at its model budget needs its owner, so its request ends.
+keep the request alive. A pause or a new approval ends the old handover. A run that waits for its
+model quota, the Agent API gateway, a place on its host or its way back from a devbox leaves its
+release with the request open, while the other changes rebuild and repeat their checks. Evidence a
+host has not given yet only waits; a run stopped at its model budget needs its owner, so its request
+ends.
 One command to the host holds 512 KiB. When the signed file lists of the changes are longer, the
 release takes as many changes as fit, in order, and the rest go in the next one. A change whose own
 list does not fit is refused and lands the ordinary way.

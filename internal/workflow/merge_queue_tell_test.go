@@ -3,6 +3,7 @@ package workflow
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // told is what a run's orchestrator was sent about releases, in order.
@@ -126,4 +127,178 @@ func TestTrainTellsOfAFailedRelease(t *testing.T) {
 	for _, id := range []string{first, second} {
 		g.wantTold(id, 0, "failed deployment check: post:smoke", shortSha(g.tip()), "is on the base branch", "workflow ask --run "+id)
 	}
+}
+
+// hostReport has the host report now, with room for places runs and every orchestrator idle but busy's.
+func (g *releaseRig) hostReport(places int, busy string) {
+	g.t.Helper()
+	g.exec("UPDATE hosts SET connected=true,status_error='',last_seen=$1,report_received_at=$1", g.now)
+	g.exec(`INSERT INTO workspaces(host,id,name) VALUES('builder','w','w') ON CONFLICT DO NOTHING`)
+	g.exec(`INSERT INTO agents(host,id,workspace_id,status)
+		SELECT DISTINCT 'builder', orchestrator_id, 'w', CASE WHEN id::text=$1 THEN 'running' ELSE 'idle' END FROM workflow_runs
+		ON CONFLICT(host,id) DO UPDATE SET status=excluded.status`, busy)
+	g.exec(`INSERT INTO host_admission_overrides(host,max_concurrent_runs) VALUES('builder',$1)
+		ON CONFLICT(host) DO UPDATE SET max_concurrent_runs=excluded.max_concurrent_runs`, places)
+}
+
+// own gives the run an orchestrator of its own.
+func (g *releaseRig) own(id string) {
+	g.exec("UPDATE workflow_runs SET orchestrator_id='o-'||id WHERE id=$1", id)
+}
+
+func (g *releaseRig) startQueued() {
+	g.t.Helper()
+	if err := g.engine().StartQueued(g.t.Context()); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+func (g *releaseRig) status(id string) string {
+	return g.one("SELECT status FROM workflow_runs WHERE id=$1", id)
+}
+
+// wantHeld wants id to wait for a place, with nothing on its way to it.
+func (g *releaseRig) wantHeld(id string) {
+	g.t.Helper()
+	why := g.one("SELECT status||': '||queue_reason FROM workflow_runs WHERE id=$1", id)
+	if !strings.HasPrefix(why, Queued+": ") || !strings.Contains(why, "concurrency") && !strings.Contains(why, "ahead of it") {
+		g.t.Fatalf("the run does not wait for a place: %s", why)
+	}
+	if n := g.one("SELECT count(*)::text FROM commands WHERE kind='send_message' AND args->>'agentId'='o-'||$1", id); n != "0" {
+		g.t.Fatalf("%s messages sent past the queue", n)
+	}
+}
+
+// TestTrainTellsWhenTheHostHasRoom: runs that gave up their places on a host that is full now are told
+// what became of their changes once, each when it has a place again, in the order of the queue.
+func TestTrainTellsWhenTheHostHasRoom(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, outcome, gaveUp, text string }{
+		{"landed, stalled", "landed", "status='stalled'", "deployment is verified"},
+		{"landed, waiting on a run", "landed", "activity_waiting_on=$2", "deployment is verified"},
+		{"landed, paused", "landed", "paused_at=now()", "deployment is verified"},
+		{"failed, stalled", "failed", "status='stalled'", "failed deployment check: post:smoke"},
+		{"left out, paused", "left out", "paused_at=now()", "pushed nothing"},
+		{"left out, stalled", "left out", "status='stalled'", "pushed nothing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := releaseFixture(t, "true")
+			ids := []string{g.add("first", "one", "a"), g.add("second", "two", "b")}
+			taker := g.add("first", "taker", "c")
+			g.exec("UPDATE workflow_runs SET repo='',step=0 WHERE id=$1", taker)
+			g.own(taker)
+			for _, id := range ids {
+				g.own(id)
+				g.hand(id)
+			}
+			giveUp := func() {
+				for _, id := range ids {
+					if strings.Contains(tc.gaveUp, "$2") {
+						g.exec("UPDATE workflow_runs SET "+tc.gaveUp+" WHERE id=$1", id, taker)
+					} else {
+						g.exec("UPDATE workflow_runs SET "+tc.gaveUp+" WHERE id=$1", id)
+					}
+				}
+				g.hostReport(1, taker)
+			}
+			if tc.outcome == "left out" {
+				g.until("ready")
+				giveUp()
+				g.tick()
+			} else {
+				g.until("watching")
+				if tc.outcome == "failed" {
+					g.probe = func(sha, name string) (string, string) {
+						if name == "post:smoke" {
+							return sha, "fail"
+						}
+						return sha, "pass"
+					}
+				}
+				giveUp()
+				for range 2 {
+					g.now = g.now.Add(time.Minute)
+					g.hostReport(1, taker)
+					g.tick()
+				}
+			}
+			for range 3 {
+				g.tick()
+				g.startQueued()
+			}
+			for _, id := range ids {
+				g.wantHeld(id)
+			}
+			// One place opens: the first in the queue takes it, and the other goes on waiting.
+			first, second := ids[0], ids[1]
+			if g.one("SELECT id::text FROM workflow_runs WHERE status='queued' ORDER BY resume_queued_at, id LIMIT 1") != first {
+				first, second = second, first
+			}
+			g.now = g.now.Add(time.Second)
+			g.hostReport(2, taker)
+			g.startQueued()
+			if g.status(first) != Running {
+				t.Fatalf("the first in the queue did not take the free place: %s", g.status(first))
+			}
+			g.wantTold(first, 0, tc.text)
+			g.wantHeld(second)
+			g.hostReport(3, taker)
+			for range 3 {
+				g.startQueued()
+				g.tick()
+			}
+			for _, id := range ids {
+				if g.status(id) != Running {
+					t.Errorf("the run is %s", g.status(id))
+				}
+				g.wantTold(id, 0, tc.text)
+				if n := strings.Count(g.told(id)[0], tc.text); n != 1 {
+					t.Errorf("the message says it %d times: %q", n, g.told(id)[0])
+				}
+			}
+		})
+	}
+}
+
+// TestTrainKeepsAHandoverHeldForRoom: a run told that another change is out may have to wait for a place
+// to hear it. Its own change leaves the release with its handover open, goes in a later one, and lands.
+func TestTrainKeepsAHandoverHeldForRoom(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "test ! -f bad")
+	good, bad, taker := g.add("first", "keep", "a"), g.add("second", "bad", "b"), g.add("first", "taker", "c")
+	g.exec("UPDATE workflow_runs SET repo='',step=0 WHERE id=$1", taker)
+	for _, id := range []string{good, bad, taker} {
+		g.own(id)
+	}
+	g.exec("UPDATE workflow_runs SET title='Change out' WHERE id=$1", bad)
+	g.hand(good)
+	g.hand(bad)
+	g.exec("UPDATE workflow_runs SET activity_waiting_on=$2 WHERE id=$1", good, taker)
+	g.hostReport(1, taker)
+	for range 12 {
+		g.tick()
+		if g.status(good) == Queued {
+			break
+		}
+	}
+	g.wantHeld(good)
+	for range 4 {
+		g.tick()
+	}
+	g.wantHeld(good)
+	if got := g.one("SELECT status||': '||detail FROM repo_land_requests WHERE run_id=$1", good); got != "landing: Waiting for room on the run's host." {
+		t.Fatalf("the handover did not stay open: %s", got)
+	}
+	if g.tip() != g.base {
+		t.Fatal("landed the change of a run that waits for a place")
+	}
+	g.now = g.now.Add(time.Second)
+	g.hostReport(3, taker)
+	g.startQueued()
+	g.wantTold(good, 0, "Change out", "stays in line")
+	g.until("watching")
+	g.watchTicks()
+	g.until("closed")
+	g.wantTold(good, 1, "landed")
 }
