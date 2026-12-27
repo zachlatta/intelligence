@@ -45,7 +45,7 @@ class SettingsActivity : AppCompatActivity() {
         quietStartInput.setText(QuietWindow.formatHHMM(prefs.quietStartMinutes))
         quietEndInput.setText(QuietWindow.formatHHMM(prefs.quietEndMinutes))
 
-        if (BuildConfig.BOTS_ONLY) quietForRow = QuietForRow(this)
+        if (BuildConfig.BOTS_ONLY) quietForRow = QuietForRow(this, savedInstanceState)
 
         bubbleSettingsLine.setOnClickListener {
             try {
@@ -113,6 +113,16 @@ class SettingsActivity : AppCompatActivity() {
     override fun onPause() {
         quietForRow?.onPause()
         super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        quietForRow?.onSaveInstanceState(outState)
+    }
+
+    override fun onDestroy() {
+        quietForRow?.onDestroy()
+        super.onDestroy()
     }
 
     private fun refreshBubbleSettingsLine() {

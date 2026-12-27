@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Application
 import android.app.Dialog
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Insets
 import android.graphics.Rect
 import android.os.Looper
@@ -18,6 +19,8 @@ import android.widget.EditText
 import android.widget.ScrollView
 import android.widget.TextView
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -210,6 +213,57 @@ class ScreensTest {
         val dialog: Dialog = ShadowDialog.getLatestDialog()
         assertTrue(dialog.isShowing)
         return dialog.window!!.decorView
+    }
+
+    @Test
+    fun quietPickerSurvivesRotationAndClosesWithSettings() {
+        rotateWithQuietDialog(R.id.quiet_text) {
+            for ((index, hours) in listOf(1, 2, 4).withIndex()) {
+                assertTrue(choice(shownDialog(), index).text.startsWith("$hours hour"))
+            }
+        }
+    }
+
+    @Test
+    fun quietEndMessageSurvivesRotationAndClosesWithSettings() {
+        AlertRuntime.coordinator(app).startQuietFor(1)
+        urgentNotice(1)
+        urgentNotice(2)
+        rotateWithQuietDialog(R.id.quiet_end) {
+            assertEquals("Quiet time ended. 2 urgent notices came and are unread. They will not ring later.", saidInDialog())
+        }
+    }
+
+    private fun rotateWithQuietDialog(control: Int, checkDialog: () -> Unit) {
+        val settings = Robolectric.buildActivity(SettingsActivity::class.java).setup()
+        val original = settings.get()
+        val landscape = Configuration(original.resources.configuration).apply {
+            orientation = Configuration.ORIENTATION_LANDSCAPE
+            screenWidthDp = 640
+            screenHeightDp = 360
+        }
+        if (!BuildConfig.BOTS_ONLY) {
+            settings.configurationChange(landscape)
+            assertNull(settings.get().findViewById<View>(control))
+            settings.pause().stop().destroy()
+            return
+        }
+        original.findViewById<View>(control).performClick()
+        idle()
+        val before = ShadowDialog.getLatestDialog()
+        assertTrue(before.isShowing)
+        checkDialog()
+        settings.configurationChange(landscape)
+        idle()
+        assertTrue(original.isDestroyed)
+        val after = ShadowDialog.getLatestDialog()
+        assertNotSame(before, after)
+        assertFalse("the old Settings window must close", before.isShowing)
+        assertTrue(after.isShowing)
+        checkDialog()
+        settings.pause().stop().destroy()
+        idle()
+        assertFalse("the restored window must close too", after.isShowing)
     }
 
     private fun choice(dialog: View, index: Int): TextView =

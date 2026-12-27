@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Bundle
 import android.text.format.DateFormat
 import android.view.View
 import android.view.ViewStub
@@ -23,12 +24,14 @@ import java.util.Date
  * In Bots Settings, "Quiet for…" opens the choice of 1, 2 or 4 hours; while quiet time
  * runs it shows until when, with one tap to end it. What quiet means is [AlertCoordinator]'s.
  */
-class QuietForRow(private val activity: SettingsActivity) {
+class QuietForRow(private val activity: SettingsActivity, savedState: Bundle?) {
     private val row = activity.findViewById<ViewStub>(R.id.quiet_for_stub).inflate()
     private val text: TextView = row.findViewById(R.id.quiet_text)
     private val end: Button = row.findViewById(R.id.quiet_end)
     private val coordinator = AlertRuntime.coordinator(activity)
     private val refresh = Runnable { show() }
+    private var activeDialog: AlertDialog? = null
+    private var endMessage: String? = null
 
     private val clockChanges = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = show()
@@ -37,6 +40,33 @@ class QuietForRow(private val activity: SettingsActivity) {
     init {
         text.setOnClickListener { choose() }
         end.setOnClickListener { endNow() }
+        if (savedState?.getBoolean(STATE_CHOOSING) == true) choose()
+        savedState?.getString(STATE_END_MESSAGE)?.let(::showEndMessage)
+    }
+
+    fun onSaveInstanceState(outState: Bundle) {
+        if (activeDialog?.isShowing != true) return
+        // Ending quiet time changes which notices are waiting. Restore the original words.
+        val message = endMessage
+        if (message == null) outState.putBoolean(STATE_CHOOSING, true)
+        else outState.putString(STATE_END_MESSAGE, message)
+    }
+
+    fun onDestroy() {
+        activeDialog?.dismiss()
+    }
+
+    private fun showDialog(dialog: AlertDialog, message: String? = null) {
+        activeDialog?.dismiss()
+        activeDialog = dialog
+        endMessage = message
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) {
+                activeDialog = null
+                endMessage = null
+            }
+        }
+        dialog.show()
     }
 
     fun onResume() {
@@ -99,7 +129,7 @@ class QuietForRow(private val activity: SettingsActivity) {
             }
             choices.addView(button)
         }
-        dialog.show()
+        showDialog(dialog)
     }
 
     private fun endNow() {
@@ -114,15 +144,23 @@ class QuietForRow(private val activity: SettingsActivity) {
             Toast.makeText(activity, R.string.quiet_for_ended, Toast.LENGTH_LONG).show()
         } else {
             // Android cuts a toast after two lines, and this must be read to its end.
-            AlertDialog.Builder(activity).setMessage(message).setPositiveButton(android.R.string.ok, null).show()
+            showEndMessage(message)
         }
         show()
+    }
+
+    private fun showEndMessage(message: String) {
+        val dialog = AlertDialog.Builder(activity).setMessage(message).setPositiveButton(android.R.string.ok, null).create()
+        showDialog(dialog, message)
     }
 
     /** [at] in the phone's own time and its 12- or 24-hour form. */
     private fun clock(at: Instant): String = DateFormat.getTimeFormat(activity).format(Date.from(at))
 
     private companion object {
+        const val STATE_CHOOSING = "quiet_for_choosing"
+        const val STATE_END_MESSAGE = "quiet_for_end_message"
+
         /** What Android asks for of anything that is tapped. */
         const val MIN_TOUCH_DP = 48
     }
