@@ -86,7 +86,7 @@ func (e *Engine) TestGate(ctx context.Context, account int64, actor Actor, ref, 
 				return err
 			}
 		}
-		prefer, err := gateHost(ctx, tx, b.ID)
+		prefer, err := gateHost(ctx, tx, b.ID, strings.TrimSpace(routineID))
 		if err != nil {
 			return err
 		}

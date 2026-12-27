@@ -82,6 +82,8 @@ type StartSpec struct {
 	Warm, AtWork bool
 	GateHost     string
 	Lane         string // the turn's lane, which runs on one host at a time
+	// OnlyHost, when set, is the one host the turn may go to, if it may at all: the lane's last agent goes on there.
+	OnlyHost string
 	// Placed, when set, completes Args for host, where the turn starts: a launcher calls it once, last before it queues the start.
 	Placed     func(host string)
 	Args       *hostclient.BotTurnStartArgs
@@ -208,6 +210,9 @@ func (p PaseoLauncher) placeTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (s
 		if err != nil {
 			return "", err
 		}
+		if s.OnlyHost != "" && host != s.OnlyHost {
+			return "", &Error{Status: 409, Msg: "it runs only on " + host}
+		}
 		return host, s.modelOn(ctx, tx, host)
 	}
 	at := placing{bot: s.Bot, prefer: s.ReuseHost, warm: s.Warm, stay: s.AtWork}
@@ -217,6 +222,12 @@ func (p PaseoLauncher) placeTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (s
 	hosts, err := p.hosts(ctx, tx, s.Account, at, s.Now)
 	if err != nil {
 		return "", err
+	}
+	if s.OnlyHost != "" {
+		if err := onlyOn(ctx, tx, hosts, s.OnlyHost, s.Now); err != nil {
+			return "", err
+		}
+		hosts = []string{s.OnlyHost}
 	}
 	if host, err := s.firstModel(ctx, tx, hosts); err != nil || host != "" {
 		return host, err
@@ -1105,7 +1116,7 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			args.ReuseAgentID = prevAgent
 		}
 		if prevHost == "" { // a lane's first turn goes where the bot's folder is
-			if prevHost, err = gateHost(ctx, tx, b.ID); err != nil {
+			if prevHost, err = gateHost(ctx, tx, b.ID, ""); err != nil {
 				return nil, err
 			}
 		}
@@ -1195,13 +1206,39 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			}
 		}
 		var d Dispatch
-		err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refusal leaves tx usable to fail the turn
-			var err error
-			d, err = e.launcher(b.Runtime).StartTurn(ctx, sp, spec)
-			return err
-		})
+		start := func() error {
+			return pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refusal leaves tx usable to fail the turn
+				var err error
+				d, err = e.launcher(b.Runtime).StartTurn(ctx, sp, spec)
+				return err
+			})
+		}
+		asked := args
+		err = start()
 		var be *Error
 		var busy errAtWorkElsewhere
+		if errors.As(err, &busy) {
+			over, werr := agentWaitOverTx(ctx, tx, t.ID, now)
+			if werr != nil {
+				return nil, werr
+			}
+			if over { // it goes to where that agent is, if to anywhere: laneFreeFor looks again that no other host has one
+				agents, why := busy.agents, ""
+				if spec.OnlyHost = oneHost(agents); spec.OnlyHost != "" {
+					args, backupFor, groupRef, suggestionRef = asked, "", nil, nil // as if never tried
+					err = start()
+					if errors.As(err, &busy) {
+						agents = append(agents, busy.agents...)
+					} else if errors.As(err, &be) && !errors.Is(err, errFolderBusy) {
+						why = be.Msg
+					}
+				}
+				if errors.As(err, &busy) || why != "" {
+					p, ferr := startFailedTx(ctx, tx, account, t.ID, startFailure{why: stuckAgents(agents, spec.OnlyHost, why), certain: true, permanent: true}, now)
+					return addPending(nil, p), ferr
+				}
+			}
+		}
 		switch {
 		case errors.Is(err, errFolderBusy):
 			return nil, waitsItsTurnTx(ctx, tx, t.ID, now)
@@ -1266,7 +1303,7 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		baseJSON, _ := json.Marshal(base)
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
 				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11,
-				model_group_id = $12, model_suggestion_id = $13, own_folder = $14, backup_for = $15, start_retry_at = NULL,
+				model_group_id = $12, model_suggestion_id = $13, own_folder = $14, backup_for = $15, start_retry_at = NULL, agent_wait_since = NULL,
 				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18, main_seen_id = $19, owner_rules_hash = $20, away = $21
 			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now,
 			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != "", mainSeen, curOwnerRulesHash, away != ""); err != nil {

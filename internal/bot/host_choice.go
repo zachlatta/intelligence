@@ -59,12 +59,17 @@ func alwaysOnHosts(ctx context.Context, tx pgx.Tx, account int64, prefer string,
 	return hosts, err
 }
 
+// hostWhy is what keeps an allowed host h from a bot's work as of now, in SQL.
+func hostWhy(now string) string {
+	return `CASE WHEN h.draining THEN 'its computer ' || h.name || ' is being put away'
+				WHEN h.ephemeral OR h.intermittent THEN 'its computer ' || h.name || ' is not one that is always on'
+				ELSE coalesce(nullif(host_off(h.name, ` + now + `), ''), 'its computer ' || h.name || ' is not ready') END`
+}
+
 // noHostUp is ErrNoHost with why none of the account's hosts takes a bot's turn now: what is wrong with each that
 // may, or that none may.
 func noHostUp(ctx context.Context, tx pgx.Tx, account int64, now time.Time) error {
-	rows, err := tx.Query(ctx, `SELECT CASE WHEN h.draining THEN 'its computer ' || h.name || ' is being put away'
-				WHEN h.ephemeral OR h.intermittent THEN 'its computer ' || h.name || ' is not one that is always on'
-				ELSE coalesce(nullif(host_off(h.name, $2), ''), 'its computer ' || h.name || ' is not ready') END
+	rows, err := tx.Query(ctx, `SELECT `+hostWhy("$2")+`
 		FROM hosts h JOIN host_keys k ON k.host = h.name
 		WHERE k.account_id = $1 AND h.bot_turns_allowed AND h.archived_at IS NULL ORDER BY h.name LIMIT $3`, account, now, maxHostWhys)
 	if err != nil {
@@ -151,11 +156,14 @@ func laneFreeFor(ctx context.Context, tx pgx.Tx, lane, host string, now time.Tim
 	return errAtWorkElsewhere{agents}
 }
 
-// stopOnceTx is stopAgentTx, unless a stop is on its way there.
+// stopAgainAfter is how long an agent that was told to stop has before it is told again.
+const stopAgainAfter = time.Minute
+
+// stopOnceTx is stopAgentTx, unless a stop is on its way there or was sent less than stopAgainAfter ago, whatever came of it.
 func stopOnceTx(ctx context.Context, tx pgx.Tx, a laneAgent, now time.Time) error {
 	var sent bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM commands WHERE host = $1 AND kind = $2 AND args->>'agentId' = $3
-		AND status IN ('queued', 'sent', 'running') AND expires_at > $4)`, a.Host, hostclient.CancelAgentKind, a.Agent, now).Scan(&sent); err != nil || sent {
+		AND (status IN ('queued', 'sent', 'running') AND expires_at > $4 OR created_at > $5))`, a.Host, hostclient.CancelAgentKind, a.Agent, now, now.Add(-stopAgainAfter)).Scan(&sent); err != nil || sent {
 		return err
 	}
 	return stopAgentTx(ctx, tx, a.Host, a.Agent, now)
@@ -172,6 +180,9 @@ func waitsForAgentsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, age
 			hosts = append(hosts, a.Host)
 		}
 	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET agent_wait_since = $2 WHERE id = $1 AND agent_wait_since IS NULL`, t.ID, now); err != nil {
+		return err
+	}
 	if t.Kind == KindReflect { // nobody waits for it
 		return nil
 	}
@@ -181,6 +192,67 @@ func waitsForAgentsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, age
 		return err
 	}
 	return publish(ctx, tx, account, t.BotID)
+}
+
+// A turn waits agentWaitMax for the agents of its lane to stop, and up to alertGrace more for the owner to be told that it cannot
+// start (alertDelayed), which comes later in a pass than the starts.
+const (
+	agentWaitMax = alertAfter
+	alertGrace   = 30 * time.Second
+)
+
+// agentWaitOverTx reports whether turn id has waited as long as it may for the agents of its lane to stop.
+func agentWaitOverTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) (bool, error) {
+	var since *time.Time
+	var told bool
+	if err := tx.QueryRow(ctx, `SELECT agent_wait_since, start_alerted FROM bot_turns WHERE id = $1`, id).Scan(&since, &told); err != nil || since == nil {
+		return false, err
+	}
+	waited := now.Sub(*since)
+	return waited >= agentWaitMax+alertGrace || told && waited >= agentWaitMax, nil
+}
+
+// oneHost is the host that all of agents are on, or "".
+func oneHost(agents []laneAgent) string {
+	if len(agents) == 0 || slices.ContainsFunc(agents, func(a laneAgent) bool { return a.Host != agents[0].Host }) {
+		return ""
+	}
+	return agents[0].Host
+}
+
+// onlyOn refuses unless host, where the lane's last agent goes on, is among hosts, which may take the turn.
+func onlyOn(ctx context.Context, tx pgx.Tx, hosts []string, host string, now time.Time) error {
+	if slices.Contains(hosts, host) {
+		return nil
+	}
+	ok, err := mayRunBots(ctx, tx, host)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return &Error{Status: 409, Msg: notAllowed(host)}
+	}
+	var why string
+	if err := tx.QueryRow(ctx, `SELECT `+hostWhy("$2")+` FROM hosts h WHERE h.name = $1`, host, now).Scan(&why); err != nil {
+		return err
+	}
+	return &Error{Status: 409, Msg: why}
+}
+
+// stuckAgents is why a turn is given up on once agents of its lane would not stop: a second one never starts while they are
+// at work. why is what keeps the turn from host, the one host they are on; "" when they are on several.
+func stuckAgents(agents []laneAgent, host, why string) string {
+	var hosts []string
+	for _, a := range agents {
+		if !slices.Contains(hosts, a.Host) {
+			hosts = append(hosts, a.Host)
+		}
+	}
+	msg := "its thread's last agent is still at work on " + strings.Join(hosts, " and ") + ", though it was told to stop for 10 minutes, and no second one starts on another computer meanwhile"
+	if why != "" {
+		msg += ". The turn cannot go to " + host + " either: " + why
+	}
+	return msg + ". Stop the agent there, then retry"
 }
 
 // stopElsewhere stops each agent of a lane that is at work on one host while the lane's turn runs on another: its host was

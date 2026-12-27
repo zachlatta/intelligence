@@ -72,7 +72,8 @@ One binary, with these commands:
   comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
   `unarchive <host>` put an old host away and bring it back (Archived hosts, below), and
   `intelligence hosts bot-turns <host> on|off` says whether bots may run on it (Bots, Which host). It reaches the server with the host's
-  key, so an agent on any enrolled host runs it unattended.
+  key, so an agent on any enrolled host runs it unattended; only `bot-turns <host> on` needs an agent approval token with `bot_edit`
+  too (`--token <id>`, `--token-file <path>`, `INTELLIGENCE_AGENT_TOKEN` or the only one saved).
 - `intelligence schedule ls|show|create|update|pause|resume|run|delete|end`: workflow schedules
   (Workflow schedules, below). `create --workflow <id or name> --name <name> --input <text>|@<file>|-`
   with `--cron '<expr>' [--tz <zone>]`, `--every <duration>` or `--at <RFC 3339>`, and optionally
@@ -5552,13 +5553,13 @@ launching a workflow an agent created always takes a grant that names it.
 with a narrower scope such as `repo`, `workflow`, `workflows` or `run`, they are refused, 400;
 existing workflow-scoped tokens remain strictly blocked from touching bots). With `bot_edit`, a
 token may call `PUT /api/bots/{id}` (changing model/model group, runtime, primary,
-role, status, notify policy, quiet hours), `PUT`/`DELETE /api/bots/{id}/files`, and
+role, status, notify policy, quiet hours), `PUT`/`DELETE /api/bots/{id}/files`, `POST /api/hosts/{host}/bot-turns` (whether bots may run on a host), and
 `POST`/`PUT`/`DELETE /api/bots/{id}/routines` — including on primary bots
 (whereas a token with only `create` is refused, 403, on primary bots). With `bot_delete`, a token may call `DELETE /api/bots/{id}` to archive a bot; with
 `bot_unarchive`, `POST /api/bots/{id}/unarchive` to bring one back, which `bot_delete` does not give. A bot's own
 agent session refuses `create`, `bot_edit`, `bot_delete` and `bot_unarchive`. Every allowed and refused bot call is
 audited in `agent_approval_token_uses` with `bot_id` and `action` (`bot_update`, `bot_delete`, `bot_unarchive`,
-`bot_file_put`, `bot_file_delete`, `bot_routine_update`, `bot_routine_delete`, etc.).
+`bot_file_put`, `bot_file_delete`, `bot_routine_update`, `bot_routine_delete`, `bot_host_turns`, which has no `bot_id`, etc.).
 
 **A bot's own.** A bot asks from one of its turns for an agent session: a token of this kind that
 belongs to the bot, is live from Zach's approval with nothing to claim, and only the bot's own
@@ -7557,11 +7558,14 @@ turn settling asks for the next as soon as it is due:
   that cannot start, below). A manual run skips the gate.
 - **Which host** (`internal/bot/host_choice.go`). First, a host must be allowed to run bots: `hosts.bot_turns_allowed`,
   off for a new host, because a turn carries the bot's private files and chats. Set it with **Bot turns** on
-  the account page, `intelligence hosts bot-turns <host> on|off` or `POST /api/hosts/{host}/bot-turns`. It holds for every turn
+  the account page, `intelligence hosts bot-turns <host> on|off` or `POST /api/hosts/{host}/bot-turns`. Only the owner's signed-in
+  browser, or an agent approval token that may edit bots (`bot_edit`, scope `all`), turns it on; a host key, the host's own or another's,
+  may only turn it off (403 otherwise). It holds for every turn
   and gate, however it comes to a host: a first start, a warm agent, a start tried again, a bot or a routine with a host
   of its own, a container turn, a gate or its test. What was queued for a host before it was turned off is not
   handed to it (`fleet.Registry.Claim`). Nothing falls back to a host that is not allowed: the turn stays queued, no failed start, and
-  its `error` says which computer it waits for and why. A turn already at work goes on to its end.
+  its `error` says which computer it waits for and why. The one exception is a turn that wakes a bot for the decision on its proposal:
+  it never waits, and fails at once when no allowed host is up. A turn already at work goes on to its end.
 
   Of the allowed hosts that are always on (connected, not archived, draining, ephemeral or `intermittent`), a turn goes to
   the one with the most room, by the numbers a workflow run's host is chosen by (`workflow.Engine.BotRoomsTx`): the tighter of the
@@ -7573,12 +7577,14 @@ turn settling asks for the next as soon as it is due:
   These stay where they are however full that is: a bot with a `host` or a routine with one; a bot with `keep_host` (`keepHost` in the API,
   `intelligence bot update <bot> --keep-host[=false]`; true for every bot from before hosts were chosen by room), which goes to the host of its last
   turn or, when that is down or not allowed, the first allowed one by name; a bot whose repository is a checkout on its host; a turn whose agent is still at work there, or whose gate
-  just ran there (of a bot without `keep_host`). A lane's warm agent keeps its next turn only while its host is allowed, connected and not short of room.
+  just ran there (of a bot without `keep_host`). A gate goes to the host of its routine's own last successful turn, if that is not short of room,
+  or of the bot's when the routine has none. A lane's warm agent keeps its next turn only while its host is allowed, connected and not short of room.
 
   A bot that moves keeps its bot files (the next turn waits until the last one's are back) and gets a handoff from its last
   session in the new one's prompt. Other files in its folder stay behind: keep the host of a bot that has some. A lane never has agents at work on two hosts: while
-  one of its agents still works on another connected host, that is stopped first and the turn waits, saying so; and one that
-  comes back with its lost host while the lane runs elsewhere is stopped.
+  one of its agents still works on another connected host, that is stopped first (told again at most once a minute) and the turn waits, saying so (`bot_turns.agent_wait_since`); and one that
+  comes back with its lost host while the lane runs elsewhere is stopped. After 10 minutes, once the owner is told that the bot cannot start, the wait ends: the
+  turn starts on that host, if it may run there and no other host has an agent of the lane at work, and else fails, saying why, for the owner to retry.
 - **Testing a gate** (`Engine.TestGate`, `internal/bot/gatetest.go`). `POST
   /api/bots/{id}/routines/{rid}/test-gate` runs a routine's saved gate, and `POST
   /api/bots/{id}/test-gate {"gateCommand"}` one being written, as `bot_gate_run` on the host a
@@ -8009,7 +8015,7 @@ unarchive`, a `bot_unarchive` proposal, or Undo of a `bot_delete` proposal: all 
   /api/bots/{id}/routines` and `.../test-gate` (a gate command of its own: as much as adding a
   routine with it); with `bot_edit`, `PUT /api/bots/{id}` (model/model group, runtime, primary,
   role, status, notify policy), `PUT`/`DELETE /api/bots/{id}/files` (including on
-  primary bots) and `PUT`/`DELETE /api/bots/{id}/routines/{rid}`; with `bot_delete`,
+  primary bots), `PUT`/`DELETE /api/bots/{id}/routines/{rid}` and `POST /api/hosts/{host}/bot-turns`; with `bot_delete`,
   `DELETE /api/bots/{id}`; with `bot_unarchive`, `POST /api/bots/{id}/unarchive`; with `launch` or `input`, `POST /api/bots/{id}/messages`, `.../threads`,
   `.../routines/{rid}/run`, `.../routines/{rid}/test-gate`, `.../turns/{tid}/cancel` and `.../turns/{tid}/retry`; with `input` or `bot_edit`, `POST
   /api/bots/{id}/reflect`. Every bot action needs a token with scope
@@ -8020,7 +8026,7 @@ unarchive`, a `bot_unarchive` proposal, or Undo of a `bot_delete` proposal: all 
   `agent_approval_token_uses` (`bot_id`, action `bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`,
   `bot_file_put`, `bot_file_delete`, `bot_routine_create`, `bot_routine_update`, `bot_routine_delete`,
   `bot_message`, `bot_thread`, `bot_routine_run`, `bot_turn_cancel`, `bot_turn_retry`, `bot_reflect`,
-  `bot_gate_test` or `bot_gate_test_command`);
+  `bot_gate_test`, `bot_gate_test_command` or, with no `bot_id`, `bot_host_turns`);
   `bots.created_by_agent_token_id` and `bot_routines.created_by_agent_token_id` name the token.
 - Any agent (through MCP `propose_mutation`, whose proposals only Zach approves, or host-key `POST /api/workflow-proposals` /
   `intelligence bot propose create|update|delete|unarchive`) can propose creating, updating (including model
@@ -9990,7 +9996,8 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   comes and goes, or not (204; Hosts that come and go, above). A browser session or a host key of
   the same account.
 - `POST /api/hosts/{host}/bot-turns` `{"allowed": true|false}`: whether bots' turns may run on the host
-  (204; Bots, Which host, above). A browser session or a host key of the same account.
+  (204; Bots, Which host, above). On: a browser session, or an agent approval token with `bot_edit` and scope `all`; a host key gets 403.
+  Off: those, or a host key of the same account.
 - `POST /api/hosts/{host}/archived` `{"archived": true|false}`: archives an old host, or brings it
   back (204; 409 while it has active runs; Archived hosts, above). A browser session or a host key
   of the same account.

@@ -899,7 +899,7 @@ func TestARoutinesHostChanges(t *testing.T) {
 		}
 		// a new lane goes where the bot's folder is, not where only the routine runs
 		err := pgx.BeginFunc(f.ctx, f.d.Owner, func(tx pgx.Tx) error {
-			got, err := gateHost(f.ctx, tx, r.BotID)
+			got, err := gateHost(f.ctx, tx, r.BotID, "")
 			if got != "" {
 				t.Errorf("the bot's folder is on %q", got)
 			}

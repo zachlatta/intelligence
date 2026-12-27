@@ -39,7 +39,7 @@ func noHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string,
 	if t.Kind == KindReflect { // nobody waits for it
 		return nil
 	}
-	tag, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = coalesce(start_delayed_since, $2), error = $3
+	tag, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = coalesce(start_delayed_since, $2), agent_wait_since = NULL, error = $3
 		WHERE id = $1 AND (start_delayed_since IS NULL OR error <> $3)`, t.ID, now, couldNotStart+why)
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
@@ -58,7 +58,7 @@ func waitTheirTurn(ctx context.Context, q interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }, bot string, now time.Time) error {
 	const places = "coalesce(b.max_turns, $3::int)"
-	_, err := q.Exec(ctx, `UPDATE bot_turns t SET start_delayed_since = NULL FROM bots b
+	_, err := q.Exec(ctx, `UPDATE bot_turns t SET start_delayed_since = NULL, agent_wait_since = NULL FROM bots b
 		WHERE b.id = t.bot_id AND t.status = 'queued' AND t.start_delayed_since IS NOT NULL AND ($1 = '' OR t.bot_id::text = $1)
 		  AND CASE WHEN t.kind = 'comms' THEN `+topicWaitsForWork(places, "$2")+` ELSE `+waitsForWork("t", places, "$2")+` END`,
 		bot, now, DefaultMaxTurns)
@@ -67,7 +67,7 @@ func waitTheirTurn(ctx context.Context, q interface {
 
 // waitsItsTurnTx is waitTheirTurn of turn id, which waits for the bot's main folder.
 func waitsItsTurnTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) error {
-	_, err := tx.Exec(ctx, `UPDATE bot_turns t SET start_delayed_since = NULL WHERE t.id = $1 AND t.start_delayed_since IS NOT NULL
+	_, err := tx.Exec(ctx, `UPDATE bot_turns t SET start_delayed_since = NULL, agent_wait_since = NULL WHERE t.id = $1 AND t.start_delayed_since IS NOT NULL
 		AND EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND NOT a.own_folder AND a.runtime <> 'container' AND `+heldByWork("$2")+`)`, id, now)
 	return err
 }
@@ -80,7 +80,7 @@ func waitsItsTurnTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) er
 // An away turn says nothing of the outage: it runs on another computer than the bot, for when that is dead.
 func outagePassedTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) error {
 	var routine string
-	err := tx.QueryRow(ctx, `UPDATE bot_turns w SET start_delayed_since = NULL FROM bot_turns t WHERE t.id = $1 AND t.away AND w.id IN (
+	err := tx.QueryRow(ctx, `UPDATE bot_turns w SET start_delayed_since = NULL, agent_wait_since = NULL FROM bot_turns t WHERE t.id = $1 AND t.away AND w.id IN (
 			SELECT x.id FROM bot_turns x WHERE x.id = t.id OR x.bot_id = t.bot_id AND x.lane_id = t.lane_id AND x.start_delayed_since IS NOT NULL)
 		RETURNING t.lane_id::text`, id).Scan(&routine)
 	if err == nil {
@@ -89,7 +89,7 @@ func outagePassedTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) er
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_turns w SET start_delayed_since = NULL FROM bot_turns t
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns w SET start_delayed_since = NULL, agent_wait_since = NULL FROM bot_turns t
 		WHERE t.id = $1 AND w.bot_id = t.bot_id AND w.start_delayed_since IS NOT NULL
 		  AND (w.lane_id = t.lane_id OR w.status = 'failed' AND NOT w.away AND EXISTS (SELECT 1 FROM bot_start_outages o WHERE o.bot_id = t.bot_id AND o.told_at IS NOT NULL))`, id); err != nil {
 		return err

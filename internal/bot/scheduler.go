@@ -181,14 +181,14 @@ func (e *Engine) Pass(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// gate queues routine r's gate command (Store.Gate), on the host of its bot's warm agent if it
-// can: the bot's directory is there.
+// gate queues routine r's gate command (Store.Gate), on the host of the routine's warm agent if it
+// can, or of its bot's (gateHost): the bot's directory is there.
 func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, now time.Time) (string, error) {
 	b, err := loadBot(ctx, tx, account, r.BotID, false)
 	if err != nil {
 		return "", err
 	}
-	prefer, err := gateHost(ctx, tx, b.ID)
+	prefer, err := gateHost(ctx, tx, b.ID, r.ID)
 	if err != nil {
 		return "", err
 	}
@@ -213,12 +213,13 @@ func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, 
 	return d.CommandID, err
 }
 
-// gateHost is the host a bot's gate prefers: the one its last succeeded turn ran on, where its
+// gateHost is the host a gate of the bot's routine prefers: the one the routine's own last succeeded turn ran on, as the
+// turn follows its gate and its agent is warm there, else (or with no routine) the one the bot's last one did, where its
 // directory is (empty when none). One that a routine alone runs on (bot_turns.away) is not the bot's.
-func gateHost(ctx context.Context, tx pgx.Tx, botID string) (string, error) {
+func gateHost(ctx context.Context, tx pgx.Tx, botID, routine string) (string, error) {
 	var host string
 	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT host FROM bot_turns WHERE bot_id = $1 AND host <> '' AND NOT away AND status = 'succeeded'
-		ORDER BY finished_at DESC LIMIT 1), '')`, botID).Scan(&host)
+		ORDER BY routine_id IS NOT DISTINCT FROM nullif($2, '')::uuid AND $2 <> '' DESC, finished_at DESC LIMIT 1), '')`, botID, routine).Scan(&host)
 	return host, err
 }
 

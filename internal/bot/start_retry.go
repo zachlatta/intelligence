@@ -300,7 +300,7 @@ func requeueTurnTx(ctx context.Context, tx pgx.Tx, id, why string, at *time.Time
 			idle_since = NULL, host = '', runtime = '', provider = '', model = '', thinking = '', isolated_session = false,
 			start_command_id = NULL, workspace_id = '', container_id = '', base_files = '{}', transcript_seq = -1,
 			model_group_id = NULL, model_suggestion_id = NULL, backup_for = '',
-			session_break_reason = '', handoff_included = false, prompt_rules_hash = ''
+			session_break_reason = '', handoff_included = false, prompt_rules_hash = '', agent_wait_since = NULL
 		WHERE id = $1`, id, why, at, until)
 	return err
 }

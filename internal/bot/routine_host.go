@@ -101,7 +101,7 @@ func routineHostOff(ctx context.Context, q querier, id string, now time.Time) (o
 // as soon as the host is back.
 func waitsForHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, off string, now time.Time) error {
 	why := couldNotStart + off
-	tag, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = coalesce(start_delayed_since, $2), error = $3
+	tag, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = coalesce(start_delayed_since, $2), agent_wait_since = NULL, error = $3
 		WHERE id = $1 AND (start_delayed_since IS NULL OR error <> $3)`, t.ID, now, why)
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
@@ -155,7 +155,7 @@ func retryOnNewHostTx(ctx context.Context, tx pgx.Tx, id string) error {
 	if err := ranAwayTx(ctx, tx, id); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE bot_turns SET start_retry_at = NULL, start_delayed_since = NULL WHERE routine_id = $1 AND status = 'queued'
+	_, err := tx.Exec(ctx, `UPDATE bot_turns SET start_retry_at = NULL, start_delayed_since = NULL, agent_wait_since = NULL WHERE routine_id = $1 AND status = 'queued'
 		AND (start_retry_at IS NOT NULL OR start_delayed_since IS NOT NULL)`, id)
 	return err
 }
