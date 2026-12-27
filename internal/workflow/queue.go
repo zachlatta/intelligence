@@ -321,7 +321,7 @@ type hostRun struct {
 	Created  time.Time
 	// Active runs take room: admitted, not waiting, not finished, and not on a failed or expired
 	// launch (unless its retry is pending, which keeps the room it needs). A Waiting run waits for
-	// Zach (an ask or a sign-off), or on another live run (runWaitsSQL).
+	// an answer, or is an idle pause, stall or live run wait (releasedSQL).
 	Active, Waiting bool
 	// InTestLine: one of its agents' commands waited for the host's full-suite lock in the newest
 	// minute, as the host read it from the line itself (agent_minutes.waits_for_tests).
@@ -373,14 +373,16 @@ type capacity struct {
 
 // loadActiveRuns loads active workflow runs on host when telemetry is open so MaxConcurrentRuns
 // can still be enforced.
-func loadActiveRuns(ctx context.Context, tx pgx.Tx, host string) ([]hostRun, error) {
+func loadActiveRuns(ctx context.Context, tx pgx.Tx, host string, now time.Time) ([]hostRun, error) {
 	rows, err := tx.Query(ctx, `SELECT r.id::text, r.created_at
 		FROM workflow_runs r LEFT JOIN commands c ON c.id = r.launch_command
+		CROSS JOIN (SELECT $10::timestamptz AS at) clock
 		WHERE r.host = $1
-		  AND r.status NOT IN ($2, $3, $4, $5, $6, $7, $8)
+		  AND (r.status NOT IN ($2, $3, $4, $5, $6, $7, $8, $9) OR `+queuedWorkSQL+`)
+		  AND NOT (`+releasedSQL+`)
 		  AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true))
 		ORDER BY r.created_at, r.id`,
-		host, Failed, Canceled, Succeeded, Waiting, Queued, WaitingDependency, DependencyBlocked)
+		host, Failed, Canceled, Succeeded, Waiting, Queued, WaitingDependency, DependencyBlocked, ParkedSignoff, now)
 	if err != nil {
 		return nil, err
 	}
@@ -403,11 +405,11 @@ func (c *capacity) openUnlessFloor() {
 
 // unmeasured finishes a capacity with no fresh minute to judge by (open or hold): it reads only
 // the host's active runs, and only when MaxConcurrentRuns still has to count them.
-func (c *capacity) unmeasured(ctx context.Context, tx pgx.Tx) (*capacity, error) {
+func (c *capacity) unmeasured(ctx context.Context, tx pgx.Tx, now time.Time) (*capacity, error) {
 	if c.limits.MaxConcurrentRuns <= 0 {
 		return c, nil
 	}
-	runs, err := loadActiveRuns(ctx, tx, c.host)
+	runs, err := loadActiveRuns(ctx, tx, c.host, now)
 	if err != nil {
 		return nil, err
 	}
@@ -486,7 +488,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 	c.m, err = loadMinute(ctx, tx, host, l, now, time.Time{}, false)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.openUnlessFloor()
-		return c.unmeasured(ctx, tx)
+		return c.unmeasured(ctx, tx, now)
 	}
 	if err != nil {
 		return nil, err
@@ -500,11 +502,11 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		}
 		if connected {
 			c.openUnlessFloor()
-			return c.unmeasured(ctx, tx)
+			return c.unmeasured(ctx, tx, now)
 		}
 		c.hold = fmt.Sprintf("%s has no room yet: waiting for %s to report again (last measured %s)",
 			host, host, c.m.At.UTC().Format(time.RFC3339))
-		return c.unmeasured(ctx, tx)
+		return c.unmeasured(ctx, tx, now)
 	}
 	if !c.m.Complete {
 		unread := c.m.unread()
@@ -512,7 +514,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		if errors.Is(err, pgx.ErrNoRows) {
 			c.hold = fmt.Sprintf("%s takes no work: it has sent no complete measurement in the last %.0f minutes (its newest has no reading of its %s)",
 				host, l.Unmonitored.Minutes(), unread)
-			return c.unmeasured(ctx, tx)
+			return c.unmeasured(ctx, tx, now)
 		}
 		if err != nil {
 			return nil, err
@@ -520,19 +522,19 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		if c.m.At.Before(now.Add(-l.Fresh)) {
 			c.hold = fmt.Sprintf("%s has no room yet: waiting for a complete measurement from %s (its newest has no reading of its %s; its newest complete one is from %s)",
 				host, host, unread, c.m.At.UTC().Format(time.RFC3339))
-			return c.unmeasured(ctx, tx)
+			return c.unmeasured(ctx, tx, now)
 		}
 	}
 	if c.m.At.Before(now.Add(-l.Fresh)) {
 		c.hold = fmt.Sprintf("%s has no room yet: waiting for a fresh measurement from %s (its newest is from %s)",
 			host, host, c.m.At.UTC().Format(time.RFC3339))
-		return c.unmeasured(ctx, tx)
+		return c.unmeasured(ctx, tx, now)
 	}
 	// A host out of memory is measured without a reading of its CPUs (fleet.CompleteMinute), but its
 	// floor of free CPUs is not. No older minute counts instead: the host had memory then.
 	if c.overrides.cpuFloor(l) && (c.m.CPUs <= 0 || c.m.CPU == nil) {
 		c.hold = fmt.Sprintf("%s takes no work: it keeps CPUs free for other work, and its newest measurement has no reading of its %s", host, c.m.unread())
-		return c.unmeasured(ctx, tx)
+		return c.unmeasured(ctx, tx, now)
 	}
 	// What the making of a saved setup used in that minute is no run's loss: it goes (scheduler.YieldBuild).
 	build, err := scheduler.BuildMemory(ctx, tx, host, c.m.At)
@@ -557,8 +559,8 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 	// Resident: its agents' memory in this exact minute. Runs that ended since the minute began
 	// are read too: the minute still shows their memory.
 	rows, err := tx.Query(ctx, `SELECT r.id::text, r.workflow_id::text, r.created_at,
-			r.status NOT IN ($3, $4, $5, $6, $7, $9, $10, $11) AND NOT `+runWaitsSQL+` AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true)),
-			r.status IN ($6, $11) OR `+runWaitsSQL+`,
+			(r.status NOT IN ($3, $4, $5, $6, $7, $9, $10, $11) OR `+queuedWorkSQL+`) AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true)),
+			r.status IN ($6, $11) OR `+releasedSQL+`,
 			r.start_retry_at IS NULL AND (
 				(r.dequeued_at IS NOT NULL AND r.dequeued_at >= $2)
 				OR (r.launched_at IS NOT NULL AND (r.launched_at >= $2 OR r.status = $8 OR (c.id IS NOT NULL AND (c.finished_at IS NULL OR c.finished_at > $2))))
@@ -566,6 +568,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 			r.start_retry_at IS NOT NULL,
 			r.estimated_memory_bytes, resident.bytes, parked.bytes, resident.in_test_line, resident.cores
 		FROM workflow_runs r LEFT JOIN commands c ON c.id = r.launch_command
+		CROSS JOIN (SELECT $12::timestamptz AS at) clock
 		LEFT JOIN commands pc ON pc.id = r.park_command
 		LEFT JOIN LATERAL (
 			SELECT coalesce(sum(m.mem_max), 0)::bigint AS bytes, coalesce(bool_or(m.waits_for_tests), false) AS in_test_line,
@@ -584,7 +587,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		) parked ON true
 		WHERE r.host = $1 AND (r.status NOT IN ($3, $4, $5, $9, $10) OR r.finished_at >= $2)
 		ORDER BY r.created_at, r.id`,
-		host, c.m.At, Failed, Canceled, Succeeded, Waiting, Queued, FindingProject, WaitingDependency, DependencyBlocked, ParkedSignoff)
+		host, c.m.At, Failed, Canceled, Succeeded, Waiting, Queued, FindingProject, WaitingDependency, DependencyBlocked, ParkedSignoff, now)
 	if err != nil {
 		return nil, err
 	}
@@ -595,6 +598,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 			rows.Close()
 			return nil, err
 		}
+		r.Active = r.Active && !r.Waiting
 		r.Starting = r.Starting && r.Active
 		r.Reserving = r.Active && (r.Starting || retry)
 		c.runs = append(c.runs, r)

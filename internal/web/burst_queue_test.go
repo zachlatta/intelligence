@@ -332,7 +332,9 @@ func TestAWaitingRunGivesItsRoomBackWakesAndFinishes(t *testing.T) {
 	}
 
 	f.waitOn(waiter, holder)
-	f.minute(total, 8*gib, begun)
+	f.clock.Add(time.Minute)
+	f.showAgents(map[string]string{"orch-holder": "running", "orch-waiter": "idle"})
+	f.report(total, 8*gib, begun)
 	if got := f.status(next); got != workflow.StartingOrchestrator {
 		t.Fatalf("the waiting run still keeps its room: %s %s", got, f.reason(next))
 	}

@@ -231,7 +231,25 @@ func (e *Engine) steer(ctx context.Context, tx pgx.Tx, r run, m *Move) error {
 		"This run now owns that request: fold it into your work rather than leaving it to a parallel build, deliver it with yours, " +
 		"and answer its requester too (in its email thread when it came by email). " +
 		"Publish with the file-share expected_version guard, and give rebuilt assets whose content changed new file names."
-	if err := e.MessageTx(ctx, tx, r.Account, into, what, text); err != nil {
+	// A move holds its own host's queue and run. A steer across hosts
+	// must never wait for another queue in reverse order.
+	var host string
+	if err := tx.QueryRow(ctx, "SELECT coalesce((SELECT host FROM workflow_runs WHERE account_id=$1 AND id=$2),'')", r.Account, into).Scan(&host); err != nil {
+		return err
+	}
+	if ok, err := tryLockQueue(ctx, tx, host); err != nil {
+		return err
+	} else if !ok {
+		return conflict("the other host's queue is busy, retry the steer")
+	}
+	target, err := e.lockRun(ctx, tx, r.Account, into)
+	if err == nil {
+		if target.Host != host {
+			return conflict("the other run changed hosts, retry the steer")
+		}
+		err = e.messageLocked(ctx, tx, target, what, text)
+	}
+	if err != nil {
 		var ref *Refusal
 		switch {
 		case errors.Is(err, ErrNotFound):

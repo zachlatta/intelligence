@@ -17,10 +17,11 @@ import (
 // when that run lands or ends, and a nudge while the holder is live would contradict its wait.
 // Once the waited-on run is over (succeeded, failed or canceled), the predicate is true so any
 // missed wake surfaces as a stall.
-const notWaitingOnLiveRun = `NOT EXISTS (SELECT 1 FROM workflow_runs w WHERE w.account_id = r.account_id AND w.id <> r.id
+const notWaitingOnLiveRun = `NOT EXISTS (` + waitedRunSQL + ` AND w.status NOT IN ` + overStatuses + `)`
+
+const waitedRunSQL = `SELECT 1 FROM workflow_runs w WHERE w.account_id = r.account_id AND w.id <> r.id
   AND w.id = CASE WHEN lower(btrim(r.activity_waiting_on)) ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-   THEN btrim(r.activity_waiting_on)::uuid END
-  AND w.status NOT IN ` + overStatuses + `)`
+   THEN btrim(r.activity_waiting_on)::uuid END`
 
 // Startup retries and admission own their states. Recheck this predicate under
 // the row lock so another reconciler cannot change eligibility between the scan and delivery.
@@ -234,9 +235,10 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 	var previous string
 	var since *time.Time
 	var event *int64
-	var starting bool
+	var starting, paused bool
 	if err := tx.QueryRow(ctx, `SELECT idle_observation,idle_since,pending_command IS NOT NULL,
- (SELECT event_id FROM workflow_run_latest_transition WHERE run_id=$1) FROM workflow_runs WHERE id=$1`, r.ID).Scan(&previous, &since, &starting, &event); err != nil {
+ r.paused_at IS NOT NULL AND NOT EXISTS (`+waitedRunSQL+` AND w.status IN `+overStatuses+`),
+ (SELECT event_id FROM workflow_run_latest_transition WHERE run_id=$1) FROM workflow_runs r WHERE id=$1`, r.ID).Scan(&previous, &since, &starting, &paused, &event); err != nil {
 		return err
 	}
 	if pending {
@@ -250,7 +252,9 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 		return nil
 	}
 	var recovery *paseoRecovery
-	if fresh && !blocked && !starting {
+	// A deliberate idle pause needs no nudge. A missed end notice or a lost
+	// orchestrator still needs recovery.
+	if fresh && !blocked && !starting && !(paused && status == "idle") {
 		if recovery, err = recoveryFor(ctx, tx, r, now, status); err != nil {
 			return err
 		}
@@ -289,6 +293,13 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 		_, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='stalled',error=$2,updated_at=$3 WHERE id=$1`, r.ID, reason, now)
 		return err
 	case stallContinue:
+		// We already hold the run. Never wait for the queue in this order.
+		// A busy queue leaves the attempt due for the next pass.
+		if r.Waits {
+			if ok, err := tryLockQueue(ctx, tx, r.Host); err != nil || !ok {
+				return err
+			}
+		}
 		return e.continueRun(ctx, tx, r, *event, attempt, recovery)
 	}
 	return nil
@@ -325,7 +336,11 @@ func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64,
 		prompt = "Paseo reported that " + recovery.stopped + ". Continue this workflow at the current step. "
 		note = fmt.Sprintf("Continuation %d of 2: %s. Inspect worker outcomes before continuing.", attempt, recovery.stopped)
 	}
-	msg.Text = withRedelivery(lost, prompt+"Inspect worker outcomes before moving; follow the current step and all gates. Never skip a gate or repeat an external action without checking its result.\n\n"+step+sameTurnReminder)
+	prompt += "Inspect worker outcomes before moving; follow the current step and all gates. Never skip a gate or repeat an external action without checking its result.\n\n" + step + sameTurnReminder
+	if queued, err := e.wakeRun(ctx, tx, r, "", "", prompt); err != nil || queued {
+		return err
+	}
+	msg.Text = withRedelivery(lost, prompt)
 	args, _ := json.Marshal(msg)
 	if err := goesOn(ctx, tx, r.ID); err != nil {
 		return err
@@ -356,7 +371,7 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		return ErrNotFound
 	}
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		r, err := e.lockRun(ctx, tx, account, id)
+		r, err := e.lockQueueAndRun(ctx, tx, account, id)
 		if err != nil {
 			return err
 		}
@@ -398,7 +413,7 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		if err := e.continueRun(ctx, tx, r, event, 1, recovery); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status='running',error='',updated_at=$2,idle_since=NULL,idle_observation='' WHERE id=$1`, r.ID, e.Now())
+		_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status='running',error='',updated_at=$2,idle_since=NULL,idle_observation='' WHERE id=$1 AND status='stalled'`, r.ID, e.Now())
 		return err
 	})
 }

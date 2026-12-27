@@ -248,7 +248,7 @@ const modelWaitResumable = `r.status IN ('` + Running + `', '` + Stalled + `', '
 // resumeModelWaits tells the orchestrator of each run with an open model wait to go on, once its
 // group has a model again, and puts a stalled or waiting_quota run back to running.
 func (e *Engine) resumeModelWaits(ctx context.Context) error {
-	rows, err := e.p.Query(ctx, `SELECT w.run_id::text
+	rows, err := e.p.Query(ctx, `SELECT w.run_id::text,r.host
 		FROM workflow_model_waits w
 		JOIN workflow_runs r ON r.id = w.run_id
 		WHERE w.resolved_at IS NULL AND w.role = ''
@@ -263,13 +263,22 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	hosts := map[string]string{}
+	ids, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
+		var id, host string
+		err := row.Scan(&id, &host)
+		hosts[id] = host
+		return id, err
+	})
 	if err != nil {
 		return err
 	}
 	return e.sweepRuns("resume model wait", ids, func(id string, wait time.Duration) error {
 		return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-			r, err := lockSweptRun(ctx, tx, wait, `WHERE r.id = $1 AND `+modelWaitResumable, id)
+			if err := lockQueue(ctx, tx, hosts[id]); err != nil {
+				return err
+			}
+			r, err := lockSweptRun(ctx, tx, wait, `WHERE r.id = $1 AND r.host=$2 AND `+modelWaitResumable, id, hosts[id])
 			if errors.Is(err, ErrNotFound) {
 				return nil
 			}
@@ -298,6 +307,14 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 			}
 			text := fmt.Sprintf("Intelligence: an eligible model is available in %s again. Continue step %d (%s) in this turn.\n\nModel suggestion:\n- %s: %s%s",
 				token, r.Step+1, stepTitle, token, sug.Note, sameTurnReminder)
+			if queued, err := e.wakeRun(ctx, tx, r, "", "", text); err != nil {
+				return err
+			} else if queued {
+				if err := e.event(ctx, tx, r, "resume", ptr(r.Step), nil, "Model quota returned, queued to resume."); err != nil {
+					return err
+				}
+				return e.closeModelWait(ctx, tx, w.id, "resumed", nil)
+			}
 			args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, Text: text, Behavior: hostclient.Queue})
 			// A V2 run's orchestrator is in its container's own Paseo daemon.
 			c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)

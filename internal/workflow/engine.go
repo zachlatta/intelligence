@@ -603,6 +603,7 @@ func hasFixedDirectory(ctx context.Context, tx pgx.Tx, account int64, d Definiti
 }
 
 type run struct {
+	Waits                                        bool // eligible to give back its place if idle (runWaitsSQL)
 	ContinuedRun                                 string
 	Runtime                                      string // paseo (V1) or container (V2): workflow_runs.runtime
 	ID, Host, Title, Input, Status, Repo, Branch string
@@ -660,7 +661,7 @@ const runSelect = `SELECT r.id::text, r.host, r.title, r.task_summary, r.input, 
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
 	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime,
-	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.orchestrator_model_group, r.schedule_id IS NOT NULL, r.without_environment
+	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.orchestrator_model_group, r.schedule_id IS NOT NULL, r.without_environment, ` + runWaitsSQL + `
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
@@ -670,7 +671,7 @@ func scanRun(row pgx.Row) (run, error) {
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.TaskSummary, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
 		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime,
-		&ov.Provider, &ov.Model, &ov.Thinking, &r.HostNamed, &ov.Group, &r.Scheduled, &r.WithoutEnvironment)
+		&ov.Provider, &ov.Model, &ov.Thinking, &r.HostNamed, &ov.Group, &r.Scheduled, &r.WithoutEnvironment, &r.Waits)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -2951,7 +2952,14 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		prompt += fmt.Sprintf("\n\n%s replied without providing the requested secret(s) %s; they were dismissed. Ask again with --secret if you still need them.",
 			who, quotedNames(pendingNames))
 	}
-	if r.Status == Waiting {
+	idle, err := e.idleWaiter(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	if r.Status == Waiting || idle {
+		if err := goesOn(ctx, tx, r.ID); err != nil {
+			return err
+		}
 		return e.resumeWaiting(ctx, tx, r, prompt, "reply", recorded, approve)
 	}
 	after := Running
@@ -3026,7 +3034,11 @@ func (e *Engine) lockQueueAndRun(ctx context.Context, tx pgx.Tx, account int64, 
 	if err := lockQueue(ctx, tx, host); err != nil {
 		return run{}, err
 	}
-	return e.lockRun(ctx, tx, account, runID)
+	r, err := e.lockRun(ctx, tx, account, runID)
+	if err == nil && r.Host != host {
+		return run{}, conflict("the run changed hosts, try again")
+	}
+	return r, err
 }
 
 // resumeWaiting wakes r, waiting on its ask, with prompt: it unparks its orchestrator and sends it
@@ -3176,12 +3188,16 @@ func (e *Engine) resumeAnswered(ctx context.Context, tx pgx.Tx, r run) error {
 // starts with; once the orchestrator runs, it goes to it as a message. It cannot reach an
 // orchestrator that is being started, and refuses a run that is over.
 func (e *Engine) MessageTx(ctx context.Context, tx pgx.Tx, account int64, runID, what, text string) error {
-	if err := agenttext.Validate(what + "\n" + text); err != nil {
-		return bad("%s", err)
-	}
-	r, err := e.lockRun(ctx, tx, account, runID)
+	r, err := e.lockQueueAndRun(ctx, tx, account, runID)
 	if err != nil {
 		return err
+	}
+	return e.messageLocked(ctx, tx, r, what, text)
+}
+
+func (e *Engine) messageLocked(ctx context.Context, tx pgx.Tx, r run, what, text string) error {
+	if err := agenttext.Validate(what + "\n" + text); err != nil {
+		return bad("%s", err)
 	}
 	switch r.Status {
 	case Succeeded, Failed, Canceled:
@@ -3333,6 +3349,9 @@ func (e *Engine) sendInput(ctx context.Context, tx pgx.Tx, r run, kind, eventTex
 		why = fmt.Sprintf("Resumed: new input from API key %q arrived for the existing orchestrator.", actor.KeyName)
 	}
 	if err := e.unstall(ctx, tx, r, why); err != nil {
+		return err
+	}
+	if queued, err := e.wakeRun(ctx, tx, r, kind, eventText, prompt); err != nil || queued {
 		return err
 	}
 	if !landNoticeFrom(ctx) {
@@ -3517,7 +3536,7 @@ func (e *Engine) forAccount(ctx context.Context, account int64, runID string, f 
 		return ErrNotFound
 	}
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 AND r.account_id = $2 FOR UPDATE OF r", runID, account))
+		r, err := e.lockQueueAndRun(ctx, tx, account, runID)
 		if err != nil {
 			return err
 		}

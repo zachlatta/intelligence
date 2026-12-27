@@ -276,6 +276,31 @@ func (e *Engine) tellAgentTx(ctx context.Context, tx pgx.Tx, account int64, host
 		AND g.host IN (SELECT k.host FROM host_keys k WHERE k.account_id = $3))`, host, agent, account).Scan(&there); err != nil || !there {
 		return err
 	}
+	// A decision can be the very thing a paused orchestrator awaits. A
+	// queued resume takes further notices in its saved prompt. This sweep
+	// already owns the decision row, so defer on contention, never wait
+	// for the queue with that row locked.
+	var id string
+	err := tx.QueryRow(ctx, `SELECT id::text FROM workflow_runs WHERE account_id=$1 AND host=$2
+	AND orchestrator_id=$3 AND runtime='paseo' AND finished_at IS NULL
+	ORDER BY created_at DESC LIMIT 1`, account, host, agent).Scan(&id)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if id != "" {
+		if ok, err := tryLockQueue(ctx, tx, host); err != nil {
+			return err
+		} else if !ok {
+			return errRunLocked
+		}
+		r, err := lockSweptRun(ctx, tx, 0, "WHERE r.id=$1 AND r.host=$2 AND r.orchestrator_id=$3", id, host, agent)
+		if err != nil {
+			return err
+		}
+		if r.Waits || r.ResumeQueuedAt != nil {
+			return e.messageLocked(ctx, tx, r, "Decision or advice", text)
+		}
+	}
 	args, err := json.Marshal(hostclient.AgentArgs{AgentID: agent, Text: text, Behavior: hostclient.Steer})
 	if err != nil {
 		return err

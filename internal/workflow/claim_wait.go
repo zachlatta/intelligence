@@ -18,8 +18,6 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-
-	"github.com/zachlatta/intelligence/internal/agenttext"
 )
 
 // claimWaitStatuses are the statuses of a run waiting on Zach: an ask, or a V2 sign-off.
@@ -163,7 +161,7 @@ func (e *Engine) wakeWaiters(ctx context.Context, account int64, endedRunID, tit
 	}
 	rows, err := e.p.Query(ctx, `SELECT r.id::text FROM workflow_runs r
 		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.orchestrator_id <> ''
-		AND r.status IN `+liveNoticeStatuses+`
+		AND (r.status IN `+liveNoticeStatuses+` OR (r.status='queued' AND r.resume_queued_at IS NOT NULL))
 		AND lower(btrim(r.activity_waiting_on)) = $2
 		ORDER BY r.created_at LIMIT 500`, account, target)
 	if err != nil {
@@ -196,7 +194,8 @@ func (e *Engine) wakeWaiters(ctx context.Context, account int64, endedRunID, tit
 			if tag.RowsAffected() == 0 {
 				return nil
 			}
-			if err := e.wakeRun(ctx, tx, r, what, text); err != nil {
+			r.Waits = true // the other run has already ended
+			if err := e.messageLocked(ctx, tx, r, what, text); err != nil {
 				return err
 			}
 			wokeOne = true
@@ -226,81 +225,61 @@ func (e *Engine) wakeWaiters(ctx context.Context, account int64, endedRunID, tit
 	return len(woken), errors.Join(errs...)
 }
 
-// wakeRun tells r, which waited on another run (status --waiting-on), what ended its wait. While it
-// waited it kept no room for its peak (runWaitsSQL), and many may wait on one run, so it takes room
-// again as an answered run does: with room it goes on now, and otherwise it goes back in its host's
-// queue, with what to tell it, and goes on from there. A run at work is only told, as is one whose
-// host does not show it idle: the queue refuses a queued run's moves, and must not stop work going
-// on. So is one a schedule started: scheduled work never waits here. The caller holds the host's
-// queue lock and r's row (lockQueueAndRun).
-func (e *Engine) wakeRun(ctx context.Context, tx pgx.Tx, r run, what, text string) error {
+// wakeRun takes back an idle run's place. The caller holds the host queue
+// lock, then the run row. Return true when the queue owns delivery from here.
+// Keep the original prompt alone: resumeAnswered adds failed inputs at send
+// time and links this event before looking for additional queued inputs.
+func (e *Engine) wakeRun(ctx context.Context, tx pgx.Tx, r run, kind, text, prompt string) (bool, error) {
 	idle, err := e.idleWaiter(ctx, tx, r)
-	if err != nil {
-		return err
-	}
-	if !idle || r.Scheduled {
-		return e.MessageTx(ctx, tx, r.Account, r.ID, what, text)
-	}
-	if err := agenttext.Validate(what + "\n" + text); err != nil {
-		return bad("%s", err)
+	if err != nil || !idle {
+		return false, err
 	}
 	rk, err := resumeQueueRank(ctx, tx, r, false)
 	if err != nil {
-		return err
+		return false, err
 	}
 	why, admitReason, err := e.roomToResume(ctx, tx, r, rk.Tier)
 	if err != nil {
-		return err
+		return false, err
 	}
 	now := e.Now()
 	if why == "" {
 		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "wake", admitReason, rk.Reason); err != nil {
-			return err
+			return false, err
 		}
-		// Its peak counts again, and no minute shows it yet: it is starting, as a run from the queue is.
-		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET dequeued_at = $2 WHERE id = $1", r.ID, now); err != nil {
-			return err
-		}
-		return e.MessageTx(ctx, tx, r.Account, r.ID, what, text)
-	}
-	told, err := e.eventID(ctx, tx, r, "message", ptr(r.Step), nil, what)
-	if err != nil {
-		return err
-	}
-	if err := e.event(ctx, tx, r, "queued", nil, nil, why); err != nil {
-		return err
-	}
-	prompt := fmt.Sprintf("%s:\n\n%s\n\nDecide what it means for the run, and carry on.", what, text)
-	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, queue_reason = $3, queue_priority_reason = $4,
-		resume_queued_at = $5, resume_prompt = $6, resume_event_id = $7, updated_at = $5 WHERE id = $1`,
-		r.ID, Queued, why, rk.Reason, now, prompt, told); err != nil {
-		return err
-	}
-	r.Status, r.ResumeQueuedAt = Queued, &now
-	return e.refreshActivity(ctx, tx, r)
-}
-
-// idleWaiter says whether r has nothing going on: a running run the queue may hold, whose host
-// reports its orchestrator idle, no other agent of it at work and nothing on its way to it, and
-// none of whose commands waits for the host's full-suite lock.
-func (e *Engine) idleWaiter(ctx context.Context, tx pgx.Tx, r run) (bool, error) {
-	if r.Status != Running || r.Runtime == RuntimeContainer || r.Orchestrator == "" || r.skipsQueue() {
-		return false, nil
-	}
-	var fresh, blocked, pending bool
-	var status, observation string
-	if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, e.Now(), r.WorkspaceID).Scan(&fresh, &status, &blocked, &pending, &observation); err != nil {
+		_, err = tx.Exec(ctx, "UPDATE workflow_runs SET dequeued_at=$2 WHERE id=$1", r.ID, now)
 		return false, err
 	}
-	if !fresh || status != "idle" || blocked || pending {
+	var event *int64
+	if kind != "" {
+		id, err := e.eventID(ctx, tx, r, kind, ptr(r.Step), nil, text)
+		if err != nil {
+			return false, err
+		}
+		event = &id
+	}
+	if err := e.event(ctx, tx, r, "queued", nil, nil, why); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status=$2, queue_reason=$3, queue_priority_reason=$4,
+ resume_queued_at=$5, resume_prompt=$6, resume_event_id=$7, updated_at=$5, error=''
+ WHERE id=$1`, r.ID, Queued, why, rk.Reason, now, prompt, event); err != nil {
+		return false, err
+	}
+	r.Status, r.ResumeQueuedAt = Queued, &now
+	return true, e.refreshActivity(ctx, tx, r)
+}
+
+// Use the state locked before an end notice, step change or unstall cleared
+// the wait. Recheck actual host activity just before taking the place.
+func (e *Engine) idleWaiter(ctx context.Context, tx pgx.Tx, r run) (bool, error) {
+	if !r.Waits || r.Status != Running && r.Status != Stalled || r.Runtime != RuntimePaseo || r.skipsQueue() || r.Scheduled {
 		return false, nil
 	}
-	var inTestLine bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agent_minutes m
-		WHERE m.host = $1 AND m.waits_for_tests AND m.minute = (SELECT max(minute) FROM host_minutes WHERE host = $1)
-		AND m.agent_id IN (SELECT agent_id FROM workflow_run_agents WHERE run_id = $2 UNION SELECT $3))`,
-		r.Host, r.ID, r.Orchestrator).Scan(&inTestLine)
-	return !inTestLine, err
+	var idle bool
+	err := tx.QueryRow(ctx, `SELECT `+idleWaiterSQL+` FROM workflow_runs r
+ CROSS JOIN (SELECT $2::timestamptz AS at) clock WHERE r.id=$1`, r.ID, e.Now()).Scan(&idle)
+	return idle, err
 }
 
 func (e *Engine) wakeWaitersBestEffort(ctx context.Context, account int64, endedRunID, title, status string) {

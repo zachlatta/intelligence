@@ -168,7 +168,14 @@ func (e *Engine) refreshActivity(ctx context.Context, tx pgx.Tx, r run) error {
 	}
 	live := r.Status == Running || r.Status == Waiting || r.Status == ParkedSignoff || r.Status == Stalled
 	waiting := ""
-	if live && waitsOnPerson(r) {
+	if r.Status == Queued && r.ResumeQueuedAt != nil {
+		// Another message may have queued this wake before the run it
+		// waited for ended. Keep the target for its land or end notice.
+		if err := tx.QueryRow(ctx, `SELECT CASE WHEN EXISTS (`+waitedRunSQL+`) THEN r.activity_waiting_on ELSE '' END
+			FROM workflow_runs r WHERE r.id=$1`, r.ID).Scan(&waiting); err != nil {
+			return err
+		}
+	} else if live && waitsOnPerson(r) {
 		target, err := EvaluateRunWaitTarget(ctx, tx, r.ID, e.Now())
 		if err != nil {
 			return err

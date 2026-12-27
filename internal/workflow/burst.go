@@ -16,12 +16,55 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// runWaitsSQL is true of a running run (alias r) that waits on another live run of its account
-// (status --waiting-on <run id>). It has nothing to do until Intelligence wakes it, which takes it
-// through the queue again (wakeRun), so it keeps no room for its peak meanwhile. Its agents stay as
-// they are: something of theirs may still run in the background, and parking would stop it. What
-// memory they do use is in the host's minute, and counts.
-const runWaitsSQL = `(r.status = '` + Running + `' AND r.runtime = '` + RuntimePaseo + `' AND NOT ` + notWaitingOnLiveRun + `)`
+// runWaitsSQL names runs that can give back their place. A declaration alone
+// never suffices. Check idleWaiterSQL in the same snapshot. Runs allowed to
+// wake without queueing retain their place.
+const runWaitsSQL = `(r.runtime = 'paseo' AND r.schedule_id IS NULL AND NOT r.started_by_hand
+ AND r.priority <> 'immediate' AND (r.status = 'stalled' OR
+ (r.status = 'running' AND (r.paused_at IS NOT NULL OR NOT ` + notWaitingOnLiveRun + `))))`
+
+// idleWaiterSQL is shared by both capacity reads and the locked wake decision.
+// Include recorded agents even across a missing parent, and new descendants
+// even before capture. The host clock is supplied as clock.at by the caller.
+// A report preceding the wake cannot prove the run has gone idle again.
+const idleWaiterSQL = `(r.pending_command IS NULL AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
+ AND r.orchestrator_id <> '' AND EXISTS (
+ SELECT 1 FROM hosts h JOIN agents o ON o.host=h.name AND o.id=r.orchestrator_id
+ WHERE h.name=r.host AND h.connected AND h.status_error='' AND h.stream_id IS NOT NULL
+ AND h.last_seen>clock.at-interval '1 minute' AND h.report_received_at>clock.at-interval '1 minute'
+ AND (r.dequeued_at IS NULL OR h.report_received_at>r.dequeued_at)
+ AND o.status='idle')
+ AND NOT ` + runWorkSQL + `)`
+
+// A queued wake leaves the agents in place. If one begins work by itself,
+// count it even before the queue delivers the saved prompt.
+const queuedWorkSQL = `(r.status='queued' AND r.resume_queued_at IS NOT NULL AND r.park_command IS NULL
+ AND r.runtime='paseo' AND ` + runWorkSQL + `)`
+
+const runWorkSQL = `EXISTS (
+ WITH RECURSIVE members(id) AS (
+   (SELECT r.orchestrator_id UNION SELECT r.project_agent_id WHERE r.project_agent_id<>''
+    UNION SELECT agent_id FROM workflow_run_agents WHERE run_id=r.id AND host=r.host
+    UNION SELECT id FROM agents WHERE host=r.host AND workspace_id=nullif(r.workspace_id,''))
+   UNION SELECT a.id FROM agents a JOIN members p ON a.parent_id=p.id WHERE a.host=r.host
+ )
+ SELECT 1 FROM agents a JOIN members m ON m.id=a.id WHERE a.host=r.host
+   AND (a.status NOT IN ('idle','closed','error') OR a.attention_reason='permission')
+ UNION ALL SELECT 1 FROM permission_resolutions p JOIN members m ON m.id=p.agent_id
+   WHERE p.host=r.host AND p.status IN ('pending','error','stuck') AND p.cleared_at IS NULL
+ UNION ALL SELECT 1 FROM agent_interruptions i WHERE i.host=r.host
+   AND (i.status='waiting' OR (i.command_id IS NOT NULL AND i.acted_at >=
+     (SELECT report_received_at FROM hosts WHERE name=r.host)))
+   AND (i.run_id=r.id OR i.agent_id IN (SELECT id FROM members))
+ UNION ALL SELECT 1 FROM commands c WHERE c.host=r.host AND c.status IN ('queued','sent','running')
+   AND c.expires_at>clock.at AND (c.args->>'agentId' IN (SELECT id FROM members)
+     OR c.args->>'workspaceId'=nullif(r.workspace_id,'') OR c.args->>'runId'=r.id::text)
+ UNION ALL SELECT 1 FROM agent_minutes m WHERE m.host=r.host AND m.waits_for_tests
+   AND m.minute=(SELECT max(minute) FROM host_minutes WHERE host=r.host)
+   AND m.agent_id IN (SELECT id FROM members)
+ )`
+
+const releasedSQL = `CASE WHEN ` + runWaitsSQL + ` THEN ` + idleWaiterSQL + ` ELSE false END`
 
 // heavy says whether starting k is held to the checks here.
 func (c *capacity) heavy(k candidate) bool {

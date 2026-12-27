@@ -2990,8 +2990,11 @@ Run row locks and the unique `(run_id, event_id, attempt)` key coordinate server
 Each continuation attempt and the stalled transition write an event and update `updated_at`, so
 both appear in What happened. Finished-turn attention is not a permission block; only a current
 `permission` attention reason or an open pending/error/stuck permission audit prevents recovery.
-Admission-waiting runs and startup retries are excluded before scanning and again under the run
-lock; this watchdog neither calls admission nor spends a startup retry. Each run reconciles in
+Queued runs and startup retries are excluded before scanning and again under the run lock.
+An idle run that declared a pause gets no continuation and cannot stall from idleness. The
+watchdog still recovers a closed or failed orchestrator and a missed notice when the run it
+waited for ended. If the pause released capacity, that wake and a manual Resume go through
+admission (The run queue). Neither spends a startup retry. Each run reconciles in
 its own transaction, and failures are reported together so one bad run cannot roll back healthy
 recoveries. The minute worker lives beside `RunStartRetries` and stops with the server.
 `workflow_run_latest_transition` is a security-invoker view of the latest lifecycle event;
@@ -5419,13 +5422,12 @@ Queued and ended runs refuse this move; a run waiting for a reply can still repo
 `--paused` (`"paused": true`) says that the run has stopped for now, such as to make room for another:
 `workflow_runs.paused_at` keeps since when, and its page and the runs table show **paused** rather
 than running. It must say what it waits for, with
-`--waiting-on`: a few words, or a run's id. Only a running run can be paused, and it keeps its status, step, place and memory
-estimate: the flag is for readers, and neither the queue nor the stall watchdog reads it (add
-`--waiting-on <run id>` to pause for another run, which the watchdog then leaves alone as before). It
-ends by itself when the run reports again without it, makes any other move but `summarize`, gets
-input, a message or the watchdog's word to go on, or changes status or step (a trigger, so whatever
-makes the change). The notice that another run landed goes to every run on the repository and does
-not end it, unless the run was waiting on that one.
+`--waiting-on`: a few words, or a run's id. Only a running run can be paused. It keeps its
+status, step and memory estimate. The queue gives its place back while its host shows it idle
+(The run queue), and the watchdog leaves an intentional idle pause alone. The pause ends when
+the run reports again without it, makes any other move but `summarize`, gets input or a message,
+or changes status or step. A sibling land notice ends it only when the run waited for that sibling
+or the notice has to queue for room.
 Lines older than 30 minutes are marked stale. Ended runs show “Last activity”. A run that was queued,
 held for another run, parked on an ask or stalled is no longer doing what it last reported, so its
 line reads “Queued now. Last report: …” (Held for another run, Waiting, Stalled), and its page heads the line **Last**
@@ -6787,17 +6789,27 @@ and never stop, park or slow down a run that is going.
 to come; the memory they do use is in the measured minute and still counts:
 
 - a run waiting on Zach, or parked for a sign-off (`waiting`, `parked_signoff`);
-- a run that waits on another live run (`status --waiting-on <run id>`; any other text after
-  `--waiting-on` keeps its room). Its agents are left as they are. When the other run ends or lands,
-  Intelligence wakes it: with room it is told at once and goes on, counted as starting; without, it
-  goes back in the host's queue as an answered run does (tier 5, or 3 when it is landing; its page
-  says “Woken by the run it waited on”), and is told once it has room. One whose host does not show
-  it idle, or that has a command in the line for the full-suite lock, is only told, never queued:
-  what it has going on goes on. So is one a schedule started;
+- an idle Paseo run that declared a pause (`status --paused`), stalled, or waits for another
+  live run (`status --waiting-on <run id>`). Other waiting text alone keeps its room. The agents
+  stay in place. Scheduled runs, immediate runs and runs started by hand keep their place and
+  their existing right to go on. A deploy claim gives no extra priority or capacity.
 - runs whose commands wait for the host's full-suite lock (Test capacity, below). One suite runs at
   a time, so all of those in the line keep room for one peak, the largest of theirs. The host reads
   the line itself and reports it (`agent_minutes.waits_for_tests`, Linux hosts); nothing is guessed
   from what an agent writes.
+
+To give a place back, the connected host must have sent a heartbeat and a full agent report
+within the last minute. The orchestrator must be idle, with no busy worker, permission block,
+login recovery, outstanding command or agent in the test line. A missing or stale report keeps
+the place, even on a host without resource measurements.
+
+When a message, reply, model suggestion, Resume or notice wakes an idle run, Intelligence
+checks room again under the host's queue lock. With room it counts as starting immediately.
+Otherwise it rejoins the queue as an answered run does, with its prompt saved until there is
+room. Later inputs wait with it. A run already at work gets the message directly. An agent can
+also start working independently, for example when a background command finishes. Its work
+counts as soon as the host reports it, even while a prompt is queued. This can take the host
+above its cap until work drains. The queue does not interrupt work already under way.
 
 What a run adds to CPU and load is its own workflow's measured CPU (`workflow_cpu_estimate`,
 readable with SQL): a run's cores are the CPU time its recorded agents used together, averaged over

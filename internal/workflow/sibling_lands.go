@@ -277,7 +277,7 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 		coalesce((SELECT max(h.origin_url) FROM host_repositories h WHERE h.host = r.host AND h.directory = r.repo), ''),
 		(v.definition->'steps'->r.step->>'id') IS NOT DISTINCT FROM $3
 		FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version)
-		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.repo <> '' AND r.orchestrator_id <> '' AND r.status IN `+liveNoticeStatuses+`
+		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.repo <> '' AND r.orchestrator_id <> '' AND (r.status IN `+liveNoticeStatuses+` OR (r.status='queued' AND r.resume_queued_at IS NOT NULL))
 		AND ((v.definition->'steps'->r.step->>'id') IS DISTINCT FROM $3 OR r.status = $4 OR lower(btrim(r.activity_waiting_on)) = $2)
 		ORDER BY r.created_at LIMIT 500`, n.account, n.runID, LandStepID, Waiting)
 	if err != nil {
@@ -317,9 +317,9 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 				return e.tellOpenAsk(ctx, tx, n.account, s.id, what, text)
 			}
 			if waited.RowsAffected() > 0 {
-				return e.wakeRun(ctx, tx, r, what, text)
+				r.Waits = true
 			}
-			return e.MessageTx(ctx, tx, n.account, s.id, what, text)
+			return e.messageLocked(ctx, tx, r, what, text)
 		})
 		var ref *Refusal
 		switch {

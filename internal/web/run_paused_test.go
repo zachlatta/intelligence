@@ -188,8 +188,8 @@ func TestOnlyARunningRunIsPaused(t *testing.T) {
 	}
 }
 
-// The stall watchdog is as it was: an idle run that waits on no other is told to go on, paused or not.
-func TestTheWatchdogsWordEndsAPause(t *testing.T) {
+// A deliberate pause can outlast the whole idle window. A lost orchestrator still needs recovery.
+func TestIdlePauseSurvivesWatchdog(t *testing.T) {
 	t.Parallel()
 	f := newStallFixture(t)
 	b := f.reset(t)
@@ -202,15 +202,23 @@ func TestTheWatchdogsWordEndsAPause(t *testing.T) {
 	rep := wfReport()
 	rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-1", Status: "idle", RequiresAttention: true, AttentionReason: "finished"}}
 	engine := workflow.NewEngine(f.d.Owner, f.clock.Now)
-	for range 2 {
+	check := func() {
 		if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 			t.Fatal(ack.Error)
 		}
 		if err := engine.ReconcileStalls(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		f.clock.Add(3 * time.Minute)
+		f.clock.Add(15 * time.Minute)
 	}
+	check()
+	check()
+	if n := countRows(t, f.d, "SELECT count(*) FROM workflow_run_continuations"); n != 0 || g.pausedAt() == nil {
+		t.Fatalf("idle pause interrupted, %d continuations", n)
+	}
+	rep.Paseo.Agents[0].Status = "closed"
+	check()
+	check()
 	if n := countRows(t, f.d, `SELECT count(*) FROM workflow_run_continuations WHERE run_id = $1`, run); n != 1 {
 		t.Fatalf("%d continuations, want 1", n)
 	}
