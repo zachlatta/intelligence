@@ -1,4 +1,5 @@
 """What the browser tests of the Bots pages share: how they wait, and what a failed part leaves behind.
+sitecustomize.py also loads it into every other browser driver, for the one retry of a load that a network change dropped.
 
 A test waits for a text, a state, the focus or a finished request (expect, eventually), and once those are there for the page
 to be drawn (drawn) or to stand still (still). A fixed wait is only for showing that nothing happens, or for a time that is itself

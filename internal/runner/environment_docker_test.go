@@ -161,7 +161,7 @@ func TestDockerOutputIsBounded(t *testing.T) {
 	dockerT(t, "run", "-d", "--name", name, "--network", "none", "--log-driver", "local", "--entrypoint", "sh", image, "-c",
 		"head -c 40000000 /dev/zero | tr '\\0' x; echo the end; sleep 60")
 	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", name).Run() })
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDockerOutputIsBounded$")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
 	cmd.Env = append(os.Environ(), container+"="+name)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("checking output: %v\n%s", err, out)

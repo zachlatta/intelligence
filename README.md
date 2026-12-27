@@ -9201,8 +9201,10 @@ server's last requests and log lines, and the path of a screenshot of each open 
 after 30 s, with what still moved. Two effects of the machine are recognized and printed, which
 shows with `-v` or when the part fails. `NETWORK CHANGED`: Chromium dropped a load that the test started
 because a network interface came or went, as with every container that starts or ends, and it is done
-once more. `BUSY COMPUTER`: a saved chat took over 500 ms by the clock, and counts only if the page's
-own processor time, and everything else in `at_once`, says that the machine was slow and not the page.
+once more. Every driver in both packages gets that retry from `internal/web/testdata/sitecustomize.py`,
+without an import, if its file is named `*_browser.py`. `BUSY COMPUTER`: a saved chat took over
+500 ms by the clock, and counts only if the page's own processor time, and everything else in `at_once`,
+says that the machine was slow and not the page.
 
 The V2 rehearsal (`TestV2Rehearsal` in `internal/web`) is skipped unless
 `INTELLIGENCE_V2_REHEARSAL_IMAGE` names a runtime image. With it set, the test runs V2 runs end to
