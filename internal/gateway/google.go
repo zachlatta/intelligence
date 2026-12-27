@@ -23,8 +23,9 @@ const antigravity = "antigravity"
 //
 // The gateway swaps the bearer for the login's Google access token. Only the listed Cloud Code
 // RPCs are allowed, all POST. Usage comes from response.usageMetadata in the generateContent body
-// or each streamGenerateContent chunk. Google sends no quota headers. The few hosts agy
-// reaches without CLOUD_CODE_URL are served by the CONNECT interception (googleInterceptHosts).
+// or each streamGenerateContent chunk; Google sends no quota headers (retrieveUserQuotaSummary is
+// the quota). The few hosts agy reaches without CLOUD_CODE_URL are served by the CONNECT
+// interception (googleInterceptHosts).
 func Google(upstream *url.URL) *Provider {
 	if upstream == nil {
 		upstream, _ = url.Parse(GoogleUpstream)

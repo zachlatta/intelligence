@@ -62,6 +62,9 @@ providers through this one resource. Until the release, the running gateway beha
   responses with no model and no tokens, so the usage views, budgets and login readings miss them.
   Release it as above; nothing else changes, and rows recorded before the release stay as they
   were (nothing rewrites them).
+- **Antigravity's non-streaming generation.** The gateway forwards `POST /v1internal:generateContent`,
+  which Antigravity's web search calls, and records its usage. A gateway released before this answers
+  it 403, so the search fails. Release it as above; nothing else changes.
 
 ### Ports and the tailnet
 

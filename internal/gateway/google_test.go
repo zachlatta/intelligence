@@ -306,7 +306,7 @@ func TestGoogleAllowsOnlyCloudCodeRPCs(t *testing.T) {
 		_, _ = io.WriteString(w, "{}")
 	}))
 	for _, rpc := range []string{"loadCodeAssist", "fetchAdminControls", "fetchUserInfo", "fetchAvailableModels",
-		"listExperiments", "retrieveUserQuotaSummary", "writeTrajectoryAcls", "streamGenerateContent"} {
+		"listExperiments", "retrieveUserQuotaSummary", "writeTrajectoryAcls", "generateContent", "streamGenerateContent"} {
 		resp, err := rawClient.Do(h.request(t, "POST", "/google/v1internal:"+rpc, h.token, strings.NewReader("{}")))
 		if err != nil {
 			t.Fatal(err)

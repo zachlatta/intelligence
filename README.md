@@ -1413,10 +1413,10 @@ each CLI behaves behind it.
   whose access token is the run's `igt_` token (its expiry in the future), which it sends as its
   bearer. Only the Cloud Code RPCs agy makes are forwarded, all `POST /v1internal:<rpc>`
   (`loadCodeAssist`, `fetchAdminControls`, `fetchUserInfo`, `fetchAvailableModels`,
-  `listExperiments`, `retrieveUserQuotaSummary`, `writeTrajectoryAcls`, `generateContent`, `streamGenerateContent`),
-  to `daily-cloudcode-pa.googleapis.com`, with the login's Google access token as the bearer;
-  anything else is 403 in Google's error shape (`{"error": {"message", "status"}}`). What does not
-  follow `CLOUD_CODE_URL` reaches the gateway through the CONNECT proxy
+  `listExperiments`, `retrieveUserQuotaSummary`, `writeTrajectoryAcls`, `generateContent`,
+  `streamGenerateContent`), to `daily-cloudcode-pa.googleapis.com`, with the login's Google access
+  token as the bearer; anything else is 403 in Google's error shape (`{"error": {"message", "status"}}`).
+  What does not follow `CLOUD_CODE_URL` reaches the gateway through the CONNECT proxy
   (`HTTPS_PROXY=http://run:<igt_ token>@<gateway>:3128`, with `SSL_CERT_FILE` holding the system
   roots plus the gateway CA), which intercepts TLS for four hosts only, by name, on port 443, and
   only for a token that allows `antigravity`: `www.googleapis.com` (`GET /oauth2/v2/userinfo`) and
