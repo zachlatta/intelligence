@@ -293,7 +293,7 @@ func loadBot(ctx context.Context, q querier, account int64, ref string, lock boo
 	}
 	sql := `SELECT ` + botColumns + ` FROM bots b WHERE b.account_id = $1 AND b.deleted_at IS NULL AND ` + cond
 	if lock {
-		sql += ` FOR UPDATE OF b`
+		sql += ` FOR NO KEY UPDATE OF b`
 	}
 	return scanBot(q.QueryRow(ctx, sql, account, ref))
 }

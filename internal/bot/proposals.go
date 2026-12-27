@@ -204,7 +204,7 @@ func loadBotAnyTx(ctx context.Context, tx pgx.Tx, account int64, botID string) (
 	var quiet []byte
 	var deleted bool
 	err := tx.QueryRow(ctx, `SELECT `+botColumns+`, b.deleted_at IS NOT NULL FROM bots b
-		WHERE b.account_id = $1 AND b.id = $2::uuid FOR UPDATE OF b`, account, botID).Scan(
+		WHERE b.account_id = $1 AND b.id = $2::uuid FOR NO KEY UPDATE OF b`, account, botID).Scan(
 		&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,

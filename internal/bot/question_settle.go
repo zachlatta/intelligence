@@ -85,7 +85,7 @@ func (s *Store) SettlePost(ctx context.Context, account int64, host, turnID, id 
 			return err
 		}
 		// what settles and what asked, in the order of lockAskersTx
-		if _, err := tx.Exec(ctx, `SELECT 1 FROM bots WHERE account_id = $1 AND (id = $2::uuid OR id = (SELECT bot_id FROM bot_owner_posts WHERE id = $3::uuid)) ORDER BY id FOR UPDATE`,
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM bots WHERE account_id = $1 AND (id = $2::uuid OR id = (SELECT bot_id FROM bot_owner_posts WHERE id = $3::uuid)) ORDER BY id FOR NO KEY UPDATE`,
 			account, t.BotID, id); err != nil {
 			return err
 		}

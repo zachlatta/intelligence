@@ -588,7 +588,7 @@ func contentOf(ctx context.Context, tx pgx.Tx, botID, p, sum string) (string, bo
 // lockBot takes botID's row lock, which every writer of its files and every start of its turns
 // holds; a deleted bot's too.
 func lockBot(ctx context.Context, tx pgx.Tx, botID string) error {
-	_, err := tx.Exec(ctx, `SELECT 1 FROM bots WHERE id = $1 FOR UPDATE`, botID)
+	_, err := tx.Exec(ctx, `SELECT 1 FROM bots WHERE id = $1 FOR NO KEY UPDATE`, botID)
 	return err
 }
 

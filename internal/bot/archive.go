@@ -46,7 +46,7 @@ type archivedState struct {
 func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName string, now time.Time) (map[string]string, error) {
 	var was archivedState
 	var slug, name string
-	if err := tx.QueryRow(ctx, `SELECT status, is_primary, slug, name FROM bots WHERE id = $1 FOR UPDATE`, botID).Scan(&was.Status, &was.Primary, &slug, &name); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT status, is_primary, slug, name FROM bots WHERE id = $1 FOR NO KEY UPDATE`, botID).Scan(&was.Status, &was.Primary, &slug, &name); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bots SET status = 'archived', is_primary = false, deleted_at = $2, updated_at = $2 WHERE id = $1`, botID, now); err != nil {

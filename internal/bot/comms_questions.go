@@ -291,7 +291,7 @@ func tellTurnsOutTx(ctx context.Context, tx pgx.Tx, topic string, now time.Time)
 		return err
 	}
 	var id string
-	err = tx.QueryRow(ctx, `SELECT b.id::text FROM bots b WHERE b.account_id = $1 AND `+topicsPrimaryBot+` FOR UPDATE`, account).Scan(&id)
+	err = tx.QueryRow(ctx, `SELECT b.id::text FROM bots b WHERE b.account_id = $1 AND `+topicsPrimaryBot+` FOR NO KEY UPDATE`, account).Scan(&id)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows): // it was there when the turns ran out: the owner is asked after all
 		if _, not, ok := strings.Cut(why, "Not woken: "); ok {

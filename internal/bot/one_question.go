@@ -40,9 +40,10 @@ func recordTx(ctx context.Context, tx pgx.Tx, from commsSender, t *lockedTopic, 
 }
 
 // lockAskersTx locks the bots whose records questions have, and bots, in one order: two posts that ask, answer and
-// wake each other's bots in different topics then take turns.
+// wake each other's bots in different topics then take turns. Leave the keys alone here and in
+// lockBot and loadBot: each post already holds KEY SHARE on its sender through sender_bot_id.
 func lockAskersTx(ctx context.Context, tx pgx.Tx, questions []int64, bots ...string) error {
-	_, err := tx.Exec(ctx, `SELECT 1 FROM bots WHERE id = ANY($2::uuid[]) OR id IN (SELECT bot_id FROM bot_owner_posts WHERE topic_message_id = ANY($1::bigint[])) ORDER BY id FOR UPDATE`,
+	_, err := tx.Exec(ctx, `SELECT 1 FROM bots WHERE id = ANY($2::uuid[]) OR id IN (SELECT bot_id FROM bot_owner_posts WHERE topic_message_id = ANY($1::bigint[])) ORDER BY id FOR NO KEY UPDATE`,
 		questions, bots)
 	return err
 }

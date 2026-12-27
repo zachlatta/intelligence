@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -550,6 +551,43 @@ func TestTwoServersAskAQuestionOnce(t *testing.T) {
 }
 
 // Bots that ask and wake each other in two topics at once each get their question in, with no deadlock.
+func TestBotsAskAndWakeEachOtherInExistingTopics(t *testing.T) {
+	t.Parallel()
+	f, _, _ := ownerFixture(t)
+	// Posting by id avoids the channel lock taken when opening a topic by title.
+	fence := f.asks("Fence", "Choose a wood.").Topic.ID
+	paint := f.asks("Paint", "Choose a colour.").Topic.ID
+	alpha, beta := f.working("alpha-bot"), f.working("beta-bot")
+
+	// Keep both senders' foreign key locks until both posts finish, as if each had
+	// just inserted its message when the other tried to lock the bots.
+	tx, err := f.d.Owner.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(f.ctx) }()
+	if _, err := tx.Exec(f.ctx, `SELECT 1 FROM bots WHERE slug IN ('alpha-bot', 'beta-bot') FOR KEY SHARE`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(f.ctx, 5*time.Second)
+	defer cancel()
+	ask := func(turn, topic, other, text string) func() error {
+		return func() error {
+			p, err := f.s.HostPostTopic(ctx, f.ann, "host-1", turn, CommsPost{Topic: topic, Text: "@" + other + " @owner " + text, New: true, Kind: "money"})
+			if err != nil {
+				return fmt.Errorf("asking while @%s is posting: %w", other, err)
+			}
+			if !p.Escalated || len(p.Wakes) != 1 || p.Wakes[0].Bot != other || p.Wakes[0].Status != WakeQueued {
+				return fmt.Errorf("wanted a question waking @%s, got %+v", other, p)
+			}
+			return nil
+		}
+	}
+	atOnce(t, ask(alpha, fence, "beta-bot", "Buy cedar?"), ask(beta, paint, "alpha-bot", "Buy red?"))
+	f.wantTopic("fence", fence, TopicWaitingOwner, 1)
+	f.wantTopic("paint", paint, TopicWaitingOwner, 1)
+}
+
 func TestBotsThatAskInTwoTopicsAtOnceDoNotBlockEachOther(t *testing.T) {
 	t.Parallel()
 	f, _, _ := ownerFixture(t)

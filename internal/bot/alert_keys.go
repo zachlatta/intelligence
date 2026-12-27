@@ -406,10 +406,10 @@ func (s *Store) SendDeviceAlert(ctx context.Context, auth AlertKeyAuth, req Devi
 		noticeURL      string
 	)
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		// Lock bots FOR KEY SHARE before locking bot_alert_keys FOR UPDATE so lock ordering
-		// matches archiveBot (bots -> bot_alert_keys) and avoids 40P01 deadlocks on concurrent archive.
+		// FOR SHARE waits for archiveBot's FOR NO KEY UPDATE before we lock the alert key.
+		// Both paths take the bot first.
 		var botLocked int
-		if err := tx.QueryRow(ctx, `SELECT 1 FROM bots WHERE id = $1 AND account_id = $2 FOR KEY SHARE`,
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM bots WHERE id = $1 AND account_id = $2 FOR SHARE`,
 			auth.BotID, auth.AccountID).Scan(&botLocked); errors.Is(err, pgx.ErrNoRows) {
 			return ErrAlertKeyInvalid
 		} else if err != nil {
