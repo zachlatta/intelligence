@@ -23,6 +23,7 @@ func TestBotOnAModelGroup(t *testing.T) {
 	rep := wfReport()
 	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{{Name: "codex", Available: true, Models: []hostclient.Model{{ID: "sol", Thinking: []string{"high"}}}}})
 	sendReport(t, h, rep)
+	allowBotTurns(t, d, "host-1")
 	for _, s := range []string{
 		`INSERT INTO usage_accounts(provider,account,first_seen,last_seen) VALUES('codex','one',now(),now())`,
 		`INSERT INTO usage_sources(host,provider,account,ok,received_at) VALUES('host-1','codex','one',true,now())`,

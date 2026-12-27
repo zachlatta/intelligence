@@ -187,6 +187,7 @@ func TestProposalDecisionDispatch(t *testing.T) {
 			r.reviewer(r.bot, `"scope":"all"`)
 			needsExec(t, r.d, `UPDATE hosts SET providers='[{"name":"claude","available":true,"models":[{"id":"m"}]}]' WHERE name='host-1'`)
 			needsExec(t, r.d, "UPDATE bot_turns SET status='succeeded',host='host-1',outcome='no_change',finished_at=now(),settled_at=now(),collected_at=now() WHERE bot_id=$1", r.bot.ID)
+			allowBotTurns(t, r.d, "host-1")
 			input := strings.Repeat("word ", 5000) + "Check this last sentence."
 			id := r.fileRun(map[string]any{"input": input})
 			r.decisionSweep()

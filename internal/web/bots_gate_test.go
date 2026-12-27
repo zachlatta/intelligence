@@ -41,6 +41,7 @@ func TestBotGateTestRoutes(t *testing.T) {
 		ON CONFLICT (name) DO UPDATE SET last_seen = now(), connected = true`); err != nil {
 		t.Fatal(err)
 	}
+	allowBotTurns(t, d, "host-1")
 	if rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"watch","name":"Watch","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch); rec.Code != http.StatusCreated {
 		t.Fatalf("create = %d %s", rec.Code, rec.Body)
 	}

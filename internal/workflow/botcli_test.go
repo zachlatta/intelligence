@@ -120,6 +120,8 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 			"", "PUT", "/api/bots/chief", "Bearer iapt_test", map[string]any{"ownerMain": true}},
 		{[]string{"update", "chief", "--owner-main=false"},
 			"", "PUT", "/api/bots/chief", "Bearer iapt_test", map[string]any{"ownerMain": false}},
+		{[]string{"update", "chief", "--keep-host=false"},
+			"", "PUT", "/api/bots/chief", "Bearer iapt_test", map[string]any{"keepHost": false}},
 		{[]string{"update", "chief", "--reflect=true", "--reflect-every", "12"},
 			"", "PUT", "/api/bots/chief", "Bearer iapt_test", map[string]any{"reflectEnabled": true, "reflectEveryHours": 12.0}},
 		{[]string{"update", "chief", "--reflect=false"},

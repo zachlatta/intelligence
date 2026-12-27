@@ -69,14 +69,15 @@ func TestBotStreamSendsTurnsThatCouldNotStart(t *testing.T) {
 func TestBotStartReasons(t *testing.T) {
 	t.Parallel()
 	for detail, want := range map[string]string{
-		"could not start: No eligible model in main":                                                                                                     "no model was available",
-		"could not start: expired before the host was connected to receive it":                                                                           "its computer did not answer in time",
-		"could not start: the bot's host h1 is not an enrolled host of this account":                                                                     "it is set up to run somewhere that is not available",
-		"could not start: bot agent: agent env X would carry a credential":                                                                               "its computer could not start the agent",
-		"could not start: no connected host of this account can run the bot's turn":                                                                      "no computer was connected to run it",
-		"could not start: no always-on connected host can run the bot's model claude/m: choose another model for the bot, or connect a host that has it": "no always-on connected computer can run its model",
-		`could not start: no always-on connected host can run the bot's model group "Main": No eligible model in main on always-on-b: Quota reserve.`:    "no always-on connected computer can run its model group",
-		`could not start: no always-on connected host can run the bot's model group "Main" or its fixed model claude/m: No eligible model in main`:       "no always-on connected computer can run its model group",
+		"could not start: No eligible model in main":                                                                                                                "no model was available",
+		"could not start: expired before the host was connected to receive it":                                                                                      "its computer did not answer in time",
+		"could not start: the bot's host h1 is not an enrolled host of this account":                                                                                "it is set up to run somewhere that is not available",
+		"could not start: bot agent: agent env X would carry a credential":                                                                                          "its computer could not start the agent",
+		"could not start: no connected host of this account can run the bot's turn":                                                                                 "no computer was connected to run it",
+		"could not start: no always-on connected host can run the bot's model claude/m: choose another model for the bot, or connect a host that has it":            "no always-on connected computer can run its model",
+		`could not start: no always-on connected host can run the bot's model group "Main": No eligible model in main on always-on-b: Quota reserve.`:               "no always-on connected computer can run its model group",
+		`could not start: no always-on connected host can run the bot's model group "Main" or its fixed model claude/m: No eligible model in main`:                  "no always-on connected computer can run its model group",
+		"could not start: no connected host of this account can run the bot's turn: its computer h1 is not allowed to run bot turns (allow it on the account page)": "no computer that may run bots could take it",
 		"": "it could not start", // nothing is known: no computer is blamed
 	} {
 		if got := botStartReason(detail); got != want {
@@ -97,6 +98,7 @@ func TestBotChatSaysNoHostCanRunTheModel(t *testing.T) {
 			t.Parallel()
 			h, d := dbServer(t)
 			sendReport(t, h, wfReport())
+			allowBotTurns(t, d, "host-1")
 			if _, err := d.Owner.Exec(t.Context(), `INSERT INTO model_groups (account_id, name, token) SELECT account_id, 'Main', 'main_model' FROM host_keys WHERE host = 'host-1'`); err != nil {
 				t.Fatal(err)
 			}

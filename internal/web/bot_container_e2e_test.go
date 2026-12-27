@@ -182,7 +182,8 @@ func TestV2BotContainerTurnEndToEnd(t *testing.T) {
 		}
 	}
 
-	// Alpha's turn starts in a container of its own on host-a.
+	// Alpha's turn starts in a container of its own on host-a, which may run bots.
+	allowBotTurns(t, g.d, "host-a")
 	rec := call(t, g.h, http.MethodPost, "/api/bots/alpha/messages", `{"text":"Plan my week."}`, sameOriginFetch)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("message alpha: %d %s", rec.Code, rec.Body)

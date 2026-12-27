@@ -1,0 +1,642 @@
+package bot
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// Which of the always-on hosts a bot's turn goes to: only one that may run bots, and of those the one
+// with the most room, but for a warm agent's, which keeps its next turn until it is short of room itself.
+
+// load is how busy a host is in its newest minute.
+type load struct{ mem, cpu float64 } // percent used
+
+var (
+	calm   = load{30, 20}
+	busier = load{60, 20}
+)
+
+// roomy is a fixture with the real scoring and three always-on hosts: host-1 and host-2 may run bots, and host-3,
+// which has by far the most room, may not. Bot "rover" may move.
+func roomy(t *testing.T) *engineFixture {
+	t.Helper()
+	f := newEngineFixture(t)
+	f.host(f.ann, "host-2")
+	f.host(f.ann, "host-3")
+	f.mayRunBots("host-3", false)
+	f.laneHosts()
+	f.e.Paseo = PaseoLauncher{Room: workflow.NewEngine(f.d.Owner, f.clock.Now)}
+	f.botOff(f.ann, "rover")
+	f.loads(calm, busier)
+	return f
+}
+
+func (f *engineFixture) mayRunBots(host string, may bool) {
+	f.t.Helper()
+	f.exec(`UPDATE hosts SET bot_turns_allowed = $2 WHERE name = $1`, host, may)
+}
+
+// loads has host-1 and host-2 report a minute as busy as one and two, and host-3 one with nothing to do.
+func (f *engineFixture) loads(one, two load) {
+	f.t.Helper()
+	for host, l := range map[string]load{"host-1": one, "host-2": two, "host-3": {2, 1}} {
+		f.minute(host, l, 0)
+	}
+}
+
+// minute has host report its newest minute, with programs waiting for memory psi percent of it.
+func (f *engineFixture) minute(host string, l load, psi float64) {
+	f.t.Helper()
+	const total = 32 << 30
+	f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min, psi_mem_some)
+		VALUES ($1, date_trunc('minute', $2::timestamptz), 6, 16, $3, $4, $5, $6, $7)
+		ON CONFLICT (host, minute) DO UPDATE SET cpu_avg_pct = excluded.cpu_avg_pct, load1 = excluded.load1,
+			mem_available_min = excluded.mem_available_min, psi_mem_some = excluded.psi_mem_some`,
+		host, f.clock.Now(), l.cpu, 16*l.cpu/100, int64(total), int64(total*(100-l.mem)/100), psi)
+}
+
+func (f *engineFixture) wantOn(turn, host string) hostclient.BotTurnStartArgs {
+	f.t.Helper()
+	c, a, ok := f.started(turn) // its newest start
+	if !ok {
+		got, _ := f.turn(turn)
+		f.t.Fatalf("turn did not start: %+v", got)
+	}
+	if got := c.Host; got != host {
+		f.t.Fatalf("started on %s, want %s", got, host)
+	}
+	return a
+}
+
+// waitsFor fails unless turn is queued, as no failed start, and says each of why.
+func (f *engineFixture) waitsFor(turn string, why ...string) {
+	f.t.Helper()
+	got, _ := f.turn(turn)
+	if got.Status != TurnQueued || got.StartFailures != 0 {
+		f.t.Fatalf("turn = %+v, want it queued with no failure", got)
+	}
+	for _, w := range why {
+		if !strings.Contains(got.Error, w) {
+			f.t.Fatalf("error %q lacks %q", got.Error, w)
+		}
+	}
+}
+
+func (f *engineFixture) nothingOn(host string) {
+	f.t.Helper()
+	if n := f.count(`SELECT count(*) FROM commands WHERE host = $1`, host); n != 0 {
+		f.t.Fatalf("%s got %d commands", host, n)
+	}
+}
+
+// warmed has rover's main chat answer once on host-1, where agent-1 stays warm.
+func (f *engineFixture) warmed() {
+	f.t.Helper()
+	turn := f.say("rover", "", "Hi")
+	f.pass()
+	f.wantOn(turn, "host-1")
+	f.run(turn, "agent-1")
+	f.agent("agent-1", "idle", 1, "The heron nests by the weir.")
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.collect(turn, map[string]string{"MEMORY.md": "Herons nest by the weir."})
+}
+
+func TestATurnGoesToTheAllowedHostWithTheMostRoom(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		one, two load
+		host     string
+	}{
+		"more memory":              {busier, calm, "host-2"},
+		"more memory, first":       {calm, busier, "host-1"},
+		"the tighter one counts":   {load{20, 60}, load{40, 30}, "host-2"},
+		"as much goes by name":     {calm, calm, "host-1"},
+		"one is short of memory":   {load{85, 5}, load{70, 60}, "host-2"},
+		"one is short of CPU":      {load{5, 90}, load{70, 60}, "host-2"},
+		"both short, still starts": {load{95, 5}, load{88, 5}, "host-2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := roomy(t)
+			f.loads(c.one, c.two)
+			turn := f.say("rover", "", "Hi")
+			f.pass()
+			f.wantOn(turn, c.host)
+			f.nothingOn("host-3")
+		})
+	}
+}
+
+// Turns that start together are not all sent where the last minute showed the most room.
+func TestTurnsThatStartTogetherSpread(t *testing.T) {
+	t.Parallel()
+	f := roomy(t)
+	f.loads(calm, calm)
+	for i := range 4 {
+		slug := fmt.Sprintf("rover-%d", i)
+		f.botOff(f.ann, slug)
+		f.say(slug, "", "Hi")
+	}
+	f.pass()
+	for _, host := range []string{"host-1", "host-2"} {
+		if n := f.count(`SELECT count(*) FROM bot_turns WHERE host = $1`, host); n != 2 {
+			t.Errorf("%s got %d of 4 turns, want 2", host, n)
+		}
+	}
+}
+
+func TestAWarmAgentKeepsItsBotUntilItsHostIsShortOfRoom(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		change func(f *engineFixture)
+		host   string
+	}{
+		"the other has more room": {func(f *engineFixture) { f.loads(load{70, 60}, load{5, 5}) }, "host-1"},
+		"short of memory":         {func(f *engineFixture) { f.loads(load{90, 10}, busier) }, "host-2"},
+		"short of CPU":            {func(f *engineFixture) { f.loads(load{20, 95}, busier) }, "host-2"},
+		"programs wait for memory": {func(f *engineFixture) {
+			for range 2 {
+				f.clock.Add(time.Minute)
+				f.loads(calm, busier)
+				f.minute("host-1", calm, 40)
+			}
+		}, "host-2"},
+		"it measures itself no more": {func(f *engineFixture) {
+			f.clock.Add(5 * time.Minute)
+			f.minute("host-2", busier, 0)
+		}, "host-2"},
+		"it is not connected":   {func(f *engineFixture) { f.die("host-1"); f.clock.Add(2 * time.Minute) }, "host-2"},
+		"it may not run bots":   {func(f *engineFixture) { f.mayRunBots("host-1", false) }, "host-2"},
+		"it is being drained":   {func(f *engineFixture) { f.exec(`UPDATE hosts SET draining = true WHERE name = 'host-1'`) }, "host-2"},
+		"its agent still works": {func(f *engineFixture) { f.agent("agent-1", "running", 0, ""); f.loads(load{90, 95}, calm) }, "host-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := roomy(t)
+			f.warmed()
+			c.change(f)
+			turn := f.say("rover", "", "And the kingfisher?")
+			f.pass()
+			a := f.wantOn(turn, c.host)
+			if warm := c.host == "host-1"; (a.ReuseAgentID == "agent-1") != warm {
+				t.Fatalf("reuses %q on %s", a.ReuseAgentID, c.host)
+			}
+			f.nothingOn("host-3")
+		})
+	}
+}
+
+// Bots that keep their host (every bot from before hosts were chosen by room) go where they went: to the host of their last turn, else the
+// first by name, however full it is.
+func TestABotThatKeepsItsHostIsNotMovedForRoom(t *testing.T) {
+	t.Parallel()
+	f := roomy(t)
+	f.exec(`UPDATE bots SET keep_host = true`)
+	f.loads(load{95, 95}, calm)
+	f.warmed()
+	turn := f.say("rover", "", "And the kingfisher?")
+	f.pass()
+	if a := f.wantOn(turn, "host-1"); a.ReuseAgentID != "agent-1" {
+		t.Fatalf("reuses %q", a.ReuseAgentID)
+	}
+}
+
+// So does one whose repository is a checkout on its host.
+func TestABotWithACheckoutIsNotMovedForRoom(t *testing.T) {
+	t.Parallel()
+	f := roomy(t)
+	f.exec(`UPDATE bots SET repo = '/w/app'`)
+	f.loads(load{95, 95}, calm)
+	turn := f.say("rover", "", "Hi")
+	f.pass()
+	f.wantOn(turn, "host-1")
+}
+
+func TestAPinnedBotStaysOnItsHostHoweverFull(t *testing.T) {
+	t.Parallel()
+	f := roomy(t)
+	f.exec(`UPDATE bots SET host = 'host-1'`)
+	f.loads(load{95, 95}, calm)
+	turn := f.say("rover", "", "Hi")
+	f.pass()
+	f.wantOn(turn, "host-1")
+}
+
+// However a turn comes to need a host, one that may not run bots is not it, also when no other is up:
+// the turn waits, says why, and starts once one may.
+func TestNoTurnGoesToAHostThatMayNotRunBots(t *testing.T) {
+	t.Parallel()
+	const notAllowed = "is not allowed to run bot turns"
+	message := func(f *engineFixture) string { return f.say("rover", "", "Hi") }
+	for name, c := range map[string]struct {
+		setup func(f *engineFixture)
+		turn  func(f *engineFixture) string
+		why   []string
+	}{
+		"a first turn":              {func(*engineFixture) {}, message, []string{ErrNoHost.Msg, "none of this account's computers is allowed to run bot turns"}},
+		"a warm agent":              {func(f *engineFixture) { f.mayRunBots("host-1", true); f.warmed() }, message, []string{ErrNoHost.Msg}},
+		"a pinned bot":              {func(f *engineFixture) { f.exec(`UPDATE bots SET host = 'host-3'`) }, message, []string{"its computer host-3 " + notAllowed}},
+		"a bot that keeps its host": {func(f *engineFixture) { f.exec(`UPDATE bots SET keep_host = true`) }, message, []string{ErrNoHost.Msg}},
+		"a lost host": {func(f *engineFixture) {
+			f.mayRunBots("host-1", true)
+			f.warmed()
+			f.die("host-1")
+			f.clock.Add(2 * time.Minute)
+		}, message, []string{ErrNoHost.Msg, "its computer host-1 is not connected (last seen "}},
+		"a start tried again": {func(f *engineFixture) { f.mayRunBots("host-1", true) }, func(f *engineFixture) string {
+			turn := message(f)
+			f.pass()
+			f.wantOn(turn, "host-1")
+			f.mayRunBots("host-1", false)
+			c, _, _ := f.started(turn)
+			f.finish(c.ID, hostclient.CommandFailed, hostclient.CommandResult{NotStarted: true}, "disk trouble")
+			f.exec(`UPDATE bot_turns SET start_failures = 0, start_retry_at = NULL`)
+			return turn
+		}, nil},
+		"a routine": {func(*engineFixture) {}, func(f *engineFixture) string {
+			r := f.dueNow("")
+			return f.firing(r)
+		}, []string{ErrNoHost.Msg}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := roomy(t)
+			f.mayRunBots("host-1", false)
+			f.mayRunBots("host-2", false)
+			c.setup(f)
+			f.mayRunBots("host-2", false)
+			turn := c.turn(f)
+			if name == "a warm agent" {
+				f.mayRunBots("host-1", false)
+			}
+			starts := f.starts()
+			for range 3 {
+				f.pass()
+			}
+			f.waitsFor(turn, c.why...)
+			if f.starts() != starts {
+				t.Fatal("it started")
+			}
+			f.nothingOn("host-3")
+
+			f.dead = nil
+			for _, h := range []string{"host-1", "host-3"} {
+				f.mayRunBots(h, true)
+			}
+			f.pass()
+			f.wantOn(turn, map[bool]string{true: "host-3", false: "host-1"}[name != "a warm agent" && name != "a bot that keeps its host" && name != "a lost host"])
+		})
+	}
+}
+
+// dueNow is a routine of rover's that has just come due, with gate as its gate command.
+func (f *engineFixture) dueNow(gate string) Routine {
+	f.t.Helper()
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "rover", RoutineSpec{Name: str("Look"), Instructions: str("Look at the weir."), Every: str("24h"), GateCommand: &gate})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.exec(`UPDATE bot_routines SET next_at = $2 WHERE id = $1`, r.ID, f.clock.Now())
+	return r
+}
+
+// firing has r's slot fire and returns the turn it queued.
+func (f *engineFixture) firing(r Routine) (turn string) {
+	f.t.Helper()
+	f.pass()
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT id::text FROM bot_turns WHERE routine_id = $1`, r.ID).Scan(&turn); err != nil {
+		f.t.Fatal(err)
+	}
+	return turn
+}
+
+// A gate runs no model, but it runs the bot's own command in its folder.
+func TestAGateGoesOnlyToAHostThatMayRunBots(t *testing.T) {
+	t.Parallel()
+	gates := func(f *engineFixture) (hosts []string) {
+		for _, c := range f.commands(hostclient.BotGateRunKind) {
+			hosts = append(hosts, c.Host)
+		}
+		return hosts
+	}
+	t.Run("the one with the most room", func(t *testing.T) {
+		t.Parallel()
+		f := roomy(t)
+		f.loads(busier, calm)
+		f.dueNow("true")
+		f.pass()
+		if got := gates(f); len(got) != 1 || got[0] != "host-2" {
+			t.Fatalf("gates on %v", got)
+		}
+	})
+	t.Run("none", func(t *testing.T) {
+		t.Parallel()
+		f := roomy(t)
+		f.mayRunBots("host-1", false)
+		f.mayRunBots("host-2", false)
+		r := f.dueNow("true")
+		f.pass()
+		if got := gates(f); len(got) != 0 {
+			t.Fatalf("gates on %v", got)
+		}
+		if why := f.text(`SELECT reason FROM bot_routine_firings WHERE routine_id = $1 ORDER BY id DESC LIMIT 1`, r.ID); !strings.Contains(why, "allowed to run bot turns") {
+			t.Fatalf("the firing says %q", why)
+		}
+		if _, err := f.e.TestGate(f.ctx, f.ann, owner, "rover", r.ID, ""); err == nil || !strings.Contains(err.Error(), "allowed to run bot turns") {
+			t.Fatalf("testing the gate = %v", err)
+		}
+	})
+	t.Run("its turn goes where it ran", func(t *testing.T) {
+		t.Parallel()
+		f := roomy(t)
+		r := f.dueNow("true")
+		f.pass()
+		if got := gates(f); len(got) != 1 || got[0] != "host-1" {
+			t.Fatalf("gates on %v", got)
+		}
+		f.loads(load{90, 90}, calm)
+		f.finish(f.commands(hostclient.BotGateRunKind)[0].ID, hostclient.CommandSucceeded,
+			hostclient.CommandResult{Gate: &hostclient.BotGateResult{WakeAgent: true, ValidJSON: true, Summary: "look"}}, "")
+		f.wantOn(f.firing(r), "host-1")
+	})
+}
+
+// A routine with a computer of its own waits for that one, and is refused one that may not run bots.
+func TestARoutinesOwnHostMustBeAllowed(t *testing.T) {
+	t.Parallel()
+	f := roomy(t)
+	spec := RoutineSpec{Name: str("Look"), Instructions: str("Look at the weir."), Every: str("24h"), Host: str("host-3")}
+	if _, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "rover", spec); err == nil || !strings.Contains(err.Error(), "allowed to run bot turns") {
+		t.Fatalf("a routine on host-3 = %v", err)
+	}
+	spec.Host = str("host-2")
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "rover", spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mayRunBots("host-2", false)
+	f.exec(`UPDATE bot_routines SET next_at = $1`, f.clock.Now())
+	turn := f.firing(r)
+	f.pass()
+	f.waitsFor(turn, "its computer host-2 is not allowed to run bot turns")
+	f.mayRunBots("host-2", true)
+	f.pass()
+	f.wantOn(turn, "host-2")
+}
+
+func TestAContainerTurnGoesOnlyToAHostThatMayRunBots(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.e.Container = ContainerLauncher{}
+	f.publishImage()
+	f.containerHost(f.ann, "box-1")
+	f.mayRunBots("box-1", false)
+	f.bot(f.ann, "boxed")
+	f.exec(`UPDATE bots SET runtime = 'container'`)
+	turn := f.say("boxed", "", "Hi")
+	f.pass()
+	f.waitsFor(turn, "allowed to run bot turns")
+	f.mayRunBots("box-1", true)
+	f.pass()
+	f.wantOn(turn, "box-1")
+}
+
+// A bot that moves takes its files, as its last turn left them, and what it was doing with it.
+func TestAMovedBotKeepsItsFilesAndItsTrainOfThought(t *testing.T) {
+	t.Parallel()
+	f := roomy(t)
+	f.warmed()
+	if _, err := f.s.PutFile(f.ctx, f.ann, owner, "rover", hostclient.BotSkillPath("count"), "Count the nests.", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.loads(load{92, 20}, calm)
+	turn := f.say("rover", "", "And the kingfisher?")
+	f.pass()
+	a := f.wantOn(turn, "host-2")
+	files := map[string]string{}
+	for _, fl := range a.Files {
+		files[fl.Path] = fl.Content
+	}
+	for path, want := range map[string]string{"MEMORY.md": "Herons nest by the weir.", hostclient.BotSkillPath("count"): "Count the nests.", "SOUL.md": f.file("rover", "SOUL.md")} {
+		if files[path] != want {
+			t.Errorf("%s went as %q, want %q", path, files[path], want)
+		}
+	}
+	for _, want := range []string{"## Handoff from previous session", "The heron nests by the weir.", "## Recent conversation history", "And the kingfisher?"} {
+		if !strings.Contains(a.Prompt, want) {
+			t.Errorf("the new session's prompt lacks %q", want)
+		}
+	}
+	if a.ReuseAgentID != "" {
+		t.Errorf("it reuses %q, which is on host-1", a.ReuseAgentID)
+	}
+	if got := f.text(`SELECT session_break_reason || ' ' || handoff_included FROM bot_turns WHERE id = $1`, turn); got != "host_moved true" {
+		t.Errorf("the turn says %q", got)
+	}
+
+	// What it does there comes back too, and its next turn goes on there.
+	f.run(turn, "agent-2")
+	f.moveAgent("agent-2", "host-2")
+	f.clock.Add(2 * time.Second)
+	if _, err := f.s.Done(f.ctx, f.ann, "host-2", turn, "done"); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE agents SET status = 'closed', updated_at = $1 WHERE id = 'agent-2'`, f.clock.Now())
+	f.clock.Add(3 * time.Minute)
+	f.loads(calm, busier)
+	f.pass()
+	f.collect(turn, map[string]string{"MEMORY.md": "Herons by the weir, kingfishers by the bridge."})
+	next := f.say("rover", "", "Thanks")
+	f.pass()
+	if a := f.wantOn(next, "host-2"); a.ReuseAgentID != "agent-2" {
+		t.Errorf("its next turn reuses %q", a.ReuseAgentID)
+	}
+	if got := f.file("rover", "MEMORY.md"); got != "Herons by the weir, kingfishers by the bridge." {
+		t.Errorf("MEMORY.md = %q", got)
+	}
+}
+
+// moveAgent files agent, which the fixture has host-1 report, under host.
+func (f *engineFixture) moveAgent(agent, host string) {
+	f.t.Helper()
+	f.exec(`INSERT INTO workspaces (host, id, name, kind, status, directory) VALUES ($1, 'wks-bot', 'Bot', 'directory', 'done', '/b') ON CONFLICT DO NOTHING`, host)
+	f.exec(`UPDATE agents SET host = $1 WHERE id = $2`, host, agent)
+}
+
+// A lane's next turn does not start on another host before the last one's files are back from its own.
+func TestABotDoesNotMoveBeforeItsFilesAreBack(t *testing.T) {
+	t.Parallel()
+	f := roomy(t)
+	first := f.say("rover", "", "Hi")
+	f.pass()
+	f.run(first, "agent-1")
+	f.agent("agent-1", "idle", 1, "Hello.")
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass() // it ended, and its files are asked for
+	f.loads(load{95, 95}, calm)
+	again := f.say("rover", "", "More")
+	for range 3 {
+		f.pass()
+	}
+	if _, _, ok := f.started(again); ok {
+		t.Fatal("it started on another host with its files still on host-1")
+	}
+	f.collect(first, map[string]string{"MEMORY.md": "Kept."})
+	f.pass()
+	f.wantOn(again, "host-2")
+}
+
+// laneTurns is how many turns of lane are starting or running.
+func (f *engineFixture) laneTurns(lane string) int {
+	f.t.Helper()
+	return f.count(`SELECT count(*) FROM bot_turns WHERE lane_id = $1::uuid AND status IN ('starting', 'running')`, lane)
+}
+
+// Two servers that look at once, while each host in turn has the most room, start one turn of a lane.
+func TestOneLaneNeverStartsOnTwoHostsAtOnce(t *testing.T) {
+	t.Parallel()
+	f := roomy(t)
+	other := NewEngine(f.s)
+	other.Logf = t.Logf
+	other.Paseo = f.e.Paseo
+	b, err := f.s.Get(f.ctx, f.ann, "rover")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 6 {
+		f.say("rover", "", fmt.Sprintf("Message %d", i))
+		if i%2 == 0 {
+			f.loads(calm, busier)
+		} else {
+			f.loads(busier, calm)
+		}
+		var wg sync.WaitGroup
+		for _, e := range []*Engine{f.e, other, f.e, other} {
+			wg.Go(func() {
+				if err := e.dispatch(f.ctx); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		if n := f.laneTurns(b.DefaultThreadID); n != 1 {
+			t.Fatalf("%d turns of the lane at work", n)
+		}
+	}
+	if n := f.starts(); n != 1 {
+		t.Fatalf("%d starts, want 1", n)
+	}
+}
+
+// An agent of the lane that is still at work on another host is stopped first: the next turn waits, saying so.
+func TestALaneWaitsForItsAgentOnAnotherHostToStop(t *testing.T) {
+	t.Parallel()
+	f := roomy(t)
+	first := f.say("rover", "", "Hi")
+	f.pass()
+	f.run(first, "agent-1")
+	if _, err := f.s.Fail(f.ctx, f.ann, "host-1", first, "gave up"); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.collect(first, nil)
+	f.agent("agent-1", "running", 0, "") // it goes on all the same
+	f.mayRunBots("host-1", false)
+	turn := f.say("rover", "", "Again")
+	for range 3 {
+		f.pass()
+	}
+	f.waitsFor(turn, "agent is still at work on host-1")
+	if n := f.count(`SELECT count(*) FROM commands WHERE kind = 'cancel_agent' AND host = 'host-1' AND args->>'agentId' = 'agent-1'`); n != 1 {
+		t.Fatalf("%d stops sent, want 1", n)
+	}
+	f.agent("agent-1", "idle", 2, "Stopped.")
+	f.pass()
+	f.wantOn(turn, "host-2")
+}
+
+// A host that comes back from the dead with a lane's old agent at work, while the lane runs elsewhere, has it stopped.
+func TestAnAgentThatComesBackWhileItsLaneRunsElsewhereIsStopped(t *testing.T) {
+	t.Parallel()
+	f := roomy(t)
+	first := f.say("rover", "", "Hi")
+	f.pass()
+	f.run(first, "agent-1")
+	f.die("host-1")
+	f.clock.Add(3 * time.Hour) // the turn is given up on
+	f.loads(calm, calm)
+	f.pass()
+	if got, _ := f.turn(first); got.Status != TurnFailed {
+		t.Fatalf("the lost turn = %+v", got)
+	}
+	f.clock.Add(time.Hour) // and so are its files, and the stop sent to its host
+	f.exec(`UPDATE commands SET status = 'expired', finished_at = $1 WHERE host = 'host-1' AND status = 'queued'`, f.clock.Now())
+	f.exec(`UPDATE bot_turns SET collected_at = $2 WHERE id = $1`, first, f.clock.Now())
+	f.loads(calm, calm)
+	turn := f.say("rover", "", "Again")
+	f.pass()
+	f.wantOn(turn, "host-2")
+	stops := func() int {
+		return f.count(`SELECT count(*) FROM commands WHERE kind = 'cancel_agent' AND host = 'host-1' AND status = 'queued'`)
+	}
+	if stops() != 0 {
+		t.Fatal("a host that is away was sent a stop")
+	}
+	f.comeBack("host-1")
+	f.pass()
+	f.pass()
+	if n := stops(); n != 1 {
+		t.Fatalf("%d stops for the agent that came back, want 1", n)
+	}
+	if got, _ := f.turn(turn); got.Status != TurnStarting {
+		t.Fatalf("the lane's turn = %+v", got)
+	}
+}
+
+// keepHost is set by the owner, or a token that may edit the bot, and by no proposal.
+func TestKeepHostIsASetting(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	if b := f.bot(f.ann, "rover"); b.KeepHost {
+		t.Fatal("a new bot keeps its host")
+	}
+	on := true
+	b, err := f.s.Update(f.ctx, f.ann, owner, "rover", Patch{KeepHost: &on})
+	if err != nil || !b.KeepHost {
+		t.Fatalf("update = %+v, %v", b, err)
+	}
+	if b, err = f.s.Update(f.ctx, f.ann, owner, "rover", Patch{Role: str("Counts herons")}); err != nil || !b.KeepHost {
+		t.Fatalf("another update = %+v, %v", b, err)
+	}
+	if n := f.count(`SELECT count(*) FROM audit_events WHERE action = 'bot.update' AND summary->'after'->>'keep_host' = 'true' AND summary->'before'->>'keep_host' = 'false'`); n != 1 {
+		t.Fatalf("%d audit records of the change", n)
+	}
+}
+
+func TestAProposalCannotChangeKeepHost(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "rover")
+	err := pgx.BeginFunc(f.ctx, f.d.Owner, func(tx pgx.Tx) error {
+		_, _, _, err := f.s.PrepareProposalTx(f.ctx, tx, f.ann, "bot_update", "rover", "", json.RawMessage(`{"keepHost":false}`))
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "cannot change keepHost") {
+		t.Fatalf("a proposal of keepHost = %v", err)
+	}
+}

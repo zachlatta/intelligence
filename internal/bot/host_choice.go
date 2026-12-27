@@ -1,0 +1,202 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// Which host a bot's turn or gate goes to (README, Bots: Which host). First of all a host must be allowed to run bots
+// (hosts.bot_turns_allowed), however the turn comes to it: a turn carries the bot's private files and chats.
+// Only then does room count.
+
+// HostRoom says which of hosts has the most room for a bot's turn, best first (workflow.Engine).
+type HostRoom interface {
+	BotRoomsTx(ctx context.Context, tx pgx.Tx, hosts []string) ([]workflow.BotRoom, error)
+}
+
+// notAllowed is why nothing of a bot's runs on host.
+func notAllowed(host string) string {
+	return "its computer " + host + " is not allowed to run bot turns (allow it on the account page, or with `intelligence hosts bot-turns " + host + " on`)"
+}
+
+// noHost is ErrNoHost, with why.
+func noHost(why string) error {
+	return &Error{Status: ErrNoHost.Status, Msg: ErrNoHost.Msg + ": " + why, noHost: true}
+}
+
+// Is makes every error of noHost an ErrNoHost.
+func (e *Error) Is(target error) bool { return target == error(ErrNoHost) && e.noHost }
+
+// mayRunBots reports whether bots' turns may run on host.
+func mayRunBots(ctx context.Context, tx pgx.Tx, host string) (bool, error) {
+	var ok bool
+	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT bot_turns_allowed FROM hosts WHERE name = $1), false)`, host).Scan(&ok)
+	return ok, err
+}
+
+// alwaysOnHosts are the hosts a bot with none of its own may be sent to, prefer first, then by name: allowed to
+// run bots, and not one that comes and goes (hosts.intermittent), which sleeps under its work. None is ErrNoHost.
+func alwaysOnHosts(ctx context.Context, tx pgx.Tx, account int64, prefer string, now time.Time) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT h.name FROM hosts h JOIN host_keys k ON k.host = h.name
+		WHERE k.account_id = $1 AND h.bot_turns_allowed AND h.archived_at IS NULL AND NOT h.draining AND NOT h.ephemeral AND NOT h.intermittent
+		  AND h.connected AND h.last_seen > $3::timestamptz - interval '1 minute'
+		ORDER BY h.name = $2 DESC, h.name`, account, prefer, now)
+	if err != nil {
+		return nil, err
+	}
+	hosts, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err == nil && len(hosts) == 0 {
+		err = noHostUp(ctx, tx, account, now)
+	}
+	return hosts, err
+}
+
+// noHostUp is ErrNoHost with why none of the account's hosts takes a bot's turn now: what is wrong with each that
+// may, or that none may.
+func noHostUp(ctx context.Context, tx pgx.Tx, account int64, now time.Time) error {
+	rows, err := tx.Query(ctx, `SELECT CASE WHEN h.draining THEN 'its computer ' || h.name || ' is being put away'
+				WHEN h.ephemeral OR h.intermittent THEN 'its computer ' || h.name || ' is not one that is always on'
+				ELSE coalesce(nullif(host_off(h.name, $2), ''), 'its computer ' || h.name || ' is not ready') END
+		FROM hosts h JOIN host_keys k ON k.host = h.name
+		WHERE k.account_id = $1 AND h.bot_turns_allowed AND h.archived_at IS NULL ORDER BY h.name LIMIT $3`, account, now, maxHostWhys)
+	if err != nil {
+		return err
+	}
+	whys, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	if len(whys) == 0 {
+		return noHost("none of this account's computers is allowed to run bot turns: allow one on the account page, or with `intelligence hosts bot-turns <host> on`")
+	}
+	return noHost(strings.Join(whys, "; ") + ". No other computer is allowed to run bot turns")
+}
+
+// placing is what counts when a host is chosen for a bot's work.
+type placing struct {
+	bot    Bot
+	prefer string // where the bot's folder is
+	warm   bool   // an agent there may go on with the work: it stays there while that host is not short of room
+	stay   bool   // it stays there however full that is: its agent is at work there, or its gate just ran there
+}
+
+// hosts are the hosts that work placed at may go to, best first. A bot that keeps its host (bots.keep_host), or
+// has a checkout on it, is not moved for room.
+func (p PaseoLauncher) hosts(ctx context.Context, tx pgx.Tx, account int64, at placing, now time.Time) ([]string, error) {
+	hosts, err := alwaysOnHosts(ctx, tx, account, at.prefer, now)
+	there := len(hosts) > 0 && hosts[0] == at.prefer
+	if err != nil || p.Room == nil || len(hosts) < 2 || at.bot.KeepHost || at.bot.sharesCheckout() {
+		return hosts, err
+	}
+	rooms, err := p.Room.BotRoomsTx(ctx, tx, hosts)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(rooms))
+	for _, r := range rooms {
+		if there && r.Host == at.prefer && (at.stay || at.warm && r.Short == "") {
+			out = slices.Insert(out, 0, r.Host)
+			continue
+		}
+		out = append(out, r.Host)
+	}
+	return out, nil
+}
+
+// gateRanOn is the host that ran the gate which woke turn id, or "".
+func gateRanOn(ctx context.Context, tx pgx.Tx, id string) (string, error) {
+	var host string
+	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT c.host FROM bot_routine_firings f JOIN commands c ON c.id = f.gate_command_id WHERE f.turn_id = $1 ORDER BY f.id DESC LIMIT 1), '')`, id).Scan(&host)
+	return host, err
+}
+
+// A lane's turns run one at a time (bot_turns_one_active), but an agent may go on after its turn ended: a stop that
+// did not reach its host, or work of its own that it left running. While the lane stays on one host that is one agent, or one folder that the
+// host guards. On two hosts nothing would keep the two apart, so the server does.
+
+// errAtWorkElsewhere: agents of the turn's lane are still at work on other hosts than the one it would go to.
+type errAtWorkElsewhere struct{ agents []laneAgent }
+
+func (errAtWorkElsewhere) Error() string {
+	return "an agent of its thread is still at work on another computer"
+}
+
+type laneAgent struct{ Host, Agent string }
+
+// atWorkSQL is the condition on an ended turn a that its agent g, on host h, is still at work there, as h says now ($1).
+const atWorkSQL = `a.status IN ('succeeded', 'failed', 'canceled') AND a.runtime = 'paseo' AND a.agent_id <> '' AND a.finished_at > $1::timestamptz - interval '7 days'
+	AND g.host = a.host AND g.id = a.agent_id AND g.status IN ('running', 'initializing')
+	AND h.name = a.host AND h.connected AND h.last_seen > $1::timestamptz - interval '1 minute'`
+
+// laneFreeFor refuses, with errAtWorkElsewhere, a start of lane on host while an agent of it works on another.
+func laneFreeFor(ctx context.Context, tx pgx.Tx, lane, host string, now time.Time) error {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT a.host, a.agent_id FROM bot_turns a, agents g, hosts h WHERE a.lane_id = $2::uuid AND a.host <> $3 AND `+atWorkSQL+` ORDER BY 1, 2`, now, lane, host)
+	if err != nil {
+		return err
+	}
+	agents, err := pgx.CollectRows(rows, pgx.RowToStructByPos[laneAgent])
+	if err != nil || len(agents) == 0 {
+		return err
+	}
+	return errAtWorkElsewhere{agents}
+}
+
+// stopOnceTx is stopAgentTx, unless a stop is on its way there.
+func stopOnceTx(ctx context.Context, tx pgx.Tx, a laneAgent, now time.Time) error {
+	var sent bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM commands WHERE host = $1 AND kind = $2 AND args->>'agentId' = $3
+		AND status IN ('queued', 'sent', 'running') AND expires_at > $4)`, a.Host, hostclient.CancelAgentKind, a.Agent, now).Scan(&sent); err != nil || sent {
+		return err
+	}
+	return stopAgentTx(ctx, tx, a.Host, a.Agent, now)
+}
+
+// waitsForAgentsTx has turn t wait until agents, of its lane, have stopped, and stops them.
+func waitsForAgentsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, agents []laneAgent, now time.Time) error {
+	var hosts []string
+	for _, a := range agents {
+		if err := stopOnceTx(ctx, tx, a, now); err != nil {
+			return err
+		}
+		if !slices.Contains(hosts, a.Host) {
+			hosts = append(hosts, a.Host)
+		}
+	}
+	if t.Kind == KindReflect { // nobody waits for it
+		return nil
+	}
+	tag, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = coalesce(start_delayed_since, $2), error = $3
+		WHERE id = $1 AND (start_delayed_since IS NULL OR error <> $3)`, t.ID, now, couldNotStart+"its thread's last agent is still at work on "+strings.Join(hosts, " and ")+", and is being stopped")
+	if err != nil || tag.RowsAffected() == 0 {
+		return err
+	}
+	return publish(ctx, tx, account, t.BotID)
+}
+
+// stopElsewhere stops each agent of a lane that is at work on one host while the lane's turn runs on another: its host was
+// lost, the lane went on without it, and now it is back.
+func (e *Engine) stopElsewhere(ctx context.Context) error {
+	now := e.Store.now()
+	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT a.host, a.agent_id FROM bot_turns r, bot_turns a, agents g, hosts h
+		WHERE r.status IN ('starting', 'running') AND a.lane_id = r.lane_id AND a.host <> r.host AND `+atWorkSQL+` ORDER BY 1, 2`, now)
+	if err != nil {
+		return err
+	}
+	agents, err := pgx.CollectRows(rows, pgx.RowToStructByPos[laneAgent])
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, a := range agents {
+		errs = append(errs, e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) { return nil, stopOnceTx(ctx, tx, a, now) }))
+	}
+	return errors.Join(errs...)
+}

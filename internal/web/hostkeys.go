@@ -114,18 +114,43 @@ func (a *app) removeHost(v viewer) http.HandlerFunc {
 // setIntermittentRoute is POST /api/hosts/{host}/intermittent {"intermittent": true|false}:
 // whether the host comes and goes (a laptop). An intermittent host is shown, offered and given new
 // work only while it is available (host_status.available); it comes back by itself when it
-// reports. A signed-in browser session sets it (the account page), and so does any of the
-// account's host keys as a bearer (`intelligence hosts intermittent`, for unattended agents): a
-// key reaches only its own account's hosts.
-func (a *app) setIntermittentRoute(w http.ResponseWriter, r *http.Request) {
-	if _, ok := bearerOf(r); ok {
-		a.hostWrite(func(acct accounts.Account, _ string) http.HandlerFunc { return a.setIntermittent(acct.ID) })(w, r)
-		return
-	}
-	a.write(func(v viewer) http.HandlerFunc { return a.setIntermittent(v.acct.ID) })(w, r)
+// reports. Who may set it: hostFlagRoute.
+func (a *app) setIntermittentRoute() http.HandlerFunc {
+	return a.hostFlagRoute("intermittent", func(ctx context.Context, host string, on bool) error {
+		if err := a.reg.SetIntermittent(ctx, host, on); err != nil {
+			return err
+		}
+		a.kickQueue(ctx) // unmarked, an ordinary host may start what waited for it
+		return nil
+	})
 }
 
-func (a *app) setIntermittent(account int64) http.HandlerFunc {
+// setBotTurnsRoute is POST /api/hosts/{host}/bot-turns {"allowed": true|false}: whether bots' turns, which carry their
+// private files and chats, may run on the host (fleet.Registry.SetBotTurnsAllowed). Who may set it: hostFlagRoute.
+func (a *app) setBotTurnsRoute() http.HandlerFunc {
+	return a.hostFlagRoute("allowed", func(ctx context.Context, host string, on bool) error {
+		if err := a.reg.SetBotTurnsAllowed(ctx, host, on); err != nil {
+			return err
+		}
+		a.botEngine.Kick() // a turn may wait for it
+		return nil
+	})
+}
+
+// hostFlagRoute sets a yes or no of a host, given as {"<field>": true|false}. A signed-in browser session sets it (the account page), and
+// so does any of the account's host keys as a bearer (`intelligence hosts`, for unattended agents): a
+// key reaches only its own account's hosts.
+func (a *app) hostFlagRoute(field string, set func(ctx context.Context, host string, on bool) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := bearerOf(r); ok {
+			a.hostWrite(func(acct accounts.Account, _ string) http.HandlerFunc { return a.setHostFlag(acct.ID, field, set) })(w, r)
+			return
+		}
+		a.write(func(v viewer) http.HandlerFunc { return a.setHostFlag(v.acct.ID, field, set) })(w, r)
+	}
+}
+
+func (a *app) setHostFlag(account int64, field string, set func(ctx context.Context, host string, on bool) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		host := r.PathValue("host")
 		owns, err := a.store.Owns(r.Context(), account, host)
@@ -137,17 +162,16 @@ func (a *app) setIntermittent(account int64) http.HandlerFunc {
 			http.Error(w, "no such host in this account", http.StatusNotFound)
 			return
 		}
-		var req struct {
-			Intermittent *bool `json:"intermittent"`
-		}
+		var req map[string]*bool
 		if !decode(w, r, &req) {
 			return
 		}
-		if req.Intermittent == nil {
-			http.Error(w, `bad request: want {"intermittent": true} or {"intermittent": false}`, http.StatusBadRequest)
+		on := req[field]
+		if on == nil || len(req) != 1 {
+			http.Error(w, fmt.Sprintf(`bad request: want {"%s": true} or {"%s": false}`, field, field), http.StatusBadRequest)
 			return
 		}
-		err = a.reg.SetIntermittent(r.Context(), host, *req.Intermittent)
+		err = set(r.Context(), host, *on)
 		if errors.Is(err, fleet.ErrUnknownHost) {
 			http.Error(w, host+" has not reported yet", http.StatusNotFound)
 			return
@@ -156,7 +180,6 @@ func (a *app) setIntermittent(account int64) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		a.kickQueue(r.Context()) // unmarked, an ordinary host may start what waited for it
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

@@ -72,14 +72,19 @@ type Dispatch struct {
 // host; without, it refuses with an *Error, leaving Args as they were, and the launcher rolls back
 // what it wrote and may try another host.
 type StartSpec struct {
-	Account    int64
-	Failures   int // the turn's earlier starts that failed: each start of a container has its own
-	Bot        Bot
-	Now        time.Time
-	ReuseHost  string
-	Args       *hostclient.BotTurnStartArgs
-	ModelGroup string
-	PickModel  func(ctx context.Context, tx pgx.Tx, host string, fallback bool) error
+	Account   int64
+	Failures  int // the turn's earlier starts that failed: each start of a container has its own
+	Bot       Bot
+	Now       time.Time
+	ReuseHost string
+	// Warm: an agent on ReuseHost may go on with the turn. AtWork: it is at work there now. GateHost is the host whose
+	// gate woke the turn, "" without one. A launcher that chooses among hosts weighs them (placing).
+	Warm, AtWork bool
+	GateHost     string
+	Lane         string // the turn's lane, which runs on one host at a time
+	Args         *hostclient.BotTurnStartArgs
+	ModelGroup   string
+	PickModel    func(ctx context.Context, tx pgx.Tx, host string, fallback bool) error
 	// FirstModels are what to run rather than whatever the group ranks first, best first: each fills Args for
 	// host, or refuses with an *Error, leaving them as they were, when that host cannot run it. A
 	// launcher tries each on every host it may use before the next, and then PickModel.
@@ -162,42 +167,29 @@ type TurnLauncher interface {
 	RunGate(ctx context.Context, tx pgx.Tx, s GateSpec) (Dispatch, error)
 }
 
-// PaseoLauncher runs turns as Paseo agents on the account's enrolled hosts: bot.host when set,
-// else an always-on connected one, the host of the bot's warm agent first, and for a turn one that
-// can run the bot's model.
-type PaseoLauncher struct{}
-
-// alwaysOnHosts are the hosts a bot with none of its own may be sent to, prefer first, then by name:
-// not one that comes and goes (hosts.intermittent), which sleeps under its work. None is ErrNoHost.
-func alwaysOnHosts(ctx context.Context, tx pgx.Tx, account int64, prefer string, now time.Time) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT h.name FROM hosts h JOIN host_keys k ON k.host = h.name
-		WHERE k.account_id = $1 AND h.archived_at IS NULL AND NOT h.draining AND NOT h.ephemeral AND NOT h.intermittent
-		  AND h.connected AND h.last_seen > $3::timestamptz - interval '1 minute'
-		ORDER BY h.name = $2 DESC, h.name`, account, prefer, now)
-	if err != nil {
-		return nil, err
-	}
-	hosts, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err == nil && len(hosts) == 0 {
-		err = ErrNoHost
-	}
-	return hosts, err
+// PaseoLauncher runs turns as Paseo agents on the account's enrolled hosts: bot.host when set, else an always-on
+// connected one, and for a turn one that can run the bot's model. Either way only one that may run bots (host_choice.go).
+type PaseoLauncher struct {
+	Room HostRoom // chooses among the hosts by their room; nil: the bot's last one, then by name
 }
 
 // pickHost is the host a bot's work that runs no model goes to, or its own host (pinned) for any.
-func (PaseoLauncher) pickHost(ctx context.Context, tx pgx.Tx, account int64, pinned, prefer string, now time.Time) (string, error) {
-	if pinned != "" {
-		var ok bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_keys k JOIN hosts h ON h.name = k.host
-			WHERE k.account_id = $1 AND k.host = $2 AND h.archived_at IS NULL)`, account, pinned).Scan(&ok); err != nil {
+func (p PaseoLauncher) pickHost(ctx context.Context, tx pgx.Tx, account int64, at placing, now time.Time) (string, error) {
+	if pinned := at.bot.Host; pinned != "" {
+		var ok, allowed bool
+		if err := tx.QueryRow(ctx, `SELECT count(*) > 0, coalesce(bool_and(h.bot_turns_allowed), false) FROM host_keys k JOIN hosts h ON h.name = k.host
+			WHERE k.account_id = $1 AND k.host = $2 AND h.archived_at IS NULL`, account, pinned).Scan(&ok, &allowed); err != nil {
 			return "", err
 		}
 		if !ok {
 			return "", &Error{Status: 409, Msg: fmt.Sprintf("the bot's host %s is not an enrolled host of this account", pinned)}
 		}
+		if !allowed {
+			return "", noHost(notAllowed(pinned))
+		}
 		return pinned, nil
 	}
-	hosts, err := alwaysOnHosts(ctx, tx, account, prefer, now)
+	hosts, err := p.hosts(ctx, tx, account, at, now)
 	if err != nil {
 		return "", err
 	}
@@ -205,18 +197,22 @@ func (PaseoLauncher) pickHost(ctx context.Context, tx pgx.Tx, account int64, pin
 }
 
 // placeTurn picks the host of a turn, and its model there when the bot has a model group: the bot's
-// own host, else the first always-on one that can run the model to run before asking the group (the
+// own host, else the first always-on one, best first (hosts), that can run the model to run before asking the group (the
 // bot's preferred one, its session's), else the first its group has a model for, else the first that
 // has its fixed model.
 func (p PaseoLauncher) placeTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (string, error) {
 	if s.Bot.Host != "" {
-		host, err := p.pickHost(ctx, tx, s.Account, s.Bot.Host, "", s.Now)
+		host, err := p.pickHost(ctx, tx, s.Account, placing{bot: s.Bot}, s.Now)
 		if err != nil {
 			return "", err
 		}
 		return host, s.modelOn(ctx, tx, host)
 	}
-	hosts, err := alwaysOnHosts(ctx, tx, s.Account, s.ReuseHost, s.Now)
+	at := placing{bot: s.Bot, prefer: s.ReuseHost, warm: s.Warm, stay: s.AtWork}
+	if s.GateHost != "" && !s.AtWork && !s.Bot.KeepHost {
+		at.prefer, at.stay = s.GateHost, true
+	}
+	hosts, err := p.hosts(ctx, tx, s.Account, at, s.Now)
 	if err != nil {
 		return "", err
 	}
@@ -283,6 +279,9 @@ func (p PaseoLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (D
 	if err != nil {
 		return Dispatch{}, err
 	}
+	if err := laneFreeFor(ctx, tx, s.Lane, host, s.Now); err != nil {
+		return Dispatch{}, err
+	}
 	if host != s.ReuseHost {
 		s.Args.ReuseAgentID = ""
 	}
@@ -316,7 +315,7 @@ func (PaseoLauncher) CollectWorkspace(ctx context.Context, tx pgx.Tx, s CollectS
 }
 
 func (p PaseoLauncher) RunGate(ctx context.Context, tx pgx.Tx, s GateSpec) (Dispatch, error) {
-	host, err := p.pickHost(ctx, tx, s.Account, s.Bot.Host, s.PreferHost, s.Now)
+	host, err := p.pickHost(ctx, tx, s.Account, placing{bot: s.Bot, prefer: s.PreferHost, warm: true}, s.Now)
 	if err != nil {
 		return Dispatch{}, err
 	}
@@ -795,6 +794,11 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			return nil, err
 		}
 		if away != "" {
+			if ok, err := mayRunBots(ctx, tx, away); err != nil {
+				return nil, err
+			} else if !ok {
+				return nil, waitsForHostTx(ctx, tx, account, t, notAllowed(away), now)
+			}
 			var refused *Error
 			if err := checkRoutineHost(ctx, tx, b, away); errors.As(err, &refused) {
 				p, ferr := startFailedTx(ctx, tx, account, t.ID, startFailure{why: refused.Msg, certain: true}, now)
@@ -982,6 +986,12 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			return nil, err
 		}
 		var hadPriorSession bool
+		if t.Kind == "routine" && !args.IsolatedSession && !b.KeepHost && b.Host == "" {
+			// its session is on one host, and it may go to another
+			if in.Handoff, hadPriorSession, err = loadLaneHandoff(ctx, tx, b, lane); err != nil {
+				return nil, err
+			}
+		}
 		if (t.Kind == "message" || t.Kind == "goal") && !args.IsolatedSession {
 			if in.Missed, err = missedMessages(ctx, tx, t.ThreadID, prevAgent, in.History); err != nil {
 				return nil, err
@@ -1093,7 +1103,12 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		}
 		placed := b
 		placed.Host = cmp.Or(away, b.Host)
-		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: placed, Now: now, ReuseHost: prevHost, Args: &args, MainFolderBusy: mainBusy, Topic: t.Kind == KindComms, Before: before}
+		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: placed, Now: now, ReuseHost: prevHost, Args: &args, MainFolderBusy: mainBusy, Topic: t.Kind == KindComms, Before: before,
+			Lane: lane, Warm: args.ReuseAgentID != "" || mayContinue && group != ""}
+		spec.AtWork = spec.Warm && prevAgentStatus == "running"
+		if spec.GateHost, err = gateRanOn(ctx, tx, t.ID); err != nil {
+			return nil, err
+		}
 		var groupRef, suggestionRef any
 		var backupFor string
 		if group != "" {
@@ -1168,11 +1183,14 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			return err
 		})
 		var be *Error
+		var busy errAtWorkElsewhere
 		switch {
 		case errors.Is(err, errFolderBusy):
 			return nil, waitsItsTurnTx(ctx, tx, t.ID, now)
+		case errors.As(err, &busy):
+			return nil, waitsForAgentsTx(ctx, tx, account, t, busy.agents, now)
 		case errors.Is(err, ErrNoHost):
-			return nil, noHostTx(ctx, tx, account, t, now) // stays queued until a host connects
+			return nil, noHostTx(ctx, tx, account, t, err.Error(), now) // stays queued until a host that may run it is up
 		case errors.As(err, &be):
 			// Nothing was queued. What this server lacks (501) no retry brings.
 			p, ferr := startFailedTx(ctx, tx, account, t.ID, startFailure{why: be.Msg, certain: true, permanent: be.Status == 501}, now)

@@ -286,6 +286,7 @@ export interface BotPatch {
   allowEmergencyNotices?: boolean | null;
   quietHours?: BotQuietHours | null;
   commsWakesEnabled?: boolean | null;
+  keepHost?: boolean | null;
   reflectEnabled?: boolean | null;
   reflectEveryHours?: number | null;
 }
@@ -324,6 +325,7 @@ export interface Bot {
   allowEmergencyNotices: boolean;
   backgroundThreadId?: string;
   commsWakesEnabled: boolean;
+  keepHost: boolean;
   reflectEnabled: boolean;
   reflectEveryHours: number;
   lastReflectedAt?: string;

@@ -87,6 +87,7 @@ var (
 type Error struct {
 	Status int
 	Msg    string
+	noHost bool // it is an ErrNoHost that says why (host_choice.go)
 }
 
 func (e *Error) Error() string { return e.Msg }
@@ -225,6 +226,8 @@ type Bot struct {
 	// CommsWakesEnabled lets topics wake it and it use Channels (comms.go); false, the default, leaves
 	// its prompt as it was before Channels.
 	CommsWakesEnabled bool `json:"commsWakesEnabled"`
+	// KeepHost: its turns are not moved to a host with more room (host_choice.go). Host, when set, says where they run in any case.
+	KeepHost bool `json:"keepHost"`
 	// ReflectEnabled: it reflects by itself (reflect.go), at most once in ReflectEveryHours. LastReflectedAt is
 	// when its last reflection that succeeded began.
 	ReflectEnabled        bool            `json:"reflectEnabled"`
@@ -246,7 +249,7 @@ const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_prima
 	coalesce(b.bg_model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.bg_model_group_id), ''),
 	coalesce(b.max_turns, 0), b.prefer_model, b.bg_prefer_model, b.legacy_prompt, b.owner_main,
 	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_background), ''), b.comms_wakes_enabled, b.allow_emergency_notices,
-	b.reflect_enabled, b.reflect_every_hours, b.last_reflected_at, b.avatar_shape, b.avatar_color`
+	b.reflect_enabled, b.reflect_every_hours, b.last_reflected_at, b.avatar_shape, b.avatar_color, b.keep_host`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
@@ -255,7 +258,7 @@ func scanBot(row pgx.Row) (Bot, error) {
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
 		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &b.CommsWakesEnabled, &b.AllowEmergencyNotices,
-		&b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &b.AvatarShape, &b.AvatarColor)
+		&b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &b.AvatarShape, &b.AvatarColor, &b.KeepHost)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}
@@ -384,6 +387,8 @@ type Patch struct {
 	QuietHours            *QuietHours `json:"quietHours"`
 	// CommsWakesEnabled is the owner's alone to change: no agent token does, and no proposal.
 	CommsWakesEnabled *bool `json:"commsWakesEnabled,omitempty"`
+	// KeepHost has it stay on its host however full that is; no proposal changes it.
+	KeepHost *bool `json:"keepHost,omitempty"`
 
 	ReflectEnabled    *bool `json:"reflectEnabled"`    // it reflects in the background by itself (reflect.go)
 	ReflectEveryHours *int  `json:"reflectEveryHours"` // at most once in this many hours, 1 to 168
@@ -864,6 +869,11 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 				return err
 			}
 		}
+		if p.KeepHost != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bots SET keep_host = $2 WHERE id = $1`, b.ID, *p.KeepHost); err != nil {
+				return err
+			}
+		}
 		if b.Primary {
 			// Promoting this bot to primary cleanly demotes any previous primary bot in one transaction.
 			if _, err := demoteOtherPrimary(ctx, tx, account, b.ID, s.now()); err != nil {
@@ -914,7 +924,7 @@ func (s *Store) Delete(ctx context.Context, account int64, actor Actor, ref stri
 func auditBot(ctx context.Context, tx pgx.Tx, action string, before *Bot, after Bot, now time.Time) error {
 	state := func(b Bot) map[string]any {
 		return map[string]any{"name": b.Name, "status": b.Status, "runtime": b.Runtime, "host": b.Host, "primary": b.Primary, "model": b.Model,
-			"comms_wakes_enabled": b.CommsWakesEnabled}
+			"comms_wakes_enabled": b.CommsWakesEnabled, "keep_host": b.KeepHost}
 	}
 	summary := map[string]any{"slug": after.Slug, "name": after.Name, "after": state(after)}
 	if before != nil {

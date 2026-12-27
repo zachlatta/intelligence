@@ -27,23 +27,24 @@ const (
 	alertNames   = 5              // the other bots an alert names
 )
 
-// noHostTx notes that turn t waits because no host can take it: since when, and why.
-func noHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) error {
+// noHostTx notes that turn t waits because no host can take it: since when, and why (an ErrNoHost's words), as that is now.
+func noHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string, now time.Time) error {
 	if decision, err := decisionWakeTx(ctx, tx, t); err != nil {
 		return err
 	} else if decision {
-		_, err = failTurnTx(ctx, tx, account, t.ID, couldNotStart+ErrNoHost.Msg, now)
+		_, err = failTurnTx(ctx, tx, account, t.ID, couldNotStart+why, now)
 		return err
 	}
 	if t.Kind == KindReflect { // nobody waits for it
 		return nil
 	}
-	tag, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = $2, error = CASE WHEN error = '' THEN $3 ELSE error END
-		WHERE id = $1 AND start_delayed_since IS NULL`, t.ID, now, couldNotStart+ErrNoHost.Msg)
+	tag, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = coalesce(start_delayed_since, $2),
+			error = CASE WHEN error = '' OR starts_with(error, $4) THEN $3 ELSE error END
+		WHERE id = $1 AND (start_delayed_since IS NULL OR starts_with(error, $4) AND error <> $3)`, t.ID, now, couldNotStart+why, couldNotStart+ErrNoHost.Msg)
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
-	if err := oneTimeWaitsTx(ctx, tx, t.RoutineID, couldNotStart+ErrNoHost.Msg+"; it is being retried", false, now); err != nil {
+	if err := oneTimeWaitsTx(ctx, tx, t.RoutineID, couldNotStart+why+"; it is being retried", false, now); err != nil {
 		return err
 	}
 	return publish(ctx, tx, account, t.BotID)

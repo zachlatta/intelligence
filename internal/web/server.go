@@ -295,8 +295,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.botEngine = bot.NewEngine(a.bots)
 	a.botEngine.HomeZone = cfg.NotifyLocation
 	a.botEngine.PublicURL = cfg.PublicURL
-	a.botEngine.Models = a.wf     // a bot on a model group gets its model from the group's suggestions
-	a.botEngine.Changes = changes // a turn's agent going idle ends it at once, not at the next tick; a gate test wakes as its command finishes
+	a.botEngine.Paseo = bot.PaseoLauncher{Room: a.wf} // a turn goes where a run with no host of its own would: the most room
+	a.botEngine.Models = a.wf                         // a bot on a model group gets its model from the group's suggestions
+	a.botEngine.Changes = changes                     // a turn's agent going idle ends it at once, not at the next tick; a gate test wakes as its command finishes
 	if cfg.WorkflowContainerRuntime {
 		// Container bots run on the V2 runtime only while the server has it on; off, their turns
 		// fail with ErrContainerV2 as before.
@@ -486,7 +487,8 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/host-enrollments/{id}/key", a.collectKey)
 	mux.HandleFunc("POST /api/host-enrollments/claim", a.write(a.claimHost))
 	mux.HandleFunc("DELETE /api/hosts/{host}", a.write(a.removeHost))
-	mux.HandleFunc("POST /api/hosts/{host}/intermittent", a.setIntermittentRoute)
+	mux.HandleFunc("POST /api/hosts/{host}/intermittent", a.setIntermittentRoute())
+	mux.HandleFunc("POST /api/hosts/{host}/bot-turns", a.setBotTurnsRoute())
 	mux.HandleFunc("POST /api/hosts/{host}/archived", a.setArchivedRoute)
 	mux.HandleFunc("PUT /api/hosts/{host}/admission", a.setAdmissionOverrideRoute)
 	mux.HandleFunc("DELETE /api/hosts/{host}/admission", a.clearAdmissionOverrideRoute)

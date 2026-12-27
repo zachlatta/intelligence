@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 
 // HostsCLIUsage is `intelligence hosts`'s help.
 const HostsCLIUsage = `usage: intelligence hosts intermittent <host> on|off
+       intelligence hosts bot-turns <host> on|off
        intelligence hosts archive <host>
        intelligence hosts unarchive <host>
        intelligence hosts add-repo <host> <repo> [--dir <path>]
@@ -23,6 +25,10 @@ intermittent marks <host>, one of this host's account's hosts, as one that comes
 laptop that sleeps or leaves the network) or as an ordinary host (off). An intermittent host gets
 new work only while it is available (host_status.available); it comes back by itself when it
 reports.
+
+bot-turns says whether bots may run their turns on <host>. A turn carries the bot's private files and chats,
+so a new host is off, and none goes to a host that is off, even when no other is up: it waits. Off again,
+turns at work there go on to their end and no more start.
 
 archive puts away <host>, an old host: it keeps its key and everything it reported, but leaves
 Host monitoring, the machines page and the host pickers and takes no new work, even if it reports
@@ -39,7 +45,7 @@ so it runs on any enrolled host, unattended.
 `
 
 // HostsCLI is `intelligence hosts`: account settings of the account's hosts, set with this host's
-// key (POST /api/hosts/{host}/intermittent, /archived, and /api/devboxes/{host}/repos, /verify).
+// key (POST /api/hosts/{host}/intermittent, /bot-turns, /archived, and /api/devboxes/{host}/repos, /verify).
 func HostsCLI(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer, client *http.Client) int {
 	usage := func(err error) int {
 		fmt.Fprintf(stderr, "%v\n\n%s", err, HostsCLIUsage)
@@ -48,7 +54,7 @@ func HostsCLI(ctx context.Context, args []string, getenv func(string) string, st
 	if len(args) >= 1 && (args[0] == "add-repo" || args[0] == "verify") {
 		return hostsDevboxCLI(ctx, args, getenv, stdout, stderr, client, usage)
 	}
-	var host, setting, done string
+	var host, setting, path, done string
 	var on bool
 	switch {
 	case len(args) == 3 && args[0] == "intermittent":
@@ -62,6 +68,17 @@ func HostsCLI(ctx context.Context, args []string, getenv func(string) string, st
 		default:
 			return usage(fmt.Errorf("%q: want on or off", state))
 		}
+	case len(args) == 3 && args[0] == "bot-turns":
+		host, setting, path = args[1], "allowed", "bot-turns"
+		switch state := args[2]; state {
+		case "on", "true", "yes":
+			on = true
+			done = "bots may run on " + host
+		case "off", "false", "no":
+			done = "no bot turn starts on " + host + " any more"
+		default:
+			return usage(fmt.Errorf("%q: want on or off", state))
+		}
 	case len(args) == 2 && args[0] == "archive":
 		host, setting, on = args[1], "archived", true
 		done = host + " is archived: it is left out of Host monitoring and takes no new work"
@@ -69,7 +86,7 @@ func HostsCLI(ctx context.Context, args []string, getenv func(string) string, st
 		host, setting = args[1], "archived"
 		done = host + " is no longer archived"
 	default:
-		return usage(errors.New("want: intermittent <host> on|off, archive <host>, unarchive <host>, add-repo <host> <repo> [--dir <path>] or verify <host>"))
+		return usage(errors.New("want: intermittent <host> on|off, bot-turns <host> on|off, archive <host>, unarchive <host>, add-repo <host> <repo> [--dir <path>] or verify <host>"))
 	}
 	server, key, err := hostConfig(getenv)
 	if err != nil {
@@ -78,7 +95,7 @@ func HostsCLI(ctx context.Context, args []string, getenv func(string) string, st
 	}
 	body, _ := json.Marshal(map[string]bool{setting: on})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		strings.TrimRight(server, "/")+"/api/hosts/"+url.PathEscape(host)+"/"+setting, bytes.NewReader(body))
+		strings.TrimRight(server, "/")+"/api/hosts/"+url.PathEscape(host)+"/"+cmp.Or(path, setting), bytes.NewReader(body))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

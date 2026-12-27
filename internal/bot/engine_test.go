@@ -40,7 +40,14 @@ const testCatalog = `[
 	{"name": "claude", "available": true, "models": [{"id": "claude-opus-5-5"}, {"id": "claude-haiku-5-5"}, {"id": "claude-sonnet-5-5"}, {"id": "opus"}, {"id": "example-model"}]},
 	{"name": "example-provider", "available": true, "models": [{"id": "example-model"}]}]`
 
+// host enrolls a connected host that may run bots.
 func (f *engineFixture) host(account int64, name string) {
+	f.t.Helper()
+	f.enroll(account, name)
+	f.exec(`UPDATE hosts SET bot_turns_allowed = true WHERE name = $1`, name)
+}
+
+func (f *engineFixture) enroll(account int64, name string) {
 	f.t.Helper()
 	f.exec(`INSERT INTO hosts (name, last_seen, connected, providers) VALUES ($1, $2, true, $3)
 		ON CONFLICT (name) DO UPDATE SET last_seen = $2, connected = true, providers = $3`, name, f.clock.Now(), json.RawMessage(testCatalog))

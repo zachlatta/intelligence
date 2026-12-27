@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -40,17 +41,24 @@ type ContainerLauncher struct {
 }
 
 // pickContainerHost is the account's available, ready container host for the bot: bot.host when set
-// (and a container host), else the first by name.
+// (and a container host), else the first by name; only one that may run bots.
 func pickContainerHost(ctx context.Context, tx pgx.Tx, account int64, pinned string, now time.Time) (string, error) {
 	var host string
 	err := tx.QueryRow(ctx, `SELECT h.name FROM hosts h
 		JOIN host_capacity c ON c.host = h.name AND c.runtime IN ('container', 'both')
 		WHERE EXISTS (SELECT 1 FROM host_keys k WHERE k.host = h.name AND k.account_id = $1)
-		  AND c.lifecycle = 'ready' AND host_availability(h, $3::timestamptz) = 'available'
+		  AND c.lifecycle = 'ready' AND host_availability(h, $3::timestamptz) = 'available' AND h.bot_turns_allowed
 		  AND ($2 = '' OR h.name = $2)
 		ORDER BY h.name LIMIT 1`, account, pinned, now).Scan(&host)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrNoHost
+		if pinned != "" {
+			ok, err := mayRunBots(ctx, tx, pinned)
+			if err == nil && !ok {
+				err = noHost(notAllowed(pinned))
+			}
+			return "", cmp.Or(err, error(ErrNoHost))
+		}
+		return "", noHostUp(ctx, tx, account, now)
 	}
 	return host, err
 }

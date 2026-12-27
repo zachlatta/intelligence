@@ -40,9 +40,9 @@ func checkRoutineHost(ctx context.Context, tx pgx.Tx, b Bot, host string) error 
 	if _, err := oneLine("host", host, maxHostLen, true); err != nil {
 		return err
 	}
-	var archived, ephemeral, intermittent, lanes bool
-	err := tx.QueryRow(ctx, `SELECT h.archived_at IS NOT NULL, h.ephemeral, h.intermittent, h.bot_lanes FROM hosts h JOIN host_keys k ON k.host = h.name
-		WHERE h.name = $1 AND k.account_id = $2`, host, b.Account).Scan(&archived, &ephemeral, &intermittent, &lanes)
+	var archived, ephemeral, intermittent, lanes, allowed bool
+	err := tx.QueryRow(ctx, `SELECT h.archived_at IS NOT NULL, h.ephemeral, h.intermittent, h.bot_lanes, h.bot_turns_allowed FROM hosts h JOIN host_keys k ON k.host = h.name
+		WHERE h.name = $1 AND k.account_id = $2`, host, b.Account).Scan(&archived, &ephemeral, &intermittent, &lanes, &allowed)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return bad("a routine cannot run on %s: it is not an enrolled host of this account", host)
@@ -52,6 +52,8 @@ func checkRoutineHost(ctx context.Context, tx pgx.Tx, b Bot, host string) error 
 		return bad("a routine cannot run on %s: that host is archived", host)
 	case host == b.Host:
 		return nil
+	case !allowed:
+		return bad("a routine cannot run on %s: that host is not allowed to run bot turns (allow it on the account page, or with `intelligence hosts bot-turns %s on`)", host, host)
 	case b.Runtime != RuntimePaseo:
 		return bad("a routine cannot run on a computer of its own (%s) while its bot runs in containers", host)
 	case b.sharesCheckout():

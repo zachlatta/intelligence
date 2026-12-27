@@ -622,11 +622,13 @@
     });
     wireHostRemoveButtons(document, document.getElementById("hosts-progress"));
     wireHostArchiveButtons(document, document.getElementById("hosts-progress"));
-    for (const c of document.querySelectorAll("input.intermittent")) {
+    for (const c of document.querySelectorAll("input.intermittent, input.bot-turns")) {
       c.addEventListener("change", () => {
         c.disabled = true;
-        const host = c.dataset.intermittentHost ?? "";
-        send("POST", "/api/hosts/" + encodeURIComponent(host) + "/intermittent", { intermittent: c.checked }, null, () => location.reload()).finally(() => {
+        const bots = c.dataset.botTurnsHost;
+        const path = "/api/hosts/" + encodeURIComponent(bots ?? c.dataset.intermittentHost ?? "") + (bots === undefined ? "/intermittent" : "/bot-turns");
+        const body = bots === undefined ? { intermittent: c.checked } : { allowed: c.checked };
+        send("POST", path, body, null, () => location.reload()).finally(() => {
           c.disabled = false;
         });
       });

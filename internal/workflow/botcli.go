@@ -58,8 +58,10 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--prefer-model[=false]] [--bg-prefer-model[=false]]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
       [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]
-      [--allow-emergency[=false]] [--reflect=true|false] [--reflect-every <hours>]
+      [--allow-emergency[=false]] [--reflect=true|false] [--reflect-every <hours>] [--keep-host[=false]]
                                                       (needs bot_edit; granting --allow-emergency requires owner approval in settings or via proposal)
+      --keep-host has its turns stay on the host of its last one; without, a turn goes to the host with the most room of those that may run
+      bots (intelligence hosts bot-turns). Files it keeps outside its bot files stay behind when it moves.
       --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
       while a goal or routine runs. New bots default to 2; 0 resets to the legacy default of 1.
       --owner-main makes its main chat only the owner and the bot: messages from other bots and agents, goals
@@ -295,6 +297,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	about, asked, passOn, request := str("about"), fs.Int64("asked", 0, ""), str("pass-on"), str("request")
 	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
 	legacyPrompt := fs.Bool("legacy-prompt", false, "")
+	keepHost := fs.Bool("keep-host", false, "")
 	reflects, reflectEvery := fs.Bool("reflect", false, ""), fs.Int("reflect-every", 0, "")
 	setGiven := func(to map[string]any, visited map[string]bool) {
 		for flagName, f := range map[string]struct {
@@ -302,7 +305,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			val *bool
 		}{"primary": {"primary", primary}, "prefer-model": {"preferModel", preferModel}, "bg-prefer-model": {"bgPreferModel", bgPreferModel},
 			"owner-main": {"ownerMain", ownerMain}, "legacy-prompt": {"legacyPrompt", legacyPrompt},
-			"allow-emergency": {"allowEmergencyNotices", allowEmergency}, "reflect": {"reflectEnabled", reflects}} {
+			"allow-emergency": {"allowEmergencyNotices", allowEmergency}, "reflect": {"reflectEnabled", reflects}, "keep-host": {"keepHost", keepHost}} {
 			if visited[flagName] {
 				to[f.key] = *f.val
 			}

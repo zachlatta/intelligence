@@ -207,6 +207,7 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 	rep := wfReport()
 	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "claude-opus-5-5"}, {ID: "claude-haiku-5-5"}}}})
 	sendReport(t, h, rep)
+	allowBotTurns(t, d, "host-1")
 	firstTurn := func(text string) (args hostclient.BotTurnStartArgs) {
 		t.Helper()
 		rec := call(t, h, http.MethodPost, "/api/bots/example-bot/messages", `{"text":"`+text+`"}`, sameOriginFetch)

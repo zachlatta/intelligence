@@ -39,16 +39,28 @@ func (r *Registry) Seen(ctx context.Context, host, stream string, at time.Time) 
 // SetIntermittent marks host as one that comes and goes (a laptop), or not: an intermittent host
 // takes new work only while host_status.available (see migration 20261128T2124).
 func (r *Registry) SetIntermittent(ctx context.Context, host string, intermittent bool) error {
+	return r.setHostFlag(ctx, host, "intermittent", intermittent)
+}
+
+// SetBotTurnsAllowed says whether bots' turns and gates may run on host (hosts.bot_turns_allowed). Taken away, none
+// starts there from now on, not even one queued for it (Claim); one already at work there goes on to its end.
+func (r *Registry) SetBotTurnsAllowed(ctx context.Context, host string, allowed bool) error {
+	return r.setHostFlag(ctx, host, "bot_turns_allowed", allowed)
+}
+
+// setHostFlag sets host's boolean column to v and audits the change, if it is one.
+func (r *Registry) setHostFlag(ctx context.Context, host, column string, v bool) error {
+	name := pgx.Identifier{column}.Sanitize()
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
 		var before bool
-		err := tx.QueryRow(ctx, "SELECT intermittent FROM hosts WHERE name = $1 FOR UPDATE", host).Scan(&before)
+		err := tx.QueryRow(ctx, "SELECT "+name+" FROM hosts WHERE name = $1 FOR UPDATE", host).Scan(&before)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrUnknownHost
 		}
-		if err != nil || before == intermittent {
+		if err != nil || before == v {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "UPDATE hosts SET intermittent = $2 WHERE name = $1", host, intermittent); err != nil {
+		if _, err := tx.Exec(ctx, "UPDATE hosts SET "+name+" = $2 WHERE name = $1", host, v); err != nil {
 			return err
 		}
 		acctID, err := hostAccountIDTx(ctx, tx, host)
@@ -60,7 +72,7 @@ func (r *Registry) SetIntermittent(ctx context.Context, host string, intermitten
 			Action:     "host.update",
 			ObjectType: "host",
 			ObjectID:   host,
-			Summary:    map[string]any{"host": host, "field": "intermittent", "before": before, "after": intermittent},
+			Summary:    map[string]any{"host": host, "field": column, "before": before, "after": v},
 		})
 	})
 }

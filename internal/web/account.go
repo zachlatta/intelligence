@@ -75,13 +75,15 @@ type accountHost struct {
 	Intermittent bool
 	Availability string
 	Chats        int64 // saved agent chats, deleted with it
+	BotTurns     bool  // bots' turns may run on it (hosts.bot_turns_allowed)
 	Archived     bool  // an old host put away (hosts.archived_at): Unarchive brings it back
 }
 
 // accountHostsSQL is the account's hosts, read through its own role (so only its own).
 const accountHostsSQL = `SELECT k.host, k.created_at, k.last_used_at, coalesce(s.online, false),
 	coalesce(s.intermittent, false), coalesce(s.availability, 'offline'), coalesce(s.archived, false),
-	(SELECT count(*) FROM transcripts t WHERE t.host = k.host)
+	(SELECT count(*) FROM transcripts t WHERE t.host = k.host),
+	coalesce((SELECT h.bot_turns_allowed FROM hosts h WHERE h.name = k.host), false)
 	FROM host_keys k LEFT JOIN host_status s ON s.name = k.host ORDER BY k.host`
 
 type accountMCPToken struct {
@@ -198,7 +200,7 @@ func accountPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		hosts, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (accountHost, error) {
 			var b accountHost
-			return b, row.Scan(&b.Host, &b.Joined, &b.Used, &b.Online, &b.Intermittent, &b.Availability, &b.Archived, &b.Chats)
+			return b, row.Scan(&b.Host, &b.Joined, &b.Used, &b.Online, &b.Intermittent, &b.Availability, &b.Archived, &b.Chats, &b.BotTurns)
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

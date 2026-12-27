@@ -46,7 +46,7 @@ func TestDecisionWakeNoRetry(t *testing.T) {
 				case "provider", "ordinary provider":
 					_, _, err = providerErrorFailedTx(f.ctx, tx, f.ann, turn, "Unavailable", f.clock.Now())
 				case "no host":
-					err = noHostTx(f.ctx, tx, f.ann, turn, f.clock.Now())
+					err = noHostTx(f.ctx, tx, f.ann, turn, ErrNoHost.Msg, f.clock.Now())
 				default:
 					_, err = startFailedTx(f.ctx, tx, f.ann, m.TurnID, startFailure{certain: true, why: "Unavailable"}, f.clock.Now())
 				}

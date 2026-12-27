@@ -286,6 +286,8 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 		WHERE id IN (SELECT id FROM commands WHERE host = $1 AND expires_at > $2
 			AND (status = 'running' OR deliver_by IS NULL OR deliver_by > $2)
 			AND ($4 = '' OR EXISTS (SELECT 1 FROM current))
+			-- a bot's turn or gate goes to no host that has stopped being allowed to run them since it was queued
+			AND (status <> 'queued' OR kind NOT IN ('bot_turn_start', 'bot_gate_run') OR EXISTS (SELECT 1 FROM hosts WHERE name = $1 AND bot_turns_allowed))
 			AND (status = 'queued' OR (status IN ('sent', 'running')
 				AND CASE WHEN idempotency_key = '' AND NOT args ? 'laneId' THEN $3::boolean ELSE $6::boolean END))
 			AND (NOT args ? 'laneId' OR ($5 AND EXISTS (

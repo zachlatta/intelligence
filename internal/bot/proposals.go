@@ -85,7 +85,7 @@ func (p ProposalPatch) empty() bool {
 		p.BGProvider == nil && p.BGModel == nil && p.BGThinking == nil &&
 		p.ModelGroup == nil && p.BGModelGroup == nil && p.PreferModel == nil && p.BGPreferModel == nil && p.LegacyPrompt == nil &&
 		p.Runtime == nil && p.Host == nil && p.Repo == nil && p.RepoURL == nil &&
-		p.NotifyPolicy == nil && p.QuietHours == nil && p.MaxTurns == nil && p.OwnerMain == nil && p.CommsWakesEnabled == nil &&
+		p.NotifyPolicy == nil && p.QuietHours == nil && p.MaxTurns == nil && p.OwnerMain == nil && p.CommsWakesEnabled == nil && p.KeepHost == nil &&
 		p.AllowEmergencyNotices == nil &&
 		p.ReflectEnabled == nil && p.ReflectEveryHours == nil &&
 		len(p.Files) == 0 && len(p.DeleteFiles) == 0
@@ -207,7 +207,7 @@ func loadBotAnyTx(ctx context.Context, tx pgx.Tx, account int64, botID string) (
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
 		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &b.CommsWakesEnabled,
-		&b.AllowEmergencyNotices, &b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &b.AvatarShape, &b.AvatarColor, &deleted)
+		&b.AllowEmergencyNotices, &b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &b.AvatarShape, &b.AvatarColor, &b.KeepHost, &deleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Bot{}, false, ErrNotFound
 	}
@@ -414,6 +414,9 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 
 		if p.CommsWakesEnabled != nil {
 			return "", nil, nil, toWorkflowErr(forbidden("a proposal cannot change commsWakesEnabled: the owner turns it on or off in the bot's settings"))
+		}
+		if p.KeepHost != nil {
+			return "", nil, nil, toWorkflowErr(forbidden("a proposal cannot change keepHost: set it with intelligence bot update <bot> --keep-host"))
 		}
 		next := b
 		var quiet QuietHours

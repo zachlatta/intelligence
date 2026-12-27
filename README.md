@@ -70,7 +70,8 @@ One binary, with these commands:
   sessions, below).
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
   comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
-  `unarchive <host>` put an old host away and bring it back (Archived hosts, below). It reaches the server with the host's
+  `unarchive <host>` put an old host away and bring it back (Archived hosts, below), and
+  `intelligence hosts bot-turns <host> on|off` says whether bots may run on it (Bots, Which host). It reaches the server with the host's
   key, so an agent on any enrolled host runs it unattended.
 - `intelligence schedule ls|show|create|update|pause|resume|run|delete|end`: workflow schedules
   (Workflow schedules, below). `create --workflow <id or name> --name <name> --input <text>|@<file>|-`
@@ -6952,7 +6953,8 @@ the group is eligible; without a group, the fixed model is required. `prefer_mod
 is the bot's preferred one, run whenever it can, and the group is its backup. Each needs both a fixed
 model and a group (400), and goes back to false when the group is cleared. A background with neither a group nor a model follows
 the foreground. A group a live bot uses cannot be deleted (409). Then
-a `runtime` (`paseo`, V1, or `container`, V2), an optional `host`, `repo` (a checkout's absolute
+a `runtime` (`paseo`, V1, or `container`, V2), an optional `host` (without one, and without `keep_host`, each turn goes to the allowed host with
+the most room: Which host, below), `repo` (a checkout's absolute
 path) and `repo_url`, a `notify_policy` (`all`, `important` (default: normal and urgent),
 `urgent_only` or `none`), `quiet_hours` (`{"start":"22:00","end":"07:00","tz":"<zone>"}`, which
 hold back all but urgent notices) and `max_turns`, how many of its turns run at once (Lanes, below). Every bot gets full PDW access (all PDW tools; PDW's own review
@@ -7553,6 +7555,30 @@ turn settling asks for the next as soon as it is due:
   gate is tried again, up to 15 minutes apart, for 24 hours from its slot (a recurring routine's until
   its next slot at most), `status_reason` says so, and the owner is alerted after 10 minutes (a turn
   that cannot start, below). A manual run skips the gate.
+- **Which host** (`internal/bot/host_choice.go`). First, a host must be allowed to run bots: `hosts.bot_turns_allowed`,
+  off for a new host, because a turn carries the bot's private files and chats. Set it with **Bot turns** on
+  the account page, `intelligence hosts bot-turns <host> on|off` or `POST /api/hosts/{host}/bot-turns`. It holds for every turn
+  and gate, however it comes to a host: a first start, a warm agent, a start tried again, a bot or a routine with a host
+  of its own, a container turn, a gate or its test. What was queued for a host before it was turned off is not
+  handed to it (`fleet.Registry.Claim`). Nothing falls back to a host that is not allowed: the turn stays queued, no failed start, and
+  its `error` says which computer it waits for and why. A turn already at work goes on to its end.
+
+  Of the allowed hosts that are always on (connected, not archived, draining, ephemeral or `intermittent`), a turn goes to
+  the one with the most room, by the numbers a workflow run's host is chosen by (`workflow.Engine.BotRoomsTx`): the tighter of the
+  memory and the processors left with the turn on it, counting bot turns that the newest minute does not show yet. A host
+  short of room (at a limit that queues a run, or with programs waiting for memory) comes after those that are
+  not, and one without measurements after the measured. When all are short, the roomiest takes it. A tie goes to the host of the bot's last
+  turn, then by name.
+
+  These stay where they are however full that is: a bot with a `host` or a routine with one; a bot with `keep_host` (`keepHost` in the API,
+  `intelligence bot update <bot> --keep-host[=false]`; true for every bot from before hosts were chosen by room), which goes to the host of its last
+  turn, then by name; a bot whose repository is a checkout on its host; a turn whose agent is still at work there, or whose gate
+  just ran there (of a bot without `keep_host`). A lane's warm agent keeps its next turn only while its host is allowed, connected and not short of room.
+
+  A bot that moves keeps its bot files (the next turn waits until the last one's are back) and gets a handoff from its last
+  session in the new one's prompt. Other files in its folder stay behind: keep the host of a bot that has some. A lane never has agents at work on two hosts: while
+  one of its agents still works on another connected host, that is stopped first and the turn waits, saying so; and one that
+  comes back with its lost host while the lane runs elsewhere is stopped.
 - **Testing a gate** (`Engine.TestGate`, `internal/bot/gatetest.go`). `POST
   /api/bots/{id}/routines/{rid}/test-gate` runs a routine's saved gate, and `POST
   /api/bots/{id}/test-gate {"gateCommand"}` one being written, as `bot_gate_run` on the host a
@@ -7567,11 +7593,10 @@ turn settling asks for the next as soon as it is due:
   waits until the last one is settled and its workspace sync has landed, so it never rewrites the
   lane's folder before what the last agent wrote there is read back. Its
   runtime's `TurnLauncher` starts it: `paseo` (V1) queues `bot_turn_start` on the bot's `host`
-  (or the routine's own, if it has one: Lanes, above), else on an always-on host of the account (connected, not archived, draining, ephemeral or
-  `intermittent`) that can run its model: the host of its lane's warm agent first (for a lane's
-  first turn, of the bot's last succeeded turn), then by name. No such host connected: it stays
-  queued; some connected, but none that can run the model: the turn cannot start (below), saying so.
-  A gate, which runs no model, goes to the first always-on host. `container` runs it in a run container (V2 container turns, below) while the server has the V2 runtime on
+  (or the routine's own, if it has one: Lanes, above), else on the best always-on host of the account that can run
+  its model (Which host, below). None up that may run bots: it stays
+  queued, saying why; some up, but none that can run the model: the turn cannot start (below), saying so.
+  A gate, which runs no model, goes to the best always-on host. `container` runs it in a run container (V2 container turns, below) while the server has the V2 runtime on
   (`WORKFLOW_CONTAINER_RUNTIME`), and fails it with `container runtime for bots is wired in V2`
   while it is off. A chat turn
   runs on the foreground model, a routine's on its model class (background by default:
@@ -8015,7 +8040,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | Route | Who | Does |
 | --- | --- | --- |
 | `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `avatarShape`, `avatarColor` (its character: Bots pages, below), `ownerMain` (the main chat only yours, from the start: on unless its turns share one checkout), `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `quietHours`, `reflectEnabled`, `reflectEveryHours`, `files`) |
-| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once; `reflectEnabled` and `reflectEveryHours`: Reflection, above) |
+| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once; `reflectEnabled` and `reflectEveryHours`: Reflection, above; `keepHost`: Which host, above, and in no proposal) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/unarchive` `{"slug"?}` | owner, token `bot_unarchive` | 200 `{"bot", "already", "notes"}`: the archived bot (its id, or its slug when only one archived bot had it) back as it was, `notes` saying what is not; `already` when it was live, and nothing changed; 409 when a live bot has its slug, which `slug` avoids (Archive and Unarchive, above) |
 | `GET /api/bots/profile` | owner, any token of scope `all`, a host key | 200 About you (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never written). `GET` and `PUT /api/bots/owner-rules` are the same two routes |
@@ -9964,6 +9989,8 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
 - `POST /api/hosts/{host}/intermittent` `{"intermittent": true|false}`: marks the host as one that
   comes and goes, or not (204; Hosts that come and go, above). A browser session or a host key of
   the same account.
+- `POST /api/hosts/{host}/bot-turns` `{"allowed": true|false}`: whether bots' turns may run on the host
+  (204; Bots, Which host, above). A browser session or a host key of the same account.
 - `POST /api/hosts/{host}/archived` `{"archived": true|false}`: archives an old host, or brings it
   back (204; 409 while it has active runs; Archived hosts, above). A browser session or a host key
   of the same account.

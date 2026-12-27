@@ -54,7 +54,7 @@ func TestUpgradeKeepsEveryBotsPromptUntilItsOwnerChangesIt(t *testing.T) {
 	if err := d.Owner.QueryRow(f.ctx, `INSERT INTO accounts (username, password_hash, role_name) VALUES ('ann', 'x', 'role_ann') RETURNING id`).Scan(&f.ann); err != nil {
 		t.Fatal(err)
 	}
-	f.host(f.ann, "host-1")
+	f.enroll(f.ann, "host-1")
 	f.exec(`INSERT INTO bots (id, account_id, slug, name, provider, model, bg_provider, bg_model)
 		VALUES ($1, $2, 'example-bot', 'Example Bot', 'claude', 'claude-opus-5-5', 'claude', 'claude-haiku-5-5')`, botID, f.ann)
 	f.exec(`INSERT INTO bot_threads (account_id, bot_id, title, is_default) VALUES ($1, $2, 'Main', true)`, f.ann, botID)

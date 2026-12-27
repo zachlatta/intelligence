@@ -83,6 +83,8 @@ func botStartReason(detail string) string {
 		return "no always-on connected computer can run its model group"
 	case has(strings.ToLower(bot.NoHostForModel)):
 		return "no always-on connected computer can run its model"
+	case has("allowed to run bot turns"):
+		return "no computer that may run bots could take it"
 	case has("no connected host"):
 		return "no computer was connected to run it"
 	case has("no eligible model", "model group", "unknown provider", "model or thinking unavailable"):

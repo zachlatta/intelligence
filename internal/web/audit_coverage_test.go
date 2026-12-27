@@ -48,6 +48,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/host-enrollments/claim":    {Trail: "audit_events"},
 	"DELETE /api/hosts/{host}":            {Trail: "audit_events"},
 	"POST /api/hosts/{host}/intermittent": {Trail: "audit_events"},
+	"POST /api/hosts/{host}/bot-turns":    {Trail: "audit_events"},
 	"POST /api/hosts/{host}/archived":     {Trail: "audit_events"},
 	"PUT /api/hosts/{host}/admission":     {Trail: "audit_events"},
 	"DELETE /api/hosts/{host}/admission":  {Trail: "audit_events"},
