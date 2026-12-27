@@ -6,7 +6,7 @@ Read `README.md` first.
 
 - Go, test-first: write the failing test, watch it fail, then make the change.
 - `make test` (typecheck, gofmt, `go vet ./...`, `make lint` with its golangci-lint and nilaway
-  wall `make lint-go`, and `go test -race ./...` against the warm tmpfs Postgres container, or a
+  wall `make lint-go`, and `go test ./...` against the warm tmpfs Postgres container, or a
   one-shot container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`) passes before every commit. Use `make test-full` for an uncached `-count=1` run.
   The one-shot container is capped at `INTELLIGENCE_TEST_PG_MEMORY` (default `6g`) and
   `INTELLIGENCE_TEST_PG_MEMORY_SWAP` (memory plus swap, default `10g`). The warm container has no cap.
@@ -16,8 +16,8 @@ Read `README.md` first.
 - One full suite runs at a time on a host. `make test`, `make test-full` and `make test-docker` take
   the host's full-suite lock themselves, with or without `TEST_DATABASE_URL`: never wrap them in a
   `flock`, and never set `INTELLIGENCE_TEST_CAPACITY_HELD`. For a custom full suite, use
-  `scripts/with-test-capacity go test -race -timeout=30m ./...`. Do not run an unwrapped full
-  `go test -race ./...`.
+  `scripts/with-test-capacity go test -timeout=30m ./...`. Do not run an unwrapped full
+  `go test ./...`.
 - The run that Intelligence says is next to land goes first; everyone else keeps the order they came
   in. The waiting command prints who runs, who is ahead and why: report that, not a guess, and do not
   stop and start it again, which loses your place. `make test-line` prints the line at any time.

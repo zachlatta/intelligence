@@ -17,7 +17,7 @@ func TestHeapLimitsReachTheTestBinariesOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "\nGO_TEST_ENV := GORACE=atexit_sleep_ms=0 GOGC=50 GOMEMLIMIT=384MiB\n"; !strings.Contains(string(b), want) {
+	if want := "\nGO_TEST_ENV := GOGC=50 GOMEMLIMIT=384MiB\n"; !strings.Contains(string(b), want) {
 		t.Errorf("the Makefile has no line %q", strings.TrimSpace(want))
 	}
 	if want := "\nGO_TEST_FLAGS += -toolexec='env -u GOGC -u GOMEMLIMIT'\n"; strings.Count(string(b), want) != 1 {

@@ -9156,7 +9156,7 @@ follows the server both forward and back, so a rollback rolls the hosts back too
 ## Develop
 
 ```sh
-make test       # typecheck, gofmt, go vet, make lint, cached go test -race against warm Postgres
+make test       # typecheck, gofmt, go vet, make lint, cached go test against warm Postgres
 make test-full  # same as make test with -count=1 (uncached full run)
 make lint       # repo-wide walk checks (hygiene, doc comments, clock formatting, dbtest rules), then lint-go
 make lint-go    # the Go strictness wall: golangci-lint (.golangci.yml) and nilaway
@@ -10263,7 +10263,7 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
 - **What takes the full-suite lock.** Everything run through `scripts/with-test-capacity <command>`
   or `scripts/with-test-postgres <command>`, unless it says `--package`. A suite run against an
   existing database (`TEST_DATABASE_URL`) and a custom one
-  (`scripts/with-test-capacity go test -race -timeout=30m ./...`) take it the same way.
+  (`scripts/with-test-capacity go test -timeout=30m ./...`) take it the same way.
 - **What shares the two lighter slots.** One package's tests: `make test-pkg PKG=./internal/web`
   (against the shared warm Postgres, or a one-shot container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`),
   `make whatsnew-shot` and `scripts/with-test-capacity --package <command>`.
@@ -10277,7 +10277,7 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
 - **One area's usual loop.** After a change in `internal/web` or `internal/bot`, most of the wait is
   the compiler: with `-race` it has one thread for a package. The Makefile's flags leave it less to
   do, so run one pattern through it, `GOFLAGS='-run=^TestSchedule' make test-pkg PKG=./internal/web`,
-  or give a direct `go test -race` the same `-gcflags` (`GO_TEST_FLAGS` in the Makefile).
+  or give a direct `go test` the same `-gcflags` (`GO_TEST_FLAGS` in the Makefile).
 - **One package's budget.** `make test-pkg` sets `-p 2`. The package wrapper appends `-p=2`
   to `GOFLAGS` so each `go test` runs at most two test programs at once by default, even
   inside a script. Keep any explicit `-p` at two or less, since command-line flags override

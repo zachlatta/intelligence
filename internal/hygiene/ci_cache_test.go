@@ -37,7 +37,7 @@ func ciCacheProblems(workflow string) []string {
 	check(strings.Contains(workflow, "if: ${{ !("+cacheSaver+") }}\n        uses: actions/cache/restore@"), "the other jobs do not read the cache, or save it too")
 	check(strings.Contains(workflow, "if: "+cacheSaver+" && steps.cache.outputs.cache-hit != 'true'\n"), "a new entry is not trimmed and filled")
 	check(strings.Contains(workflow, "-exec rm -rf {} +"), "a new entry keeps what the last one no longer used, and grows")
-	check(strings.Contains(workflow, "go list -race -trimpath -test -deps -export ./..."), "a new entry lacks the packages the saving job does not test")
+	check(strings.Contains(workflow, "go list -trimpath -test -deps -export ./..."), "a new entry lacks the packages the saving job does not test")
 	return problems
 }
 
@@ -61,7 +61,7 @@ func TestCICachesFollowMainAndStaySmall(t *testing.T) {
 		"branches that save":        {"github.ref == 'refs/heads/main' && ", ""},
 		"every shard saving":        {" && (matrix.shard || 1) == 1", ""},
 		"nothing trimmed":           {"-exec rm -rf {} +", "-print"},
-		"nothing filled":            {"go list -race", "true go list"},
+		"nothing filled":            {"go list -trimpath", "true go list"},
 	} {
 		if broken := strings.Replace(workflow, change[0], change[1], 1); broken == workflow {
 			t.Errorf("%s: ci.yml has no %q to break", name, change[0])

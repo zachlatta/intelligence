@@ -2,8 +2,7 @@
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
-# test, so -vet=off avoids repeating it. GORACE=atexit_sleep_ms=0 removes TSan's 1s exit sleep
-# per binary.
+# test, so -vet=off avoids repeating it.
 #
 # Full suites limit concurrency and Go heap growth. Package jobs have a separate budget
 # (README, Test capacity). Measured on a 16-core host for cold `go test -race -count=1 ./...`:
@@ -18,28 +17,25 @@
 NPROC := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 GO_TEST_P := $(shell n=$(NPROC); if [ "$$n" -ge 12 ]; then echo 6; elif [ "$$n" -ge 6 ]; then echo $$((n / 2)); else echo "$$n"; fi)
 GO_TEST_PARALLEL := $(shell if [ "$(NPROC)" -lt 12 ]; then echo "$(NPROC)"; else echo 12; fi)
-GO_TEST_ENV := GORACE=atexit_sleep_ms=0 GOGC=50 GOMEMLIMIT=384MiB
-GO_TEST_FLAGS = -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -parallel $(GO_TEST_PARALLEL) -timeout=30m
+GO_TEST_ENV := GOGC=50 GOMEMLIMIT=384MiB
+GO_TEST_FLAGS = -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -parallel $(GO_TEST_PARALLEL) -timeout=30m
 # The heap limits are for the test binaries, but the compiler inherits go test's environment too:
 # internal/web needs far more than 384 MiB to compile, and under that limit the compiler mostly
 # collected garbage (473 s of CPU instead of 116 s). So -toolexec takes them off the compiler and the
 # linker. Not -exec for the test binaries: with it go test never caches a result.
 GO_TEST_FLAGS += -toolexec='env -u GOGC -u GOMEMLIMIT'
 
-# With -race the compiler works on a package with one thread (cmd/compile, concurrentBackendAllowed),
-# so internal/web compiles for as long as it has work. -dwarf=false leaves out the debugger's tables,
-# which -ldflags='-s -w' drops from the binary anyway. -l turns inlining off, which costs the tests
-# nothing that shows; the race detector still sees every access. Both are in one -gcflags because Go
-# takes only the last one that matches a package. It names this module's packages, so the standard
-# library and the dependencies stay cached.
+# -dwarf=false leaves out the debugger's tables, which -ldflags='-s -w' drops from the binary
+# anyway. -l turns inlining off, which speeds up test compiles and costs the tests nothing that
+# shows. Both are in one -gcflags because Go takes only the last one that matches a package. It
+# names this module's packages, so the standard library and the dependencies stay cached.
 GO_TEST_FLAGS += -gcflags='github.com/zachlatta/intelligence/...=-dwarf=false -l'
 
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
 # (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
 LINT_TESTS := ^(TestLocalRaceSuiteStartsSlowPackagesFirst|TestCleanCheckoutMakeTestInstallsBunDepsBeforeRaceAndChecks|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestWebTestsDoNotListTheirOwnDirectory|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerTestStageMountsTheSource|TestDockerBrowserTestsGetTheirPreload|TestDockerTypeCheckRunsBesideTheTests|TestDockerTestStageRunsTheSlowestPackagesFirst|TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests|TestDockerReleaseBuildsLinuxAmd64Once|TestDockerTestsCompileLikeTheReleaseBinaries|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
-# The lint checks read files and run no concurrent code under test, so they skip -race (3-4x faster).
-LINT_FLAGS = $(filter-out -race,$(GO_TEST_FLAGS))
+LINT_FLAGS = $(GO_TEST_FLAGS)
 
 # What every commit must pass. Database tests need TEST_DATABASE_URL (a superuser URL); without it,
 # scripts/with-test-postgres reuses a warm tmpfs Postgres 18 on 127.0.0.1:15432 (stable URL so

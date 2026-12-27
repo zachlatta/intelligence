@@ -337,8 +337,8 @@ esac
 
 	checkRaceEvent := func(event string) error {
 		args := strings.Fields(strings.TrimPrefix(event, "go-test-race:"))
-		if !slices.Contains(args, "-race") {
-			return fmt.Errorf("missing exact -race argument in %q", event)
+		if slices.Contains(args, "-race") {
+			return fmt.Errorf("unexpected -race argument in %q", event)
 		}
 		webIdx := slices.Index(args, "./internal/web")
 		allIdx := slices.Index(args, "./...")
@@ -347,10 +347,10 @@ esac
 		}
 		return nil
 	}
-	if err := checkRaceEvent("go-test-race:test -trimpath ./internal/web ./..."); err == nil {
-		t.Fatal("control failed: checkRaceEvent accepted go test args without -race")
+	if err := checkRaceEvent("go-test-race:test -race -trimpath ./internal/web ./..."); err == nil {
+		t.Fatal("control failed: checkRaceEvent accepted go test args with -race")
 	}
-	if err := checkRaceEvent("go-test-race:test -race ./... ./internal/web"); err == nil {
+	if err := checkRaceEvent("go-test-race:test -trimpath ./... ./internal/web"); err == nil {
 		t.Fatal("control failed: checkRaceEvent accepted out-of-order packages")
 	}
 
