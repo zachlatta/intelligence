@@ -6799,19 +6799,26 @@ to come; the memory they do use is in the measured minute and still counts:
   from what an agent writes.
 
 To give a place back, the connected host must have sent a heartbeat and a full agent report
-within the last minute. The orchestrator must be idle, with no busy worker, permission block,
-login recovery, outstanding command or agent in the test line. A missing or stale report keeps
-the place, even on a host without resource measurements.
+within the last minute. The orchestrator must be idle, closed or stopped with an error, with
+no busy worker, permission block, login recovery, outstanding command or agent in the test
+line. The report must be newer than the last wake and any completed message to the run's
+agents. A missing or stale report keeps the place, even on a host without resource measurements.
 
 When a message, reply, model suggestion, Resume or notice wakes an idle run, Intelligence
 checks room again under the host's queue lock. With room it counts as starting immediately.
 Otherwise it rejoins the queue as an answered run does, with its prompt saved until there is
-room. Later inputs wait with it. Transcript messages keep their original command, delivery
-options and expiry while held (`workflow_run_held_commands`). A run already at work gets
-the message directly. An agent can also start working independently, for example when a
-background command finishes. Its work counts as soon as the host reports it, even while a
-prompt is queued. This can take the host above its cap until work drains. The queue does
-not interrupt work already under way.
+room. Later inputs wait with it. A fresh report of work lets the message go directly. An
+unknown state still requires admission because another run may have taken the place before
+the report went stale. Wakes on a disconnected host wait for it to return.
+
+Transcript messages to the orchestrator or any worker keep their command and delivery
+options while held (`workflow_run_held_commands`). The delivery timeout starts on release.
+If the run ends or changes hosts first, the command fails with the reason.
+
+The host can report an agent as idle while a background command runs. When the command
+finishes, the agent can start working independently. Its work counts as soon as the host
+reports it, even while a prompt is queued. This can take the host above its cap until work
+drains. The queue does not interrupt work already under way.
 
 What a run adds to CPU and load is its own workflow's measured CPU (`workflow_cpu_estimate`,
 readable with SQL): a run's cores are the CPU time its recorded agents used together, averaged over

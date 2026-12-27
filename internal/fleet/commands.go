@@ -285,7 +285,9 @@ func (r *Registry) expireCommands(ctx context.Context, at time.Time, scope strin
 	_, err := r.p.Exec(ctx, `WITH expired AS (UPDATE commands SET status = 'expired', finished_at = `+commandEnds+`,
 		error = CASE status WHEN 'queued' THEN 'expired before the host was connected to receive it'
 		                    ELSE 'expired with no result from the host: it may or may not have run' END
-		WHERE `+scope+` AND status IN ('queued', 'sent', 'running') AND `+commandEnds+` <= $1 RETURNING id)
+		WHERE `+scope+` AND status IN ('queued', 'sent', 'running') AND `+commandEnds+` <= $1
+		  AND NOT EXISTS (SELECT 1 FROM workflow_run_held_commands h WHERE h.command_id=commands.id)
+		RETURNING id)
 		SELECT pg_notify('`+channel+`', 'command:' || id) FROM expired`, at, value)
 	return err
 }

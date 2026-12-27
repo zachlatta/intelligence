@@ -2952,11 +2952,11 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		prompt += fmt.Sprintf("\n\n%s replied without providing the requested secret(s) %s; they were dismissed. Ask again with --secret if you still need them.",
 			who, quotedNames(pendingNames))
 	}
-	idle, err := e.idleWaiter(ctx, tx, r)
+	admit, err := e.needsWakeAdmission(ctx, tx, r)
 	if err != nil {
 		return err
 	}
-	if r.Status == Waiting || idle {
+	if r.Status == Waiting || admit {
 		if err := goesOn(ctx, tx, r.ID); err != nil {
 			return err
 		}
@@ -3140,18 +3140,42 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 	return e.refreshActivity(ctx, tx, r)
 }
 
+// releaseHeldChats starts the original delivery timeout only on admission.
+// If the only reason to wake disappeared, leave no starting reservation.
+func (e *Engine) releaseHeldChats(ctx context.Context, tx pgx.Tx, r run) (bool, error) {
+	now := e.Now()
+	tag, err := tx.Exec(ctx, `WITH held AS (
+		DELETE FROM workflow_run_held_commands WHERE run_id=$1 RETURNING command_id
+	) UPDATE commands SET expires_at=$2::timestamptz+(expires_at-created_at)
+	FROM held WHERE commands.id=held.command_id AND commands.status='queued'`, r.ID, now)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() > 0 {
+		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.CommandsTopic(r.Host))
+		return true, err
+	}
+	if r.ResumePrompt != "" {
+		return true, nil
+	}
+	var inputPending bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_events ev
+		WHERE ev.run_id=$1 AND ev.kind='input' AND NOT EXISTS (
+			SELECT 1 FROM workflow_run_input_deliveries d WHERE d.event_id=ev.id))`, r.ID).Scan(&inputPending); err != nil || inputPending {
+		return inputPending, err
+	}
+	const why = "The queued message is no longer available. Resume the run or send new input."
+	if err := e.event(ctx, tx, r, "stalled", ptr(r.Step), nil, why); err != nil {
+		return false, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status='stalled', error=$2, resume_queued_at=NULL,
+		resume_event_id=NULL, queue_reason='',updated_at=$3 WHERE id=$1`, r.ID, why, now)
+	return false, err
+}
+
 // resumeAnswered dequeues a previously answered waiting run, unparking its orchestrator and any
 // parked sub-agents, and delivering the saved reply prompt.
 func (e *Engine) resumeAnswered(ctx context.Context, tx pgx.Tx, r run) error {
-	held, err := tx.Exec(ctx, "DELETE FROM workflow_run_held_commands WHERE run_id=$1", r.ID)
-	if err != nil {
-		return err
-	}
-	if held.RowsAffected() > 0 {
-		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.CommandsTopic(r.Host)); err != nil {
-			return err
-		}
-	}
 	if err := e.sendResumePrompt(ctx, tx, r); err != nil {
 		return err
 	}

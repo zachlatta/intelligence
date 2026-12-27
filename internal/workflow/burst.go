@@ -23,17 +23,16 @@ const runWaitsSQL = `(r.runtime = 'paseo' AND r.schedule_id IS NULL AND NOT r.st
  AND r.priority <> 'immediate' AND (r.status = 'stalled' OR
  (r.status = 'running' AND (r.paused_at IS NOT NULL OR NOT ` + notWaitingOnLiveRun + `))))`
 
-// idleWaiterSQL is shared by both capacity reads and the locked wake decision.
-// Include recorded agents even across a missing parent, and new descendants
-// even before capture. The host clock is supplied as clock.at by the caller.
-// A report preceding the wake cannot prove the run has gone idle again.
-const idleWaiterSQL = `(r.pending_command IS NULL AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
- AND r.orchestrator_id <> '' AND EXISTS (
- SELECT 1 FROM hosts h JOIN agents o ON o.host=h.name AND o.id=r.orchestrator_id
+const freshOrchestratorSQL = `SELECT 1 FROM hosts h JOIN agents o ON o.host=h.name AND o.id=r.orchestrator_id
  WHERE h.name=r.host AND h.connected AND h.status_error='' AND h.stream_id IS NOT NULL
- AND h.last_seen>clock.at-interval '1 minute' AND h.report_received_at>clock.at-interval '1 minute'
+ AND h.last_seen>clock.at-interval '1 minute' AND h.report_received_at>clock.at-interval '1 minute'`
+
+// Closed and error are stopped turns, just as for a worker. The watchdog
+// still recovers a lost orchestrator, taking room before it starts a turn.
+const idleWaiterSQL = `(r.pending_command IS NULL AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
+ AND r.orchestrator_id <> '' AND EXISTS (` + freshOrchestratorSQL + `
  AND (r.dequeued_at IS NULL OR h.report_received_at>r.dequeued_at)
- AND o.status='idle')
+ AND o.status IN ('idle','closed','error'))
  AND NOT ` + runWorkSQL + `)`
 
 // A queued wake leaves the agents in place. If one begins work by itself,
@@ -41,13 +40,18 @@ const idleWaiterSQL = `(r.pending_command IS NULL AND r.start_retry_at IS NULL A
 const queuedWorkSQL = `(r.status='queued' AND r.resume_queued_at IS NOT NULL AND r.park_command IS NULL
  AND r.runtime='paseo' AND ` + runWorkSQL + `)`
 
-const runWorkSQL = `EXISTS (
- WITH RECURSIVE members(id) AS (
+// Use the same membership for capacity, delivery and transcript chats.
+// Include recorded agents across a missing parent, as well as descendants
+// reported before capture. UNION terminates even on a parent cycle.
+const runMembersSQL = `WITH RECURSIVE members(id) AS (
    (SELECT r.orchestrator_id UNION SELECT r.project_agent_id WHERE r.project_agent_id<>''
     UNION SELECT agent_id FROM workflow_run_agents WHERE run_id=r.id AND host=r.host
     UNION SELECT id FROM agents WHERE host=r.host AND workspace_id=nullif(r.workspace_id,''))
    UNION SELECT a.id FROM agents a JOIN members p ON a.parent_id=p.id WHERE a.host=r.host
- )
+ )`
+
+const workOrRecentSendSQL = `EXISTS (
+ ` + runMembersSQL + `
  SELECT 1 FROM agents a JOIN members m ON m.id=a.id WHERE a.host=r.host
    AND (a.status NOT IN ('idle','closed','error') OR a.attention_reason='permission')
  UNION ALL SELECT 1 FROM permission_resolutions p JOIN members m ON m.id=p.agent_id
@@ -63,7 +67,15 @@ const runWorkSQL = `EXISTS (
  UNION ALL SELECT 1 FROM agent_minutes m WHERE m.host=r.host AND m.waits_for_tests
    AND m.minute=(SELECT max(minute) FROM host_minutes WHERE host=r.host)
    AND m.agent_id IN (SELECT id FROM members)
- )`
+ UNION ALL SELECT 1 FROM commands sent WHERE sent.host=r.host AND sent.kind IN ('send_message','continue_email')
+   AND (sent.sent_at IS NOT NULL OR sent.status='succeeded')
+   AND sent.finished_at >= (SELECT report_received_at FROM hosts WHERE name=r.host)
+   AND sent.args->>'agentId' IN (SELECT id FROM members)`
+
+// Every completed send keeps the place until another report. A failed
+// delivery is not enough evidence to send a new wake without admission.
+const runWorkSQL = workOrRecentSendSQL + `)`
+const knownWorkSQL = workOrRecentSendSQL + ` AND sent.status='succeeded')`
 
 const releasedSQL = `CASE WHEN ` + runWaitsSQL + ` THEN ` + idleWaiterSQL + ` ELSE false END`
 

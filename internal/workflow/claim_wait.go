@@ -231,10 +231,11 @@ func (e *Engine) AdmitChat(ctx context.Context, tx pgx.Tx, host, agent string) (
 	if err := lockQueue(ctx, tx, host); err != nil {
 		return "", err
 	}
-	r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.host=$1 AND r.orchestrator_id=$2
+	r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.host=$1
+		AND ($2=r.orchestrator_id OR $2 IN (`+runMembersSQL+` SELECT id FROM members))
 		AND r.runtime='paseo' AND r.finished_at IS NULL
 		AND r.account_id=(SELECT account_id FROM host_keys WHERE host=$1)
-		ORDER BY r.created_at DESC LIMIT 1 FOR UPDATE OF r`, host, agent))
+		ORDER BY (r.orchestrator_id=$2) DESC,r.created_at DESC LIMIT 1 FOR UPDATE OF r`, host, agent))
 	if errors.Is(err, ErrNotFound) {
 		return "", nil
 	}
@@ -265,8 +266,8 @@ func (e *Engine) AdmitChat(ctx context.Context, tx pgx.Tx, host, agent string) (
 // Keep the original prompt alone: resumeAnswered adds failed inputs at send
 // time and links this event before looking for additional queued inputs.
 func (e *Engine) wakeRun(ctx context.Context, tx pgx.Tx, r run, kind, text, prompt string) (bool, error) {
-	idle, err := e.idleWaiter(ctx, tx, r)
-	if err != nil || !idle {
+	admit, err := e.needsWakeAdmission(ctx, tx, r)
+	if err != nil || !admit {
 		return false, err
 	}
 	rk, err := resumeQueueRank(ctx, tx, r, false)
@@ -305,16 +306,19 @@ func (e *Engine) wakeRun(ctx context.Context, tx pgx.Tx, r run, kind, text, prom
 	return true, e.refreshActivity(ctx, tx, r)
 }
 
-// Use the state locked before an end notice, step change or unstall cleared
-// the wait. Recheck actual host activity just before taking the place.
-func (e *Engine) idleWaiter(ctx context.Context, tx pgx.Tx, r run) (bool, error) {
+// Missing or old evidence counts against capacity, but cannot prove that
+// this run kept its place. Only tell a waiter directly when a fresh report
+// shows work. Use the wait locked before an end notice or unstall cleared it.
+func (e *Engine) needsWakeAdmission(ctx context.Context, tx pgx.Tx, r run) (bool, error) {
 	if !r.Waits || r.Status != Running && r.Status != Stalled || r.Runtime != RuntimePaseo || r.skipsQueue() || r.Scheduled {
 		return false, nil
 	}
-	var idle bool
-	err := tx.QueryRow(ctx, `SELECT `+idleWaiterSQL+` FROM workflow_runs r
- CROSS JOIN (SELECT $2::timestamptz AS at) clock WHERE r.id=$1`, r.ID, e.Now()).Scan(&idle)
-	return idle, err
+	var busy bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (`+freshOrchestratorSQL+`
+ AND o.status IN ('idle','closed','error','running','initializing')
+ AND (r.pending_command IS NOT NULL OR r.start_retry_at IS NOT NULL OR r.start_retry_queued OR `+knownWorkSQL+`))
+ FROM workflow_runs r CROSS JOIN (SELECT $2::timestamptz AS at) clock WHERE r.id=$1`, r.ID, e.Now()).Scan(&busy)
+	return !busy, err
 }
 
 func (e *Engine) wakeWaitersBestEffort(ctx context.Context, account int64, endedRunID, title, status string) {

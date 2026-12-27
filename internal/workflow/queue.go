@@ -1231,9 +1231,28 @@ func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID,
 	return e.roomQueuedAt(ctx, tx, host, candidateID, workflowID, repo, memory, candidateTier, queuedAt)
 }
 
+// An unparked wake must reach a live stream. Its own report can be
+// missing or stale: admission still works if the host is answering pings.
+// Do not dispatch a wake into an outage and spend its delivery timeout.
+func (e *Engine) wakeHold(ctx context.Context, tx pgx.Tx, r run) (string, error) {
+	if !r.Waits && (r.ResumeQueuedAt == nil || r.ParkCommand != nil) {
+		return "", nil
+	}
+	var online bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM hosts WHERE name=$1 AND connected
+		AND status_error='' AND stream_id IS NOT NULL AND last_seen>$2)`, r.Host, e.Now().Add(-time.Minute)).Scan(&online)
+	if err != nil || online {
+		return "", err
+	}
+	return "Waiting for " + r.Host + " to reconnect before sending the wake", nil
+}
+
 // roomToResume is roomDecision for waiting run r as its ask is answered: its place in the queue is
 // from now (resume_queued_at, should it have to wait), not from when it was made.
 func (e *Engine) roomToResume(ctx context.Context, tx pgx.Tx, r run, tier int) (blockReason, admitReason string, err error) {
+	if why, err := e.wakeHold(ctx, tx, r); err != nil || why != "" {
+		return why, "", err
+	}
 	return e.roomQueuedAt(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), tier, e.Now())
 }
 
@@ -1522,6 +1541,12 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			reasons[r.ID] = hold
 			continue
 		}
+		if reason, err := e.wakeHold(ctx, tx, r); err != nil {
+			return false, err
+		} else if reason != "" {
+			reasons[r.ID] = reason
+			continue
+		}
 		k := r.candidate(created[i])
 		// Nothing starts a run on a host that cannot run its plan's models, not even by hand: it
 		// waits, saying which provider is missing (host auto: until the queue places it elsewhere).
@@ -1717,6 +1742,12 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 }
 
 func (e *Engine) dequeue(ctx context.Context, tx pgx.Tx, r run, stage, why, admitReason, priorityReason string) error {
+	if r.ResumeQueuedAt != nil {
+		ready, err := e.releaseHeldChats(ctx, tx, r)
+		if err != nil || !ready {
+			return err
+		}
+	}
 	if err := e.recordDequeue(ctx, tx, r, stage, why, admitReason, priorityReason); err != nil {
 		return err
 	}
@@ -1811,6 +1842,11 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 		if left {
 			wentHome = true // started there below, under that host's queue lock
 			return nil
+		}
+		if reason, err := e.wakeHold(ctx, tx, r); err != nil {
+			return err
+		} else if reason != "" {
+			return conflict("%s", reason)
 		}
 		// Start now overrides normal queue load, not a host's absence or hard per-host
 		// headroom/concurrency guardrails.

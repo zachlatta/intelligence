@@ -236,7 +236,13 @@ func receive(ctx context.Context, a *app, host, streamID string, f hostclient.Fr
 			}
 		}
 	case f.Type == hostclient.HostFrame && f.Host != nil:
-		err = reg.RecordHost(ctx, host, *f.Host, cfg.Now())
+		// A resource frame can release a queued wake before the next
+		// ping. Record that this stream is alive before checking room.
+		now := cfg.Now()
+		err = reg.RecordHost(ctx, host, *f.Host, now)
+		if err == nil {
+			_, err = reg.Seen(ctx, host, streamID, now)
+		}
 		if err == nil {
 			a.kickQueue(ctx) // a fresh minute may show room for a queued run
 		}
