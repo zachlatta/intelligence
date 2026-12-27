@@ -142,8 +142,8 @@ type takeoverRig struct {
 	stop    map[string]func()
 	run     string
 	base    string
-	passing *sync.WaitGroup
-	workers *sync.WaitGroup
+	passing *sync.WaitGroup // what the engine does outside a pass
+	active  *sync.Map       // the releases it is at
 	h       http.Handler
 }
 
@@ -199,8 +199,23 @@ func (g *takeoverRig) tick() {
 	if err := g.wf.ReconcileLand(g.t.Context()); err != nil {
 		g.t.Fatal(err)
 	}
-	g.passing.Wait()
-	g.workers.Wait()
+	g.idle()
+}
+
+// idle waits until the engine is at no release. A finished command starts it on one at any time, from the
+// host's stream, so its WaitGroup cannot be waited for here.
+func (g *takeoverRig) idle() {
+	g.t.Helper()
+	for end := time.Now().Add(40 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		busy := false
+		g.active.Range(func(any, any) bool { busy = true; return false })
+		if !busy {
+			return
+		}
+		if time.Now().After(end) {
+			g.t.Fatal("the engine is still at a release")
+		}
+	}
 }
 
 func newTakeoverRig(t *testing.T) *takeoverRig {
@@ -208,7 +223,7 @@ func newTakeoverRig(t *testing.T) *takeoverRig {
 	h, d := dbServer(t)
 	ensureChanges(h)
 	app := h.(*testServer).srv
-	g := &takeoverRig{t: t, d: d, h: h, wf: app.wf, hosts: map[string]*releaseHost{}, stop: map[string]func(){}, passing: new(sync.WaitGroup), workers: new(sync.WaitGroup)}
+	g := &takeoverRig{t: t, d: d, h: h, wf: app.wf, hosts: map[string]*releaseHost{}, stop: map[string]func(){}, passing: new(sync.WaitGroup), active: new(sync.Map)}
 	g.srv = httptest.NewTLSServer(h)
 	t.Cleanup(g.srv.Close)
 	rules := runner.ReleaseRules{Branch: "stable", Hosts: []string{"host-1", "host-2"}, Lane: "shared", Watch: "2m", MigrationOrder: "timestamp", Migrations: []string{"schema/"},
@@ -296,7 +311,8 @@ func newTakeoverRig(t *testing.T) *takeoverRig {
 	sampling := reflect.New(private(a, "sampling").Type().Elem())
 	private(a, "sampling").Set(sampling)
 	g.passing = private(sampling.Elem(), "passes").Addr().Interface().(*sync.WaitGroup)
-	private(a, "workers").Set(reflect.ValueOf(g.workers))
+	g.active = private(sampling.Elem(), "active").Addr().Interface().(*sync.Map)
+	private(a, "workers").Set(reflect.ValueOf(new(sync.WaitGroup)))
 	private(a, "lifetime").Set(reflect.ValueOf(&lifetime).Elem())
 	private(a, "since").Set(reflect.ValueOf(time.Now().Add(-time.Minute)))
 	private(a, "signer").Set(reflect.ValueOf(signer("host-1", false)))
@@ -312,7 +328,7 @@ func newTakeoverRig(t *testing.T) *takeoverRig {
 	private(k, "repo").SetString(queueRepo)
 	trains.Set(reflect.MakeMap(trains.Type()))
 	trains.SetMapIndex(k, a)
-	t.Cleanup(func() { cancel(); g.passing.Wait(); g.workers.Wait() })
+	t.Cleanup(func() { cancel(); g.idle() })
 	return g
 }
 
@@ -401,9 +417,14 @@ func TestReleaseHostsClean(t *testing.T) {
 		VALUES($1,$2,'land','failed','host-2','blocked','shared',jsonb_build_object('Checkout',$3::text),now(),now())`, g.target.Account, queueRepo, strings.Repeat("b", 64))
 	for range 3 { // the later passes are too soon to ask again
 		g.tick()
+		g.passing.Wait() // nothing but this loop starts work here
 	}
 	for name, want := range map[string][]string{"host-1": nil, "host-2": {keep}} {
-		if got := g.hosts[name].kept; len(got) != 1 || !slices.Equal(got[0], want) {
+		host := g.hosts[name]
+		host.mu.Lock()
+		got := slices.Clone(host.kept)
+		host.mu.Unlock()
+		if len(got) != 1 || !slices.Equal(got[0], want) {
 			t.Errorf("%s was told to keep %v, want one message with %v", name, got, want)
 		}
 	}
