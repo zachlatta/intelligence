@@ -160,7 +160,7 @@ type queueSettings struct {
 
 func readQueueSettings(ctx context.Context, tx pgx.Tx, k queueRepo) (queueSettings, error) {
 	var s queueSettings
-	err := tx.QueryRow(ctx, `SELECT mode, file_mode, stopped, planned_inputs, planned_base, planned_at, plan_after, plan_error, stop_bot_slugs, reorder_bot_slugs
+	err := tx.QueryRow(ctx, `SELECT mode, file_mode, stopped, planned_inputs, planned_base, planned_at, plan_after, plan_error, stop_bot_ids, reorder_bot_ids
 		FROM repo_queue_settings WHERE account_id = $1 AND repo = $2 FOR UPDATE`, k.account, k.repo).
 		Scan(&s.mode, &s.fileMode, &s.stopped, &s.inputs, &s.base, &s.plannedAt, &s.planAfter, &s.failed, &s.stopBots, &s.reorderBots)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -228,9 +228,9 @@ func (e *Engine) queuePass(ctx context.Context, tx pgx.Tx, k queueRepo) error {
 		return err
 	}
 	if host == "" {
-		return e.planFailed(ctx, tx, k, "no permanent machine that is online has a checkout of the repository")
+		return e.planFailed(ctx, tx, k, "no online permanent machine with the server's version has a checkout of the repository")
 	}
-	q := runner.PlanRequest{Remote: remote, Branch: "main"}
+	q := runner.PlanRequest{Remote: remote}
 	if same {
 		q.SinceBase = s.base
 	}
@@ -240,6 +240,9 @@ func (e *Engine) queuePass(ctx context.Context, tx pgx.Tx, k queueRepo) error {
 	args, err := json.Marshal(q)
 	if err != nil {
 		return err
+	}
+	if len(args) > hostclient.MaxPlanBytes/2 {
+		return e.planFailed(ctx, tx, k, "the plan exceeds the host command byte limit")
 	}
 	cmd, err := fleet.EnqueueTx(ctx, tx, host, hostclient.MergeQueuePlanKind, args, queuePlanTTL, now)
 	if err != nil {
@@ -284,9 +287,9 @@ func (e *Engine) dropTrains(ctx context.Context, tx pgx.Tx, k queueRepo, why str
 // other before the one it failed on.
 func (e *Engine) queueHost(ctx context.Context, tx pgx.Tx, k queueRepo) (host, remote string, err error) {
 	rows, err := tx.Query(ctx, `SELECT o.host, o.origin_url FROM host_repositories o JOIN host_status h ON h.name = o.host JOIN host_keys i ON i.host = h.name AND i.account_id = $1
-		WHERE h.available AND NOT h.ephemeral AND NOT h.intermittent AND NOT h.draining AND NOT h.archived AND o.origin_url <> ''
+		WHERE h.available AND h.client_version=$4 AND h.client_version<>'' AND NOT h.ephemeral AND NOT h.intermittent AND NOT h.draining AND NOT h.archived AND o.origin_url <> ''
 		ORDER BY o.host = (SELECT t.host FROM repo_merge_trains t WHERE t.account_id = $1 AND t.repo = $2 AND t.state = 'failed' AND t.ended_at > $3 ORDER BY t.ended_at DESC LIMIT 1) NULLS FIRST,
-			(SELECT count(*) FROM workflow_runs r WHERE r.host = o.host AND r.status IN ('running', 'starting')), o.host, o.directory`, k.account, k.repo, e.Now().Add(-time.Hour))
+			(SELECT count(*) FROM workflow_runs r WHERE r.host = o.host AND r.status IN ('running', 'starting')), o.host, o.directory`, k.account, k.repo, e.Now().Add(-time.Hour), e.Version)
 	if err != nil {
 		return "", "", err
 	}

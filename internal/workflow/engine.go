@@ -31,9 +31,12 @@ import (
 // make each run's project finder, worktree and orchestrator, follows their results, and records
 // the orchestrator's moves. It writes as the tables' owner; accounts read through their own roles.
 type Engine struct {
-	p   *pgxpool.Pool
-	reg *fleet.Registry
-	Now func() time.Time
+	// No production binding. A queue setting or repository file cannot
+	// install a release host, including when both already say land.
+	trains map[queueRepo]trainAuthority
+	p      *pgxpool.Pool
+	reg    *fleet.Registry
+	Now    func() time.Time
 	// HomeZone is the zone of a morning notice to an owner whose own zone is not known; nil is UTC.
 	HomeZone *time.Location
 	// Changes wakes synchronous host reads (such as Git outline verification for project.mode="map").
@@ -1747,6 +1750,7 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 
 // Move is what `intelligence workflow` asks of a run.
 type Move struct {
+	Train     bool   `json:"train,omitempty"`     // explicit land handover, never inferred from a sign-off
 	Move      string `json:"move"`                // summarize, status, project, next, skip, back, ask, done, fail, claim, steer
 	Directory string `json:"directory,omitempty"` // project: a repository, or "none"
 	Step      string `json:"step,omitempty"`      // back: the step's id
@@ -1833,6 +1837,9 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		if r.Host != host {
 			return ErrNotFound
 		}
+		if m.Train && (m.Move != "land" || r.Status != Running || !onLandStep(r)) {
+			return conflict("A train needs an active land step.")
+		}
 		if r.Status == Stalled {
 			// Move validation below shares this transaction: an invalid move rolls
 			// back both the recovery event and the state change.
@@ -1881,7 +1888,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		return "", err
 	}
 	flushEnded()
-	if m.Move == "land" {
+	if m.Move == "land" && !m.Train {
 		// The land lease is given in a transaction of its own (land.go): its grant writes rows that
 		// reference other runs. The move has committed, and the stall watchdog grants each minute,
 		// so a grant's error (perhaps another repository's) does not fail it.

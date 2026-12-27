@@ -1,31 +1,91 @@
-# The merge queue (README, Merge queue): signed changes that merge cleanly go live together, as a train.
-#
-#   mode off|shadow|land    shadow: trains are planned and shown on /queue, and nothing is pushed
-#   solo <path> # <why>     a change of this path goes in a train of its own
-#
-# A path ending in / is a folder and all in it; * matches within one name. Read on main: a run's own
-# copy decides nothing. Keep the solo list short: each line makes trains smaller.
+# Read from the base branch. Folder rules include new files and renamed entry points.
 mode shadow
 
-# Login.
-solo internal/accounts/ # who can sign in, and what each account reads
-solo internal/web/auth.go # whose request it is
+# Authentication, access, credentials and secret handling.
+solo internal/paseo/ # local credentials and agent environment
+solo internal/usage/ # provider login switching
+solo internal/runtimeimage/ # image eligibility for credentials
+solo internal/interrupt/ # rejected and expired credentials
+solo internal/needshistory/ # approval records
+solo internal/audit/ # credential and approval audit trail
+solo internal/hostwatch/ # login health
+solo internal/accounts/ # account and session logins
+solo internal/agylease/ # provider login leases
+solo internal/subbroker/ # subscription logins
+solo internal/clientgw/ # direct client login and tokens
+solo internal/gateway/ # gateway and secret injection
+solo internal/gatewayauth/ # gateway authentication
+solo internal/gatewaybudget/ # gateway admission
+solo internal/gatewayhealth/ # gateway availability
+solo internal/gatewayrelay/ # gateway forwarding
+solo internal/gitcredential/ # git credential helper
+solo internal/sshaccess/ # remote access grants
+solo internal/pdwtokens/ # delegated tokens
+solo internal/plans/ # provider logins
+solo internal/sandbox/ # broker credentials
+solo internal/secretbroker/ # secret and write token grants
+solo internal/secretbox/ # encrypted secret storage
+solo internal/devboxsecrets/ # host secrets
+solo internal/devbox/ # provisioning and work branch pushes
+solo internal/runcreds/ # run credentials
+solo internal/agenttext/ # secret detection
+solo internal/redact/ # secret masking
+solo internal/db/secret* # broker storage
+solo internal/db/migrations/* # identity, policy and approval schema changes need separate verification
 
-# Secrets.
-solo internal/secretbroker/ # hands out secrets and GitHub write tokens
-solo internal/secretbox/ # seals every stored secret
-solo internal/runcreds/ # what a run's container may ask for
-
-# Approvals.
-solo internal/workflow/agent_tokens.go # what an agent may approve
-solo internal/workflow/agent_token_proposals.go # approves proposals for an agent
-solo internal/workflow/signoff.go # when a change needs a person's sign-off
-solo internal/workflow/signoff_hold.go # keeps which commit was signed off
-
-# The code that lands and pushes.
-solo internal/workflow/land.go # decides what lands
-solo internal/workflow/land_rule.go # says whether a sign-off still holds
-solo internal/runner/land*.go # rebases, compares and pushes
-solo internal/workflow/merge_queue*.go # keeps the queue
-solo internal/runner/queue_*.go # plans the trains
-solo .intelligence/ # the rules changes land under
+# Approval and push entry points, including the routes and cards that carry a decision.
+solo internal/signoff/ # sign-off decisions
+solo internal/bot/ # approval cards and session tokens
+solo internal/schedule/ # standing approval and execution
+solo internal/scheduler/ # dispatch and cleanup
+solo internal/web/*.go # login, credential, approval and command routes
+solo internal/web/mcpapp/ # inline approval documents
+solo internal/web/*token* # token forms
+solo internal/web/*secret* # secret forms
+solo internal/web/*credential* # credential forms
+solo internal/web/account.html # login and session controls
+solo internal/web/*bot*html # bot approval controls
+solo internal/web/workflow*html # approval controls
+solo internal/web/merge_queue.html # queue controls
+solo internal/web/proposals.html # proposal decisions
+solo internal/web/ts/ # browser controls and requests
+solo internal/web/dist/ # shipped browser code
+solo internal/webpush/ # notification delivery
+solo internal/workflow/agent_token* # agent approval tokens and inline decisions
+solo internal/workflow/*session* # session authority
+solo internal/workflow/*login* # provider logins
+solo internal/workflow/*credential* # credential guard
+solo internal/workflow/secret* # run secrets
+solo internal/workflow/signoff* # approvals, holds and inline decisions
+solo internal/workflow/preapproval* # preapproval
+solo internal/workflow/proposal* # approval processing
+solo internal/workflow/answer* # decisions on asks
+solo internal/workflow/standing* # standing instructions
+solo internal/workflow/engine.go # workflow moves
+solo internal/workflow/api.go # move requests
+solo internal/workflow/definition.go # approval and landing steps
+solo internal/workflow/cli.go # landing commands
+solo internal/workflow/botcli* # approval and queue actions
+solo internal/workflow/container_runs.go # run identity and dispatch
+solo internal/workflow/*land* # landing checks and lease
+solo internal/workflow/push* # push reports
+solo internal/workflow/merge_queue* # train assembly and release
+solo internal/workflow/verify* # deployment and revert
+solo internal/workflow/gates* # gate evidence
+solo internal/workflow/delivery* # landing proof
+solo internal/workflow/preflight* # release checks
+solo internal/workflow/finish* # work delivery
+solo internal/workflow/steer* # work transfer
+solo internal/runner/ # checkout, gates, rebasing, sign-off and push
+solo internal/hostclient/ # credentials, checkout and push commands
+solo internal/fleet/ # host selection and command authority
+solo internal/preflight/ # outgoing commit checks
+solo internal/testcapacity/ # landing priority and test limits
+solo cmd/ # login, approval, host and landing entry points
+solo deploy/ # login, host and broker setup
+solo .intelligence/ # landing policy
+solo .github/ # release automation
+solo .githooks/ # commit checks
+solo scripts/ # builds and checks
+solo Makefile # release checks
+solo Dockerfile # deployment image

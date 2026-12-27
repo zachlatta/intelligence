@@ -39,6 +39,7 @@ func runCLIIn(t *testing.T, home, pwd string, args ...string) (int, string, stri
 // next and skip carry the worktree's preflight result, so the server can keep a failing branch
 // out of the run's first gate; other moves, and repositories with no scripts/preflight, do not.
 func TestTheCLIRunsTheWorktreesPreflightOnNextAndSkip(t *testing.T) {
+	t.Parallel()
 	s, _, moves := fakeServer(t, 200)
 	home := boxHome(t, s.URL)
 	failing := preflightRepo(t, "#!/bin/sh\necho 'FAIL private: 1 problem'\nexit 1\n")
@@ -65,6 +66,7 @@ func TestTheCLIRunsTheWorktreesPreflightOnNextAndSkip(t *testing.T) {
 }
 
 func TestRepoPreflightKeepsTheEndOfLongOutput(t *testing.T) {
+	t.Parallel()
 	dir := preflightRepo(t, "#!/bin/sh\ni=0\nwhile [ $i -lt 3000 ]; do echo \"line $i\"; i=$((i+1)); done\necho LAST\nexit 1\n")
 	p := repoPreflight(t.Context(), dir)
 	if p == nil || p.Passed || len(p.Output) > maxPreflightOutput+200 || !strings.HasSuffix(strings.TrimSpace(p.Output), "LAST") {

@@ -15,6 +15,7 @@ import (
 
 // What a bot posts may start with a mention, which is no file name: comms post and reply send it as it is.
 // A file is still read, whatever its name, and one that cannot be read posts nothing.
+// Not parallel: changes the working directory to exercise relative file names.
 func TestBotPostTextStartsWithAMentionOrAFile(t *testing.T) {
 	var sent []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

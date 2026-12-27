@@ -37,7 +37,7 @@ func newQueueRig(t *testing.T) *queueRig {
 	rep := wfReport()
 	rep.Paseo.Projects = []hostclient.Project{{ID: "/w/app", Name: "app", Kind: "git", Directory: "/w/app", OriginURL: "https://" + queueRepo + ".git"}}
 	s3 := newFakeS3(t)
-	g := &queueRig{s3: s3, mod: func(c *Config) { c.RunCheckpoints = s3.store() }}
+	g := &queueRig{s3: s3, mod: func(c *Config) { c.RunCheckpoints = s3.store(); c.Version = rep.Version }}
 	g.signoffRig = newSignoffRigOf(t, "app", rep, g.mod)
 	g.client = s3.srv.Client() // it trusts the storage's certificate, and speaks plain HTTP to the server
 	g.main(map[string]string{runner.QueueFile: "mode shadow\nsolo login/ # signs people in\n", "internal/db/migrations/20260101T0000_first.sql": "CREATE TABLE first (id int);\n"})

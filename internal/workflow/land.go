@@ -343,6 +343,9 @@ func signoffCovers(ctx context.Context, tx pgx.Tx, r run, i int, covers func(str
 // land is the land move: it asks the land service to land the run's HEAD, or says where its land
 // stands.
 func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
+	if m.Train {
+		return e.handToTrain(ctx, tx, r, m)
+	}
 	if r.Runtime != RuntimeContainer {
 		return e.landV1(ctx, tx, r, m) // land_rule.go: its worker pushes
 	}
@@ -501,6 +504,11 @@ func (e *Engine) ReconcileLand(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	for k, a := range e.trains {
+		if err := e.advanceTrains(ctx, k, a); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if err := e.reconcileVerifications(ctx); err != nil {
 		errs = append(errs, err)
 	}
@@ -543,7 +551,7 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 	at := e.Now()
 	// A lease past its expiry is over: its request did not finish in time.
 	expired, err := tx.Query(ctx, `UPDATE repo_land_leases SET released_at = $3
-		WHERE account_id = $1 AND repo = $2 AND released_at IS NULL AND expires_at <= $3 RETURNING id::text`, account, repo, at)
+		WHERE account_id = $1 AND repo = $2 AND train_id IS NULL AND released_at IS NULL AND expires_at <= $3 RETURNING id::text`, account, repo, at)
 	if err != nil {
 		return err
 	}

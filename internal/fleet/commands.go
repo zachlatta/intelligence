@@ -89,6 +89,8 @@ func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.Raw
 			return &BadCommandError{err}
 		}
 		switch kind {
+		case hostclient.MergeQueuePlanKind:
+			return &BadCommandError{errors.New("only the server plans merge trains")}
 		case hostclient.DevboxHeaderWipeKind:
 			// destroys the box's disk: only the devbox reconciler queues it (EnqueueTx), at teardown
 			return &BadCommandError{errors.New("devbox_header_wipe is queued only by devbox teardown")}

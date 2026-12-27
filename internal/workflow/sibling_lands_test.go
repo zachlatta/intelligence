@@ -65,6 +65,7 @@ func siblingRepos(t *testing.T) (work, other, before, after string) {
 // `base-check`, next and skip carry how the worktree's branch stands against origin's main, read
 // after fetching it.
 func TestTheCLIReportsLandsAndHowTheBranchStands(t *testing.T) {
+	t.Parallel()
 	s, _, moves := fakeServer(t, 200)
 	home := boxHome(t, s.URL)
 	work, other, before, after := siblingRepos(t)

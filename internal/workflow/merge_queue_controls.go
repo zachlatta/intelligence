@@ -4,8 +4,8 @@ package workflow
 //
 //   - the owner, in a browser: everything;
 //   - the bot that owns a run: take that run's change out, and put it back;
-//   - a bot the owner named in stop_bot_slugs: stop and start the queue;
-//   - a bot the owner named in reorder_bot_slugs: put a change first.
+//   - a bot the owner named in stop_bot_ids: stop and start the queue;
+//   - a bot the owner named in reorder_bot_ids: put a change first.
 //
 // Both lists are empty until the owner fills them, and only the owner changes them or the mode, so no
 // bot gives itself more. A bot acts from its turn (/api/bot-turns/{id}/queue/), with its agent session,
@@ -154,6 +154,9 @@ func (e *Engine) changeQueue(ctx context.Context, k queueRepo, a QueueActor, act
 			return err
 		}
 		summary := map[string]any{"by": a.name()}
+		if a.BotID != "" {
+			summary["bot_id"] = a.BotID
+		}
 		if runID != "" {
 			summary["run_id"] = runID
 		}
@@ -184,7 +187,7 @@ func (e *Engine) stopQueue(ctx context.Context, a QueueActor, repo string, stop 
 		event, action = "stopped", "merge_queue.stop"
 	}
 	return e.changeQueue(ctx, queueRepo{a.Account, repo}, a, action, event, "", why, func(tx pgx.Tx, s queueSettings) error {
-		if a.BotID != "" && !slices.Contains(s.stopBots, a.slug) {
+		if a.BotID != "" && !slices.Contains(s.stopBots, a.BotID) {
 			return forbidden("the owner has not named %s among the bots that may stop this queue", a.slug)
 		}
 		if !stop {
@@ -254,7 +257,7 @@ func (e *Engine) putFirst(ctx context.Context, a QueueActor, runID string) error
 		return err
 	}
 	return e.changeQueue(ctx, k, a, "merge_queue.put_first", "put_first", runID, "", func(tx pgx.Tx, s queueSettings) error {
-		if a.BotID != "" && !slices.Contains(s.reorderBots, a.slug) {
+		if a.BotID != "" && !slices.Contains(s.reorderBots, a.BotID) {
 			return forbidden("the owner has not named %s among the bots that may put a change first", a.slug)
 		}
 		_, err := tx.Exec(ctx, `UPDATE repo_queue_items SET prioritized_by = $4, prioritized_at = $5,
@@ -288,29 +291,34 @@ func (e *Engine) SetQueue(ctx context.Context, a QueueActor, c QueueSettingsChan
 	}
 	said, _ := json.Marshal(c)
 	return e.changeQueue(ctx, queueRepo{a.Account, c.Repo}, a, "merge_queue.settings", "settings", "", string(said), func(tx pgx.Tx, _ queueSettings) error {
-		for _, l := range []*[]string{c.StopBotSlugs, c.ReorderBotSlugs} {
+		var ids [2][]string
+		for i, l := range []*[]string{c.StopBotSlugs, c.ReorderBotSlugs} {
 			if l == nil {
 				continue
 			}
 			slices.Sort(*l)
 			*l = slices.Compact(*l)
+			ids[i] = []string{}
 			for _, slug := range *l {
-				var known bool
-				if botSlugRe.MatchString(slug) {
-					if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bots WHERE account_id = $1 AND slug = $2 AND deleted_at IS NULL)`, a.Account, slug).Scan(&known); err != nil {
-						return err
-					}
+				if !botSlugRe.MatchString(slug) {
+					return bad("invalid bot name")
 				}
-				if !known {
+				var id string
+				err := tx.QueryRow(ctx, `SELECT id::text FROM bots WHERE account_id=$1 AND slug=$2 AND deleted_at IS NULL FOR SHARE`, a.Account, slug).Scan(&id)
+				if errors.Is(err, pgx.ErrNoRows) {
 					return bad("there is no bot %q", truncate(slug, 60))
 				}
+				if err != nil {
+					return err
+				}
+				ids[i] = append(ids[i], id)
 			}
 			if *l == nil {
 				*l = []string{}
 			}
 		}
 		_, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET mode = coalesce($3, mode), stop_bot_slugs = coalesce($4, stop_bot_slugs), reorder_bot_slugs = coalesce($5, reorder_bot_slugs),
-			updated_by = $6, updated_at = $7 WHERE account_id = $1 AND repo = $2`, a.Account, c.Repo, c.Mode, c.StopBotSlugs, c.ReorderBotSlugs, a.name(), e.Now())
+			stop_bot_ids=coalesce($8,stop_bot_ids),reorder_bot_ids=coalesce($9,reorder_bot_ids), updated_by = $6, updated_at = $7 WHERE account_id = $1 AND repo = $2`, a.Account, c.Repo, c.Mode, c.StopBotSlugs, c.ReorderBotSlugs, a.name(), e.Now(), ids[0], ids[1])
 		return err
 	})
 }

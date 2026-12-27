@@ -486,6 +486,9 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 	case BotTurnStartKind, BotWorkspaceCollectKind, BotGateRunKind:
 		return parseBot(kind, decode) // bots.go
 	case MergeQueuePlanKind:
+		if len(args) > MaxPlanBytes {
+			return nil, errors.New("merge queue plan exceeds the command limit")
+		}
 		return parseQueuePlan(decode) // queueplan.go
 	}
 	return nil, fmt.Errorf("unknown command kind %q", kind)

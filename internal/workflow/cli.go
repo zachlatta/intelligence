@@ -193,7 +193,7 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		if err == nil && m.Landed != nil {
 			m.Landed, err = repoLandReport(ctx, getenv("PWD"), m.Landed)
 		}
-		if err == nil && (m.Move == "ask" || m.Move == "review" || m.Move == "skip") {
+		if err == nil && (m.Move == "ask" || m.Move == "review" || m.Move == "skip" || m.Train) {
 			m.Change = repoChange(ctx, getenv("PWD"))
 			if m.Move == "ask" && m.ForStep == "" && agentSock(getenv) == "" {
 				asked = m.Change
@@ -202,7 +202,7 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		if err == nil && m.Test != "" && agentSock(getenv) != "" {
 			err = errors.New("--test is for a V1 run: the land service runs the checks a V2 run's repository declares")
 		}
-		if err == nil && m.Move == "land" && agentSock(getenv) == "" {
+		if err == nil && m.Move == "land" && !m.Train && agentSock(getenv) == "" {
 			// A V2 run's land service checks its commit itself.
 			var cerr error
 			if m.Check, cerr = repoLandCheck(ctx, run, m.Test, getenv, stderr, client); cerr != nil {
@@ -583,6 +583,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 	fs.StringVar(&m.ForStep, "for-step", "", "ask: a later step's id: ask now for what it needs; the run keeps running")
 	fs.BoolVar(&m.Recheck, "recheck", false, "next: run a V2 gate's failed checks again at the same commit")
 	fs.StringVar(&m.Solo, "solo", "", "ask at a sign-off step: why the change goes in a train of its own")
+	fs.BoolVar(&m.Train, "train", false, "land: hand this exact change to the train service")
 	fs.StringVar(&m.Test, "test", "", "land: the test command of a repository that declares no checks")
 	landedRange := fs.String("range", "", "landed: <base>..<pushed commit>")
 	fs.StringVar(&m.By, "by", "", "landed: the run that landed this run's commits")
@@ -704,6 +705,9 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 	}
 	if err == nil && m.Paused && strings.TrimSpace(m.WaitingOn) == "" {
 		err = errors.New("--paused needs --waiting-on '<who or what>', such as 'room on the host', or the id of the run it waits for")
+	}
+	if err == nil && m.Train && (m.Move != "land" || m.Test != "") {
+		err = errors.New("--train requires land without --test")
 	}
 	if err == nil && m.Test != "" && m.Move != "land" {
 		err = errors.New("--test goes with land")

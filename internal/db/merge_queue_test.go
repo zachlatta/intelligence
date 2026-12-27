@@ -207,3 +207,37 @@ func TestTheLiveVersionRunsOnTheMigrationsThePlanTakes(t *testing.T) {
 		}
 	}
 }
+
+// Old binaries name these columns explicitly. Exercise their writes and the
+// single-live-lease fence on the migrated schema, including a runless holder.
+func TestTrainPriorLandContract(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	if err := db.CheckContract(ctx, d.Owner, d.Readonly); err != nil {
+		t.Fatal(err)
+	}
+	f := flightOn(t, d)
+	id := f.run("item", "running", "step=2")
+	const repo = "example.com/group/app"
+	f.exec("INSERT INTO repo_queue_settings(account_id,repo,mode) VALUES(1,$1,'land')", repo)
+	f.exec("INSERT INTO repo_merge_trains(account_id,repo,mode,state,created_at) VALUES(1,$1,'shadow','assembling',now())", repo)
+	f.exec("UPDATE repo_merge_trains SET state='planned'")
+	f.exec("UPDATE repo_merge_trains SET state='dropped',ended_at=now()")
+	f.exec("INSERT INTO repo_land_requests(account_id,run_id,repo,step,sha,attested,requested_at) VALUES(1,$1,$2,2,repeat('a',40),'',now())", id, repo)
+	if f.text("SELECT status FROM repo_land_requests WHERE handover IS NULL AND train_id IS NULL") != "waiting" {
+		t.Fatal("legacy request converted")
+	}
+	const lease = "INSERT INTO repo_land_leases(account_id,repo,run_id,expires_at) VALUES(1,$1,$2,now()+interval '1 hour')"
+	f.exec(lease, repo, id)
+	f.exec("UPDATE repo_land_leases SET released_at=now()")
+	if _, err := d.Owner.Exec(ctx, lease, repo, nil); err == nil {
+		t.Fatal("unowned lease")
+	}
+	f.exec("INSERT INTO repo_land_leases(account_id,repo,train_id,expires_at) VALUES(1,$1,gen_random_uuid(),now()+interval '1 hour')", repo)
+	if _, err := d.Owner.Exec(ctx, lease, repo, id); err == nil {
+		t.Fatal("second lease")
+	}
+	if f.text("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL AND run_id IS NOT NULL") != "0" {
+		t.Fatal("run got write authority")
+	}
+}

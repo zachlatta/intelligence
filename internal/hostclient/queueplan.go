@@ -21,13 +21,16 @@ import (
 // pushes nothing, and running it twice makes the same plan twice.
 const MergeQueuePlanKind = "merge_queue_plan"
 
+// MaxPlanBytes leaves room in the host frame for JSONB formatting and the envelope.
+const MaxPlanBytes = 1 << 20
+
 func parseQueuePlan(decode func(any) error) (any, error) {
 	var a runner.PlanRequest
 	if err := decode(&a); err != nil {
 		return nil, err
 	}
-	if a.Remote == "" || strings.HasPrefix(a.Remote, "-") || !runner.ValidBranch(a.Branch) {
-		return nil, errors.New("merge_queue_plan needs a remote and a branch")
+	if a.Remote == "" || strings.HasPrefix(a.Remote, "-") || a.Branch != "" && !runner.ValidBranch(a.Branch) {
+		return nil, errors.New("merge_queue_plan needs a remote and a valid optional branch")
 	}
 	for _, it := range a.Items {
 		if !runIDOK(it.RunID) || !runIDOK(it.Bundle) || !gitCommitSHARe.MatchString(it.Sha) {

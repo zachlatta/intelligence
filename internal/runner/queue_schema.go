@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Migrations in the merge queue. A deploy migrates the database while the version before it still
@@ -28,6 +29,9 @@ func sqlWordByte(c byte) bool {
 func sqlStatements(src string) ([][]sqlToken, error) {
 	var out [][]sqlToken
 	var cur []sqlToken
+	if strings.IndexByte(src, 0) >= 0 || !utf8.ValidString(src) {
+		return nil, errors.New("invalid SQL text")
+	}
 	quoted := func(i int, q byte, escapes bool) (string, int, error) { // src[i] is the opening quote
 		var b strings.Builder
 		for i++; i < len(src); i++ {
@@ -77,6 +81,12 @@ func sqlStatements(src string) ([][]sqlToken, error) {
 			out, cur = append(out, cur), nil
 			i++
 		case c == '\'' || c == '"':
+			// PostgreSQL continues a string across a newline, including the
+			// escape mode of an earlier E prefix. Reject adjacent fragments
+			// altogether, even across comments, before interpreting any quote.
+			if c == '\'' && len(cur) > 0 && cur[len(cur)-1].kind == 's' {
+				return nil, errors.New("continued string literal")
+			}
 			text, next, err := quoted(i, c, false)
 			if err != nil {
 				return nil, err
@@ -251,8 +261,8 @@ type schemaReader struct {
 // that runs code it does not see (DO, SELECT, CALL); and any it does not know. What a migration made
 // itself it may change and drop.
 //
-// It reads statements, not data: that a new column's number DEFAULT meets the column's own CHECK, say,
-// it takes from the author.
+// This classification is only a first screen. Release requires an isolated
+// train and a passing compatibility command against the prior image.
 func MigrationProblems(src string) (breaks, keeps string) {
 	stmts, err := sqlStatements(src)
 	if err != nil {
@@ -275,8 +285,34 @@ func MigrationProblems(src string) (breaks, keeps string) {
 
 func (r *schemaReader) read(s *sqlStatement) (breaks, keeps string) {
 	unknown := "a statement it cannot judge (" + s.String() + ")"
+	var closing []byte
+	for _, t := range s.toks {
+		switch t.kind {
+		case '(':
+			closing = append(closing, ')')
+		case '[':
+			closing = append(closing, ']')
+		case ')', ']':
+			if len(closing) == 0 || closing[len(closing)-1] != t.kind {
+				return unknown, ""
+			}
+			closing = closing[:len(closing)-1]
+		}
+	}
+	if len(closing) > 0 {
+		return unknown, ""
+	}
 	switch {
-	case s.words("COMMENT", "ON"), s.words("GRANT"):
+	case s.words("COMMENT", "ON"):
+		if !(s.words("TABLE") || s.words("COLUMN") || s.words("VIEW") || s.words("SEQUENCE") || s.words("INDEX")) || s.name() == "" || !s.words("IS") || !(s.skip('s') || s.words("NULL")) || s.at != len(s.toks) {
+			return unknown, ""
+		}
+		return "", ""
+	case s.words("GRANT", "SELECT", "ON"):
+		s.words("TABLE")
+		if s.name() == "" || !s.words("TO") || s.name() == "" || s.at != len(s.toks) {
+			return unknown, ""
+		}
 		return "", ""
 	case s.words("CREATE"):
 		return r.create(s, unknown), ""
@@ -365,8 +401,19 @@ func (r *schemaReader) create(s *sqlStatement, unknown string) string {
 	}
 	switch {
 	case !replace && (s.words("TABLE") || s.words("UNLOGGED", "TABLE")):
-		if s.has("INHERITS", "PARTITION", "SELECT", "EXECUTE") || r.calls(s) || fresh() == "" {
+		if s.has("INHERITS", "PARTITION", "SELECT", "EXECUTE") || r.calls(s) || fresh() == "" || !s.skip('(') || s.has("LIKE") {
 			return unknown
+		}
+		for i, t := range s.toks {
+			if t.kind == 'w' && t.text == "DEFAULT" {
+				if i+1 >= len(s.toks) {
+					return unknown
+				}
+				d := s.toks[i+1]
+				if d.kind != 's' && (d.kind != 'w' || !slices.Contains([]string{"NULL", "TRUE", "FALSE", "NOW", "GEN_RANDOM_UUID"}, d.text) && strings.Trim(d.text, "0123456789") != "") {
+					return unknown
+				}
+			}
 		}
 		return r.references(s)
 	case replace && s.words("VIEW"):
@@ -374,7 +421,7 @@ func (r *schemaReader) create(s *sqlStatement, unknown string) string {
 			return "a view that may be the live version's replaced (" + shownName(name) + ")"
 		}
 		return ""
-	case !replace && (s.words("VIEW") || s.words("MATERIALIZED", "VIEW") || s.words("SEQUENCE") || s.words("TYPE") || s.words("DOMAIN")):
+	case !replace && (s.words("VIEW") || s.words("SEQUENCE") || s.words("TYPE") || s.words("DOMAIN")):
 		if fresh() == "" {
 			return unknown
 		}
@@ -536,10 +583,13 @@ func (r *schemaReader) alter(s *sqlStatement, unknown string) string {
 	s.words("ONLY")
 	table := s.name()
 	s.skip('*')
-	if table == "" || s.has("ATTACH", "DETACH") || r.calls(s) {
+	if table == "" || s.has("ATTACH", "DETACH", "INHERIT", "INHERITS") || r.calls(s) {
 		return unknown
 	}
 	if r.made[table] {
+		if s.has("TRIGGER", "RULE", "OWNER", "INHERIT", "INHERITS") {
+			return unknown
+		}
 		if s.has("RENAME", "SCHEMA") {
 			delete(r.made, table) // whatever has the name from here on
 		}
@@ -586,29 +636,49 @@ func (r *schemaReader) alterExisting(table string, a *sqlStatement) string {
 	if col == "" || a.has("UNIQUE", "PRIMARY") {
 		return "a new column that must be unique"
 	}
-	rest := *a
-	mustFill, filled, def := false, false, sqlToken{}
-	if rest.to("GENERATED") {
-		if !rest.to("IDENTITY") {
-			return "a new column computed from the others"
+	if a.has("GENERATED") {
+		return "a new column computed from the others"
+	}
+	if a.at >= len(a.toks) || a.toks[a.at].kind != 'w' || !slices.Contains([]string{"TEXT", "INT", "BIGINT", "INTEGER", "SMALLINT", "BOOLEAN", "BOOL", "TIMESTAMP", "TIMESTAMPTZ", "UUID", "JSONB", "DATE", "BYTEA"}, a.toks[a.at].text) {
+		return "an unknown column type"
+	}
+	a.at++
+	var def sqlToken
+	mustFill := false
+	for a.at < len(a.toks) {
+		switch {
+		case a.words("NOT", "NULL"):
+			mustFill = true
+		case a.words("NULL"):
+		case a.words("DEFAULT"):
+			if a.words("NULL") {
+				continue
+			}
+			if a.at == len(a.toks) {
+				return "missing DEFAULT"
+			}
+			def = a.toks[a.at]
+			if def.kind != 's' && (def.kind != 'w' || !slices.Contains([]string{"TRUE", "FALSE"}, def.text) && strings.Trim(def.text, "0123456789") != "") {
+				return "a DEFAULT it cannot judge"
+			}
+			a.at++
+		case a.words("REFERENCES"):
+			if a.name() == "" || !a.skip('(') || a.name() == "" || !a.skip(')') || !a.words("ON", "DELETE", "SET", "NULL") {
+				return "a foreign key it cannot judge"
+			}
+		case a.words("CHECK"):
+			if !a.literalCheck(col, def) || a.at != len(a.toks) {
+				return "a CHECK it cannot prove for existing writers"
+			}
+		default:
+			return "an unknown column clause"
 		}
-		filled = true
 	}
-	for rest = *a; rest.to("NOT"); {
-		mustFill = mustFill || rest.words("NULL")
-	}
-	for rest = *a; rest.to("DEFAULT"); {
-		if rest.at < len(rest.toks) && !rest.words("NULL") {
-			filled, def = true, rest.toks[rest.at]
-		}
-	}
-	if mustFill && !filled {
+	if mustFill && def.kind == 0 {
 		return "a new column NOT NULL with no DEFAULT"
 	}
-	for rest = *a; rest.to("CHECK"); {
-		if why := rest.checks(col, filled, def); why != "" {
-			return why
-		}
+	if mustFill && a.has("REFERENCES") {
+		return "a foreign key cannot set a required column to NULL"
 	}
 	if !maybe {
 		if r.added[table] == nil {
@@ -619,44 +689,24 @@ func (r *schemaReader) alterExisting(table string, a *sqlStatement) string {
 	return ""
 }
 
-// checks says why the CHECK of a new column, in the parentheses that come next, might refuse a row that
-// does not name the column: it reads another column (anything but a function, a type after :: and the
-// words of a plain condition is taken for one), or the column's DEFAULT may not meet it.
-func (s *sqlStatement) checks(col string, filled bool, def sqlToken) string {
-	plain := []string{"IN", "IS", "NOT", "NULL", "AND", "OR", "BETWEEN", "LIKE", "TRUE", "FALSE", "ANY", "ALL", "ARRAY"}
-	var strs []string
-	depth := 0
-	for i := s.at; i < len(s.toks); i++ {
-		t := s.toks[i]
-		switch t.kind {
-		case '(':
-			depth++
-		case ')':
-			if depth--; depth == 0 {
-				if filled && def.kind == 's' && len(strs) > 0 && !slices.Contains(strs, def.text) {
-					return "a new column whose DEFAULT its CHECK may refuse"
-				}
-				return ""
-			}
-		case 's':
-			strs = append(strs, t.text)
-		case 'w', 'q':
-			name := t.text
-			if t.kind == 'w' {
-				name = strings.ToLower(name)
-			}
-			number := t.kind == 'w' && t.text[0] >= '0' && t.text[0] <= '9'
-			call := i+1 < len(s.toks) && s.toks[i+1].kind == '('
-			cast := i > 1 && s.toks[i-1].kind == ':' && s.toks[i-2].kind == ':'
-			if name != col && !number && !call && !cast && (t.kind == 'q' || !slices.Contains(plain, t.text)) {
-				return "a CHECK that may be on more than the new column"
-			}
-			if !filled && t.kind == 'w' && (t.text == "NOT" || t.text == "COALESCE") {
-				return "a new column with no DEFAULT whose CHECK may refuse that"
-			}
+// A nullable column omitted by the previous writer satisfies IN through
+// SQL's unknown result. For a literal default require explicit membership.
+// Do not infer compatibility from a string appearing somewhere in a CHECK.
+func (s *sqlStatement) literalCheck(col string, def sqlToken) bool {
+	if !s.skip('(') || s.name() != col || !s.words("IN") || !s.skip('(') {
+		return false
+	}
+	found := def.kind == 0
+	for {
+		if !s.skip('s') {
+			return false
+		}
+		found = found || s.toks[s.at-1] == def
+		if !s.skip(',') {
+			break
 		}
 	}
-	return "a CHECK it cannot read"
+	return found && s.skip(')') && s.skip(')')
 }
 
 // changeMigrations reads the migrations head changes since base: why the live version could not run on

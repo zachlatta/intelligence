@@ -197,6 +197,7 @@ type PlanOptions struct {
 	Bundle func(ctx context.Context, id string) (string, error) // brings a bundle, as a file
 	Rebase Rebaser                                              // nil: rebaseChange
 
+	schema   []string                                                                              // additional paths requiring isolated compatibility checks on release
 	takeBack func(ctx context.Context, env []string, repo, tip, from, to string) ([]string, error) // tests; nil: revertConflicts
 }
 
@@ -209,7 +210,7 @@ func queueRepoDir(dir, remote string) string {
 // about any change.
 func PlanQueue(ctx context.Context, q PlanRequest, o PlanOptions) (PlanResult, error) {
 	var res PlanResult
-	if !ValidBranch(q.Branch) || q.Remote == "" || strings.HasPrefix(q.Remote, "-") || !filepath.IsAbs(o.Dir) {
+	if q.Branch != "" && !ValidBranch(q.Branch) || q.Remote == "" || strings.HasPrefix(q.Remote, "-") || !filepath.IsAbs(o.Dir) {
 		return res, errors.New("a plan needs a repository, its branch and a directory")
 	}
 	if o.Now == nil {
@@ -242,6 +243,17 @@ func PlanQueue(ctx context.Context, q PlanRequest, o PlanOptions) (PlanResult, e
 		}
 	} else if err != nil {
 		return res, err
+	}
+	if q.Branch == "" {
+		out, err := git(ctx, netEnv, repo, "ls-remote", "--symref", "--", q.Remote, "HEAD")
+		if err != nil {
+			return res, err
+		}
+		tip, err := parseTip(out)
+		if err != nil {
+			return res, err
+		}
+		q.Branch = tip.Branch
 	}
 	base := "refs/remotes/origin/" + q.Branch
 	if _, err := git(ctx, netEnv, repo, "fetch", "-q", "--no-tags", "--", q.Remote, "+refs/heads/"+q.Branch+":"+base); err != nil {
@@ -470,6 +482,8 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 	switch paths := p.cfg.soloWhy(w.files); {
 	case it.SoloWhy != "":
 		w.solo = "its owner asked: " + it.SoloWhy
+	case matchesAny(p.o.schema, w.files):
+		w.solo = "schema compatibility check"
 	case paths != "":
 		w.solo = paths
 	default:

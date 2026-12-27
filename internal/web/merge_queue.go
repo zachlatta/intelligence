@@ -285,7 +285,8 @@ var queueStepWords = map[string]string{"fetch": "Main", "commits": "Commits", "a
 
 func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
 	var page queuePage
-	rows, err := p.Query(ctx, `SELECT repo, mode, file_mode, file_error, stopped, stopped_reason, stopped_by, stopped_at, stop_bot_slugs, reorder_bot_slugs, planned_at, plan_error,
+	rows, err := p.Query(ctx, `SELECT repo, mode, file_mode, file_error, stopped, stopped_reason, stopped_by, stopped_at, ARRAY(SELECT b.slug FROM bots b WHERE b.account_id=s.account_id AND b.id::text=ANY(s.stop_bot_ids) AND b.deleted_at IS NULL ORDER BY b.slug),
+ ARRAY(SELECT b.slug FROM bots b WHERE b.account_id=s.account_id AND b.id::text=ANY(s.reorder_bot_ids) AND b.deleted_at IS NULL ORDER BY b.slug), planned_at, plan_error,
 			EXISTS (SELECT 1 FROM repo_merge_trains t WHERE t.account_id = s.account_id AND t.repo = s.repo AND t.state = 'assembling')
 		FROM repo_queue_settings s WHERE file_mode <> 'none' ORDER BY repo LIMIT 50`)
 	if err != nil {

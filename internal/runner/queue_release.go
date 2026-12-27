@@ -1,0 +1,409 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+)
+
+// ReleaseFile supplements the shadow file. Every rule must agree with the
+// server's independently pinned policy. No deployed host has a release adapter.
+const ReleaseFile = ".intelligence/release.json"
+
+type ReleaseRules struct {
+	Branch, Lane, Watch                     string
+	Hosts, Schema, Ancestors                []string
+	Preflight, Suite, Docker, Compatibility string
+	CI                                      []string
+	Conditional                             map[string]string
+	Health, BotStart                        string
+	Post                                    []string
+}
+
+// TrainHost is the local adapter. It deliberately cannot address a network
+// remote or inherit a credential helper. The server supplies the target,
+// checkout root and policy, never a workflow move or a plan command.
+type TrainHost struct {
+	Dir, Remote, Name string
+	Rules             ReleaseRules
+	Bundle            func(context.Context, string) (string, error)
+}
+
+type TrainBuild struct {
+	Train                  PlannedTrain
+	Out                    []PlanOutcome
+	Checkout, Host, Remote string
+	Rules                  ReleaseRules
+	Checks                 []GateCheck
+	Post                   []string
+}
+
+type TrainProof struct {
+	Head, Base, Checkout, Host string
+	Outcomes                   []GateOutcome
+	Failed                     string
+}
+
+func (p TrainProof) Green(b TrainBuild) bool {
+	if p.Head != b.Train.Tip || p.Base != b.Train.Base || p.Checkout != b.Checkout || p.Host != b.Host || p.Failed != "" || len(p.Outcomes) != len(b.Checks) || len(b.Checks) == 0 {
+		return false
+	}
+	for i, c := range b.Checks {
+		o := p.Outcomes[i]
+		if o.Name != c.Name || o.Run != c.Run || o.Result != GatePass || o.ExitCode != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (h TrainHost) repo() string { return queueRepoDir(h.Dir, h.Remote) }
+func (h TrainHost) env() []string {
+	return []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=file", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_COMMITTER_NAME=Builder", "GIT_COMMITTER_EMAIL=builder@example.com", "GIT_AUTHOR_NAME=Builder", "GIT_AUTHOR_EMAIL=builder@example.com"}
+}
+
+// Current verifies the actual target and protections on every observation.
+func (h TrainHost) Current(ctx context.Context) (string, error) {
+	if !filepath.IsAbs(h.Remote) || !filepath.IsAbs(h.Dir) || !ValidBranch(h.Rules.Branch) || h.Name == "" || !slices.Contains(h.Rules.Hosts, h.Name) {
+		return "", errors.New("no authorized local release host or branch")
+	}
+	for _, key := range []string{"receive.denyNonFastForwards", "receive.denyDeletes", "core.bare"} {
+		if v, err := git(ctx, h.env(), h.Remote, "config", "--local", "--bool", "--get", key); err != nil || v != "true" {
+			return "", fmt.Errorf("missing protection: %s", key)
+		}
+	}
+	out, err := git(ctx, h.env(), h.Remote, "ls-remote", "--symref", "--", h.Remote, "HEAD")
+	if err != nil {
+		return "", err
+	}
+	tip, err := parseTip(out)
+	if err != nil || tip.Branch != h.Rules.Branch {
+		return "", errors.New("default branch does not match the authorized branch")
+	}
+	return tip.Commit, nil
+}
+
+func (h TrainHost) policy(ctx context.Context, base string) error {
+	r := h.Rules
+	watch, err := time.ParseDuration(r.Watch)
+	if err != nil || watch <= 0 || len(r.CI) == 0 || len(r.Post) == 0 || len(r.Schema) == 0 || r.Ancestors == nil || r.Conditional == nil {
+		return errors.New("incomplete release policy")
+	}
+	fields := []string{r.Lane, r.Preflight, r.Suite, r.Docker, r.Compatibility, r.Health, r.BotStart}
+	for p, name := range r.Conditional {
+		fields = append(fields, p, name)
+	}
+	for _, group := range [][]string{fields, r.CI, r.Post, r.Schema, r.Hosts} {
+		for _, v := range group {
+			if strings.TrimSpace(v) == "" {
+				return errors.New("empty release rule")
+			}
+		}
+	}
+	for _, a := range r.Ancestors {
+		if !shaRE.MatchString(a) {
+			return errors.New("invalid required ancestor")
+		}
+		if _, err := git(ctx, h.env(), h.Remote, "merge-base", "--is-ancestor", a, base); err != nil {
+			return errors.New("missing required ancestor")
+		}
+	}
+	cfg, err := queueConfigAt(ctx, h.env(), h.Remote, base)
+	if err != nil || cfg.Mode != QueueLand {
+		return errors.New("base did not opt in")
+	}
+	src, err := gitBytes(ctx, h.env(), h.Remote, "show", base+":"+ReleaseFile)
+	if err != nil || len(src) > 64<<10 {
+		return errors.New("missing or oversized release rules")
+	}
+	var file ReleaseRules
+	d := json.NewDecoder(bytes.NewReader(src))
+	d.DisallowUnknownFields()
+	if d.Decode(&file) != nil || d.Decode(new(any)) != io.EOF || !reflect.DeepEqual(r, file) {
+		return errors.New("release rules do not match pinned policy")
+	}
+	return nil
+}
+
+func (h TrainHost) Assemble(ctx context.Context, items []PlanItem) (TrainBuild, error) {
+	var b TrainBuild
+	base, err := h.Current(ctx)
+	if err != nil {
+		return b, err
+	}
+	if err = h.policy(ctx, base); err != nil {
+		return b, err
+	}
+	if len(items) == 0 || h.Bundle == nil {
+		return b, errors.New("no changes or bundle reader")
+	}
+	q := PlanRequest{Remote: h.Remote, Branch: h.Rules.Branch, Items: items}
+	res, err := PlanQueue(ctx, q, PlanOptions{Dir: h.Dir, Env: h.env(), Bundle: h.Bundle, schema: append(slices.Clone(h.Rules.Schema), migrationsDir), Rebase: func(ctx context.Context, env []string, dir, head, onto string) (RebaseResult, error) {
+		if _, err := git(ctx, env, dir, "checkout", "-q", "--detach", "--force", head); err != nil {
+			return RebaseResult{}, err
+		}
+		if _, err := git(ctx, env, dir, "clean", "-ffdxq"); err != nil {
+			return RebaseResult{}, err
+		}
+		merges, err := hasMerges(ctx, env, dir, onto, head)
+		if err != nil {
+			return RebaseResult{}, err
+		}
+		r, err := ontoBase(ctx, env, dir, onto, head, merges, RebaseOptions{ListAt: base})
+		return RebaseResult{Head: r.Head, Conflicts: r.Conflict}, err
+	}})
+	if err != nil {
+		return b, err
+	}
+	if res.Base != base || res.Mode != QueueLand || res.Answers(q) != nil {
+		return b, errors.New("base or plan changed")
+	}
+	b.Out = res.Out
+	if len(res.Trains) == 0 {
+		return b, nil
+	}
+	b.Train = res.Trains[0]
+	b.Host, b.Remote, b.Rules = h.Name, h.Remote, h.Rules
+	b.Checks, b.Post, err = h.commands(ctx, b.Train)
+	if err != nil {
+		return b, err
+	}
+	b.Checkout, err = os.MkdirTemp(h.Dir, "tested-")
+	return b, err
+}
+
+func matchesAny(patterns, files []string) bool {
+	for _, p := range patterns {
+		for _, f := range files {
+			if (LandListEntry{Path: p}).matches(f) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, []string, error) {
+	files, err := changedPaths(ctx, h.env(), h.repo(), t.Base, t.Tip)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(files) == 0 {
+		return nil, nil, errors.New("empty train")
+	}
+	r := h.Rules
+	post := []string{"health:" + r.Health, "bot:" + r.BotStart}
+	for _, name := range r.CI {
+		post = append(post, "ci:"+name)
+	}
+	for p, name := range r.Conditional {
+		if matchesAny([]string{p}, files) {
+			post = append(post, "ci:"+name)
+		}
+	}
+	for _, name := range r.Post {
+		post = append(post, "post:"+name)
+	}
+	checks := []GateCheck{}
+	add := func(name, command string) {
+		checks = append(checks, GateCheck{Name: name, Run: command, Timeout: time.Hour, Required: true})
+	}
+	add("preflight", r.Preflight)
+	if matchesAny(r.Schema, files) || matchesAny([]string{migrationsDir}, files) {
+		if len(t.Items) != 1 {
+			return nil, nil, errors.New("schema change requires isolation")
+		}
+		add("compatibility", r.Compatibility)
+	}
+	for _, at := range []string{t.Base, t.Tip} {
+		cfg, _, err := gatesConfigAt(ctx, h.env(), h.repo(), at)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, c := range cfg.Checks {
+			if c.Smoke {
+				post = append(post, "smoke:"+c.Name+":"+c.Run)
+				continue
+			}
+			if !slices.Contains(checks, c) {
+				checks = append(checks, c)
+			}
+		}
+	}
+	add("suite", r.Suite)
+	add("docker", r.Docker)
+	slices.Sort(post)
+	return checks, slices.Compact(post), nil
+}
+
+func (h TrainHost) clean(ctx context.Context, dir, head string) bool {
+	at, err := git(ctx, h.env(), dir, "rev-parse", "HEAD")
+	if err != nil || at != head {
+		return false
+	}
+	status, err := git(ctx, h.env(), dir, "status", "--porcelain", "--untracked-files=all")
+	return err == nil && status == ""
+}
+
+func (h TrainHost) validate(ctx context.Context, b TrainBuild) error {
+	base, err := h.Current(ctx)
+	if err != nil {
+		return err
+	}
+	if b.Train.Base != base || b.Host != h.Name || b.Remote != h.Remote || !reflect.DeepEqual(b.Rules, h.Rules) || filepath.Dir(b.Checkout) != h.Dir || !shaRE.MatchString(b.Train.Tip) {
+		return errors.New("target or base changed")
+	}
+	if err = h.policy(ctx, base); err != nil {
+		return err
+	}
+	if _, err = git(ctx, h.env(), h.repo(), "merge-base", "--is-ancestor", base, b.Train.Tip); err != nil {
+		return errors.New("not a fast-forward")
+	}
+	checks, post, err := h.commands(ctx, b.Train)
+	if err != nil || !slices.Equal(checks, b.Checks) || !slices.Equal(post, b.Post) {
+		return errors.New("release checks changed")
+	}
+	return nil
+}
+
+func (h TrainHost) Test(ctx context.Context, b TrainBuild) (TrainProof, error) {
+	p := TrainProof{Head: b.Train.Tip, Base: b.Train.Base, Checkout: b.Checkout, Host: h.Name}
+	if err := h.validate(ctx, b); err != nil {
+		return p, err
+	}
+	if _, err := git(ctx, h.env(), h.repo(), "worktree", "add", "--quiet", "--detach", p.Checkout, p.Head); err != nil {
+		return p, err
+	}
+	for _, c := range b.Checks {
+		if !h.clean(ctx, p.Checkout, p.Head) {
+			return p, errors.New("checkout changed")
+		}
+		o := runCheck(ctx, withEnv(h.env(), "INTELLIGENCE_LAND_RANGE="+p.Base+".."+p.Head), p.Checkout, c)
+		o.Output = "" // only the verdict and command belong in the receipt
+		p.Outcomes = append(p.Outcomes, o)
+		if ctx.Err() != nil {
+			return p, ctx.Err()
+		}
+		if o.Result != GatePass {
+			p.Failed = c.Name
+			return p, nil
+		}
+	}
+	if !h.clean(ctx, p.Checkout, p.Head) {
+		return p, errors.New("checks changed checkout")
+	}
+	return p, nil
+}
+
+// Triage runs the failed command in fresh checkouts. These observations
+// cannot produce a green receipt. A prefix identifies the introducing change.
+func (h TrainHost) Triage(ctx context.Context, b TrainBuild, p TrainProof) (string, string, error) {
+	n := len(p.Outcomes) - 1
+	if n < 0 || n >= len(b.Checks) || p.Failed == "" || p.Failed != b.Checks[n].Name {
+		return "", "", errors.New("no failed check")
+	}
+	fails := func(head string) (bool, error) {
+		dir, err := os.MkdirTemp(h.Dir, "triage-")
+		if err != nil {
+			return false, err
+		}
+		if _, err := git(ctx, h.env(), h.repo(), "worktree", "add", "--quiet", "--detach", dir, head); err != nil {
+			return false, err
+		}
+		defer func() {
+			_, _ = git(context.WithoutCancel(ctx), h.env(), h.repo(), "worktree", "remove", "--force", dir)
+		}()
+		o := runCheck(ctx, withEnv(h.env(), "INTELLIGENCE_LAND_RANGE="+p.Base+".."+head), dir, b.Checks[n])
+		if o.Result != GatePass && o.Result != GateFail {
+			return false, errors.New("inconclusive check")
+		}
+		return o.Result == GateFail, nil
+	}
+	red, err := fails(p.Head)
+	if err != nil {
+		return "", "", err
+	}
+	base, err := fails(p.Base)
+	if err != nil {
+		return "", "", err
+	}
+	if base {
+		return "", "red on base: " + p.Failed, nil
+	}
+	if !red {
+		return "", "passed alone: " + p.Failed, nil
+	}
+	for _, item := range b.Train.Items {
+		bad, err := fails(item.Tip)
+		if err != nil {
+			return "", "", err
+		}
+		if bad {
+			return item.RunID, "change failed " + p.Failed, nil
+		}
+	}
+	return "", "inconsistent result: " + p.Failed, nil
+}
+
+func (h TrainHost) Push(ctx context.Context, b TrainBuild, p TrainProof) error {
+	if !p.Green(b) || !h.clean(ctx, b.Checkout, b.Train.Tip) {
+		return errors.New("missing exact passing receipt")
+	}
+	if err := h.validate(ctx, b); err != nil {
+		return err
+	}
+	_, err := git(ctx, h.env(), h.repo(), "-c", "core.hooksPath=/dev/null", "push", "--no-follow-tags", "--", h.Remote, b.Train.Tip+":refs/heads/"+h.Rules.Branch)
+	return err
+}
+
+// TakeBack prepares one unsigned revert for a fresh handover. The migration
+// files remain in place. Nothing here dispatches it.
+func (h TrainHost) TakeBack(ctx context.Context, b TrainBuild, id string) (string, error) {
+	tip, err := h.Current(ctx)
+	if err != nil || tip != b.Train.Tip || b.Remote != h.Remote {
+		return "", errors.New("revert needs the deployed tip")
+	}
+	dir, err := os.MkdirTemp(h.Dir, "revert-")
+	if err != nil {
+		return "", err
+	}
+	if _, err := git(ctx, h.env(), h.repo(), "worktree", "add", "--quiet", "--detach", dir, tip); err != nil {
+		return "", err
+	}
+	defer func() {
+		_, _ = git(context.WithoutCancel(ctx), h.env(), h.repo(), "worktree", "remove", "--force", dir)
+	}()
+	for _, it := range b.Train.Items {
+		if it.RunID != id {
+			continue
+		}
+		if _, err := git(ctx, h.env(), dir, "revert", "--no-commit", it.Base+".."+it.Tip); err != nil {
+			return "", err
+		}
+		files, err := changedPaths(ctx, h.env(), dir, it.Base, it.Tip)
+		if err != nil {
+			return "", err
+		}
+		for _, f := range files {
+			if strings.HasPrefix(f, migrationsDir) || strings.HasSuffix(f, ".sql") && matchesAny(h.Rules.Schema, []string{f}) {
+				if _, err := git(ctx, h.env(), dir, "restore", "--source=HEAD", "--staged", "--worktree", "--", f); err != nil {
+					return "", err
+				}
+			}
+		}
+		if _, err := git(ctx, h.env(), dir, "commit", "-qm", "Revert approved change"); err != nil {
+			return "", err
+		}
+		return git(ctx, h.env(), dir, "rev-parse", "HEAD")
+	}
+	return "", errors.New("unknown change")
+}
