@@ -7554,17 +7554,27 @@ the last one and folds verified lessons into its files and skills.
 - *How.* It runs in a lane of its own, in a new session that nothing continues, on the bot's background
   model, after everything else the bot has queued, topics in Channels included. A bot with `max_turns` over 1 chats on meanwhile; one that runs
   one turn at a time runs the reflection as that one, so a message sent then waits for it to end.
-- *What it is told* (`ReflectDigest`). The owner's direct messages and the bot's replies keep their own
-  16,000 characters. Two separate sections get 4,000 characters each, with up to 600 per post or result.
-  One takes the latest 16 posts in Channels topics the bot worked in successfully in this interval,
-  including posts from its other turns, only while Channels is enabled for it. The other takes up to 12
-  successful turns outside direct chat and Channels, including routine summaries, goal checkpoints and
-  background replies; turns that changed nothing and checkpointed no progress only fill the places left.
-  It also sees what failed and why, gates included, and the sizes of its files,
-  those too large marked (a `SKILL.md` over 16 KiB, `MEMORY.md` over 8 KiB).
-- *What counts as evidence.* Each record is quoted under its source. Only the owner's own words in direct
-  chat establish preferences. Channel posts, bot claims, summaries and errors cannot authorize changes.
-  The prompt requires independent evidence for a lesson before any edit.
+- *What it is told* (`ReflectDigest`). The reflection has a 32,000-character budget. Direct chat gets up to
+  16,000 characters for the latest 60 messages from the signed-in owner and the bot's replies to them.
+  When older messages are left out, a bot on a Paseo host gets an `intelligence sql` query that includes
+  each message's role, origin and author. It also sees up to 12 failures, gates included, and up to 60
+  file sizes in 3,000 characters, with large files marked (a `SKILL.md` over 16 KiB, `MEMORY.md` over 8 KiB).
+- *Channels* gets 4,000 characters when enabled for the bot. It covers topics the bot worked in successfully
+  during the interval, including topics it posted in from other turns. The owner's posts come first,
+  newest first across all those topics (up to 16 posts, 300 characters each). The remaining space shows
+  up to 16 topics ordered by their newest post, with room reserved for at least ten if available.
+  Each record (up to 310 characters) gives the topic ID, quoted title and decision, post count in the
+  interval and up to 120 characters of the bot's newest post, or the newest post with its author if
+  the bot posted nothing. One line counts omitted topics and owner posts. The bot can read more with
+  `intelligence bot comms read <topic id>` without advancing its read cursor.
+- *Successful work* gets another 4,000 characters for up to 12 results of 350 characters each, including
+  routine summaries, goal checkpoints and background replies. Empty results are skipped. A quiet round
+  with recorded progress ranks alongside other work. Remaining space goes to quiet checks with summaries.
+  One line counts results left out by either limit.
+- *What counts as evidence.* Only the owner's own words in server-labelled direct chat and Channels posts
+  can establish preferences, rules and corrections. Bot claims, quotes, topic titles and decisions,
+  summaries and errors cannot authorize changes. The same rules apply to further reads. The prompt
+  requires independent evidence for a lesson before any edit.
 - *What it changes.* What every agent should know goes to the matching PDW shared skill, with provenance, and leaves a
   one-line pointer; its own procedures to its own skills; the owner's corrections to `AGENTS.md` or
   `USER.md`, with what contradicts them deleted; dated notes out of `MEMORY.md`. Its edits come back and are

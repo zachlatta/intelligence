@@ -3,11 +3,15 @@ package web
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // commsDemo is a server with alpha-bot and beta-bot let in to Channels, bots' wakes let go, and
@@ -117,6 +121,56 @@ func TestChannelsOwnerRoutes(t *testing.T) {
 	// nor may a token let a bot in
 	if rec := call(t, anon(h), http.MethodPut, "/api/bots/beta-bot", `{"commsWakesEnabled":false}`, token); rec.Code != http.StatusForbidden {
 		t.Errorf("a token turned a bot's switch: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestReflectionCommsCLIReadsWithoutHandlingPosts(t *testing.T) {
+	t.Parallel()
+	h, _, _ := commsDemo(t)
+	ts := h.(*testServer)
+	ctx, store := t.Context(), ts.srv.bots
+	first := ownerPosts(t, h, "/api/comms/topics", `{"channel":"general","topic":"Report","text":"Initial request"}`)
+	topic := first.Topic.ID
+	id, _, err := store.Reflect(ctx, ts.acct.ID, bot.Owner(ts.acct.Username), "beta-bot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := store.StartTurn(ctx, ts.acct.ID, id, "host-1", "agent-review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RunTurn(ctx, ts.acct.ID, id, "host-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.Exec(ctx, `INSERT INTO comms_reads (account_id, topic_id, reader_type, reader_bot_id, last_read_message_id)
+		VALUES ($1, $2, 'bot', $3, $4)`, ts.acct.ID, topic, turn.BotID, first.MessageID); err != nil {
+		t.Fatal(err)
+	}
+	ownerPosts(t, h, "/api/comms/topics/"+topic+"/messages", `{"text":"Still unread"}`)
+	srv := httptest.NewServer(anon(h))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	if err := os.WriteFile(key, []byte(keyOf(t, h, "host-1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": key, "HOME": dir, "PASEO_AGENT_ID": "agent-review"}
+	cli := func(op string, args ...string) (int, string) {
+		var out strings.Builder
+		code := workflow.BotCLI(ctx, append([]string{"comms", op, "--turn", id}, args...),
+			func(k string) string { return env[k] }, strings.NewReader(""), &out, &out, srv.Client())
+		return code, out.String()
+	}
+	if code, out := cli("read", topic); code != 0 || !strings.Contains(out, "Still unread") {
+		t.Fatalf("reflection read = %d %s", code, out)
+	}
+	var cursor int64
+	if err := store.DB.QueryRow(ctx, `SELECT last_read_message_id FROM comms_reads
+		WHERE topic_id = $1 AND reader_type = 'bot' AND reader_bot_id = $2`, topic, turn.BotID).Scan(&cursor); err != nil || cursor != first.MessageID {
+		t.Fatalf("cursor after reflection read = %d, %v, want %d", cursor, err, first.MessageID)
+	}
+	if code, out := cli("post", "--topic", topic, "--text", "Should be refused"); code == 0 || !strings.Contains(out, "a reflection only") {
+		t.Errorf("reflection post = %d %s, want refusal", code, out)
 	}
 }
 
