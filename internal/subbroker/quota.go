@@ -132,6 +132,19 @@ func headerWindows(provider string, h map[string]string, now time.Time) map[stri
 	return out
 }
 
+// AntigravityGroup is the quota group Google meters an Antigravity model in, as its usage windows
+// name it ("claude-gpt/5h", "gemini/7d"): "claude-gpt", "gemini", or "" for a model of neither.
+func AntigravityGroup(model string) string {
+	m := strings.ToLower(model)
+	switch {
+	case strings.Contains(m, "gemini"):
+		return "gemini"
+	case strings.Contains(m, "claude"), strings.Contains(m, "gpt"):
+		return "claude-gpt"
+	}
+	return ""
+}
+
 // DefaultQuotaWait is the longest a choice of login waits for usage_pace. The read normally takes
 // tens of milliseconds, so this leaves a busy database several times that, and yet is a delay
 // nobody notices in front of a model's answer. It only refines what the headers say, so past it the

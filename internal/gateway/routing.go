@@ -57,6 +57,9 @@ type RouteKey struct {
 	Host      string
 	Session   string
 	Expires   time.Time
+	// Group is the model group whose quota the request spends (Provider.modelGroup), so a pick
+	// skips the logins the group is held on: "" for one that spends none's.
+	Group string
 }
 
 // scope is the run, or for a host-scoped token the host, that the concurrency cap and the token
@@ -77,8 +80,13 @@ func (k RouteKey) affinityHost() string {
 }
 
 // NoLoginError: no login can serve the provider now. RetryAt is the soonest a cooling login comes
-// back; zero when none will by itself (none enrolled, all disabled or waiting for a sign-in).
-type NoLoginError struct{ RetryAt time.Time }
+// back; zero when none will by itself (none enrolled, all disabled or waiting for a sign-in). Group,
+// if set, is the model group whose hold ends then (the login serves everything else), and Source how
+// that hold's end is known.
+type NoLoginError struct {
+	RetryAt       time.Time
+	Group, Source string
+}
 
 func (e *NoLoginError) Error() string {
 	if e.RetryAt.IsZero() {
@@ -112,6 +120,9 @@ func (e *ThrottledError) Error() string { return "throttled for " + e.Wait.Strin
 //     Eligible: enabled, not needs_enroll, a live access token, not cooling.
 //   - Cooling: Cool marks a login rate-limited until the provider's reset; a session bound to it is
 //     rebound to the next best login on its next pick.
+//   - Model groups: HoldGroup does so for one model group of an Antigravity login alone. Only that
+//     group's generations skip the login, and a session bound to it keeps it for everything else:
+//     the group gets a binding of its own (RouteKey.groupSession).
 //   - Fairness: Admit caps each run's requests in flight, and Throttle is each run's token bucket
 //     on each login, so one runaway run cannot drain a shared login for everything else.
 //
@@ -170,23 +181,37 @@ type candidate struct {
 // if marking it cooling failed. A *NoLoginError says when to come back.
 func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream, error) {
 	now := r.now()
-	var bound string
-	err := r.DB.QueryRow(ctx, `SELECT login_id::text FROM gateway_affinity
-		WHERE account_id = $1 AND provider = $2 AND run_id IS NOT DISTINCT FROM nullif($3, '')::uuid AND host = $4 AND session_key = $5
-		AND expires_at > $6`, key.AccountID, key.Provider, key.RunID, key.affinityHost(), key.Session, now).Scan(&bound)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	session := key.Session // what the login is bound under
+	bound, err := r.boundLogin(ctx, key, session, now)
+	if err != nil {
 		return Upstream{}, err
 	}
 	cands, err := r.candidates(ctx, key.AccountID, key.Provider, now)
 	if err != nil {
 		return Upstream{}, err
 	}
+	var holds map[string]groupHold // of the request's model group, by login
+	own := ""                      // the login the group is bound to apart from its session, if any
+	if key.Group != "" {
+		if own, err = r.boundLogin(ctx, key, key.groupSession(), now); err != nil {
+			return Upstream{}, err
+		}
+		holds = r.groupHolds(ctx, key, now)
+	}
 	var eligible []*candidate
-	var retryAt time.Time
+	none := &NoLoginError{}
+	split := own != "" // the group is, or is to be, bound apart from its session
 	for _, c := range cands {
-		if c.cooling.After(now) {
-			if retryAt.IsZero() || c.cooling.Before(retryAt) {
-				retryAt = c.cooling
+		back, blocked := c.cooling, NoLoginError{RetryAt: c.cooling}
+		if h, held := holds[c.id]; held && h.until.After(back) {
+			back, blocked = h.until, NoLoginError{RetryAt: h.until, Group: key.Group, Source: h.source}
+		}
+		if key.Group != "" && c.id == bound && !c.cooling.After(now) && (back.After(now) || c.id == avoid) {
+			split = true // the session's login serves all but this group
+		}
+		if back.After(now) {
+			if none.RetryAt.IsZero() || back.Before(none.RetryAt) {
+				*none = blocked
 			}
 			continue
 		}
@@ -194,6 +219,9 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 			continue
 		}
 		eligible = append(eligible, c)
+	}
+	if split {
+		session, bound = key.groupSession(), own
 	}
 	var held *candidate // the login the session is bound to, if it is eligible
 	for _, c := range eligible {
@@ -207,7 +235,7 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 		return r.open(key, held)
 	}
 	if len(eligible) == 0 {
-		return Upstream{}, &NoLoginError{RetryAt: retryAt}
+		return Upstream{}, none
 	}
 	if err := r.fillQuota(ctx, key.Provider, eligible, now); err != nil {
 		if ctx.Err() != nil {
@@ -238,7 +266,7 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 			bound_at = CASE WHEN $9 OR gateway_affinity.expires_at <= $7 THEN EXCLUDED.bound_at ELSE gateway_affinity.bound_at END,
 			expires_at = greatest(gateway_affinity.expires_at, EXCLUDED.expires_at)
 		RETURNING login_id::text`,
-		key.AccountID, key.Provider, key.RunID, key.affinityHost(), key.Session, best.id, now, r.expires(key, now), bound != "").Scan(&won)
+		key.AccountID, key.Provider, key.RunID, key.affinityHost(), session, best.id, now, r.expires(key, now), bound != "").Scan(&won)
 	if err != nil {
 		return Upstream{}, fmt.Errorf("bind session: %w", err)
 	}
@@ -253,6 +281,18 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 		r.logf("gateway: %s session rebound from login %s to login %s", key.Provider, bound, best.id)
 	}
 	return r.open(key, best)
+}
+
+// boundLogin is the login key's session is bound to under session, or "".
+func (r *Router) boundLogin(ctx context.Context, key RouteKey, session string, now time.Time) (string, error) {
+	var bound string
+	err := r.DB.QueryRow(ctx, `SELECT login_id::text FROM gateway_affinity
+		WHERE account_id = $1 AND provider = $2 AND run_id IS NOT DISTINCT FROM nullif($3, '')::uuid AND host = $4 AND session_key = $5
+		AND expires_at > $6`, key.AccountID, key.Provider, key.RunID, key.affinityHost(), session, now).Scan(&bound)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	return bound, nil
 }
 
 func (r *Router) expires(key RouteKey, now time.Time) time.Time {
@@ -330,10 +370,10 @@ func (r *Router) Cool(ctx context.Context, account int64, loginID string, until 
 	return err
 }
 
-// ClearCooling ends a login's cooling at once, so picks take it again: after a Codex reset credit
-// is redeemed (the hub's reset-quota). Its quota headers, read before the reset, go too, so its
-// quota is read afresh. cleared says whether it was cooling. ErrNoLogin: the account has no
-// such login.
+// ClearCooling ends a login's cooling and its model groups' holds at once, so picks take it again:
+// after a Codex reset credit is redeemed (the hub's reset-quota). Its quota headers, read before
+// the reset, go too, so its quota is read afresh. cleared says whether it was cooling or a group was
+// held. ErrNoLogin: the account has no such login.
 func (r *Router) ClearCooling(ctx context.Context, account int64, loginID string) (cleared bool, err error) {
 	var exists bool
 	err = r.DB.QueryRow(ctx, `SELECT true FROM broker_provider_logins WHERE id::text = $1 AND account_id = $2`, loginID, account).Scan(&exists)
@@ -343,17 +383,20 @@ func (r *Router) ClearCooling(ctx context.Context, account int64, loginID string
 	if err != nil {
 		return false, err
 	}
+	if cleared, err = r.clearGroupHolds(ctx, account, loginID); err != nil {
+		return false, err
+	}
 	var was *time.Time
 	err = r.DB.QueryRow(ctx, `UPDATE gateway_login_state st SET cooling_until = NULL, cooling_reason = '', last_headers = '{}'::jsonb, updated_at = now()
 		FROM gateway_login_state old WHERE old.login_id = st.login_id AND st.login_id = $1::uuid AND st.account_id = $2
 		RETURNING old.cooling_until`, loginID, account).Scan(&was)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil // never cooled
+		return cleared, nil // never cooled
 	}
 	if err != nil {
 		return false, err
 	}
-	return was != nil && was.After(r.now()), nil
+	return cleared || was != nil && was.After(r.now()), nil
 }
 
 // Refresh asks the broker to refresh up's login if up's access token is still its current one.

@@ -78,6 +78,7 @@ func TestStaleMeterFallback(t *testing.T) {
 		name    string
 		windows []window
 		fable   bool
+		pool    bool   // the member's own window is pool/7d
 		also    string // SQL about login $1
 		want    string
 	}{
@@ -115,6 +116,12 @@ func TestStaleMeterFallback(t *testing.T) {
 			also: `INSERT INTO gateway_login_state(login_id,account_id,cooling_until) SELECT id,account_id,now()+interval '1 minute' FROM broker_provider_logins WHERE login=$1`},
 		{name: "cooled", windows: []window{week(20, "1 hour")}, want: fallbackReason,
 			also: `INSERT INTO gateway_login_state(login_id,account_id,cooling_until) SELECT id,account_id,now() FROM broker_provider_logins WHERE login=$1`},
+		{name: "its model group held", windows: []window{week(20, "1 hour"), {"pool/7d", 20, "1 hour", "3 days"}}, pool: true, want: staleReason,
+			also: `INSERT INTO gateway_login_group_holds(login_id,account_id,model_group,held_until,source) SELECT id,account_id,'pool',now()+interval '1 minute','default' FROM broker_provider_logins WHERE login=$1`},
+		{name: "another model group held", windows: []window{week(20, "1 hour"), {"pool/7d", 20, "1 hour", "3 days"}}, pool: true, want: fallbackReason,
+			also: `INSERT INTO gateway_login_group_holds(login_id,account_id,model_group,held_until,source) SELECT id,account_id,'other',now()+interval '1 minute','default' FROM broker_provider_logins WHERE login=$1`},
+		{name: "its model group's hold over", windows: []window{week(20, "1 hour"), {"pool/7d", 20, "1 hour", "3 days"}}, pool: true, want: fallbackReason,
+			also: `INSERT INTO gateway_login_group_holds(login_id,account_id,model_group,held_until,source) SELECT id,account_id,'pool',now(),'default' FROM broker_provider_logins WHERE login=$1`},
 		{name: "needs a new sign-in", windows: []window{week(20, "1 hour")}, want: "Login broken",
 			also: `UPDATE broker_provider_logins SET status='needs_enroll' WHERE login=$1`},
 		{name: "refresh failing", windows: []window{week(20, "1 hour")}, want: staleReason,
@@ -142,6 +149,9 @@ func TestStaleMeterFallback(t *testing.T) {
 		model, long := "claude-opus-5-5", "7d"
 		if c.fable {
 			model, long = "claude-fable-5-2", "fable/7d"
+		}
+		if c.pool {
+			long = "pool/7d"
 		}
 		exec(`INSERT INTO model_group_members(account_id,group_id,position,provider,model,thinking,login,long_window)
 			SELECT 1,id,$1,'claude',$2,'',$3,$4 FROM model_groups`, i, model, login, long)

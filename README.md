@@ -489,8 +489,10 @@ The hierarchy is hosts > workspaces > agents:
   through the gateway: run, bot (`bot_id`, `bot_turn_id`, `routine_id` when a bot turn made it on
   either the Paseo or container runtime), host, provider, login, model, path, status, token and byte counts,
   time to first byte and duration, and the request it failed over from), `gateway_login_state`
-  (each subscription login's cooling and newest quota headers), `gateway_affinity` (the login each
-  session is bound to), `gateway_egress` (CONNECT bytes per run or host, destination and minute),
+  (each subscription login's cooling and newest quota headers), `gateway_login_group_holds` (each
+  Antigravity login's model group held after a rate limit: `held_until`, and `source`, how that is
+  known), `gateway_affinity` (the login each
+  session, or a model group apart from its session, is bound to), `gateway_egress` (CONNECT bytes per run or host, destination and minute),
   `gateway_budget_events` (each time a run, or a host-scoped or session token, went over its token
   cap: used and cap, `waiting_budget` or `alert`, and when the server pushed it),
   `gateway_revocations` (each use of a run's gateway kill switch: soft or hard, how many tokens it
@@ -512,7 +514,9 @@ The hierarchy is hosts > workspaces > agents:
   `last_at`, `turn_started_at`, `turn_finished_at`, `est_cost_usd`, `cache_write_5m_tokens` and
   `cache_write_1h_tokens`),
   `login_llm_usage_hourly` (per login and hour, with distinct `runs` and `bot_turns`),
-  `gateway_health` (per login over the last hour: errors, rate limits, TTFB p50/p95, cooling),
+  `gateway_health` (per login over the last hour: errors, rate limits, TTFB p50/p95, cooling, and
+  `group_holds`, the model groups held on it now), `gateway_group_holds` (each model group's hold
+  with its login; `held` says it is in force now),
   `gateway_token_budgets` (each gateway token's use against its cap: `scope` `run` or
   `credential`, `cap_tokens`, `used_tokens`, `remaining_tokens`, `used_fraction`, `over_cap`),
   `run_gateway_budgets` (each V2 run's use against its newest token's cap, its live gateway tokens
@@ -1556,6 +1560,26 @@ each CLI behaves behind it.
   kept to send again); the client never sees it, and the `gateway_requests` row names the attempt it
   failed over from. After bytes have streamed (an error event inside the stream), it passes through
   and the CLI's own retry lands on the rebound login.
+  **Antigravity's model groups.** Google meters an Antigravity login in two groups, `claude-gpt` and
+  `gemini` (`subbroker.AntigravityGroup` maps a model to its group), so a 429 to a generation holds
+  only that login's group (`gateway_login_group_holds`): the other group's generations, and calls
+  that are no generation (`fetchAvailableModels`, `loadCodeAssist`, ...), go on using the login. The
+  group is read from the request body's top-level `model`, in the copy already kept for a second
+  try, and no body is stored. A generation whose group cannot be read (a body over 32 MiB, encoded
+  or not plain JSON, or a model of neither group) goes upstream whatever group is held, and a 429 to
+  one holds only such generations, for a minute at most. A hold lasts, first of what is known:
+  - until the time Google's refusal gives: `retry-after`, or in the error body `RetryInfo`'s
+    `retryDelay`, `ErrorInfo`'s `quotaResetDelay` or `quotaResetTimeStamp`, or the message's
+    "reset after ..." (the latest; 5 seconds to 8 days);
+  - until the group's reset, if the newest reading of one of its windows (`usage_current`) is under
+    15 minutes old, at 100%, and resets no later than the window is long. Such a hold stands only
+    while a fresh reading still says so: once one shows quota left, or none has come for 15 minutes,
+    the next request goes to Google again, so a wrong or old reading never blocks a group for hours;
+  - a minute.
+
+  With a second login, only the held group moves to it, under a binding of its own; the session's
+  other calls stay. With none, the client gets 429 `intelligence_no_login` that names the group and
+  the time. A 429 to a call that is no generation cools the whole login, as for Claude and Codex.
   A 401 asks the broker to refresh the login if the refused token is still its current one (under
   the broker's advisory lock, so racing requests refresh it once) and is sent once more. With no
   eligible login, the client gets 429 `intelligence_no_login` with `retry-after` the soonest a
@@ -1625,7 +1649,7 @@ each CLI behaves behind it.
     the provider refuses with 401, is refreshed by the broker (as for a turn) and the call sent once
     more. The token is masked in the answer and never logged; an unreachable provider is 502.
   - `POST /v0/management/reset-quota` `{auth_index}`: ends the login's cooling in
-    `gateway_login_state` and drops its quota headers, so turns are routed to it again at once,
+    `gateway_login_state` and its model groups' holds, and drops its quota headers, so turns are routed to it again at once,
     after T3 Code redeems a Codex reset credit. `{"status":"ok","cleared":<was cooling>}`.
   - `GET /v0/management/auth-files/models`: 404, so T3 Code counts each login for every model of
     its provider.

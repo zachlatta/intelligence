@@ -65,6 +65,14 @@ providers through this one resource. Until the release, the running gateway beha
 - **Antigravity's non-streaming generation.** The gateway forwards `POST /v1internal:generateContent`,
   which Antigravity's web search calls, and records its usage. A gateway released before this answers
   it 403, so the search fails. Release it as above; nothing else changes.
+- **Antigravity's model groups.** A 429 to an Antigravity generation holds only that login's model
+  group (`gateway_login_group_holds`; main README, Antigravity's model groups). Deploy the server
+  first, since its migration adds the table and the view the gateway reads, then release as above. A
+  gateway released before this ignores both and goes on cooling the whole login, which newer ones
+  honour, so old and new may run together. A new gateway that meets a database without them serves
+  every request, logs that the holds cannot be read or written, and holds no group. To roll back,
+  point the resource at the previous tag; the holds left behind end by themselves and nothing else
+  reads them but views. Leave the migration in place: the server before it works with it too.
 
 ### Ports and the tailnet
 

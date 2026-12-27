@@ -129,7 +129,8 @@ func replayBody(r *http.Request) (body func() io.ReadCloser, buf []byte, replaya
 //     byte was sent to the client cools the login, rebinds the session to the next best login and
 //     is tried there once; the client never sees it. One that comes later (the retry's, or an error
 //     event inside a stream) passes through, and still cools the login, so the CLI's own retry lands
-//     on the rebound login.
+//     on the rebound login. For an Antigravity generation, "the login" is only its model group there
+//     (google_group.go).
 //   - A 401 asks the broker to refresh the login if the token it refused is still current, and is
 //     tried once more.
 //   - With no login left to serve, the client gets the provider's 429 shape with retry-after the
@@ -151,6 +152,7 @@ func (p *Proxy) serveRouted(w http.ResponseWriter, r *http.Request, prov *Provid
 	// A run's generation call keeps agy's own label of it, from the buffer just read, on every
 	// attempt (base below); it changes neither the request nor its routing (key is already set).
 	classifyGeneration(prov, r, rest, grant.RunID, buf, replayable, rec)
+	key.Group = prov.modelGroup(r, rest, buf, replayable)
 
 	base := *rec
 	avoid := ""
@@ -162,18 +164,31 @@ func (p *Proxy) serveRouted(w http.ResponseWriter, r *http.Request, prov *Provid
 			return
 		}
 		cool := p.cooler(ctx, prov, key, up)
+		tryCtx, cut := ctx, context.CancelCauseFunc(func(error) {})
+		if key.Group != "" {
+			tryCtx, cut = context.WithCancelCause(ctx)
+		}
 		// A rate-limited head cools the login before anything reaches the client, so the CLI's own
 		// retry of a passed-through 429 already lands on another login.
 		head := func(resp *http.Response) bool {
 			if rateLimited(resp.StatusCode, resp.Header) {
-				cool(resp.StatusCode, resp.Header, "status "+strconv.Itoa(resp.StatusCode))
+				reason := "status " + strconv.Itoa(resp.StatusCode)
+				if key.Group == "" {
+					cool(resp.StatusCode, resp.Header, reason)
+					return !final
+				}
+				late := time.AfterFunc(refusalBodyWait, func() { cut(errIdle) }) // a body that stalls must not hold up the failover
+				body := peekRefusal(resp)
+				late.Stop()
+				p.holdGroup(ctx, prov, key, up, resp.StatusCode, resp.Header, body, reason)
 				return !final
 			}
 			return !final && resp.StatusCode == http.StatusUnauthorized && rt.Refresher != nil && !refreshed
 		}
-		in := r.WithContext(ctx)
+		in := r.WithContext(tryCtx)
 		in.Body = body()
 		res := p.forward(w, in, prov, rest, up, rec, start, head)
+		cut(nil)
 
 		limited := rateLimited(res.status, res.header)
 		if !limited && rateLimitedStream(rec.StreamError) {
@@ -187,7 +202,11 @@ func (p *Proxy) serveRouted(w http.ResponseWriter, r *http.Request, prov *Provid
 			if strings.Contains(strings.ToLower(rec.StreamError), "overloaded") {
 				status = 529
 			}
-			cool(status, res.header, rec.StreamError)
+			if key.Group != "" {
+				p.holdGroup(ctx, prov, key, up, status, res.header, nil, rec.StreamError)
+			} else {
+				cool(status, res.header, rec.StreamError)
+			}
 		}
 		if !res.retried {
 			return
@@ -255,8 +274,7 @@ func (p *Proxy) pickAndThrottle(w http.ResponseWriter, r *http.Request, prov *Pr
 	switch {
 	case errors.As(err, &none) && !none.RetryAt.IsZero():
 		now := p.now()
-		refuseRouted(w, prov, rec, http.StatusTooManyRequests, errNoLogin, "every "+prov.Name+" subscription login is rate-limited until "+
-			none.RetryAt.UTC().Format(time.RFC3339), retryAfterSeconds(none.RetryAt, now))
+		refuseRouted(w, prov, rec, http.StatusTooManyRequests, errNoLogin, none.refusal(prov.Name), retryAfterSeconds(none.RetryAt, now))
 		return Upstream{}, false
 	case errors.Is(err, ErrNoLogin):
 		refuseRouted(w, prov, rec, http.StatusServiceUnavailable, errNoLogin, "no subscription login can serve "+prov.Name+" right now", "60")
@@ -291,6 +309,16 @@ func (p *Proxy) cooler(ctx context.Context, prov *Provider, key RouteKey, up Ups
 		if err := p.Router.Cool(context.WithoutCancel(ctx), key.AccountID, up.LoginID, until, reason); err != nil {
 			p.logf("gateway: %s cool login %s: %v", prov.Name, up.LoginID, err)
 		}
+	}
+}
+
+// holdGroup holds the request's model group on up's login after a rate-limited response to a
+// generation, whose body starts with body, leaving the login to everything else.
+func (p *Proxy) holdGroup(ctx context.Context, prov *Provider, key RouteKey, up Upstream, status int, h http.Header, body []byte, reason string) {
+	ctx = context.WithoutCancel(ctx)
+	hold := p.Router.holdFor(ctx, up.LoginID, key.Group, status, h, body)
+	if err := p.Router.HoldGroup(ctx, key.AccountID, up.LoginID, key.Group, hold, reason); err != nil {
+		p.logf("gateway: %s hold the %s model group on login %s: %v", prov.Name, key.Group, up.LoginID, err)
 	}
 }
 
