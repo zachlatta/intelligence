@@ -58,6 +58,7 @@ solo internal/workflow/*credential* # credential guard
 solo internal/workflow/secret* # run secrets
 solo internal/workflow/signoff* # approvals, holds and inline decisions
 solo internal/workflow/preapproval* # preapproval
+solo internal/workflow/gate*.go # decides who may pass a run's checks
 solo internal/workflow/proposal* # approval processing
 solo internal/workflow/answer* # decisions on asks
 solo internal/workflow/standing* # standing instructions

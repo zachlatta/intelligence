@@ -2,6 +2,7 @@ package runner
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -22,14 +23,18 @@ func TestQueueSoloCoverage(t *testing.T) {
 		"credentials": {"internal/runtimeimage/store.go", "internal/paseo/commands.go", "internal/web/run_credentials.go", "internal/runcreds/runcreds.go", "internal/gitcredential/gitcredential.go", "internal/sandbox/credentials.go"},
 		"inline":      {"internal/web/mcp_embed_agent_token.go", "internal/web/mcpapp/embed_signoff.html", "internal/workflow/agent_token_inline.go", "internal/workflow/signoff_inline.go", "internal/web/mcp_show_signoff.go"},
 		"preapproval": {"internal/workflow/preapproval.go"},
+		"gates":       {"internal/workflow/gates.go", "internal/workflow/gate_reviews.go", "internal/workflow/gate_work.go"},
 		"signoff":     {"internal/workflow/signoff_hold.go", "internal/runner/signoff_change.go", "internal/workflow/signoff.go"},
 		"landing":     {"internal/workflow/land_cli.go", "internal/workflow/land_rule.go", "internal/workflow/merge_queue.go", "internal/runner/rebuild.go", "internal/runner/queue_schema.go", "internal/hostclient/queueplan.go", "internal/web/merge_queue.go", "internal/runner/land.go"},
 		"push":        {"internal/workflow/push.go", "internal/hostclient/worktree.go", "internal/hostclient/devbox_ops.go"},
 	} {
 		for _, p := range paths {
 			t.Run(group+"/"+p, func(t *testing.T) {
-				if c.soloWhy([]string{p}) == "" {
+				why := c.soloWhy([]string{p})
+				if why == "" {
 					t.Error("would batch", p)
+				} else if group == "gates" && !strings.HasSuffix(why, "(internal/workflow/gate*.go)") {
+					t.Errorf("%s matched the wrong rule: %s", p, why)
 				}
 			})
 		}
@@ -37,6 +42,44 @@ func TestQueueSoloCoverage(t *testing.T) {
 	if c.soloWhy([]string{"README.md"}) != "" {
 		t.Error("unrelated change isolated")
 	}
+}
+
+// Git can merge distinct migration files cleanly even when the later
+// CREATE OR REPLACE VIEW silently discards the earlier view definition.
+func TestPlanExcludesCompetingViewReplacements(t *testing.T) {
+	t.Parallel()
+	const dir = "internal/db/migrations/"
+	initial := map[string]string{dir + "20260102T0000_totals.sql": "CREATE VIEW totals AS SELECT 1 AS amount;\n"}
+	first := map[string]string{dir + "20260103T0000_adjust.sql": "CREATE OR REPLACE VIEW totals AS SELECT 2 AS amount;\n"}
+	second := map[string]string{dir + "20260104T0000_revise.sql": "CREATE OR REPLACE VIEW totals AS SELECT 3 AS amount;\n"}
+	check := func(t *testing.T, g *planRig) {
+		t.Helper()
+		res := g.plan(nil)
+		if len(res.Trains) != 0 {
+			t.Fatalf("a view replacement entered a train: %+v", res.Trains)
+		}
+		for i := range g.items {
+			out := outcome(t, res, i+1)
+			if out.State != PlanSchema || !strings.Contains(out.Why, "replaced (totals)") {
+				t.Fatalf("expected schema exclusion for replacing totals: %+v", out)
+			}
+		}
+	}
+	t.Run("two waiting changes replacing the same view cannot share a train", func(t *testing.T) {
+		g := newPlanRig(t, initial)
+		g.signed("adjust", first)
+		g.signed("revise", second)
+		check(t, g)
+	})
+	t.Run("a change based on an older view cannot overwrite the newer view on main", func(t *testing.T) {
+		g := newPlanRig(t, initial)
+		change := g.signed("revise", second)
+		g.moveMain("adjust", first)
+		if change.Base == g.remoteMain() {
+			t.Fatal("expected main to advance past the signed base")
+		}
+		check(t, g)
+	})
 }
 
 func TestQueueEscapeContinuation(t *testing.T) {
