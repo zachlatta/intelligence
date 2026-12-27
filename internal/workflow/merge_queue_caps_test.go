@@ -1,12 +1,14 @@
 package workflow
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
@@ -98,5 +100,85 @@ func TestTrainCapsBuildTimeouts(t *testing.T) {
 	}
 	if got := g.one("SELECT count(*)::text FROM repo_merge_train_steps WHERE kind='time_limit' AND NOT ok"); got != fmt.Sprint(maxTrainRetries) {
 		t.Fatalf("%s build timeouts recorded", got)
+	}
+}
+
+// longPath is a path of about 1000 bytes under docs.
+func longPath(name string, i int) string {
+	part := strings.Repeat("d", 240) + "/"
+	return "docs/" + strings.Repeat(part, 4) + fmt.Sprint(name, i)
+}
+
+// TestTrainTakesWhatFits: changes whose signed file lists do not all fit in one command to the host go in
+// the order they came, as many as fit; the rest keep their handover and go in the next release.
+func TestTrainTakesWhatFits(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "true")
+	var ids []string
+	g.more = 200 // about 200 KiB of signed file list
+	for i, name := range []string{"one", "two", "three"} {
+		id := g.add([]string{"first", "second", "container"}[i], name, name)
+		g.hand(id)
+		ids = append(ids, id)
+	}
+	const landed = "SELECT coalesce(string_agg(i.run_id::text,',' ORDER BY i.place),'') FROM repo_merge_train_items i JOIN repo_merge_trains t ON t.id=i.train_id WHERE t.release_phase='closed'"
+	g.until("ready")
+	if got := g.one("SELECT string_agg(run_id::text,',' ORDER BY place) FROM repo_merge_train_items"); got != ids[0]+","+ids[1] {
+		t.Fatalf("the release has %s of %v", got, ids)
+	}
+	if why := g.one("SELECT detail FROM repo_land_requests WHERE run_id=$1 AND status='landing' AND train_id IS NULL", ids[2]); !strings.Contains(why, "next release") {
+		t.Fatalf("the change left over does not say what it waits for: %q", why)
+	}
+	g.until("watching")
+	g.watchTicks()
+	g.until("closed")
+	if got := g.one(landed); got != ids[0]+","+ids[1] {
+		t.Fatalf("landed %s", got)
+	}
+	g.until("watching")
+	if got := g.one("SELECT string_agg(i.run_id::text,',') FROM repo_merge_train_items i JOIN repo_merge_trains t ON t.id=i.train_id WHERE t.release_phase='watching'"); got != ids[2] {
+		t.Fatalf("the next release has %s", got)
+	}
+}
+
+// TestTrainRefusesWhatNeverFits: a change too large for any command is told so, and does not hold up the
+// changes behind it.
+func TestTrainRefusesWhatNeverFits(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "true")
+	g.more = 600
+	big := g.add("first", "one", "a")
+	g.more = 0
+	small := g.add("second", "two", "b")
+	g.hand(big)
+	g.hand(small)
+	refused := g.listenForRefusals()
+	g.until("ready")
+	refused(map[string]expectedTrainRefusal{big: {landCanceled, "land the ordinary way"}})
+	if got := g.one("SELECT string_agg(run_id::text,',') FROM repo_merge_train_items"); got != small {
+		t.Fatalf("the release has %s", got)
+	}
+}
+
+// TestTrainFittingIsExact: the count is of the command's own bytes, to the last one.
+func TestTrainFittingIsExact(t *testing.T) {
+	t.Parallel()
+	item := func(n int) runner.PlanItem {
+		return runner.PlanItem{RunID: "00000000-0000-0000-0000-000000000001", Patch: []string{strings.Repeat("a", n)}}
+	}
+	size := func(items ...runner.PlanItem) int {
+		const id = "00000000-0000-0000-0000-000000000000"
+		raw, err := json.Marshal(hostclient.TrainArgs{Protocol: 1, Op: "assemble", Attempt: 1, TrainID: id, Epoch: id, InputDigest: strings.Repeat("0", 64), Items: items})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(raw)
+	}
+	first := item(1000)
+	room := hostclient.MaxTrainArgsBytes - size(first, item(0))
+	for extra, want := range map[int]int{0: 2, 1: 1} {
+		if got, err := (trainAuthority{}).fitting([]runner.PlanItem{first, item(room + extra)}); err != nil || got != want {
+			t.Errorf("%d bytes over: %d fit, want %d (%v)", extra, got, want, err)
+		}
 	}
 }

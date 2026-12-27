@@ -32,6 +32,7 @@ type releaseRig struct {
 	a            trainAuthority
 	heads, files map[string]string
 	wf, base     string
+	more         int // files with long names that add puts in a change, besides its own
 	probe        func(string, string) (string, string)
 }
 
@@ -114,6 +115,9 @@ func (g *releaseRig) add(folder, name, body string) string {
 	dir := t.TempDir()
 	g.git(dir, "clone", "-q", g.a.host.Remote, ".")
 	putReleaseFile(t, dir, name, body)
+	for i := range g.more {
+		putReleaseFile(t, dir, longPath(name, i), body)
+	}
 	g.git(dir, "add", ".")
 	g.git(dir, "commit", "-qm", "change")
 	sha, base := g.git(dir, "rev-parse", "HEAD"), g.tip()
@@ -1326,7 +1330,7 @@ func TestTrainVisitEnds(t *testing.T) {
 
 func TestTrainMemberWaits(t *testing.T) {
 	t.Parallel()
-	for _, cause := range []string{"model", "waiting_quota", "returned", "landing", "scheduled_landing", "unmarked"} {
+	for _, cause := range []string{"model", "waiting_quota", "waiting_gateway", "returned", "landing", "scheduled_landing", "unmarked"} {
 		for _, phase := range []string{"ready", "reserved"} {
 			t.Run(cause+"/"+phase, func(t *testing.T) {
 				t.Parallel()
@@ -1348,10 +1352,10 @@ func TestTrainMemberWaits(t *testing.T) {
 						} else {
 							g.exec("UPDATE workflow_model_waits SET resolved_at = now(), resolved_reason = 'available'")
 						}
-					case "waiting_quota":
+					case "waiting_quota", "waiting_gateway":
 						status := Running
 						if wait {
-							status = WaitingQuota
+							status = cause
 						}
 						g.exec("UPDATE workflow_runs SET status = $2 WHERE id = $1", id, status)
 					default:
@@ -1372,6 +1376,8 @@ func TestTrainMemberWaits(t *testing.T) {
 				switch cause {
 				case "model", "waiting_quota":
 					want = "model quota"
+				case "waiting_gateway":
+					want = "Agent API gateway"
 				case "unmarked":
 					want = "permanent run host"
 				}

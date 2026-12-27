@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -274,9 +275,22 @@ func (e *Engine) assembleTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tr
 	if err != nil || len(items) == 0 {
 		return err
 	}
-	if data, err := json.Marshal(items); err != nil || len(data) > hostclient.MaxTrainArgsBytes {
-		return t.step(ctx, tx, "assembling", "assembly exceeds the host byte limit", e.Now())
+	fits, err := a.fitting(items)
+	if err != nil {
+		return err
 	}
+	if fits == 0 {
+		// Refuse it alone: the changes behind it go on at the next pass.
+		return cancelTrainRequests(ctx, tx, e.Now(), "Its signed file list is too long for a release. Land the ordinary way.",
+			"account_id=$3 AND repo=$4 AND run_id=$5 AND handover IS NOT NULL", k.account, k.repo, items[0].RunID)
+	}
+	for _, it := range items[fits:] {
+		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET train_id=NULL,detail='This release is full. Waiting for the next release.'
+ WHERE account_id=$1 AND repo=$2 AND run_id=$3 AND status='landing' AND handover IS NOT NULL`, k.account, k.repo, it.RunID); err != nil {
+			return err
+		}
+	}
+	items = items[:fits]
 	job.items = items
 	requests, _, err := trainInputs(ctx, tx, k, t, items)
 	if err != nil {
@@ -284,6 +298,33 @@ func (e *Engine) assembleTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tr
 	}
 	job.requests = requests
 	return e.claimTrainJob(ctx, tx, t, job)
+}
+
+// fitting is how many of items, from the first, one assembly command to the host has room for.
+func (a trainAuthority) fitting(items []runner.PlanItem) (int, error) {
+	const id = "00000000-0000-0000-0000-000000000000"
+	arg := hostclient.TrainArgs{Protocol: 1, Op: "assemble", Attempt: 1, TrainID: id, Epoch: id, InputDigest: strings.Repeat("0", 64)}
+	if a.signer != nil {
+		arg.Target = a.signer.Target
+	}
+	raw, err := json.Marshal(arg)
+	if err != nil {
+		return 0, err
+	}
+	size := len(raw) + len(`,"items":[]`)
+	for i, it := range items {
+		raw, err := json.Marshal(it)
+		if err != nil {
+			return 0, err
+		}
+		if i > 0 {
+			size++ // the comma
+		}
+		if size += len(raw); size > hostclient.MaxTrainArgsBytes {
+			return i, nil
+		}
+	}
+	return len(items), nil
 }
 
 func (e *Engine) saveAssembly(ctx context.Context, tx pgx.Tx, k queueRepo, t releaseTrain, b runner.TrainBuild, requests map[string]int64) error {

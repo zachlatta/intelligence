@@ -6461,8 +6461,12 @@ positive `Watch` duration such as `5m`.
 
 Only the current orchestrator at the active land step could hand over a clean, freshly signed
 change. Changes to `.intelligence/environment.yaml` must land the ordinary way. Progress reports
-keep the request alive. A pause or a new approval ends the old handover. A temporary quota or
-host wait leaves the request open while eligible changes rebuild and repeat their checks.
+keep the request alive. A pause or a new approval ends the old handover. A temporary quota,
+Agent API gateway or host wait leaves the request open while eligible changes rebuild and repeat their
+checks; a run stopped at its model budget needs its owner, so its request ends.
+One command to the host holds 512 KiB. When the signed file lists of the changes are longer, the
+release takes as many changes as fit, in order, and the rest go in the next one. A change whose own
+list does not fit is refused and lands the ordinary way.
 
 Read `repo_land_requests.handover` and `train_id` alongside `repo_merge_trains.release_phase`.
 Assembly, testing and any failure triage precede a ready train. A step that reaches no verdict (a

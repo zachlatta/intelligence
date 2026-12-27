@@ -158,6 +158,11 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 		return h, conflict("Run paused.")
 	case r.Status == WaitingQuota:
 		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for model quota."}
+	case r.Status == WaitingGateway:
+		// The gateway's outage ends by itself and says nothing about the change, and it stops every V2
+		// run at once: canceling would throw all their handovers away. A run at its model budget is
+		// not like that: it needs its owner, and its handover ends below.
+		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for the Agent API gateway."}
 	case r.Status != Running:
 		return h, conflict("Run status changed to %s.", r.Status)
 	case !onLandStep(r) || r.Def.Steps[r.Step].Kind != KindStep:
