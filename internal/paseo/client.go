@@ -107,6 +107,15 @@ type Agent struct {
 	WaitingOn          int                    `json:"waitingOn"`      // that, but for what only wakes it later, and the agents it waits to hear from
 	Labels             map[string]string      `json:"labels"`
 	Persistence        Persistence            `json:"persistence"`
+	LastUsage          Usage                  `json:"lastUsage"`
+}
+
+// Usage is what the daemon last heard from an agent's provider of its session's context: the tokens in it
+// now, and the most its model takes. Either is 0 when the provider did not say, and both are once the
+// daemon has closed the agent. The daemon's other counts add up a turn's requests, so they say nothing of it.
+type Usage struct {
+	ContextTokens float64 `json:"contextWindowUsedTokens"`
+	ContextWindow float64 `json:"contextWindowMaxTokens"`
 }
 
 // ModelName is the model the agent runs: what its runtime reports, else what it was started with.

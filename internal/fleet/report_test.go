@@ -70,6 +70,29 @@ func TestReportWritesOnlyChanges(t *testing.T) {
 	record(t, r, rep, t1)
 	check("")
 
+	// How full a context is changes by itself: known, more, with another window, and forgotten as the agent is closed.
+	context := func(tokens, window int64, writes, want string) {
+		t.Helper()
+		a[0].ContextTokens, a[0].ContextWindow = tokens, window
+		record(t, r, rep, t1)
+		check(writes)
+		record(t, r, rep, t1)
+		check("")
+		var got string
+		if err := r.p.QueryRow(ctx, `SELECT coalesce(context_tokens::text, 'none') || ' of ' || coalesce(context_window::text, 'none')
+			FROM agents WHERE id = $1`, a[0].ID).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("context = %q, want %q", got, want)
+		}
+	}
+	write := "UPDATE " + a[0].ID
+	context(240_000, 1_000_000, write, "240000 of 1000000")
+	context(250_000, 1_000_000, write, "250000 of 1000000")
+	context(250_000, 200_000, write, "250000 of 200000")
+	context(0, 0, write, "none of none")
+
 	// Move a3 off w2 before it disappears. Add one of each, drop one
 	// of each and change one of each, leaving the other rows alone.
 	w[0] = hostclient.Workspace{ID: "w4"}

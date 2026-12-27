@@ -31,13 +31,14 @@ type firstModel struct {
 
 // firstModels are the models turn t of a bot with a model group runs on, when it can, without asking
 // the group, best first: the bot's fixed model when it prefers that (prefer), then the one its
-// session is on. A retry leaves out the model that failed.
-func (e *Engine) firstModels(ctx context.Context, tx pgx.Tx, b Bot, t Turn, lane string, fixed turnModel, group, groupName string, prefer, isolated bool) ([]firstModel, error) {
+// session is on, unless it starts afresh (an isolated turn, or one that leaves a large session). A retry
+// leaves out the model that failed.
+func (e *Engine) firstModels(ctx context.Context, tx pgx.Tx, b Bot, t Turn, lane string, fixed turnModel, group, groupName string, prefer, afresh bool) ([]firstModel, error) {
 	var out []firstModel
 	if prefer && fixed.route() != t.ExcludeModel {
 		out = append(out, firstModel{turnModel: fixed})
 	}
-	if isolated {
+	if afresh {
 		return out, nil
 	}
 	m, err := sessionModel(ctx, tx, b, t, lane)

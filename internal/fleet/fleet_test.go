@@ -409,3 +409,25 @@ func TestProviderCatalogReadsAsRows(t *testing.T) {
 		t.Errorf("provider_modes: %d modes, %d default", modes, defaults)
 	}
 }
+
+// How full an agent's context is comes with each report; nothing said is NULL, never 0.
+func TestAgentsContextIsRecorded(t *testing.T) {
+	t.Parallel()
+	r := New(dbtest.New(t).Owner)
+	rep := full()
+	rep.Paseo.Agents[0].ContextTokens, rep.Paseo.Agents[0].ContextWindow = 240_000, 1_000_000
+	record(t, r, rep, time.Now())
+	read := func(id string) (tokens, window *int64) {
+		t.Helper()
+		if err := r.p.QueryRow(ctx, `SELECT context_tokens, context_window FROM agents WHERE id = $1`, id).Scan(&tokens, &window); err != nil {
+			t.Fatal(err)
+		}
+		return tokens, window
+	}
+	if tokens, window := read("a1"); tokens == nil || *tokens != 240_000 || window == nil || *window != 1_000_000 {
+		t.Errorf("a1 = %v of %v", tokens, window)
+	}
+	if tokens, window := read("a2"); tokens != nil || window != nil {
+		t.Errorf("a2, of which nothing was said = %v of %v", tokens, window)
+	}
+}

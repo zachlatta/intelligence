@@ -128,21 +128,22 @@ func formatFailedAttempt(s HandoffSession, entries []HandoffEntry) string {
 
 // loadLaneHandoff finds the lane's most recent non-isolated session that did useful work and
 // builds its handoff, noting any newer failed attempt(s) that were skipped. It also returns
-// the host that session is on, "" when the lane has had no non-isolated session.
-func loadLaneHandoff(ctx context.Context, tx pgx.Tx, b Bot, lane string) (handoff, host string, err error) {
+// the host that session is on, "" when the lane has had no non-isolated session, and the agent
+// whose useful work the handoff tells of, "" for none.
+func loadLaneHandoff(ctx context.Context, tx pgx.Tx, b Bot, lane string) (handoff, host, of string, err error) {
 	rows, err := tx.Query(ctx, `SELECT host, agent_id, provider, model, status, error, runtime
 		FROM bot_turns p
 		WHERE bot_id = $1 AND `+b.handoffFrom(lane)+` AND agent_id <> '' AND NOT isolated_session
 		ORDER BY coalesce(finished_at, started_at, created_at) DESC LIMIT $2`, b.ID, handoffCandidateLimit)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	candidates, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (HandoffSession, error) {
 		var s HandoffSession
 		return s, r.Scan(&s.Host, &s.AgentID, &s.Provider, &s.Model, &s.Status, &s.Error, &s.Runtime)
 	})
 	if err != nil || len(candidates) == 0 {
-		return "", "", err
+		return "", "", "", err
 	}
 	var (
 		chosen         *HandoffSession
@@ -160,7 +161,7 @@ func loadLaneHandoff(ctx context.Context, tx pgx.Tx, b Bot, lane string) (handof
 		seenAgent[key] = true
 		entries, err := loadSessionEntries(ctx, tx, c.Host, c.AgentID)
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		if i == 0 {
 			firstEntries = entries
@@ -176,10 +177,10 @@ func loadLaneHandoff(ctx context.Context, tx pgx.Tx, b Bot, lane string) (handof
 	}
 	if chosen == nil {
 		c := candidates[0]
-		return BuildSessionHandoff(c, firstEntries), c.Host, nil
+		return BuildSessionHandoff(c, firstEntries), c.Host, "", nil
 	}
 	chosen.FailedAttempts = failedAttempts
-	return BuildSessionHandoff(*chosen, chosenEntries), chosen.Host, nil
+	return BuildSessionHandoff(*chosen, chosenEntries), chosen.Host, chosen.AgentID, nil
 }
 
 // BuildSessionHandoff builds a compact markdown handoff from a previous session's metadata and

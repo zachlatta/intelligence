@@ -155,7 +155,8 @@ func (e *Engine) kickOn(ctx context.Context, topic string) (stop func()) {
 // Pass is one round of the engine: fire due routines (gating those with a gate command),
 // follow missed or expired commands, promote and schedule autonomous goals, queue the
 // reflections that are due, start queued turns, reconcile running ones, settle finished
-// ones, put right the answers that were posted cut off (cut_answer.go), wake bots for
+// ones, put right the answers that were posted cut off (cut_answer.go), archive the
+// agents of sessions left for their size (rotate.go), wake bots for
 // the runs they own (run_wakes.go) and alert the owner of what has been unable to start
 // for long. With OwnerMain it also carries what one side of a bot is to know of the
 // other (main_words.go, owner_posts.go, returns.go). Last, it has the sessions that only
@@ -167,6 +168,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	errs = append(errs,
+		e.noteContexts(ctx),
 		e.sweep(ctx),
 		e.advanceGoals(ctx),
 		e.tellRunOutcomes(ctx, nil),
@@ -182,6 +184,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 		e.reconcile(ctx),
 		e.settleFinished(ctx),
 		e.mendCut(ctx),
+		e.archiveReplaced(ctx), // after what may fail the turn that left one
 		e.closeSettledAsks(ctx),
 		e.tendPosts(ctx),
 		e.endClosedQuestions(ctx),

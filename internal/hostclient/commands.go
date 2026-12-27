@@ -189,7 +189,7 @@ type ParkAgentsArgs struct {
 }
 
 // AgentArgs name an agent: archive_agent, cancel_agent, rename_agent with Title, send_message with
-// Text and, optionally, Behavior and UnparkAgents.
+// Text and, optionally, Behavior and UnparkAgents. OnlyIfIdle is archive_agent's (archiveIfIdle).
 type AgentArgs struct {
 	AfterCommand *string            `json:"afterCommand,omitempty"` // send after this command succeeds
 	Attachments  []attachment.Image `json:"attachments,omitempty"`
@@ -197,8 +197,9 @@ type AgentArgs struct {
 	UnparkAgents []string           `json:"unparkAgents,omitempty"` // send_message: parked sub-agents to unpark alongside AgentID
 	Title        string             `json:"title,omitempty"`
 	Text         string             `json:"text,omitempty"`
-	Behavior     string             `json:"behavior,omitempty"` // send_message: steer (""), interrupt or queue
-	Live         string             `json:"live,omitempty"`     // watch_agent: LiveFast while someone watches, else LiveSteady
+	Behavior     string             `json:"behavior,omitempty"`   // send_message: steer (""), interrupt or queue
+	Live         string             `json:"live,omitempty"`       // watch_agent: LiveFast while someone watches, else LiveSteady
+	OnlyIfIdle   bool               `json:"onlyIfIdle,omitempty"` // archive_agent: not while it or a sub-agent of it is in use (AgentBusy)
 }
 
 // How a message treats the agent's running turn. Each starts a turn when the agent is not running.
@@ -229,6 +230,7 @@ type CommandResult struct {
 	NotDelivered         bool                `json:"notDelivered,omitempty"` // failure before calling SendMessage
 	FailureStage         string              `json:"failureStage,omitempty"`
 	AgentGone            bool                `json:"agentGone,omitempty"`
+	AgentBusy            bool                `json:"agentBusy,omitempty"` // archive_agent onlyIfIdle: left alone, as it or a sub-agent of it is in use
 	WorkspaceID          string              `json:"workspaceId,omitempty"`
 	AgentID              string              `json:"agentId,omitempty"`
 	ScheduleID           string              `json:"scheduleId,omitempty"`
@@ -384,6 +386,8 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 			return nil, fmt.Errorf("%s takes no afterCommand", kind)
 		case kind != SendMessageKind && len(a.UnparkAgents) > 0:
 			return nil, fmt.Errorf("%s takes no unparkAgents", kind)
+		case kind != ArchiveAgentKind && a.OnlyIfIdle:
+			return nil, fmt.Errorf("%s takes no onlyIfIdle", kind)
 		case kind == RenameAgentKind && a.Title == "":
 			return nil, errors.New("rename_agent needs title")
 		case kind == WatchAgentKind && a.Live != LiveFast && a.Live != LiveSteady:
@@ -784,6 +788,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		r := CommandResult{AgentID: a.AgentID}
 		switch cmd.Kind {
 		case ArchiveAgentKind:
+			if a.OnlyIfIdle {
+				return w.archiveIfIdle(ctx, c, a.AgentID)
+			}
 			return r, c.ArchiveAgent(ctx, a.AgentID)
 		case CancelAgentKind:
 			return r, c.CancelAgent(ctx, a.AgentID)

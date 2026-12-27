@@ -127,6 +127,10 @@ type Agent struct {
 	CreatedAt         time.Time `json:"createdAt,omitzero"`
 	UpdatedAt         time.Time `json:"updatedAt,omitzero"`
 	LastUserMessageAt time.Time `json:"lastUserMessageAt,omitzero"`
+	// ContextTokens is how many tokens its session's context has now, and ContextWindow the most its model
+	// takes: 0 when the daemon does not say (paseo.Usage).
+	ContextTokens int64 `json:"contextTokens,omitempty"`
+	ContextWindow int64 `json:"contextWindow,omitempty"`
 	// Live is the agent's LiveLabel ("" for none): the daemon pushes its timeline, and the host
 	// copies it as each push arrives. Not reported: the server knows its own agents.
 	Live string `json:"-"`

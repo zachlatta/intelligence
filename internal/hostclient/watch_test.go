@@ -113,6 +113,32 @@ func TestAFailedProjectReadOnReconnectKeepsTheLastProjects(t *testing.T) {
 	}
 }
 
+// How much of its model's context window each agent's session fills is what its daemon last said, for any
+// provider. A daemon that says nothing (Paseo forgets a closed agent's usage) leaves it unknown.
+func TestWatcherReportsHowFullAnAgentsContextIs(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := watcher(t, d)
+	s := eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
+	if a := s.Agents[0]; a.ContextTokens != 0 || a.ContextWindow != 0 {
+		t.Errorf("agent with no usage = %d of %d, want unknown", a.ContextTokens, a.ContextWindow)
+	}
+	push := func(usage any) {
+		a := paseotest.Agent("a1", "w1", "idle")
+		a["lastUsage"] = usage
+		d.Push("agent_update", map[string]any{"kind": "upsert", "agent": a})
+	}
+	at := func(s PaseoStatus, tokens, window int64) bool {
+		return slices.ContainsFunc(s.Agents, func(a Agent) bool { return a.ID == "a1" && a.ContextTokens == tokens && a.ContextWindow == window })
+	}
+	push(map[string]any{"inputTokens": 12, "cachedInputTokens": 900000, "contextWindowUsedTokens": 240000.0, "contextWindowMaxTokens": 1000000})
+	eventually(t, w, "its context", func(s PaseoStatus) bool { return at(s, 240000, 1000000) })
+	push(map[string]any{"contextWindowUsedTokens": 30000.5}) // compacted, by a provider that gives no window
+	eventually(t, w, "a smaller context", func(s PaseoStatus) bool { return at(s, 30000, 0) })
+	push(nil)
+	eventually(t, w, "no usage", func(s PaseoStatus) bool { return at(s, 0, 0) })
+}
+
 func TestWatcherAppliesPushedUpdatesAndSignalsThem(t *testing.T) {
 	t.Parallel()
 	d := daemon(t)

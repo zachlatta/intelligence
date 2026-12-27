@@ -1044,25 +1044,59 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
-		var hadPriorSession bool
-		// What a routine's last session did, and the host that is on: it is told that only on another (spec.Placed).
-		var routineHandoff, sessionHost string
-		if t.Kind == "routine" && !args.IsolatedSession {
-			if routineHandoff, sessionHost, err = loadLaneHandoff(ctx, tx, b, lane); err != nil {
+		rulesHash := SharedRulesHash(b)
+		// Require a recorded matching rules hash so pre-migration sessions without one start
+		// fresh once with a handoff instead of continuing on unknown older rules.
+		rulesMatch := prevRulesHash != "" && prevRulesHash == rulesHash
+		// Non-isolated routines keep their prior behavior: an idle-closed routine agent starts a
+		// fresh session instead of growing one endless session.
+		routineClosed := t.Kind != "message" && t.Kind != "goal" && prevAgentStatus == "closed"
+		// Whether the turn may continue prevAgent, if its host, provider and model stay the same.
+		mayContinue := !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && !routineClosed
+		// A warm agent whose context has grown large is left here, between turns (rotate.go). The new
+		// session is told what it did, whatever the turn's kind, and does not keep to its model.
+		var tooLarge, replaced, replacedHost string
+		if mayContinue && b.Runtime == RuntimePaseo {
+			if tooLarge, err = contextBreakTx(ctx, tx, prevHost, prevAgent, now); err != nil {
 				return nil, err
 			}
 		}
-		if (t.Kind == "message" || t.Kind == "goal") && !args.IsolatedSession {
+		var hadPriorSession bool
+		chat := (t.Kind == "message" || t.Kind == "goal") && !args.IsolatedSession
+		if chat {
 			if in.Missed, err = missedMessages(ctx, tx, t.ThreadID, prevAgent, in.History); err != nil {
 				return nil, err
 			}
+		}
+		// What a routine's last session did, and the host that is on: it is told that only on another (spec.Placed),
+		// or when it leaves that session for its size.
+		var routineHandoff, sessionHost string
+		if routine := t.Kind == "routine" && !args.IsolatedSession; chat || routine || tooLarge != "" {
 			// Build the new-session handoff from the lane's most recent session that did useful
 			// work, skipping newer failed attempts that did none (and noting them in the handoff).
-			var on string
-			if in.Handoff, on, err = loadLaneHandoff(ctx, tx, b, lane); err != nil {
+			handoff, on, of, err := loadLaneHandoff(ctx, tx, b, lane)
+			if err != nil {
 				return nil, err
 			}
-			hadPriorSession = on != ""
+			if routine {
+				routineHandoff, sessionHost = handoff, on
+			}
+			if tooLarge != "" {
+				ready := handoff != "" && of == prevAgent && on == prevHost
+				if ready {
+					if ready, err = lastTurnHeardTx(ctx, tx, prevHost, prevAgent); err != nil {
+						return nil, err
+					}
+				}
+				if ready {
+					mayContinue, replaced, replacedHost = false, prevAgent, prevHost
+				} else { // it would leave what the session knows behind: go on with it, and look again next time
+					tooLarge = ""
+				}
+			}
+			if chat || tooLarge != "" {
+				in.Handoff, hadPriorSession = handoff, on != ""
+			}
 		}
 		about, err := ownerRulesOf(ctx, tx, account)
 		if err != nil {
@@ -1079,15 +1113,6 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		} else {
 			in.NoSteward = !steward
 		}
-		rulesHash := SharedRulesHash(b)
-		// Require a recorded matching rules hash so pre-migration sessions without one start
-		// fresh once with a handoff instead of continuing on unknown older rules.
-		rulesMatch := prevRulesHash != "" && prevRulesHash == rulesHash
-		// Non-isolated routines keep their prior behavior: an idle-closed routine agent starts a
-		// fresh session instead of growing one endless session.
-		routineClosed := t.Kind != "message" && t.Kind != "goal" && prevAgentStatus == "closed"
-		// Whether the turn may continue prevAgent, if its host, provider and model stay the same.
-		mayContinue := !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && !routineClosed
 		in.Provider = args.Provider
 		if t.Kind != KindReflect { // which works for neither side, and has the owner's words in its digest
 			if in.Other, err = loadOtherSide(ctx, tx, b, t, lane, false, nil, now, now, now); err != nil {
@@ -1195,7 +1220,7 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 				}
 			}
 			spec.ModelGroup = groupName
-			first, err := e.firstModels(ctx, tx, b, t, lane, fixed, group, groupName, prefer, args.IsolatedSession)
+			first, err := e.firstModels(ctx, tx, b, t, lane, fixed, group, groupName, prefer, args.IsolatedSession || tooLarge != "")
 			if err != nil {
 				return nil, err
 			}
@@ -1320,6 +1345,8 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 				breakReason = "rules_untracked"
 			case !rulesMatch:
 				breakReason = "rules_changed"
+			case tooLarge != "":
+				breakReason = tooLarge
 			case prevHost != "" && d.Host != prevHost:
 				breakReason = "host_moved"
 			case prevProvider != args.Provider || prevModel != args.Model:
@@ -1345,9 +1372,10 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
 				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11,
 				model_group_id = $12, model_suggestion_id = $13, own_folder = $14, backup_for = $15, start_retry_at = NULL, agent_wait_since = NULL,
-				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18, main_seen_id = $19, owner_rules_hash = $20, away = $21, idle_topic_ids = $22::uuid[]
+				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18, main_seen_id = $19, owner_rules_hash = $20, away = $21, idle_topic_ids = $22::uuid[],
+				replaced_agent_id = $23, replaced_agent_host = $24
 			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now,
-			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != "", mainSeen, curOwnerRulesHash, away != "", in.IdleTopics.ids()); err != nil {
+			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != "", mainSeen, curOwnerRulesHash, away != "", in.IdleTopics.ids(), replaced, replacedHost); err != nil {
 			return nil, err
 		}
 		if err := heardAtStartTx(ctx, tx, t.ID, now); err != nil {
