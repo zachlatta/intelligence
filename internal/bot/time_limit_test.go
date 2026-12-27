@@ -481,14 +481,15 @@ func TestATimeoutThatPausesItsRoutineIsAlwaysTold(t *testing.T) {
 		policy string
 		asks   int
 		want   int
+		kind   string
 		says   []string
 	}{
-		"urgent_only":                          {NotifyUrgentOnly, silent, 1, stopped},
-		"important, after a notice of its own": {NotifyImportant, asked, 1, stopped},
-		"none":                                 {NotifyNone, silent, 0, nil},
-		"urgent_only, a notice sent back":      {NotifyUrgentOnly, sentBack, 1, stopped},
-		"important, a notice sent back":        {NotifyImportant, sentBack, 1, paused},
-		"important, sent back, then sent":      {NotifyImportant, sentBackThenOn, 1, stopped},
+		"urgent_only":                          {NotifyUrgentOnly, silent, 1, "bot_alert", stopped},
+		"important, after a notice of its own": {NotifyImportant, asked, 1, "bot_alert", stopped},
+		"none":                                 {NotifyNone, silent, 0, "", nil},
+		"urgent_only, a notice sent back":      {NotifyUrgentOnly, sentBack, 1, "bot_alert", stopped},
+		"important, a notice sent back":        {NotifyImportant, sentBack, 1, "bot_routine_paused", paused},
+		"important, sent back, then sent":      {NotifyImportant, sentBackThenOn, 1, "bot_alert", stopped},
 	} {
 		for _, quiet := range []bool{false, true} {
 			for _, main := range []bool{true, false} {
@@ -537,7 +538,15 @@ func TestATimeoutThatPausesItsRoutineIsAlwaysTold(t *testing.T) {
 						t.Fatalf("%d alerts, want %d", n, c.want)
 					}
 					if c.want == 1 {
-						has(t, "the alert", f.count1(`SELECT title || E'\n' || body FROM notification_events ORDER BY id DESC LIMIT 1`), c.says...)
+						var alert string
+						if err := f.d.Owner.QueryRow(f.ctx, `SELECT coalesce((SELECT title || E'\n' || body FROM notification_events
+							WHERE account_id = $1 AND kind = $2 ORDER BY id DESC LIMIT 1), '')`, f.ann, c.kind).Scan(&alert); err != nil {
+							t.Fatal(err)
+						}
+						if alert == "" {
+							t.Fatalf("no %s notice for the owner", c.kind)
+						}
+						has(t, "the alert", alert, c.says...)
 					}
 				})
 			}
