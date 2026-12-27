@@ -15,6 +15,11 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
+// maxTrainRetries bounds the attempts of one train that reach no verdict: a triage that cannot tell
+// which change fails, or a rebuild of generated files that runs out of time. At the cap the queue
+// stops, with why, for a person to look.
+const maxTrainRetries = 3
+
 // The row, including the exact work and receipts, survives server restarts.
 // The lease UUID is the dispatch epoch. Only the transaction that changes
 // reserved to pushing gets to attempt a push. Recovery only observes the ref.
@@ -572,13 +577,16 @@ func (e *Engine) finishTrainJob(ctx context.Context, tx pgx.Tx, k queueRepo, t r
 	now := e.Now()
 	if t.Phase == "assembling" {
 		if err != nil {
+			if runner.TrainTimedOut(err) {
+				return t.retryOrStop(ctx, tx, k, "time_limit", "rebuilding a change's generated files ran out of time", now)
+			}
 			return t.step(ctx, tx, "assembling", "waiting for verified base and host: "+err.Error(), now)
 		}
 		return e.saveAssembly(ctx, tx, k, t, b, requests)
 	}
 	if t.Phase == "triage" {
 		if err != nil {
-			return t.step(ctx, tx, "triage", "inconclusive triage", now)
+			return t.retryOrStop(ctx, tx, k, "no_verdict", "triage could not tell which change fails "+t.Proof.Failed, now)
 		}
 		if err := t.note(ctx, tx, "triage", false, why, now); err != nil {
 			return err
@@ -595,6 +603,9 @@ func (e *Engine) finishTrainJob(ctx context.Context, tx pgx.Tx, k queueRepo, t r
 		return t.step(ctx, tx, "assembling", why+"; rebuild and repeat every check", now)
 	}
 	if err != nil {
+		if runner.TrainTimedOut(err) {
+			return t.retryOrStop(ctx, tx, k, "time_limit", "a check of the train ran out of time", now)
+		}
 		return t.abort(ctx, tx, "test host or checkout lost", true, now)
 	}
 	for _, o := range p.Outcomes {
@@ -606,13 +617,37 @@ func (e *Engine) finishTrainJob(ctx context.Context, tx pgx.Tx, k queueRepo, t r
 		return err
 	}
 	if !p.Green(b) {
+		failed := p.Failed
+		if n := len(p.Outcomes); n > 0 && p.Outcomes[n-1].Result == runner.GateTimeout {
+			failed += " (it ran out of time)"
+		}
 		if t.Attempt > 1 {
-			if err := stopRelease(ctx, tx, k, "second full check failed: "+p.Failed, now); err != nil {
+			if err := stopRelease(ctx, tx, k, "second full check failed: "+failed, now); err != nil {
 				return err
 			}
-			return t.abort(ctx, tx, "second full check failed: "+p.Failed, false, now)
+			return t.abort(ctx, tx, "second full check failed: "+failed, false, now)
 		}
-		return t.step(ctx, tx, "triage", p.Failed, now)
+		return t.step(ctx, tx, "triage", failed, now)
 	}
 	return t.step(ctx, tx, "ready", "complete check receipt recorded", now)
+}
+
+// retryOrStop records one more attempt of kind that reached no verdict, what. Below maxTrainRetries the
+// train tries again in its phase; at the cap the queue stops, and the train with it, saying why.
+func (t releaseTrain) retryOrStop(ctx context.Context, tx pgx.Tx, k queueRepo, kind, what string, now time.Time) error {
+	if err := t.note(ctx, tx, kind, false, what, now); err != nil {
+		return err
+	}
+	var n int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM repo_merge_train_steps WHERE train_id=$1 AND kind=$2 AND NOT ok`, t.ID, kind).Scan(&n); err != nil {
+		return err
+	}
+	if n < maxTrainRetries {
+		return t.step(ctx, tx, t.Phase, fmt.Sprintf("%s (%d of %d tries); trying again", what, n, maxTrainRetries), now)
+	}
+	why := fmt.Sprintf("%s, %d times. The queue is stopped for a person to look; start it again once the cause is fixed", what, n)
+	if err := stopRelease(ctx, tx, k, why, now); err != nil {
+		return err
+	}
+	return t.abort(ctx, tx, why, false, now)
 }

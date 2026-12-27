@@ -64,6 +64,10 @@ func (s *TrainService) ExecuteTrain(ctx context.Context, c Command, a TrainArgs)
 			return r, errTrain
 		}
 		p, err := h.Test(ctx, *a.Build)
+		if errors.Is(err, runner.ErrTrainTimedOut) {
+			r.Failure = "time_limit"
+			return r, nil
+		}
 		if err != nil {
 			return r, errTrain
 		}
@@ -73,6 +77,10 @@ func (s *TrainService) ExecuteTrain(ctx context.Context, c Command, a TrainArgs)
 			return r, errTrain
 		}
 		id, code, err := h.Triage(ctx, *a.Build, *a.Proof)
+		if errors.Is(err, runner.ErrTrainTimedOut) {
+			r.Failure = "no_verdict"
+			return r, nil
+		}
 		if err != nil {
 			return r, errTrain
 		}
@@ -216,6 +224,10 @@ func (s *TrainService) assemble(ctx context.Context, h *runner.GitHubTrain, comm
 		name := filepath.Join(in, id)
 		return name, p.fetch(ctx, command, id, name, sizes[id])
 	})
+	if errors.Is(err, runner.ErrTrainTimedOut) {
+		r.Failure = "time_limit"
+		return r, nil
+	}
 	if err != nil {
 		return r, errTrain
 	}

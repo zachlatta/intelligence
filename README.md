@@ -6465,7 +6465,10 @@ keep the request alive. A pause or a new approval ends the old handover. A tempo
 host wait leaves the request open while eligible changes rebuild and repeat their checks.
 
 Read `repo_land_requests.handover` and `train_id` alongside `repo_merge_trains.release_phase`.
-Assembly, testing and any failure triage precede a ready train. The service reserves the lease
+Assembly, testing and any failure triage precede a ready train. A step that reaches no verdict (a
+triage that cannot tell which change fails, a rebuild of generated files or a check that runs out of
+time) is tried at most three times on one train, each recorded in `repo_merge_train_steps` as
+`no_verdict` or `time_limit`; at the third the queue stops, with the reason in `stopped_reason`. The service reserves the lease
 and rechecks the members, reviews, stop setting and exact passing receipt before sending.
 An uncertain push keeps the lease until the outcome is established. A delivered train stays
 under verification during deployment and the watch. Observation gaps restart the watch.

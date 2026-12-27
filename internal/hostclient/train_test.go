@@ -51,6 +51,34 @@ func TestTrainArgsLimit(t *testing.T) {
 	}
 }
 
+// TestTrainResultFailure: a worker that reached no verdict says which kind, for the step it ran, and
+// nothing else with it.
+func TestTrainResultFailure(t *testing.T) {
+	t.Parallel()
+	const id = "00000000-0000-4000-8000-000000000001"
+	for _, c := range []struct {
+		op, failure string
+		ok          bool
+	}{{"assemble", "time_limit", true}, {"test", "time_limit", true}, {"triage", "no_verdict", true},
+		{"assemble", "no_verdict", false}, {"push", "time_limit", false}, {"triage", "anything", false}} {
+		arg := TrainArgs{Op: c.op, Epoch: id}
+		raw, err := json.Marshal(CommandResult{Train: &TrainResult{CommandID: id, RequestDigest: arg.Digest(), Failure: c.failure}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r, err := DecodeTrainResult(raw, id, arg); (err == nil) != c.ok || err == nil && r.Failure != c.failure {
+			t.Errorf("%s %s: %v", c.op, c.failure, err)
+		}
+		both, err := json.Marshal(CommandResult{Train: &TrainResult{CommandID: id, RequestDigest: arg.Digest(), Failure: c.failure, Triage: &TrainTriage{Code: "flaky"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecodeTrainResult(both, id, arg); err == nil {
+			t.Errorf("%s: a failure came with a verdict", c.op)
+		}
+	}
+}
+
 func TestTrainSignedInspection(t *testing.T) {
 	t.Parallel()
 	pub, key, err := ed25519.GenerateKey(nil)

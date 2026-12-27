@@ -332,6 +332,13 @@ func (e *Engine) consumeCheck(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		}
 		return t.step(ctx, tx, t.Phase, "waiting to retry unavailable worker evidence", e.Now())
 	}
+	if result.Failure != "" {
+		// The worker ran and reached no verdict: counted, and capped, like the local worker's.
+		if !evidence(ctx).fresh(e.Now()) {
+			return errNoObservation
+		}
+		return e.finishTrainJob(ctx, tx, k, t, t.Build, runner.TrainProof{}, "", "", runner.ErrTrainTimedOut, nil)
+	}
 	t.assembly = arg.Items
 	items, err := e.recheckTrain(ctx, tx, k, a, t)
 	if err != nil || len(items) == 0 {

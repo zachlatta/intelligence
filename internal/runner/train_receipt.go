@@ -33,6 +33,9 @@ func (h GitHubTrain) Assemble(ctx context.Context, items []PlanItem, bundle func
 		return local.policyAt(ctx, repo, base)
 	}})
 	if err != nil {
+		if TrainTimedOut(err) {
+			return TrainBuild{}, PlanResult{}, ErrTrainTimedOut
+		}
 		return TrainBuild{}, PlanResult{}, errTrainRead
 	}
 	plan.Steps = nil
@@ -137,6 +140,9 @@ func (h GitHubTrain) check(ctx context.Context, dir, base, head string, c GateCh
 		return GateOutcome{}, errTrainRead
 	}
 	o, err := h.Isolation.Run(ctx, dir, append(trainCheckEnv(), "INTELLIGENCE_LAND_RANGE="+base+".."+head), c)
+	if err == nil && o.Name == c.Name && o.Run == c.Run && o.Result == GateTimeout && ctx.Err() == nil {
+		return GateOutcome{}, ErrTrainTimedOut
+	}
 	if err != nil || o.Name != c.Name || o.Run != c.Run || o.Result != GatePass && o.Result != GateFail ||
 		ctx.Err() != nil || !h.clean(ctx, dir, head) {
 		return GateOutcome{}, errTrainRead

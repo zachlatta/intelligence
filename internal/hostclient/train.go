@@ -69,6 +69,9 @@ type TrainResult struct {
 	Proof         *runner.TrainProof       `json:"proof,omitempty"`
 	Triage        *TrainTriage             `json:"triage,omitempty"`
 	Push          *runner.TrainPushReceipt `json:"push,omitempty"`
+	// Failure is a step that reached no verdict: time_limit (a rebuild or a check ran out of time) or
+	// no_verdict (triage could not tell which change fails). The server caps how often it repeats.
+	Failure string `json:"failure,omitempty"`
 }
 
 type TrainClaim struct {
@@ -286,12 +289,18 @@ func DecodeTrainResult(raw []byte, id string, a TrainArgs) (TrainResult, error) 
 		return TrainResult{}, errTrain
 	}
 	n := 0
-	for _, present := range []bool{r.Observation != nil, r.Plan != nil, r.Proof != nil, r.Triage != nil, r.Push != nil} {
+	for _, present := range []bool{r.Observation != nil, r.Plan != nil, r.Proof != nil, r.Triage != nil, r.Push != nil, r.Failure != ""} {
 		if present {
 			n++
 		}
 	}
 	if n != 1 || r.Build != nil && r.Plan == nil {
+		return TrainResult{}, errTrain
+	}
+	if r.Failure != "" {
+		if r.Failure == "time_limit" && (a.Op == "assemble" || a.Op == "test") || r.Failure == "no_verdict" && a.Op == "triage" {
+			return r, nil
+		}
 		return TrainResult{}, errTrain
 	}
 	switch a.Op {

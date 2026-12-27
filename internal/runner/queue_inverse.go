@@ -21,6 +21,16 @@ func changeBuildFailed(err error) bool {
 	return errors.As(err, &build) && build != nil && build.Outcome.Result == GateFail
 }
 
+// ErrTrainTimedOut is a release step that ran out of time: a rebuild of generated files, or a check
+// that could not reach a verdict. It is no verdict on a change; the server caps how often it repeats.
+var ErrTrainTimedOut = errors.New("a release step ran out of time")
+
+// TrainTimedOut says err is a step that ran out of time, as ErrTrainTimedOut or a build's timeout.
+func TrainTimedOut(err error) bool {
+	var build *BuildError
+	return errors.Is(err, ErrTrainTimedOut) || errors.As(err, &build) && build != nil && build.Outcome.Result == GateTimeout
+}
+
 // Invert a range as one tree change, including merges. Use the original
 // base's build instructions for both planning and recovery.
 func inverseRange(ctx context.Context, env []string, repo, root, base, tip, from, to string, policy migrationPolicy, isolation TrainIsolation) (string, []string, error) {
