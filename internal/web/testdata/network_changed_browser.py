@@ -1,14 +1,27 @@
-"""Drive the patched Playwright methods without changing the machine's network."""
+"""Drive the patched Playwright methods without changing the machine's network. Exit 77 skips."""
+import glob
 import io
 import sys
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from playwright.sync_api import BrowserContext, Error, Page, TimeoutError, sync_playwright
 
 CHANGED = "Page.goto: net::ERR_NETWORK_CHANGED at /example"
 ERROR_PAGE = "chrome-error://chromewebdata/"
+
+
+def cached_chromium():
+    for pat in [
+        Path.home() / ".cache" / "ms-playwright" / "chromium_headless_shell-*" / "chrome-headless-shell-*" / "chrome-headless-shell",
+        Path.home() / "Library" / "Caches" / "ms-playwright" / "chromium_headless_shell-*" / "chrome-headless-shell-*" / "chrome-headless-shell",
+    ]:
+        found = sorted(glob.glob(str(pat)))
+        if found:
+            return found[-1]
+    return None
 
 
 class NetworkChange(unittest.TestCase):
@@ -52,7 +65,10 @@ class NetworkChange(unittest.TestCase):
 
     def test_reload_returns_to_requested_page(self):
         with sync_playwright() as p:
-            browser = p.chromium.launch()
+            try:
+                browser = p.chromium.launch(executable_path=cached_chromium())
+            except Error as err:
+                self.skipTest(f"chromium unavailable: {err}")
             page = browser.new_page()
             page.goto(url)
             page.evaluate("document.body.textContent = 'old page'")
@@ -95,4 +111,8 @@ class NetworkChange(unittest.TestCase):
 
 if __name__ == "__main__":
     url = sys.argv.pop(1)
-    unittest.main(verbosity=2)
+    result = unittest.main(verbosity=2, exit=False).result
+    if not result.wasSuccessful():
+        sys.exit(1)
+    if result.skipped:
+        sys.exit(77)
