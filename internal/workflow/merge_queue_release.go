@@ -185,6 +185,10 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_requests WHERE account_id=$1 AND repo=$2 AND status='landing' AND handover IS NOT NULL AND train_id IS NULL)`, k.account, k.repo).Scan(&waiting); err != nil || !waiting {
 			return err
 		}
+		a, err := e.onlineHost(ctx, tx, k, a)
+		if err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, `INSERT INTO repo_merge_trains(account_id,repo,mode,state,host,release_phase,release_lane,created_at)
  VALUES($1,$2,'land','releasing',$3,'assembling',$4,$5)`, k.account, k.repo, a.host.Name, a.host.Rules.Lane, e.Now())
 		return err
@@ -549,7 +553,7 @@ func stopRelease(ctx context.Context, tx pgx.Tx, k queueRepo, why string, now ti
 	return err
 }
 
-func (e *Engine) trainOnline(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority) (bool, error) {
+func (e *Engine) trainOnline(ctx context.Context, tx trainReader, k queueRepo, a trainAuthority) (bool, error) {
 	if a.signer != nil && !a.bound(k, e.Version) {
 		return false, nil
 	}

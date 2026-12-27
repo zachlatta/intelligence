@@ -20,6 +20,9 @@ const MergeQueueReleaseKind = "merge_queue_release"
 // Leave room for JSONB expansion and the signed command envelope.
 const MaxTrainArgsBytes = 512 << 10
 
+// MaxTrainKeep bounds the releases of a host that are not over: far more than any host has.
+const MaxTrainKeep = 1000
+
 var errTrain = errors.New("invalid or unauthorized release command")
 var releaseDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -32,7 +35,12 @@ type TrainInspection struct {
 	Head       string             `json:"head,omitempty"`
 	Check      string             `json:"check,omitempty"`
 	Build      *runner.TrainBuild `json:"build,omitempty"`
+	// Keep is for clean: the checkouts of the releases that are not over.
+	Keep []string `json:"keep,omitempty"`
 }
+
+// only says i has nothing beyond what want has.
+func (i TrainInspection) only(want TrainInspection) bool { return reflect.DeepEqual(i, want) }
 
 type TrainArgs struct {
 	Protocol    int                `json:"protocol"`
@@ -141,20 +149,23 @@ func trainJSON(raw []byte, dst any) error {
 func (i TrainInspection) valid(t runner.TrainTarget) bool {
 	switch i.Kind {
 	case "current":
-		return i == (TrainInspection{Kind: i.Kind})
+		return i.only(TrainInspection{Kind: i.Kind})
 	case "member":
 		return runIDOK(i.RunID) && (i.Workspace != "") != (i.Generation > 0) && i.Generation >= 0 &&
-			len(i.Workspace) <= 512 && i.Base == "" && i.Head == "" && i.Check == "" && i.Build == nil
+			len(i.Workspace) <= 512 && i.only(TrainInspection{Kind: i.Kind, RunID: i.RunID, Workspace: i.Workspace, Generation: i.Generation})
 	case "contains":
-		return gitCommitSHARe.MatchString(i.Head) && i == (TrainInspection{Kind: i.Kind, Head: i.Head})
+		return gitCommitSHARe.MatchString(i.Head) && i.only(TrainInspection{Kind: i.Kind, Head: i.Head})
 	case "history":
 		return gitCommitSHARe.MatchString(i.Base) && gitCommitSHARe.MatchString(i.Head) &&
-			i == (TrainInspection{Kind: i.Kind, Base: i.Base, Head: i.Head})
+			i.only(TrainInspection{Kind: i.Kind, Base: i.Base, Head: i.Head})
 	case "check":
 		return gitCommitSHARe.MatchString(i.Head) && i.Check != "" && len(i.Check) <= 4096 &&
-			i == (TrainInspection{Kind: i.Kind, Head: i.Head, Check: i.Check})
+			i.only(TrainInspection{Kind: i.Kind, Head: i.Head, Check: i.Check})
 	case "range":
-		return validTrainBuild(t, i.Build) && i == (TrainInspection{Kind: i.Kind, Build: i.Build})
+		return validTrainBuild(t, i.Build) && i.only(TrainInspection{Kind: i.Kind, Build: i.Build})
+	case "clean":
+		return len(i.Keep) <= MaxTrainKeep && !slices.ContainsFunc(i.Keep, func(id string) bool { return !releaseDigest.MatchString(id) }) &&
+			i.only(TrainInspection{Kind: i.Kind, Keep: i.Keep})
 	}
 	return false
 }
@@ -308,7 +319,7 @@ func DecodeTrainResult(raw []byte, id string, a TrainArgs) (TrainResult, error) 
 	switch a.Op {
 	case "inspect":
 		if v := r.Observation; v != nil && !v.At.IsZero() && slices.Contains([]string{"pass", "fail", "unknown", "waiting"}, v.Result) &&
-			(gitCommitSHARe.MatchString(v.Head) || v.Result == "unknown" && v.Head == "") {
+			(gitCommitSHARe.MatchString(v.Head) || (v.Result == "unknown" || a.Inspect.Kind == "clean") && v.Head == "") {
 			return r, nil
 		}
 	case "assemble":

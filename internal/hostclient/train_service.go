@@ -124,6 +124,10 @@ func (s *TrainService) inspect(ctx context.Context, h *runner.GitHubTrain, i Tra
 		}
 	case "contains":
 		v.Head, err = h.ContainsPush(ctx, i.Head)
+	case "clean":
+		if err = h.Clean(ctx, i.Keep); errors.Is(err, runner.ErrTrainStuck) {
+			return TrainObservation{Result: "fail", At: time.Now().UTC()}
+		}
 	case "range":
 		if i.Build == nil {
 			err = errTrain

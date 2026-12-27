@@ -108,9 +108,14 @@ func (h GitHubTrain) CheckRange(ctx context.Context, b TrainBuild) error {
 	return nil
 }
 
-func (h GitHubTrain) detached(ctx context.Context, path, head string) error {
+// detached makes a checkout of head at path, in use until the function it returns is called.
+func (h GitHubTrain) detached(ctx context.Context, path, head string) (func(), error) {
 	if err := os.Mkdir(path, 0o700); err != nil {
-		return errTrainRead
+		return nil, errTrainRead
+	}
+	unlock, err := useCheckout(path)
+	if err != nil {
+		return nil, errTrainRead
 	}
 	local := h.local()
 	for _, args := range [][]string{
@@ -120,10 +125,11 @@ func (h GitHubTrain) detached(ctx context.Context, path, head string) error {
 	} {
 		if _, err := git(ctx, local.env(), path, args...); err != nil {
 			_ = os.RemoveAll(path)
-			return errTrainRead
+			unlock()
+			return nil, errTrainRead
 		}
 	}
-	return nil
+	return unlock, nil
 }
 
 func (h GitHubTrain) clean(ctx context.Context, path, head string) bool {
@@ -157,9 +163,11 @@ func (h GitHubTrain) Test(ctx context.Context, b TrainBuild) (TrainProof, error)
 	}
 	p := TrainProof{Head: b.Train.Tip, Base: b.Train.Base, Host: b.Host, Checkout: b.Checkout}
 	dir := filepath.Join(h.Dir, b.Checkout)
-	if err := h.detached(ctx, dir, p.Head); err != nil {
+	unlock, err := h.detached(ctx, dir, p.Head)
+	if err != nil {
 		return TrainProof{}, err
 	}
+	defer unlock()
 	// This attempt created the checkout exclusively. Only a completed
 	// receipt may keep it across retries of the same build.
 	recorded := false
@@ -198,10 +206,17 @@ func (h GitHubTrain) Triage(ctx context.Context, b TrainBuild, p TrainProof) (st
 			return false, errTrainRead
 		}
 		defer func() { _ = os.RemoveAll(dir) }()
+		held, err := useCheckout(dir)
+		if err != nil {
+			return false, errTrainRead
+		}
+		defer held()
 		path := filepath.Join(dir, "checkout")
-		if err := h.detached(ctx, path, head); err != nil {
+		unlock, err := h.detached(ctx, path, head)
+		if err != nil {
 			return false, err
 		}
+		defer unlock()
 		o, err := h.check(ctx, path, p.Base, head, b.Checks[n])
 		return o.Result == GateFail, err
 	}
@@ -264,6 +279,9 @@ func (h GitHubTrain) PushExact(ctx context.Context, intent TrainGrant, attempt i
 	valid := func() bool {
 		return p.Green(b) && h.matches(b, ".proof", []any{b, p}) && h.CheckRange(ctx, b) == nil &&
 			h.clean(ctx, filepath.Join(h.Dir, b.Checkout), intent.Tip)
+	}
+	if held, err := useCheckout(filepath.Join(h.Dir, b.Checkout)); err == nil {
+		defer held()
 	}
 	if valid() {
 		g, err := claim(ctx)

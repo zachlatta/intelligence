@@ -17,6 +17,7 @@ import (
 type trainSampling struct {
 	active  sync.Map
 	inspect sync.Map
+	cleaned sync.Map // by host: when its old checkouts were last asked to go
 	passes  sync.WaitGroup
 }
 
@@ -63,17 +64,25 @@ func (e *Engine) scheduleTrains(ctx context.Context, k queueRepo, a trainAuthori
 	if len(e.trains) == 0 || a.sampling == nil || a.lifetime == nil || a.workers == nil || a.lifetime.Err() != nil {
 		return nil
 	}
-	rows, err := e.p.Query(ctx, `SELECT id::text,release_phase FROM repo_merge_trains
+	if err := e.leaveLostHost(ctx, k, a); err != nil {
+		return err
+	}
+	e.cleanHosts(k, a)
+	rows, err := e.p.Query(ctx, `SELECT id::text,release_phase,host FROM repo_merge_trains
  WHERE account_id=$1 AND repo=$2 AND state='releasing' ORDER BY created_at,id`, k.account, k.repo)
 	if err != nil {
 		return err
 	}
-	type task struct{ ID, Phase string }
+	type task struct{ ID, Phase, Host string }
 	active, err := pgx.CollectRows(rows, pgx.RowToStructByPos[task])
 	if err != nil {
 		return err
 	}
-	start := func(id string, poll bool) {
+	start := func(id, host string, poll bool) {
+		a := a
+		if on, ok := a.on(host); ok {
+			a = on // a release stays with the host that has its checkout
+		}
 		key := trainSubject{k: k, id: id}
 		if _, busy := a.sampling.active.LoadOrStore(key, true); busy {
 			return
@@ -99,18 +108,18 @@ func (e *Engine) scheduleTrains(ctx context.Context, k queueRepo, a trainAuthori
 			}
 		})
 	}
-	next := ""
+	var next task
 	for _, t := range active {
 		switch t.Phase {
 		case "reserved", "pushing", "uncertain", "deploying", "watching":
-			start(t.ID, true)
+			start(t.ID, t.Host, true)
 		default:
-			if next == "" {
-				next = t.ID
+			if next.ID == "" {
+				next = t
 			}
 		}
 	}
-	start(next, false)
+	start(next.ID, next.Host, false)
 	return nil
 }
 
@@ -171,6 +180,10 @@ func (e *Engine) sampleMove(ctx context.Context, host, id string, train bool) (c
 	})
 	a, ok := e.trains[k]
 	if err != nil || !ok {
+		return ctx, err
+	}
+	a, err = e.onlineHost(ctx, e.p, k, a)
+	if err != nil {
 		return ctx, err
 	}
 	return e.sampleTrain(ctx, trainSubject{k: k, member: id}, a)

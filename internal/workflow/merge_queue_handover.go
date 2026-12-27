@@ -26,9 +26,17 @@ type trainAuthority struct {
 	lifetime context.Context // service lifetime, independent of a reconciliation pass
 	observe  func(context.Context, string, string) trainSample
 	host     runner.TrainHost
+	others   []trainBinding // the other hosts that may take a release over, in order
 	since    time.Time
 	head     func(context.Context, string) string                   // clean checkout, empty if unknown
 	probe    func(context.Context, string, string) (string, string) // observed commit and verdict
+}
+
+// trainBinding is one more host with its own release identity. It has the same repository, branch and
+// policy as the authority's first host, and differs in nothing else.
+type trainBinding struct {
+	host   runner.TrainHost
+	signer *fleet.TrainSigner
 }
 
 type handover struct {

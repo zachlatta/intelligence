@@ -29,8 +29,8 @@ func (a trainAuthority) destination(host string, member bool) *fleet.TrainSigner
 		return nil
 	}
 	if !member {
-		if a.signer.Target.Host == host {
-			return a.signer
+		if b, ok := a.on(host); ok {
+			return b.signer
 		}
 		return nil
 	}
@@ -412,7 +412,7 @@ func (e *Engine) ClaimTrain(ctx context.Context, account int64, host, command st
 	}
 	arg, err := hostclient.DecodeTrainArgs(c.Args)
 	k := queueRepo{account, arg.Target.Repo}
-	a := e.trains[k]
+	a, _ := e.trains[k].on(host)
 	if err != nil || arg.Op != "push" || a.signer == nil || !a.bound(k, e.Version) || a.signer.Target != arg.Target ||
 		claim.Digest != arg.Digest() || claim.Lease != arg.Lease {
 		return empty, ErrNotFound
@@ -436,7 +436,7 @@ func (e *Engine) ReleaseBundleURL(ctx context.Context, account int64, host, comm
 	}
 	arg, err := hostclient.DecodeTrainArgs(c.Args)
 	k := queueRepo{account, arg.Target.Repo}
-	a := e.trains[k]
+	a, _ := e.trains[k].on(host)
 	if err != nil || arg.Op != "assemble" || !a.bound(k, e.Version) || a.signer == nil || a.signer.Target != arg.Target {
 		return "", ErrNotFound
 	}

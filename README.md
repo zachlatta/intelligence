@@ -6483,6 +6483,15 @@ under verification during deployment and the watch. Observation gaps restart the
 A failure stops the queue and holds the lease for owner review. See the queue settings API
 for recovery. A successful watch closes the train and releases the lease.
 
+A release is prepared on one host. When that host drains, is archived or has not been heard from for
+five minutes, and another allowed host is online, the release ends there (`restarted`) and its
+changes, still in line, are assembled and tested again in full on the other one. With no other host
+it waits. A release that was sent stays with its host and keeps its lease.
+
+About every ten minutes the server has each release host remove the checkouts of releases that are
+over, naming the ones to keep. The host also keeps a checkout one of its commands is using and
+anything newer than 30 minutes, and never removes the record of a push (`send-<lease>`).
+
 The queue tells the runs. When its release's watch passes or fails, or the release leaves a change
 out, that change's orchestrator is woken with the outcome, the reason and what to do next. The runs
 whose changes go on without it hear that it is out, and the other runs on the repository hear once
