@@ -18,10 +18,29 @@ import (
 // alpha-bot in a turn of host-1's.
 func commsDemo(t *testing.T) (h http.Handler, turn string, host map[string]string) {
 	t.Helper()
+	return commsDemoOf(t, "")
+}
+
+// commsDemoInBothChats runs fn with a commsDemo of its own for each kind of main chat: only the owner's
+// (ownerMain on), and one chat for all (off).
+func commsDemoInBothChats(t *testing.T, fn func(t *testing.T, h http.Handler, turn string, host map[string]string, on bool)) {
+	t.Helper()
+	for _, on := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ownerMain=%t", on), func(t *testing.T) {
+			t.Parallel()
+			h, turn, host := commsDemoOf(t, fmt.Sprintf(`,"ownerMain":%t`, on))
+			fn(t, h, turn, host, on)
+		})
+	}
+}
+
+// commsDemoOf is commsDemo with bots made with settings too, more of the JSON that creates one.
+func commsDemoOf(t *testing.T, settings string) (h http.Handler, turn string, host map[string]string) {
+	t.Helper()
 	h, _ = dbServer(t)
 	ts := h.(*testServer)
 	for _, slug := range []string{"alpha-bot", "beta-bot"} {
-		body := fmt.Sprintf(`{"slug":%q,"name":%q,"provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`, slug, slug)
+		body := fmt.Sprintf(`{"slug":%q,"name":%q,"provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"%s}`, slug, slug, settings)
 		if rec := call(t, h, http.MethodPost, "/api/bots", body, sameOriginFetch); rec.Code != http.StatusCreated {
 			t.Fatalf("create = %d %s", rec.Code, rec.Body)
 		}
@@ -301,26 +320,80 @@ func TestChannelsPagesAndStream(t *testing.T) {
 	}
 }
 
-// A topic that waits on the owner is one row of Needs you, whatever is posted in it, with where it is read.
+// A topic that waits on the owner is one row of Needs you, whatever is posted in it, with where it is read: the
+// topic's own, with every question, or with a main chat for the owner the open question's, which counts the next
+// and opens that chat. The next comes up once the first is answered.
 func TestNeedsYouHasATopicThatWaits(t *testing.T) {
 	t.Parallel()
-	h, turn, host := commsDemo(t)
-	for _, text := range []string{"@owner may I restart it?", "@owner still waiting"} {
-		if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/comms/post", `{"channel":"general","topic":"Restart","text":"`+text+`","new":true,"kind":"money"}`, host); rec.Code != http.StatusCreated {
-			t.Fatalf("post = %d %s", rec.Code, rec.Body)
+	commsDemoInBothChats(t, func(t *testing.T, h http.Handler, turn string, host map[string]string, on bool) {
+		ts := h.(*testServer)
+		var id string
+		for _, text := range []string{"@owner may I restart it?", "@owner still waiting"} {
+			rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/comms/post", `{"channel":"general","topic":"Restart","text":"`+text+`","new":true,"kind":"money"}`, host)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("post = %d %s", rec.Code, rec.Body)
+			}
+			var p bot.CommsPosted
+			decodeBotBody(t, rec.Body.Bytes(), &p)
+			id = p.Topic.ID
 		}
+		needs, err := readNeedsYou(t.Context(), ts.d.Owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if on {
+			first := wantTopicsDecision(t, ts, needs, "Restart: @owner may I restart it?", "@owner may I restart it?", 1)
+			if rec := call(t, h, http.MethodPost, "/api/bots/alpha-bot/messages", `{"text":"Yes, now.","postId":"`+first.ID+`"}`, sameOriginFetch); rec.Code != http.StatusCreated {
+				t.Fatalf("answer = %d %s", rec.Code, rec.Body)
+			}
+			if err := ts.srv.botEngine.Pass(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if needs, err = readNeedsYou(t.Context(), ts.d.Owner); err != nil {
+				t.Fatal(err)
+			}
+			if second := wantTopicsDecision(t, ts, needs, "Restart: @owner still waiting", "@owner still waiting", 0); second.ID == first.ID {
+				t.Fatalf("the first is asked again: %+v", second)
+			}
+		} else if len(needs.Items) != 1 || needs.Items[0].Kind != "topic" || needs.Items[0].Link != "/bots/channels/general/"+id || !strings.Contains(needs.Items[0].Text, "alpha-bot: @owner may I restart it?") || !strings.Contains(needs.Items[0].Text, "alpha-bot: @owner still waiting") {
+			t.Fatalf("needs you = %+v", needs)
+		}
+		ownerPosts(t, h, "/api/comms/topics/"+id+"/messages", `{"text":"Yes."}`)
+		if needs, err = readNeedsYou(t.Context(), ts.d.Owner); err != nil || len(needs.Items) != 0 {
+			t.Fatalf("answered, still needs you: %+v (%v)", needs, err)
+		}
+		wantTopicsRecords(t, ts, id, "answered answered")
+	})
+}
+
+// wantTopicsDecision is the only row of needs: alpha-bot's open question of a topic, shown as text, with more behind
+// it. It has no link of its own, as the page then opens its bot's chat: that is the main one, where the post has
+// the whole question.
+func wantTopicsDecision(t *testing.T, ts *testServer, needs needsYou, text, question string, more int) needsYouRow {
+	t.Helper()
+	if len(needs.Items) != 1 {
+		t.Fatalf("needs you = %+v, want one row", needs)
 	}
-	needs, err := readNeedsYou(t.Context(), h.(*testServer).d.Owner)
-	if err != nil {
-		t.Fatal(err)
+	row := needs.Items[0]
+	if row.Kind != "decision" || row.Action != "answer_post" || row.Asker != "alpha-bot" || row.Text != text || row.Waiting != more {
+		t.Fatalf("row = %+v, want the decision %q and %d more", row, text, more)
 	}
-	if len(needs.Items) != 1 || needs.Items[0].Kind != "topic" || !strings.HasPrefix(needs.Items[0].Link, "/bots/channels/general/") || !strings.Contains(needs.Items[0].Text, "alpha-bot: @owner may I restart it?") || !strings.Contains(needs.Items[0].Text, "alpha-bot: @owner still waiting") {
-		t.Fatalf("needs you = %+v", needs)
+	main := needsValue[string](t, ts.d, `SELECT h.id::text FROM bot_threads h JOIN bots b ON b.id = h.bot_id WHERE b.slug = 'alpha-bot' AND h.is_default`)
+	if row.Link != "" || row.BotID == "" || row.ThreadID != main {
+		t.Errorf("row = %+v, want it to open the main chat %s", row, main)
 	}
-	id := strings.TrimPrefix(needs.Items[0].Link, "/bots/channels/general/")
-	ownerPosts(t, h, "/api/comms/topics/"+id+"/messages", `{"text":"Yes."}`)
-	if needs, err = readNeedsYou(t.Context(), h.(*testServer).d.Owner); err != nil || len(needs.Items) != 0 {
-		t.Fatalf("answered, still needs you: %+v (%v)", needs, err)
+	if body := needsValue[string](t, ts.d, `SELECT coalesce((SELECT m.body FROM bot_owner_posts o JOIN bot_messages m ON m.id = o.message_id
+		WHERE o.id = $1 AND m.thread_id = $2), '')`, row.ID, main); !strings.HasSuffix(body, "\n\n"+question) {
+		t.Errorf("the main chat has %q, want the whole of %q", body, question)
+	}
+	return row
+}
+
+// wantTopicsRecords checks the status of each question that the topic asked, oldest first.
+func wantTopicsRecords(t *testing.T, ts *testServer, topic, want string) {
+	t.Helper()
+	if got := needsValue[string](t, ts.d, `SELECT coalesce(string_agg(status, ' ' ORDER BY topic_message_id), '') FROM bot_owner_posts WHERE topic_id = $1`, topic); got != want {
+		t.Errorf("its questions are %q, want %q", got, want)
 	}
 }
 
