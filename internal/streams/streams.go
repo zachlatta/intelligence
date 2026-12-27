@@ -53,6 +53,15 @@ func (s *Tracker) End() {
 	}
 }
 
+// EndOpen cancels every open stream's context; those that start later go on.
+func (s *Tracker) EndOpen() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for w := range s.open {
+		w.cancel()
+	}
+}
+
 // Wait returns once no stream's handler is running, or with ctx's error when it ends first.
 func (s *Tracker) Wait(ctx context.Context) error {
 	s.mu.Lock()

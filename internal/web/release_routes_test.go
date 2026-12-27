@@ -996,6 +996,34 @@ func TestReleaseLands(t *testing.T) {
 	}
 }
 
+// A server told to stop goes on answering until the next one has the requests, but starts nothing more of
+// a release: that is the next server's.
+func TestReleaseWorkEndsBeforeTheServerDoes(t *testing.T) {
+	t.Parallel()
+	lifetime, end := context.WithCancel(context.Background())
+	defer end()
+	g := newPushRig(t, func(c *Config) { c.Releases.Lifetime = lifetime })
+	g.turnOn()
+	g.host()
+	g.approved()
+	if err := g.handOver(); err != nil {
+		t.Fatal(err)
+	}
+	end()
+	g.tick()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if err := g.wf.WaitReleases(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.one("SELECT count(*)::text FROM repo_merge_trains WHERE release_phase IS NOT NULL"); got != "0" {
+		t.Fatalf("a server that stops started %s releases", got)
+	}
+	if rec := get(t, g.h, "/queue", nil); rec.Code != http.StatusOK {
+		t.Fatalf("it answers /queue with %d", rec.Code)
+	}
+}
+
 // TestReleaseNothingOutsideLand: in shadow, off, and stopped, a server that is set up for releases opens no
 // key, makes no token, pushes nothing and has no release routes.
 func TestReleaseNothingOutsideLand(t *testing.T) {

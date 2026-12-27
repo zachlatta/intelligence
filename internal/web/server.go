@@ -28,6 +28,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/gatewayhealth"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
+	"github.com/zachlatta/intelligence/internal/lead"
 	"github.com/zachlatta/intelligence/internal/pdwtokens"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/schedule"
@@ -61,8 +62,14 @@ type Config struct {
 	WorkflowScheduleInterval time.Duration
 	// VoiceMemoInterval is how often PDW's voice memo feed is read (default voicememo.Interval).
 	VoiceMemoInterval time.Duration
-	// Context is the server's lifetime: its listener for fleet changes stops when it ends. Default: never.
-	Context    context.Context
+	// Context is how long the server answers: its listener for fleet changes stops when it ends. Default: never.
+	Context context.Context
+	// Lead has one server at a time do the background work (New adds it, with Do) while a deploy has
+	// two running, and answers GET /readyz. Its owner runs it. Nil: this server does the work, until
+	// Context ends, and is always ready.
+	Lead *lead.Lead
+	// Work is more background work for whichever server leads.
+	Work       []func(context.Context)
 	Version    string        // the deployed commit, shown on every page and by /healthz
 	DB         *pgxpool.Pool // the app's database, migrated (db.Migrate)
 	Readonly   *pgxpool.Pool // the same database as the read-only role (db.EnsureReadonlyRole)
@@ -269,7 +276,7 @@ func New(cfg Config) http.Handler {
 	return newHandler(cfg, true)
 }
 
-// NewServer is New, and what waits for the work of releases once cfg.Context has ended. Call that after
+// NewServer is New, and what waits for the work of releases once its lifetime has ended. Call that after
 // the hosts' streams have ended too: a host's last message can start more of it.
 func NewServer(cfg Config) (http.Handler, func(context.Context) error) {
 	h, a := newHandlerApp(cfg, true)
@@ -370,12 +377,15 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		}
 	}
 	a.bindReleases(cfg) // before any request or background work
-	if cfg.DB != nil {
-		ctx, cancel := context.WithTimeout(cfg.Context, 10*time.Second)
-		if err := a.wf.RefreshReleaseStatuses(ctx); err != nil {
+	observeReleases := func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := a.wf.RefreshReleaseStatuses(ctx); err != nil && ctx.Err() != context.Canceled {
 			log.Printf("initial merge queue release status: %v", err)
 		}
-		cancel()
+	}
+	if cfg.DB != nil && cfg.Lead == nil {
+		observeReleases(cfg.Context)
 	}
 	a.schedules = &schedule.Service{DB: cfg.DB, Engine: a.wf, Now: cfg.Now, Started: a.kickQueue}
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
@@ -426,57 +436,71 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	if cfg.WorkflowContainerRuntime {
 		a.sched.Launch = a.wf.LaunchContainer
 	}
+	// the background work of whichever server leads: each ends with its context
+	work := slices.Clone(cfg.Work)
+	do := func(w func(context.Context)) { work = append(work, w) }
+	if cfg.DB != nil && cfg.Lead != nil {
+		do(observeReleases) // not before: the hosts' streams are on the server that leads, so another sees none
+	}
 	if workers {
 		// requests leave their queue passes and follow-up work to the background, so they answer
 		// as soon as their own change commits
 		a.queueKicks = make(chan struct{}, 1)
 		go a.runQueueKicks(cfg.Context, a.startQueued)
 		a.wf.Deferred = a.background
-		go a.wf.RunQueue(cfg.Context, cfg.QueueInterval)
+		do(func(ctx context.Context) { a.wf.RunQueue(ctx, cfg.QueueInterval) })
 		// V2 container runs: placed on their pool's hosts, and again when a host is lost. V1 runs
 		// and paseo hosts are the queue's.
-		go a.sched.Run(cfg.Context, cfg.SchedulerInterval)
-		go a.schedules.Run(cfg.Context, cfg.WorkflowScheduleInterval) // workflow schedules: fires their due slots
-		go a.botEngine.Run(cfg.Context, cfg.BotInterval)              // bots: routines, turns and their reconciliation
-		go a.wf.RunStartRetries(cfg.Context)
-		go a.wf.RunLandingPlaces(cfg.Context)
-		go a.wf.RunStallWatchdog(cfg.Context)
-		go a.wf.RunInterruptionRecovery(cfg.Context)
-		go a.wf.RunModelQuotaWatcher(cfg.Context)
-		go a.wf.RunSecretPurge(cfg.Context)
+		do(func(ctx context.Context) { a.sched.Run(ctx, cfg.SchedulerInterval) })
+		do(func(ctx context.Context) { a.schedules.Run(ctx, cfg.WorkflowScheduleInterval) }) // workflow schedules: fires their due slots
+		do(func(ctx context.Context) { a.botEngine.Run(ctx, cfg.BotInterval) })              // bots: routines, turns and their reconciliation
+		do(a.wf.RunStartRetries)
+		do(a.wf.RunLandingPlaces)
+		do(a.wf.RunStallWatchdog)
+		do(a.wf.RunInterruptionRecovery)
+		do(a.wf.RunModelQuotaWatcher)
+		do(a.wf.RunSecretPurge)
 		if cfg.SecretBox != nil {
-			go a.broker.Run(cfg.Context, time.Minute) // the only refresher of the broker's logins
+			do(func(ctx context.Context) { a.broker.Run(ctx, time.Minute) }) // the only refresher of the broker's logins
 		}
-		go a.runCreds.Run(cfg.Context, time.Minute, log.Printf) // revokes idle and hard-expired run credentials
+		do(func(ctx context.Context) { a.runCreds.Run(ctx, time.Minute, log.Printf) }) // revokes idle and hard-expired run credentials
 		// one push for each scope the gateway refused for being over its token cap
 		budgets := &gatewaybudget.Notifier{DB: cfg.DB, Now: cfg.Now}
 		if a.push != nil {
 			budgets.Push = a.push
 		}
-		go budgets.Run(cfg.Context, time.Minute)
+		do(func(ctx context.Context) { budgets.Run(ctx, time.Minute) })
 		// one alert per dependent account when the gateway's heartbeat goes stale, one when it is back
 		gwHealth := &gatewayhealth.Watcher{DB: cfg.DB, Now: cfg.Now}
 		if a.push != nil {
 			gwHealth.Push = a.push
 		}
-		go gwHealth.Run(cfg.Context, time.Minute)
+		do(func(ctx context.Context) { gwHealth.Run(ctx, time.Minute) })
 		if a.pdwTokens != nil {
-			go a.pdwTokens.Run(cfg.Context, time.Minute) // expires and revokes hosts' PDW tokens
+			do(func(ctx context.Context) { a.pdwTokens.Run(ctx, time.Minute) }) // expires and revokes hosts' PDW tokens
 		}
 		if a.devboxRec != nil {
-			go a.devboxRec.Run(cfg.Context)
+			do(func(ctx context.Context) {
+				a.devboxRec.Run(ctx)
+				// the next server resumes these boxes at once, not when their leases run out
+				if !a.devboxRec.Drain(5 * time.Second) {
+					log.Print("devbox: some provisioning did not hand over in time; the next server resumes it once its lease runs out")
+				}
+			})
 		}
 		if a.devboxDet != nil {
-			go a.devboxDet.Run(cfg.Context)
+			do(a.devboxDet.Run)
 		}
-		watch := &hostwatch.Watcher{DB: cfg.DB, Notify: cfg.HostAlerts, Push: a.wf.Push, Account: cfg.PDWAccount, Location: cfg.NotifyLocation,
-			Started: cfg.Now(), Now: cfg.Now}
-		go watch.Run(cfg.Context)
+		do(func(ctx context.Context) {
+			watch := &hostwatch.Watcher{DB: cfg.DB, Notify: cfg.HostAlerts, Push: a.wf.Push, Account: cfg.PDWAccount, Location: cfg.NotifyLocation,
+				Started: cfg.Now(), Now: cfg.Now} // hosts come to a server as it starts to lead
+			watch.Run(ctx)
+		})
 	}
 	if cfg.PDWURL != "" && cfg.PDWKey != "" && cfg.PDWAccount != "" {
 		voice := &voicememo.Service{DB: cfg.DB, Engine: a.wf, URL: cfg.PDWURL, Key: cfg.PDWKey, Username: cfg.PDWAccount, Interval: cfg.VoiceMemoInterval}
 		if workers {
-			go voice.Run(cfg.Context)
+			do(voice.Run)
 		}
 	}
 	if cfg.Google != nil && cfg.EmailKey != nil {
@@ -486,7 +510,16 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 			interval = email.Interval
 		}
 		if workers {
-			go a.mail.Run(cfg.Context, interval)
+			do(func(ctx context.Context) { a.mail.Run(ctx, interval) })
+		}
+	}
+	if workers {
+		for _, w := range work {
+			if cfg.Lead != nil {
+				cfg.Lead.Do(w)
+			} else {
+				go w(cfg.Context)
+			}
 		}
 	}
 	if cfg.SeedWorkflows {
@@ -496,6 +529,12 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
+		if cfg.Lead != nil {
+			if st := cfg.Lead.State(); st == lead.Aside || st == lead.Left {
+				writeJSONStatus(w, http.StatusServiceUnavailable, map[string]string{"status": st.String(), "version": cfg.Version})
+				return
+			}
+		}
 		if err := cfg.DB.Ping(ctx); err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -780,8 +819,26 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		// and says that it is the app's own, a redirect and a 404 for an unknown address included: sw.js and
 		// the Android app (RestartPolicy) take a 404 or 5xx without this for a proxy's, while the server is away
 		w.Header().Set("X-Intelligence-App", "1")
+		// the proxy asks a few times a second: not timed, and without the database
+		if r.URL.Path == "/readyz" {
+			readyz(cfg, w)
+			return
+		}
 		served.ServeHTTP(w, r)
 	}), a
+}
+
+// readyz answers 200 from the server that requests go to: the one that leads (Config.Lead).
+func readyz(cfg Config, w http.ResponseWriter) {
+	st, status := lead.Leading, http.StatusOK
+	if cfg.Lead != nil {
+		st = cfg.Lead.State()
+	}
+	if st != lead.Leading {
+		status = http.StatusServiceUnavailable
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSONStatus(w, status, map[string]string{"status": st.String(), "version": cfg.Version})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

@@ -44,7 +44,7 @@ func TestServeUntilReturnsPromptlyWithStreamsOpen(t *testing.T) {
 	defer sigterm()
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	served := make(chan error, 1)
-	go func() { served <- serveUntil(ctx, srv, ln, 10*time.Second) }()
+	go func() { served <- serveUntil(ctx, srv, ln, drainAlone, nil) }()
 	base := "http://" + ln.Addr().String()
 
 	resp, err := http.Get(base + "/events")
@@ -113,7 +113,7 @@ func TestReleasesAreWaitedForOnlyAfterTheStreams(t *testing.T) {
 			ctx, sigterm := context.WithCancel(t.Context())
 			defer sigterm()
 			served := make(chan error, 1)
-			go func() { served <- serveUntil(ctx, srv, ln, 200*time.Millisecond) }()
+			go func() { served <- serveUntil(ctx, srv, ln, 200*time.Millisecond, nil) }()
 			conn, _, err := websocket.Dial(t.Context(), "ws://"+ln.Addr().String(), nil)
 			if err != nil {
 				t.Fatal(err)

@@ -40,6 +40,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/zachlatta/intelligence/internal/agylease"
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/capacity"
@@ -54,6 +56,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/gitcredential"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
+	"github.com/zachlatta/intelligence/internal/lead"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/pdwtokens"
 	"github.com/zachlatta/intelligence/internal/probe"
@@ -765,7 +768,9 @@ func serve(ctx context.Context) error {
 		return fmt.Errorf("DATABASE_URL: %w", err)
 	}
 	defer owner.Close()
-	if err := db.Migrate(ctx, owner); err != nil {
+	leads := lead.New(owner)
+	defer leads.Close()
+	if err := migrate(ctx, owner, leads); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 	if err := db.EnsureReadonlyRole(ctx, owner, c.ReadonlyRole, c.ReadonlyPassword); err != nil {
@@ -801,6 +806,9 @@ func serve(ctx context.Context) error {
 	}
 	// request timing (http_requests) runs until the server has drained, then writes what is left
 	timed := timing.New(owner, timing.QueueSize)
+	// SIGTERM ends the background work at once, but requests go on until the next server has them
+	answering, stopAnswering := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopAnswering()
 	timingCtx, stopTiming := context.WithCancel(context.WithoutCancel(ctx))
 	timingDone := make(chan struct{})
 	go func() { timed.Run(timingCtx, timing.FlushEvery); close(timingDone) }()
@@ -812,7 +820,9 @@ func serve(ctx context.Context) error {
 	if err := releases.addMembers(ctx, owner); err != nil {
 		return fmt.Errorf("release hosts: %w", err)
 	}
-	handler, waitReleases := web.NewServer(web.Config{Context: ctx, Version: v, DB: owner, Readonly: ro, BinDir: c.BinDir,
+	releaseConfig := releases.config(c.BrokerSocket)
+	releaseConfig.Lifetime = ctx // the next server goes on with each release, as with the rest of the background work
+	handler, waitReleases := web.NewServer(web.Config{Context: answering, Lead: leads, Version: v, DB: owner, Readonly: ro, BinDir: c.BinDir,
 		AssemblyAIKey: c.AssemblyAIKey, DictationKeyterms: c.DictationKeyterms, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmbedSigningKey: []byte(c.EmbedSigningKey), EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
 		OutlinerURL: c.OutlinerURL, PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 		HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
@@ -824,24 +834,57 @@ func serve(ctx context.Context) error {
 		GatewayDefaultCapTokens: c.GatewayDefaultCapTokens, RuntimeImagePublishers: c.RuntimeImagePublishers,
 		RunCheckpoints: c.RunCheckpoints, GitCredentials: gitCredentials(c.BrokerSocket),
 		SecretRequests: secretRequests(c.BrokerSocket), GitHubAccess: githubAccess(c.BrokerSocket), SeedWorkflows: true,
-		Releases: releases.config(c.BrokerSocket)})
+		Releases: releaseConfig,
+		Work:     []func(context.Context){func(ctx context.Context) { pruneHosts(ctx, fleet.New(owner)) }}})
 	srv := &http.Server{
 		Addr:              addr(os.Getenv),
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	go pruneHosts(ctx, fleet.New(owner))
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
 		return err
 	}
 	log.Printf("intelligence %s listening on %s; read-only SQL contract holds", v, srv.Addr)
-	err = endReleases(serveUntil(ctx, srv, ln, 10*time.Second), 5*time.Second, waitReleases)
-	if c.DevboxReconciler != nil && ctx.Err() != nil && !c.DevboxReconciler.Drain(5*time.Second) {
-		log.Print("devbox: some provisioning did not hand over in time; the next server resumes it once its lease runs out")
-	}
-	return err
+	go leads.Run(ctx)
+	return endReleases(serveUntil(ctx, srv, ln, drainAlone, leads), 5*time.Second, waitReleases)
 }
+
+// migrate brings the database up to date. While another server answers on it, each migration may
+// hold its locks only briefly (db.MigrateBeside); one marked `-- deploy: restart` has that server
+// step aside first, and nothing answers until this one does.
+func migrate(ctx context.Context, owner *pgxpool.Pool, leads *lead.Lead) error {
+	restart, err := db.PendingRestart(ctx, owner)
+	if err != nil {
+		return err
+	}
+	if len(restart) > 0 {
+		log.Printf("migrate: the server that answers steps aside for %s", strings.Join(restart, ", "))
+		bounded, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		if err := leads.TakeOver(bounded); err != nil {
+			return err
+		}
+		return db.Migrate(ctx, owner)
+	}
+	beside, err := lead.Other(ctx, owner)
+	if err != nil {
+		return err
+	}
+	if beside {
+		return db.MigrateBeside(ctx, owner)
+	}
+	return db.Migrate(ctx, owner)
+}
+
+const (
+	// drainAlone is how long a server that stops waits for requests under way when no other took
+	// over: callers wait for the next one to start.
+	drainAlone = 10 * time.Second
+	// drainHandedOver is that when another server answers already, so nobody waits. The container's
+	// stop grace period must cover it and the handover (deploy/proxy/README.md).
+	drainHandedOver = 30 * time.Second
+)
 
 // errStillServing: the server stopped, and some requests or streams had not ended by its timeout.
 var errStillServing = errors.New("some requests or streams did not end in time")
@@ -865,19 +908,27 @@ func endReleases(served error, limit time.Duration, wait func(context.Context) e
 	return nil
 }
 
-// serveUntil serves srv on ln until ctx ends (SIGTERM), then shuts it down within timeout. The
-// long-lived streams (browsers' event streams, hosts' WebSocket streams) end as shutdown starts,
-// so it waits only for ordinary requests in flight, and a deploy's `docker stop` takes about a
-// second, not the whole timeout. Hosts reconnect to the new server on their own; browsers'
-// EventSources do too. It returns nil only when every request and stream has ended, and else
-// errStillServing.
-func serveUntil(ctx context.Context, srv *http.Server, ln net.Listener, timeout time.Duration) error {
+// serveUntil serves srv on ln until ctx ends (SIGTERM). It goes on answering until the next server
+// leads and the proxy in front sends requests there (leads.Handover), if there is one, and only then
+// closes the listener. The long-lived streams (browsers' event streams, hosts' WebSocket streams) end
+// as that shutdown starts, so they reconnect to the next server, and it waits only for ordinary
+// requests in flight: for at most alone, or drainHandedOver when the next server answers. It returns
+// nil only when every request and stream has ended, and else errStillServing. leads is nil for a server
+// that is always alone.
+func serveUntil(ctx context.Context, srv *http.Server, ln net.Listener, alone time.Duration, leads *lead.Lead) error {
 	var open streams.Tracker
 	srv.Handler = open.Wrap(srv.Handler)
 	srv.RegisterOnShutdown(open.End)
+	if leads != nil {
+		leads.OnAside(open.EndOpen)
+	}
 	drained := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
+		timeout := alone
+		if leads != nil && leads.Handover() {
+			timeout = drainHandedOver
+		}
 		shutdown, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		err := srv.Shutdown(shutdown)
@@ -1513,10 +1564,11 @@ func newUpdater(c hostSettings, current string) (*hostclient.Updater, error) {
 
 // addr is the listen address: all interfaces on $PORT, default 8080.
 func addr(getenv func(string) string) string {
-	if p := getenv("PORT"); p != "" {
-		return ":" + p
+	port := getenv("PORT")
+	if port == "" {
+		port = "8080"
 	}
-	return ":8080"
+	return net.JoinHostPort(getenv("LISTEN_HOST"), port) // LISTEN_HOST: one address; default all
 }
 
 // version is the commit this binary was built from (buildCommit), else Coolify's SOURCE_COMMIT, else

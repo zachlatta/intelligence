@@ -136,6 +136,21 @@ a malformed name or any other file in the directory (`x.SQL`, `x.sql.orig`, note
 and stops the server. Files and directories whose names start with `.` or `_` are ignored by Go
 embed and are not checked or applied.
 
+A deploy starts the new server, which migrates, while the old one still answers. So a migration must
+leave the running server working: only add, and hold no lock for long; otherwise mark it. Adding a
+table, a column (nullable or with a constant default) or an index on a small table is fine. Dropping or
+renaming what the old version uses, tightening a constraint, or rewriting or indexing one of the
+largest tables is not, nor is anything the check cannot judge. Add a mark, on a line of its own:
+
+- `-- deploy: restart (why)`: the old server stops answering before the migration runs, and callers
+  get a "restarting" answer until the new one is up (`deploy/proxy/README.md`). Always safe.
+- `-- deploy: overlap (why)`: the check is wrong about this one, and the old server can live with it.
+
+`make preflight` refuses a new migration that breaks the rule and has no mark
+(`runner.OverlapProblems`). When the server migrates beside another, each migration also waits
+at most a second at a time for a lock and is undone if it takes over ten seconds (`db.MigrateBeside`);
+the new server then stops, and the old one goes on.
+
 Each account reads only its own rows, and Postgres enforces it, not the app: every table has
 row-level security, and every view is `security_invoker`, so it reads as whoever queries it. A
 policy or view reads the account as `(SELECT current_account_id())`, never a bare

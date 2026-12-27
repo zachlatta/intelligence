@@ -6,7 +6,7 @@
 ## Routes
 
 Every page and read route needs a signed-in account and shows only its own hosts: a page sends a
-browser that is not signed in to `/login`, and an API route answers 401. Only `/healthz`, `/login`, `/bots-shell`,
+browser that is not signed in to `/login`, and an API route answers 401. Only `/healthz`, `/readyz`, `/login`, `/bots-shell`,
 the account and enrollment routes, the host binaries and the streams (with a host key) are open.
 
 Only Intelligence's own pages may frame a page, `/login` and `/bots-shell` included
@@ -745,6 +745,8 @@ origin (another site's request is refused with 403), and those with a body must 
   its emails stay).
 - `GET /healthz`: `{"status":"ok","version":"<commit>","database":"ok"}`, 503 when the database is
   unreachable.
+- `GET /readyz`: `{"status":"leading","version":"<commit>"}` from the server that requests go to; 503, with `standby`,
+  `aside` or `left`, from one that another replaces or that is about to replace one (see [Deploy](configuration-and-deploy.md#deploy)).
 
 Pages read through SQL and write through the API (see `AGENTS.md`).
 

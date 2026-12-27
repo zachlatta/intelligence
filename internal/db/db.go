@@ -81,6 +81,11 @@ func migrationDir() fs.FS {
 // sorts. A file that sorts before ones already applied (an older timestamp merged from a parallel
 // branch) is applied, not refused: parallel branches produce exactly that.
 func migrateFrom(ctx context.Context, p *pgxpool.Pool, dir fs.FS) error {
+	return migrateWithin(ctx, p, dir, 0)
+}
+
+// migrateWithin is migrateFrom, with each migration limited to limit (apply).
+func migrateWithin(ctx context.Context, p *pgxpool.Pool, dir fs.FS, limit time.Duration) error {
 	names, err := migrationNames(dir)
 	if err != nil {
 		return err
@@ -119,14 +124,7 @@ func migrateFrom(ctx context.Context, p *pgxpool.Pool, dir fs.FS) error {
 		if err != nil {
 			return err
 		}
-		err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, string(sql)); err != nil {
-				return err
-			}
-			_, err := tx.Exec(ctx, "INSERT INTO schema_migrations (version) VALUES ($1)", version)
-			return err
-		})
-		if err != nil {
+		if err := apply(ctx, conn, version, string(sql), limit); err != nil {
 			return fmt.Errorf("migration %s: %w", version, err)
 		}
 		applied[version] = true

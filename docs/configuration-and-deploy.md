@@ -172,6 +172,7 @@ Server:
   (its `BROKER_DATABASE_URL`). The server creates or updates that role (name and password from the
   URL) as a member of `intelligence_secret_broker` on every start (Secret broker (V2), above).
 - `PORT`: listen port, default `8080`.
+- `LISTEN_HOST`: optional; the one address to listen on, default all.
 - `HOST_BINARIES`: where the host binaries are; default `/usr/local/share/intelligence/host`.
 - `WORKFLOW_CONTAINER_RUNTIME`: optional (V2); `on` lets a workflow with `"runtime": "v2"` start
   runs, each in its own run container placed by the pool scheduler (V2 workflow runs); unset or
@@ -415,12 +416,21 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
 - Server: Coolify builds the `Dockerfile` (with the commit as `SOURCE_COMMIT`) and redeploys on
   every push to `main`. The build type-checks, checks the bundles and compiles the release binaries,
   and runs no tests; it reuses the Go build cache of earlier builds (cold again after the
-  builder cache is pruned; a `go.mod` change downloads the modules again). On SIGTERM the server ends its
-  long-lived streams (browsers' event streams, hosts' WebSocket streams; `internal/streams`) and
-  waits only for ordinary requests, and up to 5 seconds for a devbox being provisioned to be handed
-  over, so the old container stops in about a second and hosts and pages reconnect to the new one. The app has no public domain: its port is bound to loopback on the machine it
-  runs on, and `tailscale serve` publishes it over HTTPS to the tailnet only. That machine's details
-  are kept outside this repo.
+  builder cache is pruned; a `go.mod` change downloads the modules again). One server at a time leads
+  (`internal/lead`, a Postgres advisory lock): it does all background work, and answers 200 to
+  `GET /readyz`. A server that starts beside another stands by until that one stops. On SIGTERM the
+  old one ends its background work (up to 6 seconds, for a devbox being provisioned to be handed over),
+  lets the next one lead, and answers until the proxy in front has moved over. Then it ends its
+  long-lived streams (browsers' event streams, hosts' WebSocket streams; `internal/streams`), which
+  reconnect to the new one, and waits only for ordinary requests. With no other server waiting it
+  stops in about a second. The app has no public domain: it is reached through a loopback port on
+  the machine it runs on, which `tailscale serve` publishes over HTTPS to the tailnet only. That
+  machine's details are kept outside this repo.
+- Proxy: `deploy/proxy` is the small HAProxy between `tailscale serve` and the server, which makes a
+  deploy a swap of two running servers. It is a resource of its own that server deploys leave alone.
+  `deploy/proxy/README.md` has how a deploy goes, the container settings it needs, and what callers
+  get when no server is ready. Without it, and with the server's own port published, a deploy stops the
+  old server and then starts the new one.
 - Agent API gateway: `intelligence gateway` runs from the same image as a separate Coolify
   resource, pinned to a `gateway-v<N>` tag that moves only when the gateway changes, so a server
   deploy never restarts it. It answers `GET /healthz` (200, `ok <version>`) and serves the provider

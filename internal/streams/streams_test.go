@@ -281,3 +281,29 @@ func TestWrapperKeepsFlusherAndUnwrap(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 }
+
+// EndOpen ends the streams open now; one that starts later goes on.
+func TestEndOpenLeavesLaterStreams(t *testing.T) {
+	t.Parallel()
+	var s Tracker
+	var ended atomic.Bool
+	srv := httptest.NewServer(s.Wrap(sse(&ended)))
+	t.Cleanup(srv.Close)
+	first := openSSE(t, srv.URL)
+	s.EndOpen()
+	if _, err := io.ReadAll(first.Body); err != nil {
+		t.Fatalf("the open stream: %v", err)
+	}
+	ended.Store(false)
+	openSSE(t, srv.URL)
+	time.Sleep(50 * time.Millisecond)
+	if ended.Load() {
+		t.Error("a stream that started later ended")
+	}
+	s.End()
+	bounded, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Wait(bounded); err != nil {
+		t.Error(err)
+	}
+}

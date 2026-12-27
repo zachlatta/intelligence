@@ -46,6 +46,9 @@ func TestAddrDefaultsToPort8080(t *testing.T) {
 	if got := addr(env(map[string]string{"PORT": "9000"})); got != ":9000" {
 		t.Fatalf("addr = %q, want :9000", got)
 	}
+	if got := addr(env(map[string]string{"PORT": "9000", "LISTEN_HOST": "127.0.0.2"})); got != "127.0.0.2:9000" {
+		t.Fatalf("addr = %q, want 127.0.0.2:9000", got)
+	}
 }
 
 func TestHostConfigNeedsOnlyTheServer(t *testing.T) {

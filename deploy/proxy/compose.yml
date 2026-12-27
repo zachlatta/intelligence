@@ -1,0 +1,27 @@
+# The proxy in front of the Intelligence server (README.md). It is a resource of its own: a server
+# deploy never touches it.
+#   INTELLIGENCE_ALIAS=<alias> docker compose up -d
+name: intelligence-proxy
+services:
+  proxy:
+    image: haproxy:3.2.29@sha256:c7c13243c8cc6793365e823506234e8d03857faa12eef4bedc1ae0cfc0da81a8
+    restart: unless-stopped
+    environment:
+      INTELLIGENCE_ALIAS: ${INTELLIGENCE_ALIAS:?the network alias of the Intelligence server containers}
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      # loopback only: tailscale serve is what publishes it
+      - "127.0.0.1:${PROXY_PORT:-8091}:8080"
+    networks: [servers]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+networks:
+  servers:
+    name: ${INTELLIGENCE_NETWORK:-coolify}
+    external: true

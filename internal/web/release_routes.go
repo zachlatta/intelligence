@@ -49,6 +49,8 @@ type ReleaseConfig struct {
 	Broker   workflow.ReleaseBroker // nil: every release is refused
 	GitHub   PublicGitHub
 	Coalesce *workflow.CoalesceConfig // nil: start trains immediately without waiting
+	// Lifetime is how long this server works on releases. Default: Config.Context.
+	Lifetime context.Context
 }
 
 func (r ReleaseConfig) allSettings() []workflow.ReleaseSettings {
@@ -121,11 +123,15 @@ func (a *app) bindReleases(cfg Config) {
 		a.wf.ReleaseSetup.Missing = []string{"BROKER_SOCKET"}
 		return
 	}
+	lifetime := r.Lifetime
+	if lifetime == nil {
+		lifetime = cfg.Context
+	}
 	bound := make(map[releaseKey]*workflow.ReleaseSettings, len(all))
 	files := make(map[string]*releaseFile, len(all))
 	for i := range all {
 		s := all[i]
-		if err := a.wf.BindReleases(cfg.Context, s); err != nil {
+		if err := a.wf.BindReleases(lifetime, s); err != nil {
 			log.Printf("merge queue releases are not set up: %v", err)
 			a.wf.ReleaseSetup.Missing = []string{"RELEASE_ settings that fit together (the server's log says more)"}
 			return

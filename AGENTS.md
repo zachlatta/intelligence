@@ -99,6 +99,9 @@ All app state is readable with a read-only SQL query (`/api/sql`). So:
   (`date -u +%Y%m%dT%H%M`), never a four-digit number: `0001` to `0050` are legacy and closed. Never
   rename a migration that has landed on `main`; its name is its record in `schema_migrations`.
   When merging `main`, keep both sides' migrations as they are. README's State section has the rules.
+- The old server still answers while a new one migrates, so a migration must leave it working: only
+  add, and hold no lock for long; otherwise mark it `-- deploy: restart (why)`. `make preflight` checks it
+  (`docs/architecture.md`, State).
 - `db.CheckContract` checks it: every relation in the database is in `public` and readable by the
   read-only role, and that role cannot write. It runs in the tests and when the server starts (a failure
   stops the new server, and the old one goes on).
