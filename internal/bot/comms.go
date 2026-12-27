@@ -815,7 +815,11 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 		return out, err
 	}
 	if !from.isBot() {
-		if len(wake) == 0 {
+		if len(wake) == 0 && from.carrier == "" && len(t.asking) > 0 {
+			if wake, err = topicAskers(ctx, tx, account, t); err != nil {
+				return out, err
+			}
+		} else if len(wake) == 0 {
 			carrying := t
 			carrying.ownerBot = cmp.Or(from.carrier, t.ownerBot)
 			if wake, err = topicCarrier(ctx, tx, account, carrying); err != nil {
@@ -1004,8 +1008,32 @@ func saveTopic(ctx context.Context, tx pgx.Tx, t lockedTopic, now time.Time) err
 	return err
 }
 
-// topicCarrier is the bot the owner's post wakes when it mentions none: the one that carries the
-// topic, else the last to have written there; none in a topic with neither.
+// topicAskers returns each bot once, in order of its first question. The out-of-turns note
+// has no sender bot, so on its own it leaves the owner's reply to the carrier.
+func topicAskers(ctx context.Context, tx pgx.Tx, account int64, t lockedTopic) ([]wakeTarget, error) {
+	rows, err := tx.Query(ctx, `SELECT b.id::text, b.slug, b.status, b.comms_wakes_enabled, b.deleted_at IS NULL
+		FROM comms_messages m JOIN bots b ON b.id = m.sender_bot_id
+		WHERE m.topic_id = $1 AND m.id = ANY($2::bigint[]) AND b.account_id = $3
+		GROUP BY b.id ORDER BY min(m.id)`, t.id, t.asking, account)
+	if err != nil {
+		return nil, err
+	}
+	var list []wakeTarget
+	var b wakeTarget
+	var live bool
+	tag, err := pgx.ForEachRow(rows, []any{&b.id, &b.slug, &b.status, &b.enabled, &live}, func() error {
+		if live {
+			list = append(list, b)
+		}
+		return nil
+	})
+	if err == nil && tag.RowsAffected() == 0 { // no bot asked, even one since archived
+		return topicCarrier(ctx, tx, account, t)
+	}
+	return list, err
+}
+
+// topicCarrier finds the bot that carries the topic, else the last to have written there.
 func topicCarrier(ctx context.Context, tx pgx.Tx, account int64, t lockedTopic) ([]wakeTarget, error) {
 	var b wakeTarget
 	err := tx.QueryRow(ctx, `SELECT b.id::text, b.slug, b.status, b.comms_wakes_enabled FROM bots b

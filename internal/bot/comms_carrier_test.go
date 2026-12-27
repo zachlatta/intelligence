@@ -1,6 +1,64 @@
 package bot
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
+
+func TestAnArchivedAskersAnswerDoesNotGoToTheCarrier(t *testing.T) {
+	t.Parallel()
+	f, _, _ := ownerFixture(t)
+	p := f.tells(f.working("alpha-bot"), "Supplies", "@beta-bot check prices. @owner buy cedar?")
+	f.archive("alpha-bot")
+	// The scheduler has not yet removed the question from its topic.
+	f.wantTopic("before", p.Topic.ID, TopicWaitingOwner, 1)
+	if answer := f.asks(p.Topic.ID, "Yes."); len(answer.Wakes) != 0 {
+		t.Errorf("wakes after archive = %+v", answer.Wakes)
+	}
+}
+
+func TestAnOwnerAnswerWakesEachAskerOnce(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		askers []string
+		answer string
+		want   []string
+	}{
+		"another bot carries":           {[]string{"alpha-bot"}, "Buy it.", []string{"alpha-bot"}},
+		"three questions from two bots": {[]string{"alpha-bot", "beta-bot", "alpha-bot"}, "Buy all three.", []string{"alpha-bot", "beta-bot"}},
+		"nothing asked":                 {nil, "Go ahead.", []string{"gamma-bot"}},
+		"explicit mention":              {[]string{"alpha-bot"}, "@beta-bot buy it.", []string{"beta-bot"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f, _, _ := ownerFixture(t)
+			p := f.asks("Supplies", "@gamma-bot plan it.")
+			f.atWork(p.Wakes[0].TurnID, "agent-plan")
+			f.endTurnNow(p.Wakes[0].TurnID)
+			for i, slug := range c.askers {
+				turn := f.working(slug)
+				f.tells(turn, p.Topic.ID, "@owner buy "+[]string{"cedar", "paint", "nails"}[i]+"?")
+				f.endTurnNow(turn)
+			}
+			if len(c.askers) > 0 {
+				f.wantTopic("before", p.Topic.ID, TopicWaitingOwner, len(c.askers))
+			}
+			answer := f.asks(p.Topic.ID, c.answer)
+			f.wantTopic("answered", p.Topic.ID, TopicOpen, 0)
+			var got []string
+			for _, w := range answer.Wakes {
+				if w.Status != WakeQueued {
+					t.Errorf("wanted a new turn, got %+v", w)
+				}
+				got = append(got, w.Bot)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, c.want) || answer.Topic.OwnerBot != "gamma-bot" {
+				t.Errorf("woke %v, want %v, carrier %q, want gamma-bot", got, c.want, answer.Topic.OwnerBot)
+			}
+		})
+	}
+}
 
 // The first bot woken in a topic that no bot carries carries it: the first the post names that could be woken,
 // whoever posts. It stays the carrier, unless a post names another as its owner.
