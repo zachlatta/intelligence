@@ -128,17 +128,22 @@ func (r *Registry) EnqueueWithAdmission(ctx context.Context, host, kind string, 
 				}
 			}
 		}
-		c, err = EnqueueTx(ctx, tx, host, kind, args, ttl, at)
+		c, err = EnqueueWithHoldTx(ctx, tx, host, kind, args, ttl, at, heldFor)
 		if err != nil {
 			return err
 		}
-		if heldFor != "" {
-			if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_held_commands(command_id,run_id) VALUES ($1,$2)`, c.ID, heldFor); err != nil {
-				return err
-			}
-		}
 		return auditCommand(ctx, tx, c)
 	})
+	return c, err
+}
+
+// EnqueueWithHoldTx is EnqueueTx with delivery held until runID resumes.
+// An empty runID lets the host take the command at once.
+func EnqueueWithHoldTx(ctx context.Context, tx pgx.Tx, host, kind string, args json.RawMessage, ttl time.Duration, at time.Time, runID string) (Command, error) {
+	c, err := EnqueueTx(ctx, tx, host, kind, args, ttl, at)
+	if err == nil && runID != "" {
+		_, err = tx.Exec(ctx, `INSERT INTO workflow_run_held_commands(command_id,run_id) VALUES ($1,$2)`, c.ID, runID)
+	}
 	return c, err
 }
 

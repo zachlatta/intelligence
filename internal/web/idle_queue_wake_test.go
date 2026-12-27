@@ -166,6 +166,16 @@ func TestIdleQueueStoppedOrchestrator(t *testing.T) {
 
 func TestIdleQueueWorkerChat(t *testing.T) {
 	t.Parallel()
+	testIdleQueueWorker(t, false)
+}
+
+func TestIdleQueueWorkerDecision(t *testing.T) {
+	t.Parallel()
+	testIdleQueueWorker(t, true)
+}
+
+func testIdleQueueWorker(t *testing.T, decision bool) {
+	t.Helper()
 	f := newBurstHost(t)
 	wf := fixedWorkflow(t, f.h)
 	run := f.going(wf, "orch")
@@ -178,18 +188,30 @@ func TestIdleQueueWorkerChat(t *testing.T) {
 	f.report(64*gib, 4*gib, nil)
 	f.capRuns(1)
 	f.going(wf, "taker")
-	if code, _, msg := enqueue(t, f.h, "host-1", "op", `{"kind":"send_message","args":{"agentId":"child","text":"go"}}`); code != http.StatusAccepted {
+	e := workflow.NewEngine(f.d.Owner, f.clock.Now)
+	if decision {
+		prop := needsProposal(t, f.h, keyOf(t, f.h, "host-1"), wf, "Add a shelf", nil, map[string]string{workflow.AgentHeader: "child"})
+		if rec := call(t, f.h, http.MethodPost, "/api/workflow-proposals/"+prop+"/reject", `{"reason":"worker-note"}`, sameOriginFetch); rec.Code != http.StatusOK {
+			t.Fatal(rec.Body.String())
+		}
+		if err := e.TellAskers(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	} else if code, _, msg := enqueue(t, f.h, "host-1", "op", `{"kind":"send_message","args":{"agentId":"child","text":"worker-note"}}`); code != http.StatusAccepted {
 		t.Fatal(msg)
 	}
-	if f.status(run) != workflow.Queued {
-		t.Fatal("worker chat skipped admission")
+	if f.status(run) != workflow.Queued || countRows(t, f.d, "SELECT count(*) FROM workflow_run_held_commands") != 1 {
+		t.Fatal("worker message skipped admission")
 	}
 	f.capRuns(2)
-	if err := workflow.NewEngine(f.d.Owner, f.clock.Now).StartQueued(t.Context()); err != nil {
+	if err := e.StartQueued(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if text := f.message("child"); text != "go" {
+	if text := f.message("child"); strings.Count(text, "worker-note") != 1 {
 		t.Fatal(text)
+	}
+	if countRows(t, f.d, "SELECT count(*) FROM commands WHERE kind='send_message'") != 1 {
+		t.Fatal("repeated worker message")
 	}
 }
 

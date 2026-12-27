@@ -225,23 +225,29 @@ func (e *Engine) wakeWaiters(ctx context.Context, account int64, endedRunID, tit
 	return len(woken), errors.Join(errs...)
 }
 
+const chatRunSQL = `WHERE r.host=$1
+		AND ($2=r.orchestrator_id OR $2 IN (` + runMembersSQL + ` SELECT id FROM members))
+		AND r.runtime='paseo' AND r.finished_at IS NULL
+		AND r.account_id=(SELECT account_id FROM host_keys WHERE host=$1)
+		ORDER BY (r.orchestrator_id=$2) DESC,r.created_at DESC LIMIT 1`
+
 // AdmitChat runs before the transcript command is inserted, so the command
 // cannot make its own target look busy. Return the run to hold it for, if any.
 func (e *Engine) AdmitChat(ctx context.Context, tx pgx.Tx, host, agent string) (string, error) {
 	if err := lockQueue(ctx, tx, host); err != nil {
 		return "", err
 	}
-	r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.host=$1
-		AND ($2=r.orchestrator_id OR $2 IN (`+runMembersSQL+` SELECT id FROM members))
-		AND r.runtime='paseo' AND r.finished_at IS NULL
-		AND r.account_id=(SELECT account_id FROM host_keys WHERE host=$1)
-		ORDER BY (r.orchestrator_id=$2) DESC,r.created_at DESC LIMIT 1 FOR UPDATE OF r`, host, agent))
+	r, err := scanRun(tx.QueryRow(ctx, runSelect+chatRunSQL+" FOR UPDATE OF r", host, agent))
 	if errors.Is(err, ErrNotFound) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
+	return e.admitChatLocked(ctx, tx, r)
+}
+
+func (e *Engine) admitChatLocked(ctx context.Context, tx pgx.Tx, r run) (string, error) {
 	if r.ResumeQueuedAt != nil {
 		return r.ID, nil
 	}
