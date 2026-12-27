@@ -82,15 +82,15 @@ func lateReports(t *testing.T, url string, delay time.Duration) string {
 // work at once. BOT_TURN_END_REPORT_DELAY=15s runs it with that delay, and more kinds of turn.
 func TestTurnsEndWithTheirWholeAnswerWhileReportsAreLate(t *testing.T) {
 	t.Parallel()
-	delay, long := 2*time.Second, false
+	delay, interval, long := 500*time.Millisecond, 250*time.Millisecond, false
 	if s := os.Getenv("BOT_TURN_END_REPORT_DELAY"); s != "" {
 		d, err := time.ParseDuration(s)
 		if err != nil {
 			t.Fatal(err)
 		}
-		delay, long = d, true
+		delay, interval, long = d, time.Second, true
 	}
-	r := newLaneRigVia(t, func(url string) string { return lateReports(t, url, delay) }, time.Second)
+	r := newLaneRigVia(t, func(url string) string { return lateReports(t, url, delay) }, interval)
 
 	const whole = "You have two meetings on Tuesday, and the afternoon is free."
 	const progress, half = "Checking the calendar first.", "You have two meetings on Tue"

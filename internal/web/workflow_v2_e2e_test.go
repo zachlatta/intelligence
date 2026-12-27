@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,6 +52,77 @@ func newV2Rig(t *testing.T) *v2Rig {
 	return newV2RigWith(t, nil)
 }
 
+var (
+	v2BareTmplOnce sync.Once
+	v2BareTmplRoot string
+	v2BareTmplDir  string
+	v2BareTmplErr  error
+)
+
+func runGit(dir string, args ...string) error {
+	home, err := os.MkdirTemp("", "git-home-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(home)
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "HOME="+home, "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.com",
+		"GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.com")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("git %v: %w\n%s", args, err, out)
+	}
+	return nil
+}
+
+// copyV2BareTemplate copies a once-per-process bare git repo (with one commit on main) into dst
+// so hundreds of V2 tests skip four git subprocesses each while still getting isolated remotes.
+func copyV2BareTemplate(t *testing.T, dst string) {
+	t.Helper()
+	v2BareTmplOnce.Do(func() {
+		root, err := os.MkdirTemp("", "v2-bare-tmpl-*")
+		if err != nil {
+			v2BareTmplErr = err
+			return
+		}
+		v2BareTmplRoot = root
+		src, bare := filepath.Join(root, "src"), filepath.Join(root, "app.git")
+		for _, step := range [][]string{
+			{"init", "-q", "-b", "main", src},
+		} {
+			if err := runGit(root, step...); err != nil {
+				v2BareTmplErr = err
+				return
+			}
+		}
+		if err := os.WriteFile(filepath.Join(src, "README.md"), []byte("hello\n"), 0o644); err != nil {
+			v2BareTmplErr = err
+			return
+		}
+		if err := runGit(src, "add", "."); err != nil {
+			v2BareTmplErr = err
+			return
+		}
+		if err := runGit(src, "commit", "-q", "-m", "first"); err != nil {
+			v2BareTmplErr = err
+			return
+		}
+		if err := runGit(root, "clone", "-q", "--bare", src, bare); err != nil {
+			v2BareTmplErr = err
+			return
+		}
+		_ = os.RemoveAll(src)
+		v2BareTmplDir = bare
+	})
+	if v2BareTmplErr != nil {
+		t.Fatal(v2BareTmplErr)
+	}
+	if err := os.CopyFS(dst, os.DirFS(v2BareTmplDir)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // newV2RigWith is newV2Rig with host-a's runner configured by setup, given the rig's repository
 // (its bare origin's directory) before the runner starts, and the server's configuration changed
 // by opts.
@@ -77,12 +151,8 @@ func newV2RigWith(t *testing.T, setup func(c *runner.HostConfig, bare string), o
 	t.Cleanup(srv.Close)
 
 	root := t.TempDir()
-	src, bare := filepath.Join(root, "src"), filepath.Join(root, "app.git")
-	e2eGit(t, root, "init", "-q", "-b", "main", src)
-	_ = os.WriteFile(filepath.Join(src, "README.md"), []byte("hello\n"), 0o644)
-	e2eGit(t, src, "add", ".")
-	e2eGit(t, src, "commit", "-q", "-m", "first")
-	e2eGit(t, root, "clone", "-q", "--bare", src, bare)
+	bare := filepath.Join(root, "app.git")
+	copyV2BareTemplate(t, bare)
 
 	daemon := paseotest.New(t, e2eDaemonToken)
 	eng := &fakeEngine{t: t, daemon: daemon, specs: map[string]runner.ContainerSpec{},

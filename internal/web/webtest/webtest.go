@@ -5,6 +5,10 @@ package webtest
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"net/http"
 	"sync"
 	"testing"
@@ -12,8 +16,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // Password is the fixture account's.
@@ -29,6 +35,7 @@ type Fixture struct {
 	Account accounts.Account
 	Cookie  *http.Cookie
 
+	pool *pgxpool.Pool
 	mu   sync.Mutex
 	keys map[string]string
 }
@@ -134,6 +141,7 @@ func FixtureFor(t *testing.T, d dbtest.DB) *Fixture {
 		account = createAccount(t, d.Owner, roles, "someone", passwordHash)
 	}
 	f := NewFixture(t, store, account)
+	f.pool = d.Owner
 	fixtures.Store(d.Name, f)
 	t.Cleanup(func() { fixtures.Delete(d.Name) })
 	return f
@@ -209,6 +217,83 @@ func (f *Fixture) HostKey(t *testing.T, host string) string {
 	if k, ok := f.keys[host]; ok {
 		return k
 	}
-	f.keys[host] = JoinHost(t, f.Store, f.Account, host)
+	if f.pool != nil {
+		f.keys[host] = joinHostFast(t, f.pool, f.Store, f.Account, host)
+	} else {
+		f.keys[host] = JoinHost(t, f.Store, f.Account, host)
+	}
 	return f.keys[host]
+}
+
+// joinHostFast mirrors JoinHost (Enroll + Claim + Collect) in a single transaction, writing the
+// same host_keys row and host.claim + host_key.create/replace audit entries without creating and
+// immediately deleting a host_enrollments row across three transactions.
+func joinHostFast(t *testing.T, p *pgxpool.Pool, s *accounts.Store, a accounts.Account, host string) string {
+	t.Helper()
+	if !hostclient.ValidName(host) {
+		t.Fatalf("bad host name: %q", host)
+	}
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	key := "ibk_" + base64.RawURLEncoding.EncodeToString(b)
+	sum := sha256.Sum256([]byte(key))
+	keyHash := hex.EncodeToString(sum[:])
+	now := s.Now()
+	ctx := context.Background()
+	err := pgx.BeginFunc(ctx, p, func(tx pgx.Tx) error {
+		var owner int64
+		var existed bool
+		err := tx.QueryRow(ctx, "SELECT account_id FROM host_keys WHERE host = $1", host).Scan(&owner)
+		if err == nil {
+			if owner != a.ID {
+				return accounts.ErrHostTaken
+			}
+			existed = true
+		} else if err != pgx.ErrNoRows {
+			return err
+		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(a.ID),
+			Action:     "host.claim",
+			ObjectType: "host",
+			ObjectID:   host,
+			Summary:    map[string]any{"host": host},
+		}); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ($1, $2, $3, $4)
+			ON CONFLICT (host) DO UPDATE SET key_hash = excluded.key_hash, created_at = excluded.created_at, last_used_at = NULL
+			WHERE host_keys.account_id = excluded.account_id`, host, a.ID, keyHash, now)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return accounts.ErrHostTaken
+		}
+		action := "host_key.create"
+		if existed {
+			action = "host_key.replace"
+		}
+		caller := audit.ActorFrom(ctx)
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt: now,
+			AccountID: audit.AccountID(a.ID),
+			Actor: audit.Actor{
+				Kind:       audit.ActorHostKey,
+				ID:         host,
+				ClientAddr: caller.ClientAddr,
+			},
+			Action:     action,
+			ObjectType: "host_key",
+			ObjectID:   host,
+			Summary:    map[string]any{"host": host, "replaced": existed},
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
 }

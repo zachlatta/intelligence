@@ -35,8 +35,9 @@ type crossFleet struct {
 	// says a folder is (nothing, as from an older client, unless set).
 	worktrees map[string][]string
 	checkouts map[string]string
-	wf        string // always works in linuxApp
-	match     string // finds its project, or is given one
+	lastRep   map[string]string // host → last sent report JSON + clock, so unchanged loads skip a redundant ReportFrame
+	wf        string            // always works in linuxApp
+	match     string            // finds its project, or is given one
 }
 
 func newCrossFleet(t *testing.T) *crossFleet {
@@ -44,10 +45,12 @@ func newCrossFleet(t *testing.T) *crossFleet {
 	d := dbtest.New(t)
 	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
-	f := &crossFleet{h: h, d: d, clock: clock, streams: map[string]*rawHost{}, folders: map[string]map[string]string{
+	f := &crossFleet{h: h, d: d, clock: clock, streams: map[string]*rawHost{}, lastRep: map[string]string{}, folders: map[string]map[string]string{
 		"host-1": {linuxApp: sshApp}, "host-2": {macApp: httpsApp}, "host-3": {otherApp: httpsOther}}}
 	for _, host := range []string{"host-1", "host-2", "host-3"} {
-		f.streams[host] = sendReport(t, h, f.report(host))
+		rep := f.report(host)
+		f.streams[host] = sendReport(t, h, rep)
+		f.lastRep[host] = f.reportKey(rep)
 	}
 	def := workflow.Starting
 	def.Host = "host-1"
@@ -69,12 +72,20 @@ func (f *crossFleet) report(host string) hostclient.Report {
 	return rep
 }
 
-// load reports host with its folders and its newest minute, which is also a pass of the queue.
+func (f *crossFleet) reportKey(rep hostclient.Report) string {
+	b, _ := json.Marshal(rep)
+	return f.clock.Now().UTC().Format(time.RFC3339Nano) + "|" + string(b)
+}
+
+// load reports host with its folders (when changed) and its newest minute, which is also a pass of the queue.
 func (f *crossFleet) load(t *testing.T, host string, cpu float64) {
 	t.Helper()
 	rep := f.report(host)
-	if ack := f.streams[host].call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
-		t.Fatal(ack.Error)
+	if key := f.reportKey(rep); f.lastRep[host] != key {
+		if ack := f.streams[host].call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+			t.Fatal(ack.Error)
+		}
+		f.lastRep[host] = key
 	}
 	hostMinute(t, f.streams[host], f.clock.Now().Add(-time.Minute), cpu, 0.2)
 }

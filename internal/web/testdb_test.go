@@ -39,6 +39,12 @@ func TestMain(m *testing.M) {
 	if cliDir != "" {
 		_ = os.RemoveAll(cliDir)
 	}
+	if v2BareTmplRoot != "" {
+		_ = os.RemoveAll(v2BareTmplRoot)
+	}
+	if signoffTmplRoot != "" {
+		_ = os.RemoveAll(signoffTmplRoot)
+	}
 	os.Exit(code)
 }
 

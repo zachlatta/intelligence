@@ -8,6 +8,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/resources"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -71,15 +72,40 @@ func (f *awayFleet) dropA(t *testing.T, run string) time.Time {
 	return due
 }
 
-// tick runs the start retry worker every minute of clock until until, with both hosts reporting
-// (host-a with its daemon disconnected) and host-b measuring itself with room.
+// tick runs the start retry worker until until, stepping by 1 minute near boundaries and by
+// up to 5 minutes across long interior stretches while still reporting every measured minute on
+// host-b in one frame so placement always sees fresh measurements.
 func (f *awayFleet) tick(t *testing.T, until time.Time) {
 	t.Helper()
+	const total = 100 << 30
+	cpu, mem := 10.0, 0.2
 	for f.clock.Now().Before(until) {
-		f.clock.Add(min(time.Minute, until.Sub(f.clock.Now())))
+		prev := f.clock.Now()
+		rem := until.Sub(prev)
+		step := time.Minute
+		if rem > 3*time.Minute {
+			step = min(5*time.Minute, rem-2*time.Minute)
+			if step < time.Minute {
+				step = time.Minute
+			}
+		}
+		f.clock.Add(min(step, rem))
+		now := f.clock.Now()
 		f.report(t, "host-a")
 		f.report(t, "host-b")
-		hostMinute(t, f.streams["host-b"], f.clock.Now().Truncate(time.Minute).Add(-time.Minute), 10, 0.2)
+		var mins []resources.Minute
+		lastMin := now.Truncate(time.Minute).Add(-time.Minute)
+		firstMin := prev.Truncate(time.Minute)
+		if firstMin.After(lastMin) {
+			firstMin = lastMin
+		}
+		for m := firstMin; !m.After(lastMin); m = m.Add(time.Minute) {
+			mins = append(mins, resources.Minute{Minute: m, Samples: 12, CPUs: 8, CPUAvgPct: &cpu, CPUMaxPct: &cpu, Load1: 1,
+				MemTotal: total, MemAvailableMin: uint64(total * (1 - mem))})
+		}
+		if ack := f.streams["host-b"].call(hostclient.Frame{Type: hostclient.HostFrame, Host: &resources.Report{Minutes: mins}}); ack.Error != "" {
+			t.Fatal(ack.Error)
+		}
 		if err := f.e.RetryStarts(t.Context()); err != nil {
 			t.Fatal(err)
 		}

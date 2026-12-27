@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -40,6 +41,87 @@ func newSignoffRig(t *testing.T, name string) *signoffRig {
 	return newSignoffRigOf(t, name, wfReport())
 }
 
+var (
+	signoffTmplOnce   sync.Once
+	signoffTmplRoot   string
+	signoffTmplOrigin string
+	signoffTmplSeed   string
+	signoffTmplErr    error
+)
+
+// copySignoffTemplate copies a once-per-process bare origin + seeded checkout and rewrites the
+// seed's remote URL to origin, replacing five git subprocesses per test with an in-process copy.
+func copySignoffTemplate(t *testing.T, origin, seed string) {
+	t.Helper()
+	signoffTmplOnce.Do(func() {
+		root, err := os.MkdirTemp("", "signoff-tmpl-*")
+		if err != nil {
+			signoffTmplErr = err
+			return
+		}
+		signoffTmplRoot = root
+		orig, sd := filepath.Join(root, "origin.git"), filepath.Join(root, "seed")
+		if err := runGit(root, "init", "-q", "--bare", "-b", "main", orig); err != nil {
+			signoffTmplErr = err
+			return
+		}
+		if err := runGit(root, "clone", "-q", orig, sd); err != nil {
+			signoffTmplErr = err
+			return
+		}
+		for p, body := range map[string]string{
+			runner.GatesFile:    "checks:\n  - {name: test, run: 'test ! -e BROKEN'}\n",
+			runner.LandListFile: "risk engine/\nuncounted README.md\nuncounted news/\nbuilt dist/\n",
+			"README.md":         "# App\n\none\n\ntwo\n\nthree\n\nfour\n\nfive\n",
+			"news/entries.txt":  "one\n\ntwo\n\nthree\n\nfour\n\nfive\n",
+			"dist/app.js":       "built 1\n",
+			"app.txt":           "one\n\ntwo\n\nthree\n\nfour\n\nfive\n",
+			"engine/core.txt":   "core\n",
+		} {
+			f := filepath.Join(sd, p)
+			if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+				signoffTmplErr = err
+				return
+			}
+			if err := os.WriteFile(f, []byte(body), 0o644); err != nil {
+				signoffTmplErr = err
+				return
+			}
+		}
+		if err := runGit(sd, "add", "."); err != nil {
+			signoffTmplErr = err
+			return
+		}
+		if err := runGit(sd, "commit", "-q", "-m", "start"); err != nil {
+			signoffTmplErr = err
+			return
+		}
+		if err := runGit(sd, "push", "-q", "origin", "HEAD:main"); err != nil {
+			signoffTmplErr = err
+			return
+		}
+		signoffTmplOrigin, signoffTmplSeed = orig, sd
+	})
+	if signoffTmplErr != nil {
+		t.Fatal(signoffTmplErr)
+	}
+	if err := os.CopyFS(origin, os.DirFS(signoffTmplOrigin)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CopyFS(seed, os.DirFS(signoffTmplSeed)); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(seed, ".git", "config")
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := strings.ReplaceAll(string(raw), signoffTmplOrigin, origin)
+	if err := os.WriteFile(cfgPath, []byte(updated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // newSignoffRigOf is newSignoffRig with host-1's report and the server's configuration as given.
 func newSignoffRigOf(t *testing.T, name string, rep hostclient.Report, mod ...func(*Config)) *signoffRig {
 	t.Helper()
@@ -65,22 +147,7 @@ func newSignoffRigOf(t *testing.T, name string, rep hostclient.Report, mod ...fu
 		env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile, "PASEO_AGENT_ID": agent, "PWD": dir, "HOME": filepath.Dir(keyFile)}
 		return func(k string) string { return env[k] }
 	}
-	e2eGit(t, dir, "init", "-q", "--bare", "-b", "main", g.origin)
-	e2eGit(t, dir, "clone", "-q", g.origin, g.seed)
-	for p, body := range map[string]string{
-		runner.GatesFile:    "checks:\n  - {name: test, run: 'test ! -e BROKEN'}\n",
-		runner.LandListFile: "risk engine/\nuncounted README.md\nuncounted news/\nbuilt dist/\n",
-		"README.md":         "# App\n\none\n\ntwo\n\nthree\n\nfour\n\nfive\n",
-		"news/entries.txt":  "one\n\ntwo\n\nthree\n\nfour\n\nfive\n",
-		"dist/app.js":       "built 1\n",
-		"app.txt":           "one\n\ntwo\n\nthree\n\nfour\n\nfive\n",
-		"engine/core.txt":   "core\n",
-	} {
-		writeIn(t, g.seed, p, body)
-	}
-	e2eGit(t, g.seed, "add", ".")
-	e2eGit(t, g.seed, "commit", "-q", "-m", "start")
-	e2eGit(t, g.seed, "push", "-q", "origin", "HEAD:main")
+	copySignoffTemplate(t, g.origin, g.seed)
 	def := workflow.Starting
 	def.Trigger, def.Project = workflow.TriggerManual, workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
 	def.Steps = []workflow.Step{
