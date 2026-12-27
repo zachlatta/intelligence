@@ -19,6 +19,9 @@ import (
 // in-process fixtures supply it. In particular there is no environment
 // switch, grant API, or client command that can construct it.
 type trainAuthority struct {
+	sampling *trainSampling
+	signer   *fleet.TrainSigner
+	members  map[string]*fleet.TrainSigner
 	workers  *sync.WaitGroup
 	lifetime context.Context // service lifetime, independent of a reconciliation pass
 	observe  func(context.Context, string, string) trainSample
@@ -95,6 +98,9 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string,
 	} else if old != nil && old.open() {
 		return "", conflict("A land is already in progress.")
 	}
+	if err := e.freshTrain(ctx, tx, trainSubject{k: k, member: runID}); err != nil {
+		return "", &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for fresh checkout evidence."}
+	}
 	line, err := e.queueLine(ctx, tx, k)
 	if err != nil {
 		return "", err
@@ -138,7 +144,7 @@ func queueEnabled(ctx context.Context, tx pgx.Tx, k queueRepo) error {
 // again during dispatch. A hold release, wake or approval creates no request.
 func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo, r run, line []queueChange) (handover, error) {
 	h := handover{Step: r.Step, Host: r.Host, Runtime: r.Runtime, Orchestrator: r.Orchestrator, Since: a.since.UTC()}
-	if a.since.IsZero() || a.workers == nil || a.lifetime == nil || a.observe == nil || a.head == nil || a.probe == nil {
+	if a.since.IsZero() || a.workers == nil || a.lifetime == nil || a.signer == nil && (a.observe == nil || a.head == nil || a.probe == nil) {
 		return h, conflict("Missing release authority.")
 	}
 	var ended, paused bool
@@ -202,7 +208,8 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 			return h, conflict("%s", runner.EnvironmentLandReason)
 		}
 	}
-	if head := a.head(ctx, r.ID); head == "" {
+	member := evidence(ctx).answers["member:"+r.ID]
+	if head := member.Head; head == "" || member.Result != "pass" {
 		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for a clean checkout report."}
 	} else if head != h.Item.Sha {
 		return h, conflict("Change edited after sign-off.")
@@ -239,7 +246,11 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 		}
 	}
 	for _, i := range gatesBefore(r.Def, r.Step) {
-		if !a.passed(ctx, h.Item.Sha, "gate:"+r.ID+":"+r.Def.Steps[i].ID) {
+		gate := evidence(ctx).answers[h.Item.Sha+":gate:"+r.ID+":"+r.Def.Steps[i].ID]
+		if gate.Head != h.Item.Sha || gate.Result != "pass" && gate.Result != "fail" {
+			return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for a required gate."}
+		}
+		if gate.Result != "pass" {
 			return h, conflict("A required gate is missing.")
 		}
 	}
@@ -247,11 +258,8 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 }
 
 func (a trainAuthority) passed(ctx context.Context, sha, name string) bool {
-	if a.probe == nil || sha == "" {
-		return false
-	}
-	got, status := a.probe(ctx, sha, name)
-	return status == "pass" && got == sha
+	v := evidence(ctx).answers[sha+":"+name]
+	return sha != "" && v.Result == "pass" && v.Head == sha
 }
 
 func (e *Engine) checkTrainRecords(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority, t releaseTrain) error {
@@ -332,6 +340,18 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 	if err != nil {
 		return nil, err
 	}
+	// A completed assembly covers only the members assigned to that
+	// command. Unassigned requests may still be waiting for a checkout.
+	if len(t.assembly) != 0 {
+		assigned := make(map[string]bool, len(t.assembly))
+		for _, it := range t.assembly {
+			assigned[it.RunID] = true
+		}
+		selected = slices.DeleteFunc(selected, func(q candidate) bool { return !assigned[q.RunID] })
+		if len(selected) != len(assigned) {
+			return nil, errNoObservation
+		}
+	}
 	slices.SortFunc(selected, func(x, y candidate) int { return strings.Compare(x.RunID, y.RunID) })
 	ids := make([]int64, 0, len(selected))
 	runs := make(map[string]run, len(selected))
@@ -386,6 +406,9 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 				return nil, err
 			}
 			if refusal.HostNotReady {
+				if a.signer != nil && (!assembling || len(t.assembly) != 0) {
+					return nil, errNoObservation
+				}
 				// This wait belongs to one run. Leave its handover open
 				// for a later assembly without tying up the other members.
 				if _, err := tx.Exec(ctx, `UPDATE repo_land_requests
@@ -400,6 +423,10 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 		case q.Step != current.Step || q.SHA != current.Item.Sha || !reflect.DeepEqual(q.Saved, current):
 			why = "The handover no longer matches this run, approval or queue settings."
 		case t.Phase == "reserved" && expected[q.RunID].SecondReview && !a.passed(ctx, t.Build.Train.Tip, "review:"+q.RunID):
+			review := evidence(ctx).answers[t.Build.Train.Tip+":review:"+q.RunID]
+			if review.Head != t.Build.Train.Tip || review.Result == "unknown" || review.Result == "" {
+				return nil, errNoObservation
+			}
 			why = "Second review withdrawn."
 		default:
 			items = append(items, current.Item)
@@ -432,6 +459,9 @@ func (e *Engine) recheckTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	}
 	if err == nil && len(items) > 0 && (t.Phase == "assembling" || len(items) == len(t.Build.Train.Items)) {
 		return items, nil
+	}
+	if refusal != nil && refusal.HostNotReady && (t.Phase != "assembling" || len(t.assembly) != 0) && a.signer != nil {
+		return nil, errNoObservation
 	}
 	if t.Phase == "ready" && t.Lease != "" {
 		// No reservation has been published yet.

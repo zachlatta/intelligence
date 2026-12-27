@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -201,6 +202,26 @@ func (a *app) planBundle(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if decodeWorkflowJSON(w, r, &struct{}{}) {
 			url, err := a.wf.PlanBundleURL(r.Context(), acct.ID, host, r.PathValue("command"), r.PathValue("bundle"))
+			bundleAnswer(w, map[string]string{"url": url}, err)
+		}
+	}
+}
+
+// Only fixture muxes mount these handlers, behind hostWrite.
+func (a *app) claimTrain(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var claim hostclient.TrainClaim
+		if decodeWorkflowJSON(w, r, &claim) {
+			grant, err := a.wf.ClaimTrain(r.Context(), acct.ID, host, r.PathValue("command"), claim)
+			bundleAnswer(w, grant, err)
+		}
+	}
+}
+
+func (a *app) releaseBundle(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if decodeWorkflowJSON(w, r, &struct{}{}) {
+			url, err := a.wf.ReleaseBundleURL(r.Context(), acct.ID, host, r.PathValue("command"), r.PathValue("bundle"))
 			bundleAnswer(w, map[string]string{"url": url}, err)
 		}
 	}

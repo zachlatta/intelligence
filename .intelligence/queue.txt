@@ -209,3 +209,6 @@ solo scripts/bun.sha256 # checker integrity
 solo scripts/typecheck.mjs # TypeScript checks
 solo scripts/build-web.mjs # asset freshness checks
 solo scripts/preflight # preflight launcher
+solo internal/hostclient/train*.go # release commands and grants
+solo internal/runner/train*.go # release transport, credentials and receipts
+solo internal/fleet/train*.go # signs release commands

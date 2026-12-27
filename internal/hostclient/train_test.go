@@ -1,0 +1,110 @@
+package hostclient
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/runner"
+)
+
+func TestTrainDisabled(t *testing.T) {
+	t.Parallel()
+	w := new(Watcher)
+	c := Command{Kind: MergeQueueReleaseKind, Args: []byte("{}")}
+	if _, err := w.Execute(t.Context(), c); err == nil {
+		t.Fatal("missing executor")
+	}
+	for _, raw := range []string{`{"op":"inspect","op":"push"}`, `{"op":"inspect","Op":"push"}`, `{} {}`, `{"extra":true}`} {
+		if _, err := DecodeTrainArgs([]byte(raw)); err == nil {
+			t.Fatal("accepted ambiguous input")
+		}
+	}
+}
+
+func TestTrainArgsLimit(t *testing.T) {
+	t.Parallel()
+	const id = "00000000-0000-4000-8000-000000000001"
+	target := runner.TrainTarget{Account: 1, Repo: "github.com/acme/app", GitHubRepoID: 1, Host: "builder", Branch: "main", Lane: "shared", Version: "v1", Authority: "pin", PolicyDigest: strings.Repeat("a", 64)}
+	item := runner.PlanItem{RunID: id, Sha: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), Bundle: id,
+		Patch: []string{""}, Bytes: 1, SHA256: strings.Repeat("c", 64)}
+	arg := TrainArgs{Target: target, Protocol: 1, Attempt: 1, Epoch: id, TrainID: id, Op: "assemble", Items: []runner.PlanItem{item}, InputDigest: runner.TrainDigest(item)}
+	raw, err := json.Marshal(arg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const limit = 512 << 10
+	padding := limit - len(raw)
+	for _, delta := range []int{-1, 0, 1} {
+		arg.Items[0].Patch[0] = strings.Repeat("x", padding+delta)
+		data, err := json.Marshal(arg)
+		if err != nil || len(data) != limit+delta {
+			t.Fatal("bad fixture", err)
+		}
+		if _, err := DecodeTrainArgs(data); (err == nil) != (delta <= 0) {
+			t.Fatal("unexpected command limit", len(data), err)
+		}
+	}
+}
+
+func TestTrainSignedInspection(t *testing.T) {
+	t.Parallel()
+	pub, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := runner.TrainTarget{Account: 1, Repo: "github.com/acme/app", GitHubRepoID: 1, Host: "builder", Branch: "main", Lane: "shared", Version: "v1", Authority: "pin", PolicyDigest: strings.Repeat("a", 64)}
+	inspect := &TrainInspection{Kind: "member", RunID: "00000000-0000-4000-8000-000000000001", Workspace: "workspace"}
+	a := TrainArgs{Target: target, Protocol: 1, Attempt: 1, Epoch: inspect.RunID, Op: "inspect", Inspect: inspect, InputDigest: runner.TrainDigest(inspect)}
+	raw, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range [][]byte{append(raw, '{'), bytes.Replace(raw, []byte(`"protocol":1`), []byte(`"protocol":2,"protocol":1`), 1), bytes.Repeat([]byte(" "), MaxPlanBytes+1), bytes.Replace(raw, []byte("workspace"), []byte("other"), 1)} {
+		if _, err := DecodeTrainArgs(b); err == nil {
+			t.Fatal("ambiguous payload")
+		}
+	}
+	now := time.Now().UTC()
+	command := Command{ID: inspect.RunID, Kind: MergeQueueReleaseKind, Args: raw, CreatedAt: now, ServerTime: now, ExpiresAt: now.Add(a.Budget()), Attempt: 1}
+	command.TrainSignature = ed25519.Sign(key, a.SigningBytes(command))
+	count := 0
+	end := &TrainEndpoint{ServerKey: pub, Target: target, Member: true}
+	w := &Watcher{Train: end}
+	if _, err := w.Execute(t.Context(), command); err == nil {
+		t.Fatal("missing executor")
+	}
+	end.Executor = &TrainService{Member: func(_ context.Context, run, workspace string, generation int) (TrainObservation, error) {
+		count++
+		if run != inspect.RunID || workspace != "workspace" || generation != 0 {
+			t.Fatal("incorrect checkout")
+		}
+		return TrainObservation{Head: strings.Repeat("a", 40), Result: "pass", At: time.Now().UTC()}, nil
+	}}
+	for _, bad := range []func(*Command){
+		func(c *Command) { c.TrainSignature = nil },
+		func(c *Command) { c.Attempt++ },
+		func(c *Command) { c.ExpiresAt = now },
+		func(c *Command) { c.Args = bytes.Replace(c.Args, []byte("builder"), []byte("owner"), 1) },
+		func(c *Command) { c.ID = "00000000-0000-4000-8000-000000000002" },
+	} {
+		c := command
+		bad(&c)
+		if _, err := w.Execute(t.Context(), c); err == nil || count != 0 {
+			t.Fatal("unsigned or altered request")
+		}
+	}
+	end.Member = false
+	if _, err := w.Execute(t.Context(), command); err == nil {
+		t.Fatal("wrong endpoint role")
+	}
+	end.Member = true
+	out, err := w.Execute(t.Context(), command)
+	if err != nil || out.Train == nil || out.Train.Observation == nil || out.Train.Observation.Result != "pass" || count != 1 {
+		t.Fatalf("signed inspection failed: %v", err)
+	}
+}

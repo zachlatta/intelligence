@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -111,54 +112,72 @@ func (r ReleaseRules) validMigrations() bool {
 }
 
 func (h TrainHost) policy(ctx context.Context, base string) error {
+	return h.policyAt(ctx, h.Remote, base)
+}
+
+// Only exit 1 proves non-ancestry. A missing object or a failed read
+// must leave the result unknown.
+func trainAncestor(ctx context.Context, env []string, repo, base, tip string) error {
+	_, err := git(ctx, env, repo, "merge-base", "--is-ancestor", base, tip)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit != nil && exit.ExitCode() == 1 && ctx.Err() == nil {
+		return ErrTrainMismatch
+	}
+	return err
+}
+
+func (h TrainHost) policyAt(ctx context.Context, repo, base string) error {
 	r := h.Rules
 	watch, err := time.ParseDuration(r.Watch)
 	if err != nil || watch <= 0 || len(r.CI) == 0 || len(r.Post) == 0 || len(r.Schema) == 0 || r.Ancestors == nil || r.Conditional == nil {
-		return errors.New("incomplete release policy")
+		return fmt.Errorf("%w: incomplete release policy", ErrTrainMismatch)
 	}
 	fields := []string{r.Lane, r.Preflight, r.Suite, r.Docker, r.Compatibility, r.Health, r.BotStart}
 	if !r.validMigrations() {
-		return errors.New("migration roots require literal directories and a known order")
+		return fmt.Errorf("%w: migration roots require literal directories and a known order", ErrTrainMismatch)
 	}
 	for _, p := range r.Schema {
 		if !validRepoPattern(p) {
-			return errors.New("invalid schema pattern")
+			return fmt.Errorf("%w: invalid schema pattern", ErrTrainMismatch)
 		}
 	}
 	for p, name := range r.Conditional {
 		if !validRepoPattern(p) {
-			return errors.New("invalid conditional pattern")
+			return fmt.Errorf("%w: invalid conditional pattern", ErrTrainMismatch)
 		}
 		fields = append(fields, name)
 	}
 	for _, group := range [][]string{fields, r.CI, r.Post, r.Schema, r.Hosts} {
 		for _, v := range group {
 			if strings.TrimSpace(v) == "" {
-				return errors.New("empty release rule")
+				return fmt.Errorf("%w: empty release rule", ErrTrainMismatch)
 			}
 		}
 	}
 	for _, a := range r.Ancestors {
 		if !shaRE.MatchString(a) {
-			return errors.New("invalid required ancestor")
+			return fmt.Errorf("%w: invalid required ancestor", ErrTrainMismatch)
 		}
-		if _, err := git(ctx, h.env(), h.Remote, "merge-base", "--is-ancestor", a, base); err != nil {
-			return errors.New("missing required ancestor")
+		if err := trainAncestor(ctx, h.env(), repo, a, base); err != nil {
+			return err
 		}
 	}
-	cfg, err := queueConfigAt(ctx, h.env(), h.Remote, base)
-	if err != nil || cfg.Mode != QueueLand {
-		return errors.New("base did not opt in")
-	}
-	src, err := configBlob(ctx, h.env(), h.Remote, base+":"+ReleaseFile)
+	queue, err := configBlob(ctx, h.env(), repo, base+":"+QueueFile)
 	if err != nil {
-		return errors.New("missing or oversized release rules")
+		return err
+	}
+	if cfg, err := ParseQueueFile(queue); err != nil || cfg.Mode != QueueLand {
+		return fmt.Errorf("%w: base did not opt in", ErrTrainMismatch)
+	}
+	src, err := configBlob(ctx, h.env(), repo, base+":"+ReleaseFile)
+	if err != nil {
+		return err
 	}
 	var file ReleaseRules
 	d := json.NewDecoder(bytes.NewReader(src))
 	d.DisallowUnknownFields()
 	if d.Decode(&file) != nil || d.Decode(new(any)) != io.EOF || !reflect.DeepEqual(r, file) {
-		return errors.New("release rules do not match pinned policy")
+		return ErrTrainMismatch
 	}
 	return nil
 }
@@ -175,6 +194,16 @@ func (h TrainHost) Assemble(ctx context.Context, items []PlanItem) (TrainBuild, 
 	if len(items) == 0 || h.Bundle == nil {
 		return b, errors.New("no changes or bundle reader")
 	}
+	b, _, err = h.assemble(ctx, items, base, PlanOptions{})
+	if err != nil || len(b.Train.Items) == 0 {
+		return b, err
+	}
+	b.Checkout, err = os.MkdirTemp(h.Dir, "tested-")
+	return b, err
+}
+
+func (h TrainHost) assemble(ctx context.Context, items []PlanItem, base string, opts PlanOptions) (TrainBuild, PlanResult, error) {
+	var b TrainBuild
 	q := PlanRequest{Remote: h.Remote, Branch: h.Rules.Branch, Items: items}
 	rebase := func(ctx context.Context, env []string, dir, head, onto string) (RebaseResult, error) {
 		if _, err := git(ctx, env, dir, "checkout", "-q", "--detach", "--force", head); err != nil {
@@ -187,31 +216,30 @@ func (h TrainHost) Assemble(ctx context.Context, items []PlanItem) (TrainBuild, 
 		if err != nil {
 			return RebaseResult{}, err
 		}
-		r, err := ontoBase(ctx, env, dir, onto, head, merges, RebaseOptions{ListAt: base})
+		r, err := ontoBase(ctx, env, dir, onto, head, merges, RebaseOptions{ListAt: base, isolation: opts.isolation})
 		return RebaseResult{Head: r.Head, Conflicts: r.Conflict}, err
 	}
 	res, err := PlanQueue(ctx, q, PlanOptions{
 		Dir: h.Dir, Env: h.env(), Bundle: h.Bundle, Rebase: rebase,
-		release: true, schema: h.Rules.Schema, migrations: h.Rules.Migrations, migrationOrder: h.Rules.MigrationOrder,
+		release: true, fetch: opts.fetch, isolation: opts.isolation, schema: h.Rules.Schema, migrations: h.Rules.Migrations, migrationOrder: h.Rules.MigrationOrder,
 	})
 	if err != nil {
-		return b, err
+		return b, res, err
 	}
 	if res.Base != base || res.Mode != QueueLand || res.Answers(q) != nil {
-		return b, errors.New("base or plan changed")
+		return b, res, errors.New("base or plan changed")
 	}
 	b.Out = res.Out
 	if len(res.Trains) == 0 {
-		return b, nil
+		return b, res, nil
 	}
 	b.Train = res.Trains[0]
 	b.Host, b.Remote, b.Rules = h.Name, h.Remote, h.Rules
 	b.Checks, b.Post, err = h.commands(ctx, b.Train)
 	if err != nil {
-		return b, err
+		return b, res, err
 	}
-	b.Checkout, err = os.MkdirTemp(h.Dir, "tested-")
-	return b, err
+	return b, res, err
 }
 
 func matchesAny(patterns, files []string) bool {
@@ -231,10 +259,10 @@ func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, [
 		return nil, nil, err
 	}
 	if slices.Contains(files, EnvironmentFile) {
-		return nil, nil, errors.New("train changes " + EnvironmentFile + ", which must land the ordinary way")
+		return nil, nil, fmt.Errorf("%w: train changes %s, which must land the ordinary way", ErrTrainMismatch, EnvironmentFile)
 	}
 	if len(files) == 0 {
-		return nil, nil, errors.New("empty train")
+		return nil, nil, fmt.Errorf("%w: empty train", ErrTrainMismatch)
 	}
 	r := h.Rules
 	post := []string{"health:" + r.Health, "bot:" + r.BotStart}
@@ -258,11 +286,11 @@ func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, [
 	if why, _, err := policy.screen(ctx, h.env(), h.repo(), t.Base, t.Tip, files, true); err != nil {
 		return nil, nil, err
 	} else if why != "" {
-		return nil, nil, errors.New(why)
+		return nil, nil, fmt.Errorf("%w: %s", ErrTrainMismatch, why)
 	}
 	if policy.sensitive(files) {
 		if len(t.Items) != 1 {
-			return nil, nil, errors.New("schema change requires isolation")
+			return nil, nil, fmt.Errorf("%w: schema change requires isolation", ErrTrainMismatch)
 		}
 		add("compatibility", r.Compatibility)
 	}
@@ -310,22 +338,26 @@ func (h TrainHost) validate(ctx context.Context, b TrainBuild) error {
 // CheckRange verifies the exact range and its required checks even after
 // the branch has advanced to the tested tip.
 func (h TrainHost) CheckRange(ctx context.Context, b TrainBuild) error {
+	return h.checkRange(ctx, h.Remote, b)
+}
+
+func (h TrainHost) checkRange(ctx context.Context, repo string, b TrainBuild) error {
 	base := b.Train.Base
 	if !shaRE.MatchString(base) || base == b.Train.Tip || len(b.Train.Items) == 0 || b.Host != h.Name || b.Remote != h.Remote || !reflect.DeepEqual(b.Rules, h.Rules) || filepath.Dir(b.Checkout) != h.Dir || !shaRE.MatchString(b.Train.Tip) {
-		return errors.New("target or base changed")
+		return ErrTrainMismatch
 	}
-	if err := h.policy(ctx, base); err != nil {
+	if err := h.policyAt(ctx, repo, base); err != nil {
 		return err
 	}
-	if _, err := git(ctx, h.env(), h.repo(), "merge-base", "--is-ancestor", base, b.Train.Tip); err != nil {
-		return errors.New("not a fast-forward")
+	if err := trainAncestor(ctx, h.env(), h.repo(), base, b.Train.Tip); err != nil {
+		return err
 	}
 	checks, post, err := h.commands(ctx, b.Train)
 	if err != nil {
 		return err
 	}
 	if !slices.Equal(checks, b.Checks) || !slices.Equal(post, b.Post) {
-		return errors.New("release checks changed")
+		return ErrTrainMismatch
 	}
 	return nil
 }
@@ -438,7 +470,7 @@ func (h TrainHost) TakeBack(ctx context.Context, b TrainBuild, id string) (strin
 	for _, it := range b.Train.Items {
 		if it.RunID == id {
 			policy := migrationPolicy{roots: b.Rules.Migrations, schema: b.Rules.Schema, orderName: b.Rules.MigrationOrder}
-			back, conflicts, err := inverseRange(ctx, h.env(), h.repo(), h.Dir, b.Train.Base, tip, it.Base, it.Tip, policy)
+			back, conflicts, err := inverseRange(ctx, h.env(), h.repo(), h.Dir, b.Train.Base, tip, it.Base, it.Tip, policy, nil)
 			if len(conflicts) > 0 {
 				return "", errors.New("revert conflicts in " + listed(conflicts, 5))
 			}

@@ -287,6 +287,9 @@ func (l *Link) session(ctx context.Context) error {
 			}
 		case CommandFrame:
 			if f.Command != nil {
+				if f.Command.Kind == MergeQueueReleaseKind && !strings.HasPrefix(l.url(), "wss://") {
+					f.Command.TrainSignature = nil
+				}
 				f.Command.arrived()
 				select {
 				case l.commands <- *f.Command:

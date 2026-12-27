@@ -43,7 +43,8 @@ type Command struct {
 	Attempt int `json:"attempt,omitempty"`
 	// ServerTime is the server's clock as it sent this, so a host whose own is off can still tell
 	// what happened before CreatedAt (stop_run_agents). Zero from a server that does not say.
-	ServerTime time.Time `json:"serverTime,omitzero"`
+	ServerTime     time.Time `json:"serverTime,omitzero"`
+	TrainSignature []byte    `json:"trainSignature,omitempty"`
 	// received is when it came here, on this host's clock: before it waited for anything.
 	received time.Time
 }
@@ -269,12 +270,16 @@ type CommandResult struct {
 
 	SessionUpload *SessionUploadResult `json:"sessionUpload,omitempty"` // devbox_upload_sessions: how the last upload ended
 
+	Train     *TrainResult       `json:"train,omitempty"`
 	QueuePlan *runner.PlanResult `json:"queuePlan,omitempty"` // merge_queue_plan: the trains
 }
 
 // ParseCommand decodes args for kind strictly (no unknown fields) and checks what it needs. The
 // server refuses a command that does not parse, so a host never receives one.
 func ParseCommand(kind string, args json.RawMessage) (any, error) {
+	if kind == MergeQueueReleaseKind {
+		return DecodeTrainArgs(args)
+	}
 	if err := agenttext.Validate(kind); err != nil {
 		return nil, err
 	}
@@ -522,6 +527,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	parsed, err := ParseCommand(cmd.Kind, cmd.Args)
 	if err != nil {
 		return CommandResult{NotStarted: cmd.Kind == BotTurnStartKind}, err
+	}
+	if a, ok := parsed.(TrainArgs); ok {
+		return w.executeTrain(ctx, cmd, a)
 	}
 	if a, ok := parsed.(ReadGitFileArgs); ok {
 		content, err := ReadGitFile(ctx, a)
@@ -1302,7 +1310,7 @@ func (r *Runner) run(ctx context.Context, cmd Command) CommandUpdate {
 		timeout = 5 * time.Minute
 	}
 	deadline := now().Add(timeout)
-	if (cmd.waitsForTurn() || cmd.Kind == RunContainerGateKind || cmd.Kind == RunContainerLandKind || cmd.Kind == RunContainerVerifyKind || cmd.Kind == MergeQueuePlanKind) && cmd.ExpiresAt.After(deadline) {
+	if cmd.Kind == MergeQueueReleaseKind || (cmd.waitsForTurn() || cmd.Kind == RunContainerGateKind || cmd.Kind == RunContainerLandKind || cmd.Kind == RunContainerVerifyKind || cmd.Kind == MergeQueuePlanKind) && cmd.ExpiresAt.After(deadline) {
 		deadline = cmd.ExpiresAt
 	}
 	if cmd.Kind == RunContainerCreateKind {
@@ -1311,6 +1319,9 @@ func (r *Runner) run(ctx context.Context, cmd Command) CommandUpdate {
 	ectx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	res, err := r.Exec(ectx, cmd)
+	if cmd.Kind == MergeQueueReleaseKind && err != nil {
+		return CommandUpdate{ID: cmd.ID, Status: CommandFailed, Error: "release_failed"}
+	}
 	var b json.RawMessage
 	if res != (CommandResult{}) {
 		b, _ = json.Marshal(res)

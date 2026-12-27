@@ -42,6 +42,9 @@ func TestQueueSoloCoverage(t *testing.T) {
 			}
 		}
 	}
+	check("internal/hostclient/train*.go", "internal/hostclient/train.go", "internal/hostclient/train_future.go")
+	check("internal/runner/train*.go", "internal/runner/train_credentials.go", "internal/runner/train_future.go")
+	check("internal/fleet/train*.go", "internal/fleet/train_sign.go", "internal/fleet/train_future.go")
 	for _, name := range []string{
 		"internal/web/auth.go",
 		"internal/workflow/agent_tokens.go",

@@ -36,7 +36,7 @@ func TestReleaseRefusesEnvironmentFile(t *testing.T) {
 		t.Fatalf("unexpected assembly: %+v", b)
 	}
 	setup := PlannedTrain{Base: g.items[0].Base, Tip: g.items[0].Sha}
-	if _, _, err := h.commands(t.Context(), setup); err == nil || !strings.Contains(err.Error(), EnvironmentFile) || !strings.Contains(err.Error(), "ordinary way") {
+	if _, _, err := h.commands(t.Context(), setup); !errors.Is(err, ErrTrainMismatch) || !strings.Contains(err.Error(), EnvironmentFile) || !strings.Contains(err.Error(), "ordinary way") {
 		t.Fatalf("expected the assembled range to require ordinary land, got %v", err)
 	}
 }
@@ -56,6 +56,64 @@ func TestPlanKeepsEnvironmentFileSolo(t *testing.T) {
 				t.Fatalf("expected a solo plan for the signed setup change: %+v", res)
 			}
 		})
+	}
+}
+
+func TestReleaseBundleEvidence(t *testing.T) {
+	t.Parallel()
+	g, h := releaseRig(t, "true")
+	g.signed("first", map[string]string{"one": "a"})
+	fetch := h.Bundle
+	h.Bundle = func(context.Context, string) (string, error) { return "", errors.New("download interrupted") }
+	if b, err := h.Assemble(t.Context(), g.items); err == nil || len(b.Out) != 0 {
+		t.Fatal("failed transport produced a member verdict")
+	}
+	shadow := g.plan(func(o *PlanOptions) { o.Bundle = h.Bundle })
+	if len(shadow.Out) != 1 || shadow.Out[0].State != PlanNoCommits {
+		t.Fatal("shadow plan lost the download diagnostic")
+	}
+	h.Bundle = func(context.Context, string) (string, error) { return filepath.Join(g.dir, "missing"), nil }
+	if b, err := h.Assemble(t.Context(), g.items); err == nil || len(b.Out) != 0 {
+		t.Fatal("missing download produced a member verdict")
+	}
+	h.Bundle = fetch
+	g.items[0].Bytes++
+	if b, err := h.Assemble(t.Context(), g.items); err != nil || len(b.Out) != 1 || b.Out[0].State != PlanNoCommits {
+		t.Fatal("invalid bytes must still fail validation", err)
+	}
+}
+
+func TestReleaseRangeEvidence(t *testing.T) {
+	t.Parallel()
+	g, h := releaseRig(t, "true")
+	g.signed("first", map[string]string{"one": "a"})
+	g.signed("second", map[string]string{"two": "b"})
+	b, err := h.Assemble(t.Context(), g.items)
+	if err != nil || len(b.Train.Items) != 2 {
+		t.Fatal("assembly", err)
+	}
+	ctx := t.Context()
+	if err := h.CheckRange(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	changed := b
+	changed.Train.Tip = strings.Repeat("f", 40)
+	if err := h.CheckRange(ctx, changed); err == nil || errors.Is(err, ErrTrainMismatch) {
+		t.Fatal("missing object is not evidence of a mismatch", err)
+	}
+	changed.Train.Base, changed.Train.Tip = b.Train.Tip, b.Train.Base
+	if err := h.checkRange(ctx, h.repo(), changed); !errors.Is(err, ErrTrainMismatch) {
+		t.Fatal("reverse ancestry must fail positively", err)
+	}
+	changed = b
+	changed.Post = []string{"different"}
+	if err := h.CheckRange(ctx, changed); !errors.Is(err, ErrTrainMismatch) {
+		t.Fatal("different post checks must fail positively", err)
+	}
+	h.Rules.Suite = "different"
+	b.Rules = h.Rules
+	if err := h.CheckRange(ctx, b); !errors.Is(err, ErrTrainMismatch) {
+		t.Fatal("policy differs from the base", err)
 	}
 }
 

@@ -28,6 +28,7 @@ type RebaseOptions struct {
 
 	// onConflict hears what git said of a conflict that stops the rebase, while it is still open.
 	onConflict func(said string)
+	isolation  TrainIsolation
 }
 
 // Rebased is how a rebase ended: at Head, or stopped by Conflict.
@@ -404,7 +405,16 @@ func (r *rebaser) build(ctx context.Context) (bool, error) {
 		_, _ = fmt.Fprintf(r.o.Progress, "Building the built files again (%s) at %s\n", r.list.Build, short(head))
 	}
 	r.building = true
-	out := runCheck(ctx, r.buildEnv, r.dir, GateCheck{Name: "build", Run: r.list.Build, Timeout: buildTimeout, Required: true})
+	check := GateCheck{Name: "build", Run: r.list.Build, Timeout: buildTimeout, Required: true}
+	var out GateOutcome
+	if r.o.isolation != nil {
+		out, err = r.o.isolation.Run(ctx, r.dir, trainCheckEnv(), check)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		out = runCheck(ctx, r.buildEnv, r.dir, check)
+	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}

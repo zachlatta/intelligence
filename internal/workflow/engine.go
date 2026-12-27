@@ -1589,6 +1589,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	if err != nil || !c.Finished() {
 		return err
 	}
+	if c.Kind == hostclient.MergeQueueReleaseKind {
+		return e.trainCommandDone(ctx, c)
+	}
 	var res hostclient.CommandResult
 	if len(c.Result) > 0 {
 		_ = json.Unmarshal(c.Result, &res)
@@ -1822,6 +1825,13 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	}
 	if !uuidRe.MatchString(runID) {
 		return "", ErrNotFound
+	}
+	if len(e.trains) > 0 && (m.Train || m.Move == "land" || m.Move == "landed") {
+		sampled, err := e.sampleMove(ctx, host, runID, m.Train)
+		if err != nil {
+			return "", err
+		}
+		ctx = sampled
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	ctx, flushEnded := e.collectEndedRuns(ctx)

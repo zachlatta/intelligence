@@ -78,6 +78,9 @@ func scanCommand(row pgx.Row) (Command, error) {
 // Enqueue queues a command someone sends host, created at at, that expires ttl later, and audits
 // who sent it: the commands row does not say, and goes with the host.
 func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.RawMessage, ttl time.Duration, at time.Time) (Command, error) {
+	if kind == hostclient.MergeQueueReleaseKind {
+		return Command{}, &BadCommandError{errReleaseAuthority}
+	}
 	if err := refuseOversizedArgs(args); err != nil {
 		return Command{}, err
 	}
@@ -157,6 +160,13 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, host, kind string, args json.RawM
 // EnqueueByTx is EnqueueTx for a command that is of no use to a host that does not get it before by (nil:
 // none such). It says nothing of one a host has: that has its whole ttl.
 func EnqueueByTx(ctx context.Context, tx pgx.Tx, host, kind string, args json.RawMessage, ttl time.Duration, by *time.Time, at time.Time) (Command, error) {
+	if kind == hostclient.MergeQueueReleaseKind {
+		return Command{}, &BadCommandError{errReleaseAuthority}
+	}
+	return enqueueByTx(ctx, tx, host, kind, args, ttl, by, at)
+}
+
+func enqueueByTx(ctx context.Context, tx pgx.Tx, host, kind string, args json.RawMessage, ttl time.Duration, by *time.Time, at time.Time) (Command, error) {
 	if err := refuseOversizedArgs(args); err != nil {
 		return Command{}, err
 	}
@@ -333,31 +343,43 @@ func (r *Registry) UpdateCommand(ctx context.Context, host string, u hostclient.
 	if !uuidRe.MatchString(u.ID) {
 		return ErrUnknownCommand
 	}
-	var sql string
-	args := []any{host, u.ID, at}
-	switch u.Status {
-	case hostclient.CommandRunning:
-		sql = `UPDATE commands SET status = 'running', started_at = coalesce(started_at, $3)
-			WHERE host = $1 AND id = $2 AND status IN ('queued', 'sent', 'running')`
-	case hostclient.CommandSucceeded, hostclient.CommandFailed:
-		var result []byte
-		if len(u.Result) > 0 {
-			if !json.Valid(u.Result) {
-				return errors.New("command result is not JSON")
-			}
-			result = u.Result
-		}
-		sql = `UPDATE commands SET status = $4, result = $5, error = $6, finished_at = $3
-			WHERE host = $1 AND id = $2 AND status NOT IN ('succeeded', 'failed')
-			RETURNING kind, args, created_at`
-		args = append(args, u.Status, result, u.Error)
-	default:
-		return fmt.Errorf("a host cannot set a command %q", u.Status)
-	}
 	var changed bool
 	err := pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
 		var kind string
 		var cmdArgs []byte
+		var expiry time.Time
+		var attempts int
+		err := tx.QueryRow(ctx, `SELECT kind,args,expires_at,attempts FROM commands WHERE host=$1 AND id=$2 FOR NO KEY UPDATE`, host, u.ID).Scan(&kind, &cmdArgs, &expiry, &attempts)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrUnknownCommand
+		}
+		if err != nil {
+			return err
+		}
+		if kind == hostclient.MergeQueueReleaseKind {
+			u = trainUpdate(u, host, cmdArgs, attempts, at, expiry)
+		}
+		var sql string
+		args := []any{host, u.ID, at}
+		switch u.Status {
+		case hostclient.CommandRunning:
+			sql = `UPDATE commands SET status = 'running', started_at = coalesce(started_at, $3)
+				WHERE host = $1 AND id = $2 AND status IN ('queued', 'sent', 'running')`
+		case hostclient.CommandSucceeded, hostclient.CommandFailed:
+			var result []byte
+			if len(u.Result) > 0 {
+				if !json.Valid(u.Result) {
+					return errors.New("command result is not JSON")
+				}
+				result = u.Result
+			}
+			sql = `UPDATE commands SET status = $4, result = $5, error = $6, finished_at = $3
+				WHERE host = $1 AND id = $2 AND status NOT IN ('succeeded', 'failed')
+				RETURNING kind, args, created_at`
+			args = append(args, u.Status, result, u.Error)
+		default:
+			return fmt.Errorf("a host cannot set a command %q", u.Status)
+		}
 		var createdAt time.Time
 		if u.Status == hostclient.CommandRunning {
 			tag, err := tx.Exec(ctx, sql, args...)
@@ -416,7 +438,7 @@ func (r *Registry) UpdateCommand(ctx context.Context, host string, u hostclient.
 				return err
 			}
 		}
-		_, err := tx.Exec(ctx, notifySQL, CommandTopic(u.ID))
+		_, err = tx.Exec(ctx, notifySQL, CommandTopic(u.ID))
 		return err
 	})
 	if err != nil || changed {

@@ -6402,6 +6402,17 @@ No production server has train release authority. The server refuses
 queue only plans. A repository file, an existing approval or the release of a hold cannot turn
 releases on. Ordinary landing still uses the existing commands.
 
+Production mounts neither a release bundle endpoint nor a push claim endpoint. There is no
+configured release signer, credential issuer or isolated check runner. Enabling delivery requires
+a separate deployment decision, provisioning and review, including verifying branch protection
+read access and whether the protected branch permits direct fast-forward updates.
+
+For a release, `repo_merge_trains.inputs` records a digest of the ordered requests, handovers
+and work assigned to the current command. The command ID, epoch and deadline identify that
+attempt. A signed push command would reserve an opportunity to request a single-use grant.
+Only a fresh server decision after the host validates its checkout could authorize that send.
+The host keeps a durable record per lease so a lost response cannot cause another push.
+
 Release authority would bind an account and repository to a trusted host and a policy pinned
 by the service. The base branch would also need `mode land` and a matching
 `.intelligence/release.json`. Its fields specify the default `Branch`, allowed `Hosts`, shared

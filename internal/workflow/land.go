@@ -515,7 +515,7 @@ func (e *Engine) ReconcileLand(ctx context.Context) error {
 		}
 	}
 	for k, a := range e.trains {
-		if err := e.advanceTrains(ctx, k, a); err != nil {
+		if err := e.scheduleTrains(ctx, k, a); err != nil {
 			errs = append(errs, err)
 		}
 	}

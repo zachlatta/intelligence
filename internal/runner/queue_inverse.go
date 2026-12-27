@@ -23,7 +23,7 @@ func changeBuildFailed(err error) bool {
 
 // Invert a range as one tree change, including merges. Use the original
 // base's build instructions for both planning and recovery.
-func inverseRange(ctx context.Context, env []string, repo, root, base, tip, from, to string, policy migrationPolicy) (string, []string, error) {
+func inverseRange(ctx context.Context, env []string, repo, root, base, tip, from, to string, policy migrationPolicy, isolation TrainIsolation) (string, []string, error) {
 	list, err := landListAt(ctx, env, repo, base)
 	if err != nil {
 		return "", nil, err
@@ -61,7 +61,7 @@ func inverseRange(ctx context.Context, env []string, repo, root, base, tip, from
 		defer cancel()
 		_, _ = git(cleanup, env, repo, "worktree", "remove", "--force", dir)
 	}()
-	r := rebaser{env: withEnv(env, "GIT_LITERAL_PATHSPECS=1"), buildEnv: env, dir: dir, base: tip, list: list}
+	r := rebaser{o: RebaseOptions{isolation: isolation}, env: withEnv(env, "GIT_LITERAL_PATHSPECS=1"), buildEnv: env, dir: dir, base: tip, list: list}
 	if _, err := r.git(ctx, "read-tree", "--reset", "-u", tree); err != nil {
 		return "", nil, err
 	}

@@ -60,6 +60,13 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
 	if !bound {
 		return nil
 	}
+	if err := lockLandLane(ctx, tx, k, a.host.Rules.Lane); err != nil {
+		return err
+	}
+	if err := e.freshTrain(ctx, tx, trainSubject{k: k, member: r.ID}); err != nil {
+		return conflict("Waiting for a fresh protected branch observation.")
+	}
+	v := evidence(ctx)
 	busy, err := e.landBusy(ctx, tx, k, a.host.Rules.Lane)
 	if err != nil {
 		return err
@@ -77,7 +84,9 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
 		if err != nil {
 			return err
 		}
-		if base == c.Base && head != c.Head || !a.host.ExcludesPush(ctx, base, head, c.Base) {
+		history := v.answers["history"]
+		if base == c.Base && head != c.Head || v.lease != id || v.from != base || v.to != head ||
+			history.Head != c.Base || history.Result != "pass" {
 			return conflict("Cannot rule out the earlier push. Check the protected branch before retrying.")
 		}
 		if _, err := tx.Exec(ctx, "UPDATE repo_land_leases SET released_at=$2 WHERE id=$1", id, e.Now()); err != nil {
@@ -89,7 +98,7 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
 			return conflict("The deployment lane is occupied. Do not push.")
 		}
 	}
-	base, err := a.host.Current(ctx)
+	base, err := v.current()
 	if err != nil || !c.Tested || !commitRe.MatchString(c.Head) || c.Head == c.Base || base != c.Base || c.Branch != a.host.Rules.Branch {
 		return conflict("The protected branch or base changed. Do not push.")
 	}
@@ -108,7 +117,23 @@ func (e *Engine) finishWorker(ctx context.Context, tx pgx.Tx, r run, l LandRepor
 	if !bound {
 		return nil
 	}
-	head, err := a.host.Current(ctx)
+	// Owner recovery holds the lane while recording member events.
+	// Never wait on that lane while holding a member's run lock.
+	var open bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_requests
+ WHERE run_id=$1 AND handover IS NOT NULL AND status IN ('waiting','landing'))`, r.ID).Scan(&open); err != nil {
+		return err
+	}
+	if open {
+		return conflict("A run with an open train request cannot report a worker landing.")
+	}
+	if err := lockLandLane(ctx, tx, k, a.host.Rules.Lane); err != nil {
+		return err
+	}
+	if err := e.freshTrain(ctx, tx, trainSubject{k: k, member: r.ID}); err != nil {
+		return conflict("Waiting for fresh delivery evidence.")
+	}
+	head, err := evidence(ctx).current()
 	if err != nil || head != l.Landed {
 		return conflict("Cannot confirm the reported branch tip. The reservation stays held.")
 	}
@@ -143,6 +168,11 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 	if !c.SendersDrained || !uuidRe.MatchString(c.ResolveLease) || !commitRe.MatchString(c.ObservedTip) || why == "" ||
 		c.Mode != nil || c.StopBotSlugs != nil || c.ReorderBotSlugs != nil || c.BotIDs != nil {
 		return bad("Resolve a single lease with its observed tip, confirmation that all senders stopped and a reason.")
+	}
+	sub := trainSubject{k: k, resolving: c.ResolveLease}
+	ctx, err = e.sampleTrain(ctx, sub, a)
+	if err != nil {
+		return err
 	}
 	text := fmt.Sprintf("Owner confirmed senders stopped for lease %s at %s. %s", c.ResolveLease, c.ObservedTip, why)
 	return e.changeQueue(ctx, k, actor, "merge_queue.resolve_lease", "settings", "", text, func(tx pgx.Tx, s queueSettings) error {
@@ -211,7 +241,10 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 		default:
 			return conflict("Missing land owner.")
 		}
-		if head, err := a.host.Current(ctx); err != nil || head != c.ObservedTip {
+		if err := e.freshTrain(ctx, tx, sub); err != nil {
+			return conflict("Waiting for fresh lease evidence.")
+		}
+		if head, err := evidence(ctx).current(); err != nil || head != c.ObservedTip {
 			return conflict("Cannot confirm the reviewed protected branch tip.")
 		}
 		_, err = tx.Exec(ctx, "UPDATE repo_land_leases SET released_at=$2 WHERE id=$1", c.ResolveLease, now)

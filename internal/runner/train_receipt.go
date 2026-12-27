@@ -1,0 +1,335 @@
+package runner
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func (h GitHubTrain) Assemble(ctx context.Context, items []PlanItem, bundle func(context.Context, string) (string, error)) (TrainBuild, PlanResult, error) {
+	if h.Isolation == nil || bundle == nil || len(items) == 0 {
+		return TrainBuild{}, PlanResult{}, errTrainRead
+	}
+	base, err := h.Current(ctx)
+	if err != nil {
+		return TrainBuild{}, PlanResult{}, err
+	}
+	local := h.local()
+	local.Bundle = bundle
+	b, plan, err := local.assemble(ctx, items, base, PlanOptions{isolation: h.Isolation, fetch: func(ctx context.Context, repo, dst string) error {
+		if err := h.fetch(ctx, repo, dst, base); err != nil {
+			return err
+		}
+		return local.policyAt(ctx, repo, base)
+	}})
+	if err != nil {
+		return TrainBuild{}, PlanResult{}, errTrainRead
+	}
+	plan.Steps = nil
+	for i := range plan.Out {
+		plan.Out[i].Why = plan.Out[i].State
+		plan.Out[i].Files = nil
+	}
+	if len(plan.Trains) == 0 {
+		return b, plan, nil
+	}
+	var id [32]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return TrainBuild{}, PlanResult{}, errTrainRead
+	}
+	b.Checkout = hex.EncodeToString(id[:])
+	if err := writeReceiptFile(filepath.Join(h.Dir, b.Checkout+".build"), []byte(TrainDigest(b))); err != nil {
+		return TrainBuild{}, PlanResult{}, errTrainRead
+	}
+	return b, plan, nil
+}
+
+func (h GitHubTrain) matches(b TrainBuild, suffix string, value any) bool {
+	if !trainHash.MatchString(b.Checkout) {
+		return false
+	}
+	name := filepath.Join(h.Dir, b.Checkout+suffix)
+	info, err := os.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != 64 {
+		return false
+	}
+	data, err := os.ReadFile(name)
+	return err == nil && string(data) == TrainDigest(value)
+}
+
+func (h GitHubTrain) CheckRange(ctx context.Context, b TrainBuild) error {
+	if !h.ready() {
+		return errTrainRead
+	}
+	if b.Host != h.Target.Host || b.Remote != h.Target.Repo || TrainDigest(b.Rules) != h.Target.PolicyDigest {
+		return ErrTrainMismatch
+	}
+	if !h.matches(b, ".build", b) {
+		return errTrainRead
+	}
+	local := h.local()
+	b.Checkout = filepath.Join(h.Dir, b.Checkout)
+	if err := local.checkRange(ctx, local.repo(), b); err != nil {
+		return err
+	}
+	at := b.Train.Base
+	for _, it := range b.Train.Items {
+		if it.Base != at || it.Tip == at || !shaRE.MatchString(it.Tip) {
+			return ErrTrainMismatch
+		}
+		count, err := git(ctx, local.env(), local.repo(), "rev-list", "--count", at+".."+it.Tip)
+		if err != nil {
+			return errTrainRead
+		}
+		if err := trainAncestor(ctx, local.env(), local.repo(), at, it.Tip); err != nil {
+			return err
+		}
+		if count != strconv.Itoa(it.Commits) {
+			return ErrTrainMismatch
+		}
+		at = it.Tip
+	}
+	if at != b.Train.Tip {
+		return ErrTrainMismatch
+	}
+	return nil
+}
+
+func (h GitHubTrain) detached(ctx context.Context, path, head string) error {
+	if err := os.Mkdir(path, 0o700); err != nil {
+		return errTrainRead
+	}
+	local := h.local()
+	for _, args := range [][]string{
+		{"init", "--quiet"},
+		{"fetch", "--no-tags", "--no-recurse-submodules", "--", local.repo(), head},
+		{"checkout", "--quiet", "--detach", head},
+	} {
+		if _, err := git(ctx, local.env(), path, args...); err != nil {
+			_ = os.RemoveAll(path)
+			return errTrainRead
+		}
+	}
+	return nil
+}
+
+func (h GitHubTrain) clean(ctx context.Context, path, head string) bool {
+	for _, dir := range []string{path, filepath.Join(path, ".git")} {
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	return h.local().clean(ctx, path, head)
+}
+
+func (h GitHubTrain) check(ctx context.Context, dir, base, head string, c GateCheck) (GateOutcome, error) {
+	if h.Isolation == nil || !h.clean(ctx, dir, head) {
+		return GateOutcome{}, errTrainRead
+	}
+	o, err := h.Isolation.Run(ctx, dir, append(trainCheckEnv(), "INTELLIGENCE_LAND_RANGE="+base+".."+head), c)
+	if err != nil || o.Name != c.Name || o.Run != c.Run || o.Result != GatePass && o.Result != GateFail ||
+		ctx.Err() != nil || !h.clean(ctx, dir, head) {
+		return GateOutcome{}, errTrainRead
+	}
+	o.Output = ""
+	return o, nil
+}
+
+func (h GitHubTrain) Test(ctx context.Context, b TrainBuild) (TrainProof, error) {
+	if h.Isolation == nil || h.CheckRange(ctx, b) != nil {
+		return TrainProof{}, errTrainRead
+	}
+	p := TrainProof{Head: b.Train.Tip, Base: b.Train.Base, Host: b.Host, Checkout: b.Checkout}
+	dir := filepath.Join(h.Dir, b.Checkout)
+	if err := h.detached(ctx, dir, p.Head); err != nil {
+		return TrainProof{}, err
+	}
+	// This attempt created the checkout exclusively. Only a completed
+	// receipt may keep it across retries of the same build.
+	recorded := false
+	defer func() {
+		if !recorded {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	for _, c := range b.Checks {
+		o, err := h.check(ctx, dir, p.Base, p.Head, c)
+		if err != nil {
+			return TrainProof{}, err
+		}
+		p.Outcomes = append(p.Outcomes, o)
+		if o.Result != GatePass {
+			p.Failed = c.Name
+			break
+		}
+	}
+	if err := writeReceiptFile(dir+".proof", []byte(TrainDigest([]any{b, p}))); err != nil {
+		return TrainProof{}, err
+	}
+	recorded = true
+	return p, nil
+}
+
+func (h GitHubTrain) Triage(ctx context.Context, b TrainBuild, p TrainProof) (string, string, error) {
+	n := len(p.Outcomes) - 1
+	if h.Isolation == nil || n < 0 || n >= len(b.Checks) || p.Failed == "" || b.Checks[n].Name != p.Failed ||
+		!h.matches(b, ".proof", []any{b, p}) || h.CheckRange(ctx, b) != nil {
+		return "", "", errTrainRead
+	}
+	fails := func(head string) (bool, error) {
+		dir, err := os.MkdirTemp(h.Dir, "triage-")
+		if err != nil {
+			return false, errTrainRead
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		path := filepath.Join(dir, "checkout")
+		if err := h.detached(ctx, path, head); err != nil {
+			return false, err
+		}
+		o, err := h.check(ctx, path, p.Base, head, b.Checks[n])
+		return o.Result == GateFail, err
+	}
+	if red, err := fails(p.Head); err != nil || !red {
+		return "", "flaky", err
+	}
+	if red, err := fails(p.Base); err != nil || red {
+		return "", "base", err
+	}
+	for _, it := range b.Train.Items {
+		if red, err := fails(it.Tip); err != nil || red {
+			return it.RunID, "member", err
+		}
+	}
+	return "", "inconclusive", nil
+}
+
+type TrainPushReceipt struct {
+	Target    TrainTarget `json:"target"`
+	CommandID string      `json:"commandId"`
+	Lease     string      `json:"lease"`
+	Request   string      `json:"request"`
+	Result    string      `json:"result"`
+	Digest    string      `json:"digest"`
+}
+
+func (r TrainPushReceipt) checksum() string {
+	r.Digest = ""
+	return TrainDigest(r)
+}
+
+func (r TrainPushReceipt) Valid(t TrainTarget, id, lease, request string) bool {
+	return r.Target == t && r.CommandID == id && r.Lease == lease && r.Request == request && r.Digest == r.checksum() &&
+		slices.Contains([]string{"sent", "unknown", "unsent"}, r.Result)
+}
+
+// Mark the lease durably before requesting authority. A missing record on
+// redelivery, or any unfinished record, leaves the outcome unknown.
+func (h GitHubTrain) PushExact(ctx context.Context, intent TrainGrant, attempt int, b TrainBuild, p TrainProof, claim func(context.Context) (TrainGrant, error)) (TrainPushReceipt, error) {
+	if !h.ready() || h.Isolation == nil || claim == nil || attempt < 1 || !runIDRE.MatchString(intent.Lease) ||
+		!runIDRE.MatchString(intent.CommandID) || !runIDRE.MatchString(intent.TrainID) || !runIDRE.MatchString(intent.Epoch) ||
+		!trainHash.MatchString(intent.Digest) || intent.Target != h.Target || intent.Base != b.Train.Base || intent.Tip != b.Train.Tip {
+		return TrainPushReceipt{}, errTrainRead
+	}
+	path := filepath.Join(h.Dir, "send-"+intent.Lease)
+	unlock, err := lockFile(ctx, path+".lock")
+	if err != nil {
+		return TrainPushReceipt{}, errTrainRead
+	}
+	defer unlock()
+	var r TrainPushReceipt
+	data, err := os.ReadFile(path)
+	if err == nil && json.Unmarshal(data, &r) == nil && r.Valid(h.Target, intent.CommandID, intent.Lease, intent.Digest) {
+		return r, nil
+	}
+	if attempt != 1 || !errors.Is(err, os.ErrNotExist) || writeReceiptFile(path, []byte("started")) != nil {
+		return TrainPushReceipt{}, errTrainRead
+	}
+	r = TrainPushReceipt{Target: h.Target, CommandID: intent.CommandID, Lease: intent.Lease, Request: intent.Digest, Result: "unsent"}
+	valid := func() bool {
+		return p.Green(b) && h.matches(b, ".proof", []any{b, p}) && h.CheckRange(ctx, b) == nil &&
+			h.clean(ctx, filepath.Join(h.Dir, b.Checkout), intent.Tip)
+	}
+	if valid() {
+		g, err := claim(ctx)
+		intent.Expires = g.Expires
+		if err != nil || intent != g || !time.Now().Before(g.Expires) || time.Until(g.Expires) > 45*time.Second {
+			r.Result = "unknown"
+		} else if valid() {
+			r.Result = h.send(ctx, g)
+		}
+	}
+	r.Digest = r.checksum()
+	data, err = json.Marshal(r)
+	if err != nil || writeReceiptFile(path, data) != nil {
+		return TrainPushReceipt{}, errTrainRead
+	}
+	return r, nil
+}
+
+func (h GitHubTrain) send(ctx context.Context, g TrainGrant) string {
+	ctx, cancel := context.WithDeadline(ctx, g.Expires)
+	defer cancel()
+	if tip, err := h.Current(ctx); err != nil || tip != g.Base {
+		return "unsent"
+	}
+	dir, err := os.MkdirTemp(h.Dir, "guard-")
+	if err != nil {
+		return "unsent"
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	dst := "refs/heads/" + h.Target.Branch
+	guard := "#!/bin/sh\nset -eu\nread -r src new dst old extra || exit 1\n" +
+		"[ \"$new\" = '" + g.Tip + "' ] && [ \"$dst\" = '" + dst + "' ] && [ \"$old\" = '" + g.Base + "' ] && [ -z \"$extra\" ] || exit 1\n" +
+		"if read -r more; then exit 1; fi\nexit 0\n"
+	hook := filepath.Join(dir, "pre-push")
+	if os.WriteFile(hook, []byte(guard), 0o500) != nil || !probeTrainGuard(ctx, hook, g.Tip, dst, g.Base) {
+		return "unsent"
+	}
+	s, err := h.Credentials.Push(ctx, g)
+	if err != nil || s == nil {
+		s.Close()
+		return "unsent"
+	}
+	defer s.Close()
+	if !s.valid(h.Target, h.Identity, "write") || ctx.Err() != nil {
+		return "unsent"
+	}
+	info, err := os.Lstat(hook)
+	if err != nil || info == nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o500 {
+		return "unsent"
+	}
+	if data, err := os.ReadFile(hook); err != nil || string(data) != guard {
+		return "unsent"
+	}
+	out, err := h.transport(ctx, s, h.local().repo(), dir, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "--", h.remote(), g.Tip+":"+dst)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if err == nil && len(lines) == 3 && strings.HasPrefix(lines[0], "To ") && strings.HasPrefix(lines[1], " \t"+g.Tip+":"+dst+"\t") && lines[2] == "Done" {
+		return "sent"
+	}
+	return "unknown"
+}
+
+// Git can skip a non-executable hook even when its mode bits look right.
+// Exercise both outcomes before requesting a write credential.
+func probeTrainGuard(ctx context.Context, hook, tip, dst, base string) bool {
+	run := func(old string) error {
+		cmd := exec.CommandContext(ctx, hook)
+		cmd.Env = trainCheckEnv()
+		cmd.Stdin = strings.NewReader(tip + " " + tip + " " + dst + " " + old + "\n")
+		return cmd.Run()
+	}
+	if run(base) != nil {
+		return false
+	}
+	var exit *exec.ExitError
+	return errors.As(run(tip), &exit) && exit != nil && exit.ExitCode() == 1 && ctx.Err() == nil
+}

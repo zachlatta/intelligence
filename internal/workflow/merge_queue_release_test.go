@@ -86,7 +86,7 @@ func releaseFixture(t *testing.T, suite string) *releaseRig {
 	g.exec("INSERT INTO repo_queue_settings(account_id,repo,mode,file_mode) VALUES(1,$1,'land','land')", g.k.repo)
 	h := runner.TrainHost{Dir: t.TempDir(), Remote: filepath.Join(t.TempDir(), "app.git"), Name: "builder", Rules: runner.ReleaseRules{Branch: "stable", Hosts: []string{"builder"}, Lane: "shared", Watch: "2m", MigrationOrder: "timestamp", Migrations: []string{"schema/"}, Schema: []string{"models/"}, Ancestors: []string{}, Conditional: map[string]string{}, CI: []string{"checks"}, Preflight: "test -f file", Suite: suite, Docker: "test -f file", Compatibility: "test -f file", Health: "app", BotStart: "job", Post: []string{"smoke"}}, Bundle: func(_ context.Context, id string) (string, error) { return g.files[id], nil }}
 	g.probe = func(sha, _ string) (string, string) { return sha, "pass" }
-	g.a = trainAuthority{workers: new(sync.WaitGroup), lifetime: t.Context(), observe: func(_ context.Context, sha, name string) trainSample {
+	g.a = trainAuthority{sampling: new(trainSampling), workers: new(sync.WaitGroup), lifetime: t.Context(), observe: func(_ context.Context, sha, name string) trainSample {
 		got, status := g.probe(sha, name)
 		return trainSample{Head: got, Result: status, At: g.now}
 	}, host: h, since: g.now.Add(-time.Minute), head: func(_ context.Context, id string) string { return g.heads[id] }, probe: func(_ context.Context, sha, name string) (string, string) { return g.probe(sha, name) }}
@@ -518,6 +518,7 @@ func TestTrainStopAndRecovery(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				g.waitWorker()
 				if g.one("SELECT count(*)::text FROM repo_land_leases") != "1" || g.one("SELECT count(*)::text FROM repo_merge_train_steps WHERE kind='push'") != "1" {
 					t.Fatal("dispatch was not unique")
 				}
@@ -616,6 +617,7 @@ func (g *releaseRig) waitWorker() {
 	g.t.Helper()
 	done := make(chan struct{})
 	go func() {
+		g.a.sampling.passes.Wait()
 		g.a.workers.Wait()
 		close(done)
 	}()
@@ -638,6 +640,11 @@ func (g *releaseRig) reserve() string {
 	var id string
 	ctx := g.t.Context()
 	e := g.engine()
+	ready := g.one("SELECT id::text FROM repo_merge_trains WHERE release_phase='ready'")
+	ctx, err := e.sampleTrain(ctx, trainSubject{k: g.k, id: ready}, g.a)
+	if err != nil {
+		g.t.Fatal(err)
+	}
 	if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
 		if _, err := readQueueSettings(ctx, tx, g.k); err != nil {
 			return err
@@ -879,16 +886,19 @@ func TestTrainWorkerLifetime(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+		g.a.sampling.passes.Wait()
 		g.now = g.now.Add(time.Minute)
 		if err := g.engine().ReconcileLand(t.Context()); err != nil {
 			stop()
 			t.Fatal(err)
 		}
+		g.a.sampling.passes.Wait()
 		g.now = g.now.Add(time.Minute)
 		if err := g.engine().ReconcileLand(t.Context()); err != nil {
 			stop()
 			t.Fatal(err)
 		}
+		g.a.sampling.passes.Wait()
 		if g.one("SELECT count(*)::text FROM repo_merge_trains WHERE release_phase IN ('closed','checking')") != "2" {
 			stop()
 			t.Fatal("watch stalled behind a check or watchdog killed the worker")
@@ -908,6 +918,35 @@ func TestTrainWorkerLifetime(t *testing.T) {
 			}
 		}
 		g.until("ready")
+	}
+}
+
+func TestTrainMemberCannotReportWorkerDelivery(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "true")
+	id := g.add("first", "one", "new")
+	g.hand(id)
+	ctx := t.Context()
+	e := g.engine()
+	held, err := g.p.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Rollback(ctx) }()
+	if err := lockLandLane(ctx, held, g.k, g.a.host.Rules.Lane); err != nil {
+		t.Fatal(err)
+	}
+	work, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	err = pgx.BeginFunc(work, g.p, func(tx pgx.Tx) error {
+		r, err := e.lockRun(work, tx, 1, id)
+		if err != nil {
+			return err
+		}
+		return e.finishWorker(work, tx, r, LandReport{Base: g.base, Landed: g.heads[id]})
+	})
+	if err == nil || !strings.Contains(err.Error(), "open train request") {
+		t.Fatal("expected refusal before waiting for the lane", err)
 	}
 }
 
@@ -937,6 +976,10 @@ func TestTrainSingleLandFence(t *testing.T) {
 					t.Fatal("train raced outstanding worker")
 				}
 				report := func(base string) error {
+					ctx, err := e.sampleMove(ctx, "builder", id, false)
+					if err != nil {
+						return err
+					}
 					return pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
 						member, err := e.lockRun(ctx, tx, 1, id)
 						if err != nil {

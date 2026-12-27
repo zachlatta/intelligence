@@ -114,9 +114,13 @@ func stream(a *app) http.HandlerFunc {
 			return
 		}
 		retryReport := make(chan struct{})
+		var sign trainSign
+		if r.TLS != nil && a.wf != nil {
+			sign = a.wf.SignTrain
+		}
 		go func() {
 			defer cancel()
-			if err := sendCommands(ctx, cfg, reg, changes, conn, host, id, devboxKeys, private, devboxChanged, replaced, retryReport); err != nil && ctx.Err() == nil {
+			if err := sendCommands(ctx, cfg, reg, changes, conn, host, id, devboxKeys, private, devboxChanged, replaced, retryReport, sign); err != nil && ctx.Err() == nil {
 				log.Printf("stream %s: %v", host, err)
 			}
 		}()
@@ -262,13 +266,15 @@ func receive(ctx context.Context, a *app, host, streamID string, f hostclient.Fr
 	return ack
 }
 
+type trainSign func(context.Context, fleet.Command, *hostclient.Command) error
+
 // sendCommands sends the host's commands down its stream: on connect every command without a
 // result (it may not have arrived), then each new one as it is queued, on any server instance.
 // It pings, so a stream whose host went away ends, and it ends the stream once a newer one has
 // taken the host (replaced).
 func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes *fleet.Changes, conn *websocket.Conn,
 	host, id string, initialKeys []hostclient.KnownHost, initialPrivate *hostclient.FleetPrivate,
-	devboxChanged, replaced, retryReport <-chan struct{}) error {
+	devboxChanged, replaced, retryReport <-chan struct{}, sign trainSign) error {
 	queued, stop := changes.Subscribe(fleet.CommandsTopic(host))
 	defer stop()
 	lastKeysJSON, _ := json.Marshal(initialKeys)
@@ -286,6 +292,12 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 		for _, c := range cmds {
 			w := c.Wire()
 			w.ServerTime = cfg.Now()
+			if c.Kind == hostclient.MergeQueueReleaseKind && (sign == nil || sign(ctx, c, &w) != nil) {
+				if err := reg.FailUnsignedTrain(ctx, c, w.ServerTime); err != nil {
+					log.Print("could not record unsigned release command")
+				}
+				continue
+			}
 			if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.CommandFrame, Command: &w}); err != nil {
 				return err // still sent: the next stream sends it again
 			}

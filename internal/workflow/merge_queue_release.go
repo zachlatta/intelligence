@@ -20,18 +20,22 @@ import (
 // reserved to pushing gets to attempt a push. Recovery only observes the ref.
 type releaseTrain struct {
 	ID, Phase, Lease string
+	Command, Epoch   string
+	Inputs           string
+	Until            *time.Time
 	Attempt          int
 	Build            runner.TrainBuild
 	Proof            runner.TrainProof
 	Watch, Last      *time.Time
 	Samples          map[string]trainSample
+	assembly         []runner.PlanItem // only while consuming a signed assembly result
 }
 
-const releaseColumns = `id::text,release_phase,coalesce(release_lease::text,''),release_attempt,coalesce(release_build,'{}'),coalesce(release_proof,'{}'),watch_since,watch_last,coalesce(release_samples,'{}')`
+const releaseColumns = `id::text,release_phase,coalesce(release_lease::text,''),release_attempt,coalesce(release_build,'{}'),coalesce(release_proof,'{}'),watch_since,watch_last,coalesce(release_samples,'{}'),coalesce(command_id::text,''),coalesce(release_epoch::text,''),inputs,release_until`
 
 func readRelease(row pgx.CollectableRow) (releaseTrain, error) {
 	var t releaseTrain
-	err := row.Scan(&t.ID, &t.Phase, &t.Lease, &t.Attempt, &t.Build, &t.Proof, &t.Watch, &t.Last, &t.Samples)
+	err := row.Scan(&t.ID, &t.Phase, &t.Lease, &t.Attempt, &t.Build, &t.Proof, &t.Watch, &t.Last, &t.Samples, &t.Command, &t.Epoch, &t.Inputs, &t.Until)
 	return t, err
 }
 
@@ -82,7 +86,7 @@ func (e *Engine) pollTrains(ctx context.Context, k queueRepo, a trainAuthority) 
 			return err
 		}
 		rows, err := tx.Query(ctx, `SELECT `+releaseColumns+` FROM repo_merge_trains WHERE account_id=$1 AND repo=$2 AND state='releasing'
- AND release_phase IN ('reserved','pushing','uncertain','deploying','watching') FOR UPDATE SKIP LOCKED`, k.account, k.repo)
+ AND id=$3 AND release_phase IN ('reserved','pushing','uncertain','deploying','watching') FOR UPDATE SKIP LOCKED`, k.account, k.repo, evidence(ctx).id)
 		if err != nil {
 			return err
 		}
@@ -91,6 +95,14 @@ func (e *Engine) pollTrains(ctx context.Context, k queueRepo, a trainAuthority) 
 			return err
 		}
 		for _, t := range active {
+			if err := e.freshTrain(ctx, tx, trainSubject{k: k, id: t.ID}); err != nil {
+				return err
+			}
+			if a.signer != nil && (t.Phase == "pushing" || t.Phase == "uncertain") {
+				if done, err := e.consumeSend(ctx, tx, a, t); done || err != nil {
+					return err
+				}
+			}
 			switch t.Phase {
 			case "reserved":
 				var expired bool
@@ -114,9 +126,6 @@ func (e *Engine) pollTrains(ctx context.Context, k queueRepo, a trainAuthority) 
 // excludes duplicate preparation, but never holds the settings row or the
 // land lease across a suite. A predecessor's watch may overlap preparation.
 func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthority) error {
-	if err := e.pollTrains(ctx, k, a); err != nil {
-		return err
-	}
 	var send string
 	var job trainCheck
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
@@ -154,7 +163,17 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 			return nil
 		}
 		if len(active) != 0 {
-			return e.prepareTrain(ctx, tx, k, a, active[0], &send, &job)
+			t := active[0]
+			if err := e.freshTrain(ctx, tx, trainSubject{k: k, id: t.ID}); err != nil {
+				return err
+			}
+			if err := e.prepareTrain(ctx, tx, k, a, t, &send, &job); err != nil {
+				return err
+			}
+			if a.signer != nil && job.epoch != "" {
+				return e.enqueueTrain(ctx, tx, a, job)
+			}
+			return nil
 		}
 		var waiting bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_requests WHERE account_id=$1 AND repo=$2 AND status='landing' AND handover IS NOT NULL AND train_id IS NULL)`, k.account, k.repo).Scan(&waiting); err != nil || !waiting {
@@ -167,7 +186,7 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 	if err != nil {
 		return err
 	}
-	if job.epoch != "" && a.workers != nil {
+	if a.signer == nil && job.epoch != "" && a.workers != nil {
 		a.workers.Go(func() { e.runTrainJob(a, k, job) })
 	}
 	if send != "" {
@@ -176,8 +195,24 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 	return nil
 }
 
+// A retired claim retains the failed command until the next dispatch.
+// Retries share the first command's deadline, including across restarts.
+func (t releaseTrain) retrying() bool {
+	return t.Command != "" && t.Epoch == "" && t.Until != nil
+}
+
 func (e *Engine) prepareTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority, t releaseTrain, send *string, job *trainCheck) error {
 	now := e.Now()
+	if a.signer != nil && t.retrying() {
+		if t.Until == nil || !now.Before(*t.Until) {
+			return t.abort(ctx, tx, "worker retry deadline expired, repeat checks", true, now)
+		}
+		var ready bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM commands WHERE id=$1
+ AND finished_at <= $2)`, t.Command, now.Add(-15*time.Second)).Scan(&ready); err != nil || !ready {
+			return err
+		}
+	}
 	if t.Phase == "checking" {
 		var expired bool
 		if err := tx.QueryRow(ctx, "SELECT release_until IS NULL OR release_until<=$2 FROM repo_merge_trains WHERE id=$1", t.ID, now).Scan(&expired); err != nil {
@@ -185,6 +220,9 @@ func (e *Engine) prepareTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		}
 		if expired {
 			return t.abort(ctx, tx, "test host lost, repeat checks", true, now)
+		}
+		if a.signer != nil {
+			return e.consumeCheck(ctx, tx, k, a, t)
 		}
 		return nil
 	}
@@ -202,7 +240,7 @@ func (e *Engine) prepareTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		return e.assembleTrain(ctx, tx, k, a, t, job)
 	}
 	b := t.Build
-	head, err := a.host.Current(ctx)
+	head, err := evidence(ctx).current()
 	if err != nil {
 		return t.step(ctx, tx, t.Phase, "branch protection or host unavailable", now)
 	}
@@ -231,14 +269,19 @@ func (e *Engine) assembleTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tr
 	if err != nil || len(items) == 0 {
 		return err
 	}
-	if data, err := json.Marshal(items); err != nil || len(data) > hostclient.MaxPlanBytes {
+	if data, err := json.Marshal(items); err != nil || len(data) > hostclient.MaxTrainArgsBytes {
 		return t.step(ctx, tx, "assembling", "assembly exceeds the host byte limit", e.Now())
 	}
 	job.items = items
+	requests, _, err := trainInputs(ctx, tx, k, t, items)
+	if err != nil {
+		return err
+	}
+	job.requests = requests
 	return e.claimTrainJob(ctx, tx, t, job)
 }
 
-func (e *Engine) saveAssembly(ctx context.Context, tx pgx.Tx, k queueRepo, t releaseTrain, b runner.TrainBuild) error {
+func (e *Engine) saveAssembly(ctx context.Context, tx pgx.Tx, k queueRepo, t releaseTrain, b runner.TrainBuild, requests map[string]int64) error {
 	for _, out := range b.Out {
 		if out.State == runner.PlanLater {
 			continue
@@ -248,8 +291,8 @@ func (e *Engine) saveAssembly(ctx context.Context, tx pgx.Tx, k queueRepo, t rel
 			status = "conflict"
 		}
 		if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests SET status=$2,detail=$3,finished_at=$4,train_id=$5
- WHERE run_id=$1 AND status='landing' AND handover IS NOT NULL AND (train_id IS NULL OR train_id=$5)`,
-			out.RunID, status, out.State+" "+out.Why, e.Now(), t.ID); err != nil {
+ WHERE run_id=$1 AND status='landing' AND handover IS NOT NULL AND id=$6 AND train_id IS NOT DISTINCT FROM $7`,
+			out.RunID, status, out.State+" "+out.Why, e.Now(), t.ID, requests[out.RunID], t.prior()); err != nil {
 			return err
 		}
 	}
@@ -260,12 +303,12 @@ func (e *Engine) saveAssembly(ctx context.Context, tx pgx.Tx, k queueRepo, t rel
 		return err
 	}
 	for i, it := range b.Train.Items {
-		tag, err := tx.Exec(ctx, `UPDATE repo_land_requests SET train_id=$1,detail='assembled for checks' WHERE run_id=$2 AND sha=$3 AND status='landing' AND handover IS NOT NULL`, t.ID, it.RunID, it.Sha)
+		tag, err := tx.Exec(ctx, `UPDATE repo_land_requests SET train_id=$1,detail='assembled for checks' WHERE run_id=$2 AND sha=$3 AND status='landing' AND handover IS NOT NULL AND id=$4 AND train_id IS NOT DISTINCT FROM $5`, t.ID, it.RunID, it.Sha, requests[it.RunID], t.prior())
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() != 1 {
-			return t.abort(ctx, tx, "request withdrawn", false, e.Now())
+			return errNoObservation
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO repo_merge_train_items(train_id,account_id,run_id,place,sha,base_sha,tip_sha,commits,needs_second_review,review_why,migrations)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, t.ID, k.account, it.RunID, i+1, it.Sha, it.Base, it.Tip, it.Commits, it.SecondReview, it.ReviewWhy, append([]runner.MigrationMove{}, it.Migrations...)); err != nil {
@@ -292,7 +335,8 @@ func (e *Engine) armTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAu
 		if !it.SecondReview {
 			continue
 		}
-		sha, status := a.probe(ctx, b.Train.Tip, "review:"+it.RunID)
+		v := evidence(ctx).answers[b.Train.Tip+":review:"+it.RunID]
+		sha, status := v.Head, v.Result
 		if sha == b.Train.Tip && status == "fail" {
 			why := "Second review found a problem."
 			if it.ReviewWhy != "" {
@@ -330,15 +374,38 @@ func (e *Engine) armTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAu
 	if _, err := tx.Exec(ctx, "UPDATE repo_merge_trains SET release_lease=$2,release_until=$3 WHERE id=$1", t.ID, t.Lease, now.Add(time.Minute)); err != nil {
 		return err
 	}
+	if err := t.step(ctx, tx, "reserved", "dispatch reserved, final recheck pending", now); err != nil {
+		return err
+	}
+	if !evidence(ctx).fresh(e.Now()) {
+		return errNoObservation
+	}
+	if a.signer != nil {
+		t.Phase = "reserved"
+		job := trainCheck{train: t}
+		if err := tx.QueryRow(ctx, "SELECT gen_random_uuid()::text").Scan(&job.epoch); err != nil {
+			return err
+		}
+		return e.enqueueTrain(ctx, tx, a, job)
+	}
 	*send = t.ID
-	return t.step(ctx, tx, "reserved", "dispatch reserved, final recheck pending", now)
+	return nil
 }
 
 // Commit the final authorization before sending. A stop can commit while
 // Git is in flight. No second caller can cross this boundary for the lease.
 func (e *Engine) beginTrainPush(ctx context.Context, k queueRepo, a trainAuthority, id string) (releaseTrain, error) {
+	return e.authorizeTrain(ctx, k, a, id, "", nil)
+}
+
+func (e *Engine) authorizeTrain(ctx context.Context, k queueRepo, a trainAuthority, id, command string, claim *hostclient.TrainClaim) (releaseTrain, error) {
 	var send releaseTrain
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	sub := trainSubject{k: k, id: id}
+	ctx, err := e.sampleTrain(ctx, sub, a)
+	if err != nil {
+		return send, err
+	}
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if _, err := readQueueSettings(ctx, tx, k); err != nil {
 			return err
 		}
@@ -353,16 +420,46 @@ func (e *Engine) beginTrainPush(ctx context.Context, k queueRepo, a trainAuthori
 		if err != nil {
 			return err
 		}
+		if err := e.freshTrain(ctx, tx, sub); err != nil {
+			return err
+		}
+		if a.signer != nil {
+			if claim == nil || command != t.Command || claim.Lease != t.Lease || claim.Digest == "" {
+				return ErrNotFound
+			}
+			c, args, err := e.boundCommand(ctx, tx, a, t)
+			if err != nil || args.Op != "push" || args.Digest() != claim.Digest || c.Attempts != 1 ||
+				c.Status != hostclient.CommandRunning && c.Status != hostclient.CommandSent || !c.ExpiresAt.After(e.Now()) {
+				return ErrNotFound
+			}
+		}
+		head, err := evidence(ctx).current()
+		if err != nil {
+			return err
+		}
+		if head != t.Build.Train.Base {
+			return t.abort(ctx, tx, "base moved, assemble and test again", true, e.Now())
+		}
 		if items, err := e.recheckTrain(ctx, tx, k, a, t); err != nil || len(items) == 0 {
 			return err
 		}
 		if !a.passed(ctx, t.Build.Train.Tip, "setup") {
+			if v := evidence(ctx).answers[t.Build.Train.Tip+":setup"]; v.Result == "unknown" || v.Head != t.Build.Train.Tip {
+				return errNoObservation
+			}
 			return t.abort(ctx, tx, "setup hold", true, e.Now())
 		}
 		// Keep the recovery boundary beyond the bounded send, including
 		// when the reservation was claimed close to its original expiry.
-		if _, err := tx.Exec(ctx, "UPDATE repo_merge_trains SET release_until=$2 WHERE id=$1", t.ID, e.Now().Add(time.Minute)); err != nil {
-			return err
+		now := e.Now()
+		if !evidence(ctx).fresh(now) || t.Until == nil || !now.Before(*t.Until) {
+			return errNoObservation
+		}
+		tag, err := tx.Exec(ctx, `UPDATE repo_merge_trains SET release_until=$2 WHERE id=$1 AND release_lease=$3
+ AND release_phase='reserved' AND release_until>$4 AND release_epoch IS NOT DISTINCT FROM $5 AND command_id IS NOT DISTINCT FROM $6`,
+			t.ID, now.Add(time.Minute), t.Lease, now, nullUUID(t.Epoch), nullUUID(t.Command))
+		if err != nil || tag.RowsAffected() != 1 {
+			return errNoObservation
 		}
 		send = t
 		return t.step(ctx, tx, "pushing", "send authorized, recovery must observe the remote", e.Now())
@@ -371,6 +468,9 @@ func (e *Engine) beginTrainPush(ctx context.Context, k queueRepo, a trainAuthori
 }
 
 func (e *Engine) dispatchTrain(ctx context.Context, k queueRepo, a trainAuthority, id string) error {
+	if a.signer != nil {
+		return ErrNotFound
+	}
 	send, cancelSend := context.WithTimeout(ctx, 45*time.Second)
 	defer cancelSend()
 	t, err := e.beginTrainPush(send, k, a, id)
@@ -404,6 +504,9 @@ func stopRelease(ctx context.Context, tx pgx.Tx, k queueRepo, why string, now ti
 }
 
 func (e *Engine) trainOnline(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority) (bool, error) {
+	if a.signer != nil && !a.bound(k, e.Version) {
+		return false, nil
+	}
 	var online bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM host_status h JOIN host_keys i ON i.host=h.name AND i.account_id=$3 WHERE h.name=$1 AND client_version=$2 AND client_version<>'' AND available AND NOT ephemeral AND NOT intermittent AND NOT draining AND NOT archived)`, a.host.Name, e.Version, k.account).Scan(&online); err != nil {
 		return false, err
@@ -413,9 +516,10 @@ func (e *Engine) trainOnline(ctx context.Context, tx pgx.Tx, k queueRepo, a trai
 }
 
 type trainCheck struct {
-	train releaseTrain
-	epoch string
-	items []runner.PlanItem
+	train    releaseTrain
+	epoch    string
+	items    []runner.PlanItem
+	requests map[string]int64
 }
 
 func (e *Engine) claimTrainJob(ctx context.Context, tx pgx.Tx, t releaseTrain, job *trainCheck) error {
@@ -458,52 +562,57 @@ func (e *Engine) runTrainJob(a trainAuthority, k queueRepo, job trainCheck) {
 		if work.Err() != nil {
 			return t.abort(ctx, tx, "worker canceled, repeat checks", true, now)
 		}
-		if t.Phase == "assembling" {
-			if err != nil {
-				return t.step(ctx, tx, "assembling", "waiting for verified base and host: "+err.Error(), now)
-			}
-			return e.saveAssembly(ctx, tx, k, t, b)
-		}
-		if t.Phase == "triage" {
-			if err != nil {
-				return t.step(ctx, tx, "triage", "inconclusive triage", now)
-			}
-			if err := t.note(ctx, tx, "triage", false, why, now); err != nil {
-				return err
-			}
-			if id != "" {
-				if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests SET status='checks_failed',detail=$3,finished_at=$4
- WHERE train_id=$1 AND run_id=$2 AND status='landing'`, t.ID, id, why, now); err != nil {
-					return err
-				}
-			}
-			if _, err := tx.Exec(ctx, `UPDATE repo_merge_trains SET release_attempt=release_attempt+1,release_proof=NULL WHERE id=$1`, t.ID); err != nil {
-				return err
-			}
-			return t.step(ctx, tx, "assembling", why+"; rebuild and repeat every check", now)
-		}
-		if err != nil {
-			return t.abort(ctx, tx, "test host or checkout lost", true, now)
-		}
-		for _, o := range p.Outcomes {
-			if err := t.note(ctx, tx, o.Name, o.Result == runner.GatePass, o.Run, e.Now()); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.Exec(ctx, "UPDATE repo_merge_trains SET release_proof=$2 WHERE id=$1", t.ID, p); err != nil {
-			return err
-		}
-		if !p.Green(b) {
-			if t.Attempt > 1 {
-				if err := stopRelease(ctx, tx, k, "second full check failed: "+p.Failed, now); err != nil {
-					return err
-				}
-				return t.abort(ctx, tx, "second full check failed: "+p.Failed, false, now)
-			}
-			return t.step(ctx, tx, "triage", p.Failed, now)
-		}
-		return t.step(ctx, tx, "ready", "complete check receipt recorded", now)
+		return e.finishTrainJob(ctx, tx, k, t, b, p, id, why, err, job.requests)
 	}); saveErr != nil {
 		log.Printf("recording release work: %v", saveErr)
 	}
+}
+
+func (e *Engine) finishTrainJob(ctx context.Context, tx pgx.Tx, k queueRepo, t releaseTrain, b runner.TrainBuild, p runner.TrainProof, id, why string, err error, requests map[string]int64) error {
+	now := e.Now()
+	if t.Phase == "assembling" {
+		if err != nil {
+			return t.step(ctx, tx, "assembling", "waiting for verified base and host: "+err.Error(), now)
+		}
+		return e.saveAssembly(ctx, tx, k, t, b, requests)
+	}
+	if t.Phase == "triage" {
+		if err != nil {
+			return t.step(ctx, tx, "triage", "inconclusive triage", now)
+		}
+		if err := t.note(ctx, tx, "triage", false, why, now); err != nil {
+			return err
+		}
+		if id != "" {
+			if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests SET status='checks_failed',detail=$3,finished_at=$4
+ WHERE train_id=$1 AND run_id=$2 AND status='landing'`, t.ID, id, why, now); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE repo_merge_trains SET release_attempt=release_attempt+1,release_proof=NULL WHERE id=$1`, t.ID); err != nil {
+			return err
+		}
+		return t.step(ctx, tx, "assembling", why+"; rebuild and repeat every check", now)
+	}
+	if err != nil {
+		return t.abort(ctx, tx, "test host or checkout lost", true, now)
+	}
+	for _, o := range p.Outcomes {
+		if err := t.note(ctx, tx, o.Name, o.Result == runner.GatePass, o.Run, e.Now()); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, "UPDATE repo_merge_trains SET release_proof=$2 WHERE id=$1", t.ID, p); err != nil {
+		return err
+	}
+	if !p.Green(b) {
+		if t.Attempt > 1 {
+			if err := stopRelease(ctx, tx, k, "second full check failed: "+p.Failed, now); err != nil {
+				return err
+			}
+			return t.abort(ctx, tx, "second full check failed: "+p.Failed, false, now)
+		}
+		return t.step(ctx, tx, "triage", p.Failed, now)
+	}
+	return t.step(ctx, tx, "ready", "complete check receipt recorded", now)
 }

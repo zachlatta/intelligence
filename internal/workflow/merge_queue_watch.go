@@ -118,9 +118,21 @@ func (t releaseTrain) notifyMembers(ctx context.Context, tx pgx.Tx) error {
 
 func (e *Engine) observeTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority, t releaseTrain) error {
 	b, now := t.Build, e.Now()
-	head, err := a.host.Current(ctx)
+	v := evidence(ctx)
+	head, err := v.current()
 	sending := t.Phase == "pushing" || t.Phase == "uncertain"
-	if sending && (err != nil || head != b.Train.Tip || b.Remote != a.host.Remote) {
+	online, onlineErr := e.trainOnline(ctx, tx, k, a)
+	if onlineErr != nil {
+		return onlineErr
+	}
+	unknown := func() error {
+		_, err := tx.Exec(ctx, "UPDATE repo_merge_trains SET watch_since=NULL WHERE id=$1", t.ID)
+		return err
+	}
+	if !online || err != nil {
+		return unknown()
+	}
+	if sending && (head != b.Train.Tip || b.Remote != a.host.Remote) {
 		if err == nil && head == b.Train.Base && t.Phase == "pushing" {
 			var pending bool
 			if err := tx.QueryRow(ctx, "SELECT coalesce(release_until>$2,false) FROM repo_merge_trains WHERE id=$1", t.ID, now).Scan(&pending); err != nil || pending {
@@ -178,13 +190,16 @@ func (e *Engine) observeTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	if base != head {
 		return stop("train members do not reach the delivered tip")
 	}
+	if len(b.Post) == 0 || v.answers["range"].Result == "fail" {
+		return stop("incomplete release or changed deployment checks")
+	}
+	if v.answers["range"].Result != "pass" || v.answers["range"].Head != head {
+		return unknown()
+	}
 	if sending {
 		if err := t.delivered(ctx, tx, now); err != nil {
 			return err
 		}
-	}
-	if a.observe == nil || len(b.Post) == 0 || a.host.CheckRange(ctx, b) != nil {
-		return stop("incomplete release or changed deployment checks")
 	}
 	if sending {
 		return nil
@@ -196,7 +211,7 @@ func (e *Engine) observeTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	gap := min(trainSampleGap, duration)
 	samples := make(map[string]trainSample, len(b.Post))
 	for _, check := range b.Post {
-		samples[check] = a.observe(ctx, head, check)
+		samples[check] = v.answers["post:"+check]
 	}
 	now = e.Now()
 	continuous := t.Watch != nil && t.Last != nil && !now.Before(*t.Last) && now.Sub(*t.Last) <= gap && !t.Watch.After(*t.Last)

@@ -21,6 +21,7 @@ import (
 // it reads them once per connection, then applies the updates the daemon pushes. When the
 // connection ends it reports why and dials again.
 type Watcher struct {
+	Train *TrainEndpoint
 	// QueuePlanner plans merge queues' trains (queueplan.go); nil: this host plans none.
 	QueuePlanner *QueuePlanner
 	Dial         func(ctx context.Context) (*paseo.Client, error)

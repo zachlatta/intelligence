@@ -198,6 +198,8 @@ type PlanOptions struct {
 	Bundle func(ctx context.Context, id string) (string, error) // brings a bundle, as a file
 	Rebase Rebaser                                              // nil: rebaseChange
 
+	fetch          func(context.Context, string, string) error
+	isolation      TrainIsolation
 	migrationOrder string
 	migrations     []string // literal migration directories on the pinned base
 	schema         []string // additional paths requiring isolated compatibility checks on release
@@ -261,7 +263,11 @@ func PlanQueue(ctx context.Context, q PlanRequest, o PlanOptions) (PlanResult, e
 		q.Branch = tip.Branch
 	}
 	base := "refs/remotes/origin/" + q.Branch
-	if _, err := git(ctx, netEnv, repo, "fetch", "-q", "--no-tags", "--", q.Remote, "+refs/heads/"+q.Branch+":"+base); err != nil {
+	if o.fetch != nil {
+		if err := o.fetch(ctx, repo, base); err != nil {
+			return res, err
+		}
+	} else if _, err := git(ctx, netEnv, repo, "fetch", "-q", "--no-tags", "--", q.Remote, "+refs/heads/"+q.Branch+":"+base); err != nil {
 		return res, fmt.Errorf("fetching %s: %w", q.Branch, err)
 	}
 	if res.Base, err = git(ctx, netEnv, repo, "rev-parse", "--verify", base+"^{commit}"); err != nil {
@@ -456,9 +462,16 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 		if ctx.Err() != nil {
 			return w, nil, ctx.Err()
 		}
+		if p.o.release {
+			// Transport failure says nothing about the signed bytes.
+			return w, nil, errors.New("release bundle unavailable")
+		}
 		return out(PlanNoCommits, "its commits could not be fetched: %s", Redact(err.Error()))
 	}
-	if why := wholeFile(file, it.Bytes, it.SHA256); why != "" {
+	if why, err := wholeFile(file, it.Bytes, it.SHA256); why != "" {
+		if p.o.release && err != nil {
+			return w, nil, errors.New("release bundle unreadable")
+		}
 		return out(PlanNoCommits, "its commits did not come whole: %s", why)
 	}
 	heads, err := git(ctx, p.env, p.repo, "bundle", "list-heads", file)
@@ -519,23 +532,23 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 }
 
 // wholeFile says how file is not the one of size bytes whose checksum is sum, "" when it is.
-func wholeFile(file string, size int64, sum string) string {
+func wholeFile(file string, size int64, sum string) (string, error) {
 	f, err := os.Open(file)
 	if err != nil {
-		return "no file"
+		return "no file", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	switch {
 	case err != nil:
-		return "it could not be read"
+		return "it could not be read", err
 	case n != size:
-		return fmt.Sprintf("%d bytes, not %d", n, size)
+		return fmt.Sprintf("%d bytes, not %d", n, size), nil
 	case hex.EncodeToString(h.Sum(nil)) != sum:
-		return "another checksum"
+		return "another checksum", nil
 	}
-	return ""
+	return "", nil
 }
 
 // assemble puts batch on onto, one change after the other: those that fit, and why the others do not.
@@ -667,7 +680,7 @@ func (p *planner) cannotTakeBack(ctx context.Context, cars []PlanOutcome) (strin
 	tip := cars[len(cars)-1].Tip
 	for _, c := range cars {
 		if len(p.o.migrations) > 0 {
-			_, conflicts, err := inverseRange(ctx, p.env, p.repo, p.o.Dir, p.base, tip, c.Base, c.Tip, migrationPolicy{roots: p.o.migrations, schema: p.o.schema, orderName: p.o.migrationOrder})
+			_, conflicts, err := inverseRange(ctx, p.env, p.repo, p.o.Dir, p.base, tip, c.Base, c.Tip, migrationPolicy{roots: p.o.migrations, schema: p.o.schema, orderName: p.o.migrationOrder}, p.o.isolation)
 			if errors.Is(err, errUnsafeInverse) || changeBuildFailed(err) {
 				return c.RunID, nil, nil
 			}
