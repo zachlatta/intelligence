@@ -23,11 +23,16 @@ type placementFleet struct {
 	wf      string
 }
 
-func newPlacementFleet(t *testing.T) *placementFleet {
+func newPlacementFleet(t *testing.T, opts ...func(*Config)) *placementFleet {
 	t.Helper()
 	d := dbtest.New(t)
 	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.Now, c.QueueInterval = clock.Now, time.Hour
+		for _, o := range opts {
+			o(c)
+		}
+	})
 	f := &placementFleet{h: h, d: d, clock: clock, streams: map[string]*rawHost{},
 		roots: map[string]string{"host-a": "/w/app", "host-b": "/w/app", "host-c": "/w/other"}}
 	for _, host := range []string{"host-a", "host-b", "host-c"} {

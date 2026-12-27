@@ -1018,6 +1018,7 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		if withoutEnvironmentFrom(ctx) {
 			return bad("withoutEnvironment is for V2 runs: only those start with a repository's environment")
 		}
+		ctx := withCPUReads(ctx)
 		host = d.Host
 		auto := chosen == HostAuto
 		hostChosen := !auto && chosen != "" && chosen != d.Host
@@ -1279,6 +1280,7 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			return e.event(ctx, tx, r, "queued", nil, nil, why)
 		}
 		e.logAdmissionStage(r.ID, r.Host, "start", admitReason)
+		e.recordAdmitted(ctx, tx, r.ID)
 		return e.launch(ctx, tx, r)
 	}()
 	if errors.Is(err, fleet.ErrUnknownHost) {

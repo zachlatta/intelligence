@@ -513,6 +513,8 @@ The hierarchy is hosts > workspaces > agents:
   on its host, since when, when the place runs out, and why it ended: at most one unreleased row per
   repository) and the view `landing_place_directories` (the checkouts of the runs that hold one now,
   which the test command reads: Test capacity).
+- Room on a host (The run queue): `admission_checks` (what the static and the dynamic check each say
+  of a run, and what they read).
 - Open runs per repository (The run queue): `repository_limit_holds` (each new run that its
   repository's limit held, or with the switch off would have held: from when, until when and why) and
   the view `repository_open_runs` (each repository's open runs, landings and limit now).
@@ -6884,6 +6886,52 @@ FROM repository_limit_holds h JOIN workflow_runs r ON r.id = h.run_id
 WHERE NOT h.enforced AND h.held_at > now() - interval '3 days' ORDER BY h.held_at;
 ```
 
+**Room by what the host reports.** The limits above guess twice: a run whose workflow has no CPU
+history is charged a fixed 10% CPU and 0.15 load, and a host that takes too many runs is given a cap by
+hand. The **dynamic check** (`internal/workflow/dynamic.go`) reads the host instead. **For now it only
+records**: `WORKFLOW_QUEUE_DYNAMIC_ADMISSION=on` lets it decide, for every host, when the server
+starts. While it is off, the default, every run starts and waits as before.
+
+- **It stops starts early, and lets them go on late.** Each of these stops starts at its first level,
+  from a single minute, and lets them go on after two minutes in a row under its second:
+
+  | Reading | Stops at | Goes on under |
+  |---|---|---|
+  | CPU pressure (`host_minutes.psi_cpu_some`) | 25% | 15% |
+  | load per CPU | 1.5 (`WORKFLOW_QUEUE_LOAD_PER_CPU`) | 80% of that |
+  | memory used | 80% (`WORKFLOW_QUEUE_MEM_PCT`) | 5 points less |
+
+  Programs waiting for memory and swap that grows fast stop them too, as for heavy starts (above).
+  Between the two levels of CPU pressure or load, runs start one at a time, each once a minute shows
+  the one before it. With no run going none of this holds a run. The levels are read from the last 30
+  minutes of `host_minutes` at each decision, so a restart changes nothing.
+- **Runs that come together do not pass on one reading.** Each run is charged what its workflow is
+  measured to use until a minute can show it, and then what it does not use now, until it ends: a
+  run that is quiet now builds and tests later, whatever its age. A workflow without history is charged what
+  the runs going on the host use on average now, at least one CPU. The limits on CPU, load, memory and
+  disk hold on that sum.
+- **A host that reports no pressure** (macOS) is stopped by its CPU use (85%, on again under 75%) and by
+  a load of 1.0 per CPU instead, and by its memory and swap.
+- **Without a fresh reading** (none, an old one, or one that lacks its CPU or the pressure the host
+  reported before) the static check decides.
+- **A cap set by hand wins.** On a host with `max_concurrent_runs` (Per-host admission overrides, below)
+  the static check and that cap decide, both ways, until someone removes the cap. The other overrides
+  hold in both checks.
+- **Unchanged:** the queue's order. Runs started by hand or of immediate priority go first and pass
+  this check. A measured-light run passes its CPU and load levels, not those of memory.
+- **The score** (0 to 100) is the room left on the host with the run on it, by the tightest of these
+  readings; 0 is a stop. With the check on, a run that nobody named a machine for goes to the one with
+  the best score.
+
+`admission_checks` has what each check says of a run, why, and what they read: a row each time a run
+starts or goes on, and for one that waits a row when an answer changes. V2 runs, which the pool
+scheduler places, are not in it. Where the two disagree:
+
+```sql
+SELECT a.at, a.host, a.outcome, a.decided_by, a.static_admits, a.dynamic_admits, a.dynamic_reason, a.score, a.active_runs, a.max_concurrent_runs
+FROM admission_checks a WHERE a.static_admits <> a.dynamic_admits AND a.at > now() - interval '1 day' ORDER BY a.at;
+```
+
 **Re-placing a long wait.** A run that may have been meant for its host, but is not known to be
 (`host_named` NULL, or one a devbox sent home), queued there for longer than
 `WORKFLOW_QUEUE_REPLACE_AFTER` (default `30m`; `0` or `off` turns it off), counted from its
@@ -10789,6 +10837,9 @@ Server:
   Before turning it on, fix this: a launch that names no host and asks for a repository that only
   another host reports must queue there while it is held or that host is full, not fall back to its
   workflow's host and fail with a 400.
+  `WORKFLOW_QUEUE_DYNAMIC_ADMISSION`: `on` (or `1`) lets the dynamic check decide whether a host has
+  room (Room by what the host reports, above); default `off` (or `0`), which only records in
+  `admission_checks` what it would say. It changes no host's overrides.
 
 The version is stamped at build (`-X main.buildCommit`, from Coolify's `SOURCE_COMMIT` build
 argument); else `SOURCE_COMMIT` at run time, else Go's VCS stamp, else `dev`.

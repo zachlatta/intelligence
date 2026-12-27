@@ -108,8 +108,9 @@ func (c *capacity) roomLeft(k candidate) (memPct, cpuPct float64, ok bool) {
 
 // mostRoom is the host for a run nobody named one for: of those of hosts that admit it now, the one
 // with the most room left with the run on it, by the tighter of its memory and its processors in whole
-// percents. A tie goes to home, the workflow's own host, then by name; a host that sends no
-// measurements comes after those that do, and a burst devbox after every permanent host. An immediate
+// percents, or with DynamicAdmission by its score (dynamic.go). A tie goes to home, the workflow's own
+// host, then by name; a host that sends no measurements comes after those that do, and a burst devbox
+// after every permanent host. An immediate
 // run goes to home whenever that admits it, as it may need a login kept there. why says why that host, in
 // words; both are "" when none admits the run. Call it holding every host's queue lock.
 func (e *Engine) mostRoom(ctx context.Context, tx pgx.Tx, hosts []string, home string, a asking) (host, why string, _ error) {
@@ -133,8 +134,10 @@ func (e *Engine) mostRoom(ctx context.Context, tx pgx.Tx, hosts []string, home s
 		mem, cpu float64
 		measured bool
 		box      bool
+		score    int
 	}
 	choices := make([]choice, len(in))
+	scored := e.Limits.DynamicAdmission // by the dynamic check's score, when it can judge every one of them
 	for i, h := range in {
 		c, err := e.loadCapacity(ctx, tx, h.host, a.workflowID)
 		if err != nil {
@@ -143,6 +146,11 @@ func (e *Engine) mostRoom(ctx context.Context, tx pgx.Tx, hosts []string, home s
 		ch := choice{host: h.host}
 		ch.mem, ch.cpu, ch.measured = c.roomLeft(h.k)
 		ch.mem, ch.cpu = math.Round(ch.mem), math.Round(ch.cpu)
+		if c.basis() == basisNone {
+			scored = false
+		} else {
+			ch.score = c.score(h.k)
+		}
 		if ch.box, err = IsDevbox(ctx, tx, h.host); err != nil {
 			return "", "", err
 		}
@@ -155,6 +163,9 @@ func (e *Engine) mostRoom(ctx context.Context, tx pgx.Tx, hosts []string, home s
 		return 0
 	}
 	room := func(a, b choice) int { // less is better
+		if scored {
+			return cmp.Or(cmp.Compare(last(a.box), last(b.box)), cmp.Compare(b.score, a.score))
+		}
 		return cmp.Or(cmp.Compare(last(a.box), last(b.box)), cmp.Compare(last(!a.measured), last(!b.measured)),
 			cmp.Compare(min(b.mem, b.cpu), min(a.mem, a.cpu)))
 	}
@@ -171,6 +182,10 @@ func (e *Engine) mostRoom(ctx context.Context, tx pgx.Tx, hosts []string, home s
 	}
 	if !best.measured {
 		return best.host, best.host + " can start it now" + tie, nil
+	}
+	if scored {
+		return best.host, fmt.Sprintf("%s has the most room left of the %d machines that can start it now: a score of %d of 100 with this run on it%s",
+			best.host, len(choices), best.score, tie), nil
 	}
 	return best.host, fmt.Sprintf("%s has the most room left of the %d machines that can start it now: %.0f%% of its memory and %.0f%% of its processor with this run on it%s",
 		best.host, len(choices), best.mem, best.cpu, tie), nil

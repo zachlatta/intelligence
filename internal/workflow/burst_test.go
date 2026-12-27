@@ -95,11 +95,11 @@ func TestHeavyRunsStartOneAtATime(t *testing.T) {
 
 // memoryMinutes are minutes of a 24 GiB host, one per reading of programs waiting for memory (%)
 // and of swap in use (GiB).
-func memoryMinutes(pressure, swap []float64) []memoryMinute {
+func memoryMinutes(pressure, swap []float64) []recentMinute {
 	at := time.Date(2030, 1, 2, 3, 0, 0, 0, time.UTC)
-	var ms []memoryMinute
+	var ms []recentMinute
 	for i := range max(len(pressure), len(swap)) {
-		m := memoryMinute{At: at.Add(time.Duration(i) * time.Minute), MemTotal: 24 * testGiB, SwapUsed: 8 * testGiB}
+		m := recentMinute{At: at.Add(time.Duration(i) * time.Minute), MemTotal: 24 * testGiB, SwapUsed: 8 * testGiB}
 		if i < len(pressure) {
 			m.Pressure = &pressure[i]
 		}
@@ -282,7 +282,7 @@ func replay(l Limits, minutes int, runs []replayRun) ([]replayMinute, []replayRu
 		return r.uses(m - r.started)
 	}
 	var out []replayMinute
-	var memory []memoryMinute
+	var memory []recentMinute
 	swap := 6.0
 	for m := range minutes {
 		used := other
@@ -296,7 +296,7 @@ func replay(l Limits, minutes int, runs []replayRun) ([]replayMinute, []replayRu
 			pressure = 15
 		}
 		swap = max(swap, 6-min(now.free, 0))
-		memory = append(memory, memoryMinute{At: at.Add(time.Duration(m) * time.Minute), Pressure: &pressure, SwapUsed: gib(swap), MemTotal: gib(total)})
+		memory = append(memory, recentMinute{At: at.Add(time.Duration(m) * time.Minute), Pressure: &pressure, SwapUsed: gib(swap), MemTotal: gib(total)})
 		c := capacity{host: "host-1", limits: l, short: l.shortOfMemory(memory), m: minute{MemTotal: gib(total), MemMin: gib(max(now.free, 0))}}
 		now.short = c.short
 

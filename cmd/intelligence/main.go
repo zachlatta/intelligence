@@ -236,6 +236,8 @@ type serverSettings struct {
 	// whether heavy runs that come together are held to the checks of internal/workflow/burst.go.
 	// WORKFLOW_QUEUE_REPOSITORY_LIMIT ("on" or 1; default off): whether new runs that agents launch
 	// wait while their repository has as many open runs as it lands in a day, or are only recorded.
+	// WORKFLOW_QUEUE_DYNAMIC_ADMISSION ("on" or 1; default off): whether the dynamic check
+	// (internal/workflow/dynamic.go) decides if a host has room, or is only recorded.
 	QueueLimits workflow.Limits
 	// VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT enable Web Push notifications for the PWA;
 	// unset turns Web Push off gracefully.
@@ -686,6 +688,13 @@ func queueLimits(getenv func(string) string) (workflow.Limits, error) {
 		l.RepositoryLimit = true
 	default:
 		return l, fmt.Errorf("WORKFLOW_QUEUE_REPOSITORY_LIMIT %q: want on or off", v)
+	}
+	switch v := strings.TrimSpace(getenv("WORKFLOW_QUEUE_DYNAMIC_ADMISSION")); v {
+	case "", "off", "0":
+	case "on", "1":
+		l.DynamicAdmission = true
+	default:
+		return l, fmt.Errorf("WORKFLOW_QUEUE_DYNAMIC_ADMISSION %q: want on or off", v)
 	}
 	return l, nil
 }

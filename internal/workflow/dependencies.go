@@ -772,6 +772,7 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	r.Status = status
 	if why == "" {
 		e.logAdmissionStage(r.ID, r.Host, "dependencies_satisfied", admitReason)
+		e.recordAdmitted(ctx, tx, r.ID)
 	}
 
 	if !overridden {

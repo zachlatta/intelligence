@@ -153,6 +153,7 @@ func (e *Engine) continueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 		err = e.event(ctx, tx, next, "queued", nil, nil, why)
 	} else {
 		e.logAdmissionStage(next.ID, next.Host, "email_continuation", admitReason)
+		e.recordAdmitted(ctx, tx, next.ID)
 		err = e.launch(ctx, tx, next)
 	}
 	return id, true, err

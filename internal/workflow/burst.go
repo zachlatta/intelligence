@@ -32,7 +32,7 @@ func (c *capacity) heavy(k candidate) bool {
 // heavyWait says why heavy start k waits though it fits the limits every run is held to, or "".
 // With alone, it counts only the runs that came before k (see fits).
 //
-//   - The host is short of memory now (memoryShort).
+//   - The host is short of memory now (shortOfMemory).
 //   - Another heavy run has started and no minute shows it yet, unless every run could be at its
 //     peak at once with memory to spare: then there is nothing a minute could still show.
 //   - The HeavyMemPeaks largest peaks to come do not fit beside its own. A run's peak counts until
@@ -113,11 +113,15 @@ const (
 	pressureHistory = 30 * time.Minute // how far back the judgement starts
 )
 
-// memoryMinute is what one of a host's minutes says of its memory.
-type memoryMinute struct {
-	At                 time.Time
-	Pressure           *float64 // host_minutes.psi_mem_some; nil where the host has none (macOS)
-	SwapUsed, MemTotal int64
+// recentMinute is what one of a host's last minutes says of its memory and its processors.
+type recentMinute struct {
+	At                               time.Time
+	Pressure                         *float64 // host_minutes.psi_mem_some; nil where the host has none (macOS)
+	SwapUsed, MemTotal, MemAvailable int64
+	CPUPressure                      *float64 // host_minutes.psi_cpu_some; nil where the host has none
+	CPU                              *float64 // busy %
+	CPUs                             int
+	Load1                            float64
 }
 
 // shortOfMemory says whether a host whose newest minutes are ms, oldest first, is short of memory.
@@ -126,16 +130,12 @@ type memoryMinute struct {
 // tells is swap growing fast, or programs waiting for memory. A single minute of either also comes
 // in a calm hour, so it takes two within five minutes, and then five minutes without one to end, so
 // that the queue does not open and close with every reading.
-func (l Limits) shortOfMemory(ms []memoryMinute) bool {
+func (l Limits) shortOfMemory(ms []recentMinute) bool {
 	var tight []time.Time
 	short := false
 	for i, m := range ms {
-		low := m.SwapUsed
-		for j := i - 1; j >= 0 && m.At.Sub(ms[j].At) <= pressureWindow; j-- {
-			low = min(low, ms[j].SwapUsed)
-		}
 		if l.PressurePct > 0 && m.Pressure != nil && *m.Pressure >= l.PressurePct ||
-			l.SwapGrowthPct > 0 && m.MemTotal > 0 && 100*float64(m.SwapUsed-low)/float64(m.MemTotal) >= l.SwapGrowthPct {
+			l.SwapGrowthPct > 0 && swapGrowth(ms[:i+1]) >= l.SwapGrowthPct {
 			tight = append(tight, m.At)
 		}
 		for len(tight) > 0 && m.At.Sub(tight[0]) >= pressureClear*time.Minute {
@@ -146,19 +146,29 @@ func (l Limits) shortOfMemory(ms []memoryMinute) bool {
 	return short
 }
 
-// memoryShort is shortOfMemory of host at its newest minute.
-func memoryShort(ctx context.Context, tx pgx.Tx, host string, newest time.Time, l Limits) (bool, error) {
-	if l.PressurePct <= 0 && l.SwapGrowthPct <= 0 {
-		return false, nil
+// swapGrowth is how much swap in use has grown within pressureWindow at the last of ms, in % of the
+// host's memory.
+func swapGrowth(ms []recentMinute) float64 {
+	if len(ms) == 0 || ms[len(ms)-1].MemTotal <= 0 {
+		return 0
 	}
-	rows, err := tx.Query(ctx, `SELECT minute, psi_mem_some, coalesce(swap_used_max, 0), mem_total FROM host_minutes
-		WHERE host = $1 AND minute > $2 AND minute <= $3 ORDER BY minute`, host, newest.Add(-pressureHistory), newest)
+	m := ms[len(ms)-1]
+	low := m.SwapUsed
+	for j := len(ms) - 2; j >= 0 && m.At.Sub(ms[j].At) <= pressureWindow; j-- {
+		low = min(low, ms[j].SwapUsed)
+	}
+	return 100 * float64(m.SwapUsed-low) / float64(m.MemTotal)
+}
+
+// loadRecentMinutes reads host's minutes of the pressureHistory up to newest, oldest first.
+func loadRecentMinutes(ctx context.Context, tx pgx.Tx, host string, newest time.Time) ([]recentMinute, error) {
+	rows, err := tx.Query(ctx, `SELECT minute, psi_mem_some, coalesce(swap_used_max, 0), mem_total, mem_available_min, psi_cpu_some, cpu_avg_pct, cpus, load1
+		FROM host_minutes WHERE host = $1 AND minute > $2 AND minute <= $3 ORDER BY minute`, host, newest.Add(-pressureHistory), newest)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	ms, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (memoryMinute, error) {
-		var m memoryMinute
-		return m, row.Scan(&m.At, &m.Pressure, &m.SwapUsed, &m.MemTotal)
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (recentMinute, error) {
+		var m recentMinute
+		return m, row.Scan(&m.At, &m.Pressure, &m.SwapUsed, &m.MemTotal, &m.MemAvailable, &m.CPUPressure, &m.CPU, &m.CPUs, &m.Load1)
 	})
-	return l.shortOfMemory(ms), err
 }

@@ -90,6 +90,14 @@ type Limits struct {
 	// runs as it lands in a day (repository_limit.go). Off (the default), the queue only records which
 	// it would have held, in repository_limit_holds (WORKFLOW_QUEUE_REPOSITORY_LIMIT).
 	RepositoryLimit bool
+	// DynamicAdmission lets the dynamic check (dynamic.go) decide whether a host has room, by what the
+	// host reports of itself. Off (the default), the static check (fitsStatic) decides as it always
+	// did, and admission_checks records what each says (WORKFLOW_QUEUE_DYNAMIC_ADMISSION).
+	DynamicAdmission bool
+	// CPUPressureStop is the CPU pressure (% of a minute's worst ten seconds that programs waited for a
+	// processor) at which the dynamic check stops starts, and CPUPressureResume what it must fall
+	// below before they go on. A zero CPUPressureStop turns it off.
+	CPUPressureStop, CPUPressureResume float64
 }
 
 type overrideFlags struct {
@@ -229,6 +237,8 @@ func DefaultLimits() Limits {
 		SpaceHeavyStarts:     true,
 		PressurePct:          10,
 		SwapGrowthPct:        8,
+		CPUPressureStop:      25,
+		CPUPressureResume:    15,
 	}
 }
 
@@ -323,6 +333,8 @@ type hostRun struct {
 	// ParkedResident is the newest-minute memory of agents actually parked by a succeeded
 	// park_agents command while this run is waiting. Only this portion is released from usedBytes.
 	ParkedResident int64
+	// Cores is the CPUs its agents used in the newest minute, for the dynamic check.
+	Cores float64
 }
 
 // before says whether r came before k.
@@ -349,7 +361,14 @@ type capacity struct {
 	m        minute
 	cores    map[string]float64 // the measured CPU of each workflow with enough history (loadWorkflowCores)
 	runs     []hostRun
-	short    bool // the host is short of memory (memoryShort)
+	short    bool // the host is short of memory (shortOfMemory)
+	// For the dynamic check (dynamic.go): dynamic has project count by its charges; signals are the
+	// host's readings against their levels; pressure says the host reports CPU pressure, and
+	// pressureUnread that its newest minute lacks it; swapGrowth is swapGrowth at that minute.
+	dynamic, pressure, pressureUnread bool
+	signals                           []reading
+	swapGrowth                        float64
+	cpuPressure                       *float64 // at that minute
 }
 
 // loadActiveRuns loads active workflow runs on host when telemetry is open so MaxConcurrentRuns
@@ -425,6 +444,10 @@ func loadWorkflowCores(ctx context.Context, tx pgx.Tx, ids []string) (map[string
 
 // charge is what a run of workflow adds to the host's CPU % and load per CPU.
 func (c *capacity) charge(workflow string) (cpuPct, load float64) {
+	if c.dynamic {
+		share := c.expectedCores(workflow) / float64(c.m.CPUs)
+		return 100 * share, share
+	}
 	cores, ok := c.cores[workflow]
 	if !ok || c.m.CPUs <= 0 {
 		return defaultRunCPUPct, defaultRunLoad
@@ -520,9 +543,11 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 	if c.cores, err = e.workflowCores(ctx, tx, host, workflowID); err != nil {
 		return nil, err
 	}
-	if c.short, err = memoryShort(ctx, tx, host, c.m.At, l); err != nil {
+	recent, err := loadRecentMinutes(ctx, tx, host, c.m.At)
+	if err != nil {
 		return nil, err
 	}
+	c.judge(recent)
 	// Starting: from a run's launch for as long as it finds its project (its orchestrator is still
 	// to come), and then until the host reports its start command (launch_command: the workspace and
 	// orchestrator) done and that minute began after it. A failed or expired attempt keeps its room
@@ -539,11 +564,12 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 				OR (r.launched_at IS NOT NULL AND (r.launched_at >= $2 OR r.status = $8 OR (c.id IS NOT NULL AND (c.finished_at IS NULL OR c.finished_at > $2))))
 			),
 			r.start_retry_at IS NOT NULL,
-			r.estimated_memory_bytes, resident.bytes, parked.bytes, resident.in_test_line
+			r.estimated_memory_bytes, resident.bytes, parked.bytes, resident.in_test_line, resident.cores
 		FROM workflow_runs r LEFT JOIN commands c ON c.id = r.launch_command
 		LEFT JOIN commands pc ON pc.id = r.park_command
 		LEFT JOIN LATERAL (
-			SELECT coalesce(sum(m.mem_max), 0)::bigint AS bytes, coalesce(bool_or(m.waits_for_tests), false) AS in_test_line
+			SELECT coalesce(sum(m.mem_max), 0)::bigint AS bytes, coalesce(bool_or(m.waits_for_tests), false) AS in_test_line,
+				coalesce(sum(m.cpu_seconds), 0)::float8 / 60 AS cores
 			FROM (SELECT agent_id FROM workflow_run_agents WHERE run_id = r.id
 				UNION SELECT r.orchestrator_id WHERE r.orchestrator_id <> ''
 				UNION SELECT r.project_agent_id WHERE r.project_agent_id <> '') members
@@ -565,7 +591,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 	for rows.Next() {
 		var r hostRun
 		var retry bool
-		if err := rows.Scan(&r.ID, &r.Workflow, &r.Created, &r.Active, &r.Waiting, &r.Starting, &retry, &r.Estimate, &r.Resident, &r.ParkedResident, &r.InTestLine); err != nil {
+		if err := rows.Scan(&r.ID, &r.Workflow, &r.Created, &r.Active, &r.Waiting, &r.Starting, &retry, &r.Estimate, &r.Resident, &r.ParkedResident, &r.InTestLine, &r.Cores); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -637,7 +663,13 @@ func (c *capacity) fits(k candidate, alone bool) string {
 //
 // With HeavyStartChecks a heavy start then passes the checks of its own (heavyWait).
 func (c *capacity) fitsDecision(k candidate, alone bool) (blockReason, admitReason string) {
-	if blockReason, admitReason = c.fitsLimits(k, alone); blockReason != "" {
+	blockReason, admitReason = c.fitsLimits(k, alone)
+	return c.withHeavyChecks(k, alone, blockReason, admitReason)
+}
+
+// withHeavyChecks is the decision of a check of the limits, and then of those of heavy starts.
+func (c *capacity) withHeavyChecks(k candidate, alone bool, block, admit string) (blockReason, admitReason string) {
+	if blockReason, admitReason = block, admit; blockReason != "" {
 		return blockReason, ""
 	}
 	if !c.limits.HeavyStartChecks {
@@ -649,8 +681,18 @@ func (c *capacity) fitsDecision(k candidate, alone bool) (blockReason, admitReas
 	return "", admitReason
 }
 
-// fitsLimits is fitsDecision by the limits every run is held to.
+// fitsLimits is fitsDecision by the limits every run is held to: the dynamic check's where that
+// decides (decidedBy), else the static one's.
 func (c *capacity) fitsLimits(k candidate, alone bool) (blockReason, admitReason string) {
+	if c.decidedBy() == decidedDynamic {
+		return c.fitsDynamic(k, alone)
+	}
+	return c.fitsStatic(k, alone)
+}
+
+// fitsStatic is the static check: the newest minute, with fixed charges for what it cannot show yet,
+// against fixed limits.
+func (c *capacity) fitsStatic(k candidate, alone bool) (blockReason, admitReason string) {
 	if c.away != "" {
 		return c.away, ""
 	}
@@ -831,7 +873,12 @@ func (c *capacity) project(k candidate, alone bool) projection {
 			continue
 		}
 		p.active++
-		if r.Starting {
+		switch due := c.dueCores(r); {
+		case c.dynamic && due > 0:
+			p.started++
+			p.cpu += 100 * due / float64(c.m.CPUs)
+			p.load += due / float64(c.m.CPUs)
+		case !c.dynamic && r.Starting:
 			p.started++
 			cpu, load := c.charge(r.Workflow)
 			p.cpu += cpu
@@ -859,6 +906,9 @@ func (c *capacity) project(k candidate, alone bool) projection {
 	p.with = "this one"
 	if p.started > 0 {
 		p.with = runsWord(p.started) + " starting and this one"
+		if c.dynamic {
+			p.with = runsWord(p.started) + " not yet at what they use and this one"
+		}
 	}
 	slices.SortFunc(p.peaks, func(a, b float64) int { return cmp.Compare(b, a) })
 	p.counted = min(max(c.limits.MemPeaks, 0), len(p.peaks))
@@ -1285,6 +1335,7 @@ func (e *Engine) recordAdmission(ctx context.Context, tx pgx.Tx, runID, host, st
 		return err
 	}
 	e.logAdmissionStage(runID, host, stage, reason)
+	e.recordAdmitted(ctx, tx, runID)
 	return nil
 }
 
@@ -1352,7 +1403,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	if err != nil || len(queue) == 0 {
 		return false, err
 	}
-	ctx = withCandidateMemo(ctx)
+	ctx = withCPUReads(withCandidateMemo(ctx))
 	// The last check before anything starts on a burst devbox: a run that may not use it goes home.
 	held := map[string]string{}
 	box, err := IsDevbox(ctx, tx, host)
@@ -1446,6 +1497,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		return false, nil
 	}
 	reasons := map[string]string{}
+	var waits []admissionCheck // those the host's own check keeps waiting (admission_checks)
 	var pick *run
 	var why, admitReason, priorityReason string
 	var holding *run // a run ahead that only the runs after it keep waiting
@@ -1508,6 +1560,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		if r.Status == Queued && r.StartedByHand {
 			if reason := c.fitsHard(k); reason != "" {
 				reasons[r.ID] = reason
+				waits = append(waits, c.check(k, r.skipReason(), checkWaited))
 				continue
 			}
 			pick, why, admitReason, priorityReason = &r, startedByHand, "started by hand", PriorityReasonStartedByHand
@@ -1526,6 +1579,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		if r.Priority == PriorityImmediate {
 			if reason := c.fitsHard(k); reason != "" {
 				reasons[r.ID] = reason
+				waits = append(waits, c.check(k, r.skipReason(), checkWaited))
 				continue
 			}
 			pick, why, admitReason, priorityReason = &r, "immediate priority, ahead of the queue", "immediate priority", PriorityReasonImmediate
@@ -1540,6 +1594,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		reason, admit := c.fitsDecision(k, false)
 		if reason != "" {
 			reasons[r.ID] = reason
+			waits = append(waits, c.check(k, "", checkWaited))
 			passed++
 			// One that holds only other heavy starts gives way to one that holds every run.
 			if c.fits(k, true) == "" && (holding == nil || !c.holdsEvery(holdingK)) {
@@ -1572,6 +1627,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			return false, err
 		}
 	}
+	e.recordWaits(ctx, tx, waits)
 	if pick == nil {
 		return false, nil
 	}
@@ -1701,6 +1757,7 @@ func (e *Engine) recordDequeue(ctx context.Context, tx pgx.Tx, r run, stage, why
 		return err
 	}
 	e.logAdmissionStage(r.ID, r.Host, stage, admitReason)
+	e.recordAdmitted(ctx, tx, r.ID)
 	return nil
 }
 
