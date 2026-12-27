@@ -5,13 +5,16 @@ Arguments: base URL, session cookie name and value, and the part (a function bel
 when Playwright or Chromium is unavailable; a failed check exits 1.
 """
 import base64
+import contextlib
 import glob
+import io
 import json
 import os
 import re
 import struct
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,9 +29,13 @@ except Exception as exc:
 
 sys.dont_write_bytecode = True
 sys.path.append(str(Path(__file__).resolve().parents[2] / "testdata"))  # internal/web/testdata
+import browser_help  # noqa: E402
 from browser_help import DRAWN, LIMIT_MS, drawn, eventually, pictures, still  # noqa: E402
 
-base, cookie_name, cookie_value, part = sys.argv[1:5]
+if sys.argv[1:] == ["--worker"]:
+    base = cookie_name = cookie_value = part = ""
+else:
+    base, cookie_name, cookie_value, part = sys.argv[1:5]
 PIXELS = b"".join(b"\0" + bytes([40, 120, 200]) * 24 for _ in range(16))
 PNG = b"\x89PNG\r\n\x1a\n" + b"".join(struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d)) for k, d in [
     (b"IHDR", struct.pack(">IIBBBBB", 24, 16, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress(PIXELS)), (b"IEND", b"")])
@@ -2790,10 +2797,10 @@ def needs_cut(browser):
     app.done()
 
 
-def needs(browser):
+def _needs(browser, screens):
     """The Needs you list: a row for each ask, on at most 3 lines, settled there in a tap or two; it follows what happens elsewhere."""
     settle_all()
-    for n, screen in enumerate([TALL, {}]):
+    for n, screen in screens:
         app = App(browser, **screen)
         page = app.page
         asks = page.locator("[data-needs] li[data-need]")
@@ -3002,6 +3009,18 @@ def needs(browser):
         expect(page.locator("[data-needs-none]")).to_have_text("Nothing needs you")
         control("sql", q=f"UPDATE bot_goals SET status = 'canceled' WHERE status NOT IN ('completed', 'canceled')")
         app.done()
+
+
+def needs(browser):
+    _needs(browser, [(0, TALL), (1, {})])
+
+
+def needs_phone(browser):
+    _needs(browser, [(0, TALL)])
+
+
+def needs_desktop(browser):
+    _needs(browser, [(1, {})])
 
 
 def offline(browser):
@@ -5659,10 +5678,10 @@ def work_scroll(browser):
         app.done()
 
 
-def work_cut(browser):
+def _work_cut(browser, screens):
     """A turn that is stopped, or fails without a reply, keeps its work as one that answers does, and what is read there stays put."""
     chief = main_thread("chief")
-    for screen in [TALL, {}]:
+    for screen in screens:
         n = "phone" if screen else "desktop"
         app = App(browser, f"{ROOT}/chief", **screen)
         asked = Asked(app.page)
@@ -5759,6 +5778,18 @@ def work_cut(browser):
         app.page.wait_for_timeout(3500)  # nothing may happen
         check(asked.details == was + 1, f"{n}: a finished turn's call was loaded {asked.details - was} times")
         app.done()
+
+
+def work_cut(browser):
+    _work_cut(browser, [TALL, {}])
+
+
+def work_cut_phone(browser):
+    _work_cut(browser, [TALL])
+
+
+def work_cut_desktop(browser):
+    _work_cut(browser, [{}])
 
 
 def screens(browser, slug="chief"):
@@ -6500,5 +6531,65 @@ def run(parts):
         chromium.close()
 
 
+def run_worker(parts):
+    """run_worker keeps one Chromium browser open and runs JSON-line part requests from stdin,
+    closing all contexts after each part so parallel subtests reuse a warm browser without
+    spawning uv, Python, Playwright, and Chromium per part."""
+    global base, cookie_name, cookie_value, part
+    proto_out = sys.stdout
+    with sync_playwright() as p:
+        exe = cached_chromium()
+        args = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]
+        try:
+            chromium = p.chromium.launch(executable_path=exe, args=args) if exe else p.chromium.launch(args=args)
+        except Exception as exc:
+            print(f"SKIP: chromium unavailable: {exc}", file=proto_out, flush=True)
+            sys.exit(77)
+        print(json.dumps({"ready": True}), file=proto_out, flush=True)
+        try:
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
+                req = json.loads(line)
+                base = req["url"]
+                cookie_name = req["cookie_name"]
+                cookie_value = req["cookie_value"]
+                part = req["part"]
+                browser_help.network_changes.clear()
+                browser_help.offline.clear()
+                buf = io.StringIO()
+                began = time.time()
+                ok = True
+                err_text = ""
+                try:
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                        parts[part](chromium)
+                        print(f"ok {part} in {time.time() - began:.1f}s")
+                except Exception:
+                    ok = False
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                        try:
+                            pictures(part, chromium.contexts)
+                        except Exception:
+                            pass
+                    err_text = traceback.format_exc()
+                finally:
+                    for ctx in list(chromium.contexts):
+                        try:
+                            ctx.close()
+                        except Exception:
+                            pass
+                print(json.dumps({"ok": ok, "out": buf.getvalue(), "err": err_text}), file=proto_out, flush=True)
+        finally:
+            try:
+                chromium.close()
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
-    run(globals())
+    if sys.argv[1:] == ["--worker"]:
+        run_worker(globals())
+    else:
+        run(globals())

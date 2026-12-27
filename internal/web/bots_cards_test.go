@@ -1240,6 +1240,8 @@ func waitingCardServer(t *testing.T) *waitingCardSeeder {
 // TestBotChatWaitingCardsBrowser approves and rejects every kind of approval card in a bot's chat,
 // short and long, on a phone and on a desktop, with one tap and none before it, and reads each
 // decision from the database (testdata/bot_chat_waiting_cards_browser.py says what else it checks).
+// Each view/decision matrix slice and the edge-case bundle runs in parallel on its own isolated server
+// and database so the browser run finishes in ~30-40s instead of ~140s serially.
 func TestBotChatWaitingCardsBrowser(t *testing.T) {
 	t.Parallel()
 	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
@@ -1248,64 +1250,38 @@ func TestBotChatWaitingCardsBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	s := waitingCardServer(t)
 	type chat struct {
 		Slug  string        `json:"slug"`
 		View  string        `json:"view,omitempty"`
 		Cards []waitingCard `json:"cards"`
 	}
-	var chats []chat
-	for _, view := range []string{"phone", "desktop"} {
-		for _, decide := range []string{"approve", "reject"} {
-			c := chat{Slug: view + "-" + decide, View: view}
-			for _, kind := range waitingCardKinds {
-				for _, size := range []string{"short", "long"} {
-					c.Cards = append(c.Cards, s.card(t, kind, size, decide))
-				}
-			}
-			s.show(t, s.bot(t, c.Slug, "Shows cards."), c.Cards)
-			chats = append(chats, c)
-		}
-	}
-	broken := chat{Slug: "broken-panel", Cards: []waitingCard{s.card(t, "run", "short", "approve")}}
-	s.show(t, s.bot(t, broken.Slug, "Shows a card."), broken.Cards)
-
-	// Too many lines change for the card to show them.
-	s.bot(t, "large-garden", strings.Repeat("a\n", 900)+"end")
-	tooLarge := waitingCard{Kind: "bot_change", ID: s.propose(t, map[string]any{"operation": "bot_update", "botSlug": "large-garden", "summary": "Change everything",
-		"bot": map[string]any{"name": "large-garden", "role": strings.Repeat("b\n", 900) + "end", "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"}})}
-	s.show(t, s.bot(t, "large-request", "Shows a card."), []waitingCard{tooLarge})
-
-	var many []waitingCard
-	for len(many) < 24 {
-		many = append(many, s.card(t, []string{"run", "workflow_change", "schedule"}[len(many)%3], "short", ""))
-	}
-	s.show(t, s.bot(t, "long-chat", "Shows many cards."), many)
-
-	plan, err := json.Marshal(map[string]any{"chats": chats, "broken": broken, "large": "large-request", "long": "long-chat", "longCount": len(many)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	planFile := filepath.Join(t.TempDir(), "plan.json")
-	if err := os.WriteFile(planFile, plan, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	skipped, out, err := runner.RunDriver(t.Context(), filepath.Join("testdata", "bot_chat_waiting_cards_browser.py"), s.baseURL, "someone", testPassword, planFile)
-	if skipped {
-		t.Skip(out)
-	}
-	if err != nil {
-		t.Error(err) // with what the driver printed; what the database says still helps
-	} else {
-		t.Log(strings.TrimSpace(out))
-	}
-
 	// Not now on a schedule or a sign-off only puts the card off: the request still waits.
 	want := map[string]map[string]string{
 		"approve": {"token": "approved", "schedule": "active", "signoff": "ask,reply,signoff_approved", "": "applied"},
 		"reject":  {"token": "denied", "schedule": "pending_approval", "signoff": "ask", "": "rejected"},
 	}
-	for _, c := range append(chats, broken) {
+	runPlan := func(t *testing.T, s *waitingCardSeeder, payload map[string]any) {
+		t.Helper()
+		plan, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planFile := filepath.Join(t.TempDir(), "plan.json")
+		if err := os.WriteFile(planFile, plan, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		skipped, out, err := runner.RunDriver(t.Context(), filepath.Join("testdata", "bot_chat_waiting_cards_browser.py"), s.baseURL, "someone", testPassword, planFile)
+		if skipped {
+			t.Skip(out)
+		}
+		if err != nil {
+			t.Error(err) // with what the driver printed; what the database says still helps
+		} else {
+			t.Log(strings.TrimSpace(out))
+		}
+	}
+	checkDecided := func(t *testing.T, s *waitingCardSeeder, c chat) {
+		t.Helper()
 		for _, card := range c.Cards {
 			w, ok := want[card.Decide][card.Kind]
 			if !ok {
@@ -1316,11 +1292,52 @@ func TestBotChatWaitingCardsBrowser(t *testing.T) {
 			}
 		}
 	}
-	for _, card := range append(many, tooLarge) {
-		if got := s.decided(t, card); got != "pending" && got != "pending_approval" {
-			t.Errorf("a card nobody decided: %s is %q", card.Kind, got)
+
+	for _, view := range []string{"phone", "desktop"} {
+		for _, decide := range []string{"approve", "reject"} {
+			name := view + "-" + decide
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				s := waitingCardServer(t)
+				c := chat{Slug: name, View: view}
+				for _, kind := range waitingCardKinds {
+					for _, size := range []string{"short", "long"} {
+						c.Cards = append(c.Cards, s.card(t, kind, size, decide))
+					}
+				}
+				s.show(t, s.bot(t, c.Slug, "Shows cards."), c.Cards)
+				runPlan(t, s, map[string]any{"chats": []chat{c}})
+				checkDecided(t, s, c)
+			})
 		}
 	}
+
+	t.Run("edge-cases", func(t *testing.T) {
+		t.Parallel()
+		s := waitingCardServer(t)
+		broken := chat{Slug: "broken-panel", Cards: []waitingCard{s.card(t, "run", "short", "approve")}}
+		s.show(t, s.bot(t, broken.Slug, "Shows a card."), broken.Cards)
+
+		// Too many lines change for the card to show them.
+		s.bot(t, "large-garden", strings.Repeat("a\n", 900)+"end")
+		tooLarge := waitingCard{Kind: "bot_change", ID: s.propose(t, map[string]any{"operation": "bot_update", "botSlug": "large-garden", "summary": "Change everything",
+			"bot": map[string]any{"name": "large-garden", "role": strings.Repeat("b\n", 900) + "end", "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"}})}
+		s.show(t, s.bot(t, "large-request", "Shows a card."), []waitingCard{tooLarge})
+
+		var many []waitingCard
+		for len(many) < 24 {
+			many = append(many, s.card(t, []string{"run", "workflow_change", "schedule"}[len(many)%3], "short", ""))
+		}
+		s.show(t, s.bot(t, "long-chat", "Shows many cards."), many)
+
+		runPlan(t, s, map[string]any{"broken": broken, "large": "large-request", "long": "long-chat", "longCount": len(many)})
+		checkDecided(t, s, broken)
+		for _, card := range append(many, tooLarge) {
+			if got := s.decided(t, card); got != "pending" && got != "pending_approval" {
+				t.Errorf("a card nobody decided: %s is %q", card.Kind, got)
+			}
+		}
+	})
 }
 
 // TestBotChatCardPanelsRefuse: the panel a waiting card frames at once still decides nothing for

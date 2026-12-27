@@ -270,11 +270,14 @@ with sync_playwright() as p:
     except Exception as exc:
         print(f"SKIP: chromium unavailable: {exc}")
         sys.exit(77)
-    for c in plan["chats"]:
+    for c in plan.get("chats", []):
         every_card(browser, c["slug"], c["view"], c["cards"])
-    too_large(browser, plan["large"])
-    long_chat(browser, plan["long"], plan["longCount"])
-    not_loading(browser, plan["broken"]["slug"], plan["broken"]["cards"][0])
+    if plan.get("large"):
+        too_large(browser, plan["large"])
+    if plan.get("long"):
+        long_chat(browser, plan["long"], plan["longCount"])
+    if plan.get("broken"):
+        not_loading(browser, plan["broken"]["slug"], plan["broken"]["cards"][0])
     browser.close()
 
 if failures:

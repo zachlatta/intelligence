@@ -1,18 +1,23 @@
 package browsertest
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -502,28 +507,204 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 	return "", fmt.Errorf("no such control")
 }
 
+// botsNextWorker holds one warm uv+Python+Playwright+Chromium process shared across subtests
+// of TestBotsNextBrowser so 63 parts reuse a few browsers instead of cold-launching Chromium 63 times.
+type botsNextWorker struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout *bufio.Reader
+	stderr strings.Builder
+	errMu  sync.Mutex
+}
+
+func startBotsNextWorker(ctx context.Context, script string) (*botsNextWorker, bool, string, error) {
+	uvPath, err := exec.LookPath("uv")
+	if err != nil {
+		return nil, true, "uv not available", nil
+	}
+	cmd := exec.CommandContext(ctx, uvPath, "run", "--offline", "--no-python-downloads", "--with", "playwright", "python", script, "--worker")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, false, "", err
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, "", err
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, false, "", err
+	}
+	w := &botsNextWorker{cmd: cmd, stdin: stdin, stdout: bufio.NewReaderSize(stdoutPipe, 1<<20)}
+	if err := cmd.Start(); err != nil {
+		return nil, false, "", err
+	}
+	go func() {
+		buf, _ := io.ReadAll(stderrPipe)
+		w.errMu.Lock()
+		w.stderr.Write(buf)
+		w.errMu.Unlock()
+	}()
+	line, err := w.stdout.ReadString('\n')
+	if err != nil {
+		waitErr := cmd.Wait()
+		var exitErr *exec.ExitError
+		w.errMu.Lock()
+		stderrText := strings.TrimSpace(w.stderr.String())
+		w.errMu.Unlock()
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 77 {
+			return nil, true, strings.TrimSpace(line + "\n" + stderrText), nil
+		}
+		return nil, false, "", fmt.Errorf("bots_next worker startup failed: %w (wait: %v)\nstdout: %s\nstderr: %s", err, waitErr, line, stderrText)
+	}
+	var ready struct {
+		Ready bool `json:"ready"`
+	}
+	if err := json.Unmarshal([]byte(line), &ready); err != nil || !ready.Ready {
+		w.close()
+		return nil, false, "", fmt.Errorf("unexpected bots_next worker handshake: %q", strings.TrimSpace(line))
+	}
+	return w, false, "", nil
+}
+
+func (w *botsNextWorker) runPart(url, cookieName, cookieValue, part string) (out string, partErr string, ioErr error) {
+	req, err := json.Marshal(map[string]string{
+		"url":          url,
+		"cookie_name":  cookieName,
+		"cookie_value": cookieValue,
+		"part":         part,
+	})
+	if err != nil {
+		return "", "", err
+	}
+	if _, err := w.stdin.Write(append(req, '\n')); err != nil {
+		return "", "", err
+	}
+	line, err := w.stdout.ReadString('\n')
+	if err != nil {
+		return "", "", err
+	}
+	var resp struct {
+		OK  bool   `json:"ok"`
+		Out string `json:"out"`
+		Err string `json:"err"`
+	}
+	if err := json.Unmarshal([]byte(line), &resp); err != nil {
+		return "", "", fmt.Errorf("decode worker response %q: %w", strings.TrimSpace(line), err)
+	}
+	if !resp.OK {
+		return resp.Out, resp.Err, nil
+	}
+	return resp.Out, "", nil
+}
+
+func (w *botsNextWorker) close() {
+	if w == nil {
+		return
+	}
+	_ = w.stdin.Close()
+	_ = w.cmd.Wait()
+}
+
+type botsNextPool struct {
+	ctx     context.Context
+	script  string
+	require bool
+	slots   chan struct{}
+	idle    chan *botsNextWorker
+	mu      sync.Mutex
+	all     []*botsNextWorker
+}
+
+func newBotsNextPool(ctx context.Context, script string, maxWorkers int, require bool) *botsNextPool {
+	return &botsNextPool{
+		ctx:     ctx,
+		script:  script,
+		require: require,
+		slots:   make(chan struct{}, maxWorkers),
+		idle:    make(chan *botsNextWorker, maxWorkers),
+	}
+}
+
+func (p *botsNextPool) acquire() (*botsNextWorker, bool, string, error) {
+	select {
+	case w := <-p.idle:
+		return w, false, "", nil
+	default:
+	}
+	select {
+	case w := <-p.idle:
+		return w, false, "", nil
+	case p.slots <- struct{}{}:
+		w, skipped, reason, err := startBotsNextWorker(p.ctx, p.script)
+		if err != nil || skipped {
+			<-p.slots
+			if skipped && p.require {
+				return nil, false, "", fmt.Errorf("playwright/chromium unavailable (%s set): %s", webtest.BrowserEnv, reason)
+			}
+			return nil, skipped, reason, err
+		}
+		p.mu.Lock()
+		p.all = append(p.all, w)
+		p.mu.Unlock()
+		return w, false, "", nil
+	}
+}
+
+func (p *botsNextPool) release(w *botsNextWorker, healthy bool) {
+	if healthy {
+		p.idle <- w
+		return
+	}
+	w.close()
+	<-p.slots
+}
+
+func (p *botsNextPool) closeAll() {
+	p.mu.Lock()
+	all := p.all
+	p.all = nil
+	p.mu.Unlock()
+	for _, w := range all {
+		w.close()
+	}
+}
+
 // TestBotsNextBrowser runs testdata/bots_next_browser.py in headless Chromium against the Bots
-// app: each part on a server of its own, with throwaway bots. It is skipped, or required, as
-// TestBotChatMCPAppApprovalBrowser is (BOT_CHAT_MCP_APP_BROWSER=1).
+// app: each part on a server of its own, with throwaway bots, reusing a small pool of warm
+// Chromium workers so every part starts in a fresh BrowserContext without cold-launching uv or
+// Chromium. It is skipped, or required, as TestBotChatMCPAppApprovalBrowser is (BOT_CHAT_MCP_APP_BROWSER=1).
 func TestBotsNextBrowser(t *testing.T) {
 	t.Parallel()
-	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	require := webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))
+	runner := webtest.PlaywrightRunner{Require: require}
 	if skipped, reason, err := runner.Check(t.Context()); err != nil {
 		t.Fatal(err)
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "studio", "about", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "reply_details", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "openings", "saved_cards", "typed_card", "saved_posts", "live", "search", "jumps", "stored", "dropped", "device", "deployed", "newest_first", "ahead", "broken", "owner_main", "requests", "outliner", "outliner_password", "archived", "work", "work_scroll", "work_cut", "quick_replies", "waiting_message", "stopped", "lightbox", "arriving", "copying", "coloured"} {
+	maxWorkers := min(max(runtime.GOMAXPROCS(0)/4, 2), 6)
+	pool := newBotsNextPool(t.Context(), filepath.Join("testdata", "bots_next_browser.py"), maxWorkers, require)
+	t.Cleanup(pool.closeAll)
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "studio", "about", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "reply_details", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs_phone", "needs_desktop", "needs_fold", "needs_cut", "offline", "instant", "openings", "saved_cards", "typed_card", "saved_posts", "live", "search", "jumps", "stored", "dropped", "device", "deployed", "newest_first", "ahead", "broken", "owner_main", "requests", "outliner", "outliner_password", "archived", "work", "work_scroll", "work_cut_phone", "work_cut_desktop", "quick_replies", "waiting_message", "stopped", "lightbox", "arriving", "copying", "coloured"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)
-			skipped, out, err := runner.RunWatched(t.Context(), demo.watched, filepath.Join("testdata", "bots_next_browser.py"),
-				demo.URL, demo.CookieName, demo.CookieValue, part)
+			w, skipped, reason, err := pool.acquire()
 			if err != nil {
 				t.Fatal(err)
 			}
 			if skipped {
-				t.Skip(out)
+				t.Skip(reason)
+			}
+			out, partErr, ioErr := w.runPart(demo.URL, demo.CookieName, demo.CookieValue, part)
+			if ioErr != nil {
+				pool.release(w, false)
+				t.Fatalf("bots_next browser worker failed: %v\n%s", ioErr, demo.watched.Said())
+			}
+			pool.release(w, true)
+			if partErr != "" {
+				t.Fatalf("bot chat MCP app browser test failed:\n%s\n%s\n%s", out, partErr, demo.watched.Said())
 			}
 			t.Log(strings.TrimSpace(out))
 		})
