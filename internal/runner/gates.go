@@ -37,6 +37,7 @@ const (
 	MaxGateTotal       = 4 * time.Hour // all of a commit's checks together
 	MaxGateChecks      = 20
 	maxGatesFile       = 64 << 10
+	maxAgentsFile      = 1 << 20
 	maxGateOutput      = 8 << 10 // each check keeps the tail of its output
 )
 
@@ -444,11 +445,11 @@ func gatesConfigAt(ctx context.Context, env []string, repo, sha string) (GatesCo
 		return cfg, GatesFile, nil
 	}
 	if _, err := git(ctx, env, repo, "cat-file", "-e", sha+":"+gatesAgents); err == nil {
-		src, err := configBlob(ctx, env, repo, sha+":"+gatesAgents)
+		src, err := boundedBlob(ctx, env, repo, sha+":"+gatesAgents, maxAgentsFile, errors.New("configuration exceeds byte limit"))
 		if err != nil {
 			return cfg, "", err
 		}
-		if strings.Contains(string(src), "make test") {
+		if strings.Contains(src, "make test") {
 			cfg.Checks = []GateCheck{{Name: "test", Run: "make test", Timeout: 45 * time.Minute, Heavy: true, Required: true}}
 			return cfg, gatesAgents, nil
 		}

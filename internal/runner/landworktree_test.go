@@ -18,6 +18,49 @@ func (g *landRig) worktree(approved string) (LandCheck, error) {
 	return LandWorktree(context.Background(), env, g.clone, "true", LandApproval{Sha: approved}, io.Discard)
 }
 
+func TestLandChecksFileLimits(t *testing.T) {
+	t.Parallel()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "make"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, file string
+		size       int
+		tooLarge   bool
+	}{
+		{"long instructions", gatesAgents, 100 << 10, false},
+		{"instructions at limit", gatesAgents, 1 << 20, false},
+		{"instructions over limit", gatesAgents, 1<<20 + 1, true},
+		{"gates over limit", GatesFile, 64<<10 + 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := newLandRig(t, "")
+			const line = "Keep changes small and review them carefully.\n"
+			const end = "Run make test before committing.\n"
+			body := strings.Repeat(line, tc.size/len(line)+1)[:tc.size-len(end)] + end
+			if tc.file == GatesFile {
+				body = "#" + strings.Repeat("x", tc.size-1)
+			}
+			head := g.commit(g.clone, "instructions", map[string]string{tc.file: body})
+			c := LandCheck{Head: head}
+			env := g.env()
+			env = withEnv(env, "PATH="+bin+string(os.PathListSeparator)+envOf(env, "PATH"))
+			if err := landChecks(t.Context(), env, g.clone, "", &c, false, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			if tc.tooLarge {
+				if c.Tested || !strings.Contains(c.Failed, "configuration exceeds byte limit") {
+					t.Fatalf("expected a size refusal, got %+v", c)
+				}
+			} else if !c.Tested || c.Failed != "" || !strings.Contains(c.Checks, "make test passed") {
+				t.Fatalf("expected the check at the end of the instructions to run, got %+v", c)
+			}
+		})
+	}
+}
+
 // A migration that main overtook is renamed by hand, once: land says which, and takes the rename as
 // the same change.
 func TestLandWorktreeNamesAnOvertakenMigration(t *testing.T) {
