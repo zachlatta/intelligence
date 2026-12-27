@@ -242,6 +242,231 @@ describe("outbox auto-retry, ordering, refusals, 12h expiry, and attachments", (
     reopened.box.close();
   });
 
+  test("Edit reserves a waiting message until the draft accepts all its files, even after a reload", async () => {
+    const fileStore = memoryFiles();
+    const storage = memory();
+    const opts = { fileStore, storage, retryWaitsMs: [60_000], post: async () => { throw new NetworkError("offline"); } };
+    const first = make(opts);
+    const file = (name: string) => ({ name, isImage: false, blob: new Blob([name]), reference: "", upload: async () => "[attachment:" + name + "]" });
+    await first.box.send("bot", "thread", "Plans", [file("a"), file("b")]).catch(() => {});
+    expect(first.box.all()[0]?.status).toBe("waiting");
+    first.box.close();
+    first.tab.hidden();
+
+    let reads = 0;
+    let resolve!: (value: StoredOutboxFile[] | null) => void;
+    const loaded = new Promise<StoredOutboxFile[] | null>((done) => { resolve = done; });
+    const posts: string[] = [];
+    const { box } = make({ ...opts, fileStore: { ...fileStore, load: () => { reads++; return loaded; } },
+      post: async (_, req) => { posts.push(req.text); return { id: 1 }; } });
+    const edits: string[][] = [];
+    const accept = (files: StoredOutboxFile[]): boolean => {
+      edits.push(files.map((f) => f.reference ?? ""));
+      return true;
+    };
+    const pending = box.edit("id-1", accept);
+    await box.edit("id-1", accept);
+    box.flush();
+    expect(box.all()).toHaveLength(1);
+    expect(reads).toBe(1);
+    expect(posts).toEqual([]);
+    resolve(fileStore.map.get("id-1") ?? null);
+    await pending;
+    expect(edits).toEqual([["[attachment:a]", "[attachment:b]"]]);
+    expect(box.all()).toHaveLength(0);
+    expect(posts).toEqual([]);
+    box.close();
+  });
+
+  test("Edit leaves an active send alone, respects a full draft and lets Discard win", async () => {
+    const fileStore = memoryFiles();
+    const storage = memory();
+    const opts = { fileStore, storage, post: async () => { throw new Error("refused"); } };
+    const first = make(opts);
+    const sending = first.box.send("bot", "thread", "Plans", ["one", "two"].map((name) => ({
+      name, blob: new Blob([name]), isImage: false, reference: "", upload: async () => "[attachment:" + name + "]",
+    }))).catch(() => {});
+    let edits = 0;
+    const accept = (): boolean => { edits++; return true; };
+    await first.box.edit("id-1", accept);
+    await sending;
+    expect(edits).toBe(0);
+    expect(fileStore.map.get("id-1")?.length).toBe(2);
+    first.box.close();
+    first.tab.hidden();
+    const { box } = make(opts);
+    // A rejected handoff must retain even the files that were read successfully.
+    await box.edit("id-1", () => false);
+    expect(box.all()).toHaveLength(1);
+    expect(fileStore.map.has("id-1")).toBe(true);
+    const pending = box.edit("id-1", accept);
+    box.discard("id-1");
+    await pending;
+    expect(edits).toBe(0);
+    expect(fileStore.map.has("id-1")).toBe(false);
+    box.close();
+  });
+
+  const refused = (files: string[], over: Partial<OutMessage> = {}): OutMessage => ({
+    clientId: "plan", botId: "bot", threadId: "thread", text: "Plans", body: "", files,
+    createdAt: new Date().toISOString(), status: "failed", error: "refused", serverId: 0, ...over,
+  });
+  const storedFile = (name: string): StoredOutboxFile => ({ name, isImage: false, blob: new Blob([name]) });
+
+  for (const [kind, over] of [
+    ["no store", {}],
+    ["lostFiles", { lostFiles: true }],
+    ["a legacy upload with no blobs", { body: "Plans\n\nAttached files:\n[attachment:old]" }],
+  ] as const) {
+    test(`Edit recovers the words with ${kind} and names every missing file`, async () => {
+      const { box } = make({ post: async () => ({ id: 1 }) });
+      const message = refused(["a.txt", "b.txt"], over);
+      box.adopt(message);
+      const draft: string[] = [];
+      await box.edit("plan", (files, missing) => {
+        expect(files).toHaveLength(0);
+        draft.push(message.text, ...missing);
+        return true;
+      });
+      expect(draft).toEqual(["Plans", "a.txt", "b.txt"]);
+      expect(box.all()).toHaveLength(0);
+      box.close();
+    });
+  }
+
+  test("Edit skips one missing file without moving the later blob or its reference", async () => {
+    const fileStore = memoryFiles();
+    const saved = [storedFile("first"), storedFile("middle"), storedFile("last")];
+    delete saved[1];
+    fileStore.map.set("plan", saved);
+    const { box } = make({ fileStore, post: async () => ({ id: 1 }) });
+    box.adopt(refused(["first", "middle", "last"], { references: ["one", "two", "three"] }));
+    const result: unknown[] = [];
+    await box.edit("plan", (files, missing) => {
+      result.push(missing, files.map((f) => [f.name, f.index, f.reference]));
+      return true;
+    });
+    expect(result).toEqual([["middle"], [["first", 0, "one"], ["last", 2, "three"]]]);
+    expect(fileStore.map.has("plan")).toBe(true);
+    expect(box.all()).toHaveLength(0);
+    box.close();
+  });
+
+  test("Edit retries a temporary failure to read the stored batch", async () => {
+    const fileStore = memoryFiles();
+    let calls = 0;
+    fileStore.load = async () => {
+      if (++calls === 1) throw new Error("busy");
+      return [storedFile("notes")];
+    };
+    const { box } = make({ fileStore, post: async () => ({ id: 1 }) });
+    box.adopt(refused(["notes"]));
+    const names: string[] = [];
+    await box.edit("plan", (files) => { names.push(...files.map((f) => f.name)); return true; });
+    expect(names).toEqual(["notes"]);
+    expect(calls).toBe(2);
+    box.close();
+  });
+
+  test("Edit falls back to IndexedDB for a changed disk file and keeps the other live file", async () => {
+    const fileStore = memoryFiles();
+    const { box } = make({ fileStore, post: async () => { throw new Error("refused"); } });
+    const live = ["gone", "still here"].map((name) => ({
+      ...storedFile(name), reference: "", upload: async () => "[attachment:" + name + "]",
+    }));
+    await box.send("bot", "thread", "Plans", live).catch(() => {});
+    fileStore.map.set("id-1", [storedFile("gone")]);
+    Object.defineProperty(live[0]!.blob, "arrayBuffer", { value: async () => { throw new Error("changed"); } });
+    const blobs: Blob[] = [];
+    await box.edit("id-1", (files) => { blobs.push(...files.map((f) => f.blob)); return true; });
+    expect(blobs).toHaveLength(2);
+    expect(blobs[0]).toBe(fileStore.map.get("id-1")![0]!.blob);
+    expect(blobs[1]).toBe(live[1]!.blob);
+    expect(box.all()).toHaveLength(0);
+    box.close();
+  });
+
+  test("a failed draft restore keeps its batch until retry succeeds or the reader removes the missing files", async () => {
+    const fileStore = memoryFiles();
+    const entries = new Tab(memory(), memory(), browserLocks()).entries<Draft>("draft");
+    const saved = ["first", "last"].map((name, index) => ({ id: "batch", index, name, reference: "" }));
+    entries.write("thread", { botId: "bot", text: "Plans", files: saved });
+    fileStore.map.set("batch", [storedFile("first"), storedFile("last")]);
+    const drafts = new Drafts(entries, undefined, fileStore);
+    const load = fileStore.load;
+    fileStore.load = async () => { throw new Error("busy"); };
+    expect(await drafts.restore("thread")).toEqual(["first", "last"]);
+    drafts.set("bot", "thread", "Edited");
+    drafts.setFiles("bot", "thread", []);
+    expect(fileStore.map.has("batch")).toBe(true);
+    expect(entries.own()[0]?.[1].files).toEqual(saved);
+    fileStore.load = load;
+    expect(await drafts.restore("thread")).toEqual([]);
+    expect(drafts.files("thread").map((f) => f.name)).toEqual(["first", "last"]);
+    expect(drafts.get("thread")).toBe("Edited");
+    const next = new Drafts(entries, undefined, fileStore);
+    fileStore.load = async () => [storedFile("first")];
+    expect(await next.restore("thread")).toEqual(["last"]);
+    next.removeUnavailable("thread");
+    expect(entries.own()[0]?.[1].files).toEqual(saved.slice(0, 1));
+    expect(fileStore.map.has("batch")).toBe(true);
+    next.setFiles("bot", "thread", []);
+    expect(fileStore.map.has("batch")).toBe(false);
+  });
+
+  test("a refused Edit cannot send later from behind another queued post", async () => {
+    const posts: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((done) => { release = done; });
+    const { box } = make({ post: async (_, req) => {
+      posts.push(req.text);
+      await gate;
+      return { id: 1 };
+    } });
+    const first = box.send("bot", "thread", "in progress");
+    box.adopt({ botId: "bot", threadId: "thread", text: "waiting", body: "waiting", clientId: "queued",
+      files: [], error: "", status: "waiting", serverId: 0, createdAt: new Date().toISOString() });
+    await box.edit("queued", () => false);
+    release();
+    await first;
+    await settle();
+    expect(posts).toEqual(["in progress"]);
+    expect(box.all().at(-1)?.status).toBe("failed");
+    box.close();
+  });
+
+  test("retry after a partial upload and reload sends each reference once", async () => {
+    const fileStore = memoryFiles();
+    const storage = memory();
+    const posts: string[] = [];
+    const uploads: string[] = [];
+    const opts = { storage, fileStore, post: async (_: string, body: { text: string }) => {
+      posts.push(body.text);
+      return { id: 1 };
+    } };
+    const first = make(opts);
+    await first.box.send("bot", "thread", "", ["one", "two"].map((name) => ({
+      name, isImage: false, reference: "", blob: new Blob([name]),
+      upload: async () => {
+        if (name === "two") throw new Error("interrupted");
+        uploads.push(name);
+        return "[attachment:one]";
+      },
+    }))).catch(() => {});
+    first.box.close();
+    first.tab.hidden();
+    const second = make({ ...opts, uploadFile: async ({ name }) => {
+      uploads.push(name);
+      return "[attachment:" + name + "]";
+    } });
+    second.box.retry("id-1");
+    await settle();
+    expect(uploads).toEqual(["one", "two"]);
+    expect(posts).toEqual(["Attached files:\n[attachment:one]\n[attachment:two]"]);
+    expect(fileStore.map.size).toBe(0);
+    second.box.close();
+  });
+
   test("attachments persist across reload when browser still has them, and fail safely when lost", async () => {
     const fileStore = memoryFiles();
     const storage = memory();

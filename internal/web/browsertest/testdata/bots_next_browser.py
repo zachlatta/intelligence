@@ -369,6 +369,246 @@ def sending(browser):
     app.done()
 
 
+def edit_files(browser):
+    """A rejected post keeps its uploads. A cut connection leaves the original files for Edit too."""
+    for size, app, press in screens(browser):
+        page = app.page
+        picker = app.chat.locator("input[type=file]")
+        chips = app.chat.get_by_role("list", name="Attached files")
+        send = app.chat.get_by_role("button", name="Send", exact=True)
+        image = {"name": "lake.png", "mimeType": "image/png", "buffer": PNG}
+        notes = {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"read me"}
+        uploads = []
+        page.on("request", lambda req: uploads.append(req.post_data_json["name"]) if req.url.endswith("/api/attachments") else None)
+
+        def reload():
+            page.reload()
+            page.evaluate("window.samePage = true")
+            app.live()
+
+        text = f"Lake plans for {size}"
+        control("posts", refuse=1)
+        app.box.fill(text)
+        picker.set_input_files([image, notes])
+        press(send)
+        failed = app.row(text).locator("[data-out=failed]")
+        expect(failed).to_be_visible()
+        reload()
+        app.box.fill("Also")
+        picker.set_input_files([{**notes, "name": "map.txt"}])
+        # Keep one file read pending while a different thread and draft take the screen.
+        page.evaluate("""() => {
+            const read = Blob.prototype.arrayBuffer;
+            Blob.prototype.arrayBuffer = async function() {
+                Blob.prototype.arrayBuffer = read;
+                await new Promise(resolve => { window.finishRead = resolve; });
+                return read.call(this);
+            };
+        }""")
+        press(failed.get_by_role("button", name="Edit"))
+        page.wait_for_function("() => !!window.finishRead")
+        press(app.chat.get_by_role("button", name="New chat"))
+        page.wait_for_url(re.compile("thread="))
+        app.box.fill("Other draft")
+        page.evaluate("finishRead()")
+        expect(page.locator("[data-out=failed]")).to_have_count(0)
+        expect(app.box).to_have_value("Other draft")
+        expect(chips).to_have_count(0)
+        page.go_back()
+        expect(app.box).to_have_value("Also\n\n" + text)
+        names = ["map.txt", "lake.png", "notes.txt"]
+        expect(chips.locator("[title]")).to_have_text(names)
+        expect(failed).to_have_count(0)
+        reload()
+        expect(chips.locator("[title]")).to_have_text(names)
+        expect(app.box).to_have_value("Also\n\n" + text)
+        control("posts", refuse=1)
+        press(send)
+        press(failed.get_by_role("button", name="Retry"))
+        sent = app.row(text)
+        expect(sent).to_have_attribute("data-kind", "message")
+        expect(sent.locator("[data-attachment-id]")).to_have_count(3)
+        check(sent.locator("[data-attachment-id]").evaluate_all("els => els.map(e => e.dataset.name)") == names, "sent file order")
+        check(uploads == ["lake.png", "notes.txt", "map.txt"], f"duplicate uploads: {uploads}")
+
+        app.ctx.set_offline(True)
+        picker.set_input_files([notes, image])
+        app.box.fill("Lost connection")
+        press(send)
+        waiting = app.row("Lost connection").locator("[data-out=waiting]")
+        press(waiting.get_by_role("button", name="Edit"))
+        expect(chips.locator("[title]")).to_have_text(["notes.txt", "lake.png"])
+        expect(app.box).to_have_value("Lost connection")
+        app.ctx.set_offline(False)
+        expect(waiting).to_have_count(0)
+        check(int(sql("SELECT count(*) FROM bot_messages WHERE body LIKE 'Lost connection%'")[0][0]) == 0, "edited message went out")
+
+
+def draft_note(name):
+    return {"name": name, "mimeType": "text/plain", "buffer": name.encode()}
+
+
+def edit_interrupted(browser):
+    """Interrupt the message POST after both uploads. The new post must reuse both references."""
+    for size, app, press in screens(browser):
+        text = f"Picnic list for {size}"
+        page = app.page
+        sent = app.row(text)
+        send = app.chat.get_by_role("button", name="Send", exact=True)
+        uploads, cut = [], []
+        page.on("request", lambda req: uploads.append(req.post_data_json["name"]) if req.url.endswith("/api/attachments") else None)
+        path = "**/api/bots/*/messages"
+
+        def disconnect(route):
+            cut.append(route.request.post_data_json["text"])
+            route.abort("connectionreset")
+
+        page.route(path, disconnect)
+        names = ["lake.png", "picnic.txt"]
+        app.chat.locator("input[type=file]").set_input_files([
+            {"name": names[0], "mimeType": "image/png", "buffer": PNG}, draft_note(names[1])])
+        app.box.fill(text)
+        press(send)
+        waiting = sent.locator("[data-out=waiting]")
+        press(waiting.get_by_role("button", name="Edit"))
+        expect(app.box).to_have_value(text)
+        expect(app.chat.locator("[data-composer] li [title]")).to_have_text(names)
+        expect(waiting).to_have_count(0)
+        page.unroute(path, disconnect)
+        app.box.fill(text + " revised")
+        press(send)
+        expect(sent).to_have_attribute("data-kind", "message")
+        attachments = sent.locator("[data-attachment-id]")
+        expect(attachments).to_have_count(2)
+        check(attachments.evaluate_all("els => els.map(e => e.dataset.name)") == names, "wrong attachments after Edit")
+        check(uploads == names, f"upload attempts after Edit: {uploads}")
+        rows = sql(f"SELECT body FROM bot_messages WHERE body LIKE '{text}%'")
+        check(cut and rows == [[cut[0].replace(text, text + " revised", 1)]], "sent body or attachment references changed")
+
+
+def edit_full(browser):
+    """Use the keyboard to edit into a full box, remove two files and try again."""
+    for size, app, press in screens(browser):
+        picker = app.chat.locator("input[type=file]")
+        chips = app.chat.get_by_role("list", name="Attached files")
+        control("posts", refuse=1)
+        picker.set_input_files([draft_note("map.txt"), draft_note("list.txt")])
+        app.box.fill("Trip notes")
+        press(app.chat.get_by_role("button", name="Send", exact=True))
+        edit = app.row("Trip notes").locator("[data-out=failed]").get_by_role("button", name="Edit")
+        expect(edit).to_be_visible()
+        app.box.fill("Already here")
+        names = [f"{i}.txt" for i in range(8)]
+        picker.set_input_files([draft_note(n) for n in names])
+        expect(chips.locator("[title]")).to_have_text(names)
+        edit.focus()
+        app.still()
+        if OUT:
+            app.page.screenshot(path=f"{OUT}/{size}-full-before.png", scale="css")
+        app.page.keyboard.press("Enter")
+        toast = app.page.locator("[data-toast]")
+        expect(toast).to_contain_text("No room for map.txt, list.txt")
+        expect(toast).to_contain_text("8 files, 4 MiB each, 8 MiB total")
+        expect(edit).to_be_visible()
+        expect(app.box).to_have_value("Already here")
+        expect(chips.locator("[title]")).to_have_text(names)
+        if OUT:
+            app.page.screenshot(path=f"{OUT}/{size}-full-after.png", scale="css")
+        for name in names[:2]:
+            chips.get_by_role("button", name=f"Remove {name}").press("Space")
+        expect(chips.locator("[title]")).to_have_text(names[2:])
+        edit.press("Enter")
+        expect(edit).to_have_count(0)
+        expect(app.box).to_have_value("Already here\n\nTrip notes")
+        expect(chips.locator("[title]")).to_have_text(names[2:] + ["map.txt", "list.txt"])
+
+
+def edit_missing(browser):
+    """Only the middle file has disappeared from the browser's store."""
+    for size, app, press in screens(browser):
+        page = app.page
+        text = f"Recover the plan for {size}"
+        names = ["first.txt", "missing.txt", "last.txt"]
+        control("posts", refuse=1)
+        app.chat.locator("input[type=file]").set_input_files([draft_note(n) for n in names])
+        app.box.fill(text)
+        press(app.chat.get_by_role("button", name="Send", exact=True))
+        edit = app.row(text).locator("[data-out=failed]").get_by_role("button", name="Edit")
+        expect(edit).to_be_visible()
+        page.evaluate("""() => new Promise((resolve, reject) => {
+            const open = indexedDB.open("intelligence-outbox");
+            open.onerror = () => reject(open.error);
+            open.onsuccess = () => {
+                const db = open.result;
+                const tx = db.transaction("files", "readwrite");
+                const cursor = tx.objectStore("files").openCursor();
+                cursor.onsuccess = () => {
+                    const row = cursor.result;
+                    if (!row || row.value[1]?.name !== "missing.txt") return tx.abort();
+                    const files = row.value;
+                    delete files[1];
+                    row.update(files);
+                };
+                tx.oncomplete = () => { db.close(); resolve(); };
+                tx.onabort = () => { db.close(); reject(new Error("no stored batch")); };
+            };
+        })""")
+        page.reload()
+        page.evaluate("window.samePage = true")
+        app.live()
+        press(edit)
+        notice = app.chat.locator("[data-composer] [role=alert]")
+        for visit in range(2):
+            if visit:
+                page.reload()
+                page.evaluate("window.samePage = true")
+                app.live()
+            expect(app.box).to_have_value(text)
+            expect(app.chat.locator("[data-composer] li [title]")).to_have_text([names[0], names[2]])
+            expect(edit).to_have_count(0)
+            expect(notice).to_contain_text("Could not read missing.txt")
+            expect(notice).not_to_contain_text("last.txt")
+
+
+def draft_retry(browser):
+    """A single failed read must not let typing, attaching or submitting destroy a saved batch."""
+    for size, app, press in screens(browser):
+        page = app.page
+        text = f"Restore after a busy database on {size}"
+        picker = app.chat.locator("input[type=file]")
+        send = app.chat.get_by_role("button", name="Send", exact=True)
+        control("posts", refuse=1)
+        picker.set_input_files([draft_note("keep.txt")])
+        app.box.fill(text)
+        press(send)
+        press(app.row(text).locator("[data-out=failed]").get_by_role("button", name="Edit"))
+        expect(app.box).to_have_value(text)
+        page.add_init_script("""(() => {
+            const get = IDBObjectStore.prototype.get;
+            IDBObjectStore.prototype.get = function(key) {
+                if (this.transaction.db.name === "intelligence-outbox" && this.name === "files") {
+                    IDBObjectStore.prototype.get = get;
+                    throw new Error("store busy");
+                }
+                return get.call(this, key);
+            };
+        })()""")
+        page.reload()
+        page.evaluate("window.samePage = true")
+        app.live()
+        notice = app.chat.locator("[data-composer] [role=alert]")
+        expect(notice).to_contain_text("keep.txt")
+        expect(send).to_be_disabled()
+        app.box.fill(text + " edited")
+        app.box.press("Control+Enter")
+        picker.set_input_files([draft_note("extra.txt")])
+        expect(app.box).to_have_value(text + " edited")
+        press(notice.get_by_role("button", name="Retry"))
+        expect(app.chat.locator("[data-composer] li [title]")).to_have_text(["keep.txt"])
+        expect(send).to_be_enabled()
+        expect(notice).to_have_count(0)
+
+
 def streaming(browser):
     app = App(browser, f"{ROOT}/chief", permissions=["clipboard-read", "clipboard-write"], calm=True)
     chief = main_thread("chief")

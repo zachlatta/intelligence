@@ -1,6 +1,7 @@
-// Persists attached file blobs for queued outbox messages in IndexedDB so they survive a reload
-// while offline. Everything here is best-effort: if IndexedDB is unavailable or cleared, the
-// outbox falls back to marking the message's files as lost instead of sending text alone.
+// Persists attached file blobs in IndexedDB so they survive a reload: those of queued outbox
+// messages, and those of a draft that an unsent message was edited into (memory.ts). Everything here
+// is best-effort: if IndexedDB is unavailable or cleared, the outbox falls back to marking the
+// message's files as lost instead of sending text alone, and the draft names what it cannot load.
 
 import type { OutboxFileStore, StoredOutboxFile } from "./outbox";
 

@@ -13,8 +13,6 @@ import { cx, Icon, IconButton, useApp, useEngine } from "./ui";
 import { touchOnly } from "./viewport";
 
 const MAX_HEIGHT = 176;
-// Files picked in a thread whose pane has left the page.
-const waitingFiles = new Map<string, Picked[]>();
 
 export function Composer(props: { bot: BotRosterRow; threadId: string; shown: boolean; onSend: () => void; resizing: (fn: () => void) => void }): ReactNode {
   const { bot, threadId, shown } = props;
@@ -24,6 +22,11 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
   const mic = useRef<HTMLButtonElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const [empty, setEmpty] = useState(engine.drafts.get(threadId).trim() === "");
+  const [loading, setLoading] = useState(engine.drafts.loading(threadId));
+  const [omitted, setOmitted] = useState(() => engine.drafts.omitted(threadId));
+  const unavailable = loading ? [] : engine.drafts.unavailable(threadId);
+  const blocked = loading || unavailable.length > 0;
+  const waitingFiles = engine.drafts.waitingFiles;
   const [files, setFiles] = useState<Picked[]>(() => waitingFiles.get(threadId) ?? []);
   const [refused, setRefused] = useState(false);
   const [dropping, setDropping] = useState(false);
@@ -32,7 +35,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
     const t = s.threads[threadId];
     return t !== undefined && threadCancelTarget(t) !== "";
   });
-  const nothing = empty && !files.length;
+  const nothing = empty && !files.length && !blocked;
   const answering = useApp((s) => answerTo(s, threadId));
 
   const fit = (): void => {
@@ -45,13 +48,28 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
     });
   };
 
+  const dismissOmitted = (): void => {
+    engine.drafts.dismissOmitted(threadId);
+    setOmitted([]);
+  };
+  const restore = (): void => {
+    setLoading(true);
+    void engine.drafts.restore(threadId).then(() => {
+      setFiles(engine.drafts.files(threadId));
+      setLoading(false);
+    });
+  };
+
   const submit = (fromDictation = false): void => {
     const el = box.current;
     const text = el?.value.trim() ?? "";
-    if (!el || (!text && !files.length)) return;
+    if (!el || blocked || (!text && !files.length)) return;
     engine.send(bot.id, threadId, text, files, fromDictation ? { silent: true } : undefined).catch(() => {}); // the message itself says so
     el.value = "";
     el.dispatchEvent(new Event("input"));
+    dismissOmitted();
+    files.forEach(dropPick);
+    engine.drafts.setFiles(bot.id, threadId, []);
     setFiles([]);
     setRefused(false);
     props.onSend();
@@ -61,7 +79,9 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
   latest.current = { submit, shown };
 
   const add = (incoming: Iterable<File>): void => {
+    if (blocked) return engine.say("Finish restoring the draft files, then attach the files again.", true);
     const next = addFiles(files, incoming);
+    engine.drafts.setFiles(bot.id, threadId, next.files);
     setFiles(next.files);
     setRefused(next.refused);
   };
@@ -83,11 +103,20 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
       onInput();
       el.focus();
     };
-    // a closed tab's draft, taken over since this box was made
+    const showDraft = (): void => {
+      setOmitted(engine.drafts.omitted(threadId));
+      setFiles(engine.drafts.files(threadId));
+      if (engine.drafts.loading(threadId)) restore();
+    };
+    showDraft();
+    // An edit, or a closed tab's draft taken over since this box was made.
     const onDraft = (e: Event): void => {
-      if ((e as CustomEvent<{ threadId: string }>).detail.threadId !== threadId || el.value) return;
+      const detail = (e as CustomEvent<{ threadId: string; edit?: boolean }>).detail;
+      if (detail.threadId !== threadId) return;
       el.value = engine.drafts.get(threadId);
       onInput();
+      showDraft();
+      if (detail.edit && latest.current.shown) el.focus();
     };
     const onAnswer = (e: Event): void => {
       if ((e as CustomEvent<{ threadId: string }>).detail.threadId === threadId) el.focus({ preventScroll: true });
@@ -103,10 +132,6 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
       window.removeEventListener("bots-next:answer", onAnswer);
     };
   }, [engine, bot.id, threadId]);
-
-  useEffect(() => {
-    waitingFiles.set(threadId, files);
-  }, [threadId, files]);
 
   // a chat opened with a keyboard at hand is ready to type in; on a phone it leaves the keyboard closed
   useEffect(() => {
@@ -170,6 +195,23 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
               onClick={() => engine.decline(threadId)}>×</button>
           </div>
         )}
+        {loading && <p role="status" className="px-3 py-1 text-xs text-muted">Loading attached files…</p>}
+        {unavailable.length > 0 && (
+          <div role="alert" className="px-3 py-1 text-[12.5px] wrap-anywhere text-red">
+            Could not load {unavailable.join(", ")} from this draft.
+            <button type="button" className="tap px-2 underline pointer-coarse:min-h-11" onClick={restore}>Retry</button>
+            <button type="button" className="tap px-2 underline pointer-coarse:min-h-11" onClick={() => {
+              engine.drafts.removeUnavailable(threadId);
+              setFiles([...engine.drafts.files(threadId)]);
+            }}>Remove unavailable files</button>
+          </div>
+        )}
+        {omitted.length > 0 && (
+          <div role="alert" className="px-3 py-1 text-[12.5px] wrap-anywhere text-red">
+            Could not read {omitted.join(", ")}. Attach the missing files again if needed.
+            <button type="button" className="tap px-2 underline pointer-coarse:min-h-11" onClick={dismissOmitted}>Dismiss</button>
+          </div>
+        )}
         {files.length > 0 && (
           <ul className="flex flex-wrap gap-1.5 p-1" aria-label="Attached files">
             {files.map((f) => (
@@ -185,9 +227,11 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
                 ) : <span className="inline-flex size-9 items-center justify-center rounded-xl bg-raised"><Icon name="page" size={16} /></span>}
                 <span className="truncate" title={f.name}>{f.name}</span>
                 <button type="button" aria-label={`Remove ${f.name}`} className="tap size-7 shrink-0 text-center text-muted hover:text-fg pointer-coarse:size-11"
-                  onClick={() => {
+                  disabled={blocked} onClick={() => {
+                    const next = files.filter((x) => x !== f);
+                    engine.drafts.setFiles(bot.id, threadId, next);
                     dropPick(f);
-                    setFiles(files.filter((x) => x !== f));
+                    setFiles(next);
                   }}>×</button>
               </li>
             ))}
@@ -228,7 +272,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
               </button>
             ) : (
               // pressing it must not take focus from the box, which would close a phone's keyboard mid-chat
-              <button type="submit" aria-label="Send" title="Send (Enter)" disabled={nothing} onPointerDown={(e) => e.preventDefault()}
+              <button type="submit" aria-label="Send" title="Send (Enter)" disabled={nothing || blocked} onPointerDown={(e) => e.preventDefault()}
                 className={cx(round, "bg-accent text-on-accent transition-opacity disabled:opacity-30")}><Icon name="send" /></button>
             )}
           </div>

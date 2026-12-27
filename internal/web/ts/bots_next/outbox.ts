@@ -16,6 +16,8 @@ export interface SendFile {
   reference: string;
   blob?: Blob;
   upload: () => Promise<string>;
+  /** sent: the server has the message, so its picture can show at once. */
+  sent?: (reference: string) => void;
 }
 
 /** StoredOutboxFile is a file blob kept in IndexedDB so an offline message can send after reload. */
@@ -23,6 +25,12 @@ export interface StoredOutboxFile {
   name: string;
   isImage: boolean;
   blob: Blob;
+  reference?: string;
+}
+
+/** The original slot matters when a file in the middle of a stored batch is missing. */
+interface EditFile extends StoredOutboxFile {
+  index: number;
 }
 
 export interface OutboxFileStore {
@@ -142,11 +150,22 @@ function interrupted(m: OutMessage, nowMs: number, hasFileStore: boolean): OutMe
 
 const bySent = (a: OutMessage, b: OutMessage): number => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0);
 
+// A file handle can still have a name and size after the underlying file has gone.
+export async function readable(blob: Blob): Promise<boolean> {
+  try {
+    await blob.arrayBuffer();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export class Outbox {
   private list: OutMessage[];
   private readonly files = new Map<string, SendFile[]>();
   private readonly queues = new Map<string, Promise<void>>();
   private readonly inFlight = new Set<string>();
+  private readonly editing = new Set<string>();
   private readonly aborters = new Map<string, { ac: AbortController; startedAt: number; abortedForRetry: boolean }>();
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private retryAttempt = 0;
@@ -186,6 +205,7 @@ export class Outbox {
       text,
       body: files.length ? "" : text,
       files: files.map((f) => f.name),
+      ...(files.some((f) => f.reference) && { references: files.map((f) => f.reference) }),
       status: files.length ? "uploading" : "sending",
       error: "",
       createdAt: new Date(this.nowMs()).toISOString(),
@@ -206,7 +226,7 @@ export class Outbox {
   /** retry sends a failed message again, under the same id (including one that waited over 12 hours). */
   retry(clientId: string): void {
     const m = this.get(clientId);
-    if (!m || m.status !== "failed" || m.lostFiles) return;
+    if (!m || m.status !== "failed" || m.lostFiles || this.editing.has(clientId)) return;
     this.patch(clientId, { status: m.body ? "sending" : "uploading", error: "", expired: false });
     this.enqueue(clientId, true).catch(() => {}); // it says so itself
   }
@@ -230,12 +250,12 @@ export class Outbox {
     }
     const nowMs = this.nowMs();
     for (const m of [...this.list]) {
-      if (m.status !== "waiting") continue;
+      if (m.status !== "waiting" || this.editing.has(m.clientId)) continue;
       if (isExpired(m, nowMs)) {
         this.patch(m.clientId, { status: "failed", expired: true, error: EXPIRE_ERROR });
       }
     }
-    const waiting = this.list.filter((m) => m.status === "waiting" && !this.inFlight.has(m.clientId));
+    const waiting = this.list.filter((m) => m.status === "waiting" && !this.inFlight.has(m.clientId) && !this.editing.has(m.clientId));
     if (!waiting.length) {
       if (!this.list.some((m) => m.status === "waiting")) {
         clearTimeout(this.retryTimer);
@@ -249,16 +269,62 @@ export class Outbox {
     }
   }
 
-  /** discard drops a message that was not sent, and answers its words (to edit them). */
-  discard(clientId: string): string {
+  /** edit reserves an unsent message while reading it. Only a saved draft can take its place. */
+  async edit(clientId: string, accept: (files: EditFile[], missing: string[]) => boolean): Promise<void> {
     const m = this.get(clientId);
+    if (!m || (m.status !== "waiting" && m.status !== "failed") || this.editing.has(clientId)) return;
+    this.editing.add(clientId);
+    try {
+      const files: EditFile[] = [];
+      const missing: string[] = [];
+      const live = this.files.get(clientId);
+      let batch: StoredOutboxFile[] | null | undefined;
+      for (const [i, name] of m.files.entries()) {
+        const f = live?.[i];
+        let blob = f?.blob;
+        let isImage = f?.isImage;
+        let index = i;
+        // A picked file can disappear from disk after the browser saved an independent copy.
+        if (!blob || f?.name !== name || !await readable(blob)) {
+          if (batch === undefined) {
+            const store = this.deps.fileStore;
+            batch = store ? await store.load(clientId).catch(() => null) : null;
+            if (!batch && store) batch = await store.load(clientId).catch(() => null);
+          }
+          // A missing slot may have left a hole or shortened the array. Never reuse a slot.
+          if (batch && batch.length < m.files.length) {
+            index = batch.findIndex((item, j) => item?.name === name && !files.some((file) => file.index === j));
+          }
+          const copy = batch?.[index];
+          if (!copy?.blob || copy.name !== name || !await readable(copy.blob)) {
+            missing.push(name);
+            continue;
+          }
+          blob = copy.blob;
+          isImage = copy.isImage;
+        }
+        files.push({ name, index, blob, isImage: !!isImage, reference: f?.reference || m.references?.[i] });
+      }
+      // Discard, an echo of an earlier post, or a change of account can win the race.
+      if (this.closed || this.get(clientId) !== m) return;
+      if (accept(files, missing)) this.remove(clientId, files.length > 0);
+      else if (m.status === "waiting") this.patch(clientId, { status: "failed", error: "Could not move this message to the draft." });
+    } finally {
+      this.editing.delete(clientId);
+    }
+  }
+
+  /** discard drops a message that was not sent, and its files. */
+  discard(clientId: string): void {
     this.remove(clientId);
-    return m?.text ?? "";
   }
 
   /** arrived: the stream brought the message back, so the outbox is done with it. */
   arrived(clientId: string): void {
-    if (this.get(clientId)) this.remove(clientId);
+    if (this.get(clientId)) {
+      this.sentFiles(clientId);
+      this.remove(clientId);
+    }
   }
 
   /** adopt takes over a message that a closed tab did not send. */
@@ -334,9 +400,14 @@ export class Outbox {
     this.set(this.list.map((m) => (m.clientId === clientId ? { ...m, ...change } : m)));
   }
 
-  private remove(clientId: string): void {
+  private sentFiles(clientId: string): void {
+    for (const f of this.files.get(clientId) ?? []) f.sent?.(f.reference);
     this.files.delete(clientId);
-    void this.deps.fileStore?.drop(clientId).catch(() => {});
+  }
+
+  private remove(clientId: string, keepFiles = false): void {
+    this.files.delete(clientId);
+    if (!keepFiles) void this.deps.fileStore?.drop(clientId).catch(() => {});
     this.set(this.list.filter((m) => m.clientId !== clientId));
   }
 
@@ -366,10 +437,10 @@ export class Outbox {
     if (!stored || stored.length !== m.files.length) return null;
     const uploader = this.deps.uploadFile;
     if (!uploader) return null;
-    const rebuilt: SendFile[] = stored.map((f) => ({
+    const rebuilt: SendFile[] = stored.map((f, i) => ({
       name: f.name,
       isImage: f.isImage,
-      reference: "",
+      reference: m.references?.[i] ?? "",
       blob: f.blob,
       upload: () => uploader(f),
     }));
@@ -379,7 +450,7 @@ export class Outbox {
 
   private async deliver(clientId: string, manual: boolean): Promise<void> {
     const m = this.get(clientId);
-    if (!m || m.status === "sent") return; // discarded, or already back
+    if (!m || m.status === "sent" || m.status === "failed" || this.editing.has(clientId)) return;
     if (!manual && this.hasEarlierWaiting(m)) {
       if (m.status !== "waiting") this.patch(clientId, { status: "waiting", error: "" });
       this.scheduleRetry();
@@ -405,14 +476,18 @@ export class Outbox {
           if (failed) this.deps.failed?.(failed);
           return;
         }
-        for (const f of files) f.reference ||= await f.upload();
+        for (const f of files) {
+          if (f.reference) continue;
+          f.reference = await f.upload();
+          this.patch(clientId, { references: files.map((file) => file.reference) });
+        }
         body = withFiles(m.text, files);
         this.patch(clientId, { body, status: "sending" });
-        void this.deps.fileStore?.drop(clientId).catch(() => {});
       }
       const got = await (this.deps.post ?? postMessage)(m.botId, { text: body, threadId: m.threadId, clientMessageId: clientId, ...(m.goalId && { goalId: m.goalId }), ...(m.postId && { postId: m.postId }), ...(m.notAnswer && { notAnswer: true }), ...sentFrom() }, abortEntry.ac.signal);
       if (!this.get(clientId)) return;
       this.retryAttempt = 0;
+      this.sentFiles(clientId);
       this.patch(clientId, { status: "sent", serverId: got.id });
       void this.deps.fileStore?.drop(clientId).catch(() => {});
       const sent = this.get(clientId);

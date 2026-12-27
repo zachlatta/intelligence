@@ -103,6 +103,7 @@ describe("in a page", () => {
   const realFetch = globalThis.fetch;
   let dom: DomEnv;
   let engine: Engine;
+  let local: KeyValue;
   let root: Root | null;
   let el: HTMLElement;
   let asked: { method: string; url: string; body: Record<string, unknown> | null }[];
@@ -121,7 +122,8 @@ describe("in a page", () => {
       return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
     }) as unknown as typeof fetch;
     const bots = [{ id: "chief", slug: "chief", name: "Chief", model: "example-model", archived: false, defaultThreadId: TH } as BotRosterRow];
-    engine = new Engine({ boot: { version: "v", account: "1", roster: { bots }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 }, local: memory(), session: memory() });
+    local = memory();
+    engine = new Engine({ boot: { version: "v", account: "1", roster: { bots }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 }, local, session: memory() });
     engine.start();
     el = document.createElement("div");
     document.body.append(el);
@@ -255,6 +257,108 @@ describe("in a page", () => {
   });
 
   const waits = (): void => come([mine(1, { turnId: "r" }), mine(2, { turnId: "q", body: "Water the ferns" })], [turn("q", "queued", { messageIds: [2] }), turn("r", "running", { messageIds: [1] })]);
+
+  const drop = (...files: File[]): void => {
+    const event = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "dataTransfer", { value: { files } });
+    flushSync(() => el.querySelector("[data-composer]")!.dispatchEvent(event));
+  };
+
+  test("Edit keeps a full draft and the unsent message intact, then appends just once", async () => {
+    come([]);
+    const freed: string[] = [];
+    URL.createObjectURL = () => "blob:restored";
+    URL.revokeObjectURL = (url) => freed.push(url);
+    answer = () => [400, { error: "Refused" }];
+    await engine.outbox.send("chief", TH, "later", ["sun.png", "moon.png"].map((name) => ({
+      name, blob: new Blob([name], { type: "image/png" }), isImage: true, reference: "", upload: async () => "[attachment:" + name + "]",
+    }))).catch(() => {});
+    box().value = "first";
+    box().dispatchEvent(new Event("input"));
+    drop(...Array.from({ length: 8 }, (_, i) => new File(["note"], i + ".txt")));
+    const edit = (): void => el.querySelector<HTMLButtonElement>('[data-out=failed] button:nth-of-type(2)')!.click();
+    edit();
+    await settle();
+    expect(engine.outbox.all()).toHaveLength(1);
+    expect(engine.store.get().toast?.text).toContain("sun.png, moon.png");
+    expect(box().value).toBe("first");
+    expect(freed).toEqual([]);
+    for (const i of [0, 1]) flushSync(() => el.querySelector<HTMLButtonElement>(`button[aria-label="Remove ${i}.txt"]`)!.click());
+    edit();
+    edit();
+    await settle();
+    expect(engine.outbox.all()).toHaveLength(0);
+    expect(box().value).toBe("first\n\nlater");
+    expect(el.querySelectorAll("[data-composer] li")).toHaveLength(8);
+    expect(el.querySelectorAll("[data-composer] img")).toHaveLength(2);
+    expect(freed).toEqual([]);
+    flushSync(() => el.querySelector<HTMLButtonElement>('[data-composer] button[type=submit]')!.click());
+    expect(freed).toEqual(["blob:restored", "blob:restored"]);
+  });
+
+  test("Edit into full local storage keeps the outbox and existing draft untouched", async () => {
+    come([]);
+    box().value = "Already here";
+    box().dispatchEvent(new Event("input"));
+    drop(new File(["old"], "old.txt"));
+    answer = () => [400, { error: "Refused" }];
+    await engine.outbox.send("chief", TH, "New words", [{
+      name: "sun.png", blob: new Blob(["sun"], { type: "image/png" }), isImage: true,
+      reference: "", upload: async () => "[attachment:sun]",
+    }]).catch(() => {});
+    await settle();
+    const write = local.write;
+    local.write = (k, v) => k.startsWith("draft:") ? false : write(k, v);
+    const freed: string[] = [];
+    URL.createObjectURL = () => "blob:unsaved";
+    URL.revokeObjectURL = (url) => freed.push(url);
+    button("Edit").click();
+    await settle();
+    expect(engine.outbox.all()).toHaveLength(1);
+    expect(local.keys("out:")).toHaveLength(1);
+    expect(engine.drafts.get(TH)).toBe("Already here");
+    expect(engine.drafts.files(TH).map((f) => f.name)).toEqual(["old.txt"]);
+    expect(box().value).toBe("Already here");
+    expect(freed).toEqual(["blob:unsaved"]);
+    expect(engine.store.get().toast?.text).toContain("Storage is full");
+    local.write = write;
+    button("Edit").click();
+    await settle();
+    expect(engine.outbox.all()).toHaveLength(0);
+    expect(box().value).toBe("Already here\n\nNew words");
+    expect(engine.drafts.files(TH).map((f) => f.name)).toEqual(["old.txt", "sun.png"]);
+  });
+
+  test("Edit on a lostFiles message recovers its words with a persistent notice in the composer", async () => {
+    come([]);
+    flushSync(() => engine.outbox.adopt({
+      clientId: "old", botId: "chief", threadId: TH, text: "Keep these words", body: "", files: ["gone.png"],
+      lostFiles: true, status: "failed", error: "The page closed", serverId: 0, createdAt: new Date().toISOString(),
+    }));
+    button("Edit").click();
+    await settle();
+    expect(engine.outbox.all()).toHaveLength(0);
+    expect(box().value).toBe("Keep these words");
+    drop(new File(["new"], "new.txt"));
+    expect(el.querySelector("[data-composer] [role=alert]")?.textContent).toContain("gone.png");
+    expect(engine.drafts.files(TH).map((f) => f.name)).toEqual(["new.txt"]);
+  });
+
+  test("a draft picture still open in the viewer is released only when the viewer closes", () => {
+    come([]);
+    const freed: string[] = [];
+    URL.createObjectURL = () => "blob:still-viewing";
+    URL.revokeObjectURL = (url) => freed.push(url);
+    drop(new File(["sun"], "sun.png", { type: "image/png" }));
+    const viewer = document.createElement("dialog");
+    viewer.dataset.lightbox = "";
+    viewer.innerHTML = '<img src="blob:still-viewing">';
+    document.body.append(viewer);
+    flushSync(() => el.querySelector<HTMLButtonElement>('button[aria-label="Remove sun.png"]')!.click());
+    expect(freed).toEqual([]);
+    viewer.dispatchEvent(new Event("close"));
+    expect(freed).toEqual(["blob:still-viewing"]);
+  });
 
   test("an edit that comes too late keeps what was typed, to send as a new message", async () => {
     waits();

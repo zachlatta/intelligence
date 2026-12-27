@@ -1,0 +1,8 @@
+{
+  "id": "bots-edit-unsent-files",
+  "released": "2026-12-27",
+  "title": "Keep your files when you edit an unsent message",
+  "summary": "In Bots, choose Edit on a waiting or failed message to bring its words and readable files back into your draft. Anything already there stays first. The box names missing files so you can attach them again. If there’s no room, the message stays in the chat.",
+  "media": "bots-edit-unsent-files.gif",
+  "mediaAlt": "Edit returns two pictures and a text file to the draft along with the question about tiles."
+}

@@ -1,6 +1,8 @@
 // What the app remembers in the browser between visits: drafts, unsent messages and where each
 // thread was scrolled to. All of it is a convenience: a browser that keeps nothing still works.
 
+import { dropPick, pick, type Picked } from "./attachments";
+import { readable, type OutboxFileStore, type StoredOutboxFile } from "./outbox";
 import type { Entries } from "./tabs";
 
 export interface KeyValue {
@@ -48,23 +50,116 @@ export function browserStore(s: () => Storage): KeyValue {
 export interface Draft {
   botId: string;
   text: string;
+  files?: { id: string; index: number; name: string; reference: string }[];
+  omitted?: string[]; // files missing when an unsent message was edited
 }
 
-/** Drafts are the words left in each thread's box, in this tab. */
+/** Drafts are kept per thread and tab, even when the thread's pane is no longer mounted. */
 export class Drafts {
   private readonly byThread: Map<string, Draft>;
+  private readonly picked = new Map<string, Picked[]>();
   private fullWarned = false;
-  constructor(private readonly stored: Entries<Draft>, private readonly onFull?: () => void) {
+  constructor(private readonly stored: Entries<Draft>, private readonly onFull?: () => void, private readonly store?: OutboxFileStore) {
     this.byThread = new Map(stored.own());
   }
   get(threadId: string): string {
     return this.byThread.get(threadId)?.text ?? "";
   }
+  get waitingFiles(): ReadonlyMap<string, Picked[]> {
+    return this.picked;
+  }
+  files(threadId: string): Picked[] {
+    return this.picked.get(threadId) ?? [];
+  }
+  loading(threadId: string): boolean {
+    return !this.picked.has(threadId) && !!this.byThread.get(threadId)?.files?.length;
+  }
+  omitted(threadId: string): string[] {
+    return this.byThread.get(threadId)?.omitted ?? [];
+  }
+  dismissOmitted(threadId: string): void {
+    const draft = this.byThread.get(threadId);
+    if (draft?.omitted?.length) this.write(threadId, { ...draft, omitted: undefined });
+  }
+  private opened(threadId: string, id: string, index: number): Picked | undefined {
+    return this.files(threadId).find((f) => f.source?.id === id && f.source.index === index);
+  }
+  /** A failed read is not a removal. Keep the original slots available to retry. */
+  unavailable(threadId: string): string[] {
+    const saved = this.byThread.get(threadId)?.files ?? [];
+    return saved.filter(({ id, index }) => !this.opened(threadId, id, index)).map((f) => f.name);
+  }
+  /** Reopen the blobs once per batch, retaining usable previews across a retry. */
+  async restore(threadId: string): Promise<string[]> {
+    const saved = this.byThread.get(threadId)?.files;
+    if (!saved || !this.unavailable(threadId).length) return [];
+    const batches = new Map<string, StoredOutboxFile[] | null>();
+    for (const { id, index } of saved) {
+      if (this.opened(threadId, id, index) || batches.has(id)) continue;
+      batches.set(id, await this.store?.load(id).catch(() => null) ?? null);
+    }
+    const available = new Map<number, StoredOutboxFile>();
+    for (const [slot, { id, index, name }] of saved.entries()) {
+      const f = batches.get(id)?.[index];
+      if (f?.blob && f.name === name && await readable(f.blob)) available.set(slot, f);
+    }
+    if (saved !== this.byThread.get(threadId)?.files) return this.unavailable(threadId);
+    const files: Picked[] = [];
+    for (const [slot, { id, index, reference }] of saved.entries()) {
+      const open = this.opened(threadId, id, index);
+      const f = available.get(slot);
+      if (open) files.push(open);
+      else if (f) files.push({ ...pick({ ...f, reference }), source: { id, index } });
+    }
+    this.picked.set(threadId, files);
+    return this.unavailable(threadId);
+  }
+  removeUnavailable(threadId: string): void {
+    const draft = this.byThread.get(threadId);
+    if (!draft?.files || this.loading(threadId)) return;
+    const files = draft.files.filter(({ id, index }) => this.opened(threadId, id, index));
+    if (this.write(threadId, { ...draft, files }, true)) this.dropUnused(draft.files, files);
+  }
   set(botId: string, threadId: string, text: string): void {
     if (this.get(threadId) === text) return;
-    const d = text === "" ? null : { botId, text };
-    if (d) this.byThread.set(threadId, d);
-    else this.byThread.delete(threadId);
+    this.write(threadId, { ...this.byThread.get(threadId), botId, text });
+  }
+  /** Commit an edit to local storage before taking ownership of the outbox's blobs. */
+  setFiles(botId: string, threadId: string, files: Picked[], edit?: { text: string; missing: string[] }): boolean {
+    if (this.unavailable(threadId).length) return false;
+    const previous = this.byThread.get(threadId);
+    const saved: Draft["files"] = [];
+    const fresh: Picked[] = [];
+    let id = "";
+    if (this.store && (edit || files.some((f) => f.source))) {
+      for (const file of files) {
+        let source = file.source;
+        if (!source) {
+          id ||= crypto.randomUUID();
+          source = { id, index: fresh.length };
+          fresh.push(file);
+        }
+        saved.push({ ...source, name: file.name, reference: file.reference });
+      }
+    }
+    const omitted = [...this.omitted(threadId), ...(edit?.missing ?? [])];
+    const draft = { botId, text: edit?.text ?? this.get(threadId), files: saved.length ? saved : undefined, omitted: omitted.length ? omitted : undefined };
+    if (!this.write(threadId, draft, !!edit)) return false;
+    this.picked.set(threadId, files);
+    if (fresh.length && this.store) {
+      fresh.forEach((f, index) => { f.source = { id, index }; });
+      void this.store.save(id, fresh.map(({ blob, isImage, name }) => ({ blob, isImage, name }))).catch(() => this.onFull?.());
+    }
+    this.dropUnused(previous?.files, saved);
+    return true;
+  }
+  private dropUnused(previous: Draft["files"], saved: NonNullable<Draft["files"]>): void {
+    for (const id of new Set(previous?.map((f) => f.id))) {
+      if (!saved.some((f) => f.id === id)) void this.store?.drop(id).catch(() => {});
+    }
+  }
+  private write(threadId: string, draft: Draft, requireSaved = false): boolean {
+    const d = draft.text || draft.files?.length || draft.omitted?.length ? draft : null;
     const ok = this.stored.write(threadId, d);
     if (!ok && d !== null) {
       if (!this.fullWarned) {
@@ -74,16 +169,25 @@ export class Drafts {
     } else if (ok) {
       this.fullWarned = false;
     }
-  }
-  /** adopt takes over a closed tab's draft, unless this tab has words of its own there. */
-  adopt(threadId: string, d: Draft): boolean {
-    if (this.get(threadId)) return false;
-    this.set(d.botId, threadId, d.text);
+    if (!ok && requireSaved) return false;
+    if (d) this.byThread.set(threadId, d);
+    else this.byThread.delete(threadId);
     return true;
+  }
+  /** adopt takes over a closed tab's draft, unless this tab already has one. */
+  adopt(threadId: string, d: Draft): boolean {
+    if (this.byThread.has(threadId) || this.files(threadId).length) return false;
+    this.picked.delete(threadId);
+    return this.write(threadId, d, true);
   }
   /** keepBots drops the drafts of bots the signed-in account does not have. */
   keepBots(ids: Set<string>): void {
-    for (const [thread, d] of [...this.byThread]) if (!ids.has(d.botId)) this.set(d.botId, thread, "");
+    for (const [thread, d] of [...this.byThread]) if (!ids.has(d.botId)) {
+      this.files(thread).forEach(dropPick);
+      this.picked.delete(thread);
+      this.dropUnused(d.files, []);
+      this.write(thread, { botId: d.botId, text: "" });
+    }
   }
 }
 

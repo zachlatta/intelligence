@@ -31,7 +31,7 @@ import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
 import { type QuickReplies, applyEvent, emptyThread, hasNewer, hasOlder, haveOf, lastMessageId, openAt, openEnd, openPosts, quickReplies, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
-import { uploadBlob } from "./attachments";
+import { dropPick, LIMITS, overLimit, pick, uploadBlob } from "./attachments";
 import { Ahead } from "./ahead";
 import { completeBoot } from "./boot";
 import { Haptics } from "./haptics";
@@ -266,13 +266,14 @@ export class Engine {
     this.confirmed = !deps.offlineSnapshot;
     this.fromDevice = (deps.online && deps.offlineSnapshot) || null;
     this.needsBootHydration = this.stale;
+    const fileStore = deps.fileStore ?? (deps.local ? undefined : indexedDBFileStore());
     this.drafts = new Drafts(
       this.tab.entries<Draft>("draft"),
       () => this.say("Storage is full — your draft is not saved on this device if you close the app.", true),
+      fileStore,
     );
     this.places = new ScrollPlaces(session);
     this.haptics = new Haptics({ session });
-    const fileStore = deps.fileStore ?? (deps.local ? undefined : indexedDBFileStore());
     this.outbox = new Outbox({
       stored: this.tab.entries<OutMessage>("out"),
       changed: (outbox) => this.store?.set({ outbox }),
@@ -1340,6 +1341,34 @@ export class Engine {
     } catch (err) {
       if (this.refused(err)) this.say(err instanceof Error ? err.message : String(err));
     }
+  }
+
+  /** editUnsent hands a message back to its own thread, even if a different pane is now open. */
+  editUnsent(out: OutMessage): void {
+    const { botId, threadId, clientId } = out;
+    void this.outbox.edit(clientId, (incoming, missing) => {
+      if (this.drafts.unavailable(threadId).length) {
+        this.say("Finish restoring the draft files, then try Edit again.", true);
+        return false;
+      }
+      const have = this.drafts.files(threadId);
+      const refused = overLimit(have, incoming);
+      if (refused.length) {
+        this.say(`No room for ${refused.join(", ")}. Attach ${LIMITS}. Clear space and try Edit again.`, true);
+        return false;
+      }
+      const text = [this.drafts.get(threadId), out.text].filter(Boolean).join("\n\n");
+      const files = incoming.map((f) => ({ ...pick(f), source: { id: clientId, index: f.index } }));
+      if (!this.drafts.setFiles(botId, threadId, [...have, ...files], { text, missing })) {
+        files.forEach(dropPick);
+        this.say("Storage is full. The message is still in the chat. Free up space and try Edit again.", true);
+        return false;
+      }
+      const goal = out.postId ? this.post(threadId, out.postId) : out.goalId && this.goal(botId, out.goalId);
+      if (goal) this.answering(threadId, goal);
+      window.dispatchEvent(new CustomEvent("bots-next:draft", { detail: { threadId, edit: true } }));
+      return true;
+    });
   }
 
   /** answer opens the thread of a waiting goal, or of a post, whose box then answers it. */

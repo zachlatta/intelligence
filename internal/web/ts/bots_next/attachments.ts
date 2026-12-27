@@ -4,7 +4,7 @@
 
 import { querySQLRows, uploadAttachment } from "../api/client";
 import { attachmentDataQuery } from "../bots/logic";
-import type { SendFile } from "./outbox";
+import type { SendFile, StoredOutboxFile } from "./outbox";
 import { failed, loading, show, type Picture } from "./pictures";
 
 export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -12,6 +12,22 @@ const MAX_FILES = 8;
 const MAX_FILE = 4 * 1024 * 1024;
 const MAX_TOTAL = 8 * 1024 * 1024;
 export const LIMITS = "up to 8 files, 4 MiB each, 8 MiB total";
+
+/** Unlike picking a batch, editing needs room for the whole message before making any previews. */
+export function overLimit(have: Picked[], incoming: StoredOutboxFile[]): string[] {
+  let count = have.length;
+  let total = have.reduce((n, f) => n + f.size, 0);
+  const refused: string[] = [];
+  for (const { name, blob } of incoming) {
+    if (!blob.size || blob.size > MAX_FILE || count >= MAX_FILES || total + blob.size > MAX_TOTAL) {
+      refused.push(name);
+      continue;
+    }
+    count++;
+    total += blob.size;
+  }
+  return refused;
+}
 
 type Say = (text: string, warn?: boolean) => void;
 
@@ -115,28 +131,30 @@ async function download(id: string, name: string, say: Say): Promise<void> {
 export interface Picked extends SendFile {
   key: string;
   size: number;
-  preview: string; // an object URL for an image, else ""
+  blob: Blob;
+  source?: { id: string; index: number };
+  preview: string; // owned by the draft, never shared with the sent picture
 }
 
 let picks = 0;
 
-function pick(file: File): Picked {
-  const isImage = IMAGE_TYPES.includes(file.type);
-  const preview = isImage ? URL.createObjectURL(file) : "";
-  const name = file.name.trim() || (isImage ? `pasted-image.${file.type.slice(6).replace("jpeg", "jpg")}` : "pasted-file");
+export function pick(file: File | StoredOutboxFile): Picked {
+  const blob = "blob" in file ? file.blob : file;
+  const isImage = "isImage" in file ? file.isImage : IMAGE_TYPES.includes(blob.type);
+  const preview = isImage ? URL.createObjectURL(blob) : "";
+  const name = file.name.trim() || (isImage ? `pasted-image.${blob.type.slice(6).replace("jpeg", "jpg")}` : "pasted-file");
   return {
     key: `f${++picks}`,
     name,
-    size: file.size,
+    size: blob.size,
     isImage,
     preview,
-    blob: file,
-    reference: "",
-    async upload() {
-      const { reference } = await uploadAttachment({ name, data: await base64(name, file) }, { redirectOnUnauthorized: false });
+    blob,
+    reference: "reference" in file ? file.reference ?? "" : "",
+    upload: () => uploadBlob({ name, blob }),
+    sent(reference) {
       const id = /[0-9a-f]{8}-[0-9a-f-]{27}/.exec(reference)?.[0];
-      if (id && preview) previews.set(id, preview); // its message shows the same picture at once
-      return reference;
+      if (id && isImage && !previews.has(id)) previews.set(id, URL.createObjectURL(blob));
     },
   };
 }
@@ -173,7 +191,11 @@ export function addFiles(have: Picked[], incoming: Iterable<File>): { files: Pic
 }
 
 export function dropPick(f: Picked): void {
-  if (f.preview) URL.revokeObjectURL(f.preview);
+  if (!f.preview) return;
+  const view = document.querySelector("dialog[data-lightbox]");
+  const release = (): void => URL.revokeObjectURL(f.preview);
+  if (view?.querySelector("img")?.src === f.preview) view.addEventListener("close", release, { once: true });
+  else release();
 }
 
 /** clipboardFiles are the files a paste holds, if any. */

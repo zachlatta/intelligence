@@ -8619,7 +8619,10 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     connection, a timeout or a restarting server says Will send when you're back online, and goes
     out by itself, in its thread's order, also after a reload (its files wait in IndexedDB,
     `ts/bots_next/outbox_files.ts`). One the server refused, or that waited over 12 hours, keeps its
-    words with Retry, Edit and Discard, and is in Needs you. Each tab keeps its own drafts and unsent
+    words with Retry, Edit and Discard, and is in Needs you. Edit moves its words and files into the
+    draft, after what is there, and names a file that can no longer be read; if they do not all fit,
+    the message stays, not sent. Such a draft's files are kept over a reload too, in the same store;
+    files only picked are not. Each tab keeps its own drafts and unsent
     messages; a tab that opens takes over what closed ones left (`ts/bots_next/tabs.ts`).
   - It connects again by itself, at once when the page wakes or is back online, and says
     Reconnecting… only after four seconds.

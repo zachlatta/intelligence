@@ -356,6 +356,7 @@ export interface OutMessage {
   text: string; // what was written
   body: string; // what is posted: text with its files' references; "" until they are uploaded
   files: string[]; // their names
+  references?: string[]; // completed uploads, in file order, even if the next upload failed
   status: "uploading" | "sending" | "waiting" | "sent" | "failed";
   error: string;
   createdAt: string;

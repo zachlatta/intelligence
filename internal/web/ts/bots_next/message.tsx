@@ -250,12 +250,7 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
 function OutState({ out }: { out: OutMessage }): ReactNode {
   const engine = useEngine();
   const act = "tap rounded-md px-1.5 font-medium text-fg underline underline-offset-2";
-  const edit = (): void => {
-    const words = engine.outbox.discard(out.clientId);
-    const goal = out.postId ? engine.post(out.threadId, out.postId) : out.goalId && engine.goal(out.botId, out.goalId);
-    if (goal) engine.answering(out.threadId, goal);
-    window.dispatchEvent(new CustomEvent("bots-next:edit", { detail: { threadId: out.threadId, text: words } }));
-  };
+  const edit = (): void => engine.editUnsent(out);
   if (out.status === "waiting") {
     return (
       <div className="mt-1 flex flex-wrap items-center justify-end gap-x-1 text-xs text-muted" role="status" data-out="waiting">
