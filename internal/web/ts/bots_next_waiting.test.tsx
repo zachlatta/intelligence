@@ -156,6 +156,31 @@ describe("in a page", () => {
     flushSync(() => t.dispatchEvent(new Event("input", { bubbles: true })));
   };
 
+  const pick = (...files: File[]): void => {
+    const input = el.querySelector<HTMLInputElement>("input[type=file]")!;
+    Object.defineProperty(input, "files", { configurable: true, value: files });
+    flushSync(() => input.dispatchEvent(new Event("change", { bubbles: true })));
+  };
+
+  test("a picked picture has separate Open and Remove buttons, and only Remove releases it", () => {
+    come([]);
+    const freed: string[] = [];
+    URL.createObjectURL = () => "blob:example";
+    URL.revokeObjectURL = (url) => freed.push(url);
+    pick(new File(["sun"], "sun.png", { type: "image/png" }), new File(["notes"], "notes.txt"));
+    const open = el.querySelector<HTMLButtonElement>('button[aria-label="Open sun.png"]');
+    const remove = el.querySelector<HTMLButtonElement>('button[aria-label="Remove sun.png"]');
+    expect(open?.type).toBe("button");
+    expect(open?.querySelector("img")?.alt).toBe("sun.png");
+    expect(remove?.parentElement).toBe(open?.parentElement);
+    expect(el.querySelector('button[aria-label="Open notes.txt"]')).toBeNull();
+    expect(freed).toEqual([]);
+    flushSync(() => remove?.click());
+    expect(freed).toEqual(["blob:example"]);
+    expect(sent()).toEqual([]);
+    flushSync(() => el.querySelector<HTMLButtonElement>('button[aria-label="Remove notes.txt"]')?.click());
+  });
+
   test("a tap sends an answer once, as an ordinary message, and the answers go", async () => {
     come([asks(1)]);
     const b = el.querySelectorAll<HTMLButtonElement>("[data-quick-reply]")[1] as HTMLButtonElement;

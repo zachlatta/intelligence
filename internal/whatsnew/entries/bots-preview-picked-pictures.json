@@ -1,0 +1,8 @@
+{
+  "id": "bots-preview-picked-pictures",
+  "released": "2026-12-27",
+  "title": "Check a picture before you send it",
+  "summary": "In a Bots chat, tap an attached picture to see it full size and zoom in. Close the viewer to go back to your draft with all its files still in place.",
+  "media": "bots-preview-picked-pictures.gif",
+  "mediaAlt": "A picture of tiles opens from a draft in Bots. Closing it brings back the same three attachments."
+}

@@ -744,7 +744,7 @@ func TestBotsNextBrowser(t *testing.T) {
 		"outliner_password_desktop", "outliner_password_phone",
 		"typed_card", "instant", "work_scroll",
 		"contrast_dark", "contrast_light",
-		"outliner", "lightbox", "requests", "arriving",
+		"outliner", "lightbox", "picked_picture", "requests", "arriving",
 		"reply_details_phone", "reply_details_desktop", "reply_details_saved",
 		"jumps", "archived", "thousand", "workspace", "live",
 		"reconnecting", "owner_main", "quick_replies", "unread", "folds",

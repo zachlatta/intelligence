@@ -7,6 +7,7 @@ import type { BotRosterRow } from "../api/types.gen";
 import { addFiles, clipboardFiles, dropPick, LIMITS, type Picked } from "./attachments";
 import { threadCancelTarget } from "./chatstate";
 import { answerTo } from "./engine";
+import { openLightbox } from "./lightbox";
 import { QuickReplies } from "./quick_replies";
 import { cx, Icon, IconButton, useApp, useEngine } from "./ui";
 import { touchOnly } from "./viewport";
@@ -173,7 +174,15 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
           <ul className="flex flex-wrap gap-1.5 p-1" aria-label="Attached files">
             {files.map((f) => (
               <li key={f.key} className="flex max-w-56 items-center gap-2 rounded-2xl border border-solid border-line bg-subtle p-1 text-[12.5px]">
-                {f.preview ? <img src={f.preview} alt="" className="size-9 rounded-xl object-cover" /> : <span className="inline-flex size-9 items-center justify-center rounded-xl bg-raised"><Icon name="page" size={16} /></span>}
+                {f.preview ? (
+                  <button type="button" aria-label={`Open ${f.name}`} className="tap size-9 shrink-0 cursor-zoom-in rounded-xl pointer-coarse:size-11"
+                    onClick={(e) => {
+                      const img = e.currentTarget.querySelector("img");
+                      if (img) openLightbox(e.currentTarget, img, f.preview);
+                    }}>
+                    <img src={f.preview} alt={f.name} className="size-full rounded-xl object-cover" />
+                  </button>
+                ) : <span className="inline-flex size-9 items-center justify-center rounded-xl bg-raised"><Icon name="page" size={16} /></span>}
                 <span className="truncate" title={f.name}>{f.name}</span>
                 <button type="button" aria-label={`Remove ${f.name}`} className="tap size-7 shrink-0 text-center text-muted hover:text-fg pointer-coarse:size-11"
                   onClick={() => {

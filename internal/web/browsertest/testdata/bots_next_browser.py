@@ -6258,6 +6258,64 @@ SHARED = "https://files.zachlatta.com/example-harbour.png"  # the one origin who
 PLACED = "e => { const r = e.getBoundingClientRect(); return { w: Math.round(r.width), x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; }"
 
 
+def picked_picture(browser):
+    """Open the second picture at its center, with the chat scrolled back, before sending anything."""
+    for size, app, press in screens(browser):
+        page = app.page
+        page.evaluate("""() => {
+            window.freed = [];
+            const revoke = URL.revokeObjectURL;
+            URL.revokeObjectURL = url => { freed.push(url); revoke(url); };
+        }""")
+        app.box.fill("Which pattern?")
+        app.chat.locator("input[type=file]").set_input_files([
+            {"name": "sky.png", "mimeType": "image/png", "buffer": PNG},
+            {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"notes"},
+            {"name": "tiles.png", "mimeType": "image/png", "buffer": picture(360, 180)},
+        ])
+        chips = app.chat.get_by_role("list", name="Attached files")
+        thumb = chips.locator("img").last
+        url = thumb.get_attribute("src")
+        app.scroller("b => { b.scrollTop = b.scrollHeight / 3 }")
+        app.still()
+        app.settled()
+        place = app.scroller(TOP)
+        requests = []
+        page.on("request", lambda req: requests.append(req.url) if req.url.startswith(base) else None)
+        view = page.locator("dialog[data-lightbox]")
+        opener = chips.get_by_role("button", name="Open tiles.png")
+        for how in ["outside", "Close", "Back", "Escape"]:
+            if how == "Escape":
+                opener.press("Enter")
+            else:
+                press(thumb)
+            expect(view).to_have_attribute("aria-label", "tiles.png")
+            expect(view.locator('[data-picture=shown] img')).to_have_attribute("src", url)
+            expect(view.locator(".lightbox-bar")).to_contain_text("tiles.png")
+            check(page.evaluate("freed") == [], "released a picture in the viewer")
+            if how == "outside":
+                stage = view.locator(".lightbox-stage")
+                (stage.tap if size == "phone" else stage.click)(position={"x": 8, "y": 8})
+            elif how == "Close":
+                press(view.get_by_role("button", name="Close"))
+            elif how == "Back":
+                page.go_back()
+            else:
+                page.keyboard.press("Escape")
+            expect(view).to_have_count(0)
+            expect(opener).to_be_focused()
+            expect(app.box).to_have_value("Which pattern?")
+            expect(chips.locator("[title]")).to_have_text(["sky.png", "notes.txt", "tiles.png"])
+            app.still()
+            check(place == app.scroller(TOP), f"{size}: closing by {how} moved the chat")
+        check(not requests, f"preview made requests: {requests}")
+        if size == "phone":
+            fits_a_finger(app, chips.get_by_role("button"))
+        press(chips.get_by_role("button", name="Remove tiles.png"))
+        expect(chips.locator("[title]")).to_have_text(["sky.png", "notes.txt"])
+        check(page.evaluate("freed") == [url], "Remove should release just that preview")
+
+
 def lightbox(browser):
     """A picture opens over the chat, not in a new tab: zoom, ways to close it, and what shows while it loads or when it does not."""
     chief = main_thread("chief")
