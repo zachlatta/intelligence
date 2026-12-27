@@ -18,6 +18,10 @@ except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
 
+sys.dont_write_bytecode = True
+sys.path.append(str(Path(__file__).resolve().parents[2] / "testdata"))
+from browser_help import page_navigation  # noqa: E402
+
 base, cookie_name, cookie_val, mode, out_dir = sys.argv[1:6]
 PAGE = base + "/agent-tokens"
 
@@ -137,7 +141,8 @@ with sync_playwright() as p:
     page.wait_for_selector("text=No token with this id")
     # A link followed on the page itself.
     page.goto(PAGE)
-    page.evaluate(f"location.hash = '#token-{tok(31)}'")
+    with page_navigation(page, f"{PAGE}?token={tok(31)}#token-{tok(31)}"):
+        page.evaluate(f"location.hash = '#token-{tok(31)}'")
     page.wait_for_selector(f"#token-{tok(31)}.linked")
 
     # On a phone, every control is big enough to touch, and an ordinary request fits one screen.

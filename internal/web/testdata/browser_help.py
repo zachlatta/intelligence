@@ -12,6 +12,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from weakref import WeakSet
 
 try:
     from playwright.sync_api import Browser, BrowserContext, Page
@@ -22,9 +23,11 @@ except Exception:
 # When a network interface of the computer comes or goes, as with every container that starts or ends, Chromium drops all requests
 # under way with this error, and has no switch against it. It says nothing of the page that is tested.
 NETWORK_CHANGED = "net::ERR_NETWORK_CHANGED"
+ERROR_PAGE = "chrome-error://chromewebdata/"
 LOAD_CHANGED = re.compile(r"^(?:Page\.(?:goto|reload): )?" + re.escape(NETWORK_CHANGED) + r"(?:\s|$)")
 network_changes = []  # when it was seen, and on what
 offline = set()  # the contexts that a test has in offline mode
+contexts = WeakSet()
 
 
 def network_changed(what):
@@ -45,11 +48,40 @@ def loads_again(load):
             # Chromium's pending error page can interrupt an immediate retry. Once it
             # opens, a native reload still targets the URL that failed.
             try:
-                page.wait_for_url("chrome-error://chromewebdata/", timeout=5000)
+                page.wait_for_url(ERROR_PAGE, timeout=5000)
             except PlaywrightError:
                 pass  # Still try once if the error page never arrives.
             return load(page, *args, **kwargs)
     return loaded
+
+
+@contextmanager
+def page_navigation(page, target):
+    """Expect the page itself to open target. Never repeat the action that triggered it."""
+    def document(request):
+        return (request.is_navigation_request() and request.resource_type == "document"
+                and request.frame == page.main_frame and request.method == "GET"
+                and request.url == target.split("#", 1)[0])
+
+    # Ignore the initial hash change. Wait for the new document (including Chromium's
+    # error page) before making another Playwright call, outside the event handlers.
+    def committed(frame):
+        return frame == page.main_frame and frame.url in (target, ERROR_PAGE)
+
+    with page.expect_request(document) as expected, page.expect_event("framenavigated", predicate=committed):
+        yield
+    if page.url == ERROR_PAGE:
+        failure = expected.value.failure
+        if failure != NETWORK_CHANGED or page.context in offline:
+            raise PlaywrightError(f"Navigation to {target} failed: {failure}")
+        # At commit Chromium can still be attaching the error page.
+        page.wait_for_load_state("load")
+        network_changed(f"a load by the page, now done once more: {failure} at {target}")
+        print("NETWORK CHANGED", network_changes[-1])
+        # Chromium retains the requested fragment. Bypass the test's own retry.
+        native_reload(page)
+    if page.url != target:
+        raise PlaywrightError(f"Expected {target}, reached {page.url}")
 
 
 def notes_offline(set_offline):
@@ -59,17 +91,39 @@ def notes_offline(set_offline):
     return noted
 
 
+def request_failed(request):
+    print("requestfailed", request.method, request.url, request.failure, file=sys.stderr)
+    if request.failure == NETWORK_CHANGED:
+        network_changed(f"{request.method} {request.url}")
+
+
+def report_on_failure(exit_playwright):
+    def exit_driver(driver, *args):
+        # Before Playwright shuts down, even a hung page has a last committed URL.
+        if args and args[0] is not None:
+            for context in contexts:
+                for page in context.pages:
+                    print("Page URL:", page.url, file=sys.stderr)
+        return exit_playwright(driver, *args)
+    return exit_driver
+
+
 def listens(new_context):
     def made(browser, **kwargs):
         ctx = new_context(browser, **kwargs)
         if kwargs.get("offline"):
             offline.add(ctx)
-        ctx.on("requestfailed", lambda r: network_changed(f"{r.method} {r.url}") if NETWORK_CHANGED in (r.failure or "") else None)
+        contexts.add(ctx)
+        ctx.on("requestfailed", request_failed)
         return ctx
     return made
 
 
 if Browser:
+    from playwright.sync_api import PlaywrightContextManager
+
+    PlaywrightContextManager.__exit__ = report_on_failure(PlaywrightContextManager.__exit__)
+    native_reload = Page.reload
     Page.goto, Page.reload = loads_again(Page.goto), loads_again(Page.reload)
     Browser.new_context, BrowserContext.set_offline = listens(Browser.new_context), notes_offline(BrowserContext.set_offline)
 
