@@ -237,6 +237,55 @@ func TestAgentsListsOnlyUnarchivedAgents(t *testing.T) {
 	}
 }
 
+// TestHasAgentLabelledAsksForOneAgent: the check sends the exact label and asks for archived agents
+// in one request for one agent, which subscribes to nothing.
+func TestHasAgentLabelledAsksForOneAgent(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	with := func(a map[string]any, labels map[string]any) map[string]any { a["labels"] = labels; return a }
+	f.SetAgents(
+		with(paseotest.Agent("a1", "w1", "idle"), map[string]any{"team": "red-2"}),
+		with(paseotest.Agent("a2", "w1", "idle"), map[string]any{"other": "red"}),
+		with(paseotest.Agent("a3", "w1", "idle"), map[string]any{"team": "blue"}),
+		with(archivedAgent("a4"), map[string]any{"team": "green", "other": "x"}),
+		with(archivedAgent("a5"), map[string]any{"team": "green"}),
+	)
+	c := dial(t, f)
+	for value, want := range map[string]bool{"blue": true, "green": true, "red": false, "red-2": true, "gree": false, "Green": false, "": false} {
+		got, err := c.HasAgentLabelled(ctx5(t), "team", value)
+		if err != nil || got != want {
+			t.Errorf("HasAgentLabelled(%q) = %v, %v, want %v", value, got, err, want)
+		}
+	}
+	reqs := f.Requests("fetch_agents_request")
+	if len(reqs) != 7 {
+		t.Fatalf("%d requests for 7 checks", len(reqs))
+	}
+	for _, r := range reqs {
+		filter, _ := r["filter"].(map[string]any)
+		labels, _ := filter["labels"].(map[string]any)
+		page, _ := r["page"].(map[string]any)
+		if _, ok := labels["team"].(string); !ok || len(labels) != 1 || len(filter) != 2 || filter["includeArchived"] != true || page["limit"] != 1.0 {
+			t.Errorf("request = %v", r)
+		}
+		if _, ok := r["subscribe"]; ok {
+			t.Errorf("the check subscribes to agent updates")
+		}
+	}
+}
+
+// TestHasAgentLabelledSaysWhenTheFilterWasIgnored: a daemon that lists other agents has not said
+// that the one asked for is missing.
+func TestHasAgentLabelledSaysWhenTheFilterWasIgnored(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	f.SetAgents(paseotest.Agent("a1", "w1", "idle"), paseotest.Agent("a2", "w1", "idle"))
+	f.IgnoreLabelFilter()
+	if has, err := dial(t, f).HasAgentLabelled(ctx5(t), "team", "red"); has || !errors.Is(err, ErrLabelFilterIgnored) {
+		t.Fatalf("HasAgentLabelled = %v, %v, want ErrLabelFilterIgnored", has, err)
+	}
+}
+
 // TestAgentsWithArchivedLeavesTheSubscriptionAlone: an inclusive read on a connection that
 // already watches agents opens no second subscription, and the watcher still gets an archived
 // agent as a removal.

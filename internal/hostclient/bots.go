@@ -474,7 +474,7 @@ func (e *mayHaveStartedError) Unwrap() error { return e.error }
 
 // createBotAgent is createAgent for a bot's turn. A failure is a mayHaveStartedError unless the
 // request never left this host, or the daemon refused it and keeps no agent (archived ones
-// included) with the command's label.
+// included) with the command's label. A check that does not prove so leaves the start in doubt.
 func createBotAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.Dir, env map[string]string, a CreateAgentArgs, cmdID, key, freshKey string) (CommandResult, error) {
 	if _, err := LoginEnv(creds, a.Provider, a.Login); err != nil {
 		return CommandResult{}, err
@@ -487,8 +487,16 @@ func createBotAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.D
 		return res, err
 	}
 	if paseo.Refused(err) {
-		agents, lerr := c.AgentsWithArchived(ctx)
-		if lerr == nil && !slices.ContainsFunc(agents, func(ag paseo.Agent) bool { return ag.Labels["intelligence.command"] == cmdID }) {
+		began := time.Now()
+		made, lerr := c.HasAgentLabelled(ctx, "intelligence.command", cmdID)
+		took := time.Since(began).Round(time.Millisecond)
+		switch {
+		case lerr != nil:
+			log.Printf("bot start %s refused; whether it left an agent is unknown (%s): %v", cmdID, took, lerr)
+		case made:
+			log.Printf("bot start %s refused, but it left an agent (%s)", cmdID, took)
+		default:
+			log.Printf("bot start %s refused and left no agent (%s)", cmdID, took)
 			return res, err
 		}
 	}

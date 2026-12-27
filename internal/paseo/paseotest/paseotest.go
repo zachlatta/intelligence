@@ -51,9 +51,12 @@ type Daemon struct {
 	created            map[string]map[string]any // what each creation idempotency key made
 	createdRequest     map[string]string         // each creation key's request, to refuse a different one
 	refuseCreateAgent  func(msg map[string]any) string
-	moves              int             // MoveAgent calls
-	live               bool            // Live
-	starting           map[string]bool // live agents that have not begun
+	loseCreateReply    *string              // LoseCreateReply
+	ignoreLabelFilter  bool                 // IgnoreLabelFilter
+	onAgentPage        func(map[string]any) // OnAgentPage
+	moves              int                  // MoveAgent calls
+	live               bool                 // Live
+	starting           map[string]bool      // live agents that have not begun
 	nextID             int
 
 	schedules   []map[string]any  // schedules.go
@@ -82,6 +85,26 @@ type timelineSub struct {
 func (f *Daemon) RefuseCreateAgent(fn func(msg map[string]any) string) {
 	f.mu.Lock()
 	f.refuseCreateAgent = fn
+	f.mu.Unlock()
+}
+
+// LoseCreateReply makes agent.create.request make its agent and then not say so: it answers with
+// refusal, or not at all when refusal is "". A nil refusal answers normally again.
+func (f *Daemon) LoseCreateReply(refusal *string) {
+	f.mu.Lock()
+	f.loseCreateReply = refusal
+	f.mu.Unlock()
+}
+
+// IgnoreLabelFilter makes fetch_agents_request list agents as if its filter named no labels: what
+// a daemon does with a filter field it does not know (its schema drops the field and says nothing).
+func (f *Daemon) IgnoreLabelFilter() { f.mu.Lock(); f.ignoreLabelFilter = true; f.mu.Unlock() }
+
+// OnAgentPage lets fn change each fetch_agents_response's payload (entries, pageInfo) before it is
+// sent. fn must not call the Daemon.
+func (f *Daemon) OnAgentPage(fn func(payload map[string]any)) {
+	f.mu.Lock()
+	f.onAgentPage = fn
 	f.mu.Unlock()
 }
 
@@ -173,6 +196,18 @@ func (f *Daemon) AddAgent(a map[string]any) {
 	f.mu.Lock()
 	f.agents = append(f.agents, a)
 	f.mu.Unlock()
+}
+
+// Agents is a copy of the agent snapshots the daemon has, without those archived with
+// archive_agent_request.
+func (f *Daemon) Agents() []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]map[string]any, 0, len(f.agents))
+	for _, a := range f.agents {
+		out = append(out, maps.Clone(a))
+	}
+	return out
 }
 
 // AgentStatus is an agent's status as the daemon has it ("" for none).
@@ -486,7 +521,11 @@ func (f *Daemon) answer(c *websocket.Conn, msg map[string]any) {
 		for i := range entries {
 			entries[i] = map[string]any{"agent": entries[i], "project": map[string]any{}}
 		}
-		f.write(c, session("fetch_agents_response", map[string]any{"requestId": id, "entries": entries, "pageInfo": page}))
+		payload := map[string]any{"requestId": id, "entries": entries, "pageInfo": page}
+		if f.onAgentPage != nil {
+			f.onAgentPage(payload)
+		}
+		f.write(c, session("fetch_agents_response", payload))
 	case "fetch_agent_timeline_request":
 		f.write(c, session("fetch_agent_timeline_response", f.timelinePage(id, msg)))
 	case "fetch_workspaces_request":
@@ -600,6 +639,12 @@ func (f *Daemon) change(c *websocket.Conn, id string, msg map[string]any) bool {
 		f.agents = append(f.agents, a)
 		f.remember(key, msg, a)
 		f.pushLocked("agent_update", map[string]any{"kind": "upsert", "agent": a, "project": map[string]any{}})
+		if lost := f.loseCreateReply; lost != nil {
+			if *lost != "" {
+				f.write(c, session("agent.create.response", map[string]any{"requestId": id, "agent": nil, "error": *lost}))
+			}
+			return true
+		}
 		f.write(c, session("agent.create.response", map[string]any{"requestId": id, "agent": a, "error": nil}))
 	case "archive_workspace_request":
 		ws := str("workspaceId")
@@ -767,7 +812,9 @@ func (f *Daemon) pushLocked(typ string, payload map[string]any) {
 // agents only, unless that page's filter asks for archived ones (includeArchived, or archivedOnly
 // for archived ones alone). Each page is filtered by its own request, so a page that does not ask
 // lists none, whatever an earlier page asked. Agents archived with archive_agent_request follow
-// the rest, by id. Called with f.mu held.
+// the rest, by id. A labels filter keeps the agents that have every label it names with exactly its
+// value, before the list is cut into pages (measured on Paseo 0.15.3, 0.18.2 and 0.22.4). Called
+// with f.mu held.
 func (f *Daemon) listedAgents(msg map[string]any) []map[string]any {
 	filter, _ := msg["filter"].(map[string]any)
 	only := filter["archivedOnly"] == true
@@ -785,7 +832,19 @@ func (f *Daemon) listedAgents(msg map[string]any) []map[string]any {
 			}
 		}
 	}
-	return out
+	want, _ := filter["labels"].(map[string]any)
+	if f.ignoreLabelFilter {
+		want = nil
+	}
+	return slices.DeleteFunc(out, func(a map[string]any) bool {
+		labels, _ := a["labels"].(map[string]any)
+		for k, v := range want {
+			if got, ok := labels[k]; !ok || got != v {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 // pageOf serves items in pages of the request's limit, with the next index as the cursor.
@@ -800,7 +859,7 @@ func pageOf(items []map[string]any, msg map[string]any) ([]map[string]any, map[s
 		start, _ = strconv.Atoi(c)
 	}
 	end := min(start+limit, len(items))
-	out := append([]map[string]any(nil), items[start:end]...)
+	out := append([]map[string]any{}, items[start:end]...) // an empty page is [], never null
 	info := map[string]any{"hasMore": end < len(items), "nextCursor": nil, "prevCursor": nil}
 	if end < len(items) {
 		info["nextCursor"] = strconv.Itoa(end)

@@ -604,6 +604,55 @@ func (c *Client) agents(ctx context.Context, archived bool) ([]Agent, error) {
 	return out, err
 }
 
+// ErrLabelFilterIgnored is HasAgentLabelled's when the daemon listed an agent without the label asked
+// for, so its answer says nothing of the agents that have it.
+var ErrLabelFilterIgnored = errors.New("the Paseo daemon ignored the label filter")
+
+// HasAgentLabelled reports whether the daemon keeps an agent, archived ones included, whose label
+// key is exactly value. It asks for one agent on one page, however many the daemon keeps: the
+// daemon filters before it cuts the list into pages (measured on Paseo 0.15.3, 0.18.2 and 0.22.4),
+// so the first page has a match if there is any.
+//
+// False with no error is proof that there is none. The daemon drops a filter field it does not know
+// without saying so, and a page can be cut short, so anything but a whole, empty and last page is an
+// error. It opens no subscription, as AgentsWithArchived does not.
+func (c *Client) HasAgentLabelled(ctx context.Context, key, value string) (bool, error) {
+	const typ = "fetch_agents_request"
+	// Pointers tell what the daemon left out from what it said is empty.
+	var p struct {
+		Entries  *[]struct{ Agent *Agent } `json:"entries"`
+		PageInfo *struct {
+			HasMore    *bool  `json:"hasMore"`
+			NextCursor string `json:"nextCursor"`
+			TotalCount int    `json:"totalCount"`
+		} `json:"pageInfo"`
+	}
+	if err := c.request(ctx, map[string]any{"type": typ,
+		"filter": map[string]any{"includeArchived": true, "labels": map[string]string{key: value}},
+		"sort":   []any{map[string]any{"key": "created_at", "direction": "asc"}},
+		"page":   map[string]any{"limit": 1}}, &p); err != nil {
+		return false, err
+	}
+	if p.Entries == nil || p.PageInfo == nil || p.PageInfo.HasMore == nil {
+		return false, fmt.Errorf("%s: the daemon sent part of a page", typ)
+	}
+	for _, e := range *p.Entries {
+		if e.Agent == nil {
+			return false, fmt.Errorf("%s: the daemon sent an entry with no agent", typ)
+		}
+		if got, ok := e.Agent.Labels[key]; ok && got == value {
+			return true, nil
+		}
+	}
+	if len(*p.Entries) > 0 {
+		return false, fmt.Errorf("%s: %w", typ, ErrLabelFilterIgnored)
+	}
+	if *p.PageInfo.HasMore || p.PageInfo.NextCursor != "" || p.PageInfo.TotalCount != 0 {
+		return false, fmt.Errorf("%s: the daemon sent an empty page of a list that is not", typ)
+	}
+	return false, nil
+}
+
 // Project is a registered project, whether or not it has a workspace.
 type Project struct {
 	ID        string `json:"projectId"`
