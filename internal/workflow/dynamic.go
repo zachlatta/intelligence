@@ -5,7 +5,8 @@ package workflow
 // charge for a run whose CPU nobody knows, and a cap on runs set by hand. Three things take their place:
 //
 //   - The host's readings (signals): CPU pressure, load and memory. One that reaches its stop level
-//     stops starts until the host has been under its lower resume level for resumeMinutes.
+//     stops starts until the host has been under its lower resume level for resumeMinutes. CPU pressure
+//     counts only in a minute in which the host's CPUs were busy (pressureCounts).
 //   - What the runs going may yet add (dueCores): all of it for those that no reading shows yet, so that
 //     runs that come together do not all pass on one, and later their mean, and for a few their p95.
 //   - Between the two levels, starts go one at a time.
@@ -34,11 +35,16 @@ const (
 	// noPressureLoad is the load per CPU that stops starts on a host that reports no CPU pressure
 	// (macOS): past one, programs wait for a processor, which is what pressure would have said.
 	noPressureLoad = 1.0
+	// pressureCPUPct is the average CPU use of a minute, and pressureCPUPeakPct the busiest reading in it,
+	// from either of which on its CPU pressure counts.
+	pressureCPUPct     = 40
+	pressureCPUPeakPct = 70
 )
 
 // signal is one reading of a host and its levels.
 type signal struct {
-	words        string // the reading in words, with a verb for its number
+	words        string                    // the reading in words, with a verb for its number
+	says         func(recentMinute) string // instead of words, where they say more than the number that decides
 	stop, resume float64
 	read         func(recentMinute) *float64 // nil: no reading
 	memory       bool                        // it holds every run; one of CPU lets measured-light runs pass, unless own
@@ -46,11 +52,56 @@ type signal struct {
 	load         bool                        // load per CPU, to which runs that just started add
 }
 
-// reading is a signal at the host's newest minute.
+// reading is a signal at the host's newest minute that has it.
 type reading struct {
 	signal
-	now    float64
+	now    float64 // what decides
+	newest recentMinute
 	closed bool
+}
+
+func (r reading) text() string {
+	if r.says != nil {
+		return r.says(r.newest)
+	}
+	return fmt.Sprintf(r.words, r.now) + " now"
+}
+
+// pressureCounts says whether m's CPU pressure tells of the room on its host: its CPUs were busy, on average or
+// for a while. Programs also wait for a processor in a container at its own CPU limit, or pinned to a few CPUs,
+// while the rest of the host is idle. Without both readings of the CPU use, pressure counts.
+func (m recentMinute) pressureCounts() bool {
+	return m.CPU == nil || m.CPUMax == nil || *m.CPU >= pressureCPUPct || *m.CPUMax >= pressureCPUPeakPct
+}
+
+// countedPressure is the CPU pressure that decides: m's own, or none at all (0) in a minute in which it does not
+// count, which is so a calm one. nil: no reading.
+func countedPressure(m recentMinute) *float64 {
+	if m.CPUPressure == nil || m.pressureCounts() {
+		return m.CPUPressure
+	}
+	calm := 0.0
+	return &calm
+}
+
+// sayPressure is m's CPU pressure as measured, beside the CPU use by which it counts or does not.
+func sayPressure(m recentMinute) string {
+	if m.CPUPressure == nil {
+		return "CPU pressure not read"
+	}
+	text := fmt.Sprintf("CPU pressure %.0f%% now", *m.CPUPressure)
+	switch {
+	case m.CPU != nil && m.CPUMax != nil:
+		text += fmt.Sprintf(" with the CPUs %.0f%% busy, %.0f%% at their peak", *m.CPU, *m.CPUMax)
+	case m.CPU != nil:
+		text += fmt.Sprintf(" with the CPUs %.0f%% busy", *m.CPU)
+	case m.CPUMax != nil:
+		text += fmt.Sprintf(" with the CPUs %.0f%% busy at their peak", *m.CPUMax)
+	}
+	if !m.pressureCounts() {
+		text += ", which counts as calm"
+	}
+	return text
 }
 
 func share(part, whole float64) *float64 {
@@ -66,7 +117,7 @@ func (c *capacity) levels() []signal {
 	l, f := c.limits, c.overrides
 	load := l.LoadPerCPU
 	all := []signal{
-		{words: "CPU pressure %.0f%%", stop: l.CPUPressureStop, resume: l.CPUPressureResume, read: func(m recentMinute) *float64 { return m.CPUPressure }},
+		{says: sayPressure, stop: l.CPUPressureStop, resume: l.CPUPressureResume, read: countedPressure},
 		{words: "memory %.0f%% used", stop: l.MemPct, resume: l.MemPct - 5, memory: true, read: func(m recentMinute) *float64 {
 			if m.MemAvailable <= 0 && m.Pressure == nil {
 				return nil
@@ -107,7 +158,7 @@ func (s signal) at(ms []recentMinute) (r reading, ok bool) {
 		if v == nil {
 			continue
 		}
-		r.now, ok = *v, true
+		r.now, r.newest, ok = *v, m, true
 		switch {
 		case *v >= s.stop:
 			r.closed, under = true, 0
@@ -231,18 +282,18 @@ func (c *capacity) strained(k candidate, alone bool) string {
 	}
 	easing := ""
 	for _, s := range c.signals {
-		now := fmt.Sprintf(s.words, s.now)
+		now := s.text()
 		if light && !s.memory && !s.own {
 			if (s.closed || s.now >= s.resume) && c.lightStarting(k, alone) {
-				return now + " now, so " + lightInTurn
+				return now + ", so " + lightInTurn
 			}
 			continue
 		}
 		if s.closed {
-			return fmt.Sprintf("%s now (starts stop at %s, and go on after %d minutes under %s)", now, s.level(s.stop), resumeMinutes, s.level(s.resume))
+			return fmt.Sprintf("%s (starts stop at %s, and go on after %d minutes under %s)", now, s.level(s.stop), resumeMinutes, s.level(s.resume))
 		}
 		if starting && easing == "" && !s.memory && s.now >= s.resume {
-			easing = fmt.Sprintf("%s now, so runs start one at a time (from %s), and one has just started", now, s.level(s.resume))
+			easing = fmt.Sprintf("%s, so runs start one at a time (from %s), and one has just started", now, s.level(s.resume))
 		}
 	}
 	return easing

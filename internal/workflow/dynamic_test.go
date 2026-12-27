@@ -11,18 +11,53 @@ import (
 var dynamicAt = time.Date(2030, 1, 2, 3, 0, 0, 0, time.UTC)
 
 // calmMinutes are minutes of a host of 48 CPUs and 128 GiB, one per reading of CPU pressure (below 0:
-// none), at 20% CPU and a load of 0.25 per CPU, with 100 GiB free.
+// none), at 20% CPU with a peak of 75%, at which pressure counts, and a load of 0.25 per CPU, with 100 GiB free.
 func calmMinutes(pressure ...float64) []recentMinute {
 	var ms []recentMinute
 	for i, p := range pressure {
 		m := recentMinute{At: dynamicAt.Add(time.Duration(i) * time.Minute), MemTotal: 128 * testGiB, MemAvailable: 100 * testGiB,
-			CPU: ptrFloat(20), CPUs: 48, Load1: 12}
+			CPU: ptrFloat(20), CPUMax: ptrFloat(75), CPUs: 48, Load1: 12}
 		if p >= 0 {
 			m.CPUPressure, m.Pressure = ptrFloat(p), ptrFloat(0)
 		}
 		ms = append(ms, m)
 	}
 	return ms
+}
+
+// withCPU sets the CPU use of ms, on average and at its peak (below 0: no reading).
+func withCPU(ms []recentMinute, avg, peak float64) []recentMinute {
+	reading := func(v float64) *float64 {
+		if v < 0 {
+			return nil
+		}
+		return ptrFloat(v)
+	}
+	for i := range ms {
+		ms[i].CPU, ms[i].CPUMax = reading(avg), reading(peak)
+	}
+	return ms
+}
+
+// idleMinutes are calmMinutes whose CPUs are mostly idle, so that their pressure does not count.
+func idleMinutes(pressure ...float64) []recentMinute {
+	return withCPU(calmMinutes(pressure...), 17, 22)
+}
+
+// busyMinutes are calmMinutes whose CPUs are busy, though under the limits of CPU and load.
+func busyMinutes(pressure ...float64) []recentMinute {
+	return withCPU(calmMinutes(pressure...), 60, 90)
+}
+
+// inTurn are ms one after the other, a minute apart.
+func inTurn(ms ...[]recentMinute) (all []recentMinute) {
+	for _, m := range ms {
+		all = append(all, m...)
+	}
+	for i := range all {
+		all[i].At = dynamicAt.Add(time.Duration(i) * time.Minute)
+	}
+	return all
 }
 
 // dynamicHost is a host at the last of ms, with one run long going and the dynamic check on.
@@ -52,7 +87,7 @@ func TestCPUPressureStopsStartsUntilTheHostIsCalmAgain(t *testing.T) {
 	}{
 		{"calm", []float64{2, 3, 2}, ""},
 		{"between the levels, never stopped", []float64{20, 24, 24}, ""},
-		{"climbs to the stop level", []float64{2, 3, 25}, "CPU pressure 25% now (starts stop at 25%, and go on after 2 minutes under 15%)"},
+		{"climbs to the stop level", []float64{2, 3, 25}, "CPU pressure 25% now with the CPUs 20% busy, 75% at their peak (starts stop at 25%, and go on after 2 minutes under 15%)"},
 		{"back under the stop level only", []float64{40, 24, 20}, "CPU pressure 20% now"},
 		{"one calm minute", []float64{40, 20, 10}, "CPU pressure 10% now"},
 		{"calm minutes apart", []float64{40, 10, 16, 10}, "CPU pressure 10% now"},
@@ -147,14 +182,19 @@ func TestABurstDoesNotPassOnOneReading(t *testing.T) {
 	}
 }
 
-// quietHost is a host of 24 CPUs at 8% and a load of 0.1 per CPU, its CPU pressure as given, with n runs of
-// "build" going that use next to nothing now.
-func quietHost(n int, pressure ...float64) capacity {
-	ms := calmMinutes(pressure...)
+// quietMinutes are minutes of a host of 24 CPUs at 8%, 12% at its peak, and a load of 0.1 per CPU, its CPU
+// pressure as given.
+func quietMinutes(pressure ...float64) []recentMinute {
+	ms := withCPU(calmMinutes(pressure...), 8, 12)
 	for i := range ms {
-		ms[i].CPUs, ms[i].CPU, ms[i].Load1 = 24, ptrFloat(8), 2.4
+		ms[i].CPUs, ms[i].Load1 = 24, 2.4
 	}
-	c := dynamicHost(nil, ms)
+	return ms
+}
+
+// quietHost is a host at the last of quietMinutes, with n runs of "build" going that use next to nothing now.
+func quietHost(n int, pressure ...float64) capacity {
+	c := dynamicHost(nil, quietMinutes(pressure...))
 	c.runs = nil
 	for i := range n {
 		c.runs = append(c.runs, hostRun{ID: fmt.Sprint("quiet-", i), Workflow: "build", Active: true, Estimate: testGiB, Resident: testGiB, Cores: 0.1})
@@ -200,10 +240,174 @@ func TestRunsThatStartTogetherOnAnIdleHostDoNotAllPass(t *testing.T) {
 	}
 }
 
-func TestCPUPressureHoldsAnIdleLookingHost(t *testing.T) {
+// Pressure on a host whose CPUs are idle holds nothing. The same with a busy spell, which the average hides, does.
+func TestCPUPressureHoldsAnIdleLookingHostOnlyIfItsCPUsWereBusy(t *testing.T) {
 	t.Parallel()
-	if why := decide(quietHost(8, 1, 25), heavyRun); !strings.Contains(why, "CPU pressure 25% now") {
-		t.Errorf("at 25%% CPU pressure: %q", why)
+	c := quietHost(8, 1, 25)
+	if why := decide(c, heavyRun); why != "" {
+		t.Errorf("at 25%% CPU pressure with idle CPUs: %s", why)
+	}
+	c.judge(withCPU(quietMinutes(1, 25), 8, 75))
+	if why := decide(c, heavyRun); !strings.Contains(why, "CPU pressure 25% now with the CPUs 8% busy, 75% at their peak (starts stop at 25%") {
+		t.Errorf("at 25%% CPU pressure with a busy spell: %q", why)
+	}
+}
+
+// Programs in a container at its own CPU limit wait while the host's CPUs are idle: pressure that says nothing
+// of the room for another run.
+func TestPressureWithIdleCPUsLetsARunStart(t *testing.T) {
+	t.Parallel()
+	c := dynamicHost(nil, idleMinutes(70, 70, 70))
+	if why := decide(c, heavyRun); why != "" {
+		t.Errorf("70%% pressure at 17%% CPU: %s", why)
+	}
+	a := c.check(heavyRun, "", checkAdmitted)
+	if !a.DynamicAdmits || a.Basis != basisPressure || a.CPUPressure == nil || *a.CPUPressure != 70 {
+		t.Errorf("recorded %+v, want a start, with the pressure as measured", a)
+	}
+	calm := dynamicHost(nil, idleMinutes(0, 0, 0))
+	if want := calm.score(heavyRun); a.Score == nil || *a.Score != want || want == 0 {
+		t.Errorf("recorded %+v, want a score of %d, as without pressure", a, want)
+	}
+	for _, p := range []float64{26, 70} {
+		why := decide(dynamicHost(nil, busyMinutes(5, p)), heavyRun)
+		if want := fmt.Sprintf("CPU pressure %.0f%% now with the CPUs 60%% busy, 90%% at their peak (starts stop at 25%%", p); !strings.Contains(why, want) {
+			t.Errorf("busy CPUs: %q, want %q", why, want)
+		}
+	}
+}
+
+func TestPressureCountsFromALevelOfCPUUse(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		avg, peak float64
+		counts    bool
+	}{
+		{0, 0, false},
+		{39.9, 60, false},
+		{40, 60, true},
+		{20, 69.9, false},
+		{20, 70, true},
+		{39.9, 69.9, false},
+		{40, 70, true},
+	} {
+		why := decide(dynamicHost(nil, withCPU(calmMinutes(5, 70), tc.avg, tc.peak)), heavyRun)
+		if tc.counts != strings.Contains(why, "CPU pressure 70% now") || !tc.counts && why != "" {
+			t.Errorf("CPU %.1f%%, peak %.1f%%: %q, want it to count: %v", tc.avg, tc.peak, why, tc.counts)
+		}
+	}
+}
+
+// Two calm minutes in a row end a stop, and one whose pressure does not count is calm.
+func TestMinutesWithIdleCPUsEndAStopLikeCalmOnes(t *testing.T) {
+	t.Parallel()
+	const calmNow = "CPU pressure 70% now with the CPUs 17% busy, 22% at their peak, which counts as calm (starts stop at 25%, and go on after 2 minutes under 15%)"
+	for _, tc := range []struct {
+		name string
+		ms   []recentMinute
+		want string // in why it waits; "" for a start
+	}{
+		{"one", inTurn(busyMinutes(70), idleMinutes(70)), calmNow},
+		{"two", inTurn(busyMinutes(70), idleMinutes(70, 70)), ""},
+		{"two between the levels", inTurn(busyMinutes(70), idleMinutes(20, 20)), ""},
+		{"one, and a calm one with busy CPUs", inTurn(busyMinutes(70), idleMinutes(70), busyMinutes(10)), ""},
+		{"one between two that count", inTurn(busyMinutes(70), idleMinutes(70), busyMinutes(70)), "CPU pressure 70% now with the CPUs 60% busy"},
+		{"one, then between the levels", inTurn(busyMinutes(70), idleMinutes(70), busyMinutes(20)), "CPU pressure 20% now with the CPUs 60% busy"},
+		{"two, but not in a row", inTurn(busyMinutes(70), idleMinutes(70), busyMinutes(20), idleMinutes(70)), calmNow},
+		{"busy CPUs, one calm minute", busyMinutes(70, 10), "CPU pressure 10% now with the CPUs 60% busy"},
+		{"busy CPUs, two calm minutes", busyMinutes(70, 10, 10), ""},
+	} {
+		why := decide(dynamicHost(nil, tc.ms), heavyRun)
+		if tc.want == "" && why != "" || !strings.Contains(why, tc.want) {
+			t.Errorf("%s: %q, want %q", tc.name, why, tc.want)
+		}
+		if strings.Contains(why, "pressure 0%") {
+			t.Errorf("%s: names a pressure nobody measured: %q", tc.name, why)
+		}
+	}
+}
+
+// Without both readings of its CPU use, a minute's pressure decides alone.
+func TestPressureAloneDecidesWithoutAReadingOfCPUUse(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		avg, peak float64
+		says      string
+	}{
+		"no average": {-1, 22, "CPU pressure 70% now with the CPUs 22% busy at their peak (starts stop at 25%"},
+		"no peak":    {17, -1, "CPU pressure 70% now with the CPUs 17% busy (starts stop at 25%"},
+		"neither":    {-1, -1, "CPU pressure 70% now (starts stop at 25%"},
+	} {
+		pressed := func() []recentMinute { return withCPU(calmMinutes(70), tc.avg, tc.peak) }
+		if why := decide(dynamicHost(nil, inTurn(pressed(), idleMinutes(5))), heavyRun); !strings.Contains(why, "CPU pressure 5% now") {
+			t.Errorf("%s: a stop did not begin: %q", name, why)
+		}
+		if why := decide(dynamicHost(nil, inTurn(busyMinutes(70), pressed(), idleMinutes(5))), heavyRun); !strings.Contains(why, "CPU pressure 5% now") {
+			t.Errorf("%s: it counted as calm: %q", name, why)
+		}
+		// By strained, for without its average the newest minute leaves the decision to the static check.
+		c := dynamicHost(nil, pressed())
+		if why := c.strained(heavyRun, false); !strings.Contains(why, tc.says) {
+			t.Errorf("%s: %q, want %q", name, why, tc.says)
+		}
+	}
+}
+
+func TestAMinuteWithoutPressureIsJudgedAsBefore(t *testing.T) {
+	t.Parallel()
+	// A host that never reports it: a busy spell is no stop.
+	c := dynamicHost(nil, withCPU(calmMinutes(-1, -1), 20, 100))
+	if why := decide(c, heavyRun); why != "" || c.basis() != basisNoPressure {
+		t.Errorf("judged by %q: %s", c.basis(), why)
+	}
+	// One that did: the newest minute lacks it, whatever its CPUs did.
+	c = dynamicHost(nil, inTurn(busyMinutes(70), idleMinutes(-1)))
+	if c.basis() != basisNone || c.decidedBy() != decidedStatic {
+		t.Errorf("judged by %q, decided by %q", c.basis(), c.decidedBy())
+	}
+	// A minute without it in between is not a calm one.
+	if why := decide(dynamicHost(nil, inTurn(busyMinutes(70), idleMinutes(-1), busyMinutes(10))), heavyRun); !strings.Contains(why, "CPU pressure 10% now") {
+		t.Errorf("a minute without pressure helped to end a stop: %q", why)
+	}
+}
+
+func TestOtherStopsHoldWhenPressureDoesNotCount(t *testing.T) {
+	t.Parallel()
+	for want, change := range map[string]func(*recentMinute){
+		"memory 82% used now (starts stop at 80%":    func(m *recentMinute) { m.MemAvailable = gib(128 * 0.18) },
+		"load 1.60 per CPU now (starts stop at 1.50": func(m *recentMinute) { m.Load1 = 48 * 1.6 },
+		"short of memory": func(m *recentMinute) { m.Pressure = ptrFloat(50) },
+	} {
+		ms := idleMinutes(70, 70, 70)
+		for i := range ms {
+			change(&ms[i])
+		}
+		if why := decide(dynamicHost(nil, ms), heavyRun); !strings.Contains(why, want) || strings.Contains(why, "CPU pressure") {
+			t.Errorf("%q, want %q alone", why, want)
+		}
+	}
+}
+
+// Runs start one at a time from the resume level only on pressure that counts.
+func TestRunsStartTogetherWhenPressureDoesNotCount(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		ms   []recentMinute
+		want string
+	}{
+		"between the levels, idle CPUs": {idleMinutes(18, 18), ""},
+		"past the stop, idle CPUs":      {idleMinutes(70, 70), ""},
+		"between the levels, busy CPUs": {busyMinutes(18, 18), "CPU pressure 18% now with the CPUs 60% busy, 90% at their peak, so runs start one at a time (from 15%), and one has just started"},
+	} {
+		c := dynamicHost(nil, tc.ms)
+		c.runs = append(c.runs, hostRun{ID: "new", Workflow: "build", Active: true, Starting: true, Reserving: true, Estimate: testGiB})
+		if why := decide(c, heavyRun); tc.want == "" && why != "" || !strings.Contains(why, tc.want) {
+			t.Errorf("%s: %q, want %q", name, why, tc.want)
+		}
+		c.runs = append(c.runs, hostRun{ID: "light", Workflow: "small-job", Active: true, Starting: true, Reserving: true, Estimate: testGiB / 4})
+		if why := decide(c, measuredRun); (why == "") != (tc.want == "") {
+			t.Errorf("%s: a second light run: %q", name, why)
+		}
 	}
 }
 
@@ -312,7 +516,7 @@ func TestBetweenTheLevelsRunsStartOneAtATime(t *testing.T) {
 		t.Fatalf("the first waits: %s", why)
 	}
 	c.runs = append(c.runs, hostRun{ID: "new", Workflow: "build", Active: true, Starting: true, Reserving: true, Estimate: testGiB})
-	if why := decide(c, heavyRun); !strings.Contains(why, "CPU pressure 18% now, so runs start one at a time (from 15%), and one has just started") {
+	if why := decide(c, heavyRun); !strings.Contains(why, "CPU pressure 18% now with the CPUs 20% busy, 75% at their peak, so runs start one at a time (from 15%), and one has just started") {
 		t.Errorf("a second beside one no minute shows: %q", why)
 	}
 	c.runs[1].Starting, c.runs[1].Reserving = false, false

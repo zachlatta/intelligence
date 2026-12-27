@@ -21,13 +21,19 @@ func newPressedHost(t *testing.T, on bool) burstHost {
 	return newBurstHost(t, func(c *Config) { c.QueueLimits = &limits })
 }
 
-// pressed reports the next minute: 8 CPUs 8% busy, 64 GiB with 4 used, and this CPU pressure (none
-// below 0, as on macOS).
+// pressed reports the next minute: 8 CPUs 8% busy with a peak of 75%, at which pressure counts, 64 GiB with
+// 4 used, and this CPU pressure (none below 0, as on macOS).
 func (f burstHost) pressed(pressure float64) {
 	f.t.Helper()
+	f.pressedAt(pressure, 8, 75)
+}
+
+// pressedAt is pressed at this CPU use, on average and at its peak.
+func (f burstHost) pressedAt(pressure, cpu, peak float64) {
+	f.t.Helper()
 	f.clock.Add(time.Minute)
-	cpu, none := 8.0, 0.0
-	m := resources.Minute{Minute: f.clock.Now(), Samples: 12, CPUs: 8, CPUAvgPct: &cpu, Load1: 0.64, MemTotal: uint64(64 * gib), MemAvailableMin: uint64(60 * gib)}
+	none := 0.0
+	m := resources.Minute{Minute: f.clock.Now(), Samples: 12, CPUs: 8, CPUAvgPct: &cpu, CPUMaxPct: &peak, Load1: 0.64, MemTotal: uint64(64 * gib), MemAvailableMin: uint64(60 * gib)}
 	if pressure >= 0 {
 		m.PSICPUSome, m.PSIMemSome = &pressure, &none
 	}
@@ -76,7 +82,7 @@ func TestTheDynamicCheckOnlyRecordsUntilItIsSwitchedOn(t *testing.T) {
 	f.want("under pressure, switched off", run, workflow.StartingOrchestrator)
 	f.wantChecks("under pressure", run, "admitted by static: static t dynamic f on pressure")
 	row := oneRow(t, f.h, `SELECT dynamic_reason, static_reason, score, round(cpu_pressure), active_runs, starting_runs, max_concurrent_runs, host FROM admission_checks WHERE run_id = '`+run+`'`)
-	if why := fmt.Sprint(row[0]); !strings.Contains(why, "CPU pressure 40% now (starts stop at 25%") {
+	if why := fmt.Sprint(row[0]); !strings.Contains(why, "CPU pressure 40% now with the CPUs 8% busy, 75% at their peak (starts stop at 25%") {
 		t.Errorf("why the dynamic check would hold it: %q", why)
 	}
 	if got := fmt.Sprint(row[2:]); got != "[0 40 1 0 <nil> host-1]" || row[1] == "" {
@@ -93,7 +99,7 @@ func TestADynamicStopHoldsRunsUntilTheHostIsCalmAgain(t *testing.T) {
 	f.pressed(40)
 	run := startRun(t, f.h, wf, "Fix the login page")
 	f.want("under pressure", run, workflow.Queued)
-	if why := f.reason(run); !strings.Contains(why, "host-1 is near capacity: CPU pressure 40% now (starts stop at 25%, and go on after 2 minutes under 15%)") {
+	if why := f.reason(run); !strings.Contains(why, "host-1 is near capacity: CPU pressure 40% now with the CPUs 8% busy, 75% at their peak (starts stop at 25%, and go on after 2 minutes under 15%)") {
 		t.Errorf("it waits because %q", why)
 	}
 	for _, p := range []float64{20, 10, 16, 10} { // up and down between the levels
@@ -104,6 +110,36 @@ func TestADynamicStopHoldsRunsUntilTheHostIsCalmAgain(t *testing.T) {
 	f.pressed(12)
 	f.want("two calm minutes", run, workflow.StartingOrchestrator)
 	f.wantChecks("and then", run, "waited by dynamic: static t dynamic f on pressure; admitted by dynamic: static t dynamic t on pressure")
+}
+
+// The pressure of a container at its own CPU limit, on a host whose CPUs are idle, holds nothing, and is
+// recorded as measured.
+func TestPressureWithIdleCPUsHoldsNoRun(t *testing.T) {
+	t.Parallel()
+	f := newPressedHost(t, true)
+	wf := fixedWorkflow(t, f.h)
+	f.pressed(1)
+	f.going(wf, "orch-1")
+	f.pressedAt(70, 17, 22)
+	first := startRun(t, f.h, wf, "Fix the login page")
+	f.want("idle CPUs", first, workflow.StartingOrchestrator)
+	f.wantChecks("idle CPUs", first, "admitted by dynamic: static t dynamic t on pressure")
+	if got := oneRow(t, f.h, `SELECT round(cpu_pressure) FROM admission_checks WHERE run_id = '`+first+`'`)[0]; fmt.Sprint(got) != "70" {
+		t.Errorf("recorded a CPU pressure of %v, want the 70 it measured", got)
+	}
+	f.pressedAt(70, 8, 75)
+	second := startRun(t, f.h, wf, "Fix the sign-up page")
+	f.want("a busy spell", second, workflow.Queued)
+	if why := f.reason(second); !strings.Contains(why, "CPU pressure 70% now with the CPUs 8% busy, 75% at their peak (starts stop at 25%") {
+		t.Errorf("it waits because %q", why)
+	}
+	f.pressedAt(70, 17, 22)
+	f.want("one minute of idle CPUs", second, workflow.Queued)
+	if why := f.reason(second); !strings.Contains(why, "CPU pressure 70% now with the CPUs 17% busy, 22% at their peak, which counts as calm") {
+		t.Errorf("then it waits because %q", why)
+	}
+	f.pressedAt(70, 17, 22)
+	f.want("two minutes of idle CPUs", second, workflow.StartingOrchestrator)
 }
 
 // Runs started by hand or of immediate priority go first, and whatever the dynamic check says.

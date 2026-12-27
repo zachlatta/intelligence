@@ -7024,7 +7024,7 @@ starts. While it is off, the default, every run starts and waits as before.
 
   | Reading | Stops at | Goes on under |
   |---|---|---|
-  | CPU pressure (`host_minutes.psi_cpu_some`) | 25% | 15% |
+  | CPU pressure (`host_minutes.psi_cpu_some`), in a minute in which it counts (below) | 25% | 15% |
   | load per CPU | 1.5 (`WORKFLOW_QUEUE_LOAD_PER_CPU`) | 80% of that |
   | memory used | 80% (`WORKFLOW_QUEUE_MEM_PCT`) | 5 points less |
 
@@ -7033,6 +7033,19 @@ starts. While it is off, the default, every run starts and waits as before.
   the one before it. With no run going none of this holds a run. The levels are read from the last 30
   minutes of `host_minutes` at each decision, so a restart changes nothing, and a stop also ends once
   none of those minutes is at its first level.
+- **CPU pressure counts only when the host's CPUs were busy**: at least 40% on average over the minute
+  (`cpu_avg_pct`) or 70% at its busiest reading (`cpu_max_pct`). Programs in a container at its own CPU
+  limit, or pinned to a few CPUs, wait for a processor while the rest of the host is idle, and the
+  host's pressure includes them. A minute in which pressure does not count is a calm one: it stops
+  nothing, two in a row end a stop, and runs do not start one at a time for it. When either reading of
+  CPU use is missing, pressure decides alone. Why a run waits names the pressure as measured and the CPU
+  use beside it, and `admission_checks.cpu_pressure` is as measured too.
+
+  A host with little to spare can still pass as calm: when its work comes in bursts shorter than the 5
+  seconds between readings, is pinned to a few CPUs, or keeps programs waiting below both levels. Time that
+  the hypervisor steals is part of the CPU use, so it hides only while the two together stay below them.
+  The stops on load, memory and swap, and the limits on disk and on the CPU that runs may yet use, hold
+  in every case.
 - **Runs that come together do not pass on one reading.** Each run is charged what its workflow is
   measured to use (`p95_cores`) until a minute can show it. After that, until it ends, it is charged its
   workflow's mean (`mean_cores`) less what it uses now: a run that is quiet now builds and tests later,
@@ -7052,8 +7065,8 @@ starts. While it is off, the default, every run starts and waits as before.
   this check. A measured-light run passes its CPU and load levels, not those of memory; on a host at
   such a level or limit they start one at a time, each once a minute shows the one before it.
 - **The score** (0 to 100) is the room left on the host with the run on it, by the tightest of these
-  readings; 0 is a stop. With the check on, a run that nobody named a machine for goes to the one with
-  the best score, when every machine that can start it now has one.
+  readings, CPU pressure as far as it counts; 0 is a stop. With the check on, a run that nobody named a
+  machine for goes to the one with the best score, when every machine that can start it now has one.
 
 `admission_checks` has what each check says of a run, why, and what they read: a row each time a run
 starts or goes on, and for one that waits a row when an answer changes. V2 runs, which the pool

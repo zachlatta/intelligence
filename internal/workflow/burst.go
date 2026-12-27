@@ -183,7 +183,7 @@ type recentMinute struct {
 	Pressure                         *float64 // host_minutes.psi_mem_some; nil where the host has none (macOS)
 	SwapUsed, MemTotal, MemAvailable int64
 	CPUPressure                      *float64 // host_minutes.psi_cpu_some; nil where the host has none
-	CPU                              *float64 // busy %
+	CPU, CPUMax                      *float64 // busy %, on average and at the busiest reading
 	CPUs                             int
 	Load1                            float64
 }
@@ -226,13 +226,13 @@ func swapGrowth(ms []recentMinute) float64 {
 
 // loadRecentMinutes reads host's minutes of the pressureHistory up to newest, oldest first.
 func loadRecentMinutes(ctx context.Context, tx pgx.Tx, host string, newest time.Time) ([]recentMinute, error) {
-	rows, err := tx.Query(ctx, `SELECT minute, psi_mem_some, coalesce(swap_used_max, 0), mem_total, mem_available_min, psi_cpu_some, cpu_avg_pct, cpus, load1
+	rows, err := tx.Query(ctx, `SELECT minute, psi_mem_some, coalesce(swap_used_max, 0), mem_total, mem_available_min, psi_cpu_some, cpu_avg_pct, cpu_max_pct, cpus, load1
 		FROM host_minutes WHERE host = $1 AND minute > $2 AND minute <= $3 ORDER BY minute`, host, newest.Add(-pressureHistory), newest)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (recentMinute, error) {
 		var m recentMinute
-		return m, row.Scan(&m.At, &m.Pressure, &m.SwapUsed, &m.MemTotal, &m.MemAvailable, &m.CPUPressure, &m.CPU, &m.CPUs, &m.Load1)
+		return m, row.Scan(&m.At, &m.Pressure, &m.SwapUsed, &m.MemTotal, &m.MemAvailable, &m.CPUPressure, &m.CPU, &m.CPUMax, &m.CPUs, &m.Load1)
 	})
 }
