@@ -293,6 +293,61 @@ func TestPlanRefusesAFunctionTheLiveVersionCalls(t *testing.T) {
 	}
 }
 
+// TestScreenLooksForADroppedFunction: each migration commits by itself, so a function one file makes and the
+// next drops can answer the live version's calls in between.
+func TestScreenLooksForADroppedFunction(t *testing.T) {
+	t.Parallel()
+	const dir = "internal/db/migrations/"
+	g := newPlanRig(t, map[string]string{"store.go": "// SELECT garden_total($1)\n"})
+	for _, name := range []string{"garden_total", "fresh_beds"} {
+		g.signed(name, map[string]string{
+			dir + "20260102T0000_" + name + ".sql": "CREATE FUNCTION " + name + "(text) RETURNS int LANGUAGE SQL AS $$SELECT 1$$;\n",
+			dir + "20260102T0001_" + name + ".sql": "DROP FUNCTION " + name + "(text);\n",
+		})
+	}
+	res := g.plan(nil)
+	wantCars(t, res, 0, 2)
+	if out := outcome(t, res, 1); out.State != PlanSchema || !strings.Contains(out.Why, "garden_total") {
+		t.Fatalf("a function that main calls, made and dropped: %+v", out)
+	}
+}
+
+// TestScreenNeedsTheWholeTree: when the host cannot read the file that calls a function, or Git takes it
+// for binary, "not found" is not "nothing calls it".
+func TestScreenNeedsTheWholeTree(t *testing.T) {
+	t.Parallel()
+	const file = "internal/db/migrations/20260102T0000_total.sql"
+	policy := migrationPolicy{roots: []string{"internal/db/migrations/"}, orderName: "timestamp"}
+	screen := func(caller string, lose bool) (string, error) {
+		g := newLandRig(t, "")
+		work := filepath.Join(t.TempDir(), "work")
+		gitT(t, filepath.Dir(work), "clone", "-q", g.remote, work)
+		g.commit(work, "caller", map[string]string{"store.go": caller, "internal/db/migrations/20260101T0000_first.sql": "CREATE TABLE first (id int);\n"})
+		base := gitT(t, work, "rev-parse", "HEAD")
+		g.commit(work, "function", map[string]string{file: "CREATE FUNCTION garden_total(text) RETURNS int LANGUAGE SQL AS $$SELECT 1$$;\n"})
+		head := gitT(t, work, "rev-parse", "HEAD")
+		if lose {
+			blob := gitT(t, work, "rev-parse", base+":store.go")
+			object := filepath.Join(work, ".git", "objects", blob[:2], blob[2:])
+			if err := os.Rename(object, object+".gone"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		breaks, _, err := policy.screen(t.Context(), g.env(), work, base, head, []string{file}, false)
+		return breaks, err
+	}
+	const call = "// SELECT garden_total($1)\n"
+	if breaks, err := screen(call, true); err == nil {
+		t.Errorf("a file the host cannot read was judged: %q", breaks)
+	}
+	if breaks, err := screen("\x00\n"+call, false); err != nil || !strings.Contains(breaks, "garden_total") {
+		t.Errorf("a call in a file with a NUL byte: %q %v", breaks, err)
+	}
+	if breaks, err := screen("// nothing\n", false); err != nil || breaks != "" {
+		t.Errorf("a function nothing calls: %q %v", breaks, err)
+	}
+}
+
 // TestPlanTellsAHostErrorFromAVerdict: when the host's own Git cannot write what came (here its object
 // store is not a directory), the plan is an error, made again later, not a verdict on the change. A
 // change kept out by the database check did come whole, and the plan says so.

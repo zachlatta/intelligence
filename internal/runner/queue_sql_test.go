@@ -59,7 +59,7 @@ func TestMigrationObjectIdentity(t *testing.T) {
 		"CREATE FUNCTION f(text) RETURNS int LANGUAGE SQL AS $$SELECT 1$$; DROP PROCEDURE f(text)",
 		"CREATE TABLE " + strings.Repeat("x", 64) + "(id int)",
 	} {
-		if why, _ := MigrationProblems(sql); why == "" {
+		if why, _, _ := readMigrations([]string{sql}); why == "" {
 			t.Errorf("accepted %s", sql)
 		}
 	}
@@ -67,7 +67,7 @@ func TestMigrationObjectIdentity(t *testing.T) {
 		"CREATE TABLE TÖtals(id int); DROP TABLE \"tÖtals\"",
 		"CREATE FUNCTION f(text) RETURNS int LANGUAGE SQL AS $$SELECT 1$$; DROP FUNCTION f(text)",
 	} {
-		if why, _ := MigrationProblems(sql); why != "" {
+		if why, _, _ := readMigrations([]string{sql}); why != "" {
 			t.Errorf("%s: %s", sql, why)
 		}
 	}
@@ -233,6 +233,7 @@ func TestMigrationRefusesWhatItCannotPlace(t *testing.T) {
 	for _, files := range [][]string{
 		{"CREATE FUNCTION lower(int) RETURNS int LANGUAGE SQL AS $$SELECT 1$$"},
 		{"CREATE FUNCTION garden_size() RETURNS int LANGUAGE SQL AS $$SELECT 1$$"},
+		{"CREATE FUNCTION f() RETURNS int LANGUAGE SQL AS $$SELECT 1$$", "DROP FUNCTION f()"}, // it is there between the two
 		{"TRUNCATE beds"},
 		{"TRUNCATE TABLE public.beds"},
 		{"CREATE TABLE a(id int PRIMARY KEY)", "CREATE TABLE b(a int REFERENCES a(id) ON DELETE CASCADE)", "TRUNCATE a"},
@@ -252,7 +253,6 @@ func TestMigrationRefusesWhatItCannotPlace(t *testing.T) {
 	for _, files := range [][]string{
 		{"CREATE TABLE a(id int)", "TRUNCATE a"},
 		{"CREATE TABLE a(id int PRIMARY KEY)", "CREATE TABLE b(a int REFERENCES a(id) ON DELETE CASCADE)", "TRUNCATE b"},
-		{"CREATE FUNCTION f() RETURNS int LANGUAGE SQL AS $$SELECT 1$$", "DROP FUNCTION f()"},
 		{"COMMENT ON TABLE garden IS 'pg_class is not read'"},
 	} {
 		if why, kept := migrationProblems(files); why != "" || kept != "" {

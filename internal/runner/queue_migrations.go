@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -191,18 +192,34 @@ func (p migrationPolicy) liveCalls(ctx context.Context, env []string, repo, base
 			if at == "" {
 				continue
 			}
-			_, err := git(ctx, env, repo, "grep", "-I", "-i", "-w", "-F", "-q", "-e", name, at, "--")
-			var exit *exec.ExitError
-			switch {
-			case err == nil:
-				return "a new function may overload one the live version calls (" + displaySQLName(f) + ")", nil
-			case errors.As(err, &exit) && exit.ExitCode() == 1 && ctx.Err() == nil:
-			default:
+			found, err := treeHas(ctx, env, repo, at, name)
+			if err != nil {
 				return "", fmt.Errorf("looking for %s in the live version: %w", name, err)
+			}
+			if found {
+				return "a new function may overload one the live version calls (" + displaySQLName(f) + ")", nil
 			}
 		}
 	}
 	return "", nil
+}
+
+// treeHas says whether a file of commit at, text or not, has word, in any case. Git exits 1 both when
+// nothing does and when it could not read a file, and tells only the second on stderr.
+func treeHas(ctx context.Context, env []string, repo, at, word string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "grep", "-a", "-i", "-w", "-F", "-q", "-e", word, at, "--")
+	var stderr bytes.Buffer
+	cmd.Dir, cmd.Env, cmd.Stderr = repo, env, &stderr
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 && stderr.Len() == 0 && ctx.Err() == nil {
+		return false, nil
+	}
+	msg := strings.TrimSpace(stderr.String())
+	return false, fmt.Errorf("git grep: %w: %s", err, Redact(msg[:min(len(msg), 2000)]))
 }
 
 // Limit stdout before allocating the expanded object. A truncated prefix

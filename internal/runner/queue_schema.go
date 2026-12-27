@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ type sqlObject struct {
 
 type schemaReader struct {
 	made  map[sqlObject]bool
+	calls map[string]bool // every function name ever made: a DROP does not take one out
 	added map[[2]string]bool
 	refs  referenceSafety
 }
@@ -70,8 +72,9 @@ func migrationProblems(files []string) (breaks, keeps string) {
 	return breaks, keeps
 }
 
-// readMigrations is migrationProblems without the function rule: it also returns the functions the
-// migrations leave behind, for the caller to look for in the live version's tree.
+// readMigrations is migrationProblems without the function rule: it also returns every function the
+// migrations make, for the caller to look for in the live version's tree. One that a later migration drops
+// counts too: each file commits by itself, so the function is there in between.
 func readMigrations(files []string) (breaks, keeps string, functions []string) {
 	var budget sqlBudget
 	var statements [][]sqlToken
@@ -89,7 +92,7 @@ func readMigrations(files []string) (breaks, keeps string, functions []string) {
 		}
 		statements = append(statements, stmts...)
 	}
-	r := schemaReader{made: make(map[sqlObject]bool), added: make(map[[2]string]bool), refs: newReferenceSafety()}
+	r := schemaReader{made: make(map[sqlObject]bool), calls: make(map[string]bool), added: make(map[[2]string]bool), refs: newReferenceSafety()}
 	add := func(to *string, reason string) {
 		if reason == "" || len(*to) >= maxSQLDiagnostic {
 			return
@@ -114,13 +117,7 @@ func readMigrations(files []string) (breaks, keeps string, functions []string) {
 		add(&breaks, b)
 		add(&keeps, k)
 	}
-	for obj := range r.made {
-		if obj.kind == "FUNCTION" && !slices.Contains(functions, obj.name) {
-			functions = append(functions, obj.name)
-		}
-	}
-	slices.Sort(functions)
-	return breaks, keeps, functions
+	return breaks, keeps, slices.Sorted(maps.Keys(r.calls))
 }
 
 // catalogName says whether a name in s may be a system catalog's. Postgres searches pg_catalog
@@ -288,7 +285,9 @@ func (r *schemaReader) create(s *sqlStatement) string {
 	if !s.end() || r.made[obj] {
 		return "unsupported or duplicate CREATE"
 	}
-	if kind != "FUNCTION" {
+	if kind == "FUNCTION" {
+		r.calls[obj.name] = true
+	} else {
 		r.forgetColumns(obj.name)
 	}
 	r.made[obj] = true
