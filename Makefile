@@ -177,8 +177,9 @@ check-web-dist: node_modules/.installed
 gen-web-types:
 	go test ./internal/web -run '^TestAPITypesGen$$' -update-api-types
 
+TEST_WEB_WORKERS := $(shell if [ "$(NPROC)" -lt 4 ]; then echo "$(NPROC)"; else echo 4; fi)
 test-web: node_modules/.installed
-	$(BUN) test internal/web/ts
+	$(BUN) test internal/web/ts --parallel=$(TEST_WEB_WORKERS)
 
 # --frozen-lockfile: install exactly bun.lock, failing if package.json and it disagree;
 # --ignore-scripts: no package's install scripts run.

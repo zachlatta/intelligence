@@ -491,7 +491,8 @@ describe("a tapped notification", () => {
   };
   const tap = async (windows: ReturnType<typeof open>[], url: string): Promise<string[]> => {
     const opened: string[] = [];
-    const w = loadWorker({ windows, opened });
+    const fastTimeout = ((fn: () => void) => setTimeout(fn, 0)) as unknown as typeof setTimeout;
+    const w = loadWorker({ windows, opened, setTimeout: fastTimeout });
     const waits: Promise<unknown>[] = [];
     w.on("notificationclick")({ action: "", notification: { data: { url }, close: () => {} }, waitUntil: (p: Promise<unknown>) => waits.push(p) });
     await Promise.all(waits);

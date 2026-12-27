@@ -85,10 +85,10 @@ describe("a chat's opening", () => {
     stream(slug).emit("ready", state);
   });
   const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-  // The page reports after its next frame and two timers (openings.ts). Those may be late on a busy machine: this waits
-  // for a frame and timers asked for after the page's, which come after them however late they are.
+  // The page reports after its next frame and two timers (openings.ts). Waiting for two frames
+  // and queued zero-delay timers guarantees running after the page's callbacks without a 60 ms sleep.
   const painted = async (): Promise<void> => {
-    await wait(60);
+    await new Promise((r) => requestAnimationFrame(r));
     await new Promise((r) => requestAnimationFrame(r));
     for (let i = 0; i < 3; i++) await wait(0);
   };

@@ -21,7 +21,7 @@ RUN bun install --frozen-lockfile --ignore-scripts
 COPY tsconfig.json tsconfig.sw.json tsconfig.strict.json bunfig.toml .bun-version ./
 COPY scripts/typecheck.mjs scripts/build-web.mjs scripts/
 COPY internal/web internal/web
-RUN bun scripts/typecheck.mjs && bun scripts/build-web.mjs --check && bun test internal/web/ts && touch /typecheck-passed
+RUN bun scripts/typecheck.mjs && bun scripts/build-web.mjs --check && bun test internal/web/ts --parallel=4 && touch /typecheck-passed
 
 # Every test passes, the read-only SQL contract with them, against a throwaway Postgres 18,
 # before an image exists: a failure fails the build, so Coolify never deploys it.
