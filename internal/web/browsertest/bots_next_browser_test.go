@@ -754,7 +754,7 @@ func TestBotsNextBrowser(t *testing.T) {
 		"edit_interrupted", "edit_full", "edit_missing", "draft_retry",
 		"details", "reading", "tabs", "starts", "threads", "reply", "addresses",
 		"waiting", "senders", "following", "saved_cards", "saved_posts",
-		"dropped", "deployed", "newest_first", "broken", "stopped", "streaming", "coloured",
+		"dropped", "deployed", "newest_first", "broken", "stopped", "streaming", "coloured", "refused_files",
 	}
 	for _, part := range parts {
 		t.Run(part, func(t *testing.T) {

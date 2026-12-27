@@ -1,0 +1,8 @@
+{
+  "id": "bots-file-limit-names",
+  "released": "2026-12-27",
+  "title": "See which files didn’t fit",
+  "summary": "When you pick more files than a Bots message can hold, the notice beneath the attachments names every file left out. The files that fit stay in your draft.",
+  "media": "bots-file-limit-names.png",
+  "mediaAlt": "The draft lists eight attachments and names the three extra files that didn’t fit."
+}

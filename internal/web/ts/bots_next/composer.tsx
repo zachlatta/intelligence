@@ -28,7 +28,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
   const blocked = loading || unavailable.length > 0;
   const waitingFiles = engine.drafts.waitingFiles;
   const [files, setFiles] = useState<Picked[]>(() => waitingFiles.get(threadId) ?? []);
-  const [refused, setRefused] = useState(false);
+  const [refused, setRefused] = useState<string[]>([]);
   const [dropping, setDropping] = useState(false);
   const canStop = useApp((s) => {
     if (s.offlineUpdated) return false;
@@ -71,7 +71,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
     files.forEach(dropPick);
     engine.drafts.setFiles(bot.id, threadId, []);
     setFiles([]);
-    setRefused(false);
+    setRefused([]);
     props.onSend();
   };
   // what long-lived listeners call: always the latest
@@ -237,7 +237,11 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
             ))}
           </ul>
         )}
-        {refused && <p role="alert" className="px-3 py-1 text-[12.5px] text-red">Attach {LIMITS}.</p>}
+        {refused.length > 0 && (
+          <p role="alert" className="max-h-24 overflow-y-auto px-3 py-1 text-[12.5px] wrap-anywhere text-red">
+            Could not attach {refused.join(", ")}. Attach {LIMITS}.
+          </p>
+        )}
         <div className="flex flex-wrap items-end gap-0.5">
           <IconButton icon="plus" label="Attach images or files" title={`Attach images or files: ${LIMITS}. Or drop or paste them.`} className="size-[38px]" onClick={() => picker.current?.click()} />
           <input ref={picker} type="file" multiple hidden aria-hidden="true"

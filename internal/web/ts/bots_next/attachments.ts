@@ -174,14 +174,14 @@ function base64(name: string, file: Blob): Promise<string> {
   });
 }
 
-/** addFiles is have with what fits of incoming, and whether something did not. */
-export function addFiles(have: Picked[], incoming: Iterable<File>): { files: Picked[]; refused: boolean } {
+/** addFiles is have with what fits of incoming, and the names of the rest. */
+export function addFiles(have: Picked[], incoming: Iterable<File>): { files: Picked[]; refused: string[] } {
   const files = have.slice();
   let total = files.reduce((n, f) => n + f.size, 0);
-  let refused = false;
+  const refused: string[] = [];
   for (const f of incoming) {
     if (!f.size || f.size > MAX_FILE || files.length >= MAX_FILES || total + f.size > MAX_TOTAL) {
-      refused = true;
+      refused.push(f.name.trim() || "Unnamed file");
       continue;
     }
     total += f.size;

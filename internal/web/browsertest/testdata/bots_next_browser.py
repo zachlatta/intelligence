@@ -265,6 +265,20 @@ class App:
         self.ctx.close()
 
 
+def refused_files(browser):
+    """A batch can contain both accepted and refused files."""
+    for _, app, press in screens(browser):
+        picker = app.chat.locator("input[type=file]")
+        picker.set_input_files([{"name": f"note{i}.txt", "mimeType": "text/plain", "buffer": b"a"} for i in range(1, 11)])
+        alert = app.chat.locator("[data-composer] [role=alert]")
+        expect(alert).to_contain_text("note9.txt, note10.txt")
+        expect(alert).to_contain_text("8 files, 4 MiB each, 8 MiB total")
+        expect(app.chat.get_by_role("list", name="Attached files").locator("li")).to_have_count(8)
+        press(app.chat.get_by_role("button", name="Remove note8.txt"))
+        picker.set_input_files([{"name": "note9.txt", "mimeType": "text/plain", "buffer": b"a"}])
+        expect(alert).to_have_count(0)
+
+
 def sending(browser):
     app = App(browser, f"{ROOT}/chief")
     expect(app.row("Two things")).to_have_count(1)
