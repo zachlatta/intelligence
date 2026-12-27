@@ -409,7 +409,12 @@ func (r *rebaser) build(ctx context.Context) (bool, error) {
 		return false, ctx.Err()
 	}
 	fail := func(why string) (bool, error) {
-		out.Result, out.Output = GateFail, strings.TrimSpace(out.Output+"\n"+why)
+		// Only a successful command that violated the build rules needs
+		// a new verdict. Preserve startup errors and timeouts for retry.
+		if out.Result == GatePass {
+			out.Result = GateFail
+		}
+		out.Output = strings.TrimSpace(out.Output + "\n" + why)
 		return false, &BuildError{Command: r.list.Build, Outcome: out}
 	}
 	if out.Result != GatePass {
@@ -464,8 +469,14 @@ func landRebase(ctx context.Context, env []string, repo, scratch string, o *Land
 	}})
 	var failed *BuildError
 	switch {
-	case errors.As(err, &failed):
-		res.Outcome, res.Checks = LandChecksFailed, []GateOutcome{failed.Outcome}
+	case errors.As(err, &failed) && failed != nil:
+		res.Checks = []GateOutcome{failed.Outcome}
+		if failed.Outcome.Result == GateError || failed.Outcome.Result == GateTimeout {
+			res.Outcome = LandNotRun
+			res.Detail = fmt.Sprintf("the build did not complete (%s) before any push. Check the host and retry the land", failed.Outcome.Result)
+			return "", true, nil
+		}
+		res.Outcome = LandChecksFailed
 		res.Detail = fmt.Sprintf("building the built files again (%s) failed on %s rebased on %s (%s)", failed.Command, short(o.Sha), o.Branch, short(res.Base))
 		return "", true, nil
 	case err != nil:

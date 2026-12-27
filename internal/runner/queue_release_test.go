@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,7 +12,7 @@ import (
 )
 
 func releaseRig(t *testing.T, suite string) (*planRig, TrainHost) {
-	rules := ReleaseRules{Branch: "main", Lane: "shared", Hosts: []string{"builder"}, Watch: "3m", Schema: []string{"schema/", "models/*.py", "internal/db/migrations/", "*.go"}, Ancestors: []string{}, Compatibility: "test -n \"$INTELLIGENCE_LAND_RANGE\"", Preflight: "test -f README.md", Suite: suite, Docker: "test -f app.txt", CI: []string{"build"}, Conditional: map[string]string{"models/*.py": "python"}, Health: "service", BotStart: "worker", Post: []string{"smoke"}}
+	rules := ReleaseRules{Branch: "main", Lane: "shared", Hosts: []string{"builder"}, Watch: "3m", MigrationOrder: "timestamp", Migrations: []string{"schema/"}, Schema: []string{"models/*.py", "*.go"}, Ancestors: []string{}, Compatibility: "test -n \"$INTELLIGENCE_LAND_RANGE\"", Preflight: "test -f README.md", Suite: suite, Docker: "test -f app.txt", CI: []string{"build"}, Conditional: map[string]string{"models/*.py": "python"}, Health: "service", BotStart: "worker", Post: []string{"smoke"}}
 	b, _ := json.Marshal(rules)
 	g := newPlanRig(t, map[string]string{ReleaseFile: string(b), QueueFile: "mode land\nsolo login/ # identity\n", GatesFile: landGates})
 	for _, k := range []string{"receive.denyDeletes", "receive.denyNonFastForwards"} {
@@ -52,8 +53,20 @@ func TestReleaseExactGreen(t *testing.T) {
 		t.Error("pushed with missing protection")
 	}
 	gitT(t, g.remote, "config", "receive.denyDeletes", "true")
+	// A build can leave a hook in the shared repository.
+	hooks := filepath.Join(h.repo(), "hooks")
+	if err := os.MkdirAll(hooks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, h.repo(), "config", "core.hooksPath", hooks)
+	if err := os.WriteFile(filepath.Join(hooks, "pre-push"), []byte("#!/bin/sh\n: > hook-ran\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := h.Push(ctx, build, proof); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(h.repo(), "hook-ran")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("release ran the local hook")
 	}
 	if g.remoteMain() != build.Train.Tip || h.Push(ctx, build, proof) == nil {
 		t.Fatal("bad tip or repeated dispatch")
@@ -135,8 +148,8 @@ func TestReleaseSecondRepository(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(p.Checkout, "edited"), []byte("x"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if h.Push(t.Context(), b, p) == nil {
-		t.Fatal("dirty checkout")
+	if err := h.Push(t.Context(), b, p); !errors.Is(err, ErrTrainUnsent) {
+		t.Fatalf("dirty checkout: %v", err)
 	}
 	g.moveMain("remove rules", map[string]string{ReleaseFile: "{}"})
 	if _, err := h.Assemble(t.Context(), g.items); err == nil {
@@ -157,15 +170,139 @@ func TestReleaseRebuildAndSchema(t *testing.T) {
 		t.Fatal("stale build", got)
 	}
 	g.items = nil
-	g.signed("migration", map[string]string{"internal/db/migrations/20260101T0001_second.sql": "ALTER TABLE first DROP COLUMN id;"})
+	g.signed("migration", map[string]string{"schema/20260101T0001_second.sql": "ALTER TABLE first DROP COLUMN id;"})
 	b, err = h.Assemble(t.Context(), g.items)
 	if err != nil || len(b.Out) != 1 || b.Out[0].State != PlanSchema || b.Train.Tip != "" {
 		t.Fatalf("unsafe migration: %+v %v", b, err)
 	}
 	g.items = nil
-	g.signed("migration", map[string]string{"internal/db/migrations/20260101T0002_third.sql": "CREATE TABLE third (id int);"})
+	g.signed("migration", map[string]string{"schema/20260101T0002_third.sql": "CREATE TABLE third (id int);"})
 	b, err = h.Assemble(t.Context(), g.items)
 	if err != nil || !slices.ContainsFunc(b.Checks, func(c GateCheck) bool { return c.Name == "compatibility" }) {
 		t.Fatal("missing compatibility gate", err)
+	}
+}
+
+func TestReleaseIndependentLayout(t *testing.T) {
+	t.Parallel()
+	g, h := releaseRig(t, "true")
+	const file = "internal/db/migrations/20260101T0000_archive.sql"
+	g.signed("archive", map[string]string{file: "DROP TABLE archived;"})
+	b, err := h.Assemble(t.Context(), g.items)
+	if err != nil || len(b.Train.Items) != 1 || len(b.Train.Items[0].Migrations) != 0 ||
+		slices.ContainsFunc(b.Checks, func(c GateCheck) bool { return c.Name == "compatibility" }) {
+		t.Fatalf("inherited unrelated migration policy: %+v %v", b, err)
+	}
+	if got := gitT(t, h.repo(), "show", b.Train.Tip+":"+file); got != "DROP TABLE archived;" {
+		t.Fatal(got)
+	}
+}
+
+func TestReleaseRangeInverse(t *testing.T) {
+	t.Parallel()
+	t.Run("host failures still abort planning", func(t *testing.T) {
+		g := newBuildRig(t, nil)
+		env := withEnv(g.env(), EnvCheckEnvironment+"={")
+		r := rebaser{dir: g.clone, env: g.env(), buildEnv: env, list: LandList{Build: "true"}}
+		_, err := r.build(t.Context())
+		var failed *BuildError
+		if !errors.As(err, &failed) || failed == nil || failed.Outcome.Result != GateError || changeBuildFailed(err) {
+			t.Fatalf("invalid environment blamed on change: %v", err)
+		}
+		r.buildEnv, r.list.Build = g.env(), "exit 3"
+		_, err = r.build(t.Context())
+		if !changeBuildFailed(errors.Join(err, nil)) || changeBuildFailed(errors.Join(err, errors.New("checkout restoration failed"))) {
+			t.Fatalf("misclassified build or restoration failure: %v", err)
+		}
+		// A zero check deadline expires immediately, without waiting for a real build.
+		out := runCheck(t.Context(), g.env(), g.clone, GateCheck{Name: "build", Run: "true", Timeout: 0, Required: true})
+		if out.Result != GateTimeout || changeBuildFailed(&BuildError{Command: out.Run, Outcome: out}) {
+			t.Fatalf("timeout blamed on change: %+v", out)
+		}
+
+		base := g.remoteMain()
+		sha := g.commit(g.clone, "generated output", map[string]string{"dist/app.js": "changed"})
+		res := g.landEnv(sha, "", env, nil)
+		if res.Outcome != LandNotRun || checkResults(res) != "build:"+GateError || res.Pushed || g.remoteMain() != base || LandEvidenceProblem(res) != "" {
+			t.Fatalf("ordinary land lost the host error: %+v", res)
+		}
+	})
+	t.Run("later build removes an added output", func(t *testing.T) {
+		g, h := releaseRig(t, "true")
+		const build = "mkdir -p dist && git rm -q -f --ignore-unmatch dist/trigger && if test -f enabled && ! test -f disabled; then echo yes > dist/feature; else git rm -q -f --ignore-unmatch dist/feature; fi"
+		g.moveMain("build", map[string]string{LandListFile: testLandList + "#!build " + build + "\n"})
+		g.signed("add", map[string]string{"enabled": "yes", "dist/feature": "yes\n"})
+		g.signed("remove", map[string]string{"disabled": "yes", "dist/trigger": "rebuild"})
+		ctx := t.Context()
+		b, err := h.Assemble(ctx, g.items)
+		if err != nil || len(b.Train.Items) != 2 {
+			t.Fatalf("assembly: %+v %v", b, err)
+		}
+		if got := gitT(t, h.repo(), "ls-tree", "--name-only", b.Train.Tip, "--", "dist/feature"); got != "" {
+			t.Fatal("second build did not remove the first output")
+		}
+		p, err := h.Test(ctx, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Push(ctx, b, p); err != nil {
+			t.Fatal(err)
+		}
+		for i, want := range []string{"", "dist/feature"} {
+			back, err := h.TakeBack(ctx, b, b.Train.Items[i].RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := gitT(t, h.repo(), "ls-tree", "--name-only", back, "--", "dist/feature"); got != want {
+				t.Fatalf("inverse output %q, want %q", got, want)
+			}
+		}
+	})
+	for _, command := range []string{"", "#!build false\n", "#!build test -f enabled\n"} {
+		t.Run("unrebuildable change "+command, func(t *testing.T) {
+			g, h := releaseRig(t, "true")
+			g.moveMain("build", map[string]string{LandListFile: testLandList + command + "# policy\n"})
+			g.signed("broken", map[string]string{"enabled": "yes", "dist/app": "output"})
+			g.signed("other", map[string]string{"unrelated": "ok"})
+			b, err := h.Assemble(t.Context(), g.items)
+			if err != nil || len(b.Out) != 1 || b.Out[0].RunID != g.items[0].RunID || b.Out[0].State != PlanChanged ||
+				len(b.Train.Items) != 1 || b.Train.Items[0].RunID != g.items[1].RunID {
+				t.Fatalf("did not isolate bad build: %+v %v", b, err)
+			}
+		})
+	}
+	g, h := releaseRig(t, "true")
+	g.moveMain("build", map[string]string{LandListFile: testLandList + "#!build cat a b > dist/app\n", "a": "A", "b": "B", "dist/app": "AB"})
+	dir := t.TempDir()
+	gitT(t, dir, "clone", "-q", g.remote, ".")
+	gitT(t, dir, "checkout", "-qb", "side")
+	g.commit(dir, "source", map[string]string{"a": "X", "dist/app": "XB"})
+	gitT(t, dir, "checkout", "-q", "main")
+	g.commit(dir, "extra", map[string]string{"extra": "included"})
+	gitT(t, dir, "merge", "--no-edit", "side")
+	g.handOver(dir)
+	g.signed("other", map[string]string{"b": "Y", "dist/app": "AY"})
+	b, err := h.Assemble(t.Context(), g.items)
+	if err != nil || len(b.Train.Items) != 2 {
+		t.Fatalf("range assembly: %+v %v", b, err)
+	}
+	p, err := h.Test(t.Context(), b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Push(t.Context(), b, p); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"AY", "XB"} {
+		back, err := h.TakeBack(t.Context(), b, b.Train.Items[i].RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := gitT(t, h.repo(), "show", back+":dist/app"); got != want {
+			t.Fatalf("generated output %q, want %q", got, want)
+		}
+		if got := gitT(t, h.repo(), "ls-tree", "--name-only", back, "--", "extra"); (got == "") != (i == 0) {
+			t.Fatal("merge history restored incorrectly")
+		}
 	}
 }

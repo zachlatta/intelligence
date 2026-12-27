@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
 	"slices"
 	"strings"
 )
@@ -40,6 +39,9 @@ type QueueConfig struct {
 // ending in / is a folder and all in it; * matches within one name.
 func ParseQueueFile(src []byte) (QueueConfig, error) {
 	c := QueueConfig{Mode: QueueOff}
+	if len(src) > maxQueueConfig {
+		return c, errors.New("configuration exceeds byte limit")
+	}
 	for i, line := range strings.Split(string(src), "\n") {
 		said, why, _ := strings.Cut(line, "#")
 		f := strings.Fields(said)
@@ -59,8 +61,7 @@ func ParseQueueFile(src []byte) (QueueConfig, error) {
 			}
 			c.Mode = f[1]
 		case "solo":
-			p := strings.TrimSuffix(f[1], "/")
-			if _, err := path.Match(p, ""); err != nil || path.Clean("/"+p) != "/"+p || p == "" {
+			if !validRepoPattern(f[1]) {
 				return bad(fmt.Sprintf("%q is not a path in the repository", f[1]))
 			}
 			if why = strings.TrimSpace(why); why == "" {
@@ -95,11 +96,21 @@ func queueConfigAt(ctx context.Context, env []string, repo, base string) (QueueC
 	if _, err := git(ctx, env, repo, "cat-file", "-e", base+":"+QueueFile); err != nil {
 		return QueueConfig{Mode: QueueOff}, errNoQueueFile
 	}
-	src, err := gitBytes(ctx, env, repo, "show", base+":"+QueueFile)
+	src, err := configBlob(ctx, env, repo, base+":"+QueueFile)
 	if err != nil {
 		return QueueConfig{Mode: QueueOff}, err
 	}
 	return ParseQueueFile(src)
+}
+
+const maxQueueConfig = 64 << 10
+
+func configBlob(ctx context.Context, env []string, repo, object string) ([]byte, error) {
+	src, err := boundedBlob(ctx, env, repo, object, maxQueueConfig, errors.New("configuration exceeds byte limit"))
+	if err != nil {
+		return nil, err
+	}
+	return []byte(src), nil
 }
 
 // WorktreeQueueMode is the queue file's mode on origin's default branch, as dir's checkout last fetched it.

@@ -16,8 +16,15 @@ func TestQueueSoloCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	for group, paths := range map[string][]string{
+		"host":        {"internal/capacity/discover.go", "internal/probe/bpf_linux.go", "internal/probe/probe.go", "internal/resources/proc.go", "AGENTS.md"},
+		"owners":      {"internal/workflow/run_owner.go", "internal/workflow/decision_wake.go", "internal/workflow/askers.go"},
+		"transfer":    {"internal/workflow/devbox_return.go", "internal/workflow/live_checks.go", "internal/workflow/v2_instructions.go"},
+		"roles":       {"internal/db/accounts.go", "internal/db/db.go", "internal/db/pool.go"},
+		"mail":        {"internal/email/google.go", "internal/email/service.go", "internal/email/continuity.go"},
+		"mobile":      {"android/app/src/main/java/com/zachlatta/intelligence/WebViewConfigurator.kt", "android/app/src/main/java/com/zachlatta/intelligence/NotificationActions.kt", "android/app/src/main/java/com/zachlatta/intelligence/NotificationStreamService.kt"},
+		"runtime":     {"Dockerfile.runner", "internal/hygiene/hygiene.go", "internal/voicememo/service.go", "internal/promptcache/promptcache.go", "internal/web/pdw_settings.html", "internal/web/sw.js"},
 		"login":       {"internal/paseo/local.go", "internal/usage/switch.go", "internal/web/logins.go", "internal/subbroker/broker.go", "internal/workflow/devbox_logins.go", "internal/web/auth.go", "internal/accounts/accounts.go"},
-		"tokens":      {"internal/workflow/agent_token_grants.go", "internal/workflow/agent_token_cli.go", "internal/web/sql_tokens.go", "internal/bot/tokens.go", "internal/pdwtokens/pdwtokens.go"},
+		"tokens":      {"internal/workflow/agent_token_grants.go", "internal/workflow/agent_token_proposals.go", "internal/workflow/agent_token_cli.go", "internal/web/sql_tokens.go", "internal/bot/tokens.go", "internal/pdwtokens/pdwtokens.go"},
 		"gateway":     {"internal/gateway/gateway.go", "internal/gatewayauth/gatewayauth.go", "internal/hostclient/gatewayrelay.go", "internal/clientgw/clientgw.go", "internal/web/ts/lib/gatewaytokens.ts"},
 		"secrets":     {"internal/workflow/secrets.go", "internal/web/proxy_secrets.go", "internal/secretbroker/github.go", "internal/devboxsecrets/devboxsecrets.go", "internal/web/secret_broker.go"},
 		"credentials": {"internal/runtimeimage/store.go", "internal/paseo/commands.go", "internal/web/run_credentials.go", "internal/runcreds/runcreds.go", "internal/gitcredential/gitcredential.go", "internal/sandbox/credentials.go"},

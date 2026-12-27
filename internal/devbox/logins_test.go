@@ -1213,3 +1213,29 @@ func TestAnAgentOnABoxIsToldItHasNoLogins(t *testing.T) {
 		}
 	}
 }
+
+func TestDisabledTrainCannotStartReturn(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.allow("example/app")
+	f.landAfter("land")
+	id := f.running("/w/app")
+	f.exec("UPDATE workflow_runs SET step=2,paused_at=now() WHERE id=$1", id)
+	ctx := workflow.WithCallerAgentID(t.Context(), "orch-1")
+	before := f.text("SELECT count(*)::text FROM commands")
+	if _, err := f.eng.MoveRun(ctx, loginsBox, id, workflow.Move{Move: "land", Train: true}); err == nil {
+		t.Fatal("disabled train accepted")
+	}
+	if got := f.text("SELECT count(*)::text FROM commands"); got != before {
+		t.Fatal("unexpected host command")
+	}
+	if f.text("SELECT (burst_barred='' AND paused_at IS NOT NULL AND step=2)::text FROM workflow_runs WHERE id=$1", id) != "true" {
+		t.Fatal("run moved or resumed")
+	}
+	if _, err := f.eng.MoveRun(ctx, loginsBox, id, workflow.Move{Move: "land"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.text("SELECT burst_barred FROM workflow_runs WHERE id=$1", id) != "landing" {
+		t.Fatal("ordinary land did not start the return")
+	}
+}

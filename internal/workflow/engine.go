@@ -1837,8 +1837,13 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		if r.Host != host {
 			return ErrNotFound
 		}
-		if m.Train && (m.Move != "land" || r.Status != Running || !onLandStep(r)) {
-			return conflict("A train needs an active land step.")
+		if m.Train {
+			// No ordinary move, wake or branch transfer precedes authorization.
+			if m.Move != "land" || m.Paused || r.Status != Running || !onLandStep(r) {
+				return conflict("A train needs an active land step.")
+			}
+			msg, err = e.handToTrain(ctx, tx, r, m)
+			return err
 		}
 		if r.Status == Stalled {
 			// Move validation below shares this transaction: an invalid move rolls
@@ -2210,8 +2215,8 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	}
 	switch m.Move {
 	case "next", "skip", "done", "back":
-		// A V2 run does not leave its land step while its land is in flight (land.go).
-		if err := refuseLeavingLand(ctx, tx, r); err != nil {
+		// A failed train can go back for a fresh sign-off.
+		if err := refuseLeavingLand(ctx, tx, r, m.Move); err != nil {
 			return "", err
 		}
 		// A V2 run's agents as it leaves a work step: none of them may review the work (gates.go).

@@ -56,12 +56,30 @@ func TestQueueBotReplacement(t *testing.T) {
 	key := keyOf(t, g.h, "host-1")
 	_, turn, _ := setupBotWithSession(t, g.h, key, "gardener", "gardener", g.wf, []string{"input"}, "7d")
 	_, _, _ = setupBotWithSession(t, g.h, key, "florist", "florist", g.wf, []string{"input"}, "7d")
-	body := `{"repo":"` + queueRepo + `","stopBotSlugs":["florist"]}`
+	body := `{"repo":"` + queueRepo + `","stopBotSlugs":["florist"],"reorderBotSlugs":["florist"]}`
 	if rec := call(t, g.h, http.MethodPost, "/api/queue/settings", body, sameOriginFetch); rec.Code != 200 {
 		t.Fatal(rec.Body)
 	}
+	old := g.one("SELECT id::text FROM bots WHERE slug='florist'")
 	g.exec("UPDATE bots SET slug='retired' WHERE slug='florist'")
 	g.exec("UPDATE bots SET slug='florist' WHERE slug='gardener'")
+	for _, names := range []string{"stopBotSlugs", "reorderBotSlugs"} {
+		stale := `{"repo":"` + queueRepo + `","mode":"off","botIds":{"florist":"` + old + `"},"` + names + `":["florist"]}`
+		if rec := call(t, g.h, http.MethodPost, "/api/queue/settings", stale, sameOriginFetch); rec.Code != http.StatusConflict {
+			t.Fatalf("stale %s accepted: %d %s", names, rec.Code, rec.Body)
+		}
+	}
+	legacy := `{"repo":"` + queueRepo + `","mode":"off","stopBotSlugs":["florist"],"reorderBotSlugs":["florist"]}`
+	if rec := call(t, g.h, http.MethodPost, "/api/queue/settings", legacy, sameOriginFetch); rec.Code != http.StatusConflict {
+		t.Fatal("cached form without displayed identities reassigned grants")
+	}
+	mode := `{"repo":"` + queueRepo + `","mode":"off"}`
+	if rec := call(t, g.h, http.MethodPost, "/api/queue/settings", mode, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatal(rec.Body)
+	}
+	if g.one("SELECT (stop_bot_ids=ARRAY[$1::text] AND reorder_bot_ids=ARRAY[$1::text])::text FROM repo_queue_settings", old) != "true" {
+		t.Fatal("mode save changed bot identities")
+	}
 	if code, _ := queuePost(t, g, "host-1", turn, "stop", `{"repo":"`+queueRepo+`"}`); code != http.StatusForbidden {
 		t.Errorf("replacement got %d", code)
 	}

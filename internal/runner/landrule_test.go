@@ -224,10 +224,16 @@ func TestCheckLandNeedsARebasedCommit(t *testing.T) {
 
 func TestParseLandList(t *testing.T) {
 	t.Parallel()
-	for _, bad := range []string{"risky core/\n", "risk\n", "built dist/ words\n", "risk ../x\n", "risk [\n"} {
+	for _, bad := range []string{"risky core/\n", "risk\n", "built dist/ words\n", "risk ../x\n", "risk [\n",
+		"risk internal/db/migrations/ accounts/\n", "risk schema/ some/table\n", "risk schema/ [\n",
+	} {
 		if _, err := ParseLandList([]byte(bad)); err == nil {
 			t.Errorf("%q parsed", bad)
 		}
+	}
+	l, err := ParseLandList([]byte("risk schema/ account*\n"))
+	if err != nil || !l.risky("schema/change.sql", func() string { return "ALTER TABLE accounts ADD note text;" }) {
+		t.Fatalf("table wildcard did not request review: %v", err)
 	}
 }
 

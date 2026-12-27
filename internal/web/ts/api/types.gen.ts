@@ -1145,6 +1145,11 @@ export interface QueueSettingsChange {
   mode?: string | null;
   stopBotSlugs?: string[] | null;
   reorderBotSlugs?: string[] | null;
+  botIds?: Record<string, string>;
+  resolveLease?: string;
+  observedTip?: string;
+  sendersDrained?: boolean;
+  resolution?: string;
 }
 
 export interface SaveDevboxMaxActiveRequest {

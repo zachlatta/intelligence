@@ -344,7 +344,10 @@ func signoffCovers(ctx context.Context, tx pgx.Tx, r run, i int, covers func(str
 // stands.
 func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
 	if m.Train {
-		return e.handToTrain(ctx, tx, r, m)
+		return "", conflict("A train requires an explicit handover.")
+	}
+	if msg, status, err := trainStanding(ctx, tx, r); status != "" || err != nil {
+		return msg, err
 	}
 	if r.Runtime != RuntimeContainer {
 		return e.landV1(ctx, tx, r, m) // land_rule.go: its worker pushes
@@ -451,7 +454,14 @@ func landedMessage(r run, q landRequest) string {
 }
 
 // refuseLeavingLand refuses leaving r's land step while its land is in flight.
-func refuseLeavingLand(ctx context.Context, tx pgx.Tx, r run) error {
+func refuseLeavingLand(ctx context.Context, tx pgx.Tx, r run, move string) error {
+	msg, status, err := trainStanding(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	if status == verifyVerifying || status == verifyFailed && move != "back" {
+		return conflict("%s", msg)
+	}
 	if !landApplies(r) {
 		return nil
 	}
@@ -548,10 +558,19 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, fmt.Sprintf("land:%d:%s", account, repo)); err != nil {
 		return err
 	}
+	k := queueRepo{account, repo}
+	a, bound := e.trains[k]
+	var lane *string
+	if bound {
+		if busy, err := e.landBusy(ctx, tx, k, a.host.Rules.Lane); err != nil || busy {
+			return err
+		}
+		lane = &a.host.Rules.Lane
+	}
 	at := e.Now()
 	// A lease past its expiry is over: its request did not finish in time.
 	expired, err := tx.Query(ctx, `UPDATE repo_land_leases SET released_at = $3
-		WHERE account_id = $1 AND repo = $2 AND train_id IS NULL AND released_at IS NULL AND expires_at <= $3 RETURNING id::text`, account, repo, at)
+		WHERE account_id = $1 AND repo = $2 AND train_id IS NULL AND worker_run_id IS NULL AND release_lane IS NULL AND released_at IS NULL AND expires_at <= $3 RETURNING id::text`, account, repo, at)
 	if err != nil {
 		return err
 	}
@@ -593,8 +612,8 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 			continue
 		}
 		var lease string
-		if err := tx.QueryRow(ctx, `INSERT INTO repo_land_leases (account_id, repo, run_id, acquired_at, expires_at)
-			VALUES ($1, $2, $3, $4, $5) RETURNING id::text`, account, repo, q.RunID, at, at.Add(landTTL)).Scan(&lease); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO repo_land_leases (account_id, repo, run_id, acquired_at, expires_at, release_lane)
+			VALUES ($1, $2, $3, $4, $5, $6) RETURNING id::text`, account, repo, q.RunID, at, at.Add(landTTL), lane).Scan(&lease); err != nil {
 			return err
 		}
 		// The land is bound to the run's container generation and repository: a host whose container
@@ -679,7 +698,8 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 			l = res.RunContainer.Land
 		}
 		v := judgeLand(c, q, args, l)
-		if q.LeaseID != nil && !v.holdLease {
+		_, bound := e.trains[queueRepo{account, repo}]
+		if q.LeaseID != nil && !v.holdLease && !(bound && v.status == landUncertain) {
 			if _, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at = $2 WHERE id = $1 AND released_at IS NULL`, *q.LeaseID, at); err != nil {
 				return err
 			}

@@ -433,7 +433,7 @@ func (cfg GatesConfig) smokeChecks() []GateCheck {
 func gatesConfigAt(ctx context.Context, env []string, repo, sha string) (GatesConfig, string, error) {
 	cfg := GatesConfig{RebaseRecheck: RecheckAlways}
 	if _, err := git(ctx, env, repo, "cat-file", "-e", sha+":"+GatesFile); err == nil {
-		src, err := gitBytes(ctx, env, repo, "show", sha+":"+GatesFile)
+		src, err := configBlob(ctx, env, repo, sha+":"+GatesFile)
 		if err != nil {
 			return cfg, "", err
 		}
@@ -444,7 +444,7 @@ func gatesConfigAt(ctx context.Context, env []string, repo, sha string) (GatesCo
 		return cfg, GatesFile, nil
 	}
 	if _, err := git(ctx, env, repo, "cat-file", "-e", sha+":"+gatesAgents); err == nil {
-		src, err := gitBytes(ctx, env, repo, "show", sha+":"+gatesAgents)
+		src, err := configBlob(ctx, env, repo, sha+":"+gatesAgents)
 		if err != nil {
 			return cfg, "", err
 		}

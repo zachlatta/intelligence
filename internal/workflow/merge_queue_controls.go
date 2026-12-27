@@ -154,6 +154,9 @@ func (e *Engine) changeQueue(ctx context.Context, k queueRepo, a QueueActor, act
 			return err
 		}
 		summary := map[string]any{"by": a.name()}
+		if action == "merge_queue.resolve_lease" {
+			summary["resolution"] = text
+		}
 		if a.BotID != "" {
 			summary["bot_id"] = a.BotID
 		}
@@ -269,10 +272,16 @@ func (e *Engine) putFirst(ctx context.Context, a QueueActor, runID string) error
 
 // QueueSettingsChange is what the owner sets for a repository's queue; nil leaves a field as it is.
 type QueueSettingsChange struct {
-	Repo            string    `json:"repo"`
-	Mode            *string   `json:"mode,omitempty"`
-	StopBotSlugs    *[]string `json:"stopBotSlugs,omitempty"`
-	ReorderBotSlugs *[]string `json:"reorderBotSlugs,omitempty"`
+	Repo            string            `json:"repo"`
+	Mode            *string           `json:"mode,omitempty"`
+	StopBotSlugs    *[]string         `json:"stopBotSlugs,omitempty"`
+	ReorderBotSlugs *[]string         `json:"reorderBotSlugs,omitempty"`
+	BotIDs          map[string]string `json:"botIds,omitempty" tstype:"Record<string, string>"`
+	// Recovery is a separate owner decision. It never restarts the queue.
+	ResolveLease   string `json:"resolveLease,omitempty"`
+	ObservedTip    string `json:"observedTip,omitempty"`
+	SendersDrained bool   `json:"sendersDrained,omitempty"`
+	Resolution     string `json:"resolution,omitempty"`
 }
 
 // SetQueue saves the owner's choices for a queue. No bot may: the lists say what bots may do.
@@ -282,6 +291,9 @@ func (e *Engine) SetQueue(ctx context.Context, a QueueActor, c QueueSettingsChan
 	}
 	if !queueRepoRe.MatchString(c.Repo) {
 		return ErrNotFound
+	}
+	if c.ResolveLease != "" || c.ObservedTip != "" || c.SendersDrained || c.Resolution != "" {
+		return e.resolveLandLease(ctx, a, c)
 	}
 	if c.Mode == nil && c.StopBotSlugs == nil && c.ReorderBotSlugs == nil {
 		return bad("nothing to change: send mode, stopBotSlugs or reorderBotSlugs")
@@ -310,6 +322,11 @@ func (e *Engine) SetQueue(ctx context.Context, a QueueActor, c QueueSettingsChan
 				}
 				if err != nil {
 					return err
+				}
+				// A form edits grants against the identities it displayed. A
+				// standalone owner API request may explicitly name a new grant.
+				if (c.Mode != nil || c.BotIDs != nil) && c.BotIDs[slug] != id {
+					return conflict("Bot identities changed. Reload the queue settings before saving.")
 				}
 				ids[i] = append(ids[i], id)
 			}

@@ -20,7 +20,8 @@ import (
 // The merge queue's planner (README, Merge queue). A host puts a repository's signed changes together
 // in trains, in a copy of the repository of its own: each change's commits rebased on the ones before
 // it, compared with what was signed, its migrations put in order, and taken back again to see that it
-// can be. It pushes nothing: the copy has no remote, and nothing here runs a repository's code.
+// can be. It pushes nothing. Shadow planning never runs the repository's code.
+// A release also exercises its pinned rebuild instructions in disposable worktrees.
 //
 // A run's checkout is never touched, and neither is the repository's own checkout on the host.
 
@@ -197,7 +198,10 @@ type PlanOptions struct {
 	Bundle func(ctx context.Context, id string) (string, error) // brings a bundle, as a file
 	Rebase Rebaser                                              // nil: rebaseChange
 
-	schema   []string                                                                              // additional paths requiring isolated compatibility checks on release
+	migrationOrder string
+	migrations     []string // literal migration directories on the pinned base
+	schema         []string // additional paths requiring isolated compatibility checks on release
+
 	takeBack func(ctx context.Context, env []string, repo, tip, from, to string) ([]string, error) // tests; nil: revertConflicts
 }
 
@@ -369,8 +373,18 @@ func (p *planner) plan(ctx context.Context) error {
 			return err
 		}
 		if stuck != "" {
-			// The train is put together again without it: it goes alone, at its own place in the line.
-			why := "taking it back from a train with the others conflicts in " + listed(files, 5)
+			why := errUnsafeInverse.Error()
+			if len(files) != 0 {
+				why = "taking it back from a train with the others conflicts in " + listed(files, 5)
+			}
+			if len(cars) == 1 {
+				// Even alone it cannot be safely undone. Reconsider the
+				// remaining changes against the unchanged base.
+				p.res.Out = append(p.res.Out, PlanOutcome{RunID: stuck, Sha: cars[0].Sha, State: PlanChanged, Why: why})
+				line = slices.DeleteFunc(line, func(w waiting) bool { return w.RunID == stuck })
+				p.step("take_back", n, false, "excluded %s: %s", short(stuck), why)
+				continue
+			}
 			for i := range line {
 				if line[i].RunID == stuck {
 					line[i].solo = why
@@ -453,6 +467,18 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 	if w.base, err = git(ctx, p.env, p.repo, "merge-base", p.base, it.Sha); err != nil {
 		return out(PlanChanged, "the signed commit %s shares no history with %s", short(it.Sha), p.q.Branch)
 	}
+	if w.files, err = changedPaths(ctx, p.env, p.repo, w.base, it.Sha); err != nil {
+		return w, nil, err
+	}
+	// Bound expanded migrations before asking Git for the signed patch.
+	policy := migrationPolicy{roots: p.o.migrations, schema: p.o.schema, orderName: p.o.migrationOrder}
+	breaks, keeps, err := policy.screen(ctx, p.env, p.repo, w.base, it.Sha, w.files, false)
+	if err != nil {
+		return w, nil, err
+	}
+	if breaks != "" {
+		return out(PlanSchema, "%s", breaks)
+	}
 	if len(it.Patch) > 0 {
 		signedOn := it.Base
 		if _, err := git(ctx, p.env, p.repo, "merge-base", "--is-ancestor", signedOn, it.Sha); err != nil || !shaRE.MatchString(signedOn) {
@@ -466,23 +492,13 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 			return out(PlanEdited, "it is not the change that was signed: %s", why)
 		}
 	}
-	if w.files, err = changedPaths(ctx, p.env, p.repo, w.base, it.Sha); err != nil {
-		return w, nil, err
-	}
 	if len(w.files) == 0 {
 		return out(PlanOnMain, "%s has all of it", p.q.Branch)
-	}
-	breaks, keeps, err := changeMigrations(ctx, p.env, p.repo, w.base, it.Sha)
-	if err != nil {
-		return w, nil, err
-	}
-	if breaks != "" {
-		return out(PlanSchema, "%s", breaks)
 	}
 	switch paths := p.cfg.soloWhy(w.files); {
 	case it.SoloWhy != "":
 		w.solo = "its owner asked: " + it.SoloWhy
-	case matchesAny(p.o.schema, w.files):
+	case len(p.o.migrations) > 0 && policy.sensitive(w.files):
 		w.solo = "schema compatibility check"
 	case paths != "":
 		w.solo = paths
@@ -571,21 +587,50 @@ func (p *planner) couple(ctx context.Context, onto string, w waiting) (PlanOutco
 	}
 	r, err := p.o.Rebase(ctx, p.env, p.work, w.Sha, onto)
 	if err != nil {
+		if len(p.o.migrations) > 0 && changeBuildFailed(err) {
+			return refuse(PlanChanged, "cannot rebuild the change's generated files")
+		}
 		return o, fmt.Errorf("putting %s on %s: %w", short(w.Sha), short(onto), err)
 	}
 	if len(r.Conflicts) > 0 {
 		o.Files = clipPaths(r.Conflicts)
 		return refuse(PlanConflict, "")
 	}
-	if same, err := changedPaths(ctx, p.env, p.repo, onto, r.Head); err != nil {
+	rebased, err := changedPaths(ctx, p.env, p.repo, onto, r.Head)
+	if err != nil {
 		return o, err
-	} else if len(same) == 0 {
+	}
+	if len(rebased) == 0 {
 		return refuse(PlanOnMain, p.q.Branch+", or the train before it, has all of it from other commits")
 	}
-	if o.Tip, o.Migrations, err = orderMigrations(ctx, p.env, p.work, onto, r.Head, p.o.Now()); err != nil {
-		return o, err
+	// Rebuilding can introduce files. Bound those too before renameIn reads
+	// the worktree, then verify the final range after any renames.
+	policy := migrationPolicy{roots: p.o.migrations, schema: p.o.schema, orderName: p.o.migrationOrder}
+	if r.Head != w.Sha && policy.sensitive(rebased) {
+		if why, _, err := policy.screen(ctx, p.env, p.repo, onto, r.Head, rebased, false); err != nil {
+			return o, err
+		} else if why != "" {
+			return refuse(PlanSchema, why)
+		}
 	}
-	c, err := CheckLand(ctx, p.env, p.repo, LandQuery{Approved: w.Sha, Head: o.Tip, Base: onto, Repo: path.Base(strings.TrimSuffix(strings.TrimRight(p.q.Remote, "/"), ".git"))})
+	o.Tip = r.Head
+	if len(policy.roots) == 0 {
+		if o.Tip, o.Migrations, err = orderMigrations(ctx, p.env, p.work, onto, r.Head, p.o.Now()); err != nil {
+			return o, err
+		}
+	}
+	if o.Tip != r.Head {
+		rebased, err = changedPaths(ctx, p.env, p.repo, onto, o.Tip)
+		if err != nil {
+			return o, err
+		}
+	}
+	if why, _, err := policy.screen(ctx, p.env, p.repo, onto, o.Tip, rebased, true); err != nil {
+		return o, err
+	} else if why != "" {
+		return refuse(PlanSchema, why)
+	}
+	c, err := CheckLand(ctx, p.env, p.repo, LandQuery{exactNames: len(policy.roots) > 0, Approved: w.Sha, Head: o.Tip, Base: onto, Repo: path.Base(strings.TrimSuffix(strings.TrimRight(p.q.Remote, "/"), ".git"))})
 	if err != nil {
 		return o, err
 	}
@@ -603,21 +648,32 @@ func (p *planner) couple(ctx context.Context, onto string, w waiting) (PlanOutco
 	return o, err
 }
 
-// cannotTakeBack is the first change of a train of several that does not come out of it again without a
-// conflict, and in which files. A change is taken back whole, as git revert of its commits would, but
-// its migrations stay, since the database ran them; and nobody reads a built or uncounted file (the
-// README, the release notes) to say whether the change works.
+// Release plans use the same whole-range inverse as recovery. Shadow
+// planning retains its conflict estimate and never executes a build.
 func (p *planner) cannotTakeBack(ctx context.Context, cars []PlanOutcome) (string, []string, error) {
-	if len(cars) < 2 {
+	if len(cars) == 0 || len(cars) == 1 && len(p.o.migrations) == 0 {
 		return "", nil, nil
 	}
 	tip := cars[len(cars)-1].Tip
 	for _, c := range cars {
+		if len(p.o.migrations) > 0 {
+			_, conflicts, err := inverseRange(ctx, p.env, p.repo, p.o.Dir, p.base, tip, c.Base, c.Tip, migrationPolicy{roots: p.o.migrations, schema: p.o.schema, orderName: p.o.migrationOrder})
+			if errors.Is(err, errUnsafeInverse) || changeBuildFailed(err) {
+				return c.RunID, nil, nil
+			}
+			if err != nil {
+				return "", nil, err
+			}
+			if len(conflicts) > 0 {
+				return c.RunID, conflicts, nil
+			}
+			continue
+		}
 		files, err := p.o.takeBack(ctx, p.env, p.repo, tip, c.Base, c.Tip)
 		if err != nil {
 			return "", nil, err
 		}
-		files = slices.DeleteFunc(files, func(f string) bool { return strings.HasPrefix(f, migrationsDir) || !p.list.counted(f) })
+		files = slices.DeleteFunc(files, func(f string) bool { return (migrationPolicy{}).migration(f) || !p.list.counted(f) })
 		if len(files) > 0 {
 			return c.RunID, files, nil
 		}

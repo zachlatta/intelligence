@@ -150,6 +150,13 @@ func TestTheLiveVersionRunsOnTheMigrationsThePlanTakes(t *testing.T) {
 		{`ALTER TABLE beds DROP CONSTRAINT beds_size_check, ADD CONSTRAINT beds_size_check CHECK (size >= -1)`, true, false},
 		{`CREATE OR REPLACE FUNCTION bed_name(n int) RETURNS text LANGUAGE sql AS $$ SELECT name || '' FROM beds WHERE id = n $$`, true, false},
 		{`DO $$ BEGIN CREATE TABLE pots (id int); END $$`, true, false},
+		{`ALTER TABLE beds ADD "current_user" text NOT NULL DEFAULT 'n' CHECK (current_user IN ('n'))`, false, false},
+		{`ALTER TABLE beds ADD "current_user" text NOT NULL DEFAULT 'n' CHECK ("current_user" IN ('n'))`, true, true},
+		{`ALTER TABLE beds ADD soil text NOT NULL DEFAULT E'\n' CHECK (soil IN ('n'))`, false, false},
+		{`ALTER TABLE beds ADD soil text NOT NULL DEFAULT E'\156' CHECK (soil IN ('156'))`, false, false},
+		{`ALTER TABLE beds ADD soil text NOT NULL DEFAULT E'\x6e' CHECK (soil IN ('x6e'))`, false, false},
+		{`ALTER TABLE beds ADD plot int DEFAULT 1 REFERENCES plots(id) ON DELETE SET NULL`, false, false},
+		{`ALTER TABLE beds ADD plot int DEFAULT NULL REFERENCES plots(id) ON DELETE SET NULL`, true, true},
 		{`ALTER TABLE beds ADD COLUMN soil text NOT NULL`, false, false},
 		{`ALTER TABLE beds ADD COLUMN soil text CHECK (soil IS NOT NULL)`, false, false},
 		{`ALTER TABLE beds ADD COLUMN soil text DEFAULT 'loam' CHECK (soil IN ('clay', 'sand'))`, false, false},
@@ -239,5 +246,119 @@ func TestTrainPriorLandContract(t *testing.T) {
 	}
 	if f.text("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL AND run_id IS NOT NULL") != "0" {
 		t.Fatal("run got write authority")
+	}
+}
+
+func TestMigrationProtectsOldWrites(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	for _, tt := range []struct{ setup, migration, write string }{
+		{
+			`CREATE TABLE beds(id int PRIMARY KEY); INSERT INTO beds VALUES (1)`,
+			`CREATE TABLE b(a int NOT NULL REFERENCES beds(id) ON DELETE SET NULL); INSERT INTO b VALUES(1)`,
+			`DELETE FROM beds WHERE id=1`,
+		},
+		{
+			`CREATE TABLE beds(id int PRIMARY KEY); INSERT INTO beds VALUES (1)`,
+			`CREATE TABLE b(a int REFERENCES beds(id) ON DELETE SET NULL);
+			 CREATE UNIQUE INDEX ON b(a);
+			 CREATE TABLE c(k int REFERENCES b(a) ON DELETE CASCADE);
+			 INSERT INTO b VALUES (1); INSERT INTO c VALUES (1)`,
+			`DELETE FROM beds WHERE id=1`,
+		},
+		{
+			`CREATE TABLE beds(id int PRIMARY KEY); INSERT INTO beds VALUES (1)`,
+			`CREATE TABLE b(a int REFERENCES beds(id) ON DELETE CASCADE); INSERT INTO b VALUES(1)`,
+			`UPDATE beds SET id=2 WHERE id=1`,
+		},
+		{
+			`CREATE TABLE beds(id int PRIMARY KEY); INSERT INTO beds VALUES (1)`,
+			`CREATE TABLE b(a int REFERENCES beds(id) ON DELETE CASCADE);
+			 CREATE VIEW seed_b AS SELECT a FROM b; INSERT INTO seed_b VALUES (1)`,
+			`UPDATE beds SET id=2 WHERE id=1`,
+		},
+		{
+			`CREATE TABLE x(id int)`,
+			`CREATE INDEX ON x ((id ^ 1000))`,
+			`INSERT INTO x VALUES (10)`,
+		},
+	} {
+		tx, err := d.Owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{tt.setup, tt.migration} {
+			if _, err := tx.Exec(ctx, stmt); err != nil {
+				_ = tx.Rollback(ctx)
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		_, writeErr := tx.Exec(ctx, tt.write)
+		_ = tx.Rollback(ctx)
+		if why, _ := runner.MigrationProblems(tt.migration); why == "" || writeErr == nil {
+			t.Errorf("%s: old write error %v, reader %q", tt.migration, writeErr, why)
+		}
+	}
+}
+
+func TestMigrationRejectsDefaultWithSideEffects(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	tx, err := d.Owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	const migration = `CREATE TABLE foo(a int DEFAULT 1 + pg_temp.opaque()); INSERT INTO foo DEFAULT VALUES;`
+	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE observations(n int);
+		CREATE FUNCTION pg_temp.opaque() RETURNS int LANGUAGE sql AS $$
+			INSERT INTO observations VALUES(1) RETURNING n
+		$$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, migration); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := tx.QueryRow(ctx, "SELECT count(*) FROM observations").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if why, _ := runner.MigrationProblems(migration); n != 1 || why == "" {
+		t.Errorf("default wrote %d rows, reader %q", n, why)
+	}
+}
+
+func TestMigrationRejectsIndirectEffects(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	const overload = `CREATE FUNCTION btrim(int) RETURNS void LANGUAGE SQL AS $$DELETE FROM beds$$;`
+	const use = `CREATE TABLE sample(a int CHECK ((btrim(a) IS NULL) IN (TRUE, FALSE)));
+		INSERT INTO sample VALUES (1);`
+	for _, tt := range []struct{ base, migration string }{
+		{"", overload + use},
+		{overload, use},
+		{"", `CREATE TABLE scratch(id int); ALTER TABLE scratch ADD size int; DROP TABLE scratch;
+			CREATE VIEW scratch AS SELECT size FROM beds; UPDATE scratch SET size = 0;`},
+	} {
+		tx, err := d.Owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		func() {
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, err := tx.Exec(ctx, "CREATE TABLE beds(id int PRIMARY KEY, size int); INSERT INTO beds VALUES (1,7);"+tt.base); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(ctx, tt.migration); err != nil {
+				t.Fatal(err)
+			}
+			var n int
+			if err := tx.QueryRow(ctx, "SELECT count(*) FROM beds WHERE id=1 AND size=7").Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if why, _ := runner.MigrationProblems(tt.migration); n != 0 || why == "" {
+				t.Errorf("%s: untouched sentinel count %d, reader %q", tt.migration, n, why)
+			}
+		}()
 	}
 }

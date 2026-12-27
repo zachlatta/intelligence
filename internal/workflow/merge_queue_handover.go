@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -15,10 +16,13 @@ import (
 // in-process fixtures supply it. In particular there is no environment
 // switch, grant API, or client command that can construct it.
 type trainAuthority struct {
-	host  runner.TrainHost
-	since time.Time
-	head  func(context.Context, string) string                   // clean checkout, empty if unknown
-	probe func(context.Context, string, string) (string, string) // observed commit and verdict
+	workers  *sync.WaitGroup
+	lifetime context.Context // service lifetime, independent of a reconciliation pass
+	observe  func(context.Context, string, string) trainSample
+	host     runner.TrainHost
+	since    time.Time
+	head     func(context.Context, string) string                   // clean checkout, empty if unknown
+	probe    func(context.Context, string, string) (string, string) // observed commit and verdict
 }
 
 type handover struct {
@@ -65,6 +69,11 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, r run, m Move) (str
 	} else if m.Change == nil || m.Change.Head != h.Item.Sha {
 		return "", conflict("Hand over the signed checkout.")
 	}
+	if msg, status, err := trainStanding(ctx, tx, r); err != nil {
+		return "", err
+	} else if status != "" {
+		return "", conflict("%s", msg)
+	}
 	if old, err := latestLandRequest(ctx, tx, r.ID); err != nil {
 		return "", err
 	} else if old != nil && old.open() {
@@ -92,7 +101,7 @@ func queueEnabled(ctx context.Context, tx pgx.Tx, k queueRepo) error {
 // again during dispatch. A hold release, wake or approval creates no request.
 func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo, r run, line []queueChange) (handover, error) {
 	h := handover{Step: r.Step, Host: r.Host, Runtime: r.Runtime, Orchestrator: r.Orchestrator, Since: a.since.UTC()}
-	if a.since.IsZero() || a.head == nil || a.probe == nil || !onLandStep(r) || r.Status != Running || r.Def.Steps[r.Step].Kind != KindStep {
+	if a.since.IsZero() || a.workers == nil || a.lifetime == nil || a.observe == nil || a.head == nil || a.probe == nil || !onLandStep(r) || r.Status != Running || r.Def.Steps[r.Step].Kind != KindStep {
 		return h, conflict("No active landing step.")
 	}
 	for _, c := range line {
@@ -170,7 +179,7 @@ func (e *Engine) recheckTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (
  SELECT 1 FROM repo_merge_trains m WHERE id=$1 AND account_id=$2 AND repo=$3 AND mode='land' AND state='releasing'
  AND base_sha=$4 AND tip_sha=$5 AND release_lane=$6 AND host=$7
- AND (release_phase='ready' OR (release_phase='pushing' AND release_lease=$8 AND release_until>$9))
+ AND (release_phase='ready' OR (release_phase='reserved' AND release_lease=$8 AND release_until>$9))
  AND (SELECT count(*) FROM repo_merge_train_items WHERE train_id=m.id)=$10
  AND (SELECT count(*) FROM repo_land_requests WHERE train_id=m.id AND status='landing')=$10)`,
 		t.ID, k.account, k.repo, b.Train.Base, b.Train.Tip, b.Rules.Lane, b.Host, t.Lease, e.Now(), len(b.Train.Items)).Scan(&matches); err != nil {

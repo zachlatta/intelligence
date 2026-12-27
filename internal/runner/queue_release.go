@@ -22,6 +22,8 @@ const ReleaseFile = ".intelligence/release.json"
 type ReleaseRules struct {
 	Branch, Lane, Watch                     string
 	Hosts, Schema, Ancestors                []string
+	MigrationOrder                          string   // timestamp or timestamp-legacy
+	Migrations                              []string // literal roots containing timestamped SQL migrations
 	Preflight, Suite, Docker, Compatibility string
 	CI                                      []string
 	Conditional                             map[string]string
@@ -92,6 +94,18 @@ func (h TrainHost) Current(ctx context.Context) (string, error) {
 	return tip.Commit, nil
 }
 
+func (r ReleaseRules) validMigrations() bool {
+	if len(r.Migrations) == 0 || r.MigrationOrder != "timestamp" && r.MigrationOrder != "timestamp-legacy" {
+		return false
+	}
+	for _, p := range r.Migrations {
+		if !validRepoPattern(p) || !strings.HasSuffix(p, "/") {
+			return false
+		}
+	}
+	return true
+}
+
 func (h TrainHost) policy(ctx context.Context, base string) error {
 	r := h.Rules
 	watch, err := time.ParseDuration(r.Watch)
@@ -99,8 +113,19 @@ func (h TrainHost) policy(ctx context.Context, base string) error {
 		return errors.New("incomplete release policy")
 	}
 	fields := []string{r.Lane, r.Preflight, r.Suite, r.Docker, r.Compatibility, r.Health, r.BotStart}
+	if !r.validMigrations() {
+		return errors.New("migration roots require literal directories and a known order")
+	}
+	for _, p := range r.Schema {
+		if !validRepoPattern(p) {
+			return errors.New("invalid schema pattern")
+		}
+	}
 	for p, name := range r.Conditional {
-		fields = append(fields, p, name)
+		if !validRepoPattern(p) {
+			return errors.New("invalid conditional pattern")
+		}
+		fields = append(fields, name)
 	}
 	for _, group := range [][]string{fields, r.CI, r.Post, r.Schema, r.Hosts} {
 		for _, v := range group {
@@ -121,8 +146,8 @@ func (h TrainHost) policy(ctx context.Context, base string) error {
 	if err != nil || cfg.Mode != QueueLand {
 		return errors.New("base did not opt in")
 	}
-	src, err := gitBytes(ctx, h.env(), h.Remote, "show", base+":"+ReleaseFile)
-	if err != nil || len(src) > 64<<10 {
+	src, err := configBlob(ctx, h.env(), h.Remote, base+":"+ReleaseFile)
+	if err != nil {
 		return errors.New("missing or oversized release rules")
 	}
 	var file ReleaseRules
@@ -147,7 +172,7 @@ func (h TrainHost) Assemble(ctx context.Context, items []PlanItem) (TrainBuild, 
 		return b, errors.New("no changes or bundle reader")
 	}
 	q := PlanRequest{Remote: h.Remote, Branch: h.Rules.Branch, Items: items}
-	res, err := PlanQueue(ctx, q, PlanOptions{Dir: h.Dir, Env: h.env(), Bundle: h.Bundle, schema: append(slices.Clone(h.Rules.Schema), migrationsDir), Rebase: func(ctx context.Context, env []string, dir, head, onto string) (RebaseResult, error) {
+	res, err := PlanQueue(ctx, q, PlanOptions{Dir: h.Dir, Env: h.env(), Bundle: h.Bundle, schema: h.Rules.Schema, migrations: h.Rules.Migrations, migrationOrder: h.Rules.MigrationOrder, Rebase: func(ctx context.Context, env []string, dir, head, onto string) (RebaseResult, error) {
 		if _, err := git(ctx, env, dir, "checkout", "-q", "--detach", "--force", head); err != nil {
 			return RebaseResult{}, err
 		}
@@ -218,7 +243,13 @@ func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, [
 		checks = append(checks, GateCheck{Name: name, Run: command, Timeout: time.Hour, Required: true})
 	}
 	add("preflight", r.Preflight)
-	if matchesAny(r.Schema, files) || matchesAny([]string{migrationsDir}, files) {
+	policy := migrationPolicy{roots: r.Migrations, schema: r.Schema, orderName: r.MigrationOrder}
+	if why, _, err := policy.screen(ctx, h.env(), h.repo(), t.Base, t.Tip, files, true); err != nil {
+		return nil, nil, err
+	} else if why != "" {
+		return nil, nil, errors.New(why)
+	}
+	if policy.sensitive(files) {
 		if len(t.Items) != 1 {
 			return nil, nil, errors.New("schema change requires isolation")
 		}
@@ -259,13 +290,23 @@ func (h TrainHost) validate(ctx context.Context, b TrainBuild) error {
 	if err != nil {
 		return err
 	}
-	if b.Train.Base != base || b.Host != h.Name || b.Remote != h.Remote || !reflect.DeepEqual(b.Rules, h.Rules) || filepath.Dir(b.Checkout) != h.Dir || !shaRE.MatchString(b.Train.Tip) {
+	if b.Train.Base != base {
+		return errors.New("base changed")
+	}
+	return h.CheckRange(ctx, b)
+}
+
+// CheckRange verifies the exact range and its required checks even after
+// the branch has advanced to the tested tip.
+func (h TrainHost) CheckRange(ctx context.Context, b TrainBuild) error {
+	base := b.Train.Base
+	if !shaRE.MatchString(base) || base == b.Train.Tip || len(b.Train.Items) == 0 || b.Host != h.Name || b.Remote != h.Remote || !reflect.DeepEqual(b.Rules, h.Rules) || filepath.Dir(b.Checkout) != h.Dir || !shaRE.MatchString(b.Train.Tip) {
 		return errors.New("target or base changed")
 	}
-	if err = h.policy(ctx, base); err != nil {
+	if err := h.policy(ctx, base); err != nil {
 		return err
 	}
-	if _, err = git(ctx, h.env(), h.repo(), "merge-base", "--is-ancestor", base, b.Train.Tip); err != nil {
+	if _, err := git(ctx, h.env(), h.repo(), "merge-base", "--is-ancestor", base, b.Train.Tip); err != nil {
 		return errors.New("not a fast-forward")
 	}
 	checks, post, err := h.commands(ctx, b.Train)
@@ -354,12 +395,15 @@ func (h TrainHost) Triage(ctx context.Context, b TrainBuild, p TrainProof) (stri
 	return "", "inconsistent result: " + p.Failed, nil
 }
 
+// ErrTrainUnsent is returned only before Git is asked to send anything.
+var ErrTrainUnsent = errors.New("push was not started")
+
 func (h TrainHost) Push(ctx context.Context, b TrainBuild, p TrainProof) error {
 	if !p.Green(b) || !h.clean(ctx, b.Checkout, b.Train.Tip) {
-		return errors.New("missing exact passing receipt")
+		return fmt.Errorf("%w: missing checkout or exact passing receipt", ErrTrainUnsent)
 	}
 	if err := h.validate(ctx, b); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrTrainUnsent, err)
 	}
 	_, err := git(ctx, h.env(), h.repo(), "-c", "core.hooksPath=/dev/null", "push", "--no-follow-tags", "--", h.Remote, b.Train.Tip+":refs/heads/"+h.Rules.Branch)
 	return err
@@ -368,42 +412,42 @@ func (h TrainHost) Push(ctx context.Context, b TrainBuild, p TrainProof) error {
 // TakeBack prepares one unsigned revert for a fresh handover. The migration
 // files remain in place. Nothing here dispatches it.
 func (h TrainHost) TakeBack(ctx context.Context, b TrainBuild, id string) (string, error) {
+	// Older builds did not distinguish source files from migrations.
+	// Equality of two incomplete policies cannot authorize a revert.
+	if !b.Rules.validMigrations() || !h.Rules.validMigrations() {
+		return "", errors.New("revert needs verified migration roots")
+	}
 	tip, err := h.Current(ctx)
-	if err != nil || tip != b.Train.Tip || b.Remote != h.Remote {
+	if err != nil || tip != b.Train.Tip || b.Remote != h.Remote || !reflect.DeepEqual(b.Rules, h.Rules) {
 		return "", errors.New("revert needs the deployed tip")
 	}
-	dir, err := os.MkdirTemp(h.Dir, "revert-")
-	if err != nil {
-		return "", err
-	}
-	if _, err := git(ctx, h.env(), h.repo(), "worktree", "add", "--quiet", "--detach", dir, tip); err != nil {
-		return "", err
-	}
-	defer func() {
-		_, _ = git(context.WithoutCancel(ctx), h.env(), h.repo(), "worktree", "remove", "--force", dir)
-	}()
 	for _, it := range b.Train.Items {
-		if it.RunID != id {
-			continue
-		}
-		if _, err := git(ctx, h.env(), dir, "revert", "--no-commit", it.Base+".."+it.Tip); err != nil {
-			return "", err
-		}
-		files, err := changedPaths(ctx, h.env(), dir, it.Base, it.Tip)
-		if err != nil {
-			return "", err
-		}
-		for _, f := range files {
-			if strings.HasPrefix(f, migrationsDir) || strings.HasSuffix(f, ".sql") && matchesAny(h.Rules.Schema, []string{f}) {
-				if _, err := git(ctx, h.env(), dir, "restore", "--source=HEAD", "--staged", "--worktree", "--", f); err != nil {
-					return "", err
-				}
+		if it.RunID == id {
+			policy := migrationPolicy{roots: b.Rules.Migrations, schema: b.Rules.Schema, orderName: b.Rules.MigrationOrder}
+			back, conflicts, err := inverseRange(ctx, h.env(), h.repo(), h.Dir, b.Train.Base, tip, it.Base, it.Tip, policy)
+			if len(conflicts) > 0 {
+				return "", errors.New("revert conflicts in " + listed(conflicts, 5))
 			}
+			return back, err
 		}
-		if _, err := git(ctx, h.env(), dir, "commit", "-qm", "Revert approved change"); err != nil {
-			return "", err
-		}
-		return git(ctx, h.env(), dir, "rev-parse", "HEAD")
 	}
 	return "", errors.New("unknown change")
+}
+
+// ExcludesPush requires a complete fast-forward history since the original
+// reservation. Never infer absence from a different tip alone.
+func (h TrainHost) ExcludesPush(ctx context.Context, base, candidate, observed string) bool {
+	if !shaRE.MatchString(base) || !shaRE.MatchString(candidate) || !shaRE.MatchString(observed) ||
+		len(candidate) != len(observed) || base == candidate || observed == candidate {
+		return false
+	}
+	if shallow, err := git(ctx, h.env(), h.Remote, "rev-parse", "--is-shallow-repository"); err != nil || shallow != "false" {
+		return false
+	}
+	if _, err := git(ctx, h.env(), h.Remote, "merge-base", "--is-ancestor", base, observed); err != nil {
+		return false
+	}
+	history, err := git(ctx, h.env(), h.Remote, "rev-list", "--max-count=4097", base+".."+observed)
+	commits := strings.Fields(history)
+	return err == nil && len(commits) <= 4096 && !slices.Contains(commits, candidate)
 }

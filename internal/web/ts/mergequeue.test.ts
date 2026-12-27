@@ -16,6 +16,7 @@ beforeEach(() => {
       <section data-queue="github.com/acme/app"><button data-act="stop">Stop</button></section>
       <li data-change="${RUN}"><button data-act="first">First</button><button data-act="remove">Out</button></li>
       <li data-change="gone"><button data-act="undo">Back</button></li>
+      <datalist id="queue-bots"><option value="helper" data-id="bot-1"></option></datalist>
       <section data-queue-settings="github.com/acme/app"><form><select name="mode"><option value="shadow">Shadow</option><option value="off" selected>Off</option></select>
         <input name="stop" value="gardener, helper"><input name="reorder" value=""><button type="submit">Save</button></form></section></body>`,
     url: "https://intelligence.test/queue",
@@ -68,13 +69,20 @@ test("a question that is not answered sends nothing", async () => {
   expect(sent).toEqual([]);
 });
 
-test("the settings go together, the two lists apart", async () => {
+test("saving mode leaves both bot grants alone", async () => {
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await new Promise((r) => setTimeout(r, 5));
   expect(sent).toEqual([
-    { method: "POST", url: "/api/queue/settings", body: { repo: "github.com/acme/app", mode: "off", stopBotSlugs: ["gardener", "helper"], reorderBotSlugs: [] } },
+    { method: "POST", url: "/api/queue/settings", body: { repo: "github.com/acme/app", mode: "off" } },
   ]);
   expect(parseNames(" ")).toEqual([]);
+});
+
+test("an edited role is bound to the displayed bot", async () => {
+  (document.querySelector('[name="reorder"]') as HTMLInputElement).value = "helper";
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await new Promise((r) => setTimeout(r, 5));
+  expect(sent[0]?.body).toEqual({ repo: "github.com/acme/app", mode: "off", reorderBotSlugs: ["helper"], botIds: { helper: "bot-1" } });
 });
 
 test("a refusal is said, and the button works again", async () => {

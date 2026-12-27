@@ -90,3 +90,20 @@ solo .githooks/ # commit checks
 solo scripts/ # builds and checks
 solo Makefile # release checks
 solo Dockerfile # deployment image
+solo Dockerfile.runner # runner login templates and credential entry point
+solo android/ # authenticated web views, cookies and notification actions
+solo internal/db/ # database roles, passwords and read permissions
+solo internal/email/ # mailbox authorization and credential storage
+solo internal/voicememo/ # authenticated transcription requests
+solo internal/promptcache/ # provider authentication headers
+solo internal/attachment/ # authenticated file delivery
+solo internal/streams/ # connection routing
+solo internal/workflow/ # other run ownership, transfer, verification and approval paths
+solo internal/web/ # remaining login forms, permission controls and service worker
+solo .gitleaks* # secret scanning
+solo .dockerignore # image build context
+solo internal/hygiene/ # secret and repository checks
+solo internal/capacity/ # host placement and labels
+solo internal/probe/ # privileged process environment and socket access
+solo internal/resources/ # process environment access
+solo AGENTS.md # fallback gate instructions

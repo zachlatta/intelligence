@@ -283,7 +283,7 @@ func TestMigrationProblems(t *testing.T) {
 	for sql, want := range map[string][2]string{
 		// It adds, or changes what it added.
 		"CREATE TABLE a (id int); ALTER TABLE a DROP COLUMN id;":                                                  {},
-		"CREATE TABLE a (id int); CREATE UNIQUE INDEX ON a (id); DELETE FROM a; DROP TABLE public.a":              {},
+		"CREATE TABLE a (id int); CREATE UNIQUE INDEX ON a (id); DELETE FROM a; DROP TABLE a":                     {},
 		"ALTER TABLE a ADD COLUMN b text NOT NULL DEFAULT '';":                                                    {},
 		"ALTER TABLE a ADD COLUMN b text CHECK (b IN ('x', 'y')), ADD COLUMN c int":                               {},
 		"ALTER TABLE a ADD COLUMN b text NOT NULL DEFAULT 'x' CHECK (b IN ('x', 'y'))":                            {},
@@ -291,8 +291,7 @@ func TestMigrationProblems(t *testing.T) {
 		"ALTER TABLE a ADD COLUMN b uuid REFERENCES c(id) ON DELETE SET NULL":                                     {},
 		"CREATE INDEX ON a (b DESC, c) INCLUDE (d) WHERE d IS NULL":                                               {},
 		"CREATE VIEW v AS SELECT 1; COMMENT ON VIEW v IS 'DROP TABLE a; it''s fine'; GRANT SELECT ON v TO reader": {},
-		"-- DROP TABLE a;\n/* DROP /* TABLE */ a; */ INSERT INTO a (b) VALUES ('DROP TABLE a', now());":           {},
-		"CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ DELETE FROM a; $$;":                                  {},
+		"-- DROP TABLE a;\n/* DROP /* TABLE */ a; */ INSERT INTO a (b,c) VALUES ('DROP TABLE a', now());":         {},
 		// It takes away, or changes what main has.
 		"DROP TABLE IF EXISTS a;":                               {"DROP TABLE", ""},
 		"ALTER TABLE a RENAME COLUMN b TO c;":                   {"RENAME", ""},
@@ -325,6 +324,7 @@ func TestMigrationProblems(t *testing.T) {
 		"DO $x$ BEGIN EXECUTE 'ALTER TABLE a DROP ' || 'COLUMN b'; END $x$;": {"DO", ""},
 		"SELECT f();": {"SELECT", ""},
 		"CALL f();":   {"CALL", ""},
+		"CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ DELETE FROM a; $$;":                           {"function", ""},
 		"WITH x AS (DELETE FROM a RETURNING *) SELECT 1":                                                   {"WITH", ""},
 		"INSERT INTO b SELECT f() FROM a":                                                                  {"INSERT", ""},
 		"INSERT INTO b (c) SELECT other.count(1)":                                                          {"INSERT", ""},

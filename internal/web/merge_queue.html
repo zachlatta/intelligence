@@ -75,7 +75,7 @@
 <section class="card"><div class="card-body"><p>No repository has a merge queue yet.</p>
   <p class="meta">A repository gets one with a file .intelligence/queue.txt that says <code>mode shadow</code>, and shows here with the first change that asks for a sign-off after that.</p></div></section>
 {{end}}
-<datalist id="queue-bots">{{range .Bots}}<option value="{{.}}"></option>{{end}}</datalist>
+<datalist id="queue-bots">{{range .Bots}}<option value="{{.Slug}}" data-id="{{.ID}}"></option>{{end}}</datalist>
 </main>
 </body>
 </html>

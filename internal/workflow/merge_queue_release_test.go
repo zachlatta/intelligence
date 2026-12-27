@@ -4,14 +4,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -56,7 +59,8 @@ func (g *releaseRig) one(q string, args ...any) (s string) {
 	return s
 }
 func (g *releaseRig) engine() *Engine {
-	e := NewEngine(g.p, func() time.Time { return g.now })
+	now := g.now
+	e := NewEngine(g.p, func() time.Time { return now })
 	e.Version = "current"
 	e.trains = map[queueRepo]trainAuthority{g.k: g.a}
 	return e
@@ -80,9 +84,12 @@ func releaseFixture(t *testing.T, suite string) *releaseRig {
 	g.wf = g.one(`INSERT INTO workflows(account_id,name,version,created_at,updated_at) VALUES(1,'task',1,now(),now()) RETURNING id::text`)
 	g.exec(`INSERT INTO workflow_versions(workflow_id,version,account_id,definition,created_at) VALUES($1,1,1,'{"steps":[{"id":"sign","kind":"signoff"},{"id":"land","kind":"step"}]}',now())`, g.wf)
 	g.exec("INSERT INTO repo_queue_settings(account_id,repo,mode,file_mode) VALUES(1,$1,'land','land')", g.k.repo)
-	h := runner.TrainHost{Dir: t.TempDir(), Remote: filepath.Join(t.TempDir(), "app.git"), Name: "builder", Rules: runner.ReleaseRules{Branch: "stable", Hosts: []string{"builder"}, Lane: "shared", Watch: "2m", Schema: []string{"schema/"}, Ancestors: []string{}, Conditional: map[string]string{}, CI: []string{"checks"}, Preflight: "test -f file", Suite: suite, Docker: "test -f file", Compatibility: "test -f file", Health: "app", BotStart: "job", Post: []string{"smoke"}}, Bundle: func(_ context.Context, id string) (string, error) { return g.files[id], nil }}
+	h := runner.TrainHost{Dir: t.TempDir(), Remote: filepath.Join(t.TempDir(), "app.git"), Name: "builder", Rules: runner.ReleaseRules{Branch: "stable", Hosts: []string{"builder"}, Lane: "shared", Watch: "2m", MigrationOrder: "timestamp", Migrations: []string{"schema/"}, Schema: []string{"models/"}, Ancestors: []string{}, Conditional: map[string]string{}, CI: []string{"checks"}, Preflight: "test -f file", Suite: suite, Docker: "test -f file", Compatibility: "test -f file", Health: "app", BotStart: "job", Post: []string{"smoke"}}, Bundle: func(_ context.Context, id string) (string, error) { return g.files[id], nil }}
 	g.probe = func(sha, _ string) (string, string) { return sha, "pass" }
-	g.a = trainAuthority{host: h, since: g.now.Add(-time.Minute), head: func(_ context.Context, id string) string { return g.heads[id] }, probe: func(_ context.Context, sha, name string) (string, string) { return g.probe(sha, name) }}
+	g.a = trainAuthority{workers: new(sync.WaitGroup), lifetime: t.Context(), observe: func(_ context.Context, sha, name string) trainSample {
+		got, status := g.probe(sha, name)
+		return trainSample{Head: got, Result: status, At: g.now}
+	}, host: h, since: g.now.Add(-time.Minute), head: func(_ context.Context, id string) string { return g.heads[id] }, probe: func(_ context.Context, sha, name string) (string, string) { return g.probe(sha, name) }}
 	seed := t.TempDir()
 	g.git(seed, "init", "-qb", "stable")
 	b, _ := json.Marshal(h.Rules)
@@ -153,6 +160,7 @@ func (g *releaseRig) tick() {
 	if err := g.engine().ReconcileLand(g.t.Context()); err != nil {
 		g.t.Fatal(err)
 	}
+	g.waitWorker()
 }
 func (g *releaseRig) until(phase string) {
 	g.t.Helper()
@@ -223,7 +231,7 @@ func TestTrainMixedTwoFolders(t *testing.T) {
 		t.Fatal("no full rerun")
 	}
 	g.until("watching")
-	if g.tip() == g.base || g.one("SELECT count(*)::text FROM repo_land_requests WHERE status='landed'") != "3" {
+	if g.tip() == g.base || g.one("SELECT count(*)::text FROM repo_land_requests WHERE status='landing' AND landed_sha<>''") != "3" {
 		t.Fatal("mixed train not delivered")
 	}
 	first := g.tip()
@@ -233,7 +241,7 @@ func TestTrainMixedTwoFolders(t *testing.T) {
 	if g.tip() != first {
 		t.Fatal("pushed through watch")
 	}
-	g.now = g.now.Add(3 * time.Minute)
+	g.watchTicks()
 	g.until("closed")
 	g.until("watching")
 	if g.tip() == first || g.one("SELECT count(*)::text FROM repo_land_leases") != "2" {
@@ -357,11 +365,14 @@ func TestTrainStopAndRecovery(t *testing.T) {
 				}
 				return
 			case "lost checkout":
-				g.exec("UPDATE repo_merge_trains SET release_proof=NULL")
+				dir := g.one("SELECT release_build->>'Checkout' FROM repo_merge_trains WHERE release_phase='ready'")
+				if err := os.Rename(dir, dir+"-gone"); err != nil {
+					t.Fatal(err)
+				}
 				g.tick()
 				g.until("ready")
 				if g.one("SELECT count(*)::text FROM repo_merge_train_steps WHERE kind='suite'") != "2" {
-					t.Fatal("reused missing proof")
+					t.Fatal("reused missing checkout")
 				}
 			case "shared lane":
 				g.exec(`INSERT INTO repo_merge_trains(account_id,repo,mode,state,release_lane,release_phase,created_at) VALUES(1,'example.com/group/other','land','releasing','shared','watching',now())`)
@@ -385,7 +396,14 @@ func TestTrainStopAndRecovery(t *testing.T) {
 				}
 				return
 			case "unknown":
-				g.exec("UPDATE repo_merge_trains SET release_phase='pushing',release_until=now()-interval '1 minute'")
+				id := g.reserve()
+				if _, err := g.engine().beginTrainPush(t.Context(), g.k, g.a, id); err != nil {
+					t.Fatal(err)
+				}
+				g.exec("UPDATE repo_merge_trains SET release_until=now()-interval '1 minute'")
+				if g.one("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL") != "1" {
+					t.Fatal("missing reservation")
+				}
 				g.tick()
 				g.tick()
 				if g.tip() != before || g.one("SELECT release_phase FROM repo_merge_trains") != "uncertain" {
@@ -441,10 +459,11 @@ func TestTrainStopAndRecovery(t *testing.T) {
 				}
 				return
 			}
-			g.now = g.now.Add(3 * time.Minute)
+			g.watchTicks()
 			g.until("closed")
-			if g.tip() != tip || g.one("SELECT count(*)::text FROM repo_land_leases") != "1" {
-				t.Fatal("repeated push")
+			if g.tip() != tip || g.one("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL") != "0" ||
+				g.one("SELECT count(*)::text FROM repo_merge_trains WHERE release_phase='closed'") != "1" {
+				t.Fatal("incomplete delivery or repeated push")
 			}
 		})
 	}
@@ -463,5 +482,587 @@ func TestTrainExplicitCLI(t *testing.T) {
 	}
 	if code, _, _ := runCLIIn(t, home, work, "next", "--run", "r1", "--train"); code == 0 {
 		t.Fatal("non-land handover")
+	}
+}
+
+func (g *releaseRig) waitWorker() {
+	g.t.Helper()
+	done := make(chan struct{})
+	go func() {
+		g.a.workers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		g.t.Fatal("worker did not finish")
+	}
+}
+
+func (g *releaseRig) watchTicks() {
+	for range 2 {
+		g.now = g.now.Add(time.Minute)
+		g.tick()
+	}
+}
+
+func (g *releaseRig) reserve() string {
+	g.t.Helper()
+	var id string
+	ctx := g.t.Context()
+	e := g.engine()
+	if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, "SELECT "+releaseColumns+" FROM repo_merge_trains WHERE release_phase='ready' FOR UPDATE")
+		if err != nil {
+			return err
+		}
+		tr, err := pgx.CollectExactlyOneRow(rows, readRelease)
+		if err != nil {
+			return err
+		}
+		return e.armTrain(ctx, tx, g.k, g.a, tr, &id)
+	}); err != nil || id == "" {
+		g.t.Fatalf("reservation: %q %v", id, err)
+	}
+	return id
+}
+
+func TestTrainFinalDispatch(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"pause", "stop", "base moved", "sending"} {
+		t.Run(kind, func(t *testing.T) {
+			g := releaseFixture(t, "true")
+			g.hand(g.add("first", "item", "new"))
+			g.until("ready")
+			id := g.reserve()
+			e := g.engine()
+			ctx := t.Context()
+			if kind == "sending" {
+				// Synchronize on the receiver, after Git has actually sent the update.
+				remote := g.a.host.Remote
+				hook := "hooks/pre-receive"
+				putReleaseFile(t, remote, hook, "#!/bin/sh\n: > entered\nn=0; while [ ! -f proceed ]; do n=$((n+1)); [ \"$n\" -lt 20 ] || exit 1; sleep 1; done\n")
+				if err := os.Chmod(filepath.Join(remote, hook), 0700); err != nil {
+					t.Fatal(err)
+				}
+				send, cancel := context.WithTimeout(ctx, 20*time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- e.dispatchTrain(send, g.k, g.a, id) }()
+				for {
+					if _, err := os.Stat(filepath.Join(remote, "entered")); err == nil {
+						break
+					}
+					select {
+					case err := <-done:
+						t.Fatalf("push ended before receiver: %v", err)
+					case <-send.Done():
+						t.Fatal(send.Err())
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
+				if err := e.StopQueue(send, QueueActor{Account: 1, Username: "owner"}, g.k.repo, true, "hold"); err != nil {
+					t.Fatal(err)
+				}
+				if g.one("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL") != "1" {
+					t.Fatal("lost in-flight lease")
+				}
+				lease := g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL")
+				resolution := QueueSettingsChange{Repo: g.k.repo, ResolveLease: lease, ObservedTip: g.base, SendersDrained: true, Resolution: "review branch"}
+				if e.SetQueue(send, QueueActor{Account: 1, Username: "owner"}, resolution) == nil {
+					t.Fatal("cleared an in-flight send")
+				}
+				putReleaseFile(t, remote, "proceed", "")
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				g.until("watching")
+				tip := g.tip()
+				if tip == g.base || g.ask(g.add("second", "another", "new")) == nil {
+					t.Fatal("failed to observe delivery or accepted successor")
+				}
+				g.tick()
+				if g.tip() != tip || g.one("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL") != "1" {
+					t.Fatal("stop lost the watch fence")
+				}
+				return
+			}
+			switch kind {
+			case "pause":
+				g.exec("UPDATE workflow_runs SET paused_at=now()")
+			case "stop":
+				g.exec("UPDATE repo_queue_settings SET stopped=true,stopped_at=now()")
+			case "base moved":
+				dir := t.TempDir()
+				g.git(dir, "clone", "-q", g.a.host.Remote, ".")
+				g.git(dir, "commit", "--allow-empty", "-qm", "advance")
+				g.git(dir, "push", "-q", "origin", "HEAD:stable")
+				g.base = g.tip()
+			}
+			if err := e.dispatchTrain(ctx, g.k, g.a, id); err != nil {
+				t.Fatal(err)
+			}
+			if g.tip() != g.base || g.one("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL") != "0" {
+				t.Fatal("sent or retained an unsent reservation")
+			}
+			if kind == "base moved" {
+				g.until("ready")
+				if g.one("SELECT count(*)::text FROM repo_merge_train_steps WHERE kind='suite'") != "2" {
+					t.Fatal("missing rerun on new base")
+				}
+			}
+		})
+	}
+}
+
+func TestTrainDeploymentRecovery(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"missing checks", "missing member", "mixed", "gap", "expired sample", "pass"} {
+		t.Run(kind, func(t *testing.T) {
+			g := releaseFixture(t, "true")
+			g.exec(`UPDATE workflow_versions SET definition=definition::jsonb || '{"runtime":"v2","signoff":"always"}'::jsonb WHERE workflow_id=$1`, g.wf)
+			id := g.add("container", "one", "new")
+			g.exec("INSERT INTO repo_queue_items(account_id,run_id,repo,change_id,state,updated_at) SELECT 1,run_id,$2,id,'ready',now() FROM signoff_changes WHERE run_id=$1", id, g.k.repo)
+			g.hand(id)
+			g.until("deploying")
+			if g.one("SELECT state FROM repo_queue_items WHERE run_id=$1", id) != "left" || g.one("SELECT status FROM repo_land_requests") != "landing" ||
+				g.one("SELECT status FROM repo_deploy_verifications") != "verifying" ||
+				g.one("SELECT count(*)::text FROM workflow_run_events WHERE kind='land_landed'") != "1" {
+				t.Fatal("missing pending delivery")
+			}
+			e := g.engine()
+			if err := pgx.BeginFunc(t.Context(), g.p, func(tx pgx.Tx) error {
+				line, err := e.queueLine(t.Context(), tx, g.k)
+				if err != nil || len(line) != 0 {
+					return fmt.Errorf("delivered work remained in queue: %d %v", len(line), err)
+				}
+				r, err := e.lockRun(t.Context(), tx, 1, id)
+				if err != nil {
+					return err
+				}
+				msg, err := e.land(t.Context(), tx, r, Move{Move: "land"})
+				if err != nil || !strings.Contains(msg, "verifying") || refuseLeavingLand(t.Context(), tx, r, "next") == nil || refuseLeavingLand(t.Context(), tx, r, "back") == nil {
+					return fmt.Errorf("pending status: %s %v", msg, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "missing member":
+				g.exec("DELETE FROM repo_merge_train_items")
+			case "missing checks":
+				g.exec("UPDATE repo_merge_trains SET release_build=release_build-'Post'")
+			case "mixed":
+				g.probe = func(sha, name string) (string, string) {
+					if strings.HasPrefix(name, "post:") {
+						return sha, "fail"
+					}
+					return sha, "pending"
+				}
+			case "expired sample":
+				g.a.observe = func(_ context.Context, head, _ string) trainSample {
+					return trainSample{Head: head, Result: "pass", At: g.now.Add(-time.Hour)}
+				}
+				g.tick()
+				if g.one("SELECT release_phase FROM repo_merge_trains") != "deploying" {
+					t.Fatal("stale sample counted")
+				}
+				return
+			default:
+				g.until("watching")
+				if kind == "gap" {
+					g.now = g.now.Add(time.Hour)
+					g.tick()
+					if g.one("SELECT release_phase FROM repo_merge_trains") != "watching" {
+						t.Fatal("downtime counted as healthy coverage")
+					}
+				}
+				g.watchTicks()
+				if g.one("SELECT status FROM repo_land_requests") != "landed" || g.one("SELECT status FROM repo_deploy_verifications") != "verified" || g.ask(id) == nil {
+					t.Fatal("missing verification or repeated delivery")
+				}
+				return
+			}
+			g.until("stopped")
+			if g.one("SELECT status FROM repo_deploy_verifications") != "failed" || g.one("SELECT status FROM repo_land_requests") == "landed" {
+				t.Fatal("failure lost")
+			}
+			if kind == "mixed" && g.one("SELECT release_samples->'post:smoke'->>'Result' FROM repo_merge_trains") != "fail" {
+				t.Fatal("missing failed observation")
+			}
+			ctx := WithRunnerReport(WithCallerAgentID(t.Context(), "operator"), RunnerReport{Head: g.heads[id], HasDelivery: true, HasAgents: true})
+			for _, move := range []string{"next", "skip", "done"} {
+				if _, err := e.MoveRun(ctx, "builder", id, Move{Move: move}); err == nil || !strings.Contains(err.Error(), "failed verification") {
+					t.Fatalf("failed delivery allowed %s or returned an unrelated error: %v", move, err)
+				}
+			}
+			if _, err := e.MoveRun(ctx, "builder", id, Move{Move: "back", Step: "sign", Why: "review deployment failure"}); err != nil {
+				t.Fatal(err)
+			}
+			if g.one("SELECT step::text FROM workflow_runs WHERE id=$1", id) != "0" {
+				t.Fatal("could not return to sign-off")
+			}
+			// Model a new approval and a fresh visit to land.
+			event := g.one("INSERT INTO workflow_run_events(run_id,account_id,at,kind,step,text) VALUES($1,1,now(),'signoff_approved',0,'') RETURNING id::text", id)
+			g.exec("INSERT INTO signoff_changes(account_id,run_id,step,sha,base,created_at,approved_at,approved_event_id) VALUES(1,$1,0,repeat('a',40),$2,now(),now(),$3::text::bigint)", id, g.tip(), event)
+			g.exec("INSERT INTO workflow_run_events(run_id,account_id,at,kind,step,to_step,text) VALUES($1,1,now(),'next',0,1,'')", id)
+			g.exec("UPDATE workflow_runs SET step=1,status='running' WHERE id=$1", id)
+			if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
+				member, err := e.lockRun(ctx, tx, 1, id)
+				if err != nil {
+					return err
+				}
+				return refuseLeavingLand(ctx, tx, member, "next")
+			}); err != nil {
+				t.Fatalf("new approval inherited an old hold: %v", err)
+			}
+		})
+	}
+}
+
+func TestTrainWorkerLifetime(t *testing.T) {
+	t.Parallel()
+	for _, cancelJob := range []bool{false, true} {
+		g := releaseFixture(t, "if test -f slow; then : > ../started; while test ! -f ../continue; do sleep 1; done; fi")
+		g.hand(g.add("first", "one", "new"))
+		g.until("watching")
+		g.hand(g.add("second", "slow", "new"))
+		g.until("testing")
+		lifetime, stop := context.WithCancel(t.Context())
+		g.a.lifetime = lifetime
+		pass, cancel := context.WithCancel(t.Context())
+		err := g.engine().ReconcileLand(pass)
+		cancel()
+		if err != nil {
+			stop()
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(g.a.host.Dir, "started")); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				stop()
+				t.Fatal("suite did not begin after watchdog cancellation")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		g.now = g.now.Add(time.Minute)
+		if err := g.engine().ReconcileLand(t.Context()); err != nil {
+			stop()
+			t.Fatal(err)
+		}
+		g.now = g.now.Add(time.Minute)
+		if err := g.engine().ReconcileLand(t.Context()); err != nil {
+			stop()
+			t.Fatal(err)
+		}
+		if g.one("SELECT count(*)::text FROM repo_merge_trains WHERE release_phase IN ('closed','checking')") != "2" {
+			stop()
+			t.Fatal("watch stalled behind a check or watchdog killed the worker")
+		}
+		if cancelJob {
+			stop()
+		} else {
+			putReleaseFile(t, g.a.host.Dir, "continue", "ok")
+		}
+		g.waitWorker()
+		stop()
+		if cancelJob {
+			g.a.lifetime = t.Context()
+			putReleaseFile(t, g.a.host.Dir, "continue", "ok")
+			if g.one("SELECT count(*)::text FROM repo_merge_trains WHERE release_phase='restarted'") != "1" {
+				t.Fatal("canceled worker did not release its claim")
+			}
+		}
+		g.until("ready")
+	}
+}
+
+func TestTrainSingleLandFence(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"worker first", "train first", "legacy", "container", "other lane owner"} {
+		t.Run(kind, func(t *testing.T) {
+			g := releaseFixture(t, "true")
+			g.hand(g.add("first", "one", "new"))
+			g.until("ready")
+			folder := "second"
+			if kind == "container" {
+				folder = "container"
+			}
+			id := g.add(folder, "two", "new")
+			sha := g.heads[id]
+			ctx := WithRunnerReport(WithCallerAgentID(t.Context(), "operator"), RunnerReport{Head: sha, HasDelivery: true})
+			e := g.engine()
+			c := &runner.LandCheck{Head: sha, Approved: sha, Base: g.base, From: g.base, Branch: "stable", Tested: true}
+			if kind == "worker first" {
+				msg, err := e.MoveRun(ctx, "builder", id, Move{Move: "land", Check: c})
+				if err != nil || !strings.Contains(msg, "Push now") {
+					t.Fatalf("worker grant: %s %v", msg, err)
+				}
+				g.tick()
+				if g.tip() != g.base || g.one("SELECT count(*)::text FROM repo_land_leases WHERE worker_run_id IS NOT NULL AND run_id IS NULL AND released_at IS NULL") != "1" {
+					t.Fatal("train raced outstanding worker")
+				}
+				report := func(base string) error {
+					return pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
+						member, err := e.lockRun(ctx, tx, 1, id)
+						if err != nil {
+							return err
+						}
+						return e.finishWorker(ctx, tx, member, LandReport{Base: base, Landed: sha})
+					})
+				}
+				if report(g.base) == nil {
+					t.Fatal("unobserved delivery released the lane")
+				}
+				bundle := g.one("SELECT id::text FROM repo_change_bundles WHERE run_id=$1", id)
+				g.git(filepath.Dir(g.files[bundle]), "push", "-q", "origin", "HEAD:stable")
+				if report(sha) == nil || report(g.base) != nil || g.one("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL") != "0" {
+					t.Fatal("only the matching observed push should release the lane")
+				}
+				return
+			}
+			if kind == "other lane owner" {
+				g.exec("INSERT INTO repo_land_leases(account_id,repo,run_id,release_lane,expires_at) VALUES(1,'example.com/group/other',$1,'shared',now()+interval '1 hour')", id)
+				g.tick()
+				if g.tip() != g.base {
+					t.Fatal("train crossed occupied lane")
+				}
+				return
+			}
+			g.reserve()
+			if kind == "legacy" {
+				g.exec("DELETE FROM signoff_changes WHERE run_id=$1", id)
+				c = nil
+			}
+			msg, err := e.MoveRun(ctx, "builder", id, Move{Move: "land", Check: c})
+			if kind != "container" && err == nil || strings.Contains(msg, "Push now") {
+				t.Fatalf("worker raced reservation: %s %v", msg, err)
+			}
+			if kind == "container" && (err != nil || g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", id) != "waiting") {
+				t.Fatalf("container did not wait: %s %v", msg, err)
+			}
+			if g.one("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL") != "1" {
+				t.Fatal("duplicate grant")
+			}
+		})
+	}
+}
+
+func TestTrainWaitsForContainerLand(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "true")
+	id := g.add("container", "ordinary", "new")
+	ctx := WithRunnerReport(WithCallerAgentID(t.Context(), "operator"), RunnerReport{Head: g.heads[id], HasDelivery: true})
+	if _, err := g.engine().MoveRun(ctx, "builder", id, Move{Move: "land"}); err != nil {
+		t.Fatal(err)
+	}
+	if g.one("SELECT count(*)::text FROM repo_land_leases WHERE run_id=$1 AND release_lane='shared' AND released_at IS NULL", id) != "1" {
+		t.Fatal("ordinary container did not hold the lane")
+	}
+	g.hand(g.add("first", "train", "new"))
+	g.until("ready")
+	g.tick()
+	if g.tip() != g.base || g.one("SELECT count(*)::text FROM repo_land_leases WHERE train_id IS NOT NULL") != "0" {
+		t.Fatal("train pushed over an ordinary container land")
+	}
+}
+
+func TestTrainWorkerRenewal(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "true")
+	id := g.add("first", "feature", "new")
+	other := g.add("second", "other", "new")
+	ctx := WithCallerAgentID(t.Context(), "operator")
+	e := g.engine()
+	land := func(runID, base, head string) error {
+		c := &runner.LandCheck{Head: head, Approved: g.heads[runID], Base: base, From: g.base, Branch: "stable", Moved: base != g.base, Tested: true}
+		_, err := e.MoveRun(ctx, "builder", runID, Move{Move: "land", Check: c})
+		return err
+	}
+	if err := land(id, g.base, g.heads[id]); err != nil {
+		t.Fatal(err)
+	}
+	if err := land(id, g.base, g.heads[id]); err != nil {
+		t.Fatal("lost reply", err)
+	}
+	if land(other, g.base, g.heads[other]) == nil || land(id, g.base, g.heads[other]) == nil {
+		t.Fatal("reservation was reassigned")
+	}
+	work := filepath.Dir(g.files[g.one("SELECT id::text FROM repo_change_bundles WHERE run_id=$1", id)])
+	dir := t.TempDir()
+	g.git(dir, "clone", "-q", g.a.host.Remote, ".")
+	g.git(dir, "commit", "--allow-empty", "-qm", "advance")
+	g.git(dir, "push", "-q", "origin", "HEAD:stable")
+	base := g.tip()
+	g.git(work, "pull", "--rebase", "-q", "origin", "stable")
+	head := g.git(work, "rev-parse", "HEAD")
+	if err := land(id, base, head); err != nil {
+		t.Fatal("renewal after branch movement", err)
+	}
+	if g.one("SELECT worker_head FROM repo_land_leases WHERE released_at IS NULL") != head {
+		t.Fatal("wrong reservation")
+	}
+	g.git(work, "push", "-q", "origin", "HEAD:stable")
+	g.git(work, "commit", "--allow-empty", "-qm", "later")
+	g.git(work, "push", "-q", "origin", "HEAD:stable")
+	if land(id, g.tip(), g.heads[other]) == nil {
+		t.Fatal("renewed a delivered commit behind a later tip")
+	}
+}
+
+func TestTrainOwnerResolution(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"missing records", "uncertain", "container", "worker", "legacy null lane", "legacy empty lane"} {
+		t.Run(kind, func(t *testing.T) {
+			g := releaseFixture(t, "true")
+			e := g.engine()
+			ctx := t.Context()
+			owner := QueueActor{Account: 1, Username: "owner"}
+			legacy := kind == "legacy null lane" || kind == "legacy empty lane"
+			if kind == "worker" {
+				id := g.add("first", "ordinary", "new")
+				check := &runner.LandCheck{Head: g.heads[id], Approved: g.heads[id], Base: g.base, From: g.base, Branch: "stable", Tested: true}
+				if _, err := e.MoveRun(WithCallerAgentID(ctx, "operator"), "builder", id, Move{Move: "land", Check: check}); err != nil {
+					t.Fatal(err)
+				}
+			} else if kind == "container" || legacy {
+				id := g.add("container", "ordinary", "new")
+				report := WithRunnerReport(WithCallerAgentID(ctx, "operator"), RunnerReport{Head: g.heads[id], HasDelivery: true})
+				if legacy {
+					e.trains = nil
+				}
+				if _, err := e.MoveRun(report, "builder", id, Move{Move: "land"}); err != nil {
+					t.Fatal(err)
+				}
+				if legacy {
+					if g.one("SELECT (release_lane IS NULL)::text FROM repo_land_leases WHERE released_at IS NULL") != "true" {
+						t.Fatal("unbound grant unexpectedly reserved a lane")
+					}
+					if kind == "legacy empty lane" {
+						g.exec("UPDATE repo_land_leases SET release_lane='' WHERE released_at IS NULL")
+					}
+					e = g.engine()
+				}
+				g.exec("UPDATE repo_land_requests SET status='uncertain',finished_at=now()")
+			} else {
+				g.hand(g.add("first", "feature", "new"))
+				g.until("ready")
+				id := g.reserve()
+				if kind == "uncertain" {
+					if _, err := e.beginTrainPush(ctx, g.k, g.a, id); err != nil {
+						t.Fatal(err)
+					}
+					g.exec("UPDATE repo_merge_trains SET release_until=now()-interval '1 minute'")
+					g.until("uncertain")
+				} else {
+					if err := e.dispatchTrain(ctx, g.k, g.a, id); err != nil {
+						t.Fatal(err)
+					}
+					g.exec("DELETE FROM repo_merge_train_items")
+					g.until("stopped")
+					if g.one("SELECT status FROM repo_land_requests") != "failed" || g.one("SELECT count(*)::text FROM workflow_run_events WHERE kind='deploy_failed'") != "1" {
+						t.Fatal("partial records left a member pending")
+					}
+				}
+			}
+			lease := g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL")
+			c := QueueSettingsChange{Repo: g.k.repo, ResolveLease: lease, ObservedTip: g.tip(), SendersDrained: true, Resolution: "inspected branch and stopped all senders"}
+			if kind != "missing records" {
+				if e.SetQueue(ctx, owner, c) == nil {
+					t.Fatal("resolved without stopping")
+				}
+				if err := e.StopQueue(ctx, owner, g.k.repo, true, "review"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if kind == "worker" {
+				if e.SetQueue(ctx, owner, c) == nil {
+					t.Fatal("cleared an active worktree instruction")
+				}
+				g.exec("UPDATE repo_land_leases SET acquired_at=now()-interval '2 hours',expires_at=now()-interval '1 hour'")
+			}
+			if kind == "container" || legacy {
+				if legacy {
+					g.exec("UPDATE repo_land_leases SET acquired_at=now()-interval '2 hours',expires_at=now()-interval '1 hour' WHERE id=$1", lease)
+				}
+				if e.SetQueue(ctx, owner, c) == nil {
+					t.Fatal("cleared an outstanding command")
+				}
+				g.exec("UPDATE commands SET status='expired',finished_at=now() WHERE id IN (SELECT command_id FROM repo_land_requests)")
+				if legacy {
+					g.exec("UPDATE repo_land_leases SET expires_at=now()+interval '1 hour' WHERE id=$1", lease)
+					if e.SetQueue(ctx, owner, c) == nil {
+						t.Fatal("cleared an unexpired legacy lease")
+					}
+					g.exec("UPDATE repo_land_leases SET release_lane='other',expires_at=now()-interval '1 hour' WHERE id=$1", lease)
+					if e.SetQueue(ctx, owner, c) == nil {
+						t.Fatal("cleared another lane")
+					}
+					var lane *string
+					if kind == "legacy empty lane" {
+						lane = new(string)
+					}
+					g.exec("UPDATE repo_land_leases SET release_lane=$1 WHERE id=$2", lane, lease)
+				}
+			}
+			if kind == "missing records" {
+				if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
+					var id string
+					if err := tx.QueryRow(ctx, "SELECT id::text FROM repo_merge_trains WHERE release_lease=$1 FOR UPDATE", lease).Scan(&id); err != nil {
+						return err
+					}
+					wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					err := e.SetQueue(wait, owner, c)
+					var refused *Refusal
+					if !errors.As(err, &refused) || refused == nil || !refused.Conflict || !strings.Contains(refused.Msg, "in flight") {
+						return fmt.Errorf("busy train %s should report a conflict: %v", id, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL") != lease {
+					t.Fatal("contention released the lease")
+				}
+			}
+			if e.SetQueue(ctx, QueueActor{Account: 1, BotID: "helper"}, c) == nil || e.SetQueue(ctx, QueueActor{Account: 2, Username: "other"}, c) == nil {
+				t.Fatal("another principal resolved a hold")
+			}
+			for _, change := range []func(*QueueSettingsChange){
+				func(c *QueueSettingsChange) { c.ObservedTip = strings.Repeat("f", 40) },
+				func(c *QueueSettingsChange) { c.ResolveLease = "00000000-0000-4000-8000-000000000001" },
+				func(c *QueueSettingsChange) { c.SendersDrained = false },
+				func(c *QueueSettingsChange) { c.Resolution = "" },
+			} {
+				bad := c
+				change(&bad)
+				if e.SetQueue(ctx, owner, bad) == nil {
+					t.Fatal("accepted stale or incomplete recovery")
+				}
+			}
+			if err := e.SetQueue(ctx, owner, c); err != nil {
+				t.Fatal(err)
+			}
+			if e.SetQueue(ctx, owner, c) == nil || g.one("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL") != "0" ||
+				g.one("SELECT count(*)::text FROM repo_land_requests WHERE status='landing'") != "0" ||
+				g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.resolve_lease' AND result='done'") != "1" ||
+				g.one("SELECT count(*)::text FROM repo_queue_events WHERE kind='settings' AND actor='account:owner' AND strpos(text,$1)>0 AND strpos(text,$2)>0", lease, c.ObservedTip) != "1" ||
+				g.one("SELECT stopped::text FROM repo_queue_settings") != "true" || g.tip() != c.ObservedTip {
+				t.Fatal("resolution replayed, unaudited or resumed work")
+			}
+			if err := e.StopQueue(ctx, owner, g.k.repo, false, ""); err != nil {
+				t.Fatal(err)
+			}
+			g.hand(g.add("second", "recovery", "reviewed"))
+			g.until("watching")
+			if g.tip() == c.ObservedTip {
+				t.Fatal("lane stayed wedged")
+			}
+		})
 	}
 }

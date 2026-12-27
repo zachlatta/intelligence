@@ -182,11 +182,21 @@
       form.addEventListener("submit", (event) => {
         event.preventDefault();
         const value = (name) => form.querySelector(`[name="${name}"]`)?.value ?? "";
+        const edits = (role) => {
+          const input = form.querySelector(`[name="${role}"]`);
+          return input && input.value !== input.defaultValue ? parseNames(input.value) : undefined;
+        };
+        const stop = edits("stop");
+        const reorder = edits("reorder");
+        const names = new Set([...stop ?? [], ...reorder ?? []]);
+        const options = Array.from(root.querySelectorAll("#queue-bots option"));
+        const ids = Object.fromEntries(options.filter((option) => names.has(option.value)).map((option) => [option.value, option.dataset.id ?? ""]));
         run(button, () => saveQueueSettings({
           repo: card.dataset.queueSettings ?? "",
           mode: value("mode"),
-          stopBotSlugs: parseNames(value("stop")),
-          reorderBotSlugs: parseNames(value("reorder"))
+          ...stop ? { stopBotSlugs: stop } : {},
+          ...reorder ? { reorderBotSlugs: reorder } : {},
+          ...stop || reorder ? { botIds: ids } : {}
         }));
       });
     }

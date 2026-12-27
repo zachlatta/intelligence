@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // Sign-offs and a moving main (README, Workflows). A sign-off approves a change, not the commit of
@@ -40,6 +41,7 @@ type LandListEntry struct {
 }
 
 type LandList struct {
+	exactNames             bool // release assemblies never rewrite signed migration names
 	Risk, Uncounted, Built []LandListEntry
 	Build                  string // the command that makes the built files again; "" none
 }
@@ -47,6 +49,20 @@ type LandList struct {
 // landListBuild starts the line that names the build command. It reads as a comment to a version
 // that does not know it, which would refuse any other new word, and with it every land.
 const landListBuild = "#!build"
+
+// A trailing slash means a literal prefix. All other paths use path.Match.
+func validRepoPattern(pattern string) bool {
+	p := strings.TrimSuffix(pattern, "/")
+	if p == "" || p == "." || !utf8.ValidString(p) || strings.TrimSpace(pattern) != pattern ||
+		strings.ContainsAny(p, "\\:\x00\r\n\t") || path.Clean("/"+p) != "/"+p {
+		return false
+	}
+	if pattern != p && strings.ContainsAny(p, "*?[") {
+		return false
+	}
+	_, err := path.Match(p, "")
+	return err == nil
+}
 
 func ParseLandList(src []byte) (LandList, error) {
 	var l LandList
@@ -73,9 +89,12 @@ func ParseLandList(src []byte) (LandList, error) {
 			return bad("put the comment on its own line") // read as tables, it would switch the path off
 		}
 		e := LandListEntry{Path: f[1], Tables: f[2:]}
-		for _, p := range append([]string{strings.TrimSuffix(e.Path, "/")}, e.Tables...) {
-			if _, err := path.Match(p, ""); err != nil || path.Clean("/"+p) != "/"+p {
-				return bad(fmt.Sprintf("%q is not a path in the repository or a table", p))
+		if !validRepoPattern(e.Path) {
+			return bad(fmt.Sprintf("%q is not a path in the repository", e.Path))
+		}
+		for _, table := range e.Tables {
+			if strings.Contains(table, "/") || !validRepoPattern(table) {
+				return bad(fmt.Sprintf("%q is not a table pattern", table))
 			}
 		}
 		switch {
@@ -142,7 +161,7 @@ func landListAt(ctx context.Context, env []string, repo, base string) (LandList,
 	if _, err := git(ctx, env, repo, "cat-file", "-e", base+":"+LandListFile); err != nil {
 		return LandList{Uncounted: []LandListEntry{{Path: "README.md"}}}, nil
 	}
-	src, err := gitBytes(ctx, env, repo, "show", base+":"+LandListFile)
+	src, err := configBlob(ctx, env, repo, base+":"+LandListFile)
 	if err != nil {
 		return LandList{}, err
 	}
@@ -174,6 +193,13 @@ func addedMigrations(ctx context.Context, env []string, repo, base, head string)
 		}
 	}
 	return m, nil
+}
+
+func (l LandList) migrationNames(ctx context.Context, env []string, repo, base, head string) (migrationNames, error) {
+	if l.exactNames {
+		return migrationNames{}, nil
+	}
+	return addedMigrations(ctx, env, repo, base, head)
 }
 
 // timeless replaces the names of the migrations in s with names that carry no time. Migrations that
@@ -245,7 +271,7 @@ func PatchIDs(ctx context.Context, env []string, repo, base, head string) ([]str
 }
 
 func patchIDs(ctx context.Context, env []string, repo, base, head string, list LandList) ([]string, error) {
-	names, err := addedMigrations(ctx, env, repo, base, head)
+	names, err := list.migrationNames(ctx, env, repo, base, head)
 	if err != nil {
 		return nil, err
 	}
@@ -286,6 +312,7 @@ func patchIDs(ctx context.Context, env []string, repo, base, head string, list L
 }
 
 type LandQuery struct {
+	exactNames   bool
 	Approved     string   // the commit the sign-off approved
 	ApprovedBase string   // the base branch's commit it was on, and its PatchIDs, as the approval kept them:
 	Patch        []string // used when the checkout no longer has the commit
@@ -368,6 +395,7 @@ func CheckLand(ctx context.Context, env []string, repo string, q LandQuery) (Lan
 	if err != nil {
 		return c, err
 	}
+	list.exactNames = q.exactNames
 	from := q.ApprovedBase
 	_, missing := git(ctx, env, repo, "cat-file", "-e", q.Approved+"^{commit}")
 	if missing == nil {
@@ -476,11 +504,11 @@ func treeDiffers(ctx context.Context, env []string, repo, approvedBase, approved
 		}
 		want = tree
 	}
-	was, err := addedMigrations(ctx, env, repo, approvedBase, approved)
+	was, err := list.migrationNames(ctx, env, repo, approvedBase, approved)
 	if err != nil {
 		return "", err
 	}
-	now, err := addedMigrations(ctx, env, repo, base, head)
+	now, err := list.migrationNames(ctx, env, repo, base, head)
 	if err != nil {
 		return "", err
 	}

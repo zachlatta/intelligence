@@ -7,6 +7,7 @@ import (
 	"html/template"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -207,9 +208,11 @@ func (a *app) planBundle(acct accounts.Account, host string) http.HandlerFunc {
 
 // --- the page ---
 
+type queueBot struct{ Slug, ID string }
+
 type queuePage struct {
 	Repos []queueRepoView
-	Bots  []string
+	Bots  []queueBot
 }
 
 type queueRepoView struct {
@@ -285,8 +288,16 @@ var queueStepWords = map[string]string{"fetch": "Main", "commits": "Commits", "a
 
 func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
 	var page queuePage
-	rows, err := p.Query(ctx, `SELECT repo, mode, file_mode, file_error, stopped, stopped_reason, stopped_by, stopped_at, ARRAY(SELECT b.slug FROM bots b WHERE b.account_id=s.account_id AND b.id::text=ANY(s.stop_bot_ids) AND b.deleted_at IS NULL ORDER BY b.slug),
- ARRAY(SELECT b.slug FROM bots b WHERE b.account_id=s.account_id AND b.id::text=ANY(s.reorder_bot_ids) AND b.deleted_at IS NULL ORDER BY b.slug), planned_at, plan_error,
+	rows, err := p.Query(ctx, "SELECT slug, id::text FROM bots WHERE deleted_at IS NULL ORDER BY slug")
+	if err != nil {
+		return page, err
+	}
+	page.Bots, err = pgx.CollectRows(rows, pgx.RowToStructByPos[queueBot])
+	if err != nil {
+		return page, err
+	}
+	rows, err = p.Query(ctx, `SELECT repo, mode, file_mode, file_error, stopped, stopped_reason, stopped_by, stopped_at,
+			stop_bot_ids, reorder_bot_ids, planned_at, plan_error,
 			EXISTS (SELECT 1 FROM repo_merge_trains t WHERE t.account_id = s.account_id AND t.repo = s.repo AND t.state = 'assembling')
 		FROM repo_queue_settings s WHERE file_mode <> 'none' ORDER BY repo LIMIT 50`)
 	if err != nil {
@@ -295,6 +306,16 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
 	page.Repos, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueRepoView, error) {
 		var q queueRepoView
 		err := row.Scan(&q.Repo, &q.Mode, &q.FileMode, &q.FileError, &q.Stopped, &q.StoppedReason, &q.StoppedBy, &q.StoppedAt, &q.StopBots, &q.ReorderBots, &q.PlannedAt, &q.PlanError, &q.Planning)
+		names := func(ids []string) []string {
+			var slugs []string
+			for _, b := range page.Bots {
+				if slices.Contains(ids, b.ID) {
+					slugs = append(slugs, b.Slug)
+				}
+			}
+			return slugs
+		}
+		q.StopBots, q.ReorderBots = names(q.StopBots), names(q.ReorderBots)
 		file := q.FileMode
 		if file == "" { // not read yet: a repository gets here only by handing over a change, which its file turned on
 			file = runner.QueueShadow
@@ -310,11 +331,6 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
 			return page, err
 		}
 	}
-	rows, err = p.Query(ctx, `SELECT slug FROM bots WHERE deleted_at IS NULL ORDER BY slug LIMIT 200`)
-	if err != nil {
-		return page, err
-	}
-	page.Bots, err = pgx.CollectRows(rows, pgx.RowTo[string])
 	return page, err
 }
 
