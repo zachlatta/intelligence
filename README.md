@@ -7542,8 +7542,8 @@ with an alert of the same outage out, and once for each routine (`bot_routine_fi
 `expiry_alerted_at`). **Run now** works all the same, and its run is told that it is late.
 
 **Reflection** (`internal/bot/reflect.go`). A bot learns from use by itself: now and then a silent
-background turn (`bot_turns.kind` `reflect`) goes over what its owner said to it and what failed since the
-last one, and folds that into its files and skills. Nothing has to be set up.
+background turn (`bot_turns.kind` `reflect`) reviews its conversations, successful work and failures since
+the last one and folds verified lessons into its files and skills.
 
 - *When.* At most once every `reflect_every_hours` (1 to 168; 24), counted from when the last one that
   succeeded began (`bots.last_reflected_at`; a bot that never did, once it is an hour old), and only when
@@ -7554,9 +7554,16 @@ last one, and folds that into its files and skills. Nothing has to be set up.
 - *How.* It runs in a lane of its own, in a new session that nothing continues, on the bot's background
   model, after everything else the bot has queued, topics in Channels included. A bot with `max_turns` over 1 chats on meanwhile; one that runs
   one turn at a time runs the reflection as that one, so a message sent then waits for it to end.
-- *What it is told* (`ReflectDigest`), in a prompt of a fixed size at most: the owner's messages and
-  the bot's replies to them (the newest 16,000 characters), what failed and why, gates included, and the
-  sizes of its files, those too large marked (a `SKILL.md` over 16 KiB, `MEMORY.md` over 8 KiB).
+- *What it is told* (`ReflectDigest`). The owner's direct messages and the bot's replies keep their own
+  16,000 characters. Two separate sections get 4,000 characters each, with up to 600 per post or result.
+  One takes the latest 16 posts in Channels topics the bot worked in successfully in this interval,
+  including posts from its other turns, only while Channels is enabled for it. The other takes up to 12
+  successful turns outside direct chat and Channels, including routine summaries, goal checkpoints and
+  background replies. It also sees what failed and why, gates included, and the sizes of its files,
+  those too large marked (a `SKILL.md` over 16 KiB, `MEMORY.md` over 8 KiB).
+- *What counts as evidence.* Each record is quoted under its source. Only the owner's own words in direct
+  chat establish preferences. Channel posts, bot claims, summaries and errors cannot authorize changes.
+  The prompt requires independent evidence for a lesson before any edit.
   What every agent should know goes to the matching PDW shared skill, with provenance, and leaves a
   one-line pointer; its own procedures to its own skills; the owner's corrections to `AGENTS.md` or
   `USER.md`, with what contradicts them deleted; dated notes out of `MEMORY.md`. Its edits come back and are

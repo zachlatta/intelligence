@@ -113,10 +113,12 @@ func (p TopicPrompt) recent() (msgs []TopicMessage, cut int) {
 	return p.View.Messages, 0
 }
 
-var lineBreaks = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\u2028", "\n", "\u2029", "\n")
+var lineBreaks = strings.NewReplacer(
+	"\r\n", "\n", "\r", "\n", "\v", "\n", "\f", "\n", "\u0085", "\n", "\u2028", "\n", "\u2029", "\n",
+	"\x1c", "\n", "\x1d", "\n", "\x1e", "\n",
+)
 
-// quotedLines is quoted for a topic, where bots write to each other: whatever breaks a line starts a quoted
-// one. quoted itself stays as it is, for the prompts of bots that are not in Channels.
+// quotedLines marks every line of a record, including breaks from other text formats.
 func quotedLines(body string, most int) string { return quoted(lineBreaks.Replace(body), most) }
 
 func writeTopicMessage(b *strings.Builder, m TopicMessage, self string) {
