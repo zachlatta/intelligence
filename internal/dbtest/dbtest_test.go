@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zachlatta/intelligence/internal/db"
 )
 
@@ -245,6 +246,92 @@ func TestSlotIsolationPreventsLeaks(t *testing.T) {
 		}
 		if idx {
 			t.Errorf("index leaked across slot reuse")
+		}
+	})
+}
+
+// TestAnEndedTestLeavesNoConnectionsOpen: connections cost Postgres tens of megabytes each, so the
+// slot of a test that has ended keeps none of the test's, not even one that something still used at
+// the end. Only the slot's own reset connection stays.
+//
+// Not parallel: a test beside it could take the released slot and connect to it.
+func TestAnEndedTestLeavesNoConnectionsOpen(t *testing.T) {
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	watch, err := pgx.Connect(ctx, os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watch.Close(ctx)
+	var d DB
+	open := func() (n int) {
+		t.Helper()
+		if err := watch.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND application_name <> $2`, d.Name, resetApplicationName).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// Closing is not instant: the server ends a backend after its client has gone.
+	wantOpen := func(want int, when string) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			got := open()
+			if got == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s the slot has %d connections open, want %d", when, got, want)
+			}
+		}
+	}
+
+	var late *pgxpool.Conn
+	t.Run("test", func(t *testing.T) {
+		d = New(t)
+		roles := db.NewAccountRoles(d.Owner, d.Readonly)
+		defer roles.Close()
+		role, err := roles.RoleName(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'ann', 'x', $1)`, role); err != nil {
+			t.Fatal(err)
+		}
+		account, err := roles.Pool(ctx, role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var conns []*pgxpool.Conn
+		for _, p := range []*pgxpool.Pool{d.Owner, d.Owner, d.Owner, d.Readonly, d.Readonly, account, account} {
+			c, err := p.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conns = append(conns, c)
+		}
+		late = conns[0]
+		for _, c := range conns[1:] {
+			c.Release()
+		}
+		if got := open(); got != len(conns) {
+			t.Fatalf("the running test has %d connections open, want its %d: idle ones are its to use again", got, len(conns))
+		}
+	})
+	wantOpen(1, "with one still in use after its test,")
+	late.Release()
+	wantOpen(0, "after its test")
+
+	// The slot itself was kept, and works.
+	t.Run("next", func(t *testing.T) {
+		next := New(t)
+		if next.Name != d.Name {
+			t.Fatalf("got slot %s, want the released %s", next.Name, d.Name)
+		}
+		var accounts int
+		if err := next.Readonly.QueryRow(ctx, `SELECT count(*) FROM accounts`).Scan(&accounts); err != nil || accounts != 0 {
+			t.Fatalf("the next test sees %d accounts (%v), want none", accounts, err)
 		}
 	})
 }

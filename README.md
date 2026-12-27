@@ -10264,12 +10264,12 @@ so parallel test binaries and pooled connections never run out ("too many client
 
 Every package whose tests use `dbtest` has a `TestMain` that calls `dbtest.RunWithTemplate` (checked
 by `make lint`): `dbtest` migrates one shared template database per migration hash (`tmpl_<hash>`)
-and reuses a pool of warm per-hash slot databases (`s_<hash>_<id>`) and cached per-slot account-role
-pools across tests. Between tests, `dbtest` verifies a schema/trigger/function/index/role
-fingerprint, resets session roles and GUCs (`RESET ROLE; RESET ALL`), and clears touched tables with
+and reuses a pool of per-hash slot databases (`s_<hash>_<id>`) across tests. Between tests, `dbtest`
+closes the ended test's connections (each costs Postgres tens of megabytes, and what was set on its
+session goes with it), verifies a schema/trigger/function/index/role fingerprint, and clears touched tables with
 `DELETE` + `setval` on each slot's own reset connection, where `session_replication_role = replica`
 skips the FK cascade triggers (dropping and recreating any slot whose DDL, role, or seeded rows
-changed). Nothing in a reset is DDL, so the tests' backends keep their cached plans. Before it
+changed). Nothing in a reset is DDL, so the reset connection keeps its cached plans. Before it
 makes a database, `dbtest` drops what other migration versions no longer use: each slot no process
 holds (under the slot's own lock, so nobody claims it meanwhile), and a version's template and roles
 once none of its slots is held. So the warm container never fills up with what other runs left.

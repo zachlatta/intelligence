@@ -283,7 +283,7 @@ const resetApplicationName = "dbtest-reset"
 // resetConnection is the slot's reset backend. Resets run there, not on an Owner pool backend:
 // clearing accounts fires an FK cascade query per referencing table (58) and row, which costs a
 // backend that has not run them ~50 ms of planning and a warm one ~2 ms, and the Owner pool's
-// backends change as tests come and go while this one stays warm.
+// backends end with each test while this one stays warm.
 func (s *slot) resetConnection(ctx context.Context) (*pgx.Conn, error) {
 	if s.resetConn != nil && !s.resetConn.IsClosed() {
 		return s.resetConn, nil
@@ -848,7 +848,7 @@ func (sp *slotPool) giveUp(id int32, name, role string) {
 	sp.nextHint = 0
 }
 
-// Get implements db.AccountPoolCache, returning a warm per-slot account-role pool if cached.
+// Get implements db.AccountPoolCache, returning the running test's account-role pool if it has one.
 func (sp *slotPool) Get(readonly *pgxpool.Pool, role string, kind db.PoolKind) (*pgxpool.Pool, bool) {
 	sp.mu.Lock()
 	s := sp.byReadonly[readonly]
@@ -1127,12 +1127,12 @@ func (sp *slotPool) ensureSchemaInfo(ctx context.Context) error {
 
 // resetSlot verifies the slot's schema/role/seed fingerprint and discovers dirty tables,
 // sequences, and tampered account roles in a single prepared query on the slot's reset
-// connection, while the pools' session GUCs are reset on their own backends. It then deletes every
+// connection, once the test's own connections are closed. It then deletes every
 // row of every dirty table there, where session_replication_role is replica, which skips FK
 // triggers: deleting accounts otherwise runs a cascade query per referencing table (58) and row.
 // Skipping them cannot strand a row, because every table holding rows is dirty and emptied whole,
 // and a seeded table that a test changed fails the fingerprint first.
-// Intact account roles and their cached pools are retained across resets to keep backends warm.
+// Intact account roles are retained across resets.
 // Returns true if the slot is clean and safe to reuse.
 func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
 	if s.dirty.Load() {
@@ -1146,12 +1146,8 @@ func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
 	if err != nil {
 		return false
 	}
-	gucsReset := make(chan bool, 1)
-	go func() { gucsReset <- s.resetCachedPoolGUCs(ctx) }()
+	s.closeTestConns()
 	ok, err := sp.inspectAndClear(ctx, conn, s)
-	if !<-gucsReset {
-		ok = false
-	}
 	if err != nil {
 		s.closeResetConn()
 		return false
@@ -1208,60 +1204,22 @@ func (sp *slotPool) inspectAndClear(ctx context.Context, conn *pgx.Conn, s *slot
 	return true, nil
 }
 
-// resetCachedPoolGUCs runs RESET ROLE and RESET ALL on every idle backend of the slot's owner,
-// readonly, and cached account-role pools so session-level GUC or role changes (e.g. SET ROLE,
-// set_config('TimeZone', ...), set_config('row_security', 'off', false)) cannot leak to the next
-// test while preserving Postgres's warm relcache and plan cache.
-func (s *slot) resetCachedPoolGUCs(ctx context.Context) bool {
-	if !resetPoolSessionGUCs(ctx, s.owner) {
-		return false
-	}
-	if !resetPoolSessionGUCs(ctx, s.readonly) {
-		return false
-	}
+// closeTestConns closes every connection the ended test had: an idle backend keeps the catalog and
+// plans it has read, tens of megabytes, and a slot kept as many as the busiest of its tests opened.
+// Nothing set on a session (SET ROLE, set_config('TimeZone', ...)) reaches the next test either. The
+// owner and read-only pools stay open and connect again when used. A connection still in use, by a
+// server's last write for one, closes when it is given back; so nothing here waits for it. The
+// account pools go too: the next test's come from db.AccountRoles, which checks the role's password.
+func (s *slot) closeTestConns() {
 	s.acctMu.Lock()
-	pools := make([]*pgxpool.Pool, 0, len(s.accountPools))
-	for _, p := range s.accountPools {
-		pools = append(pools, p)
-	}
+	pools := s.accountPools
+	s.accountPools = nil
 	s.acctMu.Unlock()
 	for _, p := range pools {
-		if !resetPoolSessionGUCs(ctx, p) {
-			return false
-		}
+		go p.Close()
 	}
-	return true
-}
-
-func resetPoolSessionGUCs(ctx context.Context, p *pgxpool.Pool) bool {
-	n := int(p.Stat().IdleConns())
-	if n == 0 {
-		return true
-	}
-	conns := make([]*pgxpool.Conn, 0, n)
-	defer func() {
-		for _, c := range conns {
-			c.Release()
-		}
-	}()
-	for range n {
-		c, err := p.Acquire(ctx)
-		if err != nil {
-			return false
-		}
-		conns = append(conns, c)
-		batch := &pgx.Batch{}
-		batch.Queue("RESET ROLE")
-		batch.Queue("RESET ALL")
-		br := c.SendBatch(ctx, batch)
-		_, err1 := br.Exec()
-		_, err2 := br.Exec()
-		err3 := br.Close()
-		if err1 != nil || err2 != nil || err3 != nil {
-			return false
-		}
-	}
-	return true
+	s.owner.Reset()
+	s.readonly.Reset()
 }
 
 func (sp *slotPool) release(s *slot) {
