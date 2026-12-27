@@ -38,6 +38,7 @@ solo internal/signoff/ # sign-off decisions
 solo internal/bot/ # approval cards and session tokens
 solo internal/schedule/ # standing approval and execution
 solo internal/scheduler/ # dispatch and cleanup
+solo internal/repolimit/ # repository admission and hold decisions
 solo internal/web/*.go # login, credential, approval and command routes
 solo internal/web/mcpapp/ # inline approval documents
 solo internal/web/*token* # token forms

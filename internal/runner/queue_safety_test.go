@@ -16,6 +16,7 @@ func TestQueueSoloCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	for group, paths := range map[string][]string{
+		"admission":   {"internal/repolimit/repolimit.go", "internal/workflow/repository_limit.go", "internal/workflow/most_room.go"},
 		"host":        {"internal/capacity/discover.go", "internal/probe/bpf_linux.go", "internal/probe/probe.go", "internal/resources/proc.go", "AGENTS.md"},
 		"owners":      {"internal/workflow/run_owner.go", "internal/workflow/decision_wake.go", "internal/workflow/askers.go"},
 		"transfer":    {"internal/workflow/devbox_return.go", "internal/workflow/live_checks.go", "internal/workflow/v2_instructions.go"},
