@@ -681,6 +681,45 @@ func TestALaneWaitsForItsAgentOnAnotherHostToStop(t *testing.T) {
 	f.wantOn(turn, "host-2")
 }
 
+// The main chat's old agent goes on in the background once the main chat is the owner's alone. At work there it is no
+// leftover of the main chat's, which starts on another host without waiting for it, and it is not stopped.
+func TestTheMainChatDoesNotWaitForItsOldAgentAtWorkInTheBackground(t *testing.T) {
+	t.Parallel()
+	for name, recorded := range map[string]bool{"its turn runs": true, "its turn is starting": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := roomy(t)
+			f.warmed()
+			b := f.ownerMain("rover", true)
+			round := f.post1("rover", Token(f.token(f.ann, "input"), ""), NewMessage{Text: "Count the nests."}).TurnID
+			if lane := f.text(`SELECT lane_id::text FROM bot_turns WHERE id = $1`, round); lane != b.BackgroundThreadID {
+				t.Fatalf("an agent's message is in lane %s, want the background", lane)
+			}
+			f.pass()
+			if a := f.wantOn(round, "host-1"); a.ReuseAgentID != "agent-1" {
+				t.Fatalf("the background reuses %q, want the main chat's old agent", a.ReuseAgentID)
+			}
+			if recorded {
+				f.run(round, "agent-1")
+			} else {
+				f.agent("agent-1", "running", 0, "") // the host says so before the start's result is in
+			}
+
+			f.loads(load{90, 20}, calm)
+			turn := f.say("rover", "", "And the kingfisher?")
+			f.pass()
+			f.wantOn(turn, "host-2")
+			f.pass() // with the main chat at work on host-2
+			if n := f.count(`SELECT count(*) FROM commands WHERE kind = 'cancel_agent'`); n != 0 {
+				t.Fatalf("%d stops sent, want none", n)
+			}
+			if got, _ := f.turn(round); got.Status != map[bool]string{true: TurnRunning, false: TurnStarting}[recorded] {
+				t.Fatalf("the background's turn = %+v", got)
+			}
+		})
+	}
+}
+
 // A host that comes back from the dead with a lane's old agent at work, while the lane runs elsewhere, has it stopped.
 func TestAnAgentThatComesBackWhileItsLaneRunsElsewhereIsStopped(t *testing.T) {
 	t.Parallel()

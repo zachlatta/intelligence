@@ -7115,7 +7115,7 @@ thread nor a routine holds up the main chat. The rules:
 check still runs when the bot's own computer is dead. Its gate and its turns run on that host; empty, as every
 routine is until someone says otherwise, is the bot's own. Set it as **Computer** in the Routines tab's form, with `host` in
 the API, or with `--host` of `intelligence bot routine create|update`; `--host ""` clears it. It takes an
-enrolled, always-on host of the account that gives lanes a folder (not one archived, `ephemeral` or
+enrolled, always-on host of the account that may run bots (Which host, below) and gives lanes a folder (not one archived, `ephemeral` or
 `intermittent`), and a bot on the `paseo` runtime with no repository attached; while a routine has one, the bot takes
 neither a repository nor the container runtime (409). Such a turn is *away* (`bot_turns.away`):
 

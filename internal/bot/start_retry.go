@@ -556,13 +556,18 @@ func (e *Engine) strayStartTx(ctx context.Context, tx pgx.Tx, commandID string, 
 	return err
 }
 
+// agentInUse is the condition that an unfinished turn runs on agent of host (SQL expressions), or is starting on it.
+func agentInUse(host, agent string) string {
+	return `EXISTS (SELECT 1 FROM bot_turns u LEFT JOIN commands uc ON uc.id = u.start_command_id
+		WHERE u.host = ` + host + ` AND u.status IN ('starting', 'running')
+		  AND (u.agent_id = ` + agent + ` OR u.agent_id = '' AND uc.args->>'reuseAgentId' = ` + agent + `))`
+}
+
 // stopAgentTx stops agent on host, unless an unfinished turn runs on it: a retry, or a later turn,
 // may continue the same warm agent.
 func stopAgentTx(ctx context.Context, tx pgx.Tx, host, agent string, now time.Time) error {
 	var used bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns t LEFT JOIN commands c ON c.id = t.start_command_id
-		WHERE t.host = $1 AND t.status IN ('starting', 'running')
-		  AND (t.agent_id = $2 OR t.agent_id = '' AND c.args->>'reuseAgentId' = $2))`, host, agent).Scan(&used); err != nil || used {
+	if err := tx.QueryRow(ctx, `SELECT `+agentInUse("$1", "$2"), host, agent).Scan(&used); err != nil || used {
 		return err
 	}
 	_, err := enqueue(ctx, tx, host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: agent}, startTTL, now)

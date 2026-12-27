@@ -131,10 +131,12 @@ func (errAtWorkElsewhere) Error() string {
 
 type laneAgent struct{ Host, Agent string }
 
-// atWorkSQL is the condition on an ended turn a that its agent g, on host h, is still at work there, as h says now ($1).
-const atWorkSQL = `a.status IN ('succeeded', 'failed', 'canceled') AND a.runtime = 'paseo' AND a.agent_id <> '' AND a.finished_at > $1::timestamptz - interval '7 days'
+// atWorkSQL is the condition on an ended turn a that its agent g, on host h, is still at work there, as h says now ($1), and
+// for no other turn: the main chat's old agent may go on in the background, or the other way round (sessionOf).
+var atWorkSQL = `a.status IN ('succeeded', 'failed', 'canceled') AND a.runtime = 'paseo' AND a.agent_id <> '' AND a.finished_at > $1::timestamptz - interval '7 days'
 	AND g.host = a.host AND g.id = a.agent_id AND g.status IN ('running', 'initializing')
-	AND h.name = a.host AND h.connected AND h.last_seen > $1::timestamptz - interval '1 minute'`
+	AND h.name = a.host AND h.connected AND h.last_seen > $1::timestamptz - interval '1 minute'
+	AND NOT ` + agentInUse("a.host", "a.agent_id")
 
 // laneFreeFor refuses, with errAtWorkElsewhere, a start of lane on host while an agent of it works on another.
 func laneFreeFor(ctx context.Context, tx pgx.Tx, lane, host string, now time.Time) error {
