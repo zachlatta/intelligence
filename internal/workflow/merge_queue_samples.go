@@ -208,6 +208,7 @@ func (e *Engine) sampleTrain(ctx context.Context, sub trainSubject, a trainAutho
 			switch t.Phase {
 			case "pushing", "uncertain", "deploying", "watching":
 				ask("range", hostclient.TrainInspection{Kind: "range", Build: &b})
+				ask("contains", hostclient.TrainInspection{Kind: "contains", Head: b.Train.Tip})
 				for _, name := range b.Post {
 					ask("post:"+name, hostclient.TrainInspection{Kind: "check", Head: b.Train.Tip, Check: name})
 				}
@@ -328,6 +329,17 @@ func (a trainAuthority) localSample(ctx context.Context, key string, i hostclien
 		head, err := a.host.Current(ctx)
 		if err == nil && (i.Kind == "current" || a.host.ExcludesPush(ctx, i.Base, i.Head, head)) {
 			s.Head, s.Result = head, "pass"
+		}
+	case "contains":
+		head, err := a.host.Current(ctx)
+		if err == nil {
+			err = a.host.ContainsPush(ctx, i.Head, head)
+			s.Head = head
+			if err == nil {
+				s.Result = "pass"
+			} else if errors.Is(err, runner.ErrTrainMismatch) {
+				s.Result = "fail"
+			}
 		}
 	case "range":
 		if i.Build != nil {

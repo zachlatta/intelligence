@@ -6470,7 +6470,11 @@ triage that cannot tell which change fails, a rebuild of generated files or a ch
 time) is tried at most three times on one train, each recorded in `repo_merge_train_steps` as
 `no_verdict` or `time_limit`; at the third the queue stops, with the reason in `stopped_reason`. The service reserves the lease
 and rechecks the members, reviews, stop setting and exact passing receipt before sending.
-An uncertain push keeps the lease until the outcome is established. A delivered train stays
+An uncertain push keeps the lease until the outcome is established. When the branch has moved on
+since, the train is delivered if the branch's history has its exact tip, and is never sent again; the
+queue then stops for a person to check the deployment, as its watch cannot tell the two changes apart.
+The host reads that history from its own copy, `history.git` in its release directory, and fetches
+only what the branch added since. A delivered train stays
 under verification during deployment and the watch. Observation gaps restart the watch.
 A failure stops the queue and holds the lease for owner review. See the queue settings API
 for recovery. A successful watch closes the train and releases the lease.

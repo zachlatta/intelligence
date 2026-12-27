@@ -497,3 +497,24 @@ func (h TrainHost) ExcludesPush(ctx context.Context, base, candidate, observed s
 	commits := strings.Fields(history)
 	return err == nil && len(commits) <= 4096 && !slices.Contains(commits, candidate)
 }
+
+// ContainsPush says whether candidate is in the branch's history up to observed: nil when it is,
+// ErrTrainMismatch when a complete history has no such commit. Any other error proves nothing.
+func (h TrainHost) ContainsPush(ctx context.Context, candidate, observed string) error {
+	if !shaRE.MatchString(candidate) || !shaRE.MatchString(observed) {
+		return errTrainRead
+	}
+	if shallow, err := git(ctx, h.env(), h.Remote, "rev-parse", "--is-shallow-repository"); err != nil || shallow != "false" {
+		return errTrainRead
+	}
+	if _, err := git(ctx, h.env(), h.Remote, "rev-parse", "--verify", "--quiet", observed+"^{commit}"); err != nil {
+		return errTrainRead
+	}
+	if _, err := git(ctx, h.env(), h.Remote, "rev-parse", "--verify", "--quiet", candidate+"^{commit}"); err != nil {
+		if gitSaysNo(ctx, err) {
+			return ErrTrainMismatch // observed and its whole history are here, and candidate is not
+		}
+		return errTrainRead
+	}
+	return trainAncestor(ctx, h.env(), h.Remote, candidate, observed)
+}

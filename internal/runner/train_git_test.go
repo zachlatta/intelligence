@@ -48,10 +48,13 @@ func (plainTrainChecks) Run(ctx context.Context, dir string, env []string, c Gat
 type fixtureIssuer struct {
 	reads, writes, receives atomic.Int32
 	beforeWrite             func()
+	beforeRead              func(n int32) // the n-th read login
 }
 
 func (f *fixtureIssuer) Read(_ context.Context, t TrainTarget) (*TrainSecret, error) {
-	f.reads.Add(1)
+	if n := f.reads.Add(1); f.beforeRead != nil {
+		f.beforeRead(n)
+	}
 	return &TrainSecret{Target: t, Identity: "reader", Scope: "read", Token: []byte("synthetic-read"), Expires: time.Now().Add(time.Minute)}, nil
 }
 
@@ -370,4 +373,81 @@ func TestTrainHTTPSDelivery(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTrainHistoryMirror: what a push left on the branch is read from a copy of the branch's history that
+// stays on the host: the whole history comes once, later commits as they are added, and nothing when the
+// branch did not move. A first copy that outlasts one question goes on, and answers the next.
+func TestTrainHistoryMirror(t *testing.T) {
+	t.Parallel()
+	g, local := releaseRig(t, "true")
+	h, issuer := localTrainService(t, g, local.Rules, "green")
+	ctx := t.Context()
+	base := g.remoteMain()
+	other := strings.Repeat("a", 40)
+	mirror := filepath.Join(h.Dir, "history.git")
+
+	late, cancel := context.WithCancel(ctx)
+	issuer.beforeRead = func(n int32) {
+		if n == 2 { // the first fetch, after the look at the branch
+			cancel()
+		}
+	}
+	if _, ok, err := h.ExcludesPush(late, base, other); err == nil || ok {
+		t.Fatal("answered without the history")
+	}
+	issuer.beforeRead = nil
+	h.historyIdle(t)
+
+	reads := issuer.reads.Load()
+	tip := g.moveMain("more", map[string]string{"later": "1"})
+	if got, ok, err := h.ExcludesPush(ctx, base, other); err != nil || !ok || got != tip {
+		t.Fatalf("a commit nobody pushed: %q %v %v", got, ok, err)
+	}
+	if n := issuer.reads.Load() - reads; n != 2 {
+		t.Fatalf("%d logins for a look and one fetch", n)
+	}
+	reads = issuer.reads.Load()
+	if head, err := h.ContainsPush(ctx, base); err != nil || head != tip {
+		t.Fatalf("a commit of the branch: %q %v", head, err)
+	}
+	if head, err := h.ContainsPush(ctx, other); !errors.Is(err, ErrTrainMismatch) || head != tip {
+		t.Fatalf("a commit nobody pushed is in the history: %q %v", head, err)
+	}
+	if n := issuer.reads.Load() - reads; n != 2 {
+		t.Fatalf("fetched a branch that did not move: %d logins", n)
+	}
+	if _, ok, _ := h.ExcludesPush(ctx, base, tip); ok {
+		t.Fatal("excluded a push that landed")
+	}
+	if _, err := os.Stat(mirror); err != nil {
+		t.Fatal("no copy stayed", err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(h.Dir, "history-*")); len(left) != 0 {
+		t.Fatalf("copies made for one question stayed: %v", left)
+	}
+	// A rewound branch is never proof of anything.
+	gitT(t, g.remote, "update-ref", "refs/heads/main", base)
+	if _, err := h.ContainsPush(ctx, tip); err == nil || errors.Is(err, ErrTrainMismatch) {
+		t.Fatalf("a rewound branch answered: %v", err)
+	}
+	// A damaged copy is made again.
+	gitT(t, g.remote, "update-ref", "refs/heads/main", tip)
+	if err := os.Remove(filepath.Join(mirror, "HEAD")); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = h.ContainsPush(ctx, base)
+	if head, err := h.ContainsPush(ctx, base); err != nil || head != tip {
+		t.Fatalf("a damaged copy stayed: %q %v", head, err)
+	}
+}
+
+// historyIdle waits until no fetch of the history goes on.
+func (h GitHubTrain) historyIdle(t *testing.T) {
+	t.Helper()
+	unlock, err := lockFile(t.Context(), filepath.Join(h.Dir, "history.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
 }

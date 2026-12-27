@@ -132,7 +132,9 @@ func (e *Engine) observeTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	if !online || err != nil {
 		return unknown()
 	}
-	if sending && (head != b.Train.Tip || b.Remote != a.host.Remote) {
+	// The branch moved on past the delivered commit: its history has the tip, whoever pushed since.
+	past := head != b.Train.Tip && v.answers["contains"].Result == "pass" && v.answers["contains"].Head == head
+	if sending && (head != b.Train.Tip && !past || b.Remote != a.host.Remote) {
 		if err == nil && head == b.Train.Base && t.Phase == "pushing" {
 			var pending bool
 			if err := tx.QueryRow(ctx, "SELECT coalesce(release_until>$2,false) FROM repo_merge_trains WHERE id=$1", t.ID, now).Scan(&pending); err != nil || pending {
@@ -156,7 +158,11 @@ func (e *Engine) observeTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		}
 		return t.step(ctx, tx, "stopped", why, now)
 	}
-	if err != nil || head != b.Train.Tip {
+	if !sending && past {
+		return stop("The release was delivered at " + shortSha(b.Train.Tip) + ", and a later commit, " + shortSha(head) +
+			", reached the branch before its watch ended: another change, or one that takes the release back. Check the deployment")
+	}
+	if !sending && head != b.Train.Tip {
 		return stop("deployment changed or rollback detected, review required")
 	}
 	var intact bool
@@ -187,13 +193,13 @@ func (e *Engine) observeTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		}
 		base = item.Tip
 	}
-	if base != head {
+	if base != b.Train.Tip {
 		return stop("train members do not reach the delivered tip")
 	}
 	if len(b.Post) == 0 || v.answers["range"].Result == "fail" {
 		return stop("incomplete release or changed deployment checks")
 	}
-	if v.answers["range"].Result != "pass" || v.answers["range"].Head != head {
+	if v.answers["range"].Result != "pass" || v.answers["range"].Head != b.Train.Tip {
 		return unknown()
 	}
 	if sending {

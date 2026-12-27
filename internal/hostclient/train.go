@@ -145,6 +145,8 @@ func (i TrainInspection) valid(t runner.TrainTarget) bool {
 	case "member":
 		return runIDOK(i.RunID) && (i.Workspace != "") != (i.Generation > 0) && i.Generation >= 0 &&
 			len(i.Workspace) <= 512 && i.Base == "" && i.Head == "" && i.Check == "" && i.Build == nil
+	case "contains":
+		return gitCommitSHARe.MatchString(i.Head) && i == (TrainInspection{Kind: i.Kind, Head: i.Head})
 	case "history":
 		return gitCommitSHARe.MatchString(i.Base) && gitCommitSHARe.MatchString(i.Head) &&
 			i == (TrainInspection{Kind: i.Kind, Base: i.Base, Head: i.Head})

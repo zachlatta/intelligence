@@ -122,6 +122,8 @@ func (s *TrainService) inspect(ctx context.Context, h *runner.GitHubTrain, i Tra
 		if !excludes {
 			err = errTrain
 		}
+	case "contains":
+		v.Head, err = h.ContainsPush(ctx, i.Head)
 	case "range":
 		if i.Build == nil {
 			err = errTrain

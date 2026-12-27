@@ -210,21 +210,91 @@ func (h GitHubTrain) fetch(ctx context.Context, repo, dst, expected string) erro
 	return nil
 }
 
-func (h GitHubTrain) ExcludesPush(ctx context.Context, base, candidate string) (string, bool, error) {
+// historyFill bounds one fetch of the branch's history: a large repository's first takes minutes.
+const historyFill = 10 * time.Minute
+
+// history is the branch's tip now, and a host whose remote is this host's own copy of the branch's
+// whole history, up to that tip. The copy stays, so only commits added since are fetched. A first copy
+// can outlast the question that asked for it: it goes on, and answers the next one.
+func (h GitHubTrain) history(ctx context.Context) (string, TrainHost, error) {
+	local := h.local()
 	tip, err := h.Current(ctx)
 	if err != nil {
-		return "", false, err
+		return "", local, err
 	}
-	dir, err := os.MkdirTemp(h.Dir, "history-")
+	local.Remote = filepath.Join(h.Dir, "history.git")
+	unlock, err := lockFile(ctx, filepath.Join(h.Dir, "history.lock"))
 	if err != nil {
-		return "", false, errTrainRead
+		return "", local, errTrainRead
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
-	local := h.local()
-	local.Remote = dir
-	if _, err := git(ctx, local.env(), dir, "init", "-q", "--bare"); err != nil ||
-		h.fetch(ctx, dir, "refs/remotes/origin/"+h.Target.Branch, tip) != nil || !local.ExcludesPush(ctx, base, candidate, tip) {
+	filled := make(chan error, 1)
+	go func() {
+		defer unlock()
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), historyFill)
+		defer cancel()
+		filled <- h.fillHistory(ctx, local.Remote, tip)
+	}()
+	select {
+	case err = <-filled:
+	case <-ctx.Done():
+		err = errTrainRead
+	}
+	return tip, local, err
+}
+
+// fillHistory brings the copy in dir up to tip. Only the holder of its lock calls it. The fetch never
+// forces, so a branch that was rewound is refused, not followed.
+func (h GitHubTrain) fillHistory(ctx context.Context, dir, tip string) error {
+	env, ref := h.local().env(), "refs/remotes/origin/"+h.Target.Branch
+	held := func() string {
+		if bare, err := git(ctx, env, dir, "rev-parse", "--is-bare-repository"); err != nil || bare != "true" {
+			return ""
+		}
+		at, err := git(ctx, env, dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+		if err != nil {
+			return ""
+		}
+		return at
+	}
+	if held() == tip {
+		return nil
+	}
+	// What a fetch that was killed left behind: no other fetch goes on while the lock is held.
+	for _, name := range []string{ref + ".lock", "packed-refs.lock", "objects/pack/tmp_*"} {
+		left, _ := filepath.Glob(filepath.Join(dir, name))
+		for _, path := range left {
+			_ = os.Remove(path)
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return errTrainRead
+	}
+	if _, err := git(ctx, env, dir, "init", "-q", "--bare"); err != nil {
+		_ = os.RemoveAll(dir)
+		return errTrainRead
+	}
+	if err := h.fetch(ctx, dir, ref, tip); err != nil {
+		if ctx.Err() == nil && held() == "" {
+			_ = os.RemoveAll(dir) // damaged, or never complete: the next question starts over
+		}
+		return errTrainRead
+	}
+	return nil
+}
+
+func (h GitHubTrain) ExcludesPush(ctx context.Context, base, candidate string) (string, bool, error) {
+	tip, local, err := h.history(ctx)
+	if err != nil || !local.ExcludesPush(ctx, base, candidate, tip) {
 		return "", false, errTrainRead
 	}
 	return tip, true, nil
+}
+
+// ContainsPush is the branch's tip now, with nil when candidate is in its history.
+func (h GitHubTrain) ContainsPush(ctx context.Context, candidate string) (string, error) {
+	tip, local, err := h.history(ctx)
+	if err != nil {
+		return "", err
+	}
+	return tip, local.ContainsPush(ctx, candidate, tip)
 }
