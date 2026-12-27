@@ -27,6 +27,8 @@ func TestIdleQueueStaleWake(t *testing.T) {
 			f.capRuns(1)
 			f.going(wf, "taker")
 			f.clock.Add(70 * time.Second)
+			// Keep the stream live but the agent report stale. Only the cap should block the wake.
+			f.report(64*gib, 4*gib, nil)
 			if how == "input" {
 				if err := workflow.NewEngine(f.d.Owner, f.clock.Now).AddInput(t.Context(), f.h.acct.ID, run, "note"); err != nil {
 					t.Fatal(err)
@@ -34,8 +36,8 @@ func TestIdleQueueStaleWake(t *testing.T) {
 			} else if code, _, msg := enqueue(t, f.h, "host-1", "op", `{"kind":"send_message","args":{"agentId":"idle","text":"note"}}`); code != http.StatusAccepted {
 				t.Fatal(msg)
 			}
-			if f.status(run) != workflow.Queued {
-				t.Fatal("wake bypassed a full host")
+			if f.status(run) != workflow.Queued || !strings.Contains(f.reason(run), "concurrency") {
+				t.Fatalf("wanted a wake queued by the cap, got %s %q", f.status(run), f.reason(run))
 			}
 		})
 	}
@@ -238,6 +240,8 @@ func TestIdleQueueInterruptedReport(t *testing.T) {
 			case "disconnected":
 				ownerExec(t, f.d, "UPDATE hosts SET connected=false")
 			case "stale":
+				// No pong from the original stream can refresh this silent one.
+				ownerExec(t, f.d, "UPDATE hosts SET stream_id=gen_random_uuid()")
 				f.clock.Add(70 * time.Second)
 			case "missing agent":
 				f.showAgents(nil)
@@ -280,6 +284,9 @@ func TestIdleQueueInterruptedReport(t *testing.T) {
 					t.Fatal("sent while offline")
 				}
 				f.clock.Add(time.Minute)
+				if how == "stale" {
+					f.b = openStream(t, f.h, "host-1")
+				}
 				f.showAgents(agents)
 			}
 			for range ids {
