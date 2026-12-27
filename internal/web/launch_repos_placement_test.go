@@ -104,6 +104,15 @@ func TestALaunchLimitedToAFolderGoesToAnotherMachineWithIt(t *testing.T) {
 	f.launched(t, id, token, "host-c", "/w/app", false)
 }
 
+// One that launches only in the other machine's folder waits there: on its workflow's own it would be refused.
+func TestALaunchLimitedToAnotherMachinesFolderWaitsThere(t *testing.T) {
+	t.Parallel()
+	f := newLaunchFleet(t)
+	ownerExec(t, f.d, `UPDATE host_minutes SET cpu_avg_pct = $1, mem_available_min = mem_total * 0.5 WHERE host = 'host-b'`, full.cpu)
+	id, token := f.token(t, "/opt/app")
+	f.launched(t, id, token, "host-b", "/opt/app", true)
+}
+
 // Listing the repository by name as well changes nothing: a run on a host is checked by its folder.
 func TestALaunchLimitedToAFolderAndItsRepositoryWaitsToo(t *testing.T) {
 	t.Parallel()

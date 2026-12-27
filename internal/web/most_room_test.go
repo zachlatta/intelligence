@@ -412,7 +412,7 @@ func TestANewRunLocksQueuesInNameOrder(t *testing.T) {
 	for name, tc := range map[string]struct{ own, input string }{
 		"its own takes no work":     {"host-a", "Fix it"},
 		"its own is a burst devbox": {"host-c", "Fix it"},
-		// host-c may take the work of /w/other, which only host-b has, but no work without a repository.
+		// host-c may take the work of /w/other, which it lacks, but no work without a repository: it sends it home.
 		"its own is a burst devbox without the repository": {"host-c", "Repo: /w/other\n\nFix it"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -423,10 +423,11 @@ func TestANewRunLocksQueuesInNameOrder(t *testing.T) {
 				def := workflow.Starting
 				def.Host = tc.own
 				wf = createWorkflow(t, f.h, def)
-				f.roots["host-b"] = "/w/other"
+				f.roots["host-a"], f.roots["host-b"] = "/w/other", "/w/other"
 			}
 			f.loads(t, full, full, full)
 			if tc.input != "Fix it" {
+				allowOnBoxes(t, f.d, wf, "host-a", "/w/other")
 				allowOnBoxes(t, f.d, wf, "host-b", "/w/other")
 			}
 			ownerExec(t, f.d, `UPDATE hosts SET draining = true WHERE name = 'host-a'`)
@@ -558,15 +559,17 @@ func TestImmediateWorkStaysOnItsOwnMachineWhileThatIsDisconnected(t *testing.T) 
 	})
 }
 
-// Only a run that waits says that it does: not one its own machine starts because the only one with
-// its repository is full.
+// Only a run that waits says that it does: not one its own machine, which only lost its connection, starts
+// because the other with its repository is full.
 func TestOnlyAQueuedRunSaysItWaits(t *testing.T) {
 	t.Parallel()
-	f := newPlacementFleet(t) // host-c alone has /w/other
+	f := newPlacementFleet(t) // host-a and host-b have /w/app
 	wf := f.matched(t, "host-b")
+	f.loads(t, full, full, full)
+	ownerExec(t, f.d, `UPDATE hosts SET stream_id = NULL, connected = false WHERE name = 'host-b'`)
 	why := func(b busy, queued bool) string {
-		f.loads(t, full, b, full)
-		run := startRun(t, f.h, wf, "Repo: /w/other\n\nFix it")
+		ownerExec(t, f.d, `UPDATE host_minutes SET cpu_avg_pct = $1, mem_available_min = mem_total * (1 - $2::float8) WHERE host = 'host-b'`, b.cpu, b.mem)
+		run := startRun(t, f.h, wf, "Repo: /w/app\n\nFix it")
 		f.on(t, run, "host-b", queued)
 		return fmt.Sprint(runField(t, f.h, run, "admission_reason"), "|", runField(t, f.h, run, "queue_reason"))
 	}
@@ -690,7 +693,7 @@ func TestTheMostRoomIsNoUseWithoutTheRepository(t *testing.T) {
 		}
 		f.together(t, idle, full, full)
 		for _, run := range runs {
-			f.on(t, run, "host-b", true)
+			f.on(t, run, "host-c", true)
 		}
 		f.together(t, idle, full, busy{5, 0.2})
 		f.together(t, idle, full, busy{5, 0.2}) // the queue moves one a pass to a machine
@@ -701,8 +704,8 @@ func TestTheMostRoomIsNoUseWithoutTheRepository(t *testing.T) {
 }
 
 // With no permanent host, a workflow's own burst devbox that lacks the repository may not have the run.
-// Only a run that would wait there is refused: another box that may take it, and has room, does.
-func TestARefusedWaitingHostRefusesOnlyARunThatWouldWait(t *testing.T) {
+// It is not refused for that: another box that may take it does, at once or when it has room.
+func TestARefusedWaitingHostRefusesNoRunAnotherBoxMayTake(t *testing.T) {
 	t.Parallel()
 	for name, b := range map[string]busy{"another has room": {5, 0.2}, "none has room": full} {
 		t.Run(name, func(t *testing.T) {
@@ -714,16 +717,10 @@ func TestARefusedWaitingHostRefusesOnlyARunThatWouldWait(t *testing.T) {
 			allowOnBoxes(t, f.d, wf, "host-b", "/w/other")
 			ownerExec(t, f.d, `UPDATE hosts SET ephemeral = true`)
 			code, body := startRunOn(t, f.h, wf, "Repo: /w/other\n\nFix it", "")
-			if b == full {
-				if code != http.StatusBadRequest {
-					t.Fatalf("start = %d %s, want it refused", code, body)
-				}
-				return
-			}
 			if code != http.StatusCreated {
 				t.Fatalf("start = %d %s", code, body)
 			}
-			f.on(t, body, "host-b", false)
+			f.on(t, body, "host-b", b == full)
 		})
 	}
 }

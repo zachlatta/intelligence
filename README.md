@@ -4805,10 +4805,12 @@ a new run, an overflow, host `auto`, a release from dependencies and a re-placem
 (email and voice memo triggers: The run queue, below) keeps its workflow's own host while that takes it, as it
 may need a login kept there, and also while that is only disconnected, not draining or put away. A retry
 starts where the failed run went, and a mapped workflow whose routes come from Git on its own host. With no
-host that has room, the run queues on its workflow's host, and `queue_reason` says that nobody named a
-machine. A new run whose `Repo:` line names a repository goes to a host that reports it. While those are full
-or take no work now, it stays on its workflow's own host, whether that has the repository or not, and starts
-there if that has room (on `auto`, when none of them takes work now, it is refused, as for any repository).
+host that has room, the run queues on its workflow's host if that reports the run's repository, in a folder
+the agent token that launches it may use, even while that host takes no work now; else on the first eligible
+host by name. `queue_reason` says that nobody named a machine. A new run whose `Repo:` line names a repository
+goes to a host that reports it, and waits as above while those are full. While none of them takes work now, it
+stays on its workflow's own host, whether that has the repository or not, and starts there if that has room
+(on `auto` it is then refused, as for any repository).
 Only when no host reports the repository is the run placed as if it named none. A run that names no
 repository, for its workflow's project finder to pick one, goes only to a host with a clone of every
 repository its workflow's own host reports; while none has room it starts or waits on its own, on `auto` and
@@ -10576,7 +10578,7 @@ origin (another site's request is refused with 403), and those with a body must 
   400 for a definition that cannot run. `PUT /api/workflows/{id}`, the same body: the next version.
   Either takes an optional `"variantOf"` (a source workflow's id, or `""` for none): Model variants, above.
 - `POST /api/workflow-runs` with `{"workflowId", "input"}`: starts a run on the machine with the
-  most room (201, with its `Location`), or queues it on the workflow's host while none has room; 400 for a workflow
+  most room (201, with its `Location`), or queues it while none has room (The most room, above); 400 for a workflow
   saved without one. Optional `"dependsOn"` (run or run-proposal UUIDs) and
   `"dependencyCondition"` make it a dependent run (Dependencies, above); optional `"repo"` skips the
   project finder (Explicit repository, above); optional `"withoutEnvironment"` starts a V2 run without
@@ -11133,9 +11135,6 @@ Server:
   `WORKFLOW_QUEUE_REPOSITORY_LIMIT`: `on` (or `1`) makes new runs that agents launch wait while their
   repository has as many open runs as it lands in a day (Open runs per repository, above); default
   `off` (or `0`), which only records in `repository_limit_holds` which it would have held.
-  Before turning it on, fix this: a launch that names no host and asks for a repository that only
-  another host reports must queue there while it is held or that host is full, not fall back to its
-  workflow's host and fail with a 400.
   `WORKFLOW_QUEUE_DYNAMIC_ADMISSION`: `on` (or `1`) lets the dynamic check decide whether a host has
   room (Room by what the host reports, above); default `off` (or `0`), which only records in
   `admission_checks` what it would say. It changes no host's overrides.

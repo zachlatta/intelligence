@@ -444,16 +444,16 @@ func launchableHosts(ctx context.Context, tx pgx.Tx, account int64, hosts []stri
 }
 
 // placeNewRun chooses the host for a new run of d that nobody named one for (auto: for host auto): the
-// eligible host with the most room (mostRoom); with none that has room, the workflow's own, else for
-// host auto the first eligible, where the run queues until one has room. why says why, in words ("" when
-// there was nothing to choose); waits does instead when none has room, for a run that then queues (its
-// workflow's own may start it all the same). It holds the queue locks of every host it chose among and
-// of the one where the run ends up waiting, all taken in name order. With deps, the run waits for them,
-// not for room: it is only placed. A run not on auto that no host can be chosen for keeps its
-// workflow's, and what that host lacks is said there; so does one on auto that names no repository, when
-// no available host has all its workflow's has. Immediate work whose own machine is only disconnected
-// stays there too: that is brief, and it may need a login kept there. An agent token's launch limit
-// leaves out the hosts it would be refused on (launchableHosts).
+// eligible host with the most room (mostRoom); with none that has room, the workflow's own if that has the
+// run's repository (waitingHost), else, as for host auto, the first eligible, where the run queues until one
+// has room. why says why, in words ("" when there was nothing to choose); waits does instead when none has
+// room, for a run that then queues (its workflow's own may start it all the same). It holds the queue locks of
+// every host it chose among and of the one where the run ends up waiting, all taken in name order. With deps,
+// the run waits for them, not for room: it is only placed. A run not on auto that no host can be chosen for
+// keeps its workflow's, and what that host lacks is said there; so does one on auto that names no repository,
+// when no available host has all its workflow's has. Immediate work whose own machine is only disconnected
+// stays there too: that is brief, and it may need a login kept there. An agent token's launch limit leaves out
+// the hosts it would be refused on (launchableHosts).
 func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d Definition, workflowID, input, explicitRepo, priority string, candidateTier int, auto, deps bool) (host, why, waits string, _ error) {
 	if priority == PriorityImmediate && !auto {
 		if off, err := e.onlyDisconnected(ctx, tx, d.Host); err != nil || off {
@@ -521,14 +521,9 @@ func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d De
 	if deps {
 		return hosts[0], "", "", nil
 	}
-	// Where it waits when none has room, which need not be a host it may start on now: its workflow's, or
-	// where that sends it home to, by the rule its start goes by, so the start locks no other queue later.
-	wait := hosts[0]
+	wait := hosts[0] // where it waits when none has room
 	if !auto {
-		var refusal *Refusal
-		if wait, _, err = e.newRunHost(ctx, tx, account, workflowID, d, d.Host, "", input, explicitRepo); errors.As(err, &refusal) {
-			wait = d.Host // the start is refused, if it comes to that
-		} else if err != nil {
+		if wait, err = e.waitingHost(ctx, tx, account, d, workflowID, input, explicitRepo, hosts, repos); err != nil {
 			return "", "", "", err
 		}
 	}
@@ -550,6 +545,34 @@ func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d De
 		return wait, "", "", nil
 	}
 	return wait, "", waitsHere(wait, d.Host), nil
+}
+
+// waitingHost is where a new run of d in repos that nobody named a host for waits when none of hosts, those
+// it may start on, has room: its workflow's, or where that sends it home to, by the rule its start goes by,
+// so the start locks no other queue later. That need not be one of hosts, as it may only be away for now,
+// but it must have repos, in a folder the run's token may launch in: else the run waits on the first of hosts.
+func (e *Engine) waitingHost(ctx context.Context, tx pgx.Tx, account int64, d Definition, workflowID, input, explicitRepo string, hosts []string, repos []repoRef) (string, error) {
+	own, _, err := e.newRunHost(ctx, tx, account, workflowID, d, d.Host, "", input, explicitRepo)
+	var refusal *Refusal
+	if errors.As(err, &refusal) {
+		own = d.Host // the start is refused, if it comes to that
+	} else if err != nil {
+		return "", err
+	}
+	if len(repos) == 0 || slices.Contains(hosts, own) {
+		return own, nil
+	}
+	having, err := reportingHosts(ctx, tx, account, repos)
+	if err != nil {
+		return "", err
+	}
+	if having, err = launchableHosts(ctx, tx, account, having, repos); err != nil {
+		return "", err
+	}
+	if !slices.Contains(having, own) {
+		return hosts[0], nil
+	}
+	return own, nil
 }
 
 // movableReason says why queued run id cannot change host ("" when it can): only a run that has
