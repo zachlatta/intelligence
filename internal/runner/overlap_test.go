@@ -146,3 +146,71 @@ func TestOverlapReadsTheMigrationsBefore(t *testing.T) {
 		}
 	}
 }
+
+// Postgres runs a DEFAULT, a CHECK, a USING and an index's expressions for the rows there are, some of
+// them while it migrates: a function in one that it does not know may do anything, EXECUTE included.
+func TestOverlapRefusesAnUnknownFunctionInADefinition(t *testing.T) {
+	t.Parallel()
+	for _, sql := range []string{
+		`ALTER TABLE hosts ADD COLUMN n int DEFAULT clear_hosts();`,
+		`ALTER TABLE hosts ADD COLUMN n int DEFAULT 1 + clear_hosts();`,
+		`ALTER TABLE hosts ADD COLUMN n int DEFAULT public.clear_hosts();`,
+		`ALTER TABLE hosts ADD COLUMN n int DEFAULT "clear_hosts"();`,
+		`ALTER TABLE hosts ADD COLUMN n int DEFAULT public.now();`,
+		`ALTER TABLE hosts ADD COLUMN n int DEFAULT 0 CHECK (clear_hosts() = n);`,
+		`ALTER TABLE hosts ADD CHECK (clear_hosts() > 0);`,
+		`ALTER TABLE hosts ADD CONSTRAINT short CHECK (clear_hosts() > 0);`,
+		`ALTER TABLE hosts ADD COLUMN n int GENERATED ALWAYS AS (clear_hosts()) STORED;`,
+		`ALTER TABLE hosts ALTER COLUMN name TYPE int USING clear_hosts();`,
+		`ALTER TABLE hosts ALTER COLUMN name SET DEFAULT clear_hosts();`,
+		`CREATE TABLE widgets (id bigint, n int DEFAULT clear_hosts()); INSERT INTO widgets (id) VALUES (1);`,
+		`CREATE TABLE widgets (id bigint CHECK (clear_hosts() > id)); INSERT INTO widgets (id) VALUES (1);`,
+		`CREATE TABLE widgets (id bigint, CONSTRAINT some CHECK (clear_hosts() > id));`,
+		`CREATE TABLE widgets (id bigint, EXCLUDE USING gist (clear_hosts(id) WITH =));`,
+		`CREATE TABLE widgets (id bigint); ALTER TABLE widgets ADD COLUMN n int DEFAULT clear_hosts();`,
+		`CREATE TABLE widgets (id bigint); ALTER TABLE widgets ADD CHECK (clear_hosts() > id);`,
+		`CREATE TABLE widgets (id bigint); ALTER TABLE widgets ALTER COLUMN id TYPE int USING clear_hosts(id);`,
+		`CREATE TABLE widgets (id bigint); ALTER TABLE widgets ALTER COLUMN id TYPE int USING gin(id);`,
+		`CREATE INDEX hosts_n ON hosts (clear_hosts(name));`,
+		`CREATE INDEX hosts_n ON hosts (name) WHERE clear_hosts() > 0;`,
+		`CREATE UNIQUE INDEX hosts_n ON hosts (clear_hosts(name));`,
+		`CREATE TABLE widgets (id bigint); CREATE INDEX widgets_n ON widgets (clear_hosts(id));`,
+		`CREATE TABLE widgets (id bigint); CREATE INDEX widgets_n ON widgets USING btree (clear_hosts(id));`,
+		`CREATE TABLE widgets (id bigint); CREATE INDEX widgets_n ON widgets (id) WHERE clear_hosts() > 0;`,
+		`CREATE TABLE widgets (id bigint); CREATE UNIQUE INDEX widgets_n ON widgets (clear_hosts(id));`,
+		`ALTER TABLE hosts ADD COLUMN slot int; CREATE UNIQUE INDEX hosts_n ON hosts (slot, clear_hosts(name));`,
+		`ALTER TABLE hosts ADD COLUMN slot int; CREATE UNIQUE INDEX hosts_n ON hosts (slot) WHERE clear_hosts() > 0;`,
+		`CREATE DOMAIN small AS int DEFAULT clear_hosts();`,
+		`CREATE DOMAIN small AS int CHECK (clear_hosts() > 0);`,
+		`CREATE FUNCTION lower(int) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TABLE widgets (id bigint DEFAULT lower(1));`,
+		`CREATE VIEW cleared AS SELECT clear_hosts() AS n; CREATE TABLE widgets (id bigint); INSERT INTO widgets SELECT n FROM cleared;`,
+		`CREATE OR REPLACE VIEW cleared AS SELECT clear_hosts() AS n; CREATE MATERIALIZED VIEW copies AS SELECT n FROM cleared;`,
+		`CREATE TABLE widgets (id bigint); CREATE TRIGGER c AFTER INSERT ON widgets EXECUTE FUNCTION clear_hosts(); INSERT INTO widgets VALUES (1);`,
+	} {
+		if got := OverlapProblems(sql); !strings.Contains(got, "a function it does not know") {
+			t.Errorf("OverlapProblems(%s) = %q, want that it does not know the function", sql, got)
+		}
+	}
+}
+
+func TestOverlapPassesKnownFunctionsInADefinition(t *testing.T) {
+	t.Parallel()
+	for _, sql := range []string{
+		`ALTER TABLE hosts ADD COLUMN made timestamptz NOT NULL DEFAULT now(), ADD COLUMN mark uuid DEFAULT gen_random_uuid();`,
+		`ALTER TABLE hosts ADD COLUMN kind varchar(20) DEFAULT lower('A');`,
+		`ALTER TABLE hosts ADD COLUMN cost numeric(10, 2) DEFAULT 0 CHECK (cost >= 0);`,
+		`ALTER TABLE hosts ADD COLUMN pool_id bigint REFERENCES public.pools(id) ON DELETE SET NULL;`,
+		`CREATE TABLE widgets (id bigint PRIMARY KEY GENERATED ALWAYS AS IDENTITY (START WITH 5), name text CHECK (length(name) < 9),
+			host bigint REFERENCES hosts (id) ON DELETE CASCADE, UNIQUE (name), FOREIGN KEY (host) REFERENCES hosts(id) ON DELETE CASCADE);
+			INSERT INTO widgets (name) VALUES ('one');`,
+		`CREATE TABLE widgets (id bigint, name text); CREATE UNIQUE INDEX widgets_n ON widgets USING btree (lower(name)) INCLUDE (id) WHERE length(name) > 0;`,
+		`CREATE TABLE widgets (id bigint, body text, words tsvector GENERATED ALWAYS AS (to_tsvector('simple', substr(body, 1, 9))) STORED, CHECK (strpos(body, '/') = 0));`,
+		`CREATE TYPE mood AS ENUM ('fine'); CREATE DOMAIN small AS int CHECK (abs(VALUE) < 9);`,
+		`CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; CREATE TABLE widgets (id bigint);
+			CREATE TRIGGER g BEFORE INSERT ON widgets FOR EACH ROW EXECUTE FUNCTION g(); INSERT INTO widgets VALUES (1);`,
+	} {
+		if got := OverlapProblems(sql); got != "" {
+			t.Errorf("OverlapProblems(%s) = %q, want none", sql, got)
+		}
+	}
+}

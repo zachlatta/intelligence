@@ -15,13 +15,16 @@ import (
 // may: it breaks that version, or holds a lock that its requests wait for. before are the migrations
 // that run ahead of it in the same deploy. They say what is new, which no old version uses.
 //
-// It passes only what it has a rule for: a statement it does not know, SQL it cannot read and SQL that
-// is only known when it runs (DO, EXECUTE, CALL) are problems. What Postgres sees to itself is none:
-// CREATE OR REPLACE keeps a view's columns and a function's signature, or fails. A trigger runs for
-// both versions' writes, and what its function does is for the author to weigh. Rows that leave out a
-// new column are NULL there, so distinct in a UNIQUE index that has it, unless the column has a
-// default. A constraint may be what an upsert of the old version names (ON CONFLICT), and DROP
-// CONSTRAINT does not say what kind it drops, so none may go.
+// It passes only what it has a rule for: a statement it does not know, SQL it cannot read, SQL that is
+// only known when it runs (DO, EXECUTE, CALL) and a call of a function it does not know, where Postgres
+// may run it at once, are problems. What the database had before (a trigger, a view, a domain) it does
+// not see.
+//
+// What Postgres sees to itself is no problem: CREATE OR REPLACE keeps a view's columns and a function's
+// signature, or fails. A trigger runs for both versions' writes, and what its function does is for the
+// author to weigh. Rows that leave out a new column are NULL there, so distinct in a UNIQUE index that
+// has it, unless the column has a default. A constraint may be what an upsert of the old version names
+// (ON CONFLICT), and DROP CONSTRAINT does not say what kind it drops, so none may go.
 func OverlapProblems(src string, before ...string) string {
 	r := newOverlapReader()
 	for _, b := range before {
@@ -44,13 +47,14 @@ type overlapReader struct {
 	made      map[string]bool            // tables, views and such that the statements before made, for sure
 	added     map[string]map[string]bool // table -> columns they added to it, for sure
 	filled    map[string]map[string]bool // those of added whose value, when left out, is not NULL
-	functions map[string]bool            // functions they made or replaced
+	functions map[string]bool            // functions they made or replaced, and views that call one it does not know
+	fires     map[string]string          // table -> a function it does not know that a trigger they made runs
 	problems  []string
 	lost      bool // something ran that it could not follow
 }
 
 func newOverlapReader() *overlapReader {
-	return &overlapReader{made: map[string]bool{}, added: map[string]map[string]bool{}, filled: map[string]map[string]bool{}, functions: map[string]bool{}}
+	return &overlapReader{made: map[string]bool{}, added: map[string]map[string]bool{}, filled: map[string]map[string]bool{}, functions: map[string]bool{}, fires: map[string]string{}}
 }
 
 func (r *overlapReader) file(src string) {
@@ -85,6 +89,19 @@ func (r *overlapReader) unseen(s *sqlStatement) string {
 	return "SQL that is only known when it runs (" + s.opening() + ")"
 }
 
+func (r *overlapReader) stranger(name string) string {
+	r.lost = true
+	return "a function it does not know (" + sqlFold(name, false) + ")"
+}
+
+// define notes a function it does not know in what is left of a definition: a DEFAULT, a CHECK, a USING
+// or an index's expression or WHERE. Postgres may run it at once, and it may do anything.
+func (r *overlapReader) define(s *sqlStatement) {
+	if name := s.stranger(); name != "" {
+		r.problem(r.stranger(name))
+	}
+}
+
 // lock notes that the statement keeps table locked while does.
 func (r *overlapReader) lock(table, does string) {
 	if !r.made[table] && slices.Contains(largeTables, table) {
@@ -105,7 +122,11 @@ func (r *overlapReader) read(s *sqlStatement) string {
 	case s.words("ALTER", "TABLE"):
 		return r.alter(s)
 	case s.words("INSERT", "INTO"):
-		made := r.made[s.table()]
+		table := s.table()
+		if name := r.runs(s, table); name != "" {
+			return r.stranger(name)
+		}
+		made := r.made[table]
 		for i, t := range s.toks {
 			if t.kind == 'w' && t.text == "UPDATE" && (!made || i == 0 || s.toks[i-1].text != "DO") {
 				return r.unknown(s)
@@ -118,7 +139,11 @@ func (r *overlapReader) read(s *sqlStatement) string {
 	case s.words("UPDATE"):
 		of := *s
 		of.words("ONLY")
-		r.lock(of.table(), "while it changes its rows")
+		table := of.table()
+		r.lock(table, "while it changes its rows")
+		if name := r.runs(s, table); name != "" {
+			return r.stranger(name)
+		}
 		if s.has("DELETE", "MERGE", "TRUNCATE") || !s.plainCalls() || !r.fillsOwn(s) {
 			return "an UPDATE of rows the live version has"
 		}
@@ -130,7 +155,11 @@ func (r *overlapReader) read(s *sqlStatement) string {
 		}
 		s.words("TABLE")
 		s.words("ONLY")
-		if len(s.parts()) == 1 && r.made[s.table()] && !s.has("CASCADE") {
+		one, table := len(s.parts()) == 1, s.table()
+		if name := r.runs(s, table); name != "" {
+			return r.stranger(name)
+		}
+		if one && r.made[table] && !s.has("CASCADE") {
 			return ""
 		}
 		return verb + " of rows the old version may still need"
@@ -188,21 +217,50 @@ func (r *overlapReader) create(s *sqlStatement) string {
 	}
 	switch {
 	case !replace && (s.words("TABLE") || s.words("UNLOGGED", "TABLE")):
-		if s.has("INHERITS", "PARTITION", "SELECT", "EXECUTE") || r.calls(s) || !fresh() {
+		if name := r.calls(s); name != "" {
+			return r.stranger(name)
+		}
+		if s.has("INHERITS", "PARTITION", "SELECT", "EXECUTE") || !fresh() {
 			return r.unknown(s)
 		}
+		r.define(s)
 		return r.references(s)
-	case replace && s.words("VIEW"):
+	case s.words("VIEW"): // it runs nothing until something reads it
+		look := *s
+		name := look.table()
+		if !replace && !fresh() || name == "" {
+			return r.unknown(s)
+		}
+		if r.calls(s) != "" || !s.plainCalls() {
+			r.functions[name] = true
+		}
 		return ""
 	case !replace && s.words("MATERIALIZED", "VIEW"): // it runs its query
+		if name := r.calls(s); name != "" {
+			return r.stranger(name)
+		}
 		if !fresh() || !s.plainCalls() {
 			return r.unknown(s)
 		}
 		return ""
-	case !replace && (s.words("VIEW") || s.words("SEQUENCE") || s.words("TYPE") || s.words("DOMAIN")):
+	case !replace && s.words("SEQUENCE"):
 		if !fresh() {
 			return r.unknown(s)
 		}
+		return ""
+	case !replace && s.words("TYPE"): // a list of values or of columns: a range may name functions
+		if !fresh() || !s.words("AS", "ENUM") && (!s.words("AS") || !s.skip('(')) {
+			return r.unknown(s)
+		}
+		return ""
+	case !replace && s.words("DOMAIN"):
+		if name := r.calls(s); name != "" {
+			return r.stranger(name)
+		}
+		if !fresh() {
+			return r.unknown(s)
+		}
+		r.define(s)
 		return ""
 	case s.words("FUNCTION"), s.words("PROCEDURE"):
 		name := s.table()
@@ -221,6 +279,10 @@ func (r *overlapReader) create(s *sqlStatement) string {
 			on.words("ONLY")
 			table := on.table()
 			r.lock(table, "for as long as an index on it takes to build")
+			if name := r.calls(&on); name != "" {
+				return r.stranger(name)
+			}
+			r.define(&on)
 			if slices.ContainsFunc(on.columns(), func(c string) bool { return r.added[table][c] && !r.filled[table][c] }) && !on.has("NULLS") {
 				return ""
 			}
@@ -236,13 +298,27 @@ func (r *overlapReader) create(s *sqlStatement) string {
 			return r.unknown(s)
 		}
 		r.lock(table, "for as long as an index on it takes to build")
-		if !r.made[table] && (r.calls(s) || !s.plainIndex()) {
+		if name := r.calls(s); name != "" {
+			return r.stranger(name)
+		}
+		r.define(s)
+		if !r.made[table] && !s.plainIndex() {
 			return "an index on more than plain columns of " + shownTable(table)
 		}
 		return ""
 	case !replace && s.words("POLICY"):
 		return onMade("a policy")
 	case s.words("TRIGGER"), !replace && s.words("CONSTRAINT", "TRIGGER"):
+		if !s.to("ON") {
+			return r.unknown(s)
+		}
+		table := s.table()
+		if table == "" || !s.to("EXECUTE") || !s.words("FUNCTION") && !s.words("PROCEDURE") {
+			return r.unknown(s)
+		}
+		if name := s.table(); !r.functions[name] {
+			r.fires[table] = shownFunction(name)
+		}
 		return ""
 	}
 	return r.unknown(s)
@@ -285,11 +361,30 @@ func (r *overlapReader) references(s *sqlStatement) string {
 	return ""
 }
 
-// calls says the statement names a function of the migrations' own, whose body nobody read.
-func (r *overlapReader) calls(s *sqlStatement) bool {
-	return slices.ContainsFunc(s.toks, func(t sqlToken) bool {
-		return t.kind == 'w' && r.functions[sqlFold(t.text, false)] || t.kind == 'q' && r.functions[t.text]
-	})
+// calls is the function of the migrations' own that the statement names, if any: nobody read its body.
+func (r *overlapReader) calls(s *sqlStatement) string {
+	for _, t := range s.toks {
+		if t.kind == 'w' && r.functions[sqlFold(t.text, false)] || t.kind == 'q' && r.functions[t.text] {
+			return t.text
+		}
+	}
+	return ""
+}
+
+// runs is the function a change of table's rows would run that nobody read: one that the statement or
+// a trigger of the migrations' own names. A trigger the table had before runs for every version.
+func (r *overlapReader) runs(s *sqlStatement, table string) string {
+	if name := r.fires[table]; name != "" {
+		return name
+	}
+	return r.calls(s)
+}
+
+func shownFunction(name string) string {
+	if name == "" {
+		return "one of another schema"
+	}
+	return name
 }
 
 func (r *overlapReader) drop(s *sqlStatement) string {
@@ -327,9 +422,13 @@ func (r *overlapReader) alter(s *sqlStatement) string {
 	s.words("ONLY")
 	table := s.table()
 	s.skip('*')
-	if table == "" || s.has("ATTACH", "DETACH") || r.calls(s) {
+	if table == "" || s.has("ATTACH", "DETACH") {
 		return r.unknown(s)
 	}
+	if name := r.calls(s); name != "" {
+		return r.stranger(name)
+	}
+	r.define(s)
 	if r.made[table] {
 		if s.has("RENAME", "SCHEMA") {
 			delete(r.made, table) // whatever has the name from here on
@@ -622,4 +721,41 @@ func (s *sqlStatement) plainCalls() bool {
 		first = false
 	}
 	return true
+}
+
+// calmInDefinition are the words that, besides calmBefore, may stand before a parenthesis in a definition:
+// its own grammar, types, and functions of Postgres that change nothing.
+var calmInDefinition = []string{"DEFAULT", "CHECK", "UNIQUE", "WITH", "NULL", "CAST",
+	"VARCHAR", "CHAR", "CHARACTER", "VARYING", "NUMERIC", "DECIMAL", "BIT", "FLOAT", "TIME", "TIMESTAMP", "TIMESTAMPTZ",
+	"ABS", "BTRIM", "CHAR_LENGTH", "OCTET_LENGTH", "LEFT", "RIGHT", "DATE_TRUNC", "JSONB_TYPEOF", "JSONB_ARRAY_LENGTH",
+	"NUM_NULLS", "NUM_NONNULLS", "ARRAY_TO_STRING", "STRPOS", "STARTS_WITH", "SUBSTR", "TO_TSVECTOR"}
+
+// stranger is the first function called in what is left of a definition that is not known to change
+// nothing, "" when there is none. The parenthesis that may come first is the definition's own.
+func (s *sqlStatement) stranger() string {
+	for i := s.at + 1; i < len(s.toks); i++ {
+		prev := s.toks[i-1]
+		if s.toks[i].kind != '(' || prev.kind != 'w' && prev.kind != 'q' {
+			continue
+		}
+		before := s.toks[i-2]
+		if before.kind == '.' && i > 3 {
+			if t := s.toks[i-4]; t.kind == 'w' && t.text == "REFERENCES" {
+				continue
+			}
+			return prev.text
+		}
+		after := func(w string) bool { return before.kind == 'w' && before.text == w }
+		switch {
+		case after("REFERENCES"):
+		case prev.kind == 'w' && (slices.Contains(calmBefore, prev.text) || slices.Contains(calmInDefinition, prev.text)):
+		case prev.kind == 'w' && prev.text == "KEY" && (after("PRIMARY") || after("FOREIGN")):
+		case prev.kind == 'w' && prev.text == "IDENTITY" && after("AS"):
+		case prev.kind == 'w' && after("USING") && slices.Contains([]string{"BTREE", "HASH", "GIN", "GIST", "SPGIST", "BRIN"}, prev.text) &&
+			(s.toks[0].text == "CREATE" || i > 2 && s.toks[i-3].text == "EXCLUDE"):
+		default:
+			return prev.text
+		}
+	}
+	return ""
 }
