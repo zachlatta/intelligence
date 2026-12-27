@@ -6483,6 +6483,12 @@ under verification during deployment and the watch. Observation gaps restart the
 A failure stops the queue and holds the lease for owner review. See the queue settings API
 for recovery. A successful watch closes the train and releases the lease.
 
+The queue tells the runs. When its release's watch passes or fails, or the release leaves a change
+out, that change's orchestrator is woken with the outcome, the reason and what to do next. The runs
+whose changes go on without it hear that it is out, and the other runs on the repository hear once
+that the branch moved. A paused run gets the message and stays paused. `repo_land_requests.release_told`
+is the outcome a run was last told, so a restart neither loses a message nor repeats it.
+
 #### Model groups
 
 Plans and Workflows share a model group editor. Each group generates a token, such as

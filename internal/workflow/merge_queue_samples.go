@@ -94,6 +94,9 @@ func (e *Engine) scheduleTrains(ctx context.Context, k queueRepo, a trainAuthori
 			if err != nil && work.Err() == nil && !errors.Is(err, errNoObservation) {
 				log.Print("release reconciliation deferred")
 			}
+			if err := e.tellTrains(work, k, a); err != nil && work.Err() == nil {
+				log.Print("release messages deferred")
+			}
 		})
 	}
 	next := ""

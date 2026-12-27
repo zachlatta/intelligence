@@ -518,6 +518,11 @@ func (e *Engine) ReconcileLand(ctx context.Context) error {
 		if err := e.scheduleTrains(ctx, k, a); err != nil {
 			errs = append(errs, err)
 		}
+		if a.sampling != nil {
+			if err := e.tellTrains(ctx, k, a); err != nil {
+				errs = append(errs, err)
+			}
+		}
 	}
 	if err := e.reconcileVerifications(ctx); err != nil {
 		errs = append(errs, err)
