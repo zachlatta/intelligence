@@ -141,6 +141,7 @@ var auditWords = map[string][2]string{
 	"merge_queue.take_out":                  {"took a change out of the merge queue of %s", "take a change out of the merge queue of %s"},
 	"merge_queue.put_back":                  {"put a change back in the merge queue of %s", "put a change back in the merge queue of %s"},
 	"merge_queue.put_first":                 {"put a change first in the merge queue of %s", "put a change first in the merge queue of %s"},
+	"merge_queue.resolve_lease":             {"released a held push in the merge queue of %s, after checking that nothing was still sending", "release a held push in the merge queue of %s"},
 	"comms_channel.create":                  {"created channel %s", "create a channel"},
 	"bot_file.write":                        {"wrote bot file %s", "write bot file %s"},
 	"bot_file.delete":                       {"deleted bot file %s", "delete bot file %s"},

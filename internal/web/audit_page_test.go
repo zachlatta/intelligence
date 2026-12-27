@@ -162,6 +162,18 @@ func TestAuditWordsHaveTheirObject(t *testing.T) {
 	}
 }
 
+// TestMergeQueueAuditWords: every action the merge queue records reads as a sentence, the owner's
+// release of a held land lease too.
+func TestMergeQueueAuditWords(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"merge_queue.settings", "merge_queue.stop", "merge_queue.start", "merge_queue.take_out",
+		"merge_queue.put_back", "merge_queue.put_first", "merge_queue.resolve_lease"} {
+		if words, ok := auditWords[action]; !ok || !strings.Contains(words[0], "merge queue of %s") {
+			t.Errorf("%s has no plain words: %q", action, words)
+		}
+	}
+}
+
 // TestAuditPageTakesAnyFilter: text Postgres refuses (half a character, a NUL) finds nothing rather
 // than failing the page, and a long filter is never cut through a character.
 func TestAuditPageTakesAnyFilter(t *testing.T) {
