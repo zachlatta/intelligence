@@ -466,58 +466,81 @@ func TestTheStoppedAlertUnderEachNotifyPolicy(t *testing.T) {
 }
 
 // A timeout that pauses its routine is told once whatever holds the pause's own notice back: the policy
-// urgent_only, or a notice the turn sent before.
+// urgent_only, or a notice the turn sent before. A decision of the bot's own that was sent back for its missing kind
+// told the owner nothing, and holds back nothing: neither the alert nor, where that goes out instead, the pause's notice.
 func TestATimeoutThatPausesItsRoutineIsAlwaysTold(t *testing.T) {
 	t.Parallel()
+	const (
+		silent         = iota // it asks nothing
+		asked                 // it asks, with a kind
+		sentBack              // it asks without one, and leaves it at that
+		sentBackThenOn        // it asks without one, and then again as it is
+	)
+	stopped, paused := []string{"stopped after 20 minutes", "paused"}, []string{"Digest", "paused itself"}
 	for name, c := range map[string]struct {
-		policy   string
-		notifies bool
-		want     int
+		policy string
+		asks   int
+		want   int
+		says   []string
 	}{
-		"urgent_only":                          {NotifyUrgentOnly, false, 1},
-		"important, after a notice of its own": {NotifyImportant, true, 1},
-		"none":                                 {NotifyNone, false, 0},
+		"urgent_only":                          {NotifyUrgentOnly, silent, 1, stopped},
+		"important, after a notice of its own": {NotifyImportant, asked, 1, stopped},
+		"none":                                 {NotifyNone, silent, 0, nil},
+		"urgent_only, a notice sent back":      {NotifyUrgentOnly, sentBack, 1, stopped},
+		"important, a notice sent back":        {NotifyImportant, sentBack, 1, paused},
+		"important, sent back, then sent":      {NotifyImportant, sentBackThenOn, 1, stopped},
 	} {
 		for _, quiet := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/quiet %v", name, quiet), func(t *testing.T) {
-				t.Parallel()
-				f := newEngineFixture(t)
-				f.bot(f.ann, "example-bot")
-				f.exec(`UPDATE bots SET notify_policy = $1`, c.policy)
-				r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "example-bot", RoutineSpec{Name: str("Digest"), Instructions: str("Digest."), Every: str("12h"), MaxConsecutiveFailures: new(1)})
-				if err != nil {
-					t.Fatal(err)
-				}
-				id, err := f.s.RunRoutine(f.ctx, f.ann, owner, "example-bot", r.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				f.pass()
-				f.run(id, "agent-r")
-				if c.notifies {
-					if _, err := f.s.Notify(f.ctx, f.ann, "host-1", id, Notice{Title: "Started", Body: "On it.", Reason: ReasonDecision}); err != nil {
+			for _, main := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/quiet %v/owner's main chat %v", name, quiet, main), func(t *testing.T) {
+					t.Parallel()
+					f := newEngineFixture(t)
+					f.bot(f.ann, "example-bot")
+					f.ownerMain("example-bot", main)
+					f.exec(`UPDATE bots SET notify_policy = $1`, c.policy)
+					r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "example-bot", RoutineSpec{Name: str("Digest"), Instructions: str("Digest."), Every: str("12h"), MaxConsecutiveFailures: new(1)})
+					if err != nil {
 						t.Fatal(err)
 					}
-				}
-				if quiet {
-					f.quietFor(time.Hour)
-				}
-				before := f.count(`SELECT count(*) FROM notification_events`)
-				f.works("agent-r", 50*time.Minute)
-				if quiet && f.count(`SELECT count(*) FROM notification_events`) != before {
-					t.Fatal("alerted in quiet hours")
-				}
-				f.works("agent-r", time.Hour)
-				if n := f.count(`SELECT count(*) FROM notification_events`) - before; n != c.want {
-					t.Fatalf("%d alerts, want %d", n, c.want)
-				}
-				if c.want == 1 {
-					a := f.alerted()
-					if last := a[len(a)-1]; !strings.Contains(last, "stopped after 20 minutes") || !strings.Contains(last, "paused") {
-						t.Errorf("alert = %q, want it to say the turn was stopped and the routine paused", last)
+					id, err := f.s.RunRoutine(f.ctx, f.ann, owner, "example-bot", r.ID)
+					if err != nil {
+						t.Fatal(err)
 					}
-				}
-			})
+					f.pass()
+					f.run(id, "agent-r")
+					ask := Notice{Title: "Started", Body: "On it.", Reason: ReasonDecision}
+					if c.asks == asked {
+						ask.Kind = "cannot_be_undone"
+					}
+					if c.asks == sentBack || c.asks == sentBackThenOn {
+						_, err := f.tryNotify(id, ask)
+						wantStatus(t, err, 422)
+						if n := f.count(`SELECT count(*) FROM notification_events`); n != 0 {
+							t.Fatalf("%d notices of what was sent back", n)
+						}
+					}
+					if c.asks == asked || c.asks == sentBackThenOn {
+						if n, err := f.tryNotify(id, ask); err != nil || !n.Notified {
+							t.Fatalf("notified = %+v, %v", n, err)
+						}
+					}
+					if quiet {
+						f.quietFor(time.Hour)
+					}
+					before := f.count(`SELECT count(*) FROM notification_events`)
+					f.works("agent-r", 50*time.Minute)
+					if quiet && f.count(`SELECT count(*) FROM notification_events`) != before {
+						t.Fatal("alerted in quiet hours")
+					}
+					f.works("agent-r", time.Hour)
+					if n := f.count(`SELECT count(*) FROM notification_events`) - before; n != c.want {
+						t.Fatalf("%d alerts, want %d", n, c.want)
+					}
+					if c.want == 1 {
+						has(t, "the alert", f.count1(`SELECT title || E'\n' || body FROM notification_events ORDER BY id DESC LIMIT 1`), c.says...)
+					}
+				})
+			}
 		}
 	}
 }
