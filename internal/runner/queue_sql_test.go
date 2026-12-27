@@ -224,6 +224,43 @@ func TestMigrationRoutineOverloads(t *testing.T) {
 	}
 }
 
+// TestMigrationRefusesWhatItCannotPlace: a new function's name may be one the live version calls (a
+// constant-returning overload could then answer its calls), TRUNCATE ignores ON DELETE and cascades
+// over keys the reader cannot see, and a pg_ name resolves to the system catalogs first. Each is
+// refused, not judged.
+func TestMigrationRefusesWhatItCannotPlace(t *testing.T) {
+	t.Parallel()
+	for _, files := range [][]string{
+		{"CREATE FUNCTION lower(int) RETURNS int LANGUAGE SQL AS $$SELECT 1$$"},
+		{"CREATE FUNCTION garden_size() RETURNS int LANGUAGE SQL AS $$SELECT 1$$"},
+		{"TRUNCATE beds"},
+		{"TRUNCATE TABLE public.beds"},
+		{"CREATE TABLE a(id int PRIMARY KEY)", "CREATE TABLE b(a int REFERENCES a(id) ON DELETE CASCADE)", "TRUNCATE a"},
+		{"CREATE TABLE a(id int PRIMARY KEY)", "ALTER TABLE beds ADD a int REFERENCES a(id) ON DELETE SET NULL", "TRUNCATE a"},
+		{"CREATE TABLE a(id int)", "TRUNCATE a CASCADE"},
+		{"CREATE TABLE pg_settings(id int)", "INSERT INTO pg_settings VALUES (1)"},
+		{`CREATE TABLE "pg_garden"(id int)`},
+		{"CREATE TABLE garden(pg_id int)"},
+		{"CREATE VIEW v AS SELECT 1 FROM pg_authid"},
+		{"CREATE TABLE a(id int)", "DELETE FROM PG_Largeobject"},
+		{"COMMENT ON TABLE pg_class IS 'x'"},
+	} {
+		if why, _ := migrationProblems(files); why == "" {
+			t.Errorf("accepted %v", files)
+		}
+	}
+	for _, files := range [][]string{
+		{"CREATE TABLE a(id int)", "TRUNCATE a"},
+		{"CREATE TABLE a(id int PRIMARY KEY)", "CREATE TABLE b(a int REFERENCES a(id) ON DELETE CASCADE)", "TRUNCATE b"},
+		{"CREATE FUNCTION f() RETURNS int LANGUAGE SQL AS $$SELECT 1$$", "DROP FUNCTION f()"},
+		{"COMMENT ON TABLE garden IS 'pg_class is not read'"},
+	} {
+		if why, kept := migrationProblems(files); why != "" || kept != "" {
+			t.Errorf("%v: %q %q", files, why, kept)
+		}
+	}
+}
+
 func TestMigrationQualification(t *testing.T) {
 	t.Parallel()
 	for _, sql := range []string{

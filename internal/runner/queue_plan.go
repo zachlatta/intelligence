@@ -353,10 +353,14 @@ func (p *planner) step(kind string, train int, ok bool, format string, args ...a
 
 func (p *planner) plan(ctx context.Context) error {
 	var line []waiting
+	came := 0 // whole and as signed, kept out or not
 	for _, it := range p.q.Items {
 		w, out, err := p.receive(ctx, it)
 		if err != nil {
 			return err
+		}
+		if out == nil || out.State != PlanNoCommits && out.State != PlanEdited {
+			came++
 		}
 		if out != nil {
 			p.res.Out = append(p.res.Out, *out)
@@ -364,7 +368,11 @@ func (p *planner) plan(ctx context.Context) error {
 		}
 		line = append(line, w)
 	}
-	p.step("commits", 0, len(line) == len(p.q.Items), "%d of %d signed changes came whole, as they were signed", len(line), len(p.q.Items))
+	detail := fmt.Sprintf("%d of %d signed changes came whole, as they were signed", came, len(p.q.Items))
+	if kept := came - len(line); kept > 0 {
+		detail += fmt.Sprintf("; %d of them %s out for a reason shown with %s", kept, count(kept, "stays", "stay"), count(kept, "it", "each"))
+	}
+	p.step("commits", 0, came == len(p.q.Items), "%s", detail)
 	onto := p.base
 	for len(p.res.Trains) < planTrains && len(line) > 0 {
 		batch := line[:1]
@@ -468,23 +476,35 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 		}
 		return out(PlanNoCommits, "its commits could not be fetched: %s", Redact(err.Error()))
 	}
-	if why, err := wholeFile(file, it.Bytes, it.SHA256); why != "" {
-		if p.o.release && err != nil {
+	if why, err := wholeFile(file, it.Bytes, it.SHA256); err != nil {
+		// The host could not read the file it was given: nothing is known of the change.
+		if p.o.release {
 			return w, nil, errors.New("release bundle unreadable")
 		}
+		return w, nil, fmt.Errorf("reading the commits of %s: %w", short(it.RunID), err)
+	} else if why != "" {
 		return out(PlanNoCommits, "its commits did not come whole: %s", why)
 	}
-	heads, err := git(ctx, p.env, p.repo, "bundle", "list-heads", file)
+	heads, why, err := bundleHeads(file)
 	if err != nil {
-		return out(PlanNoCommits, "its commits did not come whole: %s", err)
+		return w, nil, fmt.Errorf("reading the commits of %s: %w", short(it.RunID), err)
 	}
-	if !slices.ContainsFunc(strings.Split(heads, "\n"), func(l string) bool { return strings.HasPrefix(l, it.Sha+" ") }) {
+	if why != "" {
+		return out(PlanNoCommits, "its commits did not come whole: %s", why)
+	}
+	if !slices.ContainsFunc(heads, func(l string) bool { return strings.HasPrefix(l, it.Sha+" ") }) {
 		return out(PlanEdited, "the commits handed over do not end at the signed one, %s: a change edited after its sign-off needs a new one", short(it.Sha))
 	}
 	if _, err := git(ctx, p.env, p.repo, "-c", "transfer.fsckObjects=true", "bundle", "unbundle", file); err != nil {
+		if !badBundle(ctx, err) {
+			return w, nil, fmt.Errorf("storing the commits of %s: %w", short(it.RunID), err)
+		}
 		return out(PlanNoCommits, "its commits could not be read: %s", err)
 	}
 	if w.base, err = git(ctx, p.env, p.repo, "merge-base", p.base, it.Sha); err != nil {
+		if !gitSaysNo(ctx, err) {
+			return w, nil, err
+		}
 		return out(PlanChanged, "the signed commit %s shares no history with %s", short(it.Sha), p.q.Branch)
 	}
 	if w.files, err = changedPaths(ctx, p.env, p.repo, w.base, it.Sha); err != nil {
@@ -494,7 +514,7 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 		return out(PlanChanged, "%s", EnvironmentLandReason)
 	}
 	// Bound expanded migrations before asking Git for the signed patch.
-	policy := migrationPolicy{roots: p.o.migrations, schema: p.o.schema, orderName: p.o.migrationOrder}
+	policy := migrationPolicy{roots: p.o.migrations, schema: p.o.schema, orderName: p.o.migrationOrder, live: p.base}
 	breaks, keeps, err := policy.screen(ctx, p.env, p.repo, w.base, it.Sha, w.files, false)
 	if err != nil {
 		return w, nil, err
@@ -504,7 +524,24 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 	}
 	if len(it.Patch) > 0 {
 		signedOn := it.Base
-		if _, err := git(ctx, p.env, p.repo, "merge-base", "--is-ancestor", signedOn, it.Sha); err != nil || !shaRE.MatchString(signedOn) {
+		known := shaRE.MatchString(signedOn)
+		if known {
+			if _, err := git(ctx, p.env, p.repo, "rev-parse", "--verify", "--quiet", signedOn+"^{commit}"); err != nil {
+				if !gitSaysNo(ctx, err) {
+					return w, nil, err
+				}
+				known = false
+			}
+		}
+		if known {
+			if _, err := git(ctx, p.env, p.repo, "merge-base", "--is-ancestor", signedOn, it.Sha); err != nil {
+				if !gitSaysNo(ctx, err) {
+					return w, nil, err
+				}
+				known = false
+			}
+		}
+		if !known {
 			return out(PlanEdited, "the signed commit is not on the commit of %s it was signed on", p.q.Branch)
 		}
 		now, err := PatchIDs(ctx, p.env, p.repo, signedOn, it.Sha)
@@ -531,24 +568,85 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 	return w, nil, nil
 }
 
-// wholeFile says how file is not the one of size bytes whose checksum is sum, "" when it is.
+// wholeFile says how file is not the one of size bytes whose checksum is sum, "" when it is. An error
+// is the host's: it could not read the file.
 func wholeFile(file string, size int64, sum string) (string, error) {
 	f, err := os.Open(file)
 	if err != nil {
-		return "no file", err
+		return "", err
 	}
 	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	switch {
 	case err != nil:
-		return "it could not be read", err
+		return "", err
 	case n != size:
 		return fmt.Sprintf("%d bytes, not %d", n, size), nil
 	case hex.EncodeToString(h.Sum(nil)) != sum:
 		return "another checksum", nil
 	}
 	return "", nil
+}
+
+// maxBundleHeader bounds the lines a bundle starts with: its version, prerequisites and heads.
+const maxBundleHeader = 64 << 10
+
+// bundleHeads reads the heads a Git bundle names ("<commit> <ref>"), without Git. A header that is not
+// a bundle's is why the commits did not come whole; an error is the host's, which could not read it.
+func bundleHeads(file string) (heads []string, why string, err error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, maxBundleHeader))
+	if err != nil {
+		return nil, "", err
+	}
+	header, _, ok := bytes.Cut(b, []byte("\n\n"))
+	lines := strings.Split(string(header), "\n")
+	if !ok || lines[0] != "# v2 git bundle" && lines[0] != "# v3 git bundle" {
+		return nil, "it is not a Git bundle", nil
+	}
+	for _, l := range lines[1:] {
+		oid, _, named := strings.Cut(l, " ")
+		switch {
+		case strings.HasPrefix(l, "@") && lines[0] == "# v3 git bundle", strings.HasPrefix(l, "-"):
+		case named && shaRE.MatchString(oid):
+			heads = append(heads, l)
+		default:
+			return nil, "its bundle names no commit on one of its lines", nil
+		}
+	}
+	return heads, "", nil
+}
+
+// gitSaysNo says that git ran and answered no (exit status 1), as merge-base and rev-parse --quiet do.
+// Anything else, a disk or process error on the host among them, is no answer at all.
+func gitSaysNo(ctx context.Context, err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 1 && ctx.Err() == nil
+}
+
+// bundleFaults are what Git says of a bundle whose own bytes are wrong. Any other failure to store one
+// is the host's: its disk, its memory, its process.
+var bundleFaults = []string{"bad object", "fsck", "pack has ", "pack signature", "pack version", "premature end of pack",
+	"unresolved deltas", "lacks these prerequisite", "invalid object", "corrupt", "inflate", "not a bundle"}
+
+func badBundle(ctx context.Context, err error) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() <= 0 || ctx.Err() != nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, host := range []string{"no space left", "disk quota", "read-only file system", "not a directory", "permission denied",
+		"cannot allocate memory", "out of memory", "too many open files", "input/output error", "unable to create", "unable to write"} {
+		if strings.Contains(msg, host) {
+			return false
+		}
+	}
+	return slices.ContainsFunc(bundleFaults, func(f string) bool { return strings.Contains(msg, f) })
 }
 
 // assemble puts batch on onto, one change after the other: those that fit, and why the others do not.
@@ -628,7 +726,7 @@ func (p *planner) couple(ctx context.Context, onto string, w waiting) (PlanOutco
 	}
 	// Rebuilding can introduce files. Bound those too before renameIn reads
 	// the worktree, then verify the final range after any renames.
-	policy := migrationPolicy{roots: p.o.migrations, schema: p.o.schema, orderName: p.o.migrationOrder}
+	policy := migrationPolicy{roots: p.o.migrations, schema: p.o.schema, orderName: p.o.migrationOrder, live: p.base}
 	if r.Head != w.Sha && policy.sensitive(rebased) {
 		if why, _, err := policy.screen(ctx, p.env, p.repo, onto, r.Head, rebased, false); err != nil {
 			return o, err

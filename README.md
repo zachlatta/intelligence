@@ -6373,7 +6373,9 @@ did before (Approved changes and holds, above; Land service (V2)).
   of the repository and a reported client version matching the server's. It skips intermittent,
   draining and archived machines. It prefers the least busy eligible machine and, after a recent
   failure, tries another eligible machine first. The machine works in a copy of its
-  own with no remote and runs none of the repository's code. For each change, in order:
+  own with no remote and runs none of the repository's code. A Git error of the machine's own (a full
+  disk, a process that could not run) fails the plan, which is made again; it is never a verdict on a
+  change. For each change, in order:
   - its commits are rebased on the ones before it. A conflict leaves out that change alone, with its
     files and the change it conflicts with; the others go on;
   - it is compared with the signed change, by the same rule as a land. Where that rule has the review
@@ -6384,9 +6386,13 @@ did before (Approved changes and holds, above; Land service (V2)).
     migrates while the version before it still serves. The plan reads the statements as Postgres would
     (comments, quotes and dollar-quoted bodies too), and does not run them. It takes only those it knows
     to add: a new table, view, function, type or plain index, a column that rows may leave out, new rows,
-    and whatever changes only what the same change made. Everything else is refused, harmless or not: a
+    and whatever changes only what the same change made. A new function is taken only when its name is
+    nowhere on the base branch, in any case: an overload of a function the live version calls could
+    answer its calls. Everything else is refused, harmless or not: a
     drop, rename, new type or constraint on what the live version has, also when it is made again after;
-    `CREATE OR REPLACE` of a view or function; a unique index or trigger on an old table; code it does
+    `CREATE OR REPLACE` of a view or function; a unique index or trigger on an old table; a `TRUNCATE` of
+    a table the live version has, or of one a key references (it skips `ON DELETE` and cascades); any
+    name starting with `pg_` (Postgres looks in its catalogs first); code it does
     not see (`DO`, `SELECT`, `CALL`); and any statement it does not know;
   - it is taken out of the finished train again, as a rollback of it alone would do. Migrations stay in
     that, and the README and release notes do not count.

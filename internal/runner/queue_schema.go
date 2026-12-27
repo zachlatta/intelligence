@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -54,25 +55,37 @@ func sqlDiagnostic(s string) string {
 
 // MigrationProblems screens a single migration for incompatibilities and
 // irreversible row removal. A passing screen still requires the separate
-// prior-image compatibility check on an isolated release.
+// prior-image compatibility check on an isolated release. A new function is
+// refused here: only a screen that reads the live tree can show that nothing
+// there calls its name.
 func MigrationProblems(src string) (breaks, keeps string) {
 	return migrationProblems([]string{src})
 }
 
 func migrationProblems(files []string) (breaks, keeps string) {
+	breaks, keeps, functions := readMigrations(files)
+	if breaks == "" && len(functions) > 0 {
+		breaks = "a new function the live version may call (" + displaySQLName(functions[0]) + ")"
+	}
+	return breaks, keeps
+}
+
+// readMigrations is migrationProblems without the function rule: it also returns the functions the
+// migrations leave behind, for the caller to look for in the live version's tree.
+func readMigrations(files []string) (breaks, keeps string, functions []string) {
 	var budget sqlBudget
 	var statements [][]sqlToken
 	remaining := maxSQLChange
 	for _, src := range files {
 		if len(src) > min(remaining, maxSQLBlob) {
-			return errSQLBytes.Error(), ""
+			return errSQLBytes.Error(), "", nil
 		}
 		remaining -= len(src)
 		// Each file must lex independently. Comments, strings and incomplete
 		// statements cannot continue into the next migration.
 		stmts, err := budget.statementsIn(src)
 		if err != nil {
-			return err.Error(), ""
+			return err.Error(), "", nil
 		}
 		statements = append(statements, stmts...)
 	}
@@ -101,11 +114,31 @@ func migrationProblems(files []string) (breaks, keeps string) {
 		add(&breaks, b)
 		add(&keeps, k)
 	}
-	return breaks, keeps
+	for obj := range r.made {
+		if obj.kind == "FUNCTION" && !slices.Contains(functions, obj.name) {
+			functions = append(functions, obj.name)
+		}
+	}
+	slices.Sort(functions)
+	return breaks, keeps, functions
+}
+
+// catalogName says whether a name in s may be a system catalog's. Postgres searches pg_catalog
+// before public, so an unqualified pg_ name the change makes may still name the catalog.
+func (s *sqlStatement) catalogName() bool {
+	for _, t := range s.toks {
+		if (t.kind == 'w' || t.kind == 'q') && strings.HasPrefix(sqlFold(t.text, false), "pg_") {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *schemaReader) read(s *sqlStatement) (string, string) {
 	unknown := "a statement it cannot judge (" + sqlDiagnostic(s.next().text) + ")"
+	if s.catalogName() {
+		return "a name that may be a system catalog's (pg_)", ""
+	}
 	switch {
 	case s.words("COMMENT", "ON"):
 		column := s.words("COLUMN")
@@ -148,17 +181,21 @@ func (r *schemaReader) read(s *sqlStatement) (string, string) {
 		if s.words("WHERE") && (s.ident() == "" || !s.skip('>') || !s.number()) {
 			return unknown, ""
 		}
-	case s.words("DELETE", "FROM"), s.words("TRUNCATE"):
-		verb := s.toks[0].text
-		if verb == "TRUNCATE" {
-			s.words("TABLE")
-		}
+	case s.words("TRUNCATE"):
+		// TRUNCATE skips ON DELETE actions and fails or cascades on every key that
+		// references the table. Only a table of this change that no key references is known.
+		s.words("TABLE")
 		name := s.name()
-		if name == "" || verb == "DELETE" && !r.directWrite(name) {
+		if name == "" || !r.ownTable(name) || r.refs.referenced(name) || !s.end() {
+			return "a TRUNCATE of a table the live version has, or one a key references", ""
+		}
+	case s.words("DELETE", "FROM"):
+		name := s.name()
+		if name == "" || !r.directWrite(name) {
 			return unknown, ""
 		}
-		if !r.ownTable(name) || verb == "TRUNCATE" && s.words("CASCADE") {
-			return "", verb
+		if !r.ownTable(name) {
+			return "", "DELETE"
 		}
 	default:
 		return unknown, ""

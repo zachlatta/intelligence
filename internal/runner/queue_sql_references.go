@@ -42,6 +42,17 @@ func (f *referenceSafety) write(name string, direct bool) bool {
 	return !f.children[table]
 }
 
+// referenced says whether a key of this change references a column of table.
+func (f *referenceSafety) referenced(table string) bool {
+	local := possibleLocalName(table)
+	for c := range f.targets {
+		if c.table == local {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *referenceSafety) protected(table, col string) bool {
 	return f.nullable[sqlColumn{possibleLocalName(table), col}]
 }

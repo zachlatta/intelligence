@@ -282,7 +282,7 @@ func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, [
 		checks = append(checks, GateCheck{Name: name, Run: command, Timeout: time.Hour, Required: true})
 	}
 	add("preflight", r.Preflight)
-	policy := migrationPolicy{roots: r.Migrations, schema: r.Schema, orderName: r.MigrationOrder}
+	policy := migrationPolicy{roots: r.Migrations, schema: r.Schema, orderName: r.MigrationOrder, live: t.Base}
 	if why, _, err := policy.screen(ctx, h.env(), h.repo(), t.Base, t.Tip, files, true); err != nil {
 		return nil, nil, err
 	} else if why != "" {

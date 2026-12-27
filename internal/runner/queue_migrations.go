@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"path"
@@ -17,6 +18,7 @@ import (
 type migrationPolicy struct {
 	roots, schema []string
 	orderName     string
+	live          string // the base branch's commit the live version runs, also searched for a new function's name
 }
 
 func (p migrationPolicy) root(file string) string {
@@ -156,7 +158,12 @@ func (p migrationPolicy) screen(ctx context.Context, env []string, repo, base, h
 		remaining -= len(body)
 		sources = append(sources, body)
 	}
-	breaks, keeps = migrationProblems(sources)
+	breaks, keeps, functions := readMigrations(sources)
+	if breaks == "" {
+		if breaks, err = p.liveCalls(ctx, env, repo, base, functions); err != nil {
+			return "", "", err
+		}
+	}
 	if breaks != "" {
 		breaks = sqlDiagnostic("the live version cannot be sure to run on its migration: " + breaks)
 	}
@@ -167,6 +174,36 @@ func (p migrationPolicy) screen(ctx context.Context, env []string, repo, base, h
 }
 
 var errSQLBytes = errors.New("expanded SQL byte limit exceeded")
+
+// plainFunctionName is a name a search of the tree can find whole.
+var plainFunctionName = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+
+// liveCalls says which of functions the live version may call: one whose name base, or the live
+// commit, has anywhere, in any case. A constant-returning overload of it could answer those calls.
+// A name it cannot search for whole is refused too.
+func (p migrationPolicy) liveCalls(ctx context.Context, env []string, repo, base string, functions []string) (string, error) {
+	for _, f := range functions {
+		name := possibleLocalName(f)
+		if !plainFunctionName.MatchString(name) {
+			return "a new function with a name it cannot search for (" + displaySQLName(f) + ")", nil
+		}
+		for _, at := range slices.Compact([]string{base, p.live}) {
+			if at == "" {
+				continue
+			}
+			_, err := git(ctx, env, repo, "grep", "-I", "-i", "-w", "-F", "-q", "-e", name, at, "--")
+			var exit *exec.ExitError
+			switch {
+			case err == nil:
+				return "a new function may overload one the live version calls (" + displaySQLName(f) + ")", nil
+			case errors.As(err, &exit) && exit.ExitCode() == 1 && ctx.Err() == nil:
+			default:
+				return "", fmt.Errorf("looking for %s in the live version: %w", name, err)
+			}
+		}
+	}
+	return "", nil
+}
 
 // Limit stdout before allocating the expanded object. A truncated prefix
 // is never returned to the lexer, even if it ends on a statement boundary.

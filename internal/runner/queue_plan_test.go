@@ -278,6 +278,65 @@ func TestPlanLeavesOutAMigrationTheLiveVersionCannotRunOn(t *testing.T) {
 	}
 }
 
+// TestPlanRefusesAFunctionTheLiveVersionCalls: a new function goes in a train only when nothing on main
+// names it. A constant-returning overload of a function main calls could answer main's calls.
+func TestPlanRefusesAFunctionTheLiveVersionCalls(t *testing.T) {
+	t.Parallel()
+	const dir = "internal/db/migrations/"
+	g := newPlanRig(t, map[string]string{"store.go": "// SELECT Garden_Total($1)\n"})
+	g.signed("one", map[string]string{dir + "20260102T0000_total.sql": "CREATE FUNCTION garden_total(text) RETURNS int LANGUAGE SQL AS $$SELECT 1$$;\n"})
+	g.signed("two", map[string]string{dir + "20260102T0001_fresh.sql": "CREATE FUNCTION fresh_beds() RETURNS int LANGUAGE SQL AS $$SELECT 1$$;\n"})
+	res := g.plan(nil)
+	wantCars(t, res, 0, 2)
+	if out := outcome(t, res, 1); out.State != PlanSchema || !strings.Contains(out.Why, "garden_total") {
+		t.Fatalf("an overload of a function main calls: %+v", out)
+	}
+}
+
+// TestPlanTellsAHostErrorFromAVerdict: when the host's own Git cannot write what came (here its object
+// store is not a directory), the plan is an error, made again later, not a verdict on the change. A
+// change kept out by the database check did come whole, and the plan says so.
+func TestPlanTellsAHostErrorFromAVerdict(t *testing.T) {
+	t.Parallel()
+	const dir = "internal/db/migrations/"
+	g := newPlanRig(t, nil)
+	g.signed("one", map[string]string{dir + "20260102T0000_drop.sql": "ALTER TABLE first DROP COLUMN id;\n"})
+	res := g.plan(nil)
+	if out := outcome(t, res, 1); out.State != PlanSchema {
+		t.Fatalf("a dropped column: %+v", out)
+	}
+	for _, s := range res.Steps {
+		if s.Kind == "commits" && (!s.OK || !strings.HasPrefix(s.Detail, "1 of 1 signed changes came whole")) {
+			t.Fatalf("the database check counted as commits that did not come: %+v", s)
+		}
+	}
+	g.items = nil
+	g.signed("two", map[string]string{"two.txt": "2\n"})
+	// Bytes that are not a bundle, handed over as they were made, are a verdict on the change.
+	junk := filepath.Join(t.TempDir(), "junk")
+	if err := os.WriteFile(junk, []byte("not a bundle\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("not a bundle\n"))
+	signed := g.items[0]
+	g.files["junk"], g.items[0].Bundle, g.items[0].Bytes, g.items[0].SHA256 = junk, "junk", 13, hex.EncodeToString(sum[:])
+	if out := outcome(t, g.plan(nil), 1); out.State != PlanNoCommits {
+		t.Fatalf("bytes that are no bundle: %+v", out)
+	}
+	g.items[0] = signed
+	_, err := PlanQueue(context.Background(), g.request(), PlanOptions{Dir: g.dir, Env: g.env(),
+		Bundle: func(_ context.Context, id string) (string, error) {
+			pack := filepath.Join(g.repo(), "objects", "pack")
+			if err := os.Rename(pack, pack+".gone"); err != nil {
+				return "", err
+			}
+			return g.files[id], os.WriteFile(pack, nil, 0o600)
+		}})
+	if err == nil {
+		t.Fatal("a host that cannot write the commits judged the change")
+	}
+}
+
 func TestMigrationProblems(t *testing.T) {
 	t.Parallel()
 	for sql, want := range map[string][2]string{
@@ -354,8 +413,9 @@ func TestMigrationProblems(t *testing.T) {
 		"CREATE RULE r AS ON INSERT TO a DO INSTEAD NOTHING":                                               {"cannot judge", ""},
 		// Rows it removes do not come back with the code.
 		"DELETE FROM a;": {"", "DELETE"},
-		"TRUNCATE a;":    {"", "TRUNCATE"},
-		"CREATE TABLE b (id int); ALTER TABLE a ADD COLUMN c int REFERENCES b(id) ON DELETE SET NULL; TRUNCATE b CASCADE;": {"", "TRUNCATE"},
+		// TRUNCATE skips ON DELETE and cascades over keys the reader cannot see.
+		"TRUNCATE a;": {"TRUNCATE", ""},
+		"CREATE TABLE b (id int); ALTER TABLE a ADD COLUMN c int REFERENCES b(id) ON DELETE SET NULL; TRUNCATE b CASCADE;": {"TRUNCATE", ""},
 	} {
 		breaks, keeps := MigrationProblems(sql)
 		if (breaks != "") != (want[0] != "") || !strings.Contains(breaks, want[0]) || (keeps != "") != (want[1] != "") || !strings.Contains(keeps, want[1]) {
