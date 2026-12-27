@@ -63,3 +63,10 @@ declare const Bun: {
     outputs: { text(): Promise<string> }[];
   }>;
 };
+
+// The scheduler react-dom queues its work on, installed with it; it has no types of its own.
+declare module "scheduler" {
+  export const unstable_IdlePriority: number;
+  export const unstable_NormalPriority: number;
+  export function unstable_scheduleCallback(priority: number, callback: () => void): unknown;
+}

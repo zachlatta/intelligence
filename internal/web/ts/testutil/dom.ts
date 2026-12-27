@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Window } from "happy-dom";
+import { unstable_IdlePriority, unstable_scheduleCallback } from "scheduler";
 
 // Global keys mirrored from a happy-dom Window onto globalThis while a DOM test runs.
 const DOM_GLOBAL_KEYS = [
@@ -51,8 +52,17 @@ export interface DomEnv {
 }
 
 /**
+ * Resolves once React's scheduler has done all it had queued. Every commit of React's, that of an
+ * unmount too, can queue work there that reads window.event, and on a busy machine that work runs
+ * after the test that unmounted has ended. Idle work runs after all other.
+ */
+function reactDone(): Promise<void> {
+  return new Promise((resolve) => { unstable_scheduleCallback(unstable_IdlePriority, () => resolve()); });
+}
+
+/**
  * Installs a fresh happy-dom Window on globalThis for the duration of a test and returns a
- * cleanup function that closes the window and restores prior global descriptors.
+ * cleanup function that lets React finish, closes the window and restores prior global descriptors.
  */
 export function installDom(options?: { url?: string; html?: string }): DomEnv {
   // Navigation stays off: a script setting location.href must not make happy-dom fetch a page,
@@ -101,6 +111,7 @@ export function installDom(options?: { url?: string; html?: string }): DomEnv {
     window: win,
     document: win.document,
     async cleanup() {
+      await reactDone();
       URL.createObjectURL = origCreateObjectURL;
       URL.revokeObjectURL = origRevokeObjectURL;
       Date.now = origDateNow;
