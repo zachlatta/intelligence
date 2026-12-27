@@ -9202,7 +9202,11 @@ after 30 s, with what still moved. Two effects of the machine are recognized and
 shows with `-v` or when the part fails. `NETWORK CHANGED`: Chromium dropped a load that the test started
 because a network interface came or went, as with every container that starts or ends, and it is done
 once more. Every driver in both packages gets that retry from `internal/web/testdata/sitecustomize.py`,
-without an import, if its file is named `*_browser.py`. `BUSY COMPUTER`: a saved chat took over
+without an import, if its file is named `*_browser.py`. For a load that the page itself starts, wrap the
+action in `page_navigation(page, target)` from `browser_help.py`: it waits for `target` and reloads once
+after that error, without repeating the action. The same hooks print each failed request (`requestfailed`)
+and, when a driver fails, the address of each open page (`Page URL`), for contexts made with
+`browser.new_context()`. `BUSY COMPUTER`: a saved chat took over
 500 ms by the clock, and counts only if the page's own processor time, and everything else in `at_once`,
 says that the machine was slow and not the page.
 
