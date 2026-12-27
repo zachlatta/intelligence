@@ -471,14 +471,7 @@ func TestAPageLoadPingsTheAccountsHosts(t *testing.T) {
 	t.Parallel()
 	h, _ := timedServer(t)
 	for _, host := range []string{"host-1", "host-2"} {
-		stream := openStream(t, h, host)
-		go func() { // a host answers pings while it reads
-			for {
-				if _, _, err := stream.Conn.Read(t.Context()); err != nil {
-					return
-				}
-			}
-		}()
+		openStream(t, h, host)
 	}
 	eventually(t, "both streams to join", func() bool {
 		h.srv.waits.mu.Lock()

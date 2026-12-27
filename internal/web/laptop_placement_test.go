@@ -109,7 +109,9 @@ func TestNothingGoesToALaptopByItself(t *testing.T) {
 		run := f.start(t, map[string]any{"workflowId": f.wf, "input": "Fix it", "host": "auto", "dependsOn": []string{up}, "dependencyCondition": "on_any_finish"})
 		f.folders["host-2"], f.folders["host-3"] = map[string]string{linuxApp: httpsApp}, map[string]string{linuxApp: httpsApp}
 		f.loads(t, 5, 5, 5)
-		ownerExec(t, f.d, `UPDATE hosts SET last_seen = last_seen - interval '1 hour', projects = CASE WHEN name = 'host-1' THEN '[{"directory":"/srv/none","name":"none","kind":"git"}]' ELSE projects END`)
+		// Give the stale streams their own IDs so a pong cannot make them fresh.
+		ownerExec(t, f.d, `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = last_seen - interval '1 hour',
+			projects = CASE WHEN name = 'host-1' THEN '[{"directory":"/srv/none","name":"none","kind":"git"}]' ELSE projects END`)
 		f.cancel(t, up)
 		if err := workflow.NewEngine(f.d.Owner, f.clock.Now).ReconcileDependencies(t.Context()); err != nil {
 			t.Fatal(err)

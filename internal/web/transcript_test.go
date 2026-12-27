@@ -223,7 +223,7 @@ func TestAStreamTakesATranscriptFrameFromANewerHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	for {
-		ack, err := hostclient.ReadFrame(ctx, b.conn)
+		ack, err := b.ReadFrame(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}

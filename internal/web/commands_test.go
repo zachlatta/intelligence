@@ -169,6 +169,61 @@ func TestACommandGoesDownTheStreamAtOnceAndItsResultComesBack(t *testing.T) {
 	}
 }
 
+// A test busy elsewhere can leave commands unread across a ping. The host
+// must still answer it and take the next command on that same stream.
+func TestHostAnswersPingsWhileCommandsWait(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.StreamPing, c.StreamPingTimeout = 50*time.Millisecond, 5*time.Second
+	})
+	// An attach notification also calls Seen. Without LISTEN, only a pong
+	// advances last_seen, and the next claim after a ping picks up new work.
+	h.shared.Changes = nil
+	keyOf(t, h, "host-1")
+	ctx, cancel := context.WithTimeout(t.Context(), streamWait)
+	defer cancel()
+	now := time.Now()
+	if err := h.srv.reg.Record(ctx, sampleReport, now); err != nil {
+		t.Fatal(err)
+	}
+	queue := func(at time.Time) string {
+		t.Helper()
+		c, err := h.srv.reg.Enqueue(ctx, "host-1", hostclient.ArchiveAgentKind, []byte(`{"agentId":"a1"}`), time.Minute, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.ID
+	}
+	// The initial claim sends both commands before the first ping.
+	first, second := queue(now.Add(-time.Second)), queue(now)
+	b := openStream(t, h, "host-1")
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		// Attach sets both times alike. Detach clears the ID on a missed
+		// pong, so command below sees the closed stream even in that case.
+		var settled bool
+		if err := d.Owner.QueryRow(ctx, `SELECT stream_id IS NULL OR last_seen > online_since
+			FROM hosts WHERE name = 'host-1'`).Scan(&settled); err != nil {
+			t.Fatal(err)
+		}
+		if settled {
+			break
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal("the server neither heard a pong nor dropped the stream")
+		}
+	}
+	for _, want := range []string{first, second, queue(time.Now())} {
+		if got := b.command(); got.ID != want {
+			t.Fatalf("command = %q, want %q", got.ID, want)
+		}
+	}
+}
+
 func TestQueuedCommandsWaitForTheHostAndUnfinishedOnesAreResent(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)

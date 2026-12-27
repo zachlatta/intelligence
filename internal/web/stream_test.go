@@ -258,7 +258,7 @@ func TestANewStreamEndsTheOldOneOnAnyInstance(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	for {
-		if _, err := hostclient.ReadFrame(ctx, old.conn); err != nil {
+		if _, err := old.ReadFrame(ctx); err != nil {
 			if ctx.Err() != nil {
 				t.Fatal("the old stream never ended")
 			}

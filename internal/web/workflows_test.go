@@ -788,11 +788,15 @@ func onlineClock() *fakeClock {
 	return &fakeClock{t: time.Now().UTC().Truncate(time.Minute).Add(time.Hour)}
 }
 
-// keepOnline gives the server this clock and does not let it ping: a test's host answers a ping only
-// while the test reads from its stream, so a slow test would lose the stream, and be offline.
+// A wall-clock ping would refresh last_seen even when the test has advanced
+// its clock to make a host's last report go stale.
+func manualHeartbeats(cfg *Config) {
+	cfg.StreamPing = time.Hour
+}
+
 func (c *fakeClock) keepOnline(cfg *Config) {
 	cfg.Now = c.Now
-	cfg.StreamPing = time.Hour
+	manualHeartbeats(cfg)
 }
 
 // TestARunShowsHowLongEachStepTook: each step's visits are readable with SQL, and the run page

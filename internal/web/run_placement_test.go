@@ -314,7 +314,7 @@ func startDependent(t *testing.T, h http.Handler, wf, input, host, repo, upstrea
 // is placed on that host when released, not failed on the workflow's host, which lacks it.
 func TestAnAutoDependentRunIsReleasedOntoAHostWithItsRepository(t *testing.T) {
 	t.Parallel()
-	f := newPlacementFleet(t)
+	f := newPlacementFleet(t, manualHeartbeats)
 	f.roots["host-a"] = "/w/other" // only host-b has /w/app
 	f.load(t, "host-a", 10, 0.2)
 	f.load(t, "host-b", 10, 0.2)

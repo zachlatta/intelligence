@@ -154,7 +154,7 @@ func TestStreamSendsDevboxHostKeysOnHelloAndUpdate(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	f, err := hostclient.ReadFrame(ctx, b.conn)
+	f, err := b.ReadFrame(ctx)
 	if err != nil {
 		t.Fatalf("read devbox_host_keys frame: %v", err)
 	}

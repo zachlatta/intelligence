@@ -167,7 +167,8 @@ func TestOfflineHostDoesNotConsumeRetryOrLookReady(t *testing.T) {
 			}
 			sql := "UPDATE hosts SET stream_id=NULL WHERE name='host-1'"
 			if stale {
-				sql = "UPDATE hosts SET last_seen=now()-interval '2 minutes' WHERE name='host-1'"
+				// Keep a stream ID, but one the live host cannot refresh with a pong.
+				sql = "UPDATE hosts SET stream_id=gen_random_uuid(), last_seen=now()-interval '2 minutes' WHERE name='host-1'"
 			}
 			if _, err := db.Owner.Exec(t.Context(), sql); err != nil {
 				t.Fatal(err)

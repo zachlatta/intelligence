@@ -299,7 +299,7 @@ func TestStaleResourcesHoldTheQueue(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+	h := newServer(t, d, d.Owner, "v", manualHeartbeats, func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
 	sendReport(t, h, wfReport())
 	b := openStream(t, h, "host-1")
 	hostMinute(t, b, clock.Now().Add(-time.Minute), 97, 0.5)

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,7 +13,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
-// Host is a host's end of the stream, driven frame by frame.
+// Host is a host's end of the stream. Drive it from one goroutine, reading
+// through Call, Command or ReadFrame so only the background reader reads Conn.
 type Host struct {
 	Conn     *websocket.Conn
 	Hello    hostclient.Hello
@@ -20,11 +22,72 @@ type Host struct {
 
 	t    *testing.T
 	next uint64
+
+	mu      sync.Mutex
+	frames  []hostclient.Frame
+	readErr error
+	ready   chan struct{}
 }
 
 // NewHost is a host's end of conn, its hello already read.
 func NewHost(t *testing.T, conn *websocket.Conn, hello hostclient.Hello) *Host {
-	return &Host{t: t, Conn: conn, Hello: hello}
+	b := &Host{t: t, Conn: conn, Hello: hello}
+	if conn != nil { // a synchronous test can supply Commands without a stream
+		b.ready = make(chan struct{}, 1)
+		ctx := t.Context()
+		var wg sync.WaitGroup
+		wg.Go(func() { b.readFrames(ctx) })
+		t.Cleanup(wg.Wait) // t.Context is canceled before cleanup, unblocking the read
+	}
+	return b
+}
+
+// The socket answers pings only during a read. Let the queue grow with the
+// test's frames so even a burst of commands cannot block the reader between calls.
+func (b *Host) readFrames(ctx context.Context) {
+	for {
+		f, err := hostclient.ReadFrame(ctx, b.Conn)
+		b.mu.Lock()
+		if err != nil {
+			b.readErr = err
+			b.mu.Unlock()
+			close(b.ready)
+			return
+		}
+		b.frames = append(b.frames, f)
+		b.mu.Unlock()
+		select {
+		case b.ready <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// ReadFrame returns the next frame, or the stream error after all earlier frames.
+func (b *Host) ReadFrame(ctx context.Context) (hostclient.Frame, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return hostclient.Frame{}, err
+		}
+		b.mu.Lock()
+		if len(b.frames) > 0 {
+			f := b.frames[0]
+			b.frames[0] = hostclient.Frame{}
+			b.frames = b.frames[1:]
+			b.mu.Unlock()
+			return f, nil
+		}
+		err := b.readErr
+		b.mu.Unlock()
+		if err != nil {
+			return hostclient.Frame{}, err
+		}
+		select {
+		case <-b.ready:
+		case <-ctx.Done():
+			return hostclient.Frame{}, ctx.Err()
+		}
+	}
 }
 
 // StreamWait bounds each wait on a host stream: the hello, an ack, a command. It only ends a
@@ -102,7 +165,7 @@ func (b *Host) Call(f hostclient.Frame) hostclient.Frame {
 		b.t.Fatal(err)
 	}
 	for {
-		got, err := hostclient.ReadFrame(ctx, b.Conn)
+		got, err := b.ReadFrame(ctx)
 		if err != nil {
 			b.t.Fatalf("waiting for the ack of %s: %v", f.Type, err)
 		}
@@ -129,7 +192,7 @@ func (b *Host) Command() hostclient.Command {
 	ctx, cancel := context.WithTimeout(context.Background(), StreamWait)
 	defer cancel()
 	for {
-		f, err := hostclient.ReadFrame(ctx, b.Conn)
+		f, err := b.ReadFrame(ctx)
 		if err != nil {
 			b.t.Fatalf("waiting for a command: %v", err)
 		}

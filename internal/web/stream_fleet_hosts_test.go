@@ -119,7 +119,7 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	for {
-		f, err := hostclient.ReadFrame(rctx, b.conn)
+		f, err := b.ReadFrame(rctx)
 		if err != nil {
 			t.Fatalf("no private_strings frame with the new run: %v", err)
 		}
