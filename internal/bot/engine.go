@@ -913,9 +913,9 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			// Prevent duplicate self-created goals. Reflections cannot create goals
 			// and should only see progress in their quoted, time-scoped digest.
 			ogRows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals
-			WHERE account_id = $1 AND bot_id = $2::uuid AND status IN ('active', 'auditing', 'needs_input', 'queued', 'paused')
-			ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auditing' THEN 1 WHEN 'needs_input' THEN 2 WHEN 'queued' THEN 3 ELSE 4 END, created_at
-			LIMIT 10`, account, b.ID)
+				WHERE account_id = $1 AND bot_id = $2::uuid AND status IN ('active', 'auditing', 'needs_input', 'queued', 'paused')
+				ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auditing' THEN 1 WHEN 'needs_input' THEN 2 WHEN 'queued' THEN 3 ELSE 4 END, created_at
+				LIMIT 10`, account, b.ID)
 			if err != nil {
 				return nil, err
 			}

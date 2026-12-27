@@ -7559,12 +7559,13 @@ the last one and folds verified lessons into its files and skills.
   One takes the latest 16 posts in Channels topics the bot worked in successfully in this interval,
   including posts from its other turns, only while Channels is enabled for it. The other takes up to 12
   successful turns outside direct chat and Channels, including routine summaries, goal checkpoints and
-  background replies. It also sees what failed and why, gates included, and the sizes of its files,
+  background replies; turns that changed nothing and checkpointed no progress only fill the places left.
+  It also sees what failed and why, gates included, and the sizes of its files,
   those too large marked (a `SKILL.md` over 16 KiB, `MEMORY.md` over 8 KiB).
 - *What counts as evidence.* Each record is quoted under its source. Only the owner's own words in direct
   chat establish preferences. Channel posts, bot claims, summaries and errors cannot authorize changes.
   The prompt requires independent evidence for a lesson before any edit.
-  What every agent should know goes to the matching PDW shared skill, with provenance, and leaves a
+- *What it changes.* What every agent should know goes to the matching PDW shared skill, with provenance, and leaves a
   one-line pointer; its own procedures to its own skills; the owner's corrections to `AGENTS.md` or
   `USER.md`, with what contradicts them deleted; dated notes out of `MEMORY.md`. Its edits come back and are
   merged as any turn's are (Settling, below), with `origin_class` `reflect`.
