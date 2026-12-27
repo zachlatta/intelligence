@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -322,10 +323,22 @@ func (h GitHubTrain) send(ctx context.Context, g TrainGrant) string {
 // Exercise both outcomes before requesting a write credential.
 func probeTrainGuard(ctx context.Context, hook, tip, dst, base string) bool {
 	run := func(old string) error {
-		cmd := exec.CommandContext(ctx, hook)
-		cmd.Env = trainCheckEnv()
-		cmd.Stdin = strings.NewReader(tip + " " + tip + " " + dst + " " + old + "\n")
-		return cmd.Run()
+		input := tip + " " + tip + " " + dst + " " + old + "\n"
+		for attempt := 1; ; attempt++ {
+			cmd := exec.CommandContext(ctx, hook)
+			cmd.Env = trainCheckEnv()
+			cmd.Stdin = strings.NewReader(input)
+			err := cmd.Run()
+			// A concurrent fork can briefly retain the hook's write descriptor.
+			if !errors.Is(err, syscall.ETXTBSY) || attempt >= 10 {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 	}
 	if run(base) != nil {
 		return false
