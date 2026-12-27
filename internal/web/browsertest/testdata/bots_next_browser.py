@@ -4371,45 +4371,93 @@ def soon(app, path, answers):
     check(False, f"{path} took {took} ms")
 
 
+def dropped_requests(since=0):
+    """In words, whether the browser dropped requests because the computer's network changed (browser_help.network_changes, from since on)."""
+    dropped = browser_help.network_changes[since:]
+    if not dropped:
+        return "no change of the computer's network was recorded"
+    return f"the computer's network changed, and the browser dropped {len(dropped)} requests for it: {'; '.join(dropped[:10])}"
+
+
+def says_network(part):
+    """A failure of part says whether the computer's network changed during it, also when it did not."""
+    def told(browser):
+        try:
+            part(browser)
+        except Exception:
+            print(f"FAILED {part.__name__}: during it {dropped_requests()}")
+            raise
+    return told
+
+
+@says_network
 def device(browser):
     """A chat saved on the device opens from there at once, whatever the server does, and is live once it answers; it is
     gone as soon as the server says that nobody, or somebody else, is signed in. What was written stays."""
     chief = main_thread("chief")
     api("POST", "/api/bots/chief/read")
-    app = App(browser, f"{ROOT}/chief", **PHONE)
-    app.page.add_init_script(f"({LOOK})()")
-    app.page.add_init_script("""addEventListener('DOMContentLoaded', () => new MutationObserver(() => {
-        if (document.querySelector('[data-offline-banner]')) window.saidOffline = true;
-        const says = document.querySelector('section[data-shown] [data-status]')?.textContent, said = window.said ??= [];
-        if (says === 'Reconnecting…') window.saidOffline = true;
-        if (says && says !== said.at(-1)?.[1]) said.push([performance.now(), says]);
-    }).observe(document.body, { childList: true, subtree: true, characterData: true }));""")
-    expect(app.row("Answer 40.")).to_have_count(1)
-    kept_chat(app, "chief")
+
+    def opened():
+        app = App(browser, f"{ROOT}/chief", **PHONE)
+        app.page.add_init_script(f"({LOOK})()")
+        app.page.add_init_script("""addEventListener('DOMContentLoaded', () => new MutationObserver(() => {
+            if (document.querySelector('[data-offline-banner]')) window.saidOffline = true;
+            const says = document.querySelector('section[data-shown] [data-status]')?.textContent, said = window.said ??= [];
+            if (says === 'Reconnecting…') window.saidOffline = true;
+            if (says && says !== said.at(-1)?.[1]) said.push([performance.now(), says]);
+        }).observe(document.body, { childList: true, subtree: true, characterData: true }));""")
+        expect(app.row("Answer 40.")).to_have_count(1)
+        kept_chat(app, "chief")
+        return app
+
+    app = opened()
     local = lambda: app.page.evaluate("() => Object.keys(localStorage).filter(k => k.startsWith('bots-next:'))")
     drafts = lambda: app.page.evaluate("() => Object.entries(localStorage).filter(([k]) => /^bots-next:(draft|out):/.test(k)).map(([, v]) => v).join()")
 
     # the server takes 10 s for each answer
-    app.page.goto("about:blank")  # which saves what was read
-    control("say", thread=chief, text="Said meanwhile")
-    control("lag", ms=10000)
-    began = time.monotonic()
-    print(f"shown after {soon(app, f'{ROOT}/chief', 10000):.0f} ms with the server 10 s away")
-    app.box.fill("Written before the server answered")
-    app.chat.get_by_role("button", name="Send").tap()
-    app.box.fill("half a thought")
-    app.page.wait_for_timeout(6000)  # nothing may happen: past what a hung server is given on another page
-    said = app.page.evaluate("window.said")
-    check(said[0][1] == "Updating…" and all(at > 9500 for at, _ in said[1:]), f"while the server had not answered, it said {said}")
-    check(app.page.evaluate("!window.saidOffline"), "it said it was offline")
-    expect(app.chat.get_by_role("button", name="Bot settings")).to_be_enabled()
-    expect(app.row("Said meanwhile")).to_have_count(1, timeout=20000)
-    check(time.monotonic() - began > 9, "the server was not slow")
-    control("lag", ms=0)
-    expect(app.row("Written before the server answered")).to_have_attribute("data-kind", "message", timeout=20000)
-    check(app.page.evaluate("!window.saidOffline"), "it said it was offline")
-    check(int(sql("SELECT count(*) FROM bot_messages WHERE body = 'Written before the server answered'")[0][0]) == 1, "sent once")
-    check(app.box.input_value() == "half a thought", "the draft is kept")
+    def slow_server(meanwhile, written):
+        app.page.goto("about:blank")  # which saves what was read
+        control("say", thread=chief, text=meanwhile)
+        control("lag", ms=10000)
+        began = time.monotonic()
+        print(f"shown after {soon(app, f'{ROOT}/chief', 10000):.0f} ms with the server 10 s away")
+        app.box.fill(written)
+        app.chat.get_by_role("button", name="Send").tap()
+        app.box.fill("half a thought")
+        app.page.wait_for_timeout(6000)  # nothing may happen: past what a hung server is given on another page
+        said = app.page.evaluate("window.said")
+        check(said[0][1] == "Updating…" and all(at > 9500 for at, _ in said[1:]), f"while the server had not answered, it said {said}")
+        check(app.page.evaluate("!window.saidOffline"), "it said it was offline")
+        expect(app.chat.get_by_role("button", name="Bot settings")).to_be_enabled()
+        expect(app.row(meanwhile)).to_have_count(1, timeout=20000)
+        check(time.monotonic() - began > 9, "the server was not slow")
+        control("lag", ms=0)
+        expect(app.row(written)).to_have_attribute("data-kind", "message", timeout=20000)
+        check(app.page.evaluate("!window.saidOffline"), "it said it was offline")
+        check(int(sql(f"SELECT count(*) FROM bot_messages WHERE body = '{written}'")[0][0]) == 1, "sent once")
+        check(app.box.input_value() == "half a thought", "the draft is kept")
+
+    began_with, words = len(browser_help.network_changes), "Written before the server answered"
+    try:
+        slow_server("Said meanwhile", words)
+    except AssertionError as err:
+        # A request that the browser itself drops, as the computer's network changes, fails as if the server were away, and the page
+        # is right to say so. Only then is the scene done again, once, in a new browser with other messages. A page that says so by
+        # itself fails.
+        if not browser_help.network_changes[began_with:] or not app.page.evaluate("window.saidOffline"):
+            raise
+        print(f"DONE ONCE MORE: the scene of the slow server failed ({str(err).splitlines()[0]}), and during it {dropped_requests(began_with)}")
+        control("lag", ms=0)
+        control("up")
+        control("sql", q="UPDATE sessions SET expires_at = now() + interval '1 day'")
+        if app.row(words).count():  # what was written is sent all the same, and once
+            expect(app.row(words)).to_have_attribute("data-kind", "message", timeout=30000)
+            check(int(sql(f"SELECT count(*) FROM bot_messages WHERE body = '{words}'")[0][0]) == 1, "sent once, though requests were dropped")
+        check(not app.errors, f"page errors: {app.errors}")
+        app.ctx.close()
+        browser_help.network_changes.clear()  # a failure from here on tells of the second try alone
+        app = opened()
+        slow_server("Said in the second try", "Written in the second try")
     # what the page of the server has is here too: its menu, dictation, presets, and what needs the reader
     expect(app.chat.get_by_role("button", name="Dictate")).to_be_visible()
     control("propose", bot="chief", summary="Tidy the example shelf")
