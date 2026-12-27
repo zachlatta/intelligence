@@ -82,9 +82,11 @@ type StartSpec struct {
 	Warm, AtWork bool
 	GateHost     string
 	Lane         string // the turn's lane, which runs on one host at a time
-	Args         *hostclient.BotTurnStartArgs
-	ModelGroup   string
-	PickModel    func(ctx context.Context, tx pgx.Tx, host string, fallback bool) error
+	// Placed, when set, completes Args for host, where the turn starts: a launcher calls it once, last before it queues the start.
+	Placed     func(host string)
+	Args       *hostclient.BotTurnStartArgs
+	ModelGroup string
+	PickModel  func(ctx context.Context, tx pgx.Tx, host string, fallback bool) error
 	// FirstModels are what to run rather than whatever the group ranks first, best first: each fills Args for
 	// host, or refuses with an *Error, leaving them as they were, when that host cannot run it. A
 	// launcher tries each on every host it may use before the next, and then PickModel.
@@ -306,6 +308,9 @@ func (p PaseoLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (D
 		} else if !ok { // an older host refuses the field, and removes no companion file
 			s.Args.KeepFiles = nil
 		}
+	}
+	if s.Placed != nil {
+		s.Placed(host)
 	}
 	return enqueueBefore(ctx, tx, host, hostclient.BotTurnStartKind, s.Args, startTTL, s.Before, s.Now)
 }
@@ -986,9 +991,10 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			return nil, err
 		}
 		var hadPriorSession bool
-		if t.Kind == "routine" && !args.IsolatedSession && !b.KeepHost && b.Host == "" {
-			// its session is on one host, and it may go to another
-			if in.Handoff, hadPriorSession, err = loadLaneHandoff(ctx, tx, b, lane); err != nil {
+		// What a routine's last session did, and the host that is on: it is told that only on another (spec.Placed).
+		var routineHandoff, sessionHost string
+		if t.Kind == "routine" && !args.IsolatedSession {
+			if routineHandoff, sessionHost, err = loadLaneHandoff(ctx, tx, b, lane); err != nil {
 				return nil, err
 			}
 		}
@@ -998,9 +1004,11 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			}
 			// Build the new-session handoff from the lane's most recent session that did useful
 			// work, skipping newer failed attempts that did none (and noting them in the handoff).
-			if in.Handoff, hadPriorSession, err = loadLaneHandoff(ctx, tx, b, lane); err != nil {
+			var on string
+			if in.Handoff, on, err = loadLaneHandoff(ctx, tx, b, lane); err != nil {
 				return nil, err
 			}
+			hadPriorSession = on != ""
 		}
 		var curOwnerRulesHash string
 		if !b.LegacyPrompt {
@@ -1108,6 +1116,16 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		spec.AtWork = spec.Warm && prevAgentStatus == "running"
 		if spec.GateHost, err = gateRanOn(ctx, tx, t.ID); err != nil {
 			return nil, err
+		}
+		if sessionHost != "" {
+			spec.Placed = func(host string) {
+				if host == sessionHost {
+					return
+				}
+				in.Handoff, hadPriorSession = routineHandoff, true
+				system, _ := BuildPrompt(in)
+				args.Prompt = system + "\n" + turn
+			}
 		}
 		var groupRef, suggestionRef any
 		var backupFor string

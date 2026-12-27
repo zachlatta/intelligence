@@ -2,7 +2,7 @@
   "id": "bot-turns-spread",
   "released": "2026-12-27",
   "title": "Bots run on the computer with the most room",
-  "summary": "A bot's turn now goes to the computer with the most memory and CPU to spare, and only to one you allow: tick Bot turns for it on the account page (/account). A new computer starts unticked, because a turn carries the bot's private files and chats. If no allowed computer is up, the turn waits and says why. Bots you already have stay where they are until you run intelligence bot update <bot> --keep-host=false.",
+  "summary": "A bot's turn now goes to the computer with the most memory and CPU to spare, and only to one you allow: tick Bot turns for it on the account page (/account). A new computer starts unticked, because a turn carries the bot's private files and chats. If no allowed computer is up, the turn waits and says why. Bots you already have stay where they are, unless that computer is down, until you run intelligence bot update <bot> --keep-host=false.",
   "media": "bot-turns-spread.png",
   "mediaAlt": "The hosts table on the account page of a local instance with throwaway data. A Bot turns column has a checkbox for each computer: ticked for host-1 and host-2, not ticked for host-3."
 }

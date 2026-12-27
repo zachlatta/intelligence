@@ -240,6 +240,18 @@ func TestNoTurnGoesToAHostThatMayNotRunBots(t *testing.T) {
 	t.Parallel()
 	const notAllowed = "is not allowed to run bot turns"
 	message := func(f *engineFixture) string { return f.say("rover", "", "Hi") }
+	triedAgain := func(f *engineFixture) string {
+		turn := message(f)
+		f.pass()
+		f.wantOn(turn, "host-1")
+		f.mayRunBots("host-1", false)
+		c, _, _ := f.started(turn)
+		f.finish(c.ID, hostclient.CommandFailed, hostclient.CommandResult{NotStarted: true}, "disk trouble")
+		if got, _ := f.turn(turn); got.Status != TurnQueued || got.StartFailures != 1 || got.Error != couldNotStart+"disk trouble" {
+			f.t.Fatalf("after the failed start, turn = %+v", got)
+		}
+		return turn
+	}
 	for name, c := range map[string]struct {
 		setup func(f *engineFixture)
 		turn  func(f *engineFixture) string
@@ -255,16 +267,21 @@ func TestNoTurnGoesToAHostThatMayNotRunBots(t *testing.T) {
 			f.die("host-1")
 			f.clock.Add(2 * time.Minute)
 		}, message, []string{ErrNoHost.Msg, "its computer host-1 is not connected (last seen "}},
-		"a start tried again": {func(f *engineFixture) { f.mayRunBots("host-1", true) }, func(f *engineFixture) string {
+		"a start tried again": {func(f *engineFixture) { f.mayRunBots("host-1", true) }, triedAgain,
+			[]string{ErrNoHost.Msg, "none of this account's computers is allowed to run bot turns"}},
+		"a start tried again, pinned": {func(f *engineFixture) {
+			f.mayRunBots("host-1", true)
+			f.exec(`UPDATE bots SET host = 'host-1'`)
+		}, triedAgain, []string{"its computer host-1 " + notAllowed}},
+		"a start that its host never got": {func(f *engineFixture) { f.mayRunBots("host-1", true) }, func(f *engineFixture) string {
 			turn := message(f)
 			f.pass()
 			f.wantOn(turn, "host-1")
 			f.mayRunBots("host-1", false)
-			c, _, _ := f.started(turn)
-			f.finish(c.ID, hostclient.CommandFailed, hostclient.CommandResult{NotStarted: true}, "disk trouble")
-			f.exec(`UPDATE bot_turns SET start_failures = 0, start_retry_at = NULL`)
+			f.clock.Add(startTTL + time.Minute)
+			f.exec(`UPDATE commands SET status = 'expired', finished_at = $1 WHERE status = 'queued'`, f.clock.Now())
 			return turn
-		}, nil},
+		}, []string{ErrNoHost.Msg}},
 		"a routine": {func(*engineFixture) {}, func(f *engineFixture) string {
 			r := f.dueNow("")
 			return f.firing(r)
@@ -282,10 +299,31 @@ func TestNoTurnGoesToAHostThatMayNotRunBots(t *testing.T) {
 				f.mayRunBots("host-1", false)
 			}
 			starts := f.starts()
+			f.pass() // which hears of a start that expired
+			before, _ := f.turn(turn)
+			since := f.text(`SELECT coalesce(start_delayed_since::text, '') FROM bot_turns WHERE id = $1`, turn)
 			for range 3 {
+				f.clock.Add(time.Hour / 4) // past the gap between tries
+				f.loads(calm, calm)
 				f.pass()
 			}
-			f.waitsFor(turn, c.why...)
+			after, _ := f.turn(turn)
+			if after.Status != TurnQueued || after.StartFailures != before.StartFailures || !strings.HasPrefix(after.Error, couldNotStart) {
+				t.Fatalf("turn = %+v, want it queued with no more than %d failures", after, before.StartFailures)
+			}
+			for _, w := range append(c.why, "allowed to run bot turns") {
+				if !strings.Contains(after.Error, w) {
+					t.Fatalf("error %q lacks %q", after.Error, w)
+				}
+			}
+			for _, old := range []string{"disk trouble", "expired before"} {
+				if strings.Contains(after.Error, old) {
+					t.Fatalf("error %q is of the start before", after.Error)
+				}
+			}
+			if got := f.text(`SELECT start_delayed_since::text FROM bot_turns WHERE id = $1`, turn); since == "" || got != since {
+				t.Fatalf("it waits since %q, want %q", got, since)
+			}
 			if f.starts() != starts {
 				t.Fatal("it started")
 			}
@@ -296,7 +334,7 @@ func TestNoTurnGoesToAHostThatMayNotRunBots(t *testing.T) {
 				f.mayRunBots(h, true)
 			}
 			f.pass()
-			f.wantOn(turn, map[bool]string{true: "host-3", false: "host-1"}[name != "a warm agent" && name != "a bot that keeps its host" && name != "a lost host"])
+			f.wantOn(turn, map[bool]string{true: "host-3", false: "host-1"}[name != "a warm agent" && name != "a start tried again, pinned" && name != "a bot that keeps its host" && name != "a lost host"])
 		})
 	}
 }
@@ -468,6 +506,69 @@ func TestAMovedBotKeepsItsFilesAndItsTrainOfThought(t *testing.T) {
 	}
 }
 
+// A routine that keeps a session goes on with what it was doing wherever its next turn lands, also for a bot that keeps its
+// host, or whose host was changed. One that stays gets the prompt it always had.
+func TestARoutinesSessionMovesWithIt(t *testing.T) {
+	t.Parallel()
+	lost := func(f *engineFixture) { f.die("host-1"); f.clock.Add(2 * time.Minute); f.loads(calm, calm) }
+	stays := func(*engineFixture) {}
+	for name, c := range map[string]struct {
+		bot  string // SQL on bots, before its first turn
+		then func(f *engineFixture)
+		host string
+	}{
+		"it may move":                  {`keep_host = false`, lost, "host-2"},
+		"it keeps its host":            {`keep_host = true`, lost, "host-2"},
+		"its host is changed":          {`host = 'host-1'`, func(f *engineFixture) { f.exec(`UPDATE bots SET host = 'host-2'`) }, "host-2"},
+		"it may move, and stays":       {`keep_host = false`, stays, "host-1"},
+		"it keeps its host, and stays": {`keep_host = true`, stays, "host-1"},
+		"pinned, and stays":            {`host = 'host-1'`, stays, "host-1"},
+		"stays, its agent closed": {`keep_host = true`, func(f *engineFixture) {
+			f.exec(`UPDATE agents SET status = 'closed', updated_at = $1 WHERE id = 'agent-1'`, f.clock.Now())
+		}, "host-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := roomy(t)
+			f.exec(`UPDATE bots SET ` + c.bot)
+			r := f.dueNow("")
+			f.exec(`UPDATE bot_routines SET isolated_session = false`)
+			first := f.firing(r)
+			f.pass()
+			f.wantOn(first, "host-1")
+			f.run(first, "agent-1")
+			f.agent("agent-1", "idle", 1, "The heron nests by the weir.")
+			for range 2 {
+				f.clock.Add(2 * time.Second)
+				f.pass()
+			}
+			f.collect(first, nil)
+			c.then(f)
+			f.clock.Add(time.Second)
+			f.exec(`UPDATE bot_routines SET next_at = $2 WHERE id = $1`, r.ID, f.clock.Now())
+			f.pass()
+			f.pass()
+			next := f.text(`SELECT id::text FROM bot_turns WHERE routine_id = $1 ORDER BY created_at DESC LIMIT 1`, r.ID)
+			if next == first {
+				t.Fatal("no second turn")
+			}
+			a := f.wantOn(next, c.host)
+			moved := c.host != "host-1"
+			for _, part := range []string{"## Handoff from previous session", "The heron nests by the weir."} {
+				if strings.Contains(a.Prompt, part) != moved {
+					t.Errorf("the prompt has %q: %v, want %v", part, !moved, moved)
+				}
+			}
+			if got := f.text(`SELECT handoff_included::text FROM bot_turns WHERE id = $1`, next); got != fmt.Sprint(moved) {
+				t.Errorf("handoff_included = %s, want %v", got, moved)
+			}
+			if reason := f.text(`SELECT session_break_reason FROM bot_turns WHERE id = $1`, next); (reason == "host_moved") != moved {
+				t.Errorf("session_break_reason = %q", reason)
+			}
+		})
+	}
+}
+
 // moveAgent files agent, which the fixture has host-1 report, under host.
 func (f *engineFixture) moveAgent(agent, host string) {
 	f.t.Helper()
@@ -561,6 +662,16 @@ func TestALaneWaitsForItsAgentOnAnotherHostToStop(t *testing.T) {
 	for range 3 {
 		f.pass()
 	}
+	f.waitsFor(turn, "agent is still at work on host-1")
+	// No host may take it any more: it says that, and no longer what it waited for before.
+	f.mayRunBots("host-2", false)
+	f.pass()
+	f.waitsFor(turn, ErrNoHost.Msg, "none of this account's computers is allowed to run bot turns")
+	if got, _ := f.turn(turn); strings.Contains(got.Error, "still at work") {
+		t.Fatalf("error %q is of the wait before", got.Error)
+	}
+	f.mayRunBots("host-2", true)
+	f.pass()
 	f.waitsFor(turn, "agent is still at work on host-1")
 	if n := f.count(`SELECT count(*) FROM commands WHERE kind = 'cancel_agent' AND host = 'host-1' AND args->>'agentId' = 'agent-1'`); n != 1 {
 		t.Fatalf("%d stops sent, want 1", n)

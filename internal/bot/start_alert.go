@@ -27,7 +27,8 @@ const (
 	alertNames   = 5              // the other bots an alert names
 )
 
-// noHostTx notes that turn t waits because no host can take it: since when, and why (an ErrNoHost's words), as that is now.
+// noHostTx notes that turn t waits because no host can take it: since when, and why (an ErrNoHost's words), as that
+// is now. What it waited for before, or why its last start failed, no longer holds it.
 func noHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string, now time.Time) error {
 	if decision, err := decisionWakeTx(ctx, tx, t); err != nil {
 		return err
@@ -38,9 +39,8 @@ func noHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string,
 	if t.Kind == KindReflect { // nobody waits for it
 		return nil
 	}
-	tag, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = coalesce(start_delayed_since, $2),
-			error = CASE WHEN error = '' OR starts_with(error, $4) THEN $3 ELSE error END
-		WHERE id = $1 AND (start_delayed_since IS NULL OR starts_with(error, $4) AND error <> $3)`, t.ID, now, couldNotStart+why, couldNotStart+ErrNoHost.Msg)
+	tag, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = coalesce(start_delayed_since, $2), error = $3
+		WHERE id = $1 AND (start_delayed_since IS NULL OR error <> $3)`, t.ID, now, couldNotStart+why)
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}

@@ -106,6 +106,9 @@ func (l ContainerLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec
 	}
 	// Each turn has a container of its own: no warm agent carries over.
 	s.Args.ReuseAgentID, s.Args.Container = "", spec
+	if s.Placed != nil {
+		s.Placed(host)
+	}
 	return enqueueBefore(ctx, tx, host, hostclient.BotTurnStartKind, s.Args, containerStartTTL, s.Before, s.Now)
 }
 
