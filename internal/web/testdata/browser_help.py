@@ -42,6 +42,12 @@ def loads_again(load):
                 raise
             network_changed(f"a load by the test, now done once more: {str(err).splitlines()[0]}")
             print("NETWORK CHANGED", network_changes[-1])
+            # Chromium's pending error page can interrupt an immediate retry. Once it
+            # opens, a native reload still targets the URL that failed.
+            try:
+                page.wait_for_url("chrome-error://chromewebdata/", timeout=5000)
+            except PlaywrightError:
+                pass  # Still try once if the error page never arrives.
             return load(page, *args, **kwargs)
     return loaded
 
