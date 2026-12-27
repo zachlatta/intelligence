@@ -1,8 +1,10 @@
 package db_test
 
 import (
+	"io/fs"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/jackc/pgx/v5"
 
@@ -32,7 +34,8 @@ func TestGoalsAtOnceKeepsTheServerFromBeforeWorking(t *testing.T) {
 		return s
 	}
 	exec(`DROP SCHEMA public CASCADE; CREATE SCHEMA public`)
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, goalsAtOnceMigration)); err != nil {
+	upgrade := shippedMigrations(t, goalsAtOnceMigration)
+	if err := db.MigrateFrom(ctx, d.Owner, upgrade); err != nil {
 		t.Fatalf("previous schema: %v", err)
 	}
 	exec(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'upgrade', 'x', 'upgrade_reader') ON CONFLICT (id) DO NOTHING`)
@@ -64,7 +67,13 @@ func TestGoalsAtOnceKeepsTheServerFromBeforeWorking(t *testing.T) {
 	}
 	goalsBefore, viewsBefore, columnsBefore := goals(), views(), columns()
 
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "")); err != nil {
+	// Compare this migration alone. Later migrations can add columns or change views.
+	sql, err := fs.ReadFile(db.MigrationDir(), goalsAtOnceMigration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upgrade[goalsAtOnceMigration] = &fstest.MapFile{Data: sql}
+	if err := db.MigrateFrom(ctx, d.Owner, upgrade); err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}
 	if goals() != goalsBefore {
