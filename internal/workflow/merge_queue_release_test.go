@@ -223,10 +223,12 @@ func TestTrainMixedTwoFolders(t *testing.T) {
 		ids = append(ids, id)
 		g.hand(id)
 	}
+	refused := g.listenForRefusals()
 	g.until("ready")
-	if g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", ids[2]) != "conflict" || g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", ids[1]) != "checks_failed" {
-		t.Fatal("wrong change removed")
-	}
+	refused(map[string]expectedTrainRefusal{
+		ids[2]: {"conflict", "conflict"},
+		ids[1]: {"checks_failed", "suite"},
+	})
 	if g.one("SELECT count(*)::text FROM repo_merge_train_steps WHERE kind='suite'") != "2" {
 		t.Fatal("no full rerun")
 	}
@@ -246,6 +248,123 @@ func TestTrainMixedTwoFolders(t *testing.T) {
 	g.until("watching")
 	if g.tip() == first || g.one("SELECT count(*)::text FROM repo_land_leases") != "2" {
 		t.Fatal("second train did not follow exactly once")
+	}
+}
+
+func TestTrainEligibilityBeforeReview(t *testing.T) {
+	t.Parallel()
+	for _, cause := range []string{"denied", "ended"} {
+		t.Run(cause, func(t *testing.T) {
+			t.Parallel()
+			g := releaseFixture(t, "true")
+			first := g.add("first", "keep", "one")
+			second := g.add("second", "omit", "two")
+			g.hand(first)
+			g.hand(second)
+			g.until("ready")
+			g.exec("UPDATE repo_merge_train_items SET needs_second_review=true WHERE run_id=$1", second)
+			g.exec("UPDATE repo_merge_trains SET release_build=jsonb_set(release_build,'{Train,items,1,secondReview}','true')")
+			g.probe = func(sha, name string) (string, string) {
+				if name == "review:"+second {
+					return sha, "pending"
+				}
+				return sha, "pass"
+			}
+			g.tick()
+			if g.one("SELECT why FROM repo_merge_trains WHERE release_phase='ready'") != "waiting for second review" {
+				t.Fatal("expected an outstanding review")
+			}
+			if cause == "denied" {
+				g.exec("INSERT INTO workflow_run_events(run_id,account_id,at,kind,step,text) VALUES($1,1,now(),'denied',0,'')", second)
+			} else {
+				g.exec("UPDATE workflow_runs SET status='canceled',finished_at=now() WHERE id=$1", second)
+			}
+			refused := g.listenForRefusals()
+			g.tick()
+			refused(map[string]expectedTrainRefusal{second: {landCanceled, cause}})
+			if g.tip() != g.base || g.one("SELECT count(*)::text FROM repo_land_leases") != "0" {
+				t.Fatal("reserved or sent the original train")
+			}
+			g.until("watching")
+			g.watchTicks()
+			if g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", first) != landLanded ||
+				g.git(g.a.host.Remote, "ls-tree", "--name-only", "HEAD", "--", "keep", "omit") != "keep" {
+				t.Fatal("the surviving change did not land alone")
+			}
+			g.wantCompleteChecks(2)
+		})
+	}
+}
+
+func TestTrainMissingCheckout(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"assembling", "ready", "reserved"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			g := releaseFixture(t, "true")
+			first := g.add("first", "one", "a")
+			second := g.add("second", "two", "b")
+			g.hand(first)
+			g.hand(second)
+			const saved = "SELECT id::text||handover::text FROM repo_land_requests WHERE run_id=$1"
+			const waiting = `SELECT detail FROM repo_land_requests WHERE run_id=$1 AND status='landing'
+ AND train_id IS NULL AND lease_id IS NULL AND finished_at IS NULL`
+			const message = "Waiting for a clean checkout report."
+			before := g.one(saved, second)
+			sha := g.heads[second]
+			checks := 2
+			if phase == "assembling" {
+				g.until("assembling")
+				g.heads[second] = ""
+				g.tick()
+			} else {
+				checks++
+				g.until("ready")
+				if phase == "reserved" {
+					id := g.reserve()
+					g.heads[second] = ""
+					if err := g.engine().dispatchTrain(t.Context(), g.k, g.a, id); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					g.heads[second] = ""
+					g.tick()
+				}
+				if g.tip() != g.base || g.one("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL") != "0" {
+					t.Fatal("sent or retained the original reservation")
+				}
+			}
+			if g.one(waiting, second) != message || g.one("SELECT detail FROM repo_land_requests WHERE run_id=$1", first) == message {
+				t.Fatal("the checkout wait did not stay with its own request")
+			}
+			g.until("watching")
+			g.watchTicks()
+			if g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", first) != landLanded ||
+				g.git(g.a.host.Remote, "ls-tree", "--name-only", "HEAD", "--", "one", "two") != "one" {
+				t.Fatal("the reported change did not land alone")
+			}
+			g.until("assembling")
+			trains := g.one("SELECT count(*)::text FROM repo_merge_trains")
+			for range 4 {
+				g.tick()
+			}
+			if g.one("SELECT count(*)::text FROM repo_merge_trains") != trains ||
+				g.one("SELECT count(*)::text FROM repo_merge_trains WHERE release_phase='assembling'") != "1" {
+				t.Fatal("restarted while waiting for a checkout")
+			}
+			if g.one(waiting, second) != message ||
+				g.one("SELECT count(*)::text FROM workflow_run_events WHERE kind='land_refused'") != "0" {
+				t.Fatal("missing checkout lost its place or caused a refusal")
+			}
+			g.heads[second] = sha
+			g.until("watching")
+			g.watchTicks()
+			if g.one(saved, second) != before || g.one("SELECT count(*)::text FROM repo_land_requests WHERE status='landed'") != "2" ||
+				g.git(g.a.host.Remote, "ls-tree", "--name-only", "HEAD", "--", "one", "two") != "one\ntwo" {
+				t.Fatal("the original waiting request did not land when its report returned")
+			}
+			g.wantCompleteChecks(checks)
+		})
 	}
 }
 
@@ -334,14 +453,17 @@ func TestTrainStopAndRecovery(t *testing.T) {
 			switch kind {
 			case "second review":
 				g.exec(`UPDATE repo_merge_trains SET release_build=jsonb_set(release_build,'{Train,items,0,secondReview}','true')`)
+				g.exec("UPDATE repo_merge_train_items SET needs_second_review=true WHERE run_id=$1", first)
 				g.probe = func(sha, name string) (string, string) {
 					if strings.HasPrefix(name, "review:") {
 						return sha, "fail"
 					}
 					return sha, "pass"
 				}
+				refused := g.listenForRefusals()
 				g.tick()
-				if g.one("SELECT status FROM repo_land_requests") != "review_needed" || g.tip() != before {
+				refused(map[string]expectedTrainRefusal{first: {"review_needed", "review"}})
+				if g.tip() != before {
 					t.Fatal("review finding ignored")
 				}
 				return

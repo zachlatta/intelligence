@@ -238,7 +238,9 @@ func (e *Engine) saveAssembly(ctx context.Context, tx pgx.Tx, k queueRepo, t rel
 		if out.State == runner.PlanConflict {
 			status = "conflict"
 		}
-		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status=$2,detail=$3,finished_at=$4,train_id=$5 WHERE run_id=$1 AND status='landing' AND handover IS NOT NULL`, out.RunID, status, out.State+" "+out.Why, e.Now(), t.ID); err != nil {
+		if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests SET status=$2,detail=$3,finished_at=$4,train_id=$5
+ WHERE run_id=$1 AND status='landing' AND handover IS NOT NULL AND (train_id IS NULL OR train_id=$5)`,
+			out.RunID, status, out.State+" "+out.Why, e.Now(), t.ID); err != nil {
 			return err
 		}
 	}
@@ -272,13 +274,23 @@ func (e *Engine) armTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAu
 	if !t.Proof.Green(b) {
 		return t.abort(ctx, tx, "missing full passing receipt", true, now)
 	}
+	// A review may never arrive for a change that has left the queue.
+	// Check the members before any wait and again with the lease below.
+	if items, err := e.recheckTrain(ctx, tx, k, a, t); err != nil || len(items) == 0 {
+		return err
+	}
 	for _, it := range b.Train.Items {
 		if !it.SecondReview {
 			continue
 		}
 		sha, status := a.probe(ctx, b.Train.Tip, "review:"+it.RunID)
 		if sha == b.Train.Tip && status == "fail" {
-			if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status='review_needed',detail=$3,finished_at=$4 WHERE train_id=$1 AND run_id=$2`, t.ID, it.RunID, it.ReviewWhy, now); err != nil {
+			why := "Second review found a problem."
+			if it.ReviewWhy != "" {
+				why += " " + it.ReviewWhy
+			}
+			if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests SET status='review_needed',detail=$3,finished_at=$4
+ WHERE train_id=$1 AND run_id=$2 AND status='landing'`, t.ID, it.RunID, why, now); err != nil {
 				return err
 			}
 			return t.abort(ctx, tx, "second review found a problem", true, now)
@@ -445,7 +457,8 @@ func (e *Engine) runTrainJob(a trainAuthority, k queueRepo, job trainCheck) {
 				return err
 			}
 			if id != "" {
-				if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status='checks_failed',detail=$3,finished_at=$4 WHERE train_id=$1 AND run_id=$2 AND status='landing'`, t.ID, id, why, now); err != nil {
+				if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests SET status='checks_failed',detail=$3,finished_at=$4
+ WHERE train_id=$1 AND run_id=$2 AND status='landing'`, t.ID, id, why, now); err != nil {
 					return err
 				}
 			}

@@ -14,9 +14,13 @@ import (
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
+type expectedTrainRefusal struct {
+	status, reason string
+}
+
 // Start listening after handover so a land_requested notification cannot
 // stand in for the refusal that should wake the waiting orchestrator.
-func (g *releaseRig) listenForRefusals() func(map[string]string) {
+func (g *releaseRig) listenForRefusals() func(map[string]expectedTrainRefusal) {
 	t := g.t
 	t.Helper()
 	conn, err := pgx.ConnectConfig(t.Context(), g.p.Config().ConnConfig)
@@ -27,15 +31,15 @@ func (g *releaseRig) listenForRefusals() func(map[string]string) {
 	if _, err := conn.Exec(t.Context(), "LISTEN fleet"); err != nil {
 		t.Fatal(err)
 	}
-	return func(reasons map[string]string) {
+	return func(reasons map[string]expectedTrainRefusal) {
 		t.Helper()
 		waiting := make(map[string]bool)
-		for id, reason := range reasons {
-			detail := g.one("SELECT status||' '||detail FROM repo_land_requests WHERE run_id=$1 AND finished_at IS NOT NULL", id)
-			if !strings.HasPrefix(detail, "canceled ") || !strings.Contains(strings.ToLower(detail), reason) {
-				t.Fatalf("wanted cancellation for %s, got %s", reason, detail)
+		for id, want := range reasons {
+			detail := g.one("SELECT detail FROM repo_land_requests WHERE run_id=$1 AND status=$2 AND finished_at IS NOT NULL", id, want.status)
+			if detail == "" || !strings.Contains(strings.ToLower(detail), want.reason) {
+				t.Fatalf("wanted %s for %s, got %s", want.status, want.reason, detail)
 			}
-			if g.one("SELECT count(*)::text FROM workflow_run_events WHERE run_id=$1 AND step=1 AND kind='land_refused' AND strpos(text,$2)>0", id, strings.TrimPrefix(detail, "canceled ")) != "1" {
+			if g.one("SELECT count(*)::text FROM workflow_run_events WHERE run_id=$1 AND step=1 AND kind='land_refused' AND text=$2", id, detail) != "1" {
 				t.Fatalf("missing refusal event for %s", detail)
 			}
 			waiting[fleet.WorkflowRunTopic(id)] = true
@@ -87,7 +91,7 @@ func TestTrainMemberRecovery(t *testing.T) {
 			} else {
 				g.until(tc.when)
 			}
-			reasons := map[string]string{bad: tc.cause}
+			reasons := map[string]expectedTrainRefusal{bad: {landCanceled, tc.cause}}
 			switch tc.cause {
 			case "ended":
 				g.exec("UPDATE workflow_runs SET status='canceled',finished_at=now() WHERE id=$1", bad)
@@ -97,10 +101,10 @@ func TestTrainMemberRecovery(t *testing.T) {
 				g.heads[bad] = g.base
 			case "paused", "multiple":
 				g.exec("UPDATE workflow_runs SET paused_at=now() WHERE id=$1", bad)
-				reasons[bad] = "paused"
+				reasons[bad] = expectedTrainRefusal{landCanceled, "paused"}
 				if other != "" {
 					g.heads[other] = g.base
-					reasons[other] = "edited"
+					reasons[other] = expectedTrainRefusal{landCanceled, "edited"}
 				}
 			case "review":
 				g.probe = func(sha, name string) (string, string) {
@@ -204,7 +208,7 @@ func TestTrainSharedHolds(t *testing.T) {
 				if kind == "mismatch" {
 					reason = "stored"
 				}
-				refused(map[string]string{first: reason, second: reason})
+				refused(map[string]expectedTrainRefusal{first: {landCanceled, reason}, second: {landCanceled, reason}})
 				return
 			}
 			g.tick()

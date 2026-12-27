@@ -203,18 +203,21 @@ func (e *Engine) checkTrainRecords(ctx context.Context, tx pgx.Tx, k queueRepo, 
  AND (release_phase='ready' OR (release_phase='reserved' AND release_lease=$8 AND release_until>$9))
  AND (SELECT count(*) FROM repo_merge_train_items WHERE train_id=m.id)=$10
  AND (SELECT count(*) FROM repo_land_requests WHERE train_id=m.id AND status='landing')=$10)`,
-		t.ID, k.account, k.repo, b.Train.Base, b.Train.Tip, b.Rules.Lane, b.Host, t.Lease, e.Now(), len(b.Train.Items)).Scan(&matches); err != nil {
+		t.ID, k.account, k.repo, b.Train.Base, b.Train.Tip, b.Rules.Lane, b.Host, nullUUID(t.Lease), e.Now(), len(b.Train.Items)).Scan(&matches); err != nil {
 		return err
 	}
 	if !matches {
 		return conflict("Stored train does not match the tested release.")
 	}
-	var live bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_leases WHERE id=$1 AND account_id=$2 AND repo=$3 AND train_id=$4 AND run_id IS NULL AND released_at IS NULL AND expires_at>$5 FOR UPDATE)`, t.Lease, k.account, k.repo, t.ID, e.Now()).Scan(&live); err != nil {
-		return err
-	}
-	if !live {
-		return conflict("Expired or stale train lease.")
+	// Only the first ready check runs before the reservation exists.
+	if t.Phase != "ready" || t.Lease != "" {
+		var live bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_leases WHERE id=$1 AND account_id=$2 AND repo=$3 AND train_id=$4 AND run_id IS NULL AND released_at IS NULL AND expires_at>$5 FOR UPDATE)`, nullUUID(t.Lease), k.account, k.repo, t.ID, e.Now()).Scan(&live); err != nil {
+			return err
+		}
+		if !live {
+			return conflict("Expired or stale train lease.")
+		}
 	}
 	for i, it := range b.Train.Items {
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_merge_train_items WHERE train_id=$1 AND place=$2 AND run_id=$3 AND sha=$4 AND base_sha=$5 AND tip_sha=$6 AND needs_second_review=$7 FOR SHARE)`, t.ID, i+1, it.RunID, it.Sha, it.Base, it.Tip, it.SecondReview).Scan(&matches); err != nil {
@@ -280,7 +283,7 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 		return nil, err
 	}
 	var items []runner.PlanItem
-	var waiting error
+	var waiting *Refusal
 	for i, q := range requests {
 		current, err := trainEligibility(ctx, tx, a, k, runs[i], line)
 		var refusal *Refusal
@@ -291,7 +294,14 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 				return nil, err
 			}
 			if refusal.HostNotReady {
-				waiting = err
+				// This checkout belongs to one run. Leave its handover open
+				// for a later assembly without tying up the other members.
+				if _, err := tx.Exec(ctx, `UPDATE repo_land_requests
+ SET train_id=NULL,lease_id=NULL,started_at=NULL,detail=$2 WHERE id=$1 AND status='landing'
+ AND (train_id IS NOT NULL OR lease_id IS NOT NULL OR started_at IS NOT NULL OR detail<>$2)`, q.ID, refusal.Msg); err != nil {
+					return nil, err
+				}
+				waiting = refusal
 				continue
 			}
 			why = refusal.Msg
@@ -307,7 +317,10 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 			return nil, err
 		}
 	}
-	return items, waiting
+	if waiting != nil && len(items) == 0 {
+		return nil, waiting
+	}
+	return items, nil
 }
 
 // A nil list stops this attempt. Refusals have already been recorded in
@@ -328,26 +341,33 @@ func (e *Engine) recheckTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	if err == nil && len(items) > 0 && (t.Phase == "assembling" || len(items) == len(t.Build.Train.Items)) {
 		return items, nil
 	}
-	if t.Phase == "ready" {
+	if t.Phase == "ready" && t.Lease != "" {
 		// No reservation has been published yet.
-		if _, err := tx.Exec(ctx, "DELETE FROM repo_land_leases WHERE id=$1", t.Lease); err != nil {
+		if _, err := tx.Exec(ctx, "DELETE FROM repo_land_leases WHERE id=$1 AND train_id=$2", t.Lease, t.ID); err != nil {
 			return nil, err
 		}
 	}
 	if refusal != nil {
+		if t.Phase == "assembling" && refusal.HostNotReady {
+			return nil, t.step(ctx, tx, "assembling", refusal.Msg, e.Now())
+		}
 		return nil, t.abort(ctx, tx, refusal.Msg, refusal.HostNotReady, e.Now())
 	}
 	return nil, t.abort(ctx, tx, "train membership changed, rebuild and repeat every check", len(items) > 0, e.Now())
 }
 
-// Only requests transitioned by this statement get an event and wakeup.
-// The predicate is fixed by each caller. All values are bound parameters.
 func cancelTrainRequests(ctx context.Context, tx pgx.Tx, now time.Time, why, where string, args ...any) error {
-	rows, err := tx.Query(ctx, `WITH canceled AS (
- UPDATE repo_land_requests SET status='canceled',finished_at=$1,detail=$2
- WHERE status='landing' AND `+where+` RETURNING account_id,run_id,step)
+	return recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests SET status='canceled',finished_at=$1,detail=$2
+ WHERE status='landing' AND `+where, append([]any{now, why}, args...)...)
+}
+
+// Only requests transitioned by this statement get an event and wakeup.
+// Each caller supplies a fixed update with all values bound as parameters.
+func recordTrainRefusals(ctx context.Context, tx pgx.Tx, update string, args ...any) error {
+	rows, err := tx.Query(ctx, `WITH refused AS (
+ `+update+` RETURNING account_id,run_id,step,finished_at,detail)
  INSERT INTO workflow_run_events(account_id,run_id,step,kind,at,text)
- SELECT account_id,run_id,step,'land_refused',$1,$2 FROM canceled RETURNING run_id::text`, append([]any{now, why}, args...)...)
+ SELECT account_id,run_id,step,'land_refused',finished_at,detail FROM refused RETURNING run_id::text`, args...)
 	if err != nil {
 		return err
 	}
