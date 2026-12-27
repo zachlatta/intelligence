@@ -1,0 +1,106 @@
+package webtest
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/zachlatta/intelligence/internal/dbtest"
+)
+
+// ReleaseRepo is the repository SeedReleases gives a merge queue.
+const ReleaseRepo = "github.com/acme/app"
+
+// SeedReleases gives account a merge queue as /queue shows it, all of it invented: phase is planned (a
+// plan, no release) or the phase of the newest release. It returns the title of a change in it.
+func SeedReleases(t *testing.T, d dbtest.DB, account int64, phase string) string {
+	t.Helper()
+	one := func(q string, args ...any) (s string) {
+		t.Helper()
+		if err := d.Owner.QueryRow(t.Context(), q, args...).Scan(&s); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return s
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := d.Owner.Exec(t.Context(), q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	base, tip := strings.Repeat("a1", 20), strings.Repeat("b2", 20)
+	mode := "land"
+	if phase == "planned" {
+		mode = "shadow"
+	}
+	exec(`INSERT INTO repo_queue_settings (account_id, repo, mode, file_mode, planned_at) VALUES ($1, $2, $3, $3, now())`, account, ReleaseRepo, mode)
+	wf := one(`INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'Task', 1, now(), now()) RETURNING id::text`, account)
+	exec(`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at)
+		VALUES ($1, 1, $2, '{"steps":[{"id":"sign","kind":"signoff"},{"id":"land","kind":"step"}]}', now())`, wf, account)
+	titles := [3]string{"Show the week view on phones", "Sort invoices by due date", "Retry failed exports"}
+	var runs [3]string
+	for i, title := range titles {
+		runs[i] = one(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, step, repo, repo_url, runtime, created_at, updated_at)
+			VALUES ($1, $2, 1, 'builder', $3, 'in', 'running', 1, $4, $5, 'container', now(), now()) RETURNING id::text`, account, wf, title, "https://"+ReleaseRepo, ReleaseRepo)
+	}
+	train := func(phase, state, why string, ended bool) string {
+		return one(`INSERT INTO repo_merge_trains (account_id, repo, mode, state, host, base_sha, tip_sha, release_phase, release_lane, why, created_at, planned_at, ended_at)
+			VALUES ($1, $2, $3, $4, 'builder', $5, $6, nullif($7, ''), 'shared', $8, now() - interval '40 minutes', now() - interval '40 minutes',
+				CASE WHEN $9 THEN now() - interval '1 minute' END) RETURNING id::text`, account, ReleaseRepo, mode, state, base, tip, phase, why, ended)
+	}
+	step := func(id, kind string, ok bool, detail string) {
+		exec(`INSERT INTO repo_merge_train_steps (train_id, account_id, kind, ok, detail, at) VALUES ($1, $2, $3, $4, $5, now() - interval '5 minutes')`, id, account, kind, ok, detail)
+	}
+	item := func(id string, place int, run string) {
+		exec(`INSERT INTO repo_merge_train_items (train_id, account_id, run_id, place, sha, base_sha, tip_sha, commits) VALUES ($1, $2, $3, $4, $5, $6, $7, 2)`,
+			id, account, run, place, strings.Repeat("c3", 20), base, tip)
+	}
+	request := func(run, id, status, detail string) {
+		exec(`INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, requested_at, status, handover, train_id, detail, finished_at, landed_sha)
+			VALUES ($1, $2, $3, 1, $4, now(), $5, '{}', nullif($6, '')::uuid, $7, CASE WHEN $5 <> 'landing' THEN now() END, CASE WHEN $5 IN ('landed', 'failed') THEN $8 ELSE '' END)`,
+			account, run, ReleaseRepo, strings.Repeat("c3", 20), status, id, detail, tip)
+	}
+	if phase == "planned" {
+		id := train("", "planned", "", false)
+		step(id, "fetch", true, "main is at a1a1a1a")
+		step(id, "assemble", true, "2 changes put together")
+		for i, run := range runs[:2] {
+			item(id, i+1, run)
+			exec(`INSERT INTO repo_queue_items (run_id, account_id, repo, sha, signed_at, state, updated_at) VALUES ($1, $2, $3, $4, now(), 'train', now())`,
+				run, account, ReleaseRepo, strings.Repeat("c3", 20))
+		}
+		return titles[0]
+	}
+	state, why, ended := "releasing", "", false
+	switch phase {
+	case "checking":
+		why = "testing on release worker"
+	case "ready":
+		why = "waiting for second review"
+	case "stopped":
+		why = "failed deployment check: post:smoke"
+	case "uncertain":
+		why = "no proof that the exact tip landed, lease retained"
+	case "blocked":
+		state, why, ended = "failed", "second full check failed: suite", true
+	case "closed":
+		state, why, ended = "superseded", "watch passed", true
+	}
+	id := train(phase, state, why, ended)
+	step(id, "preflight", true, "make preflight")
+	step(id, "suite", phase != "blocked", "make test")
+	item(id, 1, runs[0])
+	item(id, 2, runs[1])
+	status := map[string]string{"blocked": "canceled", "closed": "landed", "stopped": "failed"}[phase]
+	if status == "" {
+		status = "landing"
+	}
+	for _, run := range runs[:2] {
+		request(run, id, status, why)
+	}
+	if phase == "stopped" || phase == "blocked" {
+		exec(`UPDATE repo_queue_settings SET stopped = true, stopped_at = now(), stopped_by = 'land service', stopped_reason = $2 WHERE account_id = $1`, account, why)
+		return titles[0]
+	}
+	request(runs[2], "", "landing", "This release is full. Waiting for the next release.")
+	return titles[0]
+}

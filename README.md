@@ -6483,6 +6483,12 @@ under verification during deployment and the watch. Observation gaps restart the
 A failure stops the queue and holds the lease for owner review. See the queue settings API
 for recovery. A successful watch closes the train and releases the lease.
 
+`/queue` shows each release that is not over, and the last three that are: its phase in words, why it
+waits or stopped, how far it is, its host and commits, its changes with why one was left out, and its
+steps. The changes handed over and in no release yet are listed with what they wait for. Each release
+that can still be stopped has the queue's stop, for those who may use it (`POST /api/queue/stop`),
+apart from the controls that reorder the planned trains. A planned train is marked as a plan.
+
 A release is prepared on one host. When that host drains, is archived or has not been heard from for
 five minutes, and another allowed host is online, the release ends there (`restarted`) and its
 changes, still in line, are assembled and tested again in full on the other one. With no other host

@@ -17,6 +17,9 @@
   .queue-changes p { margin: .25rem 0 0; font-size: 13px; }
   .queue-steps { margin: .6rem 0 0; padding: 0; list-style: none; font-size: 13px; color: var(--fg-2); }
   .queue-steps li { padding: .15rem 0; overflow-wrap: anywhere; }
+  .queue-stages { display: flex; flex-wrap: wrap; gap: .3rem 1rem; list-style: none; margin: .6rem 0; padding: 0; font-size: 13px; color: var(--muted); }
+  .queue-stages .now { color: var(--fg); font-weight: 600; }
+  .queue-stages .done { color: var(--green); }
   .queue-form { display: flex; flex-wrap: wrap; gap: .6rem 1.2rem; align-items: end; }
   .queue-form label { margin: 0 0 .25rem; }
   .queue-form select, .queue-form input { min-width: 14rem; }
@@ -32,18 +35,39 @@
 {{range $q := .Repos}}
 <section class="card" data-queue="{{.Repo}}">
   <div class="card-head"><h2>{{.Repo}}</h2>
-    <span class="badge{{if .Stopped}} red{{else if .Shadow}} blue{{end}}">{{if .Stopped}}Stopped{{else if .Shadow}}Shadow mode{{else}}Off{{end}}</span></div>
+    <span class="badge{{if .Stopped}} red{{else if .Shadow}} blue{{end}}">{{if .Stopped}}Stopped{{else if .Releasing}}Releases on{{else if .Shadow}}Shadow mode{{else}}Off{{end}}</span></div>
   <div class="card-body">
     {{if .Stopped}}<p class="banner">Stopped by {{.StoppedBy}}{{with .StoppedAt}}, {{at . "minute"}}{{end}}{{with .StoppedReason}}: {{.}}{{end}}. No new train is planned until it is started again.</p>{{end}}
-    {{if .Shadow}}<p class="meta">Shadow mode: this is what the queue would do. It tests and pushes nothing, and every run lands as it did before.</p>
+    {{if .Releasing}}<p class="meta">Changes handed over are tested together, pushed as one release and watched until the deployment holds.</p>
+    {{else if .Shadow}}<p class="meta">Shadow mode: this is what the queue would do. It tests and pushes nothing, and every run lands as it did before.</p>
     {{else}}<p class="meta">{{if eq .Mode "off"}}The queue is turned off here.{{else if .FileError}}The queue is off: {{.FileError}}.{{else}}The queue is off: .intelligence/queue.txt on the base branch does not turn it on.{{end}}</p>{{end}}
     <p class="meta">{{with .PlannedAt}}Planned {{at . "minute"}}.{{else}}Not planned yet.{{end}}{{if .Planning}} A new plan is being made.{{end}}{{with .PlanError}} The last plan could not be made: {{.}}.{{end}}</p>
     <div class="form-actions">{{if .Stopped}}<button class="btn" type="button" data-act="start">Start the queue</button>{{else}}<button class="btn danger" type="button" data-act="stop">Stop the queue</button>{{end}}</div>
   </div>
 </section>
+{{range $rel := .Releases}}
+<section class="card" data-release="{{.ID}}">
+  <div class="card-head"><h3>Release</h3><span class="badge{{with .Level}} {{.}}{{end}}">{{.Word}}</span></div>
+  <div class="card-body">
+    <p>{{.Says}}</p>
+    {{with .Why}}<p{{if eq $rel.Level "red"}} class="banner"{{end}}>{{if $rel.EndedAt}}Why it ended{{else if eq $rel.Phase "stopped"}}Why it stopped{{else}}Now{{end}}: {{.}}.</p>{{end}}
+    {{with .Stages}}<ol class="queue-stages" aria-label="How far it is">{{range .}}<li class="{{if eq .State "to come"}}later{{else}}{{.State}}{{end}}"{{if eq .State "now"}} aria-current="step"{{end}}>{{if eq .State "done"}}✓ {{else if eq .State "now"}}● {{else}}○ {{end}}{{.Name}}</li>{{end}}</ol>{{end}}
+    <p class="meta">Started {{at .StartedAt "minute"}}{{with .EndedAt}}, ended {{at . "minute"}}{{end}}{{with .Host}} · on {{.}}{{end}}{{with .Base}} · from {{short .}}{{end}}{{with .Tip}} to {{short .}}{{end}}</p>
+    {{with .SoloWhy}}<p><span class="badge orange">Alone</span> {{.}}</p>{{end}}
+    {{if .Changes}}<ul class="queue-changes">{{range .Changes}}<li><div class="queue-line"><div class="grow"><a href="/workflow-runs/{{.RunID}}">{{.Title}}</a></div>{{if .Out}}<span class="badge orange">Left out</span>{{end}}</div>{{with .Out}}<p>{{.}}</p>{{end}}</li>{{end}}</ul>{{end}}
+    {{if .Steps}}<details{{if eq .Level "red"}} open{{end}}><summary>Its steps</summary><ul class="queue-steps">{{range .Steps}}<li>{{if .OK}}✓{{else}}✗{{end}} <b>{{.Kind}}</b>, {{at .At "minute"}}: {{.Detail}}</li>{{end}}</ul></details>{{end}}
+    {{if and .CanStop (not $q.Stopped)}}<div class="form-actions" data-queue="{{$q.Repo}}"><button class="btn danger" type="button" data-act="stop">Stop the queue</button>
+      <span class="meta">Before it is sent, this ends the release and nothing lands. After that, it is still watched to the end.</span></div>{{end}}
+  </div>
+</section>
+{{end}}
+{{if .Waiting}}<section class="card">
+  <div class="card-head"><h3>Waiting for a release</h3><span class="meta">{{len .Waiting}}</span></div>
+  <div class="card-body"><ul class="queue-changes">{{range .Waiting}}<li><a href="/workflow-runs/{{.RunID}}">{{.Title}}</a>{{with .Detail}}<p>{{.}}</p>{{end}}</li>{{end}}</ul></div>
+</section>{{end}}
 {{range .Trains}}
 <section class="card">
-  <div class="card-head"><h3>{{.Name}}</h3><span class="meta">{{len .Changes}} {{if eq (len .Changes) 1}}change{{else}}changes{{end}} on {{short .Base}}</span></div>
+  <div class="card-head"><h3>{{.Name}}</h3><span class="badge">Planned</span><span class="meta">{{len .Changes}} {{if eq (len .Changes) 1}}change{{else}}changes{{end}} on {{short .Base}}</span></div>
   <div class="card-body">
     {{with .SoloWhy}}<p><span class="badge orange">Alone</span> {{.}}</p>{{end}}
     <ol class="queue-changes">{{range .Changes}}{{template "queuechange" .}}{{end}}</ol>

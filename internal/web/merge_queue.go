@@ -246,6 +246,8 @@ type queueRepoView struct {
 	PlanError                                 string
 	Planning                                  bool
 	Trains                                    []queueTrainView
+	Releases                                  []queueReleaseView
+	Waiting                                   []queueReleaseChange // handed over, in no release yet
 	Out                                       []queueChangeView
 	Events                                    []queueEventView
 }
@@ -265,6 +267,84 @@ type queueTrainView struct {
 type queueStepView struct {
 	Kind, Detail string
 	OK           bool
+	At           time.Time
+}
+
+// queueReleaseView is a release: a train the land service tests, pushes and watches.
+type queueReleaseView struct {
+	ID, Phase, Why, Host, Base, Tip, SoloWhy string
+	StartedAt                                time.Time
+	EndedAt                                  *time.Time
+	Changes                                  []queueReleaseChange
+	Steps                                    []queueStepView
+}
+
+type queueReleaseChange struct{ RunID, Title, Status, Detail string }
+
+// Out is why a change is not in its release any more ("" while it is).
+func (c queueReleaseChange) Out() string {
+	switch c.Status {
+	case "landing", "landed", "sent", "":
+		return ""
+	}
+	return c.Detail
+}
+
+// at is the phase to show: a check goes on for the phase it was asked in.
+func (r queueReleaseView) at() string {
+	if was := strings.TrimSuffix(r.Why, " on release worker"); r.Phase == "checking" && queuePhases[was].word != "" {
+		return was
+	}
+	return r.Phase
+}
+
+type queuePhase struct {
+	word, level, says string
+	stage             int // of queueStages, the one it is in
+}
+
+var queueStages = []string{"Put together", "Test", "Send", "Deploy", "Watch"}
+
+var queuePhases = map[string]queuePhase{
+	"assembling": {"Putting together", "blue", "The changes are put on the base branch, one after the other.", 0},
+	"testing":    {"Testing", "blue", "The full checks run on the exact commit that would land.", 1},
+	"checking":   {"Testing", "blue", "The full checks run on the exact commit that would land.", 1},
+	"triage":     {"Finding what failed", "orange", "A check failed. It runs again on each change, to find the one that fails it.", 1},
+	"ready":      {"Ready to send", "blue", "Every check passed. It is sent once nothing holds it.", 2},
+	"reserved":   {"Sending", "blue", "It has its place, and everything is checked once more before the push.", 2},
+	"pushing":    {"Sending", "blue", "The push is allowed, and the branch is being looked at for it.", 2},
+	"uncertain":  {"Not known if it landed", "orange", "The push gave no clear answer. It is not sent again: the branch decides.", 2},
+	"deploying":  {"Deploying", "blue", "It is on the base branch. The deployment's checks have not all passed yet.", 3},
+	"watching":   {"Watching the deployment", "blue", "It is on the base branch and deployed. Its checks must keep passing for a while.", 4},
+	"stopped":    {"Stopped", "red", "Something went wrong after it was sent. A person has to look; nothing else lands until then.", -1},
+	"blocked":    {"Failed", "red", "It ended and will not land.", -1},
+	"restarted":  {"Started over", "", "It ended. Its changes went back in line for a new release.", -1},
+	"closed":     {"Landed", "green", "It is on the base branch, and its deployment passed the watch.", len(queueStages)},
+}
+
+func (r queueReleaseView) Word() string  { return queuePhases[r.at()].word }
+func (r queueReleaseView) Level() string { return queuePhases[r.at()].level }
+func (r queueReleaseView) Says() string  { return queuePhases[r.at()].says }
+
+// CanStop says a stop still means something for it.
+func (r queueReleaseView) CanStop() bool { return r.EndedAt == nil && r.Phase != "stopped" }
+
+// Stages is how far it is: done, now or to come. A release that went wrong has none: its steps say more.
+func (r queueReleaseView) Stages() []struct{ Name, State string } {
+	now := queuePhases[r.at()].stage
+	if now < 0 {
+		return nil
+	}
+	out := make([]struct{ Name, State string }, len(queueStages))
+	for i, name := range queueStages {
+		out[i].Name, out[i].State = name, "done"
+		if i == now {
+			out[i].State = "now"
+		} else if i > now {
+			out[i].State = "to come"
+		}
+	}
+	return out
 }
 
 type queueChangeView struct {
@@ -305,7 +385,9 @@ func (e queueEventView) Words() string {
 		"put_back": "put a change back", "put_first": "put a change first", "planned": "New plan", "dropped": "Plans dropped"}[e.Kind]
 }
 
-var queueStepWords = map[string]string{"fetch": "Main", "commits": "Commits", "assemble": "Put together", "migrations": "Migrations", "take_back": "Taking back"}
+var queueStepWords = map[string]string{"fetch": "Main", "commits": "Commits", "assemble": "Put together", "migrations": "Migrations", "take_back": "Taking back",
+	"preflight": "Quick checks", "suite": "Full suite", "docker": "Image build", "compatibility": "Old version on the new schema", "triage": "Finding what failed",
+	"no_verdict": "No verdict", "time_limit": "Out of time", "push": "Sent"}
 
 func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
 	var page queuePage
@@ -393,20 +475,12 @@ func (q *queueRepoView) read(ctx context.Context, p *pgxpool.Pool) error {
 		q.Out = append(q.Out, c)
 	}
 	for i := range q.Trains {
-		rows, err := p.Query(ctx, `SELECT kind, detail, ok FROM repo_merge_train_steps WHERE train_id = $1 ORDER BY id`, q.Trains[i].ID)
-		if err != nil {
+		if q.Trains[i].Steps, err = readQueueSteps(ctx, p, q.Trains[i].ID); err != nil {
 			return err
 		}
-		if q.Trains[i].Steps, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueStepView, error) {
-			var s queueStepView
-			err := row.Scan(&s.Kind, &s.Detail, &s.OK)
-			if w := queueStepWords[s.Kind]; w != "" {
-				s.Kind = w
-			}
-			return s, err
-		}); err != nil {
-			return err
-		}
+	}
+	if err := q.readReleases(ctx, p); err != nil {
+		return err
 	}
 	rows, err = p.Query(ctx, `SELECT at, kind, actor, coalesce(run_id::text, ''), CASE WHEN kind = 'settings' THEN '' ELSE text END FROM repo_queue_events WHERE repo = $1 ORDER BY id DESC LIMIT 15`, q.Repo)
 	if err != nil {
@@ -418,6 +492,71 @@ func (q *queueRepoView) read(ctx context.Context, p *pgxpool.Pool) error {
 	})
 	return err
 }
+
+func readQueueSteps(ctx context.Context, p *pgxpool.Pool, train string) ([]queueStepView, error) {
+	rows, err := p.Query(ctx, `SELECT kind, detail, ok, at FROM repo_merge_train_steps WHERE train_id = $1 ORDER BY id LIMIT 200`, train)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueStepView, error) {
+		var s queueStepView
+		err := row.Scan(&s.Kind, &s.Detail, &s.OK, &s.At)
+		if w := queueStepWords[s.Kind]; w != "" {
+			s.Kind = w
+		}
+		return s, err
+	})
+}
+
+// readReleases reads the releases that are not over and the last three that are, and the changes that
+// wait for one. A change that left its release still shows with it, and says why.
+func (q *queueRepoView) readReleases(ctx context.Context, p *pgxpool.Pool) error {
+	rows, err := p.Query(ctx, `(SELECT id::text, release_phase, why, host, base_sha, tip_sha, solo_why, created_at, ended_at
+			FROM repo_merge_trains WHERE repo = $1 AND state = 'releasing' ORDER BY created_at, id)
+		UNION ALL (SELECT id::text, release_phase, why, host, base_sha, tip_sha, solo_why, created_at, ended_at
+			FROM repo_merge_trains WHERE repo = $1 AND release_phase IS NOT NULL AND ended_at IS NOT NULL ORDER BY ended_at DESC, id LIMIT 3)`, q.Repo)
+	if err != nil {
+		return err
+	}
+	q.Releases, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueReleaseView, error) {
+		var r queueReleaseView
+		return r, row.Scan(&r.ID, &r.Phase, &r.Why, &r.Host, &r.Base, &r.Tip, &r.SoloWhy, &r.StartedAt, &r.EndedAt)
+	})
+	if err != nil {
+		return err
+	}
+	const title = `coalesce(nullif(btrim(r.task_summary), ''), r.title)`
+	for i := range q.Releases {
+		rel := &q.Releases[i]
+		rows, err := p.Query(ctx, `SELECT r.id::text, `+title+`, CASE WHEN l.status = 'failed' AND (l.landed_sha <> '' OR l.lease_id IS NOT NULL) THEN 'sent' ELSE coalesce(l.status, '') END,
+				CASE WHEN l.detail = $2 THEN '' ELSE coalesce(l.detail, '') END
+			FROM (SELECT run_id, min(place) AS place FROM (
+				SELECT run_id, place FROM repo_merge_train_items WHERE train_id = $1
+				UNION ALL SELECT run_id, 1000 FROM repo_land_requests WHERE train_id = $1) x GROUP BY run_id) c
+			JOIN workflow_runs r ON r.id = c.run_id
+			LEFT JOIN LATERAL (SELECT status, detail, landed_sha, lease_id FROM repo_land_requests l WHERE l.run_id = c.run_id AND l.train_id = $1 ORDER BY l.id DESC LIMIT 1) l ON true
+			ORDER BY c.place, r.id`, rel.ID, rel.Why)
+		if err != nil {
+			return err
+		}
+		if rel.Changes, err = pgx.CollectRows(rows, pgx.RowToStructByPos[queueReleaseChange]); err != nil {
+			return err
+		}
+		if rel.Steps, err = readQueueSteps(ctx, p, rel.ID); err != nil {
+			return err
+		}
+	}
+	rows, err = p.Query(ctx, `SELECT r.id::text, `+title+`, l.status, l.detail FROM repo_land_requests l JOIN workflow_runs r ON r.id = l.run_id
+		WHERE l.repo = $1 AND l.handover IS NOT NULL AND l.status = 'landing' AND l.train_id IS NULL ORDER BY l.id LIMIT 100`, q.Repo)
+	if err != nil {
+		return err
+	}
+	q.Waiting, err = pgx.CollectRows(rows, pgx.RowToStructByPos[queueReleaseChange])
+	return err
+}
+
+// Releasing says this repository's changes go through releases, or lately did.
+func (q queueRepoView) Releasing() bool { return len(q.Releases) > 0 || len(q.Waiting) > 0 }
 
 func (a *app) mergeQueuePage(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
