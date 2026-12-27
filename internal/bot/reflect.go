@@ -267,8 +267,8 @@ func loadReflectDigest(ctx context.Context, tx pgx.Tx, b Bot) (*ReflectDigest, e
 }
 
 // reflectWork reads the result of the actual round, never a goal's current progress.
-// Skip empty results before limiting. Quiet summaries get only the slots and
-// character budget left after other work, even when the quiet turns are newer.
+// Intermediate goal rounds normally stay quiet even when they make progress.
+// Only quiet turns without a progress checkpoint yield their place to other work.
 func reflectWork(ctx context.Context, tx pgx.Tx, b Bot, since time.Time) ([]reflectEvidence, error) {
 	rows, err := tx.Query(ctx, `WITH results AS (
 		SELECT t.id, t.finished_at, t.kind, t.outcome, coalesce(
@@ -283,9 +283,12 @@ func reflectWork(ctx context.Context, tx pgx.Tx, b Bot, since time.Time) ([]refl
 				WHERE m.bot_id = t.bot_id AND m.turn_id = t.id AND `+ownerWroteSQL+`))
 		)
 		SELECT finished_at, kind || ' turn ' || id || ', ' || outcome, left(body, $4)
-		FROM results WHERE body <> ''
-		ORDER BY outcome = 'no_change', finished_at DESC, id DESC LIMIT $3`,
-		b.ID, since, reflectWorkTurns, reflectEvidenceCap+1, " \t\r\n\v\f")
+		FROM results r WHERE body <> ''
+		ORDER BY (outcome = 'no_change' AND NOT EXISTS (
+			SELECT 1 FROM bot_goal_events e WHERE e.account_id = $6 AND e.bot_id = $1 AND e.turn_id = r.id
+				AND e.kind = 'checkpoint' AND e.made_progress AND e.created_at > $2
+		)), finished_at DESC, id DESC LIMIT $3`,
+		b.ID, since, reflectWorkTurns, reflectEvidenceCap+1, " \t\r\n\v\f", b.Account)
 	if err != nil {
 		return nil, err
 	}

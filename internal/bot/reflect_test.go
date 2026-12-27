@@ -676,6 +676,63 @@ func TestReflectionQuietTurnsLeaveRoomForWork(t *testing.T) {
 	}
 }
 
+func TestReflectionRanksQuietGoalProgressAsWork(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		goalFirst    bool
+		madeProgress bool
+	}{
+		{name: "progress after completed routines", madeProgress: true},
+		{name: "progress before quiet checks", goalFirst: true, madeProgress: true},
+		{name: "missing checkpoint after completed routines"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			b := f.reflecting("helper")
+			reason, summary := "", "Verified the export."
+			if !tc.madeProgress {
+				reason, summary = "no_checkpoint", "turn ended without goal checkpoint"
+			}
+			round := func() {
+				id := f.past(b, "goal", TurnSucceeded, "")
+				f.exec(`WITH g AS (INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status)
+					VALUES ($1, $2, $3, 'Check results', 'Verify the export', 'completed') RETURNING id)
+					UPDATE bot_turns SET goal_id = g.id, outcome = 'no_change' FROM g WHERE bot_turns.id = $4`,
+					b.Account, b.ID, b.DefaultThreadID, id)
+				f.exec(`INSERT INTO bot_goal_events (account_id, bot_id, goal_id, turn_id, kind, made_progress, reason, summary, created_at)
+					SELECT account_id, bot_id, goal_id, id, 'checkpoint', $2, $3, $4, finished_at FROM bot_turns WHERE id = $1`,
+					id, tc.madeProgress, reason, summary)
+			}
+			outcome := "done"
+			if tc.goalFirst {
+				round()
+				outcome = "no_change"
+			}
+			for i := range reflectWorkTurns {
+				f.clock.Add(time.Minute)
+				id := f.past(b, "routine", TurnSucceeded, "")
+				f.exec(`UPDATE bot_turns SET outcome = $2, summary = $3 WHERE id = $1`, id, outcome, fmt.Sprintf("Check %02d", i))
+			}
+			if !tc.goalFirst {
+				f.clock.Add(time.Minute)
+				round()
+			}
+			f.pass()
+			id := f.wantReflections(b, 1, "after a quiet goal round and routines")[0]
+			turn := asks(f.run(id, "agent-review").Prompt)
+			if tc.madeProgress {
+				has(t, "reflection", turn, "> "+summary)
+				hasNot(t, "reflection", turn, "> Check 00")
+			} else {
+				hasNot(t, "reflection", turn, summary)
+				has(t, "reflection", turn, "> Check 00")
+			}
+		})
+	}
+}
+
 func TestReflectionPromptIsBounded(t *testing.T) {
 	t.Parallel()
 	in := PromptInput{Bot: Bot{Slug: "helper", Runtime: RuntimePaseo}, Turn: Turn{ID: "t", Kind: KindReflect}, Files: map[string]string{}, Now: t0,
