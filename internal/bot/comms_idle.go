@@ -41,6 +41,7 @@ const idleTopicsSQL = `SELECT t.id::text, c.slug, t.title, l.who, l.body, l.at, 
 	  AND (t.owner_bot_id = $2::uuid OR $2::uuid = (SELECT m.sender_bot_id FROM comms_messages m WHERE m.topic_id = t.id ORDER BY m.id LIMIT 1))
 	  AND NOT EXISTS (SELECT 1 FROM comms_messages m WHERE m.topic_id = t.id AND m.created_at > $3)
 	  AND NOT EXISTS (SELECT 1 FROM bot_turns q WHERE q.topic_id = t.id AND q.status IN ('queued', 'starting', 'running'))
+	  AND NOT EXISTS (SELECT 1 FROM bot_owner_post_joins j WHERE j.topic_id = t.id AND j.told_at IS NULL)
 	ORDER BY t.last_message_at, t.id LIMIT $4`
 
 // idleTopicsTx is what b's turn t, which starts now, is to show it of its quiet topics: nothing when

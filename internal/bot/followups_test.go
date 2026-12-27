@@ -117,6 +117,46 @@ func TestABrokenPromiseWakesTheBotThenTellsTheOwner(t *testing.T) {
 	}
 }
 
+func TestOnlyATopicQuestionPostedInTheMainChatKeepsAPromise(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		ownerMain, behind bool
+		post, promise     string
+		reminders         int
+	}{
+		"posted":                  {true, false, PostPosted, "answer", 0},
+		"behind another decision": {true, true, PostWaiting, "woken", 1},
+		"one chat for all":        {false, false, PostReleased, "woken", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := chief(t, c.ownerMain)
+			f.topicWakes("chief", true)
+			if c.behind {
+				turn := f.working("chief")
+				f.tells(turn, "Supplies", "@owner buy plates?")
+				f.endTurnNow(turn)
+			}
+			m, _ := f.startChat("chief", "Book the picnic", "agent-1")
+			f.agent("agent-1", "running", 0, "")
+			f.replyLater(m.TurnID, "2h")
+			f.wantPromised("before the question", "open")
+			f.clock.Add(time.Minute)
+			q := f.tells(m.TurnID, "Picnic", "@owner reserve the park?")
+			if q.record.Status != c.post {
+				t.Fatalf("question is %q, want %q", q.record.Status, c.post)
+			}
+			f.end(m.TurnID, nil)
+			f.clock.Add(2 * time.Hour)
+			f.pass()
+			f.wantPromised("when due", c.promise)
+			if n := f.reminders(); n != c.reminders {
+				t.Errorf("woken %d times, want %d", n, c.reminders)
+			}
+		})
+	}
+}
+
 // The bot that was woken answers: that keeps the promise, and nobody is told that it did not.
 func TestTheBotWokenForItsPromiseAnswers(t *testing.T) {
 	t.Parallel()

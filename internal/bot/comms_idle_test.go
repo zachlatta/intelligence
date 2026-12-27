@@ -135,6 +135,16 @@ func TestWhichQuietTopicsABotIsShown(t *testing.T) {
 			f.tells(turn, "Hoses", "@owner long or short?")
 			f.endTurnNow(turn)
 		}, false},
+		"waiting on a question it joined": {"alpha-bot", func(f *engineFixture, topic string) {
+			turn := f.working("beta-bot")
+			q := f.tells(turn, "Lengths", "@owner long or short?")
+			f.endTurnNow(turn)
+			join := f.asks(topic, "@alpha-bot check the length.").Wakes[0].TurnID
+			f.atWork(join, "agent-check")
+			f.joins(join, q.record.ID)
+			f.endTurnNow(join)
+			f.wantTopic("joined", topic, TopicOpen, 0)
+		}, false},
 		"resolved": {"alpha-bot", func(f *engineFixture, topic string) {
 			if _, err := f.s.ResolveTopic(f.ctx, f.ann, topic, "Done"); err != nil {
 				f.t.Fatal(err)

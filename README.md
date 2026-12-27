@@ -8951,7 +8951,8 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   the topic and links to it. One that ran and failed says so in its topic.
 - *A finished topic gets closed by its bot* (`internal/bot/comms_idle.go`). Once in each of the owner's days, a bot
   that is let in is shown its own quiet topics: open ones it opened or carries, with no message for 24 hours, and no bot's turn
-  waiting or running there. One that waits on the owner is not among them. They stand at the end of the
+  waiting or running there. Topics waiting on the owner or on the answer to a question they joined
+  stay off the list. The quiet topics stand at the end of the
   prompt of a turn it has anyway (none is started for them; never a reflection, nor a proposal's decision, which has a deadline):
   title, how long silent, the last thing said, and the command that resolves it, 5 at most, oldest first, with how
   many more there are. The server closes no topic. `bot_turns.idle_topic_ids` says which turn was shown which; a turn that failed
