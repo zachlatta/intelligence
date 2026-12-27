@@ -126,6 +126,12 @@ Inside a turn, with this host's key, for the turn this host runs and its own bot
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID, else .turn there, else $INTELLIGENCE_BOT_TURN_ID):
   intelligence bot reply [--ack] --turn <id> --text <text>|@<file>|-
       --ack posts a short progress acknowledgment without replacing your final answer or blocking follow-up steering.
+      Send the part of the answer you have already checked with it too, before a step that will likely take over 20 s:
+      once per request at most, in at most 60 words, only facts that no later step should change, and what you are still
+      checking. Skip it when the full answer is seconds away. An urgent step (an alert, heat, a lockout) always goes
+      first. Then finish all the checks: your final answer is still complete, but does not repeat that part at length.
+      If a later check does change it, say so first. After only an ack or this part, never end with NO_REPLY: the full
+      answer is still owed.
       What is under a line with only "Details" is closed in the owner's chat until they tap that line; their phone's
       notice has only what is above it. A first answer to the owner with more than 60 words above it is sent back
       once (exit 1, saying why): send it again, shorter or as it is, and it is posted. A bot with legacyPrompt is never sent one back.

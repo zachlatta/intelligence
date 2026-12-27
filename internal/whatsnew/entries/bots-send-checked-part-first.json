@@ -1,0 +1,8 @@
+{
+  "id": "bots-send-checked-part-first",
+  "released": "2026-12-27",
+  "title": "Bots tell you what they already know while they check the rest",
+  "summary": "When a bot has already checked part of your answer and its next step will take a while, it now sends that part first in its chat (/bots), at most once for each request: in a few lines, what it knows for sure and what it is still checking. You can write back in the meantime. The full answer still comes when all is checked, and says first if anything changed. Your phone is told once, of that answer.",
+  "media": "bots-send-checked-part-first.png",
+  "mediaAlt": "A bot's chat on a local instance with throwaway data: asked if everything is ready for planting, the bot says what it is checking, then that the seeds have arrived and that it is still checking the weather and a hose, while it works on."
+}

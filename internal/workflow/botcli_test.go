@@ -701,3 +701,16 @@ func TestBotCLIRefusesAFileThatCannotBeSaved(t *testing.T) {
 		}
 	}
 }
+
+// The help of reply says, as a turn's prompt does, that what is checked may go before a long step, and is not the answer.
+func TestReplyHelpSaysACheckedPartMayGoFirst(t *testing.T) {
+	t.Parallel()
+	help := strings.Join(strings.Fields(BotCLIUsage), " ")
+	for _, want := range []string{"the part of the answer you have already checked", "over 20 s", "once per request at most", "at most 60 words", "only facts that no later step should change",
+		"what you are still checking", "Skip it when the full answer is seconds away", "your final answer is still complete, but does not repeat that part at length", "If a later check does change it, say so first",
+		"An urgent step (an alert, heat, a lockout) always goes first", "After only an ack or this part, never end with NO_REPLY: the full answer is still owed"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("the help of reply lacks %q", want)
+		}
+	}
+}

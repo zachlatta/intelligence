@@ -594,7 +594,10 @@ func (in PromptInput) retryNote() string {
 }
 
 // ackPrompt is told on a turn with a message of the owner's, but to a bot with LegacyPrompt.
-const ackPrompt = "\nIf this will take >20s of tool work (research, multi-step queries, launching a run), send a quick 1-line `intelligence bot reply --ack --text \"<what you're checking>\"` first (it does not replace your final answer; if it is refused, just go on); keep quick answers to one short reply (<30s).\n"
+const ackPrompt = "\nIf this will take >20s of tool work (research, multi-step queries, launching a run), send a quick 1-line `intelligence bot reply --ack --text \"<what you're checking>\"` first (it does not replace your final answer; if it is refused, just go on); keep quick answers to one short reply (<30s). " +
+	"When you already have a checked fact that answers part of the question and the next step will likely take over 20 s (browser, page fetches, a long job), send that part first, also with `--ack`, once per request at most, in at most 60 words: only facts that no later step should change, and what you are still checking. Skip it when the full answer is seconds away. An urgent step (an alert, heat, a lockout) always goes first. " +
+	"Then finish all the checks as usual; your final answer is still complete, but does not repeat that part at length. If a later check does change it, say so first. " +
+	"After only an ack or this part, never end with " + NoReply + ": the full answer is still owed.\n"
 
 // hasOwnerMessage: one of msgs is the owner's, or a copy of theirs.
 func hasOwnerMessage(msgs []Message) bool {

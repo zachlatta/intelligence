@@ -7171,8 +7171,14 @@ both), and `bot_messages.steer_command_id` records the command. Until the host d
 steer that fails or expires, or lands after the turn ended, queues the message for a turn as any
 other. Before longer work on an owner's message the bot says in a line what it is checking
 (`intelligence bot reply --ack`, `bot_messages.ack`): that is no reply, so follow-ups still steer
-into the turn and its answer is still posted and notified. The turn prompt asks for it only when the
-turn has a message of the owner's, and never of a `legacy_prompt` bot, and a topic's turn may not post one; the first such turn
+into the turn and its answer is still posted and notified. When it already has a checked fact that answers part
+of the question and the next step will likely take over 20 s, it sends that part first, also with `--ack`, once
+per request at most, in at most 60 words: only facts that no later step should change, and what it is still checking.
+It skips that when the full answer is seconds away, and an urgent step (an alert, heat, a lockout) always goes first.
+It then finishes all the checks, and its final answer is still complete, but does not repeat that part at length, and
+says first if a later check changed it. After only an ack or this part it never ends with `NO_REPLY`: the full answer is still owed. The prompt alone sets
+these limits: the server neither counts nor checks them, and stores both kinds alike. The turn prompt asks for both only when the
+turn has a message of the owner's, and never of a `legacy_prompt` bot, and a topic's turn may not post an ack; the first such turn
 (`firstOwnerTurnTx`) is also told to shape the bot's own files. A turn goes `queued`, `starting` (a host took it),
 `running`, then `succeeded`, `failed` or `canceled`; a thread runs one turn at a time, and the
 threads of a bot that may run several at once run beside each other (Lanes, below). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
@@ -8217,7 +8223,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/alert-keys` `{"deviceName", "ttlDays"? or "expiresAt"?}` | owner only | 201 the device alert key, its `key` shown this once (90 days when neither is given, at most 365; Device alert keys, above) |
 | `POST /api/bots/{id}/alert-keys/{keyId}/revoke` `{}` | owner only | 200 `{"id", "revoked"}`; 404 when the bot has no such live key |
 | `POST /api/bot-alerts` `{"id", "title", "body"?, "urgency"}` | a device alert key (`ibak_`) only | 201 the alert recorded for the key's bot, 200 when `id` was sent before, 409 when the bot's notify policy or quiet hours hold it back, 429 with `Retry-After` past the key's limits (Device alert keys, above) |
-| `POST /api/bot-turns/{id}/reply` `{"text", "ack"?}` | the turn's host | 201 post the bot's reply to the turn's thread (`replied`, outcome `replied`); 422, once a turn, when it is too long for the owner (Length of a reply, above); with `"ack": true`, posts a short word of what it is checking, before the answer (`bot_messages.ack`), and leaves `replied` false: the owner's follow-ups still steer into the turn, its final answer is still posted and notified, and failing after it is failing to answer |
+| `POST /api/bot-turns/{id}/reply` `{"text", "ack"?}` | the turn's host | 201 post the bot's reply to the turn's thread (`replied`, outcome `replied`); 422, once a turn, when it is too long for the owner (Length of a reply, above); with `"ack": true`, posts a short word of what it is checking, or the part it has already checked, before the answer (`bot_messages.ack`), and leaves `replied` false: the owner's follow-ups still steer into the turn, its final answer is still posted and notified, and failing after it is failing to answer |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text", "noAnswer"?, "urgent"?}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, at most 5 per turn; 403 for what another bot asked of it, and past 5 requests in one chain of requests and answers) |
 | `POST /api/bot-turns/{id}/advise` `{"id", "revision", "verdict", "reason"}` or `{"id", "revision", "withdraw": true}` | the turn's host (primary bot only) | 200 the primary bot's one-line advice on an open proposal or permission (`workflow_prefills`, `source = 'primary_bot'`), recorded, replaced or withdrawn; 403 on its own request, 409 when it is closed or at another revision |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |

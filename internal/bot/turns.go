@@ -256,10 +256,14 @@ func (s *Store) Reply(ctx context.Context, account int64, host, turnID, text str
 	return s.reply(ctx, account, host, turnID, text, false)
 }
 
-// AckReply posts a short word of what the turn is checking (bot_messages.ack), which is not its
-// answer: the turn has not replied, so the owner's follow-ups still steer into it, its final answer
-// is still posted and told to the owner, and failing after it is failing to answer. A topic's turn
-// has none.
+// AckReply posts a short word of what the turn is checking or, once per request at most, before a step that will
+// likely take over 20 s, the part of the answer it has already checked: in at most 60 words, only facts that no
+// later step should change, and what it is still checking. An urgent step (an alert, heat, a lockout) always goes
+// first, and after only these a turn is never to end with NO_REPLY: its full answer is still owed. ackPrompt asks for
+// all that: nothing here counts or checks it, and both are stored alike, as bot_messages.ack. Neither is its answer,
+// which is still complete, does not repeat that part at length, and says first if a later check changed it: the turn
+// has not replied, so the owner's follow-ups still steer into it, its final answer is still posted and told to the
+// owner, and failing after it is failing to answer. A topic's turn has none.
 func (s *Store) AckReply(ctx context.Context, account int64, host, turnID, text string) (Message, error) {
 	return s.reply(ctx, account, host, turnID, text, true)
 }
