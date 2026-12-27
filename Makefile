@@ -65,11 +65,15 @@ test-checks: typecheck-if-available
 	scripts/skip-unchanged fmt-vet ':(glob)**/*.go' go.mod go.sum Makefile -- $(MAKE) --no-print-directory fmt-vet
 	$(MAKE) --no-print-directory lint
 
+# Split the web test binary into balanced parallel groups on larger hosts (internal/web/testdb_test.go
+# merges per-group -test.testlogfile outputs so Go's test cache hits cleanly on repeated make test).
+WEB_GROUPS := $(shell if [ "$(GO_TEST_PARALLEL)" -ge 8 ] 2>/dev/null; then echo 2; else echo 1; fi)
+
 test-race: $(WEB_DEPS)
 	@if [ -n "$$TEST_DATABASE_URL" ]; then \
-		$(GO_TEST_ENV) $(TEST_SHARD_CMD) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
+		INTELLIGENCE_WEB_GROUPS=$${INTELLIGENCE_WEB_GROUPS:-$(WEB_GROUPS)} $(GO_TEST_ENV) $(TEST_SHARD_CMD) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
 	else \
-		scripts/with-test-postgres env $(GO_TEST_ENV) $(TEST_SHARD_CMD) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
+		scripts/with-test-postgres env INTELLIGENCE_WEB_GROUPS=$${INTELLIGENCE_WEB_GROUPS:-$(WEB_GROUPS)} $(GO_TEST_ENV) $(TEST_SHARD_CMD) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
 	fi
 
 # gofmt and go vet over every package. make test skips them when no Go file, go.mod, go.sum or this
@@ -81,11 +85,8 @@ fmt-vet:
 
 # Forced uncached full run (pre-land / CI): identical flags plus -count=1, and every check runs
 # (INTELLIGENCE_NO_SKIP: scripts/skip-unchanged never skips; CI never skips either).
-# Split the web test binary only for uncached runs on larger hosts: Go's test cache shares one
-# -test.testlogfile across the parent binary, which two child processes would truncate concurrently.
-WEB_GROUPS := $(shell if [ "$(GO_TEST_PARALLEL)" -ge 8 ] 2>/dev/null; then echo 2; else echo 1; fi)
 test-full:
-	scripts/with-test-capacity env INTELLIGENCE_NO_SKIP=1 INTELLIGENCE_WEB_GROUPS=$(WEB_GROUPS) $(MAKE) -j$(TEST_JOBS) test-suite GO_TEST_FLAGS="$(GO_TEST_FLAGS) -count=1"
+	scripts/with-test-capacity env INTELLIGENCE_NO_SKIP=1 INTELLIGENCE_WEB_GROUPS=$${INTELLIGENCE_WEB_GROUPS:-$(WEB_GROUPS)} $(MAKE) -j$(TEST_JOBS) test-suite GO_TEST_FLAGS="$(GO_TEST_FLAGS) -count=1"
 
 # Repo-wide lint checks (hygiene scan, tracked/outgoing agent output, doc comments, server clock
 # formatting, dbtest template/parallel checks, GNU-only options in scripts tests run, CI running the
