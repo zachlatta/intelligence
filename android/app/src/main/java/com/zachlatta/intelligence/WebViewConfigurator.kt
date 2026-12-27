@@ -21,7 +21,9 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -42,6 +44,7 @@ import java.util.concurrent.Executors
  * - Bridges WebChromeClient.onPermissionRequest(RESOURCE_AUDIO_CAPTURE) to Android RECORD_AUDIO permission
  * - Keeps same-origin navigation inside the WebView and wakes NotificationStreamService once signed in
  * - Opens the system picker for <input type="file"> (photos and files, single or multiple)
+ * - Covers a page of the server that cannot be loaded with [RestartScreen]
  * - Saves <a download> links: same-origin URLs through DownloadManager, blob: URLs by reading them in the page and writing them to Downloads
  *
  * Construct it in onCreate: it registers an activity result launcher, which must happen before
@@ -51,6 +54,7 @@ class WebViewConfigurator(
     private val activity: AppCompatActivity,
     private val serverUrlProvider: () -> String,
     private val openExternalInNewTask: Boolean = false,
+    private val startPath: String = BuildConfig.START_PATH,
     private val onUrlChanged: (String) -> Unit = {},
     /** Each address the page goes to, those it goes to without loading (one bot to another) included. */
     private val onAddress: (String) -> Unit = {},
@@ -68,6 +72,7 @@ class WebViewConfigurator(
     private val listenerOrigins = mutableMapOf<String, String>()
     private var selectionScript: ScriptHandler? = null
     private var inputs: PersonInputs? = null
+    private var restart: RestartScreen? = null
 
     private val fileChooserLauncher = activity.registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -183,6 +188,14 @@ class WebViewConfigurator(
         syncHapticsListener()
         syncSelections()
 
+        restart = RestartScreen(
+            activity = activity,
+            webView = webView,
+            server = serverUrlProvider,
+            goBack = { activity.onBackPressedDispatcher.onBackPressed() },
+            openStart = { loadUrl(UrlNormalizer.startUrl(serverUrlProvider(), startPath)) },
+        )
+
         webView.webViewClient = object : WebViewClient() {
             // Where a WebView tells of its keys: it does not hand them to a View's key listener.
             override fun shouldOverrideKeyEvent(view: WebView, event: KeyEvent): Boolean {
@@ -194,6 +207,7 @@ class WebViewConfigurator(
                 val target = request.url ?: return false
                 val server = serverUrlProvider()
                 if (UrlNormalizer.isSameOrigin(server, target.toString())) {
+                    if (request.isForMainFrame) restart?.pageGoesTo(target.toString(), request.isRedirect)
                     return false
                 }
                 return try {
@@ -209,6 +223,20 @@ class WebViewConfigurator(
                 }
             }
 
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                val asked = requestOf(request)
+                RestartPolicy.answered(serverUrlProvider(), asked, response.statusCode, response.responseHeaders)
+                    ?.let { restart?.failed(it, asked) }
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                loadFailed(request, error.errorCode, error.description?.toString())
+            }
+
+            override fun onPageCommitVisible(view: WebView, url: String?) {
+                restart?.visible(url)
+            }
+
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 // Returning true prevents Android from killing the entire app process (and the
                 // background NotificationStreamService) if a WebView renderer is reclaimed under
@@ -220,6 +248,7 @@ class WebViewConfigurator(
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
                 if (!url.isNullOrBlank()) {
+                    restart?.arrived(url)
                     onAddress(url)
                 }
             }
@@ -237,9 +266,18 @@ class WebViewConfigurator(
                         NotificationStreamService.start(activity)
                     }
                 }
+                restart?.finished(url)
             }
         }
     }
+
+    internal fun loadFailed(request: WebResourceRequest, code: Int, description: String?) {
+        val asked = requestOf(request)
+        RestartPolicy.unanswered(serverUrlProvider(), asked, code, description)?.let { restart?.failed(it, asked) }
+    }
+
+    private fun requestOf(request: WebResourceRequest) =
+        RestartPolicy.Request(request.url?.toString().orEmpty(), request.isForMainFrame, request.method.orEmpty())
 
     fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray): Boolean {
         if (requestCode != REQ_RECORD_AUDIO) return false
@@ -275,6 +313,7 @@ class WebViewConfigurator(
         contentDisposition: String?,
         mimeType: String?,
     ) {
+        restart?.becameDownload()
         val server = serverUrlProvider()
         when {
             url.startsWith("blob:") -> {
@@ -315,12 +354,27 @@ class WebViewConfigurator(
         }
     }
 
+    /** See [RestartScreen.pageIsAway]. */
+    val pageIsAway: Boolean get() = restart?.pageIsAway == true
+
+    /** Goes to the page before. Use it for every way back, as [loadUrl] for every load. */
+    fun goBack() {
+        val view = webView ?: return
+        val pages = view.copyBackForwardList()
+        restart?.leaving(pages.getItemAtIndex(pages.currentIndex - 1)?.url ?: view.url.orEmpty()) {
+            view.stopLoading() // or the WebView counts from the page it is on the way to
+            view.goBack()
+        }
+        view.goBack()
+    }
+
     /**
      * Loads [url] in the configured WebView, first bringing the blob download and haptics listeners
      * in line with the current server origin. Use it for every load: listeners only reach pages
      * loaded after they are added, and the server can be set or changed in Settings at any time.
      */
     fun loadUrl(url: String) {
+        restart?.leaving(url) { webView?.loadUrl(url) }
         syncDownloadListener()
         syncHapticsListener()
         syncSelections()
@@ -424,6 +478,8 @@ class WebViewConfigurator(
     }
 
     fun destroy() {
+        restart?.detach()
+        restart = null
         pendingAudioRequest?.deny()
         pendingAudioRequest = null
         pendingFileCallback?.onReceiveValue(null)

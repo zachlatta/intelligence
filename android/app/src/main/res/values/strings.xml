@@ -29,6 +29,13 @@
         <item quantity="one">Quiet time ended, but it is night: %1$d unread urgent notice sounds at %2$s.</item>
         <item quantity="other">Quiet time ended, but it is night: %1$d unread urgent notices sound at %2$s.</item>
     </plurals>
+    <string name="restart_title">Intelligence is restarting</string>
+    <string name="restart_no_connection">No connection</string>
+    <string name="restart_waiting">This page opens by itself as soon as it can.</string>
+    <string name="restart_stopped">This page still does not open. Try again in a moment.</string>
+    <string name="restart_sent">What you sent may not have arrived. Try again takes you back to the page.</string>
+    <string name="restart_try">Try again</string>
+    <string name="restart_back">Back</string>
     <string name="channel_service_name">Background Connection</string>
     <string name="channel_service_desc">Keeps Intelligence notifications connected in the background</string>
     <string name="channel_conversations_name">Workflow Asks</string>

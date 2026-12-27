@@ -1794,6 +1794,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     `X-Intelligence-App` header), or, if a copy is saved, after 4 s without an answer. The copy
     is one account's, is dropped first when storage is full, and is deleted on sign-out or a 401
     (`ts/lib/offline_clear.ts`); drafts and unsent messages stay.
+    Every answer of the server has that header, so the Android app covers any other page while the
+    server is away and opens it once it is back (`android/README.md`).
   - A chat not yet seen this visit shows its saved copy at once, under **Updating…**, and its box
     works, while its stream sends the chat as it is now, which then replaces the copy in one go
     (`Engine.showCached`). The app tells the stream which messages it has and as what (`?have=<id>.<rev>,…`,

@@ -66,6 +66,7 @@ class ScreensTest {
             RuntimeEnvironment.setFontScale(fontScale)
             fun checked(name: String, root: View) = check("$name at ${(fontScale * 100).toInt()}%", root)
 
+            for (kind in RestartPolicy.Trouble.entries) checked("cover, $kind", restartScreen(kind))
             AppPrefs(app).serverUrl = ""
             checked("settings, first run", Robolectric.buildActivity(SettingsActivity::class.java).setup().get().findViewById(android.R.id.content))
             AppPrefs(app).serverUrl = "https://example.com"
@@ -333,6 +334,22 @@ class ScreensTest {
             }
         }
         assertEquals(emptyList<String>(), wrong)
+    }
+
+    /** The cover of a page that did not load, in a window as small as a bubble with the keyboard open. */
+    private fun restartScreen(kind: RestartPolicy.Trouble): View {
+        val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val web = activity.findViewById<WebView>(R.id.main_webview)
+        val screen = RestartScreen(activity, web, { "https://example.com" }, {}, {})
+        screen.failed(kind, RestartPolicy.Request("https://example.com/workflows", mainPage = true, method = "GET"))
+        val cover = activity.findViewById<View>(R.id.restart_screen)
+        val px = activity.resources.displayMetrics.density
+        cover.measure(
+            View.MeasureSpec.makeMeasureSpec((300 * px).toInt(), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec((240 * px).toInt(), View.MeasureSpec.EXACTLY),
+        )
+        cover.layout(0, 0, cover.measuredWidth, cover.measuredHeight)
+        return cover
     }
 
     private fun overlaps(screen: String, group: ViewGroup): List<String> {

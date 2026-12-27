@@ -54,6 +54,7 @@ class BubbleActivity : AppCompatActivity() {
             activity = this,
             serverUrlProvider = { prefs.serverUrl },
             openExternalInNewTask = true,
+            startPath = "/bots",
             onAddress = { url -> handleNavigation(url) },
             onUrlChanged = { url -> handleNavigation(url) },
             onRenderProcessDied = { recoverFromRendererDeath() },
@@ -132,7 +133,7 @@ class BubbleActivity : AppCompatActivity() {
     private fun goBack() {
         val pages = webView.copyBackForwardList()
         selected(webView.url, pages.getItemAtIndex(pages.currentIndex - 1)?.url, SystemClock.uptimeMillis())
-        webView.goBack()
+        configurator.goBack()
     }
 
     override fun onDestroy() {

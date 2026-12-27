@@ -768,6 +768,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	// every response names the server's version, so a host sees on any call that it should update
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(hostclient.VersionHeader, cfg.Version)
+		// and says that it is the app's own, a redirect and a 404 for an unknown address included: sw.js and
+		// the Android app (RestartPolicy) take a 404 or 5xx without this for a proxy's, while the server is away
+		w.Header().Set("X-Intelligence-App", "1")
 		served.ServeHTTP(w, r)
 	}), a
 }

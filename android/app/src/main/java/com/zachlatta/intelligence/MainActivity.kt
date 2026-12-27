@@ -92,7 +92,8 @@ class MainActivity : AppCompatActivity() {
             onUrlChanged = { url ->
                 handlePageAddress(url)
                 val server = prefs.serverUrl
-                if (UrlNormalizer.shouldRedirectHomeToBots(server, url, BuildConfig.BOTS_ONLY)) {
+                // Redirecting a failed home page would replace the address RestartScreen is retrying.
+                if (!configurator.pageIsAway && UrlNormalizer.shouldRedirectHomeToBots(server, url, BuildConfig.BOTS_ONLY)) {
                     val cookies = CookieManager.getInstance().getCookie(server).orEmpty()
                     if (cookies.contains("intelligence_session=")) {
                         configurator.loadUrl(defaultStartUrl(server))
@@ -217,7 +218,7 @@ class MainActivity : AppCompatActivity() {
     private fun goBack() {
         val pages = webView.copyBackForwardList()
         selected(webView.url, pages.getItemAtIndex(pages.currentIndex - 1)?.url, SystemClock.uptimeMillis())
-        webView.goBack()
+        configurator.goBack()
     }
 
     override fun onDestroy() {
