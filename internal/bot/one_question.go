@@ -47,7 +47,7 @@ func lockAskersTx(ctx context.Context, tx pgx.Tx, questions []int64, bots ...str
 	return err
 }
 
-// recordEnd is what became of a question.
+// No id is set when no one message ended it: it was taken back, dismissed, or resolved with its topic.
 type recordEnd struct {
 	status  string // answered, dismissed or withdrawn
 	why     string // of a withdrawn one
