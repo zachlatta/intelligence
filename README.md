@@ -6387,7 +6387,7 @@ did before (Approved changes and holds, above; Land service (V2)).
     (comments, quotes and dollar-quoted bodies too), and does not run them. It takes only those it knows
     to add: a new table, view, function, type or plain index, a column that rows may leave out, new rows,
     and whatever changes only what the same change made. A new function is taken only when its name is
-    nowhere on the base branch, in any case: an overload of a function the live version calls could
+    nowhere on the base branch, in any case, also when a later migration of the change drops it: an overload of a function the live version calls could
     answer its calls. Everything else is refused, harmless or not: a
     drop, rename, new type or constraint on what the live version has, also when it is made again after;
     `CREATE OR REPLACE` of a view or function; a unique index or trigger on an old table; a `TRUNCATE` of
@@ -6461,18 +6461,20 @@ positive `Watch` duration such as `5m`.
 
 Only the current orchestrator at the active land step could hand over a clean, freshly signed
 change. Changes to `.intelligence/environment.yaml` must land the ordinary way. Progress reports
-keep the request alive. A pause or a new approval ends the old handover. A temporary quota,
-Agent API gateway or host wait leaves the request open while eligible changes rebuild and repeat their
-checks; a run stopped at its model budget needs its owner, so its request ends.
+keep the request alive. A pause or a new approval ends the old handover. A run that waits for its model
+quota, the Agent API gateway or its way back from a devbox leaves its release with the request open,
+while the other changes rebuild and repeat their checks. Evidence a host has not given yet only waits; a run stopped at its model budget needs its owner, so its request ends.
 One command to the host holds 512 KiB. When the signed file lists of the changes are longer, the
 release takes as many changes as fit, in order, and the rest go in the next one. A change whose own
 list does not fit is refused and lands the ordinary way.
 
 Read `repo_land_requests.handover` and `train_id` alongside `repo_merge_trains.release_phase`.
 Assembly, testing and any failure triage precede a ready train. A step that reaches no verdict (a
-triage that cannot tell which change fails, a rebuild of generated files or a check that runs out of
-time) is tried at most three times on one train, each recorded in `repo_merge_train_steps` as
-`no_verdict` or `time_limit`; at the third the queue stops, with the reason in `stopped_reason`. The service reserves the lease
+triage that fails or cannot tell which change does, or an assembly or a check that runs out of its own
+or its command's time) is tried at most three times for one handover, over all the releases that change
+is in (`repo_land_requests.release_tries`). Each is recorded in `repo_merge_train_steps` as
+`no_verdict` or `time_limit`; at the third the queue stops, with the reason in `stopped_reason`, and
+the changes are refused with that reason. A host that went away with the work does not count. The service reserves the lease
 and rechecks the members, reviews, stop setting and exact passing receipt before sending.
 An uncertain push keeps the lease until the outcome is established. When the branch has moved on
 since, the train is delivered if the branch's history has its exact tip, and is never sent again; the
@@ -6487,7 +6489,8 @@ for recovery. A successful watch closes the train and releases the lease.
 waits or stopped, how far it is, its host and commits, its changes with why one was left out, and its
 steps. The changes handed over and in no release yet are listed with what they wait for. Each release
 that can still be stopped has the queue's stop, for those who may use it (`POST /api/queue/stop`),
-apart from the controls that reorder the planned trains. A planned train is marked as a plan.
+apart from the controls that reorder the planned trains. A planned train is marked as a plan. The badge
+says what the settings and the queue file say (off, shadow or releases on), whatever releases there were.
 
 A release is prepared on one host. When that host drains, is archived or has not been heard from for
 five minutes, and another allowed host is online, the release ends there (`restarted`) and its

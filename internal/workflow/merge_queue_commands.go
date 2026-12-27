@@ -318,10 +318,9 @@ func (e *Engine) consumeCheck(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		return err
 	}
 	if !c.ExpiresAt.After(e.Now()) {
-		return t.abort(ctx, tx, "worker deadline expired, repeat checks", true, e.Now())
+		return e.timeUp(ctx, tx, k, a, t)
 	}
-	t.Phase = map[string]string{"assemble": "assembling", "test": "testing", "triage": "triage"}[arg.Op]
-	if t.Phase == "" {
+	if t.Phase = trainOpPhase[arg.Op]; t.Phase == "" {
 		return ErrNotFound
 	}
 	result, err := hostclient.DecodeTrainResult(c.Result, c.ID, arg)
@@ -330,6 +329,10 @@ func (e *Engine) consumeCheck(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		if _, err := tx.Exec(ctx, "UPDATE repo_merge_trains SET release_epoch=NULL WHERE id=$1", t.ID); err != nil {
 			return err
 		}
+		if t.Phase == "triage" {
+			// It says no more than that it failed. The next one waits like any other retry.
+			return t.unjudged(ctx, tx, k, nil, false, e.Now())
+		}
 		return t.step(ctx, tx, t.Phase, "waiting to retry unavailable worker evidence", e.Now())
 	}
 	if result.Failure != "" {
@@ -337,7 +340,7 @@ func (e *Engine) consumeCheck(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		if !evidence(ctx).fresh(e.Now()) {
 			return errNoObservation
 		}
-		return e.finishTrainJob(ctx, tx, k, t, t.Build, runner.TrainProof{}, "", "", runner.ErrTrainTimedOut, nil)
+		return t.unjudged(ctx, tx, k, itemRuns(arg.Items), false, e.Now())
 	}
 	t.assembly = arg.Items
 	items, err := e.recheckTrain(ctx, tx, k, a, t)

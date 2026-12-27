@@ -28,6 +28,7 @@ type trainAuthority struct {
 	host     runner.TrainHost
 	others   []trainBinding // the other hosts that may take a release over, in order
 	since    time.Time
+	budget   time.Duration                                          // of one step of the local worker; 0 is landTTL
 	head     func(context.Context, string) string                   // clean checkout, empty if unknown
 	probe    func(context.Context, string, string) (string, string) // observed commit and verdict
 }
@@ -148,6 +149,23 @@ func queueEnabled(ctx context.Context, tx pgx.Tx, k queueRepo) error {
 	return nil
 }
 
+// runWait is the wait of one run, which the server knows by itself: for its model, or for its way home. It
+// is not missing evidence from a host: the run's change leaves its release, with its handover open, and the
+// others go on.
+type runWait struct{ refusal *Refusal }
+
+func (w runWait) Error() string { return w.refusal.Msg }
+func (w runWait) Unwrap() error { return w.refusal }
+
+func runWaits(msg string) error {
+	return runWait{&Refusal{Conflict: true, HostNotReady: true, Msg: msg}}
+}
+
+func knownWait(err error) bool {
+	var w runWait
+	return errors.As(err, &w)
+}
+
 // This check runs with the run row held, before MoveRun can wake it and
 // again during dispatch. A hold release, wake or approval creates no request.
 func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo, r run, line []queueChange) (handover, error) {
@@ -165,12 +183,12 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 	case paused:
 		return h, conflict("Run paused.")
 	case r.Status == WaitingQuota:
-		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for model quota."}
+		return h, runWaits("Waiting for model quota.")
 	case r.Status == WaitingGateway:
 		// The gateway's outage ends by itself and says nothing about the change, and it stops every V2
 		// run at once: canceling would throw all their handovers away. A run at its model budget is
 		// not like that: it needs its owner, and its handover ends below.
-		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for the Agent API gateway."}
+		return h, runWaits("Waiting for the Agent API gateway.")
 	case r.Status != Running:
 		return h, conflict("Run status changed to %s.", r.Status)
 	case !onLandStep(r) || r.Def.Steps[r.Step].Kind != KindStep:
@@ -179,17 +197,17 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 	if wait, err := hasOpenModelWait(ctx, tx, r.ID); err != nil {
 		return h, err
 	} else if wait {
-		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for model quota."}
+		return h, runWaits("Waiting for model quota.")
 	}
 	if moving, err := goingHome(ctx, tx, r); err != nil {
 		return h, err
 	} else if moving {
-		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for the run to return from its devbox."}
+		return h, runWaits("Waiting for the run to return from its devbox.")
 	}
 	if box, err := IsDevbox(ctx, tx, r.Host); err != nil {
 		return h, err
 	} else if box {
-		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for a permanent run host."}
+		return h, runWaits("Waiting for a permanent run host.")
 	}
 	for _, c := range line {
 		if c.run != r.ID {
@@ -408,7 +426,7 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 		return nil, err
 	}
 	var items []runner.PlanItem
-	var waiting *Refusal
+	var waiting error
 	for _, q := range requests {
 		current, err := trainEligibility(ctx, tx, a, k, runs[q.RunID], line)
 		var refusal *Refusal
@@ -419,7 +437,7 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 				return nil, err
 			}
 			if refusal.HostNotReady {
-				if a.signer != nil && (!assembling || len(t.assembly) != 0) {
+				if a.signer != nil && !knownWait(err) && (!assembling || len(t.assembly) != 0) {
 					return nil, errNoObservation
 				}
 				// This wait belongs to one run. Leave its handover open
@@ -429,7 +447,7 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
  AND (train_id IS NOT NULL OR lease_id IS NOT NULL OR started_at IS NOT NULL OR detail<>$2)`, q.ID, refusal.Msg); err != nil {
 					return nil, err
 				}
-				waiting = refusal
+				waiting = err
 				continue
 			}
 			why = refusal.Msg
@@ -473,7 +491,7 @@ func (e *Engine) recheckTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	if err == nil && len(items) > 0 && (t.Phase == "assembling" || len(items) == len(t.Build.Train.Items)) {
 		return items, nil
 	}
-	if refusal != nil && refusal.HostNotReady && (t.Phase != "assembling" || len(t.assembly) != 0) && a.signer != nil {
+	if refusal != nil && refusal.HostNotReady && !knownWait(err) && (t.Phase != "assembling" || len(t.assembly) != 0) && a.signer != nil {
 		return nil, errNoObservation
 	}
 	if t.Phase == "ready" && t.Lease != "" {

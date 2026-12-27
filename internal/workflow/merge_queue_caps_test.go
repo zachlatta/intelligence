@@ -3,8 +3,10 @@ package workflow
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -71,7 +73,9 @@ func TestTrainCapsTriageWithoutVerdict(t *testing.T) {
 func TestTrainCapsBuildTimeouts(t *testing.T) {
 	t.Parallel()
 	g := releaseFixture(t, "true")
-	g.hand(g.add("first", "one", "a"))
+	id := g.add("first", "one", "a")
+	g.hand(id)
+	request := g.one("SELECT id::text FROM repo_land_requests")
 	g.ticksUntil(3, "assembling", "SELECT coalesce(max(release_phase),'') FROM repo_merge_trains")
 	e := g.engine()
 	timedOut := fmt.Errorf("putting a change on the base: %w", &runner.BuildError{Command: "make built", Outcome: runner.GateOutcome{Name: "build", Result: runner.GateTimeout}})
@@ -85,7 +89,11 @@ func TestTrainCapsBuildTimeouts(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			return e.finishTrainJob(t.Context(), tx, g.k, tr, tr.Build, runner.TrainProof{}, "", "", timedOut, nil)
+			n, err := strconv.ParseInt(request, 10, 64)
+			if err != nil {
+				return err
+			}
+			return e.finishTrainJob(t.Context(), tx, g.k, tr, tr.Build, runner.TrainProof{}, "", "", timedOut, map[string]int64{id: n})
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -101,6 +109,11 @@ func TestTrainCapsBuildTimeouts(t *testing.T) {
 	if got := g.one("SELECT count(*)::text FROM repo_merge_train_steps WHERE kind='time_limit' AND NOT ok"); got != fmt.Sprint(maxTrainRetries) {
 		t.Fatalf("%s build timeouts recorded", got)
 	}
+	g.tick()
+	if got := g.one("SELECT status||': '||detail FROM repo_land_requests"); got != landCanceled+": "+why {
+		t.Fatalf("the request says %q, want %q", got, why)
+	}
+	g.wantTold(id, 0, "left your change out", why)
 }
 
 // longPath is a path of about 1000 bytes under docs.
@@ -181,4 +194,25 @@ func TestTrainFittingIsExact(t *testing.T) {
 			t.Errorf("%d bytes over: %d fit, want %d (%v)", extra, got, want, err)
 		}
 	}
+}
+
+// TestTrainCapsLocalDeadline: the service's own worker counts a step that uses up the worker's whole time
+// too, over the releases that follow it.
+func TestTrainCapsLocalDeadline(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "sleep 5")
+	id := g.add("first", "one", "a")
+	g.hand(id)
+	for range maxTrainRetries {
+		g.ticksUntil(6, "testing", "SELECT release_phase FROM repo_merge_trains UNION ALL SELECT '' ORDER BY 1 DESC LIMIT 1")
+		g.a.budget = 500 * time.Millisecond
+		g.tick()
+		g.a.budget = 0
+	}
+	g.tick()
+	why := g.one("SELECT stopped_reason FROM repo_queue_settings WHERE stopped")
+	if !strings.Contains(why, "ran out of time") || !strings.Contains(why, "3 times") {
+		t.Fatalf("no reason a person can read: %q", why)
+	}
+	g.wantTold(id, 0, "left your change out", why)
 }

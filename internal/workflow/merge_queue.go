@@ -153,6 +153,7 @@ func (e *Engine) reconcileQueue(ctx context.Context, k queueRepo) error {
 type queueSettings struct {
 	mode, fileMode        string
 	stopped               bool
+	stoppedReason         string
 	inputs, base, failed  string
 	plannedAt, planAfter  *time.Time
 	stopBots, reorderBots []string
@@ -160,9 +161,9 @@ type queueSettings struct {
 
 func readQueueSettings(ctx context.Context, tx pgx.Tx, k queueRepo) (queueSettings, error) {
 	var s queueSettings
-	err := tx.QueryRow(ctx, `SELECT mode, file_mode, stopped, planned_inputs, planned_base, planned_at, plan_after, plan_error, stop_bot_ids, reorder_bot_ids
+	err := tx.QueryRow(ctx, `SELECT mode, file_mode, stopped, stopped_reason, planned_inputs, planned_base, planned_at, plan_after, plan_error, stop_bot_ids, reorder_bot_ids
 		FROM repo_queue_settings WHERE account_id = $1 AND repo = $2 FOR UPDATE`, k.account, k.repo).
-		Scan(&s.mode, &s.fileMode, &s.stopped, &s.inputs, &s.base, &s.plannedAt, &s.planAfter, &s.failed, &s.stopBots, &s.reorderBots)
+		Scan(&s.mode, &s.fileMode, &s.stopped, &s.stoppedReason, &s.inputs, &s.base, &s.plannedAt, &s.planAfter, &s.failed, &s.stopBots, &s.reorderBots)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, ErrNotFound
 	}

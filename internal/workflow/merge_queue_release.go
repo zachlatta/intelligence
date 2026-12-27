@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -16,9 +17,9 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
-// maxTrainRetries bounds the attempts of one train that reach no verdict: a triage that cannot tell
-// which change fails, or a rebuild of generated files that runs out of time. At the cap the queue
-// stops, with why, for a person to look.
+// maxTrainRetries bounds the release steps that reach no verdict on a handed-over change, over all the
+// trains it is in: a triage that cannot tell which change fails, or an assembly or a check that runs out
+// of time. At the cap the queue stops, with why, for a person to look.
 const maxTrainRetries = 3
 
 // The row, including the exact work and receipts, survives server restarts.
@@ -158,11 +159,15 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 			return nil
 		}
 		if settings.stopped || settings.mode != runner.QueueLand || settings.fileMode != runner.QueueLand {
-			if err := cancelTrainRequests(ctx, tx, e.Now(), "release disabled or stopped", "account_id=$3 AND repo=$4 AND handover IS NOT NULL AND train_id IS NULL", k.account, k.repo); err != nil {
+			why := "release disabled or stopped"
+			if settings.stopped && settings.stoppedReason != "" {
+				why = "the merge queue is stopped (" + strings.TrimSuffix(strings.TrimSpace(settings.stoppedReason), ".") + ")"
+			}
+			if err := cancelTrainRequests(ctx, tx, e.Now(), why, "account_id=$3 AND repo=$4 AND handover IS NOT NULL AND train_id IS NULL", k.account, k.repo); err != nil {
 				return err
 			}
 			for _, t := range active {
-				if err := t.abort(ctx, tx, "release disabled or stopped", false, e.Now()); err != nil {
+				if err := t.abort(ctx, tx, why, false, e.Now()); err != nil {
 					return err
 				}
 			}
@@ -215,7 +220,7 @@ func (e *Engine) prepareTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	now := e.Now()
 	if a.signer != nil && t.retrying() {
 		if t.Until == nil || !now.Before(*t.Until) {
-			return t.abort(ctx, tx, "worker retry deadline expired, repeat checks", true, now)
+			return e.timeUp(ctx, tx, k, a, t)
 		}
 		var ready bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM commands WHERE id=$1
@@ -229,7 +234,7 @@ func (e *Engine) prepareTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 			return err
 		}
 		if expired {
-			return t.abort(ctx, tx, "test host lost, repeat checks", true, now)
+			return e.timeUp(ctx, tx, k, a, t)
 		}
 		if a.signer != nil {
 			return e.consumeCheck(ctx, tx, k, a, t)
@@ -581,7 +586,11 @@ func (e *Engine) claimTrainJob(ctx context.Context, tx pgx.Tx, t releaseTrain, j
 // Only a persisted claim can start work. No checkout, suite or triage
 // command runs in a database transaction or on the watchdog's deadline.
 func (e *Engine) runTrainJob(a trainAuthority, k queueRepo, job trainCheck) {
-	work, cancel := context.WithTimeout(a.lifetime, landTTL)
+	budget := landTTL
+	if a.budget > 0 {
+		budget = a.budget
+	}
+	work, cancel := context.WithTimeout(a.lifetime, budget)
 	defer cancel()
 	t := job.train
 	b := t.Build
@@ -609,6 +618,9 @@ func (e *Engine) runTrainJob(a trainAuthority, k queueRepo, job trainCheck) {
 		if scan := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_merge_trains WHERE id=$1 AND release_phase='checking' AND release_epoch=$2 AND release_until>$3 FOR UPDATE)`, t.ID, job.epoch, now).Scan(&valid); scan != nil || !valid {
 			return scan
 		}
+		if errors.Is(work.Err(), context.DeadlineExceeded) {
+			return t.unjudged(ctx, tx, k, itemRuns(job.items), true, now)
+		}
 		if work.Err() != nil {
 			return t.abort(ctx, tx, "worker canceled, repeat checks", true, now)
 		}
@@ -623,7 +635,7 @@ func (e *Engine) finishTrainJob(ctx context.Context, tx pgx.Tx, k queueRepo, t r
 	if t.Phase == "assembling" {
 		if err != nil {
 			if runner.TrainTimedOut(err) {
-				return t.retryOrStop(ctx, tx, k, "time_limit", "rebuilding a change's generated files ran out of time", now)
+				return t.unjudged(ctx, tx, k, slices.Collect(maps.Keys(requests)), false, now)
 			}
 			return t.step(ctx, tx, "assembling", "waiting for verified base and host: "+err.Error(), now)
 		}
@@ -631,7 +643,7 @@ func (e *Engine) finishTrainJob(ctx context.Context, tx pgx.Tx, k queueRepo, t r
 	}
 	if t.Phase == "triage" {
 		if err != nil {
-			return t.retryOrStop(ctx, tx, k, "no_verdict", "triage could not tell which change fails "+t.Proof.Failed, now)
+			return t.unjudged(ctx, tx, k, nil, false, now)
 		}
 		if err := t.note(ctx, tx, "triage", false, why, now); err != nil {
 			return err
@@ -649,7 +661,7 @@ func (e *Engine) finishTrainJob(ctx context.Context, tx pgx.Tx, k queueRepo, t r
 	}
 	if err != nil {
 		if runner.TrainTimedOut(err) {
-			return t.retryOrStop(ctx, tx, k, "time_limit", "a check of the train ran out of time", now)
+			return t.unjudged(ctx, tx, k, nil, false, now)
 		}
 		return t.abort(ctx, tx, "test host or checkout lost", true, now)
 	}
@@ -677,22 +689,91 @@ func (e *Engine) finishTrainJob(ctx context.Context, tx pgx.Tx, k queueRepo, t r
 	return t.step(ctx, tx, "ready", "complete check receipt recorded", now)
 }
 
-// retryOrStop records one more attempt of kind that reached no verdict, what. Below maxTrainRetries the
-// train tries again in its phase; at the cap the queue stops, and the train with it, saying why.
-func (t releaseTrain) retryOrStop(ctx context.Context, tx pgx.Tx, k queueRepo, kind, what string, now time.Time) error {
+// unjudged records that t's step ended without a verdict: it ran out of time, or a triage could not tell
+// which change fails. members are the runs of a first assembly, whose changes are in no train yet. again
+// starts a new train instead of repeating the step.
+func (t releaseTrain) unjudged(ctx context.Context, tx pgx.Tx, k queueRepo, members []string, again bool, now time.Time) error {
+	kind, what := "time_limit", "the release's checks ran out of time"
+	switch t.Phase {
+	case "assembling":
+		what = "putting the changes together and rebuilding their generated files ran out of time"
+	case "triage":
+		kind, what = "no_verdict", "triage could not tell which change fails "+t.Proof.Failed
+	}
 	if err := t.note(ctx, tx, kind, false, what, now); err != nil {
 		return err
 	}
+	// The count stays with the changes: neither a new train nor another change in it starts it again.
+	const mine = ` WHERE account_id=$1 AND repo=$2 AND status='landing' AND handover IS NOT NULL
+ AND (train_id=$3 OR train_id IS NULL AND run_id=ANY($4::uuid[]))`
+	args := []any{k.account, k.repo, t.ID, members}
 	var n int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM repo_merge_train_steps WHERE train_id=$1 AND kind=$2 AND NOT ok`, t.ID, kind).Scan(&n); err != nil {
+	if err := tx.QueryRow(ctx, `WITH tried AS (UPDATE repo_land_requests SET release_tries=release_tries+1`+mine+` RETURNING release_tries)
+ SELECT coalesce(max(release_tries),0) FROM tried`, args...).Scan(&n); err != nil {
 		return err
 	}
 	if n < maxTrainRetries {
-		return t.step(ctx, tx, t.Phase, fmt.Sprintf("%s (%d of %d tries); trying again", what, n, maxTrainRetries), now)
+		why := fmt.Sprintf("%s (%d of %d tries without a verdict); trying again", what, n, maxTrainRetries)
+		if again {
+			return t.abort(ctx, tx, why, true, now)
+		}
+		return t.step(ctx, tx, t.Phase, why, now)
 	}
-	why := fmt.Sprintf("%s, %d times. The queue is stopped for a person to look; start it again once the cause is fixed", what, n)
+	why := fmt.Sprintf("%s; %d times now a release with these changes reached no verdict. The queue is stopped for a person to look; start it again once the cause is fixed", what, n)
 	if err := stopRelease(ctx, tx, k, why, now); err != nil {
 		return err
 	}
+	// A first assembly's changes are refused with the train, for the same reason.
+	if _, err := tx.Exec(ctx, "UPDATE repo_land_requests SET train_id=$3"+mine, args...); err != nil {
+		return err
+	}
 	return t.abort(ctx, tx, why, false, now)
+}
+
+// timeUp ends a train whose command's time is over. The host that had the command all that time, and is
+// still here, used it up: that is a try without a verdict. A host that was away, or never got the
+// command, says nothing about the changes: they start again, and nothing is counted.
+func (e *Engine) timeUp(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority, t releaseTrain) error {
+	const lost = "test host lost, repeat checks"
+	if a.signer == nil {
+		return t.abort(ctx, tx, lost, true, e.Now()) // the local worker records its own time limit
+	}
+	online, err := e.trainOnline(ctx, tx, k, a)
+	if err != nil {
+		return err
+	}
+	var raw []byte
+	if online {
+		err = tx.QueryRow(ctx, `SELECT c.args FROM commands c JOIN hosts h ON h.name=c.host
+ WHERE c.id=$1 AND c.host=$2 AND c.status<>'succeeded' AND c.sent_at IS NOT NULL AND coalesce(h.online_since<=c.sent_at,true)`,
+			nullUUID(t.Command), a.host.Name).Scan(&raw)
+	}
+	if errors.Is(err, pgx.ErrNoRows) || !online {
+		return t.abort(ctx, tx, lost, true, e.Now())
+	}
+	if err != nil {
+		return err
+	}
+	if t.Phase == "triage" {
+		// Each search that failed was counted as it did.
+		return t.abort(ctx, tx, "triage ran out of time to try again, repeat checks", true, e.Now())
+	}
+	arg, err := hostclient.DecodeTrainArgs(raw)
+	if err != nil {
+		return err
+	}
+	if t.Phase = trainOpPhase[arg.Op]; t.Phase == "" {
+		return ErrNotFound
+	}
+	return t.unjudged(ctx, tx, k, itemRuns(arg.Items), true, e.Now())
+}
+
+var trainOpPhase = map[string]string{"assemble": "assembling", "test": "testing", "triage": "triage"}
+
+func itemRuns(items []runner.PlanItem) []string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.RunID)
+	}
+	return out
 }

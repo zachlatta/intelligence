@@ -109,7 +109,24 @@ func TestTrainSignedClaim(t *testing.T) {
 	}
 }
 
-func exerciseSignedTrain(t *testing.T, outcome string) {
+// signedRig is a release of two changes, about to be assembled, with a host that takes signed commands. It
+// answers the inspections by itself; a test answers the rest.
+type signedRig struct {
+	*releaseRig
+	e             *Engine
+	ctx           context.Context
+	pub           ed25519.PublicKey
+	pin           runner.TrainTarget
+	local         runner.TrainHost
+	first, second string
+	elapsed       *atomic.Int64
+	unreadable    *atomic.Bool // the second change's checkout cannot be read
+	pass          func()
+	command       func(string) (fleet.Command, hostclient.TrainArgs)
+	reply         func(fleet.Command, hostclient.TrainArgs, hostclient.TrainResult)
+}
+
+func newSignedRig(t *testing.T, skew time.Duration) *signedRig {
 	t.Helper()
 	g := releaseFixture(t, "true")
 	g.k.repo = "github.com/acme/app"
@@ -131,22 +148,17 @@ func exerciseSignedTrain(t *testing.T, outcome string) {
 	g.a.signer = &fleet.TrainSigner{Key: key, Target: pin}
 	g.a.members = map[string]*fleet.TrainSigner{"builder": {Key: key, Target: pin, Member: true}}
 	e := g.engine()
-	var elapsed atomic.Int64
+	elapsed := new(atomic.Int64)
 	e.Now = func() time.Time { return time.Now().UTC().Add(time.Duration(elapsed.Load())) }
-	var unreadable atomic.Bool
-	skew := 6 * time.Second
-	if outcome == "unsent" {
-		skew = -skew
-	}
+	unreadable := new(atomic.Bool)
 	e.Bundles = releaseStore{}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	// The container generation is required for a signed member inspection.
 	g.exec("INSERT INTO run_containers(run_id,account_id,host,container_id,generation,phase) VALUES($1,1,'builder','c',1,'ready')", second)
 	serve, stop := context.WithCancel(ctx)
-	defer stop()
 	done := make(chan struct{})
-	defer func() { stop(); <-done }()
+	t.Cleanup(func() { stop(); <-done })
 	go func() {
 		defer close(done)
 		tick := time.NewTicker(10 * time.Millisecond)
@@ -191,14 +203,15 @@ func exerciseSignedTrain(t *testing.T, outcome string) {
 			}
 		}
 	}()
-	pass := func() {
+	s := &signedRig{releaseRig: g, e: e, ctx: ctx, pub: pub, pin: pin, local: local, first: first, second: second, elapsed: elapsed, unreadable: unreadable}
+	s.pass = func() {
 		t.Helper()
 		if err := e.scheduleTrains(ctx, g.k, g.a); err != nil {
 			t.Fatal(err)
 		}
 		g.waitWorker()
 	}
-	command := func(op string) (fleet.Command, hostclient.TrainArgs) {
+	s.command = func(op string) (fleet.Command, hostclient.TrainArgs) {
 		t.Helper()
 		for {
 			select {
@@ -206,7 +219,7 @@ func exerciseSignedTrain(t *testing.T, outcome string) {
 				t.Fatal(ctx.Err())
 			case <-time.After(20 * time.Millisecond):
 			}
-			id := g.one("SELECT coalesce(max(id::text),'') FROM commands WHERE status='sent' AND args->>'op'=$1", op)
+			id := g.one("SELECT coalesce((SELECT id::text FROM commands WHERE status='sent' AND args->>'op'=$1 AND expires_at>$2 ORDER BY created_at DESC LIMIT 1),'')", op, e.Now())
 			if id == "" {
 				continue
 			}
@@ -223,7 +236,7 @@ func exerciseSignedTrain(t *testing.T, outcome string) {
 			return c, arg
 		}
 	}
-	reply := func(c fleet.Command, arg hostclient.TrainArgs, r hostclient.TrainResult) {
+	s.reply = func(c fleet.Command, arg hostclient.TrainArgs, r hostclient.TrainResult) {
 		t.Helper()
 		r.CommandID, r.RequestDigest = c.ID, arg.Digest()
 		b, err := json.Marshal(hostclient.CommandResult{Train: &r})
@@ -236,8 +249,20 @@ func exerciseSignedTrain(t *testing.T, outcome string) {
 		if err := e.reg.UpdateCommand(ctx, "builder", hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandSucceeded, Result: b}, e.Now()); err != nil {
 			t.Fatal(err)
 		}
-		pass()
+		s.pass()
 	}
+	return s
+}
+
+func exerciseSignedTrain(t *testing.T, outcome string) {
+	t.Helper()
+	skew := 6 * time.Second
+	if outcome == "unsent" {
+		skew = -skew
+	}
+	s := newSignedRig(t, skew)
+	g, e, ctx, pub, pin, local, elapsed, unreadable := s.releaseRig, s.e, s.ctx, s.pub, s.pin, s.local, s.elapsed, s.unreadable
+	pass, command, reply := s.pass, s.command, s.reply
 	landing := func() {
 		t.Helper()
 		if g.one("SELECT count(*)::text FROM repo_land_requests WHERE status='landing' AND handover IS NOT NULL") != "2" {
