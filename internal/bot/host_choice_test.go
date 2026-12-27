@@ -1044,6 +1044,68 @@ func TestAnAgentThatComesBackWhileItsLaneRunsElsewhereIsStopped(t *testing.T) {
 	}
 }
 
+// A host reloads a warm agent that is idle ahead of its next turn (hostclient's early reloads), and it shows as initializing meanwhile, for
+// up to a minute. That is no work: the lane starts on another host at once, and the agent is sent no stop. One that was given something since it
+// was last idle, or that its host never called idle, is at work.
+func TestAnAgentThatIsOnlyReloadedIsNotAtWork(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		since func(f *engineFixture)
+		waits bool
+	}{
+		"only reloaded":                      {func(*engineFixture) {}, false},
+		"its message is newer than its idle": {func(f *engineFixture) { f.exec(`UPDATE agents SET last_user_message_at = $1`, f.clock.Now()) }, true},
+		"its last message is not known":      {func(f *engineFixture) { f.exec(`UPDATE agents SET last_user_message_at = NULL`) }, true},
+		"its host never called it idle":      {func(f *engineFixture) { f.exec(`UPDATE transcripts SET whole_at = NULL`) }, true},
+		"it is being sent a message": {func(f *engineFixture) {
+			f.exec(`INSERT INTO commands (host, kind, args, status, created_at, expires_at) VALUES ('host-1', 'send_message', '{"agentId": "agent-1"}', 'running', $1, $1::timestamptz + interval '10 minutes')`, f.clock.Now())
+		}, true},
+		"it is being given a turn": {func(f *engineFixture) {
+			f.exec(`INSERT INTO commands (host, kind, args, status, created_at, expires_at) VALUES ('host-1', 'bot_turn_start', '{"reuseAgentId": "agent-1"}', 'succeeded', $1, $1::timestamptz + interval '10 minutes')`, f.clock.Now())
+		}, true},
+		"a turn could not be given to it": {func(f *engineFixture) {
+			f.exec(`INSERT INTO commands (host, kind, args, status, created_at, expires_at) VALUES ('host-1', 'bot_turn_start', '{"reuseAgentId": "agent-1"}', 'expired', $1, $1::timestamptz + interval '10 minutes')`, f.clock.Now())
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := roomy(t)
+			f.exec(`UPDATE bots SET keep_host = false`)
+			asked := f.clock.Now()
+			f.warmed()
+			f.exec(`UPDATE agents SET last_user_message_at = $1`, asked)
+			f.clock.Add(time.Minute)
+			f.mayRunBots("host-1", false)
+			f.loads(calm, calm)
+			now := f.clock.Now()
+			f.report("agent-1", "initializing", &now)
+			c.since(f)
+			turn := f.say("rover", "", "And the kingfisher?")
+			f.pass()
+			if c.waits {
+				f.waitsFor(turn, "agent is still at work on host-1")
+				if n := f.stops(); n != 1 {
+					t.Fatalf("%d stops, want 1", n)
+				}
+				return
+			}
+			if a := f.wantOn(turn, "host-2"); !strings.Contains(a.Prompt, "## Handoff from previous session") {
+				t.Error("the new session gets no handoff")
+			}
+			f.pass() // with the lane at work on host-2, and the reload on host-1 still under way
+			if n := f.stops(); n != 0 {
+				t.Fatalf("%d stops for an agent that is only reloaded", n)
+			}
+			// Then it does something after all: it is stopped.
+			f.exec(`UPDATE agents SET status = 'running' WHERE id = 'agent-1'`)
+			f.pass()
+			if n := f.stops(); n != 1 {
+				t.Fatalf("%d stops for an agent at work beside its lane, want 1", n)
+			}
+		})
+	}
+}
+
 // keepHost is set by the owner, or a token that may edit the bot, and by no proposal.
 func TestKeepHostIsASetting(t *testing.T) {
 	t.Parallel()

@@ -136,10 +136,17 @@ func (errAtWorkElsewhere) Error() string {
 
 type laneAgent struct{ Host, Agent string }
 
+// onlyReloaded is the condition on an agent g that is initializing that it is loaded anew with nothing to do, as a host does with a
+// warm agent ahead of its next turn (hostclient's early reloads), which may take a minute: the host said that it was idle after its last message
+// (transcripts.whole_at), and the server has sent it none since. A host that never says so has it at work.
+const onlyReloaded = `EXISTS (SELECT 1 FROM transcripts w WHERE w.host = g.host AND w.agent_id = g.id AND w.whole_at >= g.last_user_message_at
+		AND NOT EXISTS (SELECT 1 FROM commands s WHERE s.host = g.host AND s.created_at > w.whole_at AND s.status IN ('queued', 'sent', 'running', 'succeeded')
+			AND (s.kind = 'bot_turn_start' AND s.args->>'reuseAgentId' = g.id OR s.kind = 'send_message' AND s.args->>'agentId' = g.id)))`
+
 // atWorkSQL is the condition on an ended turn a that its agent g, on host h, is still at work there, as h says now ($1), and
-// for no other turn: the main chat's old agent may go on in the background, or the other way round (sessionOf).
+// for no other turn: not one that is only reloaded (onlyReloaded), and the main chat's old agent may go on in the background, or the other way round (sessionOf).
 var atWorkSQL = `a.status IN ('succeeded', 'failed', 'canceled') AND a.runtime = 'paseo' AND a.agent_id <> '' AND a.finished_at > $1::timestamptz - interval '7 days'
-	AND g.host = a.host AND g.id = a.agent_id AND g.status IN ('running', 'initializing')
+	AND g.host = a.host AND g.id = a.agent_id AND (g.status = 'running' OR g.status = 'initializing' AND NOT ` + onlyReloaded + `)
 	AND h.name = a.host AND h.connected AND h.last_seen > $1::timestamptz - interval '1 minute'
 	AND NOT ` + agentInUse("a.host", "a.agent_id")
 

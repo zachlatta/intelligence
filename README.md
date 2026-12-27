@@ -7583,7 +7583,7 @@ turn settling asks for the next as soon as it is due:
   A bot that moves keeps its bot files (the next turn waits until the last one's are back) and gets a handoff from its last
   session in the new one's prompt. Other files in its folder stay behind: keep the host of a bot that has some. A lane never has agents at work on two hosts: while
   one of its agents still works on another connected host, that is stopped first (told again at most once a minute) and the turn waits, saying so (`bot_turns.agent_wait_since`); and one that
-  comes back with its lost host while the lane runs elsewhere is stopped. After 10 minutes, once the owner is told that the bot cannot start, the wait ends: the
+  comes back with its lost host while the lane runs elsewhere is stopped. An agent that its host only reloads while it is idle (`initializing`, with nothing sent to it since) is not at work. After 10 minutes, once the owner is told that the bot cannot start, the wait ends: the
   turn starts on that host, if it may run there and no other host has an agent of the lane at work, and else fails, saying why, for the owner to retry.
 - **Testing a gate** (`Engine.TestGate`, `internal/bot/gatetest.go`). `POST
   /api/bots/{id}/routines/{rid}/test-gate` runs a routine's saved gate, and `POST
