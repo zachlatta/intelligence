@@ -1,0 +1,15 @@
+#!/bin/sh
+# Prints how many CPUs each test program may use on this machine, or nothing for no limit
+# (README, Test capacity). The Makefile and scripts/with-test-capacity both ask it.
+#   scripts/test-cpus [cpus [memory in KiB]]
+# Only a machine with at least 24 CPUs and under 1.5 GiB of RAM for each has a limit. It counts the
+# machine's memory, not a container's limit: the CPUs are shared with everything else on the machine.
+cpus=${1:-$(nproc 2>/dev/null)}
+kib=${2:-$(sed -n 's/^MemTotal: *\([0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null)}
+for n in "$cpus" "$kib"; do
+    case "$n" in ''|*[!0-9]*) exit 0 ;; esac
+done
+if [ "$cpus" -ge 24 ] && [ "$kib" -lt $((cpus * 1572864)) ]; then
+    echo 4
+fi
+exit 0

@@ -69,6 +69,9 @@ WORKDIR /src
 # CI alone passes 1/3, 2/3 and 3/3, to run the tests in three jobs (cmd/testshard; without it, each
 # runs them all). Empty runs every test.
 ARG TEST_SHARD=
+# make test-docker alone passes it, on a machine whose tests get fewer CPUs (scripts/test-cpus).
+# Unset, as in production and CI, Go uses every CPU.
+ARG GOMAXPROCS
 RUN --mount=type=bind,from=go,source=/usr/local/go,target=/usr/local/go \
     --mount=type=bind,from=modules,source=/go/pkg/mod,target=/go/pkg/mod,rw \
     --mount=type=bind,from=source,source=/src,target=/src,rw \

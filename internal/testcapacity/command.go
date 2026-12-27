@@ -90,14 +90,22 @@ func Main(args []string, getenv func(string) string, stderr io.Writer) int {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = lease.Files
 	cmd.Env = append(os.Environ(), "INTELLIGENCE_TEST_CAPACITY_HELD=1")
+	if getenv(limitedEnv) != "" {
+		cmd.Env = append(cmd.Env, limitedEnv+"=")
+		dir, err := goTempDir(goSetting(ctx, getenv, "GOTMPDIR"), os.TempDir(), diskDirs(getenv), inMemory)
+		if err != nil {
+			fmt.Fprintf(stderr, "Go's temporary files stay in memory: %v\n", err)
+		} else if dir != "" {
+			// Before the lease ends, so the next suite finds the room.
+			defer removeGoTemp(dir, stderr)
+			fmt.Fprintf(stderr, "%s is in memory: Go's temporary files go to %s\n", os.TempDir(), dir)
+			cmd.Env = append(cmd.Env, "GOTMPDIR="+dir)
+		}
+	}
 	if single {
 		// Preserve filters (including go env -w settings) and give Go the
 		// same parallelism through arbitrary scripts as through make.
-		flags := getenv("GOFLAGS")
-		if flags == "" {
-			out, _ := exec.CommandContext(ctx, "go", "env", "GOFLAGS").Output()
-			flags = strings.TrimSpace(string(out))
-		}
+		flags := goSetting(ctx, getenv, "GOFLAGS")
 		cmd.Env = append(cmd.Env, "GOFLAGS="+strings.TrimSpace(flags+" -p=2"))
 		return limitedPackage(ctx, cmd, limit, stderr)
 	}

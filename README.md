@@ -10121,7 +10121,9 @@ make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABAS
 ```
 
 With at least six CPUs available, `make test` starts the native Go suite alongside the serial checks
-under one capacity lease, with one package per two CPUs up to twelve packages. Both must pass. Use `TEST_JOBS=1` to run them sequentially.
+under one capacity lease, with one package per two CPUs up to twelve packages (fewer on a machine with
+many CPUs and little memory, where the checks start after the suite: Test capacity). Both must pass.
+Use `TEST_JOBS=1` to run them sequentially.
 Both jobs share one `node_modules/.installed` prerequisite
 (`scripts/bun install --frozen-lockfile --ignore-scripts`), so `happy-dom` and TypeScript are installed once
 before either starts and a failed install stops the suite before either runs. `INTELLIGENCE_NO_BUN=1`
@@ -10295,7 +10297,8 @@ type check and gofmt + `go vet` when their inputs' bytes match a run that passed
 gofmt reads the Go files that key that skip, the ones Git tracks or would add
 (`scripts/gofmt-check`), so a leftover file in an ignored folder such as `.factory-scratch/` fails
 nothing; where the source has no `.git`, it reads the whole folder.
-On hosts with at least eight CPUs, `make test-full` splits the web package into two
+On hosts with at least eight CPUs, but for those with little memory for them (Test capacity),
+`make test-full` splits the web package into two
 processes under the same lease. They share the original parallel-test budget.
 Use `make test-full WEB_GROUPS=1` for a single process. For one group, use
 `make test-pkg PKG=./internal/web` with `GOFLAGS='-run=^Test[A-L]'` or
@@ -11301,10 +11304,30 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   A command that names every package (`./...`) is a full suite whatever it says. A running
   suite takes one of the two slots, so a host runs one suite and one package, or two packages, never
   three heavy commands: `make test` bounds its concurrency and Go heap (`GOGC=50 GOMEMLIMIT=384MiB`,
-  up to `-p 12 -parallel 16`) for two at once. The heap limits are for the test programs: `-toolexec='env -u GOGC
+  up to `-p 12 -parallel 16`, or less, below) for two at once. The heap limits are for the test programs: `-toolexec='env -u GOGC
   -u GOMEMLIMIT'` takes them off the compiler, which would spend four times the CPU on `internal/web`.
   A suite that has the lock and lacks a slot gets the next one,
   ahead of the packages in line. Narrow tests with `-run` can run directly.
+- **Many CPUs, little memory.** On a machine with at least 24 CPUs and less than 1.5 GiB of RAM for
+  each (24 CPUs and 23 GiB, say), a suite leaves CPU for everything else. Every Go program that
+  `scripts/with-test-capacity` starts, the compiler, linters and test programs included, gets
+  `GOMAXPROCS=4`. The Makefile runs `-p 4 -parallel 8`; a custom `go test ./...` gets 4 of each, Go's
+  defaults for that `GOMAXPROCS`. `make test-docker` passes the limit into the build. `-p` alone is
+  not enough: each test program and compiler otherwise starts a thread for every CPU. Pinning the
+  suite to fewer CPUs is no substitute: as many threads then wait for those CPUs, and waiting
+  threads are what CPU pressure measures. Postgres and Chromium have no limit of their own;
+  they get less to do, because fewer tests run at once. `scripts/test-cpus` holds the rule and prints
+  the limit, or nothing where there is none: every other machine, and CI, keeps its full speed.
+  Your own `GOMAXPROCS`, or `make test GO_TEST_P=6 GO_TEST_PARALLEL=12`, wins. A direct `go test` or
+  `docker build` does not get the limit.
+  Memory is short there too. The checks (type check, `gofmt`, `go vet`, `make lint`) start once the
+  suite has passed, not beside it, and `internal/web` runs as one process, not two with a heap each
+  (`TEST_JOBS=2` and `WEB_GROUPS=2` on make's command line bring both back). When the system's temporary
+  directory is in memory (tmpfs or ramfs) and `GOTMPDIR` is not set, Go's temporary files, gigabytes
+  for a suite, go to a directory made on disk: in `$XDG_CACHE_HOME` or `~/.cache`, else in `/var/tmp`.
+  The command names it, and removes it when it ends or is stopped (SIGINT or SIGTERM), before the next
+  suite starts. After a SIGKILL an `intelligence-gotmp-*` directory can stay behind; a later run that
+  makes one in the same place removes those more than a day old. Tests' own `t.TempDir()` stays where it was.
 - **One area's usual loop.** For a change in `internal/web` or `internal/bot`, run one pattern with
   `GOFLAGS='-run=^TestSchedule' make test-pkg PKG=./internal/web`,
   or give a direct `go test` the same `-gcflags` (`GO_TEST_FLAGS` in the Makefile).

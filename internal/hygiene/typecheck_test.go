@@ -114,7 +114,7 @@ func TestCIRunsTheDockerTestStage(t *testing.T) {
 	if !regexp.MustCompile(`(?m)^FROM \S+ AS test$`).MatchString(read("Dockerfile")) {
 		t.Fatal("the Dockerfile has no stage named test")
 	}
-	if !regexp.MustCompile(`(?m)^test-docker:\n\t(scripts/with-test-capacity )?docker build --target test \.$`).MatchString(read("Makefile")) {
+	if !regexp.MustCompile(`(?m)^test-docker:\n\t(scripts/with-test-capacity )?docker build --target test (\$\(TEST_BUILD_ARG\) )?\.$`).MatchString(read("Makefile")) {
 		t.Error("the Makefile's test-docker target does not run `docker build --target test .`")
 	}
 	if !regexp.MustCompile(`(?m)^\s+run: docker build --target test (--build-arg TEST_SHARD=\S+ matrix\.shard \S+ --output type=cacheonly )?\.$`).MatchString(read(".github/workflows/ci.yml")) {
@@ -185,6 +185,7 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
 shift
 exec "$@"
 `)
+		writeExec(t, filepath.Join(dir, "scripts", "test-cpus"), "#!/bin/sh\n")
 		writeExec(t, filepath.Join(dir, "scripts", "typecheck.mjs"), "// stub\n")
 		writeExec(t, filepath.Join(dir, "scripts", "gofmt-check"), "#!/bin/sh\nexit 0\n")
 

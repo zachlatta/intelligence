@@ -10,4 +10,11 @@ if [ "${INTELLIGENCE_TEST_CAPACITY_HELD:-}" = 1 ]; then
     if [ "${1:-}" = --package ]; then shift; fi
     exec "$@"
 fi
+# On a machine with many CPUs and little memory, every Go program below here gets a few CPUs, not all
+# of them (scripts/test-cpus). It is also go test's default -p and -parallel. Your own GOMAXPROCS wins.
+# INTELLIGENCE_TEST_CPUS tells the command so, which then keeps Go's temporary files out of memory.
+limit=$(scripts/test-cpus)
+if [ -n "$limit" ]; then
+    export INTELLIGENCE_TEST_CPUS="$limit" GOMAXPROCS="${GOMAXPROCS:-$limit}"
+fi
 exec go run ./cmd/testcapacity "$@"

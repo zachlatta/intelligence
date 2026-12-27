@@ -12,9 +12,16 @@
 # When checks overlap, budget one package per two CPUs, up to twelve. Each package
 # can run many database tests at once. Small CI runners keep serial checks
 # and one package per CPU. Cap per-package parallelism at sixteen.
+#
+# On a machine with many CPUs and little memory, TEST_CPUS (scripts/test-cpus) is the GOMAXPROCS that
+# scripts/with-test-capacity gives every program of the suite. There the suite runs as many packages
+# at once, so on 24 CPUs their Go code has at most 16 threads to run. Tests mostly wait for Postgres,
+# so each package runs twice as many. The checks come after the suite, not beside it (TEST_JOBS), and
+# internal/web is one program, not two with a heap each (WEB_GROUPS).
 NPROC := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-GO_TEST_P := $(shell n=$(NPROC); if [ "$$n" -ge 24 ]; then echo 12; elif [ "$$n" -ge 6 ]; then echo $$((n / 2)); else echo "$$n"; fi)
-GO_TEST_PARALLEL := $(shell if [ "$(NPROC)" -lt 16 ]; then echo "$(NPROC)"; else echo 16; fi)
+TEST_CPUS := $(shell scripts/test-cpus $(NPROC) $(MEM_KIB))
+GO_TEST_P := $(if $(TEST_CPUS),$(TEST_CPUS),$(shell n=$(NPROC); if [ "$$n" -ge 24 ]; then echo 12; elif [ "$$n" -ge 6 ]; then echo $$((n / 2)); else echo "$$n"; fi))
+GO_TEST_PARALLEL := $(if $(TEST_CPUS),$(shell echo $$(($(TEST_CPUS) * 2))),$(shell if [ "$(NPROC)" -lt 16 ]; then echo "$(NPROC)"; else echo 16; fi))
 GO_TEST_ENV := GOGC=50 GOMEMLIMIT=384MiB
 GO_TEST_FLAGS = -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -parallel $(GO_TEST_PARALLEL) -timeout=30m
 # The heap limits are for the test binaries, but the compiler inherits go test's environment too:
@@ -42,8 +49,9 @@ test:
 	scripts/with-test-capacity $(MAKE) -j$(TEST_JOBS) test-suite
 
 # Keep both jobs under one host lease. Run checks serially alongside the Go
-# suite only on larger hosts. Make waits for both and propagates either failure.
-TEST_JOBS := $(shell if [ "$(NPROC)" -ge 6 ]; then echo 2; else echo 1; fi)
+# suite only on larger hosts. Make waits for both and propagates either failure. With one job the
+# checks start once the suite has passed.
+TEST_JOBS := $(if $(TEST_CPUS),1,$(shell if [ "$(NPROC)" -ge 6 ]; then echo 2; else echo 1; fi))
 # Start long packages first, as in the Dockerfile's test stage. Go deduplicates ./... .
 TEST_PACKAGES := ./internal/web ./internal/bot ./internal/web/browsertest ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
 # CI runs the Go suite in shards, TEST_SHARD=2/4 the second of four (internal/testshard). Anywhere
@@ -57,6 +65,7 @@ BUN := scripts/bun
 # or machine that cannot have it says so itself.
 WEB_DEPS := $(if $(INTELLIGENCE_NO_BUN),,node_modules/.installed)
 
+# The suite first: with one job, make takes them in this order.
 test-suite: test-go test-checks
 
 # Preflight runs lint-go. Keep the same lint-tagged tests as lint.
@@ -72,7 +81,7 @@ test-checks: typecheck-if-available
 
 # Split the web test binary into balanced parallel groups on larger hosts (internal/web/testdb_test.go
 # merges per-group -test.testlogfile outputs so Go's test cache hits cleanly on repeated make test).
-WEB_GROUPS := $(shell if [ "$(GO_TEST_PARALLEL)" -ge 8 ] 2>/dev/null; then echo 2; else echo 1; fi)
+WEB_GROUPS := $(if $(TEST_CPUS),1,$(shell if [ "$(GO_TEST_PARALLEL)" -ge 8 ] 2>/dev/null; then echo 2; else echo 1; fi))
 
 test-go: $(WEB_DEPS)
 	@if [ -n "$$TEST_DATABASE_URL" ]; then \
@@ -211,8 +220,10 @@ docker:
 # Optional: the Dockerfile's test stage, which no image is made from. It runs the whole Go suite on
 # Alpine, with BusyBox's sha256sum, sed, grep, tar and find, against a throwaway Postgres. CI runs the
 # same docker build, for information; here it takes the host's full-suite lock like make test.
+# The build does not get this shell's environment, so the CPU limit, if any, is a build argument.
+TEST_BUILD_ARG := $(if $(TEST_CPUS),--build-arg GOMAXPROCS=$(TEST_CPUS))
 test-docker:
-	scripts/with-test-capacity docker build --target test .
+	scripts/with-test-capacity docker build --target test $(TEST_BUILD_ARG) .
 
 # The Dockerfile's base images are pinned by digest. This prints each one's pinned and current
 # upstream index digest and the BusyBox version in the pinned and upstream postgres test stage
