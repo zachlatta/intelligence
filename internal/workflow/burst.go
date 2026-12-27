@@ -67,15 +67,19 @@ const workOrRecentSendSQL = `EXISTS (
  UNION ALL SELECT 1 FROM agent_minutes m WHERE m.host=r.host AND m.waits_for_tests
    AND m.minute=(SELECT max(minute) FROM host_minutes WHERE host=r.host)
    AND m.agent_id IN (SELECT id FROM members)
- UNION ALL SELECT 1 FROM commands sent WHERE sent.host=r.host AND sent.kind IN ('send_message','continue_email')
+ UNION ALL (SELECT 1 FROM commands sent WHERE sent.host=r.host AND sent.kind IN ('send_message','continue_email')
    AND (sent.sent_at IS NOT NULL OR sent.status='succeeded')
    AND sent.finished_at >= (SELECT report_received_at FROM hosts WHERE name=r.host)
    AND sent.args->>'agentId' IN (SELECT id FROM members)`
 
+// Only one send since the report is needed. Look back from the newest
+// using commands_recent_sends instead of scanning the host's history.
+const newestSendSQL = ` ORDER BY sent.finished_at DESC LIMIT 1))`
+
 // Every completed send keeps the place until another report. A failed
 // delivery is not enough evidence to send a new wake without admission.
-const runWorkSQL = workOrRecentSendSQL + `)`
-const knownWorkSQL = workOrRecentSendSQL + ` AND sent.status='succeeded')`
+const runWorkSQL = workOrRecentSendSQL + newestSendSQL
+const knownWorkSQL = workOrRecentSendSQL + ` AND sent.status='succeeded'` + newestSendSQL
 
 const releasedSQL = `CASE WHEN ` + runWaitsSQL + ` THEN ` + idleWaiterSQL + ` ELSE false END`
 
