@@ -927,26 +927,43 @@ func (sp *slotPool) initSlot(ctx context.Context, id int32, name, role, pass str
 	}
 
 	sp.adminMu.Lock()
-	admin, err := sp.adminConnLocked(ctx)
+	firstForProcess := len(sp.made) == 0
+	if firstForProcess {
+		// Reserve the process's single urgent slot before releasing adminMu so only one
+		// concurrent test can dip into the reserve when the disk is tight.
+		sp.made[name] = true
+	}
+	sp.adminMu.Unlock()
+
+	// Use a dedicated connection for template cloning so parallel tests copy databases side by side
+	// instead of serializing on adminMu; withRoom's advisory promises guard disk space across them.
+	copyConn, err := pgx.Connect(ctx, sp.base)
 	if err == nil {
-		dropStaleVersions(ctx, admin, sp.hash)
-		err = sp.withTemplateLocked(ctx, admin, func() error {
-			err := sp.withRoom(ctx, admin, urgent || len(sp.made) == 0, func() error {
-				_, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+
+		defer copyConn.Close(context.Background())
+		dropStaleVersions(ctx, copyConn, sp.hash)
+		err = sp.withTemplateLocked(ctx, copyConn, func() error {
+			err := sp.withRoom(ctx, copyConn, urgent || firstForProcess, func() error {
+				_, err := copyConn.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+
 					" TEMPLATE "+pgx.Identifier{sp.tmplName}.Sanitize()+" STRATEGY FILE_COPY")
 				if err == nil {
+					sp.adminMu.Lock()
 					sp.made[name] = true
+					sp.adminMu.Unlock()
 				}
 				return err
 			})
 			if outOfSpace(err) && !errors.As(err, new(noRoom)) { // makeRoom has tidied already
-				dropUnheld(ctx, admin) // for the next try
+				dropUnheld(ctx, copyConn) // for the next try
 			}
 			return err
 		})
 	}
-	sp.adminMu.Unlock()
 	if err != nil {
+		if firstForProcess {
+			sp.adminMu.Lock()
+			delete(sp.made, name)
+			sp.adminMu.Unlock()
+		}
 		return nil, err
 	}
 

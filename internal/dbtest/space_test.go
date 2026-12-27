@@ -199,10 +199,11 @@ func TestRunsOfSeveralVersionsShareADiskTooSmallForAll(t *testing.T) {
 // they race for the slots, with several for the templates too, whose size only shows once migrated.
 func TestProcessesThatLookAtOnceDoNotTakeTheSameRoom(t *testing.T) {
 	t.Parallel()
-	base, _ := smallServer(t)
 	const processes, fits = 5, 4 // how many databases fit, templates included
 	for name, versions := range map[string]int{"one version": 1, "a version each": processes} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base, _ := smallServer(t)
 			count := func(ctx context.Context, c *pgx.Conn) (n int64, err error) {
 				err = c.QueryRow(ctx, `SELECT count(*) FROM pg_database
 					WHERE datname ~ '^(s|tmpl)_' AND datname !~ '_build$'`).Scan(&n)

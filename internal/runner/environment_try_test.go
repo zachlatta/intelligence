@@ -718,35 +718,38 @@ func TestATrysStatusThatIsNoFile(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			for _, how := range []string{"limit", "removal"} {
-				g := newTryRig(t, map[string]string{})
-				if how == "limit" {
-					g.srv.mu.Lock()
-					g.srv.tryTime = 4
-					g.srv.mu.Unlock()
-				}
-				commit := g.commit(t, map[string]string{EnvironmentFile: "version: 1\nsetup: [sh ./spoil]\n", "spoil": spoil + "\ntouch $HOME/began\nsleep 60\n"})
-				end := askLater(g, commit)
-				waitFor(t, "spoiled status", func() bool { return exists(filepath.Join(g.dir, tryDirName, "work", "home", "began")) })
-				if _, err := ReadStatus(filepath.Join(g.dir, tryDirName, "io")); err == nil {
-					t.Error("the host read it")
-				}
-				if how == "removal" {
-					time.Sleep(300 * time.Millisecond) // the host has met it by now
-					began := time.Now()
-					if _, err := g.m.Remove(t.Context(), startRun, false); err != nil {
-						t.Fatal(err)
+				t.Run(how, func(t *testing.T) {
+					t.Parallel()
+					g := newTryRig(t, map[string]string{})
+					if how == "limit" {
+						g.srv.mu.Lock()
+						g.srv.tryTime = 4
+						g.srv.mu.Unlock()
 					}
-					if took := time.Since(began); took > 30*time.Second {
-						t.Errorf("the removal took %s", took)
+					commit := g.commit(t, map[string]string{EnvironmentFile: "version: 1\nsetup: [sh ./spoil]\n", "spoil": spoil + "\ntouch $HOME/began\nsleep 60\n"})
+					end := askLater(g, commit)
+					waitFor(t, "spoiled status", func() bool { return exists(filepath.Join(g.dir, tryDirName, "work", "home", "began")) })
+					if _, err := ReadStatus(filepath.Join(g.dir, tryDirName, "io")); err == nil {
+						t.Error("the host read it")
 					}
-				}
-				if res := <-end; res != nil && res.Result == TryPassed {
-					t.Errorf("%+v", res)
-				}
-				g.assertGone(t)
-				if got := g.srv.tried()[0].Result; got != TryFailed && got != TryInterrupted {
-					t.Errorf("recorded %q", got)
-				}
+					if how == "removal" {
+						time.Sleep(300 * time.Millisecond) // the host has met it by now
+						began := time.Now()
+						if _, err := g.m.Remove(t.Context(), startRun, false); err != nil {
+							t.Fatal(err)
+						}
+						if took := time.Since(began); took > 30*time.Second {
+							t.Errorf("the removal took %s", took)
+						}
+					}
+					if res := <-end; res != nil && res.Result == TryPassed {
+						t.Errorf("%+v", res)
+					}
+					g.assertGone(t)
+					if got := g.srv.tried()[0].Result; got != TryFailed && got != TryInterrupted {
+						t.Errorf("recorded %q", got)
+					}
+				})
 			}
 		})
 	}

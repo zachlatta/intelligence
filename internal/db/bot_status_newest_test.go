@@ -31,10 +31,20 @@ func addMessages(t *testing.T, d dbtest.DB, each int) {
 			SELECT 1, h.bot_id, h.id, CASE WHEN n %% 2 = 0 THEN 'bot' ELSE 'user' END, CASE WHEN n %% 2 = 0 THEN 'bot' ELSE 'owner' END, 'x', repeat('Example words. ', 30)
 			FROM generate_series(1, %d) n, bot_threads h ORDER BY h.topic_id IS NOT NULL, n`, each/3),
 		// a reply and what it answers go with a turn of theirs
-		`WITH t AS (INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, replied, trigger_message_id, finished_at)
-				SELECT 1, bot_id, thread_id, 'message', 'succeeded', 'ann-host', true, id, now() FROM bot_messages WHERE role = 'user' AND turn_id IS NULL RETURNING id, thread_id, trigger_message_id)
-			UPDATE bot_messages m SET turn_id = t.id FROM t WHERE m.thread_id = t.thread_id
-				AND m.id IN (t.trigger_message_id, (SELECT min(r.id) FROM bot_messages r WHERE r.thread_id = t.thread_id AND r.id > t.trigger_message_id))`,
+		`WITH paired AS (
+				SELECT id, thread_id, role, lead(id) OVER (PARTITION BY thread_id ORDER BY id) AS reply_id
+				FROM bot_messages WHERE turn_id IS NULL
+			),
+			t AS (INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, replied, trigger_message_id, finished_at)
+				SELECT 1, m.bot_id, m.thread_id, 'message', 'succeeded', 'ann-host', true, m.id, now()
+				FROM bot_messages m JOIN paired p ON p.id = m.id WHERE p.role = 'user'
+				RETURNING id, thread_id, trigger_message_id),
+			targets AS (
+				SELECT t.id AS turn_id, t.trigger_message_id AS msg_id FROM t
+				UNION ALL
+				SELECT t.id AS turn_id, p.reply_id AS msg_id FROM t JOIN paired p ON p.id = t.trigger_message_id WHERE p.reply_id IS NOT NULL
+			)
+			UPDATE bot_messages m SET turn_id = targets.turn_id FROM targets WHERE m.id = targets.msg_id`,
 		`INSERT INTO bot_reads (account_id, bot_id, last_read_message_id) SELECT 1, bot_id, max(id) FROM bot_messages GROUP BY bot_id
 			ON CONFLICT (account_id, bot_id) DO UPDATE SET last_read_message_id = excluded.last_read_message_id`,
 		`ANALYZE`,
