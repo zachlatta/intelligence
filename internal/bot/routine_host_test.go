@@ -87,6 +87,9 @@ func (f *engineFixture) serve(host string) {
 		if err != nil {
 			f.t.Fatal(err)
 		}
+		if len(list) == 0 {
+			return
+		}
 		for _, c := range list {
 			switch c.Kind {
 			case hostclient.BotGateRunKind:
@@ -106,9 +109,6 @@ func (f *engineFixture) serve(host string) {
 			}
 		}
 		f.pass()
-		if len(list) == 0 {
-			return
-		}
 	}
 }
 
@@ -962,14 +962,18 @@ func TestTheGateOfARoutineOnItsOwnHost(t *testing.T) {
 		t.Helper()
 		f.clock.Add(30 * time.Minute)
 		f.pass()
-		cs := f.commands(hostclient.BotGateRunKind)
-		c := cs[len(cs)-1]
-		if c.Host != attic || c.ID == last {
-			t.Fatalf("the gate went to %q (%s after %s)", c.Host, c.ID, last)
+		var id, host string
+		var args json.RawMessage
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT id::text, host, args FROM commands WHERE kind = $1 ORDER BY created_at DESC, id DESC LIMIT 1`,
+			hostclient.BotGateRunKind).Scan(&id, &host, &args); err != nil {
+			t.Fatal(err)
 		}
-		last = c.ID
+		if host != attic || id == last {
+			t.Fatalf("the gate went to %q (%s after %s)", host, id, last)
+		}
+		last = id
 		var a hostclient.BotGateRunArgs
-		if err := json.Unmarshal(c.Args, &a); err != nil {
+		if err := json.Unmarshal(args, &a); err != nil {
 			t.Fatal(err)
 		}
 		if a.LaneID != r.ID {

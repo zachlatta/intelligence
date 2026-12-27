@@ -17,12 +17,23 @@ func (f *engineFixture) allDay(slug string) {
 	f.exec(`UPDATE bots SET quiet_hours = '{"start": "00:00", "end": "23:59", "tz": "UTC"}' WHERE slug = $1`, slug)
 }
 
-// failFor has every start and gate refused for d, passing each minute.
+// failFor has every start and gate refused for d, stepping by 1 minute near either end of d
+// (first and last 10 minutes) and by 5 minutes across long unchecked stretches in between.
 func (f *engineFixture) failFor(d time.Duration) {
 	f.t.Helper()
-	for end := f.clock.Now().Add(d); f.clock.Now().Before(end); {
+	start := f.clock.Now()
+	end := start.Add(d)
+	for f.clock.Now().Before(end) {
 		f.refuseAll()
-		f.clock.Add(time.Minute)
+		now := f.clock.Now()
+		step := time.Minute
+		if now.Sub(start) >= 10*time.Minute && end.Sub(now) > 10*time.Minute {
+			step = min(5*time.Minute, end.Sub(now)-10*time.Minute)
+			if step < time.Minute {
+				step = time.Minute
+			}
+		}
+		f.clock.Add(min(step, end.Sub(now)))
 		f.pass()
 	}
 	f.refuseAll()
@@ -30,15 +41,30 @@ func (f *engineFixture) failFor(d time.Duration) {
 
 func (f *engineFixture) refuseAll() {
 	f.t.Helper()
-	for f.count(`SELECT count(*) FROM bot_turns WHERE status = 'starting'`) > 0 {
-		f.refuse(noEnv)
-	}
-	for f.count(`SELECT count(*) FROM bot_routine_firings WHERE status = 'gating'`) > 0 {
-		var id string
-		if err := f.d.Owner.QueryRow(f.ctx, `SELECT gate_command_id::text FROM bot_routine_firings WHERE status = 'gating' LIMIT 1`).Scan(&id); err != nil {
+	for {
+		rows, err := f.d.Owner.Query(f.ctx, `
+			SELECT 'turn', start_command_id::text FROM bot_turns WHERE status = 'starting' AND start_command_id IS NOT NULL
+			UNION ALL
+			SELECT 'gate', gate_command_id::text FROM bot_routine_firings WHERE status = 'gating' AND gate_command_id IS NOT NULL`)
+		if err != nil {
 			f.t.Fatal(err)
 		}
-		f.finish(id, hostclient.CommandFailed, nil, "not connected")
+		type item struct{ Kind, ID string }
+		items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[item])
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if len(items) == 0 {
+			return
+		}
+		for _, it := range items {
+			if it.Kind == "turn" {
+				f.exec(`UPDATE commands SET sent_at = $2, attempts = 1 WHERE id = $1`, it.ID, f.clock.Now())
+				f.finish(it.ID, hostclient.CommandFailed, hostclient.CommandResult{WorkspaceID: "wks-bot", NotStarted: true}, noEnv)
+			} else {
+				f.finish(it.ID, hostclient.CommandFailed, nil, "not connected")
+			}
+		}
 	}
 }
 
@@ -784,8 +810,8 @@ func TestATurnBehindOneThatWorksIsNotAlerted(t *testing.T) {
 					t.Fatalf("%d turns are delayed while the other starts", n)
 				}
 				f.run(works, "agent-works")
-				for range 60 {
-					f.clock.Add(time.Minute)
+				for range 12 {
+					f.clock.Add(5 * time.Minute)
 					f.pass()
 				}
 				f.alerts(0, "while the other works")
@@ -839,8 +865,8 @@ func TestTwoTurnsThatRecoverAlertNoMore(t *testing.T) {
 				f.pass()
 				f.run(id, fmt.Sprintf("agent-%d", i))
 				f.exec(`UPDATE bot_turns SET start_retry_at = NULL WHERE status = 'queued'`)
-				for range 40 {
-					f.clock.Add(time.Minute)
+				for range 8 {
+					f.clock.Add(5 * time.Minute)
 					f.pass()
 				}
 				f.end(id, nil)

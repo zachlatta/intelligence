@@ -412,6 +412,7 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 	t.Parallel()
 
 	t.Run("retried turn reply sends bot_reply", func(t *testing.T) {
+		t.Parallel()
 		f := newEngineFixture(t)
 		id := f.failThenRetry()
 		c := f.commands(hostclient.BotTurnStartKind)
@@ -430,6 +431,7 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 	})
 
 	t.Run("retried turn may call bot notify", func(t *testing.T) {
+		t.Parallel()
 		f := newEngineFixture(t)
 		id := f.failThenRetry()
 		c := f.commands(hostclient.BotTurnStartKind)
@@ -441,6 +443,7 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 	})
 
 	t.Run("retried turn still retries temporary start refusal", func(t *testing.T) {
+		t.Parallel()
 		f := newEngineFixture(t)
 		id := f.failThenRetry()
 		f.refuse(noEnv)
@@ -452,6 +455,7 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 	})
 
 	t.Run("failure after Retry of 10-minute-alerted turn notifies again", func(t *testing.T) {
+		t.Parallel()
 		f := newEngineFixture(t)
 		f.bot(f.ann, "chief")
 		m := f.post("chief", "Book it.")
@@ -473,6 +477,7 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 	})
 
 	t.Run("late-start revival still sends bot_reply and allows bot notify", func(t *testing.T) {
+		t.Parallel()
 		f := newEngineFixture(t)
 		f.bot(f.ann, "chief")
 		m := f.post("chief", "Pay the invoice.")
