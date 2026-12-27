@@ -60,6 +60,17 @@
     }, ARRIVE_MS - age + 50);
   }
 
+  // internal/web/ts/lib/offline_clear.ts
+  var SHELL_CACHE = "intelligence-shell-v1";
+
+  // internal/web/ts/bots_next/attachments.ts
+  var MAX_FILE = 4 * 1024 * 1024;
+  var MAX_TOTAL = 8 * 1024 * 1024;
+  var previews = new Map;
+
+  // internal/web/ts/bots_next/outbox.ts
+  var EXPIRE_MS = 12 * 60 * 60 * 1000;
+
   // internal/web/ts/bots_next/memory.ts
   var PREFIX = "bots-next:";
   function browserStore(s) {
@@ -113,9 +124,6 @@
       this.store.write("scroll", [...this.byThread]);
     }
   }
-
-  // internal/web/ts/lib/offline_clear.ts
-  var SHELL_CACHE = "intelligence-shell-v1";
 
   // internal/web/ts/bots_next/boot.ts
   var BOOT = {
@@ -183,6 +191,7 @@
     sender: "",
     goalTitle: "",
     goalStatus: "",
+    runningGoals: [],
     openGoals: 0,
     waiting: null,
     waitingGoals: 0,
@@ -285,6 +294,7 @@
       ...b,
       label: b.archived ? "Archived" : b.status === "paused" ? "Paused" : "Idle",
       goalStatus: "",
+      runningGoals: [],
       waiting: null,
       waitingGoals: 0
     };
