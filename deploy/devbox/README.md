@@ -421,7 +421,9 @@ server refuses to start with any other value.
   ago. The server reads them again in the background every 4 minutes, and at once when a listing turns
   out to be sold, so a quote does not wait for Hetzner: about 15 requests an hour, of the 500 Hetzner
   documents as that request's limit. While that fails it tries again after 30 seconds, then up to 4
-  minutes, and a quote that finds no fresh listings reads them itself. It keeps hourly-billed
+  minutes, and a quote that finds no fresh listings reads them itself. When Hetzner refuses the login
+  (401 or 403) the background reading waits 10 minutes instead, even when a listing sells: Hetzner
+  blocks an address that goes on trying, which would stop orders and cancellations too. It keeps hourly-billed
   NVMe listings without a setup fee, in an allowed location (default `fsn1`, `nbg1`, `hel1`), with
   enough RAM (and a 32 GiB floor) and threads, at or under the price ceiling (default $2.50 / 8 h =
   $0.3125/h). Prices are Robot's euros, the with-VAT figure, at `DEVBOXES_EUR_USD` (default 1.20,

@@ -146,6 +146,10 @@ const marketRefreshEvery = 4 * time.Minute
 // marketClearedGap is the least time between two readings WatchMarket makes because a listing sold.
 const marketClearedGap = 10 * time.Second
 
+// marketRefusedWait is how long WatchMarket leaves Hetzner alone after it refuses the login (401 or
+// 403). Hetzner blocks an address that goes on trying, and orders and cancellations use the same one.
+const marketRefusedWait = 10 * time.Minute
+
 // marketFetch is one read of the auction that concurrent quotes share.
 type marketFetch struct {
 	done     chan struct{}
@@ -382,8 +386,9 @@ func (p *RobotProvider) invalidateMarketCache() {
 
 // WatchMarket reads the auction every MarketEvery, and at once when a sold listing cleared what was
 // kept, until ctx ends, so that a quote does not wait for Hetzner. While a reading fails it tries
-// again, sooner at first; quotes meanwhile use the last listings until those are marketCacheTTL old,
-// then read the auction themselves.
+// again, sooner at first, but not for marketRefusedWait, whatever sells, once Hetzner refuses the
+// login; quotes meanwhile use the last listings until those are marketCacheTTL old, then read the
+// auction themselves.
 func (p *RobotProvider) WatchMarket(ctx context.Context) {
 	cleared := make(chan struct{}, 1)
 	p.marketMu.Lock()
@@ -407,6 +412,14 @@ func (p *RobotProvider) WatchMarket(ctx context.Context) {
 		next := every
 		if err := p.refreshMarket(ctx); err == nil {
 			retry = every / 8
+		} else if isRobotCode(err, http.StatusUnauthorized) || isRobotCode(err, http.StatusForbidden) {
+			p.logf("devbox: Hetzner refused the login reading the auction in the background, trying again in %s: %v", marketRefusedWait, err)
+			pause(marketRefusedWait, nil)
+			select {
+			case <-cleared: // the next reading is after that sale
+			default:
+			}
+			continue
 		} else if ctx.Err() == nil {
 			next, retry = retry, min(2*retry, every)
 			p.logf("devbox: could not read the auction in the background, trying again in %s: %v", next, err)

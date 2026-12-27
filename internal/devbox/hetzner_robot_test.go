@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -1660,6 +1662,120 @@ func TestQuotesReadTheAuctionThemselvesWhenTheWatchFails(t *testing.T) {
 	if err := w.quote(t); err != nil {
 		t.Errorf("from what is kept: %v", err)
 	}
+}
+
+// marketAnswers is Hetzner's auction in memory: it answers each reading with the next status (200
+// once they run out) and keeps when it was asked.
+type marketAnswers struct {
+	mu       sync.Mutex
+	start    time.Time
+	statuses []int
+	asked    []time.Duration // since start
+}
+
+func (m *marketAnswers) RoundTrip(r *http.Request) (*http.Response, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	status := http.StatusOK
+	if n := len(m.asked); n < len(m.statuses) {
+		status = m.statuses[n]
+	}
+	m.asked = append(m.asked, time.Since(m.start))
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("[]")), Request: r}, nil
+}
+
+func (m *marketAnswers) times() []time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.asked)
+}
+
+// watchAnswers watches an auction that answers with statuses, on the test bubble's clock.
+func watchAnswers(t *testing.T, statuses ...int) (p *devbox.RobotProvider, m *marketAnswers, stop func(), done chan struct{}) {
+	t.Helper()
+	m = &marketAnswers{start: time.Now(), statuses: statuses}
+	p = &devbox.RobotProvider{
+		Robot: &devbox.RobotClient{BaseURL: "http://robot.test", User: robotUser, Password: robotPass, HTTP: &http.Client{Transport: m}},
+		Logf:  func(string, ...any) {},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done = make(chan struct{})
+	go func() { p.WatchMarket(ctx); close(done) }()
+	synctest.Wait()
+	return p, m, cancel, done
+}
+
+// Hetzner blocks an address that goes on using a login it refuses, and orders and cancellations come
+// from the same address. So after a 401 or 403 the watch leaves Hetzner alone for ten minutes, even
+// when a sale clears the listings; then it goes on as before.
+func TestTheAuctionWatchWaitsTenMinutesWhenHetznerRefusesTheLogin(t *testing.T) {
+	t.Parallel()
+	for _, refused := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(strconv.Itoa(refused), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				p, m, stop, done := watchAnswers(t, refused, refused, http.StatusOK, http.StatusInternalServerError)
+				for minute := 1; minute < 20; minute++ {
+					time.Sleep(time.Minute)
+					if minute != 10 { // when the watch asks again
+						p.ClearMarket()
+					}
+					synctest.Wait()
+				}
+				time.Sleep(6 * time.Minute)
+				stop()
+				<-done
+				want := []time.Duration{0, 10 * time.Minute, // refused twice
+					20 * time.Minute,                // read, and one reading does for the sales meanwhile
+					24 * time.Minute,                // the usual interval; a failure of another kind
+					24*time.Minute + 30*time.Second} // is tried again as soon as ever
+				if got := m.times(); !slices.Equal(got, want) {
+					t.Errorf("asked Hetzner at %v, want %v", got, want)
+				}
+			})
+		})
+	}
+}
+
+// The wait after a refused login ends at once with the watch.
+func TestTheAuctionWatchStopsWhileHetznerRefusesTheLogin(t *testing.T) {
+	t.Parallel()
+	for _, refused := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(strconv.Itoa(refused), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				_, m, stop, done := watchAnswers(t, refused)
+				time.Sleep(5 * time.Minute)
+				stopped := time.Now()
+				stop()
+				<-done
+				if waited := time.Since(stopped); waited != 0 {
+					t.Errorf("stopped after %s", waited)
+				}
+				if got := m.times(); len(got) != 1 {
+					t.Errorf("asked Hetzner at %v, want once", got)
+				}
+			})
+		})
+	}
+}
+
+// Any other failure is tried again after 30 seconds, then ever later up to the usual interval, and
+// at once when a sale clears the listings.
+func TestTheAuctionWatchTriesOtherFailuresAgainSoon(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p, m, stop, done := watchAnswers(t, slices.Repeat([]int{http.StatusInternalServerError}, 7)...)
+		time.Sleep(12 * time.Minute)
+		p.ClearMarket()
+		synctest.Wait()
+		stop()
+		<-done
+		want := []time.Duration{0, 30 * time.Second, 90 * time.Second, 210 * time.Second, 450 * time.Second, 690 * time.Second, 12 * time.Minute}
+		if got := m.times(); !slices.Equal(got, want) {
+			t.Errorf("asked Hetzner at %v, want %v", got, want)
+		}
+	})
 }
 
 // The reconciler watches its providers' markets while it runs, and stops with them.

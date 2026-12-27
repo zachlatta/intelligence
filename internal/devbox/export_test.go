@@ -8,3 +8,6 @@ func (p *RobotProvider) HoldsKey(providerID string) bool {
 }
 
 var StillWritingTx = stillWritingTx
+
+// ClearMarket drops the auction listings kept, as a sale does.
+func (p *RobotProvider) ClearMarket() { p.invalidateMarketCache() }
