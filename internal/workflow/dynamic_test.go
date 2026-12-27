@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -147,6 +148,67 @@ func TestABurstDoesNotPassOnOneReading(t *testing.T) {
 		if due := d.dueCores(hostRun{ID: "x", Workflow: "build", Active: true, Cores: using}); due != want {
 			t.Errorf("a run using %.1f of 2.5 cores is charged %.1f more, want %.1f", using, due, want)
 		}
+	}
+}
+
+// Measured-light runs pass the CPU and load levels of a busy host, but not all on one reading: there
+// one starts at a time. On a calm host they start together until the limits are reached.
+func TestABurstOfLightRunsDoesNotPassOnOneReading(t *testing.T) {
+	t.Parallel()
+	burst := func(c *capacity) (n int, why string) {
+		for range 200 {
+			k := candidate{ID: "k", Memory: testGiB / 4, Workflow: "small-job"}
+			if why = decide(*c, k); why != "" {
+				return n, why
+			}
+			c.runs = append(c.runs, hostRun{ID: fmt.Sprint("light-", n), Workflow: k.Workflow, Active: true, Starting: true, Reserving: true, Estimate: k.Memory})
+			n++
+		}
+		return n, ""
+	}
+	busy := func(change func(*recentMinute)) []recentMinute {
+		ms := calmMinutes(1, 1)
+		for i := range ms {
+			change(&ms[i])
+		}
+		return ms
+	}
+	for name, tc := range map[string]struct {
+		ms   []recentMinute
+		want int
+		why  string
+	}{
+		"CPU pressure at its stop":    {calmMinutes(60, 60), 1, "CPU pressure 60% now"},
+		"CPU pressure between levels": {calmMinutes(18, 18), 1, "CPU pressure 18% now"},
+		"load at its stop":            {busy(func(m *recentMinute) { m.Load1 = 48 * 2 }), 1, "load"},
+		"CPU past its limit":          {busy(func(m *recentMinute) { m.CPU = ptrFloat(95) }), 1, "limits on CPU"},
+		// 20% busy, and 0.2 of 48 CPUs each beside the 0.5 the run going may yet use: up to the limit
+		// of 85%.
+		"calm": {calmMinutes(1, 1), 153, "limits on CPU"},
+	} {
+		c := dynamicHost(nil, tc.ms)
+		n, why := burst(&c)
+		if n != tc.want || !strings.Contains(why, tc.why) || !strings.Contains(why, "measured-light runs start one at a time") {
+			t.Errorf("%s: %d started on one reading, want %d; the next waits because %q", name, n, tc.want, why)
+		}
+		for i := 1; i < len(c.runs); i++ {
+			c.runs[i].Starting, c.runs[i].Reserving = false, false
+		}
+		if why := decide(c, measuredRun); why != "" {
+			t.Errorf("%s: a minute shows them, and the next still waits: %s", name, why)
+		}
+	}
+	// Another kind of run that is starting does not hold a light one.
+	c := dynamicHost(nil, calmMinutes(60, 60))
+	c.runs = append(c.runs, hostRun{ID: "build", Workflow: "build", Active: true, Starting: true, Estimate: testGiB})
+	if why := decide(c, measuredRun); why != "" {
+		t.Errorf("beside a build that is starting: %s", why)
+	}
+	// Switched off, nothing holds them, as before.
+	c = dynamicHost(nil, calmMinutes(60, 60))
+	c.limits.DynamicAdmission = false
+	if n, why := burst(&c); n != 200 {
+		t.Errorf("switched off, %d started, and the next waits: %s", n, why)
 	}
 }
 

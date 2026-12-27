@@ -821,6 +821,9 @@ func (c *capacity) fitsStatic(k candidate, alone bool) (blockReason, admitReason
 			why = append(why, fmt.Sprintf("load %.2f per CPU now, about %.2f with %s (%s)", per, load, p.with, suffix))
 		}
 	}
+	if c.dynamic && len(passed) > 0 && c.lightStarting(k, alone) {
+		why = append(why, "at the limits on "+strings.Join(passed, " and ")+", so "+lightInTurn)
+	}
 	if len(why) == 0 {
 		if len(passed) > 0 {
 			return "", fmt.Sprintf("measured light (%.2f cores p95) past default limits on %s; %s",

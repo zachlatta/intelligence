@@ -6918,7 +6918,8 @@ starts. While it is off, the default, every run starts and waits as before.
   the static check and that cap decide, both ways, until someone removes the cap. The other overrides
   hold in both checks.
 - **Unchanged:** the queue's order. Runs started by hand or of immediate priority go first and pass
-  this check. A measured-light run passes its CPU and load levels, not those of memory.
+  this check. A measured-light run passes its CPU and load levels, not those of memory; on a host at
+  such a level or limit they start one at a time, each once a minute shows the one before it.
 - **The score** (0 to 100) is the room left on the host with the run on it, by the tightest of these
   readings; 0 is a stop. With the check on, a run that nobody named a machine for goes to the one with
   the best score.

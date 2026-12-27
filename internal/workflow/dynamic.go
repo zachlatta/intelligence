@@ -217,18 +217,20 @@ func (c *capacity) strained(k candidate, alone bool) string {
 	if c.short {
 		return fmt.Sprintf("short of memory (programs have been waiting for it, or swap has grown fast), so no run starts until %d minutes pass without that", pressureClear)
 	}
-	cores, measured := c.cores[k.Workflow]
-	light := measured && cores <= lightCores
+	light := c.light(k.Workflow)
 	starting := false
 	for _, r := range c.runs {
 		starting = starting || r.ID != k.ID && r.Starting && !(alone && k.ID != "" && !r.before(k))
 	}
 	easing := ""
 	for _, s := range c.signals {
+		now := fmt.Sprintf(s.words, s.now)
 		if light && !s.memory && !s.own {
+			if (s.closed || s.now >= s.resume) && c.lightStarting(k, alone) {
+				return now + " now, so " + lightInTurn
+			}
 			continue
 		}
-		now := fmt.Sprintf(s.words, s.now)
 		if s.closed {
 			return fmt.Sprintf("%s now (starts stop at %s, and go on after %d minutes under %s)", now, s.level(s.stop), resumeMinutes, s.level(s.resume))
 		}
@@ -237,6 +239,27 @@ func (c *capacity) strained(k candidate, alone bool) string {
 		}
 	}
 	return easing
+}
+
+// light says whether workflow is measured light.
+func (c *capacity) light(workflow string) bool {
+	cores, measured := c.cores[workflow]
+	return measured && cores <= lightCores
+}
+
+// lightInTurn is why a measured-light run waits on a busy host, where it may pass the levels and
+// limits of CPU and load: many at once would all pass on the one reading that shows none of them.
+const lightInTurn = "measured-light runs start one at a time, and one has just started"
+
+// lightStarting says whether a measured-light run other than k has started that no minute shows yet.
+// With alone, only runs before k count (see fits).
+func (c *capacity) lightStarting(k candidate, alone bool) bool {
+	for _, r := range c.runs {
+		if r.ID != k.ID && r.Starting && c.light(r.Workflow) && !(alone && k.ID != "" && !r.before(k)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s signal) level(v float64) string {
