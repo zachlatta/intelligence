@@ -6904,12 +6904,13 @@ starts. While it is off, the default, every run starts and waits as before.
   Programs waiting for memory and swap that grows fast stop them too, as for heavy starts (above).
   Between the two levels of CPU pressure or load, runs start one at a time, each once a minute shows
   the one before it. With no run going none of this holds a run. The levels are read from the last 30
-  minutes of `host_minutes` at each decision, so a restart changes nothing.
+  minutes of `host_minutes` at each decision, so a restart changes nothing, and a stop also ends once
+  none of those minutes is at its first level.
 - **Runs that come together do not pass on one reading.** Each run is charged what its workflow is
   measured to use until a minute can show it, and then what it does not use now, until it ends: a
   run that is quiet now builds and tests later, whatever its age. A workflow without history is charged what
-  the runs going on the host use on average now, at least one CPU. The limits on CPU, load, memory and
-  disk hold on that sum.
+  the runs going on the host use on average now, at least one CPU, or a tenth of the host's CPUs while no
+  such run can be measured. The limits on CPU, load, memory and disk hold on that sum.
 - **A host that reports no pressure** (macOS) is stopped by its CPU use (85%, on again under 75%) and by
   a load of 1.0 per CPU instead, and by its memory and swap.
 - **Without a fresh reading** (none, an old one, or one that lacks its CPU or the pressure the host
@@ -6922,7 +6923,7 @@ starts. While it is off, the default, every run starts and waits as before.
   such a level or limit they start one at a time, each once a minute shows the one before it.
 - **The score** (0 to 100) is the room left on the host with the run on it, by the tightest of these
   readings; 0 is a stop. With the check on, a run that nobody named a machine for goes to the one with
-  the best score.
+  the best score, when every machine that can start it now has one.
 
 `admission_checks` has what each check says of a run, why, and what they read: a row each time a run
 starts or goes on, and for one that waits a row when an answer changes. V2 runs, which the pool

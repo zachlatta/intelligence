@@ -1018,7 +1018,6 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		if withoutEnvironmentFrom(ctx) {
 			return bad("withoutEnvironment is for V2 runs: only those start with a repository's environment")
 		}
-		ctx := withCPUReads(ctx)
 		host = d.Host
 		auto := chosen == HostAuto
 		hostChosen := !auto && chosen != "" && chosen != d.Host
