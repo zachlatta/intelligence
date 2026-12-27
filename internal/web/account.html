@@ -29,7 +29,7 @@
 
 <h2 class="section-title" id="hosts">Hosts</h2>
 {{if .Hosts}}<div class="card"><div class="table-wrap"><table class="table">
-  <thead><tr><th>Host</th><th>Status</th><th title="A host that comes and goes, such as a laptop: it gets new work only while it is up and reporting">Comes and goes</th><th title="Bots may run their turns on it. A turn carries the bot's private files and chats, so it goes to no other host, even when no host with this ticked is up">Bot turns</th><th>Joined</th><th>Key last used</th><th></th></tr></thead>
+  <thead><tr><th>Host</th><th>Status</th><th title="A host that comes and goes, such as a laptop: it gets new work only while it is up and reporting">Comes and goes</th><th title="Bots may run their turns on it. A turn carries the bot's private files and chats, so it goes to no other host, even when no host with this ticked is up. Only you, signed in here, or an agent whose approval token may edit bots can tick it; any of your hosts can untick it">Bot turns</th><th>Joined</th><th>Key last used</th><th></th></tr></thead>
   <tbody>{{range .Hosts}}<tr><td><b>{{.Host}}</b></td><td>{{if .Archived}}<span class="dot-label"><span class="dot offline"></span><span class="meta">archived</span></span>{{else if .Intermittent}}<span class="dot-label"><span class="dot {{if eq .Availability "available"}}online{{else}}offline{{end}}"></span>{{if eq .Availability "available"}}available{{else}}<span class="meta">{{.Availability}}</span>{{end}}</span>{{else}}<span class="dot-label"><span class="dot {{if .Online}}online{{else}}offline{{end}}"></span>{{if .Online}}online{{else}}<span class="meta">offline</span>{{end}}</span>{{end}}</td>
     <td><input type="checkbox" class="intermittent" data-intermittent-host="{{.Host}}"{{if .Intermittent}} checked{{end}} aria-label="{{.Host}} comes and goes" title="Comes and goes (a laptop): new work only while it is up and reporting"></td>
     <td><input type="checkbox" class="bot-turns" data-bot-turns-host="{{.Host}}"{{if .BotTurns}} checked{{end}} aria-label="Bots may run on {{.Host}}" title="Bots may run their turns here, with their private files and chats"></td>
@@ -37,6 +37,7 @@
     <td class="actions">{{if .Archived}}<button class="btn ghost sm" type="button" data-unarchive-host="{{.Host}}">Unarchive</button>{{else}}<button class="btn ghost sm" type="button" data-archive-host="{{.Host}}" title="An old host: leave it out of Host monitoring and give it no new work, keeping its key and history">Archive</button>{{end}}
       <button class="btn ghost sm remove" data-host="{{.Host}}" data-chats="{{.Chats}}" data-archived="{{.Archived}}" title="Delete it and everything it reported, saved agent chats included; its key stops working">Remove</button></td></tr>{{end}}</tbody>
 </table></div></div>
+<p class="meta">Bot turns: only you, signed in here, or an agent with an approval token that may edit bots can switch it on. Any of your hosts can switch it off with its own key.</p>
 <p id="hosts-progress" class="progress" role="status"></p>
 <dialog id="remove-host" aria-labelledby="remove-host-title">
   <h2 id="remove-host-title" data-part="title"></h2>

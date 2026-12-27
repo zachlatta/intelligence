@@ -37,7 +37,8 @@ time he allows (README, Agent approval tokens).
                                 --launch-repo (repeatable) asks to launch only in those
                                 repositories. create makes new workflows and non-primary bots.
                                 bot_edit edits any bot (model/model group, runtime, primary, PDW
-                                capabilities, files, routines) and requires --scope all.
+                                capabilities, files, routines), says which hosts bots may run on
+                                (intelligence hosts bot-turns), and requires --scope all.
                                 bot_delete archives/deletes bots and requires --scope all.
                                 bot_unarchive brings archived bots back, which bot_delete does not
                                 allow, and requires --scope all. All asked

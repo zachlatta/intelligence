@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
 // What an agent approval token does to a bot, as agent_approval_token_uses.action records it.
@@ -32,6 +34,8 @@ const (
 	// ActionBotGateTestCommand runs a gate command of the caller's own once: as much as adding a
 	// routine with that gate, so it needs what that needs.
 	ActionBotGateTestCommand = "bot_gate_test_command"
+	// ActionBotHostTurns says whether bots may run on a host (SetHostBotTurns): no one bot's.
+	ActionBotHostTurns = "bot_host_turns"
 	// ActionBotOwnerRulesEdit edits or reverts About you (owner_rules.go). No grant allows it (it is not
 	// in TokenGrants): every bot is told it, so an agent's token never writes it. It names a refused attempt.
 	ActionBotOwnerRulesEdit = "bot_owner_rules_edit"
@@ -41,7 +45,7 @@ const (
 
 // TokenGrants is which token actions (agent_approval_tokens.actions) allow each bot action: making
 // a bot takes create; editing a bot, its files or routines (including the primary bot)
-// takes bot_edit; archiving a bot takes bot_delete and
+// takes bot_edit, and so does saying which hosts bots may run on; archiving a bot takes bot_delete and
 // bringing one back bot_unarchive, neither of which gives the other; talking to it and running its routines takes
 // launch or input, and having it reflect input or bot_edit.
 var TokenGrants = map[string][]string{
@@ -62,6 +66,7 @@ var TokenGrants = map[string][]string{
 	ActionBotReflect:         {"input", "bot_edit"},
 	ActionBotGateTest:        {"launch", "input"},
 	ActionBotGateTestCommand: {"create", "bot_edit"},
+	ActionBotHostTurns:       {"bot_edit"},
 }
 
 // TokenAllows reports whether a token granted actions may do the bot action action.
@@ -97,7 +102,7 @@ func tokenMayChange(actor Actor, b Bot, actions []string) error {
 }
 
 // useTokenWithActions, for an agent's actor, checks under the token's row lock that it is still
-// live and allows action, records the use on botID in agent_approval_token_uses in tx, and returns
+// live and allows action, records the use on botID ("": on no bot) in agent_approval_token_uses in tx, and returns
 // the token's granted actions. For anyone else it does nothing.
 func (s *Store) useTokenWithActions(ctx context.Context, tx pgx.Tx, account int64, actor Actor, action, botID string) ([]string, error) {
 	if actor.TokenID == "" {
@@ -125,7 +130,7 @@ func (s *Store) useTokenWithActions(ctx context.Context, tx pgx.Tx, account int6
 		return nil, forbidden("this agent approval token does not allow %s: it needs %s", action, strings.Join(TokenGrants[action], " or "))
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, bot_id, action, agent_id, at, allowed)
-		VALUES ($1, $2, $3, $4, $5, $6, true)`, actor.TokenID, account, botID, action, cleanAgentID(actor.AgentID), now); err != nil {
+		VALUES ($1, $2, nullif($3, '')::uuid, $4, $5, $6, true)`, actor.TokenID, account, botID, action, cleanAgentID(actor.AgentID), now); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, actor.TokenID, now); err != nil {
@@ -138,6 +143,17 @@ func (s *Store) useTokenWithActions(ctx context.Context, tx pgx.Tx, account int6
 func (s *Store) useToken(ctx context.Context, tx pgx.Tx, account int64, actor Actor, action, botID string) error {
 	_, err := s.useTokenWithActions(ctx, tx, account, actor, action, botID)
 	return err
+}
+
+// SetHostBotTurns says, for actor, whether bots' turns may run on host, one of the account's (fleet.Registry.SetBotTurnsAllowed).
+// The use of an agent's token is recorded with the change.
+func (s *Store) SetHostBotTurns(ctx context.Context, account int64, actor Actor, host string, allowed bool) error {
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		if err := s.useToken(ctx, tx, account, actor, ActionBotHostTurns, ""); err != nil {
+			return err
+		}
+		return fleet.SetBotTurnsAllowedTx(ctx, tx, host, allowed)
+	})
 }
 
 // RecordTokenRefusal records that actor's token was refused action (on the account's bot ref,

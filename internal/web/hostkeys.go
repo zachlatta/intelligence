@@ -12,7 +12,9 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/audit"
+	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // maxEnrollmentWait bounds ?wait= on a host collecting its key.
@@ -126,15 +128,39 @@ func (a *app) setIntermittentRoute() http.HandlerFunc {
 }
 
 // setBotTurnsRoute is POST /api/hosts/{host}/bot-turns {"allowed": true|false}: whether bots' turns, which carry their
-// private files and chats, may run on the host (fleet.Registry.SetBotTurnsAllowed). Who may set it: hostFlagRoute.
+// private files and chats, may run on the host (fleet.Registry.SetBotTurnsAllowed). The owner's signed-in browser and an agent
+// approval token that may edit bots switch it on and off. A host key, any of the account's, only switches it off: with one alone,
+// whoever has a computer could have the bots' files sent there.
 func (a *app) setBotTurnsRoute() http.HandlerFunc {
-	return a.hostFlagRoute("allowed", func(ctx context.Context, host string, on bool) error {
-		if err := a.reg.SetBotTurnsAllowed(ctx, host, on); err != nil {
-			return err
-		}
-		a.botEngine.Kick() // a turn may wait for it
-		return nil
+	set := func(account int64, change func(ctx context.Context, host string, on bool) error) http.HandlerFunc {
+		return a.setHostFlag(account, "allowed", func(ctx context.Context, host string, on bool) error {
+			if err := change(ctx, host, on); err != nil {
+				return err
+			}
+			a.botEngine.Kick() // a turn may wait for it
+			return nil
+		})
+	}
+	withHostKey := a.hostWrite(func(acct accounts.Account, _ string) http.HandlerFunc {
+		return set(acct.ID, func(ctx context.Context, host string, on bool) error {
+			if on {
+				return &bot.Error{Status: http.StatusForbidden, Msg: "only the owner's signed-in browser, or an agent approval token that may edit bots (bot_edit), turns bot turns on for a host: a host key may only turn them off"}
+			}
+			return a.reg.SetBotTurnsAllowed(ctx, host, on)
+		})
 	})
+	asOwner := a.botCaller(bot.ActionBotHostTurns, func(account int64, actor bot.Actor) http.HandlerFunc {
+		return set(account, func(ctx context.Context, host string, on bool) error {
+			return a.bots.SetHostBotTurns(ctx, account, actor, host, on)
+		})
+	})
+	return func(w http.ResponseWriter, r *http.Request) {
+		if raw, ok := bearerOf(r); ok && !strings.HasPrefix(raw, workflow.AgentTokenPrefix) {
+			withHostKey(w, r)
+			return
+		}
+		asOwner(w, r)
+	}
 }
 
 // hostFlagRoute sets a yes or no of a host, given as {"<field>": true|false}. A signed-in browser session sets it (the account page), and
@@ -174,6 +200,10 @@ func (a *app) setHostFlag(account int64, field string, set func(ctx context.Cont
 		err = set(r.Context(), host, *on)
 		if errors.Is(err, fleet.ErrUnknownHost) {
 			http.Error(w, host+" has not reported yet", http.StatusNotFound)
+			return
+		}
+		if refused := (*bot.Error)(nil); errors.As(err, &refused) {
+			botAnswer(w, err)
 			return
 		}
 		if err != nil {

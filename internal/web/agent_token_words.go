@@ -44,12 +44,13 @@ var botActionWords = map[string]string{
 	bot.ActionBotRoutineUpdate:   "change its routines",
 	bot.ActionBotRoutineDelete:   "delete its routines",
 	bot.ActionBotGateTestCommand: "run a gate command of its own once",
+	bot.ActionBotHostTurns:       "say which of your computers bots may run on",
 }
 
 var botActionOrder = []string{
 	bot.ActionBotCreate, bot.ActionBotMessage, bot.ActionBotThread, bot.ActionBotUpdate, bot.ActionBotFilePut, bot.ActionBotFileDelete,
 	bot.ActionBotRoutineCreate, bot.ActionBotRoutineUpdate, bot.ActionBotRoutineDelete, bot.ActionBotRoutineRun,
-	bot.ActionBotTurnCancel, bot.ActionBotTurnRetry, bot.ActionBotReflect, bot.ActionBotGateTest, bot.ActionBotGateTestCommand, bot.ActionBotDelete, bot.ActionBotUnarchive,
+	bot.ActionBotTurnCancel, bot.ActionBotTurnRetry, bot.ActionBotReflect, bot.ActionBotGateTest, bot.ActionBotGateTestCommand, bot.ActionBotHostTurns, bot.ActionBotDelete, bot.ActionBotUnarchive,
 }
 
 // botPowers lists what a token with action may do to a bot, as bot.TokenGrants has it.
@@ -301,6 +302,7 @@ var agentTokenUseWords = map[string]struct{ Did, Try, On string }{
 	bot.ActionBotReflect:         {"Started a look back by", "start a look back by", "bot"},
 	bot.ActionBotGateTest:        {"Tested a gate of", "test a gate of", "bot"},
 	bot.ActionBotGateTestCommand: {"Ran a gate command on", "run a gate command on", "bot"},
+	bot.ActionBotHostTurns:       {"Said whether bots may run on one of your computers", "say whether bots may run on one of your computers", ""},
 	bot.ActionBotOwnerRulesEdit:  {"Changed your standing rules for bots", "change your standing rules for bots", ""},
 	bot.ActionBotOwnerRulesRead:  {"Read your standing rules for bots", "read your standing rules for bots", ""},
 }

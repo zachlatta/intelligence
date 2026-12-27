@@ -556,7 +556,7 @@ const AGENT_TOKEN_ACTIONS: Record<string, string> = {
   "proposal-edit": "Edit a pending proposal’s summary, input, repo, or proposed state as a new revision (resets any prior approval)",
   "proposal-withdraw": "Withdraw any pending proposal in scope (not only its own) with a recorded reason",
   "proposal-approve-privileged": "High risk: also approve proposals that create or change workflows, bots, schedules, secrets, or tokens",
-  bot_edit: "Edit any bot’s model/model group, runtime, primary flag, role, status, notify policy, files and routines (requires scope all)",
+  bot_edit: "Edit any bot’s model/model group, runtime, primary flag, role, status, notify policy, files and routines, and say which computers bots may run on (requires scope all)",
   bot_delete: "Archive/delete any bot (requires scope all)",
   bot_unarchive: "Bring back (unarchive) any archived bot, with its routines (requires scope all)",
 };
@@ -1490,7 +1490,7 @@ function compactRisks(t: Target, d: Row, s: Row): Array<{ danger: boolean; text:
       risks.push({ danger: true, text: "Wide scope: can approve workflow, bot, schedule, secret, and token changes." });
     }
     if (actions.includes("bot_edit")) {
-      risks.push({ danger: true, text: "Wide scope: can edit any bot's model, files, and routines." });
+      risks.push({ danger: true, text: "Wide scope: can edit any bot's model, files, and routines, and let bots run on any of your computers." });
     }
     if (actions.includes("bot_delete")) {
       risks.push({ danger: true, text: "Can delete: may archive or delete any bot." });
