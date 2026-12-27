@@ -19,13 +19,7 @@ const botTurnAgentsMigration = "20261224T1603_bot_turn_agents.sql"
 // column, with its type and place, and the rows they had are the same.
 func TestKeptBotAgentsLeaveTheRecordedViewsAsTheyWere(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
-	if _, err := d.Owner.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, botTurnAgentsMigration)); err != nil {
-		t.Fatalf("previous schema: %v", err)
-	}
+	d := dbtest.NewBeforeMigration(t, botTurnAgentsMigration)
 	conn, err := d.Owner.Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)

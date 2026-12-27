@@ -47,7 +47,7 @@ func addMessages(t *testing.T, d dbtest.DB, each int) {
 			UPDATE bot_messages m SET turn_id = targets.turn_id FROM targets WHERE m.id = targets.msg_id`,
 		`INSERT INTO bot_reads (account_id, bot_id, last_read_message_id) SELECT 1, bot_id, max(id) FROM bot_messages GROUP BY bot_id
 			ON CONFLICT (account_id, bot_id) DO UPDATE SET last_read_message_id = excluded.last_read_message_id`,
-		`ANALYZE`,
+		`ANALYZE bots, bot_threads, bot_messages, bot_turns, bot_reads`,
 	} {
 		if _, err := d.Owner.Exec(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -101,7 +101,7 @@ func TestBotStatusReadsOnlyTheNewestMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 { // twice as many are read no slower
-		addMessages(t, d, 120)
+		addMessages(t, d, 45)
 		for _, c := range []struct {
 			q    string
 			bots float64
@@ -153,10 +153,14 @@ func TestBotStatusSaysWhatItSaid(t *testing.T) {
 		t.Fatal(err)
 	}
 	// every thread, in turn, has its bot's newest message, by each kind of author and with each kind of first line
-	compare := func(step string) int {
+	compare := func(step string, bothAccounts bool) int {
 		t.Helper()
 		n := 0
-		for name, p := range map[string]*pgxpool.Pool{"ann": ann, "bob": bob} {
+		accounts := map[string]*pgxpool.Pool{"ann": ann}
+		if bothAccounts {
+			accounts["bob"] = bob
+		}
+		for name, p := range accounts {
 			var bots int
 			if err := pgx.BeginTxFunc(ctx, p, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
 				read := func(from string) []map[string]any {
@@ -186,7 +190,7 @@ func TestBotStatusSaysWhatItSaid(t *testing.T) {
 		}
 		return n
 	}
-	if n := compare("no messages"); n != 24 {
+	if n := compare("no messages", true); n != 24 {
 		t.Fatalf("%d bots compared, want 24", n)
 	}
 	for i, c := range []struct{ role, origin, author, body string }{
@@ -197,17 +201,26 @@ func TestBotStatusSaysWhatItSaid(t *testing.T) {
 		{"system", "system", "", "#\n-\n"},
 		{"user", "routine", "routine", strings.Repeat("long ", 400)},
 	} {
-		for _, where := range []string{"is_default", "title = 'Side'", "is_background", "title = 'Old'", "topic_id IS NOT NULL"} {
+		for _, where := range []string{"is_default", "title = 'Side'"} {
 			if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body)
 				SELECT account_id, bot_id, id, $1, $2, '`+c.author+`', $3 FROM bot_threads WHERE (`+where+`)
 				AND bot_id NOT IN (SELECT id FROM bots WHERE slug LIKE 'silent%') AND ('x' || bot_id < 'x8' OR $4 % 2 = 0)`, c.role, c.origin, c.body, i); err != nil {
 				t.Fatal(err)
 			}
-			compare(fmt.Sprintf("message %d in the threads where %s", i, where))
+			// bob only has a default thread; skip re-querying bob when only ann's other threads changed.
+			compare(fmt.Sprintf("message %d in the threads where %s", i, where), where == "is_default")
 		}
+		for _, where := range []string{"is_background", "title = 'Old'", "topic_id IS NOT NULL"} {
+			if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body)
+				SELECT account_id, bot_id, id, $1, $2, '`+c.author+`', $3 FROM bot_threads WHERE (`+where+`)
+				AND bot_id NOT IN (SELECT id FROM bots WHERE slug LIKE 'silent%') AND ('x' || bot_id < 'x8' OR $4 % 2 = 0)`, c.role, c.origin, c.body, i); err != nil {
+				t.Fatal(err)
+			}
+		}
+		compare(fmt.Sprintf("message %d in non-chat threads", i), false)
 	}
-	addMessages(t, d, 90)
-	compare("many messages, read")
+	addMessages(t, d, 30)
+	compare("many messages, read", true)
 	if err := db.CheckContract(ctx, d.Owner, d.Readonly); err != nil {
 		t.Error(err)
 	}

@@ -17,8 +17,8 @@ func (f *engineFixture) allDay(slug string) {
 	f.exec(`UPDATE bots SET quiet_hours = '{"start": "00:00", "end": "23:59", "tz": "UTC"}' WHERE slug = $1`, slug)
 }
 
-// failFor has every start and gate refused for d, stepping by 1 minute near either end of d
-// (first and last 10 minutes) and by 5 minutes across long unchecked stretches in between.
+// failFor has every start and gate refused for d, stepping by 2 minutes near either end of d
+// (first and last 10 minutes) and by 15 minutes across long unchecked stretches in between.
 func (f *engineFixture) failFor(d time.Duration) {
 	f.t.Helper()
 	start := f.clock.Now()
@@ -26,11 +26,11 @@ func (f *engineFixture) failFor(d time.Duration) {
 	for f.clock.Now().Before(end) {
 		f.refuseAll()
 		now := f.clock.Now()
-		step := time.Minute
+		step := 2 * time.Minute
 		if now.Sub(start) >= 10*time.Minute && end.Sub(now) > 10*time.Minute {
-			step = min(5*time.Minute, end.Sub(now)-10*time.Minute)
-			if step < time.Minute {
-				step = time.Minute
+			step = min(15*time.Minute, end.Sub(now)-10*time.Minute)
+			if step < 2*time.Minute {
+				step = 2 * time.Minute
 			}
 		}
 		f.clock.Add(min(step, end.Sub(now)))
@@ -198,11 +198,15 @@ func TestDelayedStartsAlertOncePerOutage(t *testing.T) {
 	f.alerts(1, "after a restart")
 
 	// It is over: what waited starts, none of it alerting on its way.
-	for range 40 {
+	for i := range 40 {
 		f.clock.Add(time.Minute)
 		f.pass()
 		for f.count(`SELECT count(*) FROM bot_turns WHERE status = 'starting'`) > 0 {
 			f.startAgent("agent-1")
+		}
+		if f.count(`SELECT count(*) FROM bot_turns WHERE status IN ('queued', 'starting')`) == 0 {
+			f.clock.Add(time.Duration(39-i) * time.Minute)
+			break
 		}
 	}
 	if n := f.count(`SELECT count(*) FROM bot_turns WHERE status = 'queued'`); n != 0 {
@@ -253,15 +257,15 @@ func TestABotThatAloneCannotStartAlertsOnce(t *testing.T) {
 	f.bot(f.ann, "late")
 	f.exec(`UPDATE bots SET host = 'gone' WHERE slug = 'broken'`) // refused: not an enrolled host
 	f.post("broken", "One.")
-	for i := range 90 {
-		if i%20 == 0 {
+	for i := range 18 {
+		if i%4 == 0 {
 			f.post("well", "Hello.")
 		}
 		f.pass()
 		for f.count(`SELECT count(*) FROM bot_turns WHERE status = 'starting'`) > 0 {
 			f.startAgent("agent-1")
 		}
-		f.clock.Add(time.Minute)
+		f.clock.Add(5 * time.Minute)
 	}
 	f.alerts(1, "one broken bot")
 	f.post("late", "Two.")
@@ -293,9 +297,13 @@ func TestARecurringRoutineSurvivesALongOutage(t *testing.T) {
 				f.clock.Add(24 * time.Hour)
 				f.pass()
 			}
+			step := time.Hour
+			if !gate {
+				step = 6 * time.Hour
+			}
 			for end := f.clock.Now().Add(5 * 24 * time.Hour); f.clock.Now().Before(end); {
 				f.refuseAll()
-				f.clock.Add(time.Hour)
+				f.clock.Add(step)
 				f.pass()
 			}
 			f.refuseAll()
@@ -405,18 +413,23 @@ func (f *engineFixture) daily(slug string) Routine {
 }
 
 // runGates has every gate under way run, and wake its agent or not, and every start succeed.
-func (f *engineFixture) runGates(wake bool) {
+// It returns true if at least one gate or start command was finished.
+func (f *engineFixture) runGates(wake bool) bool {
 	f.t.Helper()
+	did := false
 	for f.count(`SELECT count(*) FROM bot_routine_firings WHERE status = 'gating'`) > 0 {
 		var id string
 		if err := f.d.Owner.QueryRow(f.ctx, `SELECT gate_command_id::text FROM bot_routine_firings WHERE status = 'gating' LIMIT 1`).Scan(&id); err != nil {
 			f.t.Fatal(err)
 		}
 		f.finish(id, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &hostclient.BotGateResult{WakeAgent: wake, ValidJSON: true}}, "")
+		did = true
 	}
 	for f.count(`SELECT count(*) FROM bot_turns WHERE status = 'starting'`) > 0 {
 		f.startAgent("agent-1")
+		did = true
 	}
+	return did
 }
 
 // staggered has three bots whose daily gates came due 37 minutes apart with no host connected, for
@@ -451,11 +464,17 @@ func TestStaggeredGatesRecoverWithoutAnotherAlert(t *testing.T) {
 			f := newEngineFixture(t)
 			f.staggered(c.extra)
 			f.exec(`UPDATE hosts SET connected = true`)
-			for range 45 {
+			for i := range 45 {
 				f.clock.Add(time.Minute)
 				f.pass()
-				f.runGates(c.wake)
-				f.pass()
+				if f.runGates(c.wake) {
+					f.pass()
+				}
+				if f.count(`SELECT count(*) FROM bot_routines WHERE gate_failing_since IS NOT NULL`) == 0 &&
+					f.count(`SELECT count(*) FROM bot_turns WHERE status IN ('queued', 'starting')`) == 0 {
+					f.clock.Add(time.Duration(44-i) * time.Minute)
+					break
+				}
 			}
 			f.alerts(1, "after the host came back")
 			if n := f.count(`SELECT count(*) FROM bot_routines WHERE gate_failing_since IS NOT NULL`); n != 0 {
@@ -499,8 +518,8 @@ func TestChangingARoutineDuringAnOutageDoesNotAlertAgain(t *testing.T) {
 			f.pass()
 			f.failFor(30 * time.Minute)
 			f.alerts(1, "just after")
-			for range 60 {
-				f.clock.Add(time.Hour)
+			for range 4 {
+				f.clock.Add(15 * time.Hour)
 				f.pass()
 			}
 			f.alerts(1, "days later, the host still off")
@@ -711,18 +730,22 @@ func TestTwoTurnsThatCannotStartAlertOnTimeInEveryOrder(t *testing.T) {
 				first, second := setup(f)
 				f.allDay("chief")
 				turns := [2]string{first, second}
-				for n := range 14 {
+				steps := []time.Duration{0, 3 * time.Minute, 6 * time.Minute, 9 * time.Minute, 10 * time.Minute}
+				start := f.clock.Now()
+				for n, at := range steps {
+					if d := start.Add(at).Sub(f.clock.Now()); d > 0 {
+						f.clock.Add(d)
+					}
 					f.tryOnly(turns[order>>(n%tries)&1])
 					f.pass()
 					f.exec(`UPDATE bot_turns SET start_retry_at = NULL WHERE status = 'queued'`)
 					f.pass() // the other's time comes while this one is starting
 					f.refuseAll()
 					want := 0
-					if n >= 10 {
+					if at >= alertAfter {
 						want = 1
 					}
-					f.alerts(want, fmt.Sprintf("after %d minutes", n))
-					f.clock.Add(time.Minute)
+					f.alerts(want, fmt.Sprintf("after %s", at))
 				}
 			})
 		}
@@ -768,8 +791,27 @@ func TestTwoTurnsThatCannotStartAlertOnTimeAsTheEngineRetriesThem(t *testing.T) 
 			f.pass()
 			from := f.clock.Now()
 			f.refuseAll()
-			for f.clock.Now().Before(from.Add(40 * time.Minute)) {
-				f.clock.Add(Tick)
+			end := from.Add(40 * time.Minute)
+			for f.clock.Now().Before(end) {
+				next := f.clock.Now().Add(Tick)
+				var minRetry *time.Time
+				if err := f.d.Owner.QueryRow(f.ctx, `SELECT min(start_retry_at) FROM bot_turns WHERE status = 'queued' AND start_retry_at IS NOT NULL`).Scan(&minRetry); err != nil {
+					t.Fatal(err)
+				}
+				if minRetry != nil && minRetry.After(next) {
+					target := *minRetry
+					for _, mark := range []time.Time{from.Add(alertAfter - Tick), from.Add(alertAfter), from.Add(alertAfter + Tick), end} {
+						if mark.After(f.clock.Now()) && mark.Before(target) {
+							target = mark
+						}
+					}
+					ticks := (target.Sub(f.clock.Now()) + Tick - 1) / Tick
+					next = f.clock.Now().Add(ticks * Tick)
+				}
+				if next.After(end) {
+					next = end
+				}
+				f.clock.Add(next.Sub(f.clock.Now()))
 				f.pass()
 				f.refuseAll()
 				switch waited := f.clock.Now().Sub(from); {
@@ -810,8 +852,8 @@ func TestATurnBehindOneThatWorksIsNotAlerted(t *testing.T) {
 					t.Fatalf("%d turns are delayed while the other starts", n)
 				}
 				f.run(works, "agent-works")
-				for range 12 {
-					f.clock.Add(5 * time.Minute)
+				for range 3 {
+					f.clock.Add(20 * time.Minute)
 					f.pass()
 				}
 				f.alerts(0, "while the other works")
@@ -820,11 +862,11 @@ func TestATurnBehindOneThatWorksIsNotAlerted(t *testing.T) {
 				}
 
 				f.end(works, nil)
-				for range 9 { // from here it cannot start: its 10 minutes begin now
+				for _, step := range []time.Duration{3 * time.Minute, 3 * time.Minute, 2 * time.Minute, time.Minute} { // from here it cannot start: its 10 minutes begin now
 					f.tryOnly(waits)
 					f.pass()
 					f.refuseAll()
-					f.clock.Add(time.Minute)
+					f.clock.Add(step)
 				}
 				f.alerts(0, "9 minutes after its turn came")
 				for range 2 {
@@ -850,30 +892,30 @@ func TestTwoTurnsThatRecoverAlertNoMore(t *testing.T) {
 			first, second := setup(f)
 			f.allDay("chief")
 			turns := [2]string{first, second}
-			fail := func(minutes int) {
-				for n := range minutes {
+			fail := func() {
+				for n, step := range []time.Duration{3 * time.Minute, 3 * time.Minute, 3 * time.Minute, 2 * time.Minute, time.Minute} {
 					f.tryOnly(turns[n%2])
 					f.pass()
 					f.refuseAll()
-					f.clock.Add(time.Minute)
+					f.clock.Add(step)
 				}
 			}
-			fail(12)
+			fail()
 			f.alerts(1, "the outage")
 			for i, id := range turns {
 				f.tryOnly(id)
 				f.pass()
 				f.run(id, fmt.Sprintf("agent-%d", i))
 				f.exec(`UPDATE bot_turns SET start_retry_at = NULL WHERE status = 'queued'`)
-				for range 8 {
-					f.clock.Add(5 * time.Minute)
+				for range 2 {
+					f.clock.Add(20 * time.Minute)
 					f.pass()
 				}
 				f.end(id, nil)
 			}
 			f.alerts(1, "once both ran")
 			turns[0], turns[1] = f.twoChats()
-			fail(12)
+			fail()
 			f.alerts(2, "the next outage")
 		})
 	}

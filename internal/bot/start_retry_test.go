@@ -45,16 +45,17 @@ func (f *engineFixture) retryUntilFailed(id string) (time.Duration, int) {
 	f.t.Helper()
 	from, n := f.clock.Now(), f.starts()-1 // its first is under way
 	for range 500 {
-		if f.starts() > n {
-			n = f.starts()
+		if cur := f.starts(); cur > n {
+			n = cur
 			f.refuse(noEnv)
 		}
-		if turn, _ := f.turn(id); turn.Status == TurnFailed {
+		turn, _ := f.turn(id)
+		if turn.Status == TurnFailed {
 			return f.clock.Now().Sub(from), n
 		}
 		// on to its next try, in one step: it is a day's worth of passes otherwise
 		step := time.Second
-		if turn, _ := f.turn(id); turn.StartRetryAt != nil {
+		if turn.StartRetryAt != nil {
 			step = max(turn.StartRetryAt.Sub(f.clock.Now()), step)
 		}
 		f.clock.Add(step)

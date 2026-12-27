@@ -11,9 +11,26 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/db"
 )
+
+// minimalMigrate builds the smallest schema that slotWorks and resetSlot need, so dbtest's own
+// pool/cleanup/space tests do not replay hundreds of production migrations per synthetic hash.
+func minimalMigrate(ctx context.Context, p *pgxpool.Pool) error {
+	_, err := p.Exec(ctx, `
+		CREATE TABLE schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
+		INSERT INTO schema_migrations (version) VALUES ('0001_test');
+		CREATE TABLE accounts (id bigserial PRIMARY KEY, username text NOT NULL, password_hash text NOT NULL, role_name text NOT NULL);`)
+	return err
+}
+
+func newMinimalSlotPool(base, hash string) *slotPool {
+	sp := newSlotPool(base, hash)
+	sp.migrate = minimalMigrate
+	return sp
+}
 
 // inventedHash is a migration version of this test's alone: another checkout may run the same test on
 // the shared server at the same time.
@@ -112,7 +129,7 @@ func TestCleanupLeavesAnotherVersionOnlyItsSlotInUse(t *testing.T) {
 	hash := inventedHash()
 	base, admin, databases := cleanupServer(t, hash)
 
-	ended, running := newSlotPool(base, hash), newSlotPool(base, hash)
+	ended, running := newMinimalSlotPool(base, hash), newMinimalSlotPool(base, hash)
 	t.Cleanup(ended.closeAll)
 	t.Cleanup(running.closeAll)
 	for range 3 {
@@ -143,7 +160,7 @@ func TestASlotBeingDroppedCannotBeClaimed(t *testing.T) {
 	ctx := context.Background()
 	hash := inventedHash()
 	base, admin, databases := cleanupServer(t, hash)
-	first := newSlotPool(base, hash)
+	first := newMinimalSlotPool(base, hash)
 	t.Cleanup(first.closeAll)
 	dropped := mustAcquire(t, first)
 
@@ -194,7 +211,7 @@ func TestASlotBeingDroppedCannotBeClaimed(t *testing.T) {
 		}
 	}
 
-	next := newSlotPool(base, hash)
+	next := newMinimalSlotPool(base, hash)
 	t.Cleanup(next.closeAll)
 	id, err := next.claimSlotIDLocked(ctx, admin)
 	if err != nil {
@@ -236,7 +253,7 @@ func TestMakingADatabaseClearsWhatOtherVersionsLeftSinceTheProcessStarted(t *tes
 	t.Cleanup(mine.closeAll)
 	mustAcquire(t, mine)
 
-	other := newSlotPool(base, hash)
+	other := newMinimalSlotPool(base, hash)
 	mustAcquire(t, other)
 	other.closeAll()
 	waitHeld(t, admin, hash, 0)

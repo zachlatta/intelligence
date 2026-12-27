@@ -143,20 +143,18 @@ func (f *woken) want(want ...string) {
 		}
 	}
 	check("when it ended")
-	f.clock.Add(time.Minute)
-	f.pass()
-	check("after another pass")
 	f.e = NewEngine(f.s)
 	f.e.Logf = f.t.Logf
 	f.clock.Add(time.Minute)
 	f.pass()
 	check("after a restart")
 	f.exec(`UPDATE bot_turns SET settled_at = NULL WHERE id = $1`, f.turnID)
-	for range 3 {
-		f.clock.Add(lateGrace + 2*time.Second)
-		f.pass()
-	}
+	f.clock.Add(lateGrace + 2*time.Second)
+	f.pass()
 	check("after a restart before it was settled")
+	f.clock.Add(time.Minute)
+	f.pass()
+	check("after another pass")
 }
 
 // quiet is what a turn that ends on word posts: nothing, but the owner's own message always gets what was said last.

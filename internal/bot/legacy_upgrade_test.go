@@ -2,8 +2,6 @@ package bot
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -16,28 +14,16 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
-// beforeMigration empties the database and migrates it as far as the shipped migration whose name ends
-// in suffix, which has not run: db.Migrate goes on from there, as a deploy does.
-func (f *engineFixture) beforeMigration(suffix string) {
-	f.t.Helper()
-	f.exec(`DROP SCHEMA public CASCADE; CREATE SCHEMA public;
-		CREATE TABLE schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`)
-	files, err := filepath.Glob("../db/migrations/*.sql") // in the order they apply
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	for _, file := range files {
-		if strings.HasSuffix(file, suffix) {
-			return
-		}
-		sql, err := os.ReadFile(file)
-		if err != nil {
-			f.t.Fatal(err)
-		}
-		f.exec(string(sql))
-		f.exec(`INSERT INTO schema_migrations (version) VALUES ($1)`, strings.TrimSuffix(filepath.Base(file), ".sql"))
-	}
-	f.t.Fatalf("no migration ends in %s", suffix)
+// newEngineFixtureBefore opens a fresh database migrated up to (but not including) the shipped
+// migration whose name ends in suffix, cloned from dbtest's upgrade milestone templates.
+func newEngineFixtureBefore(t *testing.T, suffix string) *engineFixture {
+	t.Helper()
+	d := dbtest.NewBeforeMigration(t, suffix)
+	f := &engineFixture{fixture: &fixture{t: t, ctx: t.Context(), d: d, clock: &clock{t: t0}, push: &pushed{}}}
+	f.s = &Store{DB: d.Owner, Now: f.clock.Now, Push: f.push}
+	f.e = NewEngine(f.s)
+	f.e.Logf = t.Logf
+	return f
 }
 
 // migrate runs the migrations that are left, as a deploy does.
@@ -61,12 +47,8 @@ func TestUpgradeKeepsEveryBotsPromptUntilItsOwnerChangesIt(t *testing.T) {
 	}
 	rulesHash, system, turn := golden[1], golden[2], golden[3]
 
-	d := dbtest.New(t)
-	f := &engineFixture{fixture: &fixture{t: t, ctx: t.Context(), d: d, clock: &clock{t: t0}, push: &pushed{}}}
-	f.s = &Store{DB: d.Owner, Now: f.clock.Now, Push: f.push}
-	f.e = NewEngine(f.s)
-	f.e.Logf = t.Logf
-	f.beforeMigration("_bot_owner_rules.sql")
+	f := newEngineFixtureBefore(t, "_bot_owner_rules.sql")
+	d := f.d
 
 	// Before: a bot, its files, and the session its last turn left warm.
 	if err := d.Owner.QueryRow(f.ctx, `INSERT INTO accounts (username, password_hash, role_name) VALUES ('ann', 'x', 'role_ann') RETURNING id`).Scan(&f.ann); err != nil {

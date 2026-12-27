@@ -11,7 +11,7 @@ import (
 // schedule's runs are marked, so deleting the schedule later does not let them onto a box.
 func TestDevboxAllowedWorkMigrationListsOnlyFactoryTask(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
+	d := dbtest.NewBeforeMigration(t, devboxAllowedWorkMigration)
 	must := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := d.Owner.Exec(ctx, sql, args...); err != nil {
@@ -24,10 +24,6 @@ func TestDevboxAllowedWorkMigrationListsOnlyFactoryTask(t *testing.T) {
 			t.Fatalf("%s: %v", sql, err)
 		}
 		return v
-	}
-	must(`DROP SCHEMA public CASCADE; CREATE SCHEMA public`)
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, devboxAllowedWorkMigration)); err != nil {
-		t.Fatalf("previous schema: %v", err)
 	}
 	must(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'upgrade', 'x', 'upgrade_reader') ON CONFLICT (id) DO NOTHING`)
 	must(`DELETE FROM workflows WHERE account_id = 1 AND name = 'Factory Task'`)

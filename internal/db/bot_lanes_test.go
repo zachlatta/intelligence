@@ -16,7 +16,7 @@ import (
 // only once no bot has two turns at work.
 func TestBotLanesMigrationUpgradesALiveBotAndCanBeReverted(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
+	d := dbtest.NewBeforeMigration(t, "20261222T1527_bot_turn_lanes.sql")
 	exec := func(sql string, args ...any) error {
 		_, err := d.Owner.Exec(ctx, sql, args...)
 		return err
@@ -49,10 +49,6 @@ func TestBotLanesMigrationUpgradesALiveBotAndCanBeReverted(t *testing.T) {
 		return out
 	}
 
-	must(`DROP SCHEMA public CASCADE; CREATE SCHEMA public`)
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "20261222T1527_bot_turn_lanes.sql")); err != nil {
-		t.Fatalf("previous schema: %v", err)
-	}
 	before := columns()
 	for _, c := range []string{"host", "agent_id", "seq_start", "seq_end", "turn_id", "provider", "at", "item", "kind", "tool", "status", "text", "received_at"} {
 		if before["transcript_entries."+c] == "" {

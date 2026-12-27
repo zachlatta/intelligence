@@ -18,13 +18,7 @@ const firstPreferredModelMigration = "20261222T2316_model_group_reserve.sql"
 // bot there keeps every setting, with its group first. bot_message_senders keeps its columns.
 func TestPreferredModelMigrationsOnlyAppendToBotStatus(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
-	if _, err := d.Owner.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, firstPreferredModelMigration)); err != nil {
-		t.Fatalf("previous schema: %v", err)
-	}
+	d := dbtest.NewBeforeMigration(t, firstPreferredModelMigration)
 	if _, err := d.Owner.Exec(ctx, `INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'upgrade', 'x', 'upgrade_reader') ON CONFLICT (id) DO NOTHING;
 		INSERT INTO model_groups (id, account_id, name, token) VALUES ('00000000-0000-4000-8000-000000000001', 1, 'Main', 'main_model');
 		INSERT INTO bots (account_id, slug, name, provider, model, thinking, bg_provider, bg_model, model_group_id)

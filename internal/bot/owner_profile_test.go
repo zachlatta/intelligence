@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/db"
-	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
@@ -762,10 +761,8 @@ func TestUndoLines(t *testing.T) {
 // rows on the new schema, beside this one.
 func TestAboutYouKeepsTheStandingRulesAndTheServerBeforeIt(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
-	f := &engineFixture{fixture: &fixture{t: t, ctx: t.Context(), d: d, clock: &clock{t: t0}, push: &pushed{}}}
-	f.s = &Store{DB: d.Owner, Now: f.clock.Now, Push: f.push}
-	f.beforeMigration("_bot_owner_profile.sql")
+	f := newEngineFixtureBefore(t, "_bot_owner_profile.sql")
+	d := f.d
 	if err := d.Owner.QueryRow(f.ctx, `INSERT INTO accounts (username, password_hash, role_name) VALUES ('ann', 'x', 'role_ann') RETURNING id`).Scan(&f.ann); err != nil {
 		t.Fatal(err)
 	}

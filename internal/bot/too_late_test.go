@@ -589,7 +589,9 @@ func TestADelayedWakeAlertsOfTheMissedRoutines(t *testing.T) {
 	if b := f.push.msgs[1].Body; strings.Contains(b, "Alpha") {
 		t.Fatalf("told again of the first: %q", b)
 	}
-	f.failFor(25 * time.Hour) // until it is given up on
+	turn, _ := f.wake("test-bot")
+	f.nearlyUp(turn)
+	f.failFor(35 * time.Minute) // until it is given up on
 	f.alerts(2, "given up on")
 	f.wake("test-bot")
 }

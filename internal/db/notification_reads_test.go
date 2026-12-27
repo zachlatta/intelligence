@@ -11,16 +11,12 @@ import (
 // an updated phone has the unread ones and not the read ones.
 func TestNotificationReadsMigrationLinksPastNoticesToTheirMessages(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
+	d := dbtest.NewBeforeMigration(t, "20261224T0334_notification_event_reads.sql")
 	exec := func(sql string) {
 		t.Helper()
 		if _, err := d.Owner.Exec(ctx, sql); err != nil {
 			t.Fatal(err)
 		}
-	}
-	exec(`DROP SCHEMA public CASCADE; CREATE SCHEMA public`)
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "20261224T0334_notification_event_reads.sql")); err != nil {
-		t.Fatalf("previous schema: %v", err)
 	}
 	exec(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'upgrade', 'x', 'upgrade_reader') ON CONFLICT (id) DO NOTHING;
 		INSERT INTO bots (id, account_id, slug, name, provider, model, bg_provider, bg_model) VALUES ('00000000-0000-4000-8000-00000000000b', 1, 'chief', 'Chief', 'claude', 'opus', 'claude', 'haiku');

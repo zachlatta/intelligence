@@ -14,13 +14,7 @@ const tokenAliasesMigration = "20261224T1733_model_group_token_aliases.sql"
 // Any other group (another name, deleted, or whose new ID is taken) keeps its ID.
 func TestTierModelGroupsGetNewTokensAndKeepTheOldAsAliases(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
-	if _, err := d.Owner.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, tokenAliasesMigration)); err != nil {
-		t.Fatalf("previous schema: %v", err)
-	}
+	d := dbtest.NewBeforeMigration(t, tokenAliasesMigration)
 	if _, err := d.Owner.Exec(ctx, `INSERT INTO accounts (id, username, password_hash, role_name)
 			SELECT n, 'upgrade-' || n, 'x', 'upgrade_reader_' || n FROM generate_series(1, 4) n;
 		INSERT INTO model_groups (account_id, name, token, revision, deleted_at) VALUES

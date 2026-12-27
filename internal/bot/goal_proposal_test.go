@@ -73,6 +73,7 @@ func TestGoalProposalReview(t *testing.T) {
 	for _, mode := range []string{"ordinary", "owner main", "in main chat"} {
 		for _, end := range []string{"handoff", "settled"} {
 			t.Run(mode+"/"+end, func(t *testing.T) {
+				t.Parallel()
 				f := newEngineFixture(t)
 				var b Bot
 				if mode == "ordinary" {

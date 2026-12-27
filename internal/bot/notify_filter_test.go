@@ -460,8 +460,12 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 		f.bot(f.ann, "chief")
 		m := f.post("chief", "Book it.")
 		f.pass()
+		f.nearlyUp(m.TurnID)
 		f.retryUntilFailed(m.TurnID)
 		before := f.count(`SELECT count(*) FROM notification_events`)
+		if before != 1 {
+			t.Fatalf("expected 1 start-alert notice before Retry, got %d", before)
+		}
 		f.clock.Add(time.Hour)
 		if _, err := f.s.RetryTurn(f.ctx, f.ann, owner, "chief", m.TurnID); err != nil {
 			t.Fatal(err)
@@ -522,6 +526,7 @@ func TestNotifyPerTurnOrdinaryAndUrgentSlots(t *testing.T) {
 	}
 
 	t.Run("ordinary then urgent both sent and reply notice skipped", func(t *testing.T) {
+		t.Parallel()
 		f, turnID := startTurn(t)
 		n1, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "Heads up", Body: "Checking.", Urgency: UrgencyNormal})
 		if err != nil || !n1.Notified {
@@ -547,6 +552,7 @@ func TestNotifyPerTurnOrdinaryAndUrgentSlots(t *testing.T) {
 	})
 
 	t.Run("urgent then urgent refused 429 without claiming urgent allowed", func(t *testing.T) {
+		t.Parallel()
 		f, turnID := startTurn(t)
 		if n, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "First urgent", Urgency: UrgencyUrgent}); err != nil || !n.Notified {
 			t.Fatalf("first urgent: %+v (%v)", n, err)
@@ -559,6 +565,7 @@ func TestNotifyPerTurnOrdinaryAndUrgentSlots(t *testing.T) {
 	})
 
 	t.Run("ordinary then ordinary refused 429 noting urgent still allowed", func(t *testing.T) {
+		t.Parallel()
 		f, turnID := startTurn(t)
 		if n, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "First normal", Urgency: UrgencyNormal}); err != nil || !n.Notified {
 			t.Fatalf("first normal: %+v (%v)", n, err)
@@ -571,6 +578,7 @@ func TestNotifyPerTurnOrdinaryAndUrgentSlots(t *testing.T) {
 	})
 
 	t.Run("urgent then ordinary refused 429 without claiming urgent allowed", func(t *testing.T) {
+		t.Parallel()
 		f, turnID := startTurn(t)
 		if n, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "First urgent", Urgency: UrgencyUrgent}); err != nil || !n.Notified {
 			t.Fatalf("first urgent: %+v (%v)", n, err)

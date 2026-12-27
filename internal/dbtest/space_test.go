@@ -15,7 +15,70 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// sizedMigrate creates a ~28 MB database (matching a full migrated schema's footprint on disk)
+// without replaying hundreds of production migrations. The padding table lives in a separate
+// schema so resetSlot's public-schema inspection never scans or hashes it.
+func sizedMigrate(ctx context.Context, p *pgxpool.Pool) error {
+	if err := minimalMigrate(ctx, p); err != nil {
+		return err
+	}
+	_, err := p.Exec(ctx, `
+		CREATE SCHEMA pad;
+		CREATE TABLE pad.fill (b text);
+		ALTER TABLE pad.fill ALTER COLUMN b SET STORAGE EXTERNAL;
+		INSERT INTO pad.fill SELECT repeat('x', 8000) FROM generate_series(1, 2600);`)
+	return err
+}
+
+func newSizedSlotPool(base, hash string) *slotPool {
+	sp := newSlotPool(base, hash)
+	sp.migrate = sizedMigrate
+	return sp
+}
+
+// isolatedServer starts a fast local Postgres in t.TempDir() for tests that need their own
+// database catalog (e.g. mocking disk space) without needing a real size-capped Docker tmpfs.
+// Falls back to smallServer when local Postgres binaries are unavailable or running as root.
+func isolatedServer(t *testing.T) string {
+	t.Helper()
+	bindir := pgBinDir()
+	if bindir == "" || os.Geteuid() == 0 {
+		base, _ := smallServer(t)
+		return base
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	_ = ln.Close()
+
+	dir := t.TempDir()
+	data := filepath.Join(dir, "data")
+	sock := filepath.Join(dir, "sock")
+	logFile := filepath.Join(dir, "pg.log")
+	if err := os.Mkdir(sock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initCmd := exec.Command(filepath.Join(bindir, "initdb"),
+		"--no-sync", "-D", data, "-U", "postgres", "--auth=trust", "--encoding=UTF8", "--locale=C")
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("initdb: %v\n%s", err, out)
+	}
+	opts := fmt.Sprintf("-h 127.0.0.1 -p %s -k %s -c fsync=off -c full_page_writes=off -c synchronous_commit=off -c wal_level=minimal -c max_wal_senders=0 -c max_connections=200 -c shared_buffers=16MB -c autovacuum=off -c jit=off", port, sock)
+	pgCtl := filepath.Join(bindir, "pg_ctl")
+	if out, err := exec.Command(pgCtl, "-D", data, "-l", logFile, "-w", "-t", "30", "-o", opts, "start").CombinedOutput(); err != nil {
+		pgLog, _ := os.ReadFile(logFile)
+		t.Fatalf("pg_ctl start: %v\n%s\n%s", err, out, pgLog)
+	}
+	t.Cleanup(func() {
+		_, _ = exec.Command(pgCtl, "-D", data, "-m", "immediate", "stop").CombinedOutput()
+	})
+	return "postgres://postgres@127.0.0.1:" + port + "/postgres?sslmode=disable"
+}
 
 const smallData = "/var/lib/postgresql/18/docker"
 
@@ -154,7 +217,7 @@ func TestRunsOfSeveralVersionsShareADiskTooSmallForAll(t *testing.T) {
 	var wg sync.WaitGroup
 	var ran atomic.Int32
 	for v := range versions {
-		sp := newSlotPool(base, fmt.Sprintf("deadbeef010%d", v))
+		sp := newSizedSlotPool(base, fmt.Sprintf("deadbeef010%d", v))
 		t.Cleanup(sp.closeAll)
 		queue := make(chan int, tests)
 		for i := range tests {
@@ -203,7 +266,7 @@ func TestProcessesThatLookAtOnceDoNotTakeTheSameRoom(t *testing.T) {
 	for name, versions := range map[string]int{"one version": 1, "a version each": processes} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			base, _ := smallServer(t)
+			base := isolatedServer(t)
 			count := func(ctx context.Context, c *pgx.Conn) (n int64, err error) {
 				err = c.QueryRow(ctx, `SELECT count(*) FROM pg_database
 					WHERE datname ~ '^(s|tmpl)_' AND datname !~ '_build$'`).Scan(&n)
@@ -211,11 +274,11 @@ func TestProcessesThatLookAtOnceDoNotTakeTheSameRoom(t *testing.T) {
 			}
 			pools := make([]*slotPool, processes)
 			for i := range pools {
-				pools[i] = newSlotPool(base, fmt.Sprintf("deadbeef%d%03d", versions, i%versions))
-				pools[i].patience = 2 * time.Second
+				pools[i] = newMinimalSlotPool(base, fmt.Sprintf("deadbeef%d%03d", versions, i%versions))
+				pools[i].patience = 800 * time.Millisecond
 				pools[i].disk = func(ctx context.Context, c *pgx.Conn) (diskSpace, bool) {
 					n, err := count(ctx, c)
-					time.Sleep(200 * time.Millisecond) // so the others look before this one takes it
+					time.Sleep(100 * time.Millisecond) // so the others look before this one takes it
 					const total = 320 << 20
 					return diskSpace{(fits-n)*databaseBytes + (total/8+n*growthBytes)/2, total}, err == nil
 				}
@@ -257,7 +320,7 @@ func TestADatabaseThatDoesNotFitTakesTheRoomOfIdleOnes(t *testing.T) {
 	t.Parallel()
 	base, sh := smallServer(t)
 	const mine, other = "deadbeef0110", "deadbeef0111"
-	idleMine, busy, sp := newSlotPool(base, mine), newSlotPool(base, other), newSlotPool(base, mine)
+	idleMine, busy, sp := newSizedSlotPool(base, mine), newSizedSlotPool(base, other), newSizedSlotPool(base, mine)
 	for _, p := range []*slotPool{idleMine, busy, sp} {
 		t.Cleanup(p.closeAll)
 	}

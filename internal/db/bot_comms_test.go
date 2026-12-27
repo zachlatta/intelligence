@@ -18,7 +18,7 @@ const commsMigration = "20261224T0146_bot_comms.sql"
 // goes in. bot_status and needs_you, which that server reads by column, only gain at their ends.
 func TestChannelsMigrationChangesNothingForABotAtWork(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
+	d := dbtest.NewBeforeMigration(t, commsMigration)
 	exec := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := d.Owner.Exec(ctx, sql, args...); err != nil {
@@ -44,10 +44,6 @@ func TestChannelsMigrationChangesNothingForABotAtWork(t *testing.T) {
 			t.Fatal(err)
 		}
 		return out
-	}
-	exec(`DROP SCHEMA public CASCADE; CREATE SCHEMA public`)
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, commsMigration)); err != nil {
-		t.Fatalf("previous schema: %v", err)
 	}
 	exec(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'upgrade', 'x', 'upgrade_reader') ON CONFLICT (id) DO NOTHING`)
 	exec(`INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model) VALUES (1, 'helper', 'Helper', 'claude', 'm', 'claude', 'm')`)

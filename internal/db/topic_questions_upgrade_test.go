@@ -15,13 +15,7 @@ const topicQuestionsMigration = "20261225T2243_topic_questions.sql"
 // where none has that very time, the newest of a bot's before it.
 func TestTopicsThatWaitGetTheirQuestion(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
-	if _, err := d.Owner.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, topicQuestionsMigration)); err != nil {
-		t.Fatalf("previous schema: %v", err)
-	}
+	d := dbtest.NewBeforeMigration(t, topicQuestionsMigration)
 	b, err := fs.ReadFile(db.MigrationDir(), topicQuestionsMigration)
 	if err != nil {
 		t.Fatal(err)

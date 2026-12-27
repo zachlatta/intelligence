@@ -53,7 +53,7 @@ func TestTheMergeQueuesSchemaOnlyAdds(t *testing.T) {
 	if breaks, keeps := runner.MigrationProblems(string(src)); breaks != "" || keeps != "" {
 		t.Errorf("the queue would not take its own migration: %q %q", breaks, keeps)
 	}
-	d := dbtest.New(t)
+	d := dbtest.NewBeforeMigration(t, migration)
 	read := func() []string {
 		t.Helper()
 		var s string
@@ -61,12 +61,6 @@ func TestTheMergeQueuesSchemaOnlyAdds(t *testing.T) {
 			t.Fatal(err)
 		}
 		return strings.Split(s, "\n")
-	}
-	if _, err := d.Owner.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, migration)); err != nil {
-		t.Fatalf("previous schema: %v", err)
 	}
 	before := read()
 	upgrade := shippedMigrations(t, migration)

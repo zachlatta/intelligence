@@ -559,8 +559,7 @@ func TestReflectionPromptIsBounded(t *testing.T) {
 // A bot made or edited by a server from before the reflection columns keeps working: they have defaults.
 func TestReflectionMigrationLandsOffAndLeavesAnOlderServerWorking(t *testing.T) {
 	t.Parallel()
-	f := newEngineFixture(t)
-	f.beforeMigration("_bot_reflection.sql")
+	f := newEngineFixtureBefore(t, "_bot_reflection.sql")
 	f.exec(`INSERT INTO accounts (username, password_hash, role_name) VALUES ('ann', 'x', 'role_ann')`)
 	f.ann = int64(f.count(`SELECT id::int FROM accounts`))
 	const insert = `INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model, updated_at) VALUES ($1, $2, 'Bot', 'claude', 'm', 'claude', 'm', $3)`

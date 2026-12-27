@@ -105,6 +105,7 @@ func TestR2FirstTryReplyThenProviderErrorAndRetry(t *testing.T) {
 	}
 
 	t.Run("retry ends without reply of its own", func(t *testing.T) {
+		t.Parallel()
 		f, b, _, retryID := runFirstTryWithReplyAndError(t)
 		if _, err := f.s.Done(f.ctx, f.ann, "host-1", retryID, "first try already answered"); err != nil {
 			t.Fatal(err)
@@ -120,6 +121,7 @@ func TestR2FirstTryReplyThenProviderErrorAndRetry(t *testing.T) {
 	})
 
 	t.Run("retry replies too sends one notice not two", func(t *testing.T) {
+		t.Parallel()
 		f, b, _, retryID := runFirstTryWithReplyAndError(t)
 		if _, err := f.s.Reply(f.ctx, f.ann, "host-1", retryID, "Confirmed: all checks passed."); err != nil {
 			t.Fatal(err)
@@ -451,6 +453,7 @@ func TestRB1RetryCannotStartAlertsOnce(t *testing.T) {
 	t.Parallel()
 
 	t.Run("uncertain start failure on retry alerts once", func(t *testing.T) {
+		t.Parallel()
 		f := newEngineFixture(t)
 		f.bot(f.ann, "chief")
 		m := f.post("chief", "Ship it")
@@ -468,6 +471,7 @@ func TestRB1RetryCannotStartAlertsOnce(t *testing.T) {
 	})
 
 	t.Run("10-minute start alert then giving up on retry alerts once", func(t *testing.T) {
+		t.Parallel()
 		f := newEngineFixture(t)
 		f.bot(f.ann, "chief")
 		m := f.post("chief", "Ship it")
@@ -501,6 +505,7 @@ func TestRB2GoalOwnerMessageUnansweredAlerts(t *testing.T) {
 				name += "_after_ordinary_notify"
 			}
 			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 				f := newEngineFixture(t)
 				f.botOff(f.ann, "chief")
 				g, err := f.s.CreateGoal(f.ctx, f.ann, owner, "chief", CreateGoalInput{Title: "Ship", Objective: "Ship it."})
@@ -756,6 +761,7 @@ func TestT2NonRetryUnansweredOwnerFailureAlerts(t *testing.T) {
 	t.Parallel()
 
 	t.Run("message turn failing without retry", func(t *testing.T) {
+		t.Parallel()
 		f := newEngineFixture(t)
 		f.bot(f.ann, "chief")
 		m := f.post("chief", "Deploy now.")
@@ -781,6 +787,7 @@ func TestT2NonRetryUnansweredOwnerFailureAlerts(t *testing.T) {
 	})
 
 	t.Run("goal turn failing without retry below and at stall limit", func(t *testing.T) {
+		t.Parallel()
 		for _, limit := range []int{3, 1} {
 			f := newEngineFixture(t)
 			f.bot(f.ann, "chief")
@@ -810,6 +817,7 @@ func TestT2NonRetryUnansweredOwnerFailureAlerts(t *testing.T) {
 	})
 
 	t.Run("routine and bot-to-bot message failing without retry stay silent", func(t *testing.T) {
+		t.Parallel()
 		f := newEngineFixture(t)
 		chief := f.bot(f.ann, "chief")
 		f.exec(`UPDATE bots SET is_primary = true WHERE id = $1`, chief.ID)
@@ -865,6 +873,7 @@ func TestRB2T3GoalAndNonRetryFailuresDeliverAfterQuietHours(t *testing.T) {
 	t.Parallel()
 
 	t.Run("goal below stall limit failing during quiet hours delivers after", func(t *testing.T) {
+		t.Parallel()
 		f := newEngineFixture(t)
 		b := f.bot(f.ann, "chief")
 		f.exec(`UPDATE bots SET quiet_hours = '{"start":"11:00","end":"13:00","tz":"UTC"}'::jsonb WHERE id = $1`, b.ID)
@@ -900,6 +909,7 @@ func TestRB2T3GoalAndNonRetryFailuresDeliverAfterQuietHours(t *testing.T) {
 	})
 
 	t.Run("non-retry message failure during quiet hours delivers after", func(t *testing.T) {
+		t.Parallel()
 		f := newEngineFixture(t)
 		b := f.bot(f.ann, "chief")
 		f.exec(`UPDATE bots SET quiet_hours = '{"start":"11:00","end":"13:00","tz":"UTC"}'::jsonb WHERE id = $1`, b.ID)

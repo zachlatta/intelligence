@@ -46,13 +46,7 @@ func shippedMigrations(t *testing.T, before string) fstest.MapFS {
 // charge with no agent.
 func TestGenerationMigrationUpgradesThePreviousSchemaWithoutBackfill(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
-	if _, err := d.Owner.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, generationMigration)); err != nil {
-		t.Fatalf("previous schema: %v", err)
-	}
+	d := dbtest.NewBeforeMigration(t, generationMigration)
 	var has bool
 	if err := d.Owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.columns
 		WHERE table_name = 'gateway_requests' AND column_name = 'generation_kind')`).Scan(&has); err != nil || has {

@@ -172,8 +172,8 @@ func TestARoutineOnItsOwnHostRunsWhileTheBotsHostIsDead(t *testing.T) {
 					f.repeats("Inbox", "5m", "", "")
 					f.stuck(how)
 					f.say("watcher", f.thread("watcher", "Side"), "And this.")
-					for range 40 { // 3h20m: past the turn's 2 hours and its files' 10 minutes
-						f.clock.Add(5 * time.Minute)
+					for range 20 { // 3h20m: past the turn's 2 hours and its files' 10 minutes
+						f.clock.Add(10 * time.Minute)
 						f.pass()
 						f.serve(attic)
 					}

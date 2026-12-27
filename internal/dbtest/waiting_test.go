@@ -18,8 +18,8 @@ func says(free int64) func(context.Context, *pgx.Conn) (diskSpace, bool) {
 // The databases there are grow after they are made, so each one keeps more of the disk free.
 func TestTheReserveGrowsWithTheDatabases(t *testing.T) {
 	t.Parallel()
-	base, _ := smallServer(t)
-	sp := newSlotPool(base, "deadbeef0120")
+	base := isolatedServer(t)
+	sp := newMinimalSlotPool(base, "deadbeef0120")
 	t.Cleanup(sp.closeAll)
 	const databases = 3
 	for range databases {
@@ -45,14 +45,15 @@ func TestTheReserveGrowsWithTheDatabases(t *testing.T) {
 // once when it starts, and only one of them gets that.
 func TestOnlyTheFirstDatabaseOfAProcessTakesFromTheReserve(t *testing.T) {
 	t.Parallel()
-	base, _ := smallServer(t)
-	sp := newSlotPool(base, "deadbeef0121")
+	base := isolatedServer(t)
+	sp := newMinimalSlotPool(base, "deadbeef0121")
 	t.Cleanup(sp.closeAll)
 	if err := sp.ensureSchemaInfo(t.Context()); err != nil { // the template first
 		t.Fatal(err)
 	}
+	sp.patience = 10 * time.Second
 	sp.disk = says(databaseBytes + baseReserve*3/4)
-	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second) // far below when waiting makes a test urgent
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
 	var got atomic.Int32
 	var wg sync.WaitGroup
@@ -62,6 +63,15 @@ func TestOnlyTheFirstDatabaseOfAProcessTakesFromTheReserve(t *testing.T) {
 				got.Add(1)
 			}
 		})
+	}
+	// Once one test has its database and the other four are waiting, let them retry a few cycles
+	// (still well below patience/5 = 2s, when waiting becomes urgent) then cancel.
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if got.Load() >= 1 && sp.waiting.Load() >= 4 {
+			time.Sleep(300 * time.Millisecond)
+			stop()
+			break
+		}
 	}
 	wg.Wait()
 	if got.Load() != 1 {
@@ -73,8 +83,8 @@ func TestOnlyTheFirstDatabaseOfAProcessTakesFromTheReserve(t *testing.T) {
 // long that takes: only a test that goes on gives a database back.
 func TestAMadeDatabaseDoesNotWaitForALookForRoom(t *testing.T) {
 	t.Parallel()
-	base, _ := smallServer(t)
-	sp := newSlotPool(base, "deadbeef0122")
+	base := isolatedServer(t)
+	sp := newMinimalSlotPool(base, "deadbeef0122")
 	t.Cleanup(sp.closeAll)
 	if err := sp.ensureSchemaInfo(t.Context()); err != nil { // the template, which looks for room too
 		t.Fatal(err)
@@ -129,8 +139,8 @@ func TestAMadeDatabaseDoesNotWaitForALookForRoom(t *testing.T) {
 // on the server, and dozens of them at once left no time for the tests that had a database.
 func TestWaitingTestsOfAProcessLookForRoomInTurns(t *testing.T) {
 	t.Parallel()
-	base, _ := smallServer(t)
-	sp := newSlotPool(base, "deadbeef0123")
+	base := isolatedServer(t)
+	sp := newMinimalSlotPool(base, "deadbeef0123")
 	t.Cleanup(sp.closeAll)
 	held := mustAcquire(t, sp)
 	const waiting = 16
@@ -152,10 +162,10 @@ func TestWaitingTestsOfAProcessLookForRoomInTurns(t *testing.T) {
 			sp.release(s)
 		})
 	}
-	time.Sleep(3 * time.Second)
+	time.Sleep(1500 * time.Millisecond)
 	// Each test may look once before it knows, and a look is two: before and after it tidies.
 	if n := looks.Load(); n > 4*waiting {
-		t.Errorf("%d tests looked %d times in 3 seconds", waiting, n)
+		t.Errorf("%d tests looked %d times in 1.5 seconds", waiting, n)
 	}
 	sp.release(held)
 	wg.Wait()

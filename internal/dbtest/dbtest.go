@@ -232,6 +232,7 @@ func closeDefaultPool() {
 	if sp != nil {
 		sp.closeAll()
 	}
+	closeUpgradeTemplates()
 }
 
 func markDirty(dbName string) {
@@ -331,6 +332,7 @@ type slotPool struct {
 	all        []*slot
 
 	disk     func(context.Context, *pgx.Conn) (diskSpace, bool)
+	migrate  func(context.Context, *pgxpool.Pool) error
 	patience time.Duration // how long acquire waits for room on the disk
 	freed    chan struct{} // a database given back while a test waits for room
 	dropped  chan struct{} // a database dropped, so there is room, for the test that looks for it
@@ -461,7 +463,11 @@ func (sp *slotPool) migrateTemplate(ctx context.Context, admin *pgx.Conn) error 
 	if err != nil {
 		return err
 	}
-	migErr := db.Migrate(ctx, p)
+	migrateFn := sp.migrate
+	if migrateFn == nil {
+		migrateFn = db.Migrate
+	}
+	migErr := migrateFn(ctx, p)
 	var tmplMeta string
 	if migErr == nil {
 		tmplMeta, migErr = inspectTemplateMeta(ctx, p)
@@ -1155,29 +1161,45 @@ func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
 // that writer; the inspect after it sees the row. It reports whether the slot is clean, and an
 // error when the connection is no longer fit to use.
 func (sp *slotPool) inspectAndClear(ctx context.Context, conn *pgx.Conn, s *slot) (bool, error) {
-	tx, err := conn.Begin(ctx) // session_replication_role is replica on this connection
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback(context.Background()) //nolint:errcheck // a no-op after Commit
-	if _, err := tx.Exec(ctx, sp.lockSQL); err != nil {
-		return false, err
-	}
+	b := &pgx.Batch{}
+	b.Queue("BEGIN")
+	b.Queue(sp.lockSQL)
+	b.Queue(sp.inspectSQL, s.role)
+	br := conn.SendBatch(ctx, b)
+	_, errBegin := br.Exec()
+	_, errLock := br.Exec()
 	var gotFP string
 	var dirtyTables, dirtySeqs []string
 	var rolesTampered bool
-	if err := tx.QueryRow(ctx, sp.inspectSQL, s.role).Scan(&gotFP, &dirtyTables, &dirtySeqs, &rolesTampered); err != nil {
-		return false, err
+	errInspect := br.QueryRow().Scan(&gotFP, &dirtyTables, &dirtySeqs, &rolesTampered)
+	errClose := br.Close()
+	if errBegin != nil || errLock != nil || errInspect != nil || errClose != nil {
+		_, _ = conn.Exec(context.Background(), "ROLLBACK")
+		return false, errors.Join(errBegin, errLock, errInspect, errClose)
 	}
 	if gotFP != s.fingerprint || rolesTampered {
+		_, _ = conn.Exec(context.Background(), "ROLLBACK")
 		return false, nil
 	}
-	if len(dirtyTables) > 0 || len(dirtySeqs) > 0 {
-		if err := clearDirty(ctx, tx, dirtyTables, dirtySeqs); err != nil {
-			return false, err
-		}
+	clear := &pgx.Batch{}
+	for _, tbl := range dirtyTables {
+		clear.Queue("DELETE FROM " + pgx.Identifier{"public", tbl}.Sanitize())
 	}
-	return true, tx.Commit(ctx)
+	if len(dirtySeqs) > 0 {
+		// setval, not ALTER SEQUENCE ... RESTART: that is DDL, and invalidates every cached plan that
+		// names the sequence (the inspect query, each INSERT that takes a default from it).
+		names := make([]string, len(dirtySeqs))
+		for i, seq := range dirtySeqs {
+			names[i] = pgx.Identifier{"public", seq}.Sanitize()
+		}
+		clear.Queue("SELECT setval(seqrelid, seqstart, false) FROM pg_sequence WHERE seqrelid = ANY($1::regclass[])", names)
+	}
+	clear.Queue("COMMIT")
+	if err := conn.SendBatch(ctx, clear).Close(); err != nil {
+		_, _ = conn.Exec(context.Background(), "ROLLBACK")
+		return false, err
+	}
+	return true, nil
 }
 
 // resetCachedPoolGUCs runs RESET ROLE and RESET ALL on every idle backend of the slot's owner,
@@ -1234,23 +1256,6 @@ func resetPoolSessionGUCs(ctx context.Context, p *pgxpool.Pool) bool {
 		}
 	}
 	return true
-}
-
-func clearDirty(ctx context.Context, tx pgx.Tx, dirtyTables, dirtySeqs []string) error {
-	batch := &pgx.Batch{}
-	for _, tbl := range dirtyTables {
-		batch.Queue("DELETE FROM " + pgx.Identifier{"public", tbl}.Sanitize())
-	}
-	if len(dirtySeqs) > 0 {
-		// setval, not ALTER SEQUENCE ... RESTART: that is DDL, and invalidates every cached plan that
-		// names the sequence (the inspect query, each INSERT that takes a default from it).
-		names := make([]string, len(dirtySeqs))
-		for i, seq := range dirtySeqs {
-			names[i] = pgx.Identifier{"public", seq}.Sanitize()
-		}
-		batch.Queue("SELECT setval(seqrelid, seqstart, false) FROM pg_sequence WHERE seqrelid = ANY($1::regclass[])", names)
-	}
-	return tx.SendBatch(ctx, batch).Close()
 }
 
 func (sp *slotPool) release(s *slot) {

@@ -32,7 +32,7 @@ func TestProposalRoutesAreAccountScoped(t *testing.T) {
 
 func TestProposalRouteUpgrade(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
+	d := dbtest.NewBeforeMigration(t, "20261226T0632_proposal_bot_waits.sql")
 	old := shippedMigrations(t, "20261226T0632_proposal_bot_waits.sql")
 	exec := func(sql string) {
 		t.Helper()
@@ -40,14 +40,12 @@ func TestProposalRouteUpgrade(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
 	migrate := func() {
 		t.Helper()
 		if err := db.MigrateFrom(ctx, d.Owner, old); err != nil {
 			t.Fatal(err)
 		}
 	}
-	migrate()
 	exec("INSERT INTO accounts(id,username,password_hash,role_name) VALUES(1,'reader','x','reader_role')")
 	const file = `INSERT INTO workflow_proposals(account_id,proposer,operation,summary,created_at,expires_at) VALUES(1,'example','create','Create a plan',now(),now()+interval '1 day')`
 	exec(file)

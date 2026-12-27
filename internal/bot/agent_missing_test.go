@@ -36,11 +36,13 @@ func (f *endFixture) back(status string) {
 	}
 }
 
-// passes has the engine look every 10 seconds for d, the turn open each time.
+// passes has the engine look periodically across d, the turn open each time.
 func (f *endFixture) passes(d time.Duration, when string) {
 	f.t.Helper()
-	for range int(d / (10 * time.Second)) {
-		f.after(10 * time.Second)
+	for rem := d; rem > 0; {
+		step := min(time.Minute, rem)
+		rem -= step
+		f.after(step)
 		f.open(when)
 	}
 }

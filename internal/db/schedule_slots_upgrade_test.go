@@ -15,7 +15,7 @@ const scheduleSlotsMigration = "20261225T1615_workflow_schedule_slots.sql"
 // of the version that is live, which knows nothing of the record, are recorded from then on.
 func TestSlotsFromBeforeTheRecordAreNotExplained(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
+	d := dbtest.NewBeforeMigration(t, scheduleSlotsMigration)
 	must := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := d.Owner.Exec(ctx, sql, args...); err != nil {
@@ -28,10 +28,6 @@ func TestSlotsFromBeforeTheRecordAreNotExplained(t *testing.T) {
 			t.Fatalf("%s: %v", sql, err)
 		}
 		return v
-	}
-	must(`DROP SCHEMA public CASCADE; CREATE SCHEMA public`)
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, scheduleSlotsMigration)); err != nil {
-		t.Fatalf("previous schema: %v", err)
 	}
 	must(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'upgrade', 'x', 'upgrade_reader') ON CONFLICT (id) DO NOTHING`)
 	wf := text(`INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES (1, 'w', 1, now(), now()) RETURNING id::text`)

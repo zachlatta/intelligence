@@ -12,7 +12,7 @@ import (
 // to a burst devbox (which no schedule may name), is as it was, and so is one made later.
 func TestExistingSchedulesArePinnedToTheirWorkflowsHost(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
+	d := dbtest.NewBeforeMigration(t, schedulePinMigration)
 	must := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := d.Owner.Exec(ctx, sql, args...); err != nil {
@@ -25,10 +25,6 @@ func TestExistingSchedulesArePinnedToTheirWorkflowsHost(t *testing.T) {
 			t.Fatalf("%s: %v", sql, err)
 		}
 		return v
-	}
-	must(`DROP SCHEMA public CASCADE; CREATE SCHEMA public`)
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, schedulePinMigration)); err != nil {
-		t.Fatalf("previous schema: %v", err)
 	}
 	must(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'upgrade', 'x', 'upgrade_reader') ON CONFLICT (id) DO NOTHING`)
 	must(`INSERT INTO hosts (name, last_seen, ephemeral) VALUES ('host-1', now(), false), ('devbox-1', now(), true)`)
