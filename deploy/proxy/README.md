@@ -53,6 +53,10 @@ It listens on `127.0.0.1:8091` (`PROXY_PORT`). `INTELLIGENCE_NETWORK` is the Doc
 by default. The proxy is bound to loopback because the server believes the forwarded address and
 identity headers `tailscale serve` sets; the proxy passes every header on as it came and adds none.
 
+It takes 1,000 connections at a time; more wait until one ends. Each has a buffer of 128 KiB each way, so
+250 MiB in all, inside the container's 512 MiB (`mem_limit`). With 1,000 downloads that nobody reads,
+HAProxy used 310 MB. Raise `maxconn`, `tune.bufsize` and `mem_limit` together.
+
 After a change to `haproxy.cfg`, `docker compose up -d --force-recreate` restarts the proxy, which
 closes open streams and refuses connections for about a second.
 

@@ -150,9 +150,13 @@ largest tables is not, nor is anything the check cannot judge. Add a mark, on a 
 - `-- deploy: overlap (why)`: the check is wrong about this one, and the old server can live with it.
 
 `make preflight` refuses a new migration that breaks the rule and has no mark
-(`runner.OverlapProblems`). When the server migrates beside another, each migration also waits
-at most a second at a time for a lock and is undone if it takes over ten seconds (`db.MigrateBeside`);
-the new server then stops, and the old one goes on.
+(`runner.OverlapProblems`, rules in `internal/runner/overlap.go`). It judges only the migrations a
+branch adds. The tables it takes for large are a list of seven in that file (`largeTables`): add one
+when another table grows to where work on every row takes seconds.
+
+When the server migrates beside another, each migration also waits at most a second at a time for a
+lock and is undone if it takes over ten seconds (`db.MigrateBeside`); the new server then stops, and
+the old one goes on.
 
 Each account reads only its own rows, and Postgres enforces it, not the app: every table has
 row-level security, and every view is `security_invoker`, so it reads as whoever queries it. A
