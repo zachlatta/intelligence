@@ -348,7 +348,7 @@ func (e *Engine) queueLine(ctx context.Context, tx pgx.Tx, k queueRepo) ([]queue
 	rows, err := tx.Query(ctx, `SELECT r.id::text, r.repo, r.host, coalesce(r.repo_url, ''), r.runtime,
 			coalesce((SELECT max(o.origin_url) FROM host_repositories o WHERE o.host = r.host AND o.directory = r.repo), ''),
 			c.id, c.sha, c.base, c.patch, c.approved_at, c.hold_state, coalesce(c.hold_run_id::text, ''), c.hold_kind,
-			a.run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM workflow_run_events d WHERE d.run_id = r.id AND d.kind = 'denied' AND d.step = c.step AND d.id > c.approved_event_id),
+			a.run_id IS NOT NULL, EXISTS (SELECT 1 FROM workflow_run_events d WHERE d.run_id = r.id AND d.kind = 'denied' AND d.step = c.step AND d.id > c.approved_event_id),
 			coalesce(i.solo_why, ''), i.removed_at IS NOT NULL, coalesce(i.removed_by, ''), coalesce(i.removed_why, ''),
 			coalesce(b.id::text, p.id::text, ''), coalesce(b.head, n.head, ''), coalesce(b.size_bytes, p.bytes, 0), coalesce(b.sha256, p.sha256, '')
 		FROM workflow_runs r
@@ -372,10 +372,10 @@ func (e *Engine) queueLine(ctx context.Context, tx pgx.Tx, k queueRepo) ([]queue
 	for rows.Next() {
 		var c queueChange
 		var repo, host, repoURL, runtime, origin, holdState, holdRun, holdKind, removedBy, removedWhy, head string
-		var stands, removed bool
+		var stands, denied, removed bool
 		it := &c.item
 		if err := rows.Scan(&c.run, &repo, &host, &repoURL, &runtime, &origin, &c.change, &it.Sha, &it.Base, &it.Patch, &c.signedAt, &holdState, &holdRun, &holdKind,
-			&stands, &it.SoloWhy, &removed, &removedBy, &removedWhy, &it.Bundle, &head, &it.Bytes, &it.SHA256); err != nil {
+			&stands, &denied, &it.SoloWhy, &removed, &removedBy, &removedWhy, &it.Bundle, &head, &it.Bytes, &it.SHA256); err != nil {
 			return nil, err
 		}
 		if key, _ := repoIdentity(repo, host, origin); key != k.repo {
@@ -390,6 +390,10 @@ func (e *Engine) queueLine(ctx context.Context, tx pgx.Tx, k queueRepo) ([]queue
 			if holdKind != holdLands {
 				c.why += "'s watch ends"
 			}
+		case denied:
+			c.state, c.why = queueUnsigned, "its sign-off was denied"
+		case holdState == "withdrawn":
+			c.state, c.why = queueUnsigned, "its approval was withdrawn"
 		case !stands:
 			c.state, c.why = queueUnsigned, "its latest sign-off is not approved"
 		case it.Sha == "":

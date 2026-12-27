@@ -62,12 +62,12 @@ func (t releaseTrain) abort(ctx context.Context, tx pgx.Tx, why string, again bo
 		return err
 	}
 	if again {
-		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET train_id=NULL,lease_id=NULL,detail=$2 WHERE train_id=$1 AND status='landing'`, t.ID, why); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET train_id=NULL,lease_id=NULL,started_at=NULL,detail=$2 WHERE train_id=$1 AND status='landing'`, t.ID, why); err != nil {
 			return err
 		}
 		return t.step(ctx, tx, "restarted", why, now)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status='canceled',detail=$2,finished_at=$3 WHERE train_id=$1 AND status='landing'`, t.ID, why, now); err != nil {
+	if err := cancelTrainRequests(ctx, tx, now, why, "train_id=$3", t.ID); err != nil {
 		return err
 	}
 	return t.step(ctx, tx, "blocked", why, now)
@@ -133,15 +133,19 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_queue_settings WHERE account_id=$1 AND repo=$2 AND NOT stopped AND mode='land' AND file_mode='land')`, k.account, k.repo).Scan(&ok); err != nil {
 			return err
 		}
-		if len(active) != 0 {
-			t := active[0]
-			if !ok {
-				return t.abort(ctx, tx, "release disabled or stopped", false, e.Now())
-			}
-			return e.prepareTrain(ctx, tx, k, a, t, &send, &job)
-		}
 		if !ok {
+			if err := cancelTrainRequests(ctx, tx, e.Now(), "release disabled or stopped", "account_id=$3 AND repo=$4 AND handover IS NOT NULL AND train_id IS NULL", k.account, k.repo); err != nil {
+				return err
+			}
+			for _, t := range active {
+				if err := t.abort(ctx, tx, "release disabled or stopped", false, e.Now()); err != nil {
+					return err
+				}
+			}
 			return nil
+		}
+		if len(active) != 0 {
+			return e.prepareTrain(ctx, tx, k, a, active[0], &send, &job)
 		}
 		var waiting bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_requests WHERE account_id=$1 AND repo=$2 AND status='landing' AND handover IS NOT NULL AND train_id IS NULL)`, k.account, k.repo).Scan(&waiting); err != nil || !waiting {
@@ -198,6 +202,9 @@ func (e *Engine) prepareTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	}
 	switch t.Phase {
 	case "testing":
+		if items, err := e.recheckTrain(ctx, tx, k, a, t); err != nil || len(items) == 0 {
+			return err
+		}
 		if !a.passed(ctx, b.Train.Tip, "setup") {
 			return t.step(ctx, tx, t.Phase, "waiting for setup", now)
 		}
@@ -211,28 +218,9 @@ func (e *Engine) prepareTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 }
 
 func (e *Engine) assembleTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority, t releaseTrain, job *trainCheck) error {
-	rows, err := tx.Query(ctx, `SELECT q.handover FROM repo_land_requests q LEFT JOIN repo_queue_items i ON i.run_id=q.run_id
- WHERE q.account_id=$1 AND q.repo=$2 AND q.handover IS NOT NULL AND q.status='landing'
- AND (q.train_id=$3 OR (q.train_id IS NULL AND $4=1)) ORDER BY i.priority_rank NULLS LAST,q.id LIMIT $5`, k.account, k.repo, t.ID, t.Attempt, maxQueueItems)
-	if err != nil {
+	items, err := e.recheckTrain(ctx, tx, k, a, t)
+	if err != nil || len(items) == 0 {
 		return err
-	}
-	list, err := pgx.CollectRows(rows, pgx.RowTo[handover])
-	if err != nil {
-		return err
-	}
-	var items []runner.PlanItem
-	for _, h := range list {
-		if !h.Since.Equal(a.since) {
-			if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status='canceled',finished_at=$2,detail='authority changed' WHERE run_id=$1 AND status='landing'`, h.Item.RunID, e.Now()); err != nil {
-				return err
-			}
-			continue
-		}
-		items = append(items, h.Item)
-	}
-	if len(items) == 0 {
-		return t.abort(ctx, tx, "nothing to assemble", false, e.Now())
 	}
 	if data, err := json.Marshal(items); err != nil || len(data) > hostclient.MaxPlanBytes {
 		return t.step(ctx, tx, "assembling", "assembly exceeds the host byte limit", e.Now())
@@ -315,11 +303,8 @@ func (e *Engine) armTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAu
 	if _, err := tx.Exec(ctx, "UPDATE repo_land_requests SET lease_id=$2,started_at=$3 WHERE train_id=$1 AND status='landing'", t.ID, t.Lease, now); err != nil {
 		return err
 	}
-	if err := e.recheckTrain(ctx, tx, k, a, t); err != nil {
-		if _, del := tx.Exec(ctx, "DELETE FROM repo_land_leases WHERE id=$1", t.Lease); del != nil {
-			return del
-		}
-		return t.abort(ctx, tx, err.Error(), false, now)
+	if items, err := e.recheckTrain(ctx, tx, k, a, t); err != nil || len(items) == 0 {
+		return err
 	}
 	if _, err := tx.Exec(ctx, "UPDATE repo_merge_trains SET release_lease=$2,release_until=$3 WHERE id=$1", t.ID, t.Lease, now.Add(time.Minute)); err != nil {
 		return err
@@ -344,16 +329,11 @@ func (e *Engine) beginTrainPush(ctx context.Context, k queueRepo, a trainAuthori
 		if err != nil {
 			return err
 		}
-		if err := e.recheckTrain(ctx, tx, k, a, t); err != nil {
-			return t.abort(ctx, tx, err.Error(), false, e.Now())
+		if items, err := e.recheckTrain(ctx, tx, k, a, t); err != nil || len(items) == 0 {
+			return err
 		}
 		if !a.passed(ctx, t.Build.Train.Tip, "setup") {
-			return t.abort(ctx, tx, "setup hold", false, e.Now())
-		}
-		for _, it := range t.Build.Train.Items {
-			if it.SecondReview && !a.passed(ctx, t.Build.Train.Tip, "review:"+it.RunID) {
-				return t.abort(ctx, tx, "review withdrawn", false, e.Now())
-			}
+			return t.abort(ctx, tx, "setup hold", true, e.Now())
 		}
 		// Keep the recovery boundary beyond the bounded send, including
 		// when the reservation was claimed close to its original expiry.

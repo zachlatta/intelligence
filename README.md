@@ -6337,8 +6337,10 @@ did before (Approved changes and holds, above; Land service (V2)).
 - **When a bundle is deleted.** As its run ends; once the run has handed over a newer one; an hour after
   an upload that never finished; and 14 days after it was made in any case. The server looks each
   minute, once a bundle's upload URL is over, and `repo_change_bundles` keeps when and why.
-- **The plan.** The server asks a machine that stays on, is online, has a checkout of the repository and
-  runs the least (`merge_queue_plan`); after a plan that failed, another one. It works in a copy of its
+- **The plan.** For `merge_queue_plan` the server needs an available permanent machine with a checkout
+  of the repository and a reported client version matching the server's. It skips intermittent,
+  draining and archived machines. It prefers the least busy eligible machine and, after a recent
+  failure, tries another eligible machine first. The machine works in a copy of its
   own with no remote and runs none of the repository's code. For each change, in order:
   - its commits are rebased on the ones before it. A conflict leaves out that change alone, with its
     files and the change it conflicts with; the others go on;
@@ -6370,8 +6372,9 @@ did before (Approved changes and holds, above; Land service (V2)).
   most one for a repository. The next server goes on from it. A plan that is lost is asked for again
   after five minutes, and one made of a line that has changed since is dropped.
 - **Who may do what.** The owner, in a browser, may do everything. The bot that owns a run may take its
-  change out and put it back. Bots the owner names in `stop_bot_slugs` may stop and start the queue, and
-  those in `reorder_bot_slugs` may put a change first: one gives no right to the other. Both lists are
+  change out and put it back. Bots whose IDs appear in `stop_bot_ids` may stop and start the queue.
+  Those in `reorder_bot_ids` may put a change first. The grants are independent and belong to the bot
+  ID. A replacement bot with the same name inherits neither right. Both lists are
   empty until the owner fills them, and only the owner changes them or the mode. A bot
   acts from its turn, with its agent session, which must allow `input` and cover the run or the
   repository: `intelligence bot queue remove|undo|first --run <id>` and `stop|start --repo <repo>`. Each
@@ -9959,9 +9962,21 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   503 on a server without devboxes.
 - `POST /api/queue/items/{run_id}/remove` `{"why"?, "undo"?: true}`: takes a run's change out of the
   merge queue, or puts it back; `POST /api/queue/items/{run_id}/prioritize` `{}`: puts it first;
-  `POST /api/queue/stop` and `/start` `{"repo", "why"?}`; `POST /api/queue/settings` `{"repo", "mode"?,
-  "stopBotSlugs"?, "reorderBotSlugs"?}`. From the owner's browser only: 200 `{"message"}`, 403, or 404 for a
-  change or repository in no queue.
+  `POST /api/queue/stop` and `/start` take `{"repo", "why"?}`. These routes and the settings route
+  below are for the owner's browser only. They return 200 `{"message"}` on success, 403 for a
+  forbidden request or 404 for a change or repository in no queue.
+- `POST /api/queue/settings` takes `{"repo", "mode"?, "stopBotSlugs"?, "reorderBotSlugs"?, "botIds"?}`.
+  Send only changed fields. Omit an unchanged grant list and send `[]` to clear one. On a form save,
+  include `botIds` mapping each submitted slug to the bot ID displayed when the form opened. This
+  mapping is required for every submitted slug when saving `mode` with grants. A missing or stale
+  ID returns 409. Reload before retrying. An unknown slug returns 400. A standalone grant change
+  without `mode` or `botIds` explicitly grants rights to the current holders of the submitted names.
+- To resolve a held land lease for a repository with release authority, the owner must stop the queue,
+  stop all senders and inspect the protected branch. Send a separate `POST /api/queue/settings`
+  with `{"repo", "resolveLease", "observedTip", "sendersDrained": true, "resolution"}` giving the
+  lease UUID, observed commit SHA and a reason. The server checks the tip and refuses an active
+  sender or insufficient evidence with 409. The audited action releases only that lease. It leaves
+  the queue stopped and grants no approval.
 - `POST /api/bot-turns/{id}/queue/{stop|start}` and `/api/bot-turns/{id}/queue/items/{run}/{remove|prioritize}`,
   with the same bodies and answers, from the turn's host: its bot acts with its live agent session (Merge
   queue, above, says who may do what). 401 without one, 403 for what the session or the owner's lists do

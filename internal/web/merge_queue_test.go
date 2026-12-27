@@ -285,7 +285,21 @@ func TestMergeQueueSaysWhatStaysOut(t *testing.T) {
 	g.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text) SELECT id, account_id, now(), 'denied', step, 'no' FROM workflow_runs WHERE id = $1`, four.id)
 	g.plan()
 	g.wantTrain(1, one, five, two)
-	g.wantState(four, "unsigned", "not approved")
+	g.wantState(four, "unsigned", "its sign-off was denied")
+
+	// A plain reply withdraws the held approval and resumes the run at sign-off.
+	if code, out := held.answer(map[string]any{"text": "Hold off on this."}); code != http.StatusNoContent {
+		t.Fatalf("withdraw approval: %d %s", code, out)
+	}
+	g.plan()
+	g.wantTrain(1, one, five, two)
+	g.wantState(held, "unsigned", "its approval was withdrawn")
+
+	held.must(held.orch, "ask", "--note", "-")
+	g.handedOver(held)
+	held.approve("")
+	g.plan()
+	g.wantTrain(1, one, five, two, held)
 }
 
 // v2Signed is a V2 run of the same repository whose sign-off approved the commit in work, as its last

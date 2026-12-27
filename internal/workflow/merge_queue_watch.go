@@ -136,7 +136,7 @@ func (e *Engine) observeTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		if err := t.finishDelivery(ctx, tx, false, why, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status='canceled',detail=$3,finished_at=$4 WHERE account_id=$1 AND repo=$2 AND status='landing' AND handover IS NOT NULL AND train_id IS DISTINCT FROM $5`, k.account, k.repo, why, now, t.ID); err != nil {
+		if err := cancelTrainRequests(ctx, tx, now, why, "account_id=$3 AND repo=$4 AND handover IS NOT NULL AND train_id IS DISTINCT FROM $5", k.account, k.repo, t.ID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE repo_merge_trains SET state='failed',ended_at=$3,release_phase='restarted',why=$4 WHERE account_id=$1 AND repo=$2 AND state='releasing' AND id<>$5`, k.account, k.repo, now, why, t.ID); err != nil {
