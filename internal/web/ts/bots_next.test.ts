@@ -1036,6 +1036,24 @@ describe("in a page", () => {
     });
   });
 
+  for (const told of [true, false]) {
+    test(`a small scroll between two picture loads holds the reader's place (scroll event ${told ? "first" : "pending"})`, () => {
+      const c = chat([200, 200, 200]);
+      c.s.settle();
+      c.heights[2] = 313;
+      c.s.settle();
+      expect(c.box.scrollTop).toBe(613);
+      // Just outside rounding, with no input event in this document (e.g. over a card).
+      c.scroll(610, told);
+      if (told) expect(c.s.atEnd).toBe(false);
+      c.heights[2] = 553;
+      c.s.settle();
+      c.box.dispatchEvent(new Event("scroll"));
+      expect([c.box.scrollTop, c.ends, c.s.current().end]).toEqual([610, [false], false]);
+      c.s.close();
+    });
+  }
+
   test("a scroll the page has not been told of yet is not undone", () => {
     const c = chat([200, 200, 200]);
     c.s.settle();

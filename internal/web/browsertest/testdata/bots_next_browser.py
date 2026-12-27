@@ -6646,7 +6646,7 @@ def lightbox(browser):
         app = App(browser, ROOT, **screen)
         page, tabs = app.page, []
         app.ctx.on("page", lambda p: tabs.append(p.url))
-        press = lambda at: at.tap() if phone else at.click()
+        press = lambda at, **options: at.tap(**options) if phone else at.click(**options)
 
         # until it is there its place says so; one that does not come says that, with a way to try again and the file itself
         held, fails = [], [True]
@@ -6674,9 +6674,14 @@ def lightbox(browser):
         check(page.evaluate(FITS), "the page is wider than the screen")
         shoot(app, f"picture-failed-{where}")
         fails[0] = False
+        # Both buttons are in view. If the first picture moves the second button during
+        # Playwright's stability check, its next attempt would scroll the button to the bottom.
         for each in [chip, shared]:
-            press(each.get_by_role("button", name="Retry"))
+            press(each.get_by_role("button", name="Retry"), scroll="none")
             expect(each).to_have_attribute("data-picture", "shown")
+        app.drawn()
+        check(app.scroller("b => b.scrollHeight - b.clientHeight - b.scrollTop") <= 1, "Retry moved the chat off the end")
+        expect(app.chat.locator("[data-to-end]")).to_have_count(0)
 
         # a chat opened at its end stays there as its pictures come
         page.goto(f"{base}{ROOT}/chief")
@@ -6792,15 +6797,19 @@ def lightbox(browser):
         expect(view).to_have_count(0)
 
         # and so does one the owner sent
+        sent = app.rows.filter(has=page.get_by_role("button", name="Open mine.png"))
+        before = sent.count()  # the phone's chat has the desktop's
         app.chat.locator("input[type=file]").set_input_files([{"name": "mine.png", "mimeType": "image/png", "buffer": PNG}])
         press(app.chat.get_by_role("button", name="Send"))
-        mine = app.rows.filter(has=page.get_by_role("button", name="Open mine.png")).last
+        expect(sent).to_have_count(before + 1)
+        mine = sent.last
         expect(mine).to_have_attribute("data-role", "user")
         press(mine.get_by_role("button", name="Open mine.png"))
         expect(view).to_be_visible()
         # what comes meanwhile is there afterwards, and the picture stays open
+        said = app.row("Said behind the picture").count()
         control("say", thread=chief, text="Said behind the picture")
-        expect(app.row("Said behind the picture").last).to_be_attached()
+        expect(app.row("Said behind the picture")).to_have_count(said + 1)
         expect(view).to_be_visible()
         page.keyboard.press("Escape")
         expect(view).to_have_count(0)
