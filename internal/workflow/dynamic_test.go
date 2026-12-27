@@ -31,7 +31,7 @@ func dynamicHost(ov *HostAdmissionOverride, ms []recentMinute) capacity {
 	base.DynamicAdmission = true
 	limits, flags := applyHostOverride(base, ov)
 	last := ms[len(ms)-1]
-	c := capacity{host: "host-1", limits: limits, overrides: flags, diskFree: ptrInt64(100 * testGiB), cores: map[string]float64{"build": 2.5, "small-job": 0.2},
+	c := capacity{host: "host-1", limits: limits, overrides: flags, diskFree: ptrInt64(100 * testGiB), cores: map[string]workflowCPU{"build": {cores: 2.5, mean: 1}, "small-job": {cores: 0.2, mean: 0.1}},
 		m:    minute{At: last.At, CPUs: last.CPUs, CPU: last.CPU, Load1: last.Load1, MemTotal: last.MemTotal, MemMin: last.MemAvailable, Complete: true},
 		runs: []hostRun{{ID: "going", Workflow: "build", Active: true, Estimate: 3 * testGiB, Resident: testGiB, Cores: 2}}}
 	c.judge(ms)
@@ -125,8 +125,8 @@ func TestABurstDoesNotPassOnOneReading(t *testing.T) {
 	if n := burst(&c); n != 12 {
 		t.Fatalf("%d runs started on one reading, want 12", n)
 	}
-	// Later minutes show them, but hardly at work: what they may yet use still counts, however long
-	// ago they started, until they use it or end.
+	// Later minutes show them, but hardly at work: the mean of their workflow still counts for each, however
+	// long ago they started, and its p95 for the four where that adds the most.
 	later := c
 	later.runs = append([]hostRun(nil), c.runs...)
 	later.m.At = c.m.At.Add(2 * time.Hour)
@@ -135,18 +135,110 @@ func TestABurstDoesNotPassOnOneReading(t *testing.T) {
 	}
 	quiet := later
 	quiet.runs = append([]hostRun(nil), later.runs...)
-	if n := burst(&quiet); n != 2 {
-		t.Errorf("%d more started beside twelve quiet ones, want 2", n)
+	// Up to 85% there is room for 31.2 cores. Twelve quiet ones take 12 x 0.5 and 4 x 1.5 of it, which leaves
+	// 19.2, or seven of 2.5; six take 9 and leave 22.2, or eight.
+	if n := burst(&quiet); n != 7 {
+		t.Errorf("%d more started beside twelve quiet ones, want 7", n)
 	}
 	ended := later
 	ended.runs = append([]hostRun(nil), later.runs[:7]...)
-	if n := burst(&ended); n != 7 {
-		t.Errorf("%d more started once six of them ended, want 7", n)
+	if n := burst(&ended); n != 8 {
+		t.Errorf("%d more started once six of them ended, want 8", n)
 	}
-	d := c.asDynamic()
-	for using, want := range map[float64]float64{0: 2.5, 1: 1.5, 2.5: 0, 9: 0} {
-		if due := d.dueCores(hostRun{ID: "x", Workflow: "build", Active: true, Cores: using}); due != want {
-			t.Errorf("a run using %.1f of 2.5 cores is charged %.1f more, want %.1f", using, due, want)
+}
+
+// quietHost is a host of 24 CPUs at 8% and a load of 0.1 per CPU, its CPU pressure as given, with n runs of
+// "build" going that use next to nothing now.
+func quietHost(n int, pressure ...float64) capacity {
+	ms := calmMinutes(pressure...)
+	for i := range ms {
+		ms[i].CPUs, ms[i].CPU, ms[i].Load1 = 24, ptrFloat(8), 2.4
+	}
+	c := dynamicHost(nil, ms)
+	c.runs = nil
+	for i := range n {
+		c.runs = append(c.runs, hostRun{ID: fmt.Sprint("quiet-", i), Workflow: "build", Active: true, Estimate: testGiB, Resident: testGiB, Cores: 0.1})
+	}
+	return c
+}
+
+// Quiet runs do not all come to their most at once, so an idle host takes another: neither its CPU limit nor
+// its load limit is a cap on how many runs it has.
+func TestQuietRunsLeaveAnIdleHostRoom(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int{8, 10} {
+		if why := decide(quietHost(n, 1, 1), heavyRun); why != "" {
+			t.Errorf("beside %d quiet runs: %s", n, why)
+		}
+	}
+	load := quietHost(24, 1, 1)
+	load.limits.CPUPct = 0
+	if why := decide(load, heavyRun); why != "" {
+		t.Errorf("with no limit on CPU, 24 quiet runs reach the one on load: %s", why)
+	}
+	// The host is not idle: what they use counts, and so does what they may yet add.
+	busy := quietHost(8, 10, 10)
+	busy.m.CPU = ptrFloat(50)
+	if why := decide(busy, heavyRun); !strings.Contains(why, "8 runs not yet at what they use and this one (queues at 85%)") {
+		t.Errorf("at 50%% CPU: %q", why)
+	}
+}
+
+func TestRunsThatStartTogetherOnAnIdleHostDoNotAllPass(t *testing.T) {
+	t.Parallel()
+	c := quietHost(0, 1, 1)
+	started := 0
+	for i := range 10 {
+		if decide(c, heavyRun) == "" {
+			started++
+			c.runs = append(c.runs, hostRun{ID: fmt.Sprint("new-", i), Workflow: "build", Active: true, Starting: true, Reserving: true, Estimate: testGiB})
+		}
+	}
+	// 8% of 24 CPUs, and 2.5 for each: seven come to 81%, one more would pass 85%.
+	if started != 7 {
+		t.Errorf("%d of ten started on one reading, want 7", started)
+	}
+}
+
+func TestCPUPressureHoldsAnIdleLookingHost(t *testing.T) {
+	t.Parallel()
+	if why := decide(quietHost(8, 1, 25), heavyRun); !strings.Contains(why, "CPU pressure 25% now") {
+		t.Errorf("at 25%% CPU pressure: %q", why)
+	}
+}
+
+// A starting run is charged all its workflow is expected to use, one that goes on its workflow's mean, and the
+// four whose p95 adds the most over that their p95; each less what it uses now.
+func TestWhatTheRunsGoingMayYetAdd(t *testing.T) {
+	t.Parallel()
+	going := func(using ...float64) (runs []hostRun) {
+		for i, v := range using {
+			runs = append(runs, hostRun{ID: fmt.Sprint("r", i), Workflow: "build", Active: true, Cores: v})
+		}
+		return runs
+	}
+	starting := hostRun{ID: "s", Workflow: "build", Active: true, Starting: true, Cores: 1}
+	for name, tc := range map[string]struct {
+		runs  []hostRun
+		cores float64 // beside the 2.5 of the run that asks
+		count int
+	}{
+		"none":                           {nil, 0, 0},
+		"one starting":                   {[]hostRun{starting}, 2.5, 1},
+		"up to four, all of it":          {going(0, 1, 2, 2.4), 2.5 + 1.5 + 0.5 + 0.1, 4},
+		"past its most":                  {going(9), 0, 0},
+		"the rest, the mean":             {going(0, 0, 0, 0, 0, 0.5), 4*2.5 + 1 + 0.5, 6},
+		"the largest come first":         {going(2, 0.5, 0, 0, 0, 0), 4*2.5 + 0.5, 5},
+		"one starting is none of four":   {append(going(0, 0, 0, 0, 0), starting), 2.5 + 4*2.5 + 1, 6},
+		"no history: the host's average": {[]hostRun{{ID: "u", Workflow: "unknown", Active: true, Cores: 1}, {ID: "v", Workflow: "unknown", Active: true, Cores: 3}}, 1, 1},
+		"waiting ones are not going":     {[]hostRun{{ID: "w", Workflow: "build", Waiting: true}}, 0, 0},
+	} {
+		c := quietHost(0, 1)
+		c.runs = tc.runs
+		p := c.asDynamic().project(heavyRun, false)
+		want := (tc.cores + 2.5) / 24
+		if math.Abs(p.load-want) > 1e-9 || math.Abs(p.cpu-100*want) > 1e-9 || p.started != tc.count {
+			t.Errorf("%s: charged %.3f cores for %d runs, want %.3f for %d", name, p.load*24-2.5, p.started, tc.cores, tc.count)
 		}
 	}
 }

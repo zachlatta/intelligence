@@ -25,8 +25,7 @@ const runWaitsSQL = `(r.status = '` + Running + `' AND r.runtime = '` + RuntimeP
 
 // heavy says whether starting k is held to the checks here.
 func (c *capacity) heavy(k candidate) bool {
-	cores, measured := c.cores[k.Workflow]
-	return !k.Scheduled && k.Memory > max(c.limits.LightRunMaxBytes, finderMemory) && !(measured && cores <= lightCores)
+	return !k.Scheduled && k.Memory > max(c.limits.LightRunMaxBytes, finderMemory) && !c.light(k.Workflow)
 }
 
 // heavyWait says why heavy start k waits though it fits the limits every run is held to, or "".

@@ -6,8 +6,8 @@ package workflow
 //
 //   - The host's readings (signals): CPU pressure, load and memory. One that reaches its stop level
 //     stops starts until the host has been under its lower resume level for resumeMinutes.
-//   - What each run going is expected to use and does not use now (dueCores), so that runs that come
-//     together do not all pass on the one reading that shows none of them, nor on a quiet one later.
+//   - What the runs going may yet add (dueCores): all of it for those that no reading shows yet, so that
+//     runs that come together do not all pass on one, and later their mean, and for a few their p95.
 //   - Between the two levels, starts go one at a time.
 //
 // The state of the levels is read from host_minutes each time, so a restart forgets nothing. While
@@ -15,13 +15,20 @@ package workflow
 // would say.
 
 import (
+	"cmp"
 	"fmt"
 	"math"
+	"slices"
 )
 
 const (
 	// resumeMinutes is how many minutes in a row under its resume level end a signal's stop.
 	resumeMinutes = 2
+	// cpuPeaks is how many of the runs going are counted at all they are expected to use; the rest count
+	// at their workflow's mean (dueCores). One test suite runs at a time on a host, so few are at their
+	// most together. Replayed on several days' readings, three let more starts through before the host got
+	// busy and held as many on a calm one, and five held more on a calm one.
+	cpuPeaks = 4
 	// minRunCores is the least a run whose workflow has no CPU history is expected to use.
 	minRunCores = 1
 	// noPressureLoad is the load per CPU that stops starts on a host that reports no CPU pressure
@@ -188,7 +195,7 @@ func (c *capacity) asDynamic() *capacity {
 }
 
 // fitsDynamic is the dynamic check. The static check's limits still hold, on what the host would
-// come to with its starting runs at what they are measured to use; then the host's own signals.
+// come to with what its runs may yet add (dueCores); then the host's own signals.
 // Without a reading to judge by, it says what the static check says.
 func (c *capacity) fitsDynamic(k candidate, alone bool) (blockReason, admitReason string) {
 	if c.basis() == basisNone {
@@ -243,8 +250,8 @@ func (c *capacity) strained(k candidate, alone bool) string {
 
 // light says whether workflow is measured light.
 func (c *capacity) light(workflow string) bool {
-	cores, measured := c.cores[workflow]
-	return measured && cores <= lightCores
+	cpu, measured := c.cores[workflow]
+	return measured && cpu.cores <= lightCores
 }
 
 // lightInTurn is why a measured-light run waits on a busy host, where it may pass the levels and
@@ -274,8 +281,8 @@ func (s signal) level(v float64) string {
 // at least minRunCores; and with none of those to go by, the static check's guess.
 func (c *capacity) expectedCores(workflow string) float64 {
 	cpus := float64(c.m.CPUs)
-	if cores, ok := c.cores[workflow]; ok {
-		return min(cores, maxRunShare*cpus)
+	if cpu, ok := c.cores[workflow]; ok {
+		return min(cpu.cores, maxRunShare*cpus)
 	}
 	sum, n := 0.0, 0
 	for _, r := range c.runs {
@@ -290,19 +297,46 @@ func (c *capacity) expectedCores(workflow string) float64 {
 	return min(max(sum/float64(n), minRunCores), maxRunShare*cpus)
 }
 
-// dueCores is what r, which is going, may yet add to the newest minute: all it is expected to use
-// while no minute can show it, and then what it does not use now, until it ends. As with memory
-// (hostRun.Estimate), a run that is quiet now builds and tests later, whatever its age: runs whose
-// charge faded with time would let others in, and then all be at work at once.
-func (c *capacity) dueCores(r hostRun) float64 {
-	if !c.dynamic || !r.Active {
-		return 0
+// usualCores is what a run of workflow uses on average, as far as its history says: else expectedCores.
+func (c *capacity) usualCores(workflow string) float64 {
+	most := c.expectedCores(workflow)
+	if cpu, ok := c.cores[workflow]; ok {
+		return min(cpu.mean, most)
 	}
-	want := c.expectedCores(r.Workflow)
-	if r.Starting {
-		return want
+	return most
+}
+
+// dueCores is what runs, which are going, may yet add to the newest minute, and how many of them may
+// add any. One that no minute can show yet adds all it is expected to use. The others may be quiet now
+// and build and test later, whatever their age, but not all at once: each adds its workflow's mean less
+// what it uses now, and only the cpuPeaks whose p95 adds the most over that charge add their p95 less
+// what they use now. Charging every run its p95 made the limit on CPU a cap on runs, on a host that
+// was idle.
+func (c *capacity) dueCores(runs []hostRun) (cores float64, n int) {
+	type due struct{ usual, more float64 } // more: what its most adds to usual
+	var going []due
+	for _, r := range runs {
+		most := c.expectedCores(r.Workflow)
+		if r.Starting {
+			cores += most
+			n++
+			continue
+		}
+		usual := max(c.usualCores(r.Workflow)-r.Cores, 0)
+		going = append(going, due{usual, max(most-r.Cores, 0) - usual})
 	}
-	return max(want-r.Cores, 0)
+	slices.SortFunc(going, func(a, b due) int { return cmp.Compare(b.more, a.more) })
+	for i, d := range going {
+		add := d.usual
+		if i < cpuPeaks {
+			add += d.more
+		}
+		if add > 0 {
+			cores += add
+			n++
+		}
+	}
+	return cores, n
 }
 
 // score is the room left on the host with k on it, from 100 (idle) to 0 (at a limit or a stop level),

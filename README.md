@@ -6802,11 +6802,13 @@ to come; the memory they do use is in the measured minute and still counts:
 What a run adds to CPU and load is its own workflow's measured CPU (`workflow_cpu_estimate`,
 readable with SQL): a run's cores are the CPU time its recorded agents used together, averaged over
 the minutes they were measured in, and the workflow's estimate is the p95 (`p95_cores`) across its
-runs that succeeded in the last fourteen days, on any host (`observed_runs`). A queue decision
-may use a CPU estimate up to five minutes old. With at least five
-such runs, a run is charged that many of the host's CPUs, at most 30% of them so that an idle host
-has room for any run; otherwise the default stands, deliberately generous: 10% CPU and 0.15 load
-per CPU.
+runs that succeeded in the last fourteen days, on any host (`observed_runs`); `mean_cores`, their mean,
+is for the dynamic check (Room by what the host reports, below). The server reads the estimates every
+30 seconds, and waits as long to try again after a reading that failed or took over ten seconds. A
+queue decision may use a CPU estimate up to five minutes old; with an older one, or none, it reads
+those of the workflows it needs itself. With at least five such runs, a run is charged that many of the
+host's CPUs, at most 30% of them so that an idle host has room for any run; otherwise the default
+stands, deliberately generous: 10% CPU and 0.15 load per CPU.
 
 A run is **measured light** when that estimate, over at least five runs, is at most half a core. It
 starts past the default CPU and load limits, which are there to hold builds: a small scheduled job
@@ -7009,10 +7011,13 @@ starts. While it is off, the default, every run starts and waits as before.
   minutes of `host_minutes` at each decision, so a restart changes nothing, and a stop also ends once
   none of those minutes is at its first level.
 - **Runs that come together do not pass on one reading.** Each run is charged what its workflow is
-  measured to use until a minute can show it, and then what it does not use now, until it ends: a
-  run that is quiet now builds and tests later, whatever its age. A workflow without history is charged what
-  the runs going on the host use on average now, at least one CPU, or a tenth of the host's CPUs while no
-  such run can be measured. The limits on CPU, load, memory and disk hold on that sum.
+  measured to use (`p95_cores`) until a minute can show it. After that, until it ends, it is charged its
+  workflow's mean (`mean_cores`) less what it uses now: a run that is quiet now builds and tests later,
+  whatever its age. The four runs whose p95 would add the most to that charge are charged their p95 less
+  what they use now instead, as few are at their most at once. So quiet runs do not hold others back on
+  an idle host. A workflow without history is charged what the runs going on the host use on average now,
+  at least one CPU, or a tenth of the host's CPUs while no such run can be measured. The limits on CPU,
+  load, memory and disk hold on that sum.
 - **A host that reports no pressure** (macOS) is stopped by its CPU use (85%, on again under 75%) and by
   a load of 1.0 per CPU instead, and by its memory and swap.
 - **Without a fresh reading** (none, an old one, or one that lacks its CPU or the pressure the host

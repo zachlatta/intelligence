@@ -359,7 +359,7 @@ type capacity struct {
 	away     string
 	diskFree *int64
 	m        minute
-	cores    map[string]float64 // the measured CPU of each workflow with enough history (loadWorkflowCores)
+	cores    map[string]workflowCPU // the measured CPU of each workflow with enough history (loadWorkflowCores)
 	runs     []hostRun
 	short    bool // the host is short of memory (shortOfMemory)
 	// For the dynamic check (dynamic.go): dynamic has project count by its charges; signals are the
@@ -428,17 +428,17 @@ const (
 	maxRunShare = 0.3
 )
 
-// loadWorkflowCores reads the requested workflows' p95 cores directly on a cache miss.
-func loadWorkflowCores(ctx context.Context, tx pgx.Tx, ids []string) (map[string]float64, error) {
-	rows, err := tx.Query(ctx, `SELECT workflow_id::text, p95_cores FROM workflow_cpu_estimate
+// loadWorkflowCores reads the requested workflows' measured CPU directly on a cache miss.
+func loadWorkflowCores(ctx context.Context, tx pgx.Tx, ids []string) (map[string]workflowCPU, error) {
+	rows, err := tx.Query(ctx, `SELECT workflow_id::text, p95_cores, mean_cores, observed_runs FROM workflow_cpu_estimate
 		WHERE workflow_id = ANY($1::uuid[]) AND observed_runs >= $2`, ids, minCPURuns)
 	if err != nil {
 		return nil, err
 	}
-	all := map[string]float64{}
+	all := map[string]workflowCPU{}
 	var id string
-	var cores float64
-	_, err = pgx.ForEachRow(rows, []any{&id, &cores}, func() error { all[id] = cores; return nil })
+	var cpu workflowCPU
+	_, err = pgx.ForEachRow(rows, []any{&id, &cpu.cores, &cpu.mean, &cpu.runs}, func() error { all[id] = cpu; return nil })
 	return all, err
 }
 
@@ -448,11 +448,11 @@ func (c *capacity) charge(workflow string) (cpuPct, load float64) {
 		share := c.expectedCores(workflow) / float64(c.m.CPUs)
 		return 100 * share, share
 	}
-	cores, ok := c.cores[workflow]
+	cpu, ok := c.cores[workflow]
 	if !ok || c.m.CPUs <= 0 {
 		return defaultRunCPUPct, defaultRunLoad
 	}
-	share := min(cores/float64(c.m.CPUs), maxRunShare)
+	share := min(cpu.cores/float64(c.m.CPUs), maxRunShare)
 	return 100 * share, share
 }
 
@@ -714,8 +714,7 @@ func (c *capacity) fitsStatic(k candidate, alone bool) (blockReason, admitReason
 		}
 		return c.host + " is near capacity: " + strings.Join(why, "; "), ""
 	}
-	cores, measured := c.cores[k.Workflow]
-	light := measured && cores <= lightCores
+	light := c.light(k.Workflow)
 	var passed []string // the default limits k starts past because it is measured light
 	cpuBlocked := false
 	if m.CPU != nil {
@@ -827,7 +826,7 @@ func (c *capacity) fitsStatic(k candidate, alone bool) (blockReason, admitReason
 	if len(why) == 0 {
 		if len(passed) > 0 {
 			return "", fmt.Sprintf("measured light (%.2f cores p95) past default limits on %s; %s",
-				cores, strings.Join(passed, " and "), memAdmit)
+				c.cores[k.Workflow].cores, strings.Join(passed, " and "), memAdmit)
 		}
 		return "", memAdmit
 	}
@@ -844,7 +843,7 @@ type projection struct {
 	kStart          float64   // the part of kHeadroom its start takes
 	othersPeak      float64   // the MemPeaks largest peaks to come of the runs going
 	counted         int       // how many peaks othersPeak sums
-	cpu, load       float64   // what the runs still starting, and k, add to CPU % and load per CPU (charge)
+	cpu, load       float64   // what the runs still starting (charge; dynamic: those going, dueCores), and k, add to CPU % and load per CPU
 	with            string    // those runs, in words
 	peaks           []float64 // every going run's peak to come, largest first (one for the test line)
 }
@@ -856,7 +855,8 @@ func (c *capacity) project(k candidate, alone bool) projection {
 	p := projection{used: float64(c.m.MemTotal - c.m.MemMin)}
 	p.cpu, p.load = c.charge(k.Workflow)
 	var ownResident float64
-	linePeak := -1.0 // the largest peak to come of the runs in the test line; below 0 without one
+	var due []hostRun // the runs that count in the dynamic check's charge
+	linePeak := -1.0  // the largest peak to come of the runs in the test line; below 0 without one
 	for _, r := range c.runs {
 		if r.ID == k.ID {
 			ownResident = float64(r.Resident)
@@ -876,12 +876,10 @@ func (c *capacity) project(k candidate, alone bool) projection {
 			continue
 		}
 		p.active++
-		switch due := c.dueCores(r); {
-		case c.dynamic && due > 0:
-			p.started++
-			p.cpu += 100 * due / float64(c.m.CPUs)
-			p.load += due / float64(c.m.CPUs)
-		case !c.dynamic && r.Starting:
+		switch {
+		case c.dynamic:
+			due = append(due, r)
+		case r.Starting:
 			p.started++
 			cpu, load := c.charge(r.Workflow)
 			p.cpu += cpu
@@ -899,6 +897,12 @@ func (c *capacity) project(k candidate, alone bool) projection {
 			continue
 		}
 		p.peaks = append(p.peaks, headroom)
+	}
+	if c.dynamic {
+		cores, n := c.dueCores(due)
+		p.started = n
+		p.cpu += 100 * cores / float64(c.m.CPUs)
+		p.load += cores / float64(c.m.CPUs)
 	}
 	if linePeak >= 0 {
 		p.peaks = append(p.peaks, linePeak)

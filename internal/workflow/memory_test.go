@@ -221,7 +221,7 @@ func TestLightRunAdmissionBypassesActivePeakWithOOMSafety(t *testing.T) {
 	// more of it than a measured-light run uses, a light run still obeys the CPU and load limits.
 	busy := base
 	busy.m.CPUs = 8
-	busy.cores = map[string]float64{"wf-heavy": 0.51, "wf-light": 0.5}
+	busy.cores = map[string]workflowCPU{"wf-heavy": {cores: 0.51}, "wf-light": {cores: 0.5}}
 	for _, workflow := range []string{"", "wf-unmeasured", "wf-heavy"} {
 		k := candidate{Memory: finderMemory, Workflow: workflow}
 		busy.m.CPU, busy.m.Load1 = ptrFloat(80), 1

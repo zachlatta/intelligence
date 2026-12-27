@@ -57,7 +57,7 @@ func loadedMinute(t *testing.T, d dbtest.DB, at time.Time, cpu, load1, mem float
 	}
 }
 
-// workflow_cpu_estimate is each workflow's p95, across its runs that succeeded in the last fourteen
+// workflow_cpu_estimate is each workflow's p95 and mean, across its runs that succeeded in the last fourteen
 // days, of the cores a run's agents together used on average over its measured minutes.
 func TestWorkflowCPUEstimateMeasuresTheWorkflowsRecentRuns(t *testing.T) {
 	t.Parallel()
@@ -77,9 +77,9 @@ func TestWorkflowCPUEstimateMeasuresTheWorkflowsRecentRuns(t *testing.T) {
 		WHERE r.workflow_id = $1 AND h.agent_id LIKE 'cpu-%'`, wf); err != nil {
 		t.Fatal(err)
 	}
-	code, r := sqlPost(t, h, q("SELECT observed_runs, p95_cores FROM workflow_cpu_estimate WHERE workflow_id = '"+wf+"'"))
-	if code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != float64(5) || math.Abs(r.Rows[0][1].(float64)-0.48) > 1e-6 {
-		t.Fatalf("estimate = %d %+v, want p95 0.48 cores over 5 runs", code, r)
+	code, r := sqlPost(t, h, q("SELECT observed_runs, p95_cores, mean_cores FROM workflow_cpu_estimate WHERE workflow_id = '"+wf+"'"))
+	if code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != float64(5) || math.Abs(r.Rows[0][1].(float64)-0.48) > 1e-6 || math.Abs(r.Rows[0][2].(float64)-0.3) > 1e-6 {
+		t.Fatalf("estimate = %d %+v, want p95 0.48 and mean 0.3 cores over 5 runs", code, r)
 	}
 }
 

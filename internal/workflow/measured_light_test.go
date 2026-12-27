@@ -17,7 +17,7 @@ func busyHost(ov *HostAdmissionOverride) capacity {
 		overrides: flags,
 		m:         minute{MemTotal: 32 * g, MemMin: 24 * g, CPUs: 8, CPU: ptrFloat(96), Load1: 24},
 		diskFree:  ptrInt64(100 * g),
-		cores:     map[string]float64{"wf-light": 0.3, "wf-heavy": 2.4},
+		cores:     map[string]workflowCPU{"wf-light": {cores: 0.3}, "wf-heavy": {cores: 2.4}},
 	}
 }
 
@@ -99,7 +99,7 @@ func TestMeasuredLightRunObeysEveryOtherLimit(t *testing.T) {
 func TestStartingRunsAreChargedTheirWorkflowsMeasuredCPU(t *testing.T) {
 	t.Parallel()
 	c := busyHost(nil)
-	c.cores["wf-huge"] = 20
+	c.cores["wf-huge"] = workflowCPU{cores: 20}
 	c.runs = []hostRun{
 		{ID: "a", Active: true, Starting: true, Workflow: "wf-heavy"},
 		{ID: "b", Active: true, Starting: true, Workflow: "wf-unmeasured"},

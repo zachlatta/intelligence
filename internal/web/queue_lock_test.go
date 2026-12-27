@@ -106,6 +106,82 @@ func TestQueueCPUReadsBeforeLocks(t *testing.T) {
 	pass(1)
 }
 
+// failCPURefresh fails each read of the estimates while broken, as one that runs into its time limit does.
+type failCPURefresh struct {
+	sentQueries
+	broken bool
+}
+
+func (f *failCPURefresh) TraceQueryStart(ctx context.Context, conn *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	ctx = f.sentQueries.TraceQueryStart(ctx, conn, q)
+	if f.broken && strings.Contains(q.SQL, "workflow_cpu_estimate") {
+		failed, cancel := context.WithCancel(ctx)
+		cancel()
+		return failed
+	}
+	return ctx
+}
+
+// A failed refresh of the estimates is tried again when the next would have been due, not at every pass: each try
+// can take ten seconds, in which no queue moves. The estimates from before it stay in use.
+func TestAFailedCPURefreshWaitsForItsNextTime(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v")
+	sendReport(t, h, wfReport())
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	loadedMinute(t, d, clock.Now(), 97, 24, 0.3)
+	wf := namedWorkflow(t, h, "small", "/w/app")
+	cpuRuns(t, d, wf, 0.2, 0.2, 0.2, 0.2, 0.2)
+	trace := &failCPURefresh{}
+	e := workflow.NewEngine(tracedPool(t, d, trace), clock.Now)
+	logged := 0
+	e.Logf = func(format string, _ ...any) {
+		if strings.Contains(format, "refresh CPU estimates") {
+			logged++
+		}
+	}
+	reads := func(what string, want int, do func() error) {
+		t.Helper()
+		trace.sent = nil
+		if err := do(); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		n := 0
+		for _, q := range trace.sent {
+			if strings.Contains(q.SQL, "workflow_cpu_estimate") {
+				n++
+			}
+		}
+		if n != want {
+			t.Errorf("%s: %d reads of the estimates, want %d", what, n, want)
+		}
+	}
+	pass := func() error { return e.StartQueued(t.Context()) }
+	reads("the first pass", 1, pass)
+	trace.broken = true
+	clock.Add(30 * time.Second)
+	reads("one that fails", 1, pass)
+	clock.Add(15 * time.Second)
+	reads("the pass after it", 0, pass)
+	cpuRuns(t, d, wf, 4) // a fresh reading would queue the run
+	reads("a new run", 0, func() error {
+		run, err := e.StartRun(t.Context(), h.acct.ID, wf, "Small job", "")
+		if err == nil && runField(t, h, run, "status") != "starting" {
+			t.Errorf("a run by the estimates from before = %v, want starting", runField(t, h, run, "status"))
+		}
+		return err
+	})
+	clock.Add(15 * time.Second)
+	reads("the next time", 1, pass)
+	if logged != 2 {
+		t.Errorf("logged %d failures, want 2", logged)
+	}
+	trace.broken = false
+	clock.Add(30 * time.Second)
+	reads("once it can be read again", 1, pass)
+}
+
 func TestQueueCPUFallback(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)

@@ -31,7 +31,7 @@ var (
 	finderRun    = candidate{ID: "k", Memory: finderMemory, Workflow: "build"}
 	measuredRun  = candidate{ID: "k", Memory: 3 * testGiB, Workflow: "small-job"}
 	notHeavy     = map[string]candidate{"scheduled": scheduledRun, "light": finderRun, "measured light": measuredRun}
-	jobCores     = map[string]float64{"small-job": 0.2}
+	jobCores     = map[string]workflowCPU{"small-job": {cores: 0.2}}
 )
 
 func TestTheTwoLargestPeaksCountUntilTheirRunsEnd(t *testing.T) {
