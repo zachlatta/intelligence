@@ -33,7 +33,14 @@ func holdDir(dir string, how int) (func(), error) {
 		_ = f.Close()
 		return nil, err
 	}
-	return func() { _ = f.Close() }, nil
+	return func() { letGo(f) }, nil
+}
+
+// letGo unlocks f as well as closing it: a child process being started at that moment has a copy of the
+// open file, and the lock with it, until its own program runs.
+func letGo(f *os.File) {
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = f.Close()
 }
 
 // useCheckout keeps Clean away from dir until the function it returns is called.
@@ -57,7 +64,7 @@ func (h GitHubTrain) Clean(ctx context.Context, keep []string) error {
 	}
 	all, err := os.ReadDir(h.Dir)
 	if err != nil {
-		_ = lock.Close()
+		letGo(lock)
 		return errTrainRead
 	}
 	stuck := false
@@ -97,7 +104,7 @@ func (h GitHubTrain) Clean(ctx context.Context, keep []string) error {
 		}
 	}
 	go func() {
-		defer func() { _ = lock.Close() }()
+		defer letGo(lock)
 		trash, _ := filepath.Glob(filepath.Join(h.Dir, trainTrash+"*"))
 		for _, dir := range trash {
 			_ = removeTree(dir) // the next cleaning tries again, and says so
