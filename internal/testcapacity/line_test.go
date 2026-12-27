@@ -171,7 +171,7 @@ func (h *host) start(name string, argv []string, env ...string) *proc {
 	p.Dir = h.worktree(name)
 	p.Env = append(os.Environ(), "PATH="+h.bin+":"+os.Getenv("PATH"), "PWD="+p.Dir,
 		"INTELLIGENCE_TEST_CAPACITY_HELD=", "INTELLIGENCE_RUNNER_IO=", "INTELLIGENCE_TEST_CAPACITY_DIR="+h.locks,
-		"INTELLIGENCE_TEST_LEGACY_LOCK="+h.old)
+		"INTELLIGENCE_TEST_LEGACY_LOCK="+h.old, "INTELLIGENCE_TEST_SLOTS=2")
 	p.Env = append(p.Env, env...)
 	r, w, err := os.Pipe()
 	if err != nil {

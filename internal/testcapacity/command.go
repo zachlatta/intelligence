@@ -18,8 +18,8 @@ const usage = `usage: testcapacity [--package] command [args...]
        testcapacity --status
 
 Runs command under this host's test capacity: a full suite, one at a time on the host, or with
---package one package's tests, which need only one of the two slots. A command that names every
-package (./...) is a full suite either way. --status prints the full-suite line.`
+--package one package's tests, which need only one of the host-wide slots. A command that names
+every package (./...) is a full suite either way. --status prints the full-suite line.`
 
 const packageLimitEnv = "INTELLIGENCE_TEST_PACKAGE_MIB"
 
@@ -50,6 +50,11 @@ func Main(args []string, getenv func(string) string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, usage)
 		return 2
 	}
+	slots, err := Slots(getenv)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
 	single = single && !everyPackage(args)
 	limit := int64(7 * 1024)
 	if value := getenv(packageLimitEnv); single && value != "" {
@@ -67,7 +72,7 @@ func Main(args []string, getenv func(string) string, stderr io.Writer) int {
 	}
 	hostname, _ := os.Hostname()
 	asked := time.Now()
-	lease, err := Acquire(ctx, Request{Dir: dir, Package: single, Legacy: LegacyLock(getenv, hostname),
+	lease, err := Acquire(ctx, Request{Dir: dir, Package: single, Slots: slots, Legacy: LegacyLock(getenv, hostname),
 		WorkDir: realPath(wd), Command: commandWords(args), Landing: askServer, Out: stderr})
 	if err != nil {
 		fmt.Fprintln(stderr, err)

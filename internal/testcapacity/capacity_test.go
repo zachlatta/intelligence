@@ -11,9 +11,9 @@ import (
 	"time"
 )
 
-// acquire takes a single package's lease in dir; waiting is called with each report of the wait.
+// acquire takes a single package's lease in dir with a fixed 2-slot cap; waiting is called with each report of the wait.
 func acquire(ctx context.Context, dir string, waiting func()) (*Lease, error) {
-	return Acquire(ctx, Request{Dir: dir, Package: true, Out: reports(waiting)})
+	return Acquire(ctx, Request{Dir: dir, Package: true, Slots: 2, Out: reports(waiting)})
 }
 
 type reports func()

@@ -1,7 +1,7 @@
 // Package testcapacity bounds heavyweight test suites across worktrees on one host: one full suite
-// at a time, which the run that is landing gets first, and two slots that suites and single
-// packages share. These are local process leases, not application state. The kernel releases them
-// when the last process that holds one exits.
+// at a time, which the run that is landing gets first, and host-wide slots (at least two, scaled
+// with host CPU and RAM) that suites and single packages share. These are local process leases, not
+// application state. The kernel releases them when the last process that holds one exits.
 package testcapacity
 
 import (
@@ -15,9 +15,6 @@ import (
 	"syscall"
 	"time"
 )
-
-// Slots is how many heavy commands run at once, a full suite included.
-const Slots = 2
 
 // Dir is where the leases live: INTELLIGENCE_TEST_CAPACITY_DIR when set; inside a V2 run
 // container (INTELLIGENCE_RUNNER_IO, which only the runner sets) the container's own temp
@@ -54,6 +51,7 @@ func LegacyLock(getenv func(string) string, hostname string) string {
 type Request struct {
 	Dir     string // where the leases live (Dir)
 	Package bool   // a single package: a slot is enough
+	Slots   int    // host-wide slots; <= 0 uses Slots(os.Getenv)
 	Legacy  string // the old lock's path (LegacyLock), "" for none
 	WorkDir string // the checkout it runs in, by its real path
 	Command string // in words, for the others in line
@@ -91,7 +89,15 @@ func Acquire(ctx context.Context, r Request) (*Lease, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &waiter{Request: r, place: p, old: &oldLock{path: r.Legacy}, order: &order{ask: r.Landing}}
+	slots := r.Slots
+	if slots <= 0 {
+		if n, err := Slots(os.Getenv); err == nil {
+			slots = n
+		} else {
+			slots = MinSlots
+		}
+	}
+	w := &waiter{Request: r, slots: slots, place: p, old: &oldLock{path: r.Legacy}, order: &order{ask: r.Landing}}
 	if !r.Package {
 		if w.wrapper, err = heldByWrapper(r.Legacy); err != nil {
 			w.say("the old lock %s cannot be read (%v): going on without it", r.Legacy, err)
@@ -126,6 +132,7 @@ func Acquire(ctx context.Context, r Request) (*Lease, error) {
 
 type waiter struct {
 	Request
+	slots   int
 	place   *place
 	wrapper wrapper
 	old     *oldLock
@@ -146,13 +153,13 @@ func (w *waiter) step(ctx context.Context) (*Lease, error) {
 		// A suite that has its lock and only lacks a slot gets the next one.
 		ahead := w.ahead(line.waiting(kindPackage))
 		if n := len(line.inPhase(kindSuite, phaseSlot)); n > 0 || len(ahead) > 0 {
-			w.report("waiting for test capacity (%d host-wide slots): %d ahead", Slots, n+len(ahead))
+			w.report("waiting for test capacity (%d host-wide slots): %d ahead", w.slots, n+len(ahead))
 			return nil, nil
 		}
-		slot, err := takeSlot(w.Dir)
+		slot, err := takeSlot(w.Dir, w.slots)
 		if err != nil || slot == nil {
 			if err == nil {
-				w.report("waiting for test capacity (%d host-wide slots): nobody is ahead", Slots)
+				w.report("waiting for test capacity (%d host-wide slots): nobody is ahead", w.slots)
 			}
 			return nil, err
 		}
@@ -195,10 +202,14 @@ func (w *waiter) step(ctx context.Context) (*Lease, error) {
 			return nil, err
 		}
 	}
-	slot, err := takeSlot(w.Dir)
+	slot, err := takeSlot(w.Dir, w.slots)
 	if err != nil || slot == nil {
 		if err == nil {
-			w.reportLine(line, suites, 0, "a slot: single packages have both")
+			waitsFor := "a slot: single packages have both"
+			if w.slots != 2 {
+				waitsFor = fmt.Sprintf("a slot: single packages hold all %d", w.slots)
+			}
+			w.reportLine(line, suites, 0, waitsFor)
 		}
 		return nil, err
 	}
@@ -244,9 +255,9 @@ func (w *waiter) leave() {
 	w.place.sweep()
 }
 
-// takeSlot takes a free slot, or returns nil when both are taken.
-func takeSlot(dir string) (*os.File, error) {
-	for slot := range Slots {
+// takeSlot takes a free slot, or returns nil when all slots are taken.
+func takeSlot(dir string, slots int) (*os.File, error) {
+	for slot := range slots {
 		f, err := tryLock(filepath.Join(dir, fmt.Sprintf("intelligence-heavy-test-%d.lock", slot)))
 		if err != nil || f != nil {
 			return f, err

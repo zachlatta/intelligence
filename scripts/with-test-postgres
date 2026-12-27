@@ -8,8 +8,11 @@
 #
 # By default, reuses a warm tmpfs-backed container (intelligence-test-pg-warm on 127.0.0.1:15432)
 # so repeated runs skip Postgres startup and share pre-migrated dbtest slots.
-# Its 4 GB hold a full suite's slots (one database per test running at once, about 28 MB each: 72,
-# about 2.1 GB), the room they grow into and a few of other runs. Nothing else stays: before making a
+# Its tmpfs defaults to 4 GB on smaller hosts and scales with host RAM (8 GB at >= 64 GiB, 12 GB at
+# >= 128 GiB; override with INTELLIGENCE_TEST_PG_TMPFS_SIZE) so larger hosts with more concurrent
+# test slots have room for their databases. Its 4 GB minimum holds a full suite's slots (one database
+# per test running at once, about 28 MB each: 72, about 2.1 GB), the room they grow into and a few of
+# other runs. Nothing else stays: before making a
 # database, dbtest drops what other migration versions left, but for the slots still in use. When
 # those in use alone would fill the disk, dbtest keeps a reserve free and lets tests wait for a slot
 # (internal/dbtest/space.go). So the health check below looks only at whether Postgres answers, not
@@ -64,6 +67,50 @@ container_addr() {
 pg_net="${INTELLIGENCE_TEST_PG_NETWORK:-intelligence-test-pg}"
 pg_subnet="${INTELLIGENCE_TEST_PG_SUBNET:-10.217.54}"
 
+# warm_tmpfs_size scales the shared warm container's tmpfs with host RAM so concurrent test slots
+# on larger hosts have room for their databases. Linux reports a few percent less than nominal RAM
+# after firmware and kernel reservations, so thresholds sit slightly below 64 GiB and 128 GiB.
+warm_tmpfs_size() {
+  if [ -n "${INTELLIGENCE_TEST_PG_TMPFS_SIZE:-}" ]; then
+    echo "$INTELLIGENCE_TEST_PG_TMPFS_SIZE"
+    return
+  fi
+  local mem_mib=0
+  if [ -r /proc/meminfo ]; then
+    local key val _
+    while read -r key val _; do
+      if [ "$key" = "MemTotal:" ]; then
+        case "$val" in ''|*[!0-9]*) ;; *) mem_mib=$(( val / 1024 )) ;; esac
+        break
+      fi
+    done < /proc/meminfo
+  elif command -v sysctl >/dev/null 2>&1; then
+    local mem_bytes
+    mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+    case "$mem_bytes" in ''|*[!0-9]*) ;; *) mem_mib=$(( mem_bytes / 1048576 )) ;; esac
+  fi
+  if [ -r /sys/fs/cgroup/memory.max ]; then
+    local cg_bytes
+    read -r cg_bytes < /sys/fs/cgroup/memory.max || true
+    case "$cg_bytes" in
+      ''|*[!0-9]*) ;;
+      *)
+        local cg_mib=$(( cg_bytes / 1048576 ))
+        if [ "$mem_mib" -eq 0 ] || [ "$cg_mib" -lt "$mem_mib" ]; then
+          mem_mib=$cg_mib
+        fi
+        ;;
+    esac
+  fi
+  if [ "$mem_mib" -ge 122880 ]; then # >= 120 GiB (~128 GiB nominal)
+    echo 12g
+  elif [ "$mem_mib" -ge 61440 ]; then # >= 60 GiB (~64 GiB nominal)
+    echo 8g
+  else
+    echo 4g
+  fi
+}
+
 # start_container runs container $1 from image $2, published as $3, at $pg_subnet.$4 if that is free,
 # else at an address Docker picks on its default network. Any further arguments are docker run options
 # for both.
@@ -71,7 +118,7 @@ start_container() {
   local name=$1 image=$2 publish=$3 host=$4
   shift 4
   local args=(-d --rm --name "$name"
-    --tmpfs /var/lib/postgresql/18/docker:rw,size=4g
+    --tmpfs "/var/lib/postgresql/18/docker:rw,size=${pg_tmpfs_size:-4g}"
     --shm-size=1g
     -e POSTGRES_PASSWORD=test -e POSTGRES_INITDB_ARGS="-c scram_iterations=1"
     -p "$publish" "$@")
@@ -192,6 +239,7 @@ pg_image=postgres:18-bookworm
 if [ "${INTELLIGENCE_TEST_PG_EPHEMERAL:-0}" = 1 ]; then
   name="intelligence-test-pg-$$"
   start_one_shot() {
+    pg_tmpfs_size="${INTELLIGENCE_TEST_PG_TMPFS_SIZE:-4g}"
     start_container "$name" "$pg_image" 127.0.0.1::5432 10 \
       --memory="${INTELLIGENCE_TEST_PG_MEMORY:-6g}" \
       --memory-swap="${INTELLIGENCE_TEST_PG_MEMORY_SWAP:-10g}"
@@ -272,6 +320,7 @@ fi
     rm -f "$ready_file"
     docker rm -f -v "$name" >/dev/null 2>&1 || true
     # the address follows the port, which a second warm container (another name) has its own of
+    pg_tmpfs_size=$(warm_tmpfs_size)
     start_container "$name" "$pg_image" "127.0.0.1:${port}:5432" "$((port % 200 + 20))"
     for _ in $(seq 1 200); do
       docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && break
