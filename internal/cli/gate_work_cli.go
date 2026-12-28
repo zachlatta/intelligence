@@ -24,9 +24,11 @@ import (
 const maxReport = 32 << 20
 
 // readGateWork reads the work in dir and the named report ("" for none). What it cannot read of the
-// checkout it leaves out, and the server says what to do if the run needs it.
-func readGateWork(ctx context.Context, dir, report string) (*workflow.GateWork, error) {
-	w := &workflow.GateWork{}
+// checkout it leaves out, and the server says what to do if the run needs it. release is the commit a gate
+// passed on that work is evidence of to a release (workflow/release_evidence.go): the very one the work
+// was read at, nil when anything is uncommitted, the report included, or dir is in no checkout.
+func readGateWork(ctx context.Context, dir, report string) (w *workflow.GateWork, release *workflow.SignoffChange, err error) {
+	w = &workflow.GateWork{}
 	git := func(args ...string) (string, error) {
 		out, err := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-C", w.Dir}, args...)...).Output()
 		return string(out), err
@@ -39,35 +41,42 @@ func readGateWork(ctx context.Context, dir, report string) (*workflow.GateWork, 
 		}
 		sum, at, err := hashReport(reportPath)
 		if err != nil {
-			return nil, fmt.Errorf("--report %s: %w", report, err)
+			return nil, nil, fmt.Errorf("--report %s: %w", report, err)
 		}
 		w.Report, w.ReportName, w.ReportAt = sum, report, at.Unix()
 	}
 	if w.Dir = gitTop(ctx, dir); w.Dir == "" {
-		return w, nil
+		return w, nil, nil
 	}
 	head, err := git("log", "-1", "--format=%H %ct")
 	if err != nil {
-		return w, nil
+		return w, nil, nil
 	}
 	sha, at, _ := strings.Cut(strings.TrimSpace(head), " ")
 	status, err := git("status", "--porcelain", "-z", "--untracked-files=all")
 	if err != nil {
-		return w, nil
+		return w, nil, nil
 	}
 	if w.HeadAt, err = strconv.ParseInt(at, 10, 64); err != nil {
-		return w, nil
+		return w, nil, nil
 	}
 	if log, err := git("log", "-g", "-n", strconv.Itoa(workflow.MaxWorkChanges), "--date=unix", "--format=%H %gd", "HEAD"); err == nil {
 		w.Changes = reflogChanges(log)
 	}
-	w.Head, w.Uncommitted = sha, countChanges(status, w.Dir, reportPath)
+	w.Uncommitted = countChanges(status, w.Dir, reportPath)
 	if n, err := git("rev-list", "--count", "refs/remotes/origin/"+cmp.Or(originDefault(ctx, w.Dir), "main")+"..HEAD"); err == nil {
 		if ahead, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
 			w.Ahead = &ahead
 		}
 	}
-	return w, nil
+	// All of the above is of one commit only when it is still checked out.
+	if again, err := git("rev-parse", "--verify", "HEAD"); err == nil && strings.TrimSpace(again) == sha {
+		w.Head = sha
+		if status == "" && commitRe.MatchString(sha) {
+			release = &workflow.SignoffChange{Head: sha}
+		}
+	}
+	return w, release, nil
 }
 
 // reflogChanges are the times in a reflog, listed as "<commit> HEAD@{<Unix seconds>}" newest first, at

@@ -1179,7 +1179,9 @@ runner. `internal/workflow/gate_reviews.go` drives it; `internal/cli/gate_work_c
   SHA-256 of the file's text (`work` report, `report_name`). Any change ends it: a commit, an amend, a
   rebase, an edit of the report. Uncommitted changes (tracked edits, new files Git does not ignore) are
   refused, as no verdict covers them. A verdict from another folder of the repository counts when that
-  folder is at the same commit; `next` itself must run in the run's own worktree.
+  folder is at the same commit; `next` itself must run in the run's own worktree. The commit a gate
+  records for a merge queue release is this same one: a commit made while the work is read, or a move
+  that names two commits, is refused.
 - **The reviewer** is the calling agent, judged by what the host reports about the run's agents and
   never by a name in a summary. Refused (403): the orchestrator; an agent that worked at a step that
   is no gate, sign-off steps included (started during one, or active again in one:

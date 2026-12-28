@@ -761,6 +761,78 @@ func TestRunsFromBeforeTheRuleGoOnAsTheyWere(t *testing.T) {
 	}
 }
 
+// A commit made while next reads the work: the run may not leave the gate on one commit's verdict with
+// another recorded for its release.
+//
+// Not parallel: it puts its own git in PATH.
+func TestACommitWhileNextReadsTheWork(t *testing.T) {
+	g := newVerdictRig(t)
+	g.built()
+	g.agent("checker", g.orch)
+	g.must("checker", pass...)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	// The commit comes once, right after the work's own commits are counted.
+	script := `#!/bin/sh
+case "$*" in
+"--no-optional-locks -C $TEST_CHECKOUT rev-list --count refs/remotes/origin/main..HEAD")
+	"$REAL_GIT" "$@" || exit
+	[ -e "$0.done" ] && exit
+	: > "$0.done"
+	exec "$REAL_GIT" -C "$TEST_CHECKOUT" -c user.name=a -c user.email=a@example.com commit -q --allow-empty -m three ;;
+esac
+exec "$REAL_GIT" "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REAL_GIT", git)
+	t.Setenv("TEST_CHECKOUT", g.work)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	g.refused(g.orch, []string{"next", "--summary", "done"}, "a commit was made meanwhile")
+	if _, err := os.Stat(filepath.Join(bin, "git.done")); err != nil {
+		t.Fatalf("no commit was made while next read the work: %v", err)
+	}
+	g.refused(g.orch, []string{"next", "--summary", "done"}, "the work changed since the last verdict")
+}
+
+// Whatever a client sends, the commit a gate records for a release is the one it was checked on.
+func TestAGateAndItsReleaseTakeOneCommit(t *testing.T) {
+	t.Parallel()
+	g := newVerdictRig(t)
+	g.built()
+	g.agent("checker", g.orch)
+	g.must("checker", pass...)
+	head, other, ahead := g.git(g.work, "rev-parse", "HEAD"), strings.Repeat("c", 40), 1
+	send := func(kind string, w workflow.GateWork, sha string) (int, string) {
+		t.Helper()
+		w.Dir = g.work
+		body, err := json.Marshal(workflow.Move{Move: kind, Summary: "x", Why: "x", Work: &w, Change: &workflow.SignoffChange{Head: sha}, Finish: &workflow.FinishReport{NoCode: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := call(t, anon(g.h), http.MethodPost, "/api/workflow-runs/"+g.id+"/moves", string(body), map[string]string{"Authorization": "Bearer " + keyOf(t, g.h, "host-1")})
+		return rec.Code, rec.Body.String()
+	}
+	for _, kind := range []string{"next", "skip", "done"} {
+		if code, out := send(kind, workflow.GateWork{Head: head, Ahead: &ahead}, other); code != http.StatusConflict || !strings.Contains(out, "two different commits") {
+			t.Errorf("%s with another commit for the release = %d %s", kind, code, out)
+		}
+		g.at("meets")
+	}
+	if code, out := send("next", workflow.GateWork{Head: head, Ahead: &ahead}, head); code != http.StatusOK {
+		t.Fatalf("next with one commit = %d %s", code, out)
+	}
+	g.at("fit")
+	if n := g.count(`SELECT count(*) FROM gate_passes p JOIN gate_attestations a ON a.id = p.attestation_id
+		JOIN workflow_run_gate_heads h ON h.run_id = p.run_id AND h.step = p.step AND h.sha = a.sha WHERE p.run_id = $1`); n != 1 {
+		t.Errorf("%d gate passes have their verdict's commit for the release, want 1", n)
+	}
+}
+
 func TestAnOlderHostsRunIsNotStuck(t *testing.T) {
 	t.Parallel()
 	g := newVerdictRig(t)

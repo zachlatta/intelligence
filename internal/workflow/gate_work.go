@@ -43,7 +43,7 @@ func (w boundWork) on() string { return verdict{work: w.kind, sha: w.sha, report
 func (w GateWork) bind() (boundWork, string) {
 	switch {
 	case w.Dir != "" && w.Head == "":
-		return boundWork{}, "Git could not read this checkout's commit and changes. See what git status says there, and run this again."
+		return boundWork{}, "Git could not read this checkout's commit and changes, or a commit was made meanwhile. See what git status says there, and run this again."
 	case w.Head != "" && w.Uncommitted > 0:
 		return boundWork{}, fmt.Sprintf("the worktree has %d uncommitted %s (tracked edits, or new files Git does not ignore), and a verdict is on committed work. "+
 			"Commit what belongs to the work, have Git ignore or remove the rest, and run this again.", w.Uncommitted, plural(w.Uncommitted, "change", "changes"))

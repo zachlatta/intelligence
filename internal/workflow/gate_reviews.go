@@ -447,6 +447,11 @@ func (e *Engine) requireVerdict(ctx context.Context, tx pgx.Tx, r run, m Move) e
 		}
 		return conflict("Not moved: %s", why)
 	}
+	// The commit a release takes as having passed here (recordGateHead) is the one that is checked.
+	if m.Change != nil && m.Change.Head != m.Work.Head {
+		return conflict("Not moved: this move names two different commits, %q as the work and %q as the change. A commit made while it was read does that: run it again.",
+			shortSha(m.Work.Head), shortSha(m.Change.Head))
+	}
 	v, err := latestVerdict(ctx, tx, r, r.Step, &w)
 	if err != nil {
 		return err

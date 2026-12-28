@@ -249,7 +249,11 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		}
 		if err == nil && (m.Move == "next" || m.Move == "skip" || m.Move == "done" || m.Move == "review") {
 			if agentSock(getenv) == "" { // a V2 run's host reads its commit itself
-				m.Work, err = readGateWork(ctx, getenv("PWD"), m.Report)
+				var head *workflow.SignoffChange
+				m.Work, head, err = readGateWork(ctx, getenv("PWD"), m.Report)
+				if m.Move == "next" {
+					m.Change = head // the commit a V1 gate passed, for a release (workflow/release_evidence.go)
+				}
 			} else if m.Report != "" {
 				err = errors.New("--report is for a V1 run: a V2 run's review is of its commit")
 			}
@@ -263,12 +267,6 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 			if m.Check, cerr = repoLandCheck(ctx, run, m.Test, getenv, stderr, client); cerr != nil {
 				fmt.Fprintf(stderr, "Not checked: %v\n", cerr)
 				return 1
-			}
-		}
-		if err == nil && m.Move == "next" && agentSock(getenv) == "" {
-			// The commit a V1 gate passed, for a release (release_evidence.go).
-			if head := cleanHead(ctx, getenv("PWD")); head != "" {
-				m.Change = &workflow.SignoffChange{Head: head}
 			}
 		}
 		body, _ = json.Marshal(m)

@@ -130,26 +130,3 @@ func fetchOrigin(ctx context.Context, top string) string {
 		"+refs/heads/"+branch+":refs/remotes/origin/"+branch).Run()
 	return branch
 }
-
-// cleanHead is the commit of the checkout at dir, "" when something in it is uncommitted or it is none.
-func cleanHead(ctx context.Context, dir string) string {
-	top := gitTop(ctx, dir)
-	if top == "" {
-		return ""
-	}
-	git := func(args ...string) (string, bool) {
-		out, err := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-C", top}, args...)...).Output()
-		return strings.TrimSpace(string(out)), err == nil
-	}
-	head, ok := git("rev-parse", "--verify", "HEAD")
-	if !ok || !commitRe.MatchString(head) {
-		return ""
-	}
-	if status, ok := git("status", "--porcelain", "--untracked-files=all"); !ok || status != "" {
-		return ""
-	}
-	if again, ok := git("rev-parse", "--verify", "HEAD"); !ok || again != head {
-		return ""
-	}
-	return head
-}
