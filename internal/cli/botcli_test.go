@@ -678,6 +678,25 @@ func TestBotCLIProposeReasonAndUnknownAskerNote(t *testing.T) {
 	}
 }
 
+func TestBotCLICreateLeavesChannelsToTheServer(t *testing.T) {
+	t.Parallel()
+	calls, getenv, srv := botCLIServer(t)
+	var out bytes.Buffer
+	if code := BotCLI(t.Context(), []string{"create", "--slug", "fern", "--name", "Fern", "--model-group", "main"}, getenv, strings.NewReader(""), &out, &out, srv.Client()); code != 0 {
+		t.Fatalf("create = %d %s", code, out.String())
+	}
+	sent := calls()
+	if len(sent) != 1 || sent[0].path != "/api/bots" {
+		t.Fatalf("create sent %v", sent)
+	}
+	if _, named := sent[0].body["commsWakesEnabled"]; named {
+		t.Error("create sent an owner-only setting")
+	}
+	if !strings.Contains(BotCLIUsage, "New bots are let into Channels") {
+		t.Error("create help omits the Channels default")
+	}
+}
+
 // The old prompt is gone: asking for it is refused before anything is sent, and --legacy-prompt=false, which a
 // script may still say, sends nothing of it.
 func TestBotCLIRefusesTheOldPrompt(t *testing.T) {

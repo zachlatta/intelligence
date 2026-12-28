@@ -1,0 +1,8 @@
+{
+  "id": "new-bots-in-channels",
+  "released": "2026-12-29",
+  "title": "New bots can use Channels from the start",
+  "summary": "You can mention a new bot in a Channels topic right away. To opt out, uncheck “Topics in Channels may wake it” under Advanced in New bot (/bots), or turn it off later in the bot’s Settings. Existing bots and the account’s Pause bot wakes setting stay as they were.",
+  "media": "new-bots-in-channels.png",
+  "mediaAlt": "The New bot form on a phone with Advanced open and Topics in Channels may wake it checked."
+}

@@ -182,6 +182,8 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
           <label className="check"><input type="checkbox" name="ownerMain" checked={!shares && ownerMain} disabled={shares} onChange={(e) => { engine.haptics.play("tick"); setOwnerMain(e.target.checked); }} /> Only you and the bot in the main chat (it does its other work in the background, and posts here when it needs you)</label>
           {shares && <p className="meta pl-6">Off while a repository is attached on V1 Paseo: its turns share one checkout, so two cannot edit it at once.</p>}
         </div>
+        <input type="hidden" name="commsShown" />
+        <label className="check"><input type="checkbox" name="commsWakes" defaultChecked onChange={() => engine.haptics.play("tick")} /> Topics in Channels may wake it. Off: no topic wakes it, not even you, and its instructions do not mention Channels</label>
         <Field label="Starter preset"><select value={preset?.key} onChange={(e) => choose(e.target.value)}>{presets.map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}</select></Field>
         <div className={FIELDS}>
           <Field label="Slug" hint="its address"><input name="slug" className="mono" pattern="[a-z0-9][a-z0-9\-]{0,47}" placeholder="auto-generated" value={slug ?? (name ? slugify(name) : "")} onChange={(e) => setSlug(e.target.value || null)} /></Field>

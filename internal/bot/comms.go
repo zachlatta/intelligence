@@ -623,7 +623,7 @@ func (s *Store) HostPostTopic(ctx context.Context, account int64, host, turnID s
 	return out, err
 }
 
-// commsBot is the account's bot id, when its owner has let it into Channels.
+// commsBot is the account's bot id, unless its owner has turned Channels off for it.
 func commsBot(ctx context.Context, q querier, account int64, id string) (Bot, error) {
 	b, err := loadBot(ctx, q, account, id, false)
 	if err == nil && !b.CommsWakesEnabled {

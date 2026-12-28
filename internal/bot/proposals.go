@@ -275,6 +275,9 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		if err := decodeStrictJSON(rawBot, &spec); err != nil {
 			return "", nil, nil, toWorkflowErr(err)
 		}
+		if spec.CommsWakesEnabled != nil {
+			return "", nil, nil, toWorkflowErr(errCommsWakesOwnerOnly)
+		}
 		slug := strings.TrimSpace(spec.Slug)
 		if !slugRe.MatchString(slug) {
 			return "", nil, nil, toWorkflowErr(bad("slug %q: 1 to 48 lower-case letters, digits and -, starting with a letter or digit", slug))
@@ -577,12 +580,13 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 			tmpl = TemplateBlank
 		}
 		var id string
+		// comms_wakes_enabled is on as for any new bot (Create): a proposal cannot name it
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
 				created_by, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model,
-				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, owner_main, turn_limit_minutes, max_goals)
+				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, owner_main, turn_limit_minutes, max_goals, comms_wakes_enabled)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20, $21,
-				nullif($22, '')::uuid, nullif($23, '')::uuid, $24, $25, $26, nullif($27, 0), $28, $29, coalesce($30, ''), coalesce($31, ''), $32, nullif($33::int, 0), nullif($34::int, 0))
+				nullif($22, '')::uuid, nullif($23, '')::uuid, $24, $25, $26, nullif($27, 0), $28, $29, coalesce($30, ''), coalesce($31, ''), $32, nullif($33::int, 0), nullif($34::int, 0), true)
 			RETURNING id::text`,
 			account, proposed.Slug, proposed.Name, proposed.Role, proposed.Primary, tmpl,
 			proposed.Provider, proposed.Model, proposed.Thinking, proposed.BGProvider, proposed.BGModel, proposed.BGThinking,

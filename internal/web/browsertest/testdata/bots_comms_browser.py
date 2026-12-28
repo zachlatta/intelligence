@@ -22,9 +22,8 @@ def turn_of(slug):
 
 
 def seed():
-    """Chief and Scout are let in, bots' wakes let go; one topic is open, one waits on the owner and one is resolved."""
-    for slug in ["chief", "scout"]:
-        api("PUT", f"/api/bots/{slug}", {"commsWakesEnabled": True})
+    """Chief and Scout are let in and Helper is not, bots' wakes let go; one topic is open, one waits on the owner and one is resolved."""
+    api("PUT", "/api/bots/helper", {"commsWakesEnabled": False})
     api("PUT", "/api/comms/settings", {"paused": False})
     late = api("POST", "/api/comms/topics", {"channel": "engineering", "topic": "The example feed is late", "text": "@chief why is it late? cc @_scout"})["topic"]["id"]
     chief = turn_of("chief")
@@ -277,9 +276,9 @@ def switches(browser):
     page = app.page
     pause = page.locator("[data-switch=pause]")
     on = lambda name: sql(f"SELECT comms_wakes_enabled FROM bots WHERE slug = '{name}'")[0][0] in (True, "true", "t")
-    # it lands paused, with no bot let in
+    # it lands paused, with every bot let in
     expect(pause).to_have_attribute("aria-checked", "true")
-    expect(page.locator("[data-let-in] summary")).to_contain_text("Bots let in (0 of 3)")
+    expect(page.locator("[data-let-in] summary")).to_contain_text("Bots let in (3 of 3)")
     pause.click()
     expect(pause).to_have_attribute("aria-checked", "false")
     expect(other.page.locator("[data-switch=pause]")).to_have_attribute("aria-checked", "false")
@@ -287,19 +286,19 @@ def switches(browser):
     expect(other.page.locator("[data-switch=pause]")).to_have_attribute("aria-checked", "true")
     page.locator("[data-let-in] summary").click()
     page.locator("[data-switch=scout]").click()
-    expect(page.locator("[data-switch=scout]")).to_have_attribute("aria-checked", "true")
-    expect(page.locator("[data-let-in] summary")).to_contain_text("Bots let in (1 of 3)")
-    check(on("scout") and not on("chief"), "the server kept another switch")
+    expect(page.locator("[data-switch=scout]")).to_have_attribute("aria-checked", "false")
+    expect(page.locator("[data-let-in] summary")).to_contain_text("Bots let in (2 of 3)")
+    check(not on("scout") and on("chief"), "the server kept another switch")
     shot(app, "desktop-switches")
     other.done()
     app.done()
     app = App(browser, "/bots/scout#settings", calm=True)
     form = app.page.get_by_role("form", name="Bot settings")
     box = form.locator("input[name=commsWakes]")
-    expect(box).to_be_checked()
-    box.uncheck()
+    expect(box).not_to_be_checked()
+    box.check()
     form.get_by_role("button", name="Save settings").click()
-    eventually(lambda: not on("scout"), "its settings turned it off")
+    eventually(lambda: on("scout"), "its settings turned it on")
     app.done()
 
 

@@ -305,7 +305,7 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 - ` + "`intelligence bot goal pause|resume|cancel <id-or-prefix> [--reason <why>]`" + `
 `)
 	writeOpenGoals(&b, in.OpenGoals, false)
-	if bt.CommsWakesEnabled { // off, the default, leaves the prompt as it was before Channels
+	if bt.CommsWakesEnabled { // off leaves the prompt as it was before Channels
 		b.WriteString(channelsPrompt)
 	}
 	b.WriteString(`

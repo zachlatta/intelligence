@@ -107,10 +107,15 @@ test("New bot starts with Only you and the bot in the main chat on, turns off wi
   expect(box?.checked).toBe(true);
   flushSync(() => box!.click());
   expect(box?.checked).toBe(false);
+  // So does Channels, which is on until it is unticked.
+  const comms = host.querySelector<HTMLInputElement>("[name=commsWakes]");
+  expect(comms?.checked).toBe(true);
+  flushSync(() => comms!.click());
   setVal(host.querySelector<HTMLInputElement>("[name=name]")!, "Scout");
   flushSync(() => host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
   await settle();
   expect((posted[0] as Record<string, unknown>)?.ownerMain).toBe(false);
+  expect((posted[0] as Record<string, unknown>)?.commsWakesEnabled).toBe(false);
 
   flushSync(() => root.unmount());
   globalThis.fetch = realFetch;

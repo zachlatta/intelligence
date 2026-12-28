@@ -56,7 +56,7 @@ export interface BotFormValues {
   quietTz: string;
   repo?: string;
   repoUrl?: string;
-  commsWakes?: boolean; // topics may wake it; only the settings have it
+  commsWakes?: boolean; // topics in Channels may wake it; left out, a new bot is let in
 }
 
 function quietHours(v: BotFormValues, browserTz: string): BotQuietHours {
@@ -101,6 +101,7 @@ export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
   };
   if (v.avatarShape) spec.avatarShape = v.avatarShape;
   if (v.avatarColor) spec.avatarColor = v.avatarColor;
+  if (v.commsWakes !== undefined) spec.commsWakesEnabled = v.commsWakes;
   if (v.ownerMain !== undefined) spec.ownerMain = v.ownerMain && !sharesCheckout(v); // left out, the server decides
   const turns = (v.maxTurns ?? "").trim();
   if (turns !== "") spec.maxTurns = Number(turns);

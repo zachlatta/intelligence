@@ -258,33 +258,36 @@ func TestABotWithTopicWakesOffIsNeverWoken(t *testing.T) {
 	}
 }
 
-// Only the signed-in owner turns a bot's wakes on: no agent token, whatever it may do, and no proposal.
+// Only the signed-in owner turns a bot's wakes on or off: no agent token, whatever it may do, and no proposal.
 func TestOnlyTheOwnerTurnsTopicWakesOn(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	b := f.bot(f.ann, "alpha-bot")
-	on := true
 	id := f.token(f.ann, "bot_edit")
-	_, err := f.s.Update(f.ctx, f.ann, Token(id, "agent-x"), "alpha-bot", Patch{CommsWakesEnabled: &on})
-	wantStatus(t, err, 403)
-	if got, _ := f.s.Get(f.ctx, f.ann, b.ID); got.CommsWakesEnabled {
-		t.Fatal("an agent token turned it on")
+	for _, is := range []bool{false, true} {
+		f.topicWakes("alpha-bot", is)
+		for _, requested := range []bool{!is, is} {
+			_, err := f.s.Update(f.ctx, f.ann, Token(id, "agent-x"), "alpha-bot", Patch{CommsWakesEnabled: &requested})
+			wantStatus(t, err, 403)
+		}
+		if got, _ := f.s.Get(f.ctx, f.ann, b.ID); got.CommsWakesEnabled != is {
+			t.Fatalf("an agent token turned it from %v to %v", is, !is)
+		}
 	}
-	f.topicWakes("alpha-bot", true)
 	// saving other settings leaves it on
 	if got, err := f.s.Update(f.ctx, f.ann, owner, "alpha-bot", Patch{Role: str("Reads feeds")}); err != nil || !got.CommsWakesEnabled {
 		t.Fatalf("%+v, %v", got, err)
 	}
 }
 
-// Requirement 3: it lands paused. Bots' posts are kept and wake no one, and say so; the owner's wake.
+// Requirement 3: it lands paused, though a new bot is let in. Bots' posts are kept and wake no one, and say so; the owner's wake.
 func TestChannelsLandsPaused(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
 	for _, slug := range []string{"alpha-bot", "beta-bot"} {
-		if b := f.bot(f.ann, slug); b.CommsWakesEnabled {
-			t.Fatalf("%s starts with topic wakes on", slug)
+		if b := f.bot(f.ann, slug); !b.CommsWakesEnabled {
+			t.Fatalf("%s starts with topic wakes off", slug)
 		}
 	}
 	paused, err := CommsPaused(f.ctx, f.d.Owner, f.ann)
@@ -301,8 +304,6 @@ func TestChannelsLandsPaused(t *testing.T) {
 	if err != nil || len(ch) != 4 {
 		t.Fatalf("default channels = %+v, %v", ch, err)
 	}
-	f.topicWakes("alpha-bot", true)
-	f.topicWakes("beta-bot", true)
 	p := f.tells(f.working("alpha-bot"), "Plan", "@beta-bot hello")
 	if p.Wakes[0].Status != WakeRefused || p.Wakes[0].Reason != whyPaused || p.Topic.BotTurnsUsed != 0 || len(f.notes(p.Topic.ID)) != 1 {
 		t.Fatalf("posted = %+v, notes %q", p, f.notes(p.Topic.ID))

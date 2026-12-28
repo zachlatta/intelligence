@@ -1390,8 +1390,8 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `avatarShape`, `avatarColor` (its character: Bots pages, below), `ownerMain` (the main chat only yours, from the start: on unless its turns share one checkout), `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `turnLimitMinutes` (15 to 240; 20 unless given), `quietHours`, `reflectEnabled`, `reflectEveryHours`, `files`) |
-| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (including `status` `active` or `paused`, and `maxTurns`, how many turns run at once, and `maxGoals`, how many goals; `turnLimitMinutes`, how long one may run; `reflectEnabled` and `reflectEveryHours`: Reflection, above; `keepHost`: Which host, above, and in no proposal) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `avatarShape`, `avatarColor` (its character: Bots pages, below), `ownerMain` (the main chat only yours, from the start: on unless its turns share one checkout), `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `turnLimitMinutes` (15 to 240; 20 unless given), `quietHours`, `commsWakesEnabled` (owner only, defaults to true), `reflectEnabled`, `reflectEveryHours`, `files`) |
+| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (including `commsWakesEnabled` for the owner only, `status` `active` or `paused`, and `maxTurns`, how many turns run at once, and `maxGoals`, how many goals; `turnLimitMinutes`, how long one may run; `reflectEnabled` and `reflectEveryHours`: Reflection, above; `keepHost`: Which host, above, and in no proposal) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/unarchive` `{"slug"?}` | owner, token `bot_unarchive` | 200 `{"bot", "already", "notes"}`: the archived bot (its id, or its slug when only one archived bot had it) back as it was, `notes` saying what is not; `already` when it was live, and nothing changed; 409 when a live bot has its slug, which `slug` avoids (Archive and Unarchive, above) |
 | `GET /api/bots/profile` | owner, any token of scope `all`, a host key | 200 About you (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never written). `GET` and `PUT /api/bots/owner-rules` are the same two routes |
@@ -1906,15 +1906,21 @@ talk in topics, in the open, instead of the owner carrying what one bot said to 
 (`comms_channels`; `general`, `engineering`, `home` and `dm` are made the first time Channels is
 used, and the owner adds more) holds topics (`comms_topics`), and a topic is one thing being worked
 out: its messages (`comms_messages`), its state (`open`, `waiting_owner`, `resolved`, with the
-decision as summed up) and how many more turns bots may start in it. It lands doing nothing:
+decision as summed up) and how many more turns bots may start in it.
 
-- *Two switches, both off.* One lets a bot in (`bots.comms_wakes_enabled`: **Bots let in**, beside the
-  topics, or the bot's settings), and one, **Pause bot wakes**, is the account's
-  (`bot_comms_settings.bot_comms_paused`, on at first, and with no row). A bot with its own switch
-  off is woken by nobody, the owner included (the topic says so), its prompt is what it was before
-  Channels, to the byte, and its turns' Channels routes answer 403. While the account is paused, a
-  bot's post is kept and says that it woke no one; the owner's still wakes the bots that are let in.
-  Only the owner, signed in, changes either: an agent token gets 403, and a bot cannot let itself in.
+- *Which bots can use Channels.* New bots start with **Topics in Channels may wake it**
+  (`bots.comms_wakes_enabled`) checked. This applies to the New bot page, `POST /api/bots`,
+  `intelligence bot create` and approved create proposals, including pending ones. The owner can
+  uncheck it under **Advanced** during creation, send `commsWakesEnabled: false`, or change it
+  later in Settings or **Bots let in** beside the topics. Creation code sets this default. The
+  database default stays `false` for older servers. Existing bots keep their setting through
+  updates, archiving, restoration and undo. With it off, even the owner cannot wake the bot in a
+  topic. Its prompt omits Channels and its Channels routes return 403.
+- *Pause bot wakes* applies to the whole account (`bot_comms_settings.bot_comms_paused`, on
+  initially and when there is no row). While paused, a bot's post is saved and wakes nobody.
+  The owner can still wake bots that allow it. Only the signed-in owner can change either
+  switch. Agent tokens and proposals that specify `commsWakesEnabled` on create or update
+  receive 403.
 - *Who a message wakes.* `@slug` wakes that bot, at most 4 in one message (400 past it). `@_slug` only
   tells it: it reads that in its next topic turn. `@owner`, or `--escalate`, puts the topic in the
   owner's Needs you. When the owner answers in the topic without mentioning a bot, the answer wakes

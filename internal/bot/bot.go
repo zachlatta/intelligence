@@ -227,7 +227,7 @@ type Bot struct {
 	OwnerMain             bool   `json:"ownerMain"`
 	AllowEmergencyNotices bool   `json:"allowEmergencyNotices"`
 	BackgroundThreadID    string `json:"backgroundThreadId,omitempty"`
-	// CommsWakesEnabled lets topics wake it and it use Channels (comms.go); false, the default, leaves
+	// CommsWakesEnabled lets topics wake it and it use Channels (comms.go): on for a new bot. Off leaves
 	// its prompt as it was before Channels.
 	CommsWakesEnabled bool `json:"commsWakesEnabled"`
 	// KeepHost: its turns are not moved to a host with more room (host_choice.go). Host, when set, says where they run in any case.
@@ -356,6 +356,9 @@ type Spec struct {
 	MaxTurns              int         `json:"maxTurns,omitempty"`         // 0 defaults to NewBotDefaultMaxTurns (2) for new bots; 1 for one turn at a time
 	TurnLimitMinutes      int         `json:"turnLimitMinutes,omitempty"` // 15 to 240; 0 for the default (20)
 	QuietHours            *QuietHours `json:"quietHours"`
+	// CommsWakesEnabled lets it into Channels from the start: on, but for the signed-in owner who says false.
+	// No agent token and no proposal gives it (errCommsWakesOwnerOnly).
+	CommsWakesEnabled *bool `json:"commsWakesEnabled,omitempty"`
 	// ReflectEnabled is true and ReflectEveryHours 24 unless given (reflect.go).
 	ReflectEnabled    *bool             `json:"reflectEnabled,omitempty"`
 	ReflectEveryHours *int              `json:"reflectEveryHours,omitempty"`
@@ -628,6 +631,9 @@ func isUnique(err error, constraint string) bool {
 // spec.Files gives), each file with its first revision. An agent's token must carry create; it
 // cannot make a primary bot.
 func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spec) (Bot, error) {
+	if spec.CommsWakesEnabled != nil && (actor.Origin != OriginOwner || actor.TokenID != "") {
+		return Bot{}, errCommsWakesOwnerOnly
+	}
 	slug := strings.TrimSpace(spec.Slug)
 	if !slugRe.MatchString(slug) {
 		return Bot{}, bad("slug %q: 1 to 48 lower-case letters, digits and -, starting with a letter or digit", slug)
@@ -646,7 +652,7 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
 		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: strings.TrimSpace(spec.Repo), RepoURL: strings.TrimSpace(spec.RepoURL),
 		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), MaxTurns: spec.MaxTurns, TurnLimitMinutes: spec.TurnLimitMinutes, MaxGoals: spec.MaxGoals, PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel,
-		ReflectEnabled: true, ReflectEveryHours: DefaultReflectEveryHours}
+		CommsWakesEnabled: spec.CommsWakesEnabled == nil || *spec.CommsWakesEnabled, ReflectEnabled: true, ReflectEveryHours: DefaultReflectEveryHours}
 	b.reflect(spec.ReflectEnabled, spec.ReflectEveryHours)
 	if b.MaxTurns == 0 {
 		b.MaxTurns = NewBotDefaultMaxTurns
@@ -712,13 +718,13 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
 				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model,
-				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, owner_main, turn_limit_minutes, max_goals)
+				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, owner_main, turn_limit_minutes, max_goals, comms_wakes_enabled)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $21, $22,
-				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27, nullif($28, 0), $29, $30, $31, $32, $33, nullif($34, 0), nullif($35, 0))
+				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27, nullif($28, 0), $29, $30, $31, $32, $33, nullif($34, 0), nullif($35, 0), $36)
 			RETURNING id::text`,
 			account, b.Slug, b.Name, b.Role, b.Primary, b.Template, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel,
 			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji,
-			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, spec.AllowEmergencyNotices, b.MaxTurns, b.ReflectEnabled, b.ReflectEveryHours, b.AvatarShape, b.AvatarColor, b.OwnerMain, b.TurnLimitMinutes, b.MaxGoals).Scan(&id)
+			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, spec.AllowEmergencyNotices, b.MaxTurns, b.ReflectEnabled, b.ReflectEveryHours, b.AvatarShape, b.AvatarColor, b.OwnerMain, b.TurnLimitMinutes, b.MaxGoals, b.CommsWakesEnabled).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return conflict("this account already has a bot named %s", b.Slug)

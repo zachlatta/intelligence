@@ -264,6 +264,7 @@ export interface BotSpec {
   maxTurns?: number;
   turnLimitMinutes?: number;
   quietHours?: BotQuietHours | null;
+  commsWakesEnabled?: boolean | null;
   reflectEnabled?: boolean | null;
   reflectEveryHours?: number | null;
   files: Record<string, string>;

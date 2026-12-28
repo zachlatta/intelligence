@@ -133,8 +133,8 @@ test("New bot: a name is enough; what is picked shows at once and is sent", asyn
   expect([host.querySelector("[role=alert]")?.textContent, cta().disabled]).toEqual(["taken", false]);
   const [method, url, body] = sent[0]!;
   expect([method, url]).toEqual(["POST", "/api/bots"]);
-  const { slug, name, avatarShape, avatarColor, modelGroup, maxTurns, ownerMain } = body;
-  expect({ slug, name, avatarShape, avatarColor, modelGroup, maxTurns, ownerMain }).toEqual({ slug: "fern-keeper", name: "Fern Keeper", avatarShape: "flower", avatarColor: "pink", modelGroup: "g1", maxTurns: 2, ownerMain: true });
+  const { slug, name, avatarShape, avatarColor, modelGroup, maxTurns, ownerMain, commsWakesEnabled } = body;
+  expect({ slug, name, avatarShape, avatarColor, modelGroup, maxTurns, ownerMain, commsWakesEnabled }).toEqual({ slug: "fern-keeper", name: "Fern Keeper", avatarShape: "flower", avatarColor: "pink", modelGroup: "g1", maxTurns: 2, ownerMain: true, commsWakesEnabled: true });
 });
 
 test("New bot: the primary bot starts as the white orb, until another is picked", async () => {

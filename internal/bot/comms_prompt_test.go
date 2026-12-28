@@ -76,7 +76,7 @@ var promptsBeforeChannels = map[string]string{
 // finalNote is what a message turn is told of its final answer.
 const finalNote = " It is posted after a `bot reply` too, so if the whole answer is already sent, answer exactly " + NoReply + "."
 
-// A bot whose topic wakes are off (every bot, until its owner turns them on) gets byte for byte the
+// A bot whose topic wakes are off gets byte for byte the
 // prompt it got before Channels, but for ackPrompt, laterPrompt and finalNote, and its sessions carry on (the same rules hash).
 func TestAPromptWithoutTopicWakesIsWhatItWasBeforeChannels(t *testing.T) {
 	t.Parallel()

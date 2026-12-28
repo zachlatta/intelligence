@@ -70,6 +70,9 @@ describe("logic", () => {
     expect("ownerMain" in s).toBe(false);
     has(botSpec(form({ ownerMain: true })), { ownerMain: true });
     has(botSpec(form({ ownerMain: false })), { ownerMain: false });
+    expect("commsWakesEnabled" in s).toBe(false); // the server lets it into Channels
+    has(botSpec(form({ commsWakes: true })), { commsWakesEnabled: true });
+    has(botSpec(form({ commsWakes: false })), { commsWakesEnabled: false });
   });
 
   test("botPatch sends every settings field", () => {

@@ -127,7 +127,7 @@ function Rail({ live, overview, channel, shown, add }: { live: ChannelsLive; ove
               <span className="inline-flex -rotate-90 transition-transform group-open/fold:rotate-0"><Icon name="chevron" size={14} /></span>
               Bots let in ({bots.filter((b) => overview.enabled.includes(b.slug)).length} of {bots.length})
             </summary>
-            <p className="px-1 pb-1.5 text-[12.5px] leading-snug text-muted">Topics can wake only these. For the rest nothing changes: no topic wakes them, not even you.</p>
+            <p className="px-1 pb-1.5 text-[12.5px] leading-snug text-muted">Topics can wake only these: no topic wakes the rest, not even you. A new bot is let in from the start.</p>
             <ul className="flex flex-col gap-1.5 px-1">
               {bots.map((b) => (
                 <li key={b.id}><Switch name={b.slug} on={overview.enabled.includes(b.slug)} disabled={offline} change={(on) => live.letIn(b.id, on)}

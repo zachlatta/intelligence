@@ -54,6 +54,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       New bots start with --owner-main on (their main chat is only the owner and the bot, and other work goes to
       their background thread), except Paseo bots with a repository, which start with it off unless asked for.
       Pass --owner-main=false to start with it off.
+      New bots are let into Channels: only the owner turns that off, in /bots, never an agent or a proposal.
       A model group (its token, name or id: read model_groups) gives each new session the group's best
       eligible model, kept while it can run; a fixed --provider/--model given too is its fallback. With --prefer-model it is the
       other way round: the fixed model runs whenever it can and the group is its backup (--bg-prefer-model
@@ -203,7 +204,7 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
   intelligence bot routine pause|resume|rm --turn <id> <routine id>
   intelligence bot comms channels | topics [--channel <slug>] [--status open|waiting_owner|resolved|all] | read <topic-id>
   intelligence bot comms post [--channel <slug>] --topic <title or id> --text <text>|@<file>|- [--ref <kind:id>]... [--escalate] [--kind <kind>] [--new] [--check <id>] [--owner <slug>]
-      Channels, once the owner lets the bot in (its topic wakes setting). @<slug> in the text wakes that bot (4 at most), @_<slug>
+      Channels, when the bot's topic wakes are on. @<slug> in the text wakes that bot (4 at most), @_<slug>
       only tells it, @owner or --escalate asks the owner. The first bot woken in a topic carries it, unless --owner names another. A name in code marks (backticks) wakes nobody, and the answer says so. A ref is owner_message:<id>, run:<id>, proposal:<id> or page:<slug>/pages/<file>.md
   intelligence bot comms react <message-id> <emoji> [--remove]
   intelligence bot comms resolve <topic-id> [--decision <text>|@<file>|-]

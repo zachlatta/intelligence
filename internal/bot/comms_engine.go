@@ -358,14 +358,17 @@ func noticeURLTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID int
 	return messageURL(b, thread, msgID), nil
 }
 
+// errCommsWakesOwnerOnly refuses who makes a bot and says whether it is in Channels, but is not the signed-in owner.
+var errCommsWakesOwnerOnly = forbidden("only the signed-in owner says whether a bot is in Channels: leave commsWakesEnabled out, and a new bot is, until they turn it off in its settings")
+
 // setCommsWakesTx turns b's topic wakes on or off. Only the owner, signed in, may: it says which bots
 // others can set to work, so an agent token's bot_update does not cover it.
 func setCommsWakesTx(ctx context.Context, tx pgx.Tx, actor Actor, b Bot, on bool) error {
-	if on == b.CommsWakesEnabled {
-		return nil
-	}
 	if actor.Origin != OriginOwner || actor.TokenID != "" {
 		return forbidden("only the signed-in owner turns a bot's topic wakes on or off")
+	}
+	if on == b.CommsWakesEnabled {
+		return nil
 	}
 	_, err := tx.Exec(ctx, `UPDATE bots SET comms_wakes_enabled = $2 WHERE id = $1`, b.ID, on)
 	return err

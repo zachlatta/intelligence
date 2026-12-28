@@ -1224,7 +1224,7 @@ func TestAuditRecordsChannelsSettings(t *testing.T) {
 	do("PUT", "/api/comms/settings", `{"paused":true}`) // the default
 	do("PUT", "/api/comms/settings", `{"paused":false}`)
 	do("PUT", "/api/comms/settings", `{"paused":false}`)
-	do("PUT", "/api/bots/helper", `{"commsWakesEnabled":true}`)
+	do("PUT", "/api/bots/helper", `{"commsWakesEnabled":false}`) // a new bot has it on
 	channel := do("POST", "/api/comms/channels", `{"name":"Garden Plans","description":"WORDS"}`)["id"].(string)
 	topic := do("POST", "/api/comms/topics", `{"channel":"garden-plans","topic":"WORDS","text":"WORDS"}`)["topic"].(map[string]any)["id"].(string)
 	do("POST", "/api/comms/topics/"+topic+"/resolve", `{"decision":"WORDS"}`)
@@ -1240,7 +1240,7 @@ func TestAuditRecordsChannelsSettings(t *testing.T) {
 	by := fmt.Sprintf(" by browser %s %d ", ts.acct.Username, ts.acct.ID)
 	want := strings.Join([]string{
 		"bot_comms.update bot_comms bot_comms_settings" + by + `["paused"] true false`,
-		"bot.update bot " + bot + by + `helper ["commsWakesEnabled"] false true`,
+		"bot.update bot " + bot + by + `helper ["commsWakesEnabled"] true false`,
 		"comms_channel.create comms_channel " + channel + by + "garden-plans",
 	}, "\n")
 	if got != want {
