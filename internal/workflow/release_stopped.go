@@ -157,9 +157,9 @@ func leaseOver(ctx context.Context, q rowQuerier, k queueRepo, lease string) err
 	case at == nil:
 		return nil
 	case cleared:
-		return conflict("This release was cleared already, at %s. Nothing was changed again. Reload the page.", at.UTC().Format("Jan 2, 2006 15:04 MST"))
+		return conflict("This release was cleared already. Nothing was changed again. Reload the page.")
 	}
-	return conflict("That lease ended already, at %s. Nothing was changed. Reload the page.", at.UTC().Format("Jan 2, 2006 15:04 MST"))
+	return conflict("That lease ended already. Nothing was changed. Reload the page.")
 }
 
 // watchStopped looks at the stopped release id, beside whatever else goes on. It does so in every mode: a

@@ -46,7 +46,6 @@ type DeliveryReads struct {
 	Live func(ctx context.Context, health string) (commit string, err error)
 }
 
-// BranchCommit is a commit of a branch.
 type BranchCommit struct {
 	SHA     string
 	Parents []string
