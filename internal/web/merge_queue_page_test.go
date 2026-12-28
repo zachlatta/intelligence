@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/web/webtest"
@@ -68,7 +69,7 @@ func TestQueueShowsReleases(t *testing.T) {
 func queueAs(t *testing.T, d dbtest.DB, status workflow.ReleaseStatus) string {
 	t.Helper()
 	webtest.SeedReleaseStatus(t, d, status)
-	page, err := readMergeQueue(t.Context(), d.Owner)
+	page, err := readMergeQueue(t.Context(), d.Owner, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +266,7 @@ func TestQueueWithoutAStatusSaysSo(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	webtest.SeedReleases(t, d, h.(*testServer).acct.ID, "closed") // land is saved
-	page, err := readMergeQueue(t.Context(), d.Owner)
+	page, err := readMergeQueue(t.Context(), d.Owner, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -15,6 +15,10 @@ const ReleaseRepo = "github.com/acme/app"
 // the given setup. The browser uses the ordinary account page and its read-only pool.
 func SeedReleaseStatus(t *testing.T, d dbtest.DB, status workflow.ReleaseStatus) {
 	t.Helper()
+	if status.CanConfirm() {
+		Exec(t, d, `UPDATE repo_queue_settings SET land_checked_at=now(), land_check='{"ok":true}'
+			WHERE repo=$1 AND land_check IS NULL`, ReleaseRepo)
+	}
 	Exec(t, d, "DELETE FROM merge_queue_release_status WHERE repository=$1", ReleaseRepo)
 	Exec(t, d, `INSERT INTO merge_queue_release_status
 		(account_id,repository,effective_mode,confirmed,can_confirm,confirm_token,requirements_json,notices_json,

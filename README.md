@@ -6450,6 +6450,10 @@ file, an approval, the release of a hold or a write to `repo_queue_settings.mode
 startup, on changes and on the minute queue pass. If the row is missing or `observed_at` is more
 than two minutes old, the status is unknown. A release may still be running. The page keeps the
 stop and release controls available and hides the confirmation form until a fresh reading arrives.
+`can_confirm` and `login_check_fresh` describe the observation. To offer confirmation now, also check
+`login_check_matches` and `now() BETWEEN land_checked_at AND land_checked_at + interval '10 minutes'`.
+The last matching `land_check` still shows its permissions after expiry. Expiry leaves Land on if
+the owner already confirmed it.
 The `confirm_token` is a public digest of the current setup and rules. The server checks the live
 settings on every confirmation and push.
 

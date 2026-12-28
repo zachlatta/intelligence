@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -47,6 +48,34 @@ type ReleaseStatus struct {
 // CanConfirm says only the owner's password is still needed.
 func (s ReleaseStatus) CanConfirm() bool {
 	return s.Gate != ReleasesLand && s.Binding != "" && len(s.Needs) == 1 && s.Needs[0].Code == "confirm"
+}
+
+func loginCheckNeed() ReleaseNeed {
+	return ReleaseNeed{Code: "check_login", Who: NeedOwner, Text: "The release login has not been checked in the last 10 minutes."}
+}
+
+// ExpireLoginCheck updates an observation for display between refreshes. The check
+// limits when the owner can confirm, never how long a confirmation lasts.
+func (s *ReleaseStatus) ExpireLoginCheck(now time.Time, checkedAt *time.Time) {
+	if !s.LoginCheckFresh || releaseCheckFresh(now, checkedAt) {
+		return
+	}
+	s.LoginCheckFresh = false
+	if s.Confirmed {
+		return
+	}
+	for i, need := range s.Needs {
+		switch need.Code {
+		case "check_login":
+			return
+		case "login":
+			s.Needs[i] = loginCheckNeed()
+			return
+		case "confirm":
+			s.Needs = slices.Insert(s.Needs, i, loginCheckNeed())
+			return
+		}
+	}
 }
 
 // ReleaseSetup is what the server's own settings say of releases, beside what BindReleases was given.
@@ -104,7 +133,7 @@ func (e *Engine) releaseStatus(ctx context.Context, k queueRepo, s landSettings)
 	}
 	check, checked := a.releaseCheckOf(s)
 	out.LoginCheckMatches = checked
-	out.LoginCheckFresh = checked && e.releaseCheckFresh(s)
+	out.LoginCheckFresh = checked && releaseCheckFresh(e.Now(), s.checkedAt)
 	if checked && check.Branch != nil && check.Branch.Bypass == secretbroker.ReleaseBypassUnknown {
 		out.Notices = append(out.Notices, noticeBypass)
 	}
@@ -143,7 +172,7 @@ func (e *Engine) releaseStatus(ctx context.Context, k queueRepo, s landSettings)
 	}
 	switch {
 	case !out.LoginCheckFresh:
-		need("check_login", NeedOwner, "The release login has not been checked in the last 10 minutes.")
+		out.Needs = append(out.Needs, loginCheckNeed())
 	case !check.OK:
 		need("login", NeedOwner, check.Reason)
 	}
@@ -164,11 +193,11 @@ func (a trainAuthority) releaseCheckOf(s landSettings) (secretbroker.ReleaseAppC
 }
 
 // releaseCheckFresh says whether the last check still counts. One from a clock ahead of this one does not.
-func (e *Engine) releaseCheckFresh(s landSettings) bool {
-	if s.checkedAt == nil {
+func releaseCheckFresh(now time.Time, checkedAt *time.Time) bool {
+	if checkedAt == nil {
 		return false
 	}
-	age := e.Now().Sub(*s.checkedAt)
+	age := now.Sub(*checkedAt)
 	return age >= 0 && age <= releaseCheckGood
 }
 
@@ -216,7 +245,7 @@ func (e *Engine) readyToLand(k queueRepo, a QueueActor, s landSettings, binding 
 	case s.fileMode != runner.QueueLand:
 		return conflict("%s on the main branch does not say mode land.", runner.QueueFile)
 	}
-	if c, ok := bound.releaseCheckOf(s); !ok || !c.OK || !e.releaseCheckFresh(s) {
+	if c, ok := bound.releaseCheckOf(s); !ok || !c.OK || !releaseCheckFresh(e.Now(), s.checkedAt) {
 		return conflict("Check the release login first.")
 	}
 	return nil

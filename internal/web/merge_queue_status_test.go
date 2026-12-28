@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -168,6 +169,76 @@ func checkOtherQueueAccount(t *testing.T, g *pushRig, refresh func()) {
 	if err := second.QueryRow(ctx, `SELECT count(*) FROM merge_queue_release_status`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("removed queue still has %d observations: %v", count, err)
 	}
+}
+
+func TestQueueLoginExpiry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Second)}
+	g := newPushRig(t, func(c *Config) { c.Now = clock.Now })
+	g.wf.ReleaseSetup.Signs = func(context.Context, string) (bool, error) { return true, nil }
+	rep := wfReport()
+	rep.Version = "v"
+	sendReport(t, g.h, rep)
+	reader, err := g.h.store.SQLReader(ctx, g.h.acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh := func() {
+		t.Helper()
+		if err := g.wf.RefreshReleaseStatuses(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(age time.Duration, savedReady, on bool) {
+		t.Helper()
+		var checked time.Time
+		var matches, fresh, active, confirmed, ready bool
+		err := reader.QueryRow(ctx, `SELECT s.land_checked_at, o.login_check_matches,
+			$2::timestamptz BETWEEN s.land_checked_at AND s.land_checked_at + interval '10 minutes',
+			o.active, o.confirmed, o.can_confirm
+			FROM merge_queue_release_status o JOIN repo_queue_settings s
+			ON (o.account_id, o.repository) = (s.account_id, s.repo)
+			WHERE o.repository=$1 AND o.observed_at >= now() - interval '2 minutes'`, queueRepo, clock.Now()).
+			Scan(&checked, &matches, &fresh, &active, &confirmed, &ready)
+		if err != nil || clock.Now().Sub(checked) != age || !matches || fresh != (age <= 10*time.Minute) ||
+			active != on || confirmed != on || ready != savedReady {
+			t.Fatalf("age %s: SQL checked %v matches %v fresh %v active %v confirmed %v ready %v: %v", age, checked, matches, fresh, active, confirmed, ready, err)
+		}
+		page := get(t, g.h, "/queue", nil).Body.String()
+		for part, want := range map[string]bool{
+			"Releases on":      on,
+			"Not checked yet.": false,
+			"contents (write)": true,
+			"Checked " + string(localTime(checked, "minute")): true,
+			`name="password"`:         ready && fresh,
+			`data-binding="`:          ready && fresh,
+			`data-need="check_login"`: !on && !fresh,
+			"The release login has not been checked in the last 10 minutes.": !on && !fresh,
+			"Check expired": !on && !fresh,
+		} {
+			if n := strings.Count(page, part); (n > 0) != want || n > 1 {
+				t.Errorf("age %s, confirmed %v: %q appears %d times, want visible %v", age, on, part, n, want)
+			}
+		}
+	}
+	if !g.checkLogin().OK {
+		t.Fatal("login check failed")
+	}
+	clock.Add(9*time.Minute + 50*time.Second)
+	refresh()
+	check(9*time.Minute+50*time.Second, true, false)
+	clock.Add(10 * time.Second)
+	check(10*time.Minute, true, false)
+	clock.Add(5 * time.Second) // The same observation is still recent, but the login has expired.
+	check(10*time.Minute+5*time.Second, true, false)
+	refresh()
+	check(10*time.Minute+5*time.Second, false, false)
+	clock.Add(-10*time.Minute - 5*time.Second) // The test broker checks grants against wall time.
+	g.turnOn()
+	clock.Add(11 * time.Minute)
+	refresh()
+	check(11*time.Minute, false, true)
 }
 
 func TestQueueMissingAndStaleReleaseStatus(t *testing.T) {

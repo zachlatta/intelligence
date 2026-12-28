@@ -39,7 +39,7 @@ var (
 )
 
 func (a *app) mergeQueueRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /queue", a.page(mergeQueuePage))
+	mux.HandleFunc("GET /queue", a.page(a.mergeQueuePage))
 	mux.HandleFunc("GET /merge_queue.js", mergeQueueScript)
 	mux.HandleFunc("POST /api/queue/items/{run_id}/remove", a.queueWrite(a.removeFromQueue))
 	mux.HandleFunc("POST /api/queue/items/{run_id}/prioritize", a.queueWrite(a.putFirstInQueue))
@@ -428,7 +428,7 @@ var queueStepWords = map[string]string{"fetch": "Main", "commits": "Commits", "a
 	"preflight": "Quick checks", "suite": "Full suite", "docker": "Image build", "compatibility": "Old version on the new schema", "triage": "Finding what failed",
 	"no_verdict": "No verdict", "time_limit": "Out of time", "push": "Sent"}
 
-func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
+func readMergeQueue(ctx context.Context, p *pgxpool.Pool, now time.Time) (queuePage, error) {
 	var page queuePage
 	rows, err := p.Query(ctx, "SELECT slug, id::text FROM bots WHERE deleted_at IS NULL ORDER BY slug")
 	if err != nil {
@@ -444,7 +444,7 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
 			stop_bot_ids, reorder_bot_ids, planned_at, plan_error, land_check, land_checked_at, unwalled_host_allowlist,
 			o.observed_at IS NULL, coalesce(o.observed_at < now() - $1::interval, false),
 			coalesce(o.effective_mode,''), coalesce(o.confirmed,false), coalesce(o.can_confirm,false), coalesce(o.confirm_token,''),
-			o.requirements_json, o.notices_json, coalesce(o.login_check_matches AND o.login_check_fresh,false),
+			o.requirements_json, o.notices_json, coalesce(o.login_check_matches,false), coalesce(o.login_check_fresh,false),
 			EXISTS (SELECT 1 FROM repo_merge_trains t WHERE t.account_id = s.account_id AND t.repo = s.repo AND t.state = 'assembling')
 		FROM repo_queue_settings s
 		LEFT JOIN merge_queue_release_status o ON o.account_id=s.account_id AND o.repository=s.repo
@@ -457,9 +457,10 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
 	}
 	page.Repos, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueRepoView, error) {
 		var q queueRepoView
-		var missing, stale, loginCurrent bool
+		var missing, stale bool
 		err := row.Scan(&q.Repo, &q.Mode, &q.FileMode, &q.FileError, &q.Stopped, &q.StoppedReason, &q.StoppedBy, &q.StoppedAt, &q.StopBots, &q.ReorderBots, &q.PlannedAt, &q.PlanError, &q.Login, &q.LoginAt, &q.UnwalledHosts,
-			&missing, &stale, &q.Status.Gate, &q.Status.Confirmed, &q.CanConfirm, &q.Status.Binding, &q.Status.Needs, &q.Status.Notices, &loginCurrent, &q.Planning)
+			&missing, &stale, &q.Status.Gate, &q.Status.Confirmed, &q.CanConfirm, &q.Status.Binding, &q.Status.Needs, &q.Status.Notices,
+			&q.Status.LoginCheckMatches, &q.Status.LoginCheckFresh, &q.Planning)
 		if missing {
 			q.StatusUnread = "Release status has not been refreshed yet."
 		} else if stale {
@@ -468,9 +469,11 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
 		if q.StatusUnread != "" {
 			q.Status, q.CanConfirm = workflow.ReleaseStatus{}, false
 		}
-		if q.StatusUnread != "" || !loginCurrent {
+		if !q.Status.LoginCheckMatches {
 			q.Login, q.LoginAt = nil, nil
 		}
+		q.Status.ExpireLoginCheck(now, q.LoginAt)
+		q.CanConfirm = q.CanConfirm && q.Status.LoginCheckFresh
 		names := func(ids []string) []string {
 			var slugs []string
 			for _, b := range page.Bots {
@@ -624,9 +627,9 @@ func (q *queueRepoView) readReleases(ctx context.Context, p *pgxpool.Pool) error
 	return err
 }
 
-func mergeQueuePage(v viewer) http.HandlerFunc {
+func (a *app) mergeQueuePage(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		page, err := readMergeQueue(r.Context(), v.pool)
+		page, err := readMergeQueue(r.Context(), v.pool, a.cfg.Now())
 		if err != nil {
 			log.Printf("merge queue page: %v", err)
 			http.Error(w, "could not read the merge queue", http.StatusInternalServerError)
