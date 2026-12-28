@@ -437,7 +437,7 @@ func (s *Store) PassAnswerOn(ctx context.Context, account int64, host, turnID, i
 			return err
 		}
 		rows, err := tx.Query(ctx, `SELECT m.id, m.body, EXISTS (SELECT 1 FROM bot_messages c WHERE c.copy_of_message_id = m.id) FROM bot_messages m
-			WHERE m.turn_id = $1 AND m.role = 'user' AND m.origin_class = 'owner' ORDER BY m.id`, t.ID)
+			WHERE m.turn_id = $1 AND m.role = 'user' AND m.origin_class = 'owner' AND `+messageInputSQL+` ORDER BY m.id`, t.ID)
 		if err != nil {
 			return err
 		}

@@ -125,17 +125,27 @@ const delayedTurn = `(t.status = 'queued' AND t.start_delayed_since <= $1
 		     OR t.status = 'starting' AND coalesce(t.start_delayed_since, t.started_at) <= $1
 		        AND EXISTS (SELECT 1 FROM commands c WHERE c.id = t.start_command_id AND c.status = 'queued' AND c.sent_at IS NULL))`
 
+// An outage still matters if even one message was not withdrawn.
+// Leave unrelated work, including pre-upgrade messages, alone.
+const withdrawnStart = `(t.kind='message' AND t.asked_message_id IS NOT NULL AND NOT EXISTS (
+ SELECT 1 FROM (` + turnQuestions + `) m
+ WHERE NOT EXISTS (SELECT 1 FROM bot_requests q WHERE q.asked_message_id=m.id AND q.ended_by_kind='owner')))`
+
 // delayedSQL is what has been unable to start since before $1 (as of $2), and the owner may not
 // know: turns that wait or were given up on untold, and gates no host could run. A start its host
 // has not taken yet waits too, but not a gate whose next try is only its next slot, far off: whether
 // a host can run it is not known until then. What waits for a routine's own host is alertAway's. A goal's round counts while it holds a message, and a
-// reflection never: nobody waits for it.
+// reflection never: nobody waits for it. A retry carrying both notice stamps
+// shares its original's failure alert even while it waits for a host.
 var delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.msg_id, d.topic, d.failed FROM (
 		SELECT t.account_id, t.bot_id, coalesce(t.start_delayed_since, t.started_at) AS since, '' AS gate, t.thread_id::text AS thread,
 			coalesce(t.trigger_message_id, (SELECT id FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user' ORDER BY m.id DESC LIMIT 1), 0) AS msg_id, t.kind = 'comms' AS topic,
 			CASE WHEN t.kind='message' AND EXISTS(SELECT 1 FROM bot_messages u WHERE u.turn_id=t.id AND u.role='user' AND u.origin_class='owner') THEN t.id END AS failed,
 			t.status='failed' AS finished FROM bot_turns t
 		 WHERE ` + delayedTurn + `
+		   AND NOT ` + withdrawnStart + `
+		   AND t.created_by <> '` + ownerCancelAuthor + `'
+		   AND NOT (t.retry_of_turn_id IS NOT NULL AND t.start_alerted AND t.retry_alerted_at IS NOT NULL)
 		   AND NOT EXISTS (SELECT 1 FROM workflow_proposal_routes d WHERE d.wake_message_id=t.trigger_message_id)
 		   AND NOT ` + awayTurn("t") + ` AND t.kind <> 'reflect' AND (t.kind <> 'goal' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
 		UNION ALL

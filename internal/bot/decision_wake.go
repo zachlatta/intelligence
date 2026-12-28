@@ -12,6 +12,12 @@ import (
 // decisionWakeTx identifies a turn by its original system message. The
 // association survives settlement, renames and changes of primary bot.
 func decisionWakeTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
+	return oneShotWakeTx(ctx, tx, t, false)
+}
+
+// A stop may wait for a host or retry a start known to have failed.
+// Once delivered it cannot be replayed by a provider or manual retry.
+func oneShotWakeTx(ctx context.Context, tx pgx.Tx, t Turn, includeStops bool) (bool, error) {
 	if t.Kind != "message" {
 		return false, nil
 	}
@@ -19,7 +25,7 @@ func decisionWakeTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
 	err := tx.QueryRow(ctx, `SELECT EXISTS (
  SELECT 1 FROM bot_turns t JOIN workflow_proposal_routes d
  ON t.account_id=d.account_id AND t.trigger_message_id=d.wake_message_id
- WHERE t.id=$1)`, t.ID).Scan(&decision)
+ WHERE t.id=$1) OR ($2 AND EXISTS (SELECT 1 FROM bot_turns WHERE id=$1 AND created_by=$3))`, t.ID, includeStops, ownerCancelAuthor).Scan(&decision)
 	return decision, err
 }
 

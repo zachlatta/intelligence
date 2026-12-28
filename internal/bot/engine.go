@@ -681,6 +681,12 @@ func (e *Engine) inTx(ctx context.Context, fn func(tx pgx.Tx, now time.Time) ([]
 		out, err = fn(tx, e.Store.now())
 		return err
 	})
+	// A skipped request lock is not a successful delivery. BeginFunc
+	// has rolled back the settlement or command so the next pass tries
+	// it again. Do not publish any pushes collected by that attempt.
+	if errors.Is(err, errRecoveryBusy) {
+		return nil
+	}
 	if err == nil {
 		e.Store.sendPushes(ctx, out)
 	}
@@ -877,9 +883,9 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			return nil, err
 		}
 		if t.Kind == "message" || t.Kind == "goal" {
-			mrows, err := tx.Query(ctx, `SELECT id, origin_class, author, body, created_at, coalesce(answer_to_message_id, 0), coalesce(copy_of_message_id, 0),
+			mrows, err := tx.Query(ctx, `SELECT id, origin_class, author, `+inputBodySQL+`, created_at, coalesce(answer_to_message_id, 0), coalesce(copy_of_message_id, 0),
 					coalesce((SELECT p.title FROM bot_owner_posts p WHERE p.answer_message_id IN (m.id, m.copy_of_message_id) ORDER BY p.created_at DESC LIMIT 1), '')
-				FROM bot_messages m WHERE turn_id = $1 AND role = 'user' ORDER BY id`, t.ID)
+				FROM bot_messages m WHERE turn_id = $1 AND role = 'user' AND `+messageInputSQL+` ORDER BY id`, t.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -889,6 +895,30 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			})
 			if err != nil {
 				return nil, err
+			}
+			if t.Kind == "message" {
+				if len(in.Messages) == 0 {
+					// Cancel only when the filter removed all input. A turn
+					// without any message rows has no withdrawn instruction.
+					tag, err := tx.Exec(ctx, `UPDATE bot_turns SET status='canceled',outcome='canceled',finished_at=$2,
+						canceled_by='system',start_retry_at=NULL WHERE id=$1 AND EXISTS (
+							SELECT 1 FROM bot_messages WHERE turn_id=$1 AND role='user')`, t.ID, now)
+					if err != nil {
+						return nil, err
+					}
+					if tag.RowsAffected() != 0 {
+						return nil, publish(ctx, tx, account, b.ID)
+					}
+				}
+				// A withdrawal can land after queueing but before dispatch.
+				if (t.FromOwner || hasOwnerMessage(in.Messages)) && !slices.ContainsFunc(in.Messages, func(m Message) bool {
+					return m.Origin == OriginOwner && m.ID == t.AskedMessageID || m.copyOf != 0 && m.copyOf == t.AskedMessageID
+				}) {
+					if err := refreshQuestionTx(ctx, tx, &t); err != nil {
+						return nil, err
+					}
+					in.Turn = t
+				}
 			}
 			// A new agent knows nothing of the thread: its prompt carries the thread's recent
 			// conversation (a warm agent gets the turn prompt alone, and has it already).
@@ -1374,6 +1404,13 @@ func firstOwnerTurnTx(ctx context.Context, tx pgx.Tx, botID, turn string) (bool,
 	return first, err
 }
 
+// Ordinary question/answer pairs belong in conversation history. Never
+// bring a withdrawn, replaced or explicitly closed instruction back as
+// history, a missed message or context from the other side of the chat.
+const messageHistorySQL = `NOT ` + closedWakeSQL + ` AND NOT EXISTS (SELECT 1 FROM bot_requests q
+ WHERE q.asked_message_id=coalesce(m.copy_of_message_id,m.id)
+ AND q.ended_by_kind IN ('owner','bot','replaced','archive'))`
+
 // threadHistory is the thread's messages other than turn's new ones, oldest first: at most
 // historyMessages of them, within historyBudget (clipHistory). A turn that waited to start has
 // later ones there too. Each user message whose turn did not answer it says what became of that
@@ -1390,7 +1427,8 @@ func threadHistory(ctx context.Context, tx pgx.Tx, b Bot, turn Turn) ([]Message,
 	rows, err := tx.Query(ctx, `SELECT * FROM (SELECT m.id, m.role, m.origin_class, m.author, m.body, m.created_at,
 				CASE WHEN m.role = 'user' AND NOT t.replied AND t.status IN ('failed', 'canceled', 'queued') THEN t.status ELSE '' END, coalesce(t.agent_id, ''), coalesce(m.copy_of_message_id, 0)
 			FROM bot_messages m LEFT JOIN bot_turns t ON t.id = m.turn_id
-			WHERE `+where+` AND m.turn_id IS DISTINCT FROM $2::uuid ORDER BY m.id DESC LIMIT $3) m ORDER BY id`, turn.ThreadID, turn.ID, historyMessages)
+			WHERE `+where+` AND m.turn_id IS DISTINCT FROM $2::uuid AND `+messageHistorySQL+`
+			ORDER BY m.id DESC LIMIT $3) m ORDER BY id`, turn.ThreadID, turn.ID, historyMessages)
 	if err != nil {
 		return nil, err
 	}
@@ -1494,10 +1532,11 @@ func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) er
 		var id int64
 		var account int64
 		var botID, thread, author, turnStatus string
-		err := tx.QueryRow(ctx, `SELECT m.id, m.account_id, m.bot_id::text, m.thread_id::text, m.author, coalesce(t.status, '')
+		var wanted bool
+		err := tx.QueryRow(ctx, `SELECT m.id, m.account_id, m.bot_id::text, m.thread_id::text, m.author, coalesce(t.status, ''), `+messageInputSQL+`
 			FROM bot_messages m LEFT JOIN bot_turns t ON t.id = m.turn_id
 			WHERE m.steer_command_id = $1 AND m.steered_at IS NULL FOR UPDATE OF m`, commandID).
-			Scan(&id, &account, &botID, &thread, &author, &turnStatus)
+			Scan(&id, &account, &botID, &thread, &author, &turnStatus, &wanted)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
@@ -1513,6 +1552,12 @@ func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) er
 				return nil, err
 			}
 			return nil, publish(ctx, tx, account, botID)
+		}
+		if !wanted {
+			// A late send failure must not split a withdrawn follow-up
+			// away from its retry or put it back in the queue.
+			_, err := tx.Exec(ctx, `UPDATE bot_messages SET steer_command_id=NULL WHERE id=$1`, id)
+			return nil, err
 		}
 		e.logf("bot %s: follow-up %d not steered into its turn (%s %s): queued", botID, id, c.status, c.errText)
 		turn, err := queueMessageTurn(ctx, tx, account, botID, thread, id, author, nil, false, false, now)

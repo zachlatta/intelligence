@@ -80,7 +80,7 @@ func joinsQueuedTurn(ctx context.Context, tx pgx.Tx, account int64, turnID strin
 	if len(ids) == 0 {
 		return true, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'user'`, turnID)
+	rows, err := tx.Query(ctx, `SELECT body FROM bot_messages m WHERE turn_id = $1 AND role = 'user' AND `+messageInputSQL, turnID)
 	if err != nil {
 		return false, err
 	}

@@ -24,7 +24,7 @@ const (
 
 // What closes a promise (bot_followups.closed_by), beside what followupClosed finds.
 const (
-	followupReplaced = "replaced" // by a newer one about the same message
+	followupReplaced = "replaced" // by a newer one about the same message, or the owner stopped its turn, or its request closed
 	followupAlerted  = "alerted"  // the owner was told that it was not kept
 	followupDropped  = "dropped"  // its bot was archived, or tells the owner nothing (notify policy)
 )
@@ -97,6 +97,23 @@ func promiseTx(ctx context.Context, tx pgx.Tx, t Turn, m *Message, at, now time.
 // Nor was a question that another bot reviews first (goalReviewTx): its pause has the question's decision.
 const followupClosed = `CASE
 	WHEN EXISTS (SELECT 1 FROM bots b WHERE b.id = f.bot_id AND b.deleted_at IS NOT NULL) THEN '` + followupDropped + `'
+	-- Provider and owner retries can follow one another. Follow only
+	-- this promise's descendants, bounding the walk even on a bad link.
+	-- queueRetryTx moves the reminder message to the latest attempt.
+	WHEN EXISTS (
+		WITH RECURSIVE attempts(id, depth) AS (
+			SELECT f.turn_id, 0
+			UNION ALL
+			SELECT r.id, a.depth+1 FROM attempts a JOIN bot_turns r ON r.retry_of_turn_id=a.id
+			WHERE a.depth<64 AND r.bot_id=f.bot_id
+		)
+		SELECT 1 FROM (
+			SELECT id FROM attempts
+			UNION ALL SELECT turn_id FROM bot_messages WHERE id=f.wake_message_id
+		) linked JOIN bot_turns t ON t.id=linked.id
+		WHERE t.status='canceled' AND t.canceled_by LIKE 'account:%'
+	) THEN '` + followupReplaced + `'
+	WHEN EXISTS (SELECT 1 FROM bot_requests d WHERE d.asked_message_id = f.asked_message_id AND d.ended_at IS NOT NULL) THEN '` + followupReplaced + `'
 	WHEN EXISTS (SELECT 1 FROM bot_goals g JOIN bots b ON b.id = g.bot_id AND NOT b.owner_main JOIN bot_goal_events e ON e.goal_id = g.id AND e.turn_id IS NOT NULL
 		WHERE g.asked_message_id = f.asked_message_id AND g.bot_id = f.bot_id
 		  AND e.kind IN ('completed', 'paused', 'stalled', 'needs_input') AND NOT (e.kind = 'paused' AND e.decision = 'needs_input') AND e.created_at >= f.created_at) THEN 'goal'
@@ -190,10 +207,11 @@ func tendFollowupTx(ctx context.Context, tx pgx.Tx, account int64, bot, id strin
 			}
 			m.Body += " Your answer is no notice on their phone: send one with `intelligence bot notify` if there is something they should see now."
 		}
-		if _, err := postUserMessage(ctx, tx, account, b, m, "", true, nil, now); err != nil {
+		wake, err := postUserMessage(ctx, tx, account, b, m, "", true, nil, now)
+		if err != nil {
 			return false, nil, err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_followups SET woken_at = $2 WHERE id = $1`, id, now); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE bot_followups SET woken_at = $2, wake_message_id = $3 WHERE id = $1`, id, now, wake.ID); err != nil {
 			return false, nil, err
 		}
 		return true, nil, publish(ctx, tx, account, b.ID)

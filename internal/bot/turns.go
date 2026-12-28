@@ -397,7 +397,12 @@ func (s *Store) finish(ctx context.Context, account int64, host, turnID, status,
 			outcome = "done"
 		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = $2, outcome = $3,
-			summary = CASE WHEN $4 = '' OR $3 = 'no_change' AND summary <> '' AND main_seen_id IS NOT NULL THEN summary ELSE $4 END, -- why it kept quiet stays
+			-- Keep the quiet reason of a run wake, even an empty one.
+			-- A later done summary cannot supply a missing reason.
+			summary = CASE WHEN $4 = '' OR $3 = 'no_change' AND (
+				summary <> '' AND main_seen_id IS NOT NULL OR EXISTS (
+					SELECT 1 FROM bot_messages m JOIN bot_run_outcomes o ON o.message_id=m.id
+					WHERE m.turn_id=$1)) THEN summary ELSE $4 END,
 			error = $5, finished_at = $6 WHERE id = $1`, t.ID, status, outcome, summary, errText, now); err != nil {
 			return err
 		}

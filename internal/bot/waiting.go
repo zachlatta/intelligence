@@ -113,6 +113,13 @@ func (s *Store) RemoveWaiting(ctx context.Context, account int64, actor Actor, r
 // that its host then does not deliver waits again (Engine.steered).
 func (s *Store) SendWaitingNow(ctx context.Context, account int64, actor Actor, ref string, id int64) (Message, error) {
 	return s.changeWaiting(ctx, account, actor, ref, id, func(tx pgx.Tx, b Bot, m *Message, now time.Time) error {
+		var wanted bool
+		if err := tx.QueryRow(ctx, `SELECT `+messageInputSQL+` FROM bot_messages m WHERE m.id=$1`, id).Scan(&wanted); err != nil {
+			return err
+		}
+		if !wanted {
+			return refuseWaiting(WaitingNotNow, *m, "This request has already closed.")
+		}
 		if len(attachmentIDs(m.Body)) > 0 {
 			return refuseWaiting(WaitingNotNow, *m, "A message with files cannot join a reply under way. It goes next.")
 		}
@@ -254,7 +261,7 @@ func leftTurnTx(ctx context.Context, tx pgx.Tx, id, by string, now time.Time) er
 	left, err := tx.Exec(ctx, `UPDATE bot_turns t SET from_owner = l.from_owner, trigger_message_id = l.first, asked_message_id = l.asked
 		FROM (SELECT min(m.id) AS first, bool_or(m.origin_class = 'owner') AS from_owner,
 				coalesce(max(m.id) FILTER (WHERE m.origin_class = 'owner'), min(m.asked_message_id)) AS asked
-			FROM bot_messages m WHERE m.turn_id = $1 AND m.role = 'user') l
+			FROM bot_messages m WHERE m.turn_id = $1 AND m.role = 'user' AND `+messageInputSQL+`) l
 		WHERE t.id = $1 AND l.first IS NOT NULL`, id)
 	if err != nil || left.RowsAffected() > 0 {
 		return err

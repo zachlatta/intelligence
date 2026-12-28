@@ -156,10 +156,13 @@ func clipProviderError(s string) string {
 	return clipText(s, 400)
 }
 
-// canRetryGoalTurnTx reports whether a goal turn is still eligible for a provider-error retry:
+// canRetryProviderTx checks that a message still has input. For a goal,
 // its goal must still be active or auditing, and the turn must not have already recorded a
 // checkpoint (which settleGoalTurnTx advances cleanly on its own).
-func canRetryGoalTurnTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
+func canRetryProviderTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
+	if t.Kind == "message" {
+		return hasRetryInputTx(ctx, tx, t.ID)
+	}
 	if t.GoalID == nil || *t.GoalID == "" {
 		return true, nil
 	}
@@ -193,7 +196,7 @@ func providerErrorFailedTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 		return false, nil, err
 	}
 	t.Replied = t.Replied || t.Held // posted as its status changed
-	decision, err := decisionWakeTx(ctx, tx, t)
+	decision, err := oneShotWakeTx(ctx, tx, t, true)
 	if err != nil {
 		return false, nil, err
 	}
@@ -205,13 +208,13 @@ func providerErrorFailedTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return false, nil, err
 		}
-		goalOK := true
+		eligible := false
 		if err == nil && b.Status == StatusActive {
-			if goalOK, err = canRetryGoalTurnTx(ctx, tx, t); err != nil {
+			if eligible, err = canRetryProviderTx(ctx, tx, t); err != nil {
 				return false, nil, err
 			}
 		}
-		if err == nil && b.Status == StatusActive && goalOK {
+		if eligible {
 			var exclude string
 			if t.Provider != "" && t.Model != "" {
 				exclude = t.Provider + "/" + t.Model
@@ -235,7 +238,7 @@ func providerErrorFailedTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 // queueRetryTx queues a turn that tries failed turn id again, on another route than exclude
 // (provider/model, or ""), and moves id's messages and routine firing to it.
 func queueRetryTx(ctx context.Context, tx pgx.Tx, id, exclude string, now time.Time) (string, error) {
-	var retry string
+	var retry, kind string
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_turns (
 			account_id, bot_id, thread_id, lane_id, kind, model_class, routine_id, goal_id, goal_round, goal_phase,
 			created_by, created_at, gate_summary, gate_data, retry_of_turn_id, exclude_model, urgent, asked_message_id, reports, topic_id, turn_limit_minutes
@@ -243,11 +246,21 @@ func queueRetryTx(ctx context.Context, tx pgx.Tx, id, exclude string, now time.T
 		SELECT account_id, bot_id, thread_id, lane_id, kind, model_class, routine_id, goal_id, goal_round, goal_phase,
 			created_by, $2, gate_summary, gate_data, id, $3, urgent, asked_message_id, reports, topic_id, turn_limit_minutes
 		FROM bot_turns WHERE id = $1
-		RETURNING id::text`, id, now, exclude).Scan(&retry); err != nil {
+		RETURNING id::text, kind`, id, now, exclude).Scan(&retry, &kind); err != nil {
+		return "", err
+	}
+	if err := takeMessagesTx(ctx, tx, id, 0, now); err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE turn_id = $1 AND role = 'user'`, id, retry); err != nil {
 		return "", err
+	}
+	if kind == "message" {
+		// Move even withdrawn messages so the old failure leaves Needs you.
+		// bot_message_turn chose the newest message, including withdrawn ones.
+		if err := refreshQuestionTx(ctx, tx, &Turn{ID: retry}); err != nil {
+			return "", err
+		}
 	}
 	_, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET turn_id = $2 WHERE turn_id = $1`, id, retry)
 	return retry, err
@@ -309,6 +322,14 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 			}
 		}
 		return p, nil
+	}
+	if t.RetryOfTurnID != nil {
+		// An automatic recovery shares the original failure notice, even
+		// if the recovery itself runs out of time.
+		var told bool
+		if err := tx.QueryRow(ctx, `SELECT retry_alerted_at IS NOT NULL FROM bot_turns WHERE id=$1`, t.ID).Scan(&told); err != nil || told {
+			return nil, err
+		}
 	}
 	if t.TimedOut { // whatever else it did, the owner hears that it was stopped
 		known, err := toldHostDiedTx(ctx, tx, t, now)
@@ -420,6 +441,16 @@ func failureCardTx(ctx context.Context, tx pgx.Tx, t Turn) (id string, settled b
 	return t.ID, !open, nil
 }
 
+// noLaterOwnerAnswer checks the thread of turn t after message m. Use
+// the same boundary for deciding whether to alert and whether to retry.
+const noLaterOwnerAnswer = `NOT EXISTS (
+ SELECT 1 FROM bot_messages r LEFT JOIN bot_turns n ON n.id=r.turn_id
+ WHERE r.thread_id=t.thread_id AND r.role='bot' AND NOT r.ack AND r.id>m.id
+ AND r.turn_id IS DISTINCT FROM t.id
+ AND (n.from_owner OR n.asked_message_id IS NOT NULL OR r.author='goal-command'
+      OR r.author='owner-post' AND EXISTS (
+          SELECT 1 FROM bot_owner_posts p WHERE p.message_id=r.id AND p.reason='asked')))`
+
 // stoppedAfterReplyTx reports whether chat turn t failed at work after it had replied to all the owner said in it, so
 // that nothing of theirs is unanswered and yet the work may not be done: what was to follow the reply never comes. Not
 // one that was tried again, nor once the bot has answered the owner in that thread since: they have heard from it.
@@ -431,13 +462,20 @@ func stoppedAfterReplyTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
 		return false, err
 	}
 	var stopped bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages r WHERE r.turn_id = $1::uuid AND r.role = 'bot' AND NOT r.ack)
-		AND NOT EXISTS (SELECT 1 FROM bot_turns n WHERE n.retry_of_turn_id = $1::uuid)
-		AND NOT EXISTS (SELECT 1 FROM bot_messages r JOIN bot_turns n ON n.id = r.turn_id AND n.id <> $1::uuid AND n.from_owner
-			WHERE r.thread_id = $2::uuid AND r.role = 'bot' AND NOT r.ack
-			  AND r.id > (SELECT max(l.id) FROM bot_messages l WHERE l.turn_id = $1::uuid AND l.role = 'bot' AND NOT l.ack))`, t.ID, t.ThreadID).Scan(&stopped)
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+        SELECT 1 FROM bot_turns t CROSS JOIN LATERAL (
+            SELECT max(l.id) AS id FROM bot_messages l WHERE l.turn_id=t.id AND l.role='bot' AND NOT l.ack
+        ) m WHERE t.id=$1 AND m.id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM bot_turns n WHERE n.retry_of_turn_id=t.id)
+        AND `+noLaterOwnerAnswer+`)`, t.ID).Scan(&stopped)
 	return stopped, err
 }
+
+// A turn remembers only the newest question. A notice is covered
+// only if each owner message has its own reason to stay silent.
+const turnQuestions = `SELECT t.asked_message_id AS id WHERE t.asked_message_id IS NOT NULL
+ UNION SELECT coalesce(u.copy_of_message_id,u.id) FROM bot_messages u
+ WHERE u.turn_id=t.id AND u.role='user' AND u.origin_class='owner'`
 
 // tryRetryFailedAlertTx tries to deliver the failed-retry owner notice at urgency, marking
 // retry_alerted_at only when the notice is actually recorded (or when the bot never notifies).
@@ -446,7 +484,26 @@ func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 	if err != nil {
 		return nil, err
 	}
-	if !passes(b.NotifyPolicy, UrgencyUrgent) {
+	// The promise waker and its single notice already cover this
+	// failure. The owner may also have withdrawn the request in quiet hours.
+	var covered bool
+	if t.TimedOut {
+		// A timeout reports the turn limit even for an answered request.
+		// Only the informational wake for an owner's cancellation stays silent.
+		if err := tx.QueryRow(ctx, `SELECT created_by=$2 FROM bot_turns WHERE id=$1`, t.ID, ownerCancelAuthor).Scan(&covered); err != nil {
+			return nil, err
+		}
+	} else if t.AskedMessageID != 0 {
+		if err := tx.QueryRow(ctx, `SELECT NOT EXISTS (
+          SELECT 1 FROM bot_turns t CROSS JOIN LATERAL (`+turnQuestions+`) m
+          WHERE t.id=$1 AND NOT EXISTS(SELECT 1 FROM bot_followups f WHERE f.asked_message_id=m.id
+            AND (f.closed_at IS NULL OR f.alerted_at IS NOT NULL))
+          AND NOT EXISTS(SELECT 1 FROM bot_requests q WHERE q.asked_message_id=m.id AND q.ended_at IS NOT NULL)
+          AND NOT EXISTS(SELECT 1 FROM public.bot_request_facts_for(ARRAY[m.id]) f WHERE f.owner_stopped_at IS NOT NULL))`, t.ID).Scan(&covered); err != nil {
+			return nil, err
+		}
+	}
+	if covered || !passes(b.NotifyPolicy, UrgencyUrgent) {
 		_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
 		return nil, err
 	}

@@ -1045,12 +1045,17 @@ type Message struct {
 	turnStatus, turnAgent string
 }
 
+// These turns have their own notice and retry rules. Do not give them
+// fresh input, whether they are still queued or already running.
+const acceptsNewInput = `created_by NOT IN ('` + ownerCancelAuthor + `','` + requestRetryAuthor + `')`
+
 // queueMessageTurn is the queued message turn of thread that message msg (by author, attaching
 // ids) joins: the thread's queued one while its files stay within the shared limits, else a new one. One
 // that reports has a turn to itself.
 func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thread string, msg int64, author string, ids []string, reports, aside bool, now time.Time) (string, error) {
 	var turn string
 	err := tx.QueryRow(ctx, `SELECT id::text FROM bot_turns WHERE thread_id = $1 AND kind = 'message' AND status = 'queued' AND NOT reports AND NOT $2
+		AND `+acceptsNewInput+`
 		AND NOT EXISTS (SELECT 1 FROM workflow_proposal_routes d WHERE d.wake_message_id=bot_turns.trigger_message_id)
 		ORDER BY created_at LIMIT 1`, thread, reports).Scan(&turn)
 	if err == nil {
@@ -1098,6 +1103,7 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 	err = tx.QueryRow(ctx, `SELECT t.id::text, t.host, t.agent_id, t.main_seen_id, t.note_command_id IS NOT NULL FROM bot_turns t JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 		WHERE t.thread_id = $1 AND t.kind = 'message' AND t.status = 'running' AND t.runtime = 'paseo' AND t.agent_id <> ''
 		  AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome = '' AND NOT t.reports AND a.status = 'running'
+		  AND t.`+acceptsNewInput+`
 		  AND NOT EXISTS (SELECT 1 FROM workflow_proposal_routes d WHERE d.wake_message_id=t.trigger_message_id)
 		  AND ($2 OR NOT EXISTS (SELECT 1 FROM bot_turns q WHERE q.thread_id = t.thread_id AND q.kind = 'message' AND q.status = 'queued'))
 		ORDER BY t.created_at DESC LIMIT 1`+lock, thread, ahead).Scan(&turn, &host, &agent, &seen, &noting)

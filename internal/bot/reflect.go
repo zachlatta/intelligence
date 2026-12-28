@@ -251,7 +251,7 @@ func loadReflectDigest(ctx context.Context, tx pgx.Tx, b Bot) (*ReflectDigest, e
 	}
 	// A copy of an answer the owner gave in the main chat (copy_of_message_id) is there in full already.
 	rows, err := tx.Query(ctx, `SELECT m.role, m.origin_class, m.author, left(m.body, 8000), m.created_at, count(*) OVER () FROM bot_messages m
-		WHERE m.bot_id = $1 AND m.created_at > $2 AND m.copy_of_message_id IS NULL AND (`+ownerWroteSQL+`
+		WHERE m.bot_id = $1 AND m.created_at > $2 AND m.copy_of_message_id IS NULL AND `+messageHistorySQL+` AND (`+ownerWroteSQL+`
 			OR m.role = 'bot' AND m.turn_id IN (SELECT m.turn_id FROM bot_messages m WHERE m.bot_id = $1 AND `+ownerWroteSQL+`))
 		ORDER BY m.id DESC LIMIT $3`, b.ID, d.Since, reflectMessages)
 	if err != nil {

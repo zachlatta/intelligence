@@ -207,6 +207,12 @@ func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pe
 			return nil, false, err
 		}
 		if text == "" {
+			// This was itself the chance to recover a stopped run.
+			var recovery bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM bot_messages m JOIN bot_run_outcomes o ON o.message_id=m.id
+			    JOIN workflow_runs r ON r.id=o.run_id WHERE m.turn_id=$1 AND r.status IN ('failed','canceled'))`, t.ID).Scan(&recovery); err != nil || recovery {
+				return nil, false, err
+			}
 			words, err := untoldWordsTx(ctx, tx, b.Name, t)
 			if err != nil {
 				return nil, false, err
@@ -255,8 +261,29 @@ func handedOnTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
 // untoldLead begins the message that wakes the bot the owner asked for something (bot_messages.untold).
 const untoldLead = "The owner asked for this and has not been told. You decide, once: tell them what came of it, or keep quiet and say why."
 
+// A skip must leave the calling settlement or start command pending.
+var errRecoveryBusy = errors.New("request recovery is busy")
+
+// A carrier can close the request without locking the original bot.
+// Hold its row until recovery commits. Older, unrecorded messages and
+// undecided history keep the original recovery path.
+func lockRecoveryTx(ctx context.Context, tx pgx.Tx, asked int64) (bool, error) {
+	var state string
+	err := tx.QueryRow(ctx, `SELECT coalesce(
+   (SELECT state FROM bot_requests WHERE asked_message_id=$1 FOR UPDATE SKIP LOCKED),
+   CASE WHEN EXISTS (SELECT 1 FROM bot_requests WHERE asked_message_id=$1) THEN 'busy' ELSE '' END)`, asked).Scan(&state)
+	if err != nil {
+		return false, err
+	}
+	if state == "busy" {
+		return false, errRecoveryBusy
+	}
+	return state == "" || state == "open" || state == "unknown", nil
+}
+
 // wakeAskedTx wakes the bot the owner sent message asked to, in its background, with words that reached
-// nobody: once for each thing they asked. It reports false when that was done before, or the bot has no OwnerMain.
+// nobody: once for each thing they asked. It reports false when that was done before, or the bot has no OwnerMain,
+// and true for a request that has closed: that needs no fallback post or alert either.
 func wakeAskedTx(ctx context.Context, tx pgx.Tx, account, asked int64, words string, now time.Time) (bool, error) {
 	of, err := askedOfTx(ctx, tx, asked)
 	if err != nil || of == "" {
@@ -268,6 +295,9 @@ func wakeAskedTx(ctx context.Context, tx pgx.Tx, account, asked int64, words str
 	}
 	if err != nil {
 		return false, err
+	}
+	if ok, err := lockRecoveryTx(ctx, tx, asked); err != nil || !ok {
+		return err == nil, err
 	}
 	var done bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE asked_message_id = $1 AND untold)`, asked).Scan(&done); err != nil || done {
@@ -304,7 +334,7 @@ func untoldWordsTx(ctx context.Context, tx pgx.Tx, who string, t Turn) (string, 
 	}
 	var heard string
 	if t.Reports {
-		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'user' ORDER BY id DESC LIMIT 1), '')`, t.ID).Scan(&heard); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT `+inputBodySQL+` FROM bot_messages m WHERE turn_id = $1 AND role = 'user' AND `+messageInputSQL+` ORDER BY id DESC LIMIT 1), '')`, t.ID).Scan(&heard); err != nil {
 			return "", err
 		}
 	}
@@ -439,35 +469,70 @@ func stoppedItselfTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, g Go
 // runTold is how far back an ended run's end is still news to the bot that started it.
 const runTold = "6 hours"
 
+const stoppedLauncher = `(t.status='canceled' AND coalesce(t.canceled_by LIKE 'account:%',false))`
+
 // askedTurnOfRun is the turn, at work on something the owner asked for, that started run r (an alias of workflow_runs).
-const askedTurnOfRun = `SELECT t.bot_id, t.thread_id, t.asked_message_id, t.goal_id FROM (
+// Use the same links and inclusive start time as the facts. A run has
+// one outcome key. Choose among open questions first, preferring the
+// turn's own, then the newest. Retain the launcher if none are open.
+const askedTurnOfRun = `SELECT t.id AS launch_id, t.bot_id, t.thread_id, l.asked_message_id, t.goal_id,
+				` + stoppedLauncher + ` AS stopped FROM (
 				SELECT coalesce(u.bot_turn_id, (SELECT bt.id FROM bot_turns bt WHERE bt.account_id = u.account_id AND bt.agent_id <> '' AND bt.agent_id = u.agent_id
-					AND bt.created_at <= u.at ORDER BY bt.created_at DESC LIMIT 1)) AS id
+					AND bt.created_at <= u.at ORDER BY bt.created_at DESC,bt.id LIMIT 1)) AS id, u.at
 				FROM agent_approval_token_uses u WHERE u.run_id = r.id AND u.action = 'launch' AND u.allowed
 				UNION ALL
-				SELECT k.turn_id FROM workflow_proposals p CROSS JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
+				SELECT k.turn_id,p.created_at FROM workflow_proposals p CROSS JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
 					CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) k
 				WHERE p.started_run_id = r.id) s
-			JOIN bot_turns t ON t.id = s.id WHERE t.asked_message_id IS NOT NULL LIMIT 1`
+			JOIN bot_turns t ON t.id = s.id
+			JOIN LATERAL public.bot_request_turn_links(NULL,t.id) l ON l.work_from<=s.at
+			LEFT JOIN bot_requests candidate ON candidate.asked_message_id=l.asked_message_id
+			ORDER BY coalesce(candidate.state='open',false) DESC,
+				(l.asked_message_id=t.asked_message_id) DESC NULLS LAST,
+				l.asked_at DESC,l.asked_message_id DESC,t.id LIMIT 1`
 
 // runEnd says how a run ended, by its status.
 var runEnd = map[string]string{"succeeded": "finished", "failed": "failed", "canceled": "was canceled"}
 
-// tellRunOutcomes tells each bot with OwnerMain of the end of the runs it started for something the owner
-// asked for, once each, in the thread it started them from: a run ends hours later. Not of one that ended
-// before the bot was last brought back from the archive: that wakes it no more. Those it started there for
-// one message of the owner's and that end close together (untilRunsQuiet) are one message, and so one turn.
-// The end of its other runs, and all else that needs it, is told by wakeForRuns.
-func (e *Engine) tellRunOutcomes(ctx context.Context) error {
-	rows, err := e.Store.DB.Query(ctx, `SELECT r.id::text, r.title, r.status, `+runWhy+`, r.finished_at, r.account_id, t.bot_id::text, t.thread_id::text, t.asked_message_id, t.goal_id IS NULL
-		FROM workflow_runs r CROSS JOIN LATERAL (`+askedTurnOfRun+`) t
-		JOIN bots b ON b.id = t.bot_id AND b.owner_main AND b.deleted_at IS NULL
-		WHERE r.status IN ('succeeded', 'failed', 'canceled') AND r.finished_at > $1::timestamptz - interval '`+runTold+`'
-		  AND EXISTS (SELECT 1 FROM bots WHERE owner_main)
-		  AND NOT EXISTS (SELECT 1 FROM bot_archives v WHERE v.bot_id = b.id AND v.restored_at >= r.finished_at)
-		  AND NOT EXISTS (SELECT 1 FROM bot_run_outcomes o WHERE o.run_id = r.id)
-		  AND NOT EXISTS (SELECT 1 FROM bot_run_wakes w WHERE w.run_id = r.id AND w.kind = 'ended' AND w.bot_id = b.id AND w.message_id IS NOT NULL)
-		ORDER BY r.finished_at LIMIT $2`, e.Store.now(), engineBatch)
+// Only probe the launcher of each recent, untold run and of the actual
+// runs of live requests. One old request must not extend the time window.
+const runOutcomesSQL = `WITH candidates AS MATERIALIZED (
+    SELECT id FROM workflow_runs
+    WHERE status IN ('succeeded','failed','canceled') AND finished_at > $1::timestamptz - interval '` + runTold + `'
+    UNION
+    SELECT unnest($3::uuid[])
+)` + runOutcomeRows + runOutcomeOrder
+
+// Repeat the same route, recipient and delivery checks under the bot
+// lock, restricted to the runs selected for this group.
+// CancelTurn locks the launcher independently of the bot. Hold it
+// through delivery of retry advice or leave the run for the next pass.
+const runOutcomeBatch = `WITH candidates AS MATERIALIZED (SELECT unnest($3::uuid[]) AS id)` + runOutcomeRows + `
+  AND (r.owner_stop OR EXISTS (SELECT 1 FROM bot_turns t WHERE t.id=launcher.launch_id
+      AND NOT ` + stoppedLauncher + ` FOR NO KEY UPDATE SKIP LOCKED))` + runOutcomeOrder
+
+const runOutcomeOrder = ` ORDER BY r.finished_at, r.id LIMIT $2`
+
+const runOutcomeRows = `, untold AS MATERIALIZED (
+    SELECT r.id,r.title,r.status,r.error,r.finished_at,r.account_id,r.owner_bot_id, ` + ownerCanceledRun + ` AS owner_stop FROM candidates c JOIN workflow_runs r ON r.id=c.id
+    WHERE r.status IN ('succeeded','failed','canceled')
+      AND NOT EXISTS (SELECT 1 FROM bot_run_outcomes o WHERE o.run_id=r.id)
+)
+SELECT r.id::text, r.title, r.status, ` + runWhy + `, r.finished_at, r.account_id, launcher.bot_id::text, launcher.thread_id::text, launcher.asked_message_id, launcher.goal_id IS NULL, r.owner_stop, r.owner_bot_id IS NULL
+FROM untold r CROSS JOIN LATERAL (` + askedTurnOfRun + `) launcher
+JOIN bots b ON b.id=launcher.bot_id AND b.deleted_at IS NULL AND b.status='active'
+LEFT JOIN bot_requests q ON q.asked_message_id=launcher.asked_message_id
+WHERE CASE WHEN r.owner_stop THEN b.owner_main AND (r.owner_bot_id IS NULL OR r.owner_bot_id=b.id)
+           ELSE NOT launcher.stopped AND (q.state='open' OR (q.state IS NULL OR r.owner_bot_id IS NULL) AND b.owner_main) END
+  AND (r.finished_at > $1::timestamptz - interval '` + runTold + `' OR q.state='open' AND NOT q.historical)
+  AND NOT EXISTS (SELECT 1 FROM bot_archives v WHERE v.bot_id=b.id AND v.restored_at>=r.finished_at)
+  AND NOT EXISTS (SELECT 1 FROM bot_run_wakes w WHERE w.run_id=r.id AND w.kind='ended' AND w.bot_id=b.id
+      AND w.event_id=(extract(epoch FROM r.finished_at)*1000000)::bigint)`
+
+// tellRunOutcomes groups the ends of runs started for one request in
+// their original thread. wakeForRuns takes over when the request closes.
+func (e *Engine) tellRunOutcomes(ctx context.Context, older []string) error {
+	rows, err := e.Store.DB.Query(ctx, runOutcomesSQL, e.Store.now(), engineBatch, older)
 	if err != nil {
 		return err
 	}
@@ -476,21 +541,29 @@ func (e *Engine) tellRunOutcomes(ctx context.Context) error {
 		Bot, Thread string
 		Asked       int64
 		Reports     bool
+		OwnerStop   bool
 	}
 	type ended struct {
 		Run, Title, Status, Why string
 		At                      time.Time
+		Unowned                 bool
+	}
+	read := func(rows pgx.Rows, visit func(from, ended)) error {
+		var r ended
+		var k from
+		_, err := pgx.ForEachRow(rows, []any{&r.Run, &r.Title, &r.Status, &r.Why, &r.At, &k.Account, &k.Bot, &k.Thread, &k.Asked, &k.Reports, &k.OwnerStop, &r.Unowned}, func() error {
+			visit(k, r)
+			return nil
+		})
+		return err
 	}
 	var order []from
 	runs := map[from][]ended{}
-	var r ended
-	var k from
-	if _, err := pgx.ForEachRow(rows, []any{&r.Run, &r.Title, &r.Status, &r.Why, &r.At, &k.Account, &k.Bot, &k.Thread, &k.Asked, &k.Reports}, func() error {
+	if err := read(rows, func(k from, r ended) {
 		if runs[k] == nil {
 			order = append(order, k)
 		}
 		runs[k] = append(runs[k], r)
-		return nil
 	}); err != nil {
 		return err
 	}
@@ -506,11 +579,42 @@ func (e *Engine) tellRunOutcomes(ctx context.Context) error {
 		}
 		errs = append(errs, e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 			b, err := loadBot(ctx, tx, k.Account, k.Bot, true)
+			if errors.Is(err, ErrNotFound) {
+				return nil, nil
+			}
+			if err != nil || b.Status != StatusActive {
+				return nil, err
+			}
+			batch := make([]string, len(list))
+			for i, r := range list {
+				batch[i] = r.Run
+			}
+			rows, err := tx.Query(ctx, runOutcomeBatch, now, engineBatch, batch)
+			if err != nil {
+				return nil, err
+			}
+			var fresh []ended
+			if err := read(rows, func(recipient from, r ended) {
+				if recipient == k {
+					fresh = append(fresh, r)
+				}
+			}); err != nil || len(fresh) == 0 {
+				return nil, err
+			}
+			var state, words string
+			err = tx.QueryRow(ctx, `SELECT coalesce(q.state,''),m.body FROM bot_messages m
+				LEFT JOIN bot_requests q ON q.asked_message_id=m.id WHERE m.id=$1 AND m.account_id=$2`,
+				k.Asked, k.Account).Scan(&state, &words)
 			if err != nil {
 				return nil, err
 			}
 			var ids, says []string
-			for _, r := range list {
+			for _, r := range fresh {
+				// A run with no owner bot has no fallback in wakeForRuns.
+				// Keep delivering its result to the launching bot as before.
+				if !k.OwnerStop && state != "" && state != "open" && !(r.Unowned && b.OwnerMain) {
+					continue
+				}
 				tag, err := tx.Exec(ctx, `INSERT INTO bot_run_outcomes (run_id, account_id, bot_id, told_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, r.Run, k.Account, b.ID, now)
 				if err != nil {
 					return nil, err
@@ -518,9 +622,24 @@ func (e *Engine) tellRunOutcomes(ctx context.Context) error {
 				if tag.RowsAffected() == 0 {
 					continue
 				}
+				if k.OwnerStop {
+					ids, says = append(ids, r.Run), append(says, ownerCancelLine(r.Run))
+					continue
+				}
 				say := fmt.Sprintf("The run you started, %q (%s), %s.", clipText(oneLineText(r.Title), 200), r.Run, runEnd[r.Status])
 				if r.Why != "" {
 					say += " " + runWhyLabel(r.Status) + ": " + clipText(oneLineText(r.Why), 400)
+				}
+				if state == "open" {
+					if r.Status != "succeeded" {
+						say += fmt.Sprintf(" Check what already ran for %q before you try again.", clipText(oneLineText(RedactSecrets(neutralizeAttachments(words))), 160))
+					}
+					hint := fmt.Sprintf(" Request #%d is still open. Read the result, then tell the owner or, if finished, run intelligence bot request done --id %d --why <text>", k.Asked, k.Asked)
+					// Even a full batch must fit in the new-message budget.
+					if len(say)+len(hint)+1 > messageBudget/len(fresh) {
+						say = fmt.Sprintf("Run %s %s.", r.Run, runEnd[r.Status])
+					}
+					say += hint
 				}
 				ids, says = append(ids, r.Run), append(says, say)
 			}
@@ -531,16 +650,26 @@ func (e *Engine) tellRunOutcomes(ctx context.Context) error {
 			if m.ThreadID, err = liveThreadTx(ctx, tx, b, k.Thread); err != nil {
 				return nil, err
 			}
-			if len(says) == 1 {
+			if state == "open" {
+				m.Body = strings.Join(says, "\n")
+			} else if len(says) == 1 {
 				m.Body = says[0] + " Read what came of it before you say so."
 			} else {
 				m.Body = strings.Join(says, "\n\n") + "\n\nRead what came of each before you say so."
 			}
-			if m, err = postUserMessage(ctx, tx, k.Account, b, m, "", true, nil, now); err != nil {
+			if k.OwnerStop {
+				m, err = postOwnerCancelTx(ctx, tx, b, m.ThreadID, says, now)
+			} else {
+				m, err = postUserMessage(ctx, tx, k.Account, b, m, "", true, nil, now)
+			}
+			if err != nil {
 				return nil, err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE bot_run_outcomes SET message_id = $2 WHERE run_id = ANY($1::uuid[])`, ids, m.ID); err != nil {
 				return nil, err
+			}
+			if len(older) > 0 {
+				e.wakeIn(0)
 			}
 			return nil, publish(ctx, tx, k.Account, b.ID)
 		}))
@@ -567,26 +696,45 @@ const askedWithOwnerMain = `EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_mess
 var runOpen = fmt.Sprintf(`(r.status NOT IN ('succeeded', 'failed', 'canceled') OR r.finished_at > $3::timestamptz - interval '%d seconds'
 	AND NOT EXISTS (SELECT 1 FROM bot_run_outcomes o WHERE o.run_id = r.id))`, int((2 * runWakeMost).Seconds()))
 
+// Paused work still holds a request open. Only the active work
+// checked by the silent-end query should delay the recovery.
+const silentFacts = `f.owner_stopped_at IS NULL AND f.ended_by_kind IS NULL AND f.waiting_on<>'question' AND NOT f.later_routine`
+
 // tellSilentEnds sees to what the owner asked for whose work is over with nothing told: a turn that ended
 // without a word, another bot that answered nothing. First, once, it wakes the bot they asked, which tells them
 // or keeps quiet; only when that comes to nothing too are they told by a post. When that bot itself had the
 // last turn and kept quiet on purpose, that is its decision: the main chat's next turn is told of it
 // (backgroundWorkTx), and the owner of nothing. While any of the work is still open (a turn, a goal, a one-time
 // routine, a run, an ask, a topic that waits for them or a question it joined), and where a post told them of it, there is nothing to do,
-// nor for what was over before the bot they asked was last brought back from the archive.
-func (e *Engine) tellSilentEnds(ctx context.Context) error {
+// nor for work canceled by an archive. An unanswered hand-on that finished before the
+// archive still needs its ordinary recovery if the owner undid the archive in time.
+func (e *Engine) tellSilentEnds(ctx context.Context, ids []int64) error {
 	now := e.Store.now()
-	rows, err := e.Store.DB.Query(ctx, `SELECT m.id, m.account_id, m.bot_id::text, last.id::text,
+	candidates := `WITH restored AS MATERIALIZED (
+			SELECT q.asked_message_id AS id, max(v.archived_at) AS archived_at
+			FROM bot_requests q JOIN bot_archives v ON v.bot_id=q.bot_id AND v.restored_at >= $1
+			WHERE q.state='open' AND q.asked_message_id=ANY($5::bigint[]) AND q.asked_at<=v.archived_at
+			GROUP BY q.asked_message_id)
+		SELECT m.id, m.account_id, m.bot_id::text, last.id::text,
 			EXISTS (SELECT 1 FROM bot_messages u WHERE u.asked_message_id = m.id AND u.untold)
-		FROM (SELECT DISTINCT asked_message_id AS id FROM bot_turns WHERE asked_message_id IS NOT NULL AND finished_at BETWEEN $1 AND $2) c
+		FROM (SELECT asked_message_id AS id FROM bot_turns WHERE asked_message_id IS NOT NULL AND finished_at BETWEEN $1 AND $2
+		      UNION SELECT id FROM restored) c
 		JOIN bot_messages m ON m.id = c.id
 		JOIN bots b ON b.id = m.bot_id AND b.owner_main AND b.deleted_at IS NULL
-		CROSS JOIN LATERAL (SELECT t.id, t.bot_id, t.status, t.outcome, t.finished_at FROM bot_turns t WHERE `+worksForAsked+` ORDER BY t.finished_at DESC NULLS FIRST, t.created_at DESC, t.id LIMIT 1) last
-		WHERE last.finished_at BETWEEN $1 AND $2
-		  AND NOT EXISTS (SELECT 1 FROM bot_archives v WHERE v.bot_id = b.id AND v.restored_at >= last.finished_at)
+		CROSS JOIN LATERAL (SELECT t.id, t.bot_id, t.status, t.outcome, t.finished_at FROM bot_turns t WHERE ` + worksForAsked + ` ORDER BY t.finished_at DESC NULLS FIRST, t.created_at DESC, t.id LIMIT 1) last
+		WHERE last.finished_at <= $2 AND (
+		    last.finished_at >= $1 AND NOT EXISTS (
+		        SELECT 1 FROM bot_archives v WHERE v.bot_id=b.id AND v.restored_at>=last.finished_at)
+		    OR last.bot_id<>m.bot_id AND EXISTS (
+		        SELECT 1 FROM restored v WHERE v.id=m.id AND last.finished_at<=v.archived_at))
+		  AND NOT EXISTS (SELECT 1 FROM bot_requests d WHERE d.asked_message_id = m.id AND (d.ended_at IS NOT NULL OR d.alerted_at IS NOT NULL OR d.alert_suppressed_at IS NOT NULL
+		    OR d.state='open' AND NOT (m.id=ANY(coalesce($5::bigint[],'{}')))))
+		  AND NOT EXISTS (SELECT 1 FROM bot_followups f WHERE f.asked_message_id = m.id AND (f.closed_at IS NULL OR f.alerted_at IS NOT NULL))
+		  AND NOT EXISTS (SELECT 1 FROM bot_messages z JOIN bot_run_outcomes o ON o.message_id = z.id
+		    JOIN workflow_runs r ON r.id=o.run_id WHERE z.turn_id = last.id AND r.status IN ('failed','canceled'))
 		  AND NOT (last.bot_id = m.bot_id AND last.status = 'succeeded' AND last.outcome = 'no_change')
 		  AND NOT EXISTS (SELECT 1 FROM bot_routine_firings f WHERE f.turn_id = last.id AND f.status = 'expired') -- its bot was woken for that (too_late.go)
-		  AND `+askedWithOwnerMain+`
+		  AND ` + askedWithOwnerMain + `
 		  AND NOT EXISTS (SELECT 1 FROM bot_owner_posts p LEFT JOIN bot_turns s ON s.id = p.turn_id WHERE p.account_id = m.account_id AND p.topic_message_id IS NULL AND (p.asked_message_id = m.id OR s.asked_message_id = m.id))
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_message_id = m.id AND s.status IN ('queued', 'starting', 'running'))
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns s JOIN comms_messages c ON c.turn_id = s.id JOIN comms_topics o ON o.id = c.topic_id WHERE s.asked_message_id = m.id AND o.status = 'waiting_owner')
@@ -594,14 +742,18 @@ func (e *Engine) tellSilentEnds(ctx context.Context) error {
 		  AND NOT EXISTS (SELECT 1 FROM bot_goals g WHERE g.asked_message_id = m.id AND g.status IN ('queued', 'active', 'auditing', 'needs_input'))
 		  AND NOT EXISTS (SELECT 1 FROM bot_routines r WHERE r.asked_message_id = m.id AND r.status IN ('active', 'pending_approval') AND r.next_at IS NOT NULL)
 		  AND NOT EXISTS (SELECT 1 FROM agent_approval_tokens k JOIN bot_turns s ON s.id = k.requested_bot_turn_id WHERE s.asked_message_id = m.id AND k.status = 'pending' AND k.request_expires_at > $3)
-		  AND NOT EXISTS (SELECT 1 FROM agent_approval_token_uses u JOIN bot_turns s ON s.account_id = u.account_id AND (s.id = u.bot_turn_id OR u.bot_turn_id IS NULL AND s.agent_id <> '' AND s.agent_id = u.agent_id)
-			JOIN workflow_runs r ON r.id = u.run_id WHERE s.asked_message_id = m.id AND u.action = 'launch' AND u.allowed AND `+runOpen+`)
+		  AND NOT EXISTS (SELECT 1 FROM public.bot_request_turn_links(m.id,NULL) l JOIN bot_turns s ON s.id=l.turn_id
+			JOIN agent_approval_token_uses u ON s.account_id=u.account_id AND (s.id=u.bot_turn_id OR u.bot_turn_id IS NULL
+				AND s.agent_id<>'' AND s.agent_id=u.agent_id AND s.id=(SELECT a.id FROM bot_turns a
+					WHERE a.account_id=u.account_id AND a.agent_id=u.agent_id AND a.agent_id<>'' AND a.created_at<=u.at
+					ORDER BY a.created_at DESC,a.id LIMIT 1))
+			JOIN workflow_runs r ON r.id=u.run_id WHERE l.work_from<=u.at AND u.action='launch' AND u.allowed AND ` + runOpen + `)
 		  AND NOT EXISTS (SELECT 1 FROM workflow_proposals p CROSS JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
-				CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at) k
-			JOIN bot_turns s ON s.id = k.turn_id LEFT JOIN workflow_runs r ON r.id = p.started_run_id
-			WHERE p.account_id = m.account_id AND p.created_at >= m.created_at AND s.asked_message_id = m.id
-			  AND (p.status = 'pending' OR `+runOpen+`))
-		LIMIT $4`, now.Add(-silentWithin), now.Add(-silentAfter), now, engineBatch)
+				CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) k
+			JOIN public.bot_request_turn_links(m.id,NULL) l ON l.turn_id=k.turn_id LEFT JOIN workflow_runs r ON r.id=p.started_run_id
+			WHERE p.account_id=m.account_id AND l.work_from<=p.created_at
+			  AND (p.status = 'pending' OR ` + runOpen + `))`
+	rows, err := e.Store.DB.Query(ctx, candidates+` LIMIT $4`, now.Add(-silentWithin), now.Add(-silentAfter), now, engineBatch, ids)
 	if err != nil {
 		return err
 	}
@@ -621,6 +773,28 @@ func (e *Engine) tellSilentEnds(ctx context.Context) error {
 			b, err := loadBot(ctx, tx, x.Account, x.Bot, true)
 			if err != nil {
 				return nil, err
+			}
+			// Also handle messages predating the backfill. Recheck
+			// recorded questions only, after locking their original bot.
+			var state string
+			err = tx.QueryRow(ctx, `SELECT state FROM bot_requests WHERE asked_message_id=$1`, x.Asked).Scan(&state)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return nil, err
+			}
+			if state != "" && state != "unknown" {
+				// A later failed check can look like a silent end even when
+				// the run already woke the bot. Leave its unanswered recovery
+				// to tellEmptyRecoveries, including during quiet hours.
+				var eligible bool
+				err = tx.QueryRow(ctx, `SELECT EXISTS (`+candidates+`
+		  AND m.id=$4 AND last.id=$6 AND EXISTS (
+		    SELECT 1 FROM public.bot_request_facts_for(ARRAY[$4::bigint]) f WHERE `+silentFacts+`
+		    AND NOT (`+alertFacts+` AND EXISTS (SELECT 1 `+emptyRecoveryFrom+`
+		      AND q.asked_message_id=$4 AND t.finished_at <= $2))))`,
+					now.Add(-silentWithin), now.Add(-silentAfter), now, x.Asked, []int64{x.Asked}, x.Turn).Scan(&eligible)
+				if err != nil || !eligible {
+					return nil, err
+				}
 			}
 			var asked, who string
 			var told bool
@@ -645,6 +819,9 @@ func (e *Engine) tellSilentEnds(ctx context.Context) error {
 			}
 			_, about, err := turnSaidTx(ctx, tx, t)
 			if err != nil {
+				return nil, err
+			}
+			if ok, err := lockRecoveryTx(ctx, tx, x.Asked); err != nil || !ok {
 				return nil, err
 			}
 			text := "The work on this in the background is over, and nothing came of it that you were told. " + words

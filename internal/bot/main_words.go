@@ -160,7 +160,7 @@ func mainWordsTx(ctx context.Context, tx pgx.Tx, b Bot, cond string, most int, a
 			coalesce((SELECT a.title FROM bot_owner_posts a WHERE a.answer_message_id = m.id ORDER BY a.created_at DESC LIMIT 1), ''), count(*) OVER ()
 		FROM bot_messages m LEFT JOIN bot_owner_posts o ON o.message_id = m.id
 			LEFT JOIN bot_turns t ON t.id = m.turn_id LEFT JOIN bot_routines r ON r.id = t.routine_id
-		WHERE m.thread_id = $1 AND m.role IN ('user', 'bot') AND `+cond+` ORDER BY m.id DESC LIMIT `+fmt.Sprint(most), append([]any{b.DefaultThreadID}, args...)...)
+		WHERE m.thread_id = $1 AND m.role IN ('user', 'bot') AND `+messageHistorySQL+` AND `+cond+` ORDER BY m.id DESC LIMIT `+fmt.Sprint(most), append([]any{b.DefaultThreadID}, args...)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -178,7 +178,7 @@ func askedWordTx(ctx context.Context, tx pgx.Tx, b Bot, id int64) (*mainWord, st
 	var w mainWord
 	var of, name string
 	err := tx.QueryRow(ctx, `SELECT m.id, m.created_at, m.role, m.body, m.bot_id::text, o.name FROM bot_messages m JOIN bots o ON o.id = m.bot_id
-		WHERE m.id = $1 AND m.role = 'user' AND m.origin_class = 'owner'`, id).Scan(&w.ID, &w.At, &w.Role, &w.Body, &of, &name)
+		WHERE m.id = $1 AND m.role = 'user' AND m.origin_class = 'owner' AND `+messageHistorySQL, id).Scan(&w.ID, &w.At, &w.Role, &w.Body, &of, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, "", nil
 	}
@@ -193,7 +193,7 @@ func backgroundWorkTx(ctx context.Context, tx pgx.Tx, b Bot, since time.Time) ([
 	rows, err := tx.Query(ctx, `SELECT t.finished_at, t.kind, coalesce(g.title, r.name, h.title), t.status,
 			CASE WHEN t.status = 'failed' THEN t.error ELSE coalesce((SELECT left(m.body, 1000) FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'bot' AND NOT m.ack ORDER BY m.id DESC LIMIT 1),
 				(SELECT left(m.body, 1000) FROM comms_messages m WHERE m.turn_id = t.id AND m.sender_type = 'bot' ORDER BY m.id DESC LIMIT 1), t.summary) END,
-			CASE WHEN t.outcome = 'no_change' THEN coalesce((SELECT left(m.body, 200) FROM bot_messages m WHERE m.id = t.asked_message_id), '') ELSE '' END, count(*) OVER ()
+			CASE WHEN t.outcome = 'no_change' THEN coalesce((SELECT left(m.body, 200) FROM bot_messages m WHERE m.id = t.asked_message_id AND `+messageHistorySQL+`), '') ELSE '' END, count(*) OVER ()
 		FROM bot_turns t JOIN bot_threads h ON h.id = t.thread_id LEFT JOIN bot_goals g ON g.id = t.goal_id LEFT JOIN bot_routines r ON r.id = t.routine_id
 		WHERE t.bot_id = $1 AND NOT (t.thread_id = $2::uuid) AND t.kind <> 'reflect' AND t.finished_at > $3 AND t.status IN ('succeeded', 'failed') AND (t.outcome <> 'no_change' OR t.asked_message_id IS NOT NULL AND t.goal_id IS NULL)
 		ORDER BY t.finished_at DESC LIMIT $4`, b.ID, b.DefaultThreadID, since, workLines)

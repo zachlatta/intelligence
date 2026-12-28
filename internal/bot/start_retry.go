@@ -92,6 +92,11 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 	}
 	acted := t.AgentID != "" || t.Replied || t.Held || t.NotifyCount > 0 || t.Outcome != ""
 	again := f.certain && !f.permanent && !acted && now.Before(*until)
+	if again && t.Kind == "message" {
+		if again, err = hasRetryInputTx(ctx, tx, t.ID); err != nil {
+			return nil, err
+		}
+	}
 	at := now.Add(retryGap(waited, oneTime))
 	if deadline != nil && !acted && (!now.Before(*deadline) || again && !at.Before(*deadline)) {
 		return nil, expireStartingTx(ctx, tx, account, t, why, !f.certain, now)
@@ -125,6 +130,11 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 	if err := publish(ctx, tx, account, t.BotID); err != nil {
 		return nil, err
 	}
+	// An informational wake may wait for delivery, but giving up on
+	// that start is never an unanswered owner message.
+	if silent, err := oneShotWakeTx(ctx, tx, t, true); err != nil || silent {
+		return nil, err
+	}
 	p, err := startFailedNoticeTx(ctx, tx, account, t, now)
 	if err != nil || p == nil {
 		return nil, err // not told (in quiet hours, say): alertDelayed tells it within 10 minutes
@@ -146,9 +156,17 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 	}
 	body := "Your message was not answered: the bot could not start. Open the chat to retry it."
 	var missed, untold []string // the expired routines it was to tell the bot of
+	var withdrawn bool
 	if t.Kind == "message" {
 		var err error
 		if missed, untold, err = missedOfTurnTx(ctx, tx, t.ID); err != nil {
+			return nil, err
+		}
+		if err := tx.QueryRow(ctx, `SELECT `+withdrawnStart+` FROM bot_turns t WHERE t.id=$1`, t.ID).Scan(&withdrawn); err != nil {
+			return nil, err
+		}
+		if withdrawn && len(missed) == 0 {
+			_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at=$2,start_delayed_since=NULL WHERE id=$1`, t.ID, now)
 			return nil, err
 		}
 	}
@@ -159,6 +177,8 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 		}
 		more := true // there is what else to say of the expired ones
 		switch {
+		case withdrawn:
+			body, more = missedNotice(missed, missedNotStarted), false
 		case own:
 		case t.AskedMessageID != 0: // it worked behind the chat they wrote to
 			heard, err := askedBotHearsOfStartTx(ctx, tx, account, t.ID, now)
@@ -606,6 +626,14 @@ func (s *Store) RetryTurn(ctx context.Context, account int64, actor Actor, ref, 
 func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Actor, ref, turnID string, resume bool) (Turn, error) {
 	retry := ""
 	out, err := s.changeBotTurn(ctx, account, actor, ActionBotTurnRetry, ref, turnID, func(tx pgx.Tx, b Bot, t Turn, now time.Time) error {
+		// changeBotTurn holds the row for both kinds of retry.
+		var dismissed bool
+		if err := tx.QueryRow(ctx, `SELECT dismissed_at IS NOT NULL FROM bot_turns WHERE id=$1`, t.ID).Scan(&dismissed); err != nil {
+			return err
+		}
+		if dismissed {
+			return conflict("this turn was dismissed")
+		}
 		if resume {
 			if err := s.useToken(ctx, tx, account, actor, ActionBotUpdate, b.ID); err != nil {
 				return err
@@ -631,10 +659,10 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 		if t.Kind == KindReflect {
 			return conflict("turn %s is a reflection, which is not retried: have the bot reflect now instead", t.ID)
 		}
-		if decision, err := decisionWakeTx(ctx, tx, t); err != nil {
+		if decision, err := oneShotWakeTx(ctx, tx, t, true); err != nil {
 			return err
 		} else if decision {
-			return conflict("a proposal decision is requested only once")
+			return conflict("this wake is delivered only once")
 		}
 		if t.Status == TurnFailed && !t.StartFailed {
 			var err error
@@ -682,6 +710,10 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 				}
 				return err
 			}
+		} else if ok, err := hasRetryInputTx(ctx, tx, t.ID); err != nil {
+			return err
+		} else if !ok {
+			return conflict("there are no messages left to retry")
 		}
 		// Why it failed stays until it runs: the chat shows it meanwhile.
 		if err := requeueTurnTx(ctx, tx, t.ID, t.Error, nil, now.Add(startRetryFor), now); err != nil {
@@ -698,6 +730,49 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 	return s.GetTurn(ctx, account, retry)
 }
 
+// A reminder or recovery can quote an instruction that ended while it
+// waited. Use the same check on dispatch, provider retry and recall.
+// A copy of the owner's answer is conversation history, not a wake.
+const closedWakeSQL = `(m.role='user' AND m.origin_class='system' AND m.copy_of_message_id IS NULL AND m.asked_message_id IS NOT NULL
+ AND EXISTS (SELECT 1 FROM bot_requests w WHERE w.asked_message_id=m.asked_message_id AND w.ended_at IS NOT NULL))`
+
+// Unknown historical messages, like messages without a record, have no
+// end. An independent run result survives, but only as a plain ending.
+const messageInputSQL = `NOT EXISTS (SELECT 1 FROM bot_requests q
+ WHERE q.asked_message_id=coalesce(m.copy_of_message_id,m.id) AND q.ended_at IS NOT NULL)
+ AND (NOT ` + closedWakeSQL + ` OR EXISTS (SELECT 1 FROM bot_run_outcomes o WHERE o.message_id=m.id))`
+
+const inputBodySQL = `CASE WHEN ` + closedWakeSQL + ` THEN (
+ SELECT string_agg('Run '||o.run_id::text||' '||CASE r.status WHEN 'succeeded' THEN 'finished'
+   WHEN 'canceled' THEN 'was canceled' ELSE r.status END||'.', E'\n' ORDER BY o.run_id)
+ FROM bot_run_outcomes o JOIN workflow_runs r ON r.id=o.run_id WHERE o.message_id=m.id
+) ELSE m.body END`
+
+const hasRetryInputSQL = `EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id=$1 AND m.role='user' AND ` + messageInputSQL + `)`
+
+func hasRetryInputTx(ctx context.Context, tx pgx.Tx, turn string) (bool, error) {
+	var ok bool
+	err := tx.QueryRow(ctx, "SELECT "+hasRetryInputSQL, turn).Scan(&ok)
+	return ok, err
+}
+
+// The message trigger includes closed questions. If one of them won,
+// point to the newest remaining owner message, or the remaining work.
+func refreshQuestionTx(ctx context.Context, tx pgx.Tx, t *Turn) error {
+	err := tx.QueryRow(ctx, `UPDATE bot_turns t SET asked_message_id=i.asked,from_owner=i.owner
+ FROM (SELECT coalesce(max(m.id) FILTER (WHERE m.origin_class='owner'),max(m.copy_of_message_id),min(m.asked_message_id)) AS asked,
+              bool_or(m.origin_class='owner') AS owner
+       FROM bot_messages m WHERE m.turn_id=$1 AND m.role='user' AND `+messageInputSQL+`) i
+ WHERE t.id=$1 AND i.owner IS NOT NULL AND EXISTS (
+     SELECT 1 FROM bot_messages m JOIN bot_requests q ON q.asked_message_id=coalesce(m.copy_of_message_id,m.id)
+     WHERE m.turn_id=t.id AND m.role='user' AND q.asked_message_id=t.asked_message_id AND q.ended_at IS NOT NULL)
+ RETURNING coalesce(t.asked_message_id,0),t.from_owner`, t.ID).Scan(&t.AskedMessageID, &t.FromOwner)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
 // retryFailedTx queues a turn that answers the messages of failed turn t, which ran, and returns it.
 func retryFailedTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (string, error) {
 	if t.Kind != "message" {
@@ -710,12 +785,12 @@ func retryFailedTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time)
 		return "", conflict("the bot is %s: resume it first", b.Status)
 	}
 	var waiting bool // its messages move to its retry
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND role = 'user')
+	if err := tx.QueryRow(ctx, `SELECT `+hasRetryInputSQL+`
 		AND NOT EXISTS (SELECT 1 FROM bot_turns WHERE retry_of_turn_id = $1)`, t.ID).Scan(&waiting); err != nil {
 		return "", err
 	}
 	if !waiting {
-		return "", conflict("turn %s has been retried already", t.ID)
+		return "", conflict("turn %s has been retried already or has no messages left to retry", t.ID)
 	}
 	exclude := ""
 	if _, provider := DetectProviderError("", t.Error); provider && t.Provider != "" && t.Model != "" {
@@ -735,8 +810,51 @@ func (s *Store) DismissTurn(ctx context.Context, account int64, actor Actor, ref
 		if t.Status != TurnFailed || t.Kind != "message" {
 			return conflict("turn %s is a %s that is %s: only a message that a bot failed to answer is dismissed", t.ID, t.Kind, t.Status)
 		}
-		_, err := tx.Exec(ctx, `UPDATE bot_turns SET dismissed_at = coalesce(dismissed_at, $2) WHERE id = $1`, t.ID, now)
-		return err
+		// A retry may have won this turn's lock and taken its messages.
+		// Undo that transfer before recording Never mind. Never cancel
+		// work already starting or discard a new message on the retry.
+		var retry string
+		err := tx.QueryRow(ctx, `SELECT r.id::text FROM bot_turns r JOIN bot_turns failed ON failed.id=r.retry_of_turn_id
+ WHERE failed.id=$1 AND failed.dismissed_at IS NULL`, t.ID).Scan(&retry)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if retry != "" {
+			// Serialize with a new post joining the queue. Our failed
+			// turn is already locked, so never wait for the bot here.
+			locked, err := tx.Exec(ctx, `SELECT 1 FROM bots WHERE id=$1 FOR NO KEY UPDATE SKIP LOCKED`, t.BotID)
+			if err != nil {
+				return err
+			}
+			if locked.RowsAffected() == 0 {
+				return conflict("the bot is busy, try Never mind again")
+			}
+			tag, err := tx.Exec(ctx, `UPDATE bot_turns SET status='canceled',outcome='canceled',canceled_by=$2,
+ finished_at=$3,start_retry_at=NULL WHERE id=(SELECT id FROM bot_turns
+ WHERE id=$1 AND status='queued' AND NOT EXISTS (
+   SELECT 1 FROM bot_messages m WHERE m.turn_id=$1 AND m.role='user' AND m.created_at>$4)
+ FOR UPDATE SKIP LOCKED)`, retry, actor.Name, now, t.FinishedAt)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				return conflict("the retry of turn %s has changed, check the chat", t.ID)
+			}
+		}
+		source := t.ID
+		if retry != "" {
+			source = retry
+		}
+		if err := takeMessagesTx(ctx, tx, source, 0, now); err != nil {
+			return err
+		}
+		if retry != "" {
+			if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id=$1 WHERE turn_id=$2 AND role='user'`, t.ID, retry); err != nil {
+				return err
+			}
+		}
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET dismissed_at = coalesce(dismissed_at, $2) WHERE id = $1`, t.ID, now)
+		return requestLockError(err)
 	})
 }
 

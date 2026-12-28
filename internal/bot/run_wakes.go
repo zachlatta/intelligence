@@ -47,6 +47,7 @@ type runChange struct {
 	StepTitle                string
 	Signoff                  bool
 	Words                    string // the ask, or why it stalled or ended (runWhy)
+	OwnerCanceled            bool
 }
 
 // runWhy is why run r (an alias of workflow_runs) stalled or ended as it did, or "". Every cancel says it in its
@@ -67,6 +68,11 @@ func untilRunsQuiet(first, last, now time.Time) time.Duration {
 	return min(last.Add(runWakeQuiet).Sub(now), first.Add(runWakeMost).Sub(now))
 }
 
+// Only the recorded browser caller is the owner. A cancel reason can
+// have been supplied by anyone, including the bot itself.
+const ownerCanceledRun = `(r.status = 'canceled' AND coalesce((SELECT v.caller->>'kind' = 'browser'
+ FROM workflow_run_events v WHERE v.run_id = r.id AND v.kind = 'cancel' ORDER BY v.id DESC LIMIT 1), false))`
+
 // runChanges selects what the active bots b were not told of their runs r, as of $1. An ask is there
 // whoever it waits on: wakeForRunsTx leaves out what is not the bot's.
 const runChanges = ` FROM workflow_runs r JOIN bots b ON b.id = r.owner_bot_id AND b.account_id = r.account_id AND b.status = 'active' AND b.deleted_at IS NULL
@@ -79,15 +85,18 @@ const runChanges = ` FROM workflow_runs r JOIN bots b ON b.id = r.owner_bot_id A
 		HAVING r.status IN ('waiting', 'parked_signoff', 'stalled')
 	) c
 	WHERE (r.status IN ('waiting', 'parked_signoff', 'stalled')
-		OR r.status IN ('succeeded', 'failed', 'canceled') AND r.finished_at > $1::timestamptz - interval '` + runTold + `'
+		OR r.status IN ('succeeded', 'failed', 'canceled') AND (r.finished_at > $1::timestamptz - interval '` + runTold + `' OR r.id=ANY($2::uuid[]))
 			AND NOT EXISTS (SELECT 1 FROM bot_archives v WHERE v.bot_id = b.id AND v.restored_at >= r.finished_at)
 			AND NOT EXISTS (SELECT 1 FROM bot_run_outcomes o WHERE o.run_id = r.id AND o.bot_id = b.id AND o.told_at >= r.finished_at)
-			AND NOT (b.owner_main AND EXISTS (SELECT 1 FROM (` + askedTurnOfRun + `) t WHERE t.bot_id = b.id)))
+			AND NOT EXISTS (SELECT 1 FROM (` + askedTurnOfRun + `) t
+				LEFT JOIN bot_requests q ON q.asked_message_id=t.asked_message_id
+				WHERE t.bot_id=b.id AND CASE WHEN ` + ownerCanceledRun + ` THEN b.owner_main
+					ELSE NOT t.stopped AND (q.state='open' OR b.owner_main AND q.state IS NULL) END))
 	  AND NOT EXISTS (SELECT 1 FROM bot_run_wakes w WHERE w.run_id = r.id AND w.kind = c.kind AND w.event_id = c.event)`
 
 // wakeForRuns wakes each active bot for the changes of its runs that need it, once each.
-func (e *Engine) wakeForRuns(ctx context.Context) error {
-	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT b.account_id, b.id::text`+runChanges+` ORDER BY 1, 2`, e.Store.now())
+func (e *Engine) wakeForRuns(ctx context.Context, older []string) error {
+	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT b.account_id, b.id::text`+runChanges+` ORDER BY 1, 2`, e.Store.now(), older)
 	if err != nil {
 		return err
 	}
@@ -102,7 +111,7 @@ func (e *Engine) wakeForRuns(ctx context.Context) error {
 	var errs []error
 	for _, b := range bots {
 		if err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
-			return nil, e.wakeForRunsTx(ctx, tx, b.Account, b.Bot, now)
+			return nil, e.wakeForRunsTx(ctx, tx, b.Account, b.Bot, now, older)
 		}); err != nil {
 			errs = append(errs, fmt.Errorf("wake bot %s for its runs: %w", b.Bot, err))
 		}
@@ -112,7 +121,7 @@ func (e *Engine) wakeForRuns(ctx context.Context) error {
 
 // wakeForRunsTx wakes one bot with all that changed, unless its runs are still changing: then a later pass does.
 // It reads the changes under the bot's lock, so two servers never tell of one twice.
-func (e *Engine) wakeForRunsTx(ctx context.Context, tx pgx.Tx, account int64, bot string, now time.Time) error {
+func (e *Engine) wakeForRunsTx(ctx context.Context, tx pgx.Tx, account int64, bot string, now time.Time, older []string) error {
 	b, err := loadBot(ctx, tx, account, bot, true)
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -120,7 +129,7 @@ func (e *Engine) wakeForRunsTx(ctx context.Context, tx pgx.Tx, account int64, bo
 	if err != nil {
 		return err
 	}
-	list, err := runChangesTx(ctx, tx, b, now)
+	list, err := runChangesTx(ctx, tx, b, now, older)
 	if err != nil || len(list) == 0 {
 		return err
 	}
@@ -143,31 +152,82 @@ func (e *Engine) wakeForRunsTx(ctx context.Context, tx pgx.Tx, account int64, bo
 			return err
 		}
 	}
+	// Keep informational stops out of any turn that needs an answer.
+	var stops, changes []runChange
+	for _, c := range list {
+		if c.OwnerCanceled {
+			stops = append(stops, c)
+		} else {
+			changes = append(changes, c)
+		}
+	}
+	for _, batch := range [][]runChange{changes, stops} {
+		if err := postRunChangesTx(ctx, tx, b, thread, batch, now); err != nil {
+			return err
+		}
+	}
+	if len(older) > 0 {
+		e.wakeIn(0)
+	}
+	return publish(ctx, tx, account, b.ID)
+}
+
+func postRunChangesTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, list []runChange, now time.Time) error {
 	for some := range slices.Chunk(list, runWakeBatch) {
-		m, err := postUserMessage(ctx, tx, account, b, Message{ThreadID: thread, Origin: OriginSystem, Author: decisionAuthor, Body: runsWake(some)}, "", true, nil, now)
+		var m Message
+		var err error
+		if some[0].OwnerCanceled {
+			var lines []string
+			for _, c := range some {
+				lines = append(lines, ownerCancelLine(c.Run))
+			}
+			m, err = postOwnerCancelTx(ctx, tx, b, thread, lines, now)
+		} else {
+			m, err = postUserMessage(ctx, tx, b.Account, b, Message{ThreadID: thread, Origin: OriginSystem, Author: decisionAuthor, Body: runsWake(some)}, "", true, nil, now)
+		}
 		if err != nil {
 			return err
 		}
 		for _, c := range some {
 			if _, err := tx.Exec(ctx, `INSERT INTO bot_run_wakes (run_id, kind, event_id, account_id, bot_id, run_status, message_id, told_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, c.Run, c.Kind, c.Event, account, b.ID, c.Status, m.ID, now); err != nil {
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, c.Run, c.Kind, c.Event, b.Account, b.ID, c.Status, m.ID, now); err != nil {
 				return err
 			}
 		}
 	}
-	return publish(ctx, tx, account, b.ID)
+	return nil
+}
+
+const ownerCancelAuthor = "system:owner-cancel"
+
+func ownerCancelLine(run string) string {
+	return "The owner canceled run " + run + ". Do not start it again unless they ask."
+}
+
+// This turn carries no owner question, including when a sibling result
+// arrives in the same thread. Never steer or merge either into the other.
+func postOwnerCancelTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, lines []string, now time.Time) (Message, error) {
+	m := Message{BotID: b.ID, ThreadID: thread, Origin: OriginSystem, Author: ownerCancelAuthor, Body: strings.Join(lines, "\n"), CreatedAt: now, noAnswer: true}
+	if err := insertUserMessageTx(ctx, tx, b.Account, &m); err != nil {
+		return Message{}, err
+	}
+	_, err := tx.Exec(ctx, `WITH wake AS (
+		INSERT INTO bot_turns(account_id,bot_id,thread_id,kind,model_class,trigger_message_id,created_by,created_at)
+		VALUES ($1,$2,$3,'message','foreground',$4,$5,$6) RETURNING id)
+		UPDATE bot_messages SET turn_id=wake.id FROM wake WHERE bot_messages.id=$4`, b.Account, b.ID, thread, m.ID, m.Author, now)
+	return m, err
 }
 
 // runChangesTx is what b is to be told of its runs, oldest first. An ask that waits on its owner, or an
 // approved run held for another, is none of it (workflow_run_waits).
-func runChangesTx(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) ([]runChange, error) {
+func runChangesTx(ctx context.Context, tx pgx.Tx, b Bot, now time.Time, older []string) ([]runChange, error) {
 	rows, err := tx.Query(ctx, `SELECT r.id::text, coalesce(nullif(btrim(r.task_summary), ''), r.title), r.status, c.kind, c.event, c.at, r.step,
 			coalesce(jsonb_array_length(d.steps), 0), coalesce(d.steps->r.step->>'title', ''),
 			r.status = 'parked_signoff' OR coalesce(d.steps->r.step->>'kind', '') = 'signoff' OR coalesce((d.steps->r.step->>'requireHumanSignoff')::boolean, false),
-			CASE c.kind WHEN '`+runAsks+`' THEN r.note ELSE `+runWhy+` END
-		FROM (SELECT r.id AS run, c.*`+runChanges+` AND b.id = $2) c JOIN workflow_runs r ON r.id = c.run
+			CASE c.kind WHEN '`+runAsks+`' THEN r.note ELSE `+runWhy+` END, `+ownerCanceledRun+`
+		FROM (SELECT r.id AS run, c.*`+runChanges+` AND b.id = $3) c JOIN workflow_runs r ON r.id = c.run
 		LEFT JOIN LATERAL (SELECT v.definition->'steps' AS steps FROM workflow_versions v WHERE v.workflow_id = r.workflow_id AND v.version = r.version) d ON true
-		ORDER BY c.at, r.id`, now, b.ID)
+		ORDER BY c.at, r.id`, now, older, b.ID)
 	if err != nil {
 		return nil, err
 	}
