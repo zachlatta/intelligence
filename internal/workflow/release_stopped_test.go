@@ -651,6 +651,7 @@ func TestNonCIFailureStrictlyHalts(t *testing.T) {
 				return sha, "pass"
 			}
 			g.until("stopped")
+			train1 := g.one("SELECT id::text FROM repo_merge_trains WHERE release_phase='stopped'")
 			if got := g.one("SELECT stopped::text FROM repo_queue_settings"); got != "true" {
 				t.Fatalf("non-CI failure %s did not halt queue", failing)
 			}
@@ -661,7 +662,7 @@ func TestNonCIFailureStrictlyHalts(t *testing.T) {
 			g.probe = func(sha, _ string) (string, string) { return sha, "pass" }
 			g.now = g.now.Add(5 * time.Minute)
 			g.tick()
-			if got := g.one("SELECT release_phase FROM repo_merge_trains ORDER BY created_at LIMIT 1"); got != "stopped" {
+			if got := g.one("SELECT release_phase FROM repo_merge_trains WHERE id=$1", train1); got != "stopped" {
 				t.Fatalf("non-CI failure auto-cleared to %s", got)
 			}
 		})
@@ -724,5 +725,45 @@ func TestCIOnlyUnsafeRevertHaltsForOwner(t *testing.T) {
 				t.Fatalf("%s: pushed unexpectedly", cause)
 			}
 		})
+	}
+}
+
+// TestHaltStoppedTrainNoOpWhenAlreadyClosed: if another replica or the owner already cleared the
+// stopped release while lookAtStopped was probing, haltStoppedTrain must be a no-op and must not
+// halt the queue or cancel newly queued handovers.
+func TestHaltStoppedTrainNoOpWhenAlreadyClosed(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "true")
+	g.hand(g.add("first", "one", "1"))
+	g.until("deploying")
+	g.probe = func(sha, name string) (string, string) {
+		if strings.HasPrefix(name, "ci:") {
+			return sha, "fail"
+		}
+		return sha, "pass"
+	}
+	g.until("stopped")
+	var tr releaseTrain
+	if err := g.p.QueryRow(t.Context(), "SELECT "+releaseColumns+" FROM repo_merge_trains WHERE release_phase='stopped'").
+		Scan(&tr.ID, &tr.Phase, &tr.Lease, &tr.Attempt, &tr.Build, &tr.Proof, &tr.Watch, &tr.Last, &tr.Samples, &tr.Command, &tr.Epoch, &tr.Inputs, &tr.Until); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the release already being cleared/closed concurrently, and a new change queued.
+	g.exec("UPDATE repo_merge_trains SET state='superseded',release_phase='closed',ended_at=now() WHERE id=$1", tr.ID)
+	g.exec("UPDATE repo_land_leases SET released_at=now() WHERE id=$1", tr.Lease)
+	nextRun := g.add("second", "two", "2")
+	g.hand(nextRun)
+
+	if err := g.engine().haltStoppedTrain(t.Context(), g.k, tr, tr.Lease, map[string]trainSample{}, "stale halt", g.now); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.one("SELECT stopped::text FROM repo_queue_settings"); got != "false" {
+		t.Fatalf("stale haltStoppedTrain halted the queue: stopped=%s reason=%q", got, g.one("SELECT stopped_reason FROM repo_queue_settings"))
+	}
+	if got := g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", nextRun); got != "landing" {
+		t.Fatalf("stale haltStoppedTrain canceled newly queued handover: status=%s", got)
+	}
+	if got := g.one("SELECT count(*)::text FROM repo_merge_train_steps WHERE kind='halt'"); got != "0" {
+		t.Fatalf("stale haltStoppedTrain recorded %s halt steps", got)
 	}
 }

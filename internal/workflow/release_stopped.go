@@ -525,8 +525,18 @@ func (e *Engine) haltStoppedTrain(ctx context.Context, k queueRepo, t releaseTra
 		if err := lockLandLane(ctx, tx, k, t.Build.Rules.Lane); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE repo_merge_trains SET release_samples=coalesce(release_samples,'{}'::jsonb)||$2::jsonb
- WHERE id=$1 AND state='releasing' AND release_phase='stopped' AND release_lease=$3`, t.ID, read, lease); err != nil {
+		var stoppedWhy string
+		err := tx.QueryRow(ctx, `SELECT coalesce(why,'') FROM repo_merge_trains
+ WHERE id=$1 AND account_id=$2 AND repo=$3 AND release_lease=$4 AND state='releasing' AND release_phase='stopped' FOR UPDATE NOWAIT`,
+			t.ID, k.account, k.repo, lease).Scan(&stoppedWhy)
+		var pg *pgconn.PgError
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pg) && pg != nil && pg.Code == "55P03") {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE repo_merge_trains SET release_samples=coalesce(release_samples,'{}'::jsonb)||$2::jsonb WHERE id=$1`, t.ID, read); err != nil {
 			return err
 		}
 		if err := stopRelease(ctx, tx, k, why, now); err != nil {
