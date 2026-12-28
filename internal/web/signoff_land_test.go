@@ -164,10 +164,10 @@ func writeIn(t *testing.T, dir, p, body string) {
 	t.Helper()
 	f := filepath.Join(dir, p)
 	if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
-		t.Fatal(err)
+		t.Fatal("cannot create fixture directory")
 	}
 	if err := os.WriteFile(f, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
+		t.Fatal("cannot write fixture file")
 	}
 }
 

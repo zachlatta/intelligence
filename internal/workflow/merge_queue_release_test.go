@@ -45,20 +45,20 @@ func (g *releaseRig) git(dir string, args ...string) string {
 	c.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TEMPLATE_DIR=" + gittest.Template(g.t), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=file", "GIT_AUTHOR_NAME=Builder", "GIT_AUTHOR_EMAIL=builder@example.com", "GIT_COMMITTER_NAME=Builder", "GIT_COMMITTER_EMAIL=builder@example.com"}
 	out, err := c.CombinedOutput()
 	if err != nil {
-		g.t.Fatalf("%v %s %v", args, out, err)
+		g.t.Fatal("release fixture Git command failed")
 	}
 	return strings.TrimSpace(string(out))
 }
 func (g *releaseRig) exec(q string, args ...any) {
 	g.t.Helper()
 	if _, err := g.p.Exec(g.t.Context(), q, args...); err != nil {
-		g.t.Fatal(q, err)
+		g.t.Fatal("cannot update release fixture")
 	}
 }
 func (g *releaseRig) one(q string, args ...any) (s string) {
 	g.t.Helper()
 	if err := g.p.QueryRow(g.t.Context(), q, args...).Scan(&s); err != nil {
-		g.t.Fatal(q, err)
+		g.t.Fatal("cannot read release fixture row")
 	}
 	return s
 }
@@ -75,7 +75,7 @@ func releaseBox(t *testing.T) *secretbox.Box {
 	t.Helper()
 	box, err := secretbox.New(base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("cannot initialize release test encryption")
 	}
 	return box
 }
@@ -92,17 +92,17 @@ func (g *releaseRig) confirm() {
 		return e.saveConfirmation(ctx, tx, g.k, landConfirmation{Account: g.k.account, Repo: g.k.repo, SessionID: "a session",
 			ConfirmedAt: g.a.since.UTC(), Write: s.updatedAt, Binding: g.a.binding, Policy: g.a.policy})
 	}); err != nil {
-		g.t.Fatal(err)
+		g.t.Fatal("cannot confirm the release settings")
 	}
 }
 func putReleaseFile(t *testing.T, dir, name, body string) {
 	t.Helper()
 	p := filepath.Join(dir, name)
 	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-		t.Fatal(err)
+		t.Fatal("cannot create release fixture directory")
 	}
 	if err := os.WriteFile(p, []byte(body), 0600); err != nil {
-		t.Fatal(err)
+		t.Fatal("cannot write release fixture file")
 	}
 }
 func releaseFixture(t *testing.T, suite string) *releaseRig {
@@ -152,7 +152,7 @@ func (g *releaseRig) add(folder, name, body string) string {
 	sha, base := g.git(dir, "rev-parse", "HEAD"), g.tip()
 	b, err := runner.ChangeBundle(t.Context(), []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"}, dir, base, sha, runner.MaxChangeBundle)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("cannot bundle the test change")
 	}
 	runtime := RuntimePaseo
 	if folder == "container" {
@@ -165,7 +165,7 @@ func (g *releaseRig) add(folder, name, body string) string {
 	event := g.one(`INSERT INTO workflow_run_events(run_id,account_id,at,kind,step,text) VALUES($1,1,now(),'signoff_approved',0,'') RETURNING id::text`, id)
 	patch, err := runner.PatchIDs(t.Context(), []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"}, dir, base, sha)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("cannot compute test patch IDs")
 	}
 	g.exec(`INSERT INTO signoff_changes(account_id, run_id, step, sha, base, created_at, approved_at, approved_event_id, patch)
 		VALUES (1, $1, 0, $2, $3, now(), now(), $4::text::bigint, $5)`, id, sha, base, event, patch)
@@ -192,13 +192,13 @@ func (g *releaseRig) ask(id string) error {
 func (g *releaseRig) hand(id string) {
 	g.t.Helper()
 	if err := g.ask(id); err != nil {
-		g.t.Fatal(err)
+		g.t.Fatal("cannot hand over the test change")
 	}
 }
 func (g *releaseRig) tick() {
 	g.t.Helper()
 	if err := g.engine().ReconcileLand(g.t.Context()); err != nil {
-		g.t.Fatal(err)
+		g.t.Fatal("cannot reconcile the test release")
 	}
 	g.waitWorker()
 }
@@ -210,7 +210,7 @@ func (g *releaseRig) until(phase string) {
 		}
 		g.tick()
 	}
-	g.t.Fatalf("no %s: %s / %s", phase, g.one("SELECT coalesce(string_agg(release_phase||why,','),'') FROM repo_merge_trains"), g.one("SELECT coalesce(string_agg(status||detail,','),'') FROM repo_land_requests"))
+	g.t.Fatalf("release did not reach %s", phase)
 }
 
 func TestTrainDeliberateHandover(t *testing.T) {
