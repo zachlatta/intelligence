@@ -12,12 +12,15 @@ import (
 // back before it writes, so holding this much delays nothing.
 const compressMin = 1024
 
+// Only keep a gzip writer for the lifetime of a stream when its opening is large.
+// The first flush decides sooner for a short opening, which then stays plain.
+const streamCompressMin = 16 << 10
+
 var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
 
 // compressed serves next, gzipping text responses (pages, styles, scripts, JSON) for a client that
-// takes gzip. Everything else goes through untouched as it is written: event streams, WebSockets,
-// downloads (host binaries, images), ranges, bodies already encoded, and any response its handler
-// flushes.
+// takes gzip. Event streams opt in individually, before their first write. WebSockets, downloads
+// (host binaries, images), ranges and bodies already encoded go through untouched.
 func compressed(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cw := &compressWriter{ResponseWriter: w, accepts: r.Method != http.MethodHead &&
@@ -33,6 +36,7 @@ func compressed(next http.Handler) http.Handler {
 type compressWriter struct {
 	http.ResponseWriter
 	accepts bool
+	stream  bool         // the handler batches its initial events and flushes each update
 	status  int          // the status being held back, 0 before the handler sets one
 	held    bytes.Buffer // the body so far, while undecided
 	decided bool         // the header is sent
@@ -60,7 +64,11 @@ func (w *compressWriter) Write(b []byte) (int, error) {
 		w.WriteHeader(http.StatusOK)
 	}
 	if !w.decided {
-		if w.held.Len()+len(b) < compressMin {
+		minimum := compressMin
+		if w.stream {
+			minimum = streamCompressMin
+		}
+		if w.held.Len()+len(b) < minimum {
 			return w.held.Write(b)
 		}
 		if _, ok := w.Header()["Content-Type"]; !ok { // net/http does not sniff an encoded body
@@ -103,15 +111,15 @@ func (w *compressWriter) compressible() bool {
 		return false
 	}
 	types, ok := h["Content-Type"]
-	return !ok || (len(types) > 0 && compressibleType(types[0]))
+	return !ok || (len(types) > 0 && w.compressibleType(types[0]))
 }
 
-func compressibleType(contentType string) bool {
+func (w *compressWriter) compressibleType(contentType string) bool {
 	mime, _, _ := strings.Cut(contentType, ";")
 	mime = strings.ToLower(strings.TrimSpace(mime))
 	switch mime {
 	case "text/event-stream":
-		return false
+		return w.stream
 	case "application/json", "application/javascript", "application/manifest+json", "image/svg+xml":
 		return true
 	}
@@ -123,7 +131,7 @@ func (w *compressWriter) send(zip bool) error {
 	w.decided = true
 	h := w.Header()
 	types := h["Content-Type"]
-	varies := len(types) > 0 && compressibleType(types[0])
+	varies := len(types) > 0 && w.compressibleType(types[0])
 	// a 304 names what its 200 varies on, and has no type left to tell whether that is gzipped
 	if (varies || w.status == http.StatusNotModified) && !variesOnEncoding(h) {
 		h.Add("Vary", "Accept-Encoding")

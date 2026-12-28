@@ -1000,6 +1000,11 @@ func (a *app) botPageStream(v viewer) http.HandlerFunc {
 		botWake, stopBot := a.changes.Subscribe(fleet.BotTopic(ref.ID))
 		defer stopBot()
 
+		// The page waits for the whole burst through ready. Compress large bursts
+		// on the wire. The same writer flushes ready and each live event below.
+		if cw, ok := w.(*compressWriter); ok {
+			cw.stream = true
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("X-Accel-Buffering", "no")

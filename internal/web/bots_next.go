@@ -90,8 +90,10 @@ func acceptsGzip(header string) bool {
 		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
 			continue
 		}
-		q := strings.TrimSpace(params)
-		return q != "q=0" && q != "q=0.0" && q != "q=0.00" && q != "q=0.000"
+		// The weight name is case-insensitive and the decimal point can
+		// have zero to three digits after it.
+		q := strings.ToLower(strings.TrimSpace(params))
+		return q != "q=0" && q != "q=0." && q != "q=0.0" && q != "q=0.00" && q != "q=0.000"
 	}
 	return false
 }

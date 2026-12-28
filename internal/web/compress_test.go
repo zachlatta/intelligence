@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -139,6 +141,65 @@ func TestEventStreamsAreNeitherGzippedNorHeldBack(t *testing.T) {
 	}
 }
 
+// A large chat opens over gzip, including its ready event. A single small update
+// afterwards must still arrive without waiting for more data or a disconnect.
+func TestBotStreamCompressesLargeOpeningsAndFlushesUpdates(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	chief := seedBotPages(t, h)
+	srv := serve(t, h)
+	open := func(accept, encoding string) *bufio.Reader {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		t.Cleanup(cancel)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/bots/chief/stream", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(h.(*testServer).cookie)
+		req.Header.Set("Accept-Encoding", accept)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Encoding") != encoding || !variesOnEncoding(resp.Header) {
+			t.Errorf("accept %q: got %d %v, want encoding %q and Vary", accept, resp.StatusCode, resp.Header, encoding)
+		}
+		if resp.Header.Get("Content-Encoding") == "gzip" {
+			z, err := gzip.NewReader(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = z.Close() })
+			return bufio.NewReader(z)
+		}
+		return bufio.NewReader(resp.Body)
+	}
+	ready := func(f sseFrame) bool { return f.Event == "ready" }
+	var small runStreamLog
+	small.read(t, open("gzip", ""), ready)
+	body := strings.Repeat("Example entry. ", 1800)
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body)
+		SELECT account_id, id, $2, 'bot', 'bot', 'seed', $3 FROM bots WHERE id = $1`, chief.ID, chief.DefaultThreadID, body); err != nil {
+		t.Fatal(err)
+	}
+	var plain, zipped runStreamLog
+	plain.read(t, open("br, gzip;Q=0.", ""), ready)
+	r := open("gzip, br", "gzip")
+	zipped.read(t, r, ready)
+	if !slices.Equal(plain.frames, zipped.frames) || len(zipped.of("message")) != 3 {
+		t.Fatal("the compressed opening changed the events")
+	}
+	if rec := call(t, h, http.MethodPost, "/api/bots/chief/messages", `{"text":"One more entry"}`, sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatal(rec.Code)
+	}
+	live := zipped.read(t, r, func(f sseFrame) bool { return f.Event == "message" })
+	if got := decodeFrame[botStreamMessage](t, live).Body; got != "One more entry" {
+		t.Fatalf("unexpected live message: %q", got)
+	}
+}
+
 func TestCompressedLeavesOtherResponsesAlone(t *testing.T) {
 	t.Parallel()
 	long := strings.Repeat("some words to compress. ", 200)
@@ -161,6 +222,9 @@ func TestCompressedLeavesOtherResponsesAlone(t *testing.T) {
 		"image":        {h: typed("image/png", long), want: long},
 		"event stream": {h: typed("text/event-stream", long), want: long},
 		"gzip refused": {h: typed("text/html", long), header: map[string]string{"Accept-Encoding": "gzip;q=0"}, want: long},
+		"gzip zero":    {h: typed("text/html", long), header: map[string]string{"Accept-Encoding": "gzip;q=0."}, want: long},
+		"gzip upper":   {h: typed("text/html", long), header: map[string]string{"Accept-Encoding": "gzip; Q=0.000"}, want: long},
+		"gzip low":     {h: typed("text/html", long), header: map[string]string{"Accept-Encoding": "gzip; q=0.01"}, want: long, zipped: true},
 		"no gzip":      {h: typed("text/html", long), header: map[string]string{"Accept-Encoding": "br"}, want: long},
 		"range":        {h: typed("text/html", long), header: map[string]string{"Accept-Encoding": "gzip", "Range": "bytes=0-9"}, want: long},
 		"head":         {h: typed("text/html", long), method: http.MethodHead, want: long}, // net/http drops the body

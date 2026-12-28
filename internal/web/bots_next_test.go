@@ -316,6 +316,9 @@ func TestBotsNextPages(t *testing.T) {
 			t.Errorf("%s: no X-Intelligence-App, so sw.js cannot tell it from a proxy's answer", path)
 		}
 		body := rec.Body.String()
+		if first, _, ok := strings.Cut(body, `src="/pwa.js"`); !ok || !strings.Contains(first, `src="/bots_next.js"`) {
+			t.Fatalf("%s: the chat bundle waits behind the shared scripts", path)
+		}
 		for _, want := range []string{
 			`<div id="bots-next"`, `src="/bots_next.js"`, `href="/bots_next.css"`, `id="bots-next-data"`, `viewport-fit=cover`,
 			// Bots in the page switcher, the page one is on; the What's New note stays off the chat app

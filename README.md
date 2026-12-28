@@ -405,8 +405,10 @@ The hierarchy is hosts > workspaces > agents:
   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95 FROM http_requests
   WHERE at > now() - interval '24 hours' GROUP BY route ORDER BY p95 DESC`.
   Pages, styles, scripts and JSON of 1 KiB or more are gzipped for a client that sends
-  `Accept-Encoding: gzip` (`internal/web/compress.go`); event streams, host binaries, images, ranges
-  and any response its handler flushes before then go out as they are written.
+  `Accept-Encoding: gzip` (`internal/web/compress.go`). A bot chat's live stream is gzipped when
+  its opening through `ready` reaches 16 KiB, with each later event flushed as it happens.
+  Other event streams, host binaries, images, ranges and responses flushed before the size
+  threshold go out as they are written.
   `duration_ms` runs from when the server got the request until its handler returned, so for a
   long-lived stream (`…/stream`) it is how long the stream stayed open, and for a download how long
   sending it took; a page's own time to first byte in the browser is `page_loads.ttfb_ms`, which

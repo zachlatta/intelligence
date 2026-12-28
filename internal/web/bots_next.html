@@ -8,9 +8,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>{{.Title}} · Intelligence</title>
-{{if .Shell}}{{template "styles"}}{{else}}{{template "css"}}{{end}}
+{{template "styles"}}
 <link rel="stylesheet" href="/bots_next.css">
-{{if not .Shell}}{{template "botscripts" .}}{{end}}
+{{if not .Shell}}{{template "botscripts" .}}{{template "commonjs"}}{{end}}
 </head>
 <body class="bots-next-body" data-quiet-whatsnew>
 {{if .Shell}}<div id="bots-next" data-offline-shell="1"></div>
