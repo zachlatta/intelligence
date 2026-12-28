@@ -520,6 +520,8 @@ type trainFakeEngine struct {
 	execs           [][]string
 	sawPushToken    bool
 	sawPushInPhase1 bool
+	afterPrepare    func(ioHost string)
+	tamperPushOut   func(out *TrainPushOutput)
 }
 
 func (e *trainFakeEngine) Run(_ context.Context, s ContainerSpec) error {
@@ -598,6 +600,9 @@ func (e *trainFakeEngine) Exec(ctx context.Context, _, _, _ string, argv []strin
 		if err := writeFileAtomic(outPath, b, 0o600); err != nil {
 			return ExecResult{ExitCode: 1, Output: err.Error()}, nil
 		}
+		if e.afterPrepare != nil {
+			e.afterPrepare(ioHost)
+		}
 		return ExecResult{ExitCode: 0}, nil
 	case "push":
 		if _, err := os.Stat(filepath.Join(ioHost, "push", LandTokenName)); err == nil {
@@ -618,6 +623,9 @@ func (e *trainFakeEngine) Exec(ctx context.Context, _, _, _ string, argv []strin
 		res, err := TrainPush(ctx, in)
 		if err != nil {
 			return ExecResult{ExitCode: 1, Output: err.Error()}, nil
+		}
+		if e.tamperPushOut != nil {
+			e.tamperPushOut(&res)
 		}
 		b, _ := json.Marshal(res)
 		if err := writeFileAtomic(outPath, b, 0o600); err != nil {
@@ -943,6 +951,11 @@ func TestTrainAPIClientMethods(t *testing.T) {
 				ExpiresAt:        time.Now().Add(10 * time.Minute),
 			})
 		case "/api/v2/trains/" + testTrainID + "/revoke-credentials":
+			var rev TrainRevokeRequest
+			if err := json.NewDecoder(r.Body).Decode(&rev); err != nil || rev.Reason != "container_exit" {
+				http.Error(w, "invalid revoke reason: "+rev.Reason, http.StatusBadRequest)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 		default:
 			http.Error(w, "not found", http.StatusNotFound)
@@ -1111,4 +1124,128 @@ func TestPlanQueueReturnsReleaseRules(t *testing.T) {
 	if res.ReleaseRules == nil || res.ReleaseRules.Preflight != rules.Preflight || res.ReleaseRulesError != "" {
 		t.Fatalf("expected ReleaseRules on PlanResult, got %+v (err=%q)", res.ReleaseRules, res.ReleaseRulesError)
 	}
+}
+
+func TestManagerTrainPhase1SymlinkAndMismatchedPushOutputDefeated(t *testing.T) {
+	t.Parallel()
+	rules := defaultContainerTrainRules()
+	rules.Suite = ""
+
+	t.Run("planted push symlink does not escape to host dir", func(t *testing.T) {
+		repo := newTrainTestRepo(t, rules, "mode land\n", "", nil)
+		item1, raw1 := repo.makeItem(1, 910, "item 1", map[string]string{"ok.txt": "1\n"}, "")
+
+		victimDir := t.TempDir()
+		sentinel := filepath.Join(victimDir, "keep.txt")
+		if err := os.WriteFile(sentinel, []byte("precious\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v2/trains/" + testTrainID + "/credentials":
+				_ = json.NewEncoder(w).Encode(TrainCredential{
+					RootToken:    "irt_" + strings.Repeat("a", 32),
+					GatewayToken: "igt_" + strings.Repeat("b", 32),
+					ExpiresAt:    time.Now().Add(30 * time.Minute),
+				})
+			case "/api/queue/trains/" + testTrainID + "/bundles/" + item1.BundleID:
+				_, _ = w.Write(raw1)
+			case "/api/v2/trains/" + testTrainID + "/acquire-lease":
+				_ = json.NewEncoder(w).Encode(TrainLeaseResponse{
+					Acquired:         true,
+					LeaseID:          "lease-sym",
+					PushGatewayToken: "igt_" + strings.Repeat("p", 32),
+					ExpiresAt:        time.Now().Add(5 * time.Minute),
+				})
+			case "/api/v2/trains/" + testTrainID + "/revoke-credentials":
+				_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+			default:
+				http.Error(w, "unexpected route", http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(hs.Close)
+
+		eng := &trainFakeEngine{
+			afterPrepare: func(ioHost string) {
+				// Simulate malicious Phase 1 code planting a symlink at io/push -> victimDir
+				// and a forged top-level push-out.json.
+				_ = os.Symlink(victimDir, filepath.Join(ioHost, trainPushSubdir))
+				_ = os.WriteFile(filepath.Join(ioHost, trainPushOutName), []byte(`{"outcome":"not_run"}`), 0o600)
+			},
+		}
+		net := &trainFakeNetwork{}
+		m, _ := newTrainTestManager(t, hs.URL, eng, net)
+
+		res, err := m.Train(t.Context(), testTrainCmd, 1, ContainerTrainArgs{
+			TrainID: testTrainID, Repo: repo.remoteURL(), Branch: "main", Image: testTrainImg,
+			Rules: rules, Items: []ContainerTrainItem{item1},
+		})
+		if err != nil {
+			t.Fatalf("Manager.Train: %v", err)
+		}
+		if res.Outcome != TrainOutcomePushed {
+			t.Fatalf("outcome = %q, want %q (detail: %s)", res.Outcome, TrainOutcomePushed, res.Detail)
+		}
+		if repo.remoteMain() != res.Tip {
+			t.Fatalf("remote main = %q, want %q", repo.remoteMain(), res.Tip)
+		}
+		// Victim host directory must be completely untouched: sentinel intact and no token written.
+		got, err := os.ReadFile(sentinel)
+		if err != nil || string(got) != "precious\n" {
+			t.Fatalf("victim sentinel altered or removed: %q %v", got, err)
+		}
+		if _, err := os.Stat(filepath.Join(victimDir, LandTokenName)); !os.IsNotExist(err) {
+			t.Fatal("push token leaked into symlink target directory")
+		}
+	})
+
+	t.Run("mismatched push output base/tip becomes uncertain", func(t *testing.T) {
+		repo := newTrainTestRepo(t, rules, "mode land\n", "", nil)
+		item1, raw1 := repo.makeItem(1, 911, "item 1", map[string]string{"ok2.txt": "2\n"}, "")
+
+		hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v2/trains/" + testTrainID + "/credentials":
+				_ = json.NewEncoder(w).Encode(TrainCredential{
+					RootToken:    "irt_" + strings.Repeat("a", 32),
+					GatewayToken: "igt_" + strings.Repeat("b", 32),
+					ExpiresAt:    time.Now().Add(30 * time.Minute),
+				})
+			case "/api/queue/trains/" + testTrainID + "/bundles/" + item1.BundleID:
+				_, _ = w.Write(raw1)
+			case "/api/v2/trains/" + testTrainID + "/acquire-lease":
+				_ = json.NewEncoder(w).Encode(TrainLeaseResponse{
+					Acquired:         true,
+					LeaseID:          "lease-mismatch",
+					PushGatewayToken: "igt_" + strings.Repeat("p", 32),
+					ExpiresAt:        time.Now().Add(5 * time.Minute),
+				})
+			case "/api/v2/trains/" + testTrainID + "/revoke-credentials":
+				_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+			default:
+				http.Error(w, "unexpected route", http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(hs.Close)
+
+		eng := &trainFakeEngine{
+			tamperPushOut: func(out *TrainPushOutput) {
+				out.Tip = strings.Repeat("f", 40)
+			},
+		}
+		net := &trainFakeNetwork{}
+		m, _ := newTrainTestManager(t, hs.URL, eng, net)
+
+		res, err := m.Train(t.Context(), testTrainCmd, 1, ContainerTrainArgs{
+			TrainID: testTrainID, Repo: repo.remoteURL(), Branch: "main", Image: testTrainImg,
+			Rules: rules, Items: []ContainerTrainItem{item1},
+		})
+		if err != nil {
+			t.Fatalf("Manager.Train: %v", err)
+		}
+		if res.Outcome != TrainOutcomeUncertain {
+			t.Fatalf("outcome = %q, want %q (detail: %s)", res.Outcome, TrainOutcomeUncertain, res.Detail)
+		}
+	})
 }

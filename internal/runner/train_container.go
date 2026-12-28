@@ -386,7 +386,6 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 	workDir := filepath.Join(trainDir, "work")
 	bundlesDir := filepath.Join(ioDir, trainBundlesSubdir)
 	pushDir := filepath.Join(ioDir, trainPushSubdir)
-	pushTokenPath := filepath.Join(pushDir, LandTokenName)
 
 	var (
 		mintedCred       bool
@@ -394,8 +393,8 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 		containerStarted bool
 	)
 	defer func() {
-		_ = os.Remove(pushTokenPath)
-		_ = os.RemoveAll(pushDir)
+		removeAttemptToken(ioDir, trainPushSubdir)
+		removeAttemptDirSafe(ioDir, trainPushSubdir, true)
 		cctx, cancel := m.cleanupContext(ctx)
 		defer cancel()
 		if containerStarted {
@@ -649,25 +648,12 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 		}), nil
 	}
 
-	if err := os.MkdirAll(pushDir, 0o700); err != nil {
-		return finish(ContainerTrainResult{
-			Outcome: TrainOutcomeNotRun,
-			Base:    prepOut.Base,
-			Tip:     prepOut.Tip,
-			LeaseID: lease.LeaseID,
-			Items:   prepOut.Items,
-			Checks:  prepOut.Checks,
-			Detail:  "creating push token directory: " + err.Error(),
-		}), nil
-	}
+	// Prepare symlink-safe Phase 2 push directory inside ioDir (unlinks any symlink or stale
+	// directory planted by untrusted Phase 1 code without following it).
 	pushTokBytes, err := json.Marshal(GatewayToken{Token: lease.PushGatewayToken, ExpiresAt: lease.ExpiresAt})
 	if err != nil {
 		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Base: prepOut.Base, Tip: prepOut.Tip, LeaseID: lease.LeaseID, Detail: err.Error()}), nil
 	}
-	if err := writeFileAtomic(pushTokenPath, pushTokBytes, 0o600); err != nil {
-		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Base: prepOut.Base, Tip: prepOut.Tip, LeaseID: lease.LeaseID, Detail: "writing push token: " + err.Error()}), nil
-	}
-
 	pushIn := TrainPushInput{
 		TrainID:    args.TrainID,
 		Repo:       args.Repo,
@@ -680,22 +666,54 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 	}
 	pushInBytes, err := json.Marshal(pushIn)
 	if err != nil {
-		_ = os.Remove(pushTokenPath)
 		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Base: prepOut.Base, Tip: prepOut.Tip, LeaseID: lease.LeaseID, Detail: err.Error()}), nil
 	}
-	if err := writeFileAtomic(filepath.Join(ioDir, trainPushInName), pushInBytes, 0o600); err != nil {
-		_ = os.Remove(pushTokenPath)
+
+	ioRoot, subRoot, dirInfo, err := prepareAttemptDir(ioDir, trainPushSubdir)
+	if err != nil {
+		return finish(ContainerTrainResult{
+			Outcome: TrainOutcomeNotRun,
+			Base:    prepOut.Base,
+			Tip:     prepOut.Tip,
+			LeaseID: lease.LeaseID,
+			Items:   prepOut.Items,
+			Checks:  prepOut.Checks,
+			Detail:  "preparing push directory: " + err.Error(),
+		}), nil
+	}
+	closePushRoots := func() {
+		_ = subRoot.Close()
+		_ = ioRoot.Close()
+	}
+	if err := writeRootFileAtomic(subRoot, LandTokenName, pushTokBytes, 0o600); err != nil {
+		closePushRoots()
+		removeAttemptDirSafe(ioDir, trainPushSubdir, true)
+		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Base: prepOut.Base, Tip: prepOut.Tip, LeaseID: lease.LeaseID, Detail: "writing push token: " + err.Error()}), nil
+	}
+	if err := writeRootFileAtomic(subRoot, trainPushInName, pushInBytes, 0o600); err != nil {
+		_ = subRoot.Remove(LandTokenName)
+		closePushRoots()
+		removeAttemptDirSafe(ioDir, trainPushSubdir, true)
 		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Base: prepOut.Base, Tip: prepOut.Tip, LeaseID: lease.LeaseID, Detail: "writing push input: " + err.Error()}), nil
 	}
+	if err := verifyAttemptDirUnchanged(ioRoot, trainPushSubdir, dirInfo); err != nil {
+		_ = subRoot.Remove(LandTokenName)
+		closePushRoots()
+		removeAttemptDirSafe(ioDir, trainPushSubdir, true)
+		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Base: prepOut.Base, Tip: prepOut.Tip, LeaseID: lease.LeaseID, Detail: "push directory was tampered with: " + err.Error()}), nil
+	}
+	closePushRoots()
 
 	pushExec, pushErr := m.cfg.Engine.Exec(ctx, containerName, m.cfg.User, WorkDir, []string{
 		"intelligence", "runner", "train", "push",
-		"--in", filepath.Join(IODir, trainPushInName),
-		"--out", filepath.Join(IODir, trainPushOutName),
+		"--in", filepath.Join(IODir, trainPushSubdir, trainPushInName),
+		"--out", filepath.Join(IODir, trainPushSubdir, trainPushOutName),
 	})
-	// Immediately delete the short-lived push token as soon as push returns.
-	_ = os.Remove(pushTokenPath)
-	_ = os.RemoveAll(pushDir)
+	// Immediately delete the short-lived push token without following symlinks, read the bounded
+	// non-symlink push output, then safely remove the push directory.
+	removeAttemptToken(ioDir, trainPushSubdir)
+	pushOut, pushReadErr := readTrainPushOutput(pushDir)
+	removeAttemptDirSafe(ioDir, trainPushSubdir, true)
 
 	baseRes := ContainerTrainResult{
 		Base:    prepOut.Base,
@@ -709,9 +727,8 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 		baseRes.Detail = "exec train push failed: " + Redact(pushErr.Error())
 		return finish(baseRes), nil
 	}
-	pushOut, pushReadErr := readTrainPushOutput(ioDir)
 	if pushExec.ExitCode != 0 {
-		if pushReadErr == nil && pushOut.Outcome == TrainOutcomeNotRun {
+		if pushReadErr == nil && pushOut.Outcome == TrainOutcomeNotRun && pushOut.Base == prepOut.Base && pushOut.Tip == prepOut.Tip {
 			baseRes.Outcome = TrainOutcomeNotRun
 			baseRes.Detail = Redact(pushOut.Detail)
 			return finish(baseRes), nil
@@ -726,6 +743,12 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 		if pushReadErr != nil {
 			baseRes.Detail = "reading train push output: " + pushReadErr.Error()
 		}
+		return finish(baseRes), nil
+	}
+	if pushOut.Base != prepOut.Base || pushOut.Tip != prepOut.Tip {
+		baseRes.Outcome = TrainOutcomeUncertain
+		baseRes.Detail = fmt.Sprintf("train push reported base/tip (%s/%s) mismatched Phase 1 (%s/%s): outcome uncertain",
+			short(pushOut.Base), short(pushOut.Tip), short(prepOut.Base), short(prepOut.Tip))
 		return finish(baseRes), nil
 	}
 
@@ -768,7 +791,7 @@ func classifyLeaseRefusal(reason string) string {
 
 func readTrainPrepareOutput(ioDir string) (TrainPrepareOutput, error) {
 	var out TrainPrepareOutput
-	b, err := readGuestResult(ioDir, trainPrepareOutName, maxAttemptResultBytes)
+	b, err := readGuest(ioDir, trainPrepareOutName, maxAttemptResultBytes)
 	if err != nil {
 		return out, err
 	}
@@ -778,9 +801,9 @@ func readTrainPrepareOutput(ioDir string) (TrainPrepareOutput, error) {
 	return out, nil
 }
 
-func readTrainPushOutput(ioDir string) (TrainPushOutput, error) {
+func readTrainPushOutput(pushDir string) (TrainPushOutput, error) {
 	var out TrainPushOutput
-	b, err := readGuestResult(ioDir, trainPushOutName, maxAttemptResultBytes)
+	b, err := readGuestResult(pushDir, trainPushOutName, maxAttemptResultBytes)
 	if err != nil {
 		return out, err
 	}

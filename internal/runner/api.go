@@ -541,5 +541,5 @@ func (a API) RevokeTrainCredentials(ctx context.Context, trainID string) error {
 	if !runIDRE.MatchString(trainID) {
 		return errors.New("train id must be a UUID")
 	}
-	return a.post(ctx, "/api/v2/trains/"+trainID+"/revoke-credentials", "", TrainRevokeRequest{Reason: "train_finished"}, nil)
+	return a.post(ctx, "/api/v2/trains/"+trainID+"/revoke-credentials", "", TrainRevokeRequest{Reason: "container_exit"}, nil)
 }
