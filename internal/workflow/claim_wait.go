@@ -248,6 +248,9 @@ func (e *Engine) AdmitChat(ctx context.Context, tx pgx.Tx, host, agent string) (
 }
 
 func (e *Engine) admitChatLocked(ctx context.Context, tx pgx.Tx, r run) (string, error) {
+	if r.quotaHeld() {
+		return "", conflict("Orchestrator quota recovery is pending. Send input to the run instead.")
+	}
 	if r.ResumeQueuedAt != nil {
 		return r.ID, nil
 	}
@@ -267,31 +270,37 @@ func (e *Engine) admitChatLocked(ctx context.Context, tx pgx.Tx, r run) (string,
 	return "", goesOn(ctx, tx, r.ID)
 }
 
-// wakeRun takes back an idle run's place. The caller holds the host queue
-// lock, then the run row. Return true when the queue owns delivery from here.
-// Keep the original prompt alone: resumeAnswered adds failed inputs at send
-// time and links this event before looking for additional queued inputs.
-func (e *Engine) wakeRun(ctx context.Context, tx pgx.Tx, r run, kind, text, prompt string) (bool, error) {
+// admitWake takes back an idle run's place or returns its rank and why it must wait.
+// The caller holds the host queue lock and the run row.
+func (e *Engine) admitWake(ctx context.Context, tx pgx.Tx, r run) (queueRank, string, error) {
 	admit, err := e.needsWakeAdmission(ctx, tx, r)
 	if err != nil || !admit {
-		return false, err
+		return queueRank{}, "", err
 	}
 	rk, err := resumeQueueRank(ctx, tx, r, false)
 	if err != nil {
-		return false, err
+		return rk, "", err
 	}
 	why, admitReason, err := e.roomToResume(ctx, tx, r, rk.Tier)
-	if err != nil {
+	if err != nil || why != "" {
+		return rk, why, err
+	}
+	if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "wake", admitReason, rk.Reason); err != nil {
+		return rk, "", err
+	}
+	_, err = tx.Exec(ctx, "UPDATE workflow_runs SET dequeued_at=$2 WHERE id=$1", r.ID, e.Now())
+	return rk, "", err
+}
+
+// wakeRun returns true when the queue owns delivery from here.
+// Keep the original prompt alone: resumeAnswered adds failed inputs at send
+// time and links this event before looking for additional queued inputs.
+func (e *Engine) wakeRun(ctx context.Context, tx pgx.Tx, r run, kind, text, prompt string) (bool, error) {
+	rk, why, err := e.admitWake(ctx, tx, r)
+	if err != nil || why == "" {
 		return false, err
 	}
 	now := e.Now()
-	if why == "" {
-		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "wake", admitReason, rk.Reason); err != nil {
-			return false, err
-		}
-		_, err = tx.Exec(ctx, "UPDATE workflow_runs SET dequeued_at=$2 WHERE id=$1", r.ID, now)
-		return false, err
-	}
 	var event *int64
 	if kind != "" {
 		id, err := e.eventID(ctx, tx, r, kind, ptr(r.Step), nil, text)

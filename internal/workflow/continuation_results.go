@@ -347,6 +347,11 @@ func (e *Engine) lateAgentResult(ctx context.Context, tx pgx.Tx, c fleet.Command
 	if err != nil {
 		return err
 	}
+	// A late result must not start a second replacement or wake the old
+	// orchestrator while the quota watchdog owns the handoff.
+	if r.quotaHeld() {
+		return nil
+	}
 	if replace, err := replaceable(ctx, tx, r, c, res); err != nil {
 		return err
 	} else if replace {

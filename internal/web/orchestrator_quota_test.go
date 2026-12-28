@@ -337,6 +337,92 @@ func (f *quotaRun) noWake() {
 	}
 }
 
+func TestOrchestratorQuotaGroupRefusal(t *testing.T) {
+	t.Parallel()
+	f := newQuotaRun(t, true)
+	for _, refusal := range []string{
+		"the gemini model group of antigravity is used up on every login that could serve it, until ",
+		"the model claude-opus-5-5 of antigravity is used up or rate-limited on every login that could serve it, until ",
+		"no antigravity login can serve the model claude-opus-5-5 until ",
+		"the claude-gpt model group of antigravity is used up on every login that could serve it, until ",
+	} {
+		f.exec(`UPDATE transcript_entries SET item=jsonb_set(item,'{text}',to_jsonb($1::text))
+ WHERE kind='assistant_message'`, "\n⚠ intelligence_no_login (code 429): "+refusal+f.clock.Now().Add(time.Hour).Format(time.RFC3339)+"\n")
+		f.pass()
+		if strings.HasPrefix(refusal, "the claude-gpt model group") {
+			f.phase("waiting")
+		} else if status := runField(t, f.h, f.id, "status"); status != workflow.Running {
+			t.Fatalf("%q caused %v", refusal, status)
+		}
+		f.noWake()
+	}
+}
+
+func TestOrchestratorQuotaChatCannotQueueWake(t *testing.T) {
+	t.Parallel()
+	f := newQuotaRun(t, true)
+	f.pass()
+	hostMinute(t, f.b, f.clock.Now().Truncate(time.Minute), 97, 0.5)
+	code, _, msg := enqueue(t, f.h, "host-1", "op", `{"kind":"send_message","args":{"agentId":"first","text":"continue"}}`)
+	if code != 409 || runField(t, f.h, f.id, "status") != workflow.Stalled {
+		t.Fatalf("chat during quota recovery: %d %s, want a conflict and the run still stalled", code, msg)
+	}
+	f.noWake()
+}
+
+func TestOrchestratorQuotaWakeAdmission(t *testing.T) {
+	t.Parallel()
+	f := newQuotaRun(t, true)
+	f.pass()
+	f.phase("waiting")
+	f.meter(10)
+	hostMinute(t, f.b, f.clock.Now().Truncate(time.Minute), 97, 0.5)
+	f.pass()
+	f.phase("waiting")
+	f.noWake()
+	if err := f.operator(); err == nil {
+		t.Fatal("manual Resume bypassed a full host")
+	}
+	f.clock.Add(time.Minute)
+	hostMinute(t, f.b, f.clock.Now().Truncate(time.Minute), 20, 0.5)
+	f.pass()
+	f.phase("resumed")
+	if f.count("send_message") != 2 {
+		t.Fatal("want only the initial continuation and one admitted wake")
+	}
+}
+
+func TestOrchestratorQuotaLateContinuation(t *testing.T) {
+	t.Parallel()
+	f := newQuotaRun(t, true)
+	prior := startRun(t, f.h, fixedWorkflow(t, f.h), "Earlier question")
+	succeed(t, f.b, f.b.command(), `{"workspaceId":"earlier","agentId":"earlier"}`)
+	f.exec("UPDATE workflow_runs SET status='succeeded',finished_at=$2 WHERE id=$1", prior, f.clock.Now())
+	f.exec("UPDATE workflow_runs SET continued_run_id=$2 WHERE id=$1", f.id, prior)
+	f.pass()
+	if err := f.e.AddInput(t.Context(), f.h.acct.ID, f.id, "Verify the receipt"); err != nil {
+		t.Fatal(err)
+	}
+	// The run moved on before the original follow-up command reported its result.
+	var id string
+	if err := f.h.d.Owner.QueryRow(t.Context(), `INSERT INTO commands(host,kind,args,created_at,expires_at,status,error,finished_at)
+ VALUES('host-1','continue_email',jsonb_build_object('agentId','first','runId',$1::text),now()-interval '10 minutes',
+ now()-interval '1 minute','failed','Agent not found: first',now()) RETURNING id::text`, f.id).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.CommandUpdated(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	if status := runField(t, f.h, f.id, "status"); status != workflow.Stalled {
+		t.Fatalf("late result displaced quota recovery: %v", status)
+	}
+	f.meter(10)
+	f.pass()
+	if msg := commandText(t, f.b.command()); strings.Count(msg, "Verify the receipt") != 1 {
+		t.Fatal("continued run must receive queued input exactly once")
+	}
+}
+
 func TestOrchestratorQuotaEvidence(t *testing.T) {
 	t.Parallel()
 	for name, sql := range map[string]string{

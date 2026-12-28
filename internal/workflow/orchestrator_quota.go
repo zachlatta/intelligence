@@ -92,7 +92,7 @@ const quotaTurns = `WITH tail AS MATERIALIZED (
  FROM transcript_entries t WHERE host=$1 AND agent_id=$2 ORDER BY seq_start DESC LIMIT 3
 ), failures AS (
  SELECT * FROM tail WHERE n IN (1,3) AND kind='assistant_message' AND provider='antigravity' AND turn_id<>'' AND item->>'messageId' ~ '^step-[0-9]+$'
- AND text ~ E'^\\n⚠ intelligence_no_login [(]code 429[)]: every antigravity subscription login is rate-limited until [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\n$'
+ AND text ~ E'^\\n⚠ intelligence_no_login [(]code 429[)]: (every antigravity subscription login is rate-limited|the claude-gpt model group of antigravity is used up on every login that could serve it,) until [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\n$'
  AND at BETWEEN $3::timestamptz-interval '30 minutes' AND $3
  AND abs(extract(epoch from (at-received_at)))<=60
 )
@@ -295,6 +295,23 @@ func (e *Engine) recheckQuota(ctx context.Context, tx pgx.Tx, r run, manual bool
 		}
 		return e.waitQuota(ctx, tx, saved, &q, phase, why)
 	}
+	// A stalled run may have given up its place. Keep the quota fence
+	// until admission succeeds so the next pass checks safety again.
+	finish := func(agent string) error {
+		if r.Waits && !manual {
+			// Resume already holds the queue lock. The watchdog holds
+			// the run first and must never wait for the queue.
+			if ok, err := tryLockQueue(ctx, tx, r.Host); err != nil || !ok {
+				return err
+			}
+		}
+		if _, why, err := e.admitWake(ctx, tx, r); err != nil {
+			return err
+		} else if why != "" {
+			return wait(q.Phase, why)
+		}
+		return e.finishQuota(ctx, tx, r, agent)
+	}
 	now := e.Now()
 	if r.Orchestrator != q.Old || r.Step != q.Step || r.Step < 0 || r.Step >= len(r.Def.Steps) {
 		return wait("held", "The run changed. Inspect the run before continuing.")
@@ -407,12 +424,12 @@ func (e *Engine) recheckQuota(ctx context.Context, tx pgx.Tx, r run, manual bool
 		if !eligible || why != "" {
 			return wait(q.Phase, "Waiting for the replacement model to be eligible again.")
 		}
-		return e.finishQuota(ctx, tx, r, agent)
+		return finish(agent)
 	}
 	group := GroupRef(r.Def.Orchestrator.ModelGroup)
 	if q.Phase == "waiting" {
 		if returned && group == "" {
-			return e.finishQuota(ctx, tx, r, q.Old)
+			return finish(q.Old)
 		}
 		if group == "" {
 			return wait("waiting", "The orchestrator is pinned. Waiting for fresh quota on its provider.")
@@ -443,7 +460,7 @@ func (e *Engine) recheckQuota(ctx context.Context, tx pgx.Tx, r run, manual bool
 		}
 		p := candidateString(m, "provider")
 		if q.Phase == "waiting" && returned && p == antigravity && candidateString(m, "model") == q.Model && m["eligible"] == true && m["reason"] == "" && !slices.Contains(excluded, candidateRoute(m)) {
-			return e.finishQuota(ctx, tx, r, q.Old)
+			return finish(q.Old)
 		}
 		if (p != "claude" && p != "codex") || m["reason"] == "Stale meter fallback" {
 			excluded = append(excluded, candidateRoute(m))

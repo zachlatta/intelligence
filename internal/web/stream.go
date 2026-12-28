@@ -426,7 +426,7 @@ func enqueueCommand(a *app, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		case err != nil:
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			workflowError(w, err)
 			return
 		}
 		w.Header().Set("Location", "/api/hosts/"+host+"/commands/"+c.ID)
