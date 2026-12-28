@@ -88,9 +88,9 @@ LEFT JOIN workflows w ON w.id = p.workflow_id
 LEFT JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
 LEFT JOIN bots b ON b.id = p.bot_id;
 
--- needs_you_candidates, as 20261225T2243 has it (named needs_you there, until 20261226T0632 put the
--- needs_you that leaves out what waits on a bot over it), with the new permissions in words.
-CREATE OR REPLACE VIEW needs_you_candidates WITH (security_invoker = true) AS
+-- needs_you_candidates, as 20261227T2119_one_question has it, with the new permissions in words. needs_you, which
+-- leaves out what waits on a bot, reads it as before.
+CREATE OR REPLACE VIEW public.needs_you_candidates WITH (security_invoker = true) AS
 SELECT x.kind, x.id, x.account_id, x.bot_id, x.thread_id, x.asker, x.title, x.detail, x.action, x.revision, x.asked_at,
        -- one that a bot asks about now is no old one
        greatest(x.asked_at, w.created_at) < now() - interval '7 days' AS older,
@@ -104,7 +104,9 @@ SELECT x.kind, x.id, x.account_id, x.bot_id, x.thread_id, x.asker, x.title, x.de
        -- a decision about a request has that one's row, and is not one that no row shows
        (SELECT count(*) FROM bot_owner_posts m
         WHERE m.bot_id = CASE WHEN x.kind = 'decision' THEN x.bot_id WHEN w.status = 'posted' THEN w.bot_id END
-          AND m.status = 'waiting' AND m.request_id IS NULL)::int AS more_waiting,
+          AND m.status = 'waiting' AND m.request_id IS NULL
+          -- a topic's urgent question that waits has its topic's row
+          AND (m.topic_message_id IS NULL OR m.urgency <> 'urgent'))::int AS more_waiting,
        CASE WHEN x.kind = 'topic' THEN coalesce((SELECT '/bots/channels/' || tc.slug || '/' || tt.id FROM comms_topics tt JOIN comms_channels tc ON tc.id = tt.channel_id
                                                  WHERE tt.id = x.id), '') ELSE '' END AS link,
        w.id AS post_id,
@@ -395,6 +397,15 @@ FROM (
            1,
            ARRAY[t.id]::uuid[]
     FROM comms_topics t
+    -- its questions that have a record: that one's row is the owner's (a decision, or the request it is about), or
+    -- it waits behind another, or it is closed and so is the question. A released record stands for nothing, and
+    -- an urgent question does not wait unseen. OFFSET 0: read once, not at each use
+    CROSS JOIN LATERAL (
+        SELECT ARRAY(SELECT o.topic_message_id FROM bot_owner_posts o
+                     WHERE o.topic_message_id = ANY (t.asking_message_ids) AND o.status <> 'released'
+                       AND NOT (o.status = 'waiting' AND o.urgency = 'urgent' AND o.request_id IS NULL)) AS ids
+        OFFSET 0
+    ) r
     -- the questions it waits for, not what was said since; the row is the first asker's, and with more than one
     -- question each has its bot's name. One that no bot asked is Intelligence's own note that the topic is out of turns
     LEFT JOIN LATERAL (
@@ -402,9 +413,10 @@ FROM (
                (array_agg(coalesce(b.name, 'Channels') ORDER BY m.id))[1] AS name,
                CASE WHEN count(*) > 1 THEN string_agg(coalesce(b.name, 'Channels') || ': ' || m.body, E'\n\n' ORDER BY m.id) ELSE min(m.body) END AS body
         FROM comms_messages m LEFT JOIN bots b ON b.id = m.sender_bot_id
-        WHERE m.id = ANY (t.asking_message_ids) AND m.topic_id = t.id
+        WHERE m.id = ANY (t.asking_message_ids) AND m.topic_id = t.id AND m.id <> ALL (r.ids)
     ) k ON true
     WHERE t.status = 'waiting_owner'
+      AND (t.asking_message_ids = '{}' OR NOT t.asking_message_ids <@ r.ids)
 ) x
 -- the primary bot's advice on a request, by the rules of workflow_prefills.active for one that waits, at its
 -- revision; the outer SELECT makes it one row whatever there is

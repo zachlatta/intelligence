@@ -102,7 +102,9 @@ if the workflow changes. Read their status, before/after snapshots and undo reco
 later edits. CLI host keys are not MCP credentials.
 
 A separate agent approval token in the `X-Intelligence-Agent-Token` header applies a covered
-proposal immediately (`status` is `applied`). Never put the token in tool arguments. Set
+proposal immediately (`status` is `applied`), with `X-Paseo-Agent-Id` naming who uses it (a Paseo agent id,
+`claude-session:<session id>` or `codex-session:<thread id>`); a use that names nobody is refused.
+Never put the token in tool arguments. Set
 `autoApprove` to false to require review, or true to refuse anything outside the grant.
 Reuse the same `idempotencyKey` when retrying a request.
 

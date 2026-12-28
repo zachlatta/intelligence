@@ -463,7 +463,7 @@ func TestMCPProposeMutationWithAPreapproval(t *testing.T) {
 	ask := func(hdr string, args map[string]any) (preapproved, bool) {
 		headers := map[string]string{"Authorization": "Bearer " + mcp, "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
 		if hdr != "" {
-			headers[workflow.AgentTokenHeader] = hdr
+			headers[workflow.AgentTokenHeader], headers[workflow.AgentHeader] = hdr, "claude-session:0123abcd"
 		}
 		rec := call(t, anon(h), http.MethodPost, "/mcp", proposalJSON(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 			"params": map[string]any{"name": "propose_mutation", "arguments": args}}), headers)

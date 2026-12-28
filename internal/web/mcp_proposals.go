@@ -379,7 +379,7 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`and replacesId; replacement atomically withdraws this MCP token's old pending, unexpired proposal with a recorded reason. ` +
 	`Setting the default workflow is not proposable; updates preserve the default while the trigger remains task. ` +
 	`To have a change applied at once under a grant the owner already made, send the agent approval token as the header X-Intelligence-Agent-Token of the MCP request ` +
-	`(never as an argument, and never in a proposal's text); ` +
+	`(never as an argument, and never in a proposal's text), with who uses it in the header X-Paseo-Agent-Id: a Paseo agent id, claude-session:<session id> or codex-session:<thread id>; ` +
 	`a client that cannot set headers files with the CLI instead: intelligence workflow propose <file> --auto-approve [--token <id>]. ` +
 	`When the token covers all of the change (launch: runs of its workflows; ` +
 	`create: a new workflow or, with scope all, a non-primary bot; ` +

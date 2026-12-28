@@ -474,7 +474,7 @@ func (c agentTokenClient) doKeyed(method, path, auth, idem string, body any) age
 	}
 	// Only a token's use, and asking for one, may name a session outside Paseo: a bot's turn has its own agent.
 	agent := strings.TrimSpace(c.getenv("PASEO_AGENT_ID"))
-	if auth != "" || path == "/api/agent-tokens" {
+	if auth != "" || c.approval != "" || path == "/api/agent-tokens" {
 		agent = caller.FromEnv(c.getenv)
 	}
 	if auth == "" {

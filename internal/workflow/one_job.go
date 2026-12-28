@@ -20,7 +20,7 @@ const ownJobsFor = 30 * time.Minute
 
 // ownJob is a launch, an input or a turn at work of the bot that launches now.
 type ownJob struct {
-	Action   string // launch, input or turn
+	Action   string // launch, proposal-auto-approve (a run it proposed, started as it was filed), input or turn
 	Run      string // the run's id, or the turn's
 	Title    string
 	At       time.Time
@@ -29,7 +29,7 @@ type ownJob struct {
 }
 
 func (j ownJob) String() string {
-	what := map[string]string{AgentTokenLaunch: "you launched run ", AgentTokenInput: "you gave input to run ", "turn": "another turn of yours is at work: "}[j.Action] + j.Run
+	what := map[string]string{AgentTokenLaunch: "you launched run ", AgentTokenProposalAutoApprove: "you launched run ", AgentTokenInput: "you gave input to run ", "turn": "another turn of yours is at work: "}[j.Action] + j.Run
 	if j.Title != "" {
 		what += fmt.Sprintf(" (%q)", j.Title)
 	}
@@ -59,7 +59,7 @@ func ownJobsTx(ctx context.Context, tx pgx.Tx, account int64, turn string, now t
 		jobs AS (
 			SELECT u.action, u.run_id::text AS ref, left(coalesce(r.title, ''), 100) AS title, u.at, u.bot_turn_id AS turn
 			FROM agent_approval_token_uses u JOIN bot_turns t ON t.id = u.bot_turn_id JOIN me ON me.bot_id = t.bot_id JOIN workflow_runs r ON r.id = u.run_id
-			WHERE u.account_id = $2 AND u.allowed AND u.action IN ('launch', 'input') AND u.at > $3
+			WHERE u.account_id = $2 AND u.allowed AND u.action IN ('launch', 'proposal-auto-approve', 'input') AND u.at > $3
 			UNION ALL
 			SELECT 'turn', t.id::text, left(h.title, 100), coalesce(t.started_at, t.created_at), t.id
 			FROM bot_turns t JOIN me ON me.bot_id = t.bot_id AND me.id <> t.id JOIN bot_threads h ON h.id = t.thread_id

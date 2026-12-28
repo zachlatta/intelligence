@@ -20,13 +20,13 @@ func TestProposeCLIShowsWhatMayPreapprove(t *testing.T) {
 	t.Parallel()
 	const turn = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	type sent struct {
-		auth, token, turn, key string
-		body                   map[string]any
+		auth, token, turn, key, agent string
+		body                          map[string]any
 	}
 	var got []sent
 	fail := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s := sent{auth: r.Header.Get("Authorization"), token: r.Header.Get(workflow.AgentTokenHeader), turn: r.Header.Get(workflow.BotTurnHeader), key: r.Header.Get("Idempotency-Key")}
+		s := sent{auth: r.Header.Get("Authorization"), token: r.Header.Get(workflow.AgentTokenHeader), turn: r.Header.Get(workflow.BotTurnHeader), key: r.Header.Get("Idempotency-Key"), agent: r.Header.Get(workflow.AgentHeader)}
 		_ = json.NewDecoder(r.Body).Decode(&s.body)
 		got = append(got, s)
 		if r.URL.Path != "/api/workflow-proposals" {
@@ -68,6 +68,7 @@ func TestProposeCLIShowsWhatMayPreapprove(t *testing.T) {
 		{"plain", nil, []string{"-"}, sent{}, nil, false},
 		{"token in a file", nil, []string{"-", "--auto-approve", "--token-file", file}, sent{token: "iapt_file"}, true, true},
 		{"token in the environment", map[string]string{"INTELLIGENCE_AGENT_TOKEN": "iapt_env"}, []string{"-", "--idempotency-key", "k1"}, sent{token: "iapt_env", key: "k1"}, nil, true},
+		{"a token from a session outside Paseo", map[string]string{"INTELLIGENCE_AGENT_TOKEN": "iapt_env", "CLAUDE_CODE_SESSION_ID": "s1"}, []string{"-"}, sent{token: "iapt_env", agent: "claude-session:s1"}, nil, true},
 		{"a bot's turn", map[string]string{"INTELLIGENCE_BOT_TURN_ID": turn}, []string{"--auto-approve=false", "-"}, sent{turn: turn}, false, true},
 	} {
 		got = nil
@@ -75,7 +76,7 @@ func TestProposeCLIShowsWhatMayPreapprove(t *testing.T) {
 			t.Fatalf("%s: %d %q %q, %d requests", c.name, code, out, errOut, len(got))
 		}
 		g := got[0]
-		if g.auth != "Bearer test-host-key" || g.token != c.want.token || g.turn != c.want.turn || g.body["autoApprove"] != c.auto || (g.key != "") != c.key || c.want.key != "" && g.key != c.want.key {
+		if g.auth != "Bearer test-host-key" || g.token != c.want.token || g.turn != c.want.turn || g.agent != c.want.agent || g.body["autoApprove"] != c.auto || (g.key != "") != c.key || c.want.key != "" && g.key != c.want.key {
 			t.Errorf("%s: sent %+v", c.name, g)
 		}
 	}

@@ -130,19 +130,7 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 	}
 	claimed := r.AutoApprove != nil && *r.AutoApprove
 	wanted := r.AutoApprove == nil || claimed
-	if wanted && with.Token.ID != "" { // who uses the token, as for any use of one
-		name, err := e.tokenCaller(ctx, with.AgentID)
-		if with.AgentID = name; err != nil && with.Err == nil {
-			with.Err = err
-		}
-	}
-	refuse := func(err error) error {
-		if !claimed || with.Token.ID == "" {
-			return err
-		}
-		if _, ok := refusedAsNow(err); !ok {
-			return err
-		}
+	record := func(err error) error {
 		action, ok := BotProposalGrants[r.Operation]
 		switch {
 		case ok:
@@ -152,6 +140,19 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 			action = AgentTokenProposalAutoApprovePrivileged
 		}
 		return e.recordAgentTokenProposalRefusal(ctx, with.Token, action, with.AgentID, "", e.accountWorkflowRef(ctx, account, r.WorkflowID), err, "not found")
+	}
+	refuse := func(err error) error {
+		if _, ok := refusedAsNow(err); !ok || !claimed || with.Token.ID == "" {
+			return err
+		}
+		return record(err)
+	}
+	if wanted && with.Token.ID != "" { // a use of the token that names nobody files nothing, claimed or not
+		name, err := e.tokenCaller(ctx, with.AgentID)
+		with.AgentID = name
+		if err != nil && with.Err == nil {
+			return Filing{}, record(err)
+		}
 	}
 	reqs, err := r.each()
 	if err != nil {
@@ -238,7 +239,7 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 			return nil
 		}
 		// The filing stays when the approval does not go through: a savepoint of its own.
-		pctx, mergePushes := e.CollectPushes(ctx)
+		pctx, mergePushes := e.CollectPushes(withLaunchRepos(ctx, cur.LaunchRepos))
 		applied := slices.Clone(out.Proposals)
 		var grant string
 		err := pgx.BeginFunc(pctx, tx, func(sp pgx.Tx) error {
@@ -256,6 +257,11 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 				}
 				if grant, err = e.preapprovalTx(pctx, sp, cur, p); err != nil {
 					return err
+				}
+				if p.op == "run" { // as for a launch: another turn of the bot may have this request
+					if _, err := oneJobTx(pctx, sp, account, false, e.Now()); err != nil {
+						return err
+					}
 				}
 				var refusal error
 				res, err := e.applyProposalWithTokenTx(pctx, sp, cur, with.AgentID, grant, true, p, verifyErr, &refusal)

@@ -2219,7 +2219,8 @@ an agent does in work under way is no such change: *Not proposals*, below.
 - *Showing the grant.* An agent sends its token as `X-Intelligence-Agent-Token` beside its own credential, on
   `POST /api/workflow-proposals` (host key) or on the MCP request that calls `propose_mutation`; it is never an
   argument, and never kept. A bot shows none: `POST /api/bot-turns/{id}/proposals`, or `X-Intelligence-Bot-Turn` on
-  the first route for a bot that is not in a container, uses its live session. `intelligence workflow propose <file>|-` and `intelligence
+  the first route for a bot that is not in a container, uses its live session. The request says who uses
+  the token, as every use does (Who used it, above): with no name it is refused (400) and files nothing. `intelligence workflow propose <file>|-` and `intelligence
   bot propose` do it with `--token`, `--token-file`, `INTELLIGENCE_AGENT_TOKEN`, or the turn they run in.
 - *What covers what.* The direct grants cover the same change as a proposal: `launch` a run of its workflows (in its
   launch repositories), `create` a new workflow or non-primary bot, and, with scope `all`, `bot_edit`, `bot_delete` and
@@ -2232,6 +2233,8 @@ an agent does in work under way is no such change: *Not proposals*, below.
   `pdw`, project, host or runtime; a changed sign-off policy or sign-off step, or steps added, dropped or moved before the
   last one; a workflow with model variants outside the scope; About you and emergency notices of a bot. No proposal
   makes, changes or approves a token, so no grant can widen itself or make another.
+- *One request, one run.* As for a launch, a bot's session starts no run for a request that another turn of the bot has
+  (Agent sessions, below): a claim is refused (409), and any other proposal waits.
 - *`autoApprove`.* Left out, the proposal is applied when covered and waits otherwise, with why in
   `autoApprovalNote`. `true` claims the approval: without a grant that covers it the request is refused and nothing is
   filed (401 for an expired or revoked token or no live session, 403 out of scope), and the refusal is in
