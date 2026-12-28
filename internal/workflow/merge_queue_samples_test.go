@@ -118,6 +118,7 @@ type signedRig struct {
 	pub           ed25519.PublicKey
 	pin           runner.TrainTarget
 	local         runner.TrainHost
+	broker        *fakeReleaseBroker
 	first, second string
 	elapsed       *atomic.Int64
 	unreadable    *atomic.Bool // the second change's checkout cannot be read
@@ -152,6 +153,8 @@ func newSignedRig(t *testing.T, skew time.Duration) *signedRig {
 	e.Now = func() time.Time { return time.Now().UTC().Add(time.Duration(elapsed.Load())) }
 	unreadable := new(atomic.Bool)
 	e.Bundles = releaseStore{}
+	broker := newFakeReleaseBroker(g.base)
+	e.ReleaseBroker = broker
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	t.Cleanup(cancel)
 	// The container generation is required for a signed member inspection.
@@ -203,7 +206,7 @@ func newSignedRig(t *testing.T, skew time.Duration) *signedRig {
 			}
 		}
 	}()
-	s := &signedRig{releaseRig: g, e: e, ctx: ctx, pub: pub, pin: pin, local: local, first: first, second: second, elapsed: elapsed, unreadable: unreadable}
+	s := &signedRig{releaseRig: g, e: e, ctx: ctx, pub: pub, pin: pin, local: local, broker: broker, first: first, second: second, elapsed: elapsed, unreadable: unreadable}
 	s.pass = func() {
 		t.Helper()
 		if err := e.scheduleTrains(ctx, g.k, g.a); err != nil {

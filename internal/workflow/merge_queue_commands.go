@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"reflect"
 	"time"
 
@@ -418,6 +419,15 @@ func (e *Engine) ClaimTrain(ctx context.Context, account int64, host, command st
 	a, _ := e.trains[k].on(host)
 	if err != nil || arg.Op != "push" || a.signer == nil || !a.bound(k, e.Version) || a.signer.Target != arg.Target ||
 		claim.Digest != arg.Digest() || claim.Lease != arg.Lease {
+		return empty, ErrNotFound
+	}
+	// The branch's rules and its commit once more, before the transaction that authorizes the send.
+	if b, err := e.releaseBranch(ctx, a, arg.TrainID); err != nil || arg.Build == nil || b.Tip != arg.Build.Train.Base {
+		why := "The branch moved since the release was tested."
+		if err != nil {
+			why = err.Error()
+		}
+		log.Printf("release %s: no push grant: %s", arg.TrainID, why)
 		return empty, ErrNotFound
 	}
 	t, err := e.authorizeTrain(ctx, k, a, arg.TrainID, command, &claim)

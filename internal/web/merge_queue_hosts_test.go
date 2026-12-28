@@ -25,6 +25,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -129,6 +130,16 @@ func (s *releaseHost) ExecuteTrain(ctx context.Context, c hostclient.Command, a 
 	return r, nil
 }
 
+// branchBroker is a secret broker that always finds the branch at tip, with rules that fit.
+type branchBroker struct {
+	workflow.ReleaseBroker
+	tip string
+}
+
+func (b branchBroker) ReleaseBranch(context.Context, secretbroker.SignedReleaseQuery) (secretbroker.ReleaseBranch, error) {
+	return secretbroker.ReleaseBranch{OK: true, Tip: b.tip, Bypass: secretbroker.ReleaseBypassNever}, nil
+}
+
 // takeoverRig is a server whose engine may release one repository from host-1 or host-2, with a V2 run on
 // host-3 that has a signed change, and the hosts' own clients on TLS streams.
 type takeoverRig struct {
@@ -226,7 +237,7 @@ func newTakeoverRig(t *testing.T) *takeoverRig {
 	g := &takeoverRig{t: t, d: d, h: h, wf: app.wf, hosts: map[string]*releaseHost{}, stop: map[string]func(){}, passing: new(sync.WaitGroup), active: new(sync.Map)}
 	g.srv = httptest.NewTLSServer(h)
 	t.Cleanup(g.srv.Close)
-	rules := runner.ReleaseRules{Branch: "stable", Hosts: []string{"host-1", "host-2"}, Lane: "shared", Watch: "2m", MigrationOrder: "timestamp", Migrations: []string{"schema/"},
+	rules := runner.ReleaseRules{Branch: "stable", Lane: "shared", Watch: "2m", MigrationOrder: "timestamp", Migrations: []string{"schema/"},
 		Schema: []string{"models/"}, Ancestors: []string{}, Conditional: map[string]string{}, CI: []string{"checks"}, Preflight: "test -f file", Suite: "test -f change", Docker: "test -f file",
 		Compatibility: "test -f file", Health: "app", BotStart: "job", Post: []string{"smoke"}}
 	seed, remote := t.TempDir(), filepath.Join(t.TempDir(), "app.git")
@@ -247,6 +258,7 @@ func newTakeoverRig(t *testing.T) *takeoverRig {
 		e2eGit(t, remote, "config", key, "true")
 	}
 	g.base = strings.TrimSpace(e2eGit(t, remote, "rev-parse", "stable"))
+	g.wf.ReleaseBroker = branchBroker{tip: g.base}
 	writeIn(t, seed, "change", "new")
 	e2eGit(t, seed, "add", ".")
 	e2eGit(t, seed, "commit", "-qm", "change")

@@ -3,17 +3,12 @@ package runner
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -21,30 +16,35 @@ import (
 
 var errTrainRead = errors.New("release evidence unavailable")
 
-// Only a separately provisioned service can supply the two distinct
-// identities and the isolation boundary. The normal runner has neither.
+// Only a separately provisioned service can supply the identity that pushes
+// and the isolation boundary. The normal runner has neither. Reading the
+// repository takes no identity.
 type GitHubTrain struct {
-	Target                      TrainTarget
-	Dir, ReadIdentity, Identity string
-	Rules                       ReleaseRules
-	Credentials                 TrainCredentials
-	Isolation                   TrainIsolation
+	Target        TrainTarget
+	Dir, Identity string
+	Rules         ReleaseRules
+	Credentials   TrainCredentials
+	Isolation     TrainIsolation
 
-	testAPI, testGit, testCA string
-	testRoots                *x509.CertPool
+	testGit, testCA string
 }
 
 func (h GitHubTrain) local() TrainHost {
 	return TrainHost{Dir: h.Dir, Remote: h.Target.Repo, Name: h.Target.Host, Rules: h.Rules}
 }
 
-func (h GitHubTrain) ready() bool {
+// bound says whether h has its own folder, and the policy and branch of its target. That is enough to
+// read the repository. The target, which the server and the host each pin, names the host.
+func (h GitHubTrain) bound() bool {
 	info, err := os.Lstat(h.Dir)
 	return err == nil && info != nil && info.IsDir() && info.Mode().Perm()&0o077 == 0 && filepath.IsAbs(h.Dir) &&
-		h.Target.Valid() && h.Credentials != nil && trainName.MatchString(h.ReadIdentity) &&
-		trainName.MatchString(h.Identity) && h.ReadIdentity != h.Identity &&
-		h.Target.Branch == h.Rules.Branch && h.Target.Lane == h.Rules.Lane &&
-		slices.Contains(h.Rules.Hosts, h.Target.Host) && TrainDigest(h.Rules) == h.Target.PolicyDigest
+		h.Target.Valid() && h.Target.Branch == h.Rules.Branch && h.Target.Lane == h.Rules.Lane &&
+		TrainDigest(h.Rules) == h.Target.PolicyDigest
+}
+
+// ready says whether h is bound and can also push.
+func (h GitHubTrain) ready() bool {
+	return h.bound() && h.Credentials != nil && trainName.MatchString(h.Identity)
 }
 
 func (h GitHubTrain) remote() string {
@@ -69,27 +69,46 @@ func (b *trainBuffer) Write(p []byte) (int, error) {
 
 // Headers are scoped to one URL and one transport process. Never return
 // stderr, an exec error, a response body, or the command's environment.
+// With no secret the request has no login, and git has nowhere to find one:
+// its home is new and empty (no .netrc), and what a repository's own
+// configuration says of headers, helpers and cookies is put aside.
+// With no dir, git runs in that home, outside any repository.
 func (h GitHubTrain) transport(ctx context.Context, secret *TrainSecret, dir, hooks string, args ...string) (string, error) {
-	if secret == nil || !time.Now().Before(secret.Expires) {
+	if secret != nil && !time.Now().Before(secret.Expires) {
 		return "", errTrainRead
 	}
 	if hooks == "" {
 		hooks = "/dev/null"
 	}
-	env := append(trainCheckEnv(), "HOME="+h.Dir, "GIT_ALLOW_PROTOCOL=https", "GIT_CONFIG_COUNT=2",
-		"GIT_CONFIG_KEY_1=http."+h.remote()+".extraHeader", "GIT_CONFIG_VALUE_1=Connection: close",
-		"GIT_CONFIG_KEY_0=http."+h.remote()+".extraHeader")
-	auth := append([]byte("x-access-token:"), secret.Token...)
-	env = append(env, "GIT_CONFIG_VALUE_0=Authorization: Basic "+base64.StdEncoding.EncodeToString(auth))
-	clear(auth)
-	defer clear(env)
+	home, err := os.MkdirTemp(h.Dir, "incoming-") // Clean removes one that a killed process left
+	if err != nil {
+		return "", errTrainRead
+	}
+	defer func() { _ = os.RemoveAll(home) }()
+	if dir == "" {
+		dir = home
+	}
+	// An empty header ends the list that a repository's configuration began.
+	headers := []string{"", "Connection: close"}
+	if secret != nil {
+		auth := append([]byte("x-access-token:"), secret.Token...)
+		headers = append(headers, "Authorization: Basic "+base64.StdEncoding.EncodeToString(auth))
+		clear(auth)
+	}
+	// The ceiling stops git from using h.Dir, or a folder above it, as the repository.
+	env := append(trainCheckEnv(), "HOME="+home, "GIT_CEILING_DIRECTORIES="+h.Dir, "GIT_ALLOW_PROTOCOL=https",
+		fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(headers)))
+	for i, header := range headers {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=http.%s.extraHeader", i, h.remote()), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, header))
+	}
+	defer func() { clear(headers); clear(env) }()
 	if h.testCA != "" {
 		env = append(env, "GIT_SSL_CAINFO="+h.testCA)
 	}
 	// A reused connection can cause a transparent retry after a lost POST
 	// response. Require a fresh transport for each request.
 	opts := []string{"-c", "http.version=HTTP/1.1",
-		"-c", "credential.helper=", "-c", "http.proxy=", "-c", "http.followRedirects=false",
+		"-c", "credential.helper=", "-c", "core.askPass=", "-c", "http.cookieFile=", "-c", "http.proxy=", "-c", "http.followRedirects=false",
 		"-c", "core.hooksPath=" + hooks, "-c", "gc.auto=0", "-c", "maintenance.auto=false"}
 	cmd := exec.CommandContext(ctx, "/usr/bin/git", append(opts, args...)...)
 	var buf trainBuffer
@@ -97,7 +116,7 @@ func (h GitHubTrain) transport(ctx context.Context, secret *TrainSecret, dir, ho
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 2 * time.Second
-	err := cmd.Run()
+	err = cmd.Run()
 	if cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
@@ -107,94 +126,37 @@ func (h GitHubTrain) transport(ctx context.Context, secret *TrainSecret, dir, ho
 	return buf.data.String(), nil
 }
 
-func (h GitHubTrain) read(ctx context.Context) (*TrainSecret, error) {
-	if !h.ready() {
-		return nil, errTrainRead
+// read runs one git command that reads the repository, with no login at all. The repository is public:
+// one that asks for a login is refused, never logged in to.
+func (h GitHubTrain) read(ctx context.Context, dir string, args ...string) (string, error) {
+	if !h.bound() {
+		return "", errTrainRead
 	}
-	s, err := h.Credentials.Read(ctx, h.Target)
-	if err != nil || !s.valid(h.Target, h.ReadIdentity, "read") {
-		s.Close()
-		return nil, errTrainRead
-	}
-	return s, nil
+	return h.transport(ctx, nil, dir, "", args...)
 }
 
+// Current is the branch's commit now, when it is the repository's default branch. It does not read the
+// branch's rules: the server asks the secret broker for those (workflow, releaseBranch).
 func (h GitHubTrain) Current(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	s, err := h.read(ctx)
+	dst := "refs/heads/" + h.Target.Branch
+	out, err := h.read(ctx, "", "ls-remote", "--symref", "--", h.remote(), "HEAD", dst)
 	if err != nil {
 		return "", err
 	}
-	defer s.Close()
-	api := "https://api.github.com"
-	if h.testAPI != "" {
-		api = h.testAPI
-	}
-	name := strings.TrimPrefix(h.Target.Repo, "github.com/")
-	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: h.testRoots}}
-	defer transport.CloseIdleConnections()
-	client := http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	get := func(path string, dst any) bool {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, api+"/repos/"+name+path, nil)
-		if err != nil || s == nil || !time.Now().Before(s.Expires) {
-			return false
-		}
-		req.Header.Set("Authorization", "Bearer "+string(s.Token))
-		req.Header.Set("Accept", "application/vnd.github+json")
-		resp, err := client.Do(req)
-		if err != nil {
-			return false
-		}
-		defer func() { _ = resp.Body.Close() }()
-		data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
-		return err == nil && resp.StatusCode == http.StatusOK && len(data) <= 1<<20 && json.Unmarshal(data, dst) == nil
-	}
-	var repo struct {
-		ID      int64  `json:"id"`
-		Name    string `json:"full_name"`
-		Default string `json:"default_branch"`
-	}
-	var ref struct {
-		Name      string
-		Protected bool
-		Commit    struct{ SHA string }
-	}
-	type flag struct{ Enabled *bool }
-	var rules struct {
-		Admins  flag            `json:"enforce_admins"`
-		Force   flag            `json:"allow_force_pushes"`
-		Delete  flag            `json:"allow_deletions"`
-		Reviews json.RawMessage `json:"required_pull_request_reviews"`
-		Bypass  json.RawMessage `json:"bypass_pull_request_allowances"`
-		Lock    flag            `json:"lock_branch"`
-		Forks   flag            `json:"allow_fork_syncing"`
-	}
-	branch := "/branches/" + h.Target.Branch
-	if !get("", &repo) || repo.ID != h.Target.GitHubRepoID || !strings.EqualFold(repo.Name, name) || repo.Default != h.Target.Branch ||
-		!get(branch, &ref) || ref.Name != h.Target.Branch || !ref.Protected || !shaRE.MatchString(ref.Commit.SHA) ||
-		!get(branch+"/protection", &rules) || rules.Admins.Enabled == nil || !*rules.Admins.Enabled ||
-		rules.Force.Enabled == nil || *rules.Force.Enabled || rules.Delete.Enabled == nil || *rules.Delete.Enabled ||
-		rules.Lock.Enabled != nil && *rules.Lock.Enabled || rules.Forks.Enabled != nil && *rules.Forks.Enabled ||
-		len(rules.Bypass) != 0 || len(rules.Reviews) != 0 && string(rules.Reviews) != "null" {
+	head := "ref: " + dst + "\tHEAD\n"
+	tip, _, _ := strings.Cut(strings.TrimPrefix(out, head), "\t")
+	// Anything beside these three lines, such as another ref with the same end to its name, is refused, and
+	// so is the name of no commit, all zeros.
+	if len(tip) != 40 || !shaRE.MatchString(tip) || strings.Trim(tip, "0") == "" || out != head+tip+"\tHEAD\n"+tip+"\t"+dst+"\n" {
 		return "", errTrainRead
 	}
-	dst := "refs/heads/" + h.Target.Branch
-	out, err := h.transport(ctx, s, h.Dir, "", "ls-remote", "--symref", "--", h.remote(), "HEAD", dst)
-	want := "ref: " + dst + "\tHEAD\n" + ref.Commit.SHA + "\tHEAD\n" + ref.Commit.SHA + "\t" + dst + "\n"
-	if err != nil || out != want {
-		return "", errTrainRead
-	}
-	return ref.Commit.SHA, nil
+	return tip, nil
 }
 
 func (h GitHubTrain) fetch(ctx context.Context, repo, dst, expected string) error {
-	s, err := h.read(ctx)
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	_, err = h.transport(ctx, s, repo, "", "fetch", "--no-tags", "--no-recurse-submodules", "--", h.remote(), "refs/heads/"+h.Target.Branch+":"+dst)
+	_, err := h.read(ctx, repo, "fetch", "--no-tags", "--no-recurse-submodules", "--", h.remote(), "refs/heads/"+h.Target.Branch+":"+dst)
 	if err != nil {
 		return err
 	}

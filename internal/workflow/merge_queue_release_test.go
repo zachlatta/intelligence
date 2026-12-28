@@ -86,7 +86,7 @@ func releaseFixture(t *testing.T, suite string) *releaseRig {
 	g.wf = g.one(`INSERT INTO workflows(account_id,name,version,created_at,updated_at) VALUES(1,'task',1,now(),now()) RETURNING id::text`)
 	g.exec(`INSERT INTO workflow_versions(workflow_id,version,account_id,definition,created_at) VALUES($1,1,1,'{"steps":[{"id":"sign","kind":"signoff"},{"id":"land","kind":"step"}]}',now())`, g.wf)
 	g.exec("INSERT INTO repo_queue_settings(account_id,repo,mode,file_mode) VALUES(1,$1,'land','land')", g.k.repo)
-	h := runner.TrainHost{Dir: t.TempDir(), Remote: filepath.Join(t.TempDir(), "app.git"), Name: "builder", Rules: runner.ReleaseRules{Branch: "stable", Hosts: []string{"builder"}, Lane: "shared", Watch: "2m", MigrationOrder: "timestamp", Migrations: []string{"schema/"}, Schema: []string{"models/"}, Ancestors: []string{}, Conditional: map[string]string{}, CI: []string{"checks"}, Preflight: "test -f file", Suite: suite, Docker: "test -f file", Compatibility: "test -f file", Health: "app", BotStart: "job", Post: []string{"smoke"}}, Bundle: func(_ context.Context, id string) (string, error) { return g.files[id], nil }}
+	h := runner.TrainHost{Dir: t.TempDir(), Remote: filepath.Join(t.TempDir(), "app.git"), Name: "builder", Rules: runner.ReleaseRules{Branch: "stable", Lane: "shared", Watch: "2m", MigrationOrder: "timestamp", Migrations: []string{"schema/"}, Schema: []string{"models/"}, Ancestors: []string{}, Conditional: map[string]string{}, CI: []string{"checks"}, Preflight: "test -f file", Suite: suite, Docker: "test -f file", Compatibility: "test -f file", Health: "app", BotStart: "job", Post: []string{"smoke"}}, Bundle: func(_ context.Context, id string) (string, error) { return g.files[id], nil }}
 	g.probe = func(sha, _ string) (string, string) { return sha, "pass" }
 	g.a = trainAuthority{sampling: new(trainSampling), workers: new(sync.WaitGroup), lifetime: t.Context(), observe: func(_ context.Context, sha, name string) trainSample {
 		got, status := g.probe(sha, name)
@@ -1451,6 +1451,38 @@ func TestTrainEnvironmentChange(t *testing.T) {
 		g.tick()
 		if detail := g.one("SELECT detail FROM repo_land_requests WHERE status = 'canceled'"); !strings.Contains(detail, runner.EnvironmentFile) || g.tip() != g.base {
 			t.Fatalf("expected setup change refusal before dispatch, got %s", detail)
+		}
+	})
+}
+
+// TestTrainWorkflowFileChange: the App that pushes releases may not write GitHub's workflow files, so a change
+// of one is refused as it is handed over, and again if its list turns out to have one.
+func TestTrainWorkflowFileChange(t *testing.T) {
+	t.Parallel()
+	const want = "Changes to .github/workflows must land the ordinary way, without --train."
+	for folder, path := range map[string]string{"first": ".github/workflows/ci.yml", "container": ".GitHub/Workflows/nested/ci.yml"} {
+		t.Run(folder, func(t *testing.T) {
+			g := releaseFixture(t, "true")
+			err := g.ask(g.add(folder, path, "on: push\n"))
+			var refusal *Refusal
+			if !errors.As(err, &refusal) || refusal == nil || refusal.Msg != want {
+				t.Fatalf("got %v", err)
+			}
+			if g.one("SELECT count(*)::text FROM repo_land_requests") != "0" {
+				t.Fatal("queued a workflow file")
+			}
+			g.hand(g.add(folder, ".github/CODEOWNERS", "* @acme/app\n"))
+		})
+	}
+	t.Run("recheck", func(t *testing.T) {
+		g := releaseFixture(t, "true")
+		id := g.add("first", "one", "a")
+		g.hand(id)
+		g.until("ready")
+		g.exec("UPDATE signoff_changes SET patch = ARRAY[repeat('a', 40) || ' .github/workflows/ci.yml'] WHERE run_id = $1", id)
+		g.tick()
+		if got := g.one("SELECT detail FROM repo_land_requests WHERE status = 'canceled'"); got != want || g.tip() != g.base {
+			t.Fatalf("not refused before the send: %s", got)
 		}
 	})
 }

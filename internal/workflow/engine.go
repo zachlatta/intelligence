@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -80,6 +81,10 @@ type Engine struct {
 	// Bundles is the object storage signed changes are handed over in for the merge queue
 	// (merge_queue_bundles.go); nil: they are not.
 	Bundles BundleStore
+	// ReleaseBroker is the secret broker, which reads the branch's rules for a release and pushes it
+	// (release_branch.go); nil: every release is refused.
+	ReleaseBroker  ReleaseBroker
+	branchRefusals sync.Map // queueRepo → branchRefusal
 }
 
 // afterCommit runs work, which follows a committed change, through Deferred, or inline with ctx.

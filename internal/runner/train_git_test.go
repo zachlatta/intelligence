@@ -2,12 +2,10 @@ package runner
 
 import (
 	"context"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -46,16 +44,10 @@ func (plainTrainChecks) Run(ctx context.Context, dir string, env []string, c Gat
 }
 
 type fixtureIssuer struct {
-	reads, writes, receives atomic.Int32
+	reads, writes, receives atomic.Int32 // reads are the looks and fetches that reached the server
+	private                 atomic.Bool  // the server asks for a login to read
 	beforeWrite             func()
-	beforeRead              func(n int32) // the n-th read login
-}
-
-func (f *fixtureIssuer) Read(_ context.Context, t TrainTarget) (*TrainSecret, error) {
-	if n := f.reads.Add(1); f.beforeRead != nil {
-		f.beforeRead(n)
-	}
-	return &TrainSecret{Target: t, Identity: "reader", Scope: "read", Token: []byte("synthetic-read"), Expires: time.Now().Add(time.Minute)}, nil
+	beforeRead              atomic.Pointer[func(n int32)] // the n-th read
 }
 
 func (f *fixtureIssuer) Push(_ context.Context, g TrainGrant) (*TrainSecret, error) {
@@ -69,6 +61,7 @@ func (f *fixtureIssuer) Push(_ context.Context, g TrainGrant) (*TrainSecret, err
 func localTrainService(t *testing.T, g *planRig, rules ReleaseRules, mode string) (GitHubTrain, *fixtureIssuer) {
 	t.Helper()
 	f := new(fixtureIssuer)
+	tip := g.remoteMain()
 	gitServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		service := r.URL.Query().Get("service")
 		if r.Method == http.MethodPost {
@@ -78,8 +71,30 @@ func localTrainService(t *testing.T, g *planRig, rules ReleaseRules, mode string
 			http.NotFound(w, r)
 			return
 		}
-		_, token, ok := r.BasicAuth()
-		if !ok || service == "git-upload-pack" && token != "synthetic-read" || service == "git-receive-pack" && token != "synthetic-write" {
+		if service == "git-upload-pack" {
+			if r.Header.Get("Authorization") != "" {
+				t.Error("a read sent a login")
+			}
+			if r.Method == http.MethodGet {
+				n := f.reads.Add(1)
+				if before := f.beforeRead.Load(); before != nil {
+					(*before)(n)
+				}
+			}
+			if mode == "login" || f.private.Load() {
+				w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+				http.Error(w, "login required", http.StatusUnauthorized)
+				return
+			}
+			switch mode {
+			case "redirect":
+				http.Redirect(w, r, "/acme/renamed.git/info/refs?service=git-upload-pack", http.StatusMovedPermanently)
+				return
+			case "slow":
+				<-r.Context().Done()
+				return
+			}
+		} else if _, token, ok := r.BasicAuth(); !ok || token != "synthetic-write" {
 			http.Error(w, "denied", http.StatusForbidden)
 			return
 		}
@@ -104,6 +119,30 @@ func localTrainService(t *testing.T, g *planRig, rules ReleaseRules, mode string
 			w.Header().Set("Content-Type", "application/x-"+service+"-advertisement")
 			prefix := "# service=" + service + "\n"
 			_, _ = fmt.Fprintf(w, "%04x%s0000", len(prefix)+4, prefix)
+			if service == "git-upload-pack" {
+				const symref = " HEAD\x00symref=HEAD:refs/heads/main"
+				var refs []string // all the server says of its refs, in place of the truth
+				switch mode {
+				case "malformed":
+					data = []byte("{")
+				case "detached HEAD":
+					refs = []string{tip + " HEAD", tip + " refs/heads/main"}
+				case "zero commit":
+					refs = []string{strings.Repeat("0", 40) + symref, strings.Repeat("0", 40) + " refs/heads/main"}
+				case "large":
+					refs = []string{tip + symref, tip + " refs/heads/main"}
+					for i := range 20_000 {
+						refs = append(refs, fmt.Sprintf("%040x refs/heads/%060d/refs/heads/main", i+1, i))
+					}
+				}
+				if refs != nil {
+					data = nil
+					for _, ref := range refs {
+						data = fmt.Appendf(data, "%04x%s\n", len(ref)+5, ref)
+					}
+					data = append(data, "0000"...)
+				}
+			}
 		} else {
 			w.Header().Set("Content-Type", "application/x-"+service+"-result")
 			if mode == "drop" && service == "git-receive-pack" {
@@ -113,56 +152,9 @@ func localTrainService(t *testing.T, g *planRig, rules ReleaseRules, mode string
 		_, _ = w.Write(data)
 	}))
 	t.Cleanup(gitServer.Close)
-	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer synthetic-read" || mode == "deny" {
-			http.Error(w, "denied", http.StatusForbidden)
-			return
-		}
-		switch mode {
-		case "redirect":
-			http.Redirect(w, r, "/elsewhere", http.StatusFound)
-			return
-		case "large":
-			_, _ = io.WriteString(w, strings.Repeat(" ", 1<<20+1))
-			return
-		case "malformed":
-			_, _ = io.WriteString(w, "{")
-			return
-		case "slow":
-			<-r.Context().Done()
-			return
-		}
-		switch r.URL.Path {
-		case "/repos/acme/app":
-			branch := "main"
-			if mode == "wrong default" {
-				branch = "other"
-			}
-			_, _ = fmt.Fprintf(w, `{"id":7,"full_name":"Acme/App","default_branch":%q}`, branch)
-		case "/repos/acme/app/branches/main":
-			c := exec.CommandContext(r.Context(), "git", "rev-parse", "HEAD")
-			c.Dir, c.Env = g.remote, trainCheckEnv()
-			out, err := c.Output()
-			if err != nil {
-				http.Error(w, "missing", http.StatusNotFound)
-				return
-			}
-			_, _ = fmt.Fprintf(w, `{"name":"main","protected":true,"commit":{"sha":%q}}`, strings.TrimSpace(string(out)))
-		case "/repos/acme/app/branches/main/protection":
-			if mode == "missing" {
-				_, _ = io.WriteString(w, "{}")
-				return
-			}
-			_, _ = fmt.Fprintf(w, `{"enforce_admins":{"enabled":true},"allow_force_pushes":{"enabled":%t},"allow_deletions":{"enabled":false}}`, mode == "weak")
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(api.Close)
-	h := GitHubTrain{Dir: t.TempDir(), Rules: rules, Credentials: f, Isolation: plainTrainChecks{}, ReadIdentity: "reader", Identity: "writer",
+	h := GitHubTrain{Dir: t.TempDir(), Rules: rules, Credentials: f, Isolation: plainTrainChecks{}, Identity: "writer",
 		Target:  TrainTarget{Account: 1, Repo: "github.com/acme/app", GitHubRepoID: 7, Host: "builder", Branch: "main", Lane: "shared", Version: "v1", Authority: "pin", PolicyDigest: TrainDigest(rules)},
-		testAPI: api.URL, testGit: gitServer.URL + "/acme/app.git", testRoots: x509.NewCertPool(), testCA: filepath.Join(t.TempDir(), "ca.pem")}
-	h.testRoots.AddCert(api.Certificate())
+		testGit: gitServer.URL + "/acme/app.git", testCA: filepath.Join(t.TempDir(), "ca.pem")}
 	if err := os.Chmod(h.Dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -172,35 +164,181 @@ func localTrainService(t *testing.T, g *planRig, rules ReleaseRules, mode string
 	return h, f
 }
 
-func TestTrainProtectionEvidence(t *testing.T) {
+// TestTrainCurrent: the branch is read from the public repository with no login, whether or not the host can
+// push. Only the default branch at one full commit is an answer.
+func TestTrainCurrent(t *testing.T) {
 	t.Parallel()
-	g, local := releaseRig(t, "true")
-	for _, mode := range []string{"wrong default", "wrong repo", "weak", "missing", "redirect", "deny", "large", "malformed", "slow", "no isolation", "no issuer"} {
+	for mode, change := range map[string]func(*testing.T, *planRig, *GitHubTrain){
+		"green":     func(*testing.T, *planRig, *GitHubTrain) {},
+		"no issuer": func(_ *testing.T, _ *planRig, h *GitHubTrain) { h.Credentials, h.Identity = nil, "" },
+		"login around its folder": func(t *testing.T, _ *planRig, h *GitHubTrain) {
+			gitT(t, filepath.Dir(h.Dir), "init", "-q")
+			gitT(t, filepath.Dir(h.Dir), "config", "http.extraHeader", "Authorization: Basic eDp4")
+		},
+		"wrong default": func(t *testing.T, g *planRig, _ *GitHubTrain) {
+			gitT(t, g.remote, "update-ref", "refs/heads/other", "refs/heads/main")
+			gitT(t, g.remote, "symbolic-ref", "HEAD", "refs/heads/other")
+		},
+		"no branch": func(t *testing.T, g *planRig, _ *GitHubTrain) {
+			gitT(t, g.remote, "update-ref", "-d", "refs/heads/main")
+		},
+		"another HEAD": func(t *testing.T, g *planRig, _ *GitHubTrain) {
+			gitT(t, g.remote, "update-ref", "refs/heads/side/HEAD", "refs/heads/main")
+		},
+		"another policy": func(_ *testing.T, _ *planRig, h *GitHubTrain) { h.Rules.Suite = "true" },
+		"login":          func(*testing.T, *planRig, *GitHubTrain) {},
+		"redirect":       func(*testing.T, *planRig, *GitHubTrain) {},
+		"large":          func(*testing.T, *planRig, *GitHubTrain) {},
+		"malformed":      func(*testing.T, *planRig, *GitHubTrain) {},
+		"detached HEAD":  func(*testing.T, *planRig, *GitHubTrain) {},
+		"zero commit":    func(*testing.T, *planRig, *GitHubTrain) {},
+		"slow":           func(*testing.T, *planRig, *GitHubTrain) {},
+	} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			g, local := releaseRig(t, "test -f one")
+			tip := g.remoteMain()
 			h, f := localTrainService(t, g, local.Rules, mode)
+			h.Dir = filepath.Join(h.Dir, "releases")
+			if err := os.Mkdir(h.Dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			change(t, g, &h)
 			ctx := t.Context()
-			switch mode {
-			case "wrong repo":
-				h.Target.GitHubRepoID++
-			case "no isolation", "no issuer":
-				if mode == "no isolation" {
-					h.Isolation = nil
-				} else {
-					h.Credentials = nil
-				}
-				if _, _, err := h.Assemble(ctx, []PlanItem{{}}, local.Bundle); err == nil || f.reads.Load() != 0 {
-					t.Fatal("started with missing authority")
-				}
-				return
-			case "slow":
-				short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			if mode == "slow" {
+				short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 				defer cancel()
 				ctx = short
 			}
-			if _, err := h.Current(ctx); err == nil || f.writes.Load() != 0 {
-				t.Fatal("accepted incomplete evidence")
+			got, err := h.Current(ctx)
+			switch mode {
+			case "green", "no issuer", "login around its folder":
+				if err != nil || got != tip {
+					t.Fatalf("the branch is at %s: got %q, %v", tip, got, err)
+				}
+			default:
+				if err == nil || got != "" {
+					t.Fatalf("accepted %q", got)
+				}
+			}
+			if f.writes.Load() != 0 {
+				t.Fatal("asked for a push login to read")
 			}
 		})
+	}
+}
+
+// TestTrainReadsSendNoLogin: a login in the release folder, or in the configuration of the copy a fetch goes to,
+// is never sent, not even to a server that asks for one: such a repository stays unread.
+func TestTrainReadsSendNoLogin(t *testing.T) {
+	t.Parallel()
+	g, local := releaseRig(t, "true")
+	h, f := localTrainService(t, g, local.Rules, "green") // its server fails the test when a read has a login
+	base := g.remoteMain()
+	if _, err := h.ContainsPush(t.Context(), base); err != nil {
+		t.Fatal(err)
+	}
+	mirror, ask := filepath.Join(h.Dir, "history.git"), filepath.Join(t.TempDir(), "ask")
+	if err := os.WriteFile(ask, []byte("#!/bin/sh\necho synthetic\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.Dir, ".netrc"), []byte("machine 127.0.0.1 login reader password synthetic\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, h.Dir, "init", "-q")
+	for _, dir := range []string{h.Dir, mirror} {
+		gitT(t, dir, "config", "http.extraHeader", "Authorization: Basic eDp4")
+		gitT(t, dir, "config", "http."+h.remote()+".extraHeader", "Authorization: Basic eDp4")
+		gitT(t, dir, "config", "credential.helper", "!echo username=reader; echo password=synthetic")
+		gitT(t, dir, "config", "core.askPass", ask)
+	}
+	tip := g.moveMain("more", map[string]string{"later": "1"})
+	if got, err := h.ContainsPush(t.Context(), base); err != nil || got != tip {
+		t.Fatalf("a public repository: %q %v", got, err)
+	}
+	f.private.Store(true)
+	reads := f.reads.Load()
+	if got, err := h.Current(t.Context()); err == nil || got != "" {
+		t.Fatalf("read %q from a repository that wants a login", got)
+	}
+	if err := h.fetch(t.Context(), mirror, "refs/remotes/origin/main", tip); err == nil {
+		t.Fatal("fetched from a repository that wants a login")
+	}
+	if f.reads.Load() < reads+2 {
+		t.Fatal("a read did not reach the server")
+	}
+	if left, _ := filepath.Glob(filepath.Join(h.Dir, "incoming-*")); len(left) != 0 {
+		t.Fatalf("homes stayed: %v", left)
+	}
+}
+
+// TestTrainNeedsAuthorities: a host that can read still assembles nothing with no isolation, and pushes nothing
+// with no issuer.
+func TestTrainNeedsAuthorities(t *testing.T) {
+	t.Parallel()
+	g, local := releaseRig(t, "true")
+	h, f := localTrainService(t, g, local.Rules, "green")
+	open := h
+	open.Isolation = nil
+	if _, _, err := open.Assemble(t.Context(), []PlanItem{{}}, local.Bundle); err == nil || f.reads.Load() != 0 {
+		t.Fatal("started with no isolation")
+	}
+	reader := h
+	reader.Credentials = nil
+	if !h.ready() || reader.ready() || !reader.bound() {
+		t.Fatal("a host with no issuer reads, and does not push")
+	}
+	if _, err := reader.PushExact(t.Context(), TrainGrant{Target: h.Target}, 1, TrainBuild{}, TrainProof{}, func(context.Context) (TrainGrant, error) {
+		t.Error("claimed a push with no issuer")
+		return TrainGrant{}, errTrainRead
+	}); err == nil {
+		t.Fatal("pushed with no issuer")
+	}
+}
+
+// originChecks looks, before each check, at what the checkout has as origin's branch.
+type originChecks struct {
+	TrainIsolation
+	t    *testing.T
+	base string
+	runs *atomic.Int32
+}
+
+func (i originChecks) Run(ctx context.Context, dir string, env []string, c GateCheck) (GateOutcome, error) {
+	i.runs.Add(1)
+	if got := gitT(i.t, dir, "rev-parse", "refs/remotes/origin/main"); got != i.base {
+		i.t.Errorf("%s: origin/main is %s, want the train's base %s", c.Name, got, i.base)
+	}
+	return i.TrainIsolation.Run(ctx, dir, env, c)
+}
+
+// TestTrainCheckoutOrigin: a check can compare the checkout with origin/main, the train's base, with no network,
+// also after the branch moved, and in the checkouts that look for the change that fails.
+func TestTrainCheckoutOrigin(t *testing.T) {
+	t.Parallel()
+	const suite = `test "$(git diff --name-only origin/main...HEAD | grep -c .)" -lt 2`
+	g, local := releaseRig(t, suite)
+	g.signed("first", map[string]string{"one": "a"})
+	g.signed("second", map[string]string{"two": "b"})
+	h, _ := localTrainService(t, g, local.Rules, "green")
+	b, _, err := h.Assemble(t.Context(), g.items, local.Bundle)
+	if err != nil || len(b.Train.Items) != 2 {
+		t.Fatalf("assembly: %v, %+v", err, b.Train)
+	}
+	g.moveMain("later", map[string]string{"later": "1"})
+	runs := new(atomic.Int32)
+	h.Isolation = originChecks{h.Isolation, t, b.Train.Base, runs}
+	p, err := h.Test(t.Context(), b)
+	if err != nil || p.Failed != "suite" {
+		t.Fatalf("the suite sees both changes: %v, %+v", err, p)
+	}
+	tested := runs.Load()
+	run, code, err := h.Triage(t.Context(), b, p)
+	if err != nil || run != g.items[1].RunID || code != "member" {
+		t.Fatalf("triage: %q %q %v", run, code, err)
+	}
+	if runs.Load() != tested+4 { // the tip, the base and each change
+		t.Fatalf("%d checks in triage", runs.Load()-tested)
 	}
 }
 
@@ -361,11 +499,9 @@ func TestTrainHTTPSDelivery(t *testing.T) {
 					return err
 				}
 				data, err := os.ReadFile(path)
-				for _, scope := range []string{"read", "write"} {
-					token := "synthetic-" + scope
-					if strings.Contains(string(data), token) || strings.Contains(string(data), base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))) {
-						t.Error("credential persisted")
-					}
+				const token = "synthetic-write"
+				if strings.Contains(string(data), token) || strings.Contains(string(data), base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))) {
+					t.Error("credential persisted")
 				}
 				return err
 			}); err != nil {
@@ -388,15 +524,16 @@ func TestTrainHistoryMirror(t *testing.T) {
 	mirror := filepath.Join(h.Dir, "history.git")
 
 	late, cancel := context.WithCancel(ctx)
-	issuer.beforeRead = func(n int32) {
+	stop := func(n int32) {
 		if n == 2 { // the first fetch, after the look at the branch
 			cancel()
 		}
 	}
+	issuer.beforeRead.Store(&stop)
 	if _, ok, err := h.ExcludesPush(late, base, other); err == nil || ok {
 		t.Fatal("answered without the history")
 	}
-	issuer.beforeRead = nil
+	issuer.beforeRead.Store(nil)
 	h.historyIdle(t)
 
 	reads := issuer.reads.Load()
@@ -405,7 +542,7 @@ func TestTrainHistoryMirror(t *testing.T) {
 		t.Fatalf("a commit nobody pushed: %q %v %v", got, ok, err)
 	}
 	if n := issuer.reads.Load() - reads; n != 2 {
-		t.Fatalf("%d logins for a look and one fetch", n)
+		t.Fatalf("%d requests for a look and one fetch", n)
 	}
 	reads = issuer.reads.Load()
 	if head, err := h.ContainsPush(ctx, base); err != nil || head != tip {
@@ -415,7 +552,7 @@ func TestTrainHistoryMirror(t *testing.T) {
 		t.Fatalf("a commit nobody pushed is in the history: %q %v", head, err)
 	}
 	if n := issuer.reads.Load() - reads; n != 2 {
-		t.Fatalf("fetched a branch that did not move: %d logins", n)
+		t.Fatalf("fetched a branch that did not move: %d requests", n)
 	}
 	if _, ok, _ := h.ExcludesPush(ctx, base, tip); ok {
 		t.Fatal("excluded a push that landed")

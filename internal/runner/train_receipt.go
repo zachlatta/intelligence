@@ -108,8 +108,9 @@ func (h GitHubTrain) CheckRange(ctx context.Context, b TrainBuild) error {
 	return nil
 }
 
-// detached makes a checkout of head at path, in use until the function it returns is called.
-func (h GitHubTrain) detached(ctx context.Context, path, head string) (func(), error) {
+// detached makes a checkout of head at path, in use until the function it returns is called. Its
+// origin/<branch> is base, the train's, so checks that compare with it need no network.
+func (h GitHubTrain) detached(ctx context.Context, path, base, head string) (func(), error) {
 	if err := os.Mkdir(path, 0o700); err != nil {
 		return nil, errTrainRead
 	}
@@ -123,6 +124,7 @@ func (h GitHubTrain) detached(ctx context.Context, path, head string) (func(), e
 		{"init", "--quiet"},
 		{"fetch", "--no-tags", "--no-recurse-submodules", "--", local.repo(), head},
 		{"checkout", "--quiet", "--detach", head},
+		{"update-ref", "refs/remotes/origin/" + h.Target.Branch, base},
 	} {
 		if _, err := git(ctx, local.env(), path, args...); err != nil {
 			_ = os.RemoveAll(path)
@@ -164,7 +166,7 @@ func (h GitHubTrain) Test(ctx context.Context, b TrainBuild) (TrainProof, error)
 	}
 	p := TrainProof{Head: b.Train.Tip, Base: b.Train.Base, Host: b.Host, Checkout: b.Checkout}
 	dir := filepath.Join(h.Dir, b.Checkout)
-	unlock, err := h.detached(ctx, dir, p.Head)
+	unlock, err := h.detached(ctx, dir, p.Base, p.Head)
 	if err != nil {
 		return TrainProof{}, err
 	}
@@ -213,7 +215,7 @@ func (h GitHubTrain) Triage(ctx context.Context, b TrainBuild, p TrainProof) (st
 		}
 		defer held()
 		path := filepath.Join(dir, "checkout")
-		unlock, err := h.detached(ctx, path, head)
+		unlock, err := h.detached(ctx, path, p.Base, head)
 		if err != nil {
 			return false, err
 		}

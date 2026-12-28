@@ -513,6 +513,9 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 	if p.o.release && slices.Contains(w.files, EnvironmentFile) {
 		return out(PlanChanged, "%s", EnvironmentLandReason)
 	}
+	if p.o.release && slices.ContainsFunc(w.files, IsWorkflowFile) {
+		return out(PlanChanged, "%s", WorkflowLandReason)
+	}
 	// Bound expanded migrations before asking Git for the signed patch.
 	policy := migrationPolicy{roots: p.o.migrations, schema: p.o.schema, orderName: p.o.migrationOrder, live: p.base}
 	breaks, keeps, err := policy.screen(ctx, p.env, p.repo, w.base, it.Sha, w.files, false)

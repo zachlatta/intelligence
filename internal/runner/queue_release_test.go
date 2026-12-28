@@ -12,7 +12,7 @@ import (
 )
 
 func releaseRig(t *testing.T, suite string) (*planRig, TrainHost) {
-	rules := ReleaseRules{Branch: "main", Lane: "shared", Hosts: []string{"builder"}, Watch: "3m", MigrationOrder: "timestamp", Migrations: []string{"schema/"}, Schema: []string{"models/*.py", "*.go"}, Ancestors: []string{}, Compatibility: "test -n \"$INTELLIGENCE_LAND_RANGE\"", Preflight: "test -f README.md", Suite: suite, Docker: "test -f app.txt", CI: []string{"build"}, Conditional: map[string]string{"models/*.py": "python"}, Health: "service", BotStart: "worker", Post: []string{"smoke"}}
+	rules := ReleaseRules{Branch: "main", Lane: "shared", Watch: "3m", MigrationOrder: "timestamp", Migrations: []string{"schema/"}, Schema: []string{"models/*.py", "*.go"}, Ancestors: []string{}, Compatibility: "test -n \"$INTELLIGENCE_LAND_RANGE\"", Preflight: "test -f README.md", Suite: suite, Docker: "test -f app.txt", CI: []string{"build"}, Conditional: map[string]string{"models/*.py": "python"}, Health: "service", BotStart: "worker", Post: []string{"smoke"}}
 	b, _ := json.Marshal(rules)
 	g := newPlanRig(t, map[string]string{ReleaseFile: string(b), QueueFile: "mode land\nsolo login/ # identity\n", GatesFile: landGates})
 	for _, k := range []string{"receive.denyDeletes", "receive.denyNonFastForwards"} {
@@ -38,6 +38,86 @@ func TestReleaseRefusesEnvironmentFile(t *testing.T) {
 	setup := PlannedTrain{Base: g.items[0].Base, Tip: g.items[0].Sha}
 	if _, _, err := h.commands(t.Context(), setup); !errors.Is(err, ErrTrainMismatch) || !strings.Contains(err.Error(), EnvironmentFile) || !strings.Contains(err.Error(), "ordinary way") {
 		t.Fatalf("expected the assembled range to require ordinary land, got %v", err)
+	}
+}
+
+// TestReleaseRefusesWorkflowFiles: the host looks at the real range, whatever the signed file list says.
+func TestReleaseRefusesWorkflowFiles(t *testing.T) {
+	t.Parallel()
+	for path, refused := range map[string]bool{
+		".github/workflows/ci.yml":          true,
+		".github/workflows/shared/part.yml": true,
+		".github/workflows":                 true,
+		".GitHub/Workflows/ci.yml":          true,
+		".github/WORKFLOWS/shared/part.yml": true,
+		".github":                           false,
+		".github/workflows-old/ci.yml":      false,
+		"workflows/ci.yml":                  false,
+		".github/workflows.md":              false,
+		".github/CODEOWNERS":                false,
+		"docs/.github/workflows/ci.yml":     false,
+	} {
+		if IsWorkflowFile(path) != refused {
+			t.Errorf("IsWorkflowFile(%q) is %t", path, !refused)
+		}
+	}
+	g, h := releaseRig(t, "true")
+	g.moveMain("a workflow", map[string]string{".github/workflows/old.yml": "on: push\n", "draft.yml": "on: pull_request\n"})
+	inside := g.signed("inside", map[string]string{".GitHub/Workflows/nested/ci.yml": "on: push\n"}).RunID
+	renamed := func(from, to string) string {
+		work := filepath.Join(t.TempDir(), "work")
+		gitT(t, filepath.Dir(work), "clone", "-q", g.remote, work)
+		if err := os.MkdirAll(filepath.Join(work, filepath.Dir(to)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gitT(t, work, "mv", from, to)
+		gitT(t, work, "commit", "-qm", "rename")
+		return g.handOver(work).RunID
+	}
+	out := renamed(".github/workflows/old.yml", "old.yml")
+	in := renamed("draft.yml", ".github/workflows/draft.yml")
+	ordinary := g.signed("ordinary", map[string]string{"one": "a"}).RunID
+	for i := range g.items {
+		g.items[i].Patch = nil // the signed list says nothing of it
+	}
+	b, err := h.Assemble(t.Context(), g.items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Train.Items) != 1 || b.Train.Items[0].RunID != ordinary || len(b.Out) != 3 {
+		t.Fatalf("only the ordinary change goes on: %+v", b)
+	}
+	for _, o := range b.Out {
+		if !slices.Contains([]string{inside, out, in}, o.RunID) || o.State != PlanChanged || o.Why != WorkflowLandReason {
+			t.Errorf("a change of a workflow file is out with %+v", o)
+		}
+	}
+	for _, it := range g.items[:3] {
+		_, _, err := h.commands(t.Context(), PlannedTrain{Base: it.Base, Tip: it.Sha})
+		if !errors.Is(err, ErrTrainMismatch) || !strings.Contains(err.Error(), ".github/workflows, which must land the ordinary way") {
+			t.Errorf("a range that changes a workflow file: %v", err)
+		}
+	}
+}
+
+// TestReleaseRulesNameNoHost: the public file has no host names. One that still has them is not the policy.
+func TestReleaseRulesNameNoHost(t *testing.T) {
+	t.Parallel()
+	g, h := releaseRig(t, "true")
+	b, err := json.Marshal(h.Rules)
+	if err != nil || strings.Contains(string(b), "Hosts") || strings.Contains(string(b), h.Name) {
+		t.Fatalf("the rules name a host: %s %v", b, err)
+	}
+	if err := h.policy(t.Context(), g.remoteMain()); err != nil {
+		t.Fatal(err)
+	}
+	h.Name = "second" // no rule changes with the host
+	if _, err := h.Current(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"Hosts":["builder"],` + strings.TrimPrefix(string(b), "{")
+	if err := h.policy(t.Context(), g.moveMain("old rules", map[string]string{ReleaseFile: old})); !errors.Is(err, ErrTrainMismatch) {
+		t.Fatalf("a file with hosts: %v", err)
 	}
 }
 
@@ -234,7 +314,7 @@ func TestReleaseSecondRepository(t *testing.T) {
 	if len(b.Train.Items) != 1 || !slices.Contains(b.Post, "ci:python") || !slices.ContainsFunc(b.Checks, func(c GateCheck) bool { return c.Name == "compatibility" }) {
 		t.Fatal(b)
 	}
-	for _, bad := range []func(*TrainHost){func(h *TrainHost) { h.Rules.Lane = "" }, func(h *TrainHost) { h.Name = "other" }, func(h *TrainHost) { h.Remote = "https://example.com/group/app" }, func(h *TrainHost) { h.Rules.Ancestors = []string{strings.Repeat("a", 40)} }} {
+	for _, bad := range []func(*TrainHost){func(h *TrainHost) { h.Rules.Lane = "" }, func(h *TrainHost) { h.Name = "" }, func(h *TrainHost) { h.Remote = "https://example.com/group/app" }, func(h *TrainHost) { h.Rules.Ancestors = []string{strings.Repeat("a", 40)} }} {
 		other := h
 		bad(&other)
 		if _, err := other.Assemble(t.Context(), g.items); err == nil {

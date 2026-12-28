@@ -23,9 +23,25 @@ const ReleaseFile = ".intelligence/release.json"
 // Only the ordinary land service can authorize a change to the setup file.
 const EnvironmentLandReason = "Changes to " + EnvironmentFile + " must land the ordinary way, without --train."
 
+// workflowFiles is where GitHub reads a repository's Actions workflows. The App that pushes releases may
+// not write there.
+const workflowFiles = ".github/workflows"
+
+const WorkflowLandReason = "Changes to " + workflowFiles + " must land the ordinary way, without --train."
+
+// IsWorkflowFile says whether path is GitHub's workflow folder or in it, in any case: some file systems
+// make no difference between them.
+func IsWorkflowFile(path string) bool {
+	top, rest, _ := strings.Cut(path, "/")
+	next, _, _ := strings.Cut(rest, "/")
+	return strings.EqualFold(top+"/"+next, workflowFiles)
+}
+
+// ReleaseRules are a repository's release policy. The file is public, so it names no host: the target
+// that the server and the host each pin does.
 type ReleaseRules struct {
 	Branch, Lane, Watch                     string
-	Hosts, Schema, Ancestors                []string
+	Schema, Ancestors                       []string
 	MigrationOrder                          string   // timestamp or timestamp-legacy
 	Migrations                              []string // literal roots containing timestamped SQL migrations
 	Preflight, Suite, Docker, Compatibility string
@@ -80,7 +96,7 @@ func (h TrainHost) env() []string {
 
 // Current verifies the actual target and protections on every observation.
 func (h TrainHost) Current(ctx context.Context) (string, error) {
-	if !filepath.IsAbs(h.Remote) || !filepath.IsAbs(h.Dir) || !ValidBranch(h.Rules.Branch) || h.Name == "" || !slices.Contains(h.Rules.Hosts, h.Name) {
+	if !filepath.IsAbs(h.Remote) || !filepath.IsAbs(h.Dir) || !ValidBranch(h.Rules.Branch) || h.Name == "" {
 		return "", errors.New("no authorized local release host or branch")
 	}
 	for _, key := range []string{"receive.denyNonFastForwards", "receive.denyDeletes", "core.bare"} {
@@ -147,7 +163,7 @@ func (h TrainHost) policyAt(ctx context.Context, repo, base string) error {
 		}
 		fields = append(fields, name)
 	}
-	for _, group := range [][]string{fields, r.CI, r.Post, r.Schema, r.Hosts} {
+	for _, group := range [][]string{fields, r.CI, r.Post, r.Schema} {
 		for _, v := range group {
 			if strings.TrimSpace(v) == "" {
 				return fmt.Errorf("%w: empty release rule", ErrTrainMismatch)
@@ -260,6 +276,9 @@ func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, [
 	}
 	if slices.Contains(files, EnvironmentFile) {
 		return nil, nil, fmt.Errorf("%w: train changes %s, which must land the ordinary way", ErrTrainMismatch, EnvironmentFile)
+	}
+	if slices.ContainsFunc(files, IsWorkflowFile) {
+		return nil, nil, fmt.Errorf("%w: train changes %s, which must land the ordinary way", ErrTrainMismatch, workflowFiles)
 	}
 	if len(files) == 0 {
 		return nil, nil, fmt.Errorf("%w: empty train", ErrTrainMismatch)

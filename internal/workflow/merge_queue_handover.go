@@ -242,6 +242,9 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 		if path == runner.EnvironmentFile {
 			return h, conflict("%s", runner.EnvironmentLandReason)
 		}
+		if runner.IsWorkflowFile(path) {
+			return h, conflict("%s", runner.WorkflowLandReason)
+		}
 	}
 	member := evidence(ctx).answers["member:"+r.ID]
 	if head := member.Head; head == "" || member.Result != "pass" {

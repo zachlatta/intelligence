@@ -56,10 +56,10 @@ type TrainGrant struct {
 	Expires   time.Time   `json:"expires"`
 }
 
+// The issuer gives the login for one push. Reading the repository needs none.
 // The issuer must return a single-repository credential owned by the
 // caller. It must never be a workflow run's credential.
 type TrainCredentials interface {
-	Read(context.Context, TrainTarget) (*TrainSecret, error)
 	Push(context.Context, TrainGrant) (*TrainSecret, error)
 }
 

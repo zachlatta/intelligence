@@ -198,6 +198,10 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
  VALUES($1,$2,'land','releasing',$3,'assembling',$4,$5)`, k.account, k.repo, a.host.Name, a.host.Rules.Lane, e.Now())
 		return err
 	})
+	if errors.Is(err, errBranchUnread) {
+		// That transaction is rolled back, so none is open while the broker reads the branch.
+		return e.advanceTrains(e.lookAtBranch(ctx, k, a), k, a)
+	}
 	if err != nil {
 		return err
 	}
@@ -292,6 +296,13 @@ func (e *Engine) assembleTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tr
 		// Refuse it alone: the changes behind it go on at the next pass.
 		return cancelTrainRequests(ctx, tx, e.Now(), "Its signed file list is too long for a release. Land the ordinary way.",
 			"account_id=$3 AND repo=$4 AND run_id=$5 AND handover IS NOT NULL", k.account, k.repo, items[0].RunID)
+	}
+	if a.signer != nil {
+		if why, err := branchLooked(ctx, t.ID); err != nil {
+			return err
+		} else if why != "" {
+			return t.step(ctx, tx, t.Phase, why, e.Now())
+		}
 	}
 	for _, it := range items[fits:] {
 		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET train_id=NULL,detail='This release is full. Waiting for the next release.'
