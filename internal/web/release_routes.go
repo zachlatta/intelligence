@@ -45,9 +45,10 @@ type ReleaseConfig struct {
 	Missing  []string                   // the names of RELEASE_ settings that are not there, or not right
 	// Proxies (RELEASE_TRUSTED_PROXIES) are the reverse proxies whose word that a host's connection is
 	// encrypted counts. Nil: none, so a release command is signed only on a connection with TLS here.
-	Proxies *gateway.Forwarders
-	Broker  workflow.ReleaseBroker // nil: every release is refused
-	GitHub  PublicGitHub
+	Proxies  *gateway.Forwarders
+	Broker   workflow.ReleaseBroker // nil: every release is refused
+	GitHub   PublicGitHub
+	Coalesce *workflow.CoalesceConfig // nil: start trains immediately without waiting
 }
 
 func (r ReleaseConfig) allSettings() []workflow.ReleaseSettings {
@@ -84,6 +85,7 @@ func (a *app) bindReleases(cfg Config) {
 	r := cfg.Releases
 	a.wf.ReleaseSetup = workflow.ReleaseSetup{Missing: r.Missing, Signs: a.signsFor}
 	a.wf.ReleaseBroker = r.Broker
+	a.wf.TrainCoalesce = r.Coalesce
 	all := r.allSettings()
 	if len(all) == 0 || len(r.Missing) > 0 {
 		return

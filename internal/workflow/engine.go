@@ -37,6 +37,9 @@ type Engine struct {
 	trains map[queueRepo]trainAuthority
 	// ReleaseSetup is what the server's settings say of releases, for /queue.
 	ReleaseSetup ReleaseSetup
+	// TrainCoalesce configures the short batching window before starting a new release train
+	// (merge_queue_coalesce.go). Nil starts trains immediately without waiting.
+	TrainCoalesce *CoalesceConfig
 	// MainTip reads a protected branch, to settle a release whose host went away; nil: none is settled.
 	MainTip MainTip
 	// Delivery reads what became of a failed delivery, for its run to finish on (release_finish.go).

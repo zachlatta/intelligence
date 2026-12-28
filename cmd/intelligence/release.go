@@ -339,7 +339,8 @@ func (c *serverRelease) addMembers(ctx context.Context, db *pgxpool.Pool) error 
 }
 
 func (c *serverRelease) config(brokerSocket string) web.ReleaseConfig {
-	out := web.ReleaseConfig{Settings: c.settings, Repos: c.repos, Missing: c.missing, Proxies: c.proxies}
+	coalesce := workflow.DefaultCoalesceConfig()
+	out := web.ReleaseConfig{Settings: c.settings, Repos: c.repos, Missing: c.missing, Proxies: c.proxies, Coalesce: &coalesce}
 	if brokerSocket != "" {
 		out.Broker = secretbroker.NewClient(brokerSocket)
 	}

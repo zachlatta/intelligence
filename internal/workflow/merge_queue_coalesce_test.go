@@ -180,3 +180,101 @@ func TestShouldCoalesceWaitingHandovers(t *testing.T) {
 	g.exec(`UPDATE repo_land_requests SET train_id = gen_random_uuid() WHERE run_id = $1`, r3)
 	check("two unassigned after one assigned", baseNow.Add(8*time.Second), DefaultCoalesceConfig(), true, 12*time.Second)
 }
+
+func TestAdvanceTrainsCoalescesWaitingHandovers(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("holds below target batch until max wait elapses", func(t *testing.T) {
+		t.Parallel()
+		g := releaseFixture(t, "true")
+		g.confirm()
+		baseNow := g.now.Truncate(time.Microsecond)
+		g.now = baseNow
+		cfg := DefaultCoalesceConfig()
+
+		r1 := g.add("first", "one.txt", "1\n")
+		g.hand(r1)
+
+		// 1 fresh handover at +5s: advanceTrains holds without creating a train.
+		g.now = baseNow.Add(5 * time.Second)
+		e := g.engine()
+		e.TrainCoalesce = &cfg
+		if err := e.advanceTrains(ctx, g.k, g.a); err != nil {
+			t.Fatalf("advanceTrains (+5s, 1 handover): %v", err)
+		}
+		if got := g.one(`SELECT count(*)::text FROM repo_merge_trains WHERE account_id=1 AND repo=$1`, g.k.repo); got != "0" {
+			t.Fatalf("expected 0 trains while coalescing 1 fresh handover, got %s", got)
+		}
+
+		// 2 fresh handovers at +10s: still below TargetMinBatch (3), still holds.
+		r2 := g.add("first", "two.txt", "2\n")
+		g.hand(r2)
+		g.now = baseNow.Add(10 * time.Second)
+		e = g.engine()
+		e.TrainCoalesce = &cfg
+		if err := e.advanceTrains(ctx, g.k, g.a); err != nil {
+			t.Fatalf("advanceTrains (+10s, 2 handovers): %v", err)
+		}
+		if got := g.one(`SELECT count(*)::text FROM repo_merge_trains WHERE account_id=1 AND repo=$1`, g.k.repo); got != "0" {
+			t.Fatalf("expected 0 trains while coalescing 2 fresh handovers, got %s", got)
+		}
+
+		// Once oldest handover reaches MaxWait (20s): dispatches immediately.
+		g.now = baseNow.Add(cfg.MaxWait)
+		e = g.engine()
+		e.TrainCoalesce = &cfg
+		if err := e.advanceTrains(ctx, g.k, g.a); err != nil {
+			t.Fatalf("advanceTrains (+MaxWait): %v", err)
+		}
+		if got := g.one(`SELECT release_phase FROM repo_merge_trains WHERE account_id=1 AND repo=$1`, g.k.repo); got != "assembling" {
+			t.Fatalf("expected assembling train after MaxWait, got %q", got)
+		}
+	})
+
+	t.Run("dispatches immediately once target batch size arrives", func(t *testing.T) {
+		t.Parallel()
+		g := releaseFixture(t, "true")
+		g.confirm()
+		baseNow := g.now.Truncate(time.Microsecond)
+		g.now = baseNow
+		cfg := DefaultCoalesceConfig()
+
+		g.hand(g.add("first", "a.txt", "a\n"))
+		g.hand(g.add("first", "b.txt", "b\n"))
+		g.hand(g.add("first", "c.txt", "c\n"))
+
+		g.now = baseNow.Add(2 * time.Second)
+		e := g.engine()
+		e.TrainCoalesce = &cfg
+		if err := e.advanceTrains(ctx, g.k, g.a); err != nil {
+			t.Fatalf("advanceTrains (3 handovers): %v", err)
+		}
+		if got := g.one(`SELECT release_phase FROM repo_merge_trains WHERE account_id=1 AND repo=$1`, g.k.repo); got != "assembling" {
+			t.Fatalf("expected assembling train at target min batch, got %q", got)
+		}
+	})
+
+	t.Run("dispatches immediately for solo or priority handover", func(t *testing.T) {
+		t.Parallel()
+		g := releaseFixture(t, "true")
+		g.confirm()
+		baseNow := g.now.Truncate(time.Microsecond)
+		g.now = baseNow
+		cfg := DefaultCoalesceConfig()
+
+		r1 := g.add("first", "urgent.txt", "u\n")
+		g.hand(r1)
+		g.exec(`INSERT INTO repo_queue_items (run_id, account_id, repo, priority_rank, updated_at) VALUES ($1, 1, $2, 1, $3)`, r1, g.k.repo, baseNow)
+
+		g.now = baseNow.Add(1 * time.Second)
+		e := g.engine()
+		e.TrainCoalesce = &cfg
+		if err := e.advanceTrains(ctx, g.k, g.a); err != nil {
+			t.Fatalf("advanceTrains (priority): %v", err)
+		}
+		if got := g.one(`SELECT release_phase FROM repo_merge_trains WHERE account_id=1 AND repo=$1`, g.k.repo); got != "assembling" {
+			t.Fatalf("expected assembling train for prioritized handover, got %q", got)
+		}
+	})
+}

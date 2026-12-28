@@ -190,6 +190,11 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_requests WHERE account_id=$1 AND repo=$2 AND status='landing' AND handover IS NOT NULL AND train_id IS NULL)`, k.account, k.repo).Scan(&waiting); err != nil || !waiting {
 			return err
 		}
+		if e.TrainCoalesce != nil {
+			if wait, _, err := e.shouldCoalesceWaitingHandovers(ctx, tx, k, *e.TrainCoalesce); err != nil || wait {
+				return err
+			}
+		}
 		a, found, err := e.onlineHost(ctx, tx, k, a)
 		if err != nil || !found {
 			return err
