@@ -14,5 +14,8 @@
 *.keystore
 *.jks
 /node_modules/
+# Built on demand by `make build-web` (`scripts/bun scripts/build-web.mjs`).
+/internal/web/dist/*
+!/internal/web/dist/.gitignore
 # Python bytecode
 __pycache__/

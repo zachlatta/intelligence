@@ -145,7 +145,11 @@ func Run(ctx context.Context, o Options) ([]Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []Result{base, private, whatsNew, migrations, checkBundle(ctx, o, changed), busybox}, nil
+	bundle, err := checkBundle(ctx, g, o, changed)
+	if err != nil {
+		return nil, err
+	}
+	return []Result{base, private, whatsNew, migrations, bundle, busybox}, nil
 }
 
 // fetchTimeout bounds the base's fetch: preflight runs in seconds, offline too.
@@ -562,7 +566,7 @@ func commitMessage(s string) string {
 
 const (
 	whatsNewDir = "internal/whatsnew"
-	entriesPath = whatsNewDir + "/" + notes.ListFile // the older entries, one list, which still takes new ones
+	entriesPath = whatsNewDir + "/" + notes.ListFile // legacy list, frozen: new notes belong in notesDir
 	notesDir    = whatsNewDir + "/" + notes.Dir      // a file for each entry: the form for a new one
 	mediaDir    = whatsNewDir + "/media"
 	maxMedia    = 1536 << 10 // internal/whatsnew's limit on a demo: every one is built into the binary
@@ -606,6 +610,15 @@ const shotFix = "capture a real one from a local instance with throwaway data: "
 
 func checkWhatsNew(g gitRunner, o Options, mergeBase string, changed []string, messages []message) (Result, error) {
 	res := Result{Check: CheckWhatsNew}
+	if slices.Contains(changed, entriesPath) {
+		res.Problems = append(res.Problems, Problem{
+			Check:  CheckWhatsNew,
+			Where:  entriesPath,
+			Reason: "legacy " + entriesPath + " is frozen; do not add, edit or remove entries there",
+			Fix:    "restore " + entriesPath + " (`git checkout " + o.Base + " -- " + entriesPath + "`) and put new release notes in " + notesDir + "/<id>.json instead.",
+		})
+		return finish(res), nil
+	}
 	before, err := entriesAt(g, mergeBase)
 	if err != nil {
 		return res, err
@@ -624,10 +637,6 @@ func checkWhatsNew(g gitRunner, o Options, mergeBase string, changed []string, m
 	var added []string
 	for _, e := range entries {
 		now[e.ID] = true
-		if !before[e.ID] {
-			added = append(added, e.ID)
-			res.Problems = append(res.Problems, demoProblems(o, entriesPath+" ("+e.ID+")", e.Media)...)
-		}
 	}
 	files, bad, err := notes.ReadDir(os.DirFS(filepath.Join(o.Root, filepath.FromSlash(whatsNewDir))), now)
 	if err != nil {
@@ -852,16 +861,39 @@ func checkMigrations(g gitRunner, o Options, mergeBase string) (Result, error) {
 
 // The bundle check.
 
-// bundleInputs are the paths whose change can make internal/web/dist stale.
+const (
+	distDir       = "internal/web/dist"
+	distGitignore = distDir + "/.gitignore"
+)
+
+// bundleInput reports whether p affects the generated browser bundles.
 func bundleInput(p string) bool {
-	return strings.HasPrefix(p, "internal/web/ts/") || strings.HasPrefix(p, "internal/web/dist/") ||
+	return strings.HasPrefix(p, "internal/web/ts/") ||
 		p == "scripts/build-web.mjs" || p == ".bun-version" || p == "package.json" || p == "bun.lock"
 }
 
-var bundleProblem = regexp.MustCompile(`^(stale|missing|orphaned|unexpected) `)
+var bundleProblem = regexp.MustCompile(`^(stale|missing|orphaned|unexpected|failed) `)
 
-func checkBundle(ctx context.Context, o Options, changed []string) Result {
+func checkBundle(ctx context.Context, g gitRunner, o Options, changed []string) (Result, error) {
 	res := Result{Check: CheckBundle}
+	tracked, err := g.run("ls-files", "-z", "--", distDir)
+	if err != nil {
+		return res, err
+	}
+	for _, p := range splitZ(tracked) {
+		if p == distGitignore {
+			continue
+		}
+		res.Problems = append(res.Problems, Problem{
+			Check:  CheckBundle,
+			Where:  p,
+			Reason: "generated web bundle is tracked in Git; internal/web/dist/ is built on demand, not committed",
+			Fix:    "untrack it with `git rm --cached " + p + "` (make build-web generates internal/web/dist/ on demand).",
+		})
+	}
+	if len(res.Problems) > 0 {
+		return finish(res), nil
+	}
 	touched := false
 	for _, p := range changed {
 		if bundleInput(p) {
@@ -871,26 +903,26 @@ func checkBundle(ctx context.Context, o Options, changed []string) Result {
 	}
 	if !touched {
 		res.Status, res.Note = Skip, "no browser script sources changed"
-		return res
+		return res, nil
 	}
 	bun := o.Bun
 	if bun == "" {
 		bun = filepath.Join(o.Root, "scripts", "bun") // the pinned one, or none
 	}
 	if bun == "-" {
-		res.Status, res.Note = Skip, "browser script sources changed, but there is no Bun here; CI's make check-web-dist checks it"
-		return res
+		res.Status, res.Note = Skip, "browser script sources changed, but there is no Bun here; CI's make build-web checks it"
+		return res, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute) // the first run may fetch Bun
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bun, "scripts/build-web.mjs", "--check")
+	cmd := exec.CommandContext(ctx, bun, "scripts/build-web.mjs", "--dry-run")
 	cmd.Dir = o.Root
 	out, err := cmd.CombinedOutput()
 	if err == nil {
-		res.Status, res.Note = OK, "internal/web/dist matches a fresh build"
-		return res
+		res.Status, res.Note = OK, "internal/web/ts bundles cleanly"
+		return res, nil
 	}
-	fix := "run `make build-web` and commit internal/web/dist/ with the change to internal/web/ts/."
+	fix := "fix the browser bundle error and run `make build-web` to verify."
 	var other []string
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	for sc.Scan() {
@@ -907,9 +939,9 @@ func checkBundle(ctx context.Context, o Options, changed []string) Result {
 			other = other[len(other)-20:]
 		}
 		res.Problems = append(res.Problems, Problem{Check: CheckBundle, Where: "internal/web/dist/",
-			Reason: "bun scripts/build-web.mjs --check failed (" + err.Error() + "): " + strings.Join(other, " / "), Fix: fix})
+			Reason: "bun scripts/build-web.mjs --dry-run failed (" + err.Error() + "): " + strings.Join(other, " / "), Fix: fix})
 	}
-	return finish(res)
+	return finish(res), nil
 }
 
 // Git.

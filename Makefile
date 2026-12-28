@@ -1,4 +1,4 @@
-.PHONY: test-static test-host lint-tests
+.PHONY: build test-static test-host test-affected lint-tests
 .PHONY: test test-suite test-checks test-go test-full test-pkg test-line whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
@@ -64,16 +64,27 @@ BUN := scripts/bun
 # installs. INTELLIGENCE_NO_BUN=1 leaves out the type check and the tests that run under Bun: a stage
 # or machine that cannot have it says so itself.
 WEB_DEPS := $(if $(INTELLIGENCE_NO_BUN),,node_modules/.installed)
+# internal/web/dist/ is git-ignored and built on demand before Go compiles or tests embed it.
+# Guarded on scripts/build-web.mjs so isolated Makefile tests without web sources skip it.
+WEB_DIST_SRCS := $(if $(wildcard scripts/build-web.mjs),scripts/build-web.mjs .bun-version $(shell find internal/web/ts -type f 2>/dev/null))
+WEB_DIST := $(if $(INTELLIGENCE_NO_BUN),,$(if $(wildcard scripts/build-web.mjs),internal/web/dist/.built))
+
+internal/web/dist/.built: $(WEB_DIST_SRCS) node_modules/.installed
+	$(BUN) scripts/build-web.mjs
+	@touch $@
 
 # The suite first: with one job, make takes them in this order.
 test-suite: test-go test-checks
 
 # Preflight runs lint-go. Keep the same lint-tagged tests as lint.
-test-static: typecheck-if-available fmt-vet lint-tests
+test-static: $(WEB_DIST) typecheck-if-available fmt-vet lint-tests
 
 test-host: override GO_TEST_P := 1
-test-host:
+test-host: $(WEB_DIST)
 	@$(GO_TEST_ENV) go run ./cmd/testgate $(GO_TEST_FLAGS)
+
+test-affected: $(WEB_DIST)
+	@$(GO_TEST_ENV) go run ./cmd/testgate -affected $(GO_TEST_FLAGS)
 
 test-checks: typecheck-if-available
 	scripts/skip-unchanged fmt-vet ':(glob)**/*.go' go.mod go.sum Makefile scripts/gofmt-check -- $(MAKE) --no-print-directory fmt-vet
@@ -83,7 +94,7 @@ test-checks: typecheck-if-available
 # merges per-group -test.testlogfile outputs so Go's test cache hits cleanly on repeated make test).
 WEB_GROUPS := $(if $(TEST_CPUS),1,$(shell if [ "$(GO_TEST_PARALLEL)" -ge 8 ] 2>/dev/null; then echo 2; else echo 1; fi))
 
-test-go: $(WEB_DEPS)
+test-go: $(WEB_DEPS) $(WEB_DIST)
 	@if [ -n "$$TEST_DATABASE_URL" ]; then \
 		INTELLIGENCE_WEB_GROUPS=$${INTELLIGENCE_WEB_GROUPS:-$(WEB_GROUPS)} $(GO_TEST_ENV) $(TEST_SHARD_CMD) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
 	else \
@@ -94,7 +105,7 @@ test-go: $(WEB_DEPS)
 # Makefile or scripts/gofmt-check changed since they last passed (scripts/skip-unchanged): their
 # 0.7 s is mostly loading packages, even when go vet's own cache hits. gofmt reads the Go files Git
 # tracks or would add, the ones that key the skip, so a file in an ignored folder fails nothing.
-fmt-vet:
+fmt-vet: $(WEB_DIST)
 	@scripts/gofmt-check
 	go vet ./...
 
@@ -108,8 +119,10 @@ test-full:
 # Docker test stage), then the Go strictness wall (lint-go). The repo-wide
 # checks are skipped when the tree's bytes, HEAD, origin/main and the index match a passing run
 # (scripts/skip-unchanged), not only when Go's mtime-keyed test cache says so.
-lint: lint-tests
+lint: $(WEB_DIST) lint-tests
 	@$(MAKE) --no-print-directory lint-go
+
+lint-tests: $(WEB_DIST)
 
 lint-tests:
 	scripts/skip-unchanged lint --tree -- env $(GO_TEST_ENV) go test -tags=lint $(LINT_FLAGS) -skip= -list= -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest ./internal/preflight
@@ -124,7 +137,7 @@ lint-tests:
 GO_TOOL := go tool -modfile=tools/go.mod
 NILAWAY_FLAGS = -include-pkgs=$(shell go list -m) -exclude-test-files
 
-lint-go:
+lint-go: $(WEB_DIST)
 	$(GO_TOOL) golangci-lint run ./...
 	go vet -vettool="$$($(GO_TOOL) -n nilaway)" $(NILAWAY_FLAGS) ./...
 
@@ -132,7 +145,7 @@ lint-go:
 # It needs one of the host's two slots, not the full-suite lock, unless PKG names every package.
 # Explicit flags take precedence over the package wrapper's GOFLAGS.
 test-pkg: override GO_TEST_P := 2
-test-pkg: $(if $(filter ./internal/web ./internal/web/ ./internal/web/...,$(PKG)),$(WEB_DEPS))
+test-pkg: $(WEB_DIST) $(if $(filter ./internal/web ./internal/web/ ./internal/web/...,$(PKG)),$(WEB_DEPS))
 	@test -n "$(PKG)" || { echo "usage: make test-pkg PKG=./internal/whatsnew"; exit 1; }
 	scripts/with-test-postgres --package env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) "$(PKG)"
 
@@ -144,7 +157,7 @@ test-line:
 # on its own test database, signed in, host-1 reporting, plus the rows in SEED (a SQL file), with
 # PAGE loaded in headless Chromium (uv + Playwright, as the browser tests use) and saved as a PNG
 # under 1.5 MiB. SELECTOR crops to one element; WIDTH and HEIGHT size the viewport (1000x760).
-whatsnew-shot:
+whatsnew-shot: $(WEB_DIST)
 	@test -n "$(PAGE)" && test -n "$(OUT)" || { echo "usage: make whatsnew-shot PAGE=/whats-new OUT=internal/whatsnew/media/<id>.png [SELECTOR='#id'] [FILL='words'] [CLICK='#id'] [SEED=rows.sql] [WIDTH=1000] [HEIGHT=760] [SCHEME=light|dark] [TOUCH=1]"; exit 1; }
 	scripts/with-test-postgres --package env WHATSNEW_SHOT_PAGE='$(PAGE)' WHATSNEW_SHOT_OUT='$(abspath $(OUT))' \
 		WHATSNEW_SHOT_SELECTOR='$(SELECTOR)' WHATSNEW_SHOT_FILL='$(FILL)' WHATSNEW_SHOT_CLICK='$(CLICK)' WHATSNEW_SHOT_SEED='$(if $(SEED),$(abspath $(SEED)))' \
@@ -156,7 +169,7 @@ whatsnew-shot:
 # (origin/main..HEAD) and working tree: private strings, a missing What's New entry, migration
 # order and bundle drift (internal/preflight), then the Go strictness wall (lint-go: about 2s warm).
 # Run it before handing off. Gates and the commit hooks run scripts/preflight alone.
-preflight:
+preflight: $(WEB_DIST)
 	@scripts/preflight
 	@$(MAKE) --no-print-directory lint-go
 
@@ -185,6 +198,7 @@ typecheck-baseline: node_modules/.installed
 # A land runs it in a scratch checkout with nothing installed (.intelligence/landing.txt).
 build-web: node_modules/.installed
 	$(BUN) scripts/build-web.mjs
+	@touch internal/web/dist/.built
 
 check-web-dist: node_modules/.installed
 	$(BUN) scripts/build-web.mjs --check
@@ -211,7 +225,10 @@ typecheck-if-available: $(WEB_DEPS)
 		echo "typecheck skipped: INTELLIGENCE_NO_BUN is set (CI and the image build run it)"; \
 	fi
 
-run:
+build: $(WEB_DIST)
+	go build ./cmd/intelligence
+
+run: $(WEB_DIST)
 	go run ./cmd/intelligence
 
 docker:

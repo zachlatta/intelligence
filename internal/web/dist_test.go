@@ -8,9 +8,9 @@ import (
 	"testing"
 )
 
-// TestWebDistMatchesTS checks that every TypeScript entry in internal/web/ts has a committed
+// TestWebDistMatchesTS checks that every TypeScript entry in internal/web/ts has a built
 // IIFE bundle in internal/web/dist with the same base name (a React app in ts/*.tsx, a style sheet too), no orphaned dist bundles remain, and
-// (unless INTELLIGENCE_NO_BUN is set) the committed dist/ bytes match `scripts/build-web.mjs --check`.
+// (unless INTELLIGENCE_NO_BUN is set) the built dist/ bytes match `scripts/build-web.mjs --check`.
 func TestWebDistMatchesTS(t *testing.T) {
 	t.Parallel()
 
@@ -64,6 +64,9 @@ func TestWebDistMatchesTS(t *testing.T) {
 	}
 	for _, p := range distFiles {
 		base := filepath.Base(p)
+		if strings.HasPrefix(base, ".") {
+			continue
+		}
 		if !wantDist[base] {
 			t.Errorf("orphaned bundle internal/web/dist/%s has no matching internal/web/ts/*.ts or *.tsx source", base)
 		}

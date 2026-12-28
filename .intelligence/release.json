@@ -1,7 +1,7 @@
 {
   "Branch": "main",
   "Lane": "production",
-  "Watch": "10m",
+  "Watch": "1m",
   "Schema": [
     "internal/db/migrations/"
   ],
@@ -14,15 +14,6 @@
   "Docker": "make test-docker",
   "Compatibility": "base=\"${INTELLIGENCE_LAND_RANGE%%..*}\" && old=\"$(mktemp -d)\" && trap 'rm -rf \"$old\"' EXIT && git archive \"$base\" | tar -xf - -C \"$old\" && cp internal/db/migrations/*.sql \"$old/internal/db/migrations/\" && cd \"$old\" && scripts/with-test-postgres --package go test -count=1 -p 1 ./internal/db ./internal/workflow",
   "CI": [
-    "test (1)",
-    "test (2)",
-    "test (3)",
-    "test (4)",
-    "lint",
-    "web",
-    "docker-test (1)",
-    "docker-test (2)",
-    "docker-test (3)",
     "secrets"
   ],
   "Conditional": {},

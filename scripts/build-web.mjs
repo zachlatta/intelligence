@@ -5,6 +5,7 @@
 //
 //   scripts/bun scripts/build-web.mjs           build and write internal/web/dist/
 //   scripts/bun scripts/build-web.mjs --check   fail if internal/web/dist/ differs from a fresh build
+//   scripts/bun scripts/build-web.mjs --dry-run verify every entry builds without writing to disk
 //
 // Minification stays off for the plain scripts so Go source-text tests against the served bundles
 // keep passing. Tailwind runs as its own JavaScript compiler (the tailwindcss package), with no
@@ -38,6 +39,7 @@ if (Bun.version !== pinnedBun) {
 const srcDir = join("internal", "web", "ts");
 const distDir = join("internal", "web", "dist");
 const checkOnly = process.argv.includes("--check");
+const dryRun = process.argv.includes("--dry-run");
 
 const entries = readdirSync(srcDir)
   .filter((name) => name.endsWith(".ts") && !name.endsWith(".d.ts") && !name.endsWith(".test.ts"))
@@ -116,6 +118,11 @@ async function appStyles(app) {
     },
   });
   return compiler.build([...words].sort());
+}
+
+if (dryRun) {
+  console.log(`build-web: ok (${built.size} files built, dry run)`);
+  process.exit(0);
 }
 
 if (checkOnly) {

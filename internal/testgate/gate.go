@@ -37,8 +37,8 @@ var webTests = []string{
 
 var dockerTests = []string{
 	"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerRemovesOnlyAnUnusedImage",
-	"TestDockerPostgresNeedsEachCapability", "TestEnvironmentOnDocker", "TestTryOnDocker", "TestSavedSetupOnDocker",
-	"TestOwnChecksOnDocker",
+	"TestDockerPostgresNeedsEachCapability", "TestEnvironmentOnDocker", "TestEnvironmentRestartBeforeUpdateOnDocker",
+	"TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker",
 }
 
 // Run from the checkout root with the Go flags shared by the Makefile's test targets.

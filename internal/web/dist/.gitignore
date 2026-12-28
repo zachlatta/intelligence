@@ -1,0 +1,4 @@
+# Built on demand by `make build-web` (`scripts/bun scripts/build-web.mjs`).
+# Tracked only so internal/web/dist/ exists on fresh checkouts.
+*
+!.gitignore

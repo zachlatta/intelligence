@@ -276,7 +276,7 @@ func TestWhatsNewPassesWithEntryTrailerOrInvisibleChange(t *testing.T) {
 	t.Run("entry", func(t *testing.T) {
 		r := newRepo(t)
 		r.write("internal/web/index.html", "<p>home</p>\n<button>New</button>\n")
-		r.write("internal/whatsnew/entries.json", `[{"id":"new-button","media":"new-button.png"},{"id":"first"}]`+"\n")
+		r.write("internal/whatsnew/entries/new-button.json", noteJSON("new-button"))
 		r.write("internal/whatsnew/media/new-button.png", "\x89PNG\r\n\x1a\n")
 		r.commit("add a button")
 		wantOK(t, run(t, r.opts()), CheckWhatsNew)
@@ -320,30 +320,59 @@ func TestWhatsNewFlagsChangedWebImage(t *testing.T) {
 	wantProblem(t, run(t, r.opts()), CheckWhatsNew, "internal/web/icon.svg", "no new What's New entry")
 }
 
+// Legacy entries.json is frozen: adding, editing or removing entries there is rejected.
+func TestWhatsNewRejectsFrozenEntriesJSON(t *testing.T) {
+	t.Run("add entry to entries.json", func(t *testing.T) {
+		r := newRepo(t)
+		r.write("internal/web/index.html", "<p>home</p>\n<button>New</button>\n")
+		r.write("internal/whatsnew/entries.json", `[{"id":"new-button","media":"new-button.png"},{"id":"first"}]`+"\n")
+		r.write("internal/whatsnew/media/new-button.png", "\x89PNG\r\n\x1a\n")
+		r.commit("add a button")
+		p := wantProblem(t, run(t, r.opts()), CheckWhatsNew, "internal/whatsnew/entries.json", "frozen")
+		if !strings.Contains(p.Fix, "internal/whatsnew/entries/<id>.json") {
+			t.Errorf("fix %q should direct new entries to internal/whatsnew/entries/<id>.json", p.Fix)
+		}
+	})
+	t.Run("modify entry in entries.json", func(t *testing.T) {
+		r := newRepo(t)
+		r.write("internal/whatsnew/entries.json", `[{"id":"first","title":"Edited"}]`+"\n")
+		r.commit("edit legacy entry")
+		wantProblem(t, run(t, r.opts()), CheckWhatsNew, "internal/whatsnew/entries.json", "frozen")
+	})
+	t.Run("remove entry from entries.json", func(t *testing.T) {
+		r := newRepo(t)
+		r.write("internal/whatsnew/entries.json", "[]\n")
+		r.commit("clear legacy entries")
+		wantProblem(t, run(t, r.opts()), CheckWhatsNew, "internal/whatsnew/entries.json", "frozen")
+	})
+}
+
 // A new entry needs its demo in the same change: a missing or oversized one is sent back at review.
 func TestWhatsNewFlagsNewEntryWithoutItsDemo(t *testing.T) {
+	const file = "internal/whatsnew/entries/new-button.json"
+	good := noteJSON("new-button")
 	t.Run("no media named", func(t *testing.T) {
 		r := newRepo(t)
 		r.write("internal/web/index.html", "<p>home</p>\n<button>New</button>\n")
-		r.write("internal/whatsnew/entries.json", `[{"id":"new-button"},{"id":"first"}]`+"\n")
+		r.write(file, strings.Replace(good, `"new-button.png"`, `""`, 1))
 		r.commit("add a button")
-		p := wantProblem(t, run(t, r.opts()), CheckWhatsNew, "new-button", "no demo")
+		p := wantProblem(t, run(t, r.opts()), CheckWhatsNew, file, "no demo")
 		if !strings.Contains(p.Fix, "make whatsnew-shot") {
 			t.Errorf("fix %q should name make whatsnew-shot", p.Fix)
 		}
 	})
 	t.Run("media missing", func(t *testing.T) {
 		r := newRepo(t)
-		r.write("internal/whatsnew/entries.json", `[{"id":"new-button","media":"new-button.png"},{"id":"first"}]`+"\n")
+		r.write(file, good)
 		r.commit("add a button")
-		wantProblem(t, run(t, r.opts()), CheckWhatsNew, "new-button", "not in internal/whatsnew/media")
+		wantProblem(t, run(t, r.opts()), CheckWhatsNew, file, "not in internal/whatsnew/media")
 	})
 	t.Run("media too large", func(t *testing.T) {
 		r := newRepo(t)
-		r.write("internal/whatsnew/entries.json", `[{"id":"new-button","media":"new-button.png"},{"id":"first"}]`+"\n")
+		r.write(file, good)
 		r.write("internal/whatsnew/media/new-button.png", strings.Repeat("x", 1536<<10+1))
 		r.commit("add a button")
-		wantProblem(t, run(t, r.opts()), CheckWhatsNew, "new-button", "over 1.5 MiB")
+		wantProblem(t, run(t, r.opts()), CheckWhatsNew, file, "over 1.5 MiB")
 	})
 }
 
@@ -352,7 +381,7 @@ func noteJSON(id string) string {
 	return `{"id":"` + id + `","released":"2026-01-02","title":"Title","summary":"Summary.","media":"` + id + `.png","mediaAlt":"Alt"}` + "\n"
 }
 
-// A release note in a file of its own counts as one in entries.json does.
+// A release note in a file of its own satisfies CheckWhatsNew.
 func TestWhatsNewTakesANoteInItsOwnFile(t *testing.T) {
 	button := func(r *repo) { r.write("internal/web/index.html", "<p>home</p>\n<button>New</button>\n") }
 	t.Run("new note", func(t *testing.T) {
@@ -368,21 +397,7 @@ func TestWhatsNewTakesANoteInItsOwnFile(t *testing.T) {
 			t.Errorf("note %q", c.Note)
 		}
 	})
-	t.Run("one in each form", func(t *testing.T) {
-		r := newRepo(t)
-		button(r)
-		r.write("internal/whatsnew/entries.json", `[{"id":"old-way","media":"old-way.png"},{"id":"first"}]`+"\n")
-		r.write("internal/whatsnew/media/old-way.png", "x")
-		r.write("internal/whatsnew/entries/new-way.json", noteJSON("new-way"))
-		r.write("internal/whatsnew/media/new-way.png", "x")
-		r.commit("add two features")
-		res := run(t, r.opts())
-		wantOK(t, res, CheckWhatsNew)
-		if c := check(t, res, CheckWhatsNew); c.Note != "adds entry old-way, new-way" {
-			t.Errorf("note %q", c.Note)
-		}
-	})
-	t.Run("a released note, edited or moved to a file of its own, is not a new one", func(t *testing.T) {
+	t.Run("a released note edited in place is not a new one", func(t *testing.T) {
 		r := newRepo(t)
 		r.git("checkout", "-q", "main")
 		r.write("internal/whatsnew/entries/landed.json", noteJSON("landed"))
@@ -392,10 +407,7 @@ func TestWhatsNewTakesANoteInItsOwnFile(t *testing.T) {
 		r.git("checkout", "-q", "-B", "feature")
 		button(r)
 		r.write("internal/whatsnew/entries/landed.json", strings.Replace(noteJSON("landed"), "Title", "Better title", 1))
-		r.write("internal/whatsnew/entries.json", "[]\n")
-		r.write("internal/whatsnew/entries/first.json", noteJSON("first"))
-		r.write("internal/whatsnew/media/first.png", "x")
-		r.commit("edit one note and move another")
+		r.commit("edit one note")
 		wantProblem(t, run(t, r.opts()), CheckWhatsNew, "internal/web/index.html", "no new What's New entry")
 	})
 }
@@ -466,7 +478,7 @@ func TestWhatsNewFlagsABadNoteFile(t *testing.T) {
 }
 
 // A note that is gone takes who had seen it along at the next deploy: that is allowed (a feature is
-// taken out), but said, whichever form the note had.
+// taken out), but said.
 func TestWhatsNewWarnsOfARemovedNote(t *testing.T) {
 	r := newRepo(t)
 	r.git("checkout", "-q", "main")
@@ -476,11 +488,10 @@ func TestWhatsNewWarnsOfARemovedNote(t *testing.T) {
 	r.git("update-ref", "refs/remotes/origin/main", "HEAD")
 	r.git("checkout", "-q", "-B", "feature")
 	r.git("rm", "-q", "internal/whatsnew/entries/landed.json")
-	r.write("internal/whatsnew/entries.json", "[]\n")
-	r.commit("take two features out")
+	r.commit("take a feature out")
 	c := check(t, run(t, r.opts()), CheckWhatsNew)
-	if c.Status != Warn || !strings.Contains(c.Note, "first, landed") || !strings.Contains(c.Note, "who had seen") {
-		t.Errorf("got %s %q, want a warning that names both notes", c.Status, c.Note)
+	if c.Status != Warn || !strings.Contains(c.Note, "landed") || !strings.Contains(c.Note, "who had seen") {
+		t.Errorf("got %s %q, want a warning that names the removed note", c.Status, c.Note)
 	}
 }
 
@@ -547,20 +558,47 @@ func fakeBun(t *testing.T, code int, output string) (path, marker string) {
 	return path, marker
 }
 
-func TestBundleFlagsDrift(t *testing.T) {
-	r := newRepo(t)
-	r.write("internal/web/ts/nav.ts", "export const x = 1;\n")
-	r.commit("change nav\n\nWhat's-New: none")
-	o := r.opts()
-	var marker string
-	o.Bun, marker = fakeBun(t, 1, "stale internal/web/dist/nav.js")
-	p := wantProblem(t, run(t, o), CheckBundle, "internal/web/dist", "stale internal/web/dist/nav.js")
-	if !strings.Contains(p.Fix, "make build-web") {
-		t.Errorf("fix %q should say make build-web", p.Fix)
-	}
-	if b, _ := os.ReadFile(marker); !strings.Contains(string(b), "scripts/build-web.mjs --check") {
-		t.Errorf("bun ran with %q, want scripts/build-web.mjs --check", b)
-	}
+func TestBundleFlagsBuildFailureAndTrackedDist(t *testing.T) {
+	t.Run("build error", func(t *testing.T) {
+		r := newRepo(t)
+		r.write("internal/web/ts/nav.ts", "export const x = 1;\n")
+		r.commit("change nav\n\nWhat's-New: none")
+		o := r.opts()
+		var marker string
+		o.Bun, marker = fakeBun(t, 1, "failed to build internal/web/ts/nav.ts")
+		p := wantProblem(t, run(t, o), CheckBundle, "internal/web/dist", "failed to build internal/web/ts/nav.ts")
+		if !strings.Contains(p.Fix, "make build-web") {
+			t.Errorf("fix %q should say make build-web", p.Fix)
+		}
+		if b, _ := os.ReadFile(marker); !strings.Contains(string(b), "scripts/build-web.mjs --dry-run") {
+			t.Errorf("bun ran with %q, want scripts/build-web.mjs --dry-run", b)
+		}
+	})
+	t.Run("tracked generated bundle is rejected", func(t *testing.T) {
+		r := newRepo(t)
+		r.write("internal/web/dist/nav.js", "(() => {})();\n")
+		r.commit("commit generated dist")
+		o := r.opts()
+		o.Bun, _ = fakeBun(t, 0, "ok")
+		p := wantProblem(t, run(t, o), CheckBundle, "internal/web/dist/nav.js", "built on demand")
+		if !strings.Contains(p.Fix, "git rm --cached") {
+			t.Errorf("fix %q should tell author to untrack generated bundle", p.Fix)
+		}
+	})
+	t.Run("dist .gitignore alone is allowed", func(t *testing.T) {
+		r := newRepo(t)
+		r.write("internal/web/dist/.gitignore", "*\n!.gitignore\n")
+		r.commit("keep dist dir")
+		o := r.opts()
+		var marker string
+		o.Bun, marker = fakeBun(t, 1, "should not run")
+		if c := check(t, run(t, o), CheckBundle); c.Status != Skip {
+			t.Errorf("bundle status %s, want skip when only dist/.gitignore changed: %+v", c.Status, c)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Error("bun ran although only dist/.gitignore changed")
+		}
+	})
 }
 
 func TestBundlePassesFreshBuildAndSkipsUntouched(t *testing.T) {

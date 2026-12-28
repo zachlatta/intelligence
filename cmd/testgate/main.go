@@ -8,7 +8,24 @@ import (
 )
 
 func main() {
-	if err := testgate.Run(os.Args[1:]); err != nil {
+	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "-affected", "--affected":
+			if err := testgate.RunAffected(args[1:]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "-list-affected", "--list-affected":
+			pkgs, _, _ := testgate.ListAffected()
+			for _, p := range pkgs {
+				fmt.Println(p)
+			}
+			return
+		}
+	}
+	if err := testgate.Run(args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

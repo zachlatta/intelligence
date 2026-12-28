@@ -1,6 +1,14 @@
 # Agent instructions
 
-Read `README.md` first.
+Read `README.md` first (it links to the per-subsystem docs under `docs/`).
+
+## Documentation (anti-magnet rule)
+
+- **Do NOT edit `README.md` or `AGENTS.md` on routine changes.** Both are shared-file magnets that
+  create merge conflicts across parallel runs. Update the relevant per-subsystem file under
+  `docs/<topic>.md` instead (see the table of contents in `README.md`).
+- Only edit `README.md` when adding a new top-level subsystem doc or changing the overview, and
+  only edit `AGENTS.md` when repo-wide agent rules themselves change.
 
 ## Code
 
@@ -43,13 +51,21 @@ Read `README.md` first.
   `-run` can run directly while iterating. Do not run 10–20x repeat loops over a whole package to
   check for flakes: run `-run='^TestName$' -count=3` on the changed test instead.
 - Run `make preflight` before you hand off (end a step, ask for review, push), and fix everything it
-  reports: private strings in any outgoing commit, a missing What's New entry, a migration ordered
-  before ones on `origin/main`, a stale `internal/web/dist`, a GNU-only option added to a shell
-  script a test runs, then any `make lint-go` finding. It
+  reports: private strings in any outgoing commit, a missing What's New entry (or any edit to the
+  frozen legacy `internal/whatsnew/entries.json`), a migration ordered before ones on
+  `origin/main`, a tracked generated file under `internal/web/dist/` or a broken browser bundle
+  build, a GNU-only option added to a shell script a test runs, then any `make lint-go` finding. It
   takes seconds. Each problem names the file, the reason and the fix. A run's first gate runs its
   mechanical checks too (`intelligence workflow next`) and sends back what fails before any model
-  review. Workflow worktrees run its private
-  check as a commit hook (`.githooks`); elsewhere, `make hooks` installs it.
+  review. Workflow worktrees run its private check as a commit hook (`.githooks`); elsewhere,
+  `make hooks` installs it.
+- `internal/web/dist/` is **not committed** (git-ignored except `.gitignore`) and is built on demand
+  from `internal/web/ts/` by `make build-web` (`scripts/bun scripts/build-web.mjs`). The `Makefile`
+  Go targets (`build`, `test`, `test-static`, `test-host`, `test-affected`, `test-pkg`, `lint`,
+  `preflight`, `run`) automatically ensure `internal/web/dist/` is built before invoking Go.
+- `make test-affected` (`cmd/testgate -affected`) runs only Go packages affected by your diff plus
+  their reverse dependents, falling back to `./...` on `go.mod`, `go.sum`, `Dockerfile`,
+  `Makefile`, `internal/db/migrations/` or an unresolvable diff.
 - Keep `main` deployable: every push to `main` deploys to production.
 - The production image build runs no tests. It type-checks, checks `internal/web/dist` and compiles
   every release binary; any of those failing means nothing deploys. CI is for information: no push,
@@ -93,8 +109,8 @@ All app state is readable with a read-only SQL query (`/api/sql`). So:
 Every change that ships a feature people can see in Intelligence adds an entry in the same change,
 as a file of its own, `internal/whatsnew/entries/<id>.json`: a new page, tab, button, workflow
 ability, integration or visible behaviour. Fixes, refactors and internal changes do not.
-`internal/whatsnew/entries.json` holds the older entries: add nothing new there (a branch that
-already did still works) and never remove, move or rename an entry in it.
+`internal/whatsnew/entries.json` holds the older entries and is **frozen** by preflight: do not add,
+edit or remove anything in it; put every new entry in `internal/whatsnew/entries/<id>.json`.
 Give it a short plain summary of what the feature is and where to find it, and a demo in
 `internal/whatsnew/media/`: every entry has one (the tests fail without it). Make it a GIF of the
 feature in use, or a screenshot of where it shows if nothing moves, captured from a local instance

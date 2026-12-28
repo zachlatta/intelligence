@@ -16,6 +16,8 @@
 
 uncounted README.md
 uncounted internal/whatsnew/
+# internal/web/dist/ is git-ignored and built on demand; kept here so older branches carrying
+# committed bundles still rebase cleanly.
 built internal/web/dist/
 #!build make build-web
 
