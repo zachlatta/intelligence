@@ -86,12 +86,10 @@ func (k RouteKey) affinityHost() string {
 // The rest is for refusal's message. Scope is what keeps the request off the logins: "" they are
 // cooling, holdModel its Model is held on each, holdGroup its Group is, holdMixed not the same on all.
 // Known: the hold that ends at RetryAt ends when Google or the meter says, not after a default pause.
-// OthersServe: a login could serve the group's other models, OtherGroupsServe: those of others.
 type NoLoginError struct {
-	RetryAt                       time.Time
-	Scope, Model, Group           string
-	Known                         bool
-	OthersServe, OtherGroupsServe bool
+	RetryAt             time.Time
+	Scope, Model, Group string
+	Known               bool
 }
 
 func (e *NoLoginError) Error() string {
@@ -222,7 +220,7 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 			split = true // the session's login goes on serving its other requests
 		}
 		if blocked {
-			none.add(key, by, cooling, on.group.scope != "")
+			none.add(key, by)
 			continue
 		}
 		if c.id == avoid {

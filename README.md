@@ -1569,10 +1569,11 @@ each CLI behaves behind it.
     error body `RetryInfo`'s `retryDelay`, `ErrorInfo`'s `quotaResetDelay` or `quotaResetTimeStamp`,
     or the message's "reset after ..."; the latest, from 5 seconds to 8 days), else a minute.
   - **Its whole group**, only when the newest reading of one of the group's windows
-    (`usage_current`) is under 15 minutes old, at 100%, and resets no later than the window is long:
-    until that reset. Each request checks it again: once a reading shows quota left, or none has come
-    for 15 minutes, the group's hold no longer counts, so a wrong or old reading never blocks a group
-    for hours. The model's own hold stays.
+    is under 15 minutes old and not from the future, at 100%, and has a reset to come no later than
+    the window is long (`gateway_used_up_windows`): until that reset. Each request checks the same
+    again: once a reading shows quota left or cannot be trusted, or none has come for 15 minutes, the
+    group's hold no longer counts, so a wrong or old reading never blocks a group for hours. The
+    model's own hold stays.
 
   A request waits for the later of the two. With a second login, a held model moves to it under a
   binding of its own, and the session's other calls stay where their prompt cache is. With none, the

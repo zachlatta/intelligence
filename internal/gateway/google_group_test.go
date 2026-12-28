@@ -136,7 +136,7 @@ func TestAMeterHoldEndsWhenTheMeterNoLongerConfirmsIt(t *testing.T) {
 		name   string
 		change func(t *testing.T, f *groupFixture)
 	}{
-		{"a newer reading shows quota", func(t *testing.T, f *groupFixture) { f.meter(t, "claude-gpt/5h", 3, 0, 5*time.Hour) }},
+		{"a newer reading shows quota", func(t *testing.T, f *groupFixture) { f.meter(t, "claude-gpt/5h", 3, 61*time.Second, 5*time.Hour) }},
 		{"the meter went quiet", func(t *testing.T, f *groupFixture) {
 			if _, err := f.d.Owner.Exec(t.Context(), `UPDATE usage_readings SET first_observed = now() - interval '16 minutes', last_observed = now() - interval '16 minutes'`); err != nil {
 				t.Fatal(err)
@@ -509,40 +509,35 @@ func TestAStalledRefusalStillFailsOver(t *testing.T) {
 }
 
 // The refusal names what keeps the request off every login: the group only when it is the group on
-// each, else the model; and says others work only where they do.
+// each, else the model; and it promises nothing of other models.
 func TestTheRefusalNamesWhatIsHeld(t *testing.T) {
 	t.Parallel()
 	at := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
 	const when = "2030-01-02T03:04:05Z"
-	type login struct {
-		by                 hold
-		cooling, groupHeld bool
-	}
-	model := login{by: modelHold(geminiModel, at)}
-	pause := login{by: hold{scope: holdModel, name: geminiModel, until: at, source: holdByDefault}}
-	group := login{by: hold{scope: holdGroup, name: "gemini", until: at, source: holdByMeter}, groupHeld: true}
-	later := func(l login) login { l.by.until = at.Add(time.Hour); return l }
-	whole := login{by: hold{until: at}, cooling: true}
+	model := modelHold(geminiModel, at)
+	pause := hold{scope: holdModel, name: geminiModel, until: at, source: holdByDefault}
+	group := hold{scope: holdGroup, name: "gemini", until: at, source: holdByMeter}
+	later := func(h hold) hold { h.until = at.Add(time.Hour); return h }
+	whole := hold{until: at}
 	gemini := RouteKey{Model: geminiModel, Group: "gemini"}
 	for _, c := range []struct {
 		name   string
 		key    RouteKey
-		logins []login
+		logins []hold
 		want   string
 	}{
-		{"model", gemini, []login{model}, "the model gemini-4-neon-medium of antigravity is used up or rate-limited on every login that could serve it, until " + when + ". Other models still work"},
-		{"model, for a default pause", gemini, []login{pause}, "the model gemini-4-neon-medium of antigravity is used up or rate-limited on every login that could serve it. Its reset time is not known: the gateway tries again at " + when + ". Other models still work"},
-		{"model, its group held for less", gemini, []login{{by: model.by, groupHeld: true}}, "the model gemini-4-neon-medium of antigravity is used up or rate-limited on every login that could serve it, until " + when + ". Models of other groups still work"},
-		{"group", gemini, []login{group, later(group)}, "the gemini model group of antigravity is used up on every login that could serve it, until " + when + ". Models of other groups still work"},
-		{"group on one, model on the other", gemini, []login{later(group), model}, "no antigravity login can serve the model gemini-4-neon-medium until " + when + ". Other models still work"},
-		{"group on one, the other cooling", gemini, []login{group, later(whole)}, "no antigravity login can serve the model gemini-4-neon-medium until " + when + ". Models of other groups still work"},
-		{"cooling", gemini, []login{whole}, "every antigravity subscription login is rate-limited until " + when},
-		{"no generation", RouteKey{}, []login{whole}, "every antigravity subscription login is rate-limited until " + when},
-		{"unknown", RouteKey{Model: unknownModel}, []login{pause}, "antigravity rate-limited a model the gateway cannot tell from the request; it refuses such requests until " + when},
+		{"model", gemini, []hold{model}, "the model gemini-4-neon-medium of antigravity is used up or rate-limited on every login that could serve it, until " + when},
+		{"model, for a default pause", gemini, []hold{pause}, "the model gemini-4-neon-medium of antigravity is used up or rate-limited on every login that could serve it. Its reset time is not known: the gateway tries again at " + when},
+		{"group", gemini, []hold{group, later(group)}, "the gemini model group of antigravity is used up on every login that could serve it, until " + when},
+		{"group on one, model on the other", gemini, []hold{later(group), model}, "no antigravity login can serve the model gemini-4-neon-medium until " + when},
+		{"group on one, the other cooling", gemini, []hold{group, later(whole)}, "no antigravity login can serve the model gemini-4-neon-medium until " + when},
+		{"cooling", gemini, []hold{whole}, "every antigravity subscription login is rate-limited until " + when},
+		{"no generation", RouteKey{}, []hold{whole}, "every antigravity subscription login is rate-limited until " + when},
+		{"unknown", RouteKey{Model: unknownModel}, []hold{pause}, "antigravity rate-limited a model the gateway cannot tell from the request; it refuses such requests until " + when},
 	} {
 		e := &NoLoginError{}
 		for _, l := range c.logins {
-			e.add(c.key, l.by, l.cooling, l.groupHeld)
+			e.add(c.key, l)
 		}
 		if got := e.refusal(antigravity); got != c.want {
 			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)

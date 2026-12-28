@@ -199,16 +199,14 @@ func clampTime(t, lo, hi time.Time) time.Time {
 }
 
 // usedUpWindow is the window of login's group that a reading shows used up, the one that resets
-// last, and when it resets. The reading must be the window's newest, under 15 minutes old
-// (usage_current.stale), at 100%, with a reset to come that is no further off than the window is
-// long (and 5 minutes, for rounding and clocks). pgx.ErrNoRows: there is none.
+// last, and when it resets. gateway_used_up_windows says which readings count, here and while the
+// hold stands. pgx.ErrNoRows: there is none.
 func (r *Router) usedUpWindow(ctx context.Context, loginID, group string, now time.Time) (window string, reset time.Time, err error) {
 	ctx, cancel := context.WithTimeout(ctx, cmp.Or(r.QuotaWait, subbroker.DefaultQuotaWait))
 	defer cancel()
 	err = r.DB.QueryRow(ctx, `SELECT u.window_id, u.resets_at
-		FROM broker_provider_logins l JOIN usage_current u ON u.provider = l.provider AND u.account = l.login
-		WHERE l.id = $1::uuid AND starts_with(u.window_id, $2 || '/') AND u.used_pct >= 100 AND NOT u.stale
-		AND u.resets_at > $3 AND u.resets_at <= u.last_observed + make_interval(secs => u.window_seconds) + interval '5 minutes'
+		FROM broker_provider_logins l JOIN gateway_used_up_windows u ON u.provider = l.provider AND u.account = l.login
+		WHERE l.id = $1::uuid AND starts_with(u.window_id, $2 || '/') AND u.resets_at > $3
 		ORDER BY u.resets_at DESC, u.window_id LIMIT 1`, loginID, group, now).Scan(&window, &reset)
 	return window, reset, err
 }
@@ -315,8 +313,8 @@ func (k RouteKey) modelSession() string { return strings.TrimSpace(k.Session + "
 const holdMixed = "mixed"
 
 // add counts a login that cannot serve key before by.until, for reason by: the later of what is on
-// it. cooling: the whole login is rate-limited. groupHeld: the group is held, by whatever reason.
-func (e *NoLoginError) add(key RouteKey, by hold, cooling, groupHeld bool) {
+// it.
+func (e *NoLoginError) add(key RouteKey, by hold) {
 	switch {
 	case e.RetryAt.IsZero():
 		e.Model, e.Group, e.Scope = key.Model, key.Group, by.scope
@@ -326,36 +324,26 @@ func (e *NoLoginError) add(key RouteKey, by hold, cooling, groupHeld bool) {
 	if e.RetryAt.IsZero() || by.until.Before(e.RetryAt) {
 		e.RetryAt, e.Known = by.until, by.source != holdByDefault
 	}
-	e.OthersServe = e.OthersServe || !cooling && !groupHeld
-	e.OtherGroupsServe = e.OtherGroupsServe || !cooling
 }
 
 // refusal says why no login of provider can serve until RetryAt. It says a group is used up only
-// when that is what keeps the request off every login, and else names the model.
+// when that is what keeps the request off every login, and else names the model. It says nothing of
+// what else could be served: only the request's own model and group were looked up.
 func (e *NoLoginError) refusal(provider string) string {
 	at := e.RetryAt.UTC().Format(time.RFC3339)
-	var msg string
 	switch {
 	case e.Scope == "":
 		return "every " + provider + " subscription login is rate-limited until " + at
 	case e.Model == unknownModel:
 		return provider + " rate-limited a model the gateway cannot tell from the request; it refuses such requests until " + at
 	case e.Scope == holdGroup:
-		msg = "the " + e.Group + " model group of " + provider + " is used up on every login that could serve it, until " + at
+		return "the " + e.Group + " model group of " + provider + " is used up on every login that could serve it, until " + at
 	case e.Scope == holdMixed:
-		msg = "no " + provider + " login can serve the model " + e.Model + " until " + at
+		return "no " + provider + " login can serve the model " + e.Model + " until " + at
 	case e.Known:
-		msg = "the model " + e.Model + " of " + provider + " is used up or rate-limited on every login that could serve it, until " + at
-	default:
-		msg = "the model " + e.Model + " of " + provider + " is used up or rate-limited on every login that could serve it. Its reset time is not known: the gateway tries again at " + at
+		return "the model " + e.Model + " of " + provider + " is used up or rate-limited on every login that could serve it, until " + at
 	}
-	switch {
-	case e.OthersServe:
-		return msg + ". Other models still work"
-	case e.OtherGroupsServe:
-		return msg + ". Models of other groups still work"
-	}
-	return msg
+	return "the model " + e.Model + " of " + provider + " is used up or rate-limited on every login that could serve it. Its reset time is not known: the gateway tries again at " + at
 }
 
 // maxRefusalBody bounds how much of a refusal is read for its retry time, on the wire and decoded.

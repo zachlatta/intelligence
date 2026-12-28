@@ -30,15 +30,30 @@ ALTER TABLE gateway_login_holds ENABLE ROW LEVEL SECURITY;
 CREATE POLICY own_rows ON gateway_login_holds FOR SELECT
     USING (account_id = (SELECT current_account_id()));
 
--- A group's hold stands only while the window's newest reading is fresh and still says it is used up
--- (confirmed), so neither a wrong nor an old reading can hold a group for hours.
+-- The quota windows whose newest reading can be trusted to say they are used up: the one rule both
+-- for holding a group and for keeping it held. The reading is under 15 minutes old and not from the
+-- future (a minute is allowed for clocks), as one from a clock that runs ahead would stay fresh for
+-- hours; and its reset is known, to come, and no further from the reading than the window is long
+-- (5 minutes are allowed for rounding).
+CREATE VIEW gateway_used_up_windows WITH (security_invoker = true) AS
+SELECT u.provider, u.account, u.window_id, u.resets_at, u.last_observed
+FROM usage_current u
+WHERE u.used_pct >= 100
+  AND NOT u.stale AND u.last_observed <= now() + interval '1 minute'
+  AND u.resets_at > now()
+  AND u.resets_at <= u.last_observed + make_interval(secs => u.window_seconds) + interval '5 minutes';
+
+COMMENT ON VIEW gateway_used_up_windows IS
+    'Quota windows a fresh, plausible reading shows used up: what a quota group''s hold needs to begin and to stay in force (gateway_holds)';
+
+-- A group's hold stands only while such a reading still says its window is used up (confirmed), so
+-- neither a wrong nor an old reading can hold a group for hours.
 CREATE VIEW gateway_holds WITH (security_invoker = true) AS
 SELECT g.*, g.held_until > now() AND g.confirmed AS held
 FROM (
     SELECT h.account_id, h.login_id, l.provider, l.login, h.scope, h.name, h.held_until, h.source, h.window_id, h.reason, h.updated_at,
-           h.source <> 'meter' OR EXISTS (SELECT 1 FROM usage_current u
-               WHERE u.provider = l.provider AND u.account = l.login AND u.window_id = h.window_id
-                 AND u.used_pct >= 100 AND NOT u.stale AND NOT u.elapsed) AS confirmed
+           h.source <> 'meter' OR EXISTS (SELECT 1 FROM gateway_used_up_windows u
+               WHERE u.provider = l.provider AND u.account = l.login AND u.window_id = h.window_id) AS confirmed
     FROM gateway_login_holds h JOIN broker_provider_logins l ON l.id = h.login_id
 ) g;
 

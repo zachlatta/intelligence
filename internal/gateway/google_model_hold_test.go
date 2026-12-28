@@ -103,7 +103,7 @@ func TestAModelHeldPastItsGroupWaitsForItsOwnEnd(t *testing.T) {
 	f.refuses("a", "flash-lite", oneModelRefusal)
 	f.want(t, f.generate(t, flashModel), 429, "a streamGenerateContent "+flashModel)
 	r := f.generate(t, flashModel)
-	f.wantRefusal(t, r, oneModelWait, "the model "+flashModel, "Other models still work") // its group is held too
+	f.wantRefusal(t, r, oneModelWait, "the model "+flashModel, "model group")
 	f.wantRefusal(t, f.generate(t, geminiModel), 3*time.Minute, "gemini model group", "the model ")
 
 	f.clk.add(3*time.Minute + time.Second)
@@ -126,7 +126,7 @@ func TestAHeldModelAloneFailsOver(t *testing.T) {
 	// Refused on b too, with a's group used up by now: the logins are held for different reasons, so
 	// the refusal names the model, and the first to come back is b.
 	f.clk.add(oneModelWait + time.Second)
-	f.meter(t, "gemini/5h", 100, 0, 3*time.Hour)
+	f.meter(t, "gemini/5h", 100, oneModelWait+time.Second, 3*time.Hour) // read just now by the database's clock, which stands
 	f.refuses("b", "flash-lite", oneModelRefusal)
 	f.want(t, f.generate(t, flashModel), 429, "b streamGenerateContent "+flashModel+", a streamGenerateContent "+flashModel)
 	f.wantRefusal(t, f.generate(t, flashModel), oneModelWait, "the model "+flashModel, "model group")
