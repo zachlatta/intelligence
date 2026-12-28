@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -410,6 +411,9 @@ func newPushRig(t *testing.T, mod ...func(*Config)) *pushRig {
 		if err := g.wf.WaitReleases(ctx); err != nil {
 			t.Error("work on a release goes on after the server's end")
 		}
+		if g.hostDir != "" {
+			g.waitHistory(ctx)
+		}
 		g.noLeaks(pages)
 	})
 	g.exec("INSERT INTO repo_queue_settings (account_id, repo, mode, file_mode) VALUES ($1, $2, 'shadow', 'land')", account, queueRepo)
@@ -547,7 +551,7 @@ func (g *pushRig) checkLogin() (answer secretbroker.ReleaseAppCheck) {
 	g.t.Helper()
 	rec := g.browser("/api/queue/check-login", `{"repo":"`+queueRepo+`"}`)
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &answer) != nil {
-		g.t.Fatalf("check login: %d %s", rec.Code, rec.Body)
+		g.t.Fatalf("invalid login check response, HTTP %d", rec.Code)
 	}
 	return answer
 }
@@ -563,7 +567,7 @@ func (g *pushRig) formToken() string {
 	g.t.Helper()
 	s, err := g.wf.ReleaseStatus(g.t.Context(), g.settings.Account, queueRepo)
 	if err != nil || s.Binding == "" {
-		g.t.Fatalf("release status: %+v %v", s, err)
+		g.t.Fatal("release status has no usable binding")
 	}
 	return s.Binding
 }
@@ -653,13 +657,13 @@ func TestQueueConfirmChangedSetup(t *testing.T) {
 func (g *pushRig) turnOn() {
 	g.t.Helper()
 	if a := g.checkLogin(); !a.OK || a.Branch == nil || a.Branch.Tip != g.base || a.Branch.Bypass != secretbroker.ReleaseBypassNever {
-		g.t.Fatalf("the login check: %+v", a)
+		g.t.Fatal("login check did not confirm the expected branch and protections")
 	}
 	if rec := g.browser("/api/queue/settings", landBody(testPassword, g.formToken())); rec.Code != http.StatusOK {
-		g.t.Fatalf("land: %d %s", rec.Code, rec.Body)
+		g.t.Fatalf("land: %d", rec.Code)
 	}
 	if gate, err := g.wf.ReleaseGate(g.t.Context(), g.settings.Account, queueRepo); err != nil || gate != workflow.ReleasesLand {
-		g.t.Fatalf("the gate is %s, %v", gate, err)
+		g.t.Fatalf("the release gate did not open (gate=%s)", gate)
 	}
 }
 
@@ -719,9 +723,7 @@ func (g *pushRig) until(what string, ok func() bool) {
 		if time.Now().After(end) {
 			g.mu.Lock()
 			defer g.mu.Unlock()
-			g.t.Fatalf("%s: never.\nreleases: %s\nchanges: %s\nsaid: %s", what,
-				g.one("SELECT coalesce(string_agg(host||' '||release_phase||': '||why, '; ' ORDER BY created_at), '') FROM repo_merge_trains WHERE release_phase IS NOT NULL"),
-				g.one("SELECT coalesce(string_agg(status||': '||detail, '; '), '') FROM repo_land_requests"), g.said.String())
+			g.t.Fatalf("%s: never. claims=%d relays=%d HTTP=%d broker=%d", what, g.claims, g.relays, g.relayStatus, g.brokerPushes)
 		}
 	}
 }
@@ -816,6 +818,38 @@ func (g *pushRig) asHost(method, path string, header map[string]string, body []b
 	}
 	g.t.Cleanup(func() { _ = resp.Body.Close() })
 	return resp
+}
+
+// The host has joined its commands, but GitHubTrain.history can keep fetching
+// after cancellation. It takes this lock before starting the fetch and holds
+// it through transport's removal of its temporary home.
+func (g *pushRig) waitHistory(ctx context.Context) {
+	g.t.Helper()
+	f, err := os.Open(filepath.Join(g.hostDir, "history.lock"))
+	if os.IsNotExist(err) {
+		return // No history fetch started. The caller still walks the entire folder.
+	}
+	if err != nil {
+		g.t.Error("cannot open the release history lock")
+		return
+	}
+	defer f.Close()
+	for {
+		switch syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) {
+		case nil:
+			return
+		case syscall.EWOULDBLOCK, syscall.EINTR:
+		default:
+			g.t.Error("cannot lock release history")
+			return
+		}
+		select {
+		case <-ctx.Done():
+			g.t.Error("the release history fetch did not stop")
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 // noLeaks looks for each secret there was in all that anybody can read afterwards.
@@ -1004,22 +1038,87 @@ func (g *pushRig) auditFails(action string) {
 	g.exec("CREATE TRIGGER a_test_audit_fails BEFORE INSERT ON audit_events FOR EACH ROW WHEN (NEW.action = '" + action + "') EXECUTE FUNCTION a_test_audit_fails()")
 }
 
-// pushOver hands the change over, and drives the engine until the host's push command is over.
-func (g *pushRig) pushOver() {
-	g.t.Helper()
+// Drive the engine only until it queues the push. Further reconciliations
+// would start unrelated inspections while the host is trying to answer.
+func (g *pushRig) pushOver() fleet.Command {
+	t := g.t
+	t.Helper()
 	g.turnOn()
 	g.host()
 	g.approved()
 	if err := g.handOver(); err != nil {
-		g.t.Fatal(err)
+		t.Fatal("could not hand over the change")
 	}
-	g.until("the push command is over", func() bool {
-		if g.one("SELECT count(*)::text FROM commands WHERE args->>'op' = 'push' AND finished_at IS NOT NULL") != "0" {
-			return true
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	var id string
+	var c fleet.Command
+	for ; ctx.Err() == nil; time.Sleep(20 * time.Millisecond) {
+		if id == "" {
+			var ids []string
+			if err := g.d.Owner.QueryRow(ctx, "SELECT ARRAY(SELECT id::text FROM commands WHERE args->>'op'='push')").Scan(&ids); err != nil {
+				t.Fatal("cannot read push command IDs")
+			}
+			if len(ids) == 0 {
+				if err := g.wf.ReconcileLand(ctx); err != nil {
+					t.Fatal("cannot advance the release to its push")
+				}
+				continue
+			}
+			if len(ids) != 1 {
+				t.Fatalf("expected one push command, found %v", ids)
+			}
+			id = ids[0]
 		}
-		g.tick()
-		return false
-	})
+		got, err := g.h.srv.reg.Command(ctx, id)
+		if err != nil {
+			if ctx.Err() != nil && c.ID != "" {
+				break // Report the last observed state on timeout.
+			}
+			t.Fatalf("cannot read push %s", id)
+		}
+		c = got
+		if c.Finished() || !c.FinishedAt.IsZero() {
+			break
+		}
+	}
+	if c.ID == "" {
+		t.Fatal("no push command was queued")
+	}
+	return c
+}
+
+func (g *pushRig) checkUnknown(c fleet.Command) {
+	g.t.Helper()
+	a, argErr := hostclient.DecodeTrainArgs(c.Args)
+	r, resultErr := hostclient.DecodeTrainResult(c.Result, c.ID, a)
+	var phase string
+	var pushes int
+	err := g.d.Owner.QueryRow(g.t.Context(), `SELECT t.release_phase,
+		(SELECT count(*) FROM commands WHERE args->>'op'='push')
+		FROM repo_merge_trains t JOIN repo_land_requests q ON q.train_id=t.id
+		WHERE q.run_id=$1 AND t.command_id=$2 AND t.id::text=$3 AND t.release_lease::text=$4 AND t.release_epoch::text=$5`,
+		g.run, c.ID, a.TrainID, a.Lease, a.Epoch).Scan(&phase, &pushes)
+	bound := err == nil && pushes == 1 && argErr == nil && a.Op == "push" && a.Target == g.settings.Hosts[0].Signer.Target &&
+		c.Kind == hostclient.MergeQueueReleaseKind && c.Host == a.Target.Host && c.Attempts == 1
+	// Claim samples sent_at before querying for new commands. The receipt
+	// itself must fall inside the command's lifetime.
+	timely := c.ExpiresAt.Sub(c.CreatedAt) == 45*time.Second && !c.SentAt.IsZero() &&
+		!c.FinishedAt.Before(c.CreatedAt) && !c.FinishedAt.Before(c.SentAt) && c.FinishedAt.Before(c.ExpiresAt)
+	code := c.Error
+	if code != "" && code != "release_invalid" && code != "release_unsigned" {
+		code = "other"
+	}
+	_, sent := g.forge.counts()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.t.Logf("push=%s count=%d phase=%s status=%s code=%q attempts=%d created=%v sent=%v started=%v expires=%v finished=%v "+
+		"resultPresent=%t valid=%t claims=%d relays=%d HTTP=%d broker=%d forge=%d",
+		c.ID, pushes, phase, c.Status, code, c.Attempts, c.CreatedAt, c.SentAt, c.StartedAt, c.ExpiresAt, c.FinishedAt,
+		c.Result != nil, resultErr == nil, g.claims, g.relays, g.relayStatus, g.brokerPushes, sent)
+	if !bound || !timely || c.Status != hostclient.CommandSucceeded || c.Error != "" || resultErr != nil || r.Push == nil || r.Push.Result != "unknown" {
+		g.t.Errorf("push %s: want one timely, valid unknown receipt", c.ID)
+	}
 }
 
 // TestReleaseNothingUnaudited: what cannot be put in the audit log is not done, and a push whose end cannot
@@ -1031,13 +1130,13 @@ func TestReleaseNothingUnaudited(t *testing.T) {
 		g := newPushRig(t)
 		g.auditFails("merge_queue.check_login")
 		if rec := g.browser("/api/queue/check-login", `{"repo":"`+queueRepo+`"}`); rec.Code != http.StatusInternalServerError {
-			t.Errorf("%d %s", rec.Code, rec.Body)
+			t.Errorf("login check returned %d", rec.Code)
 		}
 		if n := g.one("SELECT count(*)::text FROM repo_queue_settings WHERE land_check IS NOT NULL OR land_checked_at IS NOT NULL"); n != "0" {
 			t.Error("the check was kept")
 		}
 		if rec := g.browser("/api/queue/settings", landBody(testPassword, g.formToken())); rec.Code != http.StatusConflict {
-			t.Errorf("land: %d %s", rec.Code, rec.Body)
+			t.Errorf("land: %d", rec.Code)
 		}
 	})
 	for _, c := range []struct {
@@ -1053,10 +1152,7 @@ func TestReleaseNothingUnaudited(t *testing.T) {
 			t.Parallel()
 			g := newPushRig(t)
 			g.auditFails(c.action)
-			g.pushOver()
-			if got := g.one("SELECT string_agg(result->'train'->'push'->>'result', ',') FROM commands WHERE args->>'op' = 'push' AND finished_at IS NOT NULL"); got != "unknown" {
-				t.Errorf("the host says %s", got)
-			}
+			g.checkUnknown(g.pushOver())
 			if c.relay == 0 {
 				if n := g.one("SELECT count(*)::text FROM repo_merge_trains WHERE release_phase IN ('pushing','uncertain','deploying','watching')"); n != "0" {
 					t.Error("the release may push, and no log says so")
@@ -1067,8 +1163,8 @@ func TestReleaseNothingUnaudited(t *testing.T) {
 			}
 			g.mu.Lock()
 			defer g.mu.Unlock()
-			if g.brokerPushes != c.brokerPushes || g.relayStatus != c.relay || c.relay == http.StatusBadGateway && len(g.relayBody) != 0 {
-				t.Errorf("the broker was asked %d times; the relay answered %d %q", g.brokerPushes, g.relayStatus, g.relayBody)
+			if g.claims != 1 || g.brokerPushes != c.brokerPushes || g.relayStatus != c.relay || c.relay == http.StatusBadGateway && len(g.relayBody) != 0 {
+				t.Errorf("%d claims, %d broker calls, relay answered %d with %d bytes", g.claims, g.brokerPushes, g.relayStatus, len(g.relayBody))
 			}
 		})
 	}

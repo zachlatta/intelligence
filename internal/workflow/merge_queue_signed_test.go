@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +11,82 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
+
+// A push receipt must arrive strictly before expiry. Even an otherwise valid
+// late answer replaces an expiry with a failure, never with a receipt.
+func TestSignedPushExpiry(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		offset time.Duration
+	}{
+		{"just before", -time.Microsecond},
+		{"at deadline", 0},
+		{"after expiry", time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := newSignedRig(t, 0)
+			s.tested(s.built(), false)
+			c, arg := s.next("push")
+			if c.ExpiresAt.Sub(c.CreatedAt) != 45*time.Second {
+				t.Fatal("wrong push budget")
+			}
+			p := runner.TrainPushReceipt{Target: arg.Target, CommandID: c.ID, Lease: arg.Lease, Request: arg.Digest(), Result: "unknown"}
+			p.Digest = runner.TrainDigest(p)
+			raw, err := json.Marshal(hostclient.CommandResult{Train: &hostclient.TrainResult{CommandID: c.ID, RequestDigest: p.Request, Push: &p}})
+			if err != nil {
+				t.Fatal("could not encode receipt")
+			}
+			if _, err := hostclient.DecodeTrainResult(raw, c.ID, arg); err != nil {
+				t.Fatal("invalid control receipt")
+			}
+			reg := s.e.reg
+			read := func() fleet.Command {
+				t.Helper()
+				got, err := reg.Command(s.ctx, c.ID)
+				if err != nil {
+					t.Fatalf("cannot read push %s", c.ID)
+				}
+				return got
+			}
+			expire := func(at time.Time) {
+				t.Helper()
+				if err := reg.ExpireCommands(s.ctx, []string{c.ID}, at); err != nil {
+					t.Fatalf("cannot expire push %s", c.ID)
+				}
+			}
+			expire(c.ExpiresAt.Add(-time.Microsecond))
+			if got := read(); got.Status != hostclient.CommandSent || !got.FinishedAt.IsZero() || got.Result != nil {
+				t.Fatalf("push %s expired early", c.ID)
+			}
+			if tc.offset > 0 {
+				expire(c.ExpiresAt)
+				if got := read(); got.Status != hostclient.CommandExpired || !got.FinishedAt.Equal(c.ExpiresAt) || got.Result != nil {
+					t.Fatalf("push %s was not expired without a result at its deadline", c.ID)
+				}
+			}
+			at := c.ExpiresAt.Add(tc.offset)
+			u := hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandSucceeded, Result: raw}
+			if err := reg.UpdateCommand(s.ctx, c.Host, u, at); err != nil {
+				t.Fatalf("cannot report push %s", c.ID)
+			}
+			expire(c.ExpiresAt.Add(time.Second))
+			got := read()
+			if !got.FinishedAt.Equal(at) {
+				t.Errorf("push %s finished at %v, want %v", c.ID, got.FinishedAt, at)
+			}
+			if tc.offset < 0 {
+				r, err := hostclient.DecodeTrainResult(got.Result, c.ID, arg)
+				if got.Status != hostclient.CommandSucceeded || got.Error != "" || err != nil || r.Push == nil || *r.Push != p {
+					t.Fatal("lost timely push receipt")
+				}
+			} else if got.Status != hostclient.CommandFailed || got.Error != "release_invalid" || got.Result != nil {
+				t.Fatal("late push did not fail with release_invalid and a NULL result")
+			}
+		})
+	}
+}
 
 // after moves the engine's clock on, and has it look again.
 func (s *signedRig) after(d time.Duration) {
