@@ -13,11 +13,18 @@
 {{if and (not $shownErr) .Error}}<p class="plan-err">{{.Error}}</p>{{end}}
 {{if .Note}}<p class="meta plan-note">{{.Note}}</p>{{end}}
 {{range .Windows}}
-<div class="win {{paceClass .}}" title="{{pct .UsedPct}} used{{if .Stale}}; last read {{ago $.Now .LastObserved}}{{end}}">
+{{$m := planMeter .}}
+<div class="win {{$m.Class}}"{{if .RemainingPct}} title="{{pct .UsedPct}} used{{if .Stale}}, last read {{ago $.Now .LastObserved}}{{end}}"{{end}}>
   <span class="wid">{{.ID}}</span>
-  <span class="meter"><span style="width: {{bar .}}%"></span></span>
-  <span class="left">{{left .}}</span>
-  <span class="meta">{{if not .ResetsAt.IsZero}}{{if not .Elapsed}}resets {{until $.Now .ResetsAt}}{{end}}{{end}}{{with paceText .}} · {{.}}{{end}}{{if .Stale}} · read {{ago $.Now .LastObserved}}{{end}}</span>
+  <span class="meter" aria-hidden="true"{{if $m.TimeLeft}} title="The bar shows quota left. The line marks time left."{{end}}>
+    <span style="width: {{$m.Width}}%"></span>
+    {{with $m.TimeLeft}}<i class="time-left" style="left: {{.}}%"></i>{{end}}
+  </span>
+  <span class="left">{{$m.Left}}</span>
+  {{with $m.Forecast}}<span class="forecast"{{if ne $m.Class "out"}} title="Based on average usage since this window started"{{end}}>{{.}}</span>{{end}}
+  {{if and (not .ResetsAt.IsZero) (not .Elapsed)}}<span class="meta reset">resets {{until $.Now .ResetsAt}}</span>{{end}}
+  {{with $m.Comparison}}<span class="meta comparison">{{.}}</span>{{end}}
+  {{if .Stale}}<span class="meta">read {{ago $.Now .LastObserved}}</span>{{end}}
 </div>
 {{end}}
 {{end}}{{end}}

@@ -10343,7 +10343,10 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   link to an older workspace (`/hosts#ws-<host>-<id>`) opens it there. Problems (Paseo not connected, a client not on the server's version)
   show under the host. The tree refreshes in place every 15 seconds and keeps what was opened or closed, as a reload
   does, and the place on the page.
-  Above it, Plans: every login with each window's % left, its reset, pace and the hosts using it.
+  Above it, Plans shows each login, the hosts using it and when each quota resets. As on the
+  Plans page, the bar shows quota left and the line marks time left. For a fixed window with
+  enough recent data, the average usage since it started tells whether the quota should last
+  until reset and, if it may run out early, when.
 - `GET /hosts/{host}/workspaces/{ws}/agents`: one workspace's agents;
   `GET /hosts/{host}/older-workspaces`: a host's older closed workspaces, `limit` (100) from `offset`
   on, or as many as reach the one `through` names; and

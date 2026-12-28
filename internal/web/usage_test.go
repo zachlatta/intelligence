@@ -52,6 +52,73 @@ func TestIndexShowsEachLoginsPlan(t *testing.T) {
 	}
 }
 
+func TestPlanForecastOnHostsAndUsage(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	seedUsage(t, d)
+	for _, path := range []string{"/hosts", "/usage"} {
+		body := get(t, h, path, nil).Body.String()
+		for _, want := range []string{"30% used in 50% of the window", "Should last until reset", `class="time-left" style="left: 50%"`} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s misses %q", path, want)
+			}
+		}
+	}
+}
+
+func TestPlanWindowForecast(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	for _, tc := range []struct {
+		name            string
+		seconds         int
+		used, elapsed   float64
+		class, forecast string
+	}{
+		{"session", usage.FiveHours, 60, 40, "low", "May run out in 1h 20m"},
+		{"week", usage.Week, 60, 25, "low", "May run out in 1d 4h"},
+		{"spare", usage.Week, 15, 65, "ok", "Should last until reset"},
+		{"even", usage.FiveHours, 40, 40, "ok", "Should last until reset"},
+		{"fractional", usage.FiveHours, 42.3, 42.4, "ok", "Should last until reset"},
+		{"full", usage.FiveHours, 100, 60, "out", "Limit reached"},
+		{"almost full", usage.FiveHours, 99.9, 20, "low", "May run out in under a minute"},
+		{"unused", usage.Week, 0, 0, "ok", ""},
+		{"just started", usage.FiveHours, 9, 1, "ok", ""},
+		{"little usage", usage.Week, .1, 10, "ok", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			left, timeLeft := 100-tc.used, 100-tc.elapsed
+			w := fleet.PlanWindow{Seconds: tc.seconds, UsedPct: tc.used, RemainingPct: &left,
+				ResetsAt: now.Add(time.Duration(float64(tc.seconds)*timeLeft/100) * time.Second), WindowLeftPct: &timeLeft}
+			m := planMeter(w)
+			if m.Class != tc.class || m.Forecast != tc.forecast {
+				t.Errorf("meter = %+v, want %s %q", m, tc.class, tc.forecast)
+			}
+		})
+	}
+}
+
+func TestPlanWindowWithoutFixedPeriod(t *testing.T) {
+	t.Parallel()
+	left, timeLeft, rolling := 40.0, 75.0, 0.0
+	for name, change := range map[string]func(*fleet.PlanWindow){
+		"rolling":          func(w *fleet.PlanWindow) { w.WindowLeftPct = &rolling },
+		"unknown duration": func(w *fleet.PlanWindow) { w.Seconds = 0 },
+		"unknown reset":    func(w *fleet.PlanWindow) { w.ResetsAt = time.Time{} },
+		"no pace":          func(w *fleet.PlanWindow) { w.WindowLeftPct = nil },
+		"stale":            func(w *fleet.PlanWindow) { w.Stale = true },
+		"reset":            func(w *fleet.PlanWindow) { w.Elapsed, w.RemainingPct = true, nil },
+	} {
+		w := fleet.PlanWindow{Seconds: usage.FiveHours, UsedPct: 60, RemainingPct: &left,
+			ResetsAt: time.Now().Add(225 * time.Minute), WindowLeftPct: &timeLeft}
+		change(&w)
+		m := planMeter(w)
+		if m.Forecast != "" || m.TimeLeft != "" || m.Comparison != "" {
+			t.Errorf("%s: unexpected time comparison %+v", name, m)
+		}
+	}
+}
+
 func TestIndexWithoutUsageSaysNothingAboutPlans(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)

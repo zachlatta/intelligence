@@ -30,11 +30,8 @@ var usageFuncs = template.FuncMap{
 	"ago":           ago,
 	"until":         until,
 	"pct":           pct,
-	"left":          left,
-	"paceText":      paceText,
-	"paceClass":     paceClass,
+	"planMeter":     planMeter,
 	"join":          strings.Join,
-	"bar":           bar,
 	"short":         short,
 	"planAt":        func(now time.Time, p fleet.Plan) datedPlan { return datedPlan{Login: p, Now: now} },
 	"list":          func(xs ...int) []int { return xs },
@@ -181,7 +178,11 @@ func valueChart(series []fleet.Series, from, to time.Time, top float64, label fu
 
 // until says how long from now t is, to the minute: "in 3d 12h", "in 40m".
 func until(now, t time.Time) string {
-	d := t.Sub(now).Round(time.Minute)
+	return inDuration(t.Sub(now))
+}
+
+func inDuration(d time.Duration) string {
+	d = d.Round(time.Minute)
 	if d <= 0 {
 		return "now"
 	}
@@ -202,42 +203,58 @@ func pct(f float64) string {
 	return fmt.Sprintf("%.1f%%", f)
 }
 
-// left is a window's % left, or why there is none.
-func left(w fleet.PlanWindow) string {
-	if w.RemainingPct == nil {
-		return "reset, not read since"
-	}
-	return pct(*w.RemainingPct) + " left"
+type windowMeter struct {
+	Class, Left, Width, TimeLeft, Comparison, Forecast string
 }
 
-func bar(w fleet.PlanWindow) string {
-	if w.RemainingPct == nil {
-		return "0"
+func planMeter(w fleet.PlanWindow) windowMeter {
+	if w.Elapsed || w.RemainingPct == nil {
+		return windowMeter{Class: "unknown", Left: "reset, not read since", Width: "0"}
 	}
-	return fmt.Sprintf("%.0f", math.Max(0, math.Min(100, *w.RemainingPct)))
-}
-
-func paceText(w fleet.PlanWindow) string {
-	if w.Pace == nil {
-		return ""
-	}
-	p := math.Round(*w.Pace)
-	if p >= 0 {
-		return fmt.Sprintf("%.0f ahead of pace", p)
-	}
-	return fmt.Sprintf("%.0f behind pace", -p)
-}
-
-func paceClass(w fleet.PlanWindow) string {
+	left := max(0, min(100, *w.RemainingPct))
+	m := windowMeter{Class: "ok", Left: pct(left) + " left", Width: fmt.Sprintf("%.0f", left)}
 	switch {
-	case w.RemainingPct == nil || w.Stale:
-		return "unknown"
-	case *w.RemainingPct <= 0:
-		return "out"
-	case *w.RemainingPct <= 20 || (w.Pace != nil && *w.Pace < -10):
-		return "low"
+	case w.Stale:
+		m.Class = "unknown"
+		return m
+	case left == 0:
+		m.Class, m.Forecast = "out", "Limit reached"
+		return m
+	case left <= 20:
+		m.Class = "low"
 	}
-	return "ok"
+
+	// usage_pace uses zero time left for rolling resets. Only a fixed window
+	// gives us a start time to measure the average rate from.
+	if w.Seconds <= 0 || w.ResetsAt.IsZero() || w.WindowLeftPct == nil || *w.WindowLeftPct <= 0 || *w.WindowLeftPct >= 100 {
+		return m
+	}
+	elapsed := 100 - *w.WindowLeftPct
+	// Compare at the same precision as the displayed percentages.
+	shown := math.Round(elapsed*10) / 10
+	if shown == 0 || shown == 100 {
+		return m
+	}
+	m.TimeLeft = fmt.Sprintf("%.0f", *w.WindowLeftPct)
+	m.Comparison = fmt.Sprintf("%s used in %s of the window", pct(w.UsedPct), pct(shown))
+
+	// A first burst or a tiny reading is too little to extrapolate.
+	if elapsed < 2 || w.UsedPct < 1 {
+		return m
+	}
+	if math.Round(w.UsedPct*10)/10 <= shown {
+		m.Class, m.Forecast = "ok", "Should last until reset"
+		return m
+	}
+	// At the average rate so far, time to empty = time spent × quota left / quota used.
+	seconds := float64(w.Seconds) * elapsed / 100 * left / w.UsedPct
+	m.Class = "low"
+	if seconds < 60 {
+		m.Forecast = "May run out in under a minute"
+	} else {
+		m.Forecast = "May run out " + inDuration(time.Duration(seconds*float64(time.Second)))
+	}
+	return m
 }
 
 func hostAuthClass(h fleet.PlanHost) string {
