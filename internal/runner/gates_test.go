@@ -285,10 +285,10 @@ func TestThisRepositorysGatesParse(t *testing.T) {
 	}
 }
 
-// The README's example of the file is one that a repository can copy.
+// The workflow docs' example of the file is one that a repository can copy.
 func TestTheReadmesGatesParse(t *testing.T) {
 	t.Parallel()
-	src, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	src, err := os.ReadFile(filepath.Join("..", "..", "docs", "workflows.md"))
 	if err != nil {
 		t.Fatal(err)
 	}

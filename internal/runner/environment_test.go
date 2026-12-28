@@ -219,11 +219,11 @@ func TestEnvironmentPlan(t *testing.T) {
 	}
 }
 
-// The README's example is the format's one description: it parses, and it has every key. The names
+// The runtime docs' example is the format's one description: it parses, and it has every key. The names
 // env may not set are all there too.
 func TestTheREADMEsEnvironmentParses(t *testing.T) {
 	t.Parallel()
-	b, err := os.ReadFile("../../README.md")
+	b, err := os.ReadFile("../../docs/runtime-and-security.md")
 	if err != nil {
 		t.Fatal(err)
 	}

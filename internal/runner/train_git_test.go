@@ -382,9 +382,9 @@ func TestGitHubTrainTriageBisect(t *testing.T) {
 		{"single item", 1, 1, "test ! -e item1", "member", 2},
 		{"two items first bad", 2, 1, "test ! -e item1", "member", 3},
 		{"two items second bad", 2, 2, "test ! -e item2", "member", 3},
-		{"eight items first bad", 8, 1, "test ! -e item1", "member", 5},
-		{"eight items middle bad", 8, 4, "test ! -e item4", "member", 5},
-		{"eight items last bad", 8, 8, "test ! -e item8", "member", 5},
+		{"six items first bad", DefaultMaxBatch, 1, "test ! -e item1", "member", 5},
+		{"six items middle bad", DefaultMaxBatch, 4, "test ! -e item4", "member", 5},
+		{"six items last bad", DefaultMaxBatch, DefaultMaxBatch, "test ! -e item6", "member", 5},
 		{"base red", 4, 0, "test -e missing", "base", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

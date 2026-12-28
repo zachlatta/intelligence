@@ -316,10 +316,10 @@ func TestReleaseTriageBisect(t *testing.T) {
 		{"single item", 1, 1, "test ! -e item1", "change", 2},
 		{"two items first bad", 2, 1, "test ! -e item1", "change", 3},
 		{"two items second bad", 2, 2, "test ! -e item2", "change", 3},
-		{"eight items first bad", 8, 1, "test ! -e item1", "change", 5},
-		{"eight items middle bad", 8, 5, "test ! -e item5", "change", 5},
-		{"eight items last bad", 8, 8, "test ! -e item8", "change", 5},
-		{"base red", 8, 0, "test -e missing", "base", 2},
+		{"six items first bad", DefaultMaxBatch, 1, "test ! -e item1", "change", 5},
+		{"six items middle bad", DefaultMaxBatch, 4, "test ! -e item4", "change", 5},
+		{"six items last bad", DefaultMaxBatch, DefaultMaxBatch, "test ! -e item6", "change", 5},
+		{"base red", DefaultMaxBatch, 0, "test -e missing", "base", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
