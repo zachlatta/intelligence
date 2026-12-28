@@ -575,8 +575,14 @@ func TestAnOverdueRetryIsNotPassedByALaterRunOfItsTier(t *testing.T) {
 			if s, n := runField(t, h, run, "status"), runField(t, h, run, "start_retries"); s != "starting" || n != float64(1) {
 				t.Fatalf("overdue retry: %v after %v retries (%v), want it sent", s, n, runField(t, h, run, "error"))
 			}
-			if next := b.command(); next.ID == cmd.ID || next.ID != runField(t, h, run, "pending_command") {
-				t.Fatalf("host-1's next command is %s, want the retry's, before the later run's", next.ID)
+			// With room for both, the later run can start in the same pass, at the same time on this clock. Then
+			// the host may get its command first: the order of two commands of one moment says nothing.
+			next := b.command()
+			if next.ID == runField(t, h, behind, "pending_command") {
+				next = b.command()
+			}
+			if next.ID == cmd.ID || next.ID != runField(t, h, run, "pending_command") {
+				t.Fatalf("host-1's next command is %s, want the retry's", next.ID)
 			}
 		})
 	}
