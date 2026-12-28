@@ -1,0 +1,351 @@
+package workflow
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
+)
+
+// Whether the merge queue may land (README, Merge queue). Everything that acts on a release asks here.
+// A server is set up for releases by BindReleases; that alone changes nothing. The mode is land only
+// while the setting and the repository's file both say so, the queue is not stopped, and the owner
+// confirmed this very setup, on /queue with their password. The confirmation is sealed with the
+// server's key, so no SQL, migration, file or older server makes one.
+
+type ReleaseGate string
+
+const (
+	ReleasesOff      ReleaseGate = "off" // every run lands as if no release host were set up
+	ReleasesLand     ReleaseGate = "land"
+	ReleasesDraining ReleaseGate = "draining" // off, but a release that was sent is still followed. Nothing new starts
+)
+
+// sharedLeaseWait is how long an ordinary land waits for what the queue's release host has to say, or for
+// another worktree's reservation, before it goes on without the shared lease.
+const sharedLeaseWait = 10 * time.Minute
+
+type ReleaseHost struct {
+	Name   string
+	Signer *fleet.TrainSigner
+}
+
+// ReleaseSettings is the server's own word on where releases go. The owner confirms Binding and Policy of
+// it: a change of the App, the branch, a host's key or the rules ends their confirmation, while Members and
+// Walled do not.
+type ReleaseSettings struct {
+	Account int64
+	Repo    string // github.com/<owner>/<name>, lower case
+	Branch  string
+	AppID   string // the release App's id, which is no secret
+	Rules   runner.ReleaseRules
+	Hosts   []ReleaseHost                 // in order of preference
+	Members map[string]*fleet.TrainSigner // by host with runs: it may say how a run's checkout stands
+	// Walled: the checks can reach nothing of their host's user. Plain checks (runner.PlainTrainChecks) are
+	// not, and then only some runs' changes are taken (admits).
+	Walled bool
+}
+
+// Binding names this setup, as the secret broker names its own (secretbroker.ReleaseBinding).
+func (s ReleaseSettings) Binding() string {
+	keys := map[string]ed25519.PublicKey{}
+	for _, h := range s.Hosts {
+		if h.Signer != nil && len(h.Signer.Key) == ed25519.PrivateKeySize {
+			keys[h.Name] = ed25519.PublicKey(h.Signer.Key[ed25519.PrivateKeySize-ed25519.PublicKeySize:])
+		}
+	}
+	return secretbroker.ReleaseBinding(s.AppID, s.Account, s.Repo, s.Branch, keys)
+}
+
+// Policy is a checksum of the rules. Any change of them, also one that only makes them stricter, ends the
+// owner's confirmation.
+func (s ReleaseSettings) Policy() string { return runner.TrainDigest(s.Rules) }
+
+// BindReleases sets the engine up for releases of one repository. Call it once, with Version set and
+// before any request or background work. lifetime ends the work of releases.
+func (e *Engine) BindReleases(lifetime context.Context, s ReleaseSettings) error {
+	k := queueRepo{s.Account, s.Repo}
+	switch {
+	case lifetime == nil || s.Account <= 0 || !queueRepoRe.MatchString(s.Repo) || s.AppID == "" || s.Branch != s.Rules.Branch || len(s.Hosts) == 0:
+		return errors.New("the release settings are not complete")
+	case e.releasesBound():
+		return errors.New("releases are set up already")
+	}
+	var all []trainBinding
+	for _, h := range s.Hosts {
+		b := trainBinding{host: runner.TrainHost{Name: h.Name, Remote: s.Repo, Rules: s.Rules}, signer: h.Signer}
+		if slices.ContainsFunc(all, func(o trainBinding) bool { return o.host.Name == h.Name }) {
+			return fmt.Errorf("release host %s is named twice", h.Name)
+		}
+		if h.Signer == nil || len(h.Signer.Key) != ed25519.PrivateKeySize || !(trainAuthority{host: b.host, signer: b.signer}).bound(k, e.Version) {
+			return fmt.Errorf("the signer of release host %s does not fit the release settings", h.Name)
+		}
+		all = append(all, b)
+	}
+	e.trains = map[queueRepo]trainAuthority{k: {
+		sampling: new(trainSampling), workers: new(sync.WaitGroup), lifetime: lifetime, since: e.Now(),
+		host: all[0].host, signer: all[0].signer, others: all[1:], members: s.Members, binding: s.Binding(), policy: s.Policy(), walled: s.Walled,
+	}}
+	return nil
+}
+
+// WaitReleases has no more work of releases start, and waits for what runs to end. End their lifetime and the hosts' streams first:
+// a host's message can start more of it.
+func (e *Engine) WaitReleases(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, a := range e.trains {
+			if a.sampling != nil {
+				a.sampling.close()
+				a.sampling.passes.Wait()
+			}
+			if a.workers != nil {
+				a.workers.Wait()
+			}
+		}
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// releasesBound says whether this server is set up for releases at all.
+func (e *Engine) releasesBound() bool { return len(e.trains) > 0 }
+
+// binding is k's setup, whatever the mode. What acts on a release asks releases instead.
+func (e *Engine) binding(k queueRepo) (trainAuthority, bool) {
+	a, ok := e.trains[k]
+	return a, ok
+}
+
+// laneRepos are the repositories of k's account that are released through lane, k first.
+func (e *Engine) laneRepos(k queueRepo, lane string) []string {
+	repos := []string{k.repo}
+	for other, a := range e.trains {
+		if other.account == k.account && other != k && a.host.Rules.Lane == lane {
+			repos = append(repos, other.repo)
+		}
+	}
+	return repos
+}
+
+// ReleaseGate is the mode of repo's releases. ErrNotFound: this server is not set up for them.
+func (e *Engine) ReleaseGate(ctx context.Context, account int64, repo string) (ReleaseGate, error) {
+	k := queueRepo{account, repo}
+	if _, ok := e.binding(k); !ok {
+		return ReleasesOff, ErrNotFound
+	}
+	_, gate, err := e.releases(ctx, e.p, k)
+	return gate, err
+}
+
+// landConfirmation is what the owner's confirmation says, sealed in repo_queue_settings.land_seal.
+type landConfirmation struct {
+	Account     int64     `json:"account"`
+	Repo        string    `json:"repo"`
+	SessionID   string    `json:"sessionId"`
+	ConfirmedAt time.Time `json:"confirmedAt"`
+	Write       time.Time `json:"write"` // the updated_at of the write that has it
+	Binding     string    `json:"binding"`
+	Policy      string    `json:"policy"`
+}
+
+func (k queueRepo) sealAAD() string {
+	return fmt.Sprintf("repo_queue_settings:land:%d:%s", k.account, k.repo)
+}
+
+// saveConfirmation seals c into its queue's row, whose updated_at must be c.Write.
+func (e *Engine) saveConfirmation(ctx context.Context, tx pgx.Tx, k queueRepo, c landConfirmation) error {
+	if e.SecretBox == nil {
+		return conflict("The server has no key to seal a confirmation with.")
+	}
+	plain, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	seal, err := e.SecretBox.Seal(plain, k.sealAAD())
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE repo_queue_settings SET land_confirmed_at = $3, land_confirmed_write = $4, land_binding = $5, land_policy = $6, land_seal = $7
+		WHERE account_id = $1 AND repo = $2`, k.account, k.repo, c.ConfirmedAt, c.Write, c.Binding, c.Policy, seal)
+	return err
+}
+
+// landSettings is a queue's settings as releases need them.
+type landSettings struct {
+	mode, fileMode string
+	stopped        bool
+	updatedAt      time.Time
+	confirmedAt    *time.Time
+	write          *time.Time
+	binding        string
+	policy         string
+	seal           []byte
+	check          []byte
+	checkedAt      *time.Time
+	sent           bool // a release was sent, and is not over
+}
+
+func readLandSettings(ctx context.Context, q rowQuerier, k queueRepo) (landSettings, error) {
+	var s landSettings
+	err := q.QueryRow(ctx, `SELECT mode, file_mode, stopped, updated_at, land_confirmed_at, land_confirmed_write, coalesce(land_binding, ''), coalesce(land_policy, ''),
+			land_seal, land_check, land_checked_at,
+			EXISTS (SELECT 1 FROM repo_merge_trains t WHERE t.account_id = $1 AND t.repo = $2 AND t.state = 'releasing'
+				AND t.release_phase IN ('pushing', 'uncertain', 'deploying', 'watching', 'stopped'))
+		FROM repo_queue_settings WHERE account_id = $1 AND repo = $2`, k.account, k.repo).
+		Scan(&s.mode, &s.fileMode, &s.stopped, &s.updatedAt, &s.confirmedAt, &s.write, &s.binding, &s.policy, &s.seal, &s.check, &s.checkedAt, &s.sent)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s, ErrNotFound
+	}
+	return s, err
+}
+
+// confirmation is the owner's confirmation that stands for s: of k, of a's setup, and of the last write
+// of the settings. The columns beside the seal must say the same, since people and the broker read those.
+func (e *Engine) confirmation(k queueRepo, a trainAuthority, s landSettings) (landConfirmation, bool) {
+	var c landConfirmation
+	if e.SecretBox == nil || a.binding == "" || s.mode != runner.QueueLand || len(s.seal) == 0 || s.confirmedAt == nil || s.write == nil || !s.write.Equal(s.updatedAt) {
+		return c, false
+	}
+	plain, err := e.SecretBox.Open(s.seal, k.sealAAD())
+	if err != nil || json.Unmarshal(plain, &c) != nil {
+		return landConfirmation{}, false
+	}
+	return c, c.Account == k.account && c.Repo == k.repo && c.SessionID != "" && c.Write.Equal(s.updatedAt) &&
+		c.ConfirmedAt.Truncate(time.Microsecond).Equal(s.confirmedAt.Truncate(time.Microsecond)) &&
+		c.Binding == a.binding && c.Binding == s.binding && c.Policy == a.policy && c.Policy == s.policy
+}
+
+// releases is k's setup and its mode now. With none, the setup is empty and the mode off. A caller that
+// must not be overtaken by a change of the settings holds their row (readQueueSettings).
+func (e *Engine) releases(ctx context.Context, q rowQuerier, k queueRepo) (trainAuthority, ReleaseGate, error) {
+	a, ok := e.binding(k)
+	if !ok {
+		return trainAuthority{}, ReleasesOff, nil
+	}
+	s, err := readLandSettings(ctx, q, k)
+	if errors.Is(err, ErrNotFound) {
+		return a, ReleasesOff, nil
+	}
+	if err != nil {
+		return a, ReleasesOff, err
+	}
+	a, gate := e.gateOf(k, a, s)
+	return a, gate, nil
+}
+
+// gateOf is a's mode by the settings s, and a as it is then.
+func (e *Engine) gateOf(k queueRepo, a trainAuthority, s landSettings) (trainAuthority, ReleaseGate) {
+	if c, ok := e.confirmation(k, a, s); ok && !s.stopped && s.fileMode == runner.QueueLand {
+		a.since = c.ConfirmedAt // the same on every server, so a restart ends no handover
+		return a, ReleasesLand
+	}
+	if s.sent {
+		return a, ReleasesDraining
+	}
+	return a, ReleasesOff
+}
+
+// landingOn is k's setup as host has it, while releases are on; false when they are not, or host makes none.
+func (e *Engine) landingOn(ctx context.Context, k queueRepo, host string) (trainAuthority, bool, error) {
+	a, gate, err := e.releases(ctx, e.p, k)
+	if err != nil || gate != ReleasesLand {
+		return trainAuthority{}, false, err
+	}
+	a, ok := a.on(host)
+	return a, ok, nil
+}
+
+// reconcileReleases looks at each repository that is set up for releases.
+func (e *Engine) reconcileReleases(ctx context.Context) error {
+	var errs []error
+	for k, a := range e.trains {
+		errs = append(errs, e.scheduleTrains(ctx, k, a))
+		if a.sampling != nil {
+			errs = append(errs, e.tellTrains(ctx, k, a))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// quietTrains ends what is being prepared while releases are not on.
+func (e *Engine) quietTrains(ctx context.Context, k queueRepo) error {
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		s, err := readQueueSettings(ctx, tx, k)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, gate, err := e.releases(ctx, tx, k); err != nil || gate == ReleasesLand {
+			return err // turned on meanwhile
+		}
+		return e.dropReleases(ctx, tx, k, whyQuiet(s))
+	})
+}
+
+func whyQuiet(s queueSettings) string {
+	if s.stopped && s.stoppedReason != "" {
+		return "the merge queue is stopped (" + strings.TrimSuffix(strings.TrimSpace(s.stoppedReason), ".") + ")"
+	}
+	return "release disabled or stopped"
+}
+
+// dropReleases takes back each release that was not sent, and each change that waits for one. The
+// settings' row is held, so no push is allowed meanwhile. One that was sent goes on being followed.
+func (e *Engine) dropReleases(ctx context.Context, tx pgx.Tx, k queueRepo, why string) error {
+	rows, err := tx.Query(ctx, `SELECT `+releaseColumns+` FROM repo_merge_trains WHERE account_id=$1 AND repo=$2 AND state='releasing'
+ AND release_phase IN ('assembling','testing','checking','triage','ready','reserved') ORDER BY created_at,id FOR UPDATE`, k.account, k.repo)
+	if err != nil {
+		return err
+	}
+	unsent, err := pgx.CollectRows(rows, readRelease)
+	if err != nil {
+		return err
+	}
+	now := e.Now()
+	if err := cancelTrainRequests(ctx, tx, now, why, "account_id=$3 AND repo=$4 AND handover IS NOT NULL AND train_id IS NULL", k.account, k.repo); err != nil {
+		return err
+	}
+	for _, t := range unsent { // a reserved one too: only pushing sends
+		if err := t.abort(ctx, tx, why, false, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// turnOffReleases is dropReleases for the owner's Off: ordinary lands are free again at once, too. Only a
+// push that may be under way keeps its hold. A server that is not set up for releases does it as well: one
+// that was may have left them behind.
+func (e *Engine) turnOffReleases(ctx context.Context, tx pgx.Tx, k queueRepo) error {
+	if err := e.dropReleases(ctx, tx, k, "the owner turned landing off"); err != nil {
+		return err
+	}
+	// Last, since a land that holds it has its run locked. One that reserves now is over before this goes
+	// on, and one that comes later finds releases off (reserveWorker).
+	if err := lockLandRepo(ctx, tx, k); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at = $3 WHERE account_id = $1 AND repo = $2 AND worker_run_id IS NOT NULL AND released_at IS NULL
+		AND NOT EXISTS (SELECT 1 FROM repo_merge_trains WHERE account_id = $1 AND repo = $2 AND state = 'releasing' AND release_phase IN ('pushing', 'uncertain'))`,
+		k.account, k.repo, e.Now())
+	return err
+}

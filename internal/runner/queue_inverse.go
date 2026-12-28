@@ -25,6 +25,10 @@ func changeBuildFailed(err error) bool {
 // that could not reach a verdict. It is no verdict on a change; the server caps how often it repeats.
 var ErrTrainTimedOut = errors.New("a release step ran out of time")
 
+// ErrTrainStep is a check of a triage that may not start any more: a change left the release, or the queue
+// stopped, since the one before it.
+var ErrTrainStep = errors.New("the release no longer allows this check")
+
 // TrainTimedOut says err is a step that ran out of time, as ErrTrainTimedOut or a build's timeout.
 func TrainTimedOut(err error) bool {
 	var build *BuildError

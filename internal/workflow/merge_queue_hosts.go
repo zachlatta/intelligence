@@ -110,7 +110,7 @@ func (e *Engine) cleanHosts(k queueRepo, a trainAuthority) {
 		}
 		a.sampling.cleaned.Store(host, now)
 		on, _ := a.on(host)
-		a.sampling.passes.Go(func() {
+		a.sampling.spawn(&a.sampling.passes, func() {
 			ctx, cancel := context.WithTimeout(a.lifetime, 20*time.Second)
 			defer cancel()
 			if err := e.cleanHost(ctx, k, on); err != nil && ctx.Err() == nil {

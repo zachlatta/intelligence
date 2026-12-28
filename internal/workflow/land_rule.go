@@ -119,7 +119,9 @@ func (e *Engine) landV1(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 		return "", err
 	}
 	if a == nil {
-		if _, bound := e.trains[k]; bound {
+		if _, gate, err := e.releases(ctx, tx, k); err != nil {
+			return "", err
+		} else if gate != ReleasesOff {
 			return "", conflict("No current signed change. Do not push.")
 		}
 		return "No sign-off of this run recorded an approved commit, so there is nothing to compare: land it the way its land step says.", nil
@@ -149,10 +151,11 @@ func (e *Engine) landV1(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	}
 	switch outcome {
 	case runner.LandRuleLand:
-		if err := e.reserveWorker(ctx, tx, k, r, *c); err != nil {
+		note, err := e.reserveWorker(ctx, tx, k, r, *c)
+		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Land it on the sign-off it has: %s. Checks: %s. No new sign-off and no new review.\n\n"+
+		return note + fmt.Sprintf("Land it on the sign-off it has: %s. Checks: %s. No new sign-off and no new review.\n\n"+
 			"Push now, from this worktree and without a force: git push origin HEAD:%s. Then report it: intelligence workflow landed --run %s --range %s..%s. "+
 			"If the push is rejected because the base branch moved, run intelligence workflow land --run %s again. "+
 			"After the push, carry on with the rest of the land step.", why, c.Checks, branch, r.ID, c.Base, c.Head, r.ID), nil

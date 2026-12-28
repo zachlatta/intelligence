@@ -87,6 +87,11 @@ type TrainClaim struct {
 	Lease  string `json:"lease"`
 }
 
+// TrainStep answers a host that asks whether the next check of its triage may start.
+type TrainStep struct {
+	OK bool `json:"ok"`
+}
+
 type SignedTrainGrant struct {
 	Grant     runner.TrainGrant `json:"grant"`
 	Signature []byte            `json:"signature"`

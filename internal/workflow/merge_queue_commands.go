@@ -99,8 +99,10 @@ func (e *Engine) inspectTrain(ctx context.Context, k queueRepo, a trainAuthority
 	}
 }
 
+// SignTrain signs a command as it goes to its host, each time it goes. What it starts is allowed now, and
+// not only when it was queued: new work needs releases to be on and every change in it to still be approved.
 func (e *Engine) SignTrain(ctx context.Context, c fleet.Command, w *hostclient.Command) error {
-	if len(e.trains) == 0 || w == nil || c.Host == "" || c.Kind != hostclient.MergeQueueReleaseKind {
+	if w == nil || c.Host == "" || c.Kind != hostclient.MergeQueueReleaseKind {
 		return ErrNotFound
 	}
 	arg, err := hostclient.DecodeTrainArgs(c.Args)
@@ -108,42 +110,33 @@ func (e *Engine) SignTrain(ctx context.Context, c fleet.Command, w *hostclient.C
 		return ErrNotFound
 	}
 	k := queueRepo{arg.Target.Account, arg.Target.Repo}
-	a := e.trains[k]
+	a, ok := e.binding(k)
 	member := arg.Inspect != nil && arg.Inspect.Kind == "member"
 	signer := a.destination(c.Host, member)
-	if !a.bound(k, e.Version) || signer == nil || a.sampling == nil || c.ID != w.ID || c.Attempts != w.Attempt {
+	if !ok || !a.bound(k, e.Version) || signer == nil || a.sampling == nil || c.ID != w.ID || c.Attempts != w.Attempt {
 		return ErrNotFound
 	}
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		var valid bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM commands c JOIN host_status h ON h.name=c.host
- JOIN host_keys i ON i.host=c.host AND i.account_id=$1 WHERE c.host=$2 AND c.id=$3 AND c.kind=$4
- AND c.attempts=$5 AND c.args=$6::jsonb AND c.status IN ('sent','running') AND c.expires_at>$7
- AND h.client_version=$8 AND available AND NOT ephemeral AND NOT intermittent AND NOT draining AND NOT archived)`,
-			k.account, c.Host, c.ID, c.Kind, c.Attempts, c.Args, e.Now(), e.Version).Scan(&valid); err != nil || !valid {
+		if arg.Inspect == nil {
+			return e.trainCommandStands(ctx, tx, k, c, arg)
+		}
+		// A question of the server's own is only a read, and is asked in every mode as the owner settles
+		// a lease.
+		if err := e.commandLive(ctx, tx, k, c); err != nil {
+			return err
+		}
+		if digest, ok := a.sampling.inspect.Load(c.ID); !ok || digest != arg.Digest() {
 			return ErrNotFound
 		}
-		if arg.Inspect != nil {
-			if digest, ok := a.sampling.inspect.Load(c.ID); !ok || digest != arg.Digest() {
-				return ErrNotFound
-			}
-			if member {
-				i := arg.Inspect
-				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_runs r LEFT JOIN run_containers n ON n.run_id=r.id
+		if member {
+			i := arg.Inspect
+			var valid bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_runs r LEFT JOIN run_containers n ON n.run_id=r.id
  WHERE r.account_id=$1 AND r.id=$2 AND r.host=$3 AND r.finished_at IS NULL
  AND ((r.runtime='paseo' AND r.workspace_id=$4 AND $4<>'') OR (r.runtime='container' AND n.generation=$5 AND $5>0)))`,
-					k.account, i.RunID, c.Host, i.Workspace, i.Generation).Scan(&valid); err != nil || !valid {
-					return ErrNotFound
-				}
+				k.account, i.RunID, c.Host, i.Workspace, i.Generation).Scan(&valid); err != nil || !valid {
+				return ErrNotFound
 			}
-			return nil
-		}
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_merge_trains WHERE account_id=$1 AND repo=$2
- AND id=$3 AND command_id=$4 AND state='releasing' AND release_epoch=$5 AND release_attempt=$6
- AND inputs=$7 AND host=$8 AND release_until>$9 AND (release_phase='checking' AND $10::uuid IS NULL
- OR release_phase IN ('reserved','pushing','uncertain') AND release_lease=$10))`,
-			k.account, k.repo, arg.TrainID, c.ID, arg.Epoch, arg.Attempt, arg.InputDigest, c.Host, e.Now(), nullUUID(arg.Lease)).Scan(&valid); err != nil || !valid {
-			return ErrNotFound
 		}
 		return nil
 	})
@@ -153,17 +146,97 @@ func (e *Engine) SignTrain(ctx context.Context, c fleet.Command, w *hostclient.C
 	return signer.Sign(arg, w)
 }
 
-func (e *Engine) trainCommandDone(ctx context.Context, c fleet.Command) error {
-	if len(e.trains) == 0 {
-		return nil
+// CheckTrainStep says whether host may start the next check of command, a triage, which runs the changes'
+// code several times: by the same rules as the command itself when it was sent.
+func (e *Engine) CheckTrainStep(ctx context.Context, account int64, host, command string, claim hostclient.TrainClaim) error {
+	if !e.releasesBound() || !uuidRe.MatchString(command) {
+		return ErrNotFound
 	}
+	c, err := e.reg.Command(ctx, command)
+	if err != nil || c.Kind != hostclient.MergeQueueReleaseKind || c.Host != host {
+		return ErrNotFound
+	}
+	arg, err := hostclient.DecodeTrainArgs(c.Args)
+	k := queueRepo{account, arg.Target.Repo}
+	a, _ := e.binding(k)
+	if err != nil || arg.Op != "triage" || arg.Target.Account != account || claim.Lease != "" || claim.Digest != arg.Digest() ||
+		!a.bound(k, e.Version) || a.destination(host, false) == nil {
+		return ErrNotFound
+	}
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.trainCommandStands(ctx, tx, k, c, arg) })
+}
+
+// commandLive refuses a command that is over, or whose host may not have it now.
+func (e *Engine) commandLive(ctx context.Context, tx pgx.Tx, k queueRepo, c fleet.Command) error {
+	var valid bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM commands c JOIN host_status h ON h.name=c.host
+ JOIN host_keys i ON i.host=c.host AND i.account_id=$1 WHERE c.host=$2 AND c.id=$3 AND c.kind=$4
+ AND c.attempts=$5 AND c.args=$6::jsonb AND c.status IN ('sent','running') AND c.expires_at>$7
+ AND h.client_version=$8 AND available AND NOT ephemeral AND NOT intermittent AND NOT draining AND NOT archived)`,
+		k.account, c.Host, c.ID, c.Kind, c.Attempts, c.Args, e.Now(), e.Version).Scan(&valid); err != nil || !valid {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// trainCommandStands refuses c, a release's command, unless it may start now. It holds the settings, so the
+// mode, the release's phase and its changes are looked at as one: a stop comes before it or after it. A push
+// that was sent already is the exception, since its host is only asked again how it ended.
+func (e *Engine) trainCommandStands(ctx context.Context, tx pgx.Tx, k queueRepo, c fleet.Command, arg hostclient.TrainArgs) error {
+	if _, err := readQueueSettings(ctx, tx, k); err != nil {
+		return err
+	}
+	a, gate, err := e.releases(ctx, tx, k)
+	if err != nil {
+		return err
+	}
+	if gate == ReleasesOff || gate != ReleasesLand && arg.Op != "push" {
+		return ErrNotFound
+	}
+	if err := e.commandLive(ctx, tx, k, c); err != nil {
+		return err
+	}
+	var valid bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_merge_trains WHERE account_id=$1 AND repo=$2
+ AND id=$3 AND command_id=$4 AND state='releasing' AND release_epoch=$5 AND release_attempt=$6
+ AND inputs=$7 AND host=$8 AND release_until>$9 AND (release_phase='checking' AND $10::uuid IS NULL
+ OR (release_phase IN ('pushing','uncertain') OR release_phase='reserved' AND $11) AND release_lease=$10))`,
+		k.account, k.repo, arg.TrainID, c.ID, arg.Epoch, arg.Attempt, arg.InputDigest, c.Host, e.Now(), nullUUID(arg.Lease), gate == ReleasesLand).Scan(&valid); err != nil || !valid {
+		return ErrNotFound
+	}
+	if arg.Op == "push" {
+		return nil // its claim looks at the changes once more (authorizeTrain)
+	}
+	on, ok := a.on(c.Host)
+	if !ok {
+		return ErrNotFound
+	}
+	return e.membersStand(ctx, tx, k, on, arg.TrainID, commandRuns(arg), arg.Op == "assemble" && arg.Attempt == 1)
+}
+
+func outcomeRuns(items []runner.PlanOutcome) []string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.RunID)
+	}
+	return out
+}
+
+func commandRuns(arg hostclient.TrainArgs) []string {
+	if arg.Build != nil {
+		return outcomeRuns(arg.Build.Train.Items)
+	}
+	return itemRuns(arg.Items)
+}
+
+func (e *Engine) trainCommandDone(ctx context.Context, c fleet.Command) error {
 	arg, err := hostclient.DecodeTrainArgs(c.Args)
 	if err != nil || arg.Inspect != nil {
 		return nil
 	}
 	k := queueRepo{arg.Target.Account, arg.Target.Repo}
-	if a := e.trains[k]; a.bound(k, e.Version) && a.sampling != nil && a.lifetime != nil && a.workers != nil {
-		a.workers.Go(func() {
+	if a, _ := e.binding(k); a.bound(k, e.Version) && a.sampling != nil && a.lifetime != nil && a.workers != nil {
+		a.sampling.spawn(a.workers, func() {
 			_ = e.scheduleTrains(a.lifetime, k, a)
 		})
 	}
@@ -315,8 +388,11 @@ func (e *Engine) consumeCheck(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	if errors.Is(err, errTrainInputsChanged) {
 		return t.abort(ctx, tx, "inputs changed, repeat checks", true, e.Now())
 	}
-	if err != nil || !c.Finished() {
+	if err != nil {
 		return err
+	}
+	if !c.Finished() {
+		return e.leaveWithdrawn(ctx, tx, k, a, t, arg)
 	}
 	if !c.ExpiresAt.After(e.Now()) {
 		return e.timeUp(ctx, tx, k, a, t)
@@ -331,6 +407,10 @@ func (e *Engine) consumeCheck(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 			return err
 		}
 		if t.Phase == "triage" {
+			// The host may have stopped because a change left. That is no try of the others.
+			if items, err := e.recheckTrain(ctx, tx, k, a, t); err != nil || len(items) == 0 {
+				return err
+			}
 			// It says no more than that it failed. The next one waits like any other retry.
 			return t.unjudged(ctx, tx, k, nil, false, e.Now())
 		}
@@ -384,6 +464,25 @@ func (e *Engine) consumeCheck(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	return e.finishTrainJob(ctx, tx, k, t, b, p, id, reason, nil, ids)
 }
 
+// leaveWithdrawn ends t's step, which its host still has, once a change in it may not be in a release any
+// more: the others start again without it, instead of after a result that counts for nothing. A wait that
+// ends by itself, as for a model's quota, ends no step.
+func (e *Engine) leaveWithdrawn(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority, t releaseTrain, arg hostclient.TrainArgs) error {
+	err := e.membersStand(ctx, tx, k, a, t.ID, commandRuns(arg), arg.Op == "assemble" && arg.Attempt == 1)
+	var no *Refusal
+	if err == nil || !errors.As(err, &no) {
+		return err
+	}
+	if t.Phase = trainOpPhase[arg.Op]; t.Phase == "" {
+		return ErrNotFound
+	}
+	t.assembly = arg.Items
+	if items, err := e.recheckTrain(ctx, tx, k, a, t); err != nil || len(items) == 0 {
+		return err
+	}
+	return t.abort(ctx, tx, "a change left the release, repeat checks", true, e.Now())
+}
+
 func (e *Engine) consumeSend(ctx context.Context, tx pgx.Tx, a trainAuthority, t releaseTrain) (bool, error) {
 	c, arg, err := e.boundCommand(ctx, tx, a, t)
 	if err != nil || c.Status != hostclient.CommandSucceeded || arg.Op != "push" {
@@ -407,7 +506,7 @@ func (e *Engine) consumeSend(ctx context.Context, tx pgx.Tx, a trainAuthority, t
 
 func (e *Engine) ClaimTrain(ctx context.Context, account int64, host, command string, claim hostclient.TrainClaim) (hostclient.SignedTrainGrant, error) {
 	var empty hostclient.SignedTrainGrant
-	if len(e.trains) == 0 || !uuidRe.MatchString(command) || !uuidRe.MatchString(claim.Lease) {
+	if !e.releasesBound() || !uuidRe.MatchString(command) || !uuidRe.MatchString(claim.Lease) {
 		return empty, ErrNotFound
 	}
 	c, err := e.reg.Command(ctx, command)
@@ -416,8 +515,8 @@ func (e *Engine) ClaimTrain(ctx context.Context, account int64, host, command st
 	}
 	arg, err := hostclient.DecodeTrainArgs(c.Args)
 	k := queueRepo{account, arg.Target.Repo}
-	a, _ := e.trains[k].on(host)
-	if err != nil || arg.Op != "push" || a.signer == nil || !a.bound(k, e.Version) || a.signer.Target != arg.Target ||
+	a, on, gateErr := e.landingOn(ctx, k, host)
+	if err != nil || gateErr != nil || !on || arg.Op != "push" || a.signer == nil || !a.bound(k, e.Version) || a.signer.Target != arg.Target ||
 		claim.Digest != arg.Digest() || claim.Lease != arg.Lease {
 		return empty, ErrNotFound
 	}
@@ -440,7 +539,7 @@ func (e *Engine) ClaimTrain(ctx context.Context, account int64, host, command st
 }
 
 func (e *Engine) ReleaseBundleURL(ctx context.Context, account int64, host, command, id string) (string, error) {
-	if len(e.trains) == 0 || e.Bundles == nil || !uuidRe.MatchString(command) || !uuidRe.MatchString(id) {
+	if !e.releasesBound() || e.Bundles == nil || !uuidRe.MatchString(command) || !uuidRe.MatchString(id) {
 		return "", ErrNotFound
 	}
 	c, err := e.reg.Command(ctx, command)
@@ -449,8 +548,8 @@ func (e *Engine) ReleaseBundleURL(ctx context.Context, account int64, host, comm
 	}
 	arg, err := hostclient.DecodeTrainArgs(c.Args)
 	k := queueRepo{account, arg.Target.Repo}
-	a, _ := e.trains[k].on(host)
-	if err != nil || arg.Op != "assemble" || !a.bound(k, e.Version) || a.signer == nil || a.signer.Target != arg.Target {
+	a, on, gateErr := e.landingOn(ctx, k, host)
+	if err != nil || gateErr != nil || !on || arg.Op != "assemble" || !a.bound(k, e.Version) || a.signer == nil || a.signer.Target != arg.Target {
 		return "", ErrNotFound
 	}
 	var key string

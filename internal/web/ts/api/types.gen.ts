@@ -1160,6 +1160,9 @@ export interface QueueSettingsChange {
   stopBotSlugs?: string[] | null;
   reorderBotSlugs?: string[] | null;
   botIds?: Record<string, string>;
+  unwalledHostAllowlist?: Record<string, string[]> | null;
+  password?: string;
+  landBinding?: string;
   resolveLease?: string;
   observedTip?: string;
   sendersDrained?: boolean;

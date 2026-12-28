@@ -199,7 +199,7 @@ func (h GitHubTrain) Test(ctx context.Context, b TrainBuild) (TrainProof, error)
 
 func (h GitHubTrain) Triage(ctx context.Context, b TrainBuild, p TrainProof) (string, string, error) {
 	n := len(p.Outcomes) - 1
-	if h.Isolation == nil || n < 0 || n >= len(b.Checks) || p.Failed == "" || b.Checks[n].Name != p.Failed ||
+	if h.Isolation == nil || h.Before == nil || n < 0 || n >= len(b.Checks) || p.Failed == "" || b.Checks[n].Name != p.Failed ||
 		!h.matches(b, ".proof", []any{b, p}) || h.CheckRange(ctx, b) != nil {
 		return "", "", errTrainRead
 	}
@@ -220,6 +220,9 @@ func (h GitHubTrain) Triage(ctx context.Context, b TrainBuild, p TrainProof) (st
 			return false, err
 		}
 		defer unlock()
+		if err := h.Before(ctx); err != nil {
+			return false, errors.Join(ErrTrainStep, err)
+		}
 		o, err := h.check(ctx, path, p.Base, head, b.Checks[n])
 		return o.Result == GateFail, err
 	}

@@ -136,6 +136,8 @@ var auditWords = map[string][2]string{
 	"bot_routine.auto_end":                  {"ended routine %s", "end routine %s"},
 	"bot_comms.update":                      {"changed whether bots can wake each other in Channels", "change whether bots can wake each other in Channels"},
 	"merge_queue.settings":                  {"changed the merge queue of %s", "change the merge queue of %s"},
+	"merge_queue.confirm":                   {"confirmed landing by the merge queue of %s", "confirm landing by the merge queue of %s with their password"},
+	"merge_queue.resolve_stuck":             {"settled a push of the merge queue of %s whose host went away, by what the branch holds", "settle a push of the merge queue of %s whose host went away"},
 	"merge_queue.stop":                      {"stopped the merge queue of %s", "stop the merge queue of %s"},
 	"merge_queue.start":                     {"started the merge queue of %s", "start the merge queue of %s"},
 	"merge_queue.take_out":                  {"took a change out of the merge queue of %s", "take a change out of the merge queue of %s"},

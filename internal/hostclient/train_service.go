@@ -76,7 +76,15 @@ func (s *TrainService) ExecuteTrain(ctx context.Context, c Command, a TrainArgs)
 		if a.Build == nil || a.Proof == nil {
 			return r, errTrain
 		}
-		id, code, err := h.Triage(ctx, *a.Build, *a.Proof)
+		g := *h
+		g.Before = func(ctx context.Context) error {
+			var step TrainStep
+			if s.post(ctx, c.ID+"/step", TrainClaim{Digest: a.Digest()}, &step) != nil || !step.OK {
+				return errTrain
+			}
+			return nil
+		}
+		id, code, err := g.Triage(ctx, *a.Build, *a.Proof)
 		if errors.Is(err, runner.ErrTrainTimedOut) {
 			r.Failure = "no_verdict"
 			return r, nil

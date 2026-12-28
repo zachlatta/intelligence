@@ -2,9 +2,9 @@ package workflow
 
 // Who may do what to the merge queue (README, Merge queue):
 //
-//   - the owner, in a browser: everything;
+//   - the owner, in a browser: everything. To turn landing on, they type their password too;
 //   - the bot that owns a run: take that run's change out, and put it back;
-//   - a bot the owner named in stop_bot_ids: stop and start the queue;
+//   - a bot the owner named in stop_bot_ids: stop and start the queue. While it lands, only stop it;
 //   - a bot the owner named in reorder_bot_ids: put a change first.
 //
 // Both lists are empty until the owner fills them, and only the owner changes them or the mode, so no
@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -31,8 +32,13 @@ type QueueActor struct {
 	Account  int64
 	Username string // the owner's
 	BotID    string // "" for the owner
-	slug     string
-	session  AgentToken // the bot's
+	// SessionID is the owner's browser session. Only the routes that a signed-in browser alone can reach
+	// set it (queueWrite, internal/web).
+	SessionID string
+	// Confirmed: the owner typed their password for this change, and it was right.
+	Confirmed bool
+	slug      string
+	session   AgentToken // the bot's
 }
 
 func (a QueueActor) name() string {
@@ -154,7 +160,7 @@ func (e *Engine) changeQueue(ctx context.Context, k queueRepo, a QueueActor, act
 			return err
 		}
 		summary := map[string]any{"by": a.name()}
-		if action == "merge_queue.resolve_lease" {
+		if action == "merge_queue.resolve_lease" || action == "merge_queue.resolve_stuck" {
 			summary["resolution"] = text
 		}
 		if a.BotID != "" {
@@ -194,6 +200,13 @@ func (e *Engine) stopQueue(ctx context.Context, a QueueActor, repo string, stop 
 			return forbidden("the owner has not named %s among the bots that may stop this queue", a.slug)
 		}
 		if !stop {
+			if a.BotID != "" {
+				if on, err := e.landingConfirmed(ctx, tx, queueRepo{a.Account, repo}); err != nil {
+					return err
+				} else if on {
+					return forbidden("Only the owner starts the queue while it lands.")
+				}
+			}
 			_, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET stopped = false, stopped_reason = '', stopped_by = '', stopped_at = NULL WHERE account_id = $1 AND repo = $2`, a.Account, repo)
 			return err
 		}
@@ -277,6 +290,13 @@ type QueueSettingsChange struct {
 	StopBotSlugs    *[]string         `json:"stopBotSlugs,omitempty"`
 	ReorderBotSlugs *[]string         `json:"reorderBotSlugs,omitempty"`
 	BotIDs          map[string]string `json:"botIds,omitempty" tstype:"Record<string, string>"`
+	// UnwalledHostAllowlist is, by release host, the other hosts whose runs' changes it may test while
+	// release checks run without a wall around them. It replaces the whole list.
+	UnwalledHostAllowlist *map[string][]string `json:"unwalledHostAllowlist,omitempty" tstype:"Record<string, string[]> | null"`
+	// Password and LandBinding go with mode land alone: the owner's password, which the route checks and
+	// takes out, and the setup that the page showed them.
+	Password    string `json:"password,omitempty"`
+	LandBinding string `json:"landBinding,omitempty"`
 	// Recovery is a separate owner decision. It never restarts the queue.
 	ResolveLease   string `json:"resolveLease,omitempty"`
 	ObservedTip    string `json:"observedTip,omitempty"`
@@ -295,14 +315,31 @@ func (e *Engine) SetQueue(ctx context.Context, a QueueActor, c QueueSettingsChan
 	if c.ResolveLease != "" || c.ObservedTip != "" || c.SendersDrained || c.Resolution != "" {
 		return e.resolveLandLease(ctx, a, c)
 	}
-	if c.Mode == nil && c.StopBotSlugs == nil && c.ReorderBotSlugs == nil {
-		return bad("nothing to change: send mode, stopBotSlugs or reorderBotSlugs")
+	if c.Mode == nil && c.StopBotSlugs == nil && c.ReorderBotSlugs == nil && c.UnwalledHostAllowlist == nil {
+		return bad("nothing to change: send mode, stopBotSlugs, reorderBotSlugs or unwalledHostAllowlist")
+	}
+	if c.UnwalledHostAllowlist != nil {
+		if a.SessionID == "" {
+			return forbidden("only the owner says which hosts' runs a release host may test, signed in in a browser")
+		}
+		hosts, err := hostAllowlist(*c.UnwalledHostAllowlist)
+		if err != nil {
+			return err
+		}
+		c.UnwalledHostAllowlist = &hosts
 	}
 	if c.Mode != nil && !slices.Contains([]string{runner.QueueOff, runner.QueueShadow, runner.QueueLand}, *c.Mode) {
 		return bad("mode is off, shadow or land")
 	}
+	binding := c.LandBinding
+	c.Password, c.LandBinding = "", "" // what is kept of a change never has them
 	said, _ := json.Marshal(c)
+	k := queueRepo{a.Account, c.Repo}
 	return e.changeQueue(ctx, queueRepo{a.Account, c.Repo}, a, "merge_queue.settings", "settings", "", string(said), func(tx pgx.Tx, _ queueSettings) error {
+		land, err := e.nextConfirmation(ctx, tx, k, a, c, binding)
+		if err != nil {
+			return err
+		}
 		var ids [2][]string
 		for i, l := range []*[]string{c.StopBotSlugs, c.ReorderBotSlugs} {
 			if l == nil {
@@ -334,10 +371,103 @@ func (e *Engine) SetQueue(ctx context.Context, a QueueActor, c QueueSettingsChan
 				*l = []string{}
 			}
 		}
-		_, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET mode = coalesce($3, mode), stop_bot_slugs = coalesce($4, stop_bot_slugs), reorder_bot_slugs = coalesce($5, reorder_bot_slugs),
-			stop_bot_ids=coalesce($8,stop_bot_ids),reorder_bot_ids=coalesce($9,reorder_bot_ids), updated_by = $6, updated_at = $7 WHERE account_id = $1 AND repo = $2`, a.Account, c.Repo, c.Mode, c.StopBotSlugs, c.ReorderBotSlugs, a.name(), e.Now(), ids[0], ids[1])
-		return err
+		// The confirmation is for one write of these settings, to the microsecond that the database keeps. Each
+		// write is later than the last, also by a clock that is behind, so none stands for an earlier one's.
+		now := e.Now().UTC().Truncate(time.Microsecond)
+		var write time.Time
+		if err := tx.QueryRow(ctx, `UPDATE repo_queue_settings SET mode = coalesce($3, mode), stop_bot_slugs = coalesce($4, stop_bot_slugs), reorder_bot_slugs = coalesce($5, reorder_bot_slugs),
+			stop_bot_ids=coalesce($8,stop_bot_ids),reorder_bot_ids=coalesce($9,reorder_bot_ids), unwalled_host_allowlist=coalesce($10::jsonb,unwalled_host_allowlist), updated_by = $6, updated_at = greatest($7::timestamptz, updated_at + interval '1 microsecond')
+			WHERE account_id = $1 AND repo = $2 RETURNING updated_at`, a.Account, c.Repo, c.Mode, c.StopBotSlugs, c.ReorderBotSlugs, a.name(), now, ids[0], ids[1], c.UnwalledHostAllowlist).Scan(&write); err != nil {
+			return err
+		}
+		if land != nil {
+			if land.ConfirmedAt.IsZero() {
+				land.ConfirmedAt = now
+			}
+			land.Write = write.UTC()
+			return e.saveConfirmation(ctx, tx, k, *land)
+		}
+		// None stands after this write, so one that is over goes too.
+		if _, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET land_confirmed_at = NULL, land_confirmed_write = NULL, land_binding = NULL, land_policy = NULL, land_seal = NULL
+			WHERE account_id = $1 AND repo = $2`, k.account, k.repo); err != nil {
+			return err
+		}
+		if c.Mode == nil {
+			return nil
+		}
+		return e.turnOffReleases(ctx, tx, k)
 	})
+}
+
+var allowedHostRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
+// hostAllowlist is in with each name once and in order, and without what it does not need: a release host
+// with no other host, or beside itself.
+func hostAllowlist(in map[string][]string) (map[string][]string, error) {
+	out, names := map[string][]string{}, 0
+	for release, hosts := range in {
+		release = strings.TrimSpace(release)
+		if !allowedHostRe.MatchString(release) {
+			return nil, bad("invalid host name")
+		}
+		for _, host := range hosts {
+			host = strings.TrimSpace(host)
+			if !allowedHostRe.MatchString(host) {
+				return nil, bad("invalid host name")
+			}
+			if names++; names > 200 {
+				return nil, bad("too many hosts")
+			}
+			if host != release && !slices.Contains(out[release], host) {
+				out[release] = append(out[release], host)
+			}
+		}
+		slices.Sort(out[release])
+	}
+	return out, nil
+}
+
+// landingConfirmed says whether the owner turned landing on for k, also while the queue is stopped.
+func (e *Engine) landingConfirmed(ctx context.Context, q rowQuerier, k queueRepo) (bool, error) {
+	a, ok := e.binding(k)
+	if !ok {
+		return false, nil
+	}
+	s, err := readLandSettings(ctx, q, k)
+	if err != nil {
+		return false, err
+	}
+	_, ok = e.confirmation(k, a, s)
+	return ok, nil
+}
+
+// nextConfirmation is the confirmation that goes with a change of k's settings to mode (nil: as it is);
+// nil when landing is not on after it. Only the owner with their password makes a new one. Any other
+// change while it is on, as of the bots that may stop the queue, keeps the one there is: the form sends the
+// mode with it as it stands. Land by itself, or with a setup to confirm, asks for landing and is no such change.
+func (e *Engine) nextConfirmation(ctx context.Context, tx pgx.Tx, k queueRepo, a QueueActor, change QueueSettingsChange, binding string) (*landConfirmation, error) {
+	mode := change.Mode
+	if mode != nil && *mode != runner.QueueLand {
+		return nil, nil
+	}
+	edits := change.StopBotSlugs != nil || change.ReorderBotSlugs != nil || change.UnwalledHostAllowlist != nil
+	s, err := readLandSettings(ctx, tx, k)
+	if err != nil {
+		return nil, err
+	}
+	bound, ok := e.binding(k)
+	if ok {
+		if c, on := e.confirmation(k, bound, s); on && !a.Confirmed && edits && binding == "" {
+			return &c, nil
+		}
+	}
+	if mode == nil {
+		return nil, nil
+	}
+	if err := e.readyToLand(k, a, s, binding); err != nil {
+		return nil, err
+	}
+	return &landConfirmation{Account: k.account, Repo: k.repo, SessionID: a.SessionID, Binding: bound.binding, Policy: bound.policy}, nil
 }
 
 // recordSolo keeps why r's owner wants its change in a train of its own, from the ask it makes for its

@@ -58,6 +58,8 @@ type TrainHost struct {
 	Dir, Remote, Name string
 	Rules             ReleaseRules
 	Bundle            func(context.Context, string) (string, error)
+	// Before is asked right before each check of a triage; an error starts none. Nil: none is asked.
+	Before func(context.Context) error
 }
 
 type TrainBuild struct {
@@ -428,6 +430,11 @@ func (h TrainHost) Triage(ctx context.Context, b TrainBuild, p TrainProof) (stri
 		defer func() {
 			_, _ = git(context.WithoutCancel(ctx), h.env(), h.repo(), "worktree", "remove", "--force", dir)
 		}()
+		if h.Before != nil {
+			if err := h.Before(ctx); err != nil {
+				return false, errors.Join(ErrTrainStep, err)
+			}
+		}
 		o := runCheck(ctx, withEnv(h.env(), "INTELLIGENCE_LAND_RANGE="+p.Base+".."+head), dir, b.Checks[n])
 		if o.Result != GatePass && o.Result != GateFail {
 			return false, errors.New("inconclusive check")

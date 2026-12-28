@@ -25,6 +25,9 @@ type GitHubTrain struct {
 	Rules         ReleaseRules
 	Credentials   TrainCredentials
 	Isolation     TrainIsolation
+	// Before asks the server right before each check of a triage. An error starts none, and without it
+	// no triage runs.
+	Before func(context.Context) error
 
 	testGit, testCA string
 }

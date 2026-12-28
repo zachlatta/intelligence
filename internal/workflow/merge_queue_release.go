@@ -78,6 +78,12 @@ func (t releaseTrain) abort(ctx context.Context, tx pgx.Tx, why string, again bo
 		}
 		return t.step(ctx, tx, "restarted", why, now)
 	}
+	if !slices.Contains([]string{"pushing", "uncertain", "deploying", "watching", "stopped"}, t.Phase) {
+		// Nothing was sent, so its changes are not told that they may be on the branch.
+		if _, err := tx.Exec(ctx, "UPDATE repo_land_requests SET lease_id=NULL WHERE train_id=$1 AND status='landing'", t.ID); err != nil {
+			return err
+		}
+	}
 	if err := cancelTrainRequests(ctx, tx, now, why, "train_id=$3", t.ID); err != nil {
 		return err
 	}
@@ -147,6 +153,11 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 		if err != nil {
 			return err
 		}
+		if _, gate, err := e.releases(ctx, tx, k); err != nil {
+			return err
+		} else if gate != ReleasesLand {
+			return e.dropReleases(ctx, tx, k, whyQuiet(settings))
+		}
 		rows, err := tx.Query(ctx, `SELECT `+releaseColumns+` FROM repo_merge_trains WHERE account_id=$1 AND repo=$2 AND state='releasing' AND release_phase IN ('assembling','testing','checking','triage','ready','stopped') ORDER BY created_at,id FOR UPDATE`, k.account, k.repo)
 		if err != nil {
 			return err
@@ -156,21 +167,6 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 			return err
 		}
 		if slices.ContainsFunc(active, func(t releaseTrain) bool { return t.Phase == "stopped" }) {
-			return nil
-		}
-		if settings.stopped || settings.mode != runner.QueueLand || settings.fileMode != runner.QueueLand {
-			why := "release disabled or stopped"
-			if settings.stopped && settings.stoppedReason != "" {
-				why = "the merge queue is stopped (" + strings.TrimSuffix(strings.TrimSpace(settings.stoppedReason), ".") + ")"
-			}
-			if err := cancelTrainRequests(ctx, tx, e.Now(), why, "account_id=$3 AND repo=$4 AND handover IS NOT NULL AND train_id IS NULL", k.account, k.repo); err != nil {
-				return err
-			}
-			for _, t := range active {
-				if err := t.abort(ctx, tx, why, false, e.Now()); err != nil {
-					return err
-				}
-			}
 			return nil
 		}
 		if len(active) != 0 {
@@ -206,7 +202,7 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 		return err
 	}
 	if a.signer == nil && job.epoch != "" && a.workers != nil {
-		a.workers.Go(func() { e.runTrainJob(a, k, job) })
+		a.sampling.spawn(a.workers, func() { e.runTrainJob(a, k, job) })
 	}
 	if send != "" {
 		return e.dispatchTrain(ctx, k, a, send)
@@ -276,6 +272,10 @@ func (e *Engine) prepareTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		}
 		return e.claimTrainJob(ctx, tx, t, job)
 	case "triage":
+		// It runs each change's code again, so each must still be approved, as before the tests.
+		if items, err := e.recheckTrain(ctx, tx, k, a, t); err != nil || len(items) == 0 {
+			return err
+		}
 		return e.claimTrainJob(ctx, tx, t, job)
 	case "ready":
 		return e.armTrain(ctx, tx, k, a, t, send)
@@ -612,7 +612,23 @@ func (e *Engine) runTrainJob(a trainAuthority, k queueRepo, job trainCheck) {
 	case "assembling":
 		b, err = a.host.Assemble(work, job.items)
 	case "triage":
-		id, why, err = a.host.Triage(work, b, t.Proof)
+		host := a.host
+		host.Before = func(ctx context.Context) error {
+			return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+				if _, err := e.queueEnabled(ctx, tx, k); err != nil {
+					return err
+				}
+				var live bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_merge_trains WHERE id=$1 AND release_phase='checking' AND release_epoch=$2)`, t.ID, job.epoch).Scan(&live); err != nil {
+					return err
+				}
+				if !live {
+					return errNoObservation
+				}
+				return e.membersStand(ctx, tx, k, a, t.ID, outcomeRuns(b.Train.Items), false)
+			})
+		}
+		id, why, err = host.Triage(work, b, t.Proof)
 	case "testing":
 		p, err = a.host.Test(work, b)
 	default:
@@ -653,6 +669,9 @@ func (e *Engine) finishTrainJob(ctx context.Context, tx pgx.Tx, k queueRepo, t r
 		return e.saveAssembly(ctx, tx, k, t, b, requests)
 	}
 	if t.Phase == "triage" {
+		if errors.Is(err, runner.ErrTrainStep) {
+			return t.step(ctx, tx, "triage", "a change may have left the release; looking again", now)
+		}
 		if err != nil {
 			return t.unjudged(ctx, tx, k, nil, false, now)
 		}

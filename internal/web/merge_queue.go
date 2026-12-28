@@ -54,7 +54,7 @@ func (a *app) mergeQueueRoutes(mux *http.ServeMux) {
 // queueWrite serves h to the account's owner, in a browser of this site.
 func (a *app) queueWrite(h func(workflow.QueueActor) http.HandlerFunc) http.HandlerFunc {
 	return a.browserWrite(func(v viewer) http.HandlerFunc {
-		return h(workflow.QueueActor{Account: v.acct.ID, Username: v.acct.Username})
+		return h(workflow.QueueActor{Account: v.acct.ID, Username: v.acct.Username, SessionID: v.sessionID})
 	})
 }
 
@@ -150,13 +150,24 @@ func (a *app) stopQueue(stop bool) func(workflow.QueueActor) http.HandlerFunc {
 }
 
 // saveQueueSettings is POST /api/queue/settings {"repo", "mode"?, "stopBotSlugs"?, "reorderBotSlugs"?},
-// the owner's only: what is left out stays as it is.
+// the owner's only: what is left out stays as it is. Mode land goes with "landBinding", the setup that
+// the page showed, and "password", which is checked here and goes no further.
 func (a *app) saveQueueSettings(by workflow.QueueActor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req workflow.QueueSettingsChange
-		if decodeWorkflowJSON(w, r, &req) {
-			queueAnswer(w, a.wf.SetQueue(r.Context(), by, req))
+		if !decodeWorkflowJSON(w, r, &req) {
+			return
 		}
+		password := req.Password
+		req.Password = ""
+		by := by
+		if password != "" && req.Mode != nil && *req.Mode == runner.QueueLand {
+			if !a.confirmOwner(w, r, by, req.Repo, password) {
+				return
+			}
+			by.Confirmed = true
+		}
+		queueAnswer(w, a.wf.SetQueue(r.Context(), by, req))
 	}
 }
 

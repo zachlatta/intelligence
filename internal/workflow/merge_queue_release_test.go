@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/gittest"
 	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/secretbox"
 )
 
 func TestMain(m *testing.M) { os.Exit(dbtest.RunWithTemplate(m)) }
@@ -65,7 +67,33 @@ func (g *releaseRig) engine() *Engine {
 	e := NewEngine(g.p, func() time.Time { return now })
 	e.Version = "current"
 	e.trains = map[queueRepo]trainAuthority{g.k: g.a}
+	e.SecretBox = releaseBox(g.t)
 	return e
+}
+
+func releaseBox(t *testing.T) *secretbox.Box {
+	t.Helper()
+	box, err := secretbox.New(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return box
+}
+
+// confirm has the owner's confirmation of g's setup stand, as of its since, for the settings as they are.
+func (g *releaseRig) confirm() {
+	g.t.Helper()
+	ctx, e := g.t.Context(), g.engine()
+	if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
+		s, err := readLandSettings(ctx, tx, g.k)
+		if err != nil {
+			return err
+		}
+		return e.saveConfirmation(ctx, tx, g.k, landConfirmation{Account: g.k.account, Repo: g.k.repo, SessionID: "a session",
+			ConfirmedAt: g.a.since.UTC(), Write: s.updatedAt, Binding: g.a.binding, Policy: g.a.policy})
+	}); err != nil {
+		g.t.Fatal(err)
+	}
 }
 func putReleaseFile(t *testing.T, dir, name, body string) {
 	t.Helper()
@@ -88,7 +116,7 @@ func releaseFixture(t *testing.T, suite string) *releaseRig {
 	g.exec("INSERT INTO repo_queue_settings(account_id,repo,mode,file_mode) VALUES(1,$1,'land','land')", g.k.repo)
 	h := runner.TrainHost{Dir: t.TempDir(), Remote: filepath.Join(t.TempDir(), "app.git"), Name: "builder", Rules: runner.ReleaseRules{Branch: "stable", Lane: "shared", Watch: "2m", MigrationOrder: "timestamp", Migrations: []string{"schema/"}, Schema: []string{"models/"}, Ancestors: []string{}, Conditional: map[string]string{}, CI: []string{"checks"}, Preflight: "test -f file", Suite: suite, Docker: "test -f file", Compatibility: "test -f file", Health: "app", BotStart: "job", Post: []string{"smoke"}}, Bundle: func(_ context.Context, id string) (string, error) { return g.files[id], nil }}
 	g.probe = func(sha, _ string) (string, string) { return sha, "pass" }
-	g.a = trainAuthority{sampling: new(trainSampling), workers: new(sync.WaitGroup), lifetime: t.Context(), observe: func(_ context.Context, sha, name string) trainSample {
+	g.a = trainAuthority{walled: true, binding: "a setup", policy: "its rules", sampling: new(trainSampling), workers: new(sync.WaitGroup), lifetime: t.Context(), observe: func(_ context.Context, sha, name string) trainSample {
 		got, status := g.probe(sha, name)
 		return trainSample{Head: got, Result: status, At: g.now}
 	}, host: h, since: g.now.Add(-time.Minute), head: func(_ context.Context, id string) string { return g.heads[id] }, probe: func(_ context.Context, sha, name string) (string, string) { return g.probe(sha, name) }}
@@ -105,6 +133,7 @@ func releaseFixture(t *testing.T, suite string) *releaseRig {
 		g.git(h.Remote, "config", key, "true")
 	}
 	g.base = g.tip()
+	g.confirm()
 	return g
 }
 

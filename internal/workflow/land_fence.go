@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -12,7 +13,7 @@ import (
 )
 
 func (e *Engine) workerRepo(ctx context.Context, tx pgx.Tx, r run) (queueRepo, error) {
-	if len(e.trains) == 0 {
+	if !e.releasesBound() {
 		return queueRepo{}, nil
 	}
 	var origin string
@@ -26,12 +27,16 @@ func (e *Engine) workerRepo(ctx context.Context, tx pgx.Tx, r run) (queueRepo, e
 // All owners lock repository then lane. Include older single-run leases
 // from before the lane was recorded, and any watch still using the lane.
 func lockLandLane(ctx context.Context, tx pgx.Tx, k queueRepo, lane string) error {
-	for _, name := range []string{fmt.Sprintf("land:%d:%s", k.account, k.repo), fmt.Sprintf("lane:%d:%s", k.account, lane)} {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", name); err != nil {
-			return err
-		}
+	if err := lockLandRepo(ctx, tx, k); err != nil {
+		return err
 	}
-	return nil
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", fmt.Sprintf("lane:%d:%s", k.account, lane))
+	return err
+}
+
+func lockLandRepo(ctx context.Context, tx pgx.Tx, k queueRepo) error {
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", fmt.Sprintf("land:%d:%s", k.account, k.repo))
+	return err
 }
 
 func (e *Engine) landBusy(ctx context.Context, tx pgx.Tx, k queueRepo, lane string) (bool, error) {
@@ -41,71 +46,162 @@ func (e *Engine) landBusy(ctx context.Context, tx pgx.Tx, k queueRepo, lane stri
 	if err := lockLandLane(ctx, tx, k, lane); err != nil {
 		return true, err
 	}
-	repos := []string{k.repo}
-	for other, a := range e.trains {
-		if other.account == k.account && a.host.Rules.Lane == lane {
-			repos = append(repos, other.repo)
-		}
-	}
 	var busy bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_leases WHERE account_id=$1 AND (repo=ANY($2) OR release_lane=$3) AND released_at IS NULL)
  OR EXISTS(SELECT 1 FROM repo_merge_trains WHERE account_id=$1 AND (repo=ANY($2) OR release_lane=$3) AND state='releasing'
  AND release_phase IN ('reserved','pushing','uncertain','deploying','watching','stopped'))
- OR EXISTS(SELECT 1 FROM repo_deploy_verifications WHERE account_id=$1 AND repo=ANY($2) AND status='verifying')`, k.account, repos, lane).Scan(&busy)
+ OR EXISTS(SELECT 1 FROM repo_deploy_verifications WHERE account_id=$1 AND repo=ANY($2) AND status='verifying')`, k.account, e.laneRepos(k, lane), lane).Scan(&busy)
 	return busy, err
 }
 
-func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r run, c runner.LandCheck) error {
-	a, bound := e.trains[k]
-	if !bound {
-		return nil
+// sharedWait refuses a land for now, because of the queue's releases. MoveRun notes the first one of a
+// run (noteSharedWait), and after sharedLeaseWait the run lands without the shared lease.
+type sharedWait struct{ refusal *Refusal }
+
+func (w sharedWait) Error() string { return w.refusal.Msg }
+func (w sharedWait) Unwrap() error { return w.refusal }
+
+func waitShared(format string, a ...any) error {
+	return sharedWait{&Refusal{Conflict: true, Msg: fmt.Sprintf(format, a...)}}
+}
+
+// sharedWaitEvents are r's waits since it last pushed, moved on or reserved the branch: a report of the push
+// that a reservation is for waits its own time.
+const sharedWaitEvents = `FROM workflow_run_events w WHERE w.run_id = $1 AND w.kind = 'land_waiting' AND w.id > coalesce((SELECT max(p.id) FROM workflow_run_events p
+	WHERE p.run_id = $1 AND p.kind IN ('landed', 'next', 'back', 'land_reserved')), 0)`
+
+// noteSharedWait notes when runID began to wait for the queue's releases, if err says that it does. The
+// move that was refused left nothing behind, so this is a write of its own.
+func (e *Engine) noteSharedWait(ctx context.Context, runID string, err error) {
+	var wait sharedWait
+	if !errors.As(err, &wait) {
+		return
+	}
+	if _, err := e.p.Exec(ctx, `INSERT INTO workflow_run_events (account_id, run_id, kind, step, at, text)
+		SELECT account_id, id, 'land_waiting', step, $2, $3 FROM workflow_runs WHERE id = $1 AND NOT EXISTS (SELECT 1 `+sharedWaitEvents+`)`, runID, e.Now(), wait.refusal.Msg); err != nil {
+		log.Printf("run %s waits to land: %v", runID, err)
+	}
+}
+
+// sharedWaitOver says whether r waited long enough for the queue's releases.
+func (e *Engine) sharedWaitOver(ctx context.Context, tx pgx.Tx, a trainAuthority, r run) (bool, error) {
+	limit := sharedLeaseWait
+	if a.wait > 0 {
+		limit = a.wait
+	}
+	var over bool
+	err := tx.QueryRow(ctx, `SELECT coalesce(min(w.at) <= $2, false) `+sharedWaitEvents, r.ID, e.Now().Add(-limit)).Scan(&over)
+	return over, err
+}
+
+// landUnshared lets r push base..head without a reservation, and says why. The branch itself still refuses
+// a push that is not a fast-forward, whichever of the two comes second. The event names the range, and
+// finishWorker takes a report without a reservation for that range alone, until a later land check.
+func (e *Engine) landUnshared(ctx context.Context, tx pgx.Tx, r run, base, head, why string) (string, error) {
+	if _, err := tx.Exec(ctx, "UPDATE repo_land_leases SET released_at = $2 WHERE worker_run_id = $1 AND released_at IS NULL", r.ID, e.Now()); err != nil {
+		return "", err
+	}
+	note := why + " It waited long enough, and lands without the merge queue's reservation."
+	return note + "\n\n", e.event(ctx, tx, r, "land_unshared", ptr(r.Step), nil, note+" Range "+base+".."+head+".")
+}
+
+// reserveWorker reserves the branch for the push that r is about to be told to make. With releases off it
+// does nothing. note is for r's orchestrator.
+func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r run, c runner.LandCheck) (note string, err error) {
+	a, gate, err := e.releases(ctx, tx, k)
+	if err != nil || gate == ReleasesOff {
+		return "", err
 	}
 	if err := lockLandLane(ctx, tx, k, a.host.Rules.Lane); err != nil {
-		return err
+		return "", err
+	}
+	// Off frees every reservation with this lock held. One made after that would hold the branch for good.
+	if a, gate, err = e.releases(ctx, tx, k); err != nil || gate == ReleasesOff {
+		return "", err
+	}
+	over, err := e.sharedWaitOver(ctx, tx, a, r)
+	if err != nil {
+		return "", err
+	}
+	if !c.Tested || !commitRe.MatchString(c.Head) || c.Head == c.Base || c.Branch != a.host.Rules.Branch {
+		return "", conflict("The protected branch or base changed. Do not push.")
 	}
 	if err := e.freshTrain(ctx, tx, trainSubject{k: k, member: r.ID}); err != nil {
-		return conflict("Waiting for a fresh protected branch observation.")
+		if over {
+			return e.landUnshared(ctx, tx, r, c.Base, c.Head, "The merge queue's release host does not answer.")
+		}
+		return "", waitShared("Waiting for a fresh protected branch observation. Do not push. Run this again in a minute.")
 	}
 	v := evidence(ctx)
+	base, silent := v.current()
 	busy, err := e.landBusy(ctx, tx, k, a.host.Rules.Lane)
 	if err != nil {
-		return err
+		return "", err
+	}
+	if silent != nil {
+		if over {
+			return e.landUnshared(ctx, tx, r, c.Base, c.Head, "The merge queue's release host does not answer.")
+		}
+		return "", waitShared("The merge queue's release host does not answer. Do not push. Run this again in a minute.")
 	}
 	if busy {
 		// Keep the existing reservation until this transaction commits.
 		// On an unchanged base only repeat the same instruction.
-		var id, base, head string
+		var id, from, head string
 		err := tx.QueryRow(ctx, `SELECT id::text,worker_base,worker_head FROM repo_land_leases
  WHERE account_id=$1 AND repo=$2 AND worker_run_id=$3 AND release_lane=$4 AND released_at IS NULL FOR UPDATE`,
-			k.account, k.repo, r.ID, a.host.Rules.Lane).Scan(&id, &base, &head)
+			k.account, k.repo, r.ID, a.host.Rules.Lane).Scan(&id, &from, &head)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return conflict("The land lease or deployment lane is occupied. Do not push.")
+			return e.laneTaken(ctx, tx, k, r, c, gate, over)
 		}
 		if err != nil {
-			return err
+			return "", err
 		}
 		history := v.answers["history"]
-		if base == c.Base && head != c.Head || v.lease != id || v.from != base || v.to != head ||
+		if from == c.Base && head != c.Head || v.lease != id || v.from != from || v.to != head ||
 			history.Head != c.Base || history.Result != "pass" {
-			return conflict("Cannot rule out the earlier push. Check the protected branch before retrying.")
+			return "", conflict("Cannot rule out the earlier push. Check the protected branch before retrying.")
 		}
 		if _, err := tx.Exec(ctx, "UPDATE repo_land_leases SET released_at=$2 WHERE id=$1", id, e.Now()); err != nil {
-			return err
+			return "", err
 		}
 		if held, err := e.landBusy(ctx, tx, k, a.host.Rules.Lane); err != nil {
-			return err
+			return "", err
 		} else if held {
-			return conflict("The deployment lane is occupied. Do not push.")
+			return "", conflict("The deployment lane is occupied. Do not push.")
 		}
 	}
-	base, err := v.current()
-	if err != nil || !c.Tested || !commitRe.MatchString(c.Head) || c.Head == c.Base || base != c.Base || c.Branch != a.host.Rules.Branch {
-		return conflict("The protected branch or base changed. Do not push.")
+	if base != c.Base {
+		return "", conflict("The protected branch or base changed. Do not push.")
 	}
 	now := e.Now()
 	_, err = tx.Exec(ctx, `INSERT INTO repo_land_leases(account_id,repo,worker_run_id,worker_base,worker_head,release_lane,acquired_at,expires_at)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, k.account, k.repo, r.ID, c.Base, c.Head, a.host.Rules.Lane, now, now.Add(landTTL))
-	return err
+	if err != nil {
+		return "", err
+	}
+	return "", e.event(ctx, tx, r, "land_reserved", ptr(r.Step), nil, "Reserved the branch for its push. Range "+c.Base+".."+c.Head+".")
+}
+
+// laneTaken answers r while something else has the lane. It waits as long as it takes for a release that
+// goes on, since a push now would end that release's watch. Any other holder it waits for only so long:
+// a worktree that was told to push and never came back, or what is left once releases are off.
+func (e *Engine) laneTaken(ctx context.Context, tx pgx.Tx, k queueRepo, r run, c runner.LandCheck, gate ReleaseGate, over bool) (string, error) {
+	var worktree bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM repo_land_leases WHERE account_id=$1 AND repo=$2 AND worker_run_id IS NOT NULL AND released_at IS NULL)",
+		k.account, k.repo).Scan(&worktree); err != nil {
+		return "", err
+	}
+	const taken = "The land lease or deployment lane is occupied. Do not push."
+	switch {
+	case !worktree && gate == ReleasesLand:
+		return "", conflict(taken)
+	case !over:
+		return "", waitShared(taken + " Run this again in a minute.")
+	case worktree:
+		return e.landUnshared(ctx, tx, r, c.Base, c.Head, "Another worktree reserved the branch and did not report its push.")
+	}
+	return e.landUnshared(ctx, tx, r, c.Base, c.Head, "Landing by the merge queue is off, and its last release is not over.")
 }
 
 func (e *Engine) finishWorker(ctx context.Context, tx pgx.Tx, r run, l LandReport) error {
@@ -113,28 +209,58 @@ func (e *Engine) finishWorker(ctx context.Context, tx pgx.Tx, r run, l LandRepor
 	if err != nil {
 		return err
 	}
-	a, bound := e.trains[k]
-	if !bound {
-		return nil
+	a, gate, err := e.releases(ctx, tx, k)
+	if err != nil || gate == ReleasesOff {
+		return err
 	}
 	// Owner recovery holds the lane while recording member events.
 	// Never wait on that lane while holding a member's run lock.
-	var open bool
+	// A reservation that is held is always settled below, whatever the run was told before it.
+	var open, unshared, same bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_requests
- WHERE run_id=$1 AND handover IS NOT NULL AND status IN ('waiting','landing'))`, r.ID).Scan(&open); err != nil {
+ WHERE run_id=$1 AND handover IS NOT NULL AND status IN ('waiting','landing')),
+ NOT EXISTS(SELECT 1 FROM repo_land_leases WHERE worker_run_id=$1 AND released_at IS NULL)
+ AND d.kind IS NOT DISTINCT FROM 'land_unshared', coalesce(strpos(d.text,$2)>0,false)
+ FROM (SELECT 1) one LEFT JOIN LATERAL (SELECT u.kind,u.text FROM workflow_run_events u WHERE u.run_id=$1 AND u.kind IN ('land_check','land_reserved','land_unshared')
+ AND u.id>coalesce((SELECT max(p.id) FROM workflow_run_events p WHERE p.run_id=$1 AND p.kind='landed'),0) ORDER BY u.id DESC LIMIT 1) d ON true`,
+		r.ID, l.Base+".."+l.Landed).Scan(&open, &unshared, &same); err != nil {
 		return err
 	}
 	if open {
 		return conflict("A run with an open train request cannot report a worker landing.")
 	}
+	if unshared && same {
+		return nil // it was told to push this range without a reservation
+	}
+	if unshared {
+		return conflict("This is not the push that the run was told to make. Run intelligence workflow land --run %s again.", r.ID)
+	}
 	if err := lockLandLane(ctx, tx, k, a.host.Rules.Lane); err != nil {
 		return err
 	}
-	if err := e.freshTrain(ctx, tx, trainSubject{k: k, member: r.ID}); err != nil {
-		return conflict("Waiting for fresh delivery evidence.")
+	// Neither evidence nor a timeout settles a reservation that is for another push.
+	var other bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_leases WHERE worker_run_id=$1 AND released_at IS NULL
+ AND (worker_base,worker_head) IS DISTINCT FROM ($2::text,$3::text))`, r.ID, l.Base, l.Landed).Scan(&other); err != nil {
+		return err
 	}
-	head, err := evidence(ctx).current()
-	if err != nil || head != l.Landed {
+	if other {
+		return conflict("No matching worktree push reservation.")
+	}
+	fresh := e.freshTrain(ctx, tx, trainSubject{k: k, member: r.ID})
+	head, silent := evidence(ctx).current()
+	if fresh != nil || silent != nil {
+		over, err := e.sharedWaitOver(ctx, tx, a, r)
+		if err != nil {
+			return err
+		}
+		if !over {
+			return waitShared("Waiting for fresh delivery evidence. Report it again in a minute.")
+		}
+		_, err = e.landUnshared(ctx, tx, r, l.Base, l.Landed, "The merge queue's release host does not answer, so nothing confirms this push.")
+		return err
+	}
+	if head != l.Landed {
 		return conflict("Cannot confirm the reported branch tip. The reservation stays held.")
 	}
 	tag, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at=$6 WHERE account_id=$1 AND repo=$2 AND worker_run_id=$3
@@ -157,7 +283,7 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 		return forbidden("Only the queue owner may resolve a land lease.")
 	}
 	k := queueRepo{actor.Account, c.Repo}
-	a, ok := e.trains[k]
+	a, ok := e.binding(k)
 	if !ok || a.host.Rules.Lane == "" {
 		return ErrNotFound
 	}
@@ -166,7 +292,7 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 		return err
 	}
 	if !c.SendersDrained || !uuidRe.MatchString(c.ResolveLease) || !commitRe.MatchString(c.ObservedTip) || why == "" ||
-		c.Mode != nil || c.StopBotSlugs != nil || c.ReorderBotSlugs != nil || c.BotIDs != nil {
+		c.Mode != nil || c.StopBotSlugs != nil || c.ReorderBotSlugs != nil || c.BotIDs != nil || c.UnwalledHostAllowlist != nil {
 		return bad("Resolve a single lease with its observed tip, confirmation that all senders stopped and a reason.")
 	}
 	sub := trainSubject{k: k, resolving: c.ResolveLease}

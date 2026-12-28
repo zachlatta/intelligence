@@ -16,8 +16,8 @@ import (
 )
 
 // The authority belongs to one account and canonical repository. Only
-// in-process fixtures supply it. In particular there is no environment
-// switch, grant API, or client command that can construct it.
+// BindReleases supplies it, and it acts only while the owner's confirmation
+// stands (releases). No grant API or client command can construct it.
 type trainAuthority struct {
 	sampling *trainSampling
 	signer   *fleet.TrainSigner
@@ -28,6 +28,10 @@ type trainAuthority struct {
 	host     runner.TrainHost
 	others   []trainBinding // the other hosts that may take a release over, in order
 	since    time.Time
+	binding  string                                                 // ReleaseSettings.Binding: what the owner confirms
+	policy   string                                                 // ReleaseSettings.Policy
+	walled   bool                                                   // its checks run where they can reach nothing of their host's user
+	wait     time.Duration                                          // for an ordinary land beside releases; 0 is sharedLeaseWait
 	budget   time.Duration                                          // of one step of the local worker; 0 is landTTL
 	head     func(context.Context, string) string                   // clean checkout, empty if unknown
 	probe    func(context.Context, string, string) (string, string) // observed commit and verdict
@@ -70,18 +74,18 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string,
 	if err != nil {
 		return "", err
 	}
-	if len(e.trains) == 0 {
+	if !e.releasesBound() {
 		return "", conflict("Train releases are disabled.")
 	}
 	k, err := e.workerRepo(ctx, tx, initial)
 	if err != nil {
 		return "", err
 	}
-	a, ok := e.trains[k]
-	if !ok {
+	if _, ok := e.binding(k); !ok {
 		return "", conflict("No release authority for this repository.")
 	}
-	if err := queueEnabled(ctx, tx, k); err != nil {
+	a, err := e.queueEnabled(ctx, tx, k)
+	if err != nil {
 		return "", err
 	}
 	r, err := e.lockRun(ctx, tx, k.account, runID)
@@ -101,6 +105,12 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string,
 	}
 	if m.Move != "land" || m.Paused {
 		return "", conflict("A train needs an active land step.")
+	}
+	if a, err = e.onlineHost(ctx, tx, k, a); err != nil {
+		return "", err
+	}
+	if err := a.admits(ctx, tx, k, r); err != nil {
+		return "", err
 	}
 	if old, err := latestLandRequest(ctx, tx, r.ID); err != nil {
 		return "", err
@@ -138,15 +148,40 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string,
 	return "Queued for the land service. Do not push.", e.event(ctx, tx, r, "land_requested", ptr(r.Step), nil, "Handed the signed change to the land service.")
 }
 
-func queueEnabled(ctx context.Context, tx pgx.Tx, k queueRepo) error {
-	s, err := readQueueSettings(ctx, tx, k)
-	if err != nil {
+// admits refuses r's change while a's checks run without a wall around them: they can read what the release
+// host's user can read, so that host tests only the changes of its own runs, and of runs on the hosts that
+// the owner named for it. A container run was given a wall of its own, and none of its code gets past it here.
+func (a trainAuthority) admits(ctx context.Context, q rowQuerier, k queueRepo, r run) error {
+	switch {
+	case a.walled:
+		return nil
+	case r.Runtime != RuntimePaseo:
+		return conflict("Container runs land the ordinary way while release checks run without a wall.")
+	case r.Host == a.host.Name:
+		return nil
+	}
+	var named bool
+	if err := q.QueryRow(ctx, `SELECT coalesce((unwalled_host_allowlist->$3::text) ? $4::text, false) FROM repo_queue_settings WHERE account_id=$1 AND repo=$2`,
+		k.account, k.repo, a.host.Name, r.Host).Scan(&named); err != nil {
 		return err
 	}
-	if s.stopped || s.mode != runner.QueueLand || s.fileMode != runner.QueueLand {
-		return conflict("Queue stopped or not opted in.")
+	if !named {
+		return conflict("Runs from this host land the ordinary way while release checks run without a wall.")
 	}
 	return nil
+}
+
+// queueEnabled is k's setup, while its releases are on. It locks the settings, so that they stay on until
+// tx ends.
+func (e *Engine) queueEnabled(ctx context.Context, tx pgx.Tx, k queueRepo) (trainAuthority, error) {
+	if _, err := readQueueSettings(ctx, tx, k); err != nil {
+		return trainAuthority{}, err
+	}
+	a, gate, err := e.releases(ctx, tx, k)
+	if err == nil && gate != ReleasesLand {
+		err = conflict("Queue stopped or not opted in.")
+	}
+	return a, err
 }
 
 // runWait is the wait of one run, which the server knows by itself: for its model, for a place on its host,
@@ -166,9 +201,12 @@ func knownWait(err error) bool {
 	return errors.As(err, &w)
 }
 
+// trainRecords is what the server itself knows of r's change: whether it may be in a release, and as what.
 // This check runs with the run row held, before MoveRun can wake it and
 // again during dispatch. A hold release, wake or approval creates no request.
-func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo, r run, line []queueChange) (handover, error) {
+// What speaks against the change comes before a wait that ends by itself: a run may wait and be withdrawn.
+// With a wait, the handover is complete, except for a run on a devbox: that one names no change.
+func trainRecords(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo, r run, line []queueChange) (handover, error) {
 	h := handover{Step: r.Step, Host: r.Host, Runtime: r.Runtime, Orchestrator: r.Orchestrator, Since: a.since.UTC()}
 	if a.since.IsZero() || a.workers == nil || a.lifetime == nil || a.signer == nil && (a.observe == nil || a.head == nil || a.probe == nil) {
 		return h, conflict("Missing release authority.")
@@ -177,31 +215,33 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 	if err := tx.QueryRow(ctx, "SELECT finished_at IS NOT NULL, paused_at IS NOT NULL FROM workflow_runs WHERE id=$1", r.ID).Scan(&ended, &paused); err != nil {
 		return h, err
 	}
+	var waits error
 	switch {
 	case ended:
 		return h, conflict("Run ended (%s).", r.Status)
 	case paused:
 		return h, conflict("Run paused.")
 	case r.Status == WaitingQuota:
-		return h, runWaits("Waiting for model quota.")
+		waits = runWaits("Waiting for model quota.")
 	case r.Status == WaitingGateway:
 		// The gateway's outage ends by itself and says nothing about the change, and it stops every V2
 		// run at once: canceling would throw all their handovers away. A run at its model budget is
 		// not like that: it needs its owner, and its handover ends below.
-		return h, runWaits("Waiting for the Agent API gateway.")
+		waits = runWaits("Waiting for the Agent API gateway.")
 	case r.Status == Queued && r.ResumeQueuedAt != nil:
 		// A message waits for a place on its host (wakeRun), such as the one that another change left its
 		// release. The run goes on by itself, and says nothing against the change.
-		return h, runWaits("Waiting for room on the run's host.")
+		waits = runWaits("Waiting for room on the run's host.")
 	case r.Status != Running:
 		return h, conflict("Run status changed to %s.", r.Status)
-	case !onLandStep(r) || r.Def.Steps[r.Step].Kind != KindStep:
+	}
+	if !onLandStep(r) || r.Def.Steps[r.Step].Kind != KindStep {
 		return h, conflict("No active landing step.")
 	}
 	if wait, err := hasOpenModelWait(ctx, tx, r.ID); err != nil {
 		return h, err
-	} else if wait {
-		return h, runWaits("Waiting for model quota.")
+	} else if wait && waits == nil {
+		waits = runWaits("Waiting for model quota.")
 	}
 	if moving, err := goingHome(ctx, tx, r); err != nil {
 		return h, err
@@ -212,6 +252,10 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 		return h, err
 	} else if box {
 		return h, runWaits("Waiting for a permanent run host.")
+	}
+	// Again for the host that this release is on now, which need not be the one it was handed to.
+	if err := a.admits(ctx, tx, k, r); err != nil {
+		return h, err
 	}
 	for _, c := range line {
 		if c.run != r.ID {
@@ -246,12 +290,6 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 			return h, conflict("%s", runner.WorkflowLandReason)
 		}
 	}
-	member := evidence(ctx).answers["member:"+r.ID]
-	if head := member.Head; head == "" || member.Result != "pass" {
-		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for a clean checkout report."}
-	} else if head != h.Item.Sha {
-		return h, conflict("Change edited after sign-off.")
-	}
 	var sign int
 	err := tx.QueryRow(ctx, `SELECT c.step, c.approved_event_id,
 		(SELECT coalesce(max(id), 0) FROM workflow_run_events e
@@ -260,12 +298,12 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 		                 'signoff_approved', 'signoff_auto')))
 		FROM workflow_runs r JOIN signoff_changes c ON c.run_id = r.id
 		JOIN workflow_run_events approved ON approved.run_id = r.id AND approved.id = c.approved_event_id AND approved.step = c.step
-		WHERE r.id = $1 AND c.id = $2 AND r.status = 'running' AND r.finished_at IS NULL AND r.paused_at IS NULL
+		WHERE r.id = $1 AND c.id = $2 AND r.status = $5 AND r.finished_at IS NULL AND r.paused_at IS NULL
 		  AND r.step = $3 AND c.created_at > $4 AND c.approved_at > $4 AND approved.at > $4
 		  AND approved.kind IN ('signoff_approved', 'signoff_auto')
 		  AND EXISTS (SELECT 1 FROM workflow_run_events x WHERE x.run_id = r.id AND x.to_step = r.step
 		              AND x.kind = 'next' AND x.id > approved.id)
-		FOR UPDATE OF c`, r.ID, h.Change, r.Step, a.since).Scan(&sign, &h.Approval, &h.Entry)
+		FOR UPDATE OF c`, r.ID, h.Change, r.Step, a.since, r.Status).Scan(&sign, &h.Approval, &h.Entry)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return h, conflict("No fresh sign-off and active landing step.")
 	}
@@ -282,6 +320,21 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 		if _, err := landAttested(ctx, tx, r, h.Item.Sha); err != nil {
 			return h, err
 		}
+	}
+	return h, waits
+}
+
+// trainEligibility is trainRecords, and what the hosts say of r's checkout and its gates.
+func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo, r run, line []queueChange) (handover, error) {
+	h, err := trainRecords(ctx, tx, a, k, r, line)
+	if err != nil {
+		return h, err
+	}
+	member := evidence(ctx).answers["member:"+r.ID]
+	if head := member.Head; head == "" || member.Result != "pass" {
+		return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for a clean checkout report."}
+	} else if head != h.Item.Sha {
+		return h, conflict("Change edited after sign-off.")
 	}
 	for _, i := range gatesBefore(r.Def, r.Step) {
 		gate := evidence(ctx).answers[h.Item.Sha+":gate:"+r.ID+":"+r.Def.Steps[i].ID]
@@ -301,7 +354,7 @@ func (a trainAuthority) passed(ctx context.Context, sha, name string) bool {
 }
 
 func (e *Engine) checkTrainRecords(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority, t releaseTrain) error {
-	if err := queueEnabled(ctx, tx, k); err != nil {
+	if _, err := e.queueEnabled(ctx, tx, k); err != nil {
 		return err
 	}
 	if !t.Proof.Green(t.Build) || len(t.Build.Train.Items) == 0 {
@@ -345,6 +398,50 @@ func (e *Engine) checkTrainRecords(ctx context.Context, tx pgx.Tx, k queueRepo, 
 		return err
 	} else if !online {
 		return &Refusal{Conflict: true, HostNotReady: true, Msg: "Release host unavailable."}
+	}
+	return nil
+}
+
+// membersStand refuses once a change of runs, which are in the release id, may not be in it any more: by its
+// approval, its handover, its run and the release's host a. It asks no host, so it can run as a command is
+// sent. first: they may be in no release yet. A wait that ends by itself says nothing against a change, and
+// leaves everything else about it to be checked; a run that moved to a devbox cannot be, so it is refused.
+func (e *Engine) membersStand(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority, id string, runs []string, first bool) error {
+	held := map[string]run{}
+	runs = slices.Sorted(slices.Values(runs)) // in ID order, like every other holder of several
+	for _, id := range runs {
+		r, err := e.lockRun(ctx, tx, k.account, id)
+		if err != nil {
+			return err
+		}
+		held[id] = r
+	}
+	rows, err := tx.Query(ctx, `SELECT q.id, q.run_id::text, q.sha, coalesce(q.lease_id::text, ''), q.step, q.handover FROM repo_land_requests q
+		WHERE q.account_id = $1 AND q.repo = $2 AND q.handover IS NOT NULL AND q.status = 'landing' AND q.run_id = ANY($3::uuid[])
+		  AND (q.train_id = $4 OR q.train_id IS NULL AND $5) ORDER BY q.id`, k.account, k.repo, runs, id, first)
+	if err != nil {
+		return err
+	}
+	requests, err := pgx.CollectRows(rows, pgx.RowToStructByPos[trainRequest])
+	if err != nil {
+		return err
+	}
+	if len(runs) == 0 || len(requests) != len(held) || len(held) != len(runs) {
+		return conflict("A change left the release.")
+	}
+	line, err := e.queueLine(ctx, tx, k)
+	if err != nil {
+		return err
+	}
+	for _, q := range requests {
+		current, err := trainRecords(ctx, tx, a, k, held[q.RunID], line)
+		var refusal *Refusal
+		if err != nil && (!errors.As(err, &refusal) || !refusal.HostNotReady) {
+			return err
+		}
+		if q.Step != current.Step || q.SHA != current.Item.Sha || !reflect.DeepEqual(q.Saved, current) {
+			return conflict("The handover no longer matches this run, approval or queue settings.")
+		}
 	}
 	return nil
 }
@@ -469,6 +566,10 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 		default:
 			items = append(items, current.Item)
 			continue
+		}
+		// No release looks here once it was sent, so this change is on no branch.
+		if _, err := tx.Exec(ctx, "UPDATE repo_land_requests SET lease_id=NULL WHERE id=$1 AND status='landing'", q.ID); err != nil {
+			return nil, err
 		}
 		if err := cancelTrainRequests(ctx, tx, e.Now(), why, "id=$3", q.ID); err != nil {
 			return nil, err

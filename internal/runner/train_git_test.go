@@ -332,13 +332,17 @@ func TestTrainCheckoutOrigin(t *testing.T) {
 	if err != nil || p.Failed != "suite" {
 		t.Fatalf("the suite sees both changes: %v, %+v", err, p)
 	}
-	tested := runs.Load()
+	tested, asked := runs.Load(), 0
+	h.Before = func(context.Context) error { asked++; return nil }
 	run, code, err := h.Triage(t.Context(), b, p)
 	if err != nil || run != g.items[1].RunID || code != "member" {
 		t.Fatalf("triage: %q %q %v", run, code, err)
 	}
 	if runs.Load() != tested+4 { // the tip, the base and each change
 		t.Fatalf("%d checks in triage", runs.Load()-tested)
+	}
+	if asked != 4 {
+		t.Fatalf("asked %d times before 4 checks", asked)
 	}
 }
 

@@ -412,7 +412,14 @@ func TestMergeQueueSoloAndOffSwitch(t *testing.T) {
 	if page := get(t, g.h, "/queue", nil).Body.String(); !strings.Contains(page, "The queue is turned off here") {
 		t.Error("/queue does not say that it is off")
 	}
-	owner("/api/queue/settings", `{"repo":"`+queueRepo+`","mode":"land"}`) // no version lands trains yet
+	// Land takes the owner's password, and changes nothing without it.
+	if rec := call(t, g.h, http.MethodPost, "/api/queue/settings", `{"repo":"`+queueRepo+`","mode":"land"}`, sameOriginFetch); rec.Code != http.StatusForbidden {
+		t.Fatalf("land without a password: %d %s", rec.Code, rec.Body)
+	}
+	if got := g.one(`SELECT mode FROM repo_queue_settings`); got != "off" {
+		t.Fatalf("the refusal left the mode at %s", got)
+	}
+	owner("/api/queue/settings", `{"repo":"`+queueRepo+`","mode":"shadow"}`)
 	g.plan()
 	g.wantTrain(1, one)
 	if n := g.count(`SELECT count(*) FROM repo_merge_trains WHERE mode <> 'shadow'`); n != 0 {

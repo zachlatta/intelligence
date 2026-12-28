@@ -514,15 +514,8 @@ func (e *Engine) ReconcileLand(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
-	for k, a := range e.trains {
-		if err := e.scheduleTrains(ctx, k, a); err != nil {
-			errs = append(errs, err)
-		}
-		if a.sampling != nil {
-			if err := e.tellTrains(ctx, k, a); err != nil {
-				errs = append(errs, err)
-			}
-		}
+	if err := e.reconcileReleases(ctx); err != nil {
+		errs = append(errs, err)
 	}
 	if err := e.reconcileVerifications(ctx); err != nil {
 		errs = append(errs, err)
@@ -564,18 +557,29 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 		return err
 	}
 	k := queueRepo{account, repo}
-	a, bound := e.trains[k]
+	a, gate, err := e.releases(ctx, tx, k)
+	if err != nil {
+		return err
+	}
+	shared := gate != ReleasesOff // the lane, with the queue's releases
 	var lane *string
-	if bound {
+	if shared {
 		if busy, err := e.landBusy(ctx, tx, k, a.host.Rules.Lane); err != nil || busy {
 			return err
 		}
 		lane = &a.host.Rules.Lane
 	}
 	at := e.Now()
-	// A lease past its expiry is over: its request did not finish in time.
+	if !shared {
+		// A worktree's reservation counts only beside releases.
+		if _, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at = $3 WHERE account_id = $1 AND repo = $2 AND worker_run_id IS NOT NULL AND released_at IS NULL`, account, repo, at); err != nil {
+			return err
+		}
+	}
+	// A lease past its expiry is over: its request did not finish in time. With releases on, one that
+	// holds their lane is settled by its owner.
 	expired, err := tx.Query(ctx, `UPDATE repo_land_leases SET released_at = $3
-		WHERE account_id = $1 AND repo = $2 AND train_id IS NULL AND worker_run_id IS NULL AND release_lane IS NULL AND released_at IS NULL AND expires_at <= $3 RETURNING id::text`, account, repo, at)
+		WHERE account_id = $1 AND repo = $2 AND train_id IS NULL AND worker_run_id IS NULL AND (release_lane IS NULL OR NOT $4) AND released_at IS NULL AND expires_at <= $3 RETURNING id::text`, account, repo, at, shared)
 	if err != nil {
 		return err
 	}
@@ -703,8 +707,11 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 			l = res.RunContainer.Land
 		}
 		v := judgeLand(c, q, args, l)
-		_, bound := e.trains[queueRepo{account, repo}]
-		if q.LeaseID != nil && !v.holdLease && !(bound && v.status == landUncertain) {
+		_, gate, err := e.releases(ctx, tx, queueRepo{account, repo})
+		if err != nil {
+			return err
+		}
+		if q.LeaseID != nil && !v.holdLease && (gate == ReleasesOff || v.status != landUncertain) {
 			if _, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at = $2 WHERE id = $1 AND released_at IS NULL`, *q.LeaseID, at); err != nil {
 				return err
 			}

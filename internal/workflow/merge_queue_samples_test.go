@@ -132,6 +132,7 @@ func newSignedRig(t *testing.T, skew time.Duration) *signedRig {
 	g := releaseFixture(t, "true")
 	g.k.repo = "github.com/acme/app"
 	g.exec("UPDATE repo_queue_settings SET repo=$1", g.k.repo)
+	g.confirm()
 	g.exec("UPDATE hosts SET projects=replace(projects::text,'example.com/group/app','github.com/acme/app')::jsonb")
 	first := g.add("first", "one", "a")
 	second := g.add("container", "two", "b")

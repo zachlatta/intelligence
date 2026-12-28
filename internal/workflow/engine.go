@@ -32,12 +32,16 @@ import (
 // make each run's project finder, worktree and orchestrator, follows their results, and records
 // the orchestrator's moves. It writes as the tables' owner; accounts read through their own roles.
 type Engine struct {
-	// No production binding. A queue setting or repository file cannot
-	// install a release host, including when both already say land.
+	// trains is what BindReleases set up. Only release_gate.go reads it: whatever acts on a release asks
+	// releases for the mode as well. No queue setting or repository file can put anything here.
 	trains map[queueRepo]trainAuthority
-	p      *pgxpool.Pool
-	reg    *fleet.Registry
-	Now    func() time.Time
+	// ReleaseSetup is what the server's settings say of releases, for /queue.
+	ReleaseSetup ReleaseSetup
+	// MainTip reads a protected branch, to settle a release whose host went away; nil: none is settled.
+	MainTip MainTip
+	p       *pgxpool.Pool
+	reg     *fleet.Registry
+	Now     func() time.Time
 	// HomeZone is the zone of a morning notice to an owner whose own zone is not known; nil is UTC.
 	HomeZone *time.Location
 	// Changes wakes synchronous host reads (such as Git outline verification for project.mode="map").
@@ -1832,7 +1836,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	if !uuidRe.MatchString(runID) {
 		return "", ErrNotFound
 	}
-	if len(e.trains) > 0 && (m.Train || m.Move == "land" || m.Move == "landed") {
+	if e.releasesBound() && (m.Train || m.Move == "land" || m.Move == "landed") {
 		sampled, err := e.sampleMove(ctx, host, runID, m.Train)
 		if err != nil {
 			return "", err
@@ -1903,6 +1907,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		return nil
 	})
 	if err != nil {
+		e.noteSharedWait(ctx, runID, err)
 		return "", err
 	}
 	flushEnded()
@@ -2037,7 +2042,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			text += " · paused"
 			saved += " The run shows as paused until it reports again without --paused, moves or is told to go on."
 		}
-		if len(e.trains) != 0 && onLandStep(r) {
+		if e.releasesBound() && onLandStep(r) {
 			if err := e.trainProgress(ctx, tx, r, m.Paused); err != nil {
 				return "", err
 			}

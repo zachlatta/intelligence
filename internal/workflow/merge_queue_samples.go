@@ -19,6 +19,26 @@ type trainSampling struct {
 	inspect sync.Map
 	cleaned sync.Map // by host: when its old checkouts were last asked to go
 	passes  sync.WaitGroup
+	mu      sync.Mutex
+	closed  bool // the server ends: nothing new starts
+}
+
+// spawn runs f as part of wg, unless the server ends. Passes and workers start each other, so without this
+// one could start after WaitReleases had stopped waiting for its kind.
+func (s *trainSampling) spawn(wg *sync.WaitGroup, f func()) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	wg.Go(f)
+	return true
+}
+
+func (s *trainSampling) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
 }
 
 type trainSubject struct {
@@ -61,13 +81,28 @@ func (v trainEvidence) current() (string, error) {
 var errNoObservation = errors.New("waiting for fresh release evidence")
 
 func (e *Engine) scheduleTrains(ctx context.Context, k queueRepo, a trainAuthority) error {
-	if len(e.trains) == 0 || a.sampling == nil || a.lifetime == nil || a.workers == nil || a.lifetime.Err() != nil {
+	if a.sampling == nil || a.lifetime == nil || a.workers == nil || a.lifetime.Err() != nil {
 		return nil
 	}
-	if err := e.leaveLostHost(ctx, k, a); err != nil {
+	a, gate, err := e.releases(ctx, e.p, k)
+	if err != nil {
 		return err
 	}
-	e.cleanHosts(k, a)
+	if gate != ReleasesLand {
+		if err := e.quietTrains(ctx, k); err != nil {
+			return err
+		}
+	}
+	switch gate {
+	case ReleasesOff:
+		return e.tellTrains(ctx, k, a) // and no host is asked anything
+	case ReleasesDraining:
+	case ReleasesLand:
+		if err := e.leaveLostHost(ctx, k, a); err != nil {
+			return err
+		}
+		e.cleanHosts(k, a)
+	}
 	rows, err := e.p.Query(ctx, `SELECT id::text,release_phase,host FROM repo_merge_trains
  WHERE account_id=$1 AND repo=$2 AND state='releasing' ORDER BY created_at,id`, k.account, k.repo)
 	if err != nil {
@@ -87,7 +122,7 @@ func (e *Engine) scheduleTrains(ctx context.Context, k queueRepo, a trainAuthori
 		if _, busy := a.sampling.active.LoadOrStore(key, true); busy {
 			return
 		}
-		a.sampling.passes.Go(func() {
+		if !a.sampling.spawn(&a.sampling.passes, func() {
 			defer a.sampling.active.Delete(key)
 			work, cancel := context.WithTimeout(a.lifetime, 90*time.Second)
 			defer cancel()
@@ -106,7 +141,9 @@ func (e *Engine) scheduleTrains(ctx context.Context, k queueRepo, a trainAuthori
 			if err := e.tellTrains(work, k, a); err != nil && work.Err() == nil {
 				log.Print("release messages deferred")
 			}
-		})
+		}) {
+			a.sampling.active.Delete(key)
+		}
 	}
 	var next task
 	for _, t := range active {
@@ -119,7 +156,9 @@ func (e *Engine) scheduleTrains(ctx context.Context, k queueRepo, a trainAuthori
 			}
 		}
 	}
-	start(next.ID, next.Host, false)
+	if gate == ReleasesLand {
+		start(next.ID, next.Host, false)
+	}
 	return nil
 }
 
@@ -178,8 +217,11 @@ func (e *Engine) sampleMove(ctx context.Context, host, id string, train bool) (c
 		k, err = e.workerRepo(ctx, tx, r)
 		return err
 	})
-	a, ok := e.trains[k]
-	if err != nil || !ok {
+	if err != nil {
+		return ctx, err
+	}
+	a, gate, err := e.releases(ctx, e.p, k)
+	if err != nil || gate == ReleasesOff {
 		return ctx, err
 	}
 	a, err = e.onlineHost(ctx, e.p, k, a)

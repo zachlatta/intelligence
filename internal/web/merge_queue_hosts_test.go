@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -326,7 +328,12 @@ func newTakeoverRig(t *testing.T) *takeoverRig {
 	g.active = private(sampling.Elem(), "active").Addr().Interface().(*sync.Map)
 	private(a, "workers").Set(reflect.ValueOf(new(sync.WaitGroup)))
 	private(a, "lifetime").Set(reflect.ValueOf(&lifetime).Elem())
-	private(a, "since").Set(reflect.ValueOf(time.Now().Add(-time.Minute)))
+	since := time.Now().Add(-time.Minute).UTC()
+	private(a, "since").Set(reflect.ValueOf(since))
+	private(a, "binding").SetString("a setup")
+	private(a, "policy").SetString("its rules")
+	private(a, "walled").SetBool(true)
+	g.confirm(since)
 	private(a, "signer").Set(reflect.ValueOf(signer("host-1", false)))
 	private(a, "host").Set(reflect.ValueOf(server["host-1"]))
 	private(a, "members").Set(reflect.ValueOf(map[string]*fleet.TrainSigner{"host-3": signer("host-3", true)}))
@@ -342,6 +349,30 @@ func newTakeoverRig(t *testing.T) *takeoverRig {
 	trains.SetMapIndex(k, a)
 	t.Cleanup(func() { cancel(); g.idle() })
 	return g
+}
+
+// confirm has the owner's confirmation of the setup stand, for the settings as they are.
+func (g *takeoverRig) confirm(at time.Time) {
+	g.t.Helper()
+	box, err := secretbox.New(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	var write time.Time
+	if err := g.d.Owner.QueryRow(g.t.Context(), "SELECT updated_at FROM repo_queue_settings WHERE repo = $1", queueRepo).Scan(&write); err != nil {
+		g.t.Fatal(err)
+	}
+	plain, err := json.Marshal(map[string]any{"account": g.target.Account, "repo": queueRepo, "sessionId": "a session", "confirmedAt": at, "write": write,
+		"binding": "a setup", "policy": "its rules"})
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	seal, err := box.Seal(plain, fmt.Sprintf("repo_queue_settings:land:%d:%s", g.target.Account, queueRepo))
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	g.exec(`UPDATE repo_queue_settings SET land_confirmed_at = $2, land_confirmed_write = updated_at, land_binding = 'a setup', land_policy = 'its rules', land_seal = $3 WHERE repo = $1`, queueRepo, at, seal)
+	g.wf.SecretBox = box
 }
 
 // TestReleaseTakeover: a release's host goes away in the middle of its tests. Nothing happens while it may
