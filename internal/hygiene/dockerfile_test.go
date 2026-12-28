@@ -225,9 +225,9 @@ func readDockerfile(t *testing.T) string {
 	return string(b)
 }
 
-// The local race suite should start its longest packages early too, with or
+// The local Go suite should start its longest packages early too, with or
 // without a caller-supplied database. Keep ./... so new packages run as well.
-func TestLocalRaceSuiteStartsSlowPackagesFirst(t *testing.T) {
+func TestLocalGoSuiteStartsSlowPackagesFirst(t *testing.T) {
 	t.Parallel()
 	data, err := os.ReadFile("../../Makefile")
 	if err != nil {
@@ -235,6 +235,6 @@ func TestLocalRaceSuiteStartsSlowPackagesFirst(t *testing.T) {
 	}
 	if !regexp.MustCompile(`(?m)^TEST_PACKAGES := .*\./internal/web \./internal/bot \./internal/web/browsertest .*\./internal/db .*\./\.\.\.$`).Match(data) ||
 		strings.Count(string(data), "go test $(GO_TEST_FLAGS) $(TEST_PACKAGES)") != 2 {
-		t.Error("both local race commands must use the complete, slowest-first package list")
+		t.Error("both local Go commands must use the complete, slowest-first package list")
 	}
 }

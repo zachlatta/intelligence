@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run a command with TEST_DATABASE_URL pointing at Docker or a private local Postgres.
-#   scripts/with-test-postgres go test -race ./...
-#   scripts/with-test-postgres --package go test -race ./internal/whatsnew
+#   scripts/with-test-postgres go test ./...
+#   scripts/with-test-postgres --package go test ./internal/whatsnew
 #
 # It takes this host's test capacity first (scripts/with-test-capacity): a full suite's, or with
 # --package one package's.

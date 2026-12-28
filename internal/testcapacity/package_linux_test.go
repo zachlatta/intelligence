@@ -137,7 +137,7 @@ func TestPackageAllocation(t *testing.T) {
 	if name == "" {
 		return
 	}
-	// Fault in anonymous pages without race detector shadow allocations.
+	// Fault in anonymous pages to charge them to the test's cgroup.
 	mib := 144
 	if name == "postgres" {
 		mib = 288 // one bounded child under the same 256 MiB cap

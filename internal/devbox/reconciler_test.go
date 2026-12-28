@@ -1079,7 +1079,7 @@ func TestDeleteNeverRunsWithoutCommittedWipeRecord(t *testing.T) {
 		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
 		Now:       func() time.Time { return now },
 	}
-	inst, err := rec.Provision(ctx, f.accountID, "devbox-race-1", devbox.Spec{Provider: "hetzner_auction", HourlyUSD: 0.18}, devbox.ProvisionOpts{})
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-concurrent-1", devbox.Spec{Provider: "hetzner_auction", HourlyUSD: 0.18}, devbox.ProvisionOpts{})
 	if err != nil {
 		t.Fatal(err)
 	}

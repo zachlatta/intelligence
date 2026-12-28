@@ -1,6 +1,6 @@
 // Package testshard runs one shard of a go test command, so CI can spread the suite over jobs:
 //
-//	testshard 2/4 go test -race ./internal/web ./...
+//	testshard 2/4 go test ./internal/web ./...
 //
 // Shards 1/4 to 4/4 together run each test once. Most packages go to one shard whole. The slowest
 // (split) go to every shard, and there each shard runs its part of the tests, taken from the list the

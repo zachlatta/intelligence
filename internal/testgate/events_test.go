@@ -1,0 +1,96 @@
+package testgate
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func event(pkg, test, action, output string) string {
+	return fmt.Sprintf("{\"Package\":\"github.com/zachlatta/intelligence/internal/%s\",\"Test\":%q,\"Action\":%q,\"Output\":%q}\n", pkg, test, action, output)
+}
+
+func TestBrowserEvidence(t *testing.T) {
+	t.Parallel()
+	f := repo(t)
+	f.write("internal/web/base.go", "changed")
+	tests := f.host(web, browsers)
+	webPass := event("web", "TestBrowserNetworkChanged", "pass", "")
+	auditPass := event("web/browsertest", "TestAuditBrowser", "pass", "")
+	for i, tc := range []struct{ pass, other string }{{webPass, auditPass}, {auditPass, webPass}} {
+		c := tests[i]
+		if err := c.verify(strings.NewReader(tc.pass), &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+		for _, in := range []string{strings.Replace(tc.pass, "pass", "skip", 1), tc.other} {
+			if err := c.verify(strings.NewReader(in), &bytes.Buffer{}); err == nil {
+				t.Fatal("accepted missing browser driver")
+			}
+		}
+	}
+	c := tests[0]
+	for _, reason := range []string{"uv not available", "playwright/chromium unavailable", "no Chrome found"} {
+		in := webPass + event("web", "TestDemoBrowser", "output", reason) + event("web", "TestDemoBrowser", "skip", "")
+		if err := c.verify(strings.NewReader(in), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "TestDemoBrowser") {
+			t.Fatalf("accepted browser skip for %q: %v", reason, err)
+		}
+	}
+	for _, reason := range []string{"DEMO_OUT not set", "LOW_DISK_DEMO_OUT or DEMO_CHROME not set"} {
+		in := webPass + event("web", "TestCaptureLowDiskQueueDemo", "output", reason) + event("web", "TestCaptureLowDiskQueueDemo", "skip", "")
+		if err := c.verify(strings.NewReader(in), &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDockerEvidence(t *testing.T) {
+	t.Parallel()
+	f := repo(t)
+	f.docker = true
+	f.write("internal/runner/base.go", "changed")
+	c := f.host(runner)[0]
+	var in string
+	for _, name := range []string{"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerPostgresNeedsEachCapability", "TestTryOnDocker", "TestSavedSetupOnDocker"} {
+		in += event("runner", name, "pass", "")
+	}
+	if err := c.verify(strings.NewReader(in), &bytes.Buffer{}); err == nil {
+		t.Fatal("accepted missing Docker tests")
+	}
+	const nft = "this host cannot fence run networks (INTELLIGENCE_NETFW_NFT): nft -c -f -: permission denied"
+	const registry = "set INTELLIGENCE_REGISTRY_TEST=1 to pull an image and remove it"
+	const offline = "Docker's own bridge cannot reach the internet, so the refusals below would prove nothing"
+	for name, why := range map[string]string{"TestDockerRemovesOnlyAnUnusedImage": registry, "TestEnvironmentOnDocker": nft} {
+		why = "    environment_docker_test.go:123: " + why + "\n"
+		in += event("runner", name, "output", why) + event("runner", name, "skip", "")
+	}
+	var out bytes.Buffer
+	if err := c.verify(strings.NewReader(in), &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"SKIP", "INTELLIGENCE_REGISTRY_TEST", "INTELLIGENCE_NETFW_NFT"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q in %q", want, out.String())
+		}
+	}
+	for _, tc := range []struct {
+		from, to string
+		allowed  bool
+	}{
+		{nft, offline, true},
+		{nft, "this host cannot fence run networks (INTELLIGENCE_NETFW_NFT): docker version --format: daemon unavailable", false},
+		{nft, registry, false},
+		{registry, nft, false},
+		{registry, offline, false},
+		{registry, "no image to pull and remove: docker: command not found", false},
+	} {
+		err := c.verify(strings.NewReader(strings.Replace(in, tc.from, tc.to, 1)), &out)
+		if (err == nil) != tc.allowed {
+			t.Errorf("replacing %q with %q: %v", tc.from, tc.to, err)
+		}
+	}
+	in = strings.Replace(in, "this host cannot fence run networks", "no Docker", 1)
+	if err := c.verify(strings.NewReader(in), &out); err == nil {
+		t.Fatal("accepted no Docker")
+	}
+}

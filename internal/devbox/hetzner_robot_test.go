@@ -241,7 +241,7 @@ func TestRobotCreateRaceGuardSubstitutesWithinTenPercent(t *testing.T) {
 	spec := approved(t, p)
 	robot.with(func() { delete(robot.products, 1000006) }) // sold between the proposal and the click
 
-	ref, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-race-1", Spec: spec,
+	ref, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-concurrent-1", Spec: spec,
 		HardExpiresAt: testNow.Add(8 * time.Hour), SpendCapUSD: 2.50})
 	if err != nil {
 		t.Fatal(err)
@@ -261,7 +261,7 @@ func TestRobotCreateRaceGuardSubstitutesWithinTenPercent(t *testing.T) {
 	p2 := newRobotProvider(t, robot2, box2)
 	spec2 := approved(t, p2)
 	robot2.with(func() { robot2.soldOnOrder[1000006] = true })
-	if _, err := p2.Create(context.Background(), devbox.CreateReq{HostName: "devbox-race-2", Spec: spec2,
+	if _, err := p2.Create(context.Background(), devbox.CreateReq{HostName: "devbox-concurrent-2", Spec: spec2,
 		HardExpiresAt: testNow.Add(8 * time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestRobotCreateFailsSafelyWithoutAnEquivalent(t *testing.T) {
 	spec := approved(t, p)
 	robot.with(func() { delete(robot.products, 1000006) })
 
-	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-race-3", Spec: spec,
+	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-concurrent-3", Spec: spec,
 		HardExpiresAt: testNow.Add(8 * time.Hour)})
 	if !errors.Is(err, devbox.ErrSoldOut) {
 		t.Fatalf("err = %v, want ErrSoldOut", err)

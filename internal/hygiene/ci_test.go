@@ -12,15 +12,14 @@ import (
 const ciWorkflow = "../../.github/workflows/ci.yml"
 
 // ciOnce lists what CI runs, each in one place: a second one costs minutes and checks nothing new.
-// The formal models have no line of their own: make test-race runs them, with -race, as
-// internal/workflow's tests.
+// The formal models have no line of their own: make test-go runs them in internal/workflow.
 var ciOnce = map[string]string{
-	"the type check":                          "make typecheck",
-	"the bundle check":                        "make check-web-dist",
-	"the browser script tests":                "make test-web",
-	"gofmt, vet and lint, and the race suite": "make ${{ github.job == 'lint' && 'fmt-vet lint' || 'test-race' }}",
-	"the image build's test stage":            "docker build --target test ",
-	"gitleaks":                                "./gitleaks git . ",
+	"the type check":                        "make typecheck",
+	"the bundle check":                      "make check-web-dist",
+	"the browser script tests":              "make test-web",
+	"gofmt, vet and lint, and the Go suite": "make ${{ github.job == 'lint' && 'fmt-vet lint' || 'test-go' }}",
+	"the image build's test stage":          "docker build --target test ",
+	"gitleaks":                              "./gitleaks git . ",
 }
 
 // ciConditional has the only steps that may have a condition, each up to its condition and what it

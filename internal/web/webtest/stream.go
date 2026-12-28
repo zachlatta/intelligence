@@ -90,9 +90,8 @@ func (b *Host) ReadFrame(ctx context.Context) (hostclient.Frame, error) {
 	}
 }
 
-// StreamWait bounds each wait on a host stream: the hello, an ack, a command. It only ends a
-// wait that would fail anyway, so it is generous: under -race, with every package's tests
-// sharing the machine and Postgres, the hello's three queries can take more than a few seconds.
+// StreamWait bounds each wait for a hello, an ack or a command on a host stream.
+// The hello's three queries can take several seconds when all packages share Postgres.
 const StreamWait = 30 * time.Second
 
 // StreamURL is the address of host's stream on srv.

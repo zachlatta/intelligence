@@ -40,7 +40,7 @@ func TestWorkflowWorktreeBase(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.fetchRace == "" {
-				t.Parallel() // the fetch-race cases set PATH (t.Setenv), so they stay serial
+				t.Parallel() // the concurrent fetch cases set PATH (t.Setenv), so they stay serial
 			}
 			dir := t.TempDir()
 			origin := filepath.Join(dir, "origin.git")

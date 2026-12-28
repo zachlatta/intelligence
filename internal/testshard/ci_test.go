@@ -31,7 +31,7 @@ func ciProblems(workflow, makefile string) []string {
 		problems = append(problems, "the test job changes its list of shards")
 	}
 	if strings.Count(makefile, "$(TEST_SHARD_CMD) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES)") != 2 {
-		problems = append(problems, "make test-race does not take the shard with and without TEST_DATABASE_URL")
+		problems = append(problems, "make test-go does not take the shard with and without TEST_DATABASE_URL")
 	}
 	if !regexp.MustCompile(`(?m)^TEST_SHARD_CMD = \$\(if \$\(TEST_SHARD\),\$\(if \$\(CI\),go run \./cmd/testshard \$\(TEST_SHARD\),\$\(error `).MatchString(makefile) {
 		problems = append(problems, "a stray TEST_SHARD could make make test on a host run part of the suite")

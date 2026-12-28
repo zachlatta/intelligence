@@ -1,14 +1,12 @@
-.PHONY: test test-suite test-checks test-race test-full test-pkg test-line whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
+.PHONY: test-static test-host test-suite-gate lint-tests
+.PHONY: test test-suite test-checks test-go test-full test-pkg test-line whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
 # test, so -vet=off avoids repeating it.
 #
 # Full suites limit concurrency and Go heap growth. Package jobs have a separate budget
-# (README, Test capacity). Measured on a 16-core host for cold `go test -race -count=1 ./...`:
-#   unbounded (-p 8 -parallel 16):                    1785 MiB peak Go RSS
-#   GOGC=50 GOMEMLIMIT=384MiB -p 8 -parallel 16:      1465 MiB peak Go RSS
-#   GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12:      1287 MiB peak Go RSS (fastest, ~32s @ load 25)
+# (README, Test capacity).
 # The shared warm Postgres container adds about 2.1 GiB of databases on tmpfs for a suite's 72 slots;
 # dbtest drops what other migration versions left before it makes more.
 # When checks overlap, budget one package per two CPUs, up to twelve. Each package
@@ -34,32 +32,42 @@ GO_TEST_FLAGS += -gcflags='github.com/zachlatta/intelligence/...=-dwarf=false -l
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
 # (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
-LINT_TESTS := ^(TestLocalRaceSuiteStartsSlowPackagesFirst|TestCleanCheckoutMakeTestInstallsBunDepsBeforeRaceAndChecks|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestWebTestsDoNotListTheirOwnDirectory|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerTestStageMountsTheSource|TestDockerBrowserTestsGetTheirPreload|TestDockerTypeCheckRunsBesideTheTests|TestDockerTestStageRunsTheSlowestPackagesFirst|TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests|TestDockerReleaseBuildsLinuxAmd64Once|TestDockerTestsCompileLikeTheReleaseBinaries|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
+LINT_TESTS := ^(TestLocalGoSuiteStartsSlowPackagesFirst|TestCleanCheckoutMakeTestInstallsBunDepsBeforeGoTestsAndChecks|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestWebTestsDoNotListTheirOwnDirectory|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerTestStageMountsTheSource|TestDockerBrowserTestsGetTheirPreload|TestDockerTypeCheckRunsBesideTheTests|TestDockerTestStageRunsTheSlowestPackagesFirst|TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests|TestDockerReleaseBuildsLinuxAmd64Once|TestDockerTestsCompileLikeTheReleaseBinaries|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
 LINT_FLAGS = $(GO_TEST_FLAGS)
 
-# What every commit must pass. Database tests need TEST_DATABASE_URL (a superuser URL); without it,
+# Optional full native run. Database tests need TEST_DATABASE_URL (a superuser URL); without it,
 # scripts/with-test-postgres reuses a warm tmpfs Postgres 18 on 127.0.0.1:15432 (stable URL so
 # Go's test cache hits for unchanged DB packages). It takes the host's full-suite lock itself.
 test:
 	scripts/with-test-capacity $(MAKE) -j$(TEST_JOBS) test-suite
 
-# Keep both jobs under one host lease. Run checks serially alongside the race
+# Keep both jobs under one host lease. Run checks serially alongside the Go
 # suite only on larger hosts. Make waits for both and propagates either failure.
 TEST_JOBS := $(shell if [ "$(NPROC)" -ge 6 ]; then echo 2; else echo 1; fi)
 # Start long packages first, as in the image build. Go deduplicates ./... .
 TEST_PACKAGES := ./internal/web ./internal/bot ./internal/web/browsertest ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
-# CI runs the race suite in shards, TEST_SHARD=2/4 the second of four (internal/testshard). Anywhere
+# CI runs the Go suite in shards, TEST_SHARD=2/4 the second of four (internal/testshard). Anywhere
 # else the suite is whole.
 TEST_SHARD_CMD = $(if $(TEST_SHARD),$(if $(CI),go run ./cmd/testshard $(TEST_SHARD),$(error TEST_SHARD runs part of the suite: it is for CI)))
 # The pinned Bun (.bun-version), fetched when the machine's own is another version or missing.
 BUN := scripts/bun
-# Share one frozen, script-free install prerequisite across test-race and test-checks so neither job
+# Share one frozen, script-free install prerequisite across test-go and test-checks so neither job
 # starts before happy-dom and TypeScript are installed, and -j2 never runs duplicate or concurrent
 # installs. INTELLIGENCE_NO_BUN=1 leaves out the type check and the tests that run under Bun: a stage
 # or machine that cannot have it says so itself.
 WEB_DEPS := $(if $(INTELLIGENCE_NO_BUN),,node_modules/.installed)
 
-test-suite: test-race test-checks
+test-suite: test-go test-checks
+
+# The gate already ran lint-go in preflight. Keep the same lint-tagged tests as lint.
+test-static: typecheck-if-available fmt-vet lint-tests
+
+test-host: override GO_TEST_P := 1
+test-host:
+	@$(GO_TEST_ENV) go run ./cmd/testgate host $(GO_TEST_FLAGS)
+
+test-suite-gate:
+	$(GO_TEST_ENV) go run ./cmd/testgate suite $(GO_TEST_FLAGS)
 
 test-checks: typecheck-if-available
 	scripts/skip-unchanged fmt-vet ':(glob)**/*.go' go.mod go.sum Makefile -- $(MAKE) --no-print-directory fmt-vet
@@ -69,7 +77,7 @@ test-checks: typecheck-if-available
 # merges per-group -test.testlogfile outputs so Go's test cache hits cleanly on repeated make test).
 WEB_GROUPS := $(shell if [ "$(GO_TEST_PARALLEL)" -ge 8 ] 2>/dev/null; then echo 2; else echo 1; fi)
 
-test-race: $(WEB_DEPS)
+test-go: $(WEB_DEPS)
 	@if [ -n "$$TEST_DATABASE_URL" ]; then \
 		INTELLIGENCE_WEB_GROUPS=$${INTELLIGENCE_WEB_GROUPS:-$(WEB_GROUPS)} $(GO_TEST_ENV) $(TEST_SHARD_CMD) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
 	else \
@@ -93,9 +101,11 @@ test-full:
 # Docker test stage), then the Go strictness wall (lint-go). The repo-wide
 # checks are skipped when the tree's bytes, HEAD, origin/main and the index match a passing run
 # (scripts/skip-unchanged), not only when Go's mtime-keyed test cache says so.
-lint:
-	scripts/skip-unchanged lint --tree -- env $(GO_TEST_ENV) go test -tags=lint $(LINT_FLAGS) -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest ./internal/preflight
+lint: lint-tests
 	@$(MAKE) --no-print-directory lint-go
+
+lint-tests:
+	scripts/skip-unchanged lint --tree -- env $(GO_TEST_ENV) go test -tags=lint $(LINT_FLAGS) -skip= -list= -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest ./internal/preflight
 
 # The Go strictness wall: golangci-lint (.golangci.yml: errcheck, exhaustive, govet, ineffassign,
 # staticcheck, unused) and nilaway (nil dereferences, through go vet -vettool). Both are pinned in

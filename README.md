@@ -4415,10 +4415,10 @@ blocks the move until both are given again at it. V1 runs and their gates are un
 
   ```yaml
   checks:
-    - name: preflight
-      run: make preflight
-    - {name: test, run: make test, timeout: 45m, heavy: true}
-    - {name: style, run: make lint, required: false}
+    - {name: preflight, run: make preflight, timeout: 10m, public: true}
+    - {name: static, run: make test-static, timeout: 15m}
+    - {name: host-tests, run: make test-host, timeout: 30m}
+    - {name: suite, run: make test-suite-gate, timeout: 60m, heavy: true}
   ```
 
   Each has a `name` (lower case, digits, `.`, `_`, `-`), a `run` command line (`sh -c`, from the
@@ -6241,9 +6241,9 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   It decides nothing then: no push, no repeated review, no `land_checks` row. So on a machine that must
   not run the suite, run neither `checks` nor `land`: a base branch that moved makes `land` start it.
 - **A check's time limit includes its wait for a test slot.** The limit is its `timeout` in
-  `gates.yaml` (45 minutes for this repository's `make test`), or 45 minutes for a `make test` that
+  `gates.yaml` (60 minutes for this repository's `suite`), or 45 minutes for a `make test` that
   `AGENTS.md` asks for and for `--test`. It starts with the command (`runCheck` in
-  `internal/runner/gates.go`), and `make test` waits for the host's full-suite lock inside that
+  `internal/runner/gates.go`), and `make test-suite-gate` waits for the host's full-suite lock inside that
   command (Test capacity). A check that runs out of time in the line has failed: `checks` records no
   pass, and `land` sends the run back to its sign-off. `make test-line` shows the line first.
 - **A pass made elsewhere does not count.** The record is one checkout's: another machine, or another
@@ -9878,6 +9878,33 @@ follows the server both forward and back, so a rollback rolls the hosts back too
 
 ## Develop
 
+Before committing, run the first three checks below in order. Before pushing, the final commit
+must pass all four. For V1, run `intelligence workflow checks` before sign-off so landing can reuse
+the recorded pass. V2 runs the checks in a scratch checkout. Outside a workflow, finish with
+`make test-docker` on the host.
+
+1. `make preflight` checks outgoing changes and runs `lint-go` (golangci-lint and nilaway).
+2. `make test-static` runs the TypeScript check when available, gofmt, go vet and the same
+   lint-tagged Go tests as `make lint`. It leaves `lint-go` to preflight.
+3. `make test-host` selects tests that need a browser or a Docker daemon. It uses the landing
+   range if supplied. Otherwise it compares the commit with the supplied base or the merge base
+   with `origin/main` or `main`. Local runs include staged, unstaged and untracked non-ignored
+   files. Both sides of moves count.
+   - Changes under `internal/web` or `internal/bot` require uv, offline Playwright and Chromium.
+     The check runs the browser tests in `internal/web` by name and all of the dedicated
+     `internal/web/browsertest` package. It verifies that a real driver passed in each package.
+   - Changes under `internal/runner` run only its seven real Docker tests. The check requires a
+     working daemon and reports optional registry, bridge and nftables skips.
+   - Other changes need no host tests. If Git cannot determine the changes, both groups run.
+   - When adding a driver to either mixed package, update the list in `internal/testgate/gate.go`.
+     `TestHostSelectorsMatchDrivers` checks those lists against the test sources.
+4. `make test-suite-gate` runs `make test-docker` on a host, where missing Docker fails the check.
+   A V2 container also runs it if `docker info` succeeds. Without a daemon, V2 reports that it
+   cannot build the image and runs `go test -count=1 ./...` with local Postgres 18. In that
+   container both checks refuse runner changes or an unknown diff. Land those with a V1 run.
+
+The full native suite remains available for local development.
+
 ```sh
 make test       # typecheck, gofmt, go vet, make lint, cached go test against warm Postgres
 make test-full  # same as make test with -count=1 (uncached full run)
@@ -9888,17 +9915,17 @@ make base-images # pinned and upstream base image digests, and BusyBox in postgr
 make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
 ```
 
-With at least six CPUs available, the local race suite starts alongside the serial checks
-under one capacity lease, with one race package per two CPUs up to six packages. Both must pass. Use `TEST_JOBS=1` to run them sequentially.
+With at least six CPUs available, `make test` starts the native Go suite alongside the serial checks
+under one capacity lease, with one package per two CPUs up to twelve packages. Both must pass. Use `TEST_JOBS=1` to run them sequentially.
 Both jobs share one `node_modules/.installed` prerequisite
 (`scripts/bun install --frozen-lockfile --ignore-scripts`), so `happy-dom` and TypeScript are installed once
 before either starts and a failed install stops the suite before either runs. `INTELLIGENCE_NO_BUN=1`
 leaves out type-checking and the browser script tests on a machine that cannot have Bun; CI and the
 image build require them.
-The race suite starts long packages first and includes every package matched by `./...`.
+The `test-go` target starts long packages first and includes every package matched by `./...`.
 
-CI runs the race suite in 4 jobs, each with its own shard: `cmd/testshard 2/4 go test ... ./...` runs
-the second of four (`make test-race` with `TEST_SHARD=2/4`, which fails outside CI, so `make test` on a
+CI runs the Go suite in 4 jobs, each with its own shard: `cmd/testshard 2/4 go test ... ./...` runs
+the second of four (`make test-go` with `TEST_SHARD=2/4`, which fails outside CI, so `make test` on a
 host is always the whole suite). A package goes to one shard, but for the two slowest, `internal/web`
 and `internal/bot`, whose tests are dealt out to all of them from the list the test binary itself
 gives. So a new test or package needs no change to run, once; with `-list .` a shard lists its tests
@@ -9986,7 +10013,7 @@ this section name. A digest bump never lands without that table matching. The we
 `scripts/base-images drift` against the latest upstream images and fails when the table no longer
 holds there; it gates no push and no deploy, so a red run is the signal to bump.
 
-**CI** (`.github/workflows/ci.yml`) has a job for each kind of check, side by side: `test` (the race
+**CI** (`.github/workflows/ci.yml`) has a job for each kind of check, side by side: `test` (the Go
 suite, with the formal state-machine models), `lint` (gofmt, `go vet`, the repo-wide checks and the
 strictness wall), `web` (type check, bundle check, browser script tests), `docker-test` (the image
 build's test stage) and `secrets` (gitleaks). Together they are what `make test` runs, and more, with
@@ -10052,8 +10079,8 @@ the disk.
 Repo-wide file walks (hygiene scans, tracked/outgoing agent-output checks, doc-comment checks,
 server clock-formatting checks, and `dbtest`'s template/parallel checks) live behind the `lint`
 build tag so editing one package does not bust unrelated packages in `go test ./...`. `make test`
-and CI run them via `make lint` (`LINT_TESTS`, without `-race`: they only read files), and the
-Docker image build runs `go test -tags=lint -count=1 ./...`. `make test` skips `make lint`, the
+and CI run them via `make lint` (`LINT_TESTS`). The Docker image build runs
+`go test -tags=lint -count=1 ./...`. `make test` skips `make lint`, the
 type check and gofmt + `go vet` when their inputs' bytes match a run that passed
 (`scripts/skip-unchanged`, keyed in the Git directory); `make test-full` and CI always run them.
 On hosts with at least eight CPUs, `make test-full` splits the web package into two
@@ -10087,8 +10114,7 @@ Every test in database packages starts with `t.Parallel()`, since each has its o
 `TestEveryDatabasePackageTestRunsInParallel` (in `internal/dbtest`, run by `make lint`) fails on one
 that does not, unless a line of its doc comment starts with "Not parallel:" and says why. Parallel
 tests must not write into shared fixtures such as `sampleReport` or `workflow.Starting`: copy them,
-and decode JSON into a new value, not a copy that shares their slices. The race detector fails such
-a test.
+and decode JSON into a new value, not a copy that shares their slices.
 
 ### Type-checking and bundling the browser scripts
 
@@ -10154,7 +10180,7 @@ when a script such as `WORKFLOW_MAP_SCRIPT` is set, still drive a real browser t
 
 `make typecheck`, `make build-web`, `make check-web-dist` and `make test-web` install the toolchain first
 (`scripts/bun install --frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`) when it
-is missing or old. `make test` and `make test-full` install it once before either `test-race` or
+is missing or old. `make test` and `make test-full` install it once before either `test-go` or
 `test-checks` starts. CI and the image build always type-check: CI in its `web` job, and the image
 build in a `typecheck` stage that the test stage needs, so a type error fails the build and nothing
 deploys.
@@ -10179,15 +10205,15 @@ deploys.
 
 This repository is public. Three gates keep private details out of it:
 
-- `internal/hygiene` (in `make test`, so in CI and the image build) fails on any file that holds a
+- `internal/hygiene` (in `make test-static`, `make test`, CI and the image build) fails on any file that holds a
   private or tailnet address, a tailnet name, a home-directory path, an email outside `example.com`,
   a private key or a token. Tests use `192.0.2.0/24`, `/home/someone` and `someone@example.com`.
 - `internal/hygiene` also fails when Git tracks agent output or data: anything under `work/`,
   `scratch/`, `.factory-scratch/` or `.factory-evidence/`, or a CSV, TSV, spreadsheet, Parquet,
   DuckDB, SQLite or JSON Lines file. Reports and their data are delivered privately, never committed
   here. It also fails when a commit not yet on `origin/main`, a merge included, adds such a file, even if a later
-  commit deletes it, since the push would publish it. It needs `.git`, so it runs in `make test` and
-  CI, not the image build (which has no `.git`); the outgoing check needs an `origin/main` ref.
+  commit deletes it, since the push would publish it. It needs `.git`, so it runs in `make test-static`,
+  `make test` and CI. The image build has no `.git`. The outgoing check needs an `origin/main` ref.
 - CI runs gitleaks over every commit on every push and pull request.
 
 On GitHub, `main` cannot be force-pushed or deleted, secret scanning with push protection is on,
@@ -11044,7 +11070,7 @@ that still holds the files; the server cannot recover them from a path alone.
 ## Test capacity
 
 One full test suite runs at a time on a host, and the run that is next to land goes first.
-`make test`, `make test-full` and `make test-docker` take the lock themselves
+`make test`, `make test-full`, `make test-docker` and `make test-suite-gate` take the lock themselves
 (`scripts/with-test-capacity`, `internal/testcapacity`), for the whole suite, `go vet`, `make lint`
 and Postgres included, so nobody has to remember a `flock` and nobody should add one.
 
@@ -11052,7 +11078,9 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   or `scripts/with-test-postgres <command>`, unless it says `--package`. A suite run against an
   existing database (`TEST_DATABASE_URL`) and a custom one
   (`scripts/with-test-capacity go test -timeout=30m ./...`) take it the same way.
-- **What shares the two lighter slots.** One package's tests: `make test-pkg PKG=./internal/web`
+- **What shares the two lighter slots.** `make test-host` runs selected packages one at a time
+  in one slot, even when the diff is unknown. Other commands that take one slot include
+  `make test-pkg PKG=./internal/web`
   (against the shared warm Postgres, or a one-shot container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`),
   `make whatsnew-shot` and `scripts/with-test-capacity --package <command>`.
   A command that names every package (`./...`) is a full suite whatever it says. A running
@@ -11062,9 +11090,8 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   -u GOMEMLIMIT'` takes them off the compiler, which would spend four times the CPU on `internal/web`.
   A suite that has the lock and lacks a slot gets the next one,
   ahead of the packages in line. Narrow tests with `-run` can run directly.
-- **One area's usual loop.** After a change in `internal/web` or `internal/bot`, most of the wait is
-  the compiler: with `-race` it has one thread for a package. The Makefile's flags leave it less to
-  do, so run one pattern through it, `GOFLAGS='-run=^TestSchedule' make test-pkg PKG=./internal/web`,
+- **One area's usual loop.** For a change in `internal/web` or `internal/bot`, run one pattern with
+  `GOFLAGS='-run=^TestSchedule' make test-pkg PKG=./internal/web`,
   or give a direct `go test` the same `-gcflags` (`GO_TEST_FLAGS` in the Makefile).
 - **One package's budget.** `make test-pkg` sets `-p 2`. The package wrapper appends `-p=2`
   to `GOFLAGS` so each `go test` runs at most two test programs at once by default, even
@@ -11073,10 +11100,7 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
 
   On Linux with a systemd user manager, `busctl` and delegated cgroup v2 memory control,
   the command and all its children share **7 GiB of RAM and no swap**. A Go heap target alone
-  misses race detector memory and child processes such as browsers. In three uncached
-  `internal/web` race runs on a 24-core host, adding each run's RAM and swap peaks gave
-  4.81–5.31 GiB. The peaks can occur at different times. The limit leaves about 32% above
-  the largest sum without shifting pressure into swap. A package that exceeds it stops as
+  misses child processes such as browsers. A package that exceeds the limit stops as
   a group and the wrapper reports why. When a larger test needs room and the host has it,
   set a positive whole number of MiB, for example
   `INTELLIGENCE_TEST_PACKAGE_MIB=8192 make test-pkg PKG=./internal/web`.

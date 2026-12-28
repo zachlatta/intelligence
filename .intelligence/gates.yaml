@@ -14,7 +14,13 @@ checks:
     run: make preflight
     timeout: 10m
     public: true # landing runs it again on the rebased range (private strings in outgoing commits)
-  - name: test
-    run: make test
-    timeout: 45m
+  - name: static
+    run: make test-static
+    timeout: 15m
+  - name: host-tests
+    run: make test-host
+    timeout: 30m
+  - name: suite
+    run: make test-suite-gate
+    timeout: 60m
     heavy: true

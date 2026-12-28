@@ -5,9 +5,19 @@ Read `README.md` first.
 ## Code
 
 - Go, test-first: write the failing test, watch it fail, then make the change.
-- `make test` (typecheck, gofmt, `go vet ./...`, `make lint` with its golangci-lint and nilaway
+- Before every commit, pass `make preflight`, `make test-static` and `make test-host`, in that
+  order. Changes under `internal/web` or `internal/bot` require the browser tests in `internal/web`
+  and all of `internal/web/browsertest`. Changes under `internal/runner` require its real Docker
+  tests. An unknown diff requires both groups.
+  Before pushing, pass the suite on the final commit too. For V1, run
+  `intelligence workflow checks` in the committed worktree before sign-off. It records all four
+  checks for landing, including `make test-docker`. Outside a workflow, run `make test-docker`
+  after the first three checks. V2 runs the declared checks itself. Only a V2 container without
+  Docker uses local Postgres for the full Go suite. In that case, use V1 for runner changes or
+  an unknown diff.
+- For an optional full native run, use `make test` (typecheck, gofmt, `go vet ./...`, `make lint` with its golangci-lint and nilaway
   wall `make lint-go`, and `go test ./...` against the warm tmpfs Postgres container, or a
-  one-shot container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`) passes before every commit. Use `make test-full` for an uncached `-count=1` run.
+  one-shot container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`). Use `make test-full` for an uncached `-count=1` run.
   The one-shot container is capped at `INTELLIGENCE_TEST_PG_MEMORY` (default `6g`) and
   `INTELLIGENCE_TEST_PG_MEMORY_SWAP` (memory plus swap, default `10g`). The warm container has no cap.
   To raise the caps for a full suite, run
@@ -30,8 +40,7 @@ Read `README.md` first.
   `INTELLIGENCE_TEST_PG_EPHEMERAL=1`), or `scripts/with-test-capacity --package go test ...`. The whole
   web package and `internal/web/browsertest` are heavy: run them that way. Narrow package tests with
   `-run` can run directly while iterating. Do not run 10–20x repeat loops over a whole package to
-  check for flakes: run `-run='^TestName$' -count=3` on the changed test instead. Run `make test`
-  before committing.
+  check for flakes: run `-run='^TestName$' -count=3` on the changed test instead.
 - Run `make preflight` before you hand off (end a step, ask for review, push), and fix everything it
   reports: private strings in any outgoing commit, a missing What's New entry, a migration ordered
   before ones on `origin/main`, a stale `internal/web/dist`, a GNU-only option added to a shell

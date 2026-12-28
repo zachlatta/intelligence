@@ -257,11 +257,13 @@ func TestThisRepositorysGatesParse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The gates: preflight (public, so landing runs it on the rebased range) and the heavy suite.
+	// Only preflight is public. The full suite runs last.
 	checks, err := ParseGates(src)
 	want := []GateCheck{
 		{Name: "preflight", Run: "make preflight", Timeout: 10 * time.Minute, Required: true, Public: true},
-		{Name: "test", Run: "make test", Timeout: 45 * time.Minute, Heavy: true, Required: true},
+		{Name: "static", Run: "make test-static", Timeout: 15 * time.Minute, Required: true},
+		{Name: "host-tests", Run: "make test-host", Timeout: 30 * time.Minute, Required: true},
+		{Name: "suite", Run: "make test-suite-gate", Timeout: 60 * time.Minute, Heavy: true, Required: true},
 	}
 	if err != nil || len(checks) != len(want) {
 		t.Fatalf("%+v %v", checks, err)

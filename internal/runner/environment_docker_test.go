@@ -27,6 +27,10 @@ import (
 // has it.
 const dockerPostgres = "postgres:18-bookworm"
 
+func requireDocker() bool {
+	return os.Getenv("INTELLIGENCE_REQUIRE_RUNNER_DOCKER_TESTS") == "1"
+}
+
 // dockerT runs docker for a test and returns its output.
 func dockerT(t *testing.T, args ...string) string {
 	t.Helper()
@@ -37,10 +41,13 @@ func dockerT(t *testing.T, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// dockerPostgresByDigest skips without Docker, and is the test Postgres as an environment names it.
+// The host check requires real Docker. Ordinary runs can skip it.
 func dockerPostgresByDigest(t *testing.T) string {
 	t.Helper()
 	if out, err := exec.Command("docker", "version", "--format", "{{.Server.Version}}").CombinedOutput(); err != nil {
+		if requireDocker() {
+			t.Fatalf("no Docker: %v: %s", err, strings.TrimSpace(string(out)))
+		}
 		t.Skipf("no Docker: %s", strings.TrimSpace(string(out)))
 	}
 	if exec.Command("docker", "image", "inspect", dockerPostgres).Run() != nil {
@@ -51,6 +58,51 @@ func dockerPostgresByDigest(t *testing.T) string {
 		t.Fatal("the test Postgres has no digest")
 	}
 	return "docker.io/library/postgres@" + digest
+}
+
+func TestDockerProbeFailures(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		probe    string
+		optional bool
+	}{
+		{"docker version --format: daemon unavailable", false},
+		{"nft -c -f -: permission denied", true},
+		{"unexpected failure", false},
+	} {
+		if optionalFenceFailure(tc.probe) != tc.optional {
+			t.Errorf("wrong probe classification for %q", tc.probe)
+		}
+	}
+	for _, tc := range []struct {
+		script          string
+		reached, failed bool
+	}{
+		{"exit 125", false, true},
+		{"exit 1", false, true},
+		{"echo connecting; exit 127", false, true},
+		{"echo connecting; exit 124", false, false},
+		{"echo connecting; exit 1", false, false},
+		{"echo connecting", true, false},
+	} {
+		reached, err := dockerReachable(exec.CommandContext(t.Context(), "sh", "-c", tc.script))
+		if reached != tc.reached || (err != nil) != tc.failed {
+			t.Errorf("%q: reached %v, err %v", tc.script, reached, err)
+		}
+	}
+	if _, err := dockerReachable(exec.CommandContext(t.Context(), filepath.Join(t.TempDir(), "missing"))); err == nil {
+		t.Error("missing Docker CLI treated as a connection refusal")
+	}
+}
+
+func TestRequiredDockerCannotSkip(t *testing.T) {
+	t.Parallel()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDockerServiceIsConfined$", "-test.v")
+	cmd.Env = append(os.Environ(), "PATH="+t.TempDir(), "INTELLIGENCE_REQUIRE_RUNNER_DOCKER_TESTS=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "no Docker") || !strings.Contains(string(out), "--- FAIL: TestDockerServiceIsConfined") {
+		t.Fatalf("missing Docker should fail a required run: %v\n%s", err, out)
+	}
 }
 
 // A real Postgres starts as a service does, with the three capabilities and nothing else, and
@@ -213,13 +265,19 @@ func TestDockerRemovesOnlyAnUnusedImage(t *testing.T) {
 		t.Skip("set INTELLIGENCE_REGISTRY_TEST=1 to pull an image and remove it")
 	}
 	const small = "docker.io/library/busybox@sha256:"
-	out, err := exec.Command("docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", "docker.io/library/busybox:stable").Output()
+	out, err := d.cmd(ctx, "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", "docker.io/library/busybox:stable")
+	if err != nil {
+		skipRegistry(t, err)
+	}
 	image := small + strings.TrimPrefix(strings.TrimSpace(string(out)), "sha256:")
-	if err != nil || !serviceImageRE.MatchString(image) || d.HasImage(ctx, image) {
-		t.Skip("no image to pull and remove: the registry is out of reach, or the host has it already")
+	if !serviceImageRE.MatchString(image) {
+		t.Fatal("invalid registry image digest")
+	}
+	if d.HasImage(ctx, image) {
+		t.Skip("no image to pull and remove: the host has it already")
 	}
 	if err := d.PullPublic(ctx, image); err != nil {
-		t.Skipf("no image to pull and remove: %v", err)
+		skipRegistry(t, err)
 	}
 	name := "environment-test-image-" + randomRunID(t)[:8]
 	dockerT(t, "create", "--name", name, image, "true")
@@ -289,6 +347,43 @@ type dockerRig struct {
 	state    string // the host's state directory
 }
 
+// Only a registry request can excuse an opted-in registry check. A Docker
+// command that could not start or contact its daemon is a gate failure.
+func skipRegistry(t *testing.T, err error) {
+	t.Helper()
+	msg := err.Error()
+	if requireDocker() && !strings.Contains(msg, "https://registry-1.docker.io/") && !strings.Contains(msg, "https://auth.docker.io/") {
+		t.Fatal(err)
+	}
+	t.Log(err)
+	t.Skip("no image to pull and remove: the registry is unavailable")
+}
+
+// netfw.Probe reports which of its two commands failed. Only the second
+// checks the host's nft capabilities.
+func optionalFenceFailure(reason string) bool {
+	return strings.HasPrefix(reason, "nft -c -f -: ")
+}
+
+// Docker itself can exit 1. Require the in-container shell's marker
+// before interpreting a refusal (1) or connection timeout (124).
+func dockerReachable(cmd *exec.Cmd) (bool, error) {
+	out, err := cmd.Output()
+	if strings.TrimSpace(string(out)) == "connecting" {
+		if err == nil {
+			return true, nil
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && (exit.ExitCode() == 1 || exit.ExitCode() == 124) {
+			return false, nil
+		}
+	}
+	if err == nil {
+		return false, errors.New("Docker connection probe did not start")
+	}
+	return false, err
+}
+
 // newDockerRig is a dockerRig whose runs are runs, removed when the test ends. It skips where there
 // is no Docker or no fence.
 func newDockerRig(t *testing.T, runs *[]string, change ...func(*HostConfig)) *dockerRig {
@@ -300,6 +395,9 @@ func newDockerRig(t *testing.T, runs *[]string, change ...func(*HostConfig)) *do
 	}
 	fence := &netfw.Manager{NFT: nft}
 	if c := fence.Probe(t.Context()); !c.Available {
+		if requireDocker() && !optionalFenceFailure(c.Error) {
+			t.Fatalf("run network probe failed: %s", c.Error)
+		}
 		t.Skipf("this host cannot fence run networks (INTELLIGENCE_NETFW_NFT): %s", c.Error)
 	}
 	tableWasThere := exec.Command(nft[0], append(slices.Clone(nft[1:]), "list", "table", "inet", netfw.Table)...).Run() == nil
@@ -446,8 +544,12 @@ true
 	bridge := dockerT(t, "network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}", names.Network)
 	sibling := dockerT(t, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", second+"-postgres")
 	reach := func(args []string, addr, port string) bool {
-		cmd := exec.Command("docker", append(args, "timeout", "4", "bash", "-c", "exec 3<>/dev/tcp/"+addr+"/"+port)...)
-		return cmd.Run() == nil
+		cmd := exec.Command("docker", append(args, "timeout", "4", "bash", "-c", "echo connecting && exec 3<>/dev/tcp/"+addr+"/"+port)...)
+		ok, err := dockerReachable(cmd)
+		if err != nil && requireDocker() {
+			t.Fatalf("Docker connection probe failed: %v", err)
+		}
+		return ok
 	}
 	if !reach([]string{"run", "--rm", "--entrypoint", "", runImage}, "1.1.1.1", "80") {
 		t.Skip("Docker's own bridge cannot reach the internet, so the refusals below would prove nothing")

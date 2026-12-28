@@ -126,13 +126,13 @@ func TestCIRunsTheDockerTestStage(t *testing.T) {
 	}
 }
 
-// TestCleanCheckoutMakeTestInstallsBunDepsBeforeRaceAndChecks verifies the real Makefile in an
+// TestCleanCheckoutMakeTestInstallsBunDepsBeforeGoTestsAndChecks verifies the real Makefile in an
 // isolated temporary checkout with an empty node_modules directory (never touching the shared
-// repository install). Through scripts/bun, both test-race and test-checks (via
+// repository install). Through scripts/bun, both test-go and test-checks (via
 // typecheck-if-available) must share one frozen, script-free install prerequisite before either
 // job uses node_modules, under both serial (-j1) and parallel (-j2/-j4) Make execution, cold and
-// warm caches, and failing installs; with INTELLIGENCE_NO_BUN, typecheck is skipped and test-race still runs.
-func TestCleanCheckoutMakeTestInstallsBunDepsBeforeRaceAndChecks(t *testing.T) {
+// warm caches, and failing installs; with INTELLIGENCE_NO_BUN, typecheck is skipped and test-go still runs.
+func TestCleanCheckoutMakeTestInstallsBunDepsBeforeGoTestsAndChecks(t *testing.T) {
 	t.Parallel()
 	makeBin, err := exec.LookPath("make")
 	if err != nil {
@@ -232,7 +232,7 @@ case "${1:-}" in
           echo "happy-dom is not installed" >&2
           exit 1
         fi
-        echo "go-test-race:$*" >> "$TEST_EVENT_LOG"
+        echo "go-test:$*" >> "$TEST_EVENT_LOG"
         ;;
     esac
     ;;
@@ -335,10 +335,13 @@ esac
 		return -1
 	}
 
-	checkRaceEvent := func(event string) error {
-		args := strings.Fields(strings.TrimPrefix(event, "go-test-race:"))
-		if slices.Contains(args, "-race") {
-			return fmt.Errorf("unexpected -race argument in %q", event)
+	checkGoEvent := func(event string) error {
+		args := strings.Fields(strings.TrimPrefix(event, "go-test:"))
+		for _, arg := range args {
+			name, _, _ := strings.Cut(arg, "=")
+			if strings.TrimLeft(name, "-") == "race" {
+				return fmt.Errorf("unexpected instrumentation flag %q in %q", arg, event)
+			}
 		}
 		webIdx := slices.Index(args, "./internal/web")
 		allIdx := slices.Index(args, "./...")
@@ -347,11 +350,9 @@ esac
 		}
 		return nil
 	}
-	if err := checkRaceEvent("go-test-race:test -race -trimpath ./internal/web ./..."); err == nil {
-		t.Fatal("control failed: checkRaceEvent accepted go test args with -race")
-	}
-	if err := checkRaceEvent("go-test-race:test -trimpath ./... ./internal/web"); err == nil {
-		t.Fatal("control failed: checkRaceEvent accepted out-of-order packages")
+
+	if err := checkGoEvent("go-test:test -trimpath ./... ./internal/web"); err == nil {
+		t.Fatal("control failed: checkGoEvent accepted out-of-order packages")
 	}
 
 	for _, tc := range []struct {
@@ -382,16 +383,16 @@ esac
 				t.Fatalf("expected host test capacity lease wrapper, got events: %v", events)
 			}
 			installIdx := indexPrefix(events, "bun-install:")
-			raceIdx := indexPrefix(events, "go-test-race:")
+			goIdx := indexPrefix(events, "go-test:")
 			typecheckIdx := indexPrefix(events, "bun-typecheck")
-			if raceIdx < 0 || typecheckIdx < 0 {
-				t.Fatalf("expected both go-test-race and bun-typecheck to run, got events: %v", events)
+			if goIdx < 0 || typecheckIdx < 0 {
+				t.Fatalf("expected both go-test and bun-typecheck to run, got events: %v", events)
 			}
-			if installIdx > raceIdx || installIdx > typecheckIdx {
-				t.Fatalf("bun install (%d) must finish before go-test-race (%d) and bun-typecheck (%d): %v",
-					installIdx, raceIdx, typecheckIdx, events)
+			if installIdx > goIdx || installIdx > typecheckIdx {
+				t.Fatalf("bun install (%d) must finish before go-test (%d) and bun-typecheck (%d): %v",
+					installIdx, goIdx, typecheckIdx, events)
 			}
-			if err := checkRaceEvent(events[raceIdx]); err != nil {
+			if err := checkGoEvent(events[goIdx]); err != nil {
 				t.Fatal(err)
 			}
 
@@ -407,8 +408,8 @@ esac
 			if got := countPrefix(warmEvents, "bun-install:"); got != 0 {
 				t.Fatalf("expected 0 bun installs on warm run, got %d (events: %v)", got, warmEvents)
 			}
-			if indexPrefix(warmEvents, "go-test-race:") < 0 || indexPrefix(warmEvents, "bun-typecheck") < 0 {
-				t.Fatalf("expected both race tests and typecheck on warm run, got events: %v", warmEvents)
+			if indexPrefix(warmEvents, "go-test:") < 0 || indexPrefix(warmEvents, "bun-typecheck") < 0 {
+				t.Fatalf("expected both Go tests and typecheck on warm run, got events: %v", warmEvents)
 			}
 		})
 	}
@@ -425,8 +426,8 @@ esac
 			if got := countPrefix(events, "bun-install-fail:"); got != 1 {
 				t.Fatalf("TEST_JOBS=%s: expected 1 failed install attempt, got %d (events: %v)", jobs, got, events)
 			}
-			if countPrefix(events, "go-test-race:") != 0 || countPrefix(events, "bun-typecheck") != 0 {
-				t.Fatalf("TEST_JOBS=%s: neither race tests nor typecheck may run after failed install (events: %v)", jobs, events)
+			if countPrefix(events, "go-test:") != 0 || countPrefix(events, "bun-typecheck") != 0 {
+				t.Fatalf("TEST_JOBS=%s: neither Go tests nor typecheck may run after failed install (events: %v)", jobs, events)
 			}
 			if _, statErr := os.Stat(filepath.Join(dir, "node_modules", ".installed")); !os.IsNotExist(statErr) {
 				t.Fatalf("TEST_JOBS=%s: node_modules/.installed must not exist after failed install", jobs)
@@ -446,8 +447,8 @@ esac
 				t.Fatalf("TEST_JOBS=%s: expected typecheck skip message, got:\n%s", jobs, out)
 			}
 			events := readEvents(t, logPath)
-			if indexPrefix(events, "go-test-race:") < 0 {
-				t.Fatalf("TEST_JOBS=%s: expected go-test-race to run without bun, got events: %v", jobs, events)
+			if indexPrefix(events, "go-test:") < 0 {
+				t.Fatalf("TEST_JOBS=%s: expected go-test to run without bun, got events: %v", jobs, events)
 			}
 			if _, statErr := os.Stat(filepath.Join(dir, "node_modules", ".installed")); !os.IsNotExist(statErr) {
 				t.Fatalf("TEST_JOBS=%s: node_modules/.installed must not be created without bun", jobs)

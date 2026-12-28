@@ -7,9 +7,8 @@ import (
 	"testing"
 )
 
-// With -race the compiler has one thread for a package, so what a test build does not need is left out of
-// this module's packages, and only theirs: the standard library and the dependencies stay cached. Go
-// takes only the last -gcflags that matches a package, so there is one.
+// Keep the standard library and dependencies cached by limiting compiler flags to this module.
+// Go uses only the last -gcflags that matches a package.
 func TestTestBuildsLeaveOutWhatTheyDoNotNeed(t *testing.T) {
 	t.Parallel()
 	b, err := os.ReadFile(filepath.Join("..", "..", "Makefile"))

@@ -270,7 +270,7 @@ func TestNoServerFormattedClockTimes(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			// Fast literal prefilter avoids running the 12-way NFA regexp under -race on files that cannot match.
+			// Fast literal prefilter avoids running the 12-way NFA regexp on files that cannot match.
 			matched := false
 			for _, lit := range [][]byte{
 				[]byte("15:04"), []byte(`"Mon Jan`), []byte(`"Jan 2`), []byte("MST"),

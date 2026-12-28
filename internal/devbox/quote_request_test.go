@@ -129,7 +129,7 @@ func TestRobotCreateRaceGuardUsesTheRequestsLimits(t *testing.T) {
 		t.Fatalf("quote = %+v, %v", spec, err)
 	}
 	robot.with(func() { delete(robot.products, 1000020) })
-	if _, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-race-limits", Spec: spec,
+	if _, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-concurrent-limits", Spec: spec,
 		HardExpiresAt: testNow.Add(8 * time.Hour), SpendCapUSD: 5}); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestRobotCreateRaceGuardUsesTheRequestsLimits(t *testing.T) {
 	robot2 := newFakeRobot(t, box2, nvme(1000020, "AMD Ryzen 9 5950X", 128, 0.40, "FSN1-DC18", 46000))
 	p2 := newRobotProvider(t, robot2, box2)
 	spec.Limits = nil
-	if _, err := p2.Create(context.Background(), devbox.CreateReq{HostName: "devbox-race-nolimits", Spec: spec,
+	if _, err := p2.Create(context.Background(), devbox.CreateReq{HostName: "devbox-concurrent-nolimits", Spec: spec,
 		HardExpiresAt: testNow.Add(8 * time.Hour), SpendCapUSD: 5}); !errors.Is(err, devbox.ErrSoldOut) {
 		t.Errorf("err = %v, want ErrSoldOut", err)
 	}
