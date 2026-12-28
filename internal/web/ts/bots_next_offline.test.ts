@@ -1,4 +1,4 @@
-import cases from "../../bot/testdata/embed_fields.json";
+import cases from "../testdata/embed_fields.json";
 import { describe, expect, test } from "bun:test";
 import { APIError, fetchJSON, NetworkError } from "./api/client.ts";
 import type { BotRosterRow, BotStreamMessage } from "./api/types.gen.ts";

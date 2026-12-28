@@ -553,7 +553,7 @@ func TestExtractShellOutputRejectsOtherTrailersAndFailedExitsWithCwdTrailer(t *t
 
 func TestStripPanelAddresses(t *testing.T) {
 	t.Parallel()
-	raw, err := os.ReadFile("testdata/embed_fields.json")
+	raw, err := os.ReadFile("../web/testdata/embed_fields.json")
 	if err != nil {
 		t.Fatal(err)
 	}
