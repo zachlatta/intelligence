@@ -547,3 +547,134 @@ func TestGitHubCheckRepoAndSocketClient(t *testing.T) {
 		t.Fatalf("nil engine: got %v, want ErrEngine", err)
 	}
 }
+
+// TestBrokerWorksPreMigrationWhenTrainColumnMissing verifies rolling-deploy safety when
+// secret-broker starts before the server applies the migration adding run_credentials.train_id:
+// existing workflow runs' Fetch and GitHubProxy calls must still succeed without Postgres 42703.
+func TestBrokerWorksPreMigrationWhenTrainColumnMissing(t *testing.T) {
+	t.Parallel()
+	f, _ := githubSetup(t)
+	f.catalog(t, 1, CatalogEntry{Name: "acme/PRE_MIG", Engine: "static", VaultItemID: "v1", DeliveryDefault: "exec_env", Sensitivity: "low"})
+	f.grant(t, 1, GrantSpec{Catalog: "acme/PRE_MIG", PrincipalKind: "account_default"})
+	f.vault.item("v1", "secret-val", nil)
+	f.request(t, 1, f.run, "acme/PRE_MIG")
+
+	tok, _ := f.mint(t, 1, f.run, "c1")
+	gw := f.gateway(t, tok, "c1", "git")
+
+	if _, err := f.d.Owner.Exec(ctx, `ALTER TABLE run_credentials DROP CONSTRAINT run_credentials_one_owner`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Owner.Exec(ctx, `ALTER TABLE run_credentials DROP COLUMN train_id CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+
+	lease, err := f.b.Fetch(ctx, FetchRequest{RunToken: tok, Host: "host-a", ContainerID: "c1", Name: "acme/PRE_MIG"})
+	if err != nil || lease.Value.Reveal() != "secret-val" {
+		t.Fatalf("Fetch pre-migration: %+v %v", lease, err)
+	}
+	ghTok, err := f.b.GitHubProxy(ctx, GitHubProxyRequest{GatewayToken: gw, Host: "host-a", Repo: "github.com/acme/app", Profile: "read"})
+	if err != nil || ghTok.Token.Reveal() == "" {
+		t.Fatalf("GitHubProxy pre-migration: %+v %v", ghTok, err)
+	}
+}
+
+type interceptTransport struct {
+	base http.RoundTripper
+	on   func(*http.Request)
+}
+
+func (t interceptTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if t.on != nil {
+		t.on(r)
+	}
+	return t.base.RoundTrip(r)
+}
+
+// TestTrainLandMintRechecksInCommitTxAndRevokesOnRace verifies that if the queue is stopped, the
+// land lease is released, or the train's root credential is revoked while GitHub's token mint HTTP
+// call is in flight, the broker refuses to return the write token and immediately revokes it
+// upstream.
+func TestTrainLandMintRechecksInCommitTxAndRevokesOnRace(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		wantUnaut bool
+		race      func(t *testing.T, f fixture, trainID, leaseID string)
+	}{
+		{
+			name: "queue_stopped_mid_mint",
+			race: func(t *testing.T, f fixture, _, _ string) {
+				if _, err := f.d.Owner.Exec(ctx, `UPDATE repo_queue_settings SET stopped = true, stopped_at = now() WHERE account_id = 1`); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "lease_released_mid_mint",
+			race: func(t *testing.T, f fixture, _, leaseID string) {
+				if _, err := f.d.Owner.Exec(ctx, `UPDATE repo_land_leases SET released_at = $1 WHERE id = $2`, f.clk.now(), leaseID); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:      "root_revoked_mid_mint",
+			wantUnaut: true,
+			race: func(t *testing.T, f fixture, trainID, _ string) {
+				if _, err := f.d.Owner.Exec(ctx, `UPDATE run_credentials SET revoked_at = now(), revoke_reason = 'manual' WHERE train_id = $1 AND revoked_at IS NULL`, trainID); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f, gh := githubSetup(t)
+			seedConfirmedLandQueue(t, f, 1, "github.com/acme/app")
+			trainID := seedContainerTrain(t, f, 1, "github.com/acme/app", "host-a", "releasing", "container")
+			rootTok, _ := f.mintTrain(t, 1, trainID, "host-a", "it-1-g0")
+			gw := f.gateway(t, rootTok, "it-1-g0", "git", "land")
+			leaseID := f.trainLandLease(t, 1, "github.com/acme/app", trainID, 10*time.Minute)
+
+			var once sync.Once
+			base := gh.srv.Client().Transport
+			if base == nil {
+				base = http.DefaultTransport
+			}
+			app, err := NewGitHubApp(GitHubConfig{
+				AppID:  gh.appID,
+				APIURL: gh.srv.URL,
+				HTTP: &http.Client{Transport: interceptTransport{
+					base: base,
+					on: func(r *http.Request) {
+						if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/access_tokens") {
+							once.Do(func() { tc.race(t, f, trainID, leaseID) })
+						}
+					},
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.b.GitHub = app
+
+			_, err = f.b.GitHubProxy(ctx, GitHubProxyRequest{GatewayToken: gw, Host: "host-a", Repo: "github.com/acme/app", Profile: "land"})
+			if tc.wantUnaut {
+				if !errors.Is(err, ErrUnauthorized) {
+					t.Fatalf("%s: got %v, want ErrUnauthorized", tc.name, err)
+				}
+			} else {
+				var denied *DeniedError
+				if !errors.As(err, &denied) {
+					t.Fatalf("%s: got %v, want DeniedError", tc.name, err)
+				}
+			}
+			mints, deletes, _ := gh.state()
+			if len(mints) != 1 || deletes != 1 || !gh.revoked(mints[0].Token) {
+				t.Fatalf("%s: expected 1 minted token immediately revoked upstream, got mints=%d deletes=%d", tc.name, len(mints), deletes)
+			}
+		})
+	}
+}

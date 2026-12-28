@@ -387,6 +387,51 @@ func githubTokenAAD(account int64, derivedID string) string {
 	return "secret_github_tokens:" + strconv.FormatInt(account, 10) + ":" + derivedID
 }
 
+func (b *Broker) githubLandLeaseIn(ctx context.Context, q querier, rt root, repo string, now time.Time) (string, error) {
+	var id string
+	var err error
+	if rt.Owner.TrainID != "" {
+		err = q.QueryRow(ctx, `SELECT id::text FROM repo_land_leases
+			WHERE account_id = $1 AND lower(repo) = lower($2) AND train_id = $3::uuid AND released_at IS NULL AND expires_at > $4`,
+			rt.AccountID, repo, rt.Owner.TrainID, now).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", &DeniedError{Reason: "this merge train does not hold the land lease of " + repo + ": a write token is minted only for the land step"}
+		}
+	} else {
+		err = q.QueryRow(ctx, `SELECT id::text FROM repo_land_leases
+			WHERE account_id = $1 AND repo = $2 AND run_id = $3::uuid AND released_at IS NULL AND expires_at > $4`,
+			rt.AccountID, repo, nullable(rt.Owner.RunID), now).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", &DeniedError{Reason: "this run does not hold the land lease of " + repo + ": a write token is minted only for the land step"}
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (b *Broker) recheckLandIn(ctx context.Context, tx pgx.Tx, rt root, repo, wantLease string) error {
+	cur, err := b.liveGitHubRootIn(ctx, tx, `id = $1::uuid`, rt.ID)
+	if err != nil {
+		return err
+	}
+	if cur.Host != rt.Host || cur.AccountID != rt.AccountID {
+		return ErrUnauthorized
+	}
+	if err := b.githubAllowedIn(ctx, tx, cur, repo); err != nil {
+		return err
+	}
+	leaseID, err := b.githubLandLeaseIn(ctx, tx, cur, repo, b.now())
+	if err != nil {
+		return err
+	}
+	if leaseID != wantLease {
+		return &DeniedError{Reason: "the land lease of " + repo + " changed while minting the write token"}
+	}
+	return nil
+}
+
 func (b *Broker) githubAuthorize(ctx context.Context, rt root, repo, profile, delivery string) (GitHubToken, error) {
 	if b.GitHub == nil {
 		return GitHubToken{}, ErrEngine
@@ -397,23 +442,7 @@ func (b *Broker) githubAuthorize(ctx context.Context, rt root, repo, profile, de
 	now := b.now()
 	var lease *string
 	if profile == "land" {
-		var id string
-		var err error
-		if rt.Owner.TrainID != "" {
-			err = b.DB.QueryRow(ctx, `SELECT id::text FROM repo_land_leases
-				WHERE account_id = $1 AND lower(repo) = lower($2) AND train_id = $3::uuid AND released_at IS NULL AND expires_at > $4`,
-				rt.AccountID, repo, rt.Owner.TrainID, now).Scan(&id)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return GitHubToken{}, &DeniedError{Reason: "this merge train does not hold the land lease of " + repo + ": a write token is minted only for the land step"}
-			}
-		} else {
-			err = b.DB.QueryRow(ctx, `SELECT id::text FROM repo_land_leases
-				WHERE account_id = $1 AND repo = $2 AND run_id = $3::uuid AND released_at IS NULL AND expires_at > $4`,
-				rt.AccountID, repo, nullable(rt.Owner.RunID), now).Scan(&id)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return GitHubToken{}, &DeniedError{Reason: "this run does not hold the land lease of " + repo + ": a write token is minted only for the land step"}
-			}
-		}
+		id, err := b.githubLandLeaseIn(ctx, b.DB, rt, repo, now)
 		if err != nil {
 			return GitHubToken{}, err
 		}
@@ -437,6 +466,11 @@ func (b *Broker) githubAuthorize(ctx context.Context, rt root, repo, profile, de
 		}
 		t.Token = Value{s: string(plain)}
 		err = pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+			if profile == "land" && lease != nil {
+				if err := b.recheckLandIn(ctx, tx, rt, repo, *lease); err != nil {
+					return err
+				}
+			}
 			if _, err := tx.Exec(ctx, `UPDATE derived_credentials SET last_used_at = $2 WHERE id = $1::uuid`, t.CredentialID, now); err != nil {
 				return err
 			}
@@ -471,6 +505,14 @@ func (b *Broker) githubAuthorize(ctx context.Context, rt root, repo, profile, de
 		return GitHubToken{}, err
 	}
 	err = pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		// Re-verify the root credential, queue/train authorization, and live land lease inside the
+		// commit tx after the slow GitHub mint call; any failure rolls back and triggers immediate
+		// upstream token revocation below.
+		if profile == "land" && lease != nil {
+			if err := b.recheckLandIn(ctx, tx, rt, repo, *lease); err != nil {
+				return err
+			}
+		}
 		if err := tx.QueryRow(ctx, `INSERT INTO derived_credentials
 			(account_id, run_credential_id, kind, host, upstream_ref, delivery, minted_at, expires_at)
 			VALUES ($1, $2::uuid, 'github_installation', $3, $4, $5, $6, $7) RETURNING id::text`,
@@ -517,9 +559,13 @@ func permString(p map[string]string) string {
 // for a run, its own repository (workflow_runs.repo_url), or a github_app catalog entry named repo
 // that the run requested and was granted, approved when its approval is per_run.
 func (b *Broker) githubAllowed(ctx context.Context, rt root, repo string) error {
+	return b.githubAllowedIn(ctx, b.DB, rt, repo)
+}
+
+func (b *Broker) githubAllowedIn(ctx context.Context, q querier, rt root, repo string) error {
 	if rt.Owner.TrainID != "" {
 		var ok bool
-		err := b.DB.QueryRow(ctx, `SELECT EXISTS (
+		err := q.QueryRow(ctx, `SELECT EXISTS (
 			SELECT 1
 			FROM repo_merge_trains t
 			JOIN repo_queue_settings s ON s.account_id = t.account_id AND lower(s.repo) = lower(t.repo)
@@ -547,7 +593,7 @@ func (b *Broker) githubAllowed(ctx context.Context, rt root, repo string) error 
 	}
 	if rt.Owner.RunID != "" {
 		var own string
-		if err := b.DB.QueryRow(ctx, `SELECT coalesce(repo_url, '') FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`,
+		if err := q.QueryRow(ctx, `SELECT coalesce(repo_url, '') FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`,
 			rt.Owner.RunID, rt.AccountID).Scan(&own); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
@@ -556,7 +602,7 @@ func (b *Broker) githubAllowed(ctx context.Context, rt root, repo string) error 
 		}
 	}
 	var engine string
-	err := b.DB.QueryRow(ctx, `SELECT engine FROM secret_catalog WHERE account_id = $1 AND name = $2`, rt.AccountID, repo).Scan(&engine)
+	err := q.QueryRow(ctx, `SELECT engine FROM secret_catalog WHERE account_id = $1 AND name = $2`, rt.AccountID, repo).Scan(&engine)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && engine != "github_app") {
 		return &DeniedError{Reason: repo + " is not granted to this run: it is not the run's repository, and the secret catalog does not list it (add it as a github_app entry and grant it)"}
 	}
@@ -565,7 +611,7 @@ func (b *Broker) githubAllowed(ctx context.Context, rt root, repo string) error 
 	}
 	run := rt.Owner.args()
 	var requested *string
-	err = b.DB.QueryRow(ctx, `SELECT delivery FROM secret_requests
+	err = q.QueryRow(ctx, `SELECT delivery FROM secret_requests
 		WHERE run_id = $1::uuid AND name = $2`,
 		run, repo).Scan(&requested)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -574,11 +620,11 @@ func (b *Broker) githubAllowed(ctx context.Context, rt root, repo string) error 
 	if err != nil {
 		return err
 	}
-	p, err := b.principals(ctx, b.DB, rt.AccountID, rt.Owner)
+	p, err := b.principals(ctx, q, rt.AccountID, rt.Owner)
 	if err != nil {
 		return err
 	}
-	r, err := b.resolve(ctx, b.DB, rt.AccountID, p, repo, "")
+	r, err := b.resolve(ctx, q, rt.AccountID, p, repo, "")
 	if err != nil {
 		return err
 	}
@@ -586,7 +632,7 @@ func (b *Broker) githubAllowed(ctx context.Context, rt root, repo string) error 
 	case "none":
 		return nil
 	case "per_run":
-		id, status, err := b.runApproval(ctx, b.DB, rt.AccountID, rt.Owner, r.ID, "", "")
+		id, status, err := b.runApproval(ctx, q, rt.AccountID, rt.Owner, r.ID, "", "")
 		if err != nil {
 			return err
 		}

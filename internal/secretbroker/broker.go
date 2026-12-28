@@ -445,21 +445,29 @@ func (b *Broker) liveRootIn(ctx context.Context, q querier, cond string, arg any
 // liveGitHubRoot reads a live root credential for GitHub: accepts workflow runs and container
 // merge trains, never bot turns.
 func (b *Broker) liveGitHubRoot(ctx context.Context, cond string, arg any) (root, error) {
-	r, err := b.liveAnyRootIn(ctx, b.DB, cond, arg)
+	return b.liveGitHubRootIn(ctx, b.DB, cond, arg)
+}
+
+// liveGitHubRootIn is liveGitHubRoot read through q (a transaction).
+func (b *Broker) liveGitHubRootIn(ctx context.Context, q querier, cond string, arg any) (root, error) {
+	r, err := b.liveAnyRootIn(ctx, q, cond, arg)
 	if err == nil && r.Owner.BotTurnID != "" {
 		return r, errBotTurnRoot
 	}
 	return r, err
 }
 
-// liveAnyRootIn reads any live run credential (run, bot turn, or container merge train).
+// liveAnyRootIn reads any live run credential (run, bot turn, or container merge train). train_id
+// is read via to_jsonb(run_credentials) so a broker deployed before the server applies the
+// container merge queue migration still serves workflow runs and bot turns without failing on 42703.
 func (b *Broker) liveAnyRootIn(ctx context.Context, q querier, cond string, arg any) (root, error) {
 	var (
 		r                  root
 		idleEnd            time.Time
 		revoked, suspended bool
 	)
-	err := q.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(bot_turn_id::text, ''), coalesce(train_id::text, ''),
+	err := q.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(bot_turn_id::text, ''),
+			coalesce(to_jsonb(run_credentials) ->> 'train_id', ''),
 			host, container_id, generation, hard_expires_at, coalesce(last_used_at, created_at) + idle_timeout,
 			revoked_at IS NOT NULL, suspended_at IS NOT NULL
 		FROM run_credentials WHERE `+cond, arg).
