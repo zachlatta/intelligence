@@ -156,9 +156,11 @@ type botStreamMessage struct {
 	// BetweenBots is talk that is not the owner's: another bot's or an agent's message, or a reply to
 	// these alone, that nothing marks as for the owner (bot_unread_messages has the same rule). The
 	// chat folds it. About is what such a message is about, in a line.
-	BetweenBots bool   `json:"betweenBots,omitempty"`
-	toBots      bool   // between bots, folded or not: a reply's details then stay as they were written
-	About       string `json:"about,omitempty"`
+	BetweenBots bool `json:"betweenBots,omitempty"`
+	// drops names the dropped requests that this answer is the first to report, each with its reason.
+	drops  []string
+	toBots bool   // between bots, folded or not: a reply's details then stay as they were written
+	About  string `json:"about,omitempty"`
 	// Post is why a message from the bot's background work is in the main chat. CopyOf is the message
 	// there that this one, in the thread that asked, is a copy of: the owner's answer to such a post.
 	Post   *botStreamPost `json:"post,omitempty"`
@@ -718,7 +720,10 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 			CASE WHEN m.role <> 'user' THEN NULL WHEN t.id IS NULL THEN m.created_at WHEN t.retry_of_turn_id IS NULL THEN coalesce(t.started_at, t.finished_at)
 				ELSE (WITH RECURSIVE tries AS (SELECT x.id, x.retry_of_turn_id, x.started_at FROM bot_turns x WHERE x.id = t.retry_of_turn_id
 					UNION SELECT x.id, x.retry_of_turn_id, x.started_at FROM bot_turns x JOIN tries y ON x.id = y.retry_of_turn_id)
-					SELECT min(started_at) FROM tries) END
+					SELECT min(started_at) FROM tries) END,
+			ARRAY(SELECT 'Dropped request #' || d.asked_message_id || ' (' || left(q.body, 80) || ') — ' || d.why
+			      FROM bot_requests d JOIN bot_messages q ON q.id = d.asked_message_id
+			      WHERE d.shown_message_id = m.id ORDER BY d.asked_message_id)
 		FROM (SELECT * FROM bot_messages WHERE thread_id = $1 AND id > $2 AND ($3::bigint = 0 OR id < $3) ORDER BY id `+order+` LIMIT $4) m
 		JOIN bot_message_senders s ON s.message_id = m.id
 		JOIN bot_message_search bs ON bs.id = m.id
@@ -731,7 +736,7 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 	msgs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamMessage, error) {
 		var m botStreamMessage
 		var of botStreamRef
-		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.Ack, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor, &m.toBots, &m.BetweenBots, &of.ID, &of.ThreadID, &m.GoalID, &m.WaitedUntil); err != nil {
+		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.Ack, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor, &m.toBots, &m.BetweenBots, &of.ID, &of.ThreadID, &m.GoalID, &m.WaitedUntil, &m.drops); err != nil {
 			return m, err
 		}
 		if of.ID != 0 { // the owner's own words, passed on
@@ -784,6 +789,9 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 			msgs[i].HTML = botReplyHTML(msgs[i].Body, render)
 		} else {
 			msgs[i].HTML = render(msgs[i].Body)
+		}
+		for _, drop := range msgs[i].drops {
+			msgs[i].HTML += "<p><strong>" + html.EscapeString(drop) + "</strong></p>"
 		}
 		if cards := cardsByMsg[msgs[i].ID]; len(cards) > 0 {
 			msgs[i].Cards = cards

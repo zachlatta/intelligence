@@ -153,6 +153,7 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
   intelligence bot goal create [--bot <slug>] --objective <text>|@<file>|- [--title <t>] [--criteria <c>] [--max-rounds <n>] [--stall-limit <n>]
   intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <text> [--made-progress=true|false] [--reason <text>] [--criteria <text>] [--check <id>]
   intelligence bot goal pause|resume|cancel <id-or-prefix> [--bot <slug>] [--reason <text>]
+  intelligence bot request done|drop [--turn <id>] --id <message number> --why <text>|@<file>|-      (close a request of the owner's)
   intelligence bot quiet --turn <id> [--summary <text>]
   intelligence bot check --turn <id> --ask <title, topic or goal id> [--request <id>[,<id>...]] [--queue <host/owner/name> --mode off|shadow|land]
       [--actions <list> and the scope of a session request]
@@ -290,6 +291,13 @@ func currentBotTurn(getenv func(string) string) string {
 	return strings.TrimSpace(getenv("INTELLIGENCE_BOT_TURN_ID"))
 }
 
+func botSubcommand(cmd string, rest []string) (string, []string) {
+	if len(rest) > 0 && slices.Contains([]string{"request", "file", "routine", "goal", "session", "runs", "queue", "proposals", "propose", "profile", "owner-rules"}, cmd) {
+		return rest[0], rest[1:]
+	}
+	return "", rest
+}
+
 // BotCLI is `intelligence bot ...`. It returns the exit code.
 func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client) int {
 	usage := func(err error) int {
@@ -307,18 +315,15 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"reply", "advise", "delegate", "goal", "quiet", "check", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "queue", "proposals", "comms", "page"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, advise, delegate, goal, quiet, check, notify, file, routine, profile, done, fail, session, runs, queue, proposals, comms and page")
+	if inContainer && !slices.Contains([]string{"reply", "request", "advise", "delegate", "goal", "quiet", "check", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "queue", "proposals", "comms", "page"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, request, advise, delegate, goal, quiet, check, notify, file, routine, profile, done, fail, session, runs, queue, proposals, comms and page")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
 	if cmd == "comms" || cmd == "page" {
 		return botCommsCLI(c, cmd, rest, inContainer, stdin, usage)
 	}
-	sub := ""
-	if (cmd == "file" || cmd == "routine" || cmd == "goal" || cmd == "session" || cmd == "runs" || cmd == "queue" || cmd == "proposals" || cmd == "propose" || cmd == "profile" || cmd == "owner-rules") && len(rest) > 0 {
-		sub, rest = rest[0], rest[1:]
-	}
+	sub, rest := botSubcommand(cmd, rest)
 	fs := flag.NewFlagSet("intelligence bot "+cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	str := func(name string) *string { return fs.String(name, "", "") }
@@ -1070,6 +1075,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			madeProgress: *madeProgress, preempt: *preempt,
 			readText: readText, withKey: withKey, withToken: withToken, usage: usage,
 		})
+	case "request":
+		return runBotRequestCLI(sub, pos, *goalIDFlag, *why, readText, withKey, usage)
 	case "quiet":
 		return withKey("/quiet", map[string]string{"summary": *summary})
 	case "check":
@@ -1241,6 +1248,18 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return usage(fmt.Errorf("proposals %q: want approve, reject, edit or withdraw", sub))
 	}
 	return usage(fmt.Errorf("unknown command %q", cmd))
+}
+
+func runBotRequestCLI(sub string, pos []string, rawID, why string, readText func(string, string) (string, error), withKey func(string, any) int, usage func(error) int) int {
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || id <= 0 || (sub != "done" && sub != "drop") || len(pos) != 0 {
+		return usage(errors.New("request needs done or drop and --id <message number>"))
+	}
+	reason, err := readText("--why", why)
+	if err != nil || strings.TrimSpace(reason) == "" {
+		return usage(errors.Join(errors.New("request needs --why <text>|@<file>|-"), err))
+	}
+	return withKey("/request", map[string]any{"op": sub, "id": id, "why": reason})
 }
 
 // printJSON shows a 2xx answer's JSON indented on stdout, else its message on stderr.

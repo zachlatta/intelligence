@@ -17,6 +17,13 @@ import (
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 )
 
+func TestRequestRouteSocket(t *testing.T) {
+	const path = "/v2/bot-turns/22222222-2222-4222-8222-222222222222/request"
+	if !botTurnSockRoute.MatchString(path) || botTurnSockRoute.MatchString(path+"/dismiss") {
+		t.Fatal("only the carrier turn route belongs on the socket")
+	}
+}
+
 func TestProposalRoutePassSocket(t *testing.T) {
 	const prefix = "/v2/bot-turns/22222222-2222-4222-8222-222222222222/proposals/abc/"
 	if !botTurnSockRoute.MatchString(prefix+"pass") || botTurnSockRoute.MatchString(prefix+"pass/again") {

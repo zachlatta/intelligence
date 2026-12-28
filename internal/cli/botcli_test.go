@@ -204,6 +204,8 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 			"", "POST", "/api/bot-turns/" + testTurn + "/routines", "Bearer test-host-key", map[string]any{"op": "update", "id": testTurn, "status": "active"}},
 		{[]string{"routine", "rm", "--turn", testTurn, testTurn},
 			"", "POST", "/api/bot-turns/" + testTurn + "/routines", "Bearer test-host-key", map[string]any{"op": "delete", "id": testTurn}},
+		{[]string{"request", "done", "--turn", testTurn, "--id", "42", "--why", "Complete"}, "", "POST", "/api/bot-turns/" + testTurn + "/request", "Bearer test-host-key", map[string]any{"op": "done", "id": 42.0, "why": "Complete"}},
+		{[]string{"request", "drop", "--turn", testTurn, "--id", "42", "--why", "Replaced"}, "", "POST", "/api/bot-turns/" + testTurn + "/request", "Bearer test-host-key", map[string]any{"op": "drop", "id": 42.0, "why": "Replaced"}},
 		{[]string{"reply", "--turn", testTurn, "--text", "Done."}, "", "POST", "/api/bot-turns/" + testTurn + "/reply", "Bearer test-host-key", map[string]any{"text": "Done."}},
 		{[]string{"reply", "--turn", testTurn, "--ack", "--text", "Checking now."}, "", "POST", "/api/bot-turns/" + testTurn + "/reply", "Bearer test-host-key", map[string]any{"text": "Checking now.", "ack": true, "later": nil}},
 		{[]string{"reply", "--turn", testTurn, "--later", "2h", "--text", "Back by noon."}, "", "POST", "/api/bot-turns/" + testTurn + "/reply", "Bearer test-host-key", map[string]any{"text": "Back by noon.", "later": "2h", "ack": nil}},
@@ -504,7 +506,8 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 		{"proposals", "approve", "--proposal", testWorkflow, "--revision", "3"},
 		{"proposals", "reject", "--proposal", testWorkflow, "--revision", "3", "--why", "Already handled"},
 		{"proposals", "pass", "--proposal", testWorkflow, "--revision", "3", "--why", "Needs review"},
-		{"runs", "approve", "--run", "0123abcd"}, {"queue", "stop", "--repo", "github.com/acme/app"}, {"queue", "undo", "--run", "0123abcd"}, {"comms", "read", testWorkflow}, {"page", "read", "beta-bot", "pages/plan.md"}, {"done"}} {
+		{"runs", "approve", "--run", "0123abcd"}, {"queue", "stop", "--repo", "github.com/acme/app"}, {"queue", "undo", "--run", "0123abcd"}, {"comms", "read", testWorkflow}, {"page", "read", "beta-bot", "pages/plan.md"},
+		{"request", "done", "--id", "42", "--why", "Complete"}, {"done"}} {
 		if code := run(args...); code != 0 {
 			t.Fatalf("%v: exit %d", args, code)
 		}
@@ -516,7 +519,7 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 		"POST /v2/bot-turns/" + testTurn + "/proposals/" + testWorkflow + "/reject",
 		"POST /v2/bot-turns/" + testTurn + "/proposals/" + testWorkflow + "/pass",
 		"POST /v2/bot-turns/" + testTurn + "/runs/0123abcd/approve", "POST /v2/bot-turns/" + testTurn + "/queue/stop", "POST /v2/bot-turns/" + testTurn + "/queue/items/0123abcd/remove", "POST /v2/bot-turns/" + testTurn + "/comms/read", "POST /v2/bot-turns/" + testTurn + "/peer-page",
-		"POST /v2/bot-turns/" + testTurn + "/done"}
+		"POST /v2/bot-turns/" + testTurn + "/request", "POST /v2/bot-turns/" + testTurn + "/done"}
 	mu.Lock()
 	defer mu.Unlock()
 	if strings.Join(paths, "\n") != strings.Join(want, "\n") {
@@ -557,7 +560,7 @@ func TestBotCLIOfTwoTurnsAtOnce(t *testing.T) {
 	}
 	agents := []struct{ agent, dir, turn string }{{"agent-main", main, testTurn}, {"agent-lane", lane, laneTurn}, {"agent-left", main, earlier},
 		{"agent-sub", lane, laneTurn}, {"../.turn", lane, laneTurn}}
-	verbs := [][]string{{"reply", "--text", "x"}, {"quiet"},
+	verbs := [][]string{{"reply", "--text", "x"}, {"quiet"}, {"request", "done", "--id", "42", "--why", "Complete"},
 		{"goal", "checkpoint", "--id", testWorkflow, "--decision", "continue", "--progress", "x"}, {"done"}}
 	var wg sync.WaitGroup
 	for _, a := range agents {
