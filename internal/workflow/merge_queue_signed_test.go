@@ -12,8 +12,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
-// A push receipt must arrive strictly before expiry. Even an otherwise valid
-// late answer replaces an expiry with a failure, never with a receipt.
+// TestSignedPushExpiry: a push receipt must arrive strictly before expiry. Even an otherwise valid late
+// answer replaces an expiry with a failure, never with a receipt.
 func TestSignedPushExpiry(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -104,7 +104,7 @@ func (s *signedRig) next(op string) (fleet.Command, hostclient.TrainArgs) {
 			return s.command(op)
 		}
 	}
-	s.t.Fatalf("no %s command after eight release passes", op)
+	s.t.Fatalf("no %s command after eight release passes: %s", op, s.states())
 	return fleet.Command{}, hostclient.TrainArgs{}
 }
 

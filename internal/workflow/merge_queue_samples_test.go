@@ -212,7 +212,7 @@ func newSignedRig(t *testing.T, skew time.Duration) *signedRig {
 	s.pass = func() {
 		t.Helper()
 		if err := e.scheduleTrains(ctx, g.k, g.a); err != nil {
-			t.Fatal("cannot schedule test releases")
+			t.Fatalf("cannot schedule test releases: %s", safeCause(err))
 		}
 		g.waitWorker()
 	}

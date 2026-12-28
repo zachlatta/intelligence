@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -29,6 +30,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
@@ -322,10 +325,28 @@ func (g *pushRig) logf(format string, args ...any) {
 	fmt.Fprintf(&g.said, format+"\n", args...)
 }
 
+// safeCause says what kind of failure err is by its fixed code, never by its text: Postgres, Git and the
+// engine quote what they were given, and a test's output is public.
+func safeCause(err error) string {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "no rows"
+	}
+	if e, ok := errors.AsType[*pgconn.PgError](err); ok {
+		return "SQLSTATE " + e.Code
+	}
+	if e, ok := errors.AsType[*exec.ExitError](err); ok {
+		return fmt.Sprintf("exit %d", e.ExitCode())
+	}
+	if e, ok := errors.AsType[syscall.Errno](err); ok {
+		return e.Error()
+	}
+	return fmt.Sprintf("%T", err)
+}
+
 func (g *pushRig) one(q string, args ...any) (s string) {
 	g.t.Helper()
 	if err := g.d.Owner.QueryRow(g.t.Context(), q, args...).Scan(&s); err != nil {
-		g.t.Fatal("cannot read release fixture row")
+		g.t.Fatalf("cannot read release fixture row: %s", safeCause(err))
 	}
 	return s
 }
@@ -333,7 +354,7 @@ func (g *pushRig) one(q string, args ...any) (s string) {
 func (g *pushRig) exec(q string, args ...any) {
 	g.t.Helper()
 	if _, err := g.d.Owner.Exec(g.t.Context(), q, args...); err != nil {
-		g.t.Fatal("cannot update release fixture")
+		g.t.Fatalf("cannot update release fixture: %s", safeCause(err))
 	}
 }
 
@@ -723,7 +744,10 @@ func (g *pushRig) until(what string, ok func() bool) {
 		if time.Now().After(end) {
 			g.mu.Lock()
 			defer g.mu.Unlock()
-			g.t.Fatalf("%s: never. claims=%d relays=%d HTTP=%d broker=%d", what, g.claims, g.relays, g.relayStatus, g.brokerPushes)
+			g.t.Fatalf("%s: never. releases=%s changes=%s claims=%d relays=%d HTTP=%d broker=%d", what,
+				g.one("SELECT coalesce(string_agg(release_phase, ',' ORDER BY created_at), 'none') FROM repo_merge_trains"),
+				g.one("SELECT coalesce(string_agg(status, ',' ORDER BY id), 'none') FROM repo_land_requests"),
+				g.claims, g.relays, g.relayStatus, g.brokerPushes)
 		}
 	}
 }
@@ -820,9 +844,8 @@ func (g *pushRig) asHost(method, path string, header map[string]string, body []b
 	return resp
 }
 
-// The host has joined its commands, but GitHubTrain.history can keep fetching
-// after cancellation. It takes this lock before starting the fetch and holds
-// it through transport's removal of its temporary home.
+// waitHistory waits for a history fetch that outlives the host's commands: GitHubTrain.history takes this
+// lock before it starts one, and holds it until transport has removed its temporary home.
 func (g *pushRig) waitHistory(ctx context.Context) {
 	g.t.Helper()
 	f, err := os.Open(filepath.Join(g.hostDir, "history.lock"))
@@ -1038,8 +1061,9 @@ func (g *pushRig) auditFails(action string) {
 	g.exec("CREATE TRIGGER a_test_audit_fails BEFORE INSERT ON audit_events FOR EACH ROW WHEN (NEW.action = '" + action + "') EXECUTE FUNCTION a_test_audit_fails()")
 }
 
-// Drive the engine only until it queues the push. Further reconciliations
-// would start unrelated inspections while the host is trying to answer.
+// pushOver hands the change over, and drives the engine only until it queues the push: looking again would
+// start unrelated inspections while the host is trying to answer. It returns the push's command once that is
+// over, and a time on the server's clock from before the host came.
 func (g *pushRig) pushOver() (string, time.Time) {
 	t := g.t
 	t.Helper()
@@ -1088,6 +1112,7 @@ func (g *pushRig) pushOver() (string, time.Time) {
 	return id, since
 }
 
+// checkUnknown needs the push to have one receipt, in time and for this change, that says nobody knows its end.
 func (g *pushRig) checkUnknown(id string, since time.Time) {
 	g.t.Helper()
 	// Read the receipt, its assignment and the number of pushes in one snapshot.

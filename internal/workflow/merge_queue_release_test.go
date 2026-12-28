@@ -12,10 +12,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -38,6 +40,24 @@ type releaseRig struct {
 	probe        func(string, string) (string, string)
 }
 
+// safeCause says what kind of failure err is by its fixed code, never by its text: Postgres, Git and the
+// engine quote what they were given, and a test's output is public.
+func safeCause(err error) string {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "no rows"
+	}
+	if e, ok := errors.AsType[*pgconn.PgError](err); ok {
+		return "SQLSTATE " + e.Code
+	}
+	if e, ok := errors.AsType[*exec.ExitError](err); ok {
+		return fmt.Sprintf("exit %d", e.ExitCode())
+	}
+	if e, ok := errors.AsType[syscall.Errno](err); ok {
+		return e.Error()
+	}
+	return fmt.Sprintf("%T", err)
+}
+
 func (g *releaseRig) git(dir string, args ...string) string {
 	g.t.Helper()
 	c := exec.CommandContext(g.t.Context(), "git", args...)
@@ -45,20 +65,20 @@ func (g *releaseRig) git(dir string, args ...string) string {
 	c.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TEMPLATE_DIR=" + gittest.Template(g.t), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=file", "GIT_AUTHOR_NAME=Builder", "GIT_AUTHOR_EMAIL=builder@example.com", "GIT_COMMITTER_NAME=Builder", "GIT_COMMITTER_EMAIL=builder@example.com"}
 	out, err := c.CombinedOutput()
 	if err != nil {
-		g.t.Fatal("release fixture Git command failed")
+		g.t.Fatalf("release fixture git %s failed: %s", args[0], safeCause(err))
 	}
 	return strings.TrimSpace(string(out))
 }
 func (g *releaseRig) exec(q string, args ...any) {
 	g.t.Helper()
 	if _, err := g.p.Exec(g.t.Context(), q, args...); err != nil {
-		g.t.Fatal("cannot update release fixture")
+		g.t.Fatalf("cannot update release fixture: %s", safeCause(err))
 	}
 }
 func (g *releaseRig) one(q string, args ...any) (s string) {
 	g.t.Helper()
 	if err := g.p.QueryRow(g.t.Context(), q, args...).Scan(&s); err != nil {
-		g.t.Fatal("cannot read release fixture row")
+		g.t.Fatalf("cannot read release fixture row: %s", safeCause(err))
 	}
 	return s
 }
@@ -99,10 +119,10 @@ func putReleaseFile(t *testing.T, dir, name, body string) {
 	t.Helper()
 	p := filepath.Join(dir, name)
 	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-		t.Fatal("cannot create release fixture directory")
+		t.Fatalf("cannot create release fixture directory: %s", safeCause(err))
 	}
 	if err := os.WriteFile(p, []byte(body), 0600); err != nil {
-		t.Fatal("cannot write release fixture file")
+		t.Fatalf("cannot write release fixture file: %s", safeCause(err))
 	}
 }
 func releaseFixture(t *testing.T, suite string) *releaseRig {
@@ -192,13 +212,13 @@ func (g *releaseRig) ask(id string) error {
 func (g *releaseRig) hand(id string) {
 	g.t.Helper()
 	if err := g.ask(id); err != nil {
-		g.t.Fatal("cannot hand over the test change")
+		g.t.Fatalf("cannot hand over the test change: %s", safeCause(err))
 	}
 }
 func (g *releaseRig) tick() {
 	g.t.Helper()
 	if err := g.engine().ReconcileLand(g.t.Context()); err != nil {
-		g.t.Fatal("cannot reconcile the test release")
+		g.t.Fatalf("cannot reconcile the test release: %s", safeCause(err))
 	}
 	g.waitWorker()
 }
@@ -210,7 +230,14 @@ func (g *releaseRig) until(phase string) {
 		}
 		g.tick()
 	}
-	g.t.Fatalf("release did not reach %s", phase)
+	g.t.Fatalf("release did not reach %s: %s", phase, g.states())
+}
+
+// states is where the releases and the requests are, without their reasons, which are free text.
+func (g *releaseRig) states() string {
+	g.t.Helper()
+	return "releases=" + g.one("SELECT coalesce(string_agg(release_phase, ',' ORDER BY created_at), 'none') FROM repo_merge_trains") +
+		" requests=" + g.one("SELECT coalesce(string_agg(status, ',' ORDER BY id), 'none') FROM repo_land_requests")
 }
 
 func TestTrainDeliberateHandover(t *testing.T) {
