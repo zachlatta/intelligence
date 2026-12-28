@@ -274,6 +274,8 @@ Host (in `~/.config/intelligence/host.env`):
   changes); default `15s`.
 - `HOST_PASEO_HOME`: optional Paseo home; default `~/.paseo`.
 - `HOST_AUTOUPDATE`: `off` keeps the installed binary; default on.
+- `HOST_PRODUCTION_TOOLS`: optional; the absolute directory of the owner's `coolify-sql` and `coolify-tinker`
+  scripts, which production rebuilds as fixed actions use ([Production rebuilds](workflows.md#production-rebuilds)). Unset, this host makes none.
 - `HOST_PROBE_SOCKET`: the eBPF probe's socket; default `/run/intelligence/probe.sock`; `off` for none.
 - `HOST_POOL`: the pool the host's capacity frame places it in (lowercase letters, digits and
   `. _ - /`); default `default`.

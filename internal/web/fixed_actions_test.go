@@ -25,10 +25,11 @@ type fixedLab struct {
 	ended   string // how its later attempt ended
 	version int    // of example-skill
 	saved   map[int]string
-	from    map[int]string // provenance
-	writes  int            // provider actions
-	loses   bool           // the provider acts and its answer is lost
-	granted func()         // runs between the grant and the provider's action
+	from    map[int]string                 // provenance
+	writes  int                            // provider actions
+	loses   bool                           // the provider acts and its answer is lost
+	granted func()                         // runs between the grant and the provider's action
+	setUp   func(*hostclient.FixedActions) // what else the host is set up with
 }
 
 func newFixedLab(t *testing.T) *fixedLab {
@@ -141,9 +142,12 @@ func (f *fixedLab) next() hostclient.Command {
 // does carries out c as the host client does, asking the server for the grant.
 func (f *fixedLab) does(c hostclient.Command) hostclient.CommandUpdate {
 	f.t.Helper()
-	w := &hostclient.Watcher{FixedActions: &hostclient.FixedActions{Exec: f.exec, Poll: time.Millisecond, Window: 5 * time.Millisecond,
-		Grant: hostclient.FixedActionGrant(f.srv.Client(), f.srv.URL, func(context.Context) (string, error) { return f.key, nil })}}
-	res, err := w.Execute(f.t.Context(), c)
+	fa := &hostclient.FixedActions{Exec: f.exec, Poll: time.Millisecond, Window: 5 * time.Millisecond,
+		Grant: hostclient.FixedActionGrant(f.srv.Client(), f.srv.URL, func(context.Context) (string, error) { return f.key, nil })}
+	if f.setUp != nil {
+		f.setUp(fa)
+	}
+	res, err := (&hostclient.Watcher{FixedActions: fa}).Execute(f.t.Context(), c)
 	raw, merr := json.Marshal(res)
 	if merr != nil {
 		f.t.Fatal(merr)

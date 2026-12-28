@@ -20,7 +20,7 @@ func (a *app) fixedActionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bots/{id}/maintains", a.botCaller(bot.ActionBotUpdate, a.setSkillMaintainer))
 }
 
-// startFixedAction: POST /api/bot-turns/{id}/workflows/{workflow}/actions {"kind", "reason", "ci" or "skill"}:
+// startFixedAction: POST /api/bot-turns/{id}/workflows/{workflow}/actions {"kind", "reason", "ci", "skill" or "production"}:
 // 201 {"runId", "replayed": false, "status", "runURL", "message"} at once, or 200 with the run the same request
 // already has.
 func (a *app) startFixedAction(t workflow.AgentToken) http.HandlerFunc {

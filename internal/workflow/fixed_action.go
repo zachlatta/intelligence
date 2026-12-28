@@ -20,7 +20,8 @@ import (
 )
 
 // Fixed actions (docs/workflows.md#fixed-actions). A bot asks, with its agent session, for one typed
-// thing: one retry of a failed CI job, or one reviewed edit of a shared skill. It is a run of a workflow the
+// thing: one retry of a failed CI job, one reviewed edit of a shared skill, or one more build of a failed
+// deployment that was cleared (fixed_production.go). It is a run of a workflow the
 // session may launch, on that workflow's host, but its one step is fixed: the host does it
 // (hostclient.FixedActions), and no project finder, orchestrator, builder or reviewer starts.
 //
@@ -41,25 +42,31 @@ const (
 
 // fixedFollowFor is how long what came of each kind is looked up before it is given up as unknown.
 var fixedFollowFor = map[string]time.Duration{
-	hostclient.FixedCIRetry:   6 * time.Hour,
-	hostclient.FixedSkillEdit: 15 * time.Minute,
+	hostclient.FixedCIRetry:         6 * time.Hour,
+	hostclient.FixedSkillEdit:       15 * time.Minute,
+	hostclient.FixedProductionRetry: fixedBuildFor,
 }
 
 // FixedActionRequest is what a bot asks for: a kind, why, and that kind's target.
 type FixedActionRequest struct {
-	Kind   string                `json:"kind"`
-	Reason string                `json:"reason"`
-	CI     *hostclient.CIRetry   `json:"ci,omitempty"`
-	Skill  *hostclient.SkillEdit `json:"skill,omitempty"`
+	Kind       string                      `json:"kind"`
+	Reason     string                      `json:"reason"`
+	CI         *hostclient.CIRetry         `json:"ci,omitempty"`
+	Skill      *hostclient.SkillEdit       `json:"skill,omitempty"`
+	Production *hostclient.ProductionRetry `json:"production,omitempty"`
 }
 
 func (q FixedActionRequest) args(run, phase string) hostclient.FixedActionArgs {
-	return hostclient.FixedActionArgs{RunID: run, Kind: q.Kind, Phase: phase, CI: q.CI, Skill: q.Skill}
+	return hostclient.FixedActionArgs{RunID: run, Kind: q.Kind, Phase: phase, CI: q.CI, Skill: q.Skill, Production: q.Production}
 }
 
 // check refuses a request that is not one of a fixed kind, or that holds a secret.
 func (q FixedActionRequest) check() error {
-	if err := q.args("", "").Check(); err != nil {
+	if q.Kind == hostclient.FixedProductionRetry {
+		if err := q.checkProduction(); err != nil {
+			return bad("%s", err)
+		}
+	} else if err := q.args("", "").Check(); err != nil {
 		return bad("%s", err)
 	}
 	if strings.TrimSpace(q.Reason) == "" || len(q.Reason) > maxFixedReason {
@@ -92,6 +99,8 @@ func (q FixedActionRequest) dedupeKey() (string, error) {
 		b, err := json.Marshal(q.Skill.Edits)
 		sum := sha256.Sum256(b)
 		return fmt.Sprintf("%s|%s|%d|%s", q.Kind, q.Skill.Name, q.Skill.Version, hex.EncodeToString(sum[:])), err
+	case q.Production != nil: // the one retry of a commit's build, whichever deployment is named
+		return fmt.Sprintf("%s|%s|%s", q.Kind, q.Production.App, q.Production.Commit), nil
 	}
 	return "", bad("unknown fixed action %q", q.Kind)
 }
@@ -112,6 +121,8 @@ func (q FixedActionRequest) title() string {
 		return "Retry one failed CI job of " + q.CI.Repo
 	case q.Skill != nil:
 		return "Edit the shared skill " + q.Skill.Name
+	case q.Production != nil:
+		return "Build one failed deployment of " + q.Production.App + " again"
 	}
 	return q.Kind
 }
@@ -133,6 +144,9 @@ func (q FixedActionRequest) input() string {
 			}
 			fmt.Fprintf(&b, "\nEdit %d, of the %s. Before:\n\n%s\n\nAfter:\n\n%s\n", i+1, field, e.OldText, e.NewText)
 		}
+	case q.Production != nil:
+		fmt.Fprintf(&b, "- Release: %s\n- Commit: %s\n- Failed deployment: %s\n\nOne build, with a recorded clearance, then the watch. Nothing is pushed, no check is skipped and there is no other retry.\n",
+			q.Production.Release, q.Production.Commit, q.Production.Deployment)
 	}
 	return b.String()
 }
@@ -146,7 +160,7 @@ type FixedActionStarted struct {
 // fixedActionAuthority says why bot session t may not do q through workflowID, if it may not. It is asked
 // when the request comes and again when the host is about to act. Launching the workflow is not enough: a
 // retry needs the session to reach the repository, and an edit needs the bot to maintain the skill.
-func fixedActionAuthority(ctx context.Context, tx pgx.Tx, t AgentToken, workflowID string, q FixedActionRequest) error {
+func (e *Engine) fixedActionAuthority(ctx context.Context, tx pgx.Tx, t AgentToken, workflowID string, q FixedActionRequest) error {
 	var active bool
 	err := tx.QueryRow(ctx, `SELECT status = 'active' AND deleted_at IS NULL FROM bots WHERE id = nullif($1, '')::uuid AND account_id = $2`, t.BotID, t.Account).Scan(&active)
 	switch {
@@ -173,6 +187,8 @@ func fixedActionAuthority(ctx context.Context, tx pgx.Tx, t AgentToken, workflow
 		return fixedRepoAuthority(ctx, tx, t, d, "github.com/"+strings.ToLower(q.CI.Repo))
 	case q.Skill != nil:
 		return fixedSkillAuthority(ctx, tx, t, q.Skill.Name)
+	case q.Production != nil:
+		return fixedProductionAuthority(ctx, tx, t, d, *q.Production, e.Now())
 	}
 	return bad("unknown fixed action %q", q.Kind)
 }
@@ -285,7 +301,7 @@ func (e *Engine) StartFixedAction(ctx context.Context, t AgentToken, workflowID 
 		if !agentTokenLive(cur, e.Now()) {
 			return ErrAgentTokenInvalid
 		}
-		if err := fixedActionAuthority(ctx, tx, cur, workflowID, q); err != nil {
+		if err := e.fixedActionAuthority(ctx, tx, cur, workflowID, q); err != nil {
 			return err
 		}
 		var had []byte
@@ -376,6 +392,9 @@ func (e *Engine) insertFixedActionTx(ctx context.Context, tx pgx.Tx, t AgentToke
 
 // claimFixedAction claims what q changes for run r. Another live run that holds it is working on it.
 func (e *Engine) claimFixedAction(ctx context.Context, tx pgx.Tx, r run, q FixedActionRequest) error {
+	if q.Production != nil {
+		return e.claimProduction(ctx, tx, r, *q.Production)
+	}
 	_, err := e.claim(ctx, tx, r, q.claim())
 	var ref *Refusal
 	if errors.As(err, &ref) && ref.Conflict {
@@ -390,16 +409,16 @@ type fixedAction struct {
 	Request                                        FixedActionRequest
 	Command                                        *string
 	Receipt                                        map[string]string
-	GrantedAt, FollowUntil                         *time.Time
+	GrantedAt, FollowUntil, LiveAt                 *time.Time
 }
 
 func loadFixedAction(ctx context.Context, tx pgx.Tx, where string, args ...any) (fixedAction, error) {
 	var a fixedAction
 	var request, receipt []byte
 	err := tx.QueryRow(ctx, `SELECT a.run_id::text, a.host, coalesce(a.bot_id::text, ''), r.owner_bot_slug, coalesce(a.bot_turn_id::text, ''), a.state, r.workflow_id::text, a.account_id,
-			a.request, a.command_id::text, a.receipt, a.granted_at, a.follow_until
+			a.request, a.command_id::text, a.receipt, a.granted_at, a.follow_until, a.live_at
 		FROM workflow_fixed_actions a JOIN workflow_runs r ON r.id = a.run_id WHERE `+where+` FOR UPDATE OF a`, args...).
-		Scan(&a.Run, &a.Host, &a.Bot, &a.BotSlug, &a.Turn, &a.State, &a.Workflow, &a.Account, &request, &a.Command, &receipt, &a.GrantedAt, &a.FollowUntil)
+		Scan(&a.Run, &a.Host, &a.Bot, &a.BotSlug, &a.Turn, &a.State, &a.Workflow, &a.Account, &request, &a.Command, &receipt, &a.GrantedAt, &a.FollowUntil, &a.LiveAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -420,6 +439,13 @@ func (e *Engine) queueFixedAction(ctx context.Context, tx pgx.Tx, a fixedAction,
 			return errors.New("a fixed action is followed only once it was let act")
 		}
 		args.GrantedAt, ttl = *a.GrantedAt, fixedFollowTTL
+	}
+	if args.Production != nil {
+		p, err := productionTarget(ctx, tx, a)
+		if err != nil {
+			return err
+		}
+		args.Production = &p
 	}
 	raw, err := json.Marshal(args)
 	if err != nil {
@@ -497,6 +523,15 @@ func (e *Engine) GrantFixedAction(ctx context.Context, account int64, host, runI
 		if err != nil {
 			return err
 		}
+		if a.Request.Production != nil {
+			why, err := e.clearProduction(ctx, tx, a, *a.Request.Production)
+			if err != nil {
+				return err
+			}
+			if why != "" {
+				return no("%s", why)
+			}
+		}
 		if _, err := tx.Exec(ctx, `UPDATE workflow_fixed_actions SET state = 'granted', granted_at = $2, granted_token_id = $3, follow_until = $4 WHERE run_id = $1`,
 			runID, now, token, now.Add(fixedFollowFor[a.Request.Kind])); err != nil {
 			return err
@@ -518,7 +553,7 @@ func (e *Engine) fixedActionStillAllowed(ctx context.Context, tx pgx.Tx, a fixed
 	if err != nil {
 		return "", err
 	}
-	return t.ID, fixedActionAuthority(ctx, tx, t, a.Workflow, a.Request)
+	return t.ID, e.fixedActionAuthority(ctx, tx, t, a.Workflow, a.Request)
 }
 
 // fixedActionCommandUpdated follows a finished command of a fixed action.
@@ -591,6 +626,13 @@ func (e *Engine) settleFixedAction(ctx context.Context, tx pgx.Tx, r run, a fixe
 	if _, err := tx.Exec(ctx, `UPDATE workflow_fixed_actions SET receipt = $2, dispatched_at = CASE WHEN $3 THEN coalesce(dispatched_at, $4) ELSE dispatched_at END WHERE run_id = $1`,
 		a.Run, receipt, res.Dispatched, now); err != nil {
 		return err
+	}
+	if res.Live && a.LiveAt == nil {
+		until, err := e.productionLive(ctx, tx, r, a, now, res.Summary)
+		if err != nil {
+			return err
+		}
+		a.LiveAt, a.FollowUntil = &now, &until
 	}
 	settled := res.Outcome == hostclient.FixedSucceeded || res.Outcome == hostclient.FixedFailed || res.Outcome == hostclient.FixedUnknown
 	if settled {

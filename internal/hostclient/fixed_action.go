@@ -76,14 +76,15 @@ type SkillTextEdit struct {
 
 // FixedActionArgs are the command's arguments. There is no field for a command, a path or a URL.
 type FixedActionArgs struct {
-	RunID      string     `json:"runId"`
-	Kind       string     `json:"kind"`
-	Phase      string     `json:"phase"`
-	Provenance string     `json:"provenance,omitempty"` // skill_edit: what the skill's history says of it
-	GrantedAt  time.Time  `json:"grantedAt,omitzero"`   // follow: when the server let it act
-	Last       bool       `json:"last,omitempty"`       // follow: the last look, so say what is known
-	CI         *CIRetry   `json:"ci,omitempty"`
-	Skill      *SkillEdit `json:"skill,omitempty"`
+	RunID      string           `json:"runId"`
+	Kind       string           `json:"kind"`
+	Phase      string           `json:"phase"`
+	Provenance string           `json:"provenance,omitempty"` // skill_edit: what the skill's history says of it
+	GrantedAt  time.Time        `json:"grantedAt,omitzero"`   // follow: when the server let it act
+	Last       bool             `json:"last,omitempty"`       // follow: the last look, so say what is known
+	CI         *CIRetry         `json:"ci,omitempty"`
+	Skill      *SkillEdit       `json:"skill,omitempty"`
+	Production *ProductionRetry `json:"production,omitempty"`
 }
 
 type FixedActionResult struct {
@@ -91,6 +92,7 @@ type FixedActionResult struct {
 	Dispatched bool              `json:"dispatched,omitempty"` // the provider said that it took the action
 	Summary    string            `json:"summary,omitempty"`
 	Receipt    map[string]string `json:"receipt,omitempty"`
+	Live       bool              `json:"live,omitempty"` // production_retry: the commit is live now, and the watch begins
 }
 
 var (
@@ -114,17 +116,22 @@ const (
 func (a FixedActionArgs) Check() error {
 	switch a.Kind {
 	case FixedCIRetry:
-		if a.CI == nil || a.Skill != nil {
+		if a.CI == nil || a.Skill != nil || a.Production != nil {
 			return errors.New("ci_retry needs ci, and only that")
 		}
 		return a.CI.check()
 	case FixedSkillEdit:
-		if a.Skill == nil || a.CI != nil {
+		if a.Skill == nil || a.CI != nil || a.Production != nil {
 			return errors.New("skill_edit needs skill, and only that")
 		}
 		return a.Skill.check()
+	case FixedProductionRetry:
+		if a.Production == nil || a.CI != nil || a.Skill != nil {
+			return errors.New("production_retry needs production, and only that")
+		}
+		return a.Production.checkTarget()
 	}
-	return fmt.Errorf("unknown fixed action %q: want %s or %s", a.Kind, FixedCIRetry, FixedSkillEdit)
+	return fmt.Errorf("unknown fixed action %q: want %s, %s or %s", a.Kind, FixedCIRetry, FixedSkillEdit, FixedProductionRetry)
 }
 
 func (c CIRetry) check() error {
@@ -194,9 +201,13 @@ type FixedActions struct {
 	// Exec runs one provider command with stdin; its output is not trusted.
 	Exec func(ctx context.Context, stdin []byte, name string, args ...string) (stdout, stderr []byte, err error)
 	// Grant asks the server whether the run of command may act now: nil once, ever.
-	Grant  func(ctx context.Context, run, command string) error
-	Poll   time.Duration // between looks at the provider; default 15s
-	Window time.Duration // how long one follow looks; default 8m
+	Grant func(ctx context.Context, run, command string) error
+	Poll  time.Duration // between looks at the provider; default 15s
+	// Health reads an app's health page (ReadHealth), and ProductionTools (HOST_PRODUCTION_TOOLS) is the directory of
+	// the owner's own deployment scripts. Without it this host rebuilds nothing.
+	Health          func(ctx context.Context, url string) ([]byte, error)
+	ProductionTools string
+	Window          time.Duration // how long one follow looks; default 8m
 }
 
 // Do hides secrets in all it returns: a provider's own words are in it.
@@ -212,6 +223,12 @@ func (f *FixedActions) Do(ctx context.Context, command string, a FixedActionArgs
 		r, err = f.startSkill(ctx, command, a)
 	case a.Kind == FixedSkillEdit && a.Skill != nil:
 		r, err = f.follow(ctx, a, func(ctx context.Context, last bool) (FixedActionResult, error) { return f.lookSkill(ctx, a, last) })
+	case a.Kind == FixedProductionRetry && a.Production != nil && a.Production.Target != nil && a.Phase == FixedStart:
+		r, err = f.startProduction(ctx, command, a, *a.Production)
+	case a.Kind == FixedProductionRetry && a.Production != nil && a.Production.Target != nil:
+		r, err = f.follow(ctx, a, func(ctx context.Context, last bool) (FixedActionResult, error) {
+			return f.lookProduction(ctx, a, *a.Production, last)
+		})
 	default:
 		return r, fmt.Errorf("unknown fixed action %q", a.Kind)
 	}
@@ -240,19 +257,23 @@ func (f *FixedActions) grant(ctx context.Context, a FixedActionArgs, command str
 	return FixedActionResult{Summary: "Nothing was sent by this try: " + err.Error()}, false
 }
 
+func (f *FixedActions) poll() time.Duration {
+	if f.Poll <= 0 {
+		return 15 * time.Second
+	}
+	return f.Poll
+}
+
 // follow looks until something is settled or the window ends. A look that fails is tried again.
 func (f *FixedActions) follow(ctx context.Context, a FixedActionArgs, look func(context.Context, bool) (FixedActionResult, error)) (FixedActionResult, error) {
-	poll, window := f.Poll, f.Window
-	if poll <= 0 {
-		poll = 15 * time.Second
-	}
+	poll, window := f.poll(), f.Window
 	if window <= 0 {
 		window = 8 * time.Minute
 	}
 	end := time.Now().Add(window)
 	for {
 		r, err := look(ctx, a.Last || time.Since(a.GrantedAt) > fixedUnseenAfter)
-		if err == nil && r.Outcome != "" {
+		if err == nil && (r.Outcome != "" || r.Live) {
 			return r, nil
 		}
 		if a.Last || !time.Now().Add(poll).Before(end) {
@@ -695,7 +716,13 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 // credential passes through here.
 func ProviderExec(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, []byte, error) {
 	path := ""
+	if filepath.IsAbs(name) {
+		path = name
+	}
 	for _, dir := range filepath.SplitList(gatePath()) {
+		if path != "" {
+			break
+		}
 		if p, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
 			path = p
 			break

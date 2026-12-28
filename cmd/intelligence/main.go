@@ -905,6 +905,9 @@ type hostSettings struct {
 	Interval   time.Duration // HOST_INTERVAL: how often to re-read the daemon's status; default 15s
 	PaseoHome  string        // HOST_PASEO_HOME: the Paseo daemon's home; default ~/.paseo
 	AutoUpdate bool          // HOST_AUTOUPDATE: "off" keeps this binary; default on
+	// HOST_PRODUCTION_TOOLS: the directory of the owner's coolify-sql and coolify-tinker scripts, for production
+	// rebuilds as fixed actions; default none, and this host rebuilds nothing
+	ProductionTools string
 	// HOST_PROBE_SOCKET: the eBPF probe's socket; default /run/intelligence/probe.sock ("off": none)
 	ProbeSocket string
 	// HOST_BROKER_SECRETS_DIR: the RAM-only directory for credentials leased from the
@@ -1033,6 +1036,9 @@ func hostConfig(getenv func(string) string, hostname func() (string, error)) (ho
 		Interval: 15 * time.Second, PaseoHome: getenv("HOST_PASEO_HOME"), AutoUpdate: getenv("HOST_AUTOUPDATE") != "off",
 		ProbeSocket: getenv("HOST_PROBE_SOCKET"), BrokerDir: getenv("HOST_BROKER_SECRETS_DIR"),
 		SyncKnownHosts: getenv("HOST_SYNC_KNOWN_HOSTS") != "off"}
+	if c.ProductionTools = getenv("HOST_PRODUCTION_TOOLS"); c.ProductionTools != "" && !filepath.IsAbs(c.ProductionTools) {
+		return c, fmt.Errorf("HOST_PRODUCTION_TOOLS %q: want an absolute directory", c.ProductionTools)
+	}
 	switch v := getenv("HOST_DEVBOX_WIPE"); v {
 	case "", "off":
 	case "on":
@@ -1273,6 +1279,7 @@ func runHost(ctx context.Context) error {
 	}
 	// fixed_action: one retry or skill edit of a workflow run, with this user's own gh and pdw
 	b.Watcher.FixedActions = &hostclient.FixedActions{Exec: hostclient.ProviderExec,
+		Health: hostclient.ReadHealth, ProductionTools: c.ProductionTools,
 		Grant: hostclient.FixedActionGrant(nil, c.Server, b.Link.Keys.Key)}
 	members := hostclient.ReleaseMemberOptions{Dir: b.Watcher.WorkspaceDir}
 	// HOST_RUNNER=on: this host runs V2 run containers (run_container_* commands)

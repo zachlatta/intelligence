@@ -231,6 +231,8 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/bot-turns/{id}/workflows/{workflow}/runs":     {Trail: "agent_approval_token_uses"},
 	"POST /api/bot-turns/{id}/workflows/{workflow}/actions":  {Trail: "agent_approval_token_uses"},
 	"POST /api/fixed-actions/{run}/grant":                    {Trail: "workflow_run_events"},
+	"POST /api/bots/{id}/clears":                             {Trail: "audit_events"},
+	"POST /api/bot-turns/{id}/production-clearances":         {Trail: "audit_events"},
 	"POST /api/bots/{id}/maintains":                          {Trail: "audit_events"},
 
 	// --- Channels ---

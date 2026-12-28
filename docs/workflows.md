@@ -2757,8 +2757,9 @@ The command answers with the run at once. The run's end wakes the bot with what 
   (`workflow_fixed_actions_once`), unless that run ended with nothing sent.
 - **When an answer is lost.** Once a run was let act, only reads follow, whatever happened: the host restarted, the
   command came twice or expired, or the provider's answer never came. The host looks for the attempt that began
-  after the grant, or the version whose history names the run. If nothing shows what came of it the outcome is
-  `unknown`, the run fails and nothing is sent again. A retry is followed for 6 hours, an edit for 15 minutes.
+  after the grant, the version whose history names the run, or the new build. If nothing shows what came of it the outcome is
+  `unknown`, the run fails and nothing is sent again. A retry is followed for 6 hours, an edit for 15 minutes,
+  a build for 1 hour and then its watch.
 - **Off.** `WORKFLOW_FIXED_ACTIONS=off` ([Configuration](configuration-and-deploy.md#configuration)) starts none and lets none act that has not yet. What
   was sent is followed to its end, every record stays, and ordinary launches go on.
 - **Its run** takes no moves, input, follow-ups or retries (409), and saving its workflow does not start it
@@ -2779,6 +2780,44 @@ WHERE a.requested_at > now() - interval '7 days' ORDER BY a.requested_at DESC;
 ```
 
 A bot whose turn runs in a container cannot ask for one yet: its agent socket does not serve the route.
+
+##### Production rebuilds
+
+The third kind builds a failed deployment once more (`internal/workflow/fixed_production.go`,
+`internal/hostclient/fixed_production.go`). The shortcut does the work; it does not give the word. A rebuild needs a
+clearance on record, and there is no way round one.
+
+```json
+{"kind": "production_retry", "reason": "One unrelated test failed.",
+ "production": {"app": "example-app", "release": "<approved release>", "commit": "<40 hex>", "deployment": "<failed deployment id>"}}
+```
+
+- **The app** has a row in `production_apps`: its id at the provider (Coolify), repository, branch, health page,
+  deploy claim, watch, and the one bot that clears its rebuilds. `intelligence bot clears <bot> --input @app.json`
+  sets it (`POST /api/bots/{id}/clears`), as the owner or with an agent token that may edit bots.
+- **The clearance.** That bot, in a turn of its own, clears one release, commit and failed deployment for the bot
+  that owns the release: `intelligence bot runs clear --input @clearance.json`
+  (`POST /api/bot-turns/{id}/production-clearances`), a row of `production_clearances`. It lasts 2 hours, can be
+  taken back until it is used, and is never for the clearing bot itself. The request must match it in every field.
+- **The claim.** The run takes the app's deploy claim, and holds it until the watch is over: once the build was let go,
+  nobody cancels the run. When a live run of the
+  release owner holds it already, both do. Anybody else's refuses the request.
+- **The last look.** Just before it asks to act the host checks that the commit is the branch's newest and its CI passed,
+  that production is healthy on another version, that the app's newest deployment is the failed one and the commit's only
+  build ever, and that no deployment of any app is queued or running. The server then checks the clearance and authority
+  again, the claim, that no release of the repository is on its way and that no dev box is being set up.
+  A host or container train blocks the rebuild as soon as it enters `releasing` in `repo_merge_trains`,
+  even during checks before it has a push lease. A stopped or finished train leaves the rebuild free to proceed.
+  A failed check or unreadable result ends the run with nothing sent and the clearance unused.
+- **One retry.** The grant uses the clearance up. A commit is never cleared or built again after that,
+  whatever came of it, and a build that was started some other way counts too, as the provider's count shows it.
+- **Afterwards** the host follows the build, then checks that the health page names exactly that commit, then watches it
+  for the app's `watch_minutes` (`live_at` is when that began). A build that failed, a watch that failed (3 bad looks in a
+  row, another version included) and an outcome nobody can tell, such as a watch with a gap of over 20 minutes, are told
+  apart in `outcome`, `summary` and `receipt`. Each goes back to the release owner. Nothing is pushed, rolled back, forced or
+  built again.
+- **The host** needs `HOST_PRODUCTION_TOOLS` ([Configuration](configuration-and-deploy.md#configuration)): the directory of the owner's own `coolify-sql` and
+  `coolify-tinker`, which hold the way to the provider. A host without it refuses.
 
 #### Approved changes and holds
 

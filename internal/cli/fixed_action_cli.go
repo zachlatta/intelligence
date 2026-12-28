@@ -33,6 +33,21 @@ func fixedActionCLI(c agentTokenClient, cmd string, args []string, inContainer b
 		}
 		return c.print(c.do(http.MethodPost, "/api/bots/"+pos[0]+"/maintains", t, map[string]any{"skill": pos[1], "maintains": pos[2] == "on"}))
 	}
+	if cmd == "clears" {
+		if len(pos) != 1 || !botRefRe.MatchString(pos[0]) {
+			return usage(errors.New("want: clears <bot> --input @<file>"))
+		}
+		app, err := fixedInput[map[string]any](*input, stdin)
+		if err != nil {
+			return usage(err)
+		}
+		t, _, err := c.token(*tokenFile, *tokenID)
+		if err != nil {
+			fmt.Fprintln(c.stderr, err)
+			return 1
+		}
+		return c.print(c.do(http.MethodPost, "/api/bots/"+pos[0]+"/clears", t, app))
+	}
 	if inContainer {
 		fmt.Fprintln(c.stderr, "a turn in a container cannot ask for a fixed action yet: launch an ordinary run with intelligence bot runs launch")
 		return 1
@@ -47,19 +62,34 @@ func fixedActionCLI(c agentTokenClient, cmd string, args []string, inContainer b
 		return usage(fmt.Errorf("unexpected arguments %q", pos))
 	case !uuidRe.MatchString(id):
 		return usage(errors.New("--turn is the turn's id"))
+	case pos[0] == "clear":
+		clearance, err := fixedInput[workflow.ProductionClearance](*input, stdin)
+		if err != nil {
+			return usage(err)
+		}
+		return c.print(c.do(http.MethodPost, "/api/bot-turns/"+id+"/production-clearances", "", clearance))
 	case !uuidRe.MatchString(wf):
 		return usage(errors.New("runs action needs --workflow <id>: the UUID of a workflow your session may launch"))
 	}
-	var stdinUsed bool
-	in, err := readTextFlag("--input", *input, stdin, &stdinUsed)
+	req, err := fixedInput[workflow.FixedActionRequest](*input, stdin)
 	if err != nil {
 		return usage(err)
 	}
-	var req workflow.FixedActionRequest
+	return c.print(c.do(http.MethodPost, "/api/bot-turns/"+id+"/workflows/"+wf+"/actions", "", req))
+}
+
+// fixedInput is the one JSON object that --input gives.
+func fixedInput[T any](input string, stdin io.Reader) (T, error) {
+	var v T
+	var stdinUsed bool
+	in, err := readTextFlag("--input", input, stdin, &stdinUsed)
+	if err != nil {
+		return v, err
+	}
 	dec := json.NewDecoder(strings.NewReader(in))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		return usage(fmt.Errorf("runs action needs --input @<file>: one request as JSON (docs/workflows.md#fixed-actions): %w", err))
+	if err := dec.Decode(&v); err != nil {
+		return v, fmt.Errorf("it needs --input @<file>: one request as JSON (docs/workflows.md#fixed-actions): %w", err)
 	}
-	return c.print(c.do(http.MethodPost, "/api/bot-turns/"+id+"/workflows/"+wf+"/actions", "", req))
+	return v, nil
 }

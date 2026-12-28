@@ -80,6 +80,7 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bot-turns/{id}/fail", a.hostWrite(a.botTurnBound(a.botTurnFail)))
 	a.botAgentSessionRoutes(mux)
 	a.fixedActionRoutes(mux)
+	a.fixedProductionRoutes(mux)
 	a.botAlertRoutes(mux)
 	a.commsRoutes(mux)
 }

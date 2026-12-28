@@ -1086,3 +1086,14 @@ func TestFixedActionsSwitch(t *testing.T) {
 		t.Error("WORKFLOW_FIXED_ACTIONS=maybe was taken")
 	}
 }
+
+func TestHostProductionToolsIsADirectoryOfItsOwn(t *testing.T) {
+	t.Parallel()
+	name := func() (string, error) { return "host-1", nil }
+	for dir, ok := range map[string]bool{"": true, "/srv/example/tools": true, "tools": false} {
+		c, err := hostConfig(env(map[string]string{"HOST_SERVER": "https://example.com", "HOST_KEY_FILE": "/srv/example/host.key", "HOST_PRODUCTION_TOOLS": dir}), name)
+		if (err == nil) != ok || ok && c.ProductionTools != dir {
+			t.Errorf("HOST_PRODUCTION_TOOLS=%q: %q, %v", dir, c.ProductionTools, err)
+		}
+	}
+}
