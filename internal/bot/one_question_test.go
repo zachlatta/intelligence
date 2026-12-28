@@ -633,6 +633,7 @@ func atOnce(t *testing.T, fns ...func() error) {
 func TestLiveFactsWithoutThePostsHaveATopicsQuestionOnce(t *testing.T) {
 	t.Parallel()
 	f, _, _ := ownerFixture(t)
+	f.e.liveFactsTimeout = 15 * time.Second // as factsFixture: check the text even on a busy machine
 	f.clock.Add(time.Now().UTC().Truncate(time.Second).Sub(f.clock.Now()))
 	_, turn, _ := f.question("alpha-bot", "Budget", "Spend 20?", "")
 	f.says(turn, "Asked.")

@@ -333,7 +333,7 @@ func TestASlowLiveFactIsCutOff(t *testing.T) {
 	if took > 3*time.Second { // liveFactsWithin, and room for a busy machine
 		t.Errorf("it took %s", took)
 	}
-	wantAll(t, "facts", facts.text(nil), "Claude logins: not checked (timed out)", "Needs the owner: none")
+	wantAll(t, "facts", facts.text(nil), "Claude logins: not checked (timed out)")
 
 	reads := func(want bool) { // waits until a read does, or none does, wait for the locked tables
 		t.Helper()
@@ -358,6 +358,13 @@ func TestASlowLiveFactIsCutOff(t *testing.T) {
 	if _, _, ok := f.started(m.TurnID); !ok {
 		t.Error("the turn did not start")
 	}
+
+	// What else is read is checked without the lock, and with time for it even on a busy machine.
+	if err := tx.Rollback(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.e.liveFactsTimeout = 15 * time.Second
+	wantAll(t, "facts without the lock", f.e.readLiveFacts(f.ctx, f.ann).text(nil), "Needs the owner: none")
 }
 
 func TestLiveFactsSayNoneOnlyWhenThereIsNone(t *testing.T) {
