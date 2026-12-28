@@ -411,8 +411,14 @@ func TestAReplyArrivesDuringAGoalsLongRound(t *testing.T) {
 // routine with the other for its own goes on there all the same: its gate, a script of one of the bot's skills, runs
 // in a folder made for it, its agent works and ends its turn, and its files are saved. When the first
 // computer is back its turn ends too, and both turns' lines are kept.
+//
+// Not parallel: it changes PATH, where a host finds the `intelligence` that a gate does not run without.
 func TestARoutineOnASecondComputerEndToEnd(t *testing.T) {
-	t.Parallel()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "intelligence"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", os.Getenv("PATH")+string(os.PathListSeparator)+bin)
 	r := newLaneRig(t)
 	put := func(path, body string) {
 		t.Helper()
