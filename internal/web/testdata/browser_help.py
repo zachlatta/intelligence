@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from weakref import WeakSet
 
@@ -25,7 +26,7 @@ except Exception:
 NETWORK_CHANGED = "net::ERR_NETWORK_CHANGED"
 ERROR_PAGE = "chrome-error://chromewebdata/"
 LOAD_CHANGED = re.compile(r"^(?:Page\.(?:goto|reload): )?" + re.escape(NETWORK_CHANGED) + r"(?:\s|$)")
-network_changes = []  # when it was seen, and on what
+network_changes = []  # when it was seen, and on what, of the whole part: only what starts a part clears it
 offline = set()  # the contexts that a test has in offline mode
 contexts = WeakSet()
 
@@ -86,15 +87,29 @@ def page_navigation(page, target):
 
 def notes_offline(set_offline):
     def noted(ctx, off):
-        (offline.add if off else offline.discard)(ctx)
-        return set_offline(ctx, off)
+        if off:
+            offline.add(ctx)
+        set_offline(ctx, off)  # in which Playwright may still tell of what failed offline
+        if not off:
+            offline.discard(ctx)
     return noted
 
 
-def request_failed(request):
+def request_failed(ctx, request):
     print("requestfailed", request.method, request.url, request.failure, file=sys.stderr)
-    if request.failure == NETWORK_CHANGED:
+    if request.failure == NETWORK_CHANGED and ctx not in offline:  # offline, a request that fails is what is tested
         network_changed(f"{request.method} {request.url}")
+
+
+def changed_until_now(browser):
+    """Whether the computer's network changed, as far as Chromium has said by now. Playwright tells of a failed request only inside
+    its own calls, so this makes one that leaves the page alone."""
+    for page in [page for ctx in browser.contexts for page in ctx.pages][:1]:
+        try:
+            page.wait_for_timeout(0)
+        except PlaywrightError:
+            pass  # the page is gone, and what was told before is known
+    return bool(network_changes)
 
 
 def report_on_failure(exit_playwright):
@@ -114,7 +129,7 @@ def listens(new_context):
         if kwargs.get("offline"):
             offline.add(ctx)
         contexts.add(ctx)
-        ctx.on("requestfailed", request_failed)
+        ctx.on("requestfailed", partial(request_failed, ctx))
         return ctx
     return made
 

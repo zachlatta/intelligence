@@ -7,6 +7,7 @@ when Playwright or Chromium is unavailable; a failed check exits 1.
 import base64
 import contextlib
 import glob
+import importlib
 import io
 import json
 import os
@@ -4789,7 +4790,6 @@ def device(browser):
             check(int(sql(f"SELECT count(*) FROM bot_messages WHERE body = '{words}'")[0][0]) == 1, "sent once, though requests were dropped")
         check(not app.errors, f"page errors: {app.errors}")
         app.ctx.close()
-        browser_help.network_changes.clear()  # a failure from here on tells of the second try alone
         app = opened()
         slow_server("Said in the second try", "Written in the second try")
     # what the page of the server has is here too: its menu, dictation, presets, and what needs the reader
@@ -7109,7 +7109,8 @@ def run_worker(parts):
     spawning uv, Python, Playwright, and Chromium per part."""
     global base, cookie_name, cookie_value, part
     proto_out = sys.stdout
-    comms_parts = None
+    sys.modules.setdefault("bots_next_browser", sys.modules[__name__])  # what the other suites import is this one
+    suites = {"": parts}
     with sync_playwright() as p:
         exe = cached_chromium()
         args = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]
@@ -7135,33 +7136,30 @@ def run_worker(parts):
                 buf = io.StringIO()
                 began = time.time()
                 ok = True
+                changed = False  # the computer's network, before the part failed
                 err_text = ""
                 try:
                     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-                        if suite == "comms":
-                            if comms_parts is None:
-                                sys.modules.setdefault("bots_next_browser", sys.modules[__name__])
-                                import bots_comms_browser
-                                comms_parts = vars(bots_comms_browser)
-                            comms_parts[part](chromium)
-                        else:
-                            parts[part](chromium)
+                        if suite not in suites:  # a module beside this one
+                            suites[suite] = vars(importlib.import_module(suite))
+                        suites[suite][part](chromium)
                         print(f"ok {part} in {time.time() - began:.1f}s")
                 except Exception:
                     ok = False
+                    err_text = traceback.format_exc()
                     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                        changed = browser_help.changed_until_now(chromium)
                         try:
                             pictures(part, chromium.contexts)
                         except Exception:
                             pass
-                    err_text = traceback.format_exc()
                 finally:
                     for ctx in list(chromium.contexts):
                         try:
                             ctx.close()
                         except Exception:
                             pass
-                print(json.dumps({"ok": ok, "out": buf.getvalue(), "err": err_text}), file=proto_out, flush=True)
+                print(json.dumps({"ok": ok, "out": buf.getvalue(), "err": err_text, "networkChanged": changed}), file=proto_out, flush=True)
         finally:
             try:
                 chromium.close()

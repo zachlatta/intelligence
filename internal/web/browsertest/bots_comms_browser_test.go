@@ -23,7 +23,7 @@ func TestChannelsBrowser(t *testing.T) {
 	for _, part := range []string{"contrast", "desktop", "phone", "middle", "live", "acts", "switches", "needs", "posts", "cards"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
-			runPooledBotsPart(t, pool, "comms", part)
+			runPooledBotsPart(t, pool, "bots_comms_browser", part)
 		})
 	}
 }

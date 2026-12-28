@@ -567,7 +567,7 @@ func startBotsNextWorker(ctx context.Context, script string) (*botsNextWorker, b
 	return w, false, "", nil
 }
 
-func (w *botsNextWorker) runPart(suite, url, cookieName, cookieValue, part string) (out string, partErr string, ioErr error) {
+func (w *botsNextWorker) runPart(suite, url, cookieName, cookieValue, part string) (botsPartRun, error) {
 	req, err := json.Marshal(map[string]string{
 		"suite":        suite,
 		"url":          url,
@@ -576,27 +576,29 @@ func (w *botsNextWorker) runPart(suite, url, cookieName, cookieValue, part strin
 		"part":         part,
 	})
 	if err != nil {
-		return "", "", err
+		return botsPartRun{}, err
 	}
 	if _, err := w.stdin.Write(append(req, '\n')); err != nil {
-		return "", "", err
+		return botsPartRun{}, err
 	}
 	line, err := w.stdout.ReadString('\n')
 	if err != nil {
-		return "", "", err
+		return botsPartRun{}, err
 	}
 	var resp struct {
-		OK  bool   `json:"ok"`
-		Out string `json:"out"`
-		Err string `json:"err"`
+		OK             bool   `json:"ok"`
+		Out            string `json:"out"`
+		Err            string `json:"err"`
+		NetworkChanged bool   `json:"networkChanged"`
 	}
 	if err := json.Unmarshal([]byte(line), &resp); err != nil {
-		return "", "", fmt.Errorf("decode worker response %q: %w", strings.TrimSpace(line), err)
+		return botsPartRun{}, fmt.Errorf("decode worker response %q: %w", strings.TrimSpace(line), err)
 	}
+	run := botsPartRun{out: resp.Out, networkChanged: resp.NetworkChanged}
 	if !resp.OK {
-		return resp.Out, resp.Err, nil
+		run.failure = cmp.Or(resp.Err, "it failed and did not say why")
 	}
-	return resp.Out, "", nil
+	return run, nil
 }
 
 func (w *botsNextWorker) close() {
@@ -701,26 +703,63 @@ func closeSharedBotsPool() {
 	}
 }
 
-func runPooledBotsPart(t *testing.T, pool *botsNextPool, suite, part string) {
+// A botsPartRun is one run of a part, on a demo server of its own and in new browser contexts.
+type botsPartRun struct {
+	out            string
+	failure        string // empty when it passed
+	skipped        string // why it could not run
+	networkChanged bool   // the browser dropped a request of it because the computer's network changed
+}
+
+// playBotsPart runs a part and gives the run that counts. When a part fails and the computer's network changed during
+// it, that may be all that is wrong: Chromium drops each request under way then, also those that the page itself
+// starts. So the whole part runs once more, and say tells of it with the first failure. Any other failure stands,
+// and so does the second run, whatever it gives.
+func playBotsPart(say func(...any), play func() botsPartRun) botsPartRun {
+	first := play()
+	if first.failure == "" || !first.networkChanged {
+		return first
+	}
+	say("NETWORK CHANGED during this part, which failed. It runs once more from the start. The first failure:\n" + first.failure)
+	second := play()
+	if second.skipped != "" {
+		return botsPartRun{failure: "it could not run once more: " + second.skipped}
+	}
+	return second
+}
+
+// play runs a part once, on a new demo server.
+func (p *botsNextPool) play(t *testing.T, suite, part string) botsPartRun {
 	t.Helper()
 	demo := newBotsNextDemo(t)
-	w, skipped, reason, err := pool.acquire()
+	w, skipped, reason, err := p.acquire()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if skipped {
-		t.Skip(reason)
+		return botsPartRun{skipped: cmp.Or(reason, "no browser")}
 	}
-	out, partErr, ioErr := w.runPart(suite, demo.URL, demo.CookieName, demo.CookieValue, part)
+	run, ioErr := w.runPart(suite, demo.URL, demo.CookieName, demo.CookieValue, part)
+	p.release(w, ioErr == nil)
 	if ioErr != nil {
-		pool.release(w, false)
 		t.Fatalf("bots_next browser worker failed: %v\n%s", ioErr, demo.watched.Said())
 	}
-	pool.release(w, true)
-	if partErr != "" {
-		t.Fatalf("bot chat MCP app browser test failed:\n%s\n%s\n%s", out, partErr, demo.watched.Said())
+	if run.failure != "" {
+		run.failure = fmt.Sprintf("bot chat MCP app browser test failed:\n%s\n%s\n%s", run.out, run.failure, demo.watched.Said())
 	}
-	t.Log(strings.TrimSpace(out))
+	return run
+}
+
+func runPooledBotsPart(t *testing.T, pool *botsNextPool, suite, part string) {
+	t.Helper()
+	run := playBotsPart(t.Log, func() botsPartRun { return pool.play(t, suite, part) })
+	if run.skipped != "" {
+		t.Skip(run.skipped)
+	}
+	if run.failure != "" {
+		t.Fatal(run.failure)
+	}
+	t.Log(strings.TrimSpace(run.out))
 }
 
 // TestBotsNextBrowser runs testdata/bots_next_browser.py in headless Chromium against the Bots

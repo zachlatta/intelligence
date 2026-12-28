@@ -9987,7 +9987,11 @@ without an import, if its file is named `*_browser.py`. For a load that the page
 action in `page_navigation(page, target)` from `browser_help.py`: it waits for `target` and reloads once
 after that error, without repeating the action. The same hooks print each failed request (`requestfailed`)
 and, when a driver fails, the address of each open page (`Page URL`), for contexts made with
-`browser.new_context()`. `BUSY COMPUTER`: a saved chat took over
+`browser.new_context()`. A request that the page starts can be dropped the same way. So a part of
+`TestBotsNextBrowser` or `TestChannelsBrowser` that fails after such a change during it runs once more
+from the start, on a new server and in new contexts, and its log has the first failure. A part that fails
+without a change is not repeated, a second failure stands, and what a context drops while the test has it
+offline does not count. The other drivers get no such repeat. `BUSY COMPUTER`: a saved chat took over
 500 ms by the clock, and counts only if the page's own processor time, and everything else in `at_once`,
 says that the machine was slow and not the page.
 
