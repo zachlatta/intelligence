@@ -211,11 +211,28 @@ func (g *finishRig) next() error {
 	return err
 }
 
-// The release, its lease, the queue and what it says of the change, but for what a run was last told.
-const releaseRecords = `SELECT concat_ws(E'\n',(SELECT string_agg(to_jsonb(t)::text,';' ORDER BY id) FROM repo_merge_trains t),(SELECT string_agg((to_jsonb(q)-'release_told')::text,';' ORDER BY id) FROM repo_land_requests q),
+// The release, its lease, the queue and what it says of the change, but for what a run was last told and
+// what the server read of a stopped release since (now:, for /queue).
+const releaseRecords = `SELECT concat_ws(E'\n',(SELECT string_agg((to_jsonb(t)||jsonb_build_object('release_samples',
+	(SELECT jsonb_object_agg(key,value) FROM jsonb_each(t.release_samples) WHERE NOT starts_with(key,'now:'))))::text,';' ORDER BY id) FROM repo_merge_trains t),(SELECT string_agg((to_jsonb(q)-'release_told')::text,';' ORDER BY id) FROM repo_land_requests q),
 	(SELECT string_agg(to_jsonb(v)::text,';' ORDER BY id) FROM repo_deploy_verifications v),(SELECT string_agg(to_jsonb(l)::text,';' ORDER BY id) FROM repo_land_leases l),
 	(SELECT string_agg(to_jsonb(s)::text,';') FROM repo_queue_settings s),(SELECT count(*) FROM repo_queue_events),(SELECT count(*) FROM repo_merge_train_steps),(SELECT count(*) FROM commands),
 	(SELECT count(*) FROM workflow_run_events WHERE kind IN ('landed','land_landed','deploy_verified','deploy_failed','signoff_approved')))`
+
+// changedRecords is each part of releaseRecords that differs, before and after.
+func changedRecords(before, after string) string {
+	was, is := strings.Split(before, "\n"), strings.Split(after, "\n")
+	if len(was) != len(is) {
+		return before + "\nto\n" + after
+	}
+	var out []string
+	for i := range was {
+		if was[i] != is[i] {
+			out = append(out, was[i]+"\nto\n"+is[i])
+		}
+	}
+	return strings.Join(out, "\n")
+}
 
 const finishEvents = "SELECT count(*)::text FROM workflow_run_events WHERE kind='finished_after_failed_release'"
 
@@ -505,8 +522,11 @@ func TestOtherMovesAfterAFailedRelease(t *testing.T) {
 	if err := g.ask(g.id); err == nil {
 		t.Error("handed over again")
 	}
-	if g.reads != 0 || g.one(finishEvents) != "0" || g.standing() != "running 1" || g.one(releaseRecords) != before {
+	if g.reads != 0 || g.one(finishEvents) != "0" || g.standing() != "running 1" {
 		t.Errorf("they read %d times, and the run is %s", g.reads, g.standing())
+	}
+	if after := g.one(releaseRecords); after != before {
+		t.Errorf("they changed\n%s", changedRecords(before, after))
 	}
 	if _, err := g.move(g.reader(), Move{Move: "back", Step: "sign", Why: "look at it again"}); err != nil {
 		t.Errorf("back: %v", err)
