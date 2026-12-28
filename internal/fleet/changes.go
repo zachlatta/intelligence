@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,34 +36,74 @@ type Changes struct {
 	p     *pgxpool.Pool
 	retry time.Duration
 
-	mu    sync.Mutex
-	subs  map[string]map[chan struct{}]struct{}
-	ready chan struct{} // closed once Run first listens
-	once  sync.Once
+	mu         sync.Mutex
+	subs       map[string]map[chan struct{}]struct{}
+	prefixSubs map[string]map[chan struct{}]struct{}
+	ready      chan struct{} // closed once Run first listens
+	once       sync.Once
 }
 
 // NewChanges follows the changes announced in p's database.
 func NewChanges(p *pgxpool.Pool) *Changes {
-	return &Changes{p: p, retry: time.Second, subs: map[string]map[chan struct{}]struct{}{}, ready: make(chan struct{})}
+	return &Changes{
+		p:          p,
+		retry:      time.Second,
+		subs:       map[string]map[chan struct{}]struct{}{},
+		prefixSubs: map[string]map[chan struct{}]struct{}{},
+		ready:      make(chan struct{}),
+	}
 }
 
 // Subscribe wakes the returned channel (coalesced: one pending wake at most) after each change
 // to topic, until stop. Subscribe before reading the state it guards, so no change between the
 // read and the wait is missed.
 func (c *Changes) Subscribe(topic string) (wake <-chan struct{}, stop func()) {
+	return c.SubscribeMulti([]string{topic}, nil)
+}
+
+// SubscribePrefix wakes the returned channel after each change to any topic beginning with prefix.
+func (c *Changes) SubscribePrefix(prefix string) (wake <-chan struct{}, stop func()) {
+	return c.SubscribeMulti(nil, []string{prefix})
+}
+
+// SubscribeMulti wakes a single coalesced channel whenever any exact topic in topics or any
+// topic matching a prefix in prefixes is announced.
+func (c *Changes) SubscribeMulti(topics, prefixes []string) (wake <-chan struct{}, stop func()) {
 	ch := make(chan struct{}, 1)
 	c.mu.Lock()
-	if c.subs[topic] == nil {
-		c.subs[topic] = map[chan struct{}]struct{}{}
+	if c.subs == nil {
+		c.subs = map[string]map[chan struct{}]struct{}{}
 	}
-	c.subs[topic][ch] = struct{}{}
+	if c.prefixSubs == nil {
+		c.prefixSubs = map[string]map[chan struct{}]struct{}{}
+	}
+	for _, topic := range topics {
+		if c.subs[topic] == nil {
+			c.subs[topic] = map[chan struct{}]struct{}{}
+		}
+		c.subs[topic][ch] = struct{}{}
+	}
+	for _, prefix := range prefixes {
+		if c.prefixSubs[prefix] == nil {
+			c.prefixSubs[prefix] = map[chan struct{}]struct{}{}
+		}
+		c.prefixSubs[prefix][ch] = struct{}{}
+	}
 	c.mu.Unlock()
 	return ch, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		delete(c.subs[topic], ch)
-		if len(c.subs[topic]) == 0 {
-			delete(c.subs, topic)
+		for _, topic := range topics {
+			delete(c.subs[topic], ch)
+			if len(c.subs[topic]) == 0 {
+				delete(c.subs, topic)
+			}
+		}
+		for _, prefix := range prefixes {
+			delete(c.prefixSubs[prefix], ch)
+			if len(c.prefixSubs[prefix]) == 0 {
+				delete(c.prefixSubs, prefix)
+			}
 		}
 	}
 }
@@ -123,12 +164,24 @@ func (c *Changes) wake(topic string) {
 	for ch := range c.subs[topic] {
 		signal(ch)
 	}
+	for prefix, subs := range c.prefixSubs {
+		if strings.HasPrefix(topic, prefix) {
+			for ch := range subs {
+				signal(ch)
+			}
+		}
+	}
 }
 
 func (c *Changes) wakeAll() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, subs := range c.subs {
+		for ch := range subs {
+			signal(ch)
+		}
+	}
+	for _, subs := range c.prefixSubs {
 		for ch := range subs {
 			signal(ch)
 		}
@@ -187,3 +240,23 @@ func BotsTopic(accountID int64) string { return fmt.Sprintf("bots:%d", accountID
 
 // DevboxTopic: a burst devbox proposal or instance changed for accountID.
 func DevboxTopic(accountID int64) string { return fmt.Sprintf("devbox:%d", accountID) }
+
+// SchedulerTopic: container pool placement state changed.
+func SchedulerTopic() string { return "scheduler" }
+
+// SchedulerPoolTopic: container pool placement state changed for accountID's pool.
+func SchedulerPoolTopic(accountID int64, pool string) string {
+	return fmt.Sprintf("scheduler:%d:%s", accountID, pool)
+}
+
+// QueueTopic: V1 workflow queue state changed (run enqueued, finished, or capacity freed).
+func QueueTopic() string { return "wfqueue" }
+
+// LandingPlacesTopic: a V1 run's landing place eligibility or status changed.
+func LandingPlacesTopic() string { return "landing_places" }
+
+// InterruptionsTopic: an agent interruption or host login state changed.
+func InterruptionsTopic() string { return "interruptions" }
+
+// StartRetriesTopic: a workflow run's startup command or retry readiness changed.
+func StartRetriesTopic() string { return "start_retries" }

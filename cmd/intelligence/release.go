@@ -71,13 +71,60 @@ var releaseRepoRe = regexp.MustCompile(`^github\.com/[a-z0-9][a-z0-9-]{0,38}/[a-
 
 // serverRelease is RELEASE_*, less what only the database knows.
 type serverRelease struct {
-	settings *workflow.ReleaseSettings // nil: not all there
-	proxies  *gateway.Forwarders
-	missing  []string // names of the settings that are not there, or not right; none when none is set
-	secret   []byte
+	settings    *workflow.ReleaseSettings // nil: not all there (first repo when multi-repo)
+	repos       []workflow.ReleaseSettings
+	repoSecrets [][]byte
+	proxies     *gateway.Forwarders
+	missing     []string // names of the settings that are not there, or not right; none when none is set
+	secret      []byte
+}
+
+type releaseHostList []string
+
+func (l *releaseHostList) UnmarshalJSON(data []byte) error {
+	var s string
+	if json.Unmarshal(data, &s) == nil {
+		*l = parseHostOrder(s)
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err != nil {
+		return err
+	}
+	*l = parseHostOrder(strings.Join(list, ","))
+	return nil
+}
+
+type serverReleaseEntry struct {
+	Repo       string          `json:"repo"`
+	RepoID     int64           `json:"repo_id"`
+	Branch     string          `json:"branch"`
+	Account    int64           `json:"account"`
+	AppID      string          `json:"app_id"`
+	Hosts      releaseHostList `json:"hosts"`
+	SigningKey string          `json:"signing_key"`
+	Rules      json.RawMessage `json:"rules"`
+}
+
+func parseRulesField(raw json.RawMessage) (runner.ReleaseRules, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return runner.ReleaseRules{}, errors.New("empty rules")
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return runner.ReleaseRules{}, err
+		}
+		trimmed = []byte(s)
+	}
+	return runner.ParseReleaseRules(trimmed)
 }
 
 func serverReleaseConfig(getenv func(string) string, version string) serverRelease {
+	if rawRepos := strings.TrimSpace(getenv("RELEASE_REPOS")); rawRepos != "" {
+		return serverReleaseReposConfig(getenv, rawRepos, version)
+	}
 	var c serverRelease
 	set := false
 	get := func(name string) string {
@@ -141,7 +188,108 @@ func serverReleaseConfig(getenv func(string) string, version string) serverRelea
 		}
 		s.Hosts = append(s.Hosts, workflow.ReleaseHost{Name: name, Signer: signer})
 	}
-	c.settings = &s
+	c.repos = []workflow.ReleaseSettings{s}
+	c.repoSecrets = [][]byte{c.secret}
+	c.settings = &c.repos[0]
+	return c
+}
+
+func serverReleaseReposConfig(getenv func(string) string, rawRepos, version string) serverRelease {
+	var c serverRelease
+	wrong := func(name string) { c.missing = append(c.missing, name+" (not valid)") }
+	var err error
+	if c.proxies, err = gateway.ParseForwarders(strings.TrimSpace(getenv("RELEASE_TRUSTED_PROXIES"))); err != nil {
+		wrong("RELEASE_TRUSTED_PROXIES")
+	}
+	var entries []serverReleaseEntry
+	dec := json.NewDecoder(strings.NewReader(rawRepos))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&entries); err != nil || len(entries) == 0 {
+		wrong("RELEASE_REPOS")
+		return c
+	}
+	defaultAccount, _ := strconv.ParseInt(strings.TrimSpace(getenv("RELEASE_ACCOUNT")), 10, 64)
+	defaultApp := strings.TrimSpace(getenv("RELEASE_APP_ID"))
+	defaultHosts := parseHostOrder(strings.TrimSpace(getenv("RELEASE_HOSTS")))
+	defaultSigning := strings.TrimSpace(getenv("RELEASE_SIGNING_KEY"))
+	type repoKey struct {
+		account int64
+		repo    string
+	}
+	seen := map[repoKey]bool{}
+	repos := make([]workflow.ReleaseSettings, 0, len(entries))
+	secrets := make([][]byte, 0, len(entries))
+	for i, e := range entries {
+		prefix := fmt.Sprintf("RELEASE_REPOS[%d]", i)
+		repo := strings.TrimSpace(e.Repo)
+		branch := strings.TrimSpace(e.Branch)
+		account := e.Account
+		if account == 0 {
+			account = defaultAccount
+		}
+		app := strings.TrimSpace(e.AppID)
+		if app == "" {
+			app = defaultApp
+		}
+		hosts := []string(e.Hosts)
+		if len(hosts) == 0 {
+			hosts = defaultHosts
+		}
+		signing := strings.TrimSpace(e.SigningKey)
+		if signing == "" {
+			signing = defaultSigning
+		}
+		if !releaseRepoRe.MatchString(repo) || e.RepoID <= 0 || branch == "" || account <= 0 {
+			wrong(prefix)
+			continue
+		}
+		if appID, err := strconv.ParseInt(app, 10, 64); err != nil || appID <= 0 {
+			wrong(prefix + ".app_id")
+			continue
+		}
+		if len(hosts) == 0 || slices.ContainsFunc(hosts, func(h string) bool { return !hostclient.ValidName(h) }) {
+			wrong(prefix + ".hosts")
+			continue
+		}
+		rules, err := parseRulesField(e.Rules)
+		if err != nil || rules.Branch != branch {
+			wrong(prefix + ".rules")
+			continue
+		}
+		secret, err := releaseSigningKey(signing)
+		if err != nil {
+			wrong(prefix + ".signing_key")
+			continue
+		}
+		k := repoKey{account, repo}
+		if seen[k] {
+			wrong(prefix + " (duplicate repo)")
+			continue
+		}
+		seen[k] = true
+		target := runner.TrainTarget{
+			Account: account, GitHubRepoID: e.RepoID, Repo: repo, Branch: branch,
+			Lane: rules.Lane, Version: version, Authority: releaseAuthority, PolicyDigest: runner.TrainDigest(rules),
+		}
+		s := workflow.ReleaseSettings{Account: account, Repo: repo, Branch: branch, AppID: app, Rules: rules, Members: map[string]*fleet.TrainSigner{}}
+		for _, name := range hosts {
+			signer, err := releaseSigner(secret, "host", name, target)
+			if err != nil {
+				wrong(prefix + ".signing_key")
+				return c
+			}
+			s.Hosts = append(s.Hosts, workflow.ReleaseHost{Name: name, Signer: signer})
+		}
+		repos = append(repos, s)
+		secrets = append(secrets, secret)
+	}
+	if len(c.missing) > 0 {
+		return c
+	}
+	c.repos = repos
+	c.repoSecrets = secrets
+	c.secret = secrets[0]
+	c.settings = &c.repos[0]
 	return c
 }
 
@@ -157,27 +305,41 @@ func releaseSigner(secret []byte, role, host string, target runner.TrainTarget) 
 // addMembers gives each of the account's hosts its member signer. A host joined after this start has none
 // until the next one: its runs land the ordinary way meanwhile.
 func (c *serverRelease) addMembers(ctx context.Context, db *pgxpool.Pool) error {
-	if c.settings == nil {
+	if len(c.repos) == 0 {
 		return nil
 	}
-	rows, err := db.Query(ctx, "SELECT DISTINCT host FROM host_keys WHERE account_id = $1", c.settings.Account)
-	if err != nil {
-		return err
-	}
-	hosts, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return err
-	}
-	for _, host := range hosts {
-		if c.settings.Members[host], err = releaseSigner(c.secret, "member", host, c.settings.Hosts[0].Signer.Target); err != nil {
-			return err
+	byAccount := map[int64][]string{}
+	for i := range c.repos {
+		account := c.repos[i].Account
+		hosts, ok := byAccount[account]
+		if !ok {
+			rows, err := db.Query(ctx, "SELECT DISTINCT host FROM host_keys WHERE account_id = $1", account)
+			if err != nil {
+				return err
+			}
+			hosts, err = pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				return err
+			}
+			byAccount[account] = hosts
+		}
+		secret := c.secret
+		if i < len(c.repoSecrets) && len(c.repoSecrets[i]) > 0 {
+			secret = c.repoSecrets[i]
+		}
+		for _, host := range hosts {
+			var err error
+			if c.repos[i].Members[host], err = releaseSigner(secret, "member", host, c.repos[i].Hosts[0].Signer.Target); err != nil {
+				return err
+			}
 		}
 	}
+	c.settings = &c.repos[0]
 	return nil
 }
 
 func (c *serverRelease) config(brokerSocket string) web.ReleaseConfig {
-	out := web.ReleaseConfig{Settings: c.settings, Missing: c.missing, Proxies: c.proxies}
+	out := web.ReleaseConfig{Settings: c.settings, Repos: c.repos, Missing: c.missing, Proxies: c.proxies}
 	if brokerSocket != "" {
 		out.Broker = secretbroker.NewClient(brokerSocket)
 	}
@@ -192,6 +354,18 @@ func runReleaseKeys(args []string, getenv func(string) string, out io.Writer) er
 		return err
 	}
 	hosts := parseHostOrder(getenv("RELEASE_HOSTS"))
+	if len(hosts) == 0 {
+		if raw := strings.TrimSpace(getenv("RELEASE_REPOS")); raw != "" {
+			var entries []serverReleaseEntry
+			if json.Unmarshal([]byte(raw), &entries) == nil {
+				var all []string
+				for _, e := range entries {
+					all = append(all, e.Hosts...)
+				}
+				hosts = parseHostOrder(strings.Join(all, ","))
+			}
+		}
+	}
 	if len(hosts) == 0 {
 		return errors.New("RELEASE_HOSTS is not set: the release hosts' names, by comma")
 	}
@@ -230,11 +404,45 @@ type hostRelease struct {
 	Dir                  string
 	UID                  *int              // HOST_RELEASE_UID: the Unix user that this host's runs have
 	Health, Post         map[string]string // URLs and commands by the names that the rules give them
+	Repos                []*hostRelease    // populated when HOST_RELEASE_REPOS configures multiple repos/lanes
+}
+
+type hostReleaseEntry struct {
+	Repo      string            `json:"repo"`
+	RepoID    int64             `json:"repo_id"`
+	Account   int64             `json:"account"`
+	Rules     json.RawMessage   `json:"rules"`
+	ServerKey string            `json:"server_key"`
+	MemberKey string            `json:"member_key"`
+	Dir       string            `json:"dir"`
+	UID       *int              `json:"uid"`
+	Health    map[string]string `json:"health"`
+	Post      map[string]string `json:"post"`
+}
+
+func defaultHostChecks(server string) (map[string]string, map[string]string) {
+	return map[string]string{"intelligence:healthz": strings.TrimRight(server, "/") + "/healthz"},
+		map[string]string{"intelligence:version": `curl -fsS --max-time 20 "$INTELLIGENCE_DEPLOY_URL" | grep -F "\"version\":\"$INTELLIGENCE_DEPLOY_SHA\""`}
+}
+
+func parseReleasePubKey(name, raw string) (ed25519.PublicKey, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	key, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil || len(key) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("%s must be a public key that intelligence release-keys printed", name)
+	}
+	return key, nil
 }
 
 // hostReleaseConfig reads them: nil when none is set. HOST_RELEASE_REPO, _REPO_ID, _ACCOUNT and _RULES are
 // needed with either key; HOST_RELEASE_DIR and HOST_RELEASE_UID only to make releases.
+// HOST_RELEASE_REPOS configures multiple repo/lane entries as a JSON array.
 func hostReleaseConfig(getenv func(string) string, server string) (*hostRelease, error) {
+	if rawRepos := strings.TrimSpace(getenv("HOST_RELEASE_REPOS")); rawRepos != "" {
+		return hostReleaseReposConfig(getenv, rawRepos, server)
+	}
 	names := []string{"HOST_RELEASE_SERVER_KEY", "HOST_RELEASE_MEMBER_KEY", "HOST_RELEASE_DIR", "HOST_RELEASE_RULES", "HOST_RELEASE_REPO", "HOST_RELEASE_REPO_ID",
 		"HOST_RELEASE_ACCOUNT", "HOST_RELEASE_UID", "HOST_RELEASE_HEALTH", "HOST_RELEASE_POST"}
 	v := map[string]string{}
@@ -258,8 +466,8 @@ func hostReleaseConfig(getenv func(string) string, server string) (*hostRelease,
 		}
 	}
 	// The names of this repository's own checks; the settings can say more, or other ones.
-	c := &hostRelease{Dir: v["HOST_RELEASE_DIR"], Health: map[string]string{"intelligence:healthz": strings.TrimRight(server, "/") + "/healthz"},
-		Post: map[string]string{"intelligence:version": `curl -fsS --max-time 20 "$INTELLIGENCE_DEPLOY_URL" | grep -F "\"version\":\"$INTELLIGENCE_DEPLOY_SHA\""`}}
+	health, post := defaultHostChecks(server)
+	c := &hostRelease{Dir: v["HOST_RELEASE_DIR"], Health: health, Post: post}
 	var err error
 	if c.Rules, err = runner.ParseReleaseRules([]byte(v["HOST_RELEASE_RULES"])); err != nil {
 		return nil, fmt.Errorf("HOST_RELEASE_RULES: %w", err)
@@ -270,15 +478,11 @@ func hostReleaseConfig(getenv func(string) string, server string) (*hostRelease,
 			return nil, fmt.Errorf("%s must be a positive number", name)
 		}
 	}
-	for name, to := range map[string]*ed25519.PublicKey{"HOST_RELEASE_SERVER_KEY": &c.ServerKey, "HOST_RELEASE_MEMBER_KEY": &c.MemberKey} {
-		if v[name] == "" {
-			continue
-		}
-		key, err := base64.StdEncoding.DecodeString(v[name])
-		if err != nil || len(key) != ed25519.PublicKeySize {
-			return nil, fmt.Errorf("%s must be a public key that intelligence release-keys printed", name)
-		}
-		*to = key
+	if c.ServerKey, err = parseReleasePubKey("HOST_RELEASE_SERVER_KEY", v["HOST_RELEASE_SERVER_KEY"]); err != nil {
+		return nil, err
+	}
+	if c.MemberKey, err = parseReleasePubKey("HOST_RELEASE_MEMBER_KEY", v["HOST_RELEASE_MEMBER_KEY"]); err != nil {
+		return nil, err
 	}
 	if bytes.Equal(c.ServerKey, c.MemberKey) {
 		return nil, errors.New("HOST_RELEASE_SERVER_KEY and HOST_RELEASE_MEMBER_KEY are the same key: each has its own")
@@ -302,14 +506,212 @@ func hostReleaseConfig(getenv func(string) string, server string) (*hostRelease,
 	return c, nil
 }
 
+func hostReleaseReposConfig(getenv func(string) string, rawRepos, server string) (*hostRelease, error) {
+	var entries []hostReleaseEntry
+	dec := json.NewDecoder(strings.NewReader(rawRepos))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&entries); err != nil || len(entries) == 0 {
+		return nil, errors.New("HOST_RELEASE_REPOS must be a non-empty JSON array")
+	}
+	defaultAccount, _ := strconv.ParseInt(strings.TrimSpace(getenv("HOST_RELEASE_ACCOUNT")), 10, 64)
+	defaultServerKey := strings.TrimSpace(getenv("HOST_RELEASE_SERVER_KEY"))
+	defaultMemberKey := strings.TrimSpace(getenv("HOST_RELEASE_MEMBER_KEY"))
+	var defaultUID *int
+	if rawUID := strings.TrimSpace(getenv("HOST_RELEASE_UID")); rawUID != "" {
+		uid, err := strconv.Atoi(rawUID)
+		if err != nil || uid < 0 {
+			return nil, errors.New("HOST_RELEASE_UID must be the number of the Unix user that this host's runs have")
+		}
+		defaultUID = &uid
+	}
+	defaultHealth, defaultPost := defaultHostChecks(server)
+	for name, to := range map[string]map[string]string{"HOST_RELEASE_HEALTH": defaultHealth, "HOST_RELEASE_POST": defaultPost} {
+		if raw := strings.TrimSpace(getenv(name)); raw != "" && json.Unmarshal([]byte(raw), &to) != nil {
+			return nil, fmt.Errorf("%s must be a JSON object of names and texts", name)
+		}
+	}
+
+	seenLane := map[hostclient.TrainLaneKey]bool{}
+	seenDir := map[string]bool{}
+	repos := make([]*hostRelease, 0, len(entries))
+	for i, e := range entries {
+		prefix := fmt.Sprintf("HOST_RELEASE_REPOS[%d]", i)
+		repo := strings.TrimSpace(e.Repo)
+		account := e.Account
+		if account == 0 {
+			account = defaultAccount
+		}
+		if repo == "" || e.RepoID <= 0 || account <= 0 {
+			return nil, fmt.Errorf("%s requires repo, positive repo_id and positive account", prefix)
+		}
+		rules, err := parseRulesField(e.Rules)
+		if err != nil {
+			return nil, fmt.Errorf("%s.rules: %w", prefix, err)
+		}
+		serverKeyRaw := strings.TrimSpace(e.ServerKey)
+		if serverKeyRaw == "" {
+			serverKeyRaw = defaultServerKey
+		}
+		memberKeyRaw := strings.TrimSpace(e.MemberKey)
+		if memberKeyRaw == "" {
+			memberKeyRaw = defaultMemberKey
+		}
+		if serverKeyRaw == "" && memberKeyRaw == "" {
+			return nil, fmt.Errorf("%s requires server_key or member_key", prefix)
+		}
+		serverKey, err := parseReleasePubKey(prefix+".server_key", serverKeyRaw)
+		if err != nil {
+			return nil, err
+		}
+		memberKey, err := parseReleasePubKey(prefix+".member_key", memberKeyRaw)
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Equal(serverKey, memberKey) {
+			return nil, fmt.Errorf("%s: server_key and member_key are the same key: each has its own", prefix)
+		}
+		laneKey := hostclient.TrainLaneKey{Repo: repo, Lane: rules.Lane}
+		if seenLane[laneKey] {
+			return nil, fmt.Errorf("%s: duplicate repo/lane (%s, %s)", prefix, repo, rules.Lane)
+		}
+		seenLane[laneKey] = true
+
+		health := make(map[string]string, len(defaultHealth)+len(e.Health))
+		for k, v := range defaultHealth {
+			health[k] = v
+		}
+		for k, v := range e.Health {
+			health[k] = v
+		}
+		post := make(map[string]string, len(defaultPost)+len(e.Post))
+		for k, v := range defaultPost {
+			post[k] = v
+		}
+		for k, v := range e.Post {
+			post[k] = v
+		}
+
+		item := &hostRelease{
+			Target: runner.TrainTarget{
+				Account: account, GitHubRepoID: e.RepoID, Repo: repo, Branch: rules.Branch,
+				Lane: rules.Lane, Authority: releaseAuthority, PolicyDigest: runner.TrainDigest(rules),
+			},
+			Rules: rules, ServerKey: serverKey, MemberKey: memberKey, Dir: strings.TrimSpace(e.Dir),
+			Health: health, Post: post,
+		}
+		if serverKey != nil {
+			if !filepath.IsAbs(item.Dir) {
+				return nil, fmt.Errorf("%s.dir must be an absolute path", prefix)
+			}
+			cleanDir := filepath.Clean(item.Dir)
+			if seenDir[cleanDir] {
+				return nil, fmt.Errorf("%s.dir duplicates another repository's release directory", prefix)
+			}
+			seenDir[cleanDir] = true
+			uid := e.UID
+			if uid == nil {
+				uid = defaultUID
+			}
+			if uid == nil || *uid < 0 {
+				return nil, fmt.Errorf("%s.uid must be the number of the Unix user that this host's runs have", prefix)
+			}
+			v := *uid
+			item.UID = &v
+		}
+		repos = append(repos, item)
+	}
+	primary := *repos[0]
+	primary.Repos = repos
+	return &primary, nil
+}
+
 // endpoint is what the host's stream gives release commands to. members finds the checkouts of its runs.
 func (c *hostRelease) endpoint(ctx context.Context, name, version, server string, key func(context.Context) (string, error), members hostclient.ReleaseMemberOptions,
+	getenv func(string) string) (*hostclient.TrainEndpoint, error) {
+	if len(c.Repos) == 0 {
+		return c.singleEndpoint(ctx, name, version, server, key, members, getenv)
+	}
+	service := &hostclient.TrainService{
+		Server:     server,
+		Key:        key,
+		Gits:       map[hostclient.TrainLaneKey]*runner.GitHubTrain{},
+		ServerKeys: map[hostclient.TrainLaneKey]ed25519.PublicKey{},
+		Members:    map[hostclient.TrainLaneKey]func(context.Context, string, string, int) (hostclient.TrainObservation, error){},
+		Checks:     map[hostclient.TrainLaneKey]func(context.Context, string, string) (hostclient.TrainObservation, error){},
+	}
+	targets := make(map[hostclient.TrainLaneKey]*hostclient.TrainEndpoint, len(c.Repos))
+	var first *hostclient.TrainEndpoint
+	env := releaseCheckEnv(getenv)
+	for _, item := range c.Repos {
+		target := item.Target
+		target.Host, target.Version = name, version
+		if !target.Valid() {
+			return nil, errors.New("HOST_RELEASE_REPO, the rules' branch and lane and the host's name do not make a release target")
+		}
+		laneKey := hostclient.TrainLaneKey{Repo: target.Repo, Lane: target.Lane}
+		ep := &hostclient.TrainEndpoint{Target: target, ServerKey: item.ServerKey, MemberKey: item.MemberKey, Executor: service}
+		if item.MemberKey != nil {
+			m := members
+			m.Repo = target.Repo
+			service.Members[laneKey] = hostclient.ReleaseMember(m)
+		}
+		if item.ServerKey == nil {
+			ep.ServerKey, ep.MemberKey, ep.Member = item.MemberKey, nil, true
+		} else {
+			if !strings.HasPrefix(server, "https://") {
+				return nil, errors.New("HOST_SERVER must be https to make releases")
+			}
+			if err := mkdirPrivate(item.Dir); err != nil {
+				return nil, fmt.Errorf("HOST_RELEASE_DIR: %w", err)
+			}
+			git := &runner.GitHubTrain{Target: target, Dir: item.Dir, Rules: item.Rules,
+				Isolation: runner.PlainTrainChecks{ExpectedUID: item.UID, Env: env, Lock: releaseTestLine(getenv)}}
+			service.Gits[laneKey] = git
+			service.ServerKeys[laneKey] = item.ServerKey
+			uid := *item.UID
+			service.Checks[laneKey] = hostclient.ReleaseChecks(hostclient.ReleaseCheckOptions{Repo: target.Repo, Lifetime: ctx, Health: item.Health, Commands: item.Post, Env: env,
+				Checkout: func(ctx context.Context, head string) (string, func(), error) {
+					if os.Getuid() != uid {
+						return "", nil, errors.New("release checks require the same Unix user that runs use on this host")
+					}
+					return git.WatchCheckout(ctx, head)
+				}})
+			if service.Git == nil {
+				service.Git = git
+				service.ServerKey = item.ServerKey
+				service.Check = service.Checks[laneKey]
+			}
+		}
+		if service.Member == nil && service.Members[laneKey] != nil {
+			service.Member = service.Members[laneKey]
+		}
+		targets[laneKey] = ep
+		if first == nil {
+			first = ep
+		}
+	}
+	if first == nil {
+		return nil, errors.New("HOST_RELEASE_REPOS has no repositories configured")
+	}
+	out := &hostclient.TrainEndpoint{
+		Target:    first.Target,
+		ServerKey: first.ServerKey,
+		MemberKey: first.MemberKey,
+		Member:    first.Member,
+		Executor:  service,
+		Targets:   targets,
+	}
+	return out, nil
+}
+
+func (c *hostRelease) singleEndpoint(ctx context.Context, name, version, server string, key func(context.Context) (string, error), members hostclient.ReleaseMemberOptions,
 	getenv func(string) string) (*hostclient.TrainEndpoint, error) {
 	target := c.Target
 	target.Host, target.Version = name, version
 	if !target.Valid() {
 		return nil, errors.New("HOST_RELEASE_REPO, the rules' branch and lane and the host's name do not make a release target")
 	}
+	laneKey := hostclient.TrainLaneKey{Repo: target.Repo, Lane: target.Lane}
 	service := &hostclient.TrainService{ServerKey: c.ServerKey, Server: server, Key: key}
 	out := &hostclient.TrainEndpoint{Target: target, ServerKey: c.ServerKey, MemberKey: c.MemberKey, Executor: service}
 	if c.MemberKey != nil {
@@ -330,6 +732,8 @@ func (c *hostRelease) endpoint(ctx context.Context, name, version, server string
 	git := &runner.GitHubTrain{Target: target, Dir: c.Dir, Rules: c.Rules,
 		Isolation: runner.PlainTrainChecks{ExpectedUID: c.UID, Env: env, Lock: releaseTestLine(getenv)}}
 	service.Git = git
+	service.Gits = map[hostclient.TrainLaneKey]*runner.GitHubTrain{laneKey: git}
+	service.ServerKeys = map[hostclient.TrainLaneKey]ed25519.PublicKey{laneKey: c.ServerKey}
 	service.Check = hostclient.ReleaseChecks(hostclient.ReleaseCheckOptions{Repo: target.Repo, Lifetime: ctx, Health: c.Health, Commands: c.Post, Env: env,
 		Checkout: func(ctx context.Context, head string) (string, func(), error) {
 			if os.Getuid() != *c.UID {

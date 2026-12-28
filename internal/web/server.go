@@ -191,8 +191,8 @@ type app struct {
 	refusals         *audit.RefusalLimiter
 	waits            *pageWaits // what browsers waiting for a page wait for (page_loads)
 
-	releases       *workflow.ReleaseSettings // what the engine is bound to; nil: this server makes no releases
-	releaseStreams releaseStreams            // the streams here that release commands are signed on
+	releases       map[releaseKey]*workflow.ReleaseSettings // what the engine is bound to, keyed by (account, repo); empty: this server makes no releases
+	releaseStreams releaseStreams                           // the streams here that release commands are signed on
 
 	needsLooks func(every time.Duration) <-chan time.Time // the Needs you list's clock in tests; nil: a time.Ticker
 }
@@ -384,7 +384,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	if cfg.QueueInterval == 0 {
 		cfg.QueueInterval = workflow.QueueEvery
 	}
-	a.sched = &scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now, RepositoryLimit: a.wf.Limits.RepositoryLimit, QueueFailure: a.wf.ContainerQueueFailure}
+	a.sched = &scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now, Changes: changes, RepositoryLimit: a.wf.Limits.RepositoryLimit, QueueFailure: a.wf.ContainerQueueFailure}
 	if cfg.WorkflowContainerRuntime {
 		a.sched.Launch = a.wf.LaunchContainer
 	}

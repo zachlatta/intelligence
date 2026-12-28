@@ -486,9 +486,27 @@ func (e *Engine) RetryStarts(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
+const (
+	startRetriesEvery         = 5 * time.Second
+	startRetriesFallbackEvery = 30 * time.Second
+)
+
 // RunStartRetries stops with the server. More than one instance may safely run it.
+// When e.Changes is wired it wakes immediately on command/stream/resource/run events
+// and keeps a slower fallback ticker for safety.
 func (e *Engine) RunStartRetries(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Second)
+	every := startRetriesEvery
+	var wake <-chan struct{}
+	if e.Changes != nil {
+		every = startRetriesFallbackEvery
+		var stop func()
+		wake, stop = e.Changes.SubscribeMulti(
+			[]string{fleet.StartRetriesTopic(), fleet.WorkflowMapTopic()},
+			[]string{"command:", "stream:", "hostres:", "wfrun:"},
+		)
+		defer stop()
+	}
+	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
 		if err := e.RetryStarts(ctx); err != nil && ctx.Err() == nil {
@@ -498,6 +516,7 @@ func (e *Engine) RunStartRetries(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-wake:
 		}
 	}
 }

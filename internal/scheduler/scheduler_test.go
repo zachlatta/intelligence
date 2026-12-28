@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
 var ctx = context.Background()
@@ -594,5 +595,41 @@ func TestAContainerHostNeedsACompleteMinute(t *testing.T) {
 				t.Errorf("placed on %q and %q with a fresh complete minute", f.placedOn(a), f.placedOn(b))
 			}
 		})
+	}
+}
+
+func TestSchedulerRunWakesOnFleetChanges(t *testing.T) {
+	t.Parallel()
+	runCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f := setup(t)
+	f.host("box-1", hostSpec{})
+
+	ch := fleet.NewChanges(f.d.Owner)
+	go ch.Run(runCtx)
+	ch.Ready(runCtx)
+	f.s.Changes = ch
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.s.Run(runCtx, time.Hour)
+	}()
+	defer func() { cancel(); <-done }()
+
+	// Give Run a moment to subscribe before enqueueing.
+	time.Sleep(50 * time.Millisecond)
+
+	// Enqueue emits a fleet notification that wakes Run immediately (not waiting 1 hour).
+	runID := f.enqueue("wake-me", Request{CPUs: 1, Mem: gib}, time.Minute)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if f.placedOn(runID) == "box-1" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Scheduler.Run did not wake promptly on Enqueue fleet.Changes notification")
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }

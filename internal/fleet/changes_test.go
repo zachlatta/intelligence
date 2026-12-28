@@ -190,3 +190,34 @@ func online(t *testing.T, d dbtest.DB, host string) bool {
 	}
 	return on
 }
+
+func TestChangesSubscribePrefixAndMulti(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	ch := changes(t, d.Owner)
+	prefixWake, stopPrefix := ch.SubscribePrefix("scheduler:")
+	defer stopPrefix()
+	multiWake, stopMulti := ch.SubscribeMulti([]string{QueueTopic(), LandingPlacesTopic(), InterruptionsTopic(), StartRetriesTopic()}, []string{"hostres:"})
+	defer stopMulti()
+	ch.Ready(t.Context())
+	drain(prefixWake)
+	drain(multiWake)
+
+	notify := func(topic string) {
+		t.Helper()
+		if _, err := d.Owner.Exec(t.Context(), NotifySQL, topic); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	notify(SchedulerPoolTopic(1, "default"))
+	woken(t, prefixWake, "prefix subscriber on scheduler:1:default")
+	notWoken(t, multiWake, "unrelated multi subscriber")
+
+	notify(QueueTopic())
+	woken(t, multiWake, "multi subscriber on exact queue topic")
+	notWoken(t, prefixWake, "prefix subscriber on queue topic")
+
+	notify(HostResourcesTopic("host-9"))
+	woken(t, multiWake, "multi subscriber on hostres prefix")
+}

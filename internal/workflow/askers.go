@@ -102,13 +102,14 @@ const untoldFrom = ` FROM (` + untoldAsks + `) x (proposal, id, account, approve
 // agent in its own chat, if it is still there. RunStallWatchdog calls it each minute, and a decision
 // in Intelligence at once. It also tells them of the primary bot's "not now" advice (tellNotNowAdvice).
 func (e *Engine) TellAskers(ctx context.Context) error {
-	rows, err := e.p.Query(ctx, `SELECT x.id, x.proposal`+untoldFrom+` ORDER BY x.decided LIMIT $2`, e.Now().Add(-agentClaimGrace), tellAskersMost)
+	rows, err := e.p.Query(ctx, `SELECT x.id, x.proposal, x.account`+untoldFrom+` ORDER BY x.decided LIMIT $2`, e.Now().Add(-agentClaimGrace), tellAskersMost)
 	if err != nil {
 		return err
 	}
 	type ref struct {
 		ID       string
 		Proposal bool
+		Account  int64
 	}
 	refs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ref])
 	if err != nil {
@@ -116,7 +117,7 @@ func (e *Engine) TellAskers(ctx context.Context) error {
 	}
 	var failures []error
 	for _, r := range refs {
-		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.tellAskerTx(ctx, tx, r.ID, r.Proposal) }); err != nil {
+		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.tellAskerTx(ctx, tx, r.Account, r.ID, r.Proposal) }); err != nil {
 			failures = append(failures, fmt.Errorf("tell the asker of %s: %w", r.ID, err))
 		}
 	}
@@ -136,19 +137,19 @@ func (e *Engine) TellAskersBestEffort(ctx context.Context) {
 	}
 }
 
-// tellOneAtATimeTx has one pass at a time tell askers of proposals: two would each tell of a part of a group.
-func tellOneAtATimeTx(ctx context.Context, tx pgx.Tx) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tell-askers', 0))`)
+// tellOneAtATimeTx has one pass per account at a time tell askers of proposals: two would each tell of a part of a group.
+func tellOneAtATimeTx(ctx context.Context, tx pgx.Tx, account int64) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tell-askers:' || $1::bigint, 0))`, account)
 	return err
 }
 
 // tellAskerTx tells the asker of proposal or token id, unless another pass has it or did. What was decided the
 // same way of the proposal's group goes in the one message.
-func (e *Engine) tellAskerTx(ctx context.Context, tx pgx.Tx, id string, proposal bool) error {
+func (e *Engine) tellAskerTx(ctx context.Context, tx pgx.Tx, account int64, id string, proposal bool) error {
 	table := "agent_approval_tokens"
 	if proposal {
 		table = "workflow_proposals"
-		if err := tellOneAtATimeTx(ctx, tx); err != nil {
+		if err := tellOneAtATimeTx(ctx, tx, account); err != nil {
 			return err
 		}
 	}
@@ -415,7 +416,7 @@ func (a untoldNotNowAdvice) text() string {
 // bot advises "not now", once per advice entry, using the same delivery path as TellAskers.
 func (e *Engine) tellNotNowAdvice(ctx context.Context) error {
 	now := e.Now()
-	rows, err := e.p.Query(ctx, `SELECT pf.id::text
+	rows, err := e.p.Query(ctx, `SELECT pf.id::text, pf.account_id
 		FROM workflow_prefill_entries pf
 		JOIN bots b ON b.id = pf.bot_id AND b.deleted_at IS NULL AND b.is_primary
 		WHERE pf.status = 'pending'
@@ -435,14 +436,18 @@ func (e *Engine) tellNotNowAdvice(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	type adviceRef struct {
+		ID      string
+		Account int64
+	}
+	refs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[adviceRef])
 	if err != nil {
 		return err
 	}
 	var failures []error
-	for _, id := range ids {
-		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.tellNotNowAdviceTx(ctx, tx, id) }); err != nil {
-			failures = append(failures, fmt.Errorf("tell asker of not_now advice %s: %w", id, err))
+	for _, r := range refs {
+		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.tellNotNowAdviceTx(ctx, tx, r.Account, r.ID) }); err != nil {
+			failures = append(failures, fmt.Errorf("tell asker of not_now advice %s: %w", r.ID, err))
 		}
 	}
 	return errors.Join(failures...)
@@ -450,8 +455,8 @@ func (e *Engine) tellNotNowAdvice(ctx context.Context) error {
 
 // tellNotNowAdviceTx tells whoever asked of advice entryID, in one message with what the same advice says of
 // others of the proposal's group.
-func (e *Engine) tellNotNowAdviceTx(ctx context.Context, tx pgx.Tx, entryID string) error {
-	if err := tellOneAtATimeTx(ctx, tx); err != nil {
+func (e *Engine) tellNotNowAdviceTx(ctx context.Context, tx pgx.Tx, account int64, entryID string) error {
+	if err := tellOneAtATimeTx(ctx, tx, account); err != nil {
 		return err
 	}
 	a, err := e.untoldNotNowTx(ctx, tx, entryID)

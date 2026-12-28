@@ -251,3 +251,92 @@ func TestReleaseRulesAreReadAsTheFileIs(t *testing.T) {
 		}
 	}
 }
+
+func TestServerReleaseReposConfig(t *testing.T) {
+	t.Parallel()
+	signingKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{5}, 32))
+	rulesA := strings.Replace(testReleaseRules, `"Lane":"shared"`, `"Lane":"lane-a"`, 1)
+	rulesB := strings.Replace(testReleaseRules, `"Lane":"shared"`, `"Lane":"lane-b"`, 1)
+	reposJSON := `[
+		{"repo":"github.com/acme/alpha","repo_id":11,"branch":"main","account":1,"app_id":"42","hosts":"builder-a, second","rules":` + rulesA + `},
+		{"repo":"github.com/acme/beta","repo_id":22,"branch":"main","account":1,"app_id":"43","hosts":["builder-b"],"rules":` + rulesB + `}
+	]`
+	env := map[string]string{
+		"RELEASE_SIGNING_KEY": signingKey,
+		"RELEASE_REPOS":       reposJSON,
+	}
+	c := serverReleaseConfig(lookup(env), "v1")
+	if len(c.missing) != 0 || len(c.repos) != 2 || c.settings == nil {
+		t.Fatalf("multi-repo server config failed: missing=%v repos=%d settings=%v", c.missing, len(c.repos), c.settings)
+	}
+	if c.repos[0].Repo != "github.com/acme/alpha" || c.repos[0].Rules.Lane != "lane-a" || len(c.repos[0].Hosts) != 2 {
+		t.Fatalf("repo 0: %+v", c.repos[0])
+	}
+	if c.repos[1].Repo != "github.com/acme/beta" || c.repos[1].Rules.Lane != "lane-b" || len(c.repos[1].Hosts) != 1 || c.repos[1].Hosts[0].Name != "builder-b" {
+		t.Fatalf("repo 1: %+v", c.repos[1])
+	}
+	cfg := c.config("")
+	if len(cfg.Repos) != 2 {
+		t.Fatalf("web.ReleaseConfig.Repos = %d, want 2", len(cfg.Repos))
+	}
+
+	// Duplicate repo must fail.
+	dup := `[
+		{"repo":"github.com/acme/alpha","repo_id":11,"branch":"main","account":1,"app_id":"42","hosts":"builder-a","rules":` + rulesA + `},
+		{"repo":"github.com/acme/alpha","repo_id":11,"branch":"main","account":1,"app_id":"42","hosts":"builder-a","rules":` + rulesB + `}
+	]`
+	if bad := serverReleaseConfig(lookup(map[string]string{"RELEASE_SIGNING_KEY": signingKey, "RELEASE_REPOS": dup}), "v1"); len(bad.missing) == 0 || len(bad.repos) != 0 {
+		t.Fatalf("accepted duplicate repo: %+v", bad)
+	}
+}
+
+func TestHostReleaseReposConfig(t *testing.T) {
+	t.Parallel()
+	const server = "https://intelligence.example.com"
+	secret, err := releaseSigningKey(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{6}, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHost, err := releasePublic(secret, "host", "builder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubMember, err := releasePublic(secret, "member", "builder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rulesA := strings.Replace(testReleaseRules, `"Lane":"shared"`, `"Lane":"lane-a"`, 1)
+	rulesB := strings.Replace(testReleaseRules, `"Lane":"shared"`, `"Lane":"lane-b"`, 1)
+	dirA := filepath.Join(t.TempDir(), "alpha")
+	dirB := filepath.Join(t.TempDir(), "beta")
+	uid := os.Getuid()
+	reposJSON := `[
+		{"repo":"github.com/acme/alpha","repo_id":11,"account":1,"dir":` + strconv.Quote(dirA) + `,"uid":` + strconv.Itoa(uid) + `,"rules":` + rulesA + `},
+		{"repo":"github.com/acme/beta","repo_id":22,"account":1,"dir":` + strconv.Quote(dirB) + `,"uid":` + strconv.Itoa(uid) + `,"rules":` + rulesB + `}
+	]`
+	env := map[string]string{
+		"HOST_RELEASE_SERVER_KEY": pubHost,
+		"HOST_RELEASE_MEMBER_KEY": pubMember,
+		"HOST_RELEASE_REPOS":      reposJSON,
+	}
+	c, err := hostReleaseConfig(lookup(env), server)
+	if err != nil {
+		t.Fatalf("hostReleaseConfig: %v", err)
+	}
+	keyFn := func(context.Context) (string, error) { return "", nil }
+	end, err := c.endpoint(t.Context(), "builder", "v1", server, keyFn, hostclient.ReleaseMemberOptions{}, lookup(map[string]string{"PATH": "/usr/bin"}))
+	if err != nil {
+		t.Fatalf("endpoint: %v", err)
+	}
+	if len(end.Targets) != 2 {
+		t.Fatalf("endpoint targets = %d, want 2", len(end.Targets))
+	}
+	svc := end.Executor.(*hostclient.TrainService)
+	if len(svc.Gits) != 2 {
+		t.Fatalf("service Gits = %d, want 2", len(svc.Gits))
+	}
+	if svc.Gits[hostclient.TrainLaneKey{Repo: "github.com/acme/alpha", Lane: "lane-a"}] == nil ||
+		svc.Gits[hostclient.TrainLaneKey{Repo: "github.com/acme/beta", Lane: "lane-b"}] == nil {
+		t.Fatalf("missing lane GitHubTrain in service.Gits: %+v", svc.Gits)
+	}
+}

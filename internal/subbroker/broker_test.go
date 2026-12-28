@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -606,5 +607,59 @@ func TestLeaseSlotsStayDistinct(t *testing.T) {
 	}
 	if _, err := (devboxsecrets.Dir{Path: t.TempDir()}).Apply(leases, time.Now()); err != nil {
 		t.Fatalf("devbox cannot apply its leases: %v", err)
+	}
+}
+
+func TestRefreshLockShardedPerLoginID(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newFixture(t)
+
+	// Block Claude's OAuth endpoint so login A holds its refresh advisory lock across the HTTP call.
+	inClaude := make(chan struct{}, 1)
+	releaseClaude := make(chan struct{})
+	defer close(releaseClaude)
+	origClaude := f.claudeA.srv.Config.Handler
+	f.claudeA.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case inClaude <- struct{}{}:
+		default:
+		}
+		<-releaseClaude
+		origClaude.ServeHTTP(w, r)
+	})
+
+	var claudeID, codexID string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT id::text FROM broker_provider_logins WHERE account_id = $1 AND provider = 'claude' AND login = $2`, f.acct, claudeA).Scan(&claudeID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.Owner.QueryRow(ctx, `SELECT id::text FROM broker_provider_logins WHERE account_id = $1 AND provider = 'codex' AND login = $2`, f.acct, codexL).Scan(&codexID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start refreshing Claude (login A) and wait until it holds its transaction lock inside OAuth.
+	claudeDone := make(chan error, 1)
+	go func() {
+		_, err := f.broker.RefreshNow(ctx, f.acct, claudeID)
+		claudeDone <- err
+	}()
+	select {
+	case <-inClaude:
+	case <-time.After(5 * time.Second):
+		t.Fatal("claude refresh never reached OAuth endpoint")
+	}
+
+	// Refreshing Codex (login B) MUST NOT block behind Claude's lock!
+	codexCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := f.broker.RefreshNow(codexCtx, f.acct, codexID); err != nil {
+		t.Fatalf("codex refresh blocked behind claude refresh: %v", err)
+	}
+
+	// Meanwhile, RefreshIfStale for the SAME Claude login MUST wait for Claude's lock.
+	staleCtx, staleCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer staleCancel()
+	if _, err := f.broker.RefreshIfStale(staleCtx, f.acct, claudeID, "access"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("same-login RefreshIfStale did not serialize behind active refresh: %v", err)
 	}
 }

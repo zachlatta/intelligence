@@ -29,6 +29,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/repolimit"
 )
 
@@ -42,8 +43,10 @@ const (
 	// DefaultMaxLosses is how many lost hosts a run survives: placed again after the first, failed
 	// after the next.
 	DefaultMaxLosses = 1
-	// Every is how often the server runs a pass.
+	// Every is how often the server runs a pass when no Changes listener is wired.
 	Every = 15 * time.Second
+	// FallbackEvery is the safety fallback ticker interval when event-driven Changes are wired.
+	FallbackEvery = 60 * time.Second
 	// safetyShare of a host's allocatable memory is kept free of what its newest minute measured.
 	safetyShare = 0.05
 )
@@ -152,6 +155,7 @@ type Placement struct {
 type Scheduler struct {
 	DB      *pgxpool.Pool
 	Now     func() time.Time
+	Changes *fleet.Changes // when set, Run wakes immediately on scheduling/run/host events
 	Weights *Weights
 	// LostAfter is how long a non-intermittent host's stream may be gone before it is lost.
 	LostAfter time.Duration
@@ -218,11 +222,15 @@ func Enqueue(ctx context.Context, tx pgx.Tx, runID string, req Request, at time.
 	if err != nil {
 		return err
 	}
-	if err := Hold(ctx, tx, runID, req, at); err != nil {
+	account, err := hold(ctx, tx, runID, req, at)
+	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', host = '', pool = $2, queue_reason = '', updated_at = $3 WHERE id = $1`,
-		runID, req.Pool, at)
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', host = '', pool = $2, queue_reason = '', updated_at = $3 WHERE id = $1`,
+		runID, req.Pool, at); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.SchedulerPoolTopic(account, req.Pool))
 	return err
 }
 
@@ -306,7 +314,10 @@ func Requeue(ctx context.Context, tx pgx.Tx, runID string, at time.Time) error {
 	if _, err := tx.Exec(ctx, `UPDATE run_placements SET host = NULL, gpu_uuids = '{}', queued_at = $2, queue_reason = '' WHERE run_id = $1`, runID, at); err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', host = '', pending_command = NULL, queue_reason = '', error = '', updated_at = $2 WHERE id = $1`, runID, at)
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', host = '', pending_command = NULL, queue_reason = '', error = '', updated_at = $2 WHERE id = $1`, runID, at); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.SchedulerPoolTopic(account, req.Pool))
 	return err
 }
 
@@ -345,25 +356,30 @@ func EnqueueHeld(ctx context.Context, tx pgx.Tx, runID string, at time.Time) err
 // on others first (a workflow run dependency), which no pass places and no host holds until
 // EnqueueHeld. It refuses what Enqueue refuses, and leaves the run's status as it is.
 func Hold(ctx context.Context, tx pgx.Tx, runID string, req Request, at time.Time) error {
+	_, err := hold(ctx, tx, runID, req, at)
+	return err
+}
+
+func hold(ctx context.Context, tx pgx.Tx, runID string, req Request, at time.Time) (int64, error) {
 	req, err := req.withDefaults()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var account int64
 	var runtime string
 	err = tx.QueryRow(ctx, `SELECT account_id, runtime FROM workflow_runs WHERE id = $1 FOR UPDATE`, runID).Scan(&account, &runtime)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if runtime != "container" {
-		return ErrNotContainer
+		return 0, ErrNotContainer
 	}
 	if err := checkEligible(ctx, tx, account, req, at); err != nil {
-		return err
+		return 0, err
 	}
 	labels, err := json.Marshal(req.Labels)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO run_placements (run_id, account_id, pool, affinity, req_cpus, req_mem, req_disk, gpus,
 		gpu_min_vram, gpu_model, labels, arch, oci_runtime, queued_at)
@@ -373,9 +389,9 @@ func Hold(ctx context.Context, tx pgx.Tx, runID string, req Request, at time.Tim
 			host = NULL, gpu_uuids = '{}', queue_reason = ''`,
 		runID, account, req.Pool, req.Host, req.CPUs, req.Mem, req.Disk, req.GPUs, req.GPUMinVRAM, req.GPUModel, labels,
 		req.Arch, req.OCIRuntime, at); err != nil {
-		return err
+		return 0, err
 	}
-	return nil
+	return account, nil
 }
 
 // checkEligible refuses req (ErrNoEligibleHost) when no host of its pool could take it however idle.
@@ -415,10 +431,23 @@ func checkEligible(ctx context.Context, tx pgx.Tx, account int64, req Request, a
 	return nil
 }
 
-// Run passes every interval (Every when 0) until ctx ends.
+// Run wakes immediately on fleet.Changes (when wired) and falls back to a safety ticker until ctx ends.
 func (s *Scheduler) Run(ctx context.Context, every time.Duration) {
 	if every <= 0 {
-		every = Every
+		if s.Changes != nil {
+			every = FallbackEvery
+		} else {
+			every = Every
+		}
+	}
+	var wake <-chan struct{}
+	if s.Changes != nil {
+		var stop func()
+		wake, stop = s.Changes.SubscribeMulti(
+			[]string{fleet.SchedulerTopic(), fleet.WorkflowMapTopic()},
+			[]string{"scheduler:", "wfrun:", "hostres:", "stream:"},
+		)
+		defer stop()
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
@@ -427,9 +456,10 @@ func (s *Scheduler) Run(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := s.Pass(ctx); err != nil && ctx.Err() == nil {
-				s.logf("scheduler: %v", err)
-			}
+		case <-wake:
+		}
+		if err := s.Pass(ctx); err != nil && ctx.Err() == nil {
+			s.logf("scheduler: %v", err)
 		}
 	}
 }

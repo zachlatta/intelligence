@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
 // LandingQuiet is how long a landing place lasts after its run's last move or status report. A run
@@ -26,7 +28,10 @@ import (
 // that runs out too early costs the run its turn before the others, never its suite.
 const LandingQuiet = 45 * time.Minute
 
-const landingPlacesEvery = 5 * time.Second
+const (
+	landingPlacesEvery         = 5 * time.Second
+	landingPlacesFallbackEvery = 60 * time.Second
+)
 
 // LandingPlaceRule is appended to a V1 run's land step, so saved workflows get it too.
 const LandingPlaceRule = "Landing place: Intelligence gives one approved run of a repository at its land step the landing place, and the repository's test command, where it takes the host's full-suite lock itself " +
@@ -78,62 +83,104 @@ func nextToLand(runs []landingRun, now time.Time) *landingRun {
 	return &first
 }
 
+type landingPlaceKey struct {
+	account int64
+	repo    string
+}
+
+func lockLandingPlace(ctx context.Context, tx pgx.Tx, account int64, repo string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('landing_places:' || $1::bigint || ':' || $2::text, 0))`, account, repo)
+	return err
+}
+
+const landingRunsQuery = `SELECT r.id::text, r.account_id, r.status, coalesce(p.repo, ''), r.repo, r.host,
+		coalesce((SELECT max(o.origin_url) FROM host_repositories o WHERE o.host = r.host AND o.directory = r.repo), ''),
+		at.land AND r.finished_at IS NULL,
+		a.run_id IS NOT NULL,
+		EXISTS (SELECT 1 FROM workflow_run_events l WHERE l.run_id = r.id AND l.kind IN ('landed', 'land_landed') AND l.id > coalesce(came.id, 0)),
+		btrim(r.activity_waiting_on), GREATEST(r.activity_updated_at, came.at, r.created_at), coalesce(a.approved_at, r.created_at),
+		(SELECT count(*) FROM workflow_runs w JOIN workflow_versions wv USING (workflow_id, version)
+			WHERE w.account_id = r.account_id AND w.finished_at IS NULL AND lower(btrim(w.activity_waiting_on)) = r.id::text
+			AND wv.definition->'steps'->w.step->>'id' = $1),
+		coalesce(p.id::text, '')
+	FROM workflow_runs r
+	JOIN workflow_versions v USING (workflow_id, version)
+	CROSS JOIN LATERAL (SELECT coalesce(v.definition->'steps'->r.step->>'id' = $1, false) AS land) at
+	LEFT JOIN landing_places p ON p.run_id = r.id AND p.released_at IS NULL
+	LEFT JOIN land_approvals a ON a.run_id = r.id
+	LEFT JOIN LATERAL (SELECT m.id, m.at FROM workflow_run_events m WHERE m.run_id = r.id AND m.to_step = r.step
+		AND m.kind IN ('next', 'skip', 'back') ORDER BY m.id DESC LIMIT 1) came ON true
+	WHERE (p.id IS NOT NULL OR (r.finished_at IS NULL AND r.runtime = $2 AND r.repo <> '' AND at.land))`
+
+func collectLandingRuns(rows pgx.Rows) ([]landingRun, error) {
+	var runs []landingRun
+	var held, repo, host, origin string
+	var r landingRun
+	if _, err := pgx.ForEachRow(rows, []any{&r.id, &r.account, &r.status, &held, &repo, &host, &origin, &r.atLand, &r.approved, &r.landed,
+		&r.waitingOn, &r.life, &r.approvedAt, &r.waiters, &r.place}, func() error {
+		// a place keeps the repository it was given for, should the host's report of it change
+		if r.repo = held; held == "" {
+			r.repo, _ = repoIdentity(repo, host, origin)
+		}
+		runs = append(runs, r)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return runs, nil
+}
+
 // ReconcileLandingPlaces ends the places that are over and gives each free one to the run that is
-// next, in one transaction, one pass at a time.
+// next, sharded by (account_id, repo) so independent repositories settle without contending.
 func (e *Engine) ReconcileLandingPlaces(ctx context.Context) error {
-	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('landing_places', 0))"); err != nil {
-			return err
+	rows, err := e.p.Query(ctx, landingRunsQuery+` ORDER BY r.id`, LandStepID, RuntimePaseo)
+	if err != nil {
+		return err
+	}
+	candidates, err := collectLandingRuns(rows)
+	if err != nil {
+		return err
+	}
+	seen := map[landingPlaceKey]bool{}
+	keys := make([]landingPlaceKey, 0, len(candidates))
+	for _, r := range candidates {
+		k := landingPlaceKey{r.account, r.repo}
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
 		}
-		rows, err := tx.Query(ctx, `SELECT r.id::text, r.account_id, r.status, coalesce(p.repo, ''), r.repo, r.host,
-				coalesce((SELECT max(o.origin_url) FROM host_repositories o WHERE o.host = r.host AND o.directory = r.repo), ''),
-				at.land AND r.finished_at IS NULL,
-				a.run_id IS NOT NULL,
-				EXISTS (SELECT 1 FROM workflow_run_events l WHERE l.run_id = r.id AND l.kind IN ('landed', 'land_landed') AND l.id > coalesce(came.id, 0)),
-				btrim(r.activity_waiting_on), GREATEST(r.activity_updated_at, came.at, r.created_at), coalesce(a.approved_at, r.created_at),
-				(SELECT count(*) FROM workflow_runs w JOIN workflow_versions wv USING (workflow_id, version)
-					WHERE w.account_id = r.account_id AND w.finished_at IS NULL AND lower(btrim(w.activity_waiting_on)) = r.id::text
-					AND wv.definition->'steps'->w.step->>'id' = $1),
-				coalesce(p.id::text, '')
-			FROM workflow_runs r
-			JOIN workflow_versions v USING (workflow_id, version)
-			CROSS JOIN LATERAL (SELECT coalesce(v.definition->'steps'->r.step->>'id' = $1, false) AS land) at
-			LEFT JOIN landing_places p ON p.run_id = r.id AND p.released_at IS NULL
-			LEFT JOIN land_approvals a ON a.run_id = r.id
-			LEFT JOIN LATERAL (SELECT m.id, m.at FROM workflow_run_events m WHERE m.run_id = r.id AND m.to_step = r.step
-				AND m.kind IN ('next', 'skip', 'back') ORDER BY m.id DESC LIMIT 1) came ON true
-			WHERE p.id IS NOT NULL OR (r.finished_at IS NULL AND r.runtime = $2 AND r.repo <> '' AND at.land)
-			ORDER BY r.id`, LandStepID, RuntimePaseo)
-		if err != nil {
-			return err
-		}
-		type place struct {
-			account int64
-			repo    string
-		}
-		byRepo := map[place][]landingRun{}
-		var held, repo, host, origin string
-		var r landingRun
-		if _, err := pgx.ForEachRow(rows, []any{&r.id, &r.account, &r.status, &held, &repo, &host, &origin, &r.atLand, &r.approved, &r.landed,
-			&r.waitingOn, &r.life, &r.approvedAt, &r.waiters, &r.place}, func() error {
-			// a place keeps the repository it was given for, should the host's report of it change
-			if r.repo = held; held == "" {
-				r.repo, _ = repoIdentity(repo, host, origin)
+	}
+	slices.SortFunc(keys, func(a, b landingPlaceKey) int {
+		return cmp.Or(cmp.Compare(a.account, b.account), cmp.Compare(a.repo, b.repo))
+	})
+	for _, k := range keys {
+		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+			if err := lockLandingPlace(ctx, tx, k.account, k.repo); err != nil {
+				return err
 			}
-			k := place{r.account, r.repo}
-			byRepo[k] = append(byRepo[k], r)
-			return nil
+			rows, err := tx.Query(ctx, landingRunsQuery+` AND r.account_id = $3 ORDER BY r.id`, LandStepID, RuntimePaseo, k.account)
+			if err != nil {
+				return err
+			}
+			all, err := collectLandingRuns(rows)
+			if err != nil {
+				return err
+			}
+			var runs []landingRun
+			for _, r := range all {
+				if r.repo == k.repo {
+					runs = append(runs, r)
+				}
+			}
+			if len(runs) == 0 {
+				return nil
+			}
+			return settleLandingPlace(ctx, tx, runs, e.Now())
 		}); err != nil {
 			return err
 		}
-		now := e.Now()
-		for _, runs := range byRepo {
-			if err := settleLandingPlace(ctx, tx, runs, now); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // settleLandingPlace ends or renews the place of one repository, whose runs these are, and gives it
@@ -161,18 +208,31 @@ func settleLandingPlace(ctx context.Context, tx pgx.Tx, runs []landingRun, now t
 	return err
 }
 
-// RunLandingPlaces keeps the landing places current until ctx ends.
+// RunLandingPlaces keeps the landing places current until ctx ends, waking immediately on
+// fleet.Changes when wired and keeping a slower safety fallback ticker.
 func (e *Engine) RunLandingPlaces(ctx context.Context) {
-	t := time.NewTicker(landingPlacesEvery)
+	every := landingPlacesEvery
+	var wake <-chan struct{}
+	if e.Changes != nil {
+		every = landingPlacesFallbackEvery
+		var stop func()
+		wake, stop = e.Changes.SubscribeMulti(
+			[]string{fleet.LandingPlacesTopic(), fleet.WorkflowMapTopic()},
+			[]string{"wfrun:"},
+		)
+		defer stop()
+	}
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := e.ReconcileLandingPlaces(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("workflow landing places: %v", err)
-			}
+		case <-wake:
+		}
+		if err := e.ReconcileLandingPlaces(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("workflow landing places: %v", err)
 		}
 	}
 }

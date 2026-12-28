@@ -32,16 +32,45 @@ import (
 // changes, and sends the push with Git, which the server hands to the secret broker. The server never has
 // a login of the repository either. Each of these routes answers 404 unless releases are on.
 
-// ReleaseConfig sets the server up for the merge queue's releases of one repository. Its zero value is a
+type releaseKey struct {
+	account int64
+	repo    string
+}
+
+// ReleaseConfig sets the server up for the merge queue's releases of one or more repositories. Its zero value is a
 // server that makes none.
 type ReleaseConfig struct {
-	Settings *workflow.ReleaseSettings // nil: nothing is bound
-	Missing  []string                  // the names of RELEASE_ settings that are not there, or not right
+	Settings *workflow.ReleaseSettings  // nil: nothing is bound (backward-compatible singular repo)
+	Repos    []workflow.ReleaseSettings // multi-repo/lane release settings
+	Missing  []string                   // the names of RELEASE_ settings that are not there, or not right
 	// Proxies (RELEASE_TRUSTED_PROXIES) are the reverse proxies whose word that a host's connection is
 	// encrypted counts. Nil: none, so a release command is signed only on a connection with TLS here.
 	Proxies *gateway.Forwarders
 	Broker  workflow.ReleaseBroker // nil: every release is refused
 	GitHub  PublicGitHub
+}
+
+func (r ReleaseConfig) allSettings() []workflow.ReleaseSettings {
+	if len(r.Repos) == 0 {
+		if r.Settings == nil {
+			return nil
+		}
+		return []workflow.ReleaseSettings{*r.Settings}
+	}
+	out := make([]workflow.ReleaseSettings, 0, len(r.Repos)+1)
+	seen := map[releaseKey]bool{}
+	for _, s := range r.Repos {
+		k := releaseKey{s.Account, s.Repo}
+		seen[k] = true
+		out = append(out, s)
+	}
+	if r.Settings != nil {
+		k := releaseKey{r.Settings.Account, r.Settings.Repo}
+		if !seen[k] {
+			out = append([]workflow.ReleaseSettings{*r.Settings}, out...)
+		}
+	}
+	return out
 }
 
 // maxReleasePush is the largest push the relay takes: the broker's own limit, and room for the command.
@@ -55,23 +84,36 @@ func (a *app) bindReleases(cfg Config) {
 	r := cfg.Releases
 	a.wf.ReleaseSetup = workflow.ReleaseSetup{Missing: r.Missing, Signs: a.signsFor}
 	a.wf.ReleaseBroker = r.Broker
-	if r.Settings == nil || len(r.Missing) > 0 {
+	all := r.allSettings()
+	if len(all) == 0 || len(r.Missing) > 0 {
 		return
 	}
 	if r.Broker == nil {
 		a.wf.ReleaseSetup.Missing = []string{"BROKER_SOCKET"}
 		return
 	}
-	if err := a.wf.BindReleases(cfg.Context, *r.Settings); err != nil {
-		log.Printf("merge queue releases are not set up: %v", err)
-		a.wf.ReleaseSetup.Missing = []string{"RELEASE_ settings that fit together (the server's log says more)"}
-		return
+	bound := make(map[releaseKey]*workflow.ReleaseSettings, len(all))
+	files := make(map[string]*releaseFile, len(all))
+	for i := range all {
+		s := all[i]
+		if err := a.wf.BindReleases(cfg.Context, s); err != nil {
+			log.Printf("merge queue releases are not set up: %v", err)
+			a.wf.ReleaseSetup.Missing = []string{"RELEASE_ settings that fit together (the server's log says more)"}
+			return
+		}
+		cp := s
+		bound[releaseKey{s.Account, s.Repo}] = &cp
+		files[s.Repo] = &releaseFile{github: r.GitHub, now: cfg.Now, repo: s.Repo, branch: s.Branch, want: s.Policy()}
 	}
-	a.releases = r.Settings
+	a.releases = bound
 	a.wf.MainTip = r.GitHub.Contains
 	a.wf.Delivery = a.deliveryReads(r.GitHub)
-	rules := &releaseFile{github: r.GitHub, now: cfg.Now, repo: r.Settings.Repo, branch: r.Settings.Branch, want: r.Settings.Policy()}
-	a.wf.ReleaseSetup.RulesDiffer = rules.differs
+	a.wf.ReleaseSetup.RulesDiffer = func(ctx context.Context, repo string) bool {
+		if f := files[repo]; f != nil {
+			return f.differs(ctx, repo)
+		}
+		return false
+	}
 }
 
 func (a *app) releaseRoutes(mux *http.ServeMux) {
@@ -97,12 +139,27 @@ func (a *app) hostGit(h func(accounts.Account, string) http.HandlerFunc) http.Ha
 	})
 }
 
-// landing says whether releases are on now.
+// landing says whether releases are on for any configured repository now.
 func (a *app) landing(ctx context.Context) (bool, error) {
-	if a.releases == nil {
+	for _, s := range a.releases {
+		gate, err := a.wf.ReleaseGate(ctx, s.Account, s.Repo)
+		if err != nil {
+			return false, err
+		}
+		if gate == workflow.ReleasesLand {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// landingRepo says whether releases are on for account's repo now.
+func (a *app) landingRepo(ctx context.Context, account int64, repo string) (bool, error) {
+	s := a.releases[releaseKey{account, repo}]
+	if s == nil {
 		return false, nil
 	}
-	gate, err := a.wf.ReleaseGate(ctx, a.releases.Account, a.releases.Repo)
+	gate, err := a.wf.ReleaseGate(ctx, s.Account, s.Repo)
 	return err == nil && gate == workflow.ReleasesLand, err
 }
 
@@ -122,10 +179,19 @@ func (a *app) whileLanding(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// releaseHost is h for the hosts of the account whose releases these are.
+func (a *app) hasReleaseAccount(account int64) bool {
+	for k := range a.releases {
+		if k.account == account {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseHost is h for the hosts of an account whose releases are configured here.
 func (a *app) releaseHost(h func(accounts.Account, string) http.HandlerFunc) func(accounts.Account, string) http.HandlerFunc {
 	return func(acct accounts.Account, host string) http.HandlerFunc {
-		if a.releases == nil || acct.ID != a.releases.Account {
+		if !a.hasReleaseAccount(acct.ID) {
 			return http.NotFound
 		}
 		return h(acct, host)
@@ -133,11 +199,11 @@ func (a *app) releaseHost(h func(accounts.Account, string) http.HandlerFunc) fun
 }
 
 // recordRelease puts one act of a release host in the audit log, also when that host has hung up.
-func (a *app) recordRelease(r *http.Request, action, result string, summary map[string]any) error {
+func (a *app) recordRelease(r *http.Request, account int64, repo, action, result string, summary map[string]any) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 	defer cancel()
-	return audit.Record(ctx, a.cfg.DB, audit.Entry{CreatedAt: a.cfg.Now(), AccountID: audit.AccountID(a.releases.Account), Actor: audit.ActorFrom(r.Context()),
-		Action: action, ObjectType: "merge_queue", ObjectID: a.releases.Repo, Result: result, Summary: summary})
+	return audit.Record(ctx, a.cfg.DB, audit.Entry{CreatedAt: a.cfg.Now(), AccountID: audit.AccountID(account), Actor: audit.ActorFrom(r.Context()),
+		Action: action, ObjectType: "merge_queue", ObjectID: repo, Result: result, Summary: summary})
 }
 
 // claimTrain is POST /api/queue/releases/{command}/claim {"digest", "lease"}: the host's one permission
@@ -183,7 +249,7 @@ func (a *app) releaseStep(acct accounts.Account, host string) http.HandlerFunc {
 
 // releaseGrant is the grant that r carries, if this server signed it for host and for the command in r's
 // path, and it still holds. Any other request is answered 403.
-func (a *app) releaseGrant(w http.ResponseWriter, r *http.Request, host string) (hostclient.SignedTrainGrant, bool) {
+func (a *app) releaseGrant(w http.ResponseWriter, r *http.Request, acct accounts.Account, host string) (hostclient.SignedTrainGrant, bool) {
 	var s hostclient.SignedTrainGrant
 	refuse := func() (hostclient.SignedTrainGrant, bool) {
 		http.Error(w, "no valid permission to push", http.StatusForbidden)
@@ -199,18 +265,21 @@ func (a *app) releaseGrant(w http.ResponseWriter, r *http.Request, host string) 
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&s) != nil || s.Grant.CommandID != r.PathValue("command") || !a.cfg.Now().Before(s.Grant.Expires) {
+	if dec.Decode(&s) != nil || s.Grant.CommandID != r.PathValue("command") || !a.cfg.Now().Before(s.Grant.Expires) || s.Grant.Target.Account != acct.ID {
 		return refuse()
 	}
-	signer := a.releaseSigner(host)
+	signer := a.releaseSignerFor(s.Grant.Target.Account, s.Grant.Target.Repo, host)
 	if signer == nil || s.Grant.Target != signer.Target || !ed25519.Verify(ed25519.PublicKey(signer.Key[ed25519.PrivateKeySize-ed25519.PublicKeySize:]), hostclient.GrantBytes(s.Grant), s.Signature) {
 		return refuse()
 	}
 	return s, true
 }
 
-func (a *app) releaseSigner(host string) *fleet.TrainSigner {
-	for _, h := range a.releases.Hosts {
+func releaseHostSigner(s *workflow.ReleaseSettings, host string) *fleet.TrainSigner {
+	if s == nil {
+		return nil
+	}
+	for _, h := range s.Hosts {
 		if h.Name == host && h.Signer != nil && len(h.Signer.Key) == ed25519.PrivateKeySize {
 			return h.Signer
 		}
@@ -218,16 +287,27 @@ func (a *app) releaseSigner(host string) *fleet.TrainSigner {
 	return nil
 }
 
+func (a *app) releaseSignerFor(account int64, repo, host string) *fleet.TrainSigner {
+	return releaseHostSigner(a.releases[releaseKey{account, repo}], host)
+}
+
 // releaseRefs is GET /api/queue/releases/{command}/git/info/refs?service=git-receive-pack: what Git asks
 // before it pushes. It is told of the one branch, at the release's base.
-func (a *app) releaseRefs(_ accounts.Account, host string) http.HandlerFunc {
+func (a *app) releaseRefs(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("service") != "git-receive-pack" {
 			http.Error(w, "only pushes", http.StatusForbidden)
 			return
 		}
-		s, ok := a.releaseGrant(w, r, host)
+		s, ok := a.releaseGrant(w, r, acct, host)
 		if !ok {
+			return
+		}
+		if on, err := a.landingRepo(r.Context(), s.Grant.Target.Account, s.Grant.Target.Repo); err != nil {
+			workflowResult(w, "", err)
+			return
+		} else if !on {
+			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/x-git-receive-pack-advertisement")
@@ -238,9 +318,9 @@ func (a *app) releaseRefs(_ accounts.Account, host string) http.HandlerFunc {
 
 // relayRelease is POST /api/queue/releases/{command}/git/git-receive-pack: Git's push, which the secret
 // broker checks again and makes. An unknown result is 502 with no body: Git must not say that it was refused.
-func (a *app) relayRelease(_ accounts.Account, host string) http.HandlerFunc {
+func (a *app) relayRelease(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		s, ok := a.releaseGrant(w, r, host)
+		s, ok := a.releaseGrant(w, r, acct, host)
 		if !ok {
 			return
 		}
@@ -266,13 +346,13 @@ func (a *app) relayRelease(_ accounts.Account, host string) http.HandlerFunc {
 				said = audit.ResultRefused
 			}
 			summary["outcome"], summary["release_result_code"] = result.Outcome, result.Code
-			return a.recordRelease(r, "merge_queue.push_result", said, summary)
+			return a.recordRelease(r, s.Grant.Target.Account, s.Grant.Target.Repo, "merge_queue.push_result", said, summary)
 		}
-		if err := a.recordRelease(r, "merge_queue.push", audit.ResultDone, push()); err != nil {
+		if err := a.recordRelease(r, s.Grant.Target.Account, s.Grant.Target.Repo, "merge_queue.push", audit.ResultDone, push()); err != nil {
 			workflowResult(w, "", err)
 			return
 		}
-		if on, err := a.landing(r.Context()); err != nil || !on {
+		if on, err := a.landingRepo(r.Context(), s.Grant.Target.Account, s.Grant.Target.Repo); err != nil || !on {
 			if aerr := ended(secretbroker.ReleaseResult{Outcome: secretbroker.ReleaseRefused, Code: "not_land"}); aerr != nil {
 				log.Printf("merge queue push of release %s: %v", s.Grant.TrainID, aerr)
 			}
@@ -322,8 +402,8 @@ func (a *app) checkReleaseLogin(by workflow.QueueActor) http.HandlerFunc {
 		if !decodeWorkflowJSON(w, r, &req) {
 			return
 		}
-		s, broker := a.releases, a.cfg.Releases.Broker
-		if s == nil || s.Account != by.Account || s.Repo != req.Repo {
+		s, broker := a.releases[releaseKey{by.Account, req.Repo}], a.cfg.Releases.Broker
+		if s == nil {
 			workflowMessage(w, http.StatusConflict, "This server is not set up for releases of this repository.")
 			return
 		}
@@ -397,11 +477,13 @@ func (s *releaseStreams) attach(id string, signs bool) (detach func()) {
 
 // Only streams of configured release hosts can change signing readiness.
 func (a *app) refreshReleaseHost(ctx context.Context, host string) {
-	if a.releases == nil || a.releaseSigner(host) == nil {
-		return
-	}
-	if err := a.wf.RefreshReleaseStatus(ctx, a.releases.Account, a.releases.Repo); err != nil && ctx.Err() == nil {
-		log.Printf("refreshing release host status: %v", err)
+	for _, s := range a.releases {
+		if releaseHostSigner(s, host) == nil {
+			continue
+		}
+		if err := a.wf.RefreshReleaseStatus(ctx, s.Account, s.Repo); err != nil && ctx.Err() == nil {
+			log.Printf("refreshing release host status (%s): %v", s.Repo, err)
+		}
 	}
 }
 

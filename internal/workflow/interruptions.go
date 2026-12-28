@@ -320,9 +320,27 @@ func parentText(x interruption) string {
 		describe(x), x.Agent, x.At.UTC().Format(time.RFC3339), loginPhrase(x), x.Message, resumeCmd, provider, noRepeat)
 }
 
+const (
+	interruptionRecoveryEvery         = 15 * time.Second
+	interruptionRecoveryFallbackEvery = 60 * time.Second
+)
+
 // RunInterruptionRecovery stops with the server. More than one instance may safely run it.
+// When e.Changes is wired it wakes immediately on agent/stream/transcript/command/interruption
+// events and keeps a slower fallback ticker for safety.
 func (e *Engine) RunInterruptionRecovery(ctx context.Context) {
-	tick := time.NewTicker(15 * time.Second)
+	every := interruptionRecoveryEvery
+	var wake <-chan struct{}
+	if e.Changes != nil {
+		every = interruptionRecoveryFallbackEvery
+		var stop func()
+		wake, stop = e.Changes.SubscribeMulti(
+			[]string{fleet.InterruptionsTopic()},
+			[]string{"agents:", "stream:", "transcript:", "command:"},
+		)
+		defer stop()
+	}
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
 		bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -335,6 +353,7 @@ func (e *Engine) RunInterruptionRecovery(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+		case <-wake:
 		}
 	}
 }

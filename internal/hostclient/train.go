@@ -360,6 +360,12 @@ type TrainExecutor interface {
 	ExecuteTrain(context.Context, Command, TrainArgs) (TrainResult, error)
 }
 
+// TrainLaneKey identifies a merge queue release lane on a host.
+type TrainLaneKey struct {
+	Repo string
+	Lane string
+}
+
 // The member binding can inspect that member's checkout only.
 type TrainEndpoint struct {
 	Target    runner.TrainTarget
@@ -369,6 +375,23 @@ type TrainEndpoint struct {
 	// their checkouts with. Nil: such a host answers none.
 	MemberKey ed25519.PublicKey
 	Executor  TrainExecutor
+	// Targets routes commands across multiple configured (repo, lane) endpoints on one host.
+	Targets map[TrainLaneKey]*TrainEndpoint
+}
+
+func (h *TrainEndpoint) endpointFor(t runner.TrainTarget) *TrainEndpoint {
+	if h == nil {
+		return nil
+	}
+	if len(h.Targets) > 0 {
+		if ep := h.Targets[TrainLaneKey{Repo: t.Repo, Lane: t.Lane}]; ep != nil && ep.Target == t {
+			return ep
+		}
+	}
+	if h.Target == t {
+		return h
+	}
+	return nil
 }
 
 // keyFor is the key a must be signed with, nil when h does not answer such a command.
@@ -386,7 +409,7 @@ func (h *TrainEndpoint) keyFor(a TrainArgs) ed25519.PublicKey {
 }
 
 func (w *Watcher) executeTrain(ctx context.Context, c Command, a TrainArgs) (CommandResult, error) {
-	h := w.Train
+	h := w.Train.endpointFor(a.Target)
 	now := time.Now()
 	if h == nil || h.Executor == nil || h.Target != a.Target || h.keyFor(a) == nil ||
 		c.Kind != MergeQueueReleaseKind || !runIDOK(c.ID) || c.Attempt < 1 || c.ServerTime.Before(c.CreatedAt) ||

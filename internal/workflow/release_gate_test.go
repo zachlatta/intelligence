@@ -928,3 +928,61 @@ func TestLandWhileItIsOnTakesThePassword(t *testing.T) {
 		}
 	}
 }
+
+func TestBindReleasesMultipleRepos(t *testing.T) {
+	t.Parallel()
+	makeSettings := func(account int64, repo, branch, lane, hostName string, repoID int64) ReleaseSettings {
+		rules := runner.ReleaseRules{Branch: branch, Lane: lane}
+		_, key, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := runner.TrainTarget{
+			Account: account, Repo: repo, Host: hostName, Version: "v1",
+			Branch: branch, Lane: lane, GitHubRepoID: repoID, Authority: "pin",
+			PolicyDigest: runner.TrainDigest(rules),
+		}
+		return ReleaseSettings{
+			Account: account, Repo: repo, Branch: branch, AppID: "42", Rules: rules,
+			Hosts: []ReleaseHost{{Name: hostName, Signer: &fleet.TrainSigner{Target: target, Key: key}}},
+		}
+	}
+	e := NewEngine(nil, nil)
+	e.Version = "v1"
+
+	repoA := makeSettings(1, "github.com/acme/alpha", "main", "lane-a", "builder-a", 10)
+	repoB := makeSettings(1, "github.com/acme/beta", "main", "lane-b", "builder-b", 20)
+	repoC := makeSettings(1, "github.com/acme/gamma", "main", "lane-a", "builder-a", 30)
+
+	if err := e.BindReleases(t.Context(), repoA); err != nil {
+		t.Fatalf("bind alpha: %v", err)
+	}
+	if err := e.BindReleases(t.Context(), repoB); err != nil {
+		t.Fatalf("bind beta: %v", err)
+	}
+	if err := e.BindReleases(t.Context(), repoC); err != nil {
+		t.Fatalf("bind gamma: %v", err)
+	}
+	// Duplicate (account, repo) must still be rejected.
+	if err := e.BindReleases(t.Context(), repoA); err == nil {
+		t.Fatal("duplicate repo binding was accepted")
+	}
+
+	if a, ok := e.binding(queueRepo{1, repoA.Repo}); !ok || a.host.Rules.Lane != "lane-a" || a.binding != repoA.Binding() {
+		t.Fatalf("alpha binding mismatch: %v %+v", ok, a)
+	}
+	if b, ok := e.binding(queueRepo{1, repoB.Repo}); !ok || b.host.Rules.Lane != "lane-b" || b.binding != repoB.Binding() {
+		t.Fatalf("beta binding mismatch: %v %+v", ok, b)
+	}
+	laneA := e.laneRepos(queueRepo{1, repoA.Repo}, "lane-a")
+	if len(laneA) != 2 || laneA[0] != repoA.Repo || !slices.Contains(laneA, repoC.Repo) {
+		t.Fatalf("lane-a repos = %v", laneA)
+	}
+	laneB := e.laneRepos(queueRepo{1, repoB.Repo}, "lane-b")
+	if !slices.Equal(laneB, []string{repoB.Repo}) {
+		t.Fatalf("lane-b repos = %v", laneB)
+	}
+	if err := e.WaitReleases(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}

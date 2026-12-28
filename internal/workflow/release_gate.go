@@ -73,14 +73,14 @@ func (s ReleaseSettings) Binding() string {
 // owner's confirmation.
 func (s ReleaseSettings) Policy() string { return runner.TrainDigest(s.Rules) }
 
-// BindReleases sets the engine up for releases of one repository. Call it once, with Version set and
-// before any request or background work. lifetime ends the work of releases.
+// BindReleases sets the engine up for releases of one repository. Call it once per repository,
+// with Version set and before any request or background work. lifetime ends the work of releases.
 func (e *Engine) BindReleases(lifetime context.Context, s ReleaseSettings) error {
 	k := queueRepo{s.Account, s.Repo}
 	switch {
 	case lifetime == nil || s.Account <= 0 || !queueRepoRe.MatchString(s.Repo) || s.AppID == "" || s.Branch != s.Rules.Branch || len(s.Hosts) == 0:
 		return errors.New("the release settings are not complete")
-	case e.releasesBound():
+	case e.trains != nil && e.hasBinding(k):
 		return errors.New("releases are set up already")
 	}
 	all := make([]trainBinding, 0, len(s.Hosts))
@@ -94,11 +94,19 @@ func (e *Engine) BindReleases(lifetime context.Context, s ReleaseSettings) error
 		}
 		all = append(all, b)
 	}
-	e.trains = map[queueRepo]trainAuthority{k: {
+	if e.trains == nil {
+		e.trains = map[queueRepo]trainAuthority{}
+	}
+	e.trains[k] = trainAuthority{
 		sampling: new(trainSampling), workers: new(sync.WaitGroup), lifetime: lifetime, since: e.Now(),
 		host: all[0].host, signer: all[0].signer, others: all[1:], members: s.Members, binding: s.Binding(), policy: s.Policy(), walled: s.Walled,
-	}}
+	}
 	return nil
+}
+
+func (e *Engine) hasBinding(k queueRepo) bool {
+	_, ok := e.trains[k]
+	return ok
 }
 
 // WaitReleases has no more work of releases start, and waits for what runs to end. End their lifetime and the hosts' streams first:

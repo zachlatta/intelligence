@@ -1998,3 +1998,132 @@ func TestPublicGitHubContains(t *testing.T) {
 		srv.Close()
 	}
 }
+
+type stubReleaseBroker struct {
+	mu      sync.Mutex
+	checked []string
+}
+
+func (b *stubReleaseBroker) ReleaseCheck(_ context.Context, s secretbroker.SignedReleaseCheck) (secretbroker.ReleaseAppCheck, error) {
+	b.mu.Lock()
+	b.checked = append(b.checked, s.Check.Repo)
+	b.mu.Unlock()
+	return secretbroker.ReleaseAppCheck{OK: true, Binding: s.Check.Binding}, nil
+}
+
+func (b *stubReleaseBroker) ReleaseBranch(context.Context, secretbroker.SignedReleaseQuery) (secretbroker.ReleaseBranch, error) {
+	return secretbroker.ReleaseBranch{OK: true}, nil
+}
+
+func (b *stubReleaseBroker) ReleasePush(context.Context, hostclient.SignedTrainGrant, io.Reader) (secretbroker.ReleaseResult, error) {
+	return secretbroker.ReleaseResult{Outcome: secretbroker.ReleaseRefused, Code: "stub"}, nil
+}
+
+func TestMultiRepoReleaseRoutes(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	account := fixtureFor(t, d).acct.ID
+	makeRepo := func(repo, lane, hostName string, repoID int64) (workflow.ReleaseSettings, ed25519.PrivateKey) {
+		rules := runner.ReleaseRules{
+			Branch: "main", Lane: lane, Watch: "2m", MigrationOrder: "timestamp",
+			Migrations: []string{"schema/"}, Schema: []string{"models/"}, Ancestors: []string{},
+			Conditional: map[string]string{}, CI: []string{"checks"}, Preflight: "true",
+			Suite: "true", Docker: "true", Compatibility: "true", Health: "app", BotStart: "any", Post: []string{"smoke"},
+		}
+		_, key, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer := &fleet.TrainSigner{
+			Key: key,
+			Target: runner.TrainTarget{
+				Account: account, GitHubRepoID: repoID, Repo: repo, Host: hostName,
+				Branch: "main", Lane: lane, Version: "v", Authority: "pin", PolicyDigest: runner.TrainDigest(rules),
+			},
+		}
+		return workflow.ReleaseSettings{
+			Account: account, Repo: repo, Branch: "main", AppID: forgeAppID, Rules: rules,
+			Hosts: []workflow.ReleaseHost{{Name: hostName, Signer: signer}},
+		}, key
+	}
+
+	repoA, keyA := makeRepo("github.com/acme/alpha", "lane-a", "host-1", 11)
+	repoB, keyB := makeRepo("github.com/acme/beta", "lane-b", "host-2", 22)
+	broker := &stubReleaseBroker{}
+	box, err := secretbox.New(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.SecretBox = box
+		c.PublicURL = "https://intelligence.example.com"
+		c.Releases = ReleaseConfig{
+			Repos:  []workflow.ReleaseSettings{repoA, repoB},
+			Broker: broker,
+		}
+	})
+	for _, repo := range []string{repoA.Repo, repoB.Repo} {
+		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO repo_queue_settings (account_id, repo, mode, file_mode) VALUES ($1, $2, 'shadow', 'land')`, account, repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Both repos can run check-login independently.
+	for _, repo := range []string{repoA.Repo, repoB.Repo} {
+		rec := call(t, h, http.MethodPost, "/api/queue/check-login", `{"repo":"`+repo+`"}`, sameOriginFetch)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("check-login %s: %d %s", repo, rec.Code, rec.Body)
+		}
+	}
+	if len(broker.checked) != 2 {
+		t.Fatalf("broker checked %v, want 2 repos", broker.checked)
+	}
+
+	// Confirm only repoB to land; repoA stays shadow.
+	statusB, err := h.srv.wf.ReleaseStatus(t.Context(), account, repoB.Repo)
+	if err != nil || statusB.Binding == "" {
+		t.Fatalf("statusB: %+v %v", statusB, err)
+	}
+	landB, err := json.Marshal(map[string]any{"repo": repoB.Repo, "mode": "land", "password": testPassword, "landBinding": statusB.Binding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/queue/settings", string(landB), sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("turn on repoB: %d %s", rec.Code, rec.Body)
+	}
+
+	host1Key := keyOf(t, h, "host-1")
+	host2Key := keyOf(t, h, "host-2")
+	makeGrantHeader := func(s workflow.ReleaseSettings, key ed25519.PrivateKey, cmdID string) string {
+		g := runner.TrainGrant{
+			Target: s.Hosts[0].Signer.Target, CommandID: cmdID, Digest: strings.Repeat("a", 64),
+			TrainID: cmdID, Epoch: cmdID, Lease: cmdID, Base: strings.Repeat("1", 40), Tip: strings.Repeat("2", 40),
+			Expires: time.Now().UTC().Add(time.Minute),
+		}
+		signed := hostclient.SignedTrainGrant{Grant: g, Signature: ed25519.Sign(key, hostclient.GrantBytes(g))}
+		raw, _ := json.Marshal(signed)
+		return base64.StdEncoding.EncodeToString(raw)
+	}
+
+	// repoB is landing: info/refs succeeds with repoB's grant.
+	const cmdB = "00000000-0000-4000-8000-000000000010"
+	reqB := httptest.NewRequest(http.MethodGet, "/api/queue/releases/"+cmdB+"/git/info/refs?service=git-receive-pack", nil)
+	reqB.Header.Set("Authorization", "Bearer "+host2Key)
+	reqB.Header.Set(secretbroker.ReleaseGrantHeader, makeGrantHeader(repoB, keyB, cmdB))
+	recB := httptest.NewRecorder()
+	h.ServeHTTP(recB, reqB)
+	if recB.Code != http.StatusOK {
+		t.Fatalf("repoB info/refs: %d %s", recB.Code, recB.Body)
+	}
+
+	// repoA is still shadow: info/refs MUST return 404 even though repoB is landing!
+	const cmdA = "00000000-0000-4000-8000-000000000011"
+	reqA := httptest.NewRequest(http.MethodGet, "/api/queue/releases/"+cmdA+"/git/info/refs?service=git-receive-pack", nil)
+	reqA.Header.Set("Authorization", "Bearer "+host1Key)
+	reqA.Header.Set(secretbroker.ReleaseGrantHeader, makeGrantHeader(repoA, keyA, cmdA))
+	recA := httptest.NewRecorder()
+	h.ServeHTTP(recA, reqA)
+	if recA.Code != http.StatusNotFound {
+		t.Fatalf("repoA info/refs while shadow: %d %s, want 404", recA.Code, recA.Body)
+	}
+}

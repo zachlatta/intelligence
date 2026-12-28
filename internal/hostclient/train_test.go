@@ -167,3 +167,71 @@ func TestTrainEndpointRoles(t *testing.T) {
 		}
 	}
 }
+
+func TestTrainMultiRepoRouting(t *testing.T) {
+	t.Parallel()
+	pubA, keyA, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB, keyB, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetA := runner.TrainTarget{Account: 1, Repo: "github.com/acme/alpha", GitHubRepoID: 1, Host: "builder", Branch: "main", Lane: "lane-a", Version: "v1", Authority: "pin", PolicyDigest: strings.Repeat("a", 64)}
+	targetB := runner.TrainTarget{Account: 1, Repo: "github.com/acme/beta", GitHubRepoID: 2, Host: "builder", Branch: "main", Lane: "lane-b", Version: "v1", Authority: "pin", PolicyDigest: strings.Repeat("b", 64)}
+
+	keyLaneA := TrainLaneKey{Repo: targetA.Repo, Lane: targetA.Lane}
+	keyLaneB := TrainLaneKey{Repo: targetB.Repo, Lane: targetB.Lane}
+
+	hits := map[string]int{}
+	svc := &TrainService{
+		Members: map[TrainLaneKey]func(context.Context, string, string, int) (TrainObservation, error){
+			keyLaneA: func(context.Context, string, string, int) (TrainObservation, error) {
+				hits["alpha"]++
+				return TrainObservation{Head: strings.Repeat("1", 40), Result: "pass", At: time.Now().UTC()}, nil
+			},
+			keyLaneB: func(context.Context, string, string, int) (TrainObservation, error) {
+				hits["beta"]++
+				return TrainObservation{Head: strings.Repeat("2", 40), Result: "pass", At: time.Now().UTC()}, nil
+			},
+		},
+	}
+	end := &TrainEndpoint{
+		Targets: map[TrainLaneKey]*TrainEndpoint{
+			keyLaneA: {Target: targetA, ServerKey: pubA, Member: true, Executor: svc},
+			keyLaneB: {Target: targetB, ServerKey: pubB, Member: true, Executor: svc},
+		},
+	}
+	w := &Watcher{Train: end}
+
+	sign := func(id string, target runner.TrainTarget, key ed25519.PrivateKey) Command {
+		t.Helper()
+		inspect := &TrainInspection{Kind: "member", RunID: id, Workspace: "ws"}
+		a := TrainArgs{Target: target, Protocol: 1, Attempt: 1, Epoch: id, Op: "inspect", Inspect: inspect, InputDigest: runner.TrainDigest(inspect)}
+		raw, err := json.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		c := Command{ID: id, Kind: MergeQueueReleaseKind, Args: raw, CreatedAt: now, ServerTime: now, ExpiresAt: now.Add(a.Budget()), Attempt: 1}
+		c.TrainSignature = ed25519.Sign(key, a.SigningBytes(c))
+		return c
+	}
+
+	outA, err := w.Execute(t.Context(), sign("00000000-0000-4000-8000-000000000001", targetA, keyA))
+	if err != nil || outA.Train == nil || outA.Train.Observation.Head != strings.Repeat("1", 40) {
+		t.Fatalf("alpha route failed: %v %+v", err, outA)
+	}
+	outB, err := w.Execute(t.Context(), sign("00000000-0000-4000-8000-000000000002", targetB, keyB))
+	if err != nil || outB.Train == nil || outB.Train.Observation.Head != strings.Repeat("2", 40) {
+		t.Fatalf("beta route failed: %v %+v", err, outB)
+	}
+	// Cross-signed command (targetA signed with keyB) must fail.
+	if _, err := w.Execute(t.Context(), sign("00000000-0000-4000-8000-000000000003", targetA, keyB)); err == nil {
+		t.Fatal("accepted cross-signed repo command")
+	}
+	if hits["alpha"] != 1 || hits["beta"] != 1 {
+		t.Fatalf("unexpected hit counts: %v", hits)
+	}
+}

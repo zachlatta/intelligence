@@ -175,7 +175,7 @@ func (b *Broker) RefreshIfStale(ctx context.Context, account int64, id, held str
 	}
 	stale := false
 	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey); err != nil {
+		if err := lockLogin(ctx, tx, id); err != nil {
 			return err
 		}
 		var provider, login, status string

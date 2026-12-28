@@ -18,8 +18,12 @@ import (
 	"github.com/zachlatta/intelligence/internal/secretbox"
 )
 
-// lockKey serializes every refresh across server instances (pg_advisory_xact_lock): "subbrkr".
-const lockKey int64 = 0x7375626272_6b72
+// lockLogin serializes refreshes for one broker login across server instances
+// (pg_advisory_xact_lock), sharded per login_id so unrelated logins refresh concurrently.
+func lockLogin(ctx context.Context, tx pgx.Tx, loginID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('subbrkr:' || $1::text, 0))`, strings.ToLower(strings.TrimSpace(loginID)))
+	return err
+}
 
 // Broker holds the broker logins and the devboxes' leases of them.
 type Broker struct {
@@ -252,7 +256,7 @@ func (b *Broker) RefreshDue(ctx context.Context) (int, error) {
 func (b *Broker) refreshOne(ctx context.Context, id string) (bool, error) {
 	refreshed := false
 	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey); err != nil {
+		if err := lockLogin(ctx, tx, id); err != nil {
 			return err
 		}
 		now := b.now().UTC()

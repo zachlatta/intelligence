@@ -6,9 +6,11 @@
 package repolimit
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -124,81 +126,159 @@ func insert(ctx context.Context, tx pgx.Tx, run string, h Hold, enforced bool, n
 	return err
 }
 
-// Settle brings the record up to now: with the switch on (enforce) it adds the queued runs that wait,
-// and it ends each hold whose run may go, or would have gone. The runs of one repository go in the
-// order they were held, each taking a place, so a run that would still wait takes none.
-func Settle(ctx context.Context, db *pgxpool.Pool, enforce bool, now time.Time) error {
-	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-		var alone bool
-		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('repository-limit-holds', 0))`).Scan(&alone); err != nil || !alone {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE repository_limit_holds SET released_at = $2, release_reason = 'switched' WHERE released_at IS NULL AND enforced <> $1`, enforce, now); err != nil {
-			return err
-		}
-		if enforce {
-			held, err := Held(ctx, tx, now)
-			if err != nil {
-				return err
-			}
-			for id, h := range held {
-				if err := insert(ctx, tx, id, h, true, now); err != nil {
-					return err
-				}
-			}
-		}
-		return release(ctx, tx, now)
-	})
+type repoKey struct {
+	account int64
+	repo    string
 }
 
-func release(ctx context.Context, tx pgx.Tx, now time.Time) error {
+type heldEntry struct {
+	account int64
+	runID   string
+	hold    Hold
+}
+
+func heldEntries(ctx context.Context, q querier, now time.Time) ([]heldEntry, error) {
+	const waiting = `FROM workflow_runs r JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
+		WHERE r.status = 'queued' AND r.repo <> '' AND workflow_land_step(v.definition) IS NOT NULL
+		  AND workflow_run_unbegun(r) AND workflow_run_may_be_held(r)`
 	var some bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repository_limit_holds WHERE released_at IS NULL)`).Scan(&some); err != nil || !some {
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 `+waiting+`)`).Scan(&some); err != nil || !some {
+		return nil, err
+	}
+	rows, err := q.Query(ctx, `WITH origin AS MATERIALIZED (
+			SELECT host, directory, max(origin_url) AS url FROM host_repositories GROUP BY 1, 2
+		), waiting AS (SELECT r.id, r.account_id, r.host, r.repo `+waiting+`)
+		SELECT w.account_id, w.id::text, x.repository, x.open_runs, x.landed_runs, x.run_limit
+		FROM waiting w LEFT JOIN origin o ON o.host = w.host AND o.directory = w.repo
+		JOIN repository_open_runs_at($1) x ON x.account_id = w.account_id AND x.repository = repository_name(w.host, w.repo, coalesce(o.url, ''))
+		WHERE `+full, now)
+	if err != nil {
+		return nil, err
+	}
+	var out []heldEntry
+	var e heldEntry
+	_, err = pgx.ForEachRow(rows, []any{&e.account, &e.runID, &e.hold.Repository, &e.hold.Open, &e.hold.Landed, &e.hold.Limit}, func() error {
+		out = append(out, e)
+		return nil
+	})
+	return out, err
+}
+
+func tryLockRepoLimit(ctx context.Context, tx pgx.Tx, account int64, repo string) (bool, error) {
+	var alone bool
+	err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('repository-limit-holds:' || $1::bigint || ':' || $2::text, 0))`, account, repo).Scan(&alone)
+	return alone, err
+}
+
+// Settle brings the record up to now: with the switch on (enforce) it adds the queued runs that wait,
+// and it ends each hold whose run may go, or would have gone. Sharded per (account_id, repository)
+// so independent repositories settle concurrently without contending on a global lock.
+func Settle(ctx context.Context, db *pgxpool.Pool, enforce bool, now time.Time) error {
+	rows, err := db.Query(ctx, `SELECT DISTINCT account_id, repository FROM repository_limit_holds WHERE released_at IS NULL`)
+	if err != nil {
+		return err
+	}
+	seen := map[repoKey]bool{}
+	var keys []repoKey
+	addKey := func(k repoKey) {
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	var k repoKey
+	if _, err := pgx.ForEachRow(rows, []any{&k.account, &k.repo}, func() error {
+		addKey(k)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if enforce {
+		entries, err := heldEntries(ctx, db, now)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			addKey(repoKey{e.account, e.hold.Repository})
+		}
+	}
+	slices.SortFunc(keys, func(a, b repoKey) int {
+		return cmp.Or(cmp.Compare(a.account, b.account), cmp.Compare(a.repo, b.repo))
+	})
+	for _, k := range keys {
+		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+			alone, err := tryLockRepoLimit(ctx, tx, k.account, k.repo)
+			if err != nil || !alone {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE repository_limit_holds SET released_at = $2, release_reason = 'switched'
+				WHERE account_id = $3 AND repository = $4 AND released_at IS NULL AND enforced <> $1`, enforce, now, k.account, k.repo); err != nil {
+				return err
+			}
+			if enforce {
+				entries, err := heldEntries(ctx, tx, now)
+				if err != nil {
+					return err
+				}
+				for _, e := range entries {
+					if e.account != k.account || e.hold.Repository != k.repo {
+						continue
+					}
+					if err := insert(ctx, tx, e.runID, e.hold, true, now); err != nil {
+						return err
+					}
+				}
+			}
+			return releaseRepo(ctx, tx, k.account, k.repo, now)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func releaseRepo(ctx context.Context, tx pgx.Tx, account int64, repo string, now time.Time) error {
+	var some bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repository_limit_holds WHERE account_id = $1 AND repository = $2 AND released_at IS NULL)`, account, repo).Scan(&some); err != nil || !some {
 		return err
 	}
 	// room is how many more runs the repository takes: NULL without a limit, or with no open run to count.
-	rows, err := tx.Query(ctx, `SELECT h.id, h.account_id, h.repository, x.run_limit - x.open_runs,
+	rows, err := tx.Query(ctx, `SELECT h.id, x.run_limit - x.open_runs,
 			h.enforced AND NOT (r.status = 'queued' AND workflow_run_unbegun(r)), NOT workflow_run_may_be_held(r),
 			h.enforced OR r.finished_at IS NULL
 		FROM repository_limit_holds h JOIN workflow_runs r ON r.id = h.run_id
 		LEFT JOIN repository_open_runs_at($1) x ON x.account_id = h.account_id AND x.repository = h.repository
-		WHERE h.released_at IS NULL ORDER BY h.held_at, r.created_at, h.id`, now)
+		WHERE h.account_id = $2 AND h.repository = $3 AND h.released_at IS NULL ORDER BY h.held_at, r.created_at, h.id`, now, account, repo)
 	if err != nil {
 		return err
 	}
 	type hold struct {
-		id, account                    int64
-		repository                     string
+		id                             int64
 		room                           *int
 		started, exempt, takesPlaceNow bool
 	}
 	holds, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (hold, error) {
 		var h hold
-		return h, row.Scan(&h.id, &h.account, &h.repository, &h.room, &h.started, &h.exempt, &h.takesPlaceNow)
+		return h, row.Scan(&h.id, &h.room, &h.started, &h.exempt, &h.takesPlaceNow)
 	})
 	if err != nil {
 		return err
 	}
-	type repository struct {
-		account int64
-		name    string
-	}
-	taken := map[repository]int{}
+	taken := 0
 	for _, h := range holds {
-		k := repository{h.account, h.repository}
 		why := ""
 		switch {
 		case h.started:
 			why = "started"
 		case h.exempt:
 			why = "exempt"
-		case h.room == nil || *h.room > taken[k]:
+		case h.room == nil || *h.room > taken:
 			why = "room"
 		default:
 			continue
 		}
 		if h.takesPlaceNow && why != "started" {
-			taken[k]++
+			taken++
 		}
 		if _, err := tx.Exec(ctx, `UPDATE repository_limit_holds SET released_at = $2, release_reason = $3 WHERE id = $1`, h.id, now, why); err != nil {
 			return err

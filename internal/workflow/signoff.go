@@ -332,12 +332,30 @@ func (e *Engine) decideReadSignoffs(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
+func lockSignoffDigest(ctx context.Context, tx pgx.Tx, account int64) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('signoff_digests:' || $1::bigint, 0))`, account)
+	return err
+}
+
 // SendSignoffDigests pushes, to each account with runs parked for sign-off, one notification
 // listing them, unless it had one in the last SignoffDigestEvery. It records each in
-// signoff_digests.
+// signoff_digests, sharded per account_id so unrelated accounts do not serialize.
 func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 	if e.Push == nil {
 		return nil
+	}
+	now := e.Now()
+	rows, err := e.p.Query(ctx, `SELECT DISTINCT r.account_id
+		FROM workflow_runs r
+		WHERE r.status = 'parked_signoff'
+		  AND NOT EXISTS (SELECT 1 FROM signoff_digests g WHERE g.account_id = r.account_id AND g.sent_at > $1)
+		ORDER BY r.account_id`, now.Add(-SignoffDigestEvery))
+	if err != nil {
+		return err
+	}
+	accounts, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return err
 	}
 	type digest struct {
 		id      int64
@@ -346,68 +364,63 @@ func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 		labels  []string
 	}
 	var out []digest
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		// One sender at a time: a second server waits, then sees the first one's digest.
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('signoff_digests'))`); err != nil {
-			return err
-		}
-		now := e.Now()
-		rows, err := tx.Query(ctx, `SELECT r.account_id, r.id::text,
-				CASE WHEN r.task_summary <> '' THEN r.task_summary ELSE r.title END
-			FROM workflow_runs r
-			WHERE r.status = 'parked_signoff'
-			  AND NOT EXISTS (SELECT 1 FROM signoff_digests g WHERE g.account_id = r.account_id AND g.sent_at > $1)
-			ORDER BY r.account_id, r.updated_at, r.id`, now.Add(-SignoffDigestEvery))
-		if err != nil {
-			return err
-		}
-		type cand struct {
-			account int64
-			id      string
-			label   string
-		}
-		cands, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (cand, error) {
-			var c cand
-			return c, row.Scan(&c.account, &c.id, &c.label)
-		})
-		if err != nil {
-			return err
-		}
-		byAcct := map[int64]*digest{}
-		var acctOrder []int64
-		for _, c := range cands {
-			r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", c.id))
+	for _, acct := range accounts {
+		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+			// One sender per account at a time: a second server waits, then sees the first one's digest.
+			if err := lockSignoffDigest(ctx, tx, acct); err != nil {
+				return err
+			}
+			now := e.Now()
+			rows, err := tx.Query(ctx, `SELECT r.id::text,
+					CASE WHEN r.task_summary <> '' THEN r.task_summary ELSE r.title END
+				FROM workflow_runs r
+				WHERE r.account_id = $1
+				  AND r.status = 'parked_signoff'
+				  AND NOT EXISTS (SELECT 1 FROM signoff_digests g WHERE g.account_id = $1 AND g.sent_at > $2)
+				ORDER BY r.updated_at, r.id`, acct, now.Add(-SignoffDigestEvery))
 			if err != nil {
 				return err
 			}
-			target, err := EvaluateRunWaitTarget(ctx, tx, r.ID, e.Now())
+			type cand struct {
+				id    string
+				label string
+			}
+			cands, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (cand, error) {
+				var c cand
+				return c, row.Scan(&c.id, &c.label)
+			})
 			if err != nil {
 				return err
 			}
-			if !target.NeedsOwner {
-				continue
+			g := digest{account: acct}
+			for _, c := range cands {
+				r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", c.id))
+				if err != nil {
+					return err
+				}
+				target, err := EvaluateRunWaitTarget(ctx, tx, r.ID, e.Now())
+				if err != nil {
+					return err
+				}
+				if !target.NeedsOwner {
+					continue
+				}
+				g.ids = append(g.ids, c.id)
+				g.labels = append(g.labels, c.label)
 			}
-			g, ok := byAcct[c.account]
-			if !ok {
-				g = &digest{account: c.account}
-				byAcct[c.account] = g
-				acctOrder = append(acctOrder, c.account)
+			if len(g.ids) == 0 {
+				return nil
 			}
-			g.ids = append(g.ids, c.id)
-			g.labels = append(g.labels, c.label)
-		}
-		for _, acct := range acctOrder {
-			g := *byAcct[acct]
 			if err := tx.QueryRow(ctx, `INSERT INTO signoff_digests (account_id, sent_at, run_ids) VALUES ($1, $2, $3::uuid[]) RETURNING id`,
 				g.account, now, g.ids).Scan(&g.id); err != nil {
 				return err
 			}
 			out = append(out, g)
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		return nil
-	})
-	if err != nil {
-		return err
 	}
 	for _, g := range out {
 		p := signoffDigestPush(g.account, g.ids, g.labels)

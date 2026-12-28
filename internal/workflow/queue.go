@@ -242,9 +242,11 @@ func DefaultLimits() Limits {
 	}
 }
 
-// QueueEvery is how often queued runs are checked for room, besides each host minute and each
-// run that ends.
+// QueueEvery is how often queued runs are checked for room when no Changes listener is wired.
 const QueueEvery = 15 * time.Second
+
+// queueFallbackEvery is the safety fallback ticker when event-driven Changes are wired.
+const queueFallbackEvery = 60 * time.Second
 
 // lockQueueSQL is lockQueue's statement, by which QueueLockWatch knows it.
 const lockQueueSQL = "SELECT pg_advisory_xact_lock(hashtextextended('workflow-queue/' || $1, 0))"
@@ -1996,9 +1998,25 @@ func (e *Engine) hostAway(ctx context.Context, tx pgx.Tx, host string) (string, 
 // earlier runs started_by_hand.
 const startedByHand = "started by hand, ahead of the queue"
 
-// RunQueue starts queued runs as their hosts have room, every interval until ctx ends.
+// RunQueue starts queued runs as their hosts have room, waking immediately on fleet.Changes
+// when wired and keeping a slower safety fallback ticker until ctx ends.
 func (e *Engine) RunQueue(ctx context.Context, every time.Duration) {
 	e.refreshWorkflowCPU(ctx)
+	if every <= 0 {
+		every = QueueEvery
+	}
+	var wake <-chan struct{}
+	if e.Changes != nil {
+		if every == QueueEvery {
+			every = queueFallbackEvery
+		}
+		var stop func()
+		wake, stop = e.Changes.SubscribeMulti(
+			[]string{fleet.QueueTopic(), fleet.WorkflowMapTopic()},
+			[]string{"wfrun:", "hostres:", "stream:", "command:"},
+		)
+		defer stop()
+	}
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -2006,9 +2024,10 @@ func (e *Engine) RunQueue(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := e.StartQueued(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("workflow queue: %v", err)
-			}
+		case <-wake:
+		}
+		if err := e.StartQueued(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("workflow queue: %v", err)
 		}
 	}
 }

@@ -21,14 +21,51 @@ import (
 
 // A release service has its own pinned endpoint, server key and isolation
 // provider. A member-only endpoint supplies just the checkout observer.
+// Multi-repo/lane hosts populate Gits, ServerKeys, Members and Checks keyed by
+// TrainLaneKey; single-repo callers may still use the singular fields.
 type TrainService struct {
-	Git       *runner.GitHubTrain
-	ServerKey ed25519.PublicKey
-	Server    string
-	Key       func(context.Context) (string, error)
-	Member    func(context.Context, string, string, int) (TrainObservation, error)
-	Check     func(context.Context, string, string) (TrainObservation, error)
-	testTLS   *tls.Config
+	Git        *runner.GitHubTrain
+	Gits       map[TrainLaneKey]*runner.GitHubTrain
+	ServerKey  ed25519.PublicKey
+	ServerKeys map[TrainLaneKey]ed25519.PublicKey
+	Server     string
+	Key        func(context.Context) (string, error)
+	Member     func(context.Context, string, string, int) (TrainObservation, error)
+	Members    map[TrainLaneKey]func(context.Context, string, string, int) (TrainObservation, error)
+	Check      func(context.Context, string, string) (TrainObservation, error)
+	Checks     map[TrainLaneKey]func(context.Context, string, string) (TrainObservation, error)
+	testTLS    *tls.Config
+}
+
+func (s *TrainService) gitFor(t runner.TrainTarget) *runner.GitHubTrain {
+	if h := s.Gits[TrainLaneKey{Repo: t.Repo, Lane: t.Lane}]; h != nil && h.Target == t {
+		return h
+	}
+	if s.Git != nil && s.Git.Target == t {
+		return s.Git
+	}
+	return nil
+}
+
+func (s *TrainService) memberFor(t runner.TrainTarget) func(context.Context, string, string, int) (TrainObservation, error) {
+	if fn := s.Members[TrainLaneKey{Repo: t.Repo, Lane: t.Lane}]; fn != nil {
+		return fn
+	}
+	return s.Member
+}
+
+func (s *TrainService) checkFor(t runner.TrainTarget) func(context.Context, string, string) (TrainObservation, error) {
+	if fn := s.Checks[TrainLaneKey{Repo: t.Repo, Lane: t.Lane}]; fn != nil {
+		return fn
+	}
+	return s.Check
+}
+
+func (s *TrainService) serverKeyFor(t runner.TrainTarget) ed25519.PublicKey {
+	if k := s.ServerKeys[TrainLaneKey{Repo: t.Repo, Lane: t.Lane}]; len(k) == ed25519.PublicKeySize {
+		return k
+	}
+	return s.ServerKey
 }
 
 const releasesPath = "/api/queue/releases/" // the server's routes for release hosts
@@ -39,17 +76,18 @@ func (s *TrainService) ExecuteTrain(ctx context.Context, c Command, a TrainArgs)
 		return r, errTrain
 	}
 	if i := a.Inspect; i != nil && i.Kind == "member" {
-		if s.Member == nil {
+		member := s.memberFor(a.Target)
+		if member == nil {
 			return r, errTrain
 		}
-		v, err := s.Member(ctx, i.RunID, i.Workspace, i.Generation)
+		v, err := member(ctx, i.RunID, i.Workspace, i.Generation)
 		if err != nil {
 			v = TrainObservation{Result: "unknown", At: time.Now().UTC()}
 		}
 		r.Observation = &v
 		return r, nil
 	}
-	h := s.Git
+	h := s.gitFor(a.Target)
 	if h == nil || a.Target != h.Target {
 		return r, errTrain
 	}
@@ -58,7 +96,7 @@ func (s *TrainService) ExecuteTrain(ctx context.Context, c Command, a TrainArgs)
 		if a.Inspect == nil {
 			return r, errTrain
 		}
-		v := s.inspect(ctx, h, *a.Inspect)
+		v := s.inspect(ctx, h, *a.Inspect, s.checkFor(a.Target))
 		r.Observation = &v
 	case "assemble":
 		return s.assemble(ctx, h, c.ID, a.Items)
@@ -95,7 +133,8 @@ func (s *TrainService) ExecuteTrain(ctx context.Context, c Command, a TrainArgs)
 		}
 		r.Triage = &TrainTriage{RunID: id, Code: code}
 	case "push":
-		if a.Build == nil || a.Proof == nil || len(s.ServerKey) != ed25519.PublicKeySize || s.Key == nil {
+		serverKey := s.serverKeyFor(a.Target)
+		if a.Build == nil || a.Proof == nil || len(serverKey) != ed25519.PublicKeySize || s.Key == nil {
 			return r, errTrain
 		}
 		intent := runner.TrainGrant{Target: a.Target, CommandID: c.ID, Digest: a.Digest(), Epoch: a.Epoch, TrainID: a.TrainID,
@@ -105,7 +144,7 @@ func (s *TrainService) ExecuteTrain(ctx context.Context, c Command, a TrainArgs)
 			var signed SignedTrainGrant
 			if s.post(ctx, c.ID+"/claim", TrainClaim{Digest: intent.Digest, Lease: a.Lease}, &signed) != nil ||
 				!a.MatchesGrant(c.ID, signed.Grant) || signed.Grant.Expires.After(c.ExpiresAt) ||
-				!ed25519.Verify(s.ServerKey, GrantBytes(signed.Grant), signed.Signature) {
+				!ed25519.Verify(serverKey, GrantBytes(signed.Grant), signed.Signature) {
 				return runner.TrainGrant{}, "", errTrain
 			}
 			raw, err := json.Marshal(signed)
@@ -136,7 +175,7 @@ func checkFailure(err error, timedOut string) string {
 	return ""
 }
 
-func (s *TrainService) inspect(ctx context.Context, h *runner.GitHubTrain, i TrainInspection) TrainObservation {
+func (s *TrainService) inspect(ctx context.Context, h *runner.GitHubTrain, i TrainInspection, check func(context.Context, string, string) (TrainObservation, error)) TrainObservation {
 	var v TrainObservation
 	var err error
 	switch i.Kind {
@@ -162,8 +201,8 @@ func (s *TrainService) inspect(ctx context.Context, h *runner.GitHubTrain, i Tra
 			err = h.CheckRange(ctx, *i.Build)
 		}
 	case "check":
-		if s.Check != nil {
-			if observed, err := s.Check(ctx, i.Head, i.Check); err == nil {
+		if check != nil {
+			if observed, err := check(ctx, i.Head, i.Check); err == nil {
 				return observed
 			}
 		}
