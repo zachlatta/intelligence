@@ -143,6 +143,50 @@ func TestPlanWindowRounding(t *testing.T) {
 	}
 }
 
+func TestPlanWindowFractionalBoundaries(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		used, elapsed    float64
+		left, comparison string
+	}{
+		{2.005, 2.005, "97.99% left", "2.01% used in 2.01% of the window"},
+		{20.005, 20.005, "79.99% left", "20.01% used in 20.01% of the window"},
+		{2.004, 2.005, "98% left", "2% used in 2.01% of the window"},
+		{2.006, 2.005, "97.994% left", "2.006% used in 2.005% of the window"},
+		{2.00501, 2.005, "97.995% left", "2.005% used · slightly less time elapsed"},
+	} {
+		left, timeLeft := 100-tc.used, 100-tc.elapsed
+		w := fleet.PlanWindow{Seconds: usage.Week, UsedPct: tc.used, RemainingPct: &left,
+			ResetsAt: time.Now().Add(time.Hour), WindowLeftPct: &timeLeft}
+		m := planMeter(w)
+		if m.Width+"% left" != m.Left || (tc.used == tc.elapsed && m.Width != m.TimeLeft) {
+			t.Errorf("bar and time marker disagree with labels: %+v", m)
+		}
+		if m.Left != tc.left || m.Comparison != tc.comparison || (m.Forecast == "Should last until reset") != (tc.used <= tc.elapsed) {
+			t.Errorf("used %v, elapsed %v: got %+v, want %q and %q", tc.used, tc.elapsed, m, tc.left, tc.comparison)
+		}
+	}
+}
+
+func TestPlanWindowClampsProviderUsage(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		used                                            float64
+		usedText, leftText, width, forecast, comparison string
+	}{
+		{102, "100%", "0% left", "0", "Limit reached", ""},
+		{-2, "0%", "100% left", "100", "", "0% used in 20% of the window"},
+	} {
+		left, timeLeft := 100-tc.used, 80.0
+		w := fleet.PlanWindow{Seconds: usage.FiveHours, UsedPct: tc.used, RemainingPct: &left,
+			ResetsAt: time.Now().Add(4 * time.Hour), WindowLeftPct: &timeLeft}
+		m := planMeter(w)
+		if m.Used != tc.usedText || m.Left != tc.leftText || m.Width != tc.width || m.Forecast != tc.forecast || m.Comparison != tc.comparison {
+			t.Errorf("provider reported %v%%: got %+v", tc.used, m)
+		}
+	}
+}
+
 func TestPlanWindowWithoutFixedPeriod(t *testing.T) {
 	t.Parallel()
 	left, timeLeft, rolling := 40.0, 75.0, 0.0

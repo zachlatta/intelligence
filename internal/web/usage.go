@@ -207,19 +207,20 @@ type windowMeter struct {
 	Class, Used, Left, Width, TimeLeft, Comparison, Forecast string
 }
 
-// Round once so used and left add up to 100 even at a rounding boundary.
-// Reserve 0% and 100% for readings that have actually reached those limits.
-func meterPercents(used, scale float64) (string, string) {
+// Format both quota and time from the remaining percentage, just as the
+// forecast compares them. Equal inputs must round alike, even at half steps.
+func meterPercents(left, scale float64) (usedText, leftText, position string) {
 	format := func(n float64) string { return strconv.FormatFloat(n/scale, 'f', -1, 64) + "%" }
 	total := 100 * scale
-	n := math.Round(used * scale)
+	n := math.Round(total - left*scale)
 	switch {
-	case n == 0 && used > 0:
-		return "<" + format(1), ">" + format(total-1)
-	case n == total && used < 100:
-		return ">" + format(total-1), "<" + format(1)
+	case n == 0 && left < 100:
+		return "<" + format(1), ">" + format(total-1), "100"
+	case n == total && left > 0:
+		return ">" + format(total-1), "<" + format(1), "0"
 	}
-	return format(n), format(total - n)
+	leftText = format(total - n)
+	return format(n), leftText, strings.TrimSuffix(leftText, "%")
 }
 
 func planMeter(w fleet.PlanWindow) windowMeter {
@@ -227,8 +228,9 @@ func planMeter(w fleet.PlanWindow) windowMeter {
 		return windowMeter{Class: "unknown", Left: "reset, not read since", Width: "0"}
 	}
 	left := max(0, min(100, *w.RemainingPct))
-	usedText, leftText := meterPercents(w.UsedPct, 100)
-	m := windowMeter{Class: "ok", Used: usedText, Left: leftText + " left", Width: fmt.Sprintf("%.2f", left)}
+	used := 100 - left
+	usedText, leftText, width := meterPercents(left, 100)
+	m := windowMeter{Class: "ok", Used: usedText, Left: leftText + " left", Width: width}
 	switch {
 	case w.Stale:
 		m.Class = "unknown"
@@ -249,18 +251,22 @@ func planMeter(w fleet.PlanWindow) windowMeter {
 	// time left from 100 can turn a fractional tie into a tiny overrun.
 	timeLeft := *w.WindowLeftPct
 	elapsed := 100 - timeLeft
-	elapsedText, _ := meterPercents(elapsed, 100)
+	elapsedText, _, marker := meterPercents(timeLeft, 100)
 	// Early in a long window, even a hundredth of a point can hide a gap.
 	if left < timeLeft && usedText == elapsedText {
-		m.Used, leftText = meterPercents(w.UsedPct, 10000)
+		m.Used, leftText, m.Width = meterPercents(left, 10000)
 		m.Left = leftText + " left"
-		elapsedText, _ = meterPercents(elapsed, 10000)
+		elapsedText, _, marker = meterPercents(timeLeft, 10000)
 	}
-	m.TimeLeft = strconv.FormatFloat(math.Round(timeLeft*100)/100, 'f', -1, 64)
-	m.Comparison = fmt.Sprintf("%s used in %s of the window", m.Used, elapsedText)
+	m.TimeLeft = marker
+	if left < timeLeft && m.Used == elapsedText {
+		m.Comparison = m.Used + " used · slightly less time elapsed"
+	} else {
+		m.Comparison = fmt.Sprintf("%s used in %s of the window", m.Used, elapsedText)
+	}
 
 	// A first burst or a tiny reading is too little to extrapolate.
-	if elapsed < 2 || w.UsedPct < 1 {
+	if elapsed < 2 || used < 1 {
 		return m
 	}
 	if left >= timeLeft {
@@ -269,7 +275,7 @@ func planMeter(w fleet.PlanWindow) windowMeter {
 	}
 	// At the average rate so far, time to empty = time spent × quota left / quota used.
 	window := float64(w.Seconds) * float64(time.Second)
-	toEmpty := time.Duration(window * elapsed / 100 * left / w.UsedPct)
+	toEmpty := time.Duration(window * elapsed / 100 * left / used)
 	toReset := time.Duration(window * timeLeft / 100)
 	m.Class = "low"
 	switch {
