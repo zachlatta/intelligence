@@ -12,8 +12,9 @@ import (
 // back before it writes, so holding this much delays nothing.
 const compressMin = 1024
 
-// Only keep a gzip writer for the lifetime of a stream when its opening is large.
-// The first flush decides sooner for a short opening, which then stays plain.
+// streamCompressMin is the smallest opening of a stream worth compressing: a gzipped stream keeps
+// its gzip writer for as long as it is open. A shorter opening is sent plain at its first flush, and
+// the stream stays plain.
 const streamCompressMin = 16 << 10
 
 var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
