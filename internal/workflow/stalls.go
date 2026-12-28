@@ -426,11 +426,12 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		}
 		var recovery *paseoRecovery
 		if fresh && !blocked && !pending {
-			if restore && status == "" {
+			if recovery, err = recoveryFor(ctx, tx, r, now, status); err != nil {
+				return err
+			}
+			if recovery == nil && restore && status == "" {
 				// An archived orchestrator is not reported, and is restored as it is sent this.
 				recovery = &paseoRecovery{}
-			} else if recovery, err = recoveryFor(ctx, tx, r, now, status); err != nil {
-				return err
 			}
 		}
 		if recovery == nil {
@@ -444,7 +445,11 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 			return err
 		}
 		if restore {
-			return e.resumeRestored(ctx, tx, r, lost)
+			var unpark []string
+			if recovery.wake != nil {
+				unpark = recovery.wake.Unpark
+			}
+			return e.resumeRestored(ctx, tx, r, lost, unpark)
 		}
 		var event int64
 		if err := tx.QueryRow(ctx, "SELECT event_id FROM workflow_run_latest_transition WHERE run_id=$1", r.ID).Scan(&event); err != nil {

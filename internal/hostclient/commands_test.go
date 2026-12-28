@@ -74,6 +74,68 @@ func TestContinueEmailRestoresDeletedWorktreeBeforeRefreshAndLaterCleanup(t *tes
 	})
 }
 
+// A restored orchestrator gets its sub-agents back too, before the message.
+func TestContinueEmailUnparksSubAgentsAfterRestoringTheWorkspace(t *testing.T) {
+	t.Parallel()
+	for _, behavior := range []string{"", Steer, Interrupt, Queue} {
+		t.Run("behavior "+behavior, func(t *testing.T) {
+			d := daemon(t)
+			d.SetAgents(paseotest.Agent("a1", "w1", "idle"), paseotest.Agent("a2", "w1", "idle"))
+			w := watcher(t, d)
+			eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
+			if _, err := execute(t, w, ArchiveWorkspaceKind, `{"workspaceId":"w1"}`); err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, w, "both archived", func(s PaseoStatus) bool { return len(s.Agents) == 0 })
+			if _, err := execute(t, w, ContinueEmailKind, `{"agentId":"a1","unparkAgents":["a2","gone"],"behavior":"`+behavior+`","text":"Go on"}`); err != nil {
+				t.Fatal(err)
+			}
+			restore := d.Requests("workspace.recovery.restore.request")
+			got := map[string]uint64{}
+			for _, r := range d.Requests("refresh_agent_request") {
+				got[r["agentId"].(string)] = reqSeq(t, r)
+			}
+			sent := d.Requests("send_agent_message_request")
+			if len(restore) != 1 || got["a1"] == 0 || got["a2"] < reqSeq(t, restore[0]) || len(sent) != 1 || got["a2"] > reqSeq(t, sent[0]) {
+				t.Fatalf("restores %v, refreshes %v, sends %v; want the workspace, then a1 and a2, then one message", restore, got, sent)
+			}
+			want := Steer // on an agent that is not running, a queued message starts a turn
+			if behavior == Interrupt {
+				want = Interrupt
+			}
+			if sent[0]["agentId"] != "a1" || sent[0]["activeTurnBehavior"] != want {
+				t.Fatalf("send = %v, want %s to a1", sent[0], want)
+			}
+		})
+	}
+}
+
+// Its agent may be live after all, and in a turn: a queued continuation waits for that to end.
+func TestQueuedContinueEmailWaitsForTheRunningTurn(t *testing.T) {
+	t.Parallel()
+	d := daemon(t) // a1 is running
+	w := watcher(t, d)
+	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := w.Execute(ctx, Command{ID: "c1", Kind: ContinueEmailKind, CreatedAt: t0, Args: json.RawMessage(`{"agentId":"a1","behavior":"queue","text":"later"}`)})
+		done <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if got := sentTexts(d); len(got) != 0 {
+		t.Fatalf("sent %v while the agent was running", got)
+	}
+	d.Push("agent_update", map[string]any{"kind": "upsert", "agent": paseotest.Agent("a1", "w1", "idle")})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := sentTexts(d); strings.Join(got, " ") != "later" {
+		t.Fatalf("sent %v", got)
+	}
+}
+
 func TestContinueEmailFailureStages(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -118,6 +180,7 @@ func TestParseCommandChecksEachKind(t *testing.T) {
 	t.Parallel()
 	good := map[string]string{
 		ContinueEmailKind:              `{"agentId":"a1","text":"follow-up"}`,
+		ContinueEmailKind + " options": `{"agentId":"a1","text":"follow-up","unparkAgents":["a2"],"behavior":"queue","afterCommand":"c1"}`,
 		CreateWorkspaceKind:            `{"cwd":"/w/app","worktree":true,"branch":"fix","base":"main","title":"Fix","agent":{"provider":"claude","prompt":"go"}}`,
 		CreateAgentKind:                `{"workspaceId":"w1","provider":"claude","prompt":"go"}`,
 		ArchiveWorkspaceKind:           `{"workspaceId":"w1"}`,
@@ -152,6 +215,7 @@ func TestParseCommandChecksEachKind(t *testing.T) {
 		RenameAgentKind + " no title":              `{"agentId":"a1"}`,
 		SendMessageKind + " no text":               `{"agentId":"a1"}`,
 		SendMessageKind + " unknown behavior":      `{"agentId":"a1","text":"hi","behavior":"later"}`,
+		ContinueEmailKind + " unknown behavior":    `{"agentId":"a1","text":"hi","behavior":"later"}`,
 		CancelAgentKind + " behavior":              `{"agentId":"a1","behavior":"queue"}`,
 		"delete_everything x":                      `{}`,
 		CreateWorkspaceKind + " not an object":     `[1]`,
@@ -656,6 +720,11 @@ func TestRunnerLetsAQueuedMessageWaitUntilItExpires(t *testing.T) {
 		Args: json.RawMessage(`{"runId":"0123abcd-0000-4000-8000-000000000001","sha":"` + strings.Repeat("a", 40) + `","step":1}`)})
 	if !deadlines[3].Equal(expires) {
 		t.Errorf("gate deadline = %v, want its expiry %v", deadlines[3], expires)
+	}
+	r.run(context.Background(), Command{ID: "restore", Kind: ContinueEmailKind, ExpiresAt: expires,
+		Args: json.RawMessage(`{"agentId":"a1","text":"x","behavior":"queue"}`)})
+	if !deadlines[4].Equal(expires) {
+		t.Errorf("queued continuation deadline = %v, want its expiry %v", deadlines[4], expires)
 	}
 }
 

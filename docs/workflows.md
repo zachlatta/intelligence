@@ -4277,7 +4277,8 @@ cold. A delivery error or expiry that might have sent the prompt, with no move f
 since, leaves the follow-up **Stalled**, with an alert, rather than launching a second answering
 agent. The orchestrator's next move or a late success from the host takes it on; so does Resume or a message, which carries the prompt again marked
 as one that may have arrived already. That goes by `continue_email` too, which restores an archived
-agent and its workspace: Resume does not need the host to report the agent. If it fails, the run is
+agent and its workspace, and takes `unparkAgents`, `behavior` and `afterCommand` as `send_message` does
+(but it also goes when the `afterCommand` failed): Resume does not need the host to report the agent. If it fails, the run is
 Stalled again; if the workspace cannot be recovered and the host does not report the agent, a new
 orchestrator takes over as above (one still reported may be at work on the first prompt). Another
 run's land notice neither resumes such a run nor sends the prompt: it goes with the next message. When

@@ -128,12 +128,16 @@ type SwitchLoginArgs struct {
 }
 
 // ContinueEmailArgs restores a finished task's agent before sending the new run's prompt.
-// AfterCommand serializes restoration after the earlier workspace cleanup on the server.
+// AfterCommand serializes restoration after the earlier workspace cleanup on the server. Unlike a
+// send_message's, that command need not succeed: one that failed or expired releases it too.
+// UnparkAgents and Behavior are as in AgentArgs.
 type ContinueEmailArgs struct {
-	RunID        string  `json:"runId,omitempty"`
-	AgentID      string  `json:"agentId"`
-	Text         string  `json:"text"`
-	AfterCommand *string `json:"afterCommand,omitempty"`
+	RunID        string   `json:"runId,omitempty"`
+	AgentID      string   `json:"agentId"`
+	Text         string   `json:"text"`
+	AfterCommand *string  `json:"afterCommand,omitempty"`
+	UnparkAgents []string `json:"unparkAgents,omitempty"`
+	Behavior     string   `json:"behavior,omitempty"`
 }
 
 // CreateWorkspaceArgs: a workspace on Cwd, or with Worktree a new git worktree of the repository at
@@ -209,6 +213,10 @@ const (
 	Queue     = "queue"     // waits for the running turn, and the messages queued before it, to end
 )
 
+func validBehavior(b string) bool {
+	return b == "" || b == Steer || b == Interrupt || b == Queue
+}
+
 // waitsForTurn: a queued message, deferred archive or deferred park may wait as long as the command lives.
 func (c Command) waitsForTurn() bool {
 	if c.Kind == ArchiveWorkspaceKind {
@@ -219,10 +227,12 @@ func (c Command) waitsForTurn() bool {
 		var a ParkAgentsArgs
 		return json.Unmarshal(c.Args, &a) == nil && a.WaitForAgent != ""
 	}
-	if c.Kind != SendMessageKind {
+	if c.Kind != SendMessageKind && c.Kind != ContinueEmailKind {
 		return false
 	}
-	var a AgentArgs
+	var a struct {
+		Behavior string `json:"behavior"`
+	}
 	return json.Unmarshal(c.Args, &a) == nil && a.Behavior == Queue
 }
 
@@ -311,6 +321,9 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		if a.AgentID == "" || a.Text == "" {
 			return nil, errors.New("continue_email needs agentId and text")
 		}
+		if !validBehavior(a.Behavior) {
+			return nil, fmt.Errorf("continue_email: behavior %q is not steer, interrupt or queue", a.Behavior)
+		}
 		return a, nil
 	case CreateWorkspaceKind:
 		var a CreateWorkspaceArgs
@@ -396,7 +409,7 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 			return nil, fmt.Errorf("%s takes no live", kind)
 		case kind == SendMessageKind && a.Text == "":
 			return nil, errors.New("send_message needs text")
-		case kind == SendMessageKind && a.Behavior != "" && a.Behavior != Steer && a.Behavior != Interrupt && a.Behavior != Queue:
+		case kind == SendMessageKind && !validBehavior(a.Behavior):
 			return nil, fmt.Errorf("send_message: behavior %q is not steer, interrupt or queue", a.Behavior)
 		case kind != SendMessageKind && len(a.Attachments) > 0:
 			return nil, fmt.Errorf("%s takes no attachments", kind)
@@ -613,10 +626,11 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			result.FailureStage = stage
 			return result, err
 		}
-		unlock, err := w.lockAgent(ctx, a.AgentID)
+		release, err := w.lockAgent(ctx, a.AgentID)
 		if err != nil {
 			return beforeSend("lock_agent", err)
 		}
+		unlock := sync.OnceFunc(release)
 		defer unlock()
 		ag, err := c.InspectAgent(ctx, a.AgentID)
 		if err != nil {
@@ -655,10 +669,27 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			if ag.Provider == "antigravity" {
 				w.noteAntigravityAgentFresh(a.AgentID, gen)
 			}
+			w.mu.Lock()
+			if w.agents != nil { // sendQueued looks for it here, before the daemon reports it back
+				ag.ArchivedAt = time.Time{}
+				w.agents[a.AgentID] = *ag
+			}
+			w.mu.Unlock()
 		} else if err := w.refreshLeasedAntigravityBeforeSend(ctx, c, a.AgentID); err != nil {
 			return beforeSend("refresh_agent", err)
 		}
-		if err := w.sendMessage(ctx, c, cmd, a.AgentID, a.Text, paseo.Steer); err != nil {
+		// After the workspace is back: the sub-agents may live in it.
+		a.Text += w.unparkSubAgents(ctx, c, a.AgentID, a.UnparkAgents)
+		switch a.Behavior {
+		case Queue:
+			unlock() // sendQueued takes it when the agent's turn has ended
+			err = w.sendQueued(ctx, cmd, AgentArgs{AgentID: a.AgentID, Text: a.Text, Behavior: a.Behavior})
+		case Interrupt:
+			err = w.sendMessage(ctx, c, cmd, a.AgentID, a.Text, paseo.Interrupt)
+		default:
+			err = w.sendMessage(ctx, c, cmd, a.AgentID, a.Text, paseo.Steer)
+		}
+		if err != nil {
 			result.FailureStage = "send_message"
 			return result, err
 		}
@@ -834,26 +865,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		case WatchAgentKind:
 			return r, c.SetAgentLabels(ctx, a.AgentID, map[string]string{LiveLabel: a.Live})
 		case SendMessageKind:
-			var failedUnparks []string
-			for _, subID := range a.UnparkAgents {
-				if subID == "" || subID == a.AgentID {
-					continue
-				}
-				subUnlock, err := w.lockAgent(ctx, subID)
-				if err != nil {
-					failedUnparks = append(failedUnparks, fmt.Sprintf("%s (%v)", subID, err))
-					continue
-				}
-				_, uerr := w.unparkIfArchived(ctx, c, subID)
-				subUnlock()
-				if uerr != nil {
-					failedUnparks = append(failedUnparks, fmt.Sprintf("%s (%v)", subID, uerr))
-				}
-			}
-			if len(failedUnparks) > 0 {
-				a.Text += "\n\nNote: Intelligence could not unpark the following previously parked sub-agent(s): " +
-					strings.Join(failedUnparks, ", ") + ". Start a replacement if you still need them."
-			}
+			a.Text += w.unparkSubAgents(ctx, c, a.AgentID, a.UnparkAgents)
 			if a.Behavior == Queue {
 				unlock, err := w.lockAgent(ctx, a.AgentID)
 				if err != nil {
@@ -1083,6 +1095,30 @@ func (w *Watcher) parkAgents(ctx context.Context, c *paseo.Client, a ParkAgentsA
 		r.ParkedAgents = &parked
 	}
 	return r, nil
+}
+
+// unparkSubAgents unparks ids, the sub-agents parked with orchestrator, and returns what to add to
+// the message to it: a note naming those that could not be, or "".
+func (w *Watcher) unparkSubAgents(ctx context.Context, c *paseo.Client, orchestrator string, ids []string) string {
+	var failed []string
+	for _, id := range ids {
+		if id == "" || id == orchestrator {
+			continue
+		}
+		unlock, err := w.lockAgent(ctx, id)
+		if err == nil {
+			_, err = w.unparkIfArchived(ctx, c, id)
+			unlock()
+		}
+		if err != nil {
+			failed = append(failed, fmt.Sprintf("%s (%v)", id, err))
+		}
+	}
+	if len(failed) == 0 {
+		return ""
+	}
+	return "\n\nNote: Intelligence could not unpark the following previously parked sub-agent(s): " +
+		strings.Join(failed, ", ") + ". Start a replacement if you still need them."
 }
 
 // unparkIfArchived refreshes a parked (archived) agent before sending a message so a resumed

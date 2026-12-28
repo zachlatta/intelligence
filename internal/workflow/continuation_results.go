@@ -202,11 +202,12 @@ func needsRestore(ctx context.Context, tx pgx.Tx, r run, lost []input) (bool, er
 	return stuck, err
 }
 
-// sendToOrchestrator queues text, after what r's orchestrator has not had (lost), and records lost
-// as carried by it. msg is the message with its delivery options. A stalled run that needsRestore gets
-// it by continue_email, which restores an archived agent and its workspace first; the run waits on
-// that command, so a failure or an expiry is followed (emailContinued) and never leaves it running
-// with no agent at work.
+// sendToOrchestrator queues msg, after what r's orchestrator has not had (lost), and records lost
+// as carried by it. msg has the text and its delivery options (AfterCommand, UnparkAgents and
+// Behavior), which it keeps either way. A stalled run that needsRestore gets it by continue_email,
+// which restores an archived agent and its workspace first; the run waits on that command, so a
+// failure or an expiry is followed (emailContinued) and never leaves it running with no agent at
+// work. The one difference: continue_email also goes when AfterCommand failed (fleet.Claim).
 func (e *Engine) sendToOrchestrator(ctx context.Context, tx pgx.Tx, r run, lost []input, msg hostclient.AgentArgs) (fleet.Command, error) {
 	restore, err := needsRestore(ctx, tx, r, lost)
 	if err != nil {
@@ -215,7 +216,8 @@ func (e *Engine) sendToOrchestrator(ctx context.Context, tx pgx.Tx, r run, lost 
 	msg.AgentID, msg.Text = r.Orchestrator, withRedelivery(lost, msg.Text)
 	kind, args := hostclient.SendMessageKind, any(msg)
 	if restore {
-		kind, args = hostclient.ContinueEmailKind, hostclient.ContinueEmailArgs{RunID: r.ID, AgentID: r.Orchestrator, AfterCommand: msg.AfterCommand, Text: msg.Text}
+		kind, args = hostclient.ContinueEmailKind, hostclient.ContinueEmailArgs{RunID: r.ID, AgentID: r.Orchestrator, Text: msg.Text,
+			AfterCommand: msg.AfterCommand, UnparkAgents: msg.UnparkAgents, Behavior: msg.Behavior}
 	}
 	raw, _ := json.Marshal(args)
 	c, err := e.enqueueAgentCmd(ctx, tx, r, kind, raw, replyTTL)
@@ -245,8 +247,8 @@ func (e *Engine) holdNotice(ctx context.Context, tx pgx.Tx, r run, kind, eventTe
 }
 
 // resumeRestored is Resume for a stalled run that needsRestore. Its orchestrator need not be
-// reported, but one that is must be idle.
-func (e *Engine) resumeRestored(ctx context.Context, tx pgx.Tx, r run, lost []input) error {
+// reported, but one that is must be idle. unpark are the sub-agents parked with it.
+func (e *Engine) resumeRestored(ctx context.Context, tx pgx.Tx, r run, lost []input, unpark []string) error {
 	d, err := e.fillModels(ctx, tx, r, r.Step)
 	if err != nil {
 		return err
@@ -260,7 +262,7 @@ func (e *Engine) resumeRestored(ctx context.Context, tx pgx.Tx, r run, lost []in
 		return credentialRefusal(err)
 	}
 	prompt := continueWorkflow + step + sameTurnReminder
-	msg := hostclient.AgentArgs{AgentID: r.Orchestrator, Text: prompt}
+	msg := hostclient.AgentArgs{AgentID: r.Orchestrator, UnparkAgents: unpark, Text: prompt}
 	if queued, err := e.wakeRun(ctx, tx, r, "", "", msg); err != nil || queued {
 		return err // a stalled run gave its place back: the queue sends it (sendResumePrompt)
 	}

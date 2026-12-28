@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -883,6 +884,128 @@ func TestAnswerThatCannotReachItsOrchestratorStallsTheRun(t *testing.T) {
 	onceInOrder(t, text, contStanding, contAnswer)
 	c.result(cmd, "succeeded")
 	c.settled("orch-1")
+}
+
+// An orchestrator that must be restored is sent the options its wake had: the sub-agents parked with
+// it, how the message treats a running turn, and the command it waits for.
+func TestRestoredOrchestratorKeepsItsWakeOptions(t *testing.T) {
+	t.Parallel()
+	stalled := func(t *testing.T) *continuation {
+		t.Helper()
+		c := newContinuation(t)
+		c.ask(false)
+		parked := false
+		for _, cmd := range c.claim() {
+			if cmd.Kind == hostclient.ParkAgentsKind {
+				parked = true
+				succeed(t, c.b, cmd, `{"workspaceId":"ws-1","agentId":"orch-1","archivedAgents":2,"parkedAgents":["orch-1","helper-1"]}`)
+			}
+		}
+		if !parked {
+			t.Fatal("the ask parked nobody")
+		}
+		c.report()
+		c.answer()
+		for range 3 { // the watchdog wakes it once more, then stalls the run
+			for _, cmd := range c.claim() {
+				if cmd.Kind == hostclient.SendMessageKind {
+					failCommand(t, c.b, cmd, "refresh parked agent orch-1: Workspace directory is missing")
+				} else {
+					succeed(t, c.b, cmd, `{}`)
+				}
+			}
+			for range 2 {
+				c.clock.Add(2 * time.Minute)
+				c.report()
+				if err := c.e.ReconcileStalls(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if got := runField(t, c.h, c.run, "status"); got != workflow.Stalled {
+			t.Fatalf("status = %v, want stalled", got)
+		}
+		return c
+	}
+	options := func(t *testing.T, cmd hostclient.Command) hostclient.ContinueEmailArgs {
+		t.Helper()
+		var a hostclient.ContinueEmailArgs
+		if err := json.Unmarshal(cmd.Args, &a); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(a.UnparkAgents, []string{"helper-1"}) {
+			t.Fatalf("unparkAgents = %v, want [helper-1]", a.UnparkAgents)
+		}
+		return a
+	}
+	resume := func(t *testing.T, c *continuation) {
+		t.Helper()
+		if err := c.e.Resume(t.Context(), c.h.acct.ID, c.run); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("with room", func(t *testing.T) {
+		t.Parallel()
+		c := stalled(t)
+		resume(t, c)
+		cmd, _ := c.resent()
+		if a := options(t, cmd); a.Behavior != "" || a.AfterCommand != nil {
+			t.Fatalf("Resume made up options: %+v", a)
+		}
+		// A restore that fails loses nothing: the next Resume has them too.
+		c.result(cmd, "not delivered")
+		resume(t, c)
+		cmd, text := c.resent()
+		options(t, cmd)
+		onceInOrder(t, text, contStanding, contAnswer)
+		c.result(cmd, "succeeded")
+		c.settled("orch-1")
+	})
+	for _, prior := range []string{hostclient.CommandSucceeded, hostclient.CommandFailed} {
+		t.Run("queued/"+prior, func(t *testing.T) {
+			t.Parallel()
+			c := stalled(t)
+			c.otherRun()
+			busy := hostclient.Agent{ID: "orch-9", WorkspaceID: "ws-9", Status: "running"}
+			c.report(busy)
+			c.capRuns(1)
+			resume(t, c)
+			if got := runField(t, c.h, c.run, "status"); got != workflow.Queued {
+				t.Fatalf("status = %v on a full host, want queued", got)
+			}
+			if got := runField(t, c.h, c.run, "resume_options->'unparkAgents'->>0"); got != "helper-1" {
+				t.Fatalf("queued helper = %v", got)
+			}
+			// Another wake can wait with the other two options as well.
+			var after string
+			if err := c.d.Owner.QueryRow(t.Context(), `INSERT INTO commands (host, kind, args, status, created_at, expires_at)
+				VALUES ('host-1', 'park_agents', '{"agentId":"orch-1"}', 'running', $1, $2) RETURNING id::text`, c.clock.Now(), c.clock.Now().Add(time.Hour)).Scan(&after); err != nil {
+				t.Fatal(err)
+			}
+			ownerExec(t, c.d, `UPDATE workflow_runs SET resume_options = resume_options || jsonb_build_object('behavior', 'queue', 'afterCommand', $2::text) WHERE id=$1`, c.run, after)
+			c.capRuns(5)
+			c.report(busy)
+			if err := c.e.StartQueued(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := runField(t, c.h, c.run, "resume_options"); got != nil {
+				t.Fatalf("admission left wake options: %v", got)
+			}
+			if cmds := c.claim(); len(cmds) != 0 {
+				t.Fatalf("sent before the command it waits for ended: %+v", cmds)
+			}
+			// A restore also goes on after a command that failed: it need not have worked.
+			ownerExec(t, c.d, `UPDATE commands SET status=$2, finished_at=$3 WHERE id=$1`, after, prior, c.clock.Now())
+			cmd, text := c.resent()
+			if a := options(t, cmd); a.Behavior != hostclient.Queue || a.AfterCommand == nil || *a.AfterCommand != after {
+				t.Fatalf("restore = %+v, want behavior queue after %s", a, after)
+			}
+			onceInOrder(t, text, contStanding, contAnswer)
+			c.result(cmd, "succeeded")
+			c.settled("orch-1")
+		})
+	}
 }
 
 // A continuation that no host ever took was not delivered: a new orchestrator starts.
