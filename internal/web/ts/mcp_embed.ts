@@ -95,6 +95,24 @@ function init(): void {
       ev.stopImmediatePropagation();
     }, true);
   } else if (inBots) {
+    if (rootEl.dataset.kind === "group") {
+      const retry = rootEl.querySelector<HTMLElement>("[data-retry]")?.dataset.retry;
+      if (retry) {
+        window.location.replace(retry);
+        return;
+      }
+      // Only apply the previous choices to the group this GET verified.
+      const previous = new URLSearchParams(window.location.hash.slice(1));
+      const error = document.getElementById("group-error");
+      if (error && previous.has("error")) {
+        error.textContent = previous.get("error");
+        error.hidden = false;
+        const selected = new Set(previous.getAll("selected"));
+        rootEl.querySelectorAll<HTMLInputElement>("input[name=selected]").forEach((box) => {
+          box.checked = selected.has(box.value);
+        });
+      }
+    }
     unlock();
   }
   document.querySelectorAll('[data-action="open"]').forEach((el) => el.addEventListener("click", (ev) => {
@@ -238,7 +256,9 @@ function init(): void {
 
   function postReady(): void {
     const msg: Record<string, unknown> = { type: "intelligence:embed-ready" };
-    if (rootEl?.dataset.kind === "group") {
+    if (document.getElementById("needs-proof")) {
+      msg.needsProof = true;
+    } else if (rootEl?.dataset.kind === "group") {
       msg.members = Array.from(document.querySelectorAll<HTMLInputElement>("input[name=selected]"), (input) => input.value + ":" + input.dataset.revision);
     }
     if (rootEl?.dataset.version) msg.version = rootEl.dataset.version;

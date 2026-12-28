@@ -219,7 +219,9 @@ func (s *waitingCardSeeder) submitPanel(t *testing.T, path, id, action string, f
 		}
 	}
 	rec := call(t, anon(s.Handler), "POST", "/embed/form/"+path+"/"+id+"/"+action, form.Encode(), headers, cookies...)
-	s.keepOnce(path, id, rec.Body.String())
+	if strings.Contains(rec.Body.String(), `name="once"`) {
+		t.Errorf("%s/%s: POST %d returned a form token", path, action, rec.Code)
+	}
 	if rec.Code != want || want == 303 && !strings.Contains(rec.Header().Get("Location"), "decided="+action) {
 		t.Errorf("%s/%s: status %d, want %d and the expected outcome", path, action, rec.Code, want)
 	}
@@ -477,23 +479,42 @@ func TestBotCardMCPIdentity(t *testing.T) {
 
 func TestBotCardGroupRefusal(t *testing.T) {
 	t.Parallel()
-	s := waitingCardServer(t)
-	s.Bot(t, "gardener", "Waters the beds.")
-	first, second := s.ChangeRole(t, "gardener"), s.ChangeRole(t, "gardener")
-	_, form := s.reviewPanel(t, "bot-groups", first)
-	empty := s.submitPanel(t, "bot-groups", first, "approve", form, http.StatusBadRequest)
-	if !strings.Contains(empty, "Select at least one bot") || strings.Count(empty, `name="selected"`) != 2 || strings.Contains(empty, " checked") {
-		t.Error("expected an explanation and both unchecked choices")
-	}
-	form["selected"] = []string{first, second}
-	rec := s.submitPanel(t, "bot-groups", first, "approve", form, 409)
-	if !strings.Contains(rec, "another request here changes the same bot") || !strings.Contains(rec, "Approve selected") || strings.Count(rec, `name="selected"`) != 2 {
-		t.Error("expected the refusal and both choices")
-	}
-	form["selected"] = []string{second}
-	s.submitPanel(t, "bot-groups", first, "approve", form, 303)
-	if s.SQL(t, "SELECT decided_at::text FROM workflow_proposals WHERE id=$1", first) != "" || s.Decided(t, webtest.WaitingCard{ID: second}) != "applied" {
-		t.Fatal("expected only the second change")
+	for _, tc := range []struct {
+		status  int
+		message string
+		checked int
+	}{
+		{400, "Select at least one bot", 0},
+		{409, "another request here changes the same bot", 2},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			s := waitingCardServer(t)
+			s.Bot(t, "gardener", "Waters the beds.")
+			first, second := s.ChangeRole(t, "gardener"), s.ChangeRole(t, "gardener")
+			const path = "bot-groups"
+			page, form := s.reviewPanel(t, path, first)
+			before := maps.Clone(s.once)
+			if tc.checked != 0 {
+				form["selected"] = []string{first, second}
+			}
+			body := s.submitPanel(t, path, first, "approve", form, tc.status)
+			if !strings.Contains(body, tc.message) || strings.Count(body, `name="selected"`) != 2 || strings.Count(body, " checked") != tc.checked {
+				t.Error("expected the refusal and the submitted choices")
+			}
+			getAgain := call(t, anon(s.Handler), "GET", page, "", nil, s.proofCookie(t))
+			s.keepOnce(path, first, getAgain.Body.String())
+			for _, action := range []string{"approve", "reject"} {
+				key := path + "/" + first + "/" + action
+				if getAgain.Code != 200 || s.once[key] == "" || s.once[key] == before[key] {
+					t.Errorf("no fresh %s token on the next GET", action)
+				}
+			}
+			form["selected"] = []string{second}
+			s.submitPanel(t, path, first, "approve", form, 303)
+			if s.SQL(t, "SELECT decided_at::text FROM workflow_proposals WHERE id=$1", first) != "" || s.Decided(t, webtest.WaitingCard{ID: second}) != "applied" {
+				t.Fatal("expected only the second change")
+			}
+		})
 	}
 }
 

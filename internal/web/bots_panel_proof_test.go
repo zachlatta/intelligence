@@ -318,6 +318,13 @@ func TestBotsPanelProofIsOfThePresentPassword(t *testing.T) {
 	if !ts.srv.panelProven(r, v) {
 		t.Fatal("a good cookie proves nothing")
 	}
+	for _, method := range []string{http.MethodPost, http.MethodHead} {
+		req := r.Clone(t.Context())
+		req.Method = method
+		if c := ts.srv.controls(req, v, "bot-groups", "group", "version", "approve"); len(c.once) != 0 {
+			t.Errorf("%s issued a form token", method)
+		}
+	}
 	v.passwordChanged = time.Now().Add(time.Second)
 	if ts.srv.panelProven(r, v) {
 		t.Error("a cookie older than the password still proves the browser")

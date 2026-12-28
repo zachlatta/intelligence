@@ -63,7 +63,7 @@ func TestBotChatMCPAppBrowserRunner(t *testing.T) {}
 					t.Fatalf("%v: %v\n%s", args, err, out)
 				}
 				for test, group := range map[string]string{
-					"TestBrowserNetworkChanged": web, "TestBotChatApprovalCardsBrowser": web,
+					"TestBrowserNetworkChanged": web, "TestBotChatApprovalCardsBrowser": browsers,
 					"TestDockerServiceIsConfined": runner, "TestSavedSetupOnDocker": runner,
 					"TestOldPageProbesUntilTheNewPageArrives": browsers, "TestOrdinary": "",
 					"TestAFailedBrowserTestSaysWhatItsServerDid": "", "TestBotChatMCPAppBrowserRunner": "",

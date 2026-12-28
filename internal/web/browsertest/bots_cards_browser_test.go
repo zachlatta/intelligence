@@ -897,6 +897,35 @@ func TestBotsPanelProofBrowser(t *testing.T) {
 	}
 }
 
+func TestBotChatWithoutPanelProofBrowser(t *testing.T) {
+	t.Parallel()
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	s := webtest.NewWaitingCards(t, func(url string) http.Handler {
+		h, _ := dbServerWithPublicURL(t, url, func(c *web.Config) { c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!") })
+		app := h.Handler
+		h.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/embed/") {
+				r.Header.Del("Cookie") // The chat is signed in, but its nested frame gets no cookies.
+			}
+			app.ServeHTTP(w, r)
+		})
+		return h
+	})
+	ids := s.BotGroup(t)
+	s.Show(t, s.Bot(t, "team", "Reviews changes."), []webtest.WaitingCard{{Kind: "bot_change", ID: ids[0]}})
+	for _, kind := range []string{"run", "schedule", "token", "signoff"} {
+		s.Show(t, s.Bot(t, kind, "Reviews requests."), []webtest.WaitingCard{s.Card(t, kind, "short", "")})
+	}
+	skipped, out, err := runner.Run(t.Context(), filepath.Join("testdata", "bot_panel_session_browser.py"), s.BaseURL, "someone", webtest.Password, ids[0], ids[1], "without-proof")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped {
+		t.Skip(out)
+	}
+	t.Log(strings.TrimSpace(out))
+}
+
 func TestBotChatGroupBrowser(t *testing.T) {
 	t.Parallel()
 	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}

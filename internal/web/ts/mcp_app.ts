@@ -902,7 +902,8 @@ function onEmbedMessage(raw: unknown): void {
       const d = state.details;
       const propMismatch = compactMode && t?.kind === "proposal" && d && typeof raw.revision === "number" && raw.revision > 0 && Number(d.revision) > 0 && raw.revision !== Number(d.revision);
       const schedMismatch = compactMode && t?.kind === "schedule" && d && typeof raw.version === "string" && raw.version !== "" && str(d.version_us) !== "" && raw.version.split(".")[0] !== str(d.version_us);
-      if (t?.embedUrl.includes("/bot-groups/") && d) {
+      // A read-only link has no checkboxes to compare with the group.
+      if (raw.needsProof !== true && t?.embedUrl.includes("/bot-groups/") && d) {
         const shown = parseGroupMembers(d).map((m) => m.proposalId + ":" + m.revision);
         if (!Array.isArray(raw.members) || shown.length < 2 || JSON.stringify(raw.members) !== JSON.stringify(shown)) {
           return refreshGroup(t);

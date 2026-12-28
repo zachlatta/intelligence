@@ -1518,6 +1518,23 @@ describe("mcp review app", () => {
       expect(document.querySelectorAll(".group-bot-row")).toHaveLength(3);
     });
 
+    test("a group without browser proof keeps its read-only panel, while changed membership renews it", async () => {
+      await show(() => request());
+      const frame = document.querySelector<HTMLIFrameElement>("iframe.embed-frame")!;
+      const says = (data: Record<string, unknown>) => env!.window.dispatchEvent(new MessageEvent("message", {
+        origin: ORIGIN, source: frame.contentWindow as unknown as Window, data,
+      }) as never);
+      const renewals = () => host!.sent.filter((m) => m.method === "intelligence/panel-activity" && m.params?.renew);
+      says({ type: "intelligence:embed-ready", needsProof: true });
+      says({ type: "intelligence:embed-height", height: 100 });
+      expect(renewals()).toHaveLength(0);
+      expect(frame.isConnected).toBe(true);
+      expect(frame.classList.contains("pending")).toBe(false);
+      says({ type: "intelligence:embed-ready", members: [] });
+      expect(renewals()).toHaveLength(1);
+      expect(frame.isConnected).toBe(false);
+    });
+
     test("every setting's old and new value is on the card at once", async () => {
       const turns = { key: "maxTurns", label: "Turns at once", effect: "", old: "1 (default)", new: "3", ownerOnly: false };
       await show(() => request({ bot_effects: [legacy, turns] }));

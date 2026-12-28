@@ -71,6 +71,7 @@ func (a *app) embedGroup(w http.ResponseWriter, r *http.Request) {
 	data := struct {
 		panelControls
 		ID, Token, Theme, Version, Decided, Error string
+		RetryURL                                  string
 		Selected                                  map[string]bool
 		Members                                   []workflow.BotChange
 	}{ID: id, Token: tok, Theme: normalizeEmbedTheme(args.Get("theme")), Version: version}
@@ -129,7 +130,11 @@ func (a *app) embedGroup(w http.ResponseWriter, r *http.Request) {
 			for _, m := range seen {
 				data.Selected[m.ID] = true
 			}
-			data.panelControls = a.controls(r, v, "bot-groups", id, version, "approve", "reject")
+			// Only the new GET can give the browser buttons. Keep the explanation
+			// and choices in the fragment so they stay out of the request.
+			data.panelControls = a.controls(r, v, "bot-groups", id, version)
+			data.RetryURL = embedRedirectURL("/embed/bot-groups/"+id, tok, data.Theme, url.Values{"version": {version}}) +
+				"#" + url.Values{"error": {ref.Msg}, "selected": args["selected"]}.Encode()
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(status)
 			_ = embedGroupTmpl.Execute(w, data)

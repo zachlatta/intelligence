@@ -1,11 +1,12 @@
 """A tab left open past expiry renews an idle panel. Signing out ends both GET and POST."""
 import json
+import os
 import re
 import sys
 from pathlib import Path
 
 try:
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
@@ -27,6 +28,39 @@ def session_cookie(origin, username, password):
     return {"name": name, "value": value, "url": origin}
 
 
+def without_proof(page, first):
+    page.add_init_script("""
+        window.renewals = 0;
+        addEventListener("message", ({data}) => {
+            if (data?.method === "intelligence/panel-activity" && data.params?.renew) window.renewals++;
+        });
+    """)
+    for slug in ("team", "run", "schedule", "token", "signoff"):
+        with page.expect_response(lambda r: "/embed/" in r.url and r.request.resource_type == "document"):
+            page.goto(base_url + "/bots/" + slug, wait_until="domcontentloaded")
+        review = page.locator(CARD).first.frame_locator("iframe.mcp-app-frame")
+        if slug == "team":
+            expect(review.locator(".group-bot-row")).to_have_count(2)
+        panel = review.frame_locator("iframe.embed-frame")
+        link = panel.get_by_role("link", name="Open in Intelligence")
+        link.wait_for()
+        original = link.element_handle()
+        page.wait_for_timeout(4000)  # past a status poll, and many immediate renewals
+        count = page.evaluate("window.renewals")
+        if out := os.getenv("PANEL_BROWSER_OUT"):
+            page.screenshot(path=f"{out}/{slug}.png")
+        assert count == 0, f"{slug}: {count} renewals without proof"
+        assert original.is_visible()
+        assert panel.locator("#needs-proof").is_visible()
+        assert panel.locator("button, form").count() == 0
+        target = link.get_attribute("href")
+        if slug == "team":
+            assert target == "/workflow-proposals/" + first
+        with page.context.expect_page() as opened:
+            link.tap()
+        opened.value.wait_for_url(base_url + target, wait_until="domcontentloaded")
+        opened.value.close()
+        print(f"{slug}: signed-in link opened, no controls, {count} renewals")
 
 
 def group_decision(page, mode, first, second):
@@ -44,16 +78,26 @@ def group_decision(page, mode, first, second):
         # Exercise the real app's renewal path with unchanged membership.
         before = nested.get_attribute("src")
         panel.locator("#embed").evaluate("() => parent.postMessage({type:'intelligence:embed-changed'}, '*')")
-        from playwright.sync_api import expect
         expect(nested).not_to_have_attribute("src", before)
         approve.wait_for()
         assert nested.get_attribute("src") != before
-        with page.expect_response(lambda r: "/embed/form/bot-groups/" in r.url) as refused:
-            approve.tap()
-        assert refused.value.status == 409
-        panel.get_by_text("another request here changes the same bot", exact=False).wait_for()
-        print("Renewed the same group and showed the refusal with choices")
     if mode in ("partial", "duplicate"):
+        empty = mode == "partial"
+        if empty:
+            for item in (first, second):
+                panel.locator(f'input[value="{item}"]').uncheck()
+        with page.expect_response(lambda r: "/embed/bot-groups/" in r.url and r.request.method == "GET") as fresh:
+            with page.expect_response(lambda r: "/embed/form/bot-groups/" in r.url) as refused:
+                approve.tap()
+            assert refused.value.status == (400 if empty else 409)
+            assert 'name="once"' not in refused.value.text()
+        assert fresh.value.status == 200
+        message = "Select at least one bot" if empty else "another request here changes the same bot"
+        panel.get_by_text(message, exact=False).wait_for()
+        for item in (first, second):
+            assert panel.locator(f'input[value="{item}"]').is_checked() != empty
+        print(f"After {refused.value.status}, the GET restored the explanation and choices")
+        panel.locator(f'input[value="{second}"]').check()
         panel.locator(f'input[value="{first}"]').uncheck()
     assert panel.locator(f'input[value="{second}"]').is_checked()
     approve.tap()
@@ -93,7 +137,10 @@ with sync_playwright() as p:
     ctx.add_cookies([session_cookie(base_url, username, password)])
     page = ctx.new_page()
     if len(sys.argv) > 6:
-        group_decision(page, sys.argv[6], selected, left)
+        if sys.argv[6] == "without-proof":
+            without_proof(page, selected)
+        else:
+            group_decision(page, sys.argv[6], selected, left)
         browser.close()
         sys.exit(0)
 

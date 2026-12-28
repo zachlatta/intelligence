@@ -26,8 +26,6 @@ type command struct {
 
 // TestHostSelectorsMatchDrivers checks these lists against the test sources.
 var webTests = []string{
-	"TestBotChatApprovalCardsBrowser", "TestBotChatMCPAppApprovalBrowser",
-	"TestBotChatSecretSignoffBrowser", "TestBotChatWaitingCardsBrowser",
 	"TestBrowserNetworkChanged", "TestBulkReplyBrowser", "TestCaptureAdmissionOverridesDemo",
 	"TestCaptureLowDiskQueueDemo", "TestCredentialsPageBrowser", "TestMCPAgentTokenBrowser",
 	"TestMCPAppBrowser", "TestMCPEmbedApprovalBrowser", "TestMCPScheduleApprovalBrowser",

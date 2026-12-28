@@ -192,7 +192,7 @@ func (a *app) controls(r *http.Request, v viewer, kind, item, revision string, d
 	if !c.Bots || len(decisions) == 0 {
 		return c
 	}
-	if !a.panelProven(r, v) {
+	if r.Method != http.MethodGet || !a.panelProven(r, v) {
 		c.NeedsProof = true
 		return c
 	}
