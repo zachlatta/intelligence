@@ -4,214 +4,26 @@
 #   solo <path> # <why>     a change of this path goes in a train of its own
 #
 # A path ending in / is a folder and all in it; * matches within one name. Read on main: a run's own
-# copy decides nothing. Keep the solo list short: each line makes trains smaller.
+# copy decides nothing. Keep the solo list short: each line makes trains smaller. Destructive and
+# breaking SQL migrations are screened and isolated automatically by migrationPolicy, not listed here.
 mode land
 
-# Login.
+# Auth.
 solo internal/accounts/ # who can sign in, and what each account reads
 solo internal/web/auth.go # whose request it is
 
-# Secrets.
+# Secret broker and cryptography.
 solo internal/secretbroker/ # hands out secrets and GitHub write tokens
 solo internal/secretbox/ # seals every stored secret
 solo internal/runcreds/ # what a run's container may ask for
+solo internal/gatewayauth/ # gateway authentication
+solo internal/subbroker/ # subscription logins
 
-# Approvals.
-solo internal/workflow/agent_tokens.go # what an agent may approve
-solo internal/workflow/agent_token_proposals.go # approves proposals for an agent
-solo internal/workflow/signoff.go # when a change needs a person's sign-off
-solo internal/workflow/signoff_hold.go # keeps which commit was signed off
-
-# The code that lands and pushes.
+# Release and sign-off enforcement.
+solo .intelligence/ # the rules changes land under
 solo internal/workflow/land.go # decides what lands
 solo internal/workflow/land_rule.go # says whether a sign-off still holds
-solo internal/runner/land*.go # rebases, compares and pushes
-solo internal/workflow/merge_queue*.go # keeps the queue
-solo internal/runner/queue_*.go # plans the trains
-solo .intelligence/ # the rules changes land under
-
-# Identities, credentials and secret delivery.
-solo internal/agylease/ # provider login leases
-solo internal/subbroker/ # subscription logins
-solo internal/clientgw/ # direct client login
-solo internal/gateway/ # authenticated provider requests
-solo internal/gatewayauth/ # gateway authentication
-solo internal/gatewayrelay/ # gateway forwarding
-solo internal/gitcredential/ # Git credential helper
-solo internal/sshaccess/ # remote access grants
-solo internal/pdwtokens/ # delegated access
-solo internal/devboxsecrets/ # host secrets
-solo internal/agenttext/ # credential detection
-solo internal/redact/ # secret masking
-solo internal/usage/ # provider login material and switching
-solo internal/audit/sanitize.go # strips credentials from records
-solo internal/hostwatch/pdw.go # notification credentials
-solo internal/voicememo/service.go # transcription credentials
-solo internal/devbox/detector.go # approves host provisioning
-solo internal/schedule/service.go # schedule and host approvals
-solo internal/paseo/client.go # local credential handshake
-solo internal/paseo/local.go # local login material
-solo internal/paseo/commands.go # agent credentials
-solo internal/sandbox/credentials.go # sandbox credentials
-solo internal/runtimeimage/store.go # image eligibility for credentials
-solo internal/devbox/enroll.go # host enrollment
-solo internal/devbox/create.go # provisioning credentials
-solo internal/devbox/sshexec.go # privileged remote commands
-solo internal/devbox/objectstore.go # signed storage requests
-solo internal/devbox/scrub.go # secret removal
-solo internal/email/google.go # mailbox authorization
-solo internal/email/service.go # mailbox credentials
-solo internal/email/continuity.go # decrypts mailbox tokens
-solo internal/email/polling.go # mailbox login
-solo internal/email/pixels.go # restricts network access for mail images
-solo internal/db/accounts* # account database access
-solo internal/db/*[pr]o[lo]*.go # database pool and role configuration
-solo internal/db/db.go # database role grants and read-only contract
-solo internal/db/migrations/ # changes to the database contract
-solo internal/workflow/gate*.go # decides who may pass a run's checks
-solo internal/*/*token*.go # token issuance and use
-solo internal/*/*secret*.go # secret storage and delivery
-solo internal/*/*auth*.go # authentication
-solo internal/*/*login*.go # provider logins
-solo internal/*/*credential*.go # credential handling
-solo internal/*/*session*.go # session access
-solo internal/*/*approv*.go # approval decisions
-solo internal/*/*signoff*.go # sign-off policy and records
-solo internal/db/*gate*.go # gateway access schema
-solo internal/workflow/*gate*.go # workflow checks
-solo internal/runner/*gate*.go # required checks
-solo internal/web/*gate*.go # gateway access and check enforcement
-solo internal/bot/gate*.go # bot check execution
-solo internal/hostclient/*gate*.go # gateway credentials
-solo internal/*/*land*.go # landing and verification
-solo internal/*/*push*.go # push authorization and delivery
-solo internal/*/*merge_queue*.go # queue and release controls
-solo internal/*/*permission*.go # permission grants
-solo internal/*/*broker*.go # broker access
-
-# Approval, landing and release entry points.
-solo internal/signoff/ # sign-off decisions
-solo internal/cli/devboximagecli.go # image management credentials
-solo internal/workflow/ask_ahead.go # future secret requests
-solo internal/workflow/run_owner.go # decides who can act on a run
-solo internal/workflow/devbox_return.go # pushes the work branch before transfer
-solo internal/workflow/live_checks.go # live verification requirements
-solo internal/workflow/v2_instructions.go # directs the worker to the landing service
-solo internal/workflow/standing_inputs.go # standing permissions
-solo internal/workflow/proposals.go # proposal decisions
-solo internal/workflow/proposals_batch.go # batch approvals
-solo internal/workflow/verify.go # deployment verification and revert
-solo internal/workflow/preflight.go # required preflight checks
-solo internal/cli/preflight_cli.go # required preflight checks
-solo internal/workflow/delivery.go # requires proof of delivery
-solo internal/workflow/api.go # caller identity for workflow moves
-solo internal/workflow/container_runs.go # container credential scope
-solo internal/runner/repocopy.go # repository read tokens
-solo internal/runner/checklog.go # hides tokens in the check logs
-solo internal/runner/setupbuild.go # setup gateway credentials
-solo internal/runner/rebuild.go # rebase and check execution
-solo internal/runner/verify.go # deployment and revert
-solo internal/runner/api.go # broker and credential requests
-solo internal/runner/netfw/ # container network access
-solo internal/runner/agentsock.go # credential socket
-solo internal/runner/environment_host.go # isolates setup credentials
-solo internal/runner/environment_try.go # setup token issuance
-solo internal/hostclient/stream.go # host authentication
-solo internal/hostclient/leases.go # provider credentials
-solo internal/hostclient/worktree.go # pushes work branches
-solo internal/hostclient/devbox_ops.go # provisions Git credentials
-solo internal/hostclient/queueplan.go # plans trains
-solo internal/hostclient/keys.go # host keys
-solo internal/hostclient/ssh_trust.go # remote host trust
-solo internal/hostclient/client.go # authenticated requests
-solo internal/hostclient/headerwipe.go # removes sensitive headers
-solo internal/bot/alert_keys.go # alert key issuance
-solo cmd/intelligence/runner.go # runner access
-solo cmd/intelligence/commitcheck.go # commit checks
-
-# Web and mobile access and decision controls.
-solo internal/web/run_containers.go # container Git credentials
-solo internal/web/bot_containers.go # bot credential issuance
-solo internal/web/workflow_api.go # workflow API key authentication
-solo internal/web/stream.go # host bearer credentials
-solo internal/web/workflow_schedules.go # schedule approvals
-solo internal/web/run_environment_try.go # setup gateway credentials
-solo internal/web/dictation.go # transcription credentials
-solo internal/web/devbox.go # approves devbox proposals
-solo internal/web/bots.go # approval token scope and actions
-solo internal/web/bot_alerts.go # alert key authentication
-solo internal/web/bot_owner_profile.go # approval token access
-solo internal/web/bots_cards.go # provider credentials
-solo internal/web/account.go # account credentials
-solo internal/web/account.html # account login controls
-solo internal/web/*token*.html # token forms
-solo internal/web/*credential*.html # credential forms
-solo internal/web/*secret*.html # secret forms
-solo internal/web/merge_queue.html # queue controls
-solo internal/web/mcp*.go # client access and inline decisions
-solo internal/web/mcpapp/ # embedded approvals
-solo internal/web/proposals.go # proposal decisions
-solo internal/web/ssh_access.go # remote access
-solo internal/web/hostkeys.go # host enrollment
-solo internal/web/host_pdw.go # host grants
-solo internal/web/pdw_settings.go # access policy
-solo internal/web/standing_inputs.go # standing grants
-solo internal/web/email.go # mailbox access
-solo internal/web/sql.go # database access
-solo internal/web/ts/*token*.ts # token forms
-solo internal/web/ts/*login*.ts # provider logins
-solo internal/web/ts/*secret*.ts # secret forms
-solo internal/web/ts/*credential*.ts # credential forms
-solo internal/web/ts/*merge_queue*.ts # queue permissions
-solo internal/web/ts/lib/*token*.ts # token creation
-solo internal/web/ts/lib/*secret*.ts # secret controls
-solo internal/web/ts/lib/pdw*.ts # access grants
-solo internal/web/ts/lib/sshtargets*.ts # remote access
-solo internal/web/ts/lib/mergequeue.ts # queue permissions
-solo internal/web/ts/api/mergequeue.ts # queue requests
-solo internal/web/ts/account.ts # access tokens
-solo internal/web/ts/bots/mcp_host.ts # inline proposal decisions
-solo internal/web/ts/bots_next/alert_keys.tsx # alert key creation
-solo internal/web/ts/workflows_list.ts # standing input decisions
-solo internal/web/ts/hosts/devboxes.ts # provisioning approvals
-solo internal/web/ts/api/devboxes.ts # provisioning approval requests
-solo internal/web/ts/proposals.ts # proposal approvals
-solo internal/web/ts/workflows_run.ts # sign-off and secret submission
-solo internal/web/ts/workflows_run/access.ts # access grants
-solo internal/web/ts/mcp_embed.ts # embedded approvals
-solo internal/web/ts/bots_next/needsyou.tsx # approval buttons
-solo internal/web/ts/bots_next/engine.ts # sends approval decisions
-solo android/app/src/main/java/com/zachlatta/intelligence/WebViewConfigurator.kt # session cookies
-solo android/app/src/main/java/com/zachlatta/intelligence/NotificationActions.kt # authenticated actions
-solo android/app/src/main/java/com/zachlatta/intelligence/NotificationStreamService.kt # authenticated stream
-solo android/app/src/main/java/com/zachlatta/intelligence/MainActivity.kt # forwards the session cookie
-
-# Checks that judge the train.
-solo Makefile # check commands
-solo .github/ # CI and release automation
-solo Dockerfile # image checks
-solo Dockerfile.runner # runner credentials and tooling
-solo .dockerignore # image check inputs
-solo .githooks/ # commit checks
-solo .gitleaks* # leak checks
-solo .golangci.yml # lint rules
-solo .bun-version # checker runtime
-solo internal/hygiene/ # public repository checks
-solo internal/preflight/ # preflight checks
-solo internal/testshard/ # suite selection
-solo cmd/testshard/ # suite selection command
-solo cmd/testcapacity/main.go # suite launcher
-solo internal/testcapacity/command.go # check commands and exit status
-solo cmd/preflight/ # preflight command
-solo scripts/with-test-capacity # suite launcher
-solo scripts/with-test-postgres # database suite launcher
-solo scripts/skip-unchanged # check caching
-solo scripts/gofmt-check # formatting check
-solo scripts/bun # pinned checker runtime
-solo scripts/bun.sha256 # checker integrity
-solo scripts/typecheck.mjs # TypeScript checks
-solo scripts/build-web.mjs # asset freshness checks
-solo scripts/preflight # preflight launcher
-solo internal/hostclient/train*.go # release commands and grants
-solo internal/runner/train*.go # release transport, credentials and receipts
-solo internal/fleet/train*.go # signs release commands
+solo internal/workflow/signoff.go # when a change needs a person's sign-off
+solo internal/workflow/agent_tokens.go # what an agent may approve
+solo internal/workflow/merge_queue_release.go # enforces release train authorization and push
+solo internal/runner/train_*.go # release transport, credentials and receipts

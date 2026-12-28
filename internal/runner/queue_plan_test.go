@@ -765,3 +765,52 @@ func TestThisRepositorysQueueFile(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanCapsTrainBatchSizeAtDefault(t *testing.T) {
+	t.Parallel()
+	if DefaultMaxBatch != 6 {
+		t.Fatalf("DefaultMaxBatch = %d, want 6", DefaultMaxBatch)
+	}
+	g := newPlanRig(t, nil)
+	for i := range 14 {
+		name := fmt.Sprintf("item-%02d.txt", i+1)
+		g.signed(name, map[string]string{name: fmt.Sprintf("%d\n", i+1)})
+	}
+	res := g.plan(nil)
+	if len(res.Trains) != planTrains {
+		t.Fatalf("got %d trains, want %d", len(res.Trains), planTrains)
+	}
+	wantCars(t, res, 0, 1, 2, 3, 4, 5, 6)
+	wantCars(t, res, 1, 7, 8, 9, 10, 11, 12)
+	for _, run := range []int{13, 14} {
+		if out := outcome(t, res, run); out.State != PlanLater {
+			t.Fatalf("change %d is %+v, want %s", run, out, PlanLater)
+		}
+	}
+}
+
+func TestPlanMaxBatchConfigurableAndBackfillsConflicts(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	g.signed("one", line(3, "one"))
+	g.signed("two", line(3, "conflict"))
+	g.signed("three", map[string]string{"three.txt": "3\n"})
+	g.signed("four", map[string]string{"four.txt": "4\n"})
+	g.signed("five", map[string]string{"login/five.go": "package login\n"})
+	g.signed("six", map[string]string{"six.txt": "6\n"})
+	g.signed("seven", map[string]string{"seven.txt": "7\n"})
+
+	res := g.plan(func(o *PlanOptions) { o.MaxBatch = 3 })
+	// Train 1 packs 3 clean non-solo changes (backfilling past conflict #2 and skipping solo #5).
+	wantCars(t, res, 0, 1, 3, 4)
+	// Train 2 starts with solo #5, which stays alone even though MaxBatch is 3.
+	wantCars(t, res, 1, 5)
+	if out := outcome(t, res, 2); out.State != PlanConflict {
+		t.Fatalf("change 2 is %+v, want conflict", out)
+	}
+	for _, run := range []int{6, 7} {
+		if out := outcome(t, res, run); out.State != PlanLater {
+			t.Fatalf("change %d is %+v, want %s", run, out, PlanLater)
+		}
+	}
+}

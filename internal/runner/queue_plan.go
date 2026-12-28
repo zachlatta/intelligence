@@ -31,6 +31,10 @@ const MaxChangeBundle = 50 << 20
 // planTrains is how many trains a plan puts together: the current one and the next, on top of it.
 const planTrains = 2
 
+// DefaultMaxBatch caps how many non-solo changes share a single train, keeping
+// O(B^2) conflict and O(log B) bisect cost flat while amortizing release work.
+const DefaultMaxBatch = 6
+
 // Where the plan puts a change.
 const (
 	PlanTrain     = "train"     // in one of the trains
@@ -192,11 +196,12 @@ type RebaseResult struct {
 type Rebaser func(ctx context.Context, env []string, dir, commit, onto string) (RebaseResult, error)
 
 type PlanOptions struct {
-	Dir    string   // where the host keeps its copies of repositories for the queue
-	Env    []string // Git's: fetching main uses the host's own login, as any fetch there does
-	Now    func() time.Time
-	Bundle func(ctx context.Context, id string) (string, error) // brings a bundle, as a file
-	Rebase Rebaser                                              // nil: rebaseChange
+	Dir      string   // where the host keeps its copies of repositories for the queue
+	Env      []string // Git's: fetching main uses the host's own login, as any fetch there does
+	Now      func() time.Time
+	Bundle   func(ctx context.Context, id string) (string, error) // brings a bundle, as a file
+	Rebase   Rebaser                                              // nil: rebaseChange
+	MaxBatch int                                                  // non-solo changes per train; <= 0 uses DefaultMaxBatch
 
 	fetch          func(context.Context, string, string) error
 	isolation      TrainIsolation
@@ -652,10 +657,21 @@ func badBundle(ctx context.Context, err error) bool {
 	return slices.ContainsFunc(bundleFaults, func(f string) bool { return strings.Contains(msg, f) })
 }
 
+func (p *planner) maxBatch() int {
+	if p.o.MaxBatch > 0 {
+		return p.o.MaxBatch
+	}
+	return DefaultMaxBatch
+}
+
 // assemble puts batch on onto, one change after the other: those that fit, and why the others do not.
 func (p *planner) assemble(ctx context.Context, onto string, batch []waiting) (cars, out []PlanOutcome, err error) {
 	touched := map[string][]string{} // file -> the runs in the train that change it
+	limit := p.maxBatch()
 	for _, w := range batch {
+		if len(cars) >= limit {
+			break
+		}
 		key := onto + " " + w.Sha
 		a, ok := p.tried[key]
 		if !ok {
