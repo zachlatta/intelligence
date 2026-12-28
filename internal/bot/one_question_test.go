@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/needshistory"
+	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -383,15 +384,41 @@ func TestASecondQuestionIsCountedThenPosted(t *testing.T) {
 	})
 }
 
+func questionFactsFixture(t *testing.T) *engineFixture {
+	t.Helper()
+	f, _, _ := ownerFixture(t)
+	f.e.liveFactsTimeout = 15 * time.Second                                // as in factsFixture
+	f.clock.Add(time.Now().UTC().Truncate(time.Second).Sub(f.clock.Now())) // the views ask Postgres for the time
+	return f
+}
+
+// These tests check how a question in three sources is counted. Read each in turn with its own
+// deadline. TestASlowLiveFactIsCutOff exercises all seven reads together under the turn's deadline.
+func (f *engineFixture) questionFacts() liveFacts {
+	facts := liveFacts{at: f.clock.Now()}
+	read := func(src *liveSource[liveItem], name, sql string) {
+		ctx, cancel := context.WithTimeout(f.ctx, f.e.liveFactsBudget())
+		defer cancel()
+		var wg sync.WaitGroup
+		readLive(ctx, f.e, &wg, make(chan struct{}, 1), name, src, func(q subbroker.Querier) ([]liveItem, error) {
+			return readLiveItems(ctx, q, sql, f.ann)
+		})
+		wg.Wait()
+	}
+	read(&facts.needs, "needs_you", liveNeedsSQL)
+	read(&facts.posts, "bot posts", livePostsSQL)
+	read(&facts.topics, "waiting topics", liveTopicsSQL)
+	return facts
+}
+
 // The primary bot's live facts have a topic's question once too, wherever it is: posted, behind the bot's open
 // decision, urgent there, or with the topic alone.
 func TestLiveFactsHaveATopicsQuestionOnce(t *testing.T) {
 	t.Parallel()
-	f, _, _ := ownerFixture(t)
-	f.clock.Add(time.Now().UTC().Truncate(time.Second).Sub(f.clock.Now())) // the views ask Postgres for the time
+	f := questionFactsFixture(t)
 	want := func(when string, total int, titles ...string) {
 		t.Helper()
-		got := f.e.readLiveFacts(f.ctx, f.ann).text(nil)
+		got := f.questionFacts().text(nil)
 		wantAll(t, when, got, append(titles, fmt.Sprintf("Needs the owner: %d\n", total))...)
 	}
 	_, turn, _ := f.question("alpha-bot", "Budget", "Spend 20?", "")
@@ -406,12 +433,12 @@ func TestLiveFactsHaveATopicsQuestionOnce(t *testing.T) {
 	f.ownerMain("beta-bot", false)
 	_, turn, _ = f.question("beta-bot", "Van", "Rent a van?", "")
 	f.says(turn, "Asked.")
-	want("of a bot with one chat for all", 4, "Van")
+	want("of a bot with one chat for all", 4, "Spend 20?", "Green or blue?", "Pipes", "Van")
 
 	// without the view, what the posts and topics have is each there once
 	f.breaks("VIEW", "needs_you")
-	got := f.e.readLiveFacts(f.ctx, f.ann).text(nil)
-	wantAll(t, "without the view", got, "Needs the owner: at least 4;", "Spend 20?", "Green or blue?", "Shut the water off?", "Van")
+	got := f.questionFacts().text(nil)
+	wantAll(t, "without the view", got, "Needs the owner: at least 4; needs_you not checked (read failed)\n", "Spend 20?", "Green or blue?", "Shut the water off?", "Van")
 }
 
 // Whatever ends a question in one place ends it in the other.
@@ -632,9 +659,7 @@ func atOnce(t *testing.T, fns ...func() error) {
 // The posts alone are not read: a topic's question that needs_you has as a decision is not there as a topic too.
 func TestLiveFactsWithoutThePostsHaveATopicsQuestionOnce(t *testing.T) {
 	t.Parallel()
-	f, _, _ := ownerFixture(t)
-	f.e.liveFactsTimeout = 15 * time.Second // as factsFixture: check the text even on a busy machine
-	f.clock.Add(time.Now().UTC().Truncate(time.Second).Sub(f.clock.Now()))
+	f := questionFactsFixture(t)
 	_, turn, _ := f.question("alpha-bot", "Budget", "Spend 20?", "")
 	f.says(turn, "Asked.")
 	f.ownerMain("beta-bot", false)
@@ -648,12 +673,13 @@ func TestLiveFactsWithoutThePostsHaveATopicsQuestionOnce(t *testing.T) {
 			t.Errorf("%s: it has %q:\n%s", when, not, got)
 		}
 	}
-	facts := f.e.readLiveFacts(f.ctx, f.ann)
+	facts := f.questionFacts()
+	check("all sources", facts, `"Budget"`, "Needs the owner: 2\n", `"Spend 20?"`, `"Van"`)
 	facts.posts.rows, facts.posts.why = nil, "timed out"
 	check("no posts", facts, `"Budget"`, "Needs the owner: at least 2; bot posts not checked (timed out)", `"Spend 20?"`, `"Van"`)
 	facts.needs.rows, facts.needs.why = nil, "timed out"
 	check("nor needs_you", facts, "", "Needs the owner: at least 2; needs_you not checked (timed out), bot posts not checked (timed out)", `"Budget"`, `"Van"`)
 
 	f.breaks("TABLE", "bot_owner_posts")
-	check("the read failed", f.e.readLiveFacts(f.ctx, f.ann), `"Budget"`, "Needs the owner: at least 2; bot posts not checked (read failed)", `"Spend 20?"`, `"Van"`)
+	check("the read failed", f.questionFacts(), `"Budget"`, "Needs the owner: at least 2; bot posts not checked (read failed)\n", `"Spend 20?"`, `"Van"`)
 }
