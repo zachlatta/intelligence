@@ -1,0 +1,8 @@
+{
+  "id": "still-open",
+  "released": "2026-12-28",
+  "title": "See which requests are still open",
+  "summary": "On the Bots page, Still open shows which bot has each request and what it’s waiting for. Tap a request to open the original message, or choose Never mind to dismiss it. Set for later shows when a bot plans to check back.",
+  "media": "still-open.png",
+  "mediaAlt": "The Bots page on a phone shows two requests awaiting replies and a scheduled check of ferry times under Set for later."
+}

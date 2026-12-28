@@ -10,6 +10,7 @@ import { NeedsYou } from "./needsyou";
 import { formatOfflineUpdated } from "./offline_cache";
 import { hitSpeaker, messageSearchQuery, MIN_MESSAGE_QUERY, parseSearchRow, snippetSegments, type MessageHit } from "./search";
 import { AnswerButton, Avatar, cx, Icon, IconButton, Link, Time, useApp, useEngine } from "./ui";
+import { StillOpen } from "./still_open";
 import { Views } from "./views";
 
 const SEARCH_DEBOUNCE_MS = 60;
@@ -141,6 +142,7 @@ export function Roster({ shown, hidden = false }: { shown: boolean; hidden?: boo
         {trimmed && hasBots && <div className="px-2.5 pb-1 pt-0.5 text-[12px] font-semibold text-muted">Bots</div>}
         {list(active)}
         {!roster.length && !trimmed && <p className="px-3 py-6 text-center text-muted">No bots yet. Tap <strong>+</strong> to make one.</p>}
+        {!trimmed && !noConnection && !hidden && hasBots && <StillOpen />}
         <Group name="Paused" bots={paused} open={trimmed !== ""}>{list(paused)}</Group>
         <Group name="Archived" bots={archived} open={trimmed !== ""}>{list(archived)}</Group>
         {trimmed && (
