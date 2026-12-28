@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -189,8 +190,22 @@ func keyFile(t *testing.T) string {
 	return p
 }
 
+// inProcess answers each request with its handler, with no network between them.
+type inProcess struct{ http.Handler }
+
+func (h inProcess) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	return rec.Result(), nil
+}
+
 // The server deletes old images after it has answered, so the command reads what became of each, and
 // says so of one that failed, is not done yet or cannot be read. None of that fails the activation.
+// The clock is synctest's, which passes only while the command waits to look again: however slow the
+// machine, each look is in time, and the whole wait of an image that is never finished takes none.
 func TestDevboxImageActivateReportsUnfinishedDeletions(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
@@ -204,15 +219,19 @@ func TestDevboxImageActivateReportsUnfinishedDeletions(t *testing.T) {
 	} {
 		f, srv := newFakeImageServer(t)
 		f.catalog = c.catalog
-		api := imageAPI{server: srv.URL, key: "ibk_test", client: srv.Client(), pruneWait: 30 * time.Millisecond, pruneEvery: 5 * time.Millisecond}
-		var out bytes.Buffer
-		if err := api.activateAndReport(t.Context(), "new-1", &out); err != nil {
-			t.Errorf("%s: %v", name, err)
-		}
-		for _, want := range append(c.want, "new-1 is the active devbox image") {
-			if !strings.Contains(out.String(), want) {
-				t.Errorf("%s: printed %q, want %q", name, out.String(), want)
+		// Not over the network: a wait for that would hold the clock still for good.
+		client := &http.Client{Transport: inProcess{srv.Config.Handler}}
+		synctest.Test(t, func(t *testing.T) {
+			api := imageAPI{server: srv.URL, key: "ibk_test", client: client, pruneWait: 15 * time.Second, pruneEvery: 500 * time.Millisecond}
+			var out bytes.Buffer
+			if err := api.activateAndReport(t.Context(), "new-1", &out); err != nil {
+				t.Errorf("%s: %v", name, err)
 			}
-		}
+			for _, want := range append(c.want, "new-1 is the active devbox image") {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("%s: printed %q, want %q", name, out.String(), want)
+				}
+			}
+		})
 	}
 }
