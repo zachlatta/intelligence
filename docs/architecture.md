@@ -363,6 +363,11 @@ The hierarchy is hosts > workspaces > agents:
   `bot_unread_messages` (those unread replies, one by one), `bot_message_senders` (who
   wrote each message: the owner, or a bot's or agent's name), `bot_message_search` (every message, with
   whether it is talk `between_bots`; the function `search_bot_messages` searches it), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`;
+  `bot_requests` (the state and carrier of each owner message) and `bot_request_removed_routines` (one-time routines
+  that were removed while they were for one), with the views `bot_request_facts` (linked work and endings),
+  `bot_pending_requests` (all that are open, which is `bot_open_requests` and `bot_requests_set_for_later` together),
+  `bot_unseen_request_drops` (drops the owner has not seen) and `bot_request_run_stops` (stopped runs and quiet
+  reasons): Bots, Still open, below;
   `bot_followups` (each bot's promises to come back to the owner: Bots, Kept promises, below); `comms_channels`, `comms_topics`, `comms_messages`, `comms_reactions`, `comms_reads` and
   `bot_comms_settings`, with the views `comms_topic_status`, `comms_channel_status` and
   `comms_message_refs` (Bots, Channels, below); `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.

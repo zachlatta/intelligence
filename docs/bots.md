@@ -497,7 +497,8 @@ it with **Only you and the bot in the main chat** in the bot's settings, `PUT /a
   title. Beside the post is what they asked, or, when that was an answer to a post or a word or three right after
   one, that post's title. For each run the bot started for them, Intelligence
   says once in the background that it ended (`bot_run_outcomes`; those started in one thread for one message are
-  one message when they end close together: once quiet for 15 seconds, at most a minute after the first). What else its runs need it for is below, *Runs wake their bot*.
+  one message when they end close together: once quiet for 15 seconds, at most a minute after the first). While the
+  request is open, a bot without `owner_main` hears it the same way. What else its runs need it for is below, *Runs wake their bot*.
 - *Nothing asked for ends without a word.* A goal the owner gave or asked for tells them, or the bot that
   handed it over, when it finishes, each time it pauses and when its bot stops it. When all the work on something they
   asked for is over, with no turn, goal, run or ask of it open, and 10 minutes later no post has told them,
@@ -956,7 +957,7 @@ turn settling asks for the next as soon as it is due:
   with steer (a send whose outcome is
   unknown fails the turn: a second agent would do its work twice); if it is gone, errored, closed (for
   a routine), launched with another environment or refuses it, a new agent starts there with the whole bot prompt and `INTELLIGENCE_BOT_ID`, `INTELLIGENCE_BOT_TURN_ID` and
-  `INTELLIGENCE_BOT_DIR` in its env. `intelligence bot reply|card|quiet|notify|file|done|fail` take the
+  `INTELLIGENCE_BOT_DIR` in its env. `intelligence bot reply|request|card|quiet|notify|file|done|fail` take the
   turn from `--turn`, else `$INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID`, else
   `$INTELLIGENCE_BOT_DIR/.turn`, else `$INTELLIGENCE_BOT_TURN_ID`, so an agent never acts as another's turn.
 - **How long a start took.** A `bot_turn_start`'s `commands.result` has `botStart`: the milliseconds
@@ -1300,7 +1301,7 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   kept for the turn), and reports its phases to `POST /api/v2/bot-turns/{id}/container`. The
   turn's end revokes it (`run_ended`). The secret broker refuses a bot turn's credential every
   route but PDW: no secrets, SSH or Git credential.
-- **Its routes.** The agent's `intelligence bot reply|card|quiet|check|notify|file|routine|done|fail|session|runs` go through the
+- **Its routes.** The agent's `intelligence bot reply|request|card|quiet|check|notify|file|routine|done|fail|session|runs` go through the
   container's agent socket (`/v2/bot-turns/{id}/...`, including `/v2/bot-turns/{id}/cards`), which serves only its own turn's and
   forwards them to `/api/bot-turns/{id}/...` with the container's run token
   (`X-Intelligence-Run-Token`, `X-Intelligence-Container`); every other socket route is 403. The
@@ -1415,6 +1416,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/turns/{tid}/retry` `{"resume"?}` | owner, token `launch`/`input` (`resume: true` also requires owner or `bot_edit`) | queue a turn that could not start again, or a message's turn that failed without a reply, in a new turn (409 for any other, or a second time); `resume: true` atomically resumes a paused bot first |
 | `POST /api/bots/{id}/turns/{tid}/limit` `{"minutes"}` | owner | 200 the turn, which may run so many minutes from when it began (15 to 240; 0: as its bot's turns may); 409 once it ended |
 | `POST /api/bots/{id}/turns/{tid}/dismiss` `{}` | owner | 200 the turn: its message, which the bot failed to answer, no longer needs the owner (`dismissed_at`); 409 for any other turn |
+| `POST /api/bots/{id}/requests/dismiss` `{"id", "seen"?}` | owner | 204: **Never mind** on the request of message `id`, or with `"seen": true` **Got it** on a drop (Still open, below); 404 for no such request, 409 when it has closed or is busy |
 | `POST /api/bots/{id}/alert-keys` `{"deviceName", "ttlDays"? or "expiresAt"?}` | owner only | 201 the device alert key, its `key` shown this once (90 days when neither is given, at most 365; Device alert keys, above) |
 | `POST /api/bots/{id}/alert-keys/{keyId}/revoke` `{}` | owner only | 200 `{"id", "revoked"}`; 404 when the bot has no such live key |
 | `POST /api/bot-alerts` `{"id", "title", "body"?, "urgency"}` | a device alert key (`ibak_`) only | 201 the alert recorded for the key's bot, 200 when `id` was sent before, 409 when the bot's notify policy or quiet hours hold it back, 429 with `Retry-After` past the key's limits (Device alert keys, above) |
@@ -1423,6 +1425,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/advise` `{"id", "revision", "verdict", "reason"}` or `{"id", "revision", "withdraw": true}` | the turn's host (primary bot only) | 200 the primary bot's one-line advice on an open proposal or permission (`workflow_prefills`, `source = 'primary_bot'`), recorded, replaced or withdrawn; 403 on its own request, 409 when it is closed or at another revision |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
 | `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` proxy for app-visible read-only tools (`query` for Intelligence via read-only `/api/sql`, or PDW tools verified as `readOnlyHint` + `visibility: ["app"]`) |
+| `POST /api/bot-turns/{id}/request` `{"id", "op": "done"\|"drop", "why"}` | the turn's host | 200 `{"id"}`: the request of message `id`, which the turn's bot carries, is closed (Still open, below); 404 when another bot carries it, 409 when it has closed, is busy or, for `done`, was sent again |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
 | `POST /api/bot-turns/{id}/checks` `{"ask", "requests"?, "access"?, "queue"?: {"repo", "mode"}}` | the turn's host | 201 a live check of what the turn is about to ask the owner about (Check before asking, above): `{"id", "needsOwner", "items", "ownerSaid", "questions"?, "next"}`; 404 a request that is not the account's |
 | `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?, "check"?}`, or `{"withdraw", "withdrawReason"?}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; `request` is the id of the proposal, permission request or run at its sign-off that a `decision` is about; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary, 1 urgent and 1 emergency a turn (429); `emergency` needs `allow_emergency_notices` (403) |
@@ -1531,7 +1534,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | `proposal` | a pending proposal outside its bot review period that is not stale or expired | **Approve** or **Not now** on the row for a plain run, after **Read** when the row cannot show all of it, and for a change to bots, always after **Read**; else **Open** |
   | `permission` | a request for an agent approval token | the same, for one run and at most 24 hours, only to answer, approve or refuse; else **Open** |
   | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`), or at a sign-off that a bot's open decision is about | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |
-  | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
+  | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too, a later message withdrawn with **Never mind** does not) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
   | `topic` | a topic of Channels that waits on the owner (`waiting_owner`), since a bot wrote `@owner` there, or its bots used up their turns and no primary bot can be told. The row has the question itself, whole, with the name of the bot that asked, whatever was said since; two questions are both in it | **Open**: the topic, where the owner's message or **Resolve** settles it. The bot that asked can withdraw it, and a bot can settle it with the owner's own later message |
 
   A row says who asks, what, on at most two lines, how long it has waited, and the primary bot's
@@ -1883,6 +1886,65 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   `?newer_than=<message id>` with the 50 messages after that one. `?work=<turn id>` answers with `work`,
   the lines of all that turn of the thread did (`steps`, as in `activity`, at most the last 500), and `ready`, and ends.
 
+**Still open** (`internal/bot/request_facts.go`, `request_stops.go`, `request_decisions.go`; `ts/bots_next/still_open.tsx`;
+migrations `..._bot_requests.sql` to `..._bot_request_failure_cards.sql`; the function
+`bot_request_facts_for` holds the rule of what ends a request). On `/bots`, below the active bots, see who carries each request, how long it has
+waited and what it waits for. Open the original message, run or goal there. **Never mind** withdraws
+the request. Any run or goal continues until you stop it separately.
+
+Each original owner message has one `bot_requests` row, including small talk. The message id stays
+the same when another bot takes over. A reply closes it once all linked work ends and the owner
+has its result. A turn must settle before its reply counts. An acknowledgment, a promise
+and the closing remark of the promising turn leave it open. If the bot joins another bot's
+question, it waits to hear the answer or withdrawal before it can finish the request.
+Stopping a turn, run or goal leaves the request in Still open. The list shows
+any work still going. If the last work ended because you stopped it, the list says so.
+There is no automatic retry or alert for that stop. Later failures still get their usual
+handling. A later answer can close the request. The bot can retry an unanswered failure
+automatically after ten minutes and only within 24 hours of the failure. After that,
+use **Retry** to try again yourself.
+If you send the same text again in the same thread after stopping it, the first request becomes
+`replaced` once its other work ends. Only leading and trailing spaces are ignored. The original
+row links to the next message through `replacement_message_id`. An answer to the original
+closes it as done only if it qualified before the repeat. A replacement is final.
+Archiving a bot leaves work at another live bot open and drops its remaining unanswered
+requests with a visible explanation. The initial
+seven-day history shows ongoing work and leaves undecided stops and archives as `unknown`.
+
+If you cancel a run, the bot hears once that you canceled it and should only restart
+it if you ask. This sends you no notice. Other run results tell the bot which request
+is still open. If the bot cancels its own run
+and deliberately keeps quiet with a reason, Still open shows that reason without alerting
+your phone. If a failed or otherwise interrupted run gets no answer, the usual recovery
+notice applies. Canceling a run yourself skips the retry.
+
+**Set for later** appears below Still open when a one-time routine is all that remains
+and the bot posted the result after the other work ended. A scheduling reply alone can
+just confirm the schedule. The bot can post the result and schedule a check in the same
+turn. A quiet check that schedules its successor keeps the result and shows the new time.
+These requests stay open but are left out of the ordinary count and prompt. A repeating
+schedule never holds a request open.
+
+If a check is paused, removed, fails or goes over an hour past its time without starting,
+the request returns to the ordinary list. Another check ending quietly cannot clear a missed
+check. The list change sends no alert.
+Reminders and their results keep their usual notifications. The final check finishes the
+request when it reports back or deliberately ends quietly. A gate that finds nothing to do
+within the hour counts as a quiet check. A failed or missing gate leaves the same hour to
+start the check. Never mind withdraws the request and leaves the routine alone.
+
+The turn prompt lists up to five other open requests carried by that bot, oldest first, with
+up to 40 characters of each message. Goal rounds omit requests linked to another goal.
+To close one explicitly use `intelligence bot request done --id <message number> --why <text>` or use `drop`
+in place of `done`. Both commands record `ended_by_kind = 'bot'` and the deciding turn's
+id in `ended_by_id`. The kind `answer` identifies an answer and `replaced` identifies a repeat.
+A drop appears with the next answer in the original bot's chat that can include the reason.
+If an answer goes out while the drop is being updated, or no answer follows, Still open shows
+**Dropped** and the reason until you choose **Got it** or read an answer that includes it.
+This sends no phone notice. The carrier's
+turn posts `{id, op, why}` to `/api/bot-turns/{id}/request`. Never mind posts `{id}` to
+`/api/bots/{id}/requests/dismiss` as the signed-in owner. Got it includes `"seen": true` on the same route.
+
 **Kept promises** (`internal/bot/followups.go`; migration `20261227T1956_bot_followups.sql`). A bot that
 tells the owner it will come back later says so to the server as well, with `intelligence bot reply --later <time>`
 (from now, as `45m` or `2h`, or an RFC 3339 time; from a minute to 30 days ahead; only in a turn that has a message of the
@@ -1894,6 +1956,8 @@ and to the reply that made it, one open for each message: a newer one about the 
   `goal` when a goal for it does, by its end, its pause or its question. The end of a run that the bot keeps to itself, a turn that fails,
   a goal that the owner paused or that another bot looks at first, and a run or a goal that goes on close nothing: the bot said when it would
   come back. Nor does the text that the turn which promised ends with, which is posted after its reply: a last remark is not what was promised.
+- *Stopped.* If the owner stops the turn that promised, the promise closes as `replaced`,
+  as it does when its request has closed by then in another way, such as **Never mind**. There is no reminder or alert for it. Canceling a separate run leaves the promise in place.
 - *Due.* With nothing by then, the bot is woken once (`woken_at`), told of the message and its promise. With `owner_main` that is a turn of
   its background, whose answer is posted in the main chat.
 - *Broken.* With still nothing 10 minutes later the owner gets one ordinary notice (`alerted_at`, `alerted`), which waits for the end of
@@ -2161,8 +2225,9 @@ grants, across turns, with no token to keep:
     their changes in one turn. If a turn of that thread is at work, it hears them as a follow-up.
   - *Never in the main chat.* With `owner_main` they go to the background, otherwise to a thread of their
     own, "Workflow runs". The owner gets no notice of it.
-  - *Not twice.* With `owner_main`, the end of a run that the bot started for something the owner asked is told
-    as the outcome of that (`bot_run_outcomes`) and not here; its asks and stalls are told here.
+  - *Not twice.* The end of a run that the bot started for something the owner asked is told as the outcome of
+    that (`bot_run_outcomes`) and not here, while that request is open; its asks and stalls are told here, and so
+    is its end once the request has closed or the owner stopped the turn that started it. A run that the owner canceled is told as an outcome only with `owner_main`.
     Each looks at the other's table, so turning the switch on or off tells nothing again. An outcome has a turn of its
     own, whose answer goes to the owner: when it comes at the same time as an ask of another run, that is two turns.
 
