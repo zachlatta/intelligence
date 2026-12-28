@@ -80,6 +80,33 @@ func TestReportWritesOnlyChanges(t *testing.T) {
 	check("")
 }
 
+// A deploy migrates while the server before it still takes reports, and a rollback keeps the schema.
+func TestReportToleratesColumnsAddedByALaterServer(t *testing.T) {
+	t.Parallel()
+	r := New(dbtest.New(t).Owner)
+	rep := full()
+	record(t, r, rep, t1)
+	// These views read whole rows, so a migration has to drop them to add a column.
+	if _, err := r.p.Exec(ctx, `DROP VIEW recorded_workspaces, recorded_agents CASCADE;
+		ALTER TABLE workspaces ADD COLUMN later text NOT NULL DEFAULT 'kept';
+		ALTER TABLE agents ADD COLUMN later text NOT NULL DEFAULT 'kept'`); err != nil {
+		t.Fatal(err)
+	}
+	r.p.Reset() // as after a rollback: connections that never saw the old layout
+	check := watchReportWrites(t, r)
+	record(t, r, rep, t1)
+	check("")
+	rep.Paseo.Workspaces[0].Name = "renamed"
+	rep.Paseo.Agents[0] = hostclient.Agent{ID: "a4", WorkspaceID: "w4"}
+	record(t, r, rep, t1)
+	check("DELETE a1, INSERT a4, INSERT w4, UPDATE w1")
+	var kept bool
+	if err := r.p.QueryRow(ctx, `SELECT (SELECT bool_and(later = 'kept') FROM workspaces)
+		AND (SELECT bool_and(later = 'kept') FROM agents)`).Scan(&kept); err != nil || !kept {
+		t.Fatalf("added columns kept = %v, %v", kept, err)
+	}
+}
+
 func TestReportKeepsFirstValidIDsAndUnlistedWorkspaces(t *testing.T) {
 	t.Parallel()
 	r := New(dbtest.New(t).Owner)

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/audit"
@@ -156,7 +155,7 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 			}
 		}
 		listed := map[string]bool{}
-		var wrows pgtype.FlatArray[pgtype.CompositeFields]
+		var wrows [][]any
 		for _, w := range ps.Workspaces {
 			if w.ID == "" || listed[w.ID] {
 				continue
@@ -166,7 +165,7 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 				w.Additions, w.Deletions, nullTime(w.CreatedAt), nullTime(w.ActivityAt), nullTime(w.LastUserMessageAt), w.ProjectRoot, nonNil(w.Tags)})
 		}
 		seen := map[string]bool{}
-		var arows pgtype.FlatArray[pgtype.CompositeFields]
+		var arows [][]any
 		for _, a := range ps.Agents {
 			if a.ID == "" || a.WorkspaceID == "" || seen[a.ID] {
 				continue
@@ -183,7 +182,22 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 		if err := keepBotAgents(ctx, tx, rep.Name, slices.Collect(maps.Keys(seen)), at); err != nil {
 			return err
 		}
-		if err := mergeReport(ctx, tx, rep.Name, wrows, arows, slices.Collect(maps.Keys(listed))); err != nil {
+		// Workspaces go in before the agents that move to them, and out after: removing one removes
+		// the agents still in it.
+		if err := mergeRows(ctx, tx, "workspaces", []string{"host", "id", "listed", "name", "kind", "status",
+			"directory", "project", "branch", "dirty", "additions", "deletions", "created_at", "activity_at",
+			"last_user_message_at", "project_root", "tags"}, wrows); err != nil {
+			return err
+		}
+		if err := mergeRows(ctx, tx, "agents", []string{"host", "id", "workspace_id", "parent_id", "title",
+			"provider", "model", "thinking", "status", "cwd", "requires_attention", "attention_reason", "created_at",
+			"updated_at", "last_user_message_at"}, arows); err != nil {
+			return err
+		}
+		if err := removeMissing(ctx, tx, "agents", rep.Name, slices.Collect(maps.Keys(seen))); err != nil {
+			return err
+		}
+		if err := removeMissing(ctx, tx, "workspaces", rep.Name, slices.Collect(maps.Keys(listed))); err != nil {
 			return err
 		}
 		// Capture newly reported workers now so their resource samples reduce reservations immediately.
@@ -500,6 +514,7 @@ func nullTime(t time.Time) *time.Time {
 	if t.IsZero() {
 		return nil
 	}
+	t = t.Truncate(time.Microsecond) // as pgx stores it; Postgres rounds one sent as text
 	return &t
 }
 
