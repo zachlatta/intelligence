@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -41,6 +42,9 @@ type serviceEngine struct {
 	refuse   func(ContainerSpec) error    // a run container does not start: why
 	envs     map[string]map[string]string // each run container's environment, as the host sees its paths
 	started  []ContainerSpec
+	ranArgs  [][]string // the runner's commands, each after its container
+	ranVars  [][]string // and the variables each came with
+	onRunner func(container string, args []string) (ExecResult, bool)
 }
 
 func (e *serviceEngine) note(s string) {
@@ -205,15 +209,11 @@ func (e *serviceEngine) RunService(_ context.Context, s ServiceSpec) error {
 }
 
 func (e *serviceEngine) Exec(ctx context.Context, container, user, _ string, argv []string) (ExecResult, error) {
-	if len(argv) > 2 && argv[0] == "intelligence" && argv[2] == "try-commit" {
-		e.mu.Lock()
-		env := e.envs[container]
-		e.mu.Unlock()
-		argv = slices.Clone(argv[1:])
-		argv[len(argv)-1] = filepath.Join(env[EnvIO], strings.TrimPrefix(argv[len(argv)-1], IODir+"/"))
-		var out bytes.Buffer
-		code := Main(ctx, argv[1:], func(k string) string { return env[k] }, &out, &out)
-		return ExecResult{ExitCode: code, Output: out.String()}, nil
+	if len(argv) > 3 && argv[0] == "sh" && strings.HasPrefix(argv[3], "intelligence-attempt-") {
+		return e.attempt(container, argv)
+	}
+	if i := slices.Index(argv, "runner"); i > 0 {
+		return e.runner(ctx, container, argv[:i-1], argv[i+1:])
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -223,6 +223,61 @@ func (e *serviceEngine) Exec(ctx context.Context, container, user, _ string, arg
 		return ExecResult{}, nil
 	}
 	return ExecResult{ExitCode: 2, Output: "no response"}, nil
+}
+
+// runner runs one of the runner's commands in container, with vars (`env K=V`) before it.
+func (e *serviceEngine) runner(ctx context.Context, container string, vars, args []string) (ExecResult, error) {
+	e.mu.Lock()
+	env := maps.Clone(e.envs[container])
+	c := append([]string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "TEST_IO=" + env[EnvIO]}, e.environ...)
+	hook := e.onRunner
+	e.ranArgs = append(e.ranArgs, append([]string{container}, args...))
+	e.ranVars = append(e.ranVars, vars)
+	e.mu.Unlock()
+	if hook != nil {
+		if res, ok := hook(container, args); ok {
+			return res, nil
+		}
+	}
+	for _, kv := range vars {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	args = slices.Clone(args)
+	for i, a := range args {
+		if strings.HasPrefix(a, IODir+"/") {
+			args[i] = filepath.Join(env[EnvIO], strings.TrimPrefix(a, IODir))
+		}
+	}
+	for k, v := range env {
+		c = append(c, k+"="+v)
+	}
+	var out bytes.Buffer
+	code := mainWith(ctx, args, func(k string) string { return env[k] }, c, &out, &out)
+	return ExecResult{ExitCode: code, Output: out.String()}, nil
+}
+
+// attempt is the scripts of a tracked attempt (attempt.go), which runs before its launch returns.
+func (e *serviceEngine) attempt(container string, argv []string) (ExecResult, error) {
+	if argv[3] != attemptArg0Launch {
+		return ExecResult{Output: "dead\n"}, nil
+	}
+	e.mu.Lock()
+	out := filepath.Join(e.envs[container][EnvIO], strings.TrimPrefix(argv[4], IODir))
+	e.mu.Unlock()
+	inner := argv[6:]
+	i := slices.Index(inner, "runner")
+	res, err := e.runner(context.Background(), container, inner[:i-1], inner[i+1:])
+	if err != nil {
+		return res, err
+	}
+	for name, body := range map[string]string{attemptPIDFile: "42\n", attemptLogFile: res.Output, attemptExitFile: strconv.Itoa(res.ExitCode) + "\n"} {
+		if err := os.WriteFile(filepath.Join(out, name), []byte(body), 0o600); err != nil {
+			return ExecResult{}, err
+		}
+	}
+	return ExecResult{}, nil
 }
 
 func (e *serviceEngine) Logs(context.Context, string) (string, error) {

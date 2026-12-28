@@ -166,6 +166,21 @@ var (
 		`AKIA[A-Z0-9]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY`)
 )
 
+// writtenCredentialRE is credentialRE for any text of a file, its comments too, where a word may hold what a
+// token starts with; and either end of a private key.
+var writtenCredentialRE = regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|` +
+	`\bAKIA[A-Z0-9]{16}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[A-Za-z0-9_-]{30,}|-----(BEGIN|END) [A-Z ]*PRIVATE KEY`)
+
+// credentialLine is the first line of src that holds a credential or a mark of a private key, 0 for none.
+func credentialLine(src string) int {
+	for i, line := range strings.Split(src, "\n") {
+		if writtenCredentialRE.MatchString(line) || agenttext.Validate(line) != nil {
+			return i + 1
+		}
+	}
+	return 0
+}
+
 func looksLikeCredential(v string) bool {
 	return credentialRE.MatchString(v) || agenttext.Validate(v) != nil
 }
@@ -250,6 +265,10 @@ func ParseEnvironment(src []byte) (Environment, error) {
 				return Environment{}, err
 			}
 		}
+	}
+	// The values' own errors name their key; this is of all that is written, comments too.
+	if n := credentialLine(string(src)); n != 0 {
+		return Environment{}, fmt.Errorf("line %d looks like a credential or a private key: this file holds no secrets, in its comments either", n)
 	}
 	if total := e.timeouts(); total > MaxEnvironmentTotal {
 		return Environment{}, fmt.Errorf("the ready, setup and check timeouts add up to %s, more than %s", total, MaxEnvironmentTotal)

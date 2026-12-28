@@ -274,7 +274,7 @@ func (b *setupBuild) packSource(ctx context.Context) error {
 			b.tracked[p] = true
 		}
 	}
-	_, err = writeTryCommit(ctx, g.env(), repo, b.branch, b.commit, filepath.Join(b.source, TryCommitDir))
+	_, err = writeTryCommit(ctx, g.env(), repo, b.branch, b.commit, "", filepath.Join(b.source, TryCommitDir))
 	return err
 }
 

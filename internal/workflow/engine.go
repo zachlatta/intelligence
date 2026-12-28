@@ -1649,6 +1649,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		return e.verifyCommandUpdated(ctx, c, res) // verify.go
 	}
 	if c.Kind == hostclient.RunContainerCheckpointKind {
+		if err := e.recordEnvironmentChange(ctx, c, res); err != nil { // signoff_environment.go
+			return err
+		}
 		// A V2 run's sign-off may wait on the change this checkpoint read.
 		handled, err := e.signoffChangeRead(ctx, c, res)
 		if handled && err == nil {

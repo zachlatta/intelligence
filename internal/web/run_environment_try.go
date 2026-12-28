@@ -15,21 +15,28 @@ import (
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/scheduler"
+	"github.com/zachlatta/intelligence/internal/signoff"
 )
 
 // Environment tries (README, Repository environments, Trying a file). A run's host calls these with
 // its host key and the run credential, which the run's container never holds: its agents ask the host
 // for a try and cannot say how one went.
 
-// tryReportMargin is how much longer than its limit a try stays booked, for its host to remove it
-// and say how it ended.
-const tryReportMargin = 5 * time.Minute
+const (
+	tryPurpose = "try" // run_environment_tries.purpose of an agent's own try
+	// tryReportMargin is how much longer than its limit a try stays booked, for its host to remove it
+	// and say how it ended.
+	tryReportMargin = 5 * time.Minute
+)
 
 // startEnvironmentTry is POST /api/v2/runs/{id}/environment/tries {"container_id", "generation",
 // "commit", "source"}: the run's host is about to try commit, whose environment file is source. It
 // records the try and books its memory, and answers {"id", "memory_mb", "cpus", "limit_seconds"};
 // {"no_room"} says why the host cannot take it now, and nothing is booked. A host runs one try of a
 // run at a time, so one still open is over.
+//
+// With "purpose" gate or land the host starts the environment again for that commit's checks, which may
+// take "checks_seconds" more. Only a commit that passed a try of this run with this very file has them (409).
 func (a *app) startEnvironmentTry(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -37,12 +44,23 @@ func (a *app) startEnvironmentTry(acct accounts.Account, host string) http.Handl
 			Generation  int    `json:"generation"`
 			Commit      string `json:"commit"`
 			Source      string `json:"source"`
+			Purpose     string `json:"purpose"`
+			Checks      int    `json:"checks_seconds"`
 		}
 		if !decodeJSON(w, r, &in) {
 			return
 		}
 		if !gitSHARE.MatchString(in.Commit) {
 			workflowMessage(w, http.StatusBadRequest, "want the full id of the commit to try")
+			return
+		}
+		if in.Purpose == "" {
+			in.Purpose = tryPurpose
+		}
+		checks := time.Duration(in.Checks) * time.Second
+		if (in.Purpose != tryPurpose && in.Purpose != "gate" && in.Purpose != "land") || in.Checks < 0 || checks > runner.MaxGateTotal ||
+			(in.Purpose == tryPurpose && in.Checks != 0) {
+			workflowMessage(w, http.StatusBadRequest, "want a purpose, try, gate or land, and how long its checks may take")
 			return
 		}
 		env, err := runner.ParseEnvironment([]byte(in.Source))
@@ -59,10 +77,18 @@ func (a *app) startEnvironmentTry(acct accounts.Account, host string) http.Handl
 			runCredentialError(w, runcreds.ErrStaleGeneration)
 			return
 		}
-		out := map[string]any{}
+		out, tried := map[string]any{}, in.Purpose == tryPurpose
 		err = pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
 			if err := placedContainerRun(r.Context(), tx, acct.ID, runID, host); err != nil {
 				return err
+			}
+			fingerprint := runner.EnvironmentFingerprint(in.Source)
+			if in.Purpose != tryPurpose {
+				if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM run_environment_tries
+					WHERE run_id = $1 AND commit_sha = $2 AND fingerprint = $3 AND purpose = 'try' AND result = 'passed')`,
+					runID, in.Commit, fingerprint).Scan(&tried); err != nil || !tried {
+					return err
+				}
 			}
 			now := a.now()
 			if _, err := tx.Exec(r.Context(), `UPDATE run_environment_tries SET result = 'interrupted', finished_at = $2, error = 'the host started another'
@@ -75,12 +101,12 @@ func (a *app) startEnvironmentTry(acct accounts.Account, host string) http.Handl
 				out["no_room"] = noRoom
 				return err
 			}
-			limit := runner.TryLimit(env)
+			limit := runner.TryLimit(env) + checks
 			var id string
 			if err := tx.QueryRow(r.Context(), `INSERT INTO run_environment_tries (run_id, account_id, host, container_id, generation, commit_sha,
-				fingerprint, mem, started_at, expires_at, source) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id::text`,
-				runID, acct.ID, host, in.ContainerID, in.Generation, in.Commit, runner.EnvironmentFingerprint(in.Source), own+services,
-				now, now.Add(limit+tryReportMargin), in.Source).Scan(&id); err != nil {
+				fingerprint, mem, started_at, expires_at, source, purpose) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id::text`,
+				runID, acct.ID, host, in.ContainerID, in.Generation, in.Commit, fingerprint, own+services,
+				now, now.Add(limit+tryReportMargin), in.Source, in.Purpose).Scan(&id); err != nil {
 				return err
 			}
 			out["id"], out["memory_mb"], out["cpus"], out["limit_seconds"] = id, own>>20, cpus, int64(limit/time.Second)
@@ -88,6 +114,10 @@ func (a *app) startEnvironmentTry(acct accounts.Account, host string) http.Handl
 		})
 		if err != nil {
 			runCredentialError(w, err)
+			return
+		}
+		if !tried {
+			workflowMessage(w, http.StatusConflict, runner.RunTheTryFirst+": this commit has no passing try with this file in this run")
 			return
 		}
 		writeJSON(w, out)
@@ -159,7 +189,9 @@ func (a *app) finishEnvironmentTry(_ accounts.Account, host string) http.Handler
 // passedEnvironmentTry is POST /api/v2/runs/{id}/environment/tries/passed {"container_id", "commit",
 // "land_request"}: for a land of commit, the "fingerprint" of the environment file that passed a
 // try of this run at exactly that commit ("" for none), and "revert" for a land that reverts a
-// failed deploy, which may put an earlier file back untried.
+// failed deploy, which may put an earlier file back untried. "signoff" is what the run's last sign-off
+// before it showed of the file: "needed" is false when no person signs the run's change, and "from" and
+// "to" name the change of it that was shown, both "" unless all of one was.
 func (a *app) passedEnvironmentTry(_ accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -181,13 +213,31 @@ func (a *app) passedEnvironmentTry(_ accounts.Account, host string) http.Handler
 		var out struct {
 			Fingerprint string `json:"fingerprint"`
 			Revert      bool   `json:"revert"`
+			Signoff     struct {
+				Needed bool   `json:"needed"`
+				From   string `json:"from"`
+				To     string `json:"to"`
+			} `json:"signoff"`
 		}
 		if err := a.cfg.DB.QueryRow(r.Context(), `SELECT coalesce((SELECT fingerprint FROM run_environment_tries
-				WHERE run_id = $1 AND commit_sha = $2 AND result = 'passed' ORDER BY started_at DESC LIMIT 1), ''),
+				WHERE run_id = $1 AND commit_sha = $2 AND purpose = 'try' AND result = 'passed' ORDER BY started_at DESC LIMIT 1), ''),
 			EXISTS (SELECT 1 FROM repo_land_requests WHERE id = $3 AND run_id = $1 AND sha = $2 AND kind = 'revert')`,
 			runID, in.Commit, in.LandRequest).Scan(&out.Fingerprint, &out.Revert); err != nil {
 			runCredentialError(w, err)
 			return
+		}
+		// A policy of none approves with nobody looking: it decides nothing here.
+		var from, to string
+		var shown bool
+		err := a.cfg.DB.QueryRow(r.Context(), `SELECT environment_state = 'changed' AND environment_full, environment_from, environment_fingerprint
+			FROM signoff_reviews WHERE run_id = $1 AND decision IN ('auto', 'human') AND NOT (decision = 'auto' AND policy = 'none')
+			ORDER BY id DESC LIMIT 1`, runID).Scan(&shown, &from, &to)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			runCredentialError(w, err)
+			return
+		}
+		if out.Signoff.Needed = err == nil; shown {
+			out.Signoff.From, out.Signoff.To = from, to
 		}
 		writeJSON(w, out)
 	}
@@ -224,7 +274,7 @@ func (a *app) startEnvironmentChecks(acct accounts.Account, host string) http.Ha
 				return err
 			}
 			err := tx.QueryRow(r.Context(), `SELECT t.source FROM run_environment_tries t JOIN workflow_runs r ON r.id = t.run_id
-				WHERE t.run_id = $1 AND t.commit_sha = $2 AND t.result = 'passed' AND r.without_environment
+				WHERE t.run_id = $1 AND t.commit_sha = $2 AND t.purpose = 'try' AND t.result = 'passed' AND r.without_environment
 				ORDER BY t.started_at DESC LIMIT 1`, runID, in.Commit).Scan(&out.Source)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
@@ -283,6 +333,7 @@ func (a *app) finishEnvironmentChecks(_ accounts.Account, host string) http.Hand
 // environmentTry is one try on its run's page.
 type environmentTry struct {
 	Commit, Fingerprint, Result, Error, Took string
+	For                                      string // gate or land: started again for its checks; "" for a try
 	Phases                                   []environmentPart
 	StartedAt                                time.Time
 }
@@ -299,7 +350,7 @@ func (t environmentTry) Badge() string {
 }
 
 func readEnvironmentTries(ctx context.Context, p *pgxpool.Pool, run string) ([]environmentTry, error) {
-	rows, err := p.Query(ctx, `SELECT commit_sha, fingerprint, result, error, phases, started_at,
+	rows, err := p.Query(ctx, `SELECT commit_sha, fingerprint, result, error, phases, started_at, CASE purpose WHEN 'try' THEN '' ELSE purpose END,
 			coalesce(extract(epoch FROM finished_at - started_at), 0)::float8
 		FROM run_environment_tries WHERE run_id = $1::uuid ORDER BY started_at DESC, id LIMIT 5`, run)
 	if err != nil {
@@ -309,7 +360,7 @@ func readEnvironmentTries(ctx context.Context, p *pgxpool.Pool, run string) ([]e
 		var t environmentTry
 		var phases []byte
 		var took float64
-		if err := row.Scan(&t.Commit, &t.Fingerprint, &t.Result, &t.Error, &phases, &t.StartedAt, &took); err != nil {
+		if err := row.Scan(&t.Commit, &t.Fingerprint, &t.Result, &t.Error, &phases, &t.StartedAt, &t.For, &took); err != nil {
 			return t, err
 		}
 		seconds := func(s float64) string { return humanDuration(time.Duration(s * float64(time.Second))) }
@@ -492,4 +543,17 @@ func (a *app) finishSetupBuild(acct accounts.Account, host string) http.HandlerF
 		}
 		writeJSON(w, map[string]string{"id": id, "result": in.Result})
 	}
+}
+
+// readSignoffEnvironment is what the sign-off a V2 run waits on knows of the change to the environment
+// file; nil for a run that is not at a sign-off its policy looked at.
+func readSignoffEnvironment(ctx context.Context, p *pgxpool.Pool, run string) (*signoff.EnvironmentChange, error) {
+	c := &signoff.EnvironmentChange{}
+	err := p.QueryRow(ctx, `SELECT s.environment_state, s.environment_reason, s.environment_fix, s.environment_change, s.environment_full, s.environment_scripts
+		FROM signoff_reviews s JOIN workflow_runs r ON r.id = s.run_id AND r.step = s.step
+		WHERE s.run_id = $1::uuid ORDER BY s.id DESC LIMIT 1`, run).Scan(&c.State, &c.Reason, &c.Fix, &c.Diff, &c.Full, &c.Scripts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return c, err
 }

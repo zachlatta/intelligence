@@ -131,7 +131,7 @@ const withoutEnvironmentText = "This run was started without its repository's en
 	"), so that it can repair the file: none of its services runs, its setup and check did not run, and none of its values is set."
 
 // withoutEnvironmentRule is what such a run's orchestrator is told.
-const withoutEnvironmentRule = withoutEnvironmentText + " A commit's checks, at a gate and at a land, get them once that commit passed `intelligence environment try`, and fail before that if they need them: try it before you enter a gate. " +
+const withoutEnvironmentRule = withoutEnvironmentText + " A commit that changes the file is checked, at a gate and at a land, in the setup it brings, apart from the run and only once that commit passed `intelligence environment try`: try it before you enter a gate. " +
 	"To repair the file: commit it, run `intelligence environment try` in the checkout until it passes, then land that commit. Tell every worker."
 
 // startContainerRunTx makes a V2 run of workflowID (definition d at version, with any per-run

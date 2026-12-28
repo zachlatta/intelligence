@@ -145,6 +145,9 @@ func (e *Engine) recordAskedChange(ctx context.Context, tx pgx.Tx, r run, askEve
 // approveChange records that approval event approved what r asked for on this visit to its sign-off
 // step, with no hold. A V2 run's policy approves the commit sha it read, with no ask.
 func (e *Engine) approveChange(ctx context.Context, tx pgx.Tx, r run, event int64, sha string) error {
+	if err := approvalWaits(ctx, tx, r); err != nil {
+		return err
+	}
 	ask, _, _, err := currentSignoffAsk(ctx, tx, r)
 	if err != nil {
 		return err

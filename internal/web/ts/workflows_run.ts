@@ -19,6 +19,8 @@ let sending = false;
 let refreshVersion = 0;
 let replyAttachments: ReturnType<NonNullable<typeof globalThis.imageAttachments>> | null = null;
 const drafts = new Map<string, string>();
+// Until the setup file's change is read an approval is refused: nothing done here offers one.
+const approvalWaits = (): boolean => $("#signoff-environment")?.dataset.state === "unread";
 
 async function post(path: string, body: unknown): Promise<void> {
   const res = await fetch(path, {
@@ -282,7 +284,7 @@ function bind(): void {
       err(e instanceof Error ? e.message : String(e));
     } finally {
       sending = send.disabled = reply.readOnly = false;
-      if (approveBtn) approveBtn.disabled = false;
+      if (approveBtn) approveBtn.disabled = approvalWaits();
       replyAttachments?.setDisabled(false);
     }
   };
@@ -403,9 +405,9 @@ function bind(): void {
       err(e instanceof Error ? e.message : String(e));
     } finally {
       sending = send.disabled = reply.readOnly = false;
-      if (approveBtn) approveBtn.disabled = false;
+      if (approveBtn) approveBtn.disabled = approvalWaits();
       if (storeBtn) storeBtn.disabled = false;
-      if (storeApproveBtn) storeApproveBtn.disabled = false;
+      if (storeApproveBtn) storeApproveBtn.disabled = approvalWaits();
       inputs.forEach((i) => {
         i.readOnly = false;
       });
@@ -445,6 +447,26 @@ function keepOpen(cur: Element, next: Element): void {
   });
 }
 
+// A question that stays on the page, with what is typed under it, still learns what the server has read of
+// the setup file since: what it says of the file, and whether an approval waits for it.
+function syncEnvironment(next: Document): void {
+  const cur = $("#signoff-environment");
+  const now = next.getElementById("signoff-environment");
+  const buttons = ["approve-signoff", "store-secrets-approve"].map((id) => ({
+    mine: document.getElementById(id) as HTMLButtonElement | null,
+    theirs: next.getElementById(id) as HTMLButtonElement | null,
+  }));
+  if (cur?.outerHTML !== now?.outerHTML) {
+    if (cur && now) cur.replaceWith(now);
+    else if (now) $("#note")?.after(now);
+    else cur?.remove();
+  }
+  if (sending) return; // the send in flight sets them when it ends
+  for (const { mine, theirs } of buttons) {
+    if (mine) mine.disabled = theirs ? theirs.disabled : approvalWaits();
+  }
+}
+
 // Keep the page current and retain drafts when the run switches between input and reply.
 async function refresh(all?: boolean): Promise<void> {
   if (sending && !all) return;
@@ -476,6 +498,7 @@ async function refresh(all?: boolean): Promise<void> {
       ($("#ask .card-head")?.innerHTML ?? "") === (next.querySelector("#ask .card-head")?.innerHTML ?? "");
     const keep =
       listening || (hasSecretInput && !all) || (sameAsk && !all) || (reply?.id === nextReply?.id && writing && !all);
+    if (keep && sameAsk) syncEnvironment(next);
     // run-side holds steps and run-secrets; a page without it (or a test's) has them alone
     for (const id of ["live", "run-side", "steps", "run-secrets"].concat(keep ? [] : ["ask"])) {
       const n = next.getElementById(id);

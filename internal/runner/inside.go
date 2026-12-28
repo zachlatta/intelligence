@@ -31,6 +31,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -206,6 +207,8 @@ type Config struct {
 	// Try makes this a try of the commit the host left in TryCommitDir (EnvTry): the start of a run
 	// up to its passed check, and no further.
 	Try bool
+	// TryChecks has the try's container wait, once it is ready, for the commit's checks (tryChecks).
+	TryChecks bool
 	// proof is the host's (EnvProofName), kept in memory only until finishEnvironment.
 	proof []byte
 
@@ -260,7 +263,7 @@ func CloneURL(raw string) (string, string, error) {
 // git as arguments.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	c := Config{RunID: getenv(EnvRunID), Repo: getenv(EnvRepo), Branch: getenv(EnvBranch), Base: getenv(EnvBase),
-		IO: getenv(EnvIO), Work: getenv(EnvWork), Paseo: getenv(EnvPaseo) != "off", PDW: getenv(EnvPDW) == "on", Environment: getenv(EnvEnvironment) == "on", Try: getenv(EnvTry) == "on", GitName: getenv(EnvGitName),
+		IO: getenv(EnvIO), Work: getenv(EnvWork), Paseo: getenv(EnvPaseo) != "off", PDW: getenv(EnvPDW) == "on", Environment: getenv(EnvEnvironment) == "on", Try: getenv(EnvTry) == "on" || getenv(EnvTry) == tryChecks, TryChecks: getenv(EnvTry) == tryChecks, GitName: getenv(EnvGitName),
 		GitEmail: getenv(EnvGitEmail), RuntimeEnv: getenv(EnvRuntimeEnv), SecretDir: getenv(EnvSecretDir), SavedCopy: getenv(EnvSavedCopy)}
 	if c.SecretDir == "" {
 		c.SecretDir = SecretDir
@@ -1279,6 +1282,9 @@ func Supervise(ctx context.Context, c *Config) error {
 	if c.Try {
 		st.Phase = PhaseReady
 		c.report(st)
+		if c.TryChecks {
+			<-ctx.Done()
+		}
 		return nil
 	}
 	home := filepath.Join(c.Work, ".paseo")
@@ -1339,16 +1345,28 @@ func Supervise(ctx context.Context, c *Config) error {
 	return nil
 }
 
+func gateReviewed(getenv func(string) string) []string {
+	if v := strings.TrimSpace(getenv(GateReviewedEnv)); v != "" {
+		return strings.Split(v, ",")
+	}
+	return nil
+}
+
 // Main is `intelligence runner [checkpoint [--out DIR]]`, with ctx ending on SIGTERM. It returns
 // the exit code.
 func Main(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	return mainWith(ctx, args, getenv, nil, stdout, stderr)
+}
+
+// mainWith is Main with environ in place of the process's own environment (tests), nil for that.
+func mainWith(ctx context.Context, args []string, getenv func(string) string, environ []string, stdout, stderr io.Writer) int {
 	c, err := ConfigFromEnv(getenv)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "intelligence runner: "+err.Error())
 		return 2
 	}
-	c.Stdout = stdout
-	for _, k := range []string{EnvCheckEnvironment, LandEnvironmentEnv} {
+	c.Stdout, c.Environ = stdout, environ
+	for _, k := range []string{EnvCheckEnvironment, LandEnvironmentEnv, LandChecksEnv, LandSignoffEnv} {
 		if v := getenv(k); v != "" {
 			c.Environ = withEnv(c.environ(), k+"="+v)
 		}
@@ -1391,25 +1409,50 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 		_, _ = fmt.Fprintln(stdout, head)
 		return 0
 	case args[0] == "try-commit":
+		var from string
+		if len(args) == 7 && args[3] == "--base" && shaRE.MatchString(args[4]) {
+			from, args = args[4], slices.Delete(slices.Clone(args), 3, 5)
+		}
 		if len(args) != 5 || args[1] != "--sha" || !shaRE.MatchString(args[2]) || args[3] != "--out" || !filepath.IsAbs(args[4]) {
-			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner try-commit --sha COMMIT_ID --out ABSOLUTE_DIR")
+			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner try-commit --sha COMMIT_ID [--base COMMIT_ID] --out ABSOLUTE_DIR")
 			return 2
 		}
-		if err := mainTryCommit(ctx, &c, args[2], filepath.Clean(args[4])); err != nil {
+		if err := mainTryCommit(ctx, &c, args[2], from, filepath.Clean(args[4])); err != nil {
 			_, _ = fmt.Fprintln(stderr, "intelligence runner try-commit: "+Redact(err.Error()))
 			return 1
 		}
+		return 0
+	case args[0] == "setup-change", args[0] == "checks":
+		a, ok := ownChecksArgs(args[1:])
+		var out []byte
+		switch {
+		case ok && args[0] == "setup-change":
+			var res setupChange
+			if res, err = mainSetupChange(ctx, &c, a["--sha"], a["--fetch"] != "", gateReviewed(getenv)); err == nil {
+				out, err = json.Marshal(res)
+			}
+		case ok && a["--base"] != "" && a["--packs"] != "" && a["--run"] != "":
+			var res ownChecks
+			if res, err = mainOwnChecks(ctx, &c, a["--sha"], a["--base"], a["--packs"], a["--run"]); err == nil {
+				out, err = res.fitted()
+			}
+		default:
+			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner setup-change --sha COMMIT_ID [--fetch] | "+
+				"checks --sha COMMIT_ID --base COMMIT_ID --packs ABSOLUTE_DIR --run gate|land")
+			return 2
+		}
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "intelligence runner "+args[0]+": "+Redact(err.Error()))
+			return 1
+		}
+		_, _ = fmt.Fprintln(stdout, string(out))
 		return 0
 	case args[0] == "gate":
 		if len(args) != 5 || args[1] != "--sha" || !shaRE.MatchString(args[2]) || args[3] != "--out" || !filepath.IsAbs(args[4]) {
 			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner gate --sha COMMIT_ID --out ABSOLUTE_DIR")
 			return 2
 		}
-		var reviewed []string
-		if v := strings.TrimSpace(getenv(GateReviewedEnv)); v != "" {
-			reviewed = strings.Split(v, ",")
-		}
-		res, err := mainGate(ctx, &c, args[2], filepath.Clean(args[4]), reviewed)
+		res, err := mainGate(ctx, &c, args[2], filepath.Clean(args[4]), gateReviewed(getenv))
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, "intelligence runner gate: "+Redact(err.Error()))
 			return 1
@@ -1452,7 +1495,7 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 		_, _ = fmt.Fprintln(stdout, string(b))
 		return 0
 	}
-	_, _ = fmt.Fprintln(stderr, "usage: intelligence runner [checkpoint [--out ABSOLUTE_DIR] | head | try-commit --sha COMMIT_ID --out ABSOLUTE_DIR | gate --sha COMMIT_ID --out ABSOLUTE_DIR | "+
+	_, _ = fmt.Fprintln(stderr, "usage: intelligence runner [checkpoint [--out ABSOLUTE_DIR] | head | try-commit --sha COMMIT_ID [--base COMMIT_ID] --out ABSOLUTE_DIR | setup-change --sha COMMIT_ID | checks --sha COMMIT_ID --base COMMIT_ID --packs ABSOLUTE_DIR --run KIND | gate --sha COMMIT_ID --out ABSOLUTE_DIR | "+
 		"land --sha COMMIT_ID [--attested COMMIT_ID] --out ABSOLUTE_DIR | verify --sha COMMIT_ID [--base COMMIT_ID] --out ABSOLUTE_DIR] "+
 		"(a V2 run container's entrypoint command)")
 	return 2

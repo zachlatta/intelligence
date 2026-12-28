@@ -35,6 +35,8 @@ const V2GateRule = "V2 gate attestations: leaving this gate (next, skip or done)
 	"Commit a rebase made in this gate before its review (a new commit needs the checks and a review again at it, so the reviewer reviews the final commit), " +
 	"but send any other fix back to the build step (intelligence workflow back --run {{run}} <build step id> --why '<what must change>') so every gate and the sign-off see it: " +
 	"a fix committed here passes this gate and is then refused at land. " +
+	"A commit that changes " + runner.EnvironmentFile + " is checked in the setup it brings, not the run's, and only once that very commit passed " +
+	"`intelligence environment try`: run it in the checkout before you enter the gate, and again after any new commit, a rebase too. " +
 	"A refused next says what is missing; while the checks run, carry on and try again in a few minutes."
 
 // V2SignoffRule is appended to each sign-off step of a V2 run: its policy decides the step.

@@ -74,6 +74,9 @@ type LandRequest struct {
 
 // Receipt states.
 const (
+	// landChecking: nothing of the land runs in the run's container yet, so nothing was pushed: its
+	// commit's checks may be running in the setup it brings (ownLandChecks). Delivered again, it starts anew.
+	landChecking = "checking"
 	landStarted  = "started"
 	landFinished = "finished"
 )
@@ -127,7 +130,7 @@ func readLandRecord(path string) (landRecord, error) {
 	switch {
 	case rec.Version != landRecordVersion:
 		return rec, fmt.Errorf("the receipt has version %d", rec.Version)
-	case rec.State != landStarted && rec.State != landFinished:
+	case rec.State != landChecking && rec.State != landStarted && rec.State != landFinished:
 		return rec, fmt.Errorf("the receipt has state %q", rec.State)
 	case rec.State == landFinished && (rec.Result == nil || rec.Result.Outcome == ""):
 		return rec, errors.New("the finished receipt has no result")
@@ -342,6 +345,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		}
 		return res
 	}
+	var setup ownLandSetup // of the land this delivery starts
 	finishOutcome := func(started time.Time, outcome attemptOutcome, replayed bool) LandResult {
 		removeAttemptToken(ioDir, dirName)
 		l, lerr := ReadLandResult(out)
@@ -371,7 +375,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		if l.Sha != q.Sha {
 			return uncertain(fmt.Sprintf("the runner reported landing %s, not %s", short(l.Sha), short(q.Sha)))
 		}
-		res := finish(started, checkLandResult(l))
+		res := finish(started, setup.explain(checkLandResult(l)))
 		if replayed && res.Receipt != nil {
 			res.Receipt.Replayed = true
 		}
@@ -424,7 +428,9 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		return finish(started, res), nil
 	}
 	rec, rerr := readLandRecord(path)
+	anew := rerr == nil && rec.Binding == b && rec.State == landChecking
 	switch {
+	case anew:
 	case rerr != nil && !errors.Is(rerr, os.ErrNotExist):
 		// A receipt it cannot read: a land may have run under it. Nothing runs again.
 		res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, Receipt: &b,
@@ -484,7 +490,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 			return finish(rec.StartedAt, res), nil
 		}
 	}
-	if q.Redelivery {
+	if q.Redelivery && !anew {
 		// No receipt, yet the server sent it before: the first delivery's receipt is gone (or it
 		// never reached this host, which nothing here can tell apart). Record that, run nothing.
 		removeAttemptToken(ioDir, dirName)
@@ -493,7 +499,22 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		return finish(now, lost("this host has no receipt of it", true)), nil
 	}
 	started := time.Now().UTC()
-	if err := writeLandRecord(path, landRecord{Binding: b, State: landStarted, StartedAt: started}); err != nil {
+	record := func(state string) error {
+		return writeLandRecord(path, landRecord{Binding: b, State: state, StartedAt: started})
+	}
+	if err := record(landChecking); err != nil {
+		return notRun("the host could not record the land's start: " + err.Error()), nil
+	}
+	// Whether the environment file it lands passed a try, and was shown at the sign-off: the server's
+	// record, not the container's word. Asked before there is a token or a service, so a refusal leaves none.
+	setup, err = m.ownLandChecks(ctx, r, q)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return LandResult{}, ctx.Err()
+		}
+		return finish(started, notRun(redactOutput(err.Error()))), nil
+	}
+	if err := record(landStarted); err != nil {
 		return notRun("the host could not record the land's start: " + err.Error()), nil
 	}
 	unlockKind, err := lockFile(ctx, attemptLockPath(r, attemptKindLand))
@@ -517,14 +538,11 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		}
 		return finish(started, notRun("stopping a prior land attempt: "+Redact(err.Error()))), nil
 	}
-	// Whether the environment file it lands passed a try: the server's record, not the container's word.
-	// Asked before there is a token or a service, so a refusal leaves none.
-	tried, err := m.api.triedEnvironment(ctx, r, q.Sha, q.RequestID)
-	if err != nil {
-		return finish(started, notRun("asking the server for the commit's environment try: "+Redact(err.Error()))), nil
-	}
-	env, hold, err := m.checkEnvironmentFor(ctx, r, q.Sha)
-	if err != nil {
+	var env []string
+	var hold *checkHold
+	if setup.own { // its checks ran elsewhere: what the runner still builds is the base branch's, in the run's setup
+		env = r.checkEnv()
+	} else if env, hold, err = m.checkEnvironmentFor(ctx, r, q.Sha); err != nil {
 		return finish(started, notRun("the environment of the land's checks: "+redactOutput(err.Error()))), nil
 	}
 	following := false
@@ -537,7 +555,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	// has no window to swap out the directory during the network round-trip.
 	var tokenBytes []byte
 	if strings.HasPrefix(r.st.Repo, "https://") {
-		g, err := m.api.deriveLandToken(ctx, r.st.Root, r.st.Container, LandTokenTTL)
+		g, err := m.api.deriveLandToken(ctx, r.currentRoot(), r.st.Container, LandTokenTTL)
 		if err != nil {
 			return finish(started, notRun("the land token: "+Redact(err.Error()))), nil
 		}
@@ -552,6 +570,12 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		approvalBytes, err = json.Marshal(q.Approval)
 		if err != nil {
 			return finish(started, notRun("the land's approval: "+err.Error())), nil
+		}
+	}
+	var checkedBytes []byte
+	if setup.checked != nil {
+		if checkedBytes, err = json.Marshal(setup.checked); err != nil {
+			return finish(started, notRun("the land's checks: "+err.Error())), nil
 		}
 	}
 	ioRoot, subRoot, dirInfo, err := prepareAttemptDir(ioDir, dirName)
@@ -583,6 +607,14 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 			return finish(started, notRun("the land's approval: "+err.Error())), nil
 		}
 	}
+	if len(checkedBytes) > 0 {
+		if err := writeRootFileAtomic(subRoot, LandChecksName, checkedBytes, 0o600); err != nil {
+			_ = subRoot.Remove(LandTokenName)
+			closeRoots()
+			cleanupAttempt(r, attemptKindLand, q.CommandID)
+			return finish(started, notRun("the land's checks: "+err.Error())), nil
+		}
+	}
 	if err := verifyAttemptDirUnchanged(ioRoot, dirName, dirInfo); err != nil {
 		_ = subRoot.Remove(LandTokenName)
 		closeRoots()
@@ -592,8 +624,14 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	closeRoots()
 	argv := []string{"intelligence", "runner", "land", "--sha", q.Sha}
 	var vars []string
-	if tried != "" {
-		vars = append(vars, LandEnvironmentEnv+"="+tried)
+	if setup.tried != "" {
+		vars = append(vars, LandEnvironmentEnv+"="+setup.tried)
+	}
+	if setup.shown != "" {
+		vars = append(vars, LandSignoffEnv+"="+setup.shown)
+	}
+	if len(checkedBytes) > 0 {
+		vars = append(vars, LandChecksEnv+"="+fileSum(checkedBytes))
 	}
 	if dl, ok := ctx.Deadline(); ok {
 		vars = append(vars, LandDeadlineEnv+"="+strconv.FormatInt(dl.Unix(), 10))

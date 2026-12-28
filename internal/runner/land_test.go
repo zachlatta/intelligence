@@ -314,14 +314,14 @@ func TestRunLandNeedsATryOfAChangedEnvironment(t *testing.T) {
 		}
 	}
 	sha := g.commit(g.clone, "add it", map[string]string{EnvironmentFile: one})
-	refused(sha, "no passing try of "+short(sha), nil)
+	refused(sha, RunTheTryFirst+": it changes "+EnvironmentFile+", and no passing try of "+short(sha), nil)
 	refused(sha, "is not the file that passed", tried(two))
 	// A replacement ref shows the runner another tree than the push would send.
 	tree := gitT(t, g.clone, "rev-parse", sha+"^{tree}")
 	gitT(t, g.clone, "replace", tree, gitT(t, g.clone, "rev-parse", sha+"~1^{tree}"))
 	refused(sha, "no passing try", nil)
 	gitT(t, g.clone, "replace", "-d", tree)
-	landed(sha, tried(one))
+	landed(sha, func(o *LandOptions) { tried(one)(o); o.Signoff, o.Checked = signoffNotNeeded, g.ownPassed(sha) })
 	// Someone else's change of the file is not this land's.
 	next := g.commit(g.clone, "other work", map[string]string{"a.txt": "a\n"})
 	g.moveMain("their file", map[string]string{EnvironmentFile: two})
@@ -339,7 +339,7 @@ func TestRunLandNeedsATryOfAChangedEnvironment(t *testing.T) {
 	gitT(t, g.clone, "reset", "-q", "--hard", "origin/main")
 	gitT(t, g.clone, "pull", "-q", "--rebase", "origin", "main")
 	gitT(t, g.clone, "rm", "-q", EnvironmentFile)
-	landed(g.commit(g.clone, "remove it", nil), nil)
+	landed(g.commit(g.clone, "remove it", nil), func(o *LandOptions) { o.Signoff = signoffNotNeeded })
 }
 
 // The base branch changes only a script the setup runs, and the file stays word for word: what the
@@ -365,7 +365,7 @@ func TestRunLandNeedsATryOfTheRebasedCommit(t *testing.T) {
 	if res := g.land(rebased, "", nil); res.Outcome != LandNotRun {
 		t.Fatalf("the rebased commit untried: %+v", res)
 	}
-	if res := g.land(rebased, "", tried); res.Outcome != LandLanded || g.remoteMain() != rebased {
+	if res := g.land(rebased, "", func(o *LandOptions) { tried(o); o.Signoff, o.Checked = signoffNotNeeded, g.ownPassed(rebased) }); res.Outcome != LandLanded || g.remoteMain() != rebased {
 		t.Fatalf("the rebased commit tried: %+v", res)
 	}
 }
@@ -385,7 +385,7 @@ func TestCoreWorktreeHidesNoEnvironment(t *testing.T) {
 	if found, err := findEnvironment(t.Context(), g.env(), g.clone, sha); err != nil || !found.Found || found.Source != file {
 		t.Fatalf("found %+v (%v)", found, err)
 	}
-	if tc, err := writeTryCommit(t.Context(), g.env(), g.clone, "main", sha, filepath.Join(t.TempDir(), "out")); err != nil || !tc.Environment.Found {
+	if tc, err := writeTryCommit(t.Context(), g.env(), g.clone, "main", sha, "", filepath.Join(t.TempDir(), "out")); err != nil || !tc.Environment.Found {
 		t.Fatalf("packed %+v (%v)", tc, err)
 	}
 }

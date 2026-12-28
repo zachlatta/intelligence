@@ -608,7 +608,7 @@ func TestATrysCloneIsTheCommit(t *testing.T) {
 	c := testConfig(t, repo)
 	c.Try, c.Environment = true, true
 	packed := filepath.Join(c.IO, TryCommitDir)
-	if _, err := writeTryCommit(t.Context(), gateEnv(t), src, "main", sha, packed); err != nil {
+	if _, err := writeTryCommit(t.Context(), gateEnv(t), src, "main", sha, "", packed); err != nil {
 		t.Fatal(err)
 	}
 	env, err := c.cleanGitEnv(t.TempDir())
@@ -664,7 +664,7 @@ func TestATryWithASavedCopyIsTheCommit(t *testing.T) {
 	if err != nil || !c.Try || c.SavedCopy != saved {
 		t.Fatalf("try %v, saved copy %q (%v)", c.Try, c.SavedCopy, err)
 	}
-	if _, err := writeTryCommit(t.Context(), gateEnv(t), src, "main", sha, filepath.Join(c.IO, TryCommitDir)); err != nil {
+	if _, err := writeTryCommit(t.Context(), gateEnv(t), src, "main", sha, "", filepath.Join(c.IO, TryCommitDir)); err != nil {
 		t.Fatal(err)
 	}
 	env, err := made.cleanGitEnv(t.TempDir())

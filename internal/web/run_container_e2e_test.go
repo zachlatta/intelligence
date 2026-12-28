@@ -184,6 +184,10 @@ func (f *fakeEngine) execRunnerDirect(ctx context.Context, s runner.ContainerSpe
 	env := f.hostEnv(s)
 	env["HOME"] = env[runner.EnvWork] + "/home"
 	// `env K=V ... intelligence runner ...`, as the host passes a gate its reviewed commits, a land its deadline, or check env vars.
+	argv = slices.Clone(argv)
+	if i := slices.Index(argv, runner.RunnerBinary); i >= 0 {
+		argv[i] = "intelligence" // by its path, where a setup ran before
+	}
 	if argv[0] == "env" && slices.Contains(argv, "intelligence") {
 		for argv = argv[1:]; argv[0] != "intelligence"; argv = argv[1:] {
 			k, v, _ := strings.Cut(argv[0], "=")

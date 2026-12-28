@@ -61,6 +61,9 @@ func (e *landEngine) Exec(ctx context.Context, _, _, _ string, argv []string) (E
 			return ExecResult{}, nil
 		}
 	}
+	if res, ok := ownNothing(argv, noEnvironmentFile); ok {
+		return res, nil
+	}
 	e.execs.Add(1)
 	out := ""
 	for i, a := range argv {

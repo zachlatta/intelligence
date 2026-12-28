@@ -138,6 +138,7 @@ printf '{"outcome":"verified","sha":"%%s"}\n' "$sha" > "$out/verify.json"
 		t.Fatal(err)
 	}
 	h.eng = &checksEngine{procEngine: h.procHost.eng}
+	h.eng.baseFile = EnvironmentFingerprint("version: 1\n" + tryService) // the one that passed the try
 	h.cfg.Server, h.cfg.Engine = hs.URL, h.eng
 	h.resume()
 	h.mu.Lock()

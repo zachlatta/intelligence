@@ -11,6 +11,8 @@
 .confirm { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
 .confirm .field { flex: 1 1 200px; }
 .confirm button { flex: 0 0 auto; }
+details.setup-change > summary { cursor: pointer; font-size: 12px; font-weight: 600; }
+.setup-change pre { padding: 6px 0; white-space: pre-wrap; }
 details.reply-instead > summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--i-muted); }
 details.reply-instead[open] > summary { margin-bottom: 6px; }
 /* What the agent wrote of a secret stands in a box of its own that says so, apart from what
@@ -76,12 +78,13 @@ label.check input { width: auto; margin: 2px 0 0; }
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if and .Compact .Decide .Secrets}}
   <p id="err" class="error" role="alert">{{.Error}}</p>
+  {{template "signoff-environment" .Review}}
   <form id="decide-form" class="decide" style="border-top:0;padding-top:0;" method="POST" action="/embed/form/signoffs/{{.RunID}}/reply" autocomplete="off">
     {{template "signoff-secrets-start" .}}
     <input id="approve-password" type="password" name="password" placeholder="Intelligence password to decide" aria-label="Your Intelligence password" autocomplete="current-password" required>
     <div class="compact-actions">
       <button type="button" data-action="not-now">Not now</button>
-      <button type="submit" class="primary" data-action="approve" formaction="/embed/form/signoffs/{{.RunID}}/approve">Approve</button>
+      <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled{{end}} formaction="/embed/form/signoffs/{{.RunID}}/approve">Approve</button>
     </div>
     <details class="reply-instead compact-more">
       <summary>Add a note, or send without approving</summary>
@@ -93,6 +96,7 @@ label.check input { width: auto; margin: 2px 0 0; }
   </form>
 {{else if and .Compact .Decide}}
   <p id="err" class="error" role="alert">{{.Error}}</p>
+  {{template "signoff-environment" .Review}}
   <form id="approve-form" class="decide" style="border-top:0;padding-top:0;" method="POST" action="/embed/form/signoffs/{{.RunID}}/approve" autocomplete="off">
     <input type="hidden" name="token" value="{{.Token}}">
     <input type="hidden" name="theme" value="{{.Theme}}">
@@ -101,7 +105,7 @@ label.check input { width: auto; margin: 2px 0 0; }
     <input id="approve-password" type="password" name="password" placeholder="Intelligence password to approve" aria-label="Your Intelligence password" autocomplete="current-password" required>
     <div class="compact-actions">
       <button type="button" data-action="not-now">Not now</button>
-      <button type="submit" class="primary" data-action="approve">Approve</button>
+      <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled{{end}}>Approve</button>
     </div>
   </form>
   <details class="reply-instead compact-more">
@@ -142,6 +146,7 @@ label.check input { width: auto; margin: 2px 0 0; }
     {{if .Reasons}}<div><span class="substance-op">Why it needs you</span><ul class="reasons">{{range .Reasons}}<li>{{.}}</li>{{end}}</ul></div>{{end}}
     {{if .Files}}<div><span class="substance-op">Changed files</span><ul class="files">{{range .Files}}<li>{{.Status}} {{.Path}}{{if .Binary}} (binary){{else}} +{{.Added}} −{{.Deleted}}{{end}}</li>{{end}}</ul>{{if .More}}<p class="muted">More than this changed: see it all in Intelligence.</p>{{end}}</div>{{end}}
     {{end}}
+    {{template "signoff-environment" .Review}}
   </section>
   {{if and .PendingSecrets (not .Decide)}}<p class="warn-box">It also waits on secrets of another ask ({{range $i, $n := .PendingSecrets}}{{if $i}}, {{end}}<bdi>{{$n}}</bdi>{{end}}). Answer it on its page in Intelligence.</p>{{end}}
   {{if .Decide}}
@@ -155,7 +160,7 @@ label.check input { width: auto; margin: 2px 0 0; }
       <input id="approve-password" type="password" name="password" autocomplete="current-password" required>
     </div>
     <div class="confirm">
-      <button type="submit" class="primary" data-action="approve" formaction="/embed/form/signoffs/{{.RunID}}/approve">Approve sign-off</button>
+      <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled{{end}} formaction="/embed/form/signoffs/{{.RunID}}/approve">Approve sign-off</button>
       <button type="submit" data-action="reply" formaction="/embed/form/signoffs/{{.RunID}}/reply">Send without approving</button>
     </div>
   </form>
@@ -170,7 +175,7 @@ label.check input { width: auto; margin: 2px 0 0; }
         <label for="approve-password">Your Intelligence password, to confirm it is you ({{.Username}})</label>
         <input id="approve-password" type="password" name="password" autocomplete="current-password" required>
       </div>
-      <button type="submit" class="primary" data-action="approve">Approve sign-off</button>
+      <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled{{end}}>Approve sign-off</button>
     </div>
   </form>
   <details class="reply-instead">
@@ -197,6 +202,13 @@ label.check input { width: auto; margin: 2px 0 0; }
 <script src="/embed/embed.js"></script>
 </body>
 </html>
+{{define "signoff-environment"}}{{with .}}{{with .Environment}}{{if .State}}<div data-setup-state="{{.State}}">
+  {{if eq .State "changed"}}<details class="setup-change" open><summary>Changes how the repository is set up</summary>{{if not .Full}}<p class="warn-box">Not shown in full: the change of this file is too long to show, so it cannot land from this sign-off.</p>{{end}}<pre class="files" data-environment-change>{{.Diff}}</pre></details>
+  {{else if eq .State "unchanged"}}<p class="muted">Setup file (.intelligence/environment.yaml): unchanged.</p>
+  {{else if eq .State "unread"}}<p class="warn-box">Setup file not read yet: Intelligence has not read whether this change changes .intelligence/environment.yaml, so you cannot approve it yet.{{if .Fix}} As the run has it: {{.Reason}}. Reply to send the run back to fix that: waiting does not help.{{else}} It reads it again by itself, a few times at most.{{with .Reason}} Why not yet: {{.}}.{{end}}{{end}}</p>
+  {{else if eq .State "unreadable"}}<p class="warn-box">Setup file could not be read: Intelligence tried several times and does not know whether this change changes .intelligence/environment.yaml. You can approve: if it does change it, it will not land from this sign-off.{{with .Reason}} Why: {{.}}.{{end}}</p>
+  {{else}}<p class="warn-box">Setup file not shown. {{with .Reason}}Why: {{.}}.{{else}}This sign-off was recorded before Intelligence read .intelligence/environment.yaml for one, so a change of it cannot land on an approval of this sign-off.{{end}}</p>{{end}}
+  {{with .Scripts}}<p class="muted">The commit also changes what the setup runs: {{range $i, $s := .}}{{if $i}}, {{end}}<span class="mono">{{$s}}</span>{{end}}.</p>{{end}}</div>{{end}}{{end}}{{end}}{{end}}
 {{define "signoff-secrets-start"}}<button type="submit" disabled hidden></button>{{/* Enter in a field presses a form's first submit button: this one, which does nothing, so only a click approves or sends */}}
     <input type="hidden" name="token" value="{{.Token}}">
     <input type="hidden" name="theme" value="{{.Theme}}">

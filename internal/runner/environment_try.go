@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -179,6 +180,10 @@ func (m *Manager) dropIdleTry(ctx context.Context, r *run) error {
 // envTry is one try: what it has said so far, for whoever asks, and how it ended.
 type envTry struct {
 	commit string
+	// attempt and command are, when it is no try but the checks of a commit in the setup it brings
+	// (withOwnSetup), the kind and id of the command they are for.
+	attempt, command string
+
 	cancel context.CancelFunc
 	done   chan struct{} // closed once it is over and removed, before its result is given
 
@@ -266,7 +271,9 @@ func (m *Manager) startTry(r *run, commit string) (*envTry, error) {
 	}
 	if t := r.tries.cur; t != nil {
 		switch {
-		case t.commit == commit && (!t.ended() || !t.wasHeard()):
+		case t.attempt != "" && !t.ended():
+			return nil, fmt.Errorf("the checks of %s are running in the setup it brings, and a run has one such container at a time: wait for them to end", short(t.commit))
+		case t.attempt == "" && t.commit == commit && (!t.ended() || !t.wasHeard()):
 			return t, nil
 		case !t.ended():
 			return nil, fmt.Errorf("a try of %s is running, and a run has one at a time: wait for it to end", short(t.commit))
@@ -298,41 +305,20 @@ func (m *Manager) runTry(ctx context.Context, r *run, t *envTry) TryResult {
 	if err := m.dropTry(pctx, r.dir); err != nil {
 		return refusedTry("an earlier try is not removed yet: %v", err)
 	}
-	name := "try-" + t.commit[:12]
-	packed := filepath.Join(r.dir, "io", name)
-	_ = os.RemoveAll(packed)
-	defer func() { _ = os.RemoveAll(packed) }()
-	res, err := m.cfg.Engine.Exec(pctx, r.st.Container, m.cfg.User, WorkDir,
-		[]string{"intelligence", "runner", "try-commit", "--sha", t.commit, "--out", filepath.Join(IODir, name)})
-	if err == nil && res.ExitCode != 0 {
-		err = errors.New(strings.TrimPrefix(strings.TrimSpace(lastLines(redactOutput(res.Output), maxFailureLines)), "intelligence runner try-commit: "))
-	}
+	packed, err := m.packTry(pctx, r, t.commit)
 	if err != nil {
 		return refusedTry("%v", err)
 	}
-	// From here on what the run's container wrote is copied, and it can change nothing of the copy.
-	ioRoot, err := os.OpenRoot(filepath.Join(r.dir, "io"))
-	if err != nil {
-		return refusedTry("%v", err)
-	}
-	defer func() { _ = ioRoot.Close() }()
-	var tc tryCommit
-	b, err := readRootRegularBounded(ioRoot, filepath.Join(name, tryCommitName), maxIOFile)
-	if err == nil {
-		err = json.Unmarshal([]byte(b), &tc)
-	}
-	if err != nil || tc.Commit != t.commit || !ValidBranch(tc.Base) {
-		return refusedTry("the run's container packed no commit to try")
-	}
-	e, err := tc.Environment.Environment()
+	defer packed.drop()
+	e, err := packed.Environment.Environment()
 	if err != nil {
 		return TryResult{Result: TryFailed, Error: failureText(err)}
 	}
 	if e == nil {
 		return refusedTry("%s has no %s: there is nothing to try", short(t.commit), EnvironmentFile)
 	}
-	t.source = tc.Environment.Source
-	booked, err := m.api.startTry(pctx, r, t.commit, t.source)
+	t.source = packed.Environment.Source
+	booked, err := m.api.startTry(pctx, r, t.commit, t.source, nil)
 	if err != nil {
 		return refusedTry("%v", err)
 	}
@@ -341,23 +327,11 @@ func (m *Manager) runTry(ctx context.Context, r *run, t *envTry) TryResult {
 	}
 	t.say("Trying %s, %s %s, in an empty container of the run's image (up to %s).", short(t.commit), EnvironmentFile,
 		EnvironmentFingerprint(t.source)[:12], seconds(booked.LimitSeconds))
-	out := m.tryIn(ctx, r, t, booked, func(file, to string) error {
-		return copyRootFile(ioRoot, filepath.Join(name, file), to)
-	})
+	out := m.tryIn(ctx, r, t, booked, packed.copyIn, nil)
 	t.began("", m.now())
 	out.Phases = t.phases
 	t.say("Removing its container and services.")
-	cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
-	defer ccancel()
-	if err := m.dropTryNow(cctx, r.dir); err != nil {
-		m.cfg.Logf("runner: run %s: %v", r.st.RunID, err) // the next heartbeat, try or removal tries again
-	}
-	if err := m.recordTry(cctx, r, booked.ID, out); err != nil {
-		m.cfg.Logf("runner: run %s: recording its environment try: %v", r.st.RunID, err)
-		if out.Result == TryPassed {
-			out.Result, out.Error = TryError, "it passed, but Intelligence could not record it, so it does not count: "+err.Error()
-		}
-	}
+	m.endTry(ctx, r, booked.ID, &out)
 	return out
 }
 
@@ -393,8 +367,8 @@ func (m *Manager) recordTry(ctx context.Context, r *run, id string, out TryResul
 }
 
 // tryIn makes the try's container and follows it to its end. copyIn copies one packed file of the
-// commit.
-func (m *Manager) tryIn(ctx context.Context, r *run, t *envTry, booked tryBooking, copyIn func(name, to string) error) TryResult {
+// commit. with, nil for a try, is what the container is for once its environment is ready.
+func (m *Manager) tryIn(ctx context.Context, r *run, t *envTry, booked tryBooking, copyIn func(name, to string) error, with func(ctx context.Context, tr *run) error) TryResult {
 	lctx, cancel := context.WithTimeout(ctx, booked.limit())
 	defer cancel()
 	spec := trySpec{dir: r.dir, image: r.st.Image, repo: r.st.Repo, branch: r.st.Branch, base: r.st.Base, copyIn: copyIn,
@@ -403,6 +377,16 @@ func (m *Manager) tryIn(ctx context.Context, r *run, t *envTry, booked tryBookin
 	if err == nil {
 		stop := m.keepTryOnline(lctx, r, tr)
 		_, err = m.waitReady(lctx, tr)
+		if err == nil && with != nil {
+			if err = with(lctx, tr); err != nil && ctx.Err() == nil {
+				stop()
+				// The environment did start: this says nothing about the file.
+				if lctx.Err() != nil {
+					err = errors.New("they were stopped at their limit, " + seconds(booked.LimitSeconds) + " in all")
+				}
+				return TryResult{Result: TryError, Error: redactOutput(err.Error())}
+			}
+		}
 		stop()
 	}
 	switch {
@@ -453,7 +437,7 @@ func (m *Manager) makeTry(ctx context.Context, spec trySpec, t *envTry, booked t
 			return nil, err
 		}
 	}
-	for _, f := range []string{tryCommitName, tryHistoryName, tryFilesName} {
+	for _, f := range tryCommitFiles {
 		if err := spec.copyIn(f, filepath.Join(commit, f)); err != nil {
 			return nil, fmt.Errorf("copying the commit: %w", err)
 		}
@@ -470,6 +454,9 @@ func (m *Manager) makeTry(ctx context.Context, spec trySpec, t *envTry, booked t
 	}
 	env := m.runnerEnv(tr.st)
 	env[EnvPaseo], env[EnvEnvironment], env[EnvTry] = "off", "on", "on"
+	if t.attempt != "" {
+		env[EnvTry] = tryChecks
+	}
 	cs, err := m.containerSpec(tr, env, booked.limit(), booked.CPUs, booked.MemoryMB, 0)
 	if err != nil {
 		return nil, err
@@ -551,14 +538,14 @@ func failureText(err error) string {
 	return redactOutput(strings.TrimPrefix(strings.TrimPrefix(err.Error(), containerFailed), environmentMark))
 }
 
-// copyRootFile copies the regular file name of root to the new file to.
-func copyRootFile(root *os.Root, name, to string) error {
+// copyRootFile copies the regular file name of root to the new file create makes.
+func copyRootFile(root *os.Root, name string, create func() (*os.File, error)) error {
 	from, err := openRootRegular(root, name)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = from.Close() }()
-	f, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := create()
 	if err != nil {
 		return err
 	}
@@ -626,11 +613,13 @@ type tryBooking struct {
 
 func (b tryBooking) limit() time.Duration { return time.Duration(b.LimitSeconds) * time.Second }
 
-// startTry records r's try of commit, whose environment file is source, and books its memory.
-func (a api) startTry(ctx context.Context, r *run, commit, source string) (tryBooking, error) {
+// startTry records r's try of commit, whose environment file is source, and books its memory. more is
+// what the request says of a container for checks.
+func (a api) startTry(ctx context.Context, r *run, commit, source string, more map[string]any) (tryBooking, error) {
 	var out tryBooking
-	err := a.post(ctx, r.st.owner()+"/environment/tries", r.currentRoot(), map[string]any{"container_id": r.st.Container,
-		"generation": r.st.Generation, "commit": commit, "source": source}, &out)
+	in := map[string]any{"container_id": r.st.Container, "generation": r.st.Generation, "commit": commit, "source": source}
+	maps.Copy(in, more)
+	err := a.post(ctx, r.st.owner()+"/environment/tries", r.currentRoot(), in, &out)
 	if err == nil && out.NoRoom == "" && (!runIDRE.MatchString(out.ID) || out.LimitSeconds <= 0) {
 		err = errors.New("the server booked no try")
 	}
@@ -656,20 +645,34 @@ func (a api) finishTry(ctx context.Context, r *run, id string, res TryResult) er
 }
 
 // triedEnvironment is what a land of commit under request may land of the environment file: the
-// fingerprint of the one that passed a try at it, "" for none, or landAnyEnvironment.
-func (a api) triedEnvironment(ctx context.Context, r *run, commit string, request int64) (string, error) {
+// fingerprint of the one that passed a try at it, "" for none, or landAnyEnvironment. shown is the change
+// of it that the run's sign-off showed (LandSignoffEnv), "" when the server does not say.
+func (a api) triedEnvironment(ctx context.Context, r *run, commit string, request int64) (tried, shown string, err error) {
 	var out struct {
 		Fingerprint string `json:"fingerprint"`
 		Revert      bool   `json:"revert"`
+		Signoff     *struct {
+			Needed bool   `json:"needed"`
+			From   string `json:"from"`
+			To     string `json:"to"`
+		} `json:"signoff"`
 	}
-	err := a.post(ctx, r.st.owner()+"/environment/tries/passed", r.currentRoot(), map[string]any{"container_id": r.st.Container,
+	err = a.post(ctx, r.st.owner()+"/environment/tries/passed", r.currentRoot(), map[string]any{"container_id": r.st.Container,
 		"commit": commit, "land_request": request}, &out)
-	var ae *APIError
-	if out.Revert || (errors.As(err, &ae) && ae.Status == http.StatusNotFound) { // a server from before tries records none
-		return landAnyEnvironment, nil
+	if out.Revert || oldTryServer(err) {
+		return landAnyEnvironment, signoffNotNeeded, nil
 	}
 	if err == nil && out.Fingerprint != "" && !sha256RE.MatchString(out.Fingerprint) {
 		err = errors.New("the server's answer is no fingerprint")
 	}
-	return out.Fingerprint, err
+	switch s := out.Signoff; {
+	case s == nil:
+	case !s.Needed:
+		shown = signoffNotNeeded
+	case s.To == "":
+		shown = signoffShowedNone
+	default:
+		shown = environmentStep(s.From, s.To)
+	}
+	return out.Fingerprint, shown, err
 }

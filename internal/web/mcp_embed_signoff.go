@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/signoff"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -81,6 +82,11 @@ type embedSignoffPageData struct {
 	OptionalSecrets             bool
 	SecretsConfigured           bool
 	Review                      *workflow.SignoffReview
+}
+
+// SetupUnread is whether an approval waits until the setup file's change has been read.
+func (d embedSignoffPageData) SetupUnread() bool {
+	return d.Review != nil && d.Review.Environment.State == signoff.EnvironmentUnread
 }
 
 func signoffKindText(kind string) string {

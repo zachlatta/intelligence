@@ -104,6 +104,8 @@ func reviewChange(ctx context.Context, env, ienv []string, repo, ref, head, base
 		hold = overlap(ctx, env, ienv, repo, ref, from, baseCommit, d)
 	}
 	d.Hold = hold
+	// Of the commits, unlike the rest: they are what lands, whatever the index and the working tree hold.
+	d.Environment = readEnvironmentChange(ctx, env, repo, from, head)
 	return d, nil
 }
 

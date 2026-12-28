@@ -31,6 +31,14 @@ func Validate(text string) error {
 	return nil
 }
 
+// Redact is text with each credential that Validate refuses taken out.
+func Redact(text string) string {
+	if !containsAny(text, prefixes) {
+		return text
+	}
+	return secret.ReplaceAllString(text, "…")
+}
+
 func Checked(text string) (string, error) {
 	if err := Validate(text); err != nil {
 		return "", err

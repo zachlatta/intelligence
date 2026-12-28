@@ -36,6 +36,9 @@ func TestCredentialPatternsAndSafeReferences(t *testing.T) {
 		{"long text without any prefix", strings.Repeat(`{"kind":"send_message","text":"hello"} `, 2000), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if redacted := Redact(tc.text); (redacted != tc.text) != tc.reject || Validate(redacted) != nil {
+				t.Errorf("Redact leaves %q", redacted)
+			}
 			got, err := Checked(tc.text)
 			if errors.Is(err, ErrCredential) != tc.reject {
 				t.Fatal("incorrect credential classification")

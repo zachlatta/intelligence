@@ -1,0 +1,8 @@
+{
+  "id": "first-setup-file-checked-in-its-own-setup",
+  "released": "2026-12-26",
+  "title": "A changed setup file is checked in its own setup, and shown when you sign off",
+  "summary": "A V2 run that adds or changes .intelligence/environment.yaml can now pass its own gate and land: once an agent has run intelligence environment try on that commit, its checks run in the setup it brings, in an empty container with none of the run's logins or secrets. Untried, the gate says run the try first. When such a run asks for your sign-off, its page (/workflow-runs) and the sign-off card show what changes in the file, as a diff, beside the ask, and only what was shown there lands.",
+  "media": "first-setup-file-checked-in-its-own-setup.png",
+  "mediaAlt": "A workflow run's page on a local instance with throwaway data, parked for sign-off. Under the orchestrator's ask, a section titled Changes how the repository is set up shows the diff of .intelligence/environment.yaml: a new file with a Postgres service and a database address, in a box that scrolls. Below it are Approve sign-off and Send reply."
+}

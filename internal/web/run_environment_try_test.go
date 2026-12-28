@@ -15,6 +15,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/scheduler"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -188,7 +190,7 @@ func TestV2RunRepairsABadEnvironmentFile(t *testing.T) {
 	}
 	var tried string
 	if err := g.d.Owner.QueryRow(ctx, `SELECT string_agg(result || ' ' || left(commit_sha, 12) || ' ' || (mem >> 20) || ' ' || (phases->-1->>'phase'), ',' ORDER BY started_at)
-		FROM run_environment_tries WHERE run_id = $1 AND finished_at IS NOT NULL`, run).Scan(&tried); err != nil {
+		FROM run_environment_tries WHERE run_id = $1 AND finished_at IS NOT NULL AND purpose = 'try'`, run).Scan(&tried); err != nil {
 		t.Fatal(err)
 	}
 	if want := "failed " + wrong[:12] + " 4160 check,passed " + right[:12] + " 4160 check"; tried != want {
@@ -335,6 +337,70 @@ func TestEnvironmentTryRoutes(t *testing.T) {
 	if passed(run, token, strings.Repeat("d", 40)) != "" || passed(other, otherToken, commit) != "" {
 		t.Error("a pass counts for another commit or run")
 	}
+	// The environment starts again for a commit's checks only once that commit, with that file, passed a try
+	// of this run, for as long as the checks may take. How that ended is no pass of a try.
+	own := func(purpose string, seconds int) map[string]any {
+		in := begin()
+		in["purpose"], in["checks_seconds"] = purpose, seconds
+		return in
+	}
+	for _, purpose := range []string{"gate", "land"} {
+		started := post(base, token, own(purpose, 600), http.StatusOK)
+		if started["limit_seconds"] != (10+10+20+5+1+10)*60.0 {
+			t.Errorf("for a %s: booked %v", purpose, started)
+		}
+		finish(started["id"], token, "passed", http.StatusOK)
+	}
+	for _, change := range []map[string]any{{"commit": strings.Repeat("d", 40)}, {"source": environmentYAML("1024", "")}} {
+		in := own("gate", 600)
+		for k, v := range change {
+			in[k] = v
+		}
+		if out := post(base, token, in, http.StatusConflict); !strings.Contains(out["message"].(string), runner.RunTheTryFirst) {
+			t.Errorf("untried: %v", out)
+		}
+	}
+	post(base, token, own("deploy", 600), http.StatusBadRequest)
+	post(base, token, own("gate", 5*3600), http.StatusBadRequest)
+	post(base, token, own("try", 600), http.StatusBadRequest)
+	post(base, otherToken, own("gate", 600), http.StatusForbidden)
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE run_environment_tries SET result = 'failed' WHERE purpose = 'try'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := passed(run, token, commit); got != "" {
+		t.Errorf("a start for the checks counts as a passed try: %v", got)
+	}
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE run_environment_tries SET result = 'passed' WHERE id = $1`, second["id"]); err != nil {
+		t.Fatal(err)
+	}
+	// A land is told what the run's sign-off showed of the file: nothing is needed where no person signs, and
+	// a change counts as shown only when all of it was.
+	signed := func(decision, policy, state string, full bool) any {
+		t.Helper()
+		if _, err := g.d.Owner.Exec(t.Context(), `INSERT INTO signoff_reviews (account_id, run_id, step, policy, decision, reasons, created_at, decided_at,
+				environment_state, environment_full, environment_from, environment_fingerprint)
+			SELECT account_id, id, 0, $2, $3, '[]', now(), now(), $4, $5, '-', 'shown-version' FROM workflow_runs WHERE id = $1`, run, policy, decision, state, full); err != nil {
+			t.Fatal(err)
+		}
+		return post(base+"/passed", token, map[string]any{"commit": commit, "land_request": 0}, http.StatusOK)["signoff"]
+	}
+	for _, tt := range []struct {
+		decision, policy, state string
+		full                    bool
+		want                    string
+	}{
+		{"auto", "none", "unavailable", false, `{"from":"","needed":false,"to":""}`},
+		{"human", "always", "changed", true, `{"from":"-","needed":true,"to":"shown-version"}`},
+		{"auto", "none", "unavailable", false, `{"from":"-","needed":true,"to":"shown-version"}`}, // decides nothing after a person did
+		{"human", "always", "changed", false, `{"from":"","needed":true,"to":""}`},
+		{"human", "risk", "unchanged", false, `{"from":"","needed":true,"to":""}`},
+		{"auto", "risk", "unchanged", false, `{"from":"","needed":true,"to":""}`},
+		{"human", "none", "unread", false, `{"from":"","needed":true,"to":""}`},
+	} {
+		if got := mustJSON(t, signed(tt.decision, tt.policy, tt.state, tt.full)); got != tt.want {
+			t.Errorf("%s under %s, %s, full %v: %s, want %s", tt.decision, tt.policy, tt.state, tt.full, got, tt.want)
+		}
+	}
 	// The land service's own revert may put a file back untried; no other land of that commit may.
 	var revert, land int64
 	for kind, id := range map[string]*int64{"revert": &revert, "land": &land} {
@@ -399,9 +465,9 @@ func TestEnvironmentTryRoutes(t *testing.T) {
 }
 
 // A repository whose required check needs the environment's service, values and setup. A repair run
-// has none of them, and its gate says so; once its commit has passed a try, the gate's checks get
-// them, for as long as they take, and pass, and the fix lands. No check is skipped, and the run still has no
-// environment of its own.
+// has none of them, and its gate says to run the try first; once its commit has passed one, the gate's checks
+// run in a container of their own that has them, and pass, and the fix lands. No check is skipped, and the
+// run still has no environment of its own.
 func TestV2RepairRunsChecksGetTheTriedEnvironment(t *testing.T) {
 	t.Parallel()
 	seen := filepath.Join(t.TempDir(), "seen")
@@ -442,7 +508,7 @@ func TestV2RepairRunsChecksGetTheTriedEnvironment(t *testing.T) {
 		}
 		return s
 	}
-	if got := checks(); got != "database fail" || len(eng.started()) != before {
+	if got := checks(); got != "environment-setup fail,database skipped" || len(eng.started()) != before {
 		t.Fatalf("untried, its checks are %q with services %v", got, eng.started())
 	}
 	if code, out := g.sockMove(run, reviewer, `{"move":"review","verdict":"pass","summary":"fine"}`); code != http.StatusOK {
@@ -462,11 +528,11 @@ func TestV2RepairRunsChecksGetTheTriedEnvironment(t *testing.T) {
 		t.Fatalf("recheck: %d %s", code, out)
 	}
 	g.deliver()
-	if got := checks(); got != "database fail,database pass" {
+	if got := checks(); got != "environment-setup fail,database skipped,database pass" {
 		t.Fatalf("tried, its checks are %q", got)
 	}
-	container := g.container(run)
-	if got := eng.started()[tried:]; len(got) != 1 || got[0] != container+"-postgres" || len(eng.names()) != 0 {
+	// Beside the run, not in it: the setup it repairs has not landed.
+	if got := eng.started()[tried:]; len(got) != 1 || got[0] == g.container(run)+"-postgres" || len(eng.names()) != 0 {
 		t.Errorf("the checks had services %v, and %v are left", got, eng.names())
 	}
 	if n := g.count(`SELECT services_mem::int FROM run_placements WHERE run_id = $1`, run); n != 0 {
@@ -478,7 +544,8 @@ func TestV2RepairRunsChecksGetTheTriedEnvironment(t *testing.T) {
 	if status, detail := g.askToLand(r); status != "landed" || g.remoteGit("rev-parse", "main") != fix {
 		t.Fatalf("the fix: %s %s", status, detail)
 	}
-	if b, err := os.ReadFile(seen); err != nil || string(b) != "ran\n" {
+	// At the gate, and again at the land: no earlier pass stands in for the checks of a changed file.
+	if b, err := os.ReadFile(seen); err != nil || string(b) != "ran\nran\n" {
 		t.Errorf("the check ran %q (%v)", b, err)
 	}
 	if n := g.count(`SELECT count(*) FROM run_environments WHERE run_id = $1`, run); n != 0 || len(eng.names()) != 0 {
@@ -703,5 +770,462 @@ func TestStartingASetupBuildDoesNotDeadlockWithPlacing(t *testing.T) {
 	}
 	if placed != "host-a" || results != "yielded removed,running" {
 		t.Errorf("the run is placed on %s, the makings are %s", placed, results)
+	}
+}
+
+// Whatever the sign-off policy, a run whose change touches the environment file shows what it does to it,
+// as a diff, where the sign-off is decided: on the run's page and on the inline card. One that leaves the
+// file alone shows nothing.
+func TestSignoffShowsTheSetupsChange(t *testing.T) {
+	t.Parallel()
+	g := newV2RigWith(t, nil, func(c *Config) { c.PublicURL = "https://intel.example.test" })
+	_, token := mintMCP(t, g.h)
+	for _, tc := range []struct {
+		name, policy string
+		human        bool
+		file         string
+	}{
+		{"Risk", "risk", false, runner.EnvironmentFile},
+		{"Always", "always", false, runner.EnvironmentFile},
+		{"Required", "none", true, runner.EnvironmentFile},
+		{"Other", "always", false, "docs/guide.md"},
+	} {
+		wf := g.workflow("Setup "+tc.name, signoffDefinition(g.repo, tc.policy, tc.human))
+		run, work := g.startedRun(wf, "Setup "+tc.name)
+		g.commit(work, tc.file, "version: 1\ncheck: make smoke-<b>test</b>\n")
+		g.workMove(run, `{"move":"next","summary":"built it"}`)
+		g.deliver()
+		if tc.policy == "risk" {
+			if said := g.lastMessage(run); !strings.Contains(said, runner.EnvironmentFile) || !strings.Contains(said, "say in the ask what it changes") {
+				t.Errorf("the orchestrator is told %q", said)
+			}
+		}
+		g.move(run, `{"move":"ask","note":"Please look at it."}`)
+		body, _ := signoffPanel(t, g.h, showSignoff(t, g.h, token, run[:8]).EmbedURL)
+		for where, got := range map[string]string{"page": g.page(run), "card": body} {
+			shown := strings.Contains(got, "Changes how the repository is set up") && strings.Contains(got, "check: make smoke-&lt;b&gt;test&lt;/b&gt;")
+			changed := tc.file == runner.EnvironmentFile
+			if shown != changed || strings.Contains(got, "): unchanged.") == changed || strings.Contains(got, "smoke-<b>") || strings.Contains(got, "not read yet") {
+				t.Errorf("%s: the %s shows the setup's change: %v", tc.name, where, shown)
+			}
+		}
+		g.moveCode(run, `{"move":"fail","reason":"enough"}`)
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status = 'canceled' WHERE id = $1`, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The whole way of an ordinary run whose commit changes the environment file and needs the new one: its
+// gate says to run the try first, then, tried, passes in an empty container with the new setup and
+// services, and so does its land. The run keeps the environment it started with.
+func TestV2RunLandsAChangedEnvironmentItsChecksNeed(t *testing.T) {
+	t.Parallel()
+	value := func(v string) string {
+		return environmentYAML("64", "env: {APP_MODE: "+v+"}\nsetup: [\"echo $APP_MODE > $HOME/mode\"]\n")
+	}
+	needs := func(v string) string {
+		return "checks:\n  - {name: mode, run: 'test \"$APP_MODE\" = " + v + " && test \"$(cat \"$HOME/mode\")\" = " + v + "'}\n"
+	}
+	g, eng := newEnvironmentRig(t, map[string]string{runner.EnvironmentFile: value("old"), runner.GatesFile: needs("old")})
+	d := landDefinition(g.repo)
+	d.Steps = []workflow.Step{d.Steps[0], {ID: "check", Kind: workflow.KindGate, Title: "Check it", Instructions: "Check it."}, d.Steps[1]}
+	run := g.start(g.workflow("Ship it", d), "Change the setup")
+	g.pass()
+	g.deliver()
+	r := g.landing(run)
+	pinned := func() string {
+		var s string
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT source FROM run_environments WHERE run_id = $1`, run).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if pinned() != value("old") {
+		t.Fatalf("pinned %s", pinned())
+	}
+	for name, body := range map[string]string{runner.EnvironmentFile: value("new"), runner.GatesFile: needs("new")} {
+		if err := os.WriteFile(filepath.Join(r.work, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sha := r.commit(t, "another setup", nil)
+	if code, out := g.sockMove(run, r.orch, `{"move":"next","summary":"built it"}`); code != http.StatusOK {
+		t.Fatalf("into the gate: %d %s", code, out)
+	}
+	const reviewer = "reviewer-1"
+	g.daemon.SetAgents(runAgent(r.orch, ""), runAgent(reviewer, r.orch))
+	g.deliver()
+	if code, out := g.sockMove(run, reviewer, `{"move":"review","verdict":"pass","summary":"fine"}`); code != http.StatusOK {
+		t.Fatalf("review: %d %s", code, out)
+	}
+	if code, out := g.sockMove(run, r.orch, `{"move":"next","summary":"checked"}`); code != http.StatusConflict || !strings.Contains(out, runner.RunTheTryFirst) {
+		t.Fatalf("an untried setup: %d %s", code, out)
+	}
+	if said, res := g.tryEnvironment(run, sha); res.Result != runner.TryPassed {
+		t.Fatalf("%+v\n%s", res, said)
+	}
+	if code, out := g.sockMove(run, r.orch, `{"move":"next","recheck":true,"summary":"checked"}`); code != http.StatusConflict || !strings.Contains(out, "run again") {
+		t.Fatalf("recheck: %d %s", code, out)
+	}
+	g.deliver()
+	if code, out := g.sockMove(run, r.orch, `{"move":"next","summary":"checked"}`); code != http.StatusOK {
+		t.Fatalf("out of the gate: %d %s", code, out)
+	}
+	if status, detail := g.askToLand(r); status != "landed" || g.remoteGit("rev-parse", "main") != sha {
+		t.Fatalf("the land: %s %s", status, detail)
+	}
+	if pinned() != value("old") || g.count(`SELECT (services_mem >> 20)::int FROM run_placements WHERE run_id = $1`, run) != 64 {
+		t.Errorf("the run's own environment became %s", pinned())
+	}
+	if got := eng.names(); len(got) != 1 || got[0] != g.container(run)+"-postgres" {
+		t.Errorf("services left: %v", got)
+	}
+	if !strings.Contains(g.page(run), "for its gate’s checks") {
+		t.Error("the run's page does not say what the environment was started for")
+	}
+}
+
+// setupRow is what run's latest sign-off has recorded of the environment file.
+func (g *v2Rig) setupRow(run string) (state, reason, diff, fingerprint string) {
+	g.t.Helper()
+	if err := g.d.Owner.QueryRow(g.t.Context(), `SELECT environment_state, environment_reason, environment_change, environment_fingerprint
+		FROM signoff_reviews WHERE run_id = $1 ORDER BY id DESC LIMIT 1`, run).Scan(&state, &reason, &diff, &fingerprint); err != nil {
+		g.t.Fatal(err)
+	}
+	return state, reason, diff, fingerprint
+}
+
+// A sign-off that Intelligence has not read the setup file for says so, not that it is unchanged, and waits:
+// it cannot be approved, on the page, the card or by the API. Read, it can; and what it showed stays what it
+// showed, whatever the run commits afterwards.
+func TestAnApprovalWaitsUntilTheSetupFileIsRead(t *testing.T) {
+	t.Parallel()
+	g := newV2RigWith(t, nil, func(c *Config) { c.PublicURL = "https://intel.example.test" })
+	_, token := mintMCP(t, g.h)
+	run, work := g.startedRun(g.workflow("Setup", signoffDefinition(g.repo, "always", false)), "A setup")
+	file := "version: 1\ncheck: make smoke\n"
+	g.commit(work, runner.EnvironmentFile, file)
+	g.workMove(run, `{"move":"next","summary":"built it"}`)
+	g.move(run, `{"move":"ask","note":"Please look at it."}`)
+	approve := func() (int, string) {
+		rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+run+"/reply", `{"text":"Ship it","approve":true}`, sameOriginFetch)
+		return rec.Code, rec.Body.String()
+	}
+	waits := func(when, reason string) {
+		t.Helper()
+		if state, why, _, _ := g.setupRow(run); state != "unread" || !strings.Contains(why, reason) {
+			t.Fatalf("%s: %s (%s)", when, state, why)
+		}
+		if code, out := approve(); code != http.StatusConflict || !strings.Contains(out, "has not read yet") {
+			t.Fatalf("%s, an approval: %d %s", when, code, out)
+		}
+		card, _ := signoffPanel(t, g.h, showSignoff(t, g.h, token, run[:8]).EmbedURL)
+		for where, got := range map[string]string{"page": g.page(run), "card": card} {
+			if !strings.Contains(got, "ile not read yet") || strings.Contains(got, "): unchanged.") {
+				t.Errorf("%s, the %s does not say that it was not read", when, where)
+			}
+		}
+		if !strings.Contains(card, `data-action="approve" disabled`) || !strings.Contains(g.page(run), `data-approve="true" disabled`) {
+			t.Errorf("%s, it offers an approval", when)
+		}
+	}
+	waits("before the checkpoint", "")
+
+	// The checkpoint is lost. A later one is taken without anyone asking, but not at once.
+	g.loseCheckpoint(run)
+	wf := g.h.srv.wf
+	waits("after a lost checkpoint", "the host restarted")
+	checkpoints := func() int { return g.checkpoints(run) }
+	if err := wf.ReconcileSignoffReviews(t.Context()); err != nil || checkpoints() != 1 {
+		t.Fatalf("%d checkpoints at once (%v)", checkpoints(), err)
+	}
+	g.anHourLater(run)
+	if err := wf.ReconcileSignoffReviews(t.Context()); err != nil || checkpoints() != 2 {
+		t.Fatalf("%d checkpoints an hour later (%v)", checkpoints(), err)
+	}
+	g.deliver()
+	state, _, diff, fingerprint := g.setupRow(run)
+	if state != "changed" || !strings.Contains(diff, "+check: make smoke") || fingerprint != runner.EnvironmentFingerprint(file) {
+		t.Fatalf("read: %s %s\n%s", state, fingerprint, diff)
+	}
+
+	// Another commit, and another checkpoint: the sign-off keeps what it showed.
+	g.commit(work, runner.EnvironmentFile, "version: 1\ncheck: make other\n")
+	g.askCheckpoint(run)
+	g.deliver()
+	if s, _, d, f := g.setupRow(run); s != state || d != diff || f != fingerprint {
+		t.Errorf("a later checkpoint made it %s %s\n%s", s, f, d)
+	}
+	if code, out := approve(); code != http.StatusNoContent {
+		t.Fatalf("an approval of what was read: %d %s", code, out)
+	}
+	if s, _, d, f := g.setupRow(run); s != state || d != diff || f != fingerprint {
+		t.Errorf("approved, it became %s %s\n%s", s, f, d)
+	}
+}
+
+// A change of the setup file is always a person's to sign where the policy asks for one: a review of the
+// whole change that found nothing risky does not approve it.
+func TestAChangedSetupFileIsAPersonsToSign(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	run, work := g.startedRun(g.workflow("Setup", signoffDefinition(g.repo, "risk", false)), "A setup")
+	g.commit(work, runner.EnvironmentFile, "version: 1\ncheck: make smoke\n")
+	// The checkout does not have the file any more, but the commit does.
+	if err := os.Remove(filepath.Join(work, runner.EnvironmentFile)); err != nil {
+		t.Fatal(err)
+	}
+	g.workMove(run, `{"move":"next","summary":"built it"}`)
+	g.deliver()
+	decision, reasons, _ := g.review(run)
+	if state, _, diff, _ := g.setupRow(run); decision != "human" || !strings.Contains(strings.Join(reasons, "; "), "setup: the commits change") ||
+		state != "changed" || !strings.Contains(diff, "+check: make smoke") {
+		t.Errorf("decided %s %v, setup file %s", decision, reasons, state)
+	}
+}
+
+// Where the workflow's policy is that no person signs, a changed setup file is approved as any change is.
+func TestAPolicyOfNoneSignsAChangedSetupFile(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	run, work := g.startedRun(g.workflow("Setup", signoffDefinition(g.repo, "none", false)), "A setup")
+	g.commit(work, runner.EnvironmentFile, "version: 1\ncheck: make smoke\n")
+	g.workMove(run, `{"move":"next","summary":"built it"}`)
+	g.deliver()
+	if decision, _, _ := g.review(run); decision != "auto" {
+		t.Errorf("decided %s", decision)
+	}
+	if _, _, step := g.run(run); step != 2 {
+		t.Errorf("the run is at step %d", step)
+	}
+}
+
+// checkpoints is how many checkpoints of run its host was asked for.
+func (g *v2Rig) checkpoints(run string) int {
+	g.t.Helper()
+	return g.count(`SELECT count(*) FROM commands WHERE kind = 'run_container_checkpoint' AND args->>'runId' = $1`, run)
+}
+
+// askCheckpoint asks run's host for another checkpoint of it.
+func (g *v2Rig) askCheckpoint(run string) {
+	g.t.Helper()
+	if err := pgx.BeginFunc(g.t.Context(), g.d.Owner, func(tx pgx.Tx) error {
+		_, err := fleet.EnqueueTx(g.t.Context(), tx, "host-a", hostclient.RunContainerCheckpointKind,
+			json.RawMessage(`{"runId":"`+run+`","reason":"manual"}`), time.Hour, time.Now())
+		return err
+	}); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+// loseCheckpoint has the checkpoint of run that its host was asked for fail.
+func (g *v2Rig) loseCheckpoint(run string) {
+	g.t.Helper()
+	var id string
+	if err := g.d.Owner.QueryRow(g.t.Context(), `UPDATE commands SET status = 'failed', error = 'the host restarted', finished_at = now()
+		WHERE kind = 'run_container_checkpoint' AND args->>'runId' = $1 AND status = 'queued' RETURNING id::text`, run).Scan(&id); err != nil {
+		g.t.Fatal(err)
+	}
+	if err := g.h.srv.wf.CommandUpdated(g.t.Context(), id); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+// anHourLater makes all that run asked of its host, and its sign-off, an hour older.
+func (g *v2Rig) anHourLater(run string) {
+	g.t.Helper()
+	for _, q := range []string{`UPDATE commands SET created_at = created_at - interval '1 hour' WHERE args->>'runId' = $1`,
+		`UPDATE signoff_reviews SET created_at = created_at - interval '1 hour' WHERE run_id::text = $1`} {
+		if _, err := g.d.Owner.Exec(g.t.Context(), q, run); err != nil {
+			g.t.Fatal(err)
+		}
+	}
+}
+
+func (g *v2Rig) approve(run string) (int, string) {
+	g.t.Helper()
+	rec := call(g.t, g.h, http.MethodPost, "/api/workflow-runs/"+run+"/reply", `{"text":"Ship it","approve":true}`, sameOriginFetch)
+	return rec.Code, rec.Body.String()
+}
+
+// An approval waits for the setup file, but not for good. After three more readings that fail the sign-off says
+// that it could not be read, which is not that it is unchanged, and can be approved. The land is then told
+// that nothing was shown, so a changed file does not land on it.
+func TestAnApprovalNeverWaitsForGood(t *testing.T) {
+	t.Parallel()
+	g := newV2RigWith(t, nil, func(c *Config) { c.PublicURL = "https://intel.example.test" })
+	_, token := mintMCP(t, g.h)
+	run, work := g.startedRun(g.workflow("Setup", signoffDefinition(g.repo, "always", false)), "A setup")
+	g.commit(work, runner.EnvironmentFile, "version: 1\n")
+	g.workMove(run, `{"move":"next","summary":"built it"}`)
+	g.move(run, `{"move":"ask","note":"Please look at it."}`)
+	g.loseCheckpoint(run)
+	for i := range 3 {
+		if state, _, _, _ := g.setupRow(run); state != "unread" {
+			t.Fatalf("after %d more readings: %s", i, state)
+		}
+		if code, out := g.approve(run); code != http.StatusConflict {
+			t.Fatalf("after %d more readings, an approval: %d %s", i, code, out)
+		}
+		g.anHourLater(run)
+		if err := g.h.srv.wf.ReconcileSignoffReviews(t.Context()); err != nil || g.checkpoints(run) != i+2 {
+			t.Fatalf("%d checkpoints (%v), want %d", g.checkpoints(run), err, i+2)
+		}
+		g.loseCheckpoint(run)
+	}
+	state, reason, diff, _ := g.setupRow(run)
+	if state != "unreadable" || !strings.Contains(reason, "the host restarted") || diff != "" {
+		t.Fatalf("after them all: %s (%s) %s", state, reason, diff)
+	}
+	g.anHourLater(run)
+	if err := g.h.srv.wf.ReconcileSignoffReviews(t.Context()); err != nil || g.checkpoints(run) != 4 {
+		t.Fatalf("%d checkpoints (%v)", g.checkpoints(run), err)
+	}
+	card, _ := signoffPanel(t, g.h, showSignoff(t, g.h, token, run[:8]).EmbedURL)
+	for where, got := range map[string]string{"page": g.page(run), "card": card} {
+		if !strings.Contains(got, "etup file could not be read") || !strings.Contains(got, "the host restarted") || strings.Contains(got, "): unchanged.") {
+			t.Errorf("the %s does not say that it could not be read", where)
+		}
+	}
+	if code, out := g.approve(run); code != http.StatusNoContent {
+		t.Fatalf("an approval: %d %s", code, out)
+	}
+
+	var st struct{ Root, Container string }
+	b, err := os.ReadFile(filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12], "run.json"))
+	if err != nil || json.Unmarshal(b, &st) != nil {
+		t.Fatal(err)
+	}
+	rec := call(t, anon(g.h), http.MethodPost, "/api/v2/runs/"+run+"/environment/tries/passed",
+		mustJSON(t, map[string]any{"container_id": st.Container, "commit": strings.Repeat("c", 40), "land_request": 0}),
+		map[string]string{"Authorization": "Bearer " + g.key, runTokenHeader: st.Root})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"signoff":{"needed":true,"from":"","to":""}`) {
+		t.Errorf("a land is told: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// A host that never says how a checkpoint ended does not keep a sign-off waiting either.
+func TestASilentHostDoesNotKeepAnApprovalWaiting(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	run, _ := g.startedRun(g.workflow("Setup", signoffDefinition(g.repo, "always", false)), "A setup")
+	g.workMove(run, `{"move":"next","summary":"built it"}`)
+	g.move(run, `{"move":"ask","note":"Please look at it."}`)
+	for range 4 {
+		g.anHourLater(run)
+		if err := g.h.srv.wf.ReconcileSignoffReviews(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if state, reason, _, _ := g.setupRow(run); state != "unreadable" || !strings.Contains(reason, "no checkpoint") || g.checkpoints(run) != 4 {
+		t.Fatalf("%s (%s) after %d checkpoints", state, reason, g.checkpoints(run))
+	}
+	if code, out := g.approve(run); code != http.StatusNoContent {
+		t.Errorf("an approval: %d %s", code, out)
+	}
+}
+
+// A setup file that cannot be shown for what the commit holds is not read again at that commit: the sign-off
+// says what to fix, and that the run goes back for it.
+func TestASetupFileToFixIsNotReadAgain(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	run, work := g.startedRun(g.workflow("Setup", signoffDefinition(g.repo, "always", false)), "A setup")
+	g.commit(work, runner.EnvironmentFile, "version: 1\n# ghp_"+strings.Repeat("a", 36)+"\n")
+	g.workMove(run, `{"move":"next","summary":"built it"}`)
+	g.deliver()
+	g.move(run, `{"move":"ask","note":"Please look at it."}`)
+	before := g.checkpoints(run)
+	for range 5 {
+		g.anHourLater(run)
+		if err := g.h.srv.wf.ReconcileSignoffReviews(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state, reason, _, _ := g.setupRow(run)
+	if state != "unread" || !strings.Contains(reason, "line 2") || g.checkpoints(run) != before {
+		t.Fatalf("%s (%s), %d more checkpoints", state, reason, g.checkpoints(run)-before)
+	}
+	if code, out := g.approve(run); code != http.StatusConflict || !strings.Contains(out, "send the run back to fix that") || strings.Contains(out, "again by itself") {
+		t.Errorf("an approval: %d %s", code, out)
+	}
+	if page := g.page(run); !strings.Contains(page, "waiting does not help") || !strings.Contains(page, "line 2") {
+		t.Error("the page does not say what to fix")
+	}
+}
+
+// What the commits need fixed stays what the sign-off says when a later checkpoint of the run fails: that one
+// read nothing, so the file is not read again for it, nor called unreadable, however often it was read before.
+func TestALateFailedCheckpointPreservesAFixableSetupCause(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	run, work := g.startedRun(g.workflow("Setup", signoffDefinition(g.repo, "always", false)), "A setup")
+	g.commit(work, runner.EnvironmentFile, "version: 1\n# ghp_"+strings.Repeat("a", 36)+"\n")
+	g.workMove(run, `{"move":"next","summary":"built it"}`)
+	g.deliver()
+	g.move(run, `{"move":"ask","note":"Please look at it."}`)
+	_, cause, _, _ := g.setupRow(run)
+	if !strings.Contains(cause, "line 2") {
+		t.Fatalf("the cause to fix: %q", cause)
+	}
+	for _, readings := range []int{0, 3} {
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE signoff_reviews SET environment_readings = $2 WHERE run_id = $1`, run, readings); err != nil {
+			t.Fatal(err)
+		}
+		g.askCheckpoint(run)
+		g.loseCheckpoint(run)
+		before := g.checkpoints(run)
+		g.anHourLater(run)
+		if err := g.h.srv.wf.ReconcileSignoffReviews(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		state, reason, _, _ := g.setupRow(run)
+		fix := g.count(`SELECT count(*) FROM signoff_reviews WHERE run_id = $1 AND environment_fix AND environment_readings = $2`, run, readings)
+		if state != "unread" || reason != cause || fix != 1 || g.checkpoints(run) != before {
+			t.Errorf("after %d readings: %s (%s), %d to fix, %d more checkpoints", readings, state, reason, fix, g.checkpoints(run)-before)
+		}
+		if code, out := g.approve(run); code != http.StatusConflict || !strings.Contains(out, "send the run back to fix that") {
+			t.Errorf("after %d readings, an approval: %d %s", readings, code, out)
+		}
+	}
+}
+
+// The largest change of a setup file there can be, of characters that all grow when they are shown and sent,
+// costs the run no checkpoint: its files are stored, its result fits a host's message many times over, and
+// the sign-off says that the change was not shown in full.
+func TestALargeSetupChangeArrivesWithItsCheckpoint(t *testing.T) {
+	t.Parallel()
+	const most = 64 << 10 // an environment file's size limit
+	g := newV2Rig(t)
+	run, work := g.startedRun(g.workflow("Setup", signoffDefinition(g.repo, "always", false)), "A setup")
+	g.landElsewhere(map[string]string{runner.EnvironmentFile: strings.Repeat("\u202e", most/len("\u202e"))})
+	e2eGit(t, work, "fetch", "-q", "origin")
+	e2eGit(t, work, "reset", "-q", "--hard", "origin/main")
+	g.commit(work, runner.EnvironmentFile, strings.Repeat("\x01", most))
+	g.workMove(run, `{"move":"next","summary":"built it"}`)
+	g.deliver()
+	var status string
+	var raw []byte
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, result FROM commands WHERE kind = 'run_container_checkpoint' AND args->>'runId' = $1`, run).Scan(&status, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if n := g.count(`SELECT count(*) FROM run_artifacts WHERE run_id = $1 AND uploaded_at IS NOT NULL`, run); status != hostclient.CommandSucceeded || n == 0 {
+		t.Fatalf("the checkpoint %s, with %d stored files", status, n)
+	}
+	var res hostclient.CommandResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	frame := mustJSON(t, hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{Status: status, Result: json.RawMessage(mustJSON(t, res))}})
+	if len(frame) > hostclient.MaxFrame/4 {
+		t.Errorf("its message is %d bytes, of %d", len(frame), hostclient.MaxFrame)
+	}
+	var full bool
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT environment_full FROM signoff_reviews WHERE run_id = $1`, run).Scan(&full); err != nil {
+		t.Fatal(err)
+	}
+	if state, _, diff, _ := g.setupRow(run); state != "changed" || full || !strings.HasPrefix(diff, "NOT SHOWN IN FULL") {
+		t.Errorf("the sign-off: %s, full %v, %.80s", state, full, diff)
 	}
 }

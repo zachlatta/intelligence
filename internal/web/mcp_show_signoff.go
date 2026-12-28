@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -92,6 +93,15 @@ func (a *app) mcpShowSignoff(r *http.Request, account int64, ref string) (map[st
 	res := map[string]any{"id": s.RunID, "status": s.Status, "kind": s.Kind, "step": s.Step, "stepTitle": s.StepTitle,
 		"needsDecision": s.Waiting, "askEventId": s.AskEventID, "secretsPending": secrets,
 		"signoffURL": requestOrigin(a.cfg, r) + "/workflow-runs/" + s.RunID}
+	if s.Review != nil && s.Review.Environment.State != "" {
+		env := s.Review.Environment
+		scripts := env.Scripts
+		if scripts == nil {
+			scripts = []string{}
+		}
+		res["setupFile"] = map[string]any{"path": runner.EnvironmentFile, "state": env.State, "reason": env.Reason, "needsFix": env.Fix, "shownInFull": env.Full,
+			"changedSetupScripts": scripts}
+	}
 	if s.Decidable() {
 		if embedURL := a.embedSignoffURL(account, s.RunID, s.AskEventID); embedURL != "" {
 			res["embedURL"] = embedURL

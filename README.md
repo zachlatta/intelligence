@@ -2494,7 +2494,8 @@ secrets:
 
 - **How it is written.** The part of YAML above and no more: mappings, lists, `{…}` and `[…]` on one
   line, and plain or quoted one-line values. An unknown or repeated key, an anchor, a block scalar or
-  a value out of range is refused with its line, and so is anything that looks like a token or key.
+  a value out of range is refused with its line, and so is anything that looks like a token or a private key,
+  in a comment too.
   At most 64 KiB, 8 services (32 to 32768 MB each, 64 GiB in all), 64 items a list or values an
   `env`. `ready` takes up to 10 minutes, `setup` 45, `check` 15 (default 5), and together at most 50.
 - **`intelligence environment check [file]`** checks a file offline (by default the one in the
@@ -2525,7 +2526,8 @@ transcripts out and removes it. The host parses the file, and the server pins it
 container of the run, restarted or on another host, gets the pinned one
 (`.../environment/pinned`). So an edit to the file on the run's branch, in its refs, or landed on
 main meanwhile changes nothing about that run; it counts for runs started after it lands. A try of an
-edited file (below) is apart from the run and changes nothing about it either. A run
+edited file, and the checks of a commit that changes it (both below), are apart from the run and change
+nothing about it either. A run
 that began before its server pinned environments goes on without one. `.agents/setup` and the scripts
 a setup calls are the checkout's own, so a restarted container runs them as the run's branch has them.
 
@@ -2616,17 +2618,89 @@ value of the file's, and in all else is a run like any other, with no access one
 and its orchestrator's instructions say so. There an agent fixes the file, commits it, tries it and lands
 it; runs started after that have their environment again.
 
-**A repair run's checks.** Its required checks run and must pass like any run's. Once a commit has
-passed a try of the run, the checks of exactly that commit (a gate's, a land's and a deploy's smoke
-checks) get that commit's environment: the host asks the server for the file of the passed try (`POST
+**A commit that changes the file.** A gate's and a land's checks of a commit that adds or changes
+`.intelligence/environment.yaml` run in the setup that commit brings, not in the one the run started with, so
+a repository's first file, and one its checks need, can leave the build step and land.
+`internal/runner/environment_own.go` is the host's part, `environment_own_inside.go` the containers'.
+
+- **Which commits.** One whose file is there and not as it was where the commit left the base branch. What
+  others changed there since is not its change, and a removal needs no new setup: those are checked in the
+  run's own.
+- **Run the try first.** That very commit, with that very file (its SHA-256), must have passed `intelligence
+  environment try` in this run. Without that (never tried, failed, or a commit made anew by an amendment, a
+  rebase or an edit) nothing runs: the gate has one failed check, `environment-setup`, and the land is
+  refused, each saying `run the try first`. After the try, `intelligence workflow next --recheck` runs the
+  gate's checks again.
+- **Where.** In a second, empty container, made as a try's is: its own network and services, the file's
+  setup and check, then the checks. For its whole life it holds no provider login, PDW access, GitHub login,
+  secret, agent socket or run credential, and nothing of the run's directories; the checks, as the setup,
+  get only the `egress` token. A check that needs a login therefore fails there. The run's own agents, pinned
+  environment and container are no part of it. It is removed when the checks end, on every path a try is.
+- **What runs.** The checks the commit's `gates.yaml` declares, read in the run's container before the setup
+  runs. They run on a clone made after the setup ended, from packs the host copies in again, with a Git
+  configuration of the runner's and origin's base branch where it is, so nothing the setup did to a checkout,
+  to `HOME`'s Git configuration or to its files is part of it. An outcome missing for any declared check is
+  no result. A land takes the outcomes only for the commit and base it pushes; a base branch that moves
+  meanwhile refuses it. The build of built files in a land is the base branch's command, in the run's setup.
+- **Nothing is kept.** No saved copy, image or volume is made of it, and no other run starts from it. Nor
+  does it start from one: it gets no saved setup, and the host makes one only of the default branch's commit
+  (Saved setups (V2), below), so of this file only once it has landed.
+- **Room and record.** It takes the run's one place for a try, books the same memory, and is a row of
+  `run_environment_tries` with `purpose` `gate` or `land` (an agent's own is `try`, the only kind that counts
+  as a passed try). Its `passed` says that the environment started and the checks ran; how they went is in
+  `gate_attestations` and `repo_land_requests`.
+- **At the sign-off.** A person sees all of the change before they can approve it, on the run's page and the
+  inline sign-off card (`internal/runner/environment_signoff.go`, `internal/workflow/signoff_environment.go`).
+  - It is read from the run's commits, from where they left the base branch to `HEAD`: what lands, and not what
+    the checkout or its index holds. Intelligence compares the two versions itself, as text, so no Git
+    attribute or configuration hides a line. Added lines are shown as they are; in a removed line what looks
+    like a credential is taken out. A character that shows nothing or turns the text around is named, as
+    `<U+202E>`. A file of the full 64 KiB fits.
+  - `signoff_reviews.environment_state` is `changed`, `unchanged` or `unread`, and an unread one never shows as
+    unchanged: approving waits (409). When the commits are what is wrong (`environment_fix`: a credential, no
+    regular file of at most 64 KiB, another commit than the one signed off) it is not read again: the sign-off
+    says what to fix, and the run goes back. Anything else the server reads again by itself, 5 minutes after
+    the last checkpoint and at most three more times (`environment_readings`). Then the state is `unreadable`, with
+    the reason: a person can approve, and a changed file does not land on that. `unavailable` is for a sign-off
+    that shows nothing of the file and never will: a policy of `none`, or a container or a review from before
+    this. Once read it is not changed by a later checkpoint.
+  - A checkpoint is the run's backup, and never fails for this. A change that is over 384 KiB as text, or over 1 MiB
+    as JSON, is left out and said not to be shown in full, so it does not land; only a file full of characters
+    that grow when shown gets there. The host holds what any container says to the same bound.
+  - A file on the base branch that no run can use (a link, or over 64 KiB) can be put right: the sign-off says in
+    one line that it cannot be shown, and shows all of what takes its place.
+  - It also names the scripts the setup runs that the commits change (`environment_scripts`): those that a
+    `setup` command names by their path in the repository, or `.agents/setup`. It gives their names, not what
+    changed in them, and does not see a script reached through another one, after a `cd`, or by `make` or `npm`:
+    look for those in the change itself.
+  - A changed file is a person's to sign under the `risk` policy, whatever else the change is.
+- **Only what was shown lands.** Before any push the land compares the file on the freshly fetched base branch, and
+  the one it would push, with the two versions the run's last sign-off showed in full
+  (`environment_from`, `environment_fingerprint`). Anything else is refused with `go back to the sign-off`, a removal
+  too. A workflow whose policy is `none`, or that has no sign-off step, needs none, and neither does the land
+  service's own revert of a failed deploy. A run whose container has a runner from before this shows nothing, so
+  where a person signs no added or modified file lands from it, and the land says that the container is too
+  old. A removal of the file lands from it as it did before.
+- **Every check, at every land.** For a commit that changes the file an earlier pass on the same tree is not
+  taken: it may have been in the run's own setup.
+
+What stays with the reviewer: the setup is code of the change's, and could leave a tool of its own in `HOME`
+or set a value a build tool obeys. It is the same code every later run would start with, which is why its diff
+is at the sign-off.
+
+**A repair run's checks.** Its required checks run and must pass like any run's. A commit that changes the
+file is checked as above. For any other commit that passed a try of the run (the file stands, and what
+its setup runs was repaired), and for a deploy's smoke checks, the checks of exactly that commit get that
+commit's environment in the run's container, but only while its file is the one the base branch has now, as the
+run's repository itself says (`baseEnvironment`), whatever the checkout's remotes and Git configuration are: the host asks the server for the file of the passed try (`POST
 /api/v2/runs/{id}/environment/checks`), which books its services' memory (waiting up to 10 minutes for
 room), starts the services beside the run container, fenced like any run's, and passes the file's
 values with the command. Before the required checks of a gate or a land the runner runs the file's setup once, in a checkout of its
 own; a setup that fails is a failed check, `environment-setup`. As the checks do, it runs in the run's
 container, with the run's logins there. The services and their booking go when the checks end, not when the
 host client does: one that restarts while the checks go on keeps their services, and starts no second set. Checks
-of another kind wait until then. The run itself still has none. So try a commit before entering a gate with it: a commit with no
-passed try has its checks run without the services, and `intelligence workflow next --recheck` runs them
+of another kind wait until then. The run itself still has none. So try a commit before entering a gate with it: one that leaves the
+file alone and has no passed try has its checks run without the services, and `intelligence workflow next --recheck` runs them
 again after a try. `internal/runner/environment_checks.go` has this.
 
 ```sql
@@ -2673,7 +2747,8 @@ wherever it is placed next. A host with no room for both starts none of them, an
 its pool to wait for one that has; when no host of the pool could ever take both, the run fails and
 says so.
 
-**Gates and agents.** The agents' daemon starts with the file's `env`. Gate checks, a land's rechecks
+**Gates and agents.** The agents' daemon starts with the file's `env`. But for a commit that changes the file
+(above), gate checks, a land's rechecks
 and a deploy's smoke checks, on their scratch checkouts, get the same `env` and reach the same
 services: the host passes it with each command from its own record, so nothing an agent writes in the
 container changes it. Setup does not run on a scratch checkout. The services' names are in

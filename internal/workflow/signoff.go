@@ -12,6 +12,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/signoff"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
@@ -111,19 +112,25 @@ func (e *Engine) recordReview(ctx context.Context, tx pgx.Tx, r run, id int64, d
 	reasonsJSON, _ := json.Marshal(reasons)
 	var files []byte
 	truncated := false
+	env := reviewedEnvironment(r, decision, change)
 	if change != nil {
 		files, _ = json.Marshal(change.Files)
 		truncated = change.Truncated
 	}
 	if id != 0 {
 		_, err := tx.Exec(ctx, `UPDATE signoff_reviews SET decision = $2, reasons = $3, files = $4, truncated = $5, decided_at = $6,
-			sha = coalesce($7, sha) WHERE id = $1`,
-			id, decision, reasonsJSON, files, truncated, decided, signoffHead(ctx))
+			sha = coalesce($7, sha), environment_state = $8, environment_reason = CASE WHEN $9 = '' THEN environment_reason ELSE $9 END,
+			environment_change = $10, environment_full = $11, environment_from = $12, environment_fingerprint = $13, environment_scripts = $14, environment_fix = $15
+			WHERE id = $1 AND decision = 'pending'`,
+			id, decision, reasonsJSON, files, truncated, decided, signoffHead(ctx),
+			env.State, env.Reason, env.Diff, env.Full, env.From, env.To, append([]string{}, env.Scripts...), env.Fix)
 		return err
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO signoff_reviews (account_id, run_id, step, policy, decision, reasons, files, truncated, command_id, created_at, decided_at, sha)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10, $11, $12)`,
-		r.Account, r.ID, r.Step, r.Def.SignoffPolicy(), decision, reasonsJSON, files, truncated, command, at, decided, signoffHead(ctx))
+	_, err := tx.Exec(ctx, `INSERT INTO signoff_reviews (account_id, run_id, step, policy, decision, reasons, files, truncated, command_id, created_at, decided_at, sha,
+			environment_state, environment_reason, environment_change, environment_full, environment_from, environment_fingerprint, environment_scripts, environment_fix)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
+		r.Account, r.ID, r.Step, r.Def.SignoffPolicy(), decision, reasonsJSON, files, truncated, command, at, decided, signoffHead(ctx),
+		env.State, env.Reason, env.Diff, env.Full, env.From, env.To, append([]string{}, env.Scripts...), env.Fix)
 	return err
 }
 
@@ -209,8 +216,13 @@ func (e *Engine) decideSignoff(ctx context.Context, tx pgx.Tx, r run, id int64, 
 	if err != nil {
 		return "", bad("%s", err)
 	}
-	return strings.TrimLeft(fmt.Sprintf("%s\n\n%s\n\nThis sign-off needs Zach: %s. Ask him with intelligence workflow ask; "+
-		"only his Approve sign-off in Intelligence moves the run past this step.%s", before, stepMsg, why, sameTurnReminder), "\n"), nil
+	setup := ""
+	if change != nil && change.Environment != nil && change.Environment.State == signoff.EnvironmentChanged {
+		setup = " The change also changes how the repository is set up (" + runner.EnvironmentFile + "): Intelligence shows Zach its diff beside your ask; " +
+			"say in the ask what it changes and why."
+	}
+	return strings.TrimLeft(fmt.Sprintf("%s\n\n%s\n\nThis sign-off needs Zach: %s.%s Ask him with intelligence workflow ask; "+
+		"only his Approve sign-off in Intelligence moves the run past this step.%s", before, stepMsg, why, setup, sameTurnReminder), "\n"), nil
 }
 
 // signoffChangeRead follows a finished checkpoint command that a pending sign-off review waits
@@ -254,6 +266,7 @@ func (e *Engine) signoffChangeRead(ctx context.Context, c fleet.Command, res hos
 			decideCtx = withCheckpointDelivery(decideCtx, res.RunContainer.Checkpoint)
 		}
 		d := signoff.Decide(ctx, signoff.PolicyRisk, false, change, e.classifier())
+		d = setupNeedsPerson(d, change)
 		if change == nil && c.Error != "" {
 			d.Reasons = append(d.Reasons, "the checkpoint failed: "+c.Error)
 		}
@@ -292,6 +305,10 @@ func (e *Engine) signoffChangeRead(ctx context.Context, c fleet.Command, res hos
 // ReconcileSignoffReviews decides the pending sign-off reviews whose checkpoint command finished
 // or expired without the server hearing of it (a restart, a host gone): an expired one needs Zach.
 func (e *Engine) ReconcileSignoffReviews(ctx context.Context) error {
+	return errors.Join(e.decideReadSignoffs(ctx), e.readEnvironmentsAgain(ctx))
+}
+
+func (e *Engine) decideReadSignoffs(ctx context.Context) error {
 	at := e.Now()
 	rows, err := e.p.Query(ctx, `SELECT s.command_id::text FROM signoff_reviews s JOIN commands c ON c.id = s.command_id
 		WHERE s.decision = 'pending' AND (c.status IN ('failed', 'expired', 'succeeded') OR c.expires_at <= $1)

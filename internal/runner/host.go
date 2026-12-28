@@ -1198,6 +1198,9 @@ func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason stri
 		return CheckpointResult{}, err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
+	if meta.Change != nil {
+		meta.Change.Environment = fitEnvironment(meta.Change.Environment)
+	}
 	if meta.Bundle == nil && meta.Diff == nil {
 		return CheckpointResult{Head: meta.Head, Change: meta.Change, Delivery: deliveryOf(meta)}, nil
 	}
@@ -1252,6 +1255,12 @@ func (m *Manager) Gate(ctx context.Context, runID, cmdID, sha string, reviewed [
 		if shaRE.MatchString(c) && len(ok) < maxGateReviewed {
 			ok = append(ok, c)
 		}
+	}
+	// A commit that changes the environment file has its checks in the setup it brings, apart from the run.
+	if g, err := m.ownGate(ctx, r, cmdID, sha, ok); err != nil {
+		return GateResult{}, err
+	} else if g != nil {
+		return *g, nil
 	}
 	var vars []string
 	if len(ok) > 0 {

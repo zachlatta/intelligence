@@ -1075,6 +1075,7 @@
   var refreshVersion = 0;
   var replyAttachments = null;
   var drafts = new Map;
+  var approvalWaits = () => $("#signoff-environment")?.dataset.state === "unread";
   async function post(path, body) {
     const res = await fetch(path, {
       method: "POST",
@@ -1337,7 +1338,7 @@
       } finally {
         sending = send.disabled = reply.readOnly = false;
         if (approveBtn)
-          approveBtn.disabled = false;
+          approveBtn.disabled = approvalWaits();
         replyAttachments?.setDisabled(false);
       }
     };
@@ -1463,11 +1464,11 @@
       } finally {
         sending = send.disabled = reply.readOnly = false;
         if (approveBtn)
-          approveBtn.disabled = false;
+          approveBtn.disabled = approvalWaits();
         if (storeBtn)
           storeBtn.disabled = false;
         if (storeApproveBtn)
-          storeApproveBtn.disabled = false;
+          storeApproveBtn.disabled = approvalWaits();
         inputs.forEach((i) => {
           i.readOnly = false;
         });
@@ -1504,6 +1505,28 @@
         n.open = d.open;
     });
   }
+  function syncEnvironment(next) {
+    const cur = $("#signoff-environment");
+    const now = next.getElementById("signoff-environment");
+    const buttons = ["approve-signoff", "store-secrets-approve"].map((id) => ({
+      mine: document.getElementById(id),
+      theirs: next.getElementById(id)
+    }));
+    if (cur?.outerHTML !== now?.outerHTML) {
+      if (cur && now)
+        cur.replaceWith(now);
+      else if (now)
+        $("#note")?.after(now);
+      else
+        cur?.remove();
+    }
+    if (sending)
+      return;
+    for (const { mine, theirs } of buttons) {
+      if (mine)
+        mine.disabled = theirs ? theirs.disabled : approvalWaits();
+    }
+  }
   async function refresh(all) {
     if (sending && !all)
       return;
@@ -1528,6 +1551,8 @@
       const writing = hasSecretInput || Boolean(reply && (reply.value && !untouchedDraft || hasFiles || document.activeElement === reply));
       const sameAsk = Boolean(reply && nextReply && reply.id === nextReply.id) && ($("#note")?.innerHTML ?? "") === (next.getElementById("note")?.innerHTML ?? "") && ($("#ask-prefill")?.outerHTML ?? "") === (next.getElementById("ask-prefill")?.outerHTML ?? "") && ($("#ask .card-head")?.innerHTML ?? "") === (next.querySelector("#ask .card-head")?.innerHTML ?? "");
       const keep = listening || hasSecretInput && !all || sameAsk && !all || reply?.id === nextReply?.id && writing && !all;
+      if (keep && sameAsk)
+        syncEnvironment(next);
       for (const id of ["live", "run-side", "steps", "run-secrets"].concat(keep ? [] : ["ask"])) {
         const n = next.getElementById(id);
         const cur = document.getElementById(id);

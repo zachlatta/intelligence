@@ -12,8 +12,9 @@ import (
 
 // The environment of a repair run's checks (README, Repository environments, A bad file on the base
 // branch). A run started without its environment has no services and none of the file's values, so a
-// required check that needs them could never pass, and the repaired file never land. For a commit
-// that passed a try of the run, its checks therefore get that commit's environment: the host starts
+// required check that needs them could never pass. A commit that changes the file has its checks elsewhere
+// (environment_own.go). For any other commit that passed a try of the run (the file stands and what its
+// setup runs was repaired), and for a deploy's smoke checks, they get that commit's environment: the host starts
 // the file's services beside the run container for as long as the checks take, over a restart of the host
 // client too, and the runner runs the file's setup first, in a checkout of its own, then every check as
 // it always does.
@@ -40,11 +41,18 @@ type checkHold struct {
 }
 
 // checkEnvironmentFor is the `env` arguments for the checks of commit sha in r's container, for an attempt
-// that is about to start. For all but a repair run that is checkEnv, and hold is nil: nothing starts. The
+// that is about to start. For all but a repair run that is checkEnv, and hold is nil: nothing starts. A
+// repair run gets the file that passed a try at sha only when it is the base branch's. The
 // caller ends hold (endChecks), or has it follow the attempt (followChecks).
 func (m *Manager) checkEnvironmentFor(ctx context.Context, r *run, sha string) (vars []string, hold *checkHold, err error) {
 	if !r.repairs() {
 		return r.checkEnv(), nil, nil
+	}
+	// They run beside the run's logins, so only in a setup the base branch has: a tried file that is not that
+	// one has its checks in a container of its own (environment_own.go), or none.
+	base, err := m.readSetupChange(ctx, r, sha, true, nil)
+	if err != nil {
+		return nil, nil, err
 	}
 	if hold, err = r.holdChecks(ctx); err != nil { // a gate's checks and a land's would take each other's services away
 		return nil, nil, err
@@ -53,6 +61,10 @@ func (m *Manager) checkEnvironmentFor(ctx context.Context, r *run, sha string) (
 	if err != nil || source == "" {
 		r.releaseChecks(hold)
 		return nil, nil, err
+	}
+	if !base.older && EnvironmentFingerprint(source) != base.BaseFile {
+		m.endChecks(ctx, r, hold)
+		return nil, nil, nil
 	}
 	e, err := ParseEnvironment([]byte(source))
 	if err == nil {

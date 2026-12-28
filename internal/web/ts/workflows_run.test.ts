@@ -179,6 +179,96 @@ describe("workflows_run.ts", () => {
       },
     ]);
   });
+  test("Approve stays off after a failed reply while the setup file is not read yet", async () => {
+    origSetInterval = globalThis.setInterval;
+    globalThis.setInterval = (() => 0) as unknown as typeof setInterval;
+    for (const [state, waits] of [["unread", true], ["unchanged", false], ["unreadable", false]] as const) {
+      dom = installDom({
+        url: "https://intelligence.test/workflow-runs/run-1",
+        html: `<body><main data-run-id="run-1"><div id="live"></div><p id="error" hidden></p>
+          <div id="ask"><section class="card note"><div class="card-body"><div id="signoff-environment" data-state="${state}"></div>
+            <div class="reply-host"><textarea id="reply"></textarea><div class="side"><button id="approve-signoff" data-run-action="reply"${waits ? " disabled" : ""}>Approve sign-off</button>
+              <button id="send" data-run-action="reply">Send reply</button></div></div>
+          </div></section></div><div id="steps"></div><div id="run-secrets"></div></main></body>`,
+      });
+      globalThis.fetch = (async () => new Response("the server is restarting", { status: 503 })) as unknown as typeof fetch;
+      loadTSModule("workflows_run.ts");
+      const approve = dom.document.getElementById("approve-signoff") as unknown as HTMLButtonElement;
+      const send = dom.document.getElementById("send") as unknown as HTMLButtonElement;
+      (dom.document.getElementById("reply") as unknown as HTMLTextAreaElement).value = "What does it change?";
+      send.click();
+      await tick();
+      await tick();
+      expect(send.disabled).toBe(false);
+      expect(approve.disabled).toBe(waits);
+      await dom.cleanup();
+      dom = undefined;
+    }
+  });
+  test("A live refresh shows what was read of the setup file and keeps what is typed", async () => {
+    origSetInterval = globalThis.setInterval;
+    let poll = (): void => undefined;
+    globalThis.setInterval = ((fn: () => void) => {
+      poll = fn;
+      return 0;
+    }) as unknown as typeof setInterval;
+    const askHTML = (state: string): string => {
+      const off = state === "unread" ? " disabled" : "";
+      const setup = state ? `<div id="signoff-environment" data-state="${state}"><p>Setup file: ${state}</p></div>` : "";
+      return `<div id="ask"><section class="card note"><div class="card-head"><h2>The orchestrator is asking you</h2></div><div class="card-body">
+        <div class="md" id="note"><p>Please look at it.</p></div>${setup}
+        <input type="password" data-secret-id="s1"><button type="button" id="store-secrets">Store</button><button type="button" id="store-secrets-approve"${off}>Store and approve</button>
+        <div class="reply-host"><textarea id="reply"></textarea><div class="side"><button id="approve-signoff" data-run-action="reply"${off}>Approve sign-off</button>
+          <button id="send" data-run-action="reply">Send reply</button></div></div></div></section></div>`;
+    };
+    for (const [from, to, waits] of [
+      ["unread", "changed", false],
+      ["unread", "unreadable", false],
+      ["unread", "", false],
+      ["", "unread", true],
+    ] as const) {
+      dom = installDom({
+        url: "https://intelligence.test/workflow-runs/run-1",
+        html: `<body><main data-run-id="run-1"><div id="live"></div><p id="error" hidden></p>${askHTML(from)}<div id="steps"></div><div id="run-secrets"></div></main></body>`,
+      });
+      const doc = dom.document;
+      const button = (id: string): HTMLButtonElement => doc.getElementById(id) as unknown as HTMLButtonElement;
+      const read = (state: string): Response => new Response(`<html><head><title>Run</title></head><body>${askHTML(state)}</body></html>`, { status: 200 });
+      let answer: (r: Response) => void = () => undefined;
+      globalThis.fetch = (async (_url: string, init?: RequestInit) =>
+        init?.method === "POST" ? new Promise<Response>((resolve) => (answer = resolve)) : read(to)) as unknown as typeof fetch;
+      loadTSModule("workflows_run.ts");
+      const reply = doc.getElementById("reply") as unknown as HTMLTextAreaElement;
+      const secret = doc.querySelector("[data-secret-id]") as unknown as HTMLInputElement;
+      reply.value = "What does it change?";
+      secret.value = "typed";
+      poll();
+      await tick();
+      await tick();
+      expect(doc.getElementById("signoff-environment")?.getAttribute("data-state") ?? "").toBe(to);
+      expect(doc.getElementById("signoff-environment")?.textContent ?? "").toBe(to ? `Setup file: ${to}` : "");
+      expect(button("approve-signoff").disabled).toBe(waits);
+      expect(button("store-secrets-approve").disabled).toBe(waits);
+      expect(doc.getElementById("reply") as unknown).toBe(reply);
+      expect(reply.value).toBe("What does it change?");
+      expect(secret.value).toBe("typed");
+
+      // While a reply is sent nothing offers an approval. One that fails leaves the buttons as the page last had them.
+      secret.value = "";
+      secret.disabled = true;
+      button("send").click();
+      poll();
+      await tick();
+      expect(button("approve-signoff").disabled).toBe(true);
+      answer(new Response("the server is restarting", { status: 503 }));
+      await tick();
+      await tick();
+      expect(button("approve-signoff").disabled).toBe(waits);
+      expect(reply.value).toBe("What does it change?");
+      await dom.cleanup();
+      dom = undefined;
+    }
+  });
   test("Send with every requested secret blank asks first, and posts only once confirmed", async () => {
     origSetInterval = globalThis.setInterval;
     globalThis.setInterval = (() => 0) as unknown as typeof setInterval;

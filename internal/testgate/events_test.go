@@ -51,7 +51,7 @@ func TestDockerEvidence(t *testing.T) {
 	f.write("internal/runner/base.go", "changed")
 	c := f.host(runner)[0]
 	var in string
-	for _, name := range []string{"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerPostgresNeedsEachCapability", "TestTryOnDocker", "TestSavedSetupOnDocker"} {
+	for _, name := range []string{"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerPostgresNeedsEachCapability", "TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker"} {
 		in += event("runner", name, "pass", "")
 	}
 	if err := c.verify(strings.NewReader(in), &bytes.Buffer{}); err == nil {
@@ -87,6 +87,14 @@ func TestDockerEvidence(t *testing.T) {
 		err := c.verify(strings.NewReader(strings.Replace(in, tc.from, tc.to, 1)), &out)
 		if (err == nil) != tc.allowed {
 			t.Errorf("replacing %q with %q: %v", tc.from, tc.to, err)
+		}
+	}
+	own := "TestOwnChecksOnDocker"
+	for why, allowed := range map[string]bool{nft: true, offline: false, "no Docker: daemon unavailable": false} {
+		skipped := event("runner", own, "output", "    environment_docker_test.go:123: "+why+"\n") + event("runner", own, "skip", "")
+		err := c.verify(strings.NewReader(strings.Replace(in, event("runner", own, "pass", ""), skipped, 1)), &out)
+		if (err == nil) != allowed {
+			t.Errorf("%s skipped with %q: %v", own, why, err)
 		}
 	}
 	in = strings.Replace(in, "this host cannot fence run networks", "no Docker", 1)

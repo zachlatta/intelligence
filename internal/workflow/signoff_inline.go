@@ -69,6 +69,8 @@ type SignoffReview struct {
 	Reasons  []string
 	Files    []signoff.File
 	More     bool // the change was too large to read in full, or has more files than are listed
+	// Environment is what it does to the repository's environment file.
+	Environment signoff.EnvironmentChange
 }
 
 // SignoffSecret is a secret slot on the ask: what the agent said of it (or an optional inferred
@@ -221,14 +223,17 @@ func (e *Engine) signoffAskTx(ctx context.Context, tx pgx.Tx, r run, bound int64
 		var decision string
 		var reasons, files []byte
 		var truncated bool
-		err := tx.QueryRow(ctx, `SELECT decision, reasons, coalesce(files, '[]'::jsonb), truncated FROM signoff_reviews
-			WHERE run_id = $1 AND step = $2 ORDER BY id DESC LIMIT 1`, r.ID, r.Step).Scan(&decision, &reasons, &files, &truncated)
+		var env signoff.EnvironmentChange
+		err := tx.QueryRow(ctx, `SELECT decision, reasons, coalesce(files, '[]'::jsonb), truncated,
+				environment_state, environment_reason, environment_fix, environment_change, environment_full, environment_scripts FROM signoff_reviews
+			WHERE run_id = $1 AND step = $2 ORDER BY id DESC LIMIT 1`, r.ID, r.Step).Scan(&decision, &reasons, &files, &truncated,
+			&env.State, &env.Reason, &env.Fix, &env.Diff, &env.Full, &env.Scripts)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 		case err != nil:
 			return SignoffAsk{}, err
 		default:
-			rv := &SignoffReview{Decision: decision, More: truncated}
+			rv := &SignoffReview{Decision: decision, More: truncated, Environment: env}
 			_ = json.Unmarshal(reasons, &rv.Reasons)
 			_ = json.Unmarshal(files, &rv.Files)
 			if len(rv.Files) > 50 {

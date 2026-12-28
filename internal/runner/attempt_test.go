@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -30,9 +31,13 @@ type procEngine struct {
 	ioDir    string
 	binDir   string
 	pathOnly bool
+	baseFile string // the environment file of the base branch, as `runner setup-change` names it
 }
 
 func (e *procEngine) Exec(ctx context.Context, _, _, _ string, argv []string) (ExecResult, error) {
+	if res, ok := ownNothing(argv, e.baseFile); ok {
+		return res, nil
+	}
 	mapped := make([]string, len(argv))
 	for i, a := range argv {
 		if a == IODir || strings.HasPrefix(a, IODir+"/") {
@@ -58,6 +63,15 @@ func (e *procEngine) Exec(ctx context.Context, _, _, _ string, argv []string) (E
 		return res, err
 	}
 	return res, nil
+}
+
+// ownNothing answers `runner setup-change`, for a container whose commits leave the environment file alone.
+func ownNothing(argv []string, baseFile string) (ExecResult, bool) {
+	i := slices.Index(argv, "setup-change")
+	if i < 0 {
+		return ExecResult{}, false
+	}
+	return ExecResult{Output: `{"commit":"` + argv[i+2] + `","baseFile":"` + baseFile + `"}` + "\n"}, true
 }
 
 type procHost struct {

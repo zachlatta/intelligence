@@ -119,9 +119,14 @@ type LandOptions struct {
 	PushEnv  []string
 	// Environment is the fingerprint of the environment file that passed a try at Sha (LandEnvironmentEnv).
 	Environment string
-	Scratch     string // the scratch worktree goes in a new directory beside this path (<Scratch>-*), outside the checkout
-	Tries       int    // zero: DefaultLandTries
-	Sleep       func(time.Duration)
+	// Signoff is the change of that file the run's sign-off showed (LandSignoffEnv).
+	Signoff string
+	// Checked are the outcomes of the checks of a commit that changes that file, from an empty container
+	// with its own setup (LandChecksName): they never run here.
+	Checked *ownChecks
+	Scratch string // the scratch worktree goes in a new directory beside this path (<Scratch>-*), outside the checkout
+	Tries   int    // zero: DefaultLandTries
+	Sleep   func(time.Duration)
 
 	beforePush func(attempt int, landed string) // tests: main moving just before a push
 	afterPush  func()                           // tests: git reads failing once the push returned
@@ -242,7 +247,7 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 			return false, nil
 		}
 	}
-	untried, err := untriedEnvironment(ctx, env, repo, base, landed, o.Sha, o.Environment)
+	ownSetup, untried, err := untriedEnvironment(ctx, env, repo, base, landed, o.Sha, o.Environment)
 	if err != nil {
 		return false, fmt.Errorf("reading %s of %s, before any push: %w", EnvironmentFile, short(landed), err)
 	}
@@ -250,32 +255,51 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 		res.Outcome, res.Detail = LandNotRun, untried
 		return false, nil
 	}
+	unshown, err := unshownEnvironment(ctx, env, repo, base, landed, o.Environment, o.Signoff)
+	if err != nil {
+		return false, fmt.Errorf("comparing %s of %s with what the sign-off showed, before any push: %w", EnvironmentFile, short(landed), err)
+	}
+	if unshown != "" {
+		res.Outcome, res.Detail = LandNotRun, unshown
+		return false, nil
+	}
 	cfg, _, err := gatesConfigAt(ctx, env, repo, landed)
 	if err != nil {
 		res.Outcome, res.Detail = LandChecksFailed, Redact(err.Error())
 		return false, nil
 	}
-	var required, public []GateCheck
-	for _, c := range cfg.gateChecks() {
-		if c.Public {
-			public = append(public, c)
-		} else {
-			required = append(required, c)
-		}
-	}
+	required, public := landCheckKinds(cfg.gateChecks())
 	need, why, err := recheckNeeded(ctx, env, repo, o, base, landed, cfg)
 	if err != nil {
 		return false, err
 	}
-	checkEnv := withEnv(env, "INTELLIGENCE_GATE_SHA="+landed, "INTELLIGENCE_LAND_BASE="+base, "INTELLIGENCE_LAND_RANGE="+res.Range)
+	checkEnv := withLandRange(env, base, landed)
+	run := func(checks []GateCheck) ([]GateOutcome, bool) { return runCheckList(ctx, checkEnv, scratch, checks) }
+	if ownSetup {
+		// Another setup than the run's: its checks ran where nothing of the run's is, or not at all. An earlier
+		// pass does not stand for them, for it may be one in the run's own setup.
+		need, why = true, ""
+		if missing := o.Checked.missing(landed, base, required, public); missing != "" {
+			res.Outcome, res.Detail = LandNotRun, missing
+			return false, nil
+		}
+		if o := o.Checked.setupFailure(); o != nil {
+			res.Checks = append(res.Checks, *o)
+			res.Outcome, res.Detail = LandChecksFailed, "the setup "+short(landed)+" brings failed before its checks"
+			return false, nil
+		}
+		run = o.Checked.outcomes
+	}
 	if need && len(required) > 0 {
 		res.Rechecked = true
-		if o := setUpChecks(ctx, env, repo, landed, scratch+"-setup"); o != nil {
+		if ownSetup {
+			// The start of the container they ran in was their setup.
+		} else if o := setUpChecks(ctx, env, repo, landed, scratch+"-setup"); o != nil {
 			res.Checks = append(res.Checks, *o)
 			res.Outcome, res.Detail = LandChecksFailed, "the environment of the required checks could not be set up"
 			return false, nil
 		}
-		out, ok := runCheckList(ctx, checkEnv, scratch, required)
+		out, ok := run(required)
 		res.Checks = append(res.Checks, out...)
 		if !ok {
 			res.Outcome = LandChecksFailed
@@ -288,7 +312,7 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 		res.RecheckSkipped = "the repository declares no required checks"
 	}
 	if len(public) > 0 {
-		out, ok := runCheckList(ctx, checkEnv, scratch, public)
+		out, ok := run(public)
 		res.Checks = append(res.Checks, out...)
 		if !ok {
 			res.Outcome = LandPublicFailed
@@ -607,12 +631,19 @@ func mainLandLocked(ctx context.Context, c *Config, sha, attested, out string) (
 	defer unlock()
 	env := c.gitEnv()
 	tried := envOf(env, LandEnvironmentEnv)
-	env = withoutEnv(env, LandEnvironmentEnv)
+	checked, err := readLandChecks(out, envOf(env, LandChecksEnv))
+	if err != nil {
+		return LandResult{}, false, err
+	}
+	shown := envOf(env, LandSignoffEnv)
+	for _, k := range []string{LandEnvironmentEnv, LandChecksEnv, LandSignoffEnv} {
+		env = withoutEnv(env, k)
+	}
 	if c.GitName != "" && c.GitEmail != "" {
 		env = withEnv(env, "GIT_COMMITTER_NAME="+c.GitName, "GIT_COMMITTER_EMAIL="+c.GitEmail)
 	}
 	res, err := RunLand(ctx, env, dir, LandOptions{Sha: sha, Attested: attested, Approval: approval, Branch: landBranch(ctx, c, dir),
-		Environment: tried, PushURL: push, PushEnv: pushEnv, Scratch: filepath.Join(lands, sha[:12])})
+		Environment: tried, Signoff: shown, Checked: checked, PushURL: push, PushEnv: pushEnv, Scratch: filepath.Join(lands, sha[:12])})
 	if err != nil {
 		return res, false, err // before any push: RunLand never fails after one
 	}

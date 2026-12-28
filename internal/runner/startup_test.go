@@ -53,6 +53,7 @@ type stubServer struct {
 	tries   []stubTry
 	noTry   string // why there is no room for a try
 	tryTime int    // a try's limit in seconds; 0: a minute
+	shown   any    // what the run's sign-off showed of the environment file; nil: no person signs
 
 	builds  []stubBuild
 	noBuild string // why there is no room to save a setup
@@ -60,7 +61,7 @@ type stubServer struct {
 }
 
 // stubTry is a try as the server has it.
-type stubTry struct{ ID, Commit, Source, Result, Error string }
+type stubTry struct{ ID, Commit, Source, Result, Error, Purpose, Run string }
 
 // stubBuild is the making of a saved setup as the server has it.
 type stubBuild struct {
@@ -162,8 +163,14 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 			answer(map[string]any{"no_room": s.noTry})
 			return
 		}
+		// As the real one: a commit's checks run in the setup it brings only after a passed try of the run's.
+		purpose, _ := in["purpose"].(string)
+		if purpose != "" && s.passed(p, in["commit"]) != EnvironmentFingerprint(in["source"].(string)) {
+			refuse(http.StatusConflict, "no passing try")
+			return
+		}
 		id := fmt.Sprintf("%08x-0000-4000-8000-00000000c0de", 0xfeed0000+len(s.tries))
-		s.tries = append(s.tries, stubTry{ID: id, Commit: in["commit"].(string), Source: in["source"].(string)})
+		s.tries = append(s.tries, stubTry{ID: id, Commit: in["commit"].(string), Source: in["source"].(string), Purpose: purpose, Run: strings.Split(p, "/")[4]})
 		answer(map[string]any{"id": id, "memory_mb": 4096, "cpus": 2, "limit_seconds": cmp.Or(s.tryTime, 60)})
 	case strings.HasSuffix(p, "/environment/setup-builds"):
 		if s.noBuild != "" {
@@ -201,13 +208,11 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		answer(map[string]any{})
 	case strings.HasSuffix(p, "/tries/passed"):
-		fingerprint := ""
-		for _, t := range s.tries {
-			if t.Result == TryPassed && t.Commit == in["commit"] {
-				fingerprint = EnvironmentFingerprint(t.Source)
-			}
+		shown := s.shown
+		if shown == nil {
+			shown = map[string]any{"needed": false}
 		}
-		answer(map[string]any{"fingerprint": fingerprint})
+		answer(map[string]any{"fingerprint": s.passed(p, in["commit"]), "signoff": shown})
 	case strings.HasSuffix(p, "/checkpoints/latest"):
 		refuse(http.StatusNotFound, "no checkpoint")
 	case strings.HasSuffix(p, "/revoke"):
@@ -226,6 +231,16 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 	default:
 		answer(map[string]any{})
 	}
+}
+
+// passed is the fingerprint of the file that passed a try at commit in the run path names.
+func (s *stubServer) passed(path string, commit any) (fingerprint string) {
+	for _, t := range s.tries {
+		if t.Purpose == "" && t.Result == TryPassed && t.Commit == commit && t.Run == strings.Split(path, "/")[4] {
+			fingerprint = EnvironmentFingerprint(t.Source)
+		}
+	}
+	return fingerprint
 }
 
 func (s *stubServer) current() phaseRow {

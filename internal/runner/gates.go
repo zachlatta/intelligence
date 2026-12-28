@@ -265,6 +265,9 @@ func gateCheck(it map[string]string) (GateCheck, error) {
 	if !gateNameRE.MatchString(c.Name) {
 		return c, fmt.Errorf("name %q: want lower-case letters, digits, '.', '_' or '-'", c.Name)
 	}
+	if c.Name == setUpCheck {
+		return c, fmt.Errorf("the name %q is Intelligence's own, for a setup that failed before the checks", c.Name)
+	}
 	if strings.TrimSpace(c.Run) == "" || strings.ContainsAny(c.Run, "\n\x00") {
 		return c, fmt.Errorf("%s needs run: one command line", c.Name)
 	}
@@ -461,6 +464,11 @@ func gatesConfigAt(ctx context.Context, env []string, repo, sha string) (GatesCo
 // RunGates runs the checks declared at sha in a scratch checkout of it (a new directory beside
 // scratch, <scratch>-*), outside repo's working tree, so only what is committed counts. After a required check fails the rest are skipped.
 func RunGates(ctx context.Context, env []string, repo, sha, scratch string) (GateResult, error) {
+	return runGates(ctx, env, env, repo, sha, scratch)
+}
+
+// runGates is RunGates with env for the runner's own Git commands and checkEnv for the checks.
+func runGates(ctx context.Context, env, checkEnv []string, repo, sha, scratch string) (GateResult, error) {
 	res := GateResult{Head: sha}
 	if !shaRE.MatchString(sha) {
 		return res, fmt.Errorf("%q is not a commit's id", sha)
@@ -494,13 +502,13 @@ func RunGates(ctx context.Context, env []string, repo, sha, scratch string) (Gat
 		}
 	}
 	failed := false
-	if o := setUpChecks(ctx, env, repo, sha, scratch+"-setup"); o != nil {
+	if o := setUpChecks(ctx, checkEnv, repo, sha, scratch+"-setup"); o != nil {
 		failed, res.Checks = true, append(res.Checks, *o)
 	}
 	for _, c := range ordered {
 		o := GateOutcome{Name: c.Name, Run: c.Run, Required: c.Required, Heavy: c.Heavy, Result: GateSkipped}
 		if !failed {
-			o = runCheck(ctx, withEnv(env, "INTELLIGENCE_GATE_CHECK="+c.Name, "INTELLIGENCE_GATE_SHA="+sha), wt, c)
+			o = runCheck(ctx, withEnv(checkEnv, "INTELLIGENCE_GATE_CHECK="+c.Name, "INTELLIGENCE_GATE_SHA="+sha), wt, c)
 			failed = c.Required && o.Result != GatePass
 		}
 		res.Checks = append(res.Checks, o)

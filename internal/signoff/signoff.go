@@ -57,6 +57,37 @@ type Diff struct {
 	// several merge bases, a base branch reset under the run, work both sides changed, a shallow
 	// checkout): each needs a human.
 	Hold []string `json:"hold,omitempty"`
+	// Environment is what the change's commits do to the repository's environment file, which every
+	// later run's container is set up with; nil from a runner that does not read it.
+	Environment *EnvironmentChange `json:"environment,omitempty"`
+}
+
+// What a sign-off knows of a change to the environment file (EnvironmentChange.State).
+const (
+	EnvironmentChanged   = "changed"
+	EnvironmentUnchanged = "unchanged"
+	EnvironmentUnread    = "unread" // not read yet: a person's approval waits for it
+	// EnvironmentUnreadable: it was read again as often as it is, and none did. A person can approve, and a
+	// change of the file does not land on that approval.
+	EnvironmentUnreadable = "unreadable"
+	// EnvironmentUnavailable: this sign-off shows nothing of the file, and never will (nobody signs it,
+	// or the run's container has a runner from before it was read). A change of the file does not land
+	// on a person's approval from it.
+	EnvironmentUnavailable = "unavailable"
+)
+
+// EnvironmentChange is what a change does to the repository's environment file, for a person to sign.
+type EnvironmentChange struct {
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"` // why it is not shown
+	Fix    bool   `json:"fix,omitempty"`    // unread for what the commits hold: only other commits help
+	Diff   string `json:"diff,omitempty"`   // unified, of a changed one
+	Full   bool   `json:"full,omitempty"`   // Diff has all of the change
+	// From and To name the versions of the file: a fingerprint, or "-" for no file.
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
+	// Scripts are the files its setup runs that the change touches as well.
+	Scripts []string `json:"scripts,omitempty"`
 }
 
 // File is one changed path: Status is git's (A, M, D, R, C, T), OldPath a rename's or copy's

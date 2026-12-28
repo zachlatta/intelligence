@@ -800,3 +800,79 @@ head -c 20000000 /dev/urandom > "$HOME/.cache/big"
 		t.Error("the making left its directory")
 	}
 }
+
+// TestOwnChecksOnDocker is a commit that brings a repository's first environment file, with a Postgres its
+// checks need, in real containers: tried from inside the run's, checked at a gate and at a land in empty
+// ones, with a database of their own, and landed. The checks look for what the run holds and find none
+// of it, and nothing of theirs is left. It needs what TestEnvironmentOnDocker needs.
+//
+//	INTELLIGENCE_NETFW_NFT="sudo -n nft" go test -run TestOwnChecksOnDocker -v ./internal/runner
+func TestOwnChecksOnDocker(t *testing.T) {
+	id := randomRunID(t)
+	runs := []string{id}
+	rig := newDockerRig(t, &runs)
+	const count = "test \"$(psql \"$DATABASE_URL\" -tAc 'SELECT count(*) FROM widgets')\" = 0"
+	_, src := repoWith(t, map[string]string{"README.md": "hello\n"})
+	dir, err := rig.m.runDir(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "work"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bare := filepath.Join(dir, "work", "app.git")
+	gitT(t, dir, "clone", "-q", "--bare", filepath.Join(filepath.Dir(src), "app.git"), bare)
+	res, err := rig.m.Create(t.Context(), CreateSpec{RunID: id, Image: "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64),
+		Repo: "file:///work/app.git", Branch: "wf-task-1", CPUs: 2, MemoryMB: 1024, NoPaseo: true, NoRestore: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "work", "home", "login"), []byte("the run's login"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(dir, "work", "app")
+	look := "fail() { echo \"FOUND $1\"; exit 1; }\n" +
+		"[ ! -e /run/intelligence/sock/" + AgentSockName + " ] || fail socket\n[ ! -e \"$HOME/login\" ] || fail login\n[ ! -e /work/app.git ] || fail origin\n" +
+		"grep -q igt_setup /run/intelligence/sock/" + GatewayName + " || fail 'another token'\n" +
+		"! env | grep -E '^PDW_|^INTELLIGENCE_(GATEWAY|AGENT|SECRET|RUN)' || fail settings\n" +
+		"! grep -rlE 'irt_|igt_test|" + id + "' /run/intelligence/sock /work/home || fail credential\n" + count + "\n" +
+		"git log -p origin/main..HEAD | grep -q '^+version: 1' || fail 'no change'\n"
+	writeFiles(t, work, map[string]string{"look": look, GatesFile: "checks:\n  - {name: database, run: sh ./look}\n  - {name: public, run: 'test -n \"$APP\"', public: true}\n",
+		EnvironmentFile: "version: 1\nservices:\n  - name: postgres\n    image: " + rig.image + "\n    env: {POSTGRES_PASSWORD: postgres, POSTGRES_DB: app}\n" +
+			"    command: [postgres, -c, fsync=off]\n    ready: pg_isready -h 127.0.0.1 -U postgres -d app\n    memoryMB: 256\n" +
+			"env: {APP: new, DATABASE_URL: \"postgresql://postgres:postgres@postgres:5432/app\"}\n" +
+			"setup:\n  - psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -c 'CREATE TABLE widgets (n int)'\ncheck: " + count + "\n"})
+	gitT(t, work, "add", "-A")
+	gitT(t, work, "commit", "-q", "-m", "a first setup")
+	sha := gitT(t, work, "rev-parse", "HEAD")
+	if g, err := rig.m.Gate(t.Context(), id, "own-gate-1", sha, nil); err != nil || g.Passed() || !strings.HasPrefix(g.Checks[0].Output, RunTheTryFirst) {
+		t.Fatalf("untried: %+v (%v)", g, err)
+	}
+	if out, err := exec.Command("docker", "exec", "--user", fmt.Sprint(os.Getuid()), "--workdir", "/work/app", res.Container, "intelligence", "environment", "try").CombinedOutput(); err != nil {
+		t.Fatalf("the try: %v\n%s", err, out)
+	}
+	if g, err := rig.m.Gate(t.Context(), id, "own-gate-2", sha, nil); err != nil || !g.Passed() || len(g.Checks) != 2 {
+		t.Fatalf("the gate: %+v (%v)", g, err)
+	}
+	gen := 0
+	l, err := rig.m.Land(t.Context(), LandRequest{RunID: id, RequestID: 1, CommandID: landCmd, Sha: sha, Generation: &gen})
+	if err != nil || l.Outcome != LandLanded || !l.Rechecked || checkResults(l) != "database:pass,public:pass" || gitT(t, bare, "rev-parse", "main") != sha {
+		t.Fatalf("the land: %+v (%v)", l, err)
+	}
+	tries := rig.server.tried()
+	if len(tries) != 3 {
+		t.Errorf("recorded %+v", tries)
+	}
+	for _, s := range tries {
+		if left := dockerT(t, "ps", "-aq", "--filter", "label="+LabelRun+"="+s.ID); left != "" {
+			t.Errorf("containers left of %+v: %s", s, left)
+		}
+		n, _ := netfw.NamesFor(s.ID)
+		if exec.Command("docker", "network", "inspect", n.Network).Run() == nil {
+			t.Errorf("a network left of %+v", s)
+		}
+	}
+	if exists(filepath.Join(dir, tryDirName)) {
+		t.Error("a directory is left")
+	}
+}

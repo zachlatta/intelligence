@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/gatewayrelay"
 )
 
@@ -496,7 +497,7 @@ var (
 // redactOutput is a command's output with anything that looks like a credential taken out: the
 // run's error is readable with SQL.
 func redactOutput(s string) string {
-	s = Redact(strings.ReplaceAll(strings.ToValidUTF8(s, "?"), "\x00", ""))
+	s = agenttext.Redact(Redact(strings.ReplaceAll(strings.ToValidUTF8(s, "?"), "\x00", "")))
 	s = privateKeyRE.ReplaceAllString(s, "…")
 	s = keyEndRE.ReplaceAllString(s, "…")
 	s = credentialRE.ReplaceAllString(s, "…")

@@ -592,6 +592,14 @@
 {{$cur := index .Run.Steps .Run.Step}}{{$human := and (not $.AskAhead) (or $cur.RequireHumanSignoff (eq .Run.Status "parked_signoff"))}}{{$signoff := or $human (and (not $.AskAhead) (eq $cur.Kind "signoff"))}}
 <section class="card note ask-card"><div class="card-head"><h2>{{if .WaitTarget.HeldFor}}What you approved{{else}}The orchestrator is asking you{{end}}</h2><span class="meta grow">{{if $.AskAhead}}ahead, for {{$.AskAhead}}: the run keeps going meanwhile, and waits there if it gets there first{{else}}at {{$cur.Title}}{{end}}</span></div>
   <div class="card-body">{{if $.DevboxTeardownAt}}<p class="banner note" id="devbox-teardown-deadline">Running on ephemeral devbox <span class="mono">{{.Run.Host}}</span> — tears down {{at $.DevboxTeardownAt "short"}}{{with $.DevboxTeardownIn}} ({{.}}){{end}}. Reply before then, or the run will be moved back to its home host when the box ends.</p>{{end}}<div class="md" id="note">{{if $.AskAhead}}{{markdown $.AskAheadNote}}{{else}}{{markdown .Run.Note}}{{end}}</div>
+    {{$unread := false}}{{with $.SignoffEnvironment}}{{$unread = eq .State "unread"}}<div id="signoff-environment" data-state="{{.State}}">
+      {{if eq .State "changed"}}<h3>Changes how the repository is set up</h3><p class="meta">What this change does to <code>.intelligence/environment.yaml</code>. Once it lands, every new run starts with it.</p>
+      {{if not .Full}}<p class="banner" role="alert"><strong>Not shown in full.</strong> The change of this file is too long to show, so it cannot land from this sign-off.</p>{{end}}<pre class="env-error">{{.Diff}}</pre>
+      {{else if eq .State "unchanged"}}<p class="meta">Setup file (<code>.intelligence/environment.yaml</code>): unchanged.</p>
+      {{else if eq .State "unread"}}<p class="banner" role="alert"><strong>Setup file not read yet.</strong> Intelligence has not read whether this change changes <code>.intelligence/environment.yaml</code>, so you cannot approve it yet.{{if .Fix}} As the run has it: {{.Reason}}. Reply to send the run back to fix that: waiting does not help.{{else}} It reads it again by itself, a few times at most.{{with .Reason}} Why not yet: {{.}}.{{end}}{{end}}</p>
+      {{else if eq .State "unreadable"}}<p class="banner" role="alert"><strong>Setup file could not be read.</strong> Intelligence tried several times and does not know whether this change changes <code>.intelligence/environment.yaml</code>. You can approve: if it does change it, it will not land from this sign-off.{{with .Reason}} Why: {{.}}.{{end}}</p>
+      {{else}}<p class="banner note"><strong>Setup file not shown.</strong> {{with .Reason}}Why: {{.}}.{{else}}This sign-off was recorded before Intelligence read <code>.intelligence/environment.yaml</code> for one, so a change of it cannot land on an approval of this sign-off.{{end}}</p>{{end}}
+      {{with .Scripts}}<p id="signoff-setup-scripts">The commit also changes what the setup runs: {{range $i, $s := .}}{{if $i}}, {{end}}<code>{{$s}}</code>{{end}}.</p>{{end}}</div>{{end}}
     {{if $.PendingSecrets}}
     <div class="secret-box" id="secret-box">
       <div class="secret-box-head">
@@ -615,7 +623,7 @@
       {{end}}
       <div class="secret-actions">
         {{if $human}}
-        <button type="button" class="btn primary sm" id="store-secrets-approve" data-secret-approve="true"{{if not $.SecretsConfigured}} disabled{{end}}>Store {{if eq (len $.PendingSecrets) 1}}secret{{else}}secrets{{end}} &amp; approve sign-off</button>
+        <button type="button" class="btn primary sm" id="store-secrets-approve" data-secret-approve="true"{{if or $unread (not $.SecretsConfigured)}} disabled{{end}}>Store {{if eq (len $.PendingSecrets) 1}}secret{{else}}secrets{{end}} &amp; approve sign-off</button>
         <button type="button" class="btn sm" id="store-secrets"{{if not $.SecretsConfigured}} disabled{{end}}>Store {{if eq (len $.PendingSecrets) 1}}secret{{else}}secrets{{end}} &amp; reply</button>
         {{else}}
         <button type="button" class="btn primary sm" id="store-secrets"{{if not $.SecretsConfigured}} disabled{{end}}>Store {{if eq (len $.PendingSecrets) 1}}secret{{else}}secrets{{end}} &amp; reply</button>
@@ -630,7 +638,7 @@
       <p class="hint">{{if .ReplyText}}Its drafted reply is in the box below. Edit it, then send it yourself: nothing is sent until you do.{{else}}A suggestion only: nothing is sent until you reply.{{end}}</p>
     </div>{{end}}
     <div class="reply-host" data-submit="#send"{{if $.Dictation}} data-dictation="{{$.Dictation}}"{{end}}><textarea id="reply" placeholder="{{if $.PendingSecrets}}Optional non-secret note (never paste secret values here), or send a plain reply without storing a secret.{{else if $human}}Optional note with approval, or type requested changes / rejection and click Send reply.{{else}}Reply in your own words. The orchestrator reads it and decides what to do.{{end}}">{{with $.AskPrefill}}{{.ReplyText}}{{end}}</textarea>
-      <div class="side">{{if $signoff}}<button class="btn {{if not $.PendingSecrets}}primary {{end}}sm" id="approve-signoff" data-run-action="reply" data-approve="true">Approve sign-off</button><button class="btn sm" id="send" data-run-action="reply" title="⌘/Ctrl Enter (reply without approving)">Send reply</button>{{else}}<button class="btn {{if not $.PendingSecrets}}primary {{end}}sm" id="send" data-run-action="reply" title="⌘/Ctrl Enter">{{if $.PendingSecrets}}Send plain reply{{else}}Send{{end}}</button>{{end}}{{if $.Dictation}}{{template "dictationbutton"}}{{end}}</div></div>
+      <div class="side">{{if $signoff}}<button class="btn {{if not $.PendingSecrets}}primary {{end}}sm" id="approve-signoff" data-run-action="reply" data-approve="true"{{if $unread}} disabled{{end}}>Approve sign-off</button><button class="btn sm" id="send" data-run-action="reply" title="⌘/Ctrl Enter (reply without approving)">Send reply</button>{{else}}<button class="btn {{if not $.PendingSecrets}}primary {{end}}sm" id="send" data-run-action="reply" title="⌘/Ctrl Enter">{{if $.PendingSecrets}}Send plain reply{{else}}Send{{end}}</button>{{end}}{{if $.Dictation}}{{template "dictationbutton"}}{{end}}</div></div>
     <div id="reply-attachments"></div>
     {{if and $signoff (not $.PendingSecrets)}}<div class="hold-row" id="hold-row"><label for="hold-kind">Once approved, land</label>
       <select id="hold-kind"><option value="">when it is ready</option><option value="lands">after another run lands</option><option value="watch">after another run's watch ends</option></select>
@@ -678,7 +686,7 @@
   {{with .Setup}}<p class="meta side-line" id="run-setup-copy">Setup {{.}}.</p>{{end}}
   {{with .NotApplied}}<p class="meta side-line">Not applied yet: {{join . ", "}}. Read and recorded; nothing acts on them.</p>{{end}}</div></section>{{end}}
 {{with .EnvironmentTries}}<section class="card side-card" id="run-environment-tries"><div class="card-head"><h2>Environment tries</h2><span class="meta grow">started for real</span></div><div class="card-body"><ul class="env-tries">{{range .}}<li>
-  <div class="env-try"><span class="badge {{.Badge}}">{{.Result}}</span> <span class="mono" title="commit {{.Commit}}, environment.yaml {{.Fingerprint}}">{{short .Commit}}</span> <span class="meta">{{at .StartedAt "short"}}{{with .Took}} · {{.}}{{end}}</span></div>
+  <div class="env-try"><span class="badge {{.Badge}}">{{.Result}}</span> <span class="mono" title="commit {{.Commit}}, environment.yaml {{.Fingerprint}}">{{short .Commit}}</span> <span class="meta">{{with .For}}for its {{.}}’s checks · {{end}}{{at .StartedAt "short"}}{{with .Took}} · {{.}}{{end}}</span></div>
   {{with .Phases}}<p class="meta side-line">{{range $i, $p := .}}{{if $i}} · {{end}}{{$p.Name}} {{$p.Took}}{{end}}</p>{{end}}
   {{with .Error}}<pre class="env-error">{{.}}</pre>{{end}}</li>{{end}}</ul></div></section>{{end}}
 {{if .ActiveStandingInputs}}<section class="card side-card" id="run-standing-inputs"><div class="card-head"><h2>Standing inputs</h2><span class="badge">{{len .ActiveStandingInputs}}</span><span class="meta grow">active for this scope</span></div><div class="card-body"><ul class="standing-list">{{range .ActiveStandingInputs}}<li class="standing-item">
