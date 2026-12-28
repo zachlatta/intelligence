@@ -41,7 +41,8 @@ type Grant struct {
 	CredentialID    string // the derived_credentials row
 	RunCredentialID string // "": host-scoped or Paseo bot turn
 	AccountID       int64
-	RunID           string // "" for a host-scoped or bot-turn token
+	RunID           string // "" for a host-scoped, bot-turn or train token
+	TrainID         string // "" when not a container merge train
 	BotID           string // "" when not a bot turn
 	BotTurnID       string // "" when not a bot turn
 	RoutineID       string // "" when not a routine bot turn
@@ -90,6 +91,7 @@ type Verifier struct {
 	epoch               uint64 // bumped by every eviction, so a lookup racing one is not cached
 	listening           atomic.Bool
 	lookups             atomic.Int64 // database reads, for tests
+	legacyTrainLogged   atomic.Bool
 	legacyBotTurnLogged atomic.Bool
 }
 
@@ -169,8 +171,8 @@ func checkHost(g Grant, host string) (Grant, error) {
 
 // lookup reads the token's grant, and until when it holds without another look: the token's
 // expiry, its root's hard expiry and its root's idle deadline. When the gateway deploys before the
-// server adds derived_credentials.bot_turn_id, it falls back to the pre-migration query (logged
-// once) so live tokens keep working until the server migrates.
+// server adds run_credentials.train_id or derived_credentials.bot_turn_id, it falls back to the
+// pre-migration queries (logged once) so live tokens keep working until the server migrates.
 func (v *Verifier) lookup(ctx context.Context, hash []byte, now time.Time) (Grant, time.Time, error) {
 	v.lookups.Add(1)
 	var (
@@ -179,7 +181,8 @@ func (v *Verifier) lookup(ctx context.Context, hash []byte, now time.Time) (Gran
 		revoked, rootDead         bool
 	)
 	err := v.DB.QueryRow(ctx, `SELECT d.id::text, coalesce(d.run_credential_id::text, ''), d.account_id,
-			coalesce(r.run_id::text, ''), coalesce(bt.bot_id::text, ''), coalesce(bt.id::text, ''), coalesce(bt.routine_id::text, ''),
+			coalesce(r.run_id::text, ''), coalesce(r.train_id::text, ''),
+			coalesce(bt.bot_id::text, ''), coalesce(bt.id::text, ''), coalesce(bt.routine_id::text, ''),
 			d.host, d.providers, d.routes,
 			d.budget_usd::float8, coalesce(d.cap_tokens, 0), d.expires_at, d.revoked_at IS NOT NULL,
 			coalesce(r.revoked_at IS NOT NULL OR r.suspended_at IS NOT NULL, false),
@@ -188,9 +191,28 @@ func (v *Verifier) lookup(ctx context.Context, hash []byte, now time.Time) (Gran
 		LEFT JOIN run_credentials r ON r.id = d.run_credential_id
 		LEFT JOIN bot_turns bt ON bt.id = coalesce(r.bot_turn_id, d.bot_turn_id)
 		WHERE d.token_hash = $1 AND d.kind = 'gateway'`, hash).
-		Scan(&g.CredentialID, &g.RunCredentialID, &g.AccountID, &g.RunID, &g.BotID, &g.BotTurnID, &g.RoutineID,
+		Scan(&g.CredentialID, &g.RunCredentialID, &g.AccountID, &g.RunID, &g.TrainID,
+			&g.BotID, &g.BotTurnID, &g.RoutineID,
 			&g.Host, &g.Providers, &g.Routes,
 			&g.BudgetUSD, &g.CapTokens, &expires, &revoked, &rootDead, &rootHard, &idleAt)
+	if missingColumn(err, "train_id") {
+		if v.legacyTrainLogged.CompareAndSwap(false, true) {
+			v.logf("gatewayauth: run_credentials has no train_id column yet; verifying tokens without train attribution until the server migrates")
+		}
+		err = v.DB.QueryRow(ctx, `SELECT d.id::text, coalesce(d.run_credential_id::text, ''), d.account_id,
+				coalesce(r.run_id::text, ''), coalesce(bt.bot_id::text, ''), coalesce(bt.id::text, ''), coalesce(bt.routine_id::text, ''),
+				d.host, d.providers, d.routes,
+				d.budget_usd::float8, coalesce(d.cap_tokens, 0), d.expires_at, d.revoked_at IS NOT NULL,
+				coalesce(r.revoked_at IS NOT NULL OR r.suspended_at IS NOT NULL, false),
+				r.hard_expires_at, coalesce(r.last_used_at, r.created_at) + r.idle_timeout
+			FROM derived_credentials d
+			LEFT JOIN run_credentials r ON r.id = d.run_credential_id
+			LEFT JOIN bot_turns bt ON bt.id = coalesce(r.bot_turn_id, d.bot_turn_id)
+			WHERE d.token_hash = $1 AND d.kind = 'gateway'`, hash).
+			Scan(&g.CredentialID, &g.RunCredentialID, &g.AccountID, &g.RunID, &g.BotID, &g.BotTurnID, &g.RoutineID,
+				&g.Host, &g.Providers, &g.Routes,
+				&g.BudgetUSD, &g.CapTokens, &expires, &revoked, &rootDead, &rootHard, &idleAt)
+	}
 	if missingColumn(err, "bot_turn_id") {
 		if v.legacyBotTurnLogged.CompareAndSwap(false, true) {
 			v.logf("gatewayauth: derived_credentials has no bot_turn_id column yet; verifying tokens without bot attribution until the server migrates")

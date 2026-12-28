@@ -336,7 +336,7 @@ func (b *Broker) GitHubCredential(ctx context.Context, req GitHubCredentialReque
 	if !ok || (req.Profile != "" && req.Profile != "read") {
 		return GitHubToken{}, ErrBadRequest
 	}
-	rt, err := b.liveRoot(ctx, `token_hash = $1`, hash)
+	rt, err := b.liveGitHubRoot(ctx, `token_hash = $1`, hash)
 	if err != nil {
 		return GitHubToken{}, err
 	}
@@ -356,7 +356,7 @@ func (b *Broker) GitHubProxy(ctx context.Context, req GitHubProxyRequest) (GitHu
 	if !ok || req.Host == "" {
 		return GitHubToken{}, ErrUnauthorized
 	}
-	rt, routes, err := b.gatewayRoot(ctx, hash, req.Host)
+	rt, routes, err := b.gatewayGitHubRoot(ctx, hash, req.Host)
 	if err != nil {
 		return GitHubToken{}, err
 	}
@@ -398,11 +398,21 @@ func (b *Broker) githubAuthorize(ctx context.Context, rt root, repo, profile, de
 	var lease *string
 	if profile == "land" {
 		var id string
-		err := b.DB.QueryRow(ctx, `SELECT id::text FROM repo_land_leases
-			WHERE account_id = $1 AND repo = $2 AND run_id = $3::uuid AND released_at IS NULL AND expires_at > $4`,
-			rt.AccountID, repo, nullable(rt.Owner.RunID), now).Scan(&id)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return GitHubToken{}, &DeniedError{Reason: "this run does not hold the land lease of " + repo + ": a write token is minted only for the land step"}
+		var err error
+		if rt.Owner.TrainID != "" {
+			err = b.DB.QueryRow(ctx, `SELECT id::text FROM repo_land_leases
+				WHERE account_id = $1 AND lower(repo) = lower($2) AND train_id = $3::uuid AND released_at IS NULL AND expires_at > $4`,
+				rt.AccountID, repo, rt.Owner.TrainID, now).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return GitHubToken{}, &DeniedError{Reason: "this merge train does not hold the land lease of " + repo + ": a write token is minted only for the land step"}
+			}
+		} else {
+			err = b.DB.QueryRow(ctx, `SELECT id::text FROM repo_land_leases
+				WHERE account_id = $1 AND repo = $2 AND run_id = $3::uuid AND released_at IS NULL AND expires_at > $4`,
+				rt.AccountID, repo, nullable(rt.Owner.RunID), now).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return GitHubToken{}, &DeniedError{Reason: "this run does not hold the land lease of " + repo + ": a write token is minted only for the land step"}
+			}
 		}
 		if err != nil {
 			return GitHubToken{}, err
@@ -502,10 +512,39 @@ func permString(p map[string]string) string {
 	return strings.Join(parts, ", ")
 }
 
-// githubAllowed is whether rt's run may reach repo: its own repository (workflow_runs.repo_url),
-// or a github_app catalog entry named repo that the run requested and was granted, approved when
-// its approval is per_run.
+// githubAllowed is whether rt's run or container merge train may reach repo: for a train, only its
+// own releasing container train on a confirmed, unstopped land queue (never the secret catalog);
+// for a run, its own repository (workflow_runs.repo_url), or a github_app catalog entry named repo
+// that the run requested and was granted, approved when its approval is per_run.
 func (b *Broker) githubAllowed(ctx context.Context, rt root, repo string) error {
+	if rt.Owner.TrainID != "" {
+		var ok bool
+		err := b.DB.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1
+			FROM repo_merge_trains t
+			JOIN repo_queue_settings s ON s.account_id = t.account_id AND lower(s.repo) = lower(t.repo)
+			WHERE t.id = $1::uuid
+			  AND t.account_id = $2
+			  AND t.state = 'releasing'
+			  AND t.runtime = 'container'
+			  AND t.host = $3
+			  AND lower(t.repo) = lower($4)
+			  AND s.mode = 'land'
+			  AND s.file_mode = 'land'
+			  AND NOT s.stopped
+			  AND s.land_confirmed_at IS NOT NULL
+			  AND s.land_confirmed_write = s.updated_at
+			  AND s.land_seal IS NOT NULL
+			  AND s.land_binding IS NOT NULL
+		)`, rt.Owner.TrainID, rt.AccountID, rt.Host, repo).Scan(&ok)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return &DeniedError{Reason: "this merge train is not authorised to access " + repo + ": it must be a releasing container train on this host for a confirmed, unstopped land queue"}
+		}
+		return nil
+	}
 	if rt.Owner.RunID != "" {
 		var own string
 		if err := b.DB.QueryRow(ctx, `SELECT coalesce(repo_url, '') FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`,
@@ -668,4 +707,290 @@ func (b *Broker) sweepGitHub(ctx context.Context, now time.Time) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// GitHubCheckRepoRequest asks the broker to inspect a repository using the account's github_app
+// installation (BROKER_GITHUB_APP_ID + sealed github_app_key): installation permissions, branch
+// protection rules, tip SHA, and /.intelligence/queue.txt + /.intelligence/release.json on Branch.
+type GitHubCheckRepoRequest struct {
+	AccountID int64  `json:"account_id"`
+	Repo      string `json:"repo"`             // github.com/<owner>/<name>
+	Branch    string `json:"branch,omitempty"` // "": repository's default branch
+}
+
+// GitHubRepoFile is one configuration file read from the repository's branch.
+type GitHubRepoFile struct {
+	Found   bool   `json:"found"`
+	Content string `json:"content,omitempty"`
+	SHA     string `json:"sha,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// GitHubRepoCheck is the result of inspecting a repository's GitHub App installation, branch
+// protection rules, and queue/release config files. Never carries a token.
+type GitHubRepoCheck struct {
+	OK          bool              `json:"ok"`
+	Code        string            `json:"code,omitempty"`
+	Reason      string            `json:"reason,omitempty"`
+	AppID       string            `json:"app_id,omitempty"`
+	Repo        string            `json:"repo"`
+	Branch      string            `json:"branch,omitempty"`
+	BaseSHA     string            `json:"base_sha,omitempty"`
+	Permissions map[string]string `json:"permissions,omitempty"`
+	Rules       []string          `json:"rules,omitempty"`
+	Bypass      string            `json:"bypass,omitempty"`
+	QueueFile   GitHubRepoFile    `json:"queue_file"`
+	ReleaseFile GitHubRepoFile    `json:"release_file"`
+	Revoked     bool              `json:"revoked"` // a short-lived read-only token was minted and deleted
+}
+
+const maxGitHubRepoFileBytes = 64 << 10
+
+func validGitHubBranch(branch string) bool {
+	return releaseBranchRE.MatchString(branch) &&
+		!strings.Contains(branch, "..") &&
+		!strings.Contains(branch, "//") &&
+		!strings.HasSuffix(branch, "/") &&
+		!strings.HasSuffix(branch, ".") &&
+		!strings.HasSuffix(branch, ".lock")
+}
+
+// GitHubCheckRepo inspects a repository's GitHub App installation permissions (requiring
+// contents:write and forbidding workflows), branch protection rules (deletion, non_fast_forward),
+// branch tip SHA, and /.intelligence/queue.txt + /.intelligence/release.json via a short-lived
+// read-only installation token that is always revoked before returning. Works for both public and
+// private repositories with zero BROKER_RELEASE_* environment variables.
+func (b *Broker) GitHubCheckRepo(ctx context.Context, req GitHubCheckRepoRequest) (out GitHubRepoCheck, err error) {
+	if req.AccountID <= 0 {
+		return GitHubRepoCheck{}, ErrBadRequest
+	}
+	repo, ok := normalizeRepo(req.Repo)
+	if !ok {
+		return GitHubRepoCheck{}, ErrBadRequest
+	}
+	if req.Branch != "" && !validGitHubBranch(req.Branch) {
+		return GitHubRepoCheck{}, ErrBadRequest
+	}
+	if b.GitHub == nil {
+		return GitHubRepoCheck{}, ErrEngine
+	}
+
+	out = GitHubRepoCheck{AppID: b.GitHub.appID, Repo: repo, Branch: req.Branch}
+	fail := func(code, reason string) (GitHubRepoCheck, error) {
+		out.OK, out.Code, out.Reason = false, code, reason
+		return out, nil
+	}
+
+	pemKey, err := b.Root(ctx, req.AccountID, GitHubAppKeyRoot)
+	if errors.Is(err, ErrNotFound) {
+		return fail(codeNoKey, "The GitHub App's key is missing.")
+	}
+	if err != nil {
+		return fail(codeBadKey, "The GitHub App's key cannot be read.")
+	}
+	key, err := parseGitHubAppKey([]byte(pemKey.Reveal()))
+	if err != nil {
+		return fail(codeBadKey, "The GitHub App's key cannot be read.")
+	}
+
+	now := b.now()
+	jwt, err := b.GitHub.jwt(key, now)
+	if err != nil {
+		return fail(codeBadKey, "The GitHub App's key cannot be read.")
+	}
+	owner, name := githubOwnerName(repo)
+	var inst struct {
+		ID          int64             `json:"id"`
+		AppID       json.Number       `json:"app_id"`
+		Suspended   *string           `json:"suspended_at"`
+		Permissions map[string]string `json:"permissions"`
+	}
+	status, err := b.GitHub.call(ctx, http.MethodGet, "/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(name)+"/installation", jwt, nil, &inst)
+	out.Permissions = inst.Permissions
+	switch {
+	case status == http.StatusNotFound:
+		return fail(codeNotInstalled, "The GitHub App is not installed on the repository.")
+	case err != nil || status != http.StatusOK || inst.ID <= 0:
+		return fail(codeGitHubDown, "GitHub did not answer as expected.")
+	case inst.AppID.String() != "" && inst.AppID.String() != b.GitHub.appID:
+		return fail(codeWrongApp, "The installation belongs to another GitHub App.")
+	case inst.Suspended != nil:
+		return fail(codeSuspended, "The GitHub App's installation is suspended.")
+	case inst.Permissions["contents"] != "write":
+		return fail(codeNoWrite, "The GitHub App lacks write access to the repository's contents.")
+	case inst.Permissions["workflows"] != "":
+		return fail(codeWorkflows, "The GitHub App may change workflow files, which it must not.")
+	}
+
+	// Mint a single-repo read-only token and always delete it before returning.
+	m, err := b.GitHub.mint(ctx, key, now, repo, githubProfiles["read"])
+	if err != nil {
+		var denied *DeniedError
+		if errors.As(err, &denied) {
+			return fail(codeNoToken, denied.Reason)
+		}
+		return fail(codeNoToken, "GitHub gave no read token to check the repository.")
+	}
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		for try := range 3 {
+			if try > 0 {
+				select {
+				case <-rctx.Done():
+				case <-time.After(time.Duration(try) * 200 * time.Millisecond):
+				}
+			}
+			one, stop := context.WithTimeout(rctx, 5*time.Second)
+			_, rerr := b.GitHub.revoke(one, m.token)
+			stop()
+			if rerr == nil {
+				out.Revoked = true
+				return
+			}
+		}
+	}()
+
+	get := func(path string, dst any) (int, error) {
+		return b.GitHub.call(ctx, http.MethodGet, "/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(name)+path, m.token.Reveal(), nil, dst)
+	}
+
+	branch := req.Branch
+	if branch == "" {
+		var meta struct {
+			DefaultBranch string `json:"default_branch"`
+		}
+		status, err := get("", &meta)
+		if err != nil || status != http.StatusOK {
+			return fail(codeGitHubDown, "GitHub did not answer as expected.")
+		}
+		branch = meta.DefaultBranch
+		if branch == "" {
+			branch = "main"
+		}
+		if !validGitHubBranch(branch) {
+			return fail(codeGitHubDown, "GitHub returned an invalid default branch name.")
+		}
+	}
+	out.Branch = branch
+
+	escapedBranch := url.PathEscape(branch)
+	var at struct {
+		Commit struct {
+			SHA string `json:"sha"`
+		} `json:"commit"`
+	}
+	status, err = get("/branches/"+escapedBranch, &at)
+	switch {
+	case err == nil && status == http.StatusNotFound:
+		return fail("branch_not_found", "The branch "+branch+" was not found on GitHub.")
+	case err != nil || status != http.StatusOK || !oidRE.MatchString(at.Commit.SHA):
+		return fail(codeGitHubDown, "GitHub did not answer as expected.")
+	}
+	out.BaseSHA = at.Commit.SHA
+
+	// Read .intelligence/queue.txt and .intelligence/release.json at the exact BaseSHA.
+	out.QueueFile = b.readGitHubFile(get, ".intelligence/queue.txt", out.BaseSHA)
+	out.ReleaseFile = b.readGitHubFile(get, ".intelligence/release.json", out.BaseSHA)
+
+	// Check branch protection / rules (deletion + non_fast_forward, no blocking rules, no App bypass).
+	code := b.checkGitHubBranchRules(get, escapedBranch, &out)
+	if code != "" {
+		reason := releaseReasons[code]
+		if code == codeCanBypass {
+			reason = "The GitHub App can get past the branch's rules, which it must not."
+		}
+		return fail(code, reason)
+	}
+	out.OK = true
+	return out, nil
+}
+
+func (b *Broker) readGitHubFile(get func(path string, dst any) (int, error), filePath, ref string) GitHubRepoFile {
+	var body struct {
+		Type     string `json:"type"`
+		Encoding string `json:"encoding"`
+		Size     int    `json:"size"`
+		SHA      string `json:"sha"`
+		Content  string `json:"content"`
+	}
+	status, err := get("/contents/"+filePath+"?ref="+url.QueryEscape(ref), &body)
+	switch {
+	case err != nil:
+		return GitHubRepoFile{Error: "could not read " + filePath + " from GitHub"}
+	case status == http.StatusNotFound:
+		return GitHubRepoFile{Found: false}
+	case status != http.StatusOK:
+		return GitHubRepoFile{Error: fmt.Sprintf("GitHub answered %d for %s", status, filePath)}
+	case body.Type != "file":
+		return GitHubRepoFile{Found: false, Error: filePath + " is not a regular file"}
+	case body.Size > maxGitHubRepoFileBytes:
+		return GitHubRepoFile{Found: true, SHA: body.SHA, Error: filePath + " is larger than 64 KiB"}
+	case body.Encoding != "base64":
+		return GitHubRepoFile{Found: true, SHA: body.SHA, Error: "unsupported encoding for " + filePath}
+	}
+	decoded, err := base64.StdEncoding.DecodeString(body.Content)
+	if err != nil {
+		return GitHubRepoFile{Found: true, SHA: body.SHA, Error: "could not decode " + filePath}
+	}
+	if len(decoded) > maxGitHubRepoFileBytes {
+		return GitHubRepoFile{Found: true, SHA: body.SHA, Error: filePath + " is larger than 64 KiB"}
+	}
+	return GitHubRepoFile{Found: true, Content: string(decoded), SHA: body.SHA}
+}
+
+func (b *Broker) checkGitHubBranchRules(get func(path string, dst any) (int, error), escapedBranch string, out *GitHubRepoCheck) string {
+	var rules []struct {
+		Type    string `json:"type"`
+		Ruleset int64  `json:"ruleset_id"`
+	}
+	status, err := get(fmt.Sprintf("/rules/branches/%s?per_page=%d", escapedBranch, releaseRulesPage), &rules)
+	if err != nil || status != http.StatusOK || len(rules) >= releaseRulesPage {
+		return codeRulesUnread
+	}
+	sets := map[int64]bool{}
+	hasUnscoped := false
+	for _, r := range rules {
+		out.Rules = append(out.Rules, r.Type)
+		if r.Ruleset > 0 {
+			sets[r.Ruleset] = true
+		} else {
+			hasUnscoped = true
+		}
+	}
+	slices.Sort(out.Rules)
+	out.Rules = slices.Compact(out.Rules)
+	for _, kind := range out.Rules {
+		if !slices.Contains(releaseNeeds, kind) && !slices.Contains(releaseHarmless, kind) {
+			return codeRulesBlock
+		}
+	}
+	for _, need := range releaseNeeds {
+		if !slices.Contains(out.Rules, need) {
+			return codeRulesMissing
+		}
+	}
+	bypass := ReleaseBypassNever
+	if hasUnscoped {
+		bypass = ReleaseBypassUnknown
+	}
+	for _, id := range slices.Sorted(maps.Keys(sets)) {
+		var set struct {
+			Bypass *string `json:"current_user_can_bypass"`
+		}
+		status, err := get(fmt.Sprintf("/rulesets/%d", id), &set)
+		switch {
+		case err == nil && (status == http.StatusForbidden || status == http.StatusNotFound):
+			bypass = ReleaseBypassUnknown
+		case err != nil || status != http.StatusOK:
+			return codeRulesUnread
+		case set.Bypass == nil:
+			bypass = ReleaseBypassUnknown
+		case *set.Bypass != "never":
+			out.Bypass = ReleaseBypassCan
+			return codeCanBypass
+		}
+	}
+	out.Bypass = bypass
+	return ""
 }

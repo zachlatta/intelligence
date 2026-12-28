@@ -60,29 +60,58 @@ var (
 	ErrGatewayRevoked  = errors.New("the run's gateway access was revoked: no new gateway token")
 )
 
-// Owner is what a root credential belongs to: one workflow run, or one turn of a container bot
-// (README, Bots: V2 container turns). Exactly one is set.
+// Owner is what a root credential belongs to: one workflow run, one turn of a container bot
+// (README, Bots: V2 container turns), or one container merge train. Exactly one is set.
 type Owner struct {
 	RunID     string
 	BotTurnID string
+	TrainID   string
 }
 
-func (o Owner) valid() bool { return (o.RunID == "") != (o.BotTurnID == "") }
+func (o Owner) valid() bool {
+	n := 0
+	if o.RunID != "" {
+		n++
+	}
+	if o.BotTurnID != "" {
+		n++
+	}
+	if o.TrainID != "" {
+		n++
+	}
+	return n == 1
+}
 
 // ok is whether o names a well-formed id: a malformed one is no such run, not a cast error.
-func (o Owner) ok() bool { return isUUID(o.RunID) || isUUID(o.BotTurnID) }
+func (o Owner) ok() bool {
+	switch {
+	case o.RunID != "":
+		return isUUID(o.RunID)
+	case o.BotTurnID != "":
+		return isUUID(o.BotTurnID)
+	case o.TrainID != "":
+		return isUUID(o.TrainID)
+	default:
+		return false
+	}
+}
 
 // column is the run_credentials column o's id is in, and the id.
 func (o Owner) column() (string, string) {
-	if o.BotTurnID != "" {
+	switch {
+	case o.BotTurnID != "":
 		return "bot_turn_id", o.BotTurnID
+	case o.TrainID != "":
+		return "train_id", o.TrainID
+	default:
+		return "run_id", o.RunID
 	}
-	return "run_id", o.RunID
 }
 
 // matches is whether a binding's owner o (zero: any) allows got.
 func (o Owner) matches(got Owner) bool {
-	return o.RunID == "" && o.BotTurnID == "" || o.RunID == got.RunID && o.BotTurnID == got.BotTurnID
+	return (o.RunID == "" && o.BotTurnID == "" && o.TrainID == "") ||
+		(o.RunID == got.RunID && o.BotTurnID == got.BotTurnID && o.TrainID == got.TrainID)
 }
 
 func isUUID(s string) bool {
@@ -249,26 +278,46 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 	)
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		col, owner := r.Owner.column()
-		ended := []string{"succeeded", "failed", "canceled"}
-		var host, status, runtime string
-		// Locking the run (or bot turn) serializes mints for it.
-		table := "workflow_runs"
-		if col == "bot_turn_id" {
-			table = "bot_turns"
-		}
-		err := tx.QueryRow(ctx, `SELECT host, status, runtime FROM `+table+` WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`,
-			owner, r.AccountID).Scan(&host, &status, &runtime)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			return ErrNotFound
-		case err != nil:
-			return err
-		case host != r.Host:
-			return ErrNotPlaced
-		case slices.Contains(ended, status):
-			return ErrEnded
-		case runtime != "container":
-			return ErrNotContainer
+		var host, runtime string
+		if col == "train_id" {
+			var state string
+			// Locking the merge train serializes mints for it.
+			err := tx.QueryRow(ctx, `SELECT host, state, runtime FROM repo_merge_trains WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`,
+				owner, r.AccountID).Scan(&host, &state, &runtime)
+			switch {
+			case errors.Is(err, pgx.ErrNoRows):
+				return ErrNotFound
+			case err != nil:
+				return err
+			case host != r.Host:
+				return ErrNotPlaced
+			case state != "releasing":
+				return ErrEnded
+			case runtime != "container":
+				return ErrNotContainer
+			}
+		} else {
+			ended := []string{"succeeded", "failed", "canceled"}
+			var status string
+			// Locking the run (or bot turn) serializes mints for it.
+			table := "workflow_runs"
+			if col == "bot_turn_id" {
+				table = "bot_turns"
+			}
+			err := tx.QueryRow(ctx, `SELECT host, status, runtime FROM `+table+` WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`,
+				owner, r.AccountID).Scan(&host, &status, &runtime)
+			switch {
+			case errors.Is(err, pgx.ErrNoRows):
+				return ErrNotFound
+			case err != nil:
+				return err
+			case host != r.Host:
+				return ErrNotPlaced
+			case slices.Contains(ended, status):
+				return ErrEnded
+			case runtime != "container":
+				return ErrNotContainer
+			}
 		}
 		now := s.now()
 		var (
@@ -308,12 +357,12 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 		cred = Credential{AccountID: r.AccountID, Owner: r.Owner, Host: r.Host, ContainerID: r.ContainerID,
 			Generation: r.Generation, Scopes: scopes, CreatedAt: now, HardExpiresAt: now.Add(ttl), IdleTimeout: idle}
 		if err := tx.QueryRow(ctx, `INSERT INTO run_credentials
-			(account_id, run_id, bot_turn_id, host, container_id, generation, token_hash, scopes,
+			(account_id, run_id, bot_turn_id, train_id, host, container_id, generation, token_hash, scopes,
 			 created_at, last_used_at, idle_timeout, hard_expires_at)
-			VALUES ($1, nullif($2, '')::uuid, nullif($11, '')::uuid, $3, $4, $5, $6, $7, $8, $8, $9, $10)
+			VALUES ($1, nullif($2, '')::uuid, nullif($11, '')::uuid, nullif($12, '')::uuid, $3, $4, $5, $6, $7, $8, $8, $9, $10)
 			RETURNING id::text`,
 			r.AccountID, r.Owner.RunID, r.Host, r.ContainerID, r.Generation, hash, scopes,
-			now, idle, cred.HardExpiresAt, r.Owner.BotTurnID).Scan(&cred.ID); err != nil {
+			now, idle, cred.HardExpiresAt, r.Owner.BotTurnID, r.Owner.TrainID).Scan(&cred.ID); err != nil {
 			return err
 		}
 		return audit(ctx, tx, r.AccountID, "mint", r.Owner.RunID, cred.ID, "", r.Host, r.ContainerID, "", "run credential")
@@ -336,11 +385,11 @@ func (s *Store) Authenticate(ctx context.Context, tok string, b Binding) (Creden
 		lastUsed           time.Time
 		revoked, suspended bool
 	)
-	err := s.DB.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(bot_turn_id::text, ''),
+	err := s.DB.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(bot_turn_id::text, ''), coalesce(train_id::text, ''),
 			host, container_id, generation, scopes, created_at, hard_expires_at, idle_timeout,
 			coalesce(last_used_at, created_at), revoked_at IS NOT NULL, suspended_at IS NOT NULL
 		FROM run_credentials WHERE token_hash = $1`, hash).
-		Scan(&c.ID, &c.AccountID, &c.Owner.RunID, &c.Owner.BotTurnID, &c.Host, &c.ContainerID, &c.Generation, &c.Scopes,
+		Scan(&c.ID, &c.AccountID, &c.Owner.RunID, &c.Owner.BotTurnID, &c.Owner.TrainID, &c.Host, &c.ContainerID, &c.Generation, &c.Scopes,
 			&c.CreatedAt, &c.HardExpiresAt, &c.IdleTimeout, &lastUsed, &revoked, &suspended)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):

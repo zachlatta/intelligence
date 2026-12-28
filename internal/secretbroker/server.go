@@ -369,6 +369,7 @@ type errorJSON struct {
 //	POST /v1/proxy    ProxyRequest → a proxy lease, with its rule, for the gateway
 //	POST /v1/github/credential GitHubCredentialRequest → a read token, for a container (agent.sock)
 //	POST /v1/github/proxy      GitHubProxyRequest → a read or land token, for the gateway's /git/ route
+//	POST /v1/github/check-repo GitHubCheckRepoRequest → GitHubRepoCheck (installation, branch rules, queue/release files)
 //	POST /v1/pdw      PDWRequest → the run's PDW child token, for the gateway's /pdw/ route
 //	POST /v1/ssh      SSHRequest → one SSH session's key and certificate, for the gateway's /ssh/ route
 //	POST /v1/release/push, /v1/release/check and /v1/release/branch (ReleaseEngine.Handler)
@@ -427,6 +428,18 @@ func Handler(b *Broker, version string) http.Handler {
 		}
 		t, err := b.GitHubProxy(r.Context(), in)
 		writeGitHubToken(w, t, err)
+	})
+	mux.HandleFunc("POST /v1/github/check-repo", func(w http.ResponseWriter, r *http.Request) {
+		var in GitHubCheckRepoRequest
+		if !decodeBody(w, r, &in) {
+			return
+		}
+		res, err := b.GitHubCheckRepo(r.Context(), in)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 	mux.HandleFunc("POST /v1/pdw", func(w http.ResponseWriter, r *http.Request) {
 		var in PDWRequest
@@ -647,6 +660,14 @@ func (c *Client) GitHubCredential(ctx context.Context, req GitHubCredentialReque
 // in memory only.
 func (c *Client) GitHubProxy(ctx context.Context, req GitHubProxyRequest) (GitHubToken, error) {
 	return c.githubToken(ctx, "/v1/github/proxy", req)
+}
+
+// GitHubCheckRepo is Broker.GitHubCheckRepo over the socket: inspects the repository's GitHub App
+// installation, branch rules, and queue/release configuration files.
+func (c *Client) GitHubCheckRepo(ctx context.Context, req GitHubCheckRepoRequest) (GitHubRepoCheck, error) {
+	var out GitHubRepoCheck
+	err := c.post(ctx, "/v1/github/check-repo", req, &out)
+	return out, err
 }
 
 func (c *Client) githubToken(ctx context.Context, path string, req any) (GitHubToken, error) {

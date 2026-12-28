@@ -122,6 +122,12 @@ type LandLeases interface {
 	Holds(ctx context.Context, account int64, run, repo string) (bool, error)
 }
 
+// TrainLandLeases says whether a container merge train holds a GitHub repository's land lease
+// (DBLandLeases).
+type TrainLandLeases interface {
+	HoldsTrain(ctx context.Context, account int64, train, repo string) (bool, error)
+}
+
 // DBLandLeases reads repo_land_leases as the database owner, with the broker's condition (a live
 // lease: not released, not past its expiry), so the gateway refuses a push before it asks the
 // broker for a land token the broker would refuse anyway.
@@ -142,6 +148,21 @@ func (d *DBLandLeases) Holds(ctx context.Context, account int64, run, repo strin
 	err := d.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_leases
 		WHERE account_id = $1 AND repo = 'github.com/' || lower($2) AND run_id = $3::uuid
 		  AND released_at IS NULL AND expires_at > $4)`, account, repo, run, now).Scan(&held)
+	return held, err
+}
+
+func (d *DBLandLeases) HoldsTrain(ctx context.Context, account int64, train, repo string) (bool, error) {
+	now := time.Now()
+	if d.Now != nil {
+		now = d.Now()
+	}
+	if train == "" {
+		return false, nil
+	}
+	var held bool
+	err := d.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_leases
+		WHERE account_id = $1 AND repo = 'github.com/' || lower($2) AND train_id = $3::uuid
+		  AND released_at IS NULL AND expires_at > $4)`, account, repo, train, now).Scan(&held)
 	return held, err
 }
 
@@ -489,7 +510,14 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			held := false
 			if s.Leases != nil {
 				var err error
-				if held, err = s.Leases.Holds(ctx, grant.AccountID, grant.RunID, rt.name); err != nil {
+				if grant.TrainID != "" {
+					if tl, ok := s.Leases.(TrainLandLeases); ok {
+						held, err = tl.HoldsTrain(ctx, grant.AccountID, grant.TrainID, rt.name)
+					}
+				} else {
+					held, err = s.Leases.Holds(ctx, grant.AccountID, grant.RunID, rt.name)
+				}
+				if err != nil {
 					s.logf("gateway: land lease of %s: %v", rt.name, err)
 					refuse(http.StatusServiceUnavailable, errUnavailable, "the gateway cannot check the land lease right now")
 					return
@@ -607,7 +635,9 @@ var errLeaseEnded = errors.New("the secret broker sent a lease that has ended")
 func (s *SecretRoutes) secret(ctx context.Context, credential string, req SecretRequest) (Secret, error) {
 	// PDW checks each method and path against the run's access, and answers from its own memory
 	// once the child is minted. A delivery that used a per_use approval is one delivery.
-	cacheable := req.Kind == SecretGit && req.ApprovalID == ""
+	// A git push never uses the in-memory cache so every push hits the broker live and re-checks
+	// the live lease and queue state.
+	cacheable := req.Kind == SecretGit && !req.Push && req.ApprovalID == ""
 	key := credential + "\x00" + req.Kind + "\x00" + req.Name + "\x00" + req.Repo
 	if req.Push {
 		key += "\x00push"
