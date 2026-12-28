@@ -22,6 +22,10 @@ import (
 // of time. At the cap the queue stops, with why, for a person to look.
 const maxTrainRetries = 3
 
+// maxTrainCheckAttempts bounds multi-fault ejection rounds on a single train so multiple bad
+// commits in a batch can be ejected without halting the lane, while still capping runaway retries.
+const maxTrainCheckAttempts = 6
+
 // The row, including the exact work and receipts, survives server restarts.
 // The lease UUID is the dispatch epoch. Only the transaction that changes
 // reserved to pushing gets to attempt a push. Recovery only observes the ref.
@@ -733,11 +737,21 @@ func (e *Engine) finishTrainJob(ctx context.Context, tx pgx.Tx, k queueRepo, t r
 		if n := len(p.Outcomes); n > 0 && p.Outcomes[n-1].Result == runner.GateTimeout {
 			failed += " (it ran out of time)"
 		}
-		if t.Attempt > 1 {
-			if err := stopRelease(ctx, tx, k, "second full check failed: "+failed, now); err != nil {
+		var ejected int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM repo_land_requests WHERE train_id=$1 AND status='checks_failed'`, t.ID).Scan(&ejected); err != nil {
+			return err
+		}
+		maxAttempts := min(len(b.Train.Items)+ejected+1, maxTrainCheckAttempts)
+		nonEjected := (t.Attempt - 1) - ejected
+		if t.Attempt >= maxAttempts || nonEjected >= 1 {
+			why := fmt.Sprintf("full check failed on attempt %d: %s", t.Attempt, failed)
+			if t.Attempt == 2 {
+				why = "second full check failed: " + failed
+			}
+			if err := stopRelease(ctx, tx, k, why, now); err != nil {
 				return err
 			}
-			return t.abort(ctx, tx, "second full check failed: "+failed, false, now)
+			return t.abort(ctx, tx, why, false, now)
 		}
 		return t.step(ctx, tx, "triage", failed, now)
 	}

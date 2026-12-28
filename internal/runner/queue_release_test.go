@@ -303,6 +303,153 @@ func TestReleaseTriage(t *testing.T) {
 	}
 }
 
+func TestReleaseTriageBisect(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		batch    int
+		culprit  int // 1-indexed runNumber; 0 for none
+		suite    string
+		wantWhy  string
+		maxProbs int // max total calls to h.Before (head + base + ceil(log2(batch)))
+	}{
+		{"single item", 1, 1, "test ! -e item1", "change", 2},
+		{"two items first bad", 2, 1, "test ! -e item1", "change", 3},
+		{"two items second bad", 2, 2, "test ! -e item2", "change", 3},
+		{"eight items first bad", 8, 1, "test ! -e item1", "change", 5},
+		{"eight items middle bad", 8, 5, "test ! -e item5", "change", 5},
+		{"eight items last bad", 8, 8, "test ! -e item8", "change", 5},
+		{"base red", 8, 0, "test -e missing", "base", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g, h := releaseRig(t, tc.suite)
+			for i := 1; i <= tc.batch; i++ {
+				name := "item" + string(rune('0'+i))
+				g.signed(name, map[string]string{name: name})
+			}
+			b, err := h.Assemble(t.Context(), g.items)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := h.Test(t.Context(), b)
+			if err != nil || p.Green(b) || p.Failed == "" {
+				t.Fatalf("expected failed proof: %+v %v", p, err)
+			}
+			probes := 0
+			h.Before = func(context.Context) error {
+				probes++
+				return nil
+			}
+			id, why, err := h.Triage(t.Context(), b, p)
+			if err != nil {
+				t.Fatalf("triage error: %v", err)
+			}
+			if runNumber(id) != tc.culprit || !strings.Contains(why, tc.wantWhy) {
+				t.Fatalf("got culprit=%d (%q) why=%q, want culprit=%d why containing %q", runNumber(id), id, why, tc.culprit, tc.wantWhy)
+			}
+			if probes > tc.maxProbs {
+				t.Fatalf("triage ran %d probes for batch=%d, want <= %d (O(log B))", probes, tc.batch, tc.maxProbs)
+			}
+		})
+	}
+
+	t.Run("flaky passes alone", func(t *testing.T) {
+		t.Parallel()
+		marker := filepath.Join(t.TempDir(), "once")
+		// Fail once during Test, then pass during Triage.
+		suite := "if test -f " + marker + "; then exit 0; else : > " + marker + "; exit 1; fi"
+		g, h := releaseRig(t, suite)
+		g.signed("one", map[string]string{"one": "1"})
+		g.signed("two", map[string]string{"two": "2"})
+		b, err := h.Assemble(t.Context(), g.items)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := h.Test(t.Context(), b)
+		if err != nil || p.Green(b) {
+			t.Fatalf("expected initial failure: %+v %v", p, err)
+		}
+		probes := 0
+		h.Before = func(context.Context) error { probes++; return nil }
+		id, why, err := h.Triage(t.Context(), b, p)
+		if err != nil || id != "" || !strings.Contains(why, "passed alone") || probes != 2 {
+			t.Fatalf("flaky triage: id=%q why=%q err=%v probes=%d", id, why, err, probes)
+		}
+	})
+
+	t.Run("probe error stops bisect", func(t *testing.T) {
+		t.Parallel()
+		g, h := releaseRig(t, "test ! -e item4")
+		for i := 1; i <= 4; i++ {
+			name := "item" + string(rune('0'+i))
+			g.signed(name, map[string]string{name: name})
+		}
+		b, err := h.Assemble(t.Context(), g.items)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := h.Test(t.Context(), b)
+		if err != nil || p.Green(b) {
+			t.Fatalf("expected failure: %+v %v", p, err)
+		}
+		probes := 0
+		h.Before = func(context.Context) error {
+			probes++
+			if probes == 3 {
+				return errors.New("aborted")
+			}
+			return nil
+		}
+		if _, _, err := h.Triage(t.Context(), b, p); !errors.Is(err, ErrTrainStep) || probes != 3 {
+			t.Fatalf("expected ErrTrainStep at probe 3, got err=%v probes=%d", err, probes)
+		}
+	})
+}
+
+func TestReleasePushRevert(t *testing.T) {
+	t.Parallel()
+	g, h := releaseRig(t, "true")
+	g.signed("first", map[string]string{"one": "a"})
+	g.signed("second", map[string]string{"two": "b"})
+	ctx := t.Context()
+	b, err := h.Assemble(ctx, g.items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := h.Test(ctx, b)
+	if err != nil || !p.Green(b) {
+		t.Fatalf("proof: %+v %v", p, err)
+	}
+	if err := h.Push(ctx, b, p); err != nil {
+		t.Fatal(err)
+	}
+	revertSHA, err := h.TakeBack(ctx, b, b.Train.Items[0].RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rejects non-revert commits (base or tip itself).
+	if err := h.PushRevert(ctx, b, b.Train.Tip); err == nil {
+		t.Fatal("accepted tip as revert")
+	}
+	if err := h.PushRevert(ctx, b, b.Train.Base); err == nil {
+		t.Fatal("accepted base as revert")
+	}
+	if err := h.PushRevert(ctx, b, revertSHA); err != nil {
+		t.Fatalf("PushRevert failed: %v", err)
+	}
+	if g.remoteMain() != revertSHA {
+		t.Fatalf("remote tip=%s, want %s", g.remoteMain(), revertSHA)
+	}
+	if parent := gitT(t, g.remote, "rev-parse", revertSHA+"^"); parent != b.Train.Tip {
+		t.Fatalf("parent=%s, want %s", parent, b.Train.Tip)
+	}
+	// Second push fails because branch moved past deployed tip.
+	if err := h.PushRevert(ctx, b, revertSHA); err == nil {
+		t.Fatal("pushed revert twice after tip advanced")
+	}
+}
+
 func TestReleaseSecondRepository(t *testing.T) {
 	t.Parallel()
 	g, h := releaseRig(t, "test -f README.md")

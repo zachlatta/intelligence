@@ -1580,3 +1580,69 @@ func TestTrainWithoutQueueSettings(t *testing.T) {
 		t.Fatal("reconciliation started a release without queue settings")
 	}
 }
+
+// TestTrainMultiFaultEjection: two bad commits in one batch are both ejected by triage without
+// halting the queue, and the remaining good commits land cleanly.
+func TestTrainMultiFaultEjection(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "test ! -f bad1 && test ! -f bad2")
+	good1 := g.add("first", "good1", "1")
+	bad1 := g.add("second", "bad1", "x")
+	bad2 := g.add("container", "bad2", "y")
+	good2 := g.add("first", "good2", "2")
+	for _, id := range []string{good1, bad1, bad2, good2} {
+		g.hand(id)
+	}
+	refused := g.listenForRefusals()
+	for range 20 {
+		if g.one("SELECT count(*)::text FROM repo_merge_trains WHERE release_phase='watching'") != "0" {
+			break
+		}
+		if g.one("SELECT stopped::text FROM repo_queue_settings") == "true" {
+			t.Fatalf("queue halted on multi-fault batch: %s", g.one("SELECT stopped_reason FROM repo_queue_settings"))
+		}
+		g.tick()
+	}
+	if g.one("SELECT release_phase FROM repo_merge_trains") != "watching" {
+		t.Fatalf("train did not reach watching: %s", g.one("SELECT release_phase||': '||why FROM repo_merge_trains"))
+	}
+	refused(map[string]expectedTrainRefusal{
+		bad1: {"checks_failed", "suite"},
+		bad2: {"checks_failed", "suite"},
+	})
+	g.watchTicks()
+	g.until("closed")
+	if g.one("SELECT stopped::text FROM repo_queue_settings") != "false" {
+		t.Fatal("queue halted after multi-fault ejection")
+	}
+	for _, id := range []string{good1, good2} {
+		if got := g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", id); got != landLanded {
+			t.Errorf("good run %s status=%s, want landed", id, got)
+		}
+	}
+	if got := g.git(g.a.host.Remote, "ls-tree", "--name-only", "HEAD", "--", "good1", "good2", "bad1", "bad2"); got != "good1\ngood2" {
+		t.Fatalf("landed files=%q, want good1+good2 only", got)
+	}
+}
+
+// TestTrainMultiFaultCapsAtBound: ejecting fails stops once the bounded attempt cap is reached.
+func TestTrainMultiFaultCapsAtBound(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "test ! -f bad1 && test ! -f bad2 && test ! -f bad3 && test ! -f bad4 && test ! -f bad5 && test ! -f bad6")
+	for i := 1; i <= 6; i++ {
+		g.hand(g.add("first", fmt.Sprintf("bad%d", i), "x"))
+	}
+	g.hand(g.add("second", "good", "ok"))
+	for range 40 {
+		if g.one("SELECT stopped::text FROM repo_queue_settings") == "true" {
+			break
+		}
+		g.tick()
+	}
+	if g.one("SELECT stopped::text FROM repo_queue_settings") != "true" || g.one("SELECT release_phase FROM repo_merge_trains") != "blocked" {
+		t.Fatalf("did not hit bounded cap: stopped=%s phase=%s", g.one("SELECT stopped::text FROM repo_queue_settings"), g.one("SELECT release_phase FROM repo_merge_trains"))
+	}
+	if got := g.one("SELECT count(*)::text FROM repo_land_requests WHERE status='checks_failed'"); got != "5" {
+		t.Fatalf("expected 5 ejected before hitting cap of 6, got %s", got)
+	}
+}

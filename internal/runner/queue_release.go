@@ -434,8 +434,42 @@ func (h TrainHost) Test(ctx context.Context, b TrainBuild) (TrainProof, error) {
 	return p, nil
 }
 
+// BisectTrain finds the first failing change in items using O(log B) binary search over prefix
+// tips. The caller must have already verified that base passes and tip fails.
+func BisectTrain(items []PlanOutcome, tip string, fails func(string) (bool, error)) (PlanOutcome, bool, error) {
+	if len(items) == 0 {
+		return PlanOutcome{}, false, nil
+	}
+	lo, hi := 0, len(items)-1
+	testedRed := items[hi].Tip == tip
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		bad, err := fails(items[mid].Tip)
+		if err != nil {
+			return PlanOutcome{}, false, err
+		}
+		if bad {
+			hi = mid
+			testedRed = true
+		} else {
+			lo = mid + 1
+		}
+	}
+	if !testedRed {
+		bad, err := fails(items[lo].Tip)
+		if err != nil {
+			return PlanOutcome{}, false, err
+		}
+		if !bad {
+			return PlanOutcome{}, false, nil
+		}
+	}
+	return items[lo], true, nil
+}
+
 // Triage runs the failed command in fresh checkouts. These observations
-// cannot produce a green receipt. A prefix identifies the introducing change.
+// cannot produce a green receipt. A binary search over prefix tips identifies
+// the introducing change in O(log B) checks.
 func (h TrainHost) Triage(ctx context.Context, b TrainBuild, p TrainProof) (string, string, error) {
 	n := len(p.Outcomes) - 1
 	if n < 0 || n >= len(b.Checks) || p.Failed == "" || p.Failed != b.Checks[n].Name {
@@ -477,14 +511,12 @@ func (h TrainHost) Triage(ctx context.Context, b TrainBuild, p TrainProof) (stri
 	if !red {
 		return "", "passed alone: " + p.Failed, nil
 	}
-	for _, item := range b.Train.Items {
-		bad, err := fails(item.Tip)
-		if err != nil {
-			return "", "", err
-		}
-		if bad {
-			return item.RunID, "change failed " + p.Failed, nil
-		}
+	culprit, found, err := BisectTrain(b.Train.Items, p.Head, fails)
+	if err != nil {
+		return "", "", err
+	}
+	if found {
+		return culprit.RunID, "change failed " + p.Failed, nil
 	}
 	return "", "inconsistent result: " + p.Failed, nil
 }
@@ -500,6 +532,31 @@ func (h TrainHost) Push(ctx context.Context, b TrainBuild, p TrainProof) error {
 		return fmt.Errorf("%w: %v", ErrTrainUnsent, err)
 	}
 	_, err := git(ctx, h.env(), h.repo(), "-c", "core.hooksPath=/dev/null", "push", "--no-follow-tags", "--", h.Remote, b.Train.Tip+":refs/heads/"+h.Rules.Branch)
+	return err
+}
+
+// PushRevert pushes one ordinary fast-forward revert commit prepared by TakeBack onto the
+// deployed tip. It refuses non-fast-forwards, branch drift, and multi-commit ranges.
+func (h TrainHost) PushRevert(ctx context.Context, b TrainBuild, revertSHA string) error {
+	if !shaRE.MatchString(revertSHA) || revertSHA == b.Train.Tip || b.Remote != h.Remote || !reflect.DeepEqual(b.Rules, h.Rules) {
+		return errors.New("revert push needs a valid revert commit for the deployed tip")
+	}
+	tip, err := h.Current(ctx)
+	if err != nil || tip != b.Train.Tip {
+		return errors.New("branch moved before revert push")
+	}
+	if err := h.policy(ctx, b.Train.Base); err != nil {
+		return err
+	}
+	parent, err := git(ctx, h.env(), h.repo(), "rev-parse", revertSHA+"^")
+	if err != nil || parent != b.Train.Tip {
+		return errors.New("revert commit must be a direct child of the deployed tip")
+	}
+	count, err := git(ctx, h.env(), h.repo(), "rev-list", "--count", b.Train.Tip+".."+revertSHA)
+	if err != nil || count != "1" {
+		return errors.New("revert push must advance by exactly one commit")
+	}
+	_, err = git(ctx, h.env(), h.repo(), "-c", "core.hooksPath=/dev/null", "push", "--no-follow-tags", "--", h.Remote, revertSHA+":refs/heads/"+h.Rules.Branch)
 	return err
 }
 

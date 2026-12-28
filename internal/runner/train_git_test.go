@@ -364,8 +364,62 @@ func TestTrainCheckoutOrigin(t *testing.T) {
 	if err != nil || run != g.items[1].RunID || code != "member" {
 		t.Fatalf("triage: %q %q %v", run, code, err)
 	}
-	if runs.Load() != tested+4 || asked != 4 { // the tip, the base and each change
+	if runs.Load() != tested+3 || asked != 3 { // the tip, the base and the midpoint
 		t.Fatalf("%d checks in triage, and %d questions whether one may start", runs.Load()-tested, asked)
+	}
+}
+
+func TestGitHubTrainTriageBisect(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		batch    int
+		culprit  int // 1-indexed; 0 for none
+		suite    string
+		wantCode string
+		maxProbs int
+	}{
+		{"single item", 1, 1, "test ! -e item1", "member", 2},
+		{"two items first bad", 2, 1, "test ! -e item1", "member", 3},
+		{"two items second bad", 2, 2, "test ! -e item2", "member", 3},
+		{"eight items first bad", 8, 1, "test ! -e item1", "member", 5},
+		{"eight items middle bad", 8, 4, "test ! -e item4", "member", 5},
+		{"eight items last bad", 8, 8, "test ! -e item8", "member", 5},
+		{"base red", 4, 0, "test -e missing", "base", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g, local := releaseRig(t, tc.suite)
+			for i := 1; i <= tc.batch; i++ {
+				name := "item" + string(rune('0'+i))
+				g.signed(name, map[string]string{name: name})
+			}
+			h, _ := localTrainService(t, g, local.Rules, "green")
+			b, _, err := h.Assemble(t.Context(), g.items, local.Bundle)
+			if err != nil || len(b.Train.Items) != tc.batch {
+				t.Fatalf("assembly: %v %+v", err, b.Train)
+			}
+			p, err := h.Test(t.Context(), b)
+			if err != nil || p.Failed != "suite" {
+				t.Fatalf("expected suite failure: %v %+v", err, p)
+			}
+			probes := 0
+			h.Before = func(context.Context) error { probes++; return nil }
+			id, code, err := h.Triage(t.Context(), b, p)
+			if err != nil {
+				t.Fatalf("triage error: %v", err)
+			}
+			wantID := ""
+			if tc.culprit > 0 {
+				wantID = g.items[tc.culprit-1].RunID
+			}
+			if id != wantID || code != tc.wantCode {
+				t.Fatalf("got id=%q code=%q, want id=%q code=%q", id, code, wantID, tc.wantCode)
+			}
+			if probes > tc.maxProbs {
+				t.Fatalf("triage ran %d probes for batch=%d, want <= %d (O(log B))", probes, tc.batch, tc.maxProbs)
+			}
+		})
 	}
 }
 

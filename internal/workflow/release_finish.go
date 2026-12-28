@@ -279,6 +279,40 @@ func (e *Engine) readFailedDelivery(ctx context.Context, host, runID string) (co
 	return context.WithValue(ctx, deliveryReadingKey{}, v), nil
 }
 
+// hasDeliveryReads reports whether server-side branch, CI, and live readers are configured.
+func (e *Engine) hasDeliveryReads() bool {
+	return e.Delivery.Branch != nil && e.Delivery.CI != nil && e.Delivery.Live != nil
+}
+
+// readDeliveryForTrain reuses DeliveryReads to check whether a delivered train is still on the
+// branch (not reverted), its CI jobs are all green on their newest attempts, and the live version
+// is healthy and includes it. It also returns any fresh CI observations read.
+func (e *Engine) readDeliveryForTrain(ctx context.Context, repo string, b runner.TrainBuild, from time.Time) (text, refused string, ciSamples map[string]trainSample) {
+	d := failedDelivery{
+		Repo:   repo,
+		Base:   b.Train.Base,
+		Landed: b.Train.Tip,
+		Build:  b,
+	}
+	if !e.hasDeliveryReads() {
+		return "", "this server cannot read the branch, CI and the live version", nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, deliveryReadTime)
+	defer cancel()
+	ciSamples = map[string]trainSample{}
+	ci, jobs := e.Delivery.CI(repo), d.jobs()
+	for _, job := range jobs {
+		o, err := ci(ctx, d.Landed, job)
+		if err != nil || o.Head != d.Landed {
+			ciSamples[job] = trainSample{Result: "unknown", At: e.Now()}
+			continue
+		}
+		ciSamples[job] = trainSample{Head: o.Head, Result: o.Result, At: o.At}
+	}
+	text, refused = e.readDelivery(ctx, d, from)
+	return text, refused, ciSamples
+}
+
 // readDelivery reads the branch, CI and the live version, and gives what it saw, or what does not hold.
 func (e *Engine) readDelivery(ctx context.Context, d failedDelivery, from time.Time) (text, refused string) {
 	ask, rules, commit := e.Delivery, d.Build.Rules, shortSha(d.Landed)

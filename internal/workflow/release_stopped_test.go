@@ -13,13 +13,21 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// stoppedRelease is a rig whose release was delivered, and stopped as a CI job failed. Its push is long
-// over. ci is what CI answers of the release's commit from then on.
+// stoppedRelease is a rig whose release was delivered, and halted as a non-CI deployment check
+// failed (with CI also red). Its push is long over. ci is what CI answers of the release's commit
+// from then on.
 func stoppedRelease(t *testing.T) (g *releaseRig, lease string, ci func(result string)) {
 	t.Helper()
 	g = releaseFixture(t, "true")
 	g.hand(g.add("first", "one", "new"))
 	g.until("deploying")
+	g.probe = func(sha, name string) (string, string) {
+		if strings.HasPrefix(name, "post:") || strings.HasPrefix(name, "ci:") {
+			return sha, "fail"
+		}
+		return sha, "pass"
+	}
+	g.until("stopped")
 	ci = func(result string) {
 		g.probe = func(sha, name string) (string, string) {
 			if !strings.HasPrefix(name, "ci:") {
@@ -32,9 +40,8 @@ func stoppedRelease(t *testing.T) (g *releaseRig, lease string, ci func(result s
 		}
 	}
 	ci("fail")
-	g.until("stopped")
 	g.now = g.now.Add(5 * time.Minute)
-	if why := g.one("SELECT why FROM repo_merge_trains"); why != "failed deployment check: ci:checks" {
+	if why := g.one("SELECT why FROM repo_merge_trains"); why != "failed deployment check: post:smoke" {
 		t.Fatalf("it stopped for %q", why)
 	}
 	return g, g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL"), ci
@@ -99,10 +106,10 @@ func TestClearStoppedRelease(t *testing.T) {
 			if got := g.one("SELECT concat_ws(' ',release_phase,(SELECT count(*) FROM repo_land_leases WHERE released_at IS NULL),ended_at IS NOT NULL) FROM repo_merge_trains"); got != tc.phase+" 0 t" {
 				t.Errorf("it is %s", got)
 			}
-			if why := g.one("SELECT why FROM repo_merge_trains"); why != "failed deployment check: ci:checks" {
+			if why := g.one("SELECT why FROM repo_merge_trains"); why != "failed deployment check: post:smoke" {
 				t.Errorf("why it stopped became %q", why)
 			}
-			if got := g.one("SELECT count(*)||' '||bool_and(s.at=(SELECT min(finished_at) FROM repo_land_requests) AND NOT s.ok AND s.detail='failed deployment check: ci:checks') FROM repo_merge_train_steps s WHERE kind='stopped'"); got != "1 true" {
+			if got := g.one("SELECT count(*)||' '||bool_and(s.at=(SELECT min(finished_at) FROM repo_land_requests) AND NOT s.ok AND s.detail='failed deployment check: post:smoke') FROM repo_merge_train_steps s WHERE kind='stopped'"); got != "1 true" {
 				t.Errorf("the stop is recorded as %s", got)
 			}
 			cleared := g.one("SELECT string_agg(detail,'|') FROM repo_merge_train_steps WHERE kind='cleared'")
@@ -436,5 +443,286 @@ func TestReadingsSinceTheStopAreNotTheWatchs(t *testing.T) {
 	g.tick()
 	if got := g.one("SELECT concat_ws(' ',release_phase,watch_since>=$1) FROM repo_merge_trains", g.now.Add(-time.Second)); got != "watching t" {
 		t.Errorf("the watch counts what it did not see: %s", got)
+	}
+}
+
+// TestCIOnlyFailureDoesNotHaltQueue: a post-push failure on CI alone (health, bot, post all green)
+// must NOT set repo_queue_settings.stopped = true and must NOT cancel queued handovers.
+func TestCIOnlyFailureDoesNotHaltQueue(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "true")
+	first := g.add("first", "one", "1")
+	g.hand(first)
+	g.until("deploying")
+	second := g.add("second", "two", "2")
+	g.hand(second)
+
+	g.probe = func(sha, name string) (string, string) {
+		if strings.HasPrefix(name, "ci:") {
+			return sha, "fail"
+		}
+		return sha, "pass"
+	}
+	g.until("stopped")
+	if got := g.one("SELECT stopped::text FROM repo_queue_settings"); got != "false" {
+		t.Fatalf("CI-only failure halted queue: stopped=%s reason=%q", got, g.one("SELECT stopped_reason FROM repo_queue_settings"))
+	}
+	if got := g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", second); got != "landing" {
+		t.Fatalf("CI-only failure canceled queued handover: status=%s", got)
+	}
+}
+
+// TestCIOnlyAutoClearsWhenGreen: when retried CI turns green and branch + non-CI checks are healthy,
+// lookAtStopped auto-clears the release and releases the lease without owner intervention, allowing
+// queued handovers to proceed automatically.
+func TestCIOnlyAutoClearsWhenGreen(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "true")
+	first := g.add("first", "one", "1")
+	g.hand(first)
+	g.until("deploying")
+	second := g.add("second", "two", "2")
+	g.hand(second)
+
+	ciResult := "fail"
+	g.probe = func(sha, name string) (string, string) {
+		if strings.HasPrefix(name, "ci:") {
+			return sha, ciResult
+		}
+		return sha, "pass"
+	}
+	g.until("stopped")
+	train1 := g.one("SELECT id::text FROM repo_merge_trains WHERE release_phase='stopped'")
+	g.now = g.now.Add(5 * time.Minute)
+	// First re-poll still sees CI red: release stays stopped, queue stays running.
+	g.tick()
+	if got := g.one("SELECT release_phase FROM repo_merge_trains WHERE id=$1", train1); got != "stopped" {
+		t.Fatalf("first red poll moved phase to %s", got)
+	}
+	if got := g.one("SELECT stopped::text FROM repo_queue_settings"); got != "false" {
+		t.Fatal("queue halted during CI re-poll")
+	}
+
+	// Retried CI turns green; advance past stoppedLookEvery and tick.
+	ciResult = "pass"
+	g.now = g.now.Add(4 * time.Minute)
+	g.tick()
+	if got := g.one("SELECT concat_ws(' ',release_phase,state,(SELECT count(*) FROM repo_land_leases WHERE released_at IS NULL)) FROM repo_merge_trains WHERE id=$1", train1); got != "closed superseded 0" {
+		t.Fatalf("CI turning green did not auto-clear release and release lease: %s", got)
+	}
+	if got := g.one("SELECT stopped::text FROM repo_queue_settings"); got != "false" {
+		t.Fatal("queue stopped after auto-clear")
+	}
+	if got := g.one("SELECT count(*)::text FROM repo_merge_train_steps WHERE kind='cleared' AND ok"); got != "1" {
+		t.Fatalf("missing cleared step: %s", got)
+	}
+
+	// Queued second change proceeds automatically with zero manual intervention.
+	for range 15 {
+		if g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", second) == landLanded {
+			break
+		}
+		g.now = g.now.Add(time.Minute)
+		g.tick()
+	}
+	if got := g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", second); got != landLanded {
+		t.Fatalf("queued handover did not land after auto-clear: status=%s", got)
+	}
+}
+
+// TestCIOnlyAutoBisectAndRevertSingleCulprit: when CI stays deterministically red across re-poll
+// on a multi-item batch, bisect in O(log B) finds ONLY the single offending commit, pushes an
+// ordinary revert commit via TakeBack (never force-push), returns that run with the failure reason,
+// releases the lease, and lets the next queued change land automatically.
+func TestCIOnlyAutoBisectAndRevertSingleCulprit(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "true")
+	g1 := g.add("first", "good1", "1")
+	g2 := g.add("second", "good2", "2")
+	bad3 := g.add("container", "bad3", "broken")
+	g4 := g.add("first", "good4", "4")
+	for _, id := range []string{g1, g2, bad3, g4} {
+		g.hand(id)
+	}
+	g.until("deploying")
+	tipBeforeRevert := g.tip()
+
+	// Queue a follow-up change while train 1 is deploying.
+	next5 := g.add("second", "next5", "5")
+	g.hand(next5)
+
+	var ciProbes atomic.Int32
+	hasBad3 := func(sha string) bool {
+		if sha == "" {
+			return false
+		}
+		out := g.git(g.a.host.Remote, "ls-tree", "--name-only", sha, "--", "bad3")
+		return strings.TrimSpace(out) == "bad3"
+	}
+	g.probe = func(sha, name string) (string, string) {
+		if strings.HasPrefix(name, "ci:") {
+			ciProbes.Add(1)
+			if hasBad3(sha) {
+				return sha, "fail"
+			}
+			return sha, "pass"
+		}
+		return sha, "pass"
+	}
+	g.until("stopped")
+	if got := g.one("SELECT stopped::text FROM repo_queue_settings"); got != "false" {
+		t.Fatal("CI-only failure halted queue")
+	}
+
+	// Poll 1: records initial red now:ci:checks, gives CI retry a chance.
+	g.now = g.now.Add(5 * time.Minute)
+	g.tick()
+	if g.tip() != tipBeforeRevert {
+		t.Fatal("reverted on very first poll without waiting for re-poll")
+	}
+
+	// Poll 2 (after stoppedLookEvery): deterministically red -> O(log B) bisect + TakeBack revert!
+	probesBefore := ciProbes.Load()
+	g.now = g.now.Add(4 * time.Minute)
+	g.tick()
+	probesUsed := ciProbes.Load() - probesBefore
+	// Poll 2 reads ci:checks on tip (1) + base check (1) + ceil(log2(4))=2 bisect probes = 4.
+	if probesUsed > 5 {
+		t.Fatalf("expected O(log B) bisect probes (<=5), got %d", probesUsed)
+	}
+
+	revertTip := g.tip()
+	if revertTip == tipBeforeRevert {
+		t.Fatalf("did not push revert commit; trains=%s stopped=%s", g.one("SELECT string_agg(release_phase||':'||why,'; ') FROM repo_merge_trains"), g.one("SELECT stopped::text FROM repo_queue_settings"))
+	}
+	// Ordinary fast-forward revert commit (parent is tipBeforeRevert, never force-push).
+	if parent := g.git(g.a.host.Remote, "rev-parse", revertTip+"^"); parent != tipBeforeRevert {
+		t.Fatalf("revert commit parent=%s, want %s (ordinary revert commit, never force-push)", parent, tipBeforeRevert)
+	}
+	// Only bad3 was reverted; good1, good2, good4 remain intact!
+	if files := g.git(g.a.host.Remote, "ls-tree", "--name-only", revertTip, "--", "good1", "good2", "bad3", "good4"); files != "good1\ngood2\ngood4" {
+		t.Fatalf("after single-commit revert, files=%q, want good1+good2+good4 only", files)
+	}
+	// bad3's verification records revert_sha; innocent runs do not.
+	if got := g.one("SELECT revert_sha FROM repo_deploy_verifications WHERE run_id=$1", bad3); got != revertTip {
+		t.Fatalf("culprit revert_sha=%q, want %q", got, revertTip)
+	}
+	for _, id := range []string{g1, g2, g4} {
+		if got := g.one("SELECT revert_sha FROM repo_deploy_verifications WHERE run_id=$1", id); got != "" {
+			t.Errorf("innocent run %s unexpectedly marked reverted: %q", id, got)
+		}
+	}
+	// Train 1 closed, lease released, queue NOT halted!
+	if got := g.one("SELECT stopped::text FROM repo_queue_settings"); got != "false" {
+		t.Fatal("queue halted after successful auto-revert")
+	}
+	if got := g.one("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL"); got != "0" {
+		t.Fatalf("lease remained held after auto-revert: %s", got)
+	}
+	// Next queued change lands automatically on top of revertTip!
+	for range 15 {
+		if g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", next5) == landLanded {
+			break
+		}
+		g.now = g.now.Add(time.Minute)
+		g.tick()
+	}
+	if got := g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", next5); got != landLanded {
+		t.Fatalf("queued change next5 did not land after auto-revert: status=%s", got)
+	}
+}
+
+// TestNonCIFailureStrictlyHalts: health, bot, post/smoke failures strictly halt the queue and
+// cancel queued handovers, never auto-clearing.
+func TestNonCIFailureStrictlyHalts(t *testing.T) {
+	t.Parallel()
+	for _, failing := range []string{"health:", "bot:", "post:"} {
+		t.Run(failing, func(t *testing.T) {
+			t.Parallel()
+			g := releaseFixture(t, "true")
+			g.hand(g.add("first", "one", "1"))
+			g.until("deploying")
+			queued := g.add("second", "two", "2")
+			g.hand(queued)
+			g.probe = func(sha, name string) (string, string) {
+				if strings.HasPrefix(name, failing) {
+					return sha, "fail"
+				}
+				return sha, "pass"
+			}
+			g.until("stopped")
+			if got := g.one("SELECT stopped::text FROM repo_queue_settings"); got != "true" {
+				t.Fatalf("non-CI failure %s did not halt queue", failing)
+			}
+			if got := g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", queued); got != landCanceled {
+				t.Fatalf("non-CI failure %s did not cancel queued handover: %s", failing, got)
+			}
+			// Even if checks later turn pass, a halted non-CI failure never auto-clears.
+			g.probe = func(sha, _ string) (string, string) { return sha, "pass" }
+			g.now = g.now.Add(5 * time.Minute)
+			g.tick()
+			if got := g.one("SELECT release_phase FROM repo_merge_trains ORDER BY created_at LIMIT 1"); got != "stopped" {
+				t.Fatalf("non-CI failure auto-cleared to %s", got)
+			}
+		})
+	}
+}
+
+// TestCIOnlyUnsafeRevertHaltsForOwner: when CI stays deterministically red but safe revert is
+// impossible (branch drifted, base is also red, or a non-CI check fails during re-poll), the
+// queue strictly halts for owner recovery and never pushes blindly.
+func TestCIOnlyUnsafeRevertHaltsForOwner(t *testing.T) {
+	t.Parallel()
+	for _, cause := range []string{"branch drifted", "base red", "health failed on repoll"} {
+		t.Run(cause, func(t *testing.T) {
+			t.Parallel()
+			g := releaseFixture(t, "true")
+			g.hand(g.add("first", "one", "1"))
+			g.until("deploying")
+			g.probe = func(sha, name string) (string, string) {
+				if strings.HasPrefix(name, "ci:") {
+					return sha, "fail"
+				}
+				return sha, "pass"
+			}
+			g.until("stopped")
+			if g.one("SELECT stopped::text FROM repo_queue_settings") != "false" {
+				t.Fatal("halted before repoll")
+			}
+			// Poll 1: records initial red now:ci:checks.
+			g.now = g.now.Add(5 * time.Minute)
+			g.tick()
+			if g.one("SELECT stopped::text FROM repo_queue_settings") != "false" {
+				t.Fatal("halted on first red poll")
+			}
+			switch cause {
+			case "branch drifted":
+				g.pushLater()
+			case "base red":
+				// g.probe already returns "fail" for ci:* on every commit including base.
+			case "health failed on repoll":
+				g.probe = func(sha, name string) (string, string) {
+					if strings.HasPrefix(name, "health:") || strings.HasPrefix(name, "ci:") {
+						return sha, "fail"
+					}
+					return sha, "pass"
+				}
+			}
+			tipBefore := g.tip()
+			g.now = g.now.Add(4 * time.Minute)
+			g.tick()
+			if got := g.one("SELECT stopped::text FROM repo_queue_settings"); got != "true" {
+				t.Fatalf("%s: expected queue halt, got stopped=%s", cause, got)
+			}
+			if got := g.one("SELECT release_phase FROM repo_merge_trains ORDER BY created_at LIMIT 1"); got != "stopped" {
+				t.Fatalf("%s: expected stopped phase, got %s", cause, got)
+			}
+			if got := g.one("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL"); got != "1" {
+				t.Fatalf("%s: lease should remain held for owner, got %s", cause, got)
+			}
+			if g.tip() != tipBefore {
+				t.Fatalf("%s: pushed unexpectedly", cause)
+			}
+		})
 	}
 }

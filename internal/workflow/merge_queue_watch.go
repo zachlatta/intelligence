@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -223,12 +224,18 @@ func (e *Engine) observeTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	}
 	now = e.Now()
 	continuous := t.Watch != nil && t.Last != nil && !now.Before(*t.Last) && now.Sub(*t.Last) <= gap && !t.Watch.After(*t.Last)
-	var failure, pending string
+	var nonCIFailure, ciFailure, pending string
 	for _, check := range b.Post {
 		v := samples[check]
 		previous := t.Samples[check]
 		if v.Head == head && v.Result == "fail" {
-			failure = check
+			if strings.HasPrefix(check, "ci:") {
+				if ciFailure == "" {
+					ciFailure = check
+				}
+			} else if nonCIFailure == "" {
+				nonCIFailure = check
+			}
 		}
 		if v.Head != head || v.Result != "pass" || v.At.After(now) || now.Sub(v.At) > gap {
 			pending = check
@@ -243,8 +250,17 @@ func (e *Engine) observeTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	if err := t.noteHealth(ctx, tx, samples["health:"+b.Rules.Health], now); err != nil {
 		return err
 	}
-	if failure != "" {
-		return stop(failedPostCheck + failure)
+	if nonCIFailure != "" {
+		return stop(failedPostCheck + nonCIFailure)
+	}
+	if ciFailure != "" {
+		// CI-only failure: keep the queue running and queued handovers intact while lookAtStopped
+		// re-polls CI to auto-clear if it turns green or O(log B) bisect + revert if deterministically red.
+		why := failedPostCheck + ciFailure
+		if err := t.finishDelivery(ctx, tx, false, why, now); err != nil {
+			return err
+		}
+		return t.step(ctx, tx, "stopped", why, now)
 	}
 	if pending != "" {
 		if _, err := tx.Exec(ctx, "UPDATE repo_merge_trains SET watch_since=NULL WHERE id=$1", t.ID); err != nil {

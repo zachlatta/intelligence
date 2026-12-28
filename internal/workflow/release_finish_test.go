@@ -243,9 +243,24 @@ func (g *finishRig) standing() string {
 
 func (g *finishRig) clearRelease() {
 	g.t.Helper()
+	if err := g.engine().StopQueue(g.t.Context(), releaseOwner(), g.k.repo, true, "review"); err != nil {
+		g.t.Fatal(err)
+	}
 	c := QueueSettingsChange{Repo: g.k.repo, ResolveLease: g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL"), ObservedTip: g.tip(), SendersDrained: true, Resolution: "looked at the deployment"}
 	if err := g.engine().SetQueue(g.t.Context(), releaseOwner(), c); err != nil {
 		g.t.Fatal(err)
+	}
+}
+
+func (g *finishRig) autoClearRelease() {
+	g.t.Helper()
+	g.now = g.now.Add(4 * time.Minute)
+	if err := g.reader().ReconcileLand(g.t.Context()); err != nil {
+		g.t.Fatal(err)
+	}
+	g.waitWorker()
+	if got := g.one("SELECT concat_ws(' ',release_phase,(SELECT count(*) FROM repo_land_leases WHERE released_at IS NULL), (SELECT stopped FROM repo_queue_settings)) FROM repo_merge_trains"); got != "closed 0 f" {
+		g.t.Fatalf("expected auto-clear via DeliveryReads, got %s", got)
 	}
 }
 
@@ -255,6 +270,7 @@ func TestFinishAfterAReleaseThatStoppedOnCI(t *testing.T) {
 	for name, set := range map[string]func(*finishRig){
 		"the commit itself is live": func(*finishRig) {},
 		"the owner cleared it":      func(g *finishRig) { g.clearRelease() },
+		"auto-cleared when green":   func(g *finishRig) { g.autoClearRelease() },
 		"a newer version is live":   func(g *finishRig) { g.live = g.later(g.commit("two", "2", "another change")) },
 		"the branch went on past the live version": func(g *finishRig) {
 			g.live = g.later(g.commit("two", "2", "another change"))
@@ -515,24 +531,28 @@ func TestOtherMovesAfterAFailedRelease(t *testing.T) {
 			t.Errorf("%s: %v", move, err)
 		}
 	}
+	if g.reads != 0 || g.one(releaseRecords) != before {
+		t.Errorf("skip/done read %d times or changed records", g.reads)
+	}
 	if msg, err := g.move(g.reader(), Move{Move: "land"}); err != nil || !strings.Contains(msg, "failed verification") {
 		t.Errorf("land: %q %v", msg, err)
 	}
-	g.waitWorker() // it has the server look at the queue
+	g.waitWorker() // it has the server look at the queue (which auto-clears the CI-only release once green)
 	if err := g.ask(g.id); err == nil {
 		t.Error("handed over again")
 	}
-	if g.reads != 0 || g.one(finishEvents) != "0" || g.standing() != "running 1" {
-		t.Errorf("they read %d times, and the run is %s", g.reads, g.standing())
+	if g.one(finishEvents) != "0" || g.standing() != "running 1" {
+		t.Errorf("they finished the run: %s", g.standing())
 	}
-	if after := g.one(releaseRecords); after != before {
-		t.Errorf("they changed\n%s", changedRecords(before, after))
+	if got := g.one("SELECT release_phase FROM repo_merge_trains"); got != "closed" {
+		t.Errorf("expected background lookAtStopped to auto-clear green CI-only release, got %s", got)
 	}
+	readsAfterLand := g.reads
 	if _, err := g.move(g.reader(), Move{Move: "back", Step: "sign", Why: "look at it again"}); err != nil {
 		t.Errorf("back: %v", err)
 	}
-	if g.standing() != "running 0" || g.reads != 0 {
-		t.Errorf("after back it is %s", g.standing())
+	if g.standing() != "running 0" || g.reads != readsAfterLand {
+		t.Errorf("after back it is %s (reads %d -> %d)", g.standing(), readsAfterLand, g.reads)
 	}
 }
 

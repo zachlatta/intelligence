@@ -259,16 +259,22 @@ func (h GitHubTrain) Triage(ctx context.Context, b TrainBuild, p TrainProof) (st
 		o, err := h.check(ctx, before, path, p.Base, head, b.Checks[n])
 		return o.Result == GateFail, err
 	}
-	if red, err := fails(p.Head); err != nil || !red {
-		return "", "flaky", err
+	if red, err := fails(p.Head); err != nil {
+		return "", "", err
+	} else if !red {
+		return "", "flaky", nil
 	}
-	if red, err := fails(p.Base); err != nil || red {
-		return "", "base", err
+	if red, err := fails(p.Base); err != nil {
+		return "", "", err
+	} else if red {
+		return "", "base", nil
 	}
-	for _, it := range b.Train.Items {
-		if red, err := fails(it.Tip); err != nil || red {
-			return it.RunID, "member", err
-		}
+	culprit, found, err := BisectTrain(b.Train.Items, p.Head, fails)
+	if err != nil {
+		return "", "", err
+	}
+	if found {
+		return culprit.RunID, "member", nil
 	}
 	return "", "inconclusive", nil
 }
