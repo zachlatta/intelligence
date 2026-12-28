@@ -11187,7 +11187,8 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   whose sign-off stands and is not held for another run, that runs and waits for nothing. A run
   without a standing approval never gets it, also one whose workflow has no sign-off or skipped it. Of
   several, it is the one that most of the others say they wait on, then the one approved first. The
-  place is over when the run reports its push (`landed`), leaves the land step, is held, has no
+  place is over when the run reports its push (`landed`) or an automatic release has pushed its
+  change (`land_landed`), when the run leaves the land step, is held, has no
   standing approval any more, says it waits on another run (`status --waiting-on <run id>`), fails,
   is canceled or finishes, or stalls; and it runs out by itself 45 minutes after the run's last move
   or status report, so a landing run that dies holds nobody up. The command reads

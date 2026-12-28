@@ -166,6 +166,97 @@ func TestWhatEndsALandingPlace(t *testing.T) {
 	}
 }
 
+// event records an event of kind at the step the run is at.
+func (g *landingRig) event(name, kind string) {
+	g.t.Helper()
+	g.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step) SELECT id, account_id, $3, $2, step FROM workflow_runs WHERE id = $1`,
+		g.runs[name], kind, g.now)
+}
+
+// landsAgain takes the run back to its first step and to its land step again, with its approval.
+func (g *landingRig) landsAgain(name string) {
+	g.t.Helper()
+	g.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step) SELECT id, account_id, $2, 'back', step, 0 FROM workflow_runs WHERE id = $1`,
+		g.runs[name], g.now)
+	g.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step) SELECT id, account_id, $2, 'next', step - 1, step FROM workflow_runs WHERE id = $1`,
+		g.runs[name], g.now)
+}
+
+// A change lands by the run's own push, which it reports (landed), or by an automatic release, which
+// the server records (land_landed). Either ends the place, and the next waiting run gets it. One of an
+// earlier visit to the land step does not: it has the time of the new visit here, so only their order tells.
+func TestAPushByTheRunOrAReleaseEndsTheLandingPlace(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"landed", "land_landed"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			g := newLandingRig(t)
+			g.atLand("a")
+			g.want("a", "alone")
+			g.now = g.now.Add(time.Second)
+			g.atLand("b")
+			g.want("a", "it came first")
+			g.event("a", kind)
+			g.want("b", "the first's change is on the base branch")
+			var why string
+			if err := g.d.Owner.QueryRow(t.Context(), `SELECT released_why FROM landing_places WHERE run_id = $1`, g.runs["a"]).Scan(&why); err != nil || why != "landed" {
+				t.Fatalf("it ended %q (%v), want landed", why, err)
+			}
+		})
+		t.Run(kind+" of an earlier visit", func(t *testing.T) {
+			t.Parallel()
+			g := newLandingRig(t)
+			g.atLand("a")
+			g.want("a", "alone")
+			g.now = g.now.Add(time.Second)
+			g.atLand("b")
+			g.event("a", kind)
+			g.landsAgain("a")
+			g.want("a", "what landed was an earlier change")
+			if n := countRows(t, g.d, `SELECT count(*) FROM landing_places`); n != 1 {
+				t.Fatalf("%d places were given, want the first one kept", n)
+			}
+		})
+		t.Run(kind+" on each visit", func(t *testing.T) {
+			t.Parallel()
+			g := newLandingRig(t)
+			g.atLand("a")
+			g.want("a", "alone")
+			g.event("a", kind)
+			g.want("", "its change landed")
+			g.landsAgain("a")
+			g.want("a", "it has another change to land")
+			g.want("a", "the earlier landing does not end the new place")
+			g.event("a", kind)
+			g.want("", "that landed too")
+			if n := countRows(t, g.d, `SELECT count(*) FROM landing_places WHERE released_why = 'landed'`); n != 2 {
+				t.Fatalf("%d places ended as landed, want one for each visit", n)
+			}
+		})
+	}
+}
+
+// A run keeps its place while nothing says that its own change landed.
+func TestOtherLandEventsKeepTheLandingPlace(t *testing.T) {
+	t.Parallel()
+	g := newLandingRig(t)
+	g.atLand("a")
+	g.want("a", "alone")
+	g.now = g.now.Add(time.Second)
+	g.atLand("b")
+	g.want("a", "neither has landed")
+	for _, kind := range []string{"land_requested", "land_waiting", "land_refused", "land_failed", "landed_by"} {
+		g.event("a", kind)
+		g.want("a", kind+" is no push of its own")
+	}
+	g.event("b", "landed")
+	g.event("b", "land_landed")
+	g.want("a", "another run's change landed")
+	if n := countRows(t, g.d, `SELECT count(*) FROM landing_places`); n != 1 {
+		t.Fatalf("%d places were given, want the first one kept", n)
+	}
+}
+
 // A landing run that dies does not block the line: its place runs out 45 minutes after its last
 // sign of life, in the view at once and for the next run at the next pass.
 func TestAQuietLandingPlaceRunsOut(t *testing.T) {

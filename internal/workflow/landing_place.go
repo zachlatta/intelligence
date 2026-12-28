@@ -40,7 +40,7 @@ type landingRun struct {
 	account          int64
 	atLand           bool
 	approved         bool // its sign-off stands and is not held for another run (land_approvals)
-	landed           bool // it reported its push since it came to the land step
+	landed           bool // its change was pushed, by itself or by an automatic release, since it came to the land step
 	waitingOn        string
 	life             time.Time // its last move or status report
 	approvedAt       time.Time
@@ -89,7 +89,7 @@ func (e *Engine) ReconcileLandingPlaces(ctx context.Context) error {
 				coalesce((SELECT max(o.origin_url) FROM host_repositories o WHERE o.host = r.host AND o.directory = r.repo), ''),
 				at.land AND r.finished_at IS NULL,
 				a.run_id IS NOT NULL,
-				EXISTS (SELECT 1 FROM workflow_run_events l WHERE l.run_id = r.id AND l.kind = 'landed' AND l.id > coalesce(came.id, 0)),
+				EXISTS (SELECT 1 FROM workflow_run_events l WHERE l.run_id = r.id AND l.kind IN ('landed', 'land_landed') AND l.id > coalesce(came.id, 0)),
 				btrim(r.activity_waiting_on), GREATEST(r.activity_updated_at, came.at, r.created_at), coalesce(a.approved_at, r.created_at),
 				(SELECT count(*) FROM workflow_runs w JOIN workflow_versions wv USING (workflow_id, version)
 					WHERE w.account_id = r.account_id AND w.finished_at IS NULL AND lower(btrim(w.activity_waiting_on)) = r.id::text
