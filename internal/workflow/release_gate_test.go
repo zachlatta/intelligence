@@ -210,7 +210,10 @@ func TestOrdinaryLandWaitsOnlySoLong(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "draining":
-				g.leased("deploying", g.now.Add(time.Hour))
+				if _, err := g.landV1(g.add("second", "two", "new")); err != nil {
+					t.Fatal(err)
+				}
+				g.exec("INSERT INTO repo_merge_trains(account_id,repo,mode,state,release_phase,release_lane,created_at) VALUES(1,$1,'land','releasing','stopped','shared',now())", g.k.repo)
 				g.exec("UPDATE repo_queue_settings SET mode='shadow'")
 			}
 			for range 2 {

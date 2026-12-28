@@ -46,12 +46,14 @@ const leaseHolds = `(l.released_at IS NULL AND l.expires_at>$4 AND (l.train_id I
  AND NOT EXISTS(SELECT 1 FROM workflow_runs r WHERE r.id=l.worker_run_id AND r.finished_at IS NOT NULL))`
 
 // ordinaryHeld says whether something has the lane now, as an ordinary land sees it: a push or a deploy
-// that goes on, or the watch of one. The verification of a release is its lease's.
-func (e *Engine) ordinaryHeld(ctx context.Context, tx pgx.Tx, k queueRepo, lane string) (held bool, err error) {
-	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_leases l WHERE l.account_id=$1 AND (l.repo=ANY($2) OR l.release_lane=$3) AND `+leaseHolds+`)
+// that goes on, or the watch of one. The verification of a release is its lease's. reserved says that a
+// worktree's reservation counts too: it says that a push may come, and nobody follows it.
+func (e *Engine) ordinaryHeld(ctx context.Context, tx pgx.Tx, k queueRepo, lane string, reserved bool) (held bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_leases l WHERE l.account_id=$1 AND (l.repo=ANY($2) OR l.release_lane=$3)
+ AND ($5 OR l.worker_run_id IS NULL) AND `+leaseHolds+`)
  OR EXISTS(SELECT 1 FROM repo_deploy_verifications v JOIN repo_land_requests q ON q.id=v.land_request_id
  WHERE v.account_id=$1 AND v.repo=ANY($2) AND v.status='verifying' AND q.train_id IS NULL
- AND NOT EXISTS(SELECT 1 FROM commands c WHERE c.id=v.command_id AND c.expires_at<=$4))`, k.account, e.laneRepos(k, lane), lane, e.Now()).Scan(&held)
+ AND NOT EXISTS(SELECT 1 FROM commands c WHERE c.id=v.command_id AND c.expires_at<=$4))`, k.account, e.laneRepos(k, lane), lane, e.Now(), reserved).Scan(&held)
 	return held, err
 }
 
@@ -62,7 +64,7 @@ func (e *Engine) ordinaryGate(ctx context.Context, tx pgx.Tx, k queueRepo) (trai
 	if err != nil || gate != ReleasesDraining {
 		return a, gate, err
 	}
-	if held, err := e.ordinaryHeld(ctx, tx, k, a.host.Rules.Lane); err != nil || held {
+	if held, err := e.ordinaryHeld(ctx, tx, k, a.host.Rules.Lane, true); err != nil || held {
 		return a, gate, err
 	}
 	return a, ReleasesOff, nil
@@ -97,7 +99,7 @@ func (e *Engine) ordinaryBusy(ctx context.Context, tx pgx.Tx, k queueRepo, lane 
 	if err := e.endLeases(ctx, tx, k, lane); err != nil {
 		return true, err
 	}
-	return e.ordinaryHeld(ctx, tx, k, lane)
+	return e.ordinaryHeld(ctx, tx, k, lane, true)
 }
 
 // landBusy says whether a release must wait for the lane. One that stopped holds it until the owner
@@ -189,6 +191,12 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
 	if !c.Tested || !commitRe.MatchString(c.Head) || c.Head == c.Base || c.Branch != a.host.Rules.Branch {
 		return "", conflict("The protected branch or base changed. Do not push.")
 	}
+	// Before every way on without a reservation, whether or not the release host answers.
+	if held, err := e.ordinaryHeld(ctx, tx, k, a.host.Rules.Lane, false); err != nil {
+		return "", err
+	} else if held {
+		return "", conflict("The land lease or deployment lane is occupied: a push, a deploy or its watch goes on. Do not push. Run this again in a few minutes.")
+	}
 	if err := e.freshTrain(ctx, tx, trainSubject{k: k, member: r.ID}); err != nil {
 		if over {
 			return e.landUnshared(ctx, tx, r, c.Base, c.Head, "The merge queue's release host does not answer.")
@@ -215,7 +223,7 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
  WHERE account_id=$1 AND repo=$2 AND worker_run_id=$3 AND release_lane=$4 AND released_at IS NULL FOR UPDATE`,
 			k.account, k.repo, r.ID, a.host.Rules.Lane).Scan(&id, &from, &head)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return e.laneTaken(ctx, tx, k, r, c, gate, over)
+			return e.laneTaken(ctx, tx, r, c, over)
 		}
 		if err != nil {
 			return "", err
@@ -246,25 +254,14 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
 	return "", e.event(ctx, tx, r, "land_reserved", ptr(r.Step), nil, "Reserved the branch for its push. Range "+c.Base+".."+c.Head+".")
 }
 
-// laneTaken answers r while something else has the lane. It waits as long as it takes for a release that
-// goes on, since a push now would end that release's watch. Any other holder it waits for only so long:
-// a worktree that was told to push and never came back, or what is left once releases are off.
-func (e *Engine) laneTaken(ctx context.Context, tx pgx.Tx, k queueRepo, r run, c runner.LandCheck, gate ReleaseGate, over bool) (string, error) {
-	var worktree bool
-	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM repo_land_leases WHERE account_id=$1 AND repo=$2 AND worker_run_id IS NOT NULL AND released_at IS NULL)",
-		k.account, k.repo).Scan(&worktree); err != nil {
-		return "", err
+// laneTaken answers r while another worktree's reservation has the lane, the one holder that is left once
+// reserveWorker refused r for whatever goes on. That worktree may never come back to report its push, so
+// r waits for it only so long.
+func (e *Engine) laneTaken(ctx context.Context, tx pgx.Tx, r run, c runner.LandCheck, over bool) (string, error) {
+	if !over {
+		return "", waitShared("The land lease or deployment lane is occupied. Do not push. Run this again in a minute.")
 	}
-	const taken = "The land lease or deployment lane is occupied. Do not push."
-	switch {
-	case !worktree && gate == ReleasesLand:
-		return "", conflict(taken)
-	case !over:
-		return "", waitShared(taken + " Run this again in a minute.")
-	case worktree:
-		return e.landUnshared(ctx, tx, r, c.Base, c.Head, "Another worktree reserved the branch and did not report its push.")
-	}
-	return e.landUnshared(ctx, tx, r, c.Base, c.Head, "Landing by the merge queue is off, and its last release is not over.")
+	return e.landUnshared(ctx, tx, r, c.Base, c.Head, "Another worktree reserved the branch and did not report its push.")
 }
 
 func (e *Engine) finishWorker(ctx context.Context, tx pgx.Tx, r run, l LandReport) error {

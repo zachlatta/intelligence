@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
@@ -173,19 +174,89 @@ func TestOrdinaryLandWaitsForAVerification(t *testing.T) {
 
 func waitsForVerification(t *testing.T, g *releaseRig) {
 	t.Helper()
-	old := g.add("container", "one", "new")
+	old, expires := g.add("container", "one", "new"), g.now.Add(time.Hour)
 	g.exec(`WITH q AS (INSERT INTO repo_land_requests(account_id,run_id,repo,step,sha,landed_sha,status,requested_at,finished_at) VALUES(1,$1,$2,1,$3,$3,'landed',now(),now()) RETURNING id),
 		c AS (INSERT INTO commands(host,kind,args,created_at,expires_at,status) VALUES('builder','run_container_verify','{}',$4,$5,'sent') RETURNING id)
 		INSERT INTO repo_deploy_verifications(account_id,run_id,land_request_id,repo,step,sha,base_sha,version_url,timeout_seconds,started_at,command_id)
 		SELECT 1,$1,q.id,$2,1,$3,$6,'https://app.example.com/healthz',60,$4,c.id FROM q,c`,
-		old, g.k.repo, g.heads[old], g.now, g.now.Add(time.Minute), g.base)
+		old, g.k.repo, g.heads[old], g.now, expires, g.base)
 	id := g.add("first", "two", "new")
-	if _, err := g.landV1(id); err == nil {
-		t.Fatal("landed over a deploy")
-	}
-	g.now = g.now.Add(time.Minute)
+	g.neverLands(id)
+	g.now = expires
 	check := &runner.LandCheck{Head: g.heads[id], Approved: g.heads[id], Base: g.base, From: g.base, Branch: "stable", Tested: true}
 	if _, err := g.engine().MoveRun(WithCallerAgentID(t.Context(), "operator"), "builder", id, Move{Move: "land", Check: check}); err != nil {
 		t.Fatal("a verification that is over still holds the lane", err)
+	}
+}
+
+// neverLands has the V1 run id refused however long it asks, with the release host there and without it.
+func (g *releaseRig) neverLands(id string) {
+	g.t.Helper()
+	was, back := g.now, func() {}
+	for try := range 6 {
+		if try == 3 {
+			back = g.silent()
+		}
+		if msg, err := g.landV1(id); err == nil || !strings.Contains(err.Error(), "Do not push") {
+			g.t.Errorf("try %d, %s after the first: %q %v", try+1, g.now.Sub(was), msg, err)
+		}
+		g.now = g.now.Add(sharedLeaseWait)
+	}
+	back()
+	g.now = was
+}
+
+// No wait is long enough to push over a release or a land that goes on, in any mode. Once it stopped, the
+// branch is free, whether or not the release host answers.
+func TestNoWaitLandsOverWhatGoesOn(t *testing.T) {
+	t.Parallel()
+	for mode, sql := range map[string]string{"land": "UPDATE repo_queue_settings SET stopped=false", "stopped": "UPDATE repo_queue_settings SET stopped=true,stopped_at=now()",
+		"shadow": "UPDATE repo_queue_settings SET mode='shadow'", "file off": "UPDATE repo_queue_settings SET file_mode='off'"} {
+		for _, phase := range []string{"pushing", "uncertain", "deploying", "watching"} {
+			t.Run(mode+"/"+phase, func(t *testing.T) {
+				t.Parallel()
+				g := releaseFixture(t, "true")
+				g.leased(phase, g.now.Add(4*time.Hour))
+				g.exec(sql)
+				id := g.add("first", "one", "new")
+				g.neverLands(id)
+				g.exec("UPDATE repo_merge_trains SET release_phase='stopped'")
+				g.exec("UPDATE repo_queue_settings SET stopped=true,stopped_at=now()")
+				g.silent()
+				if msg, err := g.landV1(id); err != nil || !strings.Contains(msg, "Push now") {
+					t.Errorf("after it stopped: %q %v", msg, err)
+				}
+			})
+		}
+	}
+	t.Run("a V2 land", func(t *testing.T) {
+		t.Parallel()
+		g := releaseFixture(t, "true")
+		if got := g.landV2(g.add("container", "one", "new")); got != landLanding {
+			t.Fatalf("the V2 land is %s", got)
+		}
+		g.neverLands(g.add("first", "two", "new"))
+	})
+}
+
+// A V2 land whose outcome nobody knows keeps the lane for the queue's releases alone: beside a stopped one
+// it holds up no land after it.
+func TestAnUnknownLandBesideAStoppedReleaseHoldsNothing(t *testing.T) {
+	t.Parallel()
+	g := releaseFixture(t, "true")
+	g.leased("stopped", g.now.Add(time.Hour))
+	g.exec("UPDATE repo_queue_settings SET stopped=true,stopped_at=now()")
+	if got := g.landV2(g.add("container", "one", "new")); got != landLanding {
+		t.Fatalf("the V2 land is %s", got)
+	}
+	g.exec("UPDATE commands SET status='failed',error='the host went away',sent_at=now(),finished_at=now() WHERE kind=$1", hostclient.RunContainerLandKind)
+	if err := g.engine().ReconcileLand(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.one("SELECT status FROM repo_land_requests"); got != landUncertain {
+		t.Fatalf("the V2 land is %s", got)
+	}
+	if msg, err := g.landV1(g.add("first", "two", "new")); err != nil || !strings.Contains(msg, "Push now") {
+		t.Errorf("%q %v", msg, err)
 	}
 }

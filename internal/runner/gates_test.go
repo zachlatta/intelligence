@@ -285,6 +285,22 @@ func TestThisRepositorysGatesParse(t *testing.T) {
 	}
 }
 
+// The README's example of the file is one that a repository can copy.
+func TestTheReadmesGatesParse(t *testing.T) {
+	t.Parallel()
+	src, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, example, _ := strings.Cut(string(src), "- **Declaring checks.**")
+	_, example, _ = strings.Cut(example, "```yaml\n")
+	example, _, ok := strings.Cut(example, "```")
+	checks, err := ParseGates([]byte(strings.ReplaceAll("\n"+example, "\n  ", "\n")))
+	if !ok || err != nil || len(checks) != 2 || !checks[0].Public || !checks[1].Heavy {
+		t.Errorf("%+v %v:\n%s", checks, err, example)
+	}
+}
+
 // rebaseRepo is a repository whose main (also refs/remotes/origin/main) holds files, for RebaseOf.
 type rebaseRepo struct {
 	t    *testing.T

@@ -708,11 +708,11 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 			l = res.RunContainer.Land
 		}
 		v := judgeLand(c, q, args, l)
-		_, gate, err := e.ordinaryGate(ctx, tx, queueRepo{account, repo})
+		_, gate, err := e.releases(ctx, tx, queueRepo{account, repo})
 		if err != nil {
 			return err
 		}
-		if q.LeaseID != nil && !v.holdLease && (gate == ReleasesOff || v.status != landUncertain) {
+		if q.LeaseID != nil && !v.holdLease && (gate != ReleasesLand || v.status != landUncertain) {
 			if _, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at = $2 WHERE id = $1 AND released_at IS NULL`, *q.LeaseID, at); err != nil {
 				return err
 			}

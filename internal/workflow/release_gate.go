@@ -33,7 +33,8 @@ const (
 )
 
 // sharedLeaseWait is how long an ordinary land waits for what the queue's release host has to say, or for
-// another worktree's reservation, before it goes on without the shared lease.
+// another worktree's reservation, before it goes on without the shared lease. It waits as long as it takes
+// for a push, a deploy or a watch that goes on.
 const sharedLeaseWait = 10 * time.Minute
 
 type ReleaseHost struct {

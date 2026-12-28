@@ -4531,7 +4531,7 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   ```yaml
   checks:
     - {name: preflight, run: make preflight, timeout: 10m, public: true}
-        - {name: test, run: make test, timeout: 60m, heavy: true}
+    - {name: test, run: make test, timeout: 60m, heavy: true}
   ```
 
   Each has a `name` (lower case, digits, `.`, `_`, `-`), a `run` command line (`sh -c`, from the
@@ -6707,8 +6707,10 @@ releases the lease.
 An ordinary land (Approved changes and holds; Land service) waits for a release only while it goes on:
 from its reservation, through its push and deploy, to the end of its watch. A release that stopped or
 finished, a lease past its expiry and the reservation of a run that ended hold nobody up: the next
-ordinary land ends such a lease and takes the branch (`endLeases`). While the queue is stopped it does
-not ask the release host either. The stopped release is still the owner's to clear.
+ordinary land ends such a lease and takes the branch (`endLeases`). No wait ends in a push over a
+release, a V2 land or a deploy's verification that goes on. After ten minutes a land does go on past a
+worktree's reservation that nobody reported, or a release host that does not answer. While the queue
+is stopped it does not ask the release host either. The stopped release is still the owner's to clear.
 
 Until a stopped release is cleared, the server has a release host read the branch and the release's
 CI jobs again every three minutes, in every mode. The answers are in `repo_merge_trains.release_samples`, beside what the
@@ -10226,8 +10228,8 @@ holds there; it gates no push and no deploy, so a red run is the signal to bump.
 
 **CI** (`.github/workflows/ci.yml`) has a job for each kind of check, side by side: `test` (the Go
 suite, with the formal state-machine models), `lint` (gofmt, `go vet`, the repo-wide checks and the
-strictness wall), `web` (type check, bundle check, browser script tests), `docker-test` (the image
-build's test stage) and `secrets` (gitleaks). Together they are what `make test` runs, and more, with
+strictness wall), `web` (type check, bundle check, browser script tests), `docker-test` (the
+Dockerfile's test stage) and `secrets` (gitleaks). Together they are what `make test` runs, and more, with
 no step in two jobs; `TestCIRunsEachCheckOnce` keeps it so. The jobs are for information: no ordinary
 land, push or deploy waits for them. A release of the merge queue still reads them
 (`.intelligence/release.json`, Releases).
