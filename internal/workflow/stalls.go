@@ -261,11 +261,14 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 		return nil
 	}
 	var recovery *paseoRecovery
-	// A deliberate idle pause needs no nudge. A missed end notice or a lost
-	// orchestrator still needs recovery.
-	if fresh && !blocked && !starting && !(paused && status == "idle") {
+	if fresh && !blocked && !starting {
 		if recovery, err = recoveryFor(ctx, tx, r, now, status); err != nil {
 			return err
+		}
+		// Paseo unloads idle agents as closed. Respect a deliberate pause
+		// in either state, but retry a failed wake even on a closed agent.
+		if paused && (status == "idle" || status == "closed") && recovery != nil && recovery.wake == nil {
+			recovery = nil
 		}
 	}
 	if event == nil || recovery == nil {

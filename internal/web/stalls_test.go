@@ -289,6 +289,9 @@ func checkUnsafeContinuations(t *testing.T, f *stallFixture, status string) {
 				if got := b.command(); got.Kind != hostclient.SendMessageKind || !strings.Contains(string(got.Args), "orch-1") {
 					t.Fatalf("missed wake: %+v", got)
 				}
+				if runField(t, h, run, "paused_at") != nil {
+					t.Fatal("still paused after the run it waited for ended")
+				}
 			case "worker", "initializing", "permission", "missing", "busy", "offline", "stale", "pending":
 				if why != "pending" && runField(t, h, run, "idle_since") != nil {
 					t.Fatal("unsafe snapshot started or retained a recovery window")

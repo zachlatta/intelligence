@@ -188,7 +188,7 @@ func TestOnlyARunningRunIsPaused(t *testing.T) {
 	}
 }
 
-// A deliberate pause can outlast the whole idle window. A lost orchestrator still needs recovery.
+// Paseo can unload an idle orchestrator during a long pause. Only an error needs a nudge here.
 func TestIdlePauseSurvivesWatchdog(t *testing.T) {
 	t.Parallel()
 	f := newStallFixture(t)
@@ -219,10 +219,30 @@ func TestIdlePauseSurvivesWatchdog(t *testing.T) {
 	rep.Paseo.Agents[0].Status = "closed"
 	check()
 	check()
+	if n := countRows(t, f.d, "SELECT count(*) FROM workflow_run_continuations"); n != 0 || g.pausedAt() == nil || runField(t, f.h, run, "idle_since") != nil {
+		t.Fatalf("closed pause interrupted, %d continuations", n)
+	}
+	rep.Paseo.Agents[0].Status = "error"
+	check()
+	check()
 	if n := countRows(t, f.d, `SELECT count(*) FROM workflow_run_continuations WHERE run_id = $1`, run); n != 1 {
 		t.Fatalf("%d continuations, want 1", n)
 	}
 	if g.pausedAt() != nil {
 		t.Error("told to go on, it is still paused")
+	}
+}
+
+func TestPausedClosedOrchestratorRetriesFailedWake(t *testing.T) {
+	t.Parallel()
+	p := newParkedWake(t, newStallFixture(t), false)
+	failCommand(t, p.b, p.wake, "not connected to the Paseo daemon")
+	p.exec(t, "UPDATE workflow_runs SET paused_at=$2 WHERE id=$1", p.run, p.f.clock.Now())
+	p.rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-run", Status: "closed"}}
+	p.tick(t, 0)
+	p.tick(t, 2*time.Minute)
+	p.wantRetry(t, parkedReply)
+	if n := p.continuations(t); n != 1 {
+		t.Fatalf("got %d continuations, want one retry", n)
 	}
 }

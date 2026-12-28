@@ -160,12 +160,13 @@ Each continuation attempt and the stalled transition write an event and update `
 both appear in What happened. Finished-turn attention is not a permission block; only a current
 `permission` attention reason or an open pending/error/stuck permission audit prevents recovery.
 Queued runs and startup retries are excluded before scanning and again under the run lock.
-An idle run that declared a pause gets no continuation and cannot stall from idleness. The
-watchdog still recovers a closed or failed orchestrator and a missed notice when the run it
-waited for ended. If the pause released capacity, that wake and a manual Resume go through
-admission (The run queue). Neither spends a startup retry. Each run reconciles in
-its own transaction, and failures are reported together so one bad run cannot roll back healthy
-recoveries. The minute worker lives beside `RunStartRetries` and stops with the server.
+An idle run that declared a pause gets no continuation, even after Paseo unloads its
+orchestrator as `closed`. The watchdog still retries a failed wake, recovers an orchestrator
+in error and wakes a run that missed the end of its wait. If the pause released capacity,
+that wake and a manual Resume go through admission (The run queue). Neither spends a startup
+retry. Each run reconciles in its own transaction, and failures are reported together so one
+bad run cannot roll back healthy recoveries. The minute worker lives beside `RunStartRetries`
+and stops with the server.
 `workflow_run_latest_transition` is a security-invoker view of the latest lifecycle event;
 label edits and message events do not create a new recovery epoch. Agent activity still resets
 the idle grace period. Runs without a lifecycle event are skipped until a transition provides
