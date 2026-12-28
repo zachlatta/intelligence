@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/signoff"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -699,4 +700,31 @@ func TestMCPSignoffBrowser(t *testing.T) {
 		}
 	}
 	assertNoLeak(t, d, secret, nil, slotToken, "NEVER_LEAK_PEM", testPassword)
+}
+
+// In Bots every decision button arrives off until the frame is checked, so an Approve that waits for
+// the setup file to be read is marked: the panel script keeps that one off.
+func TestMCPShowSignoffMarksAnApproveThatWaits(t *testing.T) {
+	t.Parallel()
+	for _, bots := range []bool{false, true} {
+		for _, compact := range []bool{false, true} {
+			for _, secrets := range [][]workflow.SignoffSecret{nil, {{ID: "s1", Name: "Key"}}} {
+				for _, state := range []string{signoff.EnvironmentUnread, signoff.EnvironmentChanged} {
+					var b strings.Builder
+					if err := embedSignoffTmpl.Execute(&b, embedSignoffPageData{panelControls: panelControls{Bots: bots}, Compact: compact, State: "ready",
+						Decide: true, Secrets: secrets, Review: &workflow.SignoffReview{Environment: signoff.EnvironmentChange{State: state}}}); err != nil {
+						t.Fatal(err)
+					}
+					want := 0
+					if state == signoff.EnvironmentUnread {
+						want = 1
+					}
+					page := b.String()
+					if got := strings.Count(page, `data-action="approve" disabled data-keep-disabled`); got != want || strings.Count(page, "data-keep-disabled") != want {
+						t.Errorf("bots %v, compact %v, %d secrets, %s: %d marked Approve buttons, want %d", bots, compact, len(secrets), state, got, want)
+					}
+				}
+			}
+		}
+	}
 }

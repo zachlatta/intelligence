@@ -85,7 +85,7 @@ label.check input { width: auto; margin: 2px 0 0; }
     <input id="approve-password" type="password" name="password" placeholder="Intelligence password to decide" aria-label="Your Intelligence password" autocomplete="current-password" required>
     <div class="compact-actions">
       <button type="button" data-action="not-now">Not now</button>
-      <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled{{end}} {{.FormButton "approve"}}>Approve</button>
+      <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled data-keep-disabled{{end}} {{.FormButton "approve"}}>Approve</button>
     </div>
     <details class="reply-instead compact-more">
       <summary>Add a note, or send without approving</summary>
@@ -107,7 +107,7 @@ label.check input { width: auto; margin: 2px 0 0; }
     <input id="approve-password" type="password" name="password" placeholder="Intelligence password to approve" aria-label="Your Intelligence password" autocomplete="current-password" required>
     <div class="compact-actions">
       <button type="button" data-action="not-now">Not now</button>
-      <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled{{end}} {{.Button "approve"}}>Approve</button>
+      <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled data-keep-disabled{{end}} {{.Button "approve"}}>Approve</button>
     </div>
   </form>
   <details class="reply-instead compact-more">
@@ -163,7 +163,7 @@ label.check input { width: auto; margin: 2px 0 0; }
       <input id="approve-password" type="password" name="password" autocomplete="current-password" required>
     </div>
     <div class="confirm">
-      <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled{{end}} {{.FormButton "approve"}}>Approve sign-off</button>
+      <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled data-keep-disabled{{end}} {{.FormButton "approve"}}>Approve sign-off</button>
       <button type="submit" data-action="reply" {{.FormButton "reply"}}>Send without approving</button>
     </div>
   </form>
@@ -179,7 +179,7 @@ label.check input { width: auto; margin: 2px 0 0; }
         <label for="approve-password">Your Intelligence password, to confirm it is you ({{.Username}})</label>
         <input id="approve-password" type="password" name="password" autocomplete="current-password" required>
       </div>
-      <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled{{end}} {{.Button "approve"}}>Approve sign-off</button>
+      <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled data-keep-disabled{{end}} {{.Button "approve"}}>Approve sign-off</button>
     </div>
   </form>
   <details class="reply-instead">

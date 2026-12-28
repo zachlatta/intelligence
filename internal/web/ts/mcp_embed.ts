@@ -84,9 +84,16 @@ function heldBy(ev: MessageEvent): { message: string; reload: string } | null {
   return { message: data.message, reload: data.allowReload === true ? String(data.reload || "Reload form") : "" };
 }
 
+// keepDisabled has the buttons the server turned off for good in this document: an Approve that waits,
+// say. In Bots every decision button (name=once) arrives off until its frame is checked, so there only
+// a marked one stays off.
+const keepDisabled = new WeakSet(document.querySelectorAll<HTMLButtonElement>(
+  "button[disabled]:not([hidden]):is([data-keep-disabled], :not([name=once]))",
+));
+
 function setButtonsDisabled(disabled: boolean): void {
   document.querySelectorAll<HTMLButtonElement>("button:not([hidden])").forEach((b) => {
-    b.disabled = disabled || (locked && b.type === "submit");
+    b.disabled = disabled || keepDisabled.has(b) || (locked && b.type === "submit");
   });
 }
 

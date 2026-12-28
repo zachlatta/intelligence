@@ -122,6 +122,49 @@ describe("mcp_embed.ts", () => {
     });
   }
 
+  // An Approve that waits (for a setup file still being read, say) arrives off. In Bots every decision
+  // button does, until the frame is checked, so there the waiting one is marked.
+  for (const bots of [false, true]) {
+    test("a button the server turned off stays off after settling" + (bots ? " in Bots" : ""), async () => {
+      const guard = bots ? " disabled name=\"once\"" : "";
+      dom = installDom({
+        html: `<body><div id="embed" ${bots ? "data-bots" : ""} data-kind="signoff" data-version="same" data-token="b1.demo">
+          <p id="err" role="alert"></p>
+          <form id="decide-form" method="dialog" data-post="/embed/form/decision">
+            <button type="submit" disabled hidden></button>
+            <button type="submit" data-action="approve" disabled${bots ? " data-keep-disabled" + guard : ""}>Approve</button>
+            <button type="submit" data-action="reply"${guard}>Reply</button>
+          </form></div></body>`,
+      });
+      if (bots) Object.defineProperty(window.location, "ancestorOrigins", { value: ["null", window.location.origin] });
+      loadTSModule("mcp_embed.ts");
+      const off = (action: string): boolean => document.querySelector<HTMLButtonElement>(`[data-action=${action}]`)!.disabled;
+      expect([off("approve"), off("reply")]).toEqual([true, true]);
+      await tick(410);
+      expect([off("approve"), off("reply")]).toEqual([true, false]);
+    });
+  }
+
+  for (const failure of ["refused", "not sent"]) {
+    test("a button the server turned off stays off after a decision that was " + failure, async () => {
+      dom = installDom({
+        url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}?token=${EMBED_TOKEN}`,
+        html: pendingEmbedHTML().replace("data-action=\"approve\"", "data-action=\"approve\" disabled"),
+      });
+      globalThis.fetch = (async () => {
+        if (failure === "not sent") throw new Error("No connection");
+        return new Response("Try again", { status: 500 });
+      }) as unknown as typeof fetch;
+      loadTSModule("mcp_embed.ts");
+      await tick(410);
+      document.getElementById("reject-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await tick();
+      expect(document.getElementById("err")!.textContent).not.toBe("");
+      expect(document.querySelector<HTMLButtonElement>("[data-action=approve]")!.disabled).toBe(true);
+      expect(document.querySelector<HTMLButtonElement>("[data-action=reject]")!.disabled).toBe(false);
+    });
+  }
+
   test("single-click Approve submits immediately with presigned token and optional secrets (no cookies)", async () => {
     dom = installDom({
       url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}?token=${EMBED_TOKEN}`,
