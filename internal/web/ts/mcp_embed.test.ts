@@ -726,9 +726,22 @@ describe("a press the panel stops, with what the reader entered still there", ()
       <button type="submit" data-action="approve" name="once" value="t2" disabled data-post="/embed/form/agent-tokens/x/approve">Approve</button>
       <details class="compact-more"><summary>Narrow or add note</summary>
         ${workflows ? `<input type="checkbox" name="workflows" value="${SEEDS}" checked><input type="checkbox" name="workflows" value="${HEDGES}" checked>` : ""}
+        <select name="ttl"><option>As asked</option><option>1 hour</option></select>
         <select name="scope"><option value="" selected>As asked</option><option value="workflow">Narrow to One workflow</option><option value="run">Narrow to One run</option></select>
         <input type="text" name="scopeValue"><input type="text" name="note">
       </details></form>`;
+
+  for (const name of ["scope", "ttl"]) {
+    test("the " + name + " select cancels Enter but allows Space and arrows", async () => {
+      const p = await open("agent_token", narrowForm(false));
+      const select = p.field(`select[name=${name}]`);
+      for (const key of [" ", "ArrowDown", "ArrowUp", "Enter"]) {
+        const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+        select.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(key === "Enter");
+      }
+    });
+  }
 
   test("a narrowing target with no kind of scope is not sent as asked", async () => {
     const p = await open("agent_token", narrowForm(false));
@@ -771,6 +784,85 @@ describe("a press the panel stops, with what the reader entered still there", ()
   });
 
   const NOT_NOW = '<button type="button" data-action="not-now">Not now</button>';
+  const separate = `
+    <form id="approve-form"><button data-action="approve">Approve</button></form>
+    <details><summary>Reply without approving</summary>
+      <form id="reply-form"><textarea name="text"></textarea><button data-action="reply">Send reply</button></form>
+    </details>`;
+
+  for (const empty of ["", "   \n\t  "]) {
+    test("approval after a " + (empty ? "whitespace-only" : "cleared") + " separate reply", async () => {
+      const p = await open("signoff", separate);
+      p.enter("textarea", "Water tomorrow");
+      p.press("approve");
+      expect(p.sent).toEqual([]);
+      expect(p.said()).toBe("Your reply is not sent with an approval. Send it, or clear it to approve.");
+      expect(document.querySelector("details")!.open).toBe(true);
+      expect(p.field("textarea").value).toBe("Water tomorrow");
+      expect(JSON.stringify(p.posted)).not.toContain("Water");
+      p.enter("textarea", empty);
+      expect(p.said()).toBe("");
+      p.press("approve");
+      expect(p.sent).toEqual(["approve"]);
+      await tick();
+    });
+  }
+
+  test("a separate reply keeps an unsent approval note", async () => {
+    const p = await open("signoff", separate.replace("Approve</button>", 'Approve</button><input name="text">'));
+    p.enter("input", "Beds only");
+    p.enter("textarea", "Change the plan");
+    p.press("reply");
+    expect(p.sent).toEqual([]);
+    expect(p.said()).toContain("approval note");
+    expect(p.field("input").value).toBe("Beds only");
+    p.enter("input", "");
+    p.press("reply");
+    expect(p.sent).toEqual(["reply"]);
+    await tick();
+  });
+
+  test("approval with secrets includes its shared note", async () => {
+    const p = await open("signoff", `<form id="decide-form">
+      <input type="password" name="secret:garden"><textarea name="text"></textarea>
+      <button data-action="approve">Approve</button></form>`);
+    p.enter("textarea", "Water tomorrow");
+    p.press("approve");
+    expect(p.sent).toEqual(["approve"]);
+    expect(p.said()).toBe("");
+    await tick();
+  });
+
+  test("declining keeps a proposal secret until cleared", async () => {
+    const p = await open("proposal", `
+      <form id="approve-form"></form><textarea data-secret-name="garden" form="approve-form"></textarea>
+      <form id="reject-form"><button data-action="reject">Not now</button></form>`);
+    p.enter("textarea", "garden value");
+    p.press("reject");
+    expect(p.sent).toEqual([]);
+    expect(p.said()).toContain("secret");
+    expect(p.field("textarea").value).toBe("garden value");
+    p.enter("textarea", "");
+    p.press("reject");
+    expect(p.sent).toEqual(["reject"]);
+    await tick();
+  });
+
+  test("approval keeps an edited launch restriction when launch is unchecked", async () => {
+    const p = await open("agent_token", `<form id="decide-form">
+      <input type="checkbox" name="actions" value="launch"><input name="launchRepos">
+      <button data-action="approve">Approve</button></form>`);
+    p.enter("[name=launchRepos]", "/w/garden");
+    p.press("approve");
+    expect(p.sent).toEqual([]);
+    expect(p.said()).toContain("Launch only in");
+    expect(p.field("[name=launchRepos]").value).toBe("/w/garden");
+    p.tickBox("[name=actions]", true);
+    p.press("approve");
+    expect(p.sent).toEqual(["approve"]);
+    await tick();
+  });
+
   for (const [layout, body] of [
     ["a reply under Reply without approving", `
       <form id="approve-form" method="dialog" data-post="/embed/form/x/approve"><input type="password" name="password">${NOT_NOW}

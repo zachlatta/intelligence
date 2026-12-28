@@ -208,6 +208,32 @@ with sync_playwright() as p:
 
     # 3. Direct presigned /embed/workflow-proposals/{id} panel inside T3 html_render (allow-scripts allow-forms, NO allow-same-origin, NO MCP card).
     ctx_direct = browser.new_context(viewport={"width": 760, "height": 900}, device_scale_factor=2)
+
+    def check_fields(panel):
+        panel.locator("[data-action=approve]:enabled").wait_for()
+        secret = panel.locator("[data-secret-name]")
+        secret.fill("example")
+        secret.press("Enter")
+        check(not posts, "Enter approved a proposal")
+        secret.fill("")
+        reason = panel.locator("#reject-reason")
+        reason.fill("Tested direct html_render reject")
+        reason.press("Enter")
+        check(not posts, "Enter rejected a proposal")
+        secret.fill("example")
+        panel.locator("[data-action=reject]").click()
+        panel.get_by_text("Clear the secret", exact=False).wait_for(timeout=3000)
+        check(secret.input_value() == "example" and reason.input_value() == "Tested direct html_render reject",
+              "decline lost a field")
+        secret.fill("")
+
+    posts = []
+    ctx_direct.on("request", lambda r: posts.append(r.method) if r.method == "POST" else None)
+    compact = ctx_direct.new_page()
+    compact.goto(direct_reject_embed_url + "&compact=1")
+    compact.locator("details.compact-more summary").click()
+    check_fields(compact)
+    compact.close()
     page_direct = ctx_direct.new_page()
     page_direct.on("pageerror", lambda e: errors.append(str(e)))
     direct_wrapper = f"""<!doctype html><html><body>
@@ -232,7 +258,8 @@ with sync_playwright() as p:
     t3_inner = t3_outer.frame_locator("#direct-embed")
     t3_inner.get_by_role("button", name="Reject").wait_for(timeout=10000)
     t3_inner.get_by_text("Direct html_render inline reject").first.wait_for(timeout=5000)
-    t3_inner.locator("#reject-reason").fill("Tested direct html_render reject")
+    check_fields(t3_inner)
+    check(not posts, "Enter or a decline with a secret posted")
     t3_inner.get_by_role("button", name="Reject").click()
     t3_inner.get_by_text("Rejected").first.wait_for(timeout=10000)
     check(len(ctx_direct.cookies()) == 0, f"unexpected cookies in direct embed: {ctx_direct.cookies()}")

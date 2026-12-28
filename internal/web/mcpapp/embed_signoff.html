@@ -99,6 +99,7 @@ label.check input { width: auto; margin: 2px 0 0; }
   <p id="err" class="error" role="alert">{{.Error}}</p>
   {{template "signoff-environment" .Review}}
   <form id="approve-form" class="decide" style="border-top:0;padding-top:0;" {{.Form "approve"}} autocomplete="off">
+    <button type="submit" disabled hidden></button>
     <input type="hidden" name="token" value="{{.Token}}">
     <input type="hidden" name="theme" value="{{.Theme}}">
     <input type="hidden" name="compact" value="1">
@@ -112,6 +113,7 @@ label.check input { width: auto; margin: 2px 0 0; }
   <details class="reply-instead compact-more">
     <summary>Reply without approving</summary>
     <form id="reply-form" class="decide" style="border-top:0;padding-top:4px;" {{.Form "reply"}} autocomplete="off">
+      <button type="submit" disabled hidden></button>
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="compact" value="1">
@@ -167,6 +169,7 @@ label.check input { width: auto; margin: 2px 0 0; }
   </form>
   {{else}}
   <form id="approve-form" class="decide" {{.Form "approve"}} autocomplete="off">
+    <button type="submit" disabled hidden></button>
     <input type="hidden" name="token" value="{{.Token}}">
     <input type="hidden" name="theme" value="{{.Theme}}">
     <input type="hidden" name="version" value="{{.Version}}">
@@ -182,6 +185,7 @@ label.check input { width: auto; margin: 2px 0 0; }
   <details class="reply-instead">
     <summary>Reply without approving</summary>
     <form id="reply-form" class="decide" {{.Form "reply"}} autocomplete="off">
+      <button type="submit" disabled hidden></button>
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="version" value="{{.Version}}">

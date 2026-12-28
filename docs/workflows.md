@@ -437,6 +437,9 @@ or a run's sign-off inline in the chat:
   a tap and 1.5 seconds after the request changes. An edit asks you to review the new version.
   Delete and Revoke ask for confirmation and wait another 0.4 seconds for your answer. So does
   **Not now** on a sign-off in which you typed something, since it discards that.
+  Enter in a panel field never submits a decision. If a sign-off has separate boxes for approval
+  and reply, send or clear your reply before approving, and clear any approval note before replying.
+  A proposal with filled secret fields asks you to clear them before declining.
   You can undo an applied change other than a run. For a group, each applied bot has its own
   Undo. Chat and Needs you show the group’s results for 24 hours in the session that decided it.
 - **Panel addresses in Bots** arrive only in the stream result's

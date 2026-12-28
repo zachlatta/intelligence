@@ -4,6 +4,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 try:
     from playwright.sync_api import expect, sync_playwright
@@ -139,6 +140,79 @@ def end_address(page, app, nested):
     return source
 
 
+def explicit_decision(page, panel, mode, first, second, posts):
+    def enter(field):
+        field.press("Enter")
+        # An implicit submission can start before the request reaches Playwright.
+        assert field.evaluate("""el => {
+            const first = el.form.querySelector('button[type=submit]');
+            return first.disabled && first.hidden;
+        }""")
+        assert not posts, "Enter submitted a decision"
+
+    action, fields = "approve", {}
+    if mode.startswith("token_"):
+        panel.locator("details.compact-more summary").click()
+        workflow = panel.locator("[name=workflows]").first
+        fields = {"scope": "workflow", "scopeValue": workflow.input_value(),
+                  "launchRepos": "/w/garden", "note": "Seeds only"}
+        panel.locator("[name=scope]").select_option("workflow")
+        for name in ("scopeValue", "launchRepos", "note"):
+            field = panel.locator(f"[name={name}]")
+            field.fill(fields[name])
+            enter(field)
+        enter(panel.locator("[name=actions]").first)
+        enter(workflow)
+        # A list box takes the same implicit submit path as a closed macOS Chromium menu.
+        for name in ("scope", "ttl"):
+            select = panel.locator(f"select[name={name}]")
+            select.evaluate("el => el.size = 2")
+            select.press("Enter")
+            page.wait_for_timeout(150)  # Allow a native form navigation to reach Playwright.
+            if posts:
+                routes = [urlsplit(r.url).path.rsplit("/", 1)[-1] for r in page.requests()
+                          if r.method == "POST" and "/embed/form/" in r.url]
+                raise AssertionError(f"Enter on {name} posted {routes}")
+            select.evaluate("el => el.removeAttribute('size')")
+        action = mode.split("_")[1]
+    elif mode.startswith("group_"):
+        panel.locator(f'input[value="{first}"]').uncheck()
+        enter(panel.locator(f'input[value="{second}"]'))
+        fields = {"selected": second}
+        action = mode.split("_")[1]
+    else:
+        summary = panel.locator("details.reply-instead summary")
+        summary.click()
+        reply = panel.locator("#reply-form textarea")
+        reply.fill("Water tomorrow")
+        panel.locator("#reply-password").fill(password)
+        panel.locator("#approve-password").fill(password)
+        if mode == "reply_clear":
+            summary.click()
+            panel.locator("[data-action=approve]").click()
+            expect(panel.get_by_role("alert")).to_have_text(
+                "Your reply is not sent with an approval. Send it, or clear it to approve.")
+            expect(reply).to_be_visible()
+            expect(reply).to_have_value("Water tomorrow")
+            reply.fill("")
+        else:
+            reply.fill("   \n\t  ")
+            enter(panel.locator("#reply-password"))
+            enter(panel.locator("#approve-password"))
+
+    assert not posts
+    with page.expect_response(lambda r: r.request.method == "POST" and "/embed/form/" in r.url) as sent:
+        panel.locator(f"[data-action={action}]").click()
+    assert posts == ["POST"]
+    assert urlsplit(sent.value.url).path.endswith("/" + action)
+    body = parse_qs(sent.value.request.post_data, keep_blank_values=True)
+    for key, value in fields.items():
+        assert body.get(key) == [value], key
+    if mode.startswith("reply_"):
+        assert "text" not in body
+    print(f"{mode}: only the explicit {action} posted, with the expected fields")
+
+
 def live_review(page, mode, first, second):
     posts = []
     page.on("request", lambda r: posts.append(r.method) if r.method == "POST" and "/embed/form/" in r.url else None)
@@ -259,6 +333,8 @@ def live_review(page, mode, first, second):
         return
 
     app, panel = chat(page)
+    if mode.startswith(("token_", "group_", "reply_")):
+        return explicit_decision(page, panel, mode, first, second, posts)
     approve = panel.locator("[data-action=approve]")
     nested = app.locator("iframe.embed-frame")
     if mode == "reply":
@@ -391,7 +467,7 @@ with sync_playwright() as p:
     ctx.add_cookies([session_cookie(base_url, username, password)])
     page = ctx.new_page()
     if len(sys.argv) > 6:
-        if sys.argv[6] in ("movement", "edit", "renew", "press", "password", "removed", "lead", "reply", "choice", "refused"):
+        if sys.argv[6].startswith(("token_", "group_", "reply_")) or sys.argv[6] in ("movement", "edit", "renew", "press", "password", "removed", "lead", "reply", "choice", "refused"):
             live_review(page, sys.argv[6], selected, left)
         elif sys.argv[6] == "without-proof":
             without_proof(page, selected)

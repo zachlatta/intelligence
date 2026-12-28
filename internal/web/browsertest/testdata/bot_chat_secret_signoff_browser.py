@@ -127,7 +127,7 @@ def looks(page, scheme, width):
         check(inner.locator("body").evaluate("el => getComputedStyle(el).backgroundColor") == "rgba(0, 0, 0, 0)", f"{where}: the panel paints its own background")
         approve = inner.get_by_role("button", name="Approve")
         check(style(approve, "backgroundColor") == colour["accent"] and style(approve, "color") == colour["panel"], f"{where}: Approve")
-        edge = style(inner.locator(".compact-actions button:not(.primary)"), "borderTopColor")
+        edge = style(inner.locator(".compact-actions button:not(.primary):not([hidden])"), "borderTopColor")
         check(edge == colour["line-strong"] and contrast(edge, colour["panel"]) >= 3, f"{where}: button border {edge}")
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"bots-{tool}-{scheme}-{width}.png"))
@@ -190,7 +190,13 @@ with sync_playwright() as p, pictured("secret signoff") as browsers:
     page.wait_for_timeout(3500)  # nothing may happen: a poll, each 3 s, does not load the panel again
     check(inner.locator(".slots input").input_value() == secret_token, "the panel was loaded again while in use")
     inner.locator("#approve-password").fill(password)
-    inner.get_by_role("button", name="Approve").click()
+    inner.locator("details.reply-instead summary").click()
+    inner.locator('textarea[name="text"]').fill("Water tomorrow")
+    inner.locator("#without-secrets").press("Enter")
+    check(not any("/embed/form/signoffs/" in url for url in urls), "Enter on a checkbox submitted the sign-off")
+    with page.expect_request(lambda r: r.method == "POST" and "/embed/form/signoffs/" in r.url) as sent:
+        inner.get_by_role("button", name="Approve").click()
+    check("text=Water+tomorrow" in sent.value.post_data, "approval left out the note")
     card.locator(".decided-line").get_by_text("Signed off").wait_for(timeout=10000)
     frame_fits(frame, card)
     check(frame.bounding_box()["height"] <= 64, f"decided card height {frame.bounding_box()}")

@@ -121,9 +121,13 @@ function unlock(): void {
 // The server takes a decline reason of this length at most (internal/workflow/proposals.go).
 const MAX_REASON_BYTES = 2000;
 
-// narrowingConflict says why an agent token's narrowing contradicts itself, "" when it does not. The
-// server refuses the same (ErrAgentTokenNarrowing), a run of an unchecked workflow too.
+// The server refuses contradictory scopes and ignores launch repositories without launch.
+// Catch both before the reader loses their edits.
 function narrowingConflict(form: HTMLFormElement): string {
+  const repos = form.querySelector<HTMLInputElement>("[name=launchRepos]");
+  if (repos && repos.value.trim() && repos.value !== repos.defaultValue && !form.querySelector('[name=actions][value=launch]:checked')) {
+    return "Launch is unchecked. Check it, or clear Launch only in to approve without it.";
+  }
   const target = form.querySelector<HTMLInputElement>("[name=scopeValue]")?.value.trim().toLowerCase() ?? "";
   const kind = form.querySelector<HTMLSelectElement>("[name=scope]")?.value ?? "";
   if (!target) return "";
@@ -189,6 +193,15 @@ function init(): void {
 
   document.querySelectorAll<HTMLDetailsElement>("details.compact-more").forEach((el) => {
     el.addEventListener("toggle", () => reportHeight());
+  });
+
+  // Chromium can skip the disabled submit button on checkboxes and on macOS selects.
+  // Space still toggles boxes or opens menus. Enter still activates focused buttons.
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && (ev.target instanceof HTMLSelectElement ||
+        (ev.target instanceof HTMLInputElement && ev.target.type === "checkbox"))) {
+      ev.preventDefault();
+    }
   });
 
   // When an outer host sandbox omits allow-same-origin (e.g. T3 Code's allow-scripts allow-forms),
@@ -434,7 +447,7 @@ function init(): void {
     const form = document.getElementById("decide-form") as HTMLFormElement | null;
     form?.addEventListener("submit", (ev) => {
       const conflict = ev.submitter?.dataset.action === "approve" ? narrowingConflict(form) : "";
-      if (conflict) stopSubmit(ev, conflict, form.querySelector("[name=scopeValue]"));
+      if (conflict) stopSubmit(ev, conflict, form.querySelector("[name=scopeValue], [name=launchRepos]"));
       else guardNativeSubmit(ev);
     });
     const decidedToken = rootEl.dataset.decided ?? "";
@@ -449,8 +462,17 @@ function init(): void {
   }
 
   if (rootEl.dataset.kind === "signoff") {
+    // With secrets, both buttons submit the same form and carry its note.
+    const reply = document.querySelector<HTMLTextAreaElement>("#reply-form textarea[name=text]");
+    const note = document.querySelector<HTMLInputElement>("#approve-form input[name=text]");
     for (const id of ["approve-form", "reply-form", "decide-form"]) {
       (document.getElementById(id) as HTMLFormElement | null)?.addEventListener("submit", (ev) => {
+        if (id === "approve-form" && reply?.value.trim()) {
+          return stopSubmit(ev, "Your reply is not sent with an approval. Send it, or clear it to approve.", reply);
+        }
+        if (id === "reply-form" && note?.value.trim()) {
+          return stopSubmit(ev, "Your approval note is not sent with a reply. Clear it to send the reply.", note);
+        }
         guardNativeSubmit(ev);
       });
     }
@@ -580,6 +602,9 @@ function init(): void {
 
   if (rejectForm) {
     rejectForm.addEventListener("submit", (ev) => {
+      for (const field of document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-secret-name]")) {
+        if (field.value !== "") return stopSubmit(ev, "Clear the secret fields before declining. Only an approval sends them.", field);
+      }
       const reason = document.getElementById("reject-reason") as HTMLInputElement | null;
       if (new TextEncoder().encode(reason?.value.trim() ?? "").length > MAX_REASON_BYTES) {
         return stopSubmit(ev, "Reason must be at most 2,000 bytes. Shorten it and try again.", reason);

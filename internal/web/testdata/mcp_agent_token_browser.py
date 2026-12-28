@@ -261,8 +261,26 @@ def deny_nested_prefixed(browser):
     names = page.evaluate("window.toolNames")
     check(names and all(n == "intelligence__query" for n in names), f"tool names through the prefix: {names}")
     inner.locator('input[name="note"]').fill("Too broad")
+    inner.locator("[data-action=approve]:enabled").wait_for()
+    posts = []
+    page.on("request", lambda r: posts.append(urllib.parse.urlsplit(r.url).path.rsplit("/", 1)[-1])
+            if r.method == "POST" and "/embed/form/" in r.url else None)
+    inner.locator('input[name="note"]').press("Enter")
+    check(not posts, "Enter in the note submitted the request")
+    inner.locator('input[name="actions"]').first.press("Enter")
+    check(not posts and status_of(deny_id)[0] == "pending", "Enter decided the request")
+    # List boxes exercise the implicit submit path of closed macOS Chromium menus on Linux.
+    for name in ("ttl", "scope"):
+        select = inner.locator(f"select[name={name}]")
+        select.evaluate("el => el.size = 2")
+        select.press("Enter")
+        page.wait_for_timeout(150)  # Allow a native form navigation to reach Playwright.
+        check(not posts, f"Enter on {name} posted {posts}")
+        select.evaluate("el => el.removeAttribute('size')")
+    check(status_of(deny_id)[0] == "pending", "Enter on a select decided the request")
     inner.get_by_role("button", name="Deny").click()
     card.get_by_text("Denied").first.wait_for(timeout=10000)
+    check(posts == ["deny"], f"unexpected decisions: {posts}")
     card.get_by_text("Too broad").first.wait_for(timeout=5000)
     check(status_of(deny_id)[0] == "denied", "deny did not deny")
     no_cookies(ctx)

@@ -99,7 +99,7 @@ def check_pending_card(page, idx, label, viewport_name):
         raise
     inner = card.frame_locator("iframe.embed-frame")
     approve_btn = inner.get_by_role("button", name="Approve")
-    not_now_btn = inner.locator(".compact-actions button:not(.primary)")
+    not_now_btn = inner.locator(".compact-actions button:not(.primary):not([hidden])")
     approve_btn.wait_for(timeout=15000)
     not_now_btn.wait_for(timeout=15000)
     frame_fits(frame, card)

@@ -366,6 +366,14 @@ func TestOtherAppsPanelsNeedNoBrowserProof(t *testing.T) {
 			if plain != with {
 				t.Errorf("%s: a cookie changes the panel", path)
 			}
+			// Only the hidden default submitters are disabled. Every decision
+			// must still work without browser proof in other apps.
+			const guard = `<button type="submit" disabled hidden></button>`
+			want := map[string]int{"workflow-proposals": 2, "agent-tokens": 1, "signoffs": 2, "workflow-schedules": 0}
+			if got := strings.Count(plain, guard); got != want[path] {
+				t.Errorf("%s%s: %d Enter guards, want %d", path, compact, got, want[path])
+			}
+			plain = strings.ReplaceAll(plain, guard, "")
 			for _, no := range []string{"data-bots", `name="once"`, "data-post", "data-framed", "signed-in browser", "dialog", " disabled"} {
 				if strings.Contains(plain, no) {
 					t.Errorf("%s: the panel has %s", path, no)

@@ -153,6 +153,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
   {{with .HostWarning}}<p class="status-bad" id="host-warning">{{.}}</p>{{end}}
   <div class="compact-actions">
     <form id="reject-form" class="action-form" {{.Form "reject"}}>
+      <button type="submit" disabled hidden></button>
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="compact" value="1">
@@ -160,6 +161,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
       <button type="submit" data-action="reject" {{.Button "reject"}}>Not now</button>
     </form>
     <form id="approve-form" class="action-form" {{.Form "approve"}}>
+      <button type="submit" disabled hidden></button>
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="compact" value="1">
@@ -232,6 +234,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
   {{with .HostWarning}}<p class="status-bad" id="host-warning">{{.}}</p>{{end}}
   <div class="actions">
     <form id="approve-form" class="action-form" {{.Form "approve"}}>
+      <button type="submit" disabled hidden></button>
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="revision" value="{{.Revision}}">
@@ -239,6 +242,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
       <button type="submit" class="primary" data-action="approve" {{.Button "approve"}}>Approve</button>
     </form>
     <form id="reject-form" class="action-form" {{.Form "reject"}}>
+      <button type="submit" disabled hidden></button>
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="revision" value="{{.Revision}}">

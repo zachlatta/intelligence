@@ -107,7 +107,8 @@ def press_everything(panel, what):
     panel.locator("[data-action=approve]").wait_for()
     for button in panel.locator("button[type=submit]").all():
         check(button.is_disabled(), f"{what}: a button is on")
-        button.click(force=True, timeout=5000)
+        if button.get_attribute("hidden") is None:
+            button.click(force=True, timeout=5000)
     field = panel.locator("#reject-reason")
     field.focus()
     field.press("Enter")

@@ -47,6 +47,7 @@
   <p id="err" class="error" role="alert">{{.Error}}</p>
   {{if .Unfamiliar}}<p class="warn-box">This request has permissions this panel cannot show ({{range $i, $u := .Unfamiliar}}{{if $i}}, {{end}}{{$u}}{{end}}). Open it in Intelligence to review it all.</p>{{end}}
   <form id="decide-form" class="narrow" style="border-top:0;padding-top:0;" {{.Form "deny"}} autocomplete="off">
+    <button type="submit" disabled hidden></button>
     <input type="hidden" name="token" value="{{.Token}}">
     <input type="hidden" name="theme" value="{{.Theme}}">
     <input type="hidden" name="compact" value="1">
@@ -140,6 +141,7 @@
   {{if .Unfamiliar}}<p class="warn-box">This request has permissions this panel cannot show ({{range $i, $u := .Unfamiliar}}{{if $i}}, {{end}}{{$u}}{{end}}), so it cannot approve it here. Open it in Intelligence to review it all.</p>{{end}}
   {{if .Pending}}{{template "framed-elsewhere" .}}
   <form id="decide-form" class="narrow" {{.Form "deny"}} autocomplete="off">
+    <button type="submit" disabled hidden></button>
     <input type="hidden" name="token" value="{{.Token}}">
     <input type="hidden" name="theme" value="{{.Theme}}">
     <input type="hidden" name="version" value="{{.Version}}">

@@ -568,7 +568,7 @@ func TestMCPEmbedApprovalBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	baseURL := "http://" + ln.Addr().String()
-	h, d := dbServerWithPublicURL(t, baseURL)
+	h, d := dbServerWithPublicURL(t, baseURL, func(c *Config) { c.SecretBox = testSecretBox(t) })
 	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
 	srv.Start()
 	t.Cleanup(srv.Close)
@@ -582,14 +582,18 @@ func TestMCPEmbedApprovalBrowser(t *testing.T) {
 		t.Fatalf("workflow: %d %s", rec.Code, rec.Body)
 	}
 	_, token := mintMCP(t, h)
-	propose := func(summary, input string) (string, string) {
+	propose := func(summary, input string, slots ...map[string]string) (string, string) {
 		var p struct {
 			ID       string `json:"id"`
 			EmbedURL string `json:"embedURL"`
 		}
-		if err := json.Unmarshal([]byte(mcpOK(t, h, token, "propose_mutation", map[string]any{
+		body := map[string]any{
 			"operation": "run", "workflowId": wf.ID, "summary": summary, "input": input,
-		})), &p); err != nil {
+		}
+		if len(slots) > 0 {
+			body["secretSlots"] = slots
+		}
+		if err := json.Unmarshal([]byte(mcpOK(t, h, token, "propose_mutation", body)), &p); err != nil {
 			t.Fatal(err)
 		}
 		return p.ID, p.EmbedURL
@@ -605,6 +609,7 @@ func TestMCPEmbedApprovalBrowser(t *testing.T) {
 	propDirectReject, embedDirectReject := propose(
 		"Direct html_render inline reject",
 		"Verify direct presigned /embed/workflow-proposals/{id} panel works in T3 html_render without MCP.",
+		map[string]string{"name": "Garden", "purpose": "Read the forecast"},
 	)
 	mcpOK(t, h, token, "workflow_prefill", map[string]any{
 		"target": propSameOrigin, "recommend": "approve",

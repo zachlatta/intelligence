@@ -965,7 +965,8 @@ func TestBotChatGroupBrowser(t *testing.T) {
 func TestBotsLiveReviewBrowser(t *testing.T) {
 	t.Parallel()
 	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
-	for _, mode := range []string{"movement", "edit", "renew", "press", "password", "removed", "lead", "reply", "choice", "refused"} {
+	for _, mode := range []string{"movement", "edit", "renew", "press", "password", "removed", "lead", "reply", "choice", "refused",
+		"token_approve", "token_deny", "group_approve", "group_reject", "reply_clear", "reply_spaces"} {
 		t.Run(mode, func(t *testing.T) {
 			s := cardServer(t)
 			var first, other webtest.WaitingCard
@@ -975,10 +976,12 @@ func TestBotsLiveReviewBrowser(t *testing.T) {
 				first = s.Card(t, "workflow_change", "short", "")
 			case "edit":
 				first = s.Card(t, "run", "short", "")
-			case "renew", "press", "lead", "choice":
+			case "token_approve", "token_deny":
+				first = s.Card(t, "token", "long", "")
+			case "renew", "press", "lead", "choice", "group_approve", "group_reject":
 				ids := s.BotGroup(t)
 				first, other = webtest.WaitingCard{Kind: "bot_change", ID: ids[0]}, webtest.WaitingCard{Kind: "bot_change", ID: ids[1]}
-			case "password", "reply", "refused":
+			case "password", "reply", "refused", "reply_clear", "reply_spaces":
 				first = s.Card(t, "signoff", "short", "")
 			case "removed":
 				first = s.Card(t, "schedule", "short", "")
@@ -1003,14 +1006,21 @@ func TestBotsLiveReviewBrowser(t *testing.T) {
 				}
 			}
 			want := map[string]string{"movement": "applied", "edit": "applied", "renew": "pending", "press": "pending", "password": "ask", "removed": "deleted",
-				"lead": "pending", "reply": "ask", "choice": "pending", "refused": "ask"}
+				"lead": "pending", "reply": "ask", "choice": "pending", "refused": "ask",
+				"token_approve": "approved", "token_deny": "denied", "group_approve": "pending", "group_reject": "pending",
+				"reply_clear": "ask,reply,signoff_approved", "reply_spaces": "ask,reply,signoff_approved"}
 			if got := s.Decided(t, first); got != want[mode] {
 				t.Fatalf("first request is %s, want %s", got, want[mode])
+			}
+			if first.Kind == "token" && s.SQL(t, "SELECT decision_note FROM agent_approval_tokens WHERE id=$1", first.ID) != "Seeds only" {
+				t.Fatal("decision note missing")
 			}
 			if other.ID != "" {
 				expected := "applied"
 				if mode == "movement" {
 					expected = "pending"
+				} else if mode == "group_reject" {
+					expected = "rejected"
 				}
 				if got := s.Decided(t, other); got != expected {
 					t.Fatalf("second request is %s, want %s", got, expected)

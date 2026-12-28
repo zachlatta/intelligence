@@ -4,6 +4,7 @@
 {{if .Decided}}<p>Decision saved.</p>{{else if .NeedsProof}}{{template "needs-proof" .}}{{else}}{{template "framed-elsewhere" .}}
 {{if .RetryURL}}<div data-retry="{{.RetryURL}}">{{else}}
 <form id="group-form" {{.Form "reject"}}>
+  <button type="submit" disabled hidden></button>
   <input type="hidden" name="token" value="{{.Token}}">
   <input type="hidden" name="version" value="{{.Version}}">
   <input type="hidden" name="theme" value="{{.Theme}}">
