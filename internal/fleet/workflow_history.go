@@ -9,7 +9,7 @@ import (
 
 // CaptureWorkflowAgents remembers only active paseo runs with a listed workspace (or live finder):
 // a V2 container run's agents are not the host's Paseo agents.
-// Reports call it before and after replacing live rows; terminal moves take one final snapshot before
+// Reports call it before and after merging live rows. Terminal moves take one final snapshot before
 // setting finished_at. runID limits a terminal move to its own run; reports pass "".
 //
 // Membership freezes at completion: a report locks the runs it captures FOR KEY SHARE until it

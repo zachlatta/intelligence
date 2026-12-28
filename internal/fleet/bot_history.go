@@ -7,8 +7,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// keepBotAgents remembers the agents of host that ran a bot's turn and are not in its report, whose agents
-// are reported, before the report replaces their rows. An outage's report has none, so it keeps them all:
+// keepBotAgents saves agents that ran a bot's turn and are missing from the new report
+// before the merge removes them. An outage's report has no agents, so it keeps them all:
 // the first one after it may lack an agent archived meanwhile.
 func keepBotAgents(ctx context.Context, tx pgx.Tx, host string, reported []string, at time.Time) error {
 	_, err := tx.Exec(ctx, `INSERT INTO bot_turn_agents (host, agent_id, workspace_id, agent, workspace, captured_at)

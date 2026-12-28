@@ -609,8 +609,11 @@ The hierarchy is hosts > workspaces > agents:
   origin also has `checkout`, what git says its folder is: `own`, `inside` or `worktree` (Workflows,
   One project, each host's own folder).
 
-Each report replaces its host's workspaces and agents. A host that cannot reach its daemon has none,
-so nothing stale reads as current. Its projects (`hosts.projects`) are the exception: like its
+Each report is a complete snapshot. Under the host row lock, one transaction inserts new
+workspaces and agents, updates rows whose stored values differ and removes missing rows.
+It moves agents before removing old workspaces so a move survives the cascading delete.
+An unchanged report still refreshes the host and notifies subscribers. A host that cannot reach
+its daemon has no live workspaces or agents. Its projects (`hosts.projects`) are the exception: like its
 providers, they keep their last value until a report with its daemon connected replaces them, since a
 repository on disk does not go away while the daemon link reconnects. The `host_status` view adds `online` (the host holds a stream
 to the server, `stream_id`, which was seen within the last minute) and counts; `workspace_status`
@@ -5985,7 +5988,7 @@ agents and descendants. Known creation times exclude agents started after the ru
 finished run without snapshots also falls back to its live agent tree, so legacy links remain
 available. This cannot recover metadata or transcripts already removed before the upgrade.
 
-Report-time capture runs before and after replacing live rows, preserving departing agents and
+Report-time capture runs before and after merging the snapshot, preserving departing agents and
 including new workers immediately. It uses only unfinished runs with a listed workspace or live project finder,
 with an index on unfinished runs. It takes a final snapshot when a run ends, then freezes membership
 and stops recapturing it. Agents started later in a failed or canceled run's retained workspace

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/audit"
@@ -62,8 +63,8 @@ type Registry struct{ p *pgxpool.Pool }
 // New returns the registry on p, which must be migrated (db.Migrate).
 func New(p *pgxpool.Pool) *Registry { return &Registry{p: p} }
 
-// Record stores rep, received at at, as its host's latest state: it replaces the host's
-// workspaces and agents.
+// Record stores rep, received at at, as its host's latest state. Each report is
+// complete, but only new, changed and missing workspaces and agents need writes.
 func (r *Registry) Record(ctx context.Context, rep hostclient.Report, at time.Time) error {
 	return r.record(ctx, rep, at, "")
 }
@@ -155,7 +156,7 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 			}
 		}
 		listed := map[string]bool{}
-		var wrows [][]any
+		var wrows pgtype.FlatArray[pgtype.CompositeFields]
 		for _, w := range ps.Workspaces {
 			if w.ID == "" || listed[w.ID] {
 				continue
@@ -165,7 +166,7 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 				w.Additions, w.Deletions, nullTime(w.CreatedAt), nullTime(w.ActivityAt), nullTime(w.LastUserMessageAt), w.ProjectRoot, nonNil(w.Tags)})
 		}
 		seen := map[string]bool{}
-		var arows [][]any
+		var arows pgtype.FlatArray[pgtype.CompositeFields]
 		for _, a := range ps.Agents {
 			if a.ID == "" || a.WorkspaceID == "" || seen[a.ID] {
 				continue
@@ -182,21 +183,10 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 		if err := keepBotAgents(ctx, tx, rep.Name, slices.Collect(maps.Keys(seen)), at); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "DELETE FROM workspaces WHERE host = $1", rep.Name); err != nil { // and their agents
+		if err := mergeReport(ctx, tx, rep.Name, wrows, arows, slices.Collect(maps.Keys(listed))); err != nil {
 			return err
 		}
-		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"workspaces"}, []string{"host", "id", "listed", "name", "kind", "status",
-			"directory", "project", "branch", "dirty", "additions", "deletions", "created_at", "activity_at",
-			"last_user_message_at", "project_root", "tags"}, pgx.CopyFromRows(wrows)); err != nil {
-			return err
-		}
-		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"agents"}, []string{"host", "id", "workspace_id", "parent_id", "title",
-			"provider", "model", "thinking", "status", "cwd", "requires_attention", "attention_reason", "created_at",
-			"updated_at", "last_user_message_at"}, pgx.CopyFromRows(arows)); err != nil {
-			return err
-		}
-		// Preserve departing agents before replacement, and capture newly reported
-		// workers now so their resource samples reduce reservations immediately.
+		// Capture newly reported workers now so their resource samples reduce reservations immediately.
 		if err := CaptureWorkflowAgents(ctx, tx, rep.Name, "", at); err != nil {
 			return err
 		}
