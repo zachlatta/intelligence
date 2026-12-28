@@ -396,7 +396,21 @@ func TestAGateGoesOnlyToAHostThatMayRunBots(t *testing.T) {
 			t.Fatalf("testing the gate = %v", err)
 		}
 	})
-	t.Run("its turn goes where it ran", func(t *testing.T) {
+	t.Run("its turn goes where it ran while that host has room and spills when short", func(t *testing.T) {
+		t.Parallel()
+		f := roomy(t)
+		r := f.dueNow("true")
+		f.pass()
+		if got := gates(f); len(got) != 1 || got[0] != "host-1" {
+			t.Fatalf("gates on %v", got)
+		}
+		// While host-1 has room (even if host-2 has more), the waking turn prefers where its gate ran.
+		f.loads(load{70, 60}, load{5, 5})
+		f.finish(f.commands(hostclient.BotGateRunKind)[0].ID, hostclient.CommandSucceeded,
+			hostclient.CommandResult{Gate: &hostclient.BotGateResult{WakeAgent: true, ValidJSON: true, Summary: "look"}}, "")
+		f.wantOn(f.firing(r), "host-1")
+	})
+	t.Run("its turn spills when the gate host becomes short of room", func(t *testing.T) {
 		t.Parallel()
 		f := roomy(t)
 		r := f.dueNow("true")
@@ -407,7 +421,7 @@ func TestAGateGoesOnlyToAHostThatMayRunBots(t *testing.T) {
 		f.loads(load{90, 90}, calm)
 		f.finish(f.commands(hostclient.BotGateRunKind)[0].ID, hostclient.CommandSucceeded,
 			hostclient.CommandResult{Gate: &hostclient.BotGateResult{WakeAgent: true, ValidJSON: true, Summary: "look"}}, "")
-		f.wantOn(f.firing(r), "host-1")
+		f.wantOn(f.firing(r), "host-2")
 	})
 }
 
@@ -1137,6 +1151,97 @@ func TestAProposalCannotChangeKeepHost(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "cannot change keepHost") {
 		t.Fatalf("a proposal of keepHost = %v", err)
 	}
+}
+
+// Unpinning a bot that has both host and keep_host set clears both so BotRoomsTx balances its turns
+// across allowed hosts (while keeping warm stickiness when the warm host still has room).
+func TestUnpinningBotRelaxesHostAndKeepHost(t *testing.T) {
+	t.Parallel()
+	pinBoth := func(f *engineFixture) {
+		f.t.Helper()
+		f.exec(`UPDATE bots SET host = 'host-1', keep_host = true WHERE slug = 'rover'`)
+	}
+	t.Run("toggling keepHost false clears host pin", func(t *testing.T) {
+		t.Parallel()
+		f := roomy(t)
+		pinBoth(f)
+		off := false
+		b, err := f.s.Update(f.ctx, f.ann, owner, "rover", Patch{KeepHost: &off})
+		if err != nil || b.Host != "" || b.KeepHost {
+			t.Fatalf("update keepHost=false = host:%q keepHost:%v (%v)", b.Host, b.KeepHost, err)
+		}
+		f.loads(load{95, 95}, calm)
+		turn := f.say("rover", "", "Hi")
+		f.pass()
+		f.wantOn(turn, "host-2")
+	})
+	t.Run("clearing host via Update clears keep_host", func(t *testing.T) {
+		t.Parallel()
+		f := roomy(t)
+		pinBoth(f)
+		empty := ""
+		b, err := f.s.Update(f.ctx, f.ann, owner, "rover", Patch{Host: &empty})
+		if err != nil || b.Host != "" || b.KeepHost {
+			t.Fatalf("update host='' = host:%q keepHost:%v (%v)", b.Host, b.KeepHost, err)
+		}
+		f.loads(load{95, 95}, calm)
+		turn := f.say("rover", "", "Hi")
+		f.pass()
+		f.wantOn(turn, "host-2")
+	})
+	t.Run("clearing host via bot_update proposal clears keep_host", func(t *testing.T) {
+		t.Parallel()
+		f := roomy(t)
+		pinBoth(f)
+		var botID string
+		var beforeJSON, proposedJSON []byte
+		err := pgx.BeginFunc(f.ctx, f.d.Owner, func(tx pgx.Tx) error {
+			var err error
+			botID, beforeJSON, proposedJSON, err = f.s.PrepareProposalTx(f.ctx, tx, f.ann, "bot_update", "rover", "", json.RawMessage(`{"host":""}`))
+			return err
+		})
+		if err != nil {
+			t.Fatalf("prepare proposal: %v", err)
+		}
+		err = pgx.BeginFunc(f.ctx, f.d.Owner, func(tx pgx.Tx) error {
+			_, _, stale, err := f.s.ApplyProposalTx(f.ctx, tx, f.ann, owner.Name, "bot_update", botID, beforeJSON, proposedJSON)
+			if stale {
+				t.Fatal("proposal was stale")
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatalf("apply proposal: %v", err)
+		}
+		b, err := f.s.Get(f.ctx, f.ann, "rover")
+		if err != nil || b.Host != "" || b.KeepHost {
+			t.Fatalf("after proposal = host:%q keepHost:%v (%v)", b.Host, b.KeepHost, err)
+		}
+		f.loads(load{95, 95}, calm)
+		turn := f.say("rover", "", "Hi")
+		f.pass()
+		f.wantOn(turn, "host-2")
+	})
+	t.Run("explicit host empty with keepHost true preserves keepHost", func(t *testing.T) {
+		t.Parallel()
+		f := roomy(t)
+		pinBoth(f)
+		empty, on := "", true
+		b, err := f.s.Update(f.ctx, f.ann, owner, "rover", Patch{Host: &empty, KeepHost: &on})
+		if err != nil || b.Host != "" || !b.KeepHost {
+			t.Fatalf("update host='' keepHost=true = host:%q keepHost:%v (%v)", b.Host, b.KeepHost, err)
+		}
+	})
+	t.Run("updating host='' when already empty preserves keepHost", func(t *testing.T) {
+		t.Parallel()
+		f := roomy(t)
+		f.exec(`UPDATE bots SET host = '', keep_host = true WHERE slug = 'rover'`)
+		empty := ""
+		b, err := f.s.Update(f.ctx, f.ann, owner, "rover", Patch{Host: &empty, Role: str("Counts herons")})
+		if err != nil || b.Host != "" || !b.KeepHost {
+			t.Fatalf("update with host already empty = host:%q keepHost:%v (%v)", b.Host, b.KeepHost, err)
+		}
+	})
 }
 
 // A host is judged for a turn by the check that decides for its runs: the static one where someone set a cap

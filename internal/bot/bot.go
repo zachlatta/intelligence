@@ -775,9 +775,11 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 
 // saveSettings writes b's settings (not its slug, template or files) in tx. A change to the
 // foreground or background model settings is marked, so sessions choose their model again.
+// Clearing a pinned host (non-empty to empty) also clears keep_host so turns balance across hosts.
 func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 	var was bool
-	if err := tx.QueryRow(ctx, `SELECT owner_main FROM bots WHERE id = $1`, b.ID).Scan(&was); err != nil {
+	var wasHost string
+	if err := tx.QueryRow(ctx, `SELECT owner_main, host FROM bots WHERE id = $1`, b.ID).Scan(&was, &wasHost); err != nil {
 		return err
 	}
 	if err := checkRoutineHostsTx(ctx, tx, b); err != nil {
@@ -789,6 +791,7 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 			model_group_id = nullif($20, '')::uuid, bg_model_group_id = nullif($21, '')::uuid, max_turns = nullif($22, 0),
 			prefer_model = $23, bg_prefer_model = $24, owner_main = $25, legacy_prompt = $26, allow_emergency_notices = $27, reflect_enabled = $28, reflect_every_hours = $29, avatar_shape = $30, avatar_color = $31,
 			turn_limit_minutes = nullif($32, 0), max_goals = nullif($33, 0),
+			keep_host = CASE WHEN $34 <> '' AND $13 = '' THEN false ELSE keep_host END,
 			model_changed_at = CASE WHEN (provider, model, thinking, coalesce(model_group_id::text, ''), prefer_model)
 				IS DISTINCT FROM ($6, $7, $8, $20, $23) THEN $18 ELSE model_changed_at END,
 			bg_model_changed_at = CASE WHEN (bg_provider, bg_model, bg_thinking, coalesce(bg_model_group_id::text, ''), bg_prefer_model)
@@ -796,7 +799,7 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 		WHERE id = $1`,
 		b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
 		b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, now, b.Emoji, b.ModelGroupID, b.BGModelGroupID, b.MaxTurns,
-		b.PreferModel, b.BGPreferModel, b.OwnerMain, b.LegacyPrompt, b.AllowEmergencyNotices, b.ReflectEnabled, b.ReflectEveryHours, b.AvatarShape, b.AvatarColor, b.TurnLimitMinutes, b.MaxGoals)
+		b.PreferModel, b.BGPreferModel, b.OwnerMain, b.LegacyPrompt, b.AllowEmergencyNotices, b.ReflectEnabled, b.ReflectEveryHours, b.AvatarShape, b.AvatarColor, b.TurnLimitMinutes, b.MaxGoals, wasHost)
 	if err != nil {
 		return err
 	}
@@ -838,6 +841,9 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		set(&b.BGThinking, p.BGThinking)
 		set(&b.Runtime, p.Runtime)
 		set(&b.Host, p.Host)
+		if p.KeepHost != nil && !*p.KeepHost && p.Host == nil {
+			b.Host = ""
+		}
 		set(&b.Repo, p.Repo)
 		set(&b.RepoURL, p.RepoURL)
 		set(&b.NotifyPolicy, p.NotifyPolicy)
@@ -891,11 +897,6 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 				return err
 			}
 		}
-		if p.KeepHost != nil {
-			if _, err := tx.Exec(ctx, `UPDATE bots SET keep_host = $2 WHERE id = $1`, b.ID, *p.KeepHost); err != nil {
-				return err
-			}
-		}
 		if b.Primary {
 			// Promoting this bot to primary cleanly demotes any previous primary bot in one transaction.
 			if _, err := demoteOtherPrimary(ctx, tx, account, b.ID, s.now()); err != nil {
@@ -908,6 +909,11 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		}
 		if err != nil {
 			return err
+		}
+		if p.KeepHost != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bots SET keep_host = $2 WHERE id = $1`, b.ID, *p.KeepHost); err != nil {
+				return err
+			}
 		}
 		if err := s.useToken(ctx, tx, account, actor, ActionBotUpdate, b.ID); err != nil {
 			return err

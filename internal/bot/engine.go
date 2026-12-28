@@ -158,7 +158,7 @@ type GateSpec struct {
 	Bot        Bot
 	Now        time.Time
 	PreferHost string
-	Stay       bool          // on PreferHost while it is up and allowed, however full: it is the gate's good host (gatePlace)
+	Stay       bool          // on PreferHost while it is up and allowed, however full (only for bots with keep_host)
 	TTL        time.Duration // how long the command waits for the host: gateTTL when 0
 	Before     *time.Time    // as StartSpec.Before
 	Args       hostclient.BotGateRunArgs
@@ -218,7 +218,7 @@ func (p PaseoLauncher) placeTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (s
 	}
 	at := placing{bot: s.Bot, prefer: s.ReuseHost, warm: s.Warm, stay: s.AtWork}
 	if s.GateHost != "" && !s.AtWork && !s.Bot.KeepHost {
-		at.prefer, at.stay = s.GateHost, true
+		at.prefer, at.warm = s.GateHost, true
 	}
 	hosts, err := p.hosts(ctx, tx, s.Account, at, s.Now)
 	if err != nil {
@@ -332,7 +332,7 @@ func (PaseoLauncher) CollectWorkspace(ctx context.Context, tx pgx.Tx, s CollectS
 }
 
 func (p PaseoLauncher) RunGate(ctx context.Context, tx pgx.Tx, s GateSpec) (Dispatch, error) {
-	host, err := p.pickHost(ctx, tx, s.Account, placing{bot: s.Bot, prefer: s.PreferHost, warm: true, stay: s.Stay}, s.Now)
+	host, err := p.pickHost(ctx, tx, s.Account, placing{bot: s.Bot, prefer: s.PreferHost, warm: true, stay: s.Stay && s.Bot.KeepHost}, s.Now)
 	if err != nil {
 		return Dispatch{}, err
 	}

@@ -60,17 +60,52 @@ func (f *engineFixture) wantGood(r Routine, host string) {
 
 var full = load{95, 95} // short of room
 
-func TestAGateStaysOnItsGoodHostWhenThatIsShortOfRoom(t *testing.T) {
+func TestAGatePrefersItsGoodHostAndSpillsWhenShortOfRoom(t *testing.T) {
 	t.Parallel()
-	f := roomy(t)
-	r := f.dueNow("true")
-	f.slot(r, "host-1", quietGate)
-	f.loads(full, calm)
-	f.slot(r, "host-1", quietGate)
-	f.slot(r, "host-1", failedGate) // a failure is reported, and moves nothing
-	f.slot(r, "host-1", quietGate)
-	f.slot(r, "host-1", wakingGate)
-	f.wantOn(f.firing(r), "host-1") // its turn goes where it ran, as before
+	t.Run("spills when keep_host is false", func(t *testing.T) {
+		t.Parallel()
+		f := roomy(t)
+		r := f.dueNow("true")
+		f.slot(r, "host-1", quietGate)
+		// While host-1 still has room (even if host-2 is quieter), the gate stays on its good host.
+		f.loads(load{70, 60}, load{5, 5})
+		f.slot(r, "host-1", quietGate)
+		f.slot(r, "host-1", failedGate) // a failure is reported, and moves nothing
+		// Once host-1 is short of room, both the gate and its waking turn spill to host-2.
+		f.loads(full, calm)
+		f.slot(r, "host-2", quietGate)
+		f.slot(r, "host-2", wakingGate)
+		firstTurn := f.firing(r)
+		f.wantOn(firstTurn, "host-2")
+		if _, err := f.s.CancelTurn(f.ctx, f.ann, owner, "rover", firstTurn); err != nil {
+			t.Fatal(err)
+		}
+		// Good host is preserved, so once host-1 has room again the gate returns to it.
+		f.loads(calm, busier)
+		f.slot(r, "host-1", quietGate)
+		// If the gate ran on host-1 with room, then host-1 became short before the waking turn started, the turn spills.
+		gate := f.sent(r, "host-1")
+		f.loads(full, calm)
+		f.answers(gate, wakingGate)
+		f.pass()
+		secondTurn := f.text(`SELECT id::text FROM bot_turns WHERE routine_id = $1 ORDER BY created_at DESC LIMIT 1`, r.ID)
+		if secondTurn == firstTurn {
+			t.Fatal("second waking turn was not queued")
+		}
+		f.wantOn(secondTurn, "host-2")
+	})
+	t.Run("stays when keep_host is true", func(t *testing.T) {
+		t.Parallel()
+		f := roomy(t)
+		f.exec(`UPDATE bots SET keep_host = true`)
+		r := f.dueNow("true")
+		f.slot(r, "host-1", quietGate)
+		f.loads(full, calm)
+		f.slot(r, "host-1", quietGate)
+		f.slot(r, "host-1", failedGate)
+		f.slot(r, "host-1", wakingGate)
+		f.wantOn(f.firing(r), "host-1")
+	})
 }
 
 func TestAGateMovesWhenItsGoodHostIsLost(t *testing.T) {

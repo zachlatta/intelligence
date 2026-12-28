@@ -89,8 +89,8 @@ func noHostUp(ctx context.Context, tx pgx.Tx, account int64, now time.Time) erro
 type placing struct {
 	bot    Bot
 	prefer string // where the bot's folder is
-	warm   bool   // an agent there may go on with the work: it stays there while that host is not short of room
-	stay   bool   // it stays there however full that is: its agent is at work there, its gate just ran there or, for a gate, it is the good host (gatePlace)
+	warm   bool   // an agent or gate there may go on with the work: it stays there while that host is not short of room
+	stay   bool   // it stays there however full that is: its agent is at work there, or a keep_host bot's gate on its good host
 }
 
 // hosts are the hosts that work placed at may go to, best first. A bot that keeps its host (bots.keep_host), or

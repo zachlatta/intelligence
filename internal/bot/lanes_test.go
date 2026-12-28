@@ -288,6 +288,77 @@ func TestABotsTurnsAreCappedWithAPlaceForChat(t *testing.T) {
 	}
 }
 
+// High max_turns (6–8+) spreads concurrent lanes across fleet hosts via BotRoomsTx while keeping one
+// slot reserved for chat so owner messages are never starved.
+func TestMaxTurnsScalingAcrossFleetHosts(t *testing.T) {
+	t.Parallel()
+	for name, ownerMain := range map[string]bool{"shared main": false, "owner main": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := roomy(t)
+			f.mayRunBots("host-3", true)
+			f.minute("host-1", calm, 0)
+			f.minute("host-2", calm, 0)
+			f.minute("host-3", calm, 0)
+			if ownerMain {
+				on := true
+				if _, err := f.s.Update(f.ctx, f.ann, owner, "rover", Patch{OwnerMain: &on}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.maxTurns("rover", 8)
+			var routines []string
+			for i := range 8 {
+				r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "rover", RoutineSpec{
+					Name: str(fmt.Sprintf("R%d", i)), Instructions: str("Go."), Every: str("1h"),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				turn, err := f.s.RunRoutine(f.ctx, f.ann, owner, "rover", r.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				routines = append(routines, turn)
+				f.clock.Add(time.Second)
+			}
+			f.pass()
+			active := func() int {
+				return f.count(`SELECT count(*) FROM bot_turns WHERE status IN ('starting', 'running')`)
+			}
+			if n := active(); n != 7 {
+				t.Fatalf("%d routine turns started, want 7 of 8 places", n)
+			}
+			if _, _, ok := f.started(routines[7]); ok {
+				t.Fatal("the 8th routine took the slot reserved for chat")
+			}
+			hostsUsed := map[string]int{}
+			for i := range 7 {
+				c, a, ok := f.started(routines[i])
+				if !ok {
+					t.Fatalf("routine %d did not start", i)
+				}
+				if a.LaneID == "" {
+					t.Fatalf("routine %d had empty LaneID", i)
+				}
+				hostsUsed[c.Host]++
+			}
+			if len(hostsUsed) < 2 {
+				t.Fatalf("7 concurrent turns concentrated on %v, want spread across fleet hosts", hostsUsed)
+			}
+			// Chat starts immediately in the 8th slot without waiting on the 7 running routines.
+			chat := f.say("rover", "", "Urgent question")
+			f.pass()
+			if _, _, ok := f.started(chat); !ok {
+				t.Fatal("chat was starved while 7 routines were running")
+			}
+			if n := active(); n != 8 {
+				t.Fatalf("%d turns active, want 8", n)
+			}
+		})
+	}
+}
+
 // A legacy bot whose max_turns is NULL runs one turn at a time: a chat message queued while a
 // goal's round runs starts no second turn.
 func TestABotWithNoLimitSetRunsNoChatBesideAGoalRound(t *testing.T) {

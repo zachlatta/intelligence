@@ -194,10 +194,17 @@ func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, 
 	if err != nil {
 		return GateSent{}, err
 	}
-	prefer, stay, err := gatePlace(ctx, tx, b.ID, r.ID)
+	good, err := gateGoodHost(ctx, tx, r.ID)
 	if err != nil {
 		return GateSent{}, err
 	}
+	prefer := good
+	if prefer == "" {
+		if prefer, err = gateHost(ctx, tx, b.ID, r.ID); err != nil {
+			return GateSent{}, err
+		}
+	}
+	stay := good != "" && b.KeepHost
 	args, err := e.gateArgs(ctx, tx, b, r.ID, r.GateCommand, now)
 	if err != nil {
 		return GateSent{}, err
@@ -208,10 +215,6 @@ func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, 
 	}
 	if err := checkRoutineHost(ctx, tx, b, away); err != nil {
 		return GateSent{}, err
-	}
-	good := ""
-	if stay {
-		good = prefer
 	}
 	over, err := gateMaySettle(ctx, tx, r, b.Host, good)
 	if err != nil {
@@ -237,13 +240,22 @@ func gateHost(ctx context.Context, tx pgx.Tx, botID, routine string) (string, er
 	return host, err
 }
 
-// gatePlace is the host that the gate of routine prefers. stay: it goes there however full that is, as that is its good
-// host (gatePassedTx); before it has one it is gateHost's, while that has room.
+// gateGoodHost is routine's confirmed good host (bot_routines.gate_good_host), or "".
+func gateGoodHost(ctx context.Context, tx pgx.Tx, routine string) (string, error) {
+	if routine == "" {
+		return "", nil
+	}
+	var host string
+	err := tx.QueryRow(ctx, `SELECT gate_good_host FROM bot_routines WHERE id = $1`, routine).Scan(&host)
+	return host, err
+}
+
+// gatePlace is the host that the gate of routine prefers: its good host (gatePassedTx) when it has
+// one, else gateHost's. stay is false so a bot without keep_host spills when that host is short of
+// room, while a bot with keep_host still stays (host_choice.go).
 func gatePlace(ctx context.Context, tx pgx.Tx, botID, routine string) (host string, stay bool, err error) {
-	if routine != "" {
-		if err := tx.QueryRow(ctx, `SELECT gate_good_host FROM bot_routines WHERE id = $1`, routine).Scan(&host); err != nil || host != "" {
-			return host, true, err
-		}
+	if host, err = gateGoodHost(ctx, tx, routine); err != nil || host != "" {
+		return host, false, err
 	}
 	host, err = gateHost(ctx, tx, botID, routine)
 	return host, false, err
