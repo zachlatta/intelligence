@@ -68,8 +68,9 @@ type releaseRig struct {
 	keys    int
 	keyErr  error
 	keyPEM  []byte
-	onPush  func(w http.ResponseWriter) bool // before the push is applied; true: answered
-	drop    bool                             // apply the push, then cut the connection
+	onPush  func() bool               // before reading the push; true: stop here
+	answer  func(http.ResponseWriter) // after reading the push, instead of applying it
+	drop    bool                      // apply the push, then cut the connection
 	asked   int
 	onAsk   func(n int, s *ReleaseState)
 	n       int
@@ -193,6 +194,7 @@ func (g *releaseRig) serve(w http.ResponseWriter, r *http.Request) {
 		g.mu.Unlock()
 	}
 	if g.apiDown.Load() {
+		_, _ = io.Copy(io.Discard, r.Body)
 		http.Error(w, "upstream-secret-detail", http.StatusBadGateway)
 		return
 	}
@@ -276,6 +278,7 @@ func (g *releaseRig) git(w http.ResponseWriter, r *http.Request) {
 	ok := user == "x-access-token" && tk != nil && !tk.revoked && tk.permissions["contents"] == "write" && len(tk.repos) == 1 && tk.repos[0] == "app"
 	g.gh.mu.Unlock()
 	if !ok {
+		_, _ = io.Copy(io.Discard, r.Body)
 		http.Error(w, "upstream-secret-detail", http.StatusForbidden)
 		return
 	}
@@ -288,9 +291,18 @@ func (g *releaseRig) git(w http.ResponseWriter, r *http.Request) {
 		g.adverts++
 		args = append(args, "--advertise-refs")
 	}
-	hook, drop := g.onPush, g.drop
+	hook, answer, drop := g.onPush, g.answer, g.drop
 	g.mu.Unlock()
-	if post && hook != nil && hook(w) {
+	if post && hook != nil && hook() {
+		return
+	}
+	if post && answer != nil {
+		// The client closes each connection. An unread upload can reset it and lose the reply.
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			g.t.Errorf("reading the push: %v", err)
+			return
+		}
+		answer(w)
 		return
 	}
 	cmd := exec.Command("git", append(args, g.remote)...)
@@ -693,10 +705,7 @@ func TestReleaseLeaseStaysUsed(t *testing.T) {
 	g := newReleaseRig(t)
 	g.advance(0)
 	g.state.LeaseUntil = g.now().Add(5 * time.Hour)
-	g.onPush = func(w http.ResponseWriter) bool {
-		http.Error(w, "upstream-secret-detail", http.StatusBadGateway)
-		return true
-	}
+	g.answer = gitServerError
 	body := g.body()
 	if r := g.push(g.sign(g.grant()), body); r.Outcome != ReleaseUnknown {
 		t.Fatalf("%+v", r)
@@ -1421,7 +1430,7 @@ func TestReleaseMainMovedDuringTheSend(t *testing.T) {
 	body := g.body()
 	relGit(t, g.work, "checkout", "-q", "--detach", g.base)
 	moved := g.commit("moved", "m")
-	g.onPush = func(http.ResponseWriter) bool {
+	g.onPush = func() bool {
 		relGit(t, g.work, "push", "-q", g.remote, moved+":refs/heads/main")
 		return false
 	}
@@ -1430,10 +1439,14 @@ func TestReleaseMainMovedDuringTheSend(t *testing.T) {
 	}
 }
 
+func gitServerError(w http.ResponseWriter) {
+	http.Error(w, "upstream-secret-detail", http.StatusBadGateway)
+}
+
 // gitAnswers makes GitHub answer a push with text, and not take it.
 func gitAnswers(text string) func(*releaseRig) {
 	return func(g *releaseRig) {
-		g.onPush = func(w http.ResponseWriter) bool { _, _ = io.WriteString(w, text); return true }
+		g.answer = func(w http.ResponseWriter) { _, _ = io.WriteString(w, text) }
 	}
 }
 
@@ -1492,20 +1505,11 @@ func TestReleaseUnknownResult(t *testing.T) {
 		"two lines in one":           gitAnswers(unpacked + pkt("ng refs/heads/main declined\nok refs/heads/main\n") + "0000"),
 		"answer lost":                func(g *releaseRig) { g.drop = true },
 		"push lost": func(g *releaseRig) {
-			g.onPush = func(http.ResponseWriter) bool { panic(http.ErrAbortHandler) }
+			g.onPush = func() bool { panic(http.ErrAbortHandler) }
 		},
-		"server error": func(g *releaseRig) {
-			g.onPush = func(w http.ResponseWriter) bool {
-				http.Error(w, "upstream-secret-detail", http.StatusBadGateway)
-				return true
-			}
-		},
-		"no report": func(g *releaseRig) {
-			g.onPush = func(w http.ResponseWriter) bool { _, _ = io.WriteString(w, "0000"); return true }
-		},
-		"half a report": func(g *releaseRig) {
-			g.onPush = func(w http.ResponseWriter) bool { _, _ = io.WriteString(w, pkt("unpack ok\n")+"0000"); return true }
-		},
+		"server error":  func(g *releaseRig) { g.answer = gitServerError },
+		"no report":     gitAnswers("0000"),
+		"half a report": gitAnswers(pkt("unpack ok\n") + "0000"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1533,7 +1537,7 @@ func TestReleaseRevokesAfterATimeout(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	defer close(release)
-	g.onPush = func(http.ResponseWriter) bool { close(started); <-release; return true }
+	g.onPush = func() bool { close(started); <-release; return true }
 	ctx, cancel := context.WithCancel(t.Context())
 	go func() { <-started; cancel() }()
 	r := g.engine.Push(ctx, g.sign(g.grant()), bytes.NewReader(g.body()))
