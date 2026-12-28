@@ -297,15 +297,25 @@ func (s *Store) reply(ctx context.Context, account int64, host, turnID, text str
 		}
 		// A short word of what it is checking is no answer to send back, and a reply that promises is posted as it is:
 		// kept back, and posted for the bot later (postHeld), it would have lost its promise.
+		b, asks, looked := s.replyAskTx(ctx, tx, *t, text, now)
 		if !ack && later == "" {
 			var err error
-			if refusal, err = s.tooLongTx(ctx, tx, *t, text, now); err != nil || refusal != nil {
+			if refusal, err = s.tooLongTx(ctx, tx, *t, text, now); err != nil {
+				return err
+			}
+			if refusal, err = s.askSettledTx(ctx, tx, *t, text, asks, b, refusal, now); err != nil || refusal != nil {
 				return err
 			}
 		}
 		var err error
-		if out, err = postReplyTx(ctx, tx, *t, text, ack, now); err != nil || later == "" {
+		if out, err = postReplyTx(ctx, tx, *t, text, ack, now); err != nil {
 			return err
+		}
+		if looked {
+			recordReplyTx(ctx, tx, *t, pathReply, out.ID, asks, false, now)
+		}
+		if later == "" {
+			return nil
 		}
 		return promiseTx(ctx, tx, *t, &out, due, now)
 	})

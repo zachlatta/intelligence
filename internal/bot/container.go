@@ -275,8 +275,11 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
-		return err
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID); err != nil {
+			return err
+		}
+		s.lookAtPostedTx(ctx, tx, *t, now) // its agent is gone, so its text cannot be sent back
+		return nil
 	})
 	if err != nil {
 		return Turn{}, err

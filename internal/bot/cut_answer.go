@@ -472,6 +472,7 @@ func (e *Engine) postHeldBackTx(ctx context.Context, tx pgx.Tx, account int64, t
 	if outcome == "" {
 		return false, nil, publish(ctx, tx, account, t.BotID)
 	}
+	e.Store.lookAtPostedTx(ctx, tx, t, now)
 	// settled anew: what is posted now can be put right too, if it was not the whole of it (finalPost)
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = $2, settled_at = $3 WHERE id = $1`, t.ID, outcome, now); err != nil {
 		return false, nil, err

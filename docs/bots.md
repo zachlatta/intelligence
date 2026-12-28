@@ -414,7 +414,20 @@ decided where it was before.
   same: its question waits like that, or, of a bot with one chat for all, the goal pauses and says why.
 - *Never held*: an `urgent` or `emergency` notice, and anything that asks nothing. A bot with `legacy_prompt` is told of
   what is settled, but asked for no check (`unchecked`).
-- *Not covered*: the text of a reply or a final answer (also with `@owner` in it), and of a notice that is no decision; a
+- *In a plain reply* (`internal/bot/ask_reply.go`, `bot_reply_asks`): the text of a reply to the owner, and of a turn's final answer, is
+  covered **in part**, with no model asked. It counts as a repeat only when one of its sentences asks for a decision and names a target
+  that is settled as the reply goes out: by a link, by an id (whole, or its first 8 characters) or exact title that fits
+  exactly one proposal, permission or run, or, of the merge queue while it is not stopped, by its page with the wish that it land. What fits several is no match. Such a
+  reply is sent back once, with how it stands, and kept as a reply that is too long is (Length of a reply, above): the next one is
+  posted whatever it says, and with none this one is, once. A final answer is sent back as a message to its agent, whose
+  turn goes on for it. What cannot be read, or takes over 2 seconds, holds nothing up. Nor is one sent back whose first words tell of
+  danger, or whose turn sent an urgent notice, replied already or is a `legacy_prompt` bot's.
+- *What a plain reply can still repeat*: (1) a request that it does not name; (2) one that another service holds, of which the server
+  knows nothing; (3) in the final text of a container bot, whose agent is gone by then. Also in a final text after `intelligence bot done`,
+  an ack or a reply that promises to come back, and in a topic (also with `@owner`). Those that name what is settled are posted and counted.
+- *What is kept of replies*: ids, time, rule and verdict, never a word: `sent_back`, `missed` (posted though settled), `unread` and
+  `looks_like_an_ask` (posted, with nothing settled in it). `SELECT date(at) AS day, rule, verdict, count(*) FROM bot_reply_asks GROUP BY 1, 2, 3 ORDER BY 1`.
+- *Not covered elsewhere*: the text of a notice that is no decision; a
   proposal filed over MCP, or by an agent that the turn's agent started, which nothing ties to the turn; and what another
   service holds, of which the server knows nothing. A review card shows its request's state as it is opened. A turn that began with a
   `intelligence` from before this cannot send a check; the next one can.

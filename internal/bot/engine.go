@@ -1796,6 +1796,18 @@ func (e *Engine) failAgentError(ctx context.Context, account int64, id string) e
 		if err != nil || !ok || x.agentStatus != "error" || x.stale() {
 			return nil, err // it moved since it was read: the next pass sees how
 		}
+		if _, again, err := secondFinalTx(ctx, tx, t); err != nil {
+			return nil, err
+		} else if again && t.Held { // its answer was there, and is posted now: nothing is tried again
+			settled = true
+			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'succeeded', outcome = 'done', finished_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+				return nil, err
+			}
+			if err := turnSucceededTx(ctx, tx, t, now); err != nil {
+				return nil, err
+			}
+			return nil, publish(ctx, tx, account, t.BotID)
+		}
 		var msg string
 		var isErr bool
 		if t.AgentID != "" {
@@ -1846,9 +1858,9 @@ func (e *Engine) failAgentError(ctx context.Context, account int64, id string) e
 // NO_REPLY), and the turn succeeds — unless its last assistant message is a provider/API error
 // (even if the bot replied earlier in the turn), in which case the turn fails and is retried once.
 func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
-	var kick bool
+	var kick, held bool
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
-		kick = false
+		kick, held = false, false
 		t, x, ok, err := lockRunning(ctx, tx, account, id)
 		if err != nil || !ok {
 			return nil, err
@@ -1857,7 +1869,11 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 		if x.agentKnown && !x.over(e.settle(), now) || !x.agentKnown && missing < agentGoneGrace {
 			return nil, nil // it moved since it was read: the next pass sees how
 		}
-		if t.AgentID != "" {
+		_, again, err := secondFinalTx(ctx, tx, t)
+		if err != nil {
+			return nil, err
+		}
+		if t.AgentID != "" && !again { // one that fails as it writes its answer again has written it once
 			text, err := lastTurnAssistantMessage(ctx, tx, t)
 			if err != nil {
 				return nil, err
@@ -1867,6 +1883,12 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 				kick = retried
 				return addPending(nil, p), err
 			}
+		}
+		if back, err := e.sendFinalBackTx(ctx, tx, t, x, now); err != nil {
+			return nil, err
+		} else if back {
+			held = true
+			return nil, publish(ctx, tx, account, t.BotID)
 		}
 		outcome := t.Outcome
 		if needsFinalCheck(t) {
@@ -1880,6 +1902,9 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 				return addPending(nil, p), err
 			}
 			outcome = cmp.Or(o, outcome)
+			if o == "replied" {
+				e.Store.lookAtPostedTx(ctx, tx, t, now)
+			}
 		}
 		if outcome == "" {
 			outcome = "done"
@@ -1892,7 +1917,7 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 		}
 		return nil, publish(ctx, tx, account, t.BotID)
 	})
-	if err != nil {
+	if err != nil || held {
 		return err
 	}
 	if kick {
@@ -2058,6 +2083,9 @@ func turnTranscriptTx(ctx context.Context, tx pgx.Tx, t Turn) (hostclient.BotCon
 func answerAfterRepliesTx(ctx context.Context, tx pgx.Tx, t Turn, said hostclient.BotContainerFinish) (string, error) {
 	switch {
 	case t.Held:
+		if text, is, err := secondFinalTx(ctx, tx, t); is || err != nil {
+			return text, err
+		}
 		return hostclient.AnswerAfterReplies(said, map[int64]bool{hostclient.SentBackID: true}), nil
 	case !t.Replied:
 		return said.Answer, nil
@@ -2441,6 +2469,13 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 			}
 			var o string
 			provErr, failed := DetectProviderError(t.Provider, lastMsg)
+			if failed { // but as it wrote its answer again
+				_, again, err := secondFinalTx(ctx, tx, t)
+				if err != nil {
+					return nil, err
+				}
+				failed = !again
+			}
 			if !failed {
 				if o, provErr, err = takeFinalAnswer(ctx, tx, account, t, st.whole(), now); err != nil {
 					return nil, err
@@ -2461,6 +2496,9 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 				}
 				t.Outcome, t.Replied = o, o == "replied"
 				postedFinal = o == "replied"
+				if postedFinal {
+					e.Store.lookAtPostedTx(ctx, tx, t, now)
+				}
 				if err := publish(ctx, tx, account, t.BotID); err != nil {
 					return nil, err
 				}

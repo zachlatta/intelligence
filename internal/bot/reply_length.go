@@ -100,8 +100,12 @@ func (e *Engine) postHeld(ctx context.Context) error {
 			if err := tx.QueryRow(ctx, `SELECT held_reply FROM bot_turns WHERE id = $1`, t.ID).Scan(&text); err != nil {
 				return nil, err
 			}
-			if _, err := postReplyTx(ctx, tx, t, text, false, now); err != nil {
+			m, err := postReplyTx(ctx, tx, t, text, false, now)
+			if err != nil {
 				return nil, err
+			}
+			if _, asks, ok := e.Store.replyAskTx(ctx, tx, t, text, now); ok {
+				recordReplyTx(ctx, tx, t, pathHeld, m.ID, asks, false, now)
 			}
 			return nil, publish(ctx, tx, t.Account, t.BotID)
 		}))
