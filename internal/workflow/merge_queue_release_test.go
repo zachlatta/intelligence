@@ -741,7 +741,7 @@ func TestTrainFinalDispatch(t *testing.T) {
 				}
 				lease := g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL")
 				resolution := QueueSettingsChange{Repo: g.k.repo, ResolveLease: lease, ObservedTip: g.base, SendersDrained: true, Resolution: "review branch"}
-				if e.SetQueue(send, QueueActor{Account: 1, Username: "owner"}, resolution) == nil {
+				if e.SetQueue(send, releaseOwner(), resolution) == nil {
 					t.Fatal("cleared an in-flight send")
 				}
 				putReleaseFile(t, remote, "proceed", "")
@@ -1129,7 +1129,7 @@ func TestTrainOwnerResolution(t *testing.T) {
 			g := releaseFixture(t, "true")
 			e := g.engine()
 			ctx := t.Context()
-			owner := QueueActor{Account: 1, Username: "owner"}
+			owner := releaseOwner()
 			legacy := kind == "legacy null lane" || kind == "legacy empty lane"
 			if kind == "worker" {
 				id := g.add("first", "ordinary", "new")
@@ -1175,6 +1175,8 @@ func TestTrainOwnerResolution(t *testing.T) {
 					if g.one("SELECT status FROM repo_land_requests") != "failed" || g.one("SELECT count(*)::text FROM workflow_run_events WHERE kind='deploy_failed'") != "1" {
 						t.Fatal("partial records left a member pending")
 					}
+					// Its push is long over: the server looks at that too, whatever the owner says of it.
+					g.exec("UPDATE repo_merge_trains SET release_until=$1", g.now.Add(-2*time.Minute))
 				}
 			}
 			lease := g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL")

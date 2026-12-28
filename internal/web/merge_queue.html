@@ -27,7 +27,11 @@
   .queue-modes { display: flex; flex-wrap: wrap; gap: .5rem; }
   .queue-modes .btn[aria-pressed="true"] { background: var(--accent-bg); border-color: var(--accent-line); color: var(--accent); }
   [data-resolve] .btn { height: auto; min-height: 2.1rem; padding-block: .3rem; white-space: normal; }
-  .queue-land h4 { margin: 1.1rem 0 .4rem; font-size: 13px; }
+  .queue-facts { margin: .6rem 0; font-size: 13px; }
+  .queue-facts dt { font-weight: 600; }
+  .queue-facts dd { margin: 0 0 .6rem; overflow-wrap: anywhere; }
+  .queue-facts ul { margin: .2rem 0; padding-left: 1.1rem; }
+  .queue-land h4, [data-clear] h4 { margin: 1.1rem 0 .4rem; font-size: 13px; }
   .queue-needs { margin: 0; padding: 0; list-style: none; font-size: 13px; }
   .queue-needs li { display: flex; align-items: baseline; gap: .6rem; padding: .3rem 0; }
   .queue-needs .badge { flex: none; }
@@ -63,7 +67,8 @@
   <div class="card-head"><h3>Release</h3><span class="badge{{with .Level}} {{.}}{{end}}">{{.Word}}</span></div>
   <div class="card-body">
     <p>{{.Says}}</p>
-    {{with .Why}}<p{{if eq $rel.Level "red"}} class="banner"{{end}}>{{if $rel.EndedAt}}Why it ended{{else if eq $rel.Phase "stopped"}}Why it stopped{{else}}Now{{end}}: {{.}}.</p>{{end}}
+    {{with .Why}}<p{{if eq $rel.Level "red"}} class="banner"{{end}}>{{if or $rel.Cleared (eq $rel.Phase "stopped")}}Why it stopped{{else if $rel.EndedAt}}Why it ended{{else}}Now{{end}}: {{.}}.{{if or $rel.Cleared $rel.Lease}} {{with $rel.StoppedAt}}It stopped {{at . "minute"}}.{{else}}When it stopped is not known.{{end}}{{end}}</p>{{end}}
+    {{with .Cleared}}<p data-cleared>Cleared{{with $rel.EndedAt}} {{at . "minute"}}{{end}}. {{.}}</p>{{end}}
     {{with .Stages}}<ol class="queue-stages" aria-label="How far it is">{{range .}}<li class="{{if eq .State "to come"}}later{{else}}{{.State}}{{end}}"{{if eq .State "now"}} aria-current="step"{{end}}>{{if eq .State "done"}}✓ {{else if eq .State "now"}}● {{else}}○ {{end}}{{.Name}}</li>{{end}}</ol>{{end}}
     <p class="meta">Started {{at .StartedAt "minute"}}{{with .EndedAt}}, ended {{at . "minute"}}{{end}}{{with .Host}} · on {{.}}{{end}}{{with .Base}} · from {{short .}}{{end}}{{with .Tip}} to {{short .}}{{end}}</p>
     {{with .SoloWhy}}<p><span class="badge orange">Alone</span> {{.}}</p>{{end}}
@@ -73,6 +78,18 @@
       {{if eq .Phase "deploying"}}<p>This checks the base branch and asks the release host to verify the delivered commits. If the host can still verify them, the watch continues. Otherwise, if the branch contains them, the queue stops for you to check the deployment. It never pushes again.</p>
       {{else}}<p>This checks the base branch. If it contains the release's commits, the release counts as landed. If the host cannot verify them, the queue stops for you to check the deployment. If the commits are absent, the release ends and the next release can go. It never pushes again.</p>{{end}}
       <div class="form-actions"><button class="btn" type="button" data-act="resolve">Check main and resolve stuck release</button><span class="meta">Only you can do this.</span></div>
+      <p class="progress" data-result role="status"></p></div>{{end}}
+    {{if .Lease}}<div data-clear="{{.Lease}}" data-repo="{{$q.Repo}}" data-tip="{{.BranchTip}}">
+      <h4>What the server can say now</h4>
+      <dl class="queue-facts">{{range .Facts}}<dt>{{.Name}}</dt><dd>{{.Says}}{{with .Jobs}}<ul>{{range .}}<li>{{.}}</li>{{end}}</ul>{{end}} <span class="meta">{{if .At.IsZero}}Never read.{{else}}Read {{at .At "minute"}}.{{end}}{{with .Note}} {{.}}{{end}}</span></dd>{{end}}</dl>
+      <h4>Clear this release</h4>
+      <p>It gives its place back, so that other changes can land. By pressing it you say that nobody still sends this release; the server reads the branch and checks its push again, and refuses if either changed. It pushes nothing, runs no check again and does not mark the release as passed.</p>
+      <p>The queue stays stopped. Starting it is a press of its own: Start the queue, above.</p>
+      {{with .CannotClear $q}}<p class="banner note" data-cannot-clear>{{.}}</p>
+      {{else}}<form class="queue-form" aria-label="Clear this release" novalidate>
+        <div><label for="clear-{{.Lease}}">Why it can be cleared</label><input id="clear-{{.Lease}}" name="why" maxlength="300" autocomplete="off"></div>
+        <button class="btn danger" type="submit">Clear this release</button><span class="meta">Only you can do this.</span>
+      </form>{{end}}
       <p class="progress" data-result role="status"></p></div>{{end}}
     {{if and .CanStop (not $q.Stopped)}}<div class="form-actions" data-queue="{{$q.Repo}}"><button class="btn danger" type="button" data-act="stop">Stop the queue</button>
       <span class="meta">Before it is sent, this ends the release and nothing lands. After that, it is still watched to the end.</span></div>{{end}}

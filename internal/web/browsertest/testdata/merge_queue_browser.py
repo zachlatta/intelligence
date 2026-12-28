@@ -1,13 +1,14 @@
 """Headless browser check of the merge queue page (TestMergeQueueBrowser), on synthetic local data.
 
 Arguments: base URL, cookie name, cookie value, output directory, viewport (desktop or phone), state
-(planned, testing, stopped, failed, off, on, missing, confirm or stuck), the title of a change in it.
+(planned, testing, stopped, failed, off, on, missing, confirm, stuck, clear or cleared), the title of a change in it.
 
 It checks that a release says its phase, why, its changes, its steps and the stop, that the page fits
 its width, and that Stop asks why, stops the queue and leaves only Start. It also checks that Land says
 what it misses, asks for the password when nothing else is missing, and shows each refusal beside it;
 that Off needs one press; that the owner's list of hosts is saved whole and names no mode; and that a
-stuck release has its control. It saves
+stuck release has its control; and that a stopped one says what is known now, is cleared with a reason
+and the tip that the page showed, and then is neither said to have passed nor to have not landed. It saves
 queue-<state>-<viewport>.png. Exit 77 skips.
 """
 import glob
@@ -27,15 +28,18 @@ base, cookie_name, cookie_val, out_dir, viewport, state, change = sys.argv[1:8]
 os.makedirs(out_dir, exist_ok=True)
 phone = viewport == "phone"
 size = {"width": 390, "height": 844} if phone else {"width": 1100, "height": 900}
-BADGE = {"testing": "Testing", "stopped": "Stopped", "failed": "Failed", "off": "Landed", "stuck": "Not known if it landed"}
+BADGE = {"testing": "Testing", "stopped": "Stopped", "failed": "Failed", "off": "Landed", "stuck": "Not known if it landed",
+         "clear": "Stopped", "cleared": "Landed, then stopped"}
 QUEUE = {"planned": "Shadow mode", "testing": "Releases on", "stopped": ["Stopped", "Finishing a release"], "failed": ["Stopped", "Shadow mode"], "off": "Off", "on": "Releases on",
-         "missing": "Shadow mode", "confirm": "Shadow mode", "stuck": "Finishing a release"}
+         "missing": "Shadow mode", "confirm": "Shadow mode", "stuck": "Finishing a release", "clear": ["Stopped", "Finishing a release"], "cleared": ["Stopped", "Finishing a release"]}
 WHY = {
     "testing": "testing on release worker",
     "stopped": "failed deployment check: post:smoke",
     "failed": "second full check failed: suite",
     "off": "watch passed",
     "stuck": "no proof that the exact tip landed",
+    "clear": "Why it stopped: failed deployment check: ci:unit",
+    "cleared": "Why it stopped: failed deployment check: ci:unit",
 }
 
 
@@ -151,7 +155,7 @@ with sync_playwright() as p:
         expect(release).to_contain_text(WHY[state])
         expect(release.get_by_role("link", name=change)).to_be_visible()
         steps = release.locator("details")
-        if state in ("testing", "off", "stuck"):
+        if state in ("testing", "off", "stuck", "cleared"):
             press(steps.locator("summary"))
         expect(steps.get_by_text("make preflight")).to_be_visible()
         expect(steps.get_by_text("Full suite")).to_be_visible()
@@ -180,7 +184,7 @@ with sync_playwright() as p:
         expect(page.locator("main")).to_contain_text("checks look wrong")
         fits(page)
         page.screenshot(path=os.path.join(out_dir, f"queue-{state}-stopped-by-owner-{viewport}.png"), full_page=True)
-    elif state in ("stopped", "failed"):
+    elif state in ("stopped", "failed", "cleared"):
         expect(stop).to_have_count(0)
         expect(start).to_have_count(1)
     elif state in ("missing", "confirm"):
@@ -219,6 +223,35 @@ with sync_playwright() as p:
         with page.expect_navigation():
             press(resolve)
         assert sent == [{}, {}], sent
+    elif state == "clear":
+        box = release.locator("[data-clear]")
+        for words in ("It is at d4d4d4d4d4d4, and has the release.", "unit: failed", "No. The time in which its push could be taken is over.",
+                      "The queue stays stopped."):
+            expect(box).to_contain_text(words)
+        expect(box.locator("dd time")).to_have_count(3)  # each says when it was read
+        expect(start).to_have_count(1)
+        sent = answers(page, "/api/queue/settings", (409, {"message": "The branch moved since you looked at it."}), (200, {"message": "Done."}))
+        clear = box.get_by_role("button", name="Clear this release")
+        size_of = clear.bounding_box()
+        assert size_of and size_of["height"] >= (32 if phone else 24), f"too small to press: {size_of}"
+        press(clear)
+        expect(box.locator("[data-result]")).to_have_text("Write why it can be cleared.")
+        assert sent == [], sent
+        box.get_by_label("Why it can be cleared").fill("the job passed on a second run")
+        press(clear)
+        expect(box.locator("[data-result]")).to_have_text("The branch moved since you looked at it.")
+        fits(page)
+        page.screenshot(path=os.path.join(out_dir, f"queue-{state}-refused-{viewport}.png"), full_page=True)
+        with page.expect_navigation():
+            press(clear)
+        want = {"repo": box.get_attribute("data-repo"), "resolveLease": box.get_attribute("data-clear"), "observedTip": "d4" * 20,
+                "sendersDrained": True, "resolution": "the job passed on a second run"}
+        assert sent == [want] * 2, sent
+    if state == "cleared":
+        expect(release).to_contain_text("CI on its commit was green.")
+        expect(release.locator("[data-clear]")).to_have_count(0)
+        for words in ("will not land", "passed the watch"):
+            expect(release).not_to_contain_text(words)
     assert not errors, errors
     print(f"ok {state} {viewport}")
     browser.close()

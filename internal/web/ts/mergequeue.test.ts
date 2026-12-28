@@ -23,6 +23,7 @@ beforeEach(() => {
       <section data-queue-hosts="github.com/acme/app"><form><fieldset data-hosts><input name="release" value="builder"><input name="runs" value="runner-1"></fieldset>
         <fieldset data-hosts><input name="release" value=""><input name="runs" value=""></fieldset><button type="submit">Save hosts</button></form><p data-result></p></section>
       <div data-resolve="train-1"><button data-act="resolve">Resolve</button><p data-result></p></div>
+      <div data-clear="lease-1" data-repo="github.com/acme/app" data-tip="tip-1"><form><input name="why"><button type="submit">Clear</button></form><p data-result></p></div>
       <section data-queue-mode="github.com/acme/app"><button data-act="mode-off">Off</button><button data-act="mode-shadow">Shadow</button>
         <button data-act="mode-land" aria-expanded="false">Land</button>
         <div data-land-panel hidden><form data-binding="binding-1"><input name="password" type="password"><button type="submit">Turn on</button></form></div>
@@ -157,6 +158,33 @@ test("resolving a stuck release names it alone, and says a refusal beside it", a
   expect(sent).toEqual([{ method: "POST", url: "/api/queue/trains/train-1/resolve", body: {} }]);
   expect(document.querySelector("[data-resolve] [data-result]")?.textContent).toBe("The push may still be under way.");
   expect(button.disabled).toBe(false);
+  expect(saved).toBe(0);
+});
+
+const CLEAR = "[data-clear] form";
+const clearSays = (): string | null | undefined => document.querySelector("[data-clear] [data-result]")?.textContent;
+
+test("clearing a stopped release needs a reason, and sends the lease and the tip that the page showed", async () => {
+  await submit(CLEAR);
+  expect(sent).toEqual([]);
+  expect(clearSays()).toBe("Write why it can be cleared.");
+  (document.querySelector('[name="why"]') as HTMLInputElement).value = " the job passed on a second run ";
+  await submit(CLEAR);
+  await submit(CLEAR); // a second press while the page is drawn again
+  const body = { repo: "github.com/acme/app", resolveLease: "lease-1", observedTip: "tip-1", sendersDrained: true, resolution: "the job passed on a second run" };
+  expect(sent).toEqual([{ method: "POST", url: "/api/queue/settings", body }]);
+  expect(saved).toBe(1);
+});
+
+test("a refusal to clear is said beside it, and the reason stays", async () => {
+  status = 409;
+  answer = { error: "The branch moved since you looked at it. Nothing was changed. Reload the page." };
+  const why = document.querySelector('[name="why"]') as HTMLInputElement;
+  why.value = "it is fine";
+  await submit(CLEAR);
+  expect(clearSays()).toBe("The branch moved since you looked at it. Nothing was changed. Reload the page.");
+  expect(why.value).toBe("it is fine");
+  expect((document.querySelector(`${CLEAR} button`) as HTMLButtonElement).disabled).toBe(false);
   expect(saved).toBe(0);
 });
 

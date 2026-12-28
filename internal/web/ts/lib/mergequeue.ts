@@ -1,5 +1,5 @@
 // The controls of the Merge queue page: stop and start a queue, take a change out or put it back, put one
-// first, resolve a stuck release, check the release login, and the owner's mode and settings. Each goes
+// first, resolve a stuck release, clear a stopped one, check the release login, and the owner's mode and settings. Each goes
 // through /api/queue/.
 
 import {
@@ -67,6 +67,23 @@ export function mountMergeQueue(root: Document, saved: () => void, ask: (questio
   }
   for (const box of root.querySelectorAll<HTMLElement>("[data-resolve]")) {
     on(box, "resolve", () => resolveStuckRelease(box.dataset.resolve ?? ""), box.querySelector<HTMLElement>("[data-result]"));
+  }
+  for (const box of root.querySelectorAll<HTMLElement>("[data-clear]")) {
+    const form = box.querySelector<HTMLFormElement>("form");
+    const button = form?.querySelector<HTMLButtonElement>("button[type=submit]");
+    const out = box.querySelector<HTMLElement>("[data-result]");
+    if (!form || !button) continue;
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (button.disabled) return;
+      const resolution = form.querySelector<HTMLInputElement>('[name="why"]')?.value.trim() ?? "";
+      if (resolution === "") {
+        say(out, "warn", "Write why it can be cleared.");
+        return;
+      }
+      const { repo = "", clear: resolveLease = "", tip: observedTip = "" } = box.dataset;
+      void run(button, () => saveQueueSettings({ repo, resolveLease, observedTip, sendersDrained: true, resolution }), out);
+    });
   }
   for (const card of root.querySelectorAll<HTMLElement>("[data-queue-mode]")) {
     const repo = card.dataset.queueMode ?? "";

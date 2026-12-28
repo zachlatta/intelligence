@@ -1,0 +1,8 @@
+{
+  "id": "clear-stopped-release",
+  "released": "2026-12-28",
+  "title": "Clear a release that stopped after it was sent",
+  "summary": "When a release stops after its push, Merge queue (/queue, in the menu) now says why, whether the branch has it, how CI on its commit stands job by job, and whether anything can still send it, each with when it was read. Clear this release, with a reason, gives its place back so that other changes can land. Only you can do it, and the server checks the branch and the push again first. It pushes nothing and marks nothing as passed. The queue stays stopped until you start it.",
+  "media": "clear-stopped-release.png",
+  "mediaAlt": "A stopped release on the Merge queue page of a local instance with throwaway data: why it stopped, what the server can say now of the branch, CI and its push, and the Clear this release button with a reason field."
+}

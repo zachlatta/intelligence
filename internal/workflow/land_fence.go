@@ -278,9 +278,11 @@ func (e *Engine) finishWorker(ctx context.Context, tx pgx.Tx, r run, l LandRepor
 // settings action. The owner must first stop the queue and drain senders.
 // A resolution releases only the named lease, never declares a push green,
 // grants a permission, restarts the queue or authorizes a new dispatch.
+// The owner's word on the senders is needed and never enough: the tip, and for
+// a stopped release its push and the branch's history, are read again here.
 func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c QueueSettingsChange) error {
-	if actor.BotID != "" || actor.Username == "" {
-		return forbidden("Only the queue owner may resolve a land lease.")
+	if actor.BotID != "" || actor.Username == "" || actor.SessionID == "" {
+		return forbidden("Only the queue owner may resolve a land lease, signed in in a browser.")
 	}
 	k := queueRepo{actor.Account, c.Repo}
 	a, ok := e.binding(k)
@@ -295,20 +297,33 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 		c.Mode != nil || c.StopBotSlugs != nil || c.ReorderBotSlugs != nil || c.BotIDs != nil || c.UnwalledHostAllowlist != nil {
 		return bad("Resolve a single lease with its observed tip, confirmation that all senders stopped and a reason.")
 	}
+	if err := leaseOver(ctx, e.p, k, c.ResolveLease); err != nil {
+		return err
+	}
 	sub := trainSubject{k: k, resolving: c.ResolveLease}
 	a, found, err := e.onlineHost(ctx, e.p, k, a)
 	if err != nil {
 		return err
 	}
 	if !found {
-		return conflict("Release host unavailable.")
+		return conflict("No release host is online to read the branch. Nothing was changed.")
 	}
 	ctx, err = e.sampleTrain(ctx, sub, a)
 	if err != nil {
 		return err
 	}
+	if head, err := evidence(ctx).current(); err == nil && head != c.ObservedTip {
+		return conflict("The branch moved to %s since you looked at it. Nothing was changed. Reload the page.", shortSha(head))
+	}
 	text := fmt.Sprintf("Owner confirmed senders stopped for lease %s at %s. %s", c.ResolveLease, c.ObservedTip, why)
+	if saw := evidence(ctx).saw(c.ObservedTip); saw != "" {
+		text += " (" + saw + ")"
+	}
 	return e.changeQueue(ctx, k, actor, "merge_queue.resolve_lease", "settings", "", text, func(tx pgx.Tx, s queueSettings) error {
+		// The queue's lock is held, so of two presses at once the second sees what the first did.
+		if err := leaseOver(ctx, tx, k, c.ResolveLease); err != nil {
+			return err
+		}
 		if !s.stopped {
 			return conflict("Stop the queue before resolving a land lease.")
 		}
@@ -351,10 +366,16 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 			if err != nil {
 				return err
 			}
+			end, reason := "blocked", text
+			if t.Phase == "stopped" {
+				if end, reason, err = e.clearStopped(ctx, tx, t, actor, c.ObservedTip, why, now); err != nil {
+					return err
+				}
+			}
 			if err := t.finishDelivery(ctx, tx, false, text, now); err != nil {
 				return err
 			}
-			if err := t.step(ctx, tx, "blocked", text, now); err != nil {
+			if err := t.step(ctx, tx, end, reason, now); err != nil {
 				return err
 			}
 		case worker != "":
@@ -375,10 +396,10 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 			return conflict("Missing land owner.")
 		}
 		if err := e.freshTrain(ctx, tx, sub); err != nil {
-			return conflict("Waiting for fresh lease evidence.")
+			return conflict("What was read is not fresh any more. Nothing was changed. Try again.")
 		}
 		if head, err := evidence(ctx).current(); err != nil || head != c.ObservedTip {
-			return conflict("Cannot confirm the reviewed protected branch tip.")
+			return conflict("The branch could not be read. Nothing was changed. Try again in a minute.")
 		}
 		_, err = tx.Exec(ctx, "UPDATE repo_land_leases SET released_at=$2 WHERE id=$1", c.ResolveLease, now)
 		return err

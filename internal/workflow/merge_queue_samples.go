@@ -151,6 +151,9 @@ func (e *Engine) scheduleTrains(ctx context.Context, k queueRepo, a trainAuthori
 	}
 	var next task
 	for _, t := range active {
+		if t.Phase == "stopped" {
+			e.watchStopped(k, a, t.ID)
+		}
 		switch t.Phase {
 		case "reserved", "pushing", "uncertain", "deploying", "watching":
 			start(t.ID, t.Host, true)
@@ -307,6 +310,8 @@ func (e *Engine) sampleTrain(ctx context.Context, sub trainSubject, a trainAutho
 			} else if !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
+		} else if err := v.askOfStopped(work, tx, ask); err != nil {
+			return err
 		}
 		for _, id := range members {
 			r, err := scanRun(tx.QueryRow(work, runSelect+"WHERE r.id=$1", id))

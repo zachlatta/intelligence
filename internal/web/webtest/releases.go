@@ -3,6 +3,7 @@ package webtest
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -121,4 +122,54 @@ func SeedReleases(t *testing.T, d dbtest.DB, account int64, phase string) string
 	}
 	request(runs[2], "", "landing", "This release is full. Waiting for the next release.")
 	return titles[0]
+}
+
+// Commits of SeedStoppedLease: the branch as it is now, and the release.
+var (
+	StoppedBranchTip  = strings.Repeat("d4", 20)
+	StoppedReleaseTip = strings.Repeat("b2", 20)
+)
+
+// SeedStoppedLease has the stopped release of SeedReleases hold a lease that it got for a push long over,
+// ten minutes after it stopped, and gives the server's last reading of the branch and of two CI jobs, that
+// old: contains and unit are pass, fail, waiting or unknown, or "" for none at all. It returns the lease.
+func SeedStoppedLease(t *testing.T, d dbtest.DB, contains, unit string, age time.Duration) string {
+	t.Helper()
+	at := time.Now().UTC().Add(-age)
+	read := map[string]any{"ci:unit": map[string]any{"Head": StoppedReleaseTip, "Result": "fail", "At": at.Add(-10 * time.Minute)}}
+	say := func(name, head, result string) {
+		if result == "" {
+			return
+		}
+		if result == "unknown" {
+			head = ""
+		}
+		read["now:"+name] = map[string]any{"Head": head, "Result": result, "At": at}
+	}
+	say("current", StoppedBranchTip, map[bool]string{true: "pass"}[contains != ""])
+	say("contains", StoppedBranchTip, contains)
+	say("ci:unit", StoppedReleaseTip, unit)
+	say("ci:lint", StoppedReleaseTip, map[bool]string{true: "pass"}[unit != ""])
+	lease := Value[string](t, d, `INSERT INTO repo_land_leases (account_id, repo, train_id, release_lane, acquired_at, expires_at)
+		SELECT account_id, repo, id, 'shared', now() - interval '30 minutes', now() - interval '20 minutes' FROM repo_merge_trains WHERE release_phase = 'stopped' RETURNING id::text`)
+	Exec(t, d, `UPDATE repo_merge_trains SET release_lease = $1, release_until = now() - interval '20 minutes', release_samples = $2, why = 'failed deployment check: ci:unit' WHERE release_phase = 'stopped'`, lease, read)
+	Exec(t, d, `UPDATE repo_land_requests SET finished_at = now() - interval '10 minutes', detail = 'failed deployment check: ci:unit', lease_id = $1 WHERE train_id IS NOT NULL`, lease)
+	Exec(t, d, `UPDATE repo_queue_settings SET stopped_at = now() - interval '10 minutes', stopped_reason = 'failed deployment check: ci:unit'`)
+	return lease
+}
+
+// SeedCleared is SeedStoppedLease's release after the owner cleared it, with the branch having it or not.
+func SeedCleared(t *testing.T, d dbtest.DB, landed bool) {
+	t.Helper()
+	state, phase, says := "failed", "blocked", "did not have the release. CI on its commit was still red: unit."
+	if landed {
+		state, phase, says = "superseded", "closed", "had the release. CI on its commit was green."
+	}
+	Exec(t, d, `UPDATE repo_land_leases SET released_at = now()`)
+	Exec(t, d, `INSERT INTO repo_merge_train_steps (train_id, account_id, kind, ok, detail, at)
+		SELECT id, account_id, 'stopped', false, why, now() - interval '10 minutes' FROM repo_merge_trains WHERE release_phase = 'stopped'`)
+	Exec(t, d, `INSERT INTO repo_merge_train_steps (train_id, account_id, kind, ok, detail, at)
+		SELECT id, account_id, 'cleared', true, $1, now() FROM repo_merge_trains WHERE release_phase = 'stopped'`,
+		"By account:owner. The branch at d4d4d4d4d4d4 "+says+" Reason: the job passed when it ran again")
+	Exec(t, d, `UPDATE repo_merge_trains SET state = $1, release_phase = $2, ended_at = now() WHERE release_phase = 'stopped'`, state, phase)
 }

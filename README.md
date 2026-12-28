@@ -6600,8 +6600,16 @@ queue then stops for a person to check the deployment, as its watch cannot tell 
 The host reads that history from its own copy, `history.git` in its release directory, and fetches
 only what the branch added since. A delivered train stays
 under verification during deployment and the watch. Observation gaps restart the watch.
-A failure stops the queue and holds the lease for owner review. See the queue settings API
-for recovery. A successful watch closes the train and releases the lease.
+A failure stops the queue and holds the lease for owner review. A successful watch closes the train and
+releases the lease.
+
+While a stopped release holds its lease, the server has a release host read the branch and the release's
+CI jobs again every three minutes, in every mode. The answers are in `repo_merge_trains.release_samples`, beside what the
+watch saw, as `now:current`, `now:contains` and `now:ci:<job>`, each with its time. `/queue` shows them, and
+calls one that is over ten minutes old or did not come not known. **Clear this release**, with a reason, is
+the owner's: it is the lease recovery of the queue settings API. The release then ends as `closed` if the
+branch has it and as `blocked` if not. It keeps why it stopped, its changes stay failed, and two steps
+(`stopped` and `cleared`) say when it stopped and what was seen at the press. The queue stays stopped.
 
 `/queue` shows each release that is not over, and the last three that are: its phase in words, why it
 waits or stopped, how far it is, its host and commits, its changes with why one was left out, and its
@@ -10484,8 +10492,10 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   stop all senders and inspect the protected branch. Send a separate `POST /api/queue/settings`
   with `{"repo", "resolveLease", "observedTip", "sendersDrained": true, "resolution"}` giving the
   lease UUID, observed commit SHA and a reason. The server checks the tip and refuses an active
-  sender or insufficient evidence with 409. The audited action releases only that lease. It leaves
-  the queue stopped and grants no approval.
+  sender or insufficient evidence with 409. For a stopped release it checks the push's own deadline and
+  whether the branch has the release, too. A lease that is over already is 409 with when. The audited
+  action releases only that lease. It leaves the queue stopped and grants no approval. For the owner's
+  browser only.
 - `POST /api/bot-turns/{id}/queue/{stop|start}` and `/api/bot-turns/{id}/queue/items/{run}/{remove|prioritize}`,
   with the same bodies and answers, from the turn's host: its bot acts with its live agent session (Merge
   queue, above, says who may do what). 401 without one, 403 for what the session or the owner's lists do

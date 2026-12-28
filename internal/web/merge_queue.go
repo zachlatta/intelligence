@@ -311,6 +311,7 @@ type queueReleaseView struct {
 	Steps                                    []queueStepView
 	Stuck                                    bool // sent, or perhaps sent, and its permission to push is long over
 	Unwatched                                bool // it is on the branch, and nobody saw its deployment pass the watch
+	queueStop
 }
 
 type queueReleaseChange struct{ RunID, Title, Status, Detail string }
@@ -328,6 +329,9 @@ func (c queueReleaseChange) Out() string {
 func (r queueReleaseView) at() string {
 	if was := strings.TrimSuffix(r.Why, " on release worker"); r.Phase == "checking" && queuePhases[was].word != "" {
 		return was
+	}
+	if r.Cleared != "" {
+		return "cleared " + r.Phase
 	}
 	if r.Unwatched {
 		return "unwatched"
@@ -359,6 +363,9 @@ var queuePhases = map[string]queuePhase{
 	"closed":     {"Landed", "green", "It is on the base branch, and its deployment passed the watch.", len(queueStages)},
 	// Not a phase of its own: closed by hand, its deployment not seen (Engine.ResolveStuckTrain).
 	"unwatched": {"Landed, not checked", "orange", "It is on the base branch, but nobody watched its deployment. Check the deployment yourself.", 3},
+	// Nor are these: it stopped after it was sent, and the owner cleared it (Engine.clearStopped).
+	"cleared closed":  {"Landed, then stopped", "orange", "The base branch had it when you cleared it, but it did not pass its watch. Check the deployment yourself.", -1},
+	"cleared blocked": {"Stopped, not on the branch", "orange", "It was sent, and the base branch did not have it when you cleared it. It did not pass its watch.", -1},
 }
 
 func (r queueReleaseView) Word() string  { return queuePhases[r.at()].word }
@@ -426,7 +433,7 @@ func (e queueEventView) Words() string {
 
 var queueStepWords = map[string]string{"fetch": "Main", "commits": "Commits", "assemble": "Put together", "migrations": "Migrations", "take_back": "Taking back",
 	"preflight": "Quick checks", "suite": "Full suite", "docker": "Image build", "compatibility": "Old version on the new schema", "triage": "Finding what failed",
-	"no_verdict": "No verdict", "time_limit": "Out of time", "push": "Sent"}
+	"no_verdict": "No verdict", "time_limit": "Out of time", "push": "Sent", "stopped": "Stopped", "cleared": "Cleared by the owner"}
 
 func readMergeQueue(ctx context.Context, p *pgxpool.Pool, now time.Time) (queuePage, error) {
 	var page queuePage
@@ -496,14 +503,14 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool, now time.Time) (queueP
 	}
 	for i := range page.Repos {
 		q := &page.Repos[i]
-		if err := q.read(ctx, p); err != nil {
+		if err := q.read(ctx, p, now); err != nil {
 			return page, err
 		}
 	}
 	return page, nil
 }
 
-func (q *queueRepoView) read(ctx context.Context, p *pgxpool.Pool) error {
+func (q *queueRepoView) read(ctx context.Context, p *pgxpool.Pool, now time.Time) error {
 	rows, err := p.Query(ctx, `SELECT id::text, position, base_sha, tip_sha, solo_why, host, planned_at FROM repo_merge_trains WHERE repo = $1 AND state = 'planned' ORDER BY position`, q.Repo)
 	if err != nil {
 		return err
@@ -545,7 +552,7 @@ func (q *queueRepoView) read(ctx context.Context, p *pgxpool.Pool) error {
 			return err
 		}
 	}
-	if err := q.readReleases(ctx, p); err != nil {
+	if err := q.readReleases(ctx, p, now); err != nil {
 		return err
 	}
 	rows, err = p.Query(ctx, `SELECT at, kind, actor, coalesce(run_id::text, ''), CASE WHEN kind = 'settings' THEN '' ELSE text END FROM repo_queue_events WHERE repo = $1 ORDER BY id DESC LIMIT 15`, q.Repo)
@@ -576,13 +583,13 @@ func readQueueSteps(ctx context.Context, p *pgxpool.Pool, train string) ([]queue
 
 // readReleases reads the releases that are not over and the last three that are, and the changes that
 // wait for one. A change that left its release still shows with it, and says why.
-func (q *queueRepoView) readReleases(ctx context.Context, p *pgxpool.Pool) error {
+func (q *queueRepoView) readReleases(ctx context.Context, p *pgxpool.Pool, now time.Time) error {
 	// Stuck: a minute after the push's permission and its command ended, as Engine.ResolveStuckTrain has it.
 	const columns = `id::text, release_phase, why, host, base_sha, tip_sha, solo_why, created_at, ended_at,
 			release_phase IN ('pushing', 'uncertain', 'deploying') AND coalesce(greatest(release_until,
 				(SELECT c.expires_at FROM commands c WHERE c.id = repo_merge_trains.command_id)) <= now() - interval '1 minute', false),
 			release_phase = 'closed' AND EXISTS (SELECT 1 FROM repo_land_requests l
-				WHERE l.train_id = repo_merge_trains.id AND l.status = 'failed' AND l.landed_sha <> '')`
+				WHERE l.train_id = repo_merge_trains.id AND l.status = 'failed' AND l.landed_sha <> ''), ` + queueStopColumns
 	rows, err := p.Query(ctx, `(SELECT `+columns+`
 			FROM repo_merge_trains WHERE repo = $1 AND state = 'releasing' ORDER BY created_at, id)
 		UNION ALL (SELECT `+columns+`
@@ -592,7 +599,9 @@ func (q *queueRepoView) readReleases(ctx context.Context, p *pgxpool.Pool) error
 	}
 	q.Releases, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueReleaseView, error) {
 		var r queueReleaseView
-		return r, row.Scan(&r.ID, &r.Phase, &r.Why, &r.Host, &r.Base, &r.Tip, &r.SoloWhy, &r.StartedAt, &r.EndedAt, &r.Stuck, &r.Unwatched)
+		r.now = now
+		return r, row.Scan(&r.ID, &r.Phase, &r.Why, &r.Host, &r.Base, &r.Tip, &r.SoloWhy, &r.StartedAt, &r.EndedAt, &r.Stuck, &r.Unwatched,
+			&r.Lease, &r.StoppedAt, &r.SendOver, &r.Read, &r.Cleared)
 	})
 	if err != nil {
 		return err

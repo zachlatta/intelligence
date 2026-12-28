@@ -180,6 +180,25 @@
     for (const box of root.querySelectorAll("[data-resolve]")) {
       on(box, "resolve", () => resolveStuckRelease(box.dataset.resolve ?? ""), box.querySelector("[data-result]"));
     }
+    for (const box of root.querySelectorAll("[data-clear]")) {
+      const form = box.querySelector("form");
+      const button = form?.querySelector("button[type=submit]");
+      const out = box.querySelector("[data-result]");
+      if (!form || !button)
+        continue;
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (button.disabled)
+          return;
+        const resolution = form.querySelector('[name="why"]')?.value.trim() ?? "";
+        if (resolution === "") {
+          say(out, "warn", "Write why it can be cleared.");
+          return;
+        }
+        const { repo = "", clear: resolveLease = "", tip: observedTip = "" } = box.dataset;
+        run(button, () => saveQueueSettings({ repo, resolveLease, observedTip, sendersDrained: true, resolution }), out);
+      });
+    }
     for (const card of root.querySelectorAll("[data-queue-mode]")) {
       const repo = card.dataset.queueMode ?? "";
       const out = card.querySelector("[data-result]");

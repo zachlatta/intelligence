@@ -171,22 +171,29 @@ func (e *Engine) stuckTrain(ctx context.Context, q interface {
 	if t.Phase != "pushing" && t.Phase != "uncertain" && t.Phase != "deploying" {
 		return t, conflict("This release has no push with an unknown result.")
 	}
-	var end *time.Time
-	if t.Until != nil {
-		end = t.Until
-	}
-	if t.Command != "" {
-		var expires time.Time
-		err := q.QueryRow(ctx, "SELECT expires_at FROM commands WHERE id = $1", t.Command).Scan(&expires)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return t, err
-		}
-		if err == nil && (end == nil || expires.After(*end)) {
-			end = &expires
-		}
+	end, err := e.sendEnds(ctx, q, t)
+	if err != nil {
+		return t, err
 	}
 	if end == nil || e.Now().Before(end.Add(stuckAfter)) {
 		return t, conflict("The push may still be accepted. Try again in a few minutes.")
 	}
 	return t, nil
+}
+
+// sendEnds is when the permission for t's push and the command that carries it are both over; nil when
+// nothing says.
+func (e *Engine) sendEnds(ctx context.Context, q rowQuerier, t releaseTrain) (*time.Time, error) {
+	end := t.Until
+	if t.Command != "" {
+		var expires time.Time
+		err := q.QueryRow(ctx, "SELECT expires_at FROM commands WHERE id = $1", t.Command).Scan(&expires)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+		if err == nil && (end == nil || expires.After(*end)) {
+			end = &expires
+		}
+	}
+	return end, nil
 }

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -32,7 +33,7 @@ func queueStatus(name string) workflow.ReleaseStatus {
 			{Code: "check_login", Text: "The release login has not been checked in the last 10 minutes.", Who: "owner"},
 			confirm,
 		}}
-	case "stopped":
+	case "stopped", "clear", "cleared":
 		return workflow.ReleaseStatus{Gate: workflow.ReleasesDraining, Binding: "binding-1", Notices: notices}
 	case "stuck":
 		return workflow.ReleaseStatus{Gate: workflow.ReleasesDraining, Binding: "binding-1", Needs: []workflow.ReleaseNeed{confirm},
@@ -44,8 +45,8 @@ func queueStatus(name string) workflow.ReleaseStatus {
 // TestMergeQueueBrowser runs testdata/merge_queue_browser.py against /queue in headless Chromium, at
 // desktop and phone sizes, for a plan, for a release that is being tested, stopped and failed, and for
 // releases turned off after one landed and on before the first, for land with parts missing, land that
-// waits for the owner's password and a release whose push nobody answered for, each on its own throwaway
-// database. The browser answers the calls that would need a broker or a host. It saves screenshots in
+// waits for the owner's password, a release whose push nobody answered for and a stopped one that the owner
+// clears, before and after, each on its own throwaway database. The browser answers the calls that would need a broker or a host. It saves screenshots in
 // MERGE_QUEUE_BROWSER_OUT, and is skipped unless that is set.
 func TestMergeQueueBrowser(t *testing.T) {
 	t.Parallel()
@@ -57,7 +58,7 @@ func TestMergeQueueBrowser(t *testing.T) {
 		t.Skip("uv not available")
 	}
 	for name, phase := range map[string]string{"planned": "planned", "testing": "checking", "stopped": "stopped", "failed": "blocked", "off": "closed", "on": "planned",
-		"missing": "planned", "confirm": "planned", "stuck": "uncertain"} {
+		"missing": "planned", "confirm": "planned", "stuck": "uncertain", "clear": "stopped", "cleared": "stopped"} {
 		for _, viewport := range []string{"desktop", "phone"} {
 			t.Run(name+"/"+viewport, func(t *testing.T) {
 				t.Parallel()
@@ -74,6 +75,12 @@ func TestMergeQueueBrowser(t *testing.T) {
 				if name == "stuck" {
 					webtest.Exec(t, d, "UPDATE repo_merge_trains SET release_until = now() - interval '20 minutes'")
 				}
+				if name == "clear" || name == "cleared" {
+					webtest.SeedStoppedLease(t, d, "pass", "fail", time.Minute)
+				}
+				if name == "cleared" {
+					webtest.SeedCleared(t, d, true)
+				}
 				webtest.SeedReleaseStatus(t, d, queueStatus(name))
 				srv := webtest.Serve(t, h)
 				cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", filepath.Join("testdata", "merge_queue_browser.py"),
@@ -87,7 +94,7 @@ func TestMergeQueueBrowser(t *testing.T) {
 					t.Fatalf("merge queue browser check failed: %v\n%s", err, b)
 				}
 				stopped := webtest.Value[bool](t, d, `SELECT stopped FROM repo_queue_settings`)
-				if want := name == "testing" || name == "stopped" || name == "failed"; stopped != want {
+				if want := name == "testing" || name == "stopped" || name == "failed" || name == "clear" || name == "cleared"; stopped != want {
 					t.Fatalf("the queue is stopped: %v, want %v", stopped, want)
 				}
 				if name == "testing" {
