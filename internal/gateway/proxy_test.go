@@ -615,7 +615,11 @@ func TestUpstreamAnsweringBeforeTheBodyEndsGetsAllOfIt(t *testing.T) {
 	stop := time.AfterFunc(10*time.Second, func() { _ = pw.CloseWithError(errors.New("timed out")) })
 	defer stop.Stop()
 	req := h.request(t, "POST", "/anthropic/v1/messages", h.token, pr)
-	go func() { _, _ = io.WriteString(pw, "{") }()
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(pw, "{")
+		wrote <- err
+	}()
 	resp, err := rawClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -624,6 +628,10 @@ func TestUpstreamAnsweringBeforeTheBodyEndsGetsAllOfIt(t *testing.T) {
 	first := make([]byte, len("event: ping\ndata: {}\n\n"))
 	if _, err := io.ReadFull(resp.Body, first); err != nil {
 		t.Fatalf("the first event: %v", err)
+	}
+	// The upstream answers before it reads, so the first write may not have begun yet. stop ends a stuck one.
+	if err := <-wrote; err != nil {
+		t.Fatalf("the start of the body: %v", err)
 	}
 	_, _ = io.WriteString(pw, "}")
 	_ = pw.Close()
