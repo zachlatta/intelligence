@@ -530,10 +530,10 @@
       {{if .Run.APIKeyID}}<span>triggered via <b>API</b>{{with .Run.APIKeyName}} (<span class="mono">{{.}}</span>){{end}}</span>{{end}}
       {{if .Run.AgentTokenID}}<span>launched by {{with .Run.AgentTokenAgent}}agent <span class="mono">{{.}}</span>{{else}}an agent{{end}} with agent approval token <a class="mono" href="/agent-tokens#token-{{.Run.AgentTokenID}}">{{short .Run.AgentTokenID}}</a></span>{{end}}
       {{if .Run.WentFirst}}<span class="badge" id="run-priority-badge" title="{{.Run.QueuePriorityDetail}}">Priority: {{.Run.QueuePriorityLabel}}</span>{{end}}
-      <span>{{plural (len .Agents) "agent"}}</span><span>{{if .Run.ResumeQueued}}answered {{ago .Now .Run.ResumeQueuedAt}}{{else if eq .Run.Status "queued"}}queued {{ago .Now .Run.CreatedAt}}{{else}}started {{ago .Now .Run.CreatedAt}}{{end}}</span></div></div>
-  <div class="actions">{{if eq .Run.Status "dependency_blocked"}}<button class="btn sm primary" id="start-anyway">Start anyway</button>{{end}}{{if eq .Run.Status "stalled"}}<button class="btn sm" id="resume">Resume</button>{{end}}{{if and (eq .Run.Status "failed") (not .Run.WorkflowDeleted) (not .Run.RetriedTo) (not .Run.NothingRan)}}<button class="btn sm primary" id="retry">Retry</button>{{end}}{{if eq .Run.Status "queued"}}<button class="btn sm primary" id="start-now">Start now</button>{{else if .Run.RetryInQueue}}<button class="btn sm primary" id="start-now" title="Send this retry now, ahead of the queue, whatever the host's load">Start retry now</button>{{end}}{{if .Run.Live}}<button class="btn sm" id="cancel">Cancel run</button>{{end}}</div>
+      <span>{{if .Run.FixedAction}}one fixed step, no agent{{else}}{{plural (len .Agents) "agent"}}{{end}}</span><span>{{if .Run.ResumeQueued}}answered {{ago .Now .Run.ResumeQueuedAt}}{{else if eq .Run.Status "queued"}}queued {{ago .Now .Run.CreatedAt}}{{else}}started {{ago .Now .Run.CreatedAt}}{{end}}</span></div></div>
+  <div class="actions">{{if eq .Run.Status "dependency_blocked"}}<button class="btn sm primary" id="start-anyway">Start anyway</button>{{end}}{{if eq .Run.Status "stalled"}}<button class="btn sm" id="resume">Resume</button>{{end}}{{if and (eq .Run.Status "failed") (not .Run.WorkflowDeleted) (not .Run.RetriedTo) (not .Run.NothingRan) (not .Run.FixedAction)}}<button class="btn sm primary" id="retry">Retry</button>{{end}}{{if eq .Run.Status "queued"}}<button class="btn sm primary" id="start-now">Start now</button>{{else if .Run.RetryInQueue}}<button class="btn sm primary" id="start-now" title="Send this retry now, ahead of the queue, whatever the host's load">Start retry now</button>{{end}}{{if .Run.Live}}<button class="btn sm" id="cancel">Cancel run</button>{{end}}</div>
 </div>
-<nav class="stepper" id="progress" aria-label="Workflow progress">
+{{if not .Run.FixedAction}}<nav class="stepper" id="progress" aria-label="Workflow progress">
   {{with .Steps}}<div class="stepper-bar" role="progressbar" aria-label="Steps finished" aria-valuemin="0" aria-valuemax="{{len .}}" aria-valuenow="{{stepsFinished .}}"><span style="width:{{stepsPercent .}}%"></span></div>{{end}}
   <ol>
     <li class="sp {{if .Run.ProjectSelected}}sp-done{{else if eq .Run.Status "finding_project"}}sp-running{{else}}sp-pending{{end}} sp-pre"><span class="sp-dot" aria-hidden="true">{{if .Run.ProjectSelected}}✓{{else}}·{{end}}</span>
@@ -542,7 +542,7 @@
       <span class="sp-text"><span class="sp-kind">{{kind .Kind}} {{.N}}</span><span class="sp-title">{{.Title}}</span><span class="sp-meta">{{.Label}}{{with .SpentLabel}} · {{.}}{{end}}{{if gt (len .Visits) 1}} · {{len .Visits}}×{{end}}</span></span></li>
     {{end}}
   </ol>
-</nav>
+</nav>{{end}}
 {{if .Run.CurrentActivity}}<section class="run-activity now" aria-label="{{if .Run.ActivityCurrent .Now}}Current activity{{else}}Last reported activity{{end}}"><span class="now-label">{{if .Run.ActivityCurrent .Now}}Now{{else}}Last{{end}}</span>{{template "activity" .}}</section>{{end}}
 {{if .Run.RetriedTo}}<p class="banner note">Retried as <a href="/workflow-runs/{{.Run.RetriedTo}}">run {{runPrefix .Run.RetriedTo}}</a>.</p>{{end}}
 {{with .ModelOverride}}<div class="banner note" id="model-override-note">{{localMarkdown .}}</div>{{end}}
@@ -584,7 +584,7 @@
   </div>
   <div class="chat-scroll" id="chat-scroll" tabindex="0">
     <div class="chat-log" id="chat-log" aria-live="polite" aria-relevant="additions"></div>
-    <p class="chat-empty" id="chat-empty">{{if .Run.Orchestrator}}Waiting for the agents' first words…{{else if .Run.Live}}The orchestrator's messages and tool calls show here as it works.{{else}}No agent ran.{{end}}</p>
+    <p class="chat-empty" id="chat-empty">{{if .Run.Orchestrator}}Waiting for the agents' first words…{{else if .Run.FixedAction}}No agent works on this run: its one step is fixed. What came of it is in its history.{{else if .Run.Live}}The orchestrator's messages and tool calls show here as it works.{{else}}No agent ran.{{end}}</p>
   </div>
   <button type="button" class="btn sm jump-latest" id="jump-latest" hidden>Jump to latest ↓</button>
   <div class="chat-foot" id="chat-foot"><a id="open-transcript" class="meta"{{if .Run.Orchestrator}} href="/hosts/{{.Run.Host}}/agents/{{.Run.Orchestrator}}"{{else}} hidden{{end}}>Open the full transcript ↗</a></div>
@@ -645,6 +645,7 @@
       <select id="hold-kind"><option value="">when it is ready</option><option value="lands">after another run lands</option><option value="watch">after another run's watch ends</option></select>
       <input id="hold-run" aria-label="The run to land after: its id or link" placeholder="That run's id or link" autocomplete="off" spellcheck="false" hidden></div>{{end}}
   </div></section>
+{{else if .Run.FixedAction}}
 {{else if eq .Run.Status "queued" "finding_project" "starting" "running" "stalled"}}
 <section class="card composer-card">
   <div class="card-head"><h2 id="additional-input-heading">Additional input</h2><span class="meta grow">steer the run: the orchestrator reads it next</span></div>

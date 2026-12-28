@@ -16,7 +16,9 @@ nothing may frame `/settings` (`'none'`, `DENY`). The panels under `/embed/` are
 frame, each with its own signed token (Inline review cards, above), and carry neither limit.
 
 - `GET /`: redirects to `/workflows`.
-- `/api/bots/...` and `/api/bot-turns/...`: bots and their turns (Bots, above).
+- `/api/bots/...` and `/api/bot-turns/...` cover [bots and their turns](bots.md), including requests for [fixed actions](workflows.md#fixed-actions).
+- `POST /api/fixed-actions/{run}/grant` with `{"command": "<command id>"}` and the run host's key
+  grants permission to act once per run. A refusal returns `{"granted": false, "why": "..."}`.
 - `GET /bots`, `GET /bots/{slug}`, `GET /bots/{slug}/pages/{name}` (and `/bots-next`, which goes there),
   `GET /api/bots/{id}/stream` and `GET /api/bots/stream`: the bot pages and their live streams (Bots, Pages, above).
 - `GET /bots-shell`: the static Bots page that the service worker keeps on a device, the same for everyone

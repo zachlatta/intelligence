@@ -53,12 +53,15 @@ type runChange struct {
 // runWhy is why run r (an alias of workflow_runs) stalled or ended as it did, or "". Every cancel says it in its
 // event; most leave workflow_runs.error as it was, with what an earlier stall put there.
 const runWhy = `CASE r.status WHEN 'canceled' THEN coalesce((SELECT v.text FROM workflow_run_events v WHERE v.run_id = r.id AND v.kind = 'cancel' ORDER BY v.id DESC LIMIT 1), '')
-	WHEN 'succeeded' THEN '' ELSE r.error END`
+	WHEN 'succeeded' THEN coalesce((SELECT f.summary FROM workflow_fixed_actions f WHERE f.run_id = r.id), '') ELSE r.error END`
 
 // runWhyLabel heads what runWhy says of an ended run.
 func runWhyLabel(status string) string {
-	if status == "canceled" {
+	switch status {
+	case "canceled":
 		return "The reason"
+	case "succeeded": // only a fixed action's says more than that it finished
+		return "What came of it"
 	}
 	return "Its error"
 }

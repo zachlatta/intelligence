@@ -323,6 +323,9 @@ The hierarchy is hosts > workspaces > agents:
   the value; Temporary secrets, below), with the views
   `workflow_run_step_visits` (each time a run was on a step, from its moves) and
   `workflow_run_step_times` (each step's visits and time spent, the current one to now): Workflows, below.
+- `workflow_fixed_actions` (each CI retry or skill edit that a bot had made by a run with no agent: the request, who
+  asked and by what authority, its times, receipt and outcome) and `skill_maintainers` (which bots may edit which
+  shared skills that way): [Fixed actions](workflows.md#fixed-actions). `workflow_runs.fixed_action` names the kind.
 - `agent_approval_tokens` (each agent's request for a temporary approval token: the host and
   agent that asked, why, the scope, actions and lifetime asked for and granted, the decision, when
   it expires, was claimed or revoked, its use count; only SHA-256 hashes of the claim secret and the
@@ -850,6 +853,9 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
   left running (Stopping an ended run's agents, below). Only the workflow engine queues it: the
   commands API refuses it. The result is `{"stopRun":{"agents","processes","notStopped","leftAlone",
   "processesUnchecked"}}`.
+- `fixed_action`: `runId`, `kind`, `phase` (`start` or `follow`) and that kind's target. The one step of a run
+  with no agent ([Fixed actions](workflows.md#fixed-actions)). Only the workflow engine queues it: the commands API refuses it. The
+  result is `{"fixedAction":{"outcome","dispatched","summary","receipt"}}`.
 - `worktree_diff`: `workspaceId`. The host reads the workspace directory's uncommitted changes with
   `git status` and `git diff` against `HEAD` (staged, unstaged and untracked files), without
   changing the checkout or index. The result is `{"workspaceId","worktreeDiff"}`, where

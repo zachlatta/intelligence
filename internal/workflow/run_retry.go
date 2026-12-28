@@ -75,6 +75,9 @@ func (e *Engine) RetryRun(ctx context.Context, account int64, runID string) (str
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+		if err := r.notFixed(); err != nil {
+			return err
+		}
 		if err := retryRefusal(r.Status, existing); err != nil {
 			return err
 		}
@@ -223,6 +226,7 @@ func (e *Engine) retryFailedRunsForWorkflow(ctx context.Context, tx pgx.Tx, acco
 		WHERE r.workflow_id = $1 AND r.account_id = $2
 		  AND r.status = $3
 		  AND r.orchestrator_id = ''
+		  AND r.fixed_action = ''
 		  AND r.version < $4
 		  AND r.finished_at >= $5
 		  AND NOT EXISTS (SELECT 1 FROM workflow_runs r2 WHERE r2.retried_from_run_id = r.id)

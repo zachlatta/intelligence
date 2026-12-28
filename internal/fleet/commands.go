@@ -104,6 +104,9 @@ func (r *Registry) EnqueueWithAdmission(ctx context.Context, host, kind string, 
 		case hostclient.DevboxHeaderWipeKind:
 			// destroys the box's disk: only the devbox reconciler queues it (EnqueueTx), at teardown
 			return &BadCommandError{errors.New("devbox_header_wipe is queued only by devbox teardown")}
+		case hostclient.FixedActionKind:
+			// acts on GitHub or the skills library, for a run that was authorized and recorded: only the engine queues it
+			return &BadCommandError{errors.New("fixed_action is queued only by a workflow run's fixed step")}
 		case hostclient.StopRunAgentsKind:
 			// ends processes, on the word of whoever names the run's agents: only the engine does
 			return &BadCommandError{errors.New("stop_run_agents is queued only when a workflow run ends")}

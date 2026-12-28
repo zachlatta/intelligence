@@ -1073,3 +1073,16 @@ func TestServerConfigReadsDevboxPDWIngest(t *testing.T) {
 		}
 	}
 }
+
+func TestFixedActionsSwitch(t *testing.T) {
+	t.Parallel()
+	for v, off := range map[string]bool{"": false, "on": false, "off": true} {
+		c, err := serverConfig(env(map[string]string{"DATABASE_URL": "postgres://owner@db/app", "READONLY_DATABASE_URL": "postgres://reader:pw@db/app", "WORKFLOW_FIXED_ACTIONS": v}))
+		if err != nil || c.FixedActionsOff != off {
+			t.Errorf("WORKFLOW_FIXED_ACTIONS=%q: off %v, %v", v, c.FixedActionsOff, err)
+		}
+	}
+	if _, err := serverConfig(env(map[string]string{"DATABASE_URL": "postgres://owner@db/app", "READONLY_DATABASE_URL": "postgres://reader:pw@db/app", "WORKFLOW_FIXED_ACTIONS": "maybe"})); err == nil {
+		t.Error("WORKFLOW_FIXED_ACTIONS=maybe was taken")
+	}
+}

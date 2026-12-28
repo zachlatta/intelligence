@@ -174,6 +174,8 @@ Server:
 - `WORKFLOW_CONTAINER_RUNTIME`: optional (V2); `on` lets a workflow with `"runtime": "v2"` start
   runs, each in its own run container placed by the pool scheduler (V2 workflow runs); unset or
   `off`, such a run is refused (400) and V1 is untouched. Anything else stops the server.
+- `WORKFLOW_FIXED_ACTIONS`: optional; `off` starts no more fixed actions and lets none act that has not yet
+  ([Fixed actions](workflows.md#fixed-actions)). Unset or `on`, bots may ask for them. Anything else stops the server.
 - `BOT_REPLY_LENGTH_CHECK`: optional; `off` posts every reply of a bot at once. Unset or `on`, one whose part
   in view is too long for the owner is sent back to the bot once (Length of a reply, above). Anything else
   stops the server.

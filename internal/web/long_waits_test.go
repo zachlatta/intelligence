@@ -255,7 +255,6 @@ func TestAnArchivedBotIsNotToldOfALongWait(t *testing.T) {
 	}
 }
 
-// emptiedStore takes every delete.
 type emptiedStore struct{ workflow.BundleStore }
 
 func (emptiedStore) Delete(context.Context, string) error { return nil }

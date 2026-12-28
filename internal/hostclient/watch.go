@@ -24,6 +24,8 @@ type Watcher struct {
 	Train *TrainEndpoint
 	// QueuePlanner plans merge queues' trains (queueplan.go); nil: this host plans none.
 	QueuePlanner *QueuePlanner
+	// FixedActions makes a workflow run's one retry or skill edit (fixed_action.go); nil: this host makes none.
+	FixedActions *FixedActions
 	Dial         func(ctx context.Context) (*paseo.Client, error)
 	RetryEvery   time.Duration // between dial attempts; default 5s
 	ConnectWait  time.Duration // max wait for Paseo to connect before failing a command; default 60s when Run is active

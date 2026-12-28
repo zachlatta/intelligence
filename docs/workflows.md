@@ -2704,6 +2704,82 @@ The routes are `POST /api/workflow-runs/{id}/moves` (`{"move":"landed","by"}` or
 `{"open","owner","by"}`, the run's host key) and `POST /api/live-checks/{id}/close`
 (`{"result","link"}`, any of the account's host keys or a signed-in browser).
 
+#### Fixed actions
+
+One retry of a failed CI job, or one reviewed edit of a shared skill, needs no agent. A bot asks for it
+with its agent session, and it is a run of a workflow that session may launch, on that workflow's host,
+whose one step is fixed (`internal/workflow/fixed_action.go`, `internal/hostclient/fixed_action.go`). No
+project finder, orchestrator, builder, reviewer or worktree starts, and the run takes no place in its
+host's queue.
+
+```sh
+intelligence bot runs action --workflow <id> --input @request.json
+```
+
+`request.json` is one typed request, with a reason. There is no field for a command, a path or a URL:
+
+```json
+{"kind": "ci_retry", "reason": "The runner lost its disk.",
+ "ci": {"repo": "acme/app", "commit": "<40 hex>", "run": 900, "attempt": 1, "job": 2}}
+```
+
+```json
+{"kind": "skill_edit", "reason": "Carried results are no runs.",
+ "skill": {"name": "example-skill", "version": 5,
+           "edits": [{"oldText": "Count every job.", "newText": "Count only jobs that ran."}]}}
+```
+
+The command answers with the run at once. The run's end wakes the bot with what came of it ([Runs wake their bot](bots.md)), so it ends its turn, and neither polls nor does the thing itself meanwhile.
+
+- **In what order.** The run, its record (`workflow_fixed_actions`), its claim (Parallel runs on one
+  deliverable) and the use of the session are written in one transaction, which also queues the host's
+  command `fixed_action`. The host reads the provider with the login it already has (`gh`, `pdw`): no
+  credential passes through the server. If all is as the request says, it asks the server to act
+  (`POST /api/fixed-actions/{run}/grant`), which says yes once for a run, ever, and only then sends one thing.
+- **Who may.** Checked when the bot asks, and again as the host is about to act, against the session the bot
+  has then: the bot is active, its session launches this workflow, and it reaches the target. For a retry the
+  repository is one that the workflow works in, its host reports, and the session's launch repositories allow.
+  For an edit the bot maintains that skill (`skill_maintainers`): being allowed to launch gives nothing
+  over a skill. `intelligence bot maintains <bot> <skill> on|off` says who does (`POST /api/bots/{id}/maintains`):
+  the owner signed in, or an agent approval token that may edit bots, never a bot's own session. A refusal
+  names the bots that do, so that the edit can go to them.
+- **A CI retry** is refused unless the run is of that commit, its latest attempt is the one named and has
+  finished, and that job failed in it (or timed out). A job has one retry in all: one that failed in an earlier
+  attempt and was run again since is refused, whoever ran it again. GitHub also runs again whatever depends on the
+  job; the outcome names those jobs. Its next attempt lists every job under a new id, so a job counts as run
+  again only when its times are new, and the rest as carried over. The run succeeds only if the whole attempt did.
+- **A skill edit** replaces exact text, there exactly once, in the body or the description of the version
+  named. It is refused for another version, a router, or edits that replace more than half of the body. Files,
+  tags, new skills and deletions need an ordinary run. PDW checks the version again as it saves. The host then
+  reads the new version back: its history must name this run, and it must differ from the base by exactly the
+  edit. An edit that changes nothing sends nothing (`unchanged`), and the run succeeds.
+- **Once.** The same request, from any bot and after any restart, answers with the run it has
+  (`workflow_fixed_actions_once`), unless that run ended with nothing sent.
+- **When an answer is lost.** Once a run was let act, only reads follow, whatever happened: the host restarted, the
+  command came twice or expired, or the provider's answer never came. The host looks for the attempt that began
+  after the grant, or the version whose history names the run. If nothing shows what came of it the outcome is
+  `unknown`, the run fails and nothing is sent again. A retry is followed for 6 hours, an edit for 15 minutes.
+- **Off.** `WORKFLOW_FIXED_ACTIONS=off` ([Configuration](configuration-and-deploy.md#configuration)) starts none and lets none act that has not yet. What
+  was sent is followed to its end, every record stays, and ordinary launches go on.
+- **Its run** takes no moves, input, follow-ups or retries (409), and saving its workflow does not start it
+  again. Canceling it before the grant ends it with nothing sent, and frees its claim and the request. After the grant a
+  cancel is refused (409), as it could not take back what was sent: the run keeps its claim, ends by itself within the
+  times above and wakes its bot with the outcome.
+- **Secrets.** A request that holds what looks like one is refused, and what a provider printed is cleaned on the host
+  and again before it is stored.
+
+`workflow_fixed_actions` has one row a run: who asked, in which turn, the session at the request and at the
+grant, the request, the reason, when each thing happened, the provider's receipt and the outcome. For example,
+the last week's, with the time from the request to the grant:
+
+```sql
+SELECT a.requested_at, r.owner_bot_slug, a.kind, a.outcome, a.granted_at - a.requested_at AS to_grant, a.summary
+FROM workflow_fixed_actions a JOIN workflow_runs r ON r.id = a.run_id
+WHERE a.requested_at > now() - interval '7 days' ORDER BY a.requested_at DESC;
+```
+
+A bot whose turn runs in a container cannot ask for one yet: its agent socket does not serve the route.
+
 #### Approved changes and holds
 
 A sign-off approves the change, not the commit of the base branch it sat on. So an approved run whose

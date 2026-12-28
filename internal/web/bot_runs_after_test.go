@@ -121,7 +121,7 @@ func (l *lineUp) end(run, how, why string) {
 // told is what the bot was told of run by Intelligence, each message in order.
 func (l *lineUp) told(run string) []string {
 	l.t.Helper()
-	rows, err := l.d.Owner.Query(l.t.Context(), `SELECT body FROM bot_messages WHERE bot_id = $1 AND origin_class = 'system' AND author = 'intelligence'
+	rows, err := l.d.Owner.Query(l.t.Context(), `SELECT body FROM bot_messages WHERE bot_id = $1 AND origin_class = 'system' AND author IN ('intelligence', 'system:owner-cancel')
 		AND body LIKE '%' || $2 || '%' ORDER BY id`, l.bot, run)
 	if err != nil {
 		l.t.Fatal(err)

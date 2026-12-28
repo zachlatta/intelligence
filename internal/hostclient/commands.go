@@ -267,6 +267,7 @@ type CommandResult struct {
 	BotFiles             *BotFilesResult     `json:"botFiles,omitempty"`        // bot_workspace_collect: what changed (bots.go)
 	Gate                 *BotGateResult      `json:"gate,omitempty"`            // bot_gate_run: the gate's verdict (bots.go)
 	StopRun              *StopRunResult      `json:"stopRun,omitempty"`         // stop_run_agents: what it stopped and left alone
+	FixedAction          *FixedActionResult  `json:"fixedAction,omitempty"`     // fixed_action: what its phase found (fixed_action.go)
 
 	SessionUpload *SessionUploadResult `json:"sessionUpload,omitempty"` // devbox_upload_sessions: how the last upload ended
 
@@ -403,6 +404,8 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		return a, nil
 	case StopRunAgentsKind:
 		return parseStopRunAgents(decode) // stoprun.go
+	case FixedActionKind:
+		return parseFixedAction(decode) // fixed_action.go
 	case SwitchLoginKind:
 		var a SwitchLoginArgs
 		if err := decode(&a); err != nil {
@@ -565,6 +568,13 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			return CommandResult{}, errors.New("devbox_push_branch: empty worktree directory")
 		}
 		return CommandResult{WorkspaceID: a.WorkspaceID}, pushWorktreeBranch(ctx, dir, a.Branch)
+	}
+	if a, ok := parsed.(FixedActionArgs); ok {
+		if w.FixedActions == nil {
+			return CommandResult{}, errors.New("this host runs no fixed actions")
+		}
+		res, err := w.FixedActions.Do(ctx, cmd.ID, a)
+		return CommandResult{FixedAction: &res}, err
 	}
 	if a, ok := parsed.(runner.PlanRequest); ok {
 		plan, err := w.QueuePlanner.plan(ctx, cmd.ID, a) // queueplan.go
@@ -1310,7 +1320,7 @@ func (r *Runner) run(ctx context.Context, cmd Command) CommandUpdate {
 		timeout = 5 * time.Minute
 	}
 	deadline := now().Add(timeout)
-	if cmd.Kind == MergeQueueReleaseKind || (cmd.waitsForTurn() || cmd.Kind == RunContainerGateKind || cmd.Kind == RunContainerLandKind || cmd.Kind == RunContainerVerifyKind || cmd.Kind == RunContainerTrainKind || cmd.Kind == MergeQueuePlanKind) && cmd.ExpiresAt.After(deadline) {
+	if cmd.Kind == MergeQueueReleaseKind || (cmd.waitsForTurn() || cmd.Kind == RunContainerGateKind || cmd.Kind == RunContainerLandKind || cmd.Kind == RunContainerVerifyKind || cmd.Kind == RunContainerTrainKind || cmd.Kind == MergeQueuePlanKind || cmd.Kind == FixedActionKind) && cmd.ExpiresAt.After(deadline) {
 		deadline = cmd.ExpiresAt
 	}
 	if cmd.Kind == RunContainerCreateKind {

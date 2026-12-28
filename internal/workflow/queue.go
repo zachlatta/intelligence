@@ -384,7 +384,7 @@ func loadActiveRuns(ctx context.Context, tx pgx.Tx, host string, now time.Time) 
 	rows, err := tx.Query(ctx, `SELECT r.id::text, r.created_at
 		FROM workflow_runs r LEFT JOIN commands c ON c.id = r.launch_command
 		CROSS JOIN (SELECT $10::timestamptz AS at) clock
-		WHERE r.host = $1
+		WHERE r.host = $1 AND r.fixed_action = ''
 		  AND (r.status NOT IN ($2, $3, $4, $5, $6, $7, $8, $9) OR `+queuedWorkSQL+`)
 		  AND NOT (`+releasedSQL+`)
 		  AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true))
@@ -592,7 +592,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 			JOIN agent_minutes m ON m.host = r.host AND m.agent_id = parked_ids.agent_id AND m.minute = $2
 			WHERE r.status = $6 AND pc.status = 'succeeded'
 		) parked ON true
-		WHERE r.host = $1 AND (r.status NOT IN ($3, $4, $5, $9, $10) OR r.finished_at >= $2)
+		WHERE r.host = $1 AND r.fixed_action = '' AND (r.status NOT IN ($3, $4, $5, $9, $10) OR r.finished_at >= $2)
 		ORDER BY r.created_at, r.id`,
 		host, c.m.At, Failed, Canceled, Succeeded, Waiting, Queued, FindingProject, WaitingDependency, DependencyBlocked, ParkedSignoff, now)
 	if err != nil {

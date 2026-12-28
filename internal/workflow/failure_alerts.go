@@ -96,7 +96,7 @@ func (e *Engine) SendFailureAlerts(ctx context.Context) error {
 			return err
 		}
 		rows, err := tx.Query(ctx, `SELECT a.run_id::text, a.title, a.error, w.name, coalesce(v.definition->>'trigger', ''),
-			r.orchestrator_id = '' AND r.project_agent_id = ''
+			r.orchestrator_id = '' AND r.project_agent_id = '' AND r.fixed_action = ''
 			FROM workflow_run_failure_alerts a
 			JOIN workflow_runs r ON r.id = a.run_id
 			JOIN workflows w ON w.id = a.workflow_id

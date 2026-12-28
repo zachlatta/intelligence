@@ -206,6 +206,9 @@ type serverSettings struct {
 	// WORKFLOW_CONTAINER_RUNTIME=on lets a workflow with runtime v2 start runs, each in its own run
 	// container placed by the pool scheduler; unset or off, such a run is refused (V1 is untouched).
 	WorkflowContainerRuntime bool
+	// WORKFLOW_FIXED_ACTIONS (default on; "off"): whether a bot may have one CI retry or one skill edit made by a
+	// run with no agent. Off, none starts and none acts that has not yet; what was sent is still followed.
+	FixedActionsOff bool
 	// BOT_REPLY_LENGTH_CHECK=off posts every reply of a bot at once; unset or on, one to the owner that is
 	// too long is sent back to the bot once.
 	BotReplyWords int
@@ -333,6 +336,13 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 		c.WorkflowContainerRuntime = true
 	default:
 		return c, fmt.Errorf("WORKFLOW_CONTAINER_RUNTIME=%q: want on or off", v)
+	}
+	switch v := strings.TrimSpace(getenv("WORKFLOW_FIXED_ACTIONS")); v {
+	case "", "on":
+	case "off":
+		c.FixedActionsOff = true
+	default:
+		return c, fmt.Errorf("WORKFLOW_FIXED_ACTIONS=%q: want on or off", v)
 	}
 	switch v := strings.TrimSpace(getenv("BOT_REPLY_LENGTH_CHECK")); v {
 	case "", "on":
@@ -807,7 +817,7 @@ func serve(ctx context.Context) error {
 		OutlinerURL: c.OutlinerURL, PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 		HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
 		BrokerEndpoints:          subbroker.DefaultEndpoints(os.Getenv),
-		WorkflowContainerRuntime: c.WorkflowContainerRuntime, BotReplyWords: c.BotReplyWords, BotAskChecks: c.BotAskChecks, HostMonitoringOrder: c.HostMonitoringOrder,
+		WorkflowContainerRuntime: c.WorkflowContainerRuntime, FixedActionsOff: c.FixedActionsOff, BotReplyWords: c.BotReplyWords, BotAskChecks: c.BotAskChecks, HostMonitoringOrder: c.HostMonitoringOrder,
 		DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
 		DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
 		DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW, DevboxPDWIngest: c.DevboxPDWIngest,
@@ -1261,6 +1271,9 @@ func runHost(ctx context.Context) error {
 		b.Watcher.QueuePlanner = &hostclient.QueuePlanner{Dir: filepath.Join(home, ".local", "state", "intelligence-merge-queue"),
 			BundleURL: hostclient.PlanBundleURL(nil, c.Server, b.Link.Keys.Key)}
 	}
+	// fixed_action: one retry or skill edit of a workflow run, with this user's own gh and pdw
+	b.Watcher.FixedActions = &hostclient.FixedActions{Exec: hostclient.ProviderExec,
+		Grant: hostclient.FixedActionGrant(nil, c.Server, b.Link.Keys.Key)}
 	members := hostclient.ReleaseMemberOptions{Dir: b.Watcher.WorkspaceDir}
 	// HOST_RUNNER=on: this host runs V2 run containers (run_container_* commands)
 	if c.Runner != nil {

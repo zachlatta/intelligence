@@ -99,6 +99,9 @@ type Engine struct {
 	// SignoffClassifier is the independent half of a V2 run's risk sign-off policy (signoff.go); nil
 	// is signoff.ContentClassifier.
 	SignoffClassifier signoff.Classifier
+	// FixedActionsOff (WORKFLOW_FIXED_ACTIONS=off) starts no more fixed actions and lets none act that has not
+	// yet; what was let act is followed to its end (fixed_action.go).
+	FixedActionsOff bool
 	// BotProposals validates, applies, undoes and checks freshness of bot lifecycle proposals
 	// (bot_create, bot_update, bot_delete, bot_unarchive). Implemented by *bot.Store and wired by the web server.
 	BotProposals BotProposalHandler
@@ -656,12 +659,13 @@ type run struct {
 	EstimatedMemory                              int64
 	EstimatedMemorySource                        string // where EstimatedMemory came from, for queue reasons
 	ProjectSelected                              bool
-	StartedByHand                                bool  // Start now: it bypasses its host's queue until it has started
-	HostChosen                                   bool  // started on a host other than its workflow's: its retries stay there
-	HostAuto                                     bool  // host "auto": the queue places it on any eligible host with room
-	WithoutEnvironment                           bool  // a V2 run started without its repository's environment
-	HostNamed                                    *bool // whether someone named Host (host_named); nil when unknown
-	Scheduled                                    bool  // a schedule started it (schedule_id)
+	StartedByHand                                bool   // Start now: it bypasses its host's queue until it has started
+	HostChosen                                   bool   // started on a host other than its workflow's: its retries stay there
+	HostAuto                                     bool   // host "auto": the queue places it on any eligible host with room
+	FixedAction                                  string // a run that starts no agent (fixed_action.go): its kind, else ""
+	WithoutEnvironment                           bool   // a V2 run started without its repository's environment
+	HostNamed                                    *bool  // whether someone named Host (host_named); nil when unknown
+	Scheduled                                    bool   // a schedule started it (schedule_id)
 	AnswerExpected                               bool
 	Name                                         string
 	Priority                                     string // the effective priority snapshotted at creation: normal or immediate
@@ -698,7 +702,7 @@ const runSelect = `SELECT r.id::text, r.host, r.title, r.task_summary, r.input, 
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
 	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime,
-	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.orchestrator_model_group, r.schedule_id IS NOT NULL, r.without_environment, ` + runWaitsSQL + `, r.orchestrator_recovery
+	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.orchestrator_model_group, r.schedule_id IS NOT NULL, r.without_environment, r.fixed_action, ` + runWaitsSQL + `, r.orchestrator_recovery
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
@@ -708,7 +712,7 @@ func scanRun(row pgx.Row) (run, error) {
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.TaskSummary, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
 		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime,
-		&ov.Provider, &ov.Model, &ov.Thinking, &r.HostNamed, &ov.Group, &r.Scheduled, &r.WithoutEnvironment, &r.Waits, &r.Recovery)
+		&ov.Provider, &ov.Model, &ov.Thinking, &r.HostNamed, &ov.Group, &r.Scheduled, &r.WithoutEnvironment, &r.FixedAction, &r.Waits, &r.Recovery)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -1670,6 +1674,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		e.reconcileDevboxReturnsBestEffort(ctx) // devbox_return.go: a run may wait for this push to go home
 		return nil
 	}
+	if c.Kind == hostclient.FixedActionKind {
+		return e.fixedActionCommandUpdated(ctx, c, res) // fixed_action.go
+	}
 	if c.Kind == hostclient.StopRunAgentsKind {
 		return e.runAgentsStopped(ctx, c, res) // stop_agents.go
 	}
@@ -1943,6 +1950,9 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		}
 		if r.Host != host {
 			return ErrNotFound
+		}
+		if err := r.notFixed(); err != nil {
+			return err
 		}
 		if err := r.checkMoveWriter(ctx, tx, m.Move); err != nil {
 			return err
@@ -3366,6 +3376,9 @@ func (e *Engine) messageLocked(ctx context.Context, tx pgx.Tx, r run, what, text
 	if err := agenttext.Validate(what + "\n" + text); err != nil {
 		return bad("%s", err)
 	}
+	if err := r.notFixed(); err != nil {
+		return err
+	}
 	switch r.Status {
 	case Succeeded, Failed, Canceled:
 		return conflict("the run is over (%s)", r.Status)
@@ -3454,6 +3467,9 @@ func (e *Engine) AddInput(ctx context.Context, account int64, runID, text string
 func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r run, text string) error {
 	if err := agenttext.Validate(text); err != nil {
 		return bad("%s", err)
+	}
+	if err := r.notFixed(); err != nil {
+		return err
 	}
 	if r.Status == Waiting || r.Status == ParkedSignoff {
 		return conflict("the orchestrator is asking you a question; use the reply box")
@@ -3696,6 +3712,9 @@ func (e *Engine) cancelRunTx(ctx context.Context, tx pgx.Tx, r run, reason strin
 	switch r.Status {
 	case Succeeded, Failed, Canceled:
 		return conflict("this run is already over (%s)", r.Status)
+	}
+	if err := e.cancelFixedAction(ctx, tx, r); err != nil {
+		return err
 	}
 	// A container run's agents go with its container (below).
 	if err := e.stopRunAgents(ctx, tx, r, ""); err != nil {

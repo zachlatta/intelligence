@@ -1443,6 +1443,8 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `GET /api/bot-turns/{id}/peer-page` (`?bot=&path=`), `POST` `{"bot", "path"}` | the turn's host, for a bot let into Channels (403 otherwise) | 200 a `pages/*.md` of another bot of the account; 403 for any other file of it |
 | `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?, "hold"?}` | the turn's host | approve, deny, reply, input, escalate (send its ask or sign-off to the owner, `text` saying why) or cancel (with `launch`, only for runs this bot owns, see [Dropped runs](hosts-and-scheduling.md#dropped-runs)) on a run (id or prefix) with its bot's live session (401 without one) |
 | `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?, "dependsOn"?, "dependencyCondition"?, "separateJob"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry; 409 when another turn of the bot has the same request, unless `separateJob`: Agent sessions, below), or line it up after other runs (`dependsOn`, ids or prefixes: Agent sessions, below) |
+| `POST /api/bot-turns/{id}/workflows/{workflow}/actions` `{"kind", "reason", "ci" or "skill"}` | the turn's host | ask for one CI retry or skill edit as a run with no agent, with its bot's live session (201, or 200 with the run the same request has; [Fixed actions](workflows.md#fixed-actions)) |
+| `POST /api/bots/{id}/maintains` `{"skill", "maintains"}` | the owner, or an agent token with `bot_edit` | say whether the bot may edit that shared skill with a fixed action |
 
 **Pages** (`internal/web/bots_next.go`, `bots_next.html`, `ts/bots_next.tsx`, `ts/bots_next/`,
 `ts/bots_next.css`): one React app at every address below, read through the account's read-only
@@ -2181,6 +2183,8 @@ grants, across turns, with no token to keep:
   When the run before it does not succeed, the run is `dependency_blocked` for good, and its bot is
   told once, in the thread that launched it (`tellBotBlockedTx`, in the transaction that blocks it), why, that it can launch the work anew or cancel the run, and
   that runs lined up after it keep waiting until it is started or canceled; the owner is alerted as for any blocked run.
+- **One retry or one skill edit.** `intelligence bot runs action --workflow <id> --input @<file>` instead of a
+  launch, and instead of doing it in the turn: [Fixed actions](workflows.md#fixed-actions).
 - **One job for one request** (`internal/workflow/one_job.go`). A launch answers with what the bot launched and gave
   input to in the last 30 minutes and which other turns of it are at work. When another turn of the bot launched, gave input or
   is at work on the same request (the same turn of another bot sent both, or both work for or were shown the same message), it is a 409

@@ -164,7 +164,8 @@ func EndedRuns(ctx context.Context, q Querier, account int64, day string) ([]End
 	if err != nil {
 		return nil, err
 	}
-	rows, err := q.Query(ctx, `SELECT r.id::text, r.title, r.task_summary, r.status, r.error, r.orchestrator_id = '' AND r.project_agent_id = '',
+	rows, err := q.Query(ctx, `SELECT r.id::text, r.title, r.task_summary, r.status, r.error, r.orchestrator_id = '' AND r.project_agent_id = '' AND r.fixed_action = '',
+			r.fixed_action <> '',
 			w.deleted_at IS NOT NULL,
 			coalesce(r.id=ANY(d.dropped_run_ids),false) AS dropped, d.dropped_run_ids IS NULL,
 			coalesce(c.dropped_because,c.text, ''), c.step IS NOT NULL, coalesce(c.caller->>'kind', ''), coalesce(k.name, ''), c.agent_token_id IS NOT NULL, coalesce(b.name, ''), coalesce(c.actor_agent_id, ''),
@@ -185,12 +186,13 @@ func EndedRuns(ctx context.Context, q Querier, account int64, day string) ([]End
 		EndedRun
 		status, errText     string
 		nothingRan, deleted bool
+		fixed               bool // a fixed action, which is not retried
 		c                   canceledBy
 	}
 	found, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (ended, error) {
 		var r ended
 		var title, summary string
-		err := row.Scan(&r.ID, &title, &summary, &r.status, &r.errText, &r.nothingRan, &r.deleted,
+		err := row.Scan(&r.ID, &title, &summary, &r.status, &r.errText, &r.nothingRan, &r.fixed, &r.deleted,
 			&r.Dropped, &r.Legacy, &r.c.text, &r.c.byOrchestrator, &r.c.caller, &r.c.apiKey, &r.c.agentToken, &r.c.bot, &r.c.agent, &r.c.agentTitle)
 		h := handoffs[r.ID].next
 		r.ReplacedBy, r.ReplacedByTitle, r.FinishedIn = h.id, h.title, h.finishedIn
@@ -228,7 +230,9 @@ func EndedRuns(ctx context.Context, q Querier, account int64, day string) ([]End
 			r.Why = webpush.PlainTitle(upperFirst(r.Why))
 			r.Again = "To run it again, open it and tap Retry."
 		}
-		if r.deleted {
+		if r.fixed {
+			r.Again = ""
+		} else if r.deleted {
 			r.Again = "Its workflow was deleted, so it cannot be run again."
 		}
 		if !r.Dropped && (!r.Legacy || r.ReplacedBy != "") {

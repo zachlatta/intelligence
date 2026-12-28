@@ -88,6 +88,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       Brings an archived (deleted) bot back as it was: its chat, files, settings, status and routines. Not its
       goals and access. Name it by its id, or by its slug when only one archived bot had it. --slug gives it
       a new one, for when a live bot has its own.
+  intelligence bot maintains <bot> <shared skill> on|off      whether it may edit that skill with runs action   (needs bot_edit)
   intelligence bot reflect <bot>      have it reflect now, also with --reflect=false       (needs input or bot_edit)
   intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>] [--urgent] [--no-answer]   (needs launch or input)
       From one bot to another, the answer comes back to the thread that asked by itself, once: --no-answer
@@ -236,6 +237,12 @@ approval link, and once they approve it every later turn of this bot manages run
       It says what you launched and gave input to in the last 30 minutes, and which other turns of yours are at work.
       When another turn of yours did so, or is at work, for the same request (one turn of a bot sent both, or both come
       from one message), no run starts (exit 1) unless you say with --separate-job that this is another job.
+  intelligence bot runs action --turn <id> --workflow <id> --input @<file>|-
+      One retry of a failed CI job, or one reviewed edit of a shared skill you maintain, as a run with no agent: use it
+      instead of doing either in your turn. It answers at once, checks, acts once and wakes you with what came of it.
+      The same request again is the same run. The file is one of:
+        {"kind": "ci_retry", "reason": "<why>", "ci": {"repo": "acme/app", "commit": "<40 hex>", "run": <run id>, "attempt": 1, "job": <failed job id>}}
+        {"kind": "skill_edit", "reason": "<why>", "skill": {"name": "example-skill", "version": 5, "edits": [{"oldText": "<exact>", "newText": "<exact>"}]}}
   intelligence bot queue remove|undo --turn <id> --run <id or prefix> [--why <text>|@<file>|-]
       Takes the change of a run of this bot's own out of its repository's merge queue, or puts it back (/queue).
   intelligence bot queue first --turn <id> --run <id or prefix>          put a change first
@@ -320,6 +327,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
+	if cmd == "maintains" || cmd == "runs" && len(rest) > 0 && rest[0] == "action" {
+		return fixedActionCLI(c, cmd, rest, inContainer, stdin, usage)
+	}
 	if cmd == "comms" || cmd == "page" {
 		return botCommsCLI(c, cmd, rest, inContainer, stdin, usage)
 	}
@@ -1169,7 +1179,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			}
 			return c.print(c.retrying(p, "", key, workflow.AgentTokenLaunchRequest{Input: in, Repo: *repo, DependsOn: after, DependencyCondition: *afterCondition, SeparateJob: *separateJob}))
 		}
-		return usage(fmt.Errorf("runs %q: want approve, deny, reply, input, escalate, cancel or launch", sub))
+		return usage(fmt.Errorf("runs %q: want approve, deny, reply, input, escalate, cancel, launch or action", sub))
 	case "queue":
 		reasonText, err := readText("--why", *why)
 		if err != nil {
