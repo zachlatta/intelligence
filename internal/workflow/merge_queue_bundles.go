@@ -100,7 +100,7 @@ func (e *Engine) StartChangeBundle(ctx context.Context, account int64, host, run
 			if err := tx.QueryRow(ctx, `SELECT coalesce(max(origin_url), '') FROM host_repositories WHERE host = $1 AND directory = $2`, r.Host, r.Repo).Scan(&origin); err != nil {
 				return "", err
 			}
-			repo, ok := remoteKey(origin)
+			repo, ok := RemoteKey(origin)
 			if !ok {
 				return "", conflict("this run's repository has no address the merge queue knows it by")
 			}

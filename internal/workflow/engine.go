@@ -1892,6 +1892,9 @@ type Move struct {
 	// land: how a V1 run's rebased commit stands against the approved change, read by the CLI in its
 	// worktree (land_rule.go)
 	Check *runner.LandCheck `json:"check,omitempty"`
+	// ask at a sign-off step: the release tag its approval is for, instead of a change. land: that tag as
+	// the CLI read it, with its proof or its result (land_tag.go)
+	Tag *ReleaseTag `json:"tag,omitempty"`
 	// land: the test command for a repository that declares no checks, which the CLI runs
 	Test string `json:"-"`
 }
@@ -1919,7 +1922,10 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	if !uuidRe.MatchString(runID) {
 		return "", ErrNotFound
 	}
-	if e.releasesBound() && (m.Train || m.Move == "land" || m.Move == "landed") {
+	if m.Tag != nil && (m.Train || (m.Move != "ask" && m.Move != "land")) {
+		return "", bad("a release tag goes with ask at a sign-off step, or with land, and never with a train.")
+	}
+	if e.releasesBound() && (m.Train || (m.Move == "land" && m.Tag == nil) || m.Move == "landed") {
 		sampled, err := e.sampleMove(ctx, host, runID, m.Train)
 		if err != nil {
 			return "", err
@@ -2575,6 +2581,10 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			// The reply never reached this orchestrator: the ask it is repeating is answered.
 			return answeredAskMessageFor(lost) + redelivery(lost), e.carried(ctx, tx, r, lost, "ask", nil)
 		}
+		tagLanding, tagShown, err := e.checkTagAsk(ctx, tx, r, m)
+		if err != nil {
+			return "", err
+		}
 		if err := e.recordSolo(ctx, tx, r, m); err != nil {
 			return "", err
 		}
@@ -2605,11 +2615,15 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			// This ask replaces the open ask ahead: it carries its question and its secret fields.
 			note += fmt.Sprintf("\n\n---\n\n**Still open, asked earlier for step %d (%s):**\n\n%s", ahead.Step+1, r.Def.Steps[ahead.Step].Title, ahead.Note)
 		}
+		note += tagShown
 		askEventID, err := e.eventID(ctx, tx, r, "ask", ptr(r.Step), nil, note)
 		if err != nil {
 			return "", err
 		}
 		if err := e.recordAskedChange(ctx, tx, r, askEventID, m.Change); err != nil {
+			return "", err
+		}
+		if err := e.recordTagAsk(ctx, tx, r, askEventID, m.Tag, tagLanding); err != nil {
 			return "", err
 		}
 		askBlocked := strings.ToLower(strings.TrimSpace(m.BlockedBy))
@@ -2973,6 +2987,11 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	}
 	if tok.Deny && strings.TrimSpace(text) == "" {
 		text = "Denied"
+	}
+	if approve {
+		if err := checkTagApproval(ctx, tx, r, text); err != nil {
+			return err
+		}
 	}
 	if err := agenttext.Validate(text); err != nil {
 		return bad("%s", err)

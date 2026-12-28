@@ -557,6 +557,8 @@ The hierarchy is hosts > workspaces > agents:
 - Approved changes and holds: `signoff_changes` (what each sign-off ask showed, its approval and its
   hold), `land_checks` (each commit about to land against the approved change) and the view
   `land_approvals` (the approval each run lands on).
+- Release tags: `release_tag_requests` (each ask to publish a gateway release tag at a landed commit,
+  what was reviewed, its single-use approval, the one push it allowed and the receipt read back).
 - The merge queue: the view `repo_merge_queue` (each signed change now: its train, or why it stays
   out), `repo_merge_trains`, `repo_merge_train_items` and `repo_merge_train_steps` (the plans),
   `repo_queue_settings`, `repo_queue_items`, `repo_queue_events` and `repo_change_bundles` (Merge queue,

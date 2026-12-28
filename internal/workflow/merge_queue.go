@@ -300,7 +300,7 @@ func (e *Engine) queueHost(ctx context.Context, tx pgx.Tx, k queueRepo) (host, r
 		if err := rows.Scan(&h, &url); err != nil {
 			return "", "", err
 		}
-		if key, ok := remoteKey(url); ok && key == k.repo && host == "" {
+		if key, ok := RemoteKey(url); ok && key == k.repo && host == "" {
 			host, remote = h, url
 		}
 	}

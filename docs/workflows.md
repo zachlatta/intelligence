@@ -2965,6 +2965,85 @@ approval each run lands on now). Whether an approved run still went back:
 SELECT outcome, why, count(*) FROM land_checks GROUP BY 1, 2 ORDER BY 3 DESC;
 ```
 
+#### Release tags
+
+A V1 run on this repository can publish one annotated `gateway-v<N>` tag
+at a commit that already landed on `main`. It cannot push a branch, publish another tag, push to
+another repository, or move, overwrite or delete a tag.
+[Gateway deployment](../deploy/gateway/README.md#the-pinned-tag) is a separate step.
+`internal/workflow/land_tag.go` decides, `internal/cli/land_tag_cli.go` reads the host's side and
+`internal/runner/landtag.go` holds the Git commands.
+
+- **The approval is its own.** The sign-off step's approval of a change never publishes a tag, and the
+  approval of a tag never lands a branch: `land` refuses each for the other. Nor does a note, a dry run, a
+  plain reply or an approval of another repository's run count. The tag's approval is a
+  `release_tag_requests` row, bound to that run, the repository, the tag's name, the whole commit id, the
+  `main` and live commits that were reviewed, and each commit of `main` past the tagged one.
+- **1. Ask**, at the sign-off step, in the run's worktree:
+
+  ```sh
+  intelligence workflow ask --run <id> --note <file> --tag gateway-v7 --target <commit> \
+    --reviewed-main <commit> --reviewed-live <commit> --intervening <commit>
+  ```
+
+  `--intervening` names each commit that `main` has and the target does not (repeat it, or separate
+  with commas; none when `main` is the target). The CLI makes every check of step 3 but the dry run
+  first. The server puts its own list of what is asked under the note, so the approver sees the exact
+  tag and commits whatever the note says.
+- **2. Approve**, with the powers that approve any sign-off: Approve sign-off, or an agent approval token
+  with `approve`. The approval has to show that it is for the tag. The inline MCP Apps sign-off panel sends
+  the id of the ask it shows (in its `version`, which `DecideSignoffInline` checks), and that is enough.
+  The run page's Approve button sends no `askEventId`, nor does a token, so there the text has to name the
+  tag: type `Publish gateway-v7`. Without that the approval is refused, on purpose. It takes no hold. It
+  stands until the run asks again, goes back or is denied.
+- **3. Publish**, at the step with the id `land`: `intelligence workflow land --run <id> --tag gateway-v7`.
+  It refuses, with nothing pushed and the approval still good, unless all of these hold:
+  - origin, for reads and pushes, is this repository alone, and the run is on it;
+  - the target is on origin's `main`, and a checked landing of that very commit is recorded
+    with no `land_unchecked` event that names it. A V1 run's is a `land_checks` row with its `landed`
+    report. The land service's or the merge queue's is a `landed` `repo_land_requests` row with `pushed`
+    true (not NULL, which means not known). A commit whose deployment failed its checks, or is still being
+    verified, is refused (`repo_deploy_verifications`; the queue marks the request `failed`);
+  - each CI check that the target's `.intelligence/release.json` names, and every other that ran, passed
+    on that commit;
+  - no tag of the name is here or on origin, and no earlier push of it may have arrived;
+  - `main` and the healthy live server (`/healthz`, and the server's own version) are at the reviewed
+    commits, live has the target, and the commits past the target are exactly those named;
+  - no branch land of the repository is under way;
+  - a dry run of the push names `refs/tags/<tag>` as new, and nothing else. The checkout's `pre-push` hook
+    runs, for the dry run and the push: it can refuse, and what it prints is not taken for Git's answer.
+- **One push.** The server then uses the approval up (`dispatched`). The CLI looks at `main`, live and the
+  tag once more, and pushes the one tag object to the one ref, without force. A tag that someone else made
+  meanwhile makes the remote refuse the push, and stays as it is. `main` can still move in the instant
+  between that look and the push: the tag is then at the approved commit all the same.
+- **The receipt.** It reads origin again. `published` means that origin has that very annotated tag object
+  and that it peels to the target. `rejected`: the remote refused the push. `not_sent`: the last look found
+  a difference. `mismatch`: another object is there. `unknown`: the push may have arrived. Only
+  `published` exits 0. None of them gives the approval back.
+- **Never pushed twice.** With `dispatched` or `unknown`, `land --tag` only reads origin, and records
+  `published` if the tag is there. A name whose push may have arrived is not used again: ask for
+  the next `gateway-v<N>`.
+- **A run with no commit of its own** goes through its workflow's steps like any other, and is the usual
+  way to release a commit that another run landed:
+  1. In the work step it reviews the release: the target, `main`, live and the commits between. It
+     changes no file.
+  2. At the sign-off step it asks with `--tag`, and is approved for the tag.
+  3. A public repository check has no outgoing commit to read (`git log origin/main..HEAD` is empty). It
+     checks that the target is on the public `main`, and passes with `next`. As at any V1 gate, that keeps
+     the checkout's commit, here `main`'s, in `workflow_run_gate_heads`.
+  4. At the `land` step it runs `land --tag`. It runs neither `checks` nor `land` without `--tag`, and
+     pushes no branch.
+  5. `next` (or `done`) then finishes the run. The finish rule finds no commit that `main` lacks and no
+     recorded landing, so it needs no `landed` report and no live check. `landed --nothing '<why>'` is
+     accepted, and not needed. `landed --range` would be wrong: nothing went to a branch.
+- **What the server takes from the host.** As for a branch land, Git and CI are read by the run's host, with
+  its key. The server checks for itself the approval, the run's repository, the recorded landing and
+  the live version.
+
+```sql
+SELECT tag, target_sha, state, tag_object, remote_target, detail FROM release_tag_requests ORDER BY id DESC;
+```
+
 #### Merge queue
 
 Signed changes that merge cleanly can go live together, as a train: one test run, one push and one

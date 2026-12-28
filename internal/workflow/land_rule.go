@@ -131,6 +131,9 @@ func (e *Engine) landV1(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	if err := checkSignoffStands(ctx, tx, r.ID); err != nil {
 		return "", err
 	}
+	if err := refuseBranchOnTag(ctx, tx, r); err != nil {
+		return "", err
+	}
 	k, err := e.workerRepo(ctx, tx, r)
 	if err != nil {
 		return "", err

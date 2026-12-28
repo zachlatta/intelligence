@@ -346,6 +346,9 @@ func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 	if m.Train {
 		return "", conflict("A train requires an explicit handover.")
 	}
+	if m.Tag != nil {
+		return e.landTag(ctx, tx, r, m)
+	}
 	if msg, status, err := trainStanding(ctx, tx, r); status != "" || err != nil {
 		return msg, err
 	}

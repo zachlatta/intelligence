@@ -188,9 +188,9 @@ func stepRules(d Definition, i int, v Vars) string {
 	return rules
 }
 
-// remoteKey is a git remote's repository as the land service names it (landRepoKey): https, ssh
+// RemoteKey is a git remote's repository as the land service names it (landRepoKey): https, ssh
 // and scp-like remotes of one repository are one.
-func remoteKey(remote string) (string, bool) {
+func RemoteKey(remote string) (string, bool) {
 	remote = strings.TrimSpace(remote)
 	if remote == "" {
 		return "", false
@@ -216,10 +216,10 @@ func remoteKey(remote string) (string, bool) {
 // as the runs of one repository are found by, and how to show it. A V2 run's repo is its URL; a
 // V1 run's is a checkout, known by its origin, or else by its host and directory.
 func repoIdentity(repo, host, origin string) (key, shown string) {
-	if k, ok := remoteKey(origin); ok {
+	if k, ok := RemoteKey(origin); ok {
 		return k, k
 	}
-	if k, ok := remoteKey(repo); ok {
+	if k, ok := RemoteKey(repo); ok {
 		return k, k
 	}
 	dir := path.Clean(repo)
@@ -478,6 +478,9 @@ func (e *Engine) landed(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 // reportText is the text a move's land report, base check, change and land check carry, which MoveRun validates.
 func reportText(m Move) string {
 	parts := []string{m.By, m.Nothing}
+	if m.Tag != nil {
+		parts = append(parts, m.Tag.text()...)
+	}
 	if m.Finish != nil {
 		parts = append(parts, m.Finish.Error, m.Finish.BaseRef)
 	}

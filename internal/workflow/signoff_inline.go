@@ -342,7 +342,7 @@ func (e *Engine) DecideSignoffInline(ctx context.Context, account int64, actor, 
 		if s.SecretsElsewhere {
 			return ErrSignoffSecretsElsewhere
 		}
-		if err := e.answerSignoffTx(ctx, tx, account, actor, runID, s, d, text); err != nil {
+		if err := e.answerSignoffTx(withTagAskShown(ctx, s.AskEventID), tx, account, actor, runID, s, d, text); err != nil {
 			return err
 		}
 		outcome := map[string]string{SignoffInlineApprove: "approved", SignoffInlineReply: "replied"}[action]

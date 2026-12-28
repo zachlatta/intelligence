@@ -12,8 +12,9 @@ server, run as a **separate Coolify resource** so the two deploy on their own sc
 It answers `GET /healthz` and serves the Anthropic and OpenAI (Codex) reverse proxies
 (`/anthropic/*` and `/openai/*`, with run-token checks) and the secret-injection routes (`/pdw/`,
 `/git/<owner>/<repo>`, `/secrets/<name>/`, also under the host names `pdw.internal`,
-`git.internal` and `secrets.internal`; the main README's Agent API gateway section) on its HTTP
-port and the CONNECT egress proxy (the same token, in `Proxy-Authorization`) on its proxy port,
+`git.internal` and `secrets.internal`, see
+[Agent API gateway](../../docs/runtime-and-security.md#agent-api-gateway-v2)) on its HTTP port
+and the CONNECT egress proxy (the same token, in `Proxy-Authorization`) on its proxy port,
 and drains both on SIGTERM (WebSocket sessions included). Codex's Responses over WebSocket is
 relayed only with `-websockets` (off by default). With `INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY`
 it also serves T3 Code's CLIProxyAPI hub routes (`/v0/management/`) on the HTTP port, so T3 Code
@@ -34,11 +35,29 @@ deployment.
 
 ### The pinned tag
 
-The resource builds only the commit a `gateway-v<N>` tag names. The tag moves only when the
+The resource builds only the commit a `gateway-v<N>` tag names. A new tag is made only when the
 gateway itself changes (`internal/gateway`, this directory, or what they depend on), so pushes to
-`main` leave it alone. To release a gateway change once it is on `main`:
+`main` leave it alone. A published tag is never moved. To release a gateway change once it is on
+`main`, CI has passed on it and the server that has it is live:
 
-1. Tag the commit: `git tag gateway-v<N+1> <commit>` and push the tag.
+1. Publish an annotated `gateway-v<N+1>` tag at that landed commit from a workflow run: ask for its own
+   approval with `intelligence workflow ask --tag`, then `intelligence workflow land --tag`
+   (see [Release tags](../../docs/workflows.md#release-tags)). Branch approval covers only the branch.
+   Publishing the tag leaves the running gateway unchanged.
+   The run needs no commit of its own. From its worktree, one step of its workflow after the other:
+
+   ```sh
+   # The sign-off step: ask for the tag, and wait for its approval. On the run page, the approver
+   # types "Publish gateway-v7" and presses Approve; without that text it is refused
+   intelligence workflow ask --run <id> --note release.md --tag gateway-v7 --target <landed commit> \
+     --reviewed-main <main's commit> --reviewed-live <live commit> --intervening <each commit of main after it>
+   intelligence workflow next --run <id> --summary 'gateway-v7 approved'
+   # The public repository check: there is no outgoing commit
+   intelligence workflow next --run <id> --summary 'no outgoing commit; the target is on public main'
+   # The land step: publish, then finish. There is no landing to report and no live check to record
+   intelligence workflow land --run <id> --tag gateway-v7
+   intelligence workflow next --run <id> --summary 'published gateway-v7'
+   ```
 2. Point the resource's Git ref (or commit) at the new tag and deploy it.
 3. Watch the old container drain: it logs `draining` at SIGTERM and `drained` when the last
    request in flight finishes.
@@ -52,8 +71,9 @@ from `main` never carries it, for V1 hosts in gateway mode and V2 runs alike, si
 providers through this one resource. Until the release, the running gateway behaves as its tag did.
 
 - **Prompt cache writes by lifetime.** The gateway records how much of a Claude response's cache write
-  is kept for 5 minutes and how much for an hour (`cache_write_5m_tokens`, `cache_write_1h_tokens`;
-  main README, Prompt cache lifetimes). Deploy the server first, since its migration adds the
+  is kept for 5 minutes and how much for an hour (`cache_write_5m_tokens`, `cache_write_1h_tokens`).
+  See Prompt cache lifetimes in [Agent API gateway](../../docs/runtime-and-security.md#agent-api-gateway-v2).
+  Deploy the server first, since its migration adds the
   columns, then release as above. A gateway released before this leaves both 0; the sessions get
   their lifetimes either way.
 - **Codex streams without an event-stream media type.** The gateway reads the usage of a
@@ -67,7 +87,8 @@ providers through this one resource. Until the release, the running gateway beha
   it 403, so the search fails. Release it as above; nothing else changes.
 - **Antigravity's models and quota groups.** A 429 to an Antigravity generation holds only that
   model on the login, and its quota group only while the meter shows the group used up
-  (`gateway_login_holds`; main README, Antigravity's models and quota groups). Deploy the server
+  (`gateway_login_holds`, see Antigravity's models and quota groups in
+  [Agent API gateway](../../docs/runtime-and-security.md#agent-api-gateway-v2)). Deploy the server
   first, since its migration adds the table and the view the gateway reads, then release as above. A
   gateway released before this ignores both and goes on cooling the whole login, which newer ones
   honour, so old and new may run together. A new gateway that meets a database without them serves
@@ -156,7 +177,8 @@ a volume at the spool directory to keep spooled records across a restart.
 
 `INTELLIGENCE_GATEWAY_CA` is the **path** inside the container to the gateway's CA certificate and
 key (PEM, one file), which the CONNECT proxy uses to intercept TLS for antigravity's hard-coded
-Google hosts (README, Agent API gateway). Generate the CA outside this repository and mount it from
+Google hosts (see [Agent API gateway](../../docs/runtime-and-security.md#agent-api-gateway-v2)).
+Generate the CA outside this repository and mount it from
 Coolify's secret storage; the CA, its key and its path's contents are never committed. The gateway
 reads it once at start and refuses to start if it is missing, unparsable, not a CA or not matched by
 its key; unset, it intercepts nothing. Only V2 run containers trust its certificate (never hosts).
@@ -167,9 +189,10 @@ hash in Postgres, so no `INTELLIGENCE_RUN_TOKEN_KEY` exists to set or leak.
 ## Canary on a V1 host
 
 The first traffic is one V1 host's agents (V2 roadmap T1.7), in **gateway mode**
-(`HOST_GATEWAY_URL` and the other `HOST_GATEWAY_` variables; the main README's host
-Configuration): the host client mints a host-scoped gateway token with its own key, keeps it in
-memory, and serves a loopback relay that adds it. New agents on the host get the relay as their
+(`HOST_GATEWAY_URL` and the other `HOST_GATEWAY_` variables in
+[Configuration](../../docs/configuration-and-deploy.md#configuration)). The host client mints a
+host-scoped gateway token with its own key, keeps it in memory, and serves a loopback relay that
+adds it. New agents on the host get the relay as their
 CONNECT proxy and as Claude Code's `ANTHROPIC_BASE_URL` (`/anthropic`), with a placeholder
 credential, so providers see the gateway's network and Claude turns use the broker's logins
 through the gateway. Every other host is unchanged: gateway mode is off unless its variable is set.
@@ -195,7 +218,8 @@ Cut over, in this order:
    A run's orchestrator starts most of its agents with `paseo run`, which the host client never
    sees, so make each provider's Paseo command the wrapper (`agents.providers.<name>.command` in
    the Paseo `config.json`) and restart the Paseo daemon once no agent is running: the wrapper
-   points every agent in a run's workspace at the relay (the main README's `HOST_GATEWAY_URL`). To
+   points every agent in a run's workspace at the relay
+   ([`HOST_GATEWAY_URL`](../../docs/configuration-and-deploy.md#configuration)). To
    route Codex's turns through the gateway's `/openai` route as well, add `codex` to
    `HOST_GATEWAY_PROVIDERS` (never `antigravity`). Every other Paseo agent (your own, a
    schedule's, a run's agy) goes through the host's client gateway token when `intelligence client

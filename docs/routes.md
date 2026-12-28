@@ -703,10 +703,12 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/workflow-runs/{id}/cancel` with `{}` or [cancel fields](hosts-and-scheduling.md#dropped-runs): ends the run and
   stops its agents (204; Stopping an ended run's agents, above).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
-  "note", "deliverable", "into", "secrets", "blockedBy", "change", "check", "by", "nothing", "finish"}` and `Authorization: Bearer <the run's host's key>`:
+  "note", "deliverable", "into", "secrets", "blockedBy", "change", "check", "tag", "by", "nothing", "finish"}` and `Authorization: Bearer <the run's host's key>`:
   `intelligence workflow`, which reads `change` (an ask's or review's commit, base and patch), `check` (how a V1 run's
   rebased commit stands against the approved one) and `finish` (a V1 run's own commits against its base branch) from the
-  worktree. `landed` takes `by` (the run that landed this one's commits) or `nothing` (why nothing was to land). Answers
+  worktree. `tag` is a release tag's review with an `ask`, and its proof or result with a `land`
+  (see [Release tags](workflows.md#release-tags)).
+  `landed` takes `by` (the run that landed this one's commits) or `nothing` (why nothing was to land). Answers
   `{"message"}`, what the agent reads next; 400 or 409 (with the reason as the message) for a move
   that cannot be made, 404 for a run not on that host.
 - `POST /api/workflow-runs/{id}/live-checks` and `POST /api/live-checks/{id}/close`: record a run's

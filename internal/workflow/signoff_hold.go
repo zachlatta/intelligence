@@ -153,6 +153,9 @@ func (e *Engine) approveChange(ctx context.Context, tx pgx.Tx, r run, event int6
 		return err
 	}
 	if ask != 0 {
+		if err := e.approveTag(ctx, tx, ask, event); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `UPDATE signoff_changes SET approved_at = $2, approved_event_id = $3, hold_kind = '', hold_state = '',
 			hold_run_id = NULL, hold_prompt = '', hold_ended_at = NULL, hold_ended_why = '' WHERE ask_event_id = $1`, ask, e.Now(), event)
 		if err != nil || tag.RowsAffected() > 0 {

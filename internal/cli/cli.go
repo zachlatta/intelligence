@@ -59,6 +59,12 @@ The agents of a workflow run move it with these, on the run's host:
                                        its AGENTS.md) needs --test, its normal test command: land runs it on the rebased
                                        commit and decides nothing until it has. A V2 run (no --test): the land service lands the run's commit (one run of a repository
                                        at a time: rebase, recheck, compare, public checks, push); it says where it stands
+  land      --run <id> --tag gateway-v<N>
+                                       at the land step, in a V1 run's worktree: publish the one annotated release tag that
+                                       this run's sign-off approved (ask --tag), at a commit that already landed. It checks
+                                       the landing, CI, main, live and a dry run again, uses the approval up, pushes once
+                                       without force and records what the remote has. It lands no branch, and a branch's
+                                       approval does not count. With a push whose result is not known it only reads the remote
   land      --run <id> --train           hand this signed change to the land service. Train releases are disabled, so this is refused.
   checks    [--test '<command>']        before a V1 run's sign-off, in its worktree, with everything committed: runs the
                                        repository's checks and records a pass there, for this commit's files with these
@@ -86,6 +92,10 @@ The agents of a workflow run move it with these, on the run's host:
                                        reaches that step unanswered.
                                        --solo, at a sign-off step: the change goes in a train of its own in the
                                        merge queue, and why
+            [--tag gateway-v<N> --target <commit> --reviewed-main <commit> --reviewed-live <commit> [--intervening <commit>]...]
+                                       at a sign-off step, in a V1 run's worktree: ask to publish one release tag at a commit
+                                       that already landed, and no change. Whole commit ids. --intervening names each commit
+                                       of main after the landed one
   done      --run <id> [--summary <text>|@<file>|-]  finish the run now
   fail      --run <id> --why <text>|@<file>|- [--blocked-by credential]
                                        --blocked-by credential: a login is missing; on a burst devbox the run goes back,
@@ -186,6 +196,16 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		var m moveRequest
 		var run string
 		m, run, warnings, err = parseCLI(args, stdin)
+		if err == nil && m.Tag != nil {
+			tags := newTagLander(getenv, stdout, stderr, client)
+			if m.Move == "land" {
+				return tags.land(ctx, run, m.Tag.Name)
+			}
+			if aerr := tags.ask(ctx, m.Tag); aerr != nil {
+				fmt.Fprintf(stderr, "Not asked: %v\n", aerr)
+				return 1
+			}
+		}
 		if err == nil && (m.Move == "next" || m.Move == "skip") {
 			// PWD: the shell's directory, the orchestrator's worktree
 			m.Preflight = repoPreflight(ctx, getenv("PWD"))
@@ -202,7 +222,7 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		if err == nil && m.Landed != nil {
 			m.Landed, err = repoLandReport(ctx, getenv("PWD"), m.Landed)
 		}
-		if err == nil && (m.Move == "ask" || m.Move == "review" || m.Move == "skip" || m.Train) {
+		if err == nil && m.Tag == nil && (m.Move == "ask" || m.Move == "review" || m.Move == "skip" || m.Train) {
 			m.Change = repoChange(ctx, getenv("PWD"))
 			if m.Move == "ask" && m.ForStep == "" && agentSock(getenv) == "" {
 				asked = m.Change
@@ -621,6 +641,15 @@ func parseCLI(args []string, stdin io.Reader) (moveRequest, string, []string, er
 	landedRange := fs.String("range", "", "landed: <base>..<pushed commit>")
 	fs.StringVar(&m.By, "by", "", "landed: the run that landed this run's commits")
 	fs.StringVar(&m.Nothing, "nothing", "", "landed: why nothing was to land")
+	var tag workflow.ReleaseTag
+	fs.StringVar(&tag.Name, "tag", "", "ask, land: the gateway release tag to publish, instead of a branch")
+	fs.StringVar(&tag.Target, "target", "", "ask with --tag: the landed commit it names")
+	fs.StringVar(&tag.Main, "reviewed-main", "", "ask with --tag: origin's main as reviewed")
+	fs.StringVar(&tag.Live, "reviewed-live", "", "ask with --tag: the live commit as reviewed")
+	fs.Func("intervening", "ask with --tag: a reviewed commit of main after the landed one; repeatable, or comma-separated", func(v string) error {
+		tag.Intervening = append(tag.Intervening, strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' })...)
+		return nil
+	})
 	var secretFlags secretFlagSlice
 	fs.Var(secretFlag{&secretFlags, false}, "secret", "ask: request a secret (\"Name: Purpose\" or JSON); repeatable")
 	fs.Var(secretFlag{&secretFlags, true}, "multiline-secret", "ask: request a multi-line secret (a PEM key); repeatable")
@@ -743,6 +772,9 @@ func parseCLI(args []string, stdin io.Reader) (moveRequest, string, []string, er
 			m.Secrets, err = workflow.ValidateSecretRequests(m.Move, m.Secrets)
 		}
 	}
+	if err == nil {
+		m.Tag, err = tagFlags(fs, m.moveFields, tag)
+	}
 	if err == nil && m.Paused && m.Move != "status" {
 		err = errors.New("--paused goes with status")
 	}
@@ -774,6 +806,33 @@ func parseCLI(args []string, stdin io.Reader) (moveRequest, string, []string, er
 		err = fmt.Errorf("%s takes no argument %q", m.Move, pos[0])
 	}
 	return m, *run, text.warnings, err
+}
+
+// tagFlags is the release tag that fs names for m, nil for none.
+func tagFlags(fs *flag.FlagSet, m workflow.Move, v workflow.ReleaseTag) (*workflow.ReleaseTag, error) {
+	named, review := false, false
+	fs.Visit(func(f *flag.Flag) {
+		named = named || f.Name == "tag"
+		review = review || f.Name == "target" || f.Name == "reviewed-main" || f.Name == "reviewed-live" || f.Name == "intervening"
+	})
+	switch {
+	case !named && !review:
+		return nil, nil
+	case !named || (m.Move != "ask" && m.Move != "land"):
+		return nil, errors.New("--tag goes with ask or land, and --target, --reviewed-main, --reviewed-live and --intervening go with ask --tag")
+	case m.Train || m.Test != "" || m.ForStep != "" || m.Solo != "":
+		return nil, errors.New("--tag publishes a release tag and lands no change: it takes no --train, --test, --for-step or --solo")
+	case m.Move == "land" && review:
+		return nil, errors.New("land --tag takes the commit and what was reviewed from the approval: give it only --run and --tag")
+	case !runner.ValidGatewayTag(v.Name):
+		return nil, fmt.Errorf("%q is not a gateway release tag: want gateway-v<N>", v.Name)
+	}
+	if m.Move == "ask" {
+		if err := v.Valid(); err != nil {
+			return nil, err
+		}
+	}
+	return &v, nil
 }
 
 // secretFlagSlice keeps --secret and --multiline-secret in the order given: the ask shows them so.
