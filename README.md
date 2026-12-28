@@ -6212,6 +6212,21 @@ Runs with no commits of their own notice nothing.
 - **V2 runs** are held to it on what the host reads of the checkout, or for an automatic sign-off its
   checkpoint. With a land step the delivery check (Land service) decides first; it takes the same two
   answers for the HEAD they were given at.
+- **After a release that stopped on CI.** A run whose release landed and then stopped only because a CI job
+  failed can finish with `next` at its land step, once the server itself reads that all of this is so: the
+  commit is on the base branch and nothing took it back, the live version is healthy and has that commit
+  (it may be a newer one), and the newest attempt of every CI job in the release's rules is green on that
+  very commit. The server reads this from GitHub and its own health as the run finishes, before it takes any
+  lock, and never from the run. What it cannot read, or what is old, pending, missing, skipped or red,
+  refuses, and the refusal names the condition. So does a release that stopped for another reason or failed
+  another check too. The release stays failed, with its reason and time: the event
+  `finished_after_failed_release` in `workflow_run_events` says beside it what was read, when, and that the
+  run finished on it. The lease, the queue and the release are left alone, so it works before and after the
+  owner clears the release. `land`, a new handover, `skip` and `done` stay refused, and `back` stays allowed.
+  "Took it back" is a later commit whose message says it reverts one of the release's commits, a revert that
+  does not say of what, or a file of the release that is as it was before it. An edit that undoes a change
+  in part, in a file that differs from the old one, and says nothing of a revert is not seen. A branch more
+  than 1,000 commits past the release is not read.
 - **Its live check.** A run whose code landed says how the live check went. In any workflow that is a
   run with a recorded landing, its own or that of a run it named, or with an approved change that is no
   longer missing. A run that only pushed straight to the base branch, where Git finds its commits with

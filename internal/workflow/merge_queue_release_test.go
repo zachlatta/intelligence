@@ -813,7 +813,7 @@ func TestTrainDeploymentRecovery(t *testing.T) {
 					return err
 				}
 				msg, err := e.land(t.Context(), tx, r, Move{Move: "land"})
-				if err != nil || !strings.Contains(msg, "verifying") || refuseLeavingLand(t.Context(), tx, r, "next") == nil || refuseLeavingLand(t.Context(), tx, r, "back") == nil {
+				if err != nil || !strings.Contains(msg, "verifying") || e.refuseLeavingLand(t.Context(), tx, r, "next") == nil || e.refuseLeavingLand(t.Context(), tx, r, "back") == nil {
 					return fmt.Errorf("pending status: %s %v", msg, err)
 				}
 				return nil
@@ -885,7 +885,7 @@ func TestTrainDeploymentRecovery(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				return refuseLeavingLand(ctx, tx, member, "next")
+				return e.refuseLeavingLand(ctx, tx, member, "next")
 			}); err != nil {
 				t.Fatalf("new approval inherited an old hold: %v", err)
 			}

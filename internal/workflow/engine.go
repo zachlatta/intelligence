@@ -39,9 +39,11 @@ type Engine struct {
 	ReleaseSetup ReleaseSetup
 	// MainTip reads a protected branch, to settle a release whose host went away; nil: none is settled.
 	MainTip MainTip
-	p       *pgxpool.Pool
-	reg     *fleet.Registry
-	Now     func() time.Time
+	// Delivery reads what became of a failed delivery, for its run to finish on (release_finish.go).
+	Delivery DeliveryReads
+	p        *pgxpool.Pool
+	reg      *fleet.Registry
+	Now      func() time.Time
 	// HomeZone is the zone of a morning notice to an owner whose own zone is not known; nil is UTC.
 	HomeZone *time.Location
 	// Changes wakes synchronous host reads (such as Git outline verification for project.mode="map").
@@ -1847,6 +1849,12 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		}
 		ctx = sampled
 	}
+	if m.Move == "next" {
+		var err error
+		if ctx, err = e.readFailedDelivery(ctx, host, runID); err != nil {
+			return "", err
+		}
+	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	ctx, flushEnded := e.collectEndedRuns(ctx)
 	var msg string
@@ -2247,8 +2255,8 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	}
 	switch m.Move {
 	case "next", "skip", "done", "back":
-		// A failed train can go back for a fresh sign-off.
-		if err := refuseLeavingLand(ctx, tx, r, m.Move); err != nil {
+		// A failed train can go back for a fresh sign-off, or finish on what the server read now.
+		if err := e.refuseLeavingLand(ctx, tx, r, m.Move); err != nil {
 			return "", err
 		}
 		// A V2 run's agents as it leaves a work step: none of them may review the work (gates.go).

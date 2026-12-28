@@ -453,13 +453,22 @@ func landedMessage(r run, q landRequest) string {
 		shortSha(q.Sha), q.Repo, how, q.Attempts, plural(q.Attempts, "try", "tries"), r.ID)
 }
 
-// refuseLeavingLand refuses leaving r's land step while its land is in flight.
-func refuseLeavingLand(ctx context.Context, tx pgx.Tx, r run, move string) error {
+// refuseLeavingLand refuses leaving r's land step while its land is in flight, and after a release that
+// failed, but to go back, or to finish on what the server reads now (release_finish.go).
+func (e *Engine) refuseLeavingLand(ctx context.Context, tx pgx.Tx, r run, move string) error {
 	msg, status, err := trainStanding(ctx, tx, r)
 	if err != nil {
 		return err
 	}
-	if status == verifyVerifying || status == verifyFailed && move != "back" {
+	switch {
+	case status != verifyFailed && deliveryReadingFrom(ctx) != nil:
+		// It left the step, or stands on something else now: this move was for what it stood on before.
+		return conflict("Not moved: the run or its delivery changed while it was read. See where the run is, then go on from there.")
+	case status == verifyFailed && move == "next":
+		if err := e.finishOnReading(ctx, tx, r, msg); err != nil {
+			return err
+		}
+	case status == verifyVerifying || status == verifyFailed && move != "back":
 		return conflict("%s", msg)
 	}
 	if !landApplies(r) {

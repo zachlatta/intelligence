@@ -94,8 +94,12 @@ func requireDelivery(ctx context.Context, tx pgx.Tx, r run, finishing bool) erro
 	return refuseDelivery(b.String())
 }
 
-// landDelivered says whether the land service landed head for runID, as it was or rebased.
+// landDelivered says whether the land service landed head for runID, as it was or rebased. The delivery of
+// a failed release counts only for the finish that was allowed on it.
 func landDelivered(ctx context.Context, tx pgx.Tx, runID, head string) (delivered bool, err error) {
+	if d := finishedDelivery(ctx, runID); d != nil && (head == d.Sha || head == d.Landed) {
+		return true, nil
+	}
 	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_requests WHERE run_id = $1 AND kind = 'land' AND status = 'landed'
 		AND (sha = $2 OR landed_sha = $2))`, runID, head).Scan(&delivered)
 	return delivered, err

@@ -55,8 +55,12 @@ func liveCheckHow(r run) string {
 // nothing else landed.
 func requireLiveCheck(ctx context.Context, tx pgx.Tx, r run, f FinishReport, answer *landingAnswer) error {
 	var recorded, changed, checked bool
+	var finishedOn int64 // a failed release's delivery landed too, when the run finishes on it
+	if d := finishedDelivery(ctx, r.ID); d != nil {
+		finishedOn = d.Request
+	}
 	if err := tx.QueryRow(ctx, `WITH own AS (SELECT id, sha, landed_sha, finished_at FROM repo_land_requests WHERE run_id = $1 AND kind = 'land'
-			AND (status = 'landed' AND pushed IS DISTINCT FROM false OR status = 'equivalent')),
+			AND (status = 'landed' AND pushed IS DISTINCT FROM false OR status = 'equivalent' OR id = $4)),
 		last AS (SELECT * FROM own ORDER BY finished_at DESC NULLS LAST, id DESC LIMIT 1),
 		l AS (SELECT greatest((SELECT max(at) FROM workflow_run_events WHERE run_id = $1 AND kind = 'landed'), (SELECT finished_at FROM last),
 			(SELECT landed_at FROM workflow_run_landing_answers WHERE run_id = $1)) AS at),
@@ -68,7 +72,7 @@ func requireLiveCheck(ctx context.Context, tx pgx.Tx, r run, f FinishReport, ans
 				AND c.commits || known.commits @> $2)
 			OR EXISTS (SELECT 1 FROM repo_deploy_verifications v JOIN last ON last.id = v.land_request_id
 				WHERE v.run_id = $1 AND v.status = 'verified' AND last.finished_at = l.at AND ARRAY[last.sha, last.landed_sha] @> $2)
-		FROM l, known`, r.ID, append([]string{}, f.Landed...), r.Runtime == RuntimeContainer).Scan(&recorded, &changed, &checked); err != nil {
+		FROM l, known`, r.ID, append([]string{}, f.Landed...), r.Runtime == RuntimeContainer, finishedOn).Scan(&recorded, &changed, &checked); err != nil {
 		return err
 	}
 	direct := len(f.Landed) > 0 && (changed || r.Def.Index(LandStepID) >= 0)

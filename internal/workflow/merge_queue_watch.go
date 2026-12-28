@@ -25,11 +25,7 @@ func trainStanding(ctx context.Context, tx pgx.Tx, r run) (message, status strin
 		return "", "", nil
 	}
 	var state, verdict, detail string
-	err = tx.QueryRow(ctx, `SELECT q.status,coalesce(v.status,''),coalesce(v.detail,q.detail)
- FROM repo_land_requests q LEFT JOIN repo_deploy_verifications v ON v.land_request_id=q.id AND v.run_id=q.run_id AND v.sha=q.landed_sha
- WHERE q.run_id=$1 AND q.step=$2 AND q.handover IS NOT NULL AND (q.status='landing' OR q.landed_sha<>'' OR (q.status='failed' AND q.lease_id IS NOT NULL))
- AND (q.status='landing' OR NOT EXISTS(SELECT 1 FROM signoff_changes c WHERE c.run_id=q.run_id AND c.id>(q.handover->>'Change')::bigint AND c.approved_at IS NOT NULL))
- ORDER BY q.id DESC LIMIT 1`, r.ID, r.Step).Scan(&state, &verdict, &detail)
+	err = tx.QueryRow(ctx, `SELECT q.status,coalesce(v.status,''),coalesce(v.detail,q.detail)`+standingDelivery, r.ID, r.Step).Scan(&state, &verdict, &detail)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", nil
 	}
@@ -248,7 +244,7 @@ func (e *Engine) observeTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		return err
 	}
 	if failure != "" {
-		return stop("failed deployment check: " + failure)
+		return stop(failedPostCheck + failure)
 	}
 	if pending != "" {
 		if _, err := tx.Exec(ctx, "UPDATE repo_merge_trains SET watch_since=NULL WHERE id=$1", t.ID); err != nil {

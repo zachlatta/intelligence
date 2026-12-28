@@ -69,6 +69,7 @@ func (a *app) bindReleases(cfg Config) {
 	}
 	a.releases = r.Settings
 	a.wf.MainTip = r.GitHub.Contains
+	a.wf.Delivery = a.deliveryReads(r.GitHub)
 	rules := &releaseFile{github: r.GitHub, now: cfg.Now, repo: r.Settings.Repo, branch: r.Settings.Branch, want: r.Settings.Policy()}
 	a.wf.ReleaseSetup.RulesDiffer = rules.differs
 }
@@ -465,7 +466,13 @@ func commitName(s string) bool { return commitNameRe.MatchString(s) && strings.T
 func (g PublicGitHub) Contains(ctx context.Context, repo, branch, commit string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	const accept, limit = "application/vnd.github+json", 8 << 20
+	_, has, err := g.branchHas(ctx, repo, branch, commit)
+	return has, err
+}
+
+// branchHas is Contains, and the tip that it was read at.
+func (g PublicGitHub) branchHas(ctx context.Context, repo, branch, commit string) (tip string, has bool, err error) {
+	const accept, limit = githubJSON, maxGitHubAnswer
 	type named struct {
 		SHA string `json:"sha"`
 	}
@@ -474,10 +481,10 @@ func (g PublicGitHub) Contains(ctx context.Context, repo, branch, commit string)
 	}
 	status, data, err := g.get(ctx, repo, "/branches/"+url.PathEscape(branch), accept, limit)
 	if err != nil || status != http.StatusOK || json.Unmarshal(data, &at) != nil || !commitName(at.Commit.SHA) || !commitName(commit) {
-		return false, errGitHubRead
+		return "", false, errGitHubRead
 	}
 	if at.Commit.SHA == commit {
-		return true, nil
+		return at.Commit.SHA, true, nil
 	}
 	var found struct {
 		SHA     string `json:"sha"`
@@ -486,11 +493,11 @@ func (g PublicGitHub) Contains(ctx context.Context, repo, branch, commit string)
 	status, data, err = g.get(ctx, repo, "/commits/"+commit, accept, limit)
 	switch {
 	case err != nil || json.Unmarshal(data, &found) != nil:
-		return false, errGitHubRead
+		return "", false, errGitHubRead
 	case status == http.StatusUnprocessableEntity && found.Message == "No commit found for SHA: "+commit:
-		return false, nil // GitHub's words for a commit that it does not have; 422 alone says other things too
+		return at.Commit.SHA, false, nil // GitHub's words for a commit that it does not have; 422 alone says other things too
 	case status != http.StatusOK || found.SHA != commit:
-		return false, errGitHubRead
+		return "", false, errGitHubRead
 	}
 	var compared struct {
 		Status    string `json:"status"`
@@ -499,17 +506,17 @@ func (g PublicGitHub) Contains(ctx context.Context, repo, branch, commit string)
 	}
 	status, data, err = g.get(ctx, repo, fmt.Sprintf("/compare/%s...%s?per_page=1", commit, at.Commit.SHA), accept, limit)
 	if err != nil || status != http.StatusOK || json.Unmarshal(data, &compared) != nil || compared.Base.SHA != commit || !commitName(compared.MergeBase.SHA) {
-		return false, errGitHubRead
+		return "", false, errGitHubRead
 	}
 	// The word and the commits must say the same: from commit, the branch is ahead when their common commit is
 	// commit itself, behind when it is the branch's own, and diverged when it is a third.
 	switch common := compared.MergeBase.SHA; {
 	case compared.Status == "ahead" && common == commit:
-		return true, nil
+		return at.Commit.SHA, true, nil
 	case compared.Status == "behind" && common == at.Commit.SHA, compared.Status == "diverged" && common != commit && common != at.Commit.SHA:
-		return false, nil
+		return at.Commit.SHA, false, nil
 	}
-	return false, errGitHubRead
+	return "", false, errGitHubRead
 }
 
 // releaseFile compares the repository's own release rules with the server's, for /queue. GitHub answers
