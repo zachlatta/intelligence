@@ -156,9 +156,9 @@ func TestNewBotDefaultsToTwoMaxTurnsWithoutChangingExistingBots(t *testing.T) {
 	}
 }
 
-// Non-legacy bots get first-turn onboarding guidance on their very first owner message and the
+// Bots get first-turn onboarding guidance on their very first owner message and the
 // fast-acknowledgment rule on owner-message turns only (never on routines, goals, heartbeats,
-// other-bot messages, or legacy_prompt bots).
+// or other-bot messages).
 func TestPromptFirstTurnOnboardingAndFastAck(t *testing.T) {
 	t.Parallel()
 	bt := Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "scout", Name: "Scout", Runtime: RuntimePaseo, MaxTurns: 2}
@@ -211,14 +211,6 @@ func TestPromptFirstTurnOnboardingAndFastAck(t *testing.T) {
 		}
 	}
 
-	// Legacy prompt bots omit both fast-ack and first-turn setup.
-	legacy := bt
-	legacy.LegacyPrompt = true
-	legSys, legTurn := BuildPrompt(PromptInput{Bot: legacy, Turn: tr, Messages: msgs, FirstOwnerTurn: true})
-	if strings.Contains(legSys, ">20s") || strings.Contains(legTurn, ">20s") || strings.Contains(legTurn, "--ack") || strings.Contains(legTurn, "## First-turn setup") {
-		t.Errorf("legacy prompt bot should omit fast-ack and first-turn setup")
-	}
-
 	// All starter templates guide self-setup, YAML skill frontmatter, and the two-tier split.
 	for _, tmpl := range Templates {
 		files := templateFiles(tmpl, "Scout", "Watches weekly backups.")
@@ -269,8 +261,8 @@ func TestFreshUnpinnedBotFirstTurnPlacementOnboardingAndSecondTurn(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.Host != "" || created.MaxTurns != 2 || created.LegacyPrompt {
-		t.Fatalf("created bot = host:%q maxTurns:%d legacy:%v, want '', 2, false", created.Host, created.MaxTurns, created.LegacyPrompt)
+	if created.Host != "" || created.MaxTurns != 2 {
+		t.Fatalf("created bot = host:%q maxTurns:%d, want '', 2", created.Host, created.MaxTurns)
 	}
 
 	m1 := f.post("ops-helper", "Watch the example API status page every hour and alert me on errors.")

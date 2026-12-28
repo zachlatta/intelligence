@@ -809,7 +809,7 @@ func TestATurnThatEndedItselfSettlesSoonAfterItsAgentStops(t *testing.T) {
 
 // Normal message turns tell the bot that its final answer is posted after a
 // `bot reply` too, so it should end with NO_REPLY when the whole answer is already sent. The shared
-// system prompt, LegacyPrompt bots, topic turns, and routine turns are unchanged.
+// system prompt, topic turns, and routine turns are unchanged.
 func TestMessageTurnPromptExplainsFinalAnswerAfterBotReply(t *testing.T) {
 	t.Parallel()
 	const added = " It is posted after a `bot reply` too, so if the whole answer is already sent, answer exactly NO_REPLY."
@@ -829,23 +829,6 @@ func TestMessageTurnPromptExplainsFinalAnswerAfterBotReply(t *testing.T) {
 		want := "\nAnswer them. Your final answer is posted to the thread as your reply." + added + "\n"
 		if !strings.Contains(turn, want) {
 			t.Errorf("normal message turn prompt missing %q:\n%s", want, turn)
-		}
-	})
-
-	t.Run("legacy prompt bot omits sentence", func(t *testing.T) {
-		t.Parallel()
-		legacyBot := baseBot
-		legacyBot.LegacyPrompt = true
-		_, turn := BuildPrompt(PromptInput{
-			Bot:      legacyBot,
-			Turn:     Turn{ID: "66666666-7777-4888-9999-000000000002", Kind: "message"},
-			Messages: []Message{msg},
-		})
-		if strings.Contains(turn, added) {
-			t.Errorf("LegacyPrompt turn must not contain added sentence:\n%s", turn)
-		}
-		if !strings.Contains(turn, "\nAnswer them. Your final answer is posted to the thread as your reply.\n") {
-			t.Errorf("LegacyPrompt turn missing original line:\n%s", turn)
 		}
 	})
 

@@ -36,8 +36,6 @@ export function resetAboutForTest(): void {
   shownHTML = null;
 }
 
-const names = (all: string[]): string => (all.length < 2 ? (all[0] ?? "") : `${all.slice(0, -1).join(", ")} and ${all[all.length - 1]}`);
-
 export function AboutYou(): ReactNode {
   const engine = useEngine();
   const [html, setHTML] = useState<string | null>(() => shownHTML ?? aboutFrom(document));
@@ -124,22 +122,17 @@ function Empty({ steward, write }: { steward: string; write: () => void }): Reac
   );
 }
 
-/** Notices is what the primary bot has still to add, and which bots are not told any of this. */
+/** Notices is what the primary bot has still to add. */
 function Notices({ info }: { info: About }): ReactNode {
-  if (!info.waiting.length && !info.untold.length) return null;
+  if (!info.waiting.length) return null;
   return (
     <div className="flex flex-col gap-4 text-[14px]">
-      {info.waiting.length > 0 && (
-        <section aria-label="Heard, not added yet" data-about-waiting className="rounded-xl bg-raised px-4 py-3">
-          <h2 className="text-[13px] font-semibold text-fg-2">{info.steward ? `${info.steward} adds these the next time it works` : "Waiting for a primary bot to add"}</h2>
-          <ul className="mt-1.5 flex flex-col gap-1">
-            {info.waiting.map((n) => <li key={n.id} className="wrap-anywhere">{n.text} <span className="text-muted">(from {n.bot})</span></li>)}
-          </ul>
-        </section>
-      )}
-      {info.untold.length > 0 && (
-        <p data-about-untold className="text-muted">Not told any of this: {names(info.untold)}. Turn off “Use legacy prompt” in a bot’s Settings to share it.</p>
-      )}
+      <section aria-label="Heard, not added yet" data-about-waiting className="rounded-xl bg-raised px-4 py-3">
+        <h2 className="text-[13px] font-semibold text-fg-2">{info.steward ? `${info.steward} adds these the next time it works` : "Waiting for a primary bot to add"}</h2>
+        <ul className="mt-1.5 flex flex-col gap-1">
+          {info.waiting.map((n) => <li key={n.id} className="wrap-anywhere">{n.text} <span className="text-muted">(from {n.bot})</span></li>)}
+        </ul>
+      </section>
     </div>
   );
 }

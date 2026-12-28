@@ -109,8 +109,17 @@ func TestOneSendBackSaysBoth(t *testing.T) {
 	}
 }
 
-// What cannot wait is never held back for a kind, nor is a bot with its old prompt, or one with a single chat for all
-// more than once.
+// A bot from before About you follows the same decision rules as a new bot.
+func TestOldBotUsesCurrentDecisionRules(t *testing.T) {
+	t.Parallel()
+	f, _, _ := ownerFixture(t)
+	f.exec(`UPDATE bots SET legacy_prompt = true WHERE slug = 'beta-bot'`)
+	turn := f.background("beta-bot")
+	_, err := f.tryNotify(turn, Notice{Title: "Which boat?", Body: "Red or blue.", Reason: ReasonDecision, New: true})
+	wantStatus(t, err, 422)
+}
+
+// Urgent decisions go through immediately. An ordinary decision can be sent back only once.
 func TestAKindNeverHoldsBackWhatCannotWait(t *testing.T) {
 	t.Parallel()
 	f, _, _ := ownerFixture(t)
@@ -122,11 +131,7 @@ func TestAKindNeverHoldsBackWhatCannotWait(t *testing.T) {
 		}
 	}
 	f.says(turn, "Asked.")
-	f.exec(`UPDATE bots SET legacy_prompt = true WHERE slug = 'beta-bot'`)
-	if _, err := f.tryNotify(f.background("beta-bot"), Notice{Title: "old", Body: "Red or blue.", Reason: ReasonDecision}); err != nil {
-		t.Errorf("a bot with its old prompt: %v", err)
-	}
-	if got := f.kinds(); got != "emergency none; old none; urgent none" {
+	if got := f.kinds(); got != "emergency none; urgent none" {
 		t.Errorf("the kinds are %q", got)
 	}
 	if n := f.count(`SELECT count(*) FROM bot_turns WHERE decision_sent_back_at IS NOT NULL`); n != 0 {
@@ -180,8 +185,6 @@ func TestTheRuleOnKindsLeavesABotsOwnRulesStanding(t *testing.T) {
 	system, _ := BuildPrompt(PromptInput{Bot: Bot{Runtime: RuntimePaseo}})
 	has(t, "the rules", system, "else, if your files allow, do it")
 	has(t, "the refusal", kindNote, "If your files or the owner say to ask them this, send it again as it is, and do nothing until they answer")
-	old, _ := BuildPrompt(PromptInput{Bot: Bot{Runtime: RuntimePaseo, LegacyPrompt: true}})
-	hasNot(t, "the legacy rules", old, "--kind")
 }
 
 // A goal's question is its checkpoint's, and has no kind.

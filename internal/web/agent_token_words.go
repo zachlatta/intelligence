@@ -230,7 +230,7 @@ func agentTokenText(action, scope string, session bool) string {
 		if !all {
 			return needsAll
 		}
-		return "Reaches every bot, the primary one too. It can " + botPowers(action) + ". It cannot change your standing rules for bots, or which bots follow them."
+		return "Reaches every bot, the primary one too. It can " + botPowers(action) + ". It cannot change your standing rules for bots."
 	case workflow.AgentTokenBotDelete:
 		if !all {
 			return needsAll
@@ -253,7 +253,7 @@ func agentTokenText(action, scope string, session bool) string {
 		case all && session:
 			return "Also approves proposals that create, change or delete any workflow. Never a bot." + never
 		case all:
-			return "Also approves proposals that create, change or delete any workflow or bot. Never one it filed or edited itself, or one that changes which bots follow your standing rules."
+			return "Also approves proposals that create, change or delete any workflow or bot. Never one it filed or edited itself, or one that lets a bot send emergency notices. Your standing rules for bots stay yours to change."
 		case scope == workflow.AgentTokenScopeRepo:
 			return "Also approves proposals that create, change or delete a workflow that works only in that repository." + never
 		}

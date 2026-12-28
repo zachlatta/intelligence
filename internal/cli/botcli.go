@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -101,8 +102,6 @@ include --reason saying which request of the owner's this belongs to, and make t
       Several bots, separated by commas, get the same change with one summary: it is proposed for all of them or
       for none, and the owner sees one card for those it changes from the same values. One link shows the card.
       e.g. to let one bot run three turns at once: intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works" --reason "Owner asked in chat"
-      [--legacy-prompt[=false]], on create too, keeps a bot on the previous prompt text, without About
-      you: only the owner changes it (/bots, Settings) or approves it, never an agent token.
   intelligence bot propose delete <bot> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [--base-updated-at <RFC3339>]
   intelligence bot propose unarchive <bot> --summary <text> [--slug <new slug>] [--base-updated-at <RFC3339>]
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
@@ -141,7 +140,7 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
       Such a reply is never sent back for its length.
       What is under a line with only "Details" is closed in the owner's chat until they tap that line; their phone's
       notice has only what is above it. A first answer to the owner with more than 60 words above it is sent back
-      once (exit 1, saying why): send it again, shorter or as it is, and it is posted. A bot with legacyPrompt is never sent one back.
+      once (exit 1, saying why): send it again, shorter or as it is, and it is posted.
       Text that starts with a mention (@<slug> ...) is posted as it is, unless a file has that whole name; so it is in comms post.
   intelligence bot advise --turn <id> --id <request-id> [--revision <n>] (--verdict approve|not_now|look_first --reason <text>|@<file>|- | --withdraw)   (primary bot only; not on its own requests; reason <= 120 chars)
   intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|- [--as-goal] [--title <t>] [--criteria <c>] [--max-rounds <n>]
@@ -343,7 +342,12 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	check, askTitle, queueRepo, mode := str("check"), str("ask"), str("queue"), str("mode")
 	join, settle, settledBy, isNew := str("join"), str("settle"), str("ref"), fs.Bool("new", false, "")
 	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
-	legacyPrompt := fs.Bool("legacy-prompt", false, "")
+	fs.BoolFunc("legacy-prompt", "", func(v string) error { // the server refuses it too
+		if off, err := strconv.ParseBool(v); err != nil || off {
+			return errors.New("the old prompt is gone, and every bot has the one prompt: leave --legacy-prompt out")
+		}
+		return nil
+	})
 	keepHost := fs.Bool("keep-host", false, "")
 	reflects, reflectEvery := fs.Bool("reflect", false, ""), fs.Int("reflect-every", 0, "")
 	turnLimit := fs.Int("turn-limit", 0, "")
@@ -352,7 +356,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			key string
 			val *bool
 		}{"primary": {"primary", primary}, "prefer-model": {"preferModel", preferModel}, "bg-prefer-model": {"bgPreferModel", bgPreferModel},
-			"owner-main": {"ownerMain", ownerMain}, "legacy-prompt": {"legacyPrompt", legacyPrompt},
+			"owner-main":      {"ownerMain", ownerMain},
 			"allow-emergency": {"allowEmergencyNotices", allowEmergency}, "reflect": {"reflectEnabled", reflects}, "keep-host": {"keepHost", keepHost}} {
 			if visited[flagName] {
 				to[f.key] = *f.val
@@ -588,20 +592,36 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if err != nil {
 			return usage(err)
 		}
-		cond := "slug = '" + ref + "' AND deleted_at IS NULL"
+		cond := "s.slug = '" + ref + "' AND s.deleted_at IS NULL"
 		if len(ref) == 36 && strings.Count(ref, "-") == 4 {
-			cond = "id = '" + strings.ToLower(ref) + "'::uuid"
+			cond = "s.id = '" + strings.ToLower(ref) + "'::uuid"
 		}
-		if code := c.botSQL(`SELECT * FROM bot_status WHERE ` + cond); code != 0 {
+		// Name the fields shown to users. The view also keeps retired settings for older servers.
+		if code := c.botSQL(`SELECT s.id, s.account_id, s.slug, s.name, s.role, s.is_primary, s.template, s.status,
+			s.provider, s.model, s.thinking, s.bg_provider, s.bg_model, s.bg_thinking, s.runtime, s.host, s.repo, s.repo_url,
+			s.notify_policy, s.quiet_hours, s.created_by, s.created_by_agent_token_id, s.created_at, s.updated_at, s.deleted_at,
+			s.files, s.threads, s.last_message_at, s.queued_turns, s.active_turn_id, s.active_turn_status, s.active_turn_host,
+			s.last_turn_finished_at, s.active_routines, s.pending_routines, s.emoji, s.pages, s.last_message_role,
+			s.last_message_preview, s.active_turn_agent_id, s.model_group_id, s.model_group, s.model_group_token,
+			s.bg_model_group_id, s.bg_model_group, s.bg_model_group_token, s.unread_count, s.active_goal_id,
+			s.active_goal_title, s.active_goal_status, s.active_goal_round, s.active_goal_max_rounds, s.open_goals,
+			s.active_turns, s.active_goal_thread_id, s.max_turns, s.last_message_from_owner, s.last_message_sender,
+			s.waiting_goals, s.waiting_goal_id, s.waiting_goal_title, s.waiting_goal_thread_id, s.waiting_goal_question,
+			s.prefer_model, s.bg_prefer_model, s.owner_main, s.background_thread_id, s.background_turns, s.main_queued_turns,
+			s.main_turn_status, s.allow_emergency_notices, s.reflect_enabled, s.reflect_every_hours, s.last_reflected_at,
+			s.last_reflect_turn_id, s.last_reflect_status, s.last_reflect_summary, s.last_reflect_at, s.avatar_shape, s.avatar_color,
+			b.comms_wakes_enabled, b.max_goals
+			FROM bot_status s JOIN bots b ON b.id = s.id WHERE ` + cond); code != 0 {
 			return code
 		}
+		botID := `SELECT s.id FROM bot_status s WHERE ` + cond
 		fmt.Fprintln(stdout)
-		if code := c.botSQL(`SELECT path, size_bytes, origin_class, revision, updated_at FROM bot_files WHERE bot_id = (SELECT id FROM bot_status WHERE ` + cond + `) ORDER BY path`); code != 0 {
+		if code := c.botSQL(`SELECT path, size_bytes, origin_class, revision, updated_at FROM bot_files WHERE bot_id = (` + botID + `) ORDER BY path`); code != 0 {
 			return code
 		}
 		fmt.Fprintln(stdout)
 		return c.botSQL(`SELECT id, name, status, coalesce(cron, every_seconds::text || 's', run_at::text) AS cadence, tz, next_at, last_firing_status, last_turn_outcome, coalesce(host, '') AS host, host_off
-			FROM bot_routine_status WHERE bot_id = (SELECT id FROM bot_status WHERE ` + cond + `) ORDER BY created_at`)
+			FROM bot_routine_status WHERE bot_id = (` + botID + `) ORDER BY created_at`)
 	case "create":
 		return withToken(http.MethodPost, "/api/bots", buildCreateSpec())
 	case "update":

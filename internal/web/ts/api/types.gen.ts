@@ -253,7 +253,6 @@ export interface BotSpec {
   bgModelGroup: string;
   preferModel: boolean;
   bgPreferModel: boolean;
-  legacyPrompt: boolean;
   runtime: string;
   host: string;
   repo: string;
@@ -288,7 +287,6 @@ export interface BotPatch {
   bgModelGroup?: string | null;
   preferModel?: boolean | null;
   bgPreferModel?: boolean | null;
-  legacyPrompt?: boolean | null;
   runtime?: string | null;
   host?: string | null;
   repo?: string | null;
@@ -329,7 +327,6 @@ export interface Bot {
   bgModelGroup: string;
   preferModel: boolean;
   bgPreferModel: boolean;
-  legacyPrompt: boolean;
   runtime: string;
   host: string;
   repo: string;
@@ -1135,6 +1132,7 @@ export interface DevboxSpendLimits {
   maxActive: number;
   savedMaxActive?: number | null;
   serverMaxActive: number;
+  autoApprove: boolean;
 }
 
 export interface DevboxLargeRaise {

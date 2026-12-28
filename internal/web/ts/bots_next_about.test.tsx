@@ -32,7 +32,7 @@ describe("changes", () => {
 });
 
 test("rows of SQL are read as they are shown", () => {
-  expect(aboutRow(["Chief", '["Old", "Ops"]', '[[3, "Likes tea", "Ops"]]'])).toEqual({ steward: "Chief", untold: ["Old", "Ops"], waiting: [{ id: 3, text: "Likes tea", bot: "Ops" }] });
+  expect(aboutRow(["Chief", '[[3, "Likes tea", "Ops"]]'])).toEqual({ steward: "Chief", waiting: [{ id: 3, text: "Likes tea", bot: "Ops" }] });
   const long = updateRow([2, "2026-12-24T00:00:00Z", "x", "Why", false, "Chief", "😀".repeat(241), "ops", "Ops", "", 12]);
   expect([long.said.endsWith("😀…"), [...long.said].length, long.mine, long.by, long.saidTo.message]).toEqual([true, 241, false, "Chief", 12]);
   expect(updatesQuery(20)).toContain("LIMIT 21");
@@ -88,7 +88,7 @@ describe("About you", () => {
     refuse = 0;
     sent = [];
     profile = { content: "- Metric units.\n- Likes tea.", revision: 2 };
-    info = ["Chief", "[]", "[]"];
+    info = ["Chief", "[]"];
     updates = [
       [2, "2026-12-24T10:00:00Z", "- Metric units.\n- Likes tea.", "Told Ops", false, "Chief", "Tea for me, always.", "ops", "Ops", "", 12],
       [1, "2026-12-23T10:00:00Z", "- Metric units.", "", true, "ann", "", "", "", "", 0],
@@ -123,11 +123,10 @@ describe("About you", () => {
     expect(host.textContent).not.toMatch(/sha-?256|standing|revision|bytes/i);
   });
 
-  test("with no primary bot, only that it is shared; and which bots are not told", async () => {
-    info = ["", '["Old", "Ops"]', '[[3, "Likes tea", "Ops"]]'];
+  test("with no primary bot, only that it is shared", async () => {
+    info = ["", '[[3, "Likes tea", "Ops"]]'];
     await open();
     expect(text("[data-about-subtitle]")).toBe("Shared across your bots");
-    expect(text("[data-about-untold]")).toContain("Not told any of this: Old and Ops.");
     expect(text("[data-about-waiting]")).toContain("Likes tea (from Ops)");
   });
 

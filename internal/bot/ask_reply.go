@@ -505,10 +505,9 @@ func recordReplyTx(ctx context.Context, tx pgx.Tx, t Turn, path string, message 
 	}
 }
 
-// maySendBack reports whether a reply of t with a may be held up: once a turn, for whatever reason, and never one that has
-// to reach the owner now, nor one of a bot that was told of none of this.
-func maySendBackTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, a replyAsk, text string) bool {
-	if len(a.hits) == 0 || t.Held || t.Replied || b.LegacyPrompt || urgentRe.MatchString(clipText(text, urgentWithin)) {
+// maySendBackTx allows one send-back per turn unless the reply must reach the owner immediately.
+func maySendBackTx(ctx context.Context, tx pgx.Tx, t Turn, a replyAsk, text string) bool {
+	if len(a.hits) == 0 || t.Held || t.Replied || urgentRe.MatchString(clipText(text, urgentWithin)) {
 		return false
 	}
 	var free bool
@@ -529,8 +528,8 @@ func (a replyAsk) hitWords() string {
 
 // askSettledTx sends text, turn t's reply, back when it asks the owner for what is settled, after a send-back for its
 // length, if any: the two are one. It is kept as that one is (held_reply), and so is posted if no second try comes.
-func (s *Store) askSettledTx(ctx context.Context, tx pgx.Tx, t Turn, text string, a replyAsk, b Bot, long error, now time.Time) (refusal, err error) {
-	if long == nil && !maySendBackTx(ctx, tx, b, t, a, text) || long != nil && len(a.hits) == 0 {
+func (s *Store) askSettledTx(ctx context.Context, tx pgx.Tx, t Turn, text string, a replyAsk, long error, now time.Time) (refusal, err error) {
+	if long == nil && !maySendBackTx(ctx, tx, t, a, text) || long != nil && len(a.hits) == 0 {
 		return long, nil
 	}
 	if long == nil {
@@ -565,7 +564,7 @@ func (e *Engine) sendFinalBackTx(ctx context.Context, tx pgx.Tx, t Turn, x runni
 		return false, err
 	}
 	b, a, ok := e.Store.replyAskTx(ctx, tx, t, text, now)
-	if !ok || !maySendBackTx(ctx, tx, b, t, a, text) {
+	if !ok || !maySendBackTx(ctx, tx, t, a, text) {
 		return false, nil
 	}
 	note := fmt.Sprintf("--- For your turn %s (bot %s) ---\n\nYour last message is not posted yet. It asks the owner for what needs no answer from them any more. This is how it stands now:\n%s\n"+

@@ -172,6 +172,7 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 	add("Background provider", a.BGProvider, b.BGProvider)
 	add("Background model", a.BGModel, b.BGModel)
 	add("Background thinking", a.BGThinking, b.BGThinking)
+	// only in proposals from when a bot could have the old prompt
 	legacy := func(s *bot.BotSnapshot) bool { return s.LegacyPrompt != nil && *s.LegacyPrompt }
 	if legacy(a) != legacy(b) {
 		add("Legacy prompt (not told About you)", strconv.FormatBool(legacy(a)), strconv.FormatBool(legacy(b)))
@@ -431,9 +432,9 @@ func (p proposalView) Comeback() *bot.BotSnapshot {
 	return p.AfterBot
 }
 
-// NotBack says what Undo of a bot_delete proposal did not bring back as it was, if anything.
+// NotBack says what Undo of a bot_delete or bot_update proposal did not bring back as it was, if anything.
 func (p proposalView) NotBack() []string {
-	if p.Operation != "bot_delete" || p.UndoBot == nil {
+	if p.Operation != "bot_delete" && p.Operation != "bot_update" || p.UndoBot == nil {
 		return nil
 	}
 	return p.UndoBot.StaysEnded

@@ -732,11 +732,9 @@ func TestOnlyALateRunIsToldOfItsDeadline(t *testing.T) {
 	if got := note(late, false); !strings.Contains(got, "past its deadline") {
 		t.Errorf("run by hand at its deadline: %q", got)
 	}
-	for _, legacy := range []bool{false, true} {
-		system, _ := BuildPrompt(PromptInput{Bot: Bot{Slug: "test-bot", Name: "Test Bot", Runtime: RuntimePaseo, LegacyPrompt: legacy}, Turn: Turn{Kind: "message"}})
-		if strings.Contains(system, "--at <RFC3339> [--too-late-after <RFC3339>])`") == legacy {
-			t.Errorf("legacy prompt %v: the routine help is wrong", legacy)
-		}
+	system, _ := BuildPrompt(PromptInput{Bot: Bot{Slug: "test-bot", Name: "Test Bot", Runtime: RuntimePaseo}, Turn: Turn{Kind: "message"}})
+	if !strings.Contains(system, "--at <RFC3339> [--too-late-after <RFC3339>])`") {
+		t.Error("the routine help does not say how to give a deadline")
 	}
 }
 

@@ -18,7 +18,7 @@ func TestBotUpdateEmergencyNoticesArePlainAndOwnerOnly(t *testing.T) {
 	sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 	for _, slug := range []string{"fern", "maple", "clover"} {
-		createLegacyBotForTest(t, h, slug, strings.ToUpper(slug[:1])+slug[1:], "", false)
+		createBotForTest(t, h, slug, strings.ToUpper(slug[:1])+slug[1:], "")
 	}
 	_, tok := issueAgentTokenGranting(t, h, key,
 		`{"scope":"all","actions":["proposal-approve","proposal-approve-privileged","proposal-reject"],"ttl":"2h","reason":"Review proposals"}`, `{}`)
@@ -99,8 +99,8 @@ func TestAPostAboutOneOfAGroupIsTheGroupsRow(t *testing.T) {
 	filer := map[string]string{workflow.AgentHeader: "agent-" + turn[:8]}
 	ids := map[string]string{}
 	for _, slug := range []string{"maple", "clover", "cedar"} {
-		createLegacyBotForTest(t, r.h, slug, strings.ToUpper(slug[:1])+slug[1:], "", true)
-		ids[slug] = proposeBotUpdateForTest(t, r.h, r.key, slug, "Move "+slug, map[string]any{"legacyPrompt": false}, nil, filer)
+		createBotForTest(t, r.h, slug, strings.ToUpper(slug[:1])+slug[1:], "")
+		ids[slug] = proposeBotUpdateForTest(t, r.h, r.key, slug, "Move "+slug, map[string]any{"allowEmergencyNotices": true}, nil, filer)
 	}
 	card := drawnGroup(t, r.h, ids["maple"], ids["clover"], ids["cedar"])
 	lead := needsRows(t, r.h)[0].ID
@@ -108,13 +108,13 @@ func TestAPostAboutOneOfAGroupIsTheGroupsRow(t *testing.T) {
 	if ids[about] == lead {
 		about = "clover"
 	}
-	post := r.asks(r.bot, "May I move it?", "Its old prompt is long.", ids[about])
+	post := r.asks(r.bot, "May I move it?", "Its notes are long.", ids[about])
 	next := r.asks(r.bot, "Which day?", "Friday or Monday?", "")
 	rows := needsRows(t, r.h)
 	if len(rows) != 1 || rows[0].ID != lead || rows[0].GroupCount != 3 || needOf(rows, post.PostID) != nil {
 		t.Fatalf("rows = %+v, want the group's one, by the same proposal", rows)
 	}
-	if n := rows[0]; n.PostID != post.PostID || n.PostRequestID != ids[about] || n.PostBotName != "Fern" || !strings.HasPrefix(n.PostText, "May I move it? Its old") || n.Waiting != 1 ||
+	if n := rows[0]; n.PostID != post.PostID || n.PostRequestID != ids[about] || n.PostBotName != "Fern" || !strings.HasPrefix(n.PostText, "May I move it? Its notes") || n.Waiting != 1 ||
 		n.Asker != "Fern" || n.AskerKind != "bot" || !n.AskerVerified || n.BotID != r.bot.ID {
 		t.Fatalf("row = %+v, want Fern's words about %s, and that one more waits", n, about)
 	}
@@ -159,10 +159,10 @@ func TestTheOpenPostOfAGroupIsItsWords(t *testing.T) {
 	filer := map[string]string{workflow.AgentHeader: "agent-" + turn[:8]}
 	var ids []string
 	for _, slug := range []string{"maple", "clover"} {
-		createLegacyBotForTest(t, r.h, slug, slug, "", true)
-		ids = append(ids, proposeBotUpdateForTest(t, r.h, r.key, slug, "Move "+slug, map[string]any{"legacyPrompt": false}, nil, filer))
+		createBotForTest(t, r.h, slug, slug, "")
+		ids = append(ids, proposeBotUpdateForTest(t, r.h, r.key, slug, "Move "+slug, map[string]any{"allowEmergencyNotices": true}, nil, filer))
 	}
-	open := r.asks(r.bot, "May I move maple?", "Its old prompt is long.", ids[0])
+	open := r.asks(r.bot, "May I move maple?", "Its notes are long.", ids[0])
 	// a second one is the first now (TestAGroupHasOnePostAndOneNotice); a server from before that left it waiting
 	needsExec(t, r.d, `INSERT INTO bot_owner_posts (account_id, bot_id, reason, status, title, body, request_kind, request_id)
 		SELECT account_id, id, 'decision', 'waiting', 'May I move clover?', 'It is like maple.', 'proposal', $2::uuid FROM bots WHERE id = $1`, r.bot.ID, ids[1])
@@ -180,10 +180,10 @@ func TestAPostSaysWhoAsksForABotChange(t *testing.T) {
 	r := newPostRig(t)
 	ids := map[string]string{}
 	for slug, by := range map[string]string{"maple": "", "clover": "", "cedar": "Garden helper"} {
-		createLegacyBotForTest(t, r.h, slug, slug, "", true)
-		ids[slug] = proposeBotUpdateForTest(t, r.h, r.key, slug, "Move "+slug, map[string]any{"legacyPrompt": false}, map[string]any{"proposedBy": by}, nil)
+		createBotForTest(t, r.h, slug, slug, "")
+		ids[slug] = proposeBotUpdateForTest(t, r.h, r.key, slug, "Move "+slug, map[string]any{"allowEmergencyNotices": true}, map[string]any{"proposedBy": by}, nil)
 	}
-	r.asks(r.bot, "May I move maple?", "Its old prompt is long.", ids["maple"])
+	r.asks(r.bot, "May I move maple?", "Its notes are long.", ids["maple"])
 	r.asks(r.bot, "And cedar?", "Someone else asks for it, and I agree.", ids["cedar"])
 	rows := needsRows(t, r.h)
 	if len(rows) != 3 {

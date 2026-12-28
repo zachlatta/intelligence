@@ -236,8 +236,6 @@ func (s *Store) gateAskTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, a struc
 	switch {
 	case len(settled) > 0:
 		why = "part of it needs no answer"
-	case b.LegacyPrompt && why != "": // it was told of none of this
-		return "", a.also, logAskTx(ctx, tx, b, t.ID, "", a.path, "unchecked", why, now)
 	case why == "" && a.also == nil:
 		return a.check, nil, logAskTx(ctx, tx, b, t.ID, a.check, a.path, "asked", "", now)
 	case why == "":
@@ -330,9 +328,6 @@ func (s *Store) GateAsk(ctx context.Context, account int64, host, turnID string,
 		var check string
 		if check, refusal, err = s.gateAskTx(ctx, tx, b, *t, ask, now); err != nil || refusal != nil || a.Run == "" {
 			return err
-		}
-		if check == "" { // a legacy bot's, which came with none
-			return nil
 		}
 		return tx.QueryRow(ctx, `SELECT coalesce((SELECT revision FROM bot_ask_checks WHERE id = $1::uuid AND target = 'run:' || $2), '')`, check, strings.ToLower(a.Run)).Scan(&state)
 	})

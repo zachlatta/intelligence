@@ -180,12 +180,6 @@ describe("logic", () => {
     has(botPatch(form({ primary: false })), { primary: false });
   });
 
-  test("botPatch changes legacyPrompt only when the form has it", () => {
-    has(botPatch(form({ legacyPrompt: true })), { legacyPrompt: true });
-    has(botPatch(form({ legacyPrompt: false })), { legacyPrompt: false });
-    expect("legacyPrompt" in botPatch(form())).toBe(false);
-  });
-
   test("a new bot's empty turns at once is left to the server, and an emptied setting goes back to the default", () => {
     has(botSpec(form({ maxTurns: "2" })), { maxTurns: 2 });
     has(botSpec(form({ maxTurns: "1" })), { maxTurns: 1 });

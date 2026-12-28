@@ -138,114 +138,30 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 		}
 	}
 
-	// Per-bot legacyPrompt setting defaults false and can be toggled via PUT /api/bots/{id}.
-	createBody := `{"slug":"example-bot","name":"Example Bot","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`
-	rec = call(t, h, http.MethodPost, "/api/bots", createBody, sameOriginFetch)
-	if rec.Code != http.StatusCreated {
+	// What the owner wrote is in what a bot is told.
+	if rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"example-bot","name":"Example Bot","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch); rec.Code != http.StatusCreated {
 		t.Fatalf("create bot = %d: %s", rec.Code, rec.Body)
 	}
-	var created bot.Bot
-	decodeBotBody(t, rec.Body.Bytes(), &created)
-	if created.LegacyPrompt {
-		t.Fatal("legacyPrompt should default to false")
-	}
-	rec = call(t, h, http.MethodPut, "/api/bots/example-bot", `{"legacyPrompt":true}`, sameOriginFetch)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("update legacyPrompt = %d: %s", rec.Code, rec.Body)
-	}
-	var updated bot.Bot
-	decodeBotBody(t, rec.Body.Bytes(), &updated)
-	if !updated.LegacyPrompt {
-		t.Fatal("legacyPrompt should be true after PUT")
-	}
-
-	// It takes a bot off the owner's rules, so no agent token changes it: not on, not off, not at creation.
-	denied := func(when, method, path, body string) {
-		t.Helper()
-		if rec := call(t, anon(h), method, path, body, tokenJSON(botToken(t, h, acct, "create", "bot_edit"))); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "owner") {
-			t.Errorf("a token %s = %d %s, want 403", when, rec.Code, rec.Body)
-		}
-	}
-	denied("turning legacyPrompt off", http.MethodPut, "/api/bots/example-bot", `{"legacyPrompt":false}`)
-	denied("creating a bot with legacyPrompt", http.MethodPost, "/api/bots", strings.Replace(strings.Replace(createBody, "example-bot", "third-bot", 1), "{", `{"legacyPrompt":true,`, 1))
-	if rec := call(t, anon(h), http.MethodPut, "/api/bots/example-bot", `{"legacyPrompt":true,"role":"Helps."}`, tokenJSON(editTok)); rec.Code != http.StatusOK {
-		t.Errorf("a token's update that leaves legacyPrompt as it is = %d %s", rec.Code, rec.Body)
-	}
-
-	// A proposal changes it too, alone, and creates a bot with it.
-	isLegacy := func(slug string) any {
-		t.Helper()
-		code, res := sqlPost(t, h, q("SELECT legacy_prompt FROM bot_status WHERE slug = '"+slug+"'"))
-		if code != http.StatusOK || len(res.Rows) != 1 {
-			t.Fatalf("legacy_prompt of %s = %d %v", slug, code, res.Rows)
-		}
-		return res.Rows[0][0]
-	}
-	approver := botToken(t, h, acct, workflow.AgentTokenProposalApprove, workflow.AgentTokenProposalApprovePrivileged)
-	knownApprover(t, d)
-	approve := func(proposal string) {
-		t.Helper()
-		as := hostJSON(hostKey)
-		as[workflow.AgentHeader] = knownFiler // not the one that approves it
-		rec := call(t, h, http.MethodPost, "/api/workflow-proposals", proposal, as)
-		if rec.Code/100 != 2 {
-			t.Fatalf("propose = %d %s", rec.Code, rec.Body)
-		}
-		var p struct{ ID string }
-		decodeBotBody(t, rec.Body.Bytes(), &p)
-		if page := call(t, h, http.MethodGet, "/workflow-proposals/"+p.ID, "", nil).Body.String(); !strings.Contains(page, "Legacy prompt") {
-			t.Error("the proposal's review does not name the legacy prompt")
-		}
-		denied := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+p.ID+"/approve", `{}`, tokenJSON(approver))
-		if denied.Code != http.StatusForbidden || !strings.Contains(denied.Body.String(), "legacyPrompt") {
-			t.Errorf("a token approving a legacyPrompt change = %d %s, want 403", denied.Code, denied.Body)
-		}
-		if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+p.ID+"/approve", `{}`, sameOriginFetch); rec.Code/100 != 2 {
-			t.Fatalf("approve = %d %s", rec.Code, rec.Body)
-		}
-	}
-	// What the bot is told: the old prompt until the owner approves the new one, then that and their rules.
 	rep := wfReport()
 	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "claude-opus-5-5"}, {ID: "claude-haiku-5-5"}}}})
 	sendReport(t, h, rep)
 	allowBotTurns(t, d, "host-1")
-	firstTurn := func(text string) (args hostclient.BotTurnStartArgs) {
-		t.Helper()
-		rec := call(t, h, http.MethodPost, "/api/bots/example-bot/messages", `{"text":"`+text+`"}`, sameOriginFetch)
-		if rec.Code != http.StatusCreated {
-			t.Fatalf("message = %d %s", rec.Code, rec.Body)
-		}
-		var m bot.Message
-		decodeBotBody(t, rec.Body.Bytes(), &m)
-		if err := ts.srv.botEngine.Pass(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		var raw []byte
-		if err := d.Owner.QueryRow(t.Context(), `SELECT args FROM commands WHERE kind = $1 AND args->>'turnId' = $2`, hostclient.BotTurnStartKind, m.TurnID).Scan(&raw); err != nil {
-			t.Fatalf("the turn did not start: %v", err)
-		}
-		decodeBotBody(t, raw, &args)
-		if rec := call(t, h, http.MethodPost, "/api/bots/example-bot/turns/"+m.TurnID+"/cancel", `{}`, sameOriginFetch); rec.Code/100 != 2 {
-			t.Fatalf("cancel = %d %s", rec.Code, rec.Body)
-		}
-		return args
+	rec = call(t, h, http.MethodPost, "/api/bots/example-bot/messages", `{"text":"Hello"}`, sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("message = %d %s", rec.Code, rec.Body)
 	}
-	if args := firstTurn("Before"); strings.Contains(args.Prompt, "About the owner") || strings.Contains(args.Prompt, "fleet-wide") {
-		t.Errorf("a bot on the legacy prompt got the new one:\n%s", args.Prompt)
+	var m bot.Message
+	decodeBotBody(t, rec.Body.Bytes(), &m)
+	if err := ts.srv.botEngine.Pass(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	approve(`{"operation":"bot_update","botSlug":"example-bot","summary":"Use the new prompt","bot":{"legacyPrompt":false}}`)
-	if got := isLegacy("example-bot"); got != false {
-		t.Errorf("after the update proposal legacy_prompt = %v", got)
+	var raw []byte
+	if err := d.Owner.QueryRow(t.Context(), `SELECT args FROM commands WHERE kind = $1 AND args->>'turnId' = $2`, hostclient.BotTurnStartKind, m.TurnID).Scan(&raw); err != nil {
+		t.Fatalf("the turn did not start: %v", err)
 	}
-	if args := firstTurn("After"); !strings.Contains(args.Prompt, "## About the owner\n\n- By the CLI.") || !strings.Contains(args.Prompt, "fleet-wide") {
-		t.Errorf("after the owner approved the new prompt, the bot's lacks the rules:\n%s", args.Prompt)
-	}
-	denied("turning legacyPrompt on", http.MethodPut, "/api/bots/example-bot", `{"legacyPrompt":true}`)
-	if got := isLegacy("example-bot"); got != false {
-		t.Errorf("after a refused token legacy_prompt = %v", got)
-	}
-	approve(`{"operation":"bot_create","summary":"Another bot","bot":{"slug":"second-bot","name":"Second Bot","provider":"claude","model":"claude-opus-5-5","legacyPrompt":true}}`)
-	if got := isLegacy("second-bot"); got != true {
-		t.Errorf("after the create proposal legacy_prompt = %v", got)
+	var args hostclient.BotTurnStartArgs
+	decodeBotBody(t, raw, &args)
+	if !strings.Contains(args.Prompt, "## About the owner\n\n- By the CLI.") || !strings.Contains(args.Prompt, "fleet-wide") {
+		t.Errorf("the bot's prompt lacks the rules:\n%s", args.Prompt)
 	}
 }

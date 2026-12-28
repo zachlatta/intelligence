@@ -1335,12 +1335,8 @@ def creating(browser):
     app.page.get_by_role("button", name="New bot").first.click()
     expect(form.get_by_label("Primary bot")).to_be_visible()
     app.page.keyboard.press("Escape")
-    # a bot's own setting to go without About you
     app.open("gardener")
     app.chat.get_by_role("button", name="Bot settings").click()
-    app.page.get_by_label("Use legacy prompt").check()
-    app.page.get_by_role("button", name="Save settings").click()
-    eventually(lambda: sql("SELECT legacy_prompt FROM bots WHERE slug = 'gardener'")[0][0] is True, "the legacy prompt setting saved")
     # what it learns by itself: on or off, how often, and now
     box = app.page.get_by_role("region", name="Reflection")
     expect(box).to_contain_text("Not reflected yet.")
@@ -5233,15 +5229,12 @@ def about(browser):
         expect(roster).to_be_visible()
         app.done()
 
-        # its address opens it, and says which bots are not told
+        # its address opens it
         api("PUT", "/api/bots/profile", {"content": "- Likes tea."})
-        api("PUT", "/api/bots/chief", {"legacyPrompt": True})
         app = App(browser, path=ROOT + "?about=1", calm=True, **size)
         page = app.page.locator("[data-about]")
         expect(page.locator("[data-about-text]")).to_contain_text("Likes tea.")
-        expect(page.locator("[data-about-subtitle]")).to_have_text("Shared across your bots")
-        expect(page.locator("[data-about-untold]")).to_contain_text("Not told any of this: Chief.")
-        api("PUT", "/api/bots/chief", {"legacyPrompt": False})
+        expect(page.locator("[data-about-subtitle]")).to_contain_text("managed automatically by Chief")
         app.done()
 
 

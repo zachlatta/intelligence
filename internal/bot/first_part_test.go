@@ -20,7 +20,7 @@ const firstPartRule = "When you already have a checked fact that answers part of
 func TestOnlyAnOwnersTurnIsToldToSendItsCheckedPartFirst(t *testing.T) {
 	t.Parallel()
 	b := Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "scout", Name: "Scout", Runtime: RuntimePaseo}
-	legacy, box := legacyBot(b), b
+	box := b
 	box.Runtime = RuntimeContainer
 	message, routine, reflect := Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"}, Turn{Kind: "routine"}, Turn{Kind: KindReflect}
 	asks := []Message{{ID: 1, Role: "user", Origin: OriginOwner, Body: "Is the shed locked?"}}
@@ -29,16 +29,15 @@ func TestOnlyAnOwnersTurnIsToldToSendItsCheckedPartFirst(t *testing.T) {
 		in   PromptInput
 		want int
 	}{
-		"the owner's message":          {PromptInput{Bot: b, Turn: message, Messages: asks}, 1},
-		"their first":                  {PromptInput{Bot: b, Turn: message, Messages: asks, FirstOwnerTurn: true}, 1},
-		"a session that goes on":       {PromptInput{Bot: b, Turn: message, Messages: asks, Continuing: true}, 1},
-		"in a container":               {PromptInput{Bot: box, Turn: message, Messages: asks}, 1},
-		"two messages and another's":   {PromptInput{Bot: b, Turn: message, Messages: slices.Concat(asks, other, asks)}, 1},
-		"a routine":                    {PromptInput{Bot: b, Turn: routine, Routine: &Routine{Name: "Sweep", Instructions: "Look."}}, 0},
-		"another bot's request":        {PromptInput{Bot: b, Turn: message, Messages: other}, 0},
-		"a reflection":                 {PromptInput{Bot: b, Turn: reflect}, 0},
-		"a bot with its legacy prompt": {PromptInput{Bot: legacy, Turn: message, Messages: asks}, 0},
-		"a heartbeat":                  {PromptInput{Bot: b, Turn: Turn{Kind: "heartbeat"}}, 0},
+		"the owner's message":        {PromptInput{Bot: b, Turn: message, Messages: asks}, 1},
+		"their first":                {PromptInput{Bot: b, Turn: message, Messages: asks, FirstOwnerTurn: true}, 1},
+		"a session that goes on":     {PromptInput{Bot: b, Turn: message, Messages: asks, Continuing: true}, 1},
+		"in a container":             {PromptInput{Bot: box, Turn: message, Messages: asks}, 1},
+		"two messages and another's": {PromptInput{Bot: b, Turn: message, Messages: slices.Concat(asks, other, asks)}, 1},
+		"a routine":                  {PromptInput{Bot: b, Turn: routine, Routine: &Routine{Name: "Sweep", Instructions: "Look."}}, 0},
+		"another bot's request":      {PromptInput{Bot: b, Turn: message, Messages: other}, 0},
+		"a reflection":               {PromptInput{Bot: b, Turn: reflect}, 0},
+		"a heartbeat":                {PromptInput{Bot: b, Turn: Turn{Kind: "heartbeat"}}, 0},
 	} {
 		system, turn := BuildPrompt(tc.in)
 		if n := strings.Count(turn, firstPartRule); n != tc.want {

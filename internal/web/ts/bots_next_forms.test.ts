@@ -23,7 +23,7 @@ test("Save settings and Create wait for the models: a form without its model fie
   globalThis.fetch = (async (_url: string, init: RequestInit) => {
     const { query } = JSON.parse(String(init.body)) as { query: string };
     if (query === MODELS_QUERY) await slow;
-    const rows = query.includes("bot_model_groups") && !query.includes("WHERE") ? [["g1", "Main group"]] : [[...text, false, false, false, false, false, true]];
+    const rows = query.includes("bot_model_groups") && !query.includes("WHERE") ? [["g1", "Main group"]] : [[...text, false, false, false, false, true]];
     return new Response(JSON.stringify({ columns: [], rows }), { status: 200, headers: { "Content-Type": "application/json" } });
   }) as unknown as typeof fetch;
   const bot = { id: "b1", slug: "fern", name: "Fern", status: "active", archived: false, defaultThreadId: "th-1" } as BotRosterRow;
@@ -43,7 +43,7 @@ test("Save settings and Create wait for the models: a form without its model fie
   await settle();
   expect([send(), host.querySelectorAll("[name=model]").length]).toEqual([[false, true], 2]); // a new bot has no name yet
   // Settings shows what the bot has, or saving anything else would change it.
-  expect(["ownerMain", "legacyPrompt", "commsWakes", "allowEmergencyNotices"].map((n) => host.querySelector<HTMLInputElement>(`[name=${n}]`)?.checked)).toEqual([false, false, false, true]);
+  expect(["ownerMain", "commsWakes", "allowEmergencyNotices"].map((n) => host.querySelector<HTMLInputElement>(`[name=${n}]`)?.checked)).toEqual([false, false, true]);
   flushSync(() => root.unmount());
   globalThis.fetch = realFetch;
   await dom.cleanup();

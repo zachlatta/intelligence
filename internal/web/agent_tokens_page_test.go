@@ -399,7 +399,7 @@ func TestAgentTokenEndSaysWhoInWords(t *testing.T) {
 }
 
 // TestAgentTokenWordsLeaveStandingRulesToTheOwner: the server lets no token write the owner's
-// standing rules or change which bots go without them; the permissions that come close say so, and a
+// standing rules or let a bot send emergency notices; the permissions that come close say so, and a
 // refused try reads in words, with no bot missing from it.
 func TestAgentTokenWordsLeaveStandingRulesToTheOwner(t *testing.T) {
 	t.Parallel()
@@ -411,7 +411,7 @@ func TestAgentTokenWordsLeaveStandingRulesToTheOwner(t *testing.T) {
 	_, narrow := issueAgentToken(t, h, key, `{"scope":"repo","scopeValue":"/srv/garden","actions":["input"]}`)
 	for _, c := range []struct{ method, path, body, token string }{
 		{http.MethodPut, "/api/bots/owner-rules", `{"content":"Mine now"}`, edits},
-		{http.MethodPut, "/api/bots/rain-keeper", `{"legacyPrompt":true}`, edits},
+		{http.MethodPut, "/api/bots/rain-keeper", `{"allowEmergencyNotices":true}`, edits},
 		{http.MethodGet, "/api/bots/owner-rules", "", narrow},
 	} {
 		if rec := call(t, h, c.method, c.path, c.body, tokenJSON(c.token)); rec.Code != http.StatusForbidden {

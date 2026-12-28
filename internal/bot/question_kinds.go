@@ -58,11 +58,3 @@ func requestKindTx(ctx context.Context, tx pgx.Tx, account int64, q postRequest)
 
 // kindRule is what the prompt says of kinds.
 const kindRule = ". A decision's `--kind`: money, message, new_access or cannot_be_undone; else, if your files allow, do it, say so"
-
-// told is rule, in the prompt of a bot that is held to kinds: "" for one with its legacy prompt.
-func (b Bot) told(rule string) string {
-	if b.LegacyPrompt {
-		return ""
-	}
-	return rule
-}

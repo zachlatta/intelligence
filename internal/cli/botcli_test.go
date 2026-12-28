@@ -640,7 +640,7 @@ func TestBotCLIProposeReasonAndUnknownAskerNote(t *testing.T) {
 	}
 
 	// Neither who nor why known: still files (backward compatible), and stderr explains how to add them.
-	code, _, errOut, body := run(nil, "propose", "update", "fern", "--legacy-prompt=false", "--summary", "Use new prompt")
+	code, _, errOut, body := run(nil, "propose", "update", "fern", "--max-turns", "3", "--summary", "Chat while it works")
 	if code != 0 {
 		t.Fatalf("propose without who/why exit = %d: %s", code, errOut)
 	}
@@ -652,7 +652,7 @@ func TestBotCLIProposeReasonAndUnknownAskerNote(t *testing.T) {
 	}
 
 	// With --reason and --proposed-by: no warning, both sent.
-	code, _, errOut, body = run(nil, "propose", "update", "fern", "--legacy-prompt=false", "--summary", "Use new prompt",
+	code, _, errOut, body = run(nil, "propose", "update", "fern", "--max-turns", "3", "--summary", "Chat while it works",
 		"--reason", "Owner asked to upgrade garden bots", "--proposed-by", "Garden helper")
 	if code != 0 {
 		t.Fatalf("propose with reason/proposed-by exit = %d: %s", code, errOut)
@@ -666,7 +666,7 @@ func TestBotCLIProposeReasonAndUnknownAskerNote(t *testing.T) {
 
 	// With INTELLIGENCE_RUN_ID env: automatically populates runId and suppresses unknown-asker warning.
 	code, _, errOut, body = run(map[string]string{"INTELLIGENCE_RUN_ID": testWorkflow},
-		"propose", "update", "fern", "--legacy-prompt=false", "--summary", "Use new prompt")
+		"propose", "update", "fern", "--max-turns", "3", "--summary", "Chat while it works")
 	if code != 0 {
 		t.Fatalf("propose with INTELLIGENCE_RUN_ID exit = %d: %s", code, errOut)
 	}
@@ -675,6 +675,44 @@ func TestBotCLIProposeReasonAndUnknownAskerNote(t *testing.T) {
 	}
 	if body["runId"] != testWorkflow {
 		t.Errorf("runId = %#v, want %q", body["runId"], testWorkflow)
+	}
+}
+
+// The old prompt is gone: asking for it is refused before anything is sent, and --legacy-prompt=false, which a
+// script may still say, sends nothing of it.
+func TestBotCLIRefusesTheOldPrompt(t *testing.T) {
+	t.Parallel()
+	calls, getenv, srv := botCLIServer(t)
+	run := func(args ...string) (int, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		return BotCLI(context.Background(), args, getenv, strings.NewReader(""), &out, &errOut, srv.Client()), errOut.String()
+	}
+	for _, flag := range []string{"--legacy-prompt", "--legacy-prompt=true", "--legacy-prompt=maybe"} {
+		for _, args := range [][]string{
+			{"propose", "update", "fern", "--summary", "Go back", flag},
+			{"propose", "create", "--slug", "fern", "--name", "Fern", "--summary", "A bot", flag},
+			{"update", "fern", flag},
+			{"create", "--slug", "fern", "--name", "Fern", flag},
+		} {
+			if code, errOut := run(args...); code != 2 || !strings.Contains(errOut, "the old prompt is gone") {
+				t.Errorf("%v = %d %q, want it refused, as the old prompt is gone", args, code, errOut)
+			}
+		}
+	}
+	if n := len(calls()); n != 0 {
+		t.Fatalf("%d requests were sent", n)
+	}
+	if code, errOut := run("propose", "update", "fern", "--summary", "Chat while it works", "--max-turns", "3", "--legacy-prompt=false"); code != 0 {
+		t.Fatalf("with --legacy-prompt=false = %d %s", code, errOut)
+	}
+	sent := calls()
+	patch, _ := sent[len(sent)-1].body["bot"].(map[string]any)
+	if _, named := patch["legacyPrompt"]; named || patch["maxTurns"] != 3.0 {
+		t.Errorf("sent %v, want only maxTurns", patch)
+	}
+	if strings.Contains(BotCLIUsage, "legacy-prompt") {
+		t.Error("the help still speaks of the old prompt")
 	}
 }
 

@@ -15,8 +15,8 @@ func promptCases() map[string]PromptInput {
 	turn := Turn{ID: "22222222-2222-4222-8222-222222222222", Kind: "message", CreatedAt: at}
 	files := map[string]string{"SOUL.md": "Be kind.", "AGENTS.md": "Work well.", "MEMORY.md": "Facts.", "pages/plan.md": "# Plan", "memory/2026-01-01.md": "x"}
 	msgs := []Message{{ID: 7, Origin: OriginOwner, Author: "account:ann", Body: "Hello?", CreatedAt: at}}
-	primary, container, busy, legacy := b, b, b, b
-	primary.Primary, container.Runtime, busy.MaxTurns, legacy.LegacyPrompt = true, RuntimeContainer, 3, true
+	primary, container, busy := b, b, b
+	primary.Primary, container.Runtime, busy.MaxTurns = true, RuntimeContainer, 3
 	routine := turn
 	routine.Kind = "routine"
 	// every line break there is, in every place that quotes what someone wrote
@@ -48,13 +48,12 @@ func promptCases() map[string]PromptInput {
 		"lanes":                       {Bot: busy, Turn: turn, Files: files, Messages: msgs, Now: at},
 		"routine":                     {Bot: b, Turn: routine, Files: files, Routine: &Routine{Name: "Digest", Instructions: "Look."}, Now: at},
 		"heartbeat":                   {Bot: b, Turn: Turn{ID: turn.ID, Kind: "heartbeat"}, Now: at},
-		"legacy_prompt":               {Bot: legacy, Turn: turn, Files: files, Messages: msgs, OwnerRules: "- Always check first.", OwnerRulesChanged: true, Now: at},
 		"owner_rules":                 {Bot: b, Turn: turn, Files: files, Messages: msgs, OwnerRules: "- Always check first.", OwnerRulesChanged: true, Now: at},
 	}
 }
 
 // promptsBeforeChannels pins the system prompt, turn and shared rules hash with topic wakes off.
-// All 16 cases include the cancel options, session scope and owner decision rules.
+// All 15 cases include the cancel options, session scope and owner decision rules.
 // The test removes ackPrompt, laterPrompt and finalNote before hashing.
 var promptsBeforeChannels = map[string]string{
 	"chat":                        "ff8ea6691fc7ed67aaccd38de894b35e0912ebcc99e25e1c50d5f7297ea00c93",
@@ -63,7 +62,6 @@ var promptsBeforeChannels = map[string]string{
 	"lanes":                       "1da6d6fac6255f981c998dc48fdd339a3f7e32d1044ede7e0a8db9051afcd96f",
 	"primary":                     "84d7e7118483432779f594d1614158597109f3b1c121ee023c3c91e0b98b1456",
 	"routine":                     "533bc8f1bcdbfb2c6bc4dc313944eec402c5fdb2844a7e2f9e85a0ba376218ff",
-	"legacy_prompt":               "2da3b44408bbbbdcb69ad5435f09afc86da33557b7bf013409960800ca34c906",
 	"owner_rules":                 "cb45fab59a0008f1e6370812a34e59a9c91095130165a093503311a9aee668df",
 	"owner_main, container":       "f664b161dfab35d920144ee2eac9d2b32bf153aadd3d9cc6f2e379938691123e",
 	"owner_main, just turned off": "a30549793646b7bab86408ff5dcb57e73b4489f4964252472ad0ecebffd9c14e",
@@ -75,7 +73,7 @@ var promptsBeforeChannels = map[string]string{
 	"owner_main, main":            "edca4c58282676c69b3f04fb816e462b7c00e30e04edd39423dd43bd19a8ecd4",
 }
 
-// finalNote is what a message turn is told of its final answer, but to a bot with LegacyPrompt.
+// finalNote is what a message turn is told of its final answer.
 const finalNote = " It is posted after a `bot reply` too, so if the whole answer is already sent, answer exactly " + NoReply + "."
 
 // A bot whose topic wakes are off (every bot, until its owner turns them on) gets byte for byte the
@@ -84,8 +82,8 @@ func TestAPromptWithoutTopicWakesIsWhatItWasBeforeChannels(t *testing.T) {
 	t.Parallel()
 	for name, in := range promptCases() {
 		system, turn := BuildPrompt(in)
-		asked := 0 // later than those: only an owner's message, and no bot with LegacyPrompt, is told of acks
-		if len(in.Messages) > 0 && !in.Bot.LegacyPrompt {
+		asked := 0 // later than those: only an owner's message is told of acks
+		if len(in.Messages) > 0 {
 			asked = 1
 		}
 		if n := strings.Count(turn, ackPrompt); n != asked {

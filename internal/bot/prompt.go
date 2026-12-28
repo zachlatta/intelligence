@@ -146,7 +146,7 @@ type PromptInput struct {
 	OwnerRules        string         // About you, which every bot of the account is told (omitted when empty)
 	OwnerRulesChanged bool           // true when OwnerRules changed since the warm session's last turn
 	Topic             *TopicPrompt   // a topic turn's topic (comms_engine.go)
-	FirstOwnerTurn    bool           // true on a non-legacy bot's first turn that answers the owner (firstOwnerTurnTx)
+	FirstOwnerTurn    bool           // true on a bot's first turn that answers the owner (firstOwnerTurnTx)
 	NoSteward         bool           // no primary bot keeps About you up to date (another bot's turn)
 	ProfileNotes      []ProfileNote  // what other bots passed on for it, for the primary bot to add
 	ProfileNotesMore  int            // how many more of them wait
@@ -233,44 +233,26 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 				fmt.Fprintf(&b, "- %s\n", p)
 			}
 		}
-		if bt.LegacyPrompt {
-			list("Your skills", skills, indexEntries)
-		} else {
-			writeSkillIndex(&b, skills, companionCount, in.Files)
-		}
+		writeSkillIndex(&b, skills, companionCount, in.Files)
 		list("Your pages", pages, indexEntries)
 		list("Recent memory", memory, recentMemoryFiles)
 	}
 
 	if bt.Primary {
-		with := "" // its command is listed below
-		if bt.LegacyPrompt {
-			with = " (`intelligence bot delegate`)"
-		}
 		b.WriteString("\n## Chief of Staff\n\n" +
-			"As primary front door, handle general requests, delegate to a specialist" + with + ", or " +
+			"As primary front door, handle general requests, delegate to a specialist, or " +
 			"suggest + New bot on /bots — never scold the owner for messaging the \"wrong\" bot.\n")
 		writeRoster(&b, in.Roster)
 	}
 
-	if !bt.LegacyPrompt && strings.TrimSpace(in.OwnerRules) != "" {
+	if strings.TrimSpace(in.OwnerRules) != "" {
 		fmt.Fprintf(&b, "\n## About the owner\n\n%s\n", ownerRulesText(in.OwnerRules))
-	}
-
-	rulesLead, goalsLead := skillRules(bt, in.Turn)+"\n"+profileRule(bt, in.NoSteward), goalRules
-	ownerLines, notifyReason, needed := ownerReplyRules, "--reason decision|asked|urgent ", "needed"+kindRule
-	if bt.LegacyPrompt {
-		goalsLead = legacyGoalRules
-		ownerLines, notifyReason, needed = legacyOwnerReplyRules, "", "something needs them"
-		rulesLead = "- Your memory, skills and pages are yours alone: keep what you learn in this bot's own files (edit them here, or\n" +
-			"  `intelligence bot file write`), never another's.\n" +
-			legacySkillRules(bt, in.Turn)
 	}
 
 	b.WriteString(`
 ## Rules
 
-` + rulesLead + `
+` + skillRules(bt, in.Turn) + "\n" + profileRule(bt, in.NoSteward) + `
 - Read skills (start-here included) silently: never print, quote or dump one or its raw JSON.
 - Match your effort to the message: no full sweep for a quick ping or simple question.
 - Factory Tasks for execution: think, investigate, decide, plan, brief, answer its questions, review, report here;
@@ -284,7 +266,7 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 
 Only for what the owner reads. Briefs, notes, bot, guest or business messages keep their own rules; your own files win.
 
-` + ownerLines + `
+` + ownerReplyRules + `
 - Links are full (https://...), copied or opened, never guessed.
 - Every time, in a range too, is in the owner's zone, named, converted if the source differs. One about the home or its guests gives
   the home zone's first, then the owner's. No routine's schedule moves.
@@ -298,17 +280,13 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
   ` + "`intelligence__show_signoff`" + `, ` + "`propose_mutation`" + ` or any with an MCP App (` + "`_meta.ui.resourceUri`" + `)
 - ` + "`intelligence bot quiet [--summary <text>]`" + `: a routine found nothing new: post nothing`)
 	if bt.AllowEmergencyNotices {
-		b.WriteString("\n- `intelligence bot notify " + notifyReason + "--title <t> [--body <b>] [--urgency low|normal|urgent|emergency]`: tell the owner on their phone, at most one ordinary, one urgent, and one emergency notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when " + needed + ". Use `--urgency emergency` (sounds even at night) ONLY for real emergencies: a guest cannot get in; heat failing with guests or a pet inside, or pipes about to freeze; fire, flood, a break-in or someone in danger. Never for a failed bot, a login or a deploy")
+		b.WriteString("\n- `intelligence bot notify --reason decision|asked|urgent --title <t> [--body <b>] [--urgency low|normal|urgent|emergency]`: tell the owner on their phone, at most one ordinary, one urgent, and one emergency notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when needed" + kindRule + ". Use `--urgency emergency` (sounds even at night) ONLY for real emergencies: a guest cannot get in; heat failing with guests or a pet inside, or pipes about to freeze; fire, flood, a break-in or someone in danger. Never for a failed bot, a login or a deploy")
 	} else {
-		b.WriteString("\n- `intelligence bot notify " + notifyReason + "--title <t> [--body <b>] [--urgency low|normal|urgent]`: tell the owner on their phone, at most one ordinary and one urgent notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when " + needed)
-	}
-	routines := routineLine
-	if bt.LegacyPrompt {
-		routines = legacyRoutineLine
+		b.WriteString("\n- `intelligence bot notify --reason decision|asked|urgent --title <t> [--body <b>] [--urgency low|normal|urgent]`: tell the owner on their phone, at most one ordinary and one urgent notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when needed" + kindRule)
 	}
 	b.WriteString(`
 - ` + "`intelligence bot file ls|read|write|rm|search [--path <p>] [--content <text>|@<file>|-] [--query <words>]`" + `
-` + routines + `
+` + routineLine + `
 - ` + "`intelligence bot done [--summary <text>]`" + `: end the turn early`)
 	if bt.Primary {
 		b.WriteString("\n- `intelligence bot delegate --to <slug> --text <text>|@<file>|- [--as-goal --title <t> --criteria <c>]`: hand off work (or a goal) to a specialist (primary only; not another bot's request)")
@@ -318,7 +296,7 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 
 ## Goals (autonomous multi-round work)
 
-` + goalsLead + `
+` + goalRules + `
 
 - ` + "`intelligence bot goal ls [--status open|all]`" + `
 - ` + "`intelligence bot goal show <id-or-prefix>`" + `
@@ -367,10 +345,10 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 	t.WriteString(in.awayNote())
 	writeUnsaved(&t, in.Unsaved)
 	t.WriteString(changedFilesNote(in.ChangedFiles))
-	if !bt.LegacyPrompt && in.OwnerRulesChanged {
+	if in.OwnerRulesChanged {
 		t.WriteString(ownerRulesChangedNote(in.OwnerRules))
 	}
-	if !bt.LegacyPrompt && bt.Primary {
+	if bt.Primary {
 		writeProfileNotes(&t, in.ProfileNotes, in.ProfileNotesMore)
 	}
 	if in.Continuing {
@@ -487,24 +465,21 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 			t.WriteString(boundNote(m))
 			fmt.Fprintf(&t, "\n[%s, %s]\n%s\n", saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), body)
 		}
-		if in.FirstOwnerTurn && !bt.LegacyPrompt {
+		if in.FirstOwnerTurn {
 			t.WriteString("\n## First-turn setup\n" +
 				"This is your first message from the owner. Act on what they asked right away instead of asking redundant setup questions.\n" +
 				"- Tailor `SOUL.md` (clear role/mission), `USER.md` (relevant owner context), and `AGENTS.md` (domain boundaries) to match their request (keep what is already specific).\n" +
 				"- If their request implies a repeatable bot-specific procedure, create your first `" + hostclient.BotSkillPath("<name>") + "` (with YAML `name` and `description` frontmatter). Keep fleet-wide tool/API/host/repo knowledge in PDW shared skills.\n" +
 				"- If their request implies a recurring check, set up (or propose, if scope/cadence needs confirmation) the right routine using a lightweight `--gate` command when possible.\n")
 		}
-		if !bt.LegacyPrompt && hasOwnerMessage(in.Messages) {
+		if hasOwnerMessage(in.Messages) {
 			t.WriteString(ackPrompt)
 		}
-		if !bt.LegacyPrompt && slices.ContainsFunc(in.Messages, func(m Message) bool { return m.Origin == OriginOwner }) {
+		if slices.ContainsFunc(in.Messages, func(m Message) bool { return m.Origin == OriginOwner }) {
 			t.WriteString(laterPrompt)
 		}
-		t.WriteString("\nAnswer them. Your final answer is posted to the thread as your reply.")
-		if !bt.LegacyPrompt {
-			t.WriteString(" It is posted after a `bot reply` too, so if the whole answer is already sent, answer exactly " + NoReply + ".")
-		}
-		t.WriteString("\n")
+		t.WriteString("\nAnswer them. Your final answer is posted to the thread as your reply. " +
+			"It is posted after a `bot reply` too, so if the whole answer is already sent, answer exactly " + NoReply + ".\n")
 	default:
 		t.WriteString("\nThis is a heartbeat: check on your work. If there is nothing to tell the owner, answer exactly " + HeartbeatOK + ".\n")
 	}
@@ -599,10 +574,10 @@ func (in PromptInput) retryNote() string {
 }
 
 // laterPrompt is told on a turn that may promise (mayPromise): one with a message the owner sent there, not a copy
-// of theirs, but to a bot with LegacyPrompt.
+// of theirs.
 const laterPrompt = "\nIf your answer promises to come back later, post it with `intelligence bot reply --later <2h, or an RFC 3339 time> --text <text>`: you are woken then if you have sent nothing more about it.\n"
 
-// ackPrompt is told on a turn with a message of the owner's, but to a bot with LegacyPrompt.
+// ackPrompt is told on a turn with a message of the owner's.
 const ackPrompt = "\nIf this will take >20s of tool work (research, multi-step queries, launching a run), send a quick 1-line `intelligence bot reply --ack --text \"<what you're checking>\"` first (it does not replace your final answer; if it is refused, just go on); keep quick answers to one short reply (<30s). " +
 	"When you already have a checked fact that answers part of the question and the next step will likely take over 20 s (browser, page fetches, a long job), send that part first, also with `--ack`, once per request at most, in at most 60 words: only facts that no later step should change, and what you are still checking. Skip it when the full answer is seconds away. An urgent step (an alert, heat, a lockout) always goes first. " +
 	"Then finish all the checks as usual; your final answer is still complete, but does not repeat that part at length. If a later check does change it, say so first. " +
@@ -747,32 +722,12 @@ func profileRule(bt Bot, noSteward bool) string {
 		"`intelligence bot profile note` instead of duplicating it locally."
 }
 
-// goalRules and legacyGoalRules (kept for bots with LegacyPrompt, byte for byte) say when to make a goal.
-const (
-	goalRules       = "For multi-step work you may create a goal with checkable finish criteria, no approval."
-	legacyGoalRules = "When the owner gives you an open-ended, multi-step objective (or a routine uncovers a problem needing one), you may\n" +
-		"create a goal with verifiable finish criteria, no approval needed. Answer quick questions without one."
-)
+// goalRules says when to make a goal.
+const goalRules = "For multi-step work you may create a goal with checkable finish criteria, no approval."
 
-// legacySkillRules is the exact pre-two-tier skillRules text kept for bots with LegacyPrompt enabled.
-func legacySkillRules(bt Bot, tr Turn) string {
-	turnRef := "<turn-id>"
-	if tr.ID != "" {
-		turnRef = tr.ID
-	}
-	return "- Skills:\n" +
-		"  - **Shared skills** (every bot's and agent's, via `pdw call`: `skills__skill_search`, `skills__skill_read`, `skills__skill_write`, `skills__skill_edit`, `skills__skill_delete`).\n" +
-		"  - **Individual skills** (yours: `" + hostclient.BotSkillPath("<name>") + "`).\n" +
-		"  - On a shared write, edit or delete, pass `provenance`: `bot/" + bt.Slug + " (turn " + turnRef + "): <why, concisely>`."
-}
-
-// routineLine and legacyRoutineLine (kept for bots with LegacyPrompt, byte for byte) are the routine command.
-const (
-	routineLine = "- `intelligence bot routine ls|create|update|pause|resume|rm <id>`: your routines (active at once; " +
-		"`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339> [--too-late-after <RFC3339>])`)"
-	legacyRoutineLine = "- `intelligence bot routine ls|create|update|pause|resume|rm`: your own routines (active at once; " +
-		"`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339>)`, `update|pause|resume|rm <id>`)"
-)
+// routineLine is in the shared rules, so a change to it starts every bot's session anew.
+const routineLine = "- `intelligence bot routine ls|create|update|pause|resume|rm <id>`: your routines (active at once; " +
+	"`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339> [--too-late-after <RFC3339>])`)"
 
 // ownerReplyRules says how long a reply to the owner is, and what of it goes in its details (SplitDetails).
 const ownerReplyRules = `- They read on a phone, fast. The first sentence answers. If you need something, ask one thing next,
@@ -783,16 +738,6 @@ const ownerReplyRules = `- They read on a phone, fast. The first sentence answer
   broken, any question. After it: what you checked and could not, timing, small risks, what is unconfirmed, what
   you changed unasked, what else waits on them, links to more. Nowhere: what went well, your plans, what you did not do.
 - Plain words: no internal or settings names, run ids or command names; a request's first line says what changes.`
-
-// legacyOwnerReplyRules is the exact text ownerReplyRules replaced, kept for bots with LegacyPrompt enabled.
-const legacyOwnerReplyRules = `- They read on a phone, in seconds, and skip the end. The first sentence answers. If you need something, ask one thing
-  next, as a question one word can answer. Never end with an ask.
-- A simple question gets one or two short sentences, under 60 words; anything else about 80. Go over only for a draft to
-  approve, a list they asked for, or the lines below.
-- Always say, in a line each: your mistakes, however small; a change in what you do unasked; who can wrongly get in or be
-  locked out; what is unsafe, broken or unconfirmed, even if told before; and what else on this waits on them (not as a
-  question; link and deadline). Leave out background: what went well, how you know, your plans, what you did not do.
-- Plain words: no internal or settings names, run ids or command names; a request's first line says what changes for the owner. Say what you checked and could not.`
 
 // readingRuns says how a bot of runtime reads workflow runs. A V1 (paseo) turn runs on its host,
 // where intelligence sql reads them with the host's key. A V2 container turn's agent socket serves

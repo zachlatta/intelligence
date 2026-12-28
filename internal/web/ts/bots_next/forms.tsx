@@ -16,7 +16,7 @@ export function formValues(form: HTMLFormElement, template = ""): BotFormValues 
   const d = new FormData(form);
   const v = (name: string): string => String(d.get(name) ?? "");
   return {
-    name: v("name"), emoji: v("emoji"), slug: v("slug"), role: v("role"), template, primary: d.has("primary"), ownerMain: d.has("ownerMain"), legacyPrompt: d.has("legacyPrompt"),
+    name: v("name"), emoji: v("emoji"), slug: v("slug"), role: v("role"), template, primary: d.has("primary"), ownerMain: d.has("ownerMain"),
     reflectEnabled: d.has("reflectEnabled"), reflectEveryHours: v("reflectEveryHours"), allowEmergencyNotices: d.has("allowEmergencyNotices"), modelGroup: v("modelGroup"),
     bgModelGroup: v("bgModelGroup"), preferModel: v("useFirst") === "model", bgPreferModel: v("bgUseFirst") === "model", model: v("model"), thinking: v("thinking"), bgModel: v("bgModel"), bgThinking: v("bgThinking"),
     runtime: v("runtime"), host: v("host"), notifyPolicy: v("notifyPolicy"), maxTurns: v("maxTurns"), maxGoals: v("maxGoals"), quietStart: v("quietStart"), quietEnd: v("quietEnd"),
@@ -136,8 +136,8 @@ export function Settings({ bot }: { bot: BotRosterRow }): ReactNode {
   const now: Defaults = {
     name: col(0), emoji: col(1), role: col(2), primary: r[3] === true, modelGroup: col(4), bgModelGroup: col(5), model: both(col(6), col(7)), thinking: col(8),
     bgModel: both(col(9), col(10)), bgThinking: col(11), runtime: col(12), host: col(13), notifyPolicy: col(14), quietStart: col(15), quietEnd: col(16),
-    quietTz: col(17), repo: col(18), repoUrl: col(19), preferModel: r[20] === true, bgPreferModel: r[21] === true, ownerMain: r[22] === true, legacyPrompt: r[23] === true, commsWakes: r[24] === true, allowEmergencyNotices: r[25] === true, maxTurns: col(26),
-    reflectEnabled: r[27] === true, reflectEveryHours: col(28), maxGoals: col(32),
+    quietTz: col(17), repo: col(18), repoUrl: col(19), preferModel: r[20] === true, bgPreferModel: r[21] === true, ownerMain: r[22] === true, commsWakes: r[23] === true, allowEmergencyNotices: r[24] === true, maxTurns: col(25),
+    reflectEnabled: r[26] === true, reflectEveryHours: col(27), maxGoals: col(31),
   };
   // It shows the last answer it had until a new one comes, and starts over with that when it says otherwise: saved as they
   // were, old settings would undo what was changed since. What the reader has begun to change stays, and so does their place.
@@ -165,7 +165,7 @@ export function Settings({ bot }: { bot: BotRosterRow }): ReactNode {
         {!bot.archived && <button type="button" onClick={edit} className="tap shrink-0 rounded-full border border-solid border-line-strong px-4 py-1.5 text-[14px] font-semibold hover:bg-raised">Edit look</button>}
       </div>
       {editing && <EditBot bot={bot} now={now} onClose={() => setEditing(false)} />}
-      <div ref={box} className="flex flex-col gap-5" onInput={() => { changed.current = true; }}><SettingsForm key={`${fresh} ${drawn.current}`} bot={bot} now={now} last={{ at: col(29), status: col(30), summary: col(31) }} /></div>
+      <div ref={box} className="flex flex-col gap-5" onInput={() => { changed.current = true; }}><SettingsForm key={`${fresh} ${drawn.current}`} bot={bot} now={now} last={{ at: col(28), status: col(29), summary: col(30) }} /></div>
     </>
   );
 }
@@ -234,7 +234,6 @@ function SettingsForm({ bot, now, last }: { bot: BotRosterRow; now: Defaults; la
       <label className="check"><input type="checkbox" name="primary" defaultChecked={now.primary} onChange={() => engine.haptics.play("tick")} /> Primary bot (Chief of Staff; pinned first and knows your live bot roster)</label>
       <label className="check"><input type="checkbox" name="ownerMain" defaultChecked={now.ownerMain} onChange={() => engine.haptics.play("tick")} /> Only you and the bot in the main chat (it does its other work in the background, and posts here when it needs you)</label>
       <label className="check"><input type="checkbox" name="allowEmergencyNotices" defaultChecked={now.allowEmergencyNotices} onChange={() => engine.haptics.play("tick")} /> Allow emergency notices (sounds like an alarm even at night — only for real emergencies such as a locked-out guest, heating failure with guests or a pet inside or freezing pipes, fire, flood, break-in, or someone in danger)</label>
-      <label className="check"><input type="checkbox" name="legacyPrompt" defaultChecked={now.legacyPrompt} onChange={() => engine.haptics.play("tick")} /> Use legacy prompt (keep the previous prompt format; the bot is not told About you)</label>
       <input type="hidden" name="commsShown" />
       <label className="check"><input type="checkbox" name="commsWakes" defaultChecked={now.commsWakes} onChange={() => engine.haptics.play("tick")} /> Topics in Channels may wake it. Off: no topic wakes it, not even you, and its instructions do not mention Channels</label>
       <Reflection bot={bot} now={now} last={last} />

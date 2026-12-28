@@ -26,7 +26,7 @@ func newGroupRig(t *testing.T, slugs ...string) *groupRig {
 	r := &groupRig{postRig: newPostRig(t)}
 	r.turnID = r.turn(r.bot)
 	for _, slug := range slugs {
-		createLegacyBotForTest(t, r.h, slug, strings.ToUpper(slug[:1])+slug[1:], "", true)
+		createBotForTest(t, r.h, slug, strings.ToUpper(slug[:1])+slug[1:], "")
 	}
 	return r
 }
@@ -35,7 +35,7 @@ func newGroupRig(t *testing.T, slugs ...string) *groupRig {
 func (r *groupRig) file(refs []string, patch map[string]any, want int) proposedAnswer {
 	r.t.Helper()
 	rec := call(r.t, anon(r.h), http.MethodPost, "/api/workflow-proposals",
-		jsonBody(r.t, map[string]any{"operation": "bot_update", "botIds": refs, "summary": "Move the garden bots to the new prompt", "bot": patch}),
+		jsonBody(r.t, map[string]any{"operation": "bot_update", "botIds": refs, "summary": "Let the garden bots wake you", "bot": patch}),
 		map[string]string{"Authorization": "Bearer " + r.key, "Content-Type": "application/json", workflow.AgentHeader: "agent-" + r.turnID[:8]})
 	if rec.Code != want {
 		r.t.Fatalf("file for %v = %d %s, want %d", refs, rec.Code, rec.Body, want)
@@ -49,11 +49,11 @@ func (r *groupRig) file(refs []string, patch map[string]any, want int) proposedA
 	return out
 }
 
-// filed is file for the bots' new prompt, by slug.
+// filed is file for a change only the owner may approve, by slug.
 func (r *groupRig) filed(slugs ...string) map[string]string {
 	r.t.Helper()
 	ids := map[string]string{}
-	for _, p := range r.file(slugs, map[string]any{"legacyPrompt": false}, http.StatusCreated).Proposals {
+	for _, p := range r.file(slugs, map[string]any{"allowEmergencyNotices": true}, http.StatusCreated).Proposals {
 		ids[p.Bot] = p.ID
 	}
 	return ids
@@ -124,14 +124,14 @@ func (r *groupRig) batch(op string, ids ...string) {
 func TestAChangeForSeveralBotsIsFiledAtOnce(t *testing.T) {
 	t.Parallel()
 	r := newGroupRig(t, "maple", "clover", "cedar")
-	got := r.file([]string{"maple", "clover", "cedar"}, map[string]any{"legacyPrompt": false}, http.StatusCreated)
+	got := r.file([]string{"maple", "clover", "cedar"}, map[string]any{"allowEmergencyNotices": true}, http.StatusCreated)
 	if len(got.Proposals) != 3 || got.ID != got.Proposals[0].ID || got.ApprovalURL != got.Proposals[0].ApprovalURL || !strings.HasSuffix(got.ApprovalURL, "/workflow-proposals/"+got.ID) {
 		t.Fatalf("answer = %+v, want the first of three", got)
 	}
 	var ids []string
 	for i, slug := range []string{"maple", "clover", "cedar"} {
 		p := got.Proposals[i]
-		if p.Bot != slug || needsValue[string](t, r.d, `SELECT bot_slug || ': ' || summary FROM workflow_proposal_status WHERE id = $1`, p.ID) != slug+": Move the garden bots to the new prompt" {
+		if p.Bot != slug || needsValue[string](t, r.d, `SELECT bot_slug || ': ' || summary FROM workflow_proposal_status WHERE id = $1`, p.ID) != slug+": Let the garden bots wake you" {
 			t.Errorf("proposal %d = %+v, want %s's with the one summary", i, p, slug)
 		}
 		ids = append(ids, p.ID)
@@ -160,13 +160,13 @@ func TestAChangeForSeveralBotsIsAllOrNone(t *testing.T) {
 		code  int
 		says  string
 	}{
-		"an unknown one":     {[]string{"maple", "clover", "nettle"}, map[string]any{"legacyPrompt": false}, http.StatusBadRequest, "nettle"},
+		"an unknown one":     {[]string{"maple", "clover", "nettle"}, map[string]any{"allowEmergencyNotices": true}, http.StatusBadRequest, "nettle"},
 		"a bad value":        {[]string{"maple", "clover"}, map[string]any{"maxTurns": 99}, http.StatusBadRequest, "maple"},
-		"one twice":          {[]string{"maple", "maple"}, map[string]any{"legacyPrompt": false}, http.StatusBadRequest, "maple"},
-		"one by both names":  {[]string{"maple", maple}, map[string]any{"legacyPrompt": false}, http.StatusBadRequest, "twice"},
-		"none":               {[]string{}, map[string]any{"legacyPrompt": false}, http.StatusBadRequest, "botIds"},
-		"an empty one":       {[]string{"maple", " "}, map[string]any{"legacyPrompt": false}, http.StatusBadRequest, "botIds"},
-		"more than one card": {many, map[string]any{"legacyPrompt": false}, http.StatusBadRequest, fmt.Sprint(workflow.MaxBotsAtOnce)},
+		"one twice":          {[]string{"maple", "maple"}, map[string]any{"allowEmergencyNotices": true}, http.StatusBadRequest, "maple"},
+		"one by both names":  {[]string{"maple", maple}, map[string]any{"allowEmergencyNotices": true}, http.StatusBadRequest, "twice"},
+		"none":               {[]string{}, map[string]any{"allowEmergencyNotices": true}, http.StatusBadRequest, "botIds"},
+		"an empty one":       {[]string{"maple", " "}, map[string]any{"allowEmergencyNotices": true}, http.StatusBadRequest, "botIds"},
+		"more than one card": {many, map[string]any{"allowEmergencyNotices": true}, http.StatusBadRequest, fmt.Sprint(workflow.MaxBotsAtOnce)},
 	} {
 		if got := r.file(c.refs, c.patch, c.code); !strings.Contains(got.Warning, c.says) {
 			t.Errorf("%s: %q, want it to say %q", name, got.Warning, c.says)
@@ -303,7 +303,7 @@ func TestTheAskerHearsOfAGroupOnce(t *testing.T) {
 	if len(told) != 1 {
 		t.Fatalf("told %d times: %q, want once", len(told), told)
 	}
-	for _, want := range []string{"2 bots", "Move the garden bots to the new prompt", "Maple: " + ids["maple"], "Clover: " + ids["clover"], "applied"} {
+	for _, want := range []string{"2 bots", "Let the garden bots wake you", "Maple: " + ids["maple"], "Clover: " + ids["clover"], "applied"} {
 		if !strings.Contains(told[0], want) {
 			t.Errorf("told %q, want %q in it", told[0], want)
 		}
@@ -330,7 +330,7 @@ func TestAnAgentHearsOfItsOwnGroupOnce(t *testing.T) {
 		t.Fatalf("agents = %v, want two", agents)
 	}
 	file := func(slug, agent string) string {
-		return proposeBotUpdateForTest(t, r.h, r.key, slug, "Move "+slug, map[string]any{"legacyPrompt": false}, nil, map[string]string{workflow.AgentHeader: agent})
+		return proposeBotUpdateForTest(t, r.h, r.key, slug, "Move "+slug, map[string]any{"allowEmergencyNotices": true}, nil, map[string]string{workflow.AgentHeader: agent})
 	}
 	maple, clover, cedar := file("maple", agents[0]), file("clover", agents[0]), file("cedar", agents[1])
 	r.batch("reject", maple, clover, cedar)
@@ -429,7 +429,7 @@ func TestTheProposalToolFilesForSeveralBots(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	for _, slug := range []string{"maple", "clover"} {
-		createLegacyBotForTest(t, h, slug, slug, "", true)
+		createBotForTest(t, h, slug, slug, "")
 	}
 	_, token := mintMCP(t, h)
 	var got proposedAnswer

@@ -272,7 +272,7 @@ func generateAPITypesTS() ([]byte, error) {
 				continue
 			}
 			jsonName, omitempty, skip := parseJSONTag(f)
-			if skip {
+			if skip || f.Tag.Get("tstype") == "-" { // "-": taken only to be refused
 				continue
 			}
 			tsType, err := goFieldToTSType(f, named)

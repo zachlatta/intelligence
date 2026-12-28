@@ -299,32 +299,6 @@ func TestReplyLengthIsCheckedForTheOwnerOnly(t *testing.T) {
 	})
 }
 
-// A bot with its legacy prompt was not told how to be short, so what it writes is posted at once, until its
-// owner turns that prompt off: then the rules and this check both hold for it.
-func TestLongReplyOfALegacyPromptBotIsPostedAtOnce(t *testing.T) {
-	t.Parallel()
-	f, turn := lengthFixture(t)
-	legacy := func(on bool) {
-		t.Helper()
-		if _, err := f.s.Update(f.ctx, f.ann, owner, "chief", Patch{LegacyPrompt: &on}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	legacy(true)
-	f.reply(turn, longReply)
-	f.wantSaid("with the legacy prompt", turn, longReply)
-	if n := f.count(`SELECT count(*) FROM bot_turns WHERE reply_held_at IS NOT NULL`); n != 0 {
-		t.Errorf("%d replies were kept as sent back", n)
-	}
-	f.end(turn, nil)
-
-	legacy(false)
-	m, _ := f.startChat("chief", "And the vents?", "agent-2")
-	f.refused(m.TurnID, longReply)
-	f.reply(m.TurnID, "The vents are open.")
-	f.wantSaid("with the legacy prompt off", m.TurnID, "The vents are open.")
-}
-
 // While a reply is sent back the turn has answered: a new message gets a turn of its own, so the second
 // try, which takes the first's place, is of the same messages; and the turn cannot keep quiet instead.
 func TestTurnWithAReplySentBackTakesNoMoreMessages(t *testing.T) {

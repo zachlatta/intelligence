@@ -493,18 +493,13 @@ func TestOtherBotsPassOnWhatTheOwnerSaid(t *testing.T) {
 	if _, err := note(c, "One more", 0); Status(err) != http.StatusTooManyRequests {
 		t.Errorf("a note past the most that wait = %v, want 429", err)
 	}
-	// With no primary bot that is told of them, the bot is to tell the owner.
-	yes, no := true, false
-	for name, p := range map[string]Patch{"legacy": {LegacyPrompt: &yes}, "none": {LegacyPrompt: &no, Primary: &no}} {
-		if _, err := f.s.Update(f.ctx, f.ann, owner, f.chief.ID, p); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := note(c, "One more", 0); Status(err) != http.StatusConflict || !strings.Contains(err.Error(), "/bots") {
-			t.Errorf("a note with a primary bot that is %s = %v, want 409 and where the owner edits it", name, err)
-		}
-		if _, err := f.s.Update(f.ctx, f.ann, owner, f.chief.ID, Patch{LegacyPrompt: &no, Primary: &yes}); err != nil {
-			t.Fatal(err)
-		}
+	// With no primary bot, the bot is to tell the owner.
+	no := false
+	if _, err := f.s.Update(f.ctx, f.ann, owner, f.chief.ID, Patch{Primary: &no}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := note(c, "One more", 0); Status(err) != http.StatusConflict || !strings.Contains(err.Error(), "/bots") {
+		t.Errorf("a note with no primary bot = %v, want 409 and where the owner edits it", err)
 	}
 }
 
@@ -566,11 +561,6 @@ func TestOnlyATurnOfTheOwnersPassesOnWhatTheySaid(t *testing.T) {
 func TestPrimaryBotsPromptHasTheNotesAndEveryBotHearsOfAChange(t *testing.T) {
 	t.Parallel()
 	f := newProfileFixture(t)
-	legacyBot := f.bot(f.ann, "old")
-	yes := true
-	if _, err := f.s.Update(f.ctx, f.ann, owner, legacyBot.ID, Patch{LegacyPrompt: &yes}); err != nil {
-		t.Fatal(err)
-	}
 	// turn runs a turn of b on the owner's message, and returns how it began.
 	turn := func(b Bot, text string) hostclient.BotTurnStartArgs {
 		t.Helper()
@@ -602,7 +592,7 @@ func TestPrimaryBotsPromptHasTheNotesAndEveryBotHearsOfAChange(t *testing.T) {
 		return args
 	}
 	f.exec(`SELECT setval('bot_owner_profile_notes_id_seq', 1, false)`)
-	for _, b := range []Bot{f.chief, f.ops, legacyBot} { // each has a warm session
+	for _, b := range []Bot{f.chief, f.ops} { // each has a warm session
 		if args := turn(b, "Hello."); strings.Contains(args.Prompt, "About the owner") || strings.Contains(args.Prompt, "Passed on") {
 			t.Errorf("%s is told of an empty profile:\n%s", b.Slug, args.Prompt)
 		}
@@ -625,9 +615,6 @@ func TestPrimaryBotsPromptHasTheNotesAndEveryBotHearsOfAChange(t *testing.T) {
 		if args := turn(b, "And now?"); strings.Contains(args.TurnPrompt, "About the owner") {
 			t.Errorf("%s is told of the change twice", b.Slug)
 		}
-	}
-	if args := turn(legacyBot, "Anything new?"); strings.Contains(args.Prompt+args.TurnPrompt, "Prefers metric units") || strings.Contains(args.Prompt, "About the owner") {
-		t.Error("a bot on the legacy prompt is told of About you")
 	}
 }
 
@@ -664,12 +651,8 @@ func TestProfileRulesInThePrompt(t *testing.T) {
 	}
 	alone := in(Bot{Slug: "ops", Name: "Ops"})
 	alone.NoSteward = true
-	if system, _ = BuildPrompt(alone); strings.Contains(system, other) || !strings.Contains(system, "**About you** in /bots, or mark a bot as Primary") {
+	if system, _ := BuildPrompt(alone); strings.Contains(system, other) || !strings.Contains(system, "**About you** in /bots, or mark a bot as Primary") {
 		t.Error("with no primary bot, a bot is not told to send the owner to /bots")
-	}
-	system, turn = BuildPrompt(in(Bot{Slug: "chief", Name: "Chief", Primary: true, LegacyPrompt: true}))
-	if strings.Contains(system+turn, "profile") || strings.Contains(system+turn, "About") {
-		t.Error("the legacy prompt speaks of the profile")
 	}
 }
 

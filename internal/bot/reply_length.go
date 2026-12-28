@@ -34,11 +34,9 @@ func (s *Store) tooLongTx(ctx context.Context, tx pgx.Tx, t Turn, text string, n
 	if n <= s.ReplyWords {
 		return nil, nil
 	}
-	// Not a bot with its legacy prompt, which was not told of this, nor an answer only to the owner's words
-	// passed on, which the background reads.
+	// Not an answer only to the owner's words passed on, which the background reads.
 	var checked bool
-	if err := tx.QueryRow(ctx, `SELECT NOT legacy_prompt AND EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND role = 'user' AND origin_class = 'owner' AND copy_of_message_id IS NULL)
-		FROM bots WHERE id = $2`, t.ID, t.BotID).Scan(&checked); err != nil || !checked {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND role = 'user' AND origin_class = 'owner' AND copy_of_message_id IS NULL)`, t.ID).Scan(&checked); err != nil || !checked {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET held_reply = $2, reply_held_at = $3 WHERE id = $1`, t.ID, text, now); err != nil {

@@ -160,7 +160,6 @@ func TestRepliesThatGoOutUntouched(t *testing.T) {
 		"with an urgent notice": {func(f *askFixture) string {
 			return "The hall. Please approve " + link("agent-tokens", f.permission) + "."
 		}, "urgent", []string{"reply link missed"}},
-		"of a bot with its old prompt": {func(f *askFixture) string { return "Please approve " + link("agent-tokens", f.permission) + "." }, "legacy", []string{"reply link missed"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -178,8 +177,6 @@ func TestRepliesThatGoOutUntouched(t *testing.T) {
 				f.exec(`INSERT INTO workflow_run_events (run_id, account_id, kind, at) SELECT id, account_id, 'signoff_approved', now() FROM workflow_runs`)
 			case "urgent":
 				f.exec(`UPDATE bot_turns SET urgent_notified = true WHERE id = $1`, turn)
-			case "legacy":
-				f.exec(`UPDATE bots SET legacy_prompt = true`)
 			}
 			text := c.text(f)
 			if err := f.reply(turn, text); err != nil {
@@ -189,6 +186,17 @@ func TestRepliesThatGoOutUntouched(t *testing.T) {
 			f.kept(c.kept...)
 		})
 	}
+}
+
+func TestOldPromptSettingDoesNotExemptReplies(t *testing.T) {
+	t.Parallel()
+	f := newGateFixture(t)
+	turn := f.chatted()
+	f.exec(`UPDATE bots SET legacy_prompt = true`)
+	f.approves(f.permission)
+	wantStatus(t, f.reply(turn, "Please approve "+link("agent-tokens", f.permission)+"."), 422)
+	f.wantSaid("sent back", turn)
+	f.kept("reply link sent_back")
 }
 
 // What cannot be read, or not told apart, holds nothing up.

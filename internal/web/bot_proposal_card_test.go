@@ -59,12 +59,12 @@ func TestBotUpdateRunNamedByAStrangerIsOnlyClaimed(t *testing.T) {
 
 	file := func(key, slug, agent string) string {
 		t.Helper()
-		createLegacyBotForTest(t, h, slug, strings.ToUpper(slug[:1])+slug[1:], "", true)
+		createBotForTest(t, h, slug, strings.ToUpper(slug[:1])+slug[1:], "")
 		var headers map[string]string
 		if agent != "" {
 			headers = map[string]string{workflow.AgentHeader: agent}
 		}
-		return proposeBotUpdateForTest(t, h, key, slug, "Change "+slug, map[string]any{"legacyPrompt": false}, map[string]any{"runId": runID}, headers)
+		return proposeBotUpdateForTest(t, h, key, slug, "Change "+slug, map[string]any{"allowEmergencyNotices": true}, map[string]any{"runId": runID}, headers)
 	}
 	own := file(key, "maple", "agent-run-1")
 	stranger := file(key, "clover", "stranger-agent")
@@ -158,13 +158,13 @@ func TestBotUpdateGroupReasonsThatDifferAreSaidPerBot(t *testing.T) {
 		return proposeBotUpdateForTest(t, h, key, slug, "Change "+slug, patch, map[string]any{"reason": reason}, nil)
 	}
 	for _, slug := range []string{"maple", "clover", "sage", "fern"} {
-		createLegacyBotForTest(t, h, slug, strings.ToUpper(slug[:1])+slug[1:], "", true)
+		createBotForTest(t, h, slug, strings.ToUpper(slug[:1])+slug[1:], "")
 	}
-	legacy, turns := map[string]any{"legacyPrompt": false}, map[string]any{"maxTurns": 3}
-	maple := propose("maple", "Request A", legacy)
-	propose("clover", "Request B", legacy)
-	propose("fern", "Request B", legacy)
-	propose("sage", "", legacy)
+	wakes, turns := map[string]any{"allowEmergencyNotices": true}, map[string]any{"maxTurns": 3}
+	maple := propose("maple", "Request A", wakes)
+	propose("clover", "Request B", wakes)
+	propose("fern", "Request B", wakes)
+	propose("sage", "", wakes)
 	same := propose("maple", "Request C", turns)
 	propose("clover", "Request C", turns)
 
@@ -203,7 +203,7 @@ func TestBotUpdateLongChangeIsALineDiff(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	sendReport(t, h, wfReport())
-	createLegacyBotForTest(t, h, "maple", "Maple", "", true)
+	createBotForTest(t, h, "maple", "Maple", "")
 	id := proposeBotUpdateForTest(t, h, keyOf(t, h, "host-1"), "maple", "Water at night", map[string]any{"maxTurns": 3}, nil, nil)
 	var before, after []string
 	for i := range 60 {
@@ -239,8 +239,8 @@ func TestProposalBatchOverTenIsOnlyForBotChanges(t *testing.T) {
 	var bots, runs []string
 	for i := range 11 {
 		slug := fmt.Sprintf("bot-%d", i)
-		createLegacyBotForTest(t, h, slug, "Bot", "", true)
-		bots = append(bots, proposeBotUpdateForTest(t, h, key, slug, "Same change", map[string]any{"legacyPrompt": false}, nil, nil))
+		createBotForTest(t, h, slug, "Bot", "")
+		bots = append(bots, proposeBotUpdateForTest(t, h, key, slug, "Same change", map[string]any{"allowEmergencyNotices": true}, nil, nil))
 		rec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals",
 			jsonBody(t, map[string]string{"operation": "run", "workflowId": wf, "input": "Water bed", "summary": "Water bed"}), map[string]string{"Authorization": "Bearer " + key})
 		var p struct{ ID string }

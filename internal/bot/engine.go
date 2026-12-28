@@ -895,7 +895,7 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			if in.History, err = threadHistory(ctx, tx, b, t); err != nil {
 				return nil, err
 			}
-			if !b.LegacyPrompt && t.Kind == "message" && hasOwnerMessage(in.Messages) {
+			if t.Kind == "message" && hasOwnerMessage(in.Messages) {
 				if in.FirstOwnerTurn, err = firstOwnerTurnTx(ctx, tx, b.ID, t.ID); err != nil {
 					return nil, err
 				}
@@ -1028,22 +1028,20 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			}
 			hadPriorSession = on != ""
 		}
-		var curOwnerRulesHash string
-		if !b.LegacyPrompt {
-			about, err := ownerRulesOf(ctx, tx, account)
-			if err != nil {
+		about, err := ownerRulesOf(ctx, tx, account)
+		if err != nil {
+			return nil, err
+		}
+		curOwnerRulesHash := ownerRulesHash(about.Content)
+		in.OwnerRules = about.Content
+		if b.Primary {
+			if in.ProfileNotes, in.ProfileNotesMore, err = pendingProfileNotesTx(ctx, tx, account); err != nil {
 				return nil, err
 			}
-			in.OwnerRules, curOwnerRulesHash = about.Content, ownerRulesHash(about.Content)
-			if b.Primary {
-				if in.ProfileNotes, in.ProfileNotesMore, err = pendingProfileNotesTx(ctx, tx, account); err != nil {
-					return nil, err
-				}
-			} else if steward, err := hasStewardTx(ctx, tx, account); err != nil {
-				return nil, err
-			} else {
-				in.NoSteward = !steward
-			}
+		} else if steward, err := hasStewardTx(ctx, tx, account); err != nil {
+			return nil, err
+		} else {
+			in.NoSteward = !steward
 		}
 		rulesHash := SharedRulesHash(b)
 		// Require a recorded matching rules hash so pre-migration sessions without one start
@@ -1105,7 +1103,7 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			warmIn.Continuing = true
 			warmIn.AwayFor = now.Sub(prevLastAt)
 			warmIn.ChangedFiles = diffBotFiles(prevFiles, curAll)
-			warmIn.OwnerRulesChanged = !b.LegacyPrompt && prevOwnerRulesHash != curOwnerRulesHash
+			warmIn.OwnerRulesChanged = prevOwnerRulesHash != curOwnerRulesHash
 			if warmIn.Other, err = loadOtherSide(ctx, tx, b, t, lane, true, prevSeen, prevBeganAt, prevLastAt, now); err != nil {
 				return nil, err
 			}

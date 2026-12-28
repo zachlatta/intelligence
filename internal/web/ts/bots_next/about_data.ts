@@ -4,9 +4,8 @@ export const PROMPT_CHARS = 4000; // what a bot is told at once (ownerRulesBudge
 export const MAX_BYTES = 16 * 1024;
 export const UPDATES_SHOWN = 20;
 
-/** aboutQuery is who keeps About you up to date, which bots are not told it, and what waits to be added. */
-export const ABOUT_QUERY = `SELECT coalesce((SELECT name FROM bots WHERE is_primary AND NOT legacy_prompt AND deleted_at IS NULL), ''),
-(SELECT coalesce(json_agg(name ORDER BY is_primary DESC, lower(name)), '[]') FROM bots WHERE legacy_prompt AND deleted_at IS NULL)::text,
+/** aboutQuery is who keeps About you up to date, and what waits to be added. */
+export const ABOUT_QUERY = `SELECT coalesce((SELECT name FROM bots WHERE is_primary AND deleted_at IS NULL), ''),
 (SELECT coalesce(json_agg(json_build_array(n.id, n.text, b.name) ORDER BY n.id), '[]') FROM bot_owner_profile_notes n JOIN bots b ON b.id = n.bot_id WHERE n.status = 'pending')::text`;
 
 /** updatesQuery is the newest n updates, and one more, which the last of them is compared with. */
@@ -21,7 +20,6 @@ ORDER BY r.revision DESC LIMIT ${Math.trunc(n) + 1}`;
 
 export interface About {
   steward: string; // the primary bot that keeps it, or ""
-  untold: string[]; // the bots on the legacy prompt
   waiting: { id: number; text: string; bot: string }[];
 }
 
@@ -29,8 +27,7 @@ export function aboutRow(r: unknown[]): About {
   const list = (v: unknown): unknown[] => JSON.parse(String(v)) as unknown[];
   return {
     steward: String(r[0]),
-    untold: list(r[1]).map(String),
-    waiting: list(r[2]).map((n) => {
+    waiting: list(r[1]).map((n) => {
       const [id, text, bot] = n as unknown[];
       return { id: Number(id), text: String(text), bot: String(bot) };
     }),

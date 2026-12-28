@@ -132,7 +132,6 @@ var proposalHelp = `One proposal changes one workflow, starts one run, or create
 	`bgModelGroup?, ` +
 	`preferModel?, ` +
 	`bgPreferModel?, ` +
-	`legacyPrompt?, ` +
 	`reflectEnabled?, ` +
 	`reflectEveryHours?, ` +
 	`provider?, ` +
@@ -176,7 +175,6 @@ var proposalHelp = `One proposal changes one workflow, starts one run, or create
 	`bgPreferModel (true runs the fixed provider/model whenever it can and the model group only as its backup, ` +
 	`for chat / for routines; it needs both; false asks the group first; e.g. {"modelGroup": "s_tier_model", ` +
 	`"preferModel": true} gives a bot on a fixed model a backup), ` +
-	`legacyPrompt (true keeps the bot on the previous prompt text, without About you, the owner's shared profile), ` +
 	`reflectEnabled (true has the bot go over its recent chats and failures in the background, silently, and tidy its own memory and skills) and ` +
 	`reflectEveryHours (at most once in this many hours, 1 to 168; 24 by default) included, ` +
 	`plus optional files map ` +

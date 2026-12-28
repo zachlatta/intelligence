@@ -858,8 +858,9 @@ func (e *Engine) approveBotProposalWithAgentTokenTx(ctx context.Context, tx pgx.
 	if e.BotProposals == nil {
 		return bad("bot proposals are not enabled on this server")
 	}
-	// About you (the owner's shared profile), which bots go without it, and which bots may sound an emergency at
-	// night are never an agent token's to change; it may only take the emergency permission away.
+	// Which bots may sound an emergency at night is never an agent token's to change; it may only take that
+	// permission away. Nor does it decide a proposal from when a bot could have the old prompt, which the
+	// owner alone approved (bot_setting_effect.owner_only).
 	var was, will struct {
 		LegacyPrompt          bool `json:"legacyPrompt"`
 		AllowEmergencyNotices bool `json:"allowEmergencyNotices"`
@@ -868,7 +869,7 @@ func (e *Engine) approveBotProposalWithAgentTokenTx(ctx context.Context, tx pgx.
 		return err
 	}
 	if was.LegacyPrompt != will.LegacyPrompt && op != "bot_delete" {
-		return forbidden("this proposal changes legacyPrompt, which keeps About you from a bot: only Zach approves it")
+		return forbidden("this proposal changes legacyPrompt, a setting that is gone (every bot has the one prompt): only Zach decides it")
 	}
 	if will.AllowEmergencyNotices && !was.AllowEmergencyNotices && op != "bot_delete" {
 		return forbidden("only the owner can approve a proposal that grants emergency notice permission")

@@ -99,8 +99,8 @@ func TestAQuestionInATopicIsSentBackOnce(t *testing.T) {
 	f.wantPosts("asked", "posted Which park?; posted Boats; posted Oars")
 }
 
-// What cannot wait is not sent back, whoever asks, nor is anything of a bot that was never told of this.
-func TestUrgentQuestionsAndOldPromptsAreNeverSentBack(t *testing.T) {
+// What cannot wait is not sent back, whoever asks.
+func TestUrgentQuestionsAreNeverSentBack(t *testing.T) {
 	t.Parallel()
 	f, _ := joinFixture(t)
 	f.exec(`UPDATE bots SET allow_emergency_notices = true WHERE slug = 'alpha-bot'`)
@@ -114,10 +114,6 @@ func TestUrgentQuestionsAndOldPromptsAreNeverSentBack(t *testing.T) {
 	// again from another turn: it may be all that wakes the owner
 	if _, err := f.tryNotify(f.background("alpha-bot"), Notice{Title: "The pipes?", Body: "Shut the water off.", Reason: ReasonDecision, Urgency: UrgencyUrgent}); err != nil {
 		t.Errorf("urgent again: %v", err)
-	}
-	f.exec(`UPDATE bots SET legacy_prompt = true WHERE slug = 'beta-bot'`)
-	if _, err := f.tryNotify(f.background("beta-bot"), Notice{Title: "Which boat?", Body: "Red or blue.", Reason: ReasonDecision}); err != nil {
-		t.Errorf("a bot with its old prompt: %v", err)
 	}
 }
 

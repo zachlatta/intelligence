@@ -147,48 +147,11 @@ func TestOwnerRulesWarmSessionRefresh(t *testing.T) {
 	}
 }
 
-func TestOwnerRulesRejectsNonOwnerActorAndLegacyBotSkipsRules(t *testing.T) {
+func TestOwnerRulesRejectsNonOwnerActor(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	// Store-level defense-in-depth: agent token actor cannot write About you.
 	if _, err := f.s.PutOwnerRules(f.ctx, f.ann, Token("11111111-2222-4333-8444-555555555555", "agent-1"), "injected", ""); Status(err) != http.StatusForbidden {
 		t.Fatalf("token PutOwnerRules = %v (status %d), want 403", err, Status(err))
-	}
-	if _, err := f.s.PutOwnerRules(f.ctx, f.ann, owner, "- Account rule v1.", "new"); err != nil {
-		t.Fatal(err)
-	}
-	b := f.bot(f.ann, "example-bot")
-	legacy := true
-	if _, err := f.s.Update(f.ctx, f.ann, owner, b.ID, Patch{LegacyPrompt: &legacy}); err != nil {
-		t.Fatal(err)
-	}
-	m1, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Hello")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.pass()
-	c1, a1 := f.turnStartArgs(t, m1.TurnID)
-	if strings.Contains(a1.Prompt, "About the owner") || strings.Contains(a1.Prompt, "Account rule v1") {
-		t.Fatalf("legacy bot turn 1 prompt should omit About you:\n%s", a1.Prompt)
-	}
-	f.finish(c1, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-legacy"}, "")
-	f.agent("agent-legacy", "idle", 2, "Hi.")
-	f.clock.Add(2 * time.Second)
-	f.pass()
-	f.clock.Add(2 * time.Second)
-	f.pass()
-	f.collectAll(t)
-
-	if _, err := f.s.PutOwnerRules(f.ctx, f.ann, owner, "- Account rule v2.", ""); err != nil {
-		t.Fatal(err)
-	}
-	m2, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Follow-up")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.pass()
-	_, a2 := f.turnStartArgs(t, m2.TurnID)
-	if strings.Contains(a2.TurnPrompt, "About the owner (updated)") || strings.Contains(a2.TurnPrompt, "Account rule v2") {
-		t.Fatalf("legacy bot warm turn should omit updated About you:\n%s", a2.TurnPrompt)
 	}
 }

@@ -62,7 +62,7 @@ type ProfileNote struct {
 
 const (
 	errNotSteward = "only your primary bot writes About you: pass it on with `intelligence bot profile note`"
-	errNoSteward  = "no primary bot keeps About you up to date: tell the owner they can edit it in /bots (About you), or mark a bot as Primary in its Settings (without Use legacy prompt) to keep it for them"
+	errNoSteward  = "no primary bot keeps About you up to date: tell the owner they can edit it in /bots (About you), or mark a bot as Primary in its Settings to keep it for them"
 	errNoEvidence = "About you changes only on the owner's own words, and this turn does not answer just them: it can only add what another bot passed on, with --note <id> of a note that waits. Leave the rest for a turn where the owner says it"
 )
 
@@ -313,11 +313,10 @@ func closeNotesTx(ctx context.Context, tx pgx.Tx, account int64, turn, status st
 	return nil
 }
 
-// hasStewardTx reports whether a primary bot keeps the account's About you: one on the legacy prompt
-// is not told of it.
+// hasStewardTx reports whether a primary bot keeps the account's About you.
 func hasStewardTx(ctx context.Context, tx pgx.Tx, account int64) (bool, error) {
 	var ok bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bots WHERE account_id = $1 AND is_primary AND NOT legacy_prompt AND deleted_at IS NULL)`, account).Scan(&ok)
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bots WHERE account_id = $1 AND is_primary AND deleted_at IS NULL)`, account).Scan(&ok)
 	return ok, err
 }
 

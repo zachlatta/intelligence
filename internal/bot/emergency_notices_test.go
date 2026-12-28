@@ -2,7 +2,6 @@ package bot
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -242,35 +241,29 @@ func TestPlatformAlertsNeverUseEmergency(t *testing.T) {
 }
 
 // TestEmergencyGuidanceOnlyInPermittedBotPrompt verifies that the emergency guidance appears in the
-// system prompt ONLY for bots with AllowEmergencyNotices = true, and never for bots without it, in
-// the legacy prompt layout as in the new one.
+// system prompt ONLY for bots with AllowEmergencyNotices = true, and never for bots without it.
 func TestEmergencyGuidanceOnlyInPermittedBotPrompt(t *testing.T) {
 	t.Parallel()
 	turn := Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"}
-	for _, legacy := range []bool{false, true} {
-		t.Run(fmt.Sprintf("legacy=%v", legacy), func(t *testing.T) {
-			t.Parallel()
-			bot := Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "scout", Name: "Scout", Runtime: RuntimePaseo, LegacyPrompt: legacy}
-			without, _ := BuildPrompt(PromptInput{Bot: bot, Turn: turn})
-			if strings.Contains(without, "emergency") || strings.Contains(without, "guest cannot get in") {
-				t.Fatalf("bot without emergency permission should not get emergency guidance in prompt:\n%s", without)
-			}
+	bot := Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "scout", Name: "Scout", Runtime: RuntimePaseo}
+	without, _ := BuildPrompt(PromptInput{Bot: bot, Turn: turn})
+	if strings.Contains(without, "emergency") || strings.Contains(without, "guest cannot get in") {
+		t.Fatalf("bot without emergency permission should not get emergency guidance in prompt:\n%s", without)
+	}
 
-			bot.AllowEmergencyNotices = true
-			with, _ := BuildPrompt(PromptInput{Bot: bot, Turn: turn})
-			for _, want := range []string{
-				"--urgency low|normal|urgent|emergency",
-				"guest cannot get in",
-				"heat failing with guests or a pet inside",
-				"pipes about to freeze",
-				"fire, flood, a break-in or someone in danger",
-				"Never for a failed bot, a login or a deploy",
-			} {
-				if !strings.Contains(with, want) {
-					t.Errorf("permitted bot prompt missing %q", want)
-				}
-			}
-		})
+	bot.AllowEmergencyNotices = true
+	with, _ := BuildPrompt(PromptInput{Bot: bot, Turn: turn})
+	for _, want := range []string{
+		"--urgency low|normal|urgent|emergency",
+		"guest cannot get in",
+		"heat failing with guests or a pet inside",
+		"pipes about to freeze",
+		"fire, flood, a break-in or someone in danger",
+		"Never for a failed bot, a login or a deploy",
+	} {
+		if !strings.Contains(with, want) {
+			t.Errorf("permitted bot prompt missing %q", want)
+		}
 	}
 }
 

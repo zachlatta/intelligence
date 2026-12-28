@@ -609,8 +609,7 @@ func TestAPromiseIsCheckedBeforeItIsPosted(t *testing.T) {
 	}
 }
 
-// One line of the turn's own prompt says how to promise, where a message of the owner's is; a bot with its legacy
-// prompt is not told, and the rules that keep a session warm are as they were.
+// One line of the turn's own prompt says how to promise, where a message of the owner's is.
 func TestThePromptSaysHowToPromise(t *testing.T) {
 	t.Parallel()
 	cases := promptCases()
@@ -620,14 +619,11 @@ func TestThePromptSaysHowToPromise(t *testing.T) {
 	for name, in := range cases {
 		system, turn := BuildPrompt(in)
 		want := 0
-		if slices.ContainsFunc(in.Messages, func(m Message) bool { return m.Origin == OriginOwner }) && in.Turn.Kind == "message" && !in.Bot.LegacyPrompt {
+		if slices.ContainsFunc(in.Messages, func(m Message) bool { return m.Origin == OriginOwner }) && in.Turn.Kind == "message" {
 			want = 1
 		}
 		if n := strings.Count(turn, laterPrompt); n != want || strings.Contains(system, "--later") {
 			t.Errorf("%s: told %d times, want %d, and never in the rules", name, n, want)
 		}
-	}
-	if strings.Contains(legacyPrompts(), "--later") {
-		t.Error("a legacy prompt is told of --later")
 	}
 }

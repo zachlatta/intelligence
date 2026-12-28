@@ -444,7 +444,7 @@ func TestAQueuedQuestionWaitsWhileItsStateCannotBeRead(t *testing.T) {
 	}
 }
 
-// Urgent notices, what is no question, and a bot that was told of none of this go through.
+// Urgent notices and reports go through. The old database setting cannot exempt a question.
 func TestWhatIsNeverHeld(t *testing.T) {
 	t.Parallel()
 	f := newGateFixture(t)
@@ -461,17 +461,12 @@ func TestWhatIsNeverHeld(t *testing.T) {
 	f.says(turn, "Told.")
 	f.exec(`UPDATE bots SET legacy_prompt = true WHERE slug = 'beta-bot'`)
 	turn = f.background("beta-bot")
-	if n, err := f.tryNotify(turn, decision("Which boat?", "Red or blue.")); err != nil || n.Post != PostPosted {
-		t.Errorf("a bot with its old prompt = %+v, %v", n, err)
-	}
-	f.says(turn, "Asked.")
-	turn = f.background("beta-bot")
-	ask := decision("Which oar?", "Long or short.")
-	ask.Check = f.checks(turn, CheckRequest{Ask: ask.Title}).ID
+	ask := decision("Which boat?", "Red or blue.")
+	ask.Check = f.sentBack(errOf(f.tryNotify(turn, ask)), "came with no check")
 	if n := valOf(f.tryNotify(turn, ask)); f.count(`SELECT count(*) FROM bot_owner_posts WHERE id = $1 AND check_id = $2`, n.PostID, ask.Check) != 1 {
-		t.Error("one that made a check all the same does not keep it")
+		t.Error("the posted question did not keep its check")
 	}
-	f.verdicts("notice urgent", "notice urgent", "notice unchecked", "notice asked")
+	f.verdicts("notice urgent", "notice urgent", "notice sent_back", "notice asked")
 }
 
 // Channels: @owner in a topic needs a check too, and nothing is posted without one.

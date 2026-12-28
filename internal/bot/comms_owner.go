@@ -115,7 +115,7 @@ func (in PromptInput) topicRules() string {
 	var b strings.Builder
 	b.WriteString("\nThe owner can read this topic, and is told of nothing in it unless it waits on them. ")
 	b.WriteString("What only they can decide, ask here: write @owner, or run `intelligence bot notify --reason decision --title <t> --body <b>`, " +
-		"which tells their phone too" + in.Bot.told(", either with its `--kind`") + ". Either asks it once, in this topic and in your main chat; their answer in either place comes here. " +
+		"which tells their phone too, either with its `--kind`. Either asks it once, in this topic and in your main chat; their answer in either place comes here. " +
 		"Once your question needs them no more, `intelligence bot comms withdraw` it, or `settle` it with their message that answers it. ")
 	if in.Turn.AskedMessageID != 0 && in.Other.Asked != nil {
 		switch {

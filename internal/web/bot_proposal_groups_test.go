@@ -13,18 +13,18 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-func createLegacyBotForTest(t *testing.T, h http.Handler, slug, name, emoji string, legacy bool) bot.Bot {
+// createBotForTest makes a bot that may not send emergency notices, which only the owner may let it.
+func createBotForTest(t *testing.T, h http.Handler, slug, name, emoji string) bot.Bot {
 	t.Helper()
 	body, _ := json.Marshal(map[string]any{
-		"slug":         slug,
-		"name":         name,
-		"emoji":        emoji,
-		"role":         "Helps with " + name,
-		"provider":     "claude",
-		"model":        "claude-opus-5-5",
-		"bgProvider":   "claude",
-		"bgModel":      "claude-haiku-5-5",
-		"legacyPrompt": legacy,
+		"slug":       slug,
+		"name":       name,
+		"emoji":      emoji,
+		"role":       "Helps with " + name,
+		"provider":   "claude",
+		"model":      "claude-opus-5-5",
+		"bgProvider": "claude",
+		"bgModel":    "claude-haiku-5-5",
 	})
 	rec := call(t, h, http.MethodPost, "/api/bots", string(body), sameOriginFetch)
 	if rec.Code != http.StatusCreated {
@@ -93,10 +93,10 @@ func TestBotUpdateGroupEightEqualAreOneRowAndOneCount(t *testing.T) {
 	emojis := []string{"🌿", "🍁", "🍀", "🌲", "🌾", "🌳", "🪴", "🌱"}
 	for i, slug := range slugs {
 		name := strings.ToUpper(slug[:1]) + slug[1:]
-		createLegacyBotForTest(t, h, slug, name, emojis[i], true)
+		createBotForTest(t, h, slug, name, emojis[i])
 		proposeBotUpdateForTest(t, h, key, slug,
-			fmt.Sprintf("Move %s onto the new skills prompt and shared standing rules", name),
-			map[string]any{"legacyPrompt": false},
+			fmt.Sprintf("Let %s wake you at night", name),
+			map[string]any{"allowEmergencyNotices": true},
 			nil, nil)
 	}
 
@@ -118,17 +118,17 @@ func TestBotUpdateGroupEightEqualAreOneRowAndOneCount(t *testing.T) {
 		t.Fatalf("members = %d, want 8", len(row.BotUpdate.Members))
 	}
 	if !row.BotUpdate.OwnerOnly {
-		t.Errorf("expected OwnerOnly=true for legacyPrompt group")
+		t.Errorf("expected OwnerOnly=true for a group that allows emergency notices")
 	}
 	if len(row.BotUpdate.Changes) != 1 {
 		t.Fatalf("changes = %+v, want 1 setting change", row.BotUpdate.Changes)
 	}
 	ch := row.BotUpdate.Changes[0]
-	if ch.Key != "legacyPrompt" || !strings.Contains(strings.ToLower(ch.Effect), "skills") || !strings.Contains(strings.ToLower(ch.Effect), "standing rules") {
-		t.Errorf("change = %+v, want plain-word skills + standing rules sentence", ch)
+	if ch.Key != "allowEmergencyNotices" || !strings.Contains(ch.Effect, "emergency notices") || !strings.Contains(ch.Effect, "day and night") {
+		t.Errorf("change = %+v, want a plain-word sentence on emergency notices", ch)
 	}
-	if ch.Old != "true" || ch.New != "false" {
-		t.Errorf("change values = %q -> %q, want true -> false", ch.Old, ch.New)
+	if ch.Old != "false" || ch.New != "true" {
+		t.Errorf("change values = %q -> %q, want false -> true", ch.Old, ch.New)
 	}
 	if row.AskerKind != "unknown" || row.AskerVerified || row.AskerHost != "host-1" {
 		t.Errorf("asker = kind:%q verified:%v host:%q, want unknown/false/host-1", row.AskerKind, row.AskerVerified, row.AskerHost)
@@ -147,8 +147,8 @@ func TestBotUpdateGroupApproveWithOneLeftOut(t *testing.T) {
 	ids := map[string]string{}
 	for _, slug := range slugs {
 		name := strings.ToUpper(slug[:1]) + slug[1:]
-		createLegacyBotForTest(t, h, slug, name, "", true)
-		ids[slug] = proposeBotUpdateForTest(t, h, key, slug, "Turn off legacy prompt for "+name, map[string]any{"legacyPrompt": false}, nil, nil)
+		createBotForTest(t, h, slug, name, "")
+		ids[slug] = proposeBotUpdateForTest(t, h, key, slug, "Let "+name+" wake you", map[string]any{"allowEmergencyNotices": true}, nil, nil)
 	}
 
 	// Approve 3 of the card's 4, leaving cedar unticked.
@@ -173,12 +173,12 @@ func TestBotUpdateGroupApproveWithOneLeftOut(t *testing.T) {
 
 	// Verify the 3 ticked bots changed and cedar did not.
 	for _, slug := range []string{"fern", "maple", "clover"} {
-		if legacy := needsValue[bool](t, d, `SELECT legacy_prompt FROM bots WHERE slug = $1`, slug); legacy {
-			t.Errorf("%s legacy_prompt = true, want false", slug)
+		if on := needsValue[bool](t, d, `SELECT allow_emergency_notices FROM bots WHERE slug = $1`, slug); !on {
+			t.Errorf("%s allow_emergency_notices = false, want true", slug)
 		}
 	}
-	if legacy := needsValue[bool](t, d, `SELECT legacy_prompt FROM bots WHERE slug = 'cedar'`); !legacy {
-		t.Errorf("left-out bot cedar legacy_prompt = false, want true")
+	if on := needsValue[bool](t, d, `SELECT allow_emergency_notices FROM bots WHERE slug = 'cedar'`); on {
+		t.Errorf("left-out bot cedar allow_emergency_notices = true, want false")
 	}
 	if st := needsValue[string](t, d, `SELECT status FROM workflow_proposals WHERE id = $1`, ids["cedar"]); st != "pending" {
 		t.Errorf("left-out proposal status = %q, want pending", st)
@@ -193,11 +193,11 @@ func TestBotUpdateGroupApproveWithOneLeftOut(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("undo fern = %d %s", rec.Code, rec.Body)
 	}
-	if legacy := needsValue[bool](t, d, `SELECT legacy_prompt FROM bots WHERE slug = 'fern'`); !legacy {
-		t.Errorf("undone bot fern legacy_prompt = false, want true")
+	if on := needsValue[bool](t, d, `SELECT allow_emergency_notices FROM bots WHERE slug = 'fern'`); on {
+		t.Errorf("undone bot fern allow_emergency_notices = true, want false")
 	}
-	if legacy := needsValue[bool](t, d, `SELECT legacy_prompt FROM bots WHERE slug = 'maple'`); legacy {
-		t.Errorf("maple should remain legacy_prompt = false after undoing fern")
+	if on := needsValue[bool](t, d, `SELECT allow_emergency_notices FROM bots WHERE slug = 'maple'`); !on {
+		t.Errorf("maple should keep allow_emergency_notices after undoing fern")
 	}
 }
 
@@ -211,18 +211,18 @@ func TestBotUpdateGroupChangedAfterCardDrawnNotApproved(t *testing.T) {
 
 	for _, slug := range []string{"fern", "maple", "clover", "cedar"} {
 		name := strings.ToUpper(slug[:1]) + slug[1:]
-		createLegacyBotForTest(t, h, slug, name, "", true)
+		createBotForTest(t, h, slug, name, "")
 	}
-	pFern := proposeBotUpdateForTest(t, h, key, "fern", "Update Fern", map[string]any{"legacyPrompt": false}, nil, nil)
-	pMaple := proposeBotUpdateForTest(t, h, key, "maple", "Update Maple", map[string]any{"legacyPrompt": false}, nil, nil)
-	pClover := proposeBotUpdateForTest(t, h, key, "clover", "Update Clover", map[string]any{"legacyPrompt": false}, nil, nil)
+	pFern := proposeBotUpdateForTest(t, h, key, "fern", "Update Fern", map[string]any{"allowEmergencyNotices": true}, nil, nil)
+	pMaple := proposeBotUpdateForTest(t, h, key, "maple", "Update Maple", map[string]any{"allowEmergencyNotices": true}, nil, nil)
+	pClover := proposeBotUpdateForTest(t, h, key, "clover", "Update Clover", map[string]any{"allowEmergencyNotices": true}, nil, nil)
 
 	card := drawnGroup(t, h, pFern, pMaple, pClover)
 	// Before the owner clicks Approve on that card:
 	// 1. maple's proposal is edited to revision 2.
 	needsExec(t, d, `UPDATE workflow_proposals SET revision = 2, summary = 'Edited Maple' WHERE id = $1`, pMaple)
 	// 2. a new matching proposal arrives for cedar.
-	pCedar := proposeBotUpdateForTest(t, h, key, "cedar", "Update Cedar", map[string]any{"legacyPrompt": false}, nil, nil)
+	pCedar := proposeBotUpdateForTest(t, h, key, "cedar", "Update Cedar", map[string]any{"allowEmergencyNotices": true}, nil, nil)
 
 	payload, _ := json.Marshal(card)
 	rec := call(t, h, http.MethodPost, "/api/workflow-proposals/approve-batch", string(payload), sameOriginFetch)
@@ -241,10 +241,10 @@ func TestBotUpdateGroupChangedAfterCardDrawnNotApproved(t *testing.T) {
 	if byID[pMaple].Status != "conflict" {
 		t.Fatalf("edited proposal maple = %+v, want conflict", byID[pMaple])
 	}
-	if legacy := needsValue[bool](t, d, `SELECT legacy_prompt FROM bots WHERE slug = 'maple'`); !legacy {
+	if on := needsValue[bool](t, d, `SELECT allow_emergency_notices FROM bots WHERE slug = 'maple'`); on {
 		t.Errorf("maple was approved despite revision change")
 	}
-	if legacy := needsValue[bool](t, d, `SELECT legacy_prompt FROM bots WHERE slug = 'cedar'`); !legacy {
+	if on := needsValue[bool](t, d, `SELECT allow_emergency_notices FROM bots WHERE slug = 'cedar'`); on {
 		t.Errorf("late-arriving cedar was approved with earlier card")
 	}
 	if st := needsValue[string](t, d, `SELECT status FROM workflow_proposals WHERE id = $1`, pCedar); st != "pending" {
@@ -265,11 +265,11 @@ func TestBotUpdateGroupOneFailedDoesNotStopRest(t *testing.T) {
 
 	for _, slug := range []string{"fern", "maple", "clover"} {
 		name := strings.ToUpper(slug[:1]) + slug[1:]
-		createLegacyBotForTest(t, h, slug, name, "", true)
+		createBotForTest(t, h, slug, name, "")
 	}
-	pFern := proposeBotUpdateForTest(t, h, key, "fern", "Update Fern", map[string]any{"legacyPrompt": false}, nil, nil)
-	pMaple := proposeBotUpdateForTest(t, h, key, "maple", "Update Maple", map[string]any{"legacyPrompt": false}, nil, nil)
-	pClover := proposeBotUpdateForTest(t, h, key, "clover", "Update Clover", map[string]any{"legacyPrompt": false}, nil, nil)
+	pFern := proposeBotUpdateForTest(t, h, key, "fern", "Update Fern", map[string]any{"allowEmergencyNotices": true}, nil, nil)
+	pMaple := proposeBotUpdateForTest(t, h, key, "maple", "Update Maple", map[string]any{"allowEmergencyNotices": true}, nil, nil)
+	pClover := proposeBotUpdateForTest(t, h, key, "clover", "Update Clover", map[string]any{"allowEmergencyNotices": true}, nil, nil)
 
 	card := drawnGroup(t, h, pFern, pMaple, pClover)
 	// Make maple stale by editing it directly, after the card was drawn and before Approve.
@@ -294,14 +294,14 @@ func TestBotUpdateGroupOneFailedDoesNotStopRest(t *testing.T) {
 	if byID[pMaple].Status != "conflict" || !strings.Contains(strings.ToLower(byID[pMaple].Message), "stale") {
 		t.Fatalf("expected maple conflict/stale, got %+v", byID[pMaple])
 	}
-	if legacy := needsValue[bool](t, d, `SELECT legacy_prompt FROM bots WHERE slug = 'fern'`); legacy {
-		t.Errorf("fern legacy_prompt = true, want false")
+	if on := needsValue[bool](t, d, `SELECT allow_emergency_notices FROM bots WHERE slug = 'fern'`); !on {
+		t.Errorf("fern allow_emergency_notices = false, want true")
 	}
-	if legacy := needsValue[bool](t, d, `SELECT legacy_prompt FROM bots WHERE slug = 'clover'`); legacy {
-		t.Errorf("clover legacy_prompt = true, want false")
+	if on := needsValue[bool](t, d, `SELECT allow_emergency_notices FROM bots WHERE slug = 'clover'`); !on {
+		t.Errorf("clover allow_emergency_notices = false, want true")
 	}
-	if legacy := needsValue[bool](t, d, `SELECT legacy_prompt FROM bots WHERE slug = 'maple'`); !legacy {
-		t.Errorf("stale maple legacy_prompt = false, want true")
+	if on := needsValue[bool](t, d, `SELECT allow_emergency_notices FROM bots WHERE slug = 'maple'`); on {
+		t.Errorf("stale maple allow_emergency_notices = true, want false")
 	}
 }
 
@@ -314,19 +314,22 @@ func TestBotUpdateGroupDifferentChangeOrAskerNotGrouped(t *testing.T) {
 
 	for _, slug := range []string{"fern", "maple", "clover", "cedar", "willow", "sage"} {
 		name := strings.ToUpper(slug[:1]) + slug[1:]
-		createLegacyBotForTest(t, h, slug, name, "", slug != "clover")
+		createBotForTest(t, h, slug, name, "")
 	}
-	// 1. fern and sage: unknown asker on host-1, legacyPrompt true -> false (the one real group)
-	pFern := proposeBotUpdateForTest(t, h, key, "fern", "Change fern", map[string]any{"legacyPrompt": false}, nil, nil)
-	pSage := proposeBotUpdateForTest(t, h, key, "sage", "Change sage", map[string]any{"legacyPrompt": false}, nil, nil)
-	// 2. maple: same unknown asker, DIFFERENT change (legacyPrompt false + maxTurns 3)
-	proposeBotUpdateForTest(t, h, key, "maple", "Change maple", map[string]any{"legacyPrompt": false, "maxTurns": 3}, nil, nil)
-	// 3. clover: same unknown asker, DIFFERENT old->new direction (legacyPrompt false -> true)
-	proposeBotUpdateForTest(t, h, key, "clover", "Change clover", map[string]any{"legacyPrompt": true}, nil, nil)
-	// 4. cedar: DIFFERENT asker (claimed "Garden helper"), same change (legacyPrompt true -> false)
-	proposeBotUpdateForTest(t, h, key, "cedar", "Change cedar", map[string]any{"legacyPrompt": false}, map[string]any{"proposedBy": "Garden helper"}, nil)
+	if rec := call(t, h, http.MethodPut, "/api/bots/clover", `{"allowEmergencyNotices":true}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("allow clover = %d %s", rec.Code, rec.Body)
+	}
+	// 1. fern and sage: unknown asker on host-1, allowEmergencyNotices false -> true (the one real group)
+	pFern := proposeBotUpdateForTest(t, h, key, "fern", "Change fern", map[string]any{"allowEmergencyNotices": true}, nil, nil)
+	pSage := proposeBotUpdateForTest(t, h, key, "sage", "Change sage", map[string]any{"allowEmergencyNotices": true}, nil, nil)
+	// 2. maple: same unknown asker, DIFFERENT change (allowEmergencyNotices true + maxTurns 3)
+	proposeBotUpdateForTest(t, h, key, "maple", "Change maple", map[string]any{"allowEmergencyNotices": true, "maxTurns": 3}, nil, nil)
+	// 3. clover: same unknown asker, DIFFERENT old->new direction (allowEmergencyNotices true -> false)
+	proposeBotUpdateForTest(t, h, key, "clover", "Change clover", map[string]any{"allowEmergencyNotices": false}, nil, nil)
+	// 4. cedar: DIFFERENT asker (claimed "Garden helper"), same change (allowEmergencyNotices false -> true)
+	proposeBotUpdateForTest(t, h, key, "cedar", "Change cedar", map[string]any{"allowEmergencyNotices": true}, map[string]any{"proposedBy": "Garden helper"}, nil)
 	// 5. willow: DIFFERENT asker (another claimed "Orchard helper"), same change
-	proposeBotUpdateForTest(t, h, key, "willow", "Change willow", map[string]any{"legacyPrompt": false}, map[string]any{"proposedBy": "Orchard helper"}, nil)
+	proposeBotUpdateForTest(t, h, key, "willow", "Change willow", map[string]any{"allowEmergencyNotices": true}, map[string]any{"proposedBy": "Orchard helper"}, nil)
 
 	if n := needsValue[int](t, d, `SELECT count(*) FROM needs_you WHERE NOT older`); n != 5 {
 		t.Fatalf("needs_you count = %d, want fern and sage's group and 4 separate rows", n)
@@ -347,17 +350,17 @@ func TestBotUpdateGroupDifferentChangeOrAskerNotGrouped(t *testing.T) {
 	}
 }
 
-// Proof #6: an agent approval token cannot approve a group (and still cannot approve legacyPrompt per proposal).
+// Proof #6: an agent approval token cannot approve a group (and still cannot allow emergency notices per proposal).
 func TestBotUpdateGroupAgentTokenCannotApprove(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 
-	createLegacyBotForTest(t, h, "fern", "Fern", "", true)
-	createLegacyBotForTest(t, h, "maple", "Maple", "", true)
-	p1 := proposeBotUpdateForTest(t, h, key, "fern", "Update fern", map[string]any{"legacyPrompt": false}, nil, map[string]string{workflow.AgentHeader: knownFiler})
-	p2 := proposeBotUpdateForTest(t, h, key, "maple", "Update maple", map[string]any{"legacyPrompt": false}, nil, map[string]string{workflow.AgentHeader: knownFiler})
+	createBotForTest(t, h, "fern", "Fern", "")
+	createBotForTest(t, h, "maple", "Maple", "")
+	p1 := proposeBotUpdateForTest(t, h, key, "fern", "Update fern", map[string]any{"allowEmergencyNotices": true}, nil, map[string]string{workflow.AgentHeader: knownFiler})
+	p2 := proposeBotUpdateForTest(t, h, key, "maple", "Update maple", map[string]any{"allowEmergencyNotices": true}, nil, map[string]string{workflow.AgentHeader: knownFiler})
 
 	_, tok := issueAgentTokenGranting(t, h, key,
 		`{"scope":"all","actions":["proposal-approve","proposal-approve-privileged","proposal-reject"],"ttl":"2h","reason":"Review proposals"}`, `{}`)
@@ -375,11 +378,11 @@ func TestBotUpdateGroupAgentTokenCannotApprove(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals/reject-batch", string(batchBody), tokHdr); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
 		t.Fatalf("agent token on reject-batch = %d %s, want 401/403", rec.Code, rec.Body)
 	}
-	// Single-proposal endpoint still refuses legacyPrompt for agent tokens.
+	// Single-proposal endpoint still refuses to allow emergency notices for agent tokens.
 	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+p1+"/approve", `{}`, tokHdr); rec.Code != http.StatusForbidden {
-		t.Fatalf("agent token on legacyPrompt proposal = %d %s, want 403", rec.Code, rec.Body)
-	} else if !strings.Contains(rec.Body.String(), "this proposal changes legacyPrompt") {
-		t.Errorf("agent token on legacyPrompt proposal is refused for another reason: %s", rec.Body)
+		t.Fatalf("agent token on emergency notices proposal = %d %s, want 403", rec.Code, rec.Body)
+	} else if !strings.Contains(rec.Body.String(), "only the owner can approve a proposal that grants emergency notice permission") {
+		t.Errorf("agent token on emergency notices proposal is refused for another reason: %s", rec.Body)
 	}
 
 	// Even for a non-owner-only group (maxTurns), the agent token cannot approve the group at once.
@@ -387,11 +390,11 @@ func TestBotUpdateGroupAgentTokenCannotApprove(t *testing.T) {
 	p4 := proposeBotUpdateForTest(t, h, key, "maple", "More turns", map[string]any{"maxTurns": 3}, nil, map[string]string{workflow.AgentHeader: knownFiler})
 	batch2, _ := json.Marshal(approveProposalsBatchRequest{IDs: []string{p3, p4}, Revisions: map[string]int{p3: 1, p4: 1}})
 	if rec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals/approve-batch", string(batch2), tokHdr); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
-		t.Fatalf("agent token on non-legacy approve-batch = %d %s, want 401/403", rec.Code, rec.Body)
+		t.Fatalf("agent token on maxTurns approve-batch = %d %s, want 401/403", rec.Code, rec.Body)
 	}
 	// Per-proposal approval still works only for the one proposal it names.
 	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+p3+"/approve", `{}`, tokHdr); rec.Code != http.StatusOK {
-		t.Fatalf("agent token single non-legacy approve = %d %s", rec.Code, rec.Body)
+		t.Fatalf("agent token single maxTurns approve = %d %s", rec.Code, rec.Body)
 	}
 	if st := needsValue[string](t, d, `SELECT status FROM workflow_proposals WHERE id = $1`, p4); st != "pending" {
 		t.Errorf("sibling proposal p4 status = %q, want pending", st)
@@ -408,23 +411,23 @@ func TestBotUpdateAskerProvenanceAndReason(t *testing.T) {
 	wf := fixedWorkflow(t, h)
 
 	// Bots to update
-	bTarget1 := createLegacyBotForTest(t, h, "maple", "Maple", "🍁", true)
-	bTarget2 := createLegacyBotForTest(t, h, "clover", "Clover", "🍀", true)
-	bTarget3 := createLegacyBotForTest(t, h, "cedar", "Cedar", "🌲", true)
-	bTarget4 := createLegacyBotForTest(t, h, "willow", "Willow", "🌾", true)
-	bTarget5 := createLegacyBotForTest(t, h, "birch", "Birch", "🌳", true)
+	bTarget1 := createBotForTest(t, h, "maple", "Maple", "🍁")
+	bTarget2 := createBotForTest(t, h, "clover", "Clover", "🍀")
+	bTarget3 := createBotForTest(t, h, "cedar", "Cedar", "🌲")
+	bTarget4 := createBotForTest(t, h, "willow", "Willow", "🌾")
+	bTarget5 := createBotForTest(t, h, "birch", "Birch", "🌳")
 
 	// 1. Verified bot turn
 	askerBot, _ := startedBotTurn(t, h, "fern")
 	needsExec(t, d, `UPDATE bots SET name = 'Fern' WHERE id = $1`, askerBot.ID)
 	needsExec(t, d, `UPDATE bot_turns SET agent_id = 'agent-fern-turn', host = 'host-1' WHERE bot_id = $1`, askerBot.ID)
-	pBot := proposeBotUpdateForTest(t, h, key, bTarget1.Slug, "Switch Maple", map[string]any{"legacyPrompt": false},
+	pBot := proposeBotUpdateForTest(t, h, key, bTarget1.Slug, "Switch Maple", map[string]any{"allowEmergencyNotices": true},
 		map[string]any{"reason": "Owner asked to upgrade garden bots"},
 		map[string]string{workflow.AgentHeader: "agent-fern-turn"})
 
 	// 2. Verified workflow run
 	runID := askedRun(t, h, host, key, wf, "Upgrade garden bots", "agent-run-1")
-	pRun := proposeBotUpdateForTest(t, h, key, bTarget2.Slug, "Switch Clover", map[string]any{"legacyPrompt": false},
+	pRun := proposeBotUpdateForTest(t, h, key, bTarget2.Slug, "Switch Clover", map[string]any{"allowEmergencyNotices": true},
 		map[string]any{"runId": runID, "reason": "Requested in the upgrade task"},
 		map[string]string{workflow.AgentHeader: "agent-run-1"})
 
@@ -434,16 +437,16 @@ func TestBotUpdateAskerProvenanceAndReason(t *testing.T) {
 	rep.Paseo.Agents[0].ID = "agent-titled-1"
 	rep.Paseo.Agents[0].Title = "Garden cleanup session"
 	sendReport(t, h, rep)
-	pAgent := proposeBotUpdateForTest(t, h, key, bTarget3.Slug, "Switch Cedar", map[string]any{"legacyPrompt": false},
+	pAgent := proposeBotUpdateForTest(t, h, key, bTarget3.Slug, "Switch Cedar", map[string]any{"allowEmergencyNotices": true},
 		map[string]any{"reason": "From the cleanup request"},
 		map[string]string{workflow.AgentHeader: "agent-titled-1"})
 
 	// 4. Claimed name only (no verified agent header -> NEVER proof, even if claiming bot:fern!)
-	pClaimed := proposeBotUpdateForTest(t, h, key, bTarget4.Slug, "Switch Willow", map[string]any{"legacyPrompt": false},
+	pClaimed := proposeBotUpdateForTest(t, h, key, bTarget4.Slug, "Switch Willow", map[string]any{"allowEmergencyNotices": true},
 		map[string]any{"proposedBy": "Garden helper", "reason": "Owner asked in chat"}, nil)
 
 	// 5. Unknown asker (old-style filing: no agent header, no proposedBy, no runId, no reason)
-	pUnknown := proposeBotUpdateForTest(t, h, key, bTarget5.Slug, "Switch Birch", map[string]any{"legacyPrompt": false}, nil, nil)
+	pUnknown := proposeBotUpdateForTest(t, h, key, bTarget5.Slug, "Switch Birch", map[string]any{"allowEmergencyNotices": true}, nil, nil)
 
 	rows := needsRows(t, h)
 	check := func(id, wantKind string, wantVerified bool, wantSubstr, wantReason string) {
@@ -495,11 +498,11 @@ func TestBotUpdateGroupDifferingAdviceStaysVisible(t *testing.T) {
 
 	chief, chiefTurn := startedBotTurn(t, h, "chief")
 	needsExec(t, d, `UPDATE bots SET name = 'Chief of Staff', is_primary = true WHERE id = $1`, chief.ID)
-	createLegacyBotForTest(t, h, "maple", "Maple", "🍁", true)
-	createLegacyBotForTest(t, h, "clover", "Clover", "🍀", true)
+	createBotForTest(t, h, "maple", "Maple", "🍁")
+	createBotForTest(t, h, "clover", "Clover", "🍀")
 
-	pMaple := proposeBotUpdateForTest(t, h, key, "maple", "Upgrade Maple", map[string]any{"legacyPrompt": false}, nil, nil)
-	pClover := proposeBotUpdateForTest(t, h, key, "clover", "Upgrade Clover", map[string]any{"legacyPrompt": false}, nil, nil)
+	pMaple := proposeBotUpdateForTest(t, h, key, "maple", "Upgrade Maple", map[string]any{"allowEmergencyNotices": true}, nil, nil)
+	pClover := proposeBotUpdateForTest(t, h, key, "clover", "Upgrade Clover", map[string]any{"allowEmergencyNotices": true}, nil, nil)
 
 	for _, body := range []string{
 		`{"id":"` + pMaple + `","revision":1,"verdict":"approve","reason":"Maple is ready for standing rules."}`,
@@ -530,12 +533,12 @@ func TestBotUpdateGroupRejectBatchLeavesUntickedOpen(t *testing.T) {
 	sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 
-	createLegacyBotForTest(t, h, "fern", "Fern", "", true)
-	createLegacyBotForTest(t, h, "maple", "Maple", "", true)
-	createLegacyBotForTest(t, h, "clover", "Clover", "", true)
-	p1 := proposeBotUpdateForTest(t, h, key, "fern", "Update fern", map[string]any{"legacyPrompt": false}, nil, nil)
-	p2 := proposeBotUpdateForTest(t, h, key, "maple", "Update maple", map[string]any{"legacyPrompt": false}, nil, nil)
-	p3 := proposeBotUpdateForTest(t, h, key, "clover", "Update clover", map[string]any{"legacyPrompt": false}, nil, nil)
+	createBotForTest(t, h, "fern", "Fern", "")
+	createBotForTest(t, h, "maple", "Maple", "")
+	createBotForTest(t, h, "clover", "Clover", "")
+	p1 := proposeBotUpdateForTest(t, h, key, "fern", "Update fern", map[string]any{"allowEmergencyNotices": true}, nil, nil)
+	p2 := proposeBotUpdateForTest(t, h, key, "maple", "Update maple", map[string]any{"allowEmergencyNotices": true}, nil, nil)
+	p3 := proposeBotUpdateForTest(t, h, key, "clover", "Update clover", map[string]any{"allowEmergencyNotices": true}, nil, nil)
 
 	payload, _ := json.Marshal(rejectProposalsBatchRequest{
 		IDs:       []string{p1, p2},
@@ -567,8 +570,8 @@ func TestBotUpdateGroupRejectBatchIsAudited(t *testing.T) {
 	key := keyOf(t, h, "host-1")
 	ids := map[string]string{}
 	for _, slug := range []string{"fern", "maple", "clover"} {
-		createLegacyBotForTest(t, h, slug, slug, "", true)
-		ids[slug] = proposeBotUpdateForTest(t, h, key, slug, "Update "+slug, map[string]any{"legacyPrompt": false}, nil, nil)
+		createBotForTest(t, h, slug, slug, "")
+		ids[slug] = proposeBotUpdateForTest(t, h, key, slug, "Update "+slug, map[string]any{"allowEmergencyNotices": true}, nil, nil)
 	}
 	card := drawnGroup(t, h, ids["fern"], ids["maple"], ids["clover"])
 	card.IDs = slices.DeleteFunc(card.IDs, func(id string) bool { return id == ids["clover"] })

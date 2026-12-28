@@ -81,10 +81,9 @@ type asking struct {
 
 // sentBackTx sends a decision of b's turn t back, once a turn, when there is something to join, or it names none of the four kinds. The
 // caller writes nothing of the decision and commits before it answers with the refusal. What cannot wait is never
-// sent back, nor what is about a request, which is one question by itself, nor anything of a bot with its legacy
-// prompt, which was told of none of this.
+// sent back, nor what is about a request, which is one question by itself.
 func sentBackTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, a asking, now time.Time) (refusal, err error) {
-	if a.urgency == UrgencyUrgent || a.urgency == UrgencyEmergency || b.LegacyPrompt {
+	if a.urgency == UrgencyUrgent || a.urgency == UrgencyEmergency {
 		return nil, nil
 	}
 	var done bool
