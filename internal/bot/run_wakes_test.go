@@ -406,7 +406,7 @@ func TestPromptSaysRunsWakeTheBot(t *testing.T) {
 	t.Parallel()
 	for _, runtime := range []string{RuntimePaseo, RuntimeContainer} {
 		system, _ := BuildPrompt(PromptInput{Bot: Bot{ID: "bot-id", Slug: "example-bot", Name: "Example", Runtime: runtime}})
-		has(t, runtime, strings.Join(strings.Fields(system), " "), "Your runs wake you: never poll them; escalate what only the owner can decide")
+		has(t, runtime, strings.Join(strings.Fields(system), " "), "Your runs wake you: never poll them. Escalate what only the owner can decide.")
 	}
 }
 

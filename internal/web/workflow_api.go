@@ -200,6 +200,11 @@ func (a *app) workflowAPIWrite(h func(apiCaller) http.HandlerFunc) http.HandlerF
 func decodeAPIBody(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
+	return decodeOptionalJSON(w, dec, v)
+}
+
+// decodeOptionalJSON accepts an empty body or a single JSON value.
+func decodeOptionalJSON(w http.ResponseWriter, dec *json.Decoder, v any) bool {
 	if err := dec.Decode(v); err != nil {
 		if errors.Is(err, io.EOF) {
 			return true
@@ -1285,11 +1290,11 @@ func (a *app) apiStreamRun(c apiCaller) http.HandlerFunc {
 
 // --- Control actions (all scoped to c.auth.WorkflowID) ---
 
-// apiCancelRun: POST /api/workflow-api/runs/{id}/cancel {}.
+// apiCancelRun: POST /api/workflow-api/runs/{id}/cancel with optional cancel fields.
 func (a *app) apiCancelRun(c apiCaller) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var body struct{}
-		if !decodeAPIBody(w, r, 1024, &body) {
+		var body workflow.CancelFields
+		if !decodeAPIBody(w, r, maxWorkflow, &body) {
 			return
 		}
 		id := r.PathValue("id")
@@ -1302,7 +1307,7 @@ func (a *app) apiCancelRun(c apiCaller) http.HandlerFunc {
 			apiError(w, http.StatusNotFound, "no such run in this workflow")
 			return
 		}
-		if err := a.wf.Cancel(c.actorCtx(r.Context()), c.auth.Account.ID, id); err != nil {
+		if err := a.wf.Cancel(workflow.WithCancelFields(c.actorCtx(r.Context()), body), c.auth.Account.ID, id); err != nil {
 			apiWorkflowError(w, err)
 			return
 		}

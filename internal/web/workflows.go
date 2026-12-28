@@ -462,10 +462,16 @@ func (a *app) followUpRun(v viewer) http.HandlerFunc {
 	}
 }
 
-// cancelRun: POST /api/workflow-runs/{id}/cancel {}.
+// cancelRun: POST /api/workflow-runs/{id}/cancel with optional cancel fields.
 func (a *app) cancelRun(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := a.wf.Cancel(r.Context(), v.acct.ID, r.PathValue("id")); err != nil {
+		// This route used to ignore the body. Keep accepting older clients' extra fields.
+		var fields workflow.CancelFields
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxWorkflow))
+		if !decodeOptionalJSON(w, dec, &fields) {
+			return
+		}
+		if err := a.wf.Cancel(workflow.WithCancelFields(r.Context(), fields), v.acct.ID, r.PathValue("id")); err != nil {
 			workflowError(w, err)
 			return
 		}
@@ -577,11 +583,21 @@ func (a *app) moveRun(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var m workflow.Move
-	if !decodeWorkflowJSON(w, r, &m) {
+	var req struct {
+		workflow.Move
+		workflow.CancelFields
+	}
+	if !decodeWorkflowJSON(w, r, &req) {
 		return
 	}
+	m := req.Move
 	ctx := workflow.WithCallerAgentID(r.Context(), r.Header.Get(workflow.AgentHeader))
+	if m.Move == "cancel" {
+		ctx = workflow.WithCancelFields(ctx, req.CancelFields)
+	} else if req.CancelFields != (workflow.CancelFields{}) {
+		workflowMessage(w, http.StatusBadRequest, "cancel fields go with cancel")
+		return
+	}
 	// A V2 run's HEAD, agents and commits past its base branch, which the host's agent socket adds
 	// to its moves (the run's agents cannot): its gates and its delivery check rest on them.
 	// AgentsAllHeader carries the complete live+archived inventory while AgentsHeader stays

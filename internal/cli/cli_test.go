@@ -219,7 +219,7 @@ func TestTheCLISendsEachMoveWithTheBoxsKey(t *testing.T) {
 		{[]string{"ask", "--run", "r1", "--for-step", "land", "--note", note}, workflow.Move{Move: "ask", Note: "## A question", ForStep: "land"}},
 		{[]string{"done", "--run", "r1"}, workflow.Move{Move: "done"}},
 		{[]string{"fail", "--run", "r1", "--why", "no such repo"}, workflow.Move{Move: "fail", Why: "no such repo"}},
-		{[]string{"cancel", "--run", "r1", "--why", "human asked to stop"}, workflow.Move{Move: "cancel", Why: "human asked to stop"}},
+		{[]string{"cancel", "--run", "r1", "--dropped-because", "human asked to stop"}, workflow.Move{Move: "cancel", Why: "human asked to stop"}},
 	} {
 		code, out, errOut := runCLI(t, home, "", c.args...)
 		if code != 0 || out != "moved: "+c.want.Move+"\n" {
@@ -469,8 +469,8 @@ func TestCLITextFlagsReadFromStdinAndFile(t *testing.T) {
 		{"", []string{"skip", "--run", "r", "--why", "@" + textFile}, workflow.Move{Move: "skip", Why: "Saved $2,331 vs $1,042"}},
 		{"Charge $2,331 declined\n", []string{"fail", "--run", "r", "--why", "-"}, workflow.Move{Move: "fail", Why: "Charge $2,331 declined"}},
 		{"", []string{"fail", "--run", "r", "--why", "@" + textFile}, workflow.Move{Move: "fail", Why: "Saved $2,331 vs $1,042"}},
-		{"Human asked to cancel $2,331 order\n", []string{"cancel", "--run", "r", "--why", "-"}, workflow.Move{Move: "cancel", Why: "Human asked to cancel $2,331 order"}},
-		{"", []string{"cancel", "--run", "r", "--why", "@" + textFile}, workflow.Move{Move: "cancel", Why: "Saved $2,331 vs $1,042"}},
+		{"Human asked to cancel $2,331 order\n", []string{"cancel", "--run", "r", "--dropped-because", "-"}, workflow.Move{Move: "cancel", Why: "Human asked to cancel $2,331 order"}},
+		{"", []string{"cancel", "--run", "r", "--dropped-because", "@" + textFile}, workflow.Move{Move: "cancel", Why: "Saved $2,331 vs $1,042"}},
 		{"Needs $569 approval\n", []string{"ask", "--run", "r", "--note", noteFile, "--blocked-by", "other", "--why", "-"}, workflow.Move{Move: "ask", Note: "Question body", BlockedBy: "other", Why: "Needs $569 approval"}},
 		{"Checking $2,331 invoice\n", []string{"status", "--run", "r", "--now", "-"}, workflow.Move{Move: "status", Now: "Checking $2,331 invoice"}},
 		{"", []string{"status", "--run", "r", "--now", "@" + textFile}, workflow.Move{Move: "status", Now: "Saved $2,331 vs $1,042"}},

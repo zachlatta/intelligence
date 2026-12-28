@@ -235,8 +235,8 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
 - `GET /account`: the account's hosts (online, archived, when each joined and last used its key,
   with Archive or Unarchive and Remove), how to
   install one, the form that adds a host by its code, and the password form.
-- `GET /ended-runs/{day}` (`2006-01-02`): the runs that day's morning notice listed (Runs that ended
-  without finishing), each with why it ended, what replaced it or how to run it again, and its link.
+- `GET /ended-runs/{day}` (`2006-01-02`) lists [dropped runs](hosts-and-scheduling.md#dropped-runs) first, then other
+  ended runs. The page is available even on mornings with no notice.
 - `GET /audit`: the audit log in plain words, newest first, 100 a page (linked from Account). Filters:
   `?object=` (an id, or part of an id or name), `?actor=` (a kind, or `kind:id`) and `?steps=1` (every step
   of workflow runs too); `?before=` is the event the page before ended with.
@@ -517,7 +517,8 @@ origin (another site's request is refused with 403), and those with a body must 
     and closes immediately with `event: error` if the key is revoked or the workflow is deleted.
     Reconnect once with the last `id` as `Last-Event-ID` after `done` to collect any late transcript
     lines synced after the grace window.
-  - `POST /api/workflow-api/runs/{id}/cancel`, `/retry` (requires `apiTrigger: true`, else 403; takes
+  - `POST /api/workflow-api/runs/{id}/cancel` with `{}` or [cancel fields](hosts-and-scheduling.md#dropped-runs),
+    `/retry` (requires `apiTrigger: true`, else 403; takes
     `{"withoutEnvironment": true}` too),
     `/resume`, `/start` (body `{}`), and `/reply`, `/input` (body `{"text", "attachments"?}`, text
     capped at 1 MiB): control a run of this workflow using the same engine methods as the web UI.
@@ -595,7 +596,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `{"scope"?, "scopeValue"?, "workflows"?, "actions"?, "launchRepos"?, "ttl"?, "note"?}`, `/deny`
   `{"note"?}` and `/revoke` `{"reason"?}`: signed-in browser only. With the token
   (`Authorization: Bearer iapt_...`) only: `GET /api/agent-token`, `POST /api/agent-token/revoke`
-  `{}`, `POST /api/agent-token/runs/{id}/approve|deny|reply|input|escalate|cancel` `{"text", "hold"?}`, `POST
+  `{}`, `POST /api/agent-token/runs/{id}/approve|deny|reply|input|escalate|cancel` `{"text"?, "hold"?}` (for cancel, see [Dropped runs](hosts-and-scheduling.md#dropped-runs)), `POST
   /api/agent-token/proposals/{id}/approve|reject|edit|withdraw`, `POST
   /api/agent-token/workflows/{id}/runs` `{"input", "repo"?, "dependsOn"?, "dependencyCondition"?}` with an `Idempotency-Key` header
   (launch) and `POST /api/agent-token/workflows` `{"name", "description"?, "definition"}` (create)
@@ -688,7 +689,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `unauthorized` for a key that has ended, 403 `read_only` for any other tool, 413 over 4 MiB, 502
   when PDW cannot be reached, and 503 when no issuer is set or PDW refused the token (try again in a
   minute).
-- `POST /api/workflow-runs/{id}/cancel` with `{}`: ends the run and
+- `POST /api/workflow-runs/{id}/cancel` with `{}` or [cancel fields](hosts-and-scheduling.md#dropped-runs): ends the run and
   stops its agents (204; Stopping an ended run's agents, above).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
   "note", "deliverable", "into", "secrets", "blockedBy", "change", "check", "by", "nothing", "finish"}` and `Authorization: Bearer <the run's host's key>`:

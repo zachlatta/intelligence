@@ -2657,9 +2657,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		}
 		return "The run is marked failed. The workspace stays for inspection. Intelligence stops any sub-agent still working. Archive any sub-agents you started outside this workspace, then end your turn.", set(Failed, r.Step, "")
 	case "cancel":
-		if strings.TrimSpace(m.Why) == "" {
-			return "", bad("say why with --why.")
-		}
+		m.Why = cancelFields(ctx).Reason(m.Why)
 		ok, err := hasHumanMessageSinceLastAskOrStatus(ctx, tx, r.ID)
 		if err != nil {
 			return "", err
@@ -2667,7 +2665,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if !ok {
 			return "", conflict("%s", cancelNeedsHumanAsk)
 		}
-		if err := e.event(ctx, tx, r, "cancel", ptr(r.Step), nil, m.Why); err != nil {
+		if err := e.cancelEvent(ctx, tx, r, ptr(r.Step), m.Why); err != nil {
 			return "", err
 		}
 		if r.Runtime == RuntimeContainer {
@@ -3605,13 +3603,21 @@ func (e *Engine) Cancel(ctx context.Context, account int64, runID string) error 
 	return e.CancelWithReason(ctx, account, runID, "")
 }
 
+func validateCancelReason(reason string) error {
+	if strings.ContainsRune(reason, 0) {
+		return bad("cancel reason cannot contain a NUL character")
+	}
+	if err := agenttext.Validate(reason); err != nil {
+		return bad("%s", err)
+	}
+	return nil
+}
+
 // CancelWithReason ends account's run with an optional reason recorded on the cancel event.
 func (e *Engine) CancelWithReason(ctx context.Context, account int64, runID, reason string) error {
 	reason = strings.TrimSpace(reason)
-	if reason != "" {
-		if err := agenttext.Validate(reason); err != nil {
-			return bad("%s", err)
-		}
+	if err := validateCancelReason(reason); err != nil {
+		return err
 	}
 	var endedTitle string
 	err := e.forAccount(ctx, account, runID, func(tx pgx.Tx, r run) error {
@@ -3661,7 +3667,7 @@ func (e *Engine) cancelRunTx(ctx context.Context, tx pgx.Tx, r run, reason strin
 	if actor := apiActorFrom(ctx); actor.KeyID != "" {
 		cancelText = fmt.Sprintf("Canceled by API key %q", actor.KeyName)
 	}
-	if err := e.event(ctx, tx, r, "cancel", nil, nil, cancelText); err != nil {
+	if err := e.cancelEvent(ctx, tx, r, nil, cancelText); err != nil {
 		return err
 	}
 	if err := e.noteUnansweredSteers(ctx, tx, r, Canceled); err != nil {

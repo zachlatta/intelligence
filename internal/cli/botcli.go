@@ -223,9 +223,10 @@ approval link, and once they approve it every later turn of this bot manages run
       (--scope all | --workflow <id>[,<id>...]... | --repo <path>|.|origin|<host/owner/name> | --run <id>)
       [--launch-repo <repo>]... [--ttl 7d] [--reason <text>|@<file>|-]
   intelligence bot session status|revoke --turn <id>
-  intelligence bot runs approve|deny|reply|input|escalate|cancel --turn <id> --run <id or prefix> [--text|--why <text>|@<file>|-] [--check <id>]
+  intelligence bot runs approve|deny|reply|input|escalate --turn <id> --run <id or prefix> [--text|--why <text>|@<file>|-] [--check <id>]
       approve [--hold 'land after run <id> lands' or "land after run <id>'s watch ends"]: the run waits for that run, then
       lands. A hold is never a time. An approval stays good when main moves: never send a run back only to rebase.
+  intelligence bot runs cancel --turn <id> --run <id or prefix> (` + workflow.CancelOptions + `)
   intelligence bot runs launch --turn <id> --workflow <id> --input <text>|@<file>|- [--repo <repo>]
       [--after <run id or prefix>]... [--after-condition on_success|on_any_finish] [--idempotency-key <key>] [--separate-job]
       --after lines it up: it starts by itself once each run named has succeeded (on_any_finish: has ended, however),
@@ -410,6 +411,10 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	sessionFile := str("session-file")
 	evidenceMessage, ownerMessage := fs.Int64("evidence-message", 0, ""), fs.Int64("owner-message", 0, "")
 	notes, dismiss := str("note"), str("dismiss")
+	var outcome cancelFlags
+	if cmd == "runs" && sub == workflow.AgentTokenCancel {
+		outcome.flags(fs)
+	}
 	pos, err := botFlags(fs, rest)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -1106,16 +1111,11 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 					return usage(err)
 				}
 			}
-			if *hold != "" && sub != workflow.AgentTokenApprove {
-				return usage(errors.New("--hold goes with runs approve"))
+			body, err := botRunActionBody(sub, msg, *hold, *check, outcome, readText)
+			if err != nil {
+				return usage(err)
 			}
-			if sub == workflow.AgentTokenCancel && strings.TrimSpace(msg) == "" {
-				return usage(errors.New("runs cancel needs --why (or --text) <text>|@<file>|-"))
-			}
-			if sub != workflow.AgentTokenApprove && sub != workflow.AgentTokenDeny && sub != workflow.AgentTokenEscalate && sub != workflow.AgentTokenCancel && strings.TrimSpace(msg) == "" {
-				return usage(fmt.Errorf("runs %s needs --text <text>|@<file>|-", sub))
-			}
-			return say("/runs/"+ref+"/"+sub, withCheck(runActionBody(msg, *hold), *check))
+			return say("/runs/"+ref+"/"+sub, body)
 		case workflow.AgentTokenLaunch:
 			wf := strings.ToLower(strings.TrimSpace(strings.Join(wfs, ",")))
 			if !uuidRe.MatchString(wf) {
@@ -1251,6 +1251,25 @@ func (c agentTokenClient) botSQL(query string) int {
 	}
 	writeSQLTable(c.stdout, res)
 	return 0
+}
+
+func botRunActionBody(sub, msg, hold, check string, outcome cancelFlags, readText func(string, string) (string, error)) (any, error) {
+	if hold != "" && sub != workflow.AgentTokenApprove {
+		return nil, errors.New("--hold goes with runs approve")
+	}
+	switch sub {
+	case workflow.AgentTokenCancel:
+		var err error
+		msg, err = outcome.resolve(readText, msg)
+		if err != nil {
+			return nil, err
+		}
+	case "reply", workflow.AgentTokenInput:
+		if strings.TrimSpace(msg) == "" {
+			return nil, fmt.Errorf("runs %s needs --text <text>|@<file>|-", sub)
+		}
+	}
+	return outcome.runActionBody(msg, hold, check), nil
 }
 
 type botNotifyArgs struct {

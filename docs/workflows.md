@@ -1615,11 +1615,11 @@ with. A run:
      step's instructions (after the last step, the run is finished).
    - `back --run <id> <step id> --why '...'`: back to an earlier step, with what is missing.
    - `skip --run <id> --why '...'`, `done --run <id> [--summary '...']`, `fail --run <id> --why '...'`
-     and `cancel --run <id> --why '...'` (accepted only when the run's latest human reply or input
+     and `cancel --run <id>` with one of the options in [Dropped runs](hosts-and-scheduling.md#dropped-runs) (accepted only when the run's latest human reply or input
      arrived after its latest ask or status move, so an agent cannot cancel on its own judgment;
      otherwise refused, telling the agent to use `fail` or `ask`).
    - Every free-text flag (`--summary` on `next`/`done`/`review`/`summarize`, `--why` on
-     `back`/`skip`/`fail`/`cancel`/`ask`, `--now` on `status`, `--reason`/`--not-needed` on `answer`, and
+     `back`/`skip`/`fail`/`ask`, `--dropped-because` on `cancel`, `--now` on `status`, `--reason`/`--not-needed` on `answer`, and
      `--reason` on `withdraw`) accepts literal text, `@<file>` to read from a file, or `-` for
      standard input (trailing CR/LF stripped). Text with `$`, backticks or `!` goes in single
      quotes or through `-` or `@<file>`, because double quotes let the shell eat `$569`; a literal
@@ -2172,7 +2172,7 @@ selected its repository yet is covered by no repo scope.
    so the sender knows the words did not arrive as text; neither repeats them. A path is no secret: one
    with two or more slashes, or one folder and a file with a common extension whose names are plain
    words, numbers, dates or hex (`docs/plan-2026.md`).
-   `cancel` (needs launch, and a reason: `--why` or `--text`) cancels a live run this token started,
+   `cancel` (needs launch and one of the options in [Dropped runs](hosts-and-scheduling.md#dropped-runs)) cancels a live run this token started,
    or, with a bot's session, one its bot owns; any other run is refused (403). The run ends
    `canceled`, its `cancel` event says who and why, no notice is sent at once (the morning list of ended
    runs has it) and its branch stays.

@@ -1,0 +1,8 @@
+{
+  "id": "dropped-runs",
+  "released": "2026-12-29",
+  "title": "The morning notice counts only dropped runs",
+  "summary": "Tap the morning notice to see what stopped, why and how to try again. Runs you canceled in your browser and work another run took over appear below. If nothing was dropped, there’s no notice.",
+  "media": "dropped-runs.png",
+  "mediaAlt": "A failed print job and how to retry it appear above two other ended runs. One has a replacement and the other was canceled in the browser."
+}

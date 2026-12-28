@@ -14,9 +14,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
-// Runs that ended without finishing and told nobody: a run canceled by anyone, or a bot's failed
-// run it did not escalate (recordFailureAlert). Each account hears of them in one notice a day.
-
 // The digest is sent in the owner's morning: from 8 AM until noon where they are. A morning missed
 // (the server was down) is made up the next one, never at night.
 const (
@@ -29,17 +26,17 @@ const endedRunsInNotice = 5
 
 // EndedRun is one run of a digest, in plain words.
 type EndedRun struct {
-	ID, Title string
-	Why       string // why it ended, a sentence
-	// ReplacedBy is the run that took over from it (a retry, a follow-up, or the one its reason says
-	// it was merged into) and that run's title, empty when there is none; Again then says how to run it again.
+	ID, Title                              string
+	Dropped, FinishedIn, Mentioned, Legacy bool
+	Why                                    string // why it ended, a sentence
+	// A link from prose alone is marked Mentioned. Only recorded links count
+	// toward the morning decision, which is saved even if the work later resumes.
 	ReplacedBy, ReplacedByTitle string
 	Again                       string
 }
 
-// SendEndedRunDigests tells each account whose owner's morning it is of the runs that ended failed
-// or canceled without a notice of their own and that no digest listed yet. It looks once a day an
-// account; the day's row (ended_run_digests) is what a second server, or a restarted one, finds.
+// SendEndedRunDigests lists newly ended runs without their own notice and sends
+// one morning notice per account if any work was dropped.
 func (e *Engine) SendEndedRunDigests(ctx context.Context) error {
 	rows, err := e.p.Query(ctx, `SELECT a.id, coalesce(z.time_zone, '') FROM accounts a LEFT JOIN owner_time_zones z ON z.account_id = a.id ORDER BY a.id`)
 	if err != nil {
@@ -93,25 +90,26 @@ func (e *Engine) sendEndedRunDigest(ctx context.Context, account int64, day stri
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
-		tag, err = tx.Exec(ctx, `INSERT INTO ended_run_digest_runs (run_id, account_id, day)
-			SELECT r.id, r.account_id, $2::date FROM workflow_runs r
-			WHERE r.account_id = $1 AND r.status IN ('failed', 'canceled')
-			  AND NOT EXISTS (SELECT 1 FROM ended_run_digest_runs d WHERE d.run_id = r.id)
-			  AND NOT EXISTS (SELECT 1 FROM notification_events n WHERE n.account_id = r.account_id
-			    AND n.kind = 'workflow_failed' AND n.conversation_id = 'workflow-' || r.id::text)
-			ON CONFLICT DO NOTHING`, account, day)
-		if err != nil || tag.RowsAffected() == 0 {
+		drops, err := morningDrops(ctx, tx, account, day)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE ended_run_digests SET dropped_run_ids=$3::text[]::uuid[] WHERE account_id=$1 AND day=$2::date`, account, day, drops); err != nil || len(drops) == 0 {
 			return err
 		}
 		runs, err := EndedRuns(ctx, tx, account, day)
 		if err != nil {
 			return err
 		}
-		p := endedRunsPush(account, day, runs)
+		dropped, _ := SplitEndedRuns(runs)
+		if len(dropped) != len(drops) {
+			return errors.New("could not load every dropped run")
+		}
+		p := endedRunsPush(account, day, dropped)
 		// The phone app drops kinds it does not know (NotificationFilter in android/), so this is a
 		// workflow_failed notice. Its conversation is no run's: it must not count as one's own notice.
 		id, err := webpush.RecordEvent(ctx, tx, account, webpush.NotificationEvent{Kind: "workflow_failed", ConversationID: p.msg.Tag,
-			ConversationTitle: "Runs that ended", Title: p.msg.Title, Body: p.msg.Body, URL: p.msg.URL, Tag: p.msg.Tag, CreatedAt: now})
+			ConversationTitle: "Dropped runs", Title: p.msg.Title, Body: p.msg.Body, URL: p.msg.URL, Tag: p.msg.Tag, CreatedAt: now})
 		if err != nil {
 			return err
 		}
@@ -136,17 +134,23 @@ func endedRunsPush(account int64, day string, runs []EndedRun) pendingPush {
 			break
 		}
 		line := clipRunes(r.Title, 60) + ": " + clipRunes(r.Why, 120)
-		if r.ReplacedBy != "" {
-			line += " Replaced by " + clipRunes(r.ReplacedByTitle, 60) + "."
-		}
 		lines = append(lines, line)
 	}
 	return pendingPush{accountID: account, msg: webpush.Message{
-		Title: fmt.Sprintf("%d %s ended without finishing", len(runs), plural(len(runs), "run", "runs")),
+		Title: fmt.Sprintf("%d dropped %s", len(runs), plural(len(runs), "run", "runs")),
 		Body:  strings.Join(lines, "\n"),
 		URL:   "/ended-runs/" + day,
 		Tag:   "ended-runs",
 	}}
+}
+
+// SplitEndedRuns separates the notice from the rest of the day's page.
+func SplitEndedRuns(runs []EndedRun) (dropped, other []EndedRun) {
+	i := 0
+	for i < len(runs) && runs[i].Dropped {
+		i++
+	}
+	return runs[:i], runs[i:]
 }
 
 // Querier is what EndedRuns reads with: a transaction, or an account's read-only pool.
@@ -154,25 +158,26 @@ type Querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
-// EndedRuns are the runs account's digest of day listed, the latest ended first, as they stand now.
+// EndedRuns returns the morning's drops first, then its other runs, newest first in each group.
 func EndedRuns(ctx context.Context, q Querier, account int64, day string) ([]EndedRun, error) {
+	handoffs, err := runHandoffs(ctx, q, account, day, listedRuns)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := q.Query(ctx, `SELECT r.id::text, r.title, r.task_summary, r.status, r.error, r.orchestrator_id = '' AND r.project_agent_id = '',
-			w.deleted_at IS NOT NULL, coalesce(next.id::text, ''), coalesce(next.title, ''),
-			coalesce(c.text, ''), c.step IS NOT NULL, coalesce(c.caller->>'kind', ''), coalesce(k.name, ''), c.agent_token_id IS NOT NULL, coalesce(b.name, ''), coalesce(c.actor_agent_id, ''),
+			w.deleted_at IS NOT NULL,
+			coalesce(r.id=ANY(d.dropped_run_ids),false) AS dropped, d.dropped_run_ids IS NULL,
+			coalesce(c.dropped_because,c.text, ''), c.step IS NOT NULL, coalesce(c.caller->>'kind', ''), coalesce(k.name, ''), c.agent_token_id IS NOT NULL, coalesce(b.name, ''), coalesce(c.actor_agent_id, ''),
 			coalesce((SELECT a.title FROM recorded_agents a WHERE a.host = t.requested_host AND a.id = nullif(c.actor_agent_id, '') LIMIT 1), '')
-		FROM ended_run_digest_runs d
-		JOIN workflow_runs r ON r.id = d.run_id
+		FROM (`+listedRuns+`) listed
+		JOIN ended_run_digests d ON d.account_id=$1 AND d.day=$2::date
+		JOIN workflow_runs r ON r.id = listed.run_id AND r.account_id=d.account_id
 		JOIN workflows w ON w.id = r.workflow_id
-		LEFT JOIN LATERAL (SELECT n.id, coalesce(nullif(n.task_summary, ''), n.title) AS title FROM workflow_runs n
-			WHERE n.account_id = r.account_id AND n.id <> r.id AND (n.retried_from_run_id = r.id OR n.continued_run_id = r.id
-				-- a follow-up that started fresh says so in its events only
-				OR n.id IN (SELECT f.run_id FROM workflow_run_events f WHERE f.continued_run_id = r.id)) ORDER BY n.created_at DESC LIMIT 1) next ON true
 		LEFT JOIN LATERAL (SELECT * FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'cancel' ORDER BY e.id DESC LIMIT 1) c ON true
 		LEFT JOIN workflow_api_keys k ON k.id = c.api_key_id
 		LEFT JOIN agent_approval_tokens t ON t.id = c.agent_token_id
 		LEFT JOIN bots b ON b.id = t.bot_id
-		WHERE d.account_id = $1 AND d.day = $2::date
-		ORDER BY r.finished_at DESC NULLS LAST, r.id`, account, day)
+		ORDER BY dropped DESC, r.finished_at DESC NULLS LAST, r.id`, account, day)
 	if err != nil {
 		return nil, err
 	}
@@ -185,8 +190,10 @@ func EndedRuns(ctx context.Context, q Querier, account int64, day string) ([]End
 	found, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (ended, error) {
 		var r ended
 		var title, summary string
-		err := row.Scan(&r.ID, &title, &summary, &r.status, &r.errText, &r.nothingRan, &r.deleted, &r.ReplacedBy, &r.ReplacedByTitle,
-			&r.c.text, &r.c.byOrchestrator, &r.c.caller, &r.c.apiKey, &r.c.agentToken, &r.c.bot, &r.c.agent, &r.c.agentTitle)
+		err := row.Scan(&r.ID, &title, &summary, &r.status, &r.errText, &r.nothingRan, &r.deleted,
+			&r.Dropped, &r.Legacy, &r.c.text, &r.c.byOrchestrator, &r.c.caller, &r.c.apiKey, &r.c.agentToken, &r.c.bot, &r.c.agent, &r.c.agentTitle)
+		h := handoffs[r.ID].next
+		r.ReplacedBy, r.ReplacedByTitle, r.FinishedIn = h.id, h.title, h.finishedIn
 		r.Title = runPushLabel(summary, title)
 		return r, err
 	})
@@ -224,11 +231,14 @@ func EndedRuns(ctx context.Context, q Querier, account int64, day string) ([]End
 		if r.deleted {
 			r.Again = "Its workflow was deleted, so it cannot be run again."
 		}
+		if !r.Dropped && (!r.Legacy || r.ReplacedBy != "") {
+			r.Again = ""
+		}
 		if r.ReplacedBy == "" {
 			r.ReplacedBy, r.ReplacedByTitle = next.id, next.title
+			r.Mentioned = next.id != ""
 		}
 		if r.ReplacedBy != "" {
-			r.Again = ""
 			if r.ReplacedByTitle = plainRunTitle(r.ReplacedByTitle); r.ReplacedByTitle == "" {
 				r.ReplacedByTitle = "a new run"
 			}
@@ -248,8 +258,11 @@ type canceledBy struct {
 func (c canceledBy) why() string {
 	who := "Canceled; who did it was not recorded"
 	switch {
-	case c.apiKey != "": // the event's text says only this
-		return "Canceled with the API key " + c.apiKey + "."
+	case c.apiKey != "":
+		who = "Canceled with the API key " + c.apiKey
+		if strings.HasPrefix(c.text, "Canceled by API key ") {
+			return who + "."
+		}
 	case c.bot != "":
 		who = "The bot " + c.bot + " canceled it"
 	case c.agentToken:

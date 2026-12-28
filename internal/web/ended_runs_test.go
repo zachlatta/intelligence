@@ -65,6 +65,10 @@ func (f *endedRuns) at(day int, clock string) time.Time {
 	return time.Date(2027, 3, day, c.Hour()+5, c.Minute(), 0, 0, time.UTC)
 }
 
+func (f *endedRuns) restarted() *workflow.Engine {
+	return workflow.NewEngine(dbtest.Pool(f.t, f.d), nil)
+}
+
 // look runs the minute worker's check at that time, on e.
 func (f *endedRuns) look(e *workflow.Engine, at time.Time) {
 	f.t.Helper()
@@ -134,7 +138,7 @@ func TestEndedRunsAreListedOnceADayInTheMorning(t *testing.T) {
 	n := got[0]
 	t.Logf("%s | %s", n.title, n.body)
 	// The bots-only phone app drops a notice whose kind it does not know (NotificationFilter).
-	if n.kind != "workflow_failed" || n.url != "/ended-runs/2027-03-02" || n.title != "2 runs ended without finishing" {
+	if n.kind != "workflow_failed" || n.url != "/ended-runs/2027-03-02" || n.title != "2 dropped runs" {
 		t.Errorf("notice %+v", n)
 	}
 	for _, want := range []string{"Water the plants: The hose was missing.", "Paint the fence: Canceled"} {
@@ -162,7 +166,7 @@ func TestEndedRunsAreListedOnceADayInTheMorning(t *testing.T) {
 	}
 	f.look(e, f.at(3, "09:30"))
 	got = f.notices()
-	if len(got) != 2 || got[1].title != "1 run ended without finishing" || !strings.Contains(got[1].body, "Mow the lawn") || strings.Contains(got[1].body, "Paint") {
+	if len(got) != 2 || got[1].title != "1 dropped run" || !strings.Contains(got[1].body, "Mow the lawn") || strings.Contains(got[1].body, "Paint") {
 		t.Fatalf("the next day's digest: %+v", got)
 	}
 
@@ -225,8 +229,8 @@ func TestTwoServersAndARestartSendOneEndedRunDigest(t *testing.T) {
 		}
 	}
 	// a server that starts later has only Postgres to go by
-	f.look(workflow.NewEngine(dbtest.Pool(t, f.d), nil), at.Add(time.Minute))
-	f.look(workflow.NewEngine(dbtest.Pool(t, f.d), nil), at.Add(24*time.Hour))
+	f.look(f.restarted(), at.Add(time.Minute))
+	f.look(f.restarted(), at.Add(24*time.Hour))
 	if got := f.notices(); len(got) != 1 {
 		t.Fatalf("want one digest, got %+v", got)
 	}
@@ -320,8 +324,8 @@ func TestTheDigestNamesTheRunACancelReasonNames(t *testing.T) {
 		if !strings.Contains(body, c.why) || !strings.Contains(page, c.why) {
 			t.Errorf("%q: notice %q and its page lack %q", c.reason, body, c.why)
 		}
-		link := `Replaced by <a href="/workflow-runs/` + next + `">Paint the whole garden</a>`
-		if strings.Contains(page, link) != c.replaced || strings.Contains(body, "Replaced by Paint the whole garden.") != c.replaced || strings.Contains(page, "send a follow-up") == c.replaced {
+		link := `Mentioned <a href="/workflow-runs/` + next + `">Paint the whole garden</a>`
+		if strings.Contains(page, link) != c.replaced || strings.Contains(body, "Replaced by Paint the whole garden.") || !strings.Contains(page, "send a follow-up") {
 			t.Errorf("%q: replaced %v, notice %q, page %s", c.reason, c.replaced, body, page[strings.Index(page, "ended-runs\">"):])
 		}
 		shown := body + strings.ReplaceAll(strings.ReplaceAll(page, "/workflow-runs/"+next, ""), "/workflow-runs/"+run, "")
@@ -369,8 +373,8 @@ func TestAFollowUpToARunThatNeverStartedReplacesIt(t *testing.T) {
 	if !strings.Contains(page, `Replaced by <a href="/workflow-runs/`+next.ID+`"`) || strings.Contains(page, "send a follow-up") {
 		t.Errorf("page does not name the follow-up: %s", page)
 	}
-	if body := f.notices()[0].body; !strings.Contains(body, "It rains. Replaced by ") {
-		t.Errorf("notice %q", body)
+	if got := f.notices(); len(got) != 0 {
+		t.Errorf("notice for a follow-up: %+v", got)
 	}
 }
 
@@ -400,12 +404,13 @@ func TestTheFirstDigestListsTheDayBeforeIt(t *testing.T) {
 	f.exec(`DROP TABLE ended_run_digests, ended_run_digest_runs`)
 	f.exec(`DROP INDEX workflow_run_events_continued`)
 	f.exec(string(src))
+	f.exec("ALTER TABLE ended_run_digests ADD COLUMN dropped_run_ids uuid[]")
 	if n := countRows(t, f.d, `SELECT count(*) FROM ended_run_digest_runs d JOIN workflow_runs r ON r.id = d.run_id WHERE d.day IS NULL AND r.title IN ('Mow the lawn', 'Sweep the porch')`); n != 2 {
 		t.Errorf("%d of the 2 runs that ended over a day before are marked as told", n)
 	}
 	f.look(f.srv.wf, f.at(2, "08:00"))
 	got := f.notices()
-	if len(got) != 1 || got[0].title != "2 runs ended without finishing" || !strings.Contains(got[0].body, "Paint the fence") || !strings.Contains(got[0].body, "Water the plants") {
+	if len(got) != 1 || got[0].title != "2 dropped runs" || !strings.Contains(got[0].body, "Paint the fence") || !strings.Contains(got[0].body, "Water the plants") {
 		t.Fatalf("the first digest: %+v", got)
 	}
 	if err := db.CheckContract(t.Context(), f.d.Owner, f.d.Readonly); err != nil {
@@ -478,7 +483,7 @@ func TestTheDigestListsWhatBotsAndKeysEnded(t *testing.T) {
 	}
 
 	f.look(f.srv.wf, f.at(2, "08:00"))
-	if got := f.notices(); len(got) != 1 || got[0].title != "3 runs ended without finishing" {
+	if got := f.notices(); len(got) != 1 || got[0].title != "3 dropped runs" {
 		t.Fatalf("digest %+v", got)
 	}
 	page := f.page("/ended-runs/2027-03-02")
@@ -520,7 +525,7 @@ func TestTheDigestSaysWhichAgentCanceled(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+own+"/input", `{"text":"Cancel this, it rained."}`, sameOriginFetch); rec.Code/100 != 2 {
 		t.Fatalf("input = %d %s", rec.Code, rec.Body)
 	}
-	if code, msg := move(t, h, key, own, map[string]string{"move": "cancel", "why": "It rained"}); code != http.StatusOK {
+	if code, msg := move(t, h, key, own, map[string]string{"move": "cancel", "dropped_because": "It rained"}); code != http.StatusOK {
 		t.Fatalf("cancel = %d %s", code, msg)
 	}
 	if caller, token, _, step := event(own); caller != "host_key" || token != "" || !step {
@@ -547,7 +552,7 @@ func TestTheDigestSaysWhichAgentCanceled(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &launched); err != nil || launched.RunID == "" {
 		t.Fatalf("launch = %d %s", rec.Code, rec.Body)
 	}
-	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/runs/"+launched.RunID+"/cancel", `{"text":"No paint left"}`, hdr); rec.Code != http.StatusOK {
+	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/runs/"+launched.RunID+"/cancel", `{"dropped_because":"No paint left"}`, hdr); rec.Code != http.StatusOK {
 		t.Fatalf("token cancel = %d %s", rec.Code, rec.Body)
 	}
 	if caller, token, agent, _ := event(launched.RunID); caller != "agent_token" || token != asked.ID || agent != "agent-1" {
@@ -555,7 +560,7 @@ func TestTheDigestSaysWhichAgentCanceled(t *testing.T) {
 	}
 
 	f.look(f.srv.wf, f.at(2, "08:00"))
-	if got := f.notices(); len(got) != 1 || got[0].title != "2 runs ended without finishing" || strings.Contains(got[0].body, "No broom") {
+	if got := f.notices(); len(got) != 1 || got[0].title != "2 dropped runs" || strings.Contains(got[0].body, "No broom") {
 		t.Fatalf("digest %+v", got)
 	}
 	page := f.page("/ended-runs/2027-03-02")

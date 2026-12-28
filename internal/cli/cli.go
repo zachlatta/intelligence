@@ -89,7 +89,7 @@ The agents of a workflow run move it with these, on the run's host:
   fail      --run <id> --why <text>|@<file>|- [--blocked-by credential]
                                        --blocked-by credential: a login is missing; on a burst devbox the run goes back,
                                        once, to its own host and carries on there instead of failing
-  cancel    --run <id> --why <text>|@<file>|-   the human asked to stop this run
+  cancel    --run <id> (` + workflow.CancelOptions + `)   the human asked to stop this run
   suggest   --run <id> <group_token> [--exclude <provider/model>]  record a fresh suggestion without moving
   suggest   <group> [--host <host>] [--exclude <provider/model,...>] [--json]
                                        outside a run: a model from a model group (its token, such as
@@ -182,7 +182,7 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 	} else if len(args) > 0 && (args[0] == "propose" || args[0] == "withdraw") {
 		path, body, warnings, err = parseProposalCLI(args, stdin)
 	} else {
-		var m workflow.Move
+		var m moveRequest
 		var run string
 		m, run, warnings, err = parseCLI(args, stdin)
 		if err == nil && (m.Move == "next" || m.Move == "skip") {
@@ -578,13 +578,19 @@ func readTextFlag(flagName, raw string, stdin io.Reader, stdinUsed *bool) (strin
 	return text, nil
 }
 
+type moveFields = workflow.Move
+type moveRequest struct {
+	moveFields
+	cancelFlags
+}
+
 // parseCLI reads a move and its run from args; flags may come before or after the positional argument.
 // It also returns warnings to print about free-text flag values that look shell-mangled.
-func parseCLI(args []string, stdin io.Reader) (workflow.Move, string, []string, error) {
+func parseCLI(args []string, stdin io.Reader) (moveRequest, string, []string, error) {
 	if len(args) == 0 {
-		return workflow.Move{}, "", nil, errors.New("which move?")
+		return moveRequest{}, "", nil, errors.New("which move?")
 	}
-	m := workflow.Move{Move: args[0]}
+	m := moveRequest{moveFields: workflow.Move{Move: args[0]}}
 	fs := flag.NewFlagSet("intelligence workflow "+args[0], flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	run := fs.String("run", "", "the run's id")
@@ -594,6 +600,9 @@ func parseCLI(args []string, stdin io.Reader) (workflow.Move, string, []string, 
 	fs.StringVar(&m.ETA, "eta", "", "")
 	fs.BoolVar(&m.Paused, "paused", false, "status: the run has stopped for now")
 	fs.StringVar(&m.Why, "why", "", "")
+	if m.Move == "cancel" {
+		m.cancelFlags.flags(fs)
+	}
 	fs.StringVar(&m.Exclude, "exclude", "", "comma-separated provider/model routes to skip")
 	fs.StringVar(&m.Into, "into", "", "steer: the live run on the same deliverable")
 	fs.StringVar(&m.Deliverable, "deliverable", "", "steer: what the two runs share")
@@ -648,7 +657,7 @@ func parseCLI(args []string, stdin io.Reader) (workflow.Move, string, []string, 
 	var err error
 	switch m.Move {
 	case "status":
-		_, _, err = workflow.ActivityValues(m)
+		_, _, err = workflow.ActivityValues(m.moveFields)
 	case "project":
 		m.Directory, err = one("a directory, or none")
 	case "back":
@@ -709,7 +718,12 @@ func parseCLI(args []string, stdin io.Reader) (workflow.Move, string, []string, 
 			break
 		}
 		m.Landed = &workflow.LandReport{Base: base, Landed: pushed}
-	case "next", "skip", "done", "fail", "cancel", "land", "base-check":
+	case "cancel":
+		if err = text.resolve("--dropped-because", &m.DroppedBecause); err == nil {
+			err = m.checkCLI()
+			m.Why = m.Reason(m.Why)
+		}
+	case "next", "skip", "done", "fail", "land", "base-check":
 	default:
 		err = fmt.Errorf("unknown move %q", m.Move)
 	}

@@ -1391,7 +1391,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/comms/messages/{message}/reactions` `{"emoji", "remove"?}` | owner | 200 `{"reacted"}`; wakes no bot |
 | `POST /api/bot-turns/{id}/comms/{op}` | the turn's host, for a bot let into Channels (403 otherwise) | `channels` `{}`, `topics` `{"channel"?, "status"?}`, `read` `{"topic"}`, `post` `{"channel"?, "topic", "text", "refs"?, "escalate"?, "owner"?}` (201 with `wakes`, and a `warning` when it wakes a bot that its own words only tell something), `react` `{"message", "emoji", "remove"?}`, `resolve` `{"topic", "decision"?}`, `withdraw` `{"topic", "why", "question"?}` (403 but for the bot that asked), `settle` `{"topic", "ref", "question"?}`, `turns` `{"topic"}` (the primary bot; 403 for others) |
 | `GET /api/bot-turns/{id}/peer-page` (`?bot=&path=`), `POST` `{"bot", "path"}` | the turn's host, for a bot let into Channels (403 otherwise) | 200 a `pages/*.md` of another bot of the account; 403 for any other file of it |
-| `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?, "hold"?}` | the turn's host | approve, deny, reply, input, escalate (send its ask or sign-off to the owner, `text` saying why) or cancel (with `launch` and a reason, only for runs this bot owns) on a run (id or prefix) with its bot's live session (401 without one) |
+| `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?, "hold"?}` | the turn's host | approve, deny, reply, input, escalate (send its ask or sign-off to the owner, `text` saying why) or cancel (with `launch`, only for runs this bot owns, see [Dropped runs](hosts-and-scheduling.md#dropped-runs)) on a run (id or prefix) with its bot's live session (401 without one) |
 | `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?, "dependsOn"?, "dependencyCondition"?, "separateJob"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry; 409 when another turn of the bot has the same request, unless `separateJob`: Agent sessions, below), or line it up after other runs (`dependsOn`, ids or prefixes: Agent sessions, below) |
 
 **Pages** (`internal/web/bots_next.go`, `bots_next.html`, `ts/bots_next.tsx`, `ts/bots_next/`,
@@ -2031,7 +2031,7 @@ grants, across turns, with no token to keep:
   session revokes its earlier live one; approving with `create` is refused; an archived bot's is
   refused (409).
 - **Using it.** Only the bot's own running turns use it: `intelligence bot runs
-  approve|deny|reply|input|escalate|cancel --run <id or prefix> [--text|--why ...]` and `intelligence bot runs launch
+  approve|deny|reply|input|escalate --run <id or prefix> [--text|--why ...]`, `intelligence bot runs cancel` (see [Dropped runs](hosts-and-scheduling.md#dropped-runs)) and `intelligence bot runs launch
   --workflow <id> --input ... [--repo <r>] [--after <run>]... [--separate-job]`, plus `intelligence bot proposals
   approve|reject|edit|withdraw --proposal <id or prefix> [--why ...]` (the bot-turn routes above, the agent token routes'
   own handlers and checks: scope, actions, launch repositories, sign-off rules, proposal self-approval

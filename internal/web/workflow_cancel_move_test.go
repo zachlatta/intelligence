@@ -243,12 +243,12 @@ func TestWorkflowCancelAfterHumanInputAndEdgeCases(t *testing.T) {
 		}
 		_ = b.command() // send_message
 
-		// Empty --why is rejected with 400 and leaves run unchanged.
-		if code, _ := move(t, h, key, run, map[string]string{"move": "cancel", "why": "   "}); code != http.StatusBadRequest {
-			t.Fatalf("empty why = %d, want 400", code)
+		// An empty drop reason is rejected and leaves the run unchanged.
+		if code, _ := move(t, h, key, run, map[string]string{"move": "cancel", "dropped_because": "   "}); code != http.StatusBadRequest {
+			t.Fatalf("blank drop reason = %d, want 400", code)
 		}
 		if r := readRun(t, h, run); r["status"] != "running" {
-			t.Fatalf("run changed on empty why: %v", r)
+			t.Fatalf("run changed on blank drop reason: %v", r)
 		}
 
 		reason := "Human sent input asking to cancel"

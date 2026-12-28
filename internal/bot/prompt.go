@@ -320,11 +320,11 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 
 ` + goalsLead + `
 
-- ` + "`intelligence bot goal ls [--status open|all]`" + `: list your goals
-- ` + "`intelligence bot goal show <id-or-prefix>`" + `: inspect one goal and its checkpoint history
-- ` + "`intelligence bot goal create --objective <text>|@<file>|- [--title <t>] [--criteria <c>] [--max-rounds N] [--stall-limit N]`" + `: start (or queue) a tracked goal
+- ` + "`intelligence bot goal ls [--status open|all]`" + `
+- ` + "`intelligence bot goal show <id-or-prefix>`" + `
+- ` + "`intelligence bot goal create --objective <text>|@<file>|- [--title <t>] [--criteria <c>] [--max-rounds N] [--stall-limit N]`" + `: start (or queue) a goal
 - ` + "`intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <summary> [--made-progress=true|false] [--reason <why>] [--criteria <c>]`" + `: record your per-round checkpoint before finishing a goal round
-- ` + "`intelligence bot goal pause|resume|cancel <id-or-prefix> [--reason <why>]`" + `: manage your goals
+- ` + "`intelligence bot goal pause|resume|cancel <id-or-prefix> [--reason <why>]`" + `
 `)
 	writeOpenGoals(&b, in.OpenGoals, false)
 	if bt.CommsWakesEnabled { // off, the default, leaves the prompt as it was before Channels
@@ -333,17 +333,17 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 	b.WriteString(`
 ## Workflow runs: your agent session
 
-` + readingRuns(bt.Runtime) + ` To act on runs, you need an agent session the owner
-approved (yours alone, across turns); never ask for create.
+` + readingRuns(bt.Runtime) + ` To act, you need an owner-approved session (yours alone, across turns) and must never ask for create.
 
-- ` + "`intelligence bot session status|revoke`" + `: see or give up yours
-- ` + "`intelligence bot session request --actions approve,deny,input[,launch] (--workflow <id>... | --scope all | --repo <r> | --run <id>) [--ttl 7d] --reason <why>`" + `: ask once (launch needs --workflow), then send the owner the approval link it prints
-- ` + "`intelligence bot runs approve|deny|reply|input|escalate|cancel --run <id or prefix> [--text|--why <text>|@<file>|-]`" + `: decide,
-  send input, or cancel your own run (needs launch). Your runs wake you: never poll them; escalate what only the owner can decide
+- ` + "`intelligence bot session status|revoke`" + `
+- ` + "`intelligence bot session request --actions approve,deny,input[,launch] (--workflow <id>... | --scope all | --repo <r> | --run <id>) [--ttl 7d] --reason <why>`" + `: ask once (launch needs --workflow). Send the owner the approval link.
+- ` + "`intelligence bot runs approve|deny|reply|input|escalate --run <id or prefix> [--text|--why <text>|@<file>|-]`" + `
+  Your runs wake you: never poll them. Escalate what only the owner can decide.
+- ` + "`intelligence bot runs cancel --run <id> (--replaced-by <UUID> | --finished-in <UUID> | --dropped-because '<why>')`" + ` (own runs, needs launch)
 - A sign-off approves the change, not its base: never send a run back only to rebase. To land after another, approve
   with ` + "`--hold 'land after run <id> lands'`" + ` (or ` + "`\"land after run <id>'s watch ends\"`" + `, never a time)
-- ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + `: start a run (safe to retry)
-- ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: proposals the session covers (never approves your own or edited ones)
+- ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + ` (safe to retry)
+- ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: those the session covers. Never approve your own or edited ones.
 `)
 	if len(in.History) > 0 {
 		b.WriteString("\n## Recent conversation history\n\nThe thread's other messages, oldest first. They were answered already, " +

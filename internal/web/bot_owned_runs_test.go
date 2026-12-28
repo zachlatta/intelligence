@@ -836,8 +836,8 @@ func TestBotAndAgentCancelOwnRuns(t *testing.T) {
 	ownerRun := startRun(t, h, wf, "Synthetic owner task")
 	succeed(t, host, host.command(), `{"workspaceId":"w-owner","agentId":"orch-owner"}`)
 
-	// Missing reason -> 400.
-	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turnA+"/runs/"+botARun+"/cancel", `{"text":"   "}`, hostJSON(key1)); rec.Code != http.StatusBadRequest {
+	// A supplied drop needs a reason.
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turnA+"/runs/"+botARun+"/cancel", `{"dropped_because":"   "}`, hostJSON(key1)); rec.Code != http.StatusBadRequest {
 		t.Fatalf("blank reason cancel = %d %s, want 400", rec.Code, rec.Body.String())
 	}
 	// Bot B cannot cancel Bot A's run -> 403.

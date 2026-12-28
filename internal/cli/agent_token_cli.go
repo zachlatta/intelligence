@@ -64,7 +64,7 @@ time he allows (README, Agent approval tokens).
   deny    --run <id> [--text <text>|@<file>|-]   deny what the waiting run asked (needs deny)
   reply   --run <id> --text <text>|@<file>|-     answer the run's ask without approving (needs input)
   input   --run <id> --text <text>|@<file>|-     send a live run more input (needs input)
-  cancel  --run <id> --why <text>|@<file>|-      cancel a live run this token started (needs launch)
+  cancel  --run <id> (` + workflow.CancelOptions + `)  cancel a live run this token started (needs launch)
   launch  --workflow <id> --input <text>|@<file>|- [--repo <repo>] [--idempotency-key <key>]
                                 start a run of a selected workflow (needs launch), as the Workflows
                                 page would: its sign-off steps still apply. One key starts at most
@@ -119,7 +119,7 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want request, claim, status, approve, deny, reply, input, launch, create, proposal or revoke"))
+		return usage(errors.New("want request, claim, status, approve, deny, reply, input, cancel, launch, create, proposal or revoke"))
 	}
 	if agentSock(getenv) != "" {
 		fmt.Fprintln(stderr, "intelligence agent-token does not work inside a run's container: its agent socket serves only the run's own moves")
@@ -172,6 +172,10 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		text := fs.String("text", "", "")
 		why := fs.String("why", "", "")
 		hold := fs.String("hold", "", "")
+		var outcome cancelFlags
+		if cmd == workflow.AgentTokenCancel {
+			outcome.flags(fs)
+		}
 		tokenFile := fs.String("token-file", "", "")
 		tokenID := fs.String("token", "", "")
 		if err := fs.Parse(rest); err != nil {
@@ -201,8 +205,14 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		if (cmd == "reply" || cmd == workflow.AgentTokenInput) && strings.TrimSpace(body) == "" {
 			return usage(fmt.Errorf("%s needs --text", cmd))
 		}
-		if cmd == workflow.AgentTokenCancel && strings.TrimSpace(body) == "" {
-			return usage(fmt.Errorf("%s needs --why (or --text)", cmd))
+		if cmd == workflow.AgentTokenCancel {
+			if err := tf.resolve("--dropped-because", &outcome.DroppedBecause); err != nil {
+				return usage(err)
+			}
+			if err := outcome.checkCLI(); err != nil {
+				return usage(err)
+			}
+			body = outcome.Reason(body)
 		}
 		for _, w := range tf.warnings {
 			fmt.Fprintln(stderr, w)
@@ -212,7 +222,7 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		return c.print(c.do(http.MethodPost, "/api/agent-token/runs/"+ref+"/"+cmd, token, runActionBody(body, *hold)))
+		return c.print(c.do(http.MethodPost, "/api/agent-token/runs/"+ref+"/"+cmd, token, outcome.runActionBody(body, *hold, "")))
 	case workflow.AgentTokenLaunch:
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 		fs.SetOutput(io.Discard)

@@ -586,26 +586,44 @@ is unknown (no cswap meter or CLI status), the button says Copy first step and c
 --claudeai`, and How to fix says to use a throwaway config directory if cswap manages the host.
 Signing in still happens on the host (an OAuth link to open and a code to paste).
 
-### Runs that ended without finishing
+### Dropped runs
 
-A failed run of the owner's sends its own notice as it ends. A canceled run does not, and nor does a
-bot's failed run that the bot did not escalate. Those come in one notice a day
-(`SendEndedRunDigests`, in the stall watchdog's pass): in the owner's morning, 8 AM to noon in the zone they last
-reported (`owner_time_zones`, else the server's zone for notices), so never at night. It lists every
-run that ended `failed` or `canceled`, has no `workflow_failed` notice of its own and was in no
-earlier list. With nothing to list there is no notice, and a morning the server missed is made up
-the next day. The first list goes back to a day before the migration that made its tables.
+A failed run normally sends its own notice. A bot's failed run that it did not escalate, or
+a canceled run, goes on the next morning's list. Between 8 AM and noon in the owner's last reported
+zone (`owner_time_zones`, else the server's notice zone), `SendEndedRunDigests` checks once
+per local day. A missed morning is made up the next day.
 
-`ended_run_digests` has one row an account and local day, written before anything is sent, so two
-servers or a restarted one send one notice; `ended_run_digest_runs` has each run listed, once. The
-notice is a `workflow_failed` event, a kind the phone app shows, and opens `/ended-runs/<day>`.
-There a run that another took over from says "Replaced by" and that run's title: a retry, a follow-up
-(also one that started fresh, which only its events say), or the run a cancel reason names ("Merged
-into run <id>", "Continued by", "Superseded by"; the first digits of an id do). Any other run id in a
-reason, an error or a title is shown as that run's title, or as "another run" (`run_refs.go`).
-Every `cancel` event says who canceled: an API key, an agent token, a host's key, or in `caller` the
-signed-in browser, or `server` for what the server cancels by itself. With an agent token, the notice and page name
-who used it, as the Agent tokens page does (Agent approval tokens: Who used it).
+Only dropped runs count in the notice. Intelligence follows recorded replacements, completions,
+retries and follow-ups, including ones that started fresh. If any path reaches work that succeeded
+or is still going, the page links toward it and the source stays quiet. A newly failed destination
+still counts for its own work. Words alone never take a run out of the notice.
+
+If every path ended, the page follows the newest handoff at each step. A chain counts once at
+its last run, even if that run appeared in a previous list. A failure notice or a stop by the
+owner in a signed-in browser covers work already handed to that run. If more work was handed
+to it afterward, the morning notice counts it again. A loop counts once at the most recently
+ended eligible run.
+
+To cancel a run, `intelligence bot runs cancel`, `intelligence agent-token cancel` and
+`intelligence workflow cancel` take `--run` and require exactly one of the following.
+
+- `--replaced-by <run UUID>` names the run taking over.
+- `--finished-in <run UUID>` names the run that finished the work.
+- `--dropped-because '<reason>'` says why the work stopped. It also accepts `@file` or `-` for stdin.
+
+The cancel routes and the cancel move accept the corresponding optional JSON strings
+`replaced_by`, `finished_in` and `dropped_because`. The named run must be another run in the
+same account. Older clients can still stop a run without any of these fields. Existing permission
+checks still apply. The fields live on the cancel event in `workflow_run_events` alongside
+the caller, including the session for a browser. With an agent token, the notice and page name
+who used it, as the Agent tokens page does (Agent approval tokens: Who used it). Read all recorded handoffs and owner stops in
+`workflow_run_handoffs`.
+
+`ended_run_digest_runs` records each run's first list. `ended_run_digests` records the check and
+its distinct `dropped_run_ids` before sending, so two servers or a restart cannot send twice.
+The notice keeps kind `workflow_failed` for the phone app. It opens `/ended-runs/<day>`, with
+dropped runs first and other ended runs below. A quiet morning still has a page. Older lists
+keep their runs and have no recorded drop count.
 
 ### Silent hosts
 

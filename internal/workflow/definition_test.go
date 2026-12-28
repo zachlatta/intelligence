@@ -830,7 +830,7 @@ func TestOrchestratorPromptListsCancelNextToFail(t *testing.T) {
 	t.Parallel()
 	p := mustOrchestratorPrompt(t, "Tasks", Starting, Vars{Run: "run-1", Repo: "/w/app", Branch: "fix-app"})
 	want := "  intelligence workflow fail --run run-1 --why '<why>'    the run cannot be done\n" +
-		"  intelligence workflow cancel --run run-1 --why '<why>'    the human asked to stop this run\n"
+		"  intelligence workflow cancel --run run-1 (--replaced-by <run UUID> | --finished-in <run UUID> | --dropped-because '<why>')    the human asked to stop this run\n"
 	if !strings.Contains(p, want) {
 		t.Errorf("orchestrator prompt missing cancel next to fail:\nwant:\n%s", want)
 	}

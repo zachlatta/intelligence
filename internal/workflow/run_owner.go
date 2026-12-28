@@ -9,7 +9,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -358,15 +357,12 @@ func (e *Engine) escalateWithAgentToken(ctx context.Context, t AgentToken, runID
 }
 
 // cancelWithAgentToken cancels a live run owned by the bot (for a bot session) or started by the
-// live approval token (for an agent token), requiring the existing launch action and a non-empty
-// reason. It records who and why on the cancel event, sends no notification, and keeps the branch.
+// live approval token (for an agent token), requiring the existing launch action.
+// It records who and why on the cancel event, sends no notification, and keeps the branch.
 func (e *Engine) cancelWithAgentToken(ctx context.Context, t AgentToken, runID, reason, agentID string) error {
 	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		return bad("cancel needs a reason")
-	}
-	if err := agenttext.Validate(reason); err != nil {
-		return bad("%s", err)
+	if err := validateCancelReason(reason); err != nil {
+		return err
 	}
 	var endedTitle string
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {

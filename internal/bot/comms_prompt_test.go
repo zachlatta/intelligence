@@ -53,31 +53,26 @@ func promptCases() map[string]PromptInput {
 	}
 }
 
-// promptsBeforeChannels are the SHA-256 of each case's system and turn prompts, recorded by this test on
-// a server without Channels, never on this one: main at 6f6c9556 with About you (owner_profile.go) and the rules on
-// replies to the owner (ownerReplyRules, and bot notify's --reason) added. legacy_prompt has none of those: its
-// hash was that of main at 5b506024 until all were recorded again, when the line on a bot's runs came to say that
-// they wake it (run_wakes.go).
-// All but legacy_prompt were recorded again for the routine command (routineLine), which got --too-late-after, and for the answers an
-// owner can tap (ownerReplyRules), with the words cut to make room for them: with main's lines they are as they were.
-// And once more for the kind of a decision (kindRule, and told in the turn's rules), with the words cut to make room for it.
+// promptsBeforeChannels pins the system prompt, turn and shared rules hash with topic wakes off.
+// All 16 cases include the cancel options, session scope and owner decision rules.
+// The test removes ackPrompt, laterPrompt and finalNote before hashing.
 var promptsBeforeChannels = map[string]string{
-	"chat":                        "e850cd4ea0e01d70ffa456b30e6f5286c921fb3fca68ded399ca47e7bc468d48",
-	"container":                   "e73327c9b3a1e13ce820155a165fbebb7601d79b34f7caeb450bc0295c1cf602",
-	"heartbeat":                   "0e0255a52b0e076cccdecc74d589ff4badafa1d0347cfd52bd457f614b6b8dc9",
-	"lanes":                       "28ccf6e5d420fd4ae1476782b837765a859604c0a8b91f7c65673d530019f7a6",
-	"primary":                     "c7ffda76ef63d8d85df6060b8626d2764a4b8afaf59adda0a657ea9a409060b0",
-	"routine":                     "6a4cbab6b7776be5617cc4fcbd7529376a5ffd06f72358002b81c62c3f13f3eb",
-	"legacy_prompt":               "259db43243171a9a8aa79ad9dda2bc80d0481b3e84f007403994bb26118c797c",
-	"owner_rules":                 "12d3358ca85508f671a8581244ffa371e436e76db29c7f92ecf0ce1884250bbb",
-	"owner_main, container":       "a72721c4ac4dd9a04b26323427dbfb2b610da345283485ded9418d19d5f978c0",
-	"owner_main, just turned off": "c32816c55763a1ea9c5c49e84ffdb1f693f5f86a8aae81f126889bddfa5f167e",
-	"broken lines":                "6a4e5063a1c19dc5f00e8c21debc4411f52993fdf9dd7acbffdcd36ce7e18c2d",
-	"owner_main, background":      "90388da0ff366e58584268e2c43f858e4d4bfcb05c70b550072bf5d76ca77af6",
-	"owner_main, goes on":         "85a100f66e1ddbae14089838cb5f1c43abf69b479c948571d264fe61313d0af3",
-	"owner_main, for another":     "c7058c1b1f43e605a50e8551e500401f884e3084d7ef09383fdcb38022094a31",
-	"owner_main, routine":         "5f166bf3690d13f8289635e315bdb382de9b1c765cb16bec01ab828b5010c726",
-	"owner_main, main":            "d10fde9cfe747d5647b6c38db3dd682ca0634bdd86df643eef6592709b4a4da1",
+	"chat":                        "ff8ea6691fc7ed67aaccd38de894b35e0912ebcc99e25e1c50d5f7297ea00c93",
+	"container":                   "fa0db0c1e9926dbd5b9bd5e6e054265ea9096db6120c8a2c204fcc257a48869e",
+	"heartbeat":                   "d031a86a287f6fe2749315607f1b9fe587227ba4233543851b4738a639c6430b",
+	"lanes":                       "1da6d6fac6255f981c998dc48fdd339a3f7e32d1044ede7e0a8db9051afcd96f",
+	"primary":                     "84d7e7118483432779f594d1614158597109f3b1c121ee023c3c91e0b98b1456",
+	"routine":                     "533bc8f1bcdbfb2c6bc4dc313944eec402c5fdb2844a7e2f9e85a0ba376218ff",
+	"legacy_prompt":               "2da3b44408bbbbdcb69ad5435f09afc86da33557b7bf013409960800ca34c906",
+	"owner_rules":                 "cb45fab59a0008f1e6370812a34e59a9c91095130165a093503311a9aee668df",
+	"owner_main, container":       "f664b161dfab35d920144ee2eac9d2b32bf153aadd3d9cc6f2e379938691123e",
+	"owner_main, just turned off": "a30549793646b7bab86408ff5dcb57e73b4489f4964252472ad0ecebffd9c14e",
+	"broken lines":                "9c4b66ea3b416f6dd1b61a09f70e1e08cbc487f7a7bcda7ddc616ae1e21e795e",
+	"owner_main, background":      "1c62f66f126ad53072fd14c7561690466fd6b0c04306969435492e34e79e453f",
+	"owner_main, goes on":         "b71402c59455ef90933edf0d0a22c15d9e47b7f116f5256f5fff2c7f29e921d5",
+	"owner_main, for another":     "0a6cc9d9d8c667264eb0498d481187940c3d0c5a624ebc28f15bb729840b9fc6",
+	"owner_main, routine":         "4f7b602caecb5f00f0c57c11ddc182f80a2a2a8d43cadf81ed2ca4f8a05851f1",
+	"owner_main, main":            "edca4c58282676c69b3f04fb816e462b7c00e30e04edd39423dd43bd19a8ecd4",
 }
 
 // finalNote is what a message turn is told of its final answer, but to a bot with LegacyPrompt.

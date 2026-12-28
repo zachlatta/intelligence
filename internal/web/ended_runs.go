@@ -14,8 +14,7 @@ var endedRunsHTML string
 
 var endedRunsTmpl = template.Must(template.New("endedruns").Funcs(localFuncs).Parse(endedRunsHTML + layoutHTML))
 
-// endedRunsPage is GET /ended-runs/{day}, which the morning notice of runs that ended without
-// finishing opens (workflow.SendEndedRunDigests): the runs that notice listed, each with its link.
+// endedRunsPage lists the morning's drops and the other runs, even on a quiet day.
 func endedRunsPage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		day, err := time.Parse(time.DateOnly, r.PathValue("day"))
@@ -30,6 +29,7 @@ func endedRunsPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = endedRunsTmpl.ExecuteTemplate(w, "endedruns", map[string]any{"Version": cfg.Version, "Day": day.Format("Monday, January 2"), "Runs": runs})
+		dropped, other := workflow.SplitEndedRuns(runs)
+		_ = endedRunsTmpl.ExecuteTemplate(w, "endedruns", map[string]any{"Version": cfg.Version, "Day": day.Format("Monday, January 2"), "Dropped": dropped, "Other": other, "Legacy": len(runs) > 0 && runs[0].Legacy})
 	}
 }

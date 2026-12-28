@@ -100,13 +100,14 @@ func checksCLI(ctx context.Context, args []string, getenv func(string) string, s
 	return 0
 }
 
-// runActionBody is the body of an action on a run: its text, and an approval's hold.
-func runActionBody(text, hold string) map[string]string {
-	body := map[string]string{"text": text}
-	if hold != "" {
-		body["hold"] = hold
-	}
-	return body
+// runActionBody adds the text and any approval hold or escalation check to the action's fields.
+func (c cancelFlags) runActionBody(text, hold, check string) any {
+	return struct {
+		cancelFlags
+		Text  string `json:"text"`
+		Hold  string `json:"hold,omitempty"`
+		Check string `json:"check,omitempty"`
+	}{c, text, hold, check}
 }
 
 func shortSha(sha string) string {

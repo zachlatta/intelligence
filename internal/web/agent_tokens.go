@@ -538,6 +538,7 @@ const storedAsSecretNotice = "\nWARNING: your text looked like it holds a secret
 func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
+			workflow.CancelFields
 			Text string `json:"text"`
 			Hold string `json:"hold"` // approve: "land after run <id> lands" or "land after run <id>'s watch ends"
 			// Check goes with a bot's escalate, and was looked at before (gateEscalation).
@@ -578,7 +579,14 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 			workflowResult(w, "", err)
 			return
 		}
-		storedAsSecret, err := a.wf.ActWithAgentToken(workflow.WithSignoffHold(r.Context(), req.Hold), t, id, action, req.Text, r.Header.Get(workflow.AgentHeader))
+		ctx := workflow.WithSignoffHold(r.Context(), req.Hold)
+		if action == workflow.AgentTokenCancel {
+			ctx = workflow.WithCancelFields(ctx, req.CancelFields)
+		} else if req.CancelFields != (workflow.CancelFields{}) {
+			workflowMessage(w, http.StatusBadRequest, "cancel fields go with cancel")
+			return
+		}
+		storedAsSecret, err := a.wf.ActWithAgentToken(ctx, t, id, action, req.Text, r.Header.Get(workflow.AgentHeader))
 		if errors.Is(err, workflow.ErrAgentTokenInvalid) {
 			a.recordRefusal(r, nil, "agent_token.use", "route", r.Method+" "+r.URL.Path, "invalid_token")
 			workflowMessage(w, http.StatusUnauthorized, err.Error())

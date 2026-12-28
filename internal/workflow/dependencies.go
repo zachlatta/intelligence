@@ -525,7 +525,7 @@ func botBlockedText(r run, reason string) string {
 	return fmt.Sprintf("Your run %[1]s (“%[2]s”) is blocked: what it waited for did not succeed. It will not start by itself any more, "+
 		"also not when the run before it is retried.\n\n%[3]s\n\n"+
 		"Look at why. Then, if the work still makes sense, launch it anew with `intelligence bot runs launch`: with `--after` the run that does the failed work again, "+
-		"or with no `--after` if it does not need that work. Cancel this one with `intelligence bot runs cancel --run %[1]s --why <why>`. "+
+		"or with no `--after` if it does not need that work. Cancel this one with `intelligence bot runs cancel --run %[1]s ("+CancelOptions+")`. "+
 		"Runs lined up after it keep waiting until it is started or canceled; once it is canceled, those that need its success are blocked too, and you are told of each. "+
 		"Only Zach can start it as it is, with Start anyway on its page. This message is from Intelligence, and it comes once.",
 		r.ID, clipRunes(oneLine(runLabel(r)), 200), oneLine(reason))
