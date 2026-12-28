@@ -391,6 +391,88 @@ describe("in a page", () => {
     expect(el.querySelector("[data-message-id='2'] .prose")?.textContent).toBe("Mine");
   });
 
+  /** hold keeps the server's answers about message 2 back; each is given by calling what is returned for it. */
+  const hold = (): ((status: number, body: unknown) => void)[] => {
+    const held: ((status: number, body: unknown) => void)[] = [];
+    const record = globalThis.fetch;
+    globalThis.fetch = ((url: string, init?: RequestInit) => {
+      const now = record(url, init);
+      if (!String(url).includes("/messages/2")) return now;
+      return new Promise((done) => held.push((status, body) => done({
+        ok: status < 400, status, statusText: "", headers: new Headers({ "Content-Type": "application/json" }), text: async () => JSON.stringify(body),
+      } as Response)));
+    }) as unknown as typeof fetch;
+    return held;
+  };
+  /** promises lets those that are due run, and no timer or task: what a press meets that comes right after an answer. */
+  const promises = async (): Promise<void> => {
+    for (let i = 0; i < 100; i++) await Promise.resolve();
+  };
+
+  for (const how of ["click", "Enter"]) {
+    test(`the note about a change elsewhere and a save that works come together, and each save is sent once (${how})`, async () => {
+      const held = hold();
+      const save = (name: string): void => {
+        if (how === "Enter") press("Enter", {}, el.querySelector("[data-edit] textarea") as Element);
+        else flushSync(() => button(name).click());
+      };
+      waits();
+      button("Edit").click();
+      type("Mine");
+      save("Save");
+      save("Save");
+      const saves = [{ text: "Mine", expectText: "Water the ferns" }];
+      expect(asked.map((a) => a.body)).toEqual(saves);
+      for (const theirs of ["Theirs", "Theirs again"]) {
+        held.at(-1)?.(409, { message: "Changed.", reason: "changed", current: mine(2, { turnId: "q", body: theirs }) });
+        await promises();
+        expect(el.querySelector("[data-edit-note]")?.textContent).toContain(`“${theirs}”`);
+        save("Save mine instead");
+        save("Save mine instead");
+        saves.push({ text: "Mine", expectText: theirs });
+        expect(asked.map((a) => a.body)).toEqual(saves);
+      }
+      held.at(-1)?.(200, mine(2, { turnId: "q", body: "Mine", html: "<p>Mine</p>" }));
+      await promises();
+      expect(el.querySelector("[data-edit]")).toBe(null);
+      expect(el.querySelector("[data-message-id='2'] .prose")?.textContent).toBe("Mine");
+    });
+  }
+
+  for (const [what, status, body, note, name] of [
+    ["changed", 409, { message: "Changed.", reason: "changed", current: mine(2, { turnId: "q", body: "Theirs" }) }, "“Theirs”", "Save mine instead"],
+    ["taken", 409, { reason: "taken", current: mine(2, { turnId: "q", waitedUntil: "2024-01-02T10:03:00Z" }) }, "already has this message", "Send as a new message"],
+    ["heard", 409, { reason: "heard", current: mine(2, { turnId: "q" }) }, "has heard this message already", "Send as a new message"],
+    ["failed", 500, { error: "Broken" }, "", "Save"],
+  ] as const) {
+    test(`the button works as soon as it says what became of an edit (${what})`, async () => {
+      const held = hold();
+      waits();
+      button("Edit").click();
+      type("Mine");
+      flushSync(() => button("Save").click());
+      expect(button("Save").disabled).toBe(true);
+      held[0]?.(status, body);
+      await promises();
+      expect(el.querySelector("[data-edit-note]")?.textContent ?? "").toContain(note);
+      expect(button(name).disabled).toBe(false);
+      expect(el.querySelector<HTMLTextAreaElement>("[data-edit] textarea")?.value).toBe("Mine");
+    });
+  }
+
+  test("Send now and Remove ask once, and work again as soon as a refusal is shown", async () => {
+    const held = hold();
+    waits();
+    flushSync(() => button("Send now").click());
+    for (const name of ["Send now", "Remove"]) flushSync(() => button(name).click());
+    expect(asked.map((a) => a.method)).toEqual(["POST"]);
+    held[0]?.(409, { message: "This message goes next.", reason: "not_now", current: mine(2, { turnId: "q" }) });
+    await promises();
+    expect(engine.store.get().toast?.text).toContain("goes next");
+    flushSync(() => button("Remove").click());
+    expect(asked.map((a) => a.method)).toEqual(["POST", "DELETE"]);
+  });
+
   test("a message removed elsewhere while it is edited leaves the words in the box", () => {
     waits();
     button("Edit").click();

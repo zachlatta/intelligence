@@ -13,18 +13,26 @@ const PILL = "tap inline-flex items-center justify-center rounded-full border bo
 const FAINT = "!border-dashed !text-muted";
 const HEARD = "The bot's other work has heard this message already, so it stays as it was. A new message can correct it.";
 
+/**
+ * useBusy is whether the server is being asked, and what asks it. Its answer is drawn at once, so the buttons
+ * must work again at once too: left to React, that comes in a later task, and a press before it does nothing.
+ */
+function useBusy(): [boolean, (fn: () => Promise<void>) => void] {
+  const [busy, setBusy] = useState(false);
+  return [busy, (fn) => {
+    setBusy(true);
+    void fn().finally(() => flushSync(() => setBusy(false)));
+  }];
+}
+
 /** WaitingControls change a message that waits. A button that cannot do it now is faint, and says why. */
 export function WaitingControls({ chat, message }: { chat: Chat; message: BotStreamMessage }): ReactNode {
   const engine = useEngine();
-  const [busy, setBusy] = useState(false);
+  const [busy, run] = useBusy();
   const files = splitFiles(message.body).files !== "";
   const notNow = useApp((s) => s.threads[chat.threadId]?.bot?.notNow ?? "");
   const why = files ? "A message with files cannot join a reply under way. It goes next." : notNow;
   const heard = useApp((s) => (s.threads[chat.threadId]?.bot?.heardTo ?? 0) >= message.id);
-  const run = (fn: () => Promise<void>): void => {
-    setBusy(true);
-    void fn().finally(() => setBusy(false));
-  };
   const edit = (): void => {
     engine.haptics.play("tick");
     // within the tap itself: a phone opens its keyboard only for a box focused there
@@ -50,7 +58,7 @@ export function EditWaiting({ chat, message, waits: queued }: { chat: Chat; mess
   const engine = useEngine();
   const e = useApp((s) => s.editing[message.id]);
   const box = useRef<HTMLTextAreaElement>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, run] = useBusy();
   const heard = useApp((s) => (s.threads[chat.threadId]?.bot?.heardTo ?? 0) >= message.id) || e?.heard === true;
   const waits = queued && !heard;
   const text = e?.text ?? "";
@@ -69,8 +77,7 @@ export function EditWaiting({ chat, message, waits: queued }: { chat: Chat; mess
       engine.sendEdit(chat.bot.id, message);
       return;
     }
-    setBusy(true);
-    void engine.saveEdit(chat.bot.id, message).finally(() => setBusy(false));
+    run(() => engine.saveEdit(chat.bot.id, message));
   };
   const note = queued && heard ? "The bot's other work has heard this message already, so it stays as it was. You can send your words as a new one."
     : !waits ? "The bot already has this message, so it stays as it was. You can send your words as a new one."
