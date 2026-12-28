@@ -6,6 +6,7 @@ const RUN = "00000001-0000-4000-8000-000000000000";
 let dom: DomEnv;
 let sent: { method: string; url: string; body: unknown }[];
 let status: number;
+let answer: unknown;
 let saved: number;
 let said: string | null;
 const realFetch = globalThis.fetch;
@@ -17,17 +18,25 @@ beforeEach(() => {
       <li data-change="${RUN}"><button data-act="first">First</button><button data-act="remove">Out</button></li>
       <li data-change="gone"><button data-act="undo">Back</button></li>
       <datalist id="queue-bots"><option value="helper" data-id="bot-1"></option></datalist>
-      <section data-queue-settings="github.com/acme/app"><form><select name="mode"><option value="shadow">Shadow</option><option value="off" selected>Off</option></select>
-        <input name="stop" value="gardener, helper"><input name="reorder" value=""><button type="submit">Save</button></form></section></body>`,
+      <section data-queue-settings="github.com/acme/app"><form>
+        <input name="stop" value="gardener, helper"><input name="reorder" value=""><button type="submit">Save</button></form></section>
+      <section data-queue-hosts="github.com/acme/app"><form><fieldset data-hosts><input name="release" value="builder"><input name="runs" value="runner-1"></fieldset>
+        <fieldset data-hosts><input name="release" value=""><input name="runs" value=""></fieldset><button type="submit">Save hosts</button></form><p data-result></p></section>
+      <div data-resolve="train-1"><button data-act="resolve">Resolve</button><p data-result></p></div>
+      <section data-queue-mode="github.com/acme/app"><button data-act="mode-off">Off</button><button data-act="mode-shadow">Shadow</button>
+        <button data-act="mode-land" aria-expanded="false">Land</button>
+        <div data-land-panel hidden><form data-binding="binding-1"><input name="password" type="password"><button type="submit">Turn on</button></form></div>
+        <p data-result></p><button data-act="check-login">Check</button></section></body>`,
     url: "https://intelligence.test/queue",
   });
   sent = [];
   status = 200;
+  answer = { message: "no" };
   saved = 0;
   said = "the greenhouse is down";
   globalThis.fetch = (async (url: string, init: RequestInit) => {
     sent.push({ method: init.method ?? "", url, body: JSON.parse(String(init.body)) });
-    return new Response(`{"message":"no"}`, { status, headers: { "Content-Type": "application/json" } });
+    return new Response(JSON.stringify(answer), { status, headers: { "Content-Type": "application/json" } });
   }) as unknown as typeof fetch;
   mountMergeQueue(
     document,
@@ -47,6 +56,16 @@ async function press(selector: string): Promise<HTMLButtonElement> {
   await new Promise((r) => setTimeout(r, 5));
   return button;
 }
+
+async function submit(selector: string): Promise<void> {
+  document.querySelector(selector)!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await new Promise((r) => setTimeout(r, 5));
+}
+
+const SETTINGS = "[data-queue-settings] form";
+const HOSTS = "[data-queue-hosts] form";
+const CONFIRM = "[data-land-panel] form";
+const modeSays = (): string | null | undefined => document.querySelector("[data-queue-mode] [data-result]")?.textContent;
 
 test("each button calls its own route", async () => {
   await press('[data-act="stop"]');
@@ -69,20 +88,82 @@ test("a question that is not answered sends nothing", async () => {
   expect(sent).toEqual([]);
 });
 
-test("saving mode leaves both bot grants alone", async () => {
-  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-  await new Promise((r) => setTimeout(r, 5));
+test("off and shadow take one click, no password, and leave both bot grants alone", async () => {
+  await press('[data-act="mode-off"]');
+  await press('[data-act="mode-shadow"]');
   expect(sent).toEqual([
     { method: "POST", url: "/api/queue/settings", body: { repo: "github.com/acme/app", mode: "off" } },
+    { method: "POST", url: "/api/queue/settings", body: { repo: "github.com/acme/app", mode: "shadow" } },
   ]);
+  expect(saved).toBe(2);
+});
+
+test("saving names that did not change sends nothing", async () => {
+  await submit(SETTINGS);
+  expect(sent).toEqual([]);
+  expect(document.querySelector("#queue-progress")?.textContent).toBe("Nothing changed.");
   expect(parseNames(" ")).toEqual([]);
 });
 
-test("an edited role is bound to the displayed bot", async () => {
+test("land opens the confirmation, and only the typed password sends it", async () => {
+  const panel = document.querySelector("[data-land-panel]") as HTMLElement;
+  const password = document.querySelector('[name="password"]') as HTMLInputElement;
+  const land = await press('[data-act="mode-land"]');
+  expect(panel.hidden).toBe(false);
+  expect(land.getAttribute("aria-expanded")).toBe("true");
+  await submit(CONFIRM);
+  expect(sent).toEqual([]);
+  expect(modeSays()).toBe("Type your password.");
+  password.value = " pass word ";
+  await submit(CONFIRM);
+  expect(sent).toEqual([
+    { method: "POST", url: "/api/queue/settings", body: { repo: "github.com/acme/app", mode: "land", password: " pass word ", landBinding: "binding-1" } },
+  ]);
+  expect(password.value).toBe("");
+  expect(saved).toBe(1);
+});
+
+for (const [code, words] of [
+  [403, "The password was not accepted."],
+  [429, "Too many tries. Wait 15 minutes."],
+  [409, "The release setup changed. Reload the page."],
+  [409, "Check the release login first."],
+] as const) {
+  test(`a refused confirmation says "${words}" beside it, and can be tried again`, async () => {
+    status = code;
+    answer = { error: words };
+    const password = document.querySelector('[name="password"]') as HTMLInputElement;
+    password.value = "wrong";
+    await submit(CONFIRM);
+    expect(modeSays()).toBe(words);
+    expect(password.value).toBe("");
+    expect((document.querySelector(`${CONFIRM} button`) as HTMLButtonElement).disabled).toBe(false);
+    expect(saved).toBe(0);
+  });
+}
+
+test("the login check says the broker's reason, and draws the page again", async () => {
+  answer = { ok: false, code: "too_wide", reason: "The release App has more permissions than it needs." };
+  await press('[data-act="check-login"]');
+  expect(sent).toEqual([{ method: "POST", url: "/api/queue/check-login", body: { repo: "github.com/acme/app" } }]);
+  expect(modeSays()).toBe("The release App has more permissions than it needs.");
+  expect(saved).toBe(1);
+});
+
+test("resolving a stuck release names it alone, and says a refusal beside it", async () => {
+  status = 409;
+  answer = { error: "The push may still be under way." };
+  const button = await press('[data-act="resolve"]');
+  expect(sent).toEqual([{ method: "POST", url: "/api/queue/trains/train-1/resolve", body: {} }]);
+  expect(document.querySelector("[data-resolve] [data-result]")?.textContent).toBe("The push may still be under way.");
+  expect(button.disabled).toBe(false);
+  expect(saved).toBe(0);
+});
+
+test("an edited role is bound to the displayed bot, and names no mode", async () => {
   (document.querySelector('[name="reorder"]') as HTMLInputElement).value = "helper";
-  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-  await new Promise((r) => setTimeout(r, 5));
-  expect(sent[0]?.body).toEqual({ repo: "github.com/acme/app", mode: "off", reorderBotSlugs: ["helper"], botIds: { helper: "bot-1" } });
+  await submit(SETTINGS);
+  expect(sent[0]?.body).toEqual({ repo: "github.com/acme/app", reorderBotSlugs: ["helper"], botIds: { helper: "bot-1" } });
 });
 
 test("a refusal is said, and the button works again", async () => {
@@ -91,4 +172,58 @@ test("a refusal is said, and the button works again", async () => {
   expect(saved).toBe(0);
   expect(document.querySelector("#queue-progress")?.textContent).toContain("Not saved: ");
   expect(button.disabled).toBe(false);
+});
+
+const hostsSay = (): string | null | undefined => document.querySelector("[data-queue-hosts] [data-result]")?.textContent;
+const hostField = (row: number, name: string): HTMLInputElement =>
+  document.querySelectorAll("[data-hosts]")[row]!.querySelector(`[name="${name}"]`) as HTMLInputElement;
+
+test("the hosts a release host may test for are saved whole, and name no mode", async () => {
+  await submit(HOSTS);
+  expect(sent).toEqual([]);
+  expect(hostsSay()).toBe("Nothing changed.");
+  hostField(0, "runs").value = "runner-1, runner-2";
+  hostField(1, "release").value = " second ";
+  hostField(1, "runs").value = "runner-3";
+  await submit(HOSTS);
+  expect(sent).toEqual([
+    {
+      method: "POST",
+      url: "/api/queue/settings",
+      body: { repo: "github.com/acme/app", unwalledHostAllowlist: { builder: ["runner-1", "runner-2"], second: ["runner-3"] } },
+    },
+  ]);
+  expect(saved).toBe(1);
+});
+
+test("emptying the last row clears the list", async () => {
+  hostField(0, "runs").value = "";
+  await submit(HOSTS);
+  expect(sent[0]?.body).toEqual({ repo: "github.com/acme/app", unwalledHostAllowlist: {} });
+});
+
+test("run hosts without a release host are not dropped silently", async () => {
+  hostField(1, "runs").value = "runner-3";
+  await submit(HOSTS);
+  expect(sent).toEqual([]);
+  expect(hostsSay()).toBe("Name the release host that may test runs from runner-3.");
+});
+
+test("a refused host list says why beside it", async () => {
+  status = 400;
+  answer = { message: "invalid host name" };
+  hostField(0, "runs").value = "-";
+  await submit(HOSTS);
+  expect(hostsSay()).toBe("invalid host name");
+  expect(saved).toBe(0);
+});
+
+test("closing the confirmation forgets the password", async () => {
+  const password = document.querySelector('[name="password"]') as HTMLInputElement;
+  await press('[data-act="mode-land"]');
+  password.value = "typed";
+  const land = await press('[data-act="mode-land"]');
+  expect(password.value).toBe("");
+  expect(land.getAttribute("aria-expanded")).toBe("false");
+  expect(sent).toEqual([]);
 });

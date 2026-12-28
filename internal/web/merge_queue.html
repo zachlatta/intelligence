@@ -7,7 +7,7 @@
 {{template "css"}}
 <script src="/merge_queue.js" defer></script>
 <style>
-  .card-head h3 { margin: 0; }
+  .card-head h3 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
   .queue-changes { list-style: none; margin: 0; padding: 0; }
   .queue-changes > li { padding: .65rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
   .queue-changes > li:first-child { border-top: 0; }
@@ -22,7 +22,16 @@
   .queue-stages .done { color: var(--green); }
   .queue-form { display: flex; flex-wrap: wrap; gap: .6rem 1.2rem; align-items: end; }
   .queue-form label { margin: 0 0 .25rem; }
-  .queue-form select, .queue-form input { min-width: 14rem; }
+  .queue-form input { min-width: 14rem; }
+  .queue-form fieldset { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: .6rem 1.2rem; margin: 0; padding: 0; border: 0; min-width: 0; background: none; }
+  .queue-modes { display: flex; flex-wrap: wrap; gap: .5rem; }
+  .queue-modes .btn[aria-pressed="true"] { background: var(--accent-bg); border-color: var(--accent-line); color: var(--accent); }
+  [data-resolve] .btn { height: auto; min-height: 2.1rem; padding-block: .3rem; white-space: normal; }
+  .queue-land h4 { margin: 1.1rem 0 .4rem; font-size: 13px; }
+  .queue-needs { margin: 0; padding: 0; list-style: none; font-size: 13px; }
+  .queue-needs li { display: flex; align-items: baseline; gap: .6rem; padding: .3rem 0; }
+  .queue-needs .badge { flex: none; }
+  .queue-needs span:last-child { min-width: 0; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -35,13 +44,16 @@
 {{range $q := .Repos}}
 <section class="card" data-queue="{{.Repo}}">
   <div class="card-head"><h2>{{.Repo}}</h2>
-    <span class="badge{{if .Stopped}} red{{else if .On}} blue{{end}}">{{if .Stopped}}Stopped{{else if .Releasing}}Releases on{{else if .On}}Shadow mode{{else}}Off{{end}}</span></div>
+    {{if .Stopped}}<span class="badge red">Stopped</span>{{end}}<span class="badge{{if or .Draining .StatusUnread}} orange{{else if or .Releasing .On}} blue{{end}}">{{if .StatusUnread}}Status not known{{else if .Releasing}}Releases on{{else if .Draining}}Finishing a release{{else if .On}}Shadow mode{{else}}Off{{end}}</span></div>
   <div class="card-body">
     {{if .Stopped}}<p class="banner">Stopped by {{.StoppedBy}}{{with .StoppedAt}}, {{at . "minute"}}{{end}}{{with .StoppedReason}}: {{.}}{{end}}. No new train is planned until it is started again.</p>{{end}}
-    {{if .Releasing}}<p class="meta">Changes handed over are tested together, pushed as one release and watched until the deployment holds.</p>
+    {{if .StatusUnread}}<p class="banner">Whether releases are on could not be read, so changes may be tested and pushed. Reload the page to try again.{{if not .Stopped}} You can still stop the queue.{{end}}</p>
+    {{else if .Releasing}}<p class="meta">Changes handed over are tested together, pushed as one release and watched until the deployment holds.</p>
+    {{else if .Draining}}<p class="meta">Releases are off and no new one starts. The one that was already sent is still watched to the end.</p>
     {{else if .On}}<p class="meta">Shadow mode: this is what the queue would do. It tests and pushes nothing, and every run lands as it did before.</p>
     {{else}}<p class="meta">{{if eq .Mode "off"}}The queue is turned off here.{{else if .FileError}}The queue is off: {{.FileError}}.{{else}}The queue is off: .intelligence/queue.txt on the base branch does not turn it on.{{end}}</p>{{end}}
-    {{if and .Releases (not .Releasing)}}<p class="meta">The releases below are from before releases were turned off. One that was already sent is still watched to the end.</p>{{end}}
+    {{if and (eq .Mode "land") (not .Releasing) (not .Stopped) (not .StatusUnread)}}<p class="meta">Land is chosen, but releases are not on. Mode, below, says why.</p>{{end}}
+    {{if and .Releases (not .Releasing) (not .Draining) (not .StatusUnread)}}<p class="meta">The releases below are from before releases were turned off. One that was already sent is still watched to the end.</p>{{end}}
     <p class="meta">{{with .PlannedAt}}Planned {{at . "minute"}}.{{else}}Not planned yet.{{end}}{{if .Planning}} A new plan is being made.{{end}}{{with .PlanError}} The last plan could not be made: {{.}}.{{end}}</p>
     <div class="form-actions">{{if .Stopped}}<button class="btn" type="button" data-act="start">Start the queue</button>{{else}}<button class="btn danger" type="button" data-act="stop">Stop the queue</button>{{end}}</div>
   </div>
@@ -57,6 +69,10 @@
     {{with .SoloWhy}}<p><span class="badge orange">Alone</span> {{.}}</p>{{end}}
     {{if .Changes}}<ul class="queue-changes">{{range .Changes}}<li><div class="queue-line"><div class="grow"><a href="/workflow-runs/{{.RunID}}">{{.Title}}</a></div>{{if .Out}}<span class="badge orange">Left out</span>{{end}}</div>{{with .Out}}<p>{{.}}</p>{{end}}</li>{{end}}</ul>{{end}}
     {{if .Steps}}<details{{if eq .Level "red"}} open{{end}}><summary>Its steps</summary><ul class="queue-steps">{{range .Steps}}<li>{{if .OK}}✓{{else}}✗{{end}} <b>{{.Kind}}</b>, {{at .At "minute"}}: {{.Detail}}</li>{{end}}</ul></details>{{end}}
+    {{if .Stuck}}<div data-resolve="{{.ID}}">
+      <p>This release was given its permission to push, and nobody has said how that ended. Its host may be away. This looks at what the base branch really holds: with this release's commits there, it counts as landed; without them, it ends and the next release can go. If it landed and its host is still away, nobody has watched the deployment: the queue then stops for you to check it. It never pushes again.</p>
+      <div class="form-actions"><button class="btn" type="button" data-act="resolve">Check main and resolve stuck release</button><span class="meta">Only you can do this.</span></div>
+      <p class="progress" data-result role="status"></p></div>{{end}}
     {{if and .CanStop (not $q.Stopped)}}<div class="form-actions" data-queue="{{$q.Repo}}"><button class="btn danger" type="button" data-act="stop">Stop the queue</button>
       <span class="meta">Before it is sent, this ends the release and nothing lands. After that, it is still watched to the end.</span></div>{{end}}
   </div>
@@ -81,18 +97,59 @@
   <div class="card-head"><h3>Not in these trains</h3><span class="meta">{{len .Out}}</span></div>
   <div class="card-body"><ul class="queue-changes">{{range .Out}}{{template "queuechange" .}}{{end}}</ul></div>
 </section>{{end}}
+<section class="card queue-land" data-queue-mode="{{.Repo}}">
+  <div class="card-head"><h3>Mode <span class="meta">{{.Repo}}</span></h3></div>
+  <div class="card-body">
+    <div class="queue-modes" role="group" aria-label="Mode of {{.Repo}}">
+      <button class="btn" type="button" data-act="mode-off" aria-pressed="{{eq .Mode "off"}}">Off</button>
+      <button class="btn" type="button" data-act="mode-shadow" aria-pressed="{{eq .Mode "shadow"}}">Shadow</button>
+      <button class="btn" type="button" data-act="mode-land" aria-pressed="{{eq .Mode "land"}}" aria-expanded="false"{{if .Releasing}} disabled{{end}}>Land</button>
+    </div>
+    <p class="meta">Off plans nothing. Shadow plans and shows trains. Land also tests and pushes them, and needs your password. Off and Shadow take effect at once. A change to .github/workflows/ or .intelligence/environment.yaml always lands the ordinary way, without --train.</p>
+    <div data-land-panel hidden>
+      {{if .CanConfirm}}<h4>Turn on landing for {{.Repo}}</h4>
+      <p>The queue will test signed changes together and push them to the base branch by itself.</p>
+      <form class="queue-form" data-binding="{{.Status.Binding}}" aria-label="Turn on landing for {{.Repo}}" novalidate>
+        <div><label for="password-{{.Repo}}">Your password</label><input id="password-{{.Repo}}" name="password" type="password" autocomplete="current-password"></div>
+        <button class="btn danger" type="submit">Turn on landing</button>
+      </form>{{else if .Confirmed}}<p class="banner note">Landing is confirmed already. It goes on when the queue is started.</p>{{else if not .Releasing}}<p class="banner note">Land cannot be turned on yet. {{if .StatusUnread}}The server could not say what is missing.{{else}}First do what is still missing, below.{{end}}</p>{{end}}
+    </div>
+    <p class="progress" data-result role="status"></p>
+    {{if .StatusUnread}}<p class="meta">What land still needs could not be read.</p>{{end}}
+    {{with .Status.Needs}}<h4>{{if $q.Releasing}}What releases need now{{else}}What is still missing for land{{end}}</h4>
+    <ol class="queue-needs">{{range .}}<li data-need="{{.Code}}"><span class="badge{{if eq .Who "owner"}} blue{{end}}">{{if eq .Who "owner"}}You{{else}}Setup{{end}}</span><span>{{.Text}}</span></li>{{end}}</ol>{{end}}
+    {{with .Status.Notices}}<h4>Good to know</h4><ul class="queue-steps" data-notices>{{range .}}<li>{{.}}</li>{{end}}</ul>{{end}}
+    <h4>Release login</h4>
+    {{with .Login}}<div data-login><p>{{if .OK}}<span class="badge green">Works</span> The release login has what it needs.{{else}}<span class="badge red">Does not work</span> {{.Reason}}{{end}}</p>
+      <p class="meta">{{with $q.LoginAt}}Checked {{at . "minute"}}. {{end}}{{if .Permissions}}Permissions: {{range $name, $may := .Permissions}}{{$name}} ({{$may}}) {{end}}{{end}}{{with $q.LoginBypass}}Can get past the branch's rules: {{.}}.{{end}}</p></div>
+    {{else}}<p class="meta">Not checked yet.</p>{{end}}
+    <div class="form-actions"><button class="btn" type="button" data-act="check-login">Check the release login</button><span class="meta">It asks GitHub what the login may do, and pushes nothing.</span></div>
+  </div>
+</section>
+{{if .Unwalled}}<section class="card" data-queue-hosts="{{.Repo}}">
+  <div class="card-head"><h3>Whose changes a release host may test <span class="meta">{{.Repo}}</span></h3></div>
+  <div class="card-body">
+    <p>Release checks can read what the release host's user can read. So a release host tests changes from its own runs, and from runs on the hosts you name for it here. Changes from any other host, and from container runs, land the ordinary way.</p>
+    <form class="queue-form" novalidate>
+      {{range .HostRows}}<fieldset data-hosts aria-label="{{if .Release}}Runs that {{.Release}} may test{{else}}One more row{{end}}">
+        <div><label>Release host <input name="release" value="{{.Release}}" placeholder="none" autocomplete="off" autocapitalize="none" spellcheck="false"></label></div>
+        <div><label>May also test runs from <input name="runs" value="{{.Runs}}" placeholder="none" autocomplete="off" autocapitalize="none" spellcheck="false"></label></div>
+      </fieldset>{{end}}
+      <button class="btn primary" type="submit">Save hosts</button>
+    </form>
+    <p class="progress" data-result role="status"></p>
+    <p class="meta">Only you change this. Host names go with commas between them. Leave a row's run hosts empty to remove it. Saving never changes the mode: Land stays on. But while the queue lands, saving takes back every change handed over and not yet sent, as saving the bots does: its run must hand it over again.</p>
+  </div>
+</section>{{end}}
 <section class="card" data-queue-settings="{{.Repo}}">
-  <div class="card-head"><h3>Settings</h3></div>
+  <div class="card-head"><h3>Settings <span class="meta">{{.Repo}}</span></h3></div>
   <div class="card-body">
     <form class="queue-form" novalidate>
-      <div><label for="mode-{{.Repo}}">Mode</label><select id="mode-{{.Repo}}" name="mode">
-        <option value="shadow"{{if ne .Mode "off"}} selected{{end}}>Shadow: plan and show</option>
-        <option value="off"{{if eq .Mode "off"}} selected{{end}}>Off</option></select></div>
-      <div><label for="stop-{{.Repo}}">Bots that may stop and start it</label><input id="stop-{{.Repo}}" name="stop" value="{{words .StopBots}}" placeholder="none" autocomplete="off" list="queue-bots"></div>
+      <div><label for="stop-{{.Repo}}">Bots that may stop it, and start it unless landing is on</label><input id="stop-{{.Repo}}" name="stop" value="{{words .StopBots}}" placeholder="none" autocomplete="off" list="queue-bots"></div>
       <div><label for="reorder-{{.Repo}}">Bots that may put a change first</label><input id="reorder-{{.Repo}}" name="reorder" value="{{words .ReorderBots}}" placeholder="none" autocomplete="off" list="queue-bots"></div>
       <button class="btn primary" type="submit">Save</button>
     </form>
-    <p class="meta">Only you change these. Names go with commas between them. A run's own bot may always take its change out.</p>
+    <p class="meta">Only you change these. Once landing is on, these bots can still stop the queue, but only you can start it again. Saving leaves the mode as it is. While the queue lands, saving takes back every change handed over and not yet sent: its run must hand it over again. Names go with commas between them. A run's own bot may always take its change out.</p>
     {{if .Events}}<details><summary>What happened</summary><ul class="queue-steps">{{range .Events}}<li>{{at .At "minute"}}: {{with .Actor}}{{.}} {{end}}{{.Words}}{{with .Text}}: {{.}}{{end}}{{with .RunID}} (<a href="/workflow-runs/{{.}}">run</a>){{end}}</li>{{end}}</ul></details>{{end}}
   </div>
 </section>

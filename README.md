@@ -6340,7 +6340,8 @@ did before (Approved changes and holds, above; Land service (V2)).
   solo internal/login/ # who can sign in
   ```
 
-  `mode` is `off`, `shadow` or `land` (`land` plans as `shadow` does: no version lands trains yet). A
+  `mode` is `off`, `shadow` or `land` (`land` plans as `shadow` does until the owner turns releases on:
+  Releases, below). A
   `solo` line names a path (a folder ends in `/`, `*` matches within one name) whose changes go in a
   train of their own, and why. Without the file, or with a line it cannot read, a repository has no
   queue. The queue first hears of a repository from a V1 run's host, which reads the file before it hands
@@ -6349,6 +6350,8 @@ did before (Approved changes and holds, above; Land service (V2)).
   they do not know.
 - **Off without a deploy.** The mode in effect is the lower of the file's and the account's setting on
   `/queue` (`repo_queue_settings.mode`). Off drops the plans at once, also one that a machine is making.
+  On `/queue`, Off and Shadow take one press. Land needs the owner's password (Releases, below). Saving
+  the bots' names there leaves the mode as it is.
 - **What is in the line.** Each live run of the repository whose latest sign-off stands
   (`land_approvals`, with no denial since), V1 and V2 alike, in the order they were signed. A run that
   asks again leaves the line until that ask is approved. A run that landed or ended is out.
@@ -6416,7 +6419,8 @@ did before (Approved changes and holds, above; Land service (V2)).
   most one for a repository. The next server goes on from it. A plan that is lost is asked for again
   after five minutes, and one made of a line that has changed since is dropped.
 - **Who may do what.** The owner, in a browser, may do everything. The bot that owns a run may take its
-  change out and put it back. Bots whose IDs appear in `stop_bot_ids` may stop and start the queue.
+  change out and put it back. Bots whose IDs appear in `stop_bot_ids` may stop and start the queue;
+  once landing is on (Releases, below) they can still stop it, but only the owner can start it again.
   Those in `reorder_bot_ids` may put a change first. The grants are independent and belong to the bot
   ID. A replacement bot with the same name inherits neither right. Both lists are
   empty until the owner fills them, and only the owner changes them or the mode. A bot
@@ -6433,35 +6437,82 @@ days), `repo_queue_settings`, `repo_queue_items`, `repo_queue_events` and `repo_
 SELECT train, place, title, state, why FROM repo_merge_queue ORDER BY train NULLS LAST, place;
 ```
 
-##### Releases (off)
+##### Releases
 
-No production server has train release authority. The server refuses
-`intelligence workflow land --run <id> --train`. Even if both queue settings say `land`, the
-queue only plans. A repository file, an existing approval or the release of a hold cannot turn
-releases on. Ordinary landing still uses the existing commands.
+Releases are off until all of this is so: the server has its release settings, a release host is online,
+`.intelligence/queue.txt` on the base branch says `mode land`, `.intelligence/release.json` there is the
+same as the server's rules, and the owner turned landing on. Until then the queue only plans, the server
+refuses `intelligence workflow land --run <id> --train`, and ordinary landing is as it was. A repository
+file, an approval, the release of a hold or a write to `repo_queue_settings.mode` cannot turn releases on.
 
-Production mounts neither a release bundle endpoint nor a push claim endpoint. There is no
-configured release signer, credential issuer or isolated check runner. Enabling delivery requires
-a separate deployment decision, provisioning and review, including verifying branch protection
-read access and whether the protected branch permits direct fast-forward updates.
+`/queue` has a **Mode** card for each repository. It says what is still missing for land, in the order to
+do it and who does it (you, or the server's setup), and what to know first:
+
+- **Check the release login** asks what the release App may do and how the branch is protected. It pushes
+  nothing and shows no credential. The answer counts for ten minutes. The branch's rules may not say
+  whether the App can get past them: the page then says "not known", which stops nothing.
+- **Land** opens a password field when nothing but the owner's confirmation is missing. The confirmation
+  is for the release setup and rules as they are then: when either changes, it is over, and the page asks
+  for it again and says why. Going to Off or Shadow ends it too.
+- **Release checks run without a wall around them**, as the host's own user, so the code they check can
+  read what that user can read.
+- **Whose changes a release host may test**: while there is no wall, a release takes changes only from V1
+  runs on the release host itself and on the hosts the owner names for it in this list, which starts
+  empty (`repo_queue_settings.unwalled_host_allowlist`). Changes from other hosts and from container runs
+  land the ordinary way. Saving the list, like saving the bots, keeps the mode; while the queue lands, it
+  ends the open handovers, so those runs must hand their changes over again.
+
+Off starts nothing new, but a push that was already sent cannot be called back: that release is still
+watched to its end, and the badge says so (Finishing a release).
+
+When a release was allowed to push and its host then went away, nobody knows how the push ended and
+nothing else lands. A minute after that push can no longer be accepted, the release shows **Check main and
+resolve stuck release** (the owner's only). It reads the branch itself: with the release's commits there,
+the release counts as landed; without them it ends, and its changes can be handed over again. It never
+pushes. If its host is still away, nobody watched the deployment, so the queue stops for the owner to look, and
+the release shows as Landed, not checked.
+
+The setup is in environment variables. With none of them, nothing is set up. With some missing or wrong,
+nothing is either: the server says which on `/queue`, a host says it in its log, and both go on with all
+else.
+
+- **Server:** `RELEASE_REPO` (`github.com/<owner>/<name>`), `RELEASE_REPO_ID`, `RELEASE_BRANCH`,
+  `RELEASE_ACCOUNT`, `RELEASE_APP_ID`, `RELEASE_HOSTS` (names, by comma, the preferred first),
+  `RELEASE_RULES` (what `release.json` says), `RELEASE_TRUSTED_PROXIES` and `RELEASE_SIGNING_KEY` (32
+  random bytes in base64, secret). `intelligence release-keys` prints the public keys derived from the
+  last one, which each host and the secret broker get.
+- **Secret broker:** `BROKER_RELEASE_APP_ID`, `BROKER_RELEASE_ACCOUNT`, `BROKER_RELEASE_REPO`,
+  `BROKER_RELEASE_BRANCH` and `BROKER_RELEASE_HOST_KEYS` (`<host>=<public key>`, by comma).
+- **Each host:** `HOST_RELEASE_REPO`, `HOST_RELEASE_REPO_ID`, `HOST_RELEASE_ACCOUNT` and
+  `HOST_RELEASE_RULES`, the same as the server's, and one or both of `HOST_RELEASE_SERVER_KEY` (it makes
+  releases) and `HOST_RELEASE_MEMBER_KEY` (it says how its own runs' checkouts stand).
+- **A host that makes releases** also needs `HOST_RELEASE_DIR`, an absolute path of its own, and
+  `HOST_RELEASE_UID`, the number of the Unix user its runs have. Its checks run only as that user.
+- `HOST_RELEASE_HEALTH` and `HOST_RELEASE_POST` (optional) are JSON objects that say what the names in the
+  rules' `Health` and `Post` stand for: a URL, and a shell command that gets `INTELLIGENCE_DEPLOY_URL` and
+  `INTELLIGENCE_DEPLOY_SHA`. `intelligence:healthz` and `intelligence:version` are built in.
 
 For a release, `repo_merge_trains.inputs` records a digest of the ordered requests, handovers
 and work assigned to the current command. The command ID, epoch and deadline identify that
-attempt. A signed push command would reserve an opportunity to request a single-use grant.
-Only a fresh server decision after the host validates its checkout could authorize that send.
+attempt. A signed push command reserves an opportunity to request a single-use grant.
+Only a fresh server decision after the host validates its checkout authorizes that send.
 The host keeps a durable record per lease so a lost response cannot cause another push.
 
-Release authority would bind an account and repository to a trusted host and a policy pinned
-by the service. The base branch would also need `mode land` and a matching
-`.intelligence/release.json`. Its fields specify the default `Branch`, allowed `Hosts`, shared
-deployment `Lane`, required `Ancestors`, `Schema` patterns, `Migrations` directories and
-`MigrationOrder` (`timestamp` or `timestamp-legacy`). The policy must name all four commands.
-Every release runs `Preflight`, `Suite` and `Docker`. Schema changes also run `Compatibility`. Deployment needs `CI` checks,
+Release authority binds an account and repository to trusted hosts and a policy pinned by the
+service. `.intelligence/release.json` on the base branch must say the same policy; it names no host,
+since a repository can be public. Its fields specify the default `Branch`, shared deployment `Lane`, required `Ancestors`, `Schema` patterns, `Migrations` directories and
+`MigrationOrder` (`timestamp` or `timestamp-legacy`). The policy names four commands.
+Every release runs `Preflight`, `Suite` and `Docker`; `Suite` may be left out when `Docker` is the whole
+suite, as in this repository. The checks of `gates.yaml` run too, the base's and the release's own, so a
+change cannot drop a check it is measured by. A command that several of them name runs once, with the
+longest of their limits. `Conditional` names CI checks to watch after the push, by path: it runs nothing
+on the host. Schema changes also run `Compatibility`. Deployment needs `CI` checks,
 `Conditional` path-to-check mappings, `Health`, `BotStart`, additional `Post` checks and a
 positive `Watch` duration such as `5m`.
 
 Only the current orchestrator at the active land step could hand over a clean, freshly signed
-change. Changes to `.intelligence/environment.yaml` must land the ordinary way. Progress reports
+change. Changes to `.intelligence/environment.yaml` and to anything under `.github/workflows/`
+must land the ordinary way, without `--train`. Progress reports
 keep the request alive. A pause or a new approval ends the old handover. A run that waits for its
 model quota, the Agent API gateway, a place on its host or its way back from a devbox leaves its
 release with the request open, while the other changes rebuild and repeat their checks. Evidence a
@@ -6494,7 +6545,9 @@ waits or stopped, how far it is, its host and commits, its changes with why one 
 steps. The changes handed over and in no release yet are listed with what they wait for. Each release
 that can still be stopped has the queue's stop, for those who may use it (`POST /api/queue/stop`),
 apart from the controls that reorder the planned trains. A planned train is marked as a plan. The badge
-says what the settings and the queue file say (off, shadow or releases on), whatever releases there were.
+says that releases are on only when the server's own gate does (Releases, above), whatever mode is saved
+and whatever releases there were; a stop has a badge of its own beside it. When the gate cannot be read,
+the badge says so. The page lists 50 repositories, and always each one with a release that is not over.
 
 A release is prepared on one host. When that host drains, is archived or has not been heard from for
 five minutes, and another allowed host is online, the release ends there (`restarted`) and its
@@ -10303,7 +10356,18 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   mapping is required for every submitted slug when saving `mode` with grants. A missing or stale
   ID returns 409. Reload before retrying. An unknown slug returns 400. A standalone grant change
   without `mode` or `botIds` explicitly grants rights to the current holders of the submitted names.
-- Lease recovery requires the release authority described under Releases (off). The owner must stop the queue,
+  `"mode": "land"` also takes `"password"`, the owner's, and `"landBinding"`, the setup that `/queue`
+  showed. 403 for a wrong password; 429 after five wrong ones in 15 minutes; 409 when the setup changed or
+  the release login was not checked in the last ten minutes. A change that leaves out `mode` keeps land on,
+  and ends the open handovers. `"unwalledHostAllowlist"` `{"<release host>": ["<run host>"]}` replaces the
+  whole list of hosts whose runs a release host may test; `{}` clears it, and a bad name is 400.
+- `POST /api/queue/check-login` `{"repo"}`: checks the release login, in any mode. 200 with `ok`, `reason`,
+  `permissions` and `branch` (its `rules` and `bypass`), kept in `repo_queue_settings.land_check`. For the
+  owner's browser only.
+- `POST /api/queue/trains/{id}/resolve` `{"why"?}`: settles a release whose push has no known result, by
+  what the base branch holds now. 409 while the push may still be accepted, or when the branch cannot be
+  read. For the owner's browser only.
+- Lease recovery requires the release authority described under Releases. The owner must stop the queue,
   stop all senders and inspect the protected branch. Send a separate `POST /api/queue/settings`
   with `{"repo", "resolveLease", "observedTip", "sendersDrained": true, "resolution"}` giving the
   lease UUID, observed commit SHA and a reason. The server checks the tip and refuses an active

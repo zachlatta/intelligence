@@ -1,0 +1,8 @@
+{
+  "id": "merge-queue-land",
+  "released": "2026-12-28",
+  "title": "See what the merge queue still needs before it may land changes",
+  "summary": "Merge queue (/queue, in the menu) has a Mode card for each repository: Off, Shadow or Land. It lists in plain words what is still missing for Land and who does it, and Check the release login says what that login may do. When nothing else is missing, Land asks for your password: only you can turn it on. Off and Shadow take one press. The badge says releases are on only when they really are. A release whose push nobody answered for can be settled there by what the main branch really holds; it is never pushed twice.",
+  "media": "merge-queue-land.png",
+  "mediaAlt": "The Mode card of the Merge queue page on a local instance with throwaway data: the buttons Off, Shadow and Land with Shadow chosen, what is still missing for land, and the button that checks the release login."
+}

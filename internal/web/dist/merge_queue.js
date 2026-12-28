@@ -123,6 +123,8 @@
   var stopQueue = (req) => send("stop", req);
   var startQueue = (req) => send("start", req);
   var saveQueueSettings = (req) => send("settings", req);
+  var checkReleaseLogin = (repo) => send("check-login", { repo });
+  var resolveStuckRelease = (train) => send(`trains/${encodeURIComponent(train)}/resolve`, {});
   var takeOutOfQueue = (run, req) => send(`items/${encodeURIComponent(run)}/remove`, req);
   var putFirstInQueue = (run) => send(`items/${encodeURIComponent(run)}/prioritize`, {});
 
@@ -132,29 +134,30 @@
   }
   function mountMergeQueue(root, saved, ask = (q) => prompt(q)) {
     const progress = root.querySelector("#queue-progress");
-    async function run(control, work) {
+    const say = (out, kind, text) => {
+      if (!out)
+        return;
+      out.className = `progress ${kind}`.trim();
+      out.textContent = text;
+    };
+    async function run(control, work, out = null) {
       control.disabled = true;
-      if (progress) {
-        progress.className = "progress meta";
-        progress.textContent = "Saving…";
-      }
+      say(out ?? progress, "meta", out ? "Working…" : "Saving…");
       try {
         await work();
         saved();
       } catch (err) {
-        if (progress) {
-          progress.className = "progress warn";
-          progress.textContent = `Not saved: ${err instanceof Error ? err.message : String(err)}`;
-        }
+        const why = err instanceof Error ? err.message : String(err);
+        say(out ?? progress, "warn", out ? why : `Not saved: ${why}`);
         control.disabled = false;
       }
     }
-    const on = (scope, act, work) => {
+    const on = (scope, act, work, out = null) => {
       const button = scope.querySelector(`[data-act="${act}"]`);
       button?.addEventListener("click", () => {
         const doing = work();
         if (doing)
-          run(button, () => doing);
+          run(button, () => doing, out);
       });
     };
     for (const card of root.querySelectorAll("[data-queue]")) {
@@ -174,6 +177,77 @@
       on(item, "undo", () => takeOutOfQueue(id, { undo: true }));
       on(item, "first", () => putFirstInQueue(id));
     }
+    for (const box of root.querySelectorAll("[data-resolve]")) {
+      on(box, "resolve", () => resolveStuckRelease(box.dataset.resolve ?? ""), box.querySelector("[data-result]"));
+    }
+    for (const card of root.querySelectorAll("[data-queue-mode]")) {
+      const repo = card.dataset.queueMode ?? "";
+      const out = card.querySelector("[data-result]");
+      on(card, "mode-off", () => saveQueueSettings({ repo, mode: "off" }), out);
+      on(card, "mode-shadow", () => saveQueueSettings({ repo, mode: "shadow" }), out);
+      const check = async () => {
+        const found = await checkReleaseLogin(repo);
+        say(out, found.ok ? "" : "warn", found.ok ? "The release login has what it needs." : found.reason ?? "The release login does not work.");
+      };
+      on(card, "check-login", check, out);
+      const panel = card.querySelector("[data-land-panel]");
+      const land = card.querySelector('[data-act="mode-land"]');
+      const form = panel?.querySelector("form");
+      const password = form?.querySelector('[name="password"]');
+      const confirm = form?.querySelector("button[type=submit]");
+      land?.addEventListener("click", () => {
+        if (!panel)
+          return;
+        panel.hidden = !panel.hidden;
+        land.setAttribute("aria-expanded", String(!panel.hidden));
+        if (password && panel.hidden)
+          password.value = "";
+        else
+          password?.focus();
+      });
+      if (!form || !password || !confirm)
+        continue;
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (confirm.disabled)
+          return;
+        const typed = password.value;
+        password.value = "";
+        if (typed === "") {
+          say(out, "warn", "Type your password.");
+          return;
+        }
+        run(confirm, () => saveQueueSettings({ repo, mode: "land", password: typed, landBinding: form.dataset.binding ?? "" }), out);
+      });
+    }
+    for (const card of root.querySelectorAll("[data-queue-hosts]")) {
+      const form = card.querySelector("form");
+      const button = form?.querySelector("button[type=submit]");
+      const out = card.querySelector("[data-result]");
+      if (!form || !button)
+        continue;
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const inputs = Array.from(form.querySelectorAll("input"));
+        if (inputs.every((input) => input.value === input.defaultValue)) {
+          say(out, "", "Nothing changed.");
+          return;
+        }
+        const hosts = new Map;
+        for (const row of form.querySelectorAll("[data-hosts]")) {
+          const release = row.querySelector('[name="release"]')?.value.trim() ?? "";
+          const runs = parseNames(row.querySelector('[name="runs"]')?.value ?? "");
+          if (runs.length === 0)
+            continue;
+          if (release === "") {
+            say(out, "warn", `Name the release host that may test runs from ${runs.join(", ")}.`);
+            return;
+          }
+          hosts.set(release, [...hosts.get(release) ?? [], ...runs]);
+        }
+        run(button, () => saveQueueSettings({ repo: card.dataset.queueHosts ?? "", unwalledHostAllowlist: Object.fromEntries(hosts) }), out);
+      });
+    }
     for (const card of root.querySelectorAll("[data-queue-settings]")) {
       const form = card.querySelector("form");
       const button = form?.querySelector("button[type=submit]");
@@ -181,22 +255,24 @@
         continue;
       form.addEventListener("submit", (event) => {
         event.preventDefault();
-        const value = (name) => form.querySelector(`[name="${name}"]`)?.value ?? "";
         const edits = (role) => {
           const input = form.querySelector(`[name="${role}"]`);
           return input && input.value !== input.defaultValue ? parseNames(input.value) : undefined;
         };
         const stop = edits("stop");
         const reorder = edits("reorder");
+        if (!stop && !reorder) {
+          say(progress, "", "Nothing changed.");
+          return;
+        }
         const names = new Set([...stop ?? [], ...reorder ?? []]);
         const options = Array.from(root.querySelectorAll("#queue-bots option"));
         const ids = Object.fromEntries(options.filter((option) => names.has(option.value)).map((option) => [option.value, option.dataset.id ?? ""]));
         run(button, () => saveQueueSettings({
           repo: card.dataset.queueSettings ?? "",
-          mode: value("mode"),
           ...stop ? { stopBotSlugs: stop } : {},
           ...reorder ? { reorderBotSlugs: reorder } : {},
-          ...stop || reorder ? { botIds: ids } : {}
+          botIds: ids
         }));
       });
     }

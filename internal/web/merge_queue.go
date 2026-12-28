@@ -5,7 +5,9 @@ import (
 	_ "embed"
 	"errors"
 	"html/template"
+	"io"
 	"log"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -240,12 +243,53 @@ type queueRepoView struct {
 	Waiting                                   []queueReleaseChange // handed over, in no release yet
 	Out                                       []queueChangeView
 	Events                                    []queueEventView
+	Status                                    workflow.ReleaseStatus
+	StatusUnread                              bool                          // the status could not be read: the page then says neither on nor off
+	Login                                     *secretbroker.ReleaseAppCheck // the last check of the release login; nil: never
+	LoginAt                                   *time.Time
+	UnwalledHosts                             map[string][]string // by release host, the other hosts whose runs' changes it may test
 }
 
-// On says trains are planned. Releasing says the queue also tests and pushes what is handed over; without
-// it, nothing is landed. Neither looks at the releases there are: those may be from before.
+// On says trains are planned. Releasing says the queue also tests and pushes what is handed over: the
+// server's gate alone says so, never the stored mode, which may be land with nothing bound or confirmed.
+// Draining: releases are off, and one that was sent is still watched.
 func (q queueRepoView) On() bool        { return q.InEffect != runner.QueueOff }
-func (q queueRepoView) Releasing() bool { return q.InEffect == runner.QueueLand }
+func (q queueRepoView) Releasing() bool { return q.Status.Gate == workflow.ReleasesLand }
+func (q queueRepoView) Draining() bool  { return q.Status.Gate == workflow.ReleasesDraining }
+
+// Unwalled says that the owner names the hosts whose runs' changes a release may test.
+func (q queueRepoView) Unwalled() bool {
+	return slices.Contains(q.Status.Notices, workflow.NoticeNoWall)
+}
+
+type queueHostRow struct{ Release, Runs string }
+
+// HostRows is UnwalledHosts by release host, then an empty row to name one more in.
+func (q queueRepoView) HostRows() []queueHostRow {
+	var rows []queueHostRow
+	for _, release := range slices.Sorted(maps.Keys(q.UnwalledHosts)) {
+		rows = append(rows, queueHostRow{release, strings.Join(q.UnwalledHosts[release], ", ")})
+	}
+	return append(rows, queueHostRow{})
+}
+
+// Confirmed says that nothing is missing, the owner's confirmation neither: only a stop holds releases.
+func (q queueRepoView) Confirmed() bool {
+	return !q.StatusUnread && q.Status.Binding != "" && len(q.Status.Needs) == 0
+}
+
+// CanConfirm says that only the owner's confirmation is missing for land.
+func (q queueRepoView) CanConfirm() bool {
+	return !q.Releasing() && q.Status.Binding != "" && len(q.Status.Needs) == 1 && q.Status.Needs[0].Code == "confirm"
+}
+
+// LoginBypass says whether the release App can get past the branch's rules, as the last check found it.
+func (q queueRepoView) LoginBypass() string {
+	if q.Login == nil || q.Login.Branch == nil {
+		return ""
+	}
+	return map[string]string{secretbroker.ReleaseBypassNever: "no", secretbroker.ReleaseBypassCan: "yes", secretbroker.ReleaseBypassUnknown: "not known"}[q.Login.Branch.Bypass]
+}
 
 func (q queueRepoView) BotNames(list []string) string { return strings.Join(list, ", ") }
 
@@ -269,6 +313,8 @@ type queueReleaseView struct {
 	EndedAt                                  *time.Time
 	Changes                                  []queueReleaseChange
 	Steps                                    []queueStepView
+	Stuck                                    bool // sent, or perhaps sent, and its permission to push is long over
+	Unwatched                                bool // it is on the branch, and nobody saw its deployment pass the watch
 }
 
 type queueReleaseChange struct{ RunID, Title, Status, Detail string }
@@ -286,6 +332,9 @@ func (c queueReleaseChange) Out() string {
 func (r queueReleaseView) at() string {
 	if was := strings.TrimSuffix(r.Why, " on release worker"); r.Phase == "checking" && queuePhases[was].word != "" {
 		return was
+	}
+	if r.Unwatched {
+		return "unwatched"
 	}
 	return r.Phase
 }
@@ -312,6 +361,8 @@ var queuePhases = map[string]queuePhase{
 	"blocked":    {"Failed", "red", "It ended and will not land.", -1},
 	"restarted":  {"Started over", "", "It ended. Its changes went back in line for a new release.", -1},
 	"closed":     {"Landed", "green", "It is on the base branch, and its deployment passed the watch.", len(queueStages)},
+	// Not a phase of its own: closed by hand, its deployment not seen (Engine.ResolveStuckTrain).
+	"unwatched": {"Landed, not checked", "orange", "It is on the base branch, but nobody watched its deployment. Check the deployment yourself.", 3},
 }
 
 func (r queueReleaseView) Word() string  { return queuePhases[r.at()].word }
@@ -330,9 +381,9 @@ func (r queueReleaseView) Stages() []struct{ Name, State string } {
 	out := make([]struct{ Name, State string }, len(queueStages))
 	for i, name := range queueStages {
 		out[i].Name, out[i].State = name, "done"
-		if i == now {
+		if i == now && r.EndedAt == nil {
 			out[i].State = "now"
-		} else if i > now {
+		} else if i >= now {
 			out[i].State = "to come"
 		}
 	}
@@ -381,7 +432,10 @@ var queueStepWords = map[string]string{"fetch": "Main", "commits": "Commits", "a
 	"preflight": "Quick checks", "suite": "Full suite", "docker": "Image build", "compatibility": "Old version on the new schema", "triage": "Finding what failed",
 	"no_verdict": "No verdict", "time_limit": "Out of time", "push": "Sent"}
 
-func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
+// releaseStatus is what the server says of a repository's releases (workflow.Engine.ReleaseStatus).
+type releaseStatus func(ctx context.Context, repo string) (workflow.ReleaseStatus, error)
+
+func readMergeQueue(ctx context.Context, p *pgxpool.Pool, status releaseStatus) (queuePage, error) {
 	var page queuePage
 	rows, err := p.Query(ctx, "SELECT slug, id::text FROM bots WHERE deleted_at IS NULL ORDER BY slug")
 	if err != nil {
@@ -391,16 +445,22 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
 	if err != nil {
 		return page, err
 	}
+	// A repository with a release that is not over shows whatever its file says now and however many
+	// others there are, for it may hold the lane; so does one that a release left stopped.
 	rows, err = p.Query(ctx, `SELECT repo, mode, file_mode, file_error, stopped, stopped_reason, stopped_by, stopped_at,
-			stop_bot_ids, reorder_bot_ids, planned_at, plan_error,
+			stop_bot_ids, reorder_bot_ids, planned_at, plan_error, land_check, land_checked_at, unwalled_host_allowlist,
 			EXISTS (SELECT 1 FROM repo_merge_trains t WHERE t.account_id = s.account_id AND t.repo = s.repo AND t.state = 'assembling')
-		FROM repo_queue_settings s WHERE file_mode <> 'none' ORDER BY repo LIMIT 50`)
+		FROM repo_queue_settings s
+		WHERE (account_id, repo) IN (SELECT account_id, repo FROM repo_queue_settings WHERE file_mode <> 'none' ORDER BY repo LIMIT 50)
+			OR EXISTS (SELECT 1 FROM repo_merge_trains t WHERE t.account_id = s.account_id AND t.repo = s.repo
+				AND (t.state = 'releasing' OR s.stopped AND t.release_phase IS NOT NULL))
+		ORDER BY repo`)
 	if err != nil {
 		return page, err
 	}
 	page.Repos, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueRepoView, error) {
 		var q queueRepoView
-		err := row.Scan(&q.Repo, &q.Mode, &q.FileMode, &q.FileError, &q.Stopped, &q.StoppedReason, &q.StoppedBy, &q.StoppedAt, &q.StopBots, &q.ReorderBots, &q.PlannedAt, &q.PlanError, &q.Planning)
+		err := row.Scan(&q.Repo, &q.Mode, &q.FileMode, &q.FileError, &q.Stopped, &q.StoppedReason, &q.StoppedBy, &q.StoppedAt, &q.StopBots, &q.ReorderBots, &q.PlannedAt, &q.PlanError, &q.Login, &q.LoginAt, &q.UnwalledHosts, &q.Planning)
 		names := func(ids []string) []string {
 			var slugs []string
 			for _, b := range page.Bots {
@@ -422,11 +482,17 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
 		return page, err
 	}
 	for i := range page.Repos {
-		if err := page.Repos[i].read(ctx, p); err != nil {
+		q := &page.Repos[i]
+		if err := q.read(ctx, p); err != nil {
 			return page, err
 		}
+		// Without an answer the page still shows, with its stop, and says that it does not know.
+		if q.Status, err = status(ctx, q.Repo); err != nil {
+			log.Printf("merge queue page: release status of %s: %v", q.Repo, err)
+			q.Status, q.StatusUnread = workflow.ReleaseStatus{}, true
+		}
 	}
-	return page, err
+	return page, nil
 }
 
 func (q *queueRepoView) read(ctx context.Context, p *pgxpool.Pool) error {
@@ -503,16 +569,22 @@ func readQueueSteps(ctx context.Context, p *pgxpool.Pool, train string) ([]queue
 // readReleases reads the releases that are not over and the last three that are, and the changes that
 // wait for one. A change that left its release still shows with it, and says why.
 func (q *queueRepoView) readReleases(ctx context.Context, p *pgxpool.Pool) error {
-	rows, err := p.Query(ctx, `(SELECT id::text, release_phase, why, host, base_sha, tip_sha, solo_why, created_at, ended_at
+	// Stuck: a minute after the push's permission and its command ended, as Engine.ResolveStuckTrain has it.
+	const columns = `id::text, release_phase, why, host, base_sha, tip_sha, solo_why, created_at, ended_at,
+			release_phase IN ('pushing', 'uncertain') AND coalesce(greatest(release_until,
+				(SELECT c.expires_at FROM commands c WHERE c.id = repo_merge_trains.command_id)) <= now() - interval '1 minute', false),
+			release_phase = 'closed' AND EXISTS (SELECT 1 FROM repo_land_requests l
+				WHERE l.train_id = repo_merge_trains.id AND l.status = 'failed' AND l.landed_sha <> '')`
+	rows, err := p.Query(ctx, `(SELECT `+columns+`
 			FROM repo_merge_trains WHERE repo = $1 AND state = 'releasing' ORDER BY created_at, id)
-		UNION ALL (SELECT id::text, release_phase, why, host, base_sha, tip_sha, solo_why, created_at, ended_at
+		UNION ALL (SELECT `+columns+`
 			FROM repo_merge_trains WHERE repo = $1 AND release_phase IS NOT NULL AND ended_at IS NOT NULL ORDER BY ended_at DESC, id LIMIT 3)`, q.Repo)
 	if err != nil {
 		return err
 	}
 	q.Releases, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueReleaseView, error) {
 		var r queueReleaseView
-		return r, row.Scan(&r.ID, &r.Phase, &r.Why, &r.Host, &r.Base, &r.Tip, &r.SoloWhy, &r.StartedAt, &r.EndedAt)
+		return r, row.Scan(&r.ID, &r.Phase, &r.Why, &r.Host, &r.Base, &r.Tip, &r.SoloWhy, &r.StartedAt, &r.EndedAt, &r.Stuck, &r.Unwatched)
 	})
 	if err != nil {
 		return err
@@ -548,16 +620,26 @@ func (q *queueRepoView) readReleases(ctx context.Context, p *pgxpool.Pool) error
 }
 
 func (a *app) mergeQueuePage(v viewer) http.HandlerFunc {
+	return mergeQueuePageAs(v, func(ctx context.Context, repo string) (workflow.ReleaseStatus, error) {
+		return a.wf.ReleaseStatus(ctx, v.acct.ID, repo)
+	})
+}
+
+func mergeQueuePageAs(v viewer, status releaseStatus) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		page, err := readMergeQueue(r.Context(), v.pool)
+		page, err := readMergeQueue(r.Context(), v.pool, status)
 		if err != nil {
 			log.Printf("merge queue page: %v", err)
 			http.Error(w, "could not read the merge queue", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if err := mergeQueueTmpl.ExecuteTemplate(w, "queue", page); err != nil {
+		if err := renderMergeQueue(w, page); err != nil {
 			log.Printf("merge queue page: %v", err)
 		}
 	}
+}
+
+func renderMergeQueue(w io.Writer, page queuePage) error {
+	return mergeQueueTmpl.ExecuteTemplate(w, "queue", page)
 }

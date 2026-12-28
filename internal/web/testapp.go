@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/zachlatta/intelligence/internal/timing"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // TestApp is the app without its background workers, for tests: this package's, and those of
@@ -30,3 +31,10 @@ func (t *TestApp) RunChanges() { t.app.changes.Run(t.app.cfg.Context) }
 
 // PassBots makes one pass of the engine that runs bots' turns and routines.
 func (t *TestApp) PassBots(ctx context.Context) error { return t.app.botEngine.Pass(ctx) }
+
+// QueuePage is GET /queue with releases as status says: a test server has nothing to release with.
+func (t *TestApp) QueuePage(status workflow.ReleaseStatus) http.HandlerFunc {
+	return t.app.page(func(v viewer) http.HandlerFunc {
+		return mergeQueuePageAs(v, func(context.Context, string) (workflow.ReleaseStatus, error) { return status, nil })
+	})
+}
