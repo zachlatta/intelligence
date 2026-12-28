@@ -1482,6 +1482,40 @@ describe("mcp review app", () => {
       expect(text()).toContain("open in Intelligence so secrets are not dismissed");
     });
 
+    for (const secrets of [0, 2]) {
+      test(`a sign-off with ${secrets} secrets that was put off opens again as a clean panel`, async () => {
+        const h = start(() => sqlResult({
+          id: RUN, title: "Deploy release", workflow_name: "Factory Task", step_title: "Sign-off",
+          status: "waiting", ask_event_id: 77, ask_text: "Ready?", secrets_pending: secrets,
+        }), ORIGIN, {}, chatHost);
+        await settle();
+        h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: {
+          id: RUN, askEventId: 77, signoffURL: `${ORIGIN}/workflow-runs/${RUN}`, embedURL: `${ORIGIN}/embed/signoffs/${RUN}?ask=77&token=v1.1.1000.2000.sig` } } });
+        await settle();
+        const frame = (): HTMLIFrameElement | null => document.querySelector<HTMLIFrameElement>("iframe.embed-frame");
+        const says = (data: Record<string, unknown>): void => {
+          env!.window.dispatchEvent(new MessageEvent("message", { origin: ORIGIN, source: frame()!.contentWindow as unknown as Window, data }) as never);
+        };
+        const activity = () => h.sent.filter((m) => m.method === "intelligence/panel-activity").at(-1)?.params;
+        for (const dirty of ["none", "draft"]) {
+          const before = frame();
+          expect(before === null).toBe(false);
+          says({ type: "intelligence:embed-ready" });
+          says({ type: "intelligence:embed-activity", busy: false, dirty });
+          await settle();
+          expect(frame() === before).toBe(true); // it stays until the panel says so, after the reader's second tap
+          says({ type: "intelligence:embed-not-now" });
+          await settle();
+          expect(frame() === null).toBe(true);
+          expect(text()).toContain("Left for later");
+          document.querySelector<HTMLButtonElement>('[data-action="reopen"]')!.click();
+          await settle();
+          expect(frame() === null || frame() === before).toBe(false);
+          expect(activity()?.dirty).toBe(false);
+        }
+      });
+    }
+
     test("signoff and schedule decision-result include askEventId and version_us", async () => {
       const signoffEmbed = `${ORIGIN}/embed/signoffs/${RUN}?ask=77&token=v1.1.1000.2000.sig`;
       const h1 = start(() => sqlResult({

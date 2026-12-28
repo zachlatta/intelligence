@@ -201,3 +201,38 @@ func TestUnfamiliarAgentTokenColumns(t *testing.T) {
 		t.Errorf("unknown set columns = %v, want budget_ids, can_launch, projects", got)
 	}
 }
+
+// TestAgentTokenNarrowingConflict: a panel's narrowing is refused when it has a target with no kind of
+// scope to give it, or names a workflow, or a run of one, that its own list leaves out.
+func TestAgentTokenNarrowingConflict(t *testing.T) {
+	t.Parallel()
+	a, b := "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002"
+	run := "bbbbbbbb-0000-4000-8000-000000000001"
+	for _, c := range []struct {
+		name               string
+		asked              string
+		d                  AgentTokenInlineDecision
+		workflow           string // the one granted, or the granted run's
+		wantTarget, wantWF bool
+	}{
+		{"as asked", AgentTokenScopeAll, AgentTokenInlineDecision{}, "", false, false},
+		{"a target alone", AgentTokenScopeAll, AgentTokenInlineDecision{ScopeValue: a}, "", true, false},
+		{"only spaces", AgentTokenScopeAll, AgentTokenInlineDecision{ScopeValue: "  "}, "", false, false},
+		{"a target for every run", AgentTokenScopeAll, AgentTokenInlineDecision{Scope: "all", ScopeValue: a}, "", true, false},
+		{"a target for the selection", AgentTokenScopeWorkflows, AgentTokenInlineDecision{Scope: "Workflows", ScopeValue: a}, "", true, false},
+		{"one workflow", AgentTokenScopeAll, AgentTokenInlineDecision{Scope: "workflow", ScopeValue: a}, a, false, false},
+		{"one that is checked", AgentTokenScopeWorkflows, AgentTokenInlineDecision{Scope: "workflow", ScopeValue: a, Workflows: []string{" AAAAAAAA-0000-4000-8000-000000000001"}}, a, false, false},
+		{"one that is not", AgentTokenScopeWorkflows, AgentTokenInlineDecision{Scope: "workflow", ScopeValue: a, Workflows: []string{b}}, a, false, true},
+		{"none checked", AgentTokenScopeWorkflows, AgentTokenInlineDecision{Scope: "workflow", ScopeValue: a, Workflows: []string{}}, a, false, true},
+		{"no list shown", AgentTokenScopeWorkflows, AgentTokenInlineDecision{Scope: "workflow", ScopeValue: a}, a, false, false},
+		{"a run of one that is not", AgentTokenScopeWorkflows, AgentTokenInlineDecision{Scope: "run", ScopeValue: run, Workflows: []string{b}}, a, false, true},
+		{"the selection", AgentTokenScopeWorkflows, AgentTokenInlineDecision{Workflows: []string{b}}, "", false, false},
+	} {
+		if got := agentTokenStrayTarget(c.d); got != c.wantTarget {
+			t.Errorf("%s: stray target = %v, want %v", c.name, got, c.wantTarget)
+		}
+		if got := agentTokenUncheckedWorkflow(c.asked, c.d, c.workflow); got != c.wantWF {
+			t.Errorf("%s: unchecked workflow = %v, want %v", c.name, got, c.wantWF)
+		}
+	}
+}

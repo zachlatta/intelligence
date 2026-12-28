@@ -382,6 +382,8 @@ func agentTokenEmbedError(code string) string {
 		return "This request changed since you read it: it may have been decided elsewhere. Here it is as it is now."
 	case "too_wide":
 		why = "This panel can only keep or narrow what was asked. To grant more, open it in Intelligence."
+	case "narrowing":
+		why = "What you narrowed it to contradicts itself. Choose the scope that fits the workflow, run or repository you name, and keep its workflow checked."
 	case "unfamiliar":
 		why = "This request has a permission this panel cannot show. Decide it in Intelligence."
 	case "refused":
@@ -481,6 +483,9 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 		case errors.Is(err, workflow.ErrAgentTokenTooWide):
 			record("refused", err.Error())
 			back("err", "too_wide")
+		case errors.Is(err, workflow.ErrAgentTokenNarrowing):
+			record("refused", err.Error())
+			back("err", "narrowing")
 		case errors.Is(err, workflow.ErrAgentTokenUnfamiliar):
 			record("refused", err.Error())
 			back("err", "unfamiliar")

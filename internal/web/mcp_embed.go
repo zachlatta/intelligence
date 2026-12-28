@@ -382,7 +382,7 @@ func keepCompact(r *http.Request, q url.Values) url.Values {
 func embedErrorMessage(code string) string {
 	switch code {
 	case "decide_failed":
-		return "Could not record decision. The proposal may have changed or expired."
+		return "Could not record decision. The proposal may have changed or expired. Nothing was recorded. Any note you typed was not kept: enter it again."
 	case "proposal_changed":
 		return "This proposal was edited since you opened it. Review the updated revision above before approving."
 	case "schedule_changed":

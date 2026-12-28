@@ -352,7 +352,8 @@ or a run's sign-off inline in the chat:
   `version`, optional `scope`, `scopeValue`, `actions`, `workflows`, `launchRepos`,
   `ttl`, `note`, `theme`, and `actionsShown`, `workflowsShown` and `launchReposShown`, which say
   the panel showed that choice so an empty one is the owner's: no action checked is refused, never
-  read as "as asked"), with the origin, content-type and `Authorization` rules of a proposal's form; there is no JSON route.
+  read as "as asked"; a `scopeValue` with no kind of `scope` for it, and one workflow, or a run of
+  one, that `workflows` leaves out, are refused too), with the origin, content-type and `Authorization` rules of a proposal's form; there is no JSON route.
   Like a proposal's or a schedule's panel it never asks for the account password: the server
   checks the presigned link, then that `version` is the request as shown (a request decided
   elsewhere, expired or repeated is refused as changed), that the grant only keeps or narrows what
@@ -434,7 +435,8 @@ or a run's sign-off inline in the chat:
   change above the buttons. A group lets you tick bots separately. The server checks every selected
   request before applying the group in one transaction. The panel waits 0.4 seconds before accepting
   a tap and 1.5 seconds after the request changes. An edit asks you to review the new version.
-  Delete and Revoke ask for confirmation and wait another 0.4 seconds for your answer.
+  Delete and Revoke ask for confirmation and wait another 0.4 seconds for your answer. So does
+  **Not now** on a sign-off in which you typed something, since it discards that.
   You can undo an applied change other than a run. For a group, each applied bot has its own
   Undo. Chat and Needs you show the group’s results for 24 hours in the session that decided it.
 - **Panel addresses in Bots** arrive only in the stream result's

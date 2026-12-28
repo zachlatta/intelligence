@@ -36,6 +36,10 @@ var ErrAgentTokenChanged = errors.New("this agent token request changed since it
 // ErrAgentTokenTooWide is an inline approval wider than what was asked: in scope, actions or lifetime.
 var ErrAgentTokenTooWide = errors.New("inline review can only keep or narrow what was asked")
 
+// ErrAgentTokenNarrowing is an inline approval whose narrowing contradicts itself, so granting either
+// reading of it could grant more than the owner chose.
+var ErrAgentTokenNarrowing = errors.New("the narrowing chosen contradicts itself")
+
 // ErrAgentTokenUnfamiliar is an inline approval of a request holding a permission this code does
 // not know, which the panel cannot show.
 var ErrAgentTokenUnfamiliar = errors.New("this request has permissions the inline review cannot show")
@@ -244,6 +248,21 @@ type AgentTokenInlineDecision struct {
 	Via           string // AgentTokenDecidedInMCPCard when empty
 }
 
+// agentTokenStrayTarget reports whether d names a target that its kind of scope would not use: none
+// chosen ("as asked"), every run, or the selection.
+func agentTokenStrayTarget(d AgentTokenInlineDecision) bool {
+	scope := strings.ToLower(strings.TrimSpace(d.Scope))
+	return strings.TrimSpace(d.ScopeValue) != "" && (scope == "" || scope == AgentTokenScopeAll || scope == AgentTokenScopeWorkflows)
+}
+
+// agentTokenUncheckedWorkflow reports whether d narrows a selection (asked) to one workflow, or to a
+// run of it (workflow either way), that the list d was sent with leaves out. Workflows is nil when no
+// list was shown.
+func agentTokenUncheckedWorkflow(asked string, d AgentTokenInlineDecision, workflow string) bool {
+	return asked == AgentTokenScopeWorkflows && d.Workflows != nil && workflow != "" &&
+		!slices.ContainsFunc(d.Workflows, func(id string) bool { return strings.EqualFold(strings.TrimSpace(id), workflow) })
+}
+
 // agentTokenLaunchReposWithin reports whether granting launch repositories grant keeps or narrows
 // asked: with asked empty (launches anywhere a workflow's project allows), any restriction
 // narrows; otherwise grant must be a non-empty subset of asked.
@@ -265,10 +284,11 @@ func agentTokenLaunchReposWithin(asked, grant []string) bool {
 // DecideAgentTokenInline approves or denies (action) account's pending request id from the inline
 // panel, by (the account, whose presigned link the caller has checked). It refuses a request that is
 // not the version shown (ErrAgentTokenChanged), not pending, holding a permission this code does
-// not know, or a grant wider than what was asked.
+// not know, a grant wider than what was asked, or one whose narrowing contradicts itself
+// (ErrAgentTokenNarrowing).
 func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, by, action string, d AgentTokenInlineDecision) (AgentToken, error) {
 	grant := AgentTokenGrant{Scope: strings.ToLower(strings.TrimSpace(d.Scope)), Workflows: d.Workflows, Actions: d.Actions, LaunchRepos: d.LaunchRepos, TTL: d.TTL, Note: d.Note}
-	if d.ScopeValue != "" {
+	if strings.TrimSpace(d.ScopeValue) != "" {
 		grant.ScopeValue = &d.ScopeValue
 	}
 	return e.decideAgentToken(ctx, account, id, by, action, grant, &d)
@@ -323,6 +343,9 @@ func (e *Engine) decideAgentToken(ctx context.Context, account int64, id, by, ac
 		if len(unknown) > 0 {
 			return fmt.Errorf("%w (%s): decide it in Intelligence", ErrAgentTokenUnfamiliar, strings.Join(unknown, ", "))
 		}
+		if panel != nil && agentTokenStrayTarget(*panel) {
+			return fmt.Errorf("%w: a target is named, but no kind of scope for it", ErrAgentTokenNarrowing)
+		}
 		scope, value, workflows := t.RequestedScope, t.RequestedScopeValue, t.RequestedWorkflowIDs
 		if grant.Scope != "" && !strings.EqualFold(grant.Scope, scope) {
 			scope, value, workflows = grant.Scope, "", nil
@@ -364,6 +387,13 @@ func (e *Engine) decideAgentToken(ctx context.Context, account int64, id, by, ac
 			if !agentTokenScopeWithin(t.RequestedScope, t.RequestedScopeValue, t.RequestedWorkflowIDs, scope, value, workflows, runWorkflow, runRepo) {
 				return fmt.Errorf("%w: the scope asked for is %s, not %s", ErrAgentTokenTooWide,
 					AgentTokenScopeLabel(t.RequestedScope, t.RequestedScopeValue), AgentTokenScopeLabel(scope, value))
+			}
+			granted := runWorkflow
+			if scope == AgentTokenScopeWorkflow {
+				granted = value
+			}
+			if agentTokenUncheckedWorkflow(t.RequestedScope, *panel, granted) {
+				return fmt.Errorf("%w: workflow %s is not checked", ErrAgentTokenNarrowing, granted)
 			}
 			if slices.Contains(actions, AgentTokenLaunch) && !agentTokenLaunchReposWithin(t.RequestedLaunchRepos, shape.launchRepos) {
 				return fmt.Errorf("%w: the launch repositories asked for are %s, not %s", ErrAgentTokenTooWide,

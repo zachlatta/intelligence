@@ -118,6 +118,23 @@ function unlock(): void {
   });
 }
 
+// The server takes a decline reason of this length at most (internal/workflow/proposals.go).
+const MAX_REASON_BYTES = 2000;
+
+// narrowingConflict says why an agent token's narrowing contradicts itself, "" when it does not. The
+// server refuses the same (ErrAgentTokenNarrowing), a run of an unchecked workflow too.
+function narrowingConflict(form: HTMLFormElement): string {
+  const target = form.querySelector<HTMLInputElement>("[name=scopeValue]")?.value.trim().toLowerCase() ?? "";
+  const kind = form.querySelector<HTMLSelectElement>("[name=scope]")?.value ?? "";
+  if (!target) return "";
+  if (!kind) return "You named what to narrow this to, but the scope is still “As asked”. Choose what kind it is, or clear it.";
+  const boxes = Array.from(form.querySelectorAll<HTMLInputElement>("input[name=workflows]"));
+  if (kind === "workflow" && boxes.length > 0 && !boxes.some((box) => box.checked && box.value.toLowerCase() === target)) {
+    return "The workflow you narrowed this to is not checked under Workflows. Check it, or choose another.";
+  }
+  return "";
+}
+
 // A Bots panel's form tokens last 15 minutes, so it loads again before then, unless it is in use.
 const RENEW_MS = 12 * 60 * 1000;
 
@@ -170,11 +187,6 @@ function init(): void {
     postToParent({ type: "intelligence:embed-open" });
   }));
 
-  document.querySelectorAll<HTMLButtonElement>('[data-action="not-now"]').forEach((btn) => {
-    btn.addEventListener("click", () => {
-      postToParent({ type: "intelligence:embed-not-now" });
-    });
-  });
   document.querySelectorAll<HTMLDetailsElement>("details.compact-more").forEach((el) => {
     el.addEventListener("toggle", () => reportHeight());
   });
@@ -255,6 +267,41 @@ function init(): void {
       if (expired) input.disabled = true;
     });
   }
+  // explain says what is wrong with what the reader entered, until they change something.
+  let explained = false;
+  function explain(why: string): void {
+    setError(why);
+    explained = true;
+  }
+  // stopSubmit keeps a press in the panel, with everything still there to correct and field in sight.
+  function stopSubmit(ev: SubmitEvent, why: string, field: Element | null): void {
+    ev.preventDefault();
+    if (submitting || settling || due()) return;
+    field?.closest("details")?.setAttribute("open", "");
+    explain(why);
+  }
+  // Not now leaves a sign-off for later in one tap. What the reader changed in it would be lost, so
+  // then it asks first, and only a second, separate tap discards that.
+  document.querySelectorAll<HTMLButtonElement>('[data-action="not-now"]').forEach((button) => {
+    const label = button.textContent;
+    let discard: "" | "settling" | "ready" = "";
+    button.addEventListener("click", () => {
+      if (discard === "settling") return;
+      if (dirty === "none" || discard === "ready") return postToParent({ type: "intelligence:embed-not-now" });
+      discard = "settling";
+      button.textContent = "Discard draft";
+      button.disabled = true;
+      window.setTimeout(() => {
+        if (discard === "settling") discard = "ready";
+        if (!submitting && !due()) button.disabled = false;
+      }, 400);
+      explain("You have unsaved text. Press again to discard it and leave for later, or keep editing.");
+    });
+    document.addEventListener("input", () => {
+      discard = "";
+      button.textContent = label;
+    });
+  });
   document.querySelectorAll<HTMLButtonElement>("[data-confirm]").forEach((button) => {
     button.addEventListener("click", (e) => {
       if (button.dataset.confirmed === "yes") return;
@@ -320,6 +367,10 @@ function init(): void {
   };
   document.addEventListener("input", (ev) => {
     if (!(ev.target instanceof Element) || expired) return;
+    if (explained) {
+      explained = false;
+      setError("");
+    }
     if (!ev.target.matches(transferable)) dirty = "draft";
     else if (dirty === "none") dirty = "choices";
     activity();
@@ -382,7 +433,9 @@ function init(): void {
   if (rootEl.dataset.kind === "agent_token") {
     const form = document.getElementById("decide-form") as HTMLFormElement | null;
     form?.addEventListener("submit", (ev) => {
-      guardNativeSubmit(ev);
+      const conflict = ev.submitter?.dataset.action === "approve" ? narrowingConflict(form) : "";
+      if (conflict) stopSubmit(ev, conflict, form.querySelector("[name=scopeValue]"));
+      else guardNativeSubmit(ev);
     });
     const decidedToken = rootEl.dataset.decided ?? "";
     if (decidedToken === "approve" || decidedToken === "deny" || decidedToken === "revoke") {
@@ -527,6 +580,10 @@ function init(): void {
 
   if (rejectForm) {
     rejectForm.addEventListener("submit", (ev) => {
+      const reason = document.getElementById("reject-reason") as HTMLInputElement | null;
+      if (new TextEncoder().encode(reason?.value.trim() ?? "").length > MAX_REASON_BYTES) {
+        return stopSubmit(ev, "Reason must be at most 2,000 bytes. Shorten it and try again.", reason);
+      }
       if (settling || submitting || due()) {
         ev.preventDefault();
         return;

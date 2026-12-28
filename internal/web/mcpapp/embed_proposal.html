@@ -168,7 +168,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
       <button type="submit" class="primary" data-action="approve" {{.Button "approve"}}>Approve</button>
     </form>
   </div>
-  <details class="compact-more">
+  <details class="compact-more"{{if .Error}} open{{end}}>
     <summary>Add note</summary>
     <input id="reject-reason" class="reject-reason" name="reason" form="reject-form" type="text" placeholder="Optional reason if declining" aria-label="Optional reason">
   </details>

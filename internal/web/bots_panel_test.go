@@ -848,3 +848,120 @@ func TestReviewLookupFailure(t *testing.T) {
 	refresh("confirmed deletion", 1, 1)
 	refresh("after it", 0, 0)
 }
+
+// refusedPanel posts a decision that is refused with a way back, and returns the panel it goes back to.
+func (s *waitingCardSeeder) refusedPanel(t *testing.T, path, id, action, code string, form url.Values) string {
+	t.Helper()
+	form = maps.Clone(form)
+	form.Set("once", s.once[path+"/"+id+"/"+action])
+	form.Set("compact", "1")
+	rec := call(t, anon(s.Handler), "POST", "/embed/form/"+path+"/"+id+"/"+action, form.Encode(), opaqueForm, s.proofCookie(t))
+	to, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil || rec.Code != 303 || to.Query().Get("err") != code || to.Query().Has("decided") {
+		t.Fatalf("%s/%s: status %d, err %q, want a refusal with %q", path, action, rec.Code, to.Query().Get("err"), code)
+	}
+	for _, name := range []string{"reason", "note", "scopeValue"} {
+		if to.Query().Has(name) {
+			t.Errorf("%s/%s: the address has the reader's %s", path, action, name)
+		}
+	}
+	page := call(t, anon(s.Handler), "GET", to.RequestURI(), "", nil, s.proofCookie(t))
+	if page.Code != 200 {
+		t.Fatalf("the refused panel = %d", page.Code)
+	}
+	s.keepOnce(path, id, page.Body.String())
+	return page.Body.String()
+}
+
+// A panel's narrowing that contradicts itself grants nothing: a target with no kind of scope, and one
+// workflow, or a run of one, whose own box is off.
+func TestBotCardNarrowingConflicts(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	const path = "agent-tokens"
+	seeds, hedges := s.Workflow(t, "Seeds"), s.Workflow(t, "Hedges")
+	run := startRun(t, s.Handler, seeds, "Water the seeds")
+	ask := func(scope string) string {
+		return requestAgentToken(t, s.Handler, s.HostKey, `{`+scope+`,"actions":["input"],"ttl":"1h","reason":"Answer the garden runs"}`).ID
+	}
+	granted := func(id string) string {
+		return s.SQL(t, `SELECT status || ' ' || coalesce(scope, '') || ' ' || coalesce(scope_value, '') FROM agent_approval_tokens WHERE id=$1`, id)
+	}
+	all, both := `"scope":"all"`, `"scope":"workflows","workflows":["`+seeds+`","`+hedges+`"]`
+	for name, tc := range map[string]struct {
+		asked string
+		form  url.Values
+		fix   url.Values
+		want  string
+	}{
+		"a target with no kind": {all, url.Values{"scope": {""}, "scopeValue": {seeds}}, url.Values{"scope": {"workflow"}}, "workflow " + seeds},
+		"a workflow that is off": {both, url.Values{"workflowsShown": {"1"}, "workflows": {hedges}, "scope": {"workflow"}, "scopeValue": {seeds}},
+			url.Values{"workflows": {seeds, hedges}}, "workflow " + seeds},
+		"a run of one that is off": {both, url.Values{"workflowsShown": {"1"}, "workflows": {hedges}, "scope": {"run"}, "scopeValue": {run}},
+			url.Values{"workflows": {seeds}}, "run " + run},
+		"a workflow with every box off": {both, url.Values{"workflowsShown": {"1"}, "scope": {"workflow"}, "scopeValue": {hedges}},
+			url.Values{"workflows": {hedges}}, "workflow " + hedges},
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := ask(tc.asked)
+			_, form := s.reviewPanel(t, path, id)
+			form.Set("actionsShown", "1")
+			form.Set("actions", "input")
+			maps.Copy(form, tc.form)
+			page := s.refusedPanel(t, path, id, "approve", "narrowing", form)
+			if got := granted(id); got != "pending  " {
+				t.Fatalf("after the conflict: %q", got)
+			}
+			for _, want := range []string{"Nothing was approved. Your choices and note were reset", `<details class="compact-more" open>`} {
+				if !strings.Contains(page, want) {
+					t.Errorf("the refused panel lacks %q", want)
+				}
+			}
+			maps.Copy(form, tc.fix)
+			s.submitPanel(t, path, id, "approve", form, 303)
+			if got := granted(id); got != "approved "+tc.want {
+				t.Errorf("granted %q, want %q", got, tc.want)
+			}
+		})
+	}
+	// Turning a request down grants nothing, so it takes no notice of the narrowing.
+	id := ask(all)
+	_, form := s.reviewPanel(t, path, id)
+	form.Set("scopeValue", seeds)
+	s.submitPanel(t, path, id, "deny", form, 303)
+}
+
+// A decline that is refused says that its reason is gone, with the empty field in sight.
+func TestBotCardLongDeclineReason(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	const path = "workflow-proposals"
+	id := s.Card(t, "run", "short", "").ID
+	page, form := s.reviewPanel(t, path, id)
+	first := call(t, anon(s.Handler), "GET", page+"&compact=1", "", nil, s.proofCookie(t)).Body.String()
+	s.keepOnce(path, id, first)
+	if !strings.Contains(first, `<details class="compact-more">`) {
+		t.Error("the note is open before any refusal")
+	}
+	form.Set("reason", strings.Repeat("水", 700)) // 2,100 bytes
+	refused := s.refusedPanel(t, path, id, "reject", "decide_failed", form)
+	for _, want := range []string{"Nothing was recorded. Any note you typed was not kept: enter it again.", `<details class="compact-more" open>`} {
+		if !strings.Contains(refused, want) {
+			t.Errorf("the refused panel lacks %q", want)
+		}
+	}
+	if strings.Contains(refused, "水") {
+		t.Error("the refused panel repeats the reason")
+	}
+	state := func() string {
+		return s.SQL(t, `SELECT status || ' ' || length(coalesce(reject_reason, '')) FROM workflow_proposals WHERE id=$1`, id)
+	}
+	if got := state(); got != "pending 0" {
+		t.Fatalf("after the refusal: %q", got)
+	}
+	form.Set("reason", strings.Repeat("水", 666))
+	s.submitPanel(t, path, id, "reject", form, 303)
+	if got := state(); got != "rejected 666" {
+		t.Errorf("after the shorter reason: %q", got)
+	}
+}

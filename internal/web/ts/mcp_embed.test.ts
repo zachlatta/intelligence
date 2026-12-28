@@ -680,3 +680,155 @@ describe("a panel the card holds", () => {
     expect(posted).toContainEqual({ type: "intelligence:embed-activity", busy: false, dirty: "choices" });
   });
 });
+
+describe("a press the panel stops, with what the reader entered still there", () => {
+  const ORIGIN = "https://intel.example.test";
+
+  async function open(kind: string, body: string) {
+    dom = installDom({
+      url: `${ORIGIN}/embed/x/${PROPOSAL_ID}?token=b1.x&compact=1`,
+      html: `<body><div id="embed" class="panel compact" data-bots data-kind="${kind}" data-state="ready" data-proposal-id="${PROPOSAL_ID}" data-revision="1" data-version="same" data-token="b1.x">
+        <p id="err" class="error" role="alert"></p>${body}</div></body>`,
+    });
+    Object.defineProperty(window, "origin", { configurable: true, value: "null" });
+    Object.defineProperty(window.location, "ancestorOrigins", { value: ["null", window.location.origin] });
+    const posted: Array<Record<string, unknown>> = [];
+    Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: Record<string, unknown>) => posted.push(msg) } });
+    loadTSModule("mcp_embed.ts");
+    const sent: string[] = [];
+    document.querySelectorAll("form").forEach((form) => form.addEventListener("submit", (ev) => {
+      if (!ev.defaultPrevented) sent.push((ev as SubmitEvent).submitter?.dataset.action ?? "");
+      ev.preventDefault();
+    }));
+    await tick(420);
+    const field = (selector: string) => document.querySelector(selector) as unknown as HTMLInputElement;
+    return {
+      posted, sent, field,
+      enter(selector: string, value: string): void {
+        field(selector).value = value;
+        field(selector).dispatchEvent(new Event("input", { bubbles: true }));
+      },
+      tickBox(selector: string, on: boolean): void {
+        field(selector).checked = on;
+        field(selector).dispatchEvent(new Event("input", { bubbles: true }));
+      },
+      press: (action: string): void => document.querySelector<HTMLButtonElement>(`[data-action="${action}"]`)!.click(),
+      said: (): string => document.getElementById("err")!.textContent ?? "",
+      deferrals: (): number => posted.filter((m) => m.type === "intelligence:embed-not-now").length,
+    };
+  }
+
+  const SEEDS = "aaaaaaaa-0000-4000-8000-000000000001";
+  const HEDGES = "aaaaaaaa-0000-4000-8000-000000000002";
+  const narrowForm = (workflows: boolean): string => `
+    <form id="decide-form" method="dialog" data-post="/embed/form/agent-tokens/x/deny">
+      <button type="submit" data-action="deny" name="once" value="t1" disabled data-post="/embed/form/agent-tokens/x/deny">Not now</button>
+      <button type="submit" data-action="approve" name="once" value="t2" disabled data-post="/embed/form/agent-tokens/x/approve">Approve</button>
+      <details class="compact-more"><summary>Narrow or add note</summary>
+        ${workflows ? `<input type="checkbox" name="workflows" value="${SEEDS}" checked><input type="checkbox" name="workflows" value="${HEDGES}" checked>` : ""}
+        <select name="scope"><option value="" selected>As asked</option><option value="workflow">Narrow to One workflow</option><option value="run">Narrow to One run</option></select>
+        <input type="text" name="scopeValue"><input type="text" name="note">
+      </details></form>`;
+
+  test("a narrowing target with no kind of scope is not sent as asked", async () => {
+    const p = await open("agent_token", narrowForm(false));
+    p.enter("[name=scopeValue]", SEEDS);
+    p.enter("[name=note]", "Seeds only");
+    p.press("approve");
+    expect(p.sent).toEqual([]);
+    expect(p.said()).toContain("As asked");
+    expect([p.field("[name=scopeValue]").value, p.field("[name=note]").value]).toEqual([SEEDS, "Seeds only"]);
+    expect(document.querySelector("details")!.hasAttribute("open")).toBe(true);
+    expect(p.field("[data-action=approve]").disabled).toBe(false);
+    p.enter("[name=scope]", "workflow");
+    expect(p.said()).toBe("");
+    p.press("approve");
+    expect(p.sent).toEqual(["approve"]);
+    await tick();
+  });
+
+  test("one workflow whose box is off is not sent", async () => {
+    const p = await open("agent_token", narrowForm(true));
+    p.enter("[name=scope]", "workflow");
+    p.enter("[name=scopeValue]", ` ${SEEDS.toUpperCase()} `);
+    p.tickBox(`[value="${SEEDS}"]`, false);
+    p.press("approve");
+    expect(p.sent).toEqual([]);
+    expect(p.said()).toContain("not checked");
+    expect([p.field("[name=scope]").value, p.field(`[value="${SEEDS}"]`).checked, p.field(`[value="${HEDGES}"]`).checked]).toEqual(["workflow", false, true]);
+    p.tickBox(`[value="${SEEDS}"]`, true);
+    p.press("approve");
+    expect(p.sent).toEqual(["approve"]);
+    await tick();
+  });
+
+  test("a conflict in what would be granted does not stop Not now", async () => {
+    const p = await open("agent_token", narrowForm(false));
+    p.enter("[name=scopeValue]", SEEDS);
+    p.press("deny");
+    expect(p.sent).toEqual(["deny"]);
+    await tick();
+  });
+
+  const NOT_NOW = '<button type="button" data-action="not-now">Not now</button>';
+  for (const [layout, body] of [
+    ["a reply under Reply without approving", `
+      <form id="approve-form" method="dialog" data-post="/embed/form/x/approve"><input type="password" name="password">${NOT_NOW}
+        <button type="submit" data-action="approve" name="once" disabled>Approve</button></form>
+      <details class="reply-instead compact-more" open><form id="reply-form" method="dialog" data-post="/embed/form/x/reply"><textarea name="text"></textarea>
+        <button type="submit" data-action="reply" name="once" disabled>Send reply</button></form></details>`],
+    ["the note of a sign-off with secrets", `
+      <form id="decide-form" method="dialog" data-post="/embed/form/x/reply"><input type="password" name="secret:garden"><input type="password" name="password">${NOT_NOW}
+        <button type="submit" data-action="approve" name="once" disabled>Approve</button>
+        <details class="reply-instead compact-more" open><textarea name="text"></textarea></details></form>`],
+  ] as const) {
+    test("Not now on an untouched sign-off takes one tap: " + layout, async () => {
+      const p = await open("signoff", body);
+      p.press("not-now");
+      expect(p.deferrals()).toBe(1);
+      expect(p.said()).toBe("");
+    });
+
+    test("Not now does not discard " + layout + " without asking", async () => {
+      const p = await open("signoff", body);
+      const button = p.field("[data-action=not-now]");
+      p.enter("textarea", "Water tomorrow");
+      p.press("not-now");
+      p.press("not-now"); // the second of a double tap
+      expect(p.deferrals()).toBe(0);
+      expect(p.field("textarea").value).toBe("Water tomorrow");
+      expect(p.said()).toBe("You have unsaved text. Press again to discard it and leave for later, or keep editing.");
+      expect([button.disabled, button.textContent]).toEqual([true, "Discard draft"]);
+      await tick(420);
+      expect([button.disabled, p.deferrals()]).toEqual([false, 0]);
+      // Editing on takes the question back, so the next tap asks again.
+      p.enter("textarea", "Water on Friday");
+      expect([button.textContent, p.said()]).toEqual(["Not now", ""]);
+      p.press("not-now");
+      expect(p.deferrals()).toBe(0);
+      await tick(420);
+      p.press("not-now");
+      expect(p.deferrals()).toBe(1);
+      expect(p.sent).toEqual([]);
+      expect(JSON.stringify(p.posted)).not.toContain("Water");
+    });
+  }
+
+  test("a decline reason over 2,000 bytes stays to be shortened", async () => {
+    const p = await open("proposal", `
+      <form id="reject-form" method="dialog" data-post="/embed/form/x/reject"><button type="submit" data-action="reject" name="once" disabled>Not now</button></form>
+      <details class="compact-more"><summary>Add note</summary><input id="reject-reason" name="reason" form="reject-form" type="text"></details>`);
+    const long = "水".repeat(700); // 2,100 bytes in 700 characters
+    p.enter("#reject-reason", long);
+    p.press("reject");
+    expect(p.sent).toEqual([]);
+    expect(p.said()).toBe("Reason must be at most 2,000 bytes. Shorten it and try again.");
+    expect(p.field("#reject-reason").value === long).toBe(true);
+    expect(document.querySelector("details")!.hasAttribute("open")).toBe(true);
+    p.enter("#reject-reason", ` ${"水".repeat(666)}ab `); // 2,000 without the spaces around it
+    expect(p.said()).toBe("");
+    p.press("reject");
+    expect(p.sent).toEqual(["reject"]);
+    await tick();
+  });
+});
