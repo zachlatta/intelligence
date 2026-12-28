@@ -11,6 +11,7 @@
 //	intelligence runtime-image build, check and publish the V2 run container image (deploy/runtime)
 //	intelligence clean-transcripts find, and with --apply hide, the secrets in transcript entries stored before new ones were hidden
 //	intelligence vapid-keys generate a VAPID key pair and print VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT
+//	intelligence release-keys print the public keys that the merge queue's release settings take, derived from RELEASE_SIGNING_KEY
 //	intelligence version    print this binary's version
 package main
 
@@ -151,10 +152,12 @@ func main() {
 		os.Exit(fleet.CleanCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
 	case "vapid-keys":
 		err = runVAPIDKeys(os.Args[2:], os.Stdout)
+	case "release-keys":
+		err = runReleaseKeys(os.Args[2:], os.Getenv, os.Stdout)
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, runner, workflow, agent-token, bot, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, environment, clean-transcripts, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, runner, workflow, agent-token, bot, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, environment, clean-transcripts, vapid-keys, release-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -781,20 +784,28 @@ func serve(ctx context.Context) error {
 	timingDone := make(chan struct{})
 	go func() { timed.Run(timingCtx, timing.FlushEvery); close(timingDone) }()
 	defer func() { stopTiming(); <-timingDone }()
+	releases := serverReleaseConfig(os.Getenv, v)
+	if len(releases.missing) > 0 {
+		log.Printf("merge queue releases are not set up: %s", strings.Join(releases.missing, ", "))
+	}
+	if err := releases.addMembers(ctx, owner); err != nil {
+		return fmt.Errorf("release hosts: %w", err)
+	}
+	handler, waitReleases := web.NewServer(web.Config{Context: ctx, Version: v, DB: owner, Readonly: ro, BinDir: c.BinDir,
+		AssemblyAIKey: c.AssemblyAIKey, DictationKeyterms: c.DictationKeyterms, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmbedSigningKey: []byte(c.EmbedSigningKey), EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
+		OutlinerURL: c.OutlinerURL, PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
+		HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
+		BrokerEndpoints:          subbroker.DefaultEndpoints(os.Getenv),
+		WorkflowContainerRuntime: c.WorkflowContainerRuntime, BotReplyWords: c.BotReplyWords, HostMonitoringOrder: c.HostMonitoringOrder,
+		DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
+		DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
+		DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW, DevboxPDWIngest: c.DevboxPDWIngest,
+		GatewayDefaultCapTokens: c.GatewayDefaultCapTokens, RuntimeImagePublishers: c.RuntimeImagePublishers,
+		RunCheckpoints: c.RunCheckpoints, GitCredentials: gitCredentials(c.BrokerSocket),
+		SecretRequests: secretRequests(c.BrokerSocket), Releases: releases.config(c.BrokerSocket)})
 	srv := &http.Server{
-		Addr: addr(os.Getenv),
-		Handler: web.New(web.Config{Context: ctx, Version: v, DB: owner, Readonly: ro, BinDir: c.BinDir,
-			AssemblyAIKey: c.AssemblyAIKey, DictationKeyterms: c.DictationKeyterms, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmbedSigningKey: []byte(c.EmbedSigningKey), EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
-			OutlinerURL: c.OutlinerURL, PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
-			HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
-			BrokerEndpoints:          subbroker.DefaultEndpoints(os.Getenv),
-			WorkflowContainerRuntime: c.WorkflowContainerRuntime, BotReplyWords: c.BotReplyWords, HostMonitoringOrder: c.HostMonitoringOrder,
-			DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
-			DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
-			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW, DevboxPDWIngest: c.DevboxPDWIngest,
-			GatewayDefaultCapTokens: c.GatewayDefaultCapTokens, RuntimeImagePublishers: c.RuntimeImagePublishers,
-			RunCheckpoints: c.RunCheckpoints, GitCredentials: gitCredentials(c.BrokerSocket),
-			SecretRequests: secretRequests(c.BrokerSocket)}),
+		Addr:              addr(os.Getenv),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go pruneHosts(ctx, fleet.New(owner))
@@ -803,37 +814,61 @@ func serve(ctx context.Context) error {
 		return err
 	}
 	log.Printf("intelligence %s listening on %s; read-only SQL contract holds", v, srv.Addr)
-	err = serveUntil(ctx, srv, ln, 10*time.Second)
+	err = endReleases(serveUntil(ctx, srv, ln, 10*time.Second), 5*time.Second, waitReleases)
 	if c.DevboxReconciler != nil && ctx.Err() != nil && !c.DevboxReconciler.Drain(5*time.Second) {
 		log.Print("devbox: some provisioning did not hand over in time; the next server resumes it once its lease runs out")
 	}
 	return err
 }
 
+// errStillServing: the server stopped, and some requests or streams had not ended by its timeout.
+var errStillServing = errors.New("some requests or streams did not end in time")
+
+// endReleases waits for the work of releases, at most limit, after the server ended as served says. A
+// host's stream or a request that is still open can start more of that work at any time, so then there is
+// nothing to wait for: the process ends, and the next server goes on with each release from its row.
+func endReleases(served error, limit time.Duration, wait func(context.Context) error) error {
+	if errors.Is(served, errStillServing) {
+		log.Printf("shutdown: %v; not waiting for work on releases", served)
+		return nil
+	}
+	if served != nil {
+		return served
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	if wait(ctx) != nil {
+		log.Print("merge queue: some work on a release did not end in time; the next server goes on with it")
+	}
+	return nil
+}
+
 // serveUntil serves srv on ln until ctx ends (SIGTERM), then shuts it down within timeout. The
 // long-lived streams (browsers' event streams, hosts' WebSocket streams) end as shutdown starts,
 // so it waits only for ordinary requests in flight, and a deploy's `docker stop` takes about a
 // second, not the whole timeout. Hosts reconnect to the new server on their own; browsers'
-// EventSources do too.
+// EventSources do too. It returns nil only when every request and stream has ended, and else
+// errStillServing.
 func serveUntil(ctx context.Context, srv *http.Server, ln net.Listener, timeout time.Duration) error {
 	var open streams.Tracker
 	srv.Handler = open.Wrap(srv.Handler)
 	srv.RegisterOnShutdown(open.End)
-	drained := make(chan struct{})
+	drained := make(chan error, 1)
 	go func() {
-		defer close(drained)
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		_ = srv.Shutdown(shutdown)
+		err := srv.Shutdown(shutdown)
 		// Shutdown never waits for a hijacked connection: wait for the host streams to detach
-		_ = open.Wait(shutdown)
+		drained <- errors.Join(err, open.Wait(shutdown))
 	}()
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	// Serve returns as Shutdown starts; wait for open requests, so their timing is written
-	<-drained
+	if err := <-drained; err != nil {
+		return errors.Join(errStillServing, err)
+	}
 	return nil
 }
 
@@ -1203,6 +1238,7 @@ func runHost(ctx context.Context) error {
 		b.Watcher.QueuePlanner = &hostclient.QueuePlanner{Dir: filepath.Join(home, ".local", "state", "intelligence-merge-queue"),
 			BundleURL: hostclient.PlanBundleURL(nil, c.Server, b.Link.Keys.Key)}
 	}
+	members := hostclient.ReleaseMemberOptions{Dir: b.Watcher.WorkspaceDir}
 	// HOST_RUNNER=on: this host runs V2 run containers (run_container_* commands)
 	if c.Runner != nil {
 		cfg := c.Runner.managerConfig()
@@ -1222,7 +1258,19 @@ func runHost(ctx context.Context) error {
 		}
 		defer mgr.Close()
 		b.Watcher.RunContainers = mgr
+		members.Generation, members.Exec = mgr.Generation, mgr.Exec
 		log.Printf("run containers: on, state in %s, gateway %s", c.Runner.StateDir, c.Runner.GatewayURL)
+	}
+	// HOST_RELEASE_*: this host makes the merge queue's releases, or says how its runs' checkouts stand
+	getenv := withDevboxNames(os.Getenv)
+	if rel, err := hostReleaseConfig(getenv, c.Server); err != nil {
+		log.Printf("merge queue releases: off here: %v", err)
+	} else if rel != nil {
+		if b.Watcher.Train, err = rel.endpoint(ctx, c.Name, v, c.Server, b.Link.Keys.Key, members, getenv); err != nil {
+			log.Printf("merge queue releases: off here: %v", err)
+		} else {
+			log.Printf("merge queue releases: set up for %s (makes releases %v; %s)", rel.Target.Repo, rel.ServerKey != nil, runner.PlainChecksNotice)
+		}
 	}
 	log.Printf("intelligence host %s streaming as %s to %s (self-update %v)", v, c.Name, c.Server, b.Update != nil)
 	return b.Run(ctx)

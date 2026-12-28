@@ -2,12 +2,24 @@ package hostclient
 
 import (
 	"context"
+	"errors"
 	"log"
 	"slices"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/sandbox"
 )
+
+// WorkspaceDir is the folder of the Paseo workspace id, for ReleaseMember.
+func (w *Watcher) WorkspaceDir(_ context.Context, id string) (string, error) {
+	w.init()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ws, ok := w.workspaces[id]; ok && ws.Directory != "" {
+		return ws.Directory, nil
+	}
+	return "", errors.New("no such workspace here")
+}
 
 // RunWorkspaces are the Paseo workspaces that hold a workflow run's agents: the workspace of each
 // live agent labelled with its run (intelligence.run), and of each live agent started from one of

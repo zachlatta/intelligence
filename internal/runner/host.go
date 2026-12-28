@@ -1738,6 +1738,17 @@ func (m *Manager) Runs() []string {
 	return out
 }
 
+// Generation is that of the container run runID has here, false for none.
+func (m *Manager) Generation(runID string) (int, bool) {
+	r := m.get(runID)
+	if r == nil {
+		return 0, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.st.Generation, true
+}
+
 // startRenewal heartbeats the run's credential and renews it, and its gateway token, before they
 // end, and samples its container's CPU for the stall watchdog, until the run is detached.
 func (m *Manager) startRenewal(r *run) {

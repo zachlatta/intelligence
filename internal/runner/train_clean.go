@@ -51,7 +51,7 @@ func useCheckout(dir string) (func(), error) { return holdDir(dir, syscall.LOCK_
 // one that a command here uses, or a new one. What was sent, by lease, and the repository's own copies
 // always stay. Checkouts are put aside at once; the deleting goes on after Clean returns.
 func (h GitHubTrain) Clean(ctx context.Context, keep []string) error {
-	if !h.ready() {
+	if !h.bound() {
 		return errTrainRead
 	}
 	lock, err := os.OpenFile(filepath.Join(h.Dir, "clean.lock"), os.O_RDWR|os.O_CREATE, 0o600)
@@ -85,7 +85,7 @@ func (h GitHubTrain) Clean(ctx context.Context, keep []string) error {
 			if info.ModTime().After(newest[id]) {
 				newest[id] = info.ModTime()
 			}
-		case d.IsDir() && time.Since(info.ModTime()) > trainWorkGrace && slices.ContainsFunc([]string{"triage-", "incoming-", "inverse-", "guard-"},
+		case d.IsDir() && time.Since(info.ModTime()) > trainWorkGrace && slices.ContainsFunc([]string{"triage-", "incoming-", "inverse-", "guard-", "watch-"},
 			func(prefix string) bool { return strings.HasPrefix(name, prefix) }):
 			h.discard(name)
 		}

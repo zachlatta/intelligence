@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -29,6 +30,8 @@ type TrainService struct {
 	Check     func(context.Context, string, string) (TrainObservation, error)
 	testTLS   *tls.Config
 }
+
+const releasesPath = "/api/queue/releases/" // the server's routes for release hosts
 
 func (s *TrainService) ExecuteTrain(ctx context.Context, c Command, a TrainArgs) (TrainResult, error) {
 	var r TrainResult
@@ -97,14 +100,19 @@ func (s *TrainService) ExecuteTrain(ctx context.Context, c Command, a TrainArgs)
 		}
 		intent := runner.TrainGrant{Target: a.Target, CommandID: c.ID, Digest: a.Digest(), Epoch: a.Epoch, TrainID: a.TrainID,
 			Lease: a.Lease, Base: a.Build.Train.Base, Tip: a.Build.Train.Tip}
-		out, err := h.PushExact(ctx, intent, c.Attempt, *a.Build, *a.Proof, func(ctx context.Context) (runner.TrainGrant, error) {
+		relay := runner.TrainRelay{URL: strings.TrimRight(s.Server, "/") + releasesPath + c.ID + "/git", Key: s.Key}
+		out, err := h.PushExact(ctx, intent, c.Attempt, *a.Build, *a.Proof, relay, func(ctx context.Context) (runner.TrainGrant, string, error) {
 			var signed SignedTrainGrant
 			if s.post(ctx, c.ID+"/claim", TrainClaim{Digest: intent.Digest, Lease: a.Lease}, &signed) != nil ||
 				!a.MatchesGrant(c.ID, signed.Grant) || signed.Grant.Expires.After(c.ExpiresAt) ||
 				!ed25519.Verify(s.ServerKey, GrantBytes(signed.Grant), signed.Signature) {
-				return runner.TrainGrant{}, errTrain
+				return runner.TrainGrant{}, "", errTrain
 			}
-			return signed.Grant, nil
+			raw, err := json.Marshal(signed)
+			if err != nil {
+				return runner.TrainGrant{}, "", errTrain
+			}
+			return signed.Grant, base64.StdEncoding.EncodeToString(raw), nil
 		})
 		if err != nil {
 			return r, errTrain
@@ -188,7 +196,7 @@ func (s *TrainService) post(ctx context.Context, path string, value, out any) er
 	if err != nil {
 		return errTrain
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(s.Server, "/")+"/api/queue/releases/"+path, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(s.Server, "/")+releasesPath+path, bytes.NewReader(raw))
 	if err != nil || req.URL.User != nil || req.URL.Host == "" || req.URL.RawQuery != "" || req.URL.Fragment != "" {
 		return errTrain
 	}
@@ -214,7 +222,7 @@ func (s *TrainService) post(ctx context.Context, path string, value, out any) er
 
 func (s *TrainService) assemble(ctx context.Context, h *runner.GitHubTrain, command string, items []runner.PlanItem) (TrainResult, error) {
 	var r TrainResult
-	if h.Isolation == nil || h.Credentials == nil || !filepath.IsAbs(h.Dir) {
+	if h.Isolation == nil || !filepath.IsAbs(h.Dir) {
 		return r, errTrain
 	}
 	in, err := os.MkdirTemp(h.Dir, "incoming-")

@@ -365,18 +365,34 @@ type TrainEndpoint struct {
 	Target    runner.TrainTarget
 	ServerKey ed25519.PublicKey
 	Member    bool
+	// MemberKey, on a release host that has runs of its own, is what the server signs questions about
+	// their checkouts with. Nil: such a host answers none.
+	MemberKey ed25519.PublicKey
 	Executor  TrainExecutor
+}
+
+// keyFor is the key a must be signed with, nil when h does not answer such a command.
+func (h *TrainEndpoint) keyFor(a TrainArgs) ed25519.PublicKey {
+	key := h.ServerKey
+	if member := a.Inspect != nil && a.Inspect.Kind == "member"; member && !h.Member {
+		key = h.MemberKey
+	} else if member != h.Member {
+		key = nil
+	}
+	if len(key) != ed25519.PublicKeySize {
+		return nil
+	}
+	return key
 }
 
 func (w *Watcher) executeTrain(ctx context.Context, c Command, a TrainArgs) (CommandResult, error) {
 	h := w.Train
 	now := time.Now()
-	if h == nil || h.Executor == nil || h.Target != a.Target || len(h.ServerKey) != ed25519.PublicKeySize ||
+	if h == nil || h.Executor == nil || h.Target != a.Target || h.keyFor(a) == nil ||
 		c.Kind != MergeQueueReleaseKind || !runIDOK(c.ID) || c.Attempt < 1 || c.ServerTime.Before(c.CreatedAt) ||
 		c.ServerTime.After(now.Add(5*time.Second)) || now.Sub(c.ServerTime) > 15*time.Second ||
 		!now.Before(c.ExpiresAt) || c.ExpiresAt.Sub(c.CreatedAt) > a.Budget() ||
-		h.Member != (a.Inspect != nil && a.Inspect.Kind == "member") ||
-		!ed25519.Verify(h.ServerKey, a.SigningBytes(c), c.TrainSignature) {
+		!ed25519.Verify(h.keyFor(a), a.SigningBytes(c), c.TrainSignature) {
 		return CommandResult{}, errTrain
 	}
 	ctx, cancel := context.WithDeadline(ctx, c.ExpiresAt)

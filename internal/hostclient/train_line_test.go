@@ -3,11 +3,10 @@ package hostclient
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,12 +26,6 @@ func (l lineChecks) Run(_ context.Context, _ string, _ []string, c runner.GateCh
 		return runner.GateOutcome{}, l.err
 	}
 	return runner.GateOutcome{Name: c.Name, Run: c.Run, Result: runner.GatePass, Required: c.Required}, nil
-}
-
-type noPush struct{}
-
-func (noPush) Push(context.Context, runner.TrainGrant) (*runner.TrainSecret, error) {
-	return nil, errors.New("not in this test")
 }
 
 // TestTrainLineReachesTheServer: a host whose test line did not move says so from the check runner up to
@@ -90,14 +83,30 @@ func TestTrainLineReachesTheServer(t *testing.T) {
 	write(filepath.Join(dir, b.Checkout+".build"), []byte(runner.TrainDigest(b)))
 	write(filepath.Join(dir, b.Checkout+".proof"), []byte(runner.TrainDigest([]any{b, p})))
 
-	// The server lets each check of a triage start.
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"ok":true}`)) }))
-	t.Cleanup(srv.Close)
-	roots := x509.NewCertPool()
-	roots.AddCert(srv.Certificate())
-
 	target := runner.TrainTarget{Account: 1, GitHubRepoID: 7, Repo: repo, Host: "builder", Branch: "main", Lane: "shared", Version: "v1",
 		Authority: "pin", PolicyDigest: runner.TrainDigest(rules)}
+	// The server's word before each check of a triage, over TLS and with the host's own key.
+	triage := TrainArgs{Op: "triage", Target: target, Build: &b, Proof: &p}
+	steps, allowed := 0, true
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		steps++
+		var claim TrainClaim
+		body, err := io.ReadAll(r.Body)
+		if err != nil || json.Unmarshal(body, &claim) != nil || claim != (TrainClaim{Digest: triage.Digest()}) ||
+			r.Method != http.MethodPost || r.URL.Path != "/api/queue/releases/"+run+"/step" || r.Header.Get("Authorization") != "Bearer a-host-key" {
+			t.Errorf("the host asked %s %s with %s", r.Method, r.URL.Path, body)
+		}
+		if !allowed {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(TrainStep{OK: true})
+	}))
+	defer srv.Close()
+	service := func(checks runner.TrainIsolation) *TrainService {
+		return &TrainService{Git: &runner.GitHubTrain{Target: target, Dir: dir, Rules: rules, Isolation: checks}, Server: srv.URL,
+			Key: func(context.Context) (string, error) { return "a-host-key", nil }, testTLS: srv.Client().Transport.(*http.Transport).TLSClientConfig}
+	}
 	for _, tc := range []struct {
 		err            error
 		tested, triage string
@@ -106,8 +115,7 @@ func TestTrainLineReachesTheServer(t *testing.T) {
 		{runner.ErrTrainLine, "line", "line"},
 		{errors.New("the check runner broke"), "", ""},
 	} {
-		s := &TrainService{Server: srv.URL, Key: func(context.Context) (string, error) { return "key", nil }, testTLS: &tls.Config{RootCAs: roots},
-			Git: &runner.GitHubTrain{Target: target, Dir: dir, Identity: "writer", Rules: rules, Credentials: noPush{}, Isolation: lineChecks{tc.err}}}
+		s := service(lineChecks{tc.err})
 		if err := s.Git.CheckRange(t.Context(), b); err != nil {
 			t.Fatalf("the fixture is no release: %v", err)
 		}
@@ -116,12 +124,29 @@ func TestTrainLineReachesTheServer(t *testing.T) {
 			want string
 		}{
 			{TrainArgs{Op: "test", Target: target, Build: &b}, tc.tested},
-			{TrainArgs{Op: "triage", Target: target, Build: &b, Proof: &p}, tc.triage},
+			{triage, tc.triage},
 		} {
+			steps = 0
 			r, err := s.ExecuteTrain(t.Context(), Command{ID: run}, step.arg)
+			if want := map[string]int{"triage": 1}[step.arg.Op]; steps != want { // the first check already ends it
+				t.Errorf("%s asked the server %d times, want %d", step.arg.Op, steps, want)
+			}
 			if r.Failure != step.want || (err == nil) != (step.want != "") || r.Proof != nil || r.Triage != nil {
 				t.Errorf("%s with %v: %+v, %v", step.arg.Op, tc.err, r, err)
 			}
 		}
 	}
+
+	allowed, steps = false, 0
+	if r, err := service(noChecks{t}).ExecuteTrain(t.Context(), Command{ID: run}, triage); err == nil || r.Failure != "" || r.Triage != nil || steps != 1 {
+		t.Errorf("a triage that the server does not allow: %+v, %v, asked %d times", r, err, steps)
+	}
+}
+
+// noChecks fails the test when a check starts.
+type noChecks struct{ t *testing.T }
+
+func (n noChecks) Run(_ context.Context, _ string, _ []string, c runner.GateCheck) (runner.GateOutcome, error) {
+	n.t.Errorf("%s started without the server's word", c.Name)
+	return runner.GateOutcome{}, errors.New("not allowed")
 }

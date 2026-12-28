@@ -56,40 +56,19 @@ type TrainGrant struct {
 	Expires   time.Time   `json:"expires"`
 }
 
-// The issuer gives the login for one push. Reading the repository needs none.
-// The issuer must return a single-repository credential owned by the
-// caller. It must never be a workflow run's credential.
-type TrainCredentials interface {
-	Push(context.Context, TrainGrant) (*TrainSecret, error)
+// TrainRelay is where a host sends the one push it was granted: the server's own Git address for that
+// push command. The server hands it to the secret broker, which alone can write to the repository. A host
+// gets no login of the repository, for this or for anything else.
+type TrainRelay struct {
+	URL string                                // https://<server>/api/queue/releases/<command>/git
+	Key func(context.Context) (string, error) // the host's own key to the server
 }
 
-type TrainSecret struct {
-	Target   TrainTarget
-	Identity string
-	Scope    string
-	Expires  time.Time
-	Token    []byte
-}
+// ReleaseGrantHeader carries a push's grant, as the server signed it, on the host's requests to the relay.
+const ReleaseGrantHeader = "X-Intelligence-Release"
 
-func (TrainSecret) MarshalJSON() ([]byte, error) {
-	return nil, errors.New("release credentials cannot be serialized")
-}
-
-func (s *TrainSecret) Close() {
-	if s != nil {
-		clear(s.Token)
-		s.Token = nil
-	}
-}
-
-func (s *TrainSecret) valid(t TrainTarget, name, scope string) bool {
-	return s != nil && s.Target == t && s.Identity == name && s.Scope == scope &&
-		time.Now().Before(s.Expires) && time.Until(s.Expires) <= 15*time.Minute &&
-		len(s.Token) > 0 && len(s.Token) <= 4096 && !strings.ContainsAny(string(s.Token), "\r\n\x00 ")
-}
-
-// A real implementation must isolate processes, credentials, mounts and
-// network, and terminate descendants before it returns.
+// TrainIsolation runs a release's checks. It must end what they started before it returns. How far the
+// checks can reach is the implementation's: PlainTrainChecks has no wall around them.
 type TrainIsolation interface {
 	Run(context.Context, string, []string, GateCheck) (GateOutcome, error)
 }

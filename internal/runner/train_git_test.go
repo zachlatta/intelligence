@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -43,24 +42,33 @@ func (plainTrainChecks) Run(ctx context.Context, dir string, env []string, c Gat
 	return runCheck(ctx, env, dir, c), nil
 }
 
-type fixtureIssuer struct {
+// relayFixture is the public repository's address, which takes no login, and the server's relay, which
+// takes a push with the host's key and the signed grant.
+type relayFixture struct {
+	relay                   TrainRelay
 	reads, writes, receives atomic.Int32 // reads are the looks and fetches that reached the server
 	private                 atomic.Bool  // the server asks for a login to read
 	beforeWrite             func()
 	beforeRead              atomic.Pointer[func(n int32)] // the n-th read
 }
 
-func (f *fixtureIssuer) Push(_ context.Context, g TrainGrant) (*TrainSecret, error) {
+const (
+	fixtureHostKey = "synthetic-host-key"
+	fixtureGrant   = "synthetic-signed-grant"
+)
+
+// key is the host's own key to the server, asked for as a push starts.
+func (f *relayFixture) key(context.Context) (string, error) {
 	f.writes.Add(1)
 	if f.beforeWrite != nil {
 		f.beforeWrite()
 	}
-	return &TrainSecret{Target: g.Target, Identity: "writer", Scope: "write", Token: []byte("synthetic-write"), Expires: time.Now().Add(time.Minute)}, nil
+	return fixtureHostKey, nil
 }
 
-func localTrainService(t *testing.T, g *planRig, rules ReleaseRules, mode string) (GitHubTrain, *fixtureIssuer) {
+func localTrainService(t *testing.T, g *planRig, rules ReleaseRules, mode string) (GitHubTrain, *relayFixture) {
 	t.Helper()
-	f := new(fixtureIssuer)
+	f := new(relayFixture)
 	tip := g.remoteMain()
 	gitServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		service := r.URL.Query().Get("service")
@@ -94,7 +102,12 @@ func localTrainService(t *testing.T, g *planRig, rules ReleaseRules, mode string
 				<-r.Context().Done()
 				return
 			}
-		} else if _, token, ok := r.BasicAuth(); !ok || token != "synthetic-write" {
+		} else if !strings.HasPrefix(r.URL.Path, "/relay/git/") {
+			t.Error("a push went to the repository itself")
+			http.NotFound(w, r)
+			return
+		} else if len(r.Header.Values("Authorization")) != 1 || r.Header.Get("Authorization") != "Bearer "+fixtureHostKey ||
+			len(r.Header.Values(ReleaseGrantHeader)) != 1 || r.Header.Get(ReleaseGrantHeader) != fixtureGrant {
 			http.Error(w, "denied", http.StatusForbidden)
 			return
 		}
@@ -152,7 +165,8 @@ func localTrainService(t *testing.T, g *planRig, rules ReleaseRules, mode string
 		_, _ = w.Write(data)
 	}))
 	t.Cleanup(gitServer.Close)
-	h := GitHubTrain{Dir: t.TempDir(), Rules: rules, Credentials: f, Isolation: plainTrainChecks{}, Identity: "writer",
+	f.relay = TrainRelay{URL: gitServer.URL + "/relay/git", Key: f.key}
+	h := GitHubTrain{Dir: t.TempDir(), Rules: rules, Isolation: plainTrainChecks{},
 		Target:  TrainTarget{Account: 1, Repo: "github.com/acme/app", GitHubRepoID: 7, Host: "builder", Branch: "main", Lane: "shared", Version: "v1", Authority: "pin", PolicyDigest: TrainDigest(rules)},
 		testGit: gitServer.URL + "/acme/app.git", testCA: filepath.Join(t.TempDir(), "ca.pem")}
 	if err := os.Chmod(h.Dir, 0o700); err != nil {
@@ -169,8 +183,7 @@ func localTrainService(t *testing.T, g *planRig, rules ReleaseRules, mode string
 func TestTrainCurrent(t *testing.T) {
 	t.Parallel()
 	for mode, change := range map[string]func(*testing.T, *planRig, *GitHubTrain){
-		"green":     func(*testing.T, *planRig, *GitHubTrain) {},
-		"no issuer": func(_ *testing.T, _ *planRig, h *GitHubTrain) { h.Credentials, h.Identity = nil, "" },
+		"green": func(*testing.T, *planRig, *GitHubTrain) {},
 		"login around its folder": func(t *testing.T, _ *planRig, h *GitHubTrain) {
 			gitT(t, filepath.Dir(h.Dir), "init", "-q")
 			gitT(t, filepath.Dir(h.Dir), "config", "http.extraHeader", "Authorization: Basic eDp4")
@@ -212,7 +225,7 @@ func TestTrainCurrent(t *testing.T) {
 			}
 			got, err := h.Current(ctx)
 			switch mode {
-			case "green", "no issuer", "login around its folder":
+			case "green", "login around its folder":
 				if err != nil || got != tip {
 					t.Fatalf("the branch is at %s: got %q, %v", tip, got, err)
 				}
@@ -273,7 +286,7 @@ func TestTrainReadsSendNoLogin(t *testing.T) {
 }
 
 // TestTrainNeedsAuthorities: a host that can read still assembles nothing with no isolation, and pushes nothing
-// with no issuer.
+// with no relay.
 func TestTrainNeedsAuthorities(t *testing.T) {
 	t.Parallel()
 	g, local := releaseRig(t, "true")
@@ -283,16 +296,24 @@ func TestTrainNeedsAuthorities(t *testing.T) {
 	if _, _, err := open.Assemble(t.Context(), []PlanItem{{}}, local.Bundle); err == nil || f.reads.Load() != 0 {
 		t.Fatal("started with no isolation")
 	}
-	reader := h
-	reader.Credentials = nil
-	if !h.ready() || reader.ready() || !reader.bound() {
-		t.Fatal("a host with no issuer reads, and does not push")
+	g.signed("change", map[string]string{"one": "a"})
+	b, _, err := h.Assemble(t.Context(), g.items, local.Bundle)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := reader.PushExact(t.Context(), TrainGrant{Target: h.Target}, 1, TrainBuild{}, TrainProof{}, func(context.Context) (TrainGrant, error) {
-		t.Error("claimed a push with no issuer")
-		return TrainGrant{}, errTrainRead
-	}); err == nil {
-		t.Fatal("pushed with no issuer")
+	p, err := h.Test(t.Context(), b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := g.items[0].RunID
+	intent := TrainGrant{Target: h.Target, CommandID: id, Lease: id, TrainID: id, Epoch: id, Digest: TrainDigest(b), Base: b.Train.Base, Tip: b.Train.Tip}
+	for name, relay := range map[string]TrainRelay{"none": {}, "no key": {URL: f.relay.URL}, "not encrypted": {URL: "http://app.example.com/git", Key: f.key}} {
+		if _, err := h.PushExact(t.Context(), intent, 1, b, p, relay, func(context.Context) (TrainGrant, string, error) {
+			t.Errorf("%s: claimed a push", name)
+			return TrainGrant{}, "", errTrainRead
+		}); err == nil {
+			t.Errorf("%s: pushed", name)
+		}
 	}
 }
 
@@ -338,11 +359,8 @@ func TestTrainCheckoutOrigin(t *testing.T) {
 	if err != nil || run != g.items[1].RunID || code != "member" {
 		t.Fatalf("triage: %q %q %v", run, code, err)
 	}
-	if runs.Load() != tested+4 { // the tip, the base and each change
-		t.Fatalf("%d checks in triage", runs.Load()-tested)
-	}
-	if asked != 4 {
-		t.Fatalf("asked %d times before 4 checks", asked)
+	if runs.Load() != tested+4 || asked != 4 { // the tip, the base and each change
+		t.Fatalf("%d checks in triage, and %d questions whether one may start", runs.Load()-tested, asked)
 	}
 }
 
@@ -408,7 +426,7 @@ func TestTrainGuardProbe(t *testing.T) {
 
 func TestTrainHTTPSDelivery(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"green", "drop", "moved", "deleted", "refusal", "changed proof", "lost checkout", "dirty", "wrong rules", "damaged receipt"} {
+	for _, mode := range []string{"green", "drop", "moved", "deleted", "refusal", "changed proof", "lost checkout", "dirty", "wrong rules", "damaged receipt", "two headers"} {
 		t.Run(mode, func(t *testing.T) {
 			g, local := releaseRig(t, "test -f one")
 			g.signed("change", map[string]string{"one": "a"})
@@ -423,20 +441,23 @@ func TestTrainHTTPSDelivery(t *testing.T) {
 				t.Fatalf("proof: %v %v", err, p)
 			}
 			if f.writes.Load() != 0 {
-				t.Fatal("early write credential")
+				t.Fatal("asked for the key before the push")
 			}
 			intent := TrainGrant{Target: h.Target, CommandID: g.items[0].RunID, Lease: g.items[0].Bundle, TrainID: g.items[0].RunID, Epoch: g.items[0].Bundle, Digest: TrainDigest(b), Base: b.Train.Base, Tip: b.Train.Tip}
 			claims := 0
-			claim := func(context.Context) (TrainGrant, error) {
+			claim := func(context.Context) (TrainGrant, string, error) {
 				claims++
 				if mode == "refusal" {
-					return TrainGrant{}, errTrainRead
+					return TrainGrant{}, "", errTrainRead
 				}
 				got := intent
 				got.Expires = time.Now().Add(30 * time.Second)
-				return got, nil
+				if mode == "two headers" {
+					return got, fixtureGrant + "\nX-Other: 1", nil
+				}
+				return got, fixtureGrant, nil
 			}
-			if _, err := h.PushExact(ctx, intent, 2, b, p, claim); err == nil || claims != 0 {
+			if _, err := h.PushExact(ctx, intent, 2, b, p, f.relay, claim); err == nil || claims != 0 {
 				t.Fatal("replayed without receipt")
 			}
 			path := filepath.Join(h.Dir, b.Checkout)
@@ -467,7 +488,7 @@ func TestTrainHTTPSDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			gitT(t, h.local().repo(), "tag", "unrelated", b.Train.Tip)
-			receipt, err := h.PushExact(ctx, intent, 1, b, p, claim)
+			receipt, err := h.PushExact(ctx, intent, 1, b, p, f.relay, claim)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -484,6 +505,10 @@ func TestTrainHTTPSDelivery(t *testing.T) {
 				if f.receives.Load() != 0 || receipt.Result == "sent" {
 					t.Fatal("guard accepted a changed ref")
 				}
+			case "two headers":
+				if f.receives.Load() != 0 || receipt.Result != "unsent" {
+					t.Fatal("sent a grant that is not one header")
+				}
 			default:
 				if f.writes.Load() != 0 || f.receives.Load() != 0 || g.remoteMain() != intent.Base {
 					t.Fatal("write without a valid approval")
@@ -494,7 +519,7 @@ func TestTrainHTTPSDelivery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			again, err := h.PushExact(ctx, intent, 2, b, p, claim)
+			again, err := h.PushExact(ctx, intent, 2, b, p, f.relay, claim)
 			if (mode == "damaged receipt") != (err != nil) || err == nil && again != receipt || claims > 1 || f.writes.Load() > 1 || f.receives.Load() > 1 {
 				t.Fatal("unsafe redelivery")
 			}
@@ -503,8 +528,7 @@ func TestTrainHTTPSDelivery(t *testing.T) {
 					return err
 				}
 				data, err := os.ReadFile(path)
-				const token = "synthetic-write"
-				if strings.Contains(string(data), token) || strings.Contains(string(data), base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))) {
+				if strings.Contains(string(data), fixtureHostKey) || strings.Contains(string(data), fixtureGrant) {
 					t.Error("credential persisted")
 				}
 				return err

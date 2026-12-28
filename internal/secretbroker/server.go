@@ -2,6 +2,8 @@ package secretbroker
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -20,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/db"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/sshaccess"
 )
@@ -36,7 +39,10 @@ type Config struct {
 	Vault       *VaultConfig  // BROKER_VAULTWARDEN_*: the static engine; nil when none is set
 	GitHub      *GitHubConfig // BROKER_GITHUB_*: the github_app engine; nil when no App is set
 	PDW         *PDWConfig    // BROKER_PDW_URL: the pdw engine; nil when unset
-	SweepEvery  time.Duration
+	// Release is BROKER_RELEASE_*: the release engine, less its key and its state, which Open gives it;
+	// nil when none is set. Its App is one of its own, never BROKER_GITHUB_APP_ID.
+	Release    *ReleaseConfig
+	SweepEvery time.Duration
 }
 
 // ParseConfig reads the broker's environment and flags (fs.Args() are the rest).
@@ -90,7 +96,68 @@ func ParseConfig(fs *flag.FlagSet, args []string, getenv func(string) string) (C
 		}
 		c.PDW = &PDWConfig{URL: u}
 	}
-	return c, nil
+	var err error
+	c.Release, err = parseReleaseConfig(getenv, g.AppID)
+	return c, err
+}
+
+// parseReleaseConfig reads BROKER_RELEASE_*: all of it, or nil when none is set.
+func parseReleaseConfig(getenv func(string) string, otherApp string) (*ReleaseConfig, error) {
+	set, missing := 0, []string{}
+	get := func(name string) string {
+		v := strings.TrimSpace(getenv(name))
+		if v == "" {
+			missing = append(missing, name)
+		} else {
+			set++
+		}
+		return v
+	}
+	c := ReleaseConfig{AppID: get("BROKER_RELEASE_APP_ID"), OtherAppID: otherApp, Repo: get("BROKER_RELEASE_REPO"), Branch: get("BROKER_RELEASE_BRANCH")}
+	account, keys := get("BROKER_RELEASE_ACCOUNT"), get("BROKER_RELEASE_HOST_KEYS")
+	if set == 0 {
+		return nil, nil
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("the release engine needs all of its settings: %s not set", strings.Join(missing, ", "))
+	}
+	var err error
+	if c.Account, err = strconv.ParseInt(account, 10, 64); err != nil {
+		return nil, errors.New("BROKER_RELEASE_ACCOUNT must be the account's number")
+	}
+	if c.HostKeys, err = ParseReleaseHostKeys(keys); err != nil {
+		return nil, fmt.Errorf("BROKER_RELEASE_HOST_KEYS: %w", err)
+	}
+	check := c
+	check.Key = func(context.Context) (Value, error) { return Value{}, ErrNotFound }
+	check.State = func(context.Context, string) (ReleaseState, error) { return ReleaseState{}, ErrNotFound }
+	if _, err := NewReleaseEngine(check); err != nil {
+		return nil, fmt.Errorf("BROKER_RELEASE_*: %w", err)
+	}
+	return &c, nil
+}
+
+// ParseReleaseHostKeys reads host=<public key in base64>, by comma (intelligence release-keys prints it).
+func ParseReleaseHostKeys(raw string) (map[string]ed25519.PublicKey, error) {
+	keys := map[string]ed25519.PublicKey{}
+	for _, part := range strings.Split(raw, ",") {
+		if part = strings.TrimSpace(part); part == "" {
+			continue
+		}
+		host, value, _ := strings.Cut(part, "=")
+		key, err := base64.StdEncoding.DecodeString(value)
+		if err != nil || len(key) != ed25519.PublicKeySize || !hostclient.ValidName(host) {
+			return nil, errors.New("want <host>=<Ed25519 public key in base64>, by comma")
+		}
+		if keys[host] != nil {
+			return nil, fmt.Errorf("host %s is named twice", host)
+		}
+		keys[host] = key
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("no host is named")
+	}
+	return keys, nil
 }
 
 // Run is `intelligence secret-broker`: with no subcommand (or serve) it serves on its socket until
@@ -158,6 +225,11 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 	} else {
 		engine += "; no pdw engine (BROKER_PDW_URL unset)"
 	}
+	if c.Release != nil {
+		engine += "; release engine for App " + c.Release.AppID
+	} else {
+		engine += "; no release engine (BROKER_RELEASE_APP_ID unset)"
+	}
 	log.Printf("intelligence secret-broker %s listening on %s; %s", version, c.Socket, engine)
 	sweep, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
@@ -202,6 +274,14 @@ func Open(ctx context.Context, c Config) (*Broker, func(), error) {
 	}
 	if c.PDW != nil {
 		b.PDW = NewPDWEngine(*c.PDW)
+	}
+	if c.Release != nil {
+		r := *c.Release
+		r.Key, r.State = b.ReleaseKey(r.Account), ReleaseStates(p, r.Account, r.Repo, r.Branch)
+		if b.Release, err = NewReleaseEngine(r); err != nil {
+			p.Close()
+			return nil, nil, err
+		}
 	}
 	return b, p.Close, nil
 }
@@ -291,6 +371,7 @@ type errorJSON struct {
 //	POST /v1/github/proxy      GitHubProxyRequest → a read or land token, for the gateway's /git/ route
 //	POST /v1/pdw      PDWRequest → the run's PDW child token, for the gateway's /pdw/ route
 //	POST /v1/ssh      SSHRequest → one SSH session's key and certificate, for the gateway's /ssh/ route
+//	POST /v1/release/push, /v1/release/check and /v1/release/branch (ReleaseEngine.Handler)
 //
 // A refusal is 401 (credential), 403 (policy), 202 with approval_id (waiting for approval), 503
 // (engine not configured) or 502 (PDW's issuer failed).
@@ -379,6 +460,7 @@ func Handler(b *Broker, version string) http.Handler {
 			CredentialID: s.CredentialID, Addr: s.Addr, Login: s.Login, HostKeys: s.HostKeys, Command: s.Command, Pinned: s.Pinned, ExpiresAt: s.ExpiresAt,
 			PrivateKey: string(key), Certificate: s.Key.CertificateLine()})
 	})
+	mux.Handle("POST /v1/release/", b.Release.Handler()) // no engine: every answer is not_configured
 	return mux
 }
 

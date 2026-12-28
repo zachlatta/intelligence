@@ -60,12 +60,13 @@ func (e *PendingError) Error() string {
 
 // Broker hands catalog secrets to runs. DB connects as the broker's role.
 type Broker struct {
-	DB     *pgxpool.Pool
-	Static Engine         // the static (Vaultwarden) engine; nil: not configured
-	GitHub *GitHubApp     // the github_app engine; nil: not configured
-	PDW    *PDWEngine     // the pdw engine (per-run PDW child tokens); nil: not configured
-	Box    *secretbox.Box // BROKER_SEALING_KEY: seals the broker's upstream roots
-	Now    func() time.Time
+	DB      *pgxpool.Pool
+	Static  Engine         // the static (Vaultwarden) engine; nil: not configured
+	GitHub  *GitHubApp     // the github_app engine; nil: not configured
+	PDW     *PDWEngine     // the pdw engine (per-run PDW child tokens); nil: not configured
+	Release *ReleaseEngine // makes the merge queue's release pushes; nil: not configured
+	Box     *secretbox.Box // BROKER_SEALING_KEY: seals the broker's upstream roots
+	Now     func() time.Time
 	// Version is reported with its capabilities in secret_broker_status (ReportStatus).
 	Version string
 

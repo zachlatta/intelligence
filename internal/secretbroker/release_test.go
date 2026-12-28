@@ -693,7 +693,7 @@ func TestReleaseLeaseStaysUsed(t *testing.T) {
 	g := newReleaseRig(t)
 	g.advance(0)
 	g.state.LeaseUntil = g.now().Add(5 * time.Hour)
-	g.onPush = func(w http.ResponseWriter) bool { http.Error(w, "upstream-secret-detail", 502); return true }
+	g.onPush = func(w http.ResponseWriter) bool { http.Error(w, "upstream-secret-detail", http.StatusBadGateway); return true }
 	body := g.body()
 	if r := g.push(g.sign(g.grant()), body); r.Outcome != ReleaseUnknown {
 		t.Fatalf("%+v", r)
@@ -1466,7 +1466,7 @@ func TestReleaseUnknownResult(t *testing.T) {
 			g.onPush = func(http.ResponseWriter) bool { panic(http.ErrAbortHandler) }
 		},
 		"server error": func(g *releaseRig) {
-			g.onPush = func(w http.ResponseWriter) bool { http.Error(w, "upstream-secret-detail", 502); return true }
+			g.onPush = func(w http.ResponseWriter) bool { http.Error(w, "upstream-secret-detail", http.StatusBadGateway); return true }
 		},
 		"no report": func(g *releaseRig) {
 			g.onPush = func(w http.ResponseWriter) bool { _, _ = io.WriteString(w, "0000"); return true }

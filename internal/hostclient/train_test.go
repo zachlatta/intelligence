@@ -136,3 +136,34 @@ func TestTrainSignedInspection(t *testing.T) {
 		t.Fatalf("signed inspection failed: %v", err)
 	}
 }
+
+// TestTrainEndpointRoles: a release host that also has runs takes each kind of command only with that
+// kind's own key, and a host with runs alone takes no release command at all.
+func TestTrainEndpointRoles(t *testing.T) {
+	t.Parallel()
+	server, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	question := TrainArgs{Op: "inspect", Inspect: &TrainInspection{Kind: "member"}}
+	current := TrainArgs{Op: "inspect", Inspect: &TrainInspection{Kind: "current"}}
+	push := TrainArgs{Op: "push"}
+	for name, c := range map[string]struct {
+		end                     TrainEndpoint
+		question, current, push ed25519.PublicKey
+	}{
+		"release host":           {TrainEndpoint{ServerKey: server}, nil, server, server},
+		"release host with runs": {TrainEndpoint{ServerKey: server, MemberKey: member}, member, server, server},
+		"host with runs":         {TrainEndpoint{ServerKey: member, Member: true}, member, nil, nil},
+		"no keys":                {TrainEndpoint{}, nil, nil, nil},
+		"half a key":             {TrainEndpoint{ServerKey: server[:16], MemberKey: member[:16]}, nil, nil, nil},
+	} {
+		if !bytes.Equal(c.end.keyFor(question), c.question) || !bytes.Equal(c.end.keyFor(current), c.current) || !bytes.Equal(c.end.keyFor(push), c.push) {
+			t.Errorf("%s: takes a command with the wrong key", name)
+		}
+	}
+}

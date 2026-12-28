@@ -36,20 +36,14 @@ func TestTrainStreamIsolation(t *testing.T) {
 func TestTrainRoutesStayPrivate(t *testing.T) {
 	t.Parallel()
 	g := newQueueRig(t)
-	a := g.h.(*testServer).srv
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/queue/releases/{command}/claim", a.hostWrite(a.claimTrain))
-	mux.HandleFunc("POST /api/queue/releases/{command}/bundles/{bundle}", a.hostWrite(a.releaseBundle))
 	for _, suffix := range []string{"claim", "bundles/bundle"} {
-		for _, h := range []http.Handler{g.h, mux} {
-			req := httptest.NewRequest(http.MethodPost, "/api/queue/releases/command/"+suffix, strings.NewReader("{}"))
-			req.Header.Set("Authorization", "Bearer "+keyOf(t, g.h, "host-1"))
-			req.Header.Set("Content-Type", "application/json")
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, req)
-			if w.Code != http.StatusNotFound {
-				t.Fatalf("%s returned %d", suffix, w.Code)
-			}
+		req := httptest.NewRequest(http.MethodPost, "/api/queue/releases/command/"+suffix, strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+keyOf(t, g.h, "host-1"))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		g.h.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("%s returned %d", suffix, w.Code)
 		}
 	}
 }

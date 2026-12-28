@@ -115,9 +115,11 @@ func stream(a *app) http.HandlerFunc {
 		}
 		retryReport := make(chan struct{})
 		var sign trainSign
-		if r.TLS != nil && a.wf != nil {
+		signs := a.signsReleases(r)
+		if a.wf != nil && signs {
 			sign = a.wf.SignTrain
 		}
+		defer a.releaseStreams.attach(id, signs)()
 		go func() {
 			defer cancel()
 			if err := sendCommands(ctx, cfg, reg, changes, conn, host, id, devboxKeys, private, devboxChanged, replaced, retryReport, sign); err != nil && ctx.Err() == nil {

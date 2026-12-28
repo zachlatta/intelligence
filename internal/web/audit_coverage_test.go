@@ -334,6 +334,12 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/workflow-runs/{id}/change-bundle":                   {ExemptReason: "a run's own host hands over the commits its ask (a workflow_run_events row) shows; repo_change_bundles keeps each"},
 	"POST /api/workflow-runs/{id}/change-bundle/{bundle}/complete": {ExemptReason: "the end of that upload, kept in repo_change_bundles"},
 	"POST /api/queue/plans/{command}/bundles/{bundle}":             {ExemptReason: "reads: a short-lived URL for a bundle that a plan asked of this host names"},
+	"POST /api/queue/check-login":                                  {Trail: "audit_events"},
+	"POST /api/queue/trains/{id}/resolve":                          {Trail: "audit_events"},
+	"POST /api/queue/releases/{command}/claim":                     {Trail: "audit_events"},
+	"POST /api/queue/releases/{command}/git/git-receive-pack":      {Trail: "audit_events"},
+	"POST /api/queue/releases/{command}/step":                      {ExemptReason: "reads: whether the next check of a triage may still start; it grants nothing"},
+	"POST /api/queue/releases/{command}/bundles/{bundle}":          {ExemptReason: "reads: a short-lived URL for a bundle that a release asked of this host names"},
 }
 
 type discoveredRoute struct {

@@ -3,7 +3,6 @@ package runner
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -16,15 +15,13 @@ import (
 
 var errTrainRead = errors.New("release evidence unavailable")
 
-// Only a separately provisioned service can supply the identity that pushes
-// and the isolation boundary. The normal runner has neither. Reading the
-// repository takes no identity.
+// GitHubTrain makes the releases of one repository on this host. It has no login to the repository, which
+// is public: it reads without one, and pushes through the server (TrainRelay).
 type GitHubTrain struct {
-	Target        TrainTarget
-	Dir, Identity string
-	Rules         ReleaseRules
-	Credentials   TrainCredentials
-	Isolation     TrainIsolation
+	Target    TrainTarget
+	Dir       string
+	Rules     ReleaseRules
+	Isolation TrainIsolation
 	// Before asks the server right before each check of a triage. An error starts none, and without it
 	// no triage runs.
 	Before func(context.Context) error
@@ -43,11 +40,6 @@ func (h GitHubTrain) bound() bool {
 	return err == nil && info != nil && info.IsDir() && info.Mode().Perm()&0o077 == 0 && filepath.IsAbs(h.Dir) &&
 		h.Target.Valid() && h.Target.Branch == h.Rules.Branch && h.Target.Lane == h.Rules.Lane &&
 		TrainDigest(h.Rules) == h.Target.PolicyDigest
-}
-
-// ready says whether h is bound and can also push.
-func (h GitHubTrain) ready() bool {
-	return h.bound() && h.Credentials != nil && trainName.MatchString(h.Identity)
 }
 
 func (h GitHubTrain) remote() string {
@@ -72,14 +64,11 @@ func (b *trainBuffer) Write(p []byte) (int, error) {
 
 // Headers are scoped to one URL and one transport process. Never return
 // stderr, an exec error, a response body, or the command's environment.
-// With no secret the request has no login, and git has nowhere to find one:
-// its home is new and empty (no .netrc), and what a repository's own
-// configuration says of headers, helpers and cookies is put aside.
-// With no dir, git runs in that home, outside any repository.
-func (h GitHubTrain) transport(ctx context.Context, secret *TrainSecret, dir, hooks string, args ...string) (string, error) {
-	if secret != nil && !time.Now().Before(secret.Expires) {
-		return "", errTrainRead
-	}
+// With no headers of the caller's the request has no login, and git has
+// nowhere to find one: its home is new and empty (no .netrc), and what a
+// repository's own configuration says of headers, helpers and cookies is put
+// aside. With no dir, git runs in that home, outside any repository.
+func (h GitHubTrain) transport(ctx context.Context, url string, login []string, dir, hooks string, args ...string) (string, error) {
 	if hooks == "" {
 		hooks = "/dev/null"
 	}
@@ -92,17 +81,12 @@ func (h GitHubTrain) transport(ctx context.Context, secret *TrainSecret, dir, ho
 		dir = home
 	}
 	// An empty header ends the list that a repository's configuration began.
-	headers := []string{"", "Connection: close"}
-	if secret != nil {
-		auth := append([]byte("x-access-token:"), secret.Token...)
-		headers = append(headers, "Authorization: Basic "+base64.StdEncoding.EncodeToString(auth))
-		clear(auth)
-	}
+	headers := append([]string{"", "Connection: close"}, login...)
 	// The ceiling stops git from using h.Dir, or a folder above it, as the repository.
 	env := append(trainCheckEnv(), "HOME="+home, "GIT_CEILING_DIRECTORIES="+h.Dir, "GIT_ALLOW_PROTOCOL=https",
 		fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(headers)))
 	for i, header := range headers {
-		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=http.%s.extraHeader", i, h.remote()), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, header))
+		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=http.%s.extraHeader", i, url), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, header))
 	}
 	defer func() { clear(headers); clear(env) }()
 	if h.testCA != "" {
@@ -135,7 +119,7 @@ func (h GitHubTrain) read(ctx context.Context, dir string, args ...string) (stri
 	if !h.bound() {
 		return "", errTrainRead
 	}
-	return h.transport(ctx, nil, dir, "", args...)
+	return h.transport(ctx, h.remote(), nil, dir, "", args...)
 }
 
 // Current is the branch's commit now, when it is the repository's default branch. It does not read the

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
@@ -40,8 +42,9 @@ type ReleaseStatus struct {
 // ReleaseSetup is what the server's own settings say of releases, beside what BindReleases was given.
 type ReleaseSetup struct {
 	Missing []string // the names of settings that are not there, or not right
-	// Unsigned: no connection counts as encrypted, so no host is sent a release command.
-	Unsigned bool
+	// Signs says whether release commands are signed on host's connection of now. They are not on one that
+	// does not count as encrypted, and then the host is sent none. Nil: nobody knows, and /queue is silent.
+	Signs func(ctx context.Context, host string) (bool, error)
 	// RulesDiffer says whether the repository's release.json is known to be other than the server's
 	// rules. Nil: it is not known.
 	RulesDiffer func(ctx context.Context, repo string) bool
@@ -94,18 +97,29 @@ func (e *Engine) ReleaseStatus(ctx context.Context, account int64, repo string) 
 	if e.SecretBox == nil {
 		need("no_sealing_key", NeedSetup, "The server has no key to seal a confirmation with.")
 	}
-	if e.ReleaseSetup.Unsigned {
-		need("proxy", NeedSetup, "No connection to a release host counts as encrypted, so no command is signed.")
-	}
-	online := false
+	// One host must be both: online with this version, and on a connection that its commands are signed for.
+	online, signs := false, false
 	for _, host := range a.hosts() {
 		on, _ := a.on(host)
-		if online, err = e.trainOnline(ctx, e.p, k, on); err != nil {
+		up, err := e.trainOnline(ctx, e.p, k, on)
+		if err != nil {
 			return out, err
 		}
-		if online {
+		if !up {
+			continue
+		}
+		online, signs = true, true
+		if e.ReleaseSetup.Signs != nil {
+			if signs, err = e.ReleaseSetup.Signs(ctx, host); err != nil {
+				return out, err
+			}
+		}
+		if signs {
 			break
 		}
+	}
+	if online && !signs {
+		need("proxy", NeedSetup, "No connection to a release host counts as encrypted, so no command is signed.")
 	}
 	if !online {
 		need("no_host", NeedSetup, "No release host is online with this version.")
@@ -162,11 +176,16 @@ func (e *Engine) SaveReleaseCheck(ctx context.Context, a QueueActor, repo string
 	if err != nil {
 		return err
 	}
-	tag, err := e.p.Exec(ctx, `UPDATE repo_queue_settings SET land_check = $3, land_checked_at = $4 WHERE account_id = $1 AND repo = $2`, a.Account, repo, data, e.Now())
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET land_check = $3, land_checked_at = $4 WHERE account_id = $1 AND repo = $2`, a.Account, repo, data, e.Now())
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return e.auditRelease(ctx, tx, queueRepo{a.Account, repo}, "merge_queue.check_login", map[string]any{"ok": c.OK, "release_result_code": c.Code})
+	})
 }
 
 // readyToLand refuses to turn releases of k on while something is missing that only its owner can see to.

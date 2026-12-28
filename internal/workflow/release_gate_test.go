@@ -668,14 +668,21 @@ func TestReleaseStatus(t *testing.T) {
 	g.exec("UPDATE repo_queue_settings SET mode='shadow',file_mode='shadow'")
 	g.exec("UPDATE hosts SET client_version='old'")
 	e := g.engine()
-	e.SecretBox, e.ReleaseSetup = nil, ReleaseSetup{Missing: []string{"X"}, Unsigned: true, RulesDiffer: func(context.Context, string) bool { return true }}
-	if got, _ := codes(e); got != "server_setup no_sealing_key proxy no_host file_mode rules_differ check_login confirm" {
+	e.SecretBox, e.ReleaseSetup = nil, ReleaseSetup{Missing: []string{"X"}, RulesDiffer: func(context.Context, string) bool { return true }}
+	if got, _ := codes(e); got != "server_setup no_sealing_key no_host file_mode rules_differ check_login confirm" {
 		t.Fatalf("all: %s", got)
 	}
 	g.exec("UPDATE repo_queue_settings SET file_mode='land'")
 	g.exec("UPDATE hosts SET client_version='current'")
 	e = g.engine()
 	g.checked(e, secretbroker.ReleaseAppCheck{Reason: "The release App's key is missing."})
+	for _, signs := range []bool{false, true} {
+		e.ReleaseSetup.Signs = func(context.Context, string) (bool, error) { return signs, nil }
+		if got, _ := codes(e); strings.Contains(got, "proxy") == signs || strings.Contains(got, "no_host") {
+			t.Fatalf("commands are signed %v: %s", signs, got)
+		}
+	}
+	e.ReleaseSetup.Signs = nil
 	if got, s := codes(e); got != "login confirm" || s.Needs[0].Text != "The release App's key is missing." {
 		t.Fatalf("a bad login: %s %+v", got, s)
 	}

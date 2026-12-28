@@ -161,6 +161,8 @@ type Config struct {
 	// BotInterval is how often the bot engine runs a pass on its own (bot.Tick when 0); it also
 	// runs one as soon as a message is posted or one of its host commands finishes.
 	BotInterval time.Duration
+	// Releases sets the server up for the merge queue's releases (RELEASE_*); its zero value makes none.
+	Releases ReleaseConfig
 }
 
 type app struct {
@@ -188,6 +190,9 @@ type app struct {
 	botEngine        *bot.Engine    // runs bots' turns and routines (internal/bot/engine.go)
 	refusals         *audit.RefusalLimiter
 	waits            *pageWaits // what browsers waiting for a page wait for (page_loads)
+
+	releases       *workflow.ReleaseSettings // what the engine is bound to; nil: this server makes no releases
+	releaseStreams releaseStreams            // the streams here that release commands are signed on
 
 	needsLooks func(every time.Duration) <-chan time.Time // the Needs you list's clock in tests; nil: a time.Ticker
 }
@@ -240,6 +245,13 @@ var indexTmpl = template.Must(template.Must(template.New("index").Funcs(localFun
 // New returns the app's HTTP handler.
 func New(cfg Config) http.Handler {
 	return newHandler(cfg, true)
+}
+
+// NewServer is New, and what waits for the work of releases once cfg.Context has ended. Call that after
+// the hosts' streams have ended too: a host's last message can start more of it.
+func NewServer(cfg Config) (http.Handler, func(context.Context) error) {
+	h, a := newHandlerApp(cfg, true)
+	return h, a.wf.WaitReleases
 }
 
 // newHandler can leave workers to a synchronous test driver. New always starts them.
@@ -318,6 +330,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		a.wf.Bundles = cfg.RunCheckpoints // signed changes for the merge queue go where checkpoints go
 	}
 	a.wf.Logf = cfg.AdmissionLogf
+	a.bindReleases(cfg) // before any request or background work
 	a.schedules = &schedule.Service{DB: cfg.DB, Engine: a.wf, Now: cfg.Now, Started: a.kickQueue}
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
 	a.runCreds = &runcreds.Store{DB: cfg.DB, Now: cfg.Now, DefaultCapTokens: cfg.GatewayDefaultCapTokens}
@@ -610,6 +623,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.secretBrokerRoutes(mux)
 	a.settingsRoutes(mux)
 	a.mergeQueueRoutes(mux)
+	a.releaseRoutes(mux)
 	a.pdwSettingsRoutes(mux)
 	a.proxySecretRoutes(mux)
 	a.sshAccessRoutes(mux)

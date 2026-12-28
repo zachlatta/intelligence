@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -74,7 +75,7 @@ func (h GitHubTrain) matches(b TrainBuild, suffix string, value any) bool {
 }
 
 func (h GitHubTrain) CheckRange(ctx context.Context, b TrainBuild) error {
-	if !h.ready() {
+	if !h.bound() {
 		return errTrainRead
 	}
 	if b.Host != h.Target.Host || b.Remote != h.Target.Repo || TrainDigest(b.Rules) != h.Target.PolicyDigest {
@@ -136,6 +137,26 @@ func (h GitHubTrain) detached(ctx context.Context, path, base, head string) (fun
 		}
 	}
 	return unlock, nil
+}
+
+// WatchCheckout is a checkout of the release head for one command that looks at its deployment, and the
+// function that removes it.
+func (h GitHubTrain) WatchCheckout(ctx context.Context, head string) (string, func(), error) {
+	if !h.bound() || !shaRE.MatchString(head) {
+		return "", nil, errTrainRead
+	}
+	dir, err := os.MkdirTemp(h.Dir, "watch-")
+	if err != nil {
+		return "", nil, errTrainRead
+	}
+	remove := func() { _ = os.RemoveAll(dir) }
+	path := filepath.Join(dir, "checkout")
+	unlock, err := h.detached(ctx, path, head, head)
+	if err != nil {
+		remove()
+		return "", nil, err
+	}
+	return path, func() { unlock(); remove() }, nil
 }
 
 func (h GitHubTrain) clean(ctx context.Context, path, head string) bool {
@@ -267,8 +288,9 @@ func (r TrainPushReceipt) Valid(t TrainTarget, id, lease, request string) bool {
 
 // Mark the lease durably before requesting authority. A missing record on
 // redelivery, or any unfinished record, leaves the outcome unknown.
-func (h GitHubTrain) PushExact(ctx context.Context, intent TrainGrant, attempt int, b TrainBuild, p TrainProof, claim func(context.Context) (TrainGrant, error)) (TrainPushReceipt, error) {
-	if !h.ready() || h.Isolation == nil || claim == nil || attempt < 1 || !runIDRE.MatchString(intent.Lease) ||
+// claim returns the grant, and the grant with its signature as ReleaseGrantHeader has it.
+func (h GitHubTrain) PushExact(ctx context.Context, intent TrainGrant, attempt int, b TrainBuild, p TrainProof, relay TrainRelay, claim func(context.Context) (TrainGrant, string, error)) (TrainPushReceipt, error) {
+	if !h.bound() || h.Isolation == nil || claim == nil || relay.Key == nil || !strings.HasPrefix(relay.URL, "https://") || attempt < 1 || !runIDRE.MatchString(intent.Lease) ||
 		!runIDRE.MatchString(intent.CommandID) || !runIDRE.MatchString(intent.TrainID) || !runIDRE.MatchString(intent.Epoch) ||
 		!trainHash.MatchString(intent.Digest) || intent.Target != h.Target || intent.Base != b.Train.Base || intent.Tip != b.Train.Tip {
 		return TrainPushReceipt{}, errTrainRead
@@ -296,12 +318,12 @@ func (h GitHubTrain) PushExact(ctx context.Context, intent TrainGrant, attempt i
 		defer held()
 	}
 	if valid() {
-		g, err := claim(ctx)
+		g, signed, err := claim(ctx)
 		intent.Expires = g.Expires
 		if err != nil || intent != g || !time.Now().Before(g.Expires) || time.Until(g.Expires) > 45*time.Second {
 			r.Result = "unknown"
 		} else if valid() {
-			r.Result = h.send(ctx, g)
+			r.Result = h.send(ctx, g, signed, relay)
 		}
 	}
 	r.Digest = r.checksum()
@@ -312,7 +334,18 @@ func (h GitHubTrain) PushExact(ctx context.Context, intent TrainGrant, attempt i
 	return r, nil
 }
 
-func (h GitHubTrain) send(ctx context.Context, g TrainGrant) string {
+// trainPostBuffer is above the largest push that the broker takes, so that git sends a push in one request.
+// For one that does not fit, git first sends an empty push, and the broker refuses that.
+const trainPostBuffer = 64 << 20
+
+// headerValue says whether v fits on one header line: a line break in it would make another header.
+func headerValue(v string) bool {
+	return v != "" && len(v) <= 8<<10 && !strings.ContainsFunc(v, func(r rune) bool { return r <= ' ' || r > '~' })
+}
+
+// send makes the push that g grants, through the relay. "sent" and "unsent" are certain. A push that the
+// relay refused is "unknown" too: an earlier one for the same lease may have gone through.
+func (h GitHubTrain) send(ctx context.Context, g TrainGrant, signed string, relay TrainRelay) string {
 	ctx, cancel := context.WithDeadline(ctx, g.Expires)
 	defer cancel()
 	if tip, err := h.Current(ctx); err != nil || tip != g.Base {
@@ -331,13 +364,8 @@ func (h GitHubTrain) send(ctx context.Context, g TrainGrant) string {
 	if os.WriteFile(hook, []byte(guard), 0o500) != nil || !probeTrainGuard(ctx, hook, g.Tip, dst, g.Base) {
 		return "unsent"
 	}
-	s, err := h.Credentials.Push(ctx, g)
-	if err != nil || s == nil {
-		s.Close()
-		return "unsent"
-	}
-	defer s.Close()
-	if !s.valid(h.Target, h.Identity, "write") || ctx.Err() != nil {
+	key, err := relay.Key(ctx)
+	if err != nil || !headerValue(key) || !headerValue(signed) || ctx.Err() != nil {
 		return "unsent"
 	}
 	info, err := os.Lstat(hook)
@@ -347,7 +375,8 @@ func (h GitHubTrain) send(ctx context.Context, g TrainGrant) string {
 	if data, err := os.ReadFile(hook); err != nil || string(data) != guard {
 		return "unsent"
 	}
-	out, err := h.transport(ctx, s, h.local().repo(), dir, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "--", h.remote(), g.Tip+":"+dst)
+	out, err := h.transport(ctx, relay.URL, []string{"Authorization: Bearer " + key, ReleaseGrantHeader + ": " + signed}, h.local().repo(), dir,
+		"-c", fmt.Sprintf("http.postBuffer=%d", trainPostBuffer), "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "--", relay.URL, g.Tip+":"+dst)
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if err == nil && len(lines) == 3 && strings.HasPrefix(lines[0], "To ") && strings.HasPrefix(lines[1], " \t"+g.Tip+":"+dst+"\t") && lines[2] == "Done" {
 		return "sent"
@@ -356,7 +385,7 @@ func (h GitHubTrain) send(ctx context.Context, g TrainGrant) string {
 }
 
 // Git can skip a non-executable hook even when its mode bits look right.
-// Exercise both outcomes before requesting a write credential.
+// Exercise both outcomes before sending anything.
 func probeTrainGuard(ctx context.Context, hook, tip, dst, base string) bool {
 	run := func(old string) error {
 		input := tip + " " + tip + " " + dst + " " + old + "\n"

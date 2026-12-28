@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -79,5 +80,71 @@ func TestServeUntilReturnsPromptlyWithStreamsOpen(t *testing.T) {
 	case <-hostDetached:
 	default:
 		t.Error("the server returned before the host stream's handler did")
+	}
+}
+
+// A host's stream that does not end by the shutdown's timeout can still start work on a release: the server
+// says so, and that work is not waited for as if nothing could add to it.
+func TestReleasesAreWaitedForOnlyAfterTheStreams(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		holds bool
+		waits int
+	}{"the stream ends": {false, 1}, "the stream stays open past the timeout": {true, 0}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ended, let := make(chan struct{}), make(chan struct{})
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(ended)
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				<-r.Context().Done()
+				if c.holds {
+					<-let
+				}
+			})}
+			ctx, sigterm := context.WithCancel(t.Context())
+			defer sigterm()
+			served := make(chan error, 1)
+			go func() { served <- serveUntil(ctx, srv, ln, 200*time.Millisecond) }()
+			conn, _, err := websocket.Dial(t.Context(), "ws://"+ln.Addr().String(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.CloseNow()
+			sigterm()
+			err = <-served
+			if errors.Is(err, errStillServing) != c.holds {
+				t.Fatalf("serveUntil says %v", err)
+			}
+			waits := 0
+			if err := endReleases(err, time.Second, func(context.Context) error {
+				waits++
+				select {
+				case <-ended:
+				default:
+					t.Error("waited for releases while a stream was open")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if waits != c.waits {
+				t.Fatalf("waited for releases %d times", waits)
+			}
+			close(let)
+			<-ended
+		})
+	}
+	broken := errors.New("the listener broke")
+	if err := endReleases(broken, time.Second, func(context.Context) error { t.Error("waited"); return nil }); !errors.Is(err, broken) {
+		t.Fatalf("lost the server's own error: %v", err)
 	}
 }

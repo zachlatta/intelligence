@@ -533,6 +533,12 @@ func (e *Engine) authorizeTrain(ctx context.Context, k queueRepo, a trainAuthori
 		if err != nil || tag.RowsAffected() != 1 {
 			return errNoObservation
 		}
+		if a.signer != nil {
+			if err := e.auditRelease(ctx, tx, k, "merge_queue.push_grant", map[string]any{"host": a.host.Name, "train": t.ID, "command": t.Command,
+				"base": t.Build.Train.Base, "tip": t.Build.Train.Tip}); err != nil {
+				return err
+			}
+		}
 		send = t
 		return t.step(ctx, tx, "pushing", "send authorized, recovery must observe the remote", e.Now())
 	})

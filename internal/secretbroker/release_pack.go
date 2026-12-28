@@ -297,7 +297,7 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 	for len(delta) > 0 {
 		op := delta[0]
 		delta = delta[1:]
-		part := delta
+		var part []byte
 		if op&0x80 != 0 { // copy from base: which bytes of the offset and size follow
 			var v [7]uint32
 			for i := range v {
