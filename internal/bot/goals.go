@@ -1268,9 +1268,9 @@ func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account i
 				g.ID[:8], g.Title, g.MaxRounds, threadURL(b, g.ThreadID), chatDuringGoal(b))
 		}
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-		VALUES ($1, $2, $3, 'bot', 'bot', 'goal-command', $4, $5)`,
-		account, b.ID, thread, reply, now.Add(time.Millisecond)); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at, asked_message_id)
+		VALUES ($1, $2, $3, 'bot', 'bot', 'goal-command', $4, $5, $6)`,
+		account, b.ID, thread, reply, now.Add(time.Millisecond), userMsg.ID); err != nil {
 		return Message{}, true, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, thread, now.Add(time.Millisecond)); err != nil {

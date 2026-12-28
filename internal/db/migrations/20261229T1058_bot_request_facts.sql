@@ -1,0 +1,630 @@
+-- Supply either the question (facts and silent ends) or the turn
+-- (outcomes). Bind it inside each branch before combining the links.
+CREATE FUNCTION public.bot_request_turn_links(question bigint, work_turn uuid)
+RETURNS TABLE (asked_message_id bigint, turn_id uuid, asked_at timestamptz, work_from timestamptz)
+LANGUAGE sql STABLE SECURITY INVOKER AS $$
+-- queueRetryTx moves the user messages, leaving launches on the
+-- previous attempt. For a turn lookup find their current locations.
+-- For a question lookup keep the direct message index probes.
+WITH RECURSIVE attempts(id, depth) AS (
+    SELECT work_turn::uuid, 0 WHERE work_turn IS NOT NULL
+    UNION ALL
+    SELECT r.id, a.depth+1 FROM attempts a JOIN bot_turns r ON r.retry_of_turn_id=a.id
+    WHERE a.depth<64
+), messages AS (
+    SELECT id AS asked, turn_id, created_at, steered_at, steer_command_id
+    FROM bot_messages WHERE role='user' AND origin_class='owner' AND
+        (id=question OR turn_id=ANY(CASE WHEN work_turn IS NOT NULL THEN ARRAY(SELECT id FROM attempts) END))
+    UNION ALL
+    SELECT asked_message_id, turn_id, created_at, steered_at, steer_command_id
+    FROM bot_messages WHERE role='user' AND asked_message_id IS NOT NULL AND
+        (asked_message_id=question OR turn_id=ANY(CASE WHEN work_turn IS NOT NULL THEN ARRAY(SELECT id FROM attempts) END))
+    UNION ALL
+    SELECT copy_of_message_id, turn_id, created_at, steered_at, steer_command_id
+    FROM bot_messages WHERE copy_of_message_id IS NOT NULL AND
+        (copy_of_message_id=question OR turn_id=ANY(CASE WHEN work_turn IS NOT NULL THEN ARRAY(SELECT id FROM attempts) END))
+), arrivals(asked, turn_id, sent, arrived, depth) AS (
+    SELECT asked, turn_id, created_at,
+           CASE WHEN steer_command_id IS NOT NULL AND steered_at IS NULL THEN 'infinity'::timestamptz
+                ELSE greatest(created_at, steered_at) END, 0
+    FROM messages WHERE turn_id IS NOT NULL
+    UNION ALL
+    -- Only messages already present when the retry was queued can
+    -- belong to its parent. Keep the original delivery time on every hop.
+    SELECT a.asked, r.retry_of_turn_id, a.sent, a.arrived, a.depth+1
+    FROM arrivals a CROSS JOIN LATERAL (
+        SELECT retry_of_turn_id FROM bot_turns
+        WHERE id=a.turn_id AND retry_of_turn_id IS NOT NULL AND a.sent<=created_at
+        OFFSET 0
+    ) r
+    WHERE a.depth<64 AND a.turn_id IS DISTINCT FROM work_turn
+)
+SELECT m.id, l.turn_id, m.created_at, greatest(m.created_at, l.arrived, l.turn_at)
+FROM (
+    -- A later hand-on cannot move the first arrival forward. A changed
+    -- asked id cannot backdate an explicit delivery to the turn start.
+    SELECT x.asked, x.turn_id, max(x.turn_at) AS turn_at, min(x.arrived) AS arrived
+    FROM (
+        SELECT asked, turn_id, NULL::timestamptz AS turn_at, arrived
+        FROM arrivals WHERE work_turn IS NULL OR turn_id=work_turn
+        UNION ALL
+        SELECT asked_message_id, id, created_at, NULL
+        FROM bot_turns WHERE (asked_message_id=question OR id=work_turn) AND asked_message_id IS NOT NULL
+    ) x
+    GROUP BY x.asked, x.turn_id
+) l JOIN bot_messages m ON m.id=l.asked
+WHERE (question IS NULL OR m.id=question)
+  AND m.role='user' AND m.origin_class='owner' AND m.copy_of_message_id IS NULL
+-- Keep the lookup local to this question or turn on either path.
+OFFSET 0;
+$$;
+
+-- Before the goal trigger, the opening of a new goal thread was
+-- created at the same instant as the thread and the goal. Only its
+-- first message can be the opening. Never infer a link from its text.
+CREATE VIEW bot_request_goal_openings WITH (security_invoker = true) AS
+SELECT g.id AS goal_id, g.asked_message_id, m.id AS message_id
+FROM bot_goals g JOIN bot_threads h ON h.id=g.thread_id AND h.bot_id=g.bot_id
+JOIN bot_messages m ON m.thread_id=h.id AND m.bot_id=g.bot_id
+WHERE g.created_by='owner' AND NOT h.is_default AND h.created_at=g.created_at
+  AND m.created_at=g.created_at AND m.author=h.created_by AND m.role='user' AND m.origin_class='owner'
+  AND m.turn_id IS NULL AND m.copy_of_message_id IS NULL
+  AND NOT EXISTS (SELECT 1 FROM bot_messages earlier WHERE earlier.thread_id=h.id AND earlier.id<m.id);
+
+-- Decide over a set of questions. The historical fill and the engine
+-- use this same query. Only an owner stop enables exact repeat matching.
+-- Filter before materializing any work. Supplying another account's
+-- message id cannot bypass the caller's row policies.
+-- Lists need current endings and schedule proofs, but never the
+-- last three engine fields. A NULL aggregate skips the body entirely.
+CREATE FUNCTION public.bot_request_facts_for(request_ids bigint[], include_recovery boolean DEFAULT true)
+RETURNS TABLE (
+    asked_message_id bigint, decision text, ended_by_kind text, ended_by_id text, ended_at timestamptz,
+    carrier_bot_id uuid, waiting_on text, run_id uuid, goal_id uuid, routine_id uuid,
+    owner_stopped_at timestamptz, repeat_id bigint, set_for_later_at timestamptz, set_by_message_id bigint,
+    later_routine boolean, last_turn_id uuid, had_job boolean, untold_run_ids uuid[]
+) LANGUAGE sql STABLE STRICT SECURITY INVOKER AS $$
+WITH questions AS MATERIALIZED (
+    SELECT asked_message_id AS id, historical FROM bot_requests WHERE state = 'open' AND asked_message_id = ANY(request_ids)
+), q AS MATERIALIZED (
+    SELECT m.id, m.account_id, m.bot_id, m.thread_id, m.turn_id, m.goal_id, m.created_at, m.steered_at,
+           b.owner_main, b.deleted_at, questions.historical
+    FROM questions JOIN bot_messages m USING (id) JOIN bots b ON b.id = m.bot_id
+), links AS MATERIALIZED (
+    SELECT q.id AS asked, l.turn_id, l.work_from
+    FROM q CROSS JOIN LATERAL public.bot_request_turn_links(q.id,NULL) l
+), turns AS MATERIALIZED (
+    -- A host can still report a provider failure after an early Done.
+    SELECT l.asked, l.work_from, t.id, t.bot_id,
+           CASE WHEN t.status='succeeded' AND t.settled_at IS NULL
+                     OR l.work_from='infinity' AND t.finished_at IS NOT NULL
+                THEN 'settling' ELSE t.status END AS status,
+           t.goal_id, t.finished_at, t.dismissed_at, t.canceled_by, t.from_owner,
+           t.created_at, t.agent_id, t.asked_message_id, t.kind, t.routine_id, t.lane_id, t.outcome, t.replied, t.created_by,
+           EXISTS (SELECT 1 FROM bot_routines r WHERE r.id=t.routine_id AND r.run_at IS NULL) AS recurring
+    FROM links l JOIN bot_turns t ON t.id = l.turn_id
+), joined AS MATERIALIZED (
+    -- The join and its delivery have the same lifetime as the wait in
+    -- tellQuestionJoins. A ready answer returned at join time never waited.
+    SELECT t.asked, t.bot_id, j.id, j.told_at FROM turns t
+    JOIN bot_owner_post_joins j ON j.turn_id=t.id AND j.joined_at>=t.work_from
+    WHERE j.told_at IS NULL OR j.told_at>j.joined_at
+), dismissals AS MATERIALIZED (
+    SELECT asked,id,dismissed_at FROM turns WHERE dismissed_at IS NOT NULL
+), goals AS MATERIALIZED (
+    SELECT x.asked, g.id, g.bot_id, g.status, g.updated_at, g.completed_at,
+           cancel.created_at AS canceled_at, cancel.by_owner
+    FROM (
+        SELECT q.id AS asked, g.id FROM q JOIN bot_goals g ON g.asked_message_id = q.id
+        UNION SELECT q.id, o.goal_id FROM q JOIN bot_request_goal_openings o ON o.message_id=q.id
+            WHERE q.historical AND o.asked_message_id IS NULL
+        UNION SELECT q.id, q.goal_id FROM q WHERE q.goal_id IS NOT NULL
+        UNION SELECT q.id, m.goal_id FROM q JOIN bot_messages m ON m.copy_of_message_id=q.id WHERE m.goal_id IS NOT NULL
+    ) x JOIN bot_goals g ON g.id = x.id
+    -- Settling an in-flight round advances updated_at after cancellation.
+    -- Use the same event for the time and the caller. Archives have none.
+    LEFT JOIN LATERAL (
+        SELECT e.created_at, e.caller->>'kind'='browser' AS by_owner
+        FROM bot_goal_events e WHERE g.status='canceled' AND e.goal_id=g.id AND e.kind='canceled'
+        ORDER BY e.id DESC LIMIT 1
+    ) cancel ON true
+), promises AS MATERIALIZED (
+    SELECT f.asked_message_id AS asked, f.bot_id, f.turn_id, f.promise_message_id, f.closed_at
+    FROM q JOIN bot_followups f ON f.asked_message_id = q.id
+), candidates AS MATERIALIZED (
+    -- asking_bot can return a turn via the filing agent, a named
+    -- bot turn, or an owner post. Preselect that superset, then let
+    -- asking_bot resolve precedence, identity and timing as usual.
+    SELECT p.account_id,p.id,p.status,p.owner_bot_id,p.started_run_id,p.proposer,
+           p.filed_by_agent_id,p.proposed_by,p.created_at
+    FROM workflow_proposals p
+    -- Coarse index bound only. Apply each message's own bound after
+    -- resolving the filing turn, even when several messages share it.
+    WHERE p.created_at >= (SELECT min(created_at) FROM q)
+      AND (p.status = 'pending' AND p.expires_at > now() OR p.started_run_id IS NOT NULL)
+      AND (p.filed_by_agent_id IN (SELECT agent_id FROM turns WHERE agent_id<>'')
+        OR p.proposed_by IN (SELECT agent_id FROM turns WHERE agent_id<>'')
+        OR substring(lower(p.proposed_by) FROM '^\s*bot[/:].*?([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})')::uuid IN (SELECT id FROM turns)
+        OR p.id IN (SELECT o.request_id FROM turns t JOIN bot_owner_posts o ON o.turn_id=t.id WHERE o.request_id IS NOT NULL))
+), resolved AS MATERIALIZED (
+    -- Resolve once, then join the linked turns once for all proposals.
+    SELECT p.status, p.started_run_id, p.created_at, k.turn_id
+    FROM candidates p CROSS JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
+        CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END,
+        p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) k
+), proposals AS MATERIALIZED (
+    SELECT t.asked, p.status, p.started_run_id, t.bot_id
+    FROM resolved p JOIN turns t ON t.id=p.turn_id AND t.work_from <= p.created_at
+), agent_launches AS MATERIALIZED (
+    -- Resolve the historical agent fallback only for a use that
+    -- actually matches an agent in this batch.
+    SELECT t.asked,t.id,t.bot_id,u.account_id,u.run_id,u.agent_id,u.at
+    FROM turns t JOIN agent_approval_token_uses u ON u.agent_id=t.agent_id
+    WHERE u.bot_turn_id IS NULL AND t.agent_id<>'' AND u.allowed AND u.action='launch'
+      AND t.work_from <= u.at
+), launches AS (
+    SELECT t.asked,u.run_id,t.bot_id FROM turns t JOIN agent_approval_token_uses u ON u.bot_turn_id=t.id
+    WHERE u.allowed AND u.action='launch' AND t.work_from <= u.at
+    UNION
+    SELECT u.asked,u.run_id,u.bot_id FROM agent_launches u
+    WHERE u.id = (SELECT a.id FROM bot_turns a
+        WHERE a.account_id = u.account_id AND a.agent_id <> '' AND a.agent_id = u.agent_id AND a.created_at <= u.at
+        ORDER BY a.created_at DESC,a.id LIMIT 1)
+    UNION SELECT asked, started_run_id, bot_id FROM proposals WHERE started_run_id IS NOT NULL
+), runs AS MATERIALIZED (
+    SELECT l.*, r.status, r.finished_at, r.owner_bot_id,
+           r.status = 'canceled' AND coalesce((SELECT e.caller->>'kind' = 'browser'
+               FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'cancel' ORDER BY e.id DESC LIMIT 1), false) AS by_owner
+    -- Only probe the runs actually launched. A large estimate for
+    -- asking_bot must not turn an empty launch list into a full hash.
+    FROM launches l CROSS JOIN LATERAL (
+        SELECT id,status,finished_at,owner_bot_id FROM workflow_runs WHERE id=l.run_id OFFSET 0
+    ) r
+), deliveries AS MATERIALIZED (
+    -- Check each delivery key once for the whole batch, not a new
+    -- anti-join against the outcomes table for every question.
+    SELECT r.asked, r.run_id, r.bot_id, r.finished_at, r.by_owner
+    FROM runs r JOIN q ON q.id=r.asked AND NOT q.historical
+    WHERE r.finished_at IS NOT NULL AND (include_recovery OR r.finished_at>now()-interval '2 minutes')
+      -- An owner cancellation goes to the owning bot. Without one
+      -- only the launcher's OwnerMain outcome path can receive it.
+      -- A pause can end. An archive retires news from before restoration.
+      AND (NOT r.by_owner OR EXISTS (
+          SELECT 1 FROM bots b WHERE b.id=coalesce(r.owner_bot_id,r.bot_id)
+            AND (r.owner_bot_id IS NOT NULL OR b.owner_main) AND b.deleted_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM bot_archives v WHERE v.bot_id=b.id AND v.restored_at>=r.finished_at)))
+      AND NOT EXISTS (SELECT 1 FROM bot_run_outcomes o WHERE o.run_id=r.run_id)
+      AND NOT EXISTS (SELECT 1 FROM bot_run_wakes z WHERE z.run_id=r.run_id AND z.kind='ended'
+          AND z.event_id=(extract(epoch FROM r.finished_at)*1000000)::bigint
+          AND (r.by_owner OR z.bot_id=r.bot_id))
+), stops AS MATERIALIZED (
+    SELECT asked, min(at) AS first_stop, max(at) AS stopped_at FROM (
+        SELECT asked, finished_at AS at FROM turns
+        WHERE status='canceled' AND canceled_by LIKE 'account:%'
+        UNION ALL SELECT asked, finished_at FROM runs WHERE by_owner
+        UNION ALL SELECT asked, canceled_at FROM goals WHERE by_owner
+    ) stopped GROUP BY asked
+), repeats AS MATERIALIZED (
+    -- Attachment references live in the body, so exact comparison keeps
+    -- them. An attachment alone supplies no text to compare.
+    SELECT q.id AS asked, x.id, x.created_at FROM stops s JOIN q ON q.id=s.asked
+    JOIN bot_messages original ON original.id=q.id
+    CROSS JOIN LATERAL (
+        SELECT m.id,m.created_at FROM bot_messages m
+        WHERE m.thread_id=q.thread_id AND m.id>q.id AND m.created_at>=s.first_stop
+          AND m.account_id=q.account_id AND m.bot_id=q.bot_id
+          AND m.role='user' AND m.origin_class='owner' AND m.copy_of_message_id IS NULL
+          AND (m.created_at>s.first_stop OR q.turn_id IS NULL OR m.turn_id IS DISTINCT FROM q.turn_id)
+          AND btrim(m.body) COLLATE "C" = btrim(original.body) COLLATE "C"
+        ORDER BY m.id LIMIT 1
+    ) x
+    WHERE regexp_replace(original.body, '\[attachment:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\]', '', 'g') ~ '[^[:space:]]'
+), checks AS MATERIALIZED (
+    -- Match by question before consulting firing history. Both waiting
+    -- and the result proof need this same set of one-time routines.
+    SELECT r.asked_message_id AS asked,r.id,r.bot_id,r.created_at,r.run_at,r.status,r.updated_at,r.created_by,
+           r.gate_command<>'' AS gated
+    FROM q JOIN bot_routines r ON r.asked_message_id=q.id WHERE r.run_at IS NOT NULL
+), gates AS MATERIALIZED (
+    -- FireDue marks a one-time schedule ended before the gate replies.
+    -- Only the quiet verdict for this slot, returned on time, is proof.
+    SELECT r.id, r.run_at+interval '1 hour' AS deadline, f.id AS firing,
+           CASE WHEN f.status='gate_skipped' AND c.finished_at<=r.run_at+interval '1 hour'
+                THEN c.finished_at END AS quiet_at
+    FROM checks r LEFT JOIN LATERAL (
+        -- A refused gate can be retried at a later slot. The original
+        -- run_at still sets the deadline. Ignore manual and older slots.
+        SELECT id,status,gate_command_id FROM bot_routine_firings
+        WHERE routine_id=r.id AND kind='scheduled' AND slot>=r.run_at
+        ORDER BY at DESC,id DESC LIMIT 1
+    ) f ON true
+    LEFT JOIN commands c ON c.id=f.gate_command_id
+    WHERE r.gated AND r.status='ended' AND (f.id IS NULL OR f.status IN ('gating','gate_failed','gate_skipped'))
+), check_turns AS MATERIALIZED (
+    SELECT * FROM turns WHERE asked_message_id=asked AND (routine_id IS NOT NULL OR kind='routine')
+), shared_checks AS MATERIALIZED (
+    -- Match the turn and shared question before looking up any run.
+    SELECT q.id AS asked, q.account_id, t.bot_id, t.id AS turn_id
+    FROM checks z JOIN check_turns t ON t.asked=z.asked AND t.routine_id=z.id
+    JOIN q ON q.id=t.asked
+    WHERE EXISTS (SELECT 1 FROM bot_messages s WHERE s.turn_id=q.turn_id AND s.id<>q.id
+                  AND s.role='user' AND s.origin_class='owner')
+), routine_targets AS (
+    -- A shared turn carries just one asked id for several questions.
+    -- Prefer a single verified, still-live run the linked one-time check
+    -- points to and owns. A prerequisite may predate the question.
+    -- It can describe an existing wait, never add to launches or work.
+    SELECT t.asked, t.bot_id, (array_agg(DISTINCT r.id))[1] AS run_id
+    FROM shared_checks t JOIN comms_messages m ON m.turn_id=t.turn_id
+    -- Same run verification as comms_message_refs. We already need
+    -- the run itself, so verify it once, without resolving other kinds.
+    CROSS JOIN LATERAL jsonb_array_elements(m.refs) v(ref)
+    CROSS JOIN LATERAL (
+        SELECT id FROM workflow_runs
+        WHERE id=CASE WHEN v.ref->>'id' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+            THEN (v.ref->>'id')::uuid END AND account_id=m.account_id
+          AND owner_bot_id=t.bot_id AND account_id=t.account_id
+          AND status NOT IN ('succeeded','failed','canceled') OFFSET 0
+    ) r
+    WHERE v.ref->>'kind'='run'
+    GROUP BY t.asked,t.bot_id HAVING count(DISTINCT r.id)=1
+), waiting AS (
+    SELECT a.asked, coalesce(x.bot_id,a.bot_id) AS bot_id, 'run' AS reason, 1 AS priority,
+           coalesce(x.run_id,a.run_id) AS run_id, NULL::uuid AS goal_id, NULL::uuid AS routine_id
+    FROM runs a LEFT JOIN routine_targets x USING (asked) WHERE a.status NOT IN ('succeeded','failed','canceled')
+    UNION ALL SELECT asked, bot_id, 'goal', 2, NULL, id, NULL FROM goals WHERE status NOT IN ('completed','canceled')
+    UNION ALL SELECT t.asked, t.bot_id, 'turn', CASE WHEN t.bot_id <> q.bot_id THEN 3 ELSE 4 END, NULL, t.goal_id, coalesce(t.routine_id, (SELECT r.id FROM bot_request_removed_routines r
+            WHERE r.id=t.lane_id AND r.asked_message_id=t.asked AND t.kind='routine' AND t.status='running'))
+        FROM turns t JOIN q ON q.id = t.asked WHERE t.status IN ('queued','starting','running','settling') AND NOT t.recurring
+    UNION ALL SELECT asked, bot_id, 'proposal', 4, NULL, NULL, NULL FROM proposals WHERE status = 'pending'
+    UNION ALL SELECT t.asked, t.bot_id, 'permission', 5, NULL, NULL, NULL FROM turns t JOIN agent_approval_tokens k
+        ON k.requested_bot_turn_id = t.id WHERE k.status = 'pending' AND k.request_expires_at > now()
+    UNION ALL SELECT t.asked, t.bot_id, 'topic', 6, NULL, NULL, NULL FROM turns t JOIN comms_messages m ON m.turn_id = t.id
+        JOIN comms_topics o ON o.id = m.topic_id WHERE o.status = 'waiting_owner'
+    UNION ALL SELECT asked, bot_id, 'question', 6, NULL, NULL, NULL FROM joined WHERE told_at IS NULL
+    UNION ALL SELECT r.asked, r.bot_id, 'routine', 7, NULL, NULL, r.id FROM checks r
+        WHERE (r.status IN ('active','pending_approval','paused','auto_paused')
+            OR EXISTS (SELECT 1 FROM gates g WHERE g.id=r.id AND g.quiet_at IS NULL AND now()<=g.deadline))
+          AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.asked=r.asked AND t.routine_id=r.id
+              AND t.status IN ('queued','starting','running','settling'))
+    UNION ALL SELECT asked, bot_id, 'promise', 8, NULL, NULL, NULL FROM promises WHERE closed_at IS NULL
+    -- Allow twice runWakeMost for the grouped outcome to arrive. A
+    -- cancellation by the owner is informational, not work to report.
+    UNION ALL SELECT asked, bot_id, 'run', 9, run_id, NULL, NULL FROM deliveries
+        WHERE NOT by_owner AND finished_at>now()-interval '2 minutes'
+), next_work AS (
+    -- Archiving ends the origin's own turns, but a hand-on can still be live.
+    SELECT DISTINCT ON (w.asked) w.*, count(*) OVER (PARTITION BY w.asked) AS work_count
+    FROM waiting w JOIN bots b ON b.id=w.bot_id
+    WHERE b.deleted_at IS NULL ORDER BY w.asked, w.priority, w.run_id, w.goal_id, w.routine_id, w.bot_id
+), work AS MATERIALIZED (
+        SELECT asked, run_id AS id, 'run' AS kind, finished_at AS at, by_owner, false AS routine FROM runs
+        UNION ALL SELECT asked, id, 'question', told_at, false, false FROM joined
+        UNION ALL SELECT asked, id, 'goal', coalesce(completed_at, canceled_at, updated_at), false, false FROM goals
+        -- A reply before the other bot finished cannot report its result.
+        UNION ALL SELECT t.asked, t.id, 'turn', t.finished_at, false, t.kind='routine' FROM turns t JOIN q ON q.id = t.asked
+            WHERE t.goal_id IS NULL AND NOT t.recurring AND (t.bot_id <> q.bot_id OR t.kind IN ('comms','routine')
+                -- A failed report supersedes progress from before the
+                -- failure. A retried report moves its message to the retry.
+                OR t.status='failed' AND EXISTS (
+                    SELECT 1 FROM bot_messages u JOIN bot_run_outcomes o ON o.message_id=u.id
+                    WHERE u.turn_id=t.id AND u.asked_message_id=q.id)
+                OR t.id IS DISTINCT FROM q.turn_id AND EXISTS (
+                    SELECT 1 FROM bot_messages u WHERE u.turn_id = t.id AND u.copy_of_message_id = q.id
+                ))
+            -- A manual check waits like any other turn. Once quiet it
+            -- leaves the scheduled result alone. Count an unretried
+            -- failure, but let a retry speak for its previous attempt.
+            AND NOT (t.kind='routine' AND t.created_by<>'scheduler' AND (
+                t.status='succeeded' AND t.outcome='no_change' AND NOT t.replied
+                OR t.status='failed' AND EXISTS (
+                    SELECT 1 FROM bot_turns n WHERE n.retry_of_turn_id=t.id OFFSET 0)))
+), last_work AS (
+    SELECT DISTINCT ON (asked) * FROM work ORDER BY asked, at DESC NULLS LAST, kind, id
+), replies AS (
+    SELECT t.asked, m.id, m.thread_id, m.bot_id, m.turn_id, m.created_at
+    FROM turns t JOIN bot_messages m ON m.turn_id = t.id AND m.role = 'bot'
+    JOIN q ON q.id=t.asked
+    WHERE NOT m.ack AND m.asked_message_id IS NULL AND t.status = 'succeeded' AND t.goal_id IS NULL
+      AND (q.steered_at IS NULL OR m.created_at>=q.steered_at)
+      -- A failed steer moves the owner message, but the old turn
+      -- retains its last asked id. Its own chat reply cannot follow it.
+      AND NOT (t.id IS DISTINCT FROM q.turn_id AND t.asked_message_id IS NOT DISTINCT FROM q.id
+          AND t.kind='message' AND m.thread_id=q.thread_id AND t.from_owner)
+    UNION ALL
+    SELECT q.id, m.id, m.thread_id, m.bot_id, p.turn_id, m.created_at
+    FROM q JOIN bot_messages m ON m.asked_message_id = q.id
+    LEFT JOIN bot_owner_posts p ON p.message_id = m.id
+    WHERE m.role = 'bot' AND NOT m.ack AND (p.reason = 'asked' OR m.author = 'goal-command')
+    UNION ALL
+    -- A reply to a goal's question can be carried by a copy into its
+    -- thread. The final post may still name the goal's original request.
+    SELECT g.asked, m.id, m.thread_id, m.bot_id, p.turn_id, m.created_at
+    FROM goals g JOIN bot_owner_posts p ON p.goal_id = g.id AND p.reason = 'asked'
+    JOIN bot_messages m ON m.id = p.message_id AND m.role = 'bot' AND NOT m.ack
+    WHERE m.asked_message_id IS DISTINCT FROM g.asked
+), visible_replies AS MATERIALIZED (
+    SELECT r.* FROM replies r JOIN q ON q.id=r.asked
+    WHERE r.bot_id = q.bot_id AND r.id > q.id
+      AND (r.thread_id = q.thread_id OR EXISTS (SELECT 1 FROM bot_threads h WHERE h.id = r.thread_id AND h.is_default))
+      AND NOT EXISTS (SELECT 1 FROM promises f WHERE f.asked=q.id AND r.id<=f.promise_message_id)
+      -- A single turn can carry several requests. Its promise and
+      -- closing remark are evidence for none, even in a one-id read.
+      AND NOT EXISTS (
+          SELECT 1 FROM bot_followups f JOIN bot_turns s ON s.id=f.turn_id
+          WHERE f.turn_id=r.turn_id AND (f.promise_message_id=r.id OR s.finished_at<=r.created_at))
+      -- Quiet recovery cannot turn the launcher's progress into a
+      -- report of a stop. Keep an actual post by the reporter itself.
+      AND NOT EXISTS (
+          SELECT 1 FROM turns t JOIN bot_messages u ON u.turn_id=t.id AND u.asked_message_id=t.asked
+          JOIN bot_run_outcomes o ON o.message_id=u.id JOIN workflow_runs w ON w.id=o.run_id
+          WHERE t.asked=r.asked AND t.status='succeeded' AND NOT t.replied
+            AND w.status IN ('failed','canceled') AND t.finished_at>=r.created_at
+            AND r.turn_id IS DISTINCT FROM t.id)
+), schedules AS (
+    SELECT asked,id,bot_id,created_at,run_at,status,updated_at,created_by FROM checks
+    UNION ALL
+    SELECT r.asked_message_id,r.id,r.bot_id,r.created_at,r.run_at,'removed',r.removed_at,r.created_by
+    FROM q JOIN bot_request_removed_routines r ON r.asked_message_id=q.id
+    UNION ALL
+    -- Before the removal trigger, a scheduled turn retains the routine
+    -- lane. Only recover self-deletion with both exact audit links.
+    SELECT t.asked,t.lane_id,t.bot_id,c.created_at,NULL::timestamptz,'removed',d.created_at,'turn:'||c.actor_id
+    FROM turns t JOIN q ON q.id=t.asked
+    JOIN audit_events d ON d.account_id=q.account_id AND d.object_type='bot_routine' AND d.object_id=t.lane_id::text
+        AND d.action='bot_routine.delete' AND d.result='done' AND d.actor_kind='bot_turn' AND d.actor_id=t.id::text
+    JOIN audit_events c ON c.account_id=q.account_id AND c.object_type=d.object_type AND c.object_id=d.object_id
+        AND c.action='bot_routine.create' AND c.result='done' AND c.actor_kind='bot_turn'
+    WHERE t.kind='routine' AND t.routine_id IS NULL AND t.created_by='scheduler' AND t.asked_message_id=t.asked
+      AND NOT EXISTS (SELECT 1 FROM bot_request_removed_routines r WHERE r.id=t.lane_id)
+), scheduled_turns AS MATERIALIZED (
+    -- queueRetryTx copies created_by on every attempt. Only retries
+    -- of a scheduled firing inherit the scheduler as their creator.
+    SELECT * FROM check_turns
+    WHERE kind='routine' AND created_by='scheduler'
+), slots AS MATERIALIZED (
+    -- A manual run does not consume a future scheduled slot.
+    SELECT s.*, t.id AS turn_id, t.created_at AS turn_created, t.status AS turn_status,
+           t.finished_at, t.outcome, t.replied,
+           CASE WHEN t.id IS NULL AND g.quiet_at IS NOT NULL THEN g.firing END AS quiet_firing,
+           CASE WHEN s.status='removed' AND t.id IS NULL THEN s.updated_at
+                WHEN t.status IN ('failed','canceled','succeeded') THEN t.finished_at
+                WHEN g.id IS NOT NULL AND t.id IS NULL THEN coalesce(g.quiet_at,CASE WHEN now()>g.deadline THEN g.deadline END)
+                WHEN s.status='ended' AND t.id IS NULL THEN s.updated_at END AS ended_at
+    FROM schedules s LEFT JOIN gates g ON g.id=s.id
+    LEFT JOIN LATERAL (
+        SELECT u.* FROM scheduled_turns u WHERE u.asked=s.asked
+          AND (u.routine_id=s.id OR s.status='removed' AND u.routine_id IS NULL AND u.lane_id=s.id)
+          AND (s.run_at IS NULL OR u.created_at>=s.run_at OR EXISTS (SELECT 1 FROM bot_routine_firings f
+              WHERE f.turn_id=u.id AND f.routine_id=s.id AND f.slot=s.run_at))
+        ORDER BY u.created_at DESC,u.id LIMIT 1
+    ) t ON true
+), posted_slots AS (
+    -- Join by question once before selecting the newest post per
+    -- schedule. A scheduling reply alone is not proof of a result.
+    SELECT DISTINCT ON (s.asked,s.id) s.asked,s.id,v.id AS answer_id,p.posted_at
+    FROM slots s JOIN visible_replies v ON v.asked=s.asked
+    JOIN bot_owner_posts p ON p.message_id=v.id AND p.asked_message_id=s.asked
+    WHERE p.reason='asked' AND p.posted_at IS NOT NULL
+      AND (p.posted_at>s.created_at OR s.created_by='turn:'||p.turn_id::text)
+      -- A post before another job finished is progress only. A
+      -- scheduled check has its own result and loss rules below.
+      AND NOT EXISTS (SELECT 1 FROM work x WHERE x.asked=s.asked
+          AND (x.at IS NULL OR x.at>p.posted_at)
+          AND (x.kind<>'turn' OR x.id IS DISTINCT FROM p.turn_id)
+          AND NOT x.routine)
+      AND (s.turn_id IS NULL OR p.posted_at<s.turn_created)
+      AND (s.status NOT IN ('removed','ended') OR s.turn_id IS NOT NULL OR p.posted_at<s.updated_at)
+    ORDER BY s.asked,s.id,p.posted_at DESC,v.id DESC
+), answered_slots AS MATERIALIZED (
+    -- Only an actual creator link continues a quiet check. Carry the
+    -- same proof over any number of hops, preferring a newer result.
+    WITH RECURSIVE proof AS (
+        SELECT * FROM posted_slots
+        UNION
+        SELECT child.asked,child.id,p.answer_id,p.posted_at
+        FROM proof p JOIN slots parent ON parent.asked=p.asked AND parent.id=p.id
+        JOIN slots child ON child.asked=parent.asked AND child.created_by='turn:'||parent.turn_id::text
+        WHERE parent.turn_status='succeeded' AND parent.outcome='no_change' AND NOT parent.replied
+    )
+    SELECT DISTINCT ON (s.asked,s.id) s.*,p.answer_id,p.posted_at
+    FROM slots s JOIN proof p USING (asked,id)
+    ORDER BY s.asked,s.id,p.posted_at DESC,p.answer_id DESC
+), slot_ends AS (
+    -- The most recent end can be a quiet sibling. Keep the last loss
+    -- separately until an owner-visible answer covers it.
+    SELECT asked,max(ended_at) AS at,max(lost_at) AS lost_at FROM (
+        SELECT s.asked,s.ended_at,
+            CASE WHEN s.quiet_firing IS NOT NULL THEN NULL
+                 WHEN s.turn_status IN ('failed','canceled') OR s.turn_id IS NULL AND s.ended_at IS NOT NULL
+                    THEN s.ended_at
+                 WHEN (s.turn_id IS NULL OR s.turn_status='queued') AND s.run_at<now()-interval '1 hour'
+                    THEN s.run_at+interval '1 hour' END AS lost_at
+        FROM slots s
+        WHERE EXISTS (SELECT 1 FROM answered_slots a WHERE a.asked=s.asked)
+           -- A skipped or removed slot is a loss even if all the owner
+           -- heard was the scheduling reply. A manual turn cannot fill it.
+           OR s.turn_id IS NULL AND s.ended_at IS NOT NULL AND s.quiet_firing IS NULL
+           OR s.turn_status IN ('failed','canceled')
+              AND EXISTS (SELECT 1 FROM slots sibling WHERE sibling.asked=s.asked AND sibling.id<>s.id)
+        UNION ALL
+        -- Older deleted checks may retain only the original question.
+        SELECT t.asked,t.finished_at,t.finished_at FROM turns t
+        WHERE t.kind='routine' AND t.created_by='scheduler' AND t.routine_id IS NULL
+          AND t.asked_message_id=t.asked AND t.status IN ('failed','canceled')
+          AND EXISTS (SELECT 1 FROM visible_replies v JOIN bot_owner_posts p ON p.message_id=v.id
+              WHERE v.asked=t.asked AND p.asked_message_id=t.asked AND p.reason='asked' AND p.posted_at<t.created_at)
+    ) ended GROUP BY asked
+), later AS MATERIALIZED (
+    SELECT s.asked,coalesce(child.id,s.id) AS id,coalesce(child.run_at,s.run_at) AS run_at,s.answer_id
+    FROM answered_slots s JOIN next_work n ON n.asked=s.asked AND n.routine_id=s.id
+    LEFT JOIN slot_ends i ON i.asked=s.asked
+    -- Show the new time during the handoff. Only the running check
+    -- and its own unstarted successor may overlap this way.
+    LEFT JOIN slots child ON n.work_count=2 AND n.reason='turn' AND s.turn_status='running'
+        AND child.asked=s.asked AND child.bot_id=s.bot_id AND child.created_by='turn:'||s.turn_id::text
+        AND child.status='active' AND child.turn_id IS NULL AND child.run_at>=now()-interval '1 hour'
+        AND EXISTS (SELECT 1 FROM waiting w WHERE w.asked=s.asked AND w.reason='routine' AND w.routine_id=child.id)
+    WHERE (n.work_count=1 OR child.id IS NOT NULL) AND s.status IN ('active','ended','removed') AND s.ended_at IS NULL
+      AND (i.lost_at IS NULL OR s.posted_at>i.lost_at)
+      AND (s.turn_status IN ('starting','running') OR s.run_at>=now()-interval '1 hour')
+), told AS MATERIALIZED (
+    SELECT r.asked, r.id::text AS id, r.created_at AS at, r.turn_id FROM visible_replies r JOIN q ON q.id = r.asked
+    LEFT JOIN last_work w ON w.asked = q.id
+    WHERE (w.id IS NULL OR r.created_at >= w.at AND
+           (r.turn_id IS DISTINCT FROM q.turn_id OR r.created_at > w.at)
+           -- The reporting turn can post before it finishes. Every other
+           -- piece must already have ended when that exact post appeared.
+           OR w.kind='turn' AND w.id=r.turn_id AND (EXISTS (
+               SELECT 1 FROM bot_owner_posts p WHERE p.message_id=r.id AND p.turn_id=w.id
+                 AND p.asked_message_id=q.id AND p.reason='asked')
+             OR EXISTS (SELECT 1 FROM answered_slots s WHERE s.asked=q.id AND s.turn_id=w.id AND s.turn_status='succeeded'))
+             AND NOT EXISTS (SELECT 1 FROM work x WHERE x.asked=q.id AND (x.kind,x.id)<>(w.kind,w.id)
+                 AND (x.at IS NULL OR x.at>r.created_at)))
+    UNION ALL
+    SELECT g.asked, g.id::text, e.created_at, e.turn_id FROM goals g JOIN q ON q.id = g.asked
+    JOIN bot_goal_events e ON e.goal_id = g.id AND e.turn_id IS NOT NULL AND e.kind = 'completed'
+    JOIN last_work w ON w.asked = q.id AND e.created_at >= w.at
+    WHERE g.bot_id = q.bot_id AND NOT q.owner_main AND g.status = 'completed'
+), latest_answer AS (
+    -- A repeat is final. Filter before choosing the latest answer so a
+    -- later post cannot obscure an earlier answer to the original.
+    SELECT DISTINCT ON (t.asked) t.* FROM told t LEFT JOIN repeats x ON x.asked=t.asked
+    WHERE x.id IS NULL OR t.at<x.created_at
+    ORDER BY t.asked, t.at DESC, t.id
+), progress AS MATERIALIZED (
+    -- Keep the planner from searching one large join order across
+    -- work, schedules, delivery and the final decision.
+    SELECT q.*, n.reason, n.bot_id AS worker, n.run_id, n.goal_id AS work_goal, n.routine_id AS upcoming,
+           w.at AS last_at, w.kind AS last_kind, w.id AS last_id,
+           s.stopped_at, x.id AS repeat_id, x.created_at AS repeated_at
+    FROM q LEFT JOIN next_work n ON n.asked = q.id LEFT JOIN last_work w ON w.asked = q.id
+    LEFT JOIN stops s ON s.asked=q.id
+    LEFT JOIN repeats x ON x.asked=q.id
+), decisions AS MATERIALIZED (
+    SELECT q.*, l.run_at AS set_for_later_at, l.answer_id AS set_by_message_id,
+        -- Losing a check can keep history open without proving the owner
+        -- was told. Only a posted result can cover a missing follow-up.
+        i.at IS NOT NULL AND (q.last_at IS NULL OR q.last_at<=i.at) AS ended_check,
+        EXISTS (SELECT 1 FROM answered_slots z WHERE z.asked=q.id AND
+            (z.id=q.upcoming OR z.ended_at=i.at AND (q.last_at IS NULL OR q.last_at<=i.at))) AS later_routine,
+        coalesce(l.id,q.upcoming) AS routine_id,
+        -- An older stop still anchors repeats, but cannot suppress a later
+        -- failure. A quiet turn reporting a run is not another piece of work.
+        CASE WHEN q.reason IS NULL AND q.stopped_at IS NOT NULL
+             AND (q.last_at IS NULL OR q.last_at<=q.stopped_at)
+             AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.asked=q.id AND t.finished_at>q.stopped_at
+                 AND NOT EXISTS (SELECT 1 FROM bot_goal_events e WHERE e.goal_id=t.goal_id
+                     AND e.kind='canceled' AND e.caller->>'kind'='browser' AND e.created_at=q.stopped_at
+                     AND t.created_at<=e.created_at)
+                 AND NOT (t.recurring AND t.status='succeeded' AND t.outcome='no_change' AND NOT t.replied)
+                 AND (t.status<>'succeeded' OR NOT EXISTS (SELECT 1 FROM bot_messages m
+                     JOIN bot_run_outcomes o ON o.message_id=m.id WHERE m.turn_id=t.id)))
+             THEN q.stopped_at END AS owner_stopped_at,
+        CASE WHEN d.id IS NOT NULL THEN 'owner'
+             WHEN q.reason IS NOT NULL THEN NULL
+             WHEN a.id IS NOT NULL THEN CASE WHEN q.last_kind IN ('run','goal') THEN q.last_kind ELSE 'answer' END
+             WHEN quiet.id IS NOT NULL THEN 'routine'
+             WHEN q.repeat_id IS NOT NULL THEN 'replaced'
+             WHEN q.deleted_at IS NOT NULL AND NOT q.historical THEN 'archive'
+        END AS ending,
+        coalesce(d.id::text, CASE WHEN a.id IS NOT NULL AND q.last_kind IN ('run','goal') THEN q.last_id::text END,
+            a.id, quiet.turn_id::text, quiet.quiet_firing::text, q.repeat_id::text, q.bot_id::text) AS evidence_id,
+        coalesce(d.dismissed_at, a.at, quiet.ended_at, CASE WHEN q.repeat_id IS NOT NULL THEN greatest(q.repeated_at,q.last_at) END, q.deleted_at) AS evidence_at
+    FROM progress q
+    LEFT JOIN later l ON l.asked=q.id
+    LEFT JOIN slot_ends i ON i.asked=q.id
+    -- An archived bot is excluded from next_work. Any schedule still
+    -- pending there is a loss, just like one ended by the archive.
+    -- A live carrier still wins above.
+    LEFT JOIN (SELECT DISTINCT asked,bot_id FROM waiting WHERE routine_id IS NOT NULL) pending
+        ON q.deleted_at IS NOT NULL AND pending.asked=q.id AND pending.bot_id=q.bot_id
+    LEFT JOIN LATERAL (
+        SELECT z.* FROM answered_slots z WHERE z.asked=q.id AND z.ended_at=i.at
+          AND (z.quiet_firing IS NOT NULL AND (q.last_at IS NULL OR q.last_at<=z.ended_at)
+            OR q.last_kind='turn' AND q.last_id=z.turn_id AND z.turn_status='succeeded' AND z.outcome='no_change' AND NOT z.replied)
+          AND (i.lost_at IS NULL OR z.posted_at>i.lost_at)
+          AND (q.repeat_id IS NULL OR z.ended_at<q.repeated_at)
+          AND (q.deleted_at IS NULL OR z.ended_at<=q.deleted_at)
+        ORDER BY z.id LIMIT 1
+    ) quiet ON pending.asked IS NULL
+    LEFT JOIN latest_answer a ON pending.asked IS NULL AND a.asked=q.id
+        AND (i.lost_at IS NULL OR a.at>i.lost_at)
+        AND (i.at IS NULL OR a.at>=i.at OR EXISTS (SELECT 1 FROM answered_slots z
+            WHERE z.asked=q.id AND z.turn_status='succeeded' AND z.finished_at=i.at AND z.turn_id=a.turn_id))
+        AND (q.stopped_at IS NULL OR a.at>=q.stopped_at)
+        AND (q.deleted_at IS NULL OR a.at<=q.deleted_at)
+    LEFT JOIN dismissals d ON d.asked=q.id AND d.id=q.turn_id
+), evidence AS (
+    SELECT d.*, delivery.ids FROM decisions d LEFT JOIN (
+        SELECT asked,array_agg(DISTINCT run_id ORDER BY run_id) AS ids FROM deliveries
+        WHERE include_recovery GROUP BY asked
+    ) delivery ON delivery.asked=d.id
+)
+SELECT id AS asked_message_id,
+       CASE WHEN ending='replaced' THEN 'replaced' WHEN ending IN ('owner','archive') THEN 'dropped'
+            WHEN ending IS NOT NULL THEN 'done'
+            WHEN historical AND reason IS NULL AND (deleted_at IS NOT NULL OR NOT ended_check) THEN 'unknown' ELSE 'open' END AS decision,
+       ending AS ended_by_kind, CASE WHEN ending IS NOT NULL THEN evidence_id END AS ended_by_id,
+       CASE WHEN ending IS NOT NULL THEN evidence_at END AS ended_at,
+       coalesce(worker, bot_id) AS carrier_bot_id, coalesce(reason, 'answer') AS waiting_on,
+       run_id, work_goal AS goal_id, routine_id, owner_stopped_at, repeat_id,
+       set_for_later_at, set_by_message_id, later_routine,
+       CASE WHEN include_recovery AND reason='turn' AND (SELECT count(*) FROM waiting
+             WHERE asked=evidence.id AND reason<>'promise')=1
+           THEN (SELECT id FROM turns WHERE asked=evidence.id AND NOT recurring AND status IN ('queued','starting','running') ORDER BY id LIMIT 1)
+       END AS last_turn_id,
+       CASE WHEN include_recovery THEN EXISTS (SELECT 1 FROM runs WHERE asked=evidence.id) OR
+           EXISTS (SELECT 1 FROM goals WHERE asked=evidence.id) END AS had_job,
+       CASE WHEN include_recovery AND NOT historical THEN coalesce(ids, ARRAY[]::uuid[]) END AS untold_run_ids
+FROM evidence;
+$$;
+
+CREATE VIEW bot_request_facts WITH (security_invoker = true) AS
+SELECT * FROM public.bot_request_facts_for(ARRAY(SELECT asked_message_id FROM bot_requests WHERE state='open'));
+
+CREATE VIEW bot_pending_requests WITH (security_invoker = true) AS
+SELECT r.account_id, r.asked_message_id, r.bot_id, r.carrier_bot_id, c.name AS carrier,
+       r.asked_at, now() - r.asked_at AS age, f.waiting_on, f.run_id, f.goal_id, f.routine_id, f.owner_stopped_at,
+       m.thread_id, left(m.body, 160) AS preview, f.set_for_later_at, f.set_by_message_id
+FROM bot_requests r JOIN public.bot_request_facts_for(
+    (SELECT array_agg(asked_message_id) FROM bot_requests WHERE state='open'), false
+) f USING (asked_message_id)
+JOIN bots c ON c.id = r.carrier_bot_id JOIN bot_messages m ON m.id = r.asked_message_id
+WHERE r.state = 'open' AND f.ended_by_kind IS NULL;
+
+CREATE VIEW bot_open_requests WITH (security_invoker = true) AS
+SELECT * FROM bot_pending_requests WHERE set_for_later_at IS NULL;
+
+CREATE VIEW bot_requests_set_for_later WITH (security_invoker = true) AS
+SELECT * FROM bot_pending_requests WHERE set_for_later_at IS NOT NULL;
+
+-- Take requests only after the archive has locked its turns. Another
+-- archive or hand-on can own either side. Reconcile any skipped rows.
+CREATE FUNCTION bot_request_archive() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    -- This archive is a live event even for a request open since the backfill.
+    UPDATE bot_requests r SET carrier_bot_id=f.carrier_bot_id,
+        state=CASE WHEN f.decision='unknown' THEN 'dropped' ELSE f.decision END,
+        ended_by_kind=CASE WHEN f.decision='unknown' THEN 'archive' ELSE f.ended_by_kind END,
+        ended_by_id=CASE WHEN f.decision='unknown' THEN NEW.id::text ELSE f.ended_by_id END,
+        ended_at=CASE WHEN f.decision='unknown' THEN NEW.deleted_at ELSE f.ended_at END,
+        why=CASE WHEN f.decision='unknown' OR f.ended_by_kind='archive' THEN 'Bot archived' ELSE r.why END
+    FROM public.bot_request_facts_for(ARRAY(SELECT asked_message_id FROM bot_requests
+        WHERE bot_id=NEW.id AND state='open' FOR UPDATE SKIP LOCKED)) f
+    WHERE r.asked_message_id=f.asked_message_id AND r.bot_id=NEW.id AND r.state='open'
+      -- Give an unanswered hand-on the same opportunity for Undo
+      -- whether or not the carrier change held the row. The next
+      -- pass drops it if still archived, otherwise recovery can run.
+      AND NOT ((f.ended_by_kind IS NOT DISTINCT FROM 'archive' OR f.decision='unknown')
+          AND EXISTS (SELECT 1 FROM bot_turns t WHERE t.asked_message_id=r.asked_message_id
+              AND t.bot_id<>NEW.id AND t.finished_at<=NEW.deleted_at));
+    UPDATE bot_requests SET carrier_bot_id=bot_id WHERE asked_message_id IN (
+        SELECT asked_message_id FROM bot_requests WHERE carrier_bot_id=NEW.id AND state='open' FOR UPDATE SKIP LOCKED
+    );
+    RETURN NULL;
+END
+$$;
+CREATE CONSTRAINT TRIGGER bot_request_archive AFTER UPDATE OF deleted_at ON bots
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW WHEN (OLD.deleted_at IS NULL AND NEW.deleted_at IS NOT NULL) EXECUTE FUNCTION bot_request_archive();

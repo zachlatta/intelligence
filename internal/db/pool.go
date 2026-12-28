@@ -2,8 +2,10 @@ package db
 
 import (
 	"context"
+	"log"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -20,6 +22,13 @@ func OpenPool(ctx context.Context, url string, tracer ...pgx.QueryTracer) (*pgxp
 		return nil, err
 	}
 	cfg.ConnConfig.RuntimeParams["jit"] = "off"
+	// pgx otherwise discards the migration's lock warnings while
+	// the server is still starting. Leave unrelated notices alone.
+	cfg.ConnConfig.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) {
+		if n.Code == "55P03" {
+			log.Print(n.Message)
+		}
+	}
 	for _, t := range tracer {
 		cfg.ConnConfig.Tracer = t
 	}
