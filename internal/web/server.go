@@ -75,6 +75,9 @@ type Config struct {
 	// BotReplyWords is the most words of a bot's reply its owner is to see at once: a longer one is sent back
 	// to the bot once (bot.Store.ReplyWords; BOT_REPLY_LENGTH_CHECK). 0: none is.
 	BotReplyWords int
+	// BotAskChecks holds a bot's questions to its owner to a live check of what they are about
+	// (bot.Store.CheckAsks).
+	BotAskChecks bool
 	// HostMonitoringOrder is the hosts Host monitoring (/resources) lists first, in order
 	// (HOST_MONITORING_ORDER); remaining hosts follow in their existing order.
 	HostMonitoringOrder []string
@@ -315,7 +318,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		}
 		a.wf.Push = a.push
 	}
-	a.bots = &bot.Store{DB: cfg.DB, Now: cfg.Now, ReplyWords: cfg.BotReplyWords}
+	a.bots = &bot.Store{DB: cfg.DB, Now: cfg.Now, ReplyWords: cfg.BotReplyWords, CheckAsks: cfg.BotAskChecks}
 	a.wf.BotProposals = a.bots
 	if a.push != nil {
 		a.bots.Push = a.push

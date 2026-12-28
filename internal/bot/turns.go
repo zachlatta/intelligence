@@ -562,7 +562,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	var out Notified
 	var b Bot
 	var refusal error
-	var formattedTitle, formattedBody, noticeURL, cardKey string
+	var formattedTitle, formattedBody, noticeURL, cardKey, check string
 	_, err = s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
 		if b, err = loadBot(ctx, tx, account, t.BotID, false); err != nil {
@@ -601,7 +601,11 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			return &Error{Status: 429, Msg: "a turn sends at most 1 ordinary notice (an urgent notice is still allowed)"}
 		}
 		if reason == ReasonDecision {
-			if refusal, err = sentBackTx(ctx, tx, b, *t, asking{title: title, body: body, urgency: urgency, kind: n.Kind, request: n.Request, isNew: n.New}, now); err != nil || refusal != nil {
+			also, err := sentBackTx(ctx, tx, b, *t, asking{title: title, body: body, urgency: urgency, kind: n.Kind, request: n.Request, isNew: n.New}, now)
+			if err != nil {
+				return err
+			}
+			if check, refusal, err = s.gateAskTx(ctx, tx, b, *t, structuredAsk{path: askNotice, name: title, text: title + "\n" + body, urgency: urgency, named: n.Request, check: n.Check, also: also}, now); err != nil || refusal != nil {
 				return err
 			}
 		}
@@ -618,6 +622,9 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 				return err
 			}
 			out.PostID, out.Post = p.ID, p.Status
+			if err := restsOnTx(ctx, tx, p.ID, check); err != nil {
+				return err
+			}
 			if p.Status == PostWaiting && urgency != UrgencyUrgent {
 				out.Reason = "asked in the topic. An earlier decision is still open in your main chat: this one is posted there, and told, once that is answered"
 				_, err := tx.Exec(ctx, `UPDATE bot_turns SET notify_count = notify_count + 1 WHERE id = $1`, t.ID) // its one notice comes later
@@ -637,6 +644,11 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			out.PostID, out.Post = p.ID, p.Status
 			if reason == ReasonDecision {
 				cardKind, cardID = p.card()
+				if !p.Again {
+					if err := restsOnTx(ctx, tx, p.ID, check); err != nil {
+						return err
+					}
+				}
 			}
 			thread, msgID = b.DefaultThreadID, p.Message
 			if err := publish(ctx, tx, account, b.ID); err != nil {

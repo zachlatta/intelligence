@@ -80,7 +80,11 @@ func (a *app) botSessionPost(acct accounts.Account, host string) http.HandlerFun
 		case "status":
 			a.botSessionStatus(w, r, acct.ID, b)
 		case "request":
-			t, err := a.wf.RequestBotAgentSession(workflow.WithBotTurn(r.Context(), turn.ID), acct.ID, host, b.ID, req.AgentTokenRequest)
+			if _, err := a.bots.GateAsk(r.Context(), acct.ID, host, turn.ID, bot.AskGate{Check: req.Check, Session: &req.AgentTokenRequest}); err != nil {
+				botAnswer(w, err)
+				return
+			}
+			t, err := a.wf.RequestBotAgentSession(workflow.WithBotTurn(a.liveChecked(r.Context(), b.ID), turn.ID), acct.ID, host, b.ID, req.AgentTokenRequest)
 			if err != nil {
 				workflowResult(w, "", err)
 				return
@@ -196,6 +200,11 @@ func (a *app) botSessionRunAction(acct accounts.Account, host string) http.Handl
 		default:
 			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input, escalate or cancel")
 			return
+		}
+		if strings.EqualFold(r.PathValue("action"), workflow.AgentTokenEscalate) {
+			if r = a.gateEscalation(w, r, acct.ID, host); r == nil {
+				return
+			}
 		}
 		a.actAsBot(acct, host, "run", a.agentTokenRunAction)(w, r)
 	}

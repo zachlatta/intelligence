@@ -136,6 +136,9 @@ type Store struct {
 	// ReplyWords is the most words of a reply the owner is to see at once: a longer one is sent back to the
 	// bot once (tooLongTx). 0: none is.
 	ReplyWords int
+	// CheckAsks holds every structured question to the owner to a check that its turn made (gateAskTx). Off, none
+	// is sent back, refused or closed for it; checks can still be made.
+	CheckAsks bool
 }
 
 func (s *Store) now() time.Time {

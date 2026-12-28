@@ -58,6 +58,7 @@ type ownerPost struct {
 	Joined                                   bool        // GoalID asked about its group while it was open for another (joinedPost)
 	TopicID                                  string      // the topic that asks it too, and the message that does (one_question.go)
 	TopicMessage                             int64
+	behind                                   bool // another open question asks the same: it waits for that (behindAnotherTx)
 }
 
 // joinedPost picks the posts with a goal that did not ask in them, but whose notice about the same group of bot
@@ -119,7 +120,7 @@ func newPostTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, 
 			b.ID).Scan(&open); err != nil {
 			return p, err
 		}
-		if open {
+		if open || p.behind {
 			p.Status = PostWaiting
 		}
 	}
@@ -651,15 +652,33 @@ func (s *Store) tendPostsTx(ctx context.Context, tx pgx.Tx, account int64, id st
 		WHERE p.bot_id = $1 AND g.id = p.goal_id AND p.reason = 'decision' AND p.status IN ('waiting', 'posted') AND g.status <> 'needs_input'`, b.ID, now); err != nil {
 		return nil, err
 	}
-	p, err := scanPost(tx.QueryRow(ctx, `SELECT `+postColumns+` FROM bot_owner_posts w WHERE bot_id = $1 AND status = 'waiting'
+	rows, err := tx.Query(ctx, `SELECT `+postColumns+` FROM bot_owner_posts w WHERE bot_id = $1 AND status = 'waiting'
         AND NOT EXISTS (SELECT 1 FROM workflow_proposal_bot_waits d WHERE d.proposal_id=w.request_id)
 		AND NOT EXISTS (SELECT 1 FROM bot_owner_posts o WHERE o.bot_id = $1 AND o.reason = 'decision' AND o.status = 'posted')
-		ORDER BY created_at, id LIMIT 1 FOR UPDATE`, b.ID))
-	if errors.Is(err, ErrNotFound) {
-		return nil, publish(ctx, tx, account, b.ID)
-	}
+		ORDER BY created_at, id LIMIT $2 FOR UPDATE`, b.ID, engineBatch)
 	if err != nil {
 		return nil, err
+	}
+	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (ownerPost, error) { return scanPost(r) })
+	if err != nil {
+		return nil, err
+	}
+	if len(list) == 0 {
+		return nil, publish(ctx, tx, account, b.ID)
+	}
+	var p ownerPost
+	for _, w := range list { // the oldest that can be shown: one that cannot holds up none
+		show, err := s.readAgainTx(ctx, tx, b, w, now)
+		if err != nil {
+			return nil, err
+		}
+		if show {
+			p = w
+			break
+		}
+	}
+	if p.ID == "" {
+		return nil, nil // what became of any of them was published with it
 	}
 	if p, err = postItTx(ctx, tx, b, p, "", now); err != nil || p.Status != PostPosted {
 		return nil, err
@@ -686,7 +705,7 @@ func (s *Store) tendPostsTx(ctx context.Context, tx pgx.Tx, account int64, id st
 
 // goalAsksTx brings the owner goal g's question, asked in turn t: its answer in the main chat goes to
 // the goal. A decision the turn posted itself is the goal's, and so is the open one that took in its notice.
-func goalAsksTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, g Goal, question string, now time.Time) (*pending, error) {
+func goalAsksTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, g Goal, question string, behind bool, now time.Time) (*pending, error) {
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET asked_owner = true WHERE id = $1`, t.ID); err != nil {
 		return nil, err
 	}
@@ -695,7 +714,7 @@ func goalAsksTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, g Goal, question 
 		return nil, err
 	}
 	p, err := newPostTx(ctx, tx, b, ownerPost{Reason: ReasonDecision, Title: g.Title, Body: clipText(question, maxReportRunes), TurnID: t.ID,
-		ThreadID: g.ThreadID, GoalID: g.ID, About: []int64{turnMessageIDTx(ctx, tx, t.ID)}}, "", now)
+		ThreadID: g.ThreadID, GoalID: g.ID, behind: behind, About: []int64{turnMessageIDTx(ctx, tx, t.ID)}}, "", now)
 	if err != nil || p.Status != PostPosted {
 		return nil, err
 	}

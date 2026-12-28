@@ -389,6 +389,9 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
 		}
+		if err := filingStillAsks(ctx, tx, account, r, e.BotProposals, e.Now()); err != nil {
+			return err
+		}
 		var b, p []byte
 		var deps []resolvedDep
 		if isBot {

@@ -577,6 +577,8 @@ type commsSender struct {
 	answers int64
 	// asks is the decision a bot puts to the owner with its post, when it says more than the post's text.
 	asks *ownerPost
+	// store holds what it asks the owner to a check (gateAskTx); nil: none is needed here, or it was looked at already.
+	store *Store
 }
 
 func (f commsSender) isBot() bool { return f.turn != nil }
@@ -611,7 +613,7 @@ func (s *Store) HostPostTopic(ctx context.Context, account int64, host, turnID s
 		if err != nil {
 			return err
 		}
-		out, err = postTopicTx(ctx, tx, account, commsSender{actor: turnActor(*t), bot: b, turn: t}, p, now)
+		out, err = postTopicTx(ctx, tx, account, commsSender{actor: turnActor(*t), bot: b, turn: t, store: s}, p, now)
 		out.Warning = loudWarning(p.Text, out.Message.Mentions)
 		return err
 	})
@@ -790,9 +792,15 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 			return out, err
 		}
 	}
+	check := ""
 	if out.Escalated && !from.final && from.asks == nil { // a decision with a notice was looked at there (Notify)
-		if out.refusal, err = sentBackTx(ctx, tx, from.bot, *from.turn, asking{body: text, kind: p.Kind, isNew: p.New}, now); err != nil || out.refusal != nil {
+		if out.refusal, err = sentBackTx(ctx, tx, from.bot, *from.turn, asking{body: text, kind: p.Kind, isNew: p.New}, now); err != nil || out.refusal != nil && from.store == nil {
 			return out, err
+		}
+		if from.store != nil {
+			if check, out.refusal, err = from.store.gateAskTx(ctx, tx, from.bot, *from.turn, structuredAsk{path: askTopic, name: p.Topic, text: p.Topic + "\n" + text, check: p.Check, also: out.refusal}, now); err != nil || out.refusal != nil {
+				return out, err
+			}
 		}
 	}
 	t, err := openTopic(ctx, tx, account, from, p, now)
@@ -856,6 +864,9 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 			return out, err
 		}
 		if out.record, err = askTx(ctx, tx, from, &t, id, p, text, now); err != nil {
+			return out, err
+		}
+		if err := restsOnTx(ctx, tx, out.record.ID, check); err != nil {
 			return out, err
 		}
 	}

@@ -378,6 +378,50 @@ why, and how to use details. The second try is posted, whatever its length.
   JOIN LATERAL (SELECT min(created_at) AS created_at FROM bot_messages WHERE turn_id = t.id AND role = 'bot') m
   ON true WHERE t.reply_held_at IS NOT NULL GROUP BY 1 ORDER BY 1`.
 
+**Check before asking** (`internal/bot/ask_check.go`, `ask_gate.go`, `internal/workflow/ask_check.go`). Before a bot
+asks the owner something, the server reads, just then, what the question is about. What is done, covered by a grant,
+asked already or turned down is not asked. A check is evidence of a read and grants nothing: who may approve what is
+decided where it was before.
+
+- *The check*: `intelligence bot check --ask <title> [--request <id>,...] [--queue <repo> --mode <mode>] [--actions ...]`
+  (`POST /api/bot-turns/{id}/checks`) reads each thing named and answers with its outcome, the owner's newest words to the
+  bot and the questions they have already. The outcomes: `ask` (the owner is needed), `done`, `pending`, `refused`, `bot` (a bot
+  decides it), `over`, `unreadable`. Its rows are in `bot_ask_checks`: account, bot, turn, target, source, scope, revision, time and outcome,
+  with no credential and nobody's words.
+- *What is read*: of a proposal its effective status and revision, and whether the bot's live session lets it launch
+  that run itself (after the runs it waits for, but not after a proposal); of a permission what was granted of it, and whether it ended; of a run its newest ask, and who may
+  answer it (`workflow_run_waits`); of an agent session its actions, scope, repositories, end and any request that
+  waits (a renewal is new once less than half of the time asked for is left); of a merge queue the mode the owner chose,
+  apart from whether it is stopped; of a new proposal, of any operation, whether one that would do the same (its target, its change
+  and what it waits for, whatever its words) waits already or was turned down. A no holds until the owner writes to the bot again, about anything. The check then
+  names that refusal and its time, and says to ask only if the new words bear on it: whether they do is for the bot to read.
+- *Where it is held to* (`gateAskTx`): a decision notice, `@owner` or `--escalate` in a topic, a goal's `needs_input`, a request for
+  an agent session, `runs escalate`, and a proposal that a turn's own agent files. Each goes with `--check <id>` (`"check"` in
+  JSON), a check of the same turn, for the same question, at most 10 minutes old. The server reads everything again: a
+  question with no such check, or whose target or the owner's words changed since, is sent back (422) with how it stands now
+  and the id to send it again with. One with nothing left to ask is refused (409). Requests that a text links to, and `/queue`, must be in the check.
+  A run that is only linked to, and waits for nobody, is background and stops nothing.
+- *Asked once*: a target that an open question is about already is `pending`, with the post to join. Access is each bot's own: another bot's question about it is another one, and the request for a session goes out
+  while its bot's question is open. An account's questions pass
+  one at a time, so of two bots that ask at once one does. A goal cannot join: its question waits behind the other, unseen.
+- *Read again*: a question that waited behind another is read once more before it is shown, and a goal's as its turn settles. With
+  a part of it settled it is not shown as it is written: it closes, and what asked is told what is left. An
+  open one closes, with its notice and its topic's wait, once what it asked for came about elsewhere (`closeSettledAsks`);
+  what asked is told. Notices of a run's ask and its fallback to the owner read the run as they are sent, as before.
+- *What cannot be read* asks nothing (503): it is `blocked` in `bot_ask_log`, with its bot and turn, and the next try reads it
+  anew. A queued question waits, is read in every pass and holds up no other. After 10 minutes it counts as blocked
+  (`bot_owner_posts.blocked_at`) and what asked is told, once; it is asked if it can be read later. A goal's turn settles all the
+  same: its question waits like that, or, of a bot with one chat for all, the goal pauses and says why.
+- *Never held*: an `urgent` or `emergency` notice, and anything that asks nothing. A bot with `legacy_prompt` is told of
+  what is settled, but asked for no check (`unchecked`).
+- *Not covered*: the text of a reply or a final answer (also with `@owner` in it), and of a notice that is no decision; a
+  proposal filed over MCP, or by an agent that the turn's agent started, which nothing ties to the turn; and what another
+  service holds, of which the server knows nothing. A review card shows its request's state as it is opened. A turn that began with a
+  `intelligence` from before this cannot send a check; the next one can.
+- *What became of each*: `SELECT l.at, l.path, l.verdict, l.why, c.target, c.outcome, c.source FROM bot_ask_log l LEFT JOIN bot_ask_checks c ON
+  c.id = l.check_id AND c.kind <> 'words' ORDER BY l.id DESC`.
+- `Store.CheckAsks` holds questions to a check; off, they go out as before, and checks can still be made.
+
 **The main chat** (`bots.owner_main`, `internal/bot/sides.go`, `owner_posts.go`, `returns.go`,
 `main_words.go`). A bot's main chat can be only its owner and the bot. New bots start with it on
 and their background thread created in the same transaction (every create path: the New bot page,
@@ -1320,7 +1364,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` proxy for app-visible read-only tools (`query` for Intelligence via read-only `/api/sql`, or PDW tools verified as `readOnlyHint` + `visibility: ["app"]`) |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
 | `POST /api/bot-turns/{id}/checks` `{"ask", "requests"?, "access"?, "queue"?: {"repo", "mode"}}` | the turn's host | 201 a live check of what the turn is about to ask the owner about (Check before asking, above): `{"id", "needsOwner", "items", "ownerSaid", "questions"?, "next"}`; 404 a request that is not the account's |
-| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?}`, or `{"withdraw", "withdrawReason"?}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; `request` is the id of the proposal, permission request or run at its sign-off that a `decision` is about; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary, 1 urgent and 1 emergency a turn (429); `emergency` needs `allow_emergency_notices` (403) |
+| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?, "check"?}`, or `{"withdraw", "withdrawReason"?}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; `request` is the id of the proposal, permission request or run at its sign-off that a `decision` is about; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary, 1 urgent and 1 emergency a turn (429); `emergency` needs `allow_emergency_notices` (403) |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
 | `GET /api/bot-turns/{id}/owner-profile`, `POST` `{"op": "get"\|"append"\|"write"\|"note"\|"dismiss", ...}` | the turn's host | About you: any bot reads it; the primary bot appends (`text`, `reason`), writes (`content`, `expectSha256`, `reason`), both with `evidenceMessage`? and `notes`? (a pending note is needed unless the turn answers only the owner), and dismisses `notes`; any other bot leaves a `note` (`text`, `ownerMessage`?), in a turn that answers only the owner. 403 when it does not rest on the owner's own words (About you, above) |
 | `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |

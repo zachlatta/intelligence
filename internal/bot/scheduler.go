@@ -173,6 +173,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 		e.reconcile(ctx),
 		e.settleFinished(ctx),
 		e.mendCut(ctx),
+		e.closeSettledAsks(ctx),
 		e.tendPosts(ctx),
 		e.endClosedQuestions(ctx),
 		e.tellQuestionJoins(ctx),

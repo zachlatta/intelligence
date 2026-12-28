@@ -1087,6 +1087,7 @@ func (s *Store) CheckpointGoal(ctx context.Context, account int64, host, turnID 
 		madeProgress = *in.MadeProgress
 	}
 	var out Goal
+	var refusal error
 	_, err = s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var g Goal
 		var gerr error
@@ -1106,6 +1107,15 @@ func (s *Store) CheckpointGoal(ctx context.Context, account int64, host, turnID 
 		}
 		if err := mayCheckpoint(ctx, tx, *t, g); err != nil {
 			return err
+		}
+		if decision == GoalDecisionNeedsInput {
+			b, err := loadBot(ctx, tx, account, t.BotID, false)
+			if err != nil {
+				return err
+			}
+			if _, refusal, err = s.gateAskTx(ctx, tx, b, *t, structuredAsk{path: askGoal, name: g.ID, text: reason + "\n" + progress, check: in.Check}, now); err != nil || refusal != nil {
+				return err
+			}
 		}
 		criteria := g.Criteria
 		if in.Criteria != nil {
@@ -1129,6 +1139,9 @@ func (s *Store) CheckpointGoal(ctx context.Context, account int64, host, turnID 
 		}
 		return publish(ctx, tx, account, t.BotID)
 	})
+	if err == nil && refusal != nil { // committed: nothing was recorded for the goal
+		return Goal{}, refusal
+	}
 	return out, err
 }
 

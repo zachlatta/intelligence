@@ -312,6 +312,9 @@ func (e *Engine) escalateWithAgentToken(ctx context.Context, t AgentToken, runID
 			return conflict("this run is %s, not waiting on an ask or sign-off", r.Status)
 		}
 		now := e.Now()
+		if err := askUnchanged(ctx, tx, cur.Account, r.ID, now); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET escalated_to_owner = true, escalated_reason = $2, updated_at = $3 WHERE id = $1`, r.ID, reason, now); err != nil {
 			return err
 		}

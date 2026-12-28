@@ -78,6 +78,9 @@ func (e *Engine) RequestBotAgentSession(ctx context.Context, account int64, host
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+		if err := accessStillAsks(ctx, tx, account, botID, req, now); err != nil {
+			return err
+		}
 		shape, err := normalizeAgentTokenShape(ctx, tx, account, req.Scope, req.ScopeValue, req.Workflows, req.Actions, req.LaunchRepos)
 		if err != nil {
 			return err

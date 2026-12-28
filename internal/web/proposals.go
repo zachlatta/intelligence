@@ -60,7 +60,12 @@ func (a *app) proposeWorkflow(acct accounts.Account, host string) http.HandlerFu
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		ctx := workflow.WithProposalFilerAgent(r.Context(), r.Header.Get(workflow.AgentHeader))
+		ctx, err := a.gateProposal(r.Context(), acct.ID, host, r.Header.Get(workflow.AgentHeader), req)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		ctx = workflow.WithProposalFilerAgent(ctx, r.Header.Get(workflow.AgentHeader))
 		out, err := a.propose(ctx, r, acct.ID, "host:"+host, req)
 		if err != nil {
 			workflowError(w, err)

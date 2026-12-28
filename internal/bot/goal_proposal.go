@@ -119,6 +119,29 @@ func (e *Engine) advanceProposalGoals(ctx context.Context) error {
 
 // askGoalQuestionTx publishes an ordinary question or one handed back by a bot.
 func askGoalQuestionTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, g Goal, blocked, summary string, now time.Time) ([]pending, error) {
+	ask, err := goalAskTx(ctx, tx, b, t, g, now)
+	if err != nil {
+		return nil, err
+	}
+	posts := b.OwnerMain && g.ThreadID != b.DefaultThreadID
+	if ask.unreadable && !posts {
+		return nil, blockedGoalTx(ctx, tx, b, t, g, ask, blocked, now)
+	}
+	if ask.settled || ask.part && !ask.unreadable { // it goes on by itself, as after a decision, and asks for what is left
+		progress := "The owner is not needed for it: " + ask.words()
+		if ask.part {
+			progress = "The owner was not asked, as part of it is settled. Check the rest, and ask only for that if they are still needed. " + ask.words()
+		}
+		progress = clipText(progress, maxGoalProgressBytes)
+		if _, err := tx.Exec(ctx, `UPDATE bot_goals SET status='queued', round_count=$2, pause_reason='', stall_count=0, last_progress=$3, next_round_after=NULL, updated_at=$4 WHERE id=$1`,
+			g.ID, g.RoundCount, progress, now); err != nil {
+			return nil, err
+		}
+		if err := insertGoalEventTx(ctx, tx, b.Account, g.ID, b.ID, t.ID, g.RoundCount, "resumed", "", true, "", progress, now); err != nil {
+			return nil, err
+		}
+		return nil, publish(ctx, tx, b.Account, b.ID)
+	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_goals SET status='needs_input', round_count=$2, blocked_reason=$3,
 		pause_reason='', next_round_after=NULL, updated_at=$4 WHERE id=$1`, g.ID, g.RoundCount, clipText(blocked, maxGoalProgressBytes), now); err != nil {
 		return nil, err
@@ -126,16 +149,29 @@ func askGoalQuestionTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, g Goal, bl
 	if err := insertGoalEventTx(ctx, tx, b.Account, g.ID, g.BotID, t.ID, g.RoundCount, "needs_input", GoalDecisionNeedsInput, true, blocked, summary, now); err != nil {
 		return nil, err
 	}
-	if !t.Replied {
+	if !t.Replied || ask.unreadable {
 		msg := fmt.Sprintf("Goal `%s` (**%s**) needs your input: %s", g.ID[:8], g.Title, blocked)
+		if ask.unreadable {
+			msg = fmt.Sprintf("Goal `%s` (**%s**) is blocked: what its question is about cannot be read now, so it is not asked yet. It is read again by itself.\n\n%s\nThe question: %s",
+				g.ID[:8], g.Title, itemStates(ask.items), blocked)
+		}
 		if err := postGoalNoticeMessageTx(ctx, tx, b.Account, g, t.ID, msg, now); err != nil {
 			return nil, err
 		}
 	}
 	var p *pending
-	var err error
-	if b.OwnerMain && g.ThreadID != b.DefaultThreadID {
-		p, err = goalAsksTx(ctx, tx, b, t, g, blocked, now)
+	if posts {
+		behind, err := behindAnotherTx(ctx, tx, b, ask.items, "")
+		if err != nil {
+			return nil, err
+		}
+		p, err = goalAsksTx(ctx, tx, b, t, g, blocked, behind || ask.unreadable, now)
+		if err == nil && ask.check != "" {
+			_, err = tx.Exec(ctx, `UPDATE bot_owner_posts SET check_id = $2::uuid WHERE goal_id = $1::uuid AND check_id IS NULL AND reason = 'decision' AND status IN ('waiting', 'posted')`, g.ID, ask.check)
+		}
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		if err := goalNoteTx(ctx, tx, b, g, "Needs your input on", blocked, now); err != nil {
 			return nil, err
