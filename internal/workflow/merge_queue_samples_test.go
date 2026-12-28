@@ -142,7 +142,7 @@ func newSignedRig(t *testing.T, skew time.Duration) *signedRig {
 	g.exec("UPDATE workflow_runs SET workspace_id='workspace' WHERE runtime='paseo'")
 	pub, key, err := ed25519.GenerateKey(nil)
 	if err != nil {
-		t.Fatal("cannot generate test signing key")
+		t.Fatal(err)
 	}
 	local := g.a.host
 	pin := runner.TrainTarget{Account: 1, Repo: g.k.repo, Host: "builder", Version: "current", Branch: "stable", Lane: "shared", GitHubRepoID: 1, Authority: "binding", PolicyDigest: runner.TrainDigest(local.Rules)}
@@ -212,7 +212,7 @@ func newSignedRig(t *testing.T, skew time.Duration) *signedRig {
 	s.pass = func() {
 		t.Helper()
 		if err := e.scheduleTrains(ctx, g.k, g.a); err != nil {
-			t.Fatalf("cannot schedule test releases: %s", safeCause(err))
+			t.Fatal(err)
 		}
 		g.waitWorker()
 	}
@@ -221,7 +221,7 @@ func newSignedRig(t *testing.T, skew time.Duration) *signedRig {
 		for {
 			select {
 			case <-ctx.Done():
-				t.Fatalf("timed out waiting for %s", op)
+				t.Fatal(ctx.Err())
 			case <-time.After(20 * time.Millisecond):
 			}
 			id := g.one("SELECT coalesce((SELECT id::text FROM commands WHERE status='sent' AND args->>'op'=$1 AND expires_at>$2 ORDER BY created_at DESC LIMIT 1),'')", op, e.Now())
@@ -230,13 +230,13 @@ func newSignedRig(t *testing.T, skew time.Duration) *signedRig {
 			}
 			c, err := e.reg.Command(ctx, id)
 			if err != nil {
-				t.Fatalf("cannot read release command %s", id)
+				t.Fatal(err)
 			}
 			wire := c.Wire()
 			wire.ServerTime = e.Now()
 			arg, err := hostclient.DecodeTrainArgs(c.Args)
 			if err != nil || e.SignTrain(ctx, c, &wire) != nil || !ed25519.Verify(pub, arg.SigningBytes(wire), wire.TrainSignature) {
-				t.Fatalf("invalid signature for release command %s", id)
+				t.Fatal("missing signature", err)
 			}
 			return c, arg
 		}
@@ -246,13 +246,13 @@ func newSignedRig(t *testing.T, skew time.Duration) *signedRig {
 		r.CommandID, r.RequestDigest = c.ID, arg.Digest()
 		b, err := json.Marshal(hostclient.CommandResult{Train: &r})
 		if err != nil {
-			t.Fatalf("cannot encode result for release command %s", c.ID)
+			t.Fatal(err)
 		}
 		if _, err := hostclient.DecodeTrainResult(b, c.ID, arg); err != nil {
-			t.Fatalf("invalid result for release command %s", c.ID)
+			t.Fatal(err)
 		}
 		if err := e.reg.UpdateCommand(ctx, "builder", hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandSucceeded, Result: b}, e.Now()); err != nil {
-			t.Fatalf("cannot record result for release command %s", c.ID)
+			t.Fatal(err)
 		}
 		s.pass()
 	}

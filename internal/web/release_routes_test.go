@@ -12,7 +12,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -30,8 +29,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
@@ -261,7 +258,7 @@ type pushRig struct {
 	opened  int             // how often the App's key was
 	onClaim func()          // after a claim was answered
 	onPush  func(r *http.Request)
-	grant   string // the last grant that came to the relay, and the push with it
+	grant   string // the last grant that a claim got or that came to the relay, and the push with it
 	push    []byte
 
 	claims, relays int    // requests to claim, and of Git to the relay
@@ -325,28 +322,10 @@ func (g *pushRig) logf(format string, args ...any) {
 	fmt.Fprintf(&g.said, format+"\n", args...)
 }
 
-// safeCause says what kind of failure err is by its fixed code, never by its text: Postgres, Git and the
-// engine quote what they were given, and a test's output is public.
-func safeCause(err error) string {
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "no rows"
-	}
-	if e, ok := errors.AsType[*pgconn.PgError](err); ok {
-		return "SQLSTATE " + e.Code
-	}
-	if e, ok := errors.AsType[*exec.ExitError](err); ok {
-		return fmt.Sprintf("exit %d", e.ExitCode())
-	}
-	if e, ok := errors.AsType[syscall.Errno](err); ok {
-		return e.Error()
-	}
-	return fmt.Sprintf("%T", err)
-}
-
 func (g *pushRig) one(q string, args ...any) (s string) {
 	g.t.Helper()
 	if err := g.d.Owner.QueryRow(g.t.Context(), q, args...).Scan(&s); err != nil {
-		g.t.Fatalf("cannot read release fixture row: %s", safeCause(err))
+		g.t.Fatal(g.clean("%s: %v", q, err))
 	}
 	return s
 }
@@ -354,7 +333,7 @@ func (g *pushRig) one(q string, args ...any) (s string) {
 func (g *pushRig) exec(q string, args ...any) {
 	g.t.Helper()
 	if _, err := g.d.Owner.Exec(g.t.Context(), q, args...); err != nil {
-		g.t.Fatalf("cannot update release fixture: %s", safeCause(err))
+		g.t.Fatal(g.clean("%s: %v", q, err))
 	}
 }
 
@@ -372,7 +351,7 @@ func newPushRig(t *testing.T, mod ...func(*Config)) *pushRig {
 	signer := func(name string, member bool) (*fleet.TrainSigner, ed25519.PublicKey) {
 		pub, key, err := ed25519.GenerateKey(nil)
 		if err != nil {
-			t.Fatal("cannot generate test signing key")
+			t.Fatal(err)
 		}
 		return &fleet.TrainSigner{Key: key, Member: member, Target: runner.TrainTarget{Account: account, GitHubRepoID: 7, Repo: queueRepo, Host: name, Branch: "main", Lane: "shared",
 			Version: "v", Authority: "pin", PolicyDigest: runner.TrainDigest(rules)}}, pub
@@ -386,12 +365,12 @@ func newPushRig(t *testing.T, mod ...func(*Config)) *pushRig {
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		t.Fatal("cannot generate test app key")
+		t.Fatal(err)
 	}
 	g.keyPEM = pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 	dir, err := os.MkdirTemp("", "release") // a socket's path has a short limit
 	if err != nil {
-		t.Fatal("cannot create broker directory")
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	g.socket = filepath.Join(dir, "broker.sock")
@@ -401,7 +380,7 @@ func newPushRig(t *testing.T, mod ...func(*Config)) *pushRig {
 
 	box, err := secretbox.New(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)))
 	if err != nil {
-		t.Fatal("cannot initialize release test encryption")
+		t.Fatal(err)
 	}
 	lifetime, end := context.WithCancel(context.Background()) // the last look at the pages is after the test
 	g.h = newServer(t, g.d, g.d.Owner, "v", append([]func(*Config){func(c *Config) {
@@ -446,7 +425,7 @@ func (g *pushRig) repository(rules runner.ReleaseRules) {
 	t := g.t
 	policy, err := json.Marshal(rules)
 	if err != nil {
-		t.Fatal("cannot encode test release rules")
+		t.Fatal(err)
 	}
 	remote := filepath.Join(t.TempDir(), "app.git")
 	g.seed = t.TempDir()
@@ -464,7 +443,7 @@ func (g *pushRig) repository(rules runner.ReleaseRules) {
 	e2eGit(t, g.seed, "commit", "-qm", "change")
 	g.sha = e2eGit(t, g.seed, "rev-parse", "HEAD")
 	if g.forge.bundle, err = runner.ChangeBundle(t.Context(), os.Environ(), g.seed, g.base, g.sha, runner.MaxChangeBundle); err != nil {
-		t.Fatal("cannot bundle the test change")
+		t.Fatal(err)
 	}
 }
 
@@ -478,11 +457,11 @@ func (g *pushRig) startBroker(ahead time.Duration) (warm func()) {
 	}
 	boxed, err := secretbox.New(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32)))
 	if err != nil {
-		t.Fatal("cannot initialize test broker encryption")
+		t.Fatal(err)
 	}
 	b := &secretbroker.Broker{DB: dbtest.SecretBroker(t, g.d), Box: boxed}
 	if err := b.PutRoot(t.Context(), g.settings.Account, secretbroker.GitHubReleaseKeyRoot, g.keyPEM); err != nil {
-		t.Fatal("cannot store the test broker root")
+		t.Fatal(g.clean("%v", err))
 	}
 	c := g.brokerConfig
 	open := b.ReleaseKey(c.Account)
@@ -494,7 +473,7 @@ func (g *pushRig) startBroker(ahead time.Duration) (warm func()) {
 	}
 	c.State = secretbroker.ReleaseStates(b.DB, c.Account, c.Repo, c.Branch)
 	if b.Release, err = secretbroker.NewReleaseEngine(c); err != nil {
-		t.Fatal("cannot initialize test release broker")
+		t.Fatal(err)
 	}
 	engine := reflect.ValueOf(b.Release).Elem()
 	clock := func() time.Time { return time.Now().Add(ahead) }
@@ -507,7 +486,7 @@ func (g *pushRig) startBroker(ahead time.Duration) (warm func()) {
 	}
 	ln, err := secretbroker.Listen(g.socket)
 	if err != nil {
-		t.Fatal("cannot listen on test broker socket")
+		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -522,7 +501,8 @@ func (g *pushRig) startBroker(ahead time.Duration) (warm func()) {
 func (g *pushRig) serve(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	onClaim, onPush := g.onClaim, g.onPush
-	if strings.HasSuffix(r.URL.Path, "/claim") {
+	claim := strings.HasSuffix(r.URL.Path, "/claim")
+	if claim {
 		g.claims++
 	}
 	relay, _, git := strings.Cut(r.URL.Path, "/git/")
@@ -544,7 +524,7 @@ func (g *pushRig) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
-			g.t.Error("cannot read the relay request")
+			g.t.Error(err)
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		g.mu.Lock()
@@ -557,8 +537,21 @@ func (g *pushRig) serve(w http.ResponseWriter, r *http.Request) {
 			onPush(r)
 		}
 	}
-	g.h.ServeHTTP(w, r)
-	if strings.HasSuffix(r.URL.Path, "/claim") && onClaim != nil {
+	if !claim {
+		g.h.ServeHTTP(w, r)
+		return
+	}
+	a := &answer{ResponseWriter: w}
+	g.h.ServeHTTP(a, r)
+	var signed hostclient.SignedTrainGrant
+	if json.Unmarshal(a.body.Bytes(), &signed) == nil && len(signed.Signature) != 0 {
+		if raw, err := json.Marshal(signed); err == nil { // as the host sends it to the relay
+			g.mu.Lock()
+			g.grant = base64.StdEncoding.EncodeToString(raw)
+			g.mu.Unlock()
+		}
+	}
+	if onClaim != nil {
 		onClaim()
 	}
 }
@@ -572,7 +565,7 @@ func (g *pushRig) checkLogin() (answer secretbroker.ReleaseAppCheck) {
 	g.t.Helper()
 	rec := g.browser("/api/queue/check-login", `{"repo":"`+queueRepo+`"}`)
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &answer) != nil {
-		g.t.Fatalf("invalid login check response, HTTP %d", rec.Code)
+		g.t.Fatal(g.clean("check login: %d %s", rec.Code, rec.Body))
 	}
 	return answer
 }
@@ -588,7 +581,7 @@ func (g *pushRig) formToken() string {
 	g.t.Helper()
 	s, err := g.wf.ReleaseStatus(g.t.Context(), g.settings.Account, queueRepo)
 	if err != nil || s.Binding == "" {
-		g.t.Fatal("release status has no usable binding")
+		g.t.Fatal(g.clean("release status: %+v %v", s, err))
 	}
 	return s.Binding
 }
@@ -678,13 +671,13 @@ func TestQueueConfirmChangedSetup(t *testing.T) {
 func (g *pushRig) turnOn() {
 	g.t.Helper()
 	if a := g.checkLogin(); !a.OK || a.Branch == nil || a.Branch.Tip != g.base || a.Branch.Bypass != secretbroker.ReleaseBypassNever {
-		g.t.Fatal("login check did not confirm the expected branch and protections")
+		g.t.Fatal(g.clean("the login check: %+v", a))
 	}
 	if rec := g.browser("/api/queue/settings", landBody(testPassword, g.formToken())); rec.Code != http.StatusOK {
-		g.t.Fatalf("land: %d", rec.Code)
+		g.t.Fatal(g.clean("land: %d %s", rec.Code, rec.Body))
 	}
 	if gate, err := g.wf.ReleaseGate(g.t.Context(), g.settings.Account, queueRepo); err != nil || gate != workflow.ReleasesLand {
-		g.t.Fatalf("the release gate did not open (gate=%s)", gate)
+		g.t.Fatal(g.clean("the gate is %s, %v", gate, err))
 	}
 }
 
@@ -695,12 +688,12 @@ func (g *pushRig) host() {
 	if g.hostDir == "" {
 		g.hostDir = filepath.Join(t.TempDir(), "releases")
 		if err := os.Mkdir(g.hostDir, 0o700); err != nil {
-			t.Fatal("cannot create host release directory")
+			t.Fatal(err)
 		}
 	}
 	ca := filepath.Join(t.TempDir(), "ca.pem")
 	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: g.srv.Certificate().Raw}), 0o600); err != nil {
-		t.Fatal("cannot write test certificate")
+		t.Fatal(err)
 	}
 	uid := os.Getuid()
 	line := filepath.Join(t.TempDir(), "line")
@@ -742,14 +735,20 @@ func (g *pushRig) until(what string, ok func() bool) {
 	g.t.Helper()
 	for end := time.Now().Add(60 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(end) {
-			g.mu.Lock()
-			defer g.mu.Unlock()
-			g.t.Fatalf("%s: never. releases=%s changes=%s claims=%d relays=%d HTTP=%d broker=%d", what,
-				g.one("SELECT coalesce(string_agg(release_phase, ',' ORDER BY created_at), 'none') FROM repo_merge_trains"),
-				g.one("SELECT coalesce(string_agg(status, ',' ORDER BY id), 'none') FROM repo_land_requests"),
-				g.claims, g.relays, g.relayStatus, g.brokerPushes)
+			g.t.Fatalf("%s: never.\n%s", what, g.report())
 		}
 	}
+}
+
+// report is where the releases and the changes are and why, and what the broker and the host said, cleaned.
+func (g *pushRig) report() string {
+	g.t.Helper()
+	releases := g.one("SELECT coalesce(string_agg(host||' '||release_phase||': '||why, '; ' ORDER BY created_at), '') FROM repo_merge_trains WHERE release_phase IS NOT NULL")
+	changes := g.one("SELECT coalesce(string_agg(status||': '||detail, '; '), '') FROM repo_land_requests")
+	g.mu.Lock()
+	said := g.said.String()
+	g.mu.Unlock()
+	return g.clean("releases: %s\nchanges: %s\nsaid: %s", releases, changes, said)
 }
 
 // phase drives the engine until the release is in one of phases.
@@ -782,7 +781,7 @@ func (g *pushRig) approved() {
 	t.Helper()
 	patch, err := runner.PatchIDs(t.Context(), os.Environ(), g.seed, g.base, g.sha)
 	if err != nil {
-		t.Fatal("cannot compute approved patch IDs")
+		t.Fatal(err)
 	}
 	account := g.settings.Account
 	wf := g.one(`INSERT INTO workflows(account_id,name,version,created_at,updated_at) VALUES($1,'task',1,now(),now()) RETURNING id::text`, account)
@@ -875,15 +874,48 @@ func (g *pushRig) waitHistory(ctx context.Context) {
 	}
 }
 
+// secrets are all that this rig made and nobody may read afterwards: noLeaks looks for each of them, and clean
+// takes each of them out. The host's git holds those in host while it pushes, and never those in app.
+func (g *pushRig) secrets() (host, app []string) {
+	for line := range strings.SplitSeq(string(g.keyPEM), "\n") {
+		if !strings.HasPrefix(line, "-----") {
+			app = append(app, line)
+		}
+	}
+	f := g.forge
+	f.mu.Lock()
+	app = append(app, f.jwts...)
+	for token := range f.tokens {
+		app = append(app, token, base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token)))
+	}
+	f.mu.Unlock()
+	g.mu.Lock()
+	host = []string{g.hostKey, g.grant}
+	g.mu.Unlock()
+	none := func(s string) bool { return s == "" }
+	return slices.DeleteFunc(host, none), slices.DeleteFunc(app, none)
+}
+
+// clean formats what a test prints, with a fixed word for each of the rig's secrets: a test's output is public.
+// The caller holds neither the rig's lock nor the forge's.
+func (g *pushRig) clean(format string, args ...any) string {
+	s := fmt.Sprintf(format, args...)
+	host, app := g.secrets()
+	all := slices.Concat(host, app)
+	slices.SortFunc(all, func(a, b string) int { return len(b) - len(a) }) // one can be a part of another
+	for _, secret := range all {
+		s = strings.ReplaceAll(s, secret, "[redacted]")
+	}
+	return s
+}
+
 // noLeaks looks for each secret there was in all that anybody can read afterwards.
 func (g *pushRig) noLeaks(pages string) {
 	t := g.t
 	ctx := context.Background()
 	f := g.forge
 	f.mu.Lock()
-	app := append([]string{strings.Split(string(g.keyPEM), "\n")[1]}, f.jwts...)
 	for token := range f.tokens {
-		app = append(app, token, base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token)))
 		if f.live[token] {
 			t.Error("a token was not deleted")
 		}
@@ -894,15 +926,16 @@ func (g *pushRig) noLeaks(pages string) {
 	f.mu.Unlock()
 	look := func(where, text string, secrets ...string) {
 		for _, s := range secrets {
-			if s != "" && strings.Contains(text, s) {
+			if strings.Contains(text, s) {
 				t.Errorf("a secret is in %s", where)
 			}
 		}
 	}
 	g.mu.Lock()
-	said, grant, gitEnv := g.said.String(), g.grant, g.gitEnv
+	said, gitEnv := g.said.String(), g.gitEnv
 	g.mu.Unlock()
-	all := append([]string{g.hostKey, grant}, app...)
+	host, app := g.secrets()
+	all := slices.Concat(host, app)
 	look("the logs", said+g.serverLogs(), all...)
 	look("the environment", strings.Join(os.Environ(), "\n"), all...)
 	look("the pages", pages, all...)
@@ -910,7 +943,7 @@ func (g *pushRig) noLeaks(pages string) {
 	for _, table := range []string{"audit_events", "commands", "repo_merge_trains", "repo_queue_settings", "repo_queue_events", "repo_land_requests", "workflow_run_events"} {
 		var text string
 		if err := g.d.Owner.QueryRow(ctx, "SELECT coalesce(string_agg(x::text, ' '), '') FROM "+table+" x").Scan(&text); err != nil {
-			t.Errorf("cannot scan %s for secrets", table)
+			t.Error(g.clean("%s: %v", table, err))
 		}
 		look(table, text, all...)
 	}
@@ -923,7 +956,7 @@ func (g *pushRig) noLeaks(pages string) {
 			look("the host's release folder", string(data), all...)
 			return err
 		}); err != nil {
-			t.Error("the host's release folder was not all read")
+			t.Error(g.clean("the host's release folder was not all read: %v", err))
 		}
 	}
 }
@@ -951,6 +984,10 @@ func TestReleaseLands(t *testing.T) {
 	}
 	if got := g.one("SELECT string_agg(DISTINCT summary->>'command', ',') FROM audit_events WHERE action LIKE 'merge_queue.push%'"); got != g.one("SELECT id::text FROM commands WHERE args->>'op' = 'push'") {
 		t.Fatalf("the rows of one push name the commands %s", got)
+	}
+	host, app := g.secrets()
+	if len(host) != 2 || g.clean("%s", strings.Join(slices.Concat(host, app), " ")) != strings.Repeat("[redacted] ", len(host)+len(app)-1)+"[redacted]" {
+		t.Error("a secret is left in what a test prints")
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -1081,10 +1118,13 @@ func (g *pushRig) pushOver() (string, time.Time) {
 		if id == "" {
 			var ids []string
 			if err := g.d.Owner.QueryRow(ctx, "SELECT ARRAY(SELECT id::text FROM commands WHERE args->>'op'='push')").Scan(&ids); err != nil {
+				if ctx.Err() != nil {
+					break
+				}
 				t.Fatal("cannot read push command IDs")
 			}
 			if len(ids) == 0 {
-				if err := g.wf.ReconcileLand(ctx); err != nil {
+				if err := g.wf.ReconcileLand(ctx); err != nil && ctx.Err() == nil {
 					t.Fatal("cannot advance the release to its push")
 				}
 				continue
@@ -1102,13 +1142,16 @@ func (g *pushRig) pushOver() (string, time.Time) {
 			t.Fatalf("cannot read push %s", id)
 		}
 		if c.Finished() || !c.FinishedAt.IsZero() {
+			if !c.FinishedAt.Before(c.ExpiresAt) {
+				break // it expired, or its answer came too late
+			}
 			return id, since
 		}
 	}
 	if id == "" {
-		t.Fatal("no push command was queued")
+		t.Fatalf("no push command was queued.\n%s", g.report())
 	}
-	t.Errorf("push %s did not finish in time", id)
+	t.Errorf("push %s did not finish in time.\n%s", id, g.report())
 	return id, since
 }
 
@@ -1140,12 +1183,12 @@ func (g *pushRig) checkUnknown(id string, since time.Time) {
 		a.TrainID == train && a.Lease == lease && a.Epoch == epoch && a.InputDigest == inputs && a.Attempt == attempt &&
 		a.Build != nil && len(a.Build.Train.Items) == 1 && a.Build.Train.Items[0].RunID == g.run && a.Build.Train.Items[0].Sha == g.sha &&
 		c.Kind == hostclient.MergeQueueReleaseKind && c.Host == a.Target.Host && c.Attempts == 1
-	// Claim can sample sent_at before creation. The host can only report
-	// running after both events, and does so before returning its receipt.
-	timely := sentAt != nil && startedAt != nil && finishedAt != nil &&
+	// Claim can sample sent_at before creation. The host's word that it started is only progress: the
+	// host goes on when that is lost, and one that comes after the receipt is not kept. So started_at
+	// is printed, and proves nothing.
+	timely := sentAt != nil && finishedAt != nil &&
 		!c.CreatedAt.Before(since) && !sentAt.Before(since) &&
-		!startedAt.Before(c.CreatedAt) && !startedAt.Before(*sentAt) &&
-		!finishedAt.Before(*startedAt) && !finishedAt.After(observed) &&
+		!finishedAt.Before(c.CreatedAt) && !finishedAt.Before(*sentAt) && !finishedAt.After(observed) &&
 		c.ExpiresAt.Sub(c.CreatedAt) == 45*time.Second && finishedAt.Before(c.ExpiresAt)
 	code := c.Error
 	if code != "" && code != "release_invalid" && code != "release_unsigned" {
@@ -1172,13 +1215,13 @@ func TestReleaseNothingUnaudited(t *testing.T) {
 		g := newPushRig(t)
 		g.auditFails("merge_queue.check_login")
 		if rec := g.browser("/api/queue/check-login", `{"repo":"`+queueRepo+`"}`); rec.Code != http.StatusInternalServerError {
-			t.Errorf("login check returned %d", rec.Code)
+			t.Error(g.clean("%d %s", rec.Code, rec.Body))
 		}
 		if n := g.one("SELECT count(*)::text FROM repo_queue_settings WHERE land_check IS NOT NULL OR land_checked_at IS NOT NULL"); n != "0" {
 			t.Error("the check was kept")
 		}
 		if rec := g.browser("/api/queue/settings", landBody(testPassword, g.formToken())); rec.Code != http.StatusConflict {
-			t.Errorf("land: %d", rec.Code)
+			t.Error(g.clean("land: %d %s", rec.Code, rec.Body))
 		}
 	})
 	for _, c := range []struct {

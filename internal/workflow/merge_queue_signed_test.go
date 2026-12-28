@@ -104,7 +104,8 @@ func (s *signedRig) next(op string) (fleet.Command, hostclient.TrainArgs) {
 			return s.command(op)
 		}
 	}
-	s.t.Fatalf("no %s command after eight release passes: %s", op, s.states())
+	s.t.Fatalf("no %s: releases %s; requests %s", op, s.one("SELECT string_agg(release_phase||': '||why, '; ' ORDER BY created_at) FROM repo_merge_trains"),
+		s.one("SELECT string_agg(status||': '||detail, '; ' ORDER BY id) FROM repo_land_requests"))
 	return fleet.Command{}, hostclient.TrainArgs{}
 }
 
@@ -120,7 +121,7 @@ func (s *signedRig) built() runner.TrainBuild {
 	c, arg := s.next("assemble")
 	b, err := s.local.Assemble(s.ctx, arg.Items)
 	if err != nil {
-		s.t.Fatalf("cannot assemble release command %s", c.ID)
+		s.t.Fatal(err)
 	}
 	b.Remote, b.Checkout = s.pin.Repo, strings.Repeat("a", 64)
 	plan := runner.PlanResult{Base: s.base, Mode: runner.QueueLand, Trains: []runner.PlannedTrain{b.Train}, Out: b.Out}

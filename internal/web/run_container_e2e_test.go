@@ -433,7 +433,7 @@ func e2eGit(t *testing.T, dir string, args ...string) string {
 		"GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.com")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("fixture git %s failed: %s", args[0], safeCause(err))
+		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return strings.TrimSpace(string(out))
 }
