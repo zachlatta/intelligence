@@ -294,7 +294,7 @@ type QueueSettingsChange struct {
 	// release checks run without a wall around them. It replaces the whole list.
 	UnwalledHostAllowlist *map[string][]string `json:"unwalledHostAllowlist,omitempty" tstype:"Record<string, string[]> | null"`
 	// Password and LandBinding go with mode land alone: the owner's password, which the route checks and
-	// takes out, and the setup that the page showed them.
+	// takes out, and the token for the setup and release rules that the page showed them.
 	Password    string `json:"password,omitempty"`
 	LandBinding string `json:"landBinding,omitempty"`
 	// Recovery is a separate owner decision. It never restarts the queue.

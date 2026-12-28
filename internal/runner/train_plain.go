@@ -38,6 +38,7 @@ type PlainTrainChecks struct {
 
 	// For tests; the zero values mean the real ones.
 	getuid func() int
+	now    func() time.Time
 	kill   func(pid int, sig syscall.Signal) error
 	grace  time.Duration
 }
@@ -62,7 +63,7 @@ const (
 
 var _ TrainIsolation = PlainTrainChecks{}
 
-func (p PlainTrainChecks) Run(ctx context.Context, dir string, env []string, c GateCheck) (GateOutcome, error) {
+func (p PlainTrainChecks) Run(ctx context.Context, before func(context.Context) error, dir string, env []string, c GateCheck) (GateOutcome, error) {
 	getuid := p.getuid
 	if getuid == nil {
 		getuid = os.Getuid
@@ -93,7 +94,7 @@ func (p PlainTrainChecks) Run(ctx context.Context, dir string, env []string, c G
 		files = held
 		child = append(child, plainLineHeld+"=1")
 	}
-	return p.run(ctx, dir, child, files, c)
+	return p.run(ctx, before, dir, child, files, c)
 }
 
 // line waits for the host's test line, at most MaxWait.
@@ -109,8 +110,13 @@ func (p PlainTrainChecks) line(ctx context.Context, dir, command string) (func()
 	defer cancel()
 	release, files, err := p.Lock(wait, dir, command)
 	// First of all, since Lock may still take the line as its time ends: too late to start work.
+	now := p.now
+	if now == nil {
+		now = time.Now
+	}
+	deadline, _ := wait.Deadline()
 	late := ctx.Err()
-	if late == nil && wait.Err() != nil {
+	if late == nil && (wait.Err() != nil || !now().Before(deadline)) {
 		late = ErrTrainLine
 	}
 	switch {
@@ -177,7 +183,7 @@ func plainCheckEnv(host, call []string) ([]string, error) {
 	return out, nil
 }
 
-func (p PlainTrainChecks) run(ctx context.Context, dir string, env []string, files []*os.File, c GateCheck) (GateOutcome, error) {
+func (p PlainTrainChecks) run(ctx context.Context, before func(context.Context) error, dir string, env []string, files []*os.File, c GateCheck) (GateOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return GateOutcome{}, err
 	}
@@ -193,6 +199,16 @@ func (p PlainTrainChecks) run(ctx context.Context, dir string, env []string, fil
 	cmd.Dir, cmd.Env = dir, env
 	cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = w, w, files
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if before != nil {
+		if err := before(ctx); err != nil {
+			_ = w.Close()
+			return GateOutcome{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			_ = w.Close()
+			return GateOutcome{}, err
+		}
+	}
 	start := time.Now()
 	err = cmd.Start()
 	_ = w.Close()

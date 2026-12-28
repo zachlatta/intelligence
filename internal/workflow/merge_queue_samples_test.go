@@ -150,6 +150,7 @@ func newSignedRig(t *testing.T, skew time.Duration) *signedRig {
 	g.a.signer = &fleet.TrainSigner{Key: key, Target: pin}
 	g.a.members = map[string]*fleet.TrainSigner{"builder": {Key: key, Target: pin, Member: true}}
 	e := g.engine()
+	e.ReleaseSetup.Signs = func(_ context.Context, host string) (bool, error) { return host == pin.Host, nil }
 	elapsed := new(atomic.Int64)
 	e.Now = func() time.Time { return time.Now().UTC().Add(time.Duration(elapsed.Load())) }
 	unreadable := new(atomic.Bool)

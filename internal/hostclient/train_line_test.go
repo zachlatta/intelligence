@@ -21,7 +21,12 @@ import (
 // lineChecks passes every check but the suite, for which it gives err.
 type lineChecks struct{ err error }
 
-func (l lineChecks) Run(_ context.Context, _ string, _ []string, c runner.GateCheck) (runner.GateOutcome, error) {
+func (l lineChecks) Run(ctx context.Context, before func(context.Context) error, _ string, _ []string, c runner.GateCheck) (runner.GateOutcome, error) {
+	if before != nil {
+		if err := before(ctx); err != nil {
+			return runner.GateOutcome{}, err
+		}
+	}
 	if c.Name == "suite" {
 		return runner.GateOutcome{}, l.err
 	}
@@ -35,7 +40,7 @@ func TestTrainLineReachesTheServer(t *testing.T) {
 	const run, repo = "00000000-0000-4000-8000-000000000001", "github.com/acme/app"
 	rules := runner.ReleaseRules{Branch: "main", Lane: "shared", Watch: "2m", MigrationOrder: "timestamp", Migrations: []string{"schema/"},
 		Schema: []string{"models/"}, Ancestors: []string{}, Conditional: map[string]string{}, CI: []string{"checks"}, Preflight: "true",
-		Suite: "make test", Docker: "true", Compatibility: "true", Health: "app", BotStart: "any", Post: []string{"smoke"}}
+		Suite: "make test", Docker: "true docker", Compatibility: "true", Health: "app", BotStart: "any", Post: []string{"smoke"}}
 	seed, dir := t.TempDir(), t.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -74,7 +79,7 @@ func TestTrainLineReachesTheServer(t *testing.T) {
 		return runner.GateCheck{Name: name, Run: command, Timeout: time.Hour, Required: true}
 	}
 	b := runner.TrainBuild{Host: "builder", Remote: repo, Checkout: strings.Repeat("a", 64), Rules: rules,
-		Checks: []runner.GateCheck{check("preflight", "true"), check("suite", "make test"), check("docker", "true")},
+		Checks: []runner.GateCheck{check("preflight", "true"), check("suite", "make test"), check("docker", "true docker")},
 		Post:   []string{"bot:any", "ci:checks", "health:app", "post:smoke"},
 		Train: runner.PlannedTrain{Base: base, Tip: tip, Items: []runner.PlanOutcome{
 			{RunID: run, Sha: tip, State: runner.PlanTrain, Base: base, Tip: tip, Commits: 1}}}}
@@ -146,7 +151,12 @@ func TestTrainLineReachesTheServer(t *testing.T) {
 // noChecks fails the test when a check starts.
 type noChecks struct{ t *testing.T }
 
-func (n noChecks) Run(_ context.Context, _ string, _ []string, c runner.GateCheck) (runner.GateOutcome, error) {
+func (n noChecks) Run(ctx context.Context, before func(context.Context) error, _ string, _ []string, c runner.GateCheck) (runner.GateOutcome, error) {
+	if before != nil {
+		if err := before(ctx); err != nil {
+			return runner.GateOutcome{}, err
+		}
+	}
 	n.t.Errorf("%s started without the server's word", c.Name)
 	return runner.GateOutcome{}, errors.New("not allowed")
 }

@@ -43,7 +43,7 @@ type ReleaseStatus struct {
 type ReleaseSetup struct {
 	Missing []string // the names of settings that are not there, or not right
 	// Signs says whether release commands are signed on host's connection of now. They are not on one that
-	// does not count as encrypted, and then the host is sent none. Nil: nobody knows, and /queue is silent.
+	// does not count as encrypted, and then the host is sent none. Without it, no remote host is eligible.
 	Signs func(ctx context.Context, host string) (bool, error)
 	// RulesDiffer says whether the repository's release.json is known to be other than the server's
 	// rules. Nil: it is not known.
@@ -57,6 +57,11 @@ const (
 	noticeStale   = "The setup changed since you confirmed. Confirm again."
 	noticeOneSent = "One push was already sent. It cannot be called back."
 )
+
+// confirmationToken covers the rules as well as the setup shared with the broker.
+func (a trainAuthority) confirmationToken() string {
+	return runner.TrainDigest([]string{a.binding, a.policy})
+}
 
 // ReleaseStatus says how releases of repo stand. ErrNotFound: it has no merge queue.
 func (e *Engine) ReleaseStatus(ctx context.Context, account int64, repo string) (ReleaseStatus, error) {
@@ -78,12 +83,12 @@ func (e *Engine) ReleaseStatus(ctx context.Context, account int64, repo string) 
 		need("server_setup", NeedSetup, "The server's release settings are missing: "+names+".")
 		return out, nil
 	}
-	out.Binding = a.binding
+	out.Binding = a.confirmationToken()
 	_, out.Gate = e.gateOf(k, a, s)
 	if !a.walled {
 		out.Notices = append(out.Notices, NoticeNoWall)
 	}
-	check, checked := releaseCheckOf(s)
+	check, checked := a.releaseCheckOf(s)
 	if checked && check.Branch != nil && check.Branch.Bypass == secretbroker.ReleaseBypassUnknown {
 		out.Notices = append(out.Notices, noticeBypass)
 	}
@@ -98,27 +103,11 @@ func (e *Engine) ReleaseStatus(ctx context.Context, account int64, repo string) 
 		need("no_sealing_key", NeedSetup, "The server has no key to seal a confirmation with.")
 	}
 	// One host must be both: online with this version, and on a connection that its commands are signed for.
-	online, signs := false, false
-	for _, host := range a.hosts() {
-		on, _ := a.on(host)
-		up, err := e.trainOnline(ctx, e.p, k, on)
-		if err != nil {
-			return out, err
-		}
-		if !up {
-			continue
-		}
-		online, signs = true, true
-		if e.ReleaseSetup.Signs != nil {
-			if signs, err = e.ReleaseSetup.Signs(ctx, host); err != nil {
-				return out, err
-			}
-		}
-		if signs {
-			break
-		}
+	hosts, online, err := e.eligibleTrainHosts(ctx, e.p, k, a)
+	if err != nil {
+		return out, err
 	}
-	if online && !signs {
+	if online && len(hosts) == 0 {
 		need("proxy", NeedSetup, "No connection to a release host counts as encrypted, so no command is signed.")
 	}
 	if !online {
@@ -147,9 +136,9 @@ func (e *Engine) ReleaseStatus(ctx context.Context, account int64, repo string) 
 }
 
 // releaseCheckOf is the last check of the release App's login; false when there is none.
-func releaseCheckOf(s landSettings) (secretbroker.ReleaseAppCheck, bool) {
+func (a trainAuthority) releaseCheckOf(s landSettings) (secretbroker.ReleaseAppCheck, bool) {
 	var c secretbroker.ReleaseAppCheck
-	if s.checkedAt == nil || len(s.check) == 0 || json.Unmarshal(s.check, &c) != nil {
+	if s.checkedAt == nil || len(s.check) == 0 || json.Unmarshal(s.check, &c) != nil || c.Binding == "" || c.Binding != a.binding {
 		return secretbroker.ReleaseAppCheck{}, false
 	}
 	return c, true
@@ -199,12 +188,12 @@ func (e *Engine) readyToLand(k queueRepo, a QueueActor, s landSettings, binding 
 		return conflict("This server is not set up for releases of this repository.")
 	case e.SecretBox == nil:
 		return conflict("The server has no key to seal a confirmation with.")
-	case binding == "" || binding != bound.binding:
+	case binding == "" || binding != bound.confirmationToken():
 		return conflict("The release setup changed. Reload the page.")
 	case s.fileMode != runner.QueueLand:
 		return conflict("%s on the main branch does not say mode land.", runner.QueueFile)
 	}
-	if c, ok := releaseCheckOf(s); !ok || !c.OK || !e.releaseCheckFresh(s) {
+	if c, ok := bound.releaseCheckOf(s); !ok || !c.OK || !e.releaseCheckFresh(s) {
 		return conflict("Check the release login first.")
 	}
 	return nil

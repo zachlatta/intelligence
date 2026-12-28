@@ -545,6 +545,7 @@ func TestWaitReleasesStartsNothingMore(t *testing.T) {
 
 func (g *releaseRig) checked(e *Engine, c secretbroker.ReleaseAppCheck) {
 	g.t.Helper()
+	c.Binding = g.a.binding
 	if err := e.SaveReleaseCheck(g.t.Context(), releaseOwner(), g.k.repo, c); err != nil {
 		g.t.Fatal(err)
 	}
@@ -559,7 +560,7 @@ func TestTurningReleasesOn(t *testing.T) {
 	}
 	owner := releaseOwner()
 	owner.Confirmed = true
-	good := QueueSettingsChange{Repo: g.k.repo, Mode: &land, Password: "a-made-up-password", LandBinding: g.a.binding}
+	good := QueueSettingsChange{Repo: g.k.repo, Mode: &land, Password: "a-made-up-password", LandBinding: g.a.confirmationToken()}
 	refused := func(what string, a QueueActor, c QueueSettingsChange, e *Engine, says string) {
 		t.Helper()
 		err := e.SetQueue(ctx, a, c)
@@ -653,7 +654,7 @@ func TestReleaseStatus(t *testing.T) {
 	if got, s := codes(bare); got != "server_setup" || s.Gate != ReleasesOff || !strings.Contains(s.Needs[0].Text, "RELEASE_HOSTS") {
 		t.Fatalf("not set up: %s %+v", got, s)
 	}
-	if got, s := codes(g.engine()); got != "" || s.Gate != ReleasesLand || s.Binding != g.a.binding || !slices.Contains(s.Notices, NoticeNoWall) {
+	if got, s := codes(g.engine()); got != "" || s.Gate != ReleasesLand || s.Binding != g.a.confirmationToken() || !slices.Contains(s.Notices, NoticeNoWall) {
 		t.Fatalf("on: %s %+v", got, s)
 	}
 	g.exec("UPDATE repo_queue_settings SET updated_at=updated_at+interval '1 second'")
@@ -771,7 +772,7 @@ func TestBindReleases(t *testing.T) {
 
 func TestResolveStuckTrain(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"not there", "there, host back", "there, host gone", "unknown, not there"} {
+	for _, kind := range []string{"not there", "there, host back", "there, host gone", "there, unsigned", "there, range lost", "unknown, not there"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
 			g := releaseFixture(t, "true")
@@ -784,6 +785,9 @@ func TestResolveStuckTrain(t *testing.T) {
 			var broken error
 			engine := func() *Engine {
 				e := g.engine()
+				if kind == "there, unsigned" {
+					e.ReleaseSetup.Signs = func(context.Context, string) (bool, error) { return false, nil }
+				}
 				e.MainTip = func(_ context.Context, repo, branch, commit string) (bool, error) {
 					asked++
 					if repo != g.k.repo || branch != "stable" || commit != g.one("SELECT tip_sha FROM repo_merge_trains WHERE id=$1", id) {
@@ -800,8 +804,9 @@ func TestResolveStuckTrain(t *testing.T) {
 				}
 			}
 			refused("not sent", releaseOwner(), id, "no push with an unknown result")
-			if _, err := engine().beginTrainPush(ctx, g.k, g.a, id); err != nil {
-				t.Fatal(err)
+			// The original host could sign. Only its returning stream lost signing.
+			if sent, err := g.engine().beginTrainPush(ctx, g.k, g.a, id); err != nil || sent.ID != id {
+				t.Fatalf("push was not authorized: %v", err)
 			}
 			refused("just sent", releaseOwner(), id, "may still be accepted")
 			if kind == "unknown, not there" {
@@ -836,19 +841,28 @@ func TestResolveStuckTrain(t *testing.T) {
 			if kind == "there, host gone" {
 				g.exec("UPDATE hosts SET connected=false,last_seen=now()-interval '1 day'")
 			}
+			if kind == "there, range lost" {
+				g.a.host.Dir = t.TempDir()
+			}
 			if err := engine().ResolveStuckTrain(ctx, releaseOwner(), id, "the machine burned down"); err != nil {
 				t.Fatal(err)
 			}
 			got := g.one(`SELECT t.release_phase||' '||q.status||' '||(q.lease_id IS NOT NULL)||' '||(coalesce(q.landed_sha,'')=t.tip_sha)||' '
 				||(SELECT count(*) FROM repo_land_leases WHERE released_at IS NULL)||' '||(SELECT stopped FROM repo_queue_settings) FROM repo_merge_trains t, repo_land_requests q WHERE t.id=$1`, id)
-			want := map[string]string{"not there": "blocked canceled false false 0 false", "unknown, not there": "blocked canceled false false 0 false", "there, host back": "deploying landing true true 1 false", "there, host gone": "closed failed true true 0 true"}[kind]
+			unwatched := strings.HasPrefix(kind, "there,") && kind != "there, host back"
+			want := "blocked canceled false false 0 false"
+			if unwatched {
+				want = "closed failed true true 0 true"
+			} else if kind == "there, host back" {
+				want = "deploying landing true true 1 false"
+			}
 			if got != want {
 				t.Fatalf("%s, want %s", got, want)
 			}
 			if g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.resolve_stuck' AND result='done' AND strpos(summary::text,'burned down')>0") != "1" {
 				t.Fatal("not audited")
 			}
-			if n := g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.resolve_stuck' AND strpos(summary::text,'Nobody watched')>0"); (n == "1") != (kind == "there, host gone") {
+			if n := g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.resolve_stuck' AND strpos(summary::text,'Nobody watched')>0"); (n == "1") != unwatched {
 				t.Fatal("the record does not say whether the deployment was watched")
 			}
 			if g.tip() != g.base || g.one("SELECT count(*)::text FROM repo_merge_train_steps WHERE kind='push'") != "0" {

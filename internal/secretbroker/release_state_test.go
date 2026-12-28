@@ -208,7 +208,7 @@ func TestReleaseClient(t *testing.T) {
 	}
 	g := newReleaseRig(t)
 	c := releaseSocket(t, Handler(&Broker{Release: g.engine}, "v"))
-	check := ReleaseCheck{ID: relCmd, Host: "builder", Repo: relRepo, Expires: g.now().UTC().Add(30 * time.Second)}
+	check := ReleaseCheck{Binding: g.cfg.Binding(), ID: relCmd, Host: "builder", Repo: relRepo, Expires: g.now().UTC().Add(30 * time.Second)}
 	if a, err := c.ReleaseCheck(ctx, SignedReleaseCheck{Check: check, Signature: ed25519.Sign(g.key, check.SigningBytes())}); err != nil || !a.OK || a.Branch == nil || a.Branch.Tip != g.base {
 		t.Fatalf("%+v %v", a, err)
 	}

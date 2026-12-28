@@ -7,6 +7,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 // A release whose host went away as it pushed. Only that host knows how the push ended, and it may never
@@ -20,7 +23,7 @@ const stuckAfter = time.Minute
 // no credential. An error proves nothing.
 type MainTip func(ctx context.Context, repo, branch, commit string) (contains bool, err error)
 
-// ResolveStuckTrain settles the release id, whose push has no known result, by what its branch holds now.
+// ResolveStuckTrain settles an unknown push or a delivery whose host can no longer verify its range.
 // Only the owner can, and only once the push can no longer be accepted. It never pushes: a release that is
 // on the branch counts as delivered, and any other one is over, its changes free to be handed over again.
 func (e *Engine) ResolveStuckTrain(ctx context.Context, a QueueActor, id, why string) error {
@@ -52,17 +55,40 @@ func (e *Engine) ResolveStuckTrain(ctx context.Context, a QueueActor, id, why st
 	if err != nil {
 		return conflict("The branch could not be read. Nothing was changed. Try again.")
 	}
+	deploying := seen.Phase == "deploying"
+	if deploying && !contains {
+		return conflict("The branch no longer contains this delivery. Check the deployment.")
+	}
 	text := fmt.Sprintf("resolved by owner: commit %s not on %s after push host went away", shortSha(b.Train.Tip), b.Rules.Branch)
 	if contains {
-		text = fmt.Sprintf("resolved by owner: commit %s is on %s, and its push host went away", shortSha(b.Train.Tip), b.Rules.Branch)
+		text = fmt.Sprintf("resolved by owner: commit %s is on %s", shortSha(b.Train.Tip), b.Rules.Branch)
 	}
 	if why != "" {
 		text += " (" + why + ")"
 	}
-	watched := false
+	var online, watched bool
+	var verifiedAt time.Time
 	if contains {
-		if watched, err = e.stuckHostBack(ctx, e.p, k, b.Host); err != nil {
+		if online, err = e.stuckHostBack(ctx, e.p, k, b.Host); err != nil {
 			return err
+		}
+		if online {
+			// Ask the original host for this exact build outside the transaction.
+			// A reconnect alone says nothing about the receipt on its disk.
+			bound, _ := e.binding(k)
+			on, _ := bound.on(b.Host)
+			q := hostclient.TrainInspection{Kind: "range", Build: &b}
+			var sample trainSample
+			if on.signer != nil {
+				sample = e.inspectTrain(ctx, k, on, trainQuestion{b.Host, q})
+			} else {
+				sample = on.localSample(ctx, "range", q, e.Now)
+			}
+			watched = sample.Result == "pass" && sample.Head == b.Train.Tip
+			verifiedAt = sample.At
+		}
+		if deploying && watched {
+			return conflict("The release host can still verify this delivery.")
 		}
 		if !watched {
 			text += ". Nobody watched the deployment: check it yourself"
@@ -73,7 +99,7 @@ func (e *Engine) ResolveStuckTrain(ctx context.Context, a QueueActor, id, why st
 		if err != nil {
 			return err
 		}
-		if t.Phase != seen.Phase || t.Lease != seen.Lease || t.Command != seen.Command || t.Epoch != seen.Epoch || t.Build.Train.Tip != b.Train.Tip {
+		if t.Phase != seen.Phase || t.Lease != seen.Lease || t.Command != seen.Command || t.Epoch != seen.Epoch || runner.TrainDigest(t.Build) != runner.TrainDigest(b) {
 			return conflict("The release moved on meanwhile. Reload the page.")
 		}
 		now := e.Now()
@@ -84,15 +110,20 @@ func (e *Engine) ResolveStuckTrain(ctx context.Context, a QueueActor, id, why st
 			}
 			return t.abort(ctx, tx, text, false, now)
 		}
-		if err := t.delivered(ctx, tx, now); err != nil {
-			return err
-		}
 		if back, err := e.stuckHostBack(ctx, tx, k, b.Host); err != nil {
 			return err
-		} else if back != watched {
+		} else if back != online {
 			return conflict("The release's host came or went meanwhile. Reload the page.") // the record would say otherwise
 		}
+		if !deploying {
+			if err := t.delivered(ctx, tx, now); err != nil {
+				return err
+			}
+		}
 		if watched {
+			if now.Before(verifiedAt) || now.Sub(verifiedAt) > 15*time.Second {
+				return conflict("The release check is stale. Try again.")
+			}
 			return nil
 		}
 		if err := stopRelease(ctx, tx, k, text, now); err != nil {
@@ -108,7 +139,7 @@ func (e *Engine) ResolveStuckTrain(ctx context.Context, a QueueActor, id, why st
 	})
 }
 
-// stuckHostBack says whether host can watch a deployment, as after any push.
+// stuckHostBack checks the current version and signing stream. The range is checked separately.
 func (e *Engine) stuckHostBack(ctx context.Context, q rowQuerier, k queueRepo, host string) (bool, error) {
 	bound, ok := e.binding(k)
 	if !ok {
@@ -121,7 +152,7 @@ func (e *Engine) stuckHostBack(ctx context.Context, q rowQuerier, k queueRepo, h
 	return e.trainOnline(ctx, q, k, on)
 }
 
-// stuckTrain is the release id of k, if its push has no known result and can no longer be accepted.
+// stuckTrain checks that a push can no longer be accepted, including for an existing delivery.
 func (e *Engine) stuckTrain(ctx context.Context, q interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	rowQuerier
@@ -137,7 +168,7 @@ func (e *Engine) stuckTrain(ctx context.Context, q interface {
 	if err != nil {
 		return t, err
 	}
-	if t.Phase != "pushing" && t.Phase != "uncertain" {
+	if t.Phase != "pushing" && t.Phase != "uncertain" && t.Phase != "deploying" {
 		return t, conflict("This release has no push with an unknown result.")
 	}
 	var end *time.Time

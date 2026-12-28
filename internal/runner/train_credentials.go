@@ -69,8 +69,10 @@ const ReleaseGrantHeader = "X-Intelligence-Release"
 
 // TrainIsolation runs a release's checks. It must end what they started before it returns. How far the
 // checks can reach is the implementation's: PlainTrainChecks has no wall around them.
+// When before is set, Run must call it after acquiring capacity, immediately before
+// starting the command. A refusal must be returned without running the command.
 type TrainIsolation interface {
-	Run(context.Context, string, []string, GateCheck) (GateOutcome, error)
+	Run(ctx context.Context, before func(context.Context) error, dir string, env []string, check GateCheck) (GateOutcome, error)
 }
 
 var ErrTrainMismatch = errors.New("release evidence disagrees with the pinned range")

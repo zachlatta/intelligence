@@ -326,7 +326,7 @@ func (a *app) checkReleaseLogin(by workflow.QueueActor) http.HandlerFunc {
 			return
 		}
 		signer := s.Hosts[0].Signer // BindReleases took no setup without one
-		q := secretbroker.ReleaseCheck{ID: newStreamID(), Host: signer.Target.Host, Repo: s.Repo, Expires: a.cfg.Now().UTC().Add(30 * time.Second)}
+		q := secretbroker.ReleaseCheck{ID: newStreamID(), Host: signer.Target.Host, Repo: s.Repo, Binding: s.Binding(), Expires: a.cfg.Now().UTC().Add(30 * time.Second)}
 		ctx, cancel := context.WithDeadline(r.Context(), q.Expires)
 		defer cancel()
 		answer, err := broker.ReleaseCheck(ctx, secretbroker.SignedReleaseCheck{Check: q, Signature: ed25519.Sign(signer.Key, q.SigningBytes())})
@@ -335,11 +335,20 @@ func (a *app) checkReleaseLogin(by workflow.QueueActor) http.HandlerFunc {
 			workflowMessage(w, http.StatusBadGateway, "The secret broker did not answer. Please try again.")
 			return
 		}
+		// A broker with older or different settings must also retire a previous success.
+		mismatch := answer.Binding != q.Binding
+		if mismatch && answer.OK {
+			answer = secretbroker.ReleaseAppCheck{Code: "setup_mismatch", Reason: "The server and the secret broker have different release settings."}
+		}
 		if err := a.wf.SaveReleaseCheck(r.Context(), by, s.Repo, answer); err != nil {
 			queueAnswer(w, err)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
+		if mismatch {
+			workflowMessage(w, http.StatusConflict, answer.Reason)
+			return
+		}
 		writeJSON(w, answer)
 	}
 }

@@ -623,7 +623,7 @@ func TestReleaseLongestLife(t *testing.T) {
 			return g.push(g.sign(grant), g.body()).Code
 		},
 		"check": func(g *releaseRig, life time.Duration) string {
-			c := ReleaseCheck{ID: relLease, Host: "builder", Repo: relRepo, Expires: g.now().UTC().Add(life)}
+			c := ReleaseCheck{Binding: g.cfg.Binding(), ID: relLease, Host: "builder", Repo: relRepo, Expires: g.now().UTC().Add(life)}
 			return g.engine.CheckApp(g.t.Context(), SignedReleaseCheck{Check: c, Signature: ed25519.Sign(g.key, c.SigningBytes())}).Code
 		},
 		"branch": func(g *releaseRig, life time.Duration) string {
@@ -693,7 +693,10 @@ func TestReleaseLeaseStaysUsed(t *testing.T) {
 	g := newReleaseRig(t)
 	g.advance(0)
 	g.state.LeaseUntil = g.now().Add(5 * time.Hour)
-	g.onPush = func(w http.ResponseWriter) bool { http.Error(w, "upstream-secret-detail", http.StatusBadGateway); return true }
+	g.onPush = func(w http.ResponseWriter) bool {
+		http.Error(w, "upstream-secret-detail", http.StatusBadGateway)
+		return true
+	}
 	body := g.body()
 	if r := g.push(g.sign(g.grant()), body); r.Outcome != ReleaseUnknown {
 		t.Fatalf("%+v", r)
@@ -773,7 +776,7 @@ func TestReleaseGrantIsChecked(t *testing.T) {
 		t.Parallel()
 		g := newReleaseRig(t)
 		grant := g.grant()
-		c := ReleaseCheck{ID: relLease, Host: "builder", Repo: relRepo, Expires: grant.Expires}
+		c := ReleaseCheck{Binding: g.cfg.Binding(), ID: relLease, Host: "builder", Repo: relRepo, Expires: grant.Expires}
 		g.refused(g.push(hostclient.SignedTrainGrant{Grant: grant, Signature: ed25519.Sign(g.key, c.SigningBytes())}, g.body()), codeBadGrant)
 	})
 }
@@ -1031,13 +1034,39 @@ func TestReleaseWeakCredentials(t *testing.T) {
 func (g *releaseRig) check() ReleaseAppCheck {
 	g.t.Helper()
 	g.n++
-	c := ReleaseCheck{ID: fmt.Sprintf("00000000-0000-4000-9000-%012d", g.n), Host: "builder", Repo: relRepo, Expires: g.now().UTC().Add(30 * time.Second)}
+	c := ReleaseCheck{Binding: g.cfg.Binding(), ID: fmt.Sprintf("00000000-0000-4000-9000-%012d", g.n), Host: "builder", Repo: relRepo, Expires: g.now().UTC().Add(30 * time.Second)}
 	r := g.engine.CheckApp(g.t.Context(), SignedReleaseCheck{Check: c, Signature: ed25519.Sign(g.key, c.SigningBytes())})
 	b, _ := json.Marshal(r)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.said.Write(b)
 	return r
+}
+
+func TestReleaseCheckBindsSetup(t *testing.T) {
+	t.Parallel()
+	g := newReleaseRig(t)
+	c := ReleaseCheck{ID: relLease, Host: "builder", Repo: relRepo, Expires: g.now().UTC().Add(30 * time.Second), Binding: g.cfg.Binding()}
+	sig := ed25519.Sign(g.key, c.SigningBytes())
+	keys, _, _ := g.counts()
+	app, branch := g.cfg, g.cfg
+	app.AppID, branch.Branch = "98765", "stable"
+	for _, binding := range []string{"", app.Binding(), branch.Binding()} {
+		other := c
+		other.Binding = binding
+		if r := g.engine.CheckApp(t.Context(), SignedReleaseCheck{Check: other, Signature: sig}); r.Code != codeBadGrant {
+			t.Errorf("signature did not cover the binding: %+v", r)
+		}
+		if r := g.engine.CheckApp(t.Context(), SignedReleaseCheck{Check: other, Signature: ed25519.Sign(g.key, other.SigningBytes())}); r.OK || r.Code != "setup_mismatch" || r.Reason == "" {
+			t.Errorf("different setup: %+v", r)
+		}
+	}
+	if after, _, _ := g.counts(); after != keys {
+		t.Error("opened a key for a different setup")
+	}
+	if r := g.engine.CheckApp(t.Context(), SignedReleaseCheck{Check: c, Signature: sig}); !r.OK || r.Binding != c.Binding {
+		t.Errorf("checked setup: %+v", r)
+	}
 }
 
 func TestReleaseCheckOnTheOwnersClick(t *testing.T) {
@@ -1049,7 +1078,7 @@ func TestReleaseCheckOnTheOwnersClick(t *testing.T) {
 		t.Fatalf("%+v %+v", r, r.Branch)
 	}
 	g.readOnly(r.Branch, 1)
-	c := ReleaseCheck{ID: relLease, Host: "builder", Repo: relRepo, Expires: time.Now().UTC().Add(30 * time.Second)}
+	c := ReleaseCheck{Binding: g.cfg.Binding(), ID: relLease, Host: "builder", Repo: relRepo, Expires: time.Now().UTC().Add(30 * time.Second)}
 	good := SignedReleaseCheck{Check: c, Signature: ed25519.Sign(g.key, c.SigningBytes())}
 	forged := good
 	forged.Check.ID = relTrain
@@ -1244,7 +1273,7 @@ func TestReleaseWrongTokenIsDeleted(t *testing.T) {
 			return r.Outcome != ReleaseRefused, r.Code, r.Revoked
 		},
 		"check": func(ctx context.Context, g *releaseRig) (bool, string, bool) {
-			c := ReleaseCheck{ID: relLease, Host: "builder", Repo: relRepo, Expires: g.now().UTC().Add(30 * time.Second)}
+			c := ReleaseCheck{Binding: g.cfg.Binding(), ID: relLease, Host: "builder", Repo: relRepo, Expires: g.now().UTC().Add(30 * time.Second)}
 			r := g.engine.CheckApp(ctx, SignedReleaseCheck{Check: c, Signature: ed25519.Sign(g.key, c.SigningBytes())})
 			return r.OK, r.Code, r.Branch != nil && r.Branch.Revoked
 		},
@@ -1466,7 +1495,10 @@ func TestReleaseUnknownResult(t *testing.T) {
 			g.onPush = func(http.ResponseWriter) bool { panic(http.ErrAbortHandler) }
 		},
 		"server error": func(g *releaseRig) {
-			g.onPush = func(w http.ResponseWriter) bool { http.Error(w, "upstream-secret-detail", http.StatusBadGateway); return true }
+			g.onPush = func(w http.ResponseWriter) bool {
+				http.Error(w, "upstream-secret-detail", http.StatusBadGateway)
+				return true
+			}
 		},
 		"no report": func(g *releaseRig) {
 			g.onPush = func(w http.ResponseWriter) bool { _, _ = io.WriteString(w, "0000"); return true }
@@ -1594,7 +1626,7 @@ func TestReleaseHandler(t *testing.T) {
 			t.Fatalf("%d %s", code, body)
 		}
 	}
-	c := ReleaseCheck{ID: relLease, Host: "builder", Repo: relRepo, Expires: time.Now().UTC().Add(30 * time.Second)}
+	c := ReleaseCheck{Binding: g.cfg.Binding(), ID: relLease, Host: "builder", Repo: relRepo, Expires: time.Now().UTC().Add(30 * time.Second)}
 	if code, body := call("/v1/release/check", encode(SignedReleaseCheck{Check: c, Signature: ed25519.Sign(g.key, c.SigningBytes())}), nil); code != 200 || !strings.Contains(body, `"ok":true`) {
 		t.Fatalf("%d %s", code, body)
 	}

@@ -491,6 +491,9 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool, status releaseStatus) 
 			log.Printf("merge queue page: release status of %s: %v", q.Repo, err)
 			q.Status, q.StatusUnread = workflow.ReleaseStatus{}, true
 		}
+		if slices.ContainsFunc(q.Status.Needs, func(n workflow.ReleaseNeed) bool { return n.Code == "check_login" }) {
+			q.Login, q.LoginAt = nil, nil
+		}
 	}
 	return page, nil
 }
@@ -571,7 +574,7 @@ func readQueueSteps(ctx context.Context, p *pgxpool.Pool, train string) ([]queue
 func (q *queueRepoView) readReleases(ctx context.Context, p *pgxpool.Pool) error {
 	// Stuck: a minute after the push's permission and its command ended, as Engine.ResolveStuckTrain has it.
 	const columns = `id::text, release_phase, why, host, base_sha, tip_sha, solo_why, created_at, ended_at,
-			release_phase IN ('pushing', 'uncertain') AND coalesce(greatest(release_until,
+			release_phase IN ('pushing', 'uncertain', 'deploying') AND coalesce(greatest(release_until,
 				(SELECT c.expires_at FROM commands c WHERE c.id = repo_merge_trains.command_id)) <= now() - interval '1 minute', false),
 			release_phase = 'closed' AND EXISTS (SELECT 1 FROM repo_land_requests l
 				WHERE l.train_id = repo_merge_trains.id AND l.status = 'failed' AND l.landed_sha <> '')`

@@ -119,6 +119,7 @@ type ReleaseState struct {
 // ReleaseCheck asks what the App may do, once, as the owner turns releases on. Host is any release
 // host: its key signs, as for a push.
 type ReleaseCheck struct {
+	Binding string    `json:"binding"`
 	ID      string    `json:"id"`
 	Host    string    `json:"host"`
 	Repo    string    `json:"repo"`
@@ -133,7 +134,7 @@ type SignedReleaseCheck struct {
 // SigningBytes are what the server signs. Their first line is their own, so the signature is good for
 // no push (hostclient.GrantBytes) and no command.
 func (c ReleaseCheck) SigningBytes() []byte {
-	return []byte("intelligence/release/check/v1\n" + runner.TrainDigest(c))
+	return []byte("intelligence/release/check/v2\n" + runner.TrainDigest(c))
 }
 
 // ReleaseQuery asks for the branch's rules, once, for the release TrainID on Host, whose key signs.
@@ -173,6 +174,7 @@ type ReleaseResult struct {
 // ReleaseAppCheck is what the App's installation may do and how the branch is protected, and whether
 // that is right. Code and Reason are of the first thing that is not.
 type ReleaseAppCheck struct {
+	Binding     string            `json:"binding,omitempty"`
 	OK          bool              `json:"ok"`
 	Code        string            `json:"code,omitempty"`
 	Reason      string            `json:"reason,omitempty"`
@@ -200,6 +202,7 @@ type ReleaseBranch struct {
 
 const (
 	codeNotConfigured   = "not_configured"
+	codeSetupMismatch   = "setup_mismatch"
 	codeBadGrant        = "bad_grant"
 	codeGrantExpired    = "grant_expired"
 	codeGrantUsed       = "grant_used"
@@ -234,6 +237,7 @@ const (
 // releaseReasons is every sentence the engine answers with.
 var releaseReasons = map[string]string{
 	codeNotConfigured:   "The secret broker has no release App set up.",
+	codeSetupMismatch:   "The server and the secret broker have different release settings.",
 	codeBadGrant:        "The push has no valid permission from the server.",
 	codeGrantExpired:    "The permission for this push is not valid at this time.",
 	codeGrantUsed:       "The permission for this push was used already.",
@@ -286,6 +290,7 @@ var (
 // ReleaseEngine makes release pushes. A nil one refuses everything as not configured.
 type ReleaseEngine struct {
 	c       ReleaseConfig
+	binding string
 	app     *GitHubApp
 	git     string
 	now     func() time.Time
@@ -356,7 +361,7 @@ func NewReleaseEngine(c ReleaseConfig) (*ReleaseEngine, error) {
 		c.Logf = log.Printf
 	}
 	owner, name := githubOwnerName(repo)
-	return &ReleaseEngine{c: c, app: app, git: u.String() + "/" + owner + "/" + name + ".git", now: time.Now, started: time.Now(),
+	return &ReleaseEngine{c: c, binding: c.Binding(), app: app, git: u.String() + "/" + owner + "/" + name + ".git", now: time.Now, started: time.Now(),
 		one: make(chan struct{}, 1), used: map[string]time.Time{}}, nil
 }
 
@@ -405,7 +410,7 @@ func (e *ReleaseEngine) release(ctx context.Context, trainID string) (ReleaseSta
 		return s, codeStateUnknown
 	case s.Mode != releaseMode || !s.Confirmed || s.Stopped:
 		return s, codeNotLand
-	case s.Binding != e.c.Binding():
+	case s.Binding != e.binding:
 		return s, codeNotConfirmed
 	case s.TrainID != trainID || s.Repo != e.c.Repo || s.Branch != e.c.Branch:
 		return s, codeStateMismatch
@@ -629,16 +634,18 @@ func releaseVerdict(perms map[string]string) string {
 // the server's signature. Its one token may only read, and is deleted before the answer. It works right
 // after a start too (releaseWarmup is for pushes): one check asked for twice only reads twice.
 func (e *ReleaseEngine) CheckApp(ctx context.Context, s SignedReleaseCheck) ReleaseAppCheck {
-	answer := func(code string, perms map[string]string) ReleaseAppCheck {
-		return ReleaseAppCheck{OK: code == "", Code: code, Reason: releaseReasons[code], Permissions: perms}
-	}
 	if e == nil {
-		return answer(codeNotConfigured, nil)
+		return ReleaseAppCheck{Code: codeNotConfigured, Reason: releaseReasons[codeNotConfigured]}
+	}
+	answer := func(code string, perms map[string]string) ReleaseAppCheck {
+		return ReleaseAppCheck{Binding: e.binding, OK: code == "", Code: code, Reason: releaseReasons[code], Permissions: perms}
 	}
 	c := s.Check
 	switch {
 	case !e.signed(c.Host, c.SigningBytes(), s.Signature) || !isUUID(c.ID) || c.Repo != e.c.Repo:
 		return answer(codeBadGrant, nil)
+	case c.Binding == "" || c.Binding != e.binding:
+		return answer(codeSetupMismatch, nil)
 	case !e.timely(c.Expires):
 		return answer(codeGrantExpired, nil)
 	case !e.use("check "+c.ID, c.Expires.Add(releaseIDKept)):

@@ -186,8 +186,8 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_requests WHERE account_id=$1 AND repo=$2 AND status='landing' AND handover IS NOT NULL AND train_id IS NULL)`, k.account, k.repo).Scan(&waiting); err != nil || !waiting {
 			return err
 		}
-		a, err := e.onlineHost(ctx, tx, k, a)
-		if err != nil {
+		a, found, err := e.onlineHost(ctx, tx, k, a)
+		if err != nil || !found {
 			return err
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO repo_merge_trains(account_id,repo,mode,state,host,release_phase,release_lane,created_at)
@@ -582,15 +582,22 @@ func stopRelease(ctx context.Context, tx pgx.Tx, k queueRepo, why string, now ti
 }
 
 func (e *Engine) trainOnline(ctx context.Context, tx rowQuerier, k queueRepo, a trainAuthority) (bool, error) {
-	if a.signer != nil && !a.bound(k, e.Version) {
-		return false, nil
-	}
-	var online bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM host_status h JOIN host_keys i ON i.host=h.name AND i.account_id=$3 WHERE h.name=$1 AND client_version=$2 AND client_version<>'' AND available AND NOT ephemeral AND NOT intermittent AND NOT draining AND NOT archived)`, a.host.Name, e.Version, k.account).Scan(&online); err != nil {
-		return false, err
-	}
+	_, eligible, err := e.trainAvailability(ctx, tx, k, a)
+	return eligible, err
+}
 
-	return online, nil
+func (e *Engine) trainAvailability(ctx context.Context, tx rowQuerier, k queueRepo, a trainAuthority) (current, eligible bool, err error) {
+	if a.signer != nil && !a.bound(k, e.Version) {
+		return false, false, nil
+	}
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM host_status h JOIN host_keys i ON i.host=h.name AND i.account_id=$3 WHERE h.name=$1 AND client_version=$2 AND client_version<>'' AND available AND NOT ephemeral AND NOT intermittent AND NOT draining AND NOT archived)`, a.host.Name, e.Version, k.account).Scan(&current); err != nil || !current {
+		return false, false, err
+	}
+	if e.ReleaseSetup.Signs == nil {
+		return true, a.signer == nil, nil // only an in-process worker needs no stream
+	}
+	eligible, err = e.ReleaseSetup.Signs(ctx, a.host.Name)
+	return true, eligible, err
 }
 
 type trainCheck struct {

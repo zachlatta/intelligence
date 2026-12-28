@@ -33,7 +33,12 @@ func TestTrainMissingAuthorities(t *testing.T) {
 
 type plainTrainChecks struct{}
 
-func (plainTrainChecks) Run(ctx context.Context, dir string, env []string, c GateCheck) (GateOutcome, error) {
+func (plainTrainChecks) Run(ctx context.Context, before func(context.Context) error, dir string, env []string, c GateCheck) (GateOutcome, error) {
+	if before != nil {
+		if err := before(ctx); err != nil {
+			return GateOutcome{}, err
+		}
+	}
 	for _, v := range env {
 		if strings.Contains(v, "TOKEN") || strings.Contains(v, "extraHeader") || strings.Contains(v, "synthetic-") {
 			return GateOutcome{}, errors.New("credential in check environment")
@@ -325,12 +330,12 @@ type originChecks struct {
 	runs *atomic.Int32
 }
 
-func (i originChecks) Run(ctx context.Context, dir string, env []string, c GateCheck) (GateOutcome, error) {
+func (i originChecks) Run(ctx context.Context, before func(context.Context) error, dir string, env []string, c GateCheck) (GateOutcome, error) {
 	i.runs.Add(1)
 	if got := gitT(i.t, dir, "rev-parse", "refs/remotes/origin/main"); got != i.base {
 		i.t.Errorf("%s: origin/main is %s, want the train's base %s", c.Name, got, i.base)
 	}
-	return i.TrainIsolation.Run(ctx, dir, env, c)
+	return i.TrainIsolation.Run(ctx, before, dir, env, c)
 }
 
 // TestTrainCheckoutOrigin: a check can compare the checkout with origin/main, the train's base, with no network,
@@ -366,7 +371,7 @@ func TestTrainCheckoutOrigin(t *testing.T) {
 
 type interruptedTrainChecks struct{}
 
-func (interruptedTrainChecks) Run(context.Context, string, []string, GateCheck) (GateOutcome, error) {
+func (interruptedTrainChecks) Run(context.Context, func(context.Context) error, string, []string, GateCheck) (GateOutcome, error) {
 	return GateOutcome{}, errors.New("check interrupted")
 }
 

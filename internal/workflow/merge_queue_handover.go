@@ -106,8 +106,12 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string,
 	if m.Move != "land" || m.Paused {
 		return "", conflict("A train needs an active land step.")
 	}
-	if a, err = e.onlineHost(ctx, tx, k, a); err != nil {
+	a, found, err := e.onlineHost(ctx, tx, k, a)
+	if err != nil {
 		return "", err
+	}
+	if !found {
+		return "", &Refusal{Conflict: true, HostNotReady: true, Msg: "Release host unavailable."}
 	}
 	if err := a.admits(ctx, tx, k, r); err != nil {
 		return "", err

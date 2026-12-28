@@ -408,7 +408,7 @@ func (r *rebaser) build(ctx context.Context) (bool, error) {
 	check := GateCheck{Name: "build", Run: r.list.Build, Timeout: buildTimeout, Required: true}
 	var out GateOutcome
 	if r.o.isolation != nil {
-		out, err = r.o.isolation.Run(ctx, r.dir, trainCheckEnv(), check)
+		out, err = r.o.isolation.Run(ctx, nil, r.dir, trainCheckEnv(), check)
 		if err != nil {
 			return false, err
 		}

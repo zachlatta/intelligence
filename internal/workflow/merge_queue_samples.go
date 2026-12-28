@@ -227,8 +227,8 @@ func (e *Engine) sampleMove(ctx context.Context, host, id string, train bool) (c
 	if err != nil || gate == ReleasesOff {
 		return ctx, err
 	}
-	a, err = e.onlineHost(ctx, e.p, k, a)
-	if err != nil {
+	a, found, err := e.onlineHost(ctx, e.p, k, a)
+	if err != nil || !found {
 		return ctx, err
 	}
 	return e.sampleTrain(ctx, trainSubject{k: k, member: id}, a)
@@ -334,6 +334,13 @@ func (e *Engine) sampleTrain(ctx context.Context, sub trainSubject, a trainAutho
 	})
 	if err != nil {
 		return ctx, err
+	}
+	if sub.id != "" && a.signer != nil {
+		if ok, err := e.trainOnline(work, e.p, sub.k, a); err != nil {
+			return ctx, err
+		} else if !ok {
+			clear(questions) // still process expirations, without sending inspections
+		}
 	}
 	if err := e.answerTrain(work, a, &v, questions); err != nil {
 		return ctx, err

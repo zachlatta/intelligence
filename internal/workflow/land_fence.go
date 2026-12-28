@@ -296,9 +296,12 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 		return bad("Resolve a single lease with its observed tip, confirmation that all senders stopped and a reason.")
 	}
 	sub := trainSubject{k: k, resolving: c.ResolveLease}
-	a, err = e.onlineHost(ctx, e.p, k, a)
+	a, found, err := e.onlineHost(ctx, e.p, k, a)
 	if err != nil {
 		return err
+	}
+	if !found {
+		return conflict("Release host unavailable.")
 	}
 	ctx, err = e.sampleTrain(ctx, sub, a)
 	if err != nil {

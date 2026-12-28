@@ -559,13 +559,103 @@ func (g *pushRig) mode(mode string) {
 	}
 }
 
+func (g *pushRig) formToken() string {
+	g.t.Helper()
+	s, err := g.wf.ReleaseStatus(g.t.Context(), g.settings.Account, queueRepo)
+	if err != nil || s.Binding == "" {
+		g.t.Fatalf("release status: %+v %v", s, err)
+	}
+	return s.Binding
+}
+
+// The owner's browser can still hold the form or the login check of the previous server.
+func TestQueueConfirmChangedSetup(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"policy", "app", "branch", "unbound"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			g := newPushRig(t)
+			g.host()
+			if !g.checkLogin().OK {
+				t.Fatal("the original login failed")
+			}
+			page := get(t, g.h, "/queue", nil)
+			_, form, ok := strings.Cut(page.Body.String(), `data-binding="`)
+			token, _, _ := strings.Cut(form, `"`)
+			if !ok || token != g.formToken() {
+				t.Fatal("missing setup on the owner's form")
+			}
+			next := g.settings
+			switch change {
+			case "policy":
+				next.Rules.Watch = "3m"
+			case "app":
+				next.AppID = "1234"
+			case "branch":
+				next.Branch, next.Rules.Branch = "stable", "stable"
+			case "unbound":
+				g.exec("UPDATE repo_queue_settings SET land_check=land_check-'binding'")
+			}
+			next.Hosts = slices.Clone(next.Hosts)
+			for i, host := range next.Hosts {
+				signer := *host.Signer
+				signer.Target.Branch, signer.Target.PolicyDigest = next.Branch, next.Policy()
+				next.Hosts[i].Signer = &signer
+			}
+			server := newServer(t, g.d, g.d.Owner, "v", func(c *Config) {
+				c.SecretBox, c.Releases = g.wf.SecretBox, g.h.srv.cfg.Releases
+				c.Releases.Settings = &next
+			})
+			status, err := server.srv.wf.ReleaseStatus(t.Context(), next.Account, queueRepo)
+			if err != nil || status.Binding == "" {
+				t.Fatalf("new setup: %+v %v", status, err)
+			}
+			want := "The release setup changed. Reload the page."
+			if change != "policy" {
+				token, want = status.Binding, "Check the release login first."
+				if !slices.ContainsFunc(status.Needs, func(n workflow.ReleaseNeed) bool { return n.Code == "check_login" }) {
+					t.Error("readiness accepted the old login")
+				}
+			}
+			submit := func() {
+				t.Helper()
+				rec := call(t, server, http.MethodPost, "/api/queue/settings", landBody(testPassword, token), sameOriginFetch)
+				if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), want) {
+					t.Errorf("stale confirmation: %d %s, want 409 %s", rec.Code, rec.Body, want)
+				}
+				if n := g.one("SELECT num_nonnulls(land_confirmed_at,land_seal,land_binding,land_policy)::text FROM repo_queue_settings"); n != "0" {
+					t.Fatal("wrote a confirmation")
+				}
+			}
+			submit()
+			if change == "app" || change == "branch" {
+				keys := g.keys()
+				rec := call(t, server, http.MethodPost, "/api/queue/check-login", `{"repo":"`+queueRepo+`"}`, sameOriginFetch)
+				if rec.Code != http.StatusConflict || g.keys() != keys {
+					t.Errorf("broker disagreement: %d %s", rec.Code, rec.Body)
+				}
+				submit()
+			}
+			if change != "policy" {
+				if err := server.srv.wf.SaveReleaseCheck(t.Context(), workflow.QueueActor{Account: next.Account, SessionID: "owner"}, queueRepo,
+					secretbroker.ReleaseAppCheck{OK: true, Binding: next.Binding()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if rec := call(t, server, http.MethodPost, "/api/queue/settings", landBody(testPassword, status.Binding), sameOriginFetch); rec.Code != http.StatusOK {
+				t.Fatalf("fresh confirmation: %d %s", rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
 // turnOn is the owner turning landing on, as they do on /queue.
 func (g *pushRig) turnOn() {
 	g.t.Helper()
 	if a := g.checkLogin(); !a.OK || a.Branch == nil || a.Branch.Tip != g.base || a.Branch.Bypass != secretbroker.ReleaseBypassNever {
 		g.t.Fatalf("the login check: %+v", a)
 	}
-	if rec := g.browser("/api/queue/settings", landBody(testPassword, g.settings.Binding())); rec.Code != http.StatusOK {
+	if rec := g.browser("/api/queue/settings", landBody(testPassword, g.formToken())); rec.Code != http.StatusOK {
 		g.t.Fatalf("land: %d %s", rec.Code, rec.Body)
 	}
 	if gate, err := g.wf.ReleaseGate(g.t.Context(), g.settings.Account, queueRepo); err != nil || gate != workflow.ReleasesLand {
@@ -946,7 +1036,7 @@ func TestReleaseNothingUnaudited(t *testing.T) {
 		if n := g.one("SELECT count(*)::text FROM repo_queue_settings WHERE land_check IS NOT NULL OR land_checked_at IS NOT NULL"); n != "0" {
 			t.Error("the check was kept")
 		}
-		if rec := g.browser("/api/queue/settings", landBody(testPassword, g.settings.Binding())); rec.Code != http.StatusConflict {
+		if rec := g.browser("/api/queue/settings", landBody(testPassword, g.formToken())); rec.Code != http.StatusConflict {
 			t.Errorf("land: %d %s", rec.Code, rec.Body)
 		}
 	})
@@ -1178,6 +1268,66 @@ func TestReleaseLostAnswer(t *testing.T) {
 
 // TestReleaseHostLost: the host goes away with its permission and never pushes. The owner settles it by what
 // the branch holds.
+func TestReleaseReturningHostCannotWatch(t *testing.T) {
+	t.Parallel()
+	for _, loss := range []string{"receipt", "signing"} {
+		t.Run(loss, func(t *testing.T) {
+			t.Parallel()
+			g := newPushRig(t)
+			g.release()
+			g.phase("deploying")
+			id := g.one("SELECT id::text FROM repo_merge_trains WHERE release_phase='deploying'")
+			settle := func() *httptest.ResponseRecorder {
+				return g.browser("/api/queue/trains/"+id+"/resolve", `{"why":"cannot verify this deployment"}`)
+			}
+			if rec := settle(); rec.Code != http.StatusConflict {
+				t.Fatal("resolved before the push window closed")
+			}
+			g.exec("UPDATE repo_merge_trains SET release_until=now()-interval '2 minutes'")
+			g.exec("UPDATE commands SET expires_at=now()-interval '2 minutes' WHERE args->>'op'='push'")
+			if rec := settle(); rec.Code != http.StatusConflict {
+				t.Fatalf("resolved while the host could still watch: %d %s", rec.Code, rec.Body)
+			}
+			g.stopHost()
+			g.until("host disconnected", func() bool {
+				return g.one("SELECT online::text FROM host_status WHERE name='host-1'") == "false"
+			})
+			if loss == "receipt" {
+				g.hostDir = "" // reconnect on a new disk, without the .build receipt
+				g.host()
+			} else {
+				rep := wfReport()
+				rep.Name, rep.Version = "host-1", "v"
+				sendReport(t, g.h, rep)
+			}
+			if got := g.one("SELECT available::text FROM host_status WHERE name='host-1'"); got != "true" {
+				t.Fatal("returning host is offline")
+			}
+			if page := get(t, g.h, "/queue", nil); !strings.Contains(page.Body.String(), `data-resolve="`+id+`"`) {
+				t.Error("owner has no recovery action")
+			}
+			if rec := settle(); rec.Code != http.StatusOK {
+				t.Fatalf("resolve: %d %s", rec.Code, rec.Body)
+			}
+			if got := g.one(`SELECT t.release_phase||' '||s.stopped||' '||(l.released_at IS NOT NULL)||' '||
+				(q.landed_sha=t.tip_sha)||' '||q.status||' '||v.status FROM repo_merge_trains t
+				JOIN repo_queue_settings s USING(account_id,repo) JOIN repo_land_leases l ON l.id=t.release_lease
+				JOIN repo_land_requests q ON q.train_id=t.id JOIN repo_deploy_verifications v ON v.land_request_id=q.id WHERE t.id=$1`, id); got != "closed true true true failed failed" {
+				t.Fatal(got)
+			}
+			if page := get(t, g.h, "/queue", nil); !strings.Contains(page.Body.String(), "Landed, not checked") {
+				t.Error("missing unverified delivery")
+			}
+			if rec := settle(); rec.Code != http.StatusConflict {
+				t.Fatal("settled the same delivery twice")
+			}
+			if _, pushes := g.forge.counts(); pushes != 1 {
+				t.Fatalf("%d pushes", pushes)
+			}
+		})
+	}
+}
+
 func TestReleaseHostLost(t *testing.T) {
 	t.Parallel()
 	g := newPushRig(t)
@@ -1247,7 +1397,7 @@ func TestReleaseLoginNotRight(t *testing.T) {
 		if got := g.one("SELECT (summary->>'ok')||' '||(summary->>'release_result_code') FROM audit_events WHERE action = 'merge_queue.check_login' ORDER BY id DESC LIMIT 1"); got != "false "+code {
 			t.Errorf("%s: the audit log has %s", name, got)
 		}
-		if rec := g.browser("/api/queue/settings", landBody(testPassword, g.settings.Binding())); rec.Code != http.StatusConflict {
+		if rec := g.browser("/api/queue/settings", landBody(testPassword, g.formToken())); rec.Code != http.StatusConflict {
 			t.Errorf("%s: land answers %d %s", name, rec.Code, rec.Body)
 		}
 	}
@@ -1414,11 +1564,18 @@ func TestReleaseCommandsNeedAnEncryptedConnection(t *testing.T) {
 			t.Errorf("%s: /queue says the opposite of what this connection is", c.name)
 		}
 		g.exec("DELETE FROM commands")
+		// Simulate a stream change between selection and dispatch. Even when
+		// the scheduler thinks this connection signs, the stream must refuse.
+		detach := func() {}
+		if !c.signed {
+			detach = g.h.srv.releaseStreams.attach(g.one("SELECT stream_id::text FROM hosts WHERE name='host-1'"), true)
+		}
 		cleaned.Clear() // the server asks its hosts to clean up at once: a signed command like any other
 		g.tick()
 		const last = "SELECT coalesce((SELECT status||' '||error FROM commands WHERE kind = 'merge_queue_release'), '')"
 		if !c.signed {
 			g.until(c.name+": the command is refused", func() bool { return g.one(last) == "failed release_unsigned" })
+			detach()
 			short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 			if f, err := b.ReadFrame(short); err == nil && f.Command != nil && f.Command.Kind == hostclient.MergeQueueReleaseKind {
 				t.Errorf("%s: a release command was sent", c.name)

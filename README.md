@@ -6449,7 +6449,8 @@ file, an approval, the release of a hold or a write to `repo_queue_settings.mode
 do it and who does it (you, or the server's setup), and what to know first:
 
 - **Check the release login** asks what the release App may do and how the branch is protected. It pushes
-  nothing and shows no credential. The answer counts for ten minutes. The branch's rules may not say
+  nothing and shows no credential. The answer counts for ten minutes for the same App, repository,
+  branch and host keys. The branch's rules may not say
   whether the App can get past them: the page then says "not known", which stops nothing.
 - **Land** opens a password field when nothing but the owner's confirmation is missing. The confirmation
   is for the release setup and rules as they are then: when either changes, it is over, and the page asks
@@ -6469,8 +6470,10 @@ When a release was allowed to push and its host then went away, nobody knows how
 nothing else lands. A minute after that push can no longer be accepted, the release shows **Check main and
 resolve stuck release** (the owner's only). It reads the branch itself: with the release's commits there,
 the release counts as landed; without them it ends, and its changes can be handed over again. It never
-pushes. If its host is still away, nobody watched the deployment, so the queue stops for the owner to look, and
-the release shows as Landed, not checked.
+pushes. The original host needs a signing connection and a fresh check of the exact release range to
+watch the deployment. If it cannot verify the range, the queue stops for the owner to look, and the
+release shows as Landed, not checked. The same action is available during deployment if the host loses
+its receipt or signing connection. It leaves a working watch alone.
 
 The setup is in environment variables. With none of them, nothing is set up. With some missing or wrong,
 nothing is either: the server says which on `/queue`, a host says it in its log, and both go on with all
@@ -10356,17 +10359,17 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   mapping is required for every submitted slug when saving `mode` with grants. A missing or stale
   ID returns 409. Reload before retrying. An unknown slug returns 400. A standalone grant change
   without `mode` or `botIds` explicitly grants rights to the current holders of the submitted names.
-  `"mode": "land"` also takes `"password"`, the owner's, and `"landBinding"`, the setup that `/queue`
-  showed. 403 for a wrong password; 429 after five wrong ones in 15 minutes; 409 when the setup changed or
+  `"mode": "land"` also takes `"password"`, the owner's, and `"landBinding"`, the token for the setup
+  and rules shown on `/queue`. 403 for a wrong password, 429 after five wrong ones in 15 minutes, 409 when either changed or
   the release login was not checked in the last ten minutes. A change that leaves out `mode` keeps land on,
   and ends the open handovers. `"unwalledHostAllowlist"` `{"<release host>": ["<run host>"]}` replaces the
   whole list of hosts whose runs a release host may test; `{}` clears it, and a bad name is 400.
 - `POST /api/queue/check-login` `{"repo"}`: checks the release login, in any mode. 200 with `ok`, `reason`,
-  `permissions` and `branch` (its `rules` and `bypass`), kept in `repo_queue_settings.land_check`. For the
-  owner's browser only.
-- `POST /api/queue/trains/{id}/resolve` `{"why"?}`: settles a release whose push has no known result, by
-  what the base branch holds now. 409 while the push may still be accepted, or when the branch cannot be
-  read. For the owner's browser only.
+  `binding`, `permissions` and `branch` (its `rules` and `bypass`), kept in `repo_queue_settings.land_check`.
+  409 if the server and broker disagree on the setup. For the owner's browser only.
+- `POST /api/queue/trains/{id}/resolve` `{"why"?}`: settles an unknown push or a delivery whose host
+  cannot verify its range. The server reads the branch and returns 409 if the read fails, the push
+  window is still open, or a known delivery is missing or can still be watched. For the owner's browser only.
 - Lease recovery requires the release authority described under Releases. The owner must stop the queue,
   stop all senders and inspect the protected branch. Send a separate `POST /api/queue/settings`
   with `{"repo", "resolveLease", "observedTip", "sendersDrained": true, "resolution"}` giving the

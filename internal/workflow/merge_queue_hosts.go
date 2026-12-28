@@ -43,18 +43,32 @@ func (a trainAuthority) hosts() []string {
 	return out
 }
 
-// onlineHost is a bound to its first host that can work now, or a itself when none can.
-func (e *Engine) onlineHost(ctx context.Context, q rowQuerier, k queueRepo, a trainAuthority) (trainAuthority, error) {
-	if len(a.others) == 0 {
-		return a, nil
-	}
+// eligibleTrainHosts lists hosts in preference order. The second result distinguishes
+// a missing host from a current host whose connection cannot sign commands.
+func (e *Engine) eligibleTrainHosts(ctx context.Context, q rowQuerier, k queueRepo, a trainAuthority) ([]string, bool, error) {
+	var hosts []string
+	online := false
 	for _, host := range a.hosts() {
 		on, _ := a.on(host)
-		if ok, err := e.trainOnline(ctx, q, k, on); err != nil || ok {
-			return on, err
+		current, eligible, err := e.trainAvailability(ctx, q, k, on)
+		if err != nil {
+			return nil, false, err
+		}
+		online = online || current
+		if eligible {
+			hosts = append(hosts, host)
 		}
 	}
-	return a, nil
+	return hosts, online, nil
+}
+
+func (e *Engine) onlineHost(ctx context.Context, q rowQuerier, k queueRepo, a trainAuthority) (trainAuthority, bool, error) {
+	hosts, _, err := e.eligibleTrainHosts(ctx, q, k, a)
+	if err != nil || len(hosts) == 0 {
+		return trainAuthority{}, false, err
+	}
+	on, ok := a.on(hosts[0])
+	return on, ok, nil
 }
 
 // leaveLostHost ends the release being prepared on a host that is gone, when another one can work: its
@@ -71,10 +85,17 @@ func (e *Engine) leaveLostHost(ctx context.Context, k queueRepo, a trainAuthorit
 		} else if err != nil {
 			return err
 		}
+		hosts, _, err := e.eligibleTrainHosts(ctx, tx, k, a)
+		if err != nil || len(hosts) == 0 {
+			return err
+		}
+		// Give a disconnected host time to come back. A live stream on the
+		// wrong version or without signing cannot take the next command.
+		// A reservation is safe to retire under the same row lock as authorizeTrain.
 		rows, err := tx.Query(ctx, `SELECT `+releaseColumns+` FROM repo_merge_trains t WHERE account_id=$1 AND repo=$2 AND state='releasing'
- AND release_phase IN ('assembling','testing','checking','triage','ready') AND NOT EXISTS (
+ AND release_phase IN ('assembling','testing','checking','triage','ready','reserved') AND NOT (host=ANY($4)) AND NOT EXISTS (
  SELECT 1 FROM host_status h WHERE h.name=t.host AND NOT ephemeral AND NOT intermittent AND NOT draining AND NOT archived
- AND (online OR last_seen>$3)) FOR UPDATE OF t`, k.account, k.repo, e.Now().Add(-lostHostAfter))
+ AND NOT online AND last_seen>$3) FOR UPDATE OF t`, k.account, k.repo, e.Now().Add(-lostHostAfter), hosts)
 		if err != nil {
 			return err
 		}
@@ -82,15 +103,8 @@ func (e *Engine) leaveLostHost(ctx context.Context, k queueRepo, a trainAuthorit
 		if err != nil || len(lost) == 0 {
 			return err
 		}
-		to, err := e.onlineHost(ctx, tx, k, a)
-		if err != nil {
-			return err
-		}
-		if ok, err := e.trainOnline(ctx, tx, k, to); err != nil || !ok {
-			return err // nobody can take it over: it waits for its own host
-		}
 		for _, t := range lost {
-			if err := t.abort(ctx, tx, "its host is gone: "+to.host.Name+" assembles and tests again", true, e.Now()); err != nil {
+			if err := t.abort(ctx, tx, "its host is gone or cannot take commands: "+hosts[0]+" assembles and tests again", true, e.Now()); err != nil {
 				return err
 			}
 		}

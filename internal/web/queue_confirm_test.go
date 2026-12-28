@@ -38,10 +38,14 @@ func confirmLandingRig(t *testing.T) (*queueRig, string) {
 		t.Fatal(err)
 	}
 	g.exec(`INSERT INTO repo_queue_settings (account_id, repo, mode, file_mode) VALUES ($1, $2, 'shadow', 'land')`, g.acct(), queueRepo)
-	if err := e.SaveReleaseCheck(t.Context(), workflow.QueueActor{Account: g.acct(), Username: "someone", SessionID: "a session"}, queueRepo, secretbroker.ReleaseAppCheck{OK: true}); err != nil {
+	if err := e.SaveReleaseCheck(t.Context(), workflow.QueueActor{Account: g.acct(), Username: "someone", SessionID: "a session"}, queueRepo, secretbroker.ReleaseAppCheck{OK: true, Binding: s.Binding()}); err != nil {
 		t.Fatal(err)
 	}
-	return g, s.Binding()
+	status, err := e.ReleaseStatus(t.Context(), g.acct(), queueRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g, status.Binding
 }
 
 func (g *queueRig) gate() workflow.ReleaseGate {

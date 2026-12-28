@@ -73,7 +73,7 @@ func TestPlainTrainChecksOutcome(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			c := GateCheck{Name: "suite", Run: tc.run, Timeout: time.Minute, Required: true, Heavy: true}
-			o, err := plainChecks(t).Run(t.Context(), t.TempDir(), nil, c)
+			o, err := plainChecks(t).Run(t.Context(), nil, t.TempDir(), nil, c)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -89,14 +89,14 @@ func TestPlainTrainChecksOutcome(t *testing.T) {
 func TestPlainTrainChecksRunsInDir(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	o, err := plainChecks(t).Run(t.Context(), dir, nil, GateCheck{Name: "suite", Run: ": > here"})
+	o, err := plainChecks(t).Run(t.Context(), nil, dir, nil, GateCheck{Name: "suite", Run: ": > here"})
 	if err != nil || o.Result != GatePass {
 		t.Fatalf("%+v %v", o, err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "here")); err != nil {
 		t.Fatal(err)
 	}
-	o, err = plainChecks(t).Run(t.Context(), filepath.Join(dir, "absent"), nil, GateCheck{Name: "suite", Run: "true"})
+	o, err = plainChecks(t).Run(t.Context(), nil, filepath.Join(dir, "absent"), nil, GateCheck{Name: "suite", Run: "true"})
 	if err != nil || o.Result != GateError {
 		t.Fatalf("a check that could not start: %+v %v", o, err)
 	}
@@ -110,11 +110,11 @@ func TestPlainTrainChecksRefusesIncompleteCheck(t *testing.T) {
 		t.Error("took the line for a refused check")
 		return func() {}, []*os.File{file}, nil
 	}
-	if _, err := p.Run(t.Context(), "", nil, GateCheck{Name: "suite", Run: "true"}); err == nil {
+	if _, err := p.Run(t.Context(), nil, "", nil, GateCheck{Name: "suite", Run: "true"}); err == nil {
 		t.Error("ran without a directory")
 	}
 	for _, command := range []string{"", " \n"} {
-		if _, err := p.Run(t.Context(), t.TempDir(), nil, GateCheck{Name: "suite", Run: command}); err == nil {
+		if _, err := p.Run(t.Context(), nil, t.TempDir(), nil, GateCheck{Name: "suite", Run: command}); err == nil {
 			t.Errorf("ran the command %q", command)
 		}
 	}
@@ -127,7 +127,7 @@ func TestPlainTrainChecksInheritsNothing(t *testing.T) {
 	bare := plainChecks(t)
 	bare.Env = nil
 	for name, p := range map[string]PlainTrainChecks{"no settings": bare, "settings": plainChecks(t)} {
-		o, err := p.Run(t.Context(), t.TempDir(), nil, GateCheck{
+		o, err := p.Run(t.Context(), nil, t.TempDir(), nil, GateCheck{
 			Name: "preflight", Run: `echo "[${SUPER_UNRELATED_VAR-unset}] [${` + plainLineHeld + `-unset}]"`,
 		})
 		if err != nil || o.Output != "[unset] [unset]\n" {
@@ -140,7 +140,7 @@ func TestPlainTrainChecksJoinsEnvironments(t *testing.T) {
 	t.Parallel()
 	p := plainChecks(t)
 	p.Env = []string{"PATH=/invented/tools:/usr/bin:/bin", "HOME=/invented/home", "SHARED=host", plainLineHeld + "=1"}
-	o, err := p.Run(t.Context(), t.TempDir(), []string{"PATH=/usr/bin:/bin", "SHARED=call", "OWN=a=b", plainLineHeld + "=1"}, GateCheck{
+	o, err := p.Run(t.Context(), nil, t.TempDir(), []string{"PATH=/usr/bin:/bin", "SHARED=call", "OWN=a=b", plainLineHeld + "=1"}, GateCheck{
 		Name: "preflight", Run: `echo "$PATH $HOME $SHARED $OWN ${` + plainLineHeld + `-unset}"`,
 	})
 	if err != nil || o.Output != "/invented/tools:/usr/bin:/bin /invented/home call a=b unset\n" {
@@ -161,8 +161,8 @@ func TestPlainTrainChecksRefusesSecrets(t *testing.T) {
 		host, call := plainChecks(t), plainChecks(t)
 		host.Env = append(host.Env, entry)
 		for where, run := range map[string]func(GateCheck) (GateOutcome, error){
-			"host": func(c GateCheck) (GateOutcome, error) { return host.Run(t.Context(), dir, nil, c) },
-			"call": func(c GateCheck) (GateOutcome, error) { return call.Run(t.Context(), dir, []string{entry}, c) },
+			"host": func(c GateCheck) (GateOutcome, error) { return host.Run(t.Context(), nil, dir, nil, c) },
+			"call": func(c GateCheck) (GateOutcome, error) { return call.Run(t.Context(), nil, dir, []string{entry}, c) },
 		} {
 			o, err := run(GateCheck{Name: "suite", Run: ": > ran"})
 			if err == nil || o != (GateOutcome{}) {
@@ -216,7 +216,7 @@ func TestPlainTrainChecksLine(t *testing.T) {
 					}
 				}, []*os.File{file}, nil
 			}
-			o, err := p.Run(t.Context(), dir, nil, c)
+			o, err := p.Run(t.Context(), nil, dir, nil, c)
 			times, held := 0, "unset\n"
 			if locks {
 				times, held = 1, "1\n"
@@ -240,7 +240,7 @@ func TestPlainTrainChecksReleasesLineAfterFailure(t *testing.T) {
 		p.Lock = func(context.Context, string, string) (func(), []*os.File, error) {
 			return func() { released++ }, []*os.File{file}, nil
 		}
-		if o, err := p.Run(t.Context(), t.TempDir(), nil, c); err != nil || o.Result == GatePass || released != 1 {
+		if o, err := p.Run(t.Context(), nil, t.TempDir(), nil, c); err != nil || o.Result == GatePass || released != 1 {
 			t.Errorf("%s: %+v %v, released %d times", name, o, err, released)
 		}
 	}
@@ -257,24 +257,24 @@ func TestPlainTrainChecksLineTimeout(t *testing.T) {
 		return nil, nil, ctx.Err()
 	}
 	c := GateCheck{Name: "suite", Run: ": > ran", Timeout: time.Minute}
-	if o, err := p.Run(t.Context(), dir, nil, c); !errors.Is(err, ErrTrainLine) || o != (GateOutcome{}) {
+	if o, err := p.Run(t.Context(), nil, dir, nil, c); !errors.Is(err, ErrTrainLine) || o != (GateOutcome{}) {
 		t.Fatalf("%+v %v", o, err)
 	}
 
 	p.MaxWait = time.Minute
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 	defer cancel()
-	if o, err := p.Run(ctx, dir, nil, c); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTrainLine) || o != (GateOutcome{}) {
+	if o, err := p.Run(ctx, nil, dir, nil, c); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTrainLine) || o != (GateOutcome{}) {
 		t.Fatalf("the caller's own end: %+v %v", o, err)
 	}
 
 	broken := errors.New("invented lock failure")
 	p.Lock = func(context.Context, string, string) (func(), []*os.File, error) { return nil, nil, broken }
-	if _, err := p.Run(t.Context(), dir, nil, c); !errors.Is(err, broken) || errors.Is(err, ErrTrainLine) {
+	if _, err := p.Run(t.Context(), nil, dir, nil, c); !errors.Is(err, broken) || errors.Is(err, ErrTrainLine) {
 		t.Fatalf("a broken line: %v", err)
 	}
 	p.Lock = func(context.Context, string, string) (func(), []*os.File, error) { return nil, []*os.File{file}, nil }
-	if _, err := p.Run(t.Context(), dir, nil, c); err == nil {
+	if _, err := p.Run(t.Context(), nil, dir, nil, c); err == nil {
 		t.Fatal("ran with a line that cannot be released")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "ran")); !errors.Is(err, os.ErrNotExist) {
@@ -294,7 +294,7 @@ func TestPlainTrainChecksDefaultLineWait(t *testing.T) {
 			}
 			return func() {}, []*os.File{file}, nil
 		}
-		if o, err := p.Run(t.Context(), t.TempDir(), nil, GateCheck{Name: "suite", Run: "true"}); err != nil || o.Result != GatePass {
+		if o, err := p.Run(t.Context(), nil, t.TempDir(), nil, GateCheck{Name: "suite", Run: "true"}); err != nil || o.Result != GatePass {
 			t.Fatalf("%+v %v", o, err)
 		}
 	}
@@ -309,7 +309,7 @@ func TestPlainTrainChecksLineIsOutsideTimeout(t *testing.T) {
 		time.Sleep(2500 * time.Millisecond)
 		return func() {}, []*os.File{file}, nil
 	}
-	o, err := p.Run(t.Context(), t.TempDir(), nil, GateCheck{Name: "suite", Run: "sleep 0.05", Timeout: 2 * time.Second})
+	o, err := p.Run(t.Context(), nil, t.TempDir(), nil, GateCheck{Name: "suite", Run: "sleep 0.05", Timeout: 2 * time.Second})
 	if err != nil || o.Result != GatePass || o.DurationMS >= 2500 {
 		t.Fatalf("%+v %v", o, err)
 	}
@@ -320,7 +320,7 @@ func TestPlainTrainChecksTimeoutKillsGroup(t *testing.T) {
 	dir := t.TempDir()
 	c := GateCheck{Name: "suite", Run: "sleep 60 & echo $! > child; echo started; wait", Timeout: time.Second, Required: true}
 	start := time.Now()
-	o, err := plainChecks(t).Run(t.Context(), dir, nil, c)
+	o, err := plainChecks(t).Run(t.Context(), nil, dir, nil, c)
 	if err != nil || o.Result != GateTimeout || o.ExitCode != -1 || o.Name != c.Name || o.Run != c.Run ||
 		!strings.HasPrefix(o.Output, "started\n") || !strings.Contains(o.Output, "stopped after its timeout, 1s") {
 		t.Fatalf("%+v %v", o, err)
@@ -348,7 +348,7 @@ func TestPlainTrainChecksExitKillsGroup(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
 			start := time.Now()
-			o, err := plainChecks(t).Run(t.Context(), dir, nil, GateCheck{
+			o, err := plainChecks(t).Run(t.Context(), nil, dir, nil, GateCheck{
 				Name: "preflight", Run: tc.child + " echo $! > child; echo finished; " + tc.end, Timeout: time.Minute,
 			})
 			if err != nil || o.Result != tc.result || o.Output != "finished\n" {
@@ -381,7 +381,7 @@ func TestPlainTrainChecksCancel(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		o, err := p.Run(ctx, dir, nil, GateCheck{Name: "suite", Run: "sleep 60 & echo $! > child; : > ready; wait"})
+		o, err := p.Run(ctx, nil, dir, nil, GateCheck{Name: "suite", Run: "sleep 60 & echo $! > child; : > ready; wait"})
 		done <- result{o, err}
 	}()
 	waitForFile(t, filepath.Join(dir, "ready"), 20*time.Second)
@@ -397,7 +397,7 @@ func TestPlainTrainChecksCancel(t *testing.T) {
 	if plainAlive(plainPID(t, filepath.Join(dir, "child"))) {
 		t.Fatal("a child outlived the canceled check")
 	}
-	if _, err := p.Run(ctx, dir, nil, GateCheck{Name: "suite", Run: ": > late"}); !errors.Is(err, context.Canceled) {
+	if _, err := p.Run(ctx, nil, dir, nil, GateCheck{Name: "suite", Run: ": > late"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a check after the end: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "late")); !errors.Is(err, os.ErrNotExist) {
@@ -407,7 +407,7 @@ func TestPlainTrainChecksCancel(t *testing.T) {
 
 func TestPlainTrainChecksBoundsOutput(t *testing.T) {
 	t.Parallel()
-	o, err := plainChecks(t).Run(t.Context(), t.TempDir(), nil, GateCheck{
+	o, err := plainChecks(t).Run(t.Context(), nil, t.TempDir(), nil, GateCheck{
 		Name: "suite", Run: "head -c 4000000 /dev/zero | tr '\\0' x; echo; echo last", Timeout: time.Minute,
 	})
 	if err != nil || o.Result != GatePass || len(o.Output) > maxGateOutput+len("…") || !strings.HasSuffix(o.Output, "x\nlast\n") {
@@ -439,7 +439,7 @@ func TestPlainTrainChecksRequiresRunUser(t *testing.T) {
 				taken = true
 				return func() {}, []*os.File{file}, nil
 			}
-			o, err := p.Run(t.Context(), dir, nil, GateCheck{Name: check, Run: ": > ran"})
+			o, err := p.Run(t.Context(), nil, dir, nil, GateCheck{Name: check, Run: ": > ran"})
 			_, ran := os.Stat(filepath.Join(dir, "ran"))
 			if tc.ok {
 				if err != nil || o.Result != GatePass || ran != nil {
@@ -460,12 +460,16 @@ func TestPlainTrainChecksRequiresLine(t *testing.T) {
 	p := plainChecks(t)
 	p.Lock = nil
 	for _, name := range []string{"preflight", "build"} {
-		if o, err := p.Run(t.Context(), dir, nil, GateCheck{Name: name, Run: "true"}); err != nil || o.Result != GatePass {
+		refuse := func(context.Context) error { return ErrTrainStep }
+		if _, err := p.Run(t.Context(), refuse, dir, nil, GateCheck{Name: name, Run: ": > ran"}); !errors.Is(err, ErrTrainStep) {
+			t.Errorf("%s ignored the refusal: %v", name, err)
+		}
+		if o, err := p.Run(t.Context(), nil, dir, nil, GateCheck{Name: name, Run: "true"}); err != nil || o.Result != GatePass {
 			t.Errorf("%s: %+v %v", name, o, err)
 		}
 	}
 	for _, name := range []string{"suite", "compatibility", "docker", "test"} {
-		if o, err := p.Run(t.Context(), dir, nil, GateCheck{Name: name, Run: ": > ran"}); err == nil || o != (GateOutcome{}) {
+		if o, err := p.Run(t.Context(), nil, dir, nil, GateCheck{Name: name, Run: ": > ran"}); err == nil || o != (GateOutcome{}) {
 			t.Errorf("%s ran without the line: %+v", name, o)
 		}
 	}
@@ -474,12 +478,97 @@ func TestPlainTrainChecksRequiresLine(t *testing.T) {
 		p.Lock = func(context.Context, string, string) (func(), []*os.File, error) {
 			return func() { released++ }, files, nil
 		}
-		if _, err := p.Run(t.Context(), dir, nil, GateCheck{Name: "suite", Run: ": > ran"}); err == nil || released != 1 {
+		if _, err := p.Run(t.Context(), nil, dir, nil, GateCheck{Name: "suite", Run: ": > ran"}); err == nil || released != 1 {
 			t.Errorf("a line without files %v: %v, released %d times", files, err, released)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(dir, "ran")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("ran without the line: %v", err)
+	}
+}
+
+func TestPlainTrainChecksDeadlineBeforeTimer(t *testing.T) {
+	t.Parallel()
+	dir, file := t.TempDir(), plainLeaseFile(t)
+	p := plainChecks(t)
+	var deadline time.Time
+	p.now = func() time.Time { return deadline }
+	released := 0
+	p.Lock = func(wait context.Context, _, _ string) (func(), []*os.File, error) {
+		deadline, _ = wait.Deadline()
+		if deadline.IsZero() || wait.Err() != nil {
+			t.Fatal("need a deadline with cancellation pending")
+		}
+		return func() { released++ }, []*os.File{file}, nil
+	}
+	o, err := p.Run(t.Context(), nil, dir, nil, GateCheck{Name: "suite", Run: ": > ran"})
+	if !errors.Is(err, ErrTrainLine) || o != (GateOutcome{}) || released != 1 {
+		t.Errorf("at deadline: %+v %v, released %d times", o, err, released)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ran")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the check ran: %v", err)
+	}
+}
+
+func TestPlainTrainChecksTriageWithdrawal(t *testing.T) {
+	t.Parallel()
+	g, local := releaseRig(t, `if test -n "$MARKER"; then : > "$MARKER"; fi; false`)
+	g.signed("change", map[string]string{"one": "a"})
+	h, _ := localTrainService(t, g, local.Rules, "green")
+	b, _, err := h.Assemble(t.Context(), g.items, local.Bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := h.Test(t.Context(), b)
+	if err != nil || proof.Failed != "suite" {
+		t.Fatalf("expected failed suite: %+v %v", proof, err)
+	}
+	p := plainChecks(t)
+	marker := filepath.Join(t.TempDir(), "started")
+	p.Env = append(p.Env, "MARKER="+marker)
+	file := plainLeaseFile(t)
+	waiting, free := make(chan struct{}), make(chan struct{})
+	released := 0
+	p.Lock = func(ctx context.Context, _, _ string) (func(), []*os.File, error) {
+		select {
+		case <-waiting:
+			return nil, nil, errors.New("unexpected second repeat")
+		default:
+			close(waiting)
+		}
+		select {
+		case <-free:
+			return func() { released++ }, []*os.File{file}, nil
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+	h.Isolation = p
+	refusal := errors.New("withdrawn")
+	h.Before = func(context.Context) error {
+		select {
+		case <-free:
+			return refusal
+		default:
+			return nil
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := h.Triage(t.Context(), b, proof)
+		done <- err
+	}()
+	select {
+	case <-waiting:
+		close(free) // approval withdrawn while queued
+	case err := <-done:
+		t.Fatalf("never waited for capacity: %v", err)
+	}
+	if err := <-done; !errors.Is(err, ErrTrainStep) || !errors.Is(err, refusal) || released != 1 {
+		t.Errorf("triage: %v, released %d times", err, released)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("withdrawn check ran: %v", err)
 	}
 }
 
@@ -506,7 +595,7 @@ func TestPlainTrainChecksLateLine(t *testing.T) {
 			<-wait.Done()
 			return func() { released++ }, []*os.File{file}, nil
 		}
-		o, err := p.Run(ctx, dir, nil, GateCheck{Name: "suite", Run: ": > ran"})
+		o, err := p.Run(ctx, nil, dir, nil, GateCheck{Name: "suite", Run: ": > ran"})
 		cancel()
 		if !errors.Is(err, tc.want) || o != (GateOutcome{}) || released != 1 {
 			t.Errorf("%s: %+v %v, released %d times", name, o, err, released)
@@ -556,7 +645,7 @@ func TestPlainTrainChecksWaitsForGroup(t *testing.T) {
 			p.Lock = func(context.Context, string, string) (func(), []*os.File, error) {
 				return func() { released++ }, []*os.File{file}, nil
 			}
-			o, err := p.Run(t.Context(), t.TempDir(), nil, GateCheck{Name: "suite", Run: "true"})
+			o, err := p.Run(t.Context(), nil, t.TempDir(), nil, GateCheck{Name: "suite", Run: "true"})
 			if released != 1 || asked <= len(tc.answers) {
 				t.Errorf("released %d times, asked %d times", released, asked)
 			}
@@ -586,7 +675,7 @@ func TestPlainTrainChecksCannotKill(t *testing.T) {
 		return syscall.EPERM
 	}
 	start := time.Now()
-	o, err := p.Run(t.Context(), t.TempDir(), nil, GateCheck{Name: "suite", Run: "sleep 60", Timeout: 50 * time.Millisecond})
+	o, err := p.Run(t.Context(), nil, t.TempDir(), nil, GateCheck{Name: "suite", Run: "sleep 60", Timeout: 50 * time.Millisecond})
 	if !errors.Is(err, errPlainCleanup) || !errors.Is(err, syscall.EPERM) || o != (GateOutcome{}) || time.Since(start) > 30*time.Second {
 		t.Fatalf("%+v %v after %s", o, err, time.Since(start))
 	}
@@ -594,7 +683,7 @@ func TestPlainTrainChecksCannotKill(t *testing.T) {
 
 func TestPlainTrainChecksInheritsLease(t *testing.T) {
 	t.Parallel()
-	o, err := plainChecks(t).Run(t.Context(), t.TempDir(), nil, GateCheck{Name: "suite", Run: `sh -c 'read -r line <&3; echo "$line"'`})
+	o, err := plainChecks(t).Run(t.Context(), nil, t.TempDir(), nil, GateCheck{Name: "suite", Run: `sh -c 'read -r line <&3; echo "$line"'`})
 	if err != nil || o.Output != "the lease\n" {
 		t.Fatalf("%+v %v", o, err)
 	}
@@ -616,7 +705,7 @@ func TestPlainTrainChecksKeepsLineWithoutSupervisor(t *testing.T) {
 			}
 			return lease.Close, lease.Files, nil
 		}
-		o, err := p.Run(t.Context(), dir, nil, GateCheck{Name: "suite", Run: "echo $$ > child; : > ready; sleep 60"})
+		o, err := p.Run(t.Context(), nil, dir, nil, GateCheck{Name: "suite", Run: "echo $$ > child; : > ready; sleep 60"})
 		t.Fatalf("the check ended before its supervisor: %+v %v", o, err)
 	}
 

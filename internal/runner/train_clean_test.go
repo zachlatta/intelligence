@@ -125,9 +125,9 @@ type cleaningIsolation struct {
 	check func()
 }
 
-func (i cleaningIsolation) Run(ctx context.Context, dir string, env []string, c GateCheck) (GateOutcome, error) {
+func (i cleaningIsolation) Run(ctx context.Context, before func(context.Context) error, dir string, env []string, c GateCheck) (GateOutcome, error) {
 	i.check()
-	return i.TrainIsolation.Run(ctx, dir, env, c)
+	return i.TrainIsolation.Run(ctx, before, dir, env, c)
 }
 
 // TestTrainCleanDuringTest: a checkout that is being tested is never removed, even when the server no

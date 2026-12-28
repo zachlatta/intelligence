@@ -388,6 +388,8 @@ func TestQueueOffersToResolveOnlyAStuckRelease(t *testing.T) {
 		"pushing, long over":     {"pushing", "now() - interval '20 minutes'", true},
 		"pushing, just over":     {"pushing", "now() - interval '10 seconds'", false},
 		"pushing, allowed":       {"pushing", "now() + interval '50 seconds'", false},
+		"deploying, long over":   {"deploying", "now() - interval '20 minutes'", true},
+		"deploying, just over":   {"deploying", "now() - interval '10 seconds'", false},
 		"watching":               {"watching", "now() - interval '20 minutes'", false},
 		"testing":                {"checking", "now() - interval '20 minutes'", false},
 	} {

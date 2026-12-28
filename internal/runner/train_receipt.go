@@ -168,11 +168,14 @@ func (h GitHubTrain) clean(ctx context.Context, path, head string) bool {
 	return h.local().clean(ctx, path, head)
 }
 
-func (h GitHubTrain) check(ctx context.Context, dir, base, head string, c GateCheck) (GateOutcome, error) {
+func (h GitHubTrain) check(ctx context.Context, before func(context.Context) error, dir, base, head string, c GateCheck) (GateOutcome, error) {
 	if h.Isolation == nil || !h.clean(ctx, dir, head) {
 		return GateOutcome{}, errTrainRead
 	}
-	o, err := h.Isolation.Run(ctx, dir, append(trainCheckEnv(), "INTELLIGENCE_LAND_RANGE="+base+".."+head), c)
+	o, err := h.Isolation.Run(ctx, before, dir, append(trainCheckEnv(), "INTELLIGENCE_LAND_RANGE="+base+".."+head), c)
+	if errors.Is(err, ErrTrainStep) {
+		return GateOutcome{}, err
+	}
 	if err == nil && o.Name == c.Name && o.Run == c.Run && o.Result == GateTimeout && ctx.Err() == nil {
 		return GateOutcome{}, ErrTrainTimedOut
 	}
@@ -207,7 +210,7 @@ func (h GitHubTrain) Test(ctx context.Context, b TrainBuild) (TrainProof, error)
 		}
 	}()
 	for _, c := range b.Checks {
-		o, err := h.check(ctx, dir, p.Base, p.Head, c)
+		o, err := h.check(ctx, nil, dir, p.Base, p.Head, c)
 		if err != nil {
 			return TrainProof{}, err
 		}
@@ -230,6 +233,12 @@ func (h GitHubTrain) Triage(ctx context.Context, b TrainBuild, p TrainProof) (st
 		!h.matches(b, ".proof", []any{b, p}) || h.CheckRange(ctx, b) != nil {
 		return "", "", errTrainRead
 	}
+	before := func(ctx context.Context) error {
+		if err := h.Before(ctx); err != nil {
+			return errors.Join(ErrTrainStep, err)
+		}
+		return nil
+	}
 	fails := func(head string) (bool, error) {
 		dir, err := os.MkdirTemp(h.Dir, "triage-")
 		if err != nil {
@@ -247,10 +256,7 @@ func (h GitHubTrain) Triage(ctx context.Context, b TrainBuild, p TrainProof) (st
 			return false, err
 		}
 		defer unlock()
-		if err := h.Before(ctx); err != nil {
-			return false, errors.Join(ErrTrainStep, err)
-		}
-		o, err := h.check(ctx, path, p.Base, head, b.Checks[n])
+		o, err := h.check(ctx, before, path, p.Base, head, b.Checks[n])
 		return o.Result == GateFail, err
 	}
 	if red, err := fails(p.Head); err != nil || !red {
