@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -195,9 +196,9 @@ func TestTheCLIReadsAndSendsInputThroughTheServer(t *testing.T) {
 		var out, errb bytes.Buffer
 		var code int
 		if cmd == "workflow" {
-			code = workflow.CLI(t.Context(), args, getenv, strings.NewReader(""), &out, &errb, srv.Client())
+			code = cli.CLI(t.Context(), args, getenv, strings.NewReader(""), &out, &errb, srv.Client())
 		} else {
-			code = workflow.SQLCLI(t.Context(), cmd, args, getenv, strings.NewReader(""), &out, &errb, srv.Client())
+			code = cli.SQLCLI(t.Context(), cmd, args, getenv, strings.NewReader(""), &out, &errb, srv.Client())
 		}
 		if code != 0 {
 			t.Fatalf("intelligence %s %q = %d %s", cmd, args, code, errb.String())

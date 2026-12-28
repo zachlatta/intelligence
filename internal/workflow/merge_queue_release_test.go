@@ -632,22 +632,6 @@ func TestTrainStopAndRecovery(t *testing.T) {
 	}
 }
 
-func TestTrainExplicitCLI(t *testing.T) {
-	t.Parallel()
-	s, _, moves := fakeServer(t, 200)
-	work, _, _, _ := siblingRepos(t)
-	home := boxHome(t, s.URL)
-	if code, _, errb := runCLIIn(t, home, work, "land", "--run", "r1", "--train"); code != 0 {
-		t.Fatal(errb)
-	}
-	if len(*moves) != 1 || !(*moves)[0].Train || (*moves)[0].Change == nil || (*moves)[0].Check != nil {
-		t.Fatal("missing explicit handover")
-	}
-	if code, _, _ := runCLIIn(t, home, work, "next", "--run", "r1", "--train"); code == 0 {
-		t.Fatal("non-land handover")
-	}
-}
-
 func (g *releaseRig) waitWorker() {
 	g.t.Helper()
 	done := make(chan struct{})

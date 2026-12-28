@@ -715,31 +715,6 @@ func TestReleaseWatchNeedsNewAnswers(t *testing.T) {
 	}
 }
 
-func TestCLINextSaysACleanHead(t *testing.T) {
-	t.Parallel()
-	s, _, moves := fakeServer(t, 200)
-	home := boxHome(t, s.URL)
-	work, _, _, _ := siblingRepos(t)
-	head := siblingGit(t, work, "rev-parse", "HEAD")
-	next := func(dir string) *SignoffChange {
-		t.Helper()
-		if code, _, errb := runCLIIn(t, home, dir, "next", "--run", "r1"); code != 0 {
-			t.Fatal(errb)
-		}
-		return (*moves)[len(*moves)-1].Change
-	}
-	if c := next(work); c == nil || c.Head != head {
-		t.Fatalf("next says %+v, want %s", c, head)
-	}
-	putReleaseFile(t, work, "uncommitted", "x")
-	if c := next(work); c != nil {
-		t.Fatalf("next says %s with uncommitted work", c.Head)
-	}
-	if c := next(t.TempDir()); c != nil {
-		t.Fatalf("next says %s outside a checkout", c.Head)
-	}
-}
-
 // TestSignedTrainWaitsForTheTestLine: a test or a triage that never got its turn on its host is asked
 // again, with all its time and however often, and counts for nothing.
 func TestSignedTrainWaitsForTheTestLine(t *testing.T) {
@@ -779,35 +754,6 @@ func TestSignedTrainWaitsForTheTestLine(t *testing.T) {
 	s.tested(b, true)
 	busy("triage", "triage", 2)
 	s.next("triage")
-}
-
-func TestCLITrainReview(t *testing.T) {
-	t.Parallel()
-	const run, train, request = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"
-	for _, args := range [][]string{
-		{"review", "--run", run, "--train", train, "--request", request, "pass", "--summary", "Good."},
-		{"review", "pass", "--train", train, "--summary", "Good.", "--request=" + request, "--run", run},
-	} {
-		m, got, _, err := parseCLI(args, nil)
-		if err != nil || got != run || m.TrainID != train || m.Request != request || m.Train || m.Verdict != "pass" || m.Summary != "Good." {
-			t.Errorf("%v: %+v %q %v", args, m, got, err)
-		}
-	}
-	for _, args := range [][]string{
-		{"review", "--run", run, "--train", "pass"},
-		{"review", "--run", run, "--train", "release", "--request", request, "pass"},
-		{"review", "--run", run, "--train", train, "--request", request},
-		{"review", "--run", run, "--train", train, "pass"},
-		{"review", "--run", run, "--request", request, "pass"},
-		{"review", "--run", run, "--train", train, "--request", "", "pass"},
-		{"review", "--run", run, "--train", "", "pass"},
-		{"review", "--run", run, "--train=", "pass"},
-		{"land", "--run", run, "--train", train},
-	} {
-		if _, _, _, err := parseCLI(args, nil); err == nil {
-			t.Errorf("accepted %v", args)
-		}
-	}
 }
 
 // A signed release asks its host nothing that the server knows by itself.

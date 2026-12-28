@@ -336,7 +336,7 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 		}
 	}
 	if len(r.DependsOn) > 0 || strings.TrimSpace(r.DependencyCondition) != "" {
-		if _, err := normalizeDependencyCondition(r.DependencyCondition); err != nil {
+		if _, err := NormalizeDependencyCondition(r.DependencyCondition); err != nil {
 			return "", "", err
 		}
 	}

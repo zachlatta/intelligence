@@ -15,11 +15,11 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // laneRig is a server, a host client (hostclient.Client, on a fake Paseo daemon) and the stream
@@ -161,7 +161,7 @@ func (r *laneRig) cli(env map[string]string, args ...string) (int, string) {
 		return env[k]
 	}
 	var out bytes.Buffer
-	code := workflow.BotCLI(r.t.Context(), args, getenv, strings.NewReader(""), &out, &out, http.DefaultClient)
+	code := cli.BotCLI(r.t.Context(), args, getenv, strings.NewReader(""), &out, &out, http.DefaultClient)
 	return code, out.String()
 }
 

@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
-	"github.com/zachlatta/intelligence/internal/workflow"
+	"github.com/zachlatta/intelligence/internal/cli"
 )
 
 // proposeFromCLI is what `intelligence bot propose update` with args prints on host-1.
@@ -25,7 +25,7 @@ func proposeFromCLI(t *testing.T, h http.Handler, args ...string) string {
 	}
 	env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": key, "HOME": t.TempDir()}
 	var out, errs bytes.Buffer
-	if code := workflow.BotCLI(t.Context(), append([]string{"propose", "update"}, args...),
+	if code := cli.BotCLI(t.Context(), append([]string{"propose", "update"}, args...),
 		func(k string) string { return env[k] }, strings.NewReader(""), &out, &errs, srv.Client()); code != 0 {
 		t.Fatalf("exit %d: %s%s", code, out.String(), errs.String())
 	}

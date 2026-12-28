@@ -5,15 +5,6 @@ import (
 	"testing"
 )
 
-func TestActivityCLIValidation(t *testing.T) {
-	t.Parallel()
-	for _, args := range [][]string{{"status", "--run", "r"}, {"status", "--run", "r", "--now", "two\nlines"}, {"status", "--run", "r", "--now", "Waiting.", "--eta", "tomorrow"}} {
-		if _, _, _, err := parseCLI(args, strings.NewReader("")); err == nil {
-			t.Fatalf("accepted %v", args)
-		}
-	}
-}
-
 func TestSavedOrchestratorsGetActivityContract(t *testing.T) {
 	t.Parallel()
 	d := Starting
@@ -29,7 +20,7 @@ func TestSavedOrchestratorsGetActivityContract(t *testing.T) {
 func TestActivityRemovesTypedTimes(t *testing.T) {
 	t.Parallel()
 	for _, line := range []string{"Building since 2026-11-14 23:00 EST.", "Building since 23:00 EST.", "Building at 23:00 EST.", "Building 23:00 EST", "Building (since 23:00 EST)"} {
-		got, _, err := activityValues(Move{Now: line})
+		got, _, err := ActivityValues(Move{Now: line})
 		if err != nil || got != "Building" {
 			t.Errorf("%q => %q, %v", line, got, err)
 		}

@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -108,7 +107,8 @@ func ValidateSecretSlots(reqs []SecretRequest) ([]SecretRequest, error) {
 	return out, nil
 }
 
-func validateSecretRequests(move string, reqs []SecretRequest) ([]SecretRequest, error) {
+// ValidateSecretRequests is ValidateSecretSlots for a move's secrets, which only an ask may carry.
+func ValidateSecretRequests(move string, reqs []SecretRequest) ([]SecretRequest, error) {
 	if len(reqs) == 0 {
 		return nil, nil
 	}
@@ -819,31 +819,4 @@ func (e *Engine) RunSecretPurge(ctx context.Context) {
 		case <-tick.C:
 		}
 	}
-}
-
-// ParseSecretFlag parses a `--secret` / `--secret-slot` flag value ("<name>[: <purpose>]" or JSON
-// object with name/purpose/username/multiline). Unknown JSON fields (including "value") are refused.
-func ParseSecretFlag(raw string) (SecretRequest, error) {
-	return parseSecretFlag(raw)
-}
-
-func parseSecretFlag(raw string) (SecretRequest, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return SecretRequest{}, errors.New("--secret needs a name (e.g. \"Stripe API key: Read invoices\") or JSON object")
-	}
-	if strings.HasPrefix(s, "{") {
-		var req SecretRequest
-		dec := json.NewDecoder(strings.NewReader(s))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
-			return SecretRequest{}, fmt.Errorf("invalid --secret JSON: %w", err)
-		}
-		return req, nil
-	}
-	name, purpose, _ := strings.Cut(s, ":")
-	return SecretRequest{
-		Name:    strings.TrimSpace(name),
-		Purpose: strings.TrimSpace(purpose),
-	}, nil
 }

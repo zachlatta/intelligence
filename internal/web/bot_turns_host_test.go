@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // Whether bots may run on a host is off for a new one, is set from the account page's session, and each change of it is
@@ -187,7 +187,7 @@ func TestTheHostsCLISwitchesBotTurns(t *testing.T) {
 	run := func(want int, says string, args ...string) {
 		t.Helper()
 		var out, errOut bytes.Buffer
-		code := workflow.HostsCLI(t.Context(), append([]string{"bot-turns"}, args...), func(k string) string { return env[k] }, &out, &errOut, srv.Client())
+		code := cli.HostsCLI(t.Context(), append([]string{"bot-turns"}, args...), func(k string) string { return env[k] }, &out, &errOut, srv.Client())
 		if all := out.String() + errOut.String(); code != want || !strings.Contains(all, says) {
 			t.Fatalf("bot-turns %v = %d %q, want %d and %q", args, code, all, want, says)
 		}

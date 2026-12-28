@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -268,7 +269,7 @@ func TestProposalRouteDeadlineAndPass(t *testing.T) {
 	env := map[string]string{"HOME": home, "HOST_SERVER": srv.URL, "HOST_KEY_FILE": file, "INTELLIGENCE_BOT_TURN_ID": turn}
 	for range 2 {
 		var output bytes.Buffer
-		if workflow.BotCLI(t.Context(), []string{"proposals", "pass", "--proposal", id, "--revision", "2", "--why", "Needs a choice"}, func(k string) string { return env[k] }, strings.NewReader(""), &output, &output, srv.Client()) != 0 {
+		if cli.BotCLI(t.Context(), []string{"proposals", "pass", "--proposal", id, "--revision", "2", "--why", "Needs a choice"}, func(k string) string { return env[k] }, strings.NewReader(""), &output, &output, srv.Client()) != 0 {
 			t.Fatal(output.String())
 		}
 	}

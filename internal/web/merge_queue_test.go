@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -447,7 +448,7 @@ func TestARepositoryWithoutAQueueFileIsAsBefore(t *testing.T) {
 	// The ask started the same beside it, and says nothing of it: here it is waited for.
 	base, head := strings.TrimSpace(e2eGit(t, r.work, "rev-parse", "origin/main")), strings.TrimSpace(e2eGit(t, r.work, "rev-parse", "HEAD"))
 	var said strings.Builder
-	if code := workflow.CLI(t.Context(), []string{"hand-over", r.id, base, head}, g.getenv(r.orch, r.work), strings.NewReader(""), &said, &said, g.client); code != 0 || said.String() != "" {
+	if code := cli.CLI(t.Context(), []string{"hand-over", r.id, base, head}, g.getenv(r.orch, r.work), strings.NewReader(""), &said, &said, g.client); code != 0 || said.String() != "" {
 		t.Errorf("handing it over: exit %d, %q", code, said.String())
 	}
 	g.pass(g.engine())

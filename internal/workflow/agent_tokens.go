@@ -196,7 +196,8 @@ func hashSecret(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func randomSecret(prefix string) (string, error) {
+// RandomSecret puts 32 random bytes, in URL-safe base64, after prefix.
+func RandomSecret(prefix string) (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
@@ -428,7 +429,7 @@ func (e *Engine) RequestAgentToken(ctx context.Context, account int64, host, age
 		return AgentToken{}, "", err
 	}
 	agentID = caller.Clean(agentID)
-	secret, err := randomSecret("iaptc_")
+	secret, err := RandomSecret("iaptc_")
 	if err != nil {
 		return AgentToken{}, "", err
 	}
@@ -657,7 +658,7 @@ func (e *Engine) ClaimAgentToken(ctx context.Context, account int64, host, id, s
 		case t.ExpiresAt != nil && !t.ExpiresAt.After(now):
 			return conflict("this agent approval token expired before it was claimed")
 		}
-		if token, err = randomSecret(AgentTokenPrefix); err != nil {
+		if token, err = RandomSecret(AgentTokenPrefix); err != nil {
 			return err
 		}
 		out, err = scanAgentToken(tx.QueryRow(ctx, `UPDATE agent_approval_tokens SET claimed_at = $2, token_hash = $3, token_prefix = $4

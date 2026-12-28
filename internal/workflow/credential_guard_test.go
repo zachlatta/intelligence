@@ -95,13 +95,6 @@ func TestLooksLikeSecretReply(t *testing.T) {
 	}
 }
 
-func TestCLIUsageMentionsCredentialAskField(t *testing.T) {
-	t.Parallel()
-	if !strings.Contains(CLIUsage, "always gets a Credential password field") {
-		t.Errorf("CLIUsage does not mention that a credential ask always gets a Credential password field")
-	}
-}
-
 // TestRelativePathIsNoSecret: a path with one slash and a file extension is plain text.
 func TestRelativePathIsNoSecret(t *testing.T) {
 	t.Parallel()

@@ -247,7 +247,7 @@ func (e *Engine) KnownRuns(ctx context.Context, t AgentToken, prefix string) ([]
 // agent_approval_token_uses, never with the token.
 func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflowID string, req AgentTokenLaunchRequest, idem, agentID string) (AgentTokenResult, error) {
 	workflowID = strings.ToLower(strings.TrimSpace(workflowID))
-	idem, ierr := cleanIdempotencyKey(idem)
+	idem, ierr := CleanIdempotencyKey(idem)
 	refuse := func(err error) (AgentTokenResult, error) {
 		var wfRef any
 		if uuidRe.MatchString(workflowID) {
@@ -295,7 +295,7 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 			return refuse(forbidden("this agent approval token launches only in %s, not %s", strings.Join(t.LaunchRepos, ", "), repo))
 		}
 	}
-	condition, err := normalizeDependencyCondition(req.DependencyCondition)
+	condition, err := NormalizeDependencyCondition(req.DependencyCondition)
 	if err != nil {
 		return refuse(err)
 	}
@@ -433,7 +433,7 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 // host checks and does nothing more: no run starts, an automatic trigger (email, voice memo or
 // API) is refused, the workflow is never the default and joins no launch grant.
 func (e *Engine) CreateWithAgentToken(ctx context.Context, t AgentToken, req AgentTokenCreateRequest, idem, agentID string) (AgentTokenResult, error) {
-	idem, ierr := cleanIdempotencyKey(idem)
+	idem, ierr := CleanIdempotencyKey(idem)
 	refuse := func(err error) (AgentTokenResult, error) {
 		return AgentTokenResult{}, e.recordAgentTokenRefusal(ctx, t, AgentTokenCreate, agentID, nil, nil, idem, err, "not found")
 	}

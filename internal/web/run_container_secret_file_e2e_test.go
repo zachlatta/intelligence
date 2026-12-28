@@ -17,11 +17,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/runner/netfw"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // Disposable fixture values: never real secrets.
@@ -161,13 +161,13 @@ func TestRunContainerSecretFilesStayPrivate(t *testing.T) {
 		eng.tmpfsMu.Lock()
 		tmpRoot := eng.tmpfs[container]
 		eng.tmpfsMu.Unlock()
-		opts := workflow.SecretCLIOptions{RAMBacked: func(dir string) (bool, error) {
+		opts := cli.SecretCLIOptions{RAMBacked: func(dir string) (bool, error) {
 			return strings.HasPrefix(dir, tmpRoot+"/"), nil
 		}}
 		return func(args ...string) (int, string) {
 			t.Helper()
 			var out, errb bytes.Buffer
-			code := workflow.SecretCLIWith(ctx, opts, args, func(k string) string { return env[k] }, strings.NewReader(""), &out, &errb, nil,
+			code := cli.SecretCLIWith(ctx, opts, args, func(k string) string { return env[k] }, strings.NewReader(""), &out, &errb, nil,
 				func(io.Writer) bool { return true })
 			all := out.String() + errb.String()
 			if strings.Contains(all, secretFileValueA) || strings.Contains(all, secretFileValueB) {

@@ -26,24 +26,6 @@ func TestDeliverableKeysCompareOneThingInEveryForm(t *testing.T) {
 	}
 }
 
-func TestTheCLIClaimsAndSteers(t *testing.T) {
-	t.Parallel()
-	run := "11111111-1111-4111-8111-111111111111"
-	m, got, _, err := parseCLI([]string{"claim", "--run", run, "https://files.example.com/ns/"}, nil)
-	if err != nil || got != run || m.Move != "claim" || m.Deliverable != "https://files.example.com/ns/" {
-		t.Fatalf("claim: %+v %v", m, err)
-	}
-	m, _, _, err = parseCLI([]string{"steer", "--run", run, "--into", "22222222-2222-4222-8222-222222222222", "--deliverable", "deck", "--note", "-"}, strings.NewReader("Add quote slides."))
-	if err != nil || m.Into != "22222222-2222-4222-8222-222222222222" || m.Note != "Add quote slides." || m.Deliverable != "deck" {
-		t.Fatalf("steer: %+v %v", m, err)
-	}
-	for _, args := range [][]string{{"claim", "--run", run}, {"steer", "--run", run, "--note", "-"}, {"steer", "--run", run, "--into", "x"}} {
-		if _, _, _, err := parseCLI(args, strings.NewReader("note")); err == nil {
-			t.Errorf("accepted %v", args)
-		}
-	}
-}
-
 func TestEmailAndVoiceMemoRunsCheckLiveRunsBeforeBuilding(t *testing.T) {
 	t.Parallel()
 	d := Starting

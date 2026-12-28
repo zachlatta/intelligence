@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -239,7 +240,7 @@ func (r *v1Land) cli(agent string, args ...string) (int, string) {
 	r.g.t.Helper()
 	var out, errb bytes.Buffer
 	args = append([]string{args[0], "--run", r.id}, args[1:]...)
-	code := workflow.CLI(r.g.t.Context(), args, r.g.getenv(agent, r.work), strings.NewReader("Please approve."), &out, &errb, r.g.client)
+	code := cli.CLI(r.g.t.Context(), args, r.g.getenv(agent, r.work), strings.NewReader("Please approve."), &out, &errb, r.g.client)
 	return code, out.String() + errb.String()
 }
 
@@ -265,7 +266,7 @@ func (r *v1Land) toSignoff() *v1Land {
 func (r *v1Land) checks(args ...string) (int, string) {
 	r.g.t.Helper()
 	var out, errb bytes.Buffer
-	code := workflow.CLI(r.g.t.Context(), append([]string{"checks"}, args...), r.g.getenv("worker", r.work), strings.NewReader(""), &out, &errb, r.g.srv.Client())
+	code := cli.CLI(r.g.t.Context(), append([]string{"checks"}, args...), r.g.getenv("worker", r.work), strings.NewReader(""), &out, &errb, r.g.srv.Client())
 	return code, out.String() + errb.String()
 }
 

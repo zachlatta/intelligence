@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/paseo"
@@ -184,7 +185,7 @@ func TestProposalQuestionDispatchAndAnswer(t *testing.T) {
 	var out, errOut bytes.Buffer
 	args := []string{"answer-proposal", "--proposal", id, "--question", fmt.Sprint(question), "--note", "-"}
 	for range 2 {
-		code := workflow.CLI(t.Context(), args, func(k string) string { return env[k] }, strings.NewReader("It **reduces risk**."), &out, &errOut, http.DefaultClient)
+		code := cli.CLI(t.Context(), args, func(k string) string { return env[k] }, strings.NewReader("It **reduces risk**."), &out, &errOut, http.DefaultClient)
 		if code != 0 {
 			t.Fatalf("answer CLI: %d %s %s", code, &out, &errOut)
 		}

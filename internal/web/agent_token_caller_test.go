@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -410,7 +411,7 @@ func TestAgentTokenCLINamesItsSession(t *testing.T) {
 		}
 		cli := func(args ...string) (int, string) {
 			var out bytes.Buffer
-			code := workflow.AgentTokenCLI(t.Context(), args, func(k string) string { return set[k] }, strings.NewReader(""), &out, &out, srv.Client(), func(time.Duration) {})
+			code := cli.AgentTokenCLI(t.Context(), args, func(k string) string { return set[k] }, strings.NewReader(""), &out, &out, srv.Client(), func(time.Duration) {})
 			return code, out.String()
 		}
 		if code, out := cli("request", "--scope", "all", "--actions", "input"); code != 0 {
@@ -596,7 +597,7 @@ func TestHostsCLINamesItsSession(t *testing.T) {
 		getenv := func(k string) string {
 			return map[string]string{"HOME": home, "HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile}[k] + set[k]
 		}
-		code := workflow.HostsCLI(t.Context(), []string{"bot-turns", "host-1", state}, getenv, &out, &out, srv.Client())
+		code := cli.HostsCLI(t.Context(), []string{"bot-turns", "host-1", state}, getenv, &out, &out, srv.Client())
 		return code, out.String()
 	}
 	for name, set := range map[string]map[string]string{

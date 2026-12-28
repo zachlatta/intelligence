@@ -52,15 +52,15 @@ func TestBlockedByLine(t *testing.T) {
 		{by: "other", why: strings.Repeat("x", 301), err: "one line"},
 		{by: "convenience", err: "destructive, credential, security, money, scope-change or other"},
 	} {
-		got, err := blockedByLine(tc.by, tc.why)
+		got, err := BlockedByLine(tc.by, tc.why)
 		if tc.err != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.err) {
-				t.Errorf("blockedByLine(%q, %q) error = %v, want %q", tc.by, tc.why, err, tc.err)
+				t.Errorf("BlockedByLine(%q, %q) error = %v, want %q", tc.by, tc.why, err, tc.err)
 			}
 			continue
 		}
 		if err != nil || got != tc.want {
-			t.Errorf("blockedByLine(%q, %q) = %q, %v; want %q", tc.by, tc.why, got, err, tc.want)
+			t.Errorf("BlockedByLine(%q, %q) = %q, %v; want %q", tc.by, tc.why, got, err, tc.want)
 		}
 	}
 }

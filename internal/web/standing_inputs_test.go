@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -157,7 +158,7 @@ func TestStandingInputCLIApproveAndUI(t *testing.T) {
 		"PASEO_AGENT_ID": "helper-agent",
 	}
 	var out, errBuf bytes.Buffer
-	exit := workflow.CLI(t.Context(),
+	exit := cli.CLI(t.Context(),
 		[]string{"input", "--standing", "--expires", time.Now().UTC().Add(12 * time.Hour).Format(time.RFC3339), "--workflow", wf, "--repo", "/w/app", "--text", "Zach pre-approves routine staging updates today."},
 		func(k string) string { return env[k] },
 		strings.NewReader(""), &out, &errBuf, srv.Client())

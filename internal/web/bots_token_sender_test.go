@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
-	"github.com/zachlatta/intelligence/internal/workflow"
+	"github.com/zachlatta/intelligence/internal/cli"
 )
 
 // TestBotMessageFromATurnBringsItsAnswerBack: `intelligence bot message`, with a bot's own token in a turn,
@@ -69,7 +69,7 @@ func TestBotMessageFromATurnBringsItsAnswerBack(t *testing.T) {
 			all[k] = v
 		}
 		var out, errb bytes.Buffer
-		code := workflow.BotCLI(t.Context(), append([]string{"message", "beta-bot", "--text", "Which way?"}, args...), func(k string) string { return all[k] },
+		code := cli.BotCLI(t.Context(), append([]string{"message", "beta-bot", "--text", "Which way?"}, args...), func(k string) string { return all[k] },
 			strings.NewReader(""), &out, &errb, srv.Client())
 		if code != 0 {
 			t.Fatalf("message = %d %s %s", code, &out, &errb)

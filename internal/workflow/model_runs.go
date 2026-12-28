@@ -79,7 +79,7 @@ func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provide
 	for _, l := range logins {
 		blocked := l.broken
 		for _, w := range l.usedUp {
-			blocked = blocked || windowCovers(w, model)
+			blocked = blocked || WindowCovers(w, model)
 		}
 		if !blocked {
 			return "", nil
@@ -88,10 +88,10 @@ func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provide
 	return fmt.Sprintf("%s cannot run on %s: every login there is out of quota (or at its group's reserve) or signed out.", route, host), nil
 }
 
-// windowCovers says whether quota window id (usage_readings.window_id) limits model: a plain one
+// WindowCovers says whether quota window id (usage_readings.window_id) limits model: a plain one
 // ("7d") limits all of a login's models, a pool's ("fable/7d", "claude-gpt/5h") those with a word of
 // the pool's name in their own.
-func windowCovers(id, model string) bool {
+func WindowCovers(id, model string) bool {
 	i := strings.LastIndexByte(id, '/')
 	if i < 0 {
 		return true

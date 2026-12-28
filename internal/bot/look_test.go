@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zachlatta/intelligence/internal/workflow"
+	"github.com/zachlatta/intelligence/internal/cli"
 )
 
 // TestDefaultLook pins what a bot that chose no character looks like. ts/bots_next_mascot.test.tsx and the
@@ -36,7 +36,7 @@ func TestDefaultLook(t *testing.T) {
 		t.Errorf("%d shapes and %d colours", len(AvatarShapes), len(AvatarColors))
 	}
 	for _, name := range slices.Concat(AvatarShapes, AvatarColors) {
-		if !strings.Contains(workflow.BotCLIUsage, name) {
+		if !strings.Contains(cli.BotCLIUsage, name) {
 			t.Errorf("the help of intelligence bot does not say %s", name)
 		}
 	}

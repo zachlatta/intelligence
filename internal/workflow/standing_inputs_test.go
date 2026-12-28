@@ -1,8 +1,6 @@
 package workflow
 
 import (
-	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 )
@@ -54,39 +52,6 @@ func TestParseStandingExpiry(t *testing.T) {
 	for _, raw := range []string{"", "0h", "-1h", "0d", "31d", "30d1m", "2026-12-14T11:00:00Z", "soon", "1dxyz"} {
 		if _, err := ParseStandingExpiry(raw, now); err == nil {
 			t.Errorf("ParseStandingExpiry(%q) succeeded, want an error", raw)
-		}
-	}
-}
-
-func TestParseInputCLIStanding(t *testing.T) {
-	t.Parallel()
-	const wf = "11111111-1111-1111-1111-111111111111"
-	path, body, _, err := parseInputCLI([]string{"--standing", "--expires", "7d", "--workflow", wf, "--repo", "/w/app", "--text", "Routine staging updates are approved."}, strings.NewReader(""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if path != "/api/workflow-standing-inputs" {
-		t.Errorf("path = %q", path)
-	}
-	var got map[string]string
-	if err := json.Unmarshal(body, &got); err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]string{"text": "Routine staging updates are approved.", "expires": "7d", "workflowId": wf, "repo": "/w/app"}
-	for k, v := range want {
-		if got[k] != v {
-			t.Errorf("body[%q] = %q, want %q", k, got[k], v)
-		}
-	}
-	for _, args := range [][]string{
-		{"--standing", "--text", "x"},                                         // no --expires
-		{"--standing", "--expires", "1h", "--run", "abcd1234", "--text", "x"}, // --run with --standing
-		{"--standing", "--expires", "1h", "--workflow", "nope", "--text", "x"},
-		{"--run", "abcd1234", "--expires", "1h", "--text", "x"}, // scope flags without --standing
-		{"--run", "abcd1234", "--repo", "/w/app", "--text", "x"},
-	} {
-		if _, _, _, err := parseInputCLI(args, strings.NewReader("")); err == nil {
-			t.Errorf("parseInputCLI(%q) succeeded, want an error", args)
 		}
 	}
 }

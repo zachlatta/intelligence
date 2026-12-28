@@ -13,12 +13,12 @@ func TestDependencyConditionNormalization(t *testing.T) {
 		"ON_SUCCESS":    DependencyOnSuccess,
 		"on_any_finish": DependencyOnAnyFinish,
 	} {
-		got, err := normalizeDependencyCondition(in)
+		got, err := NormalizeDependencyCondition(in)
 		if err != nil || got != want {
-			t.Errorf("normalizeDependencyCondition(%q) = %q, %v; want %q", in, got, err, want)
+			t.Errorf("NormalizeDependencyCondition(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	if _, err := normalizeDependencyCondition("invalid"); err == nil {
+	if _, err := NormalizeDependencyCondition("invalid"); err == nil {
 		t.Error("expected invalid dependency condition to fail")
 	}
 }

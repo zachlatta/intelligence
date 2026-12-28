@@ -2,10 +2,6 @@ package workflow
 
 import (
 	"context"
-	"encoding/json"
-	"flag"
-	"io"
-	"net/mail"
 	"strings"
 	"time"
 
@@ -23,7 +19,8 @@ type Answer struct {
 	Checked   bool      `json:"checked"`
 }
 
-func (a Answer) validate() error {
+// Validate requires a channel and a message id, and bounds each identifier's length.
+func (a Answer) Validate() error {
 	if strings.TrimSpace(a.Channel) == "" || len(a.Channel) > 80 || strings.TrimSpace(a.MessageID) == "" || len(a.MessageID) > 500 || len(a.ThreadID) > 500 {
 		return bad("answer needs channel, messageId and an optional sentAt; identifiers must fit their limits")
 	}
@@ -35,7 +32,7 @@ func (e *Engine) RecordAnswer(ctx context.Context, host, id string, a Answer) er
 	if !uuidRe.MatchString(id) {
 		return ErrNotFound
 	}
-	if err := a.validate(); err != nil {
+	if err := a.Validate(); err != nil {
 		return err
 	}
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
@@ -95,7 +92,8 @@ const (
 	ResolutionNotNeeded = "not_needed"
 )
 
-func (a AnswerResolution) validate(run string) error {
+// Validate checks a as run's resolution: a steer names another run, and not_needed says why.
+func (a AnswerResolution) Validate(run string) error {
 	if len(a.Reason) > 2000 {
 		return bad("the reason must fit in 2000 bytes")
 	}
@@ -120,7 +118,7 @@ func (e *Engine) RecordAnswerResolution(ctx context.Context, host, id string, a 
 	if !uuidRe.MatchString(id) {
 		return ErrNotFound
 	}
-	if err := a.validate(id); err != nil {
+	if err := a.Validate(id); err != nil {
 		return err
 	}
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
@@ -148,7 +146,7 @@ func (e *Engine) DismissAnswer(ctx context.Context, account int64, id, reason st
 	if !uuidRe.MatchString(id) {
 		return ErrNotFound
 	}
-	if err := a.validate(id); err != nil {
+	if err := a.Validate(id); err != nil {
 		return err
 	}
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
@@ -215,70 +213,4 @@ func (e *Engine) auditRun(ctx context.Context, tx pgx.Tx, account int64, id, did
 	return audit.RecordTx(ctx, tx, audit.Entry{
 		CreatedAt: e.Now(), AccountID: audit.AccountID(account), Action: "workflow_run." + did, ObjectType: "workflow_run", ObjectID: id, Summary: summary,
 	})
-}
-
-// parseAnswerCLI reads `intelligence workflow answer`: a sent answer (--channel, --message-id, ...),
-// or a resolution: --steered-to <run> [--reason] or --not-needed <reason>.
-// It also returns warnings to print about free-text flag values that look shell-mangled.
-func parseAnswerCLI(args []string, stdin io.Reader) (string, []byte, []string, error) {
-	fs := flag.NewFlagSet("answer", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	run := fs.String("run", "", "")
-	var a Answer
-	fs.StringVar(&a.Channel, "channel", "", "")
-	fs.StringVar(&a.MessageID, "message-id", "", "")
-	fs.StringVar(&a.ThreadID, "thread-id", "", "")
-	sent := fs.String("sent-at", "", "")
-	fs.BoolVar(&a.Checked, "checked", false, "")
-	steeredTo := fs.String("steered-to", "", "")
-	notNeeded := fs.String("not-needed", "", "")
-	reason := fs.String("reason", "", "")
-	if err := fs.Parse(args); err != nil {
-		return "", nil, nil, err
-	}
-	if !uuidRe.MatchString(*run) || fs.NArg() != 0 {
-		return "", nil, nil, bad("answer needs --run <UUID> and flags only")
-	}
-	set := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
-	var at time.Time
-	var err error
-	if *sent != "" {
-		at, err = time.Parse(time.RFC3339Nano, *sent)
-		if err != nil {
-			at, err = mail.ParseDate(*sent)
-		}
-		if err != nil {
-			return "", nil, nil, err
-		}
-	}
-	if set["steered-to"] || set["not-needed"] {
-		if set["steered-to"] == set["not-needed"] || set["channel"] || set["message-id"] || set["thread-id"] || set["checked"] || (set["not-needed"] && set["reason"]) {
-			return "", nil, nil, bad("use one of: --steered-to <run> [--reason <text>|@<file>|-] [--sent-at <handover time>], --not-needed <reason>|@<file>|-, or a sent answer's flags")
-		}
-		text := textFlags{stdin: stdin}
-		res := AnswerResolution{Kind: ResolutionSteered, SteeredTo: *steeredTo, Reason: *reason, At: at}
-		reasonFlag := "--reason"
-		if set["not-needed"] {
-			res = AnswerResolution{Kind: ResolutionNotNeeded, Reason: *notNeeded, At: at}
-			reasonFlag = "--not-needed"
-		}
-		if err = text.resolve(reasonFlag, &res.Reason); err != nil {
-			return "", nil, nil, err
-		}
-		if err = res.validate(*run); err != nil {
-			return "", nil, nil, err
-		}
-		b, _ := json.Marshal(res)
-		return "/api/workflow-runs/" + *run + "/answer-resolution", b, text.warnings, nil
-	}
-	if set["reason"] {
-		return "", nil, nil, bad("--reason goes with --steered-to")
-	}
-	a.SentAt = at
-	if err = a.validate(); err != nil {
-		return "", nil, nil, err
-	}
-	b, _ := json.Marshal(a)
-	return "/api/workflow-runs/" + *run + "/answers", b, nil, nil
 }

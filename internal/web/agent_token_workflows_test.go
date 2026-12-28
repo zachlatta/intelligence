@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -460,7 +461,7 @@ func TestAgentTokenCLILaunchAndCreate(t *testing.T) {
 	getenv := func(k string) string { return env[k] }
 	cli := func(args ...string) (int, string, string) {
 		var out, errb bytes.Buffer
-		code := workflow.AgentTokenCLI(t.Context(), args, getenv, strings.NewReader(""), &out, &errb, srv.Client(), func(time.Duration) {})
+		code := cli.AgentTokenCLI(t.Context(), args, getenv, strings.NewReader(""), &out, &errb, srv.Client(), func(time.Duration) {})
 		return code, out.String(), errb.String()
 	}
 	code, out, errOut := cli("request", "--workflow", alpha+","+beta, "--actions", "launch,create", "--launch-repo", "/w/app", "--reason", "Start the docs tasks")

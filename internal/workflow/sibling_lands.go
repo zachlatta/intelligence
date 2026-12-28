@@ -29,12 +29,9 @@ import (
 	"fmt"
 	"log"
 	"net/url"
-	"os"
-	"os/exec"
 	"path"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -591,62 +588,4 @@ func (e *Engine) sendBackStale(ctx context.Context, tx pgx.Tx, r run, c runner.B
 func staleRefusal(d Definition, to int, c runner.BaseCheck) error {
 	return conflict("Not moved: step %d (%s) checks the base before any full test run, and this branch is stale. %s "+
 		"Then run this move again.", to+1, d.Steps[to].Title, strings.TrimSpace(c.Detail))
-}
-
-// The CLI's side: what it reads in the worktree.
-
-const baseFetchTimeout = time.Minute
-
-// repoBaseCheck reads how the branch checked out in dir stands against origin's default branch,
-// after fetching it; nil when dir is in no git checkout with that branch.
-func repoBaseCheck(ctx context.Context, dir string) *runner.BaseCheck {
-	top := gitTop(ctx, dir)
-	if top == "" {
-		return nil
-	}
-	branch := fetchOrigin(ctx, top)
-	c, err := runner.CheckBase(ctx, os.Environ(), top, "HEAD", "origin/"+branch)
-	if err != nil {
-		return nil
-	}
-	return &c
-}
-
-// repoLandReport reads the push base..landed (rng) in dir's checkout.
-func repoLandReport(ctx context.Context, dir string, rng *LandReport) (*LandReport, error) {
-	top := gitTop(ctx, dir)
-	if top == "" {
-		return nil, errors.New("landed runs in the run's worktree, a git checkout")
-	}
-	resolve := func(rev string) (string, error) {
-		out, err := exec.CommandContext(ctx, "git", "-C", top, "rev-parse", "--verify", "--quiet", rev+"^{commit}").Output()
-		if err != nil || strings.TrimSpace(rev) == "" || strings.HasPrefix(rev, "-") {
-			return "", fmt.Errorf("%q is not a commit in this checkout: fetch first", rev)
-		}
-		return strings.TrimSpace(string(out)), nil
-	}
-	base, err := resolve(rng.Base)
-	if err != nil {
-		return nil, err
-	}
-	landed, err := resolve(rng.Landed)
-	if err != nil {
-		return nil, err
-	}
-	files, renamed, err := runner.ChangeSummary(ctx, os.Environ(), top, base, landed)
-	if err != nil {
-		return nil, err
-	}
-	return &LandReport{Base: base, Landed: landed, Files: files, Renamed: renamed}, nil
-}
-
-func gitTop(ctx context.Context, dir string) string {
-	if dir == "" {
-		return ""
-	}
-	out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--show-toplevel").Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -227,7 +228,7 @@ func (g *askRig) botRuns(args ...string) (int, string, string) {
 	}
 	env := map[string]string{"HOME": home, "HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile, "INTELLIGENCE_BOT_TURN_ID": g.turn}
 	var stdout, stderr bytes.Buffer
-	code := workflow.BotCLI(g.t.Context(), append([]string{"runs"}, args...), func(k string) string { return env[k] },
+	code := cli.BotCLI(g.t.Context(), append([]string{"runs"}, args...), func(k string) string { return env[k] },
 		strings.NewReader(""), &stdout, &stderr, srv.Client())
 	return code, stdout.String(), stderr.String()
 }

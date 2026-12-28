@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -177,29 +176,6 @@ func (e *Engine) recordGateHead(ctx context.Context, tx pgx.Tx, r run, m Move) e
 	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_gate_heads(event_id,run_id,account_id,step,sha)
  SELECT max(id),$1::uuid,$2::bigint,$3::integer,$4::text FROM workflow_run_events WHERE run_id=$1::uuid AND kind='next' AND step=$3::integer`, r.ID, r.Account, r.Step, m.Change.Head)
 	return err
-}
-
-// cleanHead is the commit of the checkout at dir, "" when something in it is uncommitted or it is none.
-func cleanHead(ctx context.Context, dir string) string {
-	top := gitTop(ctx, dir)
-	if top == "" {
-		return ""
-	}
-	git := func(args ...string) (string, bool) {
-		out, err := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-C", top}, args...)...).Output()
-		return strings.TrimSpace(string(out)), err == nil
-	}
-	head, ok := git("rev-parse", "--verify", "HEAD")
-	if !ok || !commitRe.MatchString(head) {
-		return ""
-	}
-	if status, ok := git("status", "--porcelain", "--untracked-files=all"); !ok || status != "" {
-		return ""
-	}
-	if again, ok := git("rev-parse", "--verify", "HEAD"); !ok || again != head {
-		return ""
-	}
-	return head
 }
 
 // reviewMove records a second review of a release, or a gate's review.

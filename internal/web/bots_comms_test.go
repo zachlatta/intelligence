@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
-	"github.com/zachlatta/intelligence/internal/workflow"
+	"github.com/zachlatta/intelligence/internal/cli"
 )
 
 // commsDemo is a server with alpha-bot and beta-bot let in to Channels, bots' wakes let go, and
@@ -176,7 +176,7 @@ func TestReflectionCommsCLIReadsWithoutHandlingPosts(t *testing.T) {
 	env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": key, "HOME": dir, "PASEO_AGENT_ID": "agent-review"}
 	cli := func(op string, args ...string) (int, string) {
 		var out strings.Builder
-		code := workflow.BotCLI(ctx, append([]string{"comms", op, "--turn", id}, args...),
+		code := cli.BotCLI(ctx, append([]string{"comms", op, "--turn", id}, args...),
 			func(k string) string { return env[k] }, strings.NewReader(""), &out, &out, srv.Client())
 		return code, out.String()
 	}

@@ -26,7 +26,7 @@ import (
 // hosts, clocks and repositories.
 
 // cliBinary returns this test binary, whose TestMain dispatches "schedule" / "schedules"
-// directly to workflow.ScheduleCLI so schedule end-to-end tests exercise the real CLI
+// directly to cli.ScheduleCLI so schedule end-to-end tests exercise the real CLI
 // process without compiling cmd/intelligence on every test run.
 var cliBinary = sync.OnceValues(func() (string, error) {
 	return os.Executable()

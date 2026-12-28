@@ -269,3 +269,18 @@ func (e *Engine) SweepChangeBundles(ctx context.Context) error {
 	}
 	return nil
 }
+
+// HandsOver says whether a's move just made on run runID was its ask for a sign-off, whose commit its
+// host then hands over to the merge queue (POST …/change-bundle). No other ask's change is anyone's to land.
+func (e *Engine) HandsOver(ctx context.Context, account int64, runID string, m Move) bool {
+	if e.Bundles == nil || m.Move != "ask" || m.ForStep != "" || m.Change == nil || !commitRe.MatchString(m.Change.Head) {
+		return false
+	}
+	r, err := scanRun(e.p.QueryRow(ctx, runSelect+"WHERE r.id = $1 AND r.account_id = $2", runID, account))
+	if err != nil || r.Runtime == RuntimeContainer || !onSignoffStep(r) {
+		return false
+	}
+	var shown bool
+	err = e.p.QueryRow(ctx, `SELECT coalesce((SELECT sha = $2 FROM signoff_changes WHERE run_id = $1 ORDER BY id DESC LIMIT 1), false)`, r.ID, m.Change.Head).Scan(&shown)
+	return err == nil && shown
+}

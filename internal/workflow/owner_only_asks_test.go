@@ -7,7 +7,7 @@ import "testing"
 func TestOwnerOnlyBlockedByLine(t *testing.T) {
 	t.Parallel()
 	for _, by := range BlockedByReasons {
-		line, err := blockedByLine(by, "the brief is unclear")
+		line, err := BlockedByLine(by, "the brief is unclear")
 		if err != nil {
 			t.Fatal(err)
 		}

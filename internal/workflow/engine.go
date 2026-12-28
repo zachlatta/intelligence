@@ -1828,7 +1828,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 			return "", bad("%s", err)
 		}
 	}
-	if secrets, serr := validateSecretRequests(m.Move, m.Secrets); serr != nil {
+	if secrets, serr := ValidateSecretRequests(m.Move, m.Secrets); serr != nil {
 		return "", serr
 	} else {
 		m.Secrets = secrets
@@ -2103,7 +2103,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		return "", conflict("This run is waiting on its upstream dependencies. Do nothing for it.")
 	}
 	if m.Move == "status" {
-		line, eta, err := activityValues(m)
+		line, eta, err := ActivityValues(m)
 		if err != nil {
 			return "", err
 		}

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -120,7 +121,7 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 	cli := func(args ...string) (int, string) {
 		t.Helper()
 		var out bytes.Buffer
-		code := workflow.BotCLI(t.Context(), append([]string{"owner-rules"}, args...), func(k string) string { return env[k] }, strings.NewReader(""), &out, &out, srv.Client())
+		code := cli.BotCLI(t.Context(), append([]string{"owner-rules"}, args...), func(k string) string { return env[k] }, strings.NewReader(""), &out, &out, srv.Client())
 		return code, out.String()
 	}
 	for _, as := range []string{"token", "key"} {

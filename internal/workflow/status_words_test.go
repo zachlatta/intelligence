@@ -36,7 +36,7 @@ func TestAStatusLineWithACodeIsRefused(t *testing.T) {
 		"Waiting for runs 12345678 and 23456789",
 		"Waiting for run 12345678-1234",
 	} {
-		_, _, err := activityValues(Move{Now: line})
+		_, _, err := ActivityValues(Move{Now: line})
 		if err == nil {
 			t.Errorf("%q is taken", line)
 			continue
@@ -62,12 +62,12 @@ func TestAnOrdinaryStatusLineIsNotRefused(t *testing.T) {
 		"In run 3 of 12", "Test run 1234567 passed", "Backfill run 20261225", "The run read 12345678 rows", "The run moved 12,345,678 rows",
 		"Paid the run 12345678.50 in all", "Reading run 12345678.json", "Run 12345678-1234567890123 is no id", "Pruned 12345678 rows",
 	} {
-		if _, _, err := activityValues(Move{Now: line}); err != nil {
+		if _, _, err := ActivityValues(Move{Now: line}); err != nil {
 			t.Errorf("%q refused: %v", line, err)
 		}
 	}
 	// what it waits on may be a run's id: the server follows it
-	if _, _, err := activityValues(Move{Now: "Waiting for the login fix", WaitingOn: "00000000-0000-4000-8000-000000000001"}); err != nil {
+	if _, _, err := ActivityValues(Move{Now: "Waiting for the login fix", WaitingOn: "00000000-0000-4000-8000-000000000001"}); err != nil {
 		t.Error(err)
 	}
 }
@@ -97,7 +97,7 @@ func TestAStatusLineWithALabelOfThePlanIsRefused(t *testing.T) {
 		"Fixing list.tsx/list.css":                        "list.tsx/list.css",
 		"Fixing `styles.css`, then the page":              "styles.css",
 	} {
-		_, _, err := activityValues(Move{Now: line})
+		_, _, err := ActivityValues(Move{Now: line})
 		if err == nil {
 			t.Errorf("%q is taken", line)
 			continue
@@ -121,7 +121,7 @@ func TestAnOrdinaryNameIsNoLabelOfThePlan(t *testing.T) {
 		"Moving the site to Node.js", "Trying p5.js and discord.py", "Installing bun.sh", "Reading https://example.com/app/main.go", "Fixing example.com/index.html",
 		"Reading notes.md and results.json", "Serving S3 files over HTTP/2", "Planning Q1 and H2", "Version 1.20x",
 	} {
-		if _, _, err := activityValues(Move{Now: line}); err != nil {
+		if _, _, err := ActivityValues(Move{Now: line}); err != nil {
 			t.Errorf("%q refused: %v", line, err)
 		}
 	}
@@ -164,7 +164,7 @@ func TestEveryStatusLineWeSuggestIsTaken(t *testing.T) {
 	if len(seen) < 4 {
 		t.Errorf("only %d suggested lines found: %v", len(seen), seen)
 	}
-	_, _, refusal := activityValues(Move{Now: "Testing a1b2c3d"})
+	_, _, refusal := ActivityValues(Move{Now: "Testing a1b2c3d"})
 	if refusal == nil {
 		t.Fatal("a code is taken")
 	}
@@ -186,7 +186,7 @@ func TestEveryStatusLineWeSuggestIsTaken(t *testing.T) {
 		t.Errorf("the rule's line not to write is taken: %q", examples[1])
 	}
 	for line, where := range seen {
-		if _, _, err := activityValues(Move{Now: line}); err != nil {
+		if _, _, err := ActivityValues(Move{Now: line}); err != nil {
 			t.Errorf("%s suggests %q, which is refused: %v", where, line, err)
 		}
 	}

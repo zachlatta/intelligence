@@ -1,111 +1,11 @@
 package workflow
 
 import (
-	"os"
-	"os/exec"
-	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
-	"github.com/zachlatta/intelligence/internal/gittest"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
-
-func siblingGit(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TEMPLATE_DIR="+gittest.Template(t), "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com",
-		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
-}
-
-func siblingCommit(t *testing.T, dir, msg string, files map[string]string) string {
-	t.Helper()
-	for name, body := range files {
-		_ = os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755)
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	siblingGit(t, dir, "add", ".")
-	siblingGit(t, dir, "commit", "-q", "-m", msg)
-	return siblingGit(t, dir, "rev-parse", "HEAD")
-}
-
-// siblingRepos is a fake origin, a run's worktree on a branch of it, and another run's clone that
-// lands a rename of the folder the first run's branch changes.
-func siblingRepos(t *testing.T) (work, other, before, after string) {
-	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("no git")
-	}
-	root := t.TempDir()
-	src, bare := filepath.Join(root, "src"), filepath.Join(root, "app.git")
-	siblingGit(t, root, "init", "-q", "-b", "main", src)
-	siblingCommit(t, src, "first", map[string]string{"README.md": "hello\n", "pkg/growth/warehouse.go": "package growth\n"})
-	siblingGit(t, root, "clone", "-q", "--bare", src, bare)
-	work, other = filepath.Join(root, "work"), filepath.Join(root, "other")
-	siblingGit(t, root, "clone", "-q", bare, work)
-	siblingGit(t, root, "clone", "-q", bare, other)
-	siblingGit(t, work, "checkout", "-q", "-b", "wf-enrich")
-	siblingCommit(t, work, "enrich", map[string]string{"pkg/growth/warehouse.go": "package growth\n\nvar Enriched = true\n"})
-	before = siblingGit(t, other, "rev-parse", "HEAD")
-	siblingGit(t, other, "mv", "pkg/growth", "pkg/crm")
-	after = siblingCommit(t, other, "rename to crm", map[string]string{"NOTES.md": "crm\n"})
-	siblingGit(t, other, "push", "-q", "origin", "HEAD:main")
-	return work, other, before, after
-}
-
-// `landed` reports a push the run made itself, with what it changed, read from the worktree;
-// `base-check`, next and skip carry how the worktree's branch stands against origin's main, read
-// after fetching it.
-func TestTheCLIReportsLandsAndHowTheBranchStands(t *testing.T) {
-	t.Parallel()
-	s, _, moves := fakeServer(t, 200)
-	home := boxHome(t, s.URL)
-	work, other, before, after := siblingRepos(t)
-
-	if code, _, errb := runCLIIn(t, home, other, "landed", "--run", "r1", "--range", before[:7]+".."+after[:7]); code != 0 {
-		t.Fatalf("landed: %d %s", code, errb)
-	}
-	if code, _, errb := runCLIIn(t, home, work, "base-check", "--run", "r1"); code != 0 {
-		t.Fatalf("base-check: %d %s", code, errb)
-	}
-	runCLIIn(t, home, work, "next", "--run", "r1")
-	got := *moves
-	if len(got) != 3 {
-		t.Fatalf("got %d moves", len(got))
-	}
-	l := got[0].Landed
-	if got[0].Move != "landed" || l == nil || l.Base != before || l.Landed != after || l.Files != 2 ||
-		!slices.Equal(l.Renamed, []string{"pkg/growth/warehouse.go → pkg/crm/warehouse.go"}) {
-		t.Fatalf("landed report: %+v", l)
-	}
-	for _, m := range got[1:] {
-		b := m.Base
-		if b == nil || !b.Stale || b.Behind != 1 || b.Base != after || b.BaseRef != "origin/main" ||
-			!slices.Contains(b.Renamed, "pkg/growth/warehouse.go → pkg/crm/warehouse.go") {
-			t.Fatalf("%s's base check: %+v", m.Move, b)
-		}
-	}
-
-	// Outside a repository there is nothing to check or report.
-	if code, _, _ := runCLIIn(t, home, t.TempDir(), "base-check", "--run", "r1"); code == 0 {
-		t.Error("base-check outside a repository passed")
-	}
-	if code, _, _ := runCLIIn(t, home, work, "landed", "--run", "r1"); code == 0 {
-		t.Error("landed without --range passed")
-	}
-	if code, _, _ := runCLIIn(t, home, work, "landed", "--run", "r1", "--range", "nope..HEAD"); code == 0 {
-		t.Error("landed with a range of no commits passed")
-	}
-}
 
 // The gates before the one that rebases on main check the base before any full test run; the
 // rebase gate and those after it do not (rebasing is their work). The land step says to report a
@@ -214,30 +114,5 @@ func TestNoticeTextAdvisesTargetedTestsAndNoFullSuite(t *testing.T) {
 		if strings.Contains(text, unwanted) {
 			t.Errorf("noticeText still contains old wording %q:\n%s", unwanted, text)
 		}
-	}
-}
-
-func TestTheCLISendsWorktreeHeadOnSkip(t *testing.T) {
-	t.Parallel()
-	s, _, moves := fakeServer(t, 200)
-	home := boxHome(t, s.URL)
-	work, _, before, _ := siblingRepos(t)
-	workHead := siblingGit(t, work, "rev-parse", "HEAD")
-
-	if code, _, errb := runCLIIn(t, home, work, "skip", "--run", "r1", "--why", "already approved"); code != 0 {
-		t.Fatalf("skip in worktree: %d %s", code, errb)
-	}
-	if code, _, errb := runCLIIn(t, home, t.TempDir(), "skip", "--run", "r1", "--why", "outside checkout"); code != 0 {
-		t.Fatalf("skip outside checkout: %d %s", code, errb)
-	}
-	got := *moves
-	if len(got) != 2 {
-		t.Fatalf("got %d moves, want 2", len(got))
-	}
-	if c := got[0].Change; c == nil || c.Head != workHead || c.Base != before || len(c.Patch) == 0 {
-		t.Fatalf("skip change in worktree = %+v, want head=%s base=%s with patch", c, workHead, before)
-	}
-	if got[1].Change != nil {
-		t.Fatalf("skip change outside checkout = %+v, want nil", got[1].Change)
 	}
 }

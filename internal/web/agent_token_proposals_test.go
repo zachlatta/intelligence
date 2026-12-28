@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -465,17 +466,17 @@ func TestAgentTokenAndBotProposalCLI(t *testing.T) {
 		return ""
 	}
 	var out, errBuf bytes.Buffer
-	if code := workflow.AgentTokenCLI(t.Context(), []string{"proposal", "edit", "--proposal", p1, "--summary", "Edited via CLI"}, env, strings.NewReader(""), &out, &errBuf, srv.Client(), func(time.Duration) {}); code != 0 {
+	if code := cli.AgentTokenCLI(t.Context(), []string{"proposal", "edit", "--proposal", p1, "--summary", "Edited via CLI"}, env, strings.NewReader(""), &out, &errBuf, srv.Client(), func(time.Duration) {}); code != 0 {
 		t.Fatalf("agent-token proposal edit = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := workflow.AgentTokenCLI(t.Context(), []string{"proposal", "reject", "--proposal", p1, "--why", "Not needed now"}, env, strings.NewReader(""), &out, &errBuf, srv.Client(), func(time.Duration) {}); code != 0 {
+	if code := cli.AgentTokenCLI(t.Context(), []string{"proposal", "reject", "--proposal", p1, "--why", "Not needed now"}, env, strings.NewReader(""), &out, &errBuf, srv.Client(), func(time.Duration) {}); code != 0 {
 		t.Fatalf("agent-token proposal reject = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := workflow.AgentTokenCLI(t.Context(), []string{"proposal", "withdraw", "--proposal", p2, "--why", "Withdrawn via CLI"}, env, strings.NewReader(""), &out, &errBuf, srv.Client(), func(time.Duration) {}); code != 0 {
+	if code := cli.AgentTokenCLI(t.Context(), []string{"proposal", "withdraw", "--proposal", p2, "--why", "Withdrawn via CLI"}, env, strings.NewReader(""), &out, &errBuf, srv.Client(), func(time.Duration) {}); code != 0 {
 		t.Fatalf("agent-token proposal withdraw = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 
@@ -501,12 +502,12 @@ func TestAgentTokenAndBotProposalCLI(t *testing.T) {
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := workflow.BotCLI(t.Context(), []string{"proposals", "reject", "--proposal", p3, "--why", "Bot rejected"}, botEnv, strings.NewReader(""), &out, &errBuf, srv.Client()); code != 0 {
+	if code := cli.BotCLI(t.Context(), []string{"proposals", "reject", "--proposal", p3, "--why", "Bot rejected"}, botEnv, strings.NewReader(""), &out, &errBuf, srv.Client()); code != 0 {
 		t.Fatalf("bot proposals reject = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := workflow.BotCLI(t.Context(), []string{"proposals", "approve", "--proposal", p4}, botEnv, strings.NewReader(""), &out, &errBuf, srv.Client()); code != 0 {
+	if code := cli.BotCLI(t.Context(), []string{"proposals", "approve", "--proposal", p4}, botEnv, strings.NewReader(""), &out, &errBuf, srv.Client()); code != 0 {
 		t.Fatalf("bot proposals approve = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 }

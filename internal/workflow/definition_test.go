@@ -860,3 +860,20 @@ func mustStepMessage(t *testing.T, d Definition, i int, v Vars) string {
 	}
 	return p
 }
+
+func TestAnswerInstructionsCoverRequestersAndEarlyExits(t *testing.T) {
+	t.Parallel()
+	for _, want := range []string{"requester", "fail", "skip", "--sent-at", "RFC 5322", "server"} {
+		if !strings.Contains(RunAnswerRule, want) {
+			t.Errorf("answer instructions miss %q", want)
+		}
+	}
+	if !strings.Contains(DeliverableEmailRule, "intelligence workflow answer") {
+		t.Error("email delivery instructions omit recording")
+	}
+	prompt := mustOrchestratorPrompt(t, "Example", Starting, Vars{Run: "run-example"})
+	commandList, _, _ := strings.Cut(prompt, "next after the last step")
+	if !strings.Contains(commandList, "intelligence workflow answer --run run-example") {
+		t.Error("command list omits answer")
+	}
+}

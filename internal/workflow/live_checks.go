@@ -2,13 +2,9 @@ package workflow
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -225,49 +221,4 @@ func liveCheckCloser(ctx context.Context) string {
 		return "an agent on " + h.Host
 	}
 	return "agent " + h.AgentID + " on " + h.Host
-}
-
-// parseLiveCheckCLI reads `intelligence workflow live-check`: a run's check (--run with --done or
-// --open), or the result of an open one (--close).
-func parseLiveCheckCLI(args []string, stdin io.Reader, read func(run string) *FinishReport) (string, []byte, []string, error) {
-	fs := flag.NewFlagSet("intelligence workflow live-check", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var c LiveCheck
-	var res LiveCheckResult
-	run, closeID := fs.String("run", "", ""), fs.String("close", "", "")
-	fs.StringVar(&c.Done, "done", "", "")
-	fs.StringVar(&c.Open, "open", "", "")
-	fs.StringVar(&c.Owner, "owner", "", "")
-	fs.StringVar(&c.By, "by", "", "")
-	fs.StringVar(&c.Link, "link", "", "")
-	fs.StringVar(&res.Result, "result", "", "")
-	if err := fs.Parse(args); err != nil {
-		return "", nil, nil, err
-	}
-	text := textFlags{stdin: stdin}
-	for name, dst := range map[string]*string{"--done": &c.Done, "--open": &c.Open, "--result": &res.Result} {
-		if err := text.resolve(name, dst); err != nil {
-			return "", nil, nil, err
-		}
-	}
-	usage := errors.New("live-check needs --run <id> --done '<what was seen>' [--link <url>], --run <id> --open '<what to check>' --owner <who> --by <when>, " +
-		"or --close <check id> --result '<what was seen>' [--link <url>]")
-	if fs.NArg() != 0 {
-		return "", nil, nil, usage
-	}
-	if *closeID != "" {
-		n, err := strconv.ParseInt(*closeID, 10, 64)
-		if err != nil || n <= 0 || *run != "" || c.Done+c.Open+c.Owner+c.By != "" || strings.TrimSpace(res.Result) == "" {
-			return "", nil, nil, usage
-		}
-		res.Link = c.Link
-		b, _ := json.Marshal(res)
-		return fmt.Sprintf("/api/live-checks/%d/close", n), b, text.warnings, nil
-	}
-	if !uuidRe.MatchString(*run) || res.Result != "" || (strings.TrimSpace(c.Done) == "") == (strings.TrimSpace(c.Open) == "") {
-		return "", nil, nil, usage
-	}
-	c.Finish = read(*run)
-	b, _ := json.Marshal(c)
-	return "/api/workflow-runs/" + *run + "/live-checks", b, text.warnings, nil
 }

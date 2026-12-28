@@ -604,7 +604,7 @@ func (a *app) moveRun(w http.ResponseWriter, r *http.Request) {
 		a.kickQueue(r.Context()) // a run that ended may make room for a queued one
 	}
 	if err == nil && a.wf.HandsOver(r.Context(), acct.ID, r.PathValue("id"), m) {
-		writeJSON(w, map[string]string{"message": msg, "handOver": r.PathValue("id")}) // workflow.CLI starts it
+		writeJSON(w, map[string]string{"message": msg, "handOver": r.PathValue("id")}) // cli.CLI starts it
 		return
 	}
 	workflowResult(w, msg, err)

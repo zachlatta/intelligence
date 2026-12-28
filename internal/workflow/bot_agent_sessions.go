@@ -55,7 +55,7 @@ func (e *Engine) RequestBotAgentSession(ctx context.Context, account int64, host
 	}
 	// The claim hash is of a secret no one keeps, so the request can never be claimed (and
 	// ClaimAgentToken refuses a bot's session before it looks).
-	secret, err := randomSecret("iaptc_")
+	secret, err := RandomSecret("iaptc_")
 	if err != nil {
 		return AgentToken{}, err
 	}
@@ -118,7 +118,7 @@ func startBotAgentSessionTx(ctx context.Context, tx pgx.Tx, t AgentToken, now ti
 	if err != nil {
 		return t, err
 	}
-	unkept, err := randomSecret(AgentTokenPrefix)
+	unkept, err := RandomSecret(AgentTokenPrefix)
 	if err != nil {
 		return t, err
 	}

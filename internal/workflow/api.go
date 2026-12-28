@@ -290,7 +290,8 @@ type APIRunResult struct {
 // queued host command can exceed hostclient.MaxFrame.
 const MaxAPITextBytes = 1 << 20
 
-func cleanIdempotencyKey(key string) (string, error) {
+// CleanIdempotencyKey trims key and refuses one over 255 bytes or with anything but printable ASCII; "" stays "".
+func CleanIdempotencyKey(key string) (string, error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return "", nil
@@ -382,7 +383,7 @@ func (e *Engine) StartAPIRun(ctx context.Context, account int64, workflowID, key
 	if err != nil {
 		return APIRunResult{}, err
 	}
-	idemKey, err := cleanIdempotencyKey(req.IdempotencyKey)
+	idemKey, err := CleanIdempotencyKey(req.IdempotencyKey)
 	if err != nil {
 		return APIRunResult{}, err
 	}

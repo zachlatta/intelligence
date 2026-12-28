@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // CLIUsage is `intelligence broker`'s help.
@@ -94,7 +94,7 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 	if *login = NormalizeLogin(*login); *login == "" || !strings.Contains(*login, "@") {
 		return usage(errors.New("--login <email> is required"))
 	}
-	server, key, err := workflow.HostConfig(getenv)
+	server, key, err := cli.HostConfig(getenv)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -119,7 +119,7 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		fmt.Fprintf(stderr, "that sign-in is %s, not %s: not enrolling it\n", c.Email, *login)
 		return 1
 	}
-	l, err := postEnroll(ctx, workflow.HostClient(getenv, client), server, key, provider, *login, file)
+	l, err := postEnroll(ctx, cli.HostClient(getenv, client), server, key, provider, *login, file)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

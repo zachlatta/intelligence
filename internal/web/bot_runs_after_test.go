@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -72,7 +73,7 @@ func (l *lineUp) cli(args ...string) (int, string, string) {
 	l.t.Helper()
 	env := map[string]string{"HOST_SERVER": l.srv.URL, "HOST_KEY_FILE": l.hostKeyFile, "HOME": l.t.TempDir()}
 	var out, errb bytes.Buffer
-	code := workflow.BotCLI(l.t.Context(), append([]string{"runs", "launch", "--turn", l.turn, "--workflow", l.wf}, args...),
+	code := cli.BotCLI(l.t.Context(), append([]string{"runs", "launch", "--turn", l.turn, "--workflow", l.wf}, args...),
 		func(k string) string { return env[k] }, strings.NewReader(""), &out, &errb, l.srv.Client())
 	return code, out.String(), errb.String()
 }

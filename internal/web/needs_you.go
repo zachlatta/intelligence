@@ -364,7 +364,7 @@ var lastRequestLinkRe = regexp.MustCompile(`(?i)(^\s*|[.?!:]\s+|\n\s*)\[[^\[\]\n
 // own reads as those.
 var requestURLRe = regexp.MustCompile(`(?i)(^|[^(\[])<?https?://[^\s()<>\[\]]*/(?:workflow-proposals|workflow-runs|agent-tokens)[/#?][^\s()<>\[\]]*>?`)
 
-// askFormRe is the "Blocked by" line that a run's ask may start with (blockedByLine in
+// askFormRe is the "Blocked by" line that a run's ask may start with (BlockedByLine in
 // internal/workflow): the form's words, down to the reason in it. $1 is the whole of an ask that has
 // no more than what its category means.
 var askFormRe = regexp.MustCompile(`(?i)^\s*\*\*blocked by:\*\*\s*[a-z-]+\s*(?:\(([^()\n]*)\)\s*$|\([^()\n]*\)\s*|:\s*)`)

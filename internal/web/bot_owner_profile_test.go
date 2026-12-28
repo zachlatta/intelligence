@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
-	"github.com/zachlatta/intelligence/internal/workflow"
+	"github.com/zachlatta/intelligence/internal/cli"
 )
 
 // TestAboutYouOverTheAPIAndCLI: what the owner tells one bot reaches every bot, by the commands the bots
@@ -59,7 +59,7 @@ func TestAboutYouOverTheAPIAndCLI(t *testing.T) {
 		t.Helper()
 		env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": filepath.Join(dir, "key"), "HOME": dir, "PASEO_AGENT_ID": "agent-" + b}
 		var stdout, stderr bytes.Buffer
-		code = workflow.BotCLI(t.Context(), append([]string{"profile"}, args...), func(k string) string { return env[k] }, strings.NewReader(""), &stdout, &stderr, srv.Client())
+		code = cli.BotCLI(t.Context(), append([]string{"profile"}, args...), func(k string) string { return env[k] }, strings.NewReader(""), &stdout, &stderr, srv.Client())
 		return code, stdout.String(), stderr.String()
 	}
 

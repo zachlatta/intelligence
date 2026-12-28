@@ -50,7 +50,8 @@ type DependencyOutcome struct {
 	Overridden   bool
 }
 
-func normalizeDependencyCondition(cond string) (string, error) {
+// NormalizeDependencyCondition reads a condition in any case; an empty one is DependencyOnSuccess.
+func NormalizeDependencyCondition(cond string) (string, error) {
 	c := strings.TrimSpace(strings.ToLower(cond))
 	switch c {
 	case "", DependencyOnSuccess:
@@ -66,13 +67,13 @@ func normalizeDependencyCondition(cond string) (string, error) {
 func resolveDependencies(ctx context.Context, tx pgx.Tx, account int64, ids []string, condition string) ([]resolvedDep, error) {
 	if len(ids) == 0 {
 		if strings.TrimSpace(condition) != "" {
-			if _, err := normalizeDependencyCondition(condition); err != nil {
+			if _, err := NormalizeDependencyCondition(condition); err != nil {
 				return nil, err
 			}
 		}
 		return nil, nil
 	}
-	cond, err := normalizeDependencyCondition(condition)
+	cond, err := NormalizeDependencyCondition(condition)
 	if err != nil {
 		return nil, err
 	}

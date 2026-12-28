@@ -43,6 +43,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/agylease"
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/capacity"
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/clientgw"
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/devbox"
@@ -109,24 +110,24 @@ func main() {
 		// a V2 run container's command: prepare the checkout, run its Paseo daemon, checkpoint
 		os.Exit(runner.Main(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
 	case "workflow":
-		os.Exit(workflow.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
+		os.Exit(cli.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "sql", "schema", "describe":
-		os.Exit(workflow.SQLCLI(ctx, cmd, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
+		os.Exit(cli.SQLCLI(ctx, cmd, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "readme":
-		server, _, _ := workflow.HostConfig(os.Getenv) // only for links: the guide reads without a key
+		server, _, _ := cli.HostConfig(os.Getenv) // only for links: the guide reads without a key
 		fmt.Print(web.CLIReadme(server))
 	case "bot", "bots":
 		// bots: read with this host's key, changed with an agent approval token, and a turn's moves
-		os.Exit(workflow.BotCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
+		os.Exit(cli.BotCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "schedule", "schedules":
-		os.Exit(workflow.ScheduleCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
+		os.Exit(cli.ScheduleCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "hosts":
-		os.Exit(workflow.HostsCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
+		os.Exit(cli.HostsCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "devbox-image":
 		// uploads take minutes: no client timeout, the context bounds them
-		os.Exit(workflow.DevboxImageCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
+		os.Exit(cli.DevboxImageCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "runtime-image":
-		os.Exit(workflow.RuntimeImageCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
+		os.Exit(cli.RuntimeImageCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "sandbox":
 		os.Exit(sandbox.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, clientgw.AgentRoute(clientgw.Probe, time.Now), agylease.Run))
 	case "client":
@@ -134,9 +135,9 @@ func main() {
 		os.Exit(clientgw.CLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, clientgw.Probe))
 	case "agent-token", "agent-tokens":
 		// an agent's temporary approval token: ask Zach for one, claim it, act on runs with it
-		os.Exit(workflow.AgentTokenCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient, time.Sleep))
+		os.Exit(cli.AgentTokenCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient, time.Sleep))
 	case "secret":
-		os.Exit(workflow.SecretCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient, workflow.StdoutIsTerminal))
+		os.Exit(cli.SecretCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient, cli.StdoutIsTerminal))
 	case "broker":
 		// nil client: one that never follows a redirect, so a credential goes only to the server named
 		os.Exit(subbroker.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, nil, nil))

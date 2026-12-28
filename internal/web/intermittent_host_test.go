@@ -12,6 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -385,7 +386,7 @@ func TestTheHostsCLIMarksAHostIntermittent(t *testing.T) {
 	env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile, "HOME": t.TempDir()}
 	run := func(args ...string) (int, string) {
 		var out, errOut bytes.Buffer
-		code := workflow.HostsCLI(t.Context(), args, func(k string) string { return env[k] }, &out, &errOut, srv.Client())
+		code := cli.HostsCLI(t.Context(), args, func(k string) string { return env[k] }, &out, &errOut, srv.Client())
 		return code, out.String() + errOut.String()
 	}
 	if code, out := run("intermittent", "host-1", "on"); code != 0 || !strings.Contains(out, "host-1 comes and goes") {

@@ -12,8 +12,8 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/runner"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 var environmentUsage = fmt.Sprintf("usage: intelligence environment check [file]    check a repository's environment file (default %s) and print what a V2 run would start\n"+
@@ -84,7 +84,7 @@ func tryEnvironment(ctx context.Context, rev string, getenv func(string) string,
 		return cannot(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := workflow.HostClient(getenv, nil).Do(req)
+	resp, err := cli.HostClient(getenv, nil).Do(req)
 	if err != nil {
 		return cannot(err)
 	}

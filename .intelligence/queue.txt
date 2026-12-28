@@ -91,7 +91,7 @@ solo internal/*/*broker*.go # broker access
 
 # Approval, landing and release entry points.
 solo internal/signoff/ # sign-off decisions
-solo internal/workflow/devboximagecli.go # image management credentials
+solo internal/cli/devboximagecli.go # image management credentials
 solo internal/workflow/ask_ahead.go # future secret requests
 solo internal/workflow/run_owner.go # decides who can act on a run
 solo internal/workflow/devbox_return.go # pushes the work branch before transfer
@@ -102,6 +102,7 @@ solo internal/workflow/proposals.go # proposal decisions
 solo internal/workflow/proposals_batch.go # batch approvals
 solo internal/workflow/verify.go # deployment verification and revert
 solo internal/workflow/preflight.go # required preflight checks
+solo internal/cli/preflight_cli.go # required preflight checks
 solo internal/workflow/delivery.go # requires proof of delivery
 solo internal/workflow/api.go # caller identity for workflow moves
 solo internal/workflow/container_runs.go # container credential scope

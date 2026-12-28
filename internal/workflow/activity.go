@@ -29,7 +29,9 @@ func CleanActivity(line string) string {
 	return strings.TrimSpace(activityClock.ReplaceAllString(line, ""))
 }
 
-func activityValues(m Move) (string, *time.Time, error) {
+// ActivityValues checks a status move's sentence, ETA and waiting-on, and returns the sentence without the clock time
+// an agent typed at its end, and the ETA (nil when the move gives none).
+func ActivityValues(m Move) (string, *time.Time, error) {
 	line := strings.TrimSpace(m.Now)
 	if line == "" || utf8.RuneCountInString(line) > 280 || strings.ContainsFunc(m.Now, func(r rune) bool {
 		return unicode.IsControl(r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) || unicode.Is(unicode.Cf, r)

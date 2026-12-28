@@ -38,7 +38,10 @@ type ModelMember struct {
 
 var tokenWords = regexp.MustCompile(`[^a-z0-9]+`)
 var modelSetting = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,159}$`)
-var groupToken = regexp.MustCompile(`\{\{([a-z][a-z0-9_]*_model)\}\}`)
+
+// GroupToken matches a model group's token in a step's text, such as {{s_tier_model}}; its submatch is the token
+// without the braces.
+var GroupToken = regexp.MustCompile(`\{\{([a-z][a-z0-9_]*_model)\}\}`)
 
 func tokenBase(name string) string {
 	s := strings.Trim(tokenWords.ReplaceAllString(strings.ToLower(name), "_"), "_")
@@ -327,7 +330,7 @@ func validateModelTokens(ctx context.Context, tx pgx.Tx, account int64, d Defini
 		}
 	}
 	for _, s := range d.Steps {
-		for _, m := range groupToken.FindAllStringSubmatch(s.Instructions, -1) {
+		for _, m := range GroupToken.FindAllStringSubmatch(s.Instructions, -1) {
 			if _, _, err := modelGroupByToken(ctx, tx, account, m[1]); errors.Is(err, pgx.ErrNoRows) {
 				return bad("unknown model token %s in step %s", m[0], s.Title)
 			} else if err != nil {
@@ -346,7 +349,7 @@ func (e *Engine) fillModels(ctx context.Context, tx pgx.Tx, r run, step int) (De
 	text := d.Steps[step].Instructions
 	suggested := map[string]modelSuggestion{} // by group id
 	var notes []string
-	for _, m := range groupToken.FindAllStringSubmatch(text, -1) {
+	for _, m := range GroupToken.FindAllStringSubmatch(text, -1) {
 		group, _, err := modelGroupByToken(ctx, tx, r.Account, m[1])
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) { // suggestModel names an unknown token
 			return d, err

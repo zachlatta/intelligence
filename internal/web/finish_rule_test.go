@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -234,7 +235,7 @@ func TestALiveCheckIsClosedFromTheBrowserAndByTheCLI(t *testing.T) {
 	}
 	var out, errb bytes.Buffer
 	args := []string{"live-check", "--close", open[1], "--result", "It is 4 dollars.", "--link", "https://bills.example.com/1"}
-	if code := workflow.CLI(t.Context(), args, g.getenv("bill-agent", t.TempDir()), strings.NewReader(""), &out, &errb, g.srv.Client()); code != 0 {
+	if code := cli.CLI(t.Context(), args, g.getenv("bill-agent", t.TempDir()), strings.NewReader(""), &out, &errb, g.srv.Client()); code != 0 {
 		t.Fatalf("CLI: %d %s", code, errb.String())
 	}
 	if left := ids(); len(left) != 0 {

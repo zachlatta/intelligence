@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/gitcredential"
 	"github.com/zachlatta/intelligence/internal/web/webtest"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 func TestMain(m *testing.M) {
@@ -32,9 +32,9 @@ func TestMain(m *testing.M) {
 		case "workflow": // `intelligence workflow`, which a test runs as a process or the CLI itself starts
 			// The fake object storage's certificate is no one's.
 			client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}} //nolint:gosec // tests only
-			os.Exit(workflow.CLI(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, client))
+			os.Exit(cli.CLI(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, client))
 		case "schedule", "schedules": // `intelligence schedule`, invoked by schedule end-to-end tests without rebuilding cmd/intelligence
-			os.Exit(workflow.ScheduleCLI(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
+			os.Exit(cli.ScheduleCLI(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 		}
 	}
 	if groups, err := strconv.Atoi(os.Getenv("INTELLIGENCE_WEB_GROUPS")); err == nil && groups >= 2 && groups <= 4 {

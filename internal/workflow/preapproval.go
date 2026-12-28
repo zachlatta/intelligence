@@ -86,9 +86,9 @@ func preApproved(ctx context.Context, tx pgx.Tx, runID string) (bool, error) {
 	return false, nil
 }
 
-// blockedByLine checks an ask's --blocked-by (and, for other, its --why) and returns the line
+// BlockedByLine checks an ask's --blocked-by (and, for other, its --why) and returns the line
 // shown to Zach above the question.
-func blockedByLine(by, why string) (string, error) {
+func BlockedByLine(by, why string) (string, error) {
 	by = strings.ToLower(strings.TrimSpace(by))
 	if by == "other" {
 		why = strings.TrimSpace(why)
@@ -134,7 +134,7 @@ func askBlockedBy(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error)
 		by = "credential" // asking for a secret is asking for a missing credential
 	}
 	if strings.TrimSpace(by) != "" {
-		line, err := blockedByLine(by, m.Why)
+		line, err := BlockedByLine(by, m.Why)
 		if err != nil {
 			return "", err
 		}
