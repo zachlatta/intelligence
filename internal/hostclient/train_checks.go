@@ -76,10 +76,15 @@ type releaseChecks struct {
 	mu       sync.Mutex
 	deployed map[string]string // by commit, the URL that said it runs
 	commands map[string]*releaseCommand
+	workers  sync.WaitGroup // includes commands forgotten on rollback
 }
 
 // ReleaseChecks answers the ci, health, smoke and post questions about a delivered commit (TrainService.Check).
 func ReleaseChecks(o ReleaseCheckOptions) func(ctx context.Context, head, name string) (TrainObservation, error) {
+	return newReleaseChecks(o).check
+}
+
+func newReleaseChecks(o ReleaseCheckOptions) *releaseChecks {
 	if o.API == "" {
 		o.API = "https://api.github.com"
 	}
@@ -95,8 +100,7 @@ func ReleaseChecks(o ReleaseCheckOptions) func(ctx context.Context, head, name s
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	c := &releaseChecks{ReleaseCheckOptions: o, ci: map[string]*ciAnswer{}, deployed: map[string]string{}, commands: map[string]*releaseCommand{}}
-	return c.check
+	return &releaseChecks{ReleaseCheckOptions: o, ci: map[string]*ciAnswer{}, deployed: map[string]string{}, commands: map[string]*releaseCommand{}}
 }
 
 func (c *releaseChecks) check(ctx context.Context, head, name string) (TrainObservation, error) {
@@ -393,12 +397,12 @@ func (c *releaseChecks) command(head, name, command string) (TrainObservation, e
 	}
 	if !r.running && (r.at.IsZero() || now.Sub(r.at) >= releaseCommandEvery) {
 		r.running = true
-		go func() {
+		c.workers.Go(func() {
 			result := c.run(head, at, command)
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			r.running, r.result, r.at = false, result, c.Now()
-		}()
+		})
 	}
 	switch {
 	case r.result == "" || now.Sub(r.at) > releaseCommandStands:

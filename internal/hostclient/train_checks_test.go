@@ -291,24 +291,42 @@ func TestReleaseChecksSelfHealth(t *testing.T) {
 	}
 }
 
+// Call after creating the checkout directory. The test cancels its context
+// before cleanup, then joins all commands before removing the directory.
+func testCommandChecks(t *testing.T, o ReleaseCheckOptions) (releaseCheck, func()) {
+	t.Helper()
+	o.Lifetime = t.Context()
+	c := newReleaseChecks(o)
+	wait := func() {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			c.workers.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Fatal("release commands did not finish")
+		}
+	}
+	t.Cleanup(wait)
+	return c.check, wait
+}
+
 // After a rollback nothing that was found out about the commit counts: its checks wait, and start over
 // when it is back.
 func TestReleaseChecksRollback(t *testing.T) {
 	t.Parallel()
 	u, said, _ := deployment(t, releaseHead)
 	dir := t.TempDir()
-	check := ReleaseChecks(ReleaseCheckOptions{Health: map[string]string{"app": u}, Lifetime: t.Context(),
+	check, wait := testCommandChecks(t, ReleaseCheckOptions{Health: map[string]string{"app": u},
 		Checkout: func(context.Context, string) (string, func(), error) { return dir, nil, nil }})
 	until := func(want string) {
 		t.Helper()
-		for end := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			if v, err := check(t.Context(), releaseHead, "post:test ! -e bad"); err == nil && v.Result == want {
-				return
-			}
-			if time.Now().After(end) {
-				t.Fatalf("never %s", want)
-			}
-		}
+		wantCheck(t, check, "post:test ! -e bad", "waiting")
+		wait()
+		wantCheck(t, check, "post:test ! -e bad", want)
 	}
 	wantCheck(t, check, "health:app", "pass")
 	until("pass")
@@ -328,7 +346,7 @@ func TestReleaseChecksReservedNames(t *testing.T) {
 	t.Parallel()
 	u, _, _ := deployment(t, releaseHead)
 	var checkouts atomic.Int64
-	check := ReleaseChecks(ReleaseCheckOptions{Health: map[string]string{"app": u}, Commands: map[string]string{"loop": "intelligence:other"},
+	check, wait := testCommandChecks(t, ReleaseCheckOptions{Health: map[string]string{"app": u}, Commands: map[string]string{"loop": "intelligence:other"},
 		Checkout: func(context.Context, string) (string, func(), error) {
 			checkouts.Add(1)
 			return "", nil, errors.New("asked for")
@@ -339,10 +357,37 @@ func TestReleaseChecksReservedNames(t *testing.T) {
 		"smoke:true", "smoke:test ! -e a:b", "smoke:site:", "post: "} {
 		wantCheck(t, check, name, "")
 	}
-	time.Sleep(50 * time.Millisecond)
+	wait()
 	if n := checkouts.Load(); n != 0 {
 		t.Fatalf("%d checkouts for commands that are none", n)
 	}
+}
+
+func TestReleaseChecksCleanup(t *testing.T) {
+	t.Parallel()
+	u, said, _ := deployment(t, releaseHead)
+	var returned atomic.Int64
+	t.Cleanup(func() {
+		if n := returned.Load(); n != 2 {
+			t.Errorf("returned %d checkouts before cleanup, want both", n)
+		}
+	})
+	check, _ := testCommandChecks(t, ReleaseCheckOptions{Health: map[string]string{"app": u},
+		Checkout: func(ctx context.Context, _ string) (string, func(), error) {
+			<-ctx.Done()
+			return "", func() { returned.Add(1) }, ctx.Err()
+		}})
+
+	// Rollback forgets a running command. Redeployment starts another under the same key.
+	wantCheck(t, check, "health:app", "pass")
+	for range 2 {
+		wantCheck(t, check, "post:true", "waiting")
+	}
+	said.Store("bad version")
+	wantCheck(t, check, "health:app", "waiting")
+	said.Store(releaseHead)
+	wantCheck(t, check, "health:app", "pass")
+	wantCheck(t, check, "post:true", "waiting")
 }
 
 func TestReleaseChecksCommands(t *testing.T) {
@@ -351,7 +396,7 @@ func TestReleaseChecksCommands(t *testing.T) {
 	clock := newTestClock()
 	dir := t.TempDir()
 	var done atomic.Int64
-	check := ReleaseChecks(ReleaseCheckOptions{Health: map[string]string{"intelligence:healthz": u}, Now: clock.now, Timeout: 3 * time.Second,
+	check, wait := testCommandChecks(t, ReleaseCheckOptions{Health: map[string]string{"intelligence:healthz": u}, Now: clock.now, Timeout: 3 * time.Second,
 		Commands: map[string]string{"smoke": "echo run >> runs", "intelligence:version": "exit 0"},
 		Env:      []string{"GREETING=hello", "API_TOKEN=x", "SIGNING_KEY=x", "my_password=x", "OAUTH_ID=x", "CLIENT_SECRET=x"},
 		Checkout: func(_ context.Context, head string) (string, func(), error) {
@@ -360,27 +405,13 @@ func TestReleaseChecksCommands(t *testing.T) {
 			}
 			return dir, func() { done.Add(1) }, nil
 		}})
-	settled := func(name string) string {
-		t.Helper()
-		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
-			v, err := check(t.Context(), releaseHead, name)
-			if err != nil {
-				return "unknown"
-			}
-			if v.Result != "waiting" {
-				return v.Result
-			}
-		}
-		t.Fatalf("%s never ended", name)
-		return ""
-	}
 	wantCheck(t, check, "post:smoke", "waiting")
-	time.Sleep(50 * time.Millisecond)
-	if _, err := os.Stat(filepath.Join(dir, "runs")); err == nil {
-		t.Fatal("ran before the commit was deployed")
+	wait()
+	if _, err := os.Stat(filepath.Join(dir, "runs")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("want no runs before deployment, stat returned %v", err)
 	}
 	wantCheck(t, check, "health:intelligence:healthz", "pass")
-	for name, want := range map[string]string{
+	commands := map[string]string{
 		"post:smoke":                      "pass",
 		"post:intelligence:version":       "pass",
 		"post:exit 3":                     "fail",
@@ -390,9 +421,12 @@ func TestReleaseChecksCommands(t *testing.T) {
 		"post:sleep 30":                   "fail", // it had its time
 		`post:test "$INTELLIGENCE_DEPLOY_SHA $INTELLIGENCE_DEPLOY_URL $GREETING" = "` + releaseHead + " " + u + ` hello"`: "pass",
 		`post:! env | grep -Eiq 'token|key|password|oauth|secret|^HOME='`:                                                 "pass",
-	} {
-		if got := settled(name); got != want {
-			t.Errorf("%s: %s, want %s", name, got, want)
+	}
+	for name, want := range commands {
+		wantCheck(t, check, name, "waiting")
+		wait()
+		if v, err := check(t.Context(), releaseHead, name); err != nil || v.Result != want {
+			t.Errorf("%s: %s, %v, want %s", name, v.Result, err, want)
 		}
 	}
 	runs := func() int {
@@ -410,23 +444,21 @@ func TestReleaseChecksCommands(t *testing.T) {
 	}
 	clock.add(releaseCommandEvery)
 	wantCheck(t, check, "post:smoke", "pass") // the last answer, as it runs again
-	for end := time.Now().Add(20 * time.Second); runs() != 2; time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatal("did not run again")
-		}
+	wait()
+	if n := runs(); n != 2 {
+		t.Fatalf("ran %d times, want 2", n)
 	}
-	for end := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if v, err := check(t.Context(), releaseHead, "post:smoke"); err == nil && v.Result == "pass" && v.At.Equal(clock.now()) {
-			break // the second run's
-		}
-		if time.Now().After(end) {
-			t.Fatal("the second run never answered")
-		}
+	if v, err := check(t.Context(), releaseHead, "post:smoke"); err != nil || v.Result != "pass" || !v.At.Equal(clock.now()) {
+		t.Fatalf("second run: %+v, %v", v, err)
 	}
 	clock.add(releaseCommandStands + time.Second)
 	wantCheck(t, check, "post:smoke", "waiting") // the last answer is too old to give again
-	if done.Load() == 0 {
-		t.Fatal("the checkouts were not given back")
+	wait()
+	if n := runs(); n != 3 {
+		t.Fatalf("ran %d times after expiry, want 3", n)
+	}
+	if n, want := done.Load(), int64(len(commands)+2); n != want {
+		t.Fatalf("returned %d checkouts, want %d", n, want)
 	}
 }
 
