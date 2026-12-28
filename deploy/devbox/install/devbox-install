@@ -3,11 +3,15 @@
 #
 #   devbox-install --yes --image-url URL --image-sha256 HEX --unlock-key 'ssh-ed25519 AAAA...' \
 #       [--disk /dev/nvme0n1 --disk /dev/nvme1n1] [--hostname NAME] [--ip dhcp|IP-SPEC] \
+#       [--runtime paseo|container|both] [--pool POOL] \
 #       [--overlay DIR] [--unlock-script FILE] [--json FILE] < passphrase
 #   devbox-install fetch URL HEX DEST     only download URL to DEST and check its sha256
 #   devbox-install check-initramfs KERNEL FILE
 #                                         only check that the initramfs FILE (lsinitramfs) has
 #                                         cryptroot-unlock, devbox-unlock and a dropbear host key
+#   devbox-install configure-runner RUNTIME POOL ROOT
+#                                         write /etc/intelligence/runner.env under ROOT when
+#                                         RUNTIME is container or both (HOST_RUNNER=on)
 #
 # This is the installimage step for devboxes. Hetzner's installimage cannot put a custom tarball on
 # LUKS2 with a chosen cipher and dropbear remote unlock, so this does the same job directly, with
@@ -91,6 +95,37 @@ initramfs_check() {
   grep -q 'dropbear_ed25519_host_key$' <<<"$listing" || die "initramfs $name has no dropbear host key"
 }
 
+# configure_runner RUNTIME POOL ROOT: enable V2 container runner env when RUNTIME is container or both.
+configure_runner() {
+  local rt=$1 pool=$2 root=$3
+  case "$rt" in
+    paseo)
+      rm -f "$root/etc/intelligence/runner.env"
+      return 0
+      ;;
+    container|both)
+      [[ "$pool" =~ ^[a-z0-9][a-z0-9._/-]*$ ]] || { log "--pool must be lowercase letters, digits and . _ - /"; exit 2; }
+      install -d -m 755 "$root/etc/intelligence"
+      cat > "$root/etc/intelligence/runner.env" <<EOF
+HOST_RUNNER=on
+HOST_POOL=$pool
+HOST_RUNNER_NFT=sudo -n nft
+EOF
+      chmod 644 "$root/etc/intelligence/runner.env"
+      ;;
+    *)
+      log "--runtime must be paseo, container or both"
+      exit 2
+      ;;
+  esac
+}
+
+if [ "${1:-}" = configure-runner ]; then
+  [ $# -eq 4 ] || usage
+  configure_runner "$2" "$3" "$4"
+  exit 0
+fi
+
 if [ "${1:-}" = check-initramfs ]; then
   [ $# -eq 3 ] || usage
   initramfs_check "$2" lsinitramfs "$3"
@@ -104,6 +139,7 @@ if [ "${1:-}" = fetch ]; then
 fi
 
 disks=() image_url="" image_sha="" unlock_key="" host_name=devbox ip_cfg=dhcp overlay="" json_file=""
+runtime=paseo pool=default
 yes=0 protos="=https" unlock_script="$(dirname "$0")/devbox-unlock"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -113,6 +149,8 @@ while [ $# -gt 0 ]; do
     --unlock-key) unlock_key=${2:?}; shift 2 ;;
     --hostname) host_name=${2:?}; shift 2 ;;
     --ip) ip_cfg=${2:?}; shift 2 ;;
+    --runtime) runtime=${2:?}; shift 2 ;;
+    --pool) pool=${2:?}; shift 2 ;;
     --overlay) overlay=${2:?}; shift 2 ;;
     --unlock-script) unlock_script=${2:?}; shift 2 ;;
     --json) json_file=${2:?}; shift 2 ;;
@@ -130,6 +168,11 @@ done
   { log "--unlock-key must be one OpenSSH public key line"; exit 2; }
 [[ "$host_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { log "--hostname must be a DNS label"; exit 2; }
 [[ "$ip_cfg" =~ ^[A-Za-z0-9.:_-]+$ ]] || { log "--ip has unexpected characters"; exit 2; }
+case "$runtime" in
+  paseo|container|both) ;;
+  *) log "--runtime must be paseo, container or both"; exit 2 ;;
+esac
+[[ "$pool" =~ ^[a-z0-9][a-z0-9._/-]*$ ]] || { log "--pool must be lowercase letters, digits and . _ - /"; exit 2; }
 [ -z "$overlay" ] || [ -d "$overlay" ] || { log "--overlay $overlay is not a directory"; exit 2; }
 [ -f "$unlock_script" ] || { log "--unlock-script $unlock_script is not a file"; exit 2; }
 [ "$(id -u)" = 0 ] || die "run as root (in Rescue)"
@@ -291,6 +334,8 @@ sed -i 's|-c /usr/bin/cryptroot-unlock|-c /usr/bin/devbox-unlock|' "$mnt/etc/dro
 dropbear_conf=$(cat "$mnt/etc/dropbear/initramfs/dropbear.conf")
 grep -q -e '-c /usr/bin/devbox-unlock' <<<"$dropbear_conf" || die "the image's dropbear.conf does not run devbox-unlock"
 
+configure_runner "$runtime" "$pool" "$mnt"
+
 if [ -n "$overlay" ]; then
   log "overlay $overlay"
   # files keep the overlay's owners and modes; directories that exist keep the image's
@@ -322,8 +367,8 @@ in_target update-grub >&2
 for k in "${kernels[@]}"; do initramfs_check "$k" in_target lsinitramfs "/boot/initrd.img-$k"; done
 sync
 
-result=$(printf '{"ok":true,"hostname":"%s","disks":[%s],"raid":%s,"md_uuid":"%s","luks_uuid":"%s","luks":{"type":"luks2","cipher":"aes-xts-plain64","key_bits":512,"pbkdf":"argon2id"},"image_sha256":"%s","kernels":[%s],"dropbear_host_key":"%s","dropbear_fingerprint":"%s","ssh_host_key":"%s","ssh_fingerprint":"%s","initramfs_ip":"%s"}' \
-  "$host_name" "$(printf '"%s",' "${disks[@]}" | sed 's/,$//')" \
+result=$(printf '{"ok":true,"hostname":"%s","runtime":"%s","pool":"%s","disks":[%s],"raid":%s,"md_uuid":"%s","luks_uuid":"%s","luks":{"type":"luks2","cipher":"aes-xts-plain64","key_bits":512,"pbkdf":"argon2id"},"image_sha256":"%s","kernels":[%s],"dropbear_host_key":"%s","dropbear_fingerprint":"%s","ssh_host_key":"%s","ssh_fingerprint":"%s","initramfs_ip":"%s"}' \
+  "$host_name" "$runtime" "$pool" "$(printf '"%s",' "${disks[@]}" | sed 's/,$//')" \
   "$([ -n "$md_uuid" ] && echo true || echo false)" "$md_uuid" "$luks_uuid" "$image_sha" \
   "$(printf '"%s",' "${kernels[@]}" | sed 's/,$//')" "$dropbear_pub" "$(fp "$dropbear_pub")" \
   "$ssh_pub" "$(fp "$ssh_pub")" "$ip_cfg")

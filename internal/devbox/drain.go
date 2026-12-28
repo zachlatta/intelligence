@@ -28,7 +28,7 @@ const (
 // one that fails never makes the box unready.
 func (r *Reconciler) cloneQueuedRepos(ctx context.Context, now time.Time) error {
 	rows, err := r.DB.Query(ctx, `SELECT d.account_id, d.host_name FROM devbox_instances d JOIN hosts h ON h.name = d.host_name
-		WHERE d.state = 'ready' AND h.ephemeral AND NOT h.draining AND h.stream_id IS NOT NULL AND h.connected AND h.last_seen > $1
+		WHERE d.state = 'ready' AND d.runtime <> 'container' AND h.ephemeral AND NOT h.draining AND h.stream_id IS NOT NULL AND h.connected AND h.last_seen > $1
 		ORDER BY d.created_at`, now.Add(-time.Minute))
 	if err != nil {
 		return err

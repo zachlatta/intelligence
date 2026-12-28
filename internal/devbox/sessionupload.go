@@ -122,27 +122,42 @@ func (r *Reconciler) uploadLead() time.Duration {
 	return 0
 }
 
-// publishUploadLeadTx keeps final_upload_lead_min current on live boxes, so that whoever reads when
-// a box's teardown begins (placement, a waiting run's page) counts the lead.
-func (r *Reconciler) publishUploadLeadTx(ctx context.Context, tx pgx.Tx) error {
+// publishUploadLeadTx keeps final_upload_lead_min current on live boxes for accountID, so that
+// whoever reads when a box's teardown begins (placement, a waiting run's page) counts the lead.
+func (r *Reconciler) publishUploadLeadTx(ctx context.Context, tx pgx.Tx, accountID int64) error {
 	_, err := tx.Exec(ctx, `UPDATE devbox_instances SET final_upload_lead_min = $1
-		WHERE state NOT IN ('wiping', 'deleting', 'deleted', 'failed') AND final_upload_lead_min <> $1`, int(r.uploadLead()/time.Minute))
+		WHERE account_id = $2 AND state NOT IN ('wiping', 'deleting', 'deleted', 'failed') AND final_upload_lead_min <> $1`,
+		int(r.uploadLead()/time.Minute), accountID)
 	return err
 }
 
-// noteAgentsTx marks the ready boxes an agent is seen to have run on (ran_agent_at): one Paseo ran, or
-// one that only the session files the box reports show (started by hand over SSH). It is kept because
-// the evidence is not: an archived agent leaves agents, and an evacuated run leaves the box.
-func noteAgentsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
+// noteAgentsTx marks the ready boxes of accountID an agent is seen to have run on (ran_agent_at):
+// one Paseo ran, or one that only the session files the box reports show (started by hand over
+// SSH). It is kept because the evidence is not: an archived agent leaves agents, and an evacuated
+// run leaves the box.
+func noteAgentsTx(ctx context.Context, tx pgx.Tx, accountID int64, now time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE devbox_instances d SET ran_agent_at = $1
-		WHERE d.ran_agent_at IS NULL AND d.ready_at IS NOT NULL AND d.state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
+		WHERE d.account_id = $3 AND d.ran_agent_at IS NULL AND d.ready_at IS NOT NULL AND d.state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
 		  AND (d.session_files > 0
 		    OR EXISTS (SELECT 1 FROM agents a WHERE a.host = d.host_name)
 		    OR EXISTS (SELECT 1 FROM workflow_run_agents a WHERE a.host = d.host_name)
 		    OR EXISTS (SELECT 1 FROM bot_turn_agents a WHERE a.host = d.host_name)
 		    OR EXISTS (SELECT 1 FROM agent_minutes a WHERE a.host = d.host_name)
 		    OR EXISTS (SELECT 1 FROM commands c WHERE c.host = d.host_name AND c.kind = $2 AND c.sent_at IS NOT NULL AND c.status <> 'failed'))`,
-		now, hostclient.CreateAgentKind)
+		now, hostclient.CreateAgentKind, accountID)
+	return err
+}
+
+func noteAgentsForBoxTx(ctx context.Context, tx pgx.Tx, boxID string, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE devbox_instances d SET ran_agent_at = $1
+		WHERE d.id = $3 AND d.ran_agent_at IS NULL AND d.ready_at IS NOT NULL AND d.state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
+		  AND (d.session_files > 0
+		    OR EXISTS (SELECT 1 FROM agents a WHERE a.host = d.host_name)
+		    OR EXISTS (SELECT 1 FROM workflow_run_agents a WHERE a.host = d.host_name)
+		    OR EXISTS (SELECT 1 FROM bot_turn_agents a WHERE a.host = d.host_name)
+		    OR EXISTS (SELECT 1 FROM agent_minutes a WHERE a.host = d.host_name)
+		    OR EXISTS (SELECT 1 FROM commands c WHERE c.host = d.host_name AND c.kind = $2 AND c.sent_at IS NOT NULL AND c.status <> 'failed'))`,
+		now, hostclient.CreateAgentKind, boxID)
 	return err
 }
 
@@ -154,7 +169,7 @@ func noteAgentsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
 // The owner's notices are added to pushes, to be sent once tx commits.
 func (r *Reconciler) beginTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, id, hostName, reason string, now time.Time) error {
 	return r.savingStepTx(ctx, tx, pushes, id, reason, now, func(tx pgx.Tx) error {
-		if err := noteAgentsTx(ctx, tx, now); err != nil {
+		if err := noteAgentsForBoxTx(ctx, tx, id, now); err != nil {
 			return err
 		}
 		b, err := loadSavingBox(ctx, tx, id)

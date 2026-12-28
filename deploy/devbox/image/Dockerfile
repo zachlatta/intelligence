@@ -63,7 +63,7 @@ RUN apt-get install -y \
       grub-pc-bin grub-efi-amd64-bin grub2-common efibootmgr \
       cryptsetup cryptsetup-initramfs dropbear-initramfs mdadm \
       nvme-cli gdisk dosfstools e2fsprogs util-linux \
-      openssh-server sudo ufw iptables locales tzdata less vim-tiny tmux htop rsync \
+      openssh-server sudo ufw iptables nftables locales tzdata less vim-tiny tmux htop rsync \
       git git-lfs gh build-essential pkg-config jq unzip zstd xz-utils file procps psmisc lsof \
       python3 python3-venv poppler-utils tesseract-ocr libheif-examples libheif-plugin-libde265 \
       postgresql postgresql-client openjdk-21-jdk-headless \

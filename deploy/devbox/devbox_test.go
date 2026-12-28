@@ -1167,3 +1167,47 @@ func TestRebuildUnitsRunTheRebuildScript(t *testing.T) {
 		t.Error("rebuild does not check MinDevboxPaseoVersion")
 	}
 }
+
+func TestInstallConfigureRunnerAndUnit(t *testing.T) {
+	t.Parallel()
+	need(t, "bash")
+	svc := readFile(t, "image/rootfs/usr/lib/systemd/user/intelligence-host.service")
+	if !strings.Contains(svc, "EnvironmentFile=-/etc/intelligence/runner.env") {
+		t.Errorf("intelligence-host.service missing optional runner.env:\n%s", svc)
+	}
+
+	root := t.TempDir()
+	// Paseo runtime does not write runner.env.
+	if _, errOut, code := run(t, nil, "", "install/devbox-install", "configure-runner", "paseo", "default", root); code != 0 {
+		t.Fatalf("configure-runner paseo: exit %d: %s", code, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(root, "etc/intelligence/runner.env")); !os.IsNotExist(err) {
+		t.Fatalf("paseo runtime should not create runner.env: err=%v", err)
+	}
+
+	// Container runtime writes HOST_RUNNER=on, HOST_POOL and HOST_RUNNER_NFT.
+	if _, errOut, code := run(t, nil, "", "install/devbox-install", "configure-runner", "container", "workers", root); code != 0 {
+		t.Fatalf("configure-runner container: exit %d: %s", code, errOut)
+	}
+	got := readFile(t, filepath.Join(root, "etc/intelligence/runner.env"))
+	for _, want := range []string{"HOST_RUNNER=on\n", "HOST_POOL=workers\n", "HOST_RUNNER_NFT=sudo -n nft\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("runner.env missing %q:\n%s", want, got)
+		}
+	}
+
+	// Invalid runtime and pool flags are rejected with exit 2.
+	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample unlock"
+	base := []string{"--yes", "--image-url", "https://objects.example.com/devbox.tar.zst", "--image-sha256",
+		strings.Repeat("a", 64), "--unlock-key", key, "--disk", "/nonexistent"}
+	for want, extra := range map[string][]string{
+		"--runtime must be paseo, container or both": {"--runtime", "invalid"},
+		"--pool must be": {"--pool", "Bad Pool"},
+	} {
+		args := append(append([]string{}, base...), extra...)
+		_, errOut, code := run(t, nil, "", "install/devbox-install", args...)
+		if code != 2 || !strings.Contains(errOut, want) {
+			t.Errorf("%s: exit %d: %s", want, code, errOut)
+		}
+	}
+}

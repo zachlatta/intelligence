@@ -127,10 +127,10 @@ func (r *Reconciler) RequestVerify(ctx context.Context, accountID int64, idOrHos
 		log.Printf("devbox verify %s: %v", idOrHost, err)
 	}
 	var inst Instance
-	err = r.DB.QueryRow(ctx, `SELECT id::text, account_id, host_name, provider, provider_instance_id, provider_ip,
+	err = r.DB.QueryRow(ctx, `SELECT id::text, account_id, host_name, runtime, pool, provider, provider_instance_id, provider_ip,
 		hourly_usd, monthly_usd, state, created_at, hard_expires_at, spend_cap_usd
 		FROM devbox_instances WHERE id = $1`, id).Scan(
-		&inst.ID, &inst.AccountID, &inst.HostName, &inst.Provider, &inst.ProviderInstanceID, &inst.ProviderIP,
+		&inst.ID, &inst.AccountID, &inst.HostName, &inst.Runtime, &inst.Pool, &inst.Provider, &inst.ProviderInstanceID, &inst.ProviderIP,
 		&inst.HourlyUSD, &inst.MonthlyUSD, &inst.State, &inst.CreatedAt, &inst.HardExpiresAt, &inst.SpendCapUSD)
 	return inst, err
 }
@@ -197,6 +197,8 @@ type verifyRow struct {
 	id                 string
 	accountID          int64
 	hostName           string
+	runtime            string
+	pool               string
 	state              string
 	step               string
 	repos              []RepoSpec
@@ -212,7 +214,7 @@ type verifyRow struct {
 // requested repositories are cloned and registered, queuing devbox_check_readiness, evaluating
 // host + server-side checks, and promoting to 'ready' only when every check passes.
 func (r *Reconciler) processVerifications(ctx context.Context, now time.Time) error {
-	rows, err := r.DB.Query(ctx, `SELECT id::text, account_id, host_name, state, step, repos,
+	rows, err := r.DB.Query(ctx, `SELECT id::text, account_id, host_name, runtime, pool, state, step, repos,
 		ssh_host_key, ssh_authorized_keys_synced_at, readiness_checked_at, readiness_command_id, verify_requested_at
 		FROM devbox_instances
 		WHERE state = 'verifying' OR (state = 'ready' AND verify_requested_at IS NOT NULL)
@@ -224,7 +226,7 @@ func (r *Reconciler) processVerifications(ctx context.Context, now time.Time) er
 	for rows.Next() {
 		var v verifyRow
 		var rawRepos []byte
-		if err := rows.Scan(&v.id, &v.accountID, &v.hostName, &v.state, &v.step, &rawRepos,
+		if err := rows.Scan(&v.id, &v.accountID, &v.hostName, &v.runtime, &v.pool, &v.state, &v.step, &rawRepos,
 			&v.sshHostKey, &v.sshSyncedAt, &v.readinessCheckedAt, &v.readinessCmdID, &v.verifyRequestedAt); err != nil {
 			rows.Close()
 			return err
@@ -246,14 +248,16 @@ func (r *Reconciler) processVerifications(ctx context.Context, now time.Time) er
 }
 
 func (r *Reconciler) verifyOne(ctx context.Context, v verifyRow, now time.Time) error {
-	// Only act while the host has an online, connected stream.
-	var connected bool
-	var hostSSHKey, hostSSHFP, paseoVersion string
+	// Only act while the host has an online stream (and Paseo connected for V1/both runtimes).
+	var streamOnline, connected bool
+	var hostSSHKey, hostSSHFP, paseoVersion, dockerVersion, hostPool string
+	var capacityAt *time.Time
 	var providersRaw []byte
-	err := r.DB.QueryRow(ctx, `SELECT stream_id IS NOT NULL AND connected AND last_seen > $2,
-		ssh_host_key, ssh_fingerprint, providers, paseo_version
+	err := r.DB.QueryRow(ctx, `SELECT stream_id IS NOT NULL AND last_seen > $2,
+		stream_id IS NOT NULL AND connected AND last_seen > $2,
+		ssh_host_key, ssh_fingerprint, providers, paseo_version, docker_version, capacity_at, pool
 		FROM hosts WHERE name = $1`, v.hostName, now.Add(-time.Minute)).
-		Scan(&connected, &hostSSHKey, &hostSSHFP, &providersRaw, &paseoVersion)
+		Scan(&streamOnline, &connected, &hostSSHKey, &hostSSHFP, &providersRaw, &paseoVersion, &dockerVersion, &capacityAt, &hostPool)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -269,6 +273,29 @@ func (r *Reconciler) verifyOne(ctx context.Context, v verifyRow, now time.Time) 
 			return err
 		}
 		v.sshHostKey = hostSSHKey
+	}
+
+	if v.runtime == RuntimeContainer {
+		if !streamOnline {
+			return nil
+		}
+		if v.sshSyncedAt == nil || v.verifyRequestedAt != nil {
+			authKeys, err := r.fleetAuthorizedKeys(ctx, v.accountID)
+			if err != nil {
+				return err
+			}
+			if len(authKeys) > 0 {
+				busy, err := r.reconcileSyncSSH(ctx, v, authKeys, now)
+				if err != nil {
+					return err
+				}
+				if busy {
+					return nil
+				}
+			}
+		}
+		rep := containerReadinessReport(streamOnline, dockerVersion, capacityAt, v.pool, hostPool, now)
+		return r.recordReadiness(ctx, v.id, rep, "", true, now)
 	}
 
 	if !connected {
@@ -368,6 +395,8 @@ func (r *Reconciler) verifyOne(ctx context.Context, v verifyRow, now time.Time) 
 		rep = applyServerReadinessChecks(rep, serverReadiness{
 			connected: connected, paseoVersion: paseoVersion, providersRaw: providersRaw,
 			wantRepos: v.repos, reportedDirs: reportedDirs, drift: drift, lostGroups: lostGroups,
+			requireContainer: v.runtime == RuntimeBoth, dockerVersion: dockerVersion,
+			capacityAt: capacityAt, wantPool: v.pool, hostPool: hostPool,
 		}, now)
 		return r.recordReadiness(ctx, v.id, rep, cmd.ID, true, now)
 	}
@@ -670,13 +699,53 @@ func (r *Reconciler) unservedModelGroups(ctx context.Context, accountID int64, h
 // serverReadiness is what Intelligence's own database says about a box, for
 // applyServerReadinessChecks.
 type serverReadiness struct {
-	connected    bool
-	paseoVersion string // hosts.paseo_version; empty when not reported yet
-	providersRaw []byte
-	wantRepos    []RepoSpec
-	reportedDirs []string
-	drift        []string // modelCatalogDrift
-	lostGroups   []string // unservedModelGroups
+	connected        bool
+	paseoVersion     string // hosts.paseo_version; empty when not reported yet
+	providersRaw     []byte
+	wantRepos        []RepoSpec
+	reportedDirs     []string
+	drift            []string // modelCatalogDrift
+	lostGroups       []string // unservedModelGroups
+	requireContainer bool
+	dockerVersion    string
+	capacityAt       *time.Time
+	wantPool         string
+	hostPool         string
+}
+
+func containerReadinessReport(streamOnline bool, dockerVersion string, capacityAt *time.Time, wantPool, hostPool string, now time.Time) hostclient.ReadinessReport {
+	checks := []hostclient.ReadinessCheck{
+		{Name: "stream", OK: streamOnline},
+		{Name: "docker", OK: dockerVersion != "", Detail: dockerVersion},
+		{Name: "capacity", OK: capacityAt != nil},
+	}
+	if !streamOnline {
+		checks[0].Error = "host stream is offline"
+	}
+	if dockerVersion == "" {
+		checks[1].Error = "docker engine not reported in host capacity yet"
+	}
+	if capacityAt == nil {
+		checks[2].Error = "host capacity frame not reported yet"
+	}
+	if wantPool != "" {
+		ok := hostPool == wantPool
+		ch := hostclient.ReadinessCheck{Name: "pool", OK: ok, Detail: hostPool}
+		if !ok {
+			ch.Error = fmt.Sprintf("host reported pool %q, want %q", hostPool, wantPool)
+		}
+		checks = append(checks, ch)
+	}
+	rep := hostclient.ReadinessReport{OK: true, CheckedAt: now, Checks: checks}
+	var failures []string
+	for _, ch := range checks {
+		if !ch.OK {
+			rep.OK = false
+			failures = append(failures, ch.Name+": "+ch.Error)
+		}
+	}
+	rep.Summary = strings.Join(failures, "; ")
+	return rep
 }
 
 // applyServerReadinessChecks cross-checks the host's ReadinessReport against what Intelligence's
@@ -772,6 +841,18 @@ func applyServerReadinessChecks(rep hostclient.ReadinessReport, s serverReadines
 				}
 				setErr("repositories", fmt.Sprintf("%s not reported in host_repositories", target))
 			}
+		}
+	}
+
+	if s.requireContainer {
+		if s.dockerVersion == "" {
+			setErr("docker", "docker engine not reported in host capacity yet")
+		}
+		if s.capacityAt == nil {
+			setErr("capacity", "host capacity frame not reported yet")
+		}
+		if s.wantPool != "" && s.hostPool != s.wantPool {
+			setErr("pool", fmt.Sprintf("host reported pool %q, want %q", s.hostPool, s.wantPool))
 		}
 	}
 

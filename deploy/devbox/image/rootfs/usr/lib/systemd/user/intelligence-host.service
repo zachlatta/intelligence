@@ -6,6 +6,7 @@ Wants=network-online.target
 ConditionPathExists=%h/.config/intelligence/host.env
 
 [Service]
+EnvironmentFile=-/etc/intelligence/runner.env
 EnvironmentFile=%h/.config/intelligence/host.env
 ExecStart=%h/.local/bin/intelligence host
 Restart=always

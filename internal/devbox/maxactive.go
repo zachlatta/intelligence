@@ -64,8 +64,8 @@ func (r *Reconciler) SaveMaxActive(ctx context.Context, accountID int64, by stri
 	}
 	var after SpendLimits
 	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
-		// The lock approvals take: each sees the count from before this or after it.
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+		// The per-account lock approvals take: each sees the count from before this or after it.
+		if err := lockAccountTx(ctx, tx, accountID); err != nil {
 			return err
 		}
 		l, err := r.spendLimits(ctx, tx, accountID)

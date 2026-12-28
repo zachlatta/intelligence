@@ -331,9 +331,9 @@ func (r *Reconciler) runOrphanJob(ctx, base context.Context, prov Provider, o or
 		}
 	}
 	if o.hasRow && o.state != "deleted" {
-		// It waits for the lock, as recordOrphanWipe does: its server is gone, so no sweep comes back to it.
+		// It waits for the box lock, as recordOrphanWipe does: its server is gone, so no sweep comes back to it.
 		if err := pgx.BeginFunc(fctx, r.DB, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(fctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+			if err := lockBoxTx(fctx, tx, o.rowID); err != nil {
 				return err
 			}
 			if err := endHostKeyTx(fctx, tx, 0, o.hostName, "devbox_orphan", r.now()); err != nil {

@@ -29,8 +29,6 @@ const (
 	Every = 30 * time.Second
 	// OrphanEvery is the provider orphan-sweep interval (10 min).
 	OrphanEvery = 10 * time.Minute
-	// LockKey serializes reconciliation across server instances via pg_try_advisory_xact_lock ("devbox").
-	LockKey int64 = 0x646576626f78
 
 	// DefaultIdleTimeout is the default idle teardown threshold (1 h).
 	DefaultIdleTimeout = time.Hour
@@ -85,10 +83,13 @@ type RunEvacuator interface {
 // ProvisionOpts overrides default per-box guardrails when provisioning an instance.
 type ProvisionOpts struct {
 	ProposalID   string
+	Runtime      string        // paseo (default), container, or both
+	Pool         string        // target V2 container pool when Runtime is container or both
 	IdleTimeout  time.Duration // default DefaultIdleTimeout (1 h)
 	HardLifetime time.Duration // default DefaultHardLifetime (8 h)
 	SpendCapUSD  float64       // default the account's limit per box; never above SpendLimits' ceiling
-	Repos        []RepoSpec    // repositories to clone and register before ready
+	Repos        []RepoSpec    // repositories to clone and register before ready (ignored for container-only)
+	AutoApproved bool          // true when approved by guarded auto-approve (audited in devbox_instance_events)
 }
 
 // Instance is a provisioned devbox row returned by Provision.
@@ -96,6 +97,8 @@ type Instance struct {
 	ID                 string
 	AccountID          int64
 	HostName           string
+	Runtime            string
+	Pool               string
 	Provider           string
 	ProviderInstanceID string
 	ProviderIP         string
@@ -333,9 +336,23 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 		return Instance{}, createJob{}, err
 	}
 
-	normRepos, err := NormalizeRepoSpecs(opts.Repos)
+	runtime, pool, err := normalizeRuntimeAndPool(opts.Runtime, opts.Pool)
 	if err != nil {
 		return Instance{}, createJob{}, err
+	}
+	hostPool := pool
+	if hostPool == "" {
+		hostPool = DefaultContainerPool
+	}
+
+	var normRepos []RepoSpec
+	if runtime != RuntimeContainer {
+		normRepos, err = NormalizeRepoSpecs(opts.Repos)
+		if err != nil {
+			return Instance{}, createJob{}, err
+		}
+	} else {
+		normRepos = []RepoSpec{}
 	}
 	reposJSON, err := json.Marshal(normRepos)
 	if err != nil {
@@ -347,9 +364,9 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 	var spendCap float64
 	var hardExpires time.Time
 	err = pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
-		// Re-check the limits under advisory lock to serialize concurrent provisions, and limits
-		// saved since the box was approved.
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+		// Re-check the limits under the per-account advisory lock to serialize concurrent
+		// provisions, and limits saved since the box was approved.
+		if err := lockAccountTx(ctx, tx, accountID); err != nil {
 			return err
 		}
 		monthStart := utcMonthStart(now)
@@ -373,10 +390,10 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 		}
 		hardExpires = ComputeHardExpiresAt(now, hardLife, spendCap, spec.HourlyUSD)
 
-		if _, err := tx.Exec(ctx, `INSERT INTO hosts (name, last_seen, ephemeral, draining)
-			VALUES ($1, $2, true, false)
-			ON CONFLICT (name) DO UPDATE SET ephemeral = true, draining = false`,
-			hostName, now); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO hosts (name, last_seen, ephemeral, draining, runtime, pool)
+			VALUES ($1, $2, true, false, $3, $4)
+			ON CONFLICT (name) DO UPDATE SET ephemeral = true, draining = false, runtime = $3, pool = $4`,
+			hostName, now, runtime, hostPool); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO host_keys (host, account_id, key_hash, created_at)
@@ -387,7 +404,7 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 		}
 		if err := audit.RecordTx(ctx, tx, audit.Entry{
 			CreatedAt: now, AccountID: audit.AccountID(accountID), Action: "host_key.create", ObjectType: "host_key", ObjectID: hostName,
-			Summary: map[string]any{"for": "devbox", "devbox_proposal_id": opts.ProposalID},
+			Summary: map[string]any{"for": "devbox", "devbox_proposal_id": opts.ProposalID, "runtime": runtime, "pool": pool},
 		}); err != nil {
 			return err
 		}
@@ -395,15 +412,25 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 		if opts.ProposalID != "" {
 			propID = opts.ProposalID
 		}
-		return tx.QueryRow(ctx, `INSERT INTO devbox_instances
-			(account_id, proposal_id, host_name, provider, hourly_usd, monthly_usd, state, created_at,
+		if err := tx.QueryRow(ctx, `INSERT INTO devbox_instances
+			(account_id, proposal_id, host_name, runtime, pool, provider, hourly_usd, monthly_usd, state, created_at,
 			 idle_timeout_min, hard_expires_at, spend_cap_usd, accrued_usd, repos, spec_json, create_token, create_lease_until)
-			VALUES ($1, $2, $3, $4, $5, $6, 'provisioning', $7, $8, $9, $10, $11, $12, $13, gen_random_uuid(), now() + $14::interval)
-			RETURNING id, account_id, host_name, provider, hourly_usd, monthly_usd, state, created_at, hard_expires_at, spend_cap_usd, create_token::text`,
-			accountID, propID, hostName, spec.Provider, spec.HourlyUSD, spec.MonthlyUSD, now,
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'provisioning', $9, $10, $11, $12, $13, $14, $15, gen_random_uuid(), now() + $16::interval)
+			RETURNING id, account_id, host_name, runtime, pool, provider, hourly_usd, monthly_usd, state, created_at, hard_expires_at, spend_cap_usd, create_token::text`,
+			accountID, propID, hostName, runtime, pool, spec.Provider, spec.HourlyUSD, spec.MonthlyUSD, now,
 			int(idle/time.Minute), hardExpires, spendCap, initialAccrued, reposJSON, specJSON, createLease).
-			Scan(&inst.ID, &inst.AccountID, &inst.HostName, &inst.Provider, &inst.HourlyUSD, &inst.MonthlyUSD,
-				&inst.State, &inst.CreatedAt, &inst.HardExpiresAt, &inst.SpendCapUSD, &token)
+			Scan(&inst.ID, &inst.AccountID, &inst.HostName, &inst.Runtime, &inst.Pool, &inst.Provider, &inst.HourlyUSD, &inst.MonthlyUSD,
+				&inst.State, &inst.CreatedAt, &inst.HardExpiresAt, &inst.SpendCapUSD, &token); err != nil {
+			return err
+		}
+		if opts.AutoApproved {
+			if _, err := tx.Exec(ctx, `INSERT INTO devbox_instance_events (instance_id, account_id, at, state, detail)
+				VALUES ($1, $2, $3, 'provisioning', $4)`,
+				inst.ID, accountID, now, fmt.Sprintf("auto-approved within account spend and active-box limits (runtime=%s pool=%s)", runtime, pool)); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return Instance{}, createJob{}, err
@@ -480,9 +507,10 @@ type runToEnd struct {
 }
 
 type teardownStart struct {
-	id       string
-	hostName string
-	reason   string
+	accountID int64
+	id        string
+	hostName  string
+	reason    string
 }
 
 type teardownRow struct {
@@ -499,49 +527,67 @@ type teardownRow struct {
 }
 
 // Reconcile runs one restart-safe reconciliation pass:
-//  1. Under pg_try_advisory_xact_lock(LockKey): accrues cost, expires proposals, enforces
+//  1. Per account under pg_try_advisory_xact_lock(AccountLockKey(accountID)) followed by per-box
+//     locks (BoxLockKey(boxID) in ascending id order): accrues cost, expires proposals, enforces
 //     provisioning timeouts, per-box spend cap, unconditional hard lifetime cap, 1 h idle timer,
 //     and 50/80/100% monthly budget alerts.
 //  2. Executes restart-safe teardown transitions (wiping -> deleting -> deleted), committing
-//     wipe_method and wipe_verified_at before calling Provider.Delete.
-//  3. Every 10 minutes, runs the orphan sweep across all registered providers.
+//     wipe_method and wipe_verified_at under BoxLockKey(boxID) before calling Provider.Delete.
+//  3. Every 10 minutes, runs the orphan sweep across all registered providers under
+//     OrphanSweepLockKey.
 func (r *Reconciler) Reconcile(ctx context.Context) error {
 	now := r.now()
 	var pushes []pushItem
 	var runsToEnd []runToEnd
 	var boxesToTeardown []teardownStart
-	var locked bool
 
-	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
-			return err
-		}
-		if err := r.publishServerLimitsTx(ctx, tx, now); err != nil {
-			return err
-		}
-		var phasePushes []pushItem
-		var phaseRuns []runToEnd
-		var phaseTeardowns []teardownStart
-		var err error
-		if phasePushes, phaseRuns, phaseTeardowns, err = r.reconcileStateTx(ctx, tx, now); err != nil {
-			return err
-		}
-		pushes = append(pushes, phasePushes...)
-		runsToEnd = append(runsToEnd, phaseRuns...)
-		boxesToTeardown = append(boxesToTeardown, phaseTeardowns...)
+	if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+		return r.publishServerLimitsTx(ctx, tx, now)
+	}); err != nil {
+		return err
+	}
 
-		budgetPushes, err := r.checkMonthlyBudgetAlertsTx(ctx, tx, now)
-		if err != nil {
-			return err
-		}
-		pushes = append(pushes, budgetPushes...)
-		return nil
-	})
+	monthStart := utcMonthStart(now)
+	monthEnd := monthStart.AddDate(0, 1, 0)
+	acctRows, err := r.DB.Query(ctx, `SELECT DISTINCT account_id FROM (
+			SELECT account_id FROM devbox_instances WHERE state NOT IN ('deleted', 'failed')
+			UNION
+			SELECT account_id FROM devbox_proposals WHERE status = 'pending' AND expires_at <= $1
+			UNION
+			SELECT account_id FROM devbox_instances WHERE created_at >= $2 AND created_at < $3
+		) a ORDER BY account_id`, now, monthStart, monthEnd)
 	if err != nil {
 		return err
 	}
-	if !locked {
-		return nil
+	accounts, err := pgx.CollectRows(acctRows, pgx.RowTo[int64])
+	if err != nil {
+		return err
+	}
+
+	for _, accountID := range accounts {
+		err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+			locked, err := tryLockAccountTx(ctx, tx, accountID)
+			if err != nil || !locked {
+				return err
+			}
+			phasePushes, phaseRuns, phaseTeardowns, err := r.reconcileAccountTx(ctx, tx, accountID, now)
+			if err != nil {
+				return err
+			}
+			pushes = append(pushes, phasePushes...)
+			runsToEnd = append(runsToEnd, phaseRuns...)
+			boxesToTeardown = append(boxesToTeardown, phaseTeardowns...)
+
+			budgetPushes, err := r.checkMonthlyBudgetAlertsAccountTx(ctx, tx, accountID, now)
+			if err != nil {
+				return err
+			}
+			pushes = append(pushes, budgetPushes...)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
 	}
 	// Sent however this pass ends: what they say is committed, and is not said again.
 	defer func() { r.sendPushes(ctx, pushes) }()
@@ -578,22 +624,38 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	}
 
 	// Start teardown (last session upload, then revoke broker leases + enter wiping) for boxes whose
-	// runs have finished evacuating or canceling.
+	// runs have finished evacuating or canceling, locked per account -> box in deterministic order.
 	if len(boxesToTeardown) > 0 {
-		var notices []pushItem
-		if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
-			var tdLocked bool
-			if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&tdLocked); err != nil || !tdLocked {
-				return err
+		byAccount := map[int64][]teardownStart{}
+		var tdAccts []int64
+		for _, b := range boxesToTeardown {
+			if _, ok := byAccount[b.accountID]; !ok {
+				tdAccts = append(tdAccts, b.accountID)
 			}
-			for _, b := range boxesToTeardown {
-				if err := r.beginTeardownTx(ctx, tx, &notices, b.id, b.hostName, b.reason, now); err != nil {
+			byAccount[b.accountID] = append(byAccount[b.accountID], b)
+		}
+		slices.Sort(tdAccts)
+		var notices []pushItem
+		for _, acct := range tdAccts {
+			list := byAccount[acct]
+			sort.Slice(list, func(i, j int) bool { return list[i].id < list[j].id })
+			if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+				tdLocked, err := tryLockAccountTx(ctx, tx, acct)
+				if err != nil || !tdLocked {
 					return err
 				}
+				for _, b := range list {
+					if err := lockBoxTx(ctx, tx, b.id); err != nil {
+						return err
+					}
+					if err := r.beginTeardownTx(ctx, tx, &notices, b.id, b.hostName, b.reason, now); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
 			}
-			return nil
-		}); err != nil {
-			return err
 		}
 		pushes = append(pushes, notices...)
 	}
@@ -623,42 +685,62 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		return err
 	}
 
-	// Phase 3: 10-minute orphan sweep.
+	// Phase 3: 10-minute orphan sweep (serialized across replicas by OrphanSweepLockKey).
 	if r.shouldSweepOrphans(now) {
-		if err := r.sweepOrphans(ctx, now); err != nil {
+		swept, err := r.sweepOrphansLocked(ctx, now)
+		if err != nil {
 			return err
 		}
-		r.markOrphanSwept(now)
+		if swept {
+			r.markOrphanSwept(now)
+		}
 	}
 
 	return nil
 }
 
-func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.Time) ([]pushItem, []runToEnd, []teardownStart, error) {
+func (r *Reconciler) sweepOrphansLocked(ctx context.Context, now time.Time) (bool, error) {
+	conn, err := r.DB.Acquire(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Release()
+	var locked bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, OrphanSweepLockKey).Scan(&locked); err != nil || !locked {
+		return false, err
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, OrphanSweepLockKey)
+	}()
+	return true, r.sweepOrphans(ctx, now)
+}
+
+func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountID int64, now time.Time) ([]pushItem, []runToEnd, []teardownStart, error) {
 	var pushes []pushItem
 	var runsToEnd []runToEnd
 	var boxesToTeardown []teardownStart
 
-	// Expire stale pending proposals.
+	// Expire stale pending proposals for this account.
 	if _, err := tx.Exec(ctx, `UPDATE devbox_proposals SET status = 'expired'
-		WHERE status = 'pending' AND expires_at <= $1`, now); err != nil {
+		WHERE account_id = $1 AND status = 'pending' AND expires_at <= $2`, accountID, now); err != nil {
 		return nil, nil, nil, err
 	}
 
-	if err := noteAgentsTx(ctx, tx, now); err != nil {
+	if err := noteAgentsTx(ctx, tx, accountID, now); err != nil {
 		return nil, nil, nil, err
 	}
-	if err := r.publishUploadLeadTx(ctx, tx); err != nil {
+	if err := r.publishUploadLeadTx(ctx, tx, accountID); err != nil {
 		return nil, nil, nil, err
 	}
 
-	// Load all non-terminal instances.
-	rows, err := tx.Query(ctx, `SELECT id, account_id, host_name, provider, provider_instance_id,
+	// Load all non-terminal instances for this account in ascending id order so box locks are
+	// always acquired in strict deterministic order after AccountLockKey(accountID).
+	rows, err := tx.Query(ctx, `SELECT id, account_id, host_name, runtime, pool, provider, provider_instance_id,
 		hourly_usd, monthly_usd, state, created_at, ready_at, idle_since, idle_timeout_min,
 		hard_expires_at, spend_cap_usd, hard_cap_warned_at, jsonb_array_length(repos), final_upload_started_at IS NOT NULL
 		FROM devbox_instances
-		WHERE state NOT IN ('deleted', 'failed')
-		ORDER BY created_at`)
+		WHERE account_id = $1 AND state NOT IN ('deleted', 'failed')
+		ORDER BY id`, accountID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -666,6 +748,8 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		id                 string
 		accountID          int64
 		hostName           string
+		runtime            string
+		pool               string
 		provider           string
 		providerInstanceID string
 		hourlyUSD          float64
@@ -683,7 +767,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 	}
 	instances, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (instRow, error) {
 		var v instRow
-		err := row.Scan(&v.id, &v.accountID, &v.hostName, &v.provider, &v.providerInstanceID,
+		err := row.Scan(&v.id, &v.accountID, &v.hostName, &v.runtime, &v.pool, &v.provider, &v.providerInstanceID,
 			&v.hourlyUSD, &v.monthlyUSD, &v.state, &v.createdAt, &v.readyAt, &v.idleSince, &v.idleTimeoutMin,
 			&v.hardExpiresAt, &v.spendCapUSD, &v.hardCapWarnedAt, &v.repoCount, &v.lastUpload)
 		return v, err
@@ -693,16 +777,33 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 	}
 
 	for _, inst := range instances {
+		// Already tearing down: use a non-blocking box lock so a wipe job committing its wipe
+		// record never stalls the account's reconciliation tick.
+		if inst.state == "wiping" || inst.state == "deleting" {
+			boxLocked, err := tryLockBoxTx(ctx, tx, inst.id)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if !boxLocked {
+				continue
+			}
+			accrued := AccruedCost(inst.createdAt, now, inst.hourlyUSD, inst.monthlyUSD)
+			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET accrued_usd = $2 WHERE id = $1 AND state <> 'failed'`, inst.id, accrued); err != nil {
+				return nil, nil, nil, err
+			}
+			continue
+		}
+
+		// Acquire per-box lock strictly after AccountLockKey(accountID), in ascending id order.
+		if err := lockBoxTx(ctx, tx, inst.id); err != nil {
+			return nil, nil, nil, err
+		}
+
 		// Accrue hourly cost.
 		accrued := AccruedCost(inst.createdAt, now, inst.hourlyUSD, inst.monthlyUSD)
 		// (not a box whose Create failed since it was read: that settled its cost)
 		if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET accrued_usd = $2 WHERE id = $1 AND state <> 'failed'`, inst.id, accrued); err != nil {
 			return nil, nil, nil, err
-		}
-
-		// Already tearing down: handled by Phase 2.
-		if inst.state == "wiping" || inst.state == "deleting" {
-			continue
 		}
 
 		// Its teardown has begun and waits only for its last session upload.
@@ -713,23 +814,32 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 			continue
 		}
 
-		// Provisioning / bootstrapping: once the host connects, enable broker leases immediately
-		// and enter 'verifying' so the automatic readiness gate (providers, git, repos) runs
-		// before the box can be marked 'ready'.
+		// Provisioning / bootstrapping: once the host connects, enter 'verifying' so the automatic
+		// readiness gate runs before the box can be marked 'ready'. Container-only devboxes only
+		// require the host stream (not Paseo) and skip V1 broker credential leasing and repo clones.
 		if inst.state == "provisioning" || inst.state == "bootstrapping" {
 			var connected bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (
-				SELECT 1 FROM hosts
-				WHERE name = $1 AND stream_id IS NOT NULL AND connected AND last_seen > $2
-			)`, inst.hostName, now.Add(-time.Minute)).Scan(&connected); err != nil {
-				return nil, nil, nil, err
+			if inst.runtime == RuntimeContainer {
+				if err := tx.QueryRow(ctx, `SELECT EXISTS (
+					SELECT 1 FROM hosts
+					WHERE name = $1 AND stream_id IS NOT NULL AND last_seen > $2
+				)`, inst.hostName, now.Add(-time.Minute)).Scan(&connected); err != nil {
+					return nil, nil, nil, err
+				}
+			} else {
+				if err := tx.QueryRow(ctx, `SELECT EXISTS (
+					SELECT 1 FROM hosts
+					WHERE name = $1 AND stream_id IS NOT NULL AND connected AND last_seen > $2
+				)`, inst.hostName, now.Add(-time.Minute)).Scan(&connected); err != nil {
+					return nil, nil, nil, err
+				}
 			}
 			if connected {
 				if k, ok := r.Providers[inst.provider].(KeyForgetter); ok {
 					k.ForgetKey(inst.providerInstanceID) // it joined: there will be nothing to explain
 				}
 				nextStep := StepVerify
-				if inst.repoCount > 0 {
+				if inst.runtime != RuntimeContainer && inst.repoCount > 0 {
 					nextStep = StepRepos
 				}
 				if _, err := tx.Exec(ctx, `UPDATE devbox_instances
@@ -737,10 +847,12 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 					WHERE id = $1`, inst.id, nextStep, now); err != nil {
 					return nil, nil, nil, err
 				}
-				// Enable broker credential leasing immediately so the box receives provider tokens
-				// and RAM-backed git credentials before readiness checks run.
-				if err := subbroker.EnableDevboxTx(ctx, tx, inst.accountID, inst.hostName, now); err != nil {
-					return nil, nil, nil, err
+				if inst.runtime != RuntimeContainer {
+					// Enable broker credential leasing immediately so the box receives provider tokens
+					// and RAM-backed git credentials before readiness checks run.
+					if err := subbroker.EnableDevboxTx(ctx, tx, inst.accountID, inst.hostName, now); err != nil {
+						return nil, nil, nil, err
+					}
 				}
 				continue
 			}
@@ -757,7 +869,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		if inst.state == "verifying" {
 			budget := r.wipeBudget(r.Providers[inst.provider])
 			if accrued >= inst.spendCapUSD {
-				ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.id, inst.hostName, "spend_cap", inst.hardExpiresAt, budget, now)
+				ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.accountID, inst.id, inst.hostName, "spend_cap", inst.hardExpiresAt, budget, now)
 				if err != nil {
 					return nil, nil, nil, err
 				}
@@ -772,7 +884,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 				teardownAt = teardownAt.Add(-r.uploadLead())
 			}
 			if !now.Before(teardownAt) {
-				ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.id, inst.hostName, "hard_lifetime", inst.hardExpiresAt, budget, now)
+				ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.accountID, inst.id, inst.hostName, "hard_lifetime", inst.hardExpiresAt, budget, now)
 				if err != nil {
 					return nil, nil, nil, err
 				}
@@ -799,7 +911,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		// Unconditional per-box spend cap & hard lifetime cap.
 		budget := r.wipeBudget(r.Providers[inst.provider])
 		if accrued >= inst.spendCapUSD {
-			ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.id, inst.hostName, "spend_cap", inst.hardExpiresAt, budget, now)
+			ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.accountID, inst.id, inst.hostName, "spend_cap", inst.hardExpiresAt, budget, now)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -813,7 +925,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		// earlier still by the time its last session upload may need.
 		teardownAt := inst.hardExpiresAt.Add(-budget - r.uploadLead())
 		if !now.Before(teardownAt) {
-			ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.id, inst.hostName, "hard_lifetime", inst.hardExpiresAt, budget, now)
+			ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.accountID, inst.id, inst.hostName, "hard_lifetime", inst.hardExpiresAt, budget, now)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -909,7 +1021,7 @@ func hostActivityTx(ctx context.Context, tx pgx.Tx, hostName string) (activeRuns
 // devbox_push_branch command pushes each branch to origin, bounded by the wipe budget. Once every
 // branch push succeeds (or fails/times out), it returns the runs to evacuate or cancel and signals
 // that teardown (lease revocation + wiping) may proceed.
-func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, id, hostName, reason string, hardExpiresAt time.Time, budget time.Duration, now time.Time) ([]runToEnd, *teardownStart, error) {
+func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, accountID int64, id, hostName, reason string, hardExpiresAt time.Time, budget time.Duration, now time.Time) ([]runToEnd, *teardownStart, error) {
 	if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
 		return nil, nil, err
 	}
@@ -955,7 +1067,7 @@ func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, pushes 
 				wipeBudget: budget,
 			})
 		}
-		return ended, &teardownStart{id: id, hostName: hostName, reason: reason}, nil
+		return ended, &teardownStart{accountID: accountID, id: id, hostName: hostName, reason: reason}, nil
 	}
 
 	// Keep the box in 'draining' while branch pushes are in flight; broker leases stay active and
@@ -1128,75 +1240,63 @@ const clearedError = `CASE WHEN delete_reason = 'provision_failed' THEN coalesce
 	WHERE e.instance_id = devbox_instances.id AND e.error <> '' AND e.state IN ('provisioning', 'bootstrapping', 'verifying')
 	ORDER BY e.id DESC LIMIT 1), '') ELSE '' END`
 
-// checkMonthlyBudgetAlertsTx records and returns each account's 50, 80 and 100% alerts, once per
-// month for its monthly limit. A threshold already alerted for a lower limit alerts again: raising
-// the limit re-arms all three for the new amount.
-func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, now time.Time) ([]pushItem, error) {
+// checkMonthlyBudgetAlertsAccountTx records and returns accountID's 50, 80 and 100% alerts, once
+// per month for its monthly limit. A threshold already alerted for a lower limit alerts again:
+// raising the limit re-arms all three for the new amount.
+func (r *Reconciler) checkMonthlyBudgetAlertsAccountTx(ctx context.Context, tx pgx.Tx, accountID int64, now time.Time) ([]pushItem, error) {
 	monthStart := utcMonthStart(now)
 	monthEnd := monthStart.AddDate(0, 1, 0)
 	monthKey := utcMonthKey(now)
 
-	rows, err := tx.Query(ctx, `SELECT account_id, coalesce(sum(accrued_usd), 0)
+	var spent float64
+	if err := tx.QueryRow(ctx, `SELECT coalesce(sum(accrued_usd), 0)
 		FROM devbox_instances
-		WHERE created_at >= $1 AND created_at < $2
-		GROUP BY account_id
-		ORDER BY account_id`, monthStart, monthEnd)
-	if err != nil {
+		WHERE account_id = $1 AND created_at >= $2 AND created_at < $3`, accountID, monthStart, monthEnd).Scan(&spent); err != nil {
 		return nil, err
 	}
-	type acctSpend struct {
-		accountID int64
-		spent     float64
-	}
-	spends, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (acctSpend, error) {
-		var s acctSpend
-		return s, row.Scan(&s.accountID, &s.spent)
-	})
-	if err != nil {
-		return nil, err
+	if spent <= 0 {
+		return nil, nil
 	}
 
+	limits, err := r.spendLimits(ctx, tx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	ceiling := limits.MonthlyUSD
 	var pushes []pushItem
-	for _, s := range spends {
-		limits, err := r.spendLimits(ctx, tx, s.accountID)
+	for _, pct := range []int{50, 80, 100} {
+		threshold := ceiling * float64(pct) / 100.0
+		if spent < threshold {
+			continue
+		}
+		var inserted int
+		err := tx.QueryRow(ctx, `INSERT INTO devbox_budget_alerts (account_id, month, threshold_pct, spent_usd, ceiling_usd, sent_at)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (account_id, month, threshold_pct) DO UPDATE
+			SET spent_usd = excluded.spent_usd, ceiling_usd = excluded.ceiling_usd, sent_at = excluded.sent_at
+			WHERE devbox_budget_alerts.ceiling_usd < excluded.ceiling_usd
+			RETURNING threshold_pct`,
+			accountID, monthKey, pct, spent, ceiling, now).Scan(&inserted)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
-		ceiling := limits.MonthlyUSD
-		for _, pct := range []int{50, 80, 100} {
-			threshold := ceiling * float64(pct) / 100.0
-			if s.spent < threshold {
-				continue
-			}
-			var inserted int
-			err := tx.QueryRow(ctx, `INSERT INTO devbox_budget_alerts (account_id, month, threshold_pct, spent_usd, ceiling_usd, sent_at)
-				VALUES ($1, $2, $3, $4, $5, $6)
-				ON CONFLICT (account_id, month, threshold_pct) DO UPDATE
-				SET spent_usd = excluded.spent_usd, ceiling_usd = excluded.ceiling_usd, sent_at = excluded.sent_at
-				WHERE devbox_budget_alerts.ceiling_usd < excluded.ceiling_usd
-				RETURNING threshold_pct`,
-				s.accountID, monthKey, pct, s.spent, ceiling, now).Scan(&inserted)
-			if errors.Is(err, pgx.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			body := fmt.Sprintf("Monthly devbox spend reached $%.2f of $%.2f (%d%%).", s.spent, ceiling, pct)
-			if pct == 100 {
-				body += " New devboxes are refused until you raise the limit in Settings."
-			}
-			pushes = append(pushes, pushItem{
-				accountID: s.accountID,
-				msg: webpush.Message{
-					Title: fmt.Sprintf("Devbox budget %d%% reached", pct),
-					Body:  body,
-					URL:   "/hosts#devboxes",
-					// The limit is in the tag: a phone replaces an alert of the same tag without a sound.
-					Tag: fmt.Sprintf("devbox-budget-%s-%d-%.2f", monthKey, pct, ceiling),
-				},
-			})
+		body := fmt.Sprintf("Monthly devbox spend reached $%.2f of $%.2f (%d%%).", spent, ceiling, pct)
+		if pct == 100 {
+			body += " New devboxes are refused until you raise the limit in Settings."
 		}
+		pushes = append(pushes, pushItem{
+			accountID: accountID,
+			msg: webpush.Message{
+				Title: fmt.Sprintf("Devbox budget %d%% reached", pct),
+				Body:  body,
+				URL:   "/hosts#devboxes",
+				// The limit is in the tag: a phone replaces an alert of the same tag without a sound.
+				Tag: fmt.Sprintf("devbox-budget-%s-%d-%.2f", monthKey, pct, ceiling),
+			},
+		})
 	}
 	return pushes, nil
 }
@@ -1204,8 +1304,8 @@ func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, 
 func (r *Reconciler) recordWipe(ctx context.Context, id, method string, verifiedAt time.Time) (bool, error) {
 	var recorded bool
 	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
-		var locked bool
-		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
+		locked, err := tryLockBoxTx(ctx, tx, id)
+		if err != nil || !locked {
 			return err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
@@ -1220,12 +1320,12 @@ func (r *Reconciler) recordWipe(ctx context.Context, id, method string, verified
 	return recorded, err
 }
 
-// recordOrphanWipe records an orphan's wipe on its row, and says whether it was the one to. It waits for
-// the lock: nothing takes an orphan up again before the next sweep.
+// recordOrphanWipe records an orphan's wipe on its row, and says whether it was the one to. It waits
+// for the box lock: nothing takes an orphan up again before the next sweep.
 func (r *Reconciler) recordOrphanWipe(ctx context.Context, id, method string, verifiedAt time.Time) (bool, error) {
 	var recorded bool
 	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+		if err := lockBoxTx(ctx, tx, id); err != nil {
 			return err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
@@ -1243,8 +1343,8 @@ func (r *Reconciler) recordOrphanWipe(ctx context.Context, id, method string, ve
 func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now time.Time) (bool, error) {
 	var updated bool
 	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
-		var locked bool
-		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
+		locked, err := tryLockBoxTx(ctx, tx, id)
+		if err != nil || !locked {
 			return err
 		}
 		if err := endHostKeyTx(ctx, tx, 0, hostName, "devbox_deleted", now); err != nil {
@@ -1255,7 +1355,7 @@ func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now t
 		}
 		var account int64
 		var archives bool
-		err := tx.QueryRow(ctx, `WITH old AS (SELECT name, archived_at FROM hosts WHERE name = $1 FOR UPDATE)
+		err = tx.QueryRow(ctx, `WITH old AS (SELECT name, archived_at FROM hosts WHERE name = $1 FOR UPDATE)
 			UPDATE hosts h SET draining = true, archived_at = coalesce(h.archived_at, $2) FROM old WHERE h.name = old.name
 			RETURNING old.archived_at IS NULL, (SELECT account_id FROM devbox_instances WHERE id = $3)`, hostName, now, id).Scan(&archives, &account)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {

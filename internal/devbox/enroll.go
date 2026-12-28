@@ -52,6 +52,12 @@ type Enrollment struct {
 	// GitUserName and GitUserEmail configure ~/.gitconfig's [user] section on the box.
 	GitUserName  string
 	GitUserEmail string
+	// V2 container runner settings (written to host.env when CreateReq.Runtime is container or both).
+	RunnerGatewayURL   string // HOST_RUNNER_GATEWAY_URL
+	RunnerGatewayProxy string // HOST_RUNNER_GATEWAY_PROXY
+	RunnerGatewayAddrs string // HOST_RUNNER_GATEWAY_ADDRS
+	RunnerNFT          string // HOST_RUNNER_NFT; default "sudo -n nft"
+	RunnerToolsDir     string // HOST_RUNNER_TOOLS_DIR
 }
 
 // Paths on the box.
@@ -99,6 +105,35 @@ ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-
 		hostEnv += "HOST_AGENT_PROXY=" + e.AgentProxy + "\n"
 		if len(e.AgentNoProxy) > 0 {
 			hostEnv += "HOST_AGENT_NO_PROXY=" + strings.Join(e.AgentNoProxy, ",") + "\n"
+		}
+	}
+	if req.Runtime == RuntimeContainer || req.Runtime == RuntimeBoth {
+		pool := req.Pool
+		if pool == "" {
+			pool = DefaultContainerPool
+		}
+		nft := strings.TrimSpace(e.RunnerNFT)
+		if nft == "" {
+			nft = "sudo -n nft"
+		}
+		hostEnv += "HOST_RUNNER=on\nHOST_POOL=" + pool + "\nHOST_RUNNER_NFT=" + nft + "\n"
+		if v := strings.TrimSpace(e.RunnerGatewayURL); v != "" {
+			hostEnv += "HOST_RUNNER_GATEWAY_URL=" + v + "\n"
+		}
+		if v := strings.TrimSpace(e.RunnerGatewayAddrs); v != "" {
+			hostEnv += "HOST_RUNNER_GATEWAY_ADDRS=" + v + "\n"
+		}
+		if v := strings.TrimSpace(e.RunnerGatewayProxy); v != "" {
+			hostEnv += "HOST_RUNNER_GATEWAY_PROXY=" + v + "\n"
+		}
+		if v := strings.TrimSpace(e.RunnerToolsDir); v != "" {
+			hostEnv += "HOST_RUNNER_TOOLS_DIR=" + v + "\n"
+		}
+		if v := strings.TrimSpace(e.GitUserName); v != "" {
+			hostEnv += "HOST_RUNNER_GIT_NAME=" + v + "\n"
+		}
+		if v := strings.TrimSpace(e.GitUserEmail); v != "" {
+			hostEnv += "HOST_RUNNER_GIT_EMAIL=" + v + "\n"
 		}
 	}
 	files := []OverlayFile{

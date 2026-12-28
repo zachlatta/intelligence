@@ -4,10 +4,55 @@ package devbox
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
+
+// Devbox runtime modes stored in devbox_proposals.runtime, devbox_instances.runtime and hosts.runtime.
+const (
+	RuntimePaseo     = "paseo"
+	RuntimeContainer = "container"
+	RuntimeBoth      = "both"
+)
+
+// DefaultContainerPool is the default V2 container scheduler pool when none is specified.
+const DefaultContainerPool = "default"
+
+// ErrInvalidRuntime is returned when a devbox runtime or pool name is invalid.
+var ErrInvalidRuntime = errors.New("invalid devbox runtime or pool")
+
+var poolNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]*$`)
+
+func normalizeRuntimeAndPool(runtime, pool string) (string, string, error) {
+	rt := strings.TrimSpace(runtime)
+	if rt == "" {
+		rt = RuntimePaseo
+	}
+	switch rt {
+	case RuntimePaseo, RuntimeContainer, RuntimeBoth:
+	default:
+		return "", "", fmt.Errorf("%w: runtime %q (want paseo, container or both)", ErrInvalidRuntime, rt)
+	}
+	p := strings.TrimSpace(pool)
+	if rt == RuntimePaseo {
+		if p != "" && !poolNameRE.MatchString(p) {
+			return "", "", fmt.Errorf("%w: pool %q", ErrInvalidRuntime, p)
+		}
+		return rt, "", nil
+	}
+	if p == "" {
+		p = DefaultContainerPool
+	}
+	if !poolNameRE.MatchString(p) {
+		return "", "", fmt.Errorf("%w: pool %q (want lowercase letters, digits and . _ - /)", ErrInvalidRuntime, p)
+	}
+	return rt, p, nil
+}
 
 // Wipe method values persisted in devbox_instances.wipe_method before server deletion.
 const (
@@ -75,6 +120,8 @@ var Steps = []string{StepOrder, StepRobotReady, StepRescue, StepInstall, StepReb
 type CreateReq struct {
 	DevboxID      string
 	HostName      string
+	Runtime       string // paseo (default), container, or both
+	Pool          string // target V2 container pool when Runtime is container or both
 	Spec          Spec
 	HardExpiresAt time.Time
 	// SpendCapUSD is the box's spend cap: a provider that substitutes a sold listing never picks

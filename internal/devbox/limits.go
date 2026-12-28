@@ -52,6 +52,7 @@ type SpendLimits struct {
 	MaxActive        int      `json:"maxActive"`
 	SavedMaxActive   *int     `json:"savedMaxActive"`
 	ServerMaxActive  int      `json:"serverMaxActive"`
+	AutoApprove      bool     `json:"autoApprove"`
 }
 
 // maxCap is the most one box may be given. A saved limit per box is a ceiling. The server's is only
@@ -88,8 +89,8 @@ func (r *Reconciler) SpendLimits(ctx context.Context, accountID int64) (SpendLim
 func (r *Reconciler) spendLimits(ctx context.Context, q queryRunner, accountID int64) (SpendLimits, error) {
 	l := SpendLimits{ServerMonthlyUSD: orDefault(r.MonthlyBudgetUSD, DefaultMonthlyBudgetUSD), ServerBoxUSD: orDefault(r.BoxSpendCapUSD, DefaultBoxSpendCapUSD),
 		ServerMaxActive: orDefault(r.MaxActiveBoxes, DefaultMaxActiveBoxes)}
-	err := q.QueryRow(ctx, `SELECT monthly_usd, box_usd, max_active FROM devbox_spend_limits WHERE account_id = $1`, accountID).
-		Scan(&l.SavedMonthlyUSD, &l.SavedBoxUSD, &l.SavedMaxActive)
+	err := q.QueryRow(ctx, `SELECT monthly_usd, box_usd, max_active, auto_approve FROM devbox_spend_limits WHERE account_id = $1`, accountID).
+		Scan(&l.SavedMonthlyUSD, &l.SavedBoxUSD, &l.SavedMaxActive, &l.AutoApprove)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return SpendLimits{}, err
 	}
@@ -132,8 +133,8 @@ func (r *Reconciler) SaveSpendLimit(ctx context.Context, accountID int64, by str
 	}
 	var after SpendLimits
 	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
-		// The lock approvals and orders take: each sees the limits from before this or after it.
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+		// The per-account lock approvals and orders take: each sees the limits from before this or after it.
+		if err := lockAccountTx(ctx, tx, accountID); err != nil {
 			return err
 		}
 		l, err := r.spendLimits(ctx, tx, accountID)
@@ -162,6 +163,54 @@ func (r *Reconciler) SaveSpendLimit(ctx context.Context, accountID int64, by str
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO devbox_spend_limit_changes (account_id, limit_name, old_usd, new_usd, server_usd, changed_by, changed_at, caller)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, accountID, string(name), old, usd, server, by, now, audit.Caller(ctx)); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID))
+		return err
+	})
+	if err != nil {
+		return SpendLimits{}, err
+	}
+	return after, nil
+}
+
+// SaveAutoApprove enables or disables guarded auto-approve for burst devbox proposals of
+// accountID. Default is off (false). Every change is recorded in audit_events.
+func (r *Reconciler) SaveAutoApprove(ctx context.Context, accountID int64, by string, enabled bool) (SpendLimits, error) {
+	var after SpendLimits
+	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+		if err := lockAccountTx(ctx, tx, accountID); err != nil {
+			return err
+		}
+		l, err := r.spendLimits(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		old := l.AutoApprove
+		l.AutoApprove = enabled
+		after = l
+		if old == enabled {
+			return nil
+		}
+		now := r.now()
+		if _, err := tx.Exec(ctx, `INSERT INTO devbox_spend_limits (account_id, auto_approve, updated_at, updated_by)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (account_id) DO UPDATE SET auto_approve = $2, updated_at = $3, updated_by = $4`,
+			accountID, enabled, now, by); err != nil {
+			return err
+		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(accountID),
+			Action:     "spending_limit.update",
+			ObjectType: "spending_limit",
+			ObjectID:   "devbox_auto_approve",
+			Summary: map[string]any{
+				"limit":  "auto_approve",
+				"before": map[string]any{"auto_approve": old},
+				"after":  map[string]any{"auto_approve": enabled},
+			},
+		}); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID))

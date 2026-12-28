@@ -1246,6 +1246,13 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, img RobotI
 	if p.InitramfsIP != "" {
 		cmd = append(cmd, "--ip", shq(p.InitramfsIP))
 	}
+	if req.Runtime == RuntimeContainer || req.Runtime == RuntimeBoth {
+		pool := req.Pool
+		if pool == "" {
+			pool = DefaultContainerPool
+		}
+		cmd = append(cmd, "--runtime", shq(req.Runtime), "--pool", shq(pool))
+	}
 	if overlay != nil {
 		if _, err := x.Run(ctx, rescue, "rm -rf /root/devbox-overlay && mkdir -m 700 /root/devbox-overlay && tar -x --numeric-owner -p -C /root/devbox-overlay", overlay); err != nil {
 			return "", "", fmt.Errorf("copying the overlay: %w", err)
@@ -1674,6 +1681,11 @@ func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvide
 	}
 	enroll.GitUserName = strings.TrimSpace(getenv("DEVBOXES_GIT_USER_NAME"))
 	enroll.GitUserEmail = strings.TrimSpace(getenv("DEVBOXES_GIT_USER_EMAIL"))
+	enroll.RunnerGatewayURL = strings.TrimSpace(getenv("DEVBOXES_RUNNER_GATEWAY_URL"))
+	enroll.RunnerGatewayProxy = strings.TrimSpace(getenv("DEVBOXES_RUNNER_GATEWAY_PROXY"))
+	enroll.RunnerGatewayAddrs = strings.TrimSpace(getenv("DEVBOXES_RUNNER_GATEWAY_ADDRS"))
+	enroll.RunnerNFT = strings.TrimSpace(getenv("DEVBOXES_RUNNER_NFT"))
+	enroll.RunnerToolsDir = strings.TrimSpace(getenv("DEVBOXES_RUNNER_TOOLS_DIR"))
 	p.Overlay = func(_ context.Context, req CreateReq) ([]OverlayFile, error) { return enroll.Files(req) }
 	if p.Robot.BaseURL == "" {
 		p.Robot.BaseURL = DefaultRobotURL

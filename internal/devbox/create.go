@@ -224,6 +224,8 @@ func (r *Reconciler) createWith(ctx context.Context, inst Instance, job createJo
 	ref, err := r.createAt(ctx, job.prov, inst, job.token, CreateReq{
 		DevboxID:          inst.ID,
 		HostName:          inst.HostName,
+		Runtime:           inst.Runtime,
+		Pool:              inst.Pool,
 		Spec:              job.spec,
 		HardExpiresAt:     job.hardUntil,
 		SpendCapUSD:       job.spendCap,
@@ -320,12 +322,12 @@ func (r *Reconciler) resumeOne(ctx context.Context, id string) error {
 	claimed, unlocked := false, false
 	err = pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 		var spec []byte
-		err := tx.QueryRow(ctx, `SELECT id::text, account_id, host_name, provider, provider_instance_id, provider_ip, hourly_usd,
+		err := tx.QueryRow(ctx, `SELECT id::text, account_id, host_name, runtime, pool, provider, provider_instance_id, provider_ip, hourly_usd,
 			monthly_usd, state, created_at, hard_expires_at, spend_cap_usd, step, provider_order_id, spec_json
 			FROM devbox_instances
 			WHERE id = $1 AND state IN ('provisioning', 'bootstrapping') AND create_lease_until <= now()
 			FOR UPDATE SKIP LOCKED`, id).
-			Scan(&inst.ID, &inst.AccountID, &inst.HostName, &inst.Provider, &inst.ProviderInstanceID, &inst.ProviderIP, &inst.HourlyUSD,
+			Scan(&inst.ID, &inst.AccountID, &inst.HostName, &inst.Runtime, &inst.Pool, &inst.Provider, &inst.ProviderInstanceID, &inst.ProviderIP, &inst.HourlyUSD,
 				&inst.MonthlyUSD, &inst.State, &inst.CreatedAt, &inst.HardExpiresAt, &inst.SpendCapUSD, &step, &job.resume.OrderID, &spec)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil // another process has it

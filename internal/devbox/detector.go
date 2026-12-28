@@ -74,11 +74,14 @@ var (
 	ErrInvalidCaps = errors.New("invalid devbox cap settings")
 )
 
-// Proposal is a human-only approval record created by Detector in devbox_proposals.
+// Proposal is a human-only (or guarded auto-approved) record created by Detector in devbox_proposals.
 type Proposal struct {
 	ID              string
 	AccountID       int64
 	Status          string
+	Runtime         string
+	Pool            string
+	AutoApproved    bool
 	Provider        string
 	Spec            Spec
 	HourlyUSD       float64
@@ -96,7 +99,9 @@ type Proposal struct {
 
 // ProposeOpts carries optional caller-specified fields when proposing a devbox by hand.
 type ProposeOpts struct {
-	Repos []RepoSpec
+	Runtime string // paseo (default), container, or both
+	Pool    string // target V2 container pool when Runtime is container or both
+	Repos   []RepoSpec
 	// Quote overrides the account's saved quote defaults (and the env's) for this one proposal.
 	Quote QuoteOverrides
 	// Reason is why they want one, as typed (normalizeReason): needed when nothing waits for a box and
@@ -133,6 +138,9 @@ type Detector struct {
 	MinCPUs         int           // default DefaultMinCPUs (4)
 	EstWorkHours    float64       // default DefaultEstWorkHours (3.0)
 	PrimaryHosts    []string      // optional allowlist; empty means all non-ephemeral hosts
+	// ContainerRuntime is the runtime provisioned for V2 container pool pressure: "container"
+	// (default) or "both".
+	ContainerRuntime string
 	// HostNamePrefix starts each box's name, <prefix>-YYYYMMDD-<6 hex> (NewHostName); default
 	// DefaultHostNamePrefix. Keep it the same as the provider's, whose shared-account sweep matches it.
 	HostNamePrefix string
@@ -286,23 +294,32 @@ type queuedCandidate struct {
 	QueuedAt time.Time
 }
 
-// Detect evaluates every account with unlaunched queued runs on primary hosts and creates
-// pending human-only proposals where sustained queue pressure warrants an auction burst box.
+// Detect evaluates every account with unlaunched queued V1 runs on primary hosts or unplaced V2
+// container runs in run_placements, creating proposals (or guarded auto-approvals when opted in)
+// where sustained queue pressure warrants a burst box.
 func (d *Detector) Detect(ctx context.Context) ([]Proposal, error) {
 	prov, err := d.provider()
 	if err != nil {
 		return nil, err
 	}
 	now := d.now()
-	rows, err := d.DB.Query(ctx, `SELECT DISTINCT r.account_id
-		FROM workflow_runs r
-		JOIN hosts h ON h.name = r.host
-		WHERE r.status = 'queued' AND r.runtime = 'paseo'
-		  AND NOT r.start_retry_queued AND r.start_retry_at IS NULL
-		  AND r.launched_at IS NULL AND r.resume_queued_at IS NULL
-		  AND r.workspace_id = '' AND NOT r.started_by_hand
-		  AND NOT h.ephemeral
-		ORDER BY r.account_id`)
+	rows, err := d.DB.Query(ctx, `SELECT DISTINCT account_id FROM (
+			SELECT r.account_id
+			FROM workflow_runs r
+			JOIN hosts h ON h.name = r.host
+			WHERE r.status = 'queued' AND r.runtime = 'paseo'
+			  AND NOT r.start_retry_queued AND r.start_retry_at IS NULL
+			  AND r.launched_at IS NULL AND r.resume_queued_at IS NULL
+			  AND r.workspace_id = '' AND NOT r.started_by_hand
+			  AND NOT h.ephemeral
+			UNION
+			SELECT p.account_id
+			FROM run_placements p
+			JOIN workflow_runs r ON r.id = p.run_id
+			WHERE p.host IS NULL AND r.status = 'queued' AND r.runtime = 'container'
+			  AND p.affinity = '' AND p.gpus = 0
+			  AND NOT r.start_retry_queued AND r.start_retry_at IS NULL
+		) a ORDER BY account_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -320,6 +337,15 @@ func (d *Detector) Detect(ctx context.Context) ([]Proposal, error) {
 		}
 		if ok {
 			created = append(created, p)
+			continue
+		}
+		p, ok, err = d.proposeContainerPool(ctx, prov, acct, now)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("account %d (container pool): %w", acct, err))
+			continue
+		}
+		if ok {
+			created = append(created, p)
 		}
 	}
 	return created, errors.Join(errs...)
@@ -331,10 +357,12 @@ func (d *Detector) detectAccount(ctx context.Context, prov Provider, accountID i
 
 // byHand is a proposal a person asked for: by names them.
 type byHand struct {
-	by     string
-	reason string // normalized; "" when none was typed
-	repos  []RepoSpec
-	quote  QuoteOverrides // normalized
+	by      string
+	reason  string // normalized; "" when none was typed
+	runtime string // normalized
+	pool    string // normalized
+	repos   []RepoSpec
+	quote   QuoteOverrides // normalized
 }
 
 // Propose quotes and records a pending proposal now, for a person (by) who asked for one: the
@@ -352,12 +380,16 @@ func (d *Detector) ProposeWithOpts(ctx context.Context, accountID int64, by stri
 	if err != nil {
 		return Proposal{}, err
 	}
+	runtime, pool, err := normalizeRuntimeAndPool(opts.Runtime, opts.Pool)
+	if err != nil {
+		return Proposal{}, err
+	}
 	reason, err := normalizeReason(opts.Reason)
 	if err != nil {
 		return Proposal{}, err
 	}
 	var repos []RepoSpec
-	if len(opts.Repos) > 0 {
+	if runtime != RuntimeContainer && len(opts.Repos) > 0 {
 		repos, err = NormalizeRepoSpecs(opts.Repos)
 		if err != nil {
 			return Proposal{}, err
@@ -367,7 +399,7 @@ func (d *Detector) ProposeWithOpts(ctx context.Context, accountID int64, by stri
 	if err != nil {
 		return Proposal{}, err
 	}
-	p, _, err := d.propose(ctx, prov, accountID, d.now(), &byHand{by: by, reason: reason, repos: repos, quote: quote})
+	p, _, err := d.propose(ctx, prov, accountID, d.now(), &byHand{by: by, reason: reason, runtime: runtime, pool: pool, repos: repos, quote: quote})
 	return p, err
 }
 
@@ -639,10 +671,10 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 	var prop Proposal
 	var inserted bool
 	err = pgx.BeginFunc(ctx, d.DB, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+		if err := lockAccountTx(ctx, tx, accountID); err != nil {
 			return err
 		}
-		// Re-check eligibility atomically under LockKey so concurrent ticks never duplicate proposals.
+		// Re-check eligibility atomically under AccountLockKey so concurrent ticks never duplicate proposals.
 		ok, latestQueued, err := d.eligible(ctx, tx, accountID, now, hand)
 		if err != nil || !ok {
 			return err
@@ -652,10 +684,19 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 			runIDs[i] = q.ID
 		}
 
+		runtime := RuntimePaseo
+		pool := ""
+		if hand != nil && hand.runtime != "" {
+			runtime = hand.runtime
+			pool = hand.pool
+		}
+
 		// Default repos: explicit repos passed on proposal, else the repositories of the queued runs
-		// and pending run proposals that triggered the box.
+		// and pending run proposals that triggered the box. Container-only boxes skip V1 repos.
 		var propRepos []RepoSpec
-		if hand != nil && len(hand.repos) > 0 {
+		if runtime == RuntimeContainer {
+			propRepos = []RepoSpec{}
+		} else if hand != nil && len(hand.repos) > 0 {
 			propRepos = hand.repos
 		} else {
 			propRepos, err = defaultProposalReposTx(ctx, tx, accountID, runIDs, now)
@@ -670,11 +711,11 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 
 		expiresAt := now.Add(d.proposalTTL())
 		if err := tx.QueryRow(ctx, `INSERT INTO devbox_proposals
-			(account_id, status, provider, spec_json, hourly_usd, est_hours, est_total_usd,
+			(account_id, status, runtime, pool, provider, spec_json, hourly_usd, est_hours, est_total_usd,
 			 idle_timeout_min, hard_lifetime_min, spend_cap_usd, trigger_reason, queued_run_ids, repos, created_at, expires_at)
-			VALUES ($1, 'pending', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+			VALUES ($1, 'pending', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 			RETURNING id::text`,
-			accountID, spec.Provider, specJSON, spec.HourlyUSD, estHours, estTotal,
+			accountID, runtime, pool, spec.Provider, specJSON, spec.HourlyUSD, estHours, estTotal,
 			idleMin, hardMin, spendCap, reason, runIDs, reposJSON, now, expiresAt).Scan(&prop.ID); err != nil {
 			return err
 		}
@@ -683,6 +724,8 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 			ID:              prop.ID,
 			AccountID:       accountID,
 			Status:          "pending",
+			Runtime:         runtime,
+			Pool:            pool,
 			Provider:        spec.Provider,
 			Spec:            spec,
 			HourlyUSD:       spec.HourlyUSD,
@@ -706,6 +749,14 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 	})
 	if err != nil || !inserted {
 		return Proposal{}, false, err
+	}
+
+	if hand == nil {
+		if updated, autoApproved, aerr := d.maybeAutoApprove(ctx, accountID, prop, now); aerr != nil {
+			log.Printf("devbox auto-approve account %d proposal %s: %v", accountID, prop.ID, aerr)
+		} else if autoApproved {
+			return updated, true, nil
+		}
 	}
 
 	if d.Push != nil && hand == nil {
@@ -828,21 +879,9 @@ func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accoun
 	// 4. Recent denial cooldown: runs already covered by a recently denied proposal do not
 	// re-trigger a new proposal until DenyCooldown elapses, unless genuinely new queued runs
 	// meet the threshold on their own.
-	var deniedRunIDs map[string]bool
-	var deniedAt time.Time
-	var covered []string
-	err := q.QueryRow(ctx, `SELECT decided_at, queued_run_ids::text[]
-		FROM devbox_proposals
-		WHERE account_id = $1 AND status = 'denied' AND decided_at IS NOT NULL
-		ORDER BY decided_at DESC LIMIT 1`, accountID).Scan(&deniedAt, &covered)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	deniedRunIDs, err := d.recentDeniedRunIDs(ctx, q, accountID, now)
+	if err != nil {
 		return false, nil, err
-	}
-	if err == nil && now.Sub(deniedAt) < d.denyCooldown() {
-		deniedRunIDs = make(map[string]bool, len(covered))
-		for _, id := range covered {
-			deniedRunIDs[id] = true
-		}
 	}
 
 	// 5. Primary-host queued runs.
@@ -870,6 +909,26 @@ func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accoun
 		return false, nil, nil
 	}
 	return true, queued, nil
+}
+
+func (d *Detector) recentDeniedRunIDs(ctx context.Context, q queryRunner, accountID int64, now time.Time) (map[string]bool, error) {
+	var deniedAt time.Time
+	var covered []string
+	err := q.QueryRow(ctx, `SELECT decided_at, queued_run_ids::text[]
+		FROM devbox_proposals
+		WHERE account_id = $1 AND status = 'denied' AND decided_at IS NOT NULL
+		ORDER BY decided_at DESC LIMIT 1`, accountID).Scan(&deniedAt, &covered)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	if err == nil && now.Sub(deniedAt) < d.denyCooldown() {
+		m := make(map[string]bool, len(covered))
+		for _, id := range covered {
+			m[id] = true
+		}
+		return m, nil
+	}
+	return nil, nil
 }
 
 // checkListing asks the provider whether the proposal's box is still for sale, before anything is
@@ -937,22 +996,23 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 	now := d.now()
 
 	var spec Spec
+	var runtime, pool string
 	var idleMin, hardMin int
 	var spendCap float64
 	var finalRepos []RepoSpec
 	var approved bool
 
 	err := pgx.BeginFunc(ctx, d.DB, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+		if err := lockAccountTx(ctx, tx, accountID); err != nil {
 			return err
 		}
 		var status string
 		var specRaw, reposRaw []byte
 		var expiresAt time.Time
-		err := tx.QueryRow(ctx, `SELECT status, spec_json, repos, idle_timeout_min, hard_lifetime_min, spend_cap_usd, expires_at
+		err := tx.QueryRow(ctx, `SELECT status, runtime, pool, spec_json, repos, idle_timeout_min, hard_lifetime_min, spend_cap_usd, expires_at
 			FROM devbox_proposals
 			WHERE id = $1 AND account_id = $2 FOR UPDATE`, proposalID, accountID).
-			Scan(&status, &specRaw, &reposRaw, &idleMin, &hardMin, &spendCap, &expiresAt)
+			Scan(&status, &runtime, &pool, &specRaw, &reposRaw, &idleMin, &hardMin, &spendCap, &expiresAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrProposalNotFound
 		}
@@ -971,16 +1031,20 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 		if err := json.Unmarshal(specRaw, &spec); err != nil {
 			return fmt.Errorf("decode proposal spec: %w", err)
 		}
-		_ = json.Unmarshal(reposRaw, &finalRepos)
-		if opts.Repos != nil {
-			finalRepos, err = NormalizeRepoSpecs(opts.Repos)
-			if err != nil {
-				return err
-			}
+		if runtime == RuntimeContainer {
+			finalRepos = []RepoSpec{}
 		} else {
-			finalRepos, err = NormalizeRepoSpecs(finalRepos)
-			if err != nil {
-				return err
+			_ = json.Unmarshal(reposRaw, &finalRepos)
+			if opts.Repos != nil {
+				finalRepos, err = NormalizeRepoSpecs(opts.Repos)
+				if err != nil {
+					return err
+				}
+			} else {
+				finalRepos, err = NormalizeRepoSpecs(finalRepos)
+				if err != nil {
+					return err
+				}
 			}
 		}
 
@@ -1082,6 +1146,8 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 	// ctx: the caller is an HTTP request, and closing its tab must not cancel an approved box.
 	inst, err := d.Reconciler.StartProvision(ctx, accountID, hostName, spec, ProvisionOpts{
 		ProposalID:   proposalID,
+		Runtime:      runtime,
+		Pool:         pool,
 		IdleTimeout:  time.Duration(idleMin) * time.Minute,
 		HardLifetime: time.Duration(hardMin) * time.Minute,
 		SpendCapUSD:  spendCap,
@@ -1114,7 +1180,7 @@ func (d *Detector) Wait() {
 func (d *Detector) DenyProposal(ctx context.Context, accountID int64, proposalID, decidedBy string) error {
 	now := d.now()
 	err := pgx.BeginFunc(ctx, d.DB, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+		if err := lockAccountTx(ctx, tx, accountID); err != nil {
 			return err
 		}
 		var status string

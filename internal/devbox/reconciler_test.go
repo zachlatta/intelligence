@@ -832,18 +832,21 @@ func TestOrphanSweepWaitsForTheLock(t *testing.T) {
 			fp := devbox.NewFakeProvider("hetzner_auction")
 			fp.Now = func() time.Time { return t0 }
 			rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": fp}, AlertAccountID: f.accountID, Now: fp.Now}
-			f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, ready_at, hard_expires_at)
-				VALUES ($1, 'devbox-orphan', 'hetzner_auction', 'orphan', 0.18, $2, $3, $3, $4)`, f.accountID, state, t0.Add(-9*time.Hour), t0.Add(-time.Hour))
+			var orphanID string
+			if err := f.d.Owner.QueryRow(ctx, `INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, ready_at, hard_expires_at)
+				VALUES ($1, 'devbox-orphan', 'hetzner_auction', 'orphan', 0.18, $2, $3, $3, $4) RETURNING id::text`, f.accountID, state, t0.Add(-9*time.Hour), t0.Add(-time.Hour)).Scan(&orphanID); err != nil {
+				t.Fatal(err)
+			}
 			fp.InjectOrphan(devbox.ProviderInstance{ProviderInstanceID: "orphan", HostName: "devbox-orphan", IP: "192.0.2.21", CreatedAt: t0.Add(-9 * time.Hour), Managed: true})
 
-			// The lock is taken while the server is wiped, before the job records that.
+			// The box lock is taken while the server is wiped, before the job records that.
 			other, err := f.d.Owner.Begin(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = other.Rollback(context.WithoutCancel(ctx)) }()
 			fp.SetWipeHook(func(string) (devbox.WipeResult, error) {
-				_, err := other.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, devbox.LockKey)
+				_, err := other.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, devbox.BoxLockKey(orphanID))
 				return devbox.WipeResult{Method: devbox.WipeNVMeCrypto, VerifiedAt: t0}, err
 			})
 			swept := make(chan error, 1)
@@ -897,14 +900,14 @@ func TestAdvisoryLockPreventsConcurrentReconcile(t *testing.T) {
 		Now:       func() time.Time { return now },
 	}
 
-	// Hold the advisory lock in another transaction.
+	// Hold the orphan-sweep advisory lock in another transaction.
 	tx, err := f.d.Owner.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
 	var locked bool
-	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, devbox.LockKey).Scan(&locked); err != nil || !locked {
+	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, devbox.OrphanSweepLockKey).Scan(&locked); err != nil || !locked {
 		t.Fatalf("failed to acquire lock in test: locked=%v err=%v", locked, err)
 	}
 
@@ -1091,7 +1094,7 @@ func TestDeleteNeverRunsWithoutCommittedWipeRecord(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, devbox.LockKey); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, devbox.BoxLockKey(inst.ID)); err != nil {
 			t.Fatal(err)
 		}
 		holder = tx
