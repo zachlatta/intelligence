@@ -129,6 +129,45 @@ func TestQueueSaysWhyAStoppedReleaseIsNotRead(t *testing.T) {
 	}
 }
 
+// The queue's own card says that a release is still watched only when one is: a stopped one waits for the
+// owner, and once it is cleared, with the gate off, nothing is watched.
+func TestQueueSaysOnlyOfAWatchedReleaseThatItIsWatched(t *testing.T) {
+	t.Parallel()
+	const watched, waits, before = "still watched to the end", "It is not watched any more, and waits for you", "from before releases were turned off"
+	for name, tc := range map[string]struct {
+		phase   string
+		gate    workflow.ReleaseGate
+		cleared bool
+		says    string
+	}{
+		"being watched":     {"watching", workflow.ReleasesDraining, false, watched},
+		"being deployed":    {"deploying", workflow.ReleasesDraining, false, watched},
+		"not known to land": {"uncertain", workflow.ReleasesDraining, false, watched},
+		"stopped":           {"stopped", workflow.ReleasesDraining, false, waits},
+		"stopped, cleared":  {"stopped", workflow.ReleasesOff, true, before},
+		"passed its watch":  {"closed", workflow.ReleasesOff, false, before},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h, d := dbServer(t)
+			webtest.SeedReleases(t, d, h.(*testServer).acct.ID, tc.phase)
+			if tc.phase == "stopped" {
+				webtest.SeedStoppedLease(t, d, "pass", "pass", time.Minute)
+			}
+			if tc.cleared {
+				webtest.SeedCleared(t, d, true)
+			}
+			page := queueAs(t, d, workflow.ReleaseStatus{Gate: tc.gate, Binding: "b1"})
+			card := page[strings.Index(page, `<section class="card" data-queue=`):strings.Index(page, `<section class="card" data-release=`)]
+			for _, part := range []string{watched, waits, before} {
+				if got := strings.Contains(card, part); got != (part == tc.says) {
+					t.Errorf("it says %q: %v", part, got)
+				}
+			}
+		})
+	}
+}
+
 // Only a stopped release that holds its lease has the control: the three phases of the other one do not.
 func TestQueueClearsOnlyStoppedReleases(t *testing.T) {
 	t.Parallel()

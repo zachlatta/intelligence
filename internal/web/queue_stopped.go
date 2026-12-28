@@ -30,6 +30,11 @@ type queueStop struct {
 	now       time.Time
 }
 
+// Waits says that a release stopped after it was sent and is not cleared: nothing watches it any more.
+func (q queueRepoView) Waits() bool {
+	return slices.ContainsFunc(q.Releases, func(r queueReleaseView) bool { return r.Phase == "stopped" })
+}
+
 type queueReading struct {
 	Head, Result string
 	At           time.Time

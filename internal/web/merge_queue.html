@@ -53,11 +53,11 @@
     {{if .Stopped}}<p class="banner">Stopped by {{.StoppedBy}}{{with .StoppedAt}}, {{at . "minute"}}{{end}}{{with .StoppedReason}}: {{.}}{{end}}. No new train is planned until it is started again.</p>{{end}}
     {{if .StatusUnread}}<p class="banner">{{.StatusUnread}} Changes may still be tested and pushed. Wait for the server to refresh the status, then reload this page.{{if not .Stopped}} You can still stop the queue.{{end}}</p>
     {{else if .Releasing}}<p class="meta">Changes handed over are tested together, pushed as one release and watched until the deployment holds.</p>
-    {{else if .Draining}}<p class="meta">Releases are off and no new one starts. The one that was already sent is still watched to the end.</p>
+    {{else if .Draining}}<p class="meta">Releases are off and no new one starts. {{if .Waits}}The one that was already sent stopped. It is not watched any more, and waits for you: see the release below.{{else}}The one that was already sent is still watched to the end.{{end}}</p>
     {{else if .On}}<p class="meta">Shadow mode: this is what the queue would do. It tests and pushes nothing, and every run lands as it did before.</p>
     {{else}}<p class="meta">{{if eq .Mode "off"}}The queue is turned off here.{{else if .FileError}}The queue is off: {{.FileError}}.{{else}}The queue is off: .intelligence/queue.txt on the base branch does not turn it on.{{end}}</p>{{end}}
     {{if and (eq .Mode "land") (not .Releasing) (not .Stopped) (not .StatusUnread)}}<p class="meta">Land is chosen, but releases are not on. Mode, below, says why.</p>{{end}}
-    {{if and .Releases (not .Releasing) (not .Draining) (not .StatusUnread)}}<p class="meta">The releases below are from before releases were turned off. One that was already sent is still watched to the end.</p>{{end}}
+    {{if and .Releases (not .Releasing) (not .Draining) (not .StatusUnread)}}<p class="meta">The releases below are from before releases were turned off.</p>{{end}}
     <p class="meta">{{with .PlannedAt}}Planned {{at . "minute"}}.{{else}}Not planned yet.{{end}}{{if .Planning}} A new plan is being made.{{end}}{{with .PlanError}} The last plan could not be made: {{.}}.{{end}}</p>
     <div class="form-actions">{{if .Stopped}}<button class="btn" type="button" data-act="start">Start the queue</button>{{else}}<button class="btn danger" type="button" data-act="stop">Stop the queue</button>{{end}}</div>
   </div>

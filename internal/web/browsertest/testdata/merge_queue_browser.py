@@ -31,7 +31,7 @@ size = {"width": 390, "height": 844} if phone else {"width": 1100, "height": 900
 BADGE = {"testing": "Testing", "stopped": "Stopped", "failed": "Failed", "off": "Landed", "stuck": "Not known if it landed",
          "clear": "Stopped", "cleared": "Landed, then stopped"}
 QUEUE = {"planned": "Shadow mode", "testing": "Releases on", "stopped": ["Stopped", "Finishing a release"], "failed": ["Stopped", "Shadow mode"], "off": "Off", "on": "Releases on",
-         "missing": "Shadow mode", "confirm": "Shadow mode", "stuck": "Finishing a release", "clear": ["Stopped", "Finishing a release"], "cleared": ["Stopped", "Finishing a release"]}
+         "missing": "Shadow mode", "confirm": "Shadow mode", "stuck": "Finishing a release", "clear": ["Stopped", "Finishing a release"], "cleared": ["Stopped", "Shadow mode"]}
 WHY = {
     "testing": "testing on release worker",
     "stopped": "failed deployment check: post:smoke",
@@ -247,6 +247,8 @@ with sync_playwright() as p:
         want = {"repo": box.get_attribute("data-repo"), "resolveLease": box.get_attribute("data-clear"), "observedTip": "d4" * 20,
                 "sendersDrained": True, "resolution": "the job passed on a second run"}
         assert sent == [want] * 2, sent
+    if state in ("clear", "cleared"):
+        expect(page.locator("main")).not_to_contain_text("still watched to the end")
     if state == "cleared":
         expect(release).to_contain_text("CI on its commit was green.")
         expect(release.locator("[data-clear]")).to_have_count(0)

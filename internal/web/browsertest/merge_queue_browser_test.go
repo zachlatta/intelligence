@@ -33,7 +33,7 @@ func queueStatus(name string) workflow.ReleaseStatus {
 			{Code: "check_login", Text: "The release login has not been checked in the last 10 minutes.", Who: "owner"},
 			confirm,
 		}}
-	case "stopped", "clear", "cleared":
+	case "stopped", "clear": // a cleared one leaves the gate off
 		return workflow.ReleaseStatus{Gate: workflow.ReleasesDraining, Binding: "binding-1", Notices: notices}
 	case "stuck":
 		return workflow.ReleaseStatus{Gate: workflow.ReleasesDraining, Binding: "binding-1", Needs: []workflow.ReleaseNeed{confirm},
