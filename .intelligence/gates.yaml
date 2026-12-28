@@ -1,26 +1,17 @@
-# The mechanical checks a V2 workflow run's gates need at its current commit (README, Gate
-# attestations (V2)). The runner, not an agent, runs them on a scratch checkout of the commit.
+# What the runner checks at a commit of this repository (README, Gate attestations (V2)). Only the
+# public repository check is here. The builder runs the tests of a change, and the Factory Task's
+# last review runs the full suite once when main moved: a land asks for no test run of its own.
 #
 # Every land's deploy is verified against the Intelligence server itself (README, Deploy
 # verification (V2)): the runner asks the run's agent socket for the server's own health until the
-# server, healthy with its database, reports the landed commit or a later one that has it. 90
-# minutes fits the production image build (the whole suite again) and its rollout. A failure is
-# reported, never reverted.
+# server, healthy with its database, reports the landed commit or a later one that has it. The image
+# build compiles and type-checks, and runs no tests, so the default 30 minutes fits it and its
+# rollout. A failure is reported, never reverted.
 deploy_version_url: intelligence:healthz
-deploy_timeout: 90m
+deploy_timeout: 30m
 deploy_on_failure: report
 checks:
   - name: preflight
     run: make preflight
     timeout: 10m
-    public: true # landing runs it again on the rebased range (private strings in outgoing commits)
-  - name: static
-    run: make test-static
-    timeout: 15m
-  - name: host-tests
-    run: make test-host
-    timeout: 30m
-  - name: suite
-    run: make test-suite-gate
-    timeout: 60m
-    heavy: true
+    public: true # every land runs it on the range it pushes (private strings in outgoing commits)

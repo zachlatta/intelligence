@@ -9,20 +9,20 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// What /queue says of a release that stopped after it was sent and still holds its lease, and of one that
+// What /queue says of a release that stopped after it was sent and is not cleared, and of one that
 // the owner cleared (README, Releases). A reading that is missing, too old or of another commit says
 // nothing, and shows as not known.
 
 // queueStopColumns are what queueStop is read from, in its order, for a row of repo_merge_trains. The
 // minute after the push's end is Engine.ResolveStuckTrain's.
-const queueStopColumns = `coalesce((SELECT h.id::text FROM repo_land_leases h WHERE h.id = repo_merge_trains.release_lease AND h.released_at IS NULL AND release_phase = 'stopped'), ''),
+const queueStopColumns = `coalesce((SELECT h.id::text FROM repo_land_leases h WHERE h.id = repo_merge_trains.release_lease AND release_phase = 'stopped'), ''),
 			(SELECT min(q.finished_at) FROM repo_land_requests q WHERE q.train_id = repo_merge_trains.id AND q.status = 'failed' AND q.detail = repo_merge_trains.why),
 			greatest(release_until, (SELECT c.expires_at FROM commands c WHERE c.id = repo_merge_trains.command_id)) + interval '1 minute',
 			coalesce(release_samples, '{}'),
 			coalesce((SELECT s.detail FROM repo_merge_train_steps s WHERE s.train_id = repo_merge_trains.id AND s.kind = 'cleared' ORDER BY s.id DESC LIMIT 1), '')`
 
 type queueStop struct {
-	Lease     string                  // that it still holds; "" when it is not stopped
+	Lease     string                  // that the owner clears it by; "" when it is not stopped
 	StoppedAt *time.Time              // nil: not recorded
 	SendOver  *time.Time              // no push of it is taken after this; nil: nothing says
 	Read      map[string]queueReading // by name, as in release_samples

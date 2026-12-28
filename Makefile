@@ -1,4 +1,4 @@
-.PHONY: test-static test-host test-suite-gate lint-tests
+.PHONY: test-static test-host lint-tests
 .PHONY: test test-suite test-checks test-go test-full test-pkg test-line whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
@@ -32,7 +32,7 @@ GO_TEST_FLAGS += -gcflags='github.com/zachlatta/intelligence/...=-dwarf=false -l
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
 # (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
-LINT_TESTS := ^(TestLocalGoSuiteStartsSlowPackagesFirst|TestCleanCheckoutMakeTestInstallsBunDepsBeforeGoTestsAndChecks|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestWebTestsDoNotListTheirOwnDirectory|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerTestStageMountsTheSource|TestDockerBrowserTestsGetTheirPreload|TestDockerTypeCheckRunsBesideTheTests|TestDockerTestStageRunsTheSlowestPackagesFirst|TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests|TestDockerReleaseBuildsLinuxAmd64Once|TestDockerTestsCompileLikeTheReleaseBinaries|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
+LINT_TESTS := ^(TestLocalGoSuiteStartsSlowPackagesFirst|TestCleanCheckoutMakeTestInstallsBunDepsBeforeGoTestsAndChecks|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestWebTestsDoNotListTheirOwnDirectory|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerStagesMountTheSource|TestDockerTestStageRunsTheSlowestPackagesFirst|TestImageBuildRunsNoTests|TestImageBuildCompilesEveryReleaseBinary|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
 LINT_FLAGS = $(GO_TEST_FLAGS)
 
 # Optional full native run. Database tests need TEST_DATABASE_URL (a superuser URL); without it,
@@ -59,15 +59,12 @@ WEB_DEPS := $(if $(INTELLIGENCE_NO_BUN),,node_modules/.installed)
 
 test-suite: test-go test-checks
 
-# The gate already ran lint-go in preflight. Keep the same lint-tagged tests as lint.
+# Preflight runs lint-go. Keep the same lint-tagged tests as lint.
 test-static: typecheck-if-available fmt-vet lint-tests
 
 test-host: override GO_TEST_P := 1
 test-host:
-	@$(GO_TEST_ENV) go run ./cmd/testgate host $(GO_TEST_FLAGS)
-
-test-suite-gate:
-	$(GO_TEST_ENV) go run ./cmd/testgate suite $(GO_TEST_FLAGS)
+	@$(GO_TEST_ENV) go run ./cmd/testgate $(GO_TEST_FLAGS)
 
 test-checks: typecheck-if-available
 	scripts/skip-unchanged fmt-vet ':(glob)**/*.go' go.mod go.sum Makefile scripts/gofmt-check -- $(MAKE) --no-print-directory fmt-vet
@@ -211,9 +208,9 @@ run:
 docker:
 	docker build -t intelligence .
 
-# The image build's test stage on its own: the whole suite on Alpine, with BusyBox's sha256sum, sed,
-# grep, tar and find, against a throwaway Postgres, as the production image build runs it. CI runs
-# the same docker build; here it takes the host's full-suite lock like make test.
+# Optional: the Dockerfile's test stage, which no image is made from. It runs the whole Go suite on
+# Alpine, with BusyBox's sha256sum, sed, grep, tar and find, against a throwaway Postgres. CI runs the
+# same docker build, for information; here it takes the host's full-suite lock like make test.
 test-docker:
 	scripts/with-test-capacity docker build --target test .
 

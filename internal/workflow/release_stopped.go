@@ -143,11 +143,15 @@ func (e *Engine) clearStopped(ctx context.Context, tx pgx.Tx, t releaseTrain, by
 	return "blocked", stopped, nil
 }
 
+// trainUnsettled says of the lease l that its release is still the owner's to settle, also after an
+// ordinary land took the lane over (endLeases).
+const trainUnsettled = `EXISTS(SELECT 1 FROM repo_merge_trains t WHERE t.id=l.train_id AND t.release_lease=l.id AND t.state='releasing')`
+
 // leaseOver refuses to resolve a lease that is not held any more, and says what became of it.
 func leaseOver(ctx context.Context, q rowQuerier, k queueRepo, lease string) error {
 	var at *time.Time
 	var cleared bool
-	err := q.QueryRow(ctx, `SELECT l.released_at,EXISTS(SELECT 1 FROM repo_merge_trains t JOIN repo_merge_train_steps s ON s.train_id=t.id AND s.kind='cleared' WHERE t.release_lease=l.id)
+	err := q.QueryRow(ctx, `SELECT CASE WHEN NOT `+trainUnsettled+` THEN l.released_at END,EXISTS(SELECT 1 FROM repo_merge_trains t JOIN repo_merge_train_steps s ON s.train_id=t.id AND s.kind='cleared' WHERE t.release_lease=l.id)
  FROM repo_land_leases l WHERE l.account_id=$1 AND l.repo=$2 AND l.id=$3`, k.account, k.repo, lease).Scan(&at, &cleared)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -187,7 +191,7 @@ func (e *Engine) lookAtStopped(ctx context.Context, k queueRepo, a trainAuthorit
 	var lease string
 	var last *time.Time
 	err := e.p.QueryRow(ctx, `SELECT l.id::text,(t.release_samples->$4::text->>'At')::timestamptz FROM repo_merge_trains t
- JOIN repo_land_leases l ON l.id=t.release_lease AND l.released_at IS NULL
+ JOIN repo_land_leases l ON l.id=t.release_lease
  WHERE t.id=$1 AND t.account_id=$2 AND t.repo=$3 AND t.state='releasing' AND t.release_phase='stopped'`, id, k.account, k.repo, StoppedNow+"current").Scan(&lease, &last)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil

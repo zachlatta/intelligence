@@ -562,46 +562,38 @@ func (e *Engine) reconcileLandBestEffort(ctx context.Context) {
 // queues the land on that request's run's host. It holds the repository's advisory lock, so two
 // grants never give it twice (repo_land_leases_one_live would refuse the second anyway).
 func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo string) error {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, fmt.Sprintf("land:%d:%s", account, repo)); err != nil {
+	k := queueRepo{account, repo}
+	bound, _ := e.binding(k)
+	if err := lockLandRepo(ctx, tx, k); err != nil {
 		return err
 	}
-	k := queueRepo{account, repo}
-	a, gate, err := e.releases(ctx, tx, k)
+	var waiting bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_requests WHERE account_id = $1 AND repo = $2 AND status = 'waiting')`,
+		account, repo).Scan(&waiting); err != nil || !waiting {
+		return err
+	}
+	if bound.host.Rules.Lane != "" {
+		if err := lockLandLane(ctx, tx, k, bound.host.Rules.Lane); err != nil {
+			return err
+		}
+	}
+	if err := e.endLeases(ctx, tx, k, bound.host.Rules.Lane); err != nil {
+		return err
+	}
+	a, gate, err := e.ordinaryGate(ctx, tx, k)
 	if err != nil {
 		return err
 	}
-	shared := gate != ReleasesOff // the lane, with the queue's releases
-	var lane *string
-	if shared {
-		if busy, err := e.landBusy(ctx, tx, k, a.host.Rules.Lane); err != nil || busy {
+	var lane *string // shared with the queue's releases
+	at := e.Now()
+	if gate != ReleasesOff {
+		if busy, err := e.ordinaryBusy(ctx, tx, k, a.host.Rules.Lane); err != nil || busy {
 			return err
 		}
 		lane = &a.host.Rules.Lane
-	}
-	at := e.Now()
-	if !shared {
-		// A worktree's reservation counts only beside releases.
-		if _, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at = $3 WHERE account_id = $1 AND repo = $2 AND worker_run_id IS NOT NULL AND released_at IS NULL`, account, repo, at); err != nil {
-			return err
-		}
-	}
-	// A lease past its expiry is over: its request did not finish in time. With releases on, one that
-	// holds their lane is settled by its owner.
-	expired, err := tx.Query(ctx, `UPDATE repo_land_leases SET released_at = $3
-		WHERE account_id = $1 AND repo = $2 AND train_id IS NULL AND worker_run_id IS NULL AND (release_lane IS NULL OR NOT $4) AND released_at IS NULL AND expires_at <= $3 RETURNING id::text`, account, repo, at, shared)
-	if err != nil {
+	} else if _, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at = $3 WHERE account_id = $1 AND repo = $2 AND worker_run_id IS NOT NULL AND released_at IS NULL`,
+		account, repo, at); err != nil { // a worktree's reservation counts only beside releases
 		return err
-	}
-	ids, err := pgx.CollectRows(expired, pgx.RowTo[string])
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status = 'failed', finished_at = $2,
-			detail = 'the land lease expired before the host said how the land went: run land again'
-			WHERE lease_id = $1 AND status = 'landing'`, id, at); err != nil {
-			return err
-		}
 	}
 	var held bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_leases WHERE account_id = $1 AND repo = $2 AND released_at IS NULL)`,
@@ -716,7 +708,7 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 			l = res.RunContainer.Land
 		}
 		v := judgeLand(c, q, args, l)
-		_, gate, err := e.releases(ctx, tx, queueRepo{account, repo})
+		_, gate, err := e.ordinaryGate(ctx, tx, queueRepo{account, repo})
 		if err != nil {
 			return err
 		}

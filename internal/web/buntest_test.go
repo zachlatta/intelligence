@@ -22,11 +22,11 @@ var pinnedBun = sync.OnceValues(func() (string, error) {
 })
 
 // requireBun is the Bun the repository pins, whatever version the machine has. INTELLIGENCE_NO_BUN
-// skips the tests that need it, as in the image build's test stage, which has another stage for them.
+// skips the tests that need it, as in the Dockerfile's test stage, which has another stage for them.
 func requireBun(t *testing.T) string {
 	t.Helper()
 	if os.Getenv("INTELLIGENCE_NO_BUN") != "" {
-		t.Skip("INTELLIGENCE_NO_BUN is set; skipping what runs under Bun (CI and the image build run it)")
+		t.Skip("INTELLIGENCE_NO_BUN is set; skipping what runs under Bun (CI and make test run it)")
 	}
 	bun, err := pinnedBun()
 	if err != nil {

@@ -1,3 +1,5 @@
+# For information: no push, landing or deploy of this repository waits for these jobs. Only a release
+# of the merge queue, while that is on, still reads them (.intelligence/release.json).
 name: CI
 on:
   push:
@@ -86,11 +88,10 @@ jobs:
         run: make check-web-dist
       - name: test internal/web
         run: make test-web
-  # The Dockerfile's test stage, as the production image build runs it: the whole suite on Alpine,
-  # where sha256sum, sed, grep, tar and find are BusyBox's. A GNU-only option in a script a test
-  # runs passes the job above and fails here, before it reaches main and stops every deploy.
+  # The Dockerfile's test stage: the whole suite on Alpine, where sha256sum, sed, grep, tar and find
+  # are BusyBox's. A GNU-only option in a script a test runs passes the job above and fails here.
   docker-test:
-    # Its tests in shards too. Production's build passes no TEST_SHARD and runs them all in one.
+    # Its tests in shards too. Without TEST_SHARD the stage runs them all in one.
     strategy:
       fail-fast: false
       matrix:

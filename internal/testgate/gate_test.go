@@ -2,7 +2,6 @@ package testgate
 
 import (
 	"bytes"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -70,19 +69,16 @@ func (f *fixture) v2() {
 	f.env["INTELLIGENCE_RUN_ID"] = "example"
 }
 
-func (f *fixture) check(mode string) error {
+func (f *fixture) check() error {
 	f.log.Reset()
 	f.commands = nil
 	g := gate{root: f.root, gitEnv: fixtureGitEnv(), out: &f.log, getenv: func(k string) string { return f.env[k] },
 		docker: func() bool { return f.docker },
 		run: func(c command) error {
 			f.commands = append(f.commands, c)
-			if slices.Equal(c.args, []string{"make", "test-docker"}) && !f.docker {
-				return errors.New("Docker build failed")
-			}
 			return nil
 		}}
-	return g.check(mode, []string{"-p", "1", "-timeout=30m"})
+	return g.check([]string{"-p", "1", "-timeout=30m"})
 }
 
 const (
@@ -93,11 +89,11 @@ const (
 
 func (f *fixture) host(packages ...string) []command {
 	f.t.Helper()
-	if err := f.check("host"); err != nil {
+	if err := f.check(); err != nil {
 		f.t.Fatal(err)
 	}
 	if len(packages) == 0 {
-		const nothing = "No host-only browser or Docker tests needed for these changes. Every package runs in suite.\n"
+		const nothing = "No host-only browser or Docker tests needed for these changes.\n"
 		if len(f.commands) != 0 || f.log.String() != nothing {
 			f.t.Fatalf("unexpected commands %v or output %q", f.commands, f.log.String())
 		}
@@ -283,15 +279,10 @@ func TestUnknownCommittedChanges(t *testing.T) {
 			if !strings.Contains(f.log.String(), "both") || strings.Contains(f.log.String(), "./...") {
 				t.Fatalf("unexpected fallback: %s", f.log.String())
 			}
-			if err := f.check("suite"); err != nil || len(f.commands) != 1 || strings.Join(f.commands[0].args, " ") != "make test-docker" {
-				t.Fatalf("host suite: %v %v", err, f.commands)
-			}
 			f.v2()
 			f.docker = false
-			for _, mode := range []string{"host", "suite"} {
-				if err := f.check(mode); err == nil || !strings.Contains(err.Error(), "land this change with a V1 run") || len(f.commands) != 0 {
-					t.Errorf("%s with unknown paths: %v %v", mode, err, f.commands)
-				}
+			if err := f.check(); err == nil || !strings.Contains(err.Error(), "land this change with a V1 run") || len(f.commands) != 0 {
+				t.Errorf("unknown paths: %v %v", err, f.commands)
 			}
 		})
 	}
@@ -301,55 +292,14 @@ func TestRunnerRequiresDocker(t *testing.T) {
 	t.Parallel()
 	f := repo(t)
 	f.write("internal/runner/netfw/new.go", "package example")
-	if err := f.check("host"); err == nil || !strings.Contains(err.Error(), "Docker") || len(f.commands) > 0 {
+	if err := f.check(); err == nil || !strings.Contains(err.Error(), "Docker") || len(f.commands) > 0 {
 		t.Fatalf("missing Docker: %v %v", err, f.commands)
 	}
 	f.docker = true
 	f.host(runner)
 	f.v2()
 	f.docker = false
-	for _, mode := range []string{"host", "suite"} {
-		if err := f.check(mode); err == nil || !strings.Contains(err.Error(), "land this change with a V1 run") || len(f.commands) > 0 {
-			t.Fatalf("%s: %v %v", mode, err, f.commands)
-		}
-	}
-}
-
-func TestSuiteDispatch(t *testing.T) {
-	t.Parallel()
-	f := repo(t)
-	for _, host := range []string{"plain", "partial", "wrong mount", "V2 with Docker"} {
-		switch host {
-		case "partial":
-			f.env["INTELLIGENCE_RUNNER_IO"] = "/run/intelligence/sock"
-		case "wrong mount":
-			f.v2()
-			f.env["INTELLIGENCE_RUNNER_WORK"] = "/other"
-		case "V2 with Docker":
-			f.v2()
-			f.docker = true
-		}
-		err := f.check("suite")
-		if (err == nil) != f.docker || len(f.commands) != 1 || strings.Join(f.commands[0].args, " ") != "make test-docker" {
-			t.Fatalf("%s: %v %v", host, err, f.commands)
-		}
-	}
-	f.docker = false
-	f.env["TEST_DATABASE_URL"] = "unused"
-	if err := f.check("suite"); err != nil {
-		t.Fatal(err)
-	}
-	f.wantDeps()
-	if len(f.commands) != 2 {
-		t.Fatalf("unexpected suite commands: %v", f.commands)
-	}
-	c := f.commands[1]
-	if !slices.Contains(c.env, "INTELLIGENCE_TEST_PG_LOCAL=1") || strings.Join(c.args, " ") != "scripts/with-test-postgres go test -p 1 -timeout=30m -run= -skip= -list= -count=1 ./..." {
-		t.Fatalf("wrong native suite: %+v", c)
-	}
-	for _, part := range []string{"no Docker daemon", "V2 container", "no Docker build"} {
-		if !strings.Contains(f.log.String(), part) {
-			t.Fatalf("missing %q in %q", part, f.log.String())
-		}
+	if err := f.check(); err == nil || !strings.Contains(err.Error(), "land this change with a V1 run") || len(f.commands) > 0 {
+		t.Fatalf("%v %v", err, f.commands)
 	}
 }

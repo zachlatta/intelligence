@@ -5,16 +5,17 @@ Read `README.md` first.
 ## Code
 
 - Go, test-first: write the failing test, watch it fail, then make the change.
-- Before every commit, pass `make preflight`, `make test-static` and `make test-host`, in that
-  order. Changes under `internal/web` or `internal/bot` require the browser tests in `internal/web`
-  and all of `internal/web/browsertest`. Changes under `internal/runner` require its real Docker
-  tests. An unknown diff requires both groups.
-  Before pushing, pass the suite on the final commit too. For V1, run
-  `intelligence workflow checks` in the committed worktree before sign-off. It records all four
-  checks for landing, including `make test-docker`. Outside a workflow, run `make test-docker`
-  after the first three checks. V2 runs the declared checks itself. Only a V2 container without
-  Docker uses local Postgres for the full Go suite. In that case, use V1 for runner changes or
-  an unknown diff.
+- Before every commit, pass `make preflight` and the tests of what you changed. Changes under
+  `internal/web` or `internal/bot` need the browser tests in `internal/web` and all of
+  `internal/web/browsertest`; changes under `internal/runner` need its real Docker tests. `make
+  test-host` picks those by your diff, and `make test-static` type-checks, vets and runs the repo-wide
+  checks.
+- The full suite runs once more only when `main` moved, in the Factory Task's last review: `make test`,
+  or in a V1 worktree `intelligence workflow checks --test 'make test'`, which records the pass.
+  Nothing else asks for it: not the land, the push or the deploy. A V2 container without Docker uses
+  local Postgres and cannot run the runner's Docker tests: use V1 for runner changes.
+- `intelligence workflow land` runs `make preflight` on the range it pushes. A private string there
+  stops the push.
 - For an optional full native run, use `make test` (typecheck, gofmt, `go vet ./...`, `make lint` with its golangci-lint and nilaway
   wall `make lint-go`, and `go test ./...` against the warm tmpfs Postgres container, or a
   one-shot container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`). Use `make test-full` for an uncached `-count=1` run.
@@ -50,14 +51,13 @@ Read `README.md` first.
   review. Workflow worktrees run its private
   check as a commit hook (`.githooks`); elsewhere, `make hooks` installs it.
 - Keep `main` deployable: every push to `main` deploys to production.
-- The production image build runs the whole suite again in the Dockerfile's `test` stage, on
-  Alpine, where `sha256sum`, `sed`, `grep`, `tar`, `find` and the rest are BusyBox's, not GNU's, so
-  a test can pass `make test` and still fail there, and then nothing deploys. CI runs that stage
-  too. Reproduce it locally with `docker build --target test .`; builders and reviewers run it as
-  `make test-docker`, the same build under the host's full-suite lock. Do so when you change a shell
-  script a test runs or a test that depends on the host's tools. In a script a test runs, use only options GNU and BusyBox both
-  take (`make preflight` and `make lint` flag the others, with the portable form); end a line
-  that only ever runs on a GNU host with `# gnu-only: <where it runs>`.
+- The production image build runs no tests. It type-checks, checks `internal/web/dist` and compiles
+  every release binary; any of those failing means nothing deploys. CI is for information: no push,
+  land or deploy waits for it.
+- `make test-docker` (optional) runs the suite on Alpine, where `sha256sum`, `sed`, `grep`, `tar`,
+  `find` and the rest are BusyBox's, not GNU's. In a script a test runs, use only options GNU and
+  BusyBox both take (`make preflight` and `make lint` flag the others, with the portable form); end a
+  line that only ever runs on a GNU host with `# gnu-only: <where it runs>`.
 - Run Bun as `scripts/bun`, never `bun`: it is the version `.bun-version` names, fetched when the
   machine's own is another. The `make` targets do.
 - Prefer the standard library. Add a dependency only when it clearly earns its place.
@@ -84,8 +84,8 @@ All app state is readable with a read-only SQL query (`/api/sql`). So:
   rename a migration that has landed on `main`; its name is its record in `schema_migrations`.
   When merging `main`, keep both sides' migrations as they are. README's State section has the rules.
 - `db.CheckContract` checks it: every relation in the database is in `public` and readable by the
-  read-only role, and that role cannot write. It runs in the tests, in the image build (a failure
-  fails the build, so nothing deploys) and when the server starts (a failure stops the server).
+  read-only role, and that role cannot write. It runs in the tests and when the server starts (a failure
+  stops the new server, and the old one goes on).
 - A change that weakens the check or the read-only role is a blocking finding.
 
 ## What's New

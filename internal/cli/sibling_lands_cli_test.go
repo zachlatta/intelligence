@@ -252,7 +252,7 @@ func TestCLICommandsBesideTheMoves(t *testing.T) {
 	if code, out, errs := cli("checks"); code != 0 || !strings.Contains(out, "run now: test -f ours.txt passed") {
 		t.Fatalf("checks: exit %d\n%s%s", code, out, errs)
 	}
-	if b, err := os.ReadFile(record); err != nil || string(b) != head+" "+base+"\ntest -f ours.txt" {
+	if b, err := os.ReadFile(record); err != nil || string(b) != "tree "+siblingGit(t, work, "rev-parse", head+"^{tree}")+"\ntest -f ours.txt" {
 		t.Errorf("checks recorded %q (%v)", b, err)
 	}
 	if len(asked) != 0 {

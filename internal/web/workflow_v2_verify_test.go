@@ -218,7 +218,7 @@ func TestV2SelfDeployVerificationUsesTheShippedConfig(t *testing.T) {
 		Scan(&url, &policy, &timeout, &sha); err != nil {
 		t.Fatal(err)
 	}
-	if url != runner.SelfDeployURL || policy != runner.DeployReport || timeout != int((90*time.Minute)/time.Second) || sha != g.remoteGit("rev-parse", "main") {
+	if url != runner.SelfDeployURL || policy != runner.DeployReport || timeout != int((30*time.Minute)/time.Second) || sha != g.remoteGit("rev-parse", "main") {
 		t.Fatalf("verification: %s %s %ds %s", url, policy, timeout, sha)
 	}
 	var lives time.Duration
@@ -226,7 +226,7 @@ func TestV2SelfDeployVerificationUsesTheShippedConfig(t *testing.T) {
 		Scan(&lives); err != nil {
 		t.Fatal(err)
 	}
-	if lives != 2*time.Hour {
+	if lives != time.Hour {
 		t.Fatalf("the verify command lives %s", lives)
 	}
 	if msg := g.lastMessageTo(r.orch, "Landed %"); !strings.Contains(msg, "verifies the deploy") || !strings.Contains(msg, runner.SelfDeployURL) {

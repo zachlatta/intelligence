@@ -20,7 +20,6 @@ func TestInheritedGoFilters(t *testing.T) {
 		{"browser", []string{web, browsers}, false},
 		{"docker", []string{runner}, true},
 		{"both", []string{web, browsers, runner}, true},
-		{"suite", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := repo(t)
@@ -31,17 +30,7 @@ func TestInheritedGoFilters(t *testing.T) {
 			if slices.Contains(tc.packages, runner) {
 				f.write("internal/runner/base.go", "changed")
 			}
-			var tests []command
-			if tc.name == "suite" {
-				f.docker = false
-				f.v2()
-				if err := f.check("suite"); err != nil {
-					t.Fatal(err)
-				}
-				tests = f.commands[1:]
-			} else {
-				tests = f.host(tc.packages...)
-			}
+			tests := f.host(tc.packages...)
 
 			f.write("go.mod", "module example.com/fixture\n\ngo 1.23\n")
 			f.write("probe/probe_test.go", `package probe

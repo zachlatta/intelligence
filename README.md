@@ -166,9 +166,10 @@ each other. A request that waits over 250 ms for a connection is logged with the
 Before each deploy the contract is checked (`db.CheckContract`): every relation is in `public` and
 readable by the read-only role, which cannot write or bypass row-level security; every table but
 `schema_migrations` has a row-level security policy; every view is `security_invoker`; and every
-account's role is read-only and bound by row-level security. The image build runs every test
-against a throwaway Postgres, so a broken contract fails the build and nothing deploys; the server
-checks it again against production when it starts.
+account's role is read-only and bound by row-level security. The tests check it on a throwaway
+Postgres, and the server
+checks it against production when it starts: a server that finds it broken stops, and the old one
+goes on.
 
 The hierarchy is hosts > workspaces > agents:
 
@@ -4385,7 +4386,7 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   a denied, ungranted or not set up one is refused; one that opts out gets nothing; and no grant
   changes. Where the real `pdw` CLI is on `PATH` (or `INTELLIGENCE_TEST_PDW_CLI`), it also runs the
   startup command with the agents' own environment: the whole start-here (exit 0), and exit 1 with
-  `intelligence_approval_pending` or `intelligence_forbidden`; the image build's test stage has no
+  `intelligence_approval_pending` or `intelligence_forbidden`; the Dockerfile's test stage has no
   `pdw` and checks the same requests without it.
 - **Launch.** Placing it, the pool scheduler calls `Engine.LaunchContainer`, which queues the run's
   `run_container_create` on that host: the newest published runtime image, the run's repository
@@ -4530,17 +4531,16 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   ```yaml
   checks:
     - {name: preflight, run: make preflight, timeout: 10m, public: true}
-    - {name: static, run: make test-static, timeout: 15m}
-    - {name: host-tests, run: make test-host, timeout: 30m}
-    - {name: suite, run: make test-suite-gate, timeout: 60m, heavy: true}
+        - {name: test, run: make test, timeout: 60m, heavy: true}
   ```
 
   Each has a `name` (lower case, digits, `.`, `_`, `-`), a `run` command line (`sh -c`, from the
   top of the checkout), and optionally a `timeout` (default 30 minutes, at most 3 hours; all of them
   together at most 4), `heavy` (runs after the others, so a quick failure comes back first) and
   `required` (default true; an optional check's failure is only reported) and `public` (the
-  public-repository check: landing runs it again on the rebased range; this repository marks
-  `make preflight`). A top-level `rebase_recheck: disjoint` lets landing skip the recheck when
+  public-repository check: landing runs it again on the rebased range; this repository declares only
+  that one, `make preflight`). A top-level `rebase_recheck: disjoint` lets landing skip the recheck
+  when
   main's new commits touch none of the change's paths (default `always`). `smoke` and the
   top-level `deploy_` keys are for a land's deploy (Deploy verification, below). The file takes block
   or one-line `{…}` mappings of plain or quoted scalars and nothing else of YAML: unknown keys,
@@ -4687,8 +4687,10 @@ themselves (Approved changes and holds).
   with the service's real push.
 - **The lease.** The requests of a repository (the lease's key: `github.com/<owner>/<repo>` in
   lower case, or `local/<hash>/<name>` for a file repository) wait in order. In a transaction of its
-  own, holding the repository's advisory lock, the server releases a lease past its expiry (its
-  request becomes `failed`), and when none is live gives one (`repo_land_leases`, 5 hours) to the
+  own, holding the repository's advisory lock, the server ends each lease that holds nothing any more
+  (past its expiry, and then its request becomes
+  `failed`; of a release that stopped or finished; Releases, below), and when none is live gives one
+  (`repo_land_leases`, 5 hours) to the
   oldest waiting request whose run is still at that land step (others become `canceled`), queues
   `run_container_land` (`runId`, `sha`, `attested`, `requestId`, and the run container's
   `generation` and `repo` it was granted for) on its host and records a
@@ -4811,9 +4813,8 @@ it, `internal/runner/verify.go` verifies. A repository that declares none of it 
   checks), so the Intelligence repository declared it in a land of its own, once the server, the
   CLI and the V2 runners reported the release that added it and no V2 run started before it was
   still live. Its `.intelligence/gates.yaml` now names `deploy_version_url: intelligence:healthz`,
-  `deploy_timeout: 90m` (long enough for the production image build, which runs the whole suite
-  again, and its rollout; the host's verify command lives 2 hours with the margin) and
-  `deploy_on_failure: report`, beside its unchanged `preflight` and heavy `test` checks;
+  `deploy_timeout: 30m` (the production image build compiles and type-checks but runs no tests, so it
+  and its rollout fit) and `deploy_on_failure: report`, beside its `preflight` check;
   `TestThisRepositorysGatesParse` requires exactly that, and the self-deploy tests verify with
   those very lines.
 - **Waiting for the deploy.** When a land lands and its gates.yaml names a URL, the server keeps a
@@ -6350,15 +6351,19 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   (`.intelligence/gates.yaml`, or `make test` where `AGENTS.md` asks for it) passed, and compares.
   Each decision is a `land_checks` row and a `land_check` event on the run page. A failure goes back
   to the sign-off. The V2 land service makes the same comparison before its push (Land service).
-- **Tested means a pass that a program recorded.** `land` counts a commit as tested only when the
-  checkout has a recorded pass of exactly that commit, on exactly that base commit, with exactly the
-  declared commands, or when `land` has just run them itself and they passed. The approval never
-  counts. `checks` in `land_checks.detail` says which: `a recorded pass, not run again: ...` or `run
-  now: ...`.
+- **Tested means a pass that a program recorded.** `land` counts a commit as tested only when its
+  public checks have just passed on the range to push, and its other declared checks too, or have a
+  recorded pass in the checkout for exactly the same files (the commit's tree) with exactly those
+  commands. So a full run that passed is not asked for again before the push, also when the commit was
+  only reworded. The approval never counts. `checks` in `land_checks.detail` says which: `a recorded
+  pass, not run again: ...` or `run now: ...`.
+- **A repository that declares only public checks**, as this one does, needs no recorded pass: `land`
+  runs those checks and asks for no test run. Its tests are the steps' own: the builder's, and one full
+  run in the last review when the base branch moved.
 - **Run the checks before the sign-off with `intelligence workflow checks`**, in the worktree with
   everything committed, in place of the suite by hand. It is `land`'s own code and record: a pass is
   kept in the checkout's git folder, so a suite that passed does not run again at the land while the
-  base branch stays, nor after a repeated review. A run that fails, is stopped or runs out of time
+  files stay the same, nor after a repeated review. A run that fails, is stopped or runs out of time
   records nothing, and neither does one whose commit or tracked files changed while it ran.
   Every step of a V1 workflow up to and including its land step tells whoever runs the tests to run
   them so (`LandChecksRule`, added to the step's message, so saved workflows have it too): the build,
@@ -6366,7 +6371,8 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   neither do those of a workflow with no `land` step.
 - **When `land` starts the checks.** On a commit it rebased (or any that is not the approved one as it
   was) with no recorded pass, it runs them. On the approved commit with the base branch unmoved it
-  never starts them: with no recorded pass it stops, says so and names `intelligence workflow checks`.
+  never starts the declared tests: with no recorded pass it stops, says so and names `intelligence
+  workflow checks`.
   It decides nothing then: no push, no repeated review, no `land_checks` row. So on a machine that must
   not run the suite, run neither `checks` nor `land`: a base branch that moved makes `land` start it.
 - **A check that fails names what failed, and keeps its whole output.** `checks` and `land` write
@@ -6384,16 +6390,16 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   of it, is said to be so, and the check's result counts all the same. A check that passes prints
   what it did.
 - **A check's time limit includes its wait for a test slot.** The limit is its `timeout` in
-  `gates.yaml` (60 minutes for this repository's `suite`), or 45 minutes for a `make test` that
+  `gates.yaml`, or 45 minutes for a `make test` that
   `AGENTS.md` asks for and for `--test`. It starts with the command (`runCheck` in
-  `internal/runner/gates.go`), and `make test-suite-gate` waits for the host's full-suite lock inside that
+  `internal/runner/gates.go`), and a full suite waits for the host's full-suite lock inside that
   command (Test capacity). A check that runs out of time in the line has failed: `checks` records no
   pass, and `land` sends the run back to its sign-off. `make test-line` shows the line first.
 - **A pass made elsewhere does not count.** The record is one checkout's: another machine, or another
   worktree on the same one, has its own. A worker whose machine may run the suite runs `checks` there
   and lands. Where the suite must not run, it does not run it and does not push, and tells the run's
   orchestrator.
-- **A repository that declares no checks** (no required one in `gates.yaml` that is not `public`, and no
+- **A repository that declares no checks** (no required one in `gates.yaml`, and no
   `make test` in its `AGENTS.md`) needs `--test '<its normal test command>'`, on `land` or `checks`,
   which runs it on that commit. Until a command has passed or failed there, `land` refuses and
   decides nothing. A recorded pass stands when `land` is then run with no `--test`.
@@ -6695,10 +6701,16 @@ queue then stops for a person to check the deployment, as its watch cannot tell 
 The host reads that history from its own copy, `history.git` in its release directory, and fetches
 only what the branch added since. A delivered train stays
 under verification during deployment and the watch. Observation gaps restart the watch.
-A failure stops the queue and holds the lease for owner review. A successful watch closes the train and
+A failure stops the queue until the owner reviews the release. A successful watch closes the train and
 releases the lease.
 
-While a stopped release holds its lease, the server has a release host read the branch and the release's
+An ordinary land (Approved changes and holds; Land service) waits for a release only while it goes on:
+from its reservation, through its push and deploy, to the end of its watch. A release that stopped or
+finished, a lease past its expiry and the reservation of a run that ended hold nobody up: the next
+ordinary land ends such a lease and takes the branch (`endLeases`). While the queue is stopped it does
+not ask the release host either. The stopped release is still the owner's to clear.
+
+Until a stopped release is cleared, the server has a release host read the branch and the release's
 CI jobs again every three minutes, in every mode. The answers are in `repo_merge_trains.release_samples`, beside what the
 watch saw, as `now:current`, `now:contains` and `now:ci:<job>`, each with its time. `/queue` shows them, and
 calls one that is over ten minutes old or did not come not known. **Clear this release**, with a reason, is
@@ -10076,12 +10088,12 @@ follows the server both forward and back, so a rollback rolls the hosts back too
 
 ## Develop
 
-Before committing, run the first three checks below in order. Before pushing, the final commit
-must pass all four. For V1, run `intelligence workflow checks` before sign-off so landing can reuse
-the recorded pass. V2 runs the checks in a scratch checkout. Outside a workflow, finish with
-`make test-docker` on the host.
+The tests a change needs are the steps of the Factory Task: the builder's own tests, and one full run
+in the last review when `main` moved. No push, landing or deploy asks for another. Every land runs
+`make preflight` on the range it pushes, whose private strings check refuses the push.
 
-1. `make preflight` checks outgoing changes and runs `lint-go` (golangci-lint and nilaway).
+1. `make preflight` checks outgoing changes and runs `lint-go` (golangci-lint and nilaway). Run it
+   before every commit.
 2. `make test-static` runs the TypeScript check when available, gofmt, go vet and the same
    lint-tagged Go tests as `make lint`. It leaves `lint-go` to preflight.
 3. `make test-host` selects tests that need a browser or a Docker daemon. It uses the landing
@@ -10092,23 +10104,22 @@ the recorded pass. V2 runs the checks in a scratch checkout. Outside a workflow,
      The check runs the browser tests in `internal/web` by name and all of the dedicated
      `internal/web/browsertest` package. It verifies that a real driver passed in each package.
    - Changes under `internal/runner` run only its seven real Docker tests. The check requires a
-     working daemon and reports optional registry, bridge and nftables skips.
+     working daemon and reports optional registry, bridge and nftables skips. A V2 container without
+     one refuses runner changes or an unknown diff: make those with a V1 run.
    - Other changes need no host tests. If Git cannot determine the changes, both groups run.
    - When adding a driver to either mixed package, update the list in `internal/testgate/gate.go`.
      `TestHostSelectorsMatchDrivers` checks those lists against the test sources.
-4. `make test-suite-gate` runs `make test-docker` on a host, where missing Docker fails the check.
-   A V2 container also runs it if `docker info` succeeds. Without a daemon, V2 reports that it
-   cannot build the image and runs `go test -count=1 ./...` with local Postgres 18. In that
-   container both checks refuse runner changes or an unknown diff. Land those with a V1 run.
+4. `make test` is the full run. In a V1 worktree, `intelligence workflow checks --test 'make test'`
+   records its pass. In a V2 container without Docker it uses local Postgres 18.
 
-The full native suite remains available for local development.
+
 
 ```sh
 make test       # typecheck, gofmt, go vet, make lint, cached go test against warm Postgres
 make test-full  # same as make test with -count=1 (uncached full run)
 make lint       # repo-wide walk checks (hygiene, doc comments, clock formatting, dbtest rules), then lint-go
 make lint-go    # the Go strictness wall: golangci-lint (.golangci.yml) and nilaway
-make test-docker # docker build --target test .: the image build's test stage (Alpine, BusyBox tools)
+make test-docker # optional: docker build --target test ., the suite on Alpine with BusyBox tools
 make base-images # pinned and upstream base image digests, and BusyBox in postgres:18-alpine
 make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
 ```
@@ -10118,8 +10129,8 @@ under one capacity lease, with one package per two CPUs up to twelve packages. B
 Both jobs share one `node_modules/.installed` prerequisite
 (`scripts/bun install --frozen-lockfile --ignore-scripts`), so `happy-dom` and TypeScript are installed once
 before either starts and a failed install stops the suite before either runs. `INTELLIGENCE_NO_BUN=1`
-leaves out type-checking and the browser script tests on a machine that cannot have Bun; CI and the
-image build require them.
+leaves out type-checking and the browser script tests on a machine that cannot have Bun; the image
+build requires the type check.
 The `test-go` target starts long packages first and includes every package matched by `./...`.
 
 CI runs the Go suite in 4 jobs, each with its own shard: `cmd/testshard 2/4 go test ... ./...` runs
@@ -10170,27 +10181,25 @@ token renewal, restore, model quota, the gate, the land and every way a run ends
 this host's own containers, networks, runner configuration and run fence are unchanged.
 `INTELLIGENCE_V2_REHEARSAL_BINARY` runs an older runner binary in the containers instead.
 
-The image build runs the suite again in the Dockerfile's `test` stage, on Alpine, where
-`sha256sum`, `sed`, `grep`, `tar`, `find` and the other tools are BusyBox's, not GNU's. A test that
-runs a shell script can pass on a GNU host and fail there, and then no image is built and nothing
-deploys. CI runs that stage too (`docker build --target test .`, which `make test-docker`
-runs under the host's full-suite lock), so such a failure fails the branch. CI runs it in 3 jobs, each
-with one shard of the tests (`--build-arg TEST_SHARD=2/3`) and no image to export. Without that
-argument, as in production, a build runs every test; with it, a build never makes `/tests-passed`,
-which the image needs (`TestOnlyTheWholeSuiteMakesTheImage`). The stage bind-mounts
-the Go toolchain, the module cache and the source, each from a stage of its own (`go`, `modules`,
-`source`), rather than copying them. Its throwaway Postgres is tuned like
+The production image build runs no tests. Its `typecheck` stage type-checks the browser scripts and
+checks that `internal/web/dist` is what they build; its `build` stage compiles every release binary (the
+hosts' four, and the image's own, a copy of one of them). Any of them that fails leaves no image, so
+nothing deploys (`TestImageBuildRunsNoTests`, `TestImageBuildCompilesEveryReleaseBinary`). The Go build
+cache outlives the build (a BuildKit cache mount, `intelligence-gocache`), so a build recompiles only
+what changed.
+
+`make test-docker` is optional. It builds the Dockerfile's `test` stage, which no image is made from:
+the whole Go suite on Alpine, where `sha256sum`, `sed`, `grep`, `tar`, `find` and the other tools are
+BusyBox's, not GNU's, with the browser script tests (stage `web-test`) and the image build's own two
+stages beside it. A test that runs a shell script can pass on a GNU host and fail there. CI runs it in 3
+jobs, each with one shard of the tests (`--build-arg TEST_SHARD=2/3`) and no image to export. The stages
+bind-mount the Go toolchain, the module cache and the source, each from a stage of its own (`go`,
+`modules`, `source`), rather than copying them. Its throwaway Postgres is tuned like
 `scripts/with-test-postgres`'s (data on a tmpfs mount, durability off;
 `TestDockerTestStagePostgresIsTunedLikeMakeTest` keeps the two in step) and allocates with jemalloc
 (musl's malloc cost it about a third more CPU). `go test` lists the slowest packages before `./...`,
-since it starts a package's tests only once every package before it on its command line is built.
-The stage also builds the release binaries, in the background at `nice -n 19` so they take only
-the CPU the tests leave, and the image takes them from it. The tests compile with `-trimpath`, as
-the release binaries do, so the linux/amd64 build reuses their packages. The tests and the builds share a Go
-build cache that outlives the build (a BuildKit cache mount, `intelligence-gocache`), so a build
-recompiles only what changed while `-count=1` still runs every test. The type check runs beside
-them, and the stage takes its result after the tests. The stage prints how much of its tmpfs
-Postgres used. `make lint`'s
+since it starts a package's tests only once every package before it on its command line is built. The
+stage prints how much of its tmpfs Postgres used. `make lint`'s
 `TestScriptsUnderTestUseNoGNUOnlyOptions` reads every shell script a Go test names (a string
 literal that is its path from the test's directory or the repository's top level) and fails on an
 option BusyBox rejects; `make preflight`'s `busybox` check flags the same on the lines a branch adds,
@@ -10203,8 +10212,8 @@ re-checks it wherever the tools are BusyBox, which includes the test stage.
 (`postgres:18-alpine@sha256:…`), and `TestDockerfilesPinBaseImagesByDigest` fails on one that does
 not (a stage name, `scratch`, or a build argument pinned in `deploy/devbox/versions.env` is fine).
 A floating tag let upstream change the build with no commit: on 2026-12-08 `postgres:18-alpine`
-moved to BusyBox 1.38, which accepts `ls -q` and `cut --output-delimiter`, and every deploy failed
-in the test stage until the option table was fixed. To bump, run `make base-images`
+moved to BusyBox 1.38, which accepts `ls -q` and `cut --output-delimiter`, and the test stage, which
+every deploy then ran, failed until the option table was fixed. To bump, run `make base-images`
 (`scripts/base-images`): it prints each image's pinned and current upstream digest (the
 multi-arch index, so amd64 and arm64 builds both resolve) and the BusyBox version in the pinned and
 upstream `postgres:18-alpine`. Put the new digests in the Dockerfile, run
@@ -10219,7 +10228,9 @@ holds there; it gates no push and no deploy, so a red run is the signal to bump.
 suite, with the formal state-machine models), `lint` (gofmt, `go vet`, the repo-wide checks and the
 strictness wall), `web` (type check, bundle check, browser script tests), `docker-test` (the image
 build's test stage) and `secrets` (gitleaks). Together they are what `make test` runs, and more, with
-no step in two jobs; `TestCIRunsEachCheckOnce` keeps it so.
+no step in two jobs; `TestCIRunsEachCheckOnce` keeps it so. The jobs are for information: no ordinary
+land, push or deploy waits for them. A release of the merge queue still reads them
+(`.intelligence/release.json`, Releases).
 
 Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get an isolated
 migrated database and read-only role (`internal/dbtest`) on the server in `TEST_DATABASE_URL`,
@@ -10281,7 +10292,7 @@ the disk.
 Repo-wide file walks (hygiene scans, tracked/outgoing agent-output checks, doc-comment checks,
 server clock-formatting checks, and `dbtest`'s template/parallel checks) live behind the `lint`
 build tag so editing one package does not bust unrelated packages in `go test ./...`. `make test`
-and CI run them via `make lint` (`LINT_TESTS`). The Docker image build runs
+and CI run them via `make lint` (`LINT_TESTS`), and the Dockerfile's test stage runs
 `go test -tags=lint -count=1 ./...`. `make test` skips `make lint`, the
 type check and gofmt + `go vet` when their inputs' bytes match a run that passed
 (`scripts/skip-unchanged`, keyed in the Git directory); `make test-full` and CI always run them.
@@ -10378,8 +10389,8 @@ templates hold no inline scripts, so no test reads a script out of a template.
 Run it from the repo root: `bunfig.toml` there loads React DOM with a page present before any test file,
 so the tests pass in whatever order the files run.
 The Go tests that cover the same behaviour call them with `runBunTest`, which skips only when
-`INTELLIGENCE_NO_BUN` is set. The image build runs them in its `typecheck` stage and sets it in its
-Go test stage, which needs no Bun or Node. No Go test evaluates a browser
+`INTELLIGENCE_NO_BUN` is set. The Dockerfile's test stage sets it, needs no Bun or Node, and takes
+them from its `web-test` stage. The image build does not run them. No Go test evaluates a browser
 script under Node; `internal/hygiene` fails if one does. (The opt-in Playwright checks, run only
 when a script such as `WORKFLOW_MAP_SCRIPT` is set, still drive a real browser through Node.)
 
@@ -10387,7 +10398,7 @@ when a script such as `WORKFLOW_MAP_SCRIPT` is set, still drive a real browser t
 (`scripts/bun install --frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`) when it
 is missing or old. `make test` and `make test-full` install it once before either `test-go` or
 `test-checks` starts. CI and the image build always type-check: CI in its `web` job, and the image
-build in a `typecheck` stage that the test stage needs, so a type error fails the build and nothing
+build in a `typecheck` stage that the image needs, so a type error fails the build and nothing
 deploys.
 
 **Supply chain.** The repository is public, so the toolchain is pinned end to end:
@@ -10410,7 +10421,7 @@ deploys.
 
 This repository is public. Three gates keep private details out of it:
 
-- `internal/hygiene` (in `make test-static`, `make test`, CI and the image build) fails on any file that holds a
+- `internal/hygiene` (in `make test-static`, `make test` and CI) fails on any file that holds a
   private or tailnet address, a tailnet name, a home-directory path, an email outside `example.com`,
   a private key or a token. Tests use `192.0.2.0/24`, `/home/someone` and `someone@example.com`.
 - `internal/hygiene` also fails when Git tracks agent output or data: anything under `work/`,
@@ -10418,7 +10429,8 @@ This repository is public. Three gates keep private details out of it:
   DuckDB, SQLite or JSON Lines file. Reports and their data are delivered privately, never committed
   here. It also fails when a commit not yet on `origin/main`, a merge included, adds such a file, even if a later
   commit deletes it, since the push would publish it. It needs `.git`, so it runs in `make test-static`,
-  `make test` and CI. The image build has no `.git`. The outgoing check needs an `origin/main` ref.
+  `make test` and CI. The Dockerfile's test stage has no `.git`. The outgoing check needs an
+  `origin/main` ref.
 - CI runs gitleaks over every commit on every push and pull request.
 
 On GitHub, `main` cannot be force-pushed or deleted, secret scanning with push protection is on,
@@ -10470,7 +10482,7 @@ that ref. The commit hooks never fetch.
   `package.json` or `bun.lock` changes, `scripts/bun scripts/build-web.mjs --check` passes. It fails
   when the pinned Bun cannot be fetched, since nothing then says whether the bundles are stale.
 - **busybox**: the lines the branch adds (committed, uncommitted or in a new file) to a shell
-  script that a Go test names use no GNU-only option that BusyBox, the image build's test stage's
+  script that a Go test names use no GNU-only option that BusyBox, the Dockerfile's test stage's
   toolset, rejects: `sha256sum -c --quiet`, `grep -P`, `sed -z`, `xargs -d`, `find -printf`,
   `tar --sort` and the rest of `internal/preflight/busybox_table.go`, and `date -d` with a relative
   time. Each problem names the test that runs the script and the portable form (for `--quiet`,
@@ -11277,7 +11289,7 @@ that still holds the files; the server cannot recover them from a path alone.
 ## Test capacity
 
 One full test suite runs at a time on a host, and the run that is next to land goes first.
-`make test`, `make test-full`, `make test-docker` and `make test-suite-gate` take the lock themselves
+`make test`, `make test-full` and `make test-docker` take the lock themselves
 (`scripts/with-test-capacity`, `internal/testcapacity`), for the whole suite, `go vet`, `make lint`
 and Postgres included, so nobody has to remember a `flock` and nobody should add one.
 
@@ -11777,8 +11789,8 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
 ## Deploy
 
 - Server: Coolify builds the `Dockerfile` (with the commit as `SOURCE_COMMIT`) and redeploys on
-  every push to `main`. The test stage is the build: the tests, with the release binaries building
-  beside them at idle priority, reuse the Go build cache of earlier builds (cold again after the
+  every push to `main`. The build type-checks, checks the bundles and compiles the release binaries, and runs
+  no tests; it reuses the Go build cache of earlier builds (cold again after the
   builder cache is pruned; a `go.mod` change downloads the modules again). On SIGTERM the server ends its
   long-lived streams (browsers' event streams, hosts' WebSocket streams; `internal/streams`) and
   waits only for ordinary requests, and up to 5 seconds for a devbox being provisioned to be handed

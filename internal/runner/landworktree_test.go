@@ -128,28 +128,81 @@ func TestLandWorktreeLeavesTheCheckoutAlone(t *testing.T) {
 	}
 }
 
-// A check of what is published, or one that may fail, is not the repository's tests.
-func TestLandWorktreeWantsTestsBesideAPublicCheck(t *testing.T) {
+// A repository that declares only its public check asks a land for no test run. That check runs on every
+// range that is pushed, also of the approved commit on a base that has not moved.
+func TestLandWorktreeWantsNoTestsBesideAPublicCheck(t *testing.T) {
 	t.Parallel()
-	for name, checks := range map[string]string{
-		"public":   "checks:\n  - {name: private, run: 'true', public: true}\n",
-		"optional": "checks:\n  - {name: slow, run: 'true', required: false}\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			g := newLandRig(t, checks)
-			approved := g.commit(g.clone, "ours", map[string]string{"ours.txt": "ours\n"})
-			land := func(test string) (LandCheck, error) {
-				return LandWorktree(context.Background(), g.env(), g.clone, test, LandApproval{Sha: approved}, io.Discard)
-			}
-			if c, err := land(""); !errors.Is(err, ErrTestsNotRun) || c.Tested {
-				t.Fatalf("with no tests: %+v %v", c, err)
-			}
-			c, err := land("test -f ours.txt")
-			if err != nil || !c.Tested || c.Checks != "run now: true, test -f ours.txt passed" {
-				t.Fatalf("with its tests: %+v %v", c, err)
-			}
-		})
+	const gates = "checks:\n  - {name: private, run: 'echo \"$INTELLIGENCE_LAND_RANGE\" >> \"$(git rev-parse --git-dir)/ranges\"; ! git grep -q PRIVATE HEAD -- leak.txt', public: true}\n"
+	g := newLandRig(t, gates)
+	approved := g.commit(g.clone, "ours", map[string]string{"ours.txt": "ours\n"})
+	land := func() LandCheck {
+		t.Helper()
+		c, err := LandWorktree(t.Context(), g.env(), g.clone, "", LandApproval{Sha: approved}, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	var want string
+	for range 2 {
+		c := land()
+		if !c.Tested || !strings.HasPrefix(c.Checks, "run now: ") {
+			t.Fatalf("%+v", c)
+		}
+		wantVerdict(t, c, LandRuleLand)
+		want += c.Base + ".." + c.Head + "\n"
+	}
+	g.moveMain("main", map[string]string{"theirs.txt": "theirs\n"})
+	c := land()
+	want += c.Base + ".." + c.Head + "\n"
+	if got, err := os.ReadFile(filepath.Join(g.clone, ".git", "ranges")); err != nil || string(got) != want || !c.Tested {
+		t.Fatalf("the public check read %q, want %q (%v)", got, want, err)
+	}
+	approved = g.commit(g.clone, "leak", map[string]string{"leak.txt": "PRIVATE\n"})
+	c = land()
+	if c.Tested {
+		t.Error("a private string passed")
+	}
+	wantVerdict(t, c, LandRuleSignoff, "private")
+}
+
+// The public check runs also where the tests' pass is recorded, and a pass of it is none of theirs.
+func TestLandWorktreeRunsThePublicCheckBesideARecordedPass(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, tallyGates+"  - {name: private, run: 'test ! -e LEAK', public: true}\n")
+	g.commit(g.clone, "ours", map[string]string{"ours.txt": "ours\n"})
+	if c, err := g.checks(t.Context(), ""); err != nil || !c.Tested {
+		t.Fatalf("checks: %+v %v", c, err)
+	}
+	// The same files in another commit: a full run that passed is not asked for again.
+	gitT(t, g.clone, "commit", "-q", "--amend", "-m", "ours, in other words")
+	approved := gitT(t, g.clone, "rev-parse", "HEAD")
+	c, err := g.worktree(approved)
+	if err != nil || !c.Tested || g.tally() != 1 || !strings.HasPrefix(c.Checks, "a recorded pass, not run again: ") || !strings.HasSuffix(c.Checks, "run now: test ! -e LEAK passed") {
+		t.Fatalf("land after %d runs: %+v %v", g.tally(), c, err)
+	}
+	approved = g.commit(g.clone, "leak", map[string]string{"LEAK": "x\n"})
+	if c, err := g.checks(t.Context(), ""); err != nil || c.Tested || !strings.Contains(c.Failed, "private") {
+		t.Fatalf("checks with a leak: %+v %v", c, err)
+	}
+	if _, err := g.worktree(approved); !errors.Is(err, ErrTestsNotRun) {
+		t.Fatalf("a failed public check left a recorded pass: %v", err)
+	}
+}
+
+// Where every declared check may fail, nothing says that the tests passed.
+func TestLandWorktreeWantsTestsBesideAnOptionalCheck(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, "checks:\n  - {name: slow, run: 'true', required: false}\n")
+	approved := g.commit(g.clone, "ours", map[string]string{"ours.txt": "ours\n"})
+	land := func(test string) (LandCheck, error) {
+		return LandWorktree(t.Context(), g.env(), g.clone, test, LandApproval{Sha: approved}, io.Discard)
+	}
+	if c, err := land(""); !errors.Is(err, ErrTestsNotRun) || c.Tested {
+		t.Fatalf("with no tests: %+v %v", c, err)
+	}
+	if c, err := land("test -f ours.txt"); err != nil || !c.Tested || c.Checks != "run now: true, test -f ours.txt passed" {
+		t.Fatalf("with its tests: %+v %v", c, err)
 	}
 }
 

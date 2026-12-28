@@ -33,57 +33,51 @@ func TestEveryPackageIsInOneShard(t *testing.T) {
 		pkgs = append(pkgs, module+"/"+p)
 	}
 	for total := 1; total <= 12; total++ {
-		for _, first := range []int{0, 160, 5000} {
-			seen := map[string]int{}
-			for i := 1; i <= total; i++ {
-				for _, p := range packagesFor(shard{i, total}, module, pkgs, first) {
-					seen[p]++
-				}
+		seen := map[string]int{}
+		for i := 1; i <= total; i++ {
+			for _, p := range packagesFor(shard{i, total}, module, pkgs) {
+				seen[p]++
 			}
-			for _, p := range pkgs {
-				want := 1
-				if slices.Contains(split, strings.TrimPrefix(p, module+"/")) {
-					want = total
-				}
-				if seen[p] != want {
-					t.Errorf("%d shards, first %d: %s is in %d, want %d", total, first, p, seen[p], want)
-				}
+		}
+		for _, p := range pkgs {
+			want := 1
+			if slices.Contains(split, strings.TrimPrefix(p, module+"/")) {
+				want = total
 			}
-			if len(seen) != len(pkgs) {
-				t.Errorf("%d shards: %d packages, want %d", total, len(seen), len(pkgs))
+			if seen[p] != want {
+				t.Errorf("%d shards: %s is in %d, want %d", total, p, seen[p], want)
 			}
+		}
+		if len(seen) != len(pkgs) {
+			t.Errorf("%d shards: %d packages, want %d", total, len(seen), len(pkgs))
 		}
 	}
 }
 
-// The slowest packages come first (go test starts them in this order), and other work the first
-// shard has goes with fewer packages.
+// The slowest packages come first (go test starts them in this order).
 func TestPackagesAreSlowestFirstAndBalanced(t *testing.T) {
 	t.Parallel()
 	var pkgs []string
 	for p := range weights {
 		pkgs = append(pkgs, "example.com/app/"+p)
 	}
-	load := func(i, first int) (sum int) {
-		for _, p := range packagesFor(shard{i, 4}, "example.com/app", pkgs, first) {
+	load := func(i int) (sum int) {
+		for _, p := range packagesFor(shard{i, 4}, "example.com/app", pkgs) {
 			if dir := strings.TrimPrefix(p, "example.com/app/"); !slices.Contains(split, dir) {
 				sum += weights[dir]
 			}
 		}
 		return sum
 	}
-	if got := packagesFor(shard{1, 4}, "example.com/app", pkgs, 0); got[0] != "example.com/app/internal/web" {
+	if got := packagesFor(shard{1, 4}, "example.com/app", pkgs); got[0] != "example.com/app/internal/web" {
 		t.Errorf("the slowest package is not first: %v", got)
 	}
-	low, high := load(1, 0), load(1, 0)
+	low, high := load(1), load(1)
 	for i := 2; i <= 4; i++ {
-		low, high = min(low, load(i, 0)), max(high, load(i, 0))
+		low, high = min(low, load(i)), max(high, load(i))
 	}
 	if high-low > 20 {
 		t.Errorf("the shards' whole packages take from %d to %d", low, high)
-	}
-	if load(1, 60) >= load(1, 0) {
-		t.Errorf("a first shard with other work has packages worth %d, without it %d", load(1, 60), load(1, 0))
 	}
 }
 

@@ -14,13 +14,13 @@ import (
 
 // The busybox check.
 //
-// The Docker image's test stage runs `go test ./...` on Alpine, where sha256sum, sed, grep, tar,
+// The Dockerfile's test stage runs `go test ./...` on Alpine, where sha256sum, sed, grep, tar,
 // find and the rest are BusyBox's, not GNU's. CI on a GNU host passes a script that uses a
-// GNU-only option, and the image build then fails, so nothing deploys. This check reads the lines
+// GNU-only option, and make test-docker then fails. This check reads the lines
 // a branch adds to shell scripts that a Go test names, and flags each option BusyBox rejects
 // (busyboxMissing, measured against both), with the portable form.
 
-// testStageCommand reproduces the image build's test stage anywhere Docker runs.
+// testStageCommand runs the Dockerfile's test stage anywhere Docker runs.
 const testStageCommand = "docker build --target test ."
 
 // gnuOnlyMarker on a line says it never runs under a test (it runs on a GNU host only).
@@ -85,8 +85,8 @@ func checkBusyBox(g gitRunner, o Options, mergeBase string, changed []string) (R
 				continue
 			}
 			res.Problems = append(res.Problems, Problem{Check: CheckBusyBox, Where: fmt.Sprintf("%s:%d", p, f.line),
-				Reason: fmt.Sprintf("`%s`: %s. The Docker image's test stage runs the tests on Alpine, "+
-					"whose %s is BusyBox's, and %s runs this script, so the image build fails and nothing deploys, "+
+				Reason: fmt.Sprintf("`%s`: %s. The Dockerfile's test stage runs the tests on Alpine, "+
+					"whose %s is BusyBox's, and %s runs this script, so that stage fails, "+
 					"though CI on GNU tools passes", f.what, f.why, f.cmd, test),
 				Fix: f.fix + " Check it in the test stage with `" + testStageCommand + "`. If the line never runs under a test " +
 					"(it runs on a GNU host only), end it with `# gnu-only: <where it runs>`."})

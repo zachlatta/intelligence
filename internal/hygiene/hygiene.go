@@ -1,6 +1,6 @@
 // Package hygiene checks that the repository's files carry nothing private: the repository is
 // public, so a private address, tailnet name, home-directory path, personal email or credential
-// in any file is published. Its test runs in `make test`, CI and the image build.
+// in any file is published. Its test runs in `make test` and CI.
 package hygiene
 
 import (

@@ -36,7 +36,7 @@ func TestRepositoryIsClean(t *testing.T) {
 }
 
 // Agent output is not the repository's to publish: a tracked work/ or scratch folder, or a data
-// file, would put reports, metrics or exports on a public GitHub. The image build
+// file, would put reports, metrics or exports on a public GitHub. The Dockerfile's test stage
 // has no .git (.dockerignore), so this check runs in make test and CI.
 func TestRepositoryTracksNoAgentOutput(t *testing.T) {
 	t.Parallel()
@@ -45,7 +45,7 @@ func TestRepositoryTracksNoAgentOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
-		t.Skip("no .git here (the image build): CI and make test run this check")
+		t.Skip("no .git here (the Dockerfile's test stage): CI and make test run this check")
 	}
 	tracked, err := TrackedOutput(root)
 	if err != nil {

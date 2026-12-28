@@ -3,7 +3,9 @@
 package hygiene
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -21,11 +23,11 @@ func dockerStage(t *testing.T, name string) string {
 	return m[1]
 }
 
-// The image build's test stage runs the whole suite against a throwaway Postgres, and that
+// The Dockerfile's test stage runs the whole suite against a throwaway Postgres, and that
 // Postgres is as fast as the one make test uses: its data on tmpfs, durability off, with every
 // setting scripts/with-test-postgres gives its container, max_connections with them (a fast
 // Postgres lets more packages overlap, and 500 ran out). Before, each test's CREATE DATABASE
-// forced a checkpoint and fsync on overlayfs, and the stage took 7-10 minutes of every deploy.
+// forced a checkpoint and fsync on overlayfs, and the stage took 7-10 minutes.
 // Nothing here touches production's Postgres.
 func TestDockerTestStagePostgresIsTunedLikeMakeTest(t *testing.T) {
 	t.Parallel()
@@ -72,49 +74,21 @@ func TestDockerTestStagePostgresAllocatesWithJemalloc(t *testing.T) {
 	}
 }
 
-// The test stage reads the toolchain, the module cache and the source through bind mounts, not
-// copies: copying them took about 5 s of every deploy before any test ran. Each comes from a stage
-// of its own (go, modules, source): BuildKit checksums what a RUN mounts, and mounting the
-// toolchain and module cache from the stage that holds the source checksummed them again on every
-// commit, about 30 s.
-func TestDockerTestStageMountsTheSource(t *testing.T) {
+// The build and test stages read the module cache and the source through bind mounts, not copies, and
+// the test stage the toolchain too: copying them took about 5 s of every build. Each comes from a stage
+// of its own (go, modules, source): BuildKit checksums what a RUN mounts, and mounting the module cache
+// from the stage that holds the source checksummed it again on every commit, about 30 s.
+func TestDockerStagesMountTheSource(t *testing.T) {
 	t.Parallel()
-	stage := dockerStage(t, "test")
-	if strings.Contains(stage, "COPY --from=") && !strings.Contains(stage, "COPY --from=typecheck") {
-		t.Error("the test stage copies from another stage; bind-mount it (RUN --mount=type=bind,from=...)")
-	}
-	for stageName, dir := range map[string]string{"go": "/usr/local/go", "modules": "/go/pkg/mod", "source": "/src"} {
-		mount := `--mount=type=bind,from=` + stageName + `,source=` + regexp.QuoteMeta(dir) + `,target=` + regexp.QuoteMeta(dir) + `\b`
-		if !regexp.MustCompile(mount).MatchString(stage) {
-			t.Errorf("the test stage does not bind-mount %s from the %s stage", dir, stageName)
+	dirs := map[string]string{"go": "/usr/local/go", "modules": "/go/pkg/mod", "source": "/src"}
+	for name, from := range map[string][]string{"build": {"modules", "source"}, "test": {"go", "modules", "source"}} {
+		stage := dockerStage(t, name)
+		for _, f := range from {
+			dir := regexp.QuoteMeta(dirs[f])
+			if !regexp.MustCompile(`--mount=type=bind,from=` + f + `,source=` + dir + `,target=` + dir + `\b`).MatchString(stage) {
+				t.Errorf("the %s stage does not bind-mount %s from the %s stage", name, dirs[f], f)
+			}
 		}
-	}
-}
-
-// The typecheck stage runs the browser tests with bunfig.toml, whose preload loads React with a page
-// present. Without it they still run, and pass or fail by the order the files are listed in.
-func TestDockerBrowserTestsGetTheirPreload(t *testing.T) {
-	t.Parallel()
-	stage := dockerStage(t, "typecheck")
-	config := regexp.MustCompile(`(?m)^COPY [^\n]*\bbunfig\.toml\b`).FindStringIndex(stage)
-	tests := strings.Index(stage, "bun test ")
-	if config == nil || tests < config[0] {
-		t.Error("the typecheck stage does not copy bunfig.toml before it runs bun test")
-	}
-}
-
-// The type check gates the test stage, and so the image, but runs beside the Go tests rather than
-// before them: the stage takes its marker after the tests' RUN.
-func TestDockerTypeCheckRunsBesideTheTests(t *testing.T) {
-	t.Parallel()
-	stage := dockerStage(t, "test")
-	tests := strings.Index(stage, "go test ")
-	marker := strings.Index(stage, "COPY --from=typecheck /typecheck-passed")
-	if tests < 0 || marker < 0 {
-		t.Fatal("the test stage lacks its go test RUN or the type check's marker")
-	}
-	if marker < tests {
-		t.Error("the test stage waits for the type check before its tests start; take the marker after the tests' RUN")
 	}
 }
 
@@ -146,64 +120,125 @@ func TestDockerTestStageRunsTheSlowestPackagesFirst(t *testing.T) {
 	}
 }
 
-// The release binaries build in the test stage, beside the tests and at the lowest CPU priority
-// (nice -n 19), into the Go build cache that outlives the build. A separate stage ran in its own
-// cgroup and took half the CPU while the tests were compiling; at idle priority the builds use what
-// the tests leave. Each build is waited for by its PID under set -e, so a failed one fails the
-// build, and the image takes them from the test stage.
-func TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests(t *testing.T) {
+// imageStages is the text of the final stage and of every stage it needs, by name ("" the final one):
+// what the production image build runs, since BuildKit skips the others.
+func imageStages(dockerfile string) map[string]string {
+	all := map[string]string{}
+	last := ""
+	for _, part := range regexp.MustCompile(`(?m)^FROM `).Split(dockerfile, -1)[1:] {
+		first, _, _ := strings.Cut(part, "\n")
+		name := ""
+		if f := strings.Fields(first); len(f) == 3 {
+			name = f[2]
+		}
+		all[name], last = part, name
+	}
+	need := map[string]string{}
+	for next := []string{last}; len(next) > 0; next = next[1:] {
+		text, ok := all[next[0]]
+		if _, seen := need[next[0]]; seen || !ok {
+			continue
+		}
+		need[next[0]] = text
+		next = append(next, strings.Fields(text)[0])
+		for _, m := range regexp.MustCompile(`(?:--|,)from=([\w-]+)`).FindAllStringSubmatch(text, -1) {
+			next = append(next, m[1])
+		}
+	}
+	return need
+}
+
+// imageBuildProblems says what the production image build runs that it should not, or lets through.
+func imageBuildProblems(dockerfile string) []string {
+	var problems []string
+	code := regexp.MustCompile(`(?m)^\s*#.*\n`).ReplaceAllString(dockerfile, "")
+	stages := imageStages(code)
+	for name, text := range stages {
+		if m := regexp.MustCompile(`go test|bun test|initdb|pg_ctl|testshard`).FindString(text); m != "" {
+			problems = append(problems, "stage "+name+" runs "+m)
+		}
+	}
+	for name, want := range map[string][]string{
+		"typecheck": {"RUN bun scripts/typecheck.mjs && bun scripts/build-web.mjs --check && touch /typecheck-passed\n"},
+		"build":     {"set -eu;", "for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do", "go build -trimpath"},
+		"":          {"COPY --from=typecheck /typecheck-passed ", "COPY --from=build /out/host ", "COPY --from=build /out/intelligence "},
+	} {
+		for _, w := range want {
+			if !strings.Contains(joinLines(stages[name])+"\n", w) {
+				problems = append(problems, fmt.Sprintf("stage %q lacks %q", name, w))
+			}
+		}
+	}
+	return problems
+}
+
+// The production image build type-checks the browser scripts, checks the built web files and compiles
+// every release binary, and any of them that fails leaves no image. It runs no tests.
+func TestImageBuildRunsNoTests(t *testing.T) {
 	t.Parallel()
-	stage := dockerStage(t, "test")
-	if !regexp.MustCompile(`RUN [^\n]*--mount=type=cache,id=intelligence-gocache,target=/root/\.cache/go-build\b`).MatchString(joinLines(stage)) {
-		t.Error("the test stage's RUN does not mount the shared Go build cache")
-	}
-	if !strings.Contains(stage, "GOCACHE=/root/.cache/go-build") {
-		t.Error("the test stage does not set GOCACHE to the mounted cache")
-	}
-	if !strings.Contains(stage, "set -eu") {
-		t.Error("the test stage's RUN does not set -eu")
-	}
-	if !regexp.MustCompile(`nice -n 19 go build [^\n]*&`).MatchString(stage) {
-		t.Error("the test stage does not start the release builds in the background at nice -n 19")
-	}
-	if !regexp.MustCompile(`wait "?\$pid"?`).MatchString(stage) {
-		t.Error("the test stage does not wait for each build by its PID, so a failed one would not fail the build")
-	}
 	dockerfile := readDockerfile(t)
-	if regexp.MustCompile(`(?m)^FROM \S+ AS build$`).MatchString(dockerfile) {
-		t.Error("the Dockerfile still has a separate build stage")
+	for _, p := range imageBuildProblems(dockerfile) {
+		t.Error(p)
 	}
-	final := dockerfile[strings.LastIndex(dockerfile, "\nFROM "):]
-	for _, want := range []string{"COPY --from=test /out/host ", "COPY --from=test /out/intelligence "} {
-		if !strings.Contains(final, want) {
-			t.Errorf("the image does not take its binaries from the test stage (%s)", want)
+	for name, change := range map[string][2]string{
+		"the image from the test stage": {"COPY --from=build /out/host ", "COPY --from=test /out/host "},
+		"browser tests in the check":    {"build-web.mjs --check && ", "build-web.mjs --check && bun test internal/web/ts && "},
+		"no type check":                 {"bun scripts/typecheck.mjs && ", ""},
+		"no check of the bundles":       {"bun scripts/build-web.mjs --check && ", ""},
+		"a type check nothing needs":    {"COPY --from=typecheck /typecheck-passed ", "# COPY --from=typecheck /typecheck-passed "},
+		"a platform left out":           {" darwin/arm64;", ";"},
+		"a failed compile let through":  {"    set -eu; \\\n    mkdir -p /out/host", "    mkdir -p /out/host"},
+	} {
+		if broken := strings.Replace(dockerfile, change[0], change[1], 1); broken == dockerfile {
+			t.Errorf("%s: the Dockerfile has no %q to break", name, change[0])
+		} else if len(imageBuildProblems(broken)) == 0 {
+			t.Errorf("%s: no problem found", name)
 		}
 	}
 }
 
-// The tests compile with -trimpath, as the release binaries do (and as make test does), so the
-// linux/amd64 release build reuses the packages the tests compiled: cold, it took about 2
-// CPU-seconds after them instead of about 106.
-func TestDockerTestsCompileLikeTheReleaseBinaries(t *testing.T) {
+// The build stage's script stops at the first binary that does not compile. The image's own binary is
+// the host binary for its platform, built once.
+func TestImageBuildCompilesEveryReleaseBinary(t *testing.T) {
 	t.Parallel()
-	stage := joinLines(dockerStage(t, "test"))
-	if !regexp.MustCompile(`go test -tags=lint -count=1 (?:-\S+ )*-trimpath `).MatchString(stage) {
-		t.Error("the test stage's go test does not compile with -trimpath, so the release build compiles every package again")
+	stage := dockerStage(t, "build")
+	if !strings.Contains(stage, "--mount=type=cache,id=intelligence-gocache,target=/root/.cache/go-build ") || !strings.Contains(stage, "GOCACHE=/root/.cache/go-build") {
+		t.Error("the build stage does not keep Go's build cache from one build to the next")
 	}
-	if !regexp.MustCompile(`go build -trimpath `).MatchString(stage) {
-		t.Error("the release builds do not compile with -trimpath")
+	_, script, ok := strings.Cut(stage, "    set -eu;")
+	if !ok {
+		t.Fatal("the build stage's RUN has no set -eu")
 	}
-}
-
-// The linux/amd64 host binary and the image's own are the same build: it runs once.
-func TestDockerReleaseBuildsLinuxAmd64Once(t *testing.T) {
-	t.Parallel()
-	stage := dockerStage(t, "test")
-	if n := len(regexp.MustCompile(`go build `).FindAllString(stage, -1)); n != 1 {
-		t.Errorf("the test stage has %d go build commands; want one, in a loop over the host platforms", n)
-	}
-	if !strings.Contains(stage, "/out/intelligence") || !regexp.MustCompile(`cp [^\n]*/out/host/intelligence-[^\n]* /out/intelligence`).MatchString(stage) {
-		t.Error("the image's own binary is not copied from the host binary for its platform")
+	for _, broken := range []string{"", "arm64"} {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fake := `#!/bin/sh
+if [ "$1" = env ]; then case "$2" in GOOS) echo linux ;; *) echo amd64 ;; esac; exit; fi
+[ "$GOARCH" != "$BROKEN" ] || exit 1
+while [ "$1" != -o ]; do shift; done
+echo "$GOOS $GOARCH" > "$2"
+`
+		if err := os.WriteFile(filepath.Join(dir, "bin", "go"), []byte(fake), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		run := "set -eu;" + strings.ReplaceAll(strings.ReplaceAll(script, "\\\n", ""), "/out/", dir+"/out/")
+		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", strings.ReplaceAll(run, "mkdir -p /out", "mkdir -p "+dir+"/out"))
+		cmd.Dir = dir
+		cmd.Env = []string{"PATH=" + dir + "/bin:" + os.Getenv("PATH"), "BROKEN=" + broken, "SOURCE_COMMIT=dev"}
+		out, err := cmd.CombinedOutput()
+		own, readErr := os.ReadFile(filepath.Join(dir, "out", "intelligence"))
+		if broken != "" {
+			if err == nil || readErr == nil {
+				t.Errorf("a binary that does not compile passes: %s", out)
+			}
+			continue
+		}
+		hosts, _ := filepath.Glob(filepath.Join(dir, "out", "host", "intelligence-*-*"))
+		if err != nil || len(hosts) != 4 || string(own) != "linux amd64\n" {
+			t.Errorf("made %q and the image's own %q: %v %s", hosts, own, err, out)
+		}
 	}
 }
 

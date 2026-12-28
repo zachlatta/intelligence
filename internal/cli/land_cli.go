@@ -96,7 +96,7 @@ func checksCLI(ctx context.Context, args []string, getenv func(string) string, s
 		fmt.Fprintf(stderr, "No pass recorded: the checks failed at %s: %s\n", shortSha(c.Head), c.Failed)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Checks at %s on %s: %s. While neither changes, intelligence workflow land in this checkout does not run them again.\n", shortSha(c.Head), shortSha(c.Base), c.Checks)
+	fmt.Fprintf(stdout, "Checks at %s on %s: %s. While its files stay as they are, intelligence workflow land in this checkout runs only the public checks again.\n", shortSha(c.Head), shortSha(c.Base), c.Checks)
 	return 0
 }
 

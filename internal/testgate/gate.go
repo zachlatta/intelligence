@@ -1,4 +1,4 @@
-// Package testgate runs the repository's host and full-suite checks.
+// Package testgate runs the tests that a change needs a browser or a Docker daemon for (make test-host).
 package testgate
 
 import (
@@ -42,23 +42,18 @@ var dockerTests = []string{
 }
 
 // Run from the checkout root with the Go flags shared by the Makefile's test targets.
-func Run(mode string, flags []string) error {
+func Run(flags []string) error {
 	g := gate{root: ".", getenv: os.Getenv, out: os.Stdout, run: execute,
 		docker: func() bool { return exec.Command("docker", "info").Run() == nil }}
-	return g.check(mode, flags)
+	return g.check(flags)
 }
 
-func (g gate) check(mode string, flags []string) error {
+func (g gate) check(flags []string) error {
 	// runnerEnv sets both mount points on every V2 run. V1 checks also
 	// have a gate SHA, and a run ID alone does not imply a container.
 	v2 := g.getenv("INTELLIGENCE_RUNNER_IO") == "/run/intelligence/sock" &&
 		g.getenv("INTELLIGENCE_RUNNER_WORK") == "/work" && g.getenv("INTELLIGENCE_RUN_ID") != ""
-	suite := mode == "suite"
 	localPG := v2 && !g.docker()
-	if suite && !localPG {
-		return g.run(command{args: []string{"make", "test-docker"}})
-	}
-
 	browser, runner, diffErr := g.hostTests()
 	if runner && (localPG || (!v2 && !g.docker())) {
 		why := "internal/runner changed"
@@ -70,22 +65,16 @@ func (g gate) check(mode string, flags []string) error {
 		}
 		return fmt.Errorf("%s. Real Docker tests require a working Docker daemon (docker info failed)", why)
 	}
-	if suite {
-		fmt.Fprintln(g.out, "There is no Docker daemon available in this V2 container and no Docker build is running. Running the full Go suite with local Postgres 18.")
-	} else if diffErr != nil {
+	if diffErr != nil {
 		fmt.Fprintf(g.out, "%v. Running both browser and Docker tests.\n", diffErr)
 	} else if !browser && !runner {
-		fmt.Fprintln(g.out, "No host-only browser or Docker tests needed for these changes. Every package runs in suite.")
+		fmt.Fprintln(g.out, "No host-only browser or Docker tests needed for these changes.")
 		return nil
 	}
-	if suite || browser {
+	if browser {
 		if err := g.run(command{args: []string{"make", "node_modules/.installed"}}); err != nil {
 			return err
 		}
-	}
-
-	if suite {
-		return g.goTest(flags, "", nil, "INTELLIGENCE_TEST_PG_LOCAL=1")
 	}
 
 	var err error
@@ -105,29 +94,19 @@ func (g gate) check(mode string, flags []string) error {
 	return err
 }
 
-// Each package needs its own selector and evidence. Only the V2 suite
-// takes full capacity and runs every package against local Postgres.
+// Each package needs its own selector and evidence.
 func (g gate) goTest(flags []string, pkg string, tests []string, env ...string) error {
-	c := command{args: []string{"scripts/with-test-postgres"}, env: env, pkg: pkg}
-	if pkg != "" {
-		if g.getenv("TEST_DATABASE_URL") != "" {
-			c.args[0] = "scripts/with-test-capacity"
-		}
-		c.args = append(c.args, "--package")
+	c := command{args: []string{"scripts/with-test-postgres", "--package", "go", "test"}, env: env, pkg: pkg}
+	if g.getenv("TEST_DATABASE_URL") != "" {
+		c.args[0] = "scripts/with-test-capacity"
 	}
-	c.args = append(c.args, "go", "test")
 	c.args = append(c.args, flags...)
 	// Override inherited selectors even for unrestricted runs.
 	run := ""
 	if len(tests) > 0 {
 		run = "^(" + strings.Join(tests, "|") + ")$"
 	}
-	c.args = append(c.args, "-run="+run, "-skip=", "-list=", "-count=1")
-	if pkg == "" {
-		c.args = append(c.args, "./...")
-	} else {
-		c.args = append(c.args, "-json", "./internal/"+pkg)
-	}
+	c.args = append(c.args, "-run="+run, "-skip=", "-list=", "-count=1", "-json", "./internal/"+pkg)
 	fmt.Fprintln(g.out, strings.Join(c.args, " "))
 	return g.run(c)
 }

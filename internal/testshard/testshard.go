@@ -10,7 +10,6 @@ package testshard
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -48,20 +47,14 @@ func parseShard(s string) (shard, error) {
 	return shard{index, total}, nil
 }
 
-// Main runs the command line: [-first N] SHARD go test [flags] ./package... It replaces this process
+// Main runs the command line: SHARD go test [flags] ./package... It replaces this process
 // with go test, which runs each test binary through "testshard exec SHARD".
 func Main(args []string) error {
 	if len(args) > 2 && args[0] == "exec" {
 		return runBinary(args[1], args[2:])
 	}
-	flags := flag.NewFlagSet("testshard", flag.ContinueOnError)
-	first := flags.Int("first", 0, "seconds of other work the first shard has")
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	args = flags.Args()
 	if len(args) < 4 || args[1] != "go" || args[2] != "test" {
-		return errors.New("usage: testshard [-first N] SHARD go test [flags] PACKAGES")
+		return errors.New("usage: testshard SHARD go test [flags] PACKAGES")
 	}
 	s, err := parseShard(args[0])
 	if err != nil {
@@ -96,7 +89,7 @@ func Main(args []string) error {
 		module, pkg, _ = strings.Cut(strings.TrimSpace(line), " ")
 		pkgs = append(pkgs, pkg)
 	}
-	mine := packagesFor(s, module, pkgs, *first)
+	mine := packagesFor(s, module, pkgs)
 	if len(mine) == 0 {
 		return fmt.Errorf("shard %s has no packages", args[0])
 	}
@@ -114,9 +107,8 @@ func Main(args []string) error {
 	return syscall.Exec(goBin, append(command, mine...), env)
 }
 
-// packagesFor returns the import paths shard s tests, slowest first. first is other work, in
-// seconds, that the first shard has.
-func packagesFor(s shard, module string, pkgs []string, first int) []string {
+// packagesFor returns the import paths shard s tests, slowest first.
+func packagesFor(s shard, module string, pkgs []string) []string {
 	dir := func(pkg string) string { return strings.TrimPrefix(pkg, module+"/") }
 	weight := func(pkg string) int { return max(1, weights[dir(pkg)]) }
 	pkgs = slices.Clone(pkgs)
@@ -127,7 +119,6 @@ func packagesFor(s shard, module string, pkgs []string, first int) []string {
 		return strings.Compare(a, b)
 	})
 	loads := make([]int, s.total)
-	loads[0] = first
 	var mine []string
 	for _, pkg := range slices.Compact(pkgs) {
 		if slices.Contains(split, dir(pkg)) {

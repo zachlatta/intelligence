@@ -90,8 +90,8 @@ func settledCheckout(ctx context.Context, env []string, dir string) error {
 }
 
 // CheckWorktree runs the repository's checks on the commit checked out in dir, before a sign-off, and
-// records a pass where LandWorktree looks for one: on the base branch's commit it is on now, as last
-// fetched. A pass recorded before is not run again. test is LandWorktree's.
+// records a pass where LandWorktree looks for one, for the files of that commit. Tests whose pass was
+// recorded before do not run again. test is LandWorktree's.
 func CheckWorktree(ctx context.Context, env []string, dir, test string, progress io.Writer) (LandCheck, error) {
 	c := LandCheck{Branch: originBranch(ctx, env, dir)}
 	if err := settledCheckout(ctx, env, dir); err != nil {
@@ -179,28 +179,37 @@ func LandWorktree(ctx context.Context, env []string, dir, test string, a LandApp
 // ErrTestsNotRun is a commit whose tests have no pass here, so nothing is decided about the sign-off.
 var ErrTestsNotRun = errors.New("the repository's tests have not run on this commit")
 
-// landChecks runs the checks the repository declares on c's commit, checked out in dir, unless a pass
-// of the same commands is recorded for that commit on that base: a suite that passed before the
-// sign-off, or before a land waited for a review, does not run twice. Only a run of them here that
-// passed writes the record, in dir's own git folder. approved says c is the approved commit on a base
-// that has not moved: an approval is no pass, and land does not start a suite for it, which this
-// machine may not be the one to run. test is the test command for a repository that declares none.
+// landChecks runs the checks the repository declares on c's commit, checked out in dir. Its public ones
+// run every time, since they read the range that is pushed. Its tests run unless a pass of the same
+// commands is recorded for the same files: a suite that passed before the sign-off, or before a land
+// waited for a review, does not run twice. Only a run of them here that passed writes the record, in
+// dir's own git folder. approved says c is the approved commit on a base that has not moved: an approval
+// is no pass, and land does not start a suite for it, which this machine may not be the one to run.
+// test is the test command for a repository that declares no required check; one whose only required
+// check is public asks for no tests.
 func landChecks(ctx context.Context, env []string, dir, test string, c *LandCheck, approved bool, progress io.Writer) error {
 	cfg, source, err := gatesConfigAt(ctx, env, dir, c.Head)
 	if err != nil {
 		c.Failed = Redact(err.Error())
 		return nil
 	}
-	checks := cfg.gateChecks()
-	// A public check reads what is published, and an optional one may fail: neither is its tests.
-	declared := slices.ContainsFunc(checks, func(k GateCheck) bool { return k.Required && !k.Public })
-	if declared && test != "" {
+	var public, tests []GateCheck
+	declared, wanted := false, false
+	for _, k := range cfg.gateChecks() {
+		declared = declared || k.Required
+		if k.Public {
+			public = append(public, k)
+			continue
+		}
+		tests, wanted = append(tests, k), wanted || k.Required
+	}
+	if wanted && test != "" {
 		_, _ = fmt.Fprintf(progress, "--test is not used: the repository declares its checks (%s)\n", source)
 		test = ""
 	}
 	if test != "" {
 		source = "--test"
-		checks = append(checks, GateCheck{Name: "test", Run: test, Timeout: 45 * time.Minute, Heavy: true, Required: true})
+		tests = append(tests, GateCheck{Name: "test", Run: test, Timeout: 45 * time.Minute, Heavy: true, Required: true})
 	}
 	passed, err := git(ctx, env, dir, "rev-parse", "--git-path", "intelligence-land-checks")
 	if err != nil {
@@ -209,29 +218,41 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 	if !filepath.IsAbs(passed) {
 		passed = filepath.Join(dir, passed)
 	}
-	var names []string
-	for _, k := range checks {
-		names = append(names, k.Run)
+	tree, err := git(ctx, env, dir, "rev-parse", c.Head+"^{tree}")
+	if err != nil {
+		return err
 	}
-	ran, at := strings.Join(names, ", "), c.Head+" "+c.Base+"\n"
+	commands := func(checks []GateCheck) string {
+		var names []string
+		for _, k := range checks {
+			names = append(names, k.Run)
+		}
+		return strings.Join(names, ", ")
+	}
+	ran, at := commands(tests), "tree "+tree+"\n"
+	recorded := ""
 	if b, err := os.ReadFile(passed); err == nil {
-		// With no command given, the one that passed on this commit stands.
-		if before, ok := strings.CutPrefix(string(b), at); ok && (before == ran || (!declared && test == "")) {
-			c.Tested, c.Checks = true, "a recorded pass, not run again: "+before+" passed"
-			return nil
+		// With no command given, the one that passed on these files stands.
+		if before, ok := strings.CutPrefix(string(b), at); ok && (before == ran || (!wanted && test == "")) {
+			recorded, tests = "a recorded pass, not run again: "+before+" passed", nil
 		}
 	}
-	if declared && approved {
-		return fmt.Errorf("%w: no pass of its checks (%s) is recorded in this checkout for %s on %s. The approval does not count as one, and land did not start them. "+
+	if recorded == "" && wanted && approved {
+		return fmt.Errorf("%w: no pass of its checks (%s) is recorded in this checkout for the files of %s. The approval does not count as one, and land did not start them. "+
 			"If this machine may run them, run intelligence workflow checks here, then land again: it does not repeat them. "+
 			"If it may not, do not run them and do not push: tell the run's orchestrator. A pass made in another checkout or on another machine does not count here",
-			ErrTestsNotRun, ran, short(c.Head), short(c.Base))
+			ErrTestsNotRun, ran, short(c.Head))
 	}
-	if !declared && test == "" {
+	if recorded == "" && !declared && test == "" {
 		return fmt.Errorf("%w (%s), and it declares none (%s): run this command again with --test '<command>', "+
 			"the repository's normal test command as its AGENTS.md or README names it. Do not push before", ErrTestsNotRun, short(c.Head), GatesFile)
 	}
-	_, _ = fmt.Fprintf(progress, "Running the repository's checks (%s) at %s: %s\n", source, short(c.Head), ran)
+	checks := append(slices.Clone(public), tests...)
+	if len(checks) == 0 {
+		c.Tested, c.Checks = true, recorded
+		return nil
+	}
+	_, _ = fmt.Fprintf(progress, "Running the repository's checks (%s) at %s: %s\n", source, short(c.Head), commands(checks))
 	out, logs, ok := runLoggedChecks(ctx, withEnv(env, "INTELLIGENCE_GATE_SHA="+c.Head, "INTELLIGENCE_LAND_BASE="+c.Base, "INTELLIGENCE_LAND_RANGE="+c.Base+".."+c.Head), dir, checks, progress)
 	if ctx.Err() != nil {
 		// Stopped: nothing else says what the check that ran said.
@@ -255,10 +276,15 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 		if now != c.Head || st != "" {
 			return fmt.Errorf("%w: the checkout changed while they ran on %s, so their pass is not recorded. It is at %s now\n%s", ErrTestsNotRun, short(c.Head), short(now), lastLines(st, 20))
 		}
-		if err := writeFileAtomic(passed, []byte(at+ran), 0o600); err != nil {
-			return err
+		if len(tests) > 0 {
+			if err := writeFileAtomic(passed, []byte(at+ran), 0o600); err != nil {
+				return err
+			}
 		}
-		c.Tested, c.Checks = true, "run now: "+ran+" passed"
+		c.Tested, c.Checks = true, "run now: "+commands(checks)+" passed"
+		if recorded != "" {
+			c.Checks = recorded + "; " + c.Checks
+		}
 		return nil
 	}
 	for _, o := range out {

@@ -60,9 +60,6 @@ func TestDockerTypecheckStageCopiesEveryTSConfig(t *testing.T) {
 	if !strings.Contains(string(stage[1]), "scripts/build-web.mjs --check") {
 		t.Error("the Dockerfile typecheck stage does not run scripts/build-web.mjs --check")
 	}
-	if !strings.Contains(string(stage[1]), "bun test internal/web/ts") {
-		t.Error("the Dockerfile typecheck stage does not run bun test internal/web/ts")
-	}
 }
 
 // Browser-script behaviour tests run under Bun with happy-dom (internal/web/ts/*.test.ts, through
@@ -99,9 +96,8 @@ func TestBrowserTestsDoNotShellOutToNode(t *testing.T) {
 	}
 }
 
-// The image build runs the tests in the Dockerfile's test stage, on Alpine with BusyBox's tools.
-// CI runs that stage itself (docker build --target test ., as make test-docker does), so a test
-// that passes on GNU tools and fails there fails the branch, not the deploy after it lands.
+// make test-docker and CI run the Dockerfile's test stage, on Alpine with BusyBox's tools, where a test
+// that passes on GNU tools can fail. The image is not made from it.
 func TestCIRunsTheDockerTestStage(t *testing.T) {
 	t.Parallel()
 	root, err := filepath.Abs("../..")
