@@ -145,7 +145,7 @@ func TestGofmtCheckFailsWhenItsToolsDo(t *testing.T) {
 	}
 }
 
-// Where the source has no .git, as in the image build, the check reads the whole folder.
+// Where the source has no .git, as in the Dockerfile's test stage, the check reads the whole folder.
 func TestGofmtCheckWithoutGit(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

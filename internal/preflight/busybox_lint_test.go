@@ -11,8 +11,8 @@ import (
 )
 
 // Every shell script a Go test names uses only options BusyBox takes, except on lines marked
-// gnu-only, so a GNU-only option fails make lint and CI on a GNU host too, not only the Docker
-// image's test stage. It walks the files, not Git, since the image build has no .git.
+// gnu-only, so a GNU-only option fails make lint and CI on a GNU host too, not only the
+// Dockerfile's test stage. It walks the files, not Git, since that stage has no .git.
 func TestScriptsUnderTestUseNoGNUOnlyOptions(t *testing.T) {
 	t.Parallel()
 	root, err := filepath.Abs("../..")
@@ -61,7 +61,7 @@ func TestScriptsUnderTestUseNoGNUOnlyOptions(t *testing.T) {
 	}
 	for p, test := range under {
 		for _, f := range scanScript(scripts[p]) {
-			t.Errorf("%s:%d: `%s`: %s, and %s runs this script, which the Docker image's test stage runs on BusyBox. Fix: %s "+
+			t.Errorf("%s:%d: `%s`: %s, and %s runs this script, which the Dockerfile's test stage runs on BusyBox. Fix: %s "+
 				"If the line never runs under a test, end it with `# gnu-only: <where it runs>`.", p, f.line, f.what, f.why, test, f.fix)
 		}
 	}

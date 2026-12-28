@@ -48,7 +48,7 @@ func (s *slowWipeProvider) wipeCalls(id string) int {
 
 // tickBudget bounds one tick like Run's 25 s. The tick must finish well inside it: a wipe that
 // held the tick (one run inline on the tick's context) would block until the deadline. It is
-// not scaled down, because Postgres in a loaded build (the image's test stage) can take whole
+// not scaled down, because Postgres in a loaded build (the Dockerfile's test stage) can take whole
 // seconds per tick, and a tick cut off by its deadline does none of the work these tests check.
 const tickBudget = 25 * time.Second
 

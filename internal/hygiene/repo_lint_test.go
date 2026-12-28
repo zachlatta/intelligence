@@ -64,7 +64,7 @@ func TestOutgoingCommitsAddNoAgentOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := exec.Command("git", "-C", root, "rev-parse", "--verify", "-q", "origin/main").Run(); err != nil {
-		t.Skip("no origin/main here (the image build, a shallow CI checkout)")
+		t.Skip("no origin/main here (the Dockerfile's test stage, a shallow CI checkout)")
 	}
 	got, err := OutgoingOutput(root, "origin/main")
 	if err != nil {

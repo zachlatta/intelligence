@@ -12,7 +12,7 @@
 //     which production has applied already; no migration on the base is renamed or deleted.
 //   - bundle: when the browser scripts' sources change, internal/web/dist matches a fresh build.
 //   - busybox: the lines the branch adds to shell scripts a Go test runs use no GNU-only option
-//     that BusyBox, which the Docker image's test stage runs the tests with, rejects.
+//     that BusyBox, which the Dockerfile's test stage runs the tests with, rejects.
 //
 // `make preflight` runs it; the commit hooks in .githooks run the private check on what is being
 // committed, so a private string never enters history.

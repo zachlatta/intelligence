@@ -18,7 +18,7 @@ var ciOnce = map[string]string{
 	"the bundle check":                      "make check-web-dist",
 	"the browser script tests":              "make test-web",
 	"gofmt, vet and lint, and the Go suite": "make ${{ github.job == 'lint' && 'fmt-vet lint' || 'test-go' }}",
-	"the image build's test stage":          "docker build --target test ",
+	"the Dockerfile's test stage":           "docker build --target test ",
 	"gitleaks":                              "./gitleaks git . ",
 }
 

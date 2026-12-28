@@ -377,7 +377,7 @@ func TestRepositoryPassesImageSecretScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	// the files a mirror holds: the tracked ones when git can list them, else the tree as the
-	// image build's test stage copies it (no .git there; .dockerignore drops the rest)
+	// Dockerfile's test stage copies it (no .git there; .dockerignore drops the rest)
 	var files []string
 	if out, err := exec.Command("git", "-C", root, "ls-files", "-z").Output(); err == nil {
 		for _, f := range strings.Split(string(out), "\x00") {

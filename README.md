@@ -167,9 +167,8 @@ Before each deploy the contract is checked (`db.CheckContract`): every relation 
 readable by the read-only role, which cannot write or bypass row-level security; every table but
 `schema_migrations` has a row-level security policy; every view is `security_invoker`; and every
 account's role is read-only and bound by row-level security. The tests check it on a throwaway
-Postgres, and the server
-checks it against production when it starts: a server that finds it broken stops, and the old one
-goes on.
+Postgres, and the server checks it against production when it starts: a server that finds it broken
+stops, and the old one goes on.
 
 The hierarchy is hosts > workspaces > agents:
 
@@ -4540,8 +4539,7 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   `required` (default true; an optional check's failure is only reported) and `public` (the
   public-repository check: landing runs it again on the rebased range; this repository declares only
   that one, `make preflight`). A top-level `rebase_recheck: disjoint` lets landing skip the recheck
-  when
-  main's new commits touch none of the change's paths (default `always`). `smoke` and the
+  when main's new commits touch none of the change's paths (default `always`). `smoke` and the
   top-level `deploy_` keys are for a land's deploy (Deploy verification, below). The file takes block
   or one-line `{…}` mappings of plain or quoted scalars and nothing else of YAML: unknown keys,
   nested values, anchors and block scalars are refused, and a bad file fails the checks. With no
@@ -4688,9 +4686,8 @@ themselves (Approved changes and holds).
 - **The lease.** The requests of a repository (the lease's key: `github.com/<owner>/<repo>` in
   lower case, or `local/<hash>/<name>` for a file repository) wait in order. In a transaction of its
   own, holding the repository's advisory lock, the server ends each lease that holds nothing any more
-  (past its expiry, and then its request becomes
-  `failed`; of a release that stopped or finished; Releases, below), and when none is live gives one
-  (`repo_land_leases`, 5 hours) to the
+  (past its expiry, and then its request becomes `failed`; of a release that stopped or finished;
+  Releases, below), and when none is live gives one (`repo_land_leases`, 5 hours) to the
   oldest waiting request whose run is still at that land step (others become `canceled`), queues
   `run_container_land` (`runId`, `sha`, `attested`, `requestId`, and the run container's
   `generation` and `repo` it was granted for) on its host and records a
@@ -6371,10 +6368,10 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   neither do those of a workflow with no `land` step.
 - **When `land` starts the checks.** On a commit it rebased (or any that is not the approved one as it
   was) with no recorded pass, it runs them. On the approved commit with the base branch unmoved it
-  never starts the declared tests: with no recorded pass it stops, says so and names `intelligence
-  workflow checks`.
-  It decides nothing then: no push, no repeated review, no `land_checks` row. So on a machine that must
-  not run the suite, run neither `checks` nor `land`: a base branch that moved makes `land` start it.
+  never starts the declared tests: with no recorded pass it stops, says so and names
+  `intelligence workflow checks`. It decides nothing then: no push, no repeated review, no
+  `land_checks` row. So on a machine that must not run the suite, run neither `checks` nor
+  `land`: a base branch that moved makes `land` start it.
 - **A check that fails names what failed, and keeps its whole output.** `checks` and `land` write
   each check's output, tokens redacted, to a file in the checkout's own git folder (`git rev-parse
   --git-path intelligence-check-logs`, a linked worktree's own), readable only by its owner, where
@@ -6390,10 +6387,9 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   of it, is said to be so, and the check's result counts all the same. A check that passes prints
   what it did.
 - **A check's time limit includes its wait for a test slot.** The limit is its `timeout` in
-  `gates.yaml`, or 45 minutes for a `make test` that
-  `AGENTS.md` asks for and for `--test`. It starts with the command (`runCheck` in
-  `internal/runner/gates.go`), and a full suite waits for the host's full-suite lock inside that
-  command (Test capacity). A check that runs out of time in the line has failed: `checks` records no
+  `gates.yaml`, or 45 minutes for a `make test` that `AGENTS.md` asks for and for `--test`. It starts
+  with the command (`runCheck` in `internal/runner/gates.go`), and a full suite waits for the host's
+  full-suite lock inside that command (Test capacity). A check that runs out of time in the line has failed: `checks` records no
   pass, and `land` sends the run back to its sign-off. `make test-line` shows the line first.
 - **A pass made elsewhere does not count.** The record is one checkout's: another machine, or another
   worktree on the same one, has its own. A worker whose machine may run the suite runs `checks` there
@@ -10114,8 +10110,6 @@ in the last review when `main` moved. No push, landing or deploy asks for anothe
 4. `make test` is the full run. In a V1 worktree, `intelligence workflow checks --test 'make test'`
    records its pass. In a V2 container without Docker it uses local Postgres 18.
 
-
-
 ```sh
 make test       # typecheck, gofmt, go vet, make lint, cached go test against warm Postgres
 make test-full  # same as make test with -count=1 (uncached full run)
@@ -11791,8 +11785,8 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
 ## Deploy
 
 - Server: Coolify builds the `Dockerfile` (with the commit as `SOURCE_COMMIT`) and redeploys on
-  every push to `main`. The build type-checks, checks the bundles and compiles the release binaries, and runs
-  no tests; it reuses the Go build cache of earlier builds (cold again after the
+  every push to `main`. The build type-checks, checks the bundles and compiles the release binaries,
+  and runs no tests; it reuses the Go build cache of earlier builds (cold again after the
   builder cache is pruned; a `go.mod` change downloads the modules again). On SIGTERM the server ends its
   long-lived streams (browsers' event streams, hosts' WebSocket streams; `internal/streams`) and
   waits only for ordinary requests, and up to 5 seconds for a devbox being provisioned to be handed

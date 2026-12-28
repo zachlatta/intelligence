@@ -44,7 +44,7 @@ test:
 # Keep both jobs under one host lease. Run checks serially alongside the Go
 # suite only on larger hosts. Make waits for both and propagates either failure.
 TEST_JOBS := $(shell if [ "$(NPROC)" -ge 6 ]; then echo 2; else echo 1; fi)
-# Start long packages first, as in the image build. Go deduplicates ./... .
+# Start long packages first, as in the Dockerfile's test stage. Go deduplicates ./... .
 TEST_PACKAGES := ./internal/web ./internal/bot ./internal/web/browsertest ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
 # CI runs the Go suite in shards, TEST_SHARD=2/4 the second of four (internal/testshard). Anywhere
 # else the suite is whole.

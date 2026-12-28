@@ -2,7 +2,7 @@
 // free loopback port, with a host key and a user CA made fresh in a temporary directory. It trusts
 // only the lab CA's certificates, for the principals the login's AuthorizedPrincipalsFile lists.
 // Nothing on the host changes: no system sshd, no authorized_keys, no known_hosts, no agent. A host
-// without sshd or ssh-keygen (the image build's Alpine stage) skips the test.
+// without sshd or ssh-keygen (the Dockerfile's test stage) skips the test.
 package sshlab
 
 import (
@@ -40,7 +40,7 @@ type Lab struct {
 	logs     *bytes.Buffer
 }
 
-// Start starts sshd, or skips when this host has no OpenSSH server (the image build's Alpine
+// Start starts sshd, or skips when this host has no OpenSSH server (the Dockerfile's test
 // stage, for one). principals are what the login's AuthorizedPrincipalsFile lists.
 func Start(t testing.TB, principals ...string) *Lab {
 	t.Helper()

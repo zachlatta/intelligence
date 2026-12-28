@@ -42,7 +42,7 @@ func TestRepositoryReleaseFile(t *testing.T) {
 		t.Errorf("preflight is %q, want %q: a release's checkout has no network to fetch with", rules.Preflight, want)
 	}
 	if rules.Suite != "" || rules.Docker != "make test-docker" {
-		t.Errorf("the suite is %q and the image build %q: the whole suite runs once, in the image build", rules.Suite, rules.Docker)
+		t.Errorf("the suite is %q and the Docker check %q: a release runs the whole suite once, in make test-docker", rules.Suite, rules.Docker)
 	}
 	if len(rules.Conditional) != 0 {
 		t.Errorf("conditional is %v: it names CI checks to watch after a push, and CI has none that runs only for some paths", rules.Conditional)

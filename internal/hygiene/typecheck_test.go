@@ -63,7 +63,7 @@ func TestDockerTypecheckStageCopiesEveryTSConfig(t *testing.T) {
 }
 
 // Browser-script behaviour tests run under Bun with happy-dom (internal/web/ts/*.test.ts, through
-// runBunTest), not as Node harnesses inside Go tests: the image's test stage has no Node, so such a
+// runBunTest), not as Node harnesses inside Go tests: the Dockerfile's test stage has no Node, so such a
 // harness would only skip there.
 func TestBrowserTestsDoNotShellOutToNode(t *testing.T) {
 	root, err := filepath.Abs("../..")

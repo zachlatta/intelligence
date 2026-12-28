@@ -35,7 +35,7 @@ func newInstallHost(t *testing.T, system string) *installHost {
 	}
 	// the script finds the repo with git rev-parse
 	if err := exec.Command("git", "rev-parse", "--show-toplevel").Run(); err != nil {
-		t.Skip("no git checkout here (the image build): CI and make test run these tests")
+		t.Skip("no git checkout here (the Dockerfile's test stage): CI and make test run these tests")
 	}
 	h := &installHost{t: t, home: t.TempDir(), stubs: t.TempDir()}
 	h.calls = filepath.Join(h.stubs, "calls")

@@ -3,7 +3,7 @@
 # ignored), the files scripts/skip-unchanged keys make fmt-vet on, so a leftover file in an ignored
 # folder such as .factory-scratch fails nothing. It lists the files gofmt would change, then
 # "gofmt needed", and fails; it fails too when git or gofmt cannot do its part. Where the source has
-# no .git (the image build), it reads the whole folder, as make fmt-vet did before.
+# no .git (the Dockerfile's test stage), it reads the whole folder, as make fmt-vet did before.
 set -eu
 
 if [ ! -e .git ]; then
