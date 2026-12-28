@@ -3,6 +3,7 @@ package testcapacity
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -136,14 +137,31 @@ func (h *host) worktree(name string) string {
 
 type proc struct {
 	*exec.Cmd
-	t    *testing.T
-	name string
-	mu   sync.Mutex
-	out  bytes.Buffer
-	done chan struct{}
+	t       *testing.T
+	name    string
+	mu      sync.Mutex
+	out     bytes.Buffer
+	done    chan struct{}
+	drained chan struct{}
+	readErr error
 }
 
 func (p *proc) said() string { p.mu.Lock(); defer p.mu.Unlock(); return p.out.String() }
+
+// Wait for the last write only when checking the complete output. A killed
+// wrapper can exit while its suite still holds the pipe open.
+func (p *proc) finalOutput() string {
+	p.t.Helper()
+	select {
+	case <-p.drained:
+		if p.readErr != nil {
+			p.t.Fatalf("reading %s output: %v", p.name, p.readErr)
+		}
+	case <-time.After(20 * time.Second):
+		p.t.Fatalf("%s output did not end: %q", p.name, p.said())
+	}
+	return p.said()
+}
 
 // run starts the command for suite name in worktree name; with helper asOldFlock it is wrapped in
 // the old lock first, and next says what the wrapper runs.
@@ -179,9 +197,9 @@ func (h *host) start(name string, argv []string, env ...string) *proc {
 	}
 	p.Stderr, p.Stdout = w, w
 	if err := p.Start(); err != nil {
-		h.t.Fatal(err)
+		h.t.Fatal(errors.Join(err, r.Close(), w.Close()))
 	}
-	w.Close()
+	p.drained = make(chan struct{})
 	go func() {
 		s := bufio.NewReader(r)
 		for {
@@ -189,13 +207,21 @@ func (h *host) start(name string, argv []string, env ...string) *proc {
 			p.mu.Lock()
 			p.out.WriteString(line)
 			p.mu.Unlock()
-			if err == io.EOF || err != nil {
+			if err != nil {
+				if err != io.EOF {
+					p.readErr = err
+				}
+				p.readErr = errors.Join(p.readErr, r.Close())
+				close(p.drained)
 				return
 			}
 		}
 	}()
 	go func() { p.Wait(); close(p.done) }()
 	h.t.Cleanup(func() { p.Process.Kill(); <-p.done })
+	if err := w.Close(); err != nil {
+		h.t.Fatal(err)
+	}
 	return p
 }
 
@@ -675,9 +701,10 @@ func TestACommandSaysHowLongItWaitedApartFromItsRun(t *testing.T) {
 	h.end("p2", 0)
 	h.end("p3", 3)
 	p3.wantExit(3)
-	m := regexp.MustCompile(`(?m)^waited (\S+) for test capacity, then ran for (\S+)$`).FindStringSubmatch(p3.said())
+	out := p3.finalOutput()
+	m := regexp.MustCompile(`(?m)^waited (\S+) for test capacity, then ran for (\S+)$`).FindStringSubmatch(out)
 	if m == nil {
-		t.Fatalf("no waiting time apart from the run's:\n%s", p3.said())
+		t.Fatalf("no waiting time apart from the run's:\n%s", out)
 	}
 	waited, err := time.ParseDuration(m[1])
 	if _, err2 := time.ParseDuration(m[2]); err != nil || err2 != nil || waited < 300*time.Millisecond {

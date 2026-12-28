@@ -14,8 +14,8 @@ func TestPackageFallback(t *testing.T) {
 		p := h.start(tc.name, []string{"--package", "/bin/sh", "-c", `echo "$GOFLAGS $INTELLIGENCE_TEST_CAPACITY_HELD $1"; exit 17`, "sh", "$HOME"}, helperEnv+"="+asCommand, tc.env, "GOFLAGS=-run=TestExample -p=9")
 		p.wantExit(17)
 		p.wantSaid("-run=TestExample -p=9 -p=2 1 $HOME")
-		if strings.Contains(p.said(), "exceeded") {
-			t.Fatal(p.said())
+		if out := p.finalOutput(); strings.Contains(out, "exceeded") {
+			t.Fatal(out)
 		}
 	}
 }
