@@ -347,7 +347,7 @@ func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64,
 	}
 	prompt := continueSameTurn
 	note := fmt.Sprintf("Continuation %d of 2: asked the existing orchestrator to continue the current step.", attempt)
-	msg := hostclient.AgentArgs{AgentID: r.Orchestrator, Behavior: "queue"}
+	msg := hostclient.AgentArgs{AgentID: r.Orchestrator, Behavior: hostclient.Queue}
 	if recovery != nil && recovery.wake != nil {
 		note = "Woke the parked orchestrator again: the message meant to wake it had failed."
 		msg.UnparkAgents = recovery.wake.Unpark
@@ -356,7 +356,8 @@ func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64,
 		note = fmt.Sprintf("Continuation %d of 2: %s. Inspect worker outcomes before continuing.", attempt, recovery.stopped)
 	}
 	prompt += inspectBeforeMoving + step + sameTurnReminder
-	if queued, err := e.wakeRun(ctx, tx, r, "", "", prompt); err != nil || queued {
+	msg.Text = prompt
+	if queued, err := e.wakeRun(ctx, tx, r, "", "", msg); err != nil || queued {
 		return err
 	}
 	msg.Text = withRedelivery(lost, prompt)

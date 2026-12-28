@@ -392,6 +392,9 @@ func TestIdleQueueModelQuota(t *testing.T) {
 	if f.status(run) != workflow.Running || countRows(t, d, "SELECT count(*) FROM commands WHERE kind='send_message' AND args->>'text' LIKE '%eligible model%'") != 1 {
 		t.Fatalf("model message after queue: %s %s", f.status(run), f.reason(run))
 	}
+	if countRows(t, d, "SELECT count(*) FROM commands WHERE kind='send_message' AND args->>'behavior'='queue'") != 1 {
+		t.Fatal("queued model wake lost its queue behavior")
+	}
 }
 
 func TestIdleQueueWake(t *testing.T) {

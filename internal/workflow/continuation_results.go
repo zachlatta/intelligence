@@ -203,18 +203,19 @@ func needsRestore(ctx context.Context, tx pgx.Tx, r run, lost []input) (bool, er
 }
 
 // sendToOrchestrator queues text, after what r's orchestrator has not had (lost), and records lost
-// as carried by it. It waits for command after, if any, and unparks the sub-agents unpark. A stalled run that needsRestore gets it by continue_email, which restores an
-// archived agent and its workspace first; the run waits on that command, so a failure or an expiry
-// is followed (emailContinued) and never leaves it running with no agent at work.
-func (e *Engine) sendToOrchestrator(ctx context.Context, tx pgx.Tx, r run, lost []input, after *string, unpark []string, text string) (fleet.Command, error) {
+// as carried by it. msg is the message with its delivery options. A stalled run that needsRestore gets
+// it by continue_email, which restores an archived agent and its workspace first; the run waits on
+// that command, so a failure or an expiry is followed (emailContinued) and never leaves it running
+// with no agent at work.
+func (e *Engine) sendToOrchestrator(ctx context.Context, tx pgx.Tx, r run, lost []input, msg hostclient.AgentArgs) (fleet.Command, error) {
 	restore, err := needsRestore(ctx, tx, r, lost)
 	if err != nil {
 		return fleet.Command{}, err
 	}
-	text = withRedelivery(lost, text)
-	kind, args := hostclient.SendMessageKind, any(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: after, UnparkAgents: unpark, Text: text})
+	msg.AgentID, msg.Text = r.Orchestrator, withRedelivery(lost, msg.Text)
+	kind, args := hostclient.SendMessageKind, any(msg)
 	if restore {
-		kind, args = hostclient.ContinueEmailKind, hostclient.ContinueEmailArgs{RunID: r.ID, AgentID: r.Orchestrator, Text: text}
+		kind, args = hostclient.ContinueEmailKind, hostclient.ContinueEmailArgs{RunID: r.ID, AgentID: r.Orchestrator, AfterCommand: msg.AfterCommand, Text: msg.Text}
 	}
 	raw, _ := json.Marshal(args)
 	c, err := e.enqueueAgentCmd(ctx, tx, r, kind, raw, replyTTL)
@@ -259,13 +260,14 @@ func (e *Engine) resumeRestored(ctx context.Context, tx pgx.Tx, r run, lost []in
 		return credentialRefusal(err)
 	}
 	prompt := continueWorkflow + step + sameTurnReminder
-	if queued, err := e.wakeRun(ctx, tx, r, "", "", prompt); err != nil || queued {
+	msg := hostclient.AgentArgs{AgentID: r.Orchestrator, Text: prompt}
+	if queued, err := e.wakeRun(ctx, tx, r, "", "", msg); err != nil || queued {
 		return err // a stalled run gave its place back: the queue sends it (sendResumePrompt)
 	}
 	if err := goesOn(ctx, tx, r.ID); err != nil {
 		return err
 	}
-	if _, err := e.sendToOrchestrator(ctx, tx, r, lost, nil, nil, prompt); err != nil {
+	if _, err := e.sendToOrchestrator(ctx, tx, r, lost, msg); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, "UPDATE workflow_runs SET status = $2, error = '', updated_at = $3, idle_since = NULL, idle_observation = '' WHERE id = $1", r.ID, Running, e.Now())

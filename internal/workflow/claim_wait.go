@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // claimWaitStatuses are the statuses of a run waiting on Zach: an ask, or a V2 sign-off.
@@ -263,7 +264,7 @@ func (e *Engine) admitChatLocked(ctx context.Context, tx pgx.Tx, r run) (string,
 	if !r.Waits {
 		return "", nil
 	}
-	queued, err := e.wakeRun(ctx, tx, r, "", "", "")
+	queued, err := e.wakeRun(ctx, tx, r, "", "", hostclient.AgentArgs{})
 	if err != nil {
 		return "", err
 	}
@@ -299,9 +300,9 @@ func (e *Engine) admitWake(ctx context.Context, tx pgx.Tx, r run) (queueRank, st
 }
 
 // wakeRun returns true when the queue owns delivery from here.
-// Keep the original prompt alone: resumeAnswered adds failed inputs at send
-// time and links this event before looking for additional queued inputs.
-func (e *Engine) wakeRun(ctx context.Context, tx pgx.Tx, r run, kind, text, prompt string) (bool, error) {
+// Keep the prompt separate from delivery options: later messages append to
+// it and resumeAnswered adds failed inputs at send time.
+func (e *Engine) wakeRun(ctx context.Context, tx pgx.Tx, r run, kind, text string, msg hostclient.AgentArgs) (bool, error) {
 	rk, why, err := e.admitWake(ctx, tx, r)
 	if err != nil || why == "" {
 		return false, err
@@ -318,9 +319,11 @@ func (e *Engine) wakeRun(ctx context.Context, tx pgx.Tx, r run, kind, text, prom
 	if err := e.event(ctx, tx, r, "queued", nil, nil, why); err != nil {
 		return false, err
 	}
+	prompt := msg.Text
+	msg.Text = ""
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status=$2, queue_reason=$3, queue_priority_reason=$4,
- resume_queued_at=$5, resume_prompt=$6, resume_event_id=$7, updated_at=$5, error=''
- WHERE id=$1`, r.ID, Queued, why, rk.Reason, now, prompt, event); err != nil {
+ resume_queued_at=$5, resume_prompt=$6, resume_event_id=$7, resume_options=nullif($8::jsonb - 'agentId', '{}'::jsonb),
+ updated_at=$5, error='' WHERE id=$1`, r.ID, Queued, why, rk.Reason, now, prompt, event, msg); err != nil {
 		return false, err
 	}
 	r.Status, r.ResumeQueuedAt = Queued, &now

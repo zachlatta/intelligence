@@ -311,7 +311,8 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 			}
 			text := fmt.Sprintf("Intelligence: an eligible model is available in %s again. Continue step %d (%s) in this turn.\n\nModel suggestion:\n- %s: %s%s",
 				token, r.Step+1, stepTitle, token, sug.Note, sameTurnReminder)
-			if queued, err := e.wakeRun(ctx, tx, r, "", "", text); err != nil {
+			msg := hostclient.AgentArgs{AgentID: r.Orchestrator, Text: text, Behavior: hostclient.Queue}
+			if queued, err := e.wakeRun(ctx, tx, r, "", "", msg); err != nil {
 				return err
 			} else if queued {
 				if err := e.event(ctx, tx, r, "resume", ptr(r.Step), nil, "Model quota returned, queued to resume."); err != nil {
@@ -319,7 +320,7 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 				}
 				return e.closeModelWait(ctx, tx, w.id, "resumed", nil)
 			}
-			args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, Text: text, Behavior: hostclient.Queue})
+			args, _ := json.Marshal(msg)
 			// A V2 run's orchestrator is in its container's own Paseo daemon.
 			c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
 			if err != nil {

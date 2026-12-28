@@ -677,6 +677,7 @@ type run struct {
 	ParkCommand                                  *string
 	ResumeQueuedAt                               *time.Time
 	ResumePrompt                                 string
+	ResumeOptions                                *hostclient.AgentArgs
 	ResumeEventID                                *int64
 	Def                                          Definition
 	Recovery                                     *quotaRecovery
@@ -706,7 +707,7 @@ func (r run) vars() Vars {
 const runSelect = `SELECT r.id::text, r.host, r.title, r.task_summary, r.input, r.status, r.repo, r.branch, r.requested_repo, r.account_id, r.step, r.workspace_id,
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
-	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime,
+	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_options, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime,
 	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.orchestrator_model_group, r.schedule_id IS NOT NULL, r.automatic_schedule, r.without_environment, r.fixed_action, ` + runWaitsSQL + `, r.orchestrator_recovery
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
@@ -716,7 +717,7 @@ func scanRun(row pgx.Row) (run, error) {
 	var ov OrchestratorOverride
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.TaskSummary, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
-		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime,
+		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeOptions, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime,
 		&ov.Provider, &ov.Model, &ov.Thinking, &r.HostNamed, &ov.Group, &r.Scheduled, &r.AutomaticSchedule, &r.WithoutEnvironment, &r.FixedAction, &r.Waits, &r.Recovery)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
@@ -3221,7 +3222,7 @@ func (e *Engine) sendAnswer(ctx context.Context, tx pgx.Tx, r run, prompt, kind,
 	if err != nil {
 		return err
 	}
-	c, err := e.sendToOrchestrator(ctx, tx, r, lost, nil, nil, prompt)
+	c, err := e.sendToOrchestrator(ctx, tx, r, lost, hostclient.AgentArgs{Text: prompt})
 	if err != nil {
 		return err
 	}
@@ -3358,7 +3359,7 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 	if err != nil {
 		return err
 	}
-	c, err := e.sendToOrchestrator(ctx, tx, r, lost, afterCmd, unparkSubs, prompt)
+	c, err := e.sendToOrchestrator(ctx, tx, r, lost, hostclient.AgentArgs{AfterCommand: afterCmd, UnparkAgents: unparkSubs, Text: prompt})
 	if err != nil {
 		return err
 	}
@@ -3439,19 +3440,27 @@ func (e *Engine) sendResumePrompt(ctx context.Context, tx pgx.Tx, r run) error {
 	if r.ResumePrompt == "" {
 		return e.deliverQueuedInputs(ctx, tx, r, nil)
 	}
-	afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)
-	if err != nil {
-		return err
+	var msg hostclient.AgentArgs
+	if r.ResumeOptions != nil {
+		msg = *r.ResumeOptions
 	}
-	unparkSubs, err := e.parkedSubAgents(ctx, tx, r.ParkCommand, r.Orchestrator)
-	if err != nil {
-		return err
+	// A reply may still be waiting for its park to finish. A retry of a
+	// failed wake has already cleared park_command and saved its own list.
+	if r.ParkCommand != nil {
+		var err error
+		if msg.AfterCommand, err = e.cancelOrAwaitPark(ctx, tx, r.ParkCommand); err != nil {
+			return err
+		}
+		if msg.UnparkAgents, err = e.parkedSubAgents(ctx, tx, r.ParkCommand, r.Orchestrator); err != nil {
+			return err
+		}
 	}
 	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
 	if err != nil {
 		return err
 	}
-	c, err := e.sendToOrchestrator(ctx, tx, r, lost, afterCmd, unparkSubs, r.ResumePrompt)
+	msg.Text = r.ResumePrompt
+	c, err := e.sendToOrchestrator(ctx, tx, r, lost, msg)
 	if err != nil {
 		return err
 	}
@@ -3699,7 +3708,8 @@ func (e *Engine) sendInput(ctx context.Context, tx pgx.Tx, r run, kind, eventTex
 	if err := e.unstall(ctx, tx, r, why); err != nil {
 		return err
 	}
-	if queued, err := e.wakeRun(ctx, tx, r, kind, eventText, prompt); err != nil || queued {
+	msg := hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: continuation, Text: prompt}
+	if queued, err := e.wakeRun(ctx, tx, r, kind, eventText, msg); err != nil || queued {
 		return err
 	}
 	if !landNoticeFrom(ctx) {
@@ -3707,7 +3717,7 @@ func (e *Engine) sendInput(ctx context.Context, tx pgx.Tx, r run, kind, eventTex
 			return err
 		}
 	}
-	c, err := e.sendToOrchestrator(ctx, tx, r, lost, continuation, nil, prompt)
+	c, err := e.sendToOrchestrator(ctx, tx, r, lost, msg)
 	if err != nil {
 		return err
 	}

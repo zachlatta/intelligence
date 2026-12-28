@@ -485,6 +485,92 @@ func checkFailedWake(t *testing.T, p *parkedWake) {
 	}
 }
 
+func TestResumeAfterFailedParkedWake(t *testing.T) {
+	t.Parallel()
+	for _, how := range []string{"with room", "queued", "canceled"} {
+		t.Run(how, func(t *testing.T) {
+			f := newStallFixture(t)
+			queued := how != "with room"
+			p := newParkedWake(t, f, false)
+			if got := runField(t, f.h, p.run, "park_command"); got != nil {
+				t.Fatalf("reply left park_command = %v", got)
+			}
+			failCommand(t, p.b, p.wake, "disconnected")
+			p.tick(t, 0)
+			p.tick(t, 2*time.Minute)
+			failCommand(t, p.b, p.wantRetry(t, parkedReply), "disconnected")
+			p.tick(t, 0)
+			p.tick(t, 2*time.Minute)
+			if got := runField(t, f.h, p.run, "status"); got != workflow.Stalled {
+				t.Fatalf("after failed retry: %v", got)
+			}
+			if queued {
+				hostMinute(t, p.b, f.clock.Now().Truncate(time.Minute), 95, 0.3)
+			}
+			if r := call(t, f.h, http.MethodPost, "/api/workflow-runs/"+p.run+"/resume", `{}`, sameOriginFetch); r.Code != http.StatusNoContent {
+				t.Fatalf("resume: %d %s", r.Code, r.Body)
+			}
+			if queued {
+				if got := runField(t, f.h, p.run, "status"); got != workflow.Queued {
+					t.Fatalf("Resume on full host: %v", got)
+				}
+				if countRows(t, f.d, "SELECT count(*) FROM commands WHERE kind='send_message' AND status<>'failed'") != 0 {
+					t.Fatal("sent before admission")
+				}
+				if got := runField(t, f.h, p.run, "resume_options->'unparkAgents'->>0"); got != "helper-1" {
+					t.Fatalf("queued helper = %v", got)
+				}
+				if how == "canceled" {
+					if err := p.engine.Cancel(t.Context(), f.h.acct.ID, p.run); err != nil {
+						t.Fatal(err)
+					}
+					if got := runField(t, f.h, p.run, "resume_options"); got != nil {
+						t.Fatalf("canceled run kept wake options: %v", got)
+					}
+					return
+				}
+				// A fresh queue worker reads the pending wake from Postgres after restart.
+				p.tick(t, time.Minute)
+				hostMinute(t, p.b, f.clock.Now().Truncate(time.Minute), 20, 0.2)
+				if err := workflow.NewEngine(f.d.Owner, f.clock.Now).StartQueued(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := runField(t, f.h, p.run, "status"); got != workflow.Running {
+				t.Fatalf("after admission: %v", got)
+			}
+			if got := runField(t, f.h, p.run, "resume_options"); got != nil {
+				t.Fatalf("admission left wake options: %v", got)
+			}
+			cmd := p.b.command()
+			var a hostclient.AgentArgs
+			if err := json.Unmarshal(cmd.Args, &a); err != nil {
+				t.Fatal(err)
+			}
+			if cmd.Kind != hostclient.SendMessageKind || a.AgentID != "orch-1" || !slices.Equal(a.UnparkAgents, []string{"helper-1"}) || a.Behavior != hostclient.Queue {
+				t.Fatalf("Resume sent %s to %q with unparkAgents=%v behavior=%q, want send_message to orch-1 with [helper-1] and queue", cmd.Kind, a.AgentID, a.UnparkAgents, a.Behavior)
+			}
+			if strings.Count(a.Text, parkedReply) != 1 || !strings.Contains(a.Text, "Continue this workflow") {
+				t.Fatal("Resume lost or repeated the reply or lost the continuation")
+			}
+			succeed(t, p.b, cmd, `{}`)
+			// A later queue pass and a new idle recovery must leave the helper alone.
+			if err := workflow.NewEngine(f.d.Owner, f.clock.Now).StartQueued(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			p.rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-run", Status: "idle"}}
+			p.tick(t, 0)
+			p.tick(t, 10*time.Minute)
+			if n := countRows(t, f.d, "SELECT count(*) FROM commands WHERE kind='send_message' AND status<>'failed'"); n != 2 {
+				t.Fatalf("got %d messages, want just Resume and the next idle continuation", n)
+			}
+			if n := countRows(t, f.d, "SELECT count(*) FROM commands WHERE kind='send_message' AND status<>'failed' AND args ? 'unparkAgents'"); n != 1 {
+				t.Fatalf("got %d unpark messages, want one", n)
+			}
+		})
+	}
+}
+
 // On a burst devbox being torn down the watchdog wakes nobody, parked or idle: what an agent commits
 // after its branch was pushed is lost with the box. On any other host it does.
 func TestTheWatchdogWakesNobodyOnABoxBeingTornDown(t *testing.T) {
