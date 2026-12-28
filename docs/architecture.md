@@ -60,7 +60,7 @@ One binary, with these commands:
 - `intelligence bot ls|show|create|reflect|message|profile|file|routine|reply|advise|quiet|notify|done|fail|session|runs`: bots
   (Bots, below). `ls` and `show <slug|id>` read through `/api/sql` with the host's key; `create`,
   `reflect`, `message`, `file put|rm` and `routine create|update|run|test-gate` act with an agent approval token; `reply`,
-  `advise`, `quiet`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
+  `advise`, `quiet`, `check`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
   `done`, `fail`, `session request|status|revoke`,
   `runs approve|deny|reply|input|escalate|cancel|launch` and `proposals approve|reject|pass|edit|withdraw` take `--turn <id>` and act, with the host's key, only
   for the bot turn this host runs (`session`, `runs` and `proposals` with the bot's agent session: Bots, Agent

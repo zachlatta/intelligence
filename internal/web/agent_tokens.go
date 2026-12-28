@@ -540,6 +540,8 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 		var req struct {
 			Text string `json:"text"`
 			Hold string `json:"hold"` // approve: "land after run <id> lands" or "land after run <id>'s watch ends"
+			// Check goes with a bot's escalate, and was looked at before (gateEscalation).
+			Check string `json:"check"`
 		}
 		if !decodeWorkflowJSON(w, r, &req) {
 			return

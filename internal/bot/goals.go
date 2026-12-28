@@ -144,6 +144,7 @@ type CheckpointInput struct {
 	MadeProgress *bool   `json:"madeProgress,omitempty"`
 	Reason       string  `json:"reason"`
 	Criteria     *string `json:"criteria,omitempty"`
+	Check        string  `json:"check,omitempty"` // the check that this turn made of what needs_input asks the owner about (ask_gate.go)
 }
 
 const goalColumns = `id::text, account_id, bot_id::text, thread_id::text, title, objective, criteria, status,

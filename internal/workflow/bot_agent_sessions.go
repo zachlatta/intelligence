@@ -131,11 +131,14 @@ func startBotAgentSessionTx(ctx context.Context, tx pgx.Tx, t AgentToken, now ti
 		WHERE id = $1 RETURNING `+agentTokenColumns, t.ID, now, hashSecret(unkept)))
 }
 
+// liveBotSessionSQL is the live agent session of bot $1 of account $2 at $3.
+const liveBotSessionSQL = `SELECT ` + agentTokenColumns + ` FROM agent_approval_tokens
+		WHERE bot_id = $1 AND account_id = $2 AND status = 'approved' AND revoked_at IS NULL AND claimed_at IS NOT NULL AND expires_at > $3
+		ORDER BY decided_at DESC LIMIT 1`
+
 // BotAgentSession is bot botID's live agent session, or ErrNoBotAgentSession.
 func (e *Engine) BotAgentSession(ctx context.Context, account int64, botID string) (AgentToken, error) {
-	t, err := scanAgentToken(e.p.QueryRow(ctx, `SELECT `+agentTokenColumns+` FROM agent_approval_tokens
-		WHERE bot_id = $1 AND account_id = $2 AND status = 'approved' AND revoked_at IS NULL AND claimed_at IS NOT NULL AND expires_at > $3
-		ORDER BY decided_at DESC LIMIT 1`, botID, account, e.Now()))
+	t, err := scanAgentToken(e.p.QueryRow(ctx, liveBotSessionSQL, botID, account, e.Now()))
 	if errors.Is(err, ErrNotFound) {
 		return t, ErrNoBotAgentSession
 	}

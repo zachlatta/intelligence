@@ -29,6 +29,7 @@ type botGoalOp struct {
 	Title        *string `json:"title"`
 	Objective    *string `json:"objective"`
 	Criteria     *string `json:"criteria"`
+	Check        string  `json:"check"`
 	ThreadID     string  `json:"threadId"`
 	MaxRounds    *int    `json:"maxRounds"`
 	StallLimit   *int    `json:"stallLimit"`
@@ -177,6 +178,7 @@ func (a *app) botTurnGoalsPost(acct accounts.Account, host string) http.HandlerF
 				MadeProgress: op.MadeProgress,
 				Reason:       op.Reason,
 				Criteria:     op.Criteria,
+				Check:        op.Check,
 			})
 			if err != nil {
 				botAnswer(w, err)

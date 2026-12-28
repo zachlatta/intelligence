@@ -168,6 +168,7 @@ type CommsPost struct {
 	Owner    string `json:"owner,omitempty"`    // the slug of the bot that carries the topic; else the first a post there wakes
 	Kind     string `json:"kind,omitempty"`     // why only the owner can decide what it asks them (question_kinds.go)
 	New      bool   `json:"new,omitempty"`      // what it asks the owner is none of what they are asked already (question_joins.go)
+	Check    string `json:"check,omitempty"`    // the check that this turn made of what it asks the owner about (ask_gate.go)
 }
 
 // CommsPosted is what a post did. Notice is what the topic was told of it, when there is something: a wake that

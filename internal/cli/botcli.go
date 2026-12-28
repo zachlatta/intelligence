@@ -151,11 +151,18 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
   intelligence bot goal ls [--bot <slug>] [--status open|all]
   intelligence bot goal show <id-or-prefix> [--bot <slug>]
   intelligence bot goal create [--bot <slug>] --objective <text>|@<file>|- [--title <t>] [--criteria <c>] [--max-rounds <n>] [--stall-limit <n>]
-  intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <text> [--made-progress=true|false] [--reason <text>] [--criteria <text>]
+  intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <text> [--made-progress=true|false] [--reason <text>] [--criteria <text>] [--check <id>]
   intelligence bot goal pause|resume|cancel <id-or-prefix> [--bot <slug>] [--reason <text>]
   intelligence bot quiet --turn <id> [--summary <text>]
+  intelligence bot check --turn <id> --ask <title, topic or goal id> [--request <id>[,<id>...]] [--queue <host/owner/name> --mode off|shadow|land]
+      [--actions <list> and the scope of a session request]
+      Before you ask the owner something: read, live, what it is about. It answers with how each stands, what the owner said
+      lately, and a check id. ask: they are needed. done, pending, refused, bot, over: do not ask. Then put --check <id> with
+      the notify, comms post, goal checkpoint, session request or runs escalate of this turn (in a proposal's JSON: "check").
+      Without a check of the same turn, or once what it read has changed, the question is sent back (exit 1) with how it
+      stands now and the id to send it again with. An urgent notice needs none. A check allows nothing.
   intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent|emergency]
-      [--reason decision|asked|urgent] [--about <message id>[,...]] [--asked <message id>] [--request <id>] [--new]
+      [--reason decision|asked|urgent] [--about <message id>[,...]] [--asked <message id>] [--request <id>] [--new] [--check <id>]
       [--kind money|message|new_access|cannot_be_undone]
       The one way to bring background work to the owner. With --owner-main it is a post in the main chat and a
       notification, and needs its reason: decision (only the owner can decide it), asked (the outcome of
@@ -196,7 +203,7 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
       [--status active|paused] [--host <host>, or "" for the bot's own]
   intelligence bot routine pause|resume|rm --turn <id> <routine id>
   intelligence bot comms channels | topics [--channel <slug>] [--status open|waiting_owner|resolved|all] | read <topic-id>
-  intelligence bot comms post [--channel <slug>] --topic <title or id> --text <text>|@<file>|- [--ref <kind:id>]... [--escalate] [--kind <kind>] [--new] [--owner <slug>]
+  intelligence bot comms post [--channel <slug>] --topic <title or id> --text <text>|@<file>|- [--ref <kind:id>]... [--escalate] [--kind <kind>] [--new] [--check <id>] [--owner <slug>]
       Channels, once the owner lets the bot in (its topic wakes setting). @<slug> in the text wakes that bot (4 at most), @_<slug>
       only tells it, @owner or --escalate asks the owner. The first bot woken in a topic carries it, unless --owner names another. A name in code marks (backticks) wakes nobody, and the answer says so. A ref is owner_message:<id>, run:<id>, proposal:<id> or page:<slug>/pages/<file>.md
   intelligence bot comms react <message-id> <emoji> [--remove]
@@ -216,7 +223,7 @@ approval link, and once they approve it every later turn of this bot manages run
       (--scope all | --workflow <id>[,<id>...]... | --repo <path>|.|origin|<host/owner/name> | --run <id>)
       [--launch-repo <repo>]... [--ttl 7d] [--reason <text>|@<file>|-]
   intelligence bot session status|revoke --turn <id>
-  intelligence bot runs approve|deny|reply|input|escalate|cancel --turn <id> --run <id or prefix> [--text|--why <text>|@<file>|-]
+  intelligence bot runs approve|deny|reply|input|escalate|cancel --turn <id> --run <id or prefix> [--text|--why <text>|@<file>|-] [--check <id>]
       approve [--hold 'land after run <id> lands' or "land after run <id>'s watch ends"]: the run waits for that run, then
       lands. A hold is never a time. An approval stays good when main moves: never send a run back only to rebase.
   intelligence bot runs launch --turn <id> --workflow <id> --input <text>|@<file>|- [--repo <repo>]
@@ -289,7 +296,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want ls, show, create, update, delete, propose, reflect, message, profile, file, routine, reply, quiet, notify, done, fail, session, runs or queue"))
+		return usage(errors.New("want ls, show, create, update, delete, propose, reflect, message, profile, file, routine, reply, quiet, check, notify, done, fail, session, runs or queue"))
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		fmt.Fprintln(stdout, BotCLIUsage)
@@ -299,8 +306,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"reply", "advise", "delegate", "goal", "quiet", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "queue", "proposals", "comms", "page"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, advise, delegate, goal, quiet, notify, file, routine, profile, done, fail, session, runs, queue, proposals, comms and page")
+	if inContainer && !slices.Contains([]string{"reply", "advise", "delegate", "goal", "quiet", "check", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "queue", "proposals", "comms", "page"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, advise, delegate, goal, quiet, check, notify, file, routine, profile, done, fail, session, runs, queue, proposals, comms and page")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
@@ -332,6 +339,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	noAnswer, urgent := fs.Bool("no-answer", false, ""), fs.Bool("urgent", false, "")
 	about, asked, passOn, request := str("about"), fs.Int64("asked", 0, ""), str("pass-on"), str("request")
 	kind := str("kind")
+	check, askTitle, queueRepo, mode := str("check"), str("ask"), str("queue"), str("mode")
 	join, settle, settledBy, isNew := str("join"), str("settle"), str("ref"), fs.Bool("new", false, "")
 	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
 	legacyPrompt := fs.Bool("legacy-prompt", false, "")
@@ -1031,16 +1039,19 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			sub: sub, pos: pos, visited: visited, inContainer: inContainer,
 			botFlag: *botFlag, turn: *turn, getenv: getenv,
 			goalID: *goalIDFlag, objective: *objective, title: *title, criteria: *criteria,
-			decision: *decision, progress: *progress, reason: *reason, status: *routineStatus,
+			decision: *decision, progress: *progress, reason: *reason, status: *routineStatus, check: *check,
 			thread: *thread, maxRounds: *maxRounds, stallLimit: *stallLimit,
 			madeProgress: *madeProgress, preempt: *preempt,
 			readText: readText, withKey: withKey, withToken: withToken, usage: usage,
 		})
 	case "quiet":
 		return withKey("/quiet", map[string]string{"summary": *summary})
+	case "check":
+		return botCheckCLI(ctx, botCheckArgs{ask: *askTitle, requests: *request, queue: *queueRepo, mode: *mode, actions: *actions, scope: *scope, repo: *repo,
+			run: *runRef, ttl: *ttl, dir: getenv("PWD"), workflows: wfs, launchRepos: launchRepos}, withKey, usage)
 	case "notify":
 		req, err := botNotifyRequest(botNotifyArgs{title: *title, body: *body, urgency: *urgency, withdraw: *withdrawPost, why: *why, passOn: *passOn,
-			reason: *reason, request: *request, asked: *asked, about: *about, join: *join, settle: *settle, ref: *settledBy, kind: *kind, isNew: *isNew}, readText)
+			reason: *reason, request: *request, asked: *asked, about: *about, join: *join, settle: *settle, ref: *settledBy, kind: *kind, isNew: *isNew, check: *check}, readText)
 		if err != nil {
 			return usage(err)
 		}
@@ -1075,9 +1086,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if err != nil {
 			return usage(err)
 		}
-		return c.print(c.do(http.MethodPost, p, "", map[string]any{"op": "request", "scope": sc, "scopeValue": value,
+		return c.print(c.do(http.MethodPost, p, "", withCheck[any](map[string]any{"op": "request", "scope": sc, "scopeValue": value,
 			"workflows": workflows, "actions": strings.Split(*actions, ","), "launchRepos": launchRepos.resolved(ctx, getenv("PWD")),
-			"ttl": *ttl, "reason": why}))
+			"ttl": *ttl, "reason": why}, *check)))
 	case "runs":
 		switch sub {
 		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate, workflow.AgentTokenCancel:
@@ -1104,7 +1115,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if sub != workflow.AgentTokenApprove && sub != workflow.AgentTokenDeny && sub != workflow.AgentTokenEscalate && sub != workflow.AgentTokenCancel && strings.TrimSpace(msg) == "" {
 				return usage(fmt.Errorf("runs %s needs --text <text>|@<file>|-", sub))
 			}
-			return say("/runs/"+ref+"/"+sub, runActionBody(msg, *hold))
+			return say("/runs/"+ref+"/"+sub, withCheck(runActionBody(msg, *hold), *check))
 		case workflow.AgentTokenLaunch:
 			wf := strings.ToLower(strings.TrimSpace(strings.Join(wfs, ",")))
 			if !uuidRe.MatchString(wf) {
@@ -1243,9 +1254,9 @@ func (c agentTokenClient) botSQL(query string) int {
 }
 
 type botNotifyArgs struct {
-	title, body, urgency, withdraw, why, passOn, reason, request, about, join, settle, ref, kind string
-	asked                                                                                        int64
-	isNew                                                                                        bool
+	title, body, urgency, withdraw, why, passOn, reason, request, about, join, settle, ref, kind, check string
+	asked                                                                                               int64
+	isNew                                                                                               bool
 }
 
 // botNotifyRequest is what bot notify sends: taking a post back or passing one on stands alone.
@@ -1291,6 +1302,7 @@ func botNotifyRequest(a botNotifyArgs, readText func(name, v string) (string, er
 	if a.isNew {
 		req["new"] = true
 	}
+	withCheck[any](req, a.check)
 	if a.asked != 0 {
 		req["asked"] = a.asked
 	}

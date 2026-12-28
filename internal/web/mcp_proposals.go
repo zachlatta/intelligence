@@ -405,6 +405,7 @@ var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":fa
 	`"on_success",` +
 	`"on_any_finish"` +
 	`],"description":"Optional, run proposals only: when dependencies are satisfied (default on_success)"},` +
+	`"check":{"type":"string","maxLength":36,"description":"Optional: the id of the check that a bot's turn made before it files with its host's key (intelligence bot check); not looked at here"},` +
 	`"secretSlots":{"type":"array","maxItems":10,"items":{"type":"object","additionalProperties":false,"required":[` +
 	`"name"` +
 	`],"properties":{` +

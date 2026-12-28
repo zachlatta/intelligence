@@ -84,7 +84,7 @@ func botCommsCLI(c agentTokenClient, cmd string, args []string, inContainer bool
 	text, owner, decision := fs.String("text", "", ""), fs.String("owner", "", ""), fs.String("decision", "", "")
 	why, question := fs.String("why", "", ""), fs.String("question", "", "")
 	escalate, remove, isNew := fs.Bool("escalate", false, ""), fs.Bool("remove", false, ""), fs.Bool("new", false, "")
-	decisionKind := fs.String("kind", "", "")
+	decisionKind, check := fs.String("kind", "", ""), fs.String("check", "", "")
 	var refs refsFlag
 	fs.Var(&refs, "ref", "")
 	pos, err := botFlags(fs, rest)
@@ -147,8 +147,12 @@ func botCommsCLI(c agentTokenClient, cmd string, args []string, inContainer bool
 			}
 			list = append(list, ref)
 		}
-		a := c.do(http.MethodPost, base+"/comms/post", "", map[string]any{"channel": strings.TrimPrefix(*channel, "#"), "topic": *topic, "text": body, "refs": list,
-			"escalate": *escalate, "owner": strings.TrimPrefix(*owner, "@"), "new": *isNew, "kind": *decisionKind})
+		req := map[string]any{"channel": strings.TrimPrefix(*channel, "#"), "topic": *topic, "text": body, "refs": list,
+			"escalate": *escalate, "owner": strings.TrimPrefix(*owner, "@"), "new": *isNew, "kind": *decisionKind}
+		if *check != "" {
+			req["check"] = *check
+		}
+		a := c.do(http.MethodPost, base+"/comms/post", "", req)
 		code := c.printJSON(a)
 		var posted struct {
 			Notice string `json:"notice"`

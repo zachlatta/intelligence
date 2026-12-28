@@ -70,6 +70,8 @@ type ProposalRequest struct {
 	// SecretSlots declares metadata-only optional secret slots (name, purpose, username, multiline;
 	// never values) that Zach may fill when approving a run proposal.
 	SecretSlots []SecretRequest `json:"secretSlots,omitempty"`
+	// Check is the check that a bot's turn made of it first (README, Bots: Check before asking). It grants nothing.
+	Check string `json:"check,omitempty"`
 }
 
 type proposalFilerAgentKey struct{}

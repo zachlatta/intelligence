@@ -470,6 +470,7 @@ type Notice struct {
 	Join           string  `json:"join"`     // a question of the account's whose answer the turn waits for as well (JoinQuestion), and nothing else
 	Settle         string  `json:"settle"`   // a question of the account's that the owner's own message Ref answered (SettlePost), and nothing else
 	Ref            Ref     `json:"ref"`
+	Check          string  `json:"check"` // the check that this turn made of what a decision is about (ask_gate.go)
 }
 
 // Notified is what became of a notice: delivered (a notification_events row, and a Web Push)

@@ -67,6 +67,7 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bot-turns/{id}/advise", a.hostWrite(a.botTurnBound(a.botTurnAdvise)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/delegate", a.hostWrite(a.botTurnBound(a.botTurnDelegate)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/quiet", a.hostWrite(a.botTurnBound(a.botTurnQuiet)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/checks", a.hostWrite(a.botTurnBound(a.botTurnCheck)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/notify", a.hostWrite(a.botTurnBound(a.botTurnNotify)))
 	mux.HandleFunc("GET /api/bot-turns/{id}/files", a.hostRead(a.botTurnBound(a.botTurnFilesGet)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/files", a.hostWrite(a.botTurnBound(a.botTurnFilesPost)))

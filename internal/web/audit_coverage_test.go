@@ -215,6 +215,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/bot-turns/{id}/advise":                        {ExemptReason: "bot advisory prefill recorded in workflow_prefill_entries"},
 	"POST /api/bot-turns/{id}/delegate":                      {ExemptReason: "bot-to-bot turn delegation recorded in bot_messages and bot_turns"},
 	"POST /api/bot-turns/{id}/quiet":                         {ExemptReason: "high-frequency routine quiet outcome recorded on bot_turns"},
+	"POST /api/bot-turns/{id}/checks":                        {ExemptReason: "a bot turn's live check before it asks the owner, kept in bot_ask_checks; it grants and changes nothing"},
 	"POST /api/bot-turns/{id}/notify":                        {ExemptReason: "bot turn notification recorded in bot_owner_posts and notification_events"},
 	"POST /api/bot-turns/{id}/files":                         {Trail: "bot_file_revisions"},
 	"POST /api/bot-turns/{id}/routines":                      {Trail: "audit_events"},

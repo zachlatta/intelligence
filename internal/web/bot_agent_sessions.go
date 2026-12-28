@@ -31,7 +31,8 @@ func (a *app) botAgentSessionRoutes(mux *http.ServeMux) {
 // botSessionRequest is POST /api/bot-turns/{id}/agent-session: op request (with the agent token
 // request's fields), status or revoke.
 type botSessionRequest struct {
-	Op string `json:"op"`
+	Op    string `json:"op"`
+	Check string `json:"check"` // the check that this turn made of what it asks for (bot.GateAsk)
 	workflow.AgentTokenRequest
 }
 

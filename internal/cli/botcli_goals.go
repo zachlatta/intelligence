@@ -8,19 +8,19 @@ import (
 )
 
 type botGoalCLIArgs struct {
-	sub, botFlag, turn                 string
-	goalID, objective, title, criteria string
-	decision, progress, reason, status string
-	thread                             string
-	maxRounds, stallLimit              int
-	madeProgress, preempt, inContainer bool
-	pos                                []string
-	visited                            map[string]bool
-	getenv                             func(string) string
-	readText                           func(flagName, raw string) (string, error)
-	withKey                            func(action string, body any) int
-	withToken                          func(method, path string, body any) int
-	usage                              func(err error) int
+	sub, botFlag, turn                        string
+	goalID, objective, title, criteria        string
+	decision, progress, reason, status, check string
+	thread                                    string
+	maxRounds, stallLimit                     int
+	madeProgress, preempt, inContainer        bool
+	pos                                       []string
+	visited                                   map[string]bool
+	getenv                                    func(string) string
+	readText                                  func(flagName, raw string) (string, error)
+	withKey                                   func(action string, body any) int
+	withToken                                 func(method, path string, body any) int
+	usage                                     func(err error) int
 }
 
 func runBotGoalCLI(c agentTokenClient, a botGoalCLIArgs) int {
@@ -107,6 +107,9 @@ func runBotGoalTurnCLI(a botGoalCLIArgs, id string) int {
 				return a.usage(err)
 			}
 			req["criteria"] = cText
+		}
+		if a.check != "" {
+			req["check"] = a.check
 		}
 		return a.withKey("/goals", req)
 	case "pause", "resume", "cancel":
