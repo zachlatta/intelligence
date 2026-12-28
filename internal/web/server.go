@@ -76,7 +76,7 @@ type Config struct {
 	// to the bot once (bot.Store.ReplyWords; BOT_REPLY_LENGTH_CHECK). 0: none is.
 	BotReplyWords int
 	// BotAskChecks holds a bot's questions to its owner to a live check of what they are about
-	// (bot.Store.CheckAsks).
+	// (bot.Store.CheckAsks; BOT_ASK_CHECK).
 	BotAskChecks bool
 	// HostMonitoringOrder is the hosts Host monitoring (/resources) lists first, in order
 	// (HOST_MONITORING_ORDER); remaining hosts follow in their existing order.

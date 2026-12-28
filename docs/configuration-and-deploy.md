@@ -177,6 +177,8 @@ Server:
 - `BOT_REPLY_LENGTH_CHECK`: optional; `off` posts every reply of a bot at once. Unset or `on`, one whose part
   in view is too long for the owner is sent back to the bot once (Length of a reply, above). Anything else
   stops the server.
+- `BOT_ASK_CHECK`: optional; `off` lets every question of a bot to its owner through as it is. Unset or `on`, one needs a
+  live check of what it is about (Check before asking, in [`bots.md`](bots.md)). Anything else stops the server.
 - `EMBED_SIGNING_KEY`: optional; at least 32 random characters that sign the links review cards frame
   (`/embed/...?token=`). Unset, the key is derived from the read-only role's password. Set or change it to
   end every link handed out before; cards mint new ones.

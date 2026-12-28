@@ -185,6 +185,16 @@ func TestServerConfigReadsTheBotReplyLengthCheck(t *testing.T) {
 	}
 }
 
+func TestServerConfigReadsTheBotAskCheck(t *testing.T) {
+	t.Parallel()
+	for v, want := range map[string]bool{"": true, "on": true, " off ": false, "maybe": false} {
+		c, err := serverConfig(env(map[string]string{"DATABASE_URL": "postgres://owner@db/app", "READONLY_DATABASE_URL": "postgres://reader:pw@db/app", "BOT_ASK_CHECK": v}))
+		if (err != nil) != (v == "maybe") || err == nil && c.BotAskChecks != want {
+			t.Errorf("%q: %v (%v), want %v", v, c.BotAskChecks, err, want)
+		}
+	}
+}
+
 func TestServerConfigParsesHostMonitoringOrder(t *testing.T) {
 	base := func(order string) map[string]string {
 		m := map[string]string{

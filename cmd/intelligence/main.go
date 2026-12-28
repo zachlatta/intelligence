@@ -208,7 +208,10 @@ type serverSettings struct {
 	WorkflowContainerRuntime bool
 	// BOT_REPLY_LENGTH_CHECK=off posts every reply of a bot at once; unset or on, one to the owner that is
 	// too long is sent back to the bot once.
-	BotReplyWords       int
+	BotReplyWords int
+	// BOT_ASK_CHECK=off lets every question of a bot to its owner through as it is; unset or on, one needs a live
+	// check of what it is about, made in the same turn.
+	BotAskChecks        bool
 	HostMonitoringOrder []string // HOST_MONITORING_ORDER: comma-separated hosts to list first on /resources
 	// PDW_URL (an HTTPS origin), PDW_API_KEY (a feed:voice-memos key) and PDW_INTELLIGENCE_ACCOUNT
 	// (the username whose workflows its voice memos start) turn voice memo triggers on; unset, they are off.
@@ -337,6 +340,13 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 	case "off":
 	default:
 		return c, fmt.Errorf("BOT_REPLY_LENGTH_CHECK=%q: want on or off", v)
+	}
+	switch v := strings.TrimSpace(getenv("BOT_ASK_CHECK")); v {
+	case "", "on":
+		c.BotAskChecks = true
+	case "off":
+	default:
+		return c, fmt.Errorf("BOT_ASK_CHECK=%q: want on or off", v)
 	}
 	var err error
 	if c.RunCheckpoints, err = runCheckpointsConfig(getenv); err != nil {
@@ -797,7 +807,7 @@ func serve(ctx context.Context) error {
 		OutlinerURL: c.OutlinerURL, PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 		HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
 		BrokerEndpoints:          subbroker.DefaultEndpoints(os.Getenv),
-		WorkflowContainerRuntime: c.WorkflowContainerRuntime, BotReplyWords: c.BotReplyWords, HostMonitoringOrder: c.HostMonitoringOrder,
+		WorkflowContainerRuntime: c.WorkflowContainerRuntime, BotReplyWords: c.BotReplyWords, BotAskChecks: c.BotAskChecks, HostMonitoringOrder: c.HostMonitoringOrder,
 		DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
 		DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
 		DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW, DevboxPDWIngest: c.DevboxPDWIngest,

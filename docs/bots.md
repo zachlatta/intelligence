@@ -420,7 +420,8 @@ decided where it was before.
   `intelligence` from before this cannot send a check; the next one can.
 - *What became of each*: `SELECT l.at, l.path, l.verdict, l.why, c.target, c.outcome, c.source FROM bot_ask_log l LEFT JOIN bot_ask_checks c ON
   c.id = l.check_id AND c.kind <> 'words' ORDER BY l.id DESC`.
-- `Store.CheckAsks` holds questions to a check; off, they go out as before, and checks can still be made.
+- *To turn it off*: `BOT_ASK_CHECK=off`, and restart the server. Questions then go out as before. Nothing that was
+  refused is asked by itself, and no request or approval changes.
 
 **The main chat** (`bots.owner_main`, `internal/bot/sides.go`, `owner_posts.go`, `returns.go`,
 `main_words.go`). A bot's main chat can be only its owner and the bot. New bots start with it on
