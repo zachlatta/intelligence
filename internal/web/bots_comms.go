@@ -187,7 +187,11 @@ func (a *app) hydrateTopicCards(ctx context.Context, r *http.Request, v viewer, 
 		return nil, err
 	}
 	for _, x := range list {
-		if c, ok := a.hydrateOneMCPApp(r, v.acct, x.id, x.server, x.uri, x.tool, x.result); ok {
+		c, ok, err := a.hydrateOneMCPApp(r, v.acct, x.id, x.server, x.uri, x.tool, x.result)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
 			out[x.turn] = append(out[x.turn], c)
 		}
 	}

@@ -2,7 +2,7 @@
 // under one key, as are a live reply and the reply it becomes, so each changes in place.
 
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamStart, BotStreamStep, BotStreamStop, BotStreamTurn, BotStreamWork } from "../api/types.gen";
+import type { BotGroupResult, BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamStart, BotStreamStep, BotStreamStop, BotStreamTurn, BotStreamWork } from "../api/types.gen";
 import { mountMCPAppCard, type MountedMCPApp } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
 import { doingNow, startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
@@ -10,7 +10,7 @@ import { copyButton, copyText, messageText, SAID_MS, tableText } from "./copy";
 import { hitInDetails, splitDetails } from "./details";
 import { colour, colourSoon } from "./highlight";
 import { patchHTML } from "./html";
-import { cardURL, holdsRequest, needKey, requestAlone, withGroupResults } from "./needs";
+import { cardURL, holdsRequest, needKey, requestAlone, steadyOrder, withGroupResults, type Need } from "./needs";
 import { PostRequest } from "./needsyou";
 import { isOutlinerCard, OutlinerCard } from "./outliner_card";
 import { sharedPictures } from "./pictures";
@@ -92,13 +92,18 @@ function dress(n: ChildNode): ChildNode {
  * sent again updates it in place. In a saved copy of the chat (saved) nothing in it can be used, as what
  * it asks may be answered already: the live chat's card then takes its place, in a frame of its own that
  * knows nothing of the copy's. A live card that a saved copy shows again for a while (Engine.jumpToLatest)
- * is only held meanwhile: its frame, and what was typed in it, stay.
+ * is only held meanwhile: its frame, and what was typed in it, stay. The app hears of another version of its
+ * request, or that it is gone, and says when it holds what the reader changed (onDirty).
  */
-export const McpApp = memo(function McpApp({ card, saved, onUse, edited = false }: { edited?: boolean; card: BotStreamCard; onUse?: (active: boolean) => void; saved: boolean }): ReactNode {
+export const McpApp = memo(function McpApp({ card, saved, version, gone = false, onUse, onDirty }: {
+  card: BotStreamCard; saved: boolean; version?: string; gone?: boolean; onUse?: (active: boolean) => void; onDirty?: (dirty: boolean) => void;
+}): ReactNode {
   const engine = useEngine();
   const ref = useRef<HTMLDivElement>(null);
   const useRefCallback = useRef(onUse);
   useRefCallback.current = onUse;
+  const dirtyCallback = useRef(onDirty);
+  dirtyCallback.current = onDirty;
   const cardRef = useRef(card);
   cardRef.current = card;
   const appRef = useRef<MountedMCPApp | null>(null);
@@ -108,9 +113,9 @@ export const McpApp = memo(function McpApp({ card, saved, onUse, edited = false 
   const fromCopy = copy.current;
   useLayoutEffect(() => {
     const app = mountMCPAppCard(cardRef.current, {
-      edited,
       renew: () => engine.reconnect(),
       onUse: (active) => useRefCallback.current?.(active),
+      onDirty: (dirty) => dirtyCallback.current?.(dirty),
       onDecision: (outcome, key) => { engine.haptics.once(key, outcome); },
     });
     app.iframe.style.height = height.current;
@@ -124,10 +129,25 @@ export const McpApp = memo(function McpApp({ card, saved, onUse, edited = false 
     };
   }, [engine, fromCopy]);
   useLayoutEffect(() => {
-    if (saved === fromCopy) appRef.current?.update(card); // a live frame hears nothing from a copy
-  }, [card, saved, fromCopy]);
+    if (saved === fromCopy) appRef.current?.update(card, { version, gone }); // a live frame hears nothing from a copy
+  }, [card, saved, fromCopy, version, gone]);
   return <div ref={ref} inert={saved} data-saved-card={saved || undefined} className={cx(saved && "opacity-60")} />;
-}, (a, b) => a.card === b.card && a.saved === b.saved);
+}, (a, b) => a.card === b.card && a.saved === b.saved && a.version === b.version && a.gone === b.gone);
+
+const isReview = (c: BotStreamCard): boolean => c.server === "intelligence" && c.resourceUri === "ui://intelligence/review";
+
+/** Cards are the cards of a message. The app of a review card that the message no longer has stays in its place, to say
+ *  so, or to hold what the reader changed in it. */
+export function Cards({ cards, saved, results }: { cards: BotStreamCard[]; saved: boolean; results?: BotGroupResult[] }): ReactNode {
+  const before = useRef<BotStreamCard[]>([]);
+  const has = new Set(cards.map((c) => c.id));
+  const gone = new Set(saved ? [] : before.current.filter((c) => isReview(c) && !has.has(c.id)));
+  const list = steadyOrder(before.current.map((c) => c.id), [...cards, ...gone], (c) => c.id);
+  useLayoutEffect(() => {
+    if (!saved) before.current = list;
+  });
+  return withGroupResults(list, results).map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} gone={gone.has(c)} saved={saved} />));
+}
 
 /** CopyMessage copies the whole message as it was written, also what is folded in it, and turns into a tick. */
 function CopyMessage({ m }: { m: BotStreamMessage }): ReactNode {
@@ -199,14 +219,21 @@ function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; save
   const need = useApp((s) => (request && asked ? s.needs.items.find((n) => holdsRequest(n, request) && (open || n.postId === post.id || Boolean(n.postRequestId && n.postRequestId !== request.id))) : undefined));
   const key = need ? needKey(need) : "";
   const settled = useApp((s) => Boolean(s.settled[key]));
+  // the app of a request that no longer waits stays while it holds what the reader changed
+  const [dirty, setDirty] = useState(false);
+  const last = useRef<Need | null>(null);
+  const live: Need | null = need && request && !settled ? { ...requestAlone(need, request), key, lostFiles: false } : null;
+  const held = dirty && last.current?.card ? last.current : null;
+  const about = live ? (held && !live.card ? { ...live, card: held.card } : live) : held && { ...held, gone: true };
+  useLayoutEffect(() => { last.current = about; });
   const reply = (quiet: boolean, label: string): ReactNode => (
     <AnswerButton bot={chat.bot} goal={{ id: post.id, threadId: chat.threadId, title: post.title, post: true }} label={label} quiet={quiet} disabled={saved} className={request ? "pointer-coarse:min-h-11" : ""} />
   );
   const closed = (post.status === "withdrawn" && OUTCOMES[request?.outcome ?? ""]) || CLOSED[post.status];
   return (<>
-    {need && request && !settled && <PostRequest key={key} need={{ ...requestAlone(need, request), key, lostFiles: false }} saved={saved}>{open && reply(true, "Reply")}</PostRequest>}
+    {about && <PostRequest need={about} saved={saved} onDirty={setDirty}>{open && reply(true, "Reply")}</PostRequest>}
     <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
-      {open && request && !need && <>
+      {open && request && !need && !about && <>
         <a data-review href={cardURL(request)} aria-label={`Open: ${post.title}`}
           className="tap inline-flex shrink-0 items-center rounded-full border border-solid border-line-strong px-3.5 py-1 text-[13px] font-semibold text-fg no-underline hover:bg-raised hover:text-fg pointer-coarse:min-h-11">Open</a>
         {reply(true, "Reply")}
@@ -235,7 +262,7 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
       {post && <PostReason post={post} chat={chat} />}
       {html && <ReplyText html={html} arrives={arrives.current} find={props.find ?? ""} foundAt={props.foundAt ?? 0} />}
       {post && <PostFoot post={post} chat={chat} saved={props.saved} />}
-      {withGroupResults(message?.cards ?? [], results).map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} saved={props.saved} />))}
+      <Cards cards={message?.cards ?? []} results={results} saved={props.saved} />
       {message?.backupModel && (
         <p className="mt-1.5 text-xs text-muted wrap-anywhere" data-backup>Answered by the backup model {message.backupModel}: {message.backupFor} could not run.</p>
       )}

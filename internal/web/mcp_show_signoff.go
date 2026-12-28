@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -59,9 +58,9 @@ func (a *app) mcpShowSignoff(r *http.Request, account int64, ref string) (map[st
 	ref = strings.ToLower(strings.TrimSpace(ref))
 	switch {
 	case ref == "":
-		return nil, errors.New("id is required: a workflow_runs.id or a unique prefix of one")
+		return nil, missingTarget("id is required: a workflow_runs.id or a unique prefix of one")
 	case !proposalPrefixRe.MatchString(ref):
-		return nil, errors.New("id must be a run id or a prefix of one")
+		return nil, missingTarget("id must be a run id or a prefix of one")
 	}
 	rows, err := a.cfg.DB.Query(r.Context(), `SELECT id::text FROM workflow_runs
 		WHERE account_id = $1 AND id::text LIKE $2 || '%'
@@ -75,14 +74,14 @@ func (a *app) mcpShowSignoff(r *http.Request, account int64, ref string) (map[st
 	}
 	switch {
 	case len(found) == 0:
-		return nil, fmt.Errorf("no run matching %q in this account", ref)
+		return nil, missingTargetf("no run matching %q in this account", ref)
 	case len(found) > 1 && found[0] != ref:
-		return nil, fmt.Errorf("id %q matches more than one run; use a longer prefix", ref)
+		return nil, missingTargetf("id %q matches more than one run; use a longer prefix", ref)
 	}
 	s, err := a.wf.SignoffAskOf(r.Context(), account, found[0], 0)
 	switch {
 	case errors.Is(err, workflow.ErrNotSignoff):
-		return nil, fmt.Errorf("run %s is not on a sign-off step: to draft a reply to its ask for the human, use workflow_prefill; the human answers at %s/workflow-runs/%s", found[0], requestOrigin(a.cfg, r), found[0])
+		return nil, missingTargetf("run %s is not on a sign-off step: to draft a reply to its ask for the human, use workflow_prefill; the human answers at %s/workflow-runs/%s", found[0], requestOrigin(a.cfg, r), found[0])
 	case err != nil:
 		return nil, err
 	}

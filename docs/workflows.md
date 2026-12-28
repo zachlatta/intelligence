@@ -500,6 +500,13 @@ cookie and a form token.
 - The buttons start off and the forms without an address. The panel's script turns them on only when
   `location.ancestorOrigins` is exactly a frame with no origin (the card) in a page of this site. In a browser
   without `ancestorOrigins` the panel links to the request's own page instead.
+- What the reader changed in a panel is never replaced without them seeing it. One rule says so for every
+  reason to replace a panel (`ts/lib/panel_gate.ts`): a new address, revision, group member or first request
+  of a group, a renewal, a read that failed and a request that is gone. An untouched panel gives way. Changed
+  checkboxes go on to the same version. Anything else stays in place with its buttons off, its passwords and
+  secrets cleared and a notice, and a new panel loads only when the reader presses for it. So does the answer
+  to a press that the server refused: it says that nothing was recorded or kept. The panel tells
+  the card only that it holds changes, never what they are.
 - A Bots page frames only this site and the Outliner it is set to, so a card stays where it is, and no card but
   the review card may frame this site (`validFrameOrigin`).
 

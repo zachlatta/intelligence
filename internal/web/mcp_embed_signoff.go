@@ -203,26 +203,30 @@ func (a *app) embedSignoffPage(w http.ResponseWriter, r *http.Request) {
 	_ = embedSignoffTmpl.Execute(w, data)
 }
 
+// signoffEmbedError is what the panel says of a refusal. It comes back empty, so it also says what is lost.
 func signoffEmbedError(code string) string {
+	why := ""
 	switch code {
 	case "bad_password":
-		return "Enter your Intelligence password to decide: it was missing or wrong."
+		why = "Enter your Intelligence password to decide: it was missing or wrong."
 	case "locked":
-		return "Too many wrong passwords. Wait 15 minutes, or answer it in Intelligence."
+		why = "Too many wrong passwords. Wait 15 minutes, or answer it in Intelligence."
 	case "changed":
 		return "This ask changed since you read it: it was answered elsewhere, the run moved, or it asked again. Here it is as it is now."
 	case "secrets":
-		return "Nothing was sent. Fill in every secret, or choose to answer without them. Values are not kept, so type them again."
+		why = "Fill in every secret, or choose to answer without them."
 	case "secret_in_text":
-		return "Nothing was sent: a secret’s value was also in your note. Values are not kept, so type them again."
+		why = "A secret’s value was also in your note."
 	case "password_as_secret":
-		return "Nothing was sent: a secret field held your Intelligence password, which the agent must never get."
+		why = "Your Intelligence password was in your note or a secret field. The agent must never get it."
 	case "elsewhere":
-		return "This run waits on secrets from another ask too. Answer it on its page in Intelligence."
+		why = "This run waits on secrets from another ask too. Answer it on its page in Intelligence."
 	case "refused":
-		return "Could not record that. A reply needs text; or open the run in Intelligence."
+		why = "Could not record that. A reply needs text; or open the run in Intelligence."
+	default:
+		return ""
 	}
-	return ""
+	return why + " Nothing was sent. Your note, reply, and choices were not kept: enter them again."
 }
 
 // askOfVersion is the ask event id a posted version names for run, or 0.
@@ -266,7 +270,7 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 		// The link is signed for one ask: the version posted must name it, or the token fails.
 		ask := askOfVersion(id, version)
 		if ask <= 0 {
-			panelConflict(w)
+			panelConflict(w, r)
 			return
 		}
 		v, err := a.embedViewerFor(r, signoffScope(ask), id, tok)
@@ -338,7 +342,7 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 			back("err", "locked")
 		case errors.Is(err, workflow.ErrSignoffAskChanged):
 			record("refused", err.Error())
-			panelConflict(w)
+			panelConflict(w, r)
 		case errors.Is(err, workflow.ErrSignoffNeedsSecrets):
 			record("refused", err.Error())
 			back("err", "secrets")

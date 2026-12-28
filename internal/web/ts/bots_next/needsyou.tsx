@@ -6,14 +6,14 @@ import type { BotRosterRow } from "../api/types.gen";
 import { McpApp } from "./message";
 import { Engine } from "./engine";
 import { useShownCards, WeeklyClosures } from "./history";
-import { cardURL, foldNeeds, needLists, NEEDS_SHOWN, rowKey, previewOf, previewQuery, waited, type Need, type Preview } from "./needs";
+import { cardURL, foldNeeds, keepHeld, needLists, NEEDS_SHOWN, rowKey, previewOf, previewQuery, steadyOrder, waited, type Need, type Preview } from "./needs";
 import { BASE, parseRoute } from "./router";
 import { AnswerButton, cx, Icon, Link, Time, useApp, useEngine } from "./ui";
 
 /** A tap this soon after the rows moved was meant for the one that was there. */
 const MOVED_MS = 500;
 
-/** Marks is a set of rows, by key. */
+/** Marks is a set of rows, by rowKey. */
 type Marks = Readonly<Record<string, true>>;
 
 const mark = (key: string, on: boolean) => (marks: Marks): Marks => {
@@ -27,6 +27,7 @@ interface Use {
   busy: boolean;
   setOpened: (on: boolean) => void;
   setBusy: (on: boolean) => void;
+  setDirty: (on: boolean) => void; // its app holds what the reader changed: the row stays until it does not
 }
 
 export function NeedsYou(): ReactNode {
@@ -38,7 +39,7 @@ export function NeedsYou(): ReactNode {
   const runAnswerDrafts = useApp((s) => s.runAnswerDrafts);
   const offlineSnapshot = useApp((s) => s.offlineUpdated !== "");
   const now = Date.now(); // the roster renders again each minute
-  const lists = useMemo(() => needLists(needs, outbox, settled, (id) => roster.find((b) => b.id === id)?.name ?? "a bot", Date.now()),
+  const listed = useMemo(() => needLists(needs, outbox, settled, (id) => roster.find((b) => b.id === id)?.name ?? "a bot", Date.now()),
     [needs, outbox, settled, roster]);
   const all = useApp((s) => s.needsAll || s.route.needs);
   const alone = useApp((s) => s.route.needs); // the whole list, as its own view
@@ -47,26 +48,36 @@ export function NeedsYou(): ReactNode {
   const [opened, setOpened] = useState<Marks>({});
   const [busy, setBusy] = useState<Marks>({});
   const [touched, setTouched] = useState<Marks>({});
-  const active = (key: string): boolean => Boolean(opened[key] || busy[key]);
+  const [dirty, setDirty] = useState<Marks>({});
+  const active = (key: string): boolean => Boolean(opened[key] || busy[key] || dirty[key]);
+  const drawn = useRef<ReadonlyMap<string, Need>>(new Map());
+  const lists = keepHeld(listed, dirty, drawn.current);
   const prevKeys = useRef<Set<string>>(new Set());
   // If a run with a saved inline answer draft mounts or reappears after temporarily going running,
   // reopen it once so the reader sees their draft (and any stale-question notice), without overriding
   // an explicit Cancel or header collapse while the row stays present.
   useEffect(() => {
-    const allNeeds = [...lists.recent, ...lists.older];
-    const nextKeys = new Set(allNeeds.map((n) => n.key));
+    const allNeeds = [...listed.recent, ...listed.older];
+    const nextKeys = new Set(allNeeds.map(rowKey));
     for (const n of allNeeds) {
-      if (n.kind === "run" && n.action === "answer" && runAnswerDrafts[n.id]?.text && !prevKeys.current.has(n.key)) {
-        if (!n.older) setTouched(mark(n.key, true));
-        setOpened(mark(n.key, true));
+      if (n.kind === "run" && n.action === "answer" && runAnswerDrafts[n.id]?.text && !prevKeys.current.has(rowKey(n))) {
+        if (!n.older) setTouched(mark(rowKey(n), true));
+        setOpened(mark(rowKey(n), true));
       }
     }
     prevKeys.current = nextKeys;
-  }, [lists, runAnswerDrafts]);
+  }, [listed, runAnswerDrafts]);
   const fold = foldNeeds(lists, { all, olderOpen, touched, active });
+  const places = useRef<{ shown: string[]; older: string[] }>({ shown: [], older: [] });
+  fold.shown = steadyOrder(places.current.shown, fold.shown, rowKey);
+  fold.older = steadyOrder(places.current.older, fold.older, rowKey);
+  useLayoutEffect(() => {
+    places.current = { shown: fold.shown.map(rowKey), older: fold.older.map(rowKey) };
+    drawn.current = new Map([...fold.shown, ...fold.older].map((n) => [rowKey(n), n]));
+  });
   const order = [...fold.shown, ...(fold.showOlder && olderOpen ? fold.older : [])].map((n) => n.key).join(" ");
   const section = useRef<HTMLElement>(null);
-  const shown = [...fold.shown, ...(olderOpen ? fold.older : [])]
+  const shown = [...fold.shown, ...(olderOpen ? fold.older : [])].filter((n) => !n.gone)
     .map((n) => [n.kind, n.id, n.exposureRevision ?? n.revision].join(":")).join(" ");
   useShownCards(section, !offlineSnapshot, shown);
   const weekly = alone && !offlineSnapshot ? <WeeklyClosures rows={shown} /> : null;
@@ -90,18 +101,19 @@ export function NeedsYou(): ReactNode {
   const steady = (): boolean => performance.now() - moved.current >= MOVED_MS;
   // an older row is in its own list, which stays while it is used
   const touch = (n: Need): void => {
-    if (!n.older) setTouched(mark(n.key, true));
+    if (!n.older) setTouched(mark(rowKey(n), true));
   };
   const use = (n: Need): Use => ({
-    opened: opened[n.key] === true, busy: busy[n.key] === true,
-    setOpened: (on) => { touch(n); setOpened(mark(n.key, on)); },
-    setBusy: (on) => { if (on) touch(n); setBusy(mark(n.key, on)); },
+    opened: opened[rowKey(n)] === true, busy: busy[rowKey(n)] === true,
+    setOpened: (on) => { touch(n); setOpened(mark(rowKey(n), on)); },
+    setBusy: (on) => { if (on) touch(n); setBusy(mark(rowKey(n), on)); },
+    setDirty: (on) => { if (on) touch(n); setDirty(mark(rowKey(n), on)); },
   });
   const toggle = useRef<HTMLButtonElement>(null);
   const showAll = (on: boolean): void => {
     engine.haptics.play("tick");
     if (!on) setTouched((marks) => Object.fromEntries(Object.keys(marks).filter(active).map((key) => [key, true])));
-    engine.store.set({ needsAll: on, ...(on ? {} : { needsOlder: fold.older.some((n) => active(n.key)) }) });
+    engine.store.set({ needsAll: on, ...(on ? {} : { needsOlder: fold.older.some((n) => active(rowKey(n))) }) });
     if (!on) requestAnimationFrame(() => toggle.current?.scrollIntoView({ block: "nearest" }));
   };
   const rows = (list: Need[]): ReactNode => (
@@ -109,10 +121,10 @@ export function NeedsYou(): ReactNode {
       {list.map((n) => <NeedRow key={rowKey(n)} need={n} now={now} bot={roster.find((b) => b.id === n.botId)} steady={steady} use={use(n)} />)}
     </ul>
   );
-  const count = lists.recent.length;
+  const count = lists.recent.filter((n) => !n.gone).length;
   const olderCount = lists.olderCount - (lists.older.length - fold.older.length);
   const groups = offlineSnapshot ? undefined : needs.groupResults;
-  if (!count && !lists.olderCount && !groups?.length) {
+  if (!lists.recent.length && !lists.olderCount && !groups?.length) {
     if (offlineSnapshot) return null;
     return <>{weekly}<p data-needs data-needs-none role="status" className="px-2.5 pb-2 text-[13px] text-muted">Nothing needs you</p></>;
   }
@@ -233,21 +245,20 @@ function MoreWaiting({ count }: { count: number }): ReactNode {
   return <span data-more-waiting className="text-[12.5px] text-muted">{count} more {count === 1 ? "waits" : "wait"}</span>;
 }
 
-function Review({ need, saved, onUse }: { need: Need; saved: boolean; onUse?: (active: boolean) => void }): ReactNode {
-  const previous = useRef(need.revision);
-  useLayoutEffect(() => { previous.current = need.revision; }, [need.revision]);
+function Review({ need, saved, onUse, onDirty }: { need: Need; saved: boolean; onUse?: (active: boolean) => void; onDirty: (dirty: boolean) => void }): ReactNode {
+  const version = [need.revision, ...(need.botUpdate?.members ?? []).map((m) => `${m.proposalId}:${m.revision}`)].join(" ");
   if (!need.card) return <><span data-ask>{need.text}</span><a data-review href={cardURL(need)} className={quietPill}>Open</a></>;
   return (
     <>
       {need.passReason && <p data-pass-reason className="m-0 px-3 pt-2 text-[12.5px] leading-snug text-fg-2 wrap-anywhere"><strong className="font-semibold text-fg">Passed to you:</strong> {need.passReason}</p>}
-      <McpApp onUse={onUse} edited={previous.current !== need.revision} key={need.card.id + ":" + need.revision} saved={saved} card={need.card} />
+      <McpApp onUse={onUse} onDirty={onDirty} version={version} gone={need.gone} saved={saved} card={need.card} />
     </>
   );
 }
 
-export function PostRequest({ need, saved, children }: { need: Need; saved: boolean; children?: ReactNode }): ReactNode {
+export function PostRequest({ need, saved, onDirty, children }: { need: Need; saved: boolean; onDirty: (dirty: boolean) => void; children?: ReactNode }): ReactNode {
   return <div data-post-request={need.kind} className="mt-2.5 min-w-0 rounded-[14px] border border-solid border-line bg-raised">
-    <Review need={need} saved={saved} />
+    <Review need={need} saved={saved} onDirty={onDirty} />
     {children}
   </div>;
 }
@@ -267,7 +278,7 @@ function reviewSpace(n: Need): number | undefined {
 
 function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; bot: BotRosterRow | undefined; steady: () => boolean; use: Use }): ReactNode {
   const engine = useEngine();
-  const { opened, busy, setOpened, setBusy } = use;
+  const { opened, busy, setOpened, setBusy, setDirty } = use;
   const [ask, setAsk] = useState<HTMLSpanElement | null>(null);
   const cut = useCut(ask, n.text);
   const saved = useApp((s) => s.offlineUpdated !== "");
@@ -291,7 +302,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   const more = n.waiting > 0 && <MoreWaiting count={n.waiting} />;
   if (n.card) return (
     <li data-need={n.kind} data-need-id={n.id} data-revision={n.exposureRevision ?? n.revision} style={{ minHeight: reviewSpace(n) }} className="min-w-0 rounded-[14px] border border-solid border-line bg-raised">
-      <Review need={n} saved={saved} onUse={setOpened} />
+      <Review need={n} saved={saved} onUse={setOpened} onDirty={setDirty} />
       {n.postText && <PostWords need={n} />}
       {more}
     </li>

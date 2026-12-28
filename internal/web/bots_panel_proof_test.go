@@ -391,6 +391,28 @@ func (s *waitingCardSeeder) mcpTokenID(t *testing.T) string {
 	return id
 }
 
+func TestPanelRefusalPageSaysNothingWasKept(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	proof := s.proofCookie(t)
+	for _, d := range s.panelDecisions(t) {
+		_, form := s.reviewPanel(t, d.path, d.id)
+		maps.Copy(form, d.extra)
+		form.Set("theme", "dark")
+		form.Set("once", "used")
+		rec := call(t, anon(s.Handler), "POST", "/embed/form/"+d.path+"/"+d.id+"/"+d.action, form.Encode(), framedForm, proof)
+		body := rec.Body.String()
+		for _, want := range []string{`data-state="changed"`, `data-theme="dark"`, `id="err"`, "Nothing was recorded. What you typed or chose was not kept."} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s: %d, no %s in %s", d, rec.Code, want, body)
+			}
+		}
+		if strings.Contains(body, "<form") || strings.Contains(body, "submit") {
+			t.Errorf("%s: something is left to send: %s", d, body)
+		}
+	}
+}
+
 func TestPanelActionsAreBounded(t *testing.T) {
 	t.Parallel()
 	var held panelActions

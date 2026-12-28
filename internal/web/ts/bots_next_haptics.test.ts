@@ -606,12 +606,12 @@ describe("bots_next haptics", () => {
       root.render(createElement(EngineContext.Provider, { value: engine }, createElement(Workspace, { bot: bot("scout"), threadId: "th-scout", tab: "pages" })));
     });
     await settle();
-    expect(host.querySelector("[data-editor]")).not.toBeNull();
+    expect(host.querySelector("[data-editor]") === null).toBe(false);
     played.length = 0;
 
     const tab = (selected: boolean) => host.querySelector<HTMLButtonElement>(`[role="tab"][aria-selected="${selected}"]`)!;
     flushSync(() => tab(true).click());
-    expect(host.querySelector("[data-editor]")).toBeNull();
+    expect(host.querySelector("[data-editor]") === null).toBe(true);
     expect(played).toEqual([]);
 
     flushSync(() => tab(false).click());

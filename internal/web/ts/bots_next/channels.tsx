@@ -7,8 +7,8 @@ import { ChannelsLive, FILTERS, inFilter, mentionAt, mentionPieces, topicsOf, ty
 import type { Engine } from "./engine";
 import { Field } from "./forms";
 import { patchHTML } from "./html";
-import { McpApp } from "./message";
-import { isOutlinerCard, OutlinerCard, OutlinerPlaces } from "./outliner_card";
+import { Cards } from "./message";
+import { OutlinerPlaces } from "./outliner_card";
 import { parseRoute, type Route } from "./router";
 import { useStore } from "./store";
 import { Avatar, cx, Dialog, Icon, IconButton, Link, Time, useApp, useEngine } from "./ui";
@@ -341,7 +341,7 @@ const Message = memo(function Message({ m, live }: { m: CommsMessage; live: Chan
           Written by {m.proposed.by || "an agent"}{m.proposed.claimed && " (as it calls itself)"}, approved by {m.proposed.approvedBy || "you"} · <a href={`/workflow-proposals/${encodeURIComponent(m.proposed.id)}`}>Proposal</a></p>}
         <TopicText html={m.html} names={[...m.mentions, ...m.silent, "owner"]} mine={mine} />
         {m.refs.length > 0 && <ul aria-label="What it rests on" className="mt-2 flex flex-col items-start gap-1.5">{m.refs.map((r, i) => <li key={i} className="max-w-full"><RefChip r={r} /></li>)}</ul>}
-        {m.cards.map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} saved={false} />))}
+        <Cards cards={m.cards} saved={false} />
         <Reactions m={m} live={live} />
       </div>
     </article>

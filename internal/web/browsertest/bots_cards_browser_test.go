@@ -965,7 +965,7 @@ func TestBotChatGroupBrowser(t *testing.T) {
 func TestBotsLiveReviewBrowser(t *testing.T) {
 	t.Parallel()
 	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
-	for _, mode := range []string{"movement", "edit", "renew", "press", "password", "removed"} {
+	for _, mode := range []string{"movement", "edit", "renew", "press", "password", "removed", "lead", "reply", "choice", "refused"} {
 		t.Run(mode, func(t *testing.T) {
 			s := cardServer(t)
 			var first, other webtest.WaitingCard
@@ -975,16 +975,22 @@ func TestBotsLiveReviewBrowser(t *testing.T) {
 				first = s.Card(t, "workflow_change", "short", "")
 			case "edit":
 				first = s.Card(t, "run", "short", "")
-			case "renew", "press":
+			case "renew", "press", "lead", "choice":
 				ids := s.BotGroup(t)
 				first, other = webtest.WaitingCard{Kind: "bot_change", ID: ids[0]}, webtest.WaitingCard{Kind: "bot_change", ID: ids[1]}
-			case "password":
+			case "password", "reply", "refused":
 				first = s.Card(t, "signoff", "short", "")
 			case "removed":
 				first = s.Card(t, "schedule", "short", "")
 			}
 			s.Show(t, s.Bot(t, "inbox", "Reviews requests."), []webtest.WaitingCard{first})
-			skipped, out, err := runner.Run(t.Context(), filepath.Join("testdata", "bot_panel_session_browser.py"), s.BaseURL, "someone", webtest.Password, first.ID, other.ID, mode)
+			args := []string{s.BaseURL, "someone", webtest.Password, first.ID, other.ID, mode}
+			if mode == "lead" { // files a request that joins the group while it is reviewed
+				s.Bot(t, "grouped-later", "Waters the beds.")
+				request, _ := json.Marshal(map[string]any{"headers": webtest.HostJSON(s.HostKey), "body": webtest.RoleChange("grouped-later")})
+				args = append(args, string(request))
+			}
+			skipped, out, err := runner.Run(t.Context(), filepath.Join("testdata", "bot_panel_session_browser.py"), args...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -996,7 +1002,8 @@ func TestBotsLiveReviewBrowser(t *testing.T) {
 					t.Log(strings.TrimSpace(line))
 				}
 			}
-			want := map[string]string{"movement": "applied", "edit": "applied", "renew": "pending", "press": "pending", "password": "ask", "removed": "deleted"}
+			want := map[string]string{"movement": "applied", "edit": "applied", "renew": "pending", "press": "pending", "password": "ask", "removed": "deleted",
+				"lead": "pending", "reply": "ask", "choice": "pending", "refused": "ask"}
 			if got := s.Decided(t, first); got != want[mode] {
 				t.Fatalf("first request is %s, want %s", got, want[mode])
 			}

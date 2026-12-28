@@ -283,9 +283,66 @@ describe("Needs you review cards", () => {
     const frames = [...container.querySelectorAll("iframe.mcp-app-frame")];
     expect(frames.length).toBe(items.length);
     for (const frame of frames) expect(frame.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
-    expect(container.querySelector("[data-approve], [data-not-now], [data-whole]")).toBeNull();
+    expect(container.querySelector("[data-approve], [data-not-now], [data-whole]") === null).toBe(true);
     renderNeeds(items.map((row) => ({ ...row, text: "More details" })));
-    expect(container.querySelector("iframe")).toBe(frames[0]!);
+    expect(container.querySelector("iframe") === frames[0]!).toBe(true);
+  });
+
+  describe("a row keeps its one review app", () => {
+    const APP = "/api/bots/mcp/resource?server=intelligence&uri=ui%3A%2F%2Fintelligence%2Freview";
+    const withCard = (id: string, over: Partial<NeedsYouRow> = {}): NeedsYouRow => need(id, {
+      card: { id, server: "intelligence", resourceUri: "ui://intelligence/review", toolName: "show_proposal", appUrl: APP, structuredContent: { id } }, ...over,
+    });
+    const frameOf = (id: string): HTMLIFrameElement => container.querySelector<HTMLIFrameElement>(`[data-need-id="${id}"] iframe.mcp-app-frame`)!;
+    // hears stands in for the app in a frame: what the page tells it, and what it says.
+    const hears = (frame: HTMLIFrameElement) => {
+      const heard: Array<{ method: string }> = [];
+      const inside = { postMessage: (msg: { method: string }) => heard.push(msg) };
+      Object.defineProperty(frame, "contentWindow", { configurable: true, value: inside });
+      const say = (method: string, params: Record<string, unknown> = {}): void => flushSync(() => {
+        window.dispatchEvent(new MessageEvent("message", { origin: "null", source: inside as unknown as Window, data: { jsonrpc: "2.0", method, params } }));
+      });
+      say("ui/notifications/initialized");
+      return { heard: () => heard.map((m) => m.method.replace(/.*\//, "")), say };
+    };
+
+    test("Scenario 1: through a new group lead", () => {
+      renderNeeds([withCard("other"), withCard("a", { groupKey: "beds", groupCount: 2 })]);
+      const frame = frameOf("a");
+      const app = hears(frame);
+      renderNeeds([withCard("c", { groupKey: "beds", groupCount: 3, askedAt: new Date().toISOString() }), withCard("other")]);
+      expect(frameOf("c") === frame).toBe(true);
+      expect(app.heard()).toEqual(["tool-result", "tool-result"]);
+      // a frame that moves in the page loads again: the rows that were there keep their order
+      expect([...container.querySelectorAll("[data-need-id]")].map((li) => li.getAttribute("data-need-id"))).toEqual(["other", "c"]);
+    });
+
+    test("Scenario 3: through a new revision, which the app hears of", () => {
+      renderNeeds([withCard("a")]);
+      const frame = frameOf("a");
+      const app = hears(frame);
+      renderNeeds([withCard("a", { text: "Same request" })]);
+      expect(app.heard()).toEqual(["tool-result"]);
+      renderNeeds([withCard("a", { revision: 2 })]);
+      expect(frameOf("a") === frame).toBe(true);
+      expect(app.heard()).toEqual(["tool-result", "tool-result"]);
+    });
+
+    test("when its request is gone, only while it holds the reader's changes", () => {
+      renderNeeds([withCard("a"), withCard("b")]);
+      const frame = frameOf("a");
+      const app = hears(frame);
+      app.say("intelligence/panel-activity", { busy: false, dirty: true });
+      renderNeeds([]);
+      expect(frameOf("a") === frame).toBe(true);
+      expect(container.querySelector('[data-need-id="b"]') === null).toBe(true);
+      expect(app.heard()).toEqual(["tool-result", "request-gone"]);
+      renderNeeds([need("a")]); // it is back, but its card could not be made
+      expect(frameOf("a") === frame).toBe(true);
+      app.say("intelligence/panel-activity", { busy: false, dirty: false });
+      renderNeeds([]);
+      expect(container.querySelector("[data-need-id]") === null).toBe(true);
+    });
   });
 
   test("a run request names the bot its filer only claims to be, not the words that claim it", () => {

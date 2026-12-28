@@ -1,4 +1,4 @@
-"""A tab left open past expiry renews an idle panel. Signing out ends both GET and POST."""
+"""A tab left open past expiry renews an idle panel, and holds one with a draft in it. Signing out ends both GET and POST."""
 import json
 import os
 import re
@@ -125,6 +125,20 @@ def group_decision(page, mode, first, second):
     print("undo=" + second)
 
 
+def end_address(page, app, nested):
+    """The panel's address ends, by the clock of the page and of the card."""
+    source = nested.get_attribute("src")
+    expiry = int(source.split("token=b1.")[1].split(".")[2])
+    page.wait_for_timeout(1200)  # the next address will expire in a later second
+    app.locator("body").evaluate("(_, expiry) => { window.originalTime = Date.now; Date.now = () => expiry * 1000; }", expiry)
+    page.evaluate("""expiry => {
+        window.originalTime = Date.now;
+        Date.now = () => expiry * 1000;
+        window.dispatchEvent(new Event("focus"));
+    }""", expiry)
+    return source
+
+
 def live_review(page, mode, first, second):
     posts = []
     page.on("request", lambda r: posts.append(r.method) if r.method == "POST" and "/embed/form/" in r.url else None)
@@ -137,7 +151,7 @@ def live_review(page, mode, first, second):
         expect(panel.locator("[data-action=approve]")).to_be_enabled()
         return app, panel
 
-    if mode in ("movement", "edit"):
+    if mode in ("movement", "edit", "lead"):
         # Let the roster deliver an edit before the card polls.
         page.add_init_script("""
             if (location.pathname === "/api/bots/mcp/resource") {
@@ -153,6 +167,44 @@ def live_review(page, mode, first, second):
         def approval(item):
             return row(item).frame_locator("iframe.mcp-app-frame").frame_locator("iframe.embed-frame").locator("[data-action=approve]")
 
+        if mode == "lead":
+            panel = row(second).frame_locator("iframe.mcp-app-frame").frame_locator("iframe.embed-frame")
+            approve = panel.locator("[data-action=approve]")
+            expect(approve).to_be_enabled()
+            excluded = panel.locator(f'input[value="{first}"]')
+            excluded.uncheck()
+            excluded.blur()
+            original = excluded.element_handle()
+            later = json.loads(sys.argv[7])
+            req = urllib.request.Request(base_url + "/api/workflow-proposals", data=json.dumps(later["body"]).encode(), method="POST", headers=later["headers"])
+            with urllib.request.urlopen(req) as resp:
+                third = json.load(resp)["id"]
+            row(third).wait_for()
+            panel = row(third).frame_locator("iframe.mcp-app-frame").frame_locator("iframe.embed-frame")
+            notice = panel.get_by_role("alert")
+            expect(notice).to_have_text(re.compile("bots in this group changed.*choices start again", re.I))
+            page.wait_for_timeout(2000)  # nothing loads by itself
+            assert original.is_visible() and not original.is_checked()
+            assert panel.locator(f'input[value="{third}"]').count() == 0
+            approve = panel.locator("[data-action=approve]")
+            approve.evaluate("button => { button.disabled = false; button.click(); }")
+            assert not posts
+            panel.get_by_role("button", name="Review updated request").tap()
+            joined = panel.locator(f'input[value="{third}"]')
+            joined.wait_for()
+            page.wait_for_timeout(500)
+            approve.evaluate("button => button.click()")
+            assert approve.is_disabled() and not posts
+            expect(approve).to_be_enabled()
+            assert approve.evaluate("() => performance.now()") >= 1500
+            for item in (first, second, third):
+                assert panel.locator(f'input[value="{item}"]').is_checked()
+            panel.locator(f'input[value="{first}"]').uncheck()
+            with page.expect_response(lambda r: "/embed/form/bot-groups/" in r.url):
+                approve.tap()
+            assert posts == ["POST"]
+            print("A new first request held the exclusion until the reader asked for the new group")
+            return
         approve = approval(first)
         expect(approve).to_be_enabled()
         if mode == "movement":
@@ -208,6 +260,74 @@ def live_review(page, mode, first, second):
 
     app, panel = chat(page)
     approve = panel.locator("[data-action=approve]")
+    nested = app.locator("iframe.embed-frame")
+    if mode == "reply":
+        panel.locator("details.reply-instead summary").tap()
+        reply, secret = panel.locator('textarea[name="text"]'), panel.locator("#reply-password")
+        secret.fill("garden-example")
+        reply.fill("Water the garden tomorrow")
+        reply.blur()
+        source = end_address(page, app, nested)
+        expect(panel.get_by_role("alert")).to_have_text(re.compile("expired.*password.*secret.*cleared.*copy.*reload", re.I))
+        page.wait_for_timeout(1000)
+        assert nested.get_attribute("src") == source and reply.input_value() == "Water the garden tomorrow"
+        expect(secret).to_have_value("")
+        expect(secret).to_be_disabled()
+        expect(panel.locator("[data-action=reply]")).to_be_disabled()
+        assert panel.locator("#reply-form").evaluate("""form =>
+            !form.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}))""")
+        panel.get_by_role("button", name="Reload form").tap()
+        expect(nested).not_to_have_attribute("src", source)
+        expect(approve).to_be_enabled()
+        assert reply.input_value() == "" and not posts
+        print("A new address left the reply to copy, and loaded when asked")
+        return
+
+    if mode == "refused":
+        panel.locator("details.reply-instead summary").tap()
+        reply = panel.locator('textarea[name="text"]')
+        reply.fill("Water the garden tomorrow")
+        panel.locator("#reply-password").fill(password)
+        send = panel.locator("[data-action=reply]")
+        send.evaluate("button => { button.value = 'used'; }")
+        source = nested.get_attribute("src")
+        with page.expect_response(lambda r: "/embed/form/signoffs/" in r.url) as sent:
+            send.tap()
+        assert sent.value.status == 403
+        notice = panel.get_by_role("alert")
+        expect(notice).to_have_text("Nothing was recorded. What you typed or chose was not kept.")
+        again = panel.get_by_role("button", name="Review again")
+        expect(again).to_be_visible()
+        page.wait_for_timeout(1500)
+        assert nested.get_attribute("src") == source and notice.is_visible()
+        assert panel.locator("form, button[type=submit]").count() == 0
+        if out := os.getenv("PANEL_BROWSER_OUT"):
+            page.screenshot(path=f"{out}/refused.png")
+        again.tap()
+        expect(approve).to_be_enabled()
+        assert panel.locator('textarea[name="text"]').input_value() == "" and posts == ["POST"]
+        print("A refused reply said that nothing was kept, and the panel loaded when asked")
+        return
+
+    if mode == "choice":
+        box = panel.locator(f'input[value="{first}"]')
+        box.uncheck()
+        box.blur()
+        old = approve.get_attribute("value")
+        with page.expect_event("framenavigated", predicate=lambda f: "/embed/" in f.url and "renew=" in f.url) as moved:
+            source = end_address(page, app, nested)
+        token = re.compile(r"token=[^&#]*")
+        assert token.search(moved.value.url)[0] != token.search(source)[0]
+        expect(approve).to_be_enabled()
+        assert approve.get_attribute("value") != old
+        assert not box.is_checked() and panel.locator(f'input[value="{second}"]').is_checked()
+        assert not posts
+        with page.expect_response(lambda r: "/embed/form/bot-groups/" in r.url):
+            approve.tap()
+        assert posts == ["POST"]
+        print("A new address for the same version kept the unchecked bot out")
+        return
+
     def advance():
         approve.evaluate("""() => {
             const now = Date.now;
@@ -217,9 +337,9 @@ def live_review(page, mode, first, second):
 
     if mode == "password":
         panel.locator("details.reply-instead summary").tap()
-        password = panel.locator("#reply-password")
+        secret = panel.locator("#reply-password")
         reply = panel.locator('textarea[name="text"]')
-        password.fill("garden-example")
+        secret.fill("garden-example")
         reply.fill("Water the garden tomorrow")
         original = reply.element_handle()
         advance()
@@ -227,7 +347,7 @@ def live_review(page, mode, first, second):
         expect(notice).to_be_visible()
         expect(notice).to_have_text(re.compile("expired.*password.*secret.*cleared.*copy.*reload", re.I))
         reply.blur()
-        expect(password).to_have_value("")
+        expect(secret).to_have_value("")
         assert original.input_value() == "Water the garden tomorrow"
         expect(approve).to_be_disabled()
         expect(panel.locator("[data-action=reply]")).to_be_disabled()
@@ -271,7 +391,7 @@ with sync_playwright() as p:
     ctx.add_cookies([session_cookie(base_url, username, password)])
     page = ctx.new_page()
     if len(sys.argv) > 6:
-        if sys.argv[6] in ("movement", "edit", "renew", "press", "password", "removed"):
+        if sys.argv[6] in ("movement", "edit", "renew", "press", "password", "removed", "lead", "reply", "choice", "refused"):
             live_review(page, sys.argv[6], selected, left)
         elif sys.argv[6] == "without-proof":
             without_proof(page, selected)
@@ -315,31 +435,22 @@ with sync_playwright() as p:
     password_field.fill("not a real password")
     assert frame.get_attribute("sandbox") == "allow-scripts allow-forms"
     assert frame.evaluate("el => !el.contentDocument")
-    source = nested.get_attribute("src")
-    expiry = int(source.split("token=b1.")[1].split(".")[2])
-    page.wait_for_timeout(1200)  # the next address will expire in a later second
-    page.evaluate("""expiry => {
-        window.originalTime = Date.now;
-        Date.now = () => expiry * 1000;
-        window.dispatchEvent(new Event("focus"));
-    }""", expiry)
-    page.wait_for_timeout(500)
-    assert password_field.input_value() == "not a real password"
-    assert nested.get_attribute("src") == source
-    before_frame = nested.element_handle()
+    source = end_address(page, app, nested)
+    expect(panel.get_by_role("alert")).to_have_text(re.compile("expired.*password.*secret.*cleared", re.I))
     password_field.blur()
-    before_frame.evaluate("""(e, before) => new Promise((resolve, reject) => {
-        if (!e.isConnected || e.src !== before) return resolve();
-        const watch = new MutationObserver(() => { if (e.src !== before || !e.isConnected) {watch.disconnect(); resolve();} });
-        watch.observe(e.ownerDocument, {subtree:true,childList:true,attributes:true});
-        setTimeout(() => reject(Error("idle panel did not renew")), 10000);
-    })""", source)
+    page.wait_for_timeout(1000)
+    assert nested.get_attribute("src") == source  # held, not replaced, once the focus is gone
+    expect(password_field).to_have_value("")
+    expect(password_field).to_be_disabled()
+    expect(panel.locator("[data-action=approve]")).to_be_disabled()
+    panel.get_by_role("button", name="Reload form").tap()
+    expect(nested).not_to_have_attribute("src", source)
+    app.locator("body").evaluate("() => { Date.now = window.originalTime; }")
     page.evaluate("() => { Date.now = window.originalTime; }")
-    password_field.wait_for()
+    expect(password_field).to_be_enabled()
     assert password_field.input_value() == ""
     renewed = nested.get_attribute("src")
-    assert source != renewed
-    print("Expired address replaced after typing ended")
+    print("The panel of an expired address was held, and replaced when asked")
     # Keep the signed-out document open when the stream sends it to login.
     # A 204 cancels just that navigation. Both panel requests still reach the server.
     login = re.compile(re.escape(base_url) + r"/login(?:\?.*)?$")

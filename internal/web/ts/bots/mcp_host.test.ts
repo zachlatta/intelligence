@@ -282,7 +282,7 @@ describe("mcp_host", () => {
     expect(opened).toEqual([]);
   });
 
-  test("focus renews expired Bots metadata only after the panel is idle", () => {
+  test("focus renews expired Bots metadata, and the app hears of it while the reader is in the panel", () => {
     env = installDom({ url: "https://intelligence.example.com/bots/demo" });
     const win = env.window as unknown as Window;
     const card = (exp: number): BotStreamCard => ({
@@ -297,8 +297,8 @@ describe("mcp_host", () => {
     expect(calls).toBe(1);
     frame.send({ jsonrpc: "2.0", method: "intelligence/panel-activity", params: { busy: true } });
     mounted.update(card(Math.ceil(Date.now() / 1000) + 86400));
+    expect(frame.posted).toHaveLength(2); // the app keeps its panel until the reader is done (lib/panel_gate.ts)
     win.dispatchEvent(new Event("focus"));
-    expect(frame.posted).toHaveLength(1);
     frame.send({ jsonrpc: "2.0", method: "intelligence/panel-activity", params: { busy: false } });
     expect(frame.posted).toHaveLength(2);
     const delivered = frame.posted[1] as { params: { content: unknown; _meta: unknown } };

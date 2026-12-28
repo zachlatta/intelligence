@@ -170,7 +170,7 @@ describe("mcp review app", () => {
     await settle();
     expect(text()).toContain("Approved · run running");
     // The live redraw keeps the chat box, and what the human was typing in it.
-    expect(document.querySelector("textarea.chat-input")).toBe(draft);
+    expect(document.querySelector("textarea.chat-input") === draft).toBe(true);
     expect(draft.value).toBe("half-typed");
     expect(text()).not.toContain("Small and safe");
     click("open-run");
@@ -281,8 +281,8 @@ describe("mcp review app", () => {
     await settle();
     expect(h.queries.length).toBe(2);
     expect(text()).toContain(`<img src=x onerror="alert(1)">`);
-    expect(document.querySelector("#app img")).toBeNull();
-    expect(document.querySelector("#app script")).toBeNull();
+    expect(document.querySelector("#app img") === null).toBe(true);
+    expect(document.querySelector("#app script") === null).toBe(true);
     expect((document.querySelector('[data-action="open"]') as HTMLButtonElement).disabled).toBe(true);
   });
 
@@ -325,7 +325,7 @@ describe("mcp review app", () => {
     await settle();
 
     const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
-    expect(frame).not.toBeNull();
+    expect(frame === null).toBe(false);
     expect(frame!.src).toBe(`${embedURL}&theme=dark`);
     expect(frame!.classList.contains("pending")).toBe(true);
 
@@ -371,7 +371,7 @@ describe("mcp review app", () => {
       source: frame!.contentWindow as unknown as Window,
       data: { type: "intelligence:embed-unavailable", reason: "cookies-blocked" },
     }) as never);
-    expect(document.querySelector("iframe.embed-frame")).toBeNull();
+    expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
     expect(text()).toContain("this card cannot approve anything");
   });
 
@@ -390,7 +390,7 @@ describe("mcp review app", () => {
     await settle();
 
     const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
-    expect(frame).not.toBeNull();
+    expect(frame === null).toBe(false);
     expect(frame!.classList.contains("pending")).toBe(true);
 
     // Messages from a named foreign origin are still ignored.
@@ -448,7 +448,7 @@ describe("mcp review app", () => {
       if (badEmbed !== undefined) sc.embedURL = badEmbed;
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: sc } });
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
     }
   });
 
@@ -481,7 +481,7 @@ describe("mcp review app", () => {
     expect(text()).not.toContain("Proposal");
 
     const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
-    expect(frame).not.toBeNull();
+    expect(frame === null).toBe(false);
     expect(frame!.src).toBe(`${embedURL}&theme=dark`);
     env!.window.dispatchEvent(new MessageEvent("message", {
       origin: ORIGIN, source: frame!.contentWindow as unknown as Window, data: { type: "intelligence:embed-ready" },
@@ -501,7 +501,7 @@ describe("mcp review app", () => {
     await settle();
     expect(text()).toContain("Approved · active");
     // Approved, the card has nothing left to wait for and no frame to show.
-    expect(document.querySelector("iframe.embed-frame")).toBeNull();
+    expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
   });
 
   test("show_schedule offers a new model on a schedule that keeps running", async () => {
@@ -520,7 +520,7 @@ describe("mcp review app", () => {
     await settle();
     expect(text()).toContain("New model waiting for your approval");
     expect(text()).toContain("claude · claude-opus-5-5 · medium thinking → model group Everyday");
-    expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+    expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
   });
 
   test("a schedule's embedURL must name that schedule's panel; a proposal's panel is refused", async () => {
@@ -536,7 +536,7 @@ describe("mcp review app", () => {
         id: SCHEDULE, status: "pending_approval", needsApproval: true, scheduleURL: `${ORIGIN}/schedules/${SCHEDULE}`, embedURL: bad,
       } } });
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
       expect(text()).toContain("daily at 02:00");
       expect(text()).toContain("Approve it in Intelligence");
     }
@@ -577,9 +577,9 @@ describe("mcp review app", () => {
       "Approve a waiting run’s sign-off step", "Reply to a run’s ask"]) {
       expect(text()).toContain(want);
     }
-    expect(document.querySelector("#app b")).toBeNull();
+    expect(document.querySelector("#app b") === null).toBe(true);
     const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
-    expect(frame).not.toBeNull();
+    expect(frame === null).toBe(false);
     expect(frame!.src).toBe(`${embedURL}&theme=dark`);
     env!.window.dispatchEvent(new MessageEvent("message", {
       origin: ORIGIN, source: frame!.contentWindow as unknown as Window, data: { type: "intelligence:embed-ready" },
@@ -605,7 +605,7 @@ describe("mcp review app", () => {
     for (const want of ["Approved · waiting for the agent to claim it", "Granted", "1 hour", "not yet", "in a chat", "Docs only"]) {
       expect(text()).toContain(want);
     }
-    expect(document.querySelector("iframe.embed-frame")).toBeNull();
+    expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
 
     // Revoked elsewhere: Refresh shows it, and the card has nothing left to wait for.
     request = { ...request, effective_status: "revoked", revoked_at: "2026-12-20T10:30:00Z", revoke_reason: "done" };
@@ -622,7 +622,7 @@ describe("mcp review app", () => {
     await settle();
     h.deliver(agentTokenResult(`${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig`));
     await settle();
-    expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+    expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
     request = agentTokenRequest({ status: "denied", effective_status: "denied", decided_at: "2026-12-20T10:05:00Z",
       decided_by: "account:someone", decided_via: "browser", decision_note: "Too broad" });
     click("refresh");
@@ -630,13 +630,13 @@ describe("mcp review app", () => {
     expect(text()).toContain("Denied");
     expect(text()).toContain("Too broad");
     expect(text()).toContain("in Intelligence");
-    expect(document.querySelector("iframe.embed-frame")).toBeNull();
+    expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
 
     request = agentTokenRequest({ effective_status: "request_expired" });
     click("refresh");
     await settle();
     expect(text()).toContain("Ended undecided");
-    expect(document.querySelector("iframe.embed-frame")).toBeNull();
+    expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
   });
 
   test("an agent token request with anything the card does not know frames no decision (fail closed)", async () => {
@@ -652,7 +652,7 @@ describe("mcp review app", () => {
       await settle();
       h.deliver(agentTokenResult(`${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig`));
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
       expect(text()).toContain("permissions this card cannot show");
       expect(text()).toContain("Decide it in Intelligence");
       expect((document.querySelector('[data-action="open"]') as HTMLButtonElement).disabled).toBe(false);
@@ -681,9 +681,9 @@ describe("mcp review app", () => {
       "Asked for: approving as asked grants them; uncheck them to leave them out", "Each workflow’s project, as listed", "the agent may launch Factory Task in any repository"]) {
       expect(text()).toContain(want);
     }
-    expect(document.querySelector("[data-open-launch]")).not.toBeNull();
+    expect(document.querySelector("[data-open-launch]") === null).toBe(false);
     expect(text()).not.toContain("permissions this card cannot show");
-    expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+    expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
 
     // Approved in the panel for one of the two, with launch kept to one repository.
     workflows[1] = { ...workflows[1]!, granted: true };
@@ -713,7 +713,7 @@ describe("mcp review app", () => {
     ]) {
       h.deliver(agentTokenResult(bad));
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
       expect(text()).toContain("Waiting for your decision");
       expect(text()).toContain("Decide it in Intelligence; this card cannot decide anything.");
     }
@@ -753,7 +753,7 @@ describe("mcp review app", () => {
         "Please sign off the <b>new</b> table.", "migration: internal/db/migrations/x.sql", "3 files", "Only Approve sign-off moves the run past this step"]) {
         expect(text()).toContain(want);
       }
-      expect(document.querySelector("#app b")).toBeNull();
+      expect(document.querySelector("#app b") === null).toBe(true);
       const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
       expect(frame?.src).toBe(`${embedURL}&theme=dark`);
       expect(frame?.title).toBe("Intelligence sign-off");
@@ -772,7 +772,7 @@ describe("mcp review app", () => {
       await settle();
       expect(text()).toContain("It asked again · show it again");
       expect(text()).toContain("Please sign off the <b>new</b> table.");
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
       expect(text()).not.toContain("updating live");
     });
 
@@ -788,7 +788,7 @@ describe("mcp review app", () => {
       expect((document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null)?.src).toBe(`${embedURL}&theme=dark`);
       h.deliver(signoffResult(""));
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
       expect(text()).toContain("give it on its page in Intelligence");
       // With no prefix, the plain tool name.
       expect(new Set(h.sent.filter((m) => m.method === "tools/call").map((m) => m.params?.name))).toEqual(new Set(["query"]));
@@ -806,7 +806,7 @@ describe("mcp review app", () => {
         await settle();
         h.deliver(signoffResult(bad));
         await settle();
-        expect(document.querySelector("iframe.embed-frame")).toBeNull();
+        expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
         host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
         await env?.cleanup();
         env = undefined;
@@ -864,7 +864,7 @@ describe("mcp review app", () => {
       expect([...document.querySelectorAll(".whole-facts dt")].map((x) => x.textContent)).toEqual(["Scope", "Request ends"]);
       const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
       expect(frame?.src).toContain("compact=1");
-      expect(document.querySelector("details.card-details")).not.toBeNull();
+      expect(document.querySelector("details.card-details") === null).toBe(false);
     });
 
     test("agent token decided folds to one line with local time and in-place Revoke confirmation", async () => {
@@ -886,13 +886,13 @@ describe("mcp review app", () => {
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: AGENT_TOKEN, agentTokenURL: `${ORIGIN}/agent-tokens#token-${AGENT_TOKEN}`, embedURL: `${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig` } } });
       await settle();
 
-      expect(document.querySelector(".decided-line")).not.toBeNull();
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector(".decided-line") === null).toBe(false);
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
       const vis = visibleTextOutsideDetails();
       expect(vis).toContain("Approved");
       expect(vis).not.toContain("2026-12-22T18:24:16Z");
       expect(vis).not.toContain(AGENT_TOKEN);
-      expect(document.querySelector("[data-action=revoke]")).toBeNull();
+      expect(document.querySelector("[data-action=revoke]") === null).toBe(true);
     });
 
     test("plain run proposal with dependency shows its prompt and Approve at once, uses needs.ts words/order, and filters raw asker ids", async () => {
@@ -918,7 +918,7 @@ describe("mcp review app", () => {
       expect(vis).toContain("Edited");
       expect(vis).toContain("devbox");
       expect(vis).not.toContain(PROPOSAL);
-      expect(document.querySelector('[data-action="read"]')).toBeNull();
+      expect(document.querySelector('[data-action="read"]') === null).toBe(true);
       expect(document.querySelector("[data-whole]")?.textContent).toContain("Investigate invoice rounding.");
       expect((document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null)?.src).toContain("compact=1");
     });
@@ -934,8 +934,8 @@ describe("mcp review app", () => {
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
       await settle();
 
-      expect(document.querySelector(".decided-line")).not.toBeNull();
-      expect(document.querySelector("[data-action=undo]")).toBeNull();
+      expect(document.querySelector(".decided-line") === null).toBe(false);
+      expect(document.querySelector("[data-action=undo]") === null).toBe(true);
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: {
         _meta: { "intelligence/review": { embedURL: `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=b1.demo` } },
         structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL: `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=ignored` },
@@ -994,7 +994,7 @@ describe("mcp review app", () => {
       await settle();
       expect(text()).toContain("Plan number 4");
       expect(frame.isConnected).toBe(false);
-      expect(document.querySelector("iframe.embed-frame.pending")).not.toBeNull();
+      expect(document.querySelector("iframe.embed-frame.pending") === null).toBe(false);
     });
 
     test("a missing schedule ends the review, a failed refresh does not", async () => {
@@ -1006,7 +1006,7 @@ describe("mcp review app", () => {
         embedURL: ORIGIN + "/embed/workflow-schedules/" + SCHEDULE + "?token=b1.demo",
       } } });
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
       result = { isError: true };
       click("refresh");
       await settle();
@@ -1015,7 +1015,7 @@ describe("mcp review app", () => {
       click("refresh");
       await settle();
       expect(text()).toContain("Deleted");
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
       const calls = h.queries.length;
       document.dispatchEvent(new Event("visibilitychange"));
       await settle();
@@ -1043,7 +1043,7 @@ describe("mcp review app", () => {
       // M3: unchanged poll must NOT replace [data-whole]
       click("refresh");
       await settle();
-      expect(document.querySelector("[data-whole]")).toBe(wholeBefore);
+      expect(document.querySelector("[data-whole]") === wholeBefore).toBe(true);
       // M1: embed-ready with mismatched revision reads the request again and frames a new panel
       const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement;
       rev = 2;
@@ -1053,8 +1053,8 @@ describe("mcp review app", () => {
         data: { type: "intelligence:embed-ready", revision: 2 },
       }) as never);
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
-      expect(document.querySelector("iframe.embed-frame")).not.toBe(frame);
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
+      expect(document.querySelector("iframe.embed-frame") === frame).toBe(false);
       expect(visibleTextOutsideDetails()).toContain("Edited");
       expect(document.querySelector("[data-whole]")?.textContent).toContain("Updated prompt text.");
     });
@@ -1134,7 +1134,7 @@ describe("mcp review app", () => {
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();
       expect(visibleTextOutsideDetails()).toContain("Scout wants to update bot Scout.");
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
       expect(document.querySelector('[data-action="open"]')?.textContent).toBe("Open in Intelligence");
       host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
       await env?.cleanup();
@@ -1163,7 +1163,7 @@ describe("mcp review app", () => {
       await settle();
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
       expect(document.querySelector('[data-action="retry"]')?.textContent).toBe("Try again");
       expect(document.querySelector('[data-action="open"]')?.textContent).toBe("Open in Intelligence");
       host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
@@ -1179,7 +1179,7 @@ describe("mcp review app", () => {
       await settle();
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
       const sizeBefore = h.sent.filter((m) => m.method === "ui/notifications/size-changed").length;
       // Decided elsewhere before the panel came
       st = "rejected";
@@ -1187,8 +1187,8 @@ describe("mcp review app", () => {
       // Trigger refresh via Details->Refresh or visibilitychange
       env!.window.document.dispatchEvent(new Event("visibilitychange") as never);
       await settle();
-      expect(document.querySelector(".decided-line")).not.toBeNull();
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector(".decided-line") === null).toBe(false);
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
       // Force height change so reportSize() is proven unblocked
       Object.defineProperty(document.documentElement, "getBoundingClientRect", { configurable: true, value: () => ({ height: 50 }) });
       click("toggle-details");
@@ -1241,17 +1241,17 @@ describe("mcp review app", () => {
           await show();
           expect(seen).toHaveLength(1);
           expect(seen[0]!.opts).toEqual({ rootMargin: "600px", scrollMargin: "600px" });
-          expect(panel()).toBeNull();
+          expect(panel() === null).toBe(true);
           expect(slot().style.minHeight).toBe("60px");
           seen[0]!.near([{ isIntersecting: false }]);
-          expect(panel()).toBeNull();
+          expect(panel() === null).toBe(true);
           seen[0]!.near([{ isIntersecting: true }]);
           expect(panel()?.src).toContain("compact=1");
           host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
           await env?.cleanup();
           await show({ name: "another-app", version: "1" });
           expect(seen).toHaveLength(1);
-          expect(panel()).not.toBeNull();
+          expect(panel() === null).toBe(false);
           expect(slot().style.minHeight).toBe("");
         } finally {
           host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
@@ -1266,9 +1266,9 @@ describe("mcp review app", () => {
       test("says when the panel did not load, tries again, and does not offer to when its link ended", async () => {
         await show();
         says({ type: "intelligence:embed-unavailable", reason: "gone" });
-        expect(panel()).toBeNull();
+        expect(panel() === null).toBe(true);
         expect(slot().querySelector("[role=alert]")?.textContent).toBe("The buttons have not loaded.");
-        expect(slot().querySelector('[data-action="open"]')).not.toBeNull();
+        expect(slot().querySelector('[data-action="open"]') === null).toBe(false);
         click("retry-panel");
         expect(slot().textContent).toBe("Loading the buttons…");
         says({ type: "intelligence:embed-ready", revision: 1 });
@@ -1276,8 +1276,8 @@ describe("mcp review app", () => {
         expect(panel()!.classList.contains("pending")).toBe(false);
         says({ type: "intelligence:embed-unavailable", reason: "link-expired" });
         expect(slot().textContent).toContain("The link for these buttons has ended.");
-        expect(slot().querySelector('[data-action="retry-panel"]')).toBeNull();
-        expect(slot().querySelector('[data-action="open"]')).not.toBeNull();
+        expect(slot().querySelector('[data-action="retry-panel"]') === null).toBe(true);
+        expect(slot().querySelector('[data-action="open"]') === null).toBe(false);
       });
 
       test("a slow panel loads on behind the notice, and its buttons take its place", async () => {
@@ -1295,7 +1295,7 @@ describe("mcp review app", () => {
         const slow = panel();
         late!();
         expect(slot().textContent).toBe("The buttons have not loaded.Try againOpen in Intelligence");
-        expect(panel()).toBe(slow);
+        expect(panel() === slow).toBe(true);
         says({ type: "intelligence:embed-ready", revision: 1 });
         says({ type: "intelligence:embed-height", height: 60 });
         expect(slot().textContent).toBe("");
@@ -1303,14 +1303,42 @@ describe("mcp review app", () => {
         expect(slot().classList.contains("settling")).toBe(true);
       });
 
+      test("Try again loads a panel that timed out once more", async () => {
+        const realTimeout = globalThis.setTimeout;
+        const late: Array<() => void> = [];
+        globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+          if (ms === 5_000) { late.push(fn); return 0; }
+          return realTimeout(fn, ms);
+        }) as typeof setTimeout;
+        try {
+          await show();
+          for (let tries = 1; tries <= 2; tries++) {
+            const slow = panel();
+            late.at(-1)!();
+            expect(slot().textContent).toBe("The buttons have not loaded.Try againOpen in Intelligence");
+            click("retry-panel");
+            expect(slot().textContent).toBe("Loading the buttons…");
+            expect(panel() === null || panel() === slow).toBe(false);
+            expect(slot().querySelectorAll("iframe").length).toBe(1);
+            expect(late.length).toBe(tries + 1); // the new load has its own time limit
+          }
+        } finally {
+          globalThis.setTimeout = realTimeout;
+        }
+        says({ type: "intelligence:embed-ready", revision: 1 });
+        says({ type: "intelligence:embed-height", height: 60 });
+        expect(slot().textContent).toBe("");
+        expect(panel()!.classList.contains("pending")).toBe(false);
+      });
+
       test("a panel that keeps showing another version is given up, not loaded for ever", async () => {
         await show();
         for (let i = 0; i < 4; i++) {
-          expect(panel()).not.toBeNull();
+          expect(panel() === null).toBe(false);
           says({ type: "intelligence:embed-ready", revision: 2 });
           await settle();
         }
-        expect(panel()).toBeNull();
+        expect(panel() === null).toBe(true);
         expect(slot().textContent).toContain("The buttons have not loaded.");
       });
 
@@ -1332,9 +1360,9 @@ describe("mcp review app", () => {
         expect(toggle.textContent).toBe("Show the whole request");
         toggle.click();
         expect(document.querySelector("[data-whole]")?.classList.contains("expanded")).toBe(true);
-        expect(panel()).toBe(frame);
+        expect(panel() === frame).toBe(true);
         toggle.click();
-        expect(panel()).toBe(frame);
+        expect(panel() === frame).toBe(true);
       });
     });
 
@@ -1352,31 +1380,31 @@ describe("mcp review app", () => {
       await settle();
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
-      expect(document.querySelector(".error")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
+      expect(document.querySelector(".error") === null).toBe(true);
 
       // 1st and 2nd failures in a row: keep the card and embed, no error shown.
       failQuery = true;
       for (let i = 0; i < 2; i++) {
         env!.window.document.dispatchEvent(new Event("visibilitychange") as never);
         await settle();
-        expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
-        expect(document.querySelector(".card-summary")).not.toBeNull();
-        expect(document.querySelector(".error")).toBeNull();
+        expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
+        expect(document.querySelector(".card-summary") === null).toBe(false);
+        expect(document.querySelector(".error") === null).toBe(true);
       }
       // 3rd failure in a row: still keep the card and embed, and show the warning inline.
       env!.window.document.dispatchEvent(new Event("visibilitychange") as never);
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
-      expect(document.querySelector(".card-summary")).not.toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
+      expect(document.querySelector(".card-summary") === null).toBe(false);
       expect(document.querySelector(".error")?.textContent).toContain("network blip");
 
       // A successful refresh clears the warning and resets the failure count.
       failQuery = false;
       env!.window.document.dispatchEvent(new Event("visibilitychange") as never);
       await settle();
-      expect(document.querySelector(".error")).toBeNull();
-      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      expect(document.querySelector(".error") === null).toBe(true);
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
     });
 
     test("embed decided, failed, changed emit intelligence/decision-result with version/ask; Not now emits none", async () => {
@@ -1450,7 +1478,7 @@ describe("mcp review app", () => {
       expect(new URL((document.querySelector("iframe.embed-frame") as HTMLIFrameElement).src).searchParams.get("compact")).toBe("1");
       deliver("");
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
       expect(text()).toContain("open in Intelligence so secrets are not dismissed");
     });
 
@@ -1519,8 +1547,8 @@ describe("mcp review app", () => {
       expect(adv?.dataset.adviceVerdict).toBe("approve");
       expect(adv?.textContent).toBe("Chief of Staff: Approve. The seedlings <b>need water</b> today.");
       // Untrusted HTML in reason must NOT be parsed as DOM nodes (plain text only).
-      expect(adv?.querySelector("b")).toBeNull();
-      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      expect(adv?.querySelector("b") === null).toBe(true);
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
 
       // When advice is cleared on refresh (e.g. proposal edited), the card falls back to "No advice yet."
       adviceVerdict = "";
@@ -1612,7 +1640,7 @@ describe("mcp review app", () => {
       await settle();
       late.resolve(sqlResult(request({ group_members: members })));
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
       expect(h.sent.filter((m) => m.params?.renew)).toHaveLength(1);
       deliver("bot-groups");
       await settle();
@@ -1646,7 +1674,7 @@ describe("mcp review app", () => {
     test("a group has one signed panel and the card has no decision buttons", async () => {
       await show(() => request());
       expect(document.querySelector("iframe.embed-frame")?.getAttribute("src")).toContain("/embed/bot-groups/");
-      expect(document.querySelector("[data-action=group-approve]")).toBeNull();
+      expect(document.querySelector("[data-action=group-approve]") === null).toBe(true);
       expect(document.querySelectorAll(".group-bot-row")).toHaveLength(3);
     });
 
@@ -1671,7 +1699,7 @@ describe("mcp review app", () => {
       const turns = { key: "maxTurns", label: "Turns at once", effect: "", old: "1 (default)", new: "3", ownerOnly: false };
       await show(() => request({ bot_effects: [legacy, turns] }));
       expect([...document.querySelectorAll(".bot-effect-item")].map((x) => x.textContent)).toEqual(["Uses the new instructions.Legacy prompt: true → false", "Turns at once: 1 (default) → 3"]);
-      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
     });
 
     test("reasons and filer's words that differ are said for each bot; shared ones once", async () => {
@@ -1688,7 +1716,7 @@ describe("mcp review app", () => {
       await env?.cleanup();
 
       await show(() => request());
-      expect(document.querySelector("[data-whole] .per-bot")).toBeNull();
+      expect(document.querySelector("[data-whole] .per-bot") === null).toBe(true);
       expect(document.querySelector("[data-whole]")?.textContent?.split("Owner asked").length).toBe(2);
     });
 
@@ -1701,22 +1729,22 @@ describe("mcp review app", () => {
       await show(() => request({ bot_effects: [small] }));
       expect(card()).toContain("1 line added, 1 line removed");
       expect(document.querySelector("[data-effect-diff]")?.textContent).toBe("  …\n  Line 39: morning\n  Line 40: morning\n- Line 41: morning\n+ Line 41: night\n  Line 42: morning\n  Line 43: morning\n  …");
-      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
 
       for (const group_members of [request().group_members, []]) { // a group, and one bot
         host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
         await env?.cleanup();
         await show(() => request({ bot_effects: [legacy, huge], group_members }));
         expect(card()).toContain("too large to show here");
-        expect(document.querySelector('[data-action="group-approve"]')).toBeNull();
-        expect(document.querySelector("iframe.embed-frame")).toBeNull();
+        expect(document.querySelector('[data-action="group-approve"]') === null).toBe(true);
+        expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
         expect(document.querySelector('.embed-slot [data-action="open"]')?.textContent).toBe("Open in Intelligence");
       }
     });
 
     test("in another app the card says its Approve is for one bot, and shows the whole change", async () => {
       await show(() => request({ bot_effects: [{ ...legacy, key: "role", label: "Role", old: "Waters the beds.", new: "Waters the beds.\nNotes the weather." }] }), { name: "another-app", version: "1" });
-      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(false);
       expect(document.querySelector("[data-one-bot]")?.textContent).toBe("The same change waits for 2 more bots (Maple, Clover). This card decides Fern only: open it in Intelligence to decide them together.");
       expect(text()).not.toContain("3: Fern");
       expect(document.querySelector("[data-effect-diff]")?.textContent).toBe("  Waters the beds.\n+ Notes the weather.");
@@ -1731,5 +1759,387 @@ describe("mcp review app", () => {
       await show(() => request(claimed), { name: "another-app", version: "1" });
       expect(text()).toContain("Run: Upgrade garden bots (claimed — not verified)");
     });
+  });
+});
+
+// One rule for every reason to replace a panel (lib/panel_gate.ts): what the reader changed is never
+// replaced without them seeing it. The card is told only whether the panel holds changes.
+describe("replacing a panel the reader may have changed", () => {
+  const MAPLE = "11111111-2222-4333-8444-555555555556";
+  const CLOVER = "11111111-2222-4333-8444-555555555557";
+  const LATER = Math.floor(Date.now() / 1000) + 86_400;
+  const REASONS = ["new address", "new revision", "new group members", "new lead", "renewal", "lookup error", "card gone"] as const;
+  const STATES = { untouched: "none", "changed tick": "choices", "unfocused typed text": "draft", "password or secret": "draft" } as const;
+  type State = keyof typeof STATES;
+  const empty = { isError: false, structuredContent: { columns: [], rows: [] } };
+
+  const row = (id: string, members: Array<[string, number]>, revision = 1) => ({
+    id, operation: "bot_update", summary: "Water the beds", effective_status: "pending", revision, content_hash: "h" + revision, workflow_name: "Fern", bot_name: "Fern",
+    bot_effects: [{ key: "role", label: "Role", effect: "", old: "a", new: "b", ownerOnly: false }],
+    group_members: members.map(([proposalId, rev]) => ({ proposalId, revision: rev, botId: "", botSlug: proposalId.slice(-1), botName: proposalId.slice(-1), summary: "", reason: "" })),
+  });
+
+  interface Shown {
+    h: Host;
+    frame: () => HTMLIFrameElement | null;
+    said: Array<Record<string, unknown>>;
+    says: (data: Record<string, unknown>) => void;
+    deliver: (id: string, path: string, query: string) => Promise<void>;
+    reads: { current: Record<string, unknown> | "error" };
+    original: HTMLIFrameElement;
+  }
+
+  async function open(members: Array<[string, number]>, exp = LATER): Promise<Shown> {
+    const reads: Shown["reads"] = { current: row(PROPOSAL, members) };
+    const h = start((sql) => {
+      if (sql.includes("FROM workflow_prefills WHERE")) return empty;
+      return reads.current === "error" ? { isError: true, content: [{ type: "text", text: "connection reset" }] } : sqlResult(reads.current);
+    }, ORIGIN, {}, { name: "inline-demo", version: "1" });
+    await settle();
+    const deliver = async (id: string, path: string, query: string): Promise<void> => {
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: {
+        _meta: { "intelligence/review": { embedURL: `${ORIGIN}/embed/${path}/${id}?${query}` } },
+        structuredContent: { id, approvalURL: `${ORIGIN}/workflow-proposals/${id}` },
+      } });
+      await settle();
+    };
+    const group = members.length > 1;
+    await deliver(PROPOSAL, group ? "bot-groups" : "workflow-proposals", `token=b1.1.1.${exp}.first${group ? "&version=one" : ""}`);
+    const frame = (): HTMLIFrameElement | null => document.querySelector<HTMLIFrameElement>("iframe.embed-frame");
+    const original = frame()!;
+    const said: Shown["said"] = [];
+    const inside = { postMessage: (msg: Record<string, unknown>) => said.push(msg) };
+    Object.defineProperty(original, "contentWindow", { configurable: true, value: inside });
+    const says = (data: Record<string, unknown>): void => {
+      env!.window.dispatchEvent(new MessageEvent("message", { origin: ORIGIN, source: inside as unknown as Window, data }) as never);
+    };
+    says({ type: "intelligence:embed-ready", revision: 1, ...(group ? { members: members.map((m) => m.join(":")) } : {}) });
+    says({ type: "intelligence:embed-height", height: 90 });
+    return { h, frame, said, says, deliver, reads, original };
+  }
+  const change = (c: Shown, dirty: string): void => c.says({ type: "intelligence:embed-activity", busy: false, dirty });
+  const holds = (c: Shown) => c.said.filter((m) => m.type === "intelligence:embed-hold");
+  const pair: Array<[string, number]> = [[PROPOSAL, 1], [MAPLE, 1]];
+
+  // happen makes the reason come true, as the host and the card's own reads bring it.
+  async function happen(c: Shown, reason: (typeof REASONS)[number]): Promise<void> {
+    switch (reason) {
+      case "new address":
+        return c.deliver(PROPOSAL, "bot-groups", `token=b1.1.1.${LATER}.second&version=one`);
+      case "new revision":
+        c.reads.current = row(PROPOSAL, [[PROPOSAL, 2]], 2);
+        return c.deliver(PROPOSAL, "workflow-proposals", `token=b1.1.1.${LATER}.second`);
+      case "new group members":
+        c.reads.current = row(PROPOSAL, [...pair, [CLOVER, 1]]);
+        return c.deliver(PROPOSAL, "bot-groups", `token=b1.1.1.${LATER}.second&version=two`);
+      case "new lead":
+        c.reads.current = row(CLOVER, [...pair, [CLOVER, 1]]);
+        return c.deliver(CLOVER, "bot-groups", `token=b1.1.1.${LATER}.second&version=two`);
+      case "lookup error":
+        c.reads.current = "error";
+        return c.deliver(PROPOSAL, "bot-groups", `token=b1.1.1.${LATER}.second&version=one`);
+      case "card gone":
+        c.h.deliver({ jsonrpc: "2.0", method: "intelligence/request-gone", params: {} });
+        return settle();
+    }
+  }
+
+  // The 12-minute renewal happens inside the panel, by the same rule.
+  async function renewalCase(state: State): Promise<void> {
+    env = installDom({
+      url: `${ORIGIN}/embed/signoffs/${RUN}?token=b1.demo`,
+      html: `<body><div id="embed" data-bots data-kind="signoff" data-version="same"><p id="err" role="alert"></p>
+        <form id="reply-form" method="dialog" data-post="/embed/form/x"><input type="checkbox" name="selected" value="a" checked>
+          <textarea name="text"></textarea><input type="password" name="password"><button type="submit" name="once" disabled>Send</button></form></div></body>`,
+    });
+    Object.defineProperty(window.location, "ancestorOrigins", { value: ["null", window.location.origin] });
+    const went: string[] = [];
+    Object.defineProperty(window.location, "replace", { value: (url: string) => { went.push(url); } });
+    Object.defineProperty(window, "parent", { value: { postMessage: () => {} } });
+    loadTSModule("mcp_embed.ts");
+    await new Promise((r) => setTimeout(r, 420));
+    const tick = document.querySelector<HTMLInputElement>("[name=selected]")!;
+    const text = document.querySelector("textarea")!;
+    const password = document.querySelector<HTMLInputElement>("[name=password]")!;
+    const input = (el: HTMLElement): unknown => el.dispatchEvent(new Event("input", { bubbles: true }));
+    if (state === "changed tick") { tick.checked = false; input(tick); }
+    if (state === "unfocused typed text") { text.value = "Tomorrow"; input(text); }
+    if (state === "password or secret") { password.value = "garden-example"; input(password); }
+    const now = Date.now;
+    Date.now = () => now() + 13 * 60_000;
+    document.dispatchEvent(new Event("visibilitychange"));
+    Date.now = now;
+    expect(password.value).toBe("");
+    expect(went.join()).not.toContain("garden-example");
+    expect(document.querySelector<HTMLButtonElement>("[name=once]")!.disabled).toBe(true);
+    if (STATES[state] === "draft") {
+      expect(went).toEqual([]);
+      expect(password.disabled).toBe(true);
+      expect(text.value).toBe(state === "unfocused typed text" ? "Tomorrow" : "");
+      expect(document.getElementById("err")!.textContent).toContain("expired");
+      expect(document.querySelector('[data-action="restart"]') === null).toBe(false);
+      return;
+    }
+    expect(went).toHaveLength(1);
+    const to = new URL(went[0]!);
+    expect(to.searchParams.has("changed")).toBe(false);
+    expect(new URLSearchParams(to.hash.slice(1)).getAll("selected")).toEqual(state === "changed tick" ? [] : ["a"]);
+    expect(new URLSearchParams(to.hash.slice(1)).get("version")).toBe("same");
+  }
+
+  for (const reason of REASONS) {
+    for (const state of Object.keys(STATES) as State[]) {
+      test(`${reason}, ${state}`, async () => {
+        if (reason === "renewal") return renewalCase(state);
+        const c = await open(reason === "new revision" ? [[PROPOSAL, 1]] : pair, reason === "new address" ? 2_000 : LATER);
+        if (STATES[state] !== "none") change(c, STATES[state]);
+        await happen(c, reason);
+        const newRequest = ["new revision", "new group members", "new lead"].includes(reason);
+
+        if (reason === "lookup error") {
+          expect(c.frame() === c.original).toBe(true);
+          expect(c.said.filter((m) => m.type !== "intelligence:embed-theme")).toEqual([]);
+          return;
+        }
+        if (state === "untouched") {
+          expect(c.original.isConnected).toBe(false);
+          expect(holds(c)).toEqual([]);
+          if (reason === "card gone") {
+            expect(c.frame() === null).toBe(true);
+            expect(text()).toContain("No longer available");
+          } else {
+            expect(new URL(c.frame()!.src).searchParams.get("token")).toContain("second");
+            expect(new URL(c.frame()!.src).searchParams.has("changed")).toBe(newRequest);
+          }
+          return;
+        }
+        expect(c.frame() === c.original).toBe(true); // in its place, whatever happened
+        if (reason === "new address" && state === "changed tick") {
+          expect(holds(c)).toEqual([]);
+          const renew = c.said.find((m) => m.type === "intelligence:embed-renew")!;
+          expect(String(renew.url)).toContain("second");
+          return;
+        }
+        expect(c.said.some((m) => m.type === "intelligence:embed-renew")).toBe(false);
+        expect(holds(c)).toHaveLength(1);
+        const hold = holds(c)[0]!;
+        expect(hold.allowReload).toBe(reason !== "card gone");
+        expect(String(hold.message)).toMatch({
+          "new address": /expired/, "new revision": /request changed/, "new group members": /bots in this group changed.*choices start again/,
+          "new lead": /bots in this group changed.*choices start again/, "card gone": /gone/,
+        }[reason]);
+        if (reason === "card gone") return;
+        // Only the reader's own press loads what is there now.
+        c.says({ type: "intelligence:embed-restart" });
+        await settle();
+        expect(c.original.isConnected).toBe(false);
+        const fresh = new URL(c.frame()!.src);
+        expect(fresh.searchParams.get("token")).toContain("second");
+        expect(fresh.searchParams.has("changed")).toBe(newRequest);
+        expect(fresh.hash).toBe("");
+      });
+    }
+  }
+
+  test("Scenario 1: a new group lead never rechecks an excluded bot", async () => {
+    const c = await open(pair);
+    change(c, "choices"); // the first bot was unchecked
+    await happen(c, "new lead");
+    expect(c.frame() === c.original).toBe(true);
+    expect(String(holds(c)[0]?.message)).toContain("choices start again");
+    // another address for the same group is no reason to say it twice, nor to load anything
+    await c.deliver(CLOVER, "bot-groups", `token=b1.1.1.${LATER}.third&version=two`);
+    expect(c.frame() === c.original).toBe(true);
+    expect(holds(c)).toHaveLength(1);
+    c.says({ type: "intelligence:embed-restart" });
+    await settle();
+    expect(c.frame()!.src).toContain(`/embed/bot-groups/${CLOVER}`);
+    expect(c.frame()!.src).toContain("changed=1");
+  });
+
+  test("Scenario 2: the 24-hour address keeps a reply in place and carries a choice", async () => {
+    const typed = await open([[PROPOSAL, 1]], 2_000);
+    change(typed, "draft");
+    await typed.deliver(PROPOSAL, "workflow-proposals", `token=b1.1.1.${LATER}.second`);
+    expect(typed.frame() === typed.original).toBe(true);
+    expect(holds(typed)).toHaveLength(1);
+    typed.h.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+    await env!.cleanup();
+    const ticked = await open(pair, 2_000);
+    change(ticked, "choices");
+    await happen(ticked, "new address");
+    expect(ticked.frame() === ticked.original).toBe(true);
+    expect(ticked.said.filter((m) => m.type === "intelligence:embed-renew")).toHaveLength(1);
+  });
+
+  test("Scenario 3: a late roster event for the revision already shown changes nothing", async () => {
+    const c = await open([[PROPOSAL, 1]]);
+    c.reads.current = row(PROPOSAL, [[PROPOSAL, 2]], 2);
+    env!.window.document.dispatchEvent(new Event("visibilitychange") as never); // the card's own read is first
+    await settle();
+    const second = c.frame()!;
+    expect(second).not.toBe(c.original);
+    const heard: Array<Record<string, unknown>> = [];
+    const inside = { postMessage: (msg: Record<string, unknown>) => heard.push(msg) };
+    Object.defineProperty(second, "contentWindow", { configurable: true, value: inside });
+    for (const data of [{ type: "intelligence:embed-ready", revision: 2 }, { type: "intelligence:embed-activity", busy: false, dirty: "draft" }]) {
+      env!.window.dispatchEvent(new MessageEvent("message", { origin: ORIGIN, source: inside as unknown as Window, data }) as never);
+    }
+    await c.deliver(PROPOSAL, "workflow-proposals", `token=b1.1.1.${LATER}.second`);
+    expect(c.frame() === second).toBe(true);
+    expect(heard.filter((m) => m.type !== "intelligence:embed-theme")).toEqual([]);
+  });
+
+  test("Scenario 4: a draft stays through a failed read and the recovery after it", async () => {
+    const c = await open([[PROPOSAL, 1]]);
+    change(c, "draft");
+    c.reads.current = "error";
+    await c.deliver(PROPOSAL, "workflow-proposals", `token=b1.1.1.${LATER}.second`);
+    expect(c.frame() === c.original).toBe(true);
+    c.reads.current = row(PROPOSAL, [[PROPOSAL, 1]]);
+    await c.deliver(PROPOSAL, "workflow-proposals", `token=b1.1.1.${LATER}.third`);
+    expect(c.frame() === c.original).toBe(true);
+    expect(holds(c)).toEqual([]);
+  });
+
+  test("a group whose read failed is read whole again, and then shows its new members", async () => {
+    const c = await open(pair);
+    c.reads.current = "error";
+    await c.deliver(PROPOSAL, "bot-groups", `token=b1.1.1.${LATER}.second&version=two`);
+    expect(c.frame() === c.original).toBe(true);
+    c.reads.current = row(PROPOSAL, [...pair, [CLOVER, 1]]);
+    env!.window.document.dispatchEvent(new Event("visibilitychange") as never); // the next status read
+    await settle();
+    expect(c.original.isConnected).toBe(false);
+    expect(c.frame()!.src).toContain("second");
+    expect(c.frame()!.src).toContain("changed=1");
+  });
+
+  test("a panel that comes back from a refused press, once the card has another request, does not stay", async () => {
+    const c = await open(pair);
+    change(c, "draft");
+    await happen(c, "new lead"); // the panel is sending already: it does not take the hold
+    expect(holds(c)).toHaveLength(1);
+    c.says({ type: "intelligence:embed-activity", busy: false, dirty: "none" });
+    c.says({ type: "intelligence:embed-ready", needsProof: true });
+    await settle();
+    expect(c.original.isConnected).toBe(false);
+    expect(c.frame()!.src).toContain("second");
+  });
+
+  // refusable opens a card of any kind, and refuses a press in its panel as the server's page does.
+  async function refusable(kind: "signoffs" | "agent-tokens" | "workflow-schedules" | "workflow-proposals" | "bot-groups") {
+    const id = kind === "signoffs" ? RUN : PROPOSAL;
+    const read: { row: Record<string, unknown> } = { row: {
+      signoffs: { id, title: "Water the beds", workflow_name: "Garden", step_title: "Sign-off", status: "waiting", ask_event_id: 77, ask_text: "Ready?", secrets_pending: 0 },
+      "agent-tokens": { request: { id, effective_status: "pending", requested_scope: "all", requested_actions: ["approve", "launch"], requested_ttl_seconds: 3600 }, workflows: [] },
+      "workflow-schedules": { id, name: "Morning", status: "pending_approval", version_us: "5", workflow_name: "Garden", input: "Water" },
+      "workflow-proposals": row(PROPOSAL, [[PROPOSAL, 1]]),
+      "bot-groups": row(PROPOSAL, pair),
+    }[kind] };
+    const h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? empty : sqlResult(read.row)), ORIGIN, {}, { name: "inline-demo", version: "1" });
+    await settle();
+    const link = { signoffs: "signoffURL", "agent-tokens": "agentTokenURL", "workflow-schedules": "scheduleURL", "workflow-proposals": "approvalURL", "bot-groups": "approvalURL" }[kind];
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: {
+      _meta: { "intelligence/review": { embedURL: `${ORIGIN}/embed/${kind}/${id}?token=b1.1.1.${LATER}.first&ask=77&version=one` } },
+      structuredContent: { id, askEventId: 77, [link]: `${ORIGIN}/workflow-runs/${id}` },
+    } });
+    await settle();
+    const frame = (): HTMLIFrameElement | null => document.querySelector<HTMLIFrameElement>("iframe.embed-frame");
+    const original = frame()!;
+    const said: Array<Record<string, unknown>> = [];
+    const inside = { postMessage: (msg: Record<string, unknown>) => said.push(msg) };
+    Object.defineProperty(original, "contentWindow", { configurable: true, value: inside });
+    const says = (data: Record<string, unknown>): void => {
+      env!.window.dispatchEvent(new MessageEvent("message", { origin: ORIGIN, source: inside as unknown as Window, data }) as never);
+    };
+    says({ type: "intelligence:embed-ready", needsProof: true });
+    says({ type: "intelligence:embed-height", height: 90 });
+    const refuse = async (dirty: string): Promise<void> => {
+      says({ type: "intelligence:embed-activity", busy: true, dirty }); // sending
+      says({ type: "intelligence:embed-changed" });
+      await settle();
+    };
+    return { h, read, frame, original, refuse, says, holds: () => said.filter((m) => m.type === "intelligence:embed-hold") };
+  }
+
+  for (const [kind, dirty] of [["signoffs", "draft"], ["agent-tokens", "choices"], ["workflow-schedules", "draft"], ["workflow-proposals", "draft"], ["bot-groups", "choices"]] as const) {
+    test(`a refused press in a changed panel stays until the reader reviews again: ${kind}`, async () => {
+      const c = await refusable(kind);
+      await c.refuse(dirty);
+      expect(c.frame() === c.original).toBe(true);
+      expect(c.original.classList.contains("pending")).toBe(false);
+      expect(c.holds()).toEqual([{ type: "intelligence:embed-hold", message: "Nothing was recorded. What you typed or chose was not kept.", allowReload: true, reload: "Review again" }]);
+      c.says({ type: "intelligence:embed-restart" });
+      await settle();
+      expect(c.original.isConnected).toBe(false);
+      expect(c.frame()!.src).toContain("first");
+      expect(c.frame()!.src).not.toContain("changed=1"); // the request is as it was
+    });
+
+    test(`a refused press in an untouched panel reads the request again, and says so: ${kind}`, async () => {
+      const c = await refusable(kind);
+      await c.refuse("none");
+      expect(c.original.isConnected).toBe(false);
+      expect(c.holds()).toEqual([]);
+      expect(text()).toContain("review it again before");
+    });
+  }
+
+  test("a refused press on a request that changed waits longer after Review again", async () => {
+    const c = await refusable("workflow-proposals");
+    c.read.row = row(PROPOSAL, [[PROPOSAL, 2]], 2);
+    await c.refuse("draft");
+    expect(c.frame() === c.original).toBe(true);
+    const said = c.holds().at(-1)!;
+    expect(String(said.message)).toMatch(/^Nothing was recorded. What you typed or chose was not kept. This request changed/);
+    expect(String(said.message)).not.toContain("Copy");
+    expect(said.reload).toBe("Review again");
+    c.says({ type: "intelligence:embed-restart" });
+    await settle();
+    expect(c.frame()!.src).toContain("changed=1");
+  });
+
+  test("a refused press on a request that no longer waits offers nothing to press", async () => {
+    const c = await refusable("signoffs");
+    c.read.row = { ...c.read.row, status: "running", ask_event_id: null };
+    await c.refuse("draft");
+    expect(c.frame() === c.original).toBe(true);
+    expect(String(c.holds().at(-1)!.message)).toMatch(/^Nothing was recorded.*no longer waits/);
+    expect(c.holds().at(-1)!.allowReload).toBe(false);
+  });
+
+  test("a panel held while it loads again is shown", async () => {
+    const c = await open(pair);
+    change(c, "choices");
+    c.says({ type: "intelligence:embed-renewing" });
+    expect(c.original.classList.contains("pending")).toBe(true);
+    c.says({ type: "intelligence:embed-ready", members: [`${PROPOSAL}:1`, `${MAPLE}:2`] });
+    expect(holds(c)).toHaveLength(1);
+    expect(c.original.classList.contains("pending")).toBe(false);
+  });
+
+  test("an address that ends while the reader is in an untouched field waits for them to leave it", async () => {
+    const c = await open(pair, 2_000);
+    c.says({ type: "intelligence:embed-activity", busy: true, dirty: "none" });
+    await happen(c, "new address");
+    expect(c.frame() === c.original).toBe(true);
+    c.says({ type: "intelligence:embed-activity", busy: false, dirty: "none" });
+    await settle();
+    expect(c.frame()!.src).toContain("second");
+  });
+
+  test("the reader's own decision takes the held panel's place", async () => {
+    const c = await open([[PROPOSAL, 1]]);
+    change(c, "draft");
+    c.reads.current = { ...row(PROPOSAL, [[PROPOSAL, 1]]), effective_status: "applied" };
+    env!.window.document.dispatchEvent(new Event("visibilitychange") as never); // the read beats the panel's answer
+    await settle();
+    expect(c.frame() === c.original).toBe(true);
+    c.says({ type: "intelligence:embed-activity", busy: false, dirty: "none" });
+    c.says({ type: "intelligence:embed-decided", decision: "approve" });
+    await settle();
+    expect(c.original.isConnected).toBe(false);
+    expect(text()).toContain("Approved");
   });
 });

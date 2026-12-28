@@ -245,8 +245,15 @@ func (a *app) botRosterStream(v viewer) http.HandlerFunc {
 			if reflect.DeepEqual(next, lastNeeds) {
 				return nil
 			}
+			live, err := a.withReviewCards(r, v, next)
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					log.Printf("bot roster stream: needs you: %v", err)
+				}
+				return ctx.Err() // what was sent before stays, and the next look reads again
+			}
 			lastNeeds = next
-			return writeSSE(w, flusher, "needs", "", a.withReviewCards(r, v, next))
+			return writeSSE(w, flusher, "needs", "", live)
 		}
 		if refresh() != nil || refreshNeeds() != nil || writeSSE(w, flusher, "ready", "", botStreamBeat{At: a.cfg.Now().UnixMilli()}) != nil {
 			return

@@ -272,8 +272,13 @@ func (s *WaitingCards) ModelScheduleOf(t *testing.T) string {
 
 func (s *WaitingCards) ChangeRole(t *testing.T, slug string) string {
 	t.Helper()
-	return s.Propose(t, map[string]any{"operation": "bot_update", "botSlug": slug, "summary": "Rename the role", "reason": "Asked for it",
-		"bot": map[string]any{"name": slug, "role": "Waters the hedges.", "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"}})
+	return s.Propose(t, RoleChange(slug))
+}
+
+// RoleChange is the proposal ChangeRole files: those of several bots are one group.
+func RoleChange(slug string) map[string]any {
+	return map[string]any{"operation": "bot_update", "botSlug": slug, "summary": "Rename the role", "reason": "Asked for it",
+		"bot": map[string]any{"name": slug, "role": "Waters the hedges.", "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"}}
 }
 
 func (s *WaitingCards) CheckGroupUndo(t *testing.T, ids [2]string) {

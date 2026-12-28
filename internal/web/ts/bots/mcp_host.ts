@@ -117,8 +117,9 @@ export interface MCPAppHostOptions {
   openLink?: (url: string) => void;
   confirmOpenLink?: (url: string) => boolean;
   renew?: () => void;
-  edited?: boolean;
   onUse?: (active: boolean) => void;
+  /** Whether the app holds something the reader changed, which is lost with its frame. */
+  onDirty?: (dirty: boolean) => void;
   onDecision?: (outcome: "confirm" | "reject", key: string) => void;
   window?: Window;
   document?: Document;
@@ -164,11 +165,12 @@ export interface MountedMCPApp {
   element: HTMLElement;
   iframe: HTMLIFrameElement;
   /**
-   * update takes the same card as the server sent it again (a chat opened from its cached copy, or
-   * back after a break). A running app hears of it only when what it says changed or the app's link
-   * has expired, so a panel the owner is typing in is never loaded again for nothing.
+   * update takes the card as the server sent it again (a chat opened from its cached copy, or back
+   * after a break), or the one that took its place. A running app hears of it only when what it says
+   * or its version changed, or the app's link has expired; what then happens to a panel the reader is
+   * using is the app's to decide. gone says that the request is no longer listed.
    */
-  update(card: BotStreamCard): void;
+  update(card: BotStreamCard, now?: { version?: string; gone?: boolean }): void;
   destroy(): void;
 }
 
@@ -217,6 +219,8 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   let renewalRequested = false;
   let current = card; // what the app was last given, or will be once it is ready
   let ready = false;
+  let version: string | undefined; // of the request, as the page lists it
+  let gone = false;
 
   const postToApp = (msg: Obj): void => {
     if (destroyed) return;
@@ -242,10 +246,13 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
         isError: false,
         structuredContent: sc,
         _meta: current._meta,
-        ...(firstParty && opts.edited ? { edited: true } : {}),
         content: [{ type: "text", text: JSON.stringify(sc) }],
       },
     });
+  };
+
+  const tellGone = (): void => {
+    if (firstParty) postToApp({ jsonrpc: "2.0", method: "intelligence/request-gone", params: {} });
   };
 
   const onMessage = (ev: MessageEvent): void => {
@@ -282,6 +289,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
       case "ui/notifications/initialized": {
         ready = true;
         deliverToolResult();
+        if (gone) tellGone();
         return;
       }
       case "ui/notifications/size-changed":
@@ -329,6 +337,10 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
           if (typeof params.busy === "boolean") busy = params.busy;
           if (typeof params.reading === "boolean") reading = params.reading;
           if (active !== (busy || reading)) opts.onUse?.(busy || reading);
+          if (typeof params.dirty === "boolean" && params.dirty !== dirty) {
+            dirty = params.dirty;
+            opts.onDirty?.(dirty);
+          }
           if (!busy) checkExpiry();
         }
         return;
@@ -397,6 +409,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   let latest = current;
   let busy = false;
   let reading = false;
+  let dirty = false;
   let timer: number | undefined;
   const watchExpiry = (): void => {
     if (timer !== undefined) win.clearTimeout(timer);
@@ -404,7 +417,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
     if (firstParty && Number.isFinite(left) && opts.renew) timer = win.setTimeout(checkExpiry, Math.max(1, left));
   };
   const checkExpiry = (): void => {
-    if (destroyed || !firstParty || busy || !embedExpired(current, Date.now())) return;
+    if (destroyed || !firstParty || gone || !embedExpired(current, Date.now())) return;
     if (embedExpired(latest, Date.now())) {
       opts.renew?.();
       return;
@@ -440,12 +453,22 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   return {
     element: wrap,
     iframe,
-    update(next: BotStreamCard): void {
-      if (destroyed || next === current) return;
+    update(next: BotStreamCard, now = {}): void {
+      if (destroyed) return;
+      if (now.gone) {
+        if (!gone && ready) tellGone();
+        gone = true;
+        return;
+      }
+      const newer = gone || (version !== undefined && now.version !== version);
+      gone = false;
+      version = now.version;
+      if (next === current && !newer) return;
+      wrap.dataset.cardId = next.id;
       latest = next;
       // An explicit renewal replaces a panel the app has already discarded.
       // An unsolicited token rotation must preserve the panel and its inputs.
-      if (ready && !renewalRequested && shownState(next) === shownState(current)) return checkExpiry();
+      if (ready && !newer && !renewalRequested && shownState(next) === shownState(current)) return checkExpiry();
       renewalRequested = false;
       current = next;
       watchExpiry();

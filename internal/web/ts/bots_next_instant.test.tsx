@@ -232,7 +232,7 @@ describe("in a page", () => {
       last().emit("message", msg(8));
       last().emit("ready", state());
     });
-    expect([rows(), el.querySelector("[data-updating]"), engine.store.get().jump]).toEqual([["3", "4", "5", "6", "7", "8"], null, null]);
+    expect([rows(), el.querySelector("[data-updating]") === null, engine.store.get().jump]).toEqual([["3", "4", "5", "6", "7", "8"], true, null]);
     expect([shown().open.id, shown().open.jump, shown().open.linked]).toEqual([7, true, true]);
   });
 
@@ -433,11 +433,11 @@ describe("in a page", () => {
     const el = draw();
     const old = [frame(el, "open"), frame(el, "answered")];
     expect(old.map(usable)).toEqual([false, false]);
-    expect(el.querySelector("[data-live-status], [data-live-stop], [aria-label=Stop]")).toBe(null);
+    expect(el.querySelector("[data-live-status], [data-live-stop], [aria-label=Stop]") === null).toBe(true);
     await engine.stopTurn("chief", TH);
     expect(posts.filter((p) => p.url.endsWith("/cancel"))).toEqual([]);
     // the box is not part of that
-    expect(el.querySelector("textarea")?.closest("[inert]")).toBe(null);
+    expect(el.querySelector("textarea")?.closest("[inert]") === null).toBe(true);
     // still held while the stream is only on its way
     flushSync(() => last().emit("message", msg(3, { cards: [card("open", { embedURL: "new" })] })));
     expect(old.map(usable)).toEqual([false, false]);
@@ -449,7 +449,7 @@ describe("in a page", () => {
     // the frames that had the copy's data are gone, not only enabled
     expect(old.map((f) => f.isConnected)).toEqual([false, false]);
     expect(usable(frame(el, "open"))).toBe(true);
-    expect(el.querySelector("[data-live-status]")).not.toBe(null);
+    expect(el.querySelector("[data-live-status]") === null).toBe(false);
     await engine.stopTurn("chief", TH);
     expect(posts.filter((p) => p.url.endsWith("/turns/t1/cancel"))).toHaveLength(1);
   });
@@ -801,7 +801,7 @@ describe("in a page", () => {
     expect(buttons()).toEqual(shownButtons(true));
     for (const b of el.querySelectorAll<HTMLButtonElement>("[data-post] button:not(.copy-message)")) flushSync(() => b.click());
     await settle();
-    expect([posts.filter((p) => p.url.includes("workflow-proposals")), engine.store.get().answering, el.querySelector("[data-whole]")]).toEqual([[], {}, null]);
+    expect([posts.filter((p) => p.url.includes("workflow-proposals")), engine.store.get().answering, el.querySelector("[data-whole]") === null]).toEqual([[], {}, true]);
     flushSync(() => {
       for (const m of messages) last().emit("message", m);
       last().emit("ready", state({ ownerMain: true, posts: [about(1), about(2), about(3)] }));

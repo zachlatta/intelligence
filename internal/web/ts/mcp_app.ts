@@ -29,6 +29,7 @@
 // All text it shows is set with textContent, never parsed as HTML.
 
 import { botSummaries, botWords, lineDiff, longChange, NO_REASON, TOO_LARGE_DIFF } from "./lib/botchange";
+import { changesRequest, holdWords, panelGate, type Dirty, type Reason } from "./lib/panel_gate";
 import { PANEL_PX } from "./lib/review_size";
 // The app's reads. Each is one whole statement in a file of its own: a Go test runs it against the
 // schema, and in Bots the server runs these and nothing else (bots_cards.go). $ID is replaced with a
@@ -86,6 +87,7 @@ interface State {
   deferred: boolean;
   detailsOpen: boolean;
   changedWhileOpen: boolean;
+  gone: boolean; // the request is no longer there, or no longer listed for the reader
   checkedAt: Date | null;
   polling: boolean;
   unfamiliar: string[]; // what about an agent token request the card cannot show
@@ -104,6 +106,7 @@ const state: State = {
   deferred: false,
   detailsOpen: false,
   changedWhileOpen: false,
+  gone: false,
   checkedAt: null,
   polling: false,
   unfamiliar: [],
@@ -124,6 +127,23 @@ let embedFor = ""; // the proposal id the approval frame was mounted for; it sur
 let embedFrame: HTMLIFrameElement | null = null;
 let embedVersionShown = ""; // the schedule version_us the frame last said it shows
 let embedRevisionShown = 0; // the proposal revision the frame last said it shows
+// Shown is what the panel in the slot was framed for, to tell whether what the card has now is another request.
+interface Shown {
+  address: string;
+  lead: string;
+  group: boolean;
+  waiting: boolean;
+  version: string; // "" until the card has read it
+  members: string;
+}
+let shown: Shown | null = null;
+let panelDirty: Dirty = "none"; // what the panel says of itself, never what is in it
+let panelBusy = false;
+let held: Reason | null = null; // why the panel was told to stay as it is until the reader asks for another
+let refused = false; // the panel's place has the answer to a press that recorded nothing, not what the reader entered
+let afterUse = false; // a replacement waits until the reader leaves the panel
+let loadChanged = false; // the next panel shows another request than the last one did: its buttons wait longer
+let readGroup = ""; // the version in the group address the card last read its members for
 // waiting: its place is kept, and it loads once the card is near the screen (bot chat only)
 let embedState: "idle" | "waiting" | "loading" | "ready" | "unavailable" = "idle";
 let reviewAgain = false;
@@ -223,6 +243,12 @@ window.addEventListener("message", (ev: MessageEvent) => {
     case "ui/notifications/tool-result":
       onToolResult(params);
       return;
+    case "intelligence/request-gone":
+      if (!state.target) return;
+      state.gone = true;
+      render();
+      void readTarget(true); // it may have been decided
+      return;
     case "ui/notifications/tool-cancelled":
       state.toolError = "The tool call was cancelled.";
       render();
@@ -276,10 +302,7 @@ function onToolResult(result: Obj): void {
   const previous = state.target;
   state.target = null;
   state.toolError = "";
-  state.deferred = false;
-  state.detailsOpen = false;
-  state.changedWhileOpen = compactMode && result.edited === true;
-  state.unfamiliar = [];
+  state.gone = false;
   if (result.isError === true) {
     const content = Array.isArray(result.content) ? result.content : [];
     const text = content.map((c) => (isObj(c) && c.type === "text" ? str(c.text) : "")).join("\n").trim();
@@ -313,9 +336,13 @@ function onToolResult(result: Obj): void {
   } else {
     state.toolError = "This result has no proposal, run or schedule to show.";
   }
-  if (previous && (previous.id !== state.target?.id || previous.kind !== state.target.kind || previous.ask !== state.target.ask || previous.embedUrl !== state.target.embedUrl)) {
+  // The same request sent again keeps what was read of it, and what the reader did, until it is read again.
+  if (previous?.id !== state.target?.id || previous?.kind !== state.target?.kind || previous?.ask !== state.target?.ask) {
     state.details = state.status = state.prefill = null;
-    requestChanged();
+    state.readError = "";
+    state.deferred = state.detailsOpen = state.changedWhileOpen = false;
+    state.unfamiliar = [];
+    if (previous) replacePanel(shown?.group ? "lead" : "revision");
   }
   render();
   if (state.target) {
@@ -673,6 +700,7 @@ function wantsPrefill(t: Target): boolean {
 
 // A poll, a manual refresh and a visibility change can overlap, even on the same request.
 let readNumber = 0;
+let wholeDue = false; // the last whole read did not end: the next one is whole too
 function invalidateRead(): void {
   readNumber++;
   clearTimeout(pollTimer);
@@ -684,48 +712,47 @@ async function readTarget(full = false): Promise<void> {
   invalidateRead();
   const read = readNumber;
   const old = state.details;
-  full ||= !old || !!state.readError;
+  full ||= !old || !!state.readError || wholeDue;
+  wholeDue = full;
   try {
     let [row] = await query(targetSQL(t, full));
     if (read !== readNumber) return;
-    if (old && t.kind === "schedule" && !row) {
-      row = { ...old, status: "deleted", pending_model: null };
-      t.embedUrl = "";
-    }
+    if (old && t.kind === "schedule" && !row) row = { ...old, status: "deleted", pending_model: null };
     if (old && row && t.kind === "proposal" &&
-        (row.revision !== old.revision || row.content_hash !== old.content_hash)) {
-      requestChanged();
-      if (!full) {
-        full = true;
-        [row] = await query(targetSQL(t, true));
-        if (read !== readNumber) return;
-      }
+        (row.revision !== old.revision || row.content_hash !== old.content_hash) && !full) {
+      full = true;
+      [row] = await query(targetSQL(t, true));
+      if (read !== readNumber) return;
     }
     const prefill = wantsPrefill(t) ? (await query(prefillSQL(t)))[0] : null;
     if (read !== readNumber) return;
-    if (old && row && t.kind === "schedule" &&
-        ["version_us", "input", "cron", "timezone", "overlap"].some((key) => row[key] !== old[key])) requestChanged();
     const next = readRow(t, row);
-    if (full || t.kind === "schedule" || t.kind === "agent_token") {
+    if (old && !next) {
+      state.gone = true; // it was there: what was read of it stays on the card
+    } else if (full || t.kind === "schedule" || t.kind === "agent_token") {
       state.details = state.status = next;
     } else if (next) {
       state.status = { ...state.status, ...next };
     }
     state.prefill = prefill ?? (!full && t.prefillId ? state.prefill : null);
+    wholeDue = false;
     state.refreshFailures = 0;
     state.refreshWarning = "";
     state.readError = state.details ? "" : "Not found in this account.";
     if (compactMode && full && next && t.kind === "proposal" && t.embedUrl) {
-      // A sibling can join or change between the stream snapshot and this read.
+      // A sibling can join or change between the stream snapshot and this read. An address made for
+      // other members than the last one was may be the one for them: its panel says which it shows.
       const group = t.embedUrl.includes("/bot-groups/");
-      if (group ? old && memberVersions(old) !== memberVersions(next) : parseGroupMembers(next).length >= 2) {
+      const version = new URL(t.embedUrl).searchParams.get("version") ?? "";
+      if (group ? old && memberVersions(old) !== memberVersions(next) && version === readGroup : parseGroupMembers(next).length >= 2) {
         dropGroupAddress(t);
       }
+      readGroup = version;
     }
   } catch (e) {
     if (read !== readNumber) return;
     const message = e instanceof Error ? e.message : String(e);
-    if (full) state.readError = "Could not read live status: " + message;
+    if (!old) state.readError = "Could not read live status: " + message; // else what was read stays
     else if (++state.refreshFailures >= 3) state.refreshWarning = "Could not check live status: " + message;
   }
   state.checkedAt = new Date();
@@ -733,6 +760,11 @@ async function readTarget(full = false): Promise<void> {
 }
 
 function isPendingTarget(): boolean {
+  return !state.gone && stillWaits();
+}
+
+// stillWaits is what the last read says of the target.
+function stillWaits(): boolean {
   const t = state.target;
   const s = state.status;
   if (!t || !s) return true;
@@ -747,6 +779,7 @@ function isPendingTarget(): boolean {
 function settled(): boolean {
   const t = state.target;
   const s = state.status;
+  if (state.gone) return true;
   if (!t || !s) return false;
   if (t.kind === "schedule") return !scheduleNeedsApproval(s);
   if (t.kind === "agent_token") return AGENT_TOKEN_ENDED.has(str(s.effective_status));
@@ -804,11 +837,21 @@ function teardown(): void {
   state.polling = false;
 }
 
+// tellUse tells the host that the reader is in the panel, or changed something in it. Neither says what.
+function tellUse(): void {
+  notify("intelligence/panel-activity", { busy: panelBusy, dirty: panelDirty !== "none" });
+}
+
 function clearEmbed(slot: Element | null, nextState: "idle" | "waiting" | "loading" | "unavailable"): void {
   clearTimeout(embedTimer);
   embedNear?.disconnect();
   embedNear = null;
-  if (embedFrame) notify("intelligence/panel-activity", { busy: false });
+  panelBusy = afterUse = false;
+  panelDirty = "none";
+  held = null;
+  refused = false;
+  shown = null;
+  if (embedFrame) tellUse();
   embedFrame = null;
   embedRevisionShown = 0;
   embedVersionShown = "";
@@ -816,15 +859,96 @@ function clearEmbed(slot: Element | null, nextState: "idle" | "waiting" | "loadi
   if (slot) slot.replaceChildren();
 }
 
-// requestChanged drops the panel of a request that is no longer the one the card shows. The next
-// render frames it again, beside what it asks now.
-function requestChanged(): void {
-  state.changedWhileOpen = true;
+// snapshot is what a panel framed now at address would show.
+function snapshot(t: Target, address: string): Shown {
+  const d = state.details;
+  const group = t.embedUrl.includes("/bot-groups/");
+  const keys = t.kind === "schedule" ? ["version_us", "input", "cron", "timezone", "overlap"] : t.kind === "proposal" ? ["revision", "content_hash"] : [];
+  return {
+    address, group, lead: t.kind + ":" + t.id + ":" + t.ask, waiting: isPendingTarget(),
+    version: d ? JSON.stringify(keys.map((k) => d[k] ?? null)) : "",
+    members: d && t.kind === "proposal" && (group || (compactMode && parseGroupMembers(d).length > 1)) ? memberVersions(d) : "",
+  };
+}
+
+function addressEnded(address: string): boolean {
+  const exp = /[?&]token=(?:v1|m1|b1)\.\d+\.\d+\.(\d+)\./.exec(address)?.[1];
+  return exp !== undefined && Number(exp) * 1000 <= Date.now();
+}
+
+// whyReplace compares the panel in the slot with what the card has now, at address ("" for none).
+function whyReplace(t: Target | null, address: string): Reason | null {
+  if (!shown) return null;
+  if (!t || !address && !isPendingTarget()) return "gone";
+  const now = snapshot(t, address);
+  if (now.lead !== shown.lead) return shown.group || now.group ? "lead" : "revision";
+  if (now.waiting !== shown.waiting) return "gone";
+  if (shown.version === "") Object.assign(shown, { version: now.version, members: now.members });
+  else if (now.version !== "") {
+    if (now.members !== shown.members) return "members";
+    if (now.version !== shown.version) return "revision";
+  }
+  if (!address) return shown.group ? "members" : "gone";
+  // A new address alone is no reason to load a panel again while its own is good.
+  return address !== shown.address && (!embedFrame || addressEnded(shown.address)) ? "address" : null;
+}
+
+// replacePanel is the only way a panel that shows gives up its place, whatever the reason: what the
+// reader changed in it decides (lib/panel_gate.ts). It says whether the place is free.
+function replacePanel(reason: Reason, address = ""): boolean {
+  const next = held && reason !== "lookup" ? "hold" : panelGate(reason, embedFrame ? panelDirty : "none", !!embedFrame && panelBusy);
+  switch (next) {
+    case "keep":
+      if (reason !== "lookup") afterUse = true;
+      return false;
+    case "carry": {
+      const u = new URL(address || embedFor);
+      if (currentTheme) u.searchParams.set("theme", currentTheme);
+      toPanel({ type: "intelligence:embed-renew", url: u.toString() });
+      embedFor = address || embedFor;
+      if (shown) shown.address = embedFor;
+      return false;
+    }
+    case "hold":
+      if (reason !== held) {
+        held = reason;
+        const { message, reload } = holdWords(reason, refused);
+        // One that was loading again is still out of sight.
+        embedFrame?.classList.remove("pending");
+        embedFrame?.parentElement?.querySelector(".embed-wait")?.remove();
+        toPanel({ type: "intelligence:embed-hold", message, allowReload: reload !== "", reload });
+      }
+      return false;
+    case "replace":
+      dropPanel(reason);
+      return true;
+  }
+}
+
+// dropPanel empties the panel's place: nothing of the reader's is in it, or they asked for it.
+function dropPanel(reason: Reason): void {
+  const slot = document.querySelector<HTMLElement>(".embed-slot");
+  const had = shown !== null || embedFor !== "";
   embedFor = "";
   lastRender = "";
-  const slot = document.querySelector<HTMLElement>(".embed-slot");
   clearEmbed(slot, "idle");
+  if (!had || !changesRequest(reason)) return;
+  loadChanged = true;
+  state.changedWhileOpen = true;
   if (slot && compactMode) settle(slot, SETTLE_CHANGED_MS);
+}
+
+// decidedHere: the panel answered the reader's own press, so nothing in it waits for them any more.
+function decidedHere(): void {
+  panelBusy = afterUse = false;
+  panelDirty = "none";
+  held = null;
+  lastRender = "";
+  tellUse();
+}
+
+function toPanel(msg: Record<string, unknown>): void {
+  embedFrame?.contentWindow?.postMessage(msg, window.origin === "null" ? "*" : EMBED_ORIGIN);
 }
 
 // settle lets no tap reach the panel's place for ms: its buttons just came there, or moved.
@@ -843,8 +967,9 @@ function ownButtons(slot: HTMLElement, kind: string, ...els: HTMLElement[]): voi
   slotShows = kind;
 }
 
-// emptySlot leaves nothing under the card: it is decided, put off or could not be read.
-function emptySlot(slot: HTMLElement): void {
+// emptySlot leaves nothing under the card: its request is decided or gone, or could not be read (lookup).
+function emptySlot(slot: HTMLElement, reason: Reason = "gone"): void {
+  if (shown && !replacePanel(reason)) return;
   embedFor = "";
   clearEmbed(slot, "idle");
   slot.style.minHeight = "";
@@ -879,7 +1004,7 @@ function memberVersions(details: Row): string {
 // A group address signs membership too. After any change, including deciding
 // just a subset, only the stream can supply a panel for the remaining requests.
 function dropGroupAddress(t: Target): void {
-  requestChanged();
+  replacePanel("members");
   t.embedUrl = "";
   notify("intelligence/panel-activity", { renew: true });
 }
@@ -897,7 +1022,20 @@ function onEmbedMessage(raw: unknown): void {
       if (state.target?.url) openLink(state.target.url);
       return;
     case "intelligence:embed-activity":
-      notify("intelligence/panel-activity", { busy: raw.busy === true });
+      panelBusy = raw.busy === true;
+      panelDirty = raw.dirty === "choices" || raw.dirty === "draft" ? raw.dirty : "none";
+      tellUse();
+      if (afterUse && !panelBusy) {
+        afterUse = false;
+        lastRender = "";
+        render();
+      }
+      return;
+    case "intelligence:embed-restart":
+      // The reader's own press in a panel that was held.
+      if (state.gone) return;
+      dropPanel(held ?? "renewal");
+      render();
       return;
     case "intelligence:embed-renewing":
       // A failed navigation may leave no script to report the error.
@@ -910,6 +1048,11 @@ function onEmbedMessage(raw: unknown): void {
     case "intelligence:embed-ready": {
       reviewAgain = false;
       clearTimeout(embedTimer);
+      // This is another document than the one that was held: what it was held for counts for it too.
+      if (held) lastRender = "";
+      const again = held !== null;
+      held = null;
+      refused = false;
       // M1: never reveal Approve if the panel loaded a newer revision/version than what the card displays.
       const t = state.target;
       const d = state.details;
@@ -923,12 +1066,13 @@ function onEmbedMessage(raw: unknown): void {
       }
       if (propMismatch || schedMismatch) {
         if (++embedMismatches > 3) return embedFailed();
-        requestChanged();
+        replacePanel("revision");
         void readTarget(true);
         return;
       }
       embedMismatches = 0;
       embedState = "ready";
+      loadChanged = false;
       if (typeof raw.version === "string" && raw.version) embedVersionShown = raw.version;
       if (typeof raw.revision === "number" && raw.revision > 0) embedRevisionShown = raw.revision;
       if (embedFrame && !compactMode) embedFrame.classList.remove("pending");
@@ -937,6 +1081,7 @@ function onEmbedMessage(raw: unknown): void {
       }
       if (footEl) footEl.textContent = footText();
       reportSize();
+      if (again) render();
       return;
     }
     case "intelligence:embed-height":
@@ -954,9 +1099,10 @@ function onEmbedMessage(raw: unknown): void {
     case "intelligence:embed-decided":
       invalidateRead();
       notifyDecisionResult("confirm");
+      decidedHere();
       if (state.target?.embedUrl.includes("/bot-groups/")) return refreshGroup(state.target);
       if (raw.decision === "delete") {
-        requestChanged();
+        dropPanel("revision");
         state.status = { ...state.status, status: "deleted", pending_model: null };
         state.details = state.status;
         schedulePoll();
@@ -970,14 +1116,17 @@ function onEmbedMessage(raw: unknown): void {
       notifyDecisionResult("reject");
       return;
     case "intelligence:embed-not-now":
-      state.deferred = true;
+      state.deferred = true; // the reader put it off, with what is in it
+      decidedHere();
       render();
       return;
     case "intelligence:embed-changed":
       notifyDecisionResult("reject");
+      if (panelDirty !== "none") return pressRefused(raw.kept === true);
+      decidedHere();
       if (state.target?.embedUrl.includes("/bot-groups/")) return refreshGroup(state.target);
       if (state.target?.kind === "signoff" && compactMode) notify("intelligence/panel-activity", { renew: true });
-      requestChanged();
+      dropPanel("revision");
       pollStarted = Date.now();
       void readTarget(true);
       return;
@@ -987,6 +1136,22 @@ function onEmbedMessage(raw: unknown): void {
       embedFailed();
       return;
   }
+}
+
+// pressRefused: the server recorded nothing of a press in a panel that the reader had changed. Its answer stays
+// until the reader asks for the request again, which the card reads meanwhile. kept: the panel is still there.
+function pressRefused(kept: boolean): void {
+  clearTimeout(embedTimer);
+  embedState = "ready";
+  reviewAgain = panelBusy = afterUse = false;
+  held = null; // the panel was sending: it took no hold
+  refused = !kept;
+  replacePanel(kept ? "revision" : "refused");
+  tellUse();
+  const t = state.target;
+  if (compactMode && t && (t.kind === "signoff" || t.embedUrl.includes("/bot-groups/"))) notify("intelligence/panel-activity", { renew: true });
+  pollStarted = Date.now();
+  void readTarget(true);
 }
 
 // embedFailed: the panel cannot be used here. The card says so and offers what is left.
@@ -1023,7 +1188,8 @@ function panelMissing(url: string): HTMLElement {
     retry.dataset.action = "retry-panel";
     retry.addEventListener("click", () => {
       embedFor = "";
-      embedState = "idle";
+      // A panel that took too long is still behind the notice: it gives up its place to the new one.
+      clearEmbed(document.querySelector(".embed-slot"), "idle");
       embedMismatches = 0;
       lastRender = "";
       render();
@@ -1049,7 +1215,9 @@ function whenNear(slot: Element, load: () => void): void {
   embedNear.observe(slot);
 }
 
-function syncEmbed(slot: HTMLElement, t: Target | null, allowEmbed = true): void {
+// syncEmbed frames the panel for t, or none, and says whether one has its place: a panel with the reader's
+// changes in it may stay there though the card would show another, or none.
+function syncEmbed(slot: HTMLElement, t: Target | null, allowEmbed = true): boolean {
   // A schedule has no actions left once it no longer waits for approval.
   // An agent token request's panel is framed only once the card has read the request, found it
   // waiting on the owner, and knows everything in it.
@@ -1061,7 +1229,7 @@ function syncEmbed(slot: HTMLElement, t: Target | null, allowEmbed = true): void
         (t.kind === "agent_token" && state.unfamiliar.length === 0) ||
         (t.kind === "signoff"));
   } else {
-    framed = t?.kind === "proposal" || (t?.kind === "schedule" && !(state.status && !scheduleNeedsApproval(state.status))) ||
+    framed = state.gone ? false : t?.kind === "proposal" || (t?.kind === "schedule" && !(state.status && !scheduleNeedsApproval(state.status))) ||
       (t?.kind === "agent_token" && str(state.status?.effective_status) === "pending" && state.unfamiliar.length === 0) ||
       (t?.kind === "signoff" && !!state.status && signoffWaits(t, state.status));
   }
@@ -1071,39 +1239,40 @@ function syncEmbed(slot: HTMLElement, t: Target | null, allowEmbed = true): void
     if (compactMode) u.searchParams.set("compact", "1");
     return u.toString();
   })() : "";
-  if (!wantURL) {
-    if (embedFor) {
-      embedFor = "";
-      clearEmbed(slot, "idle");
-    }
-    return;
+  const why = shown && (whyReplace(t, wantURL) ?? (held === "gone" ? "address" : held));
+  if (why && !replacePanel(why, wantURL)) return true;
+  if (!wantURL || !t) {
+    if (embedFor) clearEmbed(slot, "idle");
+    embedFor = "";
+    return false;
   }
-  if (compactMode && embedState === "ready" && state.details &&
-      ((t?.kind === "proposal" && embedRevisionShown && embedRevisionShown !== Number(state.details.revision)) ||
-       (t?.kind === "schedule" && embedVersionShown && embedVersionShown.split(".")[0] !== str(state.details.version_us)))) {
-    requestChanged();
-  }
-  if (wantURL === embedFor) return;
+  if (shown || wantURL === embedFor) return true;
   embedFor = wantURL;
   reviewAgain = false;
   embedLinkEnded = false;
-  if (!compactMode || !t) return loadEmbed(slot, t, wantURL);
+  if (!compactMode) {
+    loadEmbed(slot, t, wantURL);
+    return true;
+  }
   slotShows = "";
   clearEmbed(slot, "waiting");
+  shown = snapshot(t, wantURL);
   slot.style.minHeight = (t.embedUrl.includes("/bot-groups/") ? PANEL_PX.group : PANEL_PX[t.kind]) + "px";
   slot.append(el("p", "embed-wait", "Loading the buttons…"));
   whenNear(slot, () => loadEmbed(slot, t, wantURL));
+  return true;
 }
 
-function loadEmbed(slot: HTMLElement, t: Target | null, wantURL: string): void {
+function loadEmbed(slot: HTMLElement, t: Target, wantURL: string): void {
   const wait = slot.querySelector(".embed-wait");
   clearEmbed(slot, "loading");
+  shown = snapshot(t, wantURL);
   const u = new URL(wantURL);
-  if (state.changedWhileOpen) u.searchParams.set("changed", "1");
+  if (loadChanged) u.searchParams.set("changed", "1");
   if (currentTheme) u.searchParams.set("theme", currentTheme);
   const frame = document.createElement("iframe");
   frame.className = "embed-frame pending";
-  frame.title = t?.kind === "schedule" ? "Intelligence schedule approval" : t?.kind === "agent_token" ? "Intelligence agent token decision" : t?.kind === "signoff" ? "Intelligence sign-off" : "Intelligence proposal approval";
+  frame.title = t.kind === "schedule" ? "Intelligence schedule approval" : t.kind === "agent_token" ? "Intelligence agent token decision" : t.kind === "signoff" ? "Intelligence sign-off" : "Intelligence proposal approval";
   frame.src = u.toString();
   embedFrame = frame;
   slot.replaceChildren(...(wait ? [wait] : []), frame);
@@ -1111,7 +1280,7 @@ function loadEmbed(slot: HTMLElement, t: Target | null, wantURL: string): void {
     if (embedState !== "loading") return;
     if (!compactMode) return embedFailed();
     // A slow panel may still come: it loads on behind the notice, and takes its place when it does.
-    slot.querySelector(".embed-wait")?.replaceWith(panelMissing(t?.url ?? ""));
+    slot.querySelector(".embed-wait")?.replaceWith(panelMissing(t.url));
     settle(slot);
     reportSize();
   }, EMBED_READY_TIMEOUT_MS);
@@ -1121,6 +1290,7 @@ function loadEmbed(slot: HTMLElement, t: Target | null, wantURL: string): void {
 function statusLabel(): [string, Tone] {
   const t = state.target;
   const s = state.status;
+  if (state.gone && stillWaits()) return ["No longer available", "muted"];
   if (!t || !s) return ["Loading", "muted"];
   const run = (st: string): [string, Tone] => {
     switch (st) {
@@ -1369,8 +1539,11 @@ function compactProposalSecretNames(d: Row): string[] {
   return parsed.map((s) => (isObj(s) ? str(s.name) : "")).filter(Boolean);
 }
 
+const CHANGED_WHILE_OPEN = "This request changed while open: review it again before deciding.";
+
 function compactRisks(t: Target, d: Row, s: Row): Array<{ danger: boolean; text: string }> {
   const risks: Array<{ danger: boolean; text: string }> = [];
+  if (state.changedWhileOpen && (t.kind === "agent_token" || t.kind === "signoff")) risks.push({ danger: false, text: CHANGED_WHILE_OPEN });
   if (t.kind === "agent_token") {
     const actions = strings(d.requested_actions);
     const repos = strings(d.requested_launch_repos);
@@ -1819,6 +1992,7 @@ let boxObserver: ResizeObserver | null = null;
 
 function compactDecidedInfo(t: Target, d: Row, s: Row): { label: string; tone: Tone; at: string; canUndo: boolean; canRevoke: boolean } {
   const [rawLabel, tone] = statusLabel();
+  if (state.gone && stillWaits()) return { label: rawLabel, tone, at: "", canUndo: false, canRevoke: false };
   if (t.kind === "agent_token") {
     const eff = str(s.effective_status);
     const label = eff === "approved" || eff === "active" ? "Approved" : eff === "denied" ? "Denied" : eff === "revoked" ? "Revoked" : eff === "expired" || eff === "request_expired" ? "Expired" : rawLabel;
@@ -2011,9 +2185,9 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     return;
   }
   if (!t || (!state.details && !state.readError)) {
-    card.append(el("p", "foot", "Loading…"));
+    card.append(el("p", "foot", state.gone ? "No longer available" : "Loading…"));
     body.replaceWith(card);
-    emptySlot(embedSlot);
+    emptySlot(embedSlot, state.gone ? "gone" : "lookup");
     detailsSlot.replaceChildren();
     chatSlot.replaceChildren();
     footEl = null;
@@ -2022,7 +2196,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
   }
 
   // M11: Never show Approve when request details failed to load or are missing.
-  if (state.readError || !state.details) {
+  if (!state.details) {
     card.append(el("p", "error", state.readError || "Could not load this request."));
     const acts = el("div", "actions");
     const retry = el("button", "secondary", "Try again");
@@ -2042,7 +2216,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     }
     card.append(acts);
     body.replaceWith(card);
-    emptySlot(embedSlot);
+    emptySlot(embedSlot, "lookup");
     detailsSlot.replaceChildren();
     chatSlot.replaceChildren();
     chatFor = "";
@@ -2090,8 +2264,6 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     else if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
     body.replaceWith(card);
     if ((info.canUndo || info.canRevoke) && t.embedUrl.includes("token=b1.") && !t.embedUrl.includes("/bot-groups/")) {
-      // A decision elsewhere leaves the waiting form in place until the card sees the change.
-      if (body.querySelector(".review-column")) embedFor = "";
       syncEmbed(embedSlot, t);
     }
     else emptySlot(embedSlot);
@@ -2194,7 +2366,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     tooLargeDiff = built.tooLarge;
     card.append(built.box);
   }
-  if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
+  if (state.readError || state.refreshWarning) card.append(el("p", "error", state.readError || state.refreshWarning));
 
   // Keep a single scrolling surface above the panel. The footer and the panel stay
   // in place even when a late read adds advice while a pointer is down.
@@ -2240,7 +2412,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
 
   // Buttons of the card's own, where no panel is framed.
   const actions = (kind: string, cls: string, ...buttons: HTMLElement[]): void => {
-    syncEmbed(embedSlot, null, false);
+    if (syncEmbed(embedSlot, t, false)) return;
     embedSlot.style.minHeight = "";
     const acts = el("div", cls);
     acts.append(...buttons);
@@ -2249,8 +2421,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
   if (tooLargeDiff) {
     actions("open", "read-actions", ...openButton(t.url));
   } else {
-    syncEmbed(embedSlot, t, true);
-    if (!embedFor) {
+    if (!syncEmbed(embedSlot, t, true)) {
       actions("open", "read-actions", ...openButton(t.url));
     } else if (embedState === "unavailable") {
       // The panel's place stays as high as it was, so what is under it does not move.
@@ -2272,7 +2443,7 @@ function render(): void {
   const app = document.getElementById("app");
   if (!app) return;
   // M3: omit state.polling and transient embedState in compactMode so unchanged polls never redraw or reset scrollTop.
-  const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.deferred, state.detailsOpen, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable"]);
+  const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.deferred, state.detailsOpen, state.changedWhileOpen, state.gone, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable"]);
   if (sig === lastRender) {
     if (footEl) footEl.textContent = footText();
     return;
@@ -2499,6 +2670,7 @@ function render(): void {
 
   if (state.readError) card.append(el("p", "error", state.readError));
   else if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
+  if (state.changedWhileOpen && state.status && isPendingTarget()) card.append(el("p", "note", CHANGED_WHILE_OPEN));
 
   const actions = el("div", "actions");
   const open = el("button", "primary", t?.kind === "ask" || t?.kind === "signoff" ? "Open in Intelligence to answer" : "Open in Intelligence");

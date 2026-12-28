@@ -585,7 +585,11 @@ func (s *waitingCardSeeder) liveGroups(t *testing.T) []botGroupResult {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ts.srv.withReviewCards(r, v, needsYou{GroupResults: groups}).GroupResults
+	live, err := ts.srv.withReviewCards(r, v, needsYou{GroupResults: groups})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return live.GroupResults
 }
 
 func TestBotCardGroupReopen(t *testing.T) {
@@ -674,7 +678,10 @@ func TestBotCardGroupUndo(t *testing.T) {
 	if err != nil || len(results) != 1 || len(results[0].Cards) != 2 {
 		t.Fatalf("expected both group results: %v", err)
 	}
-	live := ts.srv.withReviewCards(r, v, needsYou{GroupResults: results})
+	live, err := ts.srv.withReviewCards(r, v, needsYou{GroupResults: results})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i, c := range live.GroupResults[0].Cards {
 		if results[0].Cards[i].Meta != nil || !strings.Contains(c.Meta["intelligence/review"]["embedURL"], "/workflow-proposals/"+c.ID+"?token=b1.") {
 			t.Error("expected individual Undo addresses only on the stream copy")
@@ -783,4 +790,61 @@ func TestReviewStreamChanges(t *testing.T) {
 	s.submitPanel(t, "workflow-schedules", schedule, "delete", form, 303)
 	refresh(1, `"cards":[]`)
 	refresh(0, "")
+}
+
+// A read that failed says nothing about the request: the cards sent before stay, and the next refresh
+// reads again. Only a request that is confirmed gone takes its card away.
+func TestReviewLookupFailure(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	garden := s.Bot(t, "garden", "Reviews requests.")
+	proposal, schedule := s.Card(t, "run", "short", ""), s.ScheduleOf(t)
+	s.Show(t, garden, []webtest.WaitingCard{proposal})
+	s.Show(t, garden, []webtest.WaitingCard{{Kind: "schedule", ID: schedule}})
+	ts := s.Handler.(*testServer)
+	r := httptest.NewRequest("GET", "/api/bots/garden/stream", nil)
+	r.AddCookie(ts.cookie)
+	v, ok := ts.srv.signedIn(httptest.NewRecorder(), r)
+	if !ok {
+		t.Fatal("missing session")
+	}
+	rec := httptest.NewRecorder()
+	stream := botPageStreamer{
+		a: ts.srv, ctx: t.Context(), r: r, v: v, w: rec, flusher: rec, ref: botRef{Thread: garden.DefaultThreadID},
+		cursor: &streamCursor{eventID: 1 << 60}, cardKeys: map[int64]string{},
+	}
+	refresh := func(what string, events, empty int) {
+		t.Helper()
+		rec.Body.Reset()
+		if err := stream.refreshCards(false); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if body := rec.Body.String(); strings.Count(body, "event: cards") != events || strings.Count(body, `"cards":[]`) != empty {
+			t.Errorf("%s: %d card events, %d empty; want %d and %d", what, strings.Count(body, "event: cards"), strings.Count(body, `"cards":[]`), events, empty)
+		}
+	}
+	refresh("first", 2, 0)
+	sent := maps.Clone(stream.cardKeys)
+
+	// Only the requests' own reads run in the page request's context.
+	broken, cancel := context.WithCancel(r.Context())
+	cancel()
+	stream.r = r.WithContext(broken)
+	refresh("failed read", 0, 0)
+	if !maps.Equal(stream.cardKeys, sent) {
+		t.Error("a failed read changed what the stream knows it sent")
+	}
+	if _, err := ts.srv.withReviewCards(stream.r, v, needsYou{Items: []needsYouRow{{Kind: "proposal", ID: proposal.ID}}}); err == nil {
+		t.Error("Needs you took a failed read for a request without a card")
+	}
+	if _, err := ts.srv.readBotMessages(t.Context(), stream.r, v, garden.DefaultThreadID, 0, 0, 10); err == nil {
+		t.Error("a message was read without the card whose read failed")
+	}
+
+	stream.r = r
+	refresh("recovery", 0, 0)
+	_, form := s.reviewPanel(t, "workflow-schedules", schedule)
+	s.submitPanel(t, "workflow-schedules", schedule, "delete", form, 303)
+	refresh("confirmed deletion", 1, 1)
+	refresh("after it", 0, 0)
 }

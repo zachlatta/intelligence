@@ -240,12 +240,24 @@ func (a *app) usePanelAction(w http.ResponseWriter, r *http.Request, v viewer, k
 	if a.panelProven(r, v) && a.panelActions.use(r.PostForm.Get(panelActionField), act, a.cfg.Now()) {
 		return true
 	}
-	setEmbedPageHeaders(w)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusForbidden)
-	_ = panelRefusedTmpl.Execute(w, reviewPages[kind]+item)
+	panelRefused(w, r, http.StatusForbidden, reviewPages[kind]+item)
 	return false
 }
 
-// The card hears that the panel must be read again, and shows the request as it now is: decided, if it was.
-var panelRefusedTmpl = template.Must(template.New("refused").Parse(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><div id="embed" data-bots data-state="changed"><p>No decision was recorded by this tap. Review the request again.</p><p><a href="{{.}}" target="_blank" rel="noopener" data-action="open">Open in Intelligence</a></p></div><script src="/embed/embed.js"></script>`))
+// panelRefused answers a press that recorded nothing with a page in the panel's place, with nothing in it to
+// send. The card then shows the request as it now is, or leaves this page if the reader had changed the panel.
+func panelRefused(w http.ResponseWriter, r *http.Request, status int, link string) {
+	setEmbedPageHeaders(w)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_ = panelRefusedTmpl.Execute(w, struct{ Theme, Link string }{normalizeEmbedTheme(cmp.Or(r.PostForm.Get("theme"), r.URL.Query().Get("theme"))), link})
+}
+
+var panelRefusedTmpl = template.Must(template.Must(embedProposalTmpl.Clone()).New("refused").Parse(`{{template "embedhead" .}}
+<body>
+<div id="embed" class="panel compact" data-state="changed">
+<p id="err" class="error" role="alert">Nothing was recorded. What you typed or chose was not kept.</p>
+{{with .Link}}<p><a href="{{.}}" target="_blank" rel="noopener" data-action="open">Open in Intelligence</a></p>{{end}}
+</div>
+<script src="/embed/embed.js"></script>
+</body></html>`))

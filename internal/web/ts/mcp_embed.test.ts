@@ -525,7 +525,7 @@ describe("a panel in Bots", () => {
     expect(p.approve.disabled).toBe(false);
     expect([p.form.getAttribute("method"), p.form.getAttribute("action")]).toEqual(["post", DECIDE]);
     expect(document.querySelector("#reject-form button")!.getAttribute("formaction")).toBe(DENY);
-    expect(document.querySelector("[data-framed]")).toBe(null);
+    expect(document.querySelector("[data-framed]") === null).toBe(true);
     expect(p.submit()).toBe(true);
     expect(p.submit()).toBe(false); // the second of a double tap
     await tick();
@@ -567,5 +567,116 @@ describe("a panel in Bots", () => {
     await settled();
     expect(document.querySelector<HTMLButtonElement>("[data-action=approve]")!.disabled).toBe(false);
     expect(document.getElementById("approve-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))).toBe(true);
+  });
+});
+
+describe("a panel the card holds", () => {
+  async function held(allowReload: boolean) {
+    dom = installDom({
+      url: `https://intel.example.test/embed/signoffs/${PROPOSAL_ID}?token=b1.x`,
+      html: `<body><div id="embed" data-bots data-kind="signoff" data-version="same"><p id="err" role="alert"></p>
+        <form id="reply-form" method="dialog" data-post="/embed/form/x"><input type="checkbox" name="selected" value="a" checked>
+          <textarea name="text"></textarea><input type="text" name="secret:garden"><input type="password" name="password">
+          <button type="submit" name="once" disabled>Send</button></form></div></body>`,
+    });
+    Object.defineProperty(window.location, "ancestorOrigins", { value: ["null", window.location.origin] });
+    const went: string[] = [];
+    Object.defineProperty(window.location, "replace", { value: (url: string) => { went.push(url); } });
+    const posted: Array<Record<string, unknown>> = [];
+    const parent = { postMessage: (msg: Record<string, unknown>) => posted.push(msg) };
+    Object.defineProperty(window, "parent", { configurable: true, value: parent });
+    loadTSModule("mcp_embed.ts");
+    await tick(410);
+    const field = (selector: string) => document.querySelector(selector) as HTMLInputElement;
+    const type = (selector: string, value: string): void => {
+      field(selector).value = value;
+      field(selector).dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const say = (data: unknown, source: unknown = parent): void => { window.dispatchEvent(new MessageEvent("message", { source: source as Window, data })); };
+    const hold = (): void => say({ type: "intelligence:embed-hold", message: "This request changed <b>now</b>", allowReload, reload: "Review updated request" });
+    return { went, posted, field, type, say, hold };
+  }
+
+  test("says only that it holds changes, never what they are", async () => {
+    const p = await held(true);
+    const dirty = () => p.posted.filter((m) => m.type === "intelligence:embed-activity").at(-1)?.dirty;
+    expect(dirty()).toBe("none");
+    p.field("[name=selected]").checked = false;
+    p.field("[name=selected]").dispatchEvent(new Event("input", { bubbles: true }));
+    expect(dirty()).toBe("choices");
+    p.type("textarea", "Water tomorrow");
+    p.type("[name=password]", "garden-example");
+    expect(dirty()).toBe("draft");
+    expect(JSON.stringify(p.posted)).not.toMatch(/Water tomorrow|garden-example/);
+  });
+
+  for (const allowReload of [true, false]) {
+    test("is kept for reading, with nothing left to send" + (allowReload ? ", until the reader asks" : ""), async () => {
+      const p = await held(allowReload);
+      p.type("textarea", "Water tomorrow");
+      p.type("[name=password]", "garden-example");
+      p.type('[name="secret:garden"]', "gate-code");
+      p.say({ type: "intelligence:embed-hold", message: "x", allowReload }, {}); // not the card
+      expect(p.field("[name=password]").value).toBe("garden-example");
+      p.hold();
+      p.hold();
+      expect(p.field("textarea").value).toBe("Water tomorrow");
+      for (const name of ["[name=password]", '[name="secret:garden"]']) expect([p.field(name).value, p.field(name).disabled]).toEqual(["", true]);
+      expect(document.getElementById("err")!.textContent).toBe("This request changed <b>now</b>");
+      await tick(420);
+      expect(p.field("[name=once]").disabled).toBe(true);
+      expect(document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))).toBe(false);
+      p.say({ type: "intelligence:embed-renew" });
+      expect(p.went).toEqual([]);
+      const reload = document.querySelectorAll<HTMLButtonElement>('[data-action="restart"]');
+      expect(reload).toHaveLength(allowReload ? 1 : 0);
+      expect(p.posted.some((m) => m.type === "intelligence:embed-restart")).toBe(false);
+      if (!allowReload) return;
+      expect([reload[0]!.type, reload[0]!.textContent]).toEqual(["button", "Review updated request"]);
+      reload[0]!.click();
+      expect(p.posted.at(-1)).toEqual({ type: "intelligence:embed-restart" });
+    });
+  }
+
+  test("the page of a refused press takes a hold too, and has nothing to send", async () => {
+    dom = installDom({
+      url: "https://intel.example.test/embed/form/signoffs/x/reply",
+      html: `<body><div id="embed" data-bots data-state="changed"><p id="err" role="alert">Nothing was recorded.</p></div></body>`,
+    });
+    const posted: Array<Record<string, unknown>> = [];
+    const parent = { postMessage: (msg: Record<string, unknown>) => posted.push(msg) };
+    Object.defineProperty(window, "parent", { configurable: true, value: parent });
+    loadTSModule("mcp_embed.ts");
+    expect(posted).toContainEqual({ type: "intelligence:embed-changed" });
+    window.dispatchEvent(new MessageEvent("message", { source: parent as unknown as Window, data: { type: "intelligence:embed-hold", message: "Not kept.", allowReload: true, reload: "Review again" } }));
+    expect(document.getElementById("err")!.textContent).toBe("Not kept.");
+    const button = document.querySelector<HTMLButtonElement>('[data-action="restart"]')!;
+    expect([button.type, button.textContent]).toEqual(["button", "Review again"]);
+    button.click();
+    expect(posted.at(-1)).toEqual({ type: "intelligence:embed-restart" });
+  });
+
+  test("a new address for the same version takes only the choices", async () => {
+    const p = await held(true);
+    p.field("[name=selected]").checked = false;
+    p.field("[name=selected]").dispatchEvent(new Event("input", { bubbles: true }));
+    p.say({ type: "intelligence:embed-renew", url: "https://other.example/embed/signoffs/x?token=b1.y" });
+    expect(p.went).toEqual([]);
+    p.say({ type: "intelligence:embed-renew", url: `https://intel.example.test/embed/signoffs/${PROPOSAL_ID}?token=b1.y` });
+    const to = new URL(p.went[0]!);
+    expect([to.searchParams.get("token"), to.hash]).toEqual(["b1.y", "#version=same"]);
+  });
+
+  test("a renewed panel still says that its choices were changed", async () => {
+    dom = installDom({
+      url: "https://intel.example.test/embed/bot-groups/x?renew=1#version=same&selected=b",
+      html: `<body><div id="embed" data-bots data-kind="group" data-version="same"><form id="group-form" method="dialog" data-post="/embed/form/x">
+        <input type="checkbox" name="selected" value="a" checked><input type="checkbox" name="selected" value="b" checked><button name="once" disabled>Approve</button></form></div></body>`,
+    });
+    Object.defineProperty(window.location, "ancestorOrigins", { value: ["null", window.location.origin] });
+    const posted: Array<Record<string, unknown>> = [];
+    Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: Record<string, unknown>) => posted.push(msg) } });
+    loadTSModule("mcp_embed.ts");
+    expect(posted).toContainEqual({ type: "intelligence:embed-activity", busy: false, dirty: "choices" });
   });
 });

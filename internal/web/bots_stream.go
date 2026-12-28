@@ -771,9 +771,12 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 	if err != nil {
 		return nil, err
 	}
-	cardsByMsg, err := a.hydrateBotMessageCards(ctx, r, v, msgIDs)
+	cardsByMsg, failed, err := a.hydrateBotMessageCards(ctx, r, v, msgIDs)
 	if err != nil {
 		return nil, err
+	}
+	for _, err := range failed {
+		return nil, err // without its card the message would say that its request is gone
 	}
 	posts, err := readBotPosts(ctx, v, `p.message_id = ANY($1) AND p.status <> 'released'`, msgIDs)
 	if err != nil {
@@ -1400,11 +1403,15 @@ func (s *botPageStreamer) refreshCards(first bool) error {
 	if err != nil || len(msgIDs) == 0 {
 		return err
 	}
-	cardsByMsg, err := s.a.hydrateBotMessageCards(s.ctx, s.r, s.v, msgIDs)
+	cardsByMsg, failed, err := s.a.hydrateBotMessageCards(s.ctx, s.r, s.v, msgIDs)
 	if err != nil {
 		return err
 	}
 	for _, id := range msgIDs {
+		if err := failed[id]; err != nil {
+			log.Printf("bot stream: cards of message %d: %v", id, err)
+			continue // the cards sent before stay, and the next refresh reads again
+		}
 		cards := cardsByMsg[id]
 		fp := cardFingerprint(cards)
 		if s.cardKeys[id] == fp {

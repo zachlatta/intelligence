@@ -314,14 +314,14 @@ func (a *app) decidePanelSchedule(w http.ResponseWriter, r *http.Request, v view
 		return false
 	}
 	if !ok || err != nil || review != scheduleReview(sc) {
-		panelConflict(w)
+		panelConflict(w, r)
 		return false
 	}
 	shown := schedule.Shown{UpdatedAt: seen, Revision: sc.Revision, Status: sc.Status, Pending: sc.PendingModel}
 	err = decide(r.Context(), v.acct.ID, schedule.Actor{Browser: true, Name: v.acct.Username}, id, shown)
 	var se *schedule.Error
 	if errors.Is(err, schedule.ErrNotFound) || errors.As(err, &se) && (se.Stale || se.Status == 409) {
-		panelConflict(w)
+		panelConflict(w, r)
 		return false
 	}
 	if err != nil {

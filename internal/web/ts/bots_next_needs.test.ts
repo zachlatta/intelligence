@@ -6,7 +6,7 @@ import type { BotRosterRow, NeedsYouRow } from "./api/types.gen.ts";
 import type { OutMessage } from "./bots_next/chatstate.ts";
 import { Engine } from "./bots_next/engine.ts";
 import type { KeyValue } from "./bots_next/memory.ts";
-import { cardURL, foldNeeds, needLists, plainRunQuestion, previewOf, previewQuery, waited, type Need } from "./bots_next/needs.ts";
+import { rowKey, cardURL, foldNeeds, needLists, plainRunQuestion, previewOf, previewQuery, waited, type Need } from "./bots_next/needs.ts";
 import { NeedsYou } from "./bots_next/needsyou.tsx";
 import { EngineContext } from "./bots_next/ui.tsx";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
@@ -54,6 +54,7 @@ describe("needLists", () => {
 });
 
 describe("foldNeeds", () => {
+  const row = (id: string): Need => ({ ...need(id), key: id, lostFiles: false });
   const lists = (recent: string[], older: string[] = []) => ({
     recent: recent.map((id): Need => ({ ...need(id), key: id, lostFiles: false })),
     older: older.map((id): Need => ({ ...need(id, { older: true }), key: id, lostFiles: false })), olderCount: older.length,
@@ -76,15 +77,15 @@ describe("foldNeeds", () => {
   });
 
   test("a row that the reader opened or pressed stays when newer ones arrive", () => {
-    const f = foldNeeds(lists(["g", "f", "e", "d", "c", "mine", "a"]), { ...quiet, touched: { mine: true } });
+    const f = foldNeeds(lists(["g", "f", "e", "d", "c", "mine", "a"]), { ...quiet, touched: { [rowKey(row("mine"))]: true } });
     expect([keys(f.shown), f.hidden]).toEqual([["g", "f", "e", "mine"], 3]);
   });
 
   test("so do the older ones that the reader opened, though they or a row in use turn a week old", () => {
     const four = ["d", "c", "b", "a"];
     expect(foldNeeds(lists(four, ["old"]), { ...quiet, olderOpen: true }).showOlder).toBe(true);
-    expect(foldNeeds(lists(four, ["old"]), { ...quiet, active: (key) => key === "old" }).showOlder).toBe(true);
-    const f = foldNeeds(lists(four, ["mine", "old"]), { ...quiet, touched: { mine: true } });
+    expect(foldNeeds(lists(four, ["old"]), { ...quiet, active: (key) => key === rowKey(row("old")) }).showOlder).toBe(true);
+    const f = foldNeeds(lists(four, ["mine", "old"]), { ...quiet, touched: { [rowKey(row("mine"))]: true } });
     expect([keys(f.shown), f.showOlder]).toEqual([["d", "c", "b", "mine"], false]);
   });
 });

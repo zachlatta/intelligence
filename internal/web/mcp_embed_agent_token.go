@@ -374,18 +374,22 @@ func (a *app) embedAgentTokenChoices(r *http.Request, v viewer, t workflow.Agent
 	}
 }
 
+// agentTokenEmbedError is what the panel says of a refusal. It comes back with the defaults, so it also says that.
 func agentTokenEmbedError(code string) string {
+	why := ""
 	switch code {
 	case "changed":
 		return "This request changed since you read it: it may have been decided elsewhere. Here it is as it is now."
 	case "too_wide":
-		return "This panel can only keep or narrow what was asked. To grant more, open it in Intelligence."
+		why = "This panel can only keep or narrow what was asked. To grant more, open it in Intelligence."
 	case "unfamiliar":
-		return "This request has a permission this panel cannot show. Decide it in Intelligence."
+		why = "This request has a permission this panel cannot show. Decide it in Intelligence."
 	case "refused":
-		return "Could not record the decision. Check what you narrowed it to (at least one action, at least one workflow, a run within the scope asked), or open it in Intelligence."
+		why = "Could not record the decision. It needs at least one action, at least one workflow and a run within the scope asked. You can also decide it in Intelligence."
+	default:
+		return ""
 	}
-	return ""
+	return why + " Nothing was approved. Your choices and note were reset to the defaults: check them again."
 }
 
 // embedFormDecideAgentToken: POST /embed/form/agent-tokens/{id}/approve or /deny, a native form
@@ -437,7 +441,7 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 		}
 		if action == "revoke" {
 			if err := a.wf.RevokeLiveAgentToken(ctx, v.acct.ID, id, agentTokenBy(v.acct), r.PostForm.Get("version")); err != nil {
-				panelConflict(w)
+				panelConflict(w, r)
 				return
 			}
 			back("decided", action)
@@ -473,7 +477,7 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 			back("decided", action)
 		case errors.Is(err, workflow.ErrAgentTokenChanged):
 			record("refused", err.Error())
-			panelConflict(w)
+			panelConflict(w, r)
 		case errors.Is(err, workflow.ErrAgentTokenTooWide):
 			record("refused", err.Error())
 			back("err", "too_wide")

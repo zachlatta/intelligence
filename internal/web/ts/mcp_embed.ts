@@ -15,6 +15,12 @@
 //
 // A panel in Bots (data-bots) arrives with its buttons off and its forms without an address. This
 // script turns them on only where Bots puts a panel: in a card, itself in a page of this site.
+//
+// The panel tells the card only whether the reader changed something in it, never what. The card may
+// have it hold that (nothing can be sent from then on) or take its choices to a new address of the same
+// version (lib/panel_gate.ts). Neither can decide anything.
+
+import { holdWords, panelGate, type Dirty } from "./lib/panel_gate";
 
 const rootEl = document.getElementById("embed");
 const errEl = document.getElementById("err");
@@ -36,7 +42,7 @@ function postToParent(msg: Record<string, unknown>): void {
 }
 
 function setError(msg: string): void {
-  if (errEl) errEl.textContent = msg;
+  if (errEl && !document.querySelector('[data-action="restart"]')) errEl.textContent = msg; // a held panel keeps its notice
   reportHeight();
 }
 
@@ -46,6 +52,36 @@ function reportHeight(): void {
   if (height <= 0 || height === lastHeight) return;
   lastHeight = height;
   postToParent({ type: "intelligence:embed-height", height });
+}
+
+// showHold says why the panel stays, with a button that only asks the card for a new one ("" for none).
+function showHold(message: string, reload: string): void {
+  let notice = errEl ?? document.getElementById("group-error");
+  if (!notice) {
+    notice = document.createElement("p");
+    notice.className = "error";
+    notice.setAttribute("role", "alert");
+    document.body.append(notice);
+  }
+  notice.hidden = false;
+  notice.textContent = message;
+  document.querySelector('[data-action="restart"]')?.remove();
+  if (reload) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.action = "restart";
+    button.textContent = reload;
+    button.addEventListener("click", () => postToParent({ type: "intelligence:embed-restart" }));
+    notice.after(button);
+  }
+  reportHeight();
+}
+
+// heldBy is the hold in a message from the card, or null.
+function heldBy(ev: MessageEvent): { message: string; reload: string } | null {
+  const data = ev.data as Record<string, unknown> | null;
+  if (ev.source !== window.parent || !data || typeof data !== "object" || data.type !== "intelligence:embed-hold" || typeof data.message !== "string") return null;
+  return { message: data.message, reload: data.allowReload === true ? String(data.reload || "Reload form") : "" };
 }
 
 function setButtonsDisabled(disabled: boolean): void {
@@ -101,6 +137,7 @@ function init(): void {
     }
     choices.forEach((box) => { box.checked = previous.getAll(box.name).includes(box.value); });
   }
+  let dirty: Dirty = "none";
   if (locked) {
     document.addEventListener("submit", (ev) => {
       ev.preventDefault();
@@ -170,6 +207,11 @@ function init(): void {
   // drops the frame and offers Open in Intelligence instead.
   const pageState = rootEl.dataset.state ?? "";
   if (pageState === "changed") {
+    // This page answers a press that recorded nothing. It stays if the reader had changed the panel.
+    window.addEventListener("message", (ev: MessageEvent) => {
+      const hold = heldBy(ev);
+      if (hold) showHold(hold.message, hold.reload);
+    });
     postToParent({ type: "intelligence:embed-changed" });
     return;
   }
@@ -181,8 +223,8 @@ function init(): void {
   // Count from navigation, before the server minted proof. Stop accepting
   // submissions at the renewal deadline even if a background timer was delayed.
   const timed = inBots && !locked && !!rootEl.querySelector("button[name=once]");
-  let expired = false;
-  const due = (): boolean => timed && (expired || Date.now() - performance.timeOrigin >= RENEW_MS || performance.now() >= RENEW_MS);
+  let expired = false; // for good: this document sends nothing more
+  const due = (): boolean => expired || timed && (Date.now() - performance.timeOrigin >= RENEW_MS || performance.now() >= RENEW_MS);
   // A press begun before this layout settled must not decide a request.
   const changed = new URLSearchParams(window.location.search).has("changed");
   let settling = true;
@@ -196,7 +238,10 @@ function init(): void {
   const activity = (): void => postToParent({
     type: "intelligence:embed-activity",
     busy: interacting() || submitting,
+    dirty,
   });
+  // Choices that came from the panel before are the reader's too.
+  if (Array.from(choices).some((box) => box.checked !== box.defaultChecked)) dirty = "choices";
   window.addEventListener("pointerdown", () => { pressing = true; activity(); }, true);
   for (const name of ["pointerup", "pointercancel", "blur"]) {
     window.addEventListener(name, () => { pressing = false; setTimeout(activity, 0); });
@@ -239,52 +284,69 @@ function init(): void {
     return true;
   }
 
+  // hold keeps the document, its text and choices, for reading and copying, and sends nothing from it.
+  function hold(message: string, reload: string): void {
+    expired = true;
+    clearSecrets();
+    setButtonsDisabled(true);
+    showHold(message, reload);
+  }
+
+  // renew loads the same version again, at its own address or the new one the card has for it.
+  let renewing = false;
+  const renew = (to?: URL): void => {
+    if (expired || renewing || submitting || (!to && !due())) return;
+    setButtonsDisabled(true);
+    const u = to ?? new URL(window.location.href);
+    const same = version !== undefined && version !== "" && !u.pathname.startsWith("/embed/form/");
+    const next = panelGate("renewal", dirty, !to && interacting());
+    if (next === "keep") return;
+    if (next === "hold" || (next === "carry" && !same)) {
+      const { message, reload } = holdWords("renewal");
+      return hold(message, reload);
+    }
+    renewing = true;
+    clearSecrets();
+    if (!same) return reviewAgain();
+    const saved = new URLSearchParams({ version });
+    choices.forEach((box) => { if (box.checked) saved.append(box.name, box.value); });
+    u.hash = saved.toString();
+    // Changing the fragment alone would leave the old document in place.
+    u.searchParams.set("renew", String(Date.now()));
+    for (const k of ["decided", "err", "changed"]) u.searchParams.delete(k);
+    rootEl!.inert = true;
+    postToParent({ type: "intelligence:embed-renewing" });
+    window.location.replace(u.toString());
+  };
+  document.addEventListener("input", (ev) => {
+    if (!(ev.target instanceof Element) || expired) return;
+    if (!ev.target.matches(transferable)) dirty = "draft";
+    else if (dirty === "none") dirty = "choices";
+    activity();
+    if (timed) renew();
+  });
   if (timed) {
-    let renewing = false;
-    let edited = false;
-    const renew = (): void => {
-      if (expired || renewing || submitting || !due()) return;
-      setButtonsDisabled(true);
-      // Keep the document, including a focused draft, available for copying.
-      if (edited) {
-        expired = true;
-        clearSecrets();
-        setError("This form expired. Passwords and secrets were cleared. Copy any text you want to keep, then reload the page to review again.");
-        return;
-      }
-      if (interacting()) return;
-      renewing = true;
-      clearSecrets();
-      const u = new URL(window.location.href);
-      if (!version || u.pathname.startsWith("/embed/form/")) return reviewAgain();
-      const saved = new URLSearchParams({ version });
-      choices.forEach((box) => { if (box.checked) saved.append(box.name, box.value); });
-      u.hash = saved.toString();
-      // Changing the fragment alone would leave the old document in place.
-      u.searchParams.set("renew", String(Date.now()));
-      for (const k of ["decided", "err", "changed"]) u.searchParams.delete(k);
-      rootEl.inert = true;
-      postToParent({ type: "intelligence:embed-renewing" });
-      window.location.replace(u.toString());
-    };
-    document.addEventListener("input", (ev) => {
-      if (ev.target instanceof Element && !ev.target.matches(transferable)) {
-        edited = true;
-        renew();
-      }
-    });
-    window.setTimeout(renew, Math.max(0, Math.ceil(RENEW_MS - performance.now())));
-    document.addEventListener("visibilitychange", renew);
+    window.setTimeout(() => renew(), Math.max(0, Math.ceil(RENEW_MS - performance.now())));
+    document.addEventListener("visibilitychange", () => renew());
     for (const name of ["pointerup", "pointercancel", "blur", "focusout"]) {
-      window.addEventListener(name, () => setTimeout(renew, 0));
+      window.addEventListener(name, () => setTimeout(() => renew(), 0));
     }
   }
 
-  // Accept ONLY validated light/dark theme hints from the outer card; never actions.
+  // Accept ONLY these from the outer card: validated light/dark theme hints, and what turns this panel
+  // off or loads it again; never a decision.
   window.addEventListener("message", (ev: MessageEvent) => {
     if (ev.source !== window.parent) return;
     const data = ev.data as Record<string, unknown> | null;
-    if (!data || typeof data !== "object" || data.type !== "intelligence:embed-theme") return;
+    if (!data || typeof data !== "object") return;
+    const asked = heldBy(ev);
+    if (asked && !submitting) return hold(asked.message, asked.reload);
+    if (data.type === "intelligence:embed-renew" && typeof data.url === "string") {
+      const to = URL.canParse(data.url) ? new URL(data.url) : null;
+      if (to?.origin === window.location.origin && to.pathname.startsWith("/embed/") && !to.pathname.startsWith("/embed/form/")) renew(to);
+      return;
+    }
+    if (data.type !== "intelligence:embed-theme") return;
     if (data.theme === "dark" || data.theme === "light") {
       document.documentElement.dataset.theme = data.theme;
       document.documentElement.style.colorScheme = data.theme;
@@ -372,6 +434,13 @@ function init(): void {
   const approveForm = document.getElementById("approve-form") as HTMLFormElement | null;
   const rejectForm = document.getElementById("reject-form") as HTMLFormElement | null;
 
+  // keepRefused holds a changed panel whose press was refused, with what the reader entered but its secrets.
+  function keepRefused(): void {
+    const { message, reload } = holdWords("revision");
+    hold(message, reload);
+    postToParent({ type: "intelligence:embed-changed", kept: true });
+  }
+
   async function decide(action: "approve" | "reject"): Promise<void> {
     setError("");
     const payload: Record<string, unknown> = {};
@@ -410,6 +479,7 @@ function init(): void {
       });
       if (scheduleID && (resp.status === 412 || resp.status === 409)) {
         // The schedule changed since this panel drew it: draw the new version, saying why.
+        if (dirty !== "none") return keepRefused();
         postToParent({ type: "intelligence:embed-changed" });
         const u = new URL(window.location.href);
         u.searchParams.set("err", "schedule_changed");
@@ -419,6 +489,7 @@ function init(): void {
       if (!resp.ok) {
         const msg = await readErrorText(resp);
         if (!scheduleID && resp.status === 409) {
+          if (dirty !== "none") return keepRefused();
           postToParent({ type: "intelligence:embed-changed" });
           const u = new URL(window.location.href);
           u.searchParams.set("err", "proposal_changed");
@@ -426,7 +497,7 @@ function init(): void {
           return;
         }
         setError(msg);
-        setButtonsDisabled(false);
+        setButtonsDisabled(due());
         postToParent(failedMessage());
         return;
       }
@@ -434,14 +505,14 @@ function init(): void {
       window.location.replace(window.location.href);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
-      setButtonsDisabled(false);
+      setButtonsDisabled(due());
       postToParent(failedMessage());
     }
   }
 
   if (approveForm) {
     approveForm.addEventListener("submit", (ev) => {
-      if (settling || submitting) {
+      if (settling || submitting || due()) {
         ev.preventDefault();
         return;
       }
@@ -456,7 +527,7 @@ function init(): void {
 
   if (rejectForm) {
     rejectForm.addEventListener("submit", (ev) => {
-      if (settling || submitting) {
+      if (settling || submitting || due()) {
         ev.preventDefault();
         return;
       }

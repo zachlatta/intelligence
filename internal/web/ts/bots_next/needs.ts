@@ -8,6 +8,7 @@ import type { OutMessage } from "./chatstate";
 /** Need is one row: the server's, or a message this browser did not get to send. */
 export interface Need extends NeedsYouRow {
   key: string;
+  gone?: boolean; // no longer listed: it stays while its app holds what the reader changed
   lostFiles: boolean; // unsent, and its files are gone: it is sent again from its chat
 }
 
@@ -20,9 +21,33 @@ export function needKey(n: Pick<NeedsYouRow, "kind" | "id" | "revision"> & { gro
   return `${n.kind}:${n.id}:${n.revision}`;
 }
 
-// Keep a live row across revisions so it knows when its panel replaces a displayed request.
-export function rowKey(n: Need): string {
-  return n.card ? n.kind + ":" + n.id : n.key;
+/** rowKey names the place of a row, and of the review app in it. It stays through a new revision, and for a group of
+ *  bot changes through a new first member: the app itself decides what then happens to its panel. */
+export function rowKey(n: Pick<Need, "kind" | "id" | "key">): string {
+  return n.key.startsWith("group:") ? n.key : `${n.kind}:${n.id}`;
+}
+
+/** steadyOrder is list with those that were there before (prev, by key) in the order they had. A frame that moves in the page loads again. */
+export function steadyOrder<T>(prev: readonly string[], list: readonly T[], key: (x: T) => string): T[] {
+  const at = new Map(prev.map((k, i) => [k, i]));
+  const place = (x: T): number => at.get(key(x)) ?? -1;
+  const known = list.filter((x) => place(x) >= 0).sort((a, b) => place(a) - place(b));
+  let next = 0;
+  return list.map((x) => (place(x) >= 0 ? known[next++]! : x));
+}
+
+/** keepHeld is lists with the rows whose apps hold what the reader changed (dirty, by rowKey), each in the list it was
+ *  in when drawn: with the card it had when it now comes without one, and as gone when it is no longer listed. */
+export function keepHeld(lists: NeedLists, dirty: Readonly<Record<string, true>>, drawn: ReadonlyMap<string, Need>): NeedLists {
+  const left = new Set(Object.keys(dirty).filter((k) => drawn.get(k)?.card));
+  if (!left.size) return lists;
+  const all = [...lists.recent, ...lists.older].map((n) => {
+    const was = left.delete(rowKey(n)) ? drawn.get(rowKey(n)) : undefined;
+    return was ? { ...n, card: n.card ?? was.card, older: was.older } : n;
+  });
+  for (const k of left) all.push({ ...drawn.get(k)!, gone: true });
+  const older = all.filter((n) => n.older);
+  return { recent: all.filter((n) => !n.older), older, olderCount: lists.olderCount + older.length - lists.older.length };
 }
 
 function unsent(m: OutMessage, nameOf: (botId: string) => string, now: number): Need {
@@ -65,14 +90,14 @@ export interface NeedFold {
   showOlder: boolean;
 }
 
-/** foldNeeds picks the rows to show. One that the reader opened or pressed among the recent ones (touched) is never
+/** foldNeeds picks the rows to show (touched and active are by rowKey). One that the reader opened or pressed among the recent ones (touched) is never
  *  hidden from under them, nor is the list of older ones while they have it open or one of its rows is in use. */
 export function foldNeeds(lists: NeedLists, by: { all: boolean; olderOpen: boolean; touched: Readonly<Record<string, true>>; active: (key: string) => boolean }): NeedFold {
-  const aged = lists.older.filter((n) => by.touched[n.key]);
-  const older = lists.older.filter((n) => !by.touched[n.key]);
-  const shown = [...lists.recent.filter((n, i) => by.all || i < NEEDS_SHOWN || by.touched[n.key]), ...aged];
+  const aged = lists.older.filter((n) => by.touched[rowKey(n)]);
+  const older = lists.older.filter((n) => !by.touched[rowKey(n)]);
+  const shown = [...lists.recent.filter((n, i) => by.all || i < NEEDS_SHOWN || by.touched[rowKey(n)]), ...aged];
   const hidden = lists.recent.length + aged.length - shown.length;
-  return { shown, hidden, older, showOlder: lists.olderCount > aged.length && (hidden === 0 || by.olderOpen || older.some((n) => by.active(n.key))) };
+  return { shown, hidden, older, showOlder: lists.olderCount > aged.length && (hidden === 0 || by.olderOpen || older.some((n) => by.active(rowKey(n)))) };
 }
 
 /** waited is how long a row has waited, in its biggest unit. */

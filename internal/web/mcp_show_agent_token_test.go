@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -383,6 +384,30 @@ func TestAgentTokenInlineDenyNarrowRunAndStale(t *testing.T) {
 	}
 	if body, _ := agentTokenPanel(t, h, s.EmbedURL+"&err=changed"); !strings.Contains(body, "changed since") || !strings.Contains(body, "deny") || strings.Contains(body, `name="password"`) {
 		t.Errorf("panel after a decision elsewhere: %s", body)
+	}
+
+	// A refusal comes back with the defaults: it says so, with them in sight.
+	wide := requestAgentToken(t, h, key, `{"scope":"workflow","scopeValue":"`+wf+`","actions":["approve","deny"],"ttl":"2h"}`)
+	s = showAgentToken(t, h, token, wide.ID)
+	_, v = agentTokenPanel(t, h, s.EmbedURL)
+	for want, more := range map[string]url.Values{"too_wide": {"scope": {"all"}}, "refused": {"actions": nil, "actionsShown": {"1"}}} {
+		form := url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v}, "actions": {"approve"}}
+		maps.Copy(form, more)
+		if code, q := decideInline(t, h, wide.ID, "approve", form, opaqueForm); code != http.StatusSeeOther || q.Get("err") != want {
+			t.Fatalf("%s = %d %v", want, code, q)
+		}
+	}
+	if body, _ := agentTokenPanel(t, h, s.EmbedURL+"&compact=1"); !strings.Contains(body, `<details class="compact-more">`) {
+		t.Errorf("the choices are open before any refusal: %s", body)
+	}
+	for _, code := range []string{"too_wide", "refused", "unfamiliar"} {
+		body, _ := agentTokenPanel(t, h, s.EmbedURL+"&compact=1&err="+code)
+		if !strings.Contains(body, "Nothing was approved. Your choices and note were reset to the defaults: check them again.") || strings.Contains(body, "Check what you narrowed it to") {
+			t.Errorf("%s: the panel does not say what was reset: %s", code, body)
+		}
+		if !strings.Contains(body, `<details class="compact-more" open>`) {
+			t.Errorf("%s: the reset choices are out of sight", code)
+		}
 	}
 
 	// "Every run" narrowed to one run of the account.

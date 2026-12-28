@@ -52,7 +52,7 @@ func (a *app) embedGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	version, tok := args.Get("version"), args.Get("token")
 	if version == "" {
-		panelConflict(w)
+		panelConflict(w, r)
 		return
 	}
 	v, err := a.embedViewerFor(r, "group:"+version, id, tok)
@@ -84,7 +84,7 @@ func (a *app) embedGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(group) < 2 || groupVersion(group) != version {
-			panelConflict(w)
+			panelConflict(w, r)
 			return
 		}
 		data.Members = group
@@ -109,7 +109,7 @@ func (a *app) embedGroup(w http.ResponseWriter, r *http.Request) {
 			err = a.wf.DecideBotChanges(r.Context(), v.acct.ID, v.acct.Username, action, "", data.Members, seen)
 		}
 		if errors.Is(err, workflow.ErrNotFound) {
-			panelConflict(w)
+			panelConflict(w, r)
 			return
 		}
 		var ref *workflow.Refusal
@@ -118,7 +118,7 @@ func (a *app) embedGroup(w http.ResponseWriter, r *http.Request) {
 			// choices and explain which selection the owner can change.
 			latest, readErr := a.wf.BotChangeGroup(r.Context(), v.acct.ID, id)
 			if readErr != nil || !slices.Equal(latest, data.Members) {
-				panelConflict(w)
+				panelConflict(w, r)
 				return
 			}
 			data.Error = ref.Msg
@@ -151,12 +151,9 @@ func (a *app) embedGroup(w http.ResponseWriter, r *http.Request) {
 	_ = embedGroupTmpl.Execute(w, data)
 }
 
-// panelConflict replaces the submitted document, clearing all input before requesting a fresh review.
-func panelConflict(w http.ResponseWriter) {
-	setEmbedPageHeaders(w)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusConflict)
-	_, _ = w.Write([]byte(`<!doctype html><div id="embed" data-state="changed">The request changed. Review it again.</div><script src="/embed/embed.js"></script>`))
+// panelConflict replaces the submitted document of a request that changed, clearing all input.
+func panelConflict(w http.ResponseWriter, r *http.Request) {
+	panelRefused(w, r, http.StatusConflict, "")
 }
 
 func panelFields(r *http.Request) bool {

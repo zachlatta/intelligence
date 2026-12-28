@@ -60,7 +60,7 @@
       <button type="submit" data-action="deny" {{.FormButton "deny"}}>Not now</button>
       {{if not .Unfamiliar}}<button type="submit" class="primary" data-action="approve" {{.FormButton "approve"}}>Approve</button>{{end}}
     </div>
-    <details class="compact-more">
+    <details class="compact-more"{{if .Error}} open{{end}}>
       <summary>Narrow or add note</summary>
       <div class="narrow" style="border-top:0;padding-top:4px;">
         {{if not .Unfamiliar}}

@@ -10,6 +10,21 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// missingTarget is the refusal of a request that is not there for this account, in words for the agent
+// that asked. Any other error of the show_ tools is a read that failed, which says nothing about it.
+type missingTarget string
+
+func (m missingTarget) Error() string { return string(m) }
+
+func missingTargetf(format string, args ...any) error {
+	return missingTarget(fmt.Sprintf(format, args...))
+}
+
+func isMissingTarget(err error) bool {
+	var m missingTarget
+	return errors.As(err, &m)
+}
+
 // proposalPrefixRe is a lowercase proposal UUID or a prefix of one.
 var proposalPrefixRe = regexp.MustCompile(`^[0-9a-f-]{1,36}$`)
 
@@ -23,9 +38,9 @@ func (a *app) mcpShowProposal(r *http.Request, account int64, ref string) (map[s
 	ref = strings.ToLower(strings.TrimSpace(ref))
 	switch {
 	case ref == "":
-		return nil, errors.New("id is required: a workflow_proposals.id or a unique prefix of one")
+		return nil, missingTarget("id is required: a workflow_proposals.id or a unique prefix of one")
 	case !proposalPrefixRe.MatchString(ref):
-		return nil, errors.New("id must be a proposal id or a prefix of one")
+		return nil, missingTarget("id must be a proposal id or a prefix of one")
 	}
 	rows, err := a.cfg.DB.Query(r.Context(), `SELECT id::text, effective_status FROM workflow_proposal_status
 		WHERE account_id = $1 AND id::text LIKE $2 || '%'
@@ -43,9 +58,9 @@ func (a *app) mcpShowProposal(r *http.Request, account int64, ref string) (map[s
 	}
 	switch {
 	case len(found) == 0:
-		return nil, fmt.Errorf("no workflow proposal matching %q in this account", ref)
+		return nil, missingTargetf("no workflow proposal matching %q in this account", ref)
 	case len(found) > 1 && found[0].id != ref:
-		return nil, fmt.Errorf("id %q matches more than one proposal; use a longer prefix", ref)
+		return nil, missingTargetf("id %q matches more than one proposal; use a longer prefix", ref)
 	}
 	p := found[0]
 	res := map[string]string{"id": p.id, "status": p.status, "approvalURL": a.proposalURL(r, p.id)}

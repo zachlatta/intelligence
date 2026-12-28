@@ -22,6 +22,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // botStreamCard is one standard MCP App (io.modelcontextprotocol/ui) invocation attached to a bot
@@ -478,18 +479,19 @@ func (a *app) isPDWAppVisibleReadTool(ctx context.Context, name string) (bool, e
 
 // hydrateBotMessageCards reads bot_mcp_app_invocations for msgIDs through the signed-in owner's
 // read-only role and mints fresh short-lived presigned embedURLs on read for Intelligence MCP
-// resources (never stored in DB).
-func (a *app) hydrateBotMessageCards(ctx context.Context, r *http.Request, v viewer, msgIDs []int64) (map[int64][]botStreamCard, error) {
-	out := map[int64][]botStreamCard{}
+// resources (never stored in DB). failed has the messages with a request that could not be read: what
+// their cards are now is not known, so it is not that they have none.
+func (a *app) hydrateBotMessageCards(ctx context.Context, r *http.Request, v viewer, msgIDs []int64) (out map[int64][]botStreamCard, failed map[int64]error, err error) {
+	out, failed = map[int64][]botStreamCard{}, map[int64]error{}
 	if len(msgIDs) == 0 {
-		return out, nil
+		return out, failed, nil
 	}
 	rows, err := v.pool.Query(ctx, `SELECT id::text, message_id, server, resource_uri, tool_name, tool_result
 		FROM bot_mcp_app_invocations
 		WHERE message_id = ANY($1::bigint[])
 		ORDER BY created_at, id`, msgIDs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	type rawRow struct {
@@ -501,20 +503,23 @@ func (a *app) hydrateBotMessageCards(ctx context.Context, r *http.Request, v vie
 	for rows.Next() {
 		var row rawRow
 		if err := rows.Scan(&row.id, &row.msgID, &row.server, &row.uri, &row.tool, &row.toolResult); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		list = append(list, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, row := range list {
-		card, ok := a.hydrateOneMCPApp(r, v.acct, row.id, row.server, row.uri, row.tool, row.toolResult)
-		if ok {
+		card, ok, err := a.hydrateOneMCPApp(r, v.acct, row.id, row.server, row.uri, row.tool, row.toolResult)
+		switch {
+		case err != nil:
+			failed[row.msgID] = err
+		case ok:
 			out[row.msgID] = append(out[row.msgID], card)
 		}
 	}
-	return out, nil
+	return out, failed, nil
 }
 
 func appCard(id, server, uri, tool string) botStreamCard {
@@ -527,69 +532,75 @@ func appCard(id, server, uri, tool string) botStreamCard {
 	}
 }
 
-func (a *app) hydrateOneMCPApp(r *http.Request, acct accounts.Account, id, server, uri, tool string, toolResult []byte) (botStreamCard, bool) {
+// hydrateOneMCPApp makes a stored invocation's card: false when it has none to show, an error when that
+// could not be read.
+func (a *app) hydrateOneMCPApp(r *http.Request, acct accounts.Account, id, server, uri, tool string, toolResult []byte) (botStreamCard, bool, error) {
 	c := appCard(id, server, uri, tool)
 	switch server {
 	case bot.MCPServerIntelligence:
 		if uri != mcpReviewAppURI {
-			return botStreamCard{}, false
+			return botStreamCard{}, false, nil
 		}
 		kind, targetID := bot.ReviewTargetFromResult(toolResult)
 		if kind == "" || targetID == "" {
-			return botStreamCard{}, false
+			return botStreamCard{}, false, nil
 		}
-		sc, ok := a.hydrateReviewTarget(r, acct.ID, kind, targetID, bot.StripEmbedURLs(toolResult))
-		if !ok {
-			return botStreamCard{}, false
+		sc, ok, err := a.hydrateReviewTarget(r, acct.ID, kind, targetID, bot.StripEmbedURLs(toolResult))
+		if err != nil || !ok {
+			return botStreamCard{}, false, err
 		}
 		return a.reviewResult(r, acct.ID, c, kind, targetID, sc)
 
 	case bot.MCPServerPDW:
 		if !a.pdwConfiguredFor(acct) {
-			return botStreamCard{}, false
+			return botStreamCard{}, false, nil
 		}
 		if len(toolResult) > 0 && json.Valid(toolResult) {
 			c.StructuredContent = bot.StripEmbedURLs(toolResult)
 		} else {
 			c.StructuredContent = json.RawMessage(`{}`)
 		}
-		return c, true
+		return c, true, nil
 
 	case bot.MCPServerOutliner:
 		path := bot.OutlinerCardPath(toolResult)
 		if a.cfg.OutlinerURL == "" || uri != bot.OutlinerProposalURI || path == "" {
-			return botStreamCard{}, false
+			return botStreamCard{}, false, nil
 		}
 		c.AppURL = a.cfg.OutlinerURL + path // the Outliner's own page, framed as it is
-		return c, true
+		return c, true, nil
 
 	default:
 		// Never emit a dead 404 iframe for an MCP server this host cannot serve.
-		return botStreamCard{}, false
+		return botStreamCard{}, false, nil
 	}
 }
 
 // hydrateReviewTarget resolves a ui://intelligence/review target for accountID and mints a fresh
 // presigned embedURL (when PUBLIC_URL is configured and the target still awaits a decision).
-// Cross-account targets return ok=false so nothing is ever leaked.
-func (a *app) hydrateReviewTarget(r *http.Request, accountID int64, targetKind, targetID string, stored []byte) (json.RawMessage, bool) {
+// A target that is gone, or another account's, returns ok=false so nothing is ever leaked; a read that
+// failed returns its error.
+func (a *app) hydrateReviewTarget(r *http.Request, accountID int64, targetKind, targetID string, stored []byte) (json.RawMessage, bool, error) {
 	switch targetKind {
 	case "proposal":
 		res, err := a.mcpShowProposal(r, accountID, targetID)
 		if err != nil {
-			return nil, false
+			return nil, false, lookupFailure(err)
 		}
 		b, _ := json.Marshal(res)
-		return b, true
+		return b, true, nil
 	case "signoff":
 		res, err := a.mcpShowSignoff(r, accountID, targetID)
+		if err != nil && !isMissingTarget(err) && !errors.Is(err, workflow.ErrNotFound) {
+			return nil, false, err
+		}
 		if err != nil {
 			// If the run moved past its sign-off step, check ownership and return a non-actionable
 			// review link without an embedURL so the card still renders cleanly.
 			var status string
 			qerr := a.cfg.DB.QueryRow(r.Context(), `SELECT status FROM workflow_runs WHERE account_id = $1 AND id = $2::uuid`, accountID, targetID).Scan(&status)
 			if qerr != nil {
-				return nil, false
+				return nil, false, lookupFailure(qerr)
 			}
 			// The ask the card was shown for, so it says how that one ended (0: the card reads the
 			// run's newest ask).
@@ -604,29 +615,29 @@ func (a *app) hydrateReviewTarget(r *http.Request, accountID int64, targetKind, 
 				"askEventId":    shown.AskEventID,
 				"signoffURL":    requestOrigin(a.cfg, r) + "/workflow-runs/" + targetID,
 			})
-			return b, true
+			return b, true, nil
 		}
 		b, _ := json.Marshal(res)
-		return b, true
+		return b, true, nil
 	case "schedule":
 		res, err := a.mcpShowSchedule(r, accountID, targetID)
 		if err != nil {
-			return nil, false
+			return nil, false, lookupFailure(err)
 		}
 		b, _ := json.Marshal(res)
-		return b, true
+		return b, true, nil
 	case "agent_token":
 		res, err := a.mcpShowAgentToken(r, accountID, targetID)
 		if err != nil {
-			return nil, false
+			return nil, false, lookupFailure(err)
 		}
 		b, _ := json.Marshal(res)
-		return b, true
+		return b, true, nil
 	case "ask":
 		// Verify run ownership and pass through the sanitized prefill result with a reviewURL.
 		var one int
 		if err := a.cfg.DB.QueryRow(r.Context(), `SELECT 1 FROM workflow_runs WHERE account_id = $1 AND id = $2::uuid`, accountID, targetID).Scan(&one); err != nil {
-			return nil, false
+			return nil, false, lookupFailure(err)
 		}
 		var m map[string]any
 		if json.Unmarshal(stored, &m) != nil || m == nil {
@@ -636,17 +647,25 @@ func (a *app) hydrateReviewTarget(r *http.Request, accountID int64, targetKind, 
 		m["runId"] = targetID
 		m["reviewURL"] = requestOrigin(a.cfg, r) + "/workflow-runs/" + targetID
 		b, _ := json.Marshal(m)
-		return b, true
+		return b, true, nil
 	}
-	return nil, false
+	return nil, false, nil
+}
+
+// lookupFailure is err when a read failed, and nil when it found that the target is not there.
+func lookupFailure(err error) error {
+	if isMissingTarget(err) || errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return err
 }
 
 // reviewResult constructs the entire metadata entry from the account's current request.
 // A stored result can identify a request but cannot supply an address or review options.
-func (a *app) reviewResult(r *http.Request, account int64, c botStreamCard, kind, id string, raw json.RawMessage) (botStreamCard, bool) {
+func (a *app) reviewResult(r *http.Request, account int64, c botStreamCard, kind, id string, raw json.RawMessage) (botStreamCard, bool, error) {
 	var result map[string]any
 	if json.Unmarshal(raw, &result) != nil || result == nil {
-		return botStreamCard{}, false
+		return botStreamCard{}, false, nil
 	}
 	address, _ := result["embedURL"].(string)
 	delete(result, "_meta")
@@ -657,14 +676,16 @@ func (a *app) reviewResult(r *http.Request, account int64, c botStreamCard, kind
 			if result["status"] == "pending" {
 				group, err := a.wf.BotChangeGroup(r.Context(), account, id)
 				if err != nil {
-					return botStreamCard{}, false
+					return botStreamCard{}, false, err
 				}
 				if len(group) > 1 {
 					address = a.groupURL(r, account, id, group)
 				}
 			} else if result["status"] == "applied" {
 				var undo bool
-				if err := a.cfg.DB.QueryRow(r.Context(), "SELECT operation <> 'run' FROM workflow_proposals WHERE account_id=$1 AND id=$2", account, id).Scan(&undo); err == nil && undo {
+				if err := a.cfg.DB.QueryRow(r.Context(), "SELECT operation <> 'run' FROM workflow_proposals WHERE account_id=$1 AND id=$2", account, id).Scan(&undo); lookupFailure(err) != nil {
+					return botStreamCard{}, false, err
+				} else if undo {
 					address = a.embedProposalURL(r, account, id)
 				}
 			}
@@ -677,7 +698,7 @@ func (a *app) reviewResult(r *http.Request, account int64, c botStreamCard, kind
 	c.setReviewAddress(address)
 	clean, _ := json.Marshal(result)
 	c.StructuredContent = bot.StripEmbedURLs(clean)
-	return c, true
+	return c, true, nil
 }
 
 func (c *botStreamCard) setReviewAddress(address string) {
@@ -729,7 +750,7 @@ func (a *app) groupResults(r *http.Request, v viewer) ([]botGroupResult, error) 
 
 // withReviewCards adds addresses only to the stream copy. The previous value used to
 // detect a change, and the initial page, contain no addresses.
-func (a *app) withReviewCards(r *http.Request, v viewer, next needsYou) needsYou {
+func (a *app) withReviewCards(r *http.Request, v viewer, next needsYou) (needsYou, error) {
 	next.GroupResults = slices.Clone(next.GroupResults)
 	for i, group := range next.GroupResults {
 		cards := slices.Clone(group.Cards)
@@ -767,10 +788,13 @@ func (a *app) withReviewCards(r *http.Request, v viewer, next needsYou) needsYou
 			continue
 		}
 		data, _ := json.Marshal(raw)
-		card, ok := a.hydrateOneMCPApp(r, v.acct, n.ID, bot.MCPServerIntelligence, mcpReviewAppURI, "show_"+kind, data)
+		card, ok, err := a.hydrateOneMCPApp(r, v.acct, n.ID, bot.MCPServerIntelligence, mcpReviewAppURI, "show_"+kind, data)
+		if err != nil {
+			return needsYou{}, err
+		}
 		if ok && (kind != "signoff" || card.Meta != nil) {
 			n.Card = &card
 		}
 	}
-	return next
+	return next, nil
 }

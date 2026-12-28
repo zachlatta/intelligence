@@ -3,8 +3,6 @@ package web
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -51,9 +49,9 @@ func (a *app) mcpShowSchedule(r *http.Request, account int64, ref string) (map[s
 	ref = strings.ToLower(strings.TrimSpace(ref))
 	switch {
 	case ref == "":
-		return nil, errors.New("id is required: a workflow_schedules.id or a unique prefix of one")
+		return nil, missingTarget("id is required: a workflow_schedules.id or a unique prefix of one")
 	case !proposalPrefixRe.MatchString(ref):
-		return nil, errors.New("id must be a schedule id or a prefix of one")
+		return nil, missingTarget("id must be a schedule id or a prefix of one")
 	}
 	rows, err := a.cfg.DB.Query(r.Context(), `SELECT id::text, name, status, approved_at, pending_model FROM workflow_schedules
 		WHERE account_id = $1 AND id::text LIKE $2 || '%'
@@ -71,9 +69,9 @@ func (a *app) mcpShowSchedule(r *http.Request, account int64, ref string) (map[s
 	}
 	switch {
 	case len(found) == 0:
-		return nil, fmt.Errorf("no workflow schedule matching %q in this account", ref)
+		return nil, missingTargetf("no workflow schedule matching %q in this account", ref)
 	case len(found) > 1 && found[0].ID != ref:
-		return nil, fmt.Errorf("id %q matches more than one schedule; use a longer prefix", ref)
+		return nil, missingTargetf("id %q matches more than one schedule; use a longer prefix", ref)
 	}
 	s := found[0]
 	needs := s.NeedsApproval()

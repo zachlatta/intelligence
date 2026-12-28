@@ -403,6 +403,13 @@ func TestMCPSignoffInlineLockout(t *testing.T) {
 			t.Fatalf("wrong password = %d %v", code, q)
 		}
 	}
+	// The refusal comes back as a new, empty panel: it says that nothing of theirs was sent or kept.
+	for _, code := range []string{"bad_password", "locked", "secrets", "secret_in_text", "password_as_secret", "elsewhere", "refused"} {
+		body, _ := signoffPanel(t, h, s.EmbedURL+"&err="+code)
+		if !strings.Contains(body, "Nothing was sent. Your note, reply, and choices were not kept: enter them again.") {
+			t.Errorf("%s: the panel does not say what was lost: %s", code, body)
+		}
+	}
 	f.Set("password", testPassword)
 	if code, q := decideSignoff(t, h, run, "approve", f, opaqueForm); code != http.StatusSeeOther || q.Get("err") != "locked" {
 		t.Fatalf("right password after the budget = %d %v, want err=locked", code, q)

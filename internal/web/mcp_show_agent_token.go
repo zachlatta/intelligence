@@ -3,8 +3,6 @@ package web
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -54,9 +52,9 @@ func (a *app) mcpShowAgentToken(r *http.Request, account int64, ref string) (map
 	ref = strings.ToLower(strings.TrimSpace(ref))
 	switch {
 	case ref == "":
-		return nil, errors.New("id is required: an agent_approval_token_status.id or a unique prefix of one")
+		return nil, missingTarget("id is required: an agent_approval_token_status.id or a unique prefix of one")
 	case !proposalPrefixRe.MatchString(ref):
-		return nil, errors.New("id must be an agent token request id or a prefix of one")
+		return nil, missingTarget("id must be an agent token request id or a prefix of one")
 	}
 	rows, err := a.cfg.DB.Query(r.Context(), `SELECT id::text, effective_status FROM agent_approval_token_status
 		WHERE account_id = $1 AND id::text LIKE $2 || '%'
@@ -74,9 +72,9 @@ func (a *app) mcpShowAgentToken(r *http.Request, account int64, ref string) (map
 	}
 	switch {
 	case len(found) == 0:
-		return nil, fmt.Errorf("no agent token request matching %q in this account", ref)
+		return nil, missingTargetf("no agent token request matching %q in this account", ref)
 	case len(found) > 1 && found[0].id != ref:
-		return nil, fmt.Errorf("id %q matches more than one agent token request; use a longer prefix", ref)
+		return nil, missingTargetf("id %q matches more than one agent token request; use a longer prefix", ref)
 	}
 	m := found[0]
 	needs := m.status == "pending"

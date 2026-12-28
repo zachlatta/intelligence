@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import type { BotRosterRow, BotStreamMessage, BotStreamPost, NeedsYouBotMember, NeedsYouRow } from "./api/types.gen.ts";
+import type { BotRosterRow, BotStreamCard, BotStreamMessage, BotStreamPost, NeedsYouBotMember, NeedsYouRow } from "./api/types.gen.ts";
 import { Engine } from "./bots_next/engine.ts";
 import type { KeyValue } from "./bots_next/memory.ts";
 import { Row } from "./bots_next/message.tsx";
@@ -228,7 +228,7 @@ describe("a decision about a request", () => {
     expect(texts("[data-need] > div:last-child")).toEqual(["Open"]);
     const { postId: _, postBotName: __, postText: ___, ...old } = need();
     show([old as NeedsYouRow]);
-    expect(container.querySelector("[data-post-words]")).toBeNull();
+    expect(container.querySelector("[data-post-words]") === null).toBe(true);
     expect(texts("[data-need]")).toEqual(["Open"]);
   });
 
@@ -239,6 +239,49 @@ describe("a decision about a request", () => {
     expect(container.querySelectorAll("iframe.mcp-app-frame")).toHaveLength(2);
     expect(asked.filter((a) => a.url.includes("workflow-proposals"))).toEqual([]);
     expect([...container.querySelectorAll("article button:not(.copy-message)")].map((b) => b.textContent)).not.toContain("Dismiss");
+  });
+
+  test("a chat's card that is gone says so in its place, and a post keeps the app that holds changes", () => {
+    const card = (id: string): BotStreamCard => ({ id, server: "intelligence", resourceUri: "ui://intelligence/review", toolName: "show_proposal",
+      appUrl: "/api/bots/mcp/resource?server=intelligence&uri=ui%3A%2F%2Fintelligence%2Freview", structuredContent: { id: ID } });
+    const chatHas = (cards: BotStreamCard[]): void => flushSync(() => root.render(
+      <EngineContext.Provider value={engine}>
+        <Row chat={chat} item={{ kind: "message", key: "m7", message: { ...message, cards }, steps: [], agentUrl: "" }} retry={retry} />
+      </EngineContext.Provider>));
+    // hears stands in for the app in a frame: what the page tells it, and what it says.
+    const hears = (frame: HTMLIFrameElement) => {
+      const heard: string[] = [];
+      const inside = { postMessage: (msg: { method: string }) => heard.push(msg.method) };
+      Object.defineProperty(frame, "contentWindow", { configurable: true, value: inside });
+      const say = (method: string, params = {}): void => flushSync(() => {
+        window.dispatchEvent(new MessageEvent("message", { origin: "null", source: inside as unknown as Window, data: { jsonrpc: "2.0", method, params } }));
+      });
+      say("ui/notifications/initialized");
+      return { heard, say };
+    };
+    const frames = (): HTMLIFrameElement[] => [...container.querySelectorAll<HTMLIFrameElement>("article iframe.mcp-app-frame")];
+    chatHas([card("one"), card("two")]);
+    const [one, two] = frames();
+    // Compared here, not by the matcher, which would print whole documents on a failure.
+    const sameFrames = (): boolean => frames().length === 2 && frames()[0] === one && frames()[1] === two;
+    const app = hears(one!);
+    chatHas([card("two")]);
+    expect(sameFrames()).toBe(true);
+    expect(app.heard.at(-1)).toBe("intelligence/request-gone");
+    chatHas([card("one"), card("two")]);
+    expect(sameFrames()).toBe(true);
+    expect(app.heard.at(-1)).toBe("ui/notifications/tool-result");
+
+    show([need({ card: card(ID) })], post());
+    const posted = container.querySelector<HTMLIFrameElement>("[data-post-request] iframe")!;
+    const inPost = hears(posted);
+    inPost.say("intelligence/panel-activity", { busy: false, dirty: true });
+    show([need({ card: card(ID), revision: 3 })], post());
+    show([], post());
+    expect(container.querySelector("[data-post-request] iframe") === posted).toBe(true);
+    expect(inPost.heard.at(-1)).toBe("intelligence/request-gone");
+    inPost.say("intelligence/panel-activity", { busy: false, dirty: false });
+    expect(container.querySelectorAll("[data-post-request] iframe").length).toBe(0);
   });
 
   test("posts without live cards open the request page", () => {
@@ -269,7 +312,7 @@ describe("a decision about a request", () => {
     expect(container.querySelectorAll("[data-need]").length).toBe(1);
     expect(container.querySelector("[data-need] [data-post-words]")?.textContent).toBe("About Maple. May I print the signs? The old ones faded.");
     expect(container.querySelector("[data-need] [data-more-waiting]")?.textContent).toBe("1 more waits");
-    expect(container.querySelector("[data-need] [data-advice-self]")).toBeNull(); // its words say more
+    expect(container.querySelector("[data-need] [data-advice-self]") === null).toBe(true); // its words say more
     // answered in words, its request still waits; the row now has the words of a post about the other bot
     show([group({ postId: "p2", postRequestId: other })], post({ status: "answered", answerId: 9 }));
     expect(texts("[data-post-request]")).toEqual(["Open"]);
@@ -278,7 +321,7 @@ describe("a decision about a request", () => {
     expect(container.querySelector("[data-need] [data-post-words]")?.textContent).toBe("May I print the signs? The old ones faded.");
     expect(texts("[data-post-request]")).toEqual(["Open", "Reply"]);
     show([group({ postText: "", postId: "", postBotName: "", postRequestId: "" })]);
-    expect(container.querySelector("[data-need] [data-advice-self]")).not.toBeNull();
+    expect(container.querySelector("[data-need] [data-advice-self]") === null).toBe(false);
   });
 
   test("a closed post says what became of its request, and an answered one whose request waits keeps the link", () => {
@@ -293,7 +336,7 @@ describe("a decision about a request", () => {
     expect(texts("[data-post-request]")).toEqual(["Open"]);
     // a newer post about it has them then
     show([need({ postId: "p2" })], post({ status: "answered", answerId: 9 }));
-    expect(container.querySelector("[data-post-request]")).toBeNull();
+    expect(container.querySelector("[data-post-request]") === null).toBe(true);
   });
 
   test("a decision about no request is as it was", () => {

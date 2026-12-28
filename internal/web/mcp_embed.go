@@ -849,14 +849,14 @@ func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 		}
 		rev, err := strconv.Atoi(r.PostForm.Get("revision"))
 		if err != nil || rev <= 0 {
-			panelConflict(w)
+			panelConflict(w, r)
 			return
 		}
 		body := decideProposalRequest{Revision: rev, Reason: strings.TrimSpace(r.PostForm.Get("reason")), Secrets: embedFormSecrets(r), AcceptNoLogins: r.PostForm.Get("acceptNoLogins") == "true"}
 		if err := a.decideShownProposal(r, v, id, action, body); err != nil {
 			var ref *workflow.Refusal
 			if errors.As(err, &ref) && ref.Conflict {
-				panelConflict(w)
+				panelConflict(w, r)
 				return
 			}
 			errCode := "decide_failed"
