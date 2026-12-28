@@ -5,7 +5,7 @@
 #
 # A path ending in / is a folder and all in it; * matches within one name. Read on main: a run's own
 # copy decides nothing. Keep the solo list short: each line makes trains smaller.
-mode shadow
+mode land
 
 # Login.
 solo internal/accounts/ # who can sign in, and what each account reads

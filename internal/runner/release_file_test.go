@@ -95,15 +95,14 @@ func TestRepositoryReleaseFileChangesNothingBeforeLand(t *testing.T) {
 	}
 }
 
-// This repository's queue plans and pushes nothing. The change that turns landing on edits this test with
-// the file, so that neither happens by accident.
-func TestRepositoryQueueFileStaysInShadow(t *testing.T) {
+// This repository's queue opts in to automated landing; the owner's confirmation on /queue still gates live pushes.
+func TestRepositoryQueueFileEnablesLand(t *testing.T) {
 	t.Parallel()
 	src, err := os.ReadFile("../../" + QueueFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, err := ParseQueueFile(src); err != nil || c.Mode != QueueShadow {
-		t.Fatalf("%s says mode %q (%v), want %q", QueueFile, c.Mode, err, QueueShadow)
+	if c, err := ParseQueueFile(src); err != nil || c.Mode != QueueLand {
+		t.Fatalf("%s says mode %q (%v), want %q", QueueFile, c.Mode, err, QueueLand)
 	}
 }

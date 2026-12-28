@@ -755,7 +755,7 @@ func TestThisRepositorysQueueFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Mode != QueueShadow || len(c.Solo) == 0 {
+	if c.Mode != QueueLand || len(c.Solo) == 0 {
 		t.Fatalf("%+v", c)
 	}
 	for _, r := range c.Solo {
