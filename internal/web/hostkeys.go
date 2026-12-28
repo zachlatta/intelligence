@@ -94,6 +94,7 @@ func (a *app) claimHost(v viewer) http.HandlerFunc {
 			accountError(w, err)
 			return
 		}
+		a.refreshReleaseHost(r.Context(), host)
 		writeJSON(w, map[string]string{"host": host})
 	}
 }
@@ -109,6 +110,7 @@ func (a *app) removeHost(v viewer) http.HandlerFunc {
 			accountError(w, err)
 			return
 		}
+		a.refreshReleaseHost(r.Context(), host)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -122,6 +124,7 @@ func (a *app) setIntermittentRoute() http.HandlerFunc {
 		if err := a.reg.SetIntermittent(ctx, host, on); err != nil {
 			return err
 		}
+		a.refreshReleaseHost(ctx, host)
 		a.kickQueue(ctx) // unmarked, an ordinary host may start what waited for it
 		return nil
 	})
@@ -264,6 +267,7 @@ func (a *app) setArchived(account int64) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		a.refreshReleaseHost(r.Context(), host)
 		if !*req.Archived {
 			a.kickQueue(r.Context()) // back, it may start what waited for it
 		}

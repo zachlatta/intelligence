@@ -174,6 +174,7 @@ func (e *Engine) changeQueue(ctx context.Context, k queueRepo, a QueueActor, act
 	if err != nil {
 		return err
 	}
+	e.refreshQueueStatus(ctx, k)
 	e.reconcileQueueBestEffort(ctx, k)
 	return nil
 }

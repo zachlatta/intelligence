@@ -12,6 +12,20 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
+func TestReleaseStatusReadOnlyContract(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	if err := db.CheckContract(t.Context(), d.Owner, d.Readonly); err != nil {
+		t.Fatal(err)
+	}
+	var protected bool
+	if err := d.Owner.QueryRow(t.Context(), `SELECT relrowsecurity AND EXISTS (
+		SELECT 1 FROM pg_policy WHERE polrelid = c.oid AND polcmd = 'r')
+		FROM pg_class c WHERE c.oid = 'public.merge_queue_release_status'::regclass`).Scan(&protected); err != nil || !protected {
+		t.Fatalf("release status SELECT policy: %v, %v", protected, err)
+	}
+}
+
 // mergeQueueMigration is the file of the queue's schema, whatever time it has.
 func mergeQueueMigration(t *testing.T) string {
 	t.Helper()

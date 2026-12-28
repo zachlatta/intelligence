@@ -109,6 +109,7 @@ func stream(a *app) http.HandlerFunc {
 			if err := reg.Detach(dctx, host, id); err != nil {
 				log.Printf("stream %s: %v", host, err)
 			}
+			a.refreshReleaseHost(dctx, host)
 		}()
 		if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.HelloFrame, Hello: &hostclient.Hello{Cursors: cursors, Hosts: hosts, DevboxHostKeys: devboxKeys, Private: private}}); err != nil {
 			return
@@ -120,6 +121,7 @@ func stream(a *app) http.HandlerFunc {
 			sign = a.wf.SignTrain
 		}
 		defer a.releaseStreams.attach(id, signs)()
+		a.refreshReleaseHost(ctx, host)
 		go func() {
 			defer cancel()
 			if err := sendCommands(ctx, cfg, reg, changes, conn, host, id, devboxKeys, private, devboxChanged, replaced, retryReport, sign); err != nil && ctx.Err() == nil {
@@ -148,8 +150,14 @@ func stream(a *app) http.HandlerFunc {
 		})
 		workers.Go(func() {
 			reportedRetrySupport := false
+			var version string
+			var reported bool
 			for f := range frames {
 				ack := receive(ctx, a, host, id, f)
+				if ack.Error == "" && f.Type == hostclient.ReportFrame && f.Report != nil && (!reported || version != f.Report.Version) {
+					reported, version = true, f.Report.Version
+					a.refreshReleaseHost(ctx, host)
+				}
 				if err := hostclient.WriteFrame(ctx, conn, ack); err != nil {
 					cancel()
 					continue

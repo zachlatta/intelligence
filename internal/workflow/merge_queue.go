@@ -85,7 +85,7 @@ func (e *Engine) ReconcileMergeQueue(ctx context.Context) error {
 		}
 		errs = append(errs, err)
 	}
-	errs = append(errs, e.findV2Queues(ctx))
+	errs = append(errs, e.findV2Queues(ctx), e.RefreshReleaseStatuses(ctx))
 	rows, err = e.p.Query(ctx, `SELECT account_id, repo FROM repo_queue_settings ORDER BY account_id, repo LIMIT 500`)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
@@ -447,6 +447,7 @@ func (e *Engine) finishPlan(ctx context.Context, c fleet.Command) error {
 		return err
 	}
 	var res hostclient.CommandResult
+	defer e.refreshQueueStatus(ctx, k)
 	if len(c.Result) > 0 {
 		_ = json.Unmarshal(c.Result, &res)
 	}

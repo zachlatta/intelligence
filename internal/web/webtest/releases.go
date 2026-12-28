@@ -5,10 +5,24 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // ReleaseRepo is the repository SeedReleases gives a merge queue.
 const ReleaseRepo = "github.com/acme/app"
+
+// SeedReleaseStatus supplies the observation a browser fixture's server would publish with
+// the given setup. The browser uses the ordinary account page and its read-only pool.
+func SeedReleaseStatus(t *testing.T, d dbtest.DB, status workflow.ReleaseStatus) {
+	t.Helper()
+	Exec(t, d, "DELETE FROM merge_queue_release_status WHERE repository=$1", ReleaseRepo)
+	Exec(t, d, `INSERT INTO merge_queue_release_status
+		(account_id,repository,effective_mode,confirmed,can_confirm,confirm_token,requirements_json,notices_json,
+		 signing_host_ready,rules_mismatch,rules_mismatch_reason,login_check_matches,login_check_fresh,observed_at)
+		SELECT account_id,repo,$2,$3,$4,$5,$6,$7,false,false,'',land_check IS NOT NULL,land_checked_at IS NOT NULL,now()
+		FROM repo_queue_settings WHERE repo=$1`, ReleaseRepo, status.Gate, status.Binding != "" && len(status.Needs) == 0,
+		status.CanConfirm(), status.Binding, append([]workflow.ReleaseNeed{}, status.Needs...), append([]string{}, status.Notices...))
+}
 
 // SeedReleases gives account a merge queue as /queue shows it, all of it invented: phase is planned (a
 // plan, no release) or the phase of the newest release. It returns the title of a change in it.

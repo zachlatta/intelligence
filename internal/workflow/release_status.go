@@ -27,16 +27,26 @@ const (
 // ReleaseNeed is one thing that is missing, in plain words.
 type ReleaseNeed struct {
 	Code string `json:"code"`
-	Text string `json:"text"`
+	Text string `json:"message"`
 	Who  string `json:"who"`
 }
 
 // ReleaseStatus is how releases of a repository stand.
 type ReleaseStatus struct {
-	Gate    ReleaseGate   `json:"gate"`
-	Binding string        `json:"binding"` // what turning them on confirms; "" when they are not set up
-	Needs   []ReleaseNeed `json:"needs"`   // in the order to do them; none while they are on
-	Notices []string      `json:"notices"` // what to know. They stop nothing
+	Gate                ReleaseGate   `json:"gate"`
+	Binding             string        `json:"binding"` // what turning them on confirms; "" when they are not set up
+	Needs               []ReleaseNeed `json:"needs"`   // in the order to do them; none while they are on
+	Notices             []string      `json:"notices"` // what to know. They stop nothing
+	Confirmed           bool          `json:"confirmed"`
+	SigningHostReady    bool          `json:"signingHostReady"`
+	RulesMismatchReason string        `json:"rulesMismatchReason"`
+	LoginCheckMatches   bool          `json:"loginCheckMatches"`
+	LoginCheckFresh     bool          `json:"loginCheckFresh"`
+}
+
+// CanConfirm says only the owner's password is still needed.
+func (s ReleaseStatus) CanConfirm() bool {
+	return s.Gate != ReleasesLand && s.Binding != "" && len(s.Needs) == 1 && s.Needs[0].Code == "confirm"
 }
 
 // ReleaseSetup is what the server's own settings say of releases, beside what BindReleases was given.
@@ -66,13 +76,17 @@ func (a trainAuthority) confirmationToken() string {
 // ReleaseStatus says how releases of repo stand. ErrNotFound: it has no merge queue.
 func (e *Engine) ReleaseStatus(ctx context.Context, account int64, repo string) (ReleaseStatus, error) {
 	k := queueRepo{account, repo}
+	s, err := readLandSettings(ctx, e.p, k)
+	if err != nil {
+		return ReleaseStatus{}, err
+	}
+	return e.releaseStatus(ctx, k, s)
+}
+
+func (e *Engine) releaseStatus(ctx context.Context, k queueRepo, s landSettings) (ReleaseStatus, error) {
 	out := ReleaseStatus{Gate: ReleasesOff, Needs: []ReleaseNeed{}, Notices: []string{}}
 	need := func(code, who, text string) {
 		out.Needs = append(out.Needs, ReleaseNeed{Code: code, Text: text, Who: who})
-	}
-	s, err := readLandSettings(ctx, e.p, k)
-	if err != nil {
-		return out, err
 	}
 	a, bound := e.binding(k)
 	if !bound {
@@ -89,6 +103,8 @@ func (e *Engine) ReleaseStatus(ctx context.Context, account int64, repo string) 
 		out.Notices = append(out.Notices, NoticeNoWall)
 	}
 	check, checked := a.releaseCheckOf(s)
+	out.LoginCheckMatches = checked
+	out.LoginCheckFresh = checked && e.releaseCheckFresh(s)
 	if checked && check.Branch != nil && check.Branch.Bypass == secretbroker.ReleaseBypassUnknown {
 		out.Notices = append(out.Notices, noticeBypass)
 	}
@@ -107,7 +123,8 @@ func (e *Engine) ReleaseStatus(ctx context.Context, account int64, repo string) 
 	if err != nil {
 		return out, err
 	}
-	if online && len(hosts) == 0 {
+	out.SigningHostReady = len(hosts) > 0
+	if online && !out.SigningHostReady {
 		need("proxy", NeedSetup, "No connection to a release host counts as encrypted, so no command is signed.")
 	}
 	if !online {
@@ -116,14 +133,16 @@ func (e *Engine) ReleaseStatus(ctx context.Context, account int64, repo string) 
 	if s.fileMode != runner.QueueLand {
 		need("file_mode", NeedSetup, runner.QueueFile+" on the main branch does not say mode land.")
 	}
-	if e.ReleaseSetup.RulesDiffer != nil && e.ReleaseSetup.RulesDiffer(ctx, repo) {
-		need("rules_differ", NeedSetup, runner.ReleaseFile+" is not the same as the server's rules.")
+	if s.mode != "" && e.ReleaseSetup.RulesDiffer != nil && e.ReleaseSetup.RulesDiffer(ctx, k.repo) {
+		out.RulesMismatchReason = runner.ReleaseFile + " is not the same as the server's rules."
+		need("rules_differ", NeedSetup, out.RulesMismatchReason)
 	}
 	if _, ok := e.confirmation(k, a, s); ok {
+		out.Confirmed = true
 		return out, nil // they are on, or a stop or one of the needs above holds them
 	}
 	switch {
-	case !checked || !e.releaseCheckFresh(s):
+	case !out.LoginCheckFresh:
 		need("check_login", NeedOwner, "The release login has not been checked in the last 10 minutes.")
 	case !check.OK:
 		need("login", NeedOwner, check.Reason)
@@ -165,7 +184,7 @@ func (e *Engine) SaveReleaseCheck(ctx context.Context, a QueueActor, repo string
 	if err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET land_check = $3, land_checked_at = $4 WHERE account_id = $1 AND repo = $2`, a.Account, repo, data, e.Now())
 		if err != nil {
 			return err
@@ -175,6 +194,10 @@ func (e *Engine) SaveReleaseCheck(ctx context.Context, a QueueActor, repo string
 		}
 		return e.auditRelease(ctx, tx, queueRepo{a.Account, repo}, "merge_queue.check_login", map[string]any{"ok": c.OK, "release_result_code": c.Code})
 	})
+	if err == nil {
+		e.refreshQueueStatus(ctx, queueRepo{a.Account, repo})
+	}
+	return err
 }
 
 // readyToLand refuses to turn releases of k on while something is missing that only its owner can see to.

@@ -331,6 +331,13 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	}
 	a.wf.Logf = cfg.AdmissionLogf
 	a.bindReleases(cfg) // before any request or background work
+	if cfg.DB != nil {
+		ctx, cancel := context.WithTimeout(cfg.Context, 10*time.Second)
+		if err := a.wf.RefreshReleaseStatuses(ctx); err != nil {
+			log.Printf("initial merge queue release status: %v", err)
+		}
+		cancel()
+	}
 	a.schedules = &schedule.Service{DB: cfg.DB, Engine: a.wf, Now: cfg.Now, Started: a.kickQueue}
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
 	a.runCreds = &runcreds.Store{DB: cfg.DB, Now: cfg.Now, DefaultCapTokens: cfg.GatewayDefaultCapTokens}

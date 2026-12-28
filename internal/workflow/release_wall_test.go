@@ -86,6 +86,8 @@ func TestUnwalledChecksTakeOnlySomeRuns(t *testing.T) {
 	}
 	// It is for this one release host: the other way, the same two hosts are refused.
 	back := g.add("first", "back", "new")
+	// The second host must belong to this account to reach the allowlist check.
+	g.exec("INSERT INTO host_keys(host,account_id,key_hash,created_at) VALUES('run-b',1,'synthetic-b',now())")
 	g.a.host.Name = "run-b"
 	if got := g.refusal("builder", back); got != noOtherHosts {
 		t.Errorf("the reverse: %q", got)

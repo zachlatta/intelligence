@@ -287,6 +287,7 @@ func (a *app) relayRelease(_ accounts.Account, host string) http.HandlerFunc {
 		defer cancel()
 		unknown := secretbroker.ReleaseResult{Outcome: secretbroker.ReleaseUnknown, Code: "broker_unavailable"}
 		result, err := a.cfg.Releases.Broker.ReleasePush(ctx, s, bytes.NewReader(body))
+		defer a.refreshReleaseHost(ctx, host)
 		if err != nil {
 			log.Printf("merge queue push of release %s: %v", s.Grant.TrainID, err)
 			result = unknown
@@ -390,6 +391,16 @@ func (s *releaseStreams) attach(id string, signs bool) (detach func()) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		delete(s.signs, id)
+	}
+}
+
+// Only streams of configured release hosts can change signing readiness.
+func (a *app) refreshReleaseHost(ctx context.Context, host string) {
+	if a.releases == nil || a.releaseSigner(host) == nil {
+		return
+	}
+	if err := a.wf.RefreshReleaseStatus(ctx, a.releases.Account, a.releases.Repo); err != nil && ctx.Err() == nil {
+		log.Printf("refreshing release host status: %v", err)
 	}
 }
 

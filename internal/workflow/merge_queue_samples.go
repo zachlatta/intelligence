@@ -135,6 +135,7 @@ func (e *Engine) scheduleTrains(ctx context.Context, k queueRepo, a trainAuthori
 			} else {
 				err = e.advanceTrains(sampled, k, a)
 			}
+			e.refreshQueueStatus(work, k)
 			if err != nil && work.Err() == nil && !errors.Is(err, errNoObservation) {
 				log.Print("release reconciliation deferred")
 			}

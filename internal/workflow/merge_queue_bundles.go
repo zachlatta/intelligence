@@ -88,6 +88,7 @@ func (e *Engine) StartChangeBundle(ctx context.Context, account int64, host, run
 	case q.Bytes <= 0 || q.Bytes > runner.MaxChangeBundle:
 		return out, bad("a bundle has 1 byte to %d MiB", runner.MaxChangeBundle>>20)
 	}
+	var created string
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		// Discover the queue before locking the run, as for land handover.
 		initial, err := bundleRun(ctx, tx, account, host, runID, false)
@@ -109,8 +110,10 @@ func (e *Engine) StartChangeBundle(ctx context.Context, account int64, host, run
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO repo_queue_settings (account_id, repo) VALUES ($1, $2) ON CONFLICT DO NOTHING`, account, repo); err != nil {
+		if tag, err := tx.Exec(ctx, `INSERT INTO repo_queue_settings (account_id, repo) VALUES ($1, $2) ON CONFLICT DO NOTHING`, account, repo); err != nil {
 			return err
+		} else if tag.RowsAffected() > 0 {
+			created = repo
 		}
 		if _, err := readQueueSettings(ctx, tx, queueRepo{account, repo}); err != nil {
 			return err
@@ -151,6 +154,9 @@ func (e *Engine) StartChangeBundle(ctx context.Context, account int64, host, run
 	})
 	if err != nil {
 		return ChangeBundleUpload{}, err
+	}
+	if created != "" {
+		e.refreshQueueStatus(ctx, queueRepo{account, created})
 	}
 	return out, nil
 }

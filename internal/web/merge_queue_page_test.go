@@ -1,8 +1,6 @@
 package web
 
 import (
-	"context"
-	"errors"
 	"html"
 	"regexp"
 	"slices"
@@ -69,7 +67,8 @@ func TestQueueShowsReleases(t *testing.T) {
 // queueAs is /queue as it is drawn with releases as status says, unescaped.
 func queueAs(t *testing.T, d dbtest.DB, status workflow.ReleaseStatus) string {
 	t.Helper()
-	page, err := readMergeQueue(t.Context(), d.Owner, func(context.Context, string) (workflow.ReleaseStatus, error) { return status, nil })
+	webtest.SeedReleaseStatus(t, d, status)
+	page, err := readMergeQueue(t.Context(), d.Owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,6 +155,9 @@ func TestQueuePlanIsNoRelease(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	change := webtest.SeedReleases(t, d, h.(*testServer).acct.ID, "planned")
+	if err := h.(*testServer).srv.wf.RefreshReleaseStatuses(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	page := get(t, h, "/queue", nil).Body.String()
 	for _, part := range []string{`<span class="badge">Planned</span>`, change, "tests and pushes nothing"} {
 		if !strings.Contains(page, part) {
@@ -173,6 +175,9 @@ func TestQueueWithNothingBoundClaimsNoReleases(t *testing.T) {
 	h, d := dbServer(t)
 	webtest.SeedReleases(t, d, h.(*testServer).acct.ID, "planned")
 	webtest.Exec(t, d, "UPDATE repo_queue_settings SET mode='land', file_mode='land'")
+	if err := h.(*testServer).srv.wf.RefreshReleaseStatuses(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	page := html.UnescapeString(get(t, h, "/queue", nil).Body.String())
 	if badge := queueBadge(t, page); badge != "Shadow mode" {
 		t.Errorf("the badge says %q", badge)
@@ -260,9 +265,7 @@ func TestQueueWithoutAStatusSaysSo(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	webtest.SeedReleases(t, d, h.(*testServer).acct.ID, "closed") // land is saved
-	page, err := readMergeQueue(t.Context(), d.Owner, func(context.Context, string) (workflow.ReleaseStatus, error) {
-		return workflow.ReleaseStatus{Gate: workflow.ReleasesLand, Binding: "b1"}, errors.New("no answer")
-	})
+	page, err := readMergeQueue(t.Context(), d.Owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +276,7 @@ func TestQueueWithoutAStatusSaysSo(t *testing.T) {
 	if badge := queueBadge(t, b.String()); badge != "Status not known" {
 		t.Errorf("the badge says %q", badge)
 	}
-	for part, want := range map[string]bool{"Whether releases are on could not be read": true, `data-act="stop"`: true, `name="password"`: false,
+	for part, want := range map[string]bool{"Release status has not been refreshed yet": true, `data-act="stop"`: true, `name="password"`: false,
 		"tests and pushes nothing": false, "releases are not on": false, "from before releases were turned off": false} {
 		if strings.Contains(b.String(), part) != want {
 			t.Errorf("the page has %q: %v, want %v", part, !want, want)

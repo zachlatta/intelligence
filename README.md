@@ -6445,6 +6445,14 @@ same as the server's rules, and the owner turned landing on. Until then the queu
 refuses `intelligence workflow land --run <id> --train`, and ordinary landing is as it was. A repository
 file, an approval, the release of a hold or a write to `repo_queue_settings.mode` cannot turn releases on.
 
+`merge_queue_release_status` gives SQL readers the same release status as `/queue`. Join its
+`(account_id, repository)` to `repo_queue_settings(account_id, repo)`. The server refreshes it at
+startup, on changes and on the minute queue pass. If the row is missing or `observed_at` is more
+than two minutes old, the status is unknown. A release may still be running. The page keeps the
+stop and release controls available and hides the confirmation form until a fresh reading arrives.
+The `confirm_token` is a public digest of the current setup and rules. The server checks the live
+settings on every confirmation and push.
+
 `/queue` has a **Mode** card for each repository. It says what is still missing for land, in the order to
 do it and who does it (you, or the server's setup), and what to know first:
 

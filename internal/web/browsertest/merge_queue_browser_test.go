@@ -2,7 +2,6 @@ package browsertest
 
 import (
 	"errors"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -75,14 +74,7 @@ func TestMergeQueueBrowser(t *testing.T) {
 				if name == "stuck" {
 					webtest.Exec(t, d, "UPDATE repo_merge_trains SET release_until = now() - interval '20 minutes'")
 				}
-				page, app := h.app.QueuePage(queueStatus(name)), h.Handler
-				h.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method == http.MethodGet && r.URL.Path == "/queue" {
-						page(w, r)
-						return
-					}
-					app.ServeHTTP(w, r)
-				})
+				webtest.SeedReleaseStatus(t, d, queueStatus(name))
 				srv := webtest.Serve(t, h)
 				cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", filepath.Join("testdata", "merge_queue_browser.py"),
 					srv.URL, h.Cookie.Name, h.Cookie.Value, out, viewport, name, change)

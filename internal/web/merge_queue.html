@@ -47,7 +47,7 @@
     {{if .Stopped}}<span class="badge red">Stopped</span>{{end}}<span class="badge{{if or .Draining .StatusUnread}} orange{{else if or .Releasing .On}} blue{{end}}">{{if .StatusUnread}}Status not known{{else if .Releasing}}Releases on{{else if .Draining}}Finishing a release{{else if .On}}Shadow mode{{else}}Off{{end}}</span></div>
   <div class="card-body">
     {{if .Stopped}}<p class="banner">Stopped by {{.StoppedBy}}{{with .StoppedAt}}, {{at . "minute"}}{{end}}{{with .StoppedReason}}: {{.}}{{end}}. No new train is planned until it is started again.</p>{{end}}
-    {{if .StatusUnread}}<p class="banner">Whether releases are on could not be read, so changes may be tested and pushed. Reload the page to try again.{{if not .Stopped}} You can still stop the queue.{{end}}</p>
+    {{if .StatusUnread}}<p class="banner">{{.StatusUnread}} Changes may still be tested and pushed. Wait for the server to refresh the status, then reload this page.{{if not .Stopped}} You can still stop the queue.{{end}}</p>
     {{else if .Releasing}}<p class="meta">Changes handed over are tested together, pushed as one release and watched until the deployment holds.</p>
     {{else if .Draining}}<p class="meta">Releases are off and no new one starts. The one that was already sent is still watched to the end.</p>
     {{else if .On}}<p class="meta">Shadow mode: this is what the queue would do. It tests and pushes nothing, and every run lands as it did before.</p>
@@ -116,14 +116,14 @@
       </form>{{else if .Confirmed}}<p class="banner note">Landing is confirmed already. It goes on when the queue is started.</p>{{else if not .Releasing}}<p class="banner note">Land cannot be turned on yet. {{if .StatusUnread}}The server could not say what is missing.{{else}}First do what is still missing, below.{{end}}</p>{{end}}
     </div>
     <p class="progress" data-result role="status"></p>
-    {{if .StatusUnread}}<p class="meta">What land still needs could not be read.</p>{{end}}
+    {{if .StatusUnread}}<p class="meta">{{.StatusUnread}} Wait for the server to refresh it before confirming landing.</p>{{end}}
     {{with .Status.Needs}}<h4>{{if $q.Releasing}}What releases need now{{else}}What is still missing for land{{end}}</h4>
     <ol class="queue-needs">{{range .}}<li data-need="{{.Code}}"><span class="badge{{if eq .Who "owner"}} blue{{end}}">{{if eq .Who "owner"}}You{{else}}Setup{{end}}</span><span>{{.Text}}</span></li>{{end}}</ol>{{end}}
     {{with .Status.Notices}}<h4>Good to know</h4><ul class="queue-steps" data-notices>{{range .}}<li>{{.}}</li>{{end}}</ul>{{end}}
     <h4>Release login</h4>
     {{with .Login}}<div data-login><p>{{if .OK}}<span class="badge green">Works</span> The release login has what it needs.{{else}}<span class="badge red">Does not work</span> {{.Reason}}{{end}}</p>
       <p class="meta">{{with $q.LoginAt}}Checked {{at . "minute"}}. {{end}}{{if .Permissions}}Permissions: {{range $name, $may := .Permissions}}{{$name}} ({{$may}}) {{end}}{{end}}{{with $q.LoginBypass}}Can get past the branch's rules: {{.}}.{{end}}</p></div>
-    {{else}}<p class="meta">Not checked yet.</p>{{end}}
+    {{else}}<p class="meta">{{if .StatusUnread}}Login status is unknown.{{else}}Not checked yet.{{end}}</p>{{end}}
     <div class="form-actions"><button class="btn" type="button" data-act="check-login">Check the release login</button><span class="meta">It asks GitHub what the login may do, and pushes nothing.</span></div>
   </div>
 </section>

@@ -542,6 +542,10 @@ func (e *Engine) authorizeTrain(ctx context.Context, k queueRepo, a trainAuthori
 		send = t
 		return t.step(ctx, tx, "pushing", "send authorized, recovery must observe the remote", e.Now())
 	})
+	if err == nil {
+		// A rules lookup must not use up the host's short push grant.
+		e.afterCommit(ctx, func(ctx context.Context) { e.refreshQueueStatus(ctx, k) })
+	}
 	return send, err
 }
 
@@ -673,6 +677,8 @@ func (e *Engine) runTrainJob(a trainAuthority, k queueRepo, job trainCheck) {
 		return e.finishTrainJob(ctx, tx, k, t, b, p, id, why, err, job.requests)
 	}); saveErr != nil {
 		log.Printf("recording release work: %v", saveErr)
+	} else {
+		e.refreshQueueStatus(ctx, k)
 	}
 }
 

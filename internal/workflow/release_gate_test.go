@@ -847,6 +847,9 @@ func TestResolveStuckTrain(t *testing.T) {
 			if err := engine().ResolveStuckTrain(ctx, releaseOwner(), id, "the machine burned down"); err != nil {
 				t.Fatal(err)
 			}
+			if mode := g.one("SELECT effective_mode FROM merge_queue_release_status WHERE repository=$1", g.k.repo); mode != string(g.gate(engine())) {
+				t.Errorf("resolution left status at %s", mode)
+			}
 			got := g.one(`SELECT t.release_phase||' '||q.status||' '||(q.lease_id IS NOT NULL)||' '||(coalesce(q.landed_sha,'')=t.tip_sha)||' '
 				||(SELECT count(*) FROM repo_land_leases WHERE released_at IS NULL)||' '||(SELECT stopped FROM repo_queue_settings) FROM repo_merge_trains t, repo_land_requests q WHERE t.id=$1`, id)
 			unwatched := strings.HasPrefix(kind, "there,") && kind != "there, host back"
