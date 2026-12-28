@@ -7,7 +7,7 @@ import { McpApp } from "./message";
 import { Engine } from "./engine";
 import { useShownCards, WeeklyClosures } from "./history";
 import { cardURL, foldNeeds, needLists, NEEDS_SHOWN, previewOf, previewQuery, waited, type Need, type Preview } from "./needs";
-import { parseRoute } from "./router";
+import { BASE, parseRoute } from "./router";
 import { AnswerButton, cx, Icon, Link, Time, useApp, useEngine } from "./ui";
 
 /** A tap this soon after the rows moved was meant for the one that was there. */
@@ -271,8 +271,10 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   const open = (e: MouseEvent): void => {
     if (!steady()) e.preventDefault();
   };
-  const card = cardURL(n);
-  const chat = n.link ? parseRoute(new URL(n.link, location.origin)) : bot && { bot: Engine.refOf(bot), thread: n.threadId === bot.defaultThreadId ? "" : n.threadId };
+  const link = n.link && new URL(n.link, location.origin);
+  const route = link && link.origin === location.origin && link.pathname.startsWith(BASE + "/") ? parseRoute(link) : null;
+  const card = route ? "" : n.link || cardURL(n);
+  const chat = route ?? (bot && { bot: Engine.refOf(bot), thread: n.threadId === bot.defaultThreadId ? "" : n.threadId });
   const more = n.waiting > 0 && <MoreWaiting count={n.waiting} />;
   if (n.card) return (
     <li data-need={n.kind} data-need-id={n.id} data-revision={n.exposureRevision ?? n.revision} style={{ minHeight: reviewSpace(n) }} className="min-w-0 rounded-[14px] border border-solid border-line bg-raised">
@@ -315,8 +317,8 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
       )}
       {expandable && opened && <RunAnswer need={n} card={card} busy={busy} act={act} close={() => setOpened(false)} />}
       <div className="flex flex-wrap gap-2 empty:hidden">
-        {["preview", "decide", "review"].includes(n.action) && (n.link
-          ? <Link to={parseRoute(new URL(n.link, location.origin))} label={`Open: ${n.text}`} className={quietPill}>Open</Link>
+        {["preview", "decide", "review"].includes(n.action) && (route
+          ? <Link to={route} label={`Open: ${n.text}`} className={quietPill}>Open</Link>
           : <a data-review href={card} onClick={open} aria-label={`Open: ${n.text}`} className={quietPill}>Open</a>)}
         {n.action === "answer" && (n.kind === "goal"
           ? bot && <AnswerButton bot={bot} goal={{ id: n.id, threadId: n.threadId, title: n.text }} />

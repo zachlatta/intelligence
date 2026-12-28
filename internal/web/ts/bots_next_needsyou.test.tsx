@@ -82,6 +82,15 @@ describe("Needs you review cards", () => {
   const realRO = globalThis.ResizeObserver;
   const memory = (): KeyValue => ({ read: () => null, write: () => {}, keys: () => [] });
 
+  const bootEngine = (items: NeedsYouRow[]): Engine => {
+    const bot = { id: "b1", slug: "fern", name: "Fern", archived: false, defaultThreadId: "th-1" } as BotRosterRow;
+    return new Engine({
+      boot: { version: "v", roster: { bots: [bot] }, needs: { items, total: items.length, recent: items.length }, presets: [], dictation: "", pingMs: 60_000 },
+      local: memory(),
+      session: memory(),
+    });
+  };
+
   beforeEach(() => {
     dom = installDom({ html: "<main></main>", url: "https://intelligence.test/bots" });
     globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
@@ -110,12 +119,7 @@ describe("Needs you review cards", () => {
       },
     });
 
-    const bot = { id: "b1", slug: "fern", name: "Fern", archived: false, defaultThreadId: "th-1" } as BotRosterRow;
-    engine = new Engine({
-      boot: { version: "v", roster: { bots: [bot] }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 },
-      local: memory(),
-      session: memory(),
-    });
+    engine = bootEngine([]);
     engine.start();
 
     container = document.createElement("div");
@@ -137,9 +141,9 @@ describe("Needs you review cards", () => {
     await dom.cleanup();
   });
 
-  const renderNeeds = (items: NeedsYouRow[]): void => {
+  const renderNeeds = (items?: NeedsYouRow[]): void => {
     flushSync(() => {
-      FakeEventSource.sources[0]?.emit("needs", { items, total: items.length, recent: items.length });
+      if (items) FakeEventSource.sources[0]?.emit("needs", { items, total: items.length, recent: items.length });
       root.render(
         <EngineContext.Provider value={engine}>
           <NeedsYou />
@@ -147,6 +151,32 @@ describe("Needs you review cards", () => {
       );
     });
   };
+
+  test("titles and Open point to the request before the first stream event", () => {
+    const rows: [NeedsYouRow, string, boolean][] = [
+      [need("plan", { kind: "proposal", action: "decide", link: "" }), "/workflow-proposals/plan", true],
+      [need("edit", { kind: "proposal", action: "preview", link: "" }), "/workflow-proposals/edit", true],
+      [need("grant", { kind: "permission", action: "decide", link: "" }), "/agent-tokens#token-grant", true],
+      [need("signoff", { kind: "run", action: "review", link: "" }), "/workflow-runs/signoff", true],
+      [need("daily", { kind: "schedule", action: "review", link: "" }), "/schedules/daily", true],
+      [need("garden", { kind: "topic", action: "review", link: "/bots/channels/general/garden", botId: "b1" }), "/bots/channels/general/garden", true],
+      [need("goal", { kind: "goal", action: "answer", link: "", botId: "b1", threadId: "th-1" }), "/bots/fern", false],
+      [need("post", { kind: "decision", action: "answer_post", link: "", botId: "b1", threadId: "th-1" }), "/bots/fern", false],
+      [need("turn", { kind: "failed", action: "retry", link: "", botId: "b1", threadId: "th-1" }), "/bots/fern", false],
+      // Explicit links outside the local Bots pages keep their full address.
+      [need("weekly", { kind: "schedule", action: "review", link: "/schedules/weekly?view=next#time" }), "/schedules/weekly?view=next#time", true],
+      [need("other", { kind: "topic", action: "review", link: "https://example.test/bots/fern" }), "https://example.test/bots/fern", true],
+    ];
+    engine.stop();
+    engine = bootEngine(rows.map(([row]) => row));
+    engine.store.set({ needsAll: true });
+    renderNeeds();
+    for (const [row, href, hasOpen] of rows) {
+      const li = container.querySelector(`[data-need-id="${row.id}"]`);
+      expect(li?.querySelector('a[aria-label^="Open: "]')?.getAttribute("href")).toBe(hasOpen ? href : undefined);
+      expect(li?.querySelector("[data-ask]")?.closest("a")?.getAttribute("href")).toBe(href);
+    }
+  });
 
   test("only intersecting current cards are reported once", async () => {
     const saved = globalThis.fetch;

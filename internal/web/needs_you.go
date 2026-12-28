@@ -205,7 +205,7 @@ var needsYouQuery = `WITH waiting AS (SELECT kind, id::text AS id, coalesce(bot_
  FROM needs_you n
  UNION ALL
  SELECT 'schedule',id::text,'','',created_by,name,'','review',revision,
-   updated_at, updated_at < now()-interval '7 days','','','',false,false,0,'/schedules/'||id,
+   updated_at, updated_at < now()-interval '7 days','','','',false,false,0,'',
    '','','','','','',false,'','','','','','',1,'',revision::bigint
  FROM workflow_schedules WHERE status='pending_approval' OR (status='paused' AND approved_at IS NULL) OR pending_model IS NOT NULL)
  SELECT waiting.*, count(*) OVER ()::int, count(*) FILTER (WHERE NOT older) OVER ()::int FROM waiting ORDER BY older, asked_at DESC, id LIMIT ` + strconv.Itoa(needsYouMost)

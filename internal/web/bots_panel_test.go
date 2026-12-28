@@ -572,6 +572,87 @@ func TestBotCardGroupAtomicity(t *testing.T) {
 	}
 }
 
+func (s *waitingCardSeeder) liveGroups(t *testing.T) []botGroupResult {
+	t.Helper()
+	ts := s.Handler.(*testServer)
+	r := httptest.NewRequest("GET", "/api/bots/stream", nil)
+	r.AddCookie(ts.cookie)
+	v, ok := ts.srv.signedIn(httptest.NewRecorder(), r)
+	if !ok {
+		t.Fatal("missing session")
+	}
+	groups, err := ts.srv.groupResults(r, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ts.srv.withReviewCards(r, v, needsYou{GroupResults: groups}).GroupResults
+}
+
+func TestBotCardGroupReopen(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		rejectBoth  bool
+		sameSession bool
+	}{
+		{name: "another session"},
+		{name: "one sibling stays", rejectBoth: true},
+		{name: "same session again", sameSession: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := waitingCardServer(t)
+			ts := s.Handler.(*testServer)
+			ids := s.BotGroup(t)
+			_, form := s.reviewPanel(t, "bot-groups", ids[0])
+			form["selected"] = ids[1:]
+			if tc.rejectBoth {
+				form["selected"] = ids[:]
+			}
+			s.submitPanel(t, "bot-groups", ids[0], "reject", form, 303)
+			if groups := s.liveGroups(t); len(groups) != 1 || len(groups[0].Cards) != len(form["selected"]) {
+				t.Fatal("expected the selected rejections")
+			}
+
+			cookie := ts.cookie
+			if !tc.sameSession {
+				cookie = sessionFor(t, ts.store, ts.acct)
+			}
+			decide := func(action string) {
+				t.Helper()
+				rec := call(t, anon(s.Handler), "POST", "/api/workflow-proposals/"+ids[1]+"/"+action, `{}`, sameOriginFetch, cookie)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s = %d %s", action, rec.Code, rec.Body)
+				}
+			}
+			decide("reopen")
+			if tc.sameSession {
+				_, form = s.reviewPanel(t, "bot-groups", ids[0])
+				form["selected"] = ids[1:]
+				s.submitPanel(t, "bot-groups", ids[0], "approve", form, 303)
+			} else {
+				decide("approve")
+			}
+			groups := s.liveGroups(t)
+			switch {
+			case tc.rejectBoth:
+				if len(groups) != 1 || len(groups[0].Cards) != 1 || groups[0].Cards[0].ID != ids[0] ||
+					len(groups[0].Members) != 1 || groups[0].Members[0] != ids[0] {
+					t.Fatal("expected only the sibling that stayed rejected")
+				}
+			case tc.sameSession:
+				if len(groups) != 1 || len(groups[0].Cards) != 1 || groups[0].Cards[0].ID != ids[1] ||
+					groups[0].Cards[0].Meta["intelligence/review"]["embedURL"] == "" {
+					t.Fatal("expected the new approval with Undo exactly once")
+				}
+			default:
+				if len(groups) != 0 {
+					t.Error("expected no result or Undo address in the first session")
+				}
+			}
+		})
+	}
+}
+
 func TestBotCardGroupUndo(t *testing.T) {
 	t.Parallel()
 	s := waitingCardServer(t)
@@ -609,4 +690,18 @@ func TestBotCardGroupUndo(t *testing.T) {
 	s.submitPanel(t, "workflow-proposals", ids[1], "undo", url.Values{"token": {ts.srv.panelToken(mcp, embedScopeProposal, s.AccountID, ids[1])}, "revision": {undo.Get("revision")}}, 403)
 	s.submitPanel(t, "workflow-proposals", ids[1], "undo", undo, 303)
 	s.CheckGroupUndo(t, ids)
+	groups := s.liveGroups(t)
+	if len(groups) != 1 || len(groups[0].Cards) != 2 {
+		t.Fatal("expected both members after Undo")
+	}
+	for _, card := range groups[0].Cards {
+		var result struct{ Status string }
+		decodeBotBody(t, card.StructuredContent, &result)
+		if card.ID == ids[1] && (result.Status != "undone" || card.Meta != nil) {
+			t.Error("expected the undone member without an Undo address")
+		}
+		if card.ID == ids[0] && (result.Status != "applied" || card.Meta == nil) {
+			t.Error("expected the applied sibling with Undo")
+		}
+	}
 }

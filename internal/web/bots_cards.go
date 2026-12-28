@@ -687,17 +687,25 @@ func (c *botStreamCard) setReviewAddress(address string) {
 }
 
 // groupResults reads decisions made in this browser session during the last
-// day. Join on the selected revision so a reopened request cannot inherit
-// an earlier decision. Include current status so Undo updates both views.
+// day. Reopening keeps the revision but ends that member's decision. Keep
+// unchecked siblings for matching chat messages and current status for Undo.
 func (a *app) groupResults(r *http.Request, v viewer) ([]botGroupResult, error) {
-	rows, err := v.pool.Query(r.Context(), `SELECT e.id,e.caller->'bot_group'->'members',p.id::text,p.status
- FROM workflow_proposal_events e
- CROSS JOIN LATERAL jsonb_each_text(e.caller->'bot_group'->'selected') item
- JOIN workflow_proposals p ON p.id=item.key::uuid AND p.revision=item.value::int
- WHERE e.account_id=$1 AND p.account_id=e.account_id AND e.at>now()-interval '1 day'
- AND e.caller->>'session_id'=$2 AND e.caller->>'via'='bots_chat'
- AND p.operation='bot_update' AND p.status IN ('applied','undone','rejected')
- ORDER BY e.id DESC,lower(p.before_state->>'name'),p.id`, v.acct.ID, v.sessionID)
+	rows, err := v.pool.Query(r.Context(), `WITH receipts AS MATERIALIZED (
+   SELECT e.id,e.account_id,e.caller->'bot_group'->'selected' AS selected,
+     ARRAY(SELECT m.id FROM jsonb_array_elements_text(e.caller->'bot_group'->'members') m(id)
+       WHERE NOT (e.caller->'bot_group'->'selected' ? m.id)
+       OR NOT EXISTS (SELECT 1 FROM workflow_proposal_events later
+         WHERE later.account_id=e.account_id AND later.proposal_id=m.id::uuid
+           AND later.kind='reopened' AND later.id>e.id)) AS members
+   FROM workflow_proposal_events e
+   WHERE e.account_id=$1 AND e.at>now()-interval '1 day' AND e.caller ? 'bot_group'
+     AND e.caller->>'session_id'=$2 AND e.caller->>'via'='bots_chat'
+ )
+ SELECT g.id,g.members,p.id::text,p.status
+ FROM receipts g CROSS JOIN LATERAL unnest(g.members) m(id)
+ JOIN workflow_proposals p ON p.account_id=g.account_id AND p.id=m.id::uuid AND p.revision=(g.selected->>m.id)::int
+ WHERE p.operation='bot_update' AND p.status IN ('applied','undone','rejected')
+ ORDER BY g.id DESC,lower(p.before_state->>'name'),p.id`, v.acct.ID, v.sessionID)
 	if err != nil {
 		return nil, err
 	}

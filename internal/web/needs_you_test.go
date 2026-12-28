@@ -100,6 +100,9 @@ func TestNeedsYouHasARowForEachAsk(t *testing.T) {
 		if got := (want{r.Kind, r.Asker, r.Text, r.Action}); got != w {
 			t.Errorf("row = %+v, want %+v", got, w)
 		}
+		if r.Link != "" || r.Card != nil {
+			t.Errorf("expected no link or live card on the initial %s row", w.kind)
+		}
 		if r.Older != (id == old) {
 			t.Errorf("%s: older = %v", w.kind, r.Older)
 		}
@@ -123,6 +126,39 @@ func TestNeedsYouHasARowForEachAsk(t *testing.T) {
 	}
 }
 
+func TestNeedsYouInitialReviewLinks(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	schedule := s.ScheduleOf(t)
+	signoff := s.Card(t, "signoff", "short", "").ID
+	rows := needsRows(t, s.Handler)
+	for id, kind := range map[string]string{schedule: "schedule", signoff: "run"} {
+		r := needOf(rows, id)
+		if r == nil || r.Kind != kind || r.Action != "review" || r.Link != "" || r.Card != nil {
+			t.Errorf("expected %s review with no link or live card, got %+v", kind, r)
+		}
+	}
+
+	commsDemoInBothChats(t, func(t *testing.T, h http.Handler, turn string, host map[string]string, on bool) {
+		rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/comms/post", `{"channel":"general","topic":"Garden","text":"@owner shall I water?","new":true,"kind":"money"}`, host)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("post = %d %s", rec.Code, rec.Body)
+		}
+		rows := needsRows(t, h)
+		if len(rows) != 1 {
+			t.Fatalf("expected one question, got %+v", rows)
+		}
+		r := rows[0]
+		kind, action, link := "topic", "review", "/bots/channels/general/"+r.ID
+		if on {
+			kind, action, link = "decision", "answer_post", ""
+		}
+		if r.Kind != kind || r.Action != action || r.Link != link || r.Card != nil {
+			t.Errorf("expected %s with action %q and link %q before the stream, got %+v", kind, action, link, r)
+		}
+	})
+}
+
 // What the row does not show in full is shown before it is settled there (preview), and what needs a
 // closer look is never settled on the row: it opens its page.
 func TestNeedsYouSettlesOnTheRowOnlyWhatIsPlain(t *testing.T) {
@@ -137,6 +173,9 @@ func TestNeedsYouSettlesOnTheRowOnlyWhatIsPlain(t *testing.T) {
 		r := needOf(needsRows(t, h), id)
 		if r == nil {
 			t.Fatalf("no row for %s", id)
+		}
+		if r.Link != "" || r.Card != nil {
+			t.Errorf("expected no link or live card for %s %s", r.Kind, r.Action)
 		}
 		return r.Action
 	}
