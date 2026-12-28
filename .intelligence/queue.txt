@@ -19,11 +19,15 @@ solo internal/runcreds/ # what a run's container may ask for
 solo internal/gatewayauth/ # gateway authentication
 solo internal/subbroker/ # subscription logins
 
-# Release and sign-off enforcement.
+# Release, contract and sign-off enforcement.
 solo .intelligence/ # the rules changes land under
+solo internal/db/db.go # database role grants and read-only contract
+solo internal/fleet/train_sign.go # Ed25519 signing of release train commands
+solo internal/signoff/signoff.go # deterministic sign-off policy and risk path rules
 solo internal/workflow/land.go # decides what lands
 solo internal/workflow/land_rule.go # says whether a sign-off still holds
 solo internal/workflow/signoff.go # when a change needs a person's sign-off
 solo internal/workflow/agent_tokens.go # what an agent may approve
 solo internal/workflow/merge_queue_release.go # enforces release train authorization and push
+solo internal/runner/queue_migrations.go # screens destructive and breaking SQL migrations
 solo internal/runner/train_*.go # release transport, credentials and receipts

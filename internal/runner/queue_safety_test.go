@@ -45,11 +45,15 @@ func TestQueueSoloCoverage(t *testing.T) {
 	check("internal/runner/train_*.go", "internal/runner/train_credentials.go", "internal/runner/train_future.go")
 	for _, name := range []string{
 		"internal/web/auth.go",
+		"internal/fleet/train_sign.go",
+		"internal/db/db.go",
+		"internal/signoff/signoff.go",
 		"internal/workflow/agent_tokens.go",
 		"internal/workflow/signoff.go",
 		"internal/workflow/land.go",
 		"internal/workflow/land_rule.go",
 		"internal/workflow/merge_queue_release.go",
+		"internal/runner/queue_migrations.go",
 	} {
 		check(name, name, "")
 	}
