@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func releaseRig(t *testing.T, suite string) (*planRig, TrainHost) {
@@ -483,6 +484,105 @@ func TestReleaseRangeInverse(t *testing.T) {
 		}
 		if got := gitT(t, h.repo(), "ls-tree", "--name-only", back, "--", "extra"); (got == "") != (i == 0) {
 			t.Fatal("merge history restored incorrectly")
+		}
+	}
+}
+
+// Each command of the base's gates, the tip's and the policy runs once, with the longest limit given for
+// it. What the base checks stays in when the change drops it.
+func TestReleaseRunsEachCommandOnce(t *testing.T) {
+	t.Parallel()
+	const kept = "test -f README.md || exit 1"
+	for name, tc := range map[string]struct {
+		base, tip string
+		docker    time.Duration
+		names     []string // of the checks, in order
+	}{
+		"a longer limit in the tip's gates": {
+			tip:    "  - {name: image, run: test -f app.txt, timeout: 2h}\n",
+			docker: 2 * time.Hour, names: []string{"preflight", "kept", "suite", "docker"},
+		},
+		"a shorter limit in the tip's gates": {
+			tip:    "  - {name: image, run: test -f app.txt, timeout: 5m}\n",
+			docker: time.Hour, names: []string{"preflight", "kept", "suite", "docker"},
+		},
+		"other limits in both gates": {
+			base:   "  - {name: image, run: test -f app.txt, timeout: 90m}\n",
+			tip:    "  - {name: picture, run: test -f app.txt, timeout: 5m}\n",
+			docker: 90 * time.Minute, names: []string{"preflight", "kept", "suite", "docker"},
+		},
+		"a check only the tip has": {
+			tip:    "  - {name: new, run: test -f README.md && true}\n",
+			docker: time.Hour, names: []string{"preflight", "kept", "new", "suite", "docker"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g, h := releaseRig(t, "true")
+			g.moveMain("gates", map[string]string{GatesFile: "checks:\n  - {name: kept, run: " + kept + ", timeout: 7m}\n" + tc.base})
+			g.signed("gates", map[string]string{GatesFile: "checks:\n" + tc.tip}) // drops the check kept
+			b, err := h.Assemble(t.Context(), g.items)
+			if err != nil || len(b.Train.Items) != 1 {
+				t.Fatalf("assembly: %+v %v", b, err)
+			}
+			var names []string
+			runs := map[string]int{}
+			for _, c := range b.Checks {
+				names = append(names, c.Name)
+				if runs[c.Run]++; runs[c.Run] > 1 {
+					t.Errorf("%q runs %d times", c.Run, runs[c.Run])
+				}
+				if c.Name == "docker" && (c.Run != h.Rules.Docker || c.Timeout != tc.docker || !c.Required) {
+					t.Errorf("the image build is %+v, want a limit of %s", c, tc.docker)
+				}
+				if c.Name == "kept" && (c.Run != kept || c.Timeout != 7*time.Minute) {
+					t.Errorf("the base's check is %+v", c)
+				}
+			}
+			if !slices.Equal(names, tc.names) {
+				t.Errorf("the checks are %q, want %q", names, tc.names)
+			}
+			if p, err := h.Test(t.Context(), b); err != nil || !p.Green(b) {
+				t.Errorf("the release is not green: %+v %v", p, err)
+			}
+		})
+	}
+}
+
+// The image build may be the whole suite: a policy then names no other. It must name one of them.
+func TestReleaseSuiteMayBeTheImageBuild(t *testing.T) {
+	t.Parallel()
+	g, h := releaseRig(t, "")
+	g.signed("first", map[string]string{"one": "a"})
+	b, err := h.Assemble(t.Context(), g.items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	docker := 0
+	for _, c := range b.Checks {
+		if c.Name == "suite" || c.Run == "" {
+			t.Errorf("a suite that is not named runs: %+v", c)
+		}
+		if c.Name == "docker" {
+			docker++
+		}
+	}
+	if docker != 1 {
+		t.Errorf("the image build runs %d times", docker)
+	}
+	if p, err := h.Test(t.Context(), b); err != nil || !p.Green(b) {
+		t.Fatalf("the release is not green: %+v %v", p, err)
+	}
+	base := g.remoteMain()
+	for _, rules := range []func(*ReleaseRules){
+		func(r *ReleaseRules) { r.Docker = "" },
+		func(r *ReleaseRules) { r.Suite, r.Docker = "", " " },
+		func(r *ReleaseRules) { r.Suite = " " },
+	} {
+		other := h
+		rules(&other.Rules)
+		if err := other.policy(t.Context(), base); err == nil || !strings.Contains(err.Error(), "empty release rule") {
+			t.Errorf("suite %q and image build %q: %v", other.Rules.Suite, other.Rules.Docker, err)
 		}
 	}
 }

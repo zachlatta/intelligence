@@ -150,7 +150,10 @@ func (h TrainHost) policyAt(ctx context.Context, repo, base string) error {
 	if err != nil || watch <= 0 || len(r.CI) == 0 || len(r.Post) == 0 || len(r.Schema) == 0 || r.Ancestors == nil || r.Conditional == nil {
 		return fmt.Errorf("%w: incomplete release policy", ErrTrainMismatch)
 	}
-	fields := []string{r.Lane, r.Preflight, r.Suite, r.Docker, r.Compatibility, r.Health, r.BotStart}
+	fields := []string{r.Lane, r.Preflight, r.Docker, r.Compatibility, r.Health, r.BotStart}
+	if r.Suite != "" { // Docker may be the whole suite
+		fields = append(fields, r.Suite)
+	}
 	if !r.validMigrations() {
 		return fmt.Errorf("%w: migration roots require literal directories and a known order", ErrTrainMismatch)
 	}
@@ -299,8 +302,26 @@ func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, [
 		post = append(post, "post:"+name)
 	}
 	checks := []GateCheck{}
+	// Each command runs once, however many ask for it, with the longest limit any of them gives it. The
+	// policy's name for it wins, since the name says whether the check takes the host's test line.
+	join := func(c GateCheck, policy bool) {
+		i := slices.IndexFunc(checks, func(have GateCheck) bool { return have.Run == c.Run })
+		if i < 0 {
+			checks = append(checks, c)
+			return
+		}
+		have := checks[i]
+		have.Timeout = max(have.Timeout, c.Timeout)
+		have.Required, have.Heavy, have.Public = have.Required || c.Required, have.Heavy || c.Heavy, have.Public || c.Public
+		if !policy {
+			checks[i] = have
+			return
+		}
+		have.Name = c.Name
+		checks = append(slices.Delete(checks, i, i+1), have)
+	}
 	add := func(name, command string) {
-		checks = append(checks, GateCheck{Name: name, Run: command, Timeout: time.Hour, Required: true})
+		join(GateCheck{Name: name, Run: command, Timeout: time.Hour, Required: true}, true)
 	}
 	add("preflight", r.Preflight)
 	policy := migrationPolicy{roots: r.Migrations, schema: r.Schema, orderName: r.MigrationOrder, live: t.Base}
@@ -315,6 +336,7 @@ func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, [
 		}
 		add("compatibility", r.Compatibility)
 	}
+	// The base's checks stay in: a change does not weaken what it is measured by.
 	for _, at := range []string{t.Base, t.Tip} {
 		cfg, _, err := gatesConfigAt(ctx, h.env(), h.repo(), at)
 		if err != nil {
@@ -325,12 +347,12 @@ func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, [
 				post = append(post, "smoke:"+c.Name+":"+c.Run)
 				continue
 			}
-			if !slices.Contains(checks, c) {
-				checks = append(checks, c)
-			}
+			join(c, false)
 		}
 	}
-	add("suite", r.Suite)
+	if r.Suite != "" {
+		add("suite", r.Suite)
+	}
 	add("docker", r.Docker)
 	slices.Sort(post)
 	return checks, slices.Compact(post), nil
