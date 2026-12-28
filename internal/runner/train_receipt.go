@@ -36,6 +36,9 @@ func (h GitHubTrain) Assemble(ctx context.Context, items []PlanItem, bundle func
 		if TrainTimedOut(err) {
 			return TrainBuild{}, PlanResult{}, ErrTrainTimedOut
 		}
+		if errors.Is(err, ErrTrainLine) {
+			return TrainBuild{}, PlanResult{}, ErrTrainLine
+		}
 		return TrainBuild{}, PlanResult{}, errTrainRead
 	}
 	plan.Steps = nil
@@ -151,6 +154,9 @@ func (h GitHubTrain) check(ctx context.Context, dir, base, head string, c GateCh
 	o, err := h.Isolation.Run(ctx, dir, append(trainCheckEnv(), "INTELLIGENCE_LAND_RANGE="+base+".."+head), c)
 	if err == nil && o.Name == c.Name && o.Run == c.Run && o.Result == GateTimeout && ctx.Err() == nil {
 		return GateOutcome{}, ErrTrainTimedOut
+	}
+	if errors.Is(err, ErrTrainLine) {
+		return GateOutcome{}, ErrTrainLine // the check never started, which is not missing evidence
 	}
 	if err != nil || o.Name != c.Name || o.Run != c.Run || o.Result != GatePass && o.Result != GateFail ||
 		ctx.Err() != nil || !h.clean(ctx, dir, head) {

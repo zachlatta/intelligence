@@ -1789,6 +1789,10 @@ type Move struct {
 	Preflight *Preflight `json:"preflight,omitempty"`
 	// review: a V2 gate's reviewer's verdict, pass or fail (Summary says why)
 	Verdict string `json:"verdict,omitempty"`
+	// review: the release (repo_merge_trains.id) whose second review this is, not a gate's, and the id of
+	// the request that asked for it (repo_merge_train_items.review_request)
+	TrainID string `json:"trainId,omitempty"`
+	Request string `json:"request,omitempty"`
 	// next: run a V2 gate's failed mechanical checks again at the same commit (a flaky failure)
 	Recheck bool `json:"recheck,omitempty"`
 	// landed: the push to the base branch a V1 run made itself, read by the CLI in its worktree
@@ -1948,6 +1952,110 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 	return e.keepAheadAsk(ctx, tx, r.ID, msg)
 }
 
+// chooseProject is the project finder's answer: it starts the run's orchestrator there, or queues it.
+func (e *Engine) chooseProject(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
+	if r.Status != FindingProject {
+		return "", conflict("The project is already chosen: %s.", orNone(r.Repo))
+	}
+	if r.Runtime == RuntimeContainer {
+		return e.containerProject(ctx, tx, r, m.Directory)
+	}
+	repo := strings.TrimSpace(m.Directory)
+	if repo == "none" {
+		repo = ""
+	} else {
+		repos, err := repositories(ctx, tx, r.Host)
+		if err != nil {
+			return "", err
+		}
+		if !contains(repos, repo) {
+			return "", bad("%q is not one of this host's repositories: %s, or none.", repo, strings.Join(repos, ", "))
+		}
+	}
+	if err := e.archiveFinder(ctx, tx, r); err != nil {
+		return "", err
+	}
+	// A disabled orchestrator subscription fails the run now, rather than queueing it.
+	var startErr error
+	terminal, err := e.startAttempt(ctx, tx, r, func(start pgx.Tx) error {
+		startErr = checkWorkflowProviders(ctx, start, r.Def, false)
+		return startErr
+	})
+	if err != nil {
+		return "", err
+	}
+	if terminal {
+		return fmt.Sprintf("This run failed: %s. Stop now: do nothing more for it.", startErr), nil
+	}
+	estimate, err := repositoryMemory(ctx, tx, r.Account, r.Host, r.WorkflowID, repo, true)
+	if err != nil {
+		return "", err
+	}
+	r.Repo, r.ProjectSelected, r.EstimatedMemory, r.EstimatedMemorySource = repo, true, estimate.Bytes, estimate.Source
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET repo=$2, project_selected=true, estimated_memory_bytes=$3, estimated_memory_source=$4 WHERE id=$1`,
+		r.ID, repo, estimate.Bytes, estimate.Source); err != nil {
+		return "", err
+	}
+	if err := e.recordProject(ctx, tx, r, repo); err != nil {
+		return "", err
+	}
+	// This run already holds a startup reservation. Replace it with the selected
+	// project's estimate; do not count the finder twice or lose its place in the queue.
+	// A run started by hand or with immediate priority went ahead of the queue and whatever
+	// the load: its orchestrator starts too, rather than waiting behind the queue it skipped.
+	// Its orchestrator, too, needs a host that can run its model.
+	why, err := catalogReason(ctx, tx, r.Host, r.Def.normalized().modelNeeds(r.Account, false))
+	if err != nil {
+		return "", err
+	}
+	rk, err := runQueueRankTx(ctx, tx, r.ID)
+	if err != nil {
+		return "", err
+	}
+	if rk.Tier > tierResumed {
+		rk = queueRank{Tier: tierResumed, Reason: PriorityReasonResumed}
+	}
+	admitReason := ""
+	switch {
+	case why != "": // queued, saying why
+	case !r.skipsQueue():
+		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate, rk.Tier)
+	default:
+		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate)
+		if why == "" {
+			admitReason = r.skipReason()
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	if why != "" {
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='queued', queue_reason=$2, queue_priority_reason=$4, pending_command=NULL,
+			start_retry_at=NULL, start_retry_queued=false, updated_at=$3 WHERE id=$1`, r.ID, why, e.Now(), rk.Reason); err != nil {
+			return "", err
+		}
+		return "Project selected. The orchestrator is queued. Stop now.", e.event(ctx, tx, r, "queued", nil, nil, why)
+	}
+	if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "project_selected", admitReason, rk.Reason); err != nil {
+		return "", err
+	}
+	terminal, err = e.startAttempt(ctx, tx, r, func(start pgx.Tx) error {
+		startErr = e.startOrchestrator(ctx, start, r, repo)
+		return startErr
+	})
+	if err != nil {
+		return "", err
+	}
+	var noModel *noModelError
+	if errors.As(startErr, &noModel) {
+		return "Project selected. The orchestrator is queued until its model group has an eligible model. Stop now.", nil
+	}
+	if terminal {
+		return fmt.Sprintf("This run failed: %s. Stop now: do nothing more for it.", startErr), nil
+	}
+	return fmt.Sprintf("Thanks: the project is %s. The orchestrator takes it from here. Stop now.", orNone(repo)), nil
+}
+
 // moveOnce is move, before keepAheadAsk.
 func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
 	// A label is independent of the run's lifecycle, so historical and in-flight runs
@@ -2050,106 +2158,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		return saved, e.event(ctx, tx, r, "status", nil, nil, text)
 	}
 	if m.Move == "project" {
-		if r.Status != FindingProject {
-			return "", conflict("The project is already chosen: %s.", orNone(r.Repo))
-		}
-		if r.Runtime == RuntimeContainer {
-			return e.containerProject(ctx, tx, r, m.Directory)
-		}
-		repo := strings.TrimSpace(m.Directory)
-		if repo == "none" {
-			repo = ""
-		} else {
-			repos, err := repositories(ctx, tx, r.Host)
-			if err != nil {
-				return "", err
-			}
-			if !contains(repos, repo) {
-				return "", bad("%q is not one of this host's repositories: %s, or none.", repo, strings.Join(repos, ", "))
-			}
-		}
-		if err := e.archiveFinder(ctx, tx, r); err != nil {
-			return "", err
-		}
-		// A disabled orchestrator subscription fails the run now, rather than queueing it.
-		var startErr error
-		terminal, err := e.startAttempt(ctx, tx, r, func(start pgx.Tx) error {
-			startErr = checkWorkflowProviders(ctx, start, r.Def, false)
-			return startErr
-		})
-		if err != nil {
-			return "", err
-		}
-		if terminal {
-			return fmt.Sprintf("This run failed: %s. Stop now: do nothing more for it.", startErr), nil
-		}
-		estimate, err := repositoryMemory(ctx, tx, r.Account, r.Host, r.WorkflowID, repo, true)
-		if err != nil {
-			return "", err
-		}
-		r.Repo, r.ProjectSelected, r.EstimatedMemory, r.EstimatedMemorySource = repo, true, estimate.Bytes, estimate.Source
-		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET repo=$2, project_selected=true, estimated_memory_bytes=$3, estimated_memory_source=$4 WHERE id=$1`,
-			r.ID, repo, estimate.Bytes, estimate.Source); err != nil {
-			return "", err
-		}
-		if err := e.recordProject(ctx, tx, r, repo); err != nil {
-			return "", err
-		}
-		// This run already holds a startup reservation. Replace it with the selected
-		// project's estimate; do not count the finder twice or lose its place in the queue.
-		// A run started by hand or with immediate priority went ahead of the queue and whatever
-		// the load: its orchestrator starts too, rather than waiting behind the queue it skipped.
-		// Its orchestrator, too, needs a host that can run its model.
-		why, err := catalogReason(ctx, tx, r.Host, r.Def.normalized().modelNeeds(r.Account, false))
-		if err != nil {
-			return "", err
-		}
-		rk, err := runQueueRankTx(ctx, tx, r.ID)
-		if err != nil {
-			return "", err
-		}
-		if rk.Tier > tierResumed {
-			rk = queueRank{Tier: tierResumed, Reason: PriorityReasonResumed}
-		}
-		admitReason := ""
-		switch {
-		case why != "": // queued, saying why
-		case !r.skipsQueue():
-			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate, rk.Tier)
-		default:
-			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate)
-			if why == "" {
-				admitReason = r.skipReason()
-			}
-		}
-		if err != nil {
-			return "", err
-		}
-		if why != "" {
-			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='queued', queue_reason=$2, queue_priority_reason=$4, pending_command=NULL,
-				start_retry_at=NULL, start_retry_queued=false, updated_at=$3 WHERE id=$1`, r.ID, why, e.Now(), rk.Reason); err != nil {
-				return "", err
-			}
-			return "Project selected. The orchestrator is queued. Stop now.", e.event(ctx, tx, r, "queued", nil, nil, why)
-		}
-		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "project_selected", admitReason, rk.Reason); err != nil {
-			return "", err
-		}
-		terminal, err = e.startAttempt(ctx, tx, r, func(start pgx.Tx) error {
-			startErr = e.startOrchestrator(ctx, start, r, repo)
-			return startErr
-		})
-		if err != nil {
-			return "", err
-		}
-		var noModel *noModelError
-		if errors.As(startErr, &noModel) {
-			return "Project selected. The orchestrator is queued until its model group has an eligible model. Stop now.", nil
-		}
-		if terminal {
-			return fmt.Sprintf("This run failed: %s. Stop now: do nothing more for it.", startErr), nil
-		}
-		return fmt.Sprintf("Thanks: the project is %s. The orchestrator takes it from here. Stop now.", orNone(repo)), nil
+		return e.chooseProject(ctx, tx, r, m)
 	}
 	switch r.Status {
 	case FindingProject, StartingOrchestrator:
@@ -2249,7 +2258,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	}
 	switch m.Move {
 	case "review":
-		return e.review(ctx, tx, r, m)
+		return e.reviewMove(ctx, tx, r, m)
 	case "land":
 		return e.land(ctx, tx, r, m)
 	case "claim":
@@ -2342,14 +2351,8 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			}
 			return "That was the last step: the run is finished. Archive any sub-agents you started outside this workspace, then end your turn. The workspace and its agents will be archived automatically.", set(Succeeded, r.Step, "")
 		}
-		if err := e.event(ctx, tx, r, m.Move, ptr(r.Step), ptr(r.Step+1), text); err != nil {
+		if err := e.leftStep(ctx, tx, r, m, text, reviewedEvent); err != nil {
 			return "", err
-		}
-		if reviewStale != "" {
-			// after the move, so a back from the gate finds it (staleReviewed)
-			if err := e.event(ctx, tx, r, "base_check", ptr(r.Step+1), nil, reviewedEvent); err != nil {
-				return "", err
-			}
 		}
 		if _, err := e.resolveModelWait(ctx, tx, r.ID, "moved"); err != nil {
 			return "", err

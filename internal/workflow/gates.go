@@ -43,6 +43,7 @@ type RunnerReport struct {
 	Head        string
 	Agents      []runner.RunAgent
 	HasAgents   bool
+	Review      *runner.ReviewProof // what the host saw of this second review's call; nil for nothing
 	Ahead       int
 	Uncommitted int
 	HasDelivery bool

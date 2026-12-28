@@ -79,6 +79,7 @@ type TrainResult struct {
 	Push          *runner.TrainPushReceipt `json:"push,omitempty"`
 	// Failure is a step that reached no verdict: time_limit (a rebuild or a check ran out of time) or
 	// no_verdict (triage could not tell which change fails). The server caps how often it repeats.
+	// line is a test or triage that never got its turn in the host's test line: it is asked again, uncounted.
 	Failure string `json:"failure,omitempty"`
 }
 
@@ -316,7 +317,8 @@ func DecodeTrainResult(raw []byte, id string, a TrainArgs) (TrainResult, error) 
 		return TrainResult{}, errTrain
 	}
 	if r.Failure != "" {
-		if r.Failure == "time_limit" && (a.Op == "assemble" || a.Op == "test") || r.Failure == "no_verdict" && a.Op == "triage" {
+		if r.Failure == "time_limit" && (a.Op == "assemble" || a.Op == "test") || r.Failure == "no_verdict" && a.Op == "triage" ||
+			r.Failure == "line" && (a.Op == "test" || a.Op == "triage") {
 			return r, nil
 		}
 		return TrainResult{}, errTrain

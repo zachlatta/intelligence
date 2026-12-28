@@ -145,6 +145,12 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string,
  VALUES($1,$2,$3,$4,$5,$6,'landing',$7,'waiting for train assembly')`, r.Account, r.ID, k.repo, r.Step, h.Item.Sha, e.Now(), h); err != nil {
 		return "", err
 	}
+	if runnerReportFrom(ctx).HasAgents {
+		// A second review of the release takes an agent that is none of those the run has now.
+		if err := recordStepAgents(ctx, tx, r); err != nil {
+			return "", err
+		}
+	}
 	return "Queued for the land service. Do not push.", e.event(ctx, tx, r, "land_requested", ptr(r.Step), nil, "Handed the signed change to the land service.")
 }
 

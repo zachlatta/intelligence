@@ -141,6 +141,9 @@ func (e *Engine) scheduleTrains(ctx context.Context, k queueRepo, a trainAuthori
 			if err := e.tellTrains(work, k, a); err != nil && work.Err() == nil {
 				log.Print("release messages deferred")
 			}
+			if err := e.askTrainReviews(work, k); err != nil && work.Err() == nil {
+				log.Print("release review requests deferred")
+			}
 		}) {
 			a.sampling.active.Delete(key)
 		}
@@ -330,6 +333,9 @@ func (e *Engine) sampleTrain(ctx context.Context, sub trainSubject, a trainAutho
 		return nil
 	})
 	if err != nil {
+		return ctx, err
+	}
+	if err := e.answerTrain(work, a, &v, questions); err != nil {
 		return ctx, err
 	}
 	var mu sync.Mutex

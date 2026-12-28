@@ -421,6 +421,9 @@ func (e *Engine) consumeCheck(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		if !evidence(ctx).fresh(e.Now()) {
 			return errNoObservation
 		}
+		if result.Failure == "line" {
+			return t.waitForLine(ctx, tx, e.Now())
+		}
 		return t.unjudged(ctx, tx, k, itemRuns(arg.Items), false, e.Now())
 	}
 	t.assembly = arg.Items

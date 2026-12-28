@@ -82,7 +82,7 @@ func (e *Engine) BindReleases(lifetime context.Context, s ReleaseSettings) error
 	case e.releasesBound():
 		return errors.New("releases are set up already")
 	}
-	var all []trainBinding
+	all := make([]trainBinding, 0, len(s.Hosts))
 	for _, h := range s.Hosts {
 		b := trainBinding{host: runner.TrainHost{Name: h.Name, Remote: s.Repo, Rules: s.Rules}, signer: h.Signer}
 		if slices.ContainsFunc(all, func(o trainBinding) bool { return o.host.Name == h.Name }) {

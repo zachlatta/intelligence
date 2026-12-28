@@ -218,6 +218,9 @@ func (t releaseTrain) retrying() bool {
 
 func (e *Engine) prepareTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority, t releaseTrain, send *string, job *trainCheck) error {
 	now := e.Now()
+	if a.signer != nil && t.waitsForLine(now) {
+		return nil
+	}
 	if a.signer != nil && t.retrying() {
 		if t.Until == nil || !now.Before(*t.Until) {
 			return e.timeUp(ctx, tx, k, a, t)
@@ -507,6 +510,9 @@ func (e *Engine) authorizeTrain(ctx context.Context, k queueRepo, a trainAuthori
 			return t.abort(ctx, tx, "base moved, assemble and test again", true, e.Now())
 		}
 		if items, err := e.recheckTrain(ctx, tx, k, a, t); err != nil || len(items) == 0 {
+			return err
+		}
+		if stand, err := e.reviewsStand(ctx, tx, a, t); err != nil || !stand {
 			return err
 		}
 		if !a.passed(ctx, t.Build.Train.Tip, "setup") {

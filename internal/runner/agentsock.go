@@ -405,6 +405,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var target string
 	var body io.Reader
 	var withRoot, stamp, withContainer bool
+	var move []byte // the body of a stamped move
 	switch {
 	case p.r.st.BotID != "":
 		// A bot turn's container: its own turn's commands and nothing else.
@@ -445,7 +446,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		target, body = r.URL.Path, bytes.NewReader(b)
 		if m[2] == "moves" {
-			stamp = movesStamped(b)
+			stamp, move = movesStamped(b), b
 		}
 		stamp = stamp || m[2] == "live-checks"
 		if m[2] == scheduleEndAction {
@@ -477,6 +478,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		req.Header.Set(ContainerHeader, container)
 	}
 	if stamp {
+		p.stampReview(r.Context(), req.Header, r.Header.Get("X-Paseo-Agent-Id"), move)
 		// What the run's HEAD, agents and undelivered work are, from the host, never from the agent:
 		// the server's gate attestations, reviewer checks and delivery check rest on them.
 		head, agentsVisible, agentsAll, held, roster := p.m.runnerReport(r.Context(), p.r)

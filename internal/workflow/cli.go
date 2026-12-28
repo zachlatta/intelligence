@@ -40,6 +40,9 @@ The agents of a workflow run move it with these, on the run's host:
                                        a V2 gate's reviewer records its verdict at the run's current commit; refused for the
                                        orchestrator and any agent that worked on a build step. At a land step (any run):
                                        the verdict of the review that land asked to run again
+  review    --run <id> --train <release id> --request <id> pass|fail --summary <text>
+                                       the verdict of the second review of this run's change that its release asked for, by a
+                                       fresh sub-agent whose first message has that request. The summary is on the command line, not in a file
   land      --run <id> [--test '<command>']
                                        at the land step, before any push. In a V1 run's worktree, with everything
                                        committed: fetches, rebases, makes sure the repository's checks passed, compares the result with
@@ -209,6 +212,12 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 			if m.Check, cerr = repoLandCheck(ctx, run, m.Test, getenv, stderr, client); cerr != nil {
 				fmt.Fprintf(stderr, "Not checked: %v\n", cerr)
 				return 1
+			}
+		}
+		if err == nil && m.Move == "next" && agentSock(getenv) == "" {
+			// The commit a V1 gate passed, for a release (release_evidence.go).
+			if head := cleanHead(ctx, getenv("PWD")); head != "" {
+				m.Change = &SignoffChange{Head: head}
 			}
 		}
 		body, _ = json.Marshal(m)
@@ -584,7 +593,12 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 	fs.StringVar(&m.ForStep, "for-step", "", "ask: a later step's id: ask now for what it needs; the run keeps running")
 	fs.BoolVar(&m.Recheck, "recheck", false, "next: run a V2 gate's failed checks again at the same commit")
 	fs.StringVar(&m.Solo, "solo", "", "ask at a sign-off step: why the change goes in a train of its own")
-	fs.BoolVar(&m.Train, "train", false, "land: hand this exact change to the train service")
+	if m.Move == "review" {
+		fs.StringVar(&m.TrainID, "train", "", "review: the release whose second review this is")
+		fs.StringVar(&m.Request, "request", "", "review: with --train, the request that asked for it")
+	} else {
+		fs.BoolVar(&m.Train, "train", false, "land: hand this exact change to the train service")
+	}
 	fs.StringVar(&m.Test, "test", "", "land: the test command of a repository that declares no checks")
 	landedRange := fs.String("range", "", "landed: <base>..<pushed commit>")
 	fs.StringVar(&m.By, "by", "", "landed: the run that landed this run's commits")
@@ -643,6 +657,11 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 		m.Verdict, err = one("a verdict: pass or fail")
 		if err == nil && m.Verdict != "pass" && m.Verdict != "fail" {
 			err = fmt.Errorf("review's verdict is pass or fail, not %q", m.Verdict)
+		}
+		named := false
+		fs.Visit(func(f *flag.Flag) { named = named || f.Name == "train" || f.Name == "request" })
+		if err == nil && named && (!uuidRe.MatchString(m.TrainID) || !uuidRe.MatchString(m.Request)) { // an empty one is no gate's review
+			err = errors.New("a release's second review needs --train and --request with their ids, as the message that asked for it has them")
 		}
 	case "ask", "steer":
 		if m.Move == "steer" && m.Into == "" {

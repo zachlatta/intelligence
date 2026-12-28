@@ -590,7 +590,8 @@ func (a *app) moveRun(w http.ResponseWriter, r *http.Request) {
 		r.Header.Values(runner.AgentsHeader),
 		r.Header.Values(runner.AgentsAllHeader),
 	)
-	rep := workflow.RunnerReport{Head: strings.TrimSpace(r.Header.Get(runner.HeadHeader)), Agents: agents, HasAgents: hasAgents}
+	rep := workflow.RunnerReport{Head: strings.TrimSpace(r.Header.Get(runner.HeadHeader)), Agents: agents, HasAgents: hasAgents,
+		Review: runner.DecodeReviewProof(r.Header.Values(runner.ReviewHeader))}
 	ahead, aerr := strconv.Atoi(strings.TrimSpace(r.Header.Get(runner.AheadHeader)))
 	uncommitted, uerr := strconv.Atoi(strings.TrimSpace(r.Header.Get(runner.UncommittedHeader)))
 	if aerr == nil && uerr == nil {

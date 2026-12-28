@@ -64,8 +64,7 @@ func (s *TrainService) ExecuteTrain(ctx context.Context, c Command, a TrainArgs)
 			return r, errTrain
 		}
 		p, err := h.Test(ctx, *a.Build)
-		if errors.Is(err, runner.ErrTrainTimedOut) {
-			r.Failure = "time_limit"
+		if r.Failure = checkFailure(err, "time_limit"); r.Failure != "" {
 			return r, nil
 		}
 		if err != nil {
@@ -85,8 +84,7 @@ func (s *TrainService) ExecuteTrain(ctx context.Context, c Command, a TrainArgs)
 			return nil
 		}
 		id, code, err := g.Triage(ctx, *a.Build, *a.Proof)
-		if errors.Is(err, runner.ErrTrainTimedOut) {
-			r.Failure = "no_verdict"
+		if r.Failure = checkFailure(err, "no_verdict"); r.Failure != "" {
 			return r, nil
 		}
 		if err != nil {
@@ -116,6 +114,18 @@ func (s *TrainService) ExecuteTrain(ctx context.Context, c Command, a TrainArgs)
 		return r, errTrain
 	}
 	return r, nil
+}
+
+// checkFailure is what a test or a triage that ended with err reports in place of a verdict: line when it
+// never got its turn, timedOut when a check ran out of time, "" for any other error or none.
+func checkFailure(err error, timedOut string) string {
+	switch {
+	case errors.Is(err, runner.ErrTrainLine):
+		return "line"
+	case errors.Is(err, runner.ErrTrainTimedOut):
+		return timedOut
+	}
+	return ""
 }
 
 func (s *TrainService) inspect(ctx context.Context, h *runner.GitHubTrain, i TrainInspection) TrainObservation {

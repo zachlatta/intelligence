@@ -125,6 +125,12 @@ func (e *Engine) observeTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	if onlineErr != nil {
 		return onlineErr
 	}
+	// Another version in deployment ends the time this one was there, whatever else is not known now.
+	if s := v.answers["post:health:"+b.Rules.Health]; s.Result != "pass" {
+		if err := t.noteHealth(ctx, tx, s, now); err != nil {
+			return err
+		}
+	}
 	unknown := func() error {
 		_, err := tx.Exec(ctx, "UPDATE repo_merge_trains SET watch_since=NULL WHERE id=$1", t.ID)
 		return err
@@ -236,6 +242,9 @@ func (e *Engine) observeTrain(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		}
 	}
 	if _, err := tx.Exec(ctx, "UPDATE repo_merge_trains SET release_samples=$2,watch_last=$3 WHERE id=$1", t.ID, samples, now); err != nil {
+		return err
+	}
+	if err := t.noteHealth(ctx, tx, samples["health:"+b.Rules.Health], now); err != nil {
 		return err
 	}
 	if failure != "" {
