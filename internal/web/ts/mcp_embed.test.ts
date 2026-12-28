@@ -42,6 +42,86 @@ function pendingEmbedHTML(withSecret = false): string {
 }
 
 describe("mcp_embed.ts", () => {
+  for (const [kind, form, label, field] of [
+    ["signoff", "reply-form", "reply", '<textarea name="text"></textarea>'],
+    ["signoff", "reply-form", "focused reply", '<textarea name="text"></textarea>'],
+    ["signoff", "decide-form", "without secrets", '<input id="without-secrets" type="checkbox" name="withoutSecrets">'],
+    ["signoff", "approve-form", "password", '<input type="password" name="password">'],
+    ["proposal", "reject-form", "decline reason", '<input id="reject-reason" name="reason">'],
+    ["proposal", "approve-form", "optional secret", '<input type="password" name="secret:garden">'],
+    ["agent_token", "decide-form", "note", '<input name="note">'],
+    ["agent_token", "decide-form", "duration", '<select name="ttl"><option>Default</option><option>Short</option></select>'],
+  ] as const) {
+    test("expiry keeps the panel in place after editing the " + label, async () => {
+      dom = installDom({
+        html: `<body><div id="embed" data-bots data-kind="${kind}" data-version="same" data-token="b1.demo">
+          <p id="err" role="alert"></p>
+          <form id="${form}" method="dialog" data-post="/embed/form/decision">
+            ${field}<button type="submit" name="once" disabled>Send</button>
+          </form></div></body>`,
+      });
+      Object.defineProperty(window.location, "ancestorOrigins", { value: ["null", window.location.origin] });
+      let navigated = false;
+      Object.defineProperty(window.location, "replace", { value: () => { navigated = true; } });
+      const messages: string[] = [];
+      Object.defineProperty(window, "parent", { value: { postMessage: (msg: { type: string }) => messages.push(msg.type) } });
+      loadTSModule("mcp_embed.ts");
+      await tick(410);
+      const submit = document.querySelector("button")!;
+      expect(submit.disabled).toBe(false);
+      const input = document.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input,textarea,select")!;
+      input.focus();
+      if (input instanceof HTMLInputElement && input.type === "checkbox") input.checked = true;
+      else input.value = input instanceof HTMLSelectElement ? "Short" : "Water the garden";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      if (label !== "focused reply") input.blur();
+      await tick();
+      const now = Date.now;
+      Date.now = () => now() + 13 * 60_000;
+      document.dispatchEvent(new Event("visibilitychange"));
+      const notice = document.querySelector<HTMLElement>("[role=alert]")!;
+      expect(notice.hidden).toBe(false);
+      expect(notice.textContent).toMatch(/expired.*password.*secret.*cleared.*copy.*reload/i);
+      input.blur();
+      await tick();
+      expect(navigated).toBe(false);
+      expect(messages).not.toContain("intelligence:embed-renewing");
+      expect(messages).not.toContain("intelligence:embed-unavailable");
+      expect(input.isConnected).toBe(true);
+      if (input instanceof HTMLInputElement && input.type === "checkbox") expect(input.checked).toBe(true);
+      else if (input.type === "password") expect(input.value).toBe("");
+      else expect(input.value).toBe(input instanceof HTMLSelectElement ? "Short" : "Water the garden");
+      Date.now = now;
+      expect(submit.disabled).toBe(true);
+      expect(document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))).toBe(false);
+    });
+  }
+
+  for (const version of ["same", "edited"]) {
+    test("permission choices on renewal with the " + version + " version", async () => {
+      dom = installDom({
+        url: "https://intelligence.test/embed/agent-tokens/" + PROPOSAL_ID + "?renew=1#version=same&actions=approve",
+        html: `<body><div id="embed" data-bots data-kind="agent_token" data-version="${version}">
+          <form id="decide-form" method="dialog" data-post="/embed/form/agent-tokens/request/deny">
+            <input type="checkbox" name="actions" value="approve" checked>
+            <input type="checkbox" name="actions" value="deny" checked>
+            <button name="once" disabled>Approve</button>
+          </form></div></body>`,
+      });
+      Object.defineProperty(window.location, "ancestorOrigins", { value: ["null", window.location.origin] });
+      const posted: unknown[] = [];
+      Object.defineProperty(window, "parent", { value: { postMessage: (msg: unknown) => posted.push(msg) } });
+      loadTSModule("mcp_embed.ts");
+      if (version === "same") {
+        expect(document.querySelector<HTMLInputElement>("[value=approve]")?.checked).toBe(true);
+        expect(document.querySelector<HTMLInputElement>("[value=deny]")?.checked).toBe(false);
+      } else {
+        expect(document.querySelector("form")?.method).toBe("dialog");
+        expect(posted).toContainEqual({ type: "intelligence:embed-unavailable", reason: "review" });
+      }
+    });
+  }
+
   test("single-click Approve submits immediately with presigned token and optional secrets (no cookies)", async () => {
     dom = installDom({
       url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}?token=${EMBED_TOKEN}`,

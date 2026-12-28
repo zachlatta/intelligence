@@ -203,6 +203,7 @@ func sameThread(a, b commsThread) bool {
 			cards := slices.Clone(t.Messages[i].Cards)
 			for j := range cards {
 				cards[j].StructuredContent = nil
+				cards[j].Meta = nil
 			}
 			t.Messages[i].Cards = cards
 		}

@@ -12,6 +12,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"reflect"
 	"regexp"
 	"slices"
@@ -1334,6 +1335,16 @@ func cardFingerprint(cards []botStreamCard) string {
 		b.WriteString(c.ID)
 		b.WriteByte(':')
 		b.WriteString(c.ResourceURI)
+		// The path distinguishes a single request from a group. Only the
+		// group's version changes with its members. Ignore token rotation.
+		if address := c.Meta["intelligence/review"]["embedURL"]; address != "" {
+			if u, err := url.Parse(address); err == nil {
+				b.WriteByte(':')
+				b.WriteString(u.Path)
+				b.WriteByte(':')
+				b.WriteString(u.Query().Get("version"))
+			}
+		}
 		b.WriteByte(';')
 	}
 	return b.String()
@@ -1396,12 +1407,15 @@ func (s *botPageStreamer) refreshCards(first bool) error {
 	for _, id := range msgIDs {
 		cards := cardsByMsg[id]
 		fp := cardFingerprint(cards)
-		if fp == "" || s.cardKeys[id] == fp {
+		if s.cardKeys[id] == fp {
 			continue
 		}
 		s.cardKeys[id] = fp
 		if first && !s.allCards {
 			continue // initial load already rendered these cards on the page
+		}
+		if cards == nil {
+			cards = []botStreamCard{}
 		}
 		if err := s.send("cards", "", botStreamMessageCards{MessageID: id, Cards: cards}); err != nil {
 			return err

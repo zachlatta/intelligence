@@ -961,3 +961,54 @@ func TestBotChatGroupBrowser(t *testing.T) {
 		})
 	}
 }
+
+func TestBotsLiveReviewBrowser(t *testing.T) {
+	t.Parallel()
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	for _, mode := range []string{"movement", "edit", "renew", "press", "password", "removed"} {
+		t.Run(mode, func(t *testing.T) {
+			s := cardServer(t)
+			var first, other webtest.WaitingCard
+			switch mode {
+			case "movement":
+				other = s.Card(t, "workflow_change", "short", "")
+				first = s.Card(t, "workflow_change", "short", "")
+			case "edit":
+				first = s.Card(t, "run", "short", "")
+			case "renew", "press":
+				ids := s.BotGroup(t)
+				first, other = webtest.WaitingCard{Kind: "bot_change", ID: ids[0]}, webtest.WaitingCard{Kind: "bot_change", ID: ids[1]}
+			case "password":
+				first = s.Card(t, "signoff", "short", "")
+			case "removed":
+				first = s.Card(t, "schedule", "short", "")
+			}
+			s.Show(t, s.Bot(t, "inbox", "Reviews requests."), []webtest.WaitingCard{first})
+			skipped, out, err := runner.Run(t.Context(), filepath.Join("testdata", "bot_panel_session_browser.py"), s.BaseURL, "someone", webtest.Password, first.ID, other.ID, mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if skipped {
+				t.Skip(out)
+			}
+			for line := range strings.Lines(out) {
+				if !strings.Contains(line, "token=") {
+					t.Log(strings.TrimSpace(line))
+				}
+			}
+			want := map[string]string{"movement": "applied", "edit": "applied", "renew": "pending", "press": "pending", "password": "ask", "removed": "deleted"}
+			if got := s.Decided(t, first); got != want[mode] {
+				t.Fatalf("first request is %s, want %s", got, want[mode])
+			}
+			if other.ID != "" {
+				expected := "applied"
+				if mode == "movement" {
+					expected = "pending"
+				}
+				if got := s.Decided(t, other); got != expected {
+					t.Fatalf("second request is %s, want %s", got, expected)
+				}
+			}
+		})
+	}
+}

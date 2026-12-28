@@ -6,7 +6,7 @@ import type { BotRosterRow } from "../api/types.gen";
 import { McpApp } from "./message";
 import { Engine } from "./engine";
 import { useShownCards, WeeklyClosures } from "./history";
-import { cardURL, foldNeeds, needLists, NEEDS_SHOWN, previewOf, previewQuery, waited, type Need, type Preview } from "./needs";
+import { cardURL, foldNeeds, needLists, NEEDS_SHOWN, rowKey, previewOf, previewQuery, waited, type Need, type Preview } from "./needs";
 import { BASE, parseRoute } from "./router";
 import { AnswerButton, cx, Icon, Link, Time, useApp, useEngine } from "./ui";
 
@@ -73,8 +73,19 @@ export function NeedsYou(): ReactNode {
   const moved = useRef(0);
   const first = useRef(true);
   useLayoutEffect(() => {
-    if (first.current) first.current = false;
-    else moved.current = performance.now();
+    if (first.current) {
+      first.current = false;
+      return;
+    }
+    moved.current = performance.now();
+    const list = section.current;
+    if (!list) return;
+    list.dataset.moving = "";
+    const timer = setTimeout(() => delete list.dataset.moving, MOVED_MS);
+    return () => {
+      clearTimeout(timer);
+      delete list.dataset.moving;
+    };
   }, [order]);
   const steady = (): boolean => performance.now() - moved.current >= MOVED_MS;
   // an older row is in its own list, which stays while it is used
@@ -95,7 +106,7 @@ export function NeedsYou(): ReactNode {
   };
   const rows = (list: Need[]): ReactNode => (
     <ul className="flex flex-col gap-1.5">
-      {list.map((n) => <NeedRow key={n.key} need={n} now={now} bot={roster.find((b) => b.id === n.botId)} steady={steady} use={use(n)} />)}
+      {list.map((n) => <NeedRow key={rowKey(n)} need={n} now={now} bot={roster.find((b) => b.id === n.botId)} steady={steady} use={use(n)} />)}
     </ul>
   );
   const count = lists.recent.length;
@@ -223,11 +234,13 @@ function MoreWaiting({ count }: { count: number }): ReactNode {
 }
 
 function Review({ need, saved, onUse }: { need: Need; saved: boolean; onUse?: (active: boolean) => void }): ReactNode {
+  const previous = useRef(need.revision);
+  useLayoutEffect(() => { previous.current = need.revision; }, [need.revision]);
   if (!need.card) return <><span data-ask>{need.text}</span><a data-review href={cardURL(need)} className={quietPill}>Open</a></>;
   return (
     <>
       {need.passReason && <p data-pass-reason className="m-0 px-3 pt-2 text-[12.5px] leading-snug text-fg-2 wrap-anywhere"><strong className="font-semibold text-fg">Passed to you:</strong> {need.passReason}</p>}
-      <McpApp onUse={onUse} key={need.card.id} saved={saved} card={need.card} />
+      <McpApp onUse={onUse} edited={previous.current !== need.revision} key={need.card.id + ":" + need.revision} saved={saved} card={need.card} />
     </>
   );
 }

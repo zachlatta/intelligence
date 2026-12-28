@@ -3,9 +3,8 @@
 // App card.
 //
 // An agent token request's panel (/embed/agent-tokens/{id}, data-kind="agent_token") decides only by
-// its native form post (no password, like the other panels): this script never reads that form's
-// fields and never submits it, it only stops a second submission and tells the card a decision was
-// made. A run's sign-off panel (/embed/signoffs/{run}, data-kind="signoff") is the same: its
+// its native form post. Only its permission checkboxes are copied to a renewed panel.
+// A run's sign-off panel (/embed/signoffs/{run}, data-kind="signoff") is the same: its
 // forms carry the owner's password and the secrets the ask asks for, and this script never reads
 // those: it only shows or masks a secret's field and turns the fields off for an answer without them.
 //
@@ -89,6 +88,19 @@ const RENEW_MS = 12 * 60 * 1000;
 function init(): void {
   if (!rootEl) return;
   formatLocalTimes();
+  // Only these checkboxes can cross a renewal. The GET must verify the same
+  // request before any choices are applied or the forms are unlocked.
+  const transferable = 'input[type=checkbox]:is([name=selected],[name=actions],[name=workflows])';
+  const choices = rootEl.querySelectorAll<HTMLInputElement>(transferable);
+  const version = rootEl.dataset.version || rootEl.dataset.revision;
+  const previous = new URLSearchParams(window.location.hash.slice(1));
+  const reviewAgain = (): void => postToParent({ type: "intelligence:embed-unavailable", reason: "review" });
+  if (new URLSearchParams(window.location.search).has("renew")) {
+    if (!inBots || locked || !version || previous.get("version") !== version || !rootEl.querySelector("button[name=once]")) {
+      return reviewAgain();
+    }
+    choices.forEach((box) => { box.checked = previous.getAll(box.name).includes(box.value); });
+  }
   if (locked) {
     document.addEventListener("submit", (ev) => {
       ev.preventDefault();
@@ -102,7 +114,6 @@ function init(): void {
         return;
       }
       // Only apply the previous choices to the group this GET verified.
-      const previous = new URLSearchParams(window.location.hash.slice(1));
       const error = document.getElementById("group-error");
       if (error && previous.has("error")) {
         error.textContent = previous.get("error");
@@ -167,18 +178,24 @@ function init(): void {
     return;
   }
 
+  // Count from navigation, before the server minted proof. Stop accepting
+  // submissions at the renewal deadline even if a background timer was delayed.
+  const timed = inBots && !locked && !!rootEl.querySelector("button[name=once]");
+  let expired = false;
+  const due = (): boolean => timed && (expired || Date.now() - performance.timeOrigin >= RENEW_MS || performance.now() >= RENEW_MS);
   // A press begun before this layout settled must not decide a request.
   const changed = new URLSearchParams(window.location.search).has("changed");
   let settling = true;
   setButtonsDisabled(true);
   window.setTimeout(() => {
     settling = false;
-    if (!submitting) setButtonsDisabled(false);
+    if (!submitting && !due()) setButtonsDisabled(false);
   }, changed ? 1500 : 400);
   let pressing = false;
+  const interacting = (): boolean => pressing || !!document.activeElement?.matches("input:not([type=checkbox]),textarea,select");
   const activity = (): void => postToParent({
     type: "intelligence:embed-activity",
-    busy: pressing || submitting || !!document.activeElement?.matches("input,textarea,select"),
+    busy: interacting() || submitting,
   });
   window.addEventListener("pointerdown", () => { pressing = true; activity(); }, true);
   for (const name of ["pointerup", "pointercancel", "blur"]) {
@@ -188,8 +205,9 @@ function init(): void {
   window.addEventListener("focusout", () => setTimeout(activity, 0));
   activity();
   function clearSecrets(): void {
-    document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-secret-name], [name^="secret:"], [name=password]').forEach((input) => {
+    document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input[type=password], [data-secret-name], [name^="secret:"], [name=password]').forEach((input) => {
       input.value = "";
+      if (expired) input.disabled = true;
     });
   }
   document.querySelectorAll<HTMLButtonElement>("[data-confirm]").forEach((button) => {
@@ -201,7 +219,7 @@ function init(): void {
       button.disabled = true;
       window.setTimeout(() => {
         button.dataset.confirmed = "yes";
-        if (!submitting) button.disabled = false;
+        if (!submitting && !due()) button.disabled = false;
       }, 400);
       reportHeight();
     });
@@ -211,7 +229,7 @@ function init(): void {
   });
   function guardNativeSubmit(ev: SubmitEvent): boolean {
     const confirm = (ev.currentTarget as HTMLFormElement).querySelector<HTMLButtonElement>("[data-confirm]");
-    if (submitting || settling || (confirm && (ev.submitter !== confirm || confirm.dataset.confirmed !== "yes"))) {
+    if (submitting || settling || due() || (confirm && (ev.submitter !== confirm || confirm.dataset.confirmed !== "yes"))) {
       ev.preventDefault();
       return false;
     }
@@ -221,19 +239,45 @@ function init(): void {
     return true;
   }
 
-  if (inBots && !locked && document.querySelector("button[name=once]")) {
-    let typed = false;
-    const loaded = Date.now();
-    document.addEventListener("input", () => { typed = true; });
+  if (timed) {
+    let renewing = false;
+    let edited = false;
     const renew = (): void => {
-      if (typed || pressing || submitting || Date.now() - loaded < RENEW_MS) return;
+      if (expired || renewing || submitting || !due()) return;
+      setButtonsDisabled(true);
+      // Keep the document, including a focused draft, available for copying.
+      if (edited) {
+        expired = true;
+        clearSecrets();
+        setError("This form expired. Passwords and secrets were cleared. Copy any text you want to keep, then reload the page to review again.");
+        return;
+      }
+      if (interacting()) return;
+      renewing = true;
+      clearSecrets();
       const u = new URL(window.location.href);
-      if (u.pathname.startsWith("/embed/form/")) return postToParent({ type: "intelligence:embed-changed" });
+      if (!version || u.pathname.startsWith("/embed/form/")) return reviewAgain();
+      const saved = new URLSearchParams({ version });
+      choices.forEach((box) => { if (box.checked) saved.append(box.name, box.value); });
+      u.hash = saved.toString();
+      // Changing the fragment alone would leave the old document in place.
+      u.searchParams.set("renew", String(Date.now()));
       for (const k of ["decided", "err", "changed"]) u.searchParams.delete(k);
+      rootEl.inert = true;
+      postToParent({ type: "intelligence:embed-renewing" });
       window.location.replace(u.toString());
     };
-    window.setTimeout(renew, RENEW_MS);
+    document.addEventListener("input", (ev) => {
+      if (ev.target instanceof Element && !ev.target.matches(transferable)) {
+        edited = true;
+        renew();
+      }
+    });
+    window.setTimeout(renew, Math.max(0, Math.ceil(RENEW_MS - performance.now())));
     document.addEventListener("visibilitychange", renew);
+    for (const name of ["pointerup", "pointercancel", "blur", "focusout"]) {
+      window.addEventListener(name, () => setTimeout(renew, 0));
+    }
   }
 
   // Accept ONLY validated light/dark theme hints from the outer card; never actions.

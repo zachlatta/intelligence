@@ -117,6 +117,7 @@ export interface MCPAppHostOptions {
   openLink?: (url: string) => void;
   confirmOpenLink?: (url: string) => boolean;
   renew?: () => void;
+  edited?: boolean;
   onUse?: (active: boolean) => void;
   onDecision?: (outcome: "confirm" | "reject", key: string) => void;
   window?: Window;
@@ -241,6 +242,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
         isError: false,
         structuredContent: sc,
         _meta: current._meta,
+        ...(firstParty && opts.edited ? { edited: true } : {}),
         content: [{ type: "text", text: JSON.stringify(sc) }],
       },
     });

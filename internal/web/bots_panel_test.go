@@ -705,3 +705,82 @@ func TestBotCardGroupUndo(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewTopicKeepalive(t *testing.T) {
+	t.Parallel()
+	topic := func(token string) commsThread {
+		c := botStreamCard{ID: "garden"}
+		c.setReviewAddress("/embed/workflow-proposals/garden?token=" + token)
+		return commsThread{Messages: []commsMessage{{Cards: []botStreamCard{c}}}}
+	}
+	a, b := topic("first"), topic("second")
+	if !sameThread(a, b) {
+		t.Error("an idle wake would resend the topic")
+	}
+	if a.Messages[0].Cards[0].Meta == nil {
+		t.Error("comparison changed the delivered card")
+	}
+	b.Messages[0].Cards[0].ID = "other"
+	if sameThread(a, b) {
+		t.Error("missed a different card")
+	}
+}
+
+func TestReviewStreamChanges(t *testing.T) {
+	t.Parallel()
+	c := botStreamCard{ID: "garden"}
+	c.setReviewAddress("/embed/bot-groups/garden?token=first&version=one")
+	key := cardFingerprint([]botStreamCard{c})
+	c.setReviewAddress("/embed/bot-groups/garden?token=second&version=one")
+	if cardFingerprint([]botStreamCard{c}) != key {
+		t.Error("token rotation alone changed the card")
+	}
+	s := waitingCardServer(t)
+	team := s.Bot(t, "team", "Reviews changes.")
+	for _, slug := range []string{"fern", "maple", "clover"} {
+		s.Bot(t, slug, "Waters the beds.")
+	}
+	lead := s.ChangeRole(t, "fern")
+	schedule := s.ScheduleOf(t)
+	s.Show(t, team, []webtest.WaitingCard{{Kind: "bot_change", ID: lead}, {Kind: "schedule", ID: schedule}})
+	ts := s.Handler.(*testServer)
+	r := httptest.NewRequest("GET", "/api/bots/team/stream", nil)
+	r.AddCookie(ts.cookie)
+	v, ok := ts.srv.signedIn(httptest.NewRecorder(), r)
+	if !ok {
+		t.Fatal("missing session")
+	}
+	rec := httptest.NewRecorder()
+	stream := botPageStreamer{
+		a: ts.srv, ctx: t.Context(), r: r, v: v, w: rec, flusher: rec, ref: botRef{Thread: team.DefaultThreadID},
+		cursor: &streamCursor{eventID: 1 << 60}, cardKeys: map[int64]string{},
+	}
+	refresh := func(count int, contains string) {
+		t.Helper()
+		rec.Body.Reset()
+		if err := stream.refreshCards(false); err != nil {
+			t.Fatal(err)
+		}
+		body := rec.Body.String()
+		if strings.Count(body, "event: cards") != count || !strings.Contains(body, contains) {
+			t.Errorf("want %d card events including %q, got %d", count, contains, strings.Count(body, "event: cards"))
+		}
+	}
+	refresh(2, "/embed/workflow-proposals/")
+	second := s.ChangeRole(t, "maple")
+	refresh(1, "/embed/bot-groups/")
+	s.ChangeRole(t, "clover")
+	refresh(1, "/embed/bot-groups/")
+	refresh(0, "")
+	_, form := s.reviewPanel(t, "bot-groups", lead)
+	form.Set("selected", second)
+	s.submitPanel(t, "bot-groups", lead, "approve", form, 303)
+	refresh(1, "/embed/bot-groups/")
+	if s.Decided(t, webtest.WaitingCard{ID: lead}) != "pending" || s.Decided(t, webtest.WaitingCard{ID: second}) != "applied" {
+		t.Error("only the checked member should change")
+	}
+	_, form = s.reviewPanel(t, "workflow-schedules", schedule)
+	s.submitPanel(t, "workflow-schedules", schedule, "delete", form, 303)
+	refresh(1, `"cards":[]`)
+	refresh(0, "")
+}

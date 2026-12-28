@@ -24,6 +24,12 @@ function sqlResult(row: Record<string, unknown>): unknown {
   };
 }
 
+function delayedRead() {
+  let resolve!: (value: unknown) => void;
+  const promise = new Promise<unknown>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 interface Host {
   sent: Msg[];
   queries: string[];
@@ -76,6 +82,10 @@ function start(
         const sql = String((msg.params?.arguments as Record<string, unknown>)?.query ?? "");
         h.queries.push(sql);
         result = h.answer(sql);
+        if (result instanceof Promise) {
+          void result.then((value: unknown) => h.deliver({ jsonrpc: "2.0", id: msg.id, result: value }));
+          return;
+        }
       } else if (onMethod) {
         const custom = onMethod(msg.method, msg.params ?? {});
         if (custom?.error) error = custom.error;
@@ -934,6 +944,84 @@ describe("mcp review app", () => {
       expect(document.querySelector("iframe.embed-frame")?.getAttribute("src")).toContain("token=b1.demo");
     });
 
+    test("only the newest read can publish a revision, its panel and its next poll", async () => {
+      let revision = 1;
+      const late = delayedRead();
+      const row = (rev: number) => sqlResult({
+        id: PROPOSAL, operation: "run", input: "Plan number " + rev, revision: rev, effective_status: "pending",
+      });
+      const h = start((sql) => {
+        if (sql.includes("workflow_prefills WHERE")) return { structuredContent: { columns: [], rows: [] } };
+        if (revision === 2 && sql.includes("proposal-details")) return late.promise;
+        return row(revision);
+      }, ORIGIN, {}, chatHost);
+      const result = { jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: {
+        id: PROPOSAL, approvalURL: ORIGIN + "/workflow-proposals/" + PROPOSAL,
+        embedURL: ORIGIN + "/embed/workflow-proposals/" + PROPOSAL + "?token=b1.demo",
+      } } };
+      await settle();
+      h.deliver(result);
+      await settle();
+      revision = 2;
+      click("refresh");
+      await settle();
+      expect(h.queries.at(-1)).toContain("proposal-details");
+      revision = 3;
+      click("refresh");
+      await settle();
+      const frame = document.querySelector<HTMLIFrameElement>("iframe.embed-frame")!;
+      for (const data of [{ type: "intelligence:embed-ready", revision }, { type: "intelligence:embed-height", height: 80 }]) {
+        env!.window.dispatchEvent(new MessageEvent("message", { origin: ORIGIN, source: frame.contentWindow, data }) as never);
+      }
+      expect(frame.classList.contains("pending")).toBe(false);
+      const before = h.queries.length;
+      const timer = globalThis.setTimeout;
+      let polls = 0;
+      globalThis.setTimeout = ((fn: () => void, delay: number) => {
+        if (delay === 3000) polls++;
+        return timer(fn, delay);
+      }) as typeof setTimeout;
+      late.resolve(row(2));
+      await settle();
+      expect(text()).toContain("Plan number 3");
+      expect(text()).not.toContain("Plan number 2");
+      expect(h.queries.length).toBe(before);
+      expect(polls).toBe(0);
+      expect(frame.isConnected).toBe(true);
+      // A full read of the same address can also find an edit.
+      revision = 4;
+      h.deliver(result);
+      await settle();
+      expect(text()).toContain("Plan number 4");
+      expect(frame.isConnected).toBe(false);
+      expect(document.querySelector("iframe.embed-frame.pending")).not.toBeNull();
+    });
+
+    test("a missing schedule ends the review, a failed refresh does not", async () => {
+      let result = sqlResult({ id: SCHEDULE, status: "pending_approval", name: "Garden", version_us: "1" });
+      const h = start(() => result, ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: {
+        id: SCHEDULE, scheduleURL: ORIGIN + "/schedules/" + SCHEDULE,
+        embedURL: ORIGIN + "/embed/workflow-schedules/" + SCHEDULE + "?token=b1.demo",
+      } } });
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      result = { isError: true };
+      click("refresh");
+      await settle();
+      expect(text()).not.toContain("Deleted");
+      result = { structuredContent: { columns: [], rows: [] } };
+      click("refresh");
+      await settle();
+      expect(text()).toContain("Deleted");
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      const calls = h.queries.length;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await settle();
+      expect(h.queries.length).toBe(calls);
+    });
+
     test("M1/M3/M4: embed-ready revision mismatch reloads the request and its panel; unchanged poll preserves DOM; viewportHeight sets --whole-max-h", async () => {
       const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;
       let rev = 1;
@@ -1511,6 +1599,50 @@ describe("mcp review app", () => {
       return clone.textContent ?? "";
     };
     const button = (name: string): HTMLButtonElement | undefined => [...document.querySelectorAll("button")].find((b) => b.textContent === name);
+    test("a sibling joins before the first details read returns", async () => {
+      const late = delayedRead();
+      const members = [member(PROPOSAL, "Fern"), member(MAPLE, "Maple")];
+      const h = start((sql) => sql.includes("proposal-details") ? late.promise : { structuredContent: { columns: [], rows: [] } }, ORIGIN, {}, chatHost);
+      const deliver = (path: string) => h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: {
+        _meta: { "intelligence/review": { embedURL: ORIGIN + "/embed/" + path + "/" + PROPOSAL + "?token=b1.demo" } },
+        structuredContent: { id: PROPOSAL, approvalURL: ORIGIN + "/workflow-proposals/" + PROPOSAL },
+      } });
+      await settle();
+      deliver("workflow-proposals");
+      await settle();
+      late.resolve(sqlResult(request({ group_members: members })));
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(h.sent.filter((m) => m.params?.renew)).toHaveLength(1);
+      deliver("bot-groups");
+      await settle();
+      expect(document.querySelectorAll(".group-bot-row")).toHaveLength(2);
+      const frame = document.querySelector<HTMLIFrameElement>("iframe.embed-frame")!;
+      expect(frame.src).toContain("/bot-groups/");
+      for (const data of [{ type: "intelligence:embed-ready", members: members.map((m) => m.proposalId + ":1") }, { type: "intelligence:embed-height", height: 80 }]) {
+        env!.window.dispatchEvent(new MessageEvent("message", { origin: ORIGIN, source: frame.contentWindow, data }) as never);
+      }
+      expect(frame.classList.contains("pending")).toBe(false);
+    });
+
+    test("a full read that changes a sibling revision retires the ready group panel", async () => {
+      let revision = 1;
+      await show(() => request({ group_members: [member(PROPOSAL, "Fern"), member(MAPLE, "Maple", { revision })] }));
+      const frame = document.querySelector<HTMLIFrameElement>("iframe.embed-frame")!;
+      env!.window.dispatchEvent(new MessageEvent("message", {
+        origin: ORIGIN, source: frame.contentWindow,
+        data: { type: "intelligence:embed-ready", members: [PROPOSAL + ":1", MAPLE + ":1"] },
+      }) as never);
+      revision++;
+      host!.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: {
+        _meta: { "intelligence/review": { embedURL: ORIGIN + "/embed/bot-groups/" + PROPOSAL + "?token=b1.demo" } },
+        structuredContent: { id: PROPOSAL, approvalURL: ORIGIN + "/workflow-proposals/" + PROPOSAL },
+      } });
+      await settle();
+      expect(frame.isConnected).toBe(false);
+      expect(host!.sent.filter((m) => m.params?.renew)).toHaveLength(1);
+    });
+
     test("a group has one signed panel and the card has no decision buttons", async () => {
       await show(() => request());
       expect(document.querySelector("iframe.embed-frame")?.getAttribute("src")).toContain("/embed/bot-groups/");

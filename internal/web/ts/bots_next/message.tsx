@@ -94,7 +94,7 @@ function dress(n: ChildNode): ChildNode {
  * knows nothing of the copy's. A live card that a saved copy shows again for a while (Engine.jumpToLatest)
  * is only held meanwhile: its frame, and what was typed in it, stay.
  */
-export const McpApp = memo(function McpApp({ card, saved, onUse }: { card: BotStreamCard; onUse?: (active: boolean) => void; saved: boolean }): ReactNode {
+export const McpApp = memo(function McpApp({ card, saved, onUse, edited = false }: { edited?: boolean; card: BotStreamCard; onUse?: (active: boolean) => void; saved: boolean }): ReactNode {
   const engine = useEngine();
   const ref = useRef<HTMLDivElement>(null);
   const useRefCallback = useRef(onUse);
@@ -108,6 +108,7 @@ export const McpApp = memo(function McpApp({ card, saved, onUse }: { card: BotSt
   const fromCopy = copy.current;
   useLayoutEffect(() => {
     const app = mountMCPAppCard(cardRef.current, {
+      edited,
       renew: () => engine.reconnect(),
       onUse: (active) => useRefCallback.current?.(active),
       onDecision: (outcome, key) => { engine.haptics.once(key, outcome); },

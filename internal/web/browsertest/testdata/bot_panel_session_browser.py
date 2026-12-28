@@ -125,6 +125,140 @@ def group_decision(page, mode, first, second):
     print("undo=" + second)
 
 
+def live_review(page, mode, first, second):
+    posts = []
+    page.on("request", lambda r: posts.append(r.method) if r.method == "POST" and "/embed/form/" in r.url else None)
+    page.set_default_timeout(10000)
+
+    def chat(tab):
+        tab.goto(base_url + "/bots/inbox", wait_until="domcontentloaded")
+        app = tab.frame_locator("[data-chat] iframe.mcp-app-frame").first
+        panel = app.frame_locator("iframe.embed-frame")
+        expect(panel.locator("[data-action=approve]")).to_be_enabled()
+        return app, panel
+
+    if mode in ("movement", "edit"):
+        # Let the roster deliver an edit before the card polls.
+        page.add_init_script("""
+            if (location.pathname === "/api/bots/mcp/resource") {
+                const timer = window.setTimeout;
+                window.setTimeout = (fn, ms, ...args) => timer(fn, ms === 3000 ? 60000 : ms, ...args);
+            }
+        """)
+        page.goto(base_url + "/bots", wait_until="domcontentloaded")
+
+        def row(item):
+            return page.locator(f'li[data-need-id="{item}"]')
+
+        def approval(item):
+            return row(item).frame_locator("iframe.mcp-app-frame").frame_locator("iframe.embed-frame").locator("[data-action=approve]")
+
+        approve = approval(first)
+        expect(approve).to_be_enabled()
+        if mode == "movement":
+            expect(approval(second)).to_be_enabled()
+            original = approval(second).element_handle()
+            page.wait_for_timeout(600)
+            box = approve.bounding_box()
+            x, y = box["x"] + box["width"]/2, box["y"] + box["height"]/2
+            page.touchscreen.tap(x, y)
+            page.wait_for_function("id => ![...document.querySelectorAll('[data-need-id]')].some(el => el.dataset.needId === id)", arg=first)
+            page.touchscreen.tap(x, y)
+            moved = original.bounding_box()
+            assert moved and moved["x"] < x < moved["x"] + moved["width"] and moved["y"] < y < moved["y"] + moved["height"]
+            page.wait_for_timeout(600)
+            assert original.is_enabled() and posts == ["POST"]
+            print("A second tap at the same point left the moved panel intact")
+        else:
+            status = page.evaluate("""async id => (await fetch('/api/workflow-proposals/' + id + '/edit', {
+                method: 'POST', headers: {'Content-Type':'application/json'},
+                body: JSON.stringify({summary:'Review the beds', input:'Water at noon'})
+            })).status""", first)
+            assert status == 204, status
+            revised = row(first).frame_locator("iframe.mcp-app-frame").frame_locator("iframe.embed-frame").locator('[data-revision="2"] [data-action=approve]')
+            revised.wait_for()
+            page.wait_for_timeout(500)
+            revised.evaluate("button => button.click()")
+            assert revised.is_disabled() and not posts
+            expect(revised).to_be_enabled()
+            assert revised.evaluate("() => performance.now()") >= 1500
+            with page.expect_response(lambda r: "/embed/form/" in r.url):
+                revised.tap()
+            assert posts == ["POST"]
+            print("The streamed edit waited 1.5 seconds and accepted one approval")
+        return
+
+    if mode == "removed":
+        # Exercise the polling path independently of the stream's removal.
+        page.add_init_script("""
+            const listen = EventSource.prototype.addEventListener;
+            EventSource.prototype.addEventListener = function(name, fn, opts) {
+                if (name !== 'cards') listen.call(this, name, fn, opts);
+            };
+        """)
+        app, panel = chat(page)
+        _, copy = chat(page.context.new_page())
+        delete = copy.locator("[data-action=delete]")
+        delete.tap()
+        delete.tap()
+        app.locator(".decided-line").get_by_text("Deleted", exact=False).wait_for()
+        expect(app.locator("iframe.embed-frame")).to_have_count(0)
+        print("Deletion in another copy ended the review on refresh")
+        return
+
+    app, panel = chat(page)
+    approve = panel.locator("[data-action=approve]")
+    def advance():
+        approve.evaluate("""() => {
+            const now = Date.now;
+            Date.now = () => now() + 16 * 60000;
+            document.dispatchEvent(new Event("visibilitychange"));
+        }""")
+
+    if mode == "password":
+        panel.locator("details.reply-instead summary").tap()
+        password = panel.locator("#reply-password")
+        reply = panel.locator('textarea[name="text"]')
+        password.fill("garden-example")
+        reply.fill("Water the garden tomorrow")
+        original = reply.element_handle()
+        advance()
+        notice = panel.get_by_role("alert")
+        expect(notice).to_be_visible()
+        expect(notice).to_have_text(re.compile("expired.*password.*secret.*cleared.*copy.*reload", re.I))
+        reply.blur()
+        expect(password).to_have_value("")
+        assert original.input_value() == "Water the garden tomorrow"
+        expect(approve).to_be_disabled()
+        expect(panel.locator("[data-action=reply]")).to_be_disabled()
+        assert panel.locator("#reply-form").evaluate("""form =>
+            !form.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}))""")
+        assert not posts and reply.evaluate("() => !location.href.includes('garden-example')")
+        print("The expired form kept the reply, cleared the password and blocked submission")
+        return
+
+    old = approve.get_attribute("value")
+    box = panel.locator(f'input[value="{first}"]')
+    box.uncheck()
+    box.blur()
+    if mode == "press":
+        approve.evaluate("el => el.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true}))")
+    with page.expect_event("framenavigated", predicate=lambda f: "/embed/" in f.url and "renew=" in f.url):
+        advance()
+        if mode == "press":
+            assert approve.is_disabled()
+            approve.evaluate("el => el.dispatchEvent(new PointerEvent('pointerup', {bubbles:true}))")
+    assert approve.get_attribute("value") != old
+    expect(approve).to_be_enabled()
+    assert not posts
+    assert not box.is_checked()
+    assert panel.locator(f'input[value="{second}"]').is_checked()
+    with page.expect_response(lambda r: "/embed/form/bot-groups/" in r.url):
+        approve.tap()
+    assert posts == ["POST"]
+    print("Fresh proof preserved the unchecked bot and submitted only its sibling")
+
+
 base_url, username, password, selected, left = sys.argv[1:6]
 with sync_playwright() as p:
     try:
@@ -137,7 +271,9 @@ with sync_playwright() as p:
     ctx.add_cookies([session_cookie(base_url, username, password)])
     page = ctx.new_page()
     if len(sys.argv) > 6:
-        if sys.argv[6] == "without-proof":
+        if sys.argv[6] in ("movement", "edit", "renew", "press", "password", "removed"):
+            live_review(page, sys.argv[6], selected, left)
+        elif sys.argv[6] == "without-proof":
             without_proof(page, selected)
         else:
             group_decision(page, sys.argv[6], selected, left)

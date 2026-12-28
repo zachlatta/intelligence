@@ -126,6 +126,7 @@ let embedVersionShown = ""; // the schedule version_us the frame last said it sh
 let embedRevisionShown = 0; // the proposal revision the frame last said it shows
 // waiting: its place is kept, and it loads once the card is near the screen (bot chat only)
 let embedState: "idle" | "waiting" | "loading" | "ready" | "unavailable" = "idle";
+let reviewAgain = false;
 let embedLinkEnded = false; // the panel said its link is no longer good, so loading it again is no use
 let embedTimer: ReturnType<typeof setTimeout> | undefined;
 let embedNear: IntersectionObserver | null = null;
@@ -271,12 +272,13 @@ function applyHostContext(ctx: Obj): void {
 // onToolResult finds what the result is about: a proposal propose_mutation queued, or the
 // proposal or waiting ask a workflow_prefill suggested something for.
 function onToolResult(result: Obj): void {
+  invalidateRead();
   const previous = state.target;
   state.target = null;
   state.toolError = "";
   state.deferred = false;
   state.detailsOpen = false;
-  state.changedWhileOpen = false;
+  state.changedWhileOpen = compactMode && result.edited === true;
   state.unfamiliar = [];
   if (result.isError === true) {
     const content = Array.isArray(result.content) ? result.content : [];
@@ -318,7 +320,7 @@ function onToolResult(result: Obj): void {
   render();
   if (state.target) {
     pollStarted = Date.now();
-    void loadDetails().then(() => schedulePoll());
+    void readTarget(true);
   }
 }
 
@@ -361,7 +363,8 @@ async function query(sql: string): Promise<Row[]> {
   }
   const sc = isObj(res.structuredContent) ? res.structuredContent : {};
   const cols = Array.isArray(sc.columns) ? sc.columns.map((c) => (isObj(c) ? str(c.name) : "")) : [];
-  const rows = Array.isArray(sc.rows) ? sc.rows : [];
+  if (!Array.isArray(sc.rows)) throw new Error("missing query rows");
+  const rows = sc.rows;
   return rows.map((r) => {
     const row: Row = {};
     if (Array.isArray(r)) cols.forEach((name, i) => (row[name] = r[i] ?? null));
@@ -668,74 +671,65 @@ function wantsPrefill(t: Target): boolean {
   return t.prefillId !== "" || t.kind === "proposal";
 }
 
-async function loadDetails(): Promise<void> {
+// A poll, a manual refresh and a visibility change can overlap, even on the same request.
+let readNumber = 0;
+function invalidateRead(): void {
+  readNumber++;
+  clearTimeout(pollTimer);
+}
+
+async function readTarget(full = false): Promise<void> {
   const t = state.target;
   if (!t) return;
+  invalidateRead();
+  const read = readNumber;
+  const old = state.details;
+  full ||= !old || !!state.readError;
   try {
-    const rows = await query(targetSQL(t, true));
-    if (t !== state.target) return;
-    state.details = readRow(t, rows[0]);
-    state.status = state.details;
-    if (wantsPrefill(t)) state.prefill = (await query(prefillSQL(t)))[0] ?? null;
+    let [row] = await query(targetSQL(t, full));
+    if (read !== readNumber) return;
+    if (old && t.kind === "schedule" && !row) {
+      row = { ...old, status: "deleted", pending_model: null };
+      t.embedUrl = "";
+    }
+    if (old && row && t.kind === "proposal" &&
+        (row.revision !== old.revision || row.content_hash !== old.content_hash)) {
+      requestChanged();
+      if (!full) {
+        full = true;
+        [row] = await query(targetSQL(t, true));
+        if (read !== readNumber) return;
+      }
+    }
+    const prefill = wantsPrefill(t) ? (await query(prefillSQL(t)))[0] : null;
+    if (read !== readNumber) return;
+    if (old && row && t.kind === "schedule" &&
+        ["version_us", "input", "cron", "timezone", "overlap"].some((key) => row[key] !== old[key])) requestChanged();
+    const next = readRow(t, row);
+    if (full || t.kind === "schedule" || t.kind === "agent_token") {
+      state.details = state.status = next;
+    } else if (next) {
+      state.status = { ...state.status, ...next };
+    }
+    state.prefill = prefill ?? (!full && t.prefillId ? state.prefill : null);
     state.refreshFailures = 0;
     state.refreshWarning = "";
     state.readError = state.details ? "" : "Not found in this account.";
-  } catch (e) {
-    state.readError = "Could not read live status: " + (e instanceof Error ? e.message : String(e));
-  }
-  state.checkedAt = new Date();
-  render();
-}
-
-async function refreshStatus(): Promise<void> {
-  const t = state.target;
-  if (!t) return;
-  if (!state.details) return loadDetails();
-  try {
-    const rows = await query(targetSQL(t, false));
-    if (t !== state.target) return;
-    const row = readRow(t, rows[0]);
-    if (row) {
-      let changed = false;
-      if (t.kind === "proposal" && state.details) {
-        const revChanged = row.revision !== undefined && state.details.revision !== undefined && str(row.revision) !== str(state.details.revision);
-        const hashChanged = row.content_hash !== undefined && state.details.content_hash !== undefined && str(row.content_hash) !== str(state.details.content_hash);
-        if (revChanged || hashChanged) changed = true;
-      } else if (t.kind === "schedule" && state.details) {
-        const verChanged = str(row.version_us) !== str(state.details.version_us) && (str(row.version_us) !== "" || str(state.details.version_us) !== "");
-        const bodyChanged = str(row.input) !== str(state.details.input) || str(row.cron) !== str(state.details.cron) || str(row.timezone) !== str(state.details.timezone) || str(row.overlap) !== str(state.details.overlap);
-        if (verChanged || bodyChanged) {
-          changed = true;
-          state.details = row;
-        }
-      }
-      state.status = state.status ? { ...state.status, ...row } : row;
-      if (t.kind === "agent_token") state.details = row;
-      if (changed) {
-        requestChanged();
-        if (t.kind === "proposal") {
-          const fullRows = await query(targetSQL(t, true));
-          const fullRow = readRow(t, fullRows[0]);
-          if (fullRow) {
-            state.details = fullRow;
-            state.status = fullRow;
-          }
-        }
+    if (compactMode && full && next && t.kind === "proposal" && t.embedUrl) {
+      // A sibling can join or change between the stream snapshot and this read.
+      const group = t.embedUrl.includes("/bot-groups/");
+      if (group ? old && memberVersions(old) !== memberVersions(next) : parseGroupMembers(next).length >= 2) {
+        dropGroupAddress(t);
       }
     }
-    if (t.prefillId) state.prefill = (await query(prefillSQL(t)))[0] ?? state.prefill;
-    else if (wantsPrefill(t)) state.prefill = (await query(prefillSQL(t)))[0] ?? null;
-    state.refreshFailures = 0;
-    state.refreshWarning = "";
-    state.readError = "";
   } catch (e) {
-    state.refreshFailures++;
-    if (state.refreshFailures >= 3) {
-      state.refreshWarning = "Could not check live status: " + (e instanceof Error ? e.message : String(e));
-    }
+    if (read !== readNumber) return;
+    const message = e instanceof Error ? e.message : String(e);
+    if (full) state.readError = "Could not read live status: " + message;
+    else if (++state.refreshFailures >= 3) state.refreshWarning = "Could not check live status: " + message;
   }
   state.checkedAt = new Date();
-  render();
+  schedulePoll();
 }
 
 function isPendingTarget(): boolean {
@@ -788,7 +782,7 @@ function schedulePoll(): void {
   render();
   pollTimer = setTimeout(() => {
     if (document.hidden) return schedulePoll();
-    void refreshStatus().then(() => schedulePoll());
+    void readTarget();
   }, delay);
 }
 
@@ -796,14 +790,14 @@ if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && !tornDown && state.target && !settled()) {
       pollStarted = Date.now();
-      void refreshStatus().then(() => schedulePoll());
+      void readTarget();
     }
   });
 }
 
 function teardown(): void {
   tornDown = true;
-  clearTimeout(pollTimer);
+  invalidateRead();
   clearTimeout(embedTimer);
   embedNear?.disconnect();
   boxObserver?.disconnect();
@@ -816,6 +810,8 @@ function clearEmbed(slot: Element | null, nextState: "idle" | "waiting" | "loadi
   embedNear = null;
   if (embedFrame) notify("intelligence/panel-activity", { busy: false });
   embedFrame = null;
+  embedRevisionShown = 0;
+  embedVersionShown = "";
   embedState = nextState;
   if (slot) slot.replaceChildren();
 }
@@ -876,13 +872,21 @@ function notifyDecisionResult(outcome: "confirm" | "reject"): void {
   });
 }
 
+function memberVersions(details: Row): string {
+  return JSON.stringify(parseGroupMembers(details).map((m) => m.proposalId + ":" + m.revision));
+}
+
 // A group address signs membership too. After any change, including deciding
 // just a subset, only the stream can supply a panel for the remaining requests.
-function refreshGroup(t: Target): void {
+function dropGroupAddress(t: Target): void {
   requestChanged();
   t.embedUrl = "";
   notify("intelligence/panel-activity", { renew: true });
-  void loadDetails().then(() => schedulePoll());
+}
+
+function refreshGroup(t: Target): void {
+  dropGroupAddress(t);
+  void readTarget(true);
 }
 
 function onEmbedMessage(raw: unknown): void {
@@ -895,7 +899,16 @@ function onEmbedMessage(raw: unknown): void {
     case "intelligence:embed-activity":
       notify("intelligence/panel-activity", { busy: raw.busy === true });
       return;
+    case "intelligence:embed-renewing":
+      // A failed navigation may leave no script to report the error.
+      reviewAgain = true;
+      embedFrame?.classList.add("pending");
+      embedState = "loading";
+      clearTimeout(embedTimer);
+      embedTimer = setTimeout(embedFailed, EMBED_READY_TIMEOUT_MS);
+      return;
     case "intelligence:embed-ready": {
+      reviewAgain = false;
       clearTimeout(embedTimer);
       // M1: never reveal Approve if the panel loaded a newer revision/version than what the card displays.
       const t = state.target;
@@ -904,15 +917,14 @@ function onEmbedMessage(raw: unknown): void {
       const schedMismatch = compactMode && t?.kind === "schedule" && d && typeof raw.version === "string" && raw.version !== "" && str(d.version_us) !== "" && raw.version.split(".")[0] !== str(d.version_us);
       // A read-only link has no checkboxes to compare with the group.
       if (raw.needsProof !== true && t?.embedUrl.includes("/bot-groups/") && d) {
-        const shown = parseGroupMembers(d).map((m) => m.proposalId + ":" + m.revision);
-        if (!Array.isArray(raw.members) || shown.length < 2 || JSON.stringify(raw.members) !== JSON.stringify(shown)) {
+        if (!Array.isArray(raw.members) || raw.members.length < 2 || JSON.stringify(raw.members) !== memberVersions(d)) {
           return refreshGroup(t);
         }
       }
       if (propMismatch || schedMismatch) {
         if (++embedMismatches > 3) return embedFailed();
         requestChanged();
-        void loadDetails().then(() => schedulePoll());
+        void readTarget(true);
         return;
       }
       embedMismatches = 0;
@@ -940,18 +952,19 @@ function onEmbedMessage(raw: unknown): void {
       }
       return;
     case "intelligence:embed-decided":
+      invalidateRead();
       notifyDecisionResult("confirm");
       if (state.target?.embedUrl.includes("/bot-groups/")) return refreshGroup(state.target);
       if (raw.decision === "delete") {
         requestChanged();
         state.status = { ...state.status, status: "deleted", pending_model: null };
         state.details = state.status;
-        render();
+        schedulePoll();
         return;
       }
       state.deferred = false;
       pollStarted = Date.now();
-      void refreshStatus().then(() => schedulePoll());
+      void readTarget();
       return;
     case "intelligence:embed-failed":
       notifyDecisionResult("reject");
@@ -966,9 +979,10 @@ function onEmbedMessage(raw: unknown): void {
       if (state.target?.kind === "signoff" && compactMode) notify("intelligence/panel-activity", { renew: true });
       requestChanged();
       pollStarted = Date.now();
-      void loadDetails().then(() => schedulePoll());
+      void readTarget(true);
       return;
     case "intelligence:embed-unavailable":
+      reviewAgain = raw.reason === "review";
       embedLinkEnded = str(raw.reason as Json).startsWith("link-");
       embedFailed();
       return;
@@ -996,12 +1010,14 @@ function openButton(url: string): HTMLElement[] {
 // panelMissing says, in the panel's place, that its buttons are not there, with what can be done.
 function panelMissing(url: string): HTMLElement {
   const box = el("div", "embed-wait");
-  const said = el("p", "error", embedLinkEnded
+  const said = el("p", "error", reviewAgain
+    ? "The panel could not refresh your choices. Review the request again in Intelligence."
+    : embedLinkEnded
     ? "The link for these buttons has ended. Reload the chat for a new one, or open it in Intelligence."
     : "The buttons have not loaded.");
   said.setAttribute("role", "alert");
   const acts = el("div", "read-actions");
-  if (!embedLinkEnded) {
+  if (!embedLinkEnded && !reviewAgain) {
     const retry = el("button", "secondary", "Try again");
     retry.type = "button";
     retry.dataset.action = "retry-panel";
@@ -1062,8 +1078,14 @@ function syncEmbed(slot: HTMLElement, t: Target | null, allowEmbed = true): void
     }
     return;
   }
+  if (compactMode && embedState === "ready" && state.details &&
+      ((t?.kind === "proposal" && embedRevisionShown && embedRevisionShown !== Number(state.details.revision)) ||
+       (t?.kind === "schedule" && embedVersionShown && embedVersionShown.split(".")[0] !== str(state.details.version_us)))) {
+    requestChanged();
+  }
   if (wantURL === embedFor) return;
   embedFor = wantURL;
+  reviewAgain = false;
   embedLinkEnded = false;
   if (!compactMode || !t) return loadEmbed(slot, t, wantURL);
   slotShows = "";
@@ -1917,7 +1939,7 @@ function buildCompactDetails(t: Target, d: Row, s: Row): HTMLElement {
   refresh.dataset.action = "refresh";
   refresh.addEventListener("click", () => {
     pollStarted = Date.now();
-    void refreshStatus().then(() => schedulePoll());
+    void readTarget();
   });
   links.append(refresh);
   inner.append(links);
@@ -2008,7 +2030,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     retry.dataset.action = "retry";
     retry.addEventListener("click", () => {
       pollStarted = Date.now();
-      void loadDetails().then(() => schedulePoll());
+      void readTarget(true);
     });
     acts.append(retry);
     if (t.url) {
@@ -2500,7 +2522,7 @@ function render(): void {
     refresh.dataset.action = "refresh";
     refresh.addEventListener("click", () => {
       pollStarted = Date.now();
-      void refreshStatus().then(() => schedulePoll());
+      void readTarget();
     });
     actions.append(refresh);
   }

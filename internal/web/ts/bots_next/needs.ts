@@ -20,6 +20,11 @@ export function needKey(n: Pick<NeedsYouRow, "kind" | "id" | "revision"> & { gro
   return `${n.kind}:${n.id}:${n.revision}`;
 }
 
+// Keep a live row across revisions so it knows when its panel replaces a displayed request.
+export function rowKey(n: Need): string {
+  return n.card ? n.kind + ":" + n.id : n.key;
+}
+
 function unsent(m: OutMessage, nameOf: (botId: string) => string, now: number): Need {
   const words = m.text.replace(/\s+/g, " ").trim() || m.files.join(", ");
   return {
