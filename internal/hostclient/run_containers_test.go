@@ -333,3 +333,96 @@ func TestCreateDeadline(t *testing.T) {
 		}
 	}
 }
+
+type fakeTrainContainers struct {
+	fakeRunContainers
+	trainCmds     []string
+	trainAttempts []int
+	trainArgs     []ContainerTrainArgs
+	trainResult   ContainerTrainResult
+	trainErr      error
+}
+
+func (f *fakeTrainContainers) Train(_ context.Context, cmdID string, attempt int, args ContainerTrainArgs) (ContainerTrainResult, error) {
+	f.trainCmds = append(f.trainCmds, cmdID)
+	f.trainAttempts = append(f.trainAttempts, attempt)
+	f.trainArgs = append(f.trainArgs, args)
+	return f.trainResult, f.trainErr
+}
+
+var _ TrainContainers = (*fakeTrainContainers)(nil)
+
+func TestRunContainerTrainParseAndExecute(t *testing.T) {
+	img := "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64)
+	sha := strings.Repeat("a", 40)
+	base := strings.Repeat("b", 40)
+	bsha := strings.Repeat("c", 64)
+	trainID := "0123abcd-0000-4000-8000-000000009001"
+	validJSON := `{"trainId":"` + trainID + `","repo":"https://github.com/acme/app","branch":"main","image":"` + img + `","rules":{"Branch":"main"},"items":[{"requestId":11,"runId":"` + rcRun + `","bundleId":"b-1","bundleSha":"` + bsha + `","bundleBytes":128,"baseSha":"` + base + `","headSha":"` + sha + `","title":"feat"}]}`
+
+	parsed, err := ParseCommand(RunContainerTrainKind, json.RawMessage(validJSON))
+	if err != nil {
+		t.Fatalf("ParseCommand valid train: %v", err)
+	}
+	gotArgs, ok := parsed.(ContainerTrainArgs)
+	if !ok || gotArgs.TrainID != trainID || len(gotArgs.Items) != 1 || gotArgs.Items[0].RequestID != 11 {
+		t.Fatalf("unexpected parsed train args: %#v", parsed)
+	}
+
+	for _, bad := range []string{
+		`{"trainId":"not-a-uuid","repo":"https://github.com/acme/app","branch":"main","image":"` + img + `","items":[{"runId":"` + rcRun + `","bundleId":"b1","bundleSha":"` + bsha + `","bundleBytes":10,"headSha":"` + sha + `"}]}`,
+		`{"trainId":"` + trainID + `","repo":"https://github.com/acme/app","branch":"main","image":"ghcr.io/acme/runtime:latest","items":[{"runId":"` + rcRun + `","bundleId":"b1","bundleSha":"` + bsha + `","bundleBytes":10,"headSha":"` + sha + `"}]}`,
+		`{"trainId":"` + trainID + `","repo":"https://github.com/acme/app","branch":"--bad","image":"` + img + `","items":[{"runId":"` + rcRun + `","bundleId":"b1","bundleSha":"` + bsha + `","bundleBytes":10,"headSha":"` + sha + `"}]}`,
+		`{"trainId":"` + trainID + `","repo":"https://github.com/acme/app","branch":"main","image":"` + img + `","items":[]}`,
+		`{"trainId":"` + trainID + `","repo":"https://github.com/acme/app","branch":"main","image":"` + img + `","items":[{"runId":"` + rcRun + `","bundleId":"../bad","bundleSha":"` + bsha + `","bundleBytes":10,"headSha":"` + sha + `"}]}`,
+		`{"trainId":"` + trainID + `","repo":"https://github.com/acme/app","branch":"main","image":"` + img + `","items":[{"runId":"` + rcRun + `","bundleId":"b1","bundleSha":"notsha","bundleBytes":10,"headSha":"` + sha + `"}]}`,
+		`{"trainId":"` + trainID + `","repo":"https://github.com/acme/app","branch":"main","image":"` + img + `","items":[{"runId":"` + rcRun + `","bundleId":"b1","bundleSha":"` + bsha + `","bundleBytes":0,"headSha":"` + sha + `"}]}`,
+		`{"trainId":"` + trainID + `","repo":"https://github.com/acme/app","branch":"main","image":"` + img + `","items":[{"runId":"` + rcRun + `","bundleId":"b1","bundleSha":"` + bsha + `","bundleBytes":10,"headSha":"HEAD"}]}`,
+		`{"trainId":"` + trainID + `","repo":"https://github.com/acme/app","branch":"main","image":"` + img + `","items":[{"runId":"` + rcRun + `","bundleId":"b1","bundleSha":"` + bsha + `","bundleBytes":10,"headSha":"` + sha + `"}],"extra":true}`,
+	} {
+		if _, err := ParseCommand(RunContainerTrainKind, json.RawMessage(bad)); err == nil {
+			t.Errorf("accepted invalid train args: %s", bad)
+		}
+	}
+
+	// Host with RunContainers that does not implement TrainContainers returns a clean error.
+	w := &Watcher{RunContainers: &fakeRunContainers{}}
+	if _, err := w.Execute(t.Context(), Command{ID: "cmd-train-1", Attempt: 1, Kind: RunContainerTrainKind, Args: json.RawMessage(validJSON)}); err == nil {
+		t.Fatal("expected error when RunContainers does not implement TrainContainers")
+	}
+
+	// Host implementing TrainContainers dispatches with cmdID, attempt and parsed args.
+	ft := &fakeTrainContainers{
+		trainResult: ContainerTrainResult{Outcome: runner.TrainOutcomePushed, Base: base, Tip: sha, ReceiptDigest: bsha},
+	}
+	w.RunContainers = ft
+	res, err := w.Execute(t.Context(), Command{ID: "cmd-train-2", Attempt: 2, Kind: RunContainerTrainKind, Args: json.RawMessage(validJSON)})
+	if err != nil {
+		t.Fatalf("Execute train: %v", err)
+	}
+	if res.RunContainer == nil || res.RunContainer.Train == nil || res.RunContainer.Train.Outcome != runner.TrainOutcomePushed {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if len(ft.trainCmds) != 1 || ft.trainCmds[0] != "cmd-train-2" || ft.trainAttempts[0] != 2 || ft.trainArgs[0].TrainID != trainID {
+		t.Fatalf("unexpected dispatch: cmds=%v attempts=%v args=%+v", ft.trainCmds, ft.trainAttempts, ft.trainArgs)
+	}
+	if _, err := w.Execute(t.Context(), Command{ID: "../escape", Kind: RunContainerTrainKind, Args: json.RawMessage(validJSON)}); err == nil {
+		t.Fatal("accepted unsafe command ID")
+	}
+
+	// RunContainerTrainKind gets the full ExpiresAt deadline (like land/gate).
+	var gotDeadline time.Time
+	r := &Runner{
+		Exec: func(ctx context.Context, _ Command) (CommandResult, error) {
+			gotDeadline, _ = ctx.Deadline()
+			return CommandResult{}, nil
+		},
+		Report:  (&updates{}).report,
+		Timeout: time.Minute,
+	}
+	expires := time.Now().Add(45 * time.Minute)
+	r.run(t.Context(), Command{ID: "cmd-train-3", Kind: RunContainerTrainKind, ExpiresAt: expires, Args: json.RawMessage(validJSON)})
+	if !gotDeadline.Equal(expires) {
+		t.Fatalf("train deadline = %v, want %v", gotDeadline, expires)
+	}
+}

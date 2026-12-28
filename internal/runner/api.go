@@ -3,11 +3,16 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,11 +50,21 @@ type APIError struct {
 
 func (e *APIError) Error() string { return fmt.Sprintf("server answered %d: %s", e.Status, e.Message) }
 
-// api calls the server's V2 run routes with the host key.
-type api struct {
+// API calls the server's V2 run and container train routes with the host key.
+type API struct {
 	server string
 	key    func() (string, error)
 	client *http.Client
+}
+
+type api = API
+
+// NewAPI constructs an API client for V2 run and train routes.
+func NewAPI(server string, key func() (string, error), client *http.Client) API {
+	if client == nil {
+		client = &http.Client{Timeout: 2 * time.Minute}
+	}
+	return API{server: server, key: key, client: client}
 }
 
 func (a api) post(ctx context.Context, path, root string, in, out any) error {
@@ -337,4 +352,194 @@ func (a api) postBotTurn(ctx context.Context, turnID, root, container, action st
 		return nil
 	}
 	return json.Unmarshal(body, out)
+}
+
+var trainBundleIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// ValidTrainBundleID reports whether id is a safe bundle identifier usable in URLs and file names.
+func ValidTrainBundleID(id string) bool {
+	return trainBundleIDRE.MatchString(id) && !strings.Contains(id, "..")
+}
+
+// TrainCredentialRequest is the request body for POST /api/v2/trains/{id}/credentials.
+type TrainCredentialRequest struct {
+	Host        string `json:"host,omitempty"`
+	ContainerID string `json:"container_id"`
+	Image       string `json:"image"`
+	ImageDigest string `json:"image_digest,omitempty"`
+}
+
+// TrainCredential is the response from POST /api/v2/trains/{id}/credentials: an ephemeral
+// train root token (irt_) and a read-only git gateway token (igt_, routes: ["git"]).
+type TrainCredential struct {
+	RootToken    string    `json:"root_token"`
+	GatewayToken string    `json:"gateway_token"`
+	GatewayURL   string    `json:"gateway_url,omitempty"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	AccountID    int64     `json:"account_id,omitempty"`
+}
+
+// TrainLeaseRequest is the request body for POST /api/v2/trains/{id}/acquire-lease.
+type TrainLeaseRequest struct {
+	ContainerID string                     `json:"container_id"`
+	CommandID   string                     `json:"command_id"`
+	Base        string                     `json:"base"`
+	Tip         string                     `json:"tip"`
+	RulesDigest string                     `json:"rules_digest,omitempty"`
+	Items       []ContainerTrainItemResult `json:"items,omitempty"`
+	Checks      []GateOutcome              `json:"checks,omitempty"`
+	// RootToken, when set, is forwarded in X-Intelligence-Run-Token beside the host key.
+	RootToken string `json:"-"`
+}
+
+// TrainLeaseResponse is the response from POST /api/v2/trains/{id}/acquire-lease.
+type TrainLeaseResponse struct {
+	Acquired         bool      `json:"acquired"`
+	LeaseID          string    `json:"lease_id,omitempty"`
+	PushGatewayToken string    `json:"push_gateway_token,omitempty"`
+	ExpiresAt        time.Time `json:"expires_at,omitempty"`
+	RefusedReason    string    `json:"refused_reason,omitempty"`
+}
+
+// TrainRevokeRequest is the request body for POST /api/v2/trains/{id}/revoke-credentials.
+type TrainRevokeRequest struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// MintTrainCredentials calls POST /api/v2/trains/{id}/credentials to mint an ephemeral train
+// root credential (irt_) and read-only git gateway token (igt_).
+func (a API) MintTrainCredentials(ctx context.Context, trainID, host, containerID, image string) (TrainCredential, error) {
+	if !runIDRE.MatchString(trainID) {
+		return TrainCredential{}, errors.New("train id must be a UUID")
+	}
+	if strings.TrimSpace(containerID) == "" || !imageRE.MatchString(image) {
+		return TrainCredential{}, errors.New("train credentials require a container id and digest-pinned image")
+	}
+	_, digest, _ := strings.Cut(image, "@")
+	var out TrainCredential
+	err := a.post(ctx, "/api/v2/trains/"+trainID+"/credentials", "", TrainCredentialRequest{
+		Host:        host,
+		ContainerID: containerID,
+		Image:       image,
+		ImageDigest: digest,
+	}, &out)
+	if err != nil {
+		return TrainCredential{}, err
+	}
+	if !strings.HasPrefix(out.RootToken, "irt_") {
+		return TrainCredential{}, errors.New("the server minted no train root credential")
+	}
+	if !strings.HasPrefix(out.GatewayToken, "igt_") {
+		return TrainCredential{}, errors.New("the server minted no train gateway token")
+	}
+	return out, nil
+}
+
+// DownloadTrainBundle streams POST /api/queue/trains/{id}/bundles/{bundle} to dstPath and
+// verifies its exact byte size and SHA-256 checksum before atomically moving it into place.
+func (a API) DownloadTrainBundle(ctx context.Context, trainID, bundleID, expectedSHA string, expectedBytes int64, dstPath string) error {
+	if !runIDRE.MatchString(trainID) {
+		return errors.New("train id must be a UUID")
+	}
+	if !ValidTrainBundleID(bundleID) {
+		return errors.New("invalid train bundle id")
+	}
+	if !sha256RE.MatchString(expectedSHA) || expectedBytes <= 0 || expectedBytes > MaxChangeBundle {
+		return errors.New("invalid expected bundle size or sha256")
+	}
+	key, err := a.key()
+	if err != nil || strings.TrimSpace(key) == "" {
+		return errors.New("no host key to reach the server with")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		strings.TrimRight(a.server, "/")+"/api/queue/trains/"+trainID+"/bundles/"+bundleID,
+		bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode/100 != 2 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		var e struct{ Message, Error string }
+		_ = json.Unmarshal(body, &e)
+		msg := e.Message
+		if msg == "" {
+			msg = e.Error
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(string(body))
+			if len(msg) > 300 {
+				msg = msg[:300]
+			}
+		}
+		return &APIError{Status: resp.StatusCode, Message: msg}
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".bundle-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, expectedBytes+1))
+	closeErr := tmp.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		return err
+	}
+	if n != expectedBytes {
+		return fmt.Errorf("train bundle %s size mismatch: got %d, want %d", bundleID, n, expectedBytes)
+	}
+	if gotSHA := hex.EncodeToString(h.Sum(nil)); gotSHA != expectedSHA {
+		return fmt.Errorf("train bundle %s checksum mismatch", bundleID)
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dstPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// AcquireTrainLease calls POST /api/v2/trains/{id}/acquire-lease after Phase 1 checks pass.
+func (a API) AcquireTrainLease(ctx context.Context, trainID string, req TrainLeaseRequest) (TrainLeaseResponse, error) {
+	if !runIDRE.MatchString(trainID) {
+		return TrainLeaseResponse{}, errors.New("train id must be a UUID")
+	}
+	var out TrainLeaseResponse
+	if err := a.post(ctx, "/api/v2/trains/"+trainID+"/acquire-lease", req.RootToken, req, &out); err != nil {
+		return TrainLeaseResponse{}, err
+	}
+	if !out.Acquired && out.RefusedReason == "" && out.LeaseID != "" && out.PushGatewayToken != "" {
+		out.Acquired = true
+	}
+	if out.Acquired {
+		if out.LeaseID == "" || !strings.HasPrefix(out.PushGatewayToken, "igt_") {
+			return TrainLeaseResponse{}, errors.New("the server granted a lease without a valid lease id or push gateway token")
+		}
+	}
+	return out, nil
+}
+
+// RevokeTrainCredentials calls POST /api/v2/trains/{id}/revoke-credentials (best-effort teardown).
+func (a API) RevokeTrainCredentials(ctx context.Context, trainID string) error {
+	if !runIDRE.MatchString(trainID) {
+		return errors.New("train id must be a UUID")
+	}
+	return a.post(ctx, "/api/v2/trains/"+trainID+"/revoke-credentials", "", TrainRevokeRequest{Reason: "train_finished"}, nil)
 }

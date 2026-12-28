@@ -101,14 +101,16 @@ type PlanStep struct {
 }
 
 type PlanResult struct {
-	Mode        string         `json:"mode"` // the queue file's, on main
-	ConfigError string         `json:"configError,omitempty"`
-	Base        string         `json:"base"`
-	NoFile      bool           `json:"noFile,omitempty"` // main has no queue file, which leaves the mode off
-	Unchanged   bool           `json:"unchanged,omitempty"`
-	Trains      []PlannedTrain `json:"trains,omitempty"`
-	Out         []PlanOutcome  `json:"out,omitempty"`
-	Steps       []PlanStep     `json:"steps,omitempty"`
+	Mode              string         `json:"mode"` // the queue file's, on main
+	ConfigError       string         `json:"configError,omitempty"`
+	Base              string         `json:"base"`
+	NoFile            bool           `json:"noFile,omitempty"` // main has no queue file, which leaves the mode off
+	Unchanged         bool           `json:"unchanged,omitempty"`
+	Trains            []PlannedTrain `json:"trains,omitempty"`
+	Out               []PlanOutcome  `json:"out,omitempty"`
+	Steps             []PlanStep     `json:"steps,omitempty"`
+	ReleaseRules      *ReleaseRules  `json:"releaseRules,omitempty"`
+	ReleaseRulesError string         `json:"releaseRulesError,omitempty"`
 }
 
 // Answers says how r is no answer to q, nil when it is one: each change of q placed once, at its signed
@@ -284,6 +286,15 @@ func PlanQueue(ctx context.Context, q PlanRequest, o PlanOptions) (PlanResult, e
 	}
 	// From here on no login and no configuration of the host's is needed, nor its hooks and filters.
 	env := queueIdentity(withEnv(netEnv, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true"))
+	if _, rerr := git(ctx, env, repo, "cat-file", "-e", res.Base+":"+ReleaseFile); rerr == nil {
+		if raw, berr := configBlob(ctx, env, repo, res.Base+":"+ReleaseFile); berr != nil {
+			res.ReleaseRulesError = berr.Error()
+		} else if parsed, perr := ParseReleaseRules(raw); perr != nil {
+			res.ReleaseRulesError = perr.Error()
+		} else {
+			res.ReleaseRules = &parsed
+		}
+	}
 	cfg, err := queueConfigAt(ctx, env, repo, res.Base)
 	res.Mode = cfg.Mode
 	if res.NoFile = errors.Is(err, errNoQueueFile); err != nil && !res.NoFile {

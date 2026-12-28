@@ -1360,6 +1360,9 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 
 // mainWith is Main with environ in place of the process's own environment (tests), nil for that.
 func mainWith(ctx context.Context, args []string, getenv func(string) string, environ []string, stdout, stderr io.Writer) int {
+	if len(args) >= 1 && args[0] == "train" {
+		return mainTrain(ctx, args[1:], getenv, environ, stdout, stderr)
+	}
 	c, err := ConfigFromEnv(getenv)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "intelligence runner: "+err.Error())

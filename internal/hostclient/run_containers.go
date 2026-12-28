@@ -33,6 +33,10 @@ const (
 	// report it, runs the smoke checks, and under auto_revert leaves a revert commit. It may run as
 	// long as the command lives.
 	RunContainerVerifyKind = "run_container_verify"
+	// RunContainerTrainKind executes a V2 merge queue release train inside an ephemeral fenced
+	// container: Phase 1 prepares, checks and bisects with read-only git access; Phase 2 acquires
+	// the land lease and pushes with --force-with-lease. It may run as long as the command lives.
+	RunContainerTrainKind = "run_container_train"
 )
 
 // RunContainers runs a host's V2 run containers (runner.Manager).
@@ -52,6 +56,23 @@ type RunContainers interface {
 	// Paseo is the run's own Paseo daemon, over the socket its container serves.
 	Paseo(ctx context.Context, runID string) (*paseo.Client, error)
 }
+
+// TrainContainers is the optional interface a host with its runner on (runner.Manager) implements
+// to execute V2 container merge queue trains (mirroring BotContainers so existing mocks stay valid).
+type TrainContainers interface {
+	Train(ctx context.Context, cmdID string, attempt int, args ContainerTrainArgs) (ContainerTrainResult, error)
+}
+
+var _ TrainContainers = (*runner.Manager)(nil)
+
+// ContainerTrainArgs, ContainerTrainItem, ContainerTrainItemResult and ContainerTrainResult alias
+// runner's canonical container train command payload and result types.
+type (
+	ContainerTrainArgs       = runner.ContainerTrainArgs
+	ContainerTrainItem       = runner.ContainerTrainItem
+	ContainerTrainItemResult = runner.ContainerTrainItemResult
+	ContainerTrainResult     = runner.ContainerTrainResult
+)
 
 // RunContainerCreateArgs starts a run's container at Generation, replacing any older one on this
 // host, and restores its latest checkpoint into a new checkout.
@@ -156,6 +177,7 @@ type RunContainerResult struct {
 	Gate       *runner.GateResult       `json:"gate,omitempty"`
 	Land       *runner.LandResult       `json:"land,omitempty"`
 	Verify     *runner.VerifyResult     `json:"verify,omitempty"`
+	Train      *ContainerTrainResult    `json:"train,omitempty"`
 }
 
 var checkpointReasons = map[string]bool{"next": true, "back": true, "skip": true, "done": true, "manual": true}
@@ -257,6 +279,15 @@ func parseRunContainer(kind string, decode func(any) error) (any, error) {
 			return nil, errors.New("run_container_verify needs runId, a commit's sha and a verificationId")
 		}
 		return a, nil
+	case RunContainerTrainKind:
+		var a ContainerTrainArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		if err := a.Validate(); err != nil {
+			return nil, fmt.Errorf("run_container_train: %w", err)
+		}
+		return a, nil
 	}
 	return nil, fmt.Errorf("unknown command kind %q", kind)
 }
@@ -264,7 +295,7 @@ func parseRunContainer(kind string, decode func(any) error) (any, error) {
 func isRunContainerKind(kind string) bool {
 	switch kind {
 	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind, RunContainerLandKind,
-		RunContainerVerifyKind:
+		RunContainerVerifyKind, RunContainerTrainKind:
 		return true
 	}
 	return false
@@ -335,6 +366,24 @@ func executeRunContainer(ctx context.Context, rc RunContainers, cmd Command, par
 			return CommandResult{}, err
 		}
 		out.Verify = &r
+	case ContainerTrainArgs:
+		if !runner.ValidCommandID(cmd.ID) {
+			return CommandResult{}, errors.New("run_container_train needs a valid command id")
+		}
+		tc, ok := rc.(TrainContainers)
+		if !ok {
+			return CommandResult{}, errors.New("this host does not run container merge queue trains")
+		}
+		attempt := cmd.Attempt
+		if attempt <= 0 {
+			attempt = 1
+		}
+		var r ContainerTrainResult
+		r, err = tc.Train(ctx, cmd.ID, attempt, a)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		out.Train = &r
 	default:
 		return CommandResult{}, errors.New("not a run container command")
 	}
