@@ -79,6 +79,7 @@ func TestPlanWindowForecast(t *testing.T) {
 		{"week", usage.Week, 60, 25, "low", "May run out in 1d 4h"},
 		{"spare", usage.Week, 15, 65, "ok", "Should last until reset"},
 		{"even", usage.FiveHours, 40, 40, "ok", "Should last until reset"},
+		{"fractional tie", usage.Week, 2.05, 2.05, "ok", "Should last until reset"},
 		{"fractional", usage.FiveHours, 42.3, 42.4, "ok", "Should last until reset"},
 		{"full", usage.FiveHours, 100, 60, "out", "Limit reached"},
 		{"almost full", usage.FiveHours, 99.9, 20, "low", "May run out in under a minute"},
@@ -93,6 +94,50 @@ func TestPlanWindowForecast(t *testing.T) {
 			m := planMeter(w)
 			if m.Class != tc.class || m.Forecast != tc.forecast {
 				t.Errorf("meter = %+v, want %s %q", m, tc.class, tc.forecast)
+			}
+		})
+	}
+}
+
+func TestPlanWindowRounding(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	for _, tc := range []struct {
+		name                                      string
+		seconds, minutes                          int
+		used                                      float64
+		leftText, usedText, elapsedText, forecast string
+	}{
+		{"whole percent", usage.Week, 298, 3, "97%", "3%", "2.96%", "May run out in 6d 16h"},
+		{"below half tenth", usage.Week, 202, 2.04, "97.96%", "2.04%", "2%", "May run out in 6d 17h"},
+		{"half tenth", usage.Week, 202, 2.05, "97.95%", "2.05%", "2%", "May run out in 6d 16h"},
+		{"nearly empty", usage.FiveHours, 60, 99.96, "0.04%", "99.96%", "20%", "May run out in under a minute"},
+		{"trace left", usage.FiveHours, 60, 99.999, "&lt;0.01%", "&gt;99.99%", "20%", "May run out in under a minute"},
+		{"less than a minute early", usage.FiveHours, 120, 40.01, "59.99%", "40.01%", "40%", "May run out near reset"},
+		{"same hour", usage.Week, 202, 2.005, "97.99%", "2.01%", "2%", "May run out near reset"},
+		{"same hundredth", usage.Week, 202, 2.0049, "97.9951%", "2.0049%", "2.004%", "May run out near reset"},
+		{"just enough", usage.Week, 202, 2, "98%", "2%", "2%", "Should last until reset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remaining := tc.seconds - tc.minutes*60
+			left, timeLeft := 100-tc.used, 100*float64(remaining)/float64(tc.seconds)
+			w := fleet.PlanWindow{Seconds: tc.seconds, UsedPct: tc.used, RemainingPct: &left,
+				ResetsAt: now.Add(time.Duration(remaining) * time.Second), WindowLeftPct: &timeLeft}
+			var buf strings.Builder
+			plan := fleet.Plan{Windows: []fleet.PlanWindow{w}}
+			if err := usageTmpl.ExecuteTemplate(&buf, "plan", datedPlan{Login: plan, Now: now}); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{
+				`title="` + tc.usedText + ` used"`,
+				">" + tc.leftText + " left<",
+				">" + tc.usedText + " used in " + tc.elapsedText + " of the window<",
+				">" + tc.forecast + "<",
+			} {
+				if !strings.Contains(buf.String(), want) {
+					t.Errorf("missing %q in %s", want, buf.String())
+					break
+				}
 			}
 		})
 	}

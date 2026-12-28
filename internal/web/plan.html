@@ -14,7 +14,7 @@
 {{if .Note}}<p class="meta plan-note">{{.Note}}</p>{{end}}
 {{range .Windows}}
 {{$m := planMeter .}}
-<div class="win {{$m.Class}}"{{if .RemainingPct}} title="{{pct .UsedPct}} used{{if .Stale}}, last read {{ago $.Now .LastObserved}}{{end}}"{{end}}>
+<div class="win {{$m.Class}}"{{if $m.Used}} title="{{$m.Used}} used{{if .Stale}}, last read {{ago $.Now .LastObserved}}{{end}}"{{end}}>
   <span class="wid">{{.ID}}</span>
   <span class="meter" aria-hidden="true"{{if $m.TimeLeft}} title="The bar shows quota left. The line marks time left."{{end}}>
     <span style="width: {{$m.Width}}%"></span>
