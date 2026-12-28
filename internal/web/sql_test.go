@@ -289,11 +289,39 @@ func TestSQLCallersUseTheSQLPoolAndPagesTheirOwn(t *testing.T) {
 		"a SQL token":        {call(t, anon(h), http.MethodPost, "/api/sql", q(whichPool), bearer(token.Token)).Body.String(), "intelligence-sql"},
 		"an MCP query": {rpc(t, h, mcp, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":`+q(whichPool)+`}}`),
 			"intelligence-sql"},
-		"a bot card's query": {call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"intelligence","name":"query","arguments":`+q(whichPool)+`}`, sameOriginFetch).Body.String(),
-			"intelligence-sql"},
 	} {
 		if !strings.Contains(c.got, c.want) {
 			t.Errorf("%s ran on another pool than %s: %s", name, c.want, c.got)
+		}
+	}
+
+	// A bot card makes only the review card's own reads, which cannot name their pool: count what the
+	// SQL pool hands out instead. Nothing else in this test asks for one of its connections meanwhile.
+	srv := h.(*testServer)
+	pool, err := srv.srv.store.SQLReader(t.Context(), srv.acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := reviewReadFiles.ReadFile("ts/mcp_reads/prefill.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		query    string
+		status   int
+		answer   string
+		acquired int64
+	}{
+		"a bot card's own read":  {strings.Replace(string(read), "$ID", "11111111-2222-4333-8444-555555555555", 1), http.StatusOK, `"isError":false`, 1},
+		"a bot card's other SQL": {whichPool, http.StatusForbidden, "only the review card's own reads are allowed", 0},
+	} {
+		before := pool.Stat().AcquireCount()
+		rec := call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"intelligence","name":"query","arguments":`+q(c.query)+`}`, sameOriginFetch)
+		if rec.Code != c.status || !strings.Contains(rec.Body.String(), c.answer) {
+			t.Errorf("%s = %d %s, want %d with %s", name, rec.Code, rec.Body, c.status, c.answer)
+		}
+		if got := pool.Stat().AcquireCount() - before; got != c.acquired {
+			t.Errorf("%s took %d connections of the SQL pool, want %d", name, got, c.acquired)
 		}
 	}
 }
