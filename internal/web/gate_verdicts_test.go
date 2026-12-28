@@ -790,7 +790,8 @@ exec "$REAL_GIT" "$@"
 		t.Fatal(err)
 	}
 	t.Setenv("REAL_GIT", git)
-	t.Setenv("TEST_CHECKOUT", g.work)
+	// Match the path Git gives the CLI even when the temporary directory is a symlink.
+	t.Setenv("TEST_CHECKOUT", g.git(g.work, "rev-parse", "--show-toplevel"))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	g.refused(g.orch, []string{"next", "--summary", "done"}, "a commit was made meanwhile")
 	if _, err := os.Stat(filepath.Join(bin, "git.done")); err != nil {
