@@ -219,21 +219,6 @@ const releaseRecords = `SELECT concat_ws(E'\n',(SELECT string_agg((to_jsonb(t)||
 	(SELECT string_agg(to_jsonb(s)::text,';') FROM repo_queue_settings s),(SELECT count(*) FROM repo_queue_events),(SELECT count(*) FROM repo_merge_train_steps),(SELECT count(*) FROM commands),
 	(SELECT count(*) FROM workflow_run_events WHERE kind IN ('landed','land_landed','deploy_verified','deploy_failed','signoff_approved')))`
 
-// changedRecords is each part of releaseRecords that differs, before and after.
-func changedRecords(before, after string) string {
-	was, is := strings.Split(before, "\n"), strings.Split(after, "\n")
-	if len(was) != len(is) {
-		return before + "\nto\n" + after
-	}
-	var out []string
-	for i := range was {
-		if was[i] != is[i] {
-			out = append(out, was[i]+"\nto\n"+is[i])
-		}
-	}
-	return strings.Join(out, "\n")
-}
-
 const finishEvents = "SELECT count(*)::text FROM workflow_run_events WHERE kind='finished_after_failed_release'"
 
 func (g *finishRig) standing() string {
