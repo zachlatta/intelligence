@@ -938,6 +938,12 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		} else if wants {
 			in.LiveFacts = facts.text(in.OwnerZone)
 		}
+		ownerStop := len(in.Messages) == 1 && in.Messages[0].Origin == OriginSystem && in.Messages[0].Author == ownerCancelAuthor
+		if !decision && !ownerStop && t.Kind != KindReflect {
+			if in.OpenRequests, err = openRequestsTx(ctx, tx, b, t); err != nil {
+				return nil, err
+			}
+		}
 		if t.Kind == KindReflect {
 			args.IsolatedSession = true // it takes no session, and leaves none to go on with
 			if in.Reflect, err = loadReflectDigest(ctx, tx, b); err != nil {

@@ -152,6 +152,7 @@ type PromptInput struct {
 	ProfileNotesMore  int            // how many more of them wait
 	LiveFacts         string         // what the server read as the turn starts, for the primary bot's answer to the owner (live_facts.go)
 	IdleTopics        idleTopics     // the bot's silent open topics, once a day (comms_idle.go)
+	OpenRequests      string
 
 	Reflect *ReflectDigest // a reflection's: what happened since the last one
 }
@@ -358,6 +359,7 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 		}
 	}
 	t.WriteString(in.LiveFacts)
+	t.WriteString(in.OpenRequests)
 	switch {
 	case tr.Kind == KindReflect:
 		in.writeReflection(&t)

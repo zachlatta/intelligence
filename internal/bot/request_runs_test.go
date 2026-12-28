@@ -186,7 +186,8 @@ func TestRequestDoneFromListBeforeRunEnds(t *testing.T) {
 	f := newRunsFixture(t, true)
 	run := f.startedFor("Check the road")[0]
 	asked := int64(f.count(`SELECT asked_message_id FROM bot_open_requests WHERE run_id=$1`, run))
-	next, _ := f.startChat("helper", "Another route", "agent-next")
+	next, a := f.startChat("helper", "Another route", "agent-next")
+	has(t, "prior request", a.TurnPrompt, openRequestsHeader, "Paint the house")
 	if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", next.TurnID, asked, "done", "Separate work"); err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +241,7 @@ func TestRequestOwnerCancelIsInformationOnly(t *testing.T) {
 				for _, id := range runs {
 					has(t, "owner stop", a.TurnPrompt, "The owner canceled run "+id+". Do not start it again unless they ask.")
 				}
-				hasNot(t, "owner stop", a.TurnPrompt, "try again", "is still open")
+				hasNot(t, "owner stop", a.TurnPrompt, "try again", "is still open", openRequestsHeader)
 				if name == "provider failure" {
 					f.agent("agent-stop", "idle", 1, "API Error: 503 Service Unavailable")
 					for range 2 {

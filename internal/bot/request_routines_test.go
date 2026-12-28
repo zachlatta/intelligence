@@ -384,7 +384,8 @@ func TestRequestScheduledTurnKeepsResultNotice(t *testing.T) {
 		t.Run(outcome, func(t *testing.T) {
 			f, m, id := scheduledRequest(t, outcome != "closed by hand")
 			if outcome == "closed by hand" {
-				next, _ := f.startChat("chief", "Leave that pickup scheduled", "agent-next")
+				next, a := f.startChat("chief", "Leave that pickup scheduled", "agent-next")
+				has(t, "prior request", a.TurnPrompt, openRequestsHeader, "Arrange a pickup")
 				if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", next.TurnID, m.ID, "done", "Arranged"); err != nil {
 					t.Fatal(err)
 				}
