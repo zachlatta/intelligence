@@ -90,6 +90,15 @@ func TestAffectedPackagesFallbackRules(t *testing.T) {
 		"internal/db/migrations/20261228T2030_add_col.sql",
 		"tools/go.mod",
 		"tools/go.sum",
+		".bun-version",
+		"package.json",
+		"bun.lock",
+		"scripts/build-web.mjs",
+		"scripts/with-test-postgres",
+		".intelligence/release.json",
+		".intelligence/queue.txt",
+		".intelligence/landing.txt",
+		".github/workflows/ci.yml",
 	} {
 		t.Run(trigger, func(t *testing.T) {
 			got, full, reason := AffectedPackages([]string{"internal/leaf/a.go", trigger}, "/repo", mod, pkgs)

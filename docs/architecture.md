@@ -750,7 +750,7 @@ MCP `structuredContent`. The default is 1000 rows, maximum 10000, with the SQL t
 by default) and a request limit of 1 MiB plus 64 KiB. SQL failures return tool `isError: true`; protocol and
 argument errors return JSON-RPC errors. Call `readme` first, then `schema_overview` to find
 relations and `describe_table` for exact columns before SQL. The embedded
-[SQL guide](internal/web/mcp_readme.md) includes tested examples to list runs, read one run
+[SQL guide](../internal/web/mcp_readme.md) includes tested examples to list runs, read one run
 and its events, find agents, and read transcripts. All app state reads use `query`;
 the former `schema`, `list_agents`, `read_transcript`, `list_runs` and `read_run` tools are removed.
 For transcript pages, filter `seq_start >` the last returned sequence; for event pages, use

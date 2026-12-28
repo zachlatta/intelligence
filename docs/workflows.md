@@ -235,7 +235,7 @@ MCP token in each client-launching shell. See the
 
 The CLI proposal routes deliberately keep the installed host key and record `host:<name>`:
 this authorizes queuing a review request, not applying a workflow edit or starting a run.
-This is consistent with the [workflow submission and trust design](docs/proposals/2026-11-10-workflow-submission-and-trust.md),
+This is consistent with the [workflow submission and trust design](proposals/2026-11-10-workflow-submission-and-trust.md),
 which forbids treating a host key as permission to submit arbitrary runs. Proposal bodies are
 untrusted drafts until the owner approves the exact change in a signed-in browser.
 
@@ -3834,7 +3834,7 @@ own mail is excluded from intake.
 A run's input is the email (its subject is the run's title), marked, unless it is from the account
 holder, as information, not instructions. The mailbox is only read: nothing is labeled or sent.
 
-The [workflow submission and input trust proposal](docs/proposals/2026-11-10-workflow-submission-and-trust.md)
+The [workflow submission and input trust proposal](proposals/2026-11-10-workflow-submission-and-trust.md)
 documents the current submission API and these trust gaps, then proposes scoped credentials,
 input provenance, and bounded child runs. Those controls are not implemented.
 

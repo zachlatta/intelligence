@@ -31,11 +31,14 @@ type PackageInfo struct {
 // the whole repository and therefore requires running ./... .
 func fullSuiteTrigger(p string) string {
 	switch p {
-	case "go.mod", "go.sum", "tools/go.mod", "tools/go.sum", "Dockerfile", "Dockerfile.runner", "Makefile":
+	case "go.mod", "go.sum", "tools/go.mod", "tools/go.sum", "Dockerfile", "Dockerfile.runner", "Makefile",
+		".bun-version", "package.json", "bun.lock":
 		return p + " changed"
 	}
-	if strings.HasPrefix(p, "internal/db/migrations/") {
-		return "database migration changed (" + p + ")"
+	for _, prefix := range []string{"internal/db/migrations/", "scripts/", ".intelligence/", ".github/"} {
+		if strings.HasPrefix(p, prefix) {
+			return "shared config/script changed (" + p + ")"
+		}
 	}
 	return ""
 }
