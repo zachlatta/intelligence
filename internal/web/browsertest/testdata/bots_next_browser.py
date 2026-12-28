@@ -6607,7 +6607,7 @@ def picked_picture(browser):
         app.settled()
         place = app.scroller(TOP)
         requests = []
-        page.on("request", lambda req: requests.append(req.url) if req.url.startswith(base) else None)
+        page.on("request", lambda req: requests.append(f"{req.method} {req.url}") if req.url.startswith(base) else None)
         view = page.locator("dialog[data-lightbox]")
         opener = chips.get_by_role("button", name="Open tiles.png")
         for how in ["outside", "Close", "Back", "Escape"]:
@@ -6634,7 +6634,13 @@ def picked_picture(browser):
             expect(chips.locator("[title]")).to_have_text(["sky.png", "notes.txt", "tiles.png"])
             app.still()
             check(place == app.scroller(TOP), f"{size}: closing by {how} moved the chat")
-        check(not requests, f"preview made requests: {requests}")
+        # a card on the page reads by itself, at any time: how its request stands, and its own frames; nothing else may be asked
+        asked, cards = list(requests), {f"POST {base}/api/bots/mcp/tools/call", f"GET {base}/embed/embed.js"}
+        for card in page.locator("iframe.mcp-app-frame").all():
+            cards.add("GET " + card.evaluate("f => f.src"))
+            cards.update("GET " + src for src in card.content_frame.locator("iframe.embed-frame").evaluate_all("all => all.map(f => f.src)"))
+        extra = [r for r in asked if r not in cards]
+        check(not extra, f"preview made requests: {extra}")
         if size == "phone":
             fits_a_finger(app, chips.get_by_role("button"))
         press(chips.get_by_role("button", name="Remove tiles.png"))
