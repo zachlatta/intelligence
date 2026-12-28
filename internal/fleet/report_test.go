@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -83,27 +85,67 @@ func TestReportWritesOnlyChanges(t *testing.T) {
 // A deploy migrates while the server before it still takes reports, and a rollback keeps the schema.
 func TestReportToleratesColumnsAddedByALaterServer(t *testing.T) {
 	t.Parallel()
-	r := New(dbtest.New(t).Owner)
-	rep := full()
-	record(t, r, rep, t1)
+	d := dbtest.New(t)
+	// One connection each, so the warm registry's is the one that reported before the migration.
+	registry := func() *Registry {
+		cfg, err := pgxpool.ParseConfig(d.OwnerURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.MaxConns = 1
+		p, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.Close)
+		return New(p)
+	}
+	backend := func(r *Registry) (pid int) {
+		t.Helper()
+		if err := r.p.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		return pid
+	}
+	warm, rep := registry(), full()
+	record(t, warm, rep, t1)
+	record(t, warm, rep, t1)
+	before := backend(warm)
 	// These views read whole rows, so a migration has to drop them to add a column.
-	if _, err := r.p.Exec(ctx, `DROP VIEW recorded_workspaces, recorded_agents CASCADE;
-		ALTER TABLE workspaces ADD COLUMN later text NOT NULL DEFAULT 'kept';
-		ALTER TABLE agents ADD COLUMN later text NOT NULL DEFAULT 'kept'`); err != nil {
+	if _, err := d.Owner.Exec(ctx, `DROP VIEW recorded_workspaces, recorded_agents CASCADE;
+		ALTER TABLE workspaces ADD COLUMN later text NOT NULL DEFAULT 'default';
+		ALTER TABLE agents ADD COLUMN later text NOT NULL DEFAULT 'default';
+		UPDATE workspaces SET later = 'set' WHERE id = 'w1';
+		UPDATE agents SET later = 'set' WHERE id = 'a1'`); err != nil {
 		t.Fatal(err)
 	}
-	r.p.Reset() // as after a rollback: connections that never saw the old layout
-	check := watchReportWrites(t, r)
-	record(t, r, rep, t1)
-	check("")
-	rep.Paseo.Workspaces[0].Name = "renamed"
-	rep.Paseo.Agents[0] = hostclient.Agent{ID: "a4", WorkspaceID: "w4"}
-	record(t, r, rep, t1)
-	check("DELETE a1, INSERT a4, INSERT w4, UPDATE w1")
-	var kept bool
-	if err := r.p.QueryRow(ctx, `SELECT (SELECT bool_and(later = 'kept') FROM workspaces)
-		AND (SELECT bool_and(later = 'kept') FROM agents)`).Scan(&kept); err != nil || !kept {
-		t.Fatalf("added columns kept = %v, %v", kept, err)
+	check := watchReportWrites(t, New(d.Owner))
+	for _, c := range []struct {
+		name string
+		r    *Registry
+	}{{"warm connection", warm}, {"new connection", registry()}} {
+		if err := c.r.Record(ctx, rep, t1); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		check("")
+		rep.Paseo.Workspaces[0].Name = c.name
+		record(t, c.r, rep, t1)
+		check("UPDATE w1")
+		rep.Paseo.Agents[0].Title = c.name
+		record(t, c.r, rep, t1)
+		check("UPDATE a1")
+		var later string
+		if err := d.Owner.QueryRow(ctx, `SELECT string_agg(id || ' ' || later, ', ' ORDER BY id)
+			FROM (SELECT id, later FROM workspaces UNION ALL SELECT id, later FROM agents) x`).Scan(&later); err != nil {
+			t.Fatal(err)
+		}
+		if want := "a1 set, a2 default, a3 default, w1 set, w2 default, w3 default"; later != want {
+			t.Errorf("%s: added columns = %q, want %q", c.name, later, want)
+		}
+	}
+	if after := backend(warm); after != before {
+		t.Fatalf("reported on connection %d, not the warm %d", after, before)
 	}
 }
 
