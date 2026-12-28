@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/gatewayrelay"
-	"github.com/zachlatta/intelligence/internal/secretbroker"
+	"github.com/zachlatta/intelligence/internal/pdwcalls"
 )
 
 // A Paseo bot's PDW calls (README, Bots: PDW identity on Paseo). Its agents' pdw CLI is pointed at
@@ -79,7 +79,7 @@ func HostPDWLogin(home string) func() (PDWLogin, error) {
 // every bot's did before, and so with no principal. It never goes as another bot. An agent asking
 // on another's path is refused.
 //
-// A proposal (secretbroker.PDWProposals) goes out as the bot or not at all: an approval token granted to the
+// A proposal (pdwcalls.Proposals) goes out as the bot or not at all: an approval token granted to the
 // host's login, and bound to no bot, would approve a nameless one with no person looking. So does
 // asking for, claiming or taking back such a token, or the host would be granted it. The refusal
 // says what to do (refuseProposal).
@@ -320,11 +320,11 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 		b.refuseProposal(w, turn, path, errors.New("this host does not know the turn"))
 		return
 	}
-	if proposal && secretbroker.PDWBotAllows(r.Method, path) != nil {
+	if proposal && !pdwcalls.BotMay(r.Method, path) {
 		botPDWError(w, http.StatusForbidden, "forbidden", "this call was not sent: a bot may only ask for, claim or withdraw an approval token here")
 		return
 	}
-	if !known || !b.Enabled(turn.bot) || secretbroker.PDWBotAllows(r.Method, path) != nil {
+	if !known || !b.Enabled(turn.bot) || !pdwcalls.BotMay(r.Method, path) {
 		b.direct(w, r, path, nil)
 		return
 	}
@@ -361,12 +361,12 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 
 const approvalTokenRequests = "/api/approval-token-requests"
 
-// proposes is the path, of secretbroker.PDWProposals or an approval token request's, that a call on
+// proposes is the path, of pdwcalls.Proposals or an approval token request's, that a call on
 // path would reach PDW as, "" for none: direct's JoinPath decodes the path once more, so it is what
 // that makes of it, cleaned, that counts.
 func proposes(path string) string {
 	to := pathpkg.Clean((&url.URL{Path: "/"}).JoinPath(path).Path)
-	if slices.Contains(secretbroker.PDWProposals, to) || to == approvalTokenRequests || strings.HasPrefix(to, approvalTokenRequests+"/") {
+	if slices.Contains(pdwcalls.Proposals, to) || to == approvalTokenRequests || strings.HasPrefix(to, approvalTokenRequests+"/") {
 		return to
 	}
 	return ""

@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/pdwcalls"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 )
 
@@ -38,7 +38,7 @@ import (
 // reviewed). A bot turn's is intelligence-bot-<turn>, labelled with the bot's slug, the turn and
 // the host, and asserts bot:<slug>, in a container (by its run credential) or on Paseo (by the
 // turn). A Paseo turn's nameless child serves its reads alone: what it proposes goes by its name or
-// is refused (pdwNeedsName). A child is replaced before it would expire or idle out, and at once
+// is refused (pdwcalls.NeedsName). A child is replaced before it would expire or idle out, and at once
 // when the gateway reports PDW refused it, so an agent never sees an expiry. Every child is a
 // derived_credentials row (kind pdw_token, upstream_ref PDW's token id); a replaced child, an expired one and every
 // child of a revoked run credential is revoked through the issuer by the sweep, with backoff on
@@ -378,16 +378,11 @@ var pdwReadTools = []string{
 	"intelligence__readme", "intelligence__schema_overview", "intelligence__describe_table", "intelligence__query",
 }
 
-var pdwToolRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
-
 // pdwToolsAPI is the tool a request on PDW's tools API names ("" for GET /api/tools), or a
 // refusal: the /pdw/ route reaches nothing else.
 func pdwToolsAPI(method, path string) (string, error) {
-	if path == "/api/tools" && method == http.MethodGet {
-		return "", nil
-	}
-	tool, ok := strings.CutPrefix(path, "/api/tools/")
-	if !ok || !pdwToolRE.MatchString(tool) || method != http.MethodPost {
+	tool, ok := pdwcalls.Tool(method, path)
+	if !ok {
 		return "", &DeniedError{Reason: "the /pdw/ route reaches only PDW's tools API: GET /api/tools and POST /api/tools/<tool>"}
 	}
 	return tool, nil
@@ -412,28 +407,13 @@ func PDWAllows(access, method, path string) error {
 	return nil
 }
 
-// pdwApprovalAskRE is a request for a temporary approval token: asked, read, claimed or taken back
-// by whoever asked. Deciding one is PDW's reviewers' alone, on other paths.
-var pdwApprovalAskRE = regexp.MustCompile(`^/api/approval-token-requests(/[A-Za-z0-9_-]{1,64}(/(claim|withdraw))?)?$`)
-
 // PDWBotAllows is PDWAllows for a bot turn: PDW's tools API with write access, and requests for
 // approval tokens, so PDW binds what the bot is granted to the bot's own principal.
 func PDWBotAllows(method, path string) error {
-	if (method == http.MethodGet || method == http.MethodPost) && pdwApprovalAskRE.MatchString(path) {
+	if pdwcalls.BotMay(method, path) {
 		return nil
 	}
 	return PDWAllows("write", method, path)
-}
-
-// PDWProposals are the calls that make a mutation request in PDW, in the caller's name: these tools,
-// by no other name. PDW's MCP endpoint makes them too, but does not take a pdw login.
-var PDWProposals = []string{"/api/tools/propose_mutation", "/api/tools/onepassword_request_credential"}
-
-// pdwNeedsName is whether a Paseo bot makes this call in its own name or not at all: a proposal, or
-// asking for, claiming or taking back an approval token. PDW could match a proposal with no
-// principal to an approval token bound to none, and approve it with no person looking.
-func pdwNeedsName(method, path string) bool {
-	return method == http.MethodPost && (slices.Contains(PDWProposals, path) || pdwApprovalAskRE.MatchString(path))
 }
 
 // pdwPolicy is what a run or bot turn may do with PDW: the account's pdw catalog entry, requested
@@ -570,7 +550,7 @@ func (b *Broker) PDWToken(ctx context.Context, req PDWRequest) (PDWToken, error)
 		return PDWToken{}, ErrEngine
 	}
 	paseo := rt.ID == "" // a Paseo bot turn: only it has no run credential
-	tok, err := b.pdwChild(ctx, rt, pol, req.Rejected, paseo && pdwNeedsName(req.Method, req.Path))
+	tok, err := b.pdwChild(ctx, rt, pol, req.Rejected, paseo && pdwcalls.NeedsName(req.Method, req.Path))
 	return tok, deny(pol.name, err)
 }
 
