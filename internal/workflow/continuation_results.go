@@ -207,7 +207,8 @@ func needsRestore(ctx context.Context, tx pgx.Tx, r run, lost []input) (bool, er
 // Behavior), which it keeps either way. A stalled run that needsRestore gets it by continue_email,
 // which restores an archived agent and its workspace first; the run waits on that command, so a
 // failure or an expiry is followed (emailContinued) and never leaves it running with no agent at
-// work. The one difference: continue_email also goes when AfterCommand failed (fleet.Claim).
+// work. Fleet releases continue_email even if AfterCommand failed or expired. Only send_message
+// picks up additional sub-agents when a pending park finishes.
 func (e *Engine) sendToOrchestrator(ctx context.Context, tx pgx.Tx, r run, lost []input, msg hostclient.AgentArgs) (fleet.Command, error) {
 	restore, err := needsRestore(ctx, tx, r, lost)
 	if err != nil {
