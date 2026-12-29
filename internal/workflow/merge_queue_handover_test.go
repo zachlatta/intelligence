@@ -66,6 +66,7 @@ func TestHandoverDetectsChanges(t *testing.T) {
 		"Item.Bytes":        func(h *handover) { h.Item.Bytes++ },
 		"Item.SHA256":       func(h *handover) { h.Item.SHA256 += "2" },
 		"Item.SoloWhy":      func(h *handover) { h.Item.SoloWhy = "" },
+		"Item.ReviewedOn":   func(h *handover) { h.Item.ReviewedOn = "main" },
 	}
 	// Item is covered by its individual fields.
 	if len(mutations) != reflect.TypeOf(h).NumField()-1+reflect.TypeOf(h.Item).NumField() {

@@ -67,6 +67,7 @@ type ContainerTrainItem struct {
 	Title        string   `json:"title,omitempty"`
 	SoloWhy      string   `json:"soloWhy,omitempty"`
 	Priority     int      `json:"priority,omitempty"`
+	ReviewedOn   string   `json:"reviewedOn,omitempty"`
 }
 
 // ContainerTrainArgs is the payload of the run_container_train host command.
@@ -156,6 +157,8 @@ func (a ContainerTrainArgs) Validate() error {
 			return fmt.Errorf("item %d: headSha must be a commit sha", i)
 		case it.BaseSHA != "" && !shaRE.MatchString(it.BaseSHA):
 			return fmt.Errorf("item %d: baseSha must be a commit sha", i)
+		case it.ReviewedOn != "" && !shaRE.MatchString(it.ReviewedOn):
+			return fmt.Errorf("item %d: reviewedOn must be a commit sha", i)
 		}
 		seenRuns[it.RunID] = true
 	}

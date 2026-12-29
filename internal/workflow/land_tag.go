@@ -161,7 +161,9 @@ func checkedLanding(ctx context.Context, tx pgx.Tx, account int64, repo, sha str
 	var runID string
 	// pushed is NULL when nobody knows whether the push arrived: that is no landing.
 	err = tx.QueryRow(ctx, `SELECT run_id::text FROM repo_land_requests WHERE account_id = $1 AND repo = $2 AND landed_sha = $3
-		AND kind = 'land' AND status = 'landed' AND pushed IS TRUE ORDER BY id DESC LIMIT 1`, account, repo, sha).Scan(&runID)
+		AND kind = 'land' AND status = 'landed' AND pushed IS TRUE
+		AND NOT (direct_why <> '' AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = run_id AND r.runtime = 'paseo')) -- a V1 run's own push, below
+		ORDER BY id DESC LIMIT 1`, account, repo, sha).Scan(&runID)
 	if err == nil {
 		return runID, nil
 	}

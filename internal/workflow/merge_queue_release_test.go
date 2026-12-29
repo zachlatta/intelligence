@@ -1301,8 +1301,9 @@ func TestTrainProgress(t *testing.T) {
 				if err := g.engine().ReconcileStalls(t.Context()); err != nil {
 					t.Fatal(err)
 				}
-				if g.one("SELECT status FROM workflow_runs WHERE idle_since >= $1 AND stall_checked_at IS NOT NULL", g.now) != Running {
-					t.Fatal("progress did not restart the idle interval")
+				// It waits for the queue, which tells it: nobody asks it to go on, however long that takes.
+				if g.one("SELECT status||':'||(idle_since IS NULL)::text||':'||(SELECT count(*) FROM workflow_run_continuations) FROM workflow_runs") != Running+":true:2" {
+					t.Fatal("a run whose change is in the queue counts as idle")
 				}
 			}
 			g.until("ready")

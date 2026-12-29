@@ -7,7 +7,8 @@ package workflow
 //     runs the repository's checks and compares the result with the approved commit
 //     (runner.CheckLand); the move carries what it read, and the server decides and records it
 //     (land_checks): land, run the review gate again and keep the sign-off, or go back to the
-//     sign-off step with the reason.
+//     sign-off step with the reason. What may land goes in the merge queue while that lands, and
+//     else the run pushes it (land_route.go).
 //   - a V2 run's land service compares them under its lease, just before the push (land.go).
 
 import (
@@ -149,7 +150,8 @@ func (e *Engine) landV1(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 		} else if gate != ReleasesOff {
 			return "", conflict("No current signed change. Do not push.")
 		}
-		return "No sign-off of this run recorded an approved commit, so there is nothing to compare: land it the way its land step says.", nil
+		return "No sign-off of this run recorded an approved commit, so there is nothing to compare: land it the way its land step says.",
+			e.event(ctx, tx, r, landDirectEvent, ptr(r.Step), nil, "No sign-off of it recorded an approved commit.")
 	}
 	c := m.Check
 	switch {
@@ -179,8 +181,20 @@ func (e *Engine) landV1(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	}
 	switch outcome {
 	case runner.LandRuleLand:
+		direct := "It was told to push before, and had not said how that went."
+		if told, err := toldToPush(ctx, tx, r, *c, e.Now()); err != nil {
+			return "", err
+		} else if !told {
+			var msg string
+			if msg, direct, err = e.routeLand(ctx, tx, k, r, "", c.Head); err != nil || msg != "" {
+				return msg, err
+			}
+		}
 		note, err := e.reserveWorker(ctx, tx, k, r, *c)
 		if err != nil {
+			return "", err
+		}
+		if err := e.event(ctx, tx, r, landDirectEvent, ptr(r.Step), nil, direct); err != nil {
 			return "", err
 		}
 		return note + fmt.Sprintf("Land it on the sign-off it has: %s. Checks: %s. No new sign-off and no new review.\n\n"+

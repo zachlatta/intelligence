@@ -45,6 +45,7 @@ const (
 	PlanNoCommits = "no_bundle" // its commits did not come, or not whole
 	PlanSchema    = "schema"    // main's live version cannot run on its migrations
 	PlanOnMain    = "on_main"   // main has all of it
+	PlanReview    = "review"    // main moved under it so that its review runs again before it lands (PlanOptions.reviewFirst)
 )
 
 // PlanItem is a signed change: the approved commit, main's commit it was on and its PatchIDs (as
@@ -59,6 +60,8 @@ type PlanItem struct {
 	Bytes        int64    `json:"bytes"`
 	SHA256       string   `json:"sha256"`
 	SoloWhy      string   `json:"soloWhy,omitempty"` // its owner asked for a train of its own
+	// ReviewedOn is main's commit that its repeated review at the land step passed on, "" with none.
+	ReviewedOn string `json:"reviewedOn,omitempty"`
 }
 
 // PlanRequest is a repository's queue in order. SinceBase, when set, is the base of the last plan of
@@ -212,6 +215,7 @@ type PlanOptions struct {
 	migrations     []string // literal migration directories on the pinned base
 	schema         []string // additional paths requiring isolated compatibility checks on release
 	release        bool     // only TrainHost.Assemble, independent of the repository's requested mode
+	reviewFirst    bool     // a change that needs its review again stays out: nobody reviews an assembled container release
 
 	takeBack func(ctx context.Context, env []string, repo, tip, from, to string) ([]string, error) // tests; nil: revertConflicts
 }
@@ -689,7 +693,7 @@ func (p *planner) assemble(ctx context.Context, onto string, batch []waiting) (c
 		if len(cars) >= limit {
 			break
 		}
-		key := onto + " " + w.Sha
+		key := onto + " " + w.Sha + w.ReviewedOn
 		a, ok := p.tried[key]
 		if !ok {
 			if a.out, err = p.couple(ctx, onto, w); err != nil {
@@ -787,7 +791,7 @@ func (p *planner) couple(ctx context.Context, onto string, w waiting) (PlanOutco
 	} else if why != "" {
 		return refuse(PlanSchema, why)
 	}
-	c, err := CheckLand(ctx, p.env, p.repo, LandQuery{exactNames: len(policy.roots) > 0, Approved: w.Sha, Head: o.Tip, Base: onto, Repo: path.Base(strings.TrimSuffix(strings.TrimRight(p.q.Remote, "/"), ".git"))})
+	c, err := CheckLand(ctx, p.env, p.repo, LandQuery{exactNames: len(policy.roots) > 0, Approved: w.Sha, Head: o.Tip, Base: onto, ReviewedOn: w.ReviewedOn, Repo: path.Base(strings.TrimSuffix(strings.TrimRight(p.q.Remote, "/"), ".git"))})
 	if err != nil {
 		return o, err
 	}
@@ -795,7 +799,15 @@ func (p *planner) couple(ctx context.Context, onto string, w waiting) (PlanOutco
 	case LandRuleSignoff:
 		return refuse(PlanChanged, why)
 	case LandRuleReview:
-		o.SecondReview, o.ReviewWhy = true, why
+		switch {
+		case !p.o.reviewFirst:
+			o.SecondReview, o.ReviewWhy = true, why
+		case onto == p.base:
+			return refuse(PlanReview, why)
+		default:
+			// It is a change of this train that it meets, which may yet stay out.
+			return refuse(PlanLater, "it waits for what comes before it to land: "+why)
+		}
 	}
 	n, err := git(ctx, p.env, p.repo, "rev-list", "--count", onto+".."+o.Tip)
 	if err != nil {

@@ -82,7 +82,7 @@ func (h handover) equal(other handover) bool {
 
 func equalPlanItem(a, b runner.PlanItem) bool {
 	return a.RunID == b.RunID && a.Sha == b.Sha && a.Base == b.Base && slices.Equal(a.Patch, b.Patch) &&
-		a.ReviewDigest == b.ReviewDigest && a.Bundle == b.Bundle && a.Bytes == b.Bytes && a.SHA256 == b.SHA256 && a.SoloWhy == b.SoloWhy
+		a.ReviewDigest == b.ReviewDigest && a.Bundle == b.Bundle && a.Bytes == b.Bytes && a.SHA256 == b.SHA256 && a.SoloWhy == b.SoloWhy && a.ReviewedOn == b.ReviewedOn
 }
 
 // Keep the watchdog's continuation budget, but start a fresh idle interval
@@ -108,7 +108,7 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string,
 		return "", err
 	}
 	if !e.releasesBound() {
-		return "", conflict("Train releases are disabled.")
+		return "", conflict("This server is not set up for the merge queue's releases.")
 	}
 	k, err := e.workerRepo(ctx, tx, initial)
 	if err != nil {
@@ -203,7 +203,7 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string,
 			return "", err
 		}
 	}
-	return "Queued for the land service. Do not push.", e.event(ctx, tx, r, "land_requested", ptr(r.Step), nil, "Handed the signed change to the land service.")
+	return queuedText, e.event(ctx, tx, r, "land_requested", ptr(r.Step), nil, "Handed the signed change to the land service.")
 }
 
 // admits refuses r's change while a's checks run without a wall around them: they can read what the release
@@ -367,10 +367,10 @@ func trainRecords(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo,
 		  AND r.step = $3 AND c.created_at > $4 AND c.approved_at > $4 AND approved.at > $4
 		  AND approved.kind IN ('signoff_approved', 'signoff_auto')
 		  AND EXISTS (SELECT 1 FROM workflow_run_events x WHERE x.run_id = r.id AND x.to_step = r.step
-		              AND x.kind = 'next' AND x.id > approved.id)
+		              AND x.kind IN ('next', 'skip') AND x.id > approved.id)
 		FOR UPDATE OF c`, r.ID, h.Change, r.Step, a.since, r.Status).Scan(&sign, &h.Approval, &h.Entry)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return h, conflict("No fresh sign-off and active landing step.")
+		return h, conflict("Its sign-off is from before the owner turned landing on, or it is not at its landing step on it.")
 	}
 	if err != nil {
 		return h, err
@@ -411,25 +411,23 @@ func trainRecords(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo,
 }
 
 // trainEligibility is trainRecords, and what the hosts say of r's checkout and its gates.
-// Walled container trains skip HOST_RELEASE_MEMBER_KEY inspection and verify gates directly from
-// server-recorded gate attestations / gate heads (bundles come from V2 run_artifacts or V1
-// repo_change_bundles).
+// Walled container trains ask no host: the server's own records say it, and the bundles hold the commits.
+// The gates and reviews count as they do for the same run's ordinary landing: landAttested has a V2 run's
+// (trainRecords), and gateEvidence a V1 run's.
 func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo, r run, line []queueChange) (handover, error) {
 	h, err := trainRecords(ctx, tx, a, k, r, line)
 	if err != nil {
 		return h, err
 	}
 	if a.container {
+		if r.Runtime == RuntimeContainer {
+			return h, nil
+		}
 		for _, i := range gatesBefore(r.Def, r.Step) {
-			verdict, err := gateEvidence(ctx, tx, k, r.ID, r.Def.Steps[i].ID, h.Item.Sha)
-			if err != nil {
+			if verdict, err := gateEvidence(ctx, tx, k, r.ID, r.Def.Steps[i].ID, h.Item.Sha); err != nil {
 				return h, err
-			}
-			if verdict == "waiting" {
-				return h, runWaits("Waiting for a required gate.")
-			}
-			if verdict != "pass" {
-				return h, conflict("A required gate is missing.")
+			} else if verdict != "pass" {
+				return h, conflict("The gate %q is not passed.", r.Def.Steps[i].Title)
 			}
 		}
 		return h, nil

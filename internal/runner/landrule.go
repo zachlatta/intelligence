@@ -353,6 +353,7 @@ type LandQuery struct {
 	ApprovedBase string   // the base branch's commit it was on, and its PatchIDs, as the approval kept them:
 	Patch        []string // used when the checkout no longer has the commit
 	Reviewed     string   // the commit whose review at the land step passed last ("" none)
+	ReviewedOn   string   // or the base branch's commit that review was on, for who does not have the reviewed one
 	Head, Base   string   // the rebased commit, and the base branch it is on
 	Repo         string   // the repository's name
 }
@@ -489,6 +490,11 @@ func CheckLand(ctx context.Context, env []string, repo string, q LandQuery) (Lan
 	if q.Reviewed != "" {
 		if mb, err := git(ctx, env, repo, "merge-base", c.Base, q.Reviewed); err == nil {
 			c.From = mb
+		}
+	}
+	if shaRE.MatchString(q.ReviewedOn) {
+		if _, err := git(ctx, env, repo, "merge-base", "--is-ancestor", q.ReviewedOn, c.Base); err == nil {
+			c.From = q.ReviewedOn
 		}
 	}
 	c.Moved = c.From != c.Base

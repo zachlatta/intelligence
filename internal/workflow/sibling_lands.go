@@ -447,6 +447,9 @@ func (e *Engine) landed(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	if err := e.finishWorker(ctx, tx, r, *l); err != nil {
 		return "", err
 	}
+	if err := e.recordDirectPush(ctx, tx, r, *l); err != nil {
+		return "", err
+	}
 	text := fmt.Sprintf("Pushed %s..%s to the base branch: %d %s changed", shortSha(l.Base), shortSha(l.Landed), l.Files, plural(l.Files, "file", "files"))
 	if len(l.Renamed) > 0 {
 		text += ", " + fmt.Sprint(len(l.Renamed)) + " renamed or moved"

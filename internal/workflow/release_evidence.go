@@ -121,9 +121,10 @@ func setupEvidence(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority
 	return "pass", nil
 }
 
-// gateEvidence says the run's gate step passed at sha. A V2 run has the checks and the verdict recorded
-// for that very commit. A V1 run left the gate forward from a clean checkout at sha, and was not back at it
-// or before it since. A move that brought no commit is no pass of one.
+// gateEvidence says the run's gate step passed, for a release of its signed commit sha. A V2 run has the checks
+// and the verdict recorded for that very commit. A V1 run left the gate forward, and was not back at it or before
+// it since: an ordinary landing asks no more of it. Later steps add small commits and a rebase, and the sign-off,
+// which the landing compares with, is for what came of them.
 func gateEvidence(ctx context.Context, tx pgx.Tx, k queueRepo, runID, step, sha string) (string, error) {
 	if !uuidRe.MatchString(runID) {
 		return "fail", nil
@@ -141,9 +142,9 @@ func gateEvidence(ctx context.Context, tx pgx.Tx, k queueRepo, runID, step, sha 
 	}
 	var passed bool
 	if r.Runtime != RuntimeContainer {
-		err := tx.QueryRow(ctx, `SELECT x.kind='next' AND x.to_step>$2 AND EXISTS(SELECT 1 FROM workflow_run_gate_heads h WHERE h.event_id=x.id AND h.sha=$3)
+		err := tx.QueryRow(ctx, `SELECT x.kind IN ('next','skip') AND x.to_step>$2
  FROM workflow_run_events x WHERE x.run_id=$1 AND x.to_step IS NOT NULL AND (x.step=$2 OR x.to_step<=$2)
- ORDER BY x.id DESC LIMIT 1`, r.ID, at, sha).Scan(&passed)
+ ORDER BY x.id DESC LIMIT 1`, r.ID, at).Scan(&passed)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return "", err
 		}

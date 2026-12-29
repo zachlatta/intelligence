@@ -98,23 +98,18 @@ func TestServerEvidenceGates(t *testing.T) {
 	want(v1, signed, "fail") // it only entered the gate
 	move("next", 1, 2, signed)
 	want(v1, signed, "pass")
-	want(v1, other, "fail")
+	want(v1, other, "pass") // the sign-off is for what came of it since, as in an ordinary landing
 	evidenceOf(t, e, g.a, signed, "gate:"+v1+":build", "fail")
 	evidenceOf(t, e, g.a, signed, "gate:"+v1+":none", "fail")
 	move("back", 2, 0, signed)
 	want(v1, signed, "fail")
 	move("next", 0, 1, signed)
+	want(v1, signed, "fail") // it only entered the gate again
 	move("skip", 1, 2, signed)
-	want(v1, signed, "fail")
+	want(v1, signed, "pass")
 	move("back", 2, 1, "")
-	move("next", 1, 2, other) // the gate passed another commit, and the first sign-off after it has signed
 	want(v1, signed, "fail")
-	want(v1, other, "pass")
-	move("back", 2, 1, "")
-	move("next", 1, 2, "") // a CLI that does not say, or a checkout with uncommitted work
-	want(v1, signed, "fail")
-	move("back", 2, 1, "")
-	move("next", 1, 2, signed)
+	move("next", 1, 2, "") // a CLI that names no commit
 	want(v1, signed, "pass")
 
 	sha := g.heads[v2]

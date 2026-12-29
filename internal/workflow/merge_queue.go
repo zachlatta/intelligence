@@ -336,7 +336,7 @@ func selectReady(line []queueChange) []queueChange {
 func queueInputs(ready []queueChange) string {
 	h := sha256.New()
 	for _, c := range ready {
-		_, _ = fmt.Fprintf(h, "%s %s %s %q\n", c.run, c.item.Sha, c.item.Bundle, c.item.SoloWhy)
+		_, _ = fmt.Fprintf(h, "%s %s %s %q %s\n", c.run, c.item.Sha, c.item.Bundle, c.item.SoloWhy, c.item.ReviewedOn)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -351,7 +351,8 @@ func (e *Engine) queueLine(ctx context.Context, tx pgx.Tx, k queueRepo) ([]queue
 			c.id, c.sha, c.base, c.patch, c.approved_at, c.hold_state, coalesce(c.hold_run_id::text, ''), c.hold_kind,
 			a.run_id IS NOT NULL, EXISTS (SELECT 1 FROM workflow_run_events d WHERE d.run_id = r.id AND d.kind = 'denied' AND d.step = c.step AND d.id > c.approved_event_id),
 			coalesce(i.solo_why, ''), i.removed_at IS NOT NULL, coalesce(i.removed_by, ''), coalesce(i.removed_why, ''),
-			coalesce(b.id::text, p.id::text, ''), coalesce(b.head, n.head, ''), coalesce(b.size_bytes, p.bytes, 0), coalesce(b.sha256, p.sha256, '')
+			coalesce(b.id::text, p.id::text, ''), coalesce(b.head, n.head, ''), coalesce(b.size_bytes, p.bytes, 0), coalesce(b.sha256, p.sha256, ''),
+			CASE WHEN r.runtime = 'paseo' THEN coalesce((SELECT k.base FROM land_checks k WHERE k.change_id = c.id AND k.review = 'pass' ORDER BY k.id DESC LIMIT 1), '') ELSE '' END
 		FROM workflow_runs r
 		JOIN LATERAL (SELECT * FROM signoff_changes c WHERE c.run_id = r.id ORDER BY c.id DESC LIMIT 1) c ON true
 		LEFT JOIN land_approvals a ON a.run_id = r.id
@@ -376,7 +377,7 @@ func (e *Engine) queueLine(ctx context.Context, tx pgx.Tx, k queueRepo) ([]queue
 		var stands, denied, removed bool
 		it := &c.item
 		if err := rows.Scan(&c.run, &repo, &host, &repoURL, &runtime, &origin, &c.change, &it.Sha, &it.Base, &it.Patch, &c.signedAt, &holdState, &holdRun, &holdKind,
-			&stands, &denied, &it.SoloWhy, &removed, &removedBy, &removedWhy, &it.Bundle, &head, &it.Bytes, &it.SHA256); err != nil {
+			&stands, &denied, &it.SoloWhy, &removed, &removedBy, &removedWhy, &it.Bundle, &head, &it.Bytes, &it.SHA256, &it.ReviewedOn); err != nil {
 			return nil, err
 		}
 		// PlanItem omits an empty patch in saved handovers and commands.

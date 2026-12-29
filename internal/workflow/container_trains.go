@@ -67,52 +67,6 @@ type BundleBlobRef struct {
 	ExpectedBytes int64
 }
 
-// tryContainerTrainHandover admits an eligible V2 container run calling ordinary `intelligence
-// workflow land` into the merge queue handover when a walled container release authority is on.
-// Changes touching .intelligence/environment.yaml or .github/workflows/ (or otherwise ineligible
-// for a train) return handed=false so e.land falls back to ordinary single-run land.
-func (e *Engine) tryContainerTrainHandover(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo, r run, head, attested string) (string, bool, error) {
-	if serviceMoveFrom(ctx) {
-		return "", false, nil
-	}
-	if caller := callerAgentIDFrom(ctx); caller != "" && r.Orchestrator != "" && caller != r.Orchestrator {
-		return "", false, nil
-	}
-	report := runnerReportFrom(ctx)
-	if report.Uncommitted != 0 {
-		return "", false, nil
-	}
-	line, err := e.queueLine(ctx, tx, k)
-	if err != nil {
-		return "", false, err
-	}
-	h, err := trainEligibility(ctx, tx, a, k, r, line)
-	if err != nil {
-		var refusal *Refusal
-		if errors.As(err, &refusal) {
-			return "", false, nil // e.g., .intelligence/environment.yaml, .github/workflows/, no bundle
-		}
-		return "", false, err
-	}
-	if h.Item.Sha != head {
-		return "", false, nil
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, attested, requested_at, status, handover, detail)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, 'landing', $8, 'waiting for train assembly')`,
-		r.Account, r.ID, k.repo, r.Step, head, attested, e.Now(), h); err != nil {
-		return "", false, err
-	}
-	if report.HasAgents {
-		if err := recordStepAgents(ctx, tx, r); err != nil {
-			return "", false, err
-		}
-	}
-	if err := e.event(ctx, tx, r, "land_requested", ptr(r.Step), nil, "Handed the signed change to the land service."); err != nil {
-		return "", false, err
-	}
-	return "Queued for the land service. Do not push.", true, nil
-}
-
 // pickContainerTrainHost picks any online available V2 container host for account (permanent OR
 // ephemeral burst devbox), preferring the host with the most free RAM and CPU in host_capacity,
 // and returns its allocatable CPU/memory bounds for sizing the train container.
@@ -408,13 +362,16 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 		}
 
 		host, allocCPUs, allocMem, err := e.pickContainerTrainHost(ctx, tx, k.account)
-		if err != nil || host == "" {
+		if err != nil {
 			return err
 		}
 		trainCPUs, trainMemMB := containerTrainResources(allocCPUs, allocMem)
 		image, err := e.latestRuntimeImage(ctx, tx)
-		if err != nil || image == "" {
+		if err != nil {
 			return err
+		}
+		if host == "" || image == "" {
+			return e.waitForReleaseHost(ctx, tx, requests)
 		}
 
 		// Last, since a land that holds the lane has its run locked.
@@ -472,6 +429,7 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 				Title:        ch.title,
 				SoloWhy:      ch.soloWhy,
 				Priority:     ch.priority,
+				ReviewedOn:   ch.item.ReviewedOn,
 			})
 		}
 
@@ -1213,7 +1171,11 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 
 		switch tr.Outcome {
 		case runner.TrainOutcomeLaneTimeout:
-			return t.abort(ctx, tx, cmp.Or(strings.TrimSpace(tr.Detail), "Timed out waiting for the deployment lane."), false, now)
+			why := cmp.Or(strings.TrimSpace(tr.Detail), "Timed out waiting for the deployment lane.")
+			if err := refuseTrainItems(ctx, tx, t.ID, tr, why, now); err != nil {
+				return err
+			}
+			return t.abort(ctx, tx, why, true, now)
 
 		case runner.TrainOutcomePushed:
 			if t.Lease == "" || t.Phase != "pushing" {
@@ -1335,35 +1297,8 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 			if err := t.release(ctx, tx, now); err != nil {
 				return err
 			}
-			culprits := map[string]string{}
-			for _, it := range tr.Items {
-				if it.Culprit || it.Status == "ejected" || it.Status == "checks_failed" {
-					why := strings.TrimSpace(it.Why)
-					if why == "" {
-						why = strings.TrimSpace(tr.Detail)
-					}
-					if why == "" {
-						why = "failed release checks during train triage"
-					}
-					culprits[it.RunID] = why
-				}
-			}
-			if tr.CulpritRunID != "" {
-				if _, ok := culprits[tr.CulpritRunID]; !ok {
-					why := strings.TrimSpace(tr.Detail)
-					if why == "" {
-						why = "failed release checks during train triage"
-					}
-					culprits[tr.CulpritRunID] = why
-				}
-			}
-			for runID, why := range culprits {
-				if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
-					SET status = 'checks_failed', lease_id = NULL, finished_at = $3, detail = $4
-					WHERE train_id = $1::uuid AND run_id = $2::uuid AND status = 'landing'`,
-					t.ID, runID, now, why); err != nil {
-					return err
-				}
+			if err := refuseTrainItems(ctx, tx, t.ID, tr, "failed release checks during train triage", now); err != nil {
+				return err
 			}
 			if err := requeueClean("retrying without ejected change"); err != nil {
 				return err
@@ -1380,34 +1315,10 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 				return err
 			}
 			for _, it := range tr.Items {
-				if it.Status != "conflict" && len(it.ConflictFiles) == 0 {
+				if !isTrainItemExcluded(it.Status) && len(it.ConflictFiles) == 0 {
 					continue
 				}
-				detail := strings.TrimSpace(it.Why)
-				if len(it.ConflictFiles) > 0 {
-					files := strings.Join(it.ConflictFiles, ", ")
-					if detail != "" {
-						detail = fmt.Sprintf("conflict in %s: %s", files, detail)
-					} else {
-						detail = "conflict in " + files
-					}
-				}
-				if detail == "" {
-					detail = strings.TrimSpace(tr.Detail)
-				}
-				if detail == "" {
-					detail = "merge conflict on base branch"
-				}
-				if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
-					SET status = 'conflict', lease_id = NULL, finished_at = $3, detail = $4
-					WHERE train_id = $1::uuid AND run_id = $2::uuid AND status = 'landing'`,
-					t.ID, it.RunID, now, detail); err != nil {
-					return err
-				}
-				if _, err := tx.Exec(ctx, `UPDATE repo_queue_items
-					SET state = 'conflict', why = $2, files = $3, conflicts_with = $4::uuid[], updated_at = $5
-					WHERE run_id = $1::uuid`,
-					it.RunID, detail, notNil(it.ConflictFiles), notNil(it.ConflictWith), now); err != nil {
+				if err := settleExcludedTrainItem(ctx, tx, t.ID, it, tr.Detail, now); err != nil {
 					return err
 				}
 			}
@@ -1462,38 +1373,14 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 			if why == "" {
 				why = "release checks failed"
 			}
-			var count int
-			if err := tx.QueryRow(ctx, `SELECT count(*) FROM repo_land_requests WHERE train_id = $1::uuid AND status = 'landing'`, t.ID).Scan(&count); err != nil {
+			// The branch fails the check by itself, or nobody could tell which change does, unless one is named.
+			if err := refuseTrainItems(ctx, tx, t.ID, tr, why, now); err != nil {
 				return err
 			}
-			if count == 1 {
-				if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
-					SET status = 'checks_failed', lease_id = NULL, finished_at = $2, detail = $3
-					WHERE train_id = $1::uuid AND status = 'landing'`, t.ID, now, why); err != nil {
-					return err
-				}
-			} else {
-				ejected := false
-				for _, it := range tr.Items {
-					if it.Culprit || it.Status == "checks_failed" || it.Status == "ejected" {
-						ejected = true
-						itemWhy := strings.TrimSpace(it.Why)
-						if itemWhy == "" {
-							itemWhy = why
-						}
-						if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
-							SET status = 'checks_failed', lease_id = NULL, finished_at = $3, detail = $4
-							WHERE train_id = $1::uuid AND run_id = $2::uuid AND status = 'landing'`,
-							t.ID, it.RunID, now, itemWhy); err != nil {
-							return err
-						}
-					}
-				}
-				if err := requeueClean("retrying after check failure"); err != nil {
-					return err
-				}
-				retryClean = ejected
+			if err := requeueClean("retrying after check failure"); err != nil {
+				return err
 			}
+			retryClean = trainCulprit(tr)
 			return t.step(ctx, tx, "restarted", why, now)
 
 		case runner.TrainOutcomeNotRun:
@@ -1501,7 +1388,7 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 			if why == "" {
 				why = "container train did not run"
 			}
-			if err := refuseUnplannedItems(ctx, tx, t.ID, tr, why, now); err != nil {
+			if err := refuseTrainItems(ctx, tx, t.ID, tr, why, now); err != nil {
 				return err
 			}
 			if err := requeueClean(why); err != nil {
@@ -1622,7 +1509,7 @@ func isTrainItemApplied(status string) bool {
 func isTrainItemExcluded(status string) bool {
 	switch status {
 	case runner.PlanSchema, runner.PlanChanged, runner.PlanEdited, runner.PlanNoCommits, runner.PlanOnMain,
-		"conflict", "ejected", "checks_failed":
+		runner.PlanReview, "conflict", "ejected", "checks_failed", "culprit":
 		return true
 	default:
 		return false
@@ -1660,7 +1547,12 @@ func settleExcludedTrainItem(ctx context.Context, tx pgx.Tx, trainID string, it 
 			WHERE run_id = $1::uuid`,
 			it.RunID, detail, notNil(it.ConflictFiles), notNil(it.ConflictWith), now)
 		return err
-	case it.Status == "ejected" || it.Status == "checks_failed":
+	case it.Status == runner.PlanReview:
+		return recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
+			SET status = 'review_needed', lease_id = NULL, finished_at = $3, detail = $4
+			WHERE train_id = $1::uuid AND run_id = $2::uuid AND status = 'landing'`,
+			trainID, it.RunID, now, cmp.Or(strings.TrimSpace(it.Why), "the base branch changed what this change touches"))
+	case it.Culprit || it.Status == "ejected" || it.Status == "checks_failed":
 		detail := cmp.Or(strings.TrimSpace(it.Why), strings.TrimSpace(fallbackDetail), "failed release checks during train triage")
 		return recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
 			SET status = 'checks_failed', lease_id = NULL, finished_at = $3, detail = $4
@@ -1725,35 +1617,65 @@ func (e *Engine) canSelfSettleBaseMoved(ctx context.Context, tx pgx.Tx, t releas
 	return t.Until != nil && !now.Before(*t.Until), nil
 }
 
-// As in saveAssembly, a change left out of the plan needs a new handover
-// unless it was deferred. Conflicts have their own container outcome.
-func refuseUnplannedItems(ctx context.Context, tx pgx.Tx, train string, result *runner.ContainerTrainResult, why string, now time.Time) error {
-	for _, it := range result.Items {
-		switch it.Status {
-		case runner.PlanSchema, runner.PlanChanged, runner.PlanEdited, runner.PlanNoCommits, runner.PlanOnMain:
-			detail := strings.TrimSpace(it.Status + " " + it.Why)
-			if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
-				SET status='failed', lease_id=NULL, finished_at=$3, detail=$4
-				WHERE train_id=$1 AND run_id::text=$2 AND status='landing'`, train, it.RunID, now, detail); err != nil {
-				return err
-			}
+// refuseTrainItems takes out of train, which pushed nothing, each change that the result names a fault of: the
+// plan left it out, or a check fails because of it. It is told why, and needs a new handover. What the plan put
+// in a later train stays. With no such change the release came to no verdict, which is a try for each of its
+// changes. The limit holds per handover, over all the releases it is in, so nothing starts release after release,
+// and a new arrival never inherits another's tries. At the limit the change is given back, and its run lands it the ordinary way (queueGaveBack).
+func refuseTrainItems(ctx context.Context, tx pgx.Tx, train string, tr *runner.ContainerTrainResult, why string, now time.Time) error {
+	named := false
+	failed := strings.TrimSpace(tr.Detail + failingOutput(tr.Checks))
+	for _, it := range tr.Items {
+		if it.RunID == tr.CulpritRunID {
+			it.Culprit = true
+		}
+		if !it.Culprit && !isTrainItemExcluded(it.Status) {
+			continue
+		}
+		named = true
+		if it.Culprit && it.Why != "" {
+			it.Why += failingOutput(tr.Checks)
+		}
+		if err := settleExcludedTrainItem(ctx, tx, train, it, cmp.Or(failed, why), now); err != nil {
+			return err
 		}
 	}
-	// A known wait leaves the handover open until the member is ready.
-	if result.LeaseWaiting {
+	if tr.CulpritRunID != "" && !named {
+		named = true
+		if err := settleExcludedTrainItem(ctx, tx, train, runner.ContainerTrainItemResult{RunID: tr.CulpritRunID, Culprit: true}, cmp.Or(failed, why), now); err != nil {
+			return err
+		}
+	}
+	if named || tr.LeaseWaiting { // a known wait leaves the handover open until the member is ready
 		return nil
 	}
-	// Charge a try only when no member was refused. Keep the limit per
-	// handover across trains so a new arrival never inherits another's tries.
-	if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET release_tries=release_tries+1
-		WHERE train_id=$1 AND status='landing'
-		AND NOT EXISTS (SELECT 1 FROM repo_land_requests WHERE train_id=$1 AND status='failed')`, train); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET release_tries=release_tries+1 WHERE train_id=$1 AND status='landing'`, train); err != nil {
 		return err
 	}
 	return recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
 		SET status='failed', lease_id=NULL, finished_at=$2, detail=$3
 		WHERE train_id=$1 AND status='landing' AND release_tries >= $4`,
 		train, now, fmt.Sprintf("Container train did not run after %d tries: %s", maxTrainRetries, why), maxTrainRetries)
+}
+
+// trainCulprit says whether tr names a change whose fault a failing check is.
+func trainCulprit(tr *runner.ContainerTrainResult) bool {
+	return tr.CulpritRunID != "" || slices.ContainsFunc(tr.Items, func(it runner.ContainerTrainItemResult) bool {
+		return it.Culprit || it.Status == "checks_failed" || it.Status == "ejected"
+	})
+}
+
+// failingOutput is the end of what the first failing check said.
+func failingOutput(checks []runner.GateOutcome) string {
+	for _, c := range checks {
+		if c.Result != runner.GatePass && c.Result != runner.GateSkipped {
+			if tail := lastLines(strings.TrimSpace(c.Output), 20); tail != "" {
+				return ". " + c.Name + " said:\n" + tail
+			}
+			return ""
+		}
+	}
+	return ""
 }
 
 // refreshObservedRulesFromBroker asks e.CheckRepo for the latest .intelligence/queue.txt and
@@ -1805,7 +1727,7 @@ func (e *Engine) tellContainerTrains(ctx context.Context, k queueRepo) error {
 	rows, err := e.p.Query(ctx, `SELECT q.id, q.run_id::text, coalesce(q.train_id::text, ''), q.step,
 			CASE WHEN q.status = 'landing' THEN 'delivered' ELSE q.status END, coalesce(q.base_sha, ''), coalesce(q.landed_sha, ''), q.detail,
 			q.lease_id IS NOT NULL, coalesce(nullif(btrim(r.task_summary), ''), r.title), r.host, r.repo,
-			coalesce(t.runtime = 'container', false)
+			coalesce(t.runtime = 'container', false), q.release_tries
 		FROM (SELECT * FROM repo_land_requests WHERE account_id = $1 AND repo = $2 AND `+untoldRelease+` ORDER BY id LIMIT 200) q
 		JOIN workflow_runs r ON r.id = q.run_id
 		LEFT JOIN repo_merge_trains t ON t.id = q.train_id

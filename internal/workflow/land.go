@@ -20,8 +20,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
-// The land service (README, V2 workflow runs, Land service; doc 04 §2.3 c). V2 runs only: a V1
-// run's land step is unchanged.
+// The land service (README, V2 workflow runs, Land service; doc 04 §2.3 c), for the V2 runs whose change does
+// not go in the merge queue (land_route.go).
 //
 //   - At its land step (id land) a V2 run's orchestrator asks to land with `intelligence workflow
 //     land`: a repo_land_requests row for the run's HEAD (from the host, which adds it to the move)
@@ -397,22 +397,12 @@ func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 	if err != nil {
 		return "", err
 	}
-	// When a walled V2 container release authority is active and landing is on, admit eligible V2
-	// container runs (including runs on ephemeral burst devboxes) into the merge queue train
-	// handover while keeping .intelligence/environment.yaml and .github/workflows/ changes on
-	// ordinary single-run land.
-	k := queueRepo{r.Account, key}
-	if a, gate, err := e.releases(ctx, tx, k); err != nil {
-		return "", err
-	} else if a.walled && a.container && gate == ReleasesLand {
-		if msg, handed, err := e.tryContainerTrainHandover(ctx, tx, a, k, r, head, attested); err != nil {
-			return "", err
-		} else if handed {
-			return msg, nil
-		}
+	msg, direct, err := e.routeLand(ctx, tx, queueRepo{r.Account, key}, r, head, attested)
+	if err != nil || msg != "" {
+		return msg, err
 	}
-	nq, err := scanLandRequest(tx.QueryRow(ctx, `INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, attested, requested_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING `+landRequestCols, r.Account, r.ID, key, r.Step, head, attested, e.Now()))
+	nq, err := scanLandRequest(tx.QueryRow(ctx, `INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, attested, requested_at, direct_why)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING `+landRequestCols, r.Account, r.ID, key, r.Step, head, attested, e.Now(), direct))
 	if err != nil {
 		return "", err
 	}

@@ -264,6 +264,7 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 			Bytes:        it.BundleBytes,
 			SHA256:       it.BundleSHA,
 			SoloWhy:      it.SoloWhy,
+			ReviewedOn:   it.ReviewedOn,
 		})
 	}
 
@@ -345,6 +346,7 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 		Env:            baseCleanEnv,
 		MaxBatch:       len(in.Items),
 		release:        true,
+		reviewFirst:    true,
 		fetch:          fetchFn,
 		isolation:      iso,
 		schema:         in.Rules.Schema,

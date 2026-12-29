@@ -23,10 +23,11 @@ import (
 // twelve minutes in, and Resume restarts its container.
 
 // containerStallEligible mirrors stallEligible for the container runtime. A run whose land waits for its
-// turn was told to end its turn, and hears when it landed. So was one whose gate's checks run.
+// turn was told to end its turn, and hears when it landed. So was one whose change is in
+// the merge queue, or whose gate's checks run.
 const containerStallEligible = `r.runtime='container' AND r.status='running' AND r.pending_command IS NULL
  AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
- AND NOT EXISTS (SELECT 1 FROM repo_land_requests q WHERE q.run_id=r.id AND q.status='waiting')
+ AND NOT EXISTS (SELECT 1 FROM repo_land_requests q WHERE q.run_id=r.id AND (q.status='waiting' OR ` + handedOver + `))
  AND NOT ` + checksRunning + ` AND ` + notWaitingOnLiveRun
 
 // ContainerStallAfter is the existing schedule's stall: twelve unchanged idle minutes.

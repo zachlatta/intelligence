@@ -240,8 +240,8 @@ func (e *Engine) finishVerify(ctx context.Context, c fleet.Command, res hostclie
 		case v.Policy == runner.DeployAutoRevert && out != nil && commitRe.MatchString(out.Revert):
 			at := e.Now()
 			var reqID int64
-			if err := tx.QueryRow(ctx, `INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, kind, requested_at)
-				VALUES ($1, $2, $3, $4, $5, 'revert', $6) RETURNING id`, r.Account, r.ID, v.Repo, v.Step, out.Revert, at).Scan(&reqID); err != nil {
+			if err := tx.QueryRow(ctx, `INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, kind, requested_at, direct_why)
+				VALUES ($1, $2, $3, $4, $5, 'revert', $6, 'It takes back a deploy that failed.') RETURNING id`, r.Account, r.ID, v.Repo, v.Step, out.Revert, at).Scan(&reqID); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE repo_deploy_verifications SET revert_sha = $2, revert_request_id = $3 WHERE id = $1`,

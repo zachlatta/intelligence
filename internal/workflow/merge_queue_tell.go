@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 // untoldRelease matches the handed-over changes whose outcome the queue still has to tell of: delivered
@@ -26,6 +28,7 @@ type releaseOutcome struct {
 	Lease                         bool
 	Title, Host, Repo             string
 	Container                     bool
+	Tries                         int
 }
 
 // reached says the change is, or may be, on the branch: its release was sent.
@@ -47,7 +50,7 @@ func (e *Engine) tellTrains(ctx context.Context, k queueRepo, a trainAuthority) 
 	rows, err := e.p.Query(ctx, `SELECT q.id, q.run_id::text, coalesce(q.train_id::text, ''), q.step,
 			CASE WHEN q.status = 'landing' THEN 'delivered' ELSE q.status END, coalesce(q.base_sha, ''), coalesce(q.landed_sha, ''), q.detail,
 			q.lease_id IS NOT NULL, coalesce(nullif(btrim(r.task_summary), ''), r.title), r.host, r.repo,
-			coalesce(t.runtime = 'container', false)
+			coalesce(t.runtime = 'container', false), q.release_tries
 		FROM (SELECT * FROM repo_land_requests WHERE account_id = $1 AND repo = $2 AND `+untoldRelease+` ORDER BY id LIMIT 200) q
 		JOIN workflow_runs r ON r.id = q.run_id
 		LEFT JOIN repo_merge_trains t ON t.id = q.train_id
@@ -139,9 +142,22 @@ func (o releaseOutcome) words(with string) (what, text string) {
 		return "Release outcome unknown", fmt.Sprintf("The release with your change%s stopped while it was being sent: %s. "+
 			"It may or may not be on the base branch: do not land the change again before you know. %s", beside, detail, report)
 	}
-	return "Left out of the release", fmt.Sprintf("The merge queue left your change out, and pushed nothing of it: %s. Fix what that says. "+
-		"Then hand it over again with intelligence workflow land --run %s --train, or land it the ordinary way with intelligence workflow land --run %s. "+
-		"A commit that changes needs a new sign-off first.", detail, o.RunID, o.RunID)
+	left := fmt.Sprintf("The merge queue left your change out, and pushed nothing of it: %s. ", detail)
+	again := fmt.Sprintf("intelligence workflow land --run %s", o.RunID)
+	switch {
+	case o.Outcome == runner.LandReviewNeeded:
+		return "The review runs again before the land", left + "The sign-off stays. Run " + again + " again: it says how the review runs again."
+	case o.Outcome == landCanceled:
+		return "Left out of the release", left + "Run " + again + " again: it lands from here, through the queue or the ordinary way, or says what is missing."
+	case o.Tries >= maxTrainRetries:
+		return "Left out of the release", left + "Nothing shows that the change is at fault. Run " + again + " again: it lands the ordinary way."
+	case strings.HasPrefix(detail, runner.PlanOnMain):
+		return "Already on the base branch", left + "If this run pushed it, report that: intelligence workflow landed --run " + o.RunID +
+			" --range <base>..<pushed>. Else check that the base branch has what this run should deliver, and carry on with the step."
+	}
+	return "Left out of the release", left + "Fix what that says, then run " + again + " again. " +
+		"A commit that changes needs a new sign-off first. An urgent change can go around the queue once its bot takes it out with a reason: " +
+		"intelligence bot queue remove --run " + o.RunID + " --why '<why>'."
 }
 
 func titles(all []releaseOutcome, keep func(releaseOutcome) bool) string {

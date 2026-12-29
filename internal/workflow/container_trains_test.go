@@ -630,7 +630,7 @@ func TestContainerTrainBusyLane(t *testing.T) {
 				if err := r.e.CommandUpdated(t.Context(), cmd); err != nil {
 					t.Fatal(err)
 				}
-				if got := r.one("SELECT status||':'||release_tries||':'||detail FROM repo_land_requests WHERE run_id=$1", id); got != "canceled:0:lane still busy" {
+				if got := r.one("SELECT status||':'||release_tries||':'||detail FROM repo_land_requests WHERE run_id=$1", id); got != "landing:1:lane still busy" {
 					t.Fatal(got)
 				}
 				return

@@ -113,6 +113,13 @@ func (e *Engine) requireFinish(ctx context.Context, tx pgx.Tx, r run, m Move, fi
 		return refuseDelivery(fmt.Sprintf("Not finished: Intelligence could not read whether this run's commits are on the base branch (%s). "+
 			"The run stays at step %d. Try again in a few minutes.%s", why, r.Step+1, ways))
 	}
+	if f.Count > 0 && r.Runtime != RuntimeContainer {
+		if delivered, err := queueDelivered(ctx, tx, r.ID, *f); err != nil {
+			return err
+		} else if delivered {
+			f = &FinishReport{Unlanded: runner.Unlanded{BaseRef: f.BaseRef, Head: f.Head, Landed: f.Landed}}
+		}
+	}
 	if f.Count > 0 && !answer.covers(f.Commits) {
 		land := "land them the way this run's instructions say, then report the push: intelligence workflow landed --run " + r.ID + " --range <base>..<pushed>"
 		if r.Runtime == RuntimeContainer {
@@ -125,6 +132,17 @@ func (e *Engine) requireFinish(ctx context.Context, tx pgx.Tx, r run, m Move, fi
 			"then finish again. To deliver them, %s.%s", aheadText(f.Count), f.BaseRef, shortShas(f.Commits), r.Step+1, land, ways))
 	}
 	return requireLiveCheck(ctx, tx, r, *f, answer)
+}
+
+// queueDelivered says whether the merge queue landed what V1 run runID still has in its worktree by f. The queue
+// lands the signed commits rebased, with new migration names or built files at times, so Git may not know them
+// there: the worktree is at the signed commit, or at the one that was compared with it as it was handed over, and
+// has no commits beside those that landed.
+func queueDelivered(ctx context.Context, tx pgx.Tx, runID string, f FinishReport) (delivered bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_requests q JOIN repo_merge_train_items i ON i.train_id = q.train_id AND i.run_id = q.run_id
+		WHERE q.run_id = $1 AND q.handover IS NOT NULL AND q.status = 'landed' AND $2 IN (q.sha, q.attested, q.landed_sha) AND $3 <= i.commits)`,
+		runID, f.Head, f.Count).Scan(&delivered)
+	return delivered, err
 }
 
 // containerFinish is what the host read of a V2 run's checkout as it made the move, or the checkpoint

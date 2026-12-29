@@ -30,11 +30,16 @@ const waitedRunSQL = `SELECT 1 FROM workflow_runs w WHERE w.account_id = r.accou
 // on another live run (notWaitingOnLiveRun). It wakes nobody on a burst devbox being torn down: what an
 // agent commits there once its work is saved is lost with the box, and the run goes home. Nor does it
 // wake the agent of a run leaving a devbox that stays up, which has ended its turn for good (onItsWayHome),
-// or of one that waits for its turn to land, which callLandTurns wakes (waitsForLandTurn).
+// or of one that waits for its turn to land, which callLandTurns wakes (waitsForLandTurn), or whose change is in
+// the merge queue, which wakes it with the outcome (tellTrain).
 const stallEligible = `r.runtime='paseo' AND r.fixed_action='' AND (r.status='running' OR (r.status='stalled' AND r.orchestrator_recovery->>'phase' IN ('waiting','archiving','creating'))) AND r.pending_command IS NULL
  AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
  AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.name=r.host AND h.ephemeral AND h.draining)
- AND NOT ` + onItsWayHome + ` AND ` + notWaitingOnLiveRun + ` AND NOT ` + waitsForLandTurn
+ AND NOT ` + onItsWayHome + ` AND ` + notWaitingOnLiveRun + ` AND NOT ` + waitsForLandTurn + `
+ AND NOT EXISTS (SELECT 1 FROM repo_land_requests q WHERE q.run_id=r.id AND ` + handedOver + `)`
+
+// handedOver says of the land request q that its run handed the change to the merge queue and has not heard yet.
+const handedOver = `(q.status='landing' AND q.handover IS NOT NULL)`
 
 // ReconcileStalls follows RetryStarts: isolate each run and report all failures after
 // processing the batch. Run locks serialize recovery with moves, replies and cancellation.
