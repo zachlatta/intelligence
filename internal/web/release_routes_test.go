@@ -30,6 +30,8 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/gateway"
@@ -1022,6 +1024,40 @@ func TestReleaseWorkEndsBeforeTheServerDoes(t *testing.T) {
 	if rec := get(t, g.h, "/queue", nil); rec.Code != http.StatusOK {
 		t.Fatalf("it answers /queue with %d", rec.Code)
 	}
+}
+
+// TestReleaseNeedsOneConnection: what a release does in a transaction reads through that one alone. When it
+// waited for a second connection from the pool, while those who had them waited for the row it had locked,
+// nobody went on until the push had run out of time.
+func TestReleaseNeedsOneConnection(t *testing.T) {
+	t.Parallel()
+	g := newPushRig(t)
+	g.turnOn()
+	g.host()
+	g.approved()
+	busy := make([]*pgxpool.Conn, 0, g.d.Owner.Config().MaxConns-1)
+	giveBack := func() {
+		for _, c := range busy {
+			c.Release()
+		}
+		busy = busy[:0]
+	}
+	defer giveBack()
+	for range cap(busy) {
+		c, err := g.d.Owner.Acquire(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		busy = append(busy, c)
+	}
+	ctx, cancel := context.WithTimeout(workflow.WithCallerAgentID(t.Context(), "operator"), 20*time.Second)
+	defer cancel()
+	_, err := g.wf.MoveRun(ctx, "host-1", g.run, workflow.Move{Move: "land", Train: true, Change: &workflow.SignoffChange{Head: g.sha}})
+	giveBack()
+	if err != nil {
+		t.Fatalf("with one connection free, the handover did not end: %v", err)
+	}
+	g.phase("deploying", "watching")
 }
 
 // TestReleaseNothingOutsideLand: in shadow, off, and stopped, a server that is set up for releases opens no

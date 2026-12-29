@@ -544,9 +544,9 @@ func (a *app) refreshReleaseHost(ctx context.Context, host string) {
 
 // signsFor says whether release commands are signed on host's current stream (workflow.ReleaseSetup.Signs).
 // One that is on another server does not count: this one cannot know.
-func (a *app) signsFor(ctx context.Context, host string) (bool, error) {
+func (a *app) signsFor(ctx context.Context, q workflow.RowQuerier, host string) (bool, error) {
 	var id string
-	if err := a.cfg.DB.QueryRow(ctx, "SELECT coalesce(max(stream_id::text), '') FROM hosts WHERE name = $1", host).Scan(&id); err != nil {
+	if err := q.QueryRow(ctx, "SELECT coalesce(max(stream_id::text), '') FROM hosts WHERE name = $1", host).Scan(&id); err != nil {
 		return false, err
 	}
 	a.releaseStreams.mu.Lock()

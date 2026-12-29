@@ -612,7 +612,7 @@ func (e *Engine) trainAvailability(ctx context.Context, tx rowQuerier, k queueRe
 	if e.ReleaseSetup.Signs == nil {
 		return true, a.signer == nil, nil // only an in-process worker needs no stream
 	}
-	eligible, err = e.ReleaseSetup.Signs(ctx, a.host.Name)
+	eligible, err = e.ReleaseSetup.Signs(ctx, tx, a.host.Name)
 	return true, eligible, err
 }
 

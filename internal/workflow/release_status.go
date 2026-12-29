@@ -85,12 +85,17 @@ func (s *ReleaseStatus) ExpireLoginCheck(now time.Time, checkedAt *time.Time) {
 	}
 }
 
+// RowQuerier is a transaction or a pool that ReleaseSetup.Signs reads through.
+type RowQuerier = rowQuerier
+
 // ReleaseSetup is what the server's own settings say of releases, beside what BindReleases was given.
 type ReleaseSetup struct {
 	Missing []string // the names of settings that are not there, or not right
 	// Signs says whether release commands are signed on host's connection of now. They are not on one that
 	// does not count as encrypted, and then the host is sent none. Without it, no remote host is eligible.
-	Signs func(ctx context.Context, host string) (bool, error)
+	// It reads through q, which is often a transaction that holds the queue's row: a second connection
+	// from the pool could be one that those who wait for that row have, and then nobody goes on.
+	Signs func(ctx context.Context, q RowQuerier, host string) (bool, error)
 	// RulesDiffer says whether the repository's release.json is known to be other than the server's
 	// rules. Nil: it is not known.
 	RulesDiffer func(ctx context.Context, repo string) bool

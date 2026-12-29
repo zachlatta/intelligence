@@ -2993,11 +2993,9 @@ func (e *Engine) cancelOrAwaitPark(ctx context.Context, tx pgx.Tx, parkCmd *stri
 func (e *Engine) archiveFinder(ctx context.Context, tx pgx.Tx, r run) error {
 	agent := r.ProjectAgent
 	if agent == "" && r.ProjectCommand != nil {
-		c, err := e.reg.Command(ctx, *r.ProjectCommand)
-		if err == nil && len(c.Result) > 0 {
-			var res hostclient.CommandResult
-			_ = json.Unmarshal(c.Result, &res)
-			agent = res.AgentID
+		// In tx, which holds the run's row: never wait for a second connection from the pool with it.
+		if err := tx.QueryRow(ctx, "SELECT coalesce(result->>'agentId','') FROM commands WHERE id = $1", *r.ProjectCommand).Scan(&agent); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
 		}
 	}
 	if agent == "" {

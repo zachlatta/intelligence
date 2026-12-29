@@ -32,7 +32,7 @@ func TestTrainChoosesSigningHost(t *testing.T) {
 			g.a, _ = g.a.on(first)
 			e := g.engine()
 			signed := ""
-			e.ReleaseSetup.Signs = func(_ context.Context, name string) (bool, error) { return name == signed, nil }
+			e.ReleaseSetup.Signs = func(_ context.Context, _ RowQuerier, name string) (bool, error) { return name == signed, nil }
 			ctx := WithCallerAgentID(t.Context(), "operator")
 			hand := func() error {
 				_, err := e.MoveRun(ctx, "second", id, Move{Move: "land", Train: true, Change: &SignoffChange{Head: g.heads[id]}})
@@ -91,7 +91,7 @@ func TestTrainSigningLossAfterReservation(t *testing.T) {
 	g.exec("INSERT INTO host_keys(host,account_id,key_hash,created_at) VALUES('other',1,'other',now())")
 	g.a.others = []trainBinding{{host: runner.TrainHost{Name: "other", Rules: g.a.host.Rules}}}
 	e := g.engine()
-	e.ReleaseSetup.Signs = func(_ context.Context, host string) (bool, error) { return host == "other", nil }
+	e.ReleaseSetup.Signs = func(_ context.Context, _ RowQuerier, host string) (bool, error) { return host == "other", nil }
 	for _, phase := range []string{"pushing", "uncertain"} {
 		g.exec("UPDATE repo_merge_trains SET release_phase=$2 WHERE id=$1", id, phase)
 		if err := e.leaveLostHost(t.Context(), g.k, g.a); err != nil {

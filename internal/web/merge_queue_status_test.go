@@ -176,7 +176,7 @@ func TestQueueLoginExpiry(t *testing.T) {
 	ctx := t.Context()
 	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Second)}
 	g := newPushRig(t, func(c *Config) { c.Now = clock.Now })
-	g.wf.ReleaseSetup.Signs = func(context.Context, string) (bool, error) { return true, nil }
+	g.wf.ReleaseSetup.Signs = func(context.Context, workflow.RowQuerier, string) (bool, error) { return true, nil }
 	rep := wfReport()
 	rep.Version = "v"
 	sendReport(t, g.h, rep)
@@ -244,7 +244,7 @@ func TestQueueLoginExpiry(t *testing.T) {
 func TestQueueMissingAndStaleReleaseStatus(t *testing.T) {
 	t.Parallel()
 	g := newPushRig(t)
-	g.wf.ReleaseSetup.Signs = func(context.Context, string) (bool, error) { return true, nil }
+	g.wf.ReleaseSetup.Signs = func(context.Context, workflow.RowQuerier, string) (bool, error) { return true, nil }
 	rep := wfReport()
 	rep.Version = "v"
 	sendReport(t, g.h, rep)

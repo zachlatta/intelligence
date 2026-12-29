@@ -689,7 +689,7 @@ func TestReleaseStatus(t *testing.T) {
 	e = g.engine()
 	g.checked(e, secretbroker.ReleaseAppCheck{Reason: "The release App's key is missing."})
 	for _, signs := range []bool{false, true} {
-		e.ReleaseSetup.Signs = func(context.Context, string) (bool, error) { return signs, nil }
+		e.ReleaseSetup.Signs = func(context.Context, RowQuerier, string) (bool, error) { return signs, nil }
 		if got, _ := codes(e); strings.Contains(got, "proxy") == signs || strings.Contains(got, "no_host") {
 			t.Fatalf("commands are signed %v: %s", signs, got)
 		}
@@ -797,7 +797,7 @@ func TestResolveStuckTrain(t *testing.T) {
 			engine := func() *Engine {
 				e := g.engine()
 				if kind == "there, unsigned" {
-					e.ReleaseSetup.Signs = func(context.Context, string) (bool, error) { return false, nil }
+					e.ReleaseSetup.Signs = func(context.Context, RowQuerier, string) (bool, error) { return false, nil }
 				}
 				e.MainTip = func(_ context.Context, repo, branch, commit string) (bool, error) {
 					asked++
