@@ -173,7 +173,7 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
       [--actions <list> and the scope of a session request]
       Before you ask the owner something: read, live, what it is about. It answers with how each stands, what the owner said
       lately, and a check id. ask: they are needed. done, pending, refused, bot, over: do not ask. Then put --check <id> with
-      the notify, comms post, goal checkpoint, session request or runs escalate of this turn (in a proposal's JSON: "check").
+      the notify, comms post, goal checkpoint, session request, any bot propose or runs escalate of this turn (in a proposal's JSON: "check").
       Without a check of the same turn, or once what it read has changed, the question is sent back (exit 1) with how it
       stands now and the id to send it again with. An urgent notice needs none. A check allows nothing.
   intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent|emergency]
