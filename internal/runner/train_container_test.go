@@ -671,6 +671,82 @@ func newTrainTestManager(t *testing.T, serverURL string, eng Engine, net Network
 	return m, state
 }
 
+func TestManagerTrainBusyLane(t *testing.T) {
+	for _, scenario := range []string{"clears", "timeout", "moved"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			rules := defaultContainerTrainRules()
+			rules.Suite = ""
+			repo := newTrainTestRepo(t, rules, "mode land\n", "", nil)
+			item, bundle := repo.makeItem(1, 401, "add file", map[string]string{"one.txt": "one"}, "")
+			var requests atomic.Int32
+			first := make(chan string, 1)
+			hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch filepath.Base(r.URL.Path) {
+				case "credentials":
+					_ = json.NewEncoder(w).Encode(TrainCredential{RootToken: "irt_example", GatewayToken: "igt_example", ExpiresAt: time.Now().Add(time.Hour)})
+				case item.BundleID:
+					_, _ = w.Write(bundle)
+				case "acquire-lease":
+					var req TrainLeaseRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Checks) == 0 {
+						t.Error("missing checks", err)
+					}
+					if requests.Add(1) == 1 {
+						first <- TrainDigest(req)
+						_ = json.NewEncoder(w).Encode(TrainLeaseResponse{LaneBusy: true, RefusedReason: "occupied"})
+						return
+					}
+					if requests.Load() != 2 || <-first != TrainDigest(req) {
+						t.Error("lease retry changed the checked train")
+					}
+					_ = json.NewEncoder(w).Encode(TrainLeaseResponse{Acquired: true, LeaseID: "lease", PushGatewayToken: "igt_push", ExpiresAt: time.Now().Add(time.Minute)})
+				case "revoke-credentials":
+					_, _ = w.Write([]byte("{}"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(hs.Close)
+			eng := &trainFakeEngine{}
+			m, _ := newTrainTestManager(t, hs.URL, eng, &trainFakeNetwork{})
+			var moved string
+			m.cfg.Now = func() time.Time {
+				if requests.Load() == 1 {
+					if scenario == "timeout" {
+						return time.Now().Add(24 * time.Hour)
+					}
+					if scenario == "moved" && moved == "" {
+						moved = repo.advanceMain("advance", map[string]string{"other": "new"})
+					}
+				}
+				return time.Now()
+			}
+			res, err := m.Train(t.Context(), testTrainCmd, 1, ContainerTrainArgs{TrainID: testTrainID, Repo: repo.remoteURL(),
+				Branch: "main", Image: testTrainImg, Rules: rules, Items: []ContainerTrainItem{item}})
+			if err != nil || len(res.Checks) == 0 {
+				t.Fatalf("train lost checks: %v %s", err, res.Detail)
+			}
+			if scenario == "timeout" {
+				if res.Outcome != TrainOutcomeLaneTimeout || !strings.Contains(res.Detail, "lane") || len(eng.execs) != 1 || repo.remoteMain() != repo.base {
+					t.Fatalf("timeout: %s %s", res.Outcome, res.Detail)
+				}
+				return
+			}
+			if requests.Load() != 2 || len(eng.execs) != 2 || eng.execs[0][3] != "prepare" || eng.execs[1][3] != "push" {
+				t.Fatalf("lease requests %d, commands %v: %s", requests.Load(), eng.execs, res.Detail)
+			}
+			if scenario == "moved" {
+				if res.Outcome != TrainOutcomeBaseMoved || repo.remoteMain() != moved {
+					t.Fatalf("moved base: %s %s", res.Outcome, res.Detail)
+				}
+			} else if res.Outcome != TrainOutcomePushed || repo.remoteMain() != res.Tip {
+				t.Fatalf("after wait: %s %s", res.Outcome, res.Detail)
+			}
+		})
+	}
+}
+
 func TestManagerTrainEndToEndHappyPathAndReceiptReplay(t *testing.T) {
 	t.Parallel()
 	rules := defaultContainerTrainRules()

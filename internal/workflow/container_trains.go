@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -682,8 +683,9 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 	k := queueRepo{accountID, repo}
 
 	var (
-		refused string
-		leaseID string
+		refused  string
+		laneBusy bool
+		leaseID  string
 	)
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		// Canonical lock order: repo_queue_settings -> repo_merge_trains -> workflow_runs (ID order) -> repo_land_requests -> land lane.
@@ -826,6 +828,7 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 			return err
 		}
 		if busy {
+			laneBusy = true
 			refused = "land lease or deployment lane is busy"
 			return nil
 		}
@@ -910,7 +913,7 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 		return runner.TrainLeaseResponse{}, err
 	}
 	if refused != "" {
-		return runner.TrainLeaseResponse{Acquired: false, RefusedReason: refused}, nil
+		return runner.TrainLeaseResponse{LaneBusy: laneBusy, RefusedReason: refused}, nil
 	}
 
 	gwTok, gw, err := e.RunCreds.MintGateway(ctx, rootToken, binding, runcreds.GatewaySpec{
@@ -1020,7 +1023,7 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 		// Read the history after locking so a grant committed while we waited
 		// is visible, even if the lease has since been released.
 		var possiblePush bool
-		if tr != nil && (tr.Outcome == runner.TrainOutcomeNotRun || tr.Outcome == runner.TrainOutcomeBaseMoved) {
+		if tr != nil && (tr.Outcome == runner.TrainOutcomeNotRun || tr.Outcome == runner.TrainOutcomeBaseMoved || tr.Outcome == runner.TrainOutcomeLaneTimeout) {
 			if err := tx.QueryRow(ctx, `SELECT tip_sha <> '' OR EXISTS (SELECT 1 FROM repo_land_leases WHERE train_id=$1)
 				FROM repo_merge_trains WHERE id=$1`, t.ID).Scan(&possiblePush); err != nil {
 				return err
@@ -1097,6 +1100,9 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 		}
 
 		switch tr.Outcome {
+		case runner.TrainOutcomeLaneTimeout:
+			return t.abort(ctx, tx, cmp.Or(strings.TrimSpace(tr.Detail), "Timed out waiting for the deployment lane."), false, now)
+
 		case runner.TrainOutcomePushed:
 			if t.Lease == "" || t.Phase != "pushing" {
 				return markUncertain("pushed reported without an active push lease, lease retained")

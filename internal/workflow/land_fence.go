@@ -70,7 +70,7 @@ func (e *Engine) ordinaryGate(ctx context.Context, tx pgx.Tx, k queueRepo) (trai
 	return a, ReleasesOff, nil
 }
 
-// endLeases ends the leases beside k's that hold nothing any more, before an ordinary land looks. A
+// endLeases ends the leases beside k's that hold nothing any more, before a land looks. A
 // stopped release is still the owner's to clear. lane is "" where no releases are set up.
 func (e *Engine) endLeases(ctx context.Context, tx pgx.Tx, k queueRepo, lane string) error {
 	rows, err := tx.Query(ctx, `UPDATE repo_land_leases l SET released_at=$4 WHERE l.account_id=$1 AND (l.repo=ANY($2) OR l.release_lane=nullif($3,''))
@@ -109,6 +109,9 @@ func (e *Engine) landBusy(ctx context.Context, tx pgx.Tx, k queueRepo, lane stri
 		return true, nil
 	}
 	if err := lockLandLane(ctx, tx, k, lane); err != nil {
+		return true, err
+	}
+	if err := e.endLeases(ctx, tx, k, lane); err != nil {
 		return true, err
 	}
 	var busy bool

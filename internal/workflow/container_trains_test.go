@@ -573,6 +573,65 @@ func TestContainerTrainBatchLimitAndSolo(t *testing.T) {
 	}
 }
 
+func TestContainerTrainBusyLane(t *testing.T) {
+	for _, scenario := range []string{"expired", "ended", "timeout"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			r := newContainerTrainRig(t)
+			r.checkAndConfirmLand()
+			id := r.queueChange()
+			r.reconcile()
+			train := r.one("SELECT train_id::text FROM repo_land_requests WHERE run_id=$1", id)
+			cred, err := r.e.MintTrainCredentials(t.Context(), 1, "worker-a", train, "test-container", r.image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker, head, _, _ := r.addV2Run("worker-a", nil, "")
+			r.exec(`INSERT INTO repo_land_leases(account_id,repo,worker_run_id,worker_base,worker_head,release_lane,acquired_at,expires_at)
+ VALUES(1,$1,$2,$3,$4,$5,$6,$7)`, r.k.repo, worker, r.base, head, r.rules.Lane, r.now.Add(-time.Minute), r.now.Add(time.Minute))
+			req := runner.TrainLeaseRequest{ContainerID: "test-container", Base: r.base, Tip: strings.Repeat("d", 40),
+				RulesDigest: runner.TrainDigest(r.rules), Items: []runner.ContainerTrainItemResult{{RunID: id, Status: "applied", RebasedSHA: strings.Repeat("d", 40)}}}
+			acquire := func() runner.TrainLeaseResponse {
+				resp, err := r.e.AcquireTrainLease(t.Context(), 1, "worker-a", train, cred.RootToken, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return resp
+			}
+			if busy := acquire(); busy.Acquired || !busy.LaneBusy || !strings.Contains(busy.RefusedReason, "busy") {
+				t.Fatalf("expected a busy lane, got %q", busy.RefusedReason)
+			}
+			if scenario == "timeout" {
+				cmd := r.finishCommand(train, 1, runner.ContainerTrainResult{Outcome: runner.TrainOutcomeLaneTimeout, Detail: "lane still busy"})
+				if err := r.e.CommandUpdated(t.Context(), cmd); err != nil {
+					t.Fatal(err)
+				}
+				if got := r.one("SELECT status||':'||release_tries||':'||detail FROM repo_land_requests WHERE run_id=$1", id); got != "canceled:0:lane still busy" {
+					t.Fatal(got)
+				}
+				return
+			}
+			if scenario == "expired" {
+				r.now = r.now.Add(time.Minute)
+			} else {
+				r.exec("UPDATE workflow_runs SET status='canceled',finished_at=$2 WHERE id=$1", worker, r.now)
+			}
+			lease := acquire()
+			if !lease.Acquired {
+				t.Fatal("still refused", lease.RefusedReason)
+			}
+			cmd := r.finishCommand(train, 1, runner.ContainerTrainResult{Outcome: runner.TrainOutcomePushed,
+				Base: req.Base, Tip: req.Tip, Items: req.Items, LeaseID: lease.LeaseID})
+			if err := r.e.CommandUpdated(t.Context(), cmd); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.one("SELECT status||':'||release_tries FROM repo_land_requests WHERE run_id=$1 AND train_id=$2", id, train); got != "landed:0" {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
 func TestContainerTrainServerEndpointsAndOutcomes(t *testing.T) {
 	t.Parallel()
 	r := newContainerTrainRig(t)

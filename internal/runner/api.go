@@ -395,6 +395,7 @@ type TrainLeaseRequest struct {
 // TrainLeaseResponse is the response from POST /api/v2/trains/{id}/acquire-lease.
 type TrainLeaseResponse struct {
 	Acquired         bool      `json:"acquired"`
+	LaneBusy         bool      `json:"lane_busy,omitempty"`
 	LeaseID          string    `json:"lease_id,omitempty"`
 	PushGatewayToken string    `json:"push_gateway_token,omitempty"`
 	ExpiresAt        time.Time `json:"expires_at,omitempty"`

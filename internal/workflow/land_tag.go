@@ -408,7 +408,7 @@ func (e *Engine) dispatchTag(ctx context.Context, tx pgx.Tx, r run, v ReleaseTag
 	if err := lockLandRepo(ctx, tx, k); err != nil {
 		return "", err
 	}
-	// Unlike landBusy, a tag waits only for a lease that is live, on purpose: an expired one, never released, would hold it for good.
+	// A tag waits only for a live lease. It does not reap expired ones.
 	var busy bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_leases WHERE account_id = $1 AND repo = $2 AND released_at IS NULL AND expires_at > $3)
 		OR EXISTS (SELECT 1 FROM repo_merge_trains WHERE account_id = $1 AND repo = $2 AND state = 'releasing' AND release_phase IN ('reserved', 'pushing', 'uncertain'))`,

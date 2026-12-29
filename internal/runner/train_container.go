@@ -26,6 +26,7 @@ const (
 	TrainOutcomeTriageEjected  = "triage_ejected"
 	TrainOutcomeConflict       = "conflict"
 	TrainOutcomeBaseMoved      = "base_moved"
+	TrainOutcomeLaneTimeout    = "lane_timeout"
 	TrainOutcomePolicyMismatch = "policy_mismatch"
 	TrainOutcomeChecksFailed   = "checks_failed"
 	TrainOutcomeUncertain      = "uncertain"
@@ -596,7 +597,7 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 	}
 
 	// Phase 2: Acquire land lease ONLY after Phase 1 is completely green.
-	lease, err := m.api.AcquireTrainLease(ctx, args.TrainID, TrainLeaseRequest{
+	lease, err := m.waitTrainLease(ctx, args.TrainID, TrainLeaseRequest{
 		ContainerID: containerName,
 		CommandID:   cmdID,
 		Base:        prepOut.Base,
@@ -617,6 +618,12 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 		}), nil
 	}
 	if !lease.Acquired {
+		if lease.LaneBusy {
+			res := trainResultFromPrepare(prepOut)
+			res.Outcome = TrainOutcomeLaneTimeout
+			res.Detail = "Timed out waiting for the deployment lane. Nothing was pushed."
+			return finish(res), nil
+		}
 		outcome := classifyLeaseRefusal(lease.RefusedReason)
 		return finish(ContainerTrainResult{
 			Outcome: outcome,
@@ -774,6 +781,27 @@ func trainResultFromPrepare(p TrainPrepareOutput) ContainerTrainResult {
 		CulpritRequestID: p.CulpritRequestID,
 		Checks:           p.Checks,
 		Detail:           Redact(p.Detail),
+	}
+}
+
+// Retry only an explicit busy reply. No transaction or push permission
+// spans the wait. Each request revalidates the same checked range.
+func (m *Manager) waitTrainLease(ctx context.Context, trainID string, req TrainLeaseRequest) (TrainLeaseResponse, error) {
+	const poll = 5 * time.Second
+	until := m.now().Add(30 * time.Minute)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(until) {
+		until = deadline
+	}
+	for {
+		lease, err := m.api.AcquireTrainLease(ctx, trainID, req)
+		if err != nil || lease.Acquired || !lease.LaneBusy || !m.now().Add(poll).Before(until) {
+			return lease, err
+		}
+		select {
+		case <-ctx.Done():
+			return lease, nil
+		case <-time.After(poll):
+		}
 	}
 }
 
