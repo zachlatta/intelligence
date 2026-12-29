@@ -2092,6 +2092,11 @@ grants, across turns, with no token to keep:
   is in `agent_approval_token_uses` with `bot_turn_id`, and a launched run's
   `workflow_runs.agent_token_id` is the session. Without a live session the routes answer 401.
   `intelligence bot session status` says what it allows and until when.
+- **Repository setup.** Ask a bot to set up `github.com/example/demo`. It launches
+  [Set up a repository](workflows.md#set-up-a-repository) with
+  `intelligence bot runs launch --workflow <id> --repo github.com/example/demo --input ...`
+  and replies with the run link. If its agent session cannot launch that workflow for the
+  repository, it proposes a run with `intelligence workflow propose` for the owner to approve.
 - **Lining runs up.** `intelligence bot runs launch ... --after <run id or prefix>` (again for each
   more run) `[--after-condition on_success|on_any_finish]` makes a run that starts by itself after
   others, so a bot launches a chain in one turn and ends it: it neither waits in a turn nor wakes up to

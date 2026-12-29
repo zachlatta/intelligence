@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// Whether the account's GitHub App reaches a repository (README "GitHub App engine", Access
-// check). It asks GitHub with the App's own JWT only: no installation token is minted, and nothing
+// Whether the account's GitHub App reaches a repository (docs/runtime-and-security.md,
+// GitHub App engine). It asks GitHub with the App's own JWT only: no installation token is minted, and nothing
 // is recorded.
 
 // What GitHubAccess.Status says.

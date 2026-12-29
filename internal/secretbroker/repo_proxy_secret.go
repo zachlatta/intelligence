@@ -12,7 +12,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/audit"
 )
 
-// The owner's grant of a static proxy secret to one GitHub repository (README "Secret broker",
+// The owner's grant of a static proxy secret to one GitHub repository (docs/runtime-and-security.md,
 // Repository secrets), under the same rules as a workflow's from the account page
 // (proxy_secret.go). A repository's .intelligence/environment.yaml only asks (secret_requests,
 // source repo): nothing in it reaches this path, registers an entry or grants one.

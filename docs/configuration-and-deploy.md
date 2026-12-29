@@ -401,6 +401,10 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
 
 ## Deploy
 
+- **Repository setup and secrets.** Deploy the secret broker before pushing the server to `main`.
+  Check that the broker's `/healthz` answers and `POST /v1/github/access` no longer returns 404.
+  Older brokers lack the GitHub access check and the restrictions that keep repository requests
+  limited to static proxy secrets.
 - Server: Coolify builds the `Dockerfile` (with the commit as `SOURCE_COMMIT`) and redeploys on
   every push to `main`. The build type-checks, checks the bundles and compiles the release binaries,
   and runs no tests; it reuses the Go build cache of earlier builds (cold again after the

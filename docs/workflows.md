@@ -668,6 +668,35 @@ stay. It cannot delete, make, change, pause, resume or run a schedule.
   end no schedule. To end one for good before its next slot, its owner pauses or deletes it.
 
 
+### Set up a repository
+
+On Workflows, choose **Set up a repository** and enter `Set up github.com/example/demo`.
+You can also pass `--repo github.com/<owner>/<repo>` or [ask a bot to start it](bots.md#bots).
+The built-in V2 workflow requires one repository. Answer questions on the run page as the
+agent writes the [environment file](runtime-and-security.md#repository-environments-v2)
+and, where useful, `.intelligence/gates.yaml`.
+
+- **Access first.** The server [checks GitHub App access](runtime-and-security.md#secret-broker-v2)
+  before starting a run from the page, a bot, an approved proposal, a retry or a schedule.
+  If access is missing, the server explains why and links to the installation settings.
+  A schedule, email or voice memo may identify the workflow inside a transaction. In that case
+  `CheckingRepository` rolls back the transaction, asks GitHub outside the lock, then retries
+  with the answer. Saving the workflow leaves failed runs alone. Use **Retry** on the run page.
+- **Verification.** The agent runs `intelligence environment check`, commits the file and runs
+  `intelligence environment try` on that commit in an empty container. Exit 0 means it passed,
+  1 means it failed and 3 means to try again later. Only the work folder is writable and
+  `/tmp` cannot run programs. The workflow instructs agents to use `TMPDIR=/work/tmp` and set
+  `INTELLIGENCE_TEST_CAPACITY_DIR` under it for test locks. A fresh agent reviews the changes.
+  The workflow waits for sign-off before sending the commit to the land service.
+- **Secrets.** One the repository always needs goes in `environment.yaml` with a `why`, and the run
+  asks Zach to grant it with the link to `/proxy-secrets?repo=...#repos`. A value needed only for
+  that conversation is asked for in a private box (`ask --secret`, Temporary secrets).
+- **Availability.** With V2 enabled, `SeedRepositorySetup` adds this workflow at server startup
+  to accounts that have a workflow, or when an account creates its first workflow.
+  `workflows.builtin` records `repository_setup`. You can edit, rename or delete the workflow.
+  Later releases preserve edits and deletions. Renamed workflows and model variants still
+  require the access check.
+
 ### V2 workflow runs
 
 A workflow's definition names its runtime: `"runtime"` absent, `"v1"` or `"paseo"` runs on the

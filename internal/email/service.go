@@ -419,7 +419,7 @@ func (s *Service) keep(ctx context.Context, account int64, g GmailMessage, decid
 	return s.Engine.CheckingRepository(ctx, func(ctx context.Context) error { return s.keepTx(ctx, account, g, decide) })
 }
 
-// keepTx is keep's one transaction.
+// CheckingRepository can retry after a rollback, so defer notifications until commit.
 func (s *Service) keepTx(ctx context.Context, account int64, g GmailMessage, decide func(context.Context, pgx.Tx, workflow.Mail) (decision, error)) error {
 	m := g.Mail()
 	_, auth := g.Verify()

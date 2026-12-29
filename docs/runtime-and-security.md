@@ -388,8 +388,11 @@ no catalog entry, grants nothing and has no key for a value.
   `principal_kind` `repo` and `principal` `github.com/<owner>/<repo>`. A grant with no expiry or
   another delivery, or one under the repository's other names (its last element or clone URL),
   which the broker might pick instead, is 409 until revoked; the same `DELETE` ends it.
-- **An account-wide grant counts.** One that already covers a static proxy secret also satisfies a
-  repository's request for it, with no grant to the repository; the page says so.
+- **Which grant counts.** The run page follows the broker. A live workflow grant takes
+  precedence over a repository grant, which takes precedence over the account default. If the
+  winning grant requires delivery into the container, the repository request stays ungranted.
+  The grant page lists live repository grants under clone URLs and short names even if the file
+  no longer requests the secret. Revoking one ends it for every repository matching that name.
 - **What it reaches.** Every V2 run that works in the repository and asks for the secret, whichever
   workflow started it; a workflow's own grant still decides for that workflow's runs. A run whose
   pinned file lists secrets has the gateway's `secrets` route on its token, so its agents call
@@ -668,11 +671,9 @@ one repository and to a profile's least permissions, never `workflows`, `adminis
   installation, or for installing the App. The server answers it to a signed-in session at `GET
   /api/repository-access?repo=github.com/<owner>/<repo>` (Check GitHub access, on
   `/proxy-secrets#repos`), 502 when GitHub or the broker did not answer, and asks it before a Set up
-  a repository run starts (Repository environments, below). A broker from before this route answers
-  404, which reads as unanswered. So deploy the secret broker first, check it (its `/healthz` answers
-  and this route does not answer 404), and only then deploy the server: a push to `main` deploys the
-  server by itself, so the broker goes out before that push. An older broker also does not know to
-  refuse a repository's request for another repository or for PDW (Repository secrets, above).
+  a repository run starts. [Deploy the secret broker first](configuration-and-deploy.md#deploy).
+  A broker from before this route answers 404 and lacks the restrictions on repository requests
+  for other repositories and PDW.
 - **Two routes on the broker's socket.** `POST /v1/github/credential {run_token, host,
   container_id, repo}` gives a container a `read` token (delivery `credential_helper`); it takes no
   other profile, so a write token never reaches a container. `POST /v1/github/proxy
@@ -1910,6 +1911,7 @@ V2 run of it starts with that environment ready, before any agent exists: its se
 its setup done and its check passed. `internal/runner/environment.go` parses the file,
 `environment_host.go` and `services.go` are the host's part, `environment_inside.go` the runner's.
 A repository without the file starts as it always has; V1 runs and bots never read it.
+Use [Set up a repository](workflows.md#set-up-a-repository) to write and test this file with an agent.
 
 This repository's [environment file](../.intelligence/environment.yaml) builds Intelligence and checks the read-only SQL contract on a fresh local Postgres database.
 
@@ -2163,41 +2165,6 @@ host client does: one that restarts while the checks go on keeps their services,
 of another kind wait until then. The run itself still has none. So try a commit before entering a gate with it: one that leaves the
 file alone and has no passed try has its checks run without the services, and `intelligence workflow next --recheck` runs them
 again after a try. `internal/runner/environment_checks.go` has this.
-
-**Set up a repository.** The built-in V2 workflow of that name (`internal/workflow/repository_setup.go`)
-is a conversation with Zach, on its run's page, that ends with a repository's `environment.yaml`
-landed: it reads the repository, writes the file (and `.intelligence/gates.yaml` where it helps),
-checks it with `intelligence environment check`, commits it and proves that commit in an empty
-container with `intelligence environment try` (exit 0 passed, 1 failed, 3 could not be tried now, so
-try again), asks Zach for what only they can give, has a fresh agent review it, stops for their
-sign-off, and lands through the land service. Its instructions say what the environment's container
-allows: `/tmp` runs no programs and only the work folder is writable, so `TMPDIR` is `/work/tmp`,
-and the tests' lock folders (`INTELLIGENCE_TEST_CAPACITY_DIR`, set in the check's command) go under it.
-
-- **Starting one.** Name the repository: `repo` (`--repo github.com/<owner>/<repo>`), or in the task
-  (`Set up github.com/example/demo` in the composer on Workflows). A start that names none, or
-  several, is refused.
-- **Asking a bot.** Tell a bot "set up `<repo>`": it starts this workflow for that repository with
-  `intelligence bot runs launch --workflow <id> --repo github.com/<owner>/<repo> --input ...` and
-  answers with the run's link, where the conversation is. If its agent session cannot launch the
-  workflow there, it proposes the run instead (`intelligence workflow propose`), and approving the
-  proposal starts it. The bot prompt says so (`internal/bot/prompt.go`).
-- **Access first.** Before a run is made, from the page, a bot, an approved proposal, a retry or a
-  schedule, the server asks whether the GitHub App reaches the repository (GitHub App engine, Access
-  check). If it does not, or there is no App, no run starts and the answer says what is missing,
-  with the link to the App's installation settings, where the repository is added. GitHub is asked
-  before the start's transaction begins, never inside it: a schedule's slot, an email or a voice memo,
-  which learns only there that it starts a setup, is rolled back, asked for and started again
-  (`CheckingRepository`). A failed setup run is not retried by itself when its workflow is saved:
-  press Retry on its page.
-- **Secrets.** One the repository always needs goes in `environment.yaml` with a `why`, and the run
-  asks Zach to grant it with the link to `/proxy-secrets?repo=...#repos`. A value needed only for
-  that conversation is asked for in a private box (`ask --secret`, Temporary secrets).
-- **Where it comes from.** While V2 runs are on, each account with a workflow of its own gets it when
-  the server starts, or with its first workflow (`SeedRepositorySetup`; `workflows.builtin` is
-  `repository_setup`). It is an ordinary workflow after that: edit, rename or delete it. A deleted
-  one is not made again, a later release does not change one already made, and the access check
-  holds for a renamed one and for its model variants.
 
 ```sql
 -- how long each part of a run's start took

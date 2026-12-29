@@ -95,6 +95,66 @@ describe("repository secrets", () => {
     expect(repoList(s, "github.com/example/zebra")[0]).toBe("github.com/example/zebra");
   });
 
+  test("repository grants under another name appear without a request, but account defaults alone do not", () => {
+    const wide = { ...other("account_default", ""), id: "wide" };
+    const s = {
+      requests: [],
+      access: [
+        access({ declared: false, why: null, other_grants: [other("repo", "demo"), wide] }),
+        access({ repo: "github.com/example/idle", declared: false, why: null, other_grants: [wide] }),
+      ],
+      policies: [policy],
+    };
+    expect(repoList(s, "")).toEqual([repo]);
+    const html = repoHTML(repo, s, false, now);
+    expect(html).toContain("Revoke the grant to demo");
+    expect(html).not.toContain("granted to the whole account");
+    expect(html).not.toContain("ps-repo-more");
+  });
+
+  test("load and revoke each clone URL and short-name grant by ID without choosing a repository", async () => {
+    const dom = installDom({ html: '<section id="repos"><div id="ps-repo-list"></div></section>' });
+    try {
+      const grants = [other("repo", "https://github.com/Example/Demo"), { ...other("repo", "Demo"), id: "o2" }];
+      const writes: string[] = [];
+      let query = "";
+      (globalThis as Record<string, unknown>).fetch = async (url: string, opts: { method: string; body?: string }) => {
+        const q = opts.body ? String(JSON.parse(opts.body).query) : "";
+        let rows: unknown[][] = [];
+        if (q.includes("proxy_secret_policy")) rows = [[policy]];
+        if (q.includes("proxy_secret_repo_access")) {
+          query = q;
+          if (grants.length) rows = [[access({ declared: false, why: null, other_grants: grants })]];
+        }
+        if (url !== "/api/sql") {
+          writes.push(`${opts.method} ${url}`);
+          grants.shift();
+        }
+        return { ok: true, status: 200, statusText: "", text: async () => JSON.stringify({ rows }) };
+      };
+      const root = dom.window.document.getElementById("repos") as unknown as HTMLElement;
+      mountRepoSecrets(root, { repo: "", broker: true, now: () => now });
+      await tick(10);
+      expect(query).toContain(`other_grants @> '[{"principal_kind":"repo"}]'`);
+      expect(root.textContent).toContain(repo);
+      expect(root.textContent).not.toContain("not granted");
+      for (const [i, g] of [...grants].entries()) {
+        const button = root.querySelector<HTMLButtonElement>(`[data-repo-revoke="${g.id}"]`);
+        expect(button?.textContent).toContain(g.principal);
+        button?.click();
+        expect(root.querySelector("[data-revoke-review]")?.textContent).toContain(g.principal);
+        expect(writes.length).toBe(i);
+        root.querySelector<HTMLButtonElement>("[data-repo-revoke-confirm]")?.click();
+        await tick(10);
+        expect(writes[i]).toBe(`DELETE /api/proxy-secrets/${policy.catalog_id}/repo-grants/${g.id}`);
+        expect(root.querySelectorAll("[data-repo-revoke]").length).toBe(1 - i);
+      }
+      expect(root.textContent).not.toContain(repo);
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
   test("each state says what is missing, with the reason the repository gives", () => {
     const s = { requests: [request(), request({ name: "search-key", catalog_id: null, catalog_status: "not_registered", why: "<b>search</b>" })], access: [access()], policies: [policy] };
     const html = repoHTML(repo, s, true, now);

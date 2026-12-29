@@ -1,4 +1,4 @@
--- Repository secrets (README "Secret broker", Repository secrets) and the built-in "Set up a
+-- Repository secrets (docs/runtime-and-security.md, Repository secrets) and the built-in "Set up a
 -- repository" workflow. Everything here is an addition: three read-only views and one column. No
 -- view holds or reveals a value, and nothing changes a grant, a request or the secret broker's role.
 --
@@ -120,14 +120,19 @@ SELECT e.run_id,
        c.id AS catalog_id,
        CASE
            WHEN c.id IS NULL THEN 'not_registered'
-           WHEN EXISTS (
-               SELECT 1 FROM secret_grants sg
+           -- Match pickGrant before checking delivery. An unpinned grant uses
+           -- the repository's requested proxy delivery. No row means no grant.
+           WHEN c.engine = 'static' AND (
+               SELECT coalesce(sg.delivery, 'proxy') FROM secret_grants sg
                WHERE sg.catalog_id = c.id AND sg.revoked_at IS NULL AND (sg.expires_at IS NULL OR sg.expires_at > now())
-                 AND c.engine = 'static' AND coalesce(sg.delivery, 'proxy') = 'proxy' -- all a repository's request is given
+                 AND (sg.superseded_at IS NULL OR r.created_at < sg.superseded_at)
                  AND (sg.principal_kind = 'account_default'
                       OR (sg.principal_kind = 'workflow' AND sg.principal = r.workflow_id::text)
-                      OR (sg.principal_kind = 'repo' AND sg.principal IN (r.repo, regexp_replace(r.repo, '^.*/', ''), lower(r.repo_url))))
-           ) THEN 'granted'
+                      OR (sg.principal_kind = 'repo' AND sg.principal IN (
+                          rtrim(r.repo, '/'), regexp_replace(rtrim(r.repo, '/'), '^.*/', ''), lower(r.repo_url))))
+               ORDER BY CASE sg.principal_kind WHEN 'workflow' THEN 1 WHEN 'repo' THEN 2 ELSE 3 END
+               LIMIT 1
+           ) = 'proxy' THEN 'granted'
            ELSE 'ungranted'
        END AS state
 FROM run_environments e
@@ -138,7 +143,7 @@ CROSS JOIN LATERAL jsonb_array_elements(
 LEFT JOIN secret_catalog c ON c.account_id = e.account_id AND c.name = s.v ->> 'name';
 
 COMMENT ON VIEW run_repository_secrets IS
-    'Each secret the environment.yaml a run pinned asks for, by name and reason, never a value: requested (the run asked the secret broker), and state for that run now: not_registered (no such catalog entry), ungranted, or granted (a static entry with a live proxy grant of its workflow, repository or account; its approval may still be waiting).';
+    'Each secret the environment.yaml a run pinned asks for, by name and reason, never a value. Requested means the run asked the broker. State is not_registered, ungranted or granted. A static entry is granted when its most specific live grant (workflow, then repository, then account) allows proxy delivery. Approval may still be pending.';
 
 -- Which of the workflows Intelligence comes with a workflow is ('' for one of the account's own).
 -- It stays when the owner renames or edits the workflow, and when they delete it, so a deleted one

@@ -233,7 +233,7 @@ func (s *Service) keep(ctx context.Context, account int64, m workflow.VoiceMemo,
 	return s.Engine.CheckingRepository(ctx, func(ctx context.Context) error { return s.keepTx(ctx, account, m, start) })
 }
 
-// keepTx is keep's one transaction.
+// CheckingRepository can retry after a rollback, so defer notifications until commit.
 func (s *Service) keepTx(ctx context.Context, account int64, m workflow.VoiceMemo, start bool) error {
 	txCtx, flushPushes := s.Engine.CollectPushes(ctx)
 	err := pgx.BeginFunc(txCtx, s.DB, func(tx pgx.Tx) error {

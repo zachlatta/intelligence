@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// The built-in "Set up a repository" workflow (README, Repository environments, Set up a
+// The built-in "Set up a repository" workflow (docs/workflows.md, Set up a
 // repository): one V2 run is one conversation with Zach that ends with the repository's
 // .intelligence/environment.yaml landed. Its runs start only when the GitHub App reaches the
 // repository they name, so what is missing is said before a container could fail to clone it.

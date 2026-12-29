@@ -79,9 +79,17 @@ export function normalizeRepo(raw: string): string {
   return REPO.test(r) && !/\/\.{1,2}$/.test(r) ? r : "";
 }
 
+function aliasGrants(a: RepoAccess): BroaderGrant[] {
+  return (a.other_grants || []).filter((g) => g.principal_kind === "repo");
+}
+
+function hasRepoGrant(a: RepoAccess): boolean {
+  return !!a.grant_id || aliasGrants(a).length > 0;
+}
+
 /** The repositories to show: chosen first, then those that ask for a secret or have a grant. */
 export function repoList(s: RepoState, chosen: string): string[] {
-  const names = new Set([...s.requests.map((r) => r.repo), ...s.access.filter((a) => a.grant_id).map((a) => a.repo)]);
+  const names = new Set([...s.requests.map((r) => r.repo), ...s.access.filter(hasRepoGrant).map((a) => a.repo)]);
   names.delete(chosen);
   return [...(chosen ? [chosen] : []), ...[...names].sort()];
 }
@@ -90,7 +98,7 @@ export function repoList(s: RepoState, chosen: string): string[] {
 export function repoGrantBlocked(e: Policy, a: RepoAccess): string {
   if (!e.eligible) return `This secret cannot be granted here: ${e.ineligible_reason || "its policy is broader than this page allows"}.`;
   if (a.state === "broader") return "This repository already has a broader grant of this secret (no expiry, or a delivery other than proxy). Revoke it first.";
-  const other = (a.other_grants || []).find((g) => g.principal_kind === "repo");
+  const other = aliasGrants(a)[0];
   if (other) return `This repository already has a grant of this secret under another of its names, ${other.principal}. Revoke it first.`;
   return "";
 }
@@ -130,6 +138,7 @@ function stateBadges(q: RepoRequest | undefined, a: RepoAccess | undefined): str
   if (q?.catalog_status === "not_registered") return badge("orange", "not registered yet");
   if (q?.catalog_status === "ineligible" || (a && !a.eligible)) return badge("orange", "not grantable here");
   if (a && (a.state === "none" || a.state === "expired")) {
+    if (aliasGrants(a).length) return badge("orange", "grant under another repository name");
     const wide = (a.other_grants || []).find((g) => g.principal_kind === "account_default" && (g.delivery || "proxy") === "proxy");
     if (wide) return badge("green", "granted to the whole account");
   }
@@ -154,7 +163,7 @@ function secretHTML(name: string, q: RepoRequest | undefined, a: RepoAccess | un
   const asked = q ? (q.declared ? "" : ` <span class="meta">(its newest run no longer asks for it)</span>`) : ` <span class="meta">(not asked for in its environment.yaml)</span>`;
   const reason = q?.catalog_status === "ineligible" ? q.ineligible_reason : a && !a.eligible ? e?.ineligible_reason : "";
   const notRegistered = q?.catalog_status === "not_registered" ? `<p class="meta">No secret has this name yet. <a href="#ps-register-card" data-repo-register="${esc(name)}">Register it</a>, then grant it here.</p>` : "";
-  const other = (a?.other_grants || []).filter((g) => g.principal_kind === "repo");
+  const other = a ? aliasGrants(a) : [];
   const revoke = [
     ...(a?.grant_id ? [{ id: a.grant_id, label: "Revoke…" }] : []),
     ...other.map((g) => ({ id: g.id, label: `Revoke the grant to ${g.principal}…` })),
@@ -173,7 +182,7 @@ export function repoHTML(repo: string, s: RepoState, chosen: boolean, now: Date)
   const requests = s.requests.filter((r) => r.repo === repo);
   const access = s.access.filter((a) => a.repo === repo);
   const policy = (id: string | undefined): Policy | undefined => s.policies.find((p) => p.catalog_id === id);
-  const names = [...new Set([...requests.map((r) => r.name), ...access.filter((a) => a.grant_id).map((a) => a.catalog_name)])];
+  const names = [...new Set([...requests.map((r) => r.name), ...access.filter(hasRepoGrant).map((a) => a.catalog_name)])];
   const items = names
     .map((n) => {
       const a = access.find((x) => x.catalog_name === n);
@@ -207,7 +216,10 @@ async function load(chosen: string): Promise<RepoState> {
   // chosen is a normalizeRepo name: letters, digits and . _ / - only.
   const [r, a, p] = await Promise.all([
     rows("SELECT to_jsonb(x) FROM repository_secret_requests x ORDER BY repo, declared DESC, name"),
-    rows(`SELECT to_jsonb(x) FROM proxy_secret_repo_access x WHERE why IS NOT NULL OR state <> 'none' OR repo = '${chosen}' ORDER BY repo, catalog_name`),
+    rows(`SELECT to_jsonb(x) FROM proxy_secret_repo_access x
+          WHERE why IS NOT NULL OR state <> 'none' OR repo = '${chosen}'
+             OR other_grants @> '[{"principal_kind":"repo"}]'::jsonb
+          ORDER BY repo, catalog_name`),
     rows("SELECT to_jsonb(x) FROM proxy_secret_policy x ORDER BY name"),
   ]);
   return { requests: r.map((x) => x[0] as RepoRequest), access: a.map((x) => x[0] as RepoAccess), policies: p.map((x) => x[0] as Policy) };
@@ -354,11 +366,12 @@ export function mountRepoSecrets(root: HTMLElement, o: RepoSecretsOptions): { re
     }
     const revoke = t.closest<HTMLElement>("[data-repo-revoke]");
     if (revoke) {
+      const principal = a && aliasGrants(a).find((g) => g.id === revoke.dataset.repoRevoke)?.principal;
       item.querySelector("[data-revoke-review]")?.remove();
       const box = document.createElement("div");
       box.className = "ps-review";
       box.dataset.revokeReview = "";
-      box.innerHTML = `<p>Ends exactly this grant of <b>${esc(item.dataset.secret)}</b>, and nothing else. A workflow's own grant or an account-wide one stays as it is and still covers the runs it reaches; every other run of ${esc(repo)} is refused. ${esc(enforcementText(e?.max_lease_seconds ?? 3600))}</p>
+      box.innerHTML = `<p>Ends the grant of <b>${esc(item.dataset.secret)}</b> to <b>${esc(principal || repo)}</b> for every run that matches that name. Other grants still apply. ${esc(enforcementText(e?.max_lease_seconds ?? 3600))}</p>
 <div class="form-actions"><button type="button" class="btn danger sm" data-repo-revoke-confirm="${esc(revoke.dataset.repoRevoke)}">Confirm revoke</button> <button type="button" class="btn ghost sm" data-repo-revoke-cancel>Back</button></div>`;
       item.appendChild(box);
       return;

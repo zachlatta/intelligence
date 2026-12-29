@@ -286,6 +286,41 @@ func TestARepositoryCannotAskForPDW(t *testing.T) {
 	}
 }
 
+// The run page must use the same grant as the broker, even when a less specific
+// grant would allow the repository's requested delivery.
+func TestRunRepositorySecretsGrantPrecedence(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	const name = "example/ENV_KEY"
+	f.catalog(t, 1, CatalogEntry{Name: name, VaultItemID: "item-api", DeliveryDefault: "exec_env", Sensitivity: "low"})
+	f.repoRun(t, name)
+	check := func(stage, want string) {
+		t.Helper()
+		got := f.fromRepo(t, name)
+		var state string
+		if err := f.d.Owner.QueryRow(ctx, `SELECT state FROM run_repository_secrets WHERE run_id = $1 AND name = $2`, f.run, name).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if got != want || state != want {
+			t.Errorf("%s: broker %s, view %s, want %s", stage, got, state, want)
+		}
+	}
+	f.grant(t, 1, GrantSpec{Catalog: name, PrincipalKind: "account_default", Delivery: "proxy"})
+	check("account proxy", "granted")
+	repo := f.grant(t, 1, GrantSpec{Catalog: name, PrincipalKind: "repo", Principal: demoRepo, Delivery: "tmpfs_file"})
+	check("repository overrides account", "ungranted")
+	if err := f.admin.RevokeGrant(ctx, 1, "zach", repo); err != nil {
+		t.Fatal(err)
+	}
+	f.grant(t, 1, GrantSpec{Catalog: name, PrincipalKind: "repo", Principal: demoRepo, Delivery: "proxy"})
+	wf := f.grant(t, 1, GrantSpec{Catalog: name, PrincipalKind: "workflow", Principal: f.wf, Delivery: "exec_env"})
+	check("workflow overrides both proxy grants", "ungranted")
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE secret_grants SET expires_at = now() - interval '1 day' WHERE id = $1`, wf); err != nil {
+		t.Fatal(err)
+	}
+	check("expired workflow", "granted")
+}
+
 // A grant that puts a static value in the container serves a workflow's request, never a
 // repository's; an account-wide proxy grant serves both.
 func TestARepositorysRequestIsDeliveredByProxyOnly(t *testing.T) {
