@@ -183,7 +183,8 @@ The hierarchy is hosts > workspaces > agents:
   creation `draft_…`, the CLI, MCP tools and Intelligence's commands do not. A workspace with no
   receipt (made before the daemon kept them, or opened rather than created) has no tag.
 - `agents`: every unarchived agent, in its workspace (`host`, `workspace_id`), with its model,
-  thinking level, status, attention, parent (for sub-agents) and times.
+  thinking level, status, attention, parent (for sub-agents), times and how full its context is
+  (`context_tokens`, of at most `context_window`).
 - `bot_turn_agents`: the last a host reported of each agent that ran a bot's turn and has since left
   `agents` (Transcripts, below). `recorded_agents` shows live agents, these and those of runs.
 - `transcripts` and `transcript_entries`: each agent's transcript, its projected Paseo timeline.
@@ -873,7 +874,9 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
 - `watch_agent`: `agentId`, `live` (`fast` or `steady`): sets the agent's `intelligence.live`
   label, how soon the host copies its transcript after the daemon pushes a change.
 - `rename_agent`: `agentId`, `title`. `cancel_agent` (stops its current turn) and `archive_agent`:
-  `agentId`.
+  `agentId`. `archive_agent` with `onlyIfIdle` leaves the agent alone while it, or a sub-agent of it at
+  any depth, is at work, waits for a permission or has background work on the host at that moment, and
+  succeeds with `agentBusy`; with `agentGone` when the host knows no such agent.
 - `send_message`: `agentId`, `text`, and optionally `behavior`, which says what happens to a turn
   the agent is running: `steer` (the default) adds the message to it (Paseo interrupts instead
   when the provider cannot steer), `interrupt` stops it and starts a new one, and `queue` waits

@@ -880,10 +880,11 @@ turn settling asks for the next as soon as it is due:
   hosts, each tried on every host, in the same order, before the next:
   1. its preferred model, with `prefer_model` (`bg_prefer_model`);
   2. the model its session is on, when the turn carries one on: a chat's or goal's earlier turn in the
-     thread, or an earlier run of a routine that is not isolated. A bot whose model settings for that
-     class changed since that turn (`bots.model_changed_at`, `bg_model_changed_at`), or whose group no
-     longer has that model enabled, chooses again. For a bot with a preferred model, this keeps the
-     backup it is on until the preferred one can run again;
+     thread, or an earlier run of a routine that is not isolated, unless it leaves that session for its
+     size (Large sessions, below). A bot whose model settings for that class changed since that turn
+     (`bots.model_changed_at`, `bg_model_changed_at`), or whose group no longer has that model enabled,
+     chooses again. For a bot with a preferred model, this keeps the backup it is on until the preferred
+     one can run again;
   3. the group's best eligible model;
   4. the fixed model, as the last resort.
 
@@ -903,11 +904,53 @@ turn settling asks for the next as soon as it is due:
   deleted) on any of them: the fixed model if the bot has one, on a host that has it, else the turn
   cannot start (below). A bot's own `host` is kept whatever it reports. A turn that waits
   for a host asks nothing. The warm agent carries over only while the chosen provider and model
-  stay the same. `bot_turns` records the `runtime`, `provider`,
-  `model`, `thinking`, `model_group_id` (when the group was asked, or the kept model came from it), `model_suggestion_id` (when the group was asked), `start_command_id`,
-  `workspace_id` and whether it `reused_agent`; when it did not, why in `session_break_reason` and whether its
-  prompt had a handoff (`handoff_included`). `prompt_rules_hash` (the shared rules it ran with) and
+  stay the same, and its context has not stayed large (Large sessions, below). `bot_turns` records the
+  `runtime`, `provider`, `model`, `thinking`, `model_group_id` (when the group was asked, or the kept
+  model came from it), `model_suggestion_id` (when the group was asked), `start_command_id`,
+  `workspace_id` and whether it `reused_agent`; when it did not, why in `session_break_reason` and
+  whether its prompt had a handoff (`handoff_included`). `context_tokens`, of at most `context_window`,
+  is how full its agent's context was at its end. `prompt_rules_hash` (the shared rules it ran with) and
   `end_files` (the bot files it left) are what the next turn compares.
+- **Large sessions** (`internal/bot/rotate.go`). Every request of a warm session reads its whole context, so
+  one that stays large costs that on each turn, whatever the turn is about, and keeps its lane on the model it
+  began on. How large a session may grow is not limited, and work in progress is never cut short. Each host reports
+  how many tokens each agent's context has (`agents.context_tokens`, of at most `context_window`), as its provider
+  tells Paseo, whatever the provider (Claude, Codex and Antigravity do), and the agent's newest turn keeps it
+  (`bot_turns.context_tokens`), as Paseo forgets it when it closes an idle agent. A context is large from 200,000
+  tokens, or from three quarters of a model's that takes less. When a turn is about to go on with a session that is
+  large, it starts a new one instead, if the old one
+  - has been idle for 30 minutes (`session_break_reason` `high_context_idle`), or
+  - has been large for 3 hours, however busy (`high_context_sustained`): since the first of its turns that ended so
+    with none since that ended smaller, as after a compaction, over all of them, however many. A turn whose context
+    was smaller for a time and large again by its end (`context_low_at`) starts the count again at its end. A turn
+    that says nothing of its context changes neither.
+
+  Not while the agent or a sub-agent of it is at work, nor when nothing is known of its context (an
+  older host, or a provider that does not say). Nor while there is nothing to hand over: the session
+  goes on, and the next turn looks again, until its transcript has come (something it said or did in its
+  last turn included) and gives a handoff that tells of this session. The new session has that handoff,
+  and in a chat the recent conversation, that any new one has; a topic's turn or a routine's gets a
+  handoff then too. Its model is chosen as a new session's: the preferred one, else the group's best
+  now, not the one the old session was on. Its host is chosen as any new session's too: the one its
+  folder is on, or, for a bot that may move, the one with the most room. Once the turn succeeds on
+  an agent of its own, the old one (`replaced_agent_id`, on `replaced_agent_host`) is archived; its
+  transcript stays. When the turn fails or is canceled the old one is kept, as the next turn goes on from the
+  last that succeeded. Each pass of the engine looks for those still to be archived
+  (`replaced_agent_archived_at` is NULL) and sends one `archive_agent` with `onlyIfIdle`
+  (`replaced_archive_command_id`) when the host is connected and neither the agent nor a sub-agent is
+  known to work; in the 15 minutes after the turn, or the old agent's last, settled, only once that one's
+  transcript is here whole and no answer of it is held back, as a cut answer may still be put right, or
+  fail its turn. The host asks its Paseo daemon again just before it archives, and leaves an agent alone
+  that works by then, waits for a permission or has background work, or has a sub-agent at any depth that
+  does (result `agentBusy`). After that, or a command that failed or expired, another is sent five minutes later, until the agent is archived or its
+  host no longer knows it. One that a later turn went on with is kept. An isolated turn's
+  session is never left so: it is archived on its own terms (below). Those still waiting: `SELECT id,
+  replaced_agent_host, replaced_agent_id, replaced_archive_command_id FROM bot_turns WHERE
+  replaced_agent_id <> '' AND replaced_agent_archived_at IS NULL AND status = 'succeeded'`. For example, each session left so and
+  how large it was: `SELECT t.started_at, t.session_break_reason, p.context_tokens, p.provider AS was,
+  t.provider AS now FROM bot_turns t CROSS JOIN LATERAL (SELECT context_tokens, provider FROM bot_turns
+  WHERE agent_id = t.replaced_agent_id AND bot_id = t.bot_id ORDER BY finished_at DESC LIMIT 1) p WHERE
+  t.replaced_agent_id <> '' ORDER BY t.started_at DESC`.
 - **A turn that cannot start** (`internal/bot/start_retry.go`) is delayed, not lost, and its work is
   never done twice. When it is certain that no agent got the turn, it goes back to `queued` with
   `start_failures` counted, why in `error` (kept until it runs), and `start_retry_at`: after 15
@@ -1030,8 +1073,9 @@ turn settling asks for the next as soon as it is due:
   to the owner (a message for someone else gives only the time where they or the place are; commands, schedules and files keep their format). With no
   zone known, neither is given. Both are in the turn, not in the rules that `prompt_rules_hash` covers, and
   routines keep the zones of their own schedules. A chat
-  turn's whole prompt (what a new agent gets: a first turn, a restart, a model switch, a host move
-  or a container turn) ends with `## Recent conversation history`: the thread's newest 16 messages other
+  turn's whole prompt (what a new agent gets: a first turn, a restart, a model switch, a host move, a
+  large session left or a container turn) ends with `## Recent conversation history`: the thread's
+  newest 16 messages other
   than the turn's own, oldest first, within 16 KiB (each cut to 4,000 characters), each one whose
   turn failed marked `NOT ANSWERED`, and one whose turn was canceled marked to be left. A chat or
   goal turn's then has `## Handoff from previous session` (`internal/bot/handoff.go`): a compact summary of
@@ -1135,7 +1179,7 @@ turn settling asks for the next as soon as it is due:
   isolated has, and that nobody wrote to since; the host leaves it alone if it or a child of it works, waits for a permission or has
   background work, or if its transcript has more than the server's copy. It is asked five times at most, 1, 2, 4 and 8 minutes apart; then
   Paseo's hour ends it. The turn never changes for it, and no turn waits for it. The sessions of chats, goals, topics
-  and routines that are not isolated stay, as their next turn goes on with them. What became of each:
+  and routines that are not isolated stay, as their next turn goes on with them, until one is left for its size (Large sessions). What became of each:
   `SELECT created_at, status, error, result->>'notArchived' AS why FROM commands WHERE kind = 'park_agents' AND args ? 'doneAt'
   ORDER BY created_at DESC`.
 - **How long a turn may run** (`internal/bot/time_limit.go`). A chat's messages wait behind its running
