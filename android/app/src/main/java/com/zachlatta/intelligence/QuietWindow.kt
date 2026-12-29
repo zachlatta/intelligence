@@ -1,6 +1,7 @@
 package com.zachlatta.intelligence
 
 import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -97,6 +98,21 @@ object QuietWindow {
             return today.toInstant()
         }
         return ZonedDateTime.of(zdt.toLocalDate().plusDays(1), endTime, zone).toInstant()
+    }
+
+    /**
+     * When the night that [now] is in ([isQuiet]) began: the last [startMinutes] in [zone], not after
+     * [now]. A start that the clock skips is when it skips, and of one that comes twice the first counts.
+     */
+    fun quietStart(now: Instant, zone: ZoneId, startMinutes: Int = DEFAULT_START_MINUTES): Instant {
+        val start = normalizeMinutes(startMinutes)
+        val today = now.atZone(zone).toLocalDate()
+        fun on(date: LocalDate): Instant {
+            val local = date.atTime(start / 60, start % 60)
+            val skipped = zone.rules.getTransition(local)?.takeIf { it.isGap }
+            return skipped?.instant ?: local.atZone(zone).toInstant()
+        }
+        return on(today).takeUnless { it.isAfter(now) } ?: on(today.minusDays(1))
     }
 
     /**

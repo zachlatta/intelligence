@@ -516,7 +516,8 @@ class AlertCoordinator(
      */
     @Synchronized
     fun startQuietFor(hours: Int) {
-        quietFor.start(nowProvider(), Duration.ofHours(hours.toLong()))
+        val now = nowProvider()
+        quietFor.start(now, Duration.ofHours(hours.toLong()), since = quietSince(now))
         store.allPending()
             .filter { QuietWindow.classify(it.toEvent()) == AlertLevel.URGENT }
             .map { ConversationNotifier.notificationIdFor(it.conversationId, AlertLevel.URGENT) }
@@ -534,8 +535,9 @@ class AlertCoordinator(
      */
     @Synchronized
     fun endQuietForEarly(): EndedQuiet {
-        quietFor.end()
-        val soundsAt = soundsAgainAt(nowProvider())
+        val now = nowProvider()
+        quietFor.end(now)
+        val soundsAt = soundsAgainAt(now)
         if (soundsAt != null) {
             rescheduleWake()
             val waiting = store.awaitingMorningNotices().size
@@ -565,6 +567,19 @@ class AlertCoordinator(
         return QuietWindow.soundsAgainAt(now, zoneProvider(), quietStart, quietEnd, quietFor.until(now))
     }
 
+    /**
+     * Since when it is quiet without a break, or [now] when it is not. The night and the owner's quiet
+     * time are one where they meet, as they are for [soundsAgainAt].
+     */
+    private fun quietSince(now: Instant): Instant {
+        val (quietStart, quietEnd) = quietHoursProvider()
+        val zone = zoneProvider()
+        val from = quietFor.since(now) ?: now
+        if (!QuietWindow.isQuiet(from, zone, quietStart, quietEnd)) return from
+        val night = QuietWindow.quietStart(from, zone, quietStart)
+        return quietFor.endedSince(night) ?: night
+    }
+
     private fun cameAtNight(n: PendingNotice): Boolean {
         val (quietStart, quietEnd) = quietHoursProvider()
         return QuietWindow.isQuiet(Instant.ofEpochMilli(n.receivedAtMs), zoneProvider(), quietStart, quietEnd)
@@ -586,14 +601,18 @@ class AlertCoordinator(
 
     /**
      * Handles a server `unread_replay` event after an app update (including upgrades from v3, which
-     * had no local [PendingNoticeStore]): shows the unread notice silently without ringing.
+     * had no local [PendingNoticeStore]): shows the unread notice silently without ringing. An urgent one
+     * sounds when it is no longer quiet, but only if it was sent since that quiet time began or its send
+     * time is unknown.
      */
     @Synchronized
     fun onUnreadReplayEvent(event: NotificationEvent) {
         if (store.isClosed(event.id) || store.isDismissed(event.id) || store.containsEventId(event.id)) return
         val now = nowProvider()
         val zone = zoneProvider()
-        val soundsAt = if (QuietWindow.classify(event) == AlertLevel.URGENT) soundsAgainAt(now) else null
+        val mayWait = QuietWindow.classify(event) == AlertLevel.URGENT &&
+            (event.createdAtMs <= 0L || event.createdAtMs >= quietSince(now).toEpochMilli())
+        val soundsAt = if (mayWait) soundsAgainAt(now) else null
         val pending = toPending(event, now, awaitingMorning = soundsAt != null)
         store.upsert(pending)
         repostSilently(pending, zone)

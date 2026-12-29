@@ -1312,4 +1312,272 @@ class AlertCoordinatorTest {
         assertEquals(h.local(15, 30), h.coordinator.quietUntil())
         assertEquals(h.local(15, 30), h.scheduler.morningWakeAt)
     }
+
+    // An update of the app in quiet time: the server replays what is unread, also what is days old.
+
+    private fun Harness.replay(id: Long, sentAt: Instant?, conv: String = "bot-$id") =
+        coordinator.onUnreadReplayEvent(urgentEvent(id, conv = conv, title = "Notice $id", createdAtMs = sentAt?.toEpochMilli() ?: 0L))
+
+    /** Every replayed notice is in the shade without a sound, and only [waiting] sound, once, at [wakeAt]. */
+    private fun Harness.assertWaiting(why: String, wakeAt: Instant?, vararg waiting: Long) {
+        assertEquals("$why: no sound now", 0, sink.alarmPosts().size)
+        assertTrue("$why: shown", sink.posts.isNotEmpty() && sink.posts.all { it.kind == "silent_urgent" })
+        assertEquals("$why: waiting", waiting.toList(), store.awaitingMorningNotices().map { it.eventId })
+        assertEquals("$why: wake", wakeAt, scheduler.morningWakeAt)
+    }
+
+    private fun updatedAt645() = Harness(initialLocal = LocalDateTime.of(2026, 12, 24, 6, 45))
+
+    @Test
+    fun anOldUrgentNoticeReplayedAtNightNeverSounds() {
+        val h = updatedAt645()
+        h.replay(1, h.local(15, 0, day = 19))
+        h.assertWaiting("five days old", null)
+        assertEquals("nor is a wake touched", 0, h.scheduler.morningCancelCount)
+
+        // It stays unread, and neither a second replay, a restart nor the morning makes it sound.
+        h.replay(1, h.local(15, 0, day = 19))
+        assertEquals(1, h.sink.posts.size)
+        h.appStartsAnew()
+        h.coordinator.onBootOrAppUpdate()
+        h.assertWaiting("restored", null)
+        h.setLocal(2026, 12, 24, 8, 0)
+        h.coordinator.onMorningAlarmFired()
+        h.coordinator.onTimezoneOrSettingsChanged()
+        assertEquals(0, h.sink.alarmPosts().size)
+        assertEquals(listOf(1L), h.store.allPending().map { it.eventId })
+    }
+
+    @Test
+    fun anUrgentNoticeOfThisNightThatIsReplayedSoundsOnceInTheMorning() {
+        val h = updatedAt645()
+        h.replay(1, h.local(23, 22))
+        h.assertWaiting("sent this night", h.local(8, 0, day = 24), 1)
+        h.setLocal(2026, 12, 24, 8, 0)
+        h.coordinator.onMorningAlarmFired()
+        h.coordinator.onMorningAlarmFired()
+        assertEquals(listOf("Sent 23:22 — Need you"), h.sink.alarmPosts().map { it.body })
+    }
+
+    @Test
+    fun ofOldAndNewReplayedNoticesOnlyTheNewOneSounds() {
+        // Of two bots, and of one: an old notice leaves the wake of the newer one as it is.
+        for (sameBot in listOf(false, true)) {
+            for (order in listOf(listOf(1L, 2L), listOf(2L, 1L))) {
+                val h = updatedAt645()
+                val sent = mapOf(1L to h.local(15, 0, day = 19), 2L to h.local(23, 22))
+                for (id in order) h.replay(id, sent[id], conv = if (sameBot) "bot-a" else "bot-$id")
+                h.assertWaiting("$order, same bot $sameBot", h.local(8, 0, day = 24), 2)
+                assertEquals(0, h.scheduler.morningCancelCount)
+                h.setLocal(2026, 12, 24, 8, 0)
+                h.coordinator.onMorningAlarmFired()
+                assertEquals("$order", listOf("Notice 2"), h.sink.alarmPosts().map { it.title })
+            }
+        }
+    }
+
+    @Test
+    fun aReplayedNoticeWaitsFromTheVeryStartOfTheNight() {
+        val start = Harness().local(23, 0)
+        for ((ms, waits) in listOf(-60_000L to false, -1L to false, 0L to true, 1L to true, 60_000L to true)) {
+            // Replayed before midnight and after it.
+            for ((day, hour) in listOf(23 to 23, 24 to 0, 24 to 6)) {
+                val h = Harness(initialLocal = LocalDateTime.of(2026, 12, day, hour, 45))
+                h.replay(1, start.plusMillis(ms))
+                if (waits) h.assertWaiting("$ms at $hour", h.local(8, 0, day = 24), 1) else h.assertWaiting("$ms at $hour", null)
+            }
+        }
+        // The start of the last night is no start of this one, nor is a window without midnight in it.
+        val h = updatedAt645()
+        h.replay(1, h.local(23, 30, day = 22))
+        h.assertWaiting("last night", null)
+        val early = Harness(initialLocal = LocalDateTime.of(2026, 12, 24, 6, 45), quietStart = 60, quietEnd = 7 * 60)
+        early.replay(1, early.local(0, 59, day = 24))
+        early.assertWaiting("before 1 AM", null)
+        early.replay(2, early.local(1, 0, day = 24))
+        early.assertWaiting("from 1 AM", early.local(7, 0, day = 24), 2)
+    }
+
+    @Test
+    fun aReplayedNoticeWithoutAUsableSendTimeStillSounds() {
+        for (ms in listOf(0L, -1L)) {
+            val h = updatedAt645()
+            h.replay(1, Instant.ofEpochMilli(ms))
+            h.assertWaiting("sent at $ms", h.local(8, 0, day = 24), 1)
+            h.setLocal(2026, 12, 24, 8, 0)
+            h.coordinator.onMorningAlarmFired()
+            assertEquals(1, h.sink.alarmPosts().size)
+        }
+        // The server's clock is ahead of the phone's.
+        val h = updatedAt645()
+        h.replay(1, h.now.plusSeconds(300))
+        h.assertWaiting("from the future", h.local(8, 0, day = 24), 1)
+    }
+
+    @Test
+    fun byDayNoReplayedNoticeSoundsOrWaits() {
+        val h = Harness()
+        h.replay(1, h.local(15, 0, day = 19))
+        h.replay(2, h.local(3, 0))
+        h.replay(3, h.now)
+        h.replay(4, null)
+        h.assertWaiting("by day", null)
+    }
+
+    @Test
+    fun aReplayInQuietForWaitsOnlyForNoticesSentSinceItBegan() {
+        val h = Harness()
+        val began = h.now
+        h.coordinator.startQuietFor(2)
+        h.passes(30)
+        h.appStartsAnew() // updated
+        h.coordinator.onBootOrAppUpdate()
+        h.replay(1, h.local(15, 0, day = 19))
+        h.replay(2, began.minusMillis(1))
+        h.replay(3, h.local(3, 0)) // the night before is over
+        h.assertWaiting("before it began", null)
+        h.replay(4, began)
+        h.replay(5, began.plusSeconds(600))
+        h.replay(6, null)
+        assertEquals(setOf(4L, 5L, 6L), h.store.awaitingMorningNotices().map { it.eventId }.toSet())
+        assertEquals(h.local(16, 0), h.scheduler.morningWakeAt)
+        h.passes(90)
+        h.coordinator.onMorningAlarmFired()
+        assertEquals("3 unread urgent notices from quiet time", h.sink.alarmPosts().single().title)
+    }
+
+    @Test
+    fun theStartOfQuietForSurvivesARestartASetClockAndAnotherZone() {
+        val changes = mapOf<String, Harness.() -> Unit>(
+            "restart" to { phoneRestarts(minutes = 10) },
+            "clock forward" to { now = now.plusSeconds(3 * 3600) },
+            "clock back" to { now = now.minusSeconds(3 * 3600) },
+            "zone" to { zone = ZoneId.of("America/New_York") },
+        )
+        for ((why, change) in changes) {
+            val h = Harness()
+            h.coordinator.startQuietFor(4)
+            h.passes(30)
+            val before = h.now
+            h.change()
+            // The start by the clock as it is now.
+            val began = if ("clock" in why) h.now.minusSeconds(30 * 60) else before.minusSeconds(30 * 60)
+            h.coordinator.onTimezoneOrSettingsChanged()
+            val end = h.coordinator.quietUntil()
+            h.replay(1, began.minusSeconds(60))
+            h.assertWaiting(why, null)
+            h.replay(2, began.plusSeconds(60))
+            h.assertWaiting(why, end, 2)
+        }
+    }
+
+    @Test
+    fun choosingQuietForAgainGoesOnWithTheQuietTimeThatRuns() {
+        val h = Harness()
+        h.coordinator.startQuietFor(4)
+        h.passes(3 * 60 + 30)
+        h.coordinator.startQuietFor(4)
+        h.passes(60)
+        h.replay(1, h.local(13, 59))
+        h.assertWaiting("before the first", null)
+        h.replay(2, h.local(14, 10))
+        h.assertWaiting("in the first", h.local(21, 30), 2)
+
+        // Ended by hand by day, it is over: the next one begins anew.
+        val again = Harness()
+        again.coordinator.startQuietFor(2)
+        again.passes(30)
+        again.coordinator.endQuietForEarly()
+        again.passes(10)
+        again.coordinator.startQuietFor(1)
+        again.passes(10)
+        again.replay(1, again.local(14, 10))
+        again.assertWaiting("in the one that ended", null)
+    }
+
+    @Test
+    fun quietForAndTheNightThatMeetAreOneQuietTime() {
+        // Quiet from 10:30 PM and into the night: while it runs, after it ended, and ended by hand.
+        for (hours in listOf(4, 1)) {
+            for (byHand in listOf(false, true)) {
+                val h = Harness(initialLocal = LocalDateTime.of(2026, 12, 23, 22, 30))
+                h.coordinator.startQuietFor(hours)
+                h.passes(45)
+                if (byHand) h.coordinator.endQuietForEarly()
+                h.passes(60)
+                h.appStartsAnew()
+                h.coordinator.onBootOrAppUpdate()
+                val why = "$hours hours, by hand $byHand"
+                h.replay(1, h.local(22, 29))
+                h.assertWaiting(why, null)
+                h.replay(2, h.local(22, 40))
+                h.assertWaiting(why, h.local(8, 0, day = 24), 2)
+            }
+        }
+
+        // It ends just as the night begins.
+        val meets = Harness(initialLocal = LocalDateTime.of(2026, 12, 23, 22, 0))
+        meets.coordinator.startQuietFor(1)
+        meets.passes(8 * 60)
+        meets.replay(1, meets.local(22, 10))
+        meets.assertWaiting("meets", meets.local(8, 0, day = 24), 1)
+
+        // It ended before the night, so what came in it is not of this quiet time.
+        val apart = Harness(initialLocal = LocalDateTime.of(2026, 12, 23, 21, 0))
+        apart.coordinator.startQuietFor(1)
+        apart.passes(9 * 60)
+        apart.replay(1, apart.local(21, 10))
+        apart.assertWaiting("apart", null)
+
+        // Started in the night, it goes on after it: the night's notices wait for its end.
+        val after = Harness(initialLocal = LocalDateTime.of(2026, 12, 23, 22, 30))
+        after.coordinator.startQuietFor(1)
+        after.passes(9 * 60)
+        after.coordinator.startQuietFor(2)
+        after.passes(45)
+        after.replay(1, after.local(22, 29))
+        after.assertWaiting("before all", null)
+        after.replay(2, after.local(22, 40))
+        after.replay(3, after.local(23, 22))
+        after.assertWaiting("night, then quiet for", after.local(9, 30, day = 24), 2, 3)
+    }
+
+    @Test
+    fun quietForStoredByAnOlderAppBeganAtMostItsLongestChoiceBeforeItsEnd() {
+        for (extra in listOf("", " 0", " -5", " x")) {
+            val h = Harness()
+            val end = h.now.plusSeconds(3600)
+            h.kv.data["quiet_for_v1"] = "${end.toEpochMilli()} ${h.uptimeMs + 3_600_000} ${h.bootCount}$extra"
+            h.coordinator.onBootOrAppUpdate()
+            assertEquals("'$extra'", end, h.coordinator.quietUntil())
+            h.replay(1, h.local(15, 0, day = 19))
+            h.assertWaiting("'$extra' old", null)
+            h.replay(2, h.now.minusSeconds(60))
+            h.assertWaiting("'$extra' may be of it", end, 2)
+        }
+    }
+
+    @Test
+    fun theNightBeginsAtTheRightMomentWhenTheClocksChange() {
+        fun check(why: String, zone: String, update: LocalDateTime, start: Int, end: Int, began: String) {
+            val z = ZoneId.of(zone)
+            val from = Instant.parse(began)
+            for ((ms, waits) in listOf(-1L to false, 0L to true)) {
+                val h = Harness(initialZone = z, initialLocal = update, quietStart = start, quietEnd = end)
+                h.replay(1, from.plusMillis(ms))
+                assertEquals("$why $ms", waits, h.scheduler.morningWakeAt != null)
+            }
+        }
+        val la = "America/Los_Angeles"
+        val night = QuietWindow.DEFAULT_START_MINUTES
+        val morning = QuietWindow.DEFAULT_END_MINUTES
+        check("spring", la, LocalDateTime.of(2026, 3, 8, 6, 45), night, morning, "2026-03-08T07:00:00Z")
+        check("fall", la, LocalDateTime.of(2026, 11, 1, 6, 45), night, morning, "2026-11-01T06:00:00Z")
+        // 2:30 AM does not exist: the clock goes from 2 to 3 AM, when it is quiet at once.
+        check("in the gap", la, LocalDateTime.of(2026, 3, 8, 3, 10), 150, morning, "2026-03-08T10:00:00Z")
+        // 1:30 AM comes twice: the first one counts, so nothing is missed.
+        check("twice", la, LocalDateTime.of(2026, 11, 1, 6, 45), 90, morning, "2026-11-01T08:30:00Z")
+        // The clock goes from midnight to 1 AM.
+        check("gap at midnight", "Africa/Cairo", LocalDateTime.of(2026, 4, 24, 6, 45), 30, morning, "2026-04-23T22:00:00Z")
+    }
 }
