@@ -77,7 +77,7 @@ bot_unsaved_files u JOIN bots b ON b.id = u.bot_id WHERE u.resolved_at IS NULL O
 whole account: who the owner is and how they want every bot to work. It is kept in `bot_owner_rules`,
 the name it began with as the standing rules, each version in `bot_owner_rule_revisions`. Every bot's
 prompt carries it as `## About the owner` (its first 4,000 characters, then how to read the rest;
-nothing when it is empty), but for a bot with `legacy_prompt` (below). A continuing session is told the new text at
+nothing when it is empty). A continuing session is told the new text at
 its next turn after a change (`bot_turns.owner_rules_hash`). New bots are not seeded with facts about the
 owner in a `USER.md`; one a bot has stays its own.
 
@@ -100,7 +100,7 @@ owner in a `USER.md`; one a bot has stays its own.
   refused (403), whatever message it names: otherwise a page the primary bot read could have it ask another bot for
   the very note it then adds. It wakes and tells nobody; the same note is kept once, and 20 of a bot's wait at
   most (429). Each turn of the primary bot is given the 10 oldest, with the owner's words, and adds them (`--note`) or drops
-  them (`profile note --dismiss <id>`). With no primary bot, or one on the legacy prompt, a note is refused (409),
+  them (`profile note --dismiss <id>`). With no primary bot, a note is refused (409),
   and the bot tells the owner where to write it themselves.
 - *One host runs many bots with one key*, so a command from an agent that says it is not the turn's own
   (`X-Paseo-Agent-Id`, as the CLI sends it) is refused (403). That stops a mistaken `--turn`, not a program on the
@@ -108,7 +108,7 @@ owner in a `USER.md`; one a bot has stays its own.
 - *The owner* reads and edits it under **About you**, beside + New bot on `/bots` (`/bots?about=1`). Its History says who made
   each update, why, on which of their messages and what changed, and **Revert** takes one out in one click, as an
   update of its own, keeping later ones (`POST /api/bots/profile/revert`); when a later one changed the same lines, it
-  offers to go back to before it. The page also names what waits to be added and the bots that are not told.
+  offers to go back to before it. The page also names what waits to be added.
 - *Outside a turn only the owner's browser session writes it*: that page, `PUT /api/bots/profile`, or `intelligence bot
   profile set --content @about.md --session-file <path>` with a signed-in browser's session cookie value. An agent
   token, whatever its actions, an MCP token and a host key are refused (403), and an agent token's attempt is recorded
@@ -117,12 +117,11 @@ owner in a `USER.md`; one a bot has stays its own.
 - *Its first names go on working*: `/api/bots/owner-rules` and `intelligence bot owner-rules get|set`. The server from before
   About you runs on the same tables, with what was written since.
 
-A bot with `legacy_prompt` (`legacyPrompt`, **Use legacy
-prompt** in its Settings; true for each bot made before the setting came, false for a new one) keeps the prompt from before it: nothing
-of About you, its skills as bare paths, and the earlier skill rules and rules on replies to the owner, byte for byte
-(`TestPromptLegacyOptOutMatchesPreChangeByteForByte`). As that keeps About you from a bot, only the owner
-changes it, either way, or approves a proposal that does (`intelligence bot propose update <bot>
---legacy-prompt`): an agent token is refused (403), also when it creates a bot or approves a proposal.
+Every bot uses the same prompt. The server ignores `bots.legacy_prompt`. The column keeps its default of
+`false` so an older server can still use this database after a rollback. For older clients, omitting
+`legacyPrompt` or sending `false` or `null` has no effect. Sending `true` returns HTTP 400.
+Stored proposals still show the old setting. Approval refuses a change that would turn it on.
+Undo restores the other settings and explains when it cannot bring back the old prompt.
 
 **Device alert keys** (`internal/bot/alert_keys.go`, `internal/web/bot_alerts.go`). To let one
 trusted device send plain-text alerts to the owner's phone under a bot even when every host is
@@ -173,7 +172,7 @@ It skips that when the full answer is seconds away, and an urgent step (an alert
 It then finishes all the checks, and its final answer is still complete, but does not repeat that part at length, and
 says first if a later check changed it. After only an ack or this part it never ends with `NO_REPLY`: the full answer is still owed. The prompt alone sets
 these limits: the server neither counts nor checks them, and stores both kinds alike. The turn prompt asks for both only when the
-turn has a message of the owner's, and never of a `legacy_prompt` bot, and a topic's turn may not post an ack; the first such turn
+turn has a message of the owner's, and a topic's turn may not post an ack; the first such turn
 (`firstOwnerTurnTx`) is also told to shape the bot's own files. A turn goes `queued`, `starting` (a host took it),
 `running`, then `succeeded`, `failed` or `canceled`; a thread runs one turn at a time, and the
 threads of a bot that may run several at once run beside each other (Lanes, below). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
@@ -311,7 +310,7 @@ When should it go out?
   asks for a yes ("OK to ...?", "Should I ...?") a list is mostly what the yes is to, so it has buttons only when
   every answer is itself a yes or no. No list has any with an answer that says approve, deny, reject or sign off.
 - *Buttons show only when a bot writes so.* A line of its prompt says how, and never to do it for an approval or a
-  purchase (`ownerReplyRules` in `internal/bot/prompt.go`); a bot with `legacy_prompt` does not have it. Its own files can tell it too.
+  purchase (`ownerReplyRules` in `internal/bot/prompt.go`). Its own files can tell it too.
 - *What shows*: the answers, as plain text, in a panel above the box, while that question is the last word in the
   thread. It goes once the owner or the bot writes anything, and is not in a saved copy of the chat, where the
   question may be answered already. The stream sends them as `choices` of the message.
@@ -367,8 +366,7 @@ why, and how to use details. The second try is posted, whatever its length.
   second try (the trigger `bot_turn_post_held_reply`, so whichever server ends it), or after two minutes. Until
   then a new message gets a turn of its own, and what the owner says in the main chat is told to the next one.
 - *Only for the owner*: the first reply of a turn with a message of theirs. Not a reply to another bot,
-  a routine's, one in a topic of Channels, or one in the background to the owner's words passed on. Nor any reply of a bot with
-  `legacy_prompt`, whose prompt does not say how to be short: once that is off, both hold for it.
+  a routine's, one in a topic of Channels, or one in the background to the owner's words passed on.
 - *A final answer* that does not go through that command cannot be sent back without another turn, so it is
   posted as it is. One written after the call that shows that a reply was sent back is the second try, and is
   posted in its place. Else the reply that was sent back is posted: always one of the two, never both.
@@ -412,8 +410,7 @@ decided where it was before.
   anew. A queued question waits, is read in every pass and holds up no other. After 10 minutes it counts as blocked
   (`bot_owner_posts.blocked_at`) and what asked is told, once; it is asked if it can be read later. A goal's turn settles all the
   same: its question waits like that, or, of a bot with one chat for all, the goal pauses and says why.
-- *Never held*: an `urgent` or `emergency` notice, and anything that asks nothing. A bot with `legacy_prompt` is told of
-  what is settled, but asked for no check (`unchecked`).
+- *Never held*: an `urgent` or `emergency` notice, and anything that asks nothing.
 - *In a plain reply* (`internal/bot/ask_reply.go`, `bot_reply_asks`): the text of a reply to the owner, and of a turn's final answer, is
   covered **in part**, with no model asked. It counts as a repeat only when one of its sentences asks for a decision and names a target
   that is settled as the reply goes out: by a link, by an id (whole, or its first 8 characters) or exact title that fits
@@ -421,7 +418,7 @@ decided where it was before.
   reply is sent back once, with how it stands, and kept as a reply that is too long is (Length of a reply, above): the next one is
   posted whatever it says, and with none this one is, once. A final answer is sent back as a message to its agent, whose
   turn goes on for it. What cannot be read, or takes over 2 seconds, holds nothing up. Nor is one sent back whose first words tell of
-  danger, or whose turn sent an urgent notice, replied already or is a `legacy_prompt` bot's.
+  danger, or whose turn sent an urgent notice or replied already.
 - *What a plain reply can still repeat*: (1) a request that it does not name; (2) one that another service holds, of which the server
   knows nothing; (3) in the final text of a container bot, whose agent is gone by then. Also in a final text after `intelligence bot done`,
   an ack or a reply that promises to come back, and in a topic (also with `@owner`). Those that name what is settled are posted and counted.
@@ -1393,8 +1390,8 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `avatarShape`, `avatarColor` (its character: Bots pages, below), `ownerMain` (the main chat only yours, from the start: on unless its turns share one checkout), `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `turnLimitMinutes` (15 to 240; 20 unless given), `quietHours`, `reflectEnabled`, `reflectEveryHours`, `files`) |
-| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once, and `maxGoals`, how many goals; `turnLimitMinutes`, how long one may run; `reflectEnabled` and `reflectEveryHours`: Reflection, above; `keepHost`: Which host, above, and in no proposal) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `avatarShape`, `avatarColor` (its character: Bots pages, below), `ownerMain` (the main chat only yours, from the start: on unless its turns share one checkout), `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `turnLimitMinutes` (15 to 240; 20 unless given), `quietHours`, `reflectEnabled`, `reflectEveryHours`, `files`) |
+| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (including `status` `active` or `paused`, and `maxTurns`, how many turns run at once, and `maxGoals`, how many goals; `turnLimitMinutes`, how long one may run; `reflectEnabled` and `reflectEveryHours`: Reflection, above; `keepHost`: Which host, above, and in no proposal) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/unarchive` `{"slug"?}` | owner, token `bot_unarchive` | 200 `{"bot", "already", "notes"}`: the archived bot (its id, or its slug when only one archived bot had it) back as it was, `notes` saying what is not; `already` when it was live, and nothing changed; 409 when a live bot has its slug, which `slug` avoids (Archive and Unarchive, above) |
 | `GET /api/bots/profile` | owner, any token of scope `all`, a host key | 200 About you (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never written). `GET` and `PUT /api/bots/owner-rules` are the same two routes |
@@ -1576,8 +1573,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   **Read**; one too large to show there has no Approve, only its page. Each bot has a tick: **Approve**
   and **Not now** decide exactly the ticked bots at the revisions shown, a bot left out stays open as
   its own request, one that came in or changed after the card was opened is not decided with it, and
-  each bot succeeds, fails and is undone alone. A `legacyPrompt` change and one that allows emergency
-  notices (`allowEmergencyNotices`) are **Owner only** (`bot_setting_effect.owner_only`), and so is a
+  each bot succeeds, fails and is undone alone. A change that allows emergency
+  notices (`allowEmergencyNotices`) is **Owner only** (`bot_setting_effect.owner_only`), and so is a
   group with one; taking emergency notices away is not. Where a bot's decision is about one request of a
   group, the group's row has its words and says which bot they are about (`needs_you.post_request_id`);
   the post in the chat opens that one request on its page. In another app's chat the card's Approve is
@@ -1983,15 +1980,14 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   reference, or else in its thread, and that wakes the bot. A dismissed or withdrawn question is told of too. A released record
   is open while its topic waits for it, whatever its `closed_at`. A bot on `paseo` sees and joins every question of the account. A
   `container` bot has only its own and, let into Channels, those asked in topics; another bot's chat answers 403. Urgent and emergency
-  decisions are never sent back or refused, a bot with `legacy_prompt` is never sent one back, nor is a decision about
+  decisions are never sent back or refused. Nor is a decision about
   a request, and a goal, whose question is its checkpoint's, joins none.
 - *A decision has its kind* (`internal/bot/question_kinds.go`). What a bot puts to the owner names why only they can decide it, `--kind`:
   `money`, `message` (to a person), `new_access` or `cannot_be_undone` (`bot_owner_posts.decision_kind`). Without one of the four it is sent
   back (422) with "decide, do it, say what you did", in the same refusal, once a turn, as the list of what may be joined; a second
   try is asked, and its kind is `none`. Both the refusal and the prompt say that a bot's own files come first: one told to ask still asks. The server reads no kind out of the words. A decision about a request has that one's kind: a
   permission's is `new_access`, a proposal's what its filer said the owner is needed for (`owner_need`), and `request` for any other
-  and for a sign-off. It is never sent back for its kind, nor is what is urgent or an emergency, nor what a bot with `legacy_prompt` asks: that
-  is recorded as `none`. A goal's question (`needs_input`) has no kind, and a question in a final answer is not looked at. A decision of a
+  and for a sign-off. It is never sent back for its kind, nor is what is urgent or an emergency. A goal's question (`needs_input`) has no kind, and a question in a final answer is not looked at. A decision of a
   bot with one chat for all, outside a topic, is no post, so its kind is asked for but kept nowhere.
 - *A question is settled by the owner's words* (`internal/bot/question_settle.go`). When the owner answers an open question somewhere
   else, any bot of the account that may see it closes it with their message: `bot notify --settle <id> --ref owner_message:<id>`

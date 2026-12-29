@@ -122,7 +122,7 @@ proposals only Zach approves):
 
 `bot_update`, `bot_delete` and `bot_unarchive` accept either `botId` or `botSlug` and an optional `baseUpdatedAt`
 RFC 3339 guard against `bots.updated_at`. `bot_update` takes a partial `bot` patch (name, emoji, avatarShape, avatarColor,
-role, primary, status, modelGroup, bgModelGroup, preferModel, bgPreferModel, legacyPrompt, provider/model/thinking, runtime, host, repo,
+role, primary, status, modelGroup, bgModelGroup, preferModel, bgPreferModel, provider/model/thinking, runtime, host, repo,
 repoUrl, notifyPolicy, quietHours, maxTurns, maxGoals, turnLimitMinutes, reflectEnabled, reflectEveryHours, plus optional `files` upserts and `deleteFiles`).
 Review pages and inline MCP App review cards show field-by-field diffs. Approving records
 `workflow_proposals.bot_id` and supports **Undo**: undoing a promotion to primary restores the

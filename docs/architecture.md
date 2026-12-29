@@ -333,7 +333,7 @@ The hierarchy is hosts > workspaces > agents:
   Agent sessions, below); `workflow_run_events.agent_token_id` names the token an event came from:
   Agent approval tokens, below.
 - `bots` (each bot: slug, name, role, primary, template, status, foreground and background
-  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), `legacy_prompt` (Bots: About you, below), whether and how often it reflects by itself (`reflect_enabled`, `reflect_every_hours`, `last_reflected_at`: Bots, Reflection, below), how long its turns may run (`turn_limit_minutes`), runtime `paseo` or `container`, host, repository, notify policy,
+  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), whether and how often it reflects by itself (`reflect_enabled`, `reflect_every_hours`, `last_reflected_at`: Bots, Reflection, below), how long its turns may run (`turn_limit_minutes`), runtime `paseo` or `container`, host, repository, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_owner_rules` (About you: what every bot of the account knows about its owner),
