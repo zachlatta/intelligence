@@ -114,6 +114,27 @@ func TestFinderAndSetupAdmissionPolicy(t *testing.T) {
 	}
 }
 
+func TestResidentResumeClaimsSetupMemoryForReserve(t *testing.T) {
+	t.Parallel()
+	g := queuedFinderBesideSetup(t, 1, 4)
+	// Reply while waiting so admission sees the resident agent. A hand-started
+	// run bypasses the soft limits, leaving just the hard reserve to enforce.
+	id := g.one(`UPDATE workflow_runs SET status = $1, workspace_id = 'workspace', orchestrator_id = 'agent',
+		project_selected = true, started_by_hand = true RETURNING id::text`, Waiting)
+	g.exec(`INSERT INTO agent_minutes (host, agent_id, minute, mem_max)
+		SELECT host, orchestrator_id, $1, estimated_memory_bytes FROM workflow_runs`, g.now.Truncate(time.Minute))
+	g.exec(`INSERT INTO host_admission_overrides (host, reserved_memory_bytes) VALUES ('worker-a', $1)`, 2<<30)
+	if err := g.e.Reply(t.Context(), 1, id, "continue"); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.one("SELECT status FROM workflow_runs"); got != Running {
+		t.Fatalf("resume %s: %s", got, g.one("SELECT queue_reason FROM workflow_runs"))
+	}
+	if got := g.one("SELECT result FROM saved_setup_builds"); got != "yielded" {
+		t.Errorf("build %s with only 1 GiB free below the 2 GiB reserve", got)
+	}
+}
+
 func TestFinderRetriesLockedSetupClaim(t *testing.T) {
 	t.Parallel()
 	g := queuedFinderBesideSetup(t, 1, 4)

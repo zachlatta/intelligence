@@ -654,11 +654,9 @@ func (e *Engine) claimSetupMemory(ctx context.Context, tx pgx.Tx, r run) error {
 		return err
 	}
 	k := r.candidate(now)
-	if c.project(k, false).kHeadroom == 0 {
-		return nil
-	}
 	// Apply the same policy both ways. A light run can start past another
 	// run's peak, and a ballooned host can grow to meet that peak.
+	// Even a fully resident run must leave the host's reserve free.
 	fits := func() bool {
 		if r.skipsQueue() {
 			return c.fitsHard(k) == ""
