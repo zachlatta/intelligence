@@ -216,9 +216,9 @@ func (p PaseoLauncher) placeTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (s
 		}
 		return host, s.modelOn(ctx, tx, host)
 	}
-	at := placing{bot: s.Bot, prefer: s.ReuseHost, warm: s.Warm, stay: s.AtWork}
+	at := placing{bot: s.Bot, prefer: s.ReuseHost, warm: s.Warm, agent: s.Warm, stay: s.AtWork}
 	if s.GateHost != "" && !s.AtWork && !s.Bot.KeepHost {
-		at.prefer, at.warm = s.GateHost, true
+		at.prefer, at.warm, at.agent = s.GateHost, true, s.Warm && s.GateHost == s.ReuseHost
 	}
 	hosts, err := p.hosts(ctx, tx, s.Account, at, s.Now)
 	if err != nil {

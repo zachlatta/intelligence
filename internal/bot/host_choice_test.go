@@ -15,7 +15,7 @@ import (
 )
 
 // Which of the always-on hosts a bot's turn goes to: only one that may run bots, and of those the one
-// with the most room, but for a warm agent's, which keeps its next turn until it is short of room itself.
+// with the most room, but for a warm agent's, which keeps its next turn until it is short of memory itself.
 
 // load is how busy a host is in its newest minute.
 type load struct{ mem, cpu float64 } // percent used
@@ -157,7 +157,7 @@ func TestTurnsThatStartTogetherSpread(t *testing.T) {
 	}
 }
 
-func TestAWarmAgentKeepsItsBotUntilItsHostIsShortOfRoom(t *testing.T) {
+func TestAWarmAgentKeepsItsBotUntilItsHostIsShortOfMemory(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
 		change func(f *engineFixture)
@@ -165,7 +165,8 @@ func TestAWarmAgentKeepsItsBotUntilItsHostIsShortOfRoom(t *testing.T) {
 	}{
 		"the other has more room": {func(f *engineFixture) { f.loads(load{70, 60}, load{5, 5}) }, "host-1"},
 		"short of memory":         {func(f *engineFixture) { f.loads(load{90, 10}, busier) }, "host-2"},
-		"short of CPU":            {func(f *engineFixture) { f.loads(load{20, 95}, busier) }, "host-2"},
+		"short of CPU":            {func(f *engineFixture) { f.loads(load{20, 95}, busier) }, "host-1"},
+		"short of both":           {func(f *engineFixture) { f.loads(load{90, 95}, busier) }, "host-2"},
 		"programs wait for memory": {func(f *engineFixture) {
 			for range 2 {
 				f.clock.Add(time.Minute)
@@ -1282,6 +1283,9 @@ func TestATurnsHostIsJudgedByTheCheckThatDecidesForItsRuns(t *testing.T) {
 			}
 			if got := rooms[0].Short; (got == "") != (c.short == "") || !strings.Contains(got, c.short) || strings.Contains(got, "concurrency") {
 				t.Errorf("short = %q, want %q", got, c.short)
+			}
+			if got := rooms[0].OnlyCPU; got != (c.short != "") {
+				t.Errorf("short only of CPU = %v with %q", got, rooms[0].Short)
 			}
 		})
 	}

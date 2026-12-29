@@ -14,6 +14,9 @@ type BotRoom struct {
 	Host string
 	// Short is why it is short of room now, in words, by the limits that queue a run; "" when it is not.
 	Short string
+	// OnlyCPU says that it is short of processors alone. Work that starts there would add to that, but an
+	// agent that is loaded already mostly waits for its model.
+	OnlyCPU bool
 	// Left is the share of it left with the turn on it, in whole percents: the tighter of memory and
 	// processors (roomLeft). Measured is false for a host whose measurements do not say.
 	Left     float64
@@ -59,6 +62,7 @@ func (e *Engine) BotRoomsTx(ctx context.Context, tx pgx.Tx, hosts []string) ([]B
 		if r.Short, _ = c.fitsLimits(turn, false); r.Short == "" && c.short {
 			r.Short = host + " is short of memory: programs have been waiting for it, or swap has grown fast"
 		}
+		r.OnlyCPU = r.Short != "" && !c.short && c.fitsButForCPU(turn)
 		out = append(out, r)
 	}
 	last := func(b bool) int {
@@ -71,4 +75,13 @@ func (e *Engine) BotRoomsTx(ctx context.Context, tx pgx.Tx, hosts []string) ([]B
 		return cmp.Or(cmp.Compare(last(a.Short != ""), last(b.Short != "")), cmp.Compare(last(!a.Measured), last(!b.Measured)), cmp.Compare(b.Left, a.Left))
 	})
 	return out, nil
+}
+
+// fitsButForCPU says whether k would fit the host's limits if none of them were on its processors.
+func (c *capacity) fitsButForCPU(k candidate) bool {
+	d := *c
+	d.limits.CPUPct, d.limits.LoadPerCPU, d.limits.ReservedCPUs = 0, 0, 0
+	d.signals = slices.DeleteFunc(slices.Clone(c.signals), func(r reading) bool { return !r.memory })
+	short, _ := d.fitsLimits(k, false)
+	return short == ""
 }

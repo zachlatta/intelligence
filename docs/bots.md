@@ -823,7 +823,8 @@ turn settling asks for the next as soon as it is due:
   These stay where they are however full that is: a bot with a `host` or a routine with one; a bot with `keep_host` (`keepHost` in the API,
   `intelligence bot update <bot> --keep-host[=false]`; true for every bot from before hosts were chosen by room), which goes to the host of its last
   turn or, when that is down or not allowed, the first allowed one by name; a bot whose repository is a checkout on its host; a turn whose agent is still at work there, or whose gate
-  just ran there (of a bot without `keep_host`). A lane's warm agent keeps its next turn only while its host is allowed, connected and not short of room.
+  just ran there (of a bot without `keep_host`). A lane's warm agent keeps its next turn only while its host is allowed, connected and not short of memory:
+  one short of processors alone keeps it, since a new session elsewhere reads the whole conversation again.
 
   A routine's gate, which is light, goes to its *good host* (`bot_routines.gate_good_host`), however
   full that is, and its turn follows it as above: a bot that may move for room does not take its
