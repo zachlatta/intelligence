@@ -1,0 +1,8 @@
+{
+  "id": "one-decision-for-several-changes",
+  "released": "2026-12-29",
+  "title": "One decision for a change to several workflows or schedules",
+  "summary": "An agent that wants to change several workflows, or several schedules, can now ask once. The request, on Proposals (/workflow-proposals) and in chat, shows each one by name with what changes in it, and has one Approve. Approving changes all of them; if one has changed since, or cannot be saved, none is changed and the request says which. Undo puts all of them back. An agent that may not approve one of them cannot approve the request.",
+  "media": "one-decision-for-several-changes.png",
+  "mediaAlt": "The review page on a phone, on a local instance with throwaway data: Approve change, Reject and Ask a question above the line 2 schedules, decided together, then Daily Digest and Weekly Cleanup, each with its time struck through at 09:00 and underlined at 07:30."
+}

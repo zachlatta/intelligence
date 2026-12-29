@@ -811,94 +811,19 @@ func (s *Service) Update(ctx context.Context, account int64, actor Actor, id str
 		if !actor.Browser && approved && p.onlyHost() {
 			return s.askHost(ctx, tx, account, actor, sc, p, now)
 		}
-		set := func(dst *string, v *string) {
-			if v != nil {
-				*dst = *v
-			}
-		}
-		set(&sc.WorkflowID, p.WorkflowID)
-		set(&sc.Name, p.Name)
-		set(&sc.Input, p.Input)
-		set(&sc.Repo, p.Repo)
 		if !actor.Browser && approved && p.onlyModel() {
 			return s.askModel(ctx, tx, account, actor, sc, p, now)
 		}
 		if sc.PendingHost != nil && !actor.Browser {
 			sc.Host, sc.PendingHost = sc.PendingHost.Host, nil // all of it waits for approval now
 		}
-		set(&sc.Host, p.Host)
-		if strings.TrimSpace(sc.Host) != before.Host {
-			sc.PendingHost = nil // the owner chose a host since
-		}
 		if sc.PendingModel != nil && !actor.Browser {
 			// All of it waits for approval now, the model asked for before too.
 			sc.use(sc.PendingModel.Model)
 			sc.PendingModel = nil
 		}
-		uses, err := sc.Uses().apply(p)
-		if err != nil {
+		if err := s.patch(sc, p, now); err != nil {
 			return err
-		}
-		if uses != sc.Uses() {
-			sc.PendingModel = nil // the owner chose a model since
-		}
-		sc.use(uses)
-		set(&sc.Overlap, p.Overlap)
-		set(&sc.QueuePriority, p.QueuePriority)
-		set(&sc.Source, p.Source)
-		if p.RunsMayEnd != nil {
-			sc.RunsMayEnd = *p.RunsMayEnd
-		}
-		if p.Cron != nil || p.Every != nil || p.At != nil {
-			// A new cron keeps the zone the schedule had (a cron one's); only leaving cron clears it.
-			zone := sc.Timezone
-			sc.Cron, sc.Timezone, sc.EverySeconds, sc.RunAt = "", "", nil, nil
-			if p.Cron != nil {
-				sc.Cron = strings.TrimSpace(*p.Cron)
-				if sc.Cron != "" {
-					sc.Timezone = zone
-				}
-			}
-			if p.Every != nil && strings.TrimSpace(*p.Every) != "" {
-				d, err := parseDuration("every", *p.Every, MinEvery, 0)
-				if err != nil {
-					return err
-				}
-				secs := int(d / time.Second)
-				sc.EverySeconds = &secs
-			}
-			if p.At != nil {
-				if p.At.Before(now.Add(-time.Minute)) {
-					return bad("at %s has passed", p.At.UTC().Format(time.RFC3339))
-				}
-				sc.RunAt = p.At
-			}
-		}
-		if p.Timezone != nil {
-			sc.Timezone = strings.TrimSpace(*p.Timezone)
-		}
-		if p.CatchUp != nil {
-			d, err := parseDuration("catchUp", *p.CatchUp, 0, MaxCatchUp)
-			if err != nil {
-				return err
-			}
-			sc.CatchUpSeconds = int(d / time.Second)
-		}
-		if p.MaxRuns != nil {
-			sc.MaxRuns = p.MaxRuns
-			if *p.MaxRuns == 0 {
-				sc.MaxRuns = nil
-			}
-		}
-		if p.ExpiresAt != nil {
-			sc.ExpiresAt = nil
-			if strings.TrimSpace(*p.ExpiresAt) != "" {
-				t, err := time.Parse(time.RFC3339, strings.TrimSpace(*p.ExpiresAt))
-				if err != nil {
-					return bad("expiresAt %q: want RFC 3339, such as 2027-01-31T00:00:00Z", *p.ExpiresAt)
-				}
-				sc.ExpiresAt = &t
-			}
 		}
 		if err := s.check(ctx, tx, account, sc, now); err != nil {
 			return err
@@ -911,19 +836,92 @@ func (s *Service) Update(ctx context.Context, account int64, actor Actor, id str
 		case sc.Status == StatusActive:
 			activate(sc, now)
 		}
-		return audit.RecordTx(ctx, tx, audit.Entry{
-			CreatedAt:  now,
-			AccountID:  audit.AccountID(account),
-			Action:     "workflow_schedule.update",
-			ObjectType: "workflow_schedule",
-			ObjectID:   sc.ID,
-			Summary: map[string]any{
-				"name": sc.Name, "before": auditState(before), "after": auditState(*sc),
-				// but for what follows from the change
-				"changed_fields": audit.ChangedFields(before, *sc, "nextFireAt", "updatedBy", "updatedAt", "approvedAt", "approvedBy", "pausedAt", "endedAt", "endReason"),
-			},
-		})
+		return auditUpdate(ctx, tx, account, before, *sc, now)
 	})
+}
+
+// patch gives sc the fields of p, unchecked but for what cannot be read.
+func (*Service) patch(sc *Schedule, p Patch, now time.Time) error {
+	set := func(dst *string, v *string) {
+		if v != nil {
+			*dst = *v
+		}
+	}
+	set(&sc.WorkflowID, p.WorkflowID)
+	set(&sc.Name, p.Name)
+	set(&sc.Input, p.Input)
+	was := sc.Host
+	set(&sc.Host, p.Host)
+	if strings.TrimSpace(sc.Host) != was {
+		sc.PendingHost = nil // the owner chose a host since
+	}
+	set(&sc.Repo, p.Repo)
+	uses, err := sc.Uses().apply(p)
+	if err != nil {
+		return err
+	}
+	if uses != sc.Uses() {
+		sc.PendingModel = nil // the owner chose a model since
+	}
+	sc.use(uses)
+	set(&sc.Overlap, p.Overlap)
+	set(&sc.QueuePriority, p.QueuePriority)
+	set(&sc.Source, p.Source)
+	if p.RunsMayEnd != nil {
+		sc.RunsMayEnd = *p.RunsMayEnd
+	}
+	if p.Cron != nil || p.Every != nil || p.At != nil {
+		// A new cron keeps the zone the schedule had (a cron one's); only leaving cron clears it.
+		zone := sc.Timezone
+		sc.Cron, sc.Timezone, sc.EverySeconds, sc.RunAt = "", "", nil, nil
+		if p.Cron != nil {
+			sc.Cron = strings.TrimSpace(*p.Cron)
+			if sc.Cron != "" {
+				sc.Timezone = zone
+			}
+		}
+		if p.Every != nil && strings.TrimSpace(*p.Every) != "" {
+			d, err := parseDuration("every", *p.Every, MinEvery, 0)
+			if err != nil {
+				return err
+			}
+			secs := int(d / time.Second)
+			sc.EverySeconds = &secs
+		}
+		if p.At != nil {
+			if p.At.Before(now.Add(-time.Minute)) {
+				return bad("at %s has passed", p.At.UTC().Format(time.RFC3339))
+			}
+			sc.RunAt = p.At
+		}
+	}
+	if p.Timezone != nil {
+		sc.Timezone = strings.TrimSpace(*p.Timezone)
+	}
+	if p.CatchUp != nil {
+		d, err := parseDuration("catchUp", *p.CatchUp, 0, MaxCatchUp)
+		if err != nil {
+			return err
+		}
+		sc.CatchUpSeconds = int(d / time.Second)
+	}
+	if p.MaxRuns != nil {
+		sc.MaxRuns = p.MaxRuns
+		if *p.MaxRuns == 0 {
+			sc.MaxRuns = nil
+		}
+	}
+	if p.ExpiresAt != nil {
+		sc.ExpiresAt = nil
+		if strings.TrimSpace(*p.ExpiresAt) != "" {
+			t, err := time.Parse(time.RFC3339, strings.TrimSpace(*p.ExpiresAt))
+			if err != nil {
+				return bad("expiresAt %q: want RFC 3339, such as 2027-01-31T00:00:00Z", *p.ExpiresAt)
+			}
+			sc.ExpiresAt = &t
+		}
+	}
+	return nil
 }
 
 // askModel keeps the model p asks for as sc's change waiting for approval; one back to what sc uses

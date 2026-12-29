@@ -65,6 +65,14 @@ func (e *Engine) reopenProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		if !fresh {
 			return conflict("proposal is stale; bot changed")
 		}
+	} else if IsGroupOperation(operation) {
+		changed, err := e.changedGroupItemTx(ctx, tx, account, operation, before)
+		if err != nil {
+			return err
+		}
+		if changed != "" {
+			return conflict("proposal is stale; %s %s changed", groupNoun(operation), changed)
+		}
 	} else {
 		var current, base *WorkflowState
 		if wid != nil {

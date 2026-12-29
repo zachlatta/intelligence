@@ -388,6 +388,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		observeReleases(cfg.Context)
 	}
 	a.schedules = &schedule.Service{DB: cfg.DB, Engine: a.wf, Now: cfg.Now, Started: a.kickQueue}
+	a.wf.ScheduleProposals, a.bots.Schedules = a.schedules, a.schedules
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
 	a.secretAdmin = &secretbroker.Admin{DB: cfg.DB, Now: cfg.Now}
 	if a.pdwTokens = pdwtokens.NewIssuer(cfg.DevboxPDW, cfg.DB, cfg.SecretBox); a.pdwTokens != nil {

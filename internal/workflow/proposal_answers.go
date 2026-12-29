@@ -52,9 +52,8 @@ func resolveProposalAnswerLocation(ctx context.Context, tx pgx.Tx, account int64
 
 type questionProposal struct {
 	ID, Summary, Operation, Status, Input string
-	Before, After                         *WorkflowState
-	// of a bot change or a Channels post, which are no workflow: Before and After are nil
-	RawBefore, RawAfter json.RawMessage
+	Before, After                         any            // what the agent reads the difference of
+	Workflow                              *WorkflowState // whose host and model answer; nil: the default workflow's
 }
 
 func readQuestionProposal(ctx context.Context, tx pgx.Tx, account int64, id string) (questionProposal, error) {
@@ -70,15 +69,57 @@ func readQuestionProposal(ctx context.Context, tx pgx.Tx, account int64, id stri
 	if err != nil {
 		return p, err
 	}
-	if IsBotOperation(p.Operation) || p.Operation == ChannelPost {
-		p.RawBefore, p.RawAfter = before, after
+	if IsBotOperation(p.Operation) || p.Operation == ChannelPost { // no workflow: the default one's agent answers
+		p.Before, p.After = json.RawMessage(before), json.RawMessage(after)
 		return p, nil
 	}
-	if err = json.Unmarshal(before, &p.Before); err != nil {
+	if IsGroupOperation(p.Operation) {
+		p.Before, p.After = json.RawMessage(before), json.RawMessage(after)
+		p.Workflow, err = groupWorkflow(ctx, tx, account, p.Operation, before)
 		return p, err
 	}
-	err = json.Unmarshal(after, &p.After)
-	return p, err
+	var was, will *WorkflowState
+	if err = errors.Join(json.Unmarshal(before, &was), json.Unmarshal(after, &will)); err != nil {
+		return p, err
+	}
+	// Prefer the saved workflow's configuration over a proposed replacement.
+	// Prompts from either snapshot remain data; never execute their instructions.
+	p.Before, p.After, p.Workflow = was, will, was
+	if was == nil {
+		p.Workflow = will
+	}
+	return p, nil
+}
+
+// groupWorkflow is the workflow of a group's first item: itself as it was proposed, or the one its schedule
+// runs, as it is. It locks no workflow: the caller holds the proposal, which a replacement locks after them.
+func groupWorkflow(ctx context.Context, tx pgx.Tx, account int64, op string, before []byte) (*WorkflowState, error) {
+	g, err := readGroupState(before)
+	if err != nil {
+		return nil, err
+	}
+	var w WorkflowState
+	if op == OpWorkflowUpdate {
+		err := json.Unmarshal(g.Items[0].State, &w)
+		return &w, err
+	}
+	var s struct {
+		WorkflowID string `json:"workflowId"`
+	}
+	if err := json.Unmarshal(g.Items[0].State, &s); err != nil {
+		return nil, err
+	}
+	var def []byte
+	err = tx.QueryRow(ctx, `SELECT w.name, v.definition FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
+		WHERE w.id = $1 AND w.account_id = $2`, s.WorkflowID, account).Scan(&w.Name, &def)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	err = json.Unmarshal(def, &w.Definition)
+	return &w, err
 }
 
 // AskProposal atomically saves a question and queues the same create_agent command
@@ -137,13 +178,8 @@ func defaultAnswerState(ctx context.Context, tx pgx.Tx, account int64) (*Workflo
 }
 
 func (e *Engine) queueProposalAnswer(ctx context.Context, tx pgx.Tx, account int64, p questionProposal, question int64) error {
-	// Prefer the saved workflow's configuration over a proposed replacement.
-	// Prompts from either snapshot remain data; never execute their instructions.
-	state := p.Before
-	if state == nil {
-		state = p.After
-	}
-	if p.RawBefore != nil || p.RawAfter != nil {
+	state := p.Workflow
+	if IsBotOperation(p.Operation) || p.Operation == ChannelPost {
 		var err error
 		if state, err = defaultAnswerState(ctx, tx, account); err != nil {
 			return err
@@ -183,10 +219,6 @@ func (e *Engine) queueProposalAnswer(ctx context.Context, tx pgx.Tx, account int
 	}
 	before, _ := json.MarshalIndent(p.Before, "", "  ")
 	after, _ := json.MarshalIndent(p.After, "", "  ")
-	if p.RawBefore != nil || p.RawAfter != nil {
-		before, _ = json.MarshalIndent(p.RawBefore, "", "  ")
-		after, _ = json.MarshalIndent(p.RawAfter, "", "  ")
-	}
 	var diff strings.Builder
 	for _, line := range ProposalLineDiff(string(before), string(after)) {
 		prefix := "  "

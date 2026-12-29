@@ -177,7 +177,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if .Pending}}{{template "framed-elsewhere" .}}
   <div class="row">
-    <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if eq .Operation "run"}}Approving starts one run.{{else if or (eq .Operation "bot_create") (eq .Operation "bot_update") (eq .Operation "bot_delete") (eq .Operation "bot_unarchive")}}Approving applies this bot change.{{else if .Post}}Approving posts this message in your name. It cannot be undone.{{else}}Approving applies this workflow change.{{end}}</p>
+    <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if eq .Operation "run"}}Approving starts one run.{{else if or (eq .Operation "bot_create") (eq .Operation "bot_update") (eq .Operation "bot_delete") (eq .Operation "bot_unarchive")}}Approving applies this bot change.{{else if .Post}}Approving posts this message in your name. It cannot be undone.{{else if .Items}}Approving applies all of these changes, or none.{{else}}Approving applies this workflow change.{{end}}</p>
   </div>
   <section class="substance" aria-label="Proposal details">
     <div class="substance-head">
@@ -206,6 +206,13 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
     {{if and .ChangeLabels (not .BotEffects)}}
     <ul class="changes">
       {{range .ChangeLabels}}<li>{{.}}</li>{{end}}
+    </ul>
+    {{end}}
+    {{range .Items}}
+    <p class="substance-wf">{{.Name}}</p>
+    <ul class="changes">
+      {{range .Changes}}<li>{{.Label}}:<pre class="substance-pre" tabindex="0">{{range .Lines}}{{if eq .Kind "added"}}+ {{else if eq .Kind "removed"}}− {{else}}  {{end}}{{.Text}}
+{{end}}</pre></li>{{end}}
     </ul>
     {{end}}
     {{if .CreateDetails}}<p class="substance-meta">{{.CreateDetails}}</p>{{end}}
@@ -254,7 +261,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
 {{else}}
   <div class="row">
     <p class="{{if eq .Status "applied"}}status-ok{{else if eq .Status "rejected"}}status-bad{{else}}muted{{end}}">
-      {{if eq .Status "applied"}}{{if .StartedRunID}}Approved · run started{{else if .Post}}Approved · posted{{else}}Approved{{end}}{{else if eq .Status "rejected"}}Rejected{{else if eq .Status "withdrawn"}}Withdrawn{{else if eq .Status "expired"}}Expired{{else if eq .Status "stale"}}Stale: {{if .Post}}channel or topic{{else}}workflow{{end}} changed{{else if eq .Status "undone"}}Undone{{else}}{{.Status}}{{end}}{{if .WorkflowName}} — {{.WorkflowName}}{{end}}
+      {{if eq .Status "applied"}}{{if .StartedRunID}}Approved · run started{{else if .Post}}Approved · posted{{else}}Approved{{end}}{{else if eq .Status "rejected"}}Rejected{{else if eq .Status "withdrawn"}}Withdrawn{{else if eq .Status "expired"}}Expired{{else if eq .Status "stale"}}Stale: {{if .Post}}channel or topic{{else if .Items}}one of them{{else}}workflow{{end}} changed{{else if eq .Status "undone"}}Undone{{else}}{{.Status}}{{end}}{{if .WorkflowName}} — {{.WorkflowName}}{{end}}
     </p>
   </div>
   <p id="err" class="error" role="alert">{{.Error}}</p>

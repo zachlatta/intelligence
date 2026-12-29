@@ -29,7 +29,7 @@
 .review-hero-icon { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; border-radius: 10px; flex: none;
   font-size: 1.15rem; font-weight: 700; line-height: 1; color: var(--link); background: color-mix(in srgb, var(--link) 12%, transparent); }
 .review-hero-icon.op-create, .review-hero-icon.op-bot_create, .review-hero-icon.op-bot_unarchive, .review-hero-icon.op-channel_post { color: var(--green); background: var(--green-bg); }
-.review-hero-icon.op-update, .review-hero-icon.op-bot_update { color: var(--orange); background: var(--orange-bg); }
+.review-hero-icon.op-update, .review-hero-icon.op-workflow_update, .review-hero-icon.op-schedule_update, .review-hero-icon.op-bot_update { color: var(--orange); background: var(--orange-bg); }
 .review-hero-icon.op-delete, .review-hero-icon.op-bot_delete { color: var(--red); background: var(--red-bg); }
 .review-hero-main { min-width: 0; }
 .review-hero-eyebrow { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .5rem; margin-bottom: .4rem; color: var(--muted); font-size: 12.5px; font-weight: 500; }
@@ -177,6 +177,9 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 .group-member-outcome.ok { color: var(--green); }
 .group-member-outcome.bad { color: var(--red); }
 .group-member-outcome.left-out { color: var(--muted); font-weight: 500; }
+.group-item .review-card-head h2 { margin: 0; overflow-wrap: anywhere; }
+.group-item-change { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--line); }
+.group-item-change h3 { margin: 0 0 .4rem; }
 .group-bot-strip { display: flex; flex-wrap: wrap; gap: .35rem .5rem; margin: .45rem 0 .25rem; }
 .group-bot-pill { display: inline-flex; align-items: center; gap: .3rem; padding: .15rem .5rem .15rem .2rem; border-radius: 999px; border: 1px solid var(--line); background: var(--bg-subtle); font-size: 12.5px; font-weight: 500; }
 
@@ -210,8 +213,9 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
   .review-card { padding: .95rem 1rem; }
   .decision-dock { top: calc(var(--topbar-h) + .35rem); padding: .45rem; gap: .45rem; }
   .decision-copy { display: none; }
-  .decision-controls { flex: 1; display: grid; grid-template-columns: repeat(auto-fit, minmax(6.5rem, 1fr)); }
-  .decision-controls .btn { height: 2.75rem; padding: 0 .6rem; }
+  /* each as wide as its words, sharing what is left: equal columns cut the longest short */
+  .decision-controls { flex: 1; justify-content: stretch; }
+  .decision-controls .btn { flex: 1 0 auto; height: 2.75rem; padding: 0 .6rem; }
   .review-pair { grid-template-columns: minmax(0, 1fr); }
   .review-comment { grid-template-columns: 1.75rem minmax(0, 1fr); gap: .6rem; }
   .comment-avatar { width: 1.75rem; height: 1.75rem; font-size: 10.5px; }
@@ -232,8 +236,8 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 {{define "proposal"}}{{if .Embed}}{{template "proposal-head-embedded" "Review workflow proposal"}}{{else}}{{template "proposal-head" "Review workflow proposal"}}{{end}}<main class="container page mid" data-proposal-id="{{.ID}}" data-proposal-revision="{{.Revision}}">
 <div class="crumbs"><a href="/workflow-proposals">Proposals</a><span class="sep">/</span>Review</div>
 <section class="review-hero"><span class="review-hero-icon op-{{.Operation}}" aria-hidden="true">{{.OperationIcon}}</span><div class="review-hero-main">
-<div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span>{{if .IsGroup}}<span class="badge">{{.GroupCount}} bots</span>{{end}}{{if .OwnerOnly}}<span class="badge">Owner only</span>{{end}}{{if not .IsGroup}}<span>{{.Target}}{{if .IsBot}}{{if .BotSlug}} · <code>{{.BotSlug}}</code>{{end}}{{else if eq .Operation "channel_post"}}{{else if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}</span>{{end}}</div>
-<h1>{{if .IsGroup}}Change {{.GroupCount}} bots{{else if .Post}}{{if .Post.TopicID}}Reply in {{.Target}}{{else}}Start a topic in {{.Target}}{{end}}{{else}}Review {{.Target}}{{end}}</h1>
+<div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span>{{if .IsGroup}}<span class="badge">{{.GroupCount}} bots</span>{{end}}{{if .OwnerOnly}}<span class="badge">Owner only</span>{{end}}{{if not .IsGroup}}<span>{{.Target}}{{if .IsBot}}{{if .BotSlug}} · <code>{{.BotSlug}}</code>{{end}}{{else if eq .Operation "channel_post"}}{{else if .BaseVersion}} · v{{.BaseVersion}}{{else if not .IsSeveral}} · new workflow{{end}}</span>{{end}}</div>
+<h1>{{if .IsGroup}}Change {{.GroupCount}} bots{{else if .Post}}{{if .Post.TopicID}}Reply in {{.Target}}{{else}}Start a topic in {{.Target}}{{end}}{{else if .IsSeveral}}Change {{.Target}}{{else}}Review {{.Target}}{{end}}</h1>
 <div class="asker-banner" data-asker-kind="{{.AskerKind}}" data-asker-verified="{{.AskerVerified}}">
   <div><strong>Asked by:</strong> {{if eq .AskerKind "bot"}}{{.AskerName}}{{else if eq .AskerKind "run"}}Run: <a href="/workflow-runs/{{.AskerRunID}}">{{.AskerName}}</a>{{else if eq .AskerKind "agent"}}{{.AskerName}}{{with .AskerHost}} · {{.}}{{end}}{{else if eq .AskerKind "claimed"}}{{if .AskerRunID}}<a href="/workflow-runs/{{.AskerRunID}}">{{.AskerClaimed}}</a>{{else}}{{.AskerClaimed}}{{end}}<span class="asker-badge">claimed — not verified</span>{{with .AskerHost}} · {{.}}{{end}} · {{at .Created "minute"}}{{else}}The asker did not say who it is{{with .AskerHost}} · from <code>{{.}}</code>{{else}} · from <code>{{.Proposer}}</code>{{end}} · {{at .Created "minute"}}{{end}}</div>
   {{if .Whys}}<p class="asker-reason">Why, for each bot:</p>
@@ -267,7 +271,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 {{if .ResultVersion}}<div><dt>Result</dt><dd><a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">View resulting workflow version v{{.ResultVersion}}</a>{{if .UndoState}} · Undo restored the prior workflow state.{{end}}</dd></div>{{end}}</dl>
 {{if or .Reopens .Reason .RejectReason .Events (eq .Status "stale")}}<div class="review-notes">{{range .Reopens}}<p class="meta">Reopened {{at .Reopened "minute"}} by {{.Actor}} · Previous rejection {{at .Rejected "minute"}}. Returned to review; approval is still required.</p>{{end}}
 {{range .Events}}<p class="meta">{{.Kind}} {{at .At "minute"}}{{with .Actor}} by <code>{{.}}</code>{{end}}{{if .AgentTokenID}} via <a href="/agent-tokens#token-{{.AgentTokenID}}">token {{short .AgentTokenID}}</a> (on your behalf){{end}}{{if gt .Revision 0}} · rev {{.Revision}}{{end}}{{with .Reason}}: {{.}}{{end}}</p>{{end}}
-{{with .RejectReason}}<p class="request"><strong>Rejection reason:</strong> {{.}}</p>{{end}}{{with .Reason}}<p class="request"><strong>Withdrawal reason:</strong> {{.}}</p>{{end}}{{if eq .Status "stale"}}<p class="request">The {{if .IsBot}}bot{{else if .Post}}channel or topic{{else}}workflow{{end}} changed after this was proposed. Read its latest state and propose again.</p>{{end}}</div>{{end}}
+{{with .RejectReason}}<p class="request"><strong>Rejection reason:</strong> {{.}}</p>{{end}}{{with .Reason}}<p class="request"><strong>Withdrawal reason:</strong> {{.}}</p>{{end}}{{if eq .Status "stale"}}<p class="request">{{if .IsSeveral}}At least one {{.ItemNoun}}{{else}}The {{if .Post}}channel or topic{{else}}{{.ItemNoun}}{{end}}{{end}} changed after this was proposed. Read its latest state and propose again.</p>{{end}}</div>{{end}}
 </div></section>
 {{if .IsGroup}}
 <section class="review-card" id="bot-group-card" data-group-card>
@@ -355,13 +359,18 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 {{else}}{{with .Comeback}}<section class="review-card" id="comeback"><h2>What comes back</h2><ul>{{range .ComesBack}}<li>{{.}}</li>{{end}}</ul>
 {{if .StaysEnded}}<h2>What does not</h2><ul>{{range .StaysEnded}}<li>{{.}}</li>{{end}}</ul>{{end}}</section>{{end}}
 {{with .NotBack}}<section class="review-card" id="not-back"><h2>What did not come back</h2><ul>{{range .}}<li>{{.}}</li>{{end}}</ul></section>{{end}}
-<section class="review-card" id="changes"><div class="review-card-head"><div><p class="eyebrow">Changes</p><h2>Changed fields</h2></div><span class="chip">{{len .Changes}} changed</span></div>
+{{if .IsSeveral}}<div id="changes"><p class="meta">{{len .Items}} {{.ItemNoun}}{{if ne (len .Items) 1}}s{{end}}, decided together: all of these changes are applied, or none.</p>
+<p class="review-legend"><span><ins>Underlined</ins> added</span><span><del>Struck through</del> removed</span></p></div>
+{{range .Items}}<section class="review-card group-item" data-group-item="{{.ID}}"><div class="review-card-head"><h2><a href="{{.URL}}">{{.Name}}</a></h2><span class="chip">{{len .Changes}} changed</span></div>
+{{range .Changes}}<div class="group-item-change"><h3>{{.Label}}</h3><div class="review-inline">{{inlineDiff .Before .After}}</div>
+<details class="review-raw"><summary>Compare before and after</summary><div class="review-pair"><div><strong>Before</strong><pre class="review-text">{{.Before}}</pre></div><div><strong>After</strong><pre class="review-text">{{.After}}</pre></div></div></details></div>{{end}}</section>
+{{end}}{{else}}<section class="review-card" id="changes"><div class="review-card-head"><div><p class="eyebrow">Changes</p><h2>Changed fields</h2></div><span class="chip">{{len .Changes}} changed</span></div>
 <p class="meta">Review each change below.{{if not .IsBot}} Unchanged fields and automatic version numbers are omitted. Setting the default workflow is not proposable.{{end}}</p>
 <p class="review-legend"><span><ins>Underlined</ins> added</span><span><del>Struck through</del> removed</span></p></section>
 {{range .Changes}}<section class="review-card change-card"><h3>{{.Label}}</h3><div class="review-inline">{{inlineDiff .Before .After}}</div><div class="change-tools">
 <details class="review-raw"><summary>Compare before and after</summary><div class="review-pair"><div><strong>Before</strong><pre class="review-text">{{.Before}}</pre></div><div><strong>After</strong><pre class="review-text">{{.After}}</pre></div></div></details>
 <details class="review-raw"><summary>Line diff</summary><div class="review-diff">{{range .Lines}}<div class="review-text {{.Kind}}">{{if eq .Kind "added"}}+ {{else if eq .Kind "removed"}}− {{else}}  {{end}}{{.Text}}</div>{{end}}</div></details></div></section>{{else}}<p class="empty-state">No editable fields changed.</p>{{end}}
-{{if not .IsBot}}<details class="review-card review-full"><summary>Complete workflow before and after</summary><div class="review-pair"><div><h2>Before</h2>{{template "workflow-state" .BeforeState}}</div><div><h2>After</h2>{{template "workflow-state" .AfterState}}</div></div></details>{{end}}
+{{end}}{{if not (or .IsBot .IsSeveral)}}<details class="review-card review-full"><summary>Complete workflow before and after</summary><div class="review-pair"><div><h2>Before</h2>{{template "workflow-state" .BeforeState}}</div><div><h2>After</h2>{{template "workflow-state" .AfterState}}</div></div></details>{{end}}
 <details class="review-card review-full"><summary>Raw JSON</summary><div class="review-pair"><div><h3>Before</h3><pre class="review-text">{{.RawBefore}}</pre></div><div><h3>After</h3><pre class="review-text">{{.RawAfter}}</pre></div></div></details>
 {{end}}{{end}}
 <section class="review-card review-discussion" id="discussion"><div class="review-card-head"><div><p class="eyebrow">Discussion</p><h2>Questions &amp; discussion</h2></div></div><p class="meta">Each question starts an agent in a desk checkout (an online host with desk, else the workflow's host), one answer at a time. Replies appear automatically. Discussion never applies the proposal.</p>
@@ -376,7 +385,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 
 {{define "proposals"}}{{template "proposal-head" "Workflow proposals"}}<main class="container page mid"><div class="page-head"><div><h1>Workflow proposals</h1><p class="sub">Pending proposals appear first. Each link opens a review; no change is applied by opening it.</p></div></div>
 {{if .}}<div class="proposal-list">{{range .}}<article class="proposal-row{{if .Pending}} pending{{end}}"><span class="review-hero-icon op-{{.Operation}}" aria-hidden="true">{{.OperationIcon}}</span><div class="proposal-row-main">
-<div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span>{{if .IsGroup}}<span class="badge">{{.GroupCount}} bots</span>{{end}}<span>{{if .IsGroup}}{{.GroupCount}} bots{{else}}{{.Target}}{{if .IsBot}}{{if .BotSlug}} · <code>{{.BotSlug}}</code>{{end}}{{else if eq .Operation "channel_post"}}{{else if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}{{with .StartedRunID}} → <a href="/workflow-runs/{{.}}">Run</a>{{end}}{{if .ResultVersion}} → <a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">v{{.ResultVersion}}</a>{{end}}{{end}}</span></div>
+<div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span>{{if .IsGroup}}<span class="badge">{{.GroupCount}} bots</span>{{end}}<span>{{if .IsGroup}}{{.GroupCount}} bots{{else}}{{.Target}}{{if .IsBot}}{{if .BotSlug}} · <code>{{.BotSlug}}</code>{{end}}{{else if eq .Operation "channel_post"}}{{else if .BaseVersion}} · v{{.BaseVersion}}{{else if not .IsSeveral}} · new workflow{{end}}{{with .StartedRunID}} → <a href="/workflow-runs/{{.}}">Run</a>{{end}}{{if .ResultVersion}} → <a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">v{{.ResultVersion}}</a>{{end}}{{end}}</span></div>
 <h2><a href="/workflow-proposals/{{.ID}}">{{if .IsGroup}}Change {{.GroupCount}} bots{{if .BotEffects}}: {{(index .BotEffects 0).Effect}}{{end}}{{else if and (eq .Operation "bot_update") .BotEffects}}Change {{.Target}}: {{or (index .BotEffects 0).Effect (index .BotEffects 0).Label}}{{else}}{{.Headline}}{{end}}</a></h2>
 {{if .IsGroup}}<div class="group-bot-strip">{{range .GroupMembers}}<span class="group-bot-pill"><span class="bot-avatar-sm tone-{{.Tone}}" style="width:1.25rem;height:1.25rem;font-size:.7rem" aria-hidden="true">{{.Avatar}}</span>{{.BotName}}</span>{{end}}</div>{{end}}
 {{if and .Pending .AdviceVerdict (not .IsGroup)}}<p class="review-advice v-{{.AdviceVerdict}}" data-advice data-advice-verdict="{{.AdviceVerdict}}"><strong>{{.AdviceSpeaker}}: {{.AdviceVerdictLabel}}.</strong> {{.AdviceReason}}</p>{{else if and .Pending .FromPrimaryBot (not .IsGroup)}}<p class="review-advice muted" data-advice data-advice-self>Own request — no separate advice.</p>{{end}}

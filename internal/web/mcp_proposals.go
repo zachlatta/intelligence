@@ -15,7 +15,7 @@ func proposalMCPTools() []mcpTool {
 	_ = json.Unmarshal(proposalSchema, &schema)
 	return []mcpTool{
 		{"comment_proposal", "Post an answer or comment in a proposal discussion. Include questionId to complete a dispatched answer job idempotently. Read workflow_proposal_comments and workflow_proposal_question_status with query first. Does not approve or change workflows.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "text"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "text": map[string]any{"type": "string", "minLength": 1, "maxLength": 20000}, "questionId": map[string]any{"type": "integer", "minimum": 1, "description": "Optional dispatched reviewer question id; links one answer and completes its job"}}}, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, nil},
-		{"propose_mutation", "Propose creating, replacing or deleting a workflow, starting a workflow run, or creating, updating or deleting a bot after approval. Returns id, approvalURL, and (when PUBLIC_URL is configured) a 24h presigned embedURL scoped to that proposal for inline MCP App approval without cookies; without PUBLIC_URL, approval requires opening approvalURL in a signed-in browser. Call propose_mutation_help first.", schema, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, mcpUIToolMeta()},
+		{"propose_mutation", "Propose creating, replacing or deleting a workflow, changing several workflows or several schedules in one request, starting a workflow run, or creating, updating or deleting a bot after approval. Returns id, approvalURL, and (when PUBLIC_URL is configured) a 24h presigned embedURL scoped to that proposal for inline MCP App approval without cookies; without PUBLIC_URL, approval requires opening approvalURL in a signed-in browser. Call propose_mutation_help first.", schema, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, mcpUIToolMeta()},
 		{"withdraw_mutation", "Withdraw this MCP token's pending proposal with a required reason; cannot withdraw another token's or host's proposal.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "reason"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "reason": map[string]any{"type": "string", "minLength": 1, "maxLength": 2000}}}, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, nil},
 		{"show_proposal", "Show an existing workflow proposal in this account again, by id or unique prefix, for the human to review: when they ask to see a proposal or what still needs their input, call this for each pending proposal instead of proposing it again. Returns id, status (workflow_proposal_status.effective_status), approvalURL and, while the proposal is pending and PUBLIC_URL is configured, a fresh 24h presigned embedURL scoped to that proposal, so the MCP App card frames inline Approve and Reject. It creates no proposal and changes no proposal or suggested edit.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "workflow_proposals.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
 		{"propose_mutation_help", "Workflow mutation schema, full example, review/undo rules, SQL discovery guidance and the queries and links for what needs owner input.", map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, nil},
@@ -119,7 +119,7 @@ func (a *app) mcpProposalCall(w http.ResponseWriter, r *http.Request, id json.Ra
 // botShapeNames and botColorNames are what a bot's character is made of, for the help.
 var botShapeNames, botColorNames = strings.Join(bot.AvatarShapes, ", "), strings.Join(bot.AvatarColors, ", ")
 
-var proposalHelp = `One proposal changes one workflow, starts one run, creates/updates/deletes/brings back one bot, or posts one message in Channels, atomically. ` +
+var proposalHelp = `One proposal changes one workflow, changes several workflows or several schedules together, starts one run, creates/updates/deletes/brings back one bot, or posts one message in Channels, atomically. ` +
 	`For bots: operation=bot_create requires bot {slug, ` +
 	`name, ` +
 	`avatarShape?, ` +
@@ -220,6 +220,36 @@ var proposalHelp = `One proposal changes one workflow, starts one run, creates/u
 	`operation=delete requires workflowId ` +
 	`and baseVersion, ` +
 	`with no workflow. ` +
+	`When one decision is about several workflows, file operation=workflow_update once with workflows: [{workflowId, ` +
+	`baseVersion, ` +
+	`workflow}] ` +
+	`(1 to 20, each as operation=update takes it, with no workflowId, baseVersion or workflow outside the list); ` +
+	`when it is about several schedules, file operation=schedule_update once with schedules: [{scheduleId, ` +
+	`baseRevision?, ` +
+	`schedule}] ` +
+	`(1 to 20; schedule is a partial patch with the fields of PUT /api/workflow-schedules/{id}: name, ` +
+	`input, ` +
+	`workflowId, ` +
+	`host, ` +
+	`repo, ` +
+	`modelGroup or provider/model/thinking, ` +
+	`cron, ` +
+	`timezone, ` +
+	`every, ` +
+	`at, ` +
+	`overlap, ` +
+	`queuePriority, ` +
+	`catchUp, ` +
+	`maxRuns, ` +
+	`expiresAt, ` +
+	`source, ` +
+	`runsMayEnd; ` +
+	`baseRevision guards against workflow_schedules.revision). ` +
+	`Either is one request with one summary, whose card shows the change of each item: approval applies all of them or none, ` +
+	`a change of any one since makes the whole proposal stale, and Undo restores them together. ` +
+	`Only the owner approves a schedule_update. ` +
+	`A schedule keeps firing as it is until then; one that waits for approval itself (a change of only its model or host too) or has ended is refused, ` +
+	`and so is a model variant beside its source workflow. ` +
 	`summary is safe Markdown (up to 2000 bytes); ` +
 	`make the first line say in plain words what changes for the owner, with no settings names (e.g. "Send the weekly summary on Mondays", ` +
 	`not "schedule_cron: 0 9 * * 1"), then explain why. ` +
@@ -361,6 +391,8 @@ var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":fa
 	`"update",` +
 	`"delete",` +
 	`"run",` +
+	`"workflow_update",` +
+	`"schedule_update",` +
 	`"bot_create",` +
 	`"bot_update",` +
 	`"bot_delete",` +
@@ -383,6 +415,27 @@ var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":fa
 	`"name":{"type":"string","maxLength":100},` +
 	`"description":{"type":"string"},` +
 	`"definition":{"type":"object","description":"Full workflow definition; call propose_mutation_help for a valid example, or read workflow_versions.definition with query"}}},` +
+	`"workflows":{"type":"array","minItems":1,"maxItems":20,"description":"workflow_update only: the workflows it changes with one summary and one decision, all of them or none","items":{"type":"object","additionalProperties":false,"required":[` +
+	`"workflowId",` +
+	`"baseVersion",` +
+	`"workflow"` +
+	`],"properties":{` +
+	`"workflowId":{"type":"string","description":"Workflow UUID"},` +
+	`"baseVersion":{"type":"integer","minimum":1,"description":"Current workflows.version"},` +
+	`"workflow":{"type":"object","additionalProperties":false,"required":[` +
+	`"name",` +
+	`"definition"` +
+	`],"properties":{` +
+	`"name":{"type":"string","maxLength":100},` +
+	`"description":{"type":"string"},` +
+	`"definition":{"type":"object","description":"Full replacement definition, as for operation=update"}}}}}},` +
+	`"schedules":{"type":"array","minItems":1,"maxItems":20,"description":"schedule_update only: the workflow schedules it changes with one summary and one decision, all of them or none","items":{"type":"object","additionalProperties":false,"required":[` +
+	`"scheduleId",` +
+	`"schedule"` +
+	`],"properties":{` +
+	`"scheduleId":{"type":"string","description":"workflow_schedules.id"},` +
+	`"baseRevision":{"type":"integer","minimum":1,"description":"Optional drift guard: current workflow_schedules.revision"},` +
+	`"schedule":{"type":"object","description":"Partial patch, the fields of PUT /api/workflow-schedules/{id}, e.g. {\"cron\":\"30 7 * * 1\"}"}}}},` +
 	`"botId":{"type":"string","description":"Bot UUID or slug, required for bot_update/` +
 	`bot_delete/` +
 	`bot_unarchive ` +

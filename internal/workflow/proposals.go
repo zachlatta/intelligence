@@ -49,6 +49,9 @@ type ProposalRequest struct {
 	BaseVersion int            `json:"baseVersion,omitempty"`
 	Summary     string         `json:"summary"`
 	Workflow    *WorkflowState `json:"workflow,omitempty"`
+	// Workflows and Schedules are what a workflow_update or schedule_update changes, all or none.
+	Workflows []WorkflowChange `json:"workflows,omitempty"`
+	Schedules []ScheduleChange `json:"schedules,omitempty"`
 	// Bot lifecycle proposal fields (bot_create, bot_update, bot_delete, bot_unarchive).
 	BotID         string          `json:"botId,omitempty"`
 	BotSlug       string          `json:"botSlug,omitempty"`
@@ -319,14 +322,21 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 		if e.PostProposals == nil {
 			return "", "", bad("proposals to post in Channels are not enabled on this server")
 		}
+	case OpWorkflowUpdate, OpScheduleUpdate:
+		if err := checkGroupRequest(r, e.ScheduleProposals); err != nil {
+			return "", "", err
+		}
 	default:
-		return "", "", bad("operation must be create, update, delete, run, bot_create, bot_update, bot_delete, bot_unarchive or channel_post")
+		return "", "", bad("operation must be create, update, delete, run, workflow_update, schedule_update, bot_create, bot_update, bot_delete, bot_unarchive or channel_post")
 	}
 	if hasPost && !isPost {
 		return "", "", bad("post is only supported for channel_post proposals")
 	}
 	if isPost && (r.WorkflowID != "" || r.BaseVersion != 0 || r.Workflow != nil) {
 		return "", "", bad("channel_post takes no workflowId, baseVersion or workflow")
+	}
+	if !IsGroupOperation(r.Operation) && (r.Workflows != nil || r.Schedules != nil) {
+		return "", "", bad("workflows goes with workflow_update, and schedules with schedule_update")
 	}
 	if isBot {
 		if r.WorkflowID != "" || r.BaseVersion != 0 || r.Workflow != nil {
@@ -381,25 +391,14 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 	}
 	switch {
 	case isBot, isPost: // PrepareProposalTx and PreparePostTx validate the payload in the transaction.
+	case IsGroupOperation(r.Operation): // prepareGroupTx validates each item in the transaction.
 	case r.Operation == "delete" || r.Operation == "run":
 		if r.Workflow != nil {
 			return "", "", bad("%s takes no workflow", r.Operation)
 		}
 	default:
-		if r.Workflow == nil {
-			return "", "", bad("workflow is required")
-		}
-		name, err := checkName(r.Workflow.Name)
-		if err != nil {
+		if err := checkProposedWorkflow(r.Workflow); err != nil {
 			return "", "", err
-		}
-		r.Workflow.Name = name
-		r.Workflow.Description = strings.TrimSpace(r.Workflow.Description)
-		if r.Workflow.Version != 0 || r.Workflow.IsDefault || r.Workflow.Deleted {
-			return "", "", bad("workflow takes only name, description and definition")
-		}
-		if err := r.Workflow.Definition.Validate(); err != nil {
-			return "", "", bad("%s", err)
 		}
 	}
 	var id, botID string
@@ -430,6 +429,13 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 			if err != nil {
 				return err
 			}
+		} else if IsGroupOperation(r.Operation) {
+			before, proposed, err := prepareGroupTx(ctx, tx, account, r, e.ScheduleProposals, false)
+			if err != nil {
+				return err
+			}
+			b, _ = json.Marshal(before)
+			p, _ = json.Marshal(proposed)
 		} else {
 			var before *WorkflowState
 			if r.Operation != "create" {
@@ -442,29 +448,17 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 					return conflict("workflow changed; read its latest state and propose again")
 				}
 			}
-			if r.Workflow != nil {
-				if err := validateModelTokens(ctx, tx, account, r.Workflow.Definition); err != nil {
-					return err
-				}
-				if err := ownsDefinitionHost(ctx, tx, account, r.Workflow.Definition); err != nil {
-					return err
-				}
-				if err := uniqueEmailTrigger(ctx, tx, account, r.WorkflowID, r.Workflow.Definition); err != nil {
-					return err
-				}
-				if r.Operation == "update" {
-					if err := keepsInherited(ctx, tx, account, r.WorkflowID, r.Workflow.Definition); err != nil {
-						return err
-					}
-				}
-			}
 			// Store the exact target, including automatic revision/default changes.
 			switch r.Operation {
 			case "create":
+				if err := checkProposedDefinitionTx(ctx, tx, account, "", r.Workflow.Definition); err != nil {
+					return err
+				}
 				r.Workflow.Version = 1
 			case "update":
-				r.Workflow.Version = before.Version + 1
-				r.Workflow.IsDefault = before.IsDefault && r.Workflow.Definition.Trigger == TriggerTask
+				if err := checkWorkflowUpdateTx(ctx, tx, account, r.WorkflowID, before, r.Workflow); err != nil {
+					return err
+				}
 			case "delete":
 				copy := *before
 				r.Workflow = &copy
@@ -692,6 +686,9 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 	ctx, flushPushes := e.CollectPushes(ctx)
 	posted := false
 	err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		if err := lockGroupSchedulesTx(ctx, tx, account, id); err != nil {
+			return err
+		}
 		// Account lock serializes proposal creates/restores and default restoration.
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
@@ -812,6 +809,43 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 				return set("stale")
 			}
 			posted = err == nil
+			return err
+		}
+		if IsGroupOperation(operation) {
+			from, to := before, proposed
+			if action == "undo" {
+				from, to = after, before
+			}
+			state, changed, err := e.applyGroupTx(ctx, tx, account, actorUsername, operation, from, to)
+			if err != nil {
+				return err
+			}
+			now := e.Now()
+			decidedBy := ""
+			if actorUsername != "" {
+				decidedBy = "account:" + actorUsername
+			}
+			if action == "undo" {
+				if changed != "" {
+					return conflict("%s %s changed after approval; cannot undo (nothing was changed)", groupNoun(operation), changed)
+				}
+				if _, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='undone',undo_state=$2,undone_at=$3 WHERE id=$1", id, state, now); err != nil {
+					return err
+				}
+				_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at, caller)
+					VALUES ($1, $2, 'undone', $3, false, $4, $5)`, id, account, decidedBy, now, audit.Caller(ctx))
+				return err
+			}
+			if changed != "" {
+				refusal = conflict("proposal is stale; %s %s changed (nothing was changed)", groupNoun(operation), changed)
+				return set("stale")
+			}
+			if _, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status='applied',after_state=$2,decided_at=$3,
+				approved_at=$3,approved_by=$4,decided_by=$4 WHERE id=$1`, id, state, now, decidedBy); err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at, caller)
+				VALUES ($1, $2, 'approved', $3, $4, false, $5, $6)`, id, account, decidedBy, rev, now, audit.Caller(ctx))
 			return err
 		}
 		var current, base, target *WorkflowState

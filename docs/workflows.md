@@ -111,6 +111,28 @@ trigger. Read the current `workflows` and `workflow_versions` rows first and pre
 do not intend to change. Proposals cannot choose a default workflow; an update preserves that
 choice while its trigger remains `task`.
 
+One decision about several workflows, or about several schedules, is one proposal:
+
+```json
+{"operation":"workflow_update","summary":"Review both digests before they go out","workflows":[{"workflowId":"<id>","baseVersion":3,"workflow":{"name":"Daily Digest","definition":{}}},{"workflowId":"<id>","baseVersion":1,"workflow":{"name":"Weekly Cleanup","definition":{}}}]}
+{"operation":"schedule_update","summary":"Run both an hour earlier","schedules":[{"scheduleId":"<id>","baseRevision":2,"schedule":{"cron":"0 8 * * *"}},{"scheduleId":"<id>","schedule":{"cron":"0 8 * * 1"}}]}
+```
+
+Each names 1 to 20 items, each once. An item of `workflow_update` is what `update` takes for one workflow
+(a complete definition); one of `schedule_update` is the patch that `PUT /api/workflow-schedules/{id}` takes,
+with an optional `baseRevision` guard against `workflow_schedules.revision`. It is one row of
+`workflow_proposals` (its `before_state`, `proposed_state`, `after_state` and `undo_state` are
+`{"name", "items": [{"id", "name", "state"}]}`, and `workflow_id` is NULL), so it is one request, one
+decision and one card, which shows the change of each item. Approval, in one transaction, first checks
+that every item is still as it was proposed (else the proposal is `stale` and nothing changes) and then changes
+them all, or none if any one fails. **Undo** restores them together, unless one changed since.
+Who may approve is who may approve each item alone: an agent token needs
+`proposal-approve-privileged` and every workflow in its scope, and a `schedule_update` is only the
+owner's to approve. A schedule fires on as it is until then, and its firings are no drift; an approved change
+is as the owner's own edit (an active one goes on, a paused one stays paused). A schedule that itself waits
+for approval, or has a change of its model or host waiting, or has ended, is refused, and so is a model variant beside its source workflow, whose
+change reaches it. A host key's own change of one schedule still waits on that schedule, as before.
+
 To propose bot lifecycle changes (`bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`), use the
 same route (or `intelligence bot propose create|update|delete|unarchive`, or MCP `propose_mutation`, whose
 proposals only Zach approves):
@@ -2114,7 +2136,8 @@ with `bot_unarchive`, bringing archived bots back;
 and with `proposal-approve`, `proposal-reject`, `proposal-edit`, `proposal-withdraw`, and
 `proposal-approve-privileged`, handling the full proposal lifecycle within the token's scope
 (`all`, `repo`, `workflow`, or `workflows`, matched on the proposal's `workflow_id` and `repo`;
-bot proposals have neither, so only an `all` scope covers them).
+bot proposals have neither, so only an `all` scope covers them; a `workflow_update` is covered when
+every workflow it changes is, and no token or bot session approves a `schedule_update`).
 Each proposal permission is off by default and shown as its own checkbox with a one-line risk note
 on `/agent-tokens`. A token or bot session never approves a proposal its own agent or bot filed or
 edited itself, never approves a run proposal that declares secret slots (Zach approves it, and

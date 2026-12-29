@@ -15,6 +15,7 @@ import (
 // uses approverTx, including the acting turn and its caller.
 type proposalApproval struct {
 	operation, workflow, repo string
+	before, proposed          []byte // its states, which say what else it is about
 	secrets                   bool
 	by                        proposalBy
 }
@@ -33,7 +34,7 @@ func (p proposalApproval) checkTx(ctx context.Context, tx pgx.Tx, cur AgentToken
 	if err := checkProposalGrant(cur, now); err != nil {
 		return err
 	}
-	if !agentTokenProposalScopeMatches(cur, p.workflow, p.repo) {
+	if !agentTokenProposalInScope(cur, p.operation, p.workflow, p.repo, p.before, p.proposed) {
 		return forbidden("this proposal is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
 	}
 	if err := who.checkNotOwnTx(ctx, tx, p.by); err != nil {
@@ -54,6 +55,10 @@ func (p proposalApproval) checkTx(ctx context.Context, tx pgx.Tx, cur AgentToken
 		// A bot's session never edits or deletes bots directly (bot_edit, bot_delete and
 		// bot_unarchive are refused for it), so it never approves a bot lifecycle change either.
 		return forbidden("a bot's agent session cannot approve a %s proposal: the owner, or an agent token granted %s, approves bot changes", p.operation, AgentTokenProposalApprovePrivileged)
+	}
+	if p.operation == OpScheduleUpdate {
+		// As for a schedule changed with a host's key (schedule.Service.Approve).
+		return forbidden("only the owner approves a change to a schedule, in Intelligence")
 	}
 
 	return who.checkKnown(p.by)
@@ -162,7 +167,7 @@ func (e *Engine) routeProposalTx(ctx context.Context, tx pgx.Tx, account int64, 
 		if err != nil {
 			return err
 		}
-		p := proposalApproval{operation: "run", workflow: workflowID, repo: proposalScopeRepo("run", repo, before, nil), secrets: secrets, by: by}
+		p := proposalApproval{operation: "run", workflow: workflowID, repo: repo, before: before, secrets: secrets, by: by}
 		chosen, err = e.decidingSessionTx(ctx, tx, account, p)
 		if err != nil {
 			return err

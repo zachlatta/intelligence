@@ -415,7 +415,8 @@ type embedProposalPageData struct {
 	Reason            string
 	AskerLine         string
 	CreateDetails     string
-	ComesBack         []string // of a bot_unarchive proposal
+	Items             []proposalItem // of a workflow_update or schedule_update
+	ComesBack         []string       // of a bot_unarchive proposal
 	StaysEnded        []string
 	Post              *bot.PostSnapshot // of a channel_post proposal
 	Status            string
@@ -444,6 +445,10 @@ func embedOperationLabel(op string) string {
 		return "Workflow change proposal"
 	case "delete":
 		return "Workflow deletion proposal"
+	case workflow.OpWorkflowUpdate:
+		return "Change of several workflows"
+	case workflow.OpScheduleUpdate:
+		return "Change of several schedules"
 	case "bot_create":
 		return "New bot proposal"
 	case "bot_update":
@@ -676,6 +681,13 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 					if proposedBot != nil {
 						data.ComesBack, data.StaysEnded = proposedBot.ComesBack, proposedBot.StaysEnded
 					}
+				}
+				break
+			}
+			if workflow.IsGroupOperation(data.Operation) {
+				if _, data.Items, err = groupProposalItems(data.Operation, beforeJSON, proposedJSON); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
 				}
 				break
 			}

@@ -315,6 +315,20 @@ describe("mcp review app", () => {
     expect(text()).toContain(`+         "title": "Build and test"`);
   });
 
+  test("a change of several schedules shows the diff of each under its name", async () => {
+    const doc = (...crons: string[]) => ({ name: "2 schedules", items: ["Daily Digest", "Weekly Cleanup"].map((name, i) => ({ id: `s${i}`, name, state: { cron: crons[i]! } })) });
+    const h = start(() => sqlResult({ id: PROPOSAL, operation: "schedule_update", effective_status: "rejected", summary: "Run both earlier", workflow_name: "2 schedules", before_doc: doc("0 9 * * *", "0 9 * * 1"), proposed_doc: doc("0 8 * * *", "0 7 * * 1") }));
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
+    await settle();
+    expect(text()).toContain("Change of several schedules");
+    const shown = text();
+    const [daily, weekly] = [shown.indexOf("Daily Digest\n"), shown.indexOf("Weekly Cleanup\n")];
+    expect(daily).toBeGreaterThan(-1);
+    expect(shown.slice(daily, weekly)).toContain('+   "cron": "0 8 * * *"');
+    expect(shown.slice(weekly)).toContain('+   "cron": "0 7 * * 1"');
+  });
+
   test("mounts presigned approval frame when embed origin and embedURL are set, refreshes on decision, and falls back when unavailable", async () => {
     let status = "pending";
     const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;

@@ -32,6 +32,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/webpush"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // Runtimes, statuses, templates, origin classes and notify policies, as the schema checks them.
@@ -139,7 +140,12 @@ type Store struct {
 	// CheckAsks holds every structured question to the owner to a check that its turn made (gateAskTx). Off, none
 	// is sent back, refused or closed for it; checks can still be made.
 	CheckAsks bool
+	// Schedules reads what a schedule_update that a bot is about to file would change.
+	Schedules workflow.ScheduleProposalHandler
 }
+
+// ScheduleProposalHandler is Schedules, for the check of what a bot files (workflow.ReadFiling).
+func (s *Store) ScheduleProposalHandler() workflow.ScheduleProposalHandler { return s.Schedules }
 
 func (s *Store) now() time.Time {
 	if s.Now != nil {

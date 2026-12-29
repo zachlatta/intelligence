@@ -108,6 +108,9 @@ type Engine struct {
 	// BotProposals validates, applies, undoes and checks freshness of bot lifecycle proposals
 	// (bot_create, bot_update, bot_delete, bot_unarchive). Implemented by *bot.Store and wired by the web server.
 	BotProposals BotProposalHandler
+	// ScheduleProposals does the same for each schedule of a schedule_update proposal. Implemented by
+	// *schedule.Service and wired by the web server.
+	ScheduleProposals ScheduleProposalHandler
 	// PostProposals validates and posts messages proposed for Channels. Nil disables those proposals.
 	PostProposals PostProposalHandler
 	// Posted, when set, is called after an approved channel_post was posted.
@@ -226,11 +229,16 @@ type WorkflowState struct {
 // workflowState locks the workflow no more strongly than lockQueue allows: a save waits for the
 // queues of the runs it retries.
 func workflowState(ctx context.Context, tx pgx.Tx, account int64, id string) (*WorkflowState, error) {
+	return scanWorkflowState(ctx, tx, account, id, " FOR NO KEY UPDATE OF w")
+}
+
+// scanWorkflowState is workflowState with lock, its locking clause: "" for none.
+func scanWorkflowState(ctx context.Context, tx pgx.Tx, account int64, id, lock string) (*WorkflowState, error) {
 	var s WorkflowState
 	var def []byte
 	err := tx.QueryRow(ctx, `SELECT w.name,w.description,w.version,w.is_default,w.deleted_at IS NOT NULL,v.definition
  FROM workflows w JOIN workflow_versions v ON v.workflow_id=w.id AND v.version=w.version
- WHERE w.id=$1 AND w.account_id=$2 FOR NO KEY UPDATE OF w`, id, account).Scan(&s.Name, &s.Description, &s.Version, &s.IsDefault, &s.Deleted, &def)
+ WHERE w.id=$1 AND w.account_id=$2`+lock, id, account).Scan(&s.Name, &s.Description, &s.Version, &s.IsDefault, &s.Deleted, &def)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

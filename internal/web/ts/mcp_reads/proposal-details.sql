@@ -19,10 +19,12 @@ SELECT /* mcp-app:proposal-details */ p.id, p.operation, p.summary, p.reason, p.
        EXISTS (SELECT 1 FROM hosts h WHERE h.name = p.host AND h.ephemeral) AS on_devbox,
        CASE WHEN p.before_state IS NULL THEN NULL
             WHEN p.operation LIKE 'bot_%' OR p.operation = 'channel_post' THEN p.before_state - 'updatedAt'
+            WHEN p.operation IN ('workflow_update', 'schedule_update') THEN p.before_state
             ELSE jsonb_build_object('name', p.before_state->'name',
               'description', p.before_state->'description', 'definition', p.before_state->'definition') END AS before_doc,
        CASE WHEN p.proposed_state IS NULL THEN NULL
             WHEN p.operation LIKE 'bot_%' OR p.operation = 'channel_post' THEN p.proposed_state - 'updatedAt'
+            WHEN p.operation IN ('workflow_update', 'schedule_update') THEN p.proposed_state
             ELSE jsonb_build_object('name', p.proposed_state->'name',
               'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc,
        CASE WHEN p.operation = 'bot_update' THEN bot_setting_effects(bot_update_diff(p.before_state, p.proposed_state)) ELSE '[]'::jsonb END AS bot_effects,

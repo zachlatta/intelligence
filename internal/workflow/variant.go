@@ -54,6 +54,10 @@ func sameDefinition(a, b Definition) bool {
 // variantSource is the definition the workflow id follows and the source's name, or nil when id
 // is no variant. The caller holds the account lock; the source's row is locked too.
 func variantSource(ctx context.Context, tx pgx.Tx, account int64, id string) (*WorkflowState, string, error) {
+	return readVariantSource(ctx, tx, account, id, workflowState)
+}
+
+func readVariantSource(ctx context.Context, tx pgx.Tx, account int64, id string, read func(context.Context, pgx.Tx, int64, string) (*WorkflowState, error)) (*WorkflowState, string, error) {
 	if id == "" {
 		return nil, "", nil
 	}
@@ -65,7 +69,7 @@ func variantSource(ctx context.Context, tx pgx.Tx, account int64, id string) (*W
 	if err != nil {
 		return nil, "", err
 	}
-	s, err := workflowState(ctx, tx, account, *source)
+	s, err := read(ctx, tx, account, *source)
 	if err != nil {
 		return nil, "", err
 	}
@@ -153,9 +157,13 @@ func (e *Engine) saveVariants(ctx context.Context, tx pgx.Tx, account int64, sou
 }
 
 // keepsInherited refuses d for the workflow id when id is a variant and d changes what it takes
-// from its source: those changes belong on the source, where they reach every variant.
+// from its source: those changes belong on the source, where they reach every variant. It locks no source:
+// a caller that writes has the account's lock, and one that only checks (groupFiling) has just id's, while
+// whoever saves the source has the source's and waits for id's.
 func keepsInherited(ctx context.Context, tx pgx.Tx, account int64, id string, d Definition) error {
-	source, _, err := variantSource(ctx, tx, account, id)
+	source, _, err := readVariantSource(ctx, tx, account, id, func(ctx context.Context, tx pgx.Tx, account int64, id string) (*WorkflowState, error) {
+		return scanWorkflowState(ctx, tx, account, id, "")
+	})
 	if err != nil || source == nil || d.InheritsFrom(source.Definition) {
 		return err
 	}

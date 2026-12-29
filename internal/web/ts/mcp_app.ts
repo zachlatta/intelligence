@@ -1351,7 +1351,7 @@ function statusLabel(): [string, Tone] {
     case "rejected": return ["Rejected", "bad"];
     case "withdrawn": return ["Withdrawn", "muted"];
     case "expired": return ["Expired", "muted"];
-    case "stale": return [str(s.operation).startsWith("bot_") ? "Stale: the bot changed" : str(s.operation) === "channel_post" ? "Stale: its channel or topic changed" : "Stale: the workflow changed", "muted"];
+    case "stale": return [str(s.operation).startsWith("bot_") ? "Stale: the bot changed" : str(s.operation) === "channel_post" ? "Stale: its channel or topic changed" : isSeveral(str(s.operation)) ? "Stale: one of them changed" : "Stale: the workflow changed", "muted"];
     case "undone": return ["Undone", "muted"];
   }
   return [str(s.effective_status) || "Unknown", "muted"];
@@ -1362,6 +1362,8 @@ const OPERATION: Record<string, string> = {
   create: "New workflow proposal",
   update: "Workflow change proposal",
   delete: "Workflow deletion proposal",
+  workflow_update: "Change of several workflows",
+  schedule_update: "Change of several schedules",
   bot_create: "New bot proposal",
   bot_update: "Bot change proposal",
   bot_delete: "Bot deletion proposal",
@@ -1534,6 +1536,22 @@ function channelPost(d: Row): { reply: boolean; channel: string; topic: string; 
   if (str(d.operation) !== "channel_post" || !isObj(doc)) return null;
   const refs = Array.isArray(doc.refs) ? doc.refs.filter(isObj).map((r) => str(r.kind).replace(/_/g, " ") + ": " + (str(r.title) || str(r.id) || str(r.path))) : [];
   return { reply: str(doc.topicId) !== "", channel: "#" + str(doc.channel), topic: str(doc.topic), text: str(doc.text), effects: strings(doc.effects), refs };
+}
+
+const isSeveral = (op: string): boolean => op === "workflow_update" || op === "schedule_update";
+
+// severalDiff is what a proposal changes of each of its workflows or schedules, under the name of each.
+function severalDiff(d: Row): string {
+  const items = (v: Json | undefined): Row[] => {
+    const doc = parseJsonVal(v);
+    return isObj(doc) && Array.isArray(doc.items) ? doc.items.filter(isObj) : [];
+  };
+  const after = new Map(items(d.proposed_doc).map((it) => [str(it.id), it]));
+  const parts = items(d.before_doc).map((it) => {
+    const diff = lineDiff(pretty(it.state), pretty(after.get(str(it.id))?.state));
+    return diff === TOO_LARGE_DIFF ? diff : str(it.name) + "\n" + diff;
+  });
+  return parts.includes(TOO_LARGE_DIFF) ? TOO_LARGE_DIFF : parts.join("\n\n");
 }
 
 function compactProposalSecretNames(d: Row): string[] {
@@ -1799,6 +1817,8 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
       create: "create workflow",
       update: "update workflow",
       delete: "delete workflow",
+      workflow_update: "update",
+      schedule_update: "update",
       bot_create: "create bot",
       bot_update: "update bot",
       bot_delete: "delete bot",
@@ -1917,6 +1937,11 @@ function buildWholeBox(t: Target, d: Row, s: Row, facts: Fact[]): { box: HTMLEle
       if ((op === "update" || op === "bot_update") && d.before_doc && d.proposed_doc) {
         wholeLabel = "Change";
         wholeText = lineDiff(pretty(d.before_doc), pretty(d.proposed_doc));
+        wholeProse = false;
+        if (wholeText === TOO_LARGE_DIFF) tooLarge = true;
+      } else if (isSeveral(op)) {
+        wholeLabel = "Changes, all or none";
+        wholeText = severalDiff(d);
         wholeProse = false;
         if (wholeText === TOO_LARGE_DIFF) tooLarge = true;
       } else if (op === "create" || op === "bot_create") {
@@ -2068,6 +2093,8 @@ function buildCompactDetails(t: Target, d: Row, s: Row): HTMLElement {
     if (op === "run") block(inner, "Prompt", str(d.input) || str(state.args.input));
     if ((op === "update" || op === "bot_update") && d.before_doc && d.proposed_doc) {
       block(inner, "Change", lineDiff(pretty(d.before_doc), pretty(d.proposed_doc)), "diff");
+    } else if (isSeveral(op)) {
+      block(inner, "Changes, all or none", severalDiff(d), "diff");
     } else if (op === "create" || op === "bot_create") {
       block(inner, "Proposed", pretty(d.proposed_doc));
     } else if (op === "bot_delete" && d.before_doc) {
@@ -2649,6 +2676,8 @@ function render(): void {
       block(card, "Change", lineDiff(pretty(d.before_doc), pretty(d.proposed_doc)), "diff");
     } else if (op === "bot_update" && effects.length === 0 && d.before_doc && d.proposed_doc) {
       block(card, "Change", lineDiff(pretty(d.before_doc), pretty(d.proposed_doc)), "diff");
+    } else if (isSeveral(op)) {
+      block(card, "Changes, all or none", severalDiff(d), "diff");
     } else if (op === "create") {
       block(card, "New workflow", pretty(d.proposed_doc));
     } else if (op === "bot_create") {

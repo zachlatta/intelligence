@@ -116,6 +116,7 @@ type filingFixture struct {
 	t             *testing.T
 	h             http.Handler
 	key, turn, wf string
+	ids           []string // group
 }
 
 func newFilingFixture(t *testing.T) *filingFixture {
@@ -130,6 +131,15 @@ func newFilingFixture(t *testing.T) *filingFixture {
 		}
 	}
 	return f
+}
+
+// group is what a group of kind changes in this fixture's server, made once.
+func (f *filingFixture) group(kind string) []string {
+	f.t.Helper()
+	if f.ids == nil {
+		f.ids = makeGroup(f.t, f.h, kind, []string{"/w/app", "/w/other"})
+	}
+	return f.ids
 }
 
 // files proposes body (a JSON object without its end) as the turn's agent, and once more with the check it is given.
@@ -184,7 +194,30 @@ func TestAProposalOfAnyOperationIsFiledOnce(t *testing.T) {
 	create := func(name string) string {
 		return `{"operation":"create","summary":"S","workflow":{"name":"` + name + `","description":"","` + strings.TrimPrefix(strings.Replace(def, "PROMPT", "Do it.", 1), `"`) + `}`
 	}
+	// Two items, in either order: the prompt of the second, or when it runs, tells one change from another.
+	workflows := func(prompt string, order ...int) func(f *filingFixture) string {
+		return func(f *filingFixture) string {
+			ids := f.group("workflow")
+			items := []string{
+				`{"workflowId":"` + ids[0] + `","baseVersion":1,"workflow":` + wfBody(f.t, groupNames[0], groupWorkflow("/w/app", "Read it.")) + `}`,
+				`{"workflowId":"` + ids[1] + `","baseVersion":1,"workflow":` + wfBody(f.t, groupNames[1], groupWorkflow("/w/other", prompt)) + `}`,
+			}
+			return `{"operation":"workflow_update","summary":"` + prompt + `","workflows":[` + items[order[0]] + `,` + items[order[1]] + `]`
+		}
+	}
+	schedules := func(cron string, order ...int) func(f *filingFixture) string {
+		return func(f *filingFixture) string {
+			ids := f.group("schedule")
+			items := []string{
+				`{"scheduleId":"` + ids[0] + `","schedule":{"cron":"30 7 * * 1"}}`,
+				`{"scheduleId":"` + ids[1] + `","schedule":{"cron":"` + cron + `"}}`,
+			}
+			return `{"operation":"schedule_update","summary":"` + cron + `","schedules":[` + items[order[0]] + `,` + items[order[1]] + `]`
+		}
+	}
 	for name, c := range map[string]struct{ same, again, other func(f *filingFixture) string }{
+		"workflow_update": {workflows("Read it.", 0, 1), workflows("Read it.", 1, 0), workflows("Read it twice.", 0, 1)},
+		"schedule_update": {schedules("30 7 * * 2", 0, 1), schedules("30 7 * * 2", 1, 0), schedules("30 8 * * 2", 0, 1)},
 		"channel_post": {
 			func(*filingFixture) string {
 				return `{"operation":"channel_post","summary":"Ask","post":{"channel":"general","topic":"Feed","text":"Ready?"}`

@@ -164,6 +164,18 @@ func sameProposalsTx(ctx context.Context, tx pgx.Tx, account int64, r ProposalRe
 			if !bytes.Equal(postChange(f.proposed), wanted) {
 				continue
 			}
+		case OpWorkflowUpdate, OpScheduleUpdate:
+			was, err := readGroupState(f.before)
+			if err != nil {
+				return nil, err
+			}
+			will, err := readGroupState(f.proposed)
+			if err != nil {
+				return nil, err
+			}
+			if !bytes.Equal(groupChange(was, will), wanted) {
+				continue
+			}
 		default:
 			if !bytes.Equal(changeOf(f.before, f.proposed), wanted) {
 				continue
@@ -191,6 +203,12 @@ func filingChange(ctx context.Context, tx pgx.Tx, account int64, r ProposalReque
 				return err
 			}
 			change = postChange(snapshot)
+			return errUndo
+		case IsGroupOperation(r.Operation):
+			var err error
+			if change, err = groupFiling(ctx, sp, account, r, bots); err != nil {
+				return err
+			}
 			return errUndo
 		case IsBotOperation(r.Operation):
 			if bots == nil {

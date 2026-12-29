@@ -208,8 +208,7 @@ func (e *Engine) RejectProposalWithAgentToken(ctx context.Context, t AgentToken,
 		if wid != nil {
 			wfID = *wid
 		}
-		propRepo := proposalScopeRepo(op, repo, before, proposed)
-		if !agentTokenProposalScopeMatches(cur, wfID, propRepo) {
+		if !agentTokenProposalInScope(cur, op, wfID, repo, before, proposed) {
 			return forbidden("this proposal is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
 		}
 		if status != "pending" {
@@ -319,8 +318,7 @@ func (e *Engine) WithdrawProposalWithAgentToken(ctx context.Context, t AgentToke
 		if wid != nil {
 			wfID = *wid
 		}
-		propRepo := proposalScopeRepo(op, repo, before, proposed)
-		if !agentTokenProposalScopeMatches(cur, wfID, propRepo) {
+		if !agentTokenProposalInScope(cur, op, wfID, repo, before, proposed) {
 			return forbidden("this proposal is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
 		}
 		if err := e.checkDecisionTurnTx(ctx, tx, cur, proposalID, 0); err != nil {
@@ -428,8 +426,7 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 		if wid != nil {
 			wfID = *wid
 		}
-		propRepo := proposalScopeRepo(op, curRepo, beforeRaw, proposedRaw)
-		if !agentTokenProposalScopeMatches(cur, wfID, propRepo) {
+		if !agentTokenProposalInScope(cur, op, wfID, curRepo, beforeRaw, proposedRaw) {
 			return forbidden("this proposal is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
 		}
 		if err := e.checkDecisionTurnTx(ctx, tx, cur, proposalID, 0); err != nil {
@@ -564,8 +561,7 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 
 		// Ensure the edited proposal still stays inside the token's repo scope.
 		if cur.Scope == AgentTokenScopeRepo {
-			newRepo := proposalScopeRepo(op, nextRepo, beforeRaw, nextProposedRaw)
-			if !agentTokenProposalScopeMatches(cur, wfID, newRepo) {
+			if !agentTokenProposalInScope(cur, op, wfID, nextRepo, beforeRaw, nextProposedRaw) {
 				return forbidden("edited proposal would leave the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
 			}
 		}
@@ -717,7 +713,7 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		if err != nil {
 			return err
 		}
-		approval := proposalApproval{operation: op, workflow: wfID, repo: proposalScopeRepo(op, repo, before, proposed), secrets: hasSecretSlots, by: by}
+		approval := proposalApproval{operation: op, workflow: wfID, repo: repo, before: before, proposed: proposed, secrets: hasSecretSlots, by: by}
 		if err := approval.checkTx(ctx, tx, cur, who, e.Now()); err != nil {
 			return err
 		}
@@ -746,10 +742,18 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 				return err
 			}
 		}
-		if err := json.Unmarshal(before, &base); err != nil {
-			return err
-		}
-		if err := json.Unmarshal(proposed, &target); err != nil {
+		var groupState []byte
+		if IsGroupOperation(op) {
+			var changed string
+			if groupState, changed, err = e.applyGroupTx(ctx, tx, cur.Account, "", op, before, proposed); err != nil {
+				return err
+			}
+			if changed != "" {
+				refusal = conflict("proposal is stale; %s %s changed (nothing was changed)", groupNoun(op), changed)
+				_, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status = 'stale', decided_at = $2 WHERE id = $1`, proposalID, e.Now())
+				return err
+			}
+		} else if err := errors.Join(json.Unmarshal(before, &base), json.Unmarshal(proposed, &target)); err != nil {
 			return err
 		}
 		if !reflect.DeepEqual(current, base) {
@@ -792,6 +796,13 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 			}
 			if _, err := tx.Exec(ctx, `UPDATE workflow_run_dependencies SET depends_on_run_id = $2
 				WHERE depends_on_proposal_id = $1 AND depends_on_run_id IS NULL`, proposalID, run); err != nil {
+				return err
+			}
+		} else if groupState != nil {
+			if _, err := tx.Exec(ctx, `UPDATE workflow_proposals
+				SET status = 'applied', after_state = $2, decided_at = $3,
+				    approved_at = $3, approved_by = $4, decided_by = $4, decided_agent_token_id = $5, decided_agent_id = $6
+				WHERE id = $1`, proposalID, groupState, now, actor, cur.ID, agentID); err != nil {
 				return err
 			}
 		} else {

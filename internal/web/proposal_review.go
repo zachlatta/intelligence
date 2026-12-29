@@ -62,7 +62,18 @@ func proposalChanges(a, b *workflow.WorkflowState) []proposalChange {
 	x, y := a.Definition, b.Definition
 	add("Host", x.Host, y.Host)
 	add("Trigger", x.Trigger, y.Trigger)
+	add("API trigger", strconv.FormatBool(x.APITrigger), strconv.FormatBool(y.APITrigger))
 	add("Priority", x.Priority, y.Priority)
+	unset := func(v string) string {
+		if v == "" {
+			return "default"
+		}
+		return v
+	}
+	add("Runtime", unset(x.Runtime), unset(y.Runtime))
+	add("Sign-off policy", unset(x.Signoff), unset(y.Signoff))
+	add("PDW access", unset(x.PDW), unset(y.PDW))
+	add("Secrets", strings.Join(x.Secrets, "\n"), strings.Join(y.Secrets, "\n"))
 	if x.Resources != nil || y.Resources != nil {
 		add("Container resources", x.ResourcesText(), y.ResourcesText())
 	}
@@ -91,24 +102,31 @@ func proposalChanges(a, b *workflow.WorkflowState) []proposalChange {
 		old[s.ID] = s
 		oldIndex[s.ID] = i
 	}
+	whole := func(s workflow.Step) string {
+		if s.RequireHumanSignoff {
+			return s.Kind + ", requires a browser sign-off\n" + s.Instructions
+		}
+		return s.Kind + "\n" + s.Instructions
+	}
 	for i, s := range y.Steps {
 		newIDs[s.ID] = true
 		prev, exists := old[s.ID]
 		label := "Step “" + s.Title + "”: "
 		if !exists {
-			add(label+"added", "", s.Kind+"\n"+s.Instructions)
+			add(label+"added", "", whole(s))
 			continue
 		}
 		add(label+"title", prev.Title, s.Title)
 		add(label+"kind", prev.Kind, s.Kind)
 		add(label+"instructions", prev.Instructions, s.Instructions)
+		add(label+"requires a browser sign-off", strconv.FormatBool(prev.RequireHumanSignoff), strconv.FormatBool(s.RequireHumanSignoff))
 		if oldIndex[s.ID] != i {
 			add(label+"position", strconv.Itoa(oldIndex[s.ID]+1), strconv.Itoa(i+1))
 		}
 	}
 	for _, s := range x.Steps {
 		if !newIDs[s.ID] {
-			add("Step “"+s.Title+"”: removed", s.Kind+"\n"+s.Instructions, "")
+			add("Step “"+s.Title+"”: removed", whole(s), "")
 		}
 	}
 	return out
@@ -310,6 +328,7 @@ type proposalView struct {
 	GroupMembers                                                                                                                       []needsYouBotMember
 	Post                                                                                                                               *bot.PostSnapshot // of a channel_post
 	Posted                                                                                                                             *bot.PostOutcome  // once approved
+	Items                                                                                                                              []proposalItem    // of a workflow_update or schedule_update
 }
 
 func (p proposalView) AdviceVerdictLabel() string { return bot.AdviceVerdictLabel(p.AdviceVerdict) }
@@ -412,7 +431,7 @@ func (p proposalView) OperationIcon() string {
 		return "▶"
 	case "create", "bot_create":
 		return "+"
-	case "update", "bot_update":
+	case "update", "bot_update", workflow.OpWorkflowUpdate, workflow.OpScheduleUpdate:
 		return "✎"
 	case "delete", "bot_delete":
 		return "−"
@@ -468,9 +487,19 @@ func (p proposalView) Decision() proposalDecision {
 			return proposalDecision{"Posted", "The message is in Channels in your name."}
 		}
 	}
-	noun := "workflow"
-	if p.IsBot {
-		noun = "bot"
+	noun := p.ItemNoun()
+	if p.IsSeveral() {
+		// Only what is decided or undone together reads otherwise.
+		switch p.Status {
+		case "pending":
+			return proposalDecision{"Ready to approve", "Applies all of these changes together, or none. A later edit to any one " + noun + " blocks them all."}
+		case "stale":
+			return proposalDecision{"Out of date", "One " + noun + " or more changed after this was proposed. None was changed by it. Propose again."}
+		case "applied":
+			return proposalDecision{"Applied", "Undo restores every " + noun + " together, unless one changed since."}
+		case "undone":
+			return proposalDecision{"Undone", "Every " + noun + " is back as it was."}
+		}
 	}
 	switch p.Status {
 	case "pending":
@@ -555,7 +584,7 @@ const proposalAdviceSQL = `
  CASE WHEN p.operation = 'bot_update' AND p.effective_status = 'pending' THEN coalesce(bg.group_count, 1) ELSE 1 END
 -- the 200 are chosen first, so who asked is looked up only for them
  FROM (SELECT * FROM workflow_proposal_status s
-   WHERE ($1='' OR s.id::text=$1) AND ($2='' OR s.workflow_id::text=$2)
+   WHERE ($1='' OR s.id::text=$1) AND ($2='' OR s.workflow_id::text=$2 OR s.operation='workflow_update' AND s.before_state->'items' @> jsonb_build_array(jsonb_build_object('id',$2::text)))
    ORDER BY (s.effective_status='pending') DESC,s.created_at DESC,s.id LIMIT 200) p
  CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at, p.id) pa
  LEFT JOIN bot_update_proposal_groups bg ON p.operation = 'bot_update' AND p.effective_status = 'pending' AND bg.proposal_id = p.id
@@ -653,6 +682,11 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 			}
 			p.Changes = botProposalChanges(p.BeforeBot, p.AfterBot)
 			return p, nil
+		}
+		if p.IsSeveral() {
+			p.RawBefore, p.RawAfter = prettyProposal(json.RawMessage(before)), prettyProposal(json.RawMessage(after))
+			p.Target, p.Items, err = groupProposalItems(p.Operation, before, after)
+			return p, err
 		}
 		for _, pair := range []struct {
 			data   []byte
