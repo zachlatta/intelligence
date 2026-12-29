@@ -256,7 +256,7 @@ func TestValidCommandID(t *testing.T) {
 	h := newProcHost(t, "file:///srv/app.git", "exit 0")
 	sha := strings.Repeat("a", 40)
 	for _, id := range []string{"", "../bad", "a/b", "bad;cmd", "a..b"} {
-		if _, err := h.m.Gate(t.Context(), attemptTestRun, id, sha, nil); err == nil {
+		if _, err := h.m.Gate(t.Context(), attemptTestRun, id, sha, nil, nil); err == nil {
 			t.Errorf("Gate accepted invalid cmdID %q", id)
 		}
 		if _, err := h.m.Verify(t.Context(), attemptTestRun, id, sha, ""); err == nil {
@@ -295,7 +295,7 @@ printf '{"head":"%s","source":".intelligence/gates.yaml","checks":[{"name":"test
 	ctx1, cancel1 := context.WithCancel(t.Context())
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := h.m.Gate(ctx1, attemptTestRun, attemptTestCmd1, sha, nil)
+		_, err := h.m.Gate(ctx1, attemptTestRun, attemptTestCmd1, sha, nil, nil)
 		errCh <- err
 	}()
 	waitForFile(t, started, 5*time.Second)
@@ -325,7 +325,7 @@ printf '{"head":"%s","source":".intelligence/gates.yaml","checks":[{"name":"test
 	}
 	doneCh := make(chan gateOut, 1)
 	go func() {
-		res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd1, sha, nil)
+		res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd1, sha, nil, nil)
 		doneCh <- gateOut{res, err}
 	}()
 
@@ -385,7 +385,7 @@ while [ ! -f %q ]; do sleep 0.05 2>/dev/null || sleep 1; done
 			ctx1, cancel1 := context.WithCancel(t.Context())
 			errCh := make(chan error, 1)
 			go func() {
-				_, err := h.m.Gate(ctx1, attemptTestRun, attemptTestCmd1, sha, nil)
+				_, err := h.m.Gate(ctx1, attemptTestRun, attemptTestCmd1, sha, nil, nil)
 				errCh <- err
 			}()
 			waitForFile(t, started, 5*time.Second)
@@ -406,7 +406,7 @@ while [ ! -f %q ]; do sleep 0.05 2>/dev/null || sleep 1; done
 			if err := h.m.Resume(t.Context()); err != nil {
 				t.Fatalf("Resume: %v", err)
 			}
-			res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd1, sha, nil)
+			res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd1, sha, nil, nil)
 			if failExit {
 				if err == nil || !strings.Contains(err.Error(), "exit 2") || strings.Contains(err.Error(), "igt_testleakedsecret_0123456789abcdef") {
 					t.Fatalf("expected redacted exit 2 error, got res=%+v err=%v", res, err)
@@ -737,7 +737,7 @@ esac
 			ctx1, cancel1 := context.WithCancel(t.Context())
 			errCh := make(chan error, 1)
 			go func() {
-				_, err := h.m.Gate(ctx1, attemptTestRun, attemptTestCmd1, sha, nil)
+				_, err := h.m.Gate(ctx1, attemptTestRun, attemptTestCmd1, sha, nil, nil)
 				errCh <- err
 			}()
 			waitForFile(t, started1, 5*time.Second)
@@ -762,7 +762,7 @@ esac
 
 			// Start cmd2 on a restarted Manager: it must terminate cmd1's process group before running.
 			h.restart()
-			res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd2, sha, nil)
+			res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd2, sha, nil, nil)
 			if err != nil || !res.Passed() {
 				t.Fatalf("cmd2 Gate: %+v %v", res, err)
 			}
@@ -828,7 +828,7 @@ printf '{"head":"%s","source":".intelligence/gates.yaml","checks":[{"name":"test
 			}
 		}
 
-		res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd2, sha, nil)
+		res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd2, sha, nil, nil)
 		if err != nil || !res.Passed() {
 			t.Fatalf("Gate with tampered prior pids: %+v %v", res, err)
 		}

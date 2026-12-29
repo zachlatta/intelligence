@@ -129,7 +129,7 @@ printf '{"head":"%s","source":".intelligence/gates.yaml","checks":[{"name":"test
 	}
 	done := make(chan gateOut, 1)
 	go func() {
-		res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd1, sha, nil)
+		res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd1, sha, nil, nil)
 		done <- gateOut{res, err}
 	}()
 	waitForFile(t, started, 5*time.Second)
@@ -183,7 +183,7 @@ sleep 60
 			ctx1, cancel1 := context.WithCancel(t.Context())
 			errCh := make(chan error, 1)
 			go func() {
-				_, err := h.m.Gate(ctx1, attemptTestRun, attemptTestCmd1, sha, nil)
+				_, err := h.m.Gate(ctx1, attemptTestRun, attemptTestCmd1, sha, nil, nil)
 				errCh <- err
 			}()
 			waitForFile(t, started, 5*time.Second)
@@ -205,7 +205,7 @@ sleep 60
 			}
 			fe.mu.Unlock()
 
-			if _, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd2, sha, nil); err == nil {
+			if _, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd2, sha, nil, nil); err == nil {
 				t.Fatalf("%s: expected Gate for cmd2 to fail rather than launch duplicate", mode)
 			}
 			if n := countLines(t, execLog); n != 1 {
@@ -388,13 +388,13 @@ esac
 	defer cancel1()
 	err1Ch := make(chan error, 1)
 	go func() {
-		_, err := h.m.Gate(ctx1, attemptTestRun, attemptTestCmd1, sha, nil)
+		_, err := h.m.Gate(ctx1, attemptTestRun, attemptTestCmd1, sha, nil, nil)
 		err1Ch <- err
 	}()
 	waitForFile(t, started1, 5*time.Second)
 
 	// Start cmd2 on the SAME Manager while cmd1 is actively waiting.
-	res2, err2 := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd2, sha, nil)
+	res2, err2 := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd2, sha, nil, nil)
 	if err2 != nil || !res2.Passed() {
 		t.Fatalf("cmd2 Gate: %+v %v", res2, err2)
 	}
@@ -440,7 +440,7 @@ func TestAttemptFileReadRejectsSymlinksFIFODirAndOversized(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd1, sha, nil)
+		_, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd1, sha, nil, nil)
 		if err == nil {
 			t.Fatal("expected exit 1 error")
 		}
@@ -952,7 +952,7 @@ printf '{"head":"%s","source":".intelligence/gates.yaml","checks":[{"name":"test
 	}
 	done := make(chan gateOut, 1)
 	go func() {
-		res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd1, sha, nil)
+		res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd1, sha, nil, nil)
 		done <- gateOut{res, err}
 	}()
 	waitForFile(t, started, 5*time.Second)

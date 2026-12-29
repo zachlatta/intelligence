@@ -593,7 +593,7 @@ func TestGateChecksGetTheEnvironment(t *testing.T) {
 	c.Environ = append(c.Environ, "NO_PROXY=")
 	c.Environ = append(c.Environ, r.checkEnv()...)
 	sha := gitT(t, c.checkoutDir(), "rev-parse", "HEAD")
-	res, err := mainGate(t.Context(), c, sha, filepath.Join(c.IO, "gate"), nil)
+	res, err := mainGate(t.Context(), c, sha, filepath.Join(c.IO, "gate"), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

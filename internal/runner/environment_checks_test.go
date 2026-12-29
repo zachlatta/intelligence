@@ -159,7 +159,7 @@ func (h *repairHost) resume() {
 func runChecks(ctx context.Context, m *Manager, kind, cmd string) error {
 	switch kind {
 	case attemptKindGate:
-		g, err := m.Gate(ctx, attemptTestRun, cmd, checksSha, nil)
+		g, err := m.Gate(ctx, attemptTestRun, cmd, checksSha, nil, nil)
 		if err == nil && !g.Passed() {
 			err = fmt.Errorf("%+v", g)
 		}

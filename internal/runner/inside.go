@@ -1359,6 +1359,13 @@ func gateReviewed(getenv func(string) string) []string {
 	return nil
 }
 
+// gatePassed is the checks' commands in GatePassedEnv, none when it cannot be read: then all run.
+func gatePassed(getenv func(string) string) []string {
+	var runs []string
+	_ = json.Unmarshal([]byte(getenv(GatePassedEnv)), &runs)
+	return runs
+}
+
 // Main is `intelligence runner [checkpoint [--out DIR]]`, with ctx ending on SIGTERM. It returns
 // the exit code.
 func Main(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
@@ -1465,7 +1472,7 @@ func mainWith(ctx context.Context, args []string, getenv func(string) string, en
 			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner gate --sha COMMIT_ID --out ABSOLUTE_DIR")
 			return 2
 		}
-		res, err := mainGate(ctx, &c, args[2], filepath.Clean(args[4]), gateReviewed(getenv))
+		res, err := mainGate(ctx, &c, args[2], filepath.Clean(args[4]), gateReviewed(getenv), gatePassed(getenv))
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, "intelligence runner gate: "+Redact(err.Error()))
 			return 1

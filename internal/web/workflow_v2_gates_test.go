@@ -194,6 +194,19 @@ func TestV2GateAttestations(t *testing.T) {
 	if code != http.StatusConflict || !strings.Contains(msg, "todos") || !strings.Contains(msg, "back") {
 		t.Fatalf("next with a failing check: %d %s", code, msg)
 	}
+	// Run again at that commit, the check that passed there does not.
+	if code, msg := g.sockMove(run, orch, `{"move":"next","recheck":true}`); code != http.StatusConflict || !strings.Contains(msg, "run again") {
+		t.Fatalf("recheck: %d %s", code, msg)
+	}
+	var passed string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT args->>'passed' FROM commands WHERE kind = 'run_container_gate' AND args->>'sha' = $1 ORDER BY created_at DESC LIMIT 1`, head2).Scan(&passed); err != nil ||
+		passed != `["test -f feature.go"]` {
+		t.Fatalf("the gate is told that %s passed (%v)", passed, err)
+	}
+	g.deliver()
+	if got := checks(head2); got != "feature:pass,todos:fail,feature:pass,todos:fail" {
+		t.Fatalf("attestations after the recheck: %q", got)
+	}
 	// skip and done do not get past the gate either.
 	for _, mv := range []string{`{"move":"skip","why":"no need"}`, `{"move":"done"}`} {
 		if code, msg := g.sockMove(run, orch, mv); code != http.StatusConflict {
@@ -234,8 +247,8 @@ func TestV2GateAttestations(t *testing.T) {
 	}
 	var events int
 	_ = g.d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'gate_checks'`, run).Scan(&events)
-	if events != 3 {
-		t.Fatalf("%d gate_checks events, want one per commit checked", events)
+	if events != 4 {
+		t.Fatalf("%d gate_checks events, want one per time the checks ran", events)
 	}
 }
 

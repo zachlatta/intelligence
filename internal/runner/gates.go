@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -464,11 +465,13 @@ func gatesConfigAt(ctx context.Context, env []string, repo, sha string) (GatesCo
 // RunGates runs the checks declared at sha in a scratch checkout of it (a new directory beside
 // scratch, <scratch>-*), outside repo's working tree, so only what is committed counts. After a required check fails the rest are skipped.
 func RunGates(ctx context.Context, env []string, repo, sha, scratch string) (GateResult, error) {
-	return runGates(ctx, env, env, repo, sha, scratch)
+	return runGates(ctx, env, env, repo, sha, scratch, nil)
 }
 
-// runGates is RunGates with env for the runner's own Git commands and checkEnv for the checks.
-func runGates(ctx context.Context, env, checkEnv []string, repo, sha, scratch string) (GateResult, error) {
+// runGates is RunGates with env for the runner's own Git commands and checkEnv for the checks. A check
+// whose command is in passed, which passed at sha before, does not run again, but for a public one: it
+// reads the range to be pushed, whose base moves.
+func runGates(ctx context.Context, env, checkEnv []string, repo, sha, scratch string, passed []string) (GateResult, error) {
 	res := GateResult{Head: sha}
 	if !shaRE.MatchString(sha) {
 		return res, fmt.Errorf("%q is not a commit's id", sha)
@@ -507,7 +510,10 @@ func runGates(ctx context.Context, env, checkEnv []string, repo, sha, scratch st
 	}
 	for _, c := range ordered {
 		o := GateOutcome{Name: c.Name, Run: c.Run, Required: c.Required, Heavy: c.Heavy, Result: GateSkipped}
-		if !failed {
+		switch {
+		case !c.Public && slices.Contains(passed, c.Run):
+			o.Result, o.Output = GatePass, "Passed at this commit before, so it did not run again."
+		case !failed:
 			o = runCheck(ctx, withEnv(checkEnv, "INTELLIGENCE_GATE_CHECK="+c.Name, "INTELLIGENCE_GATE_SHA="+sha), wt, c)
 			failed = c.Required && o.Result != GatePass
 		}
@@ -625,6 +631,10 @@ func ReadGateResult(dir string) (GateResult, error) {
 // it ignores it, and its gates then count only the reviewed commit itself.
 const GateReviewedEnv = "INTELLIGENCE_GATE_REVIEWED"
 
+// GatePassedEnv carries the commands (a JSON list) of the checks that passed at the gate's commit before to
+// `intelligence runner gate`, which does not run them again. A runner that predates it runs them all.
+const GatePassedEnv = "INTELLIGENCE_GATE_PASSED"
+
 // maxGateReviewed bounds the commits one gate run compares.
 const maxGateReviewed = 50
 
@@ -721,12 +731,12 @@ func mainHead(ctx context.Context, c *Config) (string, error) {
 }
 
 // mainGate is `intelligence runner gate --sha SHA --out DIR`: the checks at SHA, written to DIR.
-func mainGate(ctx context.Context, c *Config, sha, out string, reviewed []string) (GateResult, error) {
+func mainGate(ctx context.Context, c *Config, sha, out string, reviewed, passed []string) (GateResult, error) {
 	dir := c.checkoutDir()
 	if dir == "" {
 		return GateResult{}, errors.New("this run has no repository")
 	}
-	res, err := RunGates(ctx, c.gitEnv(), dir, sha, filepath.Join(c.Work, ".gates", sha[:12]))
+	res, err := runGates(ctx, c.gitEnv(), c.gitEnv(), dir, sha, filepath.Join(c.Work, ".gates", sha[:12]), passed)
 	if err != nil {
 		return res, err
 	}

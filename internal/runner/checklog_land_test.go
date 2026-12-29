@@ -306,7 +306,7 @@ func TestCheckLogsOneAfterTheOther(t *testing.T) {
 			news = append(news, string(b))
 		}
 	}
-	if want := []string{"first said this\n", "second said this\n", "first said this\n", "second said this\n"}; strings.Join(news, "|") != strings.Join(want, "|") {
+	if want := []string{"first said this\n", "second said this\n", "second said this\n"}; /* the first passed: not run again */ strings.Join(news, "|") != strings.Join(want, "|") {
 		t.Errorf("the new logs, oldest first: %q, want %q", news, want)
 	}
 	if strings.Join(said, "|") != "second said this\n|second said this\n" {

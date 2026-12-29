@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -238,7 +239,7 @@ test "$1" != test || test -z "$FAIL_SUITE"
 	if err != nil || !land.Tested {
 		t.Fatalf("land: %+v %v", land, err)
 	}
-	want := "preflight\nlint-go\ntest\npreflight\nlint-go\npreflight\nlint-go\ntest\npreflight\npreflight\n"
+	want := "preflight\nlint-go\ntest\npreflight\npreflight\ntest\npreflight\npreflight\n" // lint passed once on these files
 	if got, err := os.ReadFile(log); err != nil || string(got) != want {
 		t.Fatalf("ran %q, want %q (%v)", got, want, err)
 	}
@@ -412,6 +413,55 @@ func TestCheckWorktreeRecordsOnlyAWholePass(t *testing.T) {
 			g.wantNoRecord()
 		})
 	}
+}
+
+// After one check failed, only that one runs again on the same files: each pass is kept by itself. On other
+// files, or after a run whose checkout changed, all of them run.
+func TestCheckWorktreeRunsOnlyWhatDidNotPass(t *testing.T) {
+	t.Parallel()
+	const tally = `echo %s >> "$(git rev-parse --git-dir)/ran"`
+	run := func(name, then string) string { return fmt.Sprintf(tally, name) + then }
+	const broken = ` && test ! -e "$(git rev-parse --git-dir)/broken"`
+	gates := "checks:\n" +
+		"  - {name: lint, run: '" + run("lint", "") + "'}\n" +
+		"  - {name: extra, run: '" + run("extra", "; exit 1") + "', required: false}\n" +
+		"  - {name: suite, run: '" + run("suite", broken) + "', heavy: true}\n"
+	g := newLandRig(t, gates)
+	approved := g.commit(g.clone, "ours", map[string]string{"ours.txt": "ours\n"})
+	mark := filepath.Join(g.clone, ".git", "broken")
+	if err := os.WriteFile(mark, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(passes bool, wantRan string) LandCheck {
+		t.Helper()
+		_ = os.Remove(filepath.Join(g.clone, ".git", "ran"))
+		c, err := CheckWorktree(t.Context(), g.env(), g.clone, "", io.Discard)
+		if err != nil || c.Tested != passes {
+			t.Fatalf("checks: %+v %v", c, err)
+		}
+		b, _ := os.ReadFile(filepath.Join(g.clone, ".git", "ran"))
+		if got := strings.Join(strings.Fields(string(b)), " "); got != wantRan {
+			t.Fatalf("ran %q, want %q", got, wantRan)
+		}
+		return c
+	}
+	check(false, "lint extra suite")
+	g.wantNoRecord()
+	check(false, "extra suite") // the pass stands while the other still fails
+	if err := os.Remove(mark); err != nil {
+		t.Fatal(err)
+	}
+	if c := check(true, "extra suite"); !strings.Contains(c.Checks, "not run again") || !strings.Contains(c.Checks, "run now: ") {
+		t.Errorf("it says %q", c.Checks)
+	}
+	if c := check(true, ""); !strings.HasPrefix(c.Checks, "a recorded pass") {
+		t.Errorf("with every pass recorded it says %q", c.Checks)
+	}
+	if c, err := g.worktree(approved); err != nil || !c.Tested {
+		t.Fatalf("land does not take the pass: %+v %v", c, err)
+	}
+	g.commit(g.clone, "more", map[string]string{"ours.txt": "more\n"})
+	check(true, "lint extra suite")
 }
 
 // A land's own run that fails records nothing either, and is a reason to go back to the sign-off.

@@ -468,7 +468,7 @@ func TestAGateNeedsNoBaseBranchForACommitWithoutASetup(t *testing.T) {
 		t.Fatalf("the gate: %+v", res)
 	}
 	with := g.commit(t, map[string]string{EnvironmentFile: "version: 1\n"})
-	if res, err := g.m.Gate(t.Context(), startRun, ownCmd2, with, nil); err == nil {
+	if res, err := g.m.Gate(t.Context(), startRun, ownCmd2, with, nil, nil); err == nil {
 		t.Errorf("a commit with the file, and nothing to compare it with: %+v", res)
 	}
 }

@@ -151,6 +151,38 @@ func TestRunGatesChecksTheCommitNotTheWorkingTree(t *testing.T) {
 	}
 }
 
+// A gate that runs again at the same commit runs only what did not pass there before, and a public check,
+// which reads the range to be pushed. A check whose command changed is another check.
+func TestGateRunsAgainOnlyWhatDidNotPass(t *testing.T) {
+	t.Parallel()
+	ran := filepath.Join(t.TempDir(), "ran")
+	say := func(name, then string) string { return "echo " + name + " >> " + ran + then }
+	dir, head := gateRepo(t, map[string]string{
+		".intelligence/gates.yaml": "checks:\n" +
+			"  - {name: public, run: '" + say("public", "") + "', public: true}\n" +
+			"  - {name: lint, run: '" + say("lint", "") + "'}\n" +
+			"  - {name: suite, run: '" + say("suite", "") + "', heavy: true}\n",
+	})
+	env := gateEnv(t)
+	res, err := runGates(t.Context(), env, env, dir, head, filepath.Join(t.TempDir(), "scratch"),
+		[]string{say("public", ""), say("lint", ""), say("suite", "; exit 0")})
+	if err != nil || !res.Passed() || len(res.Checks) != 3 {
+		t.Fatalf("gate = %+v %v", res, err)
+	}
+	if b, _ := os.ReadFile(ran); string(b) != "public\nsuite\n" {
+		t.Errorf("ran %q, want the public check and the suite", b)
+	}
+	if c := res.Checks[1]; c.Name != "lint" || c.Result != GatePass || !strings.Contains(c.Output, "did not run again") {
+		t.Errorf("lint = %+v", c)
+	}
+	if got := gatePassed(func(string) string { return `["a b","c"]` }); len(got) != 2 || got[0] != "a b" {
+		t.Errorf("read %q", got)
+	}
+	if got := gatePassed(func(string) string { return "not a list" }); got != nil {
+		t.Errorf("read %q from what is no list", got)
+	}
+}
+
 // Heavy checks run after the others, so a quick failure comes back first; an optional check's
 // failure does not fail the result, and a check over its timeout is stopped.
 func TestRunGatesOrderOptionalAndTimeout(t *testing.T) {

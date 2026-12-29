@@ -47,7 +47,7 @@ type RunContainers interface {
 	Remove(ctx context.Context, runID string, collect bool) (runner.RemoveResult, error)
 	RemoveCommand(ctx context.Context, req runner.RemoveRequest) (runner.RemoveResult, error)
 	// Gate runs the run's declared checks at sha, tracked under cmdID.
-	Gate(ctx context.Context, runID, cmdID, sha string, reviewed []string) (runner.GateResult, error)
+	Gate(ctx context.Context, runID, cmdID, sha string, reviewed, passed []string) (runner.GateResult, error)
 	// Land lands q.Sha, rechecking unless its rebased tree is q.Attested's, at most once per
 	// request (runner.LandReceipt).
 	Land(ctx context.Context, q runner.LandRequest) (runner.LandResult, error)
@@ -139,6 +139,8 @@ type RunContainerGateArgs struct {
 	// Reviewed is the run's other commits its gates reviewed or its sign-offs decided on: the
 	// result says which of them Sha is an ordinary rebase of.
 	Reviewed []string `json:"reviewed,omitempty"`
+	// Passed is the commands of the checks that passed at Sha before, which don't run again there.
+	Passed []string `json:"passed,omitempty"`
 }
 
 // RunContainerLandArgs lands the run's commit Sha under land request RequestID; Attested is a
@@ -340,7 +342,7 @@ func executeRunContainer(ctx context.Context, rc RunContainers, cmd Command, par
 			return CommandResult{}, errors.New("run_container_gate needs a valid command id")
 		}
 		var r runner.GateResult
-		r, err = rc.Gate(ctx, a.RunID, cmd.ID, a.Sha, a.Reviewed)
+		r, err = rc.Gate(ctx, a.RunID, cmd.ID, a.Sha, a.Reviewed, a.Passed)
 		if err != nil {
 			return CommandResult{}, err
 		}

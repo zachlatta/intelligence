@@ -1155,7 +1155,9 @@ verdicts (V1), below).
   not moving the run, until the latest checks at the HEAD all pass (required ones) and the latest
   review for the step there passes. While checks run it says so; a failure lists the failed checks
   with their output's tail and sends the run back to build; `next --recheck` runs failed checks
-  again at the same commit, up to three runs per commit.
+  again at the same commit, up to three runs per commit. A check that passed at that commit in this
+  run does not run again (the command carries it in `passed`) and is recorded as passed; only the
+  public checks always run, as they read the range to push.
 
 #### Gate verdicts (V1)
 
@@ -3148,8 +3150,10 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
 - **Run the checks before the sign-off with `intelligence workflow checks`**, in the worktree with
   everything committed, in place of the suite by hand. It is `land`'s own code and record: a pass is
   kept in the checkout's git folder, so a suite that passed does not run again at the land while the
-  files stay the same, nor after a repeated review. A run that fails, is stopped or runs out of time
-  records nothing, and neither does one whose commit or tracked files changed while it ran.
+  files stay the same, nor after a repeated review. When one check fails, those that passed
+  are kept too, one by one, and the next run on the same files runs only the others. A check that
+  fails, is stopped or runs out of time records nothing, and neither does a run whose commit or
+  tracked files changed while it ran.
   Every step of a V1 workflow up to and including its land step tells whoever runs the tests to run
   them so (`LandChecksRule`, added to the step's message, so saved workflows have it too): the build,
   each gate (Up to date with main too), the sign-off and the land. A V2 run's steps do not, and

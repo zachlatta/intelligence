@@ -1268,8 +1268,9 @@ var ErrNoCheckout = errors.New("this run has no repository to check")
 // not hold the run's lock: checks may take most of an hour, and moves and checkpoints go on
 // meanwhile.
 // reviewed is the run's commits its gates reviewed or its sign-offs decided on, which the result
-// says Head is an ordinary rebase of (GateResult.RebaseOf).
-func (m *Manager) Gate(ctx context.Context, runID, cmdID, sha string, reviewed []string) (GateResult, error) {
+// says Head is an ordinary rebase of (GateResult.RebaseOf). passed is the commands of the checks that
+// passed at sha before: they don't run again, but for a public one and those of a commit with a setup of its own.
+func (m *Manager) Gate(ctx context.Context, runID, cmdID, sha string, reviewed, passed []string) (GateResult, error) {
 	if !ValidCommandID(cmdID) {
 		return GateResult{}, fmt.Errorf("%q is not a valid command id", cmdID)
 	}
@@ -1299,6 +1300,13 @@ func (m *Manager) Gate(ctx context.Context, runID, cmdID, sha string, reviewed [
 	var vars []string
 	if len(ok) > 0 {
 		vars = append(vars, GateReviewedEnv+"="+strings.Join(ok, ","))
+	}
+	if len(passed) > 0 {
+		b, err := json.Marshal(passed)
+		if err != nil {
+			return GateResult{}, err
+		}
+		vars = append(vars, GatePassedEnv+"="+string(b))
 	}
 	res, out, cleanup, err := m.runTrackedAttempt(ctx, r, attemptKindGate, cmdID, sha, vars, argv)
 	if err != nil {

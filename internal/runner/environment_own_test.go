@@ -36,7 +36,7 @@ func needsOwn(value string) string {
 
 func (g *tryRig) gate(t *testing.T, command, sha string) GateResult {
 	t.Helper()
-	res, err := g.m.Gate(t.Context(), startRun, command, sha, nil)
+	res, err := g.m.Gate(t.Context(), startRun, command, sha, nil, nil)
 	if err != nil {
 		t.Fatalf("the gate's checks: %v", err)
 	}
@@ -477,7 +477,7 @@ func TestTwoCheckoutsAreCheckedApart(t *testing.T) {
 	done := make(chan answer, 2)
 	for run, sha := range map[string]string{startRun: a, secondRun: b} {
 		go func() {
-			res, err := one.m.Gate(t.Context(), run, ownCmd1, sha, nil)
+			res, err := one.m.Gate(t.Context(), run, ownCmd1, sha, nil, nil)
 			done <- answer{run, res, err}
 		}()
 	}
@@ -495,7 +495,7 @@ func TestTwoCheckoutsAreCheckedApart(t *testing.T) {
 	}
 	// The first run's tried commit, in the second run's checkout too.
 	gitT(t, two.work, "fetch", "-q", one.work, a)
-	res, err := one.m.Gate(t.Context(), secondRun, ownCmd2, a, nil)
+	res, err := one.m.Gate(t.Context(), secondRun, ownCmd2, a, nil, nil)
 	if err != nil || res.Passed() || !strings.HasPrefix(res.Checks[0].Output, RunTheTryFirst) {
 		t.Errorf("another run's try counts: %+v (%v)", res, err)
 	}
@@ -580,7 +580,7 @@ func TestChecksLeftOutAreNoResult(t *testing.T) {
 				return ExecResult{Output: string(b) + "\n"}, true
 			}
 			g.eng.mu.Unlock()
-			if res, err := g.m.Gate(t.Context(), startRun, ownCmd1, sha, nil); err == nil {
+			if res, err := g.m.Gate(t.Context(), startRun, ownCmd1, sha, nil, nil); err == nil {
 				t.Errorf("the gate: %+v", res)
 			}
 			before := g.main(t)
@@ -676,7 +676,7 @@ func TestOwnChecksHaveTheRunsOneContainer(t *testing.T) {
 	gate := func(command string) <-chan error {
 		done := make(chan error, 1)
 		go func() {
-			res, err := g.m.Gate(context.Background(), startRun, command, sha, nil)
+			res, err := g.m.Gate(context.Background(), startRun, command, sha, nil, nil)
 			if err == nil && !res.Passed() {
 				err = fmt.Errorf("%+v", res)
 			}
@@ -828,7 +828,7 @@ func TestAnUnlandedSetupIsNeverASavedSetup(t *testing.T) {
 	file := "version: 1\nenv: {APP: new}\nsetup: [sh ./setup.sh]\ncheck: grep -qx cold how\n"
 	sha := run.commit(t, map[string]string{EnvironmentFile: file, GatesFile: "checks:\n  - {name: app, run: test \"$APP\" = new}\n"})
 	run.passTry(t, sha)
-	if res, err := g.m.Gate(t.Context(), first.run, ownCmd1, sha, nil); err != nil || !res.Passed() {
+	if res, err := g.m.Gate(t.Context(), first.run, ownCmd1, sha, nil, nil); err != nil || !res.Passed() {
 		t.Fatalf("the gate: %+v (%v)", res, err)
 	}
 	// The land's checks run too. It ends there: this host has no gateway to push through.

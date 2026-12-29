@@ -190,7 +190,8 @@ var ErrTestsNotRun = errors.New("the repository's tests have not run on this com
 // run every time, since they read the range that is pushed. Its tests run unless a pass of the same
 // commands is recorded for the same files: a suite that passed before the sign-off, or before a land
 // waited for a review, does not run twice. Only a run of them here that passed writes the record, in
-// dir's own git folder. approved says c is the approved commit on a base that has not moved: an approval
+// dir's own git folder. Each one's pass is kept too (checkPasses), so after one failed only that one runs
+// again. approved says c is the approved commit on a base that has not moved: an approval
 // is no pass, and land does not start a suite for it, which this machine may not be the one to run.
 // On checks, test is an explicit suite to run alongside the declared checks. On land,
 // it is the fallback for repositories without required non-public checks.
@@ -275,8 +276,28 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 		return fmt.Errorf("%w (%s), and it declares none (%s): run this command again with --test '<command>', "+
 			"the repository's normal test command as its AGENTS.md or README names it. Do not push before", ErrTestsNotRun, short(c.Head), GatesFile)
 	}
+	each := checkPasses{file: passed + "-each", at: at}
+	var stand []string
+	if before := each.read(); recorded == "" && len(before) > 0 {
+		tests = slices.DeleteFunc(tests, func(k GateCheck) bool {
+			if !slices.Contains(before, k.Run) {
+				return false
+			}
+			stand = append(stand, k.Run)
+			return true
+		})
+	}
+	if len(stand) > 0 {
+		recorded = "a recorded pass, not run again: " + strings.Join(stand, ", ") + " passed"
+		_, _ = fmt.Fprintf(progress, "Passed on these files before, not run again: %s\n", strings.Join(stand, ", "))
+	}
 	checks := append(slices.Clone(public), tests...)
 	if len(checks) == 0 {
+		if len(stand) > 0 { // each passed by itself, so all did
+			if err := writeFileAtomic(passed, []byte(at+ran), 0o600); err != nil {
+				return err
+			}
+		}
 		c.Tested, c.Checks = true, recorded
 		return nil
 	}
@@ -291,20 +312,31 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 		}
 		return ctx.Err()
 	}
+	// An edit or commit made while they ran was tested in part.
+	now, err := git(ctx, env, dir, "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	st, err := git(ctx, env, dir, "status", "--porcelain", "--untracked-files=no")
+	if err != nil {
+		return err
+	}
+	changed := now != c.Head || st != ""
+	if ok && changed {
+		return fmt.Errorf("%w: the checkout changed while they ran on %s, so their pass is not recorded. It is at %s now\n%s", ErrTestsNotRun, short(c.Head), short(now), lastLines(st, 20))
+	}
+	if !changed && len(tests) > 0 {
+		for _, o := range out {
+			if o.Result == GatePass && slices.ContainsFunc(tests, func(k GateCheck) bool { return k.Name == o.Name && k.Run == o.Run }) {
+				stand = append(stand, o.Run)
+			}
+		}
+		if err := each.write(stand); err != nil {
+			return err
+		}
+	}
 	if ok {
-		// An edit or commit made while they ran was tested in part.
-		now, err := git(ctx, env, dir, "rev-parse", "HEAD")
-		if err != nil {
-			return err
-		}
-		st, err := git(ctx, env, dir, "status", "--porcelain", "--untracked-files=no")
-		if err != nil {
-			return err
-		}
-		if now != c.Head || st != "" {
-			return fmt.Errorf("%w: the checkout changed while they ran on %s, so their pass is not recorded. It is at %s now\n%s", ErrTestsNotRun, short(c.Head), short(now), lastLines(st, 20))
-		}
-		if len(tests) > 0 {
+		if len(tests) > 0 || len(stand) > 0 {
 			if err := writeFileAtomic(passed, []byte(at+ran), 0o600); err != nil {
 				return err
 			}
@@ -326,6 +358,26 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 		}
 	}
 	return nil
+}
+
+// checkPasses is the record of which checks passed on the files that at names, one command a line below it.
+type checkPasses struct{ file, at string }
+
+// read are the commands that passed on these files, none when the record is of others.
+func (p checkPasses) read() []string {
+	b, err := os.ReadFile(p.file)
+	if err != nil {
+		return nil
+	}
+	runs, ok := strings.CutPrefix(string(b), p.at)
+	if !ok {
+		return nil
+	}
+	return strings.Split(runs, "\n")
+}
+
+func (p checkPasses) write(runs []string) error {
+	return writeFileAtomic(p.file, []byte(p.at+strings.Join(runs, "\n")), 0o600)
 }
 
 // runLoggedChecks runs checks in dir as runCheckList does, each one's whole output kept in a log in

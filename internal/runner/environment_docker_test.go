@@ -529,7 +529,7 @@ true
 	}
 	first, second := containers[runs[0]], containers[runs[1]]
 	head := dockerT(t, "exec", "--user", fmt.Sprint(os.Getuid()), "--workdir", "/work/app", first, "git", "rev-parse", "HEAD")
-	if g, err := m.Gate(t.Context(), runs[0], "env-gate-1", head, nil); err != nil || !g.Passed() || len(g.Checks) != 1 {
+	if g, err := m.Gate(t.Context(), runs[0], "env-gate-1", head, nil, nil); err != nil || !g.Passed() || len(g.Checks) != 1 {
 		t.Fatalf("a gate's check on its scratch checkout: %+v (%v)", g, err)
 	}
 
@@ -845,13 +845,13 @@ func TestOwnChecksOnDocker(t *testing.T) {
 	gitT(t, work, "add", "-A")
 	gitT(t, work, "commit", "-q", "-m", "a first setup")
 	sha := gitT(t, work, "rev-parse", "HEAD")
-	if g, err := rig.m.Gate(t.Context(), id, "own-gate-1", sha, nil); err != nil || g.Passed() || !strings.HasPrefix(g.Checks[0].Output, RunTheTryFirst) {
+	if g, err := rig.m.Gate(t.Context(), id, "own-gate-1", sha, nil, nil); err != nil || g.Passed() || !strings.HasPrefix(g.Checks[0].Output, RunTheTryFirst) {
 		t.Fatalf("untried: %+v (%v)", g, err)
 	}
 	if out, err := exec.Command("docker", "exec", "--user", fmt.Sprint(os.Getuid()), "--workdir", "/work/app", res.Container, "intelligence", "environment", "try").CombinedOutput(); err != nil {
 		t.Fatalf("the try: %v\n%s", err, out)
 	}
-	if g, err := rig.m.Gate(t.Context(), id, "own-gate-2", sha, nil); err != nil || !g.Passed() || len(g.Checks) != 2 {
+	if g, err := rig.m.Gate(t.Context(), id, "own-gate-2", sha, nil, nil); err != nil || !g.Passed() || len(g.Checks) != 2 {
 		t.Fatalf("the gate: %+v (%v)", g, err)
 	}
 	gen := 0

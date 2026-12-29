@@ -152,7 +152,8 @@ func latestGateRun(ctx context.Context, tx pgx.Tx, runID, sha string) (*gateRun,
 }
 
 // queueGate queues the run's checks at sha on its host, for step, asking which of the run's other
-// reviewed and signed-off commits sha is an ordinary rebase of.
+// reviewed and signed-off commits sha is an ordinary rebase of, and naming the checks that passed at sha
+// before, which don't run again.
 func (e *Engine) queueGate(ctx context.Context, tx pgx.Tx, r run, sha string, step int) error {
 	rows, err := tx.Query(ctx, `SELECT sha FROM (
 			SELECT sha, max(created_at) AS at FROM gate_attestations WHERE run_id = $1 AND kind = 'review' AND sha <> $2 GROUP BY sha
@@ -166,7 +167,19 @@ func (e *Engine) queueGate(ctx context.Context, tx pgx.Tx, r run, sha string, st
 	if err != nil {
 		return err
 	}
-	args, err := json.Marshal(hostclient.RunContainerGateArgs{RunID: r.ID, Sha: sha, Step: step, Reviewed: reviewed})
+	rows, err = tx.Query(ctx, `SELECT command FROM (
+			SELECT DISTINCT ON (command) command, result FROM gate_attestations
+			WHERE run_id = $1 AND sha = $2 AND kind = 'check' AND result <> 'skipped' AND command <> ''
+			ORDER BY command, created_at DESC, id DESC) c
+		WHERE result = 'pass' ORDER BY command`, r.ID, sha)
+	if err != nil {
+		return err
+	}
+	passed, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	args, err := json.Marshal(hostclient.RunContainerGateArgs{RunID: r.ID, Sha: sha, Step: step, Reviewed: reviewed, Passed: passed})
 	if err != nil {
 		return err
 	}

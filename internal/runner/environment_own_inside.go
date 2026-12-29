@@ -278,7 +278,7 @@ func mainOwnChecks(ctx context.Context, c *Config, sha, base, packs, kind string
 	}
 	scratch := filepath.Join(dir, "scratch")
 	if kind == ownGate {
-		g, err := runGates(ctx, env, checkEnv, repo, sha, scratch)
+		g, err := runGates(ctx, env, checkEnv, repo, sha, scratch, nil)
 		res.Checks = g.Checks
 		return res, err
 	}
