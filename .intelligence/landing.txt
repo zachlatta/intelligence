@@ -19,7 +19,9 @@ uncounted internal/whatsnew/
 # internal/web/dist/ is git-ignored and built on demand; kept here so older branches carrying
 # committed bundles still rebase cleanly.
 built internal/web/dist/
-#!build make build-web
+# Written from the Go structs, and checked by TestAPITypesGen.
+built internal/web/ts/api/types.gen.ts
+#!build make build-generated
 
 # Agents, hosts, the gateway and logins: a failure here stops every bot and run.
 risk internal/paseo/

@@ -3018,16 +3018,16 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
 
 - **The risk list** is `.intelligence/landing.txt`, its one copy, read from the base branch's commit.
   `risk` lines name the files where a failure stops every bot and run; `uncounted` (README, What's
-  New) and `built` (`internal/web/dist/`) lines name files that do not count as the run's. A risk list
-  file changed on the base branch matters only when the run changes one too. A comment has its own
-  line: a word that starts with `#` after a path is refused, with the line's number, and a list that
+  New) and `built` (`internal/web/dist/`, and the API types in `internal/web/ts/api/types.gen.ts`)
+  lines name files that do not count as the run's. A risk list file changed on the base branch
+  matters only when the run changes one too. A comment has its own line: a word that starts with `#` after a path is refused, with the line's number, and a list that
   does not parse stops every land in its repository.
 - **Built files** (`internal/runner/rebuild.go`, V1 and V2). Two runs that change different scripts
-  conflict in the bundles made of them, which nobody can merge by hand. When a rebase stops only on
-  files the list calls `built`, `land` takes the base branch's copy of them and goes on. Once every
-  commit is on, it runs the list's `#!build` command (`make build-web`, with the pinned Bun) and puts
-  what that writes into the run's own last commit. The command runs for every run that changes a
-  built file, conflict or not, so an edit made there by hand is replaced by what the build makes; a
+  conflict in the bundles made of them, which nobody can merge by hand, and two that change Go
+  structs in the API types. When a rebase stops only on files the list calls `built`, `land` takes
+  the base branch's copy of them and goes on. Once every commit is on, it runs the list's `#!build` command (`make build-generated`: the API types from the
+  Go structs, then the bundles, with the pinned Bun) and puts what that writes into the
+  run's own last commit. The command runs for every run that changes a built file, conflict or not, so an edit made there by hand is replaced by what the build makes; a
   run that changes none does not need the tool. A conflict in any other file stops the land as
   before, and names every file.
   - The list and the command are the base branch's, so a run that changes either lands under the old
@@ -3037,6 +3037,9 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
     nothing lands, and `land` says why. V1 leaves the checkout as it was and decides nothing about the
     sign-off; a V2 land ends `checks_failed` with the build's output.
   - A repository with `built` lines and no `#!build` line stops on their conflicts.
+  - The command has 10 minutes. `make build-generated` compiles the `internal/web` tests: seconds with
+    a Go cache the tests filled, 5 to 6 minutes on one CPU with an empty one.
+  - A release train's container builds before its checks, in the environment they have.
   - `runner.RebaseCommits` does it for a base and a list of commits, so several changes can go on in
     a row, each on the last one's result (`ListAt` then names the base branch's own commit).
   - The line starts with `#` because a host or container that still runs an older version refuses

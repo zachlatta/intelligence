@@ -198,11 +198,20 @@ func TestThisRepositorysBuildCommand(t *testing.T) {
 		return string(b)
 	}
 	l, err := ParseLandList([]byte(read(LandListFile)))
-	if err != nil || l.Build != "make build-web" {
+	if err != nil || l.Build != "make build-generated" {
 		t.Fatalf("build command %q, %v", l.Build, err)
 	}
 	if !regexp.MustCompile(`(?m)^build-web: node_modules/\.installed$`).MatchString(read("Makefile")) {
 		t.Error("make build-web does not install what it needs (node_modules/.installed)")
+	}
+	// The types first, since the bundles are made of them; and before both, the bundles internal/web embeds.
+	for _, rule := range []string{`(?m)^build-generated: gen-web-types\n\t@\$\(MAKE\) --no-print-directory build-web$`, `(?m)^gen-web-types: \$\(WEB_DIST\)$`} {
+		if !regexp.MustCompile(rule).MatchString(read("Makefile")) {
+			t.Errorf("the Makefile has no rule %s", rule)
+		}
+	}
+	if !l.built("internal/web/ts/api/types.gen.ts") || l.built("internal/web/ts/api/client.ts") {
+		t.Error("of the browser's API files, the generated types alone are built")
 	}
 	for _, line := range strings.Split(read(LandListFile), "\n") {
 		if strings.Contains(line, l.Build) && !strings.HasPrefix(line, "#") {

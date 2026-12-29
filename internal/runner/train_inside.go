@@ -79,10 +79,15 @@ type TrainPushOutput struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
-// containerTrainIsolation runs rebuild checks directly inside the fenced V2 container.
-type containerTrainIsolation struct{}
+// containerTrainIsolation runs a rebuild of generated files directly inside the fenced V2 container,
+// with the environment the train's checks have there: a build needs the container's tools and home, and
+// its way out to fetch what it lacks, none of which the bare environment of a host's release has.
+type containerTrainIsolation struct{ env []string }
 
-func (containerTrainIsolation) Run(ctx context.Context, before func(context.Context) error, dir string, env []string, check GateCheck) (GateOutcome, error) {
+func (i *containerTrainIsolation) Run(ctx context.Context, before func(context.Context) error, dir string, env []string, check GateCheck) (GateOutcome, error) {
+	if i.env != nil {
+		env = i.env
+	}
 	if before != nil {
 		if err := before(ctx); err != nil {
 			return GateOutcome{}, err
@@ -280,6 +285,12 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 		return TrainPrepareOutput{Outcome: TrainOutcomeNotRun, Detail: err.Error()}, nil
 	}
 
+	proxyAddr, stopProxy, err := serveTrainEgress(baseCleanEnv, in.GatewayPath)
+	if err != nil {
+		return TrainPrepareOutput{Outcome: TrainOutcomeNotRun, Detail: Redact(err.Error())}, nil
+	}
+	defer stopProxy()
+	iso := &containerTrainIsolation{}
 	var policyErr error
 	var baseSHA string
 	fetchFn := func(ctx context.Context, repo, dst string) error {
@@ -300,6 +311,11 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 			policyErr = perr
 			return perr
 		}
+		buildEnv, eerr := readTrainEnvironmentAt(ctx, baseCleanEnv, repo, sha)
+		if eerr != nil {
+			return fmt.Errorf("reading %s: %w", EnvironmentFile, eerr)
+		}
+		iso.env = containerTrainExecEnv(baseCleanEnv, buildEnv, proxyAddr)
 		return nil
 	}
 
@@ -308,7 +324,6 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 		Branch: in.Branch,
 		Items:  planItems,
 	}
-	iso := containerTrainIsolation{}
 	rebaseFn := func(ctx context.Context, env []string, dir, head, onto string) (RebaseResult, error) {
 		if _, err := git(ctx, env, dir, "checkout", "-q", "--detach", "--force", head); err != nil {
 			return RebaseResult{}, err

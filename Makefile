@@ -1,5 +1,5 @@
 .PHONY: build test-static test-host test-affected lint-tests preflight-bundle
-.PHONY: test test-suite test-checks test-go test-full test-pkg test-line whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
+.PHONY: test test-suite test-checks test-go test-full test-pkg test-line whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web build-generated check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
@@ -199,7 +199,11 @@ typecheck: node_modules/.installed
 typecheck-baseline: node_modules/.installed
 	$(BUN) scripts/typecheck.mjs --update
 
+# Every file made from others: the API types, made of Go structs, then the bundles, made of the types.
 # A land runs it in a scratch checkout with nothing installed (.intelligence/landing.txt).
+build-generated: gen-web-types
+	@$(MAKE) --no-print-directory build-web
+
 build-web: node_modules/.installed
 	$(BUN) scripts/build-web.mjs
 	@touch internal/web/dist/.built
@@ -207,8 +211,10 @@ build-web: node_modules/.installed
 check-web-dist: node_modules/.installed
 	$(BUN) scripts/build-web.mjs --check
 
-gen-web-types:
-	go test ./internal/web -run '^TestAPITypesGen$$' -update-api-types
+# internal/web embeds the bundles, so it does not compile before they are there. The suite's
+# flags, so a land's new checkout uses what another compiled.
+gen-web-types: $(WEB_DIST)
+	go test $(GO_TEST_FLAGS) ./internal/web -run '^TestAPITypesGen$$' -update-api-types
 
 TEST_WEB_WORKERS := $(shell if [ "$(NPROC)" -lt 4 ]; then echo "$(NPROC)"; else echo 4; fi)
 test-web: node_modules/.installed
