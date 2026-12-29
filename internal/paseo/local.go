@@ -2,7 +2,9 @@ package paseo
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -147,12 +149,15 @@ func LocalTarget(home, clientID string) (Target, error) {
 }
 
 // CreationKey is the idempotency key a workspace was created with, from the receipt the daemon
-// keeps in home/creations (the same directory as LocalTarget's). The daemon writes the receipt and
-// its claim on the workspace id before the workspace exists, so a workspace with no receipt never
-// gets one: it was made before the daemon kept receipts, or opened rather than created. That is
-// "" with no error.
+// keeps in home (the same directory as LocalTarget's): in creations/, and since Paseo 0.23 in
+// paseo.db. The daemon writes the receipt and its claim on the workspace id before the workspace
+// exists, so a workspace with no receipt never gets one: it was made before the daemon kept
+// receipts, or opened rather than created, or the daemon has dropped its receipt (some time after
+// it finished). That is "" with no error.
+//
+// The files are looked at first, as a key never changes and Paseo renames them only after paseo.db
+// has them: a move between the two looks loses nothing.
 func CreationKey(home, workspaceID string) (string, error) {
-	dir := filepath.Join(home, "creations")
 	var id bytes.Buffer
 	enc := json.NewEncoder(&id) // as the daemon's JSON.stringify: no HTML escaping
 	enc.SetEscapeHTML(false)
@@ -160,30 +165,80 @@ func CreationKey(home, workspaceID string) (string, error) {
 		return "", err
 	}
 	sum := sha256.Sum256(bytes.TrimSuffix(id.Bytes(), []byte("\n")))
-	identity, err := os.ReadFile(filepath.Join(dir, hex.EncodeToString(sum[:])+".claim"))
-	if errors.Is(err, fs.ErrNotExist) {
+	claim := hex.EncodeToString(sum[:])
+	receipt, fileErr := creationReceiptFile(filepath.Join(home, "creations"), claim)
+	if fileErr != nil && !errors.Is(fileErr, fs.ErrNotExist) {
+		return "", fmt.Errorf("workspace %s: %w", workspaceID, fileErr)
+	}
+	if receipt == nil {
+		var err error
+		if receipt, err = creationReceiptRow(home, claim); err != nil {
+			return "", fmt.Errorf("workspace %s: its creation receipt: %w", workspaceID, err)
+		}
+	}
+	if receipt == nil {
+		if fileErr != nil {
+			return "", fmt.Errorf("workspace %s: %w", workspaceID, fileErr)
+		}
 		return "", nil
 	}
+	var snapshot struct {
+		IdempotencyKey string `json:"idempotencyKey"`
+	}
+	if err := json.Unmarshal(receipt, &snapshot); err != nil {
+		return "", fmt.Errorf("workspace %s: its creation receipt: %w", workspaceID, err)
+	}
+	return snapshot.IdempotencyKey, nil
+}
+
+// creationReceiptFile is the snapshot in the receipt that holds claim in dir, or nil with no
+// error when nothing claims it.
+func creationReceiptFile(dir, claim string) ([]byte, error) {
+	identity, err := os.ReadFile(filepath.Join(dir, claim+".claim"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	name := strings.TrimSpace(string(identity))
 	if name == "" || strings.ContainsAny(name, `/\.`) {
-		return "", fmt.Errorf("workspace %s: a bad creation claim", workspaceID)
+		return nil, errors.New("a bad creation claim")
 	}
 	b, err := os.ReadFile(filepath.Join(dir, name+".json"))
 	if err != nil {
-		return "", fmt.Errorf("workspace %s: its creation receipt: %w", workspaceID, err)
+		return nil, fmt.Errorf("its creation receipt: %w", err)
 	}
 	var receipt struct {
-		Snapshot struct {
-			IdempotencyKey string `json:"idempotencyKey"`
-		} `json:"snapshot"`
+		Snapshot json.RawMessage `json:"snapshot"`
 	}
 	if err := json.Unmarshal(b, &receipt); err != nil {
-		return "", fmt.Errorf("workspace %s: its creation receipt: %w", workspaceID, err)
+		return nil, fmt.Errorf("its creation receipt: %w", err)
 	}
-	return receipt.Snapshot.IdempotencyKey, nil
+	if receipt.Snapshot == nil {
+		return []byte("{}"), nil
+	}
+	return receipt.Snapshot, nil
+}
+
+// creationReceiptRow is creationReceiptFile from paseo.db: nil with no error also when Paseo has
+// not moved its receipts there.
+func creationReceiptRow(home, claim string) ([]byte, error) {
+	var snapshot []byte
+	_, err := readDatabase(home, func(ctx context.Context, db *sql.DB) error {
+		snapshot = nil
+		moved, err := storeMoved(ctx, db, "creation_store_meta")
+		if err != nil || !moved {
+			return err
+		}
+		err = db.QueryRowContext(ctx, `SELECT r.snapshot_json FROM creation_claims c
+			JOIN creation_receipts r ON r.identity = c.identity WHERE c.claim_hash = ?`, claim).Scan(&snapshot)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
+	return snapshot, err
 }
 
 // CreatedInApp reports whether a creation's idempotency key is one the Paseo app (desktop, web or

@@ -203,7 +203,8 @@ The hierarchy is hosts > workspaces > agents:
   branch, diff, directory and `tags`. `listed = false` is a
   workspace Paseo no longer lists (archived or background) that still has an agent in it. Tags say
   where a workspace came from: `Paseo GUI` is one made in the Paseo app (desktop, web or mobile).
-  The host reads it from the daemon's creation receipt (`~/.paseo/creations`): the app keys each
+  The host reads it from the daemon's creation receipt (`~/.paseo/creations`, or
+  `~/.paseo/paseo.db` since Paseo 0.23): the app keys each
   creation `draft_…`, the CLI, MCP tools and Intelligence's commands do not. A workspace with no
   receipt (made before the daemon kept them, or opened rather than created) has no tag.
 - `agents`: every unarchived agent, in its workspace (`host`, `workspace_id`), with its model,

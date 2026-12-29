@@ -1,6 +1,8 @@
 package paseo
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,8 +35,14 @@ func (r Reconciled) Changed() bool { return r.Added+r.Updated > 0 }
 // record's. Nothing is removed, workspaces.json is never written, and the v2 file is copied aside
 // before it is replaced. With no v2 file there is nothing to do: 0.22 migrates workspaces.json
 // itself. With check, it only reports, and runs beside a live daemon.
+//
+// Paseo 0.23 moves the registry into paseo.db and reads neither file again, so on such a home this
+// is ErrWorkspacesMoved, with check too: a change to the files would never be seen.
 func ReconcileWorkspaces(home string, check bool) (Reconciled, error) {
 	var out Reconciled
+	if err := checkRegistryInFiles(home); err != nil {
+		return out, err
+	}
 	dir := filepath.Join(home, "projects")
 	v2Path, legacyPath := filepath.Join(dir, "workspaces.v2.json"), filepath.Join(dir, "workspaces.json")
 	v2, v2Mode, err := readWorkspaceRecords(v2Path)
@@ -88,6 +96,35 @@ func ReconcileWorkspaces(home string, check bool) (Reconciled, error) {
 	}
 	out.Wrote = true
 	return out, nil
+}
+
+// ErrWorkspacesMoved: this Paseo home keeps its workspaces in paseo.db.
+var ErrWorkspacesMoved = errors.New("this home's workspaces are in paseo.db: Paseo 0.23 or later moved them there and no longer reads " +
+	"workspaces.v2.json or workspaces.json, so there is nothing to reconcile and nothing was changed; " +
+	"an older Paseo sees its workspaces again only from a copy of the home made before the move")
+
+// checkRegistryInFiles refuses a home whose workspace registry Paseo has moved into paseo.db, or
+// whose database cannot be read to tell. The marker file Paseo leaves beside the renamed files
+// counts too: with it and another paseo.db, 0.23 refuses to start rather than read the files.
+func checkRegistryInFiles(home string) error {
+	marker := filepath.Join(home, "projects", "workspaces.v2.json.sqlite-migrated")
+	if _, err := os.Lstat(marker); err == nil {
+		return ErrWorkspacesMoved
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	moved := false
+	_, err := readDatabase(home, func(ctx context.Context, db *sql.DB) (err error) {
+		moved, err = storeMoved(ctx, db, "workspace_registry_meta")
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("cannot tell whether Paseo has moved its workspaces into its database: %w", err)
+	}
+	if moved {
+		return ErrWorkspacesMoved
+	}
+	return nil
 }
 
 // readWorkspaceRecords reads a registry file and its permissions: nil with no error when there is
