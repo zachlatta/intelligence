@@ -13,8 +13,8 @@ import (
 // A demo may skip because its DEMO_CHROME setting is unset.
 var browserDependency = regexp.MustCompile(`(?i)uv not available|playwright|\bchrom(e|ium)\b`)
 
-// Require an actual browser driver in each package and account for all
-// seven real-Docker tests. Package success alone includes skipped tests.
+// Require an actual browser driver in each package and account for every
+// real-Docker test (dockerTests). Package success alone includes skipped tests.
 func (c command) verify(in io.Reader, out io.Writer) error {
 	required := map[string]bool{}
 	switch c.pkg {

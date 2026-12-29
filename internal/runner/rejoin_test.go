@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -689,5 +690,110 @@ func TestAHostClientDoesNotRejoinItsOwnStart(t *testing.T) {
 	}
 	if eng.containers() != 2 || rig.lines("setups") != 2 {
 		t.Errorf("%d containers, %d setups", eng.containers(), rig.lines("setups"))
+	}
+}
+
+// silent makes the server take the takeover's first question and never answer it. asked is closed once it has it.
+func (rig *startRig) silent() (asked chan struct{}) {
+	asked = make(chan struct{})
+	var once atomic.Bool
+	rig.m.api.client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(r.URL.Path, "/heartbeat") {
+			return http.DefaultTransport.RoundTrip(r)
+		}
+		if !once.Swap(true) {
+			close(asked)
+		}
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+	return asked
+}
+
+// A removal does not wait for a server that never answers the takeover: it ends the asking, then the run. One of an
+// older generation leaves the takeover be.
+func TestARemovalDoesNotWaitForATakeover(t *testing.T) {
+	t.Parallel()
+	gen := 1
+	for name, remove := range map[string]func(context.Context, *Manager) error{
+		"a removal": func(ctx context.Context, m *Manager) error { _, err := m.Remove(ctx, startRun, false); return err },
+		"a removal command": func(ctx context.Context, m *Manager) error {
+			_, err := m.RemoveCommand(ctx, RemoveRequest{RunID: startRun, CommandID: "11111111-2222-4333-8444-555555555555"})
+			return err
+		},
+		"one of this generation": func(ctx context.Context, m *Manager) error {
+			g := 0
+			_, err := m.RemoveCommand(ctx, RemoveRequest{RunID: startRun, ContainerID: containerOf(0), Generation: &g, Abandoned: true})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rig, eng, spec := interrupted(t)
+			rig.replaced(t)
+			asked := rig.silent()
+			out := rig.replay(t, spec)
+			<-asked
+			done := make(chan error, 1)
+			go func() { done <- remove(t.Context(), rig.m) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("the removal waits for the takeover")
+			}
+			if got := await(t, out); got.err == nil || !strings.Contains(got.err.Error(), errRunRemoved.Error()) {
+				t.Fatalf("the start: %+v", got)
+			}
+			if left := eng.left(); len(left) != 0 || eng.containers() != 1 {
+				t.Errorf("left %v, %d containers", left, eng.containers())
+			}
+		})
+	}
+	t.Run("one of an older generation", func(t *testing.T) {
+		t.Parallel()
+		m := &Manager{}
+		m.noteAsked(startRun, gen)
+		asked := m.removalAsked(startRun)
+		m.lockForRemoval(startRun, gen-1)()
+		select {
+		case <-asked:
+			t.Fatal("it ends the newer generation's takeover")
+		default:
+		}
+		m.lockForRemoval(startRun, gen)()
+		<-asked
+	})
+}
+
+// A takeover that ends because the server never answers leaves the container and its setup alone, and the next
+// replay goes on with them, also when each answer takes its time.
+func TestATakeoverWithNoAnswerLeavesTheSetupForTheNext(t *testing.T) {
+	t.Parallel()
+	rig, eng, spec := interrupted(t)
+	rig.replaced(t)
+	rig.silent()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := rig.m.Create(ctx, spec); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the start: %v", err)
+	}
+	if on, err := eng.Running(t.Context(), containerOf(0)); err != nil || !on || rig.srv.current().Phase != PhaseSetup {
+		t.Fatalf("running %v, %v, %+v", on, err, rig.srv.current())
+	}
+	rig.m.api.client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		time.Sleep(300 * time.Millisecond)
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	out := rig.replay(t, spec)
+	rig.put(t, "go-on")
+	rig.put(t, "go-check")
+	if got := await(t, out); got.err != nil {
+		t.Fatal(got.err)
+	}
+	if eng.containers() != 1 || rig.lines("setups") != 1 || rig.lines("checks") != 1 {
+		t.Errorf("%d containers, %d setups, %d checks", eng.containers(), rig.lines("setups"), rig.lines("checks"))
 	}
 }

@@ -316,6 +316,8 @@ type Manager struct {
 	// starts serializes, per run, what a start does to the run's containers, network, directory
 	// and place in runs (all but its wait for ready) with other generations' and the removal.
 	starts map[string]*sync.Mutex
+	// removals has, for each run whose takeover (rejoin) was asked for, what its next removal closes.
+	removals map[string]chan struct{}
 	// drops has a slot for each run directory whose try is being removed (dropTry).
 	drops map[string]chan struct{}
 	// asked is the newest generation of each run whose start this host was asked for (before its
@@ -419,6 +421,33 @@ func (m *Manager) lockRun(runID string) func() {
 	m.mu.Unlock()
 	l.Lock()
 	return l.Unlock
+}
+
+// removalAsked is closed once a removal of runID waits for its lock (lockForRemoval).
+func (m *Manager) removalAsked(runID string) <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.removals == nil {
+		m.removals = map[string]chan struct{}{}
+	}
+	c := m.removals[runID]
+	if c == nil {
+		c = make(chan struct{})
+		m.removals[runID] = c
+	}
+	return c
+}
+
+// lockForRemoval is lockRun for a removal of runID, of generation gen or (-1) whichever it has. A takeover that
+// holds the lock while it waits for the server (rejoin) gives way to it, unless it is of a newer generation.
+func (m *Manager) lockForRemoval(runID string, gen int) func() {
+	m.mu.Lock()
+	if c := m.removals[runID]; c != nil && (gen < 0 || gen >= m.asked[runID]) {
+		close(c)
+		delete(m.removals, runID)
+	}
+	m.mu.Unlock()
+	return m.lockRun(runID)
 }
 
 // newerStarted is the newer generation than gen of runID that began starting on this host, if one
@@ -1425,7 +1454,7 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 	if !runIDRE.MatchString(runID) {
 		return RemoveResult{}, errors.New("a run container needs the run's id")
 	}
-	defer m.lockRun(runID)()
+	defer m.lockForRemoval(runID, -1)()
 	out, err := m.removeLocked(ctx, runID, collect, false)
 	return out.res, err
 }

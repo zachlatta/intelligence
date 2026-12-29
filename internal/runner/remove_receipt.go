@@ -377,9 +377,13 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 			return RemoveResult{}, errors.New("abandoned run_container_remove must not set collect")
 		}
 	}
+	gen := -1
+	if scoped {
+		gen = *req.Generation
+	}
 	if req.CommandID == "" {
 		if scoped {
-			defer m.lockRun(req.RunID)()
+			defer m.lockForRemoval(req.RunID, gen)()
 			out, err := m.removeAbandonedLocked(ctx, req)
 			return out.res, err
 		}
@@ -388,7 +392,7 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 	if !runIDRE.MatchString(req.CommandID) {
 		return RemoveResult{}, errors.New("run_container_remove needs a valid command id")
 	}
-	defer m.lockRun(req.RunID)()
+	defer m.lockForRemoval(req.RunID, gen)()
 
 	dir := m.removeReceiptsDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {

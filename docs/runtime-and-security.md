@@ -2042,6 +2042,7 @@ services, setup and check is done twice, and a phase already reported is not rep
   is kept in the record, which no container sees, so a setup cannot pass for finished while no client looks.
 - A setup or check that failed meanwhile fails the start, as it would have with a client there.
 - The start's time counts from when its container was made, the time without a client included.
+- A removal does not wait for a server that is slow to answer the new client: it ends the asking, then the run.
 - Only an abrupt end is gone on with. A host client that is told to stop (SIGTERM) still ends its starts.
 - Such a start does not refresh the host's saved copies. A later start does.
 

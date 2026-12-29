@@ -60,6 +60,7 @@ const rejoinTries = 5
 // m.runs. nil when there is none to go on with: the caller then starts from nothing. With an error, the
 // start is over and the caller fails it.
 func (m *Manager) rejoin(ctx context.Context, spec CreateSpec, container string) (*run, error) {
+	removal := m.removalAsked(spec.RunID) // before the lock, so that none is missed
 	defer m.lockRun(spec.RunID)()
 	if !m.firstStartHere(spec.RunID, spec.Generation) || m.removedBefore(spec.RunID, spec.Generation) {
 		return nil, nil
@@ -75,7 +76,7 @@ func (m *Manager) rejoin(ctx context.Context, spec CreateSpec, container string)
 	if r, err = m.reloadStart(r); err != nil {
 		return nil, nil
 	}
-	if err := m.stillOurs(ctx, r); err != nil {
+	if err := m.stillOurs(ctx, r, removal); err != nil {
 		if strings.HasPrefix(err.Error(), NoServiceRoom) {
 			m.noteStart(spec.RunID, spec.Generation)
 			return r, err
@@ -147,8 +148,18 @@ func (m *Manager) goesOn(ctx context.Context, r *run) bool {
 
 // stillOurs has the server confirm that the run's credential is good, which a newer generation, another host
 // or the run's end has taken away; applies the limits booked for the run; and gives the container the gateway
-// token it is to have now, for the last host client may have stopped between recording and writing it.
-func (m *Manager) stillOurs(ctx context.Context, r *run) error {
+// token it is to have now, for the last host client may have stopped between recording and writing it. A
+// removal ends the asking: it waits for the lock the caller holds.
+func (m *Manager) stillOurs(ctx context.Context, r *run, removal <-chan struct{}) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-removal:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	for wait, try := time.Second, 1; ; wait, try = 2*wait, try+1 {
 		err := m.api.heartbeat(ctx, r.st.Root, r.st.Container)
 		if err == nil {
