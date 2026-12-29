@@ -68,8 +68,8 @@ FROM postgres:18-alpine@sha256:4239b4eefbca93fc6c8acc998198c6fdccfdf74d1c05f4aeb
 RUN apk add --no-cache git jemalloc
 ENV PATH=/usr/local/go/bin:$PATH GOPATH=/go GOCACHE=/root/.cache/go-build GOTOOLCHAIN=local GOFLAGS=-mod=mod CGO_ENABLED=0 INTELLIGENCE_NO_BUN=1
 WORKDIR /src
-# CI alone passes 1/3, 2/3 and 3/3, to run the tests in three jobs (cmd/testshard; without it, each
-# runs them all). Empty runs every test.
+# CI passes "alpine" for the BusyBox and root cases (cmd/testshard).
+# Empty runs every test, as in make test-docker.
 ARG TEST_SHARD=
 # make test-docker alone passes it, on a machine whose tests get fewer CPUs (scripts/test-cpus).
 # Unset, as in production and CI, Go uses every CPU.

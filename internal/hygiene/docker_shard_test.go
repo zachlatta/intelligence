@@ -20,10 +20,9 @@ func dockerShardProblems(dockerfile, workflow string) []string {
 	check(strings.Contains(dockerfile, "\nARG TEST_SHARD=\n") && strings.Count(dockerfile, "ARG TEST_SHARD") == 1 &&
 		!strings.Contains(dockerfile, "ENV TEST_SHARD"), "the test stage does not run every test by default")
 	job := regexp.MustCompile(`(?ms)^  docker-test:\n(.*?)(?:^  \S|\z)`).FindString(workflow)
-	check(strings.Contains(job, "fail-fast: false") && strings.Contains(job, "\n        shard: [1, 2, 3]\n") &&
-		!strings.Contains(job, "exclude:") && !strings.Contains(job, "include:") &&
-		strings.Contains(job, "\n        run: docker build --target test --build-arg TEST_SHARD=${{ matrix.shard }}/3 --output type=cacheonly .\n"),
-		"CI does not run every shard of the test stage")
+	check(!strings.Contains(job, "matrix:") &&
+		strings.Contains(job, "\n        run: docker build --target test --build-arg TEST_SHARD=alpine --output type=cacheonly .\n"),
+		"CI must run the Alpine tests exactly once")
 	return problems
 }
 
@@ -84,8 +83,8 @@ func TestTheTestStageRunsEveryTestOrItsShard(t *testing.T) {
 	for name, change := range map[string][2]string{
 		"a shard by default": {"\nARG TEST_SHARD=\n", "\nARG TEST_SHARD=1/3\n"},
 		"a shard from ENV":   {"\nARG TEST_SHARD=\n", "\nARG TEST_SHARD=\nENV TEST_SHARD=1/3\n"},
-		"a shard left out":   {"shard: [1, 2, 3]\n", "shard: [1, 2]\n"},
-		"another total":      {"matrix.shard }}/3 --output", "matrix.shard }}/4 --output"},
+		"whole suite twice":  {"--build-arg TEST_SHARD=alpine ", ""},
+		"Alpine matrix":      {"  docker-test:\n", "  docker-test:\n    strategy:\n      matrix: {shard: [1, 2]}\n"},
 	} {
 		d, w := strings.Replace(dockerfile, change[0], change[1], 1), strings.Replace(workflow, change[0], change[1], 1)
 		if d == dockerfile && w == workflow {
@@ -100,14 +99,14 @@ func TestTheTestStageRunsEveryTestOrItsShard(t *testing.T) {
 	if err != nil || !regexp.MustCompile(`^go test -tags=lint -count=1 .* \./\.\.\.\n$`).MatchString(whole) {
 		t.Errorf("without a shard, the test stage ran %q (%v)", whole, err)
 	}
-	if got, err := runTestStage(t, script, "2/3", true, "0"); err != nil || got != "go run ./cmd/testshard 2/3 "+whole {
-		t.Errorf("shard 2/3 ran %q (%v)", got, err)
+	if got, err := runTestStage(t, script, "alpine", true, "0"); err != nil || got != "go run ./cmd/testshard alpine "+whole {
+		t.Errorf("Alpine shard ran %q (%v)", got, err)
 	}
 	// Without the tool, a shard runs everything.
 	if got, err := runTestStage(t, script, "2/3", false, "0"); err != nil || got != whole {
 		t.Errorf("without cmd/testshard it ran %q (%v)", got, err)
 	}
-	for _, shard := range []string{"", "2/3"} {
+	for _, shard := range []string{"", "alpine"} {
 		if _, err := runTestStage(t, script, shard, true, "1"); err == nil {
 			t.Errorf("shard %q passes with a failed test", shard)
 		}

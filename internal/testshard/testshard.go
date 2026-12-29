@@ -6,6 +6,8 @@
 // (split) go to every shard, and there each shard runs its part of the tests, taken from the list the
 // compiled test binary itself gives: a new test, package or build tag needs no change here. With
 // go test's own -list, it lists the shard's tests instead.
+//
+// In CI, ubuntu:1/4 through ubuntu:4/4 leave the tests in alpineTests to the single alpine shard.
 package testshard
 
 import (
@@ -24,6 +26,34 @@ import (
 // split names the packages too slow for one shard, by directory.
 var split = []string{"internal/web", "internal/bot"}
 
+// Only these tests move off Ubuntu. The test stage has root and BusyBox, but no Docker daemon,
+// checkout metadata or Bun. Keep exact names so new tests (including lint checks) cannot accidentally
+// move there. Subtests always follow their parent.
+var alpineTests = map[string][]string{
+	"deploy/devbox": {
+		"TestCheckOCRHEIC", "TestDiagnoseReadsTheJournalReadOnly", "TestDiagnoseFailsCleanly",
+		"TestInstallInitramfsCheckReadsTheWholeListing", "TestInstallValidatesArgumentsBeforeTouchingDisks",
+		"TestInstallConfigureRunnerAndUnit", "TestUploadDryRunAndEndpointRules",
+		"TestUnlockHandsTheKeyToCryptrootUnlock", "TestUnlockReportsTheBoxStateWhenCryptrootUnlockFails",
+		"TestUnlockOpensTheVolumeWhenCryptsetupIsGone", "TestUnlockReportsCryptsetupsOwnError",
+		"TestUnlockLeavesAnEarlyBootToCryptrootUnlock",
+	},
+	"deploy/runtime": {
+		"TestRuntimeEnvPointsTheCLIsAtTheGateway", "TestRuntimeEnvWithoutAGatewayChangesNothing",
+		"TestRuntimeEnvRefusesBadValues", "TestRegistryLoginReadsTheTokenFromAPrivateFile",
+	},
+	"internal/hygiene": {
+		"TestGofmtCheckReadsWhatGitWouldCommit", "TestGofmtCheckFailsWhenItsToolsDo",
+		"TestGofmtCheckWithoutGit", "TestGofmtCheckReadsAnyName", "TestTheTestStageRunsEveryTestOrItsShard",
+	},
+	"internal/preflight": {"TestBusyBoxRejectsEveryOptionPreflightFlags", "TestBunFetchesWithWget"},
+	"internal/runner":    {"TestAttemptAliveScriptFailsClosedOnToolFailure", "TestRunContainerAgentsFollowGatewayTokenRotation"},
+	"internal/testcapacity": {
+		"TestCapacitySharedAcrossUsers", "TestCPULimitForEachMachine", "TestWithTestCapacitySetsTheCPULimit",
+		"TestWithTestPostgresWarmTmpfsSize",
+	},
+}
+
 // weights is about how many seconds each slow package's tests take on CI; any other counts as 1.
 // They only balance the shards: a wrong one costs time, never a test.
 var weights = map[string]int{
@@ -38,6 +68,10 @@ var weights = map[string]int{
 type shard struct{ index, total int } // index counts from 1
 
 func parseShard(s string) (shard, error) {
+	if s == "alpine" {
+		return shard{1, 1}, nil
+	}
+	s = strings.TrimPrefix(s, "ubuntu:")
 	i, n, _ := strings.Cut(s, "/")
 	index, err1 := strconv.Atoi(i)
 	total, err2 := strconv.Atoi(n)
@@ -90,6 +124,11 @@ func Main(args []string) error {
 		pkgs = append(pkgs, pkg)
 	}
 	mine := packagesFor(s, module, pkgs)
+	if args[0] == "alpine" {
+		mine = slices.DeleteFunc(mine, func(pkg string) bool {
+			return alpineTests[strings.TrimPrefix(pkg, module+"/")] == nil
+		})
+	}
 	if len(mine) == 0 {
 		return fmt.Errorf("shard %s has no packages", args[0])
 	}
@@ -145,7 +184,18 @@ func runBinary(shardArg string, command []string) error {
 	if err != nil {
 		return err
 	}
-	if s.total > 1 && isSplit(wd) {
+	dir, err := packageDir(wd)
+	if err != nil {
+		return err
+	}
+	deal := s.total > 1 && slices.Contains(split, dir)
+	alpine := shardArg == "alpine"
+	selected := alpineTests[dir]
+	if alpine && len(selected) == 0 {
+		return fmt.Errorf("no Alpine selection for %s", dir)
+	}
+	filter := alpine || strings.HasPrefix(shardArg, "ubuntu:") && len(selected) > 0
+	if deal || filter {
 		list := exec.Command(command[0], "-test.list=.")
 		list.Stderr = os.Stderr
 		out, err := list.Output()
@@ -156,7 +206,20 @@ func runBinary(shardArg string, command []string) error {
 		if err != nil {
 			return fmt.Errorf("list the tests of %s: %w", wd, err)
 		}
-		mine := testsFor(s, names)
+		if filter {
+			for _, name := range selected {
+				if !slices.Contains(names, name) {
+					return fmt.Errorf("%s: Alpine test %s is missing from the test binary", dir, name)
+				}
+			}
+			names = slices.DeleteFunc(names, func(name string) bool {
+				return slices.Contains(selected, name) != alpine
+			})
+		}
+		mine := names
+		if deal {
+			mine = testsFor(s, names)
+		}
 		if slices.ContainsFunc(command, func(a string) bool { return strings.HasPrefix(a, "-test.list=") }) {
 			for _, name := range mine {
 				fmt.Println(name)
@@ -168,16 +231,17 @@ func runBinary(shardArg string, command []string) error {
 	return syscall.Exec(command[0], command, os.Environ())
 }
 
-// isSplit reports whether dir is a split package's directory, under the module's.
-func isSplit(dir string) bool {
-	return slices.ContainsFunc(split, func(p string) bool {
-		root, ok := strings.CutSuffix(filepath.ToSlash(dir), "/"+p)
-		if !ok {
-			return false
+// packageDir returns the package directory relative to the module root.
+func packageDir(dir string) (string, error) {
+	for root := dir; ; root = filepath.Dir(root) {
+		if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+			rel, err := filepath.Rel(root, dir)
+			return filepath.ToSlash(rel), err
 		}
-		_, err := os.Stat(filepath.Join(root, "go.mod"))
-		return err == nil
-	})
+		if root == filepath.Dir(root) {
+			return "", fmt.Errorf("no module root for %s", dir)
+		}
+	}
 }
 
 var testName = regexp.MustCompile(`^(Test|Benchmark|Fuzz|Example)[\pL\pN_]*$`)

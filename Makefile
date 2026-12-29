@@ -54,8 +54,8 @@ test:
 TEST_JOBS := $(if $(TEST_CPUS),1,$(shell if [ "$(NPROC)" -ge 6 ]; then echo 2; else echo 1; fi))
 # Start long packages first, as in the Dockerfile's test stage. Go deduplicates ./... .
 TEST_PACKAGES := ./internal/web ./internal/bot ./internal/web/browsertest ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
-# CI runs the Go suite in shards, TEST_SHARD=2/4 the second of four (internal/testshard). Anywhere
-# else the suite is whole.
+# CI uses TEST_SHARD=ubuntu:2/4 for the second host shard, excluding the Alpine cases
+# (internal/testshard). Anywhere else the suite is whole.
 TEST_SHARD_CMD = $(if $(TEST_SHARD),$(if $(CI),go run ./cmd/testshard $(TEST_SHARD),$(error TEST_SHARD runs part of the suite: it is for CI)))
 # The pinned Bun (.bun-version), fetched when the machine's own is another version or missing.
 BUN := scripts/bun

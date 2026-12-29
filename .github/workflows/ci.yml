@@ -10,14 +10,14 @@ permissions:
   contents: read
 jobs:
   test:
-    # The Go suite's tests, each in one shard (internal/testshard). A free account runs 20 jobs at
-    # once: two pushes' 10 jobs each fit (README, CI).
+    # All ordinary Go tests except the ones assigned to docker-test by internal/testshard.
+    # Keep host tools, Docker, Bun, the Git checkout and non-root permissions available.
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
     env:
-      TEST_SHARD: ${{ matrix.shard }}/4
+      TEST_SHARD: ubuntu:${{ matrix.shard }}/4
     runs-on: ubuntu-latest
     # The lint job runs these steps too, and the last one tells the two apart. The Go suite has the
     # formal state-machine models in it (internal/workflow, TestFormalModel...).
@@ -92,21 +92,15 @@ jobs:
         run: make check-web-dist
       - name: test internal/web
         run: make test-web
-  # The Dockerfile's test stage: the whole suite on Alpine, where sha256sum, sed, grep, tar and find
-  # are BusyBox's. A GNU-only option in a script a test runs passes the job above and fails here.
+  # Run the BusyBox and root cases once. Local make test-docker still runs the full suite.
   docker-test:
-    # Its tests in shards too. Without TEST_SHARD the stage runs them all in one.
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: the Dockerfile's test stage (make test-docker)
-        run: docker build --target test --build-arg TEST_SHARD=${{ matrix.shard }}/3 --output type=cacheonly .
+        run: docker build --target test --build-arg TEST_SHARD=alpine --output type=cacheonly .
   # Secrets anywhere in history, not only in the files internal/hygiene checks.
   secrets:
     runs-on: ubuntu-latest

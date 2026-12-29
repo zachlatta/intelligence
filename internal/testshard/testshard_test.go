@@ -145,6 +145,21 @@ func TestShardsRunAModulesTestsOnce(t *testing.T) {
 		}
 		write(pkg+"/app_test.go", text)
 	}
+	write("internal/preflight/app_test.go", `package preflight
+import "testing"
+func TestBusyBoxRejectsEveryOptionPreflightFlags(t *testing.T) {}
+func TestBunFetchesWithWget(t *testing.T) {}
+func TestNew(t *testing.T) {}
+`)
+	write("internal/preflight/lint_test.go", `//go:build lint
+
+package preflight
+import "testing"
+func TestLintOnly(t *testing.T) {}
+`)
+	const busybox = "TestBusyBoxRejectsEveryOptionPreflightFlags"
+	const wget = "TestBunFetchesWithWget"
+	want[busybox], want[wget], want["TestNew"] = 1, 1, 1
 	run := func(shard, broken string, flags ...string) (string, error) {
 		args := append([]string{shard, "go", "test", "-count=1"}, append(flags, "./internal/web", "./...")...)
 		cmd := exec.CommandContext(t.Context(), bin, args...)
@@ -185,6 +200,34 @@ func TestShardsRunAModulesTestsOnce(t *testing.T) {
 	}
 	if failures != 1 {
 		t.Errorf("a broken test failed %d shards, want 1", failures)
+	}
+	// The test stage builds with the lint tag. The lint job owns those tests.
+	// A new test in a mixed package and new packages default to Ubuntu.
+	for _, flag := range []string{"-v", "-list=."} {
+		seen := map[string]int{}
+		for _, shard := range []string{"ubuntu:1/2", "ubuntu:2/2", "alpine"} {
+			flags := []string{flag}
+			if shard == "alpine" {
+				flags = append(flags, "-tags=lint")
+			}
+			out, err := run(shard, "", flags...)
+			if err != nil {
+				t.Fatalf("%s: %v\n%s", shard, err, out)
+			}
+			for _, m := range regexp.MustCompile(`(?m)^(?:--- PASS: )?(Test\w+)(?: .*)?$`).FindAllStringSubmatch(out, -1) {
+				seen[m[1]]++
+				if (shard == "alpine") != (m[1] == busybox || m[1] == wget) {
+					t.Errorf("%s routed to %s", m[1], shard)
+				}
+			}
+		}
+		if fmt.Sprint(seen) != fmt.Sprint(want) {
+			t.Errorf("CI %s got %v, want %v", flag, seen, want)
+		}
+	}
+	write("internal/preflight/app_test.go", "package preflight\nimport \"testing\"\nfunc TestRenamed(t *testing.T) {}\n")
+	if out, err := run("alpine", "", "-list=."); err == nil || !strings.Contains(out, busybox) {
+		t.Errorf("stale Alpine selector: %v\n%s", err, out)
 	}
 	for _, args := range [][]string{{}, {"1/3"}, {"4/3", "go", "test", "./..."}, {"1/3", "go", "vet", "./..."},
 		{"1/3", "go", "test", "-v"}, {"1/3", "go", "test", "-run", "TestX", "./..."}, {"1/3", "go", "test", "./missing"}} {

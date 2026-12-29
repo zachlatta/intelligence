@@ -13,7 +13,7 @@ func ciProblems(workflow, makefile string) []string {
 	var problems []string
 	job := regexp.MustCompile(`(?ms)^  test:\n(.*?)^    steps:`).FindString(workflow)
 	shards := regexp.MustCompile(`(?m)^        shard: \[([0-9, ]+)\]$`).FindStringSubmatch(job)
-	total := regexp.MustCompile(`(?m)^      TEST_SHARD: \$\{\{ matrix\.shard \}\}/(\d+)$`).FindStringSubmatch(job)
+	total := regexp.MustCompile(`(?m)^      TEST_SHARD: ubuntu:\$\{\{ matrix\.shard \}\}/(\d+)$`).FindStringSubmatch(job)
 	if shards == nil || total == nil {
 		return append(problems, "the test job has no shards")
 	}
@@ -55,7 +55,8 @@ func TestCIRunsEveryShard(t *testing.T) {
 	for name, change := range map[string][2]string{
 		"a shard left out":     {"shard: [1, 2, ", "shard: [1, "},
 		"a shard twice":        {"shard: [1, 2, ", "shard: [1, 1, "},
-		"another total":        {"TEST_SHARD: ${{ matrix.shard }}/", "TEST_SHARD: ${{ matrix.shard }}/1"},
+		"another total":        {"TEST_SHARD: ubuntu:${{ matrix.shard }}/", "TEST_SHARD: ubuntu:${{ matrix.shard }}/1"},
+		"Alpine tests twice":   {"TEST_SHARD: ubuntu:", "TEST_SHARD: "},
 		"fail-fast":            {"fail-fast: false", "fail-fast: true"},
 		"a shard excluded":     {"      fail-fast: false\n", "      fail-fast: false\n      exclude: [{shard: 1}]\n"},
 		"a suite not sharded":  {"$(TEST_SHARD_CMD) go test", "go test"},

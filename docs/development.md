@@ -55,14 +55,23 @@ leaves out type-checking and the browser script tests on a machine that cannot h
 build requires the type check.
 The `test-go` target starts long packages first and includes every package matched by `./...`.
 
-CI runs the Go suite in 4 jobs, each with its own shard: `cmd/testshard 2/4 go test ... ./...` runs
-the second of four (`make test-go` with `TEST_SHARD=2/4`, which fails outside CI, so `make test` on a
-host is always the whole suite). A package goes to one shard, but for the two slowest, `internal/web`
-and `internal/bot`, whose tests are dealt out to all of them from the list the test binary itself
-gives. So a new test or package needs no change to run, once; with `-list .` a shard lists its tests
-instead. `TestCIRunsEveryShard` checks that CI runs them all. GitHub runs 20 jobs at once for a free
-account, over all its repositories, so a push stays at 10 jobs: two close pushes do not wait for each
-other. To add shards, change `shard` and `TEST_SHARD` in `ci.yml`.
+CI divides the Go tests between four Ubuntu shards and one Alpine job. The Ubuntu jobs run
+`make test-go` with `TEST_SHARD=ubuntu:1/4` through `ubuntu:4/4`. They have the checkout, Bun, Docker,
+host tools and a non-root user. New packages and tests run here by default. The two largest packages,
+`internal/web` and `internal/bot`, split across the four jobs by the names their test binaries list.
+Each other package goes to one Ubuntu shard by weight. Subtests stay with their parent.
+
+`alpineTests` in `internal/testshard` names the exceptions by package and test. The Alpine job runs
+those tests and the Ubuntu shards leave them out. They cover BusyBox options, shell scripts, and a
+test that switches user IDs as root. Add a test here if it needs that environment. A stale name fails
+the shard. The separate `lint` job runs the lint-tagged checks in `LINT_TESTS` once. The Docker test
+stage compiles with that tag too, but its CI selection contains only ordinary tests.
+
+Use `go run ./cmd/testshard ubuntu:2/4 go test -list=. ./...` or
+`go run ./cmd/testshard alpine go test -tags=lint -list=. ./...` to inspect a selection.
+A plain numeric shard such as `2/4` still partitions the whole suite. The Makefile refuses
+`TEST_SHARD` outside CI. `TestCIRunsEveryShard`, `TestTheTestStageRunsEveryTestOrItsShard` and
+`TestShardsRunAModulesTestsOnce` check the workflow, the stage command and the combined selections.
 
 The tests that drive pages in headless Chromium through uv and Playwright and live in a
 `*_browser_test.go` file are a package of their own, `internal/web/browsertest`, with their drivers in
@@ -113,8 +122,8 @@ what changed.
 `make test-docker` is optional. It builds the Dockerfile's `test` stage, which no image is made from:
 the whole Go suite on Alpine, where `sha256sum`, `sed`, `grep`, `tar`, `find` and the other tools are
 BusyBox's, not GNU's, with the browser script tests (stage `web-test`) and the image build's own two
-stages beside it. A test that runs a shell script can pass on a GNU host and fail there. CI runs it in 3
-jobs, each with one shard of the tests (`--build-arg TEST_SHARD=2/3`) and no image to export. The stages
+stages beside it. A test that runs a shell script can pass on a GNU host and fail there. CI runs this
+stage once with `--build-arg TEST_SHARD=alpine` and no image to export. The stages
 bind-mount the Go toolchain, the module cache and the source, each from a stage of its own (`go`,
 `modules`, `source`), rather than copying them. Its throwaway Postgres is tuned like
 `scripts/with-test-postgres`'s (data on a tmpfs mount, durability off;
@@ -146,13 +155,12 @@ this section name. A digest bump never lands without that table matching. The we
 `scripts/base-images drift` against the latest upstream images and fails when the table no longer
 holds there; it gates no push and no deploy, so a red run is the signal to bump.
 
-**CI** (`.github/workflows/ci.yml`) has a job for each kind of check, side by side: `test` (the Go
-suite, with the formal state-machine models), `lint` (gofmt, `go vet`, the repo-wide checks and the
-strictness wall), `web` (type check, bundle check, browser script tests), `docker-test` (the
-Dockerfile's test stage) and `secrets` (gitleaks). Together they are what `make test` runs, and more, with
-no step in two jobs; `TestCIRunsEachCheckOnce` keeps it so. The jobs are for information: no ordinary
-land, push or deploy waits for them. A release of the merge queue still reads them
-(`.intelligence/release.json`, Releases).
+**CI** (`.github/workflows/ci.yml`) runs eight jobs in parallel. The four `test` shards and
+`docker-test` share the Go suite, including the formal state-machine models on Ubuntu.
+`lint` runs gofmt, `go vet`, the repo-wide checks and the strictness wall. `web` runs the type check,
+bundle check and browser script tests. `secrets` runs gitleaks. `TestCIRunsEachCheckOnce` checks the
+workflow. No ordinary land, push or deploy waits for these jobs. The merge queue's release rules
+read only `secrets` (`.intelligence/release.json`).
 
 Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get an isolated
 migrated database and read-only role (`internal/dbtest`) on the server in `TEST_DATABASE_URL`,
