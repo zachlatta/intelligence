@@ -206,7 +206,8 @@ The hierarchy is hosts > workspaces > agents:
   The host reads it from the daemon's creation receipt (`~/.paseo/creations`, or
   `~/.paseo/paseo.db` since Paseo 0.23): the app keys each
   creation `draft_…`, the CLI, MCP tools and Intelligence's commands do not. A workspace with no
-  receipt (made before the daemon kept them, or opened rather than created) has no tag.
+  receipt (made before the daemon kept them, opened rather than created, or its receipt since dropped
+  by the daemon) has no tag.
 - `agents`: every unarchived agent, in its workspace (`host`, `workspace_id`), with its model,
   thinking level, status, attention, parent (for sub-agents), times and how full its context is
   (`context_tokens`, of at most `context_window`).

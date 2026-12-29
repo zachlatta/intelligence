@@ -3,9 +3,9 @@
 // release out of the image): the apt snapshot and npm cutoff, Codex, Claude Code, Go,
 // Node (same major), Bun, uv, Docker CE, Tailscale, Chrome and the base image digest, each download's
 // sha256 from its vendor. Paseo is not one of them: it takes the version in -paseo, the one the
-// machines have proven (intelligence paseo proven-version). Go, Docker CE, Tailscale, Chrome and the base image publish no release time in
-// the indexes read here, so they take the newest release without the cooldown. A source that
-// cannot be read keeps its current pin, with a warning.
+// machines have proven (intelligence paseo proven-version). Go, Docker CE, Tailscale, Chrome and the
+// base image publish no release time in the indexes read here, so they take the newest release
+// without the cooldown. A source that cannot be read keeps its current pin, with a warning.
 //
 //	go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env -paseo <version> -out <file>
 //

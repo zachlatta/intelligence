@@ -14,7 +14,7 @@ the wipe from here (`scripts.go`), so a box always runs the scripts these tests 
 | `image/build` | Builds the image and writes the artifact, its `.sha256` and its manifest |
 | `image/repack.py` | Turns `docker export` into a deterministic tarball |
 | `image/scan-secrets` | Fails the build if the rootfs carries a key, token or login |
-| `refreshversions/` | Moves every pin in a copy of `versions.env` to releases at least a day old |
+| `refreshversions/` | Moves the pins in a copy of `versions.env`: Paseo to the proven version, the rest to releases at least a day old |
 | `rebuild`, `systemd/` | Refresh, build, smoke-test and publish; the builder's every-two-or-three-days timer |
 | `install/devbox-install` | The Rescue installer (LUKS2 over NVMe RAID0, dropbear unlock) |
 | `diagnose/devbox-diagnose` | In Rescue, before the wipe: why an unlocked box never joined |

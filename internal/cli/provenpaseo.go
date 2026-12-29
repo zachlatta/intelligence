@@ -161,10 +161,12 @@ func readPaseoUpdateRecord(getenv func(string) string) (paseoUpdateRecord, strin
 	return *record, path, nil
 }
 
-// heldPaseoVersions are the versions under a hold of the updater. A rollback on any machine writes
-// one and leaves the version's proven entry. The updater reads a hold it cannot read as one of
-// every version, so that is an error here. Its old hold file, which only stops all updates, says
-// nothing against a version.
+// heldPaseoVersions are the versions under a hold of the updater. It writes one, and leaves any
+// proven entry, when a machine rolls a version back because the server did not see it come back,
+// or when the first machine to try a version rolls it back or fails its proof three times; a person
+// can write one too. A later machine that rolls back because its own checks failed writes none: the
+// version stays proven. The updater reads a hold it cannot read as one of every version, so that is
+// an error here. Its old hold file, which only stops all updates, says nothing against a version.
 func heldPaseoVersions(getenv func(string) string, now time.Time) (map[string]bool, error) {
 	file := getenv("PASEO_UPDATE_HOLD_FILE") // the updater's own setting; holds/ is beside it
 	if file == "" {

@@ -153,7 +153,7 @@ func TestUnprovenPaseoVersionIsNotChosen(t *testing.T) {
 	h.refuses("no machine is connected")
 }
 
-// A version held after it was proven (a rollback writes a hold and leaves the entry) is not taken
+// A version held after it was proven (a hold leaves the entry) is not taken
 // while the hold lasts.
 func TestHeldPaseoVersionIsNotProven(t *testing.T) {
 	t.Parallel()

@@ -511,9 +511,12 @@ npm's newest. `intelligence paseo proven-version`, on the image builder, prints 
 - the stable version every connected machine runs now (`host_status`: online, connected, not
   archived), unless the record's `first` says a machine is still trying it.
 
-A version under an unexpired hold (`~/.config/paseo-update/holds/<version>.json`, which a rollback
-writes) is neither. So a new release reaches images by itself once it is proven, and stops at a
-rollback. With no record the machines alone decide.
+A version under an unexpired hold (`~/.config/paseo-update/holds/<version>.json`) is neither. So a new
+release reaches images by itself once it is proven, and stops while it is held. The updater writes a
+hold when a machine rolls a version back because the server did not see it come back, and when the
+first machine to try a version rolls it back or fails its proof three times; a person can write one
+too. A later machine that rolls back because its own checks failed writes none, so the version stays
+proven: hold it by hand to keep it out of images. With no record the machines alone decide.
 
 It refuses, and nothing is built or published, when neither gives a version: the machines differ,
 one reports no stable version, none is connected, or the server does not answer. It always refuses
