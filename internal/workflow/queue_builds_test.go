@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -110,6 +111,60 @@ func TestFinderAndSetupAdmissionPolicy(t *testing.T) {
 				t.Errorf("build = %s, want %s", got, tc.build)
 			}
 		})
+	}
+}
+
+func TestFinderRetriesLockedSetupClaim(t *testing.T) {
+	t.Parallel()
+	g := queuedFinderBesideSetup(t, 1, 4)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT FROM saved_setup_builds FOR UPDATE"); err != nil {
+			return err
+		}
+		if err := g.e.StartQueued(ctx); err != nil {
+			return err
+		}
+		if got := g.one("SELECT status FROM workflow_runs"); got != Queued {
+			t.Errorf("while locked: finder %s", got)
+		}
+		if got := g.one("SELECT count(*)::text FROM commands"); got != "0" {
+			t.Errorf("sent %s commands while waiting for the lock", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.e.StartQueued(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.one("SELECT status FROM workflow_runs"); got != FindingProject {
+		t.Errorf("after unlock: finder %s", got)
+	}
+	if got := g.one("SELECT result FROM saved_setup_builds"); got != "yielded" {
+		t.Errorf("after unlock: build %s", got)
+	}
+}
+
+func TestFinderFitsBesideLockedSetup(t *testing.T) {
+	t.Parallel()
+	g := queuedFinderBesideSetup(t, 7, 4)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT FROM saved_setup_builds FOR UPDATE"); err != nil {
+			return err
+		}
+		return g.e.StartQueued(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.one("SELECT status FROM workflow_runs"); got != FindingProject {
+		t.Errorf("finder %s despite spare room", got)
+	}
+	if got := g.one("SELECT result FROM saved_setup_builds"); got != "running" {
+		t.Errorf("build = %s", got)
 	}
 }
 

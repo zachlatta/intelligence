@@ -609,6 +609,29 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 	return c, rows.Err()
 }
 
+// admissionCapacity holds a claimable build until the admission commits.
+// If another transaction has it, count its booking instead. Runs that need
+// the room then wait for a later pass, without blocking the host queue.
+func (e *Engine) admissionCapacity(ctx context.Context, tx pgx.Tx, host, workflowID string) (*capacity, error) {
+	c, err := e.loadCapacity(ctx, tx, host, workflowID)
+	if err != nil || c.open || c.hold != "" || c.away != "" {
+		return c, err
+	}
+	var booked int64
+	err = tx.QueryRow(ctx, `SELECT b.mem FROM saved_setup_builds b
+		WHERE b.host = $1 AND b.finished_at IS NULL AND b.expires_at > $2
+		AND NOT EXISTS (SELECT FROM saved_setup_builds s WHERE s.id = b.id FOR NO KEY UPDATE SKIP LOCKED)`,
+		host, e.Now()).Scan(&booked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return c, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.keepSetup(booked)
+	return c, nil
+}
+
 // claimSetupMemory runs after a V1 start secures its place. Compare the
 // projected starts and peaks against room with the build's full booking,
 // including memory it has yet to use. loadCapacity already credited its use.
@@ -645,6 +668,14 @@ func (e *Engine) claimSetupMemory(ctx context.Context, tx pgx.Tx, r run) error {
 	if !fits() {
 		return nil
 	}
+	c.keepSetup(booked)
+	if !fits() {
+		return scheduler.YieldBuild(ctx, tx, r.Host, now)
+	}
+	return nil
+}
+
+func (c *capacity) keepSetup(booked int64) {
 	c.m.MemMin -= booked
 	if c.decidedBy() == decidedDynamic {
 		// Keeping the build also keeps its contribution to past stop levels.
@@ -653,10 +684,6 @@ func (e *Engine) claimSetupMemory(ctx context.Context, tx pgx.Tx, r run) error {
 		}
 		c.judge(c.recent)
 	}
-	if !fits() {
-		return scheduler.YieldBuild(ctx, tx, r.Host, now)
-	}
-	return nil
 }
 
 // candidate is a run asking for room: its id ("" for one not made yet), when it was made (its
@@ -1256,7 +1283,7 @@ func heldFor(ahead int, host string, q run) string {
 // floor, plus any per-host max_concurrent_runs, reserved_memory_bytes, or reserved_cpus overrides)
 // for immediate-priority and started-by-hand runs, and logs the admission decision.
 func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate) (string, error) {
-	c, err := e.loadCapacity(ctx, tx, host, workflowID)
+	c, err := e.admissionCapacity(ctx, tx, host, workflowID)
 	if err != nil {
 		return "", err
 	}
@@ -1320,7 +1347,7 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 	if candidateTier <= 0 {
 		candidateTier = tierNormal
 	}
-	c, err := e.loadCapacity(ctx, tx, host, workflowID)
+	c, err := e.admissionCapacity(ctx, tx, host, workflowID)
 	if err != nil {
 		return "", "", err
 	}
@@ -1545,7 +1572,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			r.EstimatedMemory, r.EstimatedMemorySource = est.Bytes, est.Source
 		}
 	}
-	c, err := e.loadCapacity(ctx, tx, host, "")
+	c, err := e.admissionCapacity(ctx, tx, host, "")
 	if err != nil {
 		return false, err
 	}
@@ -1951,7 +1978,7 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 		}
 		// Start now overrides normal queue load, not a host's absence or hard per-host
 		// headroom/concurrency guardrails.
-		c, err := e.loadCapacity(ctx, tx, host, "")
+		c, err := e.admissionCapacity(ctx, tx, host, "")
 		if err != nil {
 			return err
 		}

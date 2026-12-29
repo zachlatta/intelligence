@@ -2369,9 +2369,11 @@ makes one beside it:
 - **Never in a run's way.** The server books its memory (the setup container's and its services') only when the
   host has it to spare and no run waits. Every run, its services and its try find the host's memory as if it
   were not there; when one takes the room, the server ends it in the same step and the host stops it within
-  seconds (`internal/scheduler/builds.go`). For V1 the queue compares the admitted run's projected
-  memory use, including other starts and peaks, with the room left after the build's reservation.
-  Comparing hosts or waiting in a queue leaves the build running.
+  seconds (`internal/scheduler/builds.go`). The V1 queue applies the same admission rules with and
+  without the booking, including the light-run and balloon rules. Dynamic admission credits the
+  build's measured usage in each minute of its memory history. If another transaction holds the
+  build row, a run that needs the booking waits for the next queue pass. Runs that fit beside
+  the build can still start. Comparing hosts or waiting in a queue leaves the build running.
   Until its container is gone both hold memory, for seconds. Its container has a
   sixteenth of a run's CPU weight, but what CPU it uses counts in the host's load, by which V1 runs queue.
 - **What it uses is given back.** A host's newest minute (`host_minutes`) was measured with it. So its host says every
