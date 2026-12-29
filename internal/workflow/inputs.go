@@ -44,7 +44,7 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind,
   coalesce(c0.args->>'text', ''),
   (SELECT count(*) FROM workflow_run_input_deliveries d0 WHERE d0.command_id=o.command_id) = 1,
-  o.event_id IS NULL, e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''), coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, ''), coalesce(e.agent_token_id::text, '')
+  o.event_id IS NULL, e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''), coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, ''), coalesce(e.agent_token_id::text, ''), `+inputCaller+`
  FROM workflow_run_events e
  LEFT JOIN workflow_run_input_deliveries o ON o.event_id=e.id AND o.via='original'
  LEFT JOIN commands c0 ON c0.id=o.command_id
@@ -64,7 +64,7 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 		var cmdText, rawText string
 		var alone bool
 		var src inputSource
-		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &alone, &in.New, &rawText, &src.apiKeyName, &src.mcpTokenID, &src.host, &src.agentID, &src.standingInputID, &src.agentTokenID); err != nil {
+		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &alone, &in.New, &rawText, &src.apiKeyName, &src.mcpTokenID, &src.host, &src.agentID, &src.standingInputID, &src.agentTokenID, &src.callerKind, &src.callerID); err != nil {
 			return in, err
 		}
 		in.From = inputSender(src)
@@ -86,10 +86,36 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 // on an enrolled host with the host's key. All empty: the human.
 type inputSource struct {
 	apiKeyName, mcpTokenID, host, agentID, standingInputID, agentTokenID string
+	callerKind, callerID                                                 string // the event's caller, for one that none of the above names
 }
 
-// inputSourceFrom is the sender ctx carries (WithAPIActor, WithMCPActor, WithHostActor).
+// inputCaller is the callerKind and callerID of input event e.
+const inputCaller = `CASE e.kind WHEN 'input' THEN coalesce(e.caller->>'kind', '') ELSE '' END, coalesce(e.caller->>'id', '')`
+
+// caller names the event's caller when it is not Zach and none of its sender columns names it: a message a
+// move carried (withCarriedSender), or one whose token or API key is deleted.
+func (s inputSource) caller() string {
+	switch s.callerKind {
+	case audit.ActorUnknown:
+		return "an unknown sender (not known to be from Zach)"
+	case audit.ActorHostKey, audit.ActorMCP, audit.ActorAPIKey, audit.ActorAgentToken, audit.ActorBotTurn:
+		return fmt.Sprintf("%s %q (not Zach directly)", strings.ReplaceAll(s.callerKind, "_", " "), s.callerID)
+	}
+	return ""
+}
+
+type carriedSenderKey struct{}
+
+// withCarriedSender is ctx for recording a message that a move carries as an input of sender's.
+func withCarriedSender(ctx context.Context, sender audit.Actor) context.Context {
+	return context.WithValue(audit.WithActor(ctx, sender), carriedSenderKey{}, sender)
+}
+
+// inputSourceFrom is the sender ctx carries (WithAPIActor, WithMCPActor, WithHostActor, withCarriedSender).
 func inputSourceFrom(ctx context.Context) inputSource {
+	if a, ok := ctx.Value(carriedSenderKey{}).(audit.Actor); ok {
+		return inputSource{callerKind: a.Kind, callerID: a.ID}
+	}
 	h := hostActorFrom(ctx)
 	return inputSource{apiKeyName: apiActorFrom(ctx).KeyName, mcpTokenID: mcpActorFrom(ctx).TokenID, host: h.Host, agentID: actorAgentID(ctx),
 		agentTokenID: agentTokenActorFrom(ctx).TokenID}
@@ -114,7 +140,7 @@ func inputSender(s inputSource) string {
 	case s.apiKeyName != "":
 		return fmt.Sprintf("API key %q (not Zach directly)", s.apiKeyName)
 	}
-	return ""
+	return s.caller()
 }
 
 func formatInputHeading(s inputSource) string {
@@ -133,6 +159,9 @@ func formatInputHeading(s inputSource) string {
 		return fmt.Sprintf("Additional input from an agent on host %q (an agent with the host's key, not the human directly) for this run:", s.host)
 	case s.apiKeyName != "":
 		return fmt.Sprintf("Additional input from API key %q for this run:", s.apiKeyName)
+	}
+	if from := s.caller(); from != "" {
+		return "Additional input from " + from + " for this run:"
 	}
 	return "Additional input for this run:"
 }
@@ -225,7 +254,7 @@ func (e *Engine) queuedInputs(ctx context.Context, tx pgx.Tx, r run, lost []inpu
 		NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries d WHERE d.event_id=e.id),
 		coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''),
 		coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, ''),
-		coalesce(e.agent_token_id::text, '')
+		coalesce(e.agent_token_id::text, ''), `+inputCaller+`
 		FROM workflow_run_events e
 		LEFT JOIN workflow_api_keys k ON k.id=e.api_key_id
 		WHERE e.run_id=$1 AND (e.kind='input' OR $4::jsonb ? e.id::text) AND e.id <> ALL($5::bigint[])
@@ -238,7 +267,7 @@ func (e *Engine) queuedInputs(ctx context.Context, tx pgx.Tx, r run, lost []inpu
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (queuedItem, error) {
 		var q queuedItem
-		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.in.New, &q.src.apiKeyName, &q.src.mcpTokenID, &q.src.host, &q.src.agentID, &q.src.standingInputID, &q.src.agentTokenID)
+		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.in.New, &q.src.apiKeyName, &q.src.mcpTokenID, &q.src.host, &q.src.agentID, &q.src.standingInputID, &q.src.agentTokenID, &q.src.callerKind, &q.src.callerID)
 		return q, err
 	})
 }

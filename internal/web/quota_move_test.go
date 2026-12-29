@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -183,5 +184,22 @@ func TestABotIsToldWhereTheWorkOfAMovedRunIs(t *testing.T) {
 	}
 	if strings.Contains(text, "not pushed stay on") {
 		t.Errorf("the message says that the work is on host-1: %s", text)
+	}
+}
+
+// The page that sends an agent a message is what puts the owner on record as its sender, and the run that
+// takes it home keeps that record.
+func TestAMessageFromTheTranscriptPageGoesHomeAsTheOwners(t *testing.T) {
+	t.Parallel()
+	f := newQuotaRun(t, true)
+	agent := needsValue[string](t, f.h.d, `SELECT orchestrator_id FROM workflow_runs WHERE id = $1`, f.id)
+	if rec := call(t, f.h, http.MethodPost, "/api/hosts/host-1/commands", `{"kind":"send_message","args":{"agentId":"`+agent+`","text":"`+preApprovalInput+`"}}`, sameOriginFetch); rec.Code != http.StatusAccepted {
+		t.Fatalf("message = %d %s", rec.Code, rec.Body)
+	}
+	f.onBox()
+	f.goesHome()
+	if got := needsValue[string](t, f.h.d, `SELECT string_agg(concat_ws(' ', caller->>'kind', caller->>'id', (caller->>'session_id' <> '')::text, text), ', ')
+		FROM workflow_run_events WHERE run_id = $1 AND kind = 'input'`, f.id); got != "browser "+f.h.acct.Username+" true "+preApprovalInput {
+		t.Errorf("the input that went home is %q, want the owner's from the browser", got)
 	}
 }

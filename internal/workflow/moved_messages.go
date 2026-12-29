@@ -3,11 +3,13 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -28,9 +30,18 @@ const unlinkedMessage = `NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries
 // leaves. Messages from a transcript and inputs become inputs that are yet to be delivered
 // (deliverQueuedInputs), and replies and notices join what it starts with (resume_prompt). The caller
 // holds r's row, still with its old host.
-func (e *Engine) carryMessages(ctx context.Context, tx pgx.Tx, r run) error {
-	rows, err := tx.Query(ctx, `SELECT c.id::text, c.args, coalesce(a.title, '') FROM workflow_runs r JOIN commands c ON c.host = r.host
+//
+// The record of who sent a message from a transcript is its audit event (fleet's auditCommand); what
+// Intelligence sent, an answer to an agent's ask, has none. The input keeps that sender, and one without is
+// not known to be Zach's: it pre-approves nothing (preApproved).
+func (e *Engine) carryMessages(ctx context.Context, tx pgx.Tx, r run, home string) error {
+	rows, err := tx.Query(ctx, `SELECT c.id::text, c.args, coalesce(a.title, ''),
+			coalesce(s.actor_kind, ''), coalesce(s.actor_id, ''), coalesce(s.session_id::text, ''), coalesce(s.device, ''), coalesce(s.client_addr, '')
+		FROM workflow_runs r JOIN commands c ON c.host = r.host
 		LEFT JOIN agents a ON a.host = c.host AND a.id = c.args->>'agentId'
+		LEFT JOIN LATERAL (SELECT v.* FROM audit_events v WHERE v.account_id = r.account_id AND v.object_type = 'host' AND v.object_id = c.host
+			AND v.created_at = c.created_at AND v.action = 'host.command' AND v.result = 'done' AND v.summary->>'command_id' = c.id::text
+			ORDER BY v.id LIMIT 1) s ON true
 		WHERE r.id = $1 AND c.kind = $2 AND c.status IN ('queued', 'sent', 'running')
 		  AND (EXISTS (SELECT 1 FROM workflow_run_held_commands h WHERE h.command_id = c.id AND h.run_id = r.id)
 			OR c.args->>'agentId' IN (`+runMembersSQL+` SELECT id FROM members) AND `+unlinkedMessage+`)
@@ -41,9 +52,10 @@ func (e *Engine) carryMessages(ctx context.Context, tx pgx.Tx, r run) error {
 	type message struct {
 		id, title string
 		args      []byte
+		sender    audit.Actor
 	}
 	messages, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (m message, err error) {
-		return m, row.Scan(&m.id, &m.args, &m.title)
+		return m, row.Scan(&m.id, &m.args, &m.title, &m.sender.Kind, &m.sender.ID, &m.sender.SessionID, &m.sender.Device, &m.sender.ClientAddr)
 	})
 	if err != nil {
 		return err
@@ -94,28 +106,52 @@ func (e *Engine) carryMessages(ctx context.Context, tx pgx.Tx, r run) error {
 		}
 	}
 
+	atHome := r
+	atHome.Host = home // where a secret of its messages is fetched
 	for _, m := range messages {
 		agent, text, err := fleet.MessageText(m.args)
 		if err != nil {
 			return err
 		}
+		switch m.sender.Kind {
+		case "", audit.ActorServer, audit.ActorAnonymous:
+			m.sender = audit.Actor{Kind: audit.ActorUnknown}
+		}
+		sctx := withCarriedSender(ctx, m.sender)
+		status, refused := hostclient.CommandSucceeded, ""
+		text, secret, err := e.sealInput(sctx, tx, atHome, text)
+		var no *Refusal
+		if errors.As(err, &no) {
+			// The move goes on without it, and its sender reads why.
+			status, refused, secret = hostclient.CommandFailed, no.Msg, true
+			text = "A message sent to this run looked like a secret and could not be stored, so it was not kept. Its sender was told to give it in a secret field instead."
+		} else if err != nil {
+			return err
+		}
+		stored := text
 		if agent != r.Orchestrator {
 			who := "a worker"
-			if title := oneLine(strings.TrimSpace(m.title)); title != "" {
-				who = fmt.Sprintf("the worker %q", clipRunes(title, 80))
+			// An agent gave the worker its title: it must not add a pre-approval to what Zach sent.
+			if title := clipRunes(oneLine(strings.TrimSpace(m.title)), 80); title != "" && !PreApproves(title) {
+				who = fmt.Sprintf("the worker %q", title)
 			}
 			text = fmt.Sprintf("This was for %s, which stopped when the run moved here from %s:\n\n%s", who, r.Host, text)
 		}
-		if err := e.recordQueuedInput(ctx, tx, r, text); err != nil {
+		if err := e.recordQueuedInput(sctx, tx, r, text); err != nil {
 			return err
 		}
-		// Whoever sent it reads that the run has it, and need not send it again.
-		result, err := json.Marshal(hostclient.CommandResult{RunID: r.ID})
-		if err != nil {
-			return err
+		// Whoever sent it reads that the run has it, and need not send it again. A secret does not stay in the
+		// command either.
+		var result []byte
+		if refused == "" {
+			if result, err = json.Marshal(hostclient.CommandResult{RunID: r.ID}); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(ctx, `WITH held AS (DELETE FROM workflow_run_held_commands WHERE command_id = $1)
-			UPDATE commands SET status = 'succeeded', result = $2, finished_at = $3 WHERE id = $1`, m.id, result, e.Now()); err != nil {
+			UPDATE commands SET status = $4, error = $5, result = $2, finished_at = $3,
+				args = CASE WHEN $6 THEN jsonb_set(args, '{text}', to_jsonb($7::text)) ELSE args END WHERE id = $1`,
+			m.id, result, e.Now(), status, refused, secret, stored); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.CommandTopic(m.id)); err != nil {

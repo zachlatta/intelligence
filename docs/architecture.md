@@ -991,7 +991,12 @@ sent to a devbox that is about to be gone: transcript messages held until the ru
 devbox had not taken or not answered for, and inputs, replies and notices that did not arrive. Transcript
 messages and inputs, with their files, become inputs of the run and reach the orchestrator that starts at
 home, one for a worker saying which; replies and notices are in what it starts with. The command of a
-transcript message then reads `succeeded`, with the run's id as its result: the run has it. What the agent
+transcript message then reads `succeeded`, with the run's id as its result: the run has it. Its input keeps
+the sender that the message's audit event names (`host.command` in `audit_events`): only one sent in the
+browser is the owner's own and can pre-approve the run. One with no sender on record, such as Intelligence's
+answer to an agent's ask, has a `caller` of kind `unknown`, pre-approves nothing, and reads as not known to
+be from Zach. A message that looks like a secret is stored as one, like any other input that does; where
+that cannot be, it is not kept, its command fails with the reason and the agent at home reads that. What the agent
 on the devbox had already been given is not sent again, but for the latest reply. A message to a run that
 is leaving a devbox that stays up is held for home at once, and fails if the run ends first.
 

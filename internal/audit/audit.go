@@ -29,6 +29,8 @@ const (
 	ActorAPIKey     = "api_key"
 	ActorServer     = "server"
 	ActorAnonymous  = "anonymous"
+	// ActorUnknown is a Caller nobody kept, as audit_log names one: never an audit_events row's kind.
+	ActorUnknown = "unknown"
 )
 
 // Result is whether the action succeeded or was refused.

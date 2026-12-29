@@ -1809,7 +1809,8 @@ with. A run:
      run's first input, which can quote such words without granting them. Input from a host key, an MCP
      token, an API key, an agent approval token or a bot's session does not count, whatever it says
      (`actor_host`, `mcp_token_id`, `api_key_id`, `agent_token_id`, `actor_agent_id` and
-     `caller` name its sender). A step that requires a
+     `caller` name its sender), nor does a message that a run took home from a burst devbox, unless its
+     audit event says that he sent it in the browser. A step that requires a
      human sign-off (`requireHumanSignoff`) can always ask, since only his browser approval (or an
      agent approval token he granted approve) moves it on. A run on 2026-12-03 is why: after two such inputs it asked three times whether to do
      what it already recommended, and about 8.5 of its 21 hours went to waiting for his yes.

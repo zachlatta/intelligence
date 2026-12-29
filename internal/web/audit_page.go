@@ -60,7 +60,7 @@ var auditActorKinds = []struct{ Kind, Label string }{
 	{audit.ActorAPIKey, "API keys"},
 	{audit.ActorServer, "Intelligence itself"},
 	{audit.ActorAnonymous, "Not signed in"},
-	{"unknown", "Not recorded"},
+	{audit.ActorUnknown, "Not recorded"},
 }
 
 // auditWords are an action as done, and as tried ("tried to ..."), where %s is its object. An action

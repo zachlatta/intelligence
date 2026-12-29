@@ -107,7 +107,7 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 		if _, err := e.resolveModelWait(ctx, tx, r.ID, "evacuated"); err != nil {
 			return err
 		}
-		if err := e.carryMessages(ctx, tx, r); err != nil {
+		if err := e.carryMessages(ctx, tx, r, homeHost); err != nil {
 			return err
 		}
 		if err := fleet.CaptureWorkflowAgents(ctx, tx, r.Host, r.ID, now); err != nil {
