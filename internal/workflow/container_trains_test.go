@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -1308,7 +1309,8 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 		r.checkAndConfirmLand()
 
 		insertReview := func(runID, sha, filesJSON, envState string) {
-			r.exec(`UPDATE signoff_changes SET base = '', patch = '{}' WHERE run_id = $1`, runID)
+			r.exec(`UPDATE workflow_run_events SET kind = 'signoff_auto' WHERE run_id = $1 AND kind = 'signoff_approved'`, runID)
+			r.exec(`UPDATE signoff_changes SET ask_event_id = NULL, base = DEFAULT, patch = DEFAULT WHERE run_id = $1`, runID)
 			r.exec(`INSERT INTO signoff_reviews (account_id, run_id, step, policy, decision, reasons, files, truncated, sha, environment_state, created_at, decided_at)
 				VALUES (1, $1, 1, 'risk', 'auto', '["low risk"]'::jsonb, $2::jsonb, false, $3, $4, $5, $5)`,
 				runID, filesJSON, sha, envState, r.now)
@@ -1317,6 +1319,18 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 		// Normal docs edit: ordinary `intelligence workflow land` (trainFlag=false) admits to container train.
 		runOK, shaOK, _, _ := r.addV2Run("worker-a", nil, "")
 		insertReview(runOK, shaOK, `[{"path":"docs/routes.md","status":"M","added":4,"deleted":0}]`, "unchanged")
+		if err := pgx.BeginFunc(t.Context(), r.p, func(tx pgx.Tx) error {
+			line, err := r.e.queueLine(t.Context(), tx, r.k)
+			if err != nil {
+				return err
+			}
+			if len(line) != 1 || line[0].item.Patch != nil {
+				t.Errorf("want one queue item with nil patch, got %+v", line)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		msg, err := r.handV2Land("worker-a", runOK, shaOK, false)
 		if err != nil {
 			t.Fatalf("handV2Land real V2 auto-signoff: %v", err)
@@ -1324,8 +1338,12 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 		if !strings.Contains(msg, "Queued for the land service") {
 			t.Fatalf("expected container train handover for real V2 auto-signoff, got %q", msg)
 		}
-		if got := r.one(`SELECT (handover IS NOT NULL)::text FROM repo_land_requests WHERE run_id = $1`, runOK); got != "true" {
-			t.Fatalf("expected handover IS NOT NULL, got %q", got)
+		if err := r.e.ReconcileLand(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.one(`SELECT CASE WHEN status = 'landing' AND handover IS NOT NULL AND train_id IS NOT NULL
+			THEN 'assigned' ELSE status || ': ' || detail END FROM repo_land_requests WHERE run_id = $1`, runOK); got != "assigned" {
+			t.Fatalf("expected container train assignment, got %q", got)
 		}
 
 		// Workflow file edit in signoff_reviews.files must still fall back to ordinary single-run land.

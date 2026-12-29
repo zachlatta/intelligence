@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -73,6 +72,18 @@ type handover struct {
 	Since                            time.Time
 	Host, Runtime, Orchestrator      string
 	Item                             runner.PlanItem
+}
+
+func (h handover) equal(other handover) bool {
+	return h.Step == other.Step && h.Change == other.Change && h.Approval == other.Approval &&
+		h.Entry == other.Entry && h.Control == other.Control && h.Since.Equal(other.Since) &&
+		h.Host == other.Host && h.Runtime == other.Runtime && h.Orchestrator == other.Orchestrator &&
+		equalPlanItem(h.Item, other.Item)
+}
+
+func equalPlanItem(a, b runner.PlanItem) bool {
+	return a.RunID == b.RunID && a.Sha == b.Sha && a.Base == b.Base && slices.Equal(a.Patch, b.Patch) &&
+		a.Bundle == b.Bundle && a.Bytes == b.Bytes && a.SHA256 == b.SHA256 && a.SoloWhy == b.SoloWhy
 }
 
 // Keep the watchdog's continuation budget, but start a fresh idle interval
@@ -546,7 +557,7 @@ func (e *Engine) membersStand(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		if err != nil && (!errors.As(err, &refusal) || !refusal.HostNotReady) {
 			return err
 		}
-		if q.Step != current.Step || q.SHA != current.Item.Sha || !reflect.DeepEqual(q.Saved, current) {
+		if q.Step != current.Step || q.SHA != current.Item.Sha || !q.Saved.equal(current) {
 			return conflict("The handover no longer matches this run, approval or queue settings.")
 		}
 	}
@@ -662,7 +673,7 @@ func (e *Engine) eligibleTrainItems(ctx context.Context, tx pgx.Tx, k queueRepo,
 				continue
 			}
 			why = refusal.Msg
-		case q.Step != current.Step || q.SHA != current.Item.Sha || !reflect.DeepEqual(q.Saved, current):
+		case q.Step != current.Step || q.SHA != current.Item.Sha || !q.Saved.equal(current):
 			why = "The handover no longer matches this run, approval or queue settings."
 		case t.Phase == "reserved" && expected[q.RunID].SecondReview && !a.passed(ctx, t.Build.Train.Tip, "review:"+q.RunID):
 			review := evidence(ctx).answers[t.Build.Train.Tip+":review:"+q.RunID]

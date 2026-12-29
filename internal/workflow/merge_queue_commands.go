@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -380,6 +381,10 @@ func (e *Engine) boundCommand(ctx context.Context, tx pgx.Tx, a trainAuthority, 
 	return c, arg, nil
 }
 
+func equalPlanItems(a, b []runner.PlanItem) bool {
+	return slices.EqualFunc(a, b, equalPlanItem)
+}
+
 func (e *Engine) consumeCheck(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority, t releaseTrain) error {
 	if ok, err := e.trainOnline(ctx, tx, k, a); err != nil || !ok {
 		return err
@@ -434,7 +439,7 @@ func (e *Engine) consumeCheck(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 	b := t.Build
 	var ids map[string]int64
 	if arg.Op == "assemble" {
-		if result.Plan == nil || !reflect.DeepEqual(items, arg.Items) {
+		if result.Plan == nil || !equalPlanItems(items, arg.Items) {
 			return t.abort(ctx, tx, "assembly inputs changed", true, e.Now())
 		}
 		ids, _, err = trainInputs(ctx, tx, k, t, items)

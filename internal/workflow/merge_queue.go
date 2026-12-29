@@ -379,6 +379,10 @@ func (e *Engine) queueLine(ctx context.Context, tx pgx.Tx, k queueRepo) ([]queue
 			&stands, &denied, &it.SoloWhy, &removed, &removedBy, &removedWhy, &it.Bundle, &head, &it.Bytes, &it.SHA256); err != nil {
 			return nil, err
 		}
+		// PlanItem omits an empty patch in saved handovers and commands.
+		if len(it.Patch) == 0 {
+			it.Patch = nil
+		}
 		if key, _ := repoIdentity(repo, host, origin); key != k.repo {
 			continue
 		}

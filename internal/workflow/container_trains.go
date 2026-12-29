@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -359,7 +358,7 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 				}
 				continue
 			}
-			if q.Step != cur.Step || q.SHA != cur.Item.Sha || !reflect.DeepEqual(q.Saved, cur) {
+			if q.Step != cur.Step || q.SHA != cur.Item.Sha || !q.Saved.equal(cur) {
 				if err := cancelTrainRequests(ctx, tx, now, "The handover no longer matches this run, approval or queue settings.", "id = $3", q.ID); err != nil {
 					return err
 				}
@@ -796,7 +795,7 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 					return err
 				}
 			}
-			if q.Step != cur.Step || q.SHA != cur.Item.Sha || !reflect.DeepEqual(q.Saved, cur) {
+			if q.Step != cur.Step || q.SHA != cur.Item.Sha || !q.Saved.equal(cur) {
 				refused = "item handover no longer matches run approval"
 				return nil
 			}
