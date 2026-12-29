@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -47,7 +48,8 @@ Examples:
   intelligence sql --table 'SELECT at, kind, left(text, 80) FROM workflow_run_events WHERE run_id = ''<run id>'' ORDER BY id'
   intelligence sql @query.sql
 
-On an enrolled host it uses the host's key. In a V2 bot turn it uses the turn's agent socket.
+On an enrolled host it uses the host's key. In a V2 bot turn, or a V2 bot's routine gate, it uses
+that container's agent socket.
 Workflow run containers cannot query SQL.`
 
 // SQL limits, as /api/sql has them.
@@ -73,16 +75,20 @@ type sqlAnswer struct {
 	Truncated bool    `json:"truncated"`
 }
 
-// sqlPath selects the host or bot turn route. A socket never falls back to host SQL.
+// sqlPath selects the host, bot turn or routine gate route. A socket never falls back to host SQL.
 func sqlPath(getenv func(string) string) string {
 	if agentSock(getenv) == "" {
 		return "/api/sql"
 	}
-	id := strings.ToLower(strings.TrimSpace(getenv("INTELLIGENCE_BOT_TURN_ID")))
-	if !uuidRe.MatchString(id) {
-		return ""
+	for _, of := range [][2]string{{runner.EnvBotTurnID, "bot-turns"}, {runner.EnvBotGateID, "bot-gates"}} {
+		if id := strings.ToLower(strings.TrimSpace(getenv(of[0]))); id != "" {
+			if !uuidRe.MatchString(id) {
+				return ""
+			}
+			return "/v2/" + of[1] + "/" + id + "/sql"
+		}
 	}
-	return "/v2/bot-turns/" + id + "/sql"
+	return ""
 }
 
 // SQLCLI runs a read-only query for sql, schema or describe and returns the exit code.

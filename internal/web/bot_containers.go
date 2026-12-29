@@ -20,6 +20,9 @@ import (
 // calls with the container's run token: for a container turn the server takes them only with that
 // token, live and bound to this host, this turn and the container the turn was bound to.
 
+// A container bot's routine gate (README, Bots, V2 container turns) has a container and a credential of
+// its own, bound to its bot_gate_run command: it opens read-only SQL, and PDW through its gateway token.
+
 const botTurnSQLRoute = "POST /api/bot-turns/{id}/sql"
 
 func (a *app) botContainerRoutes(mux *http.ServeMux) {
@@ -28,6 +31,8 @@ func (a *app) botContainerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/bot-turns/{id}/container", a.hostWrite(a.reportBotTurnContainer))
 	mux.HandleFunc("POST /api/bot-turns/{id}/finish", a.hostWrite(a.botTurnBound(a.botTurnFinish)))
 	mux.HandleFunc(botTurnSQLRoute, a.hostRead(a.botTurnBound(a.botTurnSQL)))
+	mux.HandleFunc("POST /api/v2/bot-gates/{id}/credentials", a.hostWrite(a.mintBotGateCredential))
+	mux.HandleFunc("POST /api/bot-gates/{id}/sql", a.hostRead(a.botGateSQL))
 }
 
 // mintBotTurnGatewayToken is POST /api/v2/bot-turns/{id}/gateway-tokens {"providers", "routes",
@@ -97,6 +102,67 @@ func (a *app) mintBotTurnCredential(acct accounts.Account, host string) http.Han
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSONStatus(w, http.StatusCreated, credentialJSON{CredentialID: c.ID, Token: tok.Reveal(), Generation: c.Generation,
 			HardExpiresAt: c.HardExpiresAt, IdleTimeoutSeconds: int64(c.IdleTimeout / time.Second)})
+	}
+}
+
+// mintBotGateCredential is POST /api/v2/bot-gates/{id}/credentials {"container_id", "generation",
+// "image_digest"} → a new irt_ for the container running a container bot's routine gate, whose id is its
+// bot_gate_run command's, as mintBotTurnCredential's is a turn's. It lasts at most runcreds.MaxGateTTL and
+// ends with the command.
+func (a *app) mintBotGateCredential(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+			Generation  int    `json:"generation"`
+			ImageDigest string `json:"image_digest"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		if !validContainerID(in.ContainerID) {
+			workflowMessage(w, http.StatusBadRequest, "want a container_id")
+			return
+		}
+		ok, err := (&runtimeimage.Store{DB: a.cfg.DB}).Published(r.Context(), in.ImageDigest)
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		if !ok {
+			workflowMessage(w, http.StatusForbidden, "image_digest is not a published runtime image")
+			return
+		}
+		tok, c, err := a.runCreds.Mint(r.Context(), runcreds.MintRequest{AccountID: acct.ID, Host: host,
+			Owner: runcreds.Owner{GateID: r.PathValue("id")}, ContainerID: in.ContainerID, Generation: in.Generation})
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSONStatus(w, http.StatusCreated, credentialJSON{CredentialID: c.ID, Token: tok.Reveal(), Generation: c.Generation,
+			HardExpiresAt: c.HardExpiresAt, IdleTimeoutSeconds: int64(c.IdleTimeout / time.Second)})
+	}
+}
+
+// botGateSQL is POST /api/bot-gates/{id}/sql: a running gate's read-only SQL, as botTurnSQL is a turn's,
+// only with the gate container's own live run token.
+func (a *app) botGateSQL(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if !uuidPattern.MatchString(id) {
+			runCredentialError(w, runcreds.ErrNotFound)
+			return
+		}
+		c, err := a.runCreds.Authenticate(r.Context(), r.Header.Get(runTokenHeader),
+			runcreds.Binding{Host: host, ContainerID: r.Header.Get(runner.ContainerHeader), Owner: runcreds.Owner{GateID: id}})
+		if err == nil && c.AccountID != acct.ID {
+			err = runcreds.ErrWrongRun
+		}
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		a.botTurnSQL(acct, host)(w, r)
 	}
 }
 

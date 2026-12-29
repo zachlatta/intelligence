@@ -56,7 +56,8 @@ One binary, with these commands:
   the server's answer. `intelligence schema [<filter>]` lists the public tables and views with
   their descriptions, `intelligence describe <name>` one relation's columns, and `intelligence
   readme` prints the SQL guide (the MCP readme, with these commands for its tools). V2 bot turns
-  send queries through their agent socket to `POST /api/bot-turns/{id}/sql`. V2 workflow run
+  send queries through their agent socket to `POST /api/bot-turns/{id}/sql`, and their routines'
+  gates to `POST /api/bot-gates/{id}/sql`. V2 workflow run
   containers cannot use SQL.
 - `intelligence bot ls|show|create|reflect|message|profile|file|routine|reply|advise|quiet|notify|done|fail|session|runs`: bots
   (Bots, below). `ls` and `show <slug|id>` read the same way as `intelligence sql`. `create`,

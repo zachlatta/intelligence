@@ -209,6 +209,37 @@ func TestSQLOverBotTurnSocket(t *testing.T) {
 	}
 }
 
+// In a container bot's routine gate the socket carries its SQL, by the gate's id and with no host key.
+func TestSQLOverBotGateSocket(t *testing.T) {
+	t.Parallel()
+	sock := filepath.Join(t.TempDir(), "sql.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, sent := sqlServer(t, http.StatusOK, `{"columns":[{"name":"name"}],"rows":[["example"]],"rowCount":1}`)
+	srv := &http.Server{Handler: s.Config.Handler}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	env := map[string]string{runner.EnvAgentSock: sock, runner.EnvBotGateID: testTurn}
+	getenv := func(k string) string { return env[k] }
+	for i, cmd := range []string{"sql", "schema", "describe"} {
+		var out, errb bytes.Buffer
+		if code := SQLCLI(t.Context(), cmd, []string{"bots"}, getenv, nil, &out, &errb, nil); code != 0 || out.String() != "name\nexample\n" {
+			t.Fatalf("%s: exit %d, output %q, error %q", cmd, code, out.String(), errb.String())
+		}
+		if r := (*sent)[i]; r.Path != "POST /v2/bot-gates/"+testTurn+"/sql" || r.Auth != "" {
+			t.Fatalf("%s: unexpected socket request %+v", cmd, r)
+		}
+	}
+	for _, id := range []string{"", "nope", testTurn + "/../other"} {
+		env[runner.EnvBotGateID] = id
+		if code := SQLCLI(t.Context(), "sql", []string{"SELECT 1"}, getenv, nil, io.Discard, io.Discard, nil); code != 1 || len(*sent) != 3 {
+			t.Errorf("gate %q: exit %d, %d requests", id, code, len(*sent))
+		}
+	}
+}
+
 func TestSchemaAndDescribeCLI(t *testing.T) {
 	t.Parallel()
 	s, sent := sqlServer(t, http.StatusOK, `{"columns":[{"name":"name","type":"text"}],"rows":[["workflow_runs"]],"rowCount":1,"truncated":false}`)

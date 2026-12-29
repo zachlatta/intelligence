@@ -352,6 +352,14 @@ origin (another site's request is refused with 403), and those with a body must 
   `POST /v2/bot-turns/{id}/sql` from the active bot turn's socket with its host key,
   `X-Intelligence-Run-Token` and `X-Intelligence-Container`. The token must be live and bound
   to that turn and container. Workflow run credentials cannot use this route.
+- `POST /api/bot-gates/{id}/sql` is the same for a container bot's running routine gate, whose id is
+  its `bot_gate_run` command's: the host forwards `POST /v2/bot-gates/{id}/sql` from the gate
+  container's socket. 401 once the gate has ended, 403 for another gate's, container's, host's or
+  account's token.
+- `POST /api/v2/bot-gates/{id}/credentials` `{"container_id", "generation", "image_digest"}` with
+  the host key: that gate container's `irt_` root, for at most 2 minutes. 201 as
+  `POST /api/v2/runs/{id}/credentials` answers, without `account_id`; 403 for an unpublished image or
+  a gate on another host, 404 for none in the account, 409 for one that is not running or has no container.
 - `GET /api/host/binary/{os}/{arch}`: the host binary at the server's version.
 - `GET /install-host`: the standalone host installer (`deploy/install-host`) with `HOST_SERVER` defaulted to this server's origin.
 - `GET /dictation.js`: the dictation engine shared by the new agent and workspace forms, the new

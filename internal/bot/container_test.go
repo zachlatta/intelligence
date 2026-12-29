@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -27,8 +28,8 @@ func (f *engineFixture) publishImage() {
 // A container bot's turn goes to a ready container host as a bot_turn_start with its container:
 // the newest runtime image, the bot's providers and the pdw route. With no image published the turn is tried again later; with no container
 // host it waits; the reconciler leaves a running container turn to its host's watcher; its
-// workspace sync collects the container; and a gate is refused (501) until containers run gates.
-func TestContainerLauncherStartsCollectsAndRefusesGates(t *testing.T) {
+// workspace sync collects the container.
+func TestContainerLauncherStartsAndCollects(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.e.Container = ContainerLauncher{}
@@ -92,9 +93,100 @@ func TestContainerLauncherStartsCollectsAndRefusesGates(t *testing.T) {
 	if len(collects) != 1 || !strings.Contains(string(collects[0].Args), `"container": true`) || collects[0].Host != "box-1" {
 		t.Fatalf("collects = %+v", collects)
 	}
+}
 
-	if _, err := (ContainerLauncher{}).RunGate(f.ctx, nil, GateSpec{}); Status(err) != 501 {
-		t.Fatalf("gate = %v", err)
+// A container bot's gates, a scheduled slot's and a test's, saved or being written, go to a ready
+// container host as a bot_gate_run with its container: the newest runtime image, the pdw route, no
+// model provider and the bot's files as they are now. The verdict wakes the routine or does not.
+func TestContainerGates(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.e.Container = ContainerLauncher{}
+	f.e.GateTestWait = 10 * time.Second
+	sp := spec("boxed")
+	sp.Runtime = RuntimeContainer
+	b, err := f.s.Create(f.ctx, f.ann, owner, sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`INSERT INTO bot_files (account_id, bot_id, path, content, sha256, origin_class) VALUES ($1, $2, 'state/seen.json', '{"n":1}', $3, 'owner')`,
+		f.ann, b.ID, strings.Repeat("a", 64))
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "boxed", RoutineSpec{Name: str("PRs"), Instructions: str("Check PRs."),
+		Every: str("15m"), GateCommand: str("./check")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Neither a paseo host nor no image will do.
+	f.host(f.ann, "plain")
+	_, err = f.e.TestGate(f.ctx, f.ann, owner, "boxed", r.ID, "")
+	wantStatus(t, err, 503)
+	f.containerHost(f.ann, "box-1")
+	_, err = f.e.TestGate(f.ctx, f.ann, owner, "boxed", r.ID, "")
+	wantStatus(t, err, 409)
+	f.publishImage()
+	f.containerHost(f.ann, "box-2")
+
+	check := func(c cmd, host, command string) {
+		t.Helper()
+		var a hostclient.BotGateRunArgs
+		if err := json.Unmarshal(c.Args, &a); err != nil {
+			t.Fatal(err)
+		}
+		if a.Container == nil || c.Host != host || a.Command != command || a.BotID != b.ID || a.LaneID != "" ||
+			!strings.HasSuffix(a.Container.Image, "sha256:"+strings.Repeat("b", 64)) || len(a.Container.Providers) != 0 ||
+			!slices.Equal(a.Container.Routes, []string{"pdw"}) || a.Container.TTLSeconds != 120 {
+			t.Fatalf("gate on %s = %+v %+v", c.Host, a, a.Container)
+		}
+		if !slices.ContainsFunc(a.Files, func(f hostclient.BotFile) bool { return f.Path == "state/seen.json" && f.Content == `{"n":1}` }) {
+			t.Fatalf("gate files = %+v", a.Files)
+		}
+		if _, err := hostclient.ParseCommand(hostclient.BotGateRunKind, c.Args); err != nil {
+			t.Fatalf("the host refuses it: %v", err)
+		}
+	}
+	for i, g := range []hostclient.BotGateResult{{ValidJSON: true, Summary: "quiet"}, {ValidJSON: true, WakeAgent: true, Summary: "1 new"}} {
+		f.clock.Add(16 * time.Minute)
+		f.exec(`UPDATE hosts SET last_seen = $1`, f.clock.Now())
+		if i == 1 {
+			f.exec(`UPDATE bot_routines SET gate_good_host = 'box-2' WHERE id = $1`, r.ID) // preferred
+		}
+		f.pass()
+		gates := f.commands(hostclient.BotGateRunKind)
+		if len(gates) != i+1 {
+			t.Fatalf("slot %d: %d gates", i, len(gates))
+		}
+		check(gates[i], []string{"box-1", "box-2"}[i], "./check")
+		f.finish(gates[i].ID, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &g}, "")
+		if n := f.count(`SELECT count(*) FROM bot_turns WHERE routine_id = $1`, r.ID); n != i {
+			t.Fatalf("slot %d: %d turns", i, n)
+		}
+	}
+
+	f.answerGateTests(hostclient.BotGateResult{ValidJSON: true, WakeAgent: true, Summary: "2 new"})
+	for i, c := range [][2]string{{r.ID, ""}, {"", "./draft"}} {
+		f.clock.Add(time.Second)
+		res, err := f.e.TestGate(f.ctx, f.ann, owner, "boxed", c[0], c[1])
+		if err != nil || !res.OK || !res.WakeAgent || res.Summary != "2 new" {
+			t.Fatalf("test %d = %+v (%v)", i, res, err)
+		}
+		gates := f.commands(hostclient.BotGateRunKind)
+		check(gates[2+i], res.Host, []string{"./check", "./draft"}[i])
+	}
+
+	// The bot's own host and no other, when it has one.
+	f.exec(`UPDATE bots SET host = 'plain' WHERE id = $1`, b.ID)
+	_, err = f.e.TestGate(f.ctx, f.ann, owner, "boxed", "", "./draft")
+	wantStatus(t, err, 503)
+	f.exec(`UPDATE bots SET host = 'box-2' WHERE id = $1`, b.ID)
+	if res, err := f.e.TestGate(f.ctx, f.ann, owner, "boxed", "", "./draft"); err != nil || res.Host != "box-2" {
+		t.Fatalf("on its own host = %+v (%v)", res, err)
+	}
+	if w, ew := f.e.gateTestWait(RuntimePaseo), f.e.gateTestWait(RuntimeContainer); w != ew {
+		t.Fatalf("a set wait is any runtime's: %s, %s", w, ew)
+	}
+	f.e.GateTestWait = 0
+	if w := f.e.gateTestWait(RuntimeContainer); w <= f.e.gateTestWait(RuntimePaseo) {
+		t.Fatalf("a container's gate test waits %s", w)
 	}
 }
 

@@ -860,8 +860,9 @@ turn settling asks for the next as soon as it is due:
   scheduled slot would use, waits up to 35 seconds for it and answers `{ok, validJson, wakeAgent,
   exitCode, summary, data, stdout, stderr, error, durationMs, host, commandId}` (`ok` is a verdict
   a slot would act on). It costs no model and changes nothing of the routine's: no firing, no
-  turn, no failure count. A host that does not answer in time gives `ok: false` with why; a
-  container bot's gate is refused (501). `intelligence bot routine test-gate <bot> <routine id>`
+  turn, no failure count. A host that does not answer in time gives `ok: false` with why. A
+  container bot's gate runs in a container of its own (V2 container turns, Its gates), and its test
+  waits up to 80 seconds. `intelligence bot routine test-gate <bot> <routine id>`
   (or `--gate <command>`) prints the answer and exits 1 unless `ok`.
 - **Turns.** A lane runs at most one turn at a time (`starting` or `running`), the oldest queued
   first and chat before other work, while the bot has a place for it (Lanes, above); the next also
@@ -1355,8 +1356,7 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   this one, so each has a container and credential of its own), the bot's providers, `claudeModels` (Run
   containers (V2): Claude models), and the gateway route `pdw` (full PDW write access;
   PDW's own review gate still governs mutations).
-  Container turns never reuse a warm agent, and a routine with a gate command is refused (501)
-  until containers run gates.
+  Container turns never reuse a warm agent.
 - **In the container.** The host starts the container (its network fence, gateway relay and run
   credential as any V2 run's), writes the bot's files into `/work/bot` (`runner.BotWorkDir`, mode
   0700; apart from `/work/<repo>`, a checkout of the bot's `repo_url` when it has one, which must
@@ -1388,6 +1388,31 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   bot is not archived. Its PDW child is
   `intelligence-bot-<turn>` and asserts `bot:<slug>` (secret broker's pdw engine, in `docs/runtime-and-security.md`); an issuer
   that may not assert that principal mints the child without one, for proposals too.
+- **Its gates** (`ContainerLauncher.RunGate`, `internal/runner/bot_gate.go`). A routine's gate, a
+  slot's or a test's, runs in a fenced container of its own, never in a turn's or on the host. It goes
+  to the bot's (or routine's) `host` when set, else the gate's preferred host while that is a ready
+  container host, else the first, as `bot_gate_run` with `container`: the newest published runtime image,
+  the route `pdw` and no model provider.
+  - *In it.* The host writes the bot's current files into `/work/bot` and runs `sh -c <command>` there,
+    with no Paseo daemon or agent, `INTELLIGENCE_BOT_ID`, `INTELLIGENCE_BOT_DIR` and
+    `INTELLIGENCE_BOT_GATE_ID` (the command's id). The limits are a host gate's: 30 seconds, 1 MiB of
+    stdout, 64 KiB of stderr, and only a valid verdict wakes the agent. The image is pulled and the
+    container started before the 30 seconds begin.
+  - *Its files are not kept.* What a gate writes goes with its container. A gate that remembers what it
+    has seen must read that from SQL, PDW or a file that a turn of the bot saved.
+  - *Its credential* (`run_credentials.gate_command_id` and `gate_bot_id`), minted with
+    `POST /api/v2/bot-gates/{id}/credentials` while the command is `sent` or `running`, lasts at most 2
+    minutes. The host revokes it once the command ends, and the command's end in the database does
+    too, however it ends. It opens the account's read-only SQL (`intelligence sql`, `schema`, `describe`,
+    through the agent socket's one route, `/v2/bot-gates/{id}/sql`) and PDW, as the bot
+    (`bot:<slug>`) with a turn's write access but no approval tokens. It opens no turn's or run's
+    routes, secret, SSH or Git credential, and no other site.
+  - *Its end.* The container, network, credential and directory are gone before the host answers,
+    after a timeout, an error or a cancellation too. A gate whose container could not start or be removed
+    is a failed command, not a verdict. The container ends itself after 2 minutes should its host die,
+    and that host's next start clears away the rest.
+  - *Releases.* A host older than this refuses the command, and a secret broker older than this refuses
+    its PDW calls. Both fail closed.
 - **Its end.** The host watches the agent: idle twice in a row, it reads the container's Paseo
   timeline in transcript order and posts `POST /api/bot-turns/{id}/finish` with the last text, the ids
   of the replies its tool calls show, in order (`replyIds`), and how many of them come before that text
@@ -1502,6 +1527,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/checks` `{"ask", "requests"?, "access"?, "queue"?: {"repo", "mode"}}` | the turn's host | 201 a live check of what the turn is about to ask the owner about (Check before asking, above): `{"id", "needsOwner", "items", "ownerSaid", "questions"?, "next"}`; 404 a request that is not the account's |
 | `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?, "check"?}`, or `{"withdraw", "withdrawReason"?}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; `request` is the id of the proposal, permission request or run at its sign-off that a `decision` is about; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary, 1 urgent and 1 emergency a turn (429); `emergency` needs `allow_emergency_notices` (403) |
 | `POST /api/bot-turns/{id}/sql` `{"query", "limit"?}` | the active container turn's host with its bound run token and container ID | same account-wide read-only query, limits and response as `POST /api/sql` |
+| `POST /api/bot-gates/{id}/sql` `{"query", "limit"?}` | the host running that gate, with its container's run token and container ID | the same, for a container bot's running gate |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
 | `GET /api/bot-turns/{id}/owner-profile`, `POST` `{"op": "get"\|"append"\|"write"\|"note"\|"dismiss", ...}` | the turn's host | About you: any bot reads it; the primary bot appends (`text`, `reason`), writes (`content`, `expectSha256`, `reason`), both with `evidenceMessage`? and `notes`? (a pending note is needed unless the turn answers only the owner), and dismisses `notes`; any other bot leaves a `note` (`text`, `ownerMessage`?), in a turn that answers only the owner. 403 when it does not rest on the owner's own words (About you, above) |
 | `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |

@@ -253,7 +253,7 @@ func TestEngineGateTestTimesOut(t *testing.T) {
 	}
 	_, err = f.e.TestGate(f.ctx, f.ann, owner, "boxed", "", "true")
 	if err == nil || Status(err) < 400 {
-		t.Fatalf("a container bot's gate test: %v", err)
+		t.Fatalf("a container bot's gate test with no container runtime: %v", err)
 	}
 }
 

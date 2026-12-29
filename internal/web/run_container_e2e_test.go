@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
@@ -114,6 +115,12 @@ func (f *fakeEngine) Run(_ context.Context, s runner.ContainerSpec) error {
 	f.tmpfsMu.Unlock()
 	f.t.Cleanup(func() { _ = os.RemoveAll(root) })
 	env := f.hostEnv(s)
+	if slices.Contains(s.Cmd, "bot-gate") { // a routine gate's container runs nothing but its gate (ExecStreams)
+		f.mu.Lock()
+		f.specs[s.Name], f.runs[s.Name] = s, s.Labels[runner.LabelRun]
+		f.mu.Unlock()
+		return nil
+	}
 	if s.Entrypoint == "" {
 		// The image's entrypoint runs before the command, with the container's environment; a
 		// failure there ends the container before its runner starts.
@@ -324,6 +331,23 @@ func (f *fakeEngine) Exec(ctx context.Context, container, _, _ string, argv []st
 		}
 	}
 	return f.execRunnerDirect(ctx, s, argv)
+}
+
+func (f *fakeEngine) EnsureImage(context.Context, string) error { return nil }
+
+func (f *fakeEngine) ExecStreams(ctx context.Context, container, _, _ string, argv []string, stdout, stderr io.Writer) (int, error) {
+	f.mu.Lock()
+	s, ok := f.specs[container]
+	f.mu.Unlock()
+	if !ok {
+		return 1, nil
+	}
+	env := f.hostEnv(s)
+	code := runner.Main(ctx, argv[2:], func(k string) string { return env[k] }, stdout, stderr)
+	if ctx.Err() != nil {
+		return -1, ctx.Err()
+	}
+	return code, nil
 }
 
 func (f *fakeEngine) stop(container string, wait bool) {

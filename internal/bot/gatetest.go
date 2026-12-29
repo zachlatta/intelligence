@@ -28,6 +28,10 @@ const DefaultGateTestWait = 35 * time.Second
 // gateTestTTL is how long a gate test's command waits for a host to take it.
 const gateTestTTL = time.Minute
 
+// containerGateRoom is how much longer both are for a container bot's gate, whose container starts
+// first and goes before the host answers.
+const containerGateRoom = 45 * time.Second
+
 // GateTest is a gate test's answer: whether its verdict is one a routine acts on (OK: exit 0, a
 // valid JSON verdict, no error), what the verdict said, and what the gate printed.
 type GateTest struct {
@@ -45,9 +49,12 @@ type GateTest struct {
 	CommandID  string          `json:"commandId"`
 }
 
-func (e *Engine) gateTestWait() time.Duration {
-	if e.GateTestWait > 0 {
+func (e *Engine) gateTestWait(runtime string) time.Duration {
+	switch {
+	case e.GateTestWait > 0:
 		return e.GateTestWait
+	case runtime == RuntimeContainer:
+		return DefaultGateTestWait + containerGateRoom
 	}
 	return DefaultGateTestWait
 }
@@ -58,11 +65,13 @@ func (e *Engine) gateTestWait() time.Duration {
 // (ActionBotGateTestCommand), which also runs only where it may change the bot's routines.
 func (e *Engine) TestGate(ctx context.Context, account int64, actor Actor, ref, routineID, command string) (GateTest, error) {
 	var d Dispatch
+	var runtime string
 	err := e.Store.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, false)
 		if err != nil {
 			return err
 		}
+		runtime = b.Runtime
 		action := ActionBotGateTestCommand
 		if routineID != "" {
 			action = ActionBotGateTest
@@ -104,14 +113,18 @@ func (e *Engine) TestGate(ctx context.Context, account int64, actor Actor, ref, 
 			}
 			b.Host = cmp.Or(away, b.Host)
 		}
+		ttl := gateTestTTL
+		if runtime == RuntimeContainer {
+			ttl += containerGateRoom
+		}
 		d, err = e.launcher(b.Runtime).RunGate(ctx, tx, GateSpec{Account: account, Bot: b, Now: e.Store.now(), PreferHost: prefer, Stay: stay,
-			TTL: gateTestTTL, Args: args})
+			TTL: ttl, Args: args})
 		return err
 	})
 	if err != nil {
 		return GateTest{}, err
 	}
-	return e.awaitGate(ctx, d)
+	return e.awaitGate(ctx, d, e.gateTestWait(runtime))
 }
 
 // savedGate is routine id's gate command (no lock: a test changes nothing of the routine's).
@@ -135,10 +148,10 @@ func savedGate(ctx context.Context, tx pgx.Tx, account int64, botID, id string) 
 	return gate, nil
 }
 
-// awaitGate waits, up to gateTestWait, for d's bot_gate_run to finish, and reads its verdict.
-func (e *Engine) awaitGate(ctx context.Context, d Dispatch) (GateTest, error) {
+// awaitGate waits, up to limit, for d's bot_gate_run to finish, and reads its verdict.
+func (e *Engine) awaitGate(ctx context.Context, d Dispatch, limit time.Duration) (GateTest, error) {
 	out := GateTest{Host: d.Host, CommandID: d.CommandID}
-	wait, cancel := context.WithTimeout(ctx, e.gateTestWait())
+	wait, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	var changed <-chan struct{}
 	if e.Changes != nil {
@@ -172,7 +185,7 @@ func (e *Engine) awaitGate(ctx context.Context, d Dispatch) (GateTest, error) {
 			if ctx.Err() != nil {
 				return out, ctx.Err()
 			}
-			out.Error = fmt.Sprintf("host %s did not answer within %s: is it connected?", d.Host, e.gateTestWait())
+			out.Error = fmt.Sprintf("host %s did not answer within %s: is it connected?", d.Host, limit)
 			return out, nil
 		case <-changed:
 		case <-tick.C:

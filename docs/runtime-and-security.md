@@ -1721,7 +1721,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   `/v2/bot-turns/{id}/(reply|advise|quiet|notify|files|sql|owner-profile|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate|cancel)`
   and `.../workflows/<id>/runs`, with the run credential and the container id added too, and of the
   agent's headers only `Accept`, `X-Paseo-Agent-Id` and `Idempotency-Key` (Bots, V2 container turns
-  and Agent sessions).
+  and Agent sessions). A container bot's routine gate's socket forwards only `/v2/bot-gates/{id}/sql`.
 - **Liveness.** Every minute the host also samples the container's cgroup CPU for the stall
   watchdog (Run container liveness (V2), below).
 - **Credentials.** Every minute the host heartbeats the run credential, renews it (same container

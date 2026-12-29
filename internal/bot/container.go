@@ -13,6 +13,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runcreds"
 )
 
 // The container runtime (README, Bots: V2 container turns): a bot whose runtime is container runs
@@ -41,15 +42,16 @@ type ContainerLauncher struct {
 }
 
 // pickContainerHost is the account's available, ready container host for the bot: bot.host when set
-// (and a container host), else the first by name; only one that may run bots.
-func pickContainerHost(ctx context.Context, tx pgx.Tx, account int64, pinned string, now time.Time) (string, error) {
+// (and a container host), else prefer when it is one of them, else the first by name; only one that may
+// run bots.
+func pickContainerHost(ctx context.Context, tx pgx.Tx, account int64, pinned, prefer string, now time.Time) (string, error) {
 	var host string
 	err := tx.QueryRow(ctx, `SELECT h.name FROM hosts h
 		JOIN host_capacity c ON c.host = h.name AND c.runtime IN ('container', 'both')
 		WHERE EXISTS (SELECT 1 FROM host_keys k WHERE k.host = h.name AND k.account_id = $1)
 		  AND c.lifecycle = 'ready' AND host_availability(h, $3::timestamptz) = 'available' AND h.bot_turns_allowed
 		  AND ($2 = '' OR h.name = $2)
-		ORDER BY h.name LIMIT 1`, account, pinned, now).Scan(&host)
+		ORDER BY h.name = $4 DESC, h.name LIMIT 1`, account, pinned, now, prefer).Scan(&host)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if pinned != "" {
 			ok, err := mayRunBots(ctx, tx, pinned)
@@ -63,15 +65,21 @@ func pickContainerHost(ctx context.Context, tx pgx.Tx, account int64, pinned str
 	return host, err
 }
 
+// newestImage is the newest published runtime image.
+func newestImage(ctx context.Context, tx pgx.Tx) (string, error) {
+	var image string
+	err := tx.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&image)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", &Error{Status: 409, Msg: "no runtime image is published yet (intelligence runtime-image publish)"}
+	}
+	return image, err
+}
+
 // containerSpec is what the bot's turn container runs: the newest runtime image, the bot's model
 // providers and provider (the one its turn runs on, which a model group chooses), and the pdw
 // route (every bot gets full PDW access).
 func containerSpec(ctx context.Context, tx pgx.Tx, b Bot, provider string, ttl time.Duration) (*hostclient.BotContainerSpec, error) {
-	var image string
-	err := tx.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&image)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, &Error{Status: 409, Msg: "no runtime image is published yet (intelligence runtime-image publish)"}
-	}
+	image, err := newestImage(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +93,7 @@ func containerSpec(ctx context.Context, tx pgx.Tx, b Bot, provider string, ttl t
 }
 
 func (l ContainerLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (Dispatch, error) {
-	host, err := pickContainerHost(ctx, tx, s.Account, s.Bot.Host, s.Now)
+	host, err := pickContainerHost(ctx, tx, s.Account, s.Bot.Host, "", s.Now)
 	if err != nil {
 		return Dispatch{}, err
 	}
@@ -117,11 +125,21 @@ func (ContainerLauncher) CollectWorkspace(ctx context.Context, tx pgx.Tx, s Coll
 	return enqueue(ctx, tx, s.Host, hostclient.BotWorkspaceCollectKind, s.Args, collectTTL, s.Now)
 }
 
-// ErrContainerGate: a container bot's routine has nowhere to run a gate command yet.
-var ErrContainerGate = &Error{Status: 501, Msg: "a container bot's routine cannot run a gate command yet: remove the gate, or run the bot on paseo"}
-
-func (ContainerLauncher) RunGate(context.Context, pgx.Tx, GateSpec) (Dispatch, error) {
-	return Dispatch{}, ErrContainerGate
+// RunGate runs the gate in a container of its own, on the bot's host when it has one, else the one it
+// prefers while that is a ready container host, else the first: with the bot's files, its account's
+// read-only SQL and the pdw route, and no model provider.
+func (ContainerLauncher) RunGate(ctx context.Context, tx pgx.Tx, s GateSpec) (Dispatch, error) {
+	host, err := pickContainerHost(ctx, tx, s.Account, s.Bot.Host, s.PreferHost, s.Now)
+	if err != nil {
+		return Dispatch{}, err
+	}
+	image, err := newestImage(ctx, tx)
+	if err != nil {
+		return Dispatch{}, err
+	}
+	s.Args.LaneID, s.Args.AfterTurn, s.Args.KeepFiles = "", "", nil // a folder of a host's
+	s.Args.Container = &hostclient.BotContainerSpec{Image: image, Routes: []string{"pdw"}, TTLSeconds: int64(runcreds.MaxGateTTL / time.Second)}
+	return enqueueBefore(ctx, tx, host, hostclient.BotGateRunKind, s.Args, cmp.Or(s.TTL, gateTTL), s.Before, s.Now)
 }
 
 // TurnContainer returns the turn's runtime, bound container (empty until mint) and whether

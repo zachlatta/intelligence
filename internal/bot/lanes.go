@@ -319,9 +319,14 @@ func otherTurns(ctx context.Context, tx pgx.Tx, botID, turn string) ([]OtherTurn
 
 // gateArgs run command as routine's gate, or with no routine as one being written. A routine's
 // runs in its lane's folder (one on a host of its own always has one), with the bot's files as they are now unless its turn is at work there:
-// the routine itself, the bot's other threads and the owner all change them between its turns.
+// the routine itself, the bot's other threads and the owner all change them between its turns. A container
+// bot's gate has a container of its own, so it always gets them.
 func (e *Engine) gateArgs(ctx context.Context, tx pgx.Tx, b Bot, routine, command string, now time.Time) (hostclient.BotGateRunArgs, error) {
 	args := hostclient.BotGateRunArgs{BotID: b.ID, Command: command}
+	if b.Runtime == RuntimeContainer {
+		err := addGateFiles(ctx, tx, b.ID, &args)
+		return args, err
+	}
 	if routine == "" {
 		return args, nil
 	}
@@ -334,13 +339,19 @@ func (e *Engine) gateArgs(ctx context.Context, tx pgx.Tx, b Bot, routine, comman
 		b.ID, routine, now).Scan(&busy); err != nil || busy {
 		return args, err
 	}
-	rows, err := tx.Query(ctx, `SELECT path, content FROM bot_files WHERE bot_id = $1 ORDER BY `+sentFileOrder, b.ID)
+	err := addGateFiles(ctx, tx, b.ID, &args)
+	return args, err
+}
+
+// addGateFiles puts the bot's files in args, as far as they fit.
+func addGateFiles(ctx context.Context, tx pgx.Tx, botID string, args *hostclient.BotGateRunArgs) error {
+	rows, err := tx.Query(ctx, `SELECT path, content FROM bot_files WHERE bot_id = $1 ORDER BY `+sentFileOrder, botID)
 	if err != nil {
-		return args, err
+		return err
 	}
 	files, err := pgx.CollectRows(rows, pgx.RowToStructByPos[hostclient.BotFile])
 	if err != nil {
-		return args, err
+		return err
 	}
 	room := sendRoom{hostclient.BotMaxFiles, maxSentFileBytes}
 	for _, f := range files {
@@ -352,7 +363,7 @@ func (e *Engine) gateArgs(ctx context.Context, tx pgx.Tx, b Bot, routine, comman
 			args.KeepFiles = append(args.KeepFiles, f.Path)
 		}
 	}
-	return args, nil
+	return nil
 }
 
 // dropGateFiles takes the bot's files out of a finished bot_gate_run: a gate runs often, and the
