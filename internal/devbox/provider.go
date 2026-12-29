@@ -129,10 +129,14 @@ type CreateReq struct {
 	SpendCapUSD float64
 	// Skip are listings never to order (QuoteRequest.Skip).
 	Skip []string
+	// RefreshSkip reloads provider cooldowns before choosing each replacement.
+	RefreshSkip func(context.Context) ([]string, error)
 	// Resume is set when a Create for this box was interrupted (its server process restarted): go on
 	// with the order or server it names, and never place another order. The LUKS passphrase died with
 	// the process, so a server that was already installed is installed again.
 	Resume Resume
+	// BeforeOrder checks that the order step is durable before sending the first order.
+	BeforeOrder func(context.Context) error
 	// OnOrderRefused records each refusal before trying another listing. An error stops Create.
 	OnOrderRefused func(ctx context.Context, refused *OrderRefusedError) error
 	// OnOrderPlaced records the order and the listing actually bought before waiting for delivery,

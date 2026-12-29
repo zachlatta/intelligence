@@ -791,7 +791,8 @@ func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountI
 	for _, inst := range instances {
 		// Already tearing down: use a non-blocking box lock so a wipe job committing its wipe
 		// record never stalls the account's reconciliation tick.
-		if inst.state == "wiping" || inst.state == "deleting" {
+		tearingDown := inst.state == "wiping" || inst.state == "deleting"
+		if tearingDown {
 			boxLocked, err := tryLockBoxTx(ctx, tx, inst.id)
 			if err != nil {
 				return nil, nil, nil, err
@@ -799,23 +800,21 @@ func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountI
 			if !boxLocked {
 				continue
 			}
-			accrued := AccruedCost(inst.createdAt, now, inst.hourlyUSD, inst.monthlyUSD)
-			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET accrued_usd = $2 WHERE id = $1 AND state <> 'failed'`, inst.id, accrued); err != nil {
-				return nil, nil, nil, err
-			}
-			continue
-		}
-
-		// Acquire per-box lock strictly after AccountLockKey(accountID), in ascending id order.
-		if err := lockBoxTx(ctx, tx, inst.id); err != nil {
+		} else if err := lockBoxTx(ctx, tx, inst.id); err != nil {
 			return nil, nil, nil, err
 		}
 
-		// Accrue hourly cost.
+		// Create may have settled a failure or recorded a replacement's rates and
+		// cost since the read. Never overwrite either with the old estimate.
 		accrued := AccruedCost(inst.createdAt, now, inst.hourlyUSD, inst.monthlyUSD)
-		// (not a box whose Create failed since it was read: that settled its cost)
-		if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET accrued_usd = $2 WHERE id = $1 AND state <> 'failed'`, inst.id, accrued); err != nil {
+		tag, err := tx.Exec(ctx, `UPDATE devbox_instances SET accrued_usd = $2
+			WHERE id = $1 AND state <> 'failed' AND hourly_usd = $3 AND monthly_usd = $4`,
+			inst.id, accrued, inst.hourlyUSD, inst.monthlyUSD)
+		if err != nil {
 			return nil, nil, nil, err
+		}
+		if tearingDown || tag.RowsAffected() == 0 {
+			continue
 		}
 
 		// Its teardown has begun and waits only for its last session upload.

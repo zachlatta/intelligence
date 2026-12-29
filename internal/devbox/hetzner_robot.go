@@ -669,6 +669,12 @@ func (p *RobotProvider) pickEquivalent(ctx context.Context, req CreateReq, tried
 	if err != nil {
 		return listing{}, false, err
 	}
+	if req.RefreshSkip != nil {
+		req.Skip, err = req.RefreshSkip(ctx)
+		if err != nil {
+			return listing{}, false, fmt.Errorf("refreshing refused listings: %w", err)
+		}
+	}
 	var subs []listing
 	for _, pr := range products {
 		if tried[pr.ID] || slices.Contains(req.Skip, strconv.Itoa(pr.ID)) {
@@ -707,15 +713,20 @@ func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (st
 	tried := map[int]bool{}
 	var lastRefusal *OrderRefusedError
 	try := func(l listing) (RobotTransaction, bool, error) {
-		tried[l.product.ID] = true
 		keyFP, err := key()
 		if err != nil {
 			return RobotTransaction{}, false, err
+		}
+		if len(tried) == 0 && req.BeforeOrder != nil {
+			if err := req.BeforeOrder(ctx); err != nil {
+				return RobotTransaction{}, false, err
+			}
 		}
 		// Once sent, an order may be taken: a shutdown must not lose Robot's answer.
 		if err := ctx.Err(); err != nil {
 			return RobotTransaction{}, false, err
 		}
+		tried[l.product.ID] = true
 		tx, err := p.Robot.OrderMarket(context.WithoutCancel(ctx), l.product.ID, []string{keyFP}, p.TestOrders)
 		if err != nil {
 			if productGone(err) {
