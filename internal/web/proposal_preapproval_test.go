@@ -16,7 +16,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// Tests for proposals that a pre-approval grant covers (README, Pre-approved proposals): filed and
+// Tests for proposals that a pre-approval grant covers (docs/workflows.md): filed and
 // applied in one request, by a token or a bot's session. Every name here is invented.
 
 type preapproved struct {

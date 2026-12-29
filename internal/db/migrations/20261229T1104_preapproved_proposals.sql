@@ -1,4 +1,4 @@
--- A proposal that a grant of the owner's covers is applied as it is filed (README, Pre-approved proposals).
+-- A proposal that a grant of the owner's covers is applied as it is filed (docs/workflows.md).
 -- Applying an agent's own proposals is a permission of its own: a token approved for proposal-approve,
 -- which never takes a proposal its own agent filed, does not gain it.
 ALTER TABLE agent_approval_tokens

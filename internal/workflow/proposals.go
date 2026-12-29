@@ -361,11 +361,18 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 	switch {
 	case isBot, isPost: // PrepareProposalTx and PreparePostTx validate the payload in the transaction.
 	case IsGroupOperation(r.Operation): // prepareGroupTx validates each item in the transaction.
+		r.Workflows = copyWorkflowChanges(r.Workflows) // as below, for each
 	case r.Operation == "delete" || r.Operation == "run":
 		if r.Workflow != nil {
 			return "", "", bad("%s takes no workflow", r.Operation)
 		}
 	default:
+		if r.Workflow != nil {
+			// Version and defaults belong to the proposed state. Keep the caller's
+			// request intact if File rolls back for a bot's check before asking.
+			target := *r.Workflow
+			r.Workflow = &target
+		}
 		if err := checkProposedWorkflow(r.Workflow); err != nil {
 			return "", "", err
 		}

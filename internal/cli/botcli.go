@@ -109,7 +109,7 @@ include --reason saying which request of the owner's this belongs to, and make t
       e.g. to let one bot run three turns at once: intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works" --reason "Owner asked in chat"
   intelligence bot propose delete <bot> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [--base-updated-at <RFC3339>]
   intelligence bot propose unarchive <bot> --summary <text> [--slug <new slug>] [--base-updated-at <RFC3339>]
-      Each takes [--auto-approve] [--token <id>] [--token-file <path>] [--idempotency-key <key>]: with an agent
+      Each takes [--check <id>] [--auto-approve] [--token <id>] [--token-file <path>] [--idempotency-key <key>]: with an agent
       approval token (also $INTELLIGENCE_AGENT_TOKEN) of scope all that covers the change (create, bot_edit,
       bot_delete, bot_unarchive), it is applied at once (status applied). --auto-approve refuses it otherwise;
       without that flag it waits for the owner. A bot's own session never covers a change to a bot.
@@ -713,7 +713,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if err != nil || strings.TrimSpace(sum) == "" {
 			return usage(errors.Join(errors.New("propose needs --summary <text>|@<file>|-"), err))
 		}
-		req := map[string]any{"summary": sum}
+		req := withCheck[any](map[string]any{"summary": sum}, *check)
 		rsn, err := proposalReason(readText, visited, *reason, *why)
 		if err != nil {
 			return usage(err)
@@ -792,7 +792,6 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 				return usage(err)
 			}
 			req["operation"], req["post"] = workflow.ChannelPost, post
-			withCheck[any](req, *check)
 		default:
 			return usage(fmt.Errorf("propose %q: want create, update, delete, unarchive or post", sub))
 		}

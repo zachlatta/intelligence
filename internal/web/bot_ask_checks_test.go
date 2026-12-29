@@ -142,6 +142,51 @@ func (f *filingFixture) group(kind string) []string {
 	return f.ids
 }
 
+// Only a proposal that would ask someone needs a check. A retry with the same key
+// reads the existing proposal even when that proposal is still waiting.
+func TestBotProposalChecksOnlyWhenItWouldWait(t *testing.T) {
+	t.Parallel()
+	f := newFilingFixture(t)
+	base := "/api/bot-turns/" + f.turn
+	post := func(path, body string, headers map[string]string, want int) string {
+		t.Helper()
+		rec := call(t, anon(f.h), http.MethodPost, path, body, headers)
+		if rec.Code != want {
+			t.Errorf("%s = %d %s, want %d", path, rec.Code, rec.Body, want)
+		}
+		return rec.Body.String()
+	}
+	ask := func(path, body string) string {
+		t.Helper()
+		raw := post(path, body, hostJSON(f.key), http.StatusUnprocessableEntity)
+		if m := askCheckIDRe.FindStringSubmatch(raw); m != nil {
+			return strings.TrimSuffix(body, "}") + `,"check":"` + m[1] + `"}`
+		}
+		t.Errorf("missing check in %s", raw)
+		return ""
+	}
+	run := `{"operation":"run","workflowId":"` + f.wf + `","input":"Fix docs","repo":"/w/app","summary":"Docs","idempotencyKey":"docs"}`
+	if checked := ask(base+"/proposals", run); checked != "" {
+		post(base+"/proposals", checked, hostJSON(f.key), http.StatusCreated)
+		post(base+"/proposals", checked, hostJSON(f.key), http.StatusOK)
+	}
+	session := ask(base+"/agent-session", `{"op":"request","scope":"workflow","scopeValue":"`+f.wf+`","actions":["launch"],"ttl":"1d","reason":"Docs"}`)
+	grantBotSession(t, f.h, f.key, f.turn, session)
+	hdr := hostJSON(f.key)
+	hdr[workflow.AgentHeader], hdr[workflow.BotTurnHeader] = "agent-1", f.turn
+	raw := post("/api/workflow-proposals", strings.ReplaceAll(run, "docs", "pages"), hdr, http.StatusCreated)
+	if !strings.Contains(raw, `"autoApproved":true`) {
+		t.Errorf("expected the turn's grant to apply: %s", raw)
+	}
+	// A live launch grant cannot cover a workflow edit. The first attempt
+	// must leave neither a proposal nor a server-assigned version behind.
+	change := proposalJSON(t, map[string]any{"operation": "create", "summary": "Docs",
+		"workflow": map[string]any{"name": "Daily docs", "definition": apiWorkflowDef("host-1")}})
+	if checked := ask(base+"/proposals", change); checked != "" {
+		post(base+"/proposals", checked, hostJSON(f.key), http.StatusCreated)
+	}
+}
+
 // files proposes body (a JSON object without its end) as the turn's agent, and once more with the check it is given.
 // It answers the proposal's id, or the refusal.
 func (f *filingFixture) files(body string) (id, refusal string) {

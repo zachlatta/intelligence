@@ -23,20 +23,21 @@ func (a *app) liveChecked(ctx context.Context, bot string) context.Context {
 	return workflow.WithLiveCheck(ctx, bot)
 }
 
-// gateProposal checks a proposal that a bot's running turn files with its host's key. One whose agent is no bot's
-// turn is not a bot's question, and goes as it is.
-func (a *app) gateProposal(ctx context.Context, account int64, host, agent string, req workflow.ProposalRequest) (context.Context, error) {
+// proposalTurn finds whose question to check. Older host clients send only the agent.
+// Inferring a turn for this check never gives the client that turn's session.
+func (a *app) proposalTurn(r *http.Request, account int64, host string) (string, string, error) {
 	if !a.cfg.BotAskChecks {
-		return ctx, nil
+		return "", "", nil
 	}
-	turn, b, err := a.bots.AgentTurn(ctx, account, host, agent)
-	if err != nil || turn == "" {
-		return ctx, err
+	turn := r.PathValue("id")
+	if turn == "" {
+		turn = strings.TrimSpace(r.Header.Get(workflow.BotTurnHeader))
 	}
-	if _, err := a.bots.GateAsk(ctx, account, host, turn, bot.AskGate{Check: req.Check, Filing: &req}); err != nil {
-		return ctx, err
+	if turn != "" {
+		b, err := a.bots.TurnBot(r.Context(), account, host, turn)
+		return turn, b, err
 	}
-	return a.liveChecked(ctx, b), nil
+	return a.bots.AgentTurn(r.Context(), account, host, r.Header.Get(workflow.AgentHeader))
 }
 
 // gateEscalation checks a run's ask that a bot's turn hands over to the owner. It answers r, as it is to go on, or

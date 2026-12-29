@@ -2222,6 +2222,9 @@ an agent does in work under way is no such change: *Not proposals*, below.
   the first route for a bot that is not in a container, uses its live session. The request says who uses
   the token, as every use does (Who used it, above): with no name it is refused (400) and files nothing. `intelligence workflow propose <file>|-` and `intelligence
   bot propose` do it with `--token`, `--token-file`, `INTELLIGENCE_AGENT_TOKEN`, or the turn they run in.
+- *Checking before asking.* A bot needs no check when its grant covers the proposal or it replays a request.
+  If the proposal would wait for a decision, the usual [bot check](bots.md) applies. Send its id in
+  `check` in the proposal JSON or pass `--check <id>` to `intelligence bot propose`. The check grants no permission.
 - *What covers what.* The direct grants cover the same change as a proposal: `launch` a run of its workflows (in its
   launch repositories), `create` a new workflow or non-primary bot, and, with scope `all`, `bot_edit`, `bot_delete` and
   `bot_unarchive` theirs. `proposal-auto-approve` covers the agent's own runs in its repository or

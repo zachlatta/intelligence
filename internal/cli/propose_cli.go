@@ -16,7 +16,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// How a CLI command files a proposal, with what may pre-approve it (README, Pre-approved proposals): an agent
+// How a CLI command files a proposal, with what may pre-approve it (docs/workflows.md): an agent
 // approval token named by a flag or in the environment, else the session of the bot whose turn it runs in.
 
 type proposeFlags struct {
@@ -94,13 +94,14 @@ func (c agentTokenClient) propose(body map[string]any, f proposeFlags) (agentTok
 			return agentTokenAnswer{}, errors.New("inside a bot's container a proposal goes with the bot's own session, not a token: leave --token and --token-file out")
 		}
 		path = "/v2/bot-turns/" + turn + "/proposals"
-	} else if f.tokenFile != "" || f.tokenID != "" || strings.TrimSpace(c.getenv("INTELLIGENCE_AGENT_TOKEN")) != "" {
-		var err error
-		if c.approval, _, err = c.token(f.tokenFile, f.tokenID); err != nil {
-			return agentTokenAnswer{}, err
-		}
 	} else {
 		c.botTurn = turn
+		if f.tokenFile != "" || f.tokenID != "" || strings.TrimSpace(c.getenv("INTELLIGENCE_AGENT_TOKEN")) != "" {
+			var err error
+			if c.approval, _, err = c.token(f.tokenFile, f.tokenID); err != nil {
+				return agentTokenAnswer{}, err
+			}
+		}
 	}
 	if f.idempotencyKey == "" && c.approval == "" && turn == "" {
 		return c.do(http.MethodPost, path, "", body), nil

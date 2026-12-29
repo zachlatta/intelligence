@@ -187,6 +187,19 @@ func prepareGroupTx(ctx context.Context, tx pgx.Tx, account int64, r ProposalReq
 	return
 }
 
+// copyWorkflowChanges is changes with workflows of its own: preparing one gives it its next version, and the
+// caller's request may be filed after that.
+func copyWorkflowChanges(changes []WorkflowChange) []WorkflowChange {
+	out := slices.Clone(changes)
+	for i, c := range out {
+		if c.Workflow != nil {
+			w := *c.Workflow
+			out[i].Workflow = &w
+		}
+	}
+	return out
+}
+
 // groupFiling is what the group r would change (groupChange), for the check before a bot files it. It
 // leaves r as it is.
 func groupFiling(ctx context.Context, tx pgx.Tx, account int64, r ProposalRequest, bots BotProposalHandler) ([]byte, error) {
@@ -199,13 +212,7 @@ func groupFiling(ctx context.Context, tx pgx.Tx, account int64, r ProposalReques
 	if err := checkGroupRequest(r, schedules); err != nil {
 		return nil, err
 	}
-	r.Workflows = slices.Clone(r.Workflows)
-	for i, c := range r.Workflows {
-		if c.Workflow != nil { // it is given its next version, and is to be filed after this
-			w := *c.Workflow
-			r.Workflows[i].Workflow = &w
-		}
-	}
+	r.Workflows = copyWorkflowChanges(r.Workflows)
 	before, proposed, err := prepareGroupTx(ctx, tx, account, r, schedules, true)
 	if err != nil {
 		return nil, err

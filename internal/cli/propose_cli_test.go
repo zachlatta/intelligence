@@ -70,6 +70,7 @@ func TestProposeCLIShowsWhatMayPreapprove(t *testing.T) {
 		{"token in the environment", map[string]string{"INTELLIGENCE_AGENT_TOKEN": "iapt_env"}, []string{"-", "--idempotency-key", "k1"}, sent{token: "iapt_env", key: "k1"}, nil, true},
 		{"a token from a session outside Paseo", map[string]string{"INTELLIGENCE_AGENT_TOKEN": "iapt_env", "CLAUDE_CODE_SESSION_ID": "s1"}, []string{"-"}, sent{token: "iapt_env", agent: "claude-session:s1"}, nil, true},
 		{"a bot's turn", map[string]string{"INTELLIGENCE_BOT_TURN_ID": turn}, []string{"--auto-approve=false", "-"}, sent{turn: turn}, false, true},
+		{"a bot showing a token", map[string]string{"INTELLIGENCE_BOT_TURN_ID": turn}, []string{"-", "--token-file", file}, sent{turn: turn, token: "iapt_file"}, nil, true},
 	} {
 		got = nil
 		if code, out, errOut := run(c.env, c.args...); code != 0 || !strings.Contains(out, "applied") || len(got) != 1 {

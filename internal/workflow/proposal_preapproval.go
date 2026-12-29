@@ -16,7 +16,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/audit"
 )
 
-// Pre-approved proposals (README, Pre-approved proposals). Every change an agent makes is a proposal. One
+// Pre-approved proposals (docs/workflows.md). Every change an agent makes is a proposal. One
 // that a grant of the owner's covers is approved and applied in the transaction that files it, on the owner's
 // behalf; any other waits for the owner. The grant is a live agent approval token shown with the request, or
 // the live session of the bot whose turn files it. A grant covers:
@@ -50,10 +50,14 @@ var BotProposalGrants = map[string]string{
 
 // Preapproval is what a request that files a proposal shows for having it approved at once.
 type Preapproval struct {
-	Token   AgentToken // ID "" for none
-	AgentID string     // who acts: the agent as it calls itself, or bot:<slug>
-	Err     error      // why what was shown approves nothing (ErrAgentTokenInvalid, ErrNoBotAgentSession), with the Token if known
+	Token        AgentToken // ID "" for none
+	AgentID      string     // who acts: the agent as it calls itself, or bot:<slug>
+	Err          error      // why what was shown approves nothing (ErrAgentTokenInvalid, ErrNoBotAgentSession), with the Token if known
+	CheckPending bool       // roll back a new question until the bot checks it
 }
+
+// ErrProposalNeedsCheck means File would have left a new proposal pending. Nothing was filed.
+var ErrProposalNeedsCheck = errors.New("check whether the owner needs to decide this proposal")
 
 // FiledProposal is one proposal of a request, and the bot it is for as a request for several names it.
 type FiledProposal struct {
@@ -200,6 +204,9 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 				return err
 			}
 		}
+		if with.CheckPending && !claimed && (!wanted || cur.ID == "" || notLive != nil) {
+			return ErrProposalNeedsCheck
+		}
 		named := map[string]string{} // by the bot's id, how the request names it
 		for _, one := range reqs {
 			id, botID, err := e.proposeTx(ctx, tx, account, proposer, one)
@@ -286,6 +293,9 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 			why, ok := refusedAsNow(err)
 			if claimed || !ok {
 				return err
+			}
+			if with.CheckPending {
+				return ErrProposalNeedsCheck
 			}
 			out.Note = why
 			return nil
@@ -682,9 +692,8 @@ func (e *Engine) startProposedRunWithTokenTx(ctx context.Context, tx pgx.Tx, cur
 	return e.startRunWithDepsAndSecretsTx(runCtx, tx, cur.Account, p.workflowID(), p.input, p.host, p.repo, time.Time{}, deps, nil)
 }
 
-// applyBotProposalWithTokenTx applies bot proposal p, except what is never an agent token's to change: About you (the
-// owner's shared profile), which bots go without it, and which bots may sound an emergency at night. It may
-// only take the emergency permission away.
+// applyBotProposalWithTokenTx leaves old prompt changes and grants of emergency
+// notice permission to the owner. A token may take that permission away.
 func (e *Engine) applyBotProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur AgentToken, actor string, auto bool, p proposalRow) (string, []byte, bool, error) {
 	if e.BotProposals == nil {
 		return "", nil, false, bad("bot proposals are not enabled on this server")

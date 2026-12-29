@@ -80,12 +80,7 @@ func (a *app) proposeWorkflow(acct accounts.Account, host string) http.HandlerFu
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		ctx, err := a.gateProposal(r.Context(), acct.ID, host, r.Header.Get(workflow.AgentHeader), req)
-		if err != nil {
-			botAnswer(w, err)
-			return
-		}
-		ctx, with, err := a.hostPreapproval(r.WithContext(ctx), acct.ID, host, &req)
+		ctx, with, err := a.hostPreapproval(r, acct.ID, host, &req)
 		if err != nil {
 			workflowError(w, err)
 			return
@@ -98,7 +93,23 @@ func (a *app) proposeWorkflow(acct accounts.Account, host string) http.HandlerFu
 func (a *app) answerProposed(w http.ResponseWriter, r *http.Request, account int64, host string, req workflow.ProposalRequest, with workflow.Preapproval) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := workflow.WithProposalFilerAgent(r.Context(), r.Header.Get(workflow.AgentHeader))
+	turn, b, err := a.proposalTurn(r, account, host)
+	if err != nil {
+		botAnswer(w, err)
+		return
+	}
+	// A covered change or a replay asks nobody. If it would wait, release the
+	// filing locks before GateAsk and recheck under the lock in filingStillAsks.
+	with.CheckPending = turn != ""
 	out, err := a.propose(ctx, r, account, "host:"+host, req, with)
+	if errors.Is(err, workflow.ErrProposalNeedsCheck) {
+		if _, err := a.bots.GateAsk(ctx, account, host, turn, bot.AskGate{Check: req.Check, Filing: &req}); err != nil {
+			botAnswer(w, err)
+			return
+		}
+		with.CheckPending = false
+		out, err = a.propose(a.liveChecked(ctx, b), r, account, "host:"+host, req, with)
+	}
 	switch {
 	case errors.Is(err, workflow.ErrAgentTokenInvalid) || errors.Is(err, workflow.ErrNoBotAgentSession):
 		http.Error(w, err.Error(), http.StatusUnauthorized)

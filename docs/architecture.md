@@ -771,7 +771,7 @@ Read tools (annotated read-only):
 | `query` | `query` | One read-only SQL statement, including arbitrary joins/views |
 
 `propose_mutation` accepts workflow and bot proposals (`run` requires `workflowId`, `input` and
-`summary`) and returns id, status and approvalURL. [Pre-approved proposals](#pre-approved-proposals)
+`summary`) and returns id, status and approvalURL. [Pre-approved proposals](workflows.md#pre-approved-proposals)
 apply immediately. `withdraw_mutation` takes id and a required reason, and `propose_mutation_help`
 returns the schema and an example. `show_proposal` (annotated read-only) takes a proposal `id` or
 unique prefix and returns its `id`, `status`, `approvalURL` and, while pending, a fresh presigned
