@@ -171,6 +171,10 @@ func (e *Engine) SettleUncertainLands(ctx context.Context) error {
 			continue
 		}
 		e.landLooks.Delete(u.request)
+		// As after any other land: whoever is next in the line goes now (land_line.go).
+		if err := e.landNext(ctx, queueRepo{u.account, u.Repo}, true); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -356,7 +360,7 @@ func (e *Engine) clearHeldLand(ctx context.Context, actor QueueActor, k queueRep
 	}
 	text := fmt.Sprintf("Owner confirmed senders stopped for lease %s at %s. %s (%s at %s %s the run's commit %s.)", c.ResolveLease, c.ObservedTip, why,
 		cmp.Or(at.Branch, "The branch"), shortSha(at.Tip), saw, shortSha(u.sha))
-	return e.changeQueue(ctx, k, actor, "merge_queue.resolve_lease", "settings", "", text, func(tx pgx.Tx, s queueSettings) error {
+	err = e.changeQueue(ctx, k, actor, "merge_queue.resolve_lease", "settings", "", text, func(tx pgx.Tx, s queueSettings) error {
 		if err := leaseOver(ctx, tx, k, c.ResolveLease); err != nil {
 			return err
 		}
@@ -374,4 +378,8 @@ func (e *Engine) clearHeldLand(ctx context.Context, actor QueueActor, k queueRep
 		_, err := tx.Exec(ctx, "UPDATE repo_land_leases SET released_at = $2 WHERE id = $1 AND released_at IS NULL", c.ResolveLease, e.Now())
 		return err
 	})
+	if err == nil {
+		e.reconcileLandBestEffort(ctx) // the queue is stopped, so ordinary landings are next: V2 lands, V1 is called
+	}
+	return err
 }

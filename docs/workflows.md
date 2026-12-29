@@ -1516,7 +1516,9 @@ those that go around it (Where a landing goes). A V1 run whose change goes aroun
   pushed) proves nothing: the lease stays until it expires, or the owner clears it. A failed reading is
   tried again after ten minutes, one that proved nothing after an hour. Only the server that leads settles (`internal/lead`), and it changes only what is still held and
   uncertain under lock, so two servers of one deploy do it once. It is in the audit log as `merge_queue.land_settled`.
-  Nobody verified the deploy of a land settled as landed, and its run is told so.
+  Nobody verified the deploy of a land settled as landed, and its run is told so. Until then the land has
+  the branch: it holds the line for landings and releases (Merge queue, Releases), and nobody's turn runs
+  out meanwhile. As it settles, whoever is next in that line goes at once.
 
 #### Deploy verification (V2)
 
@@ -3964,7 +3966,8 @@ A single run that has the branch (a V2 land, or a worktree's reservation) is on 
 now**: which run, why, since when and until when at the latest. When nobody knows how its land ended, the
 owner has **Clear this landing**, with a reason, once the queue is stopped, the land's command is over and
 its tokens ended. The server reads the branch again at the press and refuses if it moved. The land itself
-stays `uncertain`. This is the same lease recovery of the queue settings API, for the owner's browser only.
+stays `uncertain`. This is the same lease recovery of the queue settings API, for the owner's browser only. The
+queue is stopped then, so the next ordinary landing goes at once, and releases once it is started again.
 Where releases run in containers there is no release host, so the server reads the branch itself, and only
 a single run's uncertain land can be cleared so.
 

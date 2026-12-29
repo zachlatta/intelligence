@@ -76,7 +76,7 @@
     <p><a href="/workflow-runs/{{.Run}}">{{.Title}}</a></p>
     <p>{{.Says}}</p>
     {{if .Unknown}}{{with .Detail}}<details><summary>Why it is not known</summary><p>{{.}}</p></details>{{end}}{{end}}
-    <p class="meta">Since {{at .Since "minute"}}, until {{at .Until "minute"}} at the latest. No other landing or release of this repository goes before then, unless this ends first.</p>
+    <p class="meta">Since {{at .Since "minute"}}, until {{at .Until "minute"}} at the latest. {{.Others}}</p>
     {{if .Unknown}}<div data-clear="{{.Lease}}" data-repo="{{$q.Repo}}" data-tip="{{.Tip}}">
       <h4>Clear this landing</h4>
       <p>It gives the branch back, so that other changes can land. By pressing it you say that nobody still pushes this landing. The server reads the branch again, and refuses if it moved. It pushes nothing, and does not say whether this change landed.</p>

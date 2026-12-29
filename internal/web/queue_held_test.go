@@ -54,7 +54,7 @@ func TestQueueClearsAHeldLanding(t *testing.T) {
 			t.Errorf("the control is there: %v, want %v", !control, control)
 		}
 	}
-	says(false, "Round totals on invoices", "Not known if it landed", "git reported no outcome", "Since <time", "until <time", "Stop the queue first.")
+	says(false, "Round totals on invoices", "Not known if it landed", "git reported no outcome", "Since <time", "until <time", "wait until it ends, then go in the order they asked", "Stop the queue first.")
 	webtest.Exec(t, d, "UPDATE repo_queue_settings SET stopped = true, stopped_at = now()")
 	webtest.Exec(t, d, "UPDATE commands SET status = 'running', finished_at = NULL")
 	says(false, "while its host may still run it")
@@ -107,7 +107,7 @@ func TestQueueShowsWhoHasTheBranch(t *testing.T) {
 	}{
 		"landing": {"UPDATE repo_land_requests SET status = 'landing', finished_at = NULL", "being checked and pushed"},
 		"a worktree": {`WITH q AS (DELETE FROM repo_land_requests) UPDATE repo_land_leases SET worker_run_id = run_id, run_id = NULL, worker_base = repeat('a', 40), worker_head = repeat('b', 40)`,
-			"reserved the branch for its own push"},
+			"Another worktree waits ten minutes for it"},
 		"released": {"UPDATE repo_land_leases SET released_at = now()", ""},
 		"expired":  {"UPDATE repo_land_leases SET expires_at = now() - interval '1 second'", ""},
 	} {

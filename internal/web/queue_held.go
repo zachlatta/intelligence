@@ -42,6 +42,14 @@ func (h queueHoldView) Says() string {
 	return "This run's change is being checked and pushed."
 }
 
+// Others says what waits for it, as the line for the branch has it (workflow, land_line.go).
+func (h queueHoldView) Others() string {
+	if h.Worktree {
+		return "No release and no container run's landing of this repository goes before it ends. Another worktree waits ten minutes for it, then goes on."
+	}
+	return "The other landings and releases of this repository wait until it ends, then go in the order they asked."
+}
+
 // waitsFor says what keeps the owner from clearing it, but for a reading of the branch.
 func (h queueHoldView) waitsFor(q queueRepoView) string {
 	switch {

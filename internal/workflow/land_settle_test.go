@@ -15,7 +15,7 @@ import (
 
 // heldRig is a container run whose land has the lease of a repository that lands through its queue.
 type heldRig struct {
-	*containerTrainRig
+	*lineRig
 	run, sha, lease, command string
 	request                  int64
 	tip                      string          // where the branch is
@@ -26,8 +26,7 @@ type heldRig struct {
 
 func newHeldRig(t *testing.T) *heldRig {
 	t.Helper()
-	g := &heldRig{containerTrainRig: newContainerTrainRig(t), has: map[string]bool{}}
-	g.checkAndConfirmLand()
+	g := &heldRig{lineRig: newLineRig(t), has: map[string]bool{}}
 	g.tip = g.base
 	g.run, g.sha, _, _ = g.addV2Run("worker-a", nil, "")
 	g.lease = g.one(`INSERT INTO repo_land_leases(account_id,repo,run_id,release_lane,acquired_at,expires_at) VALUES(1,$1,$2,'app-lane',$3,$4) RETURNING id::text`,
@@ -252,6 +251,71 @@ func TestTwoServersSettleALandOnce(t *testing.T) {
 	}
 }
 
+// As an unknown land settles, or one ends that pushed nothing on any delivery, the branch goes to whoever
+// asked first in the line, at once. Nobody lost a turn while the land had the branch, however long that was.
+func TestTheLineGoesOnAfterAHeldLand(t *testing.T) {
+	t.Parallel()
+	for how, end := range map[string]func(*heldRig){
+		"settled": func(g *heldRig) { g.settle() },
+		"pushed nothing": func(g *heldRig) {
+			g.answer(runner.LandResult{Outcome: runner.LandNotRun, Detail: "the server was away"}, true)
+		},
+	} {
+		for _, first := range []string{"landing", "release", "worktree"} {
+			t.Run(how+"/"+first, func(t *testing.T) {
+				t.Parallel()
+				g := newHeldRig(t)
+				if how == "settled" {
+					g.answer(uncertainPush(""), true)
+				}
+				g.wait(time.Minute)
+				var landing, change, worktree string
+				switch first {
+				case "landing":
+					landing = g.askV2()
+					g.wait(time.Second)
+					change = g.queueChange()
+				case "release":
+					change = g.queueChange()
+					g.wait(time.Second)
+					landing = g.askV2()
+				case "worktree":
+					worktree = g.addV1()
+					g.waits(worktree)
+				}
+				g.wait(time.Hour)
+				g.reconcile()
+				if landing != "" && (g.status(landing) != landWaiting || g.train(change) != "") {
+					t.Fatalf("beside a held branch the landing is %s and the release %q", g.status(landing), g.train(change))
+				}
+				if worktree != "" {
+					g.waits(worktree)
+				}
+				end(g)
+				g.want(landFailed, false)
+				switch first {
+				case "landing":
+					if g.status(landing) != landLanding || g.train(change) != "" {
+						t.Errorf("the landing is %s, the release %q", g.status(landing), g.train(change))
+					}
+				case "release":
+					if g.train(change) == "" || g.status(landing) != landWaiting {
+						t.Errorf("the release is %q, the landing %s", g.train(change), g.status(landing))
+					}
+				case "worktree":
+					if err := g.e.ReconcileLand(t.Context()); err != nil { // the same pass of the watchdog
+						t.Fatal(err)
+					}
+					if n := g.called(worktree); n != "1" {
+						t.Errorf("the worktree's run was called %s times", n)
+					}
+					g.goes(worktree)
+				}
+			})
+		}
+	}
+}
+
 // A reading that proved nothing, or failed, is not repeated every minute.
 func TestUncertainLandIsNotReadEveryMinute(t *testing.T) {
 	t.Parallel()
@@ -291,6 +355,7 @@ func TestOwnerClearsAHeldLand(t *testing.T) {
 	if err := g.e.StopQueue(ctx, owner, g.k.repo, true, "review"); err != nil {
 		t.Fatal(err)
 	}
+	next := g.askV2()
 	refused("a bot", QueueActor{Account: 1, BotID: "helper"}, c, "only the owner")
 	refused("no browser session", QueueActor{Account: 1, Username: "owner"}, c, "Only the queue owner")
 	refused("another account", QueueActor{Account: 2, Username: "other", SessionID: "s"}, c, "")
@@ -307,6 +372,9 @@ func TestOwnerClearsAHeldLand(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.want(landUncertain, false)
+	if got := g.status(next); got != landLanding {
+		t.Errorf("the next landing is %s", got)
+	}
 	if n := g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.resolve_lease' AND result='done'"); n != "1" {
 		t.Errorf("%s records", n)
 	}
