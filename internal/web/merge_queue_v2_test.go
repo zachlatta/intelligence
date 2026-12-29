@@ -551,6 +551,7 @@ func TestV2TrainHostRoutesEndToEnd(t *testing.T) {
 	}
 
 	// 3. POST /api/v2/trains/{id}/acquire-lease
+	broker.setResp(v2RepoCheck(repo, base, rules, "")) // the branch is still where the train was built
 	// Missing X-Intelligence-Run-Token -> 403.
 	leaseReq := runner.TrainLeaseRequest{
 		ContainerID: cid,
