@@ -45,7 +45,7 @@ var notSecrets = map[string]string{
 	"mcp__": "an MCP tool's name", "mcp__outliner__": "an MCP tool's name", "skills__": "a PDW tool's name",
 	"s_": "a test schema", "wks_for_": "a test workspace", "migration_": "a file's name", "in_force_": "an audit filter",
 	"wks_": "a test workspace", "prj_": "a test project", "pw_": "a test role's password",
-	"iapt-launch-": "a request's idempotency key", "intelligence-": "a binary's name", "intelligence-run-": "a PDW key's name",
+	"iapt-launch-": "a request's idempotency key", "propose-": "a request's idempotency key", "intelligence-": "a binary's name", "intelligence-run-": "a PDW key's name",
 	"GIT_": "git's variables", "GIT_CONFIG_KEY_": "git's variables", "GIT_CONFIG_VALUE_": "git's variables",
 	"land-":   "a land receipt's name",
 	"k_live_": "Stripe's", "k_test_": "Stripe's",
