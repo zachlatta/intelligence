@@ -128,8 +128,10 @@ decision and one card, which shows the change of each item. Approval, in one tra
 that every item is still as it was proposed (else the proposal is `stale` and nothing changes) and then changes
 them all, or none if any one fails. **Undo** restores them together, unless one changed since.
 Who may approve is who may approve each item alone: an agent token needs
-`proposal-approve-privileged` and every workflow in its scope, and a `schedule_update` is only the
-owner's to approve. A schedule fires on as it is until then, and its firings are no drift; an approved change
+`proposal-approve-privileged` and every workflow in its scope, and a `schedule_update`, or a
+`workflow_update` with the repository setup workflow in it, is only the owner's to approve. Likewise a grant
+pre-approves a `workflow_update` only when it pre-approves the change of every workflow in it, and never a
+`schedule_update` ([Pre-approved proposals](#pre-approved-proposals)). A schedule fires on as it is until then, and its firings are no drift; an approved change
 is as the owner's own edit (an active one goes on, a paused one stays paused). A schedule that itself waits
 for approval, or has a change of its model or host waiting, or has ended, is refused, and so is a model variant beside its source workflow, whose
 change reaches it. A host key's own change of one schedule still waits on that schedule, as before.
@@ -2235,10 +2237,11 @@ an agent does in work under way is no such change: *Not proposals*, below.
   `workflow` or `workflows` scope (400 otherwise), and a bot's session may hold them. `proposal-approve` never
   covers an agent's own proposal. A session never covers a change to a bot.
 - *Never pre-approved, whatever the grant.* Only the owner can approve proposals to run or change
-  the built-in repository setup workflow or its variants, and a `channel_post`, which is posted in the owner's name. Secret grants still require the owner's separate review.
+  the built-in repository setup workflow or its variants, a `schedule_update`, and a `channel_post`, which is posted in the owner's name. Secret grants still require the owner's separate review.
   Other exclusions include secret slots, a host the agent picks, an automatic trigger, new or changed `secrets` or
   `pdw`, project, host or runtime; a changed sign-off policy or sign-off step, or steps added, dropped or moved before the
-  last one; a workflow with model variants outside the scope; About you and emergency notices of a bot. No proposal
+  last one; a workflow with model variants outside the scope; a `workflow_update` in which any one workflow is
+  outside the scope or changes one of these (all of it is refused or waits); About you and emergency notices of a bot. No proposal
   makes, changes or approves a token, so no grant can widen itself or make another.
 - *One request, one run.* As for a launch, a bot's session starts no run for a request that another turn of the bot has
   (Agent sessions, below): a claim is refused (409), and any other proposal waits.

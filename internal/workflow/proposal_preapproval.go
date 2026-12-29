@@ -60,6 +60,10 @@ type Preapproval struct {
 // pre-approval: it is posted in the owner's name, and bots act on it as their word.
 var errChannelPostOwnerOnly = forbidden("only the account owner approves a message to post in Channels: it is posted in their name")
 
+// errScheduleUpdateOwnerOnly refuses a schedule_update to any agent approval token or bot session, as an approval or a
+// pre-approval, as for a schedule changed with a host's key (schedule.Service.Approve).
+var errScheduleUpdateOwnerOnly = forbidden("only the owner approves a change to a schedule, in Intelligence")
+
 // ErrProposalNeedsCheck means File would have left a new proposal pending. Nothing was filed.
 var ErrProposalNeedsCheck = errors.New("check whether the owner needs to decide this proposal")
 
@@ -396,6 +400,9 @@ func (e *Engine) preapprovalTx(ctx context.Context, tx pgx.Tx, t AgentToken, p p
 	if p.op == ChannelPost {
 		return "", errChannelPostOwnerOnly
 	}
+	if p.op == OpScheduleUpdate {
+		return "", errScheduleUpdateOwnerOnly
+	}
 	if p.hasSecretSlots {
 		return no("it declares secret slots, which only the owner fills")
 	}
@@ -420,6 +427,9 @@ func (e *Engine) preapprovalTx(ctx context.Context, tx pgx.Tx, t AgentToken, p p
 		return grant, nil
 	}
 
+	if p.op == OpWorkflowUpdate {
+		return e.preapproveGroupTx(ctx, tx, t, p)
+	}
 	if err := checkSetupProposalTx(ctx, tx, t.Account, p.workflowID()); err != nil {
 		return "", err
 	}
@@ -478,6 +488,33 @@ func (e *Engine) preapprovalTx(ctx context.Context, tx pgx.Tx, t AgentToken, p p
 		}
 	}
 	return AgentTokenProposalAutoApprovePrivileged, nil
+}
+
+// preapproveGroupTx is the action of t that covers workflow_update p: it covers the update of each workflow
+// alone, or none of them is pre-approved.
+func (e *Engine) preapproveGroupTx(ctx context.Context, tx pgx.Tx, t AgentToken, p proposalRow) (grant string, err error) {
+	was, err := readGroupState(p.before)
+	if err != nil {
+		return "", err
+	}
+	will, err := readGroupState(p.proposed)
+	if err != nil {
+		return "", err
+	}
+	if len(was.Items) != len(will.Items) {
+		return "", errors.New("the group's snapshots differ in their items")
+	}
+	for i, it := range was.Items {
+		if will.Items[i].ID != it.ID {
+			return "", errors.New("the group's snapshots differ in their items")
+		}
+		one := p
+		one.op, one.wid, one.before, one.proposed = "update", &it.ID, it.State, will.Items[i].State
+		if grant, err = e.preapprovalTx(ctx, tx, t, one); err != nil {
+			return "", ofItem(p.op, it.Name, err, "so none of the group is pre-approved")
+		}
+	}
+	return grant, nil
 }
 
 // beyondPreapproval is what in a new or changed workflow no grant pre-approves, or "": was is nil for a new one.
@@ -580,6 +617,9 @@ func (t AgentToken) checkLaunchRepo(repo string, waits bool) error {
 func (e *Engine) applyProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur AgentToken, agentID, action string, auto bool, p proposalRow, verifyErr error, refusal *error) (AgentTokenProposalResult, error) {
 	if p.op == ChannelPost { // posted in the owner's name: never by a grant, whatever checked it
 		return AgentTokenProposalResult{}, errChannelPostOwnerOnly
+	}
+	if p.op == OpScheduleUpdate {
+		return AgentTokenProposalResult{}, errScheduleUpdateOwnerOnly
 	}
 	now := e.Now()
 	actor := agentTokenActorLabel(cur, agentID)

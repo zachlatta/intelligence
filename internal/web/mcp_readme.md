@@ -106,6 +106,7 @@ proposal immediately (`status` is `applied`), with `X-Paseo-Agent-Id` naming who
 `claude-session:<session id>` or `codex-session:<thread id>`); a use that names nobody is refused.
 Never put the token in tool arguments. Set
 `autoApprove` to false to require review, or true to refuse anything outside the grant.
+A `workflow_update` is covered only when the grant covers the change of every workflow in it, and a `schedule_update` never is.
 Reuse the same `idempotencyKey` when retrying a request.
 
 Only the owner approves a pending proposal filed here. For one that another bot or agent may approve, file it with the

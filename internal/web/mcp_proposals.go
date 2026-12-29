@@ -394,7 +394,8 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`autoApprove true claims the approval: the request is refused and nothing is filed when no grant covers it. ` +
 	`autoApprove false has the owner review it all the same. ` +
 	`Only the owner approves proposals for the built-in repository setup workflow and its variants. ` +
-	`Never pre-approved: secret slots, automatic triggers, secrets or data access, another project, host or runtime, and a changed sign-off. ` +
+	`Never pre-approved: secret slots, automatic triggers, secrets or data access, another project, host or runtime, a changed sign-off, and any schedule_update. ` +
+	`A workflow_update is pre-approved only when the grant covers the change of every workflow in it. ` +
 	`idempotencyKey (or the Idempotency-Key header) makes a retry safe: the same request with the same key returns the first proposal (replayed true) and starts nothing twice. ` +
 	`There is no MCP tool to approve, reject or undo a proposal (undo always requires a signed-in browser).`
 

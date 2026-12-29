@@ -70,12 +70,22 @@ func (p proposalApproval) checkTx(ctx context.Context, tx pgx.Tx, cur AgentToken
 		return forbidden("a bot's agent session cannot approve a %s proposal: the owner, or an agent token granted %s, approves bot changes", p.operation, AgentTokenProposalApprovePrivileged)
 	}
 	if p.operation == OpScheduleUpdate {
-		// As for a schedule changed with a host's key (schedule.Service.Approve).
-		return forbidden("only the owner approves a change to a schedule, in Intelligence")
+		return errScheduleUpdateOwnerOnly
 	}
 
 	if err := who.checkKnown(p.by); err != nil {
 		return err
+	}
+	if p.operation == OpWorkflowUpdate { // each of its workflows, as for its update alone
+		g, err := readGroupState(p.before)
+		if err != nil {
+			return err
+		}
+		for _, it := range g.Items {
+			if err := checkSetupProposalTx(ctx, tx, cur.Account, it.ID); err != nil {
+				return err
+			}
+		}
 	}
 	return checkSetupProposalTx(ctx, tx, cur.Account, p.workflow)
 }
