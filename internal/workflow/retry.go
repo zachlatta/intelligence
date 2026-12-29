@@ -113,14 +113,17 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 		if !r.StartedByHand {
 			why, admitReason, priorityReason = "immediate priority retry, ahead of the queue", "immediate priority", PriorityReasonImmediate
 		}
-		// This retry already holds its place. Check only whether it needs
-		// the setup booking to preserve the host's hard reserve.
+		// The retry already holds its place, even below a reserve. Leave it
+		// due for the next pass if we cannot claim the build it needs yet.
 		capacity, err := e.admissionCapacity(ctx, tx, r.Host, r.WorkflowID)
 		if err != nil {
 			return true, msg, err
 		}
 		k := r.candidate(at)
-		r.yieldSetup = capacity.fitsHard(k) == "" && capacity.needsSetupMemory(k, true)
+		if capacity.waitsForSetup(k) {
+			return true, msg, nil
+		}
+		r.yieldSetup = capacity.needsSetupMemory(k, true)
 		_, err = e.dequeueRetry(ctx, tx, r, "retry", why, admitReason, priorityReason)
 		return true, msg, err
 	}

@@ -371,6 +371,7 @@ type capacity struct {
 	short    bool // the host is short of memory (shortOfMemory)
 	// The setup booking we locked and can reclaim for this admission, in bytes.
 	setupBooking int64
+	setupBusy    bool // another transaction holds the build, already counted in capacity
 	// For the dynamic check (dynamic.go): dynamic has project count by its charges; signals are the
 	// host's readings against their levels; pressure says the host reports CPU pressure, and
 	// pressureUnread that its newest minute lacks it; swapGrowth is swapGrowth at that minute.
@@ -620,20 +621,21 @@ func (e *Engine) admissionCapacity(ctx context.Context, tx pgx.Tx, host, workflo
 		return c, err
 	}
 	var booked int64
-	var locked bool
+	var claimable bool
 	err = tx.QueryRow(ctx, `SELECT b.mem,
 		EXISTS (SELECT FROM saved_setup_builds s WHERE s.id = b.id FOR NO KEY UPDATE SKIP LOCKED)
 		FROM saved_setup_builds b WHERE b.host = $1 AND b.finished_at IS NULL AND b.expires_at > $2`,
-		host, e.Now()).Scan(&booked, &locked)
+		host, e.Now()).Scan(&booked, &claimable)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return c, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if locked {
+	if claimable {
 		c.setupBooking = booked
 	} else {
+		c.setupBusy = true
 		c.keepSetup(booked)
 	}
 	return c, nil
@@ -642,15 +644,26 @@ func (e *Engine) admissionCapacity(ctx context.Context, tx pgx.Tx, host, workflo
 // needsSetupMemory checks an admitted candidate against the same host report
 // with the build kept. Even a fully resident run must leave the reserve free.
 // Compare on a copy so the queue keeps its original projection and history.
-func (c capacity) needsSetupMemory(k candidate, hardOnly bool) bool {
+func (c capacity) needsSetupMemory(k candidate, skipsQueue bool) bool {
 	if c.setupBooking == 0 || c.m.MemTotal <= 0 {
 		return false
 	}
 	c.keepSetup(c.setupBooking)
-	if hardOnly {
-		return c.fitsHard(k) != ""
+	if skipsQueue {
+		block, _ := c.fitsMemory(k, c.project(k, false))
+		return block != ""
 	}
 	return c.fits(k, false) != ""
+}
+
+// A run that skips the queue still has to obtain the memory it needs.
+// When the build is locked, admissionCapacity already charged its booking.
+func (c *capacity) waitsForSetup(k candidate) bool {
+	if !c.setupBusy {
+		return false
+	}
+	block, _ := c.fitsMemory(k, c.project(k, false))
+	return block != ""
 }
 
 // Claim only after securing the start, while admission still holds the build.
@@ -810,6 +823,45 @@ func (c *capacity) fitsStatic(k candidate, alone bool) (blockReason, admitReason
 			cpuBlocked = true
 		}
 	}
+	memBlock, memAdmit := c.fitsMemory(k, p)
+	if memBlock != "" {
+		why = append(why, memBlock)
+	}
+	if l.LoadPerCPU > 0 && m.CPUs > 0 {
+		per := m.Load1 / float64(m.CPUs)
+		load := per + p.load
+		if over := load >= l.LoadPerCPU; over && light && !c.overrides.loadPerCPU {
+			passed = append(passed, "load")
+		} else if over {
+			suffix := fmt.Sprintf("queues at %.2f", l.LoadPerCPU)
+			if c.overrides.loadPerCPU {
+				suffix += ", host override"
+			}
+			if !cpuBlocked && m.CPU != nil && m.CPUSteal != nil && *m.CPUSteal >= 0.5 {
+				exec := max(0, *m.CPU-*m.CPUSteal)
+				suffix += fmt.Sprintf("; CPU %.0f%%: %.0f%% executing, %.0f%% steal", *m.CPU, exec, *m.CPUSteal)
+			}
+			why = append(why, fmt.Sprintf("load %.2f per CPU now, about %.2f with %s (%s)", per, load, p.with, suffix))
+		}
+	}
+	if c.dynamic && len(passed) > 0 && c.lightStarting(k, alone) {
+		why = append(why, "at the limits on "+strings.Join(passed, " and ")+", so "+lightInTurn)
+	}
+	if len(why) == 0 {
+		if len(passed) > 0 {
+			return "", fmt.Sprintf("measured light (%.2f cores p95) past default limits on %s; %s",
+				c.cores[k.Workflow].cores, strings.Join(passed, " and "), memAdmit)
+		}
+		return "", memAdmit
+	}
+	return c.host + " is near capacity: " + strings.Join(why, "; "), ""
+}
+
+// fitsMemory checks projected starts, peaks and the reserve independently of
+// CPU, load and concurrency. Queue bypasses use it only to decide whether
+// the setup build can stay, never to deny the run for normal queue load.
+func (c *capacity) fitsMemory(k candidate, p projection) (block, admit string) {
+	l, m := c.limits, c.m
 	memAdmit := "normal"
 	if m.MemTotal > 0 {
 		ceiling := max(m.MemCeiling, m.MemTotal)
@@ -877,37 +929,10 @@ func (c *capacity) fitsStatic(k candidate, alone bool) (blockReason, admitReason
 			memAdmit = normal()
 		}
 		if reason != "" {
-			why = append(why, reason+c.memoryNeeds(k, p))
+			return reason + c.memoryNeeds(k, p), ""
 		}
 	}
-	if l.LoadPerCPU > 0 && m.CPUs > 0 {
-		per := m.Load1 / float64(m.CPUs)
-		load := per + p.load
-		if over := load >= l.LoadPerCPU; over && light && !c.overrides.loadPerCPU {
-			passed = append(passed, "load")
-		} else if over {
-			suffix := fmt.Sprintf("queues at %.2f", l.LoadPerCPU)
-			if c.overrides.loadPerCPU {
-				suffix += ", host override"
-			}
-			if !cpuBlocked && m.CPU != nil && m.CPUSteal != nil && *m.CPUSteal >= 0.5 {
-				exec := max(0, *m.CPU-*m.CPUSteal)
-				suffix += fmt.Sprintf("; CPU %.0f%%: %.0f%% executing, %.0f%% steal", *m.CPU, exec, *m.CPUSteal)
-			}
-			why = append(why, fmt.Sprintf("load %.2f per CPU now, about %.2f with %s (%s)", per, load, p.with, suffix))
-		}
-	}
-	if c.dynamic && len(passed) > 0 && c.lightStarting(k, alone) {
-		why = append(why, "at the limits on "+strings.Join(passed, " and ")+", so "+lightInTurn)
-	}
-	if len(why) == 0 {
-		if len(passed) > 0 {
-			return "", fmt.Sprintf("measured light (%.2f cores p95) past default limits on %s; %s",
-				c.cores[k.Workflow].cores, strings.Join(passed, " and "), memAdmit)
-		}
-		return "", memAdmit
-	}
-	return c.host + " is near capacity: " + strings.Join(why, "; "), ""
+	return "", memAdmit
 }
 
 // projection is the host as k would find it, from the runs other than k (see fits): shared by fits
@@ -1084,6 +1109,9 @@ func (c *capacity) fitsHard(k candidate) string {
 	}
 	if reason := diskFreeReason(c.host, c.limits.MinDiskFreeBytes, c.overrides.minDiskFree, c.diskFree); reason != "" {
 		return reason
+	}
+	if c.waitsForSetup(k) {
+		return c.host + " is waiting to reclaim memory from a saved setup build"
 	}
 	l, f := c.limits, c.overrides
 	if !f.hasHardGuardrails(l) {

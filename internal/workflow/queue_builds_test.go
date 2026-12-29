@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 func hostMakingSetup(t *testing.T) *containerTrainRig {
@@ -110,6 +112,130 @@ func TestFinderAndSetupAdmissionPolicy(t *testing.T) {
 			}
 			if got := g.one("SELECT result FROM saved_setup_builds"); got != tc.build {
 				t.Errorf("build = %s, want %s", got, tc.build)
+			}
+		})
+	}
+}
+
+func dueImmediateFinderRetry(g *containerTrainRig) {
+	g.t.Helper()
+	g.exec(`UPDATE hosts SET start_retry_keys = true WHERE name = 'worker-a'`)
+	cmd := g.one(`INSERT INTO commands (host, kind, args, status, error, created_at, expires_at)
+		VALUES ('worker-a', $1, '{}', 'failed', 'try again', $2, $3) RETURNING id::text`,
+		hostclient.CreateAgentKind, g.now, g.now.Add(time.Minute))
+	g.exec(`UPDATE workflow_runs SET priority = 'immediate', status = 'finding_project',
+		pending_command = $1, launch_command = $1, project_command = $1, start_retry_at = $2`, cmd, g.now)
+}
+
+func TestQueueBypassClaimsOnlyNeededSetupMemory(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"hand", "immediate", "start now", "retry"} {
+		for _, tc := range []struct {
+			name  string
+			free  int64
+			build string
+		}{
+			{"needs memory", 1, "yielded"},
+			{"room for both", 12, "running"},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				g := queuedFinderBesideSetup(t, tc.free, 4)
+				// CPU alone must neither stop this start nor displace the build.
+				g.exec(`UPDATE host_minutes SET cpu_avg_pct = 100 WHERE host = 'worker-a'`)
+				start := g.e.StartQueued
+				switch mode {
+				case "hand":
+					g.exec(`UPDATE workflow_runs SET started_by_hand = true`)
+				case "immediate":
+					g.exec(`UPDATE workflow_runs SET priority = 'immediate'`)
+				case "start now":
+					id := g.one("SELECT id::text FROM workflow_runs")
+					start = func(ctx context.Context) error { return g.e.StartNow(ctx, 1, id) }
+				case "retry":
+					dueImmediateFinderRetry(g)
+					start = g.e.RetryStarts
+				}
+				if err := start(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if got := g.one("SELECT status FROM workflow_runs"); got != FindingProject {
+					t.Fatalf("finder %s: %s", got, g.one("SELECT queue_reason FROM workflow_runs"))
+				}
+				if got := g.one("SELECT count(*)::text FROM commands WHERE status <> 'failed'"); got != "1" {
+					t.Fatalf("sent %s commands, want 1", got)
+				}
+				if got := g.one("SELECT result FROM saved_setup_builds"); got != tc.build {
+					t.Errorf("build %s, want %s", got, tc.build)
+				}
+			})
+		}
+	}
+}
+
+func TestImmediateRetryClaimsSetupBelowReserve(t *testing.T) {
+	t.Parallel()
+	g := queuedFinderBesideSetup(t, 1, 4)
+	dueImmediateFinderRetry(g)
+	// Even with the build reclaimed, 5 GiB cannot cover this floor.
+	g.exec(`INSERT INTO host_admission_overrides (host, reserved_memory_bytes) VALUES ('worker-a', $1)`, 6<<30)
+	if err := g.e.RetryStarts(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.one("SELECT start_retries::text FROM workflow_runs"); got != "1" {
+		t.Fatalf("sent %s retries, want 1", got)
+	}
+	if got := g.one("SELECT result FROM saved_setup_builds"); got != "yielded" {
+		t.Errorf("build %s despite the retry below the reserve", got)
+	}
+}
+
+func TestImmediateStartWaitsForNeededSetupLock(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name               string
+		retry              bool
+		free               int64
+		whileLocked, build string
+	}{
+		{"start", false, 1, "0", "yielded"},
+		{"retry", true, 1, "0", "yielded"},
+		{"room for both", false, 12, "1", "running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := queuedFinderBesideSetup(t, tc.free, 4)
+			start := g.e.StartQueued
+			if tc.retry {
+				dueImmediateFinderRetry(g)
+				start = g.e.RetryStarts
+			} else {
+				g.exec(`UPDATE workflow_runs SET priority = 'immediate'`)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, "SELECT FROM saved_setup_builds FOR UPDATE"); err != nil {
+					return err
+				}
+				if err := start(ctx); err != nil {
+					return err
+				}
+				if got := g.one("SELECT count(*)::text FROM commands WHERE status <> 'failed'"); got != tc.whileLocked {
+					t.Fatalf("sent %s commands while locked, want %s", got, tc.whileLocked)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := g.one("SELECT count(*)::text FROM commands WHERE status <> 'failed'"); got != "1" {
+				t.Fatalf("sent %s commands after unlock", got)
+			}
+			if got := g.one("SELECT result FROM saved_setup_builds"); got != tc.build {
+				t.Errorf("after unlock: build %s, want %s", got, tc.build)
 			}
 		})
 	}
