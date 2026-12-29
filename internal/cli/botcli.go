@@ -1018,17 +1018,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if err != nil {
 			return usage(err)
 		}
-		a := c.do(http.MethodPost, p, "", req)
-		if op == "read" && a.err == nil && a.status == http.StatusOK {
-			var f struct {
-				Content string `json:"content"`
-			}
-			if json.Unmarshal(a.body, &f) == nil {
-				fmt.Fprint(stdout, f.Content)
-				return 0
-			}
-		}
-		return c.printJSON(a)
+		return c.printBotFileResult(op, c.do(http.MethodPost, p, "", req))
 	case "reply":
 		msg, err := postTextFlag(*text, stdin, &stdinUsed)
 		if err != nil || strings.TrimSpace(msg) == "" {
@@ -1299,6 +1289,19 @@ func runBotRequestCLI(sub string, pos []string, rawID, why string, readText func
 		return usage(errors.Join(errors.New("request needs --why <text>|@<file>|-"), err))
 	}
 	return withKey("/request", map[string]any{"op": sub, "id": id, "why": reason})
+}
+
+func (c agentTokenClient) printBotFileResult(op string, a agentTokenAnswer) int {
+	if op == "read" && a.err == nil && a.status == http.StatusOK {
+		var f struct {
+			Content string `json:"content"`
+		}
+		if json.Unmarshal(a.body, &f) == nil {
+			fmt.Fprint(c.stdout, f.Content)
+			return 0
+		}
+	}
+	return c.printJSON(a)
 }
 
 // printJSON shows a 2xx answer's JSON indented on stdout, else its message on stderr.
