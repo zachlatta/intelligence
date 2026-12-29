@@ -56,21 +56,22 @@ func (e *Engine) Run(ctx context.Context, interval time.Duration) {
 		}
 	}()
 	for {
+		started := time.Now()
 		if err := e.Pass(ctx); err != nil && ctx.Err() == nil {
 			e.logf("bots: %v", err)
 		}
 		if err := e.followHosts(ctx, follows); err != nil && ctx.Err() == nil {
 			e.logf("bots: following hosts: %v", err)
 		}
-		if !e.wait(ctx, t.C) {
+		if !e.wait(ctx, t.C, started) {
 			return
 		}
 	}
 }
 
-// wait waits for the next pass: the tick, a Kick (then minPassGap more, so a burst is one pass),
-// or the soonest a pass asked for. false: ctx ended.
-func (e *Engine) wait(ctx context.Context, tick <-chan time.Time) bool {
+// A kick after an idle spell runs immediately. During a burst, count the
+// previous pass itself toward the gap. A tick can still wake us sooner.
+func (e *Engine) wait(ctx context.Context, tick <-chan time.Time, started time.Time) bool {
 	var soon <-chan time.Time
 	if d, ok := e.nextWake(); ok {
 		timer := time.NewTimer(max(d, minPassGap))
@@ -83,13 +84,22 @@ func (e *Engine) wait(ctx context.Context, tick <-chan time.Time) bool {
 	case <-tick:
 	case <-soon:
 	case <-e.kick:
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(minPassGap):
+		if remaining := minPassGap - time.Since(started); remaining > 0 {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-tick:
+			case <-soon:
+			case <-time.After(remaining):
+			}
 		}
 	}
-	return true
+	// A kick that arrived while waiting is covered by the upcoming pass.
+	select {
+	case <-e.kick:
+	default:
+	}
+	return ctx.Err() == nil
 }
 
 // followHosts keeps follows (host -> stop) to the agents topics of the hosts that run a starting
