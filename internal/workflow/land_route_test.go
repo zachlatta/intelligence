@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
@@ -137,6 +139,65 @@ func TestRouteV1GatesAtEarlierCommits(t *testing.T) {
 	g.queues(add("next", "next"))
 	g.queues(add("skip", "next"))
 	g.queues(add("next", "skip"))
+
+	// Held to verdicts (gate_reviews), the run left each gate on one, and an ordinary landing does not ask again:
+	// whatever they were on, also for a gate left unchecked, and with a failed one that stands on the signed commit.
+	held := func() string {
+		id := add("next", "next")
+		g.exec("UPDATE workflow_runs SET gate_reviews=true WHERE id=$1", id)
+		return id
+	}
+	verdict := func(id string, step int, work, sha, result string) {
+		g.exec(`INSERT INTO gate_attestations(account_id,run_id,step,sha,kind,check_name,result,agent_id,work) VALUES(1,$1,$2,$3,'review','review',$4,'checker',$5)`, id, step, sha, result, work)
+	}
+	earlier := held()
+	verdict(earlier, 1, "commit", strings.Repeat("9", 40), runner.GatePass)
+	verdict(earlier, 2, "report", strings.Repeat("9", 64), runner.GatePass)
+	unchecked := held()
+	g.exec("INSERT INTO gate_passes(account_id,run_id,step,unchecked,passed_at) VALUES(1,$1,1,'the setting for gate verdicts was off',$2)", unchecked, g.now)
+	failed := held()
+	verdict(failed, 1, "commit", g.signed(failed), runner.GateFail)
+	for name, id := range map[string]string{"earlier": earlier, "unchecked": unchecked, "failed": failed} {
+		t.Run(name, func(t *testing.T) {
+			g.exec("UPDATE repo_queue_settings SET mode='off'")
+			if msg, err := g.landV1(id); err != nil || !strings.Contains(msg, "Push now") {
+				t.Fatalf("the ordinary landing refuses it: %q %v", msg, err)
+			}
+		})
+	}
+}
+
+// The queue takes the same runs that are held to verdicts, and a verdict for a gate that the run did not pass is
+// no pass of it.
+func TestRouteV1HeldToVerdicts(t *testing.T) {
+	t.Parallel()
+	g := newLineRig(t)
+	g.exec(`UPDATE workflow_versions SET definition='{"steps":[{"id":"sign","kind":"signoff"},{"id":"a","kind":"gate"},{"id":"land","kind":"step"}]}' WHERE workflow_id=$1`, g.v1)
+	add := func(moves [][2]int, sha, result string) string {
+		id := g.signedV1()
+		g.exec("UPDATE workflow_runs SET step=2,gate_reviews=true WHERE id=$1", id)
+		for _, m := range moves {
+			kind := "next"
+			if m[1] < m[0] {
+				kind = "back"
+			}
+			g.exec("INSERT INTO workflow_run_events(run_id,account_id,at,kind,step,to_step,text) VALUES($1,1,$2,$3,$4,$5,'')", id, g.now, kind, m[0], m[1])
+		}
+		if sha == "" {
+			sha = g.signed(id)
+		}
+		g.exec(`INSERT INTO gate_attestations(account_id,run_id,step,sha,kind,check_name,result,agent_id) VALUES(1,$1,1,$2,'review','review',$3,'checker')`, id, sha, result)
+		return id
+	}
+	g.queues(add([][2]int{{1, 2}}, strings.Repeat("9", 40), runner.GatePass))
+	g.queues(add([][2]int{{1, 2}}, "", runner.GateFail))
+	var passed string
+	if err := pgx.BeginFunc(t.Context(), g.p, func(tx pgx.Tx) (err error) {
+		passed, err = gateEvidence(t.Context(), tx, g.k, add([][2]int{{1, 2}, {2, 1}}, "", runner.GatePass), "a", g.base)
+		return err
+	}); err != nil || passed != "fail" {
+		t.Fatalf("a recorded verdict stands for a gate that was not left on it: %q %v", passed, err)
+	}
 }
 
 // What is refused today goes in no queue either.
