@@ -76,6 +76,7 @@ type Discoverer struct {
 	MemTotal func() uint64 // nil: unknown
 	Run      RunFunc       // default: exec, bounded by Timeout
 	Settings Settings
+	Runner   *bool         // whether HOST_RUNNER=on is active (nil: unspecified)
 	Timeout  time.Duration // each command; default 10s
 }
 
@@ -83,7 +84,7 @@ type Discoverer struct {
 // NVIDIA tools reports no engine and no GPUs.
 func (d Discoverer) Discover(ctx context.Context) Report {
 	r := Report{Arch: d.Arch, CPUs: d.CPUs, Pool: d.Settings.Pool, Labels: d.Settings.Labels, Slots: d.Settings.Slots,
-		SystemReserved: DefaultReserved}
+		SystemReserved: DefaultReserved, Runner: d.Runner}
 	if d.MemTotal != nil {
 		r.MemTotal = d.MemTotal()
 	}

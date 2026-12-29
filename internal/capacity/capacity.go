@@ -37,6 +37,8 @@ type Report struct {
 	Slots int `json:"slots,omitempty"`
 	// SystemReserved is kept for the OS and the host's own daemons, never given to runs.
 	SystemReserved Reserved `json:"systemReserved"`
+	// Runner reports whether HOST_RUNNER=on is active on this host (nil for older host clients).
+	Runner *bool `json:"runner,omitempty"`
 }
 
 // GPU is a whole device by UUID, as V2 assigns them: two runs share one only when the

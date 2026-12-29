@@ -232,3 +232,71 @@ func TestHostCapacityViewSaysWhatIsFree(t *testing.T) {
 		t.Error("quiet host has capacity")
 	}
 }
+
+func TestRecordCapacitySyncsRunnerRuntime(t *testing.T) {
+	t.Parallel()
+	r := New(dbtestOwner(t))
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	if _, err := r.p.Exec(ctx, `INSERT INTO hosts (name, last_seen, runtime) VALUES
+		('dual-box', $1, 'paseo'), ('container-box', $1, 'container'), ('legacy-box', $1, 'paseo')`, now); err != nil {
+		t.Fatal(err)
+	}
+
+	baseRep := capacity.Report{Arch: "amd64", CPUs: 16, MemTotal: 32 << 30, DiskOf: "docker", DiskTotal: 500 << 30, DiskFree: 250 << 30,
+		DockerVersion: "29.10.2", Runtimes: []string{"runc"}, SystemReserved: capacity.DefaultReserved}
+
+	// nil Runner (older host client) leaves hosts.runtime untouched.
+	if err := r.RecordCapacity(ctx, "legacy-box", baseRep, now); err != nil {
+		t.Fatal(err)
+	}
+	// Runner=true upgrades paseo -> both, and preserves container -> container.
+	on := true
+	onRep := baseRep
+	onRep.Runner = &on
+	if err := r.RecordCapacity(ctx, "dual-box", onRep, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RecordCapacity(ctx, "container-box", onRep, now); err != nil {
+		t.Fatal(err)
+	}
+
+	readRuntime := func(host string) string {
+		var rt string
+		if err := r.p.QueryRow(ctx, `SELECT runtime FROM hosts WHERE name = $1`, host).Scan(&rt); err != nil {
+			t.Fatal(err)
+		}
+		return rt
+	}
+	if got := readRuntime("legacy-box"); got != "paseo" {
+		t.Fatalf("legacy-box runtime = %q, want paseo", got)
+	}
+	if got := readRuntime("dual-box"); got != "both" {
+		t.Fatalf("dual-box runtime = %q, want both", got)
+	}
+	if got := readRuntime("container-box"); got != "container" {
+		t.Fatalf("container-box runtime = %q, want container", got)
+	}
+
+	// Runner=false drops both -> paseo cleanly.
+	off := false
+	offRep := baseRep
+	offRep.Runner = &off
+	if err := r.RecordCapacity(ctx, "dual-box", offRep, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRuntime("dual-box"); got != "paseo" {
+		t.Fatalf("dual-box runtime after Runner=false = %q, want paseo", got)
+	}
+
+	// SetRuntime explicitly sets paseo / container / both and rejects invalid values.
+	if err := r.SetRuntime(ctx, "dual-box", "both"); err != nil {
+		t.Fatalf("SetRuntime both: %v", err)
+	}
+	if got := readRuntime("dual-box"); got != "both" {
+		t.Fatalf("dual-box runtime after SetRuntime = %q, want both", got)
+	}
+	if err := r.SetRuntime(ctx, "dual-box", "vm"); err == nil {
+		t.Fatal("expected SetRuntime to reject invalid runtime")
+	}
+}

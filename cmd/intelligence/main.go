@@ -1224,8 +1224,9 @@ func runHost(ctx context.Context) error {
 	// on each stream and when it changes: CPUs, memory, disk, GPUs (nvidia-smi), the Docker engine,
 	// pool, labels and run slots, for V2's scheduler (V1's queue does not read it)
 	capReader := &resources.Reader{Home: home}
+	runnerOn := c.Runner != nil
 	discover := capacity.Discoverer{Home: home, Arch: runtime.GOARCH, CPUs: runtime.NumCPU(), Settings: c.Capacity,
-		MemTotal: func() uint64 { return capReader.Sample(time.Now()).MemTotal }}
+		Runner: &runnerOn, MemTotal: func() uint64 { return capReader.Sample(time.Now()).MemTotal }}
 	b.Capacity = &capacity.Loop{Discover: discover.Discover}
 	// the retired per-session Docker sandboxes: remove what old sessions left here, once a start
 	go func() {

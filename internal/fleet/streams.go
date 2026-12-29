@@ -3,6 +3,7 @@ package fleet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -38,8 +39,44 @@ func (r *Registry) Seen(ctx context.Context, host, stream string, at time.Time) 
 
 // SetIntermittent marks host as one that comes and goes (a laptop), or not: an intermittent host
 // takes new work only while host_status.available (see migration 20261128T2124).
+// SetIntermittent records whether host comes and goes (hosts.intermittent), so runs and bots know
+// not to depend on it staying online.
 func (r *Registry) SetIntermittent(ctx context.Context, host string, intermittent bool) error {
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error { return setHostFlagTx(ctx, tx, host, "intermittent", intermittent) })
+}
+
+// SetRuntime sets host's runtime mode (hosts.runtime: "paseo", "container", or "both") and audits
+// the change.
+func (r *Registry) SetRuntime(ctx context.Context, host, runtime string) error {
+	switch runtime {
+	case "paseo", "container", "both":
+	default:
+		return fmt.Errorf("invalid host runtime %q: want paseo, container or both", runtime)
+	}
+	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
+		var before string
+		err := tx.QueryRow(ctx, `SELECT runtime FROM hosts WHERE name = $1 FOR UPDATE`, host).Scan(&before)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrUnknownHost
+		}
+		if err != nil || before == runtime {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE hosts SET runtime = $2 WHERE name = $1`, host, runtime); err != nil {
+			return err
+		}
+		acctID, err := hostAccountIDTx(ctx, tx, host)
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			AccountID:  acctID,
+			Action:     "host.update",
+			ObjectType: "host",
+			ObjectID:   host,
+			Summary:    map[string]any{"host": host, "field": "runtime", "before": before, "after": runtime},
+		})
+	})
 }
 
 // SetBotTurnsAllowed says whether bots' turns and gates may run on host (hosts.bot_turns_allowed). Taken away, none

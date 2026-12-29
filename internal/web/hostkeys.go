@@ -275,6 +275,47 @@ func (a *app) setArchived(account int64) http.HandlerFunc {
 	}
 }
 
+// setRuntimeRoute is POST /api/hosts/{host}/runtime {"runtime": "paseo"|"container"|"both"}:
+// sets which workflow/bot runtimes a host accepts (owner session only).
+func (a *app) setRuntimeRoute(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host := r.PathValue("host")
+		owns, err := a.store.Owns(r.Context(), v.acct.ID, host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !owns {
+			http.Error(w, "no such host in this account", http.StatusNotFound)
+			return
+		}
+		var req struct {
+			Runtime string `json:"runtime"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		switch req.Runtime {
+		case "paseo", "container", "both":
+		default:
+			http.Error(w, `bad request: want {"runtime": "paseo"|"container"|"both"}`, http.StatusBadRequest)
+			return
+		}
+		err = a.reg.SetRuntime(r.Context(), host, req.Runtime)
+		switch {
+		case errors.Is(err, fleet.ErrUnknownHost):
+			http.Error(w, host+" has not reported yet", http.StatusNotFound)
+			return
+		case err != nil:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		a.refreshReleaseHost(r.Context(), host)
+		a.kickQueue(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 // setAdmissionOverrideRoute is PUT /api/hosts/{host}/admission: sets optional per-host workflow
 // queue admission overrides without a redeploy. Accepts a signed-in browser session or any of the
 // account's host keys as a bearer token.

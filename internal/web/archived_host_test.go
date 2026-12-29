@@ -268,6 +268,29 @@ func TestTheHostsCLIArchivesAHost(t *testing.T) {
 	}
 }
 
+func TestSetHostRuntimeRoute(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+
+	if rec := call(t, h, http.MethodPost, "/api/hosts/host-1/runtime", `{"runtime":"both"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("POST /api/hosts/host-1/runtime both = %d %s", rec.Code, rec.Body)
+	}
+	code, r := sqlPost(t, h, q("SELECT runtime FROM hosts WHERE name = 'host-1'"))
+	if code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != "both" {
+		t.Fatalf("hosts.runtime after set = %d %+v", code, r)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/hosts/host-1/runtime", `{"runtime":"vm"}`, sameOriginFetch); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid runtime = %d, want 400", rec.Code)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/hosts/elsewhere/runtime", `{"runtime":"both"}`, sameOriginFetch); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown host = %d, want 404", rec.Code)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/hosts/host-1/runtime", `{"runtime":"paseo"}`, map[string]string{"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site = %d, want 403", rec.Code)
+	}
+}
+
 // TestArchivedHostsDemo serves Host monitoring with throwaway hosts, one of them archived, for the
 // What's New demo: ARCHIVED_HOSTS_DEMO=<dir> go test -run TestArchivedHostsDemo ./internal/web.
 // It writes the URL and the session cookie to <dir>/demo.json and serves until <dir>/done exists

@@ -539,6 +539,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/hosts/{host}/intermittent", a.setIntermittentRoute())
 	mux.HandleFunc("POST /api/hosts/{host}/bot-turns", a.setBotTurnsRoute())
 	mux.HandleFunc("POST /api/hosts/{host}/archived", a.setArchivedRoute)
+	mux.HandleFunc("POST /api/hosts/{host}/runtime", a.write(a.setRuntimeRoute))
 	mux.HandleFunc("PUT /api/hosts/{host}/admission", a.setAdmissionOverrideRoute)
 	mux.HandleFunc("DELETE /api/hosts/{host}/admission", a.clearAdmissionOverrideRoute)
 	mux.HandleFunc("GET "+hostclient.StreamPath("{host}"), stream(a))

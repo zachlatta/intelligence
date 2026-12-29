@@ -41,10 +41,15 @@ func (r *Registry) RecordCapacity(ctx context.Context, host string, rep capacity
 		tag, err := tx.Exec(ctx, `UPDATE hosts SET arch = $2, cpus = $3, mem_total = $4, disk_of = $5, disk_total = $6,
 			disk_free = $7, docker_version = $8, runtimes = $9, gpu_error = $10, pool = $11, labels = $12, run_slots = $13,
 			system_reserved = $14, capacity_at = $15,
+			runtime = CASE
+				WHEN $16::boolean IS TRUE AND runtime = 'paseo' THEN 'both'
+				WHEN $16::boolean IS FALSE AND runtime = 'both' THEN 'paseo'
+				ELSE runtime
+			END,
 			lifecycle = CASE WHEN lifecycle = 'enrolling' THEN 'ready' ELSE lifecycle END
 			WHERE name = $1`,
 			host, rep.Arch, rep.CPUs, int64(rep.MemTotal), rep.DiskOf, int64(rep.DiskTotal), int64(rep.DiskFree),
-			rep.DockerVersion, runtimes, rep.GPUError, pool, labels, slots, reserved, at)
+			rep.DockerVersion, runtimes, rep.GPUError, pool, labels, slots, reserved, at, rep.Runner)
 		if err != nil {
 			return err
 		}

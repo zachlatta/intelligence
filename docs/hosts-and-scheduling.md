@@ -289,8 +289,12 @@ now (`cpus_free` and `mem_free` from its newest minute, null without one in the 
 override's `max_concurrent_runs`; null when neither limits), `active_runs` and `slots_free`.
 
 `hosts.runtime` (`paseo`, the default; `container`; `both`) and `hosts.lifecycle` (`enrolling`,
-`ready`, the default, `draining`, `drained`, `retired`, `lost`) are for V2's container runs (not
-enabled yet) and its pool scheduler (below). A trigger keeps `hosts.draining`, which the queue,
+`ready`, the default, `draining`, `drained`, `retired`, `lost`) are for V2's container runs and
+its pool scheduler (below). A host running with `HOST_RUNNER=on` reports `runner: true` in its
+capacity frame, which upgrades `hosts.runtime` from `paseo` to `both` automatically (preserving
+`container`-only hosts) and drops `both` back to `paseo` if `HOST_RUNNER` is turned off; an owner
+can also set a host's runtime directly with `POST /api/hosts/{host}/runtime`. A trigger keeps
+`hosts.draining`, which the queue,
 start retries and the devbox reconciler use, in step with `lifecycle`: setting either sets the other
 (`draining` is `lifecycle` `draining` or `drained`). An `enrolling` host becomes `ready` when its first
 capacity frame arrives. Nothing in V1's queue reads the capacity: it still admits by host minutes.
