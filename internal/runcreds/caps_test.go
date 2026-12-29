@@ -114,6 +114,52 @@ func TestGatewayTokenCaps(t *testing.T) {
 	}
 }
 
+// A workflow's median raises its runs' cap above the server's default and never lowers it.
+func TestWorkflowMedianNeverLowersTheDefaultCap(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	root, _ := f.mint(t, Owner{RunID: f.run}, "c1", 0)
+	check := func(name string, serverDefault, requested, wantCap int64, wantSource string) {
+		t.Helper()
+		f.s.DefaultCapTokens = serverDefault
+		_, g, err := f.s.MintGateway(ctx, root.Reveal(), Binding{Host: "host-a", ContainerID: "c1"},
+			GatewaySpec{Providers: []string{"claude"}, CapTokens: requested})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var stored int64
+		var source string
+		if err := f.d.Owner.QueryRow(ctx, `SELECT cap_tokens, cap_source FROM derived_credentials WHERE id = $1`, g.ID).Scan(&stored, &source); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if g.CapTokens != wantCap || g.CapSource != wantSource || stored != wantCap || source != wantSource {
+			t.Errorf("%s: minted %d %q, stored %d %q, want %d %q", name, g.CapTokens, g.CapSource, stored, source, wantCap, wantSource)
+		}
+	}
+
+	f.succeeded(t, f.run, 1000)
+	f.succeeded(t, f.run, 2000)
+	check("two succeeded runs", 100, 0, 100, CapDefault)
+
+	// The third makes the median 2000, so the workflow's cap is 6000.
+	f.succeeded(t, f.run, 9000)
+	check("median above the default", 5999, 0, 6000, CapWorkflowMedian)
+	check("median equal to the default", 6000, 0, 6000, CapDefault)
+	check("median below the default", 6001, 0, 6001, CapDefault)
+	check("median below the package's default", 0, 0, DefaultCapTokens, CapDefault)
+	check("requested below both", 7000, 50, 50, CapRequested)
+
+	// A host-scoped token has no workflow: the default, whatever the median.
+	f.s.DefaultCapTokens = 100
+	_, h, err := f.s.MintHostGateway(ctx, 1, "host-a", GatewaySpec{Providers: []string{"claude"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.CapTokens != 100 || h.CapSource != CapDefault {
+		t.Errorf("host-scoped: %d %q, want 100 default", h.CapTokens, h.CapSource)
+	}
+}
+
 // RevokeRunGateway is the run page's kill switch: every live gateway token of the run ends, no
 // new one is minted for it, and a hard revoke tells the gateway to cut streams in flight.
 func TestRevokeRunGateway(t *testing.T) {

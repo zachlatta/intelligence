@@ -169,9 +169,10 @@ runtime is refused, and only the routes below write them.
 - **Token caps.** Each gateway token carries `cap_tokens`, the most tokens (input, cache write,
   cache read and output) its scope may use through the gateway: the whole run for a run's token
   (every gateway request of the run counts), the token itself for a host-scoped or session token.
-  It is set at mint (a client gateway token gets one only if asked): the `cap_tokens` asked for, else three times the median of the workflow's
-  succeeded runs (`workflow_token_baselines`, once it has three), else
-  `INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS` (default 100,000,000); `cap_source` says which. Use
+  It is set at mint (a client gateway token gets one only if asked): the `cap_tokens` asked for, else the larger of
+  `INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS` (default 100,000,000) and three times the median of the
+  workflow's succeeded runs (`workflow_token_baselines`, once it has three), so a workflow's history
+  raises the default and never lowers it; `cap_source` says which. Use
   against the cap reads from `gateway_token_budgets` and `run_gateway_budgets`. Over the cap, the
   gateway refuses (below) and signals once per scope and cap: a V2 run that is starting or running
   goes to `waiting_budget`, anything else is an alert, each as a `gateway_budget_events` row, and

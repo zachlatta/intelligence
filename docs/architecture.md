@@ -540,8 +540,8 @@ The hierarchy is hosts > workspaces > agents:
   `credential`, `cap_tokens`, `used_tokens`, `remaining_tokens`, `used_fraction`, `over_cap`),
   `run_gateway_budgets` (each V2 run's use against its newest token's cap, its live gateway tokens
   and its newest gateway revocation: what the run page reads) and `workflow_token_baselines` (each
-  workflow's median gateway tokens per succeeded run, and the default cap, three times it, once
-  there are three) and `client_gateway_tokens` (each client gateway token: `name`, `host`,
+  workflow's median gateway tokens per succeeded run, and three times it once there are three,
+  which is a new run's cap when above the server's default) and `client_gateway_tokens` (each client gateway token: `name`, `host`,
   `providers`, `cap_tokens`, `budget_usd`, `minted_at`, `last_used_at`, `used_tokens`,
   `expires_at`, `revoked_at` and `active`; what the account page lists). Their `est_cost_usd` prices each request at
   the list price in effect when it started, and is NULL when one has no price: an estimate, as

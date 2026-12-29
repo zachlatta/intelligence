@@ -37,8 +37,8 @@ const (
 	maxContainerIDLen  = 128
 )
 
-// DefaultCapTokens is a gateway token's cap when none is asked for, the workflow has no baseline
-// yet, and the Store sets none: tokens of every kind (cache reads included).
+// DefaultCapTokens is a gateway token's cap when none is asked for, the workflow has no higher
+// baseline, and the Store sets none: tokens of every kind (cache reads included).
 const DefaultCapTokens int64 = 100_000_000
 
 // Refusals. None carries a token or a hash.
@@ -228,7 +228,7 @@ type Store struct {
 	DB  *pgxpool.Pool
 	Now func() time.Time // nil: time.Now
 	// DefaultCapTokens is a gateway token's cap when none is asked for and its workflow has no
-	// baseline (zero: the package's DefaultCapTokens).
+	// higher baseline (zero: the package's DefaultCapTokens).
 	DefaultCapTokens int64
 }
 
@@ -559,9 +559,10 @@ func (s *Store) Run(ctx context.Context, every time.Duration, logf func(format s
 
 // MintGateway derives an igt_ from the root presented with b. It is bound to the root's host,
 // expires no later than the root, and is revoked with it. Its token cap covers the whole run: the
-// one asked for, else three times the median tokens of the workflow's succeeded runs (once it has
-// three: workflow_token_baselines), else the Store's default. A run whose gateway access was
-// revoked (RevokeRunGateway) gets none.
+// one asked for, else the larger of the Store's default and three times the median tokens of the
+// workflow's succeeded runs (once it has three: workflow_token_baselines), so a workflow's history
+// never lowers it below the default. A run whose gateway access was revoked (RevokeRunGateway)
+// gets no token.
 func (s *Store) MintGateway(ctx context.Context, tok string, b Binding, spec GatewaySpec) (Secret, Gateway, error) {
 	spec, err := spec.clean()
 	if err != nil {
@@ -592,7 +593,7 @@ func (s *Store) MintGateway(ctx context.Context, tok string, b Binding, spec Gat
 		if revoked {
 			return Secret{}, Gateway{}, ErrGatewayRevoked
 		}
-		if g.CapTokens == 0 && baseline != nil && *baseline > 0 {
+		if g.CapTokens == 0 && baseline != nil && *baseline > s.defaultCap() {
 			g.CapTokens, g.CapSource = *baseline, CapWorkflowMedian
 		}
 	}
