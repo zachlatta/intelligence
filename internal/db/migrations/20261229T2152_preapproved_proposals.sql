@@ -43,7 +43,7 @@ COMMENT ON COLUMN workflow_proposals.idempotency_key IS 'Idempotency-Key it was 
 COMMENT ON COLUMN workflow_proposals.request_hash IS 'SHA-256 of the request filed with idempotency_key, to refuse the key for another one';
 COMMENT ON COLUMN workflow_proposals.filed_by_bot_id IS 'The bot whose turn or session filed it, as the server knows it (the turn that the request was made for), whatever the request said of itself; null when no bot is known to have. That bot never approves it, and only that bot replaces it';
 
--- workflow_proposal_status, as 20261229T1411_channel_post_proposals has it, with what pre-approved the proposal
+-- workflow_proposal_status, as 20261229T2124_group_update_proposals has it, with what pre-approved the proposal
 -- and the bot that filed it.
 CREATE OR REPLACE VIEW workflow_proposal_status WITH (security_invoker = true) AS
 SELECT p.id, p.account_id, p.proposer, p.operation, p.workflow_id, p.summary, p.proposed_by, p.run_id,
@@ -67,6 +67,8 @@ SELECT p.id, p.account_id, p.proposer, p.operation, p.workflow_id, p.summary, p.
         OR (p.before_state ? 'updatedAt' AND (p.before_state->>'updatedAt')::timestamptz IS DISTINCT FROM b.updated_at)
     ) THEN 'stale'
     WHEN p.operation = 'channel_post' AND NOT channel_post_fresh(p.account_id, p.proposed_state) THEN 'stale'
+    WHEN p.operation IN ('workflow_update', 'schedule_update')
+        AND public.workflow_proposal_group_changed(p.account_id, p.operation, p.before_state) THEN 'stale'
     ELSE 'pending'
 END AS effective_status,
     p.host,
