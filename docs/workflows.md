@@ -1514,8 +1514,8 @@ those that go around it (Where a landing goes). A V1 run whose change goes aroun
   the lease, or that the land rebased on, which cannot have a later commit in its history. Anything else (a
   reading that fails, a private repository, an older host, a branch that moved while nobody knows what was
   pushed) proves nothing: the lease stays until it expires, or the owner clears it. A failed reading is
-  tried again after ten minutes, one that proved nothing after an hour. The settlement changes only what is still held and
-  uncertain under lock, so two servers do it once, and is in the audit log as `merge_queue.land_settled`.
+  tried again after ten minutes, one that proved nothing after an hour. Only the server that leads settles (`internal/lead`), and it changes only what is still held and
+  uncertain under lock, so two servers of one deploy do it once. It is in the audit log as `merge_queue.land_settled`.
   Nobody verified the deploy of a land settled as landed, and its run is told so.
 
 #### Deploy verification (V2)

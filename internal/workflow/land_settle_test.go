@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -218,6 +219,36 @@ func TestSettledLandLetsItsOwnRetryGo(t *testing.T) {
 	}
 	if got := g.one("SELECT count(*)::text FROM workflow_run_events WHERE run_id=$1 AND kind='message'", g.run); got != told {
 		t.Errorf("the run was told again: %s messages, had %s", got, told)
+	}
+}
+
+// One server leads at a time, but the work of one that stops may outlive its lead for a moment: two that
+// settle the same land at once do it once.
+func TestTwoServersSettleALandOnce(t *testing.T) {
+	t.Parallel()
+	g := newHeldRig(t)
+	g.answer(uncertainPush(""), true)
+	other := NewEngine(g.p, g.e.Now)
+	var both sync.WaitGroup
+	both.Add(2)
+	read := func(context.Context, string, string, string) (BranchTip, error) {
+		both.Done()
+		both.Wait() // each has read the branch before either settles
+		return BranchTip{Branch: "main", Tip: g.tip}, nil
+	}
+	g.e.Delivery.Tip, other.Delivery.Tip = read, read
+	errs := make(chan error, 2)
+	for _, e := range []*Engine{g.e, other} {
+		go func() { errs <- e.SettleUncertainLands(t.Context()) }()
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	g.want(landFailed, false)
+	if n := g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.land_settled'"); n != "1" {
+		t.Errorf("settled %s times", n)
 	}
 }
 
