@@ -122,7 +122,7 @@ func (c *capacity) levels() []signal {
 			if m.MemAvailable <= 0 && m.Pressure == nil {
 				return nil
 			}
-			return share(float64(m.MemTotal-m.MemAvailable), float64(m.MemTotal))
+			return share(float64(max(0, m.MemTotal-m.MemAvailable-m.BuildMem)), float64(m.MemTotal))
 		}},
 	}
 	if !c.pressure {

@@ -106,15 +106,19 @@ func (h *host) claim(ctx context.Context, tx pgx.Tx, need int64, at time.Time) e
 	return nil
 }
 
-// BuildMemory is the memory that the making of saved setups had of what host measured in minute: what they
+// BuildMemorySQL gives the memory that saved setups had of host minute m: what they
 // used then, by their host's word, and never more than they booked. One that is over counts for as long as
 // its container was there when the minute began. One not heard of in a minute used what it last said.
-func BuildMemory(ctx context.Context, tx pgx.Tx, host string, minute time.Time) (mem int64, err error) {
-	err = tx.QueryRow(ctx, `SELECT coalesce(sum(least(b.mem, u.mem)), 0)::bigint
+const BuildMemorySQL = `SELECT coalesce(sum(least(b.mem, u.mem)), 0)::bigint AS total,
+			coalesce(sum(least(b.mem, u.mem)) FILTER (WHERE b.finished_at IS NULL), 0)::bigint AS running
 		FROM saved_setup_builds b CROSS JOIN LATERAL (
-			SELECT mem FROM saved_setup_build_minutes WHERE build_id = b.id AND minute <= $2 AND minute > $2::timestamptz - interval '5 minutes'
+			SELECT mem FROM saved_setup_build_minutes WHERE build_id = b.id AND minute <= m.minute AND minute > m.minute - interval '5 minutes'
 			ORDER BY minute DESC LIMIT 1) u
-		WHERE b.host = $1 AND (b.removed_at IS NULL OR b.removed_at > $2)`, host, minute).Scan(&mem)
+		WHERE b.host = m.host AND (b.removed_at IS NULL OR b.removed_at > m.minute)`
+
+func BuildMemory(ctx context.Context, tx pgx.Tx, host string, minute time.Time) (mem int64, err error) {
+	err = tx.QueryRow(ctx, `SELECT b.total FROM (SELECT $1::text AS host, $2::timestamptz AS minute) m
+		CROSS JOIN LATERAL (`+BuildMemorySQL+`) b`, host, minute).Scan(&mem)
 	return mem, err
 }
 

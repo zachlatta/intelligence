@@ -80,14 +80,25 @@ func TestFinderAndSetupAdmissionPolicy(t *testing.T) {
 	}{
 		{"light", 7, 8, "running"},
 		{"balloon", 5, 8, "running"},
+		{"dynamic", 2, 1, "yielded"},
+		{"dynamic history", 5, 1, "yielded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			g := queuedFinderBesideSetup(t, tc.free, 4)
 			g.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, runtime, created_at, updated_at, estimated_memory_bytes)
 				VALUES (1, $1, 1, 'worker-a', 'active', 'work', 'running', 'paseo', $2, $2, $3)`, g.wf, g.now.Add(-time.Hour), tc.peak<<30)
-			if tc.name == "balloon" {
+			switch tc.name {
+			case "balloon":
 				g.exec(`UPDATE hosts SET mem_ceiling_bytes = $1 WHERE name = 'worker-a'`, 32<<30)
+			case "dynamic", "dynamic history":
+				g.e.Limits.DynamicAdmission = true
+				// The previous minute also crossed the stop threshold with the build.
+				g.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
+					SELECT host, minute - interval '1 minute', samples, cpus, cpu_avg_pct, load1, mem_total, 2::bigint << 30
+					FROM host_minutes WHERE host = 'worker-a'`)
+				g.exec(`INSERT INTO saved_setup_build_minutes (build_id, account_id, minute, mem)
+					SELECT build_id, account_id, minute - interval '1 minute', mem FROM saved_setup_build_minutes`)
 			}
 			if err := g.e.StartQueued(t.Context()); err != nil {
 				t.Fatal(err)

@@ -374,6 +374,7 @@ type capacity struct {
 	// pressureUnread that its newest minute lacks it; swapGrowth is swapGrowth at that minute.
 	dynamic, pressure, pressureUnread bool
 	signals                           []reading
+	recent                            []recentMinute
 	swapGrowth                        float64
 	cpuPressure                       *float64 // at that minute
 }
@@ -539,13 +540,6 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		c.hold = fmt.Sprintf("%s takes no work: it keeps CPUs free for other work, and its newest measurement has no reading of its %s", host, c.m.unread())
 		return c.unmeasured(ctx, tx, now)
 	}
-	// Count reclaimable memory even when comparing hosts. Only an actual
-	// admission can claim it (claimSetupMemory).
-	build, err := scheduler.BuildMemory(ctx, tx, host, c.m.At)
-	if err != nil {
-		return nil, err
-	}
-	c.m.MemMin = max(c.m.MemMin, min(c.m.MemMin+build, c.m.MemTotal))
 	if c.cores, err = e.workflowCores(ctx, tx, host, workflowID); err != nil {
 		return nil, err
 	}
@@ -553,6 +547,11 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 	if err != nil {
 		return nil, err
 	}
+	// Use the same measured build usage for projections and dynamic admission.
+	if n := len(recent); n > 0 && recent[n-1].At.Equal(c.m.At) {
+		c.m.MemMin = max(c.m.MemMin, min(c.m.MemMin+recent[n-1].BuildMem, c.m.MemTotal))
+	}
+	c.recent = recent
 	c.judge(recent)
 	// Starting: from a run's launch for as long as it finds its project (its orchestrator is still
 	// to come), and then until the host reports its start command (launch_command: the workspace and
@@ -647,6 +646,13 @@ func (e *Engine) claimSetupMemory(ctx context.Context, tx pgx.Tx, r run) error {
 		return nil
 	}
 	c.m.MemMin -= booked
+	if c.decidedBy() == decidedDynamic {
+		// Keeping the build also keeps its contribution to past stop levels.
+		for i := range c.recent {
+			c.recent[i].BuildMem -= c.recent[i].RunningBuildMem
+		}
+		c.judge(c.recent)
+	}
 	if !fits() {
 		return scheduler.YieldBuild(ctx, tx, r.Host, now)
 	}
