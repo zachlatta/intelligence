@@ -514,6 +514,8 @@ func (n *trainFakeNetwork) Remove(_ context.Context, runID string) error {
 // mapped directories (io <-> IODir, work <-> WorkDir), verifying container isolation invariants.
 type trainFakeEngine struct {
 	mu              sync.Mutex
+	active          bool
+	startErr        error
 	specs           []ContainerSpec
 	stopped         []string
 	removed         []string
@@ -526,9 +528,13 @@ type trainFakeEngine struct {
 
 func (e *trainFakeEngine) Run(_ context.Context, s ContainerSpec) error {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.active {
+		return fmt.Errorf("container name %s already in use", s.Name)
+	}
+	e.active = true
 	e.specs = append(e.specs, s)
-	e.mu.Unlock()
-	return nil
+	return e.startErr
 }
 
 func (e *trainFakeEngine) mountFor(target string) string {
@@ -645,6 +651,9 @@ func (e *trainFakeEngine) Stop(_ context.Context, container string, _ time.Durat
 
 func (e *trainFakeEngine) RemoveRun(_ context.Context, runID string) error {
 	e.mu.Lock()
+	if runID == testTrainID {
+		e.active = false
+	}
 	e.removed = append(e.removed, runID)
 	e.mu.Unlock()
 	return nil
@@ -929,6 +938,84 @@ func TestManagerTrainBisectEjectsWithZeroLease(t *testing.T) {
 	}
 	if repo.remoteMain() != repo.base {
 		t.Fatal("remote main must not change when prepare fails")
+	}
+}
+
+func TestManagerTrainLeftover(t *testing.T) {
+	for _, scenario := range []string{"preparing", "pushing", "finished", "partial start"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			rules := defaultContainerTrainRules()
+			rules.Suite = ""
+			repo := newTrainTestRepo(t, rules, "mode land\n", "", nil)
+			item, bundle := repo.makeItem(1, 402, "add file", map[string]string{"one.txt": "one"}, "")
+			args := ContainerTrainArgs{TrainID: testTrainID, Repo: repo.remoteURL(), Branch: "main", Image: testTrainImg, Rules: rules, Items: []ContainerTrainItem{item}}
+			var leases, revokes atomic.Int32
+			hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch filepath.Base(r.URL.Path) {
+				case "credentials":
+					if revokes.Load() != 0 {
+						t.Error("revoked this generation before renewal")
+					}
+					_ = json.NewEncoder(w).Encode(TrainCredential{RootToken: "irt_example", GatewayToken: "igt_example", ExpiresAt: time.Now().Add(time.Hour)})
+				case item.BundleID:
+					_, _ = w.Write(bundle)
+				case "acquire-lease":
+					leases.Add(1)
+					_ = json.NewEncoder(w).Encode(TrainLeaseResponse{Acquired: true, LeaseID: "lease", PushGatewayToken: "igt_push", ExpiresAt: time.Now().Add(time.Minute)})
+				case "revoke-credentials":
+					revokes.Add(1)
+					_, _ = w.Write([]byte("{}"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(hs.Close)
+			eng, net := &trainFakeEngine{}, &trainFakeNetwork{}
+			m, state := newTrainTestManager(t, hs.URL, eng, net)
+			names, _ := netfw.NamesFor(testTrainID)
+			dir := filepath.Join(state, "train-work-"+names.Short)
+			attempt := 1
+			if scenario == "partial start" {
+				eng.startErr = fmt.Errorf("start reply lost")
+			} else {
+				// A previous host process died with the container still attached.
+				attempt = 2
+				eng.active = true
+				net.created = append(net.created, testTrainID)
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				rec := trainRecord{Binding: trainBindingFor(testTrainCmd, args), State: scenario, StartedAt: time.Now()}
+				if scenario == trainStateFinished {
+					rec.Result = &ContainerTrainResult{Outcome: TrainOutcomePushed, Tip: item.HeadSHA}
+				}
+				if err := os.MkdirAll(filepath.Join(state, "train"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeTrainRecord(filepath.Join(state, "train", testTrainID+".json"), rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := m.Train(t.Context(), testTrainCmd, attempt, args)
+			want := map[string]string{"preparing": TrainOutcomePushed, "pushing": TrainOutcomeUncertain, "finished": TrainOutcomePushed, "partial start": TrainOutcomeNotRun}
+			if err != nil || res.Outcome != want[scenario] {
+				t.Fatalf("delivery: %v %s %s", err, res.Outcome, res.Detail)
+			}
+			if replay, err := m.Train(t.Context(), testTrainCmd, attempt+1, args); err != nil || !replay.Replayed || replay.Outcome != res.Outcome {
+				t.Fatal("did not replay", err, replay.Outcome)
+			}
+			if scenario == "preparing" {
+				if leases.Load() != 1 || len(eng.execs) != 2 || repo.remoteMain() != res.Tip {
+					t.Fatal("expected one prepare and push")
+				}
+			} else if leases.Load() != 0 || len(eng.execs) != 0 {
+				t.Fatal("unexpected push attempt")
+			}
+			if _, err := os.Stat(dir); !os.IsNotExist(err) || eng.active || len(net.removed) != len(net.created) || revokes.Load() != 1 {
+				t.Fatalf("dir=%v active=%v networks=%d/%d revokes=%d", err, eng.active, len(net.removed), len(net.created), revokes.Load())
+			}
+		})
 	}
 }
 

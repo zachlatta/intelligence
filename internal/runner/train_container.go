@@ -164,14 +164,6 @@ func trainBundleFile(bundleID string) string {
 	return bundleID + ".bundle"
 }
 
-func trainContainerName(trainID string) (string, error) {
-	n, err := netfw.NamesFor(trainID)
-	if err != nil {
-		return "", err
-	}
-	return "it-" + n.Short, nil
-}
-
 type trainReceiptBinding struct {
 	TrainID     string `json:"trainId"`
 	CommandID   string `json:"commandId"`
@@ -307,6 +299,48 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 	}
 	defer unlock()
 
+	names, err := netfw.NamesFor(args.TrainID)
+	if err != nil {
+		return ContainerTrainResult{}, err
+	}
+	containerName := "it-" + names.Short
+	trainDir := filepath.Join(m.cfg.StateDir, "train-work-"+names.Short)
+	ioDir := filepath.Join(trainDir, "io")
+	workDir := filepath.Join(trainDir, "work")
+	bundlesDir := filepath.Join(ioDir, trainBundlesSubdir)
+	pushDir := filepath.Join(ioDir, trainPushSubdir)
+
+	// The lock covers teardown too. A crash can leave work behind even
+	// after the final receipt, or before Run returned a container ID.
+	_, statErr := os.Lstat(trainDir)
+	leftover := !errors.Is(statErr, os.ErrNotExist)
+	cleanup := leftover
+	containerStarted := false
+	defer func() {
+		if !cleanup {
+			return
+		}
+		removeAttemptToken(ioDir, trainPushSubdir)
+		removeAttemptDirSafe(ioDir, trainPushSubdir, true)
+		// A stalled server must not consume the time for local cleanup.
+		revokeCtx, stop := m.cleanupContext(ctx)
+		defer stop()
+		if err := m.api.RevokeTrainCredentials(revokeCtx, args.TrainID); err != nil {
+			var ae *APIError
+			if !errors.As(err, &ae) || (ae.Status != http.StatusUnauthorized && ae.Status != http.StatusNotFound && ae.Status != http.StatusConflict) {
+				m.cfg.Logf("runner: train %s: revoking train credentials: %v", args.TrainID, err)
+			}
+		}
+		removeCtx, done := m.cleanupContext(ctx)
+		defer done()
+		if containerStarted {
+			_ = m.cfg.Engine.Stop(removeCtx, containerName, m.cfg.StopGrace)
+		}
+		if err := m.removeTrain(removeCtx, args.TrainID, trainDir); err != nil {
+			m.cfg.Logf("runner: train %s: removing train: %v", args.TrainID, err)
+		}
+	}()
+
 	binding := trainBindingFor(cmdID, args)
 	receiptPath := filepath.Join(receiptDir, args.TrainID+".json")
 	started := m.now().UTC()
@@ -377,51 +411,14 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 		return res
 	}
 
-	containerName, err := trainContainerName(args.TrainID)
-	if err != nil {
-		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: err.Error()}), nil
+	cleanup = true
+	if leftover || rec.State == trainStatePreparing {
+		// Only preparation can be repeated. Mint renews the credential of
+		// this generation. Revoking it first would permanently disable it.
+		if err := m.removeTrain(ctx, args.TrainID, trainDir); err != nil {
+			return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: "removing previous train: " + err.Error()}), nil
+		}
 	}
-	names, err := netfw.NamesFor(args.TrainID)
-	if err != nil {
-		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: err.Error()}), nil
-	}
-	trainDir := filepath.Join(m.cfg.StateDir, "train-work-"+names.Short)
-	ioDir := filepath.Join(trainDir, "io")
-	workDir := filepath.Join(trainDir, "work")
-	bundlesDir := filepath.Join(ioDir, trainBundlesSubdir)
-	pushDir := filepath.Join(ioDir, trainPushSubdir)
-
-	var (
-		mintedCred       bool
-		networkCreated   bool
-		containerStarted bool
-	)
-	defer func() {
-		removeAttemptToken(ioDir, trainPushSubdir)
-		removeAttemptDirSafe(ioDir, trainPushSubdir, true)
-		cctx, cancel := m.cleanupContext(ctx)
-		defer cancel()
-		if containerStarted {
-			_ = m.cfg.Engine.Stop(cctx, containerName, m.cfg.StopGrace)
-			_ = m.cfg.Engine.RemoveRun(cctx, args.TrainID)
-		}
-		if networkCreated {
-			if err := m.cfg.Network.Remove(cctx, args.TrainID); err != nil {
-				m.cfg.Logf("runner: train %s: removing network: %v", args.TrainID, err)
-			}
-		}
-		if mintedCred {
-			if err := m.api.RevokeTrainCredentials(cctx, args.TrainID); err != nil {
-				var ae *APIError
-				if !errors.As(err, &ae) || (ae.Status != http.StatusUnauthorized && ae.Status != http.StatusNotFound && ae.Status != http.StatusConflict) {
-					m.cfg.Logf("runner: train %s: revoking train credentials: %v", args.TrainID, err)
-				}
-			}
-		}
-		_ = removeRunDir(trainDir)
-	}()
-
-	_ = removeRunDir(trainDir)
 	for _, d := range []string{ioDir, bundlesDir, workDir, filepath.Join(workDir, "home"), filepath.Join(workDir, GoTmpDir)} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: "preparing train workdir: " + err.Error()}), nil
@@ -433,7 +430,6 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 	if err != nil {
 		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: "minting train credentials: " + Redact(err.Error())}), nil
 	}
-	mintedCred = true
 
 	// Download and SHA-256 verify every item bundle into host-owned io/bundles/.
 	for _, it := range args.Items {
@@ -471,7 +467,6 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 	if _, err := m.cfg.Network.Create(ctx, args.TrainID, m.cfg.Policy); err != nil {
 		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: "creating train network: " + err.Error()}), nil
 	}
-	networkCreated = true
 
 	netArgs, err := netfw.ContainerArgs(args.TrainID)
 	if err != nil {
@@ -769,6 +764,15 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 		}
 	}
 	return finish(baseRes), nil
+}
+
+// RemoveRun selects the full train ID label, including any services.
+// Remove them before their network and before reusing the bind mounts.
+func (m *Manager) removeTrain(ctx context.Context, id, dir string) error {
+	if err := errors.Join(m.cfg.Engine.RemoveRun(ctx, id), m.cfg.Network.Remove(ctx, id)); err != nil {
+		return err
+	}
+	return removeRunDir(dir)
 }
 
 func trainResultFromPrepare(p TrainPrepareOutput) ContainerTrainResult {
