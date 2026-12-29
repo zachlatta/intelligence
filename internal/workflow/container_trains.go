@@ -918,15 +918,26 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 		TTL:    containerTrainPushTTL,
 	})
 	if err != nil {
-		// Push token was never delivered; roll back lease and phase cleanly.
-		_ = pgx.BeginFunc(context.WithoutCancel(ctx), e.p, func(tx pgx.Tx) error {
-			now := e.Now()
-			_, _ = tx.Exec(context.WithoutCancel(ctx), `UPDATE repo_land_leases SET released_at = $2 WHERE id = $1::uuid AND released_at IS NULL`, leaseID, now)
-			_, _ = tx.Exec(context.WithoutCancel(ctx), `UPDATE repo_land_requests SET lease_id = NULL, started_at = NULL WHERE train_id = $1::uuid AND status = 'landing'`, trainID)
-			_, _ = tx.Exec(context.WithoutCancel(ctx), `UPDATE repo_merge_trains SET release_phase = 'checking', release_lease = NULL, why = 'push gateway token mint failed' WHERE id = $1::uuid AND release_lease = $2::uuid`, trainID, leaseID)
-			return nil
+		// Lock the train first. The conditional update rechecks the grant after
+		// any concurrent reconciliation. Keep its history and never reopen it
+		// for another push, even though this token was not delivered.
+		cleanup := context.WithoutCancel(ctx)
+		cleanupErr := pgx.BeginFunc(cleanup, e.p, func(tx pgx.Tx) error {
+			tag, err := tx.Exec(cleanup, `UPDATE repo_merge_trains
+				SET release_phase='uncertain', release_lease=NULL, why='push gateway token mint failed'
+				WHERE id=$1 AND state='releasing' AND release_phase='pushing' AND release_lease=$2`, trainID, leaseID)
+			if err != nil || tag.RowsAffected() == 0 {
+				return err
+			}
+			if _, err := tx.Exec(cleanup, `UPDATE repo_land_requests SET lease_id=NULL, started_at=NULL
+				WHERE train_id=$1 AND lease_id=$2 AND status='landing'`, trainID, leaseID); err != nil {
+				return err
+			}
+			_, err = tx.Exec(cleanup, `UPDATE repo_land_leases SET released_at=$3
+				WHERE train_id=$1 AND id=$2 AND released_at IS NULL`, trainID, leaseID, e.Now())
+			return err
 		})
-		return runner.TrainLeaseResponse{}, err
+		return runner.TrainLeaseResponse{}, errors.Join(err, cleanupErr)
 	}
 	e.afterCommit(ctx, func(ctx context.Context) { e.refreshQueueStatus(ctx, k) })
 	return runner.TrainLeaseResponse{
@@ -1000,6 +1011,25 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 		if err != nil {
 			return err
 		}
+		// Only a successful not_run can settle a previously uncertain train.
+		// Repeated reconciliation must leave every other result to the owner.
+		if t.Phase == "uncertain" && (tr == nil || tr.Outcome != runner.TrainOutcomeNotRun) {
+			return nil
+		}
+		// AcquireTrainLease holds this same train lock while recording a grant.
+		// Read the history after locking so a grant committed while we waited
+		// is visible, even if the lease has since been released.
+		var possiblePush bool
+		if tr != nil && (tr.Outcome == runner.TrainOutcomeNotRun || tr.Outcome == runner.TrainOutcomeBaseMoved) {
+			if err := tx.QueryRow(ctx, `SELECT tip_sha <> '' OR EXISTS (SELECT 1 FROM repo_land_leases WHERE train_id=$1)
+				FROM repo_merge_trains WHERE id=$1`, t.ID).Scan(&possiblePush); err != nil {
+				return err
+			}
+			possiblePush = possiblePush || t.Phase == "pushing" || t.Lease != "" || tr.LeaseID != ""
+			if possiblePush && t.Phase == "uncertain" {
+				return nil
+			}
+		}
 		now := e.Now()
 		branch = t.Build.Rules.Branch
 		if branch == "" {
@@ -1062,9 +1092,13 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 			return t.step(ctx, tx, "restarted", why, now)
 		}
 
+		if possiblePush {
+			return markUncertain(tr.Outcome + " after possible push: " + strings.TrimSpace(tr.Detail))
+		}
+
 		switch tr.Outcome {
 		case runner.TrainOutcomePushed:
-			if t.Lease == "" || (t.Phase != "pushing" && t.Phase != "uncertain") {
+			if t.Lease == "" || t.Phase != "pushing" {
 				return markUncertain("pushed reported without an active push lease, lease retained")
 			}
 			if tr.LeaseID != "" && tr.LeaseID != t.Lease {
@@ -1253,12 +1287,6 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 			return t.step(ctx, tx, "restarted", why, now)
 
 		case runner.TrainOutcomeBaseMoved:
-			if (t.Phase == "pushing" || t.Phase == "uncertain") && c.Attempts > 1 && !tr.Replayed {
-				return markUncertain("base_moved on redelivery without replayed receipt: an earlier delivery may have pushed")
-			}
-			if err := t.release(ctx, tx, now); err != nil {
-				return err
-			}
 			if err := requeueClean("base branch moved; retrying"); err != nil {
 				return err
 			}
@@ -1334,15 +1362,12 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 			return t.step(ctx, tx, "restarted", why, now)
 
 		case runner.TrainOutcomeNotRun:
-			if t.Phase == "pushing" || t.Phase == "uncertain" || (c.Attempts > 1 && !tr.Replayed) {
-				return markUncertain("not_run reported after push started: " + strings.TrimSpace(tr.Detail))
-			}
-			if err := t.release(ctx, tx, now); err != nil {
-				return err
-			}
 			why := strings.TrimSpace(tr.Detail)
 			if why == "" {
 				why = "container train did not run"
+			}
+			if err := refuseUnplannedItems(ctx, tx, t.ID, tr.Items, why, now); err != nil {
+				return err
 			}
 			if err := requeueClean(why); err != nil {
 				return err
@@ -1371,6 +1396,33 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 		}
 	}
 	return nil
+}
+
+// As in saveAssembly, a change left out of the plan needs a new handover
+// unless it was deferred. Conflicts have their own container outcome.
+func refuseUnplannedItems(ctx context.Context, tx pgx.Tx, train string, items []runner.ContainerTrainItemResult, why string, now time.Time) error {
+	for _, it := range items {
+		switch it.Status {
+		case runner.PlanSchema, runner.PlanChanged, runner.PlanEdited, runner.PlanNoCommits, runner.PlanOnMain:
+			detail := strings.TrimSpace(it.Status + " " + it.Why)
+			if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
+				SET status='failed', lease_id=NULL, finished_at=$3, detail=$4
+				WHERE train_id=$1 AND run_id::text=$2 AND status='landing'`, train, it.RunID, now, detail); err != nil {
+				return err
+			}
+		}
+	}
+	// Charge a try only when no member was refused. Keep the limit per
+	// handover across trains so a new arrival never inherits another's tries.
+	if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET release_tries=release_tries+1
+		WHERE train_id=$1 AND status='landing'
+		AND NOT EXISTS (SELECT 1 FROM repo_land_requests WHERE train_id=$1 AND status='failed')`, train); err != nil {
+		return err
+	}
+	return recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
+		SET status='failed', lease_id=NULL, finished_at=$2, detail=$3
+		WHERE train_id=$1 AND status='landing' AND release_tries >= $4`,
+		train, now, fmt.Sprintf("Container train did not run after %d tries: %s", maxTrainRetries, why), maxTrainRetries)
 }
 
 // refreshObservedRulesFromBroker asks e.CheckRepo for the latest .intelligence/queue.txt and

@@ -967,7 +967,7 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 		}
 	})
 
-	t.Run("base_moved releases lease and requeues clean item", func(t *testing.T) {
+	t.Run("base_moved after a push grant holds the lease", func(t *testing.T) {
 		t.Parallel()
 		r := newContainerTrainRig(t)
 		r.checkAndConfirmLand()
@@ -1012,15 +1012,11 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 		if err := r.e.CommandUpdated(t.Context(), cmdID); err != nil {
 			t.Fatalf("CommandUpdated base_moved: %v", err)
 		}
-		if got := r.one(`SELECT (released_at IS NOT NULL)::text FROM repo_land_leases WHERE id=$1`, lease.LeaseID); got != "true" {
-			t.Fatalf("lease must be released on base_moved")
+		r.reconcile()
+		if got := r.one(`SELECT (released_at IS NULL)::text FROM repo_land_leases WHERE id=$1`, lease.LeaseID); got != "true" {
+			t.Fatal("base_moved released a push lease")
 		}
-		if got := r.one(`SELECT status FROM repo_land_requests WHERE run_id=$1`, run1); got != "landing" {
-			t.Fatalf("clean item after base_moved = %q, want landing", got)
-		}
-		if n := r.one(`SELECT count(*)::text FROM repo_merge_trains WHERE runtime='container' AND state='releasing' AND id<>$1`, trainID); n != "1" {
-			t.Fatalf("expected immediate retry train after base_moved, got %s", n)
-		}
+		r.wantUncertain(trainID, run1)
 	})
 
 	t.Run("pushed without lease fails closed to uncertain", func(t *testing.T) {
@@ -1366,6 +1362,287 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 			t.Fatalf("expected environment.yaml edit to fall back to ordinary land (handover IS NULL), got %q", got)
 		}
 	})
+}
+
+func (r *containerTrainRig) queueChange() string {
+	r.t.Helper()
+	id, sha, _, _ := r.addV2Run("worker-a", nil, "")
+	if _, err := r.handV2Land("worker-a", id, sha, true); err != nil {
+		r.t.Fatal(err)
+	}
+	return id
+}
+
+func (r *containerTrainRig) reconcile() {
+	r.t.Helper()
+	if err := r.e.ReconcileLand(r.t.Context()); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *containerTrainRig) finishCommand(train string, attempts int, result runner.ContainerTrainResult) string {
+	r.t.Helper()
+	raw := mustJSON(hostclient.CommandResult{RunContainer: &hostclient.RunContainerResult{Train: &result}})
+	return r.one(`UPDATE commands SET status='succeeded', attempts=$2, result=$3, finished_at=$4
+		WHERE id=(SELECT command_id FROM repo_merge_trains WHERE id=$1) RETURNING id::text`, train, attempts, raw, r.now)
+}
+
+func (r *containerTrainRig) wantRefusal(runID, reason string) {
+	r.t.Helper()
+	if got := r.one(`SELECT status || ':' || release_told || ':' || detail FROM repo_land_requests
+		WHERE run_id=$1 AND finished_at IS NOT NULL AND lease_id IS NULL`, runID); !strings.HasPrefix(got, "failed:failed:") || !strings.Contains(got, reason) {
+		r.t.Fatalf("want terminal refusal telling the run %q, got %q", reason, got)
+	}
+	if n := r.one(`SELECT count(*)::text FROM workflow_run_events WHERE run_id=$1 AND kind='land_refused'
+		AND strpos(text, $2)>0`, runID, reason); n != "1" {
+		r.t.Fatalf("got %s refusal events with reason, want one", n)
+	}
+	if n := r.one(`SELECT count(*)::text FROM workflow_run_input_deliveries d JOIN commands c ON c.id=d.command_id
+		WHERE d.run_id=$1 AND d.via='original' AND strpos(c.args->>'text', $2)>0`, runID, reason); n != "1" {
+		r.t.Fatalf("got %s messages to the run with reason, want one", n)
+	}
+}
+
+func (r *containerTrainRig) wantUncertain(train, run string) {
+	r.t.Helper()
+	if got := r.one(`SELECT state || ':' || release_phase FROM repo_merge_trains WHERE id=$1`, train); got != "releasing:uncertain" {
+		r.t.Fatalf("got %s, want releasing:uncertain", got)
+	}
+	if r.one(`SELECT count(*)::text FROM repo_merge_trains`) != "1" ||
+		r.one(`SELECT status FROM repo_land_requests WHERE run_id=$1`, run) != "landing" {
+		r.t.Fatal("possible push retried or refused")
+	}
+}
+
+func (r *containerTrainRig) seedPushEvidence(train, evidence string) {
+	r.t.Helper()
+	switch evidence {
+	case "pushing":
+		r.exec(`UPDATE repo_merge_trains SET release_phase='pushing' WHERE id=$1`, train)
+	case "reference":
+		r.exec(`UPDATE repo_merge_trains SET release_lease=gen_random_uuid() WHERE id=$1`, train)
+	case "tip":
+		r.exec(`UPDATE repo_merge_trains SET tip_sha=$2 WHERE id=$1`, train, strings.Repeat("b", 40))
+	case "live", "released", "replayed":
+		expires := r.now.Add(time.Minute)
+		if evidence != "live" {
+			expires = r.now.Add(-time.Minute)
+		}
+		r.exec(`INSERT INTO repo_land_leases(account_id, repo, train_id, acquired_at, expires_at, released_at)
+			SELECT account_id, repo, id, $2, $3, CASE WHEN $4 THEN $3::timestamptz END FROM repo_merge_trains WHERE id=$1`,
+			train, r.now.Add(-time.Hour), expires, evidence != "live")
+	}
+}
+
+func TestContainerTrainRedelivery(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []string{runner.TrainOutcomeNotRun, runner.TrainOutcomeBaseMoved} {
+		for _, evidence := range []string{"none", "pushing", "reference", "tip", "live", "released", "replayed"} {
+			t.Run(outcome+"/"+evidence, func(t *testing.T) {
+				t.Parallel()
+				r := newContainerTrainRig(t)
+				r.checkAndConfirmLand()
+				run := r.queueChange()
+				r.reconcile()
+				train := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1`, run)
+				r.seedPushEvidence(train, evidence)
+				cmd := r.finishCommand(train, 2, runner.ContainerTrainResult{Outcome: outcome, Replayed: evidence == "replayed"})
+				if err := r.e.CommandUpdated(t.Context(), cmd); err != nil {
+					t.Fatal(err)
+				}
+				if evidence == "none" {
+					if got := r.one(`SELECT count(*)::text FROM repo_merge_trains WHERE state='releasing' AND id<>$1`, train); got != "1" {
+						t.Fatalf("got %s retry trains, want one", got)
+					}
+					return
+				}
+				r.wantUncertain(train, run)
+				if evidence == "live" && r.one(`SELECT (released_at IS NULL)::text FROM repo_land_leases WHERE train_id=$1`, train) != "true" {
+					t.Fatal("released a possible push lease")
+				}
+			})
+		}
+	}
+}
+
+func TestContainerTrainNotRunRefusals(t *testing.T) {
+	t.Parallel()
+	for _, status := range []string{runner.PlanSchema, runner.PlanChanged, runner.PlanEdited, runner.PlanNoCommits, runner.PlanOnMain} {
+		t.Run(status, func(t *testing.T) {
+			t.Parallel()
+			r := newContainerTrainRig(t)
+			r.checkAndConfirmLand()
+			run := r.queueChange()
+			r.reconcile()
+			train := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1`, run)
+			item := runner.ContainerTrainItemResult{RunID: run, Status: status, Why: "plan refused this change"}
+			cmd := r.finishCommand(train, 1, runner.ContainerTrainResult{Outcome: runner.TrainOutcomeNotRun,
+				Detail: "nothing to assemble", Items: []runner.ContainerTrainItemResult{item}})
+			if err := r.e.CommandUpdated(t.Context(), cmd); err != nil {
+				t.Fatal(err)
+			}
+			r.reconcile()
+			if n := r.one(`SELECT count(*)::text FROM repo_merge_trains`); n != "1" {
+				t.Fatalf("got %s trains for a refused change, want one", n)
+			}
+			r.wantRefusal(run, item.Why)
+		})
+	}
+}
+
+func TestContainerTrainNotRunMixed(t *testing.T) {
+	t.Parallel()
+	r := newContainerTrainRig(t)
+	r.checkAndConfirmLand()
+	bad := r.queueChange()
+	items := []runner.ContainerTrainItemResult{{RunID: bad, Status: runner.PlanSchema, Why: "incompatible migration"}}
+	for _, status := range []string{"applied", "queued", runner.PlanLater} {
+		items = append(items, runner.ContainerTrainItemResult{RunID: r.queueChange(), Status: status})
+	}
+	r.reconcile()
+	train := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1`, bad)
+	r.finishCommand(train, 1, runner.ContainerTrainResult{Outcome: runner.TrainOutcomeNotRun, Items: items})
+	r.reconcile()
+	r.wantRefusal(bad, items[0].Why)
+	for _, it := range items[1:] {
+		if got := r.one(`SELECT count(*)::text FROM repo_land_requests q JOIN repo_merge_trains t ON t.id=q.train_id
+			WHERE q.run_id=$1 AND t.id<>$2 AND t.state='releasing' AND q.status='landing' AND q.release_tries=0`, it.RunID, train); got != "1" {
+			t.Fatalf("%s change did not continue on a fresh train", it.Status)
+		}
+	}
+}
+
+func TestContainerTrainNotRunRetryLimit(t *testing.T) {
+	t.Parallel()
+	r := newContainerTrainRig(t)
+	r.checkAndConfirmLand()
+	run := r.queueChange()
+	r.reconcile()
+	const reason = "could not prepare checkout"
+	for range maxTrainRetries {
+		train := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1 AND status='landing'`, run)
+		r.finishCommand(train, 1, runner.ContainerTrainResult{Outcome: runner.TrainOutcomeNotRun, Detail: reason})
+		r.reconcile()
+	}
+	r.reconcile()
+	if got := r.one(`SELECT count(*)::text FROM repo_merge_trains`); got != fmt.Sprint(maxTrainRetries) {
+		t.Fatalf("got %s trains, limit is %d", got, maxTrainRetries)
+	}
+	r.wantRefusal(run, reason)
+}
+
+func TestContainerTrainNotRunRecovery(t *testing.T) {
+	t.Parallel()
+	for _, evidence := range []string{"none", "reference", "tip", "live", "released"} {
+		t.Run(evidence, func(t *testing.T) {
+			t.Parallel()
+			r := newContainerTrainRig(t)
+			r.checkAndConfirmLand()
+			run := r.queueChange()
+			r.reconcile()
+			train := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1`, run)
+			next := r.queueChange()
+			r.exec(`UPDATE repo_merge_trains SET release_phase='uncertain', release_until=$2, tip_sha='', release_lease=NULL WHERE id=$1`,
+				train, r.now.Add(time.Hour))
+			r.seedPushEvidence(train, evidence)
+			item := runner.ContainerTrainItemResult{RunID: run, Status: runner.PlanSchema, Why: "migration drops a required column"}
+			r.finishCommand(train, 2, runner.ContainerTrainResult{Outcome: runner.TrainOutcomeNotRun, Base: r.base, Items: []runner.ContainerTrainItemResult{item}})
+			r.reconcile()
+			r.reconcile()
+			if evidence != "none" {
+				r.wantUncertain(train, run)
+				return
+			}
+			if got := r.one(`SELECT state || ':' || release_phase FROM repo_merge_trains WHERE id=$1`, train); got != "failed:restarted" {
+				t.Fatalf("unleased train still stuck: %s", got)
+			}
+			r.wantRefusal(run, item.Why)
+			if got := r.one(`SELECT count(*)::text FROM repo_land_requests q JOIN repo_merge_trains t ON t.id=q.train_id
+				WHERE q.run_id=$1 AND t.id<>$2 AND t.state='releasing'`, next, train); got != "1" {
+				t.Fatal("waiting change did not get a train")
+			}
+		})
+	}
+}
+
+func TestContainerTrainUncertainOtherOutcomes(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []string{runner.TrainOutcomeBaseMoved, runner.TrainOutcomeChecksFailed, runner.TrainOutcomeConflict} {
+		t.Run(outcome, func(t *testing.T) {
+			t.Parallel()
+			r := newContainerTrainRig(t)
+			r.checkAndConfirmLand()
+			run := r.queueChange()
+			r.reconcile()
+			train := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1`, run)
+			r.exec(`UPDATE repo_merge_trains SET release_phase='uncertain' WHERE id=$1`, train)
+			r.finishCommand(train, 2, runner.ContainerTrainResult{Outcome: outcome,
+				Items: []runner.ContainerTrainItemResult{{RunID: run, Status: outcome}}})
+			r.reconcile()
+			r.wantUncertain(train, run)
+		})
+	}
+}
+
+func TestContainerTrainMintFailure(t *testing.T) {
+	t.Parallel()
+	for _, duringMint := range []string{"unchanged", "reconcile", "different lease"} {
+		t.Run(duringMint, func(t *testing.T) {
+			t.Parallel()
+			r := newContainerTrainRig(t)
+			r.checkAndConfirmLand()
+			run := r.queueChange()
+			r.reconcile()
+			train := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1`, run)
+			cred, err := r.e.MintTrainCredentials(t.Context(), 1, "worker-a", train, "container-1", r.image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Interleave a second transaction after the grant commits, at the
+			// credential check inside MintGateway. Then expire the credential.
+			var lease string
+			r.e.RunCreds.Now = func() time.Time {
+				if lease != "" {
+					return r.now.Add(containerTrainTTL + time.Minute)
+				}
+				lease = r.one(`SELECT coalesce(release_lease::text,'') FROM repo_merge_trains WHERE id=$1`, train)
+				if lease == "" {
+					return r.now
+				}
+				switch duringMint {
+				case "reconcile":
+					r.finishCommand(train, 2, runner.ContainerTrainResult{Outcome: runner.TrainOutcomeNotRun})
+					r.reconcile()
+					r.wantUncertain(train, run)
+				case "different lease":
+					r.exec(`UPDATE repo_merge_trains SET release_lease=gen_random_uuid() WHERE id=$1`, train)
+				}
+				return r.now.Add(containerTrainTTL + time.Minute)
+			}
+			_, err = r.e.AcquireTrainLease(t.Context(), 1, "worker-a", train, cred.RootToken, runner.TrainLeaseRequest{
+				ContainerID: "container-1", Base: r.base, Tip: strings.Repeat("b", 40), RulesDigest: runner.TrainDigest(r.rules),
+			})
+			if !errors.Is(err, runcreds.ErrExpired) || lease == "" {
+				t.Fatalf("expected mint failure after a grant, got %v", err)
+			}
+			if duringMint == "unchanged" {
+				if r.one(`SELECT (released_at IS NOT NULL)::text FROM repo_land_leases WHERE id=$1`, lease) != "true" {
+					t.Fatal("expected retained, released lease")
+				}
+				r.finishCommand(train, 1, runner.ContainerTrainResult{Outcome: runner.TrainOutcomeNotRun})
+				r.reconcile()
+				r.wantUncertain(train, run)
+				return
+			}
+			if duringMint == "reconcile" {
+				r.wantUncertain(train, run)
+			}
+			if r.one(`SELECT (released_at IS NULL)::text FROM repo_land_leases WHERE id=$1`, lease) != "true" ||
+				r.one(`SELECT coalesce(lease_id::text,'') FROM repo_land_requests WHERE run_id=$1`, run) != lease {
+				t.Fatal("stale mint cleanup changed the lease or request")
+			}
+		})
+	}
 }
 
 func mustJSON(v any) []byte {
