@@ -95,28 +95,39 @@ type branchLine struct {
 	checking string      // the release that is under way and has not come to its push
 	held     bool        // an ordinary landing has the branch
 	holders  []string    // the V1 runs among those
+	reverts  []string    // the V2 runs whose failed deploy waits to be taken back
 	claims   []landClaim // who waits, first the one whose turn it is
 }
 
 // landLine reads k's line. a is k's setup: a release that no host can start now waits for nothing.
 func (e *Engine) landLine(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority) (l branchLine, err error) {
 	now := e.Now()
-	var free time.Time
+	var free, leases time.Time
 	var releasing bool
-	// A lease that ran out freed the branch then. One in force has a later end, and no turn passes.
 	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT t.id::text FROM repo_merge_trains t WHERE t.account_id=$1 AND t.repo=$2 AND `+releaseChecks+` ORDER BY t.created_at LIMIT 1),''),
  EXISTS(SELECT 1 FROM repo_merge_trains t WHERE t.account_id=$1 AND t.repo=$2 AND t.state='releasing'),
- coalesce(greatest((SELECT max(coalesce(released_at,expires_at)) FROM repo_land_leases WHERE account_id=$1 AND repo=$2),
-  (SELECT max(ended_at) FROM repo_merge_trains WHERE account_id=$1 AND repo=$2 AND release_phase IS NOT NULL),
+ coalesce(greatest((SELECT max(ended_at) FROM repo_merge_trains WHERE account_id=$1 AND repo=$2 AND release_phase IS NOT NULL),
   (SELECT max(finished_at) FROM repo_deploy_verifications WHERE account_id=$1 AND repo=$2)),'epoch')`,
 		k.account, k.repo, now, now.Add(-releaseHoldLimit)).Scan(&l.checking, &releasing, &free); err != nil {
 		return l, err
 	}
+	// While a lease holds the branch no turn passes, but for a worktree's reservation: nobody may ever report
+	// its push, so the turns go on after landTurnLimit. A lease that nobody released and that holds nothing
+	// any more freed the branch when its owner ended, however far off its expiry is.
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_leases l WHERE l.account_id=$1 AND l.repo=ANY($2) AND l.train_id IS NULL AND `+leaseHolds+`)
  OR `+verificationHolds+`,
- coalesce((SELECT array_agg(l.worker_run_id::text) FROM repo_land_leases l WHERE l.account_id=$1 AND l.repo=ANY($2) AND l.worker_run_id::text<>$3 AND `+leaseHolds+`),'{}')`,
-		k.account, []string{k.repo}, "", now).Scan(&l.held, &l.holders); err != nil {
+ coalesce((SELECT array_agg(l.worker_run_id::text) FROM repo_land_leases l WHERE l.account_id=$1 AND l.repo=ANY($2) AND l.worker_run_id::text<>'' AND `+leaseHolds+`),'{}'),
+ coalesce((SELECT array_agg(q.run_id::text) FROM repo_land_requests q WHERE q.account_id=$1 AND q.repo=ANY($2) AND q.status='waiting' AND q.kind='`+landKindRevert+`'),'{}'),
+ coalesce((SELECT max(CASE WHEN l.released_at IS NOT NULL THEN l.released_at
+   WHEN NOT `+leaseHolds+` THEN least(l.expires_at,coalesce((SELECT r.finished_at FROM workflow_runs r WHERE r.id IN (l.run_id,l.worker_run_id)),
+    (SELECT t.ended_at FROM repo_merge_trains t WHERE t.id=l.train_id),l.acquired_at))
+   WHEN l.worker_run_id IS NOT NULL THEN least(l.expires_at,l.acquired_at+make_interval(secs=>$3))
+   ELSE l.expires_at END) FROM repo_land_leases l WHERE l.account_id=$1 AND l.repo=ANY($2)),'epoch')`,
+		k.account, []string{k.repo}, landTurnLimit.Seconds(), now).Scan(&l.held, &l.holders, &l.reverts, &leases); err != nil {
 		return l, err
+	}
+	if leases.After(free) {
+		free = leases
 	}
 	if l.claims, err = e.landClaims(ctx, tx, k); err != nil {
 		return l, err
@@ -192,7 +203,7 @@ func (e *Engine) releaseClaim(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 
 // ordinaryTurn says why the ordinary landing of runID must wait for a release, "" when it need not. ahead
 // says that it goes before a release that is under way, and why: its own bot or the owner took its change
-// out of the queue with a reason. It asks only about releases that have not come to their push; the caller
+// out of the queue with a reason, or it takes back a deploy that failed. It asks only about releases that have not come to their push; the caller
 // asks ordinaryHeld about the rest. Two ordinary landings settle their order as they always did.
 func (e *Engine) ordinaryTurn(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAuthority, runID string) (wait, ahead string, err error) {
 	l, err := e.landLine(ctx, tx, k, a)
@@ -212,12 +223,16 @@ func (e *Engine) ordinaryTurn(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		}
 		wait = "A release of this repository asked to land first, so this landing waits its turn."
 	}
-	who, why, err := takenOut(ctx, tx, k, runID)
-	if err != nil || why == "" {
-		return wait, "", err
+	because := "it is the revert of a deploy that failed"
+	if !slices.Contains(l.reverts, runID) {
+		who, why, err := takenOut(ctx, tx, k, runID)
+		if err != nil || why == "" {
+			return wait, "", err
+		}
+		because = fmt.Sprintf("%s took this change out of the queue (%s)", who, why)
 	}
 	if l.checking != "" {
-		ahead = fmt.Sprintf(" It went ahead of release %s, which had not come to its push: %s took this change out of the queue (%s).", shortSha(l.checking), who, why)
+		ahead = fmt.Sprintf(" It went ahead of release %s, which had not come to its push: %s.", shortSha(l.checking), because)
 	}
 	return "", ahead, nil
 }
@@ -230,6 +245,8 @@ func (e *Engine) releaseTurn(ctx context.Context, tx pgx.Tx, k queueRepo, a trai
 		return "", err
 	case l.held:
 		return "The release starts once the ordinary landing that has the branch is over.", nil
+	case len(l.reverts) > 0:
+		return "The revert of a deploy that failed waits to land. The release starts after it.", nil
 	case len(l.claims) > 0 && l.claims[0].run != "":
 		return "An ordinary landing of this repository asked first. The release starts after it.", nil
 	}

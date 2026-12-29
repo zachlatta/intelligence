@@ -3495,7 +3495,7 @@ reservation, the land service before it gives its lease, and the queue before it
   ran is out of the way after that. It may go on, and starts again if the branch moved. When the branch
   is free, an ordinary landing has 20 minutes to take its turn, as a V1 worker rebases and repeats the
   checks first. A release has three, as the server tries each minute; one with no host or runtime image
-  to start with has no turn. A V1 run that stalled, or went back, is out of the line.
+  to start with has no turn. The reservation of a run that ended counts as over from then on. A V1 run that stalled, or went back, is out of the line.
 - **Waiting is no stall.** The run keeps its place and its tries. The land service lands a V2 run by
   itself, and a V1 run gets a message when the branch is free for it (`land_turn` and `land_turn_came`
   in `workflow_run_events`).
@@ -3503,6 +3503,8 @@ reservation, the land service before it gives its lease, and the queue before it
   the owner took its change out of the queue with a reason (`intelligence bot queue remove --run <id>
   --why '<why>'`). The run's `land_reserved` or `land_started` event says which release it went ahead of,
   who said so and why. The release then finds that the branch moved and starts again on the new base.
+- **A revert goes first.** The automatic revert of a failed deploy (`auto_revert`) waits for no release
+  that has not come to its push, and no release starts on the broken commit while the revert waits.
 - **Per repository.** Repositories that share a `Lane` share it for pushes, deploys and watches. The
   checks of one hold up no landing of another.
 

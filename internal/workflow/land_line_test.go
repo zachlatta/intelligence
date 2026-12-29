@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
@@ -606,8 +608,7 @@ func TestLineUrgentRepair(t *testing.T) {
 		_, train := g.release()
 		id := g.addV1()
 		g.takeOut(id, "repairs the sign-in page")
-		g.exec(`WITH l AS (INSERT INTO repo_land_leases(account_id,repo,train_id,release_lane,acquired_at,expires_at) VALUES(1,$1,$2,'app-lane',$3,$4) RETURNING id)
-			UPDATE repo_merge_trains SET release_phase=$5,release_lease=l.id FROM l WHERE repo_merge_trains.id=$2`, g.k.repo, train, g.now, g.now.Add(time.Hour), phase)
+		g.sending(train, phase)
 		if _, err := g.landV1(id); err == nil {
 			t.Errorf("went over a release that is %s", phase)
 		}
@@ -663,6 +664,181 @@ func TestLineReleaseGoesOnWithoutARefusedChange(t *testing.T) {
 	if lease := g.arm(g.train(stays), applied(stays), applied(gone)); lease.Acquired {
 		t.Fatal("pushed a change that had left")
 	}
+}
+
+// failDeploy has the deploy of the landed V2 land id fail, and asks for its revert as finishVerify does.
+func (g *lineRig) failDeploy(id string) {
+	g.t.Helper()
+	g.exec("UPDATE repo_deploy_verifications SET status='timed_out',finished_at=$1", g.now)
+	g.exec(`INSERT INTO repo_land_requests(account_id,run_id,repo,step,sha,kind,requested_at)
+		SELECT account_id,run_id,repo,step,$2,'revert',$3 FROM repo_land_requests WHERE run_id=$1`, id, strings.Repeat("7", 40), g.now)
+}
+
+func (g *lineRig) grant() {
+	g.t.Helper()
+	if err := pgx.BeginFunc(g.t.Context(), g.p, func(tx pgx.Tx) error { return g.e.grantLand(g.t.Context(), tx, 1, g.k.repo) }); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+// deployed is a V2 land that is on the branch, with its deploy still being verified.
+func (g *lineRig) deployed() string {
+	g.t.Helper()
+	id := g.askV2()
+	if g.status(id) != landLanding {
+		g.t.Fatal("the V2 land did not start")
+	}
+	g.exec(`INSERT INTO repo_deploy_verifications(account_id,run_id,land_request_id,repo,step,sha,version_url,timeout_seconds,started_at)
+		SELECT 1,run_id,id,repo,2,sha,'https://app.example.com/healthz',60,$2 FROM repo_land_requests WHERE run_id=$1`, id, g.now)
+	g.doneV2(id)
+	return id
+}
+
+// The revert of a failed deploy goes before any release that has not come to its push, and none starts on
+// the broken commit while it waits.
+func TestLineRevert(t *testing.T) {
+	t.Parallel()
+	t.Run("before a queued release", func(t *testing.T) {
+		t.Parallel()
+		g := newLineRig(t)
+		id := g.deployed()
+		queued := g.queueChange()
+		g.wait(time.Minute)
+		g.failDeploy(id)
+		if g.grant(); g.status(id) != landLanding {
+			t.Fatal("the revert waits: " + g.one("SELECT detail FROM repo_land_requests WHERE run_id=$1 ORDER BY id DESC LIMIT 1", id))
+		}
+		if g.reconcile(); g.train(queued) != "" {
+			t.Fatal("a release started under the revert")
+		}
+		g.exec("UPDATE repo_land_leases SET released_at=$1 WHERE released_at IS NULL", g.now)
+		g.exec("UPDATE repo_land_requests SET status='canceled',finished_at=$2 WHERE run_id=$1 AND kind='revert'", id, g.now)
+		if g.reconcile(); g.train(queued) == "" {
+			t.Fatal("no release after the revert")
+		}
+	})
+	t.Run("before a release that checks", func(t *testing.T) {
+		t.Parallel()
+		g := newLineRig(t)
+		id := g.deployed()
+		g.exec("UPDATE repo_deploy_verifications SET status='verified',finished_at=$1", g.now)
+		_, train := g.release()
+		g.failDeploy(id)
+		if g.grant(); g.status(id) != landLanding {
+			t.Fatal("the revert waits")
+		}
+		if said := g.one("SELECT text FROM workflow_run_events WHERE run_id=$1 AND kind='land_started' ORDER BY id DESC LIMIT 1", id); !strings.Contains(said, "went ahead of release "+shortSha(train)) || !strings.Contains(said, "revert") {
+			t.Errorf("the event does not say so: %s", said)
+		}
+	})
+	t.Run("no release starts while it waits", func(t *testing.T) {
+		t.Parallel()
+		g := newLineRig(t)
+		s := g.sibling()
+		id := g.deployed()
+		queued := g.queueChange()
+		g.failDeploy(id)
+		other := s.addV1()
+		s.goes(other) // the shared lane keeps the revert waiting
+		for range 5 {
+			g.wait(landTurnLimit)
+			if g.reconcile(); g.status(id) != landWaiting || g.train(queued) != "" {
+				t.Fatalf("the revert is %s, release started: %v", g.status(id), g.train(queued) != "")
+			}
+		}
+		if got := g.one("SELECT detail FROM repo_land_requests WHERE run_id=$1", queued); !strings.Contains(got, "revert") {
+			t.Errorf("the queue says %q", got)
+		}
+		s.now = g.now
+		g.exec("UPDATE repo_land_leases SET released_at=$2 WHERE worker_run_id=$1", other, g.now)
+		if g.reconcile(); g.status(id) != landLanding || g.train(queued) != "" {
+			t.Fatal("the revert did not go next")
+		}
+	})
+	for _, phase := range []string{"reserved", "pushing", "uncertain"} {
+		t.Run("not over a release that is "+phase, func(t *testing.T) {
+			t.Parallel()
+			g := newLineRig(t)
+			id := g.deployed()
+			g.exec("UPDATE repo_deploy_verifications SET status='verified',finished_at=$1", g.now)
+			_, train := g.release()
+			g.sending(train, phase)
+			g.failDeploy(id)
+			if g.reconcile(); g.status(id) != landWaiting {
+				t.Fatal("the revert went over it")
+			}
+		})
+	}
+}
+
+// sending has train hold the lane in phase.
+func (g *lineRig) sending(train, phase string) {
+	g.t.Helper()
+	g.exec(`WITH l AS (INSERT INTO repo_land_leases(account_id,repo,train_id,release_lane,acquired_at,expires_at) VALUES(1,$1,$2,'app-lane',$3,$4) RETURNING id)
+		UPDATE repo_merge_trains SET release_phase=$5,release_lease=l.id FROM l WHERE repo_merge_trains.id=$2`, g.k.repo, train, g.now, g.now.Add(time.Hour), phase)
+}
+
+// The reservation of a run that ended holds nothing, so its expiry, hours away, stops no turn from passing.
+func TestLineAfterAnEndedReservation(t *testing.T) {
+	t.Parallel()
+	ended := func(t *testing.T) (*lineRig, string) {
+		t.Helper()
+		g := newLineRig(t)
+		a, b := g.addV1(), g.addV1()
+		g.goes(a)
+		g.waits(b)
+		g.exec("UPDATE workflow_runs SET status='canceled',finished_at=$2 WHERE id=$1", a, g.now)
+		if g.one("SELECT (expires_at>$1)::text FROM repo_land_leases WHERE released_at IS NULL", g.now.Add(time.Hour)) != "true" {
+			t.Fatal("the reservation is not there any more")
+		}
+		return g, b
+	}
+	t.Run("a landing's turn passes", func(t *testing.T) {
+		t.Parallel()
+		g, _ := ended(t)
+		run := g.queueChange()
+		g.wait(landTurnLimit - time.Second)
+		if g.reconcile(); g.train(run) != "" {
+			t.Fatal("the release did not leave the landing its turn")
+		}
+		g.wait(time.Second)
+		if g.reconcile(); g.train(run) == "" {
+			t.Fatal("no release: " + g.one("SELECT detail FROM repo_land_requests WHERE run_id=$1", run))
+		}
+	})
+	t.Run("a release's turn passes", func(t *testing.T) {
+		t.Parallel()
+		g, b := ended(t)
+		g.exec("UPDATE workflow_runs SET status='stalled' WHERE id=$1", b)
+		g.wait(time.Minute)
+		g.queueChange() // no pass comes round to start it
+		g.wait(time.Second)
+		c := g.addV1()
+		g.waits(c)
+		g.wait(releaseTurnLimit - 2*time.Second)
+		g.waits(c)
+		g.wait(time.Second)
+		g.goes(c)
+	})
+	// A run that lives on and never reports its push keeps the branch from releases, as ever. A release
+	// that can so not start keeps no other landing from the way past that reservation.
+	t.Run("a reservation nobody reports", func(t *testing.T) {
+		t.Parallel()
+		g := newLineRig(t)
+		g.goes(g.addV1())
+		run := g.queueChange()
+		c := g.addV1()
+		g.waits(c)
+		g.wait(landTurnLimit + releaseTurnLimit)
+		g.waits(c)
+		g.wait(sharedLeaseWait)
+		if msg, err := g.landV1(c); err != nil || !strings.Contains(msg, "without the merge queue's reservation") {
+			t.Fatalf("%q %v", msg, err)
+		}
+		if g.reconcile(); g.train(run) != "" {
+			t.Fatal("a release started under a reservation")
+		}
+	})
 }
 
 func TestStillWaiting(t *testing.T) {
