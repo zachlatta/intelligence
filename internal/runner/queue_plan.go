@@ -946,9 +946,38 @@ func ChangeBundle(ctx context.Context, env []string, dir, base, head string, lim
 	if !shaRE.MatchString(base) || !shaRE.MatchString(head) || base == head {
 		return nil, errors.New("a bundle needs a change's first and last commit")
 	}
+	b, err := bundleOf(ctx, env, dir, base, "HEAD", limit)
+	if err != nil {
+		return nil, err
+	}
+	if now, err := git(ctx, env, dir, "rev-parse", "HEAD"); err != nil || now != head {
+		return nil, errors.New("the checkout moved while its commits were read")
+	}
+	return b, nil
+}
+
+// SignedBundle is ChangeBundle for a commit that the checkout has and may have left since, as a land that rebased
+// it did. It touches neither HEAD nor a branch.
+func SignedBundle(ctx context.Context, env []string, dir, base, head string, limit int64) ([]byte, error) {
+	if !shaRE.MatchString(base) || !shaRE.MatchString(head) || base == head {
+		return nil, errors.New("a bundle needs a change's first and last commit")
+	}
+	if _, err := git(ctx, env, dir, "rev-parse", "--verify", "--quiet", head+"^{commit}"); err != nil {
+		return nil, fmt.Errorf("the checkout does not have the signed commit %s any more", short(head))
+	}
+	ref := "refs/intelligence/signed/" + head // a bundle carries a name for its last commit
+	if _, err := git(ctx, env, dir, "update-ref", ref, head); err != nil {
+		return nil, err
+	}
+	defer func() { _, _ = git(context.WithoutCancel(ctx), env, dir, "update-ref", "-d", ref) }()
+	return bundleOf(ctx, env, dir, base, ref, limit)
+}
+
+// bundleOf is the commits base..rev as a Git bundle.
+func bundleOf(ctx context.Context, env []string, dir, base, rev string, limit int64) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel() // ends git when the limit stops the read
-	cmd := exec.CommandContext(ctx, "git", "bundle", "create", "-q", "-", "HEAD", "^"+base)
+	cmd := exec.CommandContext(ctx, "git", "bundle", "create", "-q", "-", rev, "^"+base)
 	cmd.Dir, cmd.Env, cmd.WaitDelay = dir, env, time.Second
 	out, err := cmd.StdoutPipe()
 	if err != nil {
@@ -965,9 +994,6 @@ func ChangeBundle(ctx context.Context, env []string, dir, base, head string, lim
 	}
 	if err := cmd.Wait(); err != nil || rerr != nil {
 		return nil, fmt.Errorf("git bundle: %w", errors.Join(err, rerr))
-	}
-	if now, err := git(ctx, env, dir, "rev-parse", "HEAD"); err != nil || now != head {
-		return nil, errors.New("the checkout moved while its commits were read")
 	}
 	return b, nil
 }

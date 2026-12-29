@@ -361,7 +361,10 @@ func TestMergeQueueOrdersMigrationsAndMarksReviews(t *testing.T) {
 	g.main(map[string]string{dir + "20260103T0000_main.sql": "SELECT 1;\n", "app.txt": strings.Replace("one\n\ntwo\n\nthree\n\nfour\n\nfive\n", "five", "FIVE", 1)})
 	g.plan()
 	g.wantTrain(1, one)
-	g.wantState(drop, "schema", "DROP COLUMN")
+	g.wantTrain(2, drop) // what the queue cannot judge has a train of its own, and says why
+	if got := g.one(`SELECT alone_why FROM repo_merge_queue WHERE run_id = $1`, drop.id); !strings.Contains(got, "cannot be sure to run") || !strings.Contains(got, "DROP COLUMN") {
+		t.Errorf("alone because %q", got)
+	}
 	if got := g.one(`SELECT (migrations->0->>'from') || needs_second_review::text || review_why FROM repo_merge_queue WHERE run_id = $1`, one.id); !strings.HasPrefix(got, "20260102T0000_plants.sqltrue") || !strings.Contains(got, "app.txt") {
 		t.Errorf("the train says %q", got)
 	}

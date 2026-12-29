@@ -52,25 +52,52 @@ func handOverCLI(ctx context.Context, args []string, getenv func(string) string,
 		fmt.Fprintln(stderr, "hand-over is started by ask, with a run and its change's base and head commits")
 		return 2
 	}
+	if err := handOver(ctx, args[0], workflow.SignoffChange{Base: args[1], Head: args[2]}, runner.ChangeBundle, getenv, client); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
+}
+
+// bundler reads a change's commits in a checkout: runner.ChangeBundle or runner.SignedBundle.
+type bundler func(ctx context.Context, env []string, dir, base, head string, limit int64) ([]byte, error)
+
+// handOver is handOverChange, tried again when another try may help.
+func handOver(ctx context.Context, run string, c workflow.SignoffChange, read bundler, getenv func(string) string, client *http.Client) error {
 	server, key, err := hostConfig(getenv)
-	for try := 1; err == nil; try++ {
-		err = handOverChange(ctx, server, key, args[0], getenv("PWD"), workflow.SignoffChange{Base: args[1], Head: args[2]}, HostClient(getenv, client), client)
+	if err != nil {
+		return err
+	}
+	for try := 1; ; try++ {
+		err := handOverChange(ctx, server, key, run, getenv("PWD"), c, read, HostClient(getenv, client), client)
 		var no handOverRefused
-		if err == nil {
-			return 0
-		}
-		if try == handOverTries || errors.As(err, &no) {
-			break
+		if err == nil || try == handOverTries || errors.As(err, &no) {
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			err = ctx.Err()
+			return ctx.Err()
 		case <-time.After(time.Duration(try) * handOverPause):
-			err = nil
 		}
 	}
-	fmt.Fprintln(stderr, err)
-	return 1
+}
+
+// handOverSigned uploads the commits that run signed, a, when the server has none it can use: the ask's upload
+// did not come through, or its time is over. They are the signed ones, whatever the land made of the worktree.
+// The land goes on without them, the ordinary way.
+func handOverSigned(ctx context.Context, run string, a runner.LandApproval, getenv func(string) string, stderr io.Writer, client *http.Client) {
+	var out, errb bytes.Buffer
+	if SQLCLI(ctx, "sql", []string{"--json", `SELECT coalesce((SELECT head = '` + a.Sha + `' FROM repo_change_bundles WHERE run_id = '` + run + `'
+		AND uploaded_at IS NOT NULL AND deleted_at IS NULL AND expires_at > now() + interval '1 day' ORDER BY created_at DESC LIMIT 1), false)`},
+		getenv, strings.NewReader(""), &out, &errb, client) == 0 {
+		var res sqlAnswer
+		if json.Unmarshal(out.Bytes(), &res) == nil && len(res.Rows) == 1 && len(res.Rows[0]) == 1 && res.Rows[0][0] == true {
+			return
+		}
+	}
+	if err := handOver(ctx, run, workflow.SignoffChange{Base: a.Base, Head: a.Sha}, runner.SignedBundle, getenv, client); err != nil {
+		fmt.Fprintf(stderr, "The signed commits could not be uploaded for the merge queue: %v\n", err)
+	}
 }
 
 // handOverRefused is an answer that another try does not change.
@@ -80,14 +107,14 @@ func (r handOverRefused) Error() string { return "the server answered " + r.stat
 
 // handOverChange uploads the commits of c, the change in dir that run asked a sign-off for, for the
 // merge queue. It does nothing in a repository whose queue file does not turn the queue on.
-func handOverChange(ctx context.Context, server, key, run, dir string, c workflow.SignoffChange, api, store *http.Client) error {
+func handOverChange(ctx context.Context, server, key, run, dir string, c workflow.SignoffChange, read bundler, api, store *http.Client) error {
 	ctx, cancel := context.WithTimeout(ctx, handOverLimit)
 	defer cancel()
 	top := gitTop(ctx, dir)
 	if top == "" || c.Head == "" || c.Base == "" || c.Head == c.Base || runner.WorktreeQueueMode(ctx, os.Environ(), top) == runner.QueueOff {
 		return nil
 	}
-	b, err := runner.ChangeBundle(ctx, os.Environ(), top, c.Base, c.Head, runner.MaxChangeBundle)
+	b, err := read(ctx, os.Environ(), top, c.Base, c.Head, runner.MaxChangeBundle)
 	if err != nil {
 		return err
 	}

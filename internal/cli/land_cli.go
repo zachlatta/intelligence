@@ -61,6 +61,9 @@ func repoLandCheck(ctx context.Context, run, test string, getenv func(string) st
 	if err != nil {
 		return nil, err
 	}
+	if verdict, _ := c.Verdict(); verdict == runner.LandRuleLand && c.Tested {
+		handOverSigned(ctx, run, a, getenv, stderr, client)
+	}
 	return &c, nil
 }
 

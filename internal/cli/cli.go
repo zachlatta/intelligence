@@ -54,15 +54,16 @@ The agents of a workflow run move it with these, on the run's host:
   land      --run <id> [--test '<command>']
                                        at the land step, before any push. In a V1 run's worktree, with everything
                                        committed: fetches, rebases, makes sure the repository's checks passed, compares the result with
-                                       the commit the sign-off approved, and says to push, to have the review run again
+                                       the commit the sign-off approved, and says that the merge queue has the change (do not
+                                       push: a message says when it landed, or why not), to push, to have the review run again
                                        with the sign-off kept, or that the run went back to its sign-off step. It pushes
-                                       nothing. The checks: public ones always run. For the others it takes a recorded pass of the same files. After a
+                                       nothing. It uploads the signed commits for the queue if the server lacks them. The checks: public ones always run. For the others it takes a recorded pass of the same files. After a
                                        rebase it runs them itself, on this machine. For the approved commit on an unmoved
                                        base with no recorded pass it refuses and starts none: record one with checks first.
                                        A repository that declares only public checks needs no test run here.
                                        One that declares no checks (.intelligence/gates.yaml, or make test in
                                        its AGENTS.md) needs --test, its normal test command: land runs it on the rebased
-                                       commit and decides nothing until it has. A V2 run (no --test): the land service lands the run's commit (one run of a repository
+                                       commit and decides nothing until it has. A V2 run (no --test): the merge queue lands it, or else the land service lands the run's commit (one run of a repository
                                        at a time: rebase, recheck, compare, public checks, push); it says where it stands
   land      --run <id> --tag gateway-v<N>
                                        at the land step, in a V1 run's worktree: publish the one annotated release tag that
@@ -70,7 +71,8 @@ The agents of a workflow run move it with these, on the run's host:
                                        the landing, CI, main, live and a dry run again, uses the approval up, pushes once
                                        without force and records what the remote has. It lands no branch, and a branch's
                                        approval does not count. With a push whose result is not known it only reads the remote
-  land      --run <id> --train           hand this signed change to the land service. Train releases are disabled, so this is refused.
+  land      --run <id> --train           only where a release host makes the merge queue's releases: hand it this signed change.
+                                       Everywhere else land without --train does it, while the queue lands
   checks    [--test '<command>']        before a V1 run's sign-off, in its worktree, with everything committed: runs the
                                        repository's checks and records a pass there, for this commit's files with these
                                        commands. land takes that pass and does not run them again; it takes no approval, and
@@ -644,7 +646,7 @@ func parseCLI(args []string, stdin io.Reader) (moveRequest, string, []string, er
 		fs.StringVar(&m.TrainID, "train", "", "review: the release whose second review this is")
 		fs.StringVar(&m.Request, "request", "", "review: with --train, the request that asked for it")
 	} else {
-		fs.BoolVar(&m.Train, "train", false, "land: hand this exact change to the train service")
+		fs.BoolVar(&m.Train, "train", false, "land: hand this exact change to a release host's merge queue")
 	}
 	fs.StringVar(&m.Gate, "gate", "", "review: the id of the gate it is for")
 	fs.StringVar(&m.Report, "report", "", "next, skip, done, review: the report a run with no commits of its own is checked on")
