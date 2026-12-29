@@ -574,6 +574,7 @@ func TestContainerTrainBatchLimitAndSolo(t *testing.T) {
 }
 
 func TestContainerTrainBusyLane(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"expired", "ended", "timeout", "idle", "container", "uncertain", "in flight"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
@@ -1737,4 +1738,276 @@ func mustJSON(v any) []byte {
 		panic(err)
 	}
 	return b
+}
+
+func TestContainerTrainBaseMovedSelfSettle(t *testing.T) {
+	t.Parallel()
+	newLeasedTrain := func(t *testing.T, revoke bool) (*containerTrainRig, string, string, string, string, string) {
+		t.Helper()
+		r := newContainerTrainRig(t)
+		r.checkAndConfirmLand()
+		run := r.queueChange()
+		r.reconcile()
+		train := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1`, run)
+		cred, err := r.e.MintTrainCredentials(t.Context(), 1, "worker-a", train, "container-1", r.image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip := strings.Repeat("d", 40)
+		sha := r.one(`SELECT sha FROM repo_land_requests WHERE run_id=$1`, run)
+		lease, err := r.e.AcquireTrainLease(t.Context(), 1, "worker-a", train, cred.RootToken, runner.TrainLeaseRequest{
+			ContainerID: "container-1",
+			Base:        r.base,
+			Tip:         tip,
+			RulesDigest: runner.TrainDigest(r.rules),
+			Items: []runner.ContainerTrainItemResult{{
+				RunID:      run,
+				Status:     "applied",
+				BaseSHA:    r.base,
+				HeadSHA:    sha,
+				RebasedSHA: tip,
+				Commits:    1,
+			}},
+		})
+		if err != nil || !lease.Acquired {
+			t.Fatalf("AcquireTrainLease: acquired=%v refused=%q err=%v", lease.Acquired, lease.RefusedReason, err)
+		}
+		if revoke {
+			if err := r.e.RevokeTrainCredentials(t.Context(), 1, "worker-a", train, "container_exit"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return r, run, train, tip, lease.LeaseID, sha
+	}
+
+	t.Run("fresh_refused_push_settles_and_retries", func(t *testing.T) {
+		t.Parallel()
+		r, run, train, tip, leaseID, sha := newLeasedTrain(t, true)
+		var checked int
+		r.e.MainTip = func(_ context.Context, repo, branch, commit string) (bool, error) {
+			checked++
+			if repo != r.k.repo || branch != "main" || commit != tip {
+				t.Errorf("MainTip(%q, %q, %q), want (%q, main, %q)", repo, branch, commit, r.k.repo, tip)
+			}
+			return false, nil
+		}
+		cmd := r.finishCommand(train, 1, runner.ContainerTrainResult{
+			Outcome: runner.TrainOutcomeBaseMoved,
+			Base:    r.base,
+			Tip:     tip,
+			LeaseID: leaseID,
+			Detail:  "branch moved before push: [rejected] (stale info)",
+			Items:   []runner.ContainerTrainItemResult{{RunID: run, Status: "applied", BaseSHA: r.base, HeadSHA: sha, RebasedSHA: tip}},
+		})
+		if err := r.e.CommandUpdated(t.Context(), cmd); err != nil {
+			t.Fatal(err)
+		}
+		if checked != 1 {
+			t.Fatalf("MainTip called %d times, want 1", checked)
+		}
+		if got := r.one(`SELECT state || ':' || release_phase FROM repo_merge_trains WHERE id=$1`, train); got != "failed:restarted" {
+			t.Fatalf("train = %q, want failed:restarted", got)
+		}
+		if got := r.one(`SELECT (released_at IS NOT NULL)::text FROM repo_land_leases WHERE id=$1`, leaseID); got != "true" {
+			t.Fatalf("lease %s was not released", leaseID)
+		}
+		if got := r.one(`SELECT count(*)::text FROM repo_land_requests q JOIN repo_merge_trains t ON t.id=q.train_id
+			WHERE q.run_id=$1 AND t.id<>$2 AND t.state='releasing' AND q.status='landing' AND q.release_tries=0`, run, train); got != "1" {
+			t.Fatalf("expected run requeued on a fresh train with release_tries=0, got %s", got)
+		}
+	})
+
+	t.Run("already_uncertain_settles_on_reconcile", func(t *testing.T) {
+		t.Parallel()
+		r, run, train, tip, leaseID, sha := newLeasedTrain(t, true)
+		nextRun := r.queueChange()
+		// Simulate the live c32553c9 wedge: train already marked releasing:uncertain with stored base_moved command result.
+		r.exec(`UPDATE repo_merge_trains SET release_phase='uncertain', why='base_moved after possible push' WHERE id=$1`, train)
+		r.finishCommand(train, 1, runner.ContainerTrainResult{
+			Outcome: runner.TrainOutcomeBaseMoved,
+			Base:    r.base,
+			Tip:     tip,
+			LeaseID: leaseID,
+			Detail:  "branch moved before push: [rejected] (stale info)",
+			Items:   []runner.ContainerTrainItemResult{{RunID: run, Status: "applied", BaseSHA: r.base, HeadSHA: sha, RebasedSHA: tip}},
+		})
+		r.e.MainTip = func(_ context.Context, repo, branch, commit string) (bool, error) {
+			return false, nil
+		}
+		r.reconcile()
+		if got := r.one(`SELECT state || ':' || release_phase FROM repo_merge_trains WHERE id=$1`, train); got != "failed:restarted" {
+			t.Fatalf("already-uncertain train = %q, want failed:restarted", got)
+		}
+		if got := r.one(`SELECT (released_at IS NOT NULL)::text FROM repo_land_leases WHERE id=$1`, leaseID); got != "true" {
+			t.Fatalf("lease %s was not released", leaseID)
+		}
+		for _, id := range []string{run, nextRun} {
+			if got := r.one(`SELECT count(*)::text FROM repo_land_requests q JOIN repo_merge_trains t ON t.id=q.train_id
+				WHERE q.run_id=$1 AND t.id<>$2 AND t.state='releasing' AND q.status='landing' AND q.release_tries=0`, id, train); got != "1" {
+				t.Fatalf("run %s did not move onto fresh train with release_tries=0", id)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		revoke   bool
+		contains bool
+		tipErr   error
+		outcome  string
+		badTip   bool
+		badLease bool
+	}{
+		{name: "tip_on_branch", revoke: true, contains: true, outcome: runner.TrainOutcomeBaseMoved},
+		{name: "branch_unreadable", revoke: true, tipErr: errors.New("github 502"), outcome: runner.TrainOutcomeBaseMoved},
+		{name: "live_push_creds", revoke: false, outcome: runner.TrainOutcomeBaseMoved},
+		{name: "mismatched_tip", revoke: true, outcome: runner.TrainOutcomeBaseMoved, badTip: true},
+		{name: "mismatched_lease", revoke: true, outcome: runner.TrainOutcomeBaseMoved, badLease: true},
+		{name: "uncertain_outcome", revoke: true, outcome: runner.TrainOutcomeUncertain},
+	} {
+		t.Run("fail_closed/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, run, train, tip, leaseID, sha := newLeasedTrain(t, tc.revoke)
+			r.e.MainTip = func(_ context.Context, _, _, _ string) (bool, error) {
+				return tc.contains, tc.tipErr
+			}
+			resTip, resLease := tip, leaseID
+			if tc.badTip {
+				resTip = strings.Repeat("e", 40)
+			}
+			if tc.badLease {
+				resLease = "00000000-0000-0000-0000-000000000001"
+			}
+			cmd := r.finishCommand(train, 1, runner.ContainerTrainResult{
+				Outcome: tc.outcome,
+				Base:    r.base,
+				Tip:     resTip,
+				LeaseID: resLease,
+				Detail:  "refused",
+				Items:   []runner.ContainerTrainItemResult{{RunID: run, Status: "applied", BaseSHA: r.base, HeadSHA: sha, RebasedSHA: resTip}},
+			})
+			if err := r.e.CommandUpdated(t.Context(), cmd); err != nil {
+				t.Fatal(err)
+			}
+			r.wantUncertain(train, run)
+			if got := r.one(`SELECT (released_at IS NULL)::text FROM repo_land_leases WHERE id=$1`, leaseID); got != "true" {
+				t.Fatalf("fail-closed case %s released lease %s", tc.name, leaseID)
+			}
+		})
+	}
+}
+
+func TestContainerTrainAcquireLeaseRejectsMovedBase(t *testing.T) {
+	t.Parallel()
+	r := newContainerTrainRig(t)
+	r.checkAndConfirmLand()
+	run := r.queueChange()
+	r.reconcile()
+	train := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1`, run)
+	cred, err := r.e.MintTrainCredentials(t.Context(), 1, "worker-a", train, "container-1", r.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := r.one(`SELECT sha FROM repo_land_requests WHERE run_id=$1`, run)
+	tip := strings.Repeat("c", 40)
+	movedBase := strings.Repeat("9", 40)
+	r.e.CheckRepo = func(_ context.Context, _ int64, _, _ string) (secretbroker.GitHubRepoCheck, error) {
+		return secretbroker.GitHubRepoCheck{BaseSHA: movedBase}, nil
+	}
+	lease, err := r.e.AcquireTrainLease(t.Context(), 1, "worker-a", train, cred.RootToken, runner.TrainLeaseRequest{
+		ContainerID: "container-1",
+		Base:        r.base,
+		Tip:         tip,
+		RulesDigest: runner.TrainDigest(r.rules),
+		Items:       []runner.ContainerTrainItemResult{{RunID: run, Status: "applied", BaseSHA: r.base, HeadSHA: sha, RebasedSHA: tip}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.Acquired || !strings.Contains(strings.ToLower(lease.RefusedReason), "base moved") {
+		t.Fatalf("expected base moved refusal, got acquired=%v reason=%q", lease.Acquired, lease.RefusedReason)
+	}
+	if n := r.one(`SELECT count(*)::text FROM repo_land_leases WHERE train_id=$1`, train); n != "0" {
+		t.Fatalf("must not create lease when base moved, got %s", n)
+	}
+	if got := r.one(`SELECT release_phase FROM repo_merge_trains WHERE id=$1`, train); got != "checking" {
+		t.Fatalf("train phase = %q, want checking", got)
+	}
+}
+
+func TestContainerTrainPartialBatchSurvivors(t *testing.T) {
+	t.Parallel()
+	r := newContainerTrainRig(t)
+	r.checkAndConfirmLand()
+	badRun := r.queueChange()
+	goodRun := r.queueChange()
+	r.reconcile()
+
+	train := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1`, goodRun)
+	if other := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1`, badRun); other != train {
+		t.Fatalf("expected both runs in same train, got %s vs %s", other, train)
+	}
+	cred, err := r.e.MintTrainCredentials(t.Context(), 1, "worker-a", train, "container-1", r.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSHA := r.one(`SELECT sha FROM repo_land_requests WHERE run_id=$1`, badRun)
+	goodSHA := r.one(`SELECT sha FROM repo_land_requests WHERE run_id=$1`, goodRun)
+	tip := strings.Repeat("f", 40)
+
+	// Zero applied survivors must still be refused.
+	zeroLease, err := r.e.AcquireTrainLease(t.Context(), 1, "worker-a", train, cred.RootToken, runner.TrainLeaseRequest{
+		ContainerID: "container-1",
+		Base:        r.base,
+		Tip:         tip,
+		RulesDigest: runner.TrainDigest(r.rules),
+		Items: []runner.ContainerTrainItemResult{
+			{RunID: badRun, Status: runner.PlanSchema, HeadSHA: badSHA, Why: "migration precedes an applied version"},
+			{RunID: goodRun, Status: "conflict", HeadSHA: goodSHA, Why: "merge conflict"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zeroLease.Acquired {
+		t.Fatalf("expected lease refusal with zero applied items, got acquired")
+	}
+
+	// Partial batch with 1 schema-excluded item + 1 applied survivor must succeed!
+	items := []runner.ContainerTrainItemResult{
+		{RunID: badRun, Status: runner.PlanSchema, HeadSHA: badSHA, Why: "migration precedes an applied version"},
+		{RunID: goodRun, Status: "applied", BaseSHA: r.base, HeadSHA: goodSHA, RebasedSHA: tip, Commits: 1},
+	}
+	lease, err := r.e.AcquireTrainLease(t.Context(), 1, "worker-a", train, cred.RootToken, runner.TrainLeaseRequest{
+		ContainerID: "container-1",
+		Base:        r.base,
+		Tip:         tip,
+		RulesDigest: runner.TrainDigest(r.rules),
+		Items:       items,
+	})
+	if err != nil || !lease.Acquired {
+		t.Fatalf("AcquireTrainLease partial batch: acquired=%v refused=%q err=%v", lease.Acquired, lease.RefusedReason, err)
+	}
+
+	pushedItems := []runner.ContainerTrainItemResult{
+		{RunID: badRun, Status: runner.PlanSchema, HeadSHA: badSHA, Why: "migration precedes an applied version"},
+		{RunID: goodRun, Status: "pushed", BaseSHA: r.base, HeadSHA: goodSHA, RebasedSHA: tip, Commits: 1},
+	}
+	cmd := r.finishCommand(train, 1, runner.ContainerTrainResult{
+		Outcome: runner.TrainOutcomePushed,
+		Base:    r.base,
+		Tip:     tip,
+		LeaseID: lease.LeaseID,
+		Items:   pushedItems,
+	})
+	if err := r.e.CommandUpdated(t.Context(), cmd); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.one(`SELECT state || ':' || release_phase FROM repo_merge_trains WHERE id=$1`, train); got != "superseded:closed" {
+		t.Fatalf("train = %q, want superseded:closed", got)
+	}
+	if got := r.one(`SELECT status || ':' || landed_sha FROM repo_land_requests WHERE run_id=$1`, goodRun); got != "landed:"+tip {
+		t.Fatalf("goodRun request = %q, want landed:%s", got, tip)
+	}
+	r.wantRefusal(badRun, "migration precedes an applied version")
 }

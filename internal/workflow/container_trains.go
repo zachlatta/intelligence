@@ -674,13 +674,28 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 		return runner.TrainLeaseResponse{}, forbidden("train credential belongs to another account")
 	}
 
-	var repo string
-	if err := e.p.QueryRow(ctx, `SELECT repo FROM repo_merge_trains WHERE id = $1::uuid AND account_id = $2`, trainID, accountID).Scan(&repo); errors.Is(err, pgx.ErrNoRows) {
+	var repo, trainBranch string
+	if err := e.p.QueryRow(ctx, `SELECT repo, coalesce(release_build->'rules'->>'branch', '')
+		FROM repo_merge_trains WHERE id = $1::uuid AND account_id = $2`, trainID, accountID).Scan(&repo, &trainBranch); errors.Is(err, pgx.ErrNoRows) {
 		return runner.TrainLeaseResponse{}, ErrNotFound
 	} else if err != nil {
 		return runner.TrainLeaseResponse{}, err
 	}
 	k := queueRepo{accountID, repo}
+
+	// Check the live branch outside the database transaction before taking a push
+	// lease: if main already moved past req.Base during Phase 1, refuse cleanly as
+	// "base moved" with no lease created so the train restarts without hitting push.
+	// On a transient broker read error, fall through: --force-with-lease and
+	// base_moved self-settling remain authoritative.
+	if e.CheckRepo != nil {
+		branch := cmp.Or(trainBranch, "main")
+		if chk, err := e.CheckRepo(ctx, accountID, repo, branch); err == nil && commitRe.MatchString(chk.BaseSHA) && chk.BaseSHA != req.Base {
+			return runner.TrainLeaseResponse{
+				RefusedReason: fmt.Sprintf("base moved: %s is at %s, train built on %s", branch, shortSha(chk.BaseSHA), shortSha(req.Base)),
+			}, nil
+		}
+	}
 
 	var (
 		refused  string
@@ -785,6 +800,45 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 		memberByRun := make(map[string]trainRequest, len(requests))
 		for _, q := range requests {
 			memberByRun[q.RunID] = q
+		}
+		appliedRuns := make(map[string]bool, len(memberByRun))
+		if len(req.Items) > 0 {
+			seen := make(map[string]bool, len(memberByRun))
+			for _, it := range req.Items {
+				q, ok := memberByRun[it.RunID]
+				if !ok || seen[it.RunID] || (it.HeadSHA != "" && it.HeadSHA != q.SHA) {
+					refused = "lease item list does not match assigned train items"
+					return nil
+				}
+				switch {
+				case isTrainItemApplied(it.Status):
+					appliedRuns[it.RunID] = true
+				case isTrainItemExcluded(it.Status):
+					// Phase 1 excluded this member (schema/conflict/ejected/etc.); kept
+					// attached to the train so finishContainerTrain settles it atomically.
+				default:
+					refused = "lease item list has unrecognized item status"
+					return nil
+				}
+				seen[it.RunID] = true
+			}
+			if len(seen) != len(memberByRun) {
+				refused = "lease item list does not cover all assigned train items"
+				return nil
+			}
+			if len(appliedRuns) == 0 {
+				refused = "lease item list has no applied train items"
+				return nil
+			}
+		} else {
+			for id := range memberByRun {
+				appliedRuns[id] = true
+			}
+		}
+		for _, q := range requests {
+			if !appliedRuns[q.RunID] {
+				continue
+			}
 			cur, err := trainEligibility(ctx, tx, a, k, runs[q.RunID], line)
 			if err != nil {
 				var no *Refusal
@@ -799,24 +853,6 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 			}
 			if q.Step != cur.Step || q.SHA != cur.Item.Sha || !q.Saved.equal(cur) {
 				refused = "item handover no longer matches run approval"
-				return nil
-			}
-		}
-		if len(req.Items) > 0 {
-			seen := make(map[string]bool, len(memberByRun))
-			for _, it := range req.Items {
-				if it.Status != "" && it.Status != "applied" && it.Status != "pushed" {
-					continue
-				}
-				q, ok := memberByRun[it.RunID]
-				if !ok || (it.HeadSHA != "" && it.HeadSHA != q.SHA) {
-					refused = "lease item list does not match assigned train items"
-					return nil
-				}
-				seen[it.RunID] = true
-			}
-			if len(seen) != len(memberByRun) {
-				refused = "lease item list does not cover all assigned train items"
 				return nil
 			}
 		}
@@ -841,18 +877,26 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 			accountID, repo, trainID, now, leaseExpires, lane).Scan(&leaseID); err != nil {
 			return err
 		}
+		appliedIDs := make([]string, 0, len(appliedRuns))
+		for id := range appliedRuns {
+			appliedIDs = append(appliedIDs, id)
+		}
 		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET lease_id = $2::uuid, started_at = $3
-			WHERE train_id = $1::uuid AND status = 'landing'`, trainID, leaseID, now); err != nil {
+			WHERE train_id = $1::uuid AND status = 'landing' AND run_id = ANY($4::uuid[])`,
+			trainID, leaseID, now, appliedIDs); err != nil {
 			return err
 		}
 
-		// Persist verified base/tip and rebased item details on the train row.
+		// Persist verified base/tip and rebased item details for applied survivors on the train row.
 		itemByRun := make(map[string]runner.ContainerTrainItemResult, len(req.Items))
 		for _, it := range req.Items {
 			itemByRun[it.RunID] = it
 		}
-		buildItems := make([]runner.PlanOutcome, 0, len(requests))
+		buildItems := make([]runner.PlanOutcome, 0, len(appliedRuns))
 		for _, q := range requests {
+			if !appliedRuns[q.RunID] {
+				continue
+			}
 			it := itemByRun[q.RunID]
 			itBase := it.BaseSHA
 			if !commitRe.MatchString(itBase) {
@@ -1004,6 +1048,12 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 		policyMismatch    bool
 		policyMismatchWhy string
 		branch            string
+		checkBaseMoved    bool
+		settleTrainID     string
+		settleBase        string
+		settleTip         string
+		settleLease       string
+		settleWhy         string
 	)
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if _, err := readQueueSettings(ctx, tx, k); err != nil && !errors.Is(err, ErrNotFound) {
@@ -1021,24 +1071,10 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 		if err != nil {
 			return err
 		}
-		// Only a successful not_run can settle a previously uncertain train.
-		// Repeated reconciliation must leave every other result to the owner.
-		if t.Phase == "uncertain" && (tr == nil || tr.Outcome != runner.TrainOutcomeNotRun) {
+		// Only a successful not_run or verified base_moved can settle a previously
+		// uncertain train. Repeated reconciliation leaves every other result to the owner.
+		if t.Phase == "uncertain" && (tr == nil || (tr.Outcome != runner.TrainOutcomeNotRun && tr.Outcome != runner.TrainOutcomeBaseMoved)) {
 			return nil
-		}
-		// AcquireTrainLease holds this same train lock while recording a grant.
-		// Read the history after locking so a grant committed while we waited
-		// is visible, even if the lease has since been released.
-		var possiblePush bool
-		if tr != nil && (tr.Outcome == runner.TrainOutcomeNotRun || tr.Outcome == runner.TrainOutcomeBaseMoved || tr.Outcome == runner.TrainOutcomeLaneTimeout) {
-			if err := tx.QueryRow(ctx, `SELECT tip_sha <> '' OR EXISTS (SELECT 1 FROM repo_land_leases WHERE train_id=$1)
-				FROM repo_merge_trains WHERE id=$1`, t.ID).Scan(&possiblePush); err != nil {
-				return err
-			}
-			possiblePush = possiblePush || t.Phase == "pushing" || t.Lease != "" || tr.LeaseID != ""
-			if possiblePush && t.Phase == "uncertain" {
-				return nil
-			}
 		}
 		now := e.Now()
 		branch = t.Build.Rules.Branch
@@ -1047,6 +1083,40 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 				branch = a.branchName()
 			} else {
 				branch = "main"
+			}
+		}
+		// AcquireTrainLease holds this same train lock while recording a grant.
+		// Read the history after locking so a grant committed while we waited
+		// is visible, even if the lease has since been released.
+		var (
+			possiblePush bool
+			storedBase   string
+			storedTip    string
+		)
+		if tr != nil && (tr.Outcome == runner.TrainOutcomeNotRun || tr.Outcome == runner.TrainOutcomeBaseMoved || tr.Outcome == runner.TrainOutcomeLaneTimeout) {
+			if err := tx.QueryRow(ctx, `SELECT coalesce(base_sha, ''), coalesce(tip_sha, ''),
+				tip_sha <> '' OR EXISTS (SELECT 1 FROM repo_land_leases WHERE train_id=$1)
+				FROM repo_merge_trains WHERE id=$1`, t.ID).Scan(&storedBase, &storedTip, &possiblePush); err != nil {
+				return err
+			}
+			possiblePush = possiblePush || t.Phase == "pushing" || t.Lease != "" || tr.LeaseID != ""
+			if possiblePush && tr.Outcome == runner.TrainOutcomeBaseMoved {
+				canSettle, err := e.canSelfSettleBaseMoved(ctx, tx, t, storedBase, storedTip, tr, now)
+				if err != nil {
+					return err
+				}
+				if canSettle {
+					checkBaseMoved = true
+					settleTrainID = t.ID
+					settleBase = tr.Base
+					settleTip = tr.Tip
+					settleLease = tr.LeaseID
+					settleWhy = cmp.Or(strings.TrimSpace(tr.Detail), "base branch moved before push; retrying")
+					return nil
+				}
+			}
+			if (possiblePush || tr.Outcome == runner.TrainOutcomeBaseMoved) && t.Phase == "uncertain" {
+				return nil
 			}
 		}
 
@@ -1148,7 +1218,13 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 			}
 			buildItems := make([]runner.PlanOutcome, 0, len(members))
 			for _, m := range members {
-				it := itemByRun[m.RunID]
+				it, hasItem := itemByRun[m.RunID]
+				if len(tr.Items) > 0 && hasItem && !isTrainItemApplied(it.Status) {
+					if err := settleExcludedTrainItem(ctx, tx, t.ID, it, tr.Detail, now); err != nil {
+						return err
+					}
+					continue
+				}
 				itBase := it.BaseSHA
 				if !commitRe.MatchString(itBase) {
 					itBase = tr.Base
@@ -1195,6 +1271,9 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 					Commits:    commits,
 					Migrations: moves,
 				})
+			}
+			if len(buildItems) == 0 {
+				return markUncertain("pushed train had no applied items")
 			}
 			t.Build.Train = runner.PlannedTrain{Base: tr.Base, Tip: tr.Tip, Items: buildItems}
 			if _, err := tx.Exec(ctx, `UPDATE repo_merge_trains SET base_sha = $2, tip_sha = $3, release_build = $4 WHERE id = $1::uuid`,
@@ -1396,6 +1475,90 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 	if err != nil {
 		return err
 	}
+	if checkBaseMoved {
+		// Read the branch outside the database transaction, then re-lock and verify
+		// nothing changed before settling or marking uncertain.
+		contains, tipErr := e.MainTip(ctx, k.repo, branch, settleTip)
+		err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+			if _, err := readQueueSettings(ctx, tx, k); err != nil && !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			rows, err := tx.Query(ctx, `SELECT `+releaseColumns+` FROM repo_merge_trains
+				WHERE id = $1::uuid AND command_id = $2::uuid AND runtime = 'container' AND state = 'releasing' FOR UPDATE`,
+				settleTrainID, c.ID)
+			if err != nil {
+				return err
+			}
+			t, err := pgx.CollectExactlyOneRow(rows, readRelease)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if t.Phase != "pushing" && t.Phase != "uncertain" {
+				return nil
+			}
+			var storedBase, storedTip string
+			if err := tx.QueryRow(ctx, `SELECT coalesce(base_sha, ''), coalesce(tip_sha, '') FROM repo_merge_trains WHERE id = $1`, t.ID).Scan(&storedBase, &storedTip); err != nil {
+				return err
+			}
+			now := e.Now()
+			canSettle, err := e.canSelfSettleBaseMoved(ctx, tx, t, storedBase, storedTip, tr, now)
+			if err != nil {
+				return err
+			}
+			if !canSettle || tipErr != nil || contains {
+				if t.Phase == "uncertain" {
+					return nil
+				}
+				why := "base_moved after possible push: " + settleWhy
+				if contains {
+					why = "base_moved reported, but " + shortSha(settleTip) + " is already on " + branch + "; lease retained"
+				} else if tipErr != nil {
+					why = "base_moved after possible push (could not verify " + branch + "): " + settleWhy
+				}
+				if _, err := tx.Exec(ctx, `UPDATE repo_merge_trains
+					SET base_sha = coalesce(nullif($2, ''), base_sha), tip_sha = coalesce(nullif($3, ''), tip_sha)
+					WHERE id = $1::uuid`, t.ID, settleBase, settleTip); err != nil {
+					return err
+				}
+				return t.step(ctx, tx, "uncertain", why, now)
+			}
+			// Record check outcomes when settling a fresh push-time refusal.
+			if t.Phase != "uncertain" && tr != nil {
+				for _, ck := range tr.Checks {
+					if err := t.note(ctx, tx, ck.Name, ck.Result == runner.GatePass, ck.Run, now); err != nil {
+						return err
+					}
+				}
+			}
+			if err := t.release(ctx, tx, now); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE repo_land_requests
+				SET train_id = NULL, lease_id = NULL, started_at = NULL, detail = $2
+				WHERE train_id = $1::uuid AND status = 'landing'`,
+				t.ID, "base branch moved before push; retrying"); err != nil {
+				return err
+			}
+			if err := e.auditRelease(ctx, tx, k, "merge_queue.base_moved_settled", map[string]any{
+				"train":   t.ID,
+				"lease":   settleLease,
+				"base":    settleBase,
+				"tip":     settleTip,
+				"branch":  branch,
+				"runtime": "container",
+			}); err != nil {
+				return err
+			}
+			retryClean = true
+			return t.step(ctx, tx, "restarted", settleWhy, now)
+		})
+		if err != nil {
+			return err
+		}
+	}
 	if policyMismatch {
 		e.refreshObservedRulesFromBroker(ctx, k, branch, policyMismatchWhy)
 	}
@@ -1409,6 +1572,109 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 		}
 	}
 	return nil
+}
+
+func isTrainItemApplied(status string) bool {
+	return status == "" || status == "applied" || status == "pushed"
+}
+
+func isTrainItemExcluded(status string) bool {
+	switch status {
+	case runner.PlanSchema, runner.PlanChanged, runner.PlanEdited, runner.PlanNoCommits, runner.PlanOnMain,
+		"conflict", "ejected", "checks_failed":
+		return true
+	default:
+		return false
+	}
+}
+
+func settleExcludedTrainItem(ctx context.Context, tx pgx.Tx, trainID string, it runner.ContainerTrainItemResult, fallbackDetail string, now time.Time) error {
+	switch {
+	case it.Status == "conflict" || len(it.ConflictFiles) > 0:
+		detail := strings.TrimSpace(it.Why)
+		if len(it.ConflictFiles) > 0 {
+			files := strings.Join(it.ConflictFiles, ", ")
+			if detail != "" {
+				detail = fmt.Sprintf("conflict in %s: %s", files, detail)
+			} else {
+				detail = "conflict in " + files
+			}
+		}
+		detail = cmp.Or(detail, strings.TrimSpace(fallbackDetail), "merge conflict on base branch")
+		if err := recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
+			SET status = 'conflict', lease_id = NULL, finished_at = $3, detail = $4
+			WHERE train_id = $1::uuid AND run_id = $2::uuid AND status = 'landing'`,
+			trainID, it.RunID, now, detail); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE repo_queue_items
+			SET state = 'conflict', why = $2, files = $3, conflicts_with = $4::uuid[], updated_at = $5
+			WHERE run_id = $1::uuid`,
+			it.RunID, detail, notNil(it.ConflictFiles), notNil(it.ConflictWith), now)
+		return err
+	case it.Status == "ejected" || it.Status == "checks_failed":
+		detail := cmp.Or(strings.TrimSpace(it.Why), strings.TrimSpace(fallbackDetail), "failed release checks during train triage")
+		return recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
+			SET status = 'checks_failed', lease_id = NULL, finished_at = $3, detail = $4
+			WHERE train_id = $1::uuid AND run_id = $2::uuid AND status = 'landing'`,
+			trainID, it.RunID, now, detail)
+	default:
+		detail := strings.TrimSpace(it.Status + " " + it.Why)
+		if detail == "" {
+			detail = cmp.Or(strings.TrimSpace(fallbackDetail), "excluded from container train")
+		}
+		return recordTrainRefusals(ctx, tx, `UPDATE repo_land_requests
+			SET status = 'failed', lease_id = NULL, finished_at = $3, detail = $4
+			WHERE train_id = $1::uuid AND run_id = $2::uuid AND status = 'landing'`,
+			trainID, it.RunID, now, detail)
+	}
+}
+
+func (e *Engine) canSelfSettleBaseMoved(ctx context.Context, tx pgx.Tx, t releaseTrain, storedBase, storedTip string, tr *runner.ContainerTrainResult, now time.Time) (bool, error) {
+	if e.MainTip == nil || tr == nil || tr.Outcome != runner.TrainOutcomeBaseMoved {
+		return false, nil
+	}
+	if !commitRe.MatchString(tr.Base) || !commitRe.MatchString(tr.Tip) || tr.Base == tr.Tip || tr.LeaseID == "" {
+		return false, nil
+	}
+	wantBase := cmp.Or(storedBase, t.Build.Train.Base)
+	wantTip := cmp.Or(storedTip, t.Build.Train.Tip)
+	if wantBase == "" || wantTip == "" || tr.Base != wantBase || tr.Tip != wantTip {
+		return false, nil
+	}
+	if t.Lease != "" {
+		if tr.LeaseID != t.Lease {
+			return false, nil
+		}
+	} else {
+		var leaseMatch bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_leases WHERE id = $1::uuid AND train_id = $2::uuid)`,
+			tr.LeaseID, t.ID).Scan(&leaseMatch); err != nil {
+			return false, err
+		}
+		if !leaseMatch {
+			return false, nil
+		}
+	}
+	var hasCreds, livePushCred bool
+	if err := tx.QueryRow(ctx, `SELECT
+		EXISTS (SELECT 1 FROM run_credentials WHERE train_id = $1::uuid),
+		EXISTS (
+			SELECT 1 FROM derived_credentials d
+			JOIN run_credentials r ON r.id = d.run_credential_id
+			WHERE r.train_id = $1::uuid
+			  AND (d.kind = 'github_installation' OR 'land' = ANY(d.routes))
+			  AND d.revoked_at IS NULL
+			  AND (d.expires_at IS NULL OR d.expires_at > $2)
+			  AND r.revoked_at IS NULL
+			  AND (r.hard_expires_at IS NULL OR r.hard_expires_at > $2)
+		)`, t.ID, now).Scan(&hasCreds, &livePushCred); err != nil {
+		return false, err
+	}
+	if hasCreds {
+		return !livePushCred, nil
+	}
+	return t.Until != nil && !now.Before(*t.Until), nil
 }
 
 // As in saveAssembly, a change left out of the plan needs a new handover

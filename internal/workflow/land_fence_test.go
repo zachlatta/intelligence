@@ -14,6 +14,7 @@ import (
 )
 
 func TestWorkerReservationAfterRebase(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"host", "container"} {
 		for _, scenario := range []string{"conflict", "delivered", "retry", "unchanged", "unreadable", "timeout",
 			"back", "back delivered", "back unreadable", "back intermediate", "intermediate", "intermediate retry", "missing history"} {
