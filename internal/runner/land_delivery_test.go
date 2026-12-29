@@ -254,7 +254,7 @@ func TestRunLandUnreadableSummaryBeforeThePushIsNotRun(t *testing.T) {
 	sha := g.commit(g.clone, "add a", map[string]string{"a.txt": "a\n"})
 	before := g.moveMain("add b", map[string]string{"b.txt": "b\n"})
 	var restore func()
-	o := LandOptions{Sha: sha, Attested: sha, Branch: "main", Scratch: filepath.Join(t.TempDir(), "land"), Sleep: func(time.Duration) {},
+	o := LandOptions{Origin: "file://" + g.remote, Sha: sha, Attested: sha, Branch: "main", Scratch: filepath.Join(t.TempDir(), "land"), Sleep: func(time.Duration) {},
 		beforePush: func(int, string) { restore = hideRepo(t, g.clone) }}
 	res, err := RunLand(context.Background(), g.env(), g.clone, o)
 	restore()

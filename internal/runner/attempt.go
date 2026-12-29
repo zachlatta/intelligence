@@ -110,7 +110,7 @@ func addScratchWorktree(ctx context.Context, env []string, repo, scratch, sha st
 		return "", nil, err
 	}
 	unlock := lockWorktreeAdmin(ctx, env, repo)
-	_, werr := git(ctx, env, repo, "worktree", "add", "--detach", "--force", wt, sha)
+	_, werr := git(ctx, env, repo, slices.Concat(noHooks, []string{"worktree", "add", "--detach", "--force", wt, sha})...)
 	unlock()
 	if werr != nil {
 		_ = os.RemoveAll(scratchDir)
@@ -122,9 +122,9 @@ func addScratchWorktree(ctx context.Context, env []string, repo, scratch, sha st
 		defer cancel()
 		rel := lockWorktreeAdmin(cctx, env, repo)
 		defer rel()
-		_, _ = git(cctx, env, repo, "worktree", "remove", "--force", wt)
+		_, _ = git(cctx, env, repo, slices.Concat(noHooks, []string{"worktree", "remove", "--force", wt})...)
 		_ = os.RemoveAll(scratchDir)
-		_, _ = git(cctx, env, repo, "worktree", "prune")
+		_, _ = git(cctx, env, repo, slices.Concat(noHooks, []string{"worktree", "prune"})...)
 	}
 	return wt, cleanup, nil
 }

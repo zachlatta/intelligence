@@ -426,10 +426,9 @@ while [ ! -f %q ]; do sleep 0.05 2>/dev/null || sleep 1; done
 	}
 }
 
-// Land restart rejoin (both still running and finished while host down) plus LandTokenName
-// security: 0600 perms, no token leak in logs/errors, no leftover token file after exit/rejoin,
-// and no unnecessary token minting/overwriting when rejoining.
-func TestLandSurvivesHostRestartRejoinsAndCleansToken(t *testing.T) {
+// Land restart rejoin (both still running and finished while host down): the runner runs once, the host
+// pushes once, only after it, and nothing is left in the io directory.
+func TestLandSurvivesHostRestartRejoinsAndPushesOnce(t *testing.T) {
 	t.Parallel()
 	for _, finishWhileDown := range []bool{false, true} {
 		name := "rejoin_running"
@@ -446,11 +445,9 @@ func TestLandSurvivesHostRestartRejoinsAndCleansToken(t *testing.T) {
 			base := strings.Repeat("b", 40)
 			pushed := strings.Repeat("c", 40)
 
-			resJSON, _ := json.Marshal(LandResult{
-				Outcome: LandLanded, Sha: sha, Base: base, Landed: pushed, Range: base + ".." + pushed,
-				Files: 1, Attempts: 1, Rechecked: true, Protocol: LandProtocol, Branch: "main", Pushed: true,
-				Checks: []GateOutcome{{Name: "test", Result: GatePass, Required: true}},
-			})
+			ready := LandResult{Outcome: LandReady, Sha: sha, Base: base, Landed: pushed, Attempts: 1, Rechecked: true, Protocol: LandProtocol,
+				Branch: "main", Checks: []GateOutcome{{Name: "test", Result: GatePass, Required: true}}}
+			resJSON, _ := json.Marshal(ready)
 
 			shim := fmt.Sprintf(`set -eu
 out=""
@@ -460,15 +457,18 @@ for a in "$@"; do
   prev="$a"
 done
 echo run >> %q
-test -f "$out/%s"
 touch %q
 while [ ! -f %q ]; do sleep 0.05 2>/dev/null || sleep 1; done
-# Verify the token is still intact when ready to push.
-grep -q "igt_testlandtoken_0123456789abcdef_1" "$out/%s"
 printf '%%s\n' %q > "$out/%s"
-`, execLog, LandTokenName, started, release, LandTokenName, string(resJSON), LandResultName)
+`, execLog, started, release, string(resJSON), LandResultName)
 
 			h := newProcHost(t, "https://github.com/acme/app", shim)
+			var pushes atomic.Int32
+			h.m.cfg.landPush = func(_ context.Context, _ LandRequest, offer LandResult) (LandResult, bool, error) {
+				pushes.Add(1)
+				offer.Outcome, offer.Pushed, offer.Range, offer.Files = LandLanded, true, base+".."+pushed, 1
+				return offer, false, nil
+			}
 			g := 1
 			req := LandRequest{
 				RunID: attemptTestRun, Sha: sha, Attested: sha, RequestID: 11,
@@ -483,26 +483,17 @@ printf '%%s\n' %q > "$out/%s"
 			}()
 			waitForFile(t, started, 5*time.Second)
 
-			// Verify LandTokenName has 0600 permissions while active.
 			outDir := filepath.Join(h.ioDir, "land-"+attemptTestCmd1)
-			tokPath := filepath.Join(outDir, LandTokenName)
-			fi, err := os.Stat(tokPath)
-			if err != nil {
-				t.Fatalf("expected active land token at %s: %v", tokPath, err)
-			}
-			if perm := fi.Mode().Perm(); perm != 0o600 {
-				t.Fatalf("land token perms = %o, want 0600", perm)
-			}
-			tokModBefore := fi.ModTime()
+			push := h.m.cfg.landPush
 
 			// Simulate host restart (context canceled).
 			cancel1()
 			if err := <-errCh; !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled Land returned %v, want context.Canceled", err)
 			}
-			// Token and outDir must stay intact while container process is running.
-			if _, err := os.Stat(tokPath); err != nil {
-				t.Fatalf("land token was prematurely deleted on host cancel: %v", err)
+			// outDir must stay intact while container process is running.
+			if _, err := os.Stat(outDir); err != nil {
+				t.Fatalf("the live land was deleted on host cancel: %v", err)
 			}
 
 			if finishWhileDown {
@@ -513,14 +504,9 @@ printf '%%s\n' %q > "$out/%s"
 			}
 
 			h.restart()
+			h.m.cfg.landPush = push
 			if err := h.m.Resume(t.Context()); err != nil {
 				t.Fatalf("Resume: %v", err)
-			}
-			if finishWhileDown {
-				// Resume immediately scrubs LandTokenName from any already-finished land attempt.
-				if _, err := os.Stat(tokPath); !os.IsNotExist(err) {
-					t.Fatalf("Resume left LandTokenName on disk for finished land: %v", err)
-				}
 			}
 
 			req2 := req
@@ -536,13 +522,10 @@ printf '%%s\n' %q > "$out/%s"
 			}()
 
 			if !finishWhileDown {
-				// Give rejoin a moment to attach; token must NOT be overwritten or re-minted.
+				// Give rejoin a moment to attach: nothing is pushed while the runner is at it.
 				time.Sleep(80 * time.Millisecond)
-				if n := h.tokens.Load(); n != 1 {
-					t.Fatalf("rejoining running land minted %d tokens, want 1", n)
-				}
-				if fi2, err := os.Stat(tokPath); err != nil || !fi2.ModTime().Equal(tokModBefore) {
-					t.Fatalf("active land token changed during rejoin: err=%v before=%v after=%v", err, tokModBefore, fi2)
+				if n := pushes.Load(); n != 0 {
+					t.Fatalf("pushed %d times before the runner was done", n)
 				}
 				if err := os.WriteFile(release, []byte("go\n"), 0o600); err != nil {
 					t.Fatal(err)
@@ -553,16 +536,13 @@ printf '%%s\n' %q > "$out/%s"
 			if got.err != nil || got.res.Outcome != LandLanded || !got.res.Pushed || got.res.Landed != pushed {
 				t.Fatalf("rejoined Land: %+v %v", got.res, got.err)
 			}
-			if h.tokens.Load() != 1 {
-				t.Fatalf("minted %d land tokens, want 1", h.tokens.Load())
+			if n := pushes.Load(); n != 1 {
+				t.Fatalf("pushed %d times, want once", n)
 			}
 			if n := countLines(t, execLog); n != 1 {
 				t.Fatalf("land executed %d times, want 1", n)
 			}
-			// No LandTokenName or attempt directory left on disk after completion.
-			if _, err := os.Stat(tokPath); !os.IsNotExist(err) {
-				t.Fatalf("land token still exists after completion: %v", err)
-			}
+			// No attempt directory left on disk after completion.
 			if _, err := os.Stat(outDir); !os.IsNotExist(err) {
 				t.Fatalf("land io dir still exists after completion: %v", err)
 			}
@@ -570,20 +550,13 @@ printf '%%s\n' %q > "$out/%s"
 	}
 }
 
-// Land must never leak LandTokenName contents in logs/errors and must remove the token on failure.
+// Land must never repeat a gateway token that the container printed, and leaves nothing on failure.
 func TestLandRedactsTokenFromOutputAndCleansUpOnFailure(t *testing.T) {
 	t.Parallel()
 	sha := strings.Repeat("a", 40)
-	shim := fmt.Sprintf(`set -eu
-out=""
-prev=""
-for a in "$@"; do
-  if [ "$prev" = "--out" ]; then out="$a"; fi
-  prev="$a"
-done
-cat "$out/%s" >&2
+	shim := `echo igt_testlandtoken_0123456789abcdef_1 >&2
 exit 1
-`, LandTokenName)
+`
 
 	h := newProcHost(t, "https://github.com/acme/app", shim)
 	g := 1

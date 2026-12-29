@@ -438,7 +438,9 @@ func (cfg GatesConfig) smokeChecks() []GateCheck {
 // gatesConfigAt is the gates configuration declared at sha, and where it came from.
 func gatesConfigAt(ctx context.Context, env []string, repo, sha string) (GatesConfig, string, error) {
 	cfg := GatesConfig{RebaseRecheck: RecheckAlways}
-	if _, err := git(ctx, env, repo, "cat-file", "-e", sha+":"+GatesFile); err == nil {
+	if there, err := inTree(ctx, env, repo, sha, GatesFile); err != nil {
+		return cfg, "", err
+	} else if there {
 		src, err := configBlob(ctx, env, repo, sha+":"+GatesFile)
 		if err != nil {
 			return cfg, "", err
@@ -449,7 +451,9 @@ func gatesConfigAt(ctx context.Context, env []string, repo, sha string) (GatesCo
 		}
 		return cfg, GatesFile, nil
 	}
-	if _, err := git(ctx, env, repo, "cat-file", "-e", sha+":"+gatesAgents); err == nil {
+	if there, err := inTree(ctx, env, repo, sha, gatesAgents); err != nil {
+		return cfg, "", err
+	} else if there {
 		src, err := boundedBlob(ctx, env, repo, sha+":"+gatesAgents, maxAgentsFile, errors.New("configuration exceeds byte limit"))
 		if err != nil {
 			return cfg, "", err

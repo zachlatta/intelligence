@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 )
@@ -16,7 +17,7 @@ import (
 func renameOvertaken(ctx context.Context, env []string, dir, base, head string, progress io.Writer) (string, []MigrationMove, error) {
 	to, moves, err := orderMigrations(ctx, env, dir, base, head, time.Now())
 	if err != nil {
-		_, rerr := git(context.WithoutCancel(ctx), env, dir, "reset", "--quiet", "--hard", head)
+		_, rerr := git(context.WithoutCancel(ctx), env, dir, slices.Concat(noHooks, []string{"reset", "--quiet", "--hard", head})...)
 		return "", nil, errors.Join(fmt.Errorf("renaming the migrations that a newer one on the base branch overtook: %w", err), rerr)
 	}
 	if len(moves) > 0 {

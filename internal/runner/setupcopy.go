@@ -366,8 +366,7 @@ func (c *Config) clearSetup(ctx context.Context, st *Status) error {
 		return err
 	}
 	// Not git clean: it leaves what is in a read-only directory, as a Go module cache has them.
-	quiet := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}
-	made, err := confinedGit(ctx, env, st.Repo, append(slices.Clone(quiet), "ls-files", "--others", "--directory", "-z")...)
+	made, err := confinedGit(ctx, env, st.Repo, slices.Concat(noHooks, []string{"ls-files", "--others", "--directory", "-z"})...)
 	if err != nil {
 		return err
 	}
@@ -385,7 +384,7 @@ func (c *Config) clearSetup(ctx context.Context, st *Status) error {
 			return err
 		}
 	}
-	_, err = confinedGit(ctx, env, st.Repo, append(quiet, "reset", "--hard", "--quiet", st.Head)...)
+	_, err = confinedGit(ctx, env, st.Repo, slices.Concat(noHooks, []string{"reset", "--hard", "--quiet", st.Head})...)
 	return err
 }
 

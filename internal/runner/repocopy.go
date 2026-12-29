@@ -202,27 +202,34 @@ type hostGit struct {
 }
 
 func (g hostGit) run(ctx context.Context, stdin string, args ...string) (string, error) {
+	out, said, err := g.output(ctx, stdin, args...)
+	if err != nil {
+		if g.login != "" {
+			said = strings.ReplaceAll(said, g.login, "…")
+		}
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args[:min(1, len(args))], ""), err, exitTail(Redact(said), 4, 500))
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// output is run with all that git wrote, also on failure: its answer, and what it said beside it.
+func (g hostGit) output(ctx context.Context, stdin string, args ...string) (out, said string, err error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir, cmd.Env, cmd.Stdin = g.dir, g.env(), strings.NewReader(stdin)
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
+	var outb, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &outb, &errb
 	if g.lock != nil {
 		cmd.ExtraFiles = []*os.File{g.lock}
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
-	if err := cmd.Run(); err != nil {
+	if err = cmd.Run(); err != nil {
 		if cause := context.Cause(ctx); cause != nil {
 			err = cause
 		}
-		msg := errb.String()
-		if g.login != "" {
-			msg = strings.ReplaceAll(msg, g.login, "…")
-		}
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args[:min(1, len(args))], ""), err, exitTail(Redact(msg), 4, 500))
 	}
-	return strings.TrimSpace(out.String()), nil
+	return outb.String(), errb.String(), err
 }
 
 func (g hostGit) env() []string {

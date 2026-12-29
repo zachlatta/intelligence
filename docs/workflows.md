@@ -1359,25 +1359,40 @@ themselves (Approved changes and holds).
   `land_started` event. It runs after each `land` move, after each land finishes, and each minute
   in the stall watchdog's pass, which also follows land commands that finished or expired unheard.
 - **Landing.** A commit that changes the repository's environment file needs a passed try of it
-  (Repository environments (V2), Trying a file). The host derives a gateway token with only the `git` and `land` routes, living at
-  most 30 minutes, for this land alone (an https repository; a file one pushes to origin
-  directly), leaves it in the land's io directory and runs `intelligence runner land --sha <sha>
-  [--attested <sha>] --out <io dir>` in the container. The runner fetches the base branch (its
-  configured base, else origin's default, else `main`), rebases the commit on it in a scratch
+  (Repository environments (V2), Trying a file). The host runs `intelligence runner land --sha <sha>
+  [--attested <sha>] --push host --out <io dir>` in the container, which makes the commit ready and
+  pushes nothing. The runner reads the base branch (the run's configured base, else the repository's
+  default branch) from the repository on record, rebases the commit on it in a scratch
   worktree (its own under `/work/.land/`, one land at a time per container under
   `/work/.land/.lock`; hooks off; built files as in Approved changes and holds), runs the required
   checks again on the rebased commit unless its tree is the attested one's (or `rebase_recheck: disjoint`
-  applies), compares it with the change the run's sign-off approved (Approved changes and holds), runs the
-  `public` checks on the rebased range (`INTELLIGENCE_LAND_BASE`, `INTELLIGENCE_LAND_RANGE`) and
-  pushes `<rebased>:refs/heads/<base>` without a force, through the gateway's `/git/` route, where
-  the broker mints a `land` token only while the run holds the lease. A push rejected because the
-  branch moved, or a check that failed while it moved, fetches, rebases and checks again, up to 5 tries with a jittered backoff. Only a push
+  applies), compares it with the change the run's sign-off approved (Approved changes and holds) and runs the
+  `public` checks on the rebased range (`INTELLIGENCE_LAND_BASE`, `INTELLIGENCE_LAND_RANGE`). What it
+  decides it reads in a bare repository of its own over the checkout's objects, with its own Git
+  configuration: the checkout's hooks, settings, remotes and refs belong to the run's agents. It stops by
+  the host's deadline (`INTELLIGENCE_LAND_DEADLINE`) and leaves the commits as Git packs.
+- **The push** is the host's (`internal/runner/land_push.go`). It copies the packs into a repository of
+  its own beside the receipts, where no container sees it, with no hook and no configuration but its
+  own, and takes them as data. There it decides again, against the base branch as the repository on
+  record has it now: the commit is on that base; each commit
+  past it is one of the commit asked for, with the message, author and files a rebase leaves it, and
+  only the last may also have built files built again and the names that the host itself finds for
+  migrations the base branch overtook; it is the approved change, when there is a
+  sign-off, compared with the approved commit itself, without which the run goes back to its
+  sign-off; its environment file was tried and shown;
+  and every check it declares has one outcome, the required ones a pass. A file that these rules or
+  comparisons read and the packs lack stops the land. Only then does it push
+  `<rebased>:refs/heads/<base>`, and only if the branch is still at that base. An https repository is
+  pushed through the gateway's `/git/` route with a gateway token that has only the `git` and `land`
+  routes, derived once there is something to push, living at most 30 minutes, and never given to a
+  container; the broker mints a `land` token for it only while the run holds the lease. A file repository
+  must have the same path on the host. A branch that moved, also while a check failed, has the commit
+  made ready again, up to 5 tries with a jittered backoff. Only a push
   the remote reports moved the branch to the rebased commit is a land (`pushed`); a commit the
   branch already has is a no-op (`already_landed`: nothing pushed, no range or deploy of its own); a
   rebase that drops every change (`equivalent`) and a refused push pushed nothing; a push git reports
-  no outcome for, or reports up to date, is `uncertain`. The runner reads the deploy configuration
-  from the commit it pushed, never the branch's tip, and stops by the host's deadline
-  (`INTELLIGENCE_LAND_DEADLINE`). The host removes the token file on every path.
+  no outcome for, or reports up to date, is `uncertain`. The deploy configuration is the pushed
+  commit's, never the branch's tip's. A container started before hosts pushed gets this host's runner for the land.
 - **Receipts.** A host can get one `run_container_land` more than once (a stream that came back,
   a host client that restarted), and must never land it twice. It keeps a receipt per request in the
   run's directory beside `run.json` (`land/<request>.json`, never in the container's io or work
@@ -1385,8 +1400,9 @@ themselves (Approved changes and holds).
   later or overlapping one waits on the lock and reports the recorded result again (`replayed`),
   running nothing and minting no token; a start with no result (the host client stopped mid-land)
   waits for that land if it still runs in the container, or takes the result it left (Gate
-  attestations, Surviving a host client restart), and is `uncertain` when neither can be had, in
-  flight unless the land is known to have exited. Nothing runs again. A receipt bound to another
+  attestations, Surviving a host client restart) and pushes the commit if that made one ready, and is `uncertain` when neither can be had, in
+  flight unless the land is known to have exited. The receipt says when the push starts: a land whose
+  host client stopped after that waits for that push to end and is `uncertain`. Nothing runs again. A receipt bound to another
   command, commit or container, or unreadable, is uncertain too; a land granted for another container
   generation or repository runs nothing. The server says which delivery a command is (`attempt`,
   from `commands.attempts`): a redelivery to a host with no record of the run, another container
@@ -1409,11 +1425,9 @@ themselves (Approved changes and holds).
   in flight, a recheck both run and skipped, a passing check with a non-zero exit, a landed one with
   a required check that did not pass or a recheck with no check's outcome), is refused the
   same way, by the host and the server. Optional checks may fail, and a recheck may hold only
-  optional ones. The runner reads the candidate's change summary and deploy configuration before
+  optional ones. The host reads the candidate's change summary and deploy configuration before
   its push (an unreadable summary stops the land as `not_run`, never zero files) and keeps them only
-  once the push is confirmed. A runner that pushed and then
-  could not record its result records `uncertain` (or nothing), never `not_run`, which only a
-  failure before any push records. Anything else that may have pushed is `uncertain`.
+  once the push is confirmed. `not_run` is only for a failure before any push. Anything else that may have pushed is `uncertain`.
 - **The outcome** ends the request (`landed`, `conflict`, `checks_failed`, `public_failed`,
   `failed`, `equivalent`, `uncertain`, `review_needed` or `patch_changed`), releases the lease (an `uncertain` one whose earlier delivery may still be
   running keeps it until it expires), records a `land_landed`, `land_refused` or `land_failed` event and
@@ -3324,11 +3338,12 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   and V2) is renamed by the land, as the merge queue does it: every migration of the change gets a new
   time, in their order, in the run's last commit, and its name changes wherever the change uses it. The
   comparison with the approval comes after, so other SQL still goes back, and the checks run on the
-  renamed commit.
+  renamed commit. For a V2 land the host finds the same names on its own copy, and takes only the time
+  they start at.
 - **A check that fails while the base branch moves** (`internal/runner/land_restart.go`) is no answer
   about the change. Preflight compares with `origin/main`, which all worktrees of a clone share, so
   another one's fetch can move it between a land's rebase and its preflight. After a failure `land`
-  fetches again: when the base branch has moved past the base it was on, it starts again there, up to
+  fetches again (for a V2 land the host reads the branch from the repository on record): when the base branch has moved past the base it was on, it starts again there, up to
   3 tries in V1 and within the 5 of a V2 land. When it moved in every one, nothing is decided and
   nothing goes back: run `land` again. A failure on a base that has not moved goes back.
 - **A repeated review counts for the commit it read.** If the base branch moves again before the push,

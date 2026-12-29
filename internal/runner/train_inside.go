@@ -842,19 +842,17 @@ func trainPushWithEnv(ctx context.Context, baseEnv []string, in TrainPushInput) 
 	if err != nil {
 		return TrainPushOutput{Outcome: TrainOutcomeNotRun, Base: in.Base, Tip: in.Tip, Detail: Redact(err.Error())}, nil
 	}
-	pushEnv := withEnv(env, pushExtra...)
+	// A push goes from a repository of the runner's own, with the runner's own configuration.
+	own, ownEnv, cleanup, err := ownRepo(ctx, env, in.WorkDir, cloneURL, filepath.Dir(in.WorkDir))
+	if err != nil {
+		return TrainPushOutput{Outcome: TrainOutcomeNotRun, Base: in.Base, Tip: in.Tip, Detail: "preparing the push: " + Redact(err.Error())}, nil
+	}
+	defer cleanup()
+	pushEnv := withEnv(ownEnv, pushExtra...)
 
 	dstRef := "refs/heads/" + in.Branch
-	out, err := gitOutput(ctx, pushEnv, in.WorkDir,
-		"-c", "core.hooksPath=/dev/null",
-		"-c", "credential.helper=",
-		"-c", "core.askPass=",
-		"-c", "http.cookieFile=",
-		"-c", "http.followRedirects=false",
-		"-c", fmt.Sprintf("http.postBuffer=%d", trainPostBuffer),
-		"push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
-		"--force-with-lease="+dstRef+":"+in.Base,
-		"--", pushURL, in.Tip+":"+dstRef)
+	push := append([]string{"-c", fmt.Sprintf("http.postBuffer=%d", trainPostBuffer)}, pushArgs(pushURL, in.Branch, in.Base, in.Tip)...)
+	out, err := gitOutput(ctx, pushEnv, own, push...)
 
 	flag, summary, reported := pushStatus(out, dstRef)
 	switch {

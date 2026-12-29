@@ -471,6 +471,27 @@ func TestTrainPushForceWithLeaseAndBaseMoved(t *testing.T) {
 		}
 	})
 
+	t.Run("the settings of the checkout the checks ran in have no say", func(t *testing.T) {
+		repo := newTrainTestRepo(t, rules, "mode land\n", "", nil)
+		bundlesDir := filepath.Join(t.TempDir(), "bundles")
+		workDir := filepath.Join(t.TempDir(), "train")
+		item1, _ := repo.makeItem(1, 503, "add a", map[string]string{"a.txt": "ok\n"}, bundlesDir)
+		prep, err := TrainPrepare(t.Context(), TrainPrepareInput{
+			TrainID: testTrainID, Repo: repo.remoteURL(), Branch: "main", Rules: rules,
+			Items: []ContainerTrainItem{item1}, BundlesDir: bundlesDir, WorkDir: workDir,
+		})
+		if err != nil || prep.Outcome != TrainOutcomeReady {
+			t.Fatalf("prepare: %+v %v", prep, err)
+		}
+		gitT(t, workDir, "config", "url.file:///nowhere/.insteadOf", repo.remoteURL())
+		out, err := TrainPush(t.Context(), TrainPushInput{
+			TrainID: testTrainID, Repo: repo.remoteURL(), Branch: "main", Base: prep.Base, Tip: prep.Tip, WorkDir: workDir,
+		})
+		if err != nil || out.Outcome != TrainOutcomePushed || repo.remoteMain() != prep.Tip {
+			t.Fatalf("push: %+v %v (main %s)", out, err, repo.remoteMain())
+		}
+	})
+
 	t.Run("base moved is rejected by force-with-lease", func(t *testing.T) {
 		repo := newTrainTestRepo(t, rules, "mode land\n", "", nil)
 		bundlesDir := filepath.Join(t.TempDir(), "bundles")

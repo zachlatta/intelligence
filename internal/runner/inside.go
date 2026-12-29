@@ -520,12 +520,18 @@ func (c *Config) configureGit(ctx context.Context) error {
 // cleanGitEnv is gitEnv with a HOME and a git configuration of its own, in dir: the credential helper
 // and nothing else, so no hook, URL rewrite or filter from the run's HOME.
 func (c *Config) cleanGitEnv(dir string) ([]string, error) {
-	const config = "[credential \"https://github.com\"]\n\thelper =\n\thelper = !intelligence git-credential\n\tuseHttpPath = true\n[init]\n\tdefaultBranch = main\n"
-	name := filepath.Join(dir, "gitconfig")
-	if err := os.WriteFile(name, []byte(config), 0o600); err != nil {
+	name, err := writeRunnerGitConfig(dir)
+	if err != nil {
 		return nil, err
 	}
 	return withEnv(c.gitEnv(), "HOME="+dir, "XDG_CONFIG_HOME="+dir, "GIT_CONFIG_GLOBAL="+name), nil
+}
+
+// writeRunnerGitConfig writes the runner's own git configuration in dir and names the file.
+func writeRunnerGitConfig(dir string) (string, error) {
+	const config = "[credential \"https://github.com\"]\n\thelper =\n\thelper = !intelligence git-credential\n\tuseHttpPath = true\n[init]\n\tdefaultBranch = main\n"
+	name := filepath.Join(dir, "gitconfig")
+	return name, os.WriteFile(name, []byte(config), 0o600)
 }
 
 // freshCheckout makes the repository's checkout on the run's branch in st.Repo, from the saved copy the
@@ -1517,9 +1523,9 @@ func mainWith(ctx context.Context, args []string, getenv func(string) string, en
 		_, _ = fmt.Fprintln(stdout, string(b))
 		return 0
 	case args[0] == "land":
-		sha, attested, out, ok := landArgs(args[1:])
+		sha, attested, out, offer, ok := landArgs(args[1:])
 		if !ok {
-			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner land --sha COMMIT_ID [--attested COMMIT_ID] --out ABSOLUTE_DIR")
+			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner land --sha COMMIT_ID [--attested COMMIT_ID] [--push host] --out ABSOLUTE_DIR")
 			return 2
 		}
 		lctx := ctx
@@ -1528,7 +1534,7 @@ func mainWith(ctx context.Context, args []string, getenv func(string) string, en
 			lctx, cancel = context.WithDeadline(ctx, d)
 			defer cancel()
 		}
-		res, err := mainLand(lctx, &c, sha, attested, out)
+		res, err := mainLand(lctx, &c, sha, attested, out, offer)
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, "intelligence runner land: "+Redact(err.Error()))
 			return 1
@@ -1552,7 +1558,7 @@ func mainWith(ctx context.Context, args []string, getenv func(string) string, en
 		return 0
 	}
 	_, _ = fmt.Fprintln(stderr, "usage: intelligence runner [checkpoint [--out ABSOLUTE_DIR] | head | try-commit --sha COMMIT_ID [--base COMMIT_ID] --out ABSOLUTE_DIR | setup-change --sha COMMIT_ID | checks --sha COMMIT_ID --base COMMIT_ID --packs ABSOLUTE_DIR --run KIND | gate --sha COMMIT_ID --out ABSOLUTE_DIR | "+
-		"land --sha COMMIT_ID [--attested COMMIT_ID] --out ABSOLUTE_DIR | verify --sha COMMIT_ID [--base COMMIT_ID] --out ABSOLUTE_DIR] "+
+		"land --sha COMMIT_ID [--attested COMMIT_ID] [--push host] --out ABSOLUTE_DIR | verify --sha COMMIT_ID [--base COMMIT_ID] --out ABSOLUTE_DIR] "+
 		"(a V2 run container's entrypoint command)")
 	return 2
 }

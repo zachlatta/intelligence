@@ -855,6 +855,8 @@ func TestOwnChecksOnDocker(t *testing.T) {
 		t.Fatalf("the gate: %+v (%v)", g, err)
 	}
 	gen := 0
+	// The host pushes, and knows the repository by another path than the container.
+	rig.m.cfg.gitConfig = [][2]string{{"url.file://" + bare + ".insteadOf", "file:///work/app.git"}}
 	l, err := rig.m.Land(t.Context(), LandRequest{RunID: id, RequestID: 1, CommandID: landCmd, Sha: sha, Generation: &gen})
 	if err != nil || l.Outcome != LandLanded || !l.Rechecked || checkResults(l) != "database:pass,public:pass" || gitT(t, bare, "rev-parse", "main") != sha {
 		t.Fatalf("the land: %+v (%v)", l, err)

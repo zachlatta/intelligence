@@ -29,6 +29,13 @@ func (a LandApproval) query(head, base string) LandQuery {
 	return LandQuery{Approved: a.Sha, ApprovedBase: a.Base, ReviewDigest: a.ReviewDigest, Patch: a.Patch, Reviewed: a.Reviewed, Head: head, Base: base, Repo: a.Repo}
 }
 
+// v2Query is query for a V2 land, which compares with the approved commit itself.
+func (a LandApproval) v2Query(head, base string) LandQuery {
+	q := a.query(head, base)
+	q.withApproved = true
+	return q
+}
+
 // WorktreeChange is the commit checked out in dir, the commit of origin's default branch it is on as
 // last fetched, and its PatchIDs: what an ask for a sign-off shows.
 func WorktreeChange(ctx context.Context, env []string, dir string) (head, base string, patch []string, err error) {

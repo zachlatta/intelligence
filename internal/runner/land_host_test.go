@@ -120,6 +120,13 @@ func newLandHost(t *testing.T, repo string) *landHost {
 	cfg := HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil },
 		Engine: eng, Network: &startNetwork{}, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
 		Heartbeat: time.Hour, StopGrace: time.Second, Logf: t.Logf}
+	// The push itself: land_push_test.go. Each counts as a use of the push's login.
+	cfg.landPush = func(_ context.Context, _ LandRequest, offer LandResult) (LandResult, bool, error) {
+		tokens.Add(1)
+		res := pushedResult()
+		res.Checks = offer.Checks
+		return res, false, nil
+	}
 	h := &landHost{eng: eng, dir: dir, state: state, tokens: &tokens, cfg: cfg}
 	h.restart(t)
 	return h
@@ -163,6 +170,13 @@ func pushedResult() LandResult {
 		Protocol: LandProtocol, Branch: "main", Pushed: true, Deploy: &DeployConfig{VersionURL: "https://deploy.example.com/v"}}
 }
 
+// readyResult is what the container says of the commit that pushedResult pushed.
+func readyResult() LandResult {
+	r := pushedResult()
+	r.Outcome, r.Pushed, r.Range, r.Files, r.Deploy = LandReady, false, "", 0, nil
+	return r
+}
+
 func landReq(cmd string) LandRequest {
 	g := 3
 	return LandRequest{RunID: landHostRun, Sha: landSha, Attested: landSha, RequestID: 7, CommandID: cmd, Generation: &g,
@@ -176,21 +190,18 @@ func landReq(cmd string) LandRequest {
 func TestLandReplayReportsTheReceiptAndRunsNothing(t *testing.T) {
 	t.Parallel()
 	h := newLandHost(t, "https://github.com/acme/app")
-	var sawToken bool
 	h.eng.exec = func(_ context.Context, argv []string, out string) (ExecResult, error) {
-		b, err := os.ReadFile(filepath.Join(out, LandTokenName))
-		sawToken = err == nil && strings.Contains(string(b), "igt_landtoken")
 		if argv[0] != "env" || !strings.HasPrefix(argv[1], LandDeadlineEnv+"=") {
 			t.Errorf("argv %v carries no deadline", argv)
 		}
-		writeLand(t, out, pushedResult())
+		writeLand(t, out, readyResult())
 		return ExecResult{}, nil
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
 	defer cancel()
 	first, err := h.m.Land(ctx, landReq(landCmd))
-	if err != nil || first.Outcome != LandLanded || !first.Pushed || !sawToken {
-		t.Fatalf("first: %+v %v (token %v)", first, err, sawToken)
+	if err != nil || first.Outcome != LandLanded || !first.Pushed {
+		t.Fatalf("first: %+v %v", first, err)
 	}
 	want := LandReceipt{RequestID: 7, CommandID: landCmd, RunID: landHostRun, Container: "ir-x-g3", Generation: 3, Repo: "https://github.com/acme/app",
 		Branch: "main", Sha: landSha, Attested: landSha}
@@ -241,7 +252,7 @@ func TestLandOverlappingDeliveriesRunOnce(t *testing.T) {
 	release := make(chan struct{})
 	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
 		<-release
-		writeLand(t, out, pushedResult())
+		writeLand(t, out, readyResult())
 		return ExecResult{}, nil
 	}
 	other, err := NewManager(h.cfg)
@@ -502,7 +513,7 @@ func TestLandRedeliveryAfterLostStateIsUncertain(t *testing.T) {
 		t.Run(lose, func(t *testing.T) {
 			h := newLandHost(t, "https://github.com/acme/app")
 			h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
-				writeLand(t, out, pushedResult())
+				writeLand(t, out, readyResult())
 				return ExecResult{}, nil
 			}
 			if first, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil || first.Outcome != LandLanded {
@@ -548,7 +559,7 @@ func TestLandRedeliveryControls(t *testing.T) {
 	t.Parallel()
 	h := newLandHost(t, "https://github.com/acme/app")
 	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
-		writeLand(t, out, pushedResult())
+		writeLand(t, out, readyResult())
 		return ExecResult{}, nil
 	}
 	q := landReq(landCmd)
@@ -613,7 +624,7 @@ func TestLandDamagedReceiptIsUncertain(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/redigest=%v", name, redigest), func(t *testing.T) {
 				h := newLandHost(t, "https://github.com/acme/app")
 				h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
-					writeLand(t, out, pushedResult())
+					writeLand(t, out, readyResult())
 					return ExecResult{}, nil
 				}
 				if first, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil || first.Outcome != LandLanded {
@@ -635,7 +646,7 @@ func TestLandDamagedReceiptIsUncertain(t *testing.T) {
 	}
 	h := newLandHost(t, "https://github.com/acme/app")
 	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
-		writeLand(t, out, pushedResult())
+		writeLand(t, out, readyResult())
 		return ExecResult{}, nil
 	}
 	if _, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil {

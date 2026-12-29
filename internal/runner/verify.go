@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -458,7 +459,7 @@ func laterDeploy(ctx context.Context, env []string, repo, remote string, o Verif
 		}
 		if _, err := git(ctx, env, repo, "cat-file", "-e", t+"^{commit}"); err != nil && !fetched[t] {
 			fetched[t] = true
-			_, _ = git(ctx, env, repo, "fetch", "--quiet", "--no-tags", remote, "+refs/heads/"+o.Branch+":refs/remotes/origin/"+o.Branch)
+			_, _ = git(ctx, env, repo, slices.Concat(noHooks, []string{"fetch", "--quiet", "--no-tags", remote, "+refs/heads/" + o.Branch + ":refs/remotes/origin/" + o.Branch})...)
 		}
 		if _, err := git(ctx, env, repo, "merge-base", "--is-ancestor", o.Sha, t); err == nil {
 			return t
@@ -509,7 +510,7 @@ func revertIfAsked(ctx context.Context, env []string, repo string, o VerifyOptio
 		return res, fmt.Errorf("making the revert commit: %w", err)
 	}
 	// A ref keeps the commit until the land service has landed it.
-	if _, err := git(ctx, env, repo, "update-ref", "refs/intelligence/reverts/"+o.Sha[:12], sha); err != nil {
+	if _, err := git(ctx, env, repo, slices.Concat(noHooks, []string{"update-ref", "refs/intelligence/reverts/" + o.Sha[:12], sha})...); err != nil {
 		return res, err
 	}
 	res.Revert, res.Reverts = sha, rng

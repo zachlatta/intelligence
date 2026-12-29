@@ -413,6 +413,16 @@ type MigrationMove struct {
 
 const migrationTime = "20060102T1504"
 
+// migrationMoves gives the migrations m, in their order, the times from at on, a minute apart.
+func migrationMoves(m migrationNames, at time.Time) []MigrationMove {
+	var moves []MigrationMove
+	for i, name := range m.names {
+		to := at.Add(time.Duration(i)*time.Minute).Format(migrationTime) + "_" + m.stems[i]
+		moves = append(moves, MigrationMove{From: name + ".sql", To: to + ".sql"})
+	}
+	return moves
+}
+
 // orderMigrations renames the migrations head, checked out in dir, adds on onto when one of them does
 // not run after every one onto has: all of them, in their own order, from now or the minute after
 // onto's newest. The names they are called by in the change's files move too, in its last commit.
@@ -441,21 +451,19 @@ func orderMigrations(ctx context.Context, env []string, dir, onto, head string, 
 	if err != nil {
 		return "", nil, err
 	}
-	var moves []MigrationMove
-	for i, name := range m.names {
-		to := at.Add(time.Duration(i)*time.Minute).Format(migrationTime) + "_" + m.stems[i]
-		if _, err := git(ctx, env, dir, "mv", migrationsDir+name+".sql", migrationsDir+to+".sql"); err != nil {
+	moves := migrationMoves(m, at)
+	for _, v := range moves {
+		if _, err := git(ctx, env, dir, slices.Concat(noHooks, []string{"mv", migrationsDir + v.From, migrationsDir + v.To})...); err != nil {
 			return "", nil, err
 		}
-		moves = append(moves, MigrationMove{From: name + ".sql", To: to + ".sql"})
 	}
 	if err := renameIn(dir, files, moves); err != nil {
 		return "", nil, err
 	}
-	if _, err := git(ctx, env, dir, "add", "-A"); err != nil {
+	if _, err := git(ctx, env, dir, slices.Concat(noHooks, []string{"add", "-A"})...); err != nil {
 		return "", nil, err
 	}
-	if _, err := git(ctx, env, dir, "commit", "-q", "--amend", "--no-edit", "--no-verify", "--allow-empty"); err != nil {
+	if _, err := git(ctx, env, dir, slices.Concat(noHooks, []string{"commit", "-q", "--amend", "--no-edit", "--no-verify", "--cleanup=verbatim", "--allow-empty"})...); err != nil {
 		return "", nil, fmt.Errorf("renaming its migrations: %w", err)
 	}
 	h, err := git(ctx, env, dir, "rev-parse", "HEAD")

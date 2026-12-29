@@ -79,7 +79,10 @@ type HostConfig struct {
 	BuildPoll time.Duration
 	// SetupRetryAfter supplies the next retry tick for a deferred saved setup. Default five minutes.
 	SetupRetryAfter func() <-chan time.Time
-	gitConfig       [][2]string // tests: more configuration for the git the host itself runs
+	gitConfig       [][2]string                 // tests: more configuration for the git the host itself runs
+	landWait        func(try int) time.Duration // tests: landBackoff
+	// landPush, for tests of what is around it, stands in for checking and pushing what a runner offers.
+	landPush func(ctx context.Context, q LandRequest, offer LandResult) (LandResult, bool, error)
 	// AttemptPoll is how often tracked gate/land/verify attempts poll for completion; default 100ms.
 	AttemptPoll time.Duration
 	// AttemptLiveness is how often tracked gate/land/verify attempts probe container liveness; default 10s.

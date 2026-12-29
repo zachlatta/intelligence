@@ -54,7 +54,7 @@ func TestRunnerLandFailingToRecordAfterAPushIsNeverNotRun(t *testing.T) {
 			before := g.remoteMain()
 			failWrites(t, tc.fails)
 			out := filepath.Join(c.IO, "land-1-"+sha)
-			res, err := mainLand(context.Background(), c, sha, sha, out)
+			res, err := mainLand(context.Background(), c, sha, sha, out, false)
 			if err == nil || !res.Pushed || res.Outcome != LandLanded {
 				t.Fatalf("land: %+v %v", res, err)
 			}
@@ -88,7 +88,7 @@ func TestRunnerLandFailingBeforeAPushIsNotRun(t *testing.T) {
 	sha := g.commit(g.clone, "add a", map[string]string{"a.txt": "a\n"}) // in another clone only
 	before := g.remoteMain()
 	out := filepath.Join(c.IO, "land-1-"+sha)
-	if _, err := mainLand(context.Background(), c, sha, "", out); err == nil {
+	if _, err := mainLand(context.Background(), c, sha, "", out, false); err == nil {
 		t.Fatal("a land of a commit the checkout lacks ran")
 	}
 	got, err := ReadLandResult(out)

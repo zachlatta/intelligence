@@ -186,7 +186,7 @@ func mainSetupChange(ctx context.Context, c *Config, sha string, fetch bool, rev
 	branch := landBranch(ctx, c, dir)
 	ref := "refs/remotes/origin/" + branch
 	if fetch {
-		if _, err := git(ctx, c.gitEnv(), dir, "fetch", "--quiet", "--no-tags", "origin", "+refs/heads/"+branch+":"+ref); err != nil {
+		if _, err := git(ctx, c.gitEnv(), dir, slices.Concat(noHooks, []string{"fetch", "--quiet", "--no-tags", "origin", "+refs/heads/" + branch + ":" + ref})...); err != nil {
 			return setupChange{}, fmt.Errorf("fetching %s: %w", branch, err)
 		}
 	}
@@ -213,15 +213,8 @@ func changeObjects(ctx context.Context, env []string, repo, base, sha string) (s
 		return "", err
 	}
 	for _, commit := range append(from, base) {
-		out, err := gitBytes(ctx, env, repo, "diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", commit, sha)
-		if err != nil {
+		if err := changedFiles(ctx, env, repo, commit, sha, &ids); err != nil {
 			return "", err
-		}
-		for _, f := range strings.Split(string(out), "\x00") {
-			// ":<old mode> <new mode> <old id> <new id> <status>", then the path.
-			if m := strings.Fields(f); len(m) == 5 && (strings.HasPrefix(m[0], ":100") || m[0] == ":120000") && shaRE.MatchString(m[2]) {
-				ids.WriteString(m[2] + "\n")
-			}
 		}
 	}
 	return ids.String(), nil

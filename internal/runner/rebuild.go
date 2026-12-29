@@ -203,7 +203,7 @@ func (r *rebaser) restore(ctx context.Context, was, branch string) error {
 
 // Not the repository's hooks: the commits passed them, and its checks run on the result. Nor a
 // conflict git remembers how somebody resolved: that is nothing the sign-off saw.
-var rebaseGit = []string{"-c", "core.hooksPath=/dev/null", "-c", "rerere.enabled=false"}
+var rebaseGit = slices.Concat(noHooks, []string{"-c", "rerere.enabled=false"})
 
 func (r *rebaser) git(ctx context.Context, args ...string) (string, error) {
 	return git(ctx, r.env, r.dir, slices.Concat(rebaseGit, args)...)
@@ -221,7 +221,7 @@ func (r *rebaser) checkout(ctx context.Context, commit string) error {
 
 // loose is every file with a change that is not committed, one git does not know included.
 func (r *rebaser) loose(ctx context.Context) ([]string, error) {
-	entries, err := gitPaths(ctx, r.env, r.dir, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")
+	entries, err := gitPaths(ctx, r.env, r.dir, slices.Concat(rebaseGit, []string{"status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"})...)
 	for i, e := range entries {
 		entries[i] = e[min(len(e), len("XY ")):]
 	}
@@ -465,12 +465,12 @@ func replayed(ctx context.Context, env []string, repo, approvedBase, approved, b
 
 // landRebase puts the commit of a V2 land on its base in the scratch checkout and gives the result.
 // over says the land ended there, with nothing pushed: res says why. A commit the build changed is
-// not one whose checks passed, so its attestation is dropped from o.
-func landRebase(ctx context.Context, env []string, repo, scratch string, o *LandOptions, res *LandResult) (landed string, over bool, err error) {
+// not one whose checks passed, so its attestation is dropped from o. own, with ownEnv, is landOnce's.
+func landRebase(ctx context.Context, env, ownEnv []string, own, scratch string, o *LandOptions, res *LandResult) (landed string, over bool, err error) {
 	merges := false
-	if _, behind := git(ctx, env, repo, "merge-base", "--is-ancestor", res.Base, o.Sha); behind == nil {
+	if _, behind := git(ctx, ownEnv, own, "merge-base", "--is-ancestor", res.Base, o.Sha); behind == nil {
 		// On the base already: its merges stay as they are. Else a rebase flattens them.
-		if merges, err = hasMerges(ctx, env, repo, res.Base, o.Sha); err != nil {
+		if merges, err = hasMerges(ctx, ownEnv, own, res.Base, o.Sha); err != nil {
 			return "", false, err
 		}
 	}

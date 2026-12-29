@@ -156,9 +156,18 @@ func (l LandList) risky(p string, read func() string) bool {
 	})
 }
 
+// inTree says whether commit has anything at path p. A tree that cannot be read is an error, and so is
+// reading the file later when its content is missing: neither is a commit without the file.
+func inTree(ctx context.Context, env []string, repo, commit, p string) (bool, error) {
+	entry, err := git(ctx, env, repo, "ls-tree", "--full-tree", commit, "--", p)
+	return entry != "", err
+}
+
 // landListAt is the repository's list at commit base; with no file, only README.md is uncounted.
 func landListAt(ctx context.Context, env []string, repo, base string) (LandList, error) {
-	if _, err := git(ctx, env, repo, "cat-file", "-e", base+":"+LandListFile); err != nil {
+	if there, err := inTree(ctx, env, repo, base, LandListFile); err != nil {
+		return LandList{}, err
+	} else if !there {
 		return LandList{Uncounted: []LandListEntry{{Path: "README.md"}}}, nil
 	}
 	src, err := configBlob(ctx, env, repo, base+":"+LandListFile)
@@ -224,15 +233,9 @@ func StaleMigrations(ctx context.Context, env []string, repo, head, base string)
 	if err != nil || len(m.names) == 0 {
 		return nil, err
 	}
-	have, err := gitPaths(ctx, env, repo, "ls-tree", "-z", "--name-only", base, "--", migrationsDir)
+	newest, err := newestMigration(ctx, env, repo, base)
 	if err != nil {
 		return nil, err
-	}
-	newest := ""
-	for _, p := range have {
-		if f := migrationFile.FindStringSubmatch(p); f != nil {
-			newest = max(newest, f[1])
-		}
 	}
 	var out []string
 	for _, n := range m.names {
@@ -241,6 +244,18 @@ func StaleMigrations(ctx context.Context, env []string, repo, head, base string)
 		}
 	}
 	return out, nil
+}
+
+// newestMigration is the name of the last migration commit has, "" for none.
+func newestMigration(ctx context.Context, env []string, repo, commit string) (string, error) {
+	have, err := gitPaths(ctx, env, repo, "ls-tree", "-z", "--name-only", commit, "--", migrationsDir)
+	newest := ""
+	for _, p := range have {
+		if f := migrationFile.FindStringSubmatch(p); f != nil {
+			newest = max(newest, f[1])
+		}
+	}
+	return newest, err
 }
 
 func gitPaths(ctx context.Context, env []string, repo string, args ...string) ([]string, error) {
@@ -333,6 +348,7 @@ func patchIDs(ctx context.Context, env []string, repo, base, head string, list L
 type LandQuery struct {
 	ReviewDigest string // of the committed paths an automatic risk review read ("" when a person approved)
 	exactNames   bool
+	withApproved bool     // the approved commit itself has to be there: Patch does not stand for it
 	Approved     string   // the commit the sign-off approved
 	ApprovedBase string   // the base branch's commit it was on, and its PatchIDs, as the approval kept them:
 	Patch        []string // used when the checkout no longer has the commit
@@ -453,6 +469,9 @@ func CheckLand(ctx context.Context, env []string, repo string, q LandQuery) (Lan
 		if q.Patch, err = patchIDs(ctx, env, repo, from, q.Approved, list); err != nil {
 			return c, err
 		}
+	} else if q.withApproved {
+		c.From, c.Changed = c.Base, fmt.Sprintf("the approved commit %s is not there to compare it with", short(q.Approved))
+		return c, nil
 	} else if !shaRE.MatchString(from) || len(q.Patch) == 0 {
 		c.From, c.Changed = c.Base, fmt.Sprintf("the checkout does not have the approved commit %s, and the approval kept no patch to compare", short(q.Approved))
 		return c, nil
@@ -484,13 +503,19 @@ func CheckLand(ctx context.Context, env []string, repo string, q LandQuery) (Lan
 	if err != nil {
 		return c, err
 	}
+	var unread error
 	read := func(commits ...string) func(string) func() string {
 		return func(p string) func() string {
 			return func() string {
 				var all strings.Builder
 				for _, at := range commits { // either side of a deletion counts
-					b, _ := gitBytes(ctx, env, repo, "show", at+":"+p)
-					all.Write(b)
+					entry, err := git(ctx, env, repo, "ls-tree", "--full-tree", at, "--", p)
+					if m := strings.Fields(entry); err == nil && len(m) > 2 && m[1] == "blob" {
+						var b []byte
+						b, err = gitBytes(ctx, env, repo, "cat-file", "blob", m[2])
+						all.Write(b)
+					}
+					unread = errors.Join(unread, err)
 				}
 				return all.String()
 			}
@@ -511,6 +536,9 @@ func CheckLand(ctx context.Context, env []string, repo string, q LandQuery) (Lan
 				c.RiskMain = append(c.RiskMain, p)
 			}
 		}
+	}
+	if unread != nil {
+		return c, fmt.Errorf("reading the files on the risk list: %w", unread)
 	}
 	c.Shared, c.RiskMain, c.RiskRun = clipPaths(c.Shared), clipPaths(c.RiskMain), clipPaths(c.RiskRun)
 	return c, nil

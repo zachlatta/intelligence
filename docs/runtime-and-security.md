@@ -1774,8 +1774,8 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   `NO_PROXY`). The relay reads `io/gateway.json` for each request and sends the current token in the
   placeholder's place, so a renewal reaches agents started before it as well as after; a stream in
   flight finishes on the token it started with; with no usable token (missing, empty, malformed or
-  expired) it answers 503 and sends nothing on. Land tokens are separate (the land's own io
-  directory) and the runner's own git reads the file directly. Removal revokes the credential
+  expired) it answers 503 and sends nothing on. Land tokens are separate (the
+  host's alone, which pushes) and the runner's own git reads the file directly. Removal revokes the credential
   (`container_exit`), which revokes every gateway token derived from it.
 - **Checkpoints.** `intelligence runner checkpoint` writes a git bundle of `HEAD`'s commits that
   `origin/<base>` lacks and a binary diff of the uncommitted changes, untracked files included

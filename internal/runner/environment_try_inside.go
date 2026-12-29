@@ -42,7 +42,7 @@ const (
 var tryCommitFiles = []string{tryCommitName, tryHistoryName, tryFilesName}
 
 const (
-	maxTryPack = 2 << 30 // each pack; more is a commit too large to try
+	maxTryPack = 2 << 30 // each pack, of a try or a land; more is a commit too large for either
 	maxTryTags = 2000
 )
 
@@ -138,7 +138,7 @@ func writeTryCommit(ctx context.Context, env []string, repo, base, sha, from, ou
 }
 
 // errTryTooLarge ends a pack over maxTryPack.
-var errTryTooLarge = fmt.Errorf("the commit is over %d GiB packed: too large to try", maxTryPack>>30)
+var errTryTooLarge = fmt.Errorf("the commit is over %d GiB packed, which is too large", maxTryPack>>30)
 
 // cappedWriter fails once more than left bytes were written to w.
 type cappedWriter struct {

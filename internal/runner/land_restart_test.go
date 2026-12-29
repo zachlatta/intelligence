@@ -125,3 +125,45 @@ func TestLandGoesBackOnAFailureOnAnUnmovedBase(t *testing.T) {
 		}
 	})
 }
+
+func hostRace(t *testing.T, g *landRig, approved string, env []string) LandResult {
+	t.Helper()
+	p := pushRigOn(t, g, g.clone)
+	p.c.Environ = env
+	q := p.req(approved)
+	q.Approval = &LandApproval{Sha: approved}
+	return p.land(t, q)
+}
+
+// The host asks the repository on record whether main moved under a check that failed, and lands again on what
+// that says, whatever repository the checkout is set to read.
+func TestHostStartsAgainWhenTheBaseMovesUnderACheck(t *testing.T) {
+	t.Parallel()
+	t.Run("moved", func(t *testing.T) {
+		t.Parallel()
+		g, approved, env, runs := raceRig(t, "1")
+		otherRepository(t, g, g.clone)
+		res := hostRace(t, g, approved, env)
+		if res.Outcome != LandLanded || res.Attempts != 2 || runs() != 2 || res.Landed != g.remoteMain() {
+			t.Fatalf("after %d runs of the check: %+v", runs(), res)
+		}
+	})
+	t.Run("keeps moving", func(t *testing.T) {
+		t.Parallel()
+		g, approved, env, runs := raceRig(t, "50")
+		res := hostRace(t, g, approved, env)
+		if res.Outcome != LandPushFailed || res.Attempts != DefaultLandTries || runs() != DefaultLandTries || !strings.Contains(res.Detail, "a public-repository check failed") {
+			t.Fatalf("after %d runs of the check: %+v", runs(), res)
+		}
+	})
+	t.Run("not moved", func(t *testing.T) {
+		t.Parallel()
+		g, _, env, runs := raceRig(t, "0")
+		approved := g.commit(g.clone, "break it", map[string]string{"order.sh": "echo FAIL migrations; exit 1\n"})
+		otherRepository(t, g, g.clone)
+		res := hostRace(t, g, approved, env)
+		if res.Outcome != LandPublicFailed || res.Attempts != 1 || runs() != 1 {
+			t.Fatalf("after %d runs of the check: %+v", runs(), res)
+		}
+	})
+}

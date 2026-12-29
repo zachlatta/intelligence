@@ -226,7 +226,7 @@ sleep 60
 }
 
 // A probe failure during Resume (pruneRunAttempts) must NOT delete a live attempt
-// or its LandTokenName.
+// or its directory.
 func TestProbeFailureInResumeDoesNotPruneLiveAttempt(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
@@ -267,8 +267,8 @@ sleep 60
 		t.Fatalf("Resume: %v", err)
 	}
 	outDir := filepath.Join(h.ioDir, "land-"+attemptTestCmd1)
-	if _, err := os.Stat(filepath.Join(outDir, LandTokenName)); err != nil {
-		t.Fatalf("Resume deleted live land token on probe failure: %v", err)
+	if _, err := os.Stat(outDir); err != nil {
+		t.Fatalf("Resume deleted a live land on probe failure: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(h.dir, attemptsDirName, "land-"+attemptTestCmd1+".json")); err != nil {
 		t.Fatalf("Resume deleted live attempt metadata on probe failure: %v", err)
@@ -277,7 +277,7 @@ sleep 60
 
 // Context cancellation mid-inspectAttempt probe must NOT treat a live attempt as dead
 // and delete it; and an unknown probe failure during Land rejoin must report InFlight=true and
-// preserve the attempt dir and token.
+// preserve the attempt dir.
 func TestProbeUnknownInLandRejoinReportsInFlightAndPreservesState(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
@@ -308,7 +308,7 @@ sleep 60
 	}
 
 	// Host shutdown cancels ctx right during inspectAttempt's liveness probe:
-	// must return context.Canceled and leave attempt dir + token + started receipt intact.
+	// must return context.Canceled and leave attempt dir + started receipt intact.
 	ctx2, cancel2 := context.WithCancel(t.Context())
 	fe.onAlive = func(context.Context) (ExecResult, error, bool) {
 		cancel2()
@@ -321,12 +321,12 @@ sleep 60
 		t.Fatalf("expected context.Canceled on mid-probe cancel, got %v", err)
 	}
 	outDir := filepath.Join(h.ioDir, "land-"+attemptTestCmd1)
-	if _, err := os.Stat(filepath.Join(outDir, LandTokenName)); err != nil {
-		t.Fatalf("mid-probe cancel deleted land token: %v", err)
+	if _, err := os.Stat(outDir); err != nil {
+		t.Fatalf("mid-probe cancel deleted the live land: %v", err)
 	}
 
 	// Now simulate non-canceled probe failure (e.g., container at pids limit exit 128):
-	// Land must report LandUncertain with InFlight=true and NOT delete the live token/dir.
+	// Land must report LandUncertain with InFlight=true and NOT delete the live dir.
 	fe.onAlive = func(context.Context) (ExecResult, error, bool) {
 		return ExecResult{ExitCode: 128, Output: "pids limit"}, nil, true
 	}
@@ -334,8 +334,8 @@ sleep 60
 	if err != nil || res.Outcome != LandUncertain || !res.InFlight {
 		t.Fatalf("expected LandUncertain InFlight=true on unknown probe, got %+v %v", res, err)
 	}
-	if _, err := os.Stat(filepath.Join(outDir, LandTokenName)); err != nil {
-		t.Fatalf("unknown probe deleted live land token: %v", err)
+	if _, err := os.Stat(outDir); err != nil {
+		t.Fatalf("unknown probe deleted the live land: %v", err)
 	}
 
 	// Also verify a fresh Land whose launchAttempt fails while container is running reports
@@ -614,33 +614,28 @@ func TestAttemptFileReadRejectsSymlinksFIFODirAndOversized(t *testing.T) {
 }
 
 // Swapping io/land-<cmdID> to a symlink during land setup or cleanup must never write
-// LandTokenName outside io/ and must never delete files outside io/.
-func TestLandTokenWriteAndCleanupResistSymlinkSwap(t *testing.T) {
+// a land's files outside io/ and must never delete files outside io/.
+func TestLandWriteAndCleanupResistSymlinkSwap(t *testing.T) {
 	t.Parallel()
 	sha := strings.Repeat("a", 40)
 	outside := t.TempDir()
-	outsideToken := filepath.Join(outside, LandTokenName)
+	outsideFile := filepath.Join(outside, LandApprovalName)
 
-	// Part A: Container plants a symlink at io/land-<cmdID> -> outside while token mint is in flight.
-	// Also verify out does not even exist yet during the token mint HTTP call.
-	t.Run("swap_during_token_mint_does_not_write_outside", func(t *testing.T) {
+	// Part A: Container plants a symlink at io/land-<cmdID> -> outside while the host asks the server.
+	// Also verify out does not even exist yet during that HTTP call.
+	t.Run("swap_during_setup_does_not_write_outside", func(t *testing.T) {
 		t.Parallel()
 		var ioDir string
-		var existedDuringMint atomic.Bool
+		var existedBefore atomic.Bool
 		hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(r.URL.Path, "/gateway-tokens") {
+			if strings.HasSuffix(r.URL.Path, "/environment/tries/passed") {
 				out := filepath.Join(ioDir, "land-"+attemptTestCmd1)
 				if _, err := os.Lstat(out); err == nil {
-					existedDuringMint.Store(true)
+					existedBefore.Store(true)
 				}
-				// Simulate container planting a symlink at io/land-<cmdID> -> outside during token mint.
+				// Simulate container planting a symlink at io/land-<cmdID> -> outside meanwhile.
 				_ = os.RemoveAll(out)
 				_ = os.Symlink(outside, out)
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"token":      "igt_testlandtoken_0123456789abcdef",
-					"expires_at": time.Now().Add(time.Hour),
-				})
-				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{})
 		}))
@@ -660,11 +655,11 @@ func TestLandTokenWriteAndCleanupResistSymlinkSwap(t *testing.T) {
 		b, _ := json.Marshal(st)
 		_ = os.WriteFile(filepath.Join(dir, "run.json"), b, 0o600)
 
-		// Shim checks that outside never received land-token.json while Land is running!
+		// Shim checks that outside never received the approval while Land is running!
 		var leakedDuringExec atomic.Bool
 		binDir := t.TempDir()
 		checkOut := filepath.Join(t.TempDir(), "saw-outside")
-		shim := fmt.Sprintf("#!/bin/sh\nif [ -e %q ]; then touch %q; fi\nexit 0\n", outsideToken, checkOut)
+		shim := fmt.Sprintf("#!/bin/sh\nif [ -e %q ]; then touch %q; fi\nexit 0\n", outsideFile, checkOut)
 		_ = os.WriteFile(filepath.Join(binDir, "intelligence"), []byte(shim), 0o755)
 		eng := &procEngine{startEngine: startEngine{up: map[int]bool{}, running: map[string]bool{attemptTestCont: true}}, ioDir: ioDir, binDir: binDir}
 		m, err := NewManager(HostConfig{
@@ -680,19 +675,19 @@ func TestLandTokenWriteAndCleanupResistSymlinkSwap(t *testing.T) {
 		g := 1
 		_, _ = m.Land(t.Context(), LandRequest{
 			RunID: attemptTestRun, Sha: sha, RequestID: 31, CommandID: attemptTestCmd1,
-			Generation: &g, Repo: "https://github.com/acme/app",
+			Generation: &g, Repo: "https://github.com/acme/app", Approval: &LandApproval{Sha: sha},
 		})
-		if existedDuringMint.Load() {
-			t.Fatal("io/land-<cmdID> was created BEFORE token mint completed")
+		if existedBefore.Load() {
+			t.Fatal("io/land-<cmdID> was created BEFORE the server answered")
 		}
 		if _, err := os.Stat(checkOut); err == nil {
 			leakedDuringExec.Store(true)
 		}
 		if leakedDuringExec.Load() {
-			t.Fatalf("LandTokenName was written to symlink target %s during Land!", outsideToken)
+			t.Fatalf("the approval was written to symlink target %s during Land!", outsideFile)
 		}
-		if _, err := os.Stat(outsideToken); !os.IsNotExist(err) {
-			t.Fatalf("LandTokenName escaped io/ into symlink target %s!", outsideToken)
+		if _, err := os.Stat(outsideFile); !os.IsNotExist(err) {
+			t.Fatalf("the approval escaped io/ into symlink target %s!", outsideFile)
 		}
 	})
 

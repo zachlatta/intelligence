@@ -89,7 +89,21 @@ func (g *landRig) wantFresh(repo, commit string) {
 // ("" none), or why none does.
 type landing struct{ landed, why string }
 
-// eachLand runs a test through both lands. land lands the run's clone, and checks that one that
+// hostLanding lands head with the host's push.
+func (g *landRig) hostLanding(head string, a *LandApproval) landing {
+	g.t.Helper()
+	p := pushRigOn(g.t, g, g.clone)
+	q := p.req(head)
+	q.Attested, q.Approval = head, a
+	res := p.land(g.t, q)
+	why := res.Outcome + ": " + res.Detail + "\n" + res.Conflict
+	for _, c := range res.Checks {
+		why += "\n" + c.Name + " " + c.Result + ": " + c.Output
+	}
+	return landing{landed: res.Landed, why: why}
+}
+
+// eachLand runs a test through every land. land lands the run's clone, and checks that one that
 // lands nothing left the remote's main and the run's checkout as they were.
 func eachLand(t *testing.T, edit map[string]string, test func(t *testing.T, g *landRig, land func() landing)) {
 	t.Helper()
@@ -126,6 +140,8 @@ func eachLand(t *testing.T, edit map[string]string, test func(t *testing.T, g *l
 			}
 			return landing{landed: res.Landed, why: why}
 		},
+		"host":                    func(g *landRig, head string) landing { return g.hostLanding(head, &LandApproval{Sha: head}) },
+		"host without a sign-off": func(g *landRig, head string) landing { return g.hostLanding(head, nil) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -909,10 +909,7 @@ func renameIn(dir string, files []string, moves []MigrationMove) error {
 		if err != nil {
 			return err
 		}
-		now := was
-		for _, m := range moves {
-			now = bytes.ReplaceAll(now, []byte(strings.TrimSuffix(m.From, ".sql")), []byte(strings.TrimSuffix(m.To, ".sql")))
-		}
+		now := renamedText(was, moves)
 		if !bytes.Equal(was, now) {
 			if err := os.WriteFile(at, now, st.Mode().Perm()); err != nil {
 				return err
@@ -920,6 +917,14 @@ func renameIn(dir string, files []string, moves []MigrationMove) error {
 		}
 	}
 	return nil
+}
+
+// renamedText is b with the migrations' new names in the place of their old ones.
+func renamedText(b []byte, moves []MigrationMove) []byte {
+	for _, m := range moves {
+		b = bytes.ReplaceAll(b, []byte(strings.TrimSuffix(m.From, ".sql")), []byte(strings.TrimSuffix(m.To, ".sql")))
+	}
+	return b
 }
 
 // ChangeBundle is the commits base..head of the checkout dir as a Git bundle, of at most limit bytes.

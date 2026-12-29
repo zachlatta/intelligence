@@ -25,7 +25,11 @@ const landGates = "checks:\n" +
 
 func newLandRig(t *testing.T, gates string) *landRig {
 	t.Helper()
-	root := t.TempDir()
+	root, err := os.MkdirTemp("", "land") // t.TempDir has the test's name, and a # in it ends a file URL
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	src, bare := filepath.Join(root, "src"), filepath.Join(root, "app.git")
 	gitT(t, root, "init", "-q", "--template="+gittest.Template(t), "-b", "main", src)
 	files := map[string]string{"README.md": "hello\n"}
@@ -87,7 +91,7 @@ func (g *landRig) land(sha, attested string, tweak func(*LandOptions)) LandResul
 // landEnv is land with env as the runner's environment.
 func (g *landRig) landEnv(sha, attested string, env []string, tweak func(*LandOptions)) LandResult {
 	g.t.Helper()
-	o := LandOptions{Sha: sha, Attested: attested, Branch: "main", Scratch: filepath.Join(g.t.TempDir(), "land"), Sleep: func(time.Duration) {}}
+	o := LandOptions{Origin: "file://" + g.remote, Sha: sha, Attested: attested, Branch: "main", Scratch: filepath.Join(g.t.TempDir(), "land"), Sleep: func(time.Duration) {}}
 	if tweak != nil {
 		tweak(&o)
 	}

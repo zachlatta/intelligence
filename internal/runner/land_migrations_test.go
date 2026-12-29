@@ -1,7 +1,9 @@
 package runner
 
 import (
+	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -53,6 +55,9 @@ func overtakenLand(t *testing.T, test func(t *testing.T, g *landRig, land func(a
 			}
 			return landing{landed: res.Landed, why: res.Outcome + ": " + res.Detail}
 		},
+		"host": func(g *landRig, approved, head string) landing {
+			return g.hostLanding(head, &LandApproval{Sha: approved})
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -99,4 +104,120 @@ func TestLandSendsBackAnOvertakenMigrationWithOtherSQL(t *testing.T) {
 			t.Fatal("main moved")
 		}
 	})
+}
+
+// migrationRig is a run on the host's push whose two migrations main has overtaken, with the commit asked for.
+func migrationRig(t *testing.T) (p *pushRig, sha string) {
+	t.Helper()
+	p = newPushRig(t, landGates+"rebase_recheck: disjoint\n")
+	p.g.moveMain("first", map[string]string{migrated + "20260101T0000_first.sql": "SELECT 1;\n"})
+	gitT(t, p.clone, "pull", "-q", "origin", "main")
+	p.g.commit(p.clone, "doc", map[string]string{"doc.txt": "see 20260102T0000_z.sql\n"})
+	sha = p.g.commit(p.clone, "# ours\n\n\nTwo  \nlines", map[string]string{migrated + "20260102T0000_z.sql": "SELECT 2;\n", migrated + "20260102T0001_a.sql": "-- after 20260102T0000_z\nSELECT 3;\n"})
+	return p, sha
+}
+
+// The host finds the names itself, on a base that moved and on one that the change already has, and has the
+// checks run on them whatever passed before.
+func TestHostTakesTheNamesOfOvertakenMigrations(t *testing.T) {
+	t.Parallel()
+	for name, rebased := range map[string]bool{"main moved": false, "on main already": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p, sha := migrationRig(t)
+			mark := hookMarks(t, p.clone)
+			p.g.moveMain("theirs", map[string]string{migrated + "20260103T0000_theirs.sql": "SELECT 4;\n"})
+			if rebased {
+				gitT(t, p.clone, "pull", "-q", "--rebase", "origin", "main")
+				sha = gitT(t, p.clone, "rev-parse", "HEAD")
+				if err := os.WriteFile(mark, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			q := p.req(sha)
+			q.Attested = sha
+			res := p.land(t, q)
+			if res.Outcome != LandLanded || !res.Rechecked || res.Landed == sha || res.Files != 3 {
+				t.Fatalf("land %+v", res)
+			}
+			if ran, err := os.ReadFile(mark); err == nil && len(ran) > 0 {
+				t.Errorf("hooks of the checkout ran: %s", ran)
+			}
+			names := strings.Fields(gitT(t, p.g.remote, "ls-tree", "--name-only", "main", migrated))
+			if len(names) != 4 || !slices.IsSorted(names) || !strings.HasSuffix(names[2], "_z.sql") || !strings.HasSuffix(names[3], "_a.sql") {
+				t.Fatalf("migrations %q", names)
+			}
+			if got := gitT(t, p.g.remote, "show", "main:doc.txt"); got != "see "+strings.TrimPrefix(names[2], migrated) {
+				t.Errorf("doc.txt says %q", got)
+			}
+		})
+	}
+}
+
+// Only the names a land gives, and nothing else with them.
+func TestHostTakesNoOtherChangeWithARename(t *testing.T) {
+	t.Parallel()
+	edit := func(files map[string]string) func(*testing.T, *pushRig) {
+		return func(t *testing.T, p *pushRig) {
+			p.g.write(p.clone, files)
+			gitT(t, p.clone, "add", "-A")
+		}
+	}
+	// to renames the migration with the stem.
+	to := func(stem, name string) func(*testing.T, *pushRig) {
+		return func(t *testing.T, p *pushRig) {
+			gitT(t, p.clone, "mv", strings.TrimSpace(gitT(t, p.clone, "ls-files", migrated+"*_"+stem+".sql")), migrated+name)
+		}
+	}
+	for name, tc := range map[string]struct {
+		overtaken bool
+		change    func(*testing.T, *pushRig)
+	}{
+		"other SQL": {true, func(t *testing.T, p *pushRig) {
+			edit(map[string]string{gitT(t, p.clone, "ls-files", migrated+"*_z.sql"): "SELECT 5;\n"})(t, p)
+		}},
+		"another file":       {true, edit(map[string]string{"more.txt": "more\n"})},
+		"an edit of a file":  {true, edit(map[string]string{"doc.txt": "something else\n"})},
+		"one more migration": {true, edit(map[string]string{migrated + "20990101T0000_more.sql": "SELECT 6;\n"})},
+		"another name":       {true, to("a", "20260104T0001_b.sql")},
+		"another order":      {true, to("z", "20260601T0000_z.sql")},
+		"a time to come": {true, func(t *testing.T, p *pushRig) {
+			to("z", "20980101T0000_z.sql")(t, p)
+			to("a", "20980101T0001_a.sql")(t, p)
+		}},
+		"a rename nobody needs": {false, to("a", "20260105T0000_a.sql")},
+		"the names as they were": {true, func(t *testing.T, p *pushRig) {
+			to("z", "20260102T0000_z.sql")(t, p)
+			to("a", "20260102T0001_a.sql")(t, p)
+			edit(map[string]string{"doc.txt": "see 20260102T0000_z.sql\n", migrated + "20260102T0001_a.sql": "-- after 20260102T0000_z\nSELECT 3;\n"})(t, p)
+		}},
+	} {
+		for _, approved := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, signed off %v", name, approved), func(t *testing.T) {
+				t.Parallel()
+				p, sha := migrationRig(t)
+				theirs := map[string]string{"theirs.txt": "x\n"}
+				if tc.overtaken {
+					theirs = map[string]string{migrated + "20260103T0000_theirs.sql": "SELECT 4;\n"}
+				}
+				main := p.g.moveMain("theirs", theirs)
+				p.edit = func(out string, r *LandResult) {
+					gitT(t, p.clone, "checkout", "-q", "--detach", r.Landed)
+					tc.change(t, p)
+					gitT(t, p.clone, "commit", "-q", "--allow-empty", "--amend", "--no-edit", "--cleanup=verbatim")
+					if r.Landed = gitT(t, p.clone, "rev-parse", "HEAD"); r.Outcome != LandReady {
+						t.Errorf("the runner's own answer: %+v", r)
+					}
+					p.repack(t, out, r, sha)
+				}
+				q, want := p.req(sha), LandNotRun
+				if approved {
+					q.Approval, want = &LandApproval{Sha: sha}, LandPatchChanged
+				}
+				if res := p.land(t, q); res.Outcome != want || p.g.remoteMain() != main {
+					t.Fatalf("land %+v, want %s", res, want)
+				}
+			})
+		}
+	}
 }

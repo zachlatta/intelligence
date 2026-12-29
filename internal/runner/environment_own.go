@@ -188,6 +188,7 @@ func writeOwnResult(r *run, command string, g GateResult) error {
 
 // ownLandSetup is what a land has to do with the environment file.
 type ownLandSetup struct {
+	asked   bool       // the server and the container were asked for the rest
 	own     bool       // the commit changes the file: its checks never run in the run's container
 	checked *ownChecks // their outcomes; nil when there are none, or when the runner is about to refuse the land
 	tried   string     // LandEnvironmentEnv
