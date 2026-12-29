@@ -1,0 +1,8 @@
+{
+  "id": "held-landing",
+  "released": "2026-12-29",
+  "title": "See which run holds up every landing, and clear it",
+  "summary": "Merge queue (/queue) now shows the run that has the branch, why, and until when. If nobody knows whether its landing went through, the server checks the branch and frees it by itself when it can. When it cannot, stop the queue and press Clear this landing. Only you can do that.",
+  "media": "held-landing.png",
+  "mediaAlt": "A card on the Merge queue page of a local instance with throwaway data, headed Has the branch now, with the badge Not known if it landed. It names the run Round totals on invoices, says since when and until when it holds the branch, and has a Clear this landing section that asks to stop the queue first."
+}

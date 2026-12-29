@@ -93,7 +93,9 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   with `{"repo", "resolveLease", "observedTip", "sendersDrained": true, "resolution"}` giving the
   lease UUID, observed commit SHA and a reason. The server checks the tip and refuses an active
   sender or insufficient evidence with 409. For a stopped release it checks the push's own deadline and
-  whether the branch has the release, too. A lease that is over already is 409 with when. The audited
+  whether the branch has the release, too. For a single run's landing with an unknown result it checks that
+  its command and its tokens to push are over; where releases run in containers, that is the only lease it clears.
+  A lease that is over already is 409 with when. The audited
   action releases only that lease. It leaves the queue stopped and grants no approval. For the owner's
   browser only.
 - `POST /api/bot-turns/{id}/queue/{stop|start}` and `/api/bot-turns/{id}/queue/items/{run}/{remove|prioritize}`,

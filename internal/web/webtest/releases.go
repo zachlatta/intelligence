@@ -173,3 +173,28 @@ func SeedCleared(t *testing.T, d dbtest.DB, landed bool) {
 		"By account:owner. The branch at d4d4d4d4d4d4 "+says+" Reason: the job passed when it ran again")
 	Exec(t, d, `UPDATE repo_merge_trains SET state = $1, release_phase = $2, ended_at = now() WHERE release_phase = 'stopped'`, state, phase)
 }
+
+// SeedHeldLand gives account's merge queue (SeedReleases, or its own with nothing in it) a single run whose
+// landing is over with an unknown result and has the branch, all of it invented. It returns the lease.
+func SeedHeldLand(t *testing.T, d dbtest.DB, account int64) string {
+	t.Helper()
+	Exec(t, d, "INSERT INTO hosts (name, last_seen) VALUES ('builder', now()) ON CONFLICT DO NOTHING")
+	Exec(t, d, "INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ('builder', $1, 'held', now()) ON CONFLICT DO NOTHING", account)
+	var lease string
+	if err := d.Owner.QueryRow(t.Context(), `WITH s AS (INSERT INTO repo_queue_settings (account_id, repo, mode, file_mode) VALUES ($1, $2, 'land', 'land') ON CONFLICT DO NOTHING),
+		w AS (INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'Repair', 1, now(), now()) RETURNING id),
+		v AS (INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) SELECT id, 1, $1, '{"steps":[{"id":"land","kind":"step"}]}', now() FROM w RETURNING workflow_id),
+		r AS (INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, step, repo, repo_url, runtime, created_at, updated_at)
+			SELECT $1, workflow_id, 1, 'builder', 'Round totals on invoices', 'in', 'running', 0, 'https://' || $2, $2, 'container', now(), now() FROM v RETURNING id),
+		c AS (INSERT INTO commands (host, kind, args, status, attempts, created_at, sent_at, finished_at, expires_at)
+			VALUES ('builder', 'run_container_land', '{}', 'succeeded', 2, now() - interval '20 minutes', now() - interval '20 minutes', now() - interval '19 minutes', now() + interval '4 hours') RETURNING id),
+		l AS (INSERT INTO repo_land_leases (account_id, repo, run_id, release_lane, acquired_at, expires_at)
+			SELECT $1, $2, id, 'shared', now() - interval '20 minutes', now() + interval '4 hours' FROM r RETURNING id, run_id),
+		q AS (INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, status, lease_id, command_id, requested_at, started_at, finished_at, detail)
+			SELECT $1, l.run_id, $2, 0, $3, 'uncertain', l.id, c.id, now() - interval '21 minutes', now() - interval '20 minutes', now() - interval '19 minutes',
+				'git reported no outcome for the branch' FROM l, c)
+		SELECT id::text FROM l`, account, ReleaseRepo, strings.Repeat("c3", 20)).Scan(&lease); err != nil {
+		t.Fatal(err)
+	}
+	return lease
+}

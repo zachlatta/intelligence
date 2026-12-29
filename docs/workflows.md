@@ -1433,13 +1433,16 @@ those that go around it (Where a landing goes). A V1 run whose change goes aroun
   `<rebased>:refs/heads/<base>`, and only if the branch is still at that base. An https repository is
   pushed through the gateway's `/git/` route with a gateway token that has only the `git` and `land`
   routes, derived once there is something to push, living at most 30 minutes, and never given to a
-  container; the broker mints a `land` token for it only while the run holds the lease. A file repository
+  container (while the server is away, a 502, a 503 or a refused connection, the host asks for it again for
+  up to two minutes, within the command's own time, and takes any other answer as it is; a token whose
+  answer was lost is only a hash at the server, which nobody can present); the broker mints a `land` token for it only while the run holds the lease. A file repository
   must have the same path on the host. A branch that moved, also while a check failed, has the commit
   made ready again, up to 5 tries with a jittered backoff. Only a push
   the remote reports moved the branch to the rebased commit is a land (`pushed`); a commit the
   branch already has is a no-op (`already_landed`: nothing pushed, no range or deploy of its own); a
   rebase that drops every change (`equivalent`) and a refused push pushed nothing; a push git reports
-  no outcome for, or reports up to date, is `uncertain`. The deploy configuration is the pushed
+  no outcome for, or reports up to date, is `uncertain`, and names the commit it may have pushed
+  (`candidate`). The deploy configuration is the pushed
   commit's, never the branch's tip's. A container started before hosts pushed gets this host's runner for the land.
 - **Receipts.** A host can get one `run_container_land` more than once (a stream that came back,
   a host client that restarted), and must never land it twice. It keeps a receipt per request in the
@@ -1456,8 +1459,11 @@ those that go around it (Where a landing goes). A V1 run whose change goes aroun
   from `commands.attempts`): a redelivery to a host with no record of the run, another container
   generation or repository, or no receipt of it is `uncertain`, never not run, and runs nothing and
   mints no token. The server takes "nothing was pushed" (`failed`, `equivalent`) for a command it
-  sent more than once only as the host's replay of its first delivery's receipt, or for a command
-  it never sent. The receipt binds the result to the request, command, run,
+  sent more than once only as the host's replay of its first delivery's receipt, as an answer the host
+  marks `settled`, or for a command it never sent. `settled` says that the answer is in the finished
+  receipt, or that a first delivery ended before there was one: no delivery runs anything after it, and it
+  accounts for every one before it. A command sent again while the host still runs it has one answer, its
+  first delivery's own, and that answer is settled, not replayed. The receipt binds the result to the request, command, run,
   generation, repository, branch, commit and attestation, and keeps no credential or check output.
   A SHA-256 digest seals it, and the branch is bound in it rather than read back from the result:
   a finished receipt that does not match its digest, or whose result is for another commit or
@@ -1477,8 +1483,8 @@ those that go around it (Where a landing goes). A V1 run whose change goes aroun
   its push (an unreadable summary stops the land as `not_run`, never zero files) and keeps them only
   once the push is confirmed. `not_run` is only for a failure before any push. Anything else that may have pushed is `uncertain`.
 - **The outcome** ends the request (`landed`, `conflict`, `checks_failed`, `public_failed`,
-  `failed`, `equivalent`, `uncertain`, `review_needed` or `patch_changed`), releases the lease (an `uncertain` one whose earlier delivery may still be
-  running keeps it until it expires), records a `land_landed`, `land_refused` or `land_failed` event and
+  `failed`, `equivalent`, `uncertain`, `review_needed` or `patch_changed`), releases the lease (an `uncertain` one keeps it while releases are on, or while an
+  earlier delivery may still be running: An uncertain land, below), records a `land_landed`, `land_refused` or `land_failed` event and
   gives the lease to the next request. Landed tells the orchestrator to carry on with the step, and
   tells the other live runs on the repository what landed (Sibling lands and stale branches, below).
   A conflict (the conflicted files and hunks, with the markers), a failing check or a failing
@@ -1496,6 +1502,21 @@ those that go around it (Where a landing goes). A V1 run whose change goes aroun
   which lands what the base branch lacks, finds the commit already there, or ends `equivalent`; and
   to ask Zach if that does not match what the run did. Only a pushed land tells the other runs or starts a deploy verification;
   a no-op lands with neither.
+- **An uncertain land** that kept the lease is settled by what the branch holds
+  (`internal/workflow/land_settle.go`, once a minute), and only when all of this is so: its command is
+  over; the host's answer is `settled` or a replay, so no late delivery runs; and every gateway token of the
+  run with the `land` route ended five minutes ago, so nothing can push, even if the land's process still
+  runs. Only then does the server read the branch from GitHub, whose answer can be 90 seconds old. The land
+  counts as `landed` when the branch has the run's commit or the `candidate`: a rebased form is known by
+  its id alone, so one with a changed patch is another commit like any other. It counts as `failed`, with
+  nothing pushed, when the branch has neither and one of these holds: the `candidate` is known; no token
+  that could push was live since the lease was given; or the branch is at a commit the server knew before
+  the lease, or that the land rebased on, which cannot have a later commit in its history. Anything else (a
+  reading that fails, a private repository, an older host, a branch that moved while nobody knows what was
+  pushed) proves nothing: the lease stays until it expires, or the owner clears it. A failed reading is
+  tried again after ten minutes, one that proved nothing after an hour. The settlement changes only what is still held and
+  uncertain under lock, so two servers do it once, and is in the audit log as `merge_queue.land_settled`.
+  Nobody verified the deploy of a land settled as landed, and its run is told so.
 
 #### Deploy verification (V2)
 
@@ -3938,6 +3959,14 @@ calls one that is over ten minutes old or did not come not known. **Clear this r
 the owner's: it is the lease recovery of the queue settings API. The release then ends as `closed` if the
 branch has it and as `blocked` if not. It keeps why it stopped, its changes stay failed, and two steps
 (`stopped` and `cleared`) say when it stopped and what was seen at the press. The queue stays stopped.
+
+A single run that has the branch (a V2 land, or a worktree's reservation) is on `/queue` as **Has the branch
+now**: which run, why, since when and until when at the latest. When nobody knows how its land ended, the
+owner has **Clear this landing**, with a reason, once the queue is stopped, the land's command is over and
+its tokens ended. The server reads the branch again at the press and refuses if it moved. The land itself
+stays `uncertain`. This is the same lease recovery of the queue settings API, for the owner's browser only.
+Where releases run in containers there is no release host, so the server reads the branch itself, and only
+a single run's uncertain land can be cleared so.
 
 `/queue` shows each release that is not over, and the last three that are: its phase in words, why it
 waits or stopped, how far it is, its host and commits, its changes with why one was left out, and its

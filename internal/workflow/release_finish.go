@@ -40,10 +40,18 @@ const (
 type DeliveryReads struct {
 	// Branch says what repo's branch has of the delivered range base..commit.
 	Branch func(ctx context.Context, repo, branch, base, commit string) (BranchReading, error)
+	// Tip says where repo's branch is now ("" for its default one), and whether it has commit.
+	Tip func(ctx context.Context, repo, branch, commit string) (BranchTip, error)
 	// CI gives a reader that keeps no earlier answer. It is asked for ci:<job>, as a release host is.
 	CI func(repo string) func(ctx context.Context, commit, name string) (hostclient.TrainObservation, error)
 	// Live is the commit that a release's health name says is live, only while it is healthy.
 	Live func(ctx context.Context, health string) (commit string, err error)
+}
+
+// BranchTip is a branch as it was at Tip.
+type BranchTip struct {
+	Branch, Tip string
+	Contains    bool // the commit asked for is in its history
 }
 
 type BranchCommit struct {

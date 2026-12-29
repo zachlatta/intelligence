@@ -167,7 +167,7 @@ func TestAuditWordsHaveTheirObject(t *testing.T) {
 func TestMergeQueueAuditWords(t *testing.T) {
 	t.Parallel()
 	for _, action := range []string{"merge_queue.settings", "merge_queue.stop", "merge_queue.start", "merge_queue.take_out",
-		"merge_queue.put_back", "merge_queue.put_first", "merge_queue.resolve_lease"} {
+		"merge_queue.put_back", "merge_queue.put_first", "merge_queue.resolve_lease", "merge_queue.land_settled"} {
 		if words, ok := auditWords[action]; !ok || !strings.Contains(words[0], "merge queue of %s") {
 			t.Errorf("%s has no plain words: %q", action, words)
 		}

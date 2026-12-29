@@ -69,6 +69,27 @@
     <div class="form-actions">{{if .Stopped}}<button class="btn" type="button" data-act="start">Start the queue</button>{{else}}<button class="btn danger" type="button" data-act="stop">Stop the queue</button>{{end}}</div>
   </div>
 </section>
+{{range .Held}}
+<section class="card" data-hold="{{.Lease}}">
+  <div class="card-head"><h3>Has the branch now</h3><span class="badge{{with .Level}} {{.}}{{end}}">{{.Word}}</span></div>
+  <div class="card-body">
+    <p><a href="/workflow-runs/{{.Run}}">{{.Title}}</a></p>
+    <p>{{.Says}}</p>
+    {{if .Unknown}}{{with .Detail}}<details><summary>Why it is not known</summary><p>{{.}}</p></details>{{end}}{{end}}
+    <p class="meta">Since {{at .Since "minute"}}, until {{at .Until "minute"}} at the latest. No other landing or release of this repository goes before then, unless this ends first.</p>
+    {{if .Unknown}}<div data-clear="{{.Lease}}" data-repo="{{$q.Repo}}" data-tip="{{.Tip}}">
+      <h4>Clear this landing</h4>
+      <p>It gives the branch back, so that other changes can land. By pressing it you say that nobody still pushes this landing. The server reads the branch again, and refuses if it moved. It pushes nothing, and does not say whether this change landed.</p>
+      {{with .CannotClear $q}}<p class="banner note" data-cannot-clear>{{.}}</p>
+      {{else}}<p class="meta">The branch is at {{short .Tip}}.</p>
+      <form class="queue-form" aria-label="Clear this landing" novalidate>
+        <div><label for="clear-{{.Lease}}">Why it can be cleared</label><input id="clear-{{.Lease}}" name="why" maxlength="300" autocomplete="off"></div>
+        <button class="btn danger" type="submit">Clear this landing</button><span class="meta">Only you can do this. The queue stays stopped until you start it, above.</span>
+      </form>{{end}}
+      <p class="progress" data-result role="status"></p></div>{{end}}
+  </div>
+</section>
+{{end}}
 {{range $rel := .Releases}}
 <section class="card" data-release="{{.ID}}">
   <div class="card-head"><h3>Release</h3><span class="badge{{with .Level}} {{.}}{{end}}">{{.Word}}</span></div>

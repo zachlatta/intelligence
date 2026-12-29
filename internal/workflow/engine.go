@@ -46,9 +46,12 @@ type Engine struct {
 	MainTip MainTip
 	// Delivery reads what became of a failed delivery, for its run to finish on (release_finish.go).
 	Delivery DeliveryReads
-	p        *pgxpool.Pool
-	reg      *fleet.Registry
-	Now      func() time.Time
+	// landLooks says, by land request, when the branch may be read for an uncertain land again, and tips
+	// keeps what /queue read of it for a moment (land_settle.go). They save reads, and decide nothing.
+	landLooks, landTips sync.Map
+	p                   *pgxpool.Pool
+	reg                 *fleet.Registry
+	Now                 func() time.Time
 	// HomeZone is the zone of a morning notice to an owner whose own zone is not known; nil is UTC.
 	HomeZone *time.Location
 	// Changes wakes synchronous host reads (such as Git outline verification for project.mode="map").

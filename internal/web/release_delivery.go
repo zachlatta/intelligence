@@ -27,6 +27,7 @@ const (
 func (a *app) deliveryReads(g PublicGitHub) workflow.DeliveryReads {
 	return workflow.DeliveryReads{
 		Branch: g.Delivery,
+		Tip:    g.Tip,
 		CI: func(repo string) func(context.Context, string, string) (hostclient.TrainObservation, error) {
 			return hostclient.ReleaseChecks(hostclient.ReleaseCheckOptions{Repo: repo, API: g.API, HTTP: g.HTTP, Now: a.cfg.Now})
 		},
@@ -46,6 +47,25 @@ func (a *app) liveCommit(ctx context.Context, health string) (string, error) {
 		return "", errors.New("database unreachable")
 	}
 	return a.cfg.Version, nil
+}
+
+// Tip reads where repo's branch is, its default one for "", and whether it has commit
+// (workflow.DeliveryReads). GitHub's answer can be a minute and a half old.
+func (g PublicGitHub) Tip(ctx context.Context, repo, branch, commit string) (workflow.BranchTip, error) {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if branch == "" {
+		var about struct {
+			DefaultBranch string `json:"default_branch"`
+		}
+		status, data, err := g.get(ctx, repo, "", githubJSON, maxGitHubAnswer)
+		if err != nil || status != http.StatusOK || json.Unmarshal(data, &about) != nil || !runner.ValidBranch(about.DefaultBranch) {
+			return workflow.BranchTip{}, errGitHubRead
+		}
+		branch = about.DefaultBranch
+	}
+	tip, has, err := g.branchHas(ctx, repo, branch, commit)
+	return workflow.BranchTip{Branch: branch, Tip: tip, Contains: has}, err
 }
 
 // Delivery reads what repo's branch has of the delivered range base..commit (workflow.DeliveryReads). All

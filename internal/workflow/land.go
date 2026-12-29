@@ -1029,11 +1029,12 @@ type landVerdict struct {
 func judgeLand(c fleet.Command, q landRequest, args hostclient.RunContainerLandArgs, l *runner.LandResult) landVerdict {
 	v := judgeLandResult(c, q, args, l)
 	// A command the server sent more than once may have pushed on an earlier delivery. An answer
-	// that nothing was pushed holds only for a command never sent, or as the host's recorded answer
-	// to its first delivery (a replay of its receipt): any other is uncertain.
+	// that nothing was pushed holds only for a command never sent, or as the host's word on every
+	// delivery: a replay of its receipt, or an answer that it settled there (a command sent again while
+	// the host still ran it has one answer, its first delivery's own). Any other is uncertain.
 	if c.Attempts > 1 && (v.status == landFailed || v.status == landEquivalent) {
 		sentNever := l == nil && c.SentAt.IsZero()
-		recorded := l != nil && l.Receipt != nil && l.Receipt.Replayed
+		recorded := l != nil && l.Receipt != nil && (l.Receipt.Replayed || l.Receipt.Settled)
 		if !sentNever && !recorded {
 			return landVerdict{status: landUncertain, detail: fmt.Sprintf("this land was delivered %d times, and the answer that nothing was "+
 				"pushed is not the host's record of its first delivery (%s): an earlier delivery may have pushed", c.Attempts,

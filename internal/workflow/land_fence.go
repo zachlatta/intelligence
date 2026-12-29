@@ -436,8 +436,11 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 		return forbidden("Only the queue owner may resolve a land lease, signed in in a browser.")
 	}
 	k := queueRepo{actor.Account, c.Repo}
-	a, ok := e.binding(k)
-	if !ok || a.host.Rules.Lane == "" {
+	a, ok, err := e.authority(ctx, e.p, k)
+	if err != nil {
+		return err
+	}
+	if !ok || a.lane(k) == "" {
 		return ErrNotFound
 	}
 	why, err := queueWhy(c.Resolution)
@@ -450,6 +453,9 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 	}
 	if err := leaseOver(ctx, e.p, k, c.ResolveLease); err != nil {
 		return err
+	}
+	if a.container {
+		return e.clearHeldLand(ctx, actor, k, a, c, why) // land_settle.go: no release host reads the branch
 	}
 	sub := trainSubject{k: k, resolving: c.ResolveLease}
 	a, found, err := e.onlineHost(ctx, e.p, k, a)
@@ -542,6 +548,11 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 			}
 			if !terminal {
 				return conflict("The single-run land is still active or has no terminal evidence.")
+			}
+			if held, err := heldLands(ctx, tx, now, k.account, k.repo, c.ResolveLease, ""); err != nil {
+				return err
+			} else if len(held) == 1 && held[0].MayPush {
+				return conflict("The push of this landing may still be accepted. Nothing was changed. Try again in a few minutes.")
 			}
 		default:
 			return conflict("Missing land owner.")

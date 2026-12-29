@@ -242,6 +242,7 @@ type queueRepoView struct {
 	Planning                                  bool
 	Trains                                    []queueTrainView
 	Releases                                  []queueReleaseView
+	Held                                      []queueHoldView      // single runs that have the branch
 	Waiting                                   []queueReleaseChange // handed over, in no release yet
 	Out                                       []queueChangeView
 	Events                                    []queueEventView
@@ -697,6 +698,13 @@ func (q *queueRepoView) read(ctx context.Context, p *pgxpool.Pool, now time.Time
 	if err := q.readReleases(ctx, p, now); err != nil {
 		return err
 	}
+	held, err := workflow.HeldLands(ctx, p, q.Repo, now)
+	if err != nil {
+		return err
+	}
+	for _, h := range held {
+		q.Held = append(q.Held, queueHoldView{HeldLand: h})
+	}
 	rows, err = p.Query(ctx, `SELECT at, kind, actor, coalesce(run_id::text, ''), CASE WHEN kind = 'settings' THEN '' ELSE text END FROM repo_queue_events WHERE repo = $1 ORDER BY id DESC LIMIT 15`, q.Repo)
 	if err != nil {
 		return err
@@ -797,6 +805,16 @@ func (a *app) mergeQueuePage(v viewer) http.HandlerFunc {
 			log.Printf("merge queue page: %v", err)
 			http.Error(w, "could not read the merge queue", http.StatusInternalServerError)
 			return
+		}
+		for i := range page.Repos {
+			for j := range page.Repos[i].Held {
+				// Only for a control that nothing else keeps from the page: GitHub answers few questions.
+				if h := &page.Repos[i].Held[j]; h.waitsFor(page.Repos[i]) == "" {
+					ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+					h.Tip = a.wf.HeldTip(ctx, h.HeldLand)
+					cancel()
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if err := renderMergeQueue(w, page); err != nil {

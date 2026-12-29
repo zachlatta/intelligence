@@ -188,9 +188,10 @@ func TestV2LandRedeliveryControls(t *testing.T) {
 	}
 
 	// A redelivered command's not-run answer: unbound (not from a receipt), uncertain; replayed from
-	// the first delivery's receipt, failed.
+	// the first delivery's receipt, or that delivery's own and in it, failed.
 	e := runs[3]
-	for i, replayed := range []bool{false, true} {
+	for i, from := range []string{"nowhere", "replayed", "settled"} {
+		replayed, settled := from == "replayed", from == "settled"
 		files := map[string]string{"e.txt": "e\n"}
 		if i > 0 {
 			files = nil
@@ -202,16 +203,49 @@ func TestV2LandRedeliveryControls(t *testing.T) {
 		}
 		_ = json.Unmarshal(cmds[0].Args, &args)
 		rc := receiptFor(t, cmds[0])
-		rc.Branch, rc.Replayed = "", replayed
+		rc.Branch, rc.Replayed, rc.Settled = "", replayed, settled
 		g.reportLand(cmds[0], runner.LandResult{Outcome: runner.LandNotRun, Sha: args.Sha, Protocol: runner.LandProtocol,
 			Detail: "nothing ran", Receipt: rc})
 		want := "uncertain"
-		if replayed {
+		if replayed || settled {
 			want = "failed"
 		}
 		if q := g.landRequest(c.ID); q.status != want {
-			t.Fatalf("not run, replayed %v: %+v", replayed, q)
+			t.Fatalf("not run, from %s: %+v", from, q)
 		}
+	}
+}
+
+// The server restarts while a land runs: the host's stream comes back, the command is sent again and
+// the host ignores it, for it runs. The one answer is the first delivery's own. When that pushed nothing
+// the land failed, and the lease goes to the next land.
+func TestV2LandSentAgainWhileItRunsFails(t *testing.T) {
+	t.Parallel()
+	g, runs := landRig(t, 1)
+	c := g.heldLand(runs[0], "change", map[string]string{"c.txt": "c\n"})
+	before := g.remoteGit("rev-parse", "main")
+	first := c.Wire()
+	cmds, err := g.reg.Claim(t.Context(), "host-a", fleet.ClaimOptions{Replay: true}, time.Now())
+	if err != nil || len(cmds) != 1 || cmds[0].Attempts != 2 {
+		t.Fatalf("redelivery: %+v %v", cmds, err)
+	}
+	bare := strings.TrimPrefix(g.repo, "file://")
+	if err := os.Rename(bare, bare+".away"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := g.w.Execute(t.Context(), first)
+	if rerr := os.Rename(bare+".away", bare); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if err != nil || res.RunContainer == nil || res.RunContainer.Land == nil || res.RunContainer.Land.Outcome != runner.LandNotRun || res.RunContainer.Land.Receipt.Replayed {
+		t.Fatalf("the first delivery: %+v %v", res, err)
+	}
+	g.report(c, &res, "")
+	if q := g.landRequest(c.ID); q.status != "failed" || q.pushed == nil || *q.pushed || g.remoteGit("rev-parse", "main") != before {
+		t.Fatalf("request: %+v", q)
+	}
+	if n := g.count(`SELECT count(*) FROM repo_land_leases WHERE released_at IS NULL`); n != 0 {
+		t.Fatalf("%d leases held", n)
 	}
 }
 

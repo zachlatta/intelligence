@@ -571,7 +571,8 @@ func (e *Engine) RunStartRetries(ctx context.Context) {
 // that the agent which started the run left unanswered (SendAgentAskAlerts), tells bots of their runs'
 // long waits for room (TellLongWaits), tells whoever asked for
 // a proposal or permission of its decision (TellAskers), ends sign-off holds that are over
-// (ReconcileHolds) and pushes sign-off digests (SendSignoffDigests) and the morning list of ended runs (SendEndedRunDigests), then gives free land leases to waiting land requests and follows
+// (ReconcileHolds) and pushes sign-off digests (SendSignoffDigests) and the morning list of ended runs (SendEndedRunDigests), settles uncertain lands by what their branch
+// has (SettleUncertainLands), then gives free land leases to waiting land requests and follows
 // lands that finished unheard (ReconcileLand), and records agent stops no host answered
 // (ReconcileAgentStops) and settles fixed actions whose host was not heard (ReconcileFixedActions). Last it plans the
 // merge queue's trains (ReconcileMergeQueue), and deletes the change bundles that are over (SweepChangeBundles) and
@@ -581,7 +582,7 @@ func (e *Engine) RunStallWatchdog(ctx context.Context) {
 	defer tick.Stop()
 	runStallWatchdog(ctx, tick.C, func(ctx context.Context) error {
 		return errors.Join(e.ReconcileStalls(ctx), e.ReconcileContainerStalls(ctx), e.ReconcileContainerWaits(ctx),
-			e.ReconcileSignoffReviews(ctx), e.ReconcileBotWaitFallbacks(ctx), e.SendAgentAskAlerts(ctx), e.TellLongWaits(ctx), e.TellAskers(ctx), e.WakePrimaryBotForAdvice(ctx), e.ReconcileHolds(ctx), e.SendSignoffDigests(ctx), e.SendEndedRunDigests(ctx), e.ReconcileLand(ctx),
+			e.ReconcileSignoffReviews(ctx), e.ReconcileBotWaitFallbacks(ctx), e.SendAgentAskAlerts(ctx), e.TellLongWaits(ctx), e.TellAskers(ctx), e.WakePrimaryBotForAdvice(ctx), e.ReconcileHolds(ctx), e.SendSignoffDigests(ctx), e.SendEndedRunDigests(ctx), e.SettleUncertainLands(ctx), e.ReconcileLand(ctx),
 			e.ReconcileAgentStops(ctx), e.ReconcileFixedActions(ctx), e.ReconcileMergeQueue(ctx), e.SweepChangeBundles(ctx), e.SweepHandovers(ctx))
 	})
 }
