@@ -1303,7 +1303,6 @@ func (c agentTokenClient) printJSON(a agentTokenAnswer) int {
 	return 0
 }
 
-// botSQL prints query's answer as aligned columns.
 func (c agentTokenClient) botSQL(query string) int {
 	path := sqlPath(c.getenv)
 	if path == "" {

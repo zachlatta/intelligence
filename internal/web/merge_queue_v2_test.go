@@ -323,7 +323,7 @@ func TestV2TrainHostRoutesEndToEnd(t *testing.T) {
 	)
 	rules := v2SampleReleaseRules("1m", "make preflight")
 	rulesDigest := runner.TrainDigest(rules)
-	broker := &fakeRepoCheckerBroker{resp: v2RepoCheck(repo, sha1, rules, "")}
+	broker := &fakeRepoCheckerBroker{resp: v2RepoCheck(repo, base, rules, "")}
 	now := time.Date(2026, 12, 29, 2, 30, 0, 0, time.UTC)
 
 	srv := newServer(t, d, d.Owner, "v", func(c *Config) {
@@ -529,7 +529,7 @@ func TestV2TrainHostRoutesEndToEnd(t *testing.T) {
 		t.Fatal("AcquireTrainLease without RootToken should fail")
 	}
 
-	// Wrong rules digest -> acquired: false with RefusedReason.
+	// Wrong rules digest, with main at the train's base -> refused because of the digest.
 	badReq := leaseReq
 	badReq.RootToken = cred.RootToken
 	badReq.RulesDigest = "wrong-digest"
@@ -537,12 +537,30 @@ func TestV2TrainHostRoutesEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireTrainLease wrong digest: %v", err)
 	}
-	if refusedResp.Acquired || refusedResp.RefusedReason == "" {
+	if refusedResp.Acquired || !strings.Contains(refusedResp.RefusedReason, "digest mismatch") {
 		t.Fatalf("expected refused lease on wrong digest, got %+v", refusedResp)
 	}
 
-	// Valid acquire-lease request -> acquired: true with push igt_.
+	// GitHub says main moved to sha1 -> refused, and no lease is left behind.
+	broker.setResp(v2RepoCheck(repo, sha1, rules, ""))
 	leaseReq.RootToken = cred.RootToken
+	movedResp, err := api.AcquireTrainLease(t.Context(), trainID, leaseReq)
+	if err != nil {
+		t.Fatalf("AcquireTrainLease with main moved: %v", err)
+	}
+	if movedResp.Acquired || movedResp.PushGatewayToken != "" || !strings.HasPrefix(movedResp.RefusedReason, "base moved: ") {
+		t.Fatalf("expected a refusal because main moved, got %+v", movedResp)
+	}
+	var leases int
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM repo_land_leases WHERE train_id = $1::uuid`, trainID).Scan(&leases); err != nil {
+		t.Fatal(err)
+	}
+	if leases != 0 {
+		t.Fatalf("a refused request left %d leases", leases)
+	}
+
+	// Valid acquire-lease request, with main at the train's base again -> acquired: true with push igt_.
+	broker.setResp(v2RepoCheck(repo, base, rules, ""))
 	leaseResp, err := api.AcquireTrainLease(t.Context(), trainID, leaseReq)
 	if err != nil {
 		t.Fatalf("AcquireTrainLease: %v", err)
