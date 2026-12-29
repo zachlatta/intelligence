@@ -118,22 +118,20 @@ func BuildMemory(ctx context.Context, tx pgx.Tx, host string, minute time.Time) 
 	return mem, err
 }
 
-// YieldBuild ends the making of a saved setup on host for a V1 run that asks for room there, which books none
-// and may take any. One that another transaction has is left to it, or to the next pass (endBuilds): a
-// caller holds the host's queue, and must not wait for who may be waiting for that.
+// YieldBuild releases room needed by an admitted V1 run. The caller holds the
+// host's queue, so it cannot wait for a transaction that may need that lock.
 func YieldBuild(ctx context.Context, tx pgx.Tx, host string, at time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE saved_setup_builds SET result = 'yielded', finished_at = $2, error = 'a run needed the room'
 		WHERE id IN (SELECT id FROM saved_setup_builds WHERE host = $1 AND finished_at IS NULL FOR NO KEY UPDATE SKIP LOCKED)`, host, at)
 	return err
 }
 
-// endBuilds ends the makings that nobody will report on, and those on a host where a V1 run waits, should
-// YieldBuild have missed one.
+// endBuilds expires abandoned builds. Only the queues know when a run can
+// actually start and which host's memory it needs.
 func (s *Scheduler) endBuilds(ctx context.Context) error {
-	_, err := s.DB.Exec(ctx, `UPDATE saved_setup_builds b SET finished_at = $1,
-			result = CASE WHEN b.expires_at <= $1 THEN 'interrupted' ELSE 'yielded' END,
-			error = CASE WHEN b.expires_at <= $1 THEN 'its host did not say how it ended in time' ELSE 'a run needed the room' END
-		WHERE b.id IN (SELECT o.id FROM saved_setup_builds o WHERE o.finished_at IS NULL AND (o.expires_at <= $1
-			OR EXISTS (SELECT 1 FROM workflow_runs r WHERE r.host = o.host AND r.status = 'queued')) FOR NO KEY UPDATE SKIP LOCKED)`, s.now())
+	_, err := s.DB.Exec(ctx, `UPDATE saved_setup_builds SET finished_at = $1,
+			result = 'interrupted', error = 'its host did not say how it ended in time'
+		WHERE id IN (SELECT id FROM saved_setup_builds WHERE finished_at IS NULL AND expires_at <= $1
+			FOR NO KEY UPDATE SKIP LOCKED)`, s.now())
 	return err
 }

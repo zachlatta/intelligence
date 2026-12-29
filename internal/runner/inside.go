@@ -202,6 +202,7 @@ type Config struct {
 	// environment the one the run uses, once Prepare settled it (pinEnvironment); nil for none.
 	Environment bool
 	environment *Environment
+	setupInputs bool // collect inputs from a new clone even though the environment is pinned
 	// setupCopied: the setup started from the host's saved setup (useSetupCopy).
 	setupCopied bool
 	// Try makes this a try of the commit the host left in TryCommitDir (EnvTry): the start of a run
@@ -265,6 +266,7 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	c := Config{RunID: getenv(EnvRunID), Repo: getenv(EnvRepo), Branch: getenv(EnvBranch), Base: getenv(EnvBase),
 		IO: getenv(EnvIO), Work: getenv(EnvWork), Paseo: getenv(EnvPaseo) != "off", PDW: getenv(EnvPDW) == "on", Environment: getenv(EnvEnvironment) == "on", Try: getenv(EnvTry) == "on" || getenv(EnvTry) == tryChecks, TryChecks: getenv(EnvTry) == tryChecks, GitName: getenv(EnvGitName),
 		GitEmail: getenv(EnvGitEmail), RuntimeEnv: getenv(EnvRuntimeEnv), SecretDir: getenv(EnvSecretDir), SavedCopy: getenv(EnvSavedCopy)}
+	c.setupInputs = getenv(envSetupInputs) == "on"
 	if c.SecretDir == "" {
 		c.SecretDir = SecretDir
 	}

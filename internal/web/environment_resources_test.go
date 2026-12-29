@@ -85,6 +85,21 @@ func TestQueuedSizeFailureAlertsTheRunOwner(t *testing.T) {
 	}
 }
 
+func TestEnvironmentPinDistinguishesPriorWork(t *testing.T) {
+	t.Parallel()
+	g, run, post := resourceRun(t)
+	post("environment", "version: 1\nsetup: [make]\n", 200)
+	for _, phase := range []string{"cloning", "failed", "creating", "setup"} {
+		if _, err := g.d.Owner.Exec(t.Context(), `INSERT INTO run_container_events (run_id, account_id, at, host, container_id, generation, phase)
+			SELECT run_id, account_id, pinned_at, 'host-a', 'c', 0, $2 FROM run_environments WHERE run_id = $1`, run, phase); err != nil {
+			t.Fatal(err)
+		}
+		if got := post("environment/pinned", "", 200)["worked"]; (got == true) != (phase == "setup") {
+			t.Fatalf("worked after %s = %v", phase, got)
+		}
+	}
+}
+
 func TestEnvironmentPinChargesOnlyTheIncreaseOnce(t *testing.T) {
 	t.Parallel()
 	g, run, post := resourceRun(t)

@@ -99,10 +99,11 @@ func TestARunTakesTheRoomOfASavedSetup(t *testing.T) {
 				f.t.Fatal(err)
 			}
 		}, "yielded"},
-		"a V1 run that waits for its host": {func(f *fixture, _ string) {
-			f.run("paseo", "a", "v1", 0)
+		"a V1 run waiting for a model": {func(f *fixture, _ string) {
+			id := f.run("paseo", "a", "v1", 0)
+			f.exec(`UPDATE workflow_runs SET queue_reason = 'waiting for a model' WHERE id = $1`, id)
 			f.pass()
-		}, "yielded"},
+		}, "running"},
 	} {
 		t.Run(what, func(t *testing.T) {
 			t.Parallel()

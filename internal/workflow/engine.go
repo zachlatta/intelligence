@@ -1370,6 +1370,9 @@ func (e *Engine) launch(ctx context.Context, tx pgx.Tx, r run) error {
 		if err := e.startFirst(ctx, start, r); err != nil {
 			return err
 		}
+		if err := e.claimSetupMemory(ctx, start, r); err != nil {
+			return err
+		}
 		_, err := start.Exec(ctx, "UPDATE workflow_runs SET launched_at = $2, launch_command = pending_command WHERE id = $1", r.ID, e.Now())
 		return err
 	})
@@ -2232,7 +2235,10 @@ func (e *Engine) chooseProject(ctx context.Context, tx pgx.Tx, r run, m Move) (s
 	}
 	terminal, err = e.startAttempt(ctx, tx, r, func(start pgx.Tx) error {
 		startErr = e.startOrchestrator(ctx, start, r, repo)
-		return startErr
+		if startErr != nil {
+			return startErr
+		}
+		return e.claimSetupMemory(ctx, start, r)
 	})
 	if err != nil {
 		return "", err
@@ -3356,6 +3362,9 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 		return e.refreshActivity(ctx, tx, r)
 	}
 	if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "resume", admitReason, rk.Reason); err != nil {
+		return err
+	}
+	if err := e.claimSetupMemory(ctx, tx, r); err != nil {
 		return err
 	}
 	afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)

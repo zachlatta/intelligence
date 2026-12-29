@@ -707,18 +707,16 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 			return fail(fmt.Errorf("the Claude models: %w", err))
 		}
 	}
-	if isCheckout(filepath.Join(work, repoName)) || exists(filepath.Join(ioDir, RestoreName)) {
+	checkout := isCheckout(filepath.Join(work, repoName))
+	if checkout || exists(filepath.Join(ioDir, RestoreName)) {
 		// A run that has already worked and pinned none has none: its runner looks for no file.
-		r.env.settled = true
+		r.env.settled, r.env.worked = true, true
 	}
 	if err := m.serveAgentSock(r); err != nil {
 		return fail(err)
 	}
-	if r.env.on && r.env.settled && m.saved != nil && m.cfg.SavedSetups {
-		r.setup = &startSetup{why: notANewRun}
-	}
 	_ = removeTree(filepath.Join(work, SetupCopyDir)) // a start before this one left it; with it there this one gets none
-	if r.env.on && !isCheckout(filepath.Join(work, repoName)) {
+	if r.env.on && !checkout {
 		r.copy = m.giveCopy(ctx, r, root.AccountID, work)
 	}
 	ttl := spec.TTL
@@ -732,6 +730,16 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	if r.env.on {
 		env[EnvEnvironment] = "on"
+		if m.saved != nil && m.cfg.SavedSetups {
+			switch {
+			case r.env.worked:
+				r.setup = &startSetup{why: notANewRun}
+			case r.env.settled && r.st.Environment != nil && r.st.Environment.Found:
+				// The first placement pinned the file but had no room to check out.
+				r.env.wantInputs = true
+				env[envSetupInputs] = "on"
+			}
+		}
 	}
 	if r.copy != nil && r.copy.commit != "" {
 		env[EnvSavedCopy] = r.copy.commit
@@ -860,6 +868,10 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 						detail = "again, from nothing"
 					}
 				case PhaseSetup:
+					if r.env.wantInputs {
+						r.env.wantInputs = false
+						m.givePinnedSetup(ctx, r)
+					}
 					detail = r.setup.detail()
 				}
 				if r.try != nil {

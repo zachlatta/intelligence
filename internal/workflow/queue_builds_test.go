@@ -1,0 +1,94 @@
+package workflow
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+func hostMakingSetup(t *testing.T) *containerTrainRig {
+	t.Helper()
+	g := newContainerTrainRig(t)
+	g.addHost("worker-b", false, 8, 16<<30, 8, 14<<30)
+	g.exec(`UPDATE hosts SET runtime = 'both'`)
+	g.exec(`UPDATE host_minutes SET load1 = 1`)
+	g.exec(`INSERT INTO saved_setup_builds (account_id, host, pool, repo, commit_sha, fingerprint, mem, started_at, expires_at)
+		VALUES (1, 'worker-a', 'default', 'example.com/team/app', repeat('a', 40), repeat('b', 64), $1, $2, $3)`,
+		4<<30, g.now.Add(-time.Minute), g.now.Add(time.Hour))
+	return g
+}
+
+func TestCapacityReadsLeaveSavedSetupRunning(t *testing.T) {
+	t.Parallel()
+	for _, read := range []string{"loadCapacity", "BotRoomsTx", "mostRoom"} {
+		t.Run(read, func(t *testing.T) {
+			t.Parallel()
+			g := hostMakingSetup(t)
+			ctx := t.Context()
+			hosts := []string{"worker-a", "worker-b"}
+			err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
+				switch read {
+				case "loadCapacity":
+					_, err := g.e.loadCapacity(ctx, tx, hosts[0], g.wf)
+					return err
+				case "BotRoomsTx":
+					rooms, err := g.e.BotRoomsTx(ctx, tx, hosts)
+					if err == nil && len(rooms) != 2 {
+						t.Errorf("rooms = %v", rooms)
+					}
+					return err
+				default:
+					_, why, err := g.e.mostRoom(ctx, tx, hosts, hosts[0], asking{account: 1, workflowID: g.wf})
+					if err == nil && !strings.Contains(why, "2 machines") {
+						t.Errorf("expected two candidates, got %q", why)
+					}
+					return err
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := g.one("SELECT result FROM saved_setup_builds"); got != "running" {
+				t.Errorf("build after read = %s", got)
+			}
+		})
+	}
+}
+
+func TestV1AdmissionTakesOnlyNeededSetupMemory(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		free, used    int64
+		status, build string
+	}{
+		{"spare room", 12, 1, FindingProject, "running"},
+		{"needs booked memory", 4, 0, FindingProject, "yielded"},
+		{"needs measured memory", 1, 4, FindingProject, "yielded"},
+		{"still too full", 1, 1, Queued, "running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := hostMakingSetup(t)
+			g.exec(`UPDATE host_minutes SET mem_available_min = $1 WHERE host = 'worker-a'`, tc.free<<30)
+			g.exec(`INSERT INTO saved_setup_build_minutes (build_id, account_id, minute, mem)
+				SELECT id, account_id, $1, $2 FROM saved_setup_builds`, g.now.Truncate(time.Minute), tc.used<<30)
+			g.exec(`UPDATE hosts SET providers = '[{"name":"claude","models":[{"id":"sonnet"}]}]'`)
+			g.exec(`UPDATE workflow_versions SET definition = '{"host":"worker-a","project":{"mode":"match","provider":"claude","model":"sonnet"},
+				"steps":[{"id":"work","title":"Work","instructions":"go"}]}'`)
+			g.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, host_named, title, input, status, runtime, created_at, updated_at, estimated_memory_bytes)
+				VALUES (1, $1, 1, 'worker-a', true, 'task', 'work', 'queued', 'paseo', $2, $2, $3)`, g.wf, g.now, finderMemory)
+			if err := g.e.StartQueued(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := g.one("SELECT status FROM workflow_runs"); got != tc.status {
+				t.Errorf("status = %s, want %s (%s)", got, tc.status, g.one("SELECT queue_reason || error FROM workflow_runs"))
+			}
+			if got := g.one("SELECT result FROM saved_setup_builds"); got != tc.build {
+				t.Errorf("build = %s, want %s", got, tc.build)
+			}
+		})
+	}
+}

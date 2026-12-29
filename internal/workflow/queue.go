@@ -484,11 +484,6 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		c.away = away
 		return c, nil
 	}
-	if ctx.Value(lookingKey{}) == nil { // passedOver asks for no room
-		if err := scheduler.YieldBuild(ctx, tx, host, now); err != nil {
-			return nil, err
-		}
-	}
 	diskFree, err := loadHostDiskFree(ctx, tx, host)
 	if err != nil {
 		return nil, err
@@ -545,7 +540,8 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		c.hold = fmt.Sprintf("%s takes no work: it keeps CPUs free for other work, and its newest measurement has no reading of its %s", host, c.m.unread())
 		return c.unmeasured(ctx, tx, now)
 	}
-	// What the making of a saved setup used in that minute is no run's loss: it goes (scheduler.YieldBuild).
+	// Count reclaimable memory even when comparing hosts. Only an actual
+	// admission can claim it (claimSetupMemory).
 	build, err := scheduler.BuildMemory(ctx, tx, host, c.m.At)
 	if err != nil {
 		return nil, err
@@ -613,6 +609,47 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		c.runs = append(c.runs, r)
 	}
 	return c, rows.Err()
+}
+
+// claimSetupMemory runs after a V1 start secures its place. Compare the
+// projected starts and peaks against room with the build's full booking,
+// including memory it has yet to use. loadCapacity already credited its use.
+func (e *Engine) claimSetupMemory(ctx context.Context, tx pgx.Tx, r run) error {
+	if r.Runtime == RuntimeContainer {
+		return nil
+	}
+	now := e.Now()
+	var booked int64
+	err := tx.QueryRow(ctx, `SELECT mem FROM saved_setup_builds WHERE host = $1
+		AND finished_at IS NULL AND expires_at > $2 FOR NO KEY UPDATE SKIP LOCKED`, r.Host, now).Scan(&booked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil || booked == 0 {
+		return err
+	}
+	c, err := e.loadCapacity(ctx, tx, r.Host, r.WorkflowID)
+	if err != nil || c.open || c.hold != "" || c.away != "" || c.m.MemTotal <= 0 {
+		return err
+	}
+	k := r.candidate(now)
+	p := c.project(k, false)
+	if p.kHeadroom == 0 {
+		return nil
+	}
+	free := float64(c.m.MemTotal) - max(p.used, 0) - float64(c.limits.ReservedMemoryBytes)
+	if p.starts+p.peak()+float64(booked) > free {
+		return scheduler.YieldBuild(ctx, tx, r.Host, now)
+	}
+	// Even when the bytes just fit, keeping the build may breach the
+	// admission thresholds. Only change memory in this comparison.
+	if !r.skipsQueue() && c.fits(k, false) == "" {
+		c.m.MemMin -= booked
+		if c.fits(k, false) != "" {
+			return scheduler.YieldBuild(ctx, tx, r.Host, now)
+		}
+	}
+	return nil
 }
 
 // candidate is a run asking for room: its id ("" for one not made yet), when it was made (its
@@ -1854,6 +1891,9 @@ func (e *Engine) recordDequeue(ctx context.Context, tx pgx.Tx, r run, stage, why
 	}
 	e.logAdmissionStage(r.ID, r.Host, stage, admitReason)
 	e.recordAdmitted(ctx, tx, r.ID)
+	if r.ResumeQueuedAt != nil || r.StartRetryAt != nil {
+		return e.claimSetupMemory(ctx, tx, r)
+	}
 	return nil
 }
 

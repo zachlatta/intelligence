@@ -2225,6 +2225,9 @@ The scheduler checks the size again while a run waits, including when a host sta
 memory. After a restart, the host reconnects to a live container and retries any temporary failure
 reading or applying its booked limits.
 
+This repository's `.intelligence/environment.yaml` requests at least 4 CPUs and 8 GiB
+(`memoryMB: 8192`) for its Go and Bun builds and tests.
+
 A try uses the tried commit's file and a saved setup uses the default branch's file. In both cases the
 floor for each value is the original workflow version's size, independent of the running container.
 The scheduler books only memory, including services. CPU and disk are not booked for tries or saved
@@ -2338,8 +2341,10 @@ repository in this start (Saved copies of repositories (V2)) does the host look 
 unpacks it into the run's work directory (`/work/.saved-setup`) while the runner checks out and the services
 start, checking each archive's SHA-256 as it reads it, and once both are whole the runner moves the files into
 place as the `setup` phase begins. A file the run has already stays as it is. A run with no access hears what it would hear if there were none.
-Only a new run gets one: one with a checkout or a checkpoint keeps what it has, and a try of a file
-always starts from nothing.
+A run sent back to the pool for room before checkout is still new. It keeps the pinned file and
+reads its inputs from the new clone, so it can use a saved setup or request one after a miss.
+A run with a checkout, a checkpoint to restore, or an earlier setup or work phase keeps what it
+has. A try of a file always starts from nothing.
 
 **When it does not serve.** If the setup or the check fails after a saved setup, or it cannot be put in place,
 the runner takes away all that it brought and the setup made (the home, and what Git does not track in the
@@ -2364,8 +2369,10 @@ makes one beside it:
 - **Never in a run's way.** The server books its memory (the setup container's and its services') only when the
   host has it to spare and no run waits. Every run, its services and its try find the host's memory as if it
   were not there; when one takes the room, the server ends it in the same step and the host stops it within
-  seconds (`internal/scheduler/builds.go`). A V1 run that asks for room on the host books none, so it always
-  ends it, in that same step. Until its container is gone both hold memory, for seconds. Its container has a
+  seconds (`internal/scheduler/builds.go`). For V1 the queue compares the admitted run's projected
+  memory use, including other starts and peaks, with the room left after the build's reservation.
+  Comparing hosts or waiting in a queue leaves the build running.
+  Until its container is gone both hold memory, for seconds. Its container has a
   sixteenth of a run's CPU weight, but what CPU it uses counts in the host's load, by which V1 runs queue.
 - **What it uses is given back.** A host's newest minute (`host_minutes`) was measured with it. So its host says every
   5 seconds what memory its container and services hold that the kernel cannot take back, and the server

@@ -1,5 +1,9 @@
 version: 1
 
+resources:
+  cpus: 4
+  memoryMB: 8192
+
 env:
   TMPDIR: /work/tmp
 

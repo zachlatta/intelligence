@@ -127,7 +127,17 @@ func (c *Config) awaitFile(ctx context.Context, name string) ([]byte, error) {
 func (c *Config) pinEnvironment(ctx context.Context, env []string, repo, commit string, restored bool) error {
 	if !c.Environment || exists(filepath.Join(c.IO, EnvPinnedName)) || restored {
 		// A run with a checkpoint and none pinned began before environments did, and goes on without.
-		return c.keptEnvironment()
+		if err := c.keptEnvironment(); err != nil || !c.setupInputs || restored || c.environment == nil {
+			return err
+		}
+		// A cache lookup is optional. Never fail a pinned start over its inputs.
+		inputs, err := setupInputs(ctx, withEnv(env, "GIT_LITERAL_PATHSPECS=1"), repo, commit, c.environment.Inputs)
+		if err == nil {
+			if b, err := json.Marshal(inputs); err == nil {
+				_ = writeFileAtomic(filepath.Join(c.IO, setupInputsName), b, 0o600)
+			}
+		}
+		return nil
 	}
 	found, err := findSetup(ctx, env, repo, commit)
 	if err != nil {

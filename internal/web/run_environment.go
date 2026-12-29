@@ -25,6 +25,7 @@ import (
 
 type runEnvironmentJSON struct {
 	Pinned   bool    `json:"pinned"`
+	Worked   bool    `json:"worked,omitempty"`
 	Found    bool    `json:"found"`
 	Commit   string  `json:"commit,omitempty"`
 	Source   string  `json:"source,omitempty"`
@@ -45,14 +46,17 @@ func withoutEnvironment(ctx context.Context, q interface {
 }
 
 // The placement, including a refusal until the scheduler places the run again, is
-// authoritative even when a host replays an older create command.
+// authoritative even when a host replays an older create command. Count work
+// since the pin so a project finder's earlier container does not count.
 const selectRunEnvironment = `SELECT true, e.found, e.commit_sha, e.source, coalesce(p.req_cpus, 0),
-	coalesce(p.req_mem >> 20, 0), coalesce(p.queue_reason, '')
+	coalesce(p.req_mem >> 20, 0), coalesce(p.queue_reason, ''),
+	EXISTS (SELECT 1 FROM run_container_events c WHERE c.run_id = e.run_id
+		AND c.at >= e.pinned_at AND c.phase IN ('setup', 'check', 'starting', 'ready'))
 	FROM run_environments e LEFT JOIN run_placements p ON p.run_id = e.run_id AND p.host = $2
 	WHERE e.run_id = $1`
 
 func (e *runEnvironmentJSON) scan(row pgx.Row) error {
-	return row.Scan(&e.Pinned, &e.Found, &e.Commit, &e.Source, &e.CPUs, &e.MemoryMB, &e.NoRoom)
+	return row.Scan(&e.Pinned, &e.Found, &e.Commit, &e.Source, &e.CPUs, &e.MemoryMB, &e.NoRoom, &e.Worked)
 }
 
 // pinnedRunEnvironment is POST /api/v2/runs/{id}/environment/pinned {"container_id"} with the

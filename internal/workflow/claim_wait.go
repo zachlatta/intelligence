@@ -295,6 +295,9 @@ func (e *Engine) admitWake(ctx context.Context, tx pgx.Tx, r run) (queueRank, st
 	if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "wake", admitReason, rk.Reason); err != nil {
 		return rk, "", err
 	}
+	if err := e.claimSetupMemory(ctx, tx, r); err != nil {
+		return rk, "", err
+	}
 	_, err = tx.Exec(ctx, "UPDATE workflow_runs SET dequeued_at=$2 WHERE id=$1", r.ID, e.Now())
 	return rk, "", err
 }

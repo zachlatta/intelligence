@@ -251,6 +251,18 @@ func TestTheREADMEsEnvironmentParses(t *testing.T) {
 	}
 }
 
+func TestRepositoryEnvironmentResources(t *testing.T) {
+	t.Parallel()
+	b, err := os.ReadFile("../../" + EnvironmentFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := parseEnv(t, string(b))
+	if e.Resources == nil || e.Resources.CPUs != 4 || e.Resources.MemoryMB != 8192 {
+		t.Fatalf("repository resources = %+v", e.Resources)
+	}
+}
+
 func TestEnvironmentResourceLimits(t *testing.T) {
 	t.Parallel()
 	e := parseEnv(t, "version: 1\nresources: {cpus: 16, memoryMB: 32768, diskGB: 100}\n")

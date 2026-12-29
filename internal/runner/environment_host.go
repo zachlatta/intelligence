@@ -36,11 +36,13 @@ const setupTokenTTL = 3 * time.Hour
 
 // envStart is what a start knows of its run's environment, while it waits for the container.
 type envStart struct {
-	on       bool // the runner looks for the repository's file
-	settled  bool // r.st.Environment is what the run uses (nil: none), and nothing the container says changes it
-	cpus     float64
-	memoryMB int
-	proof    string // what the runner has to hand back before the logins do (giveProof)
+	on         bool // the runner looks for the repository's file
+	settled    bool // r.st.Environment is what the run uses (nil: none), and nothing the container says changes it
+	worked     bool // an earlier container reached setup or work, possibly on another host
+	wantInputs bool // the runner was asked for the inputs of a pinned setup
+	cpus       float64
+	memoryMB   int
+	proof      string // what the runner has to hand back before the logins do (giveProof)
 }
 
 // loadEnvironment gives a new container the environment the run has pinned already, if it has.
@@ -56,6 +58,7 @@ func (m *Manager) loadEnvironment(ctx context.Context, r *run, root string, adop
 		// Only Create drives the setup handshake. Its replay replaces this container.
 		return nil
 	}
+	r.env.worked = pin.Worked
 	return m.setEnvironment(ctx, r, pin.PinnedEnvironment)
 }
 
@@ -346,6 +349,7 @@ func (m *Manager) removeServices(ctx context.Context, runID string, generation i
 }
 
 type pinAnswer struct {
+	Worked bool `json:"worked,omitempty"`
 	Pinned bool `json:"pinned"`
 	PinnedEnvironment
 	// NoRoom is why the run's host cannot take its services beside what it already holds.

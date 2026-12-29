@@ -677,6 +677,63 @@ func TestSavedSetupsOff(t *testing.T) {
 	}
 }
 
+func TestSavedSetupAfterRequeueForRoom(t *testing.T) {
+	t.Parallel()
+	for _, warm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("warm=%t", warm), func(t *testing.T) {
+			t.Parallel()
+			g := newSetupRig(t, nil)
+			if warm {
+				g.start(t)
+			}
+			run := copyRun(g.n)
+			g.n++
+			g.srv.noRoom = "waiting for memory"
+			first, err := g.begin(run, 0)
+			if err == nil || !strings.HasPrefix(err.Error(), NoServiceRoom) || isCheckout(first.checkout()) {
+				t.Fatalf("expected refusal before checkout, got %v", err)
+			}
+			pins := g.srv.pins
+			g.srv.noRoom = ""
+			second, err := g.begin(run, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.settle()
+			if g.srv.pins != pins {
+				t.Error("the second placement pinned the environment again")
+			}
+			want := "cold"
+			if warm {
+				want = "warm"
+			}
+			if got := g.read(second, "how"); got != want {
+				t.Errorf("setup started %q, want %q", got, want)
+			}
+			if b := g.srv.built(); len(b) != 1 || b[0].Result != SetupSaved {
+				t.Errorf("expected one saved setup, got %+v", b)
+			}
+		})
+	}
+}
+
+func TestEarlierSetupOnAnotherHostIsNotANewRun(t *testing.T) {
+	t.Parallel()
+	g := newSetupRig(t, nil)
+	g.start(t)
+	g.srv.mu.Lock()
+	g.srv.envOf = copyRun(g.n)
+	g.srv.env["worked"] = true
+	g.srv.mu.Unlock()
+	moved := g.start(t)
+	if d := g.setupDetails(moved.run); !slices.Equal(d, []string{"setup from nothing: " + notANewRun}) {
+		t.Fatalf("setup after moving hosts: %q", d)
+	}
+	if g.read(moved, "how") != "cold" || len(g.srv.built()) != 1 {
+		t.Error("a resumed run used or made a saved setup")
+	}
+}
+
 // A run that has worked already keeps what it has.
 func TestOnlyANewRunHasASavedSetup(t *testing.T) {
 	t.Parallel()

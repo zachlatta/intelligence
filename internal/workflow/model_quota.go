@@ -480,6 +480,9 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "model_quota_resume", admitReason, rk.Reason); err != nil {
 				return err
 			}
+			if err := e.claimSetupMemory(ctx, tx, r); err != nil {
+				return err
+			}
 			afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)
 			if err != nil {
 				return err

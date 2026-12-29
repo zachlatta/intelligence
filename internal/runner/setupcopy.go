@@ -37,6 +37,8 @@ const (
 	SetupCopyDir = ".saved-setup"
 	// EnvSetupCopyName is in IODir once SetupCopyDir has all of one: the runner looks for none without it.
 	EnvSetupCopyName = "saved-setup"
+	envSetupInputs   = "INTELLIGENCE_RUNNER_SETUP_INPUTS"
+	setupInputsName  = "setup-inputs.json"
 
 	setupCopyKind   = "setup"
 	checkoutArchive = "checkout.tar"
@@ -98,7 +100,13 @@ func findSetup(ctx context.Context, env []string, repo, commit string) (foundEnv
 		}
 		found.Setup = strings.HasPrefix(entry, "100755 ")
 	}
-	names, given := slices.Clone(e.Inputs), len(e.Inputs) > 0
+	found.Inputs, err = setupInputs(ctx, env, repo, commit, e.Inputs)
+	return found, err
+}
+
+func setupInputs(ctx context.Context, env []string, repo, commit string, inputs []string) ([]setupInput, error) {
+	var out []setupInput
+	names, given := slices.Clone(inputs), len(inputs) > 0
 	if !given {
 		names = lockFiles
 	}
@@ -106,13 +114,23 @@ func findSetup(ctx context.Context, env []string, repo, commit string) (foundEnv
 	for _, name := range slices.Compact(names) {
 		sum, err := inputSum(ctx, env, repo, commit, name)
 		if err != nil {
-			return found, err
+			return nil, err
 		}
 		if given || sum != "" {
-			found.Inputs = append(found.Inputs, setupInput{Path: name, SHA256: sum})
+			out = append(out, setupInput{Path: name, SHA256: sum})
 		}
 	}
-	return found, nil
+	return out, nil
+}
+
+// A new clone after a placement refusal uses the original pin and the inputs of
+// the commit actually checked out. No second pin or resource booking is needed.
+func (m *Manager) givePinnedSetup(ctx context.Context, r *run) {
+	b, err := readIO(r, setupInputsName)
+	var inputs []setupInput
+	if err == nil && json.Unmarshal([]byte(b), &inputs) == nil && r.st.Environment != nil {
+		m.giveSetup(ctx, r, foundEnvironment{PinnedEnvironment: *r.st.Environment, Setup: true, Inputs: inputs})
+	}
 }
 
 // inputSum is the SHA-256 of the file name at commit, "" when there is none. A directory's is that of its
