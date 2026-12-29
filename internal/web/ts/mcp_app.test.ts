@@ -1134,6 +1134,51 @@ describe("mcp review app", () => {
       }
     });
 
+    test("a tap that came too early, each move and each look for a press are passed on, while there is a panel", async () => {
+      const h = start(() => sqlResult(question()), ORIGIN, {}, { name: "inline-demo", version: "1" });
+      await settle();
+      h.deliver(result(panel));
+      await settle();
+      const frame = document.querySelector<HTMLIFrameElement>("iframe.embed-frame")!;
+      const told: unknown[] = [];
+      Object.defineProperty(frame, "contentWindow", { configurable: true, value: { postMessage: (m: unknown) => told.push(m) } });
+      const toldOf = (type: string): unknown[] => told.filter((m) => (m as { type: string }).type === "intelligence:" + type);
+      const asks = (method: string): unknown[] => h.sent.filter((m) => m.method === "intelligence/" + method).map((m) => m.params);
+      document.querySelector(".embed-slot")!.classList.add("settling");
+      document.querySelector(".embed-slot")!.dispatchEvent(new Event("pointerdown"));
+      expect(told).toEqual([{ type: "intelligence:embed-early" }]);
+      h.deliver({ jsonrpc: "2.0", method: "intelligence/moved", params: {} }); // the card moved in the chat
+      expect(toldOf("embed-moved")).toHaveLength(1);
+      let top = 90; // the panel moved in the card
+      let reads = 0;
+      frame.getBoundingClientRect = () => { reads++; return { left: 0, top, width: 300, height: 200 } as DOMRect; };
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(toldOf("embed-moved")).toHaveLength(2);
+      // The chat is asked about a press on this ask only, and its answer goes on after a look of the card's own.
+      fromPanel(frame, { type: "intelligence:embed-check", press: `${RUN}:${ASK + 1}:9` });
+      expect(asks("check-place")).toEqual([]);
+      fromPanel(frame, { type: "intelligence:embed-check", press: `${RUN}:${ASK}:9` });
+      expect(asks("check-place")).toEqual([{ press: `${RUN}:${ASK}:9` }]);
+      told.length = 0;
+      top = 120;
+      h.deliver({ jsonrpc: "2.0", method: "intelligence/place-checked", params: { press: `${RUN}:${ASK}:9` } });
+      expect(told.map((m) => (m as { type: string }).type)).toEqual(["intelligence:embed-moved", "intelligence:embed-checked"]);
+      expect(told[1]).toEqual({ type: "intelligence:embed-checked", press: `${RUN}:${ASK}:9` });
+      // Nothing is read in a hidden pane, nor once the panel is gone, and the chat hears that.
+      h.deliver({ jsonrpc: "2.0", method: "intelligence/moved", params: { hidden: true } });
+      let before = reads;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(reads).toBe(before);
+      expect(told[told.length - 1]).toEqual({ type: "intelligence:embed-moved", hidden: true });
+      h.deliver({ jsonrpc: "2.0", method: "intelligence/moved", params: { hidden: false } });
+      expect(asks("watch-place")).toEqual([{ on: true }]);
+      fromPanel(frame, { type: "intelligence:embed-not-now" });
+      expect(asks("watch-place")).toEqual([{ on: true }, { on: false }]);
+      before = reads;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(reads).toBe(before);
+    });
+
     test("outside Bots there is no box to send words to the chat, before or after the question loads", async () => {
       let read: unknown = { isError: false, structuredContent: { columns: [], rows: [] } };
       const h = start(() => read, ORIGIN);

@@ -30,6 +30,7 @@
 // card its own tool's prefixed name in hostContext.toolInfo, and the card calls <prefix>query.
 // All text it shows is set with textContent, never parsed as HTML.
 
+import { watchPlace, type Place } from "./lib/aim";
 import { botSummaries, botWords, lineDiff, longChange, NO_REASON, TOO_LARGE_DIFF } from "./lib/botchange";
 import { changesRequest, holdWords, panelGate, type Dirty, type Reason } from "./lib/panel_gate";
 import { PANEL_PX } from "./lib/review_size";
@@ -262,6 +263,14 @@ window.addEventListener("message", (ev: MessageEvent) => {
       return;
     case "ui/notifications/host-context-changed":
       applyHostContext(params);
+      return;
+    case "intelligence/moved":
+      panelPlace?.watch(params.hidden !== true);
+      tellPanel("intelligence:embed-moved", { hidden: params.hidden === true });
+      return;
+    case "intelligence/place-checked":
+      panelPlace?.look();
+      tellPanel("intelligence:embed-checked", { press: str(params.press) });
       return;
     case "ui/resource-teardown":
       teardown();
@@ -879,6 +888,7 @@ function teardown(): void {
   clearTimeout(embedTimer);
   embedNear?.disconnect();
   boxObserver?.disconnect();
+  unwatchPanel();
   state.polling = false;
 }
 
@@ -888,6 +898,7 @@ function tellUse(): void {
 }
 
 let openQuestion = ""; // the question the card last showed as open
+let panelPlace: Place | undefined; // of a question's panel in the card
 
 // said is where a screen reader hears what became of a question. It is there before it says anything, and
 // holds the focus of a panel that went until the result is here.
@@ -900,6 +911,18 @@ function said(): HTMLElement {
     document.body.append(line);
   }
   return line;
+}
+
+function unwatchPanel(): void {
+  if (!panelPlace) return;
+  panelPlace.stop();
+  panelPlace = undefined;
+  notify("intelligence/watch-place", { on: false });
+}
+
+// tellPanel has a question's panel say that a tap was not taken here, or hear of its place. None of it can send anything.
+function tellPanel(type: "intelligence:embed-early" | "intelligence:embed-moved" | "intelligence:embed-checked", more: Obj = {}): void {
+  if (EMBED_ORIGIN) embedFrame?.contentWindow?.postMessage({ ...more, type }, window.origin === "null" ? "*" : EMBED_ORIGIN);
 }
 
 // panelFocused: the reader is in the panel now, not in another frame or window that they went to since.
@@ -917,6 +940,7 @@ function clearEmbed(slot: Element | null, nextState: "idle" | "waiting" | "loadi
   refused = false;
   shown = null;
   if (embedFrame) tellUse();
+  unwatchPanel();
   embedFrame = null;
   embedRevisionShown = 0;
   embedVersionShown = "";
@@ -1086,6 +1110,9 @@ function onEmbedMessage(raw: unknown): void {
   switch (type) {
     case "intelligence:embed-open":
       if (state.target?.url) openLink(state.target.url);
+      return;
+    case "intelligence:embed-check": // of a press on the ask shown here, and no other
+      if (state.target && str(raw.press as Json).startsWith(state.target.id + ":" + state.target.ask + ":")) notify("intelligence/check-place", { press: str(raw.press as Json) });
       return;
     case "intelligence:embed-activity":
       panelBusy = raw.busy === true;
@@ -1343,6 +1370,10 @@ function loadEmbed(slot: HTMLElement, t: Target, wantURL: string): void {
   frame.src = u.toString();
   embedFrame = frame;
   slot.replaceChildren(...(wait ? [wait] : []), frame);
+  if (t.kind === "signoff" && isQuestion(state.status)) {
+    panelPlace = watchPlace(frame, (hidden) => tellPanel("intelligence:embed-moved", { hidden }));
+    notify("intelligence/watch-place", { on: true });
+  }
   embedTimer = setTimeout(() => {
     if (embedState !== "loading") return;
     if (!compactMode) return embedFailed();
@@ -2666,6 +2697,10 @@ function render(): void {
     chatSlot = el("div", "chat-slot");
     shell.append(body, embedSlot, detailsSlot, chatSlot);
     app.replaceChildren(shell);
+    const slot = embedSlot;
+    slot.addEventListener("pointerdown", () => {
+      if (slot.classList.contains("settling") && isQuestion(state.status)) tellPanel("intelligence:embed-early");
+    });
   }
   if (compactMode) {
     renderCompact(shell, body, embedSlot, detailsSlot, chatSlot);

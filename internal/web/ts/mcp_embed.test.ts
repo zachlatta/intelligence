@@ -476,6 +476,273 @@ describe("mcp_embed.ts", () => {
     expect(posted).toContainEqual({ type: "intelligence:embed-ready", needsPassword: false });
   });
 
+  test("a question sends one answer, whichever of its forms goes first", async () => {
+    dom = installDom({ url: "https://intel.example.test/embed/", html: `<body>
+      <div id="embed" data-kind="signoff" data-state="ready" data-needs-password="false">
+        <form class="choice-form" id="a"><button type="submit" data-choice="A">Prune</button></form>
+        <form class="choice-form" id="b"><button type="submit" data-choice="B">Wait</button></form>
+        <form id="reply-form"><textarea name="text"></textarea><button type="submit" data-action="reply">Send answer</button></form>
+      </div></body>` });
+    loadTSModule("mcp_embed.ts");
+    const submit = (id: string): boolean => document.getElementById(id)!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    expect(submit("a")).toBe(false); // the buttons just came
+    await new Promise((resolve) => setTimeout(resolve, 410));
+    expect(submit("b")).toBe(true);
+    expect(["b", "a", "reply-form"].map(submit)).toEqual([false, false, false]);
+    await tick();
+    expect([...document.querySelectorAll("button")].every((b) => b.disabled)).toBe(true);
+  });
+
+  describe("a question's answers", () => {
+    const html = (extra = ""): string => `<body><div id="embed" data-kind="signoff" data-signoff-kind="question" data-version="run:7" data-state="ready" data-needs-password="false">
+      <div class="choices"><form class="choice-form" id="a"><button type="submit" data-choice="A">Prune</button></form>
+        <form class="choice-form" id="b"><button type="submit" data-choice="B">Wait</button></form></div>
+      <form id="reply-form">${extra}<textarea name="text" placeholder="Your answer"></textarea>
+        <div class="compact-actions"><button type="button" data-action="not-now">Not now</button><button type="submit" data-action="reply">Send answer</button></div>
+        <p id="answer-note" role="status"></p></form></div></body>`;
+    const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+    let sent: string[];
+    let top: number;
+    let above: ((press: unknown) => void) | null; // what the frames above do when they are asked about a press
+    const open = (extra = ""): void => {
+      above = (press) => told("intelligence:embed-checked", { press });
+      dom = installDom({ url: "https://intel.example.test/embed/", html: html(extra) });
+      Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (m: Record<string, unknown>) => { if (m.type === "intelligence:embed-check") above?.(m.press); } } });
+      sent = [];
+      top = 10;
+      document.querySelectorAll("button").forEach((b, i) => {
+        b.getBoundingClientRect = () => ({ left: 0, top: top + i * 50, width: 100, height: 44 }) as DOMRect;
+      });
+      loadTSModule("mcp_embed.ts");
+      document.addEventListener("submit", (ev) => {
+        if (!ev.defaultPrevented) sent.push((ev.target as HTMLElement).id);
+        ev.preventDefault();
+      });
+    };
+    const choice = (key: string): HTMLButtonElement => document.querySelector<HTMLButtonElement>(`[data-choice=${key}]`)!;
+    const mouse = (el: Element, type: string, pointerId?: number): void => {
+      el.dispatchEvent(Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, detail: 1 }), pointerId === undefined ? {} : { pointerId }));
+    };
+    const told = (type: string, more: Record<string, unknown> = {}): void => {
+      window.dispatchEvent(new MessageEvent("message", { source: window.parent as unknown as Window, data: { type, ...more } }));
+    };
+    const note = async (): Promise<string> => {
+      await pause(40);
+      return document.getElementById("answer-note")!.textContent ?? "";
+    };
+
+    test("a press in the first moment sends nothing and says so; the next one sends", async () => {
+      open();
+      mouse(choice("A").closest("form")!, "click"); // a disabled button takes no press of its own
+      expect(await note()).toBe("Nothing sent. Tap again.");
+      mouse(choice("A").closest("form")!, "pointerdown");
+      await pause(410);
+      mouse(choice("A"), "click"); // begun in the pause, let go after it
+      expect(sent).toEqual([]);
+      expect(await note()).toBe("Nothing sent. Tap again.");
+      mouse(choice("A"), "pointerdown");
+      mouse(choice("A"), "click");
+      expect(sent).toEqual(["a"]);
+    });
+
+    test("a press where the answers have just moved, or that spans a move, sends nothing; the keyboard still does", async () => {
+      open();
+      await pause(430);
+      top = 60; // B's place is A's now
+      mouse(choice("B"), "pointerdown");
+      mouse(choice("B"), "click");
+      expect(sent).toEqual([]);
+      expect(await note()).toBe("Nothing sent. Tap again.");
+      await pause(410);
+      const spans: (() => Promise<void> | void)[] = [
+        async () => { top = 10; await pause(40); top = 60; await pause(40); }, // away and back
+        () => told("intelligence:embed-moved"), // the card did, and nothing here
+      ];
+      for (const move of spans) {
+        document.getElementById("answer-note")!.textContent = "";
+        mouse(choice("B"), "pointerdown");
+        await move();
+        await pause(430); // the pause is over before it is let go
+        mouse(choice("B"), "click");
+        expect(sent).toEqual([]);
+        expect(await note()).toBe("Nothing sent. Tap again.");
+      }
+      told("intelligence:embed-moved");
+      choice("B").click(); // Enter or Space: it is on the button it names
+      expect(sent).toEqual(["b"]);
+    });
+
+    test("a pointer's choice waits until the frames above have looked, and is not sent if they moved or are silent", async () => {
+      open();
+      await pause(410);
+      const asked: unknown[] = [];
+      above = (press) => { asked.push(press); };
+      const tap = (key: string): void => { mouse(choice(key), "pointerdown"); mouse(choice(key), "click"); };
+      tap("A"); // the card moved just now, and the news comes only with the answer
+      tap("B"); // a second one while the first waits does nothing
+      expect(asked).toHaveLength(1);
+      expect(String(asked[0]).startsWith("run:7:")).toBe(true); // the ask it is for
+      told("intelligence:embed-checked", { press: "run:7:another" });
+      told("intelligence:embed-moved");
+      told("intelligence:embed-checked", { press: asked[0] });
+      expect(sent).toEqual([]);
+      expect(await note()).toBe("Nothing sent. Tap again.");
+      told("intelligence:embed-checked", { press: asked[0] }); // it is over
+      expect(sent).toEqual([]);
+      await pause(410);
+      document.getElementById("answer-note")!.textContent = "";
+      tap("A");
+      await pause(1050); // no answer
+      expect(sent).toEqual([]);
+      expect(await note()).toBe("Nothing sent. Tap again. If this happens again, reload the page.");
+      // One that comes when its second is over is late, also where the timer is behind.
+      const late = globalThis.setTimeout;
+      globalThis.setTimeout = (() => 0) as unknown as typeof setTimeout;
+      tap("A");
+      globalThis.setTimeout = late;
+      await pause(1050);
+      told("intelligence:embed-checked", { press: asked[2] });
+      expect(sent).toEqual([]);
+      expect(await note()).toBe("Nothing sent. Tap again. If this happens again, reload the page.");
+      const wall = Date.now;
+      Date.now = () => 1; // the names of two presses differ, whatever the clock says
+      tap("A");
+      told("intelligence:embed-checked", { press: "" });
+      expect(sent).toEqual([]);
+      told("intelligence:embed-checked", { press: asked[3] });
+      expect(sent).toEqual(["a"]);
+      Date.now = wall;
+      expect(new Set(asked).size).toBe(4);
+    });
+
+    test("Send answer waits as a choice does, and Not now asks nothing", async () => {
+      open();
+      await pause(410);
+      const asked: unknown[] = [];
+      above = (press) => { asked.push(press); };
+      const words = document.querySelector("textarea")!;
+      const tap = (action: string): void => {
+        const button = document.querySelector(`[data-action=${action}]`)!;
+        mouse(button, "pointerdown");
+        mouse(button, "click");
+      };
+      tap("not-now");
+      expect(asked).toEqual([]);
+      words.value = "Only the west bed.";
+      tap("reply"); // it has just come here, and the news of that comes with the answer
+      told("intelligence:embed-moved");
+      told("intelligence:embed-checked", { press: asked[0] });
+      expect(sent).toEqual([]);
+      expect(await note()).toBe("Nothing sent. Tap again.");
+      await pause(410);
+      tap("reply");
+      expect(sent).toEqual([]);
+      told("intelligence:embed-checked", { press: asked[1] });
+      expect(sent).toEqual(["reply-form"]);
+    });
+
+    test("whatever is filled in while a tap waits drops it, and stays", async () => {
+      for (const button of ["[data-choice=A]", "[data-action=reply]"]) {
+        for (const [what, event] of [["textarea", "input"], ['[name="secret:s"]', "input"], ["#without-secrets", "change"]] as const) {
+          open(`<fieldset id="secret-fields"><input type="password" name="secret:s" placeholder="Secret value"></fieldset>
+            <input type="checkbox" id="without-secrets" name="withoutSecrets" value="1">`);
+          await pause(410);
+          const field = document.querySelector<HTMLInputElement>('[name="secret:s"]')!;
+          Object.defineProperty(field, "value", { configurable: true, get: () => { throw new Error("the script read a secret"); }, set: () => { throw new Error("the script changed a secret"); } });
+          const matches = field.matches.bind(field);
+          field.matches = ((sel: string): boolean => sel === ":placeholder-shown" || matches(sel)) as typeof field.matches;
+          const words = document.querySelector("textarea")!;
+          const box = document.querySelector<HTMLInputElement>("#without-secrets")!;
+          let asked: unknown;
+          above = (press) => { asked = press; };
+          const tap = (): void => { mouse(document.querySelector(button)!, "pointerdown"); mouse(document.querySelector(button)!, "click"); };
+          tap();
+          if (what === "textarea") words.value = "Only the west bed.";
+          if (what === "#without-secrets") box.checked = true;
+          document.querySelector(what)!.dispatchEvent(new Event(event, { bubbles: true }));
+          told("intelligence:embed-checked", { press: asked });
+          expect(sent).toEqual([]);
+          expect(await note()).toBe("Nothing sent. Tap again.");
+          expect([words.value, box.checked]).toEqual([what === "textarea" ? "Only the west bed." : "", what === "#without-secrets"]);
+          if (button === "[data-action=reply]") {
+            expect(Reflect.deleteProperty(field, "value")).toBe(true); // the page empties it once it was sent
+            tap();
+            told("intelligence:embed-checked", { press: asked });
+            expect(sent).toEqual(["reply-form"]); // as it is now
+          }
+          await dom!.cleanup();
+        }
+      }
+      dom = undefined;
+    });
+
+    test("a pointer that was canceled or let go long ago is forgotten", async () => {
+      for (const [end, ms] of [["pointercancel", 430], ["pointerup", 1050]] as const) {
+        open();
+        await pause(410);
+        mouse(choice("A"), "pointerdown", 1);
+        mouse(choice("A"), end, 1); // no click came of it
+        told("intelligence:embed-moved");
+        await pause(ms);
+        mouse(choice("A"), "click", 1); // a screen reader's comes without a pointerdown
+        expect(sent).toEqual(["a"]);
+        await dom!.cleanup();
+      }
+      dom = undefined;
+    });
+
+    test("a second finger does not stand in for the first", async () => {
+      for (const named of [true, false]) { // some browsers do not say which pointer a click is of
+        open();
+        await pause(410);
+        mouse(choice("A"), "pointerdown", 1);
+        told("intelligence:embed-moved");
+        await pause(430);
+        mouse(choice("B"), "pointerdown", 2);
+        mouse(choice("A"), "pointerup", 1);
+        mouse(choice("A"), "click", named ? 1 : undefined);
+        expect(sent).toEqual([]);
+        expect(await note()).toBe("Nothing sent. Tap again.");
+        mouse(choice("B"), "pointerup", 2);
+        mouse(choice("B"), "click", named ? 2 : undefined);
+        expect(sent).toEqual(["b"]);
+        await dom!.cleanup();
+      }
+      dom = undefined;
+    });
+
+    test("a choice does not drop typed words or a filled secret field, and reads no secret", async () => {
+      open(`<fieldset id="secret-fields"><input type="password" name="secret:s" placeholder="Secret value"></fieldset>`);
+      await pause(410);
+      const field = document.querySelector<HTMLInputElement>('[name="secret:s"]')!;
+      Object.defineProperty(field, "value", { get: () => { throw new Error("the script read a secret"); }, set: () => {} });
+      let filled = false;
+      const matches = field.matches.bind(field);
+      field.matches = ((sel: string): boolean => (sel === ":placeholder-shown" ? !filled : matches(sel))) as typeof field.matches;
+      const words = document.querySelector("textarea")!;
+      words.value = "Only the west bed.";
+      choice("A").click();
+      expect(sent).toEqual([]);
+      expect(await note()).toBe("Nothing sent. Clear what you typed, or use Send answer.");
+      expect(words.value).toBe("Only the west bed.");
+      words.value = " ";
+      filled = true;
+      choice("A").click();
+      expect(sent).toEqual([]);
+      filled = false;
+      choice("A").click();
+      expect(sent).toEqual(["a"]);
+    });
+
+    test("the card can say that a tap came too early, and nothing else", async () => {
+      open();
+      await pause(410);
+      told("intelligence:embed-early");
+      expect(await note()).toBe("Nothing sent. Tap again.");
+      expect(sent).toEqual([]);
+    });
+  });
+
   test("a sign-off's secret fields are shown, masked and turned off, but never read or passed on", async () => {
     const run = "44444444-5555-4666-8777-888888888888";
     dom = installDom({

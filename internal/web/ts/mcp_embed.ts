@@ -20,6 +20,7 @@
 // have it hold that (nothing can be sent from then on) or take its choices to a new address of the same
 // version (lib/panel_gate.ts). Neither can decide anything.
 
+import { watchAim } from "./lib/aim";
 import { holdWords, panelGate, type Dirty } from "./lib/panel_gate";
 
 const rootEl = document.getElementById("embed");
@@ -146,6 +147,87 @@ function narrowingConflict(form: HTMLFormElement): string {
   return "";
 }
 
+// guardAnswers keeps a press from sending an answer that it was not aimed at (lib/aim.ts), and a choice from
+// dropping what is typed in the reply form. Each press not taken is told so.
+const EARLY = "Nothing sent. Tap again.";
+const SILENT = "Nothing sent. Tap again. If this happens again, reload the page.";
+const TYPED = "Nothing sent. Clear what you typed, or use Send answer.";
+const PAUSE_MS = 400;
+const LOOK_MS = 1000; // how long the frames above have to say where this one is
+
+function guardAnswers(root: HTMLElement, rest: number): void {
+  const note = document.getElementById("answer-note");
+  let quiet: ReturnType<typeof setTimeout> | undefined;
+  const say = (words: string): void => {
+    if (!note) return;
+    note.textContent = ""; // the same words again are news too
+    clearTimeout(quiet);
+    quiet = setTimeout(() => {
+      note.textContent = words;
+      quiet = setTimeout(() => { note.textContent = ""; }, 8000);
+    }, 20);
+  };
+  const aim = watchAim(root, () => root.querySelectorAll(".choices button, .compact-actions button"), PAUSE_MS);
+  aim.hold(rest);
+  // typed says whether the reply form holds something. It never reads a secret: an empty field shows its placeholder.
+  const typed = (): boolean => {
+    if (root.querySelector<HTMLTextAreaElement>("textarea[name=text]")?.value.trim()) return true;
+    return Array.from(root.querySelectorAll('[name^="secret:"]')).some((el) => !el.matches(":placeholder-shown"));
+  };
+  // A press can get here before the news that the card has just moved. So the frames above look once more before
+  // it is sent: what they say can only refuse it. Then the button is pressed as a key would. The tap was for what
+  // the panel held then, so anything filled in meanwhile drops it.
+  let waiting: { press: string; done: (looked: boolean) => void; drop: () => void } | null = null;
+  const look = (button: HTMLElement, began: number): void => {
+    const press = root.dataset.version + ":" + crypto.getRandomValues(new Uint32Array(4)).join("-");
+    const end = performance.now() + LOOK_MS;
+    const done = (looked: boolean): void => {
+      drop();
+      if (!looked || performance.now() >= end) say(SILENT);
+      else if (aim.early(began)) say(EARLY);
+      else button.click();
+    };
+    const silent = setTimeout(() => done(false), LOOK_MS);
+    const drop = (): void => {
+      clearTimeout(silent);
+      waiting = null;
+    };
+    waiting = { press, done, drop };
+    postToParent({ type: "intelligence:embed-check", press });
+  };
+  for (const type of ["input", "change"]) {
+    root.addEventListener(type, () => {
+      if (!waiting) return;
+      waiting.drop();
+      say(EARLY);
+    });
+  }
+  document.addEventListener("click", (ev) => {
+    const el = ev.target instanceof Element ? ev.target : null;
+    if (!el?.closest(".choices, .compact-actions")) return;
+    const began = aim.press(ev);
+    const button = el.closest<HTMLElement>("button[type=submit]");
+    const words = waiting ? "" : aim.early(began) ? EARLY : button?.closest(".choices") && typed() ? TYPED : "";
+    if (!waiting && !words && (!button || began === Infinity)) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    if (words) say(words);
+    else if (!waiting && button) look(button, began);
+  }, true);
+  // The card says when this frame moved, that it looked, and when it stopped a tap itself. None can send
+  // anything but a press that is waiting here.
+  window.addEventListener("message", (ev: MessageEvent) => {
+    if (ev.source !== window.parent) return;
+    const { type, press, hidden } = (ev.data ?? {}) as { type?: unknown; press?: unknown; hidden?: unknown };
+    if (type === "intelligence:embed-moved") {
+      aim.hold();
+      aim.watch(hidden !== true);
+    }
+    if (type === "intelligence:embed-checked" && waiting?.press === press) waiting?.done(true);
+    if (type === "intelligence:embed-early") say(EARLY);
+  });
+}
+
 // A Bots panel's form tokens last 15 minutes, so it loads again before then, unless it is in use.
 const RENEW_MS = 12 * 60 * 1000;
 
@@ -260,12 +342,14 @@ function init(): void {
   const due = (): boolean => expired || timed && (Date.now() - performance.timeOrigin >= RENEW_MS || performance.now() >= RENEW_MS);
   // A press begun before this layout settled must not decide a request.
   const changed = new URLSearchParams(window.location.search).has("changed");
+  const rest = changed ? 1500 : 400;
   let settling = true;
   setButtonsDisabled(true);
   window.setTimeout(() => {
     settling = false;
     if (!submitting && !due()) setButtonsDisabled(false);
-  }, changed ? 1500 : 400);
+  }, rest);
+  if (rootEl.dataset.signoffKind === "question") guardAnswers(rootEl, rest);
   let pressing = false;
   const interacting = (): boolean => pressing || !!document.activeElement?.matches("input:not([type=checkbox]),textarea,select");
   const activity = (): void => postToParent({
@@ -406,7 +490,7 @@ function init(): void {
   }
 
   // Accept ONLY these from the outer card: validated light/dark theme hints, and what turns this panel
-  // off or loads it again; never a decision.
+  // off or loads it again (and what guardAnswers hears); never a decision.
   window.addEventListener("message", (ev: MessageEvent) => {
     if (ev.source !== window.parent) return;
     const data = ev.data as Record<string, unknown> | null;

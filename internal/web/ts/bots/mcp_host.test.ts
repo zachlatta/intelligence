@@ -43,6 +43,110 @@ const sampleCard: BotStreamCard = {
   },
 };
 
+describe("a question's place on the screen", () => {
+  const show = (card = sampleCard) => {
+    env = installDom({ html: `<html><body><main></main></body></html>`, url: "https://intelligence.example.com/bots" });
+    const win = env.window as unknown as Window;
+    mounted = mountMCPAppCard(card, { window: win, document: env.window.document as unknown as Document });
+    env.window.document.querySelector("main")!.append(mounted.element as never);
+    const { posted, send } = makeFakeFrame(win, mounted.iframe);
+    let top = 0;
+    let reads = 0;
+    mounted.iframe.getBoundingClientRect = () => { reads++; return { left: 0, top, width: 300, height: 200 } as DOMRect; };
+    const say = (method: string, params: Record<string, unknown>): void => send({ jsonrpc: "2.0", method, params });
+    say("ui/notifications/initialized", {});
+    return {
+      posted, say, reads: () => reads, iframe: mounted.iframe,
+      watch: (on = true) => say("intelligence/watch-place", { on }),
+      set: (next: number) => { top = next; },
+      at: async (next: number) => { top = next; await frames(); },
+    };
+  };
+  const frames = (ms = 60): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const about = (posted: unknown[]): unknown[] => posted.filter((m) => /moved|checked/.test((m as { method?: string }).method ?? ""))
+    .map((m) => { const { method, params } = m as { method: string; params: unknown }; return [method.replace("intelligence/", ""), params]; });
+  const moved = (hidden = false): unknown => ["moved", { hidden }];
+
+  test("the card hears of each move, whatever caused it, while it asks to and is in view", async () => {
+    const { posted, watch, at, reads } = show();
+    await at(-10);
+    expect(about(posted)).toEqual([]); // no card asked yet
+    let seen: (on: boolean) => void = () => {};
+    let ended = 0;
+    globalThis.IntersectionObserver = class { // cleanup puts the real one back
+      constructor(cb: IntersectionObserverCallback) {
+        seen = (on) => cb([{ isIntersecting: on } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+      }
+      observe(): void {}
+      disconnect(): void { ended++; }
+    } as unknown as typeof IntersectionObserver;
+    watch();
+    await at(-10);
+    expect(about(posted)).toEqual([]);
+    await at(-50); // no scroll, no resize: a picture above it came
+    await at(0);
+    expect(about(posted)).toEqual([moved(), moved()]);
+    seen(false);
+    await at(-500);
+    expect(about(posted)).toHaveLength(2);
+    seen(true);
+    await frames();
+    expect(about(posted)).toHaveLength(3); // it came back elsewhere
+    expect(ended).toBe(0);
+    watch(false); // its panel is gone
+    expect(ended).toBe(1);
+    await frames();
+    const before = reads();
+    await at(-90);
+    expect(reads()).toBe(before);
+    expect(about(posted)).toHaveLength(3);
+  });
+
+  test("a hidden pane or page is not read, and coming back counts as a move", async () => {
+    const { posted, watch, at, iframe, reads } = show();
+    watch();
+    await at(0);
+    const main = document.querySelector("main")!;
+    const styled = window.getComputedStyle.bind(window);
+    window.getComputedStyle = ((el: Element) => (main.dataset.hidden && el === iframe ? { visibility: "hidden" } : styled(el))) as typeof window.getComputedStyle;
+    const hide: ((on: boolean) => void)[] = [
+      (on) => { if (on) main.dataset.hidden = "1"; else delete main.dataset.hidden; },
+      (on) => Object.defineProperty(document, "hidden", { configurable: true, get: () => on }),
+    ];
+    for (const set of hide) {
+      const told = about(posted).length;
+      set(true);
+      await frames();
+      expect(about(posted).slice(told)).toEqual([moved(true)]);
+      const before = reads();
+      await at(-40);
+      expect(reads()).toBe(before);
+      set(false);
+      await frames(320);
+      expect(about(posted).slice(told)).toEqual([moved(true), moved()]);
+    }
+  });
+
+  test("asked about a press, it reads the place at once and tells a move first", async () => {
+    const { posted, watch, set, say } = show();
+    const check = (press: string): void => say("intelligence/check-place", { press });
+    check("before"); // it watches nothing, so it cannot say
+    expect(about(posted)).toEqual([]);
+    watch();
+    check("one");
+    set(-50); // and no frame was drawn since
+    check("two");
+    expect(about(posted)).toEqual([["place-checked", { press: "one" }], moved(), ["place-checked", { press: "two" }]]);
+  });
+
+  test("another app's card is not watched", async () => {
+    const { posted, watch, at } = show({ ...sampleCard, server: "example" });
+    watch();
+    await at(-50);
+    expect(about(posted)).toEqual([]);
+  });
+});
+
 describe("mcp_host", () => {
   test("validates frame and open-link URLs strictly", () => {
     expect(isSafeAppFrameURL("/api/bots/mcp/resource?server=intelligence&uri=ui%3A%2F%2Fintelligence%2Freview")).toBe(true);

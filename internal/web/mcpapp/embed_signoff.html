@@ -32,6 +32,12 @@ label.check { display: flex; align-items: flex-start; gap: 6px; font-size: 12px;
 label.check input { width: auto; margin: 2px 0 0; }
 .choices { display: flex; flex-direction: column; gap: 6px; }
 .choices form { margin: 0; }
+/* A question's tap that was not taken is told so in a place that always has the room of the longest notice, so
+   nothing moves for it. A button that is off lets the tap through to what is under it, which says so. */
+.answer-note { display: grid; font-size: 12px; line-height: 18px; color: var(--i-warn); overflow-wrap: anywhere; }
+.answer-note > p, .answer-note::after { grid-area: 1 / 1; margin: 0; }
+.answer-note::after { content: attr(data-room); visibility: hidden; }
+[data-signoff-kind="question"] button:disabled { pointer-events: none; }
 .choices button { width: 100%; min-height: 44px; text-align: left; overflow-wrap: anywhere; white-space: normal; }
 @media (max-width: 420px) {
   .facts { grid-template-columns: 1fr; }
@@ -312,5 +318,6 @@ label.check input { width: auto; margin: 2px 0 0; }
       <button type="button" data-action="not-now">Not now</button>
       <button type="submit" class="primary" data-action="reply" {{.Button "reply"}}>Send answer</button>
     </div>
+    <div class="answer-note" data-room="Nothing sent. Tap again. If this happens again, reload the page."><p id="answer-note" role="status"></p></div>
   </form>
 {{end}}

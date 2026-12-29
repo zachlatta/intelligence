@@ -514,6 +514,15 @@ or a run's sign-off inline in the chat:
     (`panelControls`, `usePanelAction`), and the answer goes through the run page's reply: one `reply`
     event with `via` `bots_chat` and the session, no `signoff_approved`, and a `reply` row in
     `signoff_inline_attempts`. Requested secrets have the sign-off panel's masked fields.
+  - *A tap answers only what it was aimed at.* The buttons' place on the screen is read before
+    each frame is drawn (`lib/aim.ts`; the chat and the card tell the panel of moves it cannot see), while the panel
+    is there and shown. Before an answer that a pointer gave is sent the panel has them look once more. Without
+    their reply in a second it is not sent, and the card says to reload the page if that happens again. Anything filled
+    in meanwhile drops the tap, and stays. They can only refuse: the server's checks stand. A press
+    that began within 400 ms of a move, or was held during one, sends nothing, whatever moved them, and the card says
+    "Nothing sent. Tap again.", also to a screen reader. The keyboard, focus and typing do not wait. A choice tapped while words or a secret are typed sends
+    nothing, keeps them and says to clear them or use **Send answer**. In Bots
+    Enter sends nothing here either; Space on a button does.
   - *Elsewhere* a question has no `embedURL` and no box to send words to the chat: the card shows it with a link to the run's page. The
     server refuses to answer one through any link that is not a Bots session's, with or without the
     account password.

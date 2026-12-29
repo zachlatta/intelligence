@@ -17,6 +17,7 @@
 //   mountOutlinerCard, at the end, has its rules.
 
 import { fetchJSON } from "../api/client";
+import { watchPlace, type Place } from "../lib/aim";
 import type { BotStreamCard } from "../api/types.gen";
 
 export const MCP_APPS_PROTOCOL = "2026-01-26";
@@ -221,6 +222,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   let ready = false;
   let version: string | undefined; // of the request, as the page lists it
   let gone = false;
+  let place: Place | undefined; // of a question on the screen, while its card asks for it
 
   const postToApp = (msg: Obj): void => {
     if (destroyed) return;
@@ -292,6 +294,18 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
         if (gone) tellGone();
         return;
       }
+      // A question's panel cannot see where it is. It is told of each move, and before it sends an answer that a
+      // press gave it asks for one more look: the news of a move, if there is one, goes before the reply.
+      case "intelligence/watch-place":
+        place?.stop();
+        place = firstParty && params.on === true
+          ? watchPlace(iframe, (hidden) => postToApp({ jsonrpc: "2.0", method: "intelligence/moved", params: { hidden } })) : undefined;
+        return;
+      case "intelligence/check-place":
+        if (!place) return;
+        place.look();
+        postToApp({ jsonrpc: "2.0", method: "intelligence/place-checked", params: { press: params.press } });
+        return;
       case "ui/notifications/size-changed":
       case "ui/size-changed": {
         const h = Number(params.height);
@@ -478,6 +492,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
       if (destroyed) return;
       postToApp({ jsonrpc: "2.0", method: "ui/resource-teardown", params: {} });
       destroyed = true;
+      place?.stop();
       win.removeEventListener("message", onMessage);
       win.removeEventListener("focus", checkExpiry);
       if (timer !== undefined) win.clearTimeout(timer);
