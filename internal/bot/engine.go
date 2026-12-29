@@ -401,6 +401,7 @@ type Engine struct {
 
 	missingMu sync.Mutex
 	missing   map[string]missingAgent // by turn id (missingFor)
+	reported  map[string]reportsInRow // by turn id (reportedSince)
 }
 
 // Subscriber wakes a channel after each change to a topic (fleet.Changes).
@@ -1033,14 +1034,16 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		var prevAgent, prevHost, prevProvider, prevModel, prevRulesHash, prevOwnerRulesHash, prevAgentStatus string
 		var prevBeganAt, prevLastAt time.Time
 		var prevSeen *int64
+		var prevStopped bool // its last turn ended by stopping it (finished.go): the stop could reach the next turn's work
 		var prevBaseJSON, prevWroteJSON, prevEndJSON []byte
 		warm := `SELECT t.agent_id, t.host, t.provider, t.model, t.prompt_rules_hash, t.owner_rules_hash, t.base_files, t.written_files,
 				coalesce(t.end_files, 'null'::jsonb), coalesce(a.status, ''), coalesce(t.finished_at, t.created_at), coalesce(t.started_at, t.created_at),
-				coalesce(t.note_from_id, t.main_seen_id)
+				coalesce(t.note_from_id, t.main_seen_id), EXISTS (SELECT 1 FROM commands c WHERE c.host = t.host AND c.kind = 'cancel_agent'
+					AND c.args->>'agentId' = t.agent_id AND c.created_at = t.finished_at)
 			FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 			WHERE t.id = (SELECT p.id FROM bot_turns p WHERE p.bot_id = $1 AND ` + b.sessionOf(lane) + ` AND p.agent_id <> '' AND p.status = 'succeeded'
 				AND NOT p.isolated_session AND p.runtime = $2 ORDER BY p.finished_at DESC LIMIT 1)`
-		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevOwnerRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON, &prevAgentStatus, &prevLastAt, &prevBeganAt, &prevSeen)
+		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevOwnerRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON, &prevAgentStatus, &prevLastAt, &prevBeganAt, &prevSeen, &prevStopped)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
@@ -1052,7 +1055,7 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		// fresh session instead of growing one endless session.
 		routineClosed := t.Kind != "message" && t.Kind != "goal" && prevAgentStatus == "closed"
 		// Whether the turn may continue prevAgent, if its host, provider and model stay the same.
-		mayContinue := !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && !routineClosed
+		mayContinue := !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && !routineClosed && !prevStopped
 		// A warm agent whose context has grown large is left here, between turns (rotate.go). The new
 		// session is told what it did, whatever the turn's kind, and does not keep to its model.
 		var tooLarge, replaced, replacedHost string
@@ -1341,6 +1344,8 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 				}
 			case routineClosed:
 				breakReason = "agent_closed"
+			case prevStopped:
+				breakReason = "agent_stopped"
 			case prevRulesHash == "":
 				breakReason = "rules_untracked"
 			case !rulesMatch:
@@ -1748,7 +1753,7 @@ func (e *Engine) reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	e.forgetMissing(list)
+	e.forgetEnded(list)
 	now := e.Store.now()
 	var errs []error
 	for _, x := range list {
@@ -1798,6 +1803,11 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 		})
 	}
 	missing := e.missingFor(x, now)
+	if over, err := e.finishedNow(ctx, e.Store.DB, x, now); err != nil {
+		return err
+	} else if over { // also at its limit: what it did is whole
+		return e.finalize(ctx, x.account, x.id)
+	}
 	switch {
 	case e.late(x, now):
 		return fail(timedOutAfter(e.limit(x)))
@@ -1951,7 +1961,11 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 			return nil, err
 		}
 		missing := e.missingFor(x, now)
-		if x.agentKnown && !x.over(e.settle(), now) || !x.agentKnown && missing < agentGoneGrace {
+		left, err := e.finishedNow(ctx, tx, x, now) // its agent still runs, and is stopped
+		if err != nil {
+			return nil, err
+		}
+		if x.agentKnown && !left && !x.over(e.settle(), now) || !x.agentKnown && missing < agentGoneGrace {
 			return nil, nil // it moved since it was read: the next pass sees how
 		}
 		_, again, err := secondFinalTx(ctx, tx, t)
@@ -1980,7 +1994,7 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 		}
 		outcome := t.Outcome
 		if needsFinalCheck(t) {
-			o, provErr, err := takeFinalAnswer(ctx, tx, account, t, x.whole(), now)
+			o, provErr, err := takeFinalAnswer(ctx, tx, account, t, x.whole() || left, now)
 			if err != nil {
 				return nil, err
 			}
@@ -1999,6 +2013,11 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'succeeded', outcome = $2, finished_at = $3 WHERE id = $1`, t.ID, outcome, now); err != nil {
 			return nil, err
+		}
+		if left {
+			if err := stopAgent(ctx, tx, t, now); err != nil {
+				return nil, err
+			}
 		}
 		if err := turnSucceededTx(ctx, tx, t, now); err != nil {
 			return nil, err

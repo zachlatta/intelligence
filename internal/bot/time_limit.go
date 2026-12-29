@@ -123,6 +123,10 @@ func (e *Engine) wrapUp(ctx context.Context, x running, now time.Time) error {
 		if err != nil || !ok || !e.wrapUpDue(y, now) {
 			return nil, err // it moved since it was read
 		}
+		// A last word to an agent that is done would keep its turn open: it is left its finishedQuiet first, which waits for its host.
+		if quiet, done, err := e.looksFinished(ctx, tx, y, now); err != nil || done && quiet < finishedQuiet {
+			return nil, err
+		}
 		b, err := loadBotAny(ctx, tx, x.account, t.BotID)
 		if err != nil {
 			return nil, err

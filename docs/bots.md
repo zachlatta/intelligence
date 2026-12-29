@@ -1133,7 +1133,8 @@ turn settling asks for the next as soon as it is due:
   says so with the last batch it sends, or with an empty one (`transcripts.whole_at`, the `agents.updated_at` it was
   read at). Without that word for the idle the turn ends on (a host with an older client never gives it) the turn waits for it,
   for at most 30 seconds. An agent's error waits for it in the same way. A status that never catches up, or has no time, is believed once the host has still
-  reported it 2 minutes after the turn's last news, so such a turn ends within about 3 minutes. Unless
+  reported it 2 minutes after the turn's last news, so such a turn ends within about 3 minutes; after 5 seconds when all that is newer than
+  the idle is tool calls that failed or were canceled at most a quarter of a second later, which is how stopping an agent dates them. Unless
   the turn kept quiet (`no_change`), its final `assistant_message` written **after** its last
   `intelligence bot reply` call (in transcript order, never host-vs-server clocks) is posted to the
   thread as its reply (outcome `replied`), even when the turn already posted an earlier reply —
@@ -1188,6 +1189,15 @@ turn settling asks for the next as soon as it is due:
   and routines that are not isolated stay, as their next turn goes on with them, until one is left for its size (Large sessions). What became of each:
   `SELECT created_at, status, error, result->>'notArchived' AS why FROM commands WHERE kind = 'park_agents' AND args ? 'doneAt'
   ORDER BY created_at DESC`.
+- **An agent that finished, but still runs** (`internal/bot/finished.go`). A command that never ends keeps its agent `running`, also when the
+  agent went on without it and is done. Such a turn ends after 5 quiet minutes as any other does: its answer is posted, its files are saved, then its goal's
+  next round can start; and its agent is stopped, so the lane's next turn starts a new session (`session_break_reason` `agent_stopped`). All of this must
+  hold: the turn replied, notified or kept quiet (a goal's round: recorded its checkpoint); the agent's last word is the newest entry of a
+  transcript with no part missing, no older than the agent's status, and does not say that it waits, comes back or goes on; no tool call is open, but for one that the agent
+  went on without (it thought or spoke after it, and then finished other work); it left nothing running in the background; no
+  message is on its way to it; and its host, with its Paseo daemon and the agent, reported all the while: after more than a minute without a report, a time without its
+  daemon, or a restart of the server, the 5 minutes start again (`reportedSince`). In any doubt the turn goes on to its limit. It is not told to wrap up
+  until those 5 minutes are over, as a message would keep it open.
 - **How long a turn may run** (`internal/bot/time_limit.go`). A chat's messages wait behind its running
   turn, so a chat, routine or topic turn is stopped at 20 minutes (`timed_out`), and the owner gets
   one `bot_alert` that says so (or its routine's pause, when that is what it led to; or nothing more, when

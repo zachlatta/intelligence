@@ -20,6 +20,9 @@ const (
 	lateGrace  = 30 * time.Second       // how long an idle agent's turn waits for its transcript to be whole
 	doneGrace  = 5 * time.Second        // the same for a turn that ended itself (`intelligence bot done`), unless its last text began within idleGap of the idle
 	staleGrace = 2 * time.Minute        // a status the host still reports this long after the turn's last news is believed, however old
+
+	sameStop     = 250 * time.Millisecond // an idle this much older than the calls that were cut is of the same stop
+	sameStopSeen = 5 * time.Second        // how long after those calls came the host must still report it
 )
 
 // running is a running turn as the reconciler sees it, with its agent.
@@ -32,6 +35,7 @@ type running struct {
 
 	updatedAt, lastAt      *time.Time // the host's clock: when the agent's status last changed, and the turn's newest entry
 	reportedAt, receivedAt *time.Time // the server's: when the host's last report, and that entry, came
+	cutLast                bool       // all that is newer than the agent's status is tool calls that failed or were canceled
 	heard                  bool       // every message delivered to the agent for the turn is in its transcript
 	wholeAt                *time.Time // the host's clock: the status its host had read all of the transcript at (transcripts.whole_at)
 	kind                   string
@@ -56,12 +60,13 @@ func runningTurns(ctx context.Context, q interface {
 						AND c.status = 'succeeded' AND c.args->>'agentId' = t.agent_id AND c.args->>'behavior' = 'steer') sent
 				WHERE NOT EXISTS (SELECT 1 FROM transcript_entries u WHERE u.host = t.host AND u.agent_id = t.agent_id AND u.kind = 'user_message'
 					AND u.item->>'clientMessageId' = sent.id::text)),
-			tr.whole_at, h.disconnected_since,
+			tr.whole_at, h.disconnected_since, coalesce(x.cut, false),
 			t.kind, t.goal_id IS NOT NULL, coalesce(t.turn_limit_minutes, CASE WHEN t.kind NOT IN ('goal', 'reflect') AND t.goal_id IS NULL THEN b.turn_limit_minutes END, 0), t.wrap_up_tried_at, t.wrap_up_at
 		FROM bot_turns t JOIN bots b ON b.id = t.bot_id LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id LEFT JOIN hosts h ON h.name = t.host
 		LEFT JOIN transcripts tr ON tr.host = t.host AND tr.agent_id = t.agent_id
 		LEFT JOIN LATERAL (SELECT max(e.at) AS at, max(e.received_at) AS received_at,
-				bool_or(e.kind = 'assistant_message' AND e.text <> '') AS answered
+				bool_or(e.kind = 'assistant_message' AND e.text <> '') AS answered,
+				bool_and(e.kind = 'tool_call' AND e.status IN ('failed', 'canceled', 'cancelled')) FILTER (WHERE e.at > a.updated_at) AS cut
 			FROM transcript_entries e WHERE e.host = t.host AND e.agent_id = t.agent_id AND e.seq_start > t.transcript_seq) x ON true
 		WHERE t.status = 'running' AND ($1 = '' OR t.id = nullif($1, '')::uuid) ORDER BY t.created_at LIMIT 500`, id)
 	if err != nil {
@@ -70,7 +75,7 @@ func runningTurns(ctx context.Context, q interface {
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (running, error) {
 		var x running
 		return x, r.Scan(&x.id, &x.account, &x.host, &x.agentID, &x.runtime, &x.outcome, &x.agentStatus, &x.agentKnown, &x.since, &x.idleSince, &x.replied, &x.answered, &x.steerPending, &x.steeredAt,
-			&x.updatedAt, &x.lastAt, &x.reportedAt, &x.receivedAt, &x.heard, &x.wholeAt, &x.hostAwaySince,
+			&x.updatedAt, &x.lastAt, &x.reportedAt, &x.receivedAt, &x.heard, &x.wholeAt, &x.hostAwaySince, &x.cutLast,
 			&x.kind, &x.ofGoal, &x.limitMinutes, &x.wrapUpTried, &x.wrapUpAt)
 	})
 }
@@ -117,13 +122,13 @@ func (e *Engine) missingFor(x running, now time.Time) time.Duration {
 	return now.Sub(m.since)
 }
 
-// forgetMissing drops the counts of the turns that run no more.
-func (e *Engine) forgetMissing(list []running) {
+// forgetEnded drops what the engine keeps of the turns that run no more.
+func (e *Engine) forgetEnded(list []running) {
 	e.missingMu.Lock()
 	defer e.missingMu.Unlock()
-	maps.DeleteFunc(e.missing, func(id string, _ missingAgent) bool {
-		return !slices.ContainsFunc(list, func(x running) bool { return x.id == id })
-	})
+	ended := func(id string) bool { return !slices.ContainsFunc(list, func(x running) bool { return x.id == id }) }
+	maps.DeleteFunc(e.missing, func(id string, _ missingAgent) bool { return ended(id) })
+	maps.DeleteFunc(e.reported, func(id string, _ reportsInRow) bool { return ended(id) })
 }
 
 // evidence: the turn has answered, replied or kept quiet.
@@ -156,7 +161,8 @@ func latest(at time.Time, ts ...*time.Time) time.Time {
 // stale reports whether the status of x's agent, unless it works, is from before what the turn has had
 // since: its newest entry, or a message its transcript does not show yet. An idle that cannot be dated
 // is as stale. It is believed all the same once the host goes on reporting it staleGrace after the turn's
-// last news, so no turn waits on a status that never catches up.
+// last news, so no turn waits on a status that never catches up; and after sameStopSeen when only calls that were cut are
+// newer, by no more than sameStop: stopping an agent dates its idle just before the commands it cut.
 func (x running) stale() bool {
 	switch x.agentStatus {
 	case "idle", "error", "closed":
@@ -165,7 +171,11 @@ func (x running) stale() bool {
 	}
 	dated := x.updatedAt != nil && x.lastAt != nil
 	old := !x.heard || dated && x.updatedAt.Before(*x.lastAt) || !dated && x.agentStatus == "idle"
-	return old && (x.reportedAt == nil || x.reportedAt.Sub(latest(x.since, x.steeredAt, x.receivedAt)) < staleGrace)
+	grace := staleGrace
+	if x.agentStatus == "idle" && x.heard && dated && x.cutLast && x.lastAt.Sub(*x.updatedAt) <= sameStop {
+		grace = sameStopSeen
+	}
+	return old && (x.reportedAt == nil || x.reportedAt.Sub(latest(x.since, x.steeredAt, x.receivedAt)) < grace)
 }
 
 // isWhole reports whether a turn's transcript, whose newest entry began at last, has all its agent wrote: its
