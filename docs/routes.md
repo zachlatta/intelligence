@@ -312,6 +312,10 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
 - `POST /api/hosts/{host}/archived` `{"archived": true|false}`: archives an old host, or brings it
   back (204; 409 while it has active runs; Archived hosts, above). A browser session or a host key
   of the same account.
+- `POST /api/hosts/{host}/runtime` `{"runtime": "paseo"|"container"|"both"}`: sets which runtimes
+  the host accepts (204, 400 for an invalid runtime, 404 for an unknown host). Owner session only.
+  Changes are audited as `host.update`. This complements the automatic `HOST_RUNNER=on` sync
+  described in [Host capacity](hosts-and-scheduling.md#host-capacity).
 
 Writes from a browser (everything but the host's own enrollment calls) must come from this
 origin (another site's request is refused with 403), and those with a body must send JSON (else
