@@ -88,8 +88,7 @@ LEFT JOIN workflows w ON w.id = p.workflow_id
 LEFT JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
 LEFT JOIN bots b ON b.id = p.bot_id;
 
--- needs_you_candidates, as 20261227T2119_one_question has it, with the new permissions in words. needs_you, which
--- leaves out what waits on a bot, reads it as before.
+-- Keep the failed request cards from 20261229T1107 and add the two new permission labels.
 CREATE OR REPLACE VIEW public.needs_you_candidates WITH (security_invoker = true) AS
 SELECT x.kind, x.id, x.account_id, x.bot_id, x.thread_id, x.asker, x.title, x.detail, x.action, x.revision, x.asked_at,
        -- one that a bot asks about now is no old one
@@ -368,12 +367,15 @@ FROM (
     JOIN LATERAL (
         SELECT u.id, u.body FROM bot_messages u
         WHERE u.turn_id = t.id AND u.role = 'user' AND u.origin_class = 'owner'
+          AND NOT EXISTS (SELECT 1 FROM bot_requests q WHERE q.asked_message_id=u.id AND q.ended_at IS NOT NULL)
         ORDER BY u.id DESC LIMIT 1
     ) m ON true
     WHERE t.kind = 'message' AND t.status = 'failed' AND t.dismissed_at IS NULL AND b.deleted_at IS NULL AND th.archived_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM bot_messages a WHERE a.role = 'bot' AND NOT a.ack AND a.id > m.id AND a.turn_id IN (t.id, t.retry_of_turn_id))
       AND NOT EXISTS (SELECT 1 FROM bot_messages l LEFT JOIN bot_turns n ON n.id = l.turn_id
-                      WHERE l.bot_id = t.bot_id AND l.id > m.id AND (l.thread_id = t.thread_id OR l.created_at > coalesce(t.finished_at, t.created_at)) AND l.role = 'user' AND l.origin_class = 'owner' AND n.status IS DISTINCT FROM 'canceled')
+                      WHERE l.bot_id = t.bot_id AND l.id > m.id AND (l.thread_id = t.thread_id OR l.created_at > coalesce(t.finished_at, t.created_at)) AND l.role = 'user' AND l.origin_class = 'owner' AND n.status IS DISTINCT FROM 'canceled'
+                        -- Only the owner's Never mind withdraws a later message.
+                        AND NOT EXISTS (SELECT 1 FROM bot_requests q WHERE q.asked_message_id=l.id AND q.ended_by_kind='owner'))
     UNION ALL
     SELECT 'topic',
            t.id,

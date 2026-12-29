@@ -413,6 +413,9 @@ func (e *Engine) preapprovalTx(ctx context.Context, tx pgx.Tx, t AgentToken, p p
 		return grant, nil
 	}
 
+	if err := checkSetupProposalTx(ctx, tx, t.Account, p.workflowID()); err != nil {
+		return "", err
+	}
 	var was, will *WorkflowState
 	if err := errors.Join(json.Unmarshal(p.before, &was), json.Unmarshal(p.proposed, &will)); err != nil {
 		return "", err

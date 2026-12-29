@@ -2232,7 +2232,9 @@ an agent does in work under way is no such change: *Not proposals*, below.
   workflow fixed to that repository. Both are asked for and granted by name, only for a `repo`,
   `workflow` or `workflows` scope (400 otherwise), and a bot's session may hold them. `proposal-approve` never
   covers an agent's own proposal. A session never covers a change to a bot.
-- *Never pre-approved, whatever the grant.* Secret slots; a host the agent picks; an automatic trigger; new or changed `secrets` or
+- *Never pre-approved, whatever the grant.* Only the owner can approve proposals to run or change
+  the built-in repository setup workflow or its variants. Secret grants still require the owner's separate review.
+  Other exclusions include secret slots, a host the agent picks, an automatic trigger, new or changed `secrets` or
   `pdw`, project, host or runtime; a changed sign-off policy or sign-off step, or steps added, dropped or moved before the
   last one; a workflow with model variants outside the scope; About you and emergency notices of a bot. No proposal
   makes, changes or approves a token, so no grant can widen itself or make another.

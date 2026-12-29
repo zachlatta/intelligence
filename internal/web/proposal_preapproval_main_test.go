@@ -11,6 +11,53 @@ import (
 // Tests that a pre-approved proposal keeps the rules of the direct use of its grant: who uses a token says so, one
 // request starts one run, and a launch goes only where its repositories allow. Every name here is invented.
 
+func TestRepositorySetupProposalSkipsReviewer(t *testing.T) {
+	t.Parallel()
+	r := newPostRig(t)
+	turn := r.reviewer(r.bot, `"scope":"workflow","scopeValue":"`+r.wf+`"`)
+	needsExec(t, r.d, `UPDATE workflows SET builtin = 'repository_setup' WHERE id = $1`, r.wf)
+	id := r.fileRun(nil)
+	r.routed(id, "")
+	r.proposalAction(turn, id, "approve", `{"revision":1}`, http.StatusForbidden)
+}
+
+func TestPreapprovalLeavesRepositorySetupToOwner(t *testing.T) {
+	t.Parallel()
+	access := &fakeGitHubAccess{}
+	g := newV2RigWith(t, nil, func(c *Config) { c.SeedWorkflows, c.GitHubAccess = true, access })
+	g.workflow("Other", v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick."}))
+	setup := setupWorkflow(t, g)
+	needsExec(t, g.d, `UPDATE workflows SET name = 'Prepare a repo' WHERE id = $1`, setup)
+	body := proposalJSON(t, map[string]any{"name": "Setup variant", "definition": workflow.RepositorySetup, "variantOf": setup})
+	rec := call(t, g.h, http.MethodPost, "/api/workflows", body, sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("variant: %d %s", rec.Code, rec.Body)
+	}
+	var variant struct{ ID string }
+	decodeBotBody(t, rec.Body.Bytes(), &variant)
+	_, token := issueAgentToken(t, g.h, g.key, proposalJSON(t, map[string]any{
+		"scope": "workflows", "workflows": []string{setup, variant.ID},
+		"actions": []string{"proposal-auto-approve", "proposal-auto-approve-privileged"}, "ttl": "1h",
+	}))
+	hdr := withPreapproval(g.key, token, "")
+	for _, id := range []string{setup, variant.ID} {
+		run := map[string]any{"operation": "run", "workflowId": id, "summary": "Prepare", "input": "Prepare", "repo": demoRepo}
+		out, raw := proposeWith(t, g.h, proposalJSON(t, run), hdr, http.StatusCreated)
+		if out.Status != "pending" || !strings.Contains(out.AutoApprovalNote, "owner") {
+			t.Fatalf("setup proposal = %s", raw)
+		}
+		run["autoApprove"] = true
+		proposeWith(t, g.h, proposalJSON(t, run), hdr, http.StatusForbidden)
+	}
+	change := map[string]any{"operation": "update", "workflowId": setup, "baseVersion": 1, "summary": "Rename", "autoApprove": true,
+		"workflow": map[string]any{"name": "New name", "definition": workflow.RepositorySetup}}
+	proposeWith(t, g.h, proposalJSON(t, change), hdr, http.StatusForbidden)
+	if access.calls() != 0 || countRows(t, g.d, `SELECT count(*) FROM workflow_runs`) != 0 ||
+		countRows(t, g.d, `SELECT count(*) FROM workflow_proposals`) != 2 {
+		t.Fatal("only the two pending proposals should remain, without a GitHub check or a run")
+	}
+}
+
 // A token shown by nobody, or by a name Intelligence does not take, files nothing and starts nothing, claimed or not,
 // and the refusal is in the token's log.
 func TestPreapprovalSaysWhoUsesTheToken(t *testing.T) {

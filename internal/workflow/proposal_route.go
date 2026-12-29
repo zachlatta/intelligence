@@ -30,6 +30,19 @@ func checkProposalGrant(cur AgentToken, now time.Time) error {
 	return nil
 }
 
+// Only the owner decides proposals for the built-in setup workflow and its variants.
+// Check the stored identity even if the owner has renamed or edited the workflow.
+func checkSetupProposalTx(ctx context.Context, tx pgx.Tx, account int64, workflowID string) error {
+	setup, err := isRepositorySetup(ctx, tx, account, workflowID)
+	if err != nil {
+		return err
+	}
+	if setup {
+		return forbidden("only the owner can approve a repository setup proposal")
+	}
+	return nil
+}
+
 func (p proposalApproval) checkTx(ctx context.Context, tx pgx.Tx, cur AgentToken, who approver, now time.Time) error {
 	if err := checkProposalGrant(cur, now); err != nil {
 		return err
@@ -61,7 +74,10 @@ func (p proposalApproval) checkTx(ctx context.Context, tx pgx.Tx, cur AgentToken
 		return forbidden("only the owner approves a change to a schedule, in Intelligence")
 	}
 
-	return who.checkKnown(p.by)
+	if err := who.checkKnown(p.by); err != nil {
+		return err
+	}
+	return checkSetupProposalTx(ctx, tx, cur.Account, p.workflow)
 }
 
 // Only the words on the card are evidence here. Instructions often mention
