@@ -6,7 +6,8 @@ env:
 setup:
   - mkdir -p /work/tmp
   - go mod download
-  - make node_modules/.installed
+  - go -C tools mod download
+  - make build-web
 
 check:
   # The check lacks the runner variables that normally put test locks in TMPDIR.
