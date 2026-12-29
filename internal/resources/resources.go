@@ -34,6 +34,7 @@ type Sample struct {
 	DiskBusyPct   *float64     //
 	Filesystems   []Filesystem // each local filesystem's space, read once a minute (nil between)
 	PSICPUSome    *float64     // pressure: % of the last 10s some tasks waited for CPU
+	PSICPUTotal   *uint64      // the kernel's count of that time since boot, in microseconds
 	PSIMemSome    *float64
 	PSIMemFull    *float64
 	PSIIOSome     *float64
@@ -70,8 +71,9 @@ type Minute struct {
 	DiskWriteBpsMax  *float64     `json:"diskWriteBpsMax,omitempty"`
 	DiskBusyAvgPct   *float64     `json:"diskBusyAvgPct,omitempty"`
 	DiskBusyMaxPct   *float64     `json:"diskBusyMaxPct,omitempty"`
-	Filesystems      []Filesystem `json:"filesystems,omitempty"` // the minute's newest reading
-	PSICPUSome       *float64     `json:"psiCpuSome,omitempty"`  // the most of the minute's 10-second averages
+	Filesystems      []Filesystem `json:"filesystems,omitempty"`   // the minute's newest reading
+	PSICPUSome       *float64     `json:"psiCpuSome,omitempty"`    // the most of the minute's 10-second averages
+	PSICPUSomeAvg    *float64     `json:"psiCpuSomeAvg,omitempty"` // over the whole minute (averagePressure)
 	PSIMemSome       *float64     `json:"psiMemSome,omitempty"`
 	PSIMemFull       *float64     `json:"psiMemFull,omitempty"`
 	PSIIOSome        *float64     `json:"psiIoSome,omitempty"`
@@ -129,10 +131,51 @@ func aggregate(m time.Time, samples []Sample, before Sample) Minute {
 	}
 	out.CPUAvgPct, out.CPUStealAvgPct = cpu.avg(), cpuSteal.avg()
 	out.DiskReadBps, out.DiskWriteBps, out.DiskIOPS, out.DiskBusyAvgPct = read.avg(), write.avg(), iops.avg(), busy.avg()
+	out.PSICPUSomeAvg = averagePressure(m, before, samples)
 	last := samples[len(samples)-1]
 	out.OOMKills = counterChange(before.OOMKills, samples[0].OOMKills, last.OOMKills)
 	out.PaseoOOMKills = counterChange(before.PaseoOOMKills, samples[0].PaseoOOMKills, last.PaseoOOMKills)
 	return out
+}
+
+const (
+	// pressureSlack is how far from the minute's start and end the readings of the kernel's counter may
+	// be and still give the minute's average: samples come every few seconds, later after a slow send.
+	pressureSlack = 30 * time.Second
+	// pressureMaxPct is the most the counter's change may come to and count as 100%. The kernel brings
+	// the counter up to date every two seconds, so two readings may be off by that much.
+	pressureMaxPct = 110
+)
+
+// averagePressure is the share of the minute starting at m, in %, in which some tasks waited for a CPU:
+// how much the kernel's counter rose from before, the last sample of the minute before, to the minute's
+// last reading of it, over the time between the two. It is nil, never 0, when that is not known: no
+// counter, no reading near the minute's start or end, or a counter that began again.
+func averagePressure(m time.Time, before Sample, samples []Sample) *float64 {
+	near := func(at, to time.Time) bool { return at.Sub(to).Abs() <= pressureSlack }
+	if before.PSICPUTotal == nil || !near(before.At, m) {
+		return nil
+	}
+	last := before
+	for _, s := range samples {
+		if s.PSICPUTotal == nil {
+			continue
+		}
+		if *s.PSICPUTotal < *last.PSICPUTotal {
+			return nil
+		}
+		last = s
+	}
+	elapsed := last.At.Sub(before.At)
+	if elapsed <= 0 || !near(last.At, m.Add(time.Minute)) {
+		return nil
+	}
+	pct := 100 * float64(*last.PSICPUTotal-*before.PSICPUTotal) / (elapsed.Seconds() * 1e6)
+	if pct > pressureMaxPct {
+		return nil
+	}
+	pct = min(pct, 100)
+	return &pct
 }
 
 // mean averages the values that are known.
@@ -273,8 +316,9 @@ func parseMeminfo(text string) (meminfo, error) {
 	return m, nil
 }
 
-// parsePressure reads a /proc/pressure file: the "some" and "full" 10-second averages.
-func parsePressure(text string) (some float64, full *float64, err error) {
+// parsePressure reads a /proc/pressure file: the "some" and "full" 10-second averages, and the "some"
+// line's count of microseconds since boot (nil when it is missing or no number).
+func parsePressure(text string) (some float64, full *float64, total *uint64, err error) {
 	found := false
 	for _, line := range strings.Split(text, "\n") {
 		f := strings.Fields(line)
@@ -283,19 +327,26 @@ func parsePressure(text string) (some float64, full *float64, err error) {
 		}
 		v, err := strconv.ParseFloat(strings.TrimPrefix(f[1], "avg10="), 64)
 		if err != nil {
-			return 0, nil, errFormat
+			return 0, nil, nil, errFormat
 		}
 		switch f[0] {
 		case "some":
 			some, found = v, true
+			for _, field := range f[2:] {
+				if text, ok := strings.CutPrefix(field, "total="); ok {
+					if n, err := strconv.ParseUint(text, 10, 64); err == nil {
+						total = &n
+					}
+				}
+			}
 		case "full":
 			full = &v
 		}
 	}
 	if !found {
-		return 0, nil, errFormat
+		return 0, nil, nil, errFormat
 	}
-	return some, full, nil
+	return some, full, total, nil
 }
 
 // parseKeyed finds "key value" in a file of such lines (/proc/vmstat, memory.events).

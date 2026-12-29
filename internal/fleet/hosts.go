@@ -20,9 +20,9 @@ func (r *Registry) RecordHost(ctx context.Context, host string, rep resources.Re
 			b.Queue(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, cpu_max_pct, cpu_steal_avg_pct, cpu_steal_max_pct, load1, load5, load15,
 				mem_total, mem_available_min, swap_total, swap_used_max, disk_total, disk_available_min,
 				psi_cpu_some, psi_mem_some, psi_mem_full, psi_io_some, psi_io_full, oom_kills, paseo_mem_max, paseo_mem_peak, paseo_oom_kills,
-				disk_read_bps, disk_write_bps, disk_iops, disk_read_bps_max, disk_write_bps_max, disk_busy_avg_pct, disk_busy_max_pct)
+				disk_read_bps, disk_write_bps, disk_iops, disk_read_bps_max, disk_write_bps_max, disk_busy_avg_pct, disk_busy_max_pct, psi_cpu_some_avg)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
-				$25, $26, $27, $28, $29, $30, $31, $32, $33)
+				$25, $26, $27, $28, $29, $30, $31, $32, $33, $34)
 				ON CONFLICT (host, minute) DO UPDATE SET samples = EXCLUDED.samples, cpus = EXCLUDED.cpus,
 				cpu_avg_pct = EXCLUDED.cpu_avg_pct, cpu_max_pct = EXCLUDED.cpu_max_pct,
 				cpu_steal_avg_pct = EXCLUDED.cpu_steal_avg_pct, cpu_steal_max_pct = EXCLUDED.cpu_steal_max_pct, load1 = EXCLUDED.load1,
@@ -35,12 +35,13 @@ func (r *Registry) RecordHost(ctx context.Context, host string, rep resources.Re
 				paseo_mem_peak = EXCLUDED.paseo_mem_peak, paseo_oom_kills = EXCLUDED.paseo_oom_kills,
 				disk_read_bps = EXCLUDED.disk_read_bps, disk_write_bps = EXCLUDED.disk_write_bps, disk_iops = EXCLUDED.disk_iops,
 				disk_read_bps_max = EXCLUDED.disk_read_bps_max, disk_write_bps_max = EXCLUDED.disk_write_bps_max,
-				disk_busy_avg_pct = EXCLUDED.disk_busy_avg_pct, disk_busy_max_pct = EXCLUDED.disk_busy_max_pct`,
+				disk_busy_avg_pct = EXCLUDED.disk_busy_avg_pct, disk_busy_max_pct = EXCLUDED.disk_busy_max_pct,
+				psi_cpu_some_avg = EXCLUDED.psi_cpu_some_avg`,
 				host, m.Minute, m.Samples, m.CPUs, m.CPUAvgPct, m.CPUMaxPct, m.CPUStealAvgPct, m.CPUStealMaxPct, m.Load1, m.Load5, m.Load15,
 				int64(m.MemTotal), int64(m.MemAvailableMin), int64(m.SwapTotal), int64(m.SwapUsedMax), int64(m.DiskTotal),
 				int64(m.DiskAvailableMin), m.PSICPUSome, m.PSIMemSome, m.PSIMemFull, m.PSIIOSome, m.PSIIOFull,
 				i64(m.OOMKills), i64(m.PaseoMemMax), i64(m.PaseoMemPeak), i64(m.PaseoOOMKills),
-				m.DiskReadBps, m.DiskWriteBps, m.DiskIOPS, m.DiskReadBpsMax, m.DiskWriteBpsMax, m.DiskBusyAvgPct, m.DiskBusyMaxPct)
+				m.DiskReadBps, m.DiskWriteBps, m.DiskIOPS, m.DiskReadBpsMax, m.DiskWriteBpsMax, m.DiskBusyAvgPct, m.DiskBusyMaxPct, m.PSICPUSomeAvg)
 			if m.Filesystems != nil && (newest == nil || m.Minute.After(newest.Minute)) {
 				newest = &rep.Minutes[i]
 			}

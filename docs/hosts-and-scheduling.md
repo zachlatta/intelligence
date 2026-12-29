@@ -293,7 +293,13 @@ Every host measures itself (`internal/resources`) and sends each finished minute
   share of time tasks waited for CPU, memory or I/O), the kernel's OOM kill count (`/proc/vmstat`)
   and the Paseo daemon's cgroup (all its agents: memory less page cache, its peak, its OOM kills). A
   minute keeps the average and peak CPU and steal (`cpu_steal_avg_pct`, `cpu_steal_max_pct`), the 1,
-  5 and 15-minute load, the least memory and disk available, the most pressure, and the kills. macOS
+  5 and 15-minute load, the least memory and disk available, the most pressure, and the kills. CPU pressure has both the
+  most of the minute's 10-second averages (`psi_cpu_some`, by which the queue decides) and the average
+  over the whole minute (`psi_cpu_some_avg`), from the change of the kernel's own count (`total`) since
+  the minute before. The average is normally the lower one; a stall in a calm minute's last seconds
+  may show in it first. It is NULL, never 0, when it is not known: a host client from before it, macOS,
+  a kernel without the count, the first minute after the client starts or the host sleeps, or a count
+  that began again. macOS
   hosts report CPU, load, memory, swap and disk (`sysctl`, `vm_stat`, `iostat`). A tool that does
   not finish in time, on a busy Mac, leaves its value out of that sample, and the minute's other
   samples still give it. A value no sample of the minute could read is stored as 0 (CPU use as null),

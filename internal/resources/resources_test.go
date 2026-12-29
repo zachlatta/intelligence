@@ -1,7 +1,9 @@
 package resources
 
 import (
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -72,13 +74,24 @@ func TestParseMeminfo(t *testing.T) {
 
 func TestParsePressure(t *testing.T) {
 	t.Parallel()
-	some, full, err := parsePressure("some avg10=1.50 avg60=0.40 avg300=0.10 total=123\nfull avg10=0.25 avg60=0.00 avg300=0.00 total=9\n")
-	if err != nil || some != 1.5 || full == nil || *full != 0.25 {
-		t.Errorf("pressure = %v %v %v", some, full, err)
+	some, full, total, err := parsePressure("some avg10=1.50 avg60=0.40 avg300=0.10 total=123\nfull avg10=0.25 avg60=0.00 avg300=0.00 total=9\n")
+	if err != nil || some != 1.5 || full == nil || *full != 0.25 || total == nil || *total != 123 {
+		t.Errorf("pressure = %v %v %v %v", some, full, total, err)
 	}
-	some, full, err = parsePressure("some avg10=3.00 avg60=0 avg300=0 total=1\n") // cpu has no full line on older kernels
-	if err != nil || some != 3 || full != nil {
-		t.Errorf("cpu pressure = %v %v %v", some, full, err)
+	some, full, total, err = parsePressure("some avg10=3.00 avg60=0 avg300=0 total=0\n") // cpu has no full line on older kernels
+	if err != nil || some != 3 || full != nil || total == nil || *total != 0 {
+		t.Errorf("cpu pressure = %v %v %v %v", some, full, total, err)
+	}
+	// a counter that is missing or unreadable is no value, and leaves the 10-second average as read
+	for _, line := range []string{
+		"some avg10=2.00 avg60=0 avg300=0", "some avg10=2.00", "some avg10=2.00 avg60=0 avg300=0 total=",
+		"some avg10=2.00 avg60=0 avg300=0 total=-5", "some avg10=2.00 avg60=0 avg300=0 total=1x",
+		"some avg10=2.00 avg60=0 avg300=0 total=18446744073709551616",
+		"some avg10=2.00 avg60=0 avg300=0\nfull avg10=0.00 avg60=0 avg300=0 total=7",
+	} {
+		if some, _, total, err := parsePressure(line + "\n"); err != nil || some != 2 || total != nil {
+			t.Errorf("%q = %v, total %v, %v", line, some, total, err)
+		}
 	}
 }
 
@@ -126,5 +139,78 @@ func TestMinuteAggregatesSamples(t *testing.T) {
 	// with no earlier sample, a counter's change counts from the minute's first sample
 	if m := aggregate(m0, samples, Sample{}); m.OOMKills == nil || *m.OOMKills != 2 {
 		t.Errorf("first minute's kills = %v", m.OOMKills)
+	}
+}
+
+// pressureAt is a sample at after into the minute with the kernel's count of stalled time at total.
+func pressureAt(after, total time.Duration) Sample {
+	us, most := uint64(total.Microseconds()), 50.0
+	return Sample{At: m0.Add(after), PSICPUSome: &most, PSICPUTotal: &us}
+}
+
+func TestMinuteAveragesCPUPressureFromTheKernelsCounter(t *testing.T) {
+	t.Parallel()
+	const s = time.Second
+	uncounted := func(after time.Duration) Sample { return Sample{At: m0.Add(after), PSICPUSome: new(float64)} }
+	before := pressureAt(-5*s, 100*s)
+	for _, c := range []struct {
+		name    string
+		before  Sample
+		samples []Sample
+		want    float64 // below 0: no value
+	}{
+		{"a quarter of the minute", before, []Sample{pressureAt(0, 103*s), pressureAt(55*s, 115*s)}, 25},
+		{"no stall at all is 0, not unknown", before, []Sample{pressureAt(0, 100*s), pressureAt(55*s, 100*s)}, 0},
+		{"stalled throughout", before, []Sample{pressureAt(55*s, 160*s)}, 100},
+		{"over 100 by the kernel's own lag", before, []Sample{pressureAt(55*s, 162*s)}, 100},
+		{"more stall than time", before, []Sample{pressureAt(55*s, 190*s)}, -1},
+		{"no sample before the minute", Sample{}, []Sample{pressureAt(0, 100*s), pressureAt(55*s, 115*s)}, -1},
+		{"the sample before has no counter", uncounted(-5 * s), []Sample{pressureAt(0, 100*s), pressureAt(55*s, 115*s)}, -1},
+		{"no sample has the counter", before, []Sample{uncounted(0), uncounted(55 * s)}, -1},
+		{"one in the middle lacks it", before, []Sample{pressureAt(0, 103*s), uncounted(30 * s), pressureAt(55*s, 115*s)}, 25},
+		{"the last lacks it", before, []Sample{pressureAt(0, 103*s), pressureAt(45*s, 110*s), uncounted(50 * s)}, 20},
+		{"only the first has it", before, []Sample{pressureAt(0, 103*s), uncounted(55 * s)}, -1},
+		{"the counter began again", before, []Sample{pressureAt(0, 1*s), pressureAt(55*s, 10*s)}, -1},
+		{"it began again and passed where it was", before, []Sample{pressureAt(0, 101*s), pressureAt(5*s, 1*s), pressureAt(55*s, 110*s)}, -1},
+		{"no time passed", pressureAt(0, 100*s), []Sample{pressureAt(0, 100*s)}, -1},
+		{"the clock went back", pressureAt(20*s, 100*s), []Sample{pressureAt(10*s, 101*s)}, -1},
+		{"the sample before is of long ago", pressureAt(-3600*s, 10*s), []Sample{pressureAt(0, 100*s), pressureAt(55*s, 115*s)}, -1},
+		{"sampling stopped early in the minute", before, []Sample{pressureAt(0, 103*s), pressureAt(20*s, 105*s)}, -1},
+		{"a send held the last sample back", before, []Sample{pressureAt(75*s, 140*s)}, 50},
+		{"a send held it back past the next minute", before, []Sample{pressureAt(200*s, 140*s)}, -1},
+	} {
+		m := aggregate(m0, c.samples, c.before)
+		switch got := m.PSICPUSomeAvg; {
+		case c.want < 0 && got != nil:
+			t.Errorf("%s: average %v, want no value", c.name, *got)
+		case c.want >= 0 && (got == nil || *got != c.want):
+			t.Errorf("%s: average %v, want %v", c.name, got, c.want)
+		}
+		if m.PSICPUSome == nil {
+			t.Errorf("%s: the most of the 10-second averages is gone", c.name)
+		}
+	}
+	if m := aggregate(m0, nil, before); m.PSICPUSomeAvg != nil {
+		t.Errorf("a minute without samples has average %v", *m.PSICPUSomeAvg)
+	}
+}
+
+func TestMinuteLeavesOutAnUnknownPressureAverage(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		avg  *float64
+		want string
+	}{"unknown": {nil, ""}, "no stall": {new(float64), `"psiCpuSomeAvg":0`}} {
+		b, err := json.Marshal(Minute{PSICPUSomeAvg: c.avg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if has := strings.Contains(string(b), "psiCpuSomeAvg"); has != (c.want != "") || !strings.Contains(string(b), c.want) {
+			t.Errorf("%s: %s", name, b)
+		}
+	}
+	var old Minute
+	if err := json.Unmarshal([]byte(`{"minute":"2026-11-08T12:00:00Z","samples":12,"psiCpuSome":31.5}`), &old); err != nil || old.PSICPUSomeAvg != nil || old.PSICPUSome == nil {
+		t.Errorf("an older host's minute = %+v, %v", old, err)
 	}
 }

@@ -1,7 +1,9 @@
 package resources
 
 import (
+	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,5 +96,57 @@ func TestPendingReportsMergeAndAreBounded(t *testing.T) {
 	r := p.report()
 	if len(r.Minutes) != maxPendingMinutes || !r.Minutes[0].Minute.Equal(m0.Add(10*time.Minute)) {
 		t.Errorf("kept %d minutes from %v", len(r.Minutes), r.Minutes[0].Minute)
+	}
+}
+
+func TestCollectorAveragesPressureAcrossMinutesAndAfterAReset(t *testing.T) {
+	t.Parallel()
+	const s = time.Second
+	proc := fakeProc(t)
+	c := &Collector{Reader: &Reader{Proc: proc, Home: t.TempDir()}}
+	minute := func(n int, totals ...int) *float64 {
+		t.Helper()
+		start := m0.Add(time.Duration(n) * time.Minute)
+		for i, total := range totals { // the last at 55 s
+			write(t, proc, "pressure/cpu", "some avg10=90.00 avg60=0 avg300=0 total="+itoa(total)+"\n")
+			c.addSample(c.Reader.Sample(start.Add(55*s - time.Duration(len(totals)-1-i)*5*s)))
+		}
+		return c.finish(start, nil, nil).Minutes[0].PSICPUSomeAvg
+	}
+	is := func(name string, got *float64, want float64) {
+		t.Helper()
+		if got == nil || *got != want {
+			t.Errorf("%s: %v, want %v", name, got, want)
+		}
+	}
+	if got := minute(0, 5_000_000, 9_000_000); got != nil {
+		t.Errorf("the first minute, with no sample before it: %v", *got)
+	}
+	is("30 s of the 60 since the last sample", minute(1, 20_000_000, 39_000_000), 50)
+	is("no stall", minute(2, 39_000_000, 39_000_000), 0)
+	if got := minute(3, 1_000_000, 2_000_000); got != nil {
+		t.Errorf("the counter began again: %v", *got)
+	}
+	is("the minute after", minute(4, 3_000_000, 8_000_000), 10)
+	if got := minute(6, 9_000_000, 10_000_000); got != nil {
+		t.Errorf("after a minute without samples: %v", *got)
+	}
+}
+
+func TestCollectorTimesSamplesByTheSteadyClock(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	c := &Collector{Reader: &Reader{Proc: fakeProc(t), Home: t.TempDir()}, SampleEvery: time.Millisecond,
+		Send: func(context.Context, Report) error { return nil }}
+	c.Run(ctx)
+	last := c.before
+	if len(c.samples) > 0 {
+		last = c.samples[len(c.samples)-1]
+	}
+	// The wall clock may be set while a minute goes by. Only a time that kept its monotonic reading
+	// prints one.
+	if !strings.Contains(last.At.String(), " m=") {
+		t.Errorf("sample at %v has no monotonic reading", last.At)
 	}
 }

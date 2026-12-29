@@ -202,7 +202,9 @@ func (c *Collector) Run(ctx context.Context) {
 			}
 		}
 		if c.Reader != nil {
-			c.addSample(c.Reader.Sample(now))
+			// The time now, as a send may have taken a while, with its monotonic reading, which UTC drops:
+			// the counters' rates must not follow a wall clock that is set.
+			c.addSample(c.Reader.Sample(time.Now()))
 		}
 		if c.Walker != nil && now.Sub(lastWalk) >= walkEvery {
 			c.addWalk(now, c.Walker.Walk())

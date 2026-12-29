@@ -115,20 +115,20 @@ func (r *Reader) sampleLinux(now time.Time) Sample {
 			s.SwapTotal, s.SwapUsed = m.swapTotal, m.swapTotal-m.swapFree
 		}
 	}
-	pressure := func(name string) (*float64, *float64) {
+	pressure := func(name string) (some, full *float64, total *uint64) {
 		text, ok := readString(r.proc("pressure", name))
 		if !ok {
-			return nil, nil
+			return nil, nil, nil
 		}
-		some, full, err := parsePressure(text)
+		v, full, total, err := parsePressure(text)
 		if err != nil {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return &some, full
+		return &v, full, total
 	}
-	s.PSICPUSome, _ = pressure("cpu")
-	s.PSIMemSome, s.PSIMemFull = pressure("memory")
-	s.PSIIOSome, s.PSIIOFull = pressure("io")
+	s.PSICPUSome, _, s.PSICPUTotal = pressure("cpu")
+	s.PSIMemSome, s.PSIMemFull, _ = pressure("memory")
+	s.PSIIOSome, s.PSIIOFull, _ = pressure("io")
 	if text, ok := readString(r.proc("vmstat")); ok {
 		if n, ok := parseKeyed(text, "oom_kill"); ok {
 			s.OOMKills = &n

@@ -110,6 +110,34 @@ func TestPruneHostHistory(t *testing.T) {
 	}
 }
 
+func TestRecordHostStoresTheAverageCPUPressureBesideTheMost(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	r := New(d.Owner)
+	now := time.Now().UTC().Truncate(time.Minute)
+	if err := r.Attach(ctx, "host-1", streamA, now); err != nil {
+		t.Fatal(err)
+	}
+	at := now.Add(-time.Minute)
+	for _, c := range []struct {
+		name string
+		avg  *float64
+	}{{"measured", pf(12.5)}, {"no stall", pf(0)}, {"an older host, which sends none", nil}} {
+		rep := hostReport(at)
+		rep.Minutes[0].PSICPUSome, rep.Minutes[0].PSICPUSomeAvg = pf(40), c.avg
+		if err := r.RecordHost(ctx, "host-1", rep, now); err != nil {
+			t.Fatal(err)
+		}
+		var most, avg *float64
+		if err := d.Owner.QueryRow(ctx, `SELECT psi_cpu_some, psi_cpu_some_avg FROM host_minutes WHERE host = 'host-1' AND minute = $1`, at).Scan(&most, &avg); err != nil {
+			t.Fatal(err)
+		}
+		if most == nil || *most != 40 || (avg == nil) != (c.avg == nil) || avg != nil && *avg != *c.avg {
+			t.Errorf("%s: most %v, average %v", c.name, most, avg)
+		}
+	}
+}
+
 func dbtestOwner(t *testing.T) *pgxpool.Pool { return dbtest.New(t).Owner }
 
 func TestRecordHostStoresDiskIOLoadAndFilesystems(t *testing.T) {
