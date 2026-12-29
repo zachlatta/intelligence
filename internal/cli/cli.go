@@ -82,6 +82,7 @@ The agents of a workflow run move it with these, on the run's host:
   skip      --run <id> --why <text>|@<file>|- [--report <file>]
   ask       --run <id> --note <file>|- [--secret "<name>[: <purpose>]"]... [--multiline-secret "<name>[: <purpose>]"]...
             [--blocked-by destructive|credential|security|money|scope-change|other [--why <one line>|@<file>|-]]
+            [--choice "<key>=<short text>"]...
                                        ask Zach (Markdown). At a sign-off step, ask from the run's worktree with everything
                                        committed: the approval is of that commit. Each --secret is a password field on the ask: Intelligence keeps
                                        the value encrypted, fetchable with the run's host key (never in events or
@@ -90,7 +91,12 @@ The agents of a workflow run move it with these, on the run's host:
                                        naming a password, token, code or key) always gets a Credential password field
                                        even without --secret. When an input pre-approved the run, an ask needs
                                        --blocked-by (a --secret counts as credential), shown to Zach above the note;
-                                       without it the ask is refused: decide, record it, and continue
+                                       without it the ask is refused: decide, record it, and continue.
+                                       --choice, 2 to 6 times: when you offer answers to pick from (A, B or C), give each
+                                       here too. Zach gets a button with its whole text (at most 80 characters), and a tap
+                                       replies with exactly that text, so make it clear by itself; the note still says
+                                       what each means. He can always type instead. Not at a sign-off step, nor with
+                                       --for-step, --secret or --blocked-by credential
             [--for-step <later step id>] [--solo '<why>']
                                        --for-step: ask now for what a later step needs that only Zach can give (a token,
                                        a login, access, a paid account); the run keeps running and waits on it only if it
@@ -658,6 +664,14 @@ func parseCLI(args []string, stdin io.Reader) (moveRequest, string, []string, er
 	var secretFlags secretFlagSlice
 	fs.Var(secretFlag{&secretFlags, false}, "secret", "ask: request a secret (\"Name: Purpose\" or JSON); repeatable")
 	fs.Var(secretFlag{&secretFlags, true}, "multiline-secret", "ask: request a multi-line secret (a PEM key); repeatable")
+	fs.Func("choice", "ask: an answer Zach can tap (\"A=Short text\"); 2 to 6 of them", func(raw string) error {
+		key, text, ok := strings.Cut(raw, "=")
+		if !ok {
+			return errors.New("--choice needs a key and its text: --choice 'A=<short text>'")
+		}
+		m.Choices = append(m.Choices, workflow.Choice{Key: key, Text: text})
+		return nil
+	})
 	note := fs.String("note", "", "")
 	var pos []string
 	rest := args[1:]
@@ -779,6 +793,9 @@ func parseCLI(args []string, stdin io.Reader) (moveRequest, string, []string, er
 	}
 	if err == nil {
 		m.Tag, err = tagFlags(fs, m.moveFields, tag)
+	}
+	if err == nil {
+		m.Choices, err = workflow.ValidateChoices(m.moveFields)
 	}
 	if err == nil && m.Paused && m.Move != "status" {
 		err = errors.New("--paused goes with status")

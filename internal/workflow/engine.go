@@ -1945,6 +1945,8 @@ type Move struct {
 	Secrets     []SecretRequest `json:"secrets,omitempty"` // ask: secrets requested from Zach (stored encrypted by Intelligence)
 	// ask: what truly blocks the run (BlockedByReasons), required when Zach pre-approved it; other takes Why
 	BlockedBy string `json:"blockedBy,omitempty"`
+	// ask: the answers offered as buttons, 2 to 6 (choices.go)
+	Choices []Choice `json:"choices,omitempty"`
 	// next, skip: the worktree's scripts/preflight result, run by the CLI; nil when it has none
 	Preflight *Preflight `json:"preflight,omitempty"`
 	// review: a gate's reviewer's verdict, pass or fail (Summary says why)
@@ -2001,6 +2003,11 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	} else {
 		m.Secrets = secrets
 	}
+	choices, err := ValidateChoices(m)
+	if err != nil {
+		return "", err
+	}
+	m.Choices = choices
 	if m.Move == "skip" && m.Change != nil && m.Change.Head == "" {
 		m.Change = nil // no HEAD read: checkSignoffSkip says what to do when the step needs one
 	}
@@ -2032,7 +2039,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	ctx, flushPushes := e.CollectPushes(ctx)
 	ctx, flushEnded := e.collectEndedRuns(ctx)
 	var msg string
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if err := lockQueue(ctx, tx, host); err != nil {
 			return err
 		}
@@ -2729,7 +2736,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if err != nil {
 			return "", err
 		}
-		ahead, err := openAheadAsk(ctx, tx, r.ID)
+		ahead, err := aheadToCarry(ctx, tx, r, m)
 		if err != nil {
 			return "", err
 		}
@@ -2738,7 +2745,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			note += fmt.Sprintf("\n\n---\n\n**Still open, asked earlier for step %d (%s):**\n\n%s", ahead.Step+1, r.Def.Steps[ahead.Step].Title, ahead.Note)
 		}
 		note += tagShown
-		askEventID, err := e.eventID(ctx, tx, r, "ask", ptr(r.Step), nil, note)
+		askEventID, err := e.askEvent(ctx, tx, r, note, m.Choices)
 		if err != nil {
 			return "", err
 		}
@@ -3015,6 +3022,9 @@ func (e *Engine) Reply(ctx context.Context, account int64, runID, text string) e
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.replyTx(ctx, tx, account, runID, text, false, false) })
 }
 
+// questionAnswered refuses an answer to an ask that is over. Needs you knows it by its first words.
+const questionAnswered = "This question was answered. Here is the new one."
+
 type expectedAskKey struct{}
 
 func withExpectedAskEventID(ctx context.Context, id int64) context.Context {
@@ -3096,7 +3106,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 			return err
 		}
 		if curAsk != wantAsk {
-			return conflict("This question was answered. Here is the new one.")
+			return conflict("%s", questionAnswered)
 		}
 	}
 	onSignoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff

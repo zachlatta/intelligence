@@ -1947,6 +1947,18 @@ with. A run:
      adds a password field on the ask; `--multiline-secret` a masked text area, for a PEM key
      (Temporary secrets, below).
 
+     **Choices.** An agent that offers answers to pick from (A, B or C) also gives each as data:
+     `--choice "<key>=<short text>"`, 2 to 6 times. The key is 1 to 16 ASCII letters, digits, `-` or `_` and starts with a letter or digit,
+     and the text one line of at most 80 characters (Unicode code points, without the key). Keys and
+     texts are unique whatever their case and spacing, and a text has something to see and does not look like a secret. They are kept on the ask event
+     (`workflow_run_events.choices`), so an answer bound to the ask is bound to them. Zach sees a
+     button with the whole text of each beside the reply field while the question is open, in the question's card in Bots and in
+     Needs you, and a tap replies with exactly that text. No button is ever guessed from the note, so
+     an ask without `--choice` has the reply field alone. The CLI and the server refuse choices at a sign-off step
+     (it is approved, or answered in words), with `--for-step`, `--secret` or `--blocked-by
+     credential` (a button gives neither a thing nor a secret), and while an ask ahead is open that
+     the ask would carry. When the note only mentions a password, the optional field stays beside the buttons.
+
      **Pre-approved runs ask only when blocked.** When one of the run's `input` events that is Zach's
      own (sent in the browser, or a standing input he approved) carries his pre-approval or a
      low-interruption instruction

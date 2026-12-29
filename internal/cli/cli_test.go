@@ -217,6 +217,7 @@ func TestTheCLISendsEachMoveWithTheBoxsKey(t *testing.T) {
 		{[]string{"ask", "--run", "r1", "--note", note, "--blocked-by", "money"}, workflow.Move{Move: "ask", Note: "## A question", BlockedBy: "money"}},
 		{[]string{"ask", "--run", "r1", "--blocked-by", "other", "--why", "the vendor is down", "--note", note}, workflow.Move{Move: "ask", Note: "## A question", BlockedBy: "other", Why: "the vendor is down"}},
 		{[]string{"ask", "--run", "r1", "--for-step", "land", "--note", note}, workflow.Move{Move: "ask", Note: "## A question", ForStep: "land"}},
+		{[]string{"ask", "--run", "r1", "--choice", "A=Rotate the key = now", "--note", note, "--choice", " b-2 = Wait "}, workflow.Move{Move: "ask", Note: "## A question", Choices: []workflow.Choice{{Key: "A", Text: "Rotate the key = now"}, {Key: "b-2", Text: "Wait"}}}},
 		{[]string{"done", "--run", "r1"}, workflow.Move{Move: "done", Work: &workflow.GateWork{}}},
 		{[]string{"fail", "--run", "r1", "--why", "no such repo"}, workflow.Move{Move: "fail", Why: "no such repo"}},
 		{[]string{"cancel", "--run", "r1", "--dropped-because", "human asked to stop"}, workflow.Move{Move: "cancel", Why: "human asked to stop"}},
@@ -247,13 +248,18 @@ func TestTheCLIRefusesWhatItCannotSend(t *testing.T) {
 		{"back", "--run", "r1", "--why", "x"}, // no step
 		{"project", "--run", "r1"},            // no directory
 		{"ask", "--run", "r1"},                // no note
-		{"next", "--run", "r1", "--for-step", "land"},                        // --for-step is ask's
-		{"ask", "--run", "r1", "--note", "-", "--blocked-by", "convenience"}, // no such reason
-		{"ask", "--run", "r1", "--note", "-", "--blocked-by", "other"},       // other without --why
-		{"cancel", "--run", "r1", "extra", "--why", "stop"},                  // cancel takes no positional arg
-		{"cancel", "--why", "stop"},                                          // no run
-		{"next", "--run", "r1", "--paused"},                                  // --paused is status's
-		{"status", "--run", "r1", "--now", "Stopped.", "--paused"},           // paused for what?
+		{"next", "--run", "r1", "--for-step", "land"},                                                          // --for-step is ask's
+		{"ask", "--run", "r1", "--note", "-", "--blocked-by", "convenience"},                                   // no such reason
+		{"ask", "--run", "r1", "--note", "-", "--blocked-by", "other"},                                         // other without --why
+		{"ask", "--run", "r1", "--note", "-", "--choice", "A=Only one"},                                        // one choice is none
+		{"ask", "--run", "r1", "--note", "-", "--choice", "A", "--choice", "B=Wait"},                           // no text
+		{"ask", "--run", "r1", "--note", "-", "--choice", "A=Go", "--choice", "B=Wait", "--for-step", "land"},  // not ahead
+		{"ask", "--run", "r1", "--note", "-", "--choice", "A=Go", "--choice", "B=Wait", "--secret", "Key: it"}, // not a secret
+		{"next", "--run", "r1", "--choice", "A=Go", "--choice", "B=Wait"},                                      // --choice is ask's
+		{"cancel", "--run", "r1", "extra", "--why", "stop"},                                                    // cancel takes no positional arg
+		{"cancel", "--why", "stop"},                                                                            // no run
+		{"next", "--run", "r1", "--paused"},                                                                    // --paused is status's
+		{"status", "--run", "r1", "--now", "Stopped.", "--paused"},                                             // paused for what?
 	} {
 		if code, _, errOut := runCLI(t, home, "", args...); code == 0 || errOut == "" {
 			t.Errorf("%v: %d, want a usage error", args, code)
