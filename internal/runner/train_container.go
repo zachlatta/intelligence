@@ -20,7 +20,8 @@ import (
 
 // Outcomes of a V2 container merge queue train.
 const (
-	TrainOutcomeReady          = "ready" // Phase 1 internal verdict: checks green, ready for Phase 2 lease + push
+	TrainOutcomeReady          = "ready"         // Phase 1 internal verdict: checks green, ready for Phase 2 lease + push
+	TrainOutcomeNeedServices   = "need_services" // Phase 1 internal verdict: environment.yaml declares services to start before checks
 	TrainOutcomePushed         = "pushed"
 	TrainOutcomeTriageEjected  = "triage_ejected"
 	TrainOutcomeConflict       = "conflict"
@@ -35,14 +36,16 @@ const (
 const MaxContainerTrainItems = 32
 
 const (
-	trainPrepareInName  = "prepare.json"
-	trainPrepareOutName = "prepare-out.json"
-	trainPushInName     = "push.json"
-	trainPushOutName    = "push-out.json"
-	trainPushSubdir     = "push"
-	trainBundlesSubdir  = "bundles"
-	trainWorkSubdir     = "train"
-	trainRecordVersion  = 1
+	trainPrepareInName       = "prepare.json"
+	trainPrepareOutName      = "prepare-out.json"
+	trainPrepareCheckInName  = "prepare-check.json"
+	trainPrepareCheckOutName = "prepare-check-out.json"
+	trainPushInName          = "push.json"
+	trainPushOutName         = "push-out.json"
+	trainPushSubdir          = "push"
+	trainBundlesSubdir       = "bundles"
+	trainWorkSubdir          = "train"
+	trainRecordVersion       = 1
 
 	trainStatePreparing = "preparing"
 	trainStatePushing   = "pushing"
@@ -541,48 +544,45 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 	}
 	containerStarted = true
 
-	// Phase 1: prepare (read-only git, policy verification, rebase/stack, checks, O(log B) bisect).
+	// Phase 1: prepare (read-only git, policy verification, rebase/stack, env services+setup, checks, O(log B) bisect).
 	prepIn := TrainPrepareInput{
-		TrainID:     args.TrainID,
-		Repo:        args.Repo,
-		Branch:      args.Branch,
-		Rules:       args.Rules,
-		RulesDigest: binding.RulesDigest,
-		Items:       args.Items,
-		BundlesDir:  filepath.Join(IODir, trainBundlesSubdir),
-		WorkDir:     filepath.Join(WorkDir, trainWorkSubdir),
-		GatewayPath: filepath.Join(IODir, GatewayName),
-		GatewayURL:  gwURL,
-		SavedCopy:   savedCommit,
+		TrainID:           args.TrainID,
+		Repo:              args.Repo,
+		Branch:            args.Branch,
+		Rules:             args.Rules,
+		RulesDigest:       binding.RulesDigest,
+		Items:             args.Items,
+		BundlesDir:        filepath.Join(IODir, trainBundlesSubdir),
+		WorkDir:           filepath.Join(WorkDir, trainWorkSubdir),
+		GatewayPath:       filepath.Join(IODir, GatewayName),
+		GatewayURL:        gwURL,
+		SavedCopy:         savedCommit,
+		AllowNeedServices: true,
 	}
-	prepInBytes, err := json.Marshal(prepIn)
-	if err != nil {
-		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: err.Error()}), nil
+	prepOut, prepDone := m.execTrainPrepare(ctx, containerName, ioDir, trainPrepareInName, trainPrepareOutName, prepIn)
+	if prepDone != nil {
+		return finish(*prepDone), nil
 	}
-	if err := writeFileAtomic(filepath.Join(ioDir, trainPrepareInName), prepInBytes, 0o600); err != nil {
-		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: "writing prepare input: " + err.Error()}), nil
-	}
-
-	prepExec, err := m.cfg.Engine.Exec(ctx, containerName, m.cfg.User, WorkDir, []string{
-		"intelligence", "runner", "train", "prepare",
-		"--in", filepath.Join(IODir, trainPrepareInName),
-		"--out", filepath.Join(IODir, trainPrepareOutName),
-	})
-	if err != nil {
-		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: "exec train prepare: " + Redact(err.Error())}), nil
-	}
-	prepOut, prepReadErr := readTrainPrepareOutput(ioDir)
-	if prepExec.ExitCode != 0 {
-		if prepReadErr == nil && prepOut.Outcome != "" && prepOut.Outcome != TrainOutcomeReady && validTrainPrepareOutcome(prepOut.Outcome) {
-			return finish(trainResultFromPrepare(prepOut)), nil
+	if prepOut.Outcome == TrainOutcomeNeedServices {
+		if prepOut.Environment == nil || len(prepOut.Environment.Services) == 0 {
+			return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Base: prepOut.Base, Tip: prepOut.Tip, Items: prepOut.Items, Detail: "train prepare requested services without an environment"}), nil
 		}
-		return finish(ContainerTrainResult{
-			Outcome: TrainOutcomeNotRun,
-			Detail:  fmt.Sprintf("train prepare failed (exit %d): %s", prepExec.ExitCode, lastLines(Redact(prepExec.Output), 20)),
-		}), nil
-	}
-	if prepReadErr != nil {
-		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: "reading train prepare output: " + prepReadErr.Error()}), nil
+		if err := m.startTrainServices(ctx, args.TrainID, args.CPUs, *prepOut.Environment); err != nil {
+			return finish(ContainerTrainResult{
+				Outcome: TrainOutcomeNotRun,
+				Base:    prepOut.Base,
+				Tip:     prepOut.Tip,
+				Items:   prepOut.Items,
+				Detail:  "starting train environment services: " + Redact(err.Error()),
+			}), nil
+		}
+		checkIn := prepIn
+		checkIn.Stage = "check"
+		checkIn.AllowNeedServices = false
+		prepOut, prepDone = m.execTrainPrepare(ctx, containerName, ioDir, trainPrepareCheckInName, trainPrepareCheckOutName, checkIn)
+		if prepDone != nil {
+			return finish(*prepDone), nil
+		}
 	}
 	if prepOut.Outcome != TrainOutcomeReady {
 		if !validTrainPrepareOutcome(prepOut.Outcome) {
@@ -789,9 +789,139 @@ func classifyLeaseRefusal(reason string) string {
 	}
 }
 
-func readTrainPrepareOutput(ioDir string) (TrainPrepareOutput, error) {
+func (m *Manager) execTrainPrepare(ctx context.Context, containerName, ioDir, inName, outName string, in TrainPrepareInput) (TrainPrepareOutput, *ContainerTrainResult) {
+	inBytes, err := json.Marshal(in)
+	if err != nil {
+		res := ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: err.Error()}
+		return TrainPrepareOutput{}, &res
+	}
+	if err := writeFileAtomic(filepath.Join(ioDir, inName), inBytes, 0o600); err != nil {
+		res := ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: "writing prepare input: " + err.Error()}
+		return TrainPrepareOutput{}, &res
+	}
+	prepExec, err := m.cfg.Engine.Exec(ctx, containerName, m.cfg.User, WorkDir, []string{
+		"intelligence", "runner", "train", "prepare",
+		"--in", filepath.Join(IODir, inName),
+		"--out", filepath.Join(IODir, outName),
+	})
+	if err != nil {
+		res := ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: "exec train prepare: " + Redact(err.Error())}
+		return TrainPrepareOutput{}, &res
+	}
+	prepOut, prepReadErr := readTrainPrepareOutputNamed(ioDir, outName)
+	if prepExec.ExitCode != 0 {
+		if prepReadErr == nil && prepOut.Outcome != "" && prepOut.Outcome != TrainOutcomeReady && prepOut.Outcome != TrainOutcomeNeedServices && validTrainPrepareOutcome(prepOut.Outcome) {
+			res := trainResultFromPrepare(prepOut)
+			return TrainPrepareOutput{}, &res
+		}
+		res := ContainerTrainResult{
+			Outcome: TrainOutcomeNotRun,
+			Detail:  fmt.Sprintf("train prepare failed (exit %d): %s", prepExec.ExitCode, lastLines(Redact(prepExec.Output), 20)),
+		}
+		return TrainPrepareOutput{}, &res
+	}
+	if prepReadErr != nil {
+		res := ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: "reading train prepare output: " + prepReadErr.Error()}
+		return TrainPrepareOutput{}, &res
+	}
+	return prepOut, nil
+}
+
+// startTrainServices pulls and starts the services declared in .intelligence/environment.yaml on
+// the train container's fenced network, waiting until each service reports ready. All service
+// containers carry LabelRun=trainID so RemoveRun cleans them up with the train container.
+func (m *Manager) startTrainServices(ctx context.Context, trainID string, cpus float64, env Environment) error {
+	if len(env.Services) == 0 {
+		return nil
+	}
+	eng, ok := m.cfg.Engine.(ServiceEngine)
+	if !ok {
+		return errors.New("this host's container engine cannot run services")
+	}
+	netArgs, err := netfw.ContainerArgs(trainID)
+	if err != nil {
+		return err
+	}
+	for _, s := range env.Services {
+		if !eng.HasImage(ctx, s.Image) {
+			pctx, cancel := context.WithTimeout(ctx, pullAllowance)
+			perr := eng.PullPublic(pctx, s.Image)
+			cancel()
+			if perr != nil {
+				return fmt.Errorf("service %s: pulling %s: %w", s.Name, s.Image, perr)
+			}
+		}
+	}
+	specs := make([]ServiceSpec, 0, len(env.Services))
+	for _, s := range env.Services {
+		specs = append(specs, ServiceSpec{
+			RunID:      trainID,
+			Generation: 1,
+			Service:    s,
+			Network:    netArgs,
+			CPUs:       cpus,
+		})
+	}
+	for _, s := range specs {
+		if err := eng.RunService(ctx, s); err != nil {
+			return fmt.Errorf("service %s: %w", s.Service.Name, err)
+		}
+	}
+	started := time.Now()
+	for _, s := range specs {
+		if err := m.waitTrainService(ctx, s, started); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) waitTrainService(ctx context.Context, s ServiceSpec, started time.Time) error {
+	name, container := s.Service.Name, s.Name()
+	limit := DefaultReadyTimeout
+	if s.Service.Ready != nil && s.Service.Ready.TimeoutSeconds > 0 {
+		limit = time.Duration(s.Service.Ready.TimeoutSeconds) * time.Second
+	}
+	last := ""
+	for {
+		running, err := m.cfg.Engine.Running(ctx, container)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil && !running {
+			return fmt.Errorf("service %s stopped before it was ready%s", name, m.serviceLogs(ctx, container))
+		}
+		if err == nil && s.Service.Ready == nil {
+			return nil
+		}
+		if err == nil {
+			tctx, cancel := context.WithTimeout(ctx, readyTry)
+			res, eerr := m.cfg.Engine.Exec(tctx, container, "", "", []string{"sh", "-c", s.Service.Ready.Run})
+			cancel()
+			if eerr == nil && res.ExitCode == 0 {
+				return nil
+			}
+			last = res.Output
+		}
+		if time.Since(started) > limit {
+			why := ""
+			if t := outputTail(last); t != "" {
+				why = ": " + t
+			}
+			return fmt.Errorf("service %s was not ready within %s: `%s`%s%s", name, seconds(int(limit/time.Second)),
+				readyRun(s.Service), why, m.serviceLogs(ctx, container))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(readyEvery):
+		}
+	}
+}
+
+func readTrainPrepareOutputNamed(ioDir, name string) (TrainPrepareOutput, error) {
 	var out TrainPrepareOutput
-	b, err := readGuest(ioDir, trainPrepareOutName, maxAttemptResultBytes)
+	b, err := readGuest(ioDir, name, maxAttemptResultBytes)
 	if err != nil {
 		return out, err
 	}

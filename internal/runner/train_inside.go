@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,21 +18,25 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/gatewayrelay"
 )
 
 // TrainPrepareInput is the JSON input for `intelligence runner train prepare`.
 type TrainPrepareInput struct {
-	TrainID     string               `json:"trainId"`
-	Repo        string               `json:"repo"`
-	Branch      string               `json:"branch"`
-	Rules       ReleaseRules         `json:"rules"`
-	RulesDigest string               `json:"rulesDigest,omitempty"`
-	Items       []ContainerTrainItem `json:"items"`
-	BundlesDir  string               `json:"bundlesDir"`
-	WorkDir     string               `json:"workDir"`
-	GatewayPath string               `json:"gatewayPath,omitempty"`
-	GatewayURL  string               `json:"gatewayUrl,omitempty"`
-	SavedCopy   string               `json:"savedCopy,omitempty"`
+	TrainID           string               `json:"trainId"`
+	Repo              string               `json:"repo"`
+	Branch            string               `json:"branch"`
+	Rules             ReleaseRules         `json:"rules"`
+	RulesDigest       string               `json:"rulesDigest,omitempty"`
+	Items             []ContainerTrainItem `json:"items"`
+	BundlesDir        string               `json:"bundlesDir"`
+	WorkDir           string               `json:"workDir"`
+	GatewayPath       string               `json:"gatewayPath,omitempty"`
+	GatewayURL        string               `json:"gatewayUrl,omitempty"`
+	SavedCopy         string               `json:"savedCopy,omitempty"`
+	Stage             string               `json:"stage,omitempty"`
+	AllowNeedServices bool                 `json:"allowNeedServices,omitempty"`
 }
 
 // TrainPrepareOutput is the JSON output of `intelligence runner train prepare`.
@@ -43,6 +49,14 @@ type TrainPrepareOutput struct {
 	CulpritRequestID int64                      `json:"culpritRequestId,omitempty"`
 	Checks           []GateOutcome              `json:"checks,omitempty"`
 	Detail           string                     `json:"detail,omitempty"`
+	Environment      *Environment               `json:"environment,omitempty"`
+}
+
+type trainPlanState struct {
+	Train       PlannedTrain               `json:"train"`
+	ItemResults []ContainerTrainItemResult `json:"itemResults"`
+	Checks      []GateCheck                `json:"checks"`
+	Environment *Environment               `json:"environment,omitempty"`
 }
 
 // TrainPushInput is the JSON input for `intelligence runner train push`.
@@ -231,11 +245,6 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 		return TrainPrepareOutput{Outcome: TrainOutcomeNotRun, Detail: err.Error()}, nil
 	}
 	planDir := filepath.Join(parent, ".train-plan")
-	_ = os.RemoveAll(planDir)
-	if err := os.MkdirAll(planDir, 0o700); err != nil {
-		return TrainPrepareOutput{Outcome: TrainOutcomeNotRun, Detail: err.Error()}, nil
-	}
-
 	reqByRun := make(map[string]ContainerTrainItem, len(in.Items))
 	planItems := make([]PlanItem, 0, len(in.Items))
 	for _, it := range in.Items {
@@ -250,6 +259,25 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 			SHA256:  it.BundleSHA,
 			SoloWhy: it.SoloWhy,
 		})
+	}
+
+	statePath := filepath.Join(planDir, "train-state.json")
+	if in.Stage == "check" {
+		rawState, err := os.ReadFile(statePath)
+		if err != nil {
+			return TrainPrepareOutput{Outcome: TrainOutcomeNotRun, Detail: "reading saved train plan state: " + err.Error()}, nil
+		}
+		var st trainPlanState
+		if err := json.Unmarshal(rawState, &st); err != nil {
+			return TrainPrepareOutput{Outcome: TrainOutcomeNotRun, Detail: "decoding saved train plan state: " + err.Error()}, nil
+		}
+		bareRepo := queueRepoDir(planDir, cloneURL)
+		return runTrainChecksWithEnv(ctx, baseCleanEnv, bareRepo, parent, in, st.Train, reqByRun, st.ItemResults, st.Checks, st.Environment)
+	}
+
+	_ = os.RemoveAll(planDir)
+	if err := os.MkdirAll(planDir, 0o700); err != nil {
+		return TrainPrepareOutput{Outcome: TrainOutcomeNotRun, Detail: err.Error()}, nil
 	}
 
 	var policyErr error
@@ -384,7 +412,166 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 		}, nil
 	}
 
-	checkEnv := withEnv(baseCleanEnv, "INTELLIGENCE_LAND_RANGE="+train.Base+".."+train.Tip)
+	repoEnv, err := readTrainEnvironmentAt(ctx, baseCleanEnv, bareRepo, train.Base)
+	if err != nil {
+		return TrainPrepareOutput{
+			Outcome: TrainOutcomeNotRun,
+			Base:    train.Base,
+			Tip:     train.Tip,
+			Items:   itemResults,
+			Detail:  "reading " + EnvironmentFile + ": " + Redact(err.Error()),
+		}, nil
+	}
+	if in.AllowNeedServices && repoEnv != nil && len(repoEnv.Services) > 0 {
+		stateBytes, err := json.Marshal(trainPlanState{
+			Train:       train,
+			ItemResults: itemResults,
+			Checks:      checks,
+			Environment: repoEnv,
+		})
+		if err != nil {
+			return TrainPrepareOutput{Outcome: TrainOutcomeNotRun, Base: train.Base, Tip: train.Tip, Items: itemResults, Detail: err.Error()}, nil
+		}
+		if err := writeFileAtomic(statePath, stateBytes, 0o600); err != nil {
+			return TrainPrepareOutput{Outcome: TrainOutcomeNotRun, Base: train.Base, Tip: train.Tip, Items: itemResults, Detail: err.Error()}, nil
+		}
+		return TrainPrepareOutput{
+			Outcome:     TrainOutcomeNeedServices,
+			Base:        train.Base,
+			Tip:         train.Tip,
+			Items:       itemResults,
+			Environment: repoEnv,
+		}, nil
+	}
+
+	return runTrainChecksWithEnv(ctx, baseCleanEnv, bareRepo, parent, in, train, reqByRun, itemResults, checks, repoEnv)
+}
+
+func readTrainEnvironmentAt(ctx context.Context, env []string, bareRepo, base string) (*Environment, error) {
+	if _, err := git(ctx, env, bareRepo, "cat-file", "-e", base+":"+EnvironmentFile); err != nil {
+		return nil, nil
+	}
+	src, err := configBlob(ctx, env, bareRepo, base+":"+EnvironmentFile)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := ParseEnvironment(src)
+	if err != nil {
+		return nil, err
+	}
+	return &parsed, nil
+}
+
+func serveTrainEgress(baseEnv []string, gatewayPath string) (addr string, stop func(), err error) {
+	proxy := envOf(baseEnv, "INTELLIGENCE_GATEWAY_PROXY")
+	if proxy == "" || gatewayPath == "" {
+		return "", func() {}, nil
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, fmt.Errorf("starting train egress relay: %w", err)
+	}
+	relay := &gatewayrelay.Relay{
+		Gateway: &url.URL{Scheme: "https", Host: "gateway.invalid"},
+		Proxy:   proxy,
+		Token: func(context.Context) (string, error) {
+			g, err := readTrainTokenFile(gatewayPath)
+			if err != nil {
+				return "", err
+			}
+			return g.Token, nil
+		},
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 30 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect {
+				http.Error(w, "only tunnels (CONNECT) during train environment setup and checks", http.StatusForbidden)
+				return
+			}
+			relay.ServeHTTP(w, r)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	return ln.Addr().String(), func() { _ = srv.Close() }, nil
+}
+
+func containerTrainExecEnv(baseEnv []string, repoEnv *Environment, proxyAddr string) []string {
+	env := slices.Clone(baseEnv)
+	noProxy := loopbackNoProxy(envOf(env, "NO_PROXY"))
+	env = withEnv(env, "NO_PROXY="+noProxy, "no_proxy="+noProxy)
+	if proxyAddr != "" {
+		p := "http://run:" + RelayPlaceholder + "@" + proxyAddr
+		env = withEnv(env, "HTTPS_PROXY="+p, "https_proxy="+p)
+	}
+	if repoEnv != nil {
+		env = repoEnv.forChecks().apply(env)
+		if tmp := strings.TrimSpace(repoEnv.Env["TMPDIR"]); tmp != "" && filepath.IsAbs(tmp) {
+			_ = os.MkdirAll(tmp, 0o700)
+		}
+	}
+	return env
+}
+
+func runTrainRepoSetup(ctx context.Context, execEnv []string, dir string, repoEnv *Environment) error {
+	var cmds []string
+	limit := DefaultSetupTimeout
+	if repoEnv != nil && repoEnv.Setup != nil {
+		cmds = repoEnv.Setup.Run
+		if repoEnv.Setup.TimeoutSeconds > 0 {
+			limit = time.Duration(repoEnv.Setup.TimeoutSeconds) * time.Second
+		}
+	} else if isScript(filepath.Join(dir, AgentsSetup)) {
+		cmds = []string{"./" + AgentsSetup}
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	sctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	for _, cmd := range cmds {
+		if err := runEnvironmentCommand(sctx, execEnv, dir, "setup", cmd, limit); err != nil {
+			return cmp.Or(ctx.Err(), err)
+		}
+	}
+	return nil
+}
+
+func runTrainChecksWithEnv(
+	ctx context.Context,
+	baseCleanEnv []string,
+	bareRepo, parent string,
+	in TrainPrepareInput,
+	train PlannedTrain,
+	reqByRun map[string]ContainerTrainItem,
+	itemResults []ContainerTrainItemResult,
+	checks []GateCheck,
+	repoEnv *Environment,
+) (TrainPrepareOutput, error) {
+	proxyAddr, stopProxy, err := serveTrainEgress(baseCleanEnv, in.GatewayPath)
+	if err != nil {
+		return TrainPrepareOutput{
+			Outcome: TrainOutcomeNotRun,
+			Base:    train.Base,
+			Tip:     train.Tip,
+			Items:   itemResults,
+			Detail:  Redact(err.Error()),
+		}, nil
+	}
+	defer stopProxy()
+
+	execEnv := containerTrainExecEnv(baseCleanEnv, repoEnv, proxyAddr)
+	if err := runTrainRepoSetup(ctx, execEnv, in.WorkDir, repoEnv); err != nil {
+		return TrainPrepareOutput{
+			Outcome: TrainOutcomeNotRun,
+			Base:    train.Base,
+			Tip:     train.Tip,
+			Items:   itemResults,
+			Detail:  "environment setup failed: " + Redact(err.Error()),
+		}, nil
+	}
+
+	checkEnv := withEnv(execEnv, "INTELLIGENCE_LAND_RANGE="+train.Base+".."+train.Tip)
 	var outcomes []GateOutcome
 	var failedCheck *GateCheck
 	for _, c := range checks {
@@ -418,7 +605,7 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 	}
 
 	if failedCheck != nil {
-		return triageFailedTrain(ctx, baseCleanEnv, bareRepo, parent, in.Branch, train, reqByRun, itemResults, outcomes, *failedCheck)
+		return triageFailedTrain(ctx, baseCleanEnv, execEnv, bareRepo, parent, in.Branch, train, reqByRun, itemResults, outcomes, *failedCheck, repoEnv)
 	}
 
 	if !isCleanHead(ctx, baseCleanEnv, in.WorkDir, train.Tip) {
@@ -443,13 +630,14 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 
 func triageFailedTrain(
 	ctx context.Context,
-	env []string,
+	gitEnv, execEnv []string,
 	bareRepo, scratchParent, branch string,
 	train PlannedTrain,
 	reqByRun map[string]ContainerTrainItem,
 	itemResults []ContainerTrainItemResult,
 	outcomes []GateOutcome,
 	failedCheck GateCheck,
+	repoEnv *Environment,
 ) (TrainPrepareOutput, error) {
 	failsAt := func(head string) (bool, error) {
 		dir, err := os.MkdirTemp(scratchParent, ".train-bisect-")
@@ -457,10 +645,13 @@ func triageFailedTrain(
 			return false, err
 		}
 		defer func() { _ = os.RemoveAll(dir) }()
-		if err := checkoutTrainWorktree(ctx, env, bareRepo, dir, branch, train.Base, head); err != nil {
+		if err := checkoutTrainWorktree(ctx, gitEnv, bareRepo, dir, branch, train.Base, head); err != nil {
 			return false, err
 		}
-		o := runCheck(ctx, withEnv(env, "INTELLIGENCE_LAND_RANGE="+train.Base+".."+head, "INTELLIGENCE_GATE_CHECK="+failedCheck.Name), dir, failedCheck)
+		if err := runTrainRepoSetup(ctx, execEnv, dir, repoEnv); err != nil {
+			return false, fmt.Errorf("environment setup at %s: %w", short(head), err)
+		}
+		o := runCheck(ctx, withEnv(execEnv, "INTELLIGENCE_LAND_RANGE="+train.Base+".."+head, "INTELLIGENCE_GATE_CHECK="+failedCheck.Name), dir, failedCheck)
 		if o.Result != GatePass && o.Result != GateFail {
 			return false, fmt.Errorf("check %s was inconclusive (%s)", failedCheck.Name, o.Result)
 		}

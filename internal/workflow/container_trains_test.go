@@ -1147,6 +1147,134 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 			t.Fatal("expected SetQueue/readyToLand to refuse sealing mismatched branch rules")
 		}
 	})
+
+	t.Run("MintTrainCredentials includes egress route for environment setup", func(t *testing.T) {
+		t.Parallel()
+		r := newContainerTrainRig(t)
+		r.checkAndConfirmLand()
+		run1, sha1, _, _ := r.addV2Run("worker-a", nil, "")
+		if _, err := r.handV2Land("worker-a", run1, sha1, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.e.ReconcileLand(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		trainID := r.one(`SELECT id::text FROM repo_merge_trains WHERE runtime='container' AND state='releasing'`)
+		cred, err := r.e.MintTrainCredentials(t.Context(), 1, "worker-a", trainID, "it-egress", r.image)
+		if err != nil {
+			t.Fatalf("MintTrainCredentials: %v", err)
+		}
+		if !strings.HasPrefix(cred.GatewayToken, "igt_") {
+			t.Fatalf("unexpected gateway token %q", cred.GatewayToken)
+		}
+		var routes []string
+		if err := r.p.QueryRow(t.Context(), `SELECT d.routes FROM derived_credentials d
+			JOIN run_credentials rc ON rc.id = d.run_credential_id
+			WHERE rc.train_id = $1::uuid`, trainID).Scan(&routes); err != nil {
+			t.Fatalf("reading derived_credentials routes: %v", err)
+		}
+		if !slices.Contains(routes, "git") || !slices.Contains(routes, "egress") {
+			t.Fatalf("Phase 1 train gateway routes = %v, want both git and egress", routes)
+		}
+		if slices.Contains(routes, "land") {
+			t.Fatalf("Phase 1 train gateway routes must not include land: %v", routes)
+		}
+	})
+
+	t.Run("coalesce wakeup dispatches container train once MaxWait expires", func(t *testing.T) {
+		t.Parallel()
+		r := newContainerTrainRig(t)
+		r.now = time.Now().UTC()
+		r.exec(`UPDATE hosts SET last_seen = $1, report_received_at = $1`, r.now)
+		r.e.Now = time.Now
+		r.checkAndConfirmLand()
+		cfg := CoalesceConfig{TargetMinBatch: 3, MaxWait: 250 * time.Millisecond}
+		r.e.TrainCoalesce = &cfg
+		run1, sha1, _, _ := r.addV2Run("worker-a", nil, "")
+		if _, err := r.handV2Land("worker-a", run1, sha1, true); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{}, 4)
+		r.e.Deferred = func(work func(context.Context)) {
+			go func() {
+				work(t.Context())
+				select {
+				case done <- struct{}{}:
+				default:
+				}
+			}()
+		}
+		// Immediately after handover, coalesce defers and schedules a wakeup after ~40ms.
+		if err := r.e.ReconcileLand(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if n := r.one(`SELECT count(*)::text FROM repo_merge_trains WHERE runtime='container' AND state='releasing'`); n != "0" {
+			t.Fatalf("expected coalesce to defer initial single handover, got %s releasing", n)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected coalesce wakeup timer to trigger advanceContainerTrain automatically")
+		}
+		if n := r.one(`SELECT count(*)::text FROM repo_merge_trains WHERE runtime='container' AND state='releasing'`); n != "1" {
+			t.Fatalf("expected coalesce wakeup to dispatch 1 container train, got %s", n)
+		}
+	})
+
+	t.Run("tellContainerTrains does not claim deployment is verified when container train skipped watch", func(t *testing.T) {
+		t.Parallel()
+		r := newContainerTrainRig(t)
+		r.checkAndConfirmLand()
+		run1, sha1, _, _ := r.addV2Run("worker-a", nil, "")
+		if _, err := r.handV2Land("worker-a", run1, sha1, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.e.ReconcileLand(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var trainID, cmdID string
+		if err := r.p.QueryRow(t.Context(), `SELECT id::text, command_id::text FROM repo_merge_trains WHERE runtime='container' AND state='releasing'`).Scan(&trainID, &cmdID); err != nil {
+			t.Fatal(err)
+		}
+		cred, err := r.e.MintTrainCredentials(t.Context(), 1, "worker-a", trainID, "it-tell", r.image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip := strings.Repeat("5", 40)
+		lease, err := r.e.AcquireTrainLease(t.Context(), 1, "worker-a", trainID, cred.RootToken, runner.TrainLeaseRequest{
+			ContainerID: "it-tell",
+			CommandID:   cmdID,
+			Base:        r.base,
+			Tip:         tip,
+			RulesDigest: runner.TrainDigest(r.rules),
+			Items:       []runner.ContainerTrainItemResult{{RunID: run1, Status: "applied", BaseSHA: r.base, HeadSHA: sha1, RebasedSHA: tip, Commits: 1}},
+		})
+		if err != nil || !lease.Acquired {
+			t.Fatalf("AcquireTrainLease: %+v %v", lease, err)
+		}
+		resBytes := mustJSON(hostclient.CommandResult{
+			RunContainer: &hostclient.RunContainerResult{
+				Train: &runner.ContainerTrainResult{
+					Outcome: runner.TrainOutcomePushed,
+					Base:    r.base,
+					Tip:     tip,
+					LeaseID: lease.LeaseID,
+					Items:   []runner.ContainerTrainItemResult{{RunID: run1, Status: "pushed", BaseSHA: r.base, HeadSHA: sha1, RebasedSHA: tip, Commits: 1}},
+				},
+			},
+		})
+		r.exec(`UPDATE commands SET status='succeeded', result=$2, finished_at=$3 WHERE id=$1`, cmdID, resBytes, r.now)
+		if err := r.e.CommandUpdated(t.Context(), cmdID); err != nil {
+			t.Fatalf("CommandUpdated: %v", err)
+		}
+		msg := r.one(`SELECT coalesce(args::text, '') FROM commands WHERE kind <> 'run_container_train' ORDER BY created_at DESC LIMIT 1`)
+		if !strings.Contains(msg, "landed in the release") {
+			t.Fatalf("expected landed message to run, got %q", msg)
+		}
+		if strings.Contains(msg, "deployment is verified") {
+			t.Fatalf("container train landed message must not falsely claim deployment is verified: %q", msg)
+		}
+	})
 }
 
 func mustJSON(v any) []byte {

@@ -1249,3 +1249,157 @@ func TestManagerTrainPhase1SymlinkAndMismatchedPushOutputDefeated(t *testing.T) 
 		}
 	})
 }
+
+func TestTrainPrepareAppliesEnvironmentYAMLSetupAndEnv(t *testing.T) {
+	t.Parallel()
+	rules := defaultContainerTrainRules()
+	rules.Preflight = `test "$CUSTOM_TRAIN_VAR" = "hello-env" && test "$(cat .deps/stamp)" = "ready"`
+	rules.Suite = ""
+	envYAML := strings.Join([]string{
+		"version: 1",
+		"env:",
+		"  CUSTOM_TRAIN_VAR: hello-env",
+		"setup:",
+		"  run:",
+		"    - mkdir -p .deps",
+		"    - echo ready > .deps/stamp",
+		"",
+	}, "\n")
+	gates := "checks:\n  - name: env-check\n    run: test \"$CUSTOM_TRAIN_VAR\" = \"hello-env\" && test -f .deps/stamp\n    public: true\n"
+	repo := newTrainTestRepo(t, rules, "mode land\n", gates, map[string]string{
+		".gitignore":    ".deps/\n",
+		EnvironmentFile: envYAML,
+	})
+
+	bundlesDir := filepath.Join(t.TempDir(), "bundles")
+	workDir := filepath.Join(t.TempDir(), "train")
+	item1, _ := repo.makeItem(1, 951, "add feature", map[string]string{"feat.txt": "ok\n"}, bundlesDir)
+
+	out, err := TrainPrepare(t.Context(), TrainPrepareInput{
+		TrainID:     testTrainID,
+		Repo:        repo.remoteURL(),
+		Branch:      "main",
+		Rules:       rules,
+		RulesDigest: TrainDigest(rules),
+		Items:       []ContainerTrainItem{item1},
+		BundlesDir:  bundlesDir,
+		WorkDir:     workDir,
+	})
+	if err != nil {
+		t.Fatalf("TrainPrepare: %v", err)
+	}
+	if out.Outcome != TrainOutcomeReady {
+		t.Fatalf("outcome = %q, want %q (detail: %s)", out.Outcome, TrainOutcomeReady, out.Detail)
+	}
+}
+
+type trainFakeServiceEngine struct {
+	*trainFakeEngine
+	pulled   []string
+	services []ServiceSpec
+	hasImage bool
+}
+
+func (e *trainFakeServiceEngine) PullPublic(_ context.Context, image string) error {
+	e.mu.Lock()
+	e.pulled = append(e.pulled, image)
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *trainFakeServiceEngine) HasImage(_ context.Context, _ string) bool { return e.hasImage }
+
+func (e *trainFakeServiceEngine) RemoveUnusedImage(_ context.Context, _ string) (bool, error) {
+	return true, nil
+}
+
+func (e *trainFakeServiceEngine) RunService(_ context.Context, s ServiceSpec) error {
+	e.mu.Lock()
+	e.services = append(e.services, s)
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *trainFakeServiceEngine) RemoveServices(_ context.Context, _ string, _ int) error {
+	return nil
+}
+
+func (e *trainFakeServiceEngine) Exec(ctx context.Context, container, user, workdir string, argv []string) (ExecResult, error) {
+	// Service readiness execs run `sh -c <ready>` on the service container.
+	if len(argv) >= 2 && argv[0] == "sh" && argv[1] == "-c" {
+		return ExecResult{ExitCode: 0}, nil
+	}
+	return e.trainFakeEngine.Exec(ctx, container, user, workdir, argv)
+}
+
+func TestTrainManagerStartsEnvironmentServices(t *testing.T) {
+	t.Parallel()
+	rules := defaultContainerTrainRules()
+	rules.Preflight = `test "$DB_HOST" = "db"`
+	rules.Suite = ""
+	envYAML := strings.Join([]string{
+		"version: 1",
+		"services:",
+		"  - name: db",
+		"    image: ghcr.io/acme/pg@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+		"    ready:",
+		"      run: \"true\"",
+		"    memoryMB: 512",
+		"env:",
+		"  DB_HOST: db",
+		"",
+	}, "\n")
+	repo := newTrainTestRepo(t, rules, "mode land\n", "", map[string]string{
+		EnvironmentFile: envYAML,
+	})
+	item1, raw1 := repo.makeItem(1, 961, "with service", map[string]string{"svc.txt": "ok\n"}, "")
+
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/trains/" + testTrainID + "/credentials":
+			_ = json.NewEncoder(w).Encode(TrainCredential{
+				RootToken:    "irt_" + strings.Repeat("a", 32),
+				GatewayToken: "igt_" + strings.Repeat("b", 32),
+				ExpiresAt:    time.Now().Add(30 * time.Minute),
+			})
+		case "/api/queue/trains/" + testTrainID + "/bundles/" + item1.BundleID:
+			_, _ = w.Write(raw1)
+		case "/api/v2/trains/" + testTrainID + "/acquire-lease":
+			_ = json.NewEncoder(w).Encode(TrainLeaseResponse{
+				Acquired:         true,
+				LeaseID:          "lease-svc",
+				PushGatewayToken: "igt_" + strings.Repeat("p", 32),
+				ExpiresAt:        time.Now().Add(5 * time.Minute),
+			})
+		case "/api/v2/trains/" + testTrainID + "/revoke-credentials":
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		default:
+			http.Error(w, "unexpected route", http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(hs.Close)
+
+	eng := &trainFakeServiceEngine{trainFakeEngine: &trainFakeEngine{}}
+	net := &trainFakeNetwork{}
+	m, _ := newTrainTestManager(t, hs.URL, eng, net)
+
+	res, err := m.Train(t.Context(), testTrainCmd, 1, ContainerTrainArgs{
+		TrainID: testTrainID, Repo: repo.remoteURL(), Branch: "main", Image: testTrainImg,
+		Rules: rules, Items: []ContainerTrainItem{item1},
+	})
+	if err != nil {
+		t.Fatalf("Manager.Train: %v", err)
+	}
+	if res.Outcome != TrainOutcomePushed {
+		t.Fatalf("outcome = %q, want %q (detail: %s)", res.Outcome, TrainOutcomePushed, res.Detail)
+	}
+	if len(eng.services) != 1 || eng.services[0].Service.Name != "db" {
+		t.Fatalf("expected service db to start, got %+v", eng.services)
+	}
+	if len(eng.pulled) != 1 || !strings.HasPrefix(eng.pulled[0], "ghcr.io/acme/pg@sha256:") {
+		t.Fatalf("expected service image pull, got %+v", eng.pulled)
+	}
+	if len(eng.removed) == 0 || eng.removed[0] != testTrainID {
+		t.Fatalf("expected RemoveRun cleanup for %s, got %+v", testTrainID, eng.removed)
+	}
+}

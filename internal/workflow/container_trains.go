@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/gatewayauth"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -221,7 +222,8 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 	if !e.ContainerReleases || e.hasBinding(k) {
 		return nil
 	}
-	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	var coalesceDelay time.Duration
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var locked bool
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))`,
 			fmt.Sprintf("prepare:%d:%s", k.account, k.repo)).Scan(&locked); err != nil || !locked {
@@ -252,7 +254,8 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 			return err
 		}
 		if e.TrainCoalesce != nil {
-			if wait, _, err := e.shouldCoalesceWaitingHandovers(ctx, tx, k, *e.TrainCoalesce); err != nil || wait {
+			if wait, delay, err := e.shouldCoalesceWaitingHandovers(ctx, tx, k, *e.TrainCoalesce); err != nil || wait {
+				coalesceDelay = delay
 				return err
 			}
 		}
@@ -456,6 +459,39 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 		_, err = tx.Exec(ctx, `UPDATE repo_merge_trains SET command_id = $2 WHERE id = $1`, trainID, cmd.ID)
 		return err
 	})
+	if err == nil && coalesceDelay > 0 {
+		e.scheduleCoalesceWake(k, coalesceDelay)
+	}
+	return err
+}
+
+// scheduleCoalesceWake schedules one deduplicated wakeup for k after delay so a small batch
+// dispatches as soon as its TrainCoalesce MaxWait expires instead of waiting for the next 60s
+// watchdog tick. Only active when e.Deferred is wired (real server runtime).
+func (e *Engine) scheduleCoalesceWake(k queueRepo, delay time.Duration) {
+	if e.Deferred == nil || delay <= 0 {
+		return
+	}
+	e.coalesceMu.Lock()
+	defer e.coalesceMu.Unlock()
+	if e.coalesceTimers == nil {
+		e.coalesceTimers = make(map[queueRepo]*time.Timer)
+	}
+	if _, exists := e.coalesceTimers[k]; exists {
+		return
+	}
+	// Small pad so e.Now().Sub(*OldestAt) >= MaxWait when the wakeup runs.
+	wait := delay + 10*time.Millisecond
+	e.coalesceTimers[k] = time.AfterFunc(wait, func() {
+		e.coalesceMu.Lock()
+		delete(e.coalesceTimers, k)
+		e.coalesceMu.Unlock()
+		e.Deferred(func(ctx context.Context) {
+			if err := e.advanceContainerTrain(ctx, k); err != nil && ctx.Err() == nil {
+				log.Printf("container train coalesce wakeup (%s): %v", k.repo, err)
+			}
+		})
+	})
 }
 
 // MintTrainCredentials verifies that trainID is a releasing container train assigned to host with
@@ -534,7 +570,7 @@ func (e *Engine) MintTrainCredentials(ctx context.Context, accountID int64, host
 	}
 	gwTok, gw, err := e.RunCreds.MintGateway(ctx, rootTok.Reveal(),
 		runcreds.Binding{Host: host, ContainerID: containerID, Owner: owner},
-		runcreds.GatewaySpec{Routes: []string{"git"}, TTL: containerTrainTTL})
+		runcreds.GatewaySpec{Routes: []string{"git", gatewayauth.RouteEgress}, TTL: containerTrainTTL})
 	if err != nil {
 		_ = e.RevokeTrainCredentials(ctx, accountID, host, trainID, "anomaly")
 		return runner.TrainCredential{}, err
@@ -1360,9 +1396,12 @@ func (e *Engine) refreshObservedRulesFromBroker(ctx context.Context, k queueRepo
 func (e *Engine) tellContainerTrains(ctx context.Context, k queueRepo) error {
 	rows, err := e.p.Query(ctx, `SELECT q.id, q.run_id::text, coalesce(q.train_id::text, ''), q.step,
 			CASE WHEN q.status = 'landing' THEN 'delivered' ELSE q.status END, coalesce(q.base_sha, ''), coalesce(q.landed_sha, ''), q.detail,
-			q.lease_id IS NOT NULL, coalesce(nullif(btrim(r.task_summary), ''), r.title), r.host, r.repo
+			q.lease_id IS NOT NULL, coalesce(nullif(btrim(r.task_summary), ''), r.title), r.host, r.repo,
+			coalesce(t.runtime = 'container', false)
 		FROM (SELECT * FROM repo_land_requests WHERE account_id = $1 AND repo = $2 AND `+untoldRelease+` ORDER BY id LIMIT 200) q
-		JOIN workflow_runs r ON r.id = q.run_id ORDER BY q.id`, k.account, k.repo)
+		JOIN workflow_runs r ON r.id = q.run_id
+		LEFT JOIN repo_merge_trains t ON t.id = q.train_id
+		ORDER BY q.id`, k.account, k.repo)
 	if err != nil {
 		return err
 	}

@@ -109,6 +109,9 @@ type Engine struct {
 	// (release_branch.go); nil: every release is refused.
 	ReleaseBroker  ReleaseBroker
 	branchRefusals sync.Map // queueRepo → branchRefusal
+
+	coalesceMu     sync.Mutex
+	coalesceTimers map[queueRepo]*time.Timer
 }
 
 // afterCommit runs work, which follows a committed change, through Deferred, or inline with ctx.

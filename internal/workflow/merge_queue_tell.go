@@ -25,6 +25,7 @@ type releaseOutcome struct {
 	Outcome, Base, Landed, Detail string
 	Lease                         bool
 	Title, Host, Repo             string
+	Container                     bool
 }
 
 // reached says the change is, or may be, on the branch: its release was sent.
@@ -45,9 +46,12 @@ func (e *Engine) tellTrains(ctx context.Context, k queueRepo, a trainAuthority) 
 	defer a.sampling.active.Delete(key)
 	rows, err := e.p.Query(ctx, `SELECT q.id, q.run_id::text, coalesce(q.train_id::text, ''), q.step,
 			CASE WHEN q.status = 'landing' THEN 'delivered' ELSE q.status END, coalesce(q.base_sha, ''), coalesce(q.landed_sha, ''), q.detail,
-			q.lease_id IS NOT NULL, coalesce(nullif(btrim(r.task_summary), ''), r.title), r.host, r.repo
+			q.lease_id IS NOT NULL, coalesce(nullif(btrim(r.task_summary), ''), r.title), r.host, r.repo,
+			coalesce(t.runtime = 'container', false)
 		FROM (SELECT * FROM repo_land_requests WHERE account_id = $1 AND repo = $2 AND `+untoldRelease+` ORDER BY id LIMIT 200) q
-		JOIN workflow_runs r ON r.id = q.run_id ORDER BY q.id`, k.account, k.repo)
+		JOIN workflow_runs r ON r.id = q.run_id
+		LEFT JOIN repo_merge_trains t ON t.id = q.train_id
+		ORDER BY q.id`, k.account, k.repo)
 	if err != nil {
 		return err
 	}
@@ -122,6 +126,9 @@ func (o releaseOutcome) words(with string) (what, text string) {
 	detail := strings.TrimSuffix(strings.TrimSpace(o.Detail), ".")
 	report := fmt.Sprintf("Report it: ask Zach with intelligence workflow ask --run %s (blocked by: other), with this and what you think should happen.", o.RunID)
 	switch {
+	case o.Outcome == landLanded && o.Container:
+		return "Landed in a release", fmt.Sprintf("Your change landed in the release %s%s (%s). "+
+			"Carry on with the rest of this step, then intelligence workflow next --run %s.", shortSha(o.Landed), beside, detail, o.RunID)
 	case o.Outcome == landLanded:
 		return "Landed in a release", fmt.Sprintf("Your change landed in the release %s%s, and the deployment is verified (%s). "+
 			"Carry on with the rest of this step, then intelligence workflow next --run %s.", shortSha(o.Landed), beside, detail, o.RunID)
