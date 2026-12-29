@@ -453,6 +453,39 @@ func TestChannelPostIsNeverPreapproved(t *testing.T) {
 	}
 }
 
+// The review panel of Bots chat (one tap) takes a request for the pre-approval permissions as one it knows: Needs you
+// says them in words, and approving as asked grants them. A run proposal that grant covers is then applied as it is
+// filed, with the grant on record in workflow_proposal_status.
+func TestBotsPanelGrantsPreapproval(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	seeds := s.Workflow(t, "Seeds")
+	req := requestAgentToken(t, s.Handler, s.HostKey, `{"scope":"workflow","scopeValue":"`+seeds+`","actions":["proposal-auto-approve","proposal-auto-approve-privileged"],"ttl":"1h","reason":"Tend the seeds"}`)
+	if title := s.SQL(t, `SELECT title FROM needs_you_candidates WHERE kind = 'permission' AND id = $1::uuid`, req.ID); !strings.Contains(title, "start the runs I propose, make the workflow changes I propose for Seeds") {
+		t.Errorf("Needs you title = %q", title)
+	}
+	page, form := s.reviewPanel(t, "agent-tokens", req.ID)
+	if strings.Contains(page, "decide it in Intelligence") {
+		t.Fatal("the panel does not know the pre-approval permissions")
+	}
+	s.submitPanel(t, "agent-tokens", req.ID, "approve", form, 303)
+	if got := s.SQL(t, `SELECT status || ' ' || scope || ' ' || array_to_string(actions, ',') FROM agent_approval_tokens WHERE id = $1`, req.ID); got != "approved workflow proposal-auto-approve,proposal-auto-approve-privileged" {
+		t.Fatalf("granted %q", got)
+	}
+	code, token := claimAgentToken(t, s.Handler, s.HostKey, req.ID, req.ClaimSecret)
+	if code != http.StatusOK {
+		t.Fatalf("claim = %d", code)
+	}
+	body := proposalJSON(t, map[string]any{"operation": "run", "workflowId": seeds, "summary": "Water the seeds", "input": "Water the seeds", "autoApprove": true})
+	out, raw := proposeWith(t, s.Handler, body, withPreapproval(s.HostKey, token, ""), http.StatusCreated)
+	if out.Status != "applied" || out.Grant != "proposal-auto-approve" || out.AgentTokenID != req.ID {
+		t.Fatalf("covered run = %s", raw)
+	}
+	if got := s.SQL(t, `SELECT auto_approved_action || ' ' || effective_status FROM workflow_proposal_status WHERE id = $1`, out.ID); got != "proposal-auto-approve applied" {
+		t.Errorf("on record: %q", got)
+	}
+}
+
 // Every bot action a proposal can make takes the grant that the direct bot route does.
 func TestPreapprovalBotGrantsFollowTheBotRoutes(t *testing.T) {
 	t.Parallel()

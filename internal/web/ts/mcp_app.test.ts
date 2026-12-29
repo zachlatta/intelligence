@@ -1761,12 +1761,24 @@ describe("mcp review app", () => {
       expect(frame.isConnected).toBe(false);
     });
 
-    test("an applied change offers Undo, but not one to a routine, which has none", async () => {
-      const applied = { effective_status: "applied", group_members: [], bot_effects: [], before_doc: { name: "Fern" } };
-      await show(() => request({ ...applied, proposed_doc: { name: "Fern", status: "paused" } }));
-      expect(document.querySelector('[data-action="undo"]')).not.toBeNull();
-      await show(() => request({ ...applied, proposed_doc: { name: "Fern", routine: { name: "Water" } } }));
-      expect(document.querySelector('[data-action="undo"]')).toBeNull();
+    test("an applied change offers Undo in its panel, but not one to a routine, which has none", async () => {
+      // Undo is in the shared review panel of one proposal, framed only while the card can undo it.
+      const applied = { effective_status: "applied", decided_at: "2026-01-02T00:00:00Z", group_members: [], bot_effects: [], before_doc: { name: "Fern" } };
+      const shown = async (row: Record<string, unknown>): Promise<void> => {
+        const h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row)), ORIGIN, { "intelligence/review": { compact: true } });
+        await settle();
+        h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: {
+          _meta: { "intelligence/review": { embedURL: `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=b1.demo` } },
+          structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` },
+        } });
+        await settle();
+      };
+      await shown(request({ ...applied, proposed_doc: { name: "Fern", status: "paused" } }));
+      expect(document.querySelector("iframe")).not.toBeNull();
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+      await shown(request({ ...applied, proposed_doc: { name: "Fern", routine: { name: "Water" } } }));
+      expect(document.querySelector("iframe")).toBeNull();
     });
 
     test("every setting's old and new value is on the card at once", async () => {

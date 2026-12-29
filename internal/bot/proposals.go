@@ -768,8 +768,14 @@ func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, ac
 	actor := Actor{Name: actorName, Origin: OriginOwner}
 	now := s.now()
 	var before, after BotSnapshot
-	if err := errors.Join(json.Unmarshal(beforeJSON, &before), json.Unmarshal(afterJSON, &after)); err != nil {
+	if err := json.Unmarshal(afterJSON, &after); err != nil {
 		return nil, err
+	}
+	// A new bot has nothing before it; a change or an archive cannot be undone without what it changed.
+	if len(beforeJSON) > 0 || op == "bot_update" || op == "bot_delete" {
+		if err := json.Unmarshal(beforeJSON, &before); err != nil {
+			return nil, err
+		}
 	}
 	if ChangesRoutine(&before, &after) { // it may have run since, and its turns are not taken back
 		return nil, toWorkflowErr(conflict("a change to a routine is not undone from here: change it on the bot's page (the record has it as it was)"))
