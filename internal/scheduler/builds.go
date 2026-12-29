@@ -85,11 +85,7 @@ type BuildRoom struct {
 
 // spareMem is freeMem less what the making of a saved setup has booked.
 func (h *host) spareMem() int64 {
-	free := h.allocMem - h.bookedMem
-	if h.measured {
-		free = min(free, h.measuredMem-h.startingMem-int64(safetyShare*float64(h.allocMem)))
-	}
-	return max(free-h.buildMem, 0)
+	return max(h.freeMem()-h.buildMem, 0)
 }
 
 // claim ends the making of a saved setup on h when a run takes need bytes that its room is part of. Its host

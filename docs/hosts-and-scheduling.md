@@ -379,7 +379,9 @@ order (started by hand, immediate, runs whose host was lost, answered, oldest), 
   a free run slot, and room. Room is the tighter of the host's book (`host_capacity`'s allocatable
   less what its placed, room-holding container runs booked, their services included) and its newest complete minute of the last 3 (memory available
   less the reserves, less what runs still starting will take, less 5% of allocatable). A saved setup being
-  made (Saved setups (V2)) gives way when a placement needs its memory. The scheduler
+  made (Saved setups (V2)) gives way when a placement needs its memory. The scheduler credits
+  measured setup usage before comparing the two limits, then subtracts the setup booking once
+  to see whether the placement fits beside it. The scheduler
   expires abandoned builds separately. A queued run alone never ends a build, even if
   it names the same host. A host that
   sent minutes, none of them complete, takes no run, nor does one with its own memory or CPU floor

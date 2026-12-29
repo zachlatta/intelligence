@@ -130,13 +130,41 @@ func TestTheMeasuredMemoryOfASavedSetupIsNoRunsLoss(t *testing.T) {
 	if got, want := h.freeMem(), 9*gib; got > 10*gib || got < want {
 		t.Errorf("a run finds %s", gibs(got))
 	}
-	if got := h.spareMem(); got != 0 {
-		t.Errorf("another making finds %s", gibs(got))
+	if got, want := h.spareMem(), 5*gib-h.memoryMargin(); got != want {
+		t.Errorf("fully measured build leaves %s, want %s", gibs(got), gibs(want))
+	}
+	h.measuredBuildMem = 2 * gib
+	if got, want := h.spareMem(), 2*gib-h.memoryMargin(); got != want {
+		t.Errorf("partly measured build leaves %s, want %s", gibs(got), gibs(want))
 	}
 	h.measuredBuildMem = 0 // begun since: what it will take is still free
 	h.measuredMem = 10 * gib
 	if got := h.freeMem(); got > 10*gib || got < 9*gib {
 		t.Errorf("a run finds %s beside one that began just now", gibs(got))
+	}
+}
+
+func TestPlacementBesideMeasuredSetup(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.host("a", hostSpec{mem: 16 * gib})
+	run := f.enqueue("run", Request{Mem: 4 * gib}, 0)
+	f.pass()
+	f.exec(`UPDATE workflow_runs SET status = 'running' WHERE id = $1`, run)
+	if why := f.build(run, 0); why != "" {
+		t.Fatal(why)
+	}
+	minute := f.now.Truncate(time.Minute)
+	f.uses(minute, 4*gib)
+	f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
+		VALUES ('a', $1, 12, 16, 10, 1, $2, $3)`, minute, 16*gib, 8*gib)
+	next := f.enqueue("next", Request{Mem: 4 * gib}, 0)
+	f.pass()
+	if got := f.placedOn(next); got != "a" {
+		t.Fatalf("placed on %q", got)
+	}
+	if got := f.builds(); got != "running" {
+		t.Errorf("build = %s, want running", got)
 	}
 }
 
