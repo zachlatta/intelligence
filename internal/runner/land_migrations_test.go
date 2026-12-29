@@ -154,6 +154,32 @@ func TestHostTakesTheNamesOfOvertakenMigrations(t *testing.T) {
 	}
 }
 
+// A merge of main made a file that names the migration, which no other commit has: the host gets it even
+// when the sign-off is of the commit before the merge.
+func TestHostRenamesInAFileThatAMergeMade(t *testing.T) {
+	t.Parallel()
+	const list = "top\n1\n2\n3\n4\n5\nend\n"
+	p := newPushRig(t, landGates)
+	p.g.moveMain("first", map[string]string{migrated + "20260101T0000_first.sql": "SELECT 1;\n", "list.txt": list})
+	gitT(t, p.clone, "pull", "-q", "origin", "main")
+	approved := p.g.commit(p.clone, "ours", map[string]string{migrated + "20260102T0000_z.sql": "SELECT 2;\n", "list.txt": "20260102T0000_z\n" + list})
+	base := p.g.moveMain("theirs", map[string]string{migrated + "20260103T0000_theirs.sql": "SELECT 4;\n", "list.txt": list + "theirs\n"})
+	gitT(t, p.clone, "pull", "-q", "--no-rebase", "--no-edit", "origin", "main")
+	q := p.req(gitT(t, p.clone, "rev-parse", "HEAD"))
+	q.Approval = &LandApproval{Sha: approved, Reviewed: base}
+	if res := p.land(t, q); res.Outcome != LandLanded {
+		t.Fatalf("land %+v", res)
+	}
+	names := strings.Fields(gitT(t, p.g.remote, "ls-tree", "--name-only", "main", migrated))
+	if len(names) != 3 || !slices.IsSorted(names) || !strings.HasSuffix(names[2], "_z.sql") {
+		t.Fatalf("migrations %q", names)
+	}
+	z := strings.TrimSuffix(strings.TrimPrefix(names[2], migrated), ".sql")
+	if got := gitT(t, p.g.remote, "show", "main:list.txt"); got != z+"\n"+list+"theirs" {
+		t.Errorf("list.txt says %q", got)
+	}
+}
+
 // Only the names a land gives, and nothing else with them.
 func TestHostTakesNoOtherChangeWithARename(t *testing.T) {
 	t.Parallel()

@@ -197,7 +197,7 @@ func offerObjects(ctx context.Context, env []string, repo, base, landed, sha, ap
 	}
 	ids.Write(since)
 	pairs := [][2]string{{base, landed}}
-	for _, c := range []string{approved, reviewed} {
+	for _, c := range slices.Compact([]string{sha, approved, reviewed}) {
 		if !hasCommit(ctx, env, repo, c) {
 			continue
 		}
