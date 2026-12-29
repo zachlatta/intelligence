@@ -1609,6 +1609,12 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		if reasons[r.ID] != "" {
 			continue
 		}
+		if reason, err := handoverHold(ctx, tx, r); err != nil {
+			return false, err
+		} else if reason != "" {
+			reasons[r.ID] = reason
+			continue
+		}
 		// Never start an unlaunched run on an ephemeral devbox whose remaining lifetime before
 		// teardown is shorter than the workflow's typical run duration.
 		if r.Status == Queued && r.ResumeQueuedAt == nil && r.WorkspaceID == "" && r.StartRetryAt == nil {
@@ -1797,9 +1803,10 @@ func (e *Engine) dequeue(ctx context.Context, tx pgx.Tx, r run, stage, why, admi
 }
 
 // startAttempt rolls back partial startup writes (including model allocations) in a
-// savepoint. A disabled subscription ends this run in the outer transaction, freeing
-// its place in the queue; one whose model group has nothing eligible goes back in the queue to wait
-// for it (holdForModel). Other errors still roll back the caller's transaction.
+// savepoint. A disabled subscription, or saved work that is no longer kept (handover.go), ends this
+// run in the outer transaction, freeing its place in the queue; one whose model group has nothing
+// eligible goes back in the queue to wait for it (holdForModel). Other errors still roll back the
+// caller's transaction.
 func (e *Engine) startAttempt(ctx context.Context, tx pgx.Tx, r run, attempt func(pgx.Tx) error) (bool, error) {
 	err := pgx.BeginFunc(ctx, tx, attempt)
 	var noModel *noModelError
@@ -1807,18 +1814,23 @@ func (e *Engine) startAttempt(ctx context.Context, tx pgx.Tx, r run, attempt fun
 		return true, e.holdForModel(ctx, tx, r, noModel)
 	}
 	var disabled *fleet.DisabledProviderError
-	if !errors.As(err, &disabled) {
+	var gone *savedWorkGone
+	if !errors.As(err, &disabled) && !errors.As(err, &gone) {
 		return false, err
 	}
-	if err := e.event(ctx, tx, r, "error", nil, nil, disabled.Error()); err != nil {
+	msg := err.Error()
+	if disabled != nil {
+		msg = disabled.Error()
+	}
+	if err := e.event(ctx, tx, r, "error", nil, nil, msg); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status=$2, error=$3, pending_command=NULL,
 		start_retry_at=NULL, start_retry_queued=false, queue_reason='', updated_at=$4, finished_at=$4
-		WHERE id=$1`, r.ID, Failed, disabled.Error(), e.Now()); err != nil {
+		WHERE id=$1`, r.ID, Failed, msg, e.Now()); err != nil {
 		return false, err
 	}
-	if err := e.recordFailureAlert(ctx, tx, r, disabled.Error()); err != nil {
+	if err := e.recordFailureAlert(ctx, tx, r, msg); err != nil {
 		return false, err
 	}
 	return true, e.archiveRun(ctx, tx, r)
@@ -1906,6 +1918,11 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 				e.logAdmission(host, r.ID, "hold", reason, c.overrides.logSummary())
 				return conflict("%s", reason)
 			}
+		}
+		if reason, err := handoverHold(ctx, tx, r); err != nil {
+			return err
+		} else if reason != "" {
+			return conflict("%s", reason)
 		}
 		if r.StartRetryAt != nil {
 			for _, n := range runModelNeeds(r) {

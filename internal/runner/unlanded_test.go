@@ -133,3 +133,59 @@ func TestUnlandedKnowsADirectPushFromCatchingUp(t *testing.T) {
 	gitT(t, g.dir, "revert", "--no-edit", "HEAD")
 	g.read(0, 1)
 }
+
+// A run that goes on in another checkout has no reflog there of the commits it made in the first: that
+// one lists them (MadeIn), and with the list they are the run's in the second.
+func TestUnlandedKnowsWhatTheRunMadeInACheckoutBefore(t *testing.T) {
+	t.Parallel()
+	g := newUnlandedRig(t, "main")
+	g.write(g.dirOther, "theirs.txt", "theirs\n")
+	theirs := g.commit(g.dirOther, "theirs")
+	gitT(t, g.dirOther, "push", "-q", "origin", "HEAD:main")
+	gitT(t, g.dir, "pull", "-q", "--ff-only", "origin", "main")
+	g.write(g.dir, "mine.txt", "first try\n")
+	dropped := g.commit(g.dir, "mine")
+	g.write(g.dir, "mine.txt", "mine\n")
+	mine := g.commit(g.dir, "mine", "--amend")
+	g.write(g.dir, "more.txt", "more\n")
+	more := g.commit(g.dir, "more")
+	made, err := MadeIn(t.Context(), g.env, g.dir, "run", more)
+	if err != nil || !slices.Equal(made, []string{more, mine}) {
+		t.Fatalf("made %v %v, want %s and %s, not %s (dropped) or %s (read)", made, err, more, mine, dropped, theirs)
+	}
+	if made, err = MadeIn(t.Context(), g.env, g.dir, "run", mine); err != nil || !slices.Equal(made, []string{mine}) {
+		t.Fatalf("up to %s it made %v %v", mine, made, err)
+	}
+
+	next := filepath.Join(filepath.Dir(g.dir), "next")
+	gitT(t, filepath.Dir(next), "clone", "-q", g.origin, next)
+	gitT(t, next, "fetch", "-q", g.dir, "run")
+	gitT(t, next, "checkout", "-q", "-b", "run", more)
+	before := []string{more, mine, dropped} // the last never came
+	read := func(before ...string) Unlanded {
+		t.Helper()
+		gitT(t, next, "fetch", "-q", "origin")
+		u, err := ReadUnlanded(t.Context(), g.env, next, "run", "", g.start, before...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	if u := read(before...); u.Count != 2 || len(u.Landed) != 0 {
+		t.Fatalf("before they land: %+v, want 2 not landed", u)
+	}
+	// Under another name, only the list says whose they are.
+	gitT(t, next, "checkout", "-q", "-b", "renamed")
+	gitT(t, next, "branch", "-q", "-D", "run")
+	if u := read(before...); !slices.Equal(u.Commits, []string{more, mine}) {
+		t.Fatalf("on another branch: %+v, want both not landed", u)
+	}
+	// Landed as they are, the base branch has them, and only the list says that the run made them.
+	gitT(t, next, "push", "-q", "origin", "HEAD:main")
+	if u := read(); u.Count != 0 || len(u.Landed) != 0 {
+		t.Fatalf("without the list: %+v", u)
+	}
+	if u := read(before...); u.Count != 0 || !slices.Equal(u.Landed, []string{more, mine}) {
+		t.Fatalf("once landed: %+v, want both landed", u)
+	}
+}

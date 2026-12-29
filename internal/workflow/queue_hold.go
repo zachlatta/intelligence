@@ -116,11 +116,15 @@ func (c *capacity) holdIsNoHelp() string {
 }
 
 // waitsForRoom says that queued run q, with no room on host, waits for nothing else. One that waits for
-// its host to reconnect, for a model, for its retry to be due or on a devbox about to end would not start
-// with room either, so the queue does not hold for it. What startNext holds any run for comes first,
-// before the answers that only some runs get. It only reads: startNext records those waits.
+// its host to reconnect or to update its client (handoverHold), for a model, for its retry to be due or on
+// a devbox about to end would not start with room either, so the queue does not hold for it. What startNext
+// holds any run for comes first, before the answers that only some runs get. It only reads: startNext
+// records those waits.
 func (e *Engine) waitsForRoom(ctx context.Context, tx pgx.Tx, host string, q run) (bool, error) {
 	if why, err := e.wakeHold(ctx, tx, q); err != nil || why != "" {
+		return false, err
+	}
+	if why, err := handoverHold(ctx, tx, q); err != nil || why != "" {
 		return false, err
 	}
 	needs := runModelNeeds(q)

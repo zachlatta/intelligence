@@ -30,6 +30,8 @@ type quotaRecovery struct {
 	Epoch   string           `json:"epoch"`
 	Turn    string           `json:"turn"`
 	Pending map[int64]string `json:"pending,omitempty"` // prompts not yet sent, by event
+	Wake    string           `json:"wake,omitempty"`    // the message that ended the recovery
+	Sent    map[int64]string `json:"sent,omitempty"`    // the prompts it took from Pending, for a move before it arrives (carryMessages)
 }
 
 func (r run) quotaHeld() bool {
@@ -144,6 +146,10 @@ func (e *Engine) quotaHold(ctx context.Context, tx pgx.Tx, r run) (bool, error) 
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
+		return false, err
+	}
+	// One that is leaving its devbox gets another agent at home, whatever this one's quota.
+	if leaving, err := goingHome(ctx, tx, r); err != nil || leaving {
 		return false, err
 	}
 	q := &quotaRecovery{Old: r.Orchestrator, Step: r.Step, Model: model}
@@ -552,17 +558,18 @@ func (e *Engine) finishQuota(ctx context.Context, tx pgx.Tx, r run, agent string
 	if err != nil {
 		return err
 	}
-	additional, queued, err := e.queuedInputs(ctx, tx, r, lost)
+	items, err := e.queuedInputs(ctx, tx, r, lost)
 	if err != nil {
 		return err
 	}
+	additional, queued := queuedPrompt(items)
 	r.Orchestrator = agent
 	q.Phase = "replaced"
 	if agent == q.Old {
 		q.Phase = "resumed"
 	}
 	q.Reason = ""
-	q.Pending = nil
+	q.Sent, q.Pending = q.Pending, nil
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET orchestrator_id=$2,status='running',error='',orchestrator_recovery=$3,
  updated_at=$4,idle_since=NULL,idle_observation='' WHERE id=$1`, r.ID, agent, q, e.Now()); err != nil {
 		return err
@@ -571,6 +578,9 @@ func (e *Engine) finishQuota(ctx context.Context, tx pgx.Tx, r run, agent string
 	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: agent, Text: withRedelivery(lost, prompt+"\n\n"+additional), Behavior: hostclient.Queue})
 	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
 	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET orchestrator_recovery=jsonb_set(orchestrator_recovery,'{wake}',to_jsonb($2::text)) WHERE id=$1`, r.ID, c.ID); err != nil {
 		return err
 	}
 	if err := e.carried(ctx, tx, r, lost, "redelivery", &c.ID); err != nil {

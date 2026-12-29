@@ -1504,27 +1504,30 @@ guessed from a task's text.
   each host's own folder, above): the one it came from, else its workflow's, else another. Its path on
   the box can be another repository on any other host, so it never goes to one without its project. With
   none, it stays: a queued run says in `queue_reason` which folders are in question, a run that lacks a
-  login asks as usual, and a run whose box expires is canceled with the reason (its branch is pushed).
+  login asks as usual, and a run whose box expires is canceled with the reason and where its saved work is.
 - **A missing login sends the run home, once.** A run on a box that asks for a credential, or fails
-  with `--blocked-by credential`, neither waits for a person nor fails: its branch is pushed, and it is
-  queued on its own host at the same step (a `devbox_return` event). Its new orchestrator is told that part of
-  the step may be done already, and to check before repeating anything outside the repository (a
-  message, an order). Any ask that would get a password field counts, on a sign-off step too. An agent
-  on a box that reads PDW is told so when it starts, and that a PDW write, the vault or SSH to another
-  computer is a missing login too. Any other ask
-  there must say what it is about with `--blocked-by`, or it is refused before anyone is asked, so a
-  login asked for in other words is named first; a sign-off needs that only when its note mentions
-  logins. After that it never goes to a box again, and asks as usual. An account with no
-  other host has nowhere to send it, so there the ask waits as usual.
+  with `--blocked-by credential`, neither waits for a person nor fails: its branch is saved on the
+  server ([Moving a run off a burst devbox](architecture.md#moving-a-run-off-a-burst-devbox)), and it is queued on its own host at the same step
+  (a `devbox_return` event). If its work cannot be saved within 10 minutes of the box first being
+  asked it fails, says where the work is, and keeps its worktree; a box whose client is too old to
+  be asked is waited for instead. Its new orchestrator is told that part of the step may be done
+  already, and to check before repeating anything outside the repository (a message, an order). Any
+  ask that would get a password field counts, on a sign-off step too. An agent on a box that reads
+  PDW is told so when it starts, and that a PDW write, the vault or SSH to another computer is a
+  missing login too. Any other ask there must say what it is about with `--blocked-by`, or it is
+  refused before anyone is asked, so a login asked for in other words is named first; a sign-off
+  needs that only when its note mentions logins. After that it never goes to a box again, and asks
+  as usual. An account with no other host has nowhere to send it, so there the ask waits as usual.
 - **Landing and deploying run on the run's own computer.** A V1 run on a box goes home the same way,
   without its agent asking, as it moves into a step that lands or deploys: one whose id is `land` or
-  `deploy`, or has either word in it (`land-and-deploy`). `workflow land` from a box at that step
-  sends it home too. The step starts there with another agent, which is told if the branch could not be
-  pushed. Every agent on a box is told this as it starts, whether or not the box reads PDW. The run
-  stays off boxes from then on; a retry or follow-up of it may use one. Only a run no permanent host
-  can take lands from its box. With an ask made ahead for that step (`--for-step`) still unanswered, the
-  run waits at home, its ask still on show, with no agent; the answer starts the step there, and goes to
-  its agent. An answer given while the branch is still being pushed is kept for that agent too.
+  `deploy`, or has either word in it (`land-and-deploy`). `workflow land` from a box at that step sends
+  it home too. The step starts there with another agent, on the whole of the run's work: it never lands
+  an older branch in place of work that was not saved. Every agent on a box is told this as it starts,
+  whether or not the box reads PDW. The run stays off boxes from then on; a retry or follow-up of it may
+  use one. Only a run no permanent host can take lands from its box. With an ask made ahead for that
+  step (`--for-step`) still unanswered, the run waits at home, its ask still on show, with no agent; the
+  answer starts the step there, and goes to its agent. An answer given while the work is still being
+  saved is kept for that agent too.
 - **An ask that waits.** A run that leaves its box while it waits on an ask only the owner may answer, or
   for a secret, waits at home the same way. The agent that starts with the answer is told the question
   too. A run on any other ask goes on at home without the answer.
@@ -2737,7 +2740,8 @@ Runs with no commits of their own notice nothing.
   (`runner.ReadUnlanded`), after fetching origin. The run's own commits are those made in that
   checkout since the run was created, as its reflogs say, and those on the run's branch; commits of a
   branch it only read are not. The base branch is origin's default, or in a repository with no remote
-  the local `main` or `master`, or else the branch the run's was made from.
+  the local `main` or `master`, or else the branch the run's was made from. A run that came home from a
+  burst devbox ([Moving a run off a burst devbox](architecture.md#moving-a-run-off-a-burst-devbox)) also owns the commits it made there, which it brought with it.
 - **They are on the base branch.** A commit has landed when it is there as it is, when a commit there
   makes the same change (rebased), or when the branch's whole change is there (squashed). Its author,
   time and subject are no evidence. If commits are left, the run does one of three things: lands
@@ -2855,6 +2859,8 @@ The command answers with the run at once. The run's end wakes the bot with what 
   again. Canceling it before the grant ends it with nothing sent, and frees its claim and the request. After the grant a
   cancel is refused (409), as it could not take back what was sent: the run keeps its claim, ends by itself within the
   times above and wakes its bot with the outcome.
+- **On a burst devbox** that is torn down, it is not moved to another host, as it has no agent or work to move. Nothing is
+  sent if it had not been let act, and the outcome is `unknown` if it had and no look shows what came of it.
 - **Secrets.** A request that holds what looks like one is refused, and what a provider printed is cleaned on the host
   and again before it is stored.
 
@@ -3782,7 +3788,8 @@ the report went stale. Wakes on a disconnected host wait for it to return.
 
 Transcript messages to the orchestrator or any worker keep their command and delivery
 options while held (`workflow_run_held_commands`). The delivery timeout starts on release.
-If the run ends or changes hosts first, the command fails with the reason.
+If the run ends first, the command fails with the reason. A run that goes home from a burst
+devbox takes them along ([Moving a run off a burst devbox](architecture.md#moving-a-run-off-a-burst-devbox)).
 
 The host can report an agent as idle while a background command runs. When the command
 finishes, the agent can start working independently. Its work counts as soon as the host
@@ -3899,7 +3906,8 @@ waits are over well before 45 minutes, so only the few that drag on hold anyone.
 - a start retry of a run whose project finder or orchestrator has run never waits behind it either: its
   room is kept for it, and the run fails if the retry is not sent in time;
 - a run that only the checks of heavy starts keep waiting holds only other heavy runs;
-- a run that waits for something else than room (its host to reconnect, a model, its retry to be due,
+- a run that waits for something else than room (its host to reconnect, or to update its client before it
+  can start the run from its saved work, a model, its retry to be due,
   its repository's turn) holds none, however long it waits.
 
 Every move, launch and answer on the host waits for that lock, so nothing read under it may turn slow

@@ -118,6 +118,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/workflow-runs/{id}/dependencies":            {Trail: "audit_events"},
 	"POST /api/workflow-runs/{id}/resume":                  {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/schedule/end":            {Trail: "workflow_run_events", ExemptReason: "a schedule a run ends is on that run's events; each request, refused ones too, is on workflow_schedule_end_requests"},
+	"PUT /api/workflow-runs/{id}/handover":                 {ExemptReason: "only the burst devbox a run is on stores its work, and only for a save command the server queued; run_handovers keeps the host, commit, size and times"},
 	"POST /api/workflow-runs/{id}/retry":                   {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/moves":                   {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/answers":                 {Trail: "audit_events"},

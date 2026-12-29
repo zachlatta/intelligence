@@ -535,6 +535,39 @@ func TestFixedActionLostHostIsLookedUpNotRepeated(t *testing.T) {
 	}
 }
 
+// Its host is a burst devbox that is torn down: no agent is started for it at home, and it ends by itself.
+func TestFixedActionOnATornDownDevboxStartsNoAgentAtHome(t *testing.T) {
+	t.Parallel()
+	f := newFixedLab(t)
+	run := f.started(ciRequest)
+	f.next()
+	keyOf(t, f.h, "host-2")
+	for _, sql := range []string{
+		`INSERT INTO hosts (name, last_seen, projects) VALUES ('host-2', now(), '[{"directory":"/w/app","name":"app","kind":"git"}]')
+			ON CONFLICT (name) DO UPDATE SET projects = excluded.projects`,
+		`UPDATE hosts SET ephemeral = true, draining = true WHERE name = 'host-1'`,
+	} {
+		if _, err := f.d.Owner.Exec(t.Context(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.engine().EvacuateFromDevbox(t.Context(), f.h.(*testServer).acct.ID, run, "the devbox is at its cap"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.scalar(`SELECT status || ' on ' || host FROM workflow_runs WHERE id = $1`, run); got != "running on host-1" {
+		t.Errorf("the run is %s, want running on host-1", got)
+	}
+	later := time.Now().Add(11 * time.Minute)
+	f.engine().Now = func() time.Time { return later }
+	if err := f.engine().ReconcileFixedActions(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.scalar(`SELECT status || ' on ' || host FROM workflow_runs WHERE id = $1`, run); got != "failed on host-1" || f.action(run, "outcome") != "refused" || f.writes != 0 {
+		t.Errorf("the run is %s, outcome %s, %d provider actions", got, f.action(run, "outcome"), f.writes)
+	}
+	f.wantNoAgent()
+}
+
 // The provider acted and its answer was lost, with a credential in what the tool printed.
 func TestFixedActionLostAnswerIsReconciledAndRedacted(t *testing.T) {
 	t.Parallel()

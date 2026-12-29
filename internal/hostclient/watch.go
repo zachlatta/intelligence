@@ -71,6 +71,11 @@ type Watcher struct {
 	Visibility func(ctx context.Context, origin string) string
 	// HostHooks, when set, are the commit hooks a public repository's workflow worktrees get.
 	HostHooks *HostHooks
+	// Handovers takes runs' branches to and from the server (handover.go); Client sets it. Nil: the
+	// host refuses to save or start one.
+	Handovers *HandoverLink
+	// HandoverLimit is the largest bundle the host sends; default MaxHandoverBytes.
+	HandoverLimit int64
 	// BotsDir is where each bot's own directory is (bots.go); "" is
 	// ~/.local/share/intelligence/bots.
 	BotsDir        string

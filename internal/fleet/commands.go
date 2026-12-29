@@ -110,7 +110,7 @@ func (r *Registry) EnqueueWithAdmission(ctx context.Context, host, kind string, 
 		case hostclient.StopRunAgentsKind:
 			// ends processes, on the word of whoever names the run's agents: only the engine does
 			return &BadCommandError{errors.New("stop_run_agents is queued only when a workflow run ends")}
-		case hostclient.DevboxSyncSSHKind, hostclient.DevboxEnsureRepoKind, hostclient.DevboxCheckReadinessKind, hostclient.DevboxPushBranchKind,
+		case hostclient.DevboxSyncSSHKind, hostclient.DevboxEnsureRepoKind, hostclient.DevboxCheckReadinessKind, hostclient.DevboxSaveBranchKind,
 			hostclient.DevboxUploadSessionsKind:
 			return &BadCommandError{fmt.Errorf("%s is queued only by devbox management", kind)}
 		}
@@ -308,8 +308,10 @@ type ClaimOptions struct {
 }
 
 // Claim marks eligible commands sent and returns them oldest first. Overdue
-// commands expire. A retry delivery, and a command for a bot lane's own folder (laneId), requires
-// support reported on the current stream: an older host refuses the one's key and the other's field.
+// commands expire. A retry delivery, a command for a bot lane's own folder (laneId), and a run's
+// branch handed over (devbox_save_branch, handover), requires support reported on the current
+// stream: an older host refuses the first's key, and the others' fields and kind. A
+// devbox_push_branch that an older server queued is never sent: it pushed a run's branch to GitHub.
 // From its deliver_by on, a command goes only to a host that has said it runs it: one it never
 // answered for may never have reached it. A host that did get it reports its result unasked.
 func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions, at time.Time) ([]Command, error) {
@@ -331,7 +333,10 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 			-- a bot's turn or gate goes to no host that has stopped being allowed to run them since it was queued
 			AND (status <> 'queued' OR kind NOT IN ('bot_turn_start', 'bot_gate_run') OR EXISTS (SELECT 1 FROM hosts WHERE name = $1 AND bot_turns_allowed))
 			AND (status = 'queued' OR (status IN ('sent', 'running')
-				AND CASE WHEN idempotency_key = '' AND NOT args ? 'laneId' THEN $3::boolean ELSE $6::boolean END))
+				AND CASE WHEN idempotency_key = '' AND NOT args ? 'laneId' AND NOT args ? 'handover' AND kind <> 'devbox_save_branch' THEN $3::boolean ELSE $6::boolean END))
+			AND kind <> 'devbox_push_branch'
+			AND ((NOT args ? 'handover' AND kind <> 'devbox_save_branch') OR ($5 AND EXISTS (
+				SELECT 1 FROM hosts WHERE name = $1 AND stream_id = NULLIF($4, '')::uuid AND start_retry_keys AND run_handovers)))
 			AND (NOT args ? 'laneId' OR ($5 AND EXISTS (
 				SELECT 1 FROM hosts WHERE name = $1 AND stream_id = NULLIF($4, '')::uuid AND start_retry_keys AND bot_lanes)))
 			AND (idempotency_key = '' OR ($5 AND EXISTS (

@@ -254,6 +254,12 @@ func (e *Engine) admitChatLocked(ctx context.Context, tx pgx.Tx, r run) (string,
 	if r.ResumeQueuedAt != nil {
 		return r.ID, nil
 	}
+	if r.ID == "" {
+		return "", nil
+	}
+	if leaving, err := goingHome(ctx, tx, r); err != nil || leaving {
+		return r.ID, err // for the agent at home (carryMessages)
+	}
 	if !r.Waits {
 		return "", nil
 	}
@@ -327,6 +333,9 @@ func (e *Engine) wakeRun(ctx context.Context, tx pgx.Tx, r run, kind, text, prom
 func (e *Engine) needsWakeAdmission(ctx context.Context, tx pgx.Tx, r run) (bool, error) {
 	if !r.Waits || r.Status != Running && r.Status != Stalled || r.Runtime != RuntimePaseo || r.skipsQueue() || r.Scheduled {
 		return false, nil
+	}
+	if leaving, err := goingHome(ctx, tx, r); err != nil || leaving {
+		return false, err // nothing wakes it on the box it leaves
 	}
 	var busy bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS (`+freshOrchestratorSQL+`

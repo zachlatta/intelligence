@@ -379,9 +379,11 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
     spend cap if that is sooner. So a hard-end teardown begins 15 minutes earlier than the wipe needs
     (`UploadRetryMargin`, `final_upload_lead_min`): room for four tries that each hang for 2 minutes,
     or five that fail at once, which outlasts a PDW deploy or a reboot of the box, for 3% of an
-    eight-hour box. Placement and a waiting run's page count it. A branch push still gets its whole
-    wipe budget; one that hangs through it leaves the sessions one try. A teardown that begins with no
-    time left (the server was down, say) takes one try of 2 minutes at most out of the wipe's budget.
+    eight-hour box. Placement and a waiting run's page count it. Saving the runs' branches comes
+    first and may take a whole wipe budget; a save that hangs through it, or a move home that keeps
+    failing, leaves the sessions one try.
+    A teardown that begins with no time left (the server was down, say) takes one try of 2 minutes at
+    most out of the wipe's budget.
   - *What it can cost.* An idle box that cannot be saved is kept from its idle timeout until then: with
     the defaults (1 hour idle, 8 hours' life, 20 minutes' wipe) at most 6 h 40 min longer than before,
     six more billed hours. A box ordered with a longer life can be kept longer.
@@ -503,14 +505,15 @@ server refuses to start with any other value.
   to the cap. When a hard-lifetime or spend-cap
   teardown starts on a box with started V1 runs, the reconciler evacuates them instead of canceling
   outright: it keeps the box in `draining` (holding broker lease revocation and disk wiping) while a
-  `devbox_push_branch` command commits any uncommitted work and pushes each run's branch to `origin`
-  within the wipe budget. Once the push succeeds, the run is re-queued on its home host (the
-  permanent host it last came from, else its workflow's),
-  preserving its step, worktree branch and any pending reply (the home host fetches `origin/<branch>`,
-  recording a `worktree_base_fallback` event if missing, and starts the new orchestrator at the saved
-  step with handoff context) with a `moved` event, and then leases are revoked and wiping proceeds.
-  If a branch push fails, times out within the wipe budget, or no home host is available, the
-  reconciler falls back to `CancelWithReason` before wiping. Queue placement and admission
+  `devbox_save_branch` command commits any uncommitted work and hands each run's branch to the server
+  as a git bundle, within the wipe budget. Nothing is pushed to any remote (docs/architecture.md, Moving a
+  run off a burst devbox). Once the branch is stored, the run is re-queued on its home host (the
+  permanent host it last came from, else its workflow's), preserving its step, worktree branch and any
+  pending reply, with a `moved` event: that host starts the new orchestrator at the saved step, in a
+  worktree with the saved work, with handoff context. Then leases are revoked and wiping proceeds.
+  A failed save or move is tried again on the next ticks. When the wipe budget is over
+  (it counts from `devbox_instances.evacuation_started_at`), the reconciler falls back
+  to `CancelWithReason`, which says where the work is, before wiping. Queue placement and admission
   also refuse to re-home, auto-place or start an unlaunched run on any devbox whose remaining
   lifetime (`hard_expires_at` minus wipe budget and that lead) is shorter than the workflow's p75
   succeeded run duration (2-hour floor), preferring newer boxes, and waiting asks on an active devbox display the

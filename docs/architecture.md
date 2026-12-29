@@ -314,7 +314,8 @@ The hierarchy is hosts > workspaces > agents:
   and `approved`; never deleted when expired or withdrawn, with the view `workflow_standing_input_status`
   adding `workflow_name`, `effective_status` and `active`), `workflow_proposals` (including `secret_slots`: metadata-only optional secret slot
   declarations on run proposals, never values; exposed by `workflow_proposal_status`), `workflow_run_reply_threads` (the email thread a run started from
-  another run's proposal replies in), `workflow_run_secrets` (temporary secrets for a run, either requested
+  another run's proposal replies in), `run_handovers` and `run_handover_chunks` (the work of a run on its way off a burst devbox, as a
+  sealed git bundle), `workflow_run_secrets` (temporary secrets for a run, either requested
   on an `ask` with `source = 'ask'` and `ask_event_id` set, or attached at launch with
   `source = 'launch'` and `ask_event_id` NULL: name, purpose, username, status, who stored each and
   when, when it expires or was wiped and why, and its value only as AES-256-GCM ciphertext sealed
@@ -832,7 +833,10 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
   command fails but its result still names the workspace it made. A worktree with no `base` for a
   run's orchestrator (labels `intelligence.run` and `intelligence.role=orchestrator`) starts from
   origin's freshly fetched default branch; if that fetch fails, Paseo uses its usual base and the
-  result says `worktreeBaseFallback: true`.
+  result says `worktreeBaseFallback: true`. With `handover` (`id`, `runId`, `branch`, `head`, `bytes`,
+  `sha256`; only the workflow engine sends it, to a host with `hosts.run_handovers`) in place of
+  `base`, the worktree starts from a run's work saved off a burst devbox: see
+  [Moving a run off a burst devbox](#moving-a-run-off-a-burst-devbox). The result then confirms the commit the worktree has (`handoverHead`).
 - `create_agent`: `provider` (`claude`, `codex`, ...), `workspaceId` (it runs in that workspace's
   directory) or `cwd`, and optionally `model`, `thinking`, `mode`, `title`, `prompt` (its first
   message) and `labels`. The agent is labelled `intelligence.command=<command id>`.
@@ -901,6 +905,10 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
 - `devbox_header_wipe`: no arguments. A devbox host (`HOST_DEVBOX_WIPE=on`) destroys the LUKS
   header under `/` (`devbox-wipe header --live`); any other host refuses it. Only devbox teardown
   queues it: the commands API refuses it (`deploy/devbox/README.md`).
+- `devbox_save_branch`: `runId`, `workspaceId`, `branch`. A burst devbox hands the branch in that
+  workspace to the server (below). The result has the branch's `handoverHead` and, when there was
+  uncommitted work, the commit that saved it (`savedCommit`), also when a later part failed. The
+  commands API refuses it too.
 
 Delivery is at least once: a command sent down a stream that dropped before its result arrived is
 sent again when the host reconnects. Creations and messages carry the command id to Paseo as their
@@ -915,6 +923,101 @@ that arrives after expiry replaces it. One with a `deliver_by` (a bot's one-time
 `tooLateAfter`) is sent to no host from then on, for the first time or again, unless the host has said it runs
 it; still `queued` then, it is `expired` at that time. A host that has it keeps the whole expiry.
 
+
+### Moving a run off a burst devbox
+
+Nothing on the way is pushed to a remote: no gate has checked
+the branch yet, and the repository may be public.
+
+1. The devbox commits what is uncommitted, fetches the default branch, makes a git bundle of the
+   commits that branch lacks and streams it to the server with its host key (`PUT
+   /api/workflow-runs/{id}/handover`). The bundle may be 128 MiB; over that, the save fails saying so.
+   With it go the ids of the commits the run made there (`run_handovers.made_commits`, the newest 100).
+2. The server keeps it in `run_handovers` and, in pieces of up to 1 MiB, `run_handover_chunks`.
+   Each piece is sealed with `INTELLIGENCE_SECRETS_KEY`, since every host key of the account can read
+   its rows by SQL. Only the devbox the run is on may store it, and only when asked.
+3. Once it is stored, the run is queued on its home host, which fetches the default branch, then the
+   bundle (`GET` on the same route, for the run's home host only). It checks the sum, that it has the
+   commits the bundle builds on (one that a force push removed is fetched by its id), `git bundle
+   verify`, and that the branch is at the head the devbox reported; then it starts the worktree there.
+4. The home host confirms that commit, and the server deletes the bundle in the same transaction
+   that sets the run running.
+
+A save that fails is asked for again 15 seconds later, until the time for it is over: the wipe
+budget at a teardown; after a missing login or on the way to a landing, 10 minutes from the first
+time the devbox was asked. Each failure is a `devbox_save` event. Out of time, the run stops and
+says where its work is; the wipe is never held longer. A run never starts from the default branch in
+place of its saved work: a start that fails is retried as any other, then the run fails and names
+the bundle. The server keeps the bundle for as long as the run is going and 7 days after it ended;
+`intelligence workflow saved-work --run <id> --out <file>` fetches it, on the run's home host. Only
+a run that had started nothing on the devbox starts afresh.
+Until its saved work is collected, a run goes to no other burst devbox: not by the queue, a retry or
+host `auto`, and not by name.
+
+What was on its way to the run's agents goes home too (`internal/workflow/moved_messages.go`), as it was
+sent to a devbox that is about to be gone: transcript messages held until the run had room, messages the
+devbox had not taken or not answered for, and inputs, replies and notices that did not arrive. Transcript
+messages and inputs, with their files, become inputs of the run and reach the orchestrator that starts at
+home, one for a worker saying which; replies and notices are in what it starts with. The command of a
+transcript message then reads `succeeded`, with the run's id as its result: the run has it. What the agent
+on the devbox had already been given is not sent again, but for the latest reply. A message to a run that
+is leaving a devbox that stays up is held for home at once, and fails if the run ends first.
+
+A quota recovery ([Hosts that come and go](hosts-and-scheduling.md#hosts-that-come-and-go)) stays behind on the devbox. The
+replies and inputs that waited for it go home, also when the message that ended it had not reached the
+agent, and none begins for a run that is leaving.
+
+A follow-up run whose earlier agent is gone (its host says so) waits on its devbox for the one that
+replaces it. When it leaves before that, the work saved is that of the workspace on its branch there.
+
+The commit that saves uncommitted work skips the repository's commit hooks: a hook that refuses
+half-done work would lose it, and the commit goes nowhere public. The agent that goes on at home is
+told to undo that commit (`git reset --soft`) and commit again through the hooks before it pushes
+anything. The checks of a landing (preflight, the gates, the hooks at home) are unchanged.
+
+A host whose client is older than this (`hosts.run_handovers` false) gets neither command. A run
+that leaves such a devbox for a missing login or to land waits on it, running, until the client has
+updated, and then has its 10 minutes. Its work is only there meanwhile, so it never fails for the
+wait: the teardown at the devbox's lifetime or spend cap is the last limit, with the wipe budget as
+ever. One `devbox_save` event says so. Going home, a run waits in its home host's queue, saying so
+there. A `devbox_push_branch`, which older servers queued, is never sent.
+
+While a run waits to leave its devbox it counts as active, so the devbox is not drained or deleted
+as idle, and nothing wakes its agent there: the stall watchdog (its second try of a failed wake-up
+included), login recovery and a returned model leave it alone, and an answer, message or additional
+input is kept for the agent that starts at home.
+
+**Going back to a server from before this.** Fix forward instead: an older server asks a devbox for the
+push that newer clients refuse, and cannot read the work saved here, so a run on its way home would go on
+without its commits. Go back only when this query, which changes nothing, says `yes`:
+
+```sql
+SELECT CASE WHEN leaving_runs + open_handovers + ending_devboxes = 0 THEN 'yes' ELSE 'no' END AS may_go_back, s.*
+FROM (SELECT
+  (SELECT count(*) FROM workflow_runs r JOIN hosts h ON h.name = r.host
+    WHERE h.ephemeral AND h.archived_at IS NULL
+      AND r.burst_barred IN ('returned', 'landing', 'scheduled_landing')) AS leaving_runs,
+  (SELECT count(*) FROM run_handovers WHERE collected_at IS NULL AND dropped_at IS NULL) AS open_handovers,
+  (SELECT count(*) FROM devbox_instances d JOIN hosts h ON h.name = d.host_name
+    WHERE h.run_handovers AND d.state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
+      AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.host = d.host_name AND r.runtime <> 'container'
+        AND r.status NOT IN ('succeeded', 'failed', 'canceled'))
+      AND (d.state = 'draining' OR h.draining
+        OR d.hard_expires_at - make_interval(mins => d.final_upload_lead_min) <= now() + interval '80 minutes'
+        OR least(d.accrued_usd + d.hourly_usd, nullif(d.monthly_usd, 0)) >= d.spend_cap_usd)) AS ending_devboxes) s;
+```
+
+- `leaving_runs`: runs still on a devbox and marked to leave it, for a missing login or to land, one that
+  waits for the devbox's client to update included.
+- `open_handovers`: saved work (or an upload under way) that no home host has collected.
+- `ending_devboxes`: devboxes with V1 runs that are draining, or whose teardown is at most an hour away:
+  80 minutes before the hard end is that hour and the longest wipe budget, and the next hour's price
+  reaches the spend cap. One stops counting once its client reports the older version again
+  (`hosts.run_handovers` false).
+
+Run it as the database's owner (`/api/sql` answers for one account only), right before going back: the
+answer holds only for that moment. Until each devbox's client has followed the server back, a run that
+starts to leave one can still lose what is only there.
 
 ### Diffs
 

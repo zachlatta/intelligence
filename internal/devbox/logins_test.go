@@ -46,8 +46,8 @@ func newLogins(t *testing.T) *loginsFixture {
 	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1, projects = $2::jsonb, providers = $3::jsonb
 		WHERE name = 'seed-host'`, f.now, loginsRepos, finderProviders)
 	f.exec(`UPDATE workflow_versions SET definition = $2 WHERE workflow_id = $1`, f.workflow, fmt.Sprintf(loginsDef, "seed-host"))
-	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, projects, providers)
-		VALUES ($1, gen_random_uuid(), true, $2, true, $3::jsonb, $4::jsonb)`, loginsBox, f.now, loginsRepos, finderProviders)
+	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, projects, providers, run_handovers)
+		VALUES ($1, gen_random_uuid(), true, $2, true, $3::jsonb, $4::jsonb, true)`, loginsBox, f.now, loginsRepos, finderProviders)
 	f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ($1, $2, 'hash-l-1', $3)`, loginsBox, f.accountID, f.now)
 	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, state, hourly_usd, created_at, ready_at, hard_expires_at)
 		VALUES ($1, $2, 'hetzner_auction', 'ready', 0.18, $3, $3, $4)`, f.accountID, loginsBox, f.now, f.now.Add(8*time.Hour))
@@ -653,15 +653,15 @@ func TestARunMissingALoginOnABoxGoesHomeOnce(t *testing.T) {
 			if n := f.text(`SELECT count(*)::text FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, run); n != "0" {
 				t.Error("a person was asked while the run was on the box")
 			}
-			// Its branch is pushed first, however long the box takes to say so.
+			// Its branch is saved first, however long the box takes to say so.
 			f.pass()
-			f.on(run, loginsBox, "while its branch is being pushed")
-			push := f.text(`SELECT id::text FROM commands WHERE host = $1 AND kind = $2 AND args->>'runId' = $3`, loginsBox, hostclient.DevboxPushBranchKind, run)
-			f.exec(`UPDATE commands SET status = 'succeeded', finished_at = $2 WHERE id = $1`, push, f.now)
-			if err := f.eng.CommandUpdated(t.Context(), push); err != nil {
+			f.on(run, loginsBox, "while its branch is being saved")
+			save := f.saveCommand(run)
+			f.saved(run, save, "", f.now)
+			if err := f.eng.CommandUpdated(t.Context(), save); err != nil {
 				t.Fatal(err)
 			}
-			f.on(run, "seed-host", "after its branch was pushed")
+			f.on(run, "seed-host", "after its branch was saved")
 			if got := f.text(`SELECT status || ' ' || step || ' ' || branch FROM workflow_runs WHERE id = $1`, run); got != "queued 1 wf-work" {
 				t.Errorf("run = %q, want queued at its step with its branch", got)
 			}
@@ -686,8 +686,8 @@ func TestARunMissingALoginOnABoxGoesHomeOnce(t *testing.T) {
 			if err := json.Unmarshal([]byte(f.text(`SELECT c.args::text FROM commands c JOIN workflow_runs r ON r.launch_command = c.id WHERE r.id = $1`, run)), &ws); err != nil {
 				t.Fatal(err)
 			}
-			if ws.Base != "origin/wf-work" {
-				t.Errorf("worktree base = %q, want its pushed branch", ws.Base)
+			if ws.Base != "" || ws.Handover == nil || ws.Handover.Head != savedHead {
+				t.Errorf("worktree starts from %q, %+v, want its saved work", ws.Base, ws.Handover)
 			}
 			for _, want := range []string{"already", "message", "order", "step 2 of 2"} {
 				if !strings.Contains(ws.Agent.Prompt, want) {
@@ -719,18 +719,18 @@ func (f *loginsFixture) landAfter(id string) {
 			fmt.Sprintf(`"prompt":"send it"},{"id":%q,"title":"Ship it","kind":"work","prompt":"ship it"},{"id":"after","title":"After","kind":"work","prompt":"after"}`, id), 1))
 }
 
-// pushed finishes the box's push of run's branch with status.
-func (f *loginsFixture) pushed(run, status, errText string) {
+// arrives has the box's save of run's branch arrive.
+func (f *loginsFixture) arrives(run string) {
 	f.t.Helper()
-	push := f.text(`SELECT id::text FROM commands WHERE host = $1 AND kind = $2 AND args->>'runId' = $3`, loginsBox, hostclient.DevboxPushBranchKind, run)
-	f.exec(`UPDATE commands SET status = $2, error = $3, finished_at = $4 WHERE id = $1`, push, status, errText, f.now)
-	if err := f.eng.CommandUpdated(f.t.Context(), push); err != nil {
+	save := f.saveCommand(run)
+	f.saved(run, save, "", f.now)
+	if err := f.eng.CommandUpdated(f.t.Context(), save); err != nil {
 		f.t.Fatal(err)
 	}
 }
 
-// Landing and deploying run on a run's own computer: as a run on a box enters that step, its branch
-// is pushed and it starts the step at home, though nothing is missing and its work is allowed there.
+// Landing and deploying run on a run's own computer: as a run on a box enters that step, its work
+// is saved and it starts the step at home, though nothing is missing and its work is allowed there.
 func TestARunOnABoxGoesHomeToLand(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ step, move string }{{"land", "next"}, {"land", "skip"}, {"deploy", "next"}, {"land-and-deploy", "next"}} {
@@ -748,14 +748,14 @@ func TestARunOnABoxGoesHomeToLand(t *testing.T) {
 				t.Errorf("the agent on the box was told %q", msg)
 			}
 			f.pass()
-			f.on(run, loginsBox, "while its branch is being pushed")
+			f.on(run, loginsBox, "while its work is being saved")
 			for _, again := range []string{"land", "next", "ask"} {
 				if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: again, Summary: "x", Note: "x"}); err == nil || !strings.Contains(err.Error(), "own computer") {
 					t.Errorf("%s from the box while it goes home: %v", again, err)
 				}
 			}
-			f.pushed(run, "succeeded", "")
-			f.on(run, "seed-host", "after its branch was pushed")
+			f.arrives(run)
+			f.on(run, "seed-host", "after its work was saved")
 			if got := f.text(`SELECT status || ' ' || step || ' ' || branch || ' ' || burst_barred FROM workflow_runs WHERE id = $1`, run); got != "queued 2 wf-work landing" {
 				t.Errorf("run = %q, want queued at the landing step with its branch", got)
 			}
@@ -801,8 +801,9 @@ func TestALandOnABoxIsSentHome(t *testing.T) {
 	}
 }
 
-// A push that failed is said to the agent that lands at home, so it does not land an old branch.
-func TestALandingAfterAFailedPushSaysSo(t *testing.T) {
+// A run that lands goes home only with the whole of its work: a save that failed is asked for again,
+// and what the agent at home starts from is what was saved.
+func TestALandingNeverStartsWithoutItsWork(t *testing.T) {
 	t.Parallel()
 	f := newLogins(t)
 	f.allow("example/app")
@@ -811,14 +812,30 @@ func TestALandingAfterAFailedPushSaysSo(t *testing.T) {
 	if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: "next", Summary: "Sent."}); err != nil {
 		t.Fatal(err)
 	}
-	f.pushed(run, "failed", "remote hung up")
-	f.on(run, "seed-host", "after its push failed")
+	f.failed(run, f.now)
+	if err := f.eng.CommandUpdated(t.Context(), f.saveCommand(run)); err != nil {
+		t.Fatal(err)
+	}
+	f.on(run, loginsBox, "after a save failed")
+	f.now = f.now.Add(30 * time.Second)
+	f.pass()
+	if n := f.saves(run); n != "2" {
+		t.Fatalf("%s saves asked for, want another after the one that failed", n)
+	}
+	f.arrives(run)
+	f.on(run, "seed-host", "after its work was saved")
 	f.now = f.now.Add(time.Minute)
 	f.load("seed-host", 5)
 	f.pass()
-	prompt := f.text(`SELECT c.args->'agent'->>'prompt' FROM commands c JOIN workflow_runs r ON r.launch_command = c.id WHERE r.id = $1`, run)
-	if !strings.Contains(prompt, "remote hung up") || !strings.Contains(prompt, "do not land until") {
-		t.Error("the agent at home is not told that the branch may be old")
+	var ws hostclient.CreateWorkspaceArgs
+	if err := json.Unmarshal([]byte(f.text(`SELECT c.args::text FROM commands c JOIN workflow_runs r ON r.launch_command = c.id WHERE r.id = $1`, run)), &ws); err != nil {
+		t.Fatal(err)
+	}
+	if ws.Handover == nil || ws.Handover.Head != savedHead {
+		t.Errorf("the landing starts from %q, %+v, want its saved work", ws.Base, ws.Handover)
+	}
+	if !strings.Contains(ws.Agent.Prompt, "landing and deploying run on its own computer") {
+		t.Error("the agent at home is not told why the run moved")
 	}
 }
 
@@ -839,8 +856,14 @@ func TestARunWithNoOtherHostLandsOnItsBox(t *testing.T) {
 	}
 }
 
-// startsAtHome ends run's launch command at home, its agent up, and returns the prompt it started with.
+// startsAtHome ends run's launch command at home, its agent up on its saved work, and returns the prompt
+// it started with.
 func (f *loginsFixture) startsAtHome(run string) (prompt string) {
+	f.t.Helper()
+	return f.startsAtHomeAt(run, 2)
+}
+
+func (f *loginsFixture) startsAtHomeAt(run string, step int) (prompt string) {
 	f.t.Helper()
 	f.now = f.now.Add(time.Minute)
 	f.load("seed-host", 5)
@@ -849,23 +872,24 @@ func (f *loginsFixture) startsAtHome(run string) (prompt string) {
 		f.t.Fatalf("run is %s, want starting at home", s)
 	}
 	launch := f.text(`SELECT launch_command::text FROM workflow_runs WHERE id = $1`, run)
-	f.exec(`UPDATE commands SET status = 'succeeded', result = '{"workspaceId":"ws-home","agentId":"agent-home"}', finished_at = $2 WHERE id = $1`, launch, f.now)
+	f.exec(`UPDATE commands SET status = 'succeeded', result = jsonb_build_object('workspaceId', 'ws-home', 'agentId', 'agent-home', 'handoverHead', $3::text), finished_at = $2 WHERE id = $1`,
+		launch, f.now, savedHead)
 	if err := f.eng.CommandUpdated(f.t.Context(), launch); err != nil {
 		f.t.Fatal(err)
 	}
-	if got := f.text(`SELECT status || ' ' || step || ' ' || orchestrator_id FROM workflow_runs WHERE id = $1`, run); got != "running 2 agent-home" {
-		f.t.Fatalf("run is %q, want running at the landing step", got)
+	if got := f.text(`SELECT status || ' ' || step || ' ' || orchestrator_id FROM workflow_runs WHERE id = $1`, run); got != fmt.Sprintf("running %d agent-home", step) {
+		f.t.Fatalf("run is %q, want running at step %d", got, step)
 	}
 	return f.text(`SELECT args->'agent'->>'prompt' FROM commands WHERE id = $1`, launch)
 }
 
 // An ask ahead for the landing step holds that step when the run goes home to land: the run waits
 // there with no agent, the ask on show, and the answer starts the step, whether it comes once the
-// run is home, while its branch is still being pushed, or as a secret.
+// run is home, while its work is still being saved, or as a secret.
 func TestALandingAtHomeWaitsForItsAskAhead(t *testing.T) {
 	t.Parallel()
 	const ask, answer = "I need the paid registry account opened before landing.", "The account is open, plan B."
-	for _, when := range []string{"at home", "while pushing", "secret at home", "secret while pushing"} {
+	for _, when := range []string{"at home", "while saving", "secret at home", "secret while saving"} {
 		t.Run(when, func(t *testing.T) {
 			t.Parallel()
 			f := newLogins(t)
@@ -912,15 +936,15 @@ func TestALandingAtHomeWaitsForItsAskAhead(t *testing.T) {
 				}
 			}
 			waits(loginsBox)
-			if strings.HasSuffix(when, "pushing") {
+			if strings.HasSuffix(when, "saving") {
 				reply()
 				if n := f.text(`SELECT count(*)::text FROM commands WHERE host = $1 AND kind = $2`, loginsBox, hostclient.SendMessageKind); n != "0" {
 					t.Error("the answer went to the agent on the box")
 				}
-				f.on(run, loginsBox, "while its branch is being pushed")
-				f.pushed(run, "succeeded", "")
+				f.on(run, loginsBox, "while its work is being saved")
+				f.arrives(run)
 			} else {
-				f.pushed(run, "succeeded", "")
+				f.arrives(run)
 				waits("seed-host")
 				f.now = f.now.Add(time.Minute)
 				f.load("seed-host", 5)
@@ -958,7 +982,7 @@ func TestALandingWaitingAtHomeCanBeCanceled(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	f.pushed(run, "succeeded", "")
+	f.arrives(run)
 	if err := f.eng.Cancel(t.Context(), f.accountID, run); err != nil {
 		t.Fatal(err)
 	}
@@ -979,7 +1003,7 @@ func TestAScheduledRunKeepsItsBarWhenItLands(t *testing.T) {
 	if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: "next", Summary: "Sent."}); err != nil {
 		t.Fatal(err)
 	}
-	f.pushed(run, "succeeded", "")
+	f.arrives(run)
 	f.on(run, "seed-host", "to land")
 	f.exec(`UPDATE workflow_runs SET status = 'failed' WHERE id = $1`, run)
 	if got := f.text(`SELECT devbox_allows($1, $2, $3, ARRAY['/w/app'])::text`, f.accountID, f.workflow, run); got != "false" {

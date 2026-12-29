@@ -93,14 +93,7 @@ func resolveImages(ctx context.Context, tx pgx.Tx, host, kind string, args json.
 			return nil, fmt.Errorf("attach at most 8 files, 8 MiB total")
 		}
 		*images = append(*images, img)
-		label := "Image (open this file; pass its path to any sub-agents): " + img.Path()
-		if !attachment.IsImage(img.MediaType) {
-			if name := attachment.SafeDisplayName(img.Name); name != "" {
-				label = "File (" + name + "; open this file; pass its path to any sub-agents): " + img.Path()
-			} else {
-				label = "File (open this file; pass its path to any sub-agents): " + img.Path()
-			}
-		}
+		label := attachmentLabel(img)
 		*text = strings.ReplaceAll(*text, m[0], label)
 		replacements = append(replacements, [2]string{m[0], label})
 	}
@@ -108,4 +101,29 @@ func resolveImages(ctx context.Context, tx pgx.Tx, host, kind string, args json.
 		after(before, replacements)
 	}
 	return json.Marshal(parsed)
+}
+
+// attachmentLabel is what a message says in place of the reference to img.
+func attachmentLabel(img attachment.Image) string {
+	if attachment.IsImage(img.MediaType) {
+		return "Image (open this file; pass its path to any sub-agents): " + img.Path()
+	}
+	if name := attachment.SafeDisplayName(img.Name); name != "" {
+		return "File (" + name + "; open this file; pass its path to any sub-agents): " + img.Path()
+	}
+	return "File (open this file; pass its path to any sub-agents): " + img.Path()
+}
+
+// MessageText is the agent and the text of a queued send_message with args, its attachments as the
+// references it was sent with (resolveImages), so that it can be sent to an agent on another host.
+func MessageText(args json.RawMessage) (agent, text string, _ error) {
+	var a hostclient.AgentArgs
+	if err := json.Unmarshal(args, &a); err != nil {
+		return "", "", err
+	}
+	text = a.Text
+	for _, img := range a.Attachments {
+		text = strings.ReplaceAll(text, attachmentLabel(img), "[attachment:"+img.ID+"]")
+	}
+	return a.AgentID, text, nil
 }

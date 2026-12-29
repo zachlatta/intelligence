@@ -174,9 +174,9 @@ func TestCapTeardownUploadsAfterEvacuation(t *testing.T) {
 			}
 			b.tick(end)
 			if b.uploads() != "0" || b.state() != "draining" {
-				t.Fatalf("while the branch is pushed: state %q, %s uploads", b.state(), b.uploads())
+				t.Fatalf("while the branch is saved: state %q, %s uploads", b.state(), b.uploads())
 			}
-			b.exec(`UPDATE commands SET status = 'succeeded', finished_at = $2 WHERE host = $1 AND kind = 'devbox_push_branch'`, uploadHost, end)
+			b.saved(run, b.saveCommand(run), "", end)
 			b.tick(end.Add(30 * time.Second))
 			if h := b.text(`SELECT host FROM workflow_runs WHERE id = $1`, run); h != "seed-host" {
 				t.Fatalf("the run is on %q, not evacuated", h)
@@ -195,6 +195,114 @@ func TestCapTeardownUploadsAfterEvacuation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The wipe at a cap begins only when both have ended: the save of every run's branch and, asked for after
+// that, the last session upload. Neither gets more time for the other: both end by the time at which the
+// wipe has to start.
+func TestTheWipeWaitsForEveryBranchAndTheLastUpload(t *testing.T) {
+	t.Parallel()
+	for reason, opts := range map[string]devbox.ProvisionOpts{
+		"hard_lifetime": {HardLifetime: 2 * time.Hour},
+		"spend_cap":     {SpendCapUSD: 0.36},
+	} {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+			b := newUploadBox(t, opts)
+			b.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1,
+				projects = '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb WHERE name = 'seed-host'`, t0)
+			var runs []string
+			for _, n := range []string{"1", "2"} {
+				run := b.insertRun(uploadHost, "running", t0)
+				b.exec(`UPDATE workflow_runs SET repo = '/w/app', project_selected = true, branch = 'wf-branch-' || $2, workspace_id = 'ws-' || $2,
+					orchestrator_id = 'orch-' || $2 WHERE id = $1`, run, n)
+				runs = append(runs, run)
+			}
+			start := t0.Add(85 * time.Minute) // a wipe budget and the upload's lead before the hard end
+			if reason == "spend_cap" {
+				b.exec(`UPDATE devbox_instances SET hard_expires_at = $2 WHERE id = $1`, b.id, t0.Add(8*time.Hour))
+			}
+			b.now = start.Add(-30 * time.Second)
+			// keeps ticks for d, each time with a server that knows only the database: nothing is
+			// revoked or wiped, and the upload has been asked for uploads times.
+			keeps := func(d time.Duration, uploads, when string) {
+				t.Helper()
+				for end := b.now.Add(d); b.now.Before(end); {
+					b.restart()
+					b.tick(b.now.Add(30 * time.Second))
+					if s, n, l := b.state(), b.uploads(), b.liveLeases(); s != "draining" || n != uploads || l != "1" {
+						t.Fatalf("%s after the teardown began, %s: state %q, %s uploads, %s live leases; want draining, %s, 1", b.now.Sub(start), when, s, n, l, uploads)
+					}
+				}
+			}
+			stops := func() {
+				b.exec(`UPDATE commands SET status = 'succeeded', sent_at = created_at, finished_at = $2 WHERE host = $1 AND kind = 'cancel_agent' AND status = 'queued'`, uploadHost, b.now)
+			}
+
+			keeps(2*time.Minute, "0", "both branches are being saved")
+			b.saved(runs[0], b.saveCommand(runs[0]), "", b.now)
+			keeps(time.Minute, "0", "one branch is saved")
+			stops()
+			keeps(2*time.Minute, "0", "the other branch is still being saved")
+			b.saved(runs[1], b.saveCommand(runs[1]), "", b.now)
+			keeps(time.Minute, "0", "the last run's agent is being stopped")
+			stops()
+			keeps(30*time.Second, "1", "the sessions are asked for")
+			b.exec(`UPDATE commands SET status = 'running', sent_at = $2 WHERE host = $1 AND kind = 'devbox_upload_sessions'`, uploadHost, b.now)
+			keeps(time.Minute, "1", "the sessions are being uploaded")
+			b.answer(allSent)
+			b.tick(b.now.Add(30 * time.Second))
+			b.gone("both have ended", reason, "last session upload: sent (3 new lines, 1 session file)")
+
+			if n := b.text(`SELECT count(*) FROM workflow_runs WHERE host = 'seed-host' AND status = 'queued'`); n != "2" {
+				t.Errorf("%s runs are home, want 2", n)
+			}
+			if ok := b.text(`SELECT max(c.finished_at) FILTER (WHERE c.kind = 'devbox_save_branch') <= min(c.created_at) FILTER (WHERE c.kind = 'devbox_upload_sessions')
+					AND max(c.finished_at) <= d.wiping_started_at
+				FROM devbox_instances d JOIN commands c ON c.host = d.host_name AND c.kind IN ('devbox_save_branch', 'devbox_upload_sessions')
+				WHERE d.id = $1 GROUP BY d.id`, b.id); ok != "true" {
+				t.Error("the order was not: branches saved, sessions uploaded, wipe")
+			}
+			if by := start.Add(15 * time.Minute); b.wipeStartedAt().After(by) {
+				t.Errorf("the wipe began at %s, want %s at the latest", b.wipeStartedAt(), by)
+			}
+		})
+	}
+}
+
+// A run whose work is saved, but whose move home keeps failing, is tried again until the time for its save
+// is over, and then stops. That still leaves the sessions a try before the wipe.
+func TestAMoveThatKeepsFailingLeavesTimeForTheUpload(t *testing.T) {
+	t.Parallel()
+	b := newUploadBox(t, devbox.ProvisionOpts{HardLifetime: 2 * time.Hour})
+	b.rec.Runs = &movesFail{workflow.NewEngine(b.d.Owner, func() time.Time { return b.now }), 1000}
+	hard := t0.Add(2 * time.Hour)
+	b.exec(`UPDATE hosts SET projects = '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb WHERE name = 'seed-host'`)
+	run := b.insertRun(uploadHost, "running", t0)
+	b.exec(`UPDATE workflow_runs SET repo = '/w/app', project_selected = true, branch = 'wf-branch', workspace_id = 'ws-1', orchestrator_id = 'orch-1' WHERE id = $1`, run)
+	b.tick(hard.Add(-35 * time.Minute))
+	b.saved(run, b.saveCommand(run), "", b.now)
+	for b.uploads() == "0" {
+		if s := b.state(); s != "draining" {
+			t.Fatalf("%s before the hard end the box is %q and was never asked for its sessions", hard.Sub(b.now), s)
+		}
+		// stopping a run's agents takes at least 30 seconds
+		b.exec(`UPDATE commands SET status = 'succeeded', result = '{"stopRun":{"agents":1,"processes":0}}', finished_at = created_at + interval '31 seconds'
+			WHERE host = $1 AND kind = 'stop_run_agents' AND status = 'queued' AND created_at < $2::timestamptz - interval '31 seconds'`, uploadHost, b.now.Add(30*time.Second))
+		b.tick(b.now.Add(30 * time.Second))
+	}
+	if left := hard.Sub(b.now); left > 15*time.Minute || left < 13*time.Minute {
+		t.Fatalf("asked %s before the hard end", left)
+	}
+	if s := b.text(`SELECT status || ' on ' || host FROM workflow_runs WHERE id = $1`, run); s != "canceled on "+uploadHost {
+		t.Errorf("the run is %s, want canceled where it was", s)
+	}
+	if n := b.text(`SELECT count(*) FROM run_handovers WHERE run_id = $1 AND dropped_at IS NULL`, run); n != "1" {
+		t.Errorf("its saved work is kept %s times, want once", n)
+	}
+	b.answer(allSent)
+	b.tick(b.now.Add(30 * time.Second))
+	b.gone("saved", "hard_lifetime", "last session upload: sent (3 new lines, 1 session file)")
 }
 
 // A run whose agent never confirms its stop holds the upload while a useful try still fits, not for good: one sent home

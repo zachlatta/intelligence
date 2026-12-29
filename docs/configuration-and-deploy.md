@@ -495,14 +495,14 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   workflow's typical run duration (the p75 of that workflow's succeeded
   runs over the last 30 days, with a 2-hour floor), preferring newer boxes with more time left. When
   a devbox hits its hard-lifetime or spend cap with started V1 runs, the reconciler does not cancel
-  them outright: it holds broker lease revocation and disk wiping while a `devbox_push_branch`
-  command commits any uncommitted work and pushes each run's work branch to `origin` within the
-  wipe budget. Once the push succeeds, the run is re-queued on its home host (the permanent
-  host it last came from, else its workflow's, else another, the first that has its project) keeping its
-  step, worktree branch and any pending reply (the home host fetches `origin/<branch>`, recording a
-  `worktree_base_fallback` event if missing, and starts the new orchestrator at the saved step with
-  handoff context) with a `moved` event; if the push fails or times out within the wipe budget, the
-  run is canceled before wiping proceeds. It is canceled too, saying why, when no permanent host has
+  them outright: it holds broker lease revocation and disk wiping while the box saves each run's
+  branch, uncommitted work too, on the server within the wipe budget ([Moving a run off a burst devbox](architecture.md#moving-a-run-off-a-burst-devbox);
+  nothing is pushed). Once it is saved, the run is re-queued on its home host (the
+  permanent host it last came from, else its workflow's, else another, the first that has its project)
+  keeping its step, worktree branch and any pending reply, with a `moved` event; the home host starts
+  the new orchestrator at the saved step, in a worktree with that work, with handoff context. A save or
+  a move that fails is tried again; when the wipe budget is over, the run is canceled, saying where its
+  work is, before wiping proceeds. It is canceled at once, saying why too, when no permanent host has
   its project (Burst devboxes and logins, above). While a run on an active devbox is waiting on a human
   reply, both the ask card on `/workflow-runs/{id}` and the Needs you tray on `/workflows` show the
   devbox's teardown time so the deadline is visible. To try a box without waiting for queue

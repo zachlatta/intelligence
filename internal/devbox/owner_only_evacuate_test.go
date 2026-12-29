@@ -56,6 +56,7 @@ func TestARunLeavingABoxKeepsAnOwnerOnlyAsk(t *testing.T) {
 			if !strings.HasPrefix(before, "waiting "+ask.BlockedBy+" 1 ") || !strings.HasSuffix(before, question) {
 				t.Fatalf("setup: %q", before)
 			}
+			f.saved(run, "11111111-1111-4111-8111-111111111111", "", f.now)
 			if err := f.eng.EvacuateFromDevbox(t.Context(), f.accountID, run, "its box expired"); err != nil {
 				t.Fatal(err)
 			}

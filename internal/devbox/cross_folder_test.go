@@ -281,7 +281,7 @@ func TestAnExpiredBoxSaysWhyItsRunCouldNotGoHome(t *testing.T) {
 }
 
 // A run on a box that misses a login is asked about as usual when no home can take it. One whose
-// home became unclear while its branch was pushed stays, says why once, and goes when it is clear.
+// home became unclear while its branch was saved stays, says why once, and goes when it is clear.
 func TestARunMissingALoginNeedsAHomeWithItsProject(t *testing.T) {
 	t.Parallel()
 	ask := workflow.Move{Move: "ask", Note: "The service wants me to sign in.", BlockedBy: "credential"}
@@ -297,7 +297,7 @@ func TestARunMissingALoginNeedsAHomeWithItsProject(t *testing.T) {
 			t.Errorf("run is %s, want waiting on a person", s)
 		}
 	})
-	t.Run("while its branch is pushed", func(t *testing.T) {
+	t.Run("while its branch is saved", func(t *testing.T) {
 		t.Parallel()
 		f := newLogins(t)
 		run := f.running("/w/app")
@@ -306,7 +306,7 @@ func TestARunMissingALoginNeedsAHomeWithItsProject(t *testing.T) {
 		}
 		f.unclearHome()
 		f.exec(`UPDATE workflow_runs SET repo = '/p' WHERE id = $1`, run)
-		f.exec(`UPDATE commands SET status = 'succeeded', finished_at = $2 WHERE host = $1 AND kind = 'devbox_push_branch'`, loginsBox, f.now)
+		f.saved(run, f.saveCommand(run), "", f.now)
 		for range 2 {
 			_ = f.eng.StartQueued(t.Context()) // it says so to the log too
 		}

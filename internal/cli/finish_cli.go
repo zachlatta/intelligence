@@ -29,7 +29,9 @@ func repoFinish(ctx context.Context, run string, ifLast bool, getenv func(string
 	}
 	var out, errb strings.Builder
 	if SQLCLI(ctx, "sql", []string{"--json", `SELECT json_build_object('created', r.created_at, 'branch', r.branch, 'repo', r.repo,
-		'directory', coalesce(w.directory, ''), 'last', r.step >= jsonb_array_length(v.definition->'steps') - 1)::text
+		'directory', coalesce(w.directory, ''),
+		'before', coalesce((SELECT json_agg(DISTINCT c) FROM run_handovers h, unnest(h.made_commits) c WHERE h.run_id = r.id AND h.collected_at IS NOT NULL), '[]'),
+		'last', r.step >= jsonb_array_length(v.definition->'steps') - 1)::text
 		FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version)
 		LEFT JOIN recorded_workspaces w ON w.host = r.host AND w.id = r.workspace_id WHERE r.id = '` + run + `'`},
 		getenv, strings.NewReader(""), &out, &errb, client) != 0 {
@@ -45,6 +47,7 @@ func repoFinish(ctx context.Context, run string, ifLast bool, getenv func(string
 	var at struct {
 		Created                 time.Time
 		Branch, Repo, Directory string
+		Before                  []string // made on a devbox the run has left (workflow/handover.go)
 		Last                    bool
 	}
 	row, _ := res.Rows[0][0].(string)
@@ -61,7 +64,7 @@ func repoFinish(ctx context.Context, run string, ifLast bool, getenv func(string
 	if !found {
 		return &workflow.FinishReport{NoCode: true}
 	}
-	u, err := runner.ReadUnlanded(ctx, os.Environ(), top, at.Branch, fetchOrigin(ctx, top), at.Created)
+	u, err := runner.ReadUnlanded(ctx, os.Environ(), top, at.Branch, fetchOrigin(ctx, top), at.Created, at.Before...)
 	if err != nil {
 		return fail("reading the run's commits", err)
 	}

@@ -100,21 +100,10 @@ const (
 	DevboxSyncSSHKind        = "devbox_sync_ssh"
 	DevboxEnsureRepoKind     = "devbox_ensure_repo"
 	DevboxCheckReadinessKind = "devbox_check_readiness"
-	// DevboxPushBranchKind commits any uncommitted work and pushes a run's worktree branch to
-	// origin before an expiring devbox is wiped. Only devbox teardown queues it.
-	DevboxPushBranchKind = "devbox_push_branch"
 	// DevboxUploadSessionsKind: a devbox stops its PDW uploader and sends its agents' last session
 	// lines before it is wiped (sessionupload.go). Only devbox teardown queues it.
 	DevboxUploadSessionsKind = "devbox_upload_sessions"
 )
-
-// DevboxPushBranchArgs identifies a workflow run's worktree and branch to push before teardown.
-type DevboxPushBranchArgs struct {
-	RunID       string `json:"runId,omitempty"`
-	WorkspaceID string `json:"workspaceId,omitempty"`
-	Directory   string `json:"directory,omitempty"`
-	Branch      string `json:"branch"`
-}
 
 // ReadGitFileArgs reads a single UTF-8 file from a verified commit on origin's default branch
 // (whose file blob matches the current origin default tip) in an enrolled Git repository on the
@@ -148,13 +137,14 @@ type ContinueEmailArgs struct {
 }
 
 // CreateWorkspaceArgs: a workspace on Cwd, or with Worktree a new git worktree of the repository at
-// Cwd on a new Branch from Base. With Agent, an agent is then started in it (Agent names no
-// workspace or directory of its own).
+// Cwd on a new Branch from Base, or from Handover, a run's branch as its devbox handed it over. With
+// Agent, an agent is then started in it (Agent names no workspace or directory of its own).
 type CreateWorkspaceArgs struct {
 	Cwd          string           `json:"cwd"`
 	Worktree     bool             `json:"worktree,omitempty"`
 	Branch       string           `json:"branch,omitempty"`
 	Base         string           `json:"base,omitempty"`
+	Handover     *Handover        `json:"handover,omitempty"`
 	WorktreeSlug string           `json:"worktreeSlug,omitempty"`
 	Title        string           `json:"title,omitempty"`
 	Agent        *CreateAgentArgs `json:"agent,omitempty"`
@@ -248,6 +238,8 @@ type CommandResult struct {
 	NotArchived          string              `json:"notArchived,omitempty"`    // park_agents with doneAt: why it left the agent alone
 	WorktreeDiff         *WorktreeDiffResult `json:"worktreeDiff,omitempty"`   // worktree_diff: uncommitted changes snapshot
 	WorktreeBaseFallback bool                `json:"worktreeBaseFallback,omitempty"`
+	HandoverHead         string              `json:"handoverHead,omitempty"`    // devbox_save_branch: the branch's head; create_workspace: the handed-over commit its worktree has
+	SavedCommit          string              `json:"savedCommit,omitempty"`     // devbox_save_branch: the first commit that saved uncommitted work
 	Login                string              `json:"login,omitempty"`           // switch_login: the login now active
 	Slot                 int                 `json:"slot,omitempty"`            // switch_login: its cswap slot when switched
 	Content              string              `json:"content,omitempty"`         // read_git_file / read_file: UTF-8 or base64 contents
@@ -328,6 +320,14 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		}
 		if !a.Worktree && (a.Branch != "" || a.Base != "" || a.WorktreeSlug != "") {
 			return nil, errors.New("create_workspace: branch, base and worktreeSlug are for a worktree")
+		}
+		if a.Handover != nil {
+			if !a.Worktree || a.Branch == "" || a.Base != "" {
+				return nil, errors.New("create_workspace: handover is for a worktree on a branch, with no base")
+			}
+			if err := validHandover(*a.Handover); err != nil {
+				return nil, fmt.Errorf("create_workspace: %w", err)
+			}
 		}
 		if a.Agent != nil && a.Agent.Provider == "" {
 			return nil, errors.New("create_workspace: its agent needs a provider")
@@ -473,19 +473,13 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return a, nil
-	case DevboxPushBranchKind:
-		var a DevboxPushBranchArgs
+	case DevboxSaveBranchKind:
+		var a DevboxSaveBranchArgs
 		if err := decode(&a); err != nil {
 			return nil, err
 		}
-		a.Branch = strings.TrimSpace(a.Branch)
-		a.WorkspaceID = strings.TrimSpace(a.WorkspaceID)
-		a.Directory = strings.TrimSpace(a.Directory)
-		if a.Branch == "" {
-			return nil, errors.New("devbox_push_branch needs branch")
-		}
-		if a.WorkspaceID == "" && a.Directory == "" {
-			return nil, errors.New("devbox_push_branch needs workspaceId or directory")
+		if a.RunID == "" || a.WorkspaceID == "" || a.Branch == "" || a.Branch == "HEAD" {
+			return nil, errors.New("devbox_save_branch needs runId, workspaceId and branch")
 		}
 		return a, nil
 	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind, RunContainerLandKind,
@@ -551,23 +545,8 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	if a, ok := parsed.(DevboxSyncSSHArgs); ok {
 		return w.devboxSyncSSH(a)
 	}
-	if a, ok := parsed.(DevboxPushBranchArgs); ok {
-		var dir string
-		if a.WorkspaceID != "" {
-			w.mu.Lock()
-			dir = w.workspaces[a.WorkspaceID].Directory
-			w.mu.Unlock()
-			if dir == "" {
-				return CommandResult{}, fmt.Errorf("no workspace %s on this host", a.WorkspaceID)
-			}
-		} else {
-			home, _ := os.UserHomeDir()
-			dir = expandHome(a.Directory, home)
-		}
-		if dir == "" {
-			return CommandResult{}, errors.New("devbox_push_branch: empty worktree directory")
-		}
-		return CommandResult{WorkspaceID: a.WorkspaceID}, pushWorktreeBranch(ctx, dir, a.Branch)
+	if a, ok := parsed.(DevboxSaveBranchArgs); ok {
+		return w.saveBranch(ctx, cmd, a) // handover.go
 	}
 	if a, ok := parsed.(FixedActionArgs); ok {
 		if w.FixedActions == nil {
@@ -684,20 +663,26 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		a.Cwd = expandHome(a.Cwd, home)
 		workflowWorktree := a.Worktree && a.Agent != nil &&
 			a.Agent.Labels["intelligence.run"] != "" && a.Agent.Labels["intelligence.role"] == "orchestrator"
-		resumedBranchFallback := false
-		if workflowWorktree && a.Branch != "" && a.Base == "origin/"+a.Branch {
-			// Evacuated run resuming on its home host: fetch its pushed branch from origin; if it
-			// never reached origin, fall back to origin's default branch and report the fallback.
-			a.Base = refreshWorkflowBranch(ctx, a.Cwd, a.Branch)
-			if a.Base == "" {
-				resumedBranchFallback = true
+		if a.Handover != nil {
+			// The run left a burst devbox: its worktree starts from the work saved there, never from
+			// the default branch in its place.
+			forget, err := w.fetchHandover(ctx, a.Cwd, a.Branch, *a.Handover)
+			defer forget()
+			if err != nil {
+				return CommandResult{}, fmt.Errorf("could not bring the run's saved work here: %w", err)
+			}
+			a.Base = a.Handover.Head
+		} else if workflowWorktree && a.Branch != "" && a.Base == "origin/"+a.Branch {
+			// The same, for a run that an older server moved: the box had pushed the branch.
+			if a.Base = refreshWorkflowBranch(ctx, a.Cwd, a.Branch); a.Base == "" {
+				return CommandResult{}, fmt.Errorf("the run's branch %s, pushed from its devbox, could not be fetched from origin", a.Branch)
 			}
 		}
 		workflowBase := workflowWorktree && a.Base == ""
 		if workflowBase {
 			a.Base = refreshWorkflowBase(ctx, a.Cwd)
 		}
-		fallback := (workflowBase && a.Base == "") || resumedBranchFallback
+		fallback := workflowBase && a.Base == ""
 		request := paseo.CreateWorkspace{Cwd: a.Cwd, Worktree: a.Worktree, Branch: a.Branch, Base: a.Base,
 			WorktreeSlug: a.WorktreeSlug, Title: a.Title, IdempotencyKey: key}
 		ws, err := c.CreateWorkspace(ctx, request)
@@ -724,13 +709,21 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 				log.Printf("workspace %s: agent settings not installed: %v", ws.ID, serr)
 			}
 		}
+		handedOver := ""
+		if err == nil && a.Handover != nil {
+			if err = checkHandedOver(ctx, ws.Directory, *a.Handover); err != nil {
+				err = fmt.Errorf("made workspace %s, but %w", ws.ID, err)
+			} else {
+				handedOver = a.Handover.Head
+			}
+		}
 		if err != nil || a.Agent == nil {
-			return CommandResult{WorkspaceID: ws.ID, WorktreeBaseFallback: fallback}, err
+			return CommandResult{WorkspaceID: ws.ID, WorktreeBaseFallback: fallback, HandoverHead: handedOver}, err
 		}
 		ag := *a.Agent
 		ag.WorkspaceID, ag.Cwd = ws.ID, ws.Directory
 		if err := w.ensureProviderReady(ctx, ag.Provider); err != nil {
-			return CommandResult{WorkspaceID: ws.ID, WorktreeBaseFallback: fallback}, fmt.Errorf("made workspace %s, but its agent: %w", ws.ID, err)
+			return CommandResult{WorkspaceID: ws.ID, WorktreeBaseFallback: fallback, HandoverHead: handedOver}, fmt.Errorf("made workspace %s, but its agent: %w", ws.ID, err)
 		}
 		ag.Model, ag.Thinking = w.startModel(ag.Provider, ag.Model, ag.Thinking)
 		// its own idempotency key: a repeat returns the same agent, never the workspace
@@ -738,6 +731,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		res, err := createAgent(ctx, c, w.Credentials, w.AgentEnv, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
 		res.WorkspaceID = ws.ID
 		res.WorktreeBaseFallback = fallback
+		res.HandoverHead = handedOver
 		if err != nil {
 			err = fmt.Errorf("made workspace %s, but its agent: %w", ws.ID, err)
 		} else if ag.Provider == "antigravity" {

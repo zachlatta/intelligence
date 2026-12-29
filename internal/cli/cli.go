@@ -139,6 +139,9 @@ The agents of a workflow run move it with these, on the run's host:
                                        propose an account-level standing input that applies to matching runs created
                                        while it is active; takes effect only after the owner approves it in the browser
 
+  saved-work --run <id> --out <file>   on the home host of a run that stopped on its way off a burst devbox: write the
+                                       branch Intelligence keeps of it to a new git bundle
+
   propose <file.json>|-                propose a workflow change or run; prints its approval URL, and a
                                       warning when the run names a burst devbox, which has no PDW or vault login
   withdraw <id> --reason <text>|@<file>|-        withdraw your pending proposal with a reason
@@ -157,6 +160,9 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 	}
 	if len(args) > 0 && args[0] == "checks" {
 		return checksCLI(ctx, args[1:], getenv, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "saved-work" {
+		return savedWorkCLI(ctx, args[1:], getenv, stdout, stderr, client)
 	}
 	var body []byte
 	var path string

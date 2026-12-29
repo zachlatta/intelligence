@@ -69,10 +69,12 @@ Intelligence resolving that plain ask by itself (model quota) leaves the ask ahe
 stay Zach's: an ask ahead is for what he must provide, never a decision an agent takes for him, and
 it is refused on a sign-off step.
 
-A server watchdog checks up to 100 running or quota-recovering runs each minute, oldest checked first. For an
-unchanged eligible idle snapshot, attempts are due at two and ten minutes and the run becomes
-**Stalled** at twelve minutes, measured from `idle_since`. These are idle-window thresholds,
-not deadlines measured from the first detection of a stuck run.
+A server watchdog checks up to 100 running or quota-recovering runs each minute, oldest checked first,
+except those on their way home from a burst devbox ([Moving a run off a burst
+devbox](architecture.md#moving-a-run-off-a-burst-devbox)). For an unchanged eligible idle snapshot,
+attempts are due at two and ten minutes and the run becomes **Stalled** at twelve minutes, measured from
+`idle_since`. These are idle-window thresholds, not deadlines measured from the first detection of a
+stuck run.
 
 A continuation normally wakes the orchestrator and changes its reported activity. Once it
 becomes idle again, the next observation starts a new idle window. The remaining second attempt
@@ -96,9 +98,9 @@ expires, the watchdog sends the wake-up once more after two minutes, any lost in
 continuation that also unparks the sub-agents parked with it. If that fails too, the run becomes
 **Stalled** two minutes later. It sends nothing when a later message arrived, when the agent's
 transcript or its host shows it got the message all the same, when the run has moved since, when
-the host is a burst devbox being torn down (it wakes no idle orchestrator there either), or in any
-of the cases above that prevent recovery. Messages that wait for the failed one are failed with
-it, so that what they carry goes along with the retry.
+the host is a burst devbox being torn down (it wakes no idle orchestrator there either), when the
+run is on its way home from one, or in any of the cases above that prevent recovery. Messages that
+wait for the failed one are failed with it, so that what they carry goes along with the retry.
 
 **Repeated provider exhaustion on Paseo.** For Antigravity's Claude/GPT pool the watchdog
 checks for two recent failed turns separated by a successful Intelligence continuation.

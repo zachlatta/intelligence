@@ -56,7 +56,7 @@ func setup(t *testing.T) *fixture {
 	d := dbtest.New(t)
 	ctx := context.Background()
 	f := &fixture{t: t, d: d}
-	f.exec(`INSERT INTO hosts (name, last_seen) VALUES ('seed-host', $1)`, t0)
+	f.exec(`INSERT INTO hosts (name, last_seen, run_handovers) VALUES ('seed-host', $1, true)`, t0)
 	dbtest.Reader(t, d, "seed-host")
 	if err := d.Owner.QueryRow(ctx, `SELECT account_id FROM host_keys WHERE host = 'seed-host'`).Scan(&f.accountID); err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func (f *fixture) exec(sql string, args ...any) {
 func (f *fixture) markReady(hostName string, at time.Time) {
 	f.t.Helper()
 	f.exec(`UPDATE devbox_instances SET state = 'ready', ready_at = $2, last_active_at = $2 WHERE host_name = $1`, hostName, at)
-	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $2, connected = true WHERE name = $1`, hostName, at)
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $2, connected = true, run_handovers = true WHERE name = $1`, hostName, at)
 }
 
 func (f *fixture) insertRun(hostName, status string, at time.Time) string {
@@ -1415,7 +1415,7 @@ func TestHardLifetimeEvacuatesStartedRunToHomeHost(t *testing.T) {
 	}
 	f.markReady(inst.HostName, now)
 
-	// Give the devbox an active broker lease so we can verify leases are NOT revoked until the push finishes.
+	// Give the devbox an active broker lease so we can verify leases are NOT revoked until the work is saved.
 	var loginID string
 	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO broker_provider_logins (account_id, provider, login, sealed, access_expires_at, enrolled_at, updated_at)
 		VALUES ($1, 'claude', 'evac@example.com', '\x00', $2, $2, $2) RETURNING id::text`, f.accountID, now.Add(24*time.Hour)).Scan(&loginID); err != nil {
@@ -1432,38 +1432,35 @@ func TestHardLifetimeEvacuatesStartedRunToHomeHost(t *testing.T) {
 		WHERE id = $1`, runID, now)
 
 	// Tick 1 at teardownAt (hard_expires_at - 2m wipe budget = 7h58m):
-	// must queue devbox_push_branch and hold both lease revocation and wipe.
+	// must queue devbox_save_branch and hold both lease revocation and wipe.
 	now = t0.Add(7*time.Hour + 58*time.Minute)
 	if err := rec.Reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
 	state, _, _, _, _, _, _ := f.instanceRow(inst.ID)
 	if state != "draining" {
-		t.Fatalf("state at teardownAt with branch push pending = %q, want draining (wipe must wait)", state)
+		t.Fatalf("state at teardownAt while the branch is being saved = %q, want draining (wipe must wait)", state)
 	}
 	var liveLeases int
 	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM devbox_credential_leases WHERE host = $1 AND revoked_at IS NULL`, inst.HostName).Scan(&liveLeases); err != nil {
 		t.Fatal(err)
 	}
 	if liveLeases != 1 {
-		t.Fatalf("live leases while push is pending = %d, want 1", liveLeases)
+		t.Fatalf("live leases while the branch is being saved = %d, want 1", liveLeases)
 	}
-	var pushCmdID string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT id::text FROM commands WHERE host = $1 AND kind = $2`, inst.HostName, hostclient.DevboxPushBranchKind).Scan(&pushCmdID); err != nil {
-		t.Fatalf("expected devbox_push_branch command queued: %v", err)
-	}
+	save := f.saveCommand(runID)
 
-	// Host confirms branch push succeeded.
+	// The host stores the branch.
 	now = t0.Add(7*time.Hour + 58*time.Minute + 30*time.Second)
-	f.exec(`UPDATE commands SET status = 'succeeded', finished_at = $2 WHERE id = $1`, pushCmdID, now)
+	f.saved(runID, save, "", now)
 
-	// Tick 2: push confirmed -> run evacuated to seed-host, leases revoked, box wiped & deleted.
+	// Tick 2: work saved -> run evacuated to seed-host, leases revoked, box wiped & deleted.
 	if err := rec.Reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
 	state, reason, wipeMethod, wipeAt, _, _, _ := f.instanceRow(inst.ID)
 	if state != "deleted" || reason != "hard_lifetime" || wipeMethod == "" || wipeAt == nil {
-		t.Fatalf("want deleted/hard_lifetime after push; got state=%q reason=%q wipe=%q/%v", state, reason, wipeMethod, wipeAt)
+		t.Fatalf("want deleted/hard_lifetime after the save; got state=%q reason=%q wipe=%q/%v", state, reason, wipeMethod, wipeAt)
 	}
 	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM devbox_credential_leases WHERE host = $1 AND revoked_at IS NULL`, inst.HostName).Scan(&liveLeases); err != nil {
 		t.Fatal(err)
@@ -1507,7 +1504,7 @@ func TestHardLifetimeEvacuatesStartedRunToHomeHost(t *testing.T) {
 		t.Fatalf("want moved event explaining cap teardown, got kind=%q text=%q", eventKind, eventText)
 	}
 
-	// Drive restart on home host (seed-host): create_workspace command must use origin/<branch>,
+	// Drive restart on home host (seed-host): create_workspace command must start from the saved work,
 	// include resumed step/branch/reply in the orchestrator prompt, and keep step=2 on CommandUpdated.
 	f.exec(`UPDATE hosts SET last_seen = $1 WHERE name = 'seed-host'`, now)
 	if err := eng.StartQueued(ctx); err != nil {
@@ -1523,8 +1520,8 @@ func TestHardLifetimeEvacuatesStartedRunToHomeHost(t *testing.T) {
 	if err := json.Unmarshal(rawArgs, &wsArgs); err != nil {
 		t.Fatal(err)
 	}
-	if wsArgs.Branch != "wf-task-work-branch" || wsArgs.Base != "origin/wf-task-work-branch" {
-		t.Fatalf("create_workspace branch=%q base=%q, want wf-task-work-branch / origin/wf-task-work-branch", wsArgs.Branch, wsArgs.Base)
+	if h := wsArgs.Handover; wsArgs.Branch != "wf-task-work-branch" || wsArgs.Base != "" || h == nil || h.Head != savedHead || h.Branch != "wf-task-work-branch" || h.RunID != runID {
+		t.Fatalf("create_workspace = %+v handover %+v, want the saved branch at %s", wsArgs, h, savedHead)
 	}
 	if wsArgs.Agent == nil {
 		t.Fatal("create_workspace missing orchestrator agent args")
@@ -1536,7 +1533,7 @@ func TestHardLifetimeEvacuatesStartedRunToHomeHost(t *testing.T) {
 	}
 
 	// Complete create_workspace on seed-host and verify step stays 2 (not reset to 0) and resume_prompt is cleared.
-	resJSON, _ := json.Marshal(hostclient.CommandResult{WorkspaceID: "ws-home-1", AgentID: "orch-home-1"})
+	resJSON, _ := json.Marshal(hostclient.CommandResult{WorkspaceID: "ws-home-1", AgentID: "orch-home-1", HandoverHead: savedHead})
 	f.exec(`UPDATE commands SET status = 'succeeded', result = $2, finished_at = $3 WHERE id = $1`, createCmdID, resJSON, now)
 	if err := eng.CommandUpdated(ctx, createCmdID); err != nil {
 		t.Fatal(err)
@@ -1548,171 +1545,6 @@ func TestHardLifetimeEvacuatesStartedRunToHomeHost(t *testing.T) {
 	if status != workflow.Running || step != 2 || wsID != "ws-home-1" || orchID != "orch-home-1" || resumePrompt != "" {
 		t.Fatalf("after restart on home host: status=%q step=%d ws=%q orch=%q resumePrompt=%q; want running/2/ws-home-1/orch-home-1/''",
 			status, step, wsID, orchID, resumePrompt)
-	}
-}
-
-func TestHardLifetimeCancelsOnPushFailureAndTimeout(t *testing.T) {
-	t.Parallel()
-	t.Run("push_failed", func(t *testing.T) {
-		t.Parallel()
-		f := setup(t)
-		ctx := context.Background()
-		now := t0
-		fp := devbox.NewFakeProvider("hetzner_auction")
-		fp.Now = func() time.Time { return now }
-
-		rec := &devbox.Reconciler{
-			DB:        f.d.Owner,
-			Providers: map[string]devbox.Provider{"hetzner_auction": fp},
-			Runs:      workflow.NewEngine(f.d.Owner, func() time.Time { return now }),
-			Now:       func() time.Time { return now },
-		}
-		spec := devbox.Spec{Provider: "hetzner_auction", ProductID: "auc-64", Location: "fsn1", CPUs: 6, RAMGiB: 64, DiskGB: 1024, HourlyUSD: 0.18, MonthlyUSD: 111.0}
-		inst, err := rec.Provision(ctx, f.accountID, "devbox-pushfail-1", spec, devbox.ProvisionOpts{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.markReady(inst.HostName, now)
-		runID := f.insertRun(inst.HostName, "running", now)
-		f.exec(`UPDATE workflow_runs SET repo = '/w/app', branch = 'wf-fail-branch', workspace_id = 'ws-1', orchestrator_id = 'orch-1' WHERE id = $1`, runID)
-
-		// Tick 1 at teardownAt (7h58m): push queued, wipe held.
-		now = t0.Add(7*time.Hour + 58*time.Minute)
-		if err := rec.Reconcile(ctx); err != nil {
-			t.Fatal(err)
-		}
-		var pushCmdID string
-		if err := f.d.Owner.QueryRow(ctx, `SELECT id::text FROM commands WHERE host = $1 AND kind = $2`, inst.HostName, hostclient.DevboxPushBranchKind).Scan(&pushCmdID); err != nil {
-			t.Fatalf("expected devbox_push_branch command: %v", err)
-		}
-
-		// Push fails.
-		now = t0.Add(7*time.Hour + 58*time.Minute + 30*time.Second)
-		f.exec(`UPDATE commands SET status = 'failed', error = 'remote rejected', finished_at = $2 WHERE id = $1`, pushCmdID, now)
-
-		// Tick 2: run canceled with push failure reason, box wiped & deleted.
-		if err := rec.Reconcile(ctx); err != nil {
-			t.Fatal(err)
-		}
-		state, _, _, _, _, _, _ := f.instanceRow(inst.ID)
-		if state != "deleted" {
-			t.Fatalf("state = %q, want deleted after push failure", state)
-		}
-		var status string
-		if err := f.d.Owner.QueryRow(ctx, `SELECT status FROM workflow_runs WHERE id = $1`, runID).Scan(&status); err != nil {
-			t.Fatal(err)
-		}
-		if status != workflow.Canceled {
-			t.Fatalf("run status = %q, want canceled on push failure", status)
-		}
-		var kind, text string
-		if err := f.d.Owner.QueryRow(ctx, `SELECT kind, text FROM workflow_run_events WHERE run_id = $1 ORDER BY id DESC LIMIT 1`, runID).Scan(&kind, &text); err != nil {
-			t.Fatal(err)
-		}
-		if kind != "cancel" || !strings.Contains(text, "branch push failed") || !strings.Contains(text, "remote rejected") {
-			t.Fatalf("cancel event = (%q, %q), want branch push failed / remote rejected", kind, text)
-		}
-	})
-
-	t.Run("wipe_budget_timeout", func(t *testing.T) {
-		t.Parallel()
-		f := setup(t)
-		ctx := context.Background()
-		now := t0
-		fp := devbox.NewFakeProvider("hetzner_auction")
-		fp.Now = func() time.Time { return now }
-
-		rec := &devbox.Reconciler{
-			DB:        f.d.Owner,
-			Providers: map[string]devbox.Provider{"hetzner_auction": fp},
-			Runs:      workflow.NewEngine(f.d.Owner, func() time.Time { return now }),
-			Now:       func() time.Time { return now },
-		}
-		spec := devbox.Spec{Provider: "hetzner_auction", ProductID: "auc-64", Location: "fsn1", CPUs: 6, RAMGiB: 64, DiskGB: 1024, HourlyUSD: 0.18, MonthlyUSD: 111.0}
-		inst, err := rec.Provision(ctx, f.accountID, "devbox-timeout-1", spec, devbox.ProvisionOpts{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.markReady(inst.HostName, now)
-		runID := f.insertRun(inst.HostName, "running", now)
-		f.exec(`UPDATE workflow_runs SET repo = '/w/app', branch = 'wf-timeout-branch', workspace_id = 'ws-1', orchestrator_id = 'orch-1' WHERE id = $1`, runID)
-
-		// Tick 1 at teardownAt (7h58m): push queued, wipe held.
-		now = t0.Add(7*time.Hour + 58*time.Minute)
-		if err := rec.Reconcile(ctx); err != nil {
-			t.Fatal(err)
-		}
-		state, _, _, _, _, _, _ := f.instanceRow(inst.ID)
-		if state != "draining" {
-			t.Fatalf("state = %q, want draining while push pending", state)
-		}
-
-		// Tick 2 at hard_expires_at (8h00m): wipe budget exhausted without push finishing -> cancel & wipe.
-		now = t0.Add(8 * time.Hour)
-		if err := rec.Reconcile(ctx); err != nil {
-			t.Fatal(err)
-		}
-		state, _, _, _, _, _, _ = f.instanceRow(inst.ID)
-		if state != "deleted" {
-			t.Fatalf("state = %q, want deleted after wipe budget timeout", state)
-		}
-		var status string
-		if err := f.d.Owner.QueryRow(ctx, `SELECT status FROM workflow_runs WHERE id = $1`, runID).Scan(&status); err != nil {
-			t.Fatal(err)
-		}
-		if status != workflow.Canceled {
-			t.Fatalf("run status = %q, want canceled on wipe budget timeout", status)
-		}
-		var kind, text string
-		if err := f.d.Owner.QueryRow(ctx, `SELECT kind, text FROM workflow_run_events WHERE run_id = $1 ORDER BY id DESC LIMIT 1`, runID).Scan(&kind, &text); err != nil {
-			t.Fatal(err)
-		}
-		if kind != "cancel" || !strings.Contains(text, "timed out within wipe budget") {
-			t.Fatalf("cancel event = (%q, %q), want evacuation timed out within wipe budget", kind, text)
-		}
-	})
-}
-
-func TestRescheduledRunFallbackEventWhenOriginBranchMissing(t *testing.T) {
-	t.Parallel()
-	f := setup(t)
-	ctx := context.Background()
-	now := t0
-
-	providersJSON := `[{"name":"claude","models":[{"id":"claude-sonnet-4-6"}]}]`
-	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1,
-		projects = '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb,
-		providers = $2::jsonb
-		WHERE name = 'seed-host'`, now, providersJSON)
-	f.exec(`UPDATE workflow_versions SET definition = $2 WHERE workflow_id = $1`, f.workflow,
-		`{"trigger":"task","host":"seed-host","project":{"mode":"fixed","directory":"/w/app"},"orchestrator":{"provider":"claude","model":"claude-sonnet-4-6"},"steps":[{"id":"build","title":"Build","kind":"work","prompt":"build it"},{"id":"land","title":"Land","kind":"work","prompt":"land it"}]}`)
-
-	runID := f.insertRun("seed-host", workflow.Queued, now)
-	f.exec(`UPDATE workflow_runs SET step = 1, repo = '/w/app', project_selected = true, branch = 'wf-missing-branch' WHERE id = $1`, runID)
-	f.exec(`INSERT INTO workflow_run_host_moves (run_id, account_id, at, from_host, to_host, kind, reason)
-		VALUES ($1, $2, $3, 'devbox-old-1', 'seed-host', 'reschedule', 'devbox hit hard lifetime/spend cap')`, runID, f.accountID, now)
-
-	eng := workflow.NewEngine(f.d.Owner, func() time.Time { return now })
-	if err := eng.StartQueued(ctx); err != nil {
-		t.Fatal(err)
-	}
-	var createCmdID string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT id::text FROM commands WHERE host = 'seed-host' AND kind = $1 ORDER BY created_at DESC LIMIT 1`,
-		hostclient.CreateWorkspaceKind).Scan(&createCmdID); err != nil {
-		t.Fatal(err)
-	}
-	resJSON, _ := json.Marshal(hostclient.CommandResult{WorkspaceID: "ws-home-fb", AgentID: "orch-home-fb", WorktreeBaseFallback: true})
-	f.exec(`UPDATE commands SET status = 'succeeded', result = $2, finished_at = $3 WHERE id = $1`, createCmdID, resJSON, now)
-	if err := eng.CommandUpdated(ctx, createCmdID); err != nil {
-		t.Fatal(err)
-	}
-
-	var fallbackText string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT text FROM workflow_run_events WHERE run_id = $1 AND kind = 'worktree_base_fallback'`, runID).Scan(&fallbackText); err != nil {
-		t.Fatalf("expected worktree_base_fallback event: %v", err)
-	}
-	if !strings.Contains(fallbackText, "origin/wf-missing-branch") {
-		t.Fatalf("fallback event = %q, want mention of origin/wf-missing-branch", fallbackText)
 	}
 }
 

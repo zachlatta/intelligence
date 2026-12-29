@@ -634,6 +634,14 @@ origin (another site's request is refused with 403), and those with a body must 
   no-store`) and records the fetch; 404 for a run not of that host and account, 409 when the
   secret is not given yet, wiped, expired or the run has ended, 503 without
   `INTELLIGENCE_SECRETS_KEY`.
+- `PUT /api/workflow-runs/{id}/handover?command=&head=&saved=&made=&bytes=&sha256=` with
+  `Authorization: Bearer <host key>` and a git bundle as the body: a burst devbox stores the branch of
+  the run on it, for its `devbox_save_branch` command ([Moving a run off a burst devbox](architecture.md#moving-a-run-off-a-burst-devbox)). 403
+  from any other host, or unasked; 413 over 128 MiB; 400 when the body is not as announced, 409
+  without `INTELLIGENCE_SECRETS_KEY`.
+- `GET /api/workflow-runs/{id}/handover[?id=]` with `Authorization: Bearer <host key>`: that bundle, for
+  the run's home host only (403 otherwise; 409 once collected, replaced or expired). `X-Handover-Branch`,
+  `-Head` and `-Sha256` describe it. The bytes are in no SQL answer but sealed.
 - `POST /api/v2/runs/{id}/credentials` with
   `{"container_id", "generation", "image_digest"}` and `Authorization: Bearer <the host key>`: a
   container's `irt_` root (Run credentials, above). 201 `{"credential_id", "token", "generation",

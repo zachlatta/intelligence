@@ -2,7 +2,6 @@ package hostclient
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -120,9 +119,9 @@ func refreshWorkflowBase(ctx context.Context, cwd string) string {
 	return ""
 }
 
-// refreshWorkflowBranch fetches branch from origin into refs/remotes/origin/<branch> so an
-// evacuated run resuming on its home host starts its worktree from the work branch pushed off the
-// expiring devbox. Returns "origin/<branch>" on success, or "" if the branch is not on origin.
+// refreshWorkflowBranch fetches branch from origin into refs/remotes/origin/<branch>, for a run that
+// a server from before handovers (handover.go) moved home and whose box pushed it. Returns
+// "origin/<branch>" on success, or "" if the branch is not on origin.
 func refreshWorkflowBranch(ctx context.Context, cwd, branch string) string {
 	branch = strings.TrimSpace(branch)
 	if branch == "" || branch == "HEAD" {
@@ -148,51 +147,4 @@ func refreshWorkflowBranch(ctx context.Context, cwd, branch string) string {
 		return base
 	}
 	return ""
-}
-
-// pushWorktreeBranch saves any uncommitted changes in dir and pushes HEAD to refs/heads/<branch>
-// on origin before an expiring devbox is wiped. The WIP commit runs the worktree's commit hooks
-// (the repository is public, and its private-string check is one): a refusal stops the push, and
-// the run is canceled instead.
-func pushWorktreeBranch(ctx context.Context, dir, branch string) error {
-	branch = strings.TrimSpace(branch)
-	if branch == "" || branch == "HEAD" {
-		return errors.New("pushWorktreeBranch: empty branch")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	git := func(args ...string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(cmd.Environ(), "GIT_TERMINAL_PROMPT=0")
-		cmd.WaitDelay = time.Second
-		return cmd.CombinedOutput()
-	}
-	ref := "refs/heads/" + branch
-	if out, err := git("check-ref-format", ref); err != nil {
-		return fmt.Errorf("invalid branch %q: %v (%s)", branch, err, strings.TrimSpace(string(out)))
-	}
-	headOut, err := git("rev-parse", "--abbrev-ref", "HEAD")
-	if err != nil {
-		return fmt.Errorf("git rev-parse HEAD: %v (%s)", err, strings.TrimSpace(string(headOut)))
-	}
-	if cur := strings.TrimSpace(string(headOut)); cur != branch {
-		return fmt.Errorf("worktree %s is on branch %q, want %q", dir, cur, branch)
-	}
-	statusOut, err := git("status", "--porcelain")
-	if err != nil {
-		return fmt.Errorf("git status: %v (%s)", err, strings.TrimSpace(string(statusOut)))
-	}
-	if len(strings.TrimSpace(string(statusOut))) > 0 {
-		if out, err := git("add", "-A"); err != nil {
-			return fmt.Errorf("git add: %v (%s)", err, strings.TrimSpace(string(out)))
-		}
-		if out, err := git("-c", "user.name=Intelligence", "-c", "user.email=intelligence@local", "commit", "-m", "wip: save work before devbox teardown"); err != nil {
-			return fmt.Errorf("git commit: %v (%s)", err, strings.TrimSpace(string(out)))
-		}
-	}
-	if out, err := git("push", "-u", "origin", "HEAD:"+ref); err != nil {
-		return fmt.Errorf("git push origin %s: %v (%s)", branch, err, strings.TrimSpace(string(out)))
-	}
-	return nil
 }

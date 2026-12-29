@@ -17,8 +17,6 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/audit"
-	"github.com/zachlatta/intelligence/internal/fleet"
-	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/webpush"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -75,7 +73,7 @@ type RunCanceler interface {
 }
 
 // RunEvacuator moves a started V1 workflow run off an expiring devbox back to its
-// home host, keeping its step and worktree branch (satisfied by *workflow.Engine).
+// home host, keeping its step and the branch the box saved (satisfied by *workflow.Engine).
 type RunEvacuator interface {
 	EvacuateFromDevbox(ctx context.Context, account int64, runID, reason string) error
 }
@@ -504,6 +502,9 @@ type runToEnd struct {
 	reason     string
 	evacuate   bool
 	wipeBudget time.Duration
+	// holds is the box (instance id) whose wipe waits another tick when evacuate fails: its
+	// deadline has not come. Empty: the run is canceled instead.
+	holds string
 }
 
 type teardownStart struct {
@@ -592,8 +593,9 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	// Sent however this pass ends: what they say is committed, and is not said again.
 	defer func() { r.sendPushes(ctx, pushes) }()
 
-	// Evacuate started V1 runs whose branch push succeeded (or that have no branch) back to their
-	// home host; cancel runs whose push failed/timed out or when evacuation fails.
+	// Evacuate started V1 runs whose work is saved (or that have no branch) back to their home host;
+	// cancel runs whose work could not be saved in time, or whose evacuation still fails then.
+	held := map[string]bool{}
 	if r.Runs != nil {
 		evac, hasEvac := r.Runs.(RunEvacuator)
 		for _, item := range runsToEnd {
@@ -609,12 +611,19 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 				if eerr == nil {
 					continue
 				}
+				// No host can take it, which another try does not change: the run says which and why.
+				var refused *workflow.Refusal
+				if item.holds != "" && !errors.As(eerr, &refused) {
+					log.Printf("devbox reconciler evacuate run %s failed (%v); trying again", item.runID, eerr)
+					held[item.holds] = true
+					continue
+				}
 				if ctx.Err() == nil {
 					log.Printf("devbox reconciler evacuate run %s failed (%v); falling back to cancel", item.runID, eerr)
 				}
-				var refused *workflow.Refusal // no host can take it: the run says which and why
+				reason += ": it could not move to its own host in time." // the cancel says where its work is
 				if errors.As(eerr, &refused) && agenttext.Validate(refused.Msg) == nil {
-					reason += "; " + refused.Msg
+					reason = item.reason + "; " + refused.Msg + "."
 				}
 			}
 			if cerr := r.Runs.CancelWithReason(ctx, item.accountID, item.runID, reason); cerr != nil && ctx.Err() == nil {
@@ -629,6 +638,9 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		byAccount := map[int64][]teardownStart{}
 		var tdAccts []int64
 		for _, b := range boxesToTeardown {
+			if held[b.id] {
+				continue
+			}
 			if _, ok := byAccount[b.accountID]; !ok {
 				tdAccts = append(tdAccts, b.accountID)
 			}
@@ -1017,10 +1029,10 @@ func hostActivityTx(ctx context.Context, tx pgx.Tx, hostName string) (activeRuns
 }
 
 // handleCapTeardownTx handles a hard-lifetime or spend-cap teardown for a devbox. For started V1
-// runs that have a worktree branch, it holds broker lease revocation and disk wiping while a
-// devbox_push_branch command pushes each branch to origin, bounded by the wipe budget. Once every
-// branch push succeeds (or fails/times out), it returns the runs to evacuate or cancel and signals
-// that teardown (lease revocation + wiping) may proceed.
+// runs that have a worktree branch, it holds broker lease revocation and disk wiping while the box
+// saves each branch on the server (workflow.SaveDevboxWork, which asks again after a failure),
+// bounded by the wipe budget. Once every branch is saved (or its time is up), it returns the runs
+// to evacuate or cancel and signals that teardown (lease revocation + wiping) may proceed.
 func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, accountID int64, id, hostName, reason string, hardExpiresAt time.Time, budget time.Duration, now time.Time) ([]runToEnd, *teardownStart, error) {
 	if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
 		return nil, nil, err
@@ -1031,19 +1043,19 @@ func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, pushes 
 		runtime     string
 		branch      string
 		workspaceID string
-		repo        string
 	}
-	rows, err := tx.Query(ctx, `SELECT id::text, account_id, runtime, branch, workspace_id, repo FROM workflow_runs
+	rows, err := tx.Query(ctx, `SELECT id::text, account_id, runtime, branch, workspace_id FROM workflow_runs
 		WHERE host = $1
 		  AND (status IN `+startedRunStatuses+`
-		       OR (status = 'queued' AND (workspace_id <> '' OR launched_at IS NOT NULL OR resume_queued_at IS NOT NULL)))
+		       OR (status = 'queued' AND (workspace_id <> '' OR launched_at IS NOT NULL OR resume_queued_at IS NOT NULL
+		         OR branch <> '' AND EXISTS (SELECT 1 FROM workspaces w WHERE w.host = $1 AND w.branch = workflow_runs.branch))))
 		ORDER BY created_at`, hostName)
 	if err != nil {
 		return nil, nil, err
 	}
 	started, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (startedRun, error) {
 		var v startedRun
-		return v, row.Scan(&v.id, &v.accountID, &v.runtime, &v.branch, &v.workspaceID, &v.repo)
+		return v, row.Scan(&v.id, &v.accountID, &v.runtime, &v.branch, &v.workspaceID)
 	})
 	if err != nil {
 		return nil, nil, err
@@ -1070,139 +1082,59 @@ func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, pushes 
 		return ended, &teardownStart{accountID: accountID, id: id, hostName: hostName, reason: reason}, nil
 	}
 
-	// Keep the box in 'draining' while branch pushes are in flight; broker leases stay active and
-	// disk wiping does not start until evacuation finishes or the wipe budget runs out.
-	if _, err := tx.Exec(ctx, `UPDATE devbox_instances
+	// Keep the box in 'draining' while branches are saved; broker leases stay active and disk wiping
+	// does not start until evacuation finishes or the wipe budget runs out.
+	start := now
+	if err := tx.QueryRow(ctx, `UPDATE devbox_instances
 		SET state = 'draining',
+		    evacuation_started_at = coalesce(evacuation_started_at, $3),
 		    delete_reason = CASE WHEN delete_reason = '' THEN $2 ELSE delete_reason END
-		WHERE id = $1 AND state NOT IN ('wiping', 'deleting', 'deleted', 'failed')`, id, reason); err != nil {
+		WHERE id = $1 AND state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
+		RETURNING evacuation_started_at`, id, reason, now).Scan(&start); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, err
 	}
 
 	// Bound evacuation by the wipe budget and never past hard_expires_at. A hard-cap teardown that
-	// started early for the last session upload ends it early too, so a push that hangs leaves a try.
+	// started early for the last session upload ends it early too, so a save that hangs leaves a try.
 	evacDeadline := hardExpiresAt
 	if (reason == "spend_cap" || r.SessionUploads) && budget > 0 {
-		var firstPushAt *time.Time
-		if err := tx.QueryRow(ctx, `SELECT min(created_at) FROM commands
-			WHERE host = $1 AND kind = $2`, hostName, hostclient.DevboxPushBranchKind).Scan(&firstPushAt); err != nil {
-			return nil, nil, err
-		}
-		start := now
-		if firstPushAt != nil {
-			start = *firstPushAt
-		}
 		if d := start.Add(budget); d.Before(evacDeadline) {
 			evacDeadline = d
 		}
 	}
+	holds := id
+	if !now.Before(evacDeadline) {
+		holds = ""
+	}
 
+	const why = "devbox hit hard lifetime/spend cap"
 	var ended []runToEnd
-	pendingPushes := 0
+	saving := 0
 	for _, sr := range started {
-		if sr.runtime != "" && sr.runtime != "paseo" {
-			ended = append(ended, runToEnd{
-				accountID:  sr.accountID,
-				runID:      sr.id,
-				reason:     "devbox hit hard lifetime/spend cap",
-				evacuate:   false,
-				wipeBudget: budget,
-			})
-			continue
-		}
-		// No worktree branch to push: evacuate directly to the home host.
-		if sr.branch == "" || (sr.workspaceID == "" && sr.repo == "") {
-			ended = append(ended, runToEnd{
-				accountID:  sr.accountID,
-				runID:      sr.id,
-				reason:     "devbox hit hard lifetime/spend cap",
-				evacuate:   true,
-				wipeBudget: budget,
-			})
-			continue
-		}
-
-		var cmdID, cmdStatus, cmdErr string
-		err := tx.QueryRow(ctx, `SELECT id::text, status, error FROM commands
-			WHERE host = $1 AND kind = $2 AND args->>'runId' = $3
-			ORDER BY created_at DESC LIMIT 1`,
-			hostName, hostclient.DevboxPushBranchKind, sr.id).Scan(&cmdID, &cmdStatus, &cmdErr)
-		if errors.Is(err, pgx.ErrNoRows) {
-			if !now.Before(evacDeadline) {
-				ended = append(ended, runToEnd{
-					accountID:  sr.accountID,
-					runID:      sr.id,
-					reason:     "devbox hit hard lifetime/spend cap: evacuation timed out within wipe budget",
-					evacuate:   false,
-					wipeBudget: budget,
-				})
-				continue
-			}
-			args, _ := json.Marshal(hostclient.DevboxPushBranchArgs{
-				RunID:       sr.id,
-				WorkspaceID: sr.workspaceID,
-				Directory:   sr.repo,
-				Branch:      sr.branch,
-			})
-			ttl := evacDeadline.Sub(now)
-			if ttl < time.Second {
-				ttl = time.Second
-			}
-			if _, err := fleet.EnqueueTx(ctx, tx, hostName, hostclient.DevboxPushBranchKind, args, ttl, now); err != nil {
+		end := runToEnd{accountID: sr.accountID, runID: sr.id, reason: why, wipeBudget: budget}
+		if sr.runtime == "" || sr.runtime == "paseo" {
+			state, err := workflow.SaveDevboxWork(ctx, tx, workflow.SaveRequest{Account: sr.accountID, RunID: sr.id, Host: hostName,
+				WorkspaceID: sr.workspaceID, Branch: sr.branch, Deadline: evacDeadline}, now)
+			if err != nil {
 				return nil, nil, err
 			}
-			pendingPushes++
-			continue
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-
-		switch cmdStatus {
-		case hostclient.CommandSucceeded:
-			ended = append(ended, runToEnd{
-				accountID:  sr.accountID,
-				runID:      sr.id,
-				reason:     "devbox hit hard lifetime/spend cap",
-				evacuate:   true,
-				wipeBudget: budget,
-			})
-		case hostclient.CommandFailed, hostclient.CommandExpired:
-			why := "devbox hit hard lifetime/spend cap: branch push failed"
-			if cmdErr != "" {
-				why += " (" + cmdErr + ")"
-			}
-			ended = append(ended, runToEnd{
-				accountID:  sr.accountID,
-				runID:      sr.id,
-				reason:     why,
-				evacuate:   false,
-				wipeBudget: budget,
-			})
-		default:
-			if !now.Before(evacDeadline) {
-				if _, err := tx.Exec(ctx, `UPDATE commands
-					SET status = 'expired', error = 'evacuation timed out within wipe budget', finished_at = $2
-					WHERE id = $1 AND status IN ('queued', 'sent', 'running')`, cmdID, now); err != nil {
-					return nil, nil, err
-				}
-				ended = append(ended, runToEnd{
-					accountID:  sr.accountID,
-					runID:      sr.id,
-					reason:     "devbox hit hard lifetime/spend cap: evacuation timed out within wipe budget",
-					evacuate:   false,
-					wipeBudget: budget,
-				})
-			} else {
-				pendingPushes++
+			switch {
+			case state.Saved:
+				end.evacuate, end.holds = true, holds
+			case state.Failed != "":
+				end.reason = why + ": " + state.Failed
+			default:
+				saving++
+				continue
 			}
 		}
+		ended = append(ended, end)
 	}
 
-	if pendingPushes > 0 {
+	if saving > 0 {
 		return ended, nil, nil
 	}
-	return ended, &teardownStart{id: id, hostName: hostName, reason: reason}, nil
+	return ended, &teardownStart{accountID: accountID, id: id, hostName: hostName, reason: reason}, nil
 }
 
 func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string, now time.Time) error {

@@ -111,6 +111,9 @@ func (b *Client) Run(ctx context.Context) error {
 			}
 		}
 	}
+	if b.Watcher.Handovers == nil {
+		b.Watcher.Handovers = &HandoverLink{Server: b.Link.Server, Key: b.Link.key}
+	}
 	reported := &latest{wake: make(chan struct{}, 1)}
 	diffed := &latest{wake: make(chan struct{}, 1)}
 	edited := &edits{wake: make(chan struct{}, 1)}
@@ -247,7 +250,7 @@ func (b *Client) report(ctx context.Context, reported ...*latest) {
 			}
 		}
 		sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := b.Link.Report(sendCtx, Report{Name: b.Name, Version: b.Version, Paseo: snap, CollectedAt: time.Now(), StartRetryKeys: true, ScopedRemove: true, BotLanes: true, BotKeepFiles: true, Identity: idPtr})
+		err := b.Link.Report(sendCtx, Report{Name: b.Name, Version: b.Version, Paseo: snap, CollectedAt: time.Now(), StartRetryKeys: true, ScopedRemove: true, BotLanes: true, BotKeepFiles: true, RunHandovers: b.Watcher.Handovers != nil, Identity: idPtr})
 		cancel()
 		if err != nil {
 			if msg := err.Error(); msg != lastErr && ctx.Err() == nil {

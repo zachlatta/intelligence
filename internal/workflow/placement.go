@@ -754,6 +754,11 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 				if barred == "returned" {
 					return conflict("this run already came back from a burst devbox, where a login it needs was missing: it stays on a permanent host")
 				}
+				if waits, err := savedWorkWaits(ctx, tx, r.ID); err != nil {
+					return err
+				} else if waits {
+					return conflict("this run has saved work from a burst devbox, which only a permanent host may collect: it starts on one")
+				}
 				if !devboxAccepted(ctx) {
 					return unwarned(to)
 				}

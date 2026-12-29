@@ -17,9 +17,9 @@ import (
 
 // EvacuateFromDevbox moves a started V1 (paseo) run off a devbox that is expiring, or lacks a login
 // the run needs (devbox_return.go), back to its home host (resolveHomeHost): re-queued there with
-// its step and worktree branch, which the caller has had the box push. Returns a *Refusal if no
-// non-ephemeral host of the account's has its project, and an error if the run is not a V1 run, so
-// the caller can fall back to canceling the run.
+// its step and worktree branch, which the caller has had the box save (SaveDevboxWork). Returns a
+// *Refusal if no non-ephemeral host of the account's has its project, and an error if that work is
+// not stored or the run is not a V1 run, so the caller can fall back to stopping the run.
 func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, reason string) error {
 	if !uuidRe.MatchString(runID) {
 		return ErrNotFound
@@ -40,8 +40,14 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 		case Succeeded, Failed, Canceled:
 			return nil
 		}
+		if peek.FixedAction != "" {
+			return nil // no agent of it to start at home: it ends by itself, its box gone or not (fixed_action.go)
+		}
 		if peek.Runtime != "" && peek.Runtime != RuntimePaseo {
 			return fmt.Errorf("run %s uses runtime %q; only V1 paseo runs evacuate to a home host", runID, peek.Runtime)
+		}
+		if box, err := IsDevbox(ctx, tx, peek.Host); err != nil || !box {
+			return err // home already: a teardown and a missing login may both send it
 		}
 		homeHost, why, err := resolveHomeHost(ctx, tx, peek, peek.repoRefs())
 		if err != nil {
@@ -66,8 +72,28 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 		}
 
 		now := e.Now()
-		// Cancel any active agent on the devbox cleanly (the caller's devbox_push_branch command has
-		// ended before evacuation).
+		if r.Branch != "" {
+			// It never starts at home without what it did here, or on a box before this one.
+			var saved, before bool
+			if err := tx.QueryRow(ctx, `SELECT coalesce(bool_or(from_host = $2), false), coalesce(bool_or(head <> ''), false)
+				FROM run_handovers WHERE run_id = $1 AND `+handoverOpen, r.ID, r.Host).Scan(&saved, &before); err != nil {
+				return err
+			}
+			workspace, err := workspaceOnBox(ctx, tx, r.Host, r.WorkspaceID, r.Branch)
+			if err != nil {
+				return err
+			}
+			if !saved && workspace != "" {
+				return fmt.Errorf("run %s: its work on %s is not saved yet", r.ID, r.Host)
+			}
+			if !saved && !before { // no agent of it started on a box: home starts it from the default branch
+				if _, err := tx.Exec(ctx, `INSERT INTO run_handovers (account_id, run_id, from_host, branch, started_at, stored_at, dropped_at, dropped_why)
+					VALUES ($1, $2, $3, $4, $5, $5, $5, 'nothing to carry')`, r.Account, r.ID, r.Host, r.Branch, now); err != nil {
+					return err
+				}
+			}
+		}
+		// Cancel any active agent on the devbox cleanly.
 		for _, agent := range []string{r.Orchestrator, r.ProjectAgent} {
 			if agent != "" {
 				args, _ := json.Marshal(hostclient.AgentArgs{AgentID: agent})
@@ -79,6 +105,9 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 		}
 
 		if _, err := e.resolveModelWait(ctx, tx, r.ID, "evacuated"); err != nil {
+			return err
+		}
+		if err := e.carryMessages(ctx, tx, r); err != nil {
 			return err
 		}
 		if err := fleet.CaptureWorkflowAgents(ctx, tx, r.Host, r.ID, now); err != nil {
@@ -278,6 +307,19 @@ func loadRescheduledResumeContext(ctx context.Context, tx pgx.Tx, r run, d Defin
 	}
 	if r.Branch != "" {
 		fmt.Fprintf(&b, "- Worktree branch: %s. Inspect `git status` and `git log` to see work already committed on this branch.\n", r.Branch)
+		var unchecked string
+		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT saved_commit FROM run_handovers
+			WHERE run_id = $1 AND stored_at IS NOT NULL `+savedWorkFirst+`), '')`, r.ID).Scan(&unchecked); err != nil {
+			return "", err
+		}
+		if unchecked != "" && r.quotaHeld() { // it takes over from an agent here, which may have done that
+			fmt.Fprintf(&b, "- Intelligence saved uncommitted work in commit %.12s (%q) without running this repository's commit hooks. "+
+				"If `git log` still shows it, commit that work again yourself before you push anything, so the hooks check it, and keep the commits made since.\n", unchecked, hostclient.SavedWorkSubject)
+		} else if unchecked != "" {
+			fmt.Fprintf(&b, "- Intelligence saved the uncommitted work in commit %.12s (%q) without running this repository's commit hooks, and pushed it nowhere. "+
+				"First run `git reset --soft %.12s^`, then commit that work again yourself, so the hooks check it. Push nothing before that.\n",
+				unchecked, hostclient.SavedWorkSubject, unchecked)
+		}
 	}
 
 	var missing string

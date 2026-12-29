@@ -1572,6 +1572,10 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 		return nil, err
 	}
 	wsTitle, _ := runNames(r.ID, r.Name, r.Title)
+	lost, err := replacesLost(ctx, tx, r)
+	if err != nil {
+		return nil, err
+	}
 	login := "" // a V2 run's agents use the gateway's logins
 	if r.Runtime != RuntimeContainer {
 		if login, err = plans.BrokerLogin(ctx, tx, r.Host, o.Provider); err != nil {
@@ -1592,11 +1596,14 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 	if r.Repo != "" {
 		attempt := worktreeAttemptFromBranch(r.Branch, r.ID)
 		slug := worktreeSlug(r.ID, r.Name, r.Title, attempt)
+		var handover *hostclient.Handover
 		base := ""
-		if rescheduled && r.Branch != "" {
-			base = "origin/" + r.Branch
+		if rescheduled && !lost && r.Branch != "" { // a lost agent's branch is on this host already
+			if handover, base, err = handoverForStart(ctx, tx, r); err != nil {
+				return nil, err
+			}
 		}
-		ws = hostclient.CreateWorkspaceArgs{Cwd: r.Repo, Worktree: true, Branch: r.Branch, Base: base, WorktreeSlug: slug, Title: wsTitle, Agent: agent}
+		ws = hostclient.CreateWorkspaceArgs{Cwd: r.Repo, Worktree: true, Branch: r.Branch, Base: base, Handover: handover, WorktreeSlug: slug, Title: wsTitle, Agent: agent}
 	}
 	return json.Marshal(ws)
 }
@@ -1681,8 +1688,8 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 			return err
 		}
 	}
-	if c.Kind == hostclient.DevboxPushBranchKind {
-		e.reconcileDevboxReturnsBestEffort(ctx) // devbox_return.go: a run may wait for this push to go home
+	if c.Kind == hostclient.DevboxSaveBranchKind {
+		e.reconcileDevboxReturnsBestEffort(ctx) // devbox_return.go: a run may wait for this save to go home
 		return nil
 	}
 	if c.Kind == hostclient.FixedActionKind {
@@ -1761,9 +1768,6 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		}
 		if r.Status == StartingOrchestrator && c.Kind == hostclient.CreateWorkspaceKind && res.WorktreeBaseFallback {
 			fallbackMsg := "Could not resolve or fetch origin's default branch. Using Paseo's usual worktree base."
-			if rescheduled && r.Branch != "" {
-				fallbackMsg = fmt.Sprintf("Evacuated branch origin/%s could not be fetched from origin; started worktree from origin's default branch instead.", r.Branch)
-			}
 			// Retry reconciliation may process the same finished command again.
 			_, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, text)
 				SELECT $1, $2, $3, 'worktree_base_fallback', $4 WHERE NOT EXISTS
@@ -1773,7 +1777,17 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 				return err
 			}
 		}
-		if c.Status != hostclient.CommandSucceeded {
+		unconfirmed := false
+		if rescheduled && c.Status == hostclient.CommandSucceeded {
+			ok, err := collectHandover(ctx, tx, r, res.HandoverHead, at)
+			if err != nil {
+				return err
+			}
+			if unconfirmed = !ok; unconfirmed {
+				c.Error = r.Host + " did not confirm that the worktree has the run's saved work"
+			}
+		}
+		if c.Status != hostclient.CommandSucceeded || unconfirmed {
 			what := "could not start the project finder"
 			if r.Status == StartingOrchestrator {
 				what = "could not start the orchestrator"
@@ -1782,7 +1796,7 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 			if res.WorkspaceID == "" {
 				res.WorkspaceID = r.WorkspaceID
 			}
-			if r.Status == FindingProject || r.Status == StartingOrchestrator {
+			if (r.Status == FindingProject || r.Status == StartingOrchestrator) && !unconfirmed {
 				var handled bool
 				if provider := missingProvider(c.Error); provider != "" {
 					// The host lacks the provider: permanent there, never retried.
@@ -1798,6 +1812,13 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 				if handled || err != nil {
 					return err
 				}
+			}
+			if rescheduled {
+				note, err := savedWorkNote(ctx, tx, r.ID)
+				if err != nil {
+					return err
+				}
+				msg = strings.TrimSpace(msg + ". " + note)
 			}
 			if err := e.event(ctx, tx, r, "error", nil, nil, msg); err != nil {
 				return err
@@ -1995,8 +2016,12 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 			r.Status = Running
 		}
 		if r.ContinuedRun != "" && (r.Status == Running || r.Status == Waiting) && finishes(r, m) {
-			if msg, err = e.notFinished(ctx, tx, r, m.Move); err != nil || msg != "" {
+			if home, err := returnsTo(ctx, tx, r, m); err != nil {
 				return err
+			} else if home == "" { // else it does not end: its next agent gets the input there
+				if msg, err = e.notFinished(ctx, tx, r, m.Move); err != nil || msg != "" {
+					return err
+				}
 			}
 		}
 		if m.Paused && m.Move != "status" {
@@ -3149,6 +3174,11 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 // leaves r in status after, its ask over. kind is the input's event and recorded its text; approve
 // records a sign-off.
 func (e *Engine) sendAnswer(ctx context.Context, tx pgx.Tx, r run, prompt, kind, recorded string, approve bool, after string) error {
+	if r.Orchestrator != "" { // an ask ahead, answered while the run leaves its devbox
+		if kept, err := e.answerForHome(ctx, tx, r, r.withMessages(prompt), kind, recorded, approve); err != nil || kept {
+			return err
+		}
+	}
 	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
 	if err != nil {
 		return err
@@ -3213,15 +3243,21 @@ func (e *Engine) lockQueueAndRun(ctx context.Context, tx pgx.Tx, account int64, 
 	return r, err
 }
 
+// withMessages is prompt with the messages kept for r meanwhile (messageLater).
+func (r run) withMessages(prompt string) string {
+	if r.ResumePrompt == "" {
+		return prompt
+	}
+	return prompt + "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
+}
+
 // resumeWaiting wakes r, waiting on its ask, with prompt: it unparks its orchestrator and sends it
 // prompt, or queues the run with it when the host has no room (a V2 run never needs any: it kept
 // its container, and the queue starts V1 runs only). kind is the input's event (a reply,
 // or a message such as a sibling's land notice) and recorded its text; approve records a sign-off.
 // The ask is over: the run is running again, and its pending secret requests are dismissed.
 func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, kind, recorded string, approve bool) error {
-	if r.ResumePrompt != "" {
-		prompt += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
-	}
+	prompt = r.withMessages(prompt)
 	if kept, err := e.answerForHome(ctx, tx, r, prompt, kind, recorded, approve); err != nil || kept {
 		return err
 	}
@@ -3417,12 +3453,7 @@ func (e *Engine) messageLocked(ctx context.Context, tx pgx.Tx, r run, what, text
 	case Waiting:
 		// Keep a waiting run parked so it does not unpark and consume host memory before Zach
 		// answers; buffer the follow-up message and deliver it alongside the reply on resume.
-		addition := "\n\n" + what + ":\n\n" + text
-		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET resume_prompt = resume_prompt || $2, updated_at = $3 WHERE id = $1",
-			r.ID, addition, e.Now()); err != nil {
-			return err
-		}
-		return e.event(ctx, tx, r, "message", nil, nil, what)
+		return e.messageLater(ctx, tx, r, what, text)
 	case FindingProject, Queued, WaitingDependency, DependencyBlocked:
 		if r.ResumeQueuedAt != nil {
 			event, err := e.eventID(ctx, tx, r, "message", nil, nil, what)
@@ -3440,6 +3471,11 @@ func (e *Engine) messageLocked(ctx context.Context, tx pgx.Tx, r run, what, text
 			return err
 		}
 		return e.event(ctx, tx, r, "message", nil, nil, what)
+	}
+	if leaving, err := goingHome(ctx, tx, r); err != nil {
+		return err
+	} else if leaving {
+		return e.messageLater(ctx, tx, r, what, text)
 	}
 	continuation, err := pendingContinuation(ctx, tx, r.ID)
 	if err != nil {
@@ -3476,6 +3512,15 @@ const carryOn = "\n\nDecide what it means for the run, and carry on."
 func pendingContinuation(ctx context.Context, tx pgx.Tx, runID string) (id *string, err error) {
 	err = tx.QueryRow(ctx, `SELECT c.id::text FROM workflow_runs r LEFT JOIN commands c ON c.id=r.pending_command AND c.kind='continue_email' WHERE r.id=$1`, runID).Scan(&id)
 	return id, err
+}
+
+// messageLater keeps a message for r's next prompt: the one with its answer, or its start at home.
+func (e *Engine) messageLater(ctx context.Context, tx pgx.Tx, r run, what, text string) error {
+	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET resume_prompt = resume_prompt || $2, updated_at = $3 WHERE id = $1",
+		r.ID, "\n\n"+what+":\n\n"+text, e.Now()); err != nil {
+		return err
+	}
+	return e.event(ctx, tx, r, "message", nil, nil, what)
 }
 
 // AddInput sends a note from the run page to an existing orchestrator.
@@ -3559,7 +3604,11 @@ func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r
 			return conflict("rate limit reached: agents already sent %d inputs to this run with host keys in the last %s; wait for the run to progress or ask the human", sent, HostInputWindow)
 		}
 	}
-	if (r.Status != Running && r.Status != Stalled) || r.Orchestrator == "" {
+	leaving, err := goingHome(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	if leaving || (r.Status != Running && r.Status != Stalled) || r.Orchestrator == "" {
 		return e.recordQueuedInput(ctx, tx, r, text)
 	}
 	prompt := formatInputPrompt(inputSourceFrom(ctx), text)
@@ -3775,13 +3824,18 @@ func (e *Engine) cancelRunTx(ctx context.Context, tx pgx.Tx, r run, reason strin
 	if actor := apiActorFrom(ctx); actor.KeyID != "" {
 		cancelText = fmt.Sprintf("Canceled by API key %q", actor.KeyName)
 	}
+	note, err := savedWorkNote(ctx, tx, r.ID) // a run on its way off a devbox (handover.go)
+	if err != nil {
+		return err
+	}
+	cancelText = strings.TrimSpace(cancelText + " " + note)
 	if err := e.cancelEvent(ctx, tx, r, nil, cancelText); err != nil {
 		return err
 	}
 	if err := e.noteUnansweredSteers(ctx, tx, r, Canceled); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, pending_command = NULL, start_retry_at=NULL, start_retry_queued=false,
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, pending_command = NULL, start_retry_at=NULL, start_retry_queued=false,
 		park_command = NULL, resume_queued_at = NULL, resume_prompt = '', resume_event_id = NULL, queue_reason = '',
 		updated_at = $3, finished_at = $3 WHERE id = $1`,
 		r.ID, Canceled, e.Now())

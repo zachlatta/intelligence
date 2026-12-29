@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/attachment"
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
@@ -160,21 +161,35 @@ func (e *Engine) recordQueuedInput(ctx context.Context, tx pgx.Tx, r run, text s
 }
 
 // deliverQueuedInputs sends any input events recorded before the orchestrator started (or while
-// queued for resume) in chronological order as a single send_message, and records their delivery.
+// queued for resume) in chronological order as one send_message, or, when some have files, several one
+// after the other, and records their delivery.
 func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afterCommand *string) error {
 	if r.Orchestrator == "" {
 		return nil
 	}
-	prompt, ins, err := e.queuedInputs(ctx, tx, r, nil)
-	if err != nil || len(ins) == 0 {
-		return err
-	}
-	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCommand, Text: prompt})
-	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
+	items, err := e.queuedInputs(ctx, tx, r, nil)
 	if err != nil {
 		return err
 	}
-	return e.carried(ctx, tx, r, ins, "redelivery", &c.ID)
+	for len(items) > 0 {
+		// Those with files go by themselves: the files of several may be more than one message takes.
+		n := 1
+		for !attachment.Reference.MatchString(items[0].in.Text) && n < len(items) && !attachment.Reference.MatchString(items[n].in.Text) {
+			n++
+		}
+		prompt, ins := queuedPrompt(items[:n])
+		items = items[n:]
+		args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCommand, Text: prompt})
+		c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
+		if err != nil {
+			return err
+		}
+		if err := e.carried(ctx, tx, r, ins, "redelivery", &c.ID); err != nil {
+			return err
+		}
+		afterCommand = &c.ID
+	}
+	return nil
 }
 
 // Keep the event's original kind and redacted text. Its delivery prompt
@@ -189,7 +204,13 @@ func (e *Engine) queueQuotaMessage(ctx context.Context, tx pgx.Tx, r run, kind, 
 	return err
 }
 
-func (e *Engine) queuedInputs(ctx context.Context, tx pgx.Tx, r run, lost []input) (string, []input, error) {
+// queuedItem is an input that no message carried yet, and who sent it.
+type queuedItem struct {
+	in  input
+	src inputSource
+}
+
+func (e *Engine) queuedInputs(ctx context.Context, tx pgx.Tx, r run, lost []input) ([]queuedItem, error) {
 	// For a continued run, undeliveredInputs can already include queued
 	// inputs. A quota wake carries those first, exactly once.
 	carried := make([]int64, len(lost))
@@ -213,41 +234,38 @@ func (e *Engine) queuedInputs(ctx context.Context, tx pgx.Tx, r run, lost []inpu
 		      OR (c.status IN ('queued','sent','running') AND c.expires_at>$3)))
 		ORDER BY e.id`, r.ID, r.ContinuedRun == "", e.Now(), pending, carried)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
-	type queuedItem struct {
-		in  input
-		src inputSource
-	}
-	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queuedItem, error) {
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (queuedItem, error) {
 		var q queuedItem
 		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.in.New, &q.src.apiKeyName, &q.src.mcpTokenID, &q.src.host, &q.src.agentID, &q.src.standingInputID, &q.src.agentTokenID)
 		return q, err
 	})
-	if err != nil || len(items) == 0 {
-		return "", nil, err
-	}
-	var prompt string
-	if len(items) == 1 {
-		prompt = formatInputPrompt(items[0].src, items[0].in.Text)
-	} else {
-		var b strings.Builder
-		for i, q := range items {
-			if i > 0 {
-				b.WriteString("\n\n---\n\n")
-			}
-			b.WriteString(formatInputHeading(q.src))
-			b.WriteString("\n\n")
-			b.WriteString(q.in.Text)
-		}
-		b.WriteString("\n\nTake all of the above additional input into account (oldest first) as you continue the run. If the run is waiting on an answer, keep waiting for the reply.")
-		prompt = b.String()
+}
+
+// queuedPrompt is one message with items, "" with none, and the inputs that it carries.
+func queuedPrompt(items []queuedItem) (string, []input) {
+	if len(items) == 0 {
+		return "", nil
 	}
 	ins := make([]input, len(items))
 	for i, q := range items {
 		ins[i] = q.in
 	}
-	return prompt, ins, nil
+	if len(items) == 1 {
+		return formatInputPrompt(items[0].src, items[0].in.Text), ins
+	}
+	var b strings.Builder
+	for i, q := range items {
+		if i > 0 {
+			b.WriteString("\n\n---\n\n")
+		}
+		b.WriteString(formatInputHeading(q.src))
+		b.WriteString("\n\n")
+		b.WriteString(q.in.Text)
+	}
+	b.WriteString("\n\nTake all of the above additional input into account (oldest first) as you continue the run. If the run is waiting on an answer, keep waiting for the reply.")
+	return b.String(), ins
 }
 
 // bufferedMessage is the newest message buffered in r's resume prompt (MessageTx), nil without one.

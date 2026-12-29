@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"slices"
 	"sort"
 	"strconv"
@@ -37,6 +38,7 @@ type Daemon struct {
 	archivedAgents     map[string]map[string]any
 	archivedWorkspaces map[string]map[string]any
 	missingWorktrees   map[string]bool
+	gitWorktrees       bool // GitWorktrees
 	rpcErrors          map[string]string
 	unrecoverable      map[string]string
 	workspaces         []map[string]any
@@ -106,6 +108,21 @@ func (f *Daemon) OnAgentPage(fn func(payload map[string]any)) {
 	f.mu.Lock()
 	f.onAgentPage = fn
 	f.mu.Unlock()
+}
+
+// GitWorktrees makes workspace.create.request make its git worktree for real, as Paseo does: the
+// new branch from the base asked for, in <repository>-worktrees/<branch>. A git failure is its answer.
+func (f *Daemon) GitWorktrees() { f.mu.Lock(); f.gitWorktrees = true; f.mu.Unlock() }
+
+func addWorktree(cwd, dir, branch, base string) error {
+	args := []string{"-C", cwd, "worktree", "add", "--no-track", "-b", branch, dir}
+	if base != "" {
+		args = append(args, base)
+	}
+	if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("git worktree add: %w: %s", err, out)
+	}
+	return nil
 }
 
 // FailProjects makes project.list answer rpc_error with msg ("" answers normally).
@@ -568,6 +585,12 @@ func (f *Daemon) change(c *websocket.Conn, id string, msg map[string]any) bool {
 			cwd, _ := src["cwd"].(string)
 			branch, _ := src["branchName"].(string)
 			dir, kind = cwd+"-worktrees/"+branch, "worktree"
+			if base, _ := src["baseBranch"].(string); f.gitWorktrees {
+				if err := addWorktree(cwd, dir, branch, base); err != nil {
+					f.write(c, session("workspace.create.response", map[string]any{"requestId": id, "workspace": nil, "setupTerminalId": nil, "error": err.Error()}))
+					return true
+				}
+			}
 		}
 		if dir == "" {
 			f.write(c, session("workspace.create.response", map[string]any{"requestId": id, "workspace": nil, "setupTerminalId": nil,

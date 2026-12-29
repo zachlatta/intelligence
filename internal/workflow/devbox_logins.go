@@ -82,10 +82,14 @@ func IsDevbox(ctx context.Context, q rowQuerier, host string) (bool, error) {
 }
 
 // devboxAllows says whether the system may put w on a burst devbox (devbox_allows). It never puts one
-// there whose project is still to be chosen: that may turn out to need any login.
+// there whose project is still to be chosen, as that may turn out to need any login, or whose saved work
+// waits for a permanent host.
 func devboxAllows(ctx context.Context, tx pgx.Tx, w devboxWork) (bool, error) {
 	if w.scheduled || w.unchosen || len(w.repos) == 0 {
 		return false, nil
+	}
+	if waits, err := savedWorkWaits(ctx, tx, w.run); err != nil || waits {
+		return false, err
 	}
 	var ok bool
 	err := tx.QueryRow(ctx, "SELECT devbox_allows($1, $2, NULLIF($3, '')::uuid, $4::text[])", w.account, w.workflowID, w.run, repoDirs(w.repos)).Scan(&ok)

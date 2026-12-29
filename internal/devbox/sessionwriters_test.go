@@ -11,6 +11,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // stop is a command that ends an agent of b's, created at at. It ends then too, unless it is unfinished.
@@ -149,14 +150,15 @@ func TestAWriterThatNeverStops(t *testing.T) {
 	}
 }
 
-// stuckRuns cannot end a run or send it home.
+// stuckRuns cannot end a run, and has no host to send it home to: a move that fails otherwise is tried
+// again before the sessions are asked for (TestAMoveThatKeepsFailingLeavesTimeForTheUpload).
 type stuckRuns struct{}
 
 func (stuckRuns) CancelWithReason(context.Context, int64, string, string) error {
 	return errors.New("locked")
 }
 func (stuckRuns) EvacuateFromDevbox(context.Context, int64, string, string) error {
-	return errors.New("locked")
+	return &workflow.Refusal{Msg: "no other host has its project"}
 }
 
 // A run that could be neither moved nor ended can still be written to (a reply, the stall watchdog,

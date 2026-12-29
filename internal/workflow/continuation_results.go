@@ -94,11 +94,14 @@ func (e *Engine) holdBehind(ctx context.Context, tx pgx.Tx, id string) error {
 }
 
 // sendHeld sends r's orchestrator the inputs it has not had, while r is running: one that waits
-// gets them with its answer.
+// gets them with its answer, and one that leaves its burst devbox at home.
 func (e *Engine) sendHeld(ctx context.Context, tx pgx.Tx, runID string) error {
 	r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", runID))
 	if err != nil || r.Status != Running || r.Orchestrator == "" {
 		return err
+	}
+	if leaving, err := goingHome(ctx, tx, r); err != nil || leaving {
+		return err // they go home with it (carryMessages)
 	}
 	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
 	if err != nil || len(lost) == 0 {
@@ -430,12 +433,14 @@ func (e *Engine) loseOrchestrator(ctx context.Context, tx pgx.Tx, r run, why str
 	return e.refreshActivity(ctx, tx, r)
 }
 
-// replacesLost says whether r's next orchestrator replaces one that was lost.
+// replacesLost says whether r's next orchestrator replaces one that was lost. One that starts at home
+// after a move off a burst devbox goes on from the move instead (loadRescheduledResumeContext).
 func replacesLost(ctx context.Context, tx pgx.Tx, r run) (lost bool, err error) {
 	if r.ContinuedRun == "" || r.Orchestrator != "" {
 		return false, nil
 	}
 	err = tx.QueryRow(ctx, `SELECT coalesce(max(id) FILTER (WHERE kind = $2), 0) > coalesce(max(id) FILTER (WHERE kind = 'workspace'), 0)
+		AND coalesce(max(at) FILTER (WHERE kind = $2) > (SELECT max(at) FROM workflow_run_host_moves WHERE run_id = $1 AND kind = 'reschedule'), true)
 		FROM workflow_run_events WHERE run_id = $1`, r.ID, orchestratorLost).Scan(&lost)
 	return lost, err
 }
@@ -471,7 +476,7 @@ func (e *Engine) lostContext(ctx context.Context, tx pgx.Tx, r run, d Definition
 			continue // in the resume prompt, below
 		}
 		// The run's input, above, has its first email and those that came while it was being sent.
-		if in.Kind == "started" || in.Kind == "message" && strings.Contains(r.Input, strings.TrimSuffix(in.Text, carryOn)) {
+		if inFirstPrompt(r, in) {
 			continue
 		}
 		missing = append(missing, in)
@@ -490,6 +495,12 @@ func (e *Engine) lostContext(ctx context.Context, tx pgx.Tx, r run, d Definition
 		fmt.Fprintf(&b, "\n%s, which the earlier orchestrator may have acted on:\n\n%s\n", who, strings.TrimSpace(reply))
 	}
 	return b.String(), nil
+}
+
+// inFirstPrompt says whether r's own input, which every new orchestrator starts with, has in: the
+// follow-up itself, or an email that came while it was being sent.
+func inFirstPrompt(r run, in input) bool {
+	return in.Kind == "started" || r.ContinuedRun != "" && in.Kind == "message" && strings.Contains(r.Input, strings.TrimSuffix(in.Text, carryOn))
 }
 
 // carriedByStart records that command c, which starts the orchestrator replacing a lost one, has the

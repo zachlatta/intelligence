@@ -78,22 +78,31 @@ func (e *Engine) tellLongWaitTx(ctx context.Context, tx pgx.Tx, id, bot string) 
 		return err
 	}
 	// As advice, which answers no goal of the bot's that waits for its owner.
-	if err := e.BotProposals.TellAdviceTx(ctx, tx, r.Account, bot, "", longWaitText(r, reason, now.Sub(since))); err != nil {
+	saved, err := savedWorkNote(ctx, tx, r.ID)
+	if err != nil {
+		return err
+	}
+	if err := e.BotProposals.TellAdviceTx(ctx, tx, r.Account, bot, "", longWaitText(r, reason, saved, now.Sub(since))); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET queue_wait_told_at = $2 WHERE id = $1`, id, now)
 	return err
 }
 
-func longWaitText(r run, reason string, waited time.Duration) string {
+// longWaitText says why r waits. saved is where its work from a burst devbox is (savedWorkNote).
+func longWaitText(r run, reason, saved string, waited time.Duration) string {
 	if reason == "" {
 		reason = "its host has not been checked for room yet"
+	}
+	work := "; commits that were not pushed stay on " + r.Host + "."
+	if saved != "" {
+		work = ". " + saved + "."
 	}
 	return fmt.Sprintf(`Your run %q (%s) had begun, and has now waited %.0f minutes in the queue of %s to go on. Why: %s.
 
 It keeps its place and goes on by itself once there is room. You can let it wait. If the work cannot wait, launch a new run, which may start on another host, then cancel this one with `+
-		"`intelligence bot runs cancel --run %s --replaced-by <new run UUID>`"+`; commits that were not pushed stay on %s. Only Zach can start it now whatever the load, with Start now on its page.
+		"`intelligence bot runs cancel --run %s --replaced-by <new run UUID>`"+`%s Only Zach can start it now whatever the load, with Start now on its page.
 
 You are told this once for this wait. This message is from Intelligence: tell Zach only if they have something to decide.`,
-		clipRunes(oneLine(r.Title), 200), r.ID, waited.Minutes(), r.Host, reason, r.ID, r.Host)
+		clipRunes(oneLine(r.Title), 200), r.ID, waited.Minutes(), r.Host, reason, r.ID, work)
 }

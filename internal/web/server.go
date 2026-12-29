@@ -702,6 +702,8 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	// the SSH targets page (linked from Account): V2 SSH targets, reviewed and registered through /api/ssh-targets
 	mux.HandleFunc("GET /ssh_targets.js", sshTargetsScript)
 	mux.HandleFunc("GET /ssh-targets", a.page(func(v viewer) http.HandlerFunc { return sshTargetsPage(cfg, v) }))
+	mux.HandleFunc("PUT /api/workflow-runs/{id}/handover", a.storeHandover)
+	mux.HandleFunc("GET /api/workflow-runs/{id}/handover", a.loadHandover)
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/{secret}/delete", a.write(a.deleteRunSecret))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/input", a.runInput)
 	mux.HandleFunc("POST /api/workflow-standing-inputs", a.createStandingInput)

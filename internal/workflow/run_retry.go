@@ -178,11 +178,20 @@ func (e *Engine) retryRunLocked(ctx context.Context, tx pgx.Tx, account int64, f
 		retriedText = fmt.Sprintf("Automatically retried as run %s on %s v%d.", newID, failed.Name, newVersion)
 		reason = "Automatically retried as run " + newID
 	}
+	// The retry starts from the default branch: it says so when the failed run's work is still here.
+	note, err := savedWorkNote(ctx, tx, failed.ID)
+	if err != nil {
+		return "", err
+	}
+	if note != "" {
+		note = " It starts without the failed run's saved work. " + note
+	}
+	retriedText += note
 	if err := e.event(ctx, tx, failed, "retried", nil, nil, retriedText); err != nil {
 		return "", err
 	}
 	retryOfRun := run{ID: newID, Account: account}
-	if err := e.event(ctx, tx, retryOfRun, "retry_of", nil, nil, fmt.Sprintf("Retry of failed run %s.", failed.ID)); err != nil {
+	if err := e.event(ctx, tx, retryOfRun, "retry_of", nil, nil, fmt.Sprintf("Retry of failed run %s.%s", failed.ID, note)); err != nil {
 		return "", err
 	}
 	if failed.AnswerExpected {
@@ -197,7 +206,8 @@ func (e *Engine) retryRunLocked(ctx context.Context, tx pgx.Tx, account int64, f
 
 // retryFailedRunsForWorkflow automatically re-runs recent failed-to-start runs of workflowID when a
 // new workflow version is saved. Each run retries in its own savepoint so an unstartable old run
-// never blocks saving the workflow.
+// never blocks saving the workflow. A run whose saved work is still here (handover.go) is left for
+// a person: its re-run would start without it.
 func (e *Engine) retryFailedRunsForWorkflow(ctx context.Context, tx pgx.Tx, account int64, workflowID string, newVersion int, host string) error {
 	since := e.Now().Add(-AutoRetryWindow)
 	// A run started on a chosen host retries there. Take every queue a retry may add to before any
@@ -232,6 +242,7 @@ func (e *Engine) retryFailedRunsForWorkflow(ctx context.Context, tx pgx.Tx, acco
 		  AND NOT EXISTS (SELECT 1 FROM workflow_runs r2 WHERE r2.retried_from_run_id = r.id)
 		  AND NOT EXISTS (SELECT 1 FROM workflow_run_answers a WHERE a.run_id = r.id AND a.checked)
 		  AND NOT EXISTS (SELECT 1 FROM workflow_run_answer_resolutions s WHERE s.run_id = r.id)
+		  AND NOT `+SavedWorkWaits+`
 		ORDER BY r.created_at, r.id
 		FOR UPDATE OF r`, workflowID, account, Failed, newVersion, since)
 	if err != nil {

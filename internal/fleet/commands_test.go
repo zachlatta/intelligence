@@ -253,3 +253,60 @@ func TestLaneCommandsWaitForAHostThatKeepsLanes(t *testing.T) {
 		t.Errorf("command = %+v (%v)", got, err)
 	}
 }
+
+// A run's branch handed over goes only to a host that reports it can: an older one is sent neither
+// side of it, and no host is ever sent the push that an older server queued.
+func TestHandoverCommandsWaitForAHostThatKnowsThem(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	r := New(d.Owner)
+	const s1, s2 = "11111111-0000-4000-8000-000000000001", "11111111-0000-4000-8000-000000000002"
+	attach := func(stream string, knows bool) ClaimOptions {
+		t.Helper()
+		if err := r.Attach(ctx, "host-1", stream, t1); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.RecordStream(ctx, hostclient.Report{Name: "host-1", CollectedAt: t1, StartRetryKeys: true, RunHandovers: knows}, t1, stream); err != nil {
+			t.Fatal(err)
+		}
+		return ClaimOptions{StreamID: stream, Replay: true, RetryReady: true, ReplayRetries: true}
+	}
+	claim := func(o ClaimOptions) (kinds string) {
+		t.Helper()
+		got, err := r.Claim(ctx, "host-1", o, t1.Add(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range got {
+			kinds += c.Kind + " "
+		}
+		return kinds
+	}
+	old := attach(s1, false)
+	queue := func(kind, args string, at time.Time) {
+		t.Helper()
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO commands (host, kind, args, created_at, expires_at) VALUES ('host-1', $1, $2, $3, $4)`, kind, args, at, at.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue("devbox_push_branch", `{"runId":"r","workspaceId":"w","branch":"b"}`, t1)
+	queue(hostclient.DevboxSaveBranchKind, `{"runId":"r","workspaceId":"w","branch":"b"}`, t1.Add(time.Millisecond))
+	queue(hostclient.CreateWorkspaceKind, `{"cwd":"/w","worktree":true,"branch":"b","handover":{}}`, t1.Add(2*time.Millisecond))
+	if got := claim(old); got != "" {
+		t.Errorf("an older host was sent %s", got)
+	}
+	now := attach(s2, true)
+	if got := claim(ClaimOptions{StreamID: s2, Replay: true}); got != "" {
+		t.Errorf("sent before the stream reported: %s", got)
+	}
+	const both = "devbox_save_branch create_workspace "
+	if got := claim(now); got != both {
+		t.Errorf("claimed %q, want %q", got, both)
+	}
+	if got := claim(attach(s1, true)); got != both {
+		t.Errorf("after a lost stream %q, want %q again", got, both)
+	}
+	if _, err := r.Enqueue(ctx, "host-1", hostclient.DevboxSaveBranchKind, json.RawMessage(`{"runId":"r","workspaceId":"w","branch":"b"}`), time.Hour, t1); err == nil {
+		t.Error("the API queued a save: only devbox management may")
+	}
+}

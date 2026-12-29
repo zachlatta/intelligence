@@ -819,9 +819,9 @@ func (d *Detector) checkGuards(ctx context.Context, q queryRunner, accountID int
 
 // queuedRuns is the account's unlaunched queued paseo runs on primary hosts that a burst devbox may
 // take (devbox_allows, over the directories the queue would ask about: workflow.runPlacementRepos),
-// oldest first: a run that will never move to a box, as one on a host someone named, is no reason
-// for one, and neither is a V2 container run, nor one waiting for its model group's quota, which a
-// box would share.
+// oldest first: a run that will never move to a box, as one on a host someone named or one whose
+// saved work waits for its home, is no reason for one, and neither is a V2 container run, nor one
+// waiting for its model group's quota, which a box would share.
 func (d *Detector) queuedRuns(ctx context.Context, q queryRunner, accountID int64) ([]queuedCandidate, error) {
 	rows, err := q.Query(ctx, `SELECT r.id::text, r.host, coalesce(r.moved_at, r.created_at)
 		FROM workflow_runs r
@@ -835,6 +835,7 @@ func (d *Detector) queuedRuns(ctx context.Context, q queryRunner, accountID int6
 		  AND r.host_named IS NOT TRUE
 		  AND NOT h.ephemeral
 		  AND NOT EXISTS (SELECT 1 FROM workflow_model_waits w WHERE w.run_id = r.id AND w.role <> '' AND w.resolved_at IS NULL)
+		  AND NOT `+workflow.SavedWorkWaits+`
 		  AND devbox_allows(r.account_id, r.workflow_id, r.id, ARRAY(SELECT DISTINCT btrim(d) FROM unnest(ARRAY[
 			CASE WHEN v.definition->'project'->>'mode' = 'fixed' THEN v.definition->'project'->>'directory' END,
 			r.requested_repo, CASE WHEN r.project_selected THEN r.repo END,

@@ -97,6 +97,15 @@ func (e *Engine) recoverInterruption(ctx context.Context, tx pgx.Tx, x interrupt
 	if now.Sub(x.At) > recoveryExpiry {
 		return e.settle(ctx, tx, x, "expired", "", nil, "No working login for 24 hours, so Intelligence stopped waiting. Sign the login in again, then resume the agent by hand.")
 	}
+	if x.Run != nil {
+		leaving, err := goingHome(ctx, tx, run{ID: *x.Run})
+		if err != nil {
+			return err
+		}
+		if leaving {
+			return e.settle(ctx, tx, x, "superseded", "", nil, "Its run is leaving "+x.Host+": an agent on the run's own computer goes on.")
+		}
+	}
 	var status, parent, model, title string
 	err := tx.QueryRow(ctx, "SELECT status, parent_id, model, title FROM agents WHERE host = $1 AND id = $2", x.Host, x.Agent).
 		Scan(&status, &parent, &model, &title)

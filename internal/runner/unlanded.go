@@ -30,8 +30,10 @@ type Unlanded struct {
 // those on its own branch. The base branch has one when it is an ancestor, when a commit there makes
 // the same change (a rebased or cherry-picked landing), or when it has the whole change of the tip
 // (a squash). Who wrote a commit, when, and its subject are no evidence. base names origin's default
-// branch when the caller knows it. It fails when there is work and no base branch to compare it with.
-func ReadUnlanded(ctx context.Context, env []string, repo, branch, base string, since time.Time) (Unlanded, error) {
+// branch when the caller knows it. before are commits the run made in a checkout it had before this
+// one (MadeIn), which these reflogs do not have. It fails when there is work and no base branch to
+// compare it with.
+func ReadUnlanded(ctx context.Context, env []string, repo, branch, base string, since time.Time, before ...string) (Unlanded, error) {
 	var u Unlanded
 	head, code := gitCode(ctx, env, repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
 	if code != 0 {
@@ -53,6 +55,7 @@ func ReadUnlanded(ctx context.Context, env []string, repo, branch, base string, 
 			made = append(made, more...)
 		}
 	}
+	made = append(made, present(ctx, env, repo, before)...)
 	mine := map[string]bool{}
 	made = slices.DeleteFunc(made, func(c string) bool { seen := mine[c]; mine[c] = true; return seen })
 
@@ -162,6 +165,29 @@ func madeHere(ctx context.Context, env []string, repo, ref string, since time.Ti
 	}
 	made, left = parseReflog(out, since)
 	return made, left, true
+}
+
+// MaxMadeIn bounds the commits MadeIn lists.
+const MaxMadeIn = 100
+
+// MadeIn is the commits that the run whose own checkout repo is, on branch, made there and tip has,
+// newest first: what a checkout that takes over from this one at tip passes to ReadUnlanded.
+func MadeIn(ctx context.Context, env []string, repo, branch, tip string) ([]string, error) {
+	made, _, _ := madeHere(ctx, env, repo, "HEAD", time.Time{}) // the checkout is the run's from its start
+	more, _, _ := madeHere(ctx, env, repo, "refs/heads/"+branch, time.Time{})
+	seen := map[string]bool{}
+	made = slices.DeleteFunc(append(made, more...), func(c string) bool { was := seen[c]; seen[c] = true; return was })
+	has, err := landedAsMade(func(args ...string) (string, error) { return git(ctx, env, repo, args...) }, present(ctx, env, repo, made), tip)
+	return has[:min(len(has), MaxMadeIn)], err
+}
+
+// present is which of commits, in order, repo has.
+func present(ctx context.Context, env []string, repo string, commits []string) []string {
+	if len(commits) == 0 {
+		return nil
+	}
+	out, _ := gitCode(ctx, env, repo, append([]string{"rev-list", "--ignore-missing", "--no-walk=unsorted"}, commits...)...)
+	return strings.Fields(out)
 }
 
 // landedAsMade is which of made, commits newest first, base has as they are: pushed there, or
