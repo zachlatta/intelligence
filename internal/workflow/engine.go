@@ -3048,8 +3048,9 @@ func (e *Engine) ReplyFromBrowser(ctx context.Context, account int64, runID, tex
 	return e.ReplyFromBrowserForAsk(ctx, account, runID, text, approve, 0)
 }
 
-// ReplyFromBrowserForAsk is ReplyFromBrowser bound to expectedAskEventID when > 0: if the run now
-// waits on a different ask event, it refuses with 409 so an answer never lands on a newer question.
+// ReplyFromBrowserForAsk is ReplyFromBrowser bound to expectedAskEventID when > 0: if the run no
+// longer waits on that ask event, it refuses with 409, so an answer never lands on a newer question
+// and an answered one is not answered again.
 func (e *Engine) ReplyFromBrowserForAsk(ctx context.Context, account int64, runID, text string, approve bool, expectedAskEventID int64) error {
 	if !uuidRe.MatchString(runID) {
 		return ErrNotFound
@@ -3105,7 +3106,8 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		if err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, r.ID).Scan(&curAsk); err != nil {
 			return err
 		}
-		if curAsk != wantAsk {
+		// A stalled run was at work, so its latest ask is over, unless that was made ahead and is still open.
+		if curAsk != wantAsk || (r.Status == Stalled && !ahead.Open) {
 			return conflict("%s", questionAnswered)
 		}
 	}

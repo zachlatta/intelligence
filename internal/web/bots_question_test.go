@@ -512,6 +512,40 @@ func TestQuestionsShownWithALinkOrAhead(t *testing.T) {
 	s.answered(t, ahead, ask, "Yes, buy it.")
 }
 
+// Typed words that name their ask answer it once too. A reply that names none still wakes a stalled run, and
+// a stalled run's open ask ahead still takes its answer.
+func TestTypedReplyToAnAnsweredQuestion(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	send := func(run, body string) *httptest.ResponseRecorder {
+		return call(t, s.Handler, http.MethodPost, "/api/workflow-runs/"+run+"/reply", body, sameOriginFetch)
+	}
+	replies := func(run string) string {
+		return s.SQL(t, `SELECT coalesce(string_agg(text, '|' ORDER BY id), '') FROM workflow_run_events WHERE run_id=$1 AND kind='reply'`, run)
+	}
+	run := s.Question(t, map[string]any{"choices": nil}).ID
+	named := `{"text":"Only the west bed.","askEventId":` + s.ask(t, run) + `}`
+	if rec := send(run, named); rec.Code != http.StatusNoContent {
+		t.Fatalf("answer = %d %s", rec.Code, rec.Body)
+	}
+	needsExec(t, s.DB, `UPDATE workflow_runs SET status='stalled' WHERE id=$1`, run)
+	if rec := send(run, named); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "This question was answered") {
+		t.Errorf("the same answer to the stalled run = %d %s", rec.Code, rec.Body)
+	}
+	if got, st := replies(run), runStatus(t, s.Handler, run); got != "Only the west bed." || st != workflow.Stalled {
+		t.Errorf("replies %q, run %s", got, st)
+	}
+	if rec := send(run, `{"text":"Go on, please."}`); rec.Code != http.StatusNoContent || replies(run) != "Only the west bed.|Go on, please." || runStatus(t, s.Handler, run) == workflow.Stalled {
+		t.Errorf("words to a stalled run = %d %s, run %s", rec.Code, rec.Body, runStatus(t, s.Handler, run))
+	}
+
+	ahead := s.Question(t, map[string]any{"choices": nil, "forStep": "plant"}).ID
+	needsExec(t, s.DB, `UPDATE workflow_runs SET status='stalled' WHERE id=$1`, ahead)
+	if rec := send(ahead, `{"text":"Buy two.","askEventId":`+s.ask(t, ahead)+`}`); rec.Code != http.StatusNoContent || replies(ahead) != "Buy two." {
+		t.Errorf("an open ask ahead of a stalled run = %d %s", rec.Code, rec.Body)
+	}
+}
+
 // A plain ask carries an ask ahead that is still open, and one button cannot answer both: with choices it is
 // refused and leaves nothing behind.
 func TestChoicesBesideAnOpenAskAhead(t *testing.T) {
