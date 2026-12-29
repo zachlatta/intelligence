@@ -278,6 +278,12 @@ func TestOrdinaryLandWaitsForARunningRelease(t *testing.T) {
 	}
 }
 
+// overdue has the release that is prepared pass the time for which it keeps ordinary landings waiting.
+func (g *releaseRig) overdue() {
+	g.t.Helper()
+	g.exec("UPDATE repo_merge_trains SET created_at=$1 WHERE state='releasing'", g.now.Add(-releaseHoldLimit))
+}
+
 func (g *releaseRig) turn(mode string) error {
 	return g.engine().SetQueue(g.t.Context(), releaseOwner(), QueueSettingsChange{Repo: g.k.repo, Mode: &mode})
 }
@@ -287,11 +293,12 @@ func TestTurningReleasesOff(t *testing.T) {
 	const live = "SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL"
 	for _, mode := range []string{runner.QueueOff, runner.QueueShadow} {
 		g := releaseFixture(t, "true")
+		g.hand(g.add("second", "two", "new"))
+		g.until("ready")
+		g.overdue()
 		if _, err := g.landV1(g.add("first", "one", "new")); err != nil || g.one(live) != "1" {
 			t.Fatal("no reservation", err)
 		}
-		g.hand(g.add("second", "two", "new"))
-		g.until("ready")
 		if err := g.turn(mode); err != nil {
 			t.Fatal(err)
 		}
@@ -337,11 +344,12 @@ func TestTurningReleasesOff(t *testing.T) {
 func TestTurningReleasesOffUnbound(t *testing.T) {
 	t.Parallel()
 	g := releaseFixture(t, "true")
+	g.hand(g.add("second", "two", "new"))
+	g.until("ready")
+	g.overdue()
 	if _, err := g.landV1(g.add("first", "one", "new")); err != nil {
 		t.Fatal(err)
 	}
-	g.hand(g.add("second", "two", "new"))
-	g.until("ready")
 	e, off := NewEngine(g.p, func() time.Time { return g.now }), runner.QueueOff
 	if err := e.SetQueue(t.Context(), releaseOwner(), QueueSettingsChange{Repo: g.k.repo, Mode: &off}); err != nil {
 		t.Fatal(err)

@@ -986,6 +986,7 @@ func TestTrainSingleLandFence(t *testing.T) {
 			e := g.engine()
 			c := &runner.LandCheck{Head: sha, Approved: sha, Base: g.base, From: g.base, Branch: "stable", Tested: true}
 			if kind == "worker first" {
+				g.overdue()
 				msg, err := e.MoveRun(ctx, "builder", id, Move{Move: "land", Check: c})
 				if err != nil || !strings.Contains(msg, "Push now") {
 					t.Fatalf("worker grant: %s %v", msg, err)
@@ -1056,10 +1057,10 @@ func TestTrainWaitsForContainerLand(t *testing.T) {
 		t.Fatal("ordinary container did not hold the lane")
 	}
 	g.hand(g.add("first", "train", "new"))
-	g.until("ready")
 	g.tick()
-	if g.tip() != g.base || g.one("SELECT count(*)::text FROM repo_land_leases WHERE train_id IS NOT NULL") != "0" {
-		t.Fatal("train pushed over an ordinary container land")
+	g.tick()
+	if g.tip() != g.base || g.one("SELECT count(*)::text FROM repo_merge_trains") != "0" {
+		t.Fatal("train started under an ordinary container land")
 	}
 }
 

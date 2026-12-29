@@ -29,11 +29,12 @@ const waitedRunSQL = `SELECT 1 FROM workflow_runs w WHERE w.account_id = r.accou
 // The watchdog reads Paseo agents, so it watches only paseo runs, and leaves alone a run waiting
 // on another live run (notWaitingOnLiveRun). It wakes nobody on a burst devbox being torn down: what an
 // agent commits there once its work is saved is lost with the box, and the run goes home. Nor does it
-// wake the agent of a run leaving a devbox that stays up, which has ended its turn for good (onItsWayHome).
+// wake the agent of a run leaving a devbox that stays up, which has ended its turn for good (onItsWayHome),
+// or of one that waits for its turn to land, which callLandTurns wakes (waitsForLandTurn).
 const stallEligible = `r.runtime='paseo' AND r.fixed_action='' AND (r.status='running' OR (r.status='stalled' AND r.orchestrator_recovery->>'phase' IN ('waiting','archiving','creating'))) AND r.pending_command IS NULL
  AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
  AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.name=r.host AND h.ephemeral AND h.draining)
- AND NOT ` + onItsWayHome + ` AND ` + notWaitingOnLiveRun
+ AND NOT ` + onItsWayHome + ` AND ` + notWaitingOnLiveRun + ` AND NOT ` + waitsForLandTurn
 
 // ReconcileStalls follows RetryStarts: isolate each run and report all failures after
 // processing the batch. Run locks serialize recovery with moves, replies and cancellation.

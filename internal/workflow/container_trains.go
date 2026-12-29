@@ -417,6 +417,11 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 			return err
 		}
 
+		// Last, since a land that holds the lane has its run locked.
+		if ok, err := e.startRelease(ctx, tx, k, a); err != nil || !ok {
+			return err
+		}
+
 		branch := a.branchName()
 		lane := a.lane(k)
 		deadline := now.Add(containerTrainTTL)
@@ -828,6 +833,9 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 			seen := make(map[string]bool, len(memberByRun))
 			for _, it := range req.Items {
 				q, ok := memberByRun[it.RunID]
+				if !ok && (isTrainItemExcluded(it.Status) || isTrainItemDeferred(it.Status)) {
+					continue // it left the release meanwhile, and none of it is in what was checked
+				}
 				if !ok || seen[it.RunID] || (it.HeadSHA != "" && it.HeadSHA != q.SHA) {
 					refused = "lease item list does not match assigned train items"
 					return nil
@@ -835,9 +843,10 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 				switch {
 				case isTrainItemApplied(it.Status):
 					appliedRuns[it.RunID] = true
-				case isTrainItemExcluded(it.Status):
+				case isTrainItemExcluded(it.Status), isTrainItemDeferred(it.Status):
 					// Phase 1 excluded this member (schema/conflict/ejected/etc.); kept
-					// attached to the train so finishContainerTrain settles it atomically.
+					// attached to the train so finishContainerTrain settles it atomically. One that
+					// the plan left for a later train goes back in the line there.
 				default:
 					refused = "lease item list has unrecognized item status"
 					return nil
@@ -1241,6 +1250,14 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 			buildItems := make([]runner.PlanOutcome, 0, len(members))
 			for _, m := range members {
 				it, hasItem := itemByRun[m.RunID]
+				if hasItem && isTrainItemDeferred(it.Status) {
+					if _, err := tx.Exec(ctx, `UPDATE repo_land_requests
+						SET train_id = NULL, lease_id = NULL, started_at = NULL, detail = 'The release went without it. Waiting for the next release.' WHERE id = $1`, m.ID); err != nil {
+						return err
+					}
+					retryClean = true
+					continue
+				}
 				if len(tr.Items) > 0 && hasItem && !isTrainItemApplied(it.Status) {
 					if err := settleExcludedTrainItem(ctx, tx, t.ID, it, tr.Detail, now); err != nil {
 						return err
@@ -1588,10 +1605,8 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 	if err := e.tellContainerTrains(ctx, k); err != nil && ctx.Err() == nil {
 		log.Printf("container train notifications (%s): %v", k.repo, err)
 	}
-	if retryClean {
-		if err := e.advanceContainerTrain(ctx, k); err != nil && ctx.Err() == nil {
-			log.Printf("container train retry (%s): %v", k.repo, err)
-		}
+	if err := e.landNext(ctx, k, retryClean); err != nil && ctx.Err() == nil {
+		log.Printf("ordinary land after a container train (%s): %v", k.repo, err)
 	}
 	return nil
 }
@@ -1608,6 +1623,13 @@ func isTrainItemExcluded(status string) bool {
 	default:
 		return false
 	}
+}
+
+// isTrainItemDeferred says that the plan refused nothing of the item and put it in none of the first
+// train's places: it goes alone, or in a later train. queued is the runner's word for one that the plan
+// put in its second train.
+func isTrainItemDeferred(status string) bool {
+	return status == runner.PlanLater || status == "queued"
 }
 
 func settleExcludedTrainItem(ctx context.Context, tx pgx.Tx, trainID string, it runner.ContainerTrainItemResult, fallbackDetail string, now time.Time) error {

@@ -444,8 +444,19 @@ func (e *Engine) landStanding(ctx context.Context, tx pgx.Tx, r run, q landReque
 		r.Account, q.Repo, q.ID).Scan(&ahead); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("Landing %s on %s: waiting for the repository's land lease (%d %s ahead). The runs of one repository land "+
-		"one at a time, each rebased on what the last one pushed.%s", shortSha(q.Sha), q.Repo, ahead, plural(ahead, "land", "lands"), tail), nil
+	k, turn := queueRepo{r.Account, q.Repo}, ""
+	if a, gate, err := e.ordinaryGate(ctx, tx, k); err != nil {
+		return "", err
+	} else if gate == ReleasesLand {
+		if turn, _, err = e.ordinaryTurn(ctx, tx, k, a, r.ID); err != nil {
+			return "", err
+		}
+		if turn != "" {
+			turn = " " + turn
+		}
+	}
+	return fmt.Sprintf("Landing %s on %s: waiting for the repository's land lease (%d %s ahead).%s The runs of one repository land "+
+		"one at a time, each rebased on what the last one pushed.%s", shortSha(q.Sha), q.Repo, ahead, plural(ahead, "land", "lands"), turn, tail), nil
 }
 
 func plural(n int, one, many string) string {
@@ -569,7 +580,7 @@ func (e *Engine) ReconcileLand(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	return errors.Join(append(errs, e.callLandTurns(ctx))...)
 }
 
 func (e *Engine) reconcileLandBestEffort(ctx context.Context) {
@@ -578,8 +589,8 @@ func (e *Engine) reconcileLandBestEffort(ctx context.Context) {
 	}
 }
 
-// grantLand gives repo's land lease to its oldest waiting request when the lease is free, and
-// queues the land on that request's run's host. It holds the repository's advisory lock, so two
+// grantLand gives repo's land lease to its oldest waiting request whose turn it is (ordinaryTurn) when
+// the lease is free, and queues the land on that request's run's host. It holds the repository's advisory lock, so two
 // grants never give it twice (repo_land_leases_one_live would refuse the second anyway).
 func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo string) error {
 	k := queueRepo{account, repo}
@@ -625,15 +636,16 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 		account, repo).Scan(&held); err != nil || held {
 		return err
 	}
-	for {
-		q, err := scanLandRequest(tx.QueryRow(ctx, `SELECT `+landRequestCols+` FROM repo_land_requests
-			WHERE account_id = $1 AND repo = $2 AND status = 'waiting' ORDER BY id LIMIT 1`, account, repo))
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
+	rows, err := tx.Query(ctx, `SELECT `+landRequestCols+` FROM repo_land_requests
+		WHERE account_id = $1 AND repo = $2 AND status = 'waiting' ORDER BY id`, account, repo)
+	if err != nil {
+		return err
+	}
+	requests, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (landRequest, error) { return scanLandRequest(row) })
+	if err != nil {
+		return err
+	}
+	for _, q := range requests {
 		// Read, not locked: the run's own move may hold its row, and never waits on this grant.
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", q.RunID))
 		if err != nil && !errors.Is(err, ErrNotFound) {
@@ -645,6 +657,20 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 				return err
 			}
 			continue
+		}
+		var ahead string
+		if gate == ReleasesLand {
+			wait, before, err := e.ordinaryTurn(ctx, tx, k, a, q.RunID)
+			if err != nil {
+				return err
+			}
+			if wait != "" { // one behind it may still go: its change was taken out of the queue
+				if err := e.noteLandTurn(ctx, tx, r, q, wait); err != nil {
+					return err
+				}
+				continue
+			}
+			ahead = before
 		}
 		var lease string
 		if err := tx.QueryRow(ctx, `INSERT INTO repo_land_leases (account_id, repo, run_id, acquired_at, expires_at, release_lane)
@@ -673,17 +699,18 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status = 'landing', lease_id = $2, command_id = $3, started_at = $4 WHERE id = $1`,
+		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status = 'landing', lease_id = $2, command_id = $3, started_at = $4, detail = '' WHERE id = $1`,
 			q.ID, lease, c.ID, at); err != nil {
 			return err
 		}
 		if err := e.event(ctx, tx, r, "land_started", ptr(q.Step), nil,
-			fmt.Sprintf("Landing %s on %s: the run holds the repository's land lease.", shortSha(q.Sha), repo)); err != nil {
+			fmt.Sprintf("Landing %s on %s: the run holds the repository's land lease.", shortSha(q.Sha), repo)+ahead); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
 		return err
 	}
+	return nil
 }
 
 // landCommandUpdated follows a finished run_container_land: it ends its request, releases the
@@ -862,7 +889,7 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 	if notice != nil {
 		e.tellSiblingsBestEffort(ctx, *notice)
 	}
-	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.grantLand(ctx, tx, account, repo) })
+	return e.landNext(ctx, queueRepo{account, repo}, true)
 }
 
 func landEventKind(status string) string {

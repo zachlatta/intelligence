@@ -411,6 +411,8 @@ func TestContainerRunAndDevboxAdmission(t *testing.T) {
 
 	// 3. V2 run touching .intelligence/environment.yaml stays on ordinary single-run land
 	//    (handover IS NULL; MoveRun's reconcileLandBestEffort grants it a run_container_land lease).
+	//    The release of the two above is past the time for which it keeps others waiting.
+	r.exec("UPDATE repo_merge_trains SET created_at=$1", r.now.Add(-releaseHoldLimit))
 	runEnv, shaEnv, _, _ := r.addV2Run("worker-a", []string{strings.Repeat("e", 40) + " " + runner.EnvironmentFile}, "")
 	msg, err = r.handV2Land("worker-a", runEnv, shaEnv, false)
 	if err != nil {

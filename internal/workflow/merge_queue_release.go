@@ -199,6 +199,9 @@ func (e *Engine) advanceTrains(ctx context.Context, k queueRepo, a trainAuthorit
 		if err != nil || !found {
 			return err
 		}
+		if ok, err := e.startRelease(ctx, tx, k, a); err != nil || !ok {
+			return err
+		}
 		_, err = tx.Exec(ctx, `INSERT INTO repo_merge_trains(account_id,repo,mode,state,host,release_phase,release_lane,created_at)
  VALUES($1,$2,'land','releasing',$3,'assembling',$4,$5)`, k.account, k.repo, a.host.Name, a.host.Rules.Lane, e.Now())
 		return err

@@ -1205,7 +1205,8 @@ themselves (Approved changes and holds).
   own, holding the repository's advisory lock, the server ends each lease that holds nothing any more
   (past its expiry, and then its request becomes `failed`; of a release that stopped or finished;
   Releases, below), and when none is live gives one (`repo_land_leases`, 5 hours) to the
-  oldest waiting request whose run is still at that land step (others become `canceled`), queues
+  oldest waiting request whose run is still at that land step (others become `canceled`) and whose turn
+  it is beside the merge queue's releases (Releases, below), queues
   `run_container_land` (`runId`, `sha`, `attested`, `requestId`, and the run container's
   `generation` and `repo` it was granted for) on its host and records a
   `land_started` event. It runs after each `land` move, after each land finishes, and each minute
@@ -3475,13 +3476,49 @@ under verification during deployment and the watch. Observation gaps restart the
 A failure stops the queue until the owner reviews the release. A successful watch closes the train and
 releases the lease.
 
-An ordinary land (Approved changes and holds; Land service) waits for a release only while it goes on:
-from its reservation, through its push and deploy, to the end of its watch. A release that stopped or
+Ordinary landings (Approved changes and holds; Land service) and releases of one repository go **one
+after the other, in the order they asked**, so that none moves the branch under another's checks. One
+rule decides it for all of them, `internal/workflow/land_line.go`: a V1 land asks it before its
+reservation, the land service before it gives its lease, and the queue before it starts a release.
+
+- **While a release is under way**, from its start to the end of its push, an ordinary landing waits. It
+  is told so in one line: a V1 run by `intelligence workflow land`, a V2 run by its request's `detail`.
+  While an ordinary landing has the branch, or the deploy of one is still being verified, no release
+  starts, and the changes that wait for it say why (`repo_land_requests.detail`).
+- **The order.** A V1 run asks when it is first told to wait, a V2 run with its request, and a release
+  with its oldest change. The change of a release that failed asks anew then, so a release that keeps
+  failing lets those who waited go first. Several ordinary landings before one release keep the order
+  they had among themselves before: V2 requests by age, and V1 runs as they take the free branch.
+- **Nobody holds the line for long.** A release keeps the others waiting only while its host is heard
+  from, its command is not over, its container was not torn down, and for at most 20 minutes from its
+  start: twice what the checks usually take, so that a slow one is still left in peace. One that never
+  ran is out of the way after that. It may go on, and starts again if the branch moved. When the branch
+  is free, an ordinary landing has 20 minutes to take its turn, as a V1 worker rebases and repeats the
+  checks first. A release has three, as the server tries each minute; one with no host or runtime image
+  to start with has no turn. A V1 run that stalled, or went back, is out of the line.
+- **Waiting is no stall.** The run keeps its place and its tries. The land service lands a V2 run by
+  itself, and a V1 run gets a message when the branch is free for it (`land_turn` and `land_turn_came`
+  in `workflow_run_events`).
+- **An urgent repair** does not wait for a release that has not come to its push, if the run's own bot or
+  the owner took its change out of the queue with a reason (`intelligence bot queue remove --run <id>
+  --why '<why>'`). The run's `land_reserved` or `land_started` event says which release it went ahead of,
+  who said so and why. The release then finds that the branch moved and starts again on the new base.
+- **Per repository.** Repositories that share a `Lane` share it for pushes, deploys and watches. The
+  checks of one hold up no landing of another.
+
+From its reservation, through its push and deploy, to the end of its watch, a release holds the whole
+lane. A release that stopped or
 finished, a lease past its expiry and the reservation of a run that ended hold nobody up: the next
 ordinary land ends such a lease and takes the branch (`endLeases`). No wait ends in a push over a
 release, a V2 land or a deploy's verification that goes on. After ten minutes a land does go on past a
 worktree's reservation that nobody reported, or a release host that does not answer. While the queue
 is stopped it does not ask the release host either. The stopped release is still the owner's to clear.
+
+A change that a container release leaves out in its plan (a conflict, a migration that the live version
+cannot run on, commits that are not the signed ones) is refused by itself as the release goes out, and the
+others go on in the same release. One that the plan puts in a later train goes back in the line, with no
+try counted. A failing check is found by bisection. The change that fails is refused, and the others are
+checked again without it in a new release, since what was checked had it in.
 
 Until a stopped release is cleared, the server has a release host read the branch and the release's
 CI jobs again every three minutes, in every mode. The answers are in `repo_merge_trains.release_samples`, beside what the

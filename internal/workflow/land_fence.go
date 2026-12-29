@@ -49,15 +49,18 @@ const leaseHolds = `(l.released_at IS NULL AND l.expires_at>$4 AND (l.train_id I
  OR EXISTS(SELECT 1 FROM repo_land_requests q WHERE q.lease_id=l.id AND q.run_id=l.run_id
  AND (q.status='uncertain' OR (q.status='landing' AND q.command_id IS NOT NULL)))))`
 
+// verificationHolds says that the deploy of an ordinary land in the repositories $2 is still followed at $4.
+const verificationHolds = `EXISTS(SELECT 1 FROM repo_deploy_verifications v JOIN repo_land_requests q ON q.id=v.land_request_id
+ WHERE v.account_id=$1 AND v.repo=ANY($2) AND v.status='verifying' AND q.train_id IS NULL
+ AND NOT EXISTS(SELECT 1 FROM commands c WHERE c.id=v.command_id AND c.expires_at<=$4))`
+
 // ordinaryHeld says whether something has the lane now, as an ordinary land sees it: a push or a deploy
 // that goes on, or the watch of one. The verification of a release is its lease's. reserved says that a
 // worktree's reservation counts too: it says that a push may come, and nobody follows it.
 func (e *Engine) ordinaryHeld(ctx context.Context, tx pgx.Tx, k queueRepo, lane string, reserved bool) (held bool, err error) {
 	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_leases l WHERE l.account_id=$1 AND (l.repo=ANY($2) OR l.release_lane=$3)
  AND ($5 OR l.worker_run_id IS NULL) AND `+leaseHolds+`)
- OR EXISTS(SELECT 1 FROM repo_deploy_verifications v JOIN repo_land_requests q ON q.id=v.land_request_id
- WHERE v.account_id=$1 AND v.repo=ANY($2) AND v.status='verifying' AND q.train_id IS NULL
- AND NOT EXISTS(SELECT 1 FROM commands c WHERE c.id=v.command_id AND c.expires_at<=$4))`, k.account, e.laneRepos(k, lane), lane, e.Now(), reserved).Scan(&held)
+ OR `+verificationHolds, k.account, e.laneRepos(k, lane), lane, e.Now(), reserved).Scan(&held)
 	return held, err
 }
 
@@ -127,14 +130,18 @@ func (e *Engine) landBusy(ctx context.Context, tx pgx.Tx, k queueRepo, lane stri
 }
 
 // sharedWait refuses a land for now, because of the queue's releases. MoveRun notes the first one of a
-// run (noteSharedWait), and after sharedLeaseWait the run lands without the shared lease.
-type sharedWait struct{ refusal *Refusal }
+// run (noteSharedWait), and after sharedLeaseWait the run lands without the shared lease. One that waits for
+// its turn (land_line.go) keeps its place in the line instead, and has no such way out.
+type sharedWait struct {
+	refusal *Refusal
+	turn    bool
+}
 
 func (w sharedWait) Error() string { return w.refusal.Msg }
 func (w sharedWait) Unwrap() error { return w.refusal }
 
 func waitShared(format string, a ...any) error {
-	return sharedWait{&Refusal{Conflict: true, Msg: fmt.Sprintf(format, a...)}}
+	return sharedWait{refusal: &Refusal{Conflict: true, Msg: fmt.Sprintf(format, a...)}}
 }
 
 // sharedWaitEvents are r's waits since it last pushed, moved on or reserved the branch: a report of the push
@@ -147,6 +154,13 @@ const sharedWaitEvents = `FROM workflow_run_events w WHERE w.run_id = $1 AND w.k
 func (e *Engine) noteSharedWait(ctx context.Context, runID string, err error) {
 	var wait sharedWait
 	if !errors.As(err, &wait) {
+		return
+	}
+	if wait.turn {
+		if _, err := e.p.Exec(ctx, `INSERT INTO workflow_run_events (account_id, run_id, kind, step, at, text)
+			SELECT r.account_id, r.id, $4, r.step, $2, $3 FROM workflow_runs r WHERE r.id = $1 AND NOT `+waitsForLandTurn, runID, e.Now(), wait.refusal.Msg, landTurnEvent); err != nil {
+			log.Printf("run %s waits for its turn to land: %v", runID, err)
+		}
 		return
 	}
 	if _, err := e.p.Exec(ctx, `INSERT INTO workflow_run_events (account_id, run_id, kind, step, at, text)
@@ -242,7 +256,18 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
 	if held, err := e.ordinaryHeld(ctx, tx, k, lane, false); err != nil {
 		return "", err
 	} else if held {
-		return "", conflict("The land lease or deployment lane is occupied: a push, a deploy or its watch goes on. Do not push. Run this again in a few minutes.")
+		return "", waitTurn("The land lease or deployment lane is occupied: a push, a deploy or its watch goes on.")
+	}
+	var ahead string
+	if gate == ReleasesLand {
+		wait, before, err := e.ordinaryTurn(ctx, tx, k, a, r.ID)
+		if err != nil {
+			return "", err
+		}
+		if wait != "" {
+			return "", waitTurn(wait)
+		}
+		ahead = before
 	}
 	if a.container {
 		busy, err := e.ordinaryBusy(ctx, tx, k, lane)
@@ -258,7 +283,7 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
 		if err != nil {
 			return "", err
 		}
-		return "", e.event(ctx, tx, r, "land_reserved", ptr(r.Step), nil, "Reserved the branch for its push. Range "+c.Base+".."+c.Head+".")
+		return "", e.event(ctx, tx, r, "land_reserved", ptr(r.Step), nil, "Reserved the branch for its push. Range "+c.Base+".."+c.Head+"."+ahead)
 	}
 	if err := e.freshTrain(ctx, tx, trainSubject{k: k, member: r.ID}); err != nil {
 		if over {
@@ -314,7 +339,7 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
 	if err != nil {
 		return "", err
 	}
-	return "", e.event(ctx, tx, r, "land_reserved", ptr(r.Step), nil, "Reserved the branch for its push. Range "+c.Base+".."+c.Head+".")
+	return "", e.event(ctx, tx, r, "land_reserved", ptr(r.Step), nil, "Reserved the branch for its push. Range "+c.Base+".."+c.Head+"."+ahead)
 }
 
 // laneTaken answers r while another worktree's reservation has the lane, the one holder that is left once
