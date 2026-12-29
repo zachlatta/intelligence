@@ -1294,6 +1294,7 @@ type Runner struct {
 	running  map[string]bool
 	finished map[string]CommandUpdate
 	order    []string // finished, oldest first, to bound the map
+	starts   int      // bot turn starts under way, their results not yet reported
 	wg       sync.WaitGroup
 }
 
@@ -1312,13 +1313,24 @@ func (r *Runner) Handle(ctx context.Context, cmd Command) {
 		return
 	}
 	done, ok := r.finished[cmd.ID]
+	start := !ok && cmd.Kind == BotTurnStartKind
 	if !ok {
 		r.running[cmd.ID] = true
+	}
+	if start {
+		r.starts++
 	}
 	r.mu.Unlock()
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
+		if start {
+			defer func() {
+				r.mu.Lock()
+				r.starts--
+				r.mu.Unlock()
+			}()
+		}
 		if ok {
 			r.report(ctx, done)
 			return
@@ -1335,6 +1347,27 @@ func (r *Runner) Handle(ctx context.Context, cmd Command) {
 		r.mu.Unlock()
 		r.report(ctx, u)
 	}()
+}
+
+// awaitBotStarts returns once no bot turn's start is under way, or after most.
+func (r *Runner) awaitBotStarts(ctx context.Context, most time.Duration) {
+	ctx, cancel := context.WithTimeout(ctx, most)
+	defer cancel()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		r.mu.Lock()
+		n := r.starts
+		r.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // Wait waits for every command's goroutine to end (tests).

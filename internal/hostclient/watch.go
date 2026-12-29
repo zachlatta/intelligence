@@ -78,11 +78,14 @@ type Watcher struct {
 	HandoverLimit int64
 	// BotsDir is where each bot's own directory is (bots.go); "" is
 	// ~/.local/share/intelligence/bots.
-	BotsDir        string
-	botGateTimeout time.Duration                    // a gate command's limit; default 30s (tests shorten it)
-	slowBotStart   time.Duration                    // a bot turn's start past this is logged; default 5s (tests shorten it)
-	botDirLocks    sync.Map                         // bot folder -> *sync.Mutex (lockBotDir)
-	logf           func(format string, args ...any) // default log.Printf
+	BotsDir string
+	// FreshAgentsFile keeps, for the next host client, which Antigravity agents hold the login as it is
+	// leased now (freshagents.go); "" keeps none.
+	FreshAgentsFile string
+	botGateTimeout  time.Duration                    // a gate command's limit; default 30s (tests shorten it)
+	slowBotStart    time.Duration                    // a bot turn's start past this is logged; default 5s (tests shorten it)
+	botDirLocks     sync.Map                         // bot folder -> *sync.Mutex (lockBotDir)
+	logf            func(format string, args ...any) // default log.Printf
 
 	visOnce    sync.Once
 	visibility *visibilityCache
@@ -118,6 +121,9 @@ type Watcher struct {
 	agySeeded   bool
 	agyLeaseGen uint64
 	agyAgentGen map[string]uint64
+	agyDir      string     // where the leased login files are
+	agyLease    string     // a checksum of them at that count, "" with none (freshagents.go)
+	agySaving   sync.Mutex // one write of FreshAgentsFile at a time, the newest state last
 
 	turnEnds map[string]time.Time // when each agent's last turn was seen to end (setAgentLocked)
 
@@ -719,16 +725,22 @@ func (w *Watcher) lockAgent(ctx context.Context, agentID string) (func(), error)
 
 // seedAntigravityLeaseState initializes the Antigravity rotation generation before LeaseSync
 // starts. If an Antigravity lease file already exists on disk (such as after a hostclient restart
-// or self-update), pre-existing idle agents have unknown token freshness and lazily reload once on
-// their next turn delivery without eagerly waking idle agents.
+// or self-update), the agents that the host client before this one knew to hold these very files are
+// fresh (FreshAgentsFile). Any other idle agent has unknown token freshness and lazily reloads once on
+// its next turn delivery, without being eagerly woken.
 func (w *Watcher) seedAntigravityLeaseState(dir string) {
-	hasLease := dir != "" && len(readAntigravityLeaseFiles(dir)) > 0
+	lease := antigravityLeaseSum(dir)
+	fresh := readFreshAgents(w.FreshAgentsFile, lease)
 	w.mu.Lock()
-	w.agySeeded = true
-	if hasLease && w.agyLeaseGen == 0 {
-		w.agyLeaseGen = 1
+	defer w.mu.Unlock()
+	w.agySeeded, w.agyDir, w.agyLease = true, dir, lease
+	if lease == "" || w.agyLeaseGen != 0 {
+		return
 	}
-	w.mu.Unlock()
+	w.agyLeaseGen = 1
+	for _, id := range fresh {
+		w.setAgentFreshLocked(id, 1)
+	}
 }
 
 // ensureAntigravitySeeded seeds from Credentials when no LeaseSync has done so.
@@ -747,11 +759,17 @@ func (w *Watcher) ensureAntigravitySeeded() {
 // right before its next turn delivery if it is still idle/errored and has not yet been started or
 // reloaded since this rotation.
 func (w *Watcher) NoteAntigravityRotated() {
+	w.ensureAntigravitySeeded()
 	w.mu.Lock()
-	w.agySeeded = true
+	dir := w.agyDir
+	w.mu.Unlock()
+	lease := antigravityLeaseSum(dir)
+	w.mu.Lock()
+	w.agySeeded, w.agyLease = true, lease
 	w.agyLeaseGen++
 	w.queueEarlyReloadsLocked()
 	w.mu.Unlock()
+	w.saveFreshAgents()
 }
 
 // antigravityLeaseGen is the current rotation count. Read it before starting or reloading an agent
@@ -777,13 +795,9 @@ func (w *Watcher) noteAntigravityAgentFresh(agentID string, gen uint64) {
 		return
 	}
 	w.mu.Lock()
-	if w.agyAgentGen == nil {
-		w.agyAgentGen = map[string]uint64{}
-	}
-	if w.agyAgentGen[agentID] < gen {
-		w.agyAgentGen[agentID] = gen
-	}
+	w.setAgentFreshLocked(agentID, gen)
 	w.mu.Unlock()
+	w.saveFreshAgents()
 }
 
 func (w *Watcher) enrichProjects(ctx context.Context, raw []paseo.Project) []Project {

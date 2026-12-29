@@ -1269,6 +1269,9 @@ func runHost(ctx context.Context) error {
 		b.Watcher.HeaderWipe = hostclient.LiveHeaderWipe
 		b.Watcher.DevboxOps = &hostclient.DevboxOps{Home: home}
 	}
+	if home != "" {
+		b.Watcher.FreshAgentsFile = filepath.Join(home, ".local", "state", "intelligence-host", "fresh-agents.json")
+	}
 	if c.AgentEnv != nil {
 		b.Watcher.AgentEnv = c.AgentEnv
 		log.Printf("agents reach their providers through %s", c.AgentEnv["HTTPS_PROXY"])

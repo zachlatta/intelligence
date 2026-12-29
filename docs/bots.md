@@ -1035,7 +1035,11 @@ turn settling asks for the next as soon as it is due:
   or `stale`, an Antigravity login that rotated since it was loaded; `error`: it had failed, so a new
   agent was started instead; else `none`) and `idleMs`, how long the agent had been idle, counted from
   `idleFrom`: `turn_end`, or `last_message` when the host client started after that turn ended (the
-  real time is then shorter). It has no text of the turn. The host logs a start past 5 seconds. A host
+  real time is then shorter). It has no text of the turn. The host logs a start past 5 seconds. The host
+  client starts again at every update of the server: it first lets starts under way end, for at most 30
+  seconds, and keeps which Antigravity agents hold the current login in
+  `~/.local/state/intelligence-host/fresh-agents.json` (`internal/hostclient/freshagents.go`), so that
+  an update makes no warm agent `stale`. A host
   client from before it, and a container turn, report none:
 
   ```sql

@@ -118,14 +118,15 @@ func (b *Client) Run(ctx context.Context) error {
 	diffed := &latest{wake: make(chan struct{}, 1)}
 	edited := &edits{wake: make(chan struct{}, 1)}
 	b.schedules = &ScheduleSync{List: b.Watcher.Schedules, Inspect: b.Watcher.InspectSchedule, Send: b.Link.Schedules}
+	runner := b.newRunner()
 	runs := []func(context.Context){
 		b.Watcher.Run,
 		b.Link.Run,
-		b.runCommands,
+		func(ctx context.Context) { b.runCommands(ctx, runner) },
 		b.watchPermissions,
 		func(ctx context.Context) { b.syncTranscripts(ctx, reported, edited) },
 		func(ctx context.Context) { b.syncDiffs(ctx, diffed, edited) },
-		func(ctx context.Context) { b.update(ctx, versions) },
+		func(ctx context.Context) { b.update(ctx, versions, runner) },
 	}
 	if b.Usage != nil {
 		b.Usage.Send = b.Link.Usage
@@ -569,8 +570,9 @@ func (e *edits) take() map[string]bool {
 	return ids
 }
 
-func (b *Client) runCommands(ctx context.Context) {
-	exec := func(ctx context.Context, cmd Command) (CommandResult, error) {
+// newRunner is the runner of the server's commands.
+func (b *Client) newRunner() *Runner {
+	return &Runner{Report: b.Link.Update, Exec: func(ctx context.Context, cmd Command) (CommandResult, error) {
 		if cmd.Kind == SwitchLoginKind {
 			return b.switchLogin(ctx, cmd)
 		}
@@ -579,8 +581,10 @@ func (b *Client) runCommands(ctx context.Context) {
 			b.syncSchedules(ctx) // so the server has the change before the command's result
 		}
 		return res, err
-	}
-	runner := &Runner{Exec: exec, Report: b.Link.Update}
+	}}
+}
+
+func (b *Client) runCommands(ctx context.Context, runner *Runner) {
 	defer runner.Wait()
 	for {
 		select {
@@ -618,13 +622,18 @@ func (b *Client) switchLogin(ctx context.Context, cmd Command) (CommandResult, e
 	return CommandResult{Login: a.Login, Slot: slot}, nil
 }
 
+// updateAfterStarts is how long an update waits for the bot turns' starts under way. It replaces this process:
+// a start cut off by it is sent again only once the new one is connected.
+const updateAfterStarts = 30 * time.Second
+
 // update follows the server's version.
-func (b *Client) update(ctx context.Context, versions <-chan string) {
+func (b *Client) update(ctx context.Context, versions <-chan string, runner *Runner) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case v := <-versions:
+			runner.awaitBotStarts(ctx, updateAfterStarts)
 			if err := b.Update(ctx, v); err != nil {
 				b.Logf("self-update failed: %v", err)
 			}
