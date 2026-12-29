@@ -1,0 +1,8 @@
+{
+  "id": "bots-question-cards",
+  "released": "2026-12-29",
+  "title": "Answer a run's question in Bots with one tap",
+  "summary": "When a run asks you something, its card in Bots chat and its row in Needs you now have a button for each answer the run offers, beside a field for your own words.",
+  "media": "bots-question-cards.png",
+  "mediaAlt": "A run's question about rose beds with three answers as buttons and a reply field below."
+}
