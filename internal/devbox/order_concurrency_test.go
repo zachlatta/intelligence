@@ -13,6 +13,120 @@ import (
 	"github.com/zachlatta/intelligence/internal/devbox"
 )
 
+func TestUnidentifiedAcceptedOrderStopsAtRestart(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]string{
+		"empty":     "",
+		"missing":   `{"transaction":{}}`,
+		"blank":     `{"transaction":{"id":" "}}`,
+		"malformed": `{"transaction":`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			now := testNow
+			box := newFakeBox(t)
+			robot := newFakeRobot(t, box, auctionListings(0.18, 0.19, 0.19, 0.19, 0.19)...)
+			robot.orderErr = map[int]int{900001: 412, 900002: 412, 900003: 412}
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			// Let Robot take the fourth order, but lose its ID as the process shuts down.
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/transaction") && orders(robot) == 3 {
+					reply := httptest.NewRecorder()
+					robot.srv.Config.Handler.ServeHTTP(reply, r)
+					if reply.Code != http.StatusCreated {
+						t.Errorf("fourth order status = %d", reply.Code)
+					}
+					stop()
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.Write([]byte(body))
+					return
+				}
+				robot.srv.Config.Handler.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			p := newRobotProvider(t, robot, box)
+			p.Robot.BaseURL = server.URL
+			first, _ := newTestDetector(f, p, &fakePush{}, &now)
+			_, err := first.Provision(ctx, f.accountID, "devbox-test", approved(t, p), devbox.ProvisionOpts{})
+			if !errors.Is(err, devbox.ErrMaybeOrdered) || errors.Is(err, devbox.ErrHandover) {
+				t.Errorf("Provision = %v, want an ambiguous order", err)
+			}
+			restarted := newRobotProvider(t, robot, box)
+			restarted.OrderTimeout = time.Second
+			next, _ := newTestDetector(f, restarted, &fakePush{}, &now)
+			if err := next.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			next.WaitProvisions()
+			var accepted int
+			robot.with(func() { accepted = len(robot.txs) })
+			if got := robot.orderIDs(); !slices.Equal(got, []string{"900001", "900002", "900003", "900004"}) || accepted != 1 {
+				t.Errorf("orders across restart = %v, accepted %d, want four attempts and one acceptance", got, accepted)
+			}
+			f.checkRefusals("900001", "900002", "900003")
+			var id string
+			if err := f.d.Owner.QueryRow(t.Context(), `SELECT id::text FROM devbox_instances`).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			if b := f.box(id); b.state != "failed" || b.step != devbox.StepOrder || b.orderID != "" ||
+				b.leased || b.resumes != 0 || !strings.Contains(b.lastErr, devbox.ErrMaybeOrdered.Error()) {
+				t.Errorf("want an unresolved order requiring a manual check, got %+v", b)
+			}
+			if _, accrued, _ := f.failedBox(); accrued == 0 {
+				t.Error("cleared the estimated cost of a possibly placed order")
+			}
+		})
+	}
+}
+
+type stopAfterLeaseCheck struct {
+	*devbox.RobotProvider
+	stop context.CancelFunc
+}
+
+func (p stopAfterLeaseCheck) Create(ctx context.Context, req devbox.CreateReq) (devbox.InstanceRef, error) {
+	check := req.BeforeOrder
+	req.BeforeOrder = func(ctx context.Context) error {
+		if err := check(ctx); err != nil {
+			return err
+		}
+		p.stop()
+		<-ctx.Done()
+		return nil
+	}
+	return p.RobotProvider.Create(ctx, req)
+}
+
+func TestShutdownAfterLeaseCheckResumesBeforeFirstPOST(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	now := testNow
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, auctionListings(0.18)...)
+	p := newRobotProvider(t, robot, box)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	first, _ := newTestDetector(f, stopAfterLeaseCheck{p, stop}, &fakePush{}, &now)
+	_, err := first.Provision(ctx, f.accountID, "devbox-test", approved(t, p), devbox.ProvisionOpts{})
+	if !errors.Is(err, devbox.ErrHandover) || orders(robot) != 0 {
+		t.Errorf("before restart: %v, orders %v, want handover without an order", err, robot.orderIDs())
+	}
+	var id string
+	if err := f.d.Owner.QueryRow(t.Context(), `SELECT id::text FROM devbox_instances`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := newTestDetector(f, newRobotProvider(t, robot, box), &fakePush{}, &now)
+	if err := next.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	next.WaitProvisions()
+	if b := f.box(id); b.resumes != 1 || b.orderID == "" || b.step != devbox.StepConnect || orders(robot) != 1 {
+		t.Errorf("after restart: %+v, orders %v, want one resumed order and install", b, robot.orderIDs())
+	}
+}
+
 func TestOrderHandoverDoesNotResetReplacementLimit(t *testing.T) {
 	t.Parallel()
 	for _, status := range []int{http.StatusPreconditionFailed, http.StatusConflict} {

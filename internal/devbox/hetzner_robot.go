@@ -709,9 +709,21 @@ const maxOrderReplacements = 3
 
 // order tries the approved listing, then affordable equivalents only when Robot definitely
 // placed no order because the listing sold or was refused.
-func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (string, error)) (RobotTransaction, listing, error) {
+func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (string, error)) (transaction RobotTransaction, bought listing, orderErr error) {
 	tried := map[int]bool{}
 	var lastRefusal *OrderRefusedError
+	// Only a POST consumes an attempt. A handover before the first POST can start
+	// from scratch. Between confirmed failures it would reset the replacement cap.
+	defer func() {
+		if len(tried) == 0 || !shouldHandOver(ctx, orderErr) {
+			return
+		}
+		if lastRefusal != nil {
+			orderErr = fmt.Errorf("provisioning stopped between auction attempts: %w", lastRefusal)
+		} else {
+			orderErr = errors.New("provisioning stopped between auction attempts without placing an order")
+		}
+	}()
 	try := func(l listing) (RobotTransaction, bool, error) {
 		keyFP, err := key()
 		if err != nil {
@@ -749,6 +761,11 @@ func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (st
 			return RobotTransaction{}, false, nil
 		}
 		p.invalidateMarketCache()
+		// A successful POST without a transaction ID may still have bought a server.
+		// Never record an empty ID, which would let a restart order again.
+		if !p.TestOrders && strings.TrimSpace(tx.ID) == "" {
+			return RobotTransaction{}, false, fmt.Errorf("order response has no transaction ID: %w", ErrMaybeOrdered)
+		}
 		return tx, true, nil
 	}
 

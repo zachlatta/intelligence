@@ -472,9 +472,15 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   installer (LUKS2 over NVMe RAID0, unlocked over dropbear SSH with a key that is never on disk) and
   the teardown wipe with its verification, and `bucket` sets up the private Object Storage bucket
   for the image. `internal/devbox/hetzner_robot.go` is the Robot provider for the devboxes Hetzner
-  account (quote, order with a sold-out guard, Rescue LUKS2 install from a presigned image URL,
-  RAM-only key unlock, verified wipe, cancellation now); its credentials come only from the
-  environment. Each box joins the tailnet (`DEVBOXES_TAILSCALE_AUTH_KEY`) and Intelligence as a host
+  account (quote, order, Rescue LUKS2 install from a presigned image URL, RAM-only key unlock,
+  verified wipe, cancellation now). Its credentials come only from the environment.
+  Sold listings and 412 refusals share a limit of three replacements per approval. A clean
+  shutdown before the first order POST lets the next process start the order. Shutdown between
+  unsuccessful attempts ends provisioning with zero accrued cost. If Robot may have accepted
+  an order but returned no usable transaction ID, the box keeps its estimated cost and fails
+  without retrying. Check Robot before ordering again. With a recorded ID, the next process
+  resumes the same order.
+  Each box joins the tailnet (`DEVBOXES_TAILSCALE_AUTH_KEY`) and Intelligence as a host
   (`DEVBOXES_SERVER_URL`) on its first boot. With `DEVBOXES_AGENT_PROXY_URL` (an HTTP CONNECT
   proxy on the tailnet, on a US network) its agents reach Claude, OpenAI and Google through it
   (`HOST_AGENT_PROXY`, above), so the plans see one US network rather than a European datacenter;

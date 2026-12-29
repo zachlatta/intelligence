@@ -165,7 +165,7 @@ func (r *Reconciler) create(base context.Context, inst Instance, job createJob) 
 	fctx, fcancel := freshCtx(base)
 	defer fcancel()
 	if shouldHandOver(ctx, err) {
-		// Only a box that never tried an order may start from scratch (see createAt).
+		// Only a box that never tried an order may start from scratch (see RobotProvider.order).
 		if _, rerr := r.DB.Exec(fctx, `UPDATE devbox_instances SET create_lease_until = now(),
 			step = CASE WHEN provider_order_id = '' AND provider_instance_id = '' THEN '' ELSE step END
 			WHERE id = $1 AND create_token = $2 AND create_lease_until IS NOT NULL`, inst.ID, job.token); rerr != nil {
@@ -256,14 +256,14 @@ func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst *Instance
 	var notice *pushItem
 	// Step reporting is normally best effort. Before risking an order, verify that a
 	// crash will leave resumeOne the order marker and that we still own the lease.
-	ordering := false
 	req.BeforeOrder = func(ctx context.Context) error {
+		var ownsOrder bool
 		if err := r.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM devbox_instances
 			WHERE id = $1 AND create_token = $2 AND create_lease_until > now()
-			AND state = 'provisioning' AND step = 'order' AND `+neverOrdered+`)`, inst.ID, token).Scan(&ordering); err != nil {
+			AND state = 'provisioning' AND step = 'order' AND `+neverOrdered+`)`, inst.ID, token).Scan(&ownsOrder); err != nil {
 			return err
 		}
-		if !ordering {
+		if !ownsOrder {
 			return errors.New("cannot confirm ownership of the devbox order step")
 		}
 		return nil
@@ -277,7 +277,6 @@ func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst *Instance
 		return err
 	}
 	req.OnOrderPlaced = func(ctx context.Context, orderID string, ordered Spec) error {
-		ordering = false
 		notice = nil
 		inst.HourlyUSD, inst.MonthlyUSD = ordered.HourlyUSD, ordered.MonthlyUSD
 		accrued := AccruedCost(inst.CreatedAt, r.now(), ordered.HourlyUSD, ordered.MonthlyUSD)
@@ -317,14 +316,6 @@ func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst *Instance
 		}
 	}
 	ref, err := prov.Create(ctx, req)
-	if ordering && shouldHandOver(ctx, err) {
-		// Robot finishes each POST even during shutdown. A cancellation here is
-		// between attempts. Settle the box instead of giving it a fresh retry budget.
-		err = errors.New("provisioning stopped between auction attempts without placing an order")
-		if lastRefusal != nil {
-			err = fmt.Errorf("provisioning stopped between auction attempts: %w", lastRefusal)
-		}
-	}
 	// Providers that only return a terminal refusal have not reported it via the callback.
 	var refused *OrderRefusedError
 	if errors.As(err, &refused) && refused != lastRefusal {
