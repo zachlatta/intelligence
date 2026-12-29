@@ -2477,7 +2477,7 @@ selected its repository yet is covered by no repo scope.
    (`requested_agent_id`, not the one the request names), or one that started that agent, however far up, works
    in the run: its orchestrator or project finder, a worker, one of theirs, or an agent made in its workspace since
    it started. Agents are compared, not bots: the agent that launched a run and the bot that owns it approve it as
-   any other. `deny` (needs deny) refuses what the waiting run
+   any other, also a launcher in the run's own workspace, which may not review a V1 run's gates (Gate verdicts (V1)). `deny` (needs deny) refuses what the waiting run
    asked, and its orchestrator is told not to go ahead or past the step (a `denied` event). `reply`
    answers an ask without approving and `input` sends a live run more input (both need input; input
    alone is refused on a human sign-off step, 403, unless the token also allows approve, and past 10

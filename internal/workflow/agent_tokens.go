@@ -913,8 +913,9 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 // tokenAgentNotInRun refuses an approval of r's sign-off with token t when the agent that asked for t (as stored
 // with it, not as the request says), or one that started that agent, however far up, works in r: it is r's
 // orchestrator or project finder, an agent r's host reported at one of its steps, or one captured with r that
-// was made after r was. An older one captured with r was only in the same workspace, as r's launcher may be. A
-// bot's session has no agent stored, so a bot that owns r approves it.
+// was made after r was. An older one captured with r was only in the same workspace, as r's launcher may be: a
+// V1 run records those at its steps too (recordWorkers), to keep them from reviewing it, which does not make
+// them r's own. A bot's session has no agent stored, so a bot that owns r approves it.
 func tokenAgentNotInRun(ctx context.Context, tx pgx.Tx, t AgentToken, r run) error {
 	p, err := partyTx(ctx, tx, t.Account, t.RequestedHost, t.RequestedAgentID)
 	if err != nil {
@@ -923,9 +924,11 @@ func tokenAgentNotInRun(ctx context.Context, tx pgx.Tx, t AgentToken, r run) err
 	var own bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = $1 AND (
 		lower(r.orchestrator_id) = ANY($2::text[]) OR lower(r.project_agent_id) = ANY($2::text[])
-		OR EXISTS (SELECT 1 FROM workflow_run_step_agents s WHERE s.run_id = r.id AND lower(s.agent_id) = ANY($2::text[]))
+		OR EXISTS (SELECT 1 FROM workflow_run_step_agents s WHERE s.run_id = r.id AND lower(s.agent_id) = ANY($2::text[])
+			AND NOT (r.runtime = $3 AND EXISTS (SELECT 1 FROM workflow_run_agents b WHERE b.run_id = r.id AND b.agent_id = s.agent_id
+				AND (b.agent->>'created_at')::timestamptz < r.created_at)))
 		OR EXISTS (SELECT 1 FROM workflow_run_agents a WHERE a.run_id = r.id AND lower(a.agent_id) = ANY($2::text[])
-			AND (a.agent->>'created_at')::timestamptz >= r.created_at)))`, r.ID, p.agents).Scan(&own); err != nil {
+			AND (a.agent->>'created_at')::timestamptz >= r.created_at)))`, r.ID, p.agents, RuntimePaseo).Scan(&own); err != nil {
 		return err
 	}
 	if own {

@@ -1274,3 +1274,42 @@ func TestLauncherAndOwnerBotStillApproveTheirRun(t *testing.T) {
 		}
 	})
 }
+
+// TestALauncherRecordedAtABuildStepStillApproves: a V1 run records the agents of its workspace at each build
+// step, to know who may review it. That includes one from before the run, such as its launcher, which still
+// approves its sign-off; an agent made for the run, or one of those, does not.
+func TestALauncherRecordedAtABuildStepStillApproves(t *testing.T) {
+	t.Parallel()
+	g := newOwnRunRig(t)
+	g.run = launchedRun(t, g.h, g.host, g.wf, "Fix the docs", "orch-1")
+	g.agents([3]string{"before-1", "", "w-orch-1"}, [3]string{"orch-1", "", "w-orch-1"}, [3]string{"worker-1", "orch-1", "w-orch-1"},
+		[3]string{"sub-1", "worker-1", "w-else"}, [3]string{"launchers-own", "before-1", "w-orch-1"})
+	g.signoff()
+	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_step_agents WHERE run_id = $1 AND step = 0 AND brief IS NULL
+		AND agent_id IN ('before-1', 'orch-1', 'worker-1', 'launchers-own')`, g.run); n != 4 {
+		t.Fatalf("%d of the workspace's agents are recorded at the build step, want 4", n)
+	}
+	refused := func(why string, agents ...string) {
+		t.Helper()
+		for _, agent := range agents {
+			if code, msg := g.act(g.token(agent), "approve"); code != http.StatusForbidden || !strings.Contains(msg, "works in") {
+				t.Errorf("%s: approve with the token of %s = %d %s, want 403", why, agent, code, msg)
+			}
+		}
+	}
+	refused("made for the run", "orch-1", "worker-1", "sub-1", "launchers-own")
+
+	// When it was made is what clears it: with that unknown, its record at the step decides.
+	made := func(to string) {
+		t.Helper()
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE workflow_run_agents SET agent = jsonb_set(agent, '{created_at}', $2::jsonb) WHERE run_id = $1 AND agent_id = 'before-1'`, g.run, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	made(`null`)
+	refused("made at an unknown time", "before-1")
+	made(`"2026-01-01T00:00:00Z"`)
+	if code, msg := g.act(g.token("before-1"), "approve"); code != http.StatusOK {
+		t.Errorf("approve with the launcher's token = %d %s", code, msg)
+	}
+}

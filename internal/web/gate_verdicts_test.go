@@ -305,6 +305,29 @@ func TestWhoMayReviewAV1Run(t *testing.T) {
 	g.refused("archived", pass, "is archived")
 }
 
+// An agent from before the run that worked in its worktree, as its launcher may, approves the run's sign-off
+// (TestALauncherRecordedAtABuildStepStillApproves) but reviews nothing in it, and nor does one it started.
+func TestAnAgentFromBeforeTheRunReviewsNothingInIt(t *testing.T) {
+	t.Parallel()
+	g := newVerdictRig(t)
+	hourAgo := g.clock.Now().Add(-time.Hour)
+	g.agents = append(g.agents, hostclient.Agent{ID: "launcher", WorkspaceID: "ws-run", Title: "Launcher", Provider: "claude", Status: "idle", CreatedAt: hourAgo, UpdatedAt: hourAgo})
+	g.change("edited by the launcher")
+	g.works("launcher")
+	g.next()
+	g.at("meets")
+	if n := g.count(`SELECT count(*) FROM workflow_run_step_agents WHERE run_id = $1 AND step = 0 AND agent_id = 'launcher' AND brief IS NULL`); n != 1 {
+		t.Errorf("the launcher is recorded %d times as a worker of the build step, want 1", n)
+	}
+	g.agent("launchers-own", "launcher")
+	g.refused("launcher", pass, "launcher is from before this run")
+	g.refused("launchers-own", pass, "does not link agent launchers-own to this run's orchestrator")
+	g.agent("fresh", g.orch)
+	g.must("fresh", pass...)
+	g.next()
+	g.at("fit")
+}
+
 func TestAReviewFromBeforeItsGateCountsWhileTheWorkStays(t *testing.T) {
 	t.Parallel()
 	g := newVerdictRig(t)
