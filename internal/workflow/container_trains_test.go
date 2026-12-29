@@ -1275,6 +1275,53 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 			t.Fatalf("container train landed message must not falsely claim deployment is verified: %q", msg)
 		}
 	})
+
+	t.Run("real V2 auto-signoff with empty signoff_changes.patch admits via signoff_reviews.files and still blocks environment/workflow files", func(t *testing.T) {
+		t.Parallel()
+		r := newContainerTrainRig(t)
+		r.checkAndConfirmLand()
+
+		insertReview := func(runID, sha, filesJSON, envState string) {
+			r.exec(`UPDATE signoff_changes SET base = '', patch = '{}' WHERE run_id = $1`, runID)
+			r.exec(`INSERT INTO signoff_reviews (account_id, run_id, step, policy, decision, reasons, files, truncated, sha, environment_state, created_at, decided_at)
+				VALUES (1, $1, 1, 'risk', 'auto', '["low risk"]'::jsonb, $2::jsonb, false, $3, $4, $5, $5)`,
+				runID, filesJSON, sha, envState, r.now)
+		}
+
+		// Normal docs edit: ordinary `intelligence workflow land` (trainFlag=false) admits to container train.
+		runOK, shaOK, _, _ := r.addV2Run("worker-a", nil, "")
+		insertReview(runOK, shaOK, `[{"path":"docs/routes.md","status":"M","added":4,"deleted":0}]`, "unchanged")
+		msg, err := r.handV2Land("worker-a", runOK, shaOK, false)
+		if err != nil {
+			t.Fatalf("handV2Land real V2 auto-signoff: %v", err)
+		}
+		if !strings.Contains(msg, "Queued for the land service") {
+			t.Fatalf("expected container train handover for real V2 auto-signoff, got %q", msg)
+		}
+		if got := r.one(`SELECT (handover IS NOT NULL)::text FROM repo_land_requests WHERE run_id = $1`, runOK); got != "true" {
+			t.Fatalf("expected handover IS NOT NULL, got %q", got)
+		}
+
+		// Workflow file edit in signoff_reviews.files must still fall back to ordinary single-run land.
+		runWF, shaWF, _, _ := r.addV2Run("worker-a", nil, "")
+		insertReview(runWF, shaWF, `[{"path":".github/workflows/ci.yml","status":"M","added":1,"deleted":0}]`, "unchanged")
+		if _, err := r.handV2Land("worker-a", runWF, shaWF, false); err != nil {
+			t.Fatalf("handV2Land workflow file: %v", err)
+		}
+		if got := r.one(`SELECT (handover IS NOT NULL)::text FROM repo_land_requests WHERE run_id = $1`, runWF); got != "false" {
+			t.Fatalf("expected workflow file edit to fall back to ordinary land (handover IS NULL), got %q", got)
+		}
+
+		// Environment file change (environment_state='changed') must still fall back to ordinary single-run land.
+		runEnv, shaEnv, _, _ := r.addV2Run("worker-a", nil, "")
+		insertReview(runEnv, shaEnv, `[{"path":".intelligence/environment.yaml","status":"M","added":1,"deleted":0}]`, "changed")
+		if _, err := r.handV2Land("worker-a", runEnv, shaEnv, false); err != nil {
+			t.Fatalf("handV2Land env file: %v", err)
+		}
+		if got := r.one(`SELECT (handover IS NOT NULL)::text FROM repo_land_requests WHERE run_id = $1`, runEnv); got != "false" {
+			t.Fatalf("expected environment.yaml edit to fall back to ordinary land (handover IS NULL), got %q", got)
+		}
+	})
 }
 
 func mustJSON(v any) []byte {

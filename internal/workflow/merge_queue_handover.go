@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"slices"
@@ -324,19 +325,24 @@ func trainRecords(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo,
 	}
 	// PatchIDs omits built outputs and summarizes oversized changes. The
 	// host also checks the actual changed paths before assembly and push.
-	if len(h.Item.Patch) == 0 {
-		return h, conflict("Missing signed file list. Land the ordinary way.")
-	}
-	for _, entry := range h.Item.Patch {
-		_, path, ok := strings.Cut(entry, " ")
-		if !ok || path == "" || strings.HasPrefix(path, "(") && strings.HasSuffix(path, " files)") {
-			return h, conflict("Incomplete signed file list. Land the ordinary way.")
+	// V2 container runs record their signed file list in signoff_reviews.files
+	// (with signoff_changes.patch empty), validated below once sign is known.
+	v2ReviewFiles := a.container && r.Runtime == RuntimeContainer && len(h.Item.Patch) == 0
+	if !v2ReviewFiles {
+		if len(h.Item.Patch) == 0 {
+			return h, conflict("Missing signed file list. Land the ordinary way.")
 		}
-		if path == runner.EnvironmentFile {
-			return h, conflict("%s", runner.EnvironmentLandReason)
-		}
-		if runner.IsWorkflowFile(path) {
-			return h, conflict("%s", runner.WorkflowLandReason)
+		for _, entry := range h.Item.Patch {
+			_, path, ok := strings.Cut(entry, " ")
+			if !ok || path == "" || strings.HasPrefix(path, "(") && strings.HasSuffix(path, " files)") {
+				return h, conflict("Incomplete signed file list. Land the ordinary way.")
+			}
+			if path == runner.EnvironmentFile {
+				return h, conflict("%s", runner.EnvironmentLandReason)
+			}
+			if runner.IsWorkflowFile(path) {
+				return h, conflict("%s", runner.WorkflowLandReason)
+			}
 		}
 	}
 	var sign int
@@ -364,6 +370,40 @@ func trainRecords(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo,
 	}
 	if sign < 0 || sign >= r.Step || r.Def.Steps[sign].Kind != KindSignoff {
 		return h, conflict("Approval is for another step.")
+	}
+	if v2ReviewFiles {
+		var rawFiles []byte
+		var truncated bool
+		var envState string
+		err := tx.QueryRow(ctx, `SELECT coalesce(files, '[]'::jsonb), truncated, coalesce(environment_state, '')
+			FROM signoff_reviews WHERE run_id = $1 AND step = $2 ORDER BY id DESC LIMIT 1`, r.ID, sign).
+			Scan(&rawFiles, &truncated, &envState)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return h, conflict("Missing signed file list. Land the ordinary way.")
+		}
+		if err != nil {
+			return h, err
+		}
+		if envState == "changed" {
+			return h, conflict("%s", runner.EnvironmentLandReason)
+		}
+		var files []struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(rawFiles, &files); err != nil || truncated || len(files) == 0 {
+			return h, conflict("Incomplete signed file list. Land the ordinary way.")
+		}
+		for _, f := range files {
+			if f.Path == "" {
+				return h, conflict("Incomplete signed file list. Land the ordinary way.")
+			}
+			if f.Path == runner.EnvironmentFile {
+				return h, conflict("%s", runner.EnvironmentLandReason)
+			}
+			if runner.IsWorkflowFile(f.Path) {
+				return h, conflict("%s", runner.WorkflowLandReason)
+			}
+		}
 	}
 	if r.Runtime == RuntimeContainer {
 		if _, err := landAttested(ctx, tx, r, h.Item.Sha); err != nil {
