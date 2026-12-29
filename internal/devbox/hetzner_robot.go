@@ -744,6 +744,11 @@ func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (st
 			if productGone(err) {
 				p.invalidateMarketCache()
 				p.logf("devbox: auction listing %d gone at order time: %v", l.product.ID, err)
+				if req.OnListingSold != nil {
+					if err := req.OnListingSold(ctx, strconv.Itoa(l.product.ID), err.Error()); err != nil {
+						return RobotTransaction{}, false, fmt.Errorf("recording sold auction listing %d: %w", l.product.ID, err)
+					}
+				}
 				return RobotTransaction{}, false, nil
 			}
 			err = orderError(l, err)

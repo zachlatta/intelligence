@@ -268,6 +268,11 @@ func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst *Instance
 		}
 		return nil
 	}
+	req.OnListingSold = func(ctx context.Context, productID, message string) error {
+		fctx, cancel := freshCtx(ctx)
+		defer cancel()
+		return r.recordSoldListing(fctx, *inst, productID, message)
+	}
 	req.OnOrderRefused = func(ctx context.Context, refused *OrderRefusedError) error {
 		lastRefusal = refused
 		fctx, cancel := freshCtx(ctx)

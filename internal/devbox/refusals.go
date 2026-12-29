@@ -12,7 +12,8 @@ import (
 )
 
 const (
-	// listingCooldown is how long a listing the provider refused to sell is left alone.
+	// Sold and refused listings share a cooldown. Only refusals count toward a pause.
+	soldOutCode     = "SOLD_OUT"
 	listingCooldown = 24 * time.Hour
 	// From the second refusal in a row the detector pauses: an hour, doubling to at most a day.
 	refusalPause    = time.Hour
@@ -38,6 +39,17 @@ func (e *OrderRefusedError) Error() string {
 
 var _ ListingChecker = (*RobotProvider)(nil)
 
+const insertListingRefusal = `INSERT INTO devbox_listing_refusals
+	(account_id, provider, product_id, code, message, refused_at, retry_after, orders_paused_until)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`
+
+func (r *Reconciler) recordSoldListing(ctx context.Context, inst Instance, productID, message string) error {
+	now := r.now()
+	_, err := r.DB.Exec(ctx, insertListingRefusal, inst.AccountID, inst.Provider, productID, soldOutCode,
+		truncate([]byte(message), 500), now, now.Add(listingCooldown), nil)
+	return err
+}
+
 // recordRefusal keeps a refused order and returns the pause notice to send if no order goes through.
 func (r *Reconciler) recordRefusal(ctx context.Context, inst Instance, refused *OrderRefusedError) (*pushItem, error) {
 	now := r.now()
@@ -45,16 +57,15 @@ func (r *Reconciler) recordRefusal(ctx context.Context, inst Instance, refused *
 	if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 		var before int
 		if err := tx.QueryRow(ctx, `SELECT count(*)::int FROM devbox_listing_refusals f
-			WHERE f.provider = $1 AND f.refused_at > $2 AND NOT `+orderedSince, inst.Provider, now.Add(-refusalMemory)).Scan(&before); err != nil {
+			WHERE f.provider = $1 AND f.refused_at > $2 AND f.code <> $3 AND NOT `+orderedSince,
+			inst.Provider, now.Add(-refusalMemory), soldOutCode).Scan(&before); err != nil {
 			return err
 		}
 		if before > 0 {
 			until := now.Add(min(refusalPause<<min(before-1, 10), maxRefusalPause))
 			paused = &until
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO devbox_listing_refusals
-			(account_id, provider, product_id, code, message, refused_at, retry_after, orders_paused_until)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, inst.AccountID, inst.Provider, refused.ProductID, refused.Code,
+		_, err := tx.Exec(ctx, insertListingRefusal, inst.AccountID, inst.Provider, refused.ProductID, refused.Code,
 			truncate([]byte(refused.Message), 500), now, now.Add(listingCooldown), paused)
 		return err
 	}); err != nil {
@@ -79,7 +90,7 @@ const orderedSince = `EXISTS (SELECT 1 FROM devbox_instances o
 	AND (o.created_at > f.refused_at OR (SELECT min(e.at) FROM devbox_instance_events e
 		WHERE e.instance_id = o.id AND e.step = 'robot_ready') >= f.refused_at))`
 
-// refusedListings are the listings provider refused lately: not to be quoted or ordered.
+// Quotes and orders skip both sold and refused listings until the cooldown ends.
 func refusedListings(ctx context.Context, q queryRunner, provider string, now time.Time) ([]string, error) {
 	rows, err := q.Query(ctx, `SELECT DISTINCT product_id FROM devbox_listing_refusals
 		WHERE provider = $1 AND retry_after > $2 ORDER BY product_id`, provider, now)
@@ -92,6 +103,7 @@ func refusedListings(ctx context.Context, q queryRunner, provider string, now ti
 // ordersPaused: provider refused several orders in a row lately and none has gone through since.
 func ordersPaused(ctx context.Context, q queryRunner, provider string, now time.Time) (paused bool, err error) {
 	err = q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM devbox_listing_refusals f
-		WHERE f.provider = $1 AND f.orders_paused_until > $2 AND NOT `+orderedSince+`)`, provider, now).Scan(&paused)
+		WHERE f.provider = $1 AND f.orders_paused_until > $2 AND f.code <> $3 AND NOT `+orderedSince+`)`,
+		provider, now, soldOutCode).Scan(&paused)
 	return paused, err
 }

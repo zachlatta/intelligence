@@ -263,15 +263,19 @@ func TestReplacementRefreshesConcurrentRefusals(t *testing.T) {
 	robot := newFakeRobot(t, box, auctionListings(0.18, 0.19, 0.19, 0.19, 0.19)...)
 	robot.orderErr = map[int]int{900001: 412, 900003: 409}
 	p := newRobotProvider(t, robot, box)
-	// Another provision records a refusal while each of the first two POSTs is in flight.
+	// Another provision records a refusal and then a sold listing during our first two POSTs.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/transaction") {
 			skip := map[string]string{"900001": "900002", "900003": "900004"}[r.PostFormValue("product_id")]
 			if skip != "" {
+				code := "PRECONDITION_FAILED"
+				if skip == "900004" {
+					code = "SOLD_OUT"
+				}
 				if _, err := f.d.Owner.Exec(r.Context(), `INSERT INTO devbox_listing_refusals
 					(account_id, provider, product_id, code, refused_at, retry_after)
-					VALUES ($1, $2, $3, 'PRECONDITION_FAILED', $4, $5)`,
-					f.accountID, p.Name(), skip, now, now.Add(24*time.Hour)); err != nil {
+					VALUES ($1, $2, $3, $4, $5, $6)`,
+					f.accountID, p.Name(), skip, code, now, now.Add(24*time.Hour)); err != nil {
 					t.Error(err)
 				}
 			}
@@ -287,5 +291,5 @@ func TestReplacementRefreshesConcurrentRefusals(t *testing.T) {
 	if got := robot.orderIDs(); !slices.Equal(got, []string{"900001", "900003", "900005"}) {
 		t.Errorf("orders = %v, want only untried listings outside cooldown", got)
 	}
-	f.checkRefusals("900002", "900001", "900004")
+	f.checkRefusals("900002", "900001")
 }

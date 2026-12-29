@@ -474,12 +474,13 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   for the image. `internal/devbox/hetzner_robot.go` is the Robot provider for the devboxes Hetzner
   account (quote, order, Rescue LUKS2 install from a presigned image URL, RAM-only key unlock,
   verified wipe, cancellation now). Its credentials come only from the environment.
-  Sold listings and 412 refusals share a limit of three replacements per approval. A clean
-  shutdown before the first order POST lets the next process start the order. Shutdown between
-  unsuccessful attempts ends provisioning with zero accrued cost. If Robot may have accepted
-  an order but returned no usable transaction ID, the box keeps its estimated cost and fails
-  without retrying. Check Robot before ordering again. With a recorded ID, the next process
-  resumes the same order.
+  Sold listings and 412 refusals share a limit of three replacements per approval. Both order
+  outcomes put the listing on a 24-hour cooldown in `devbox_listing_refusals`. Only 412s count
+  toward a pause in automatic proposals. A clean shutdown before the first order POST lets
+  the next process start the order. Shutdown between unsuccessful attempts ends provisioning
+  with zero accrued cost. If Robot may have accepted an order but returned no usable transaction
+  ID, the box keeps its estimated cost and fails without retrying. Check Robot before ordering
+  again. With a recorded ID, the next process resumes the same order.
   Each box joins the tailnet (`DEVBOXES_TAILSCALE_AUTH_KEY`) and Intelligence as a host
   (`DEVBOXES_SERVER_URL`) on its first boot. With `DEVBOXES_AGENT_PROXY_URL` (an HTTP CONNECT
   proxy on the tailnet, on a US network) its agents reach Claude, OpenAI and Google through it

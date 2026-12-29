@@ -118,17 +118,18 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   "provisioning"`) and answers at once; the order and install (usually 5 to 10 minutes on a Hetzner
   auction box) run on the server, so closing the page does not cancel them. If the listing sells or
   Robot refuses it (412), the same approval covers up to three replacements in total, cheapest first,
-  within 10% above the quoted hourly rate and the spend cap through hard expiry. If none goes through,
-  confirmed failures cost nothing. An ambiguous order (5xx or lost response) stops all retries and
-  keeps the estimated cost pending a check in Robot. An auction box has 45
-  minutes to become ready: Create waits up to 30 for Robot to deliver the server, which usually
-  takes 3 to 7 but has taken over 15, and keeps the rest for the install, unlock and readiness
-  checks. An order still undelivered then fails the box; if Robot delivers it later, the orphan
-  sweep wipes and cancels it. A server restart (every deploy) does not lose a box being
-  provisioned: the next server resumes it on the same order and server (`create_lease_until`,
-  `create_resumes`). `devbox_proposal_status` shows
-  how it goes (`devbox_state`, `devbox_error`). A Create that fails marks the box `failed` and removes its ephemeral
-  `hosts` and `host_keys` rows.
+  within 10% above the quoted hourly rate and the spend cap through hard expiry. Sold and refused
+  order attempts put the listing on a 24-hour cooldown. Only 412s count toward an account pause.
+  Confirmed failures before purchase cost nothing. An ambiguous order (5xx, lost response or
+  missing transaction ID) stops all retries and keeps the estimated cost pending a check in Robot.
+  An auction box has 45 minutes to become ready. Create allows up to 30 minutes for delivery,
+  which usually takes 3 to 7 minutes but has taken over 15. The remaining time covers installation,
+  unlock and readiness checks. An undelivered order fails the box. If Robot delivers it later,
+  the orphan sweep wipes and cancels it. After a restart the next process resumes a recorded
+  order (`create_lease_until`, `create_resumes`). A clean shutdown before the first
+  order POST allows a fresh start. Shutdown between failed attempts ends provisioning.
+  `devbox_proposal_status` shows progress through `devbox_state` and `devbox_error`. A failed
+  Create marks the box `failed` and removes its ephemeral `hosts` and `host_keys` rows.
 - `POST /api/runtime-images` (the build's manifest.json): host key only, from a permanent host
   named in `RUNTIME_IMAGE_PUBLISHERS` (else 403). Records a pushed runtime image and its catalog in
   `runtime_images` (Runtime image (V2)): 201 `{"digest", "ref", "version", "created": true}`, 200

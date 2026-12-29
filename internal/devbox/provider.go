@@ -137,6 +137,8 @@ type CreateReq struct {
 	Resume Resume
 	// BeforeOrder checks that the order step is durable before sending the first order.
 	BeforeOrder func(context.Context) error
+	// OnListingSold records a sale reported by an order attempt before trying another listing.
+	OnListingSold func(ctx context.Context, productID, message string) error
 	// OnOrderRefused records each refusal before trying another listing. An error stops Create.
 	OnOrderRefused func(ctx context.Context, refused *OrderRefusedError) error
 	// OnOrderPlaced records the order and the listing actually bought before waiting for delivery,

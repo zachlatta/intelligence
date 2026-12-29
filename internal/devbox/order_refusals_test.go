@@ -458,6 +458,90 @@ func TestRobotOrderRefusedWith412(t *testing.T) {
 	}
 }
 
+func TestRobotSoldOutCooldownAndAccountPauses(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		statuses []int
+		sold     []string
+		refused  []string
+		paused   bool
+	}{
+		{"replacement succeeds", []int{409, 404}, []string{"900001", "900002"}, nil, false},
+		{"all sold", []int{404, 409, 404, 409}, []string{"900001", "900002", "900003", "900004"}, nil, false},
+		{"one refusal", []int{409, 412, 404, 409}, []string{"900001", "900003", "900004"}, []string{"900002"}, false},
+		{"two refusals", []int{412, 409, 412, 404}, []string{"900002", "900004"}, []string{"900001", "900003"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			ctx := t.Context()
+			now := testNow
+			box := newFakeBox(t)
+			// The market still advertises every sold listing.
+			robot := newFakeRobot(t, box, auctionListings(0.18, 0.19, 0.19, 0.19, 0.19)...)
+			robot.orderErr = make(map[int]int)
+			for i, status := range tc.statuses {
+				robot.orderErr[900001+i] = status
+			}
+			p := newRobotProvider(t, robot, box)
+			push := &fakePush{}
+			rec, det := newTestDetector(f, p, push, &now)
+			_, err := rec.Provision(ctx, f.accountID, "devbox-test", approved(t, p), devbox.ProvisionOpts{})
+			next := "900005"
+			if len(tc.statuses) < 4 {
+				if err != nil || orders(robot) != 3 {
+					t.Fatalf("replacement: %v, orders %v", err, robot.orderIDs())
+				}
+				f.exec(`UPDATE devbox_instances SET state = 'deleted'`)
+				next = "900004"
+			} else {
+				var refused *devbox.OrderRefusedError
+				if orders(robot) != 4 || (len(tc.refused) == 0 && !errors.Is(err, devbox.ErrSoldOut)) ||
+					(len(tc.refused) > 0 && !errors.As(err, &refused)) {
+					t.Fatalf("exhausted replacements: %v, orders %v", err, robot.orderIDs())
+				}
+				if _, accrued, _ := f.failedBox(); accrued != 0 {
+					t.Errorf("accrued %v after confirmed failures", accrued)
+				}
+			}
+			f.checkRefusals(tc.refused...)
+			var sold []string
+			var pauses int
+			if err := f.d.Owner.QueryRow(ctx, `SELECT array_agg(product_id ORDER BY id) FILTER
+				(WHERE code = 'SOLD_OUT' AND message <> '' AND orders_paused_until IS NULL
+				AND retry_after = refused_at + interval '24 hours'), count(orders_paused_until)
+				FROM devbox_listing_refusals WHERE account_id = $1 AND provider = $2`, f.accountID, p.Name()).Scan(&sold, &pauses); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(sold, tc.sold) {
+				t.Errorf("sold = %v, want %v", sold, tc.sold)
+			}
+			notices := 0
+			for _, sent := range push.records() {
+				if sent.Msg.Title == "Hetzner refuses devbox orders" {
+					notices++
+				}
+			}
+			want := 0
+			if tc.paused {
+				want = 1
+			}
+			if pauses != want || notices != want {
+				t.Errorf("pauses = %d, notices = %d, want %d each", pauses, notices, want)
+			}
+			// Even a stray pause timestamp on a sold listing cannot block the detector.
+			f.exec(`UPDATE devbox_listing_refusals SET orders_paused_until = refused_at + interval '1 day' WHERE code = 'SOLD_OUT'`)
+			now = now.Add(time.Minute)
+			f.queueForBox(now.Add(-15 * time.Minute))
+			props, err := det.Detect(ctx)
+			if err != nil || (tc.paused && len(props) != 0) || (!tc.paused && (len(props) != 1 || props[0].Spec.ProductID != next)) {
+				t.Errorf("Detect = %v, %v, want paused = %t, next listing %s", props, err, tc.paused, next)
+			}
+		})
+	}
+}
+
 func TestRobotOrderFailures(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

@@ -425,8 +425,8 @@ or digit, and be at most 47 characters, so the whole name stays one 63-character
 server refuses to start with any other value.
 
 - **Quote** uses the auction's listings (`GET /order/server_market/product`), read at most 5 minutes
-  ago. The server reads them again in the background every 4 minutes, and at once when a listing turns
-  out to be sold, so a quote does not wait for Hetzner: about 15 requests an hour, of the 500 Hetzner
+  ago. The server reads them again in the background every 4 minutes, and at once when a listing sells
+  or Robot refuses an order with 412. The regular refresh uses about 15 requests an hour of the 500 Hetzner
   documents as that request's limit. While that fails it tries again after 30 seconds, then up to 4
   minutes, and a quote that finds no fresh listings reads them itself. When Hetzner refuses the login
   (401 or 403) the background reading waits 10 minutes instead, even when a listing sells: Hetzner
@@ -435,11 +435,14 @@ server refuses to start with any other value.
   enough RAM (and a 32 GiB floor) and threads, at or under the price ceiling (default $2.50 / 8 h =
   $0.3125/h). Prices are Robot's euros, the with-VAT figure, at `DEVBOXES_EUR_USD` (default 1.20,
   on the high side). The cheapest wins, or with `preferFast` the best CPU benchmark.
-- **Create** checks the approved listing is still for sale. If it sold, it orders the cheapest
-  equivalent (as much RAM and as many threads) at most 10% dearer whose cost up to the box's hard
-  expiry stays under its spend cap, trying at most three, else fails with `ErrSoldOut` and buys
-  nothing. Approving a proposal makes the same check first (`CheckListing`), before any box is
-  recorded. The order (`addon[]=primary_ipv4`) and Rescue authorize a temporary ed25519 key that is
+- **Create** checks the approved listing is still for sale. Approval also makes this check
+  (`CheckListing`) before recording a box. If the listing sold or Robot refuses the order with
+  412, Create tries up to three replacements in total under the same approval. Before each try
+  it reads the live market and current cooldowns, then picks the cheapest eligible listing it
+  has yet to try. Each replacement must meet the original limits, offer at least the approved
+  RAM and thread count, cost at most 10% more per hour and fit the spend cap through hard expiry.
+  The proposal keeps its quote. The instance records the listing bought and its actual rates.
+  The order (`addon[]=primary_ipv4`) and Rescue authorize a temporary ed25519 key that is
   removed from Robot when Create returns. Once the order is ready it names the server after the
   host and logs in to the Rescue the server was delivered in, which the order's key is authorized
   in, pinned to the host keys the ready order reports (`host_key`: OpenSSH SHA256 fingerprints as
@@ -460,28 +463,32 @@ server refuses to start with any other value.
   Robot delivers it later (for 48 hours, looked up by the order recorded on the row, so on a shared
   account too). The whole Create is bounded to finish before the 45 minute provisioning timeout
   (`CreateTimeout`, default 42 min).
-  Any failure after the order cancels the server; the orphan sweep is the backstop. A box that is
+  If installation fails, Create cancels the server. The orphan sweep is the backstop. A box that is
   not ready in 45 minutes keeps in `last_error` the step it was at and its last error.
-- **A failure before an order costs nothing.** A box's first hour counts toward the monthly limit from
-  its approval; if it ends with neither an order nor a server, whatever the reason, `accrued_usd`
-  goes back to 0. It stays when nothing says whether Robot took the order (no answer to it, a 5xx, or
-  a restart while it was being sent: `ErrMaybeOrdered`), and `last_error` then says to look in Robot.
-- **Refused orders.** Robot can answer 412 `PRECONDITION_FAILED` for a listing that is for sale. Create
-  stops there without trying another, and `last_error` says to look in Hetzner Robot for the reason.
-  The listing is not quoted or ordered for 24 hours (`devbox_listing_refusals`). A second refusal in a
-  row (within 48 hours, with no order through between) is about the account, so the queue detector
-  stops proposing for an hour, doubling with each further one up to a day, with one push each time. A
-  person can still propose, and an order that goes through ends the pause.
-- **A server restart resumes Create.** Every deploy replaces the process that runs it, so that
-  process holds a lease on the row (`create_lease_until`, renewed every 10 s for a minute, by the
-  database's clock). At shutdown it hands the box over: Create stops, the server is kept and the
-  lease ends; if the process dies instead, the lease runs out. The next reconcile claims the row
-  (`create_token`, `create_resumes`) and goes on: it waits for the order already placed
-  (`provider_order_id`, recorded as soon as Robot takes it), or boots a fresh Rescue on the server
-  and installs it again, since the LUKS passphrase and the first host key died with the process. It
-  never orders twice: a process that died between sending an order and recording it leaves a
-  `failed` box that says to check Robot's orders. The 45 minutes count from the approval, resumes
-  included.
+- **Sold and refused listings.** For each order POST that reports a sold listing or a 412
+  refusal, Create clears the market cache and writes `devbox_listing_refusals` before retrying.
+  The code is `SOLD_OUT` for a sale and Robot's code (usually `PRECONDITION_FAILED`) for a 412.
+  Quotes and orders skip both for 24 hours, even when a replacement succeeds. If the attempts
+  run out, Create reports the last 412 if there was one, otherwise `ErrSoldOut`.
+- **Account pauses.** Only 412s count. A second within 48 hours without a successful order
+  pauses automatic proposals for an hour. Each further 412 doubles the pause up to a day.
+  A person can still propose. A successful order ends the pause. If provisioning fails with
+  a pause pending, it sends one push about the latest pause. A successful replacement clears
+  the pending notification.
+- **Cost and uncertain orders.** Approval reserves the first hour against the monthly limit.
+  A confirmed failure before purchase resets `accrued_usd` to zero. A lost response, a 5xx or
+  a successful live response without a usable transaction ID stops retries with `ErrMaybeOrdered`.
+  The box keeps its estimated cost and `last_error` directs the operator to check Robot.
+- **Restarting Create.** The process holds a lease on the row (`create_lease_until`, renewed
+  every 10 s for a minute by the database's clock). A clean shutdown before the first order
+  POST hands the box over to start ordering. During a POST the process waits for Robot's answer.
+  Shutdown between unsuccessful attempts ends provisioning so a restart cannot reset the limit.
+  If the process dies with an order in progress and no recorded ID, the lease expires and the
+  next process fails the box with `ErrMaybeOrdered`. With a recorded `provider_order_id`, the
+  next reconcile claims the row (`create_token`, `create_resumes`) and waits for that order.
+  If the server was already delivered, it boots a fresh Rescue and installs again because the
+  LUKS passphrase and the first host key died with the process. The 45 minutes count from approval,
+  resumes included.
 - `DEVBOXES_ROBOT_TEST_ORDERS=1` sends `test=true` with the order and stops there (`ErrTestOrder`).
 - **Wipe** first asks the box itself to destroy its LUKS header (`LiveHeaderWipe`, wired to
   `Reconciler.HostHeaderWipe`): it queues `devbox_header_wipe` for the box's host, which the host
