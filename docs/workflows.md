@@ -3627,7 +3627,9 @@ The host reads that history from its own copy, `history.git` in its release dire
 only what the branch added since. A delivered train stays
 under verification during deployment and the watch. Observation gaps restart the watch.
 A failure stops the queue until the owner reviews the release. A successful watch closes the train and
-releases the lease.
+releases the lease. A container train closes at its push instead. For the server's own repository
+its `healthy_at` is set by the first server that leads with its commit or a later landing
+(`NoteLiveTrains`); for one deployed elsewhere it stays empty.
 
 Ordinary landings (Approved changes and holds; Land service) and releases of one repository go **one
 after the other, in the order they asked**, so that none moves the branch under another's checks. One

@@ -234,5 +234,8 @@ func (e *Engine) RunLandingPlaces(ctx context.Context) {
 		if err := e.ReconcileLandingPlaces(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("workflow landing places: %v", err)
 		}
+		if err := e.NoteLiveTrains(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("workflow live trains: %v", err)
+		}
 	}
 }

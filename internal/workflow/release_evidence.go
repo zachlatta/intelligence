@@ -247,6 +247,25 @@ func (t releaseTrain) noteHealth(ctx context.Context, tx pgx.Tx, v trainSample, 
 	return err
 }
 
+// noteLiveTrainsFor bounds for how long after its push a container train's deployment is waited for.
+const noteLiveTrainsFor = 6 * time.Hour
+
+// NoteLiveTrains records since when a container train's commit runs, healthy, in deployment. Such a train
+// closes at its push, so the release service does not watch it. For the server's own repository this server
+// is the proof: it leads, so it is up with its database, and its version is the train's last commit or one
+// that landed after it. A repository deployed elsewhere keeps no time.
+func (e *Engine) NoteLiveTrains(ctx context.Context) error {
+	if !commitRe.MatchString(e.Version) {
+		return nil
+	}
+	now := e.Now()
+	_, err := e.p.Exec(ctx, `UPDATE repo_merge_trains t SET healthy_at=$2::timestamptz
+ WHERE t.runtime='container' AND t.release_phase='closed' AND t.healthy_at IS NULL AND t.ended_at>$3::timestamptz AND t.release_build->'Rules'->>'Health'=$4
+ AND (t.tip_sha=$1 OR EXISTS(SELECT 1 FROM repo_land_requests q WHERE q.account_id=t.account_id AND q.repo=t.repo AND q.landed_sha=$1
+  AND q.status='landed' AND q.finished_at>t.ended_at))`, e.Version, now, now.Add(-noteLiveTrainsFor), runner.SelfDeployURL)
+	return err
+}
+
 // reviewsStand reads each needed second review of t again, with its members' rows locked. A review locks
 // its run's row too, so none can change between this and the end of tx: a pass taken back after the
 // evidence was collected stops the push.
