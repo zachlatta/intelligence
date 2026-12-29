@@ -98,6 +98,7 @@ type ContainerTrainItemResult struct {
 	ConflictWith  []string        `json:"conflictWith,omitempty"`
 	Migrations    []MigrationMove `json:"migrations,omitempty"`
 	Why           string          `json:"why,omitempty"`
+	SoloWhy       string          `json:"soloWhy,omitempty"` // applied: why the train is its own
 }
 
 // ContainerTrainResult is the result returned by Manager.Train and run_container_train.

@@ -1066,10 +1066,12 @@ func containerTrainChecks(ctx context.Context, env []string, repo string, r Rele
 	addPolicy("preflight", r.Preflight)
 
 	policy := migrationPolicy{roots: r.Migrations, schema: r.Schema, orderName: r.MigrationOrder, live: t.Base}
-	if why, _, err := policy.screen(ctx, env, repo, t.Base, t.Tip, files, true); err != nil {
+	if why, alone, err := policy.screen(ctx, env, repo, t.Base, t.Tip, files, true); err != nil {
 		return nil, err
 	} else if why != "" {
 		return nil, fmt.Errorf("%w: %s", ErrTrainMismatch, why)
+	} else if alone != "" && len(t.Items) != 1 {
+		return nil, fmt.Errorf("%w: a change with this migration goes alone: %s", ErrTrainMismatch, alone)
 	}
 	if len(r.Migrations) > 0 && policy.sensitive(files) {
 		if len(t.Items) != 1 {
@@ -1148,6 +1150,7 @@ func buildTrainItemResults(items []ContainerTrainItem, plan PlanResult) []Contai
 			r.Commits = o.Commits
 			r.Migrations = o.Migrations
 			r.Why = o.Why
+			r.SoloWhy = o.SoloWhy
 			byRun[o.RunID] = r
 		}
 	}

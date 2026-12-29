@@ -500,8 +500,9 @@ func TestReleaseRebuildAndSchema(t *testing.T) {
 	g.items = nil
 	g.signed("migration", map[string]string{"schema/20260101T0001_second.sql": "ALTER TABLE first DROP COLUMN id;"})
 	b, err = h.Assemble(t.Context(), g.items)
-	if err != nil || len(b.Out) != 1 || b.Out[0].State != PlanSchema || b.Train.Tip != "" {
-		t.Fatalf("unsafe migration: %+v %v", b, err)
+	if err != nil || len(b.Train.Items) != 1 || !strings.Contains(b.Train.SoloWhy, "DROP COLUMN") ||
+		!slices.ContainsFunc(b.Checks, func(c GateCheck) bool { return c.Name == "compatibility" }) {
+		t.Fatalf("a migration it cannot judge: %+v %v", b, err)
 	}
 	g.items = nil
 	g.signed("migration", map[string]string{"schema/20260101T0002_third.sql": "CREATE TABLE third (id int);"})

@@ -83,11 +83,19 @@ func TestReleaseMigrationInventory(t *testing.T) {
 	g.items = nil
 	g.signed("pending", map[string]string{"schema/20260103T0001_pending.sql": replace})
 	g.signed("another", map[string]string{"schema/20260103T0002_another.sql": "CREATE OR REPLACE VIEW totals AS SELECT 5 AS amount;"})
-	check("replaced (totals)")
+	alone := func() {
+		t.Helper()
+		b, err := h.Assemble(t.Context(), g.items)
+		if err != nil || len(b.Train.Items) != 1 || len(b.Out) != 0 || !strings.Contains(b.Train.SoloWhy, "replaced (totals)") ||
+			!slices.ContainsFunc(b.Checks, func(c GateCheck) bool { return c.Name == "compatibility" }) {
+			t.Fatalf("a migration it cannot judge: %+v %v", b, err)
+		}
+	}
+	alone()
 	g.items = nil
 	g.signed("stale", map[string]string{"schema/20260105T0000_stale.sql": replace})
 	g.moveMain("newer view", map[string]string{"schema/20260104T0000_main.sql": "CREATE OR REPLACE VIEW totals AS SELECT 4 AS amount;"})
-	check("replaced (totals)")
+	alone()
 	g.items = nil
 	g.signed("oversized", map[string]string{"schema/20260106T0000_large.sql": strings.Repeat(" ", maxSQLBlob+1)})
 	check("byte limit")

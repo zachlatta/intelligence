@@ -256,7 +256,8 @@ func TestPlanOrdersMigrationsAfterMainsNewest(t *testing.T) {
 // repo is the host's own copy of the repository.
 func (g *planRig) repo() string { return queueRepoDir(g.dir, g.remote) }
 
-func TestPlanLeavesOutAMigrationTheLiveVersionCannotRunOn(t *testing.T) {
+// What the screen cannot judge goes alone, in its place, and says why. What cannot be right stays out.
+func TestPlanIsolatesAMigrationItCannotJudge(t *testing.T) {
 	t.Parallel()
 	const dir = "internal/db/migrations/"
 	g := newPlanRig(t, nil)
@@ -265,12 +266,12 @@ func TestPlanLeavesOutAMigrationTheLiveVersionCannotRunOn(t *testing.T) {
 	g.signed("three", map[string]string{dir + "20260102T0002_empty.sql": "DELETE FROM first;\n"})
 	g.signed("four", map[string]string{dir + "20260101T0000_first.sql": "CREATE TABLE first (id bigint);\n"})
 	res := g.plan(nil)
-	wantCars(t, res, 0, 2)
-	wantCars(t, res, 1, 3)
-	if out := outcome(t, res, 1); out.State != PlanSchema || !strings.Contains(out.Why, "DROP COLUMN") {
+	wantCars(t, res, 0, 1)
+	wantCars(t, res, 1, 2)
+	if out := outcome(t, res, 1); !strings.Contains(out.SoloWhy, "cannot be sure to run") || !strings.Contains(out.SoloWhy, "DROP COLUMN") {
 		t.Fatalf("a dropped column: %+v", out)
 	}
-	if out := outcome(t, res, 3); !strings.Contains(out.SoloWhy, "DELETE") {
+	if out := outcome(t, res, 3); out.State != PlanLater || !strings.Contains(out.SoloWhy, "DELETE") {
 		t.Fatalf("a change that deletes rows is not alone: %+v", out)
 	}
 	if out := outcome(t, res, 4); out.State != PlanSchema {
@@ -278,17 +279,18 @@ func TestPlanLeavesOutAMigrationTheLiveVersionCannotRunOn(t *testing.T) {
 	}
 }
 
-// TestPlanRefusesAFunctionTheLiveVersionCalls: a new function goes in a train only when nothing on main
+// TestPlanIsolatesAFunctionTheLiveVersionCalls: a new function goes in a train with others only when nothing on main
 // names it. A constant-returning overload of a function main calls could answer main's calls.
-func TestPlanRefusesAFunctionTheLiveVersionCalls(t *testing.T) {
+func TestPlanIsolatesAFunctionTheLiveVersionCalls(t *testing.T) {
 	t.Parallel()
 	const dir = "internal/db/migrations/"
 	g := newPlanRig(t, map[string]string{"store.go": "// SELECT Garden_Total($1)\n"})
 	g.signed("one", map[string]string{dir + "20260102T0000_total.sql": "CREATE FUNCTION garden_total(text) RETURNS int LANGUAGE SQL AS $$SELECT 1$$;\n"})
 	g.signed("two", map[string]string{dir + "20260102T0001_fresh.sql": "CREATE FUNCTION fresh_beds() RETURNS int LANGUAGE SQL AS $$SELECT 1$$;\n"})
 	res := g.plan(nil)
-	wantCars(t, res, 0, 2)
-	if out := outcome(t, res, 1); out.State != PlanSchema || !strings.Contains(out.Why, "garden_total") {
+	wantCars(t, res, 0, 1)
+	wantCars(t, res, 1, 2)
+	if out := outcome(t, res, 1); !strings.Contains(out.SoloWhy, "garden_total") {
 		t.Fatalf("an overload of a function main calls: %+v", out)
 	}
 }
@@ -301,13 +303,14 @@ func TestScreenLooksForADroppedFunction(t *testing.T) {
 	g := newPlanRig(t, map[string]string{"store.go": "// SELECT garden_total($1)\n"})
 	for _, name := range []string{"garden_total", "fresh_beds"} {
 		g.signed(name, map[string]string{
-			dir + "20260102T0000_" + name + ".sql": "CREATE FUNCTION " + name + "(text) RETURNS int LANGUAGE SQL AS $$SELECT 1$$;\n",
-			dir + "20260102T0001_" + name + ".sql": "DROP FUNCTION " + name + "(text);\n",
+			dir + "20260102T0000_make_" + name + ".sql": "CREATE FUNCTION " + name + "(text) RETURNS int LANGUAGE SQL AS $$SELECT 1$$;\n",
+			dir + "20260102T0001_drop_" + name + ".sql": "DROP FUNCTION " + name + "(text);\n",
 		})
 	}
 	res := g.plan(nil)
-	wantCars(t, res, 0, 2)
-	if out := outcome(t, res, 1); out.State != PlanSchema || !strings.Contains(out.Why, "garden_total") {
+	wantCars(t, res, 0, 1)
+	wantCars(t, res, 1, 2)
+	if out := outcome(t, res, 1); !strings.Contains(out.SoloWhy, "garden_total") {
 		t.Fatalf("a function that main calls, made and dropped: %+v", out)
 	}
 }
@@ -333,8 +336,8 @@ func TestScreenNeedsTheWholeTree(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		breaks, _, err := policy.screen(t.Context(), g.env(), work, base, head, []string{file}, false)
-		return breaks, err
+		_, alone, err := policy.screen(t.Context(), g.env(), work, base, head, []string{file}, false)
+		return alone, err
 	}
 	const call = "// SELECT garden_total($1)\n"
 	if breaks, err := screen(call, true); err == nil {
@@ -355,10 +358,10 @@ func TestPlanTellsAHostErrorFromAVerdict(t *testing.T) {
 	t.Parallel()
 	const dir = "internal/db/migrations/"
 	g := newPlanRig(t, nil)
-	g.signed("one", map[string]string{dir + "20260102T0000_drop.sql": "ALTER TABLE first DROP COLUMN id;\n"})
+	g.signed("one", map[string]string{dir + "20260101T0000_first.sql": "CREATE TABLE first (id bigint);\n"})
 	res := g.plan(nil)
 	if out := outcome(t, res, 1); out.State != PlanSchema {
-		t.Fatalf("a dropped column: %+v", out)
+		t.Fatalf("an edited migration: %+v", out)
 	}
 	for _, s := range res.Steps {
 		if s.Kind == "commits" && (!s.OK || !strings.HasPrefix(s.Detail, "1 of 1 signed changes came whole")) {
@@ -495,7 +498,7 @@ func TestThisQueuesMigrationOnlyAdds(t *testing.T) {
 	}
 }
 
-func TestPlanLeavesOutADropThatHides(t *testing.T) {
+func TestPlanIsolatesADropThatHides(t *testing.T) {
 	t.Parallel()
 	const dir = "internal/db/migrations/"
 	g := newPlanRig(t, nil)
@@ -504,11 +507,15 @@ func TestPlanLeavesOutADropThatHides(t *testing.T) {
 	g.signed("three", map[string]string{dir + "20260102T0002_drop.sql": "DROP TABLE first;\n", dir + "20260102T0003_again.sql": "CREATE TABLE first (id int);\n"})
 	g.signed("four", map[string]string{dir + "20260102T0004_adds.sql": "CREATE TABLE second (id int);\n"})
 	res := g.plan(nil)
-	wantCars(t, res, 0, 4)
+	wantCars(t, res, 0, 1)
+	wantCars(t, res, 1, 2)
 	for i := range 3 {
-		if out := outcome(t, res, i+1); out.State != PlanSchema {
+		if out := outcome(t, res, i+1); !strings.Contains(out.SoloWhy, "cannot be sure to run") {
 			t.Errorf("change %d: %+v", i+1, out)
 		}
+	}
+	if out := outcome(t, res, 4); out.State != PlanLater || out.SoloWhy != "" {
+		t.Errorf("a plain addition: %+v", out)
 	}
 }
 

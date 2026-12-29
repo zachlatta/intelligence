@@ -65,7 +65,7 @@ func MigrationProblems(src string) (breaks, keeps string) {
 }
 
 func migrationProblems(files []string) (breaks, keeps string) {
-	breaks, keeps, functions := readMigrations(files)
+	breaks, keeps, functions, _ := readMigrations(files)
 	if breaks == "" && len(functions) > 0 {
 		breaks = "a new function the live version may call (" + displaySQLName(functions[0]) + ")"
 	}
@@ -74,21 +74,22 @@ func migrationProblems(files []string) (breaks, keeps string) {
 
 // readMigrations is migrationProblems without the function rule: it also returns every function the
 // migrations make, for the caller to look for in the live version's tree. One that a later migration drops
-// counts too: each file commits by itself, so the function is there in between.
-func readMigrations(files []string) (breaks, keeps string, functions []string) {
+// counts too: each file commits by itself, so the function is there in between. read is false when breaks says
+// why it could not read them at all.
+func readMigrations(files []string) (breaks, keeps string, functions []string, read bool) {
 	var budget sqlBudget
 	var statements [][]sqlToken
 	remaining := maxSQLChange
 	for _, src := range files {
 		if len(src) > min(remaining, maxSQLBlob) {
-			return errSQLBytes.Error(), "", nil
+			return errSQLBytes.Error(), "", nil, false
 		}
 		remaining -= len(src)
 		// Each file must lex independently. Comments, strings and incomplete
 		// statements cannot continue into the next migration.
 		stmts, err := budget.statementsIn(src)
 		if err != nil {
-			return err.Error(), "", nil
+			return err.Error(), "", nil, false
 		}
 		statements = append(statements, stmts...)
 	}
@@ -117,7 +118,7 @@ func readMigrations(files []string) (breaks, keeps string, functions []string) {
 		add(&breaks, b)
 		add(&keeps, k)
 	}
-	return breaks, keeps, slices.Sorted(maps.Keys(r.calls))
+	return breaks, keeps, slices.Sorted(maps.Keys(r.calls)), true
 }
 
 // catalogName says whether a name in s may be a system catalog's. Postgres searches pg_catalog

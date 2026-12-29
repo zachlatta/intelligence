@@ -59,7 +59,7 @@ func TestMigrationObjectIdentity(t *testing.T) {
 		"CREATE FUNCTION f(text) RETURNS int LANGUAGE SQL AS $$SELECT 1$$; DROP PROCEDURE f(text)",
 		"CREATE TABLE " + strings.Repeat("x", 64) + "(id int)",
 	} {
-		if why, _, _ := readMigrations([]string{sql}); why == "" {
+		if why, _, _, _ := readMigrations([]string{sql}); why == "" {
 			t.Errorf("accepted %s", sql)
 		}
 	}
@@ -67,7 +67,7 @@ func TestMigrationObjectIdentity(t *testing.T) {
 		"CREATE TABLE TÖtals(id int); DROP TABLE \"tÖtals\"",
 		"CREATE FUNCTION f(text) RETURNS int LANGUAGE SQL AS $$SELECT 1$$; DROP FUNCTION f(text)",
 	} {
-		if why, _, _ := readMigrations([]string{sql}); why != "" {
+		if why, _, _, _ := readMigrations([]string{sql}); why != "" {
 			t.Errorf("%s: %s", sql, why)
 		}
 	}

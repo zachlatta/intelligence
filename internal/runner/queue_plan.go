@@ -43,7 +43,7 @@ const (
 	PlanChanged   = "changed"   // rebased, it is not the signed change
 	PlanEdited    = "edited"    // the commits that came are not the signed ones
 	PlanNoCommits = "no_bundle" // its commits did not come, or not whole
-	PlanSchema    = "schema"    // main's live version cannot run on its migrations
+	PlanSchema    = "schema"    // its migrations are out of order or place, or cannot be read
 	PlanOnMain    = "on_main"   // main has all of it
 	PlanReview    = "review"    // main moved under it so that its review runs again before it lands (PlanOptions.reviewFirst)
 )
@@ -544,12 +544,12 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 	}
 	// Bound expanded migrations before asking Git for the signed patch.
 	policy := migrationPolicy{roots: p.o.migrations, schema: p.o.schema, orderName: p.o.migrationOrder, live: p.base}
-	breaks, keeps, err := policy.screen(ctx, p.env, p.repo, w.base, it.Sha, w.files, false)
+	refuse, alone, err := policy.screen(ctx, p.env, p.repo, w.base, it.Sha, w.files, false)
 	if err != nil {
 		return w, nil, err
 	}
-	if breaks != "" {
-		return out(PlanSchema, "%s", breaks)
+	if refuse != "" {
+		return out(PlanSchema, "%s", refuse)
 	}
 	if len(it.Patch) > 0 {
 		signedOn := it.Base
@@ -587,12 +587,12 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 	switch paths := p.cfg.soloWhy(w.files); {
 	case it.SoloWhy != "":
 		w.solo = "its owner asked: " + it.SoloWhy
+	case alone != "":
+		w.solo = alone
 	case len(p.o.migrations) > 0 && policy.sensitive(w.files):
 		w.solo = "schema compatibility check"
 	case paths != "":
 		w.solo = paths
-	default:
-		w.solo = keeps
 	}
 	return w, nil, nil
 }
@@ -775,7 +775,7 @@ func (p *planner) couple(ctx context.Context, onto string, w waiting) (PlanOutco
 		}
 	}
 	o.Tip = r.Head
-	if len(policy.roots) == 0 {
+	if policy.renames() {
 		if o.Tip, o.Migrations, err = orderMigrations(ctx, p.env, p.work, onto, r.Head, p.o.Now()); err != nil {
 			return o, err
 		}
@@ -786,12 +786,14 @@ func (p *planner) couple(ctx context.Context, onto string, w waiting) (PlanOutco
 			return o, err
 		}
 	}
-	if why, _, err := policy.screen(ctx, p.env, p.repo, onto, o.Tip, rebased, true); err != nil {
+	if why, alone, err := policy.screen(ctx, p.env, p.repo, onto, o.Tip, rebased, true); err != nil {
 		return o, err
 	} else if why != "" {
 		return refuse(PlanSchema, why)
+	} else if alone != "" && w.solo == "" {
+		return refuse(PlanSchema, "on the base branch as it is now it needs a train of its own: "+alone)
 	}
-	c, err := CheckLand(ctx, p.env, p.repo, LandQuery{exactNames: len(policy.roots) > 0, Approved: w.Sha, Head: o.Tip, Base: onto, ReviewedOn: w.ReviewedOn, Repo: path.Base(strings.TrimSuffix(strings.TrimRight(p.q.Remote, "/"), ".git"))})
+	c, err := CheckLand(ctx, p.env, p.repo, LandQuery{exactNames: !policy.renames(), Approved: w.Sha, Head: o.Tip, Base: onto, ReviewedOn: w.ReviewedOn, Repo: path.Base(strings.TrimSuffix(strings.TrimRight(p.q.Remote, "/"), ".git"))})
 	if err != nil {
 		return o, err
 	}

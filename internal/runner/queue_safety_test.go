@@ -92,42 +92,23 @@ func TestQueueSoloCoverage(t *testing.T) {
 	}
 }
 
-// Git can merge distinct migration files cleanly even when the later
-// CREATE OR REPLACE VIEW silently discards the earlier view definition.
-func TestPlanExcludesCompetingViewReplacements(t *testing.T) {
+// Git can merge distinct migration files cleanly even when the later CREATE OR REPLACE VIEW silently discards the
+// earlier view definition. So no two of them share a train: the later one is compared, and checked, on a branch
+// that has the earlier one, as in an ordinary landing.
+func TestPlanIsolatesCompetingViewReplacements(t *testing.T) {
 	t.Parallel()
 	const dir = "internal/db/migrations/"
-	initial := map[string]string{dir + "20260102T0000_totals.sql": "CREATE VIEW totals AS SELECT 1 AS amount;\n"}
-	first := map[string]string{dir + "20260103T0000_adjust.sql": "CREATE OR REPLACE VIEW totals AS SELECT 2 AS amount;\n"}
-	second := map[string]string{dir + "20260104T0000_revise.sql": "CREATE OR REPLACE VIEW totals AS SELECT 3 AS amount;\n"}
-	check := func(t *testing.T, g *planRig) {
-		t.Helper()
-		res := g.plan(nil)
-		if len(res.Trains) != 0 {
-			t.Fatalf("a view replacement entered a train: %+v", res.Trains)
-		}
-		for i := range g.items {
-			out := outcome(t, res, i+1)
-			if out.State != PlanSchema || !strings.Contains(out.Why, "replaced (totals)") {
-				t.Fatalf("expected schema exclusion for replacing totals: %+v", out)
-			}
+	g := newPlanRig(t, map[string]string{dir + "20260102T0000_totals.sql": "CREATE VIEW totals AS SELECT 1 AS amount;\n"})
+	g.signed("adjust", map[string]string{dir + "20260103T0000_adjust.sql": "CREATE OR REPLACE VIEW totals AS SELECT 2 AS amount;\n"})
+	g.signed("revise", map[string]string{dir + "20260104T0000_revise.sql": "CREATE OR REPLACE VIEW totals AS SELECT 3 AS amount;\n"})
+	res := g.plan(nil)
+	wantCars(t, res, 0, 1)
+	wantCars(t, res, 1, 2)
+	for i := range g.items {
+		if out := outcome(t, res, i+1); !strings.Contains(out.SoloWhy, "replaced (totals)") {
+			t.Fatalf("change %d does not say why it is alone: %+v", i+1, out)
 		}
 	}
-	t.Run("two waiting changes replacing the same view cannot share a train", func(t *testing.T) {
-		g := newPlanRig(t, initial)
-		g.signed("adjust", first)
-		g.signed("revise", second)
-		check(t, g)
-	})
-	t.Run("a change based on an older view cannot overwrite the newer view on main", func(t *testing.T) {
-		g := newPlanRig(t, initial)
-		change := g.signed("revise", second)
-		g.moveMain("adjust", first)
-		if change.Base == g.remoteMain() {
-			t.Fatal("expected main to advance past the signed base")
-		}
-		check(t, g)
-	})
 }
 
 func TestQueueEscapeContinuation(t *testing.T) {

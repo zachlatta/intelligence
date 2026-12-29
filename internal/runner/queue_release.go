@@ -349,7 +349,7 @@ func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, [
 	}
 	add("preflight", r.Preflight)
 	policy := migrationPolicy{roots: r.Migrations, schema: r.Schema, orderName: r.MigrationOrder, live: t.Base}
-	if why, _, err := policy.screen(ctx, h.env(), h.repo(), t.Base, t.Tip, files, true); err != nil {
+	if why, _, err := policy.screen(ctx, h.env(), h.repo(), t.Base, t.Tip, files, true); err != nil { // alone: below
 		return nil, nil, err
 	} else if why != "" {
 		return nil, nil, fmt.Errorf("%w: %s", ErrTrainMismatch, why)

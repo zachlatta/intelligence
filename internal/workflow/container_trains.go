@@ -885,6 +885,12 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 		for _, it := range req.Items {
 			itemByRun[it.RunID] = it
 		}
+		soloWhy := "" // what the plan found in the commits themselves, such as a migration it cannot judge
+		if len(appliedRuns) == 1 {
+			for id := range appliedRuns {
+				soloWhy = itemByRun[id].SoloWhy
+			}
+		}
 		buildItems := make([]runner.PlanOutcome, 0, len(appliedRuns))
 		for _, q := range requests {
 			if !appliedRuns[q.RunID] {
@@ -932,9 +938,9 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 		}
 		if _, err := tx.Exec(ctx, `UPDATE repo_merge_trains
 			SET release_phase = 'pushing', base_sha = $2, tip_sha = $3, release_lease = $4::uuid,
-			    release_until = $5, release_build = $6, why = 'push lease granted'
+			    release_until = $5, release_build = $6, why = 'push lease granted', solo_why = coalesce(nullif(solo_why, ''), $7)
 			WHERE id = $1::uuid`,
-			trainID, req.Base, req.Tip, leaseID, leaseExpires, build); err != nil {
+			trainID, req.Base, req.Tip, leaseID, leaseExpires, build, soloWhy); err != nil {
 			return err
 		}
 		return e.auditRelease(ctx, tx, k, "merge_queue.push_grant", map[string]any{

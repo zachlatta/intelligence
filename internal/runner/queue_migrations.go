@@ -34,6 +34,12 @@ func (p migrationPolicy) root(file string) string {
 	return ""
 }
 
+// renames says whether a migration that a newer one on the base branch overtook gets a later name, as an ordinary
+// land gives it (renameOvertaken): in the built-in directory, whose names a change is compared without.
+func (p migrationPolicy) renames() bool {
+	return len(p.roots) == 0 || len(p.roots) == 1 && p.roots[0] == migrationsDir && p.orderName == "timestamp-legacy"
+}
+
 func (p migrationPolicy) migration(file string) bool {
 	if p.root(file) != "" {
 		return true
@@ -114,13 +120,18 @@ func (p migrationPolicy) order(root string, before, changes []string, assembled 
 		}
 		newest = max(newest, f)
 	}
-	if (assembled || len(p.roots) != 0) && changes[0] <= newest {
+	if (assembled || !p.renames()) && changes[0] <= newest {
 		return "migration precedes an applied version"
 	}
 	return ""
 }
 
-func (p migrationPolicy) screen(ctx context.Context, env []string, repo, base, head string, files []string, assembled bool) (breaks, keeps string, err error) {
+// screen reads the migrations of base..head, of the changed files. refuse is why the change goes in no train: they
+// are out of order or place, touch one that ran, or cannot be read. alone is why it has a train to itself: it cannot
+// tell that the live version runs on them, or taking the change back does not bring back what they remove. The
+// sign-off is for this very SQL, and an ordinary land asks no more than that and the checks, which a train runs too,
+// the base's compatibility check first (containerTrainChecks).
+func (p migrationPolicy) screen(ctx context.Context, env []string, repo, base, head string, files []string, assembled bool) (refuse, alone string, err error) {
 	changes, err := p.inventory(files)
 	if err != nil {
 		return err.Error(), "", nil
@@ -159,19 +170,23 @@ func (p migrationPolicy) screen(ctx context.Context, env []string, repo, base, h
 		remaining -= len(body)
 		sources = append(sources, body)
 	}
-	breaks, keeps, functions := readMigrations(sources)
+	breaks, keeps, functions, read := readMigrations(sources)
+	if !read {
+		return sqlDiagnostic("its migrations cannot be read: " + breaks), "", nil
+	}
 	if breaks == "" {
 		if breaks, err = p.liveCalls(ctx, env, repo, base, functions); err != nil {
 			return "", "", err
 		}
 	}
+	var why []string
 	if breaks != "" {
-		breaks = sqlDiagnostic("the live version cannot be sure to run on its migration: " + breaks)
+		why = append(why, "the live version cannot be sure to run on its migration: "+breaks)
 	}
 	if keeps != "" {
-		keeps = sqlDiagnostic("taking its code back does not bring back the rows its migration removes (" + keeps + ")")
+		why = append(why, "taking its code back does not bring back the rows its migration removes ("+keeps+")")
 	}
-	return breaks, keeps, nil
+	return "", sqlDiagnostic(strings.Join(why, "; ")), nil
 }
 
 var errSQLBytes = errors.New("expanded SQL byte limit exceeded")
