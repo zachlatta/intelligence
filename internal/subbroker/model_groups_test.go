@@ -147,6 +147,105 @@ func (f *fixture) joinGroups(t *testing.T) {
 	}
 }
 
+func (f *fixture) saveGroup(t *testing.T, g workflow.ModelGroup, members ...workflow.ModelMember) workflow.ModelGroup {
+	t.Helper()
+	g.Members = members
+	saved, err := workflow.NewEngine(f.d.Owner, time.Now).SaveModelGroup(t.Context(), f.acct, g.ID, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return saved
+}
+
+func TestGroupLoginDisabledBeforeUsage(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.groupHost(t)
+	f.groupReading(t, claudeA)
+	f.groupReading(t, claudeB, "7d")
+	template := workflow.ModelMember{Provider: Claude, Model: "alpha", Login: claudeB, LongWindow: "7d", Enabled: true}
+	off := template
+	off.Login, off.Enabled = claudeA, false
+	other := template
+	other.Model = "beta"
+	g := f.saveGroup(t, workflow.ModelGroup{Name: "Sample"}, template, off, other)
+	if g.Members[1].LongWindow != "" {
+		t.Fatal("unmetered member should have no window")
+	}
+	f.groupReading(t, claudeA, "7d")
+	f.joinGroups(t)
+	f.checkGroups(t, `SELECT string_agg(model||':'||enabled||':'||long_window,',' ORDER BY position)
+		FROM model_group_members WHERE login='first@example.com'`, "alpha:false:,beta:true:7d")
+}
+
+func TestGroupLoginOwnerRemovalBeforeFirstTick(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.groupHost(t)
+	f.groupReading(t, claudeA, "7d")
+	f.groupReading(t, claudeB, "7d")
+	template := workflow.ModelMember{Provider: Claude, Model: "alpha", Login: claudeB, LongWindow: "7d", Enabled: true}
+	member := template
+	member.Login = claudeA
+	other := template
+	other.Model = "beta"
+	g := f.saveGroup(t, workflow.ModelGroup{Name: "Sample"}, template, member, other)
+	f.saveGroup(t, g, template, other)
+	f.joinGroups(t)
+	f.checkGroups(t, "SELECT count(*)::text FROM model_group_members WHERE login='first@example.com'", "0")
+	var id string
+	if err := f.reader.QueryRow(t.Context(), "SELECT id::text FROM broker_provider_logins WHERE provider='claude'").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.broker.Remove(t.Context(), f.acct, id); err != nil {
+		t.Fatal(err)
+	}
+	f.enroll(t, Claude, claudeA, claudeFile("claude-a-refresh-0", f.start.Add(8*time.Hour), f.start.Add(29*24*time.Hour)))
+	f.joinGroups(t)
+	f.checkGroups(t, "SELECT count(*)::text FROM model_group_members WHERE login='first@example.com'", "2")
+}
+
+func TestGroupLoginOwnerRemovalWithPendingPool(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.groupHost(t)
+	f.groupReading(t, claudeA, "7d")
+	f.groupReading(t, claudeB, "7d", "extra/7d")
+	template := workflow.ModelMember{Provider: Claude, Model: "alpha", Login: claudeB, LongWindow: "7d", Enabled: true}
+	extra := template
+	extra.LongWindow = "extra/7d"
+	g := f.saveGroup(t, workflow.ModelGroup{Name: "Edited"}, template, extra)
+	f.saveGroup(t, workflow.ModelGroup{Name: "Untouched"}, template, extra)
+	f.joinGroups(t)
+	f.checkGroups(t, "SELECT count(*)::text FROM model_group_members WHERE login='first@example.com'", "2")
+	g.Revision++ // First pool joined.
+	f.saveGroup(t, g, template, extra)
+	f.groupReading(t, claudeA, "extra/7d")
+	f.joinGroups(t)
+	f.checkGroups(t, `SELECT string_agg(g.name||':'||m.long_window,',' ORDER BY g.name,m.position)
+		FROM model_group_members m JOIN model_groups g ON g.id=m.group_id WHERE login='first@example.com'`,
+		"Untouched:7d,Untouched:extra/7d")
+}
+
+func TestGroupLoginOwnerChangesWindowBeforeFirstTick(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.groupHost(t)
+	f.groupReading(t, claudeA, "7d", "extra/7d")
+	f.groupReading(t, claudeB, "7d")
+	template := workflow.ModelMember{Provider: Claude, Model: "alpha", Login: claudeB, LongWindow: "7d", Enabled: true}
+	member := template
+	member.Login = claudeA
+	other := template
+	other.Model = "beta"
+	g := f.saveGroup(t, workflow.ModelGroup{Name: "Sample"}, template, member, other)
+	member.LongWindow = "extra/7d"
+	f.saveGroup(t, g, template, member, other)
+	f.joinGroups(t)
+	f.checkGroups(t, `SELECT string_agg(model||':'||long_window,',' ORDER BY position)
+		FROM model_group_members WHERE login='first@example.com'`, "alpha:extra/7d,beta:7d")
+}
+
 func TestGroupLoginFirstUsageAndOwnerChoices(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)

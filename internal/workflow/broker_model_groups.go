@@ -10,11 +10,20 @@ import (
 	"github.com/zachlatta/intelligence/internal/audit"
 )
 
+// LockModelGroups takes the account and allocation locks before any broker
+// login row. Group edits, automatic joins and removal all use this order.
+func LockModelGroups(ctx context.Context, tx pgx.Tx, account int64) error {
+	if err := lockWorkflowAccount(ctx, tx, account); err != nil {
+		return err
+	}
+	return lockModels(ctx, tx, account)
+}
+
 // JoinBrokerModelGroups runs at broker startup and on each tick. Both host
 // reports and gateway headers feed usage_current. Never put group locks or
 // failures on the path that records those readings.
 func JoinBrokerModelGroups(ctx context.Context, p *pgxpool.Pool) error {
-	rows, err := p.Query(ctx, `SELECT id::text FROM broker_provider_logins b
+	rows, err := p.Query(ctx, `SELECT account_id,id::text FROM broker_provider_logins b
 		WHERE enabled AND status='active' AND model_group_pending IS DISTINCT FROM '[]'::jsonb
 		AND EXISTS (SELECT 1 FROM usage_current u WHERE u.provider=b.provider AND u.account=b.login
 			AND u.window_seconds>0 AND (b.model_group_pending IS NULL OR
@@ -23,14 +32,18 @@ func JoinBrokerModelGroups(ctx context.Context, p *pgxpool.Pool) error {
 	if err != nil {
 		return err
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	type enrollment struct {
+		Account int64
+		ID      string
+	}
+	logins, err := pgx.CollectRows(rows, pgx.RowToStructByPos[enrollment])
 	if err != nil {
 		return err
 	}
 	var errs []error
-	for _, id := range ids {
+	for _, l := range logins {
 		if err := pgx.BeginFunc(ctx, p, func(tx pgx.Tx) error {
-			return joinBrokerLogin(ctx, tx, id)
+			return joinBrokerLogin(ctx, tx, l.Account, l.ID)
 		}); err != nil {
 			errs = append(errs, err)
 		}
@@ -47,26 +60,46 @@ type brokerChoice struct {
 	Window   string `json:"window"`
 }
 
-func joinBrokerLogin(ctx context.Context, tx pgx.Tx, id string) error {
-	var account int64
+// A removed login excludes the whole group. If it still has other members,
+// exclude only the removed choices. An unmetered choice covers every pool.
+func excludeRemovedBrokerChoices(ctx context.Context, tx pgx.Tx, account int64, before []ModelMember, g ModelGroup) error {
+	for _, old := range before {
+		sameLogin := func(m ModelMember) bool { return m.Provider == old.Provider && m.Login == old.Login }
+		if slices.ContainsFunc(g.Members, func(m ModelMember) bool {
+			return sameLogin(m) && m.Model == old.Model && m.Thinking == old.Thinking && m.LongWindow == old.LongWindow
+		}) {
+			continue
+		}
+		exclusion := brokerChoice{Group: g.ID}
+		if slices.ContainsFunc(g.Members, sameLogin) {
+			exclusion.Model, exclusion.Thinking, exclusion.Window = old.Model, old.Thinking, old.LongWindow
+		}
+		if _, err := tx.Exec(ctx, `UPDATE broker_provider_logins
+			SET model_group_exclusions = model_group_exclusions || $4::jsonb
+			WHERE account_id=$1 AND provider=$2 AND login=$3
+			AND model_group_pending IS DISTINCT FROM '[]'::jsonb
+			AND NOT model_group_exclusions @> $4::jsonb`, account, old.Provider, old.Login, []brokerChoice{exclusion}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func joinBrokerLogin(ctx context.Context, tx pgx.Tx, account int64, id string) error {
+	if err := LockModelGroups(ctx, tx, account); err != nil {
+		return err
+	}
 	var provider, login string
-	var pending []brokerChoice
-	err := tx.QueryRow(ctx, `SELECT account_id,provider,login,model_group_pending
-		FROM broker_provider_logins WHERE id=$1 AND enabled AND status='active'
-		AND model_group_pending IS DISTINCT FROM '[]'::jsonb FOR UPDATE`, id).Scan(&account, &provider, &login, &pending)
+	var pending, excluded []brokerChoice
+	err := tx.QueryRow(ctx, `SELECT provider,login,model_group_pending,model_group_exclusions
+		FROM broker_provider_logins WHERE id=$1 AND account_id=$2 AND enabled AND status='active'
+		AND model_group_pending IS DISTINCT FROM '[]'::jsonb FOR UPDATE`, id, account).Scan(&provider, &login, &pending, &excluded)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // removed, disabled or already handled by another server
 	}
 	if err != nil {
 		return err
 	}
-	if err := lockWorkflowAccount(ctx, tx, account); err != nil {
-		return err
-	}
-	if err := lockModels(ctx, tx, account); err != nil {
-		return err
-	}
-
 	// As in checkQuotaPool, only the longest observed window of each pool
 	// is usable. A member the owner already chose (even off) wins.
 	rows, err := tx.Query(ctx, `WITH windows AS (
@@ -79,6 +112,9 @@ func joinBrokerLogin(ctx context.Context, tx pgx.Tx, id string) error {
 		EXISTS(SELECT 1 FROM windows w WHERE w.window_id=m.long_window AND w.window_seconds>0 AND w.window_seconds=w.longest)
 	FROM model_group_members m JOIN model_groups g ON g.id=m.group_id
 	WHERE m.account_id=$1 AND g.deleted_at IS NULL AND m.provider=$2
+	AND NOT EXISTS (SELECT 1 FROM model_group_members off
+		WHERE off.group_id=m.group_id AND off.provider=m.provider AND off.login=$3
+		AND off.model=m.model AND off.thinking=m.thinking AND NOT off.enabled AND off.long_window='')
 	GROUP BY m.group_id,m.model,m.thinking,m.long_window
 	HAVING bool_or(m.enabled) AND NOT bool_or(m.login=$3)
 	ORDER BY m.group_id,max(m.position)`, account, provider, login)
@@ -102,6 +138,12 @@ func joinBrokerLogin(ctx context.Context, tx pgx.Tx, id string) error {
 	groups := map[string][]int{}
 	for _, m := range matches {
 		if pending != nil && !slices.Contains(pending, m.brokerChoice) {
+			continue
+		}
+		if slices.ContainsFunc(excluded, func(x brokerChoice) bool {
+			return x.Group == m.Group && (x.Model == "" || x.Model == m.Model && x.Thinking == m.Thinking &&
+				(x.Window == "" || x.Window == m.Window))
+		}) {
 			continue
 		}
 		if !m.ready {
@@ -138,15 +180,9 @@ func joinBrokerLogin(ctx context.Context, tx pgx.Tx, id string) error {
 	return err
 }
 
-// RemoveBrokerModelMembers runs in the transaction deleting the login.
+// RemoveBrokerModelMembers runs after LockModelGroups in the transaction deleting the login.
 // An empty group keeps its token and references, just like an empty editor save.
 func RemoveBrokerModelMembers(ctx context.Context, tx pgx.Tx, account int64, provider, login string) error {
-	if err := lockWorkflowAccount(ctx, tx, account); err != nil {
-		return err
-	}
-	if err := lockModels(ctx, tx, account); err != nil {
-		return err
-	}
 	rows, err := tx.Query(ctx, `DELETE FROM model_group_members m USING model_groups g
 		WHERE m.group_id=g.id AND g.deleted_at IS NULL AND m.account_id=$1
 			AND m.provider=$2 AND m.login=$3 RETURNING m.group_id::text`, account, provider, login)

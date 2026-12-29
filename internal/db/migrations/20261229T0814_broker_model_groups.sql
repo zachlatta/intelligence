@@ -1,7 +1,11 @@
 -- An enrollment is the lifetime of the row (signing in again replaces its
 -- grant in place). NULL awaits the first reading, [] is done. Between them
 -- are just the original group choices still waiting for their quota pool.
-ALTER TABLE broker_provider_logins ADD COLUMN model_group_pending jsonb;
+-- Owner removals can precede even the first reading. Keep them on this
+-- enrollment too, so deleting the login also clears its exclusions.
+ALTER TABLE broker_provider_logins
+    ADD COLUMN model_group_pending jsonb,
+    ADD COLUMN model_group_exclusions jsonb NOT NULL DEFAULT '[]';
 
 -- Leave any existing selection, including a disabled member, to its owner.
 UPDATE broker_provider_logins b SET model_group_pending = '[]'

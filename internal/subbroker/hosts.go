@@ -113,6 +113,9 @@ func (b *Broker) SetEnabled(ctx context.Context, account int64, id string, enabl
 // its files on its next sync. The provider's grant is not revoked: sign it out at the provider.
 func (b *Broker) Remove(ctx context.Context, account int64, id string) error {
 	return pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		if err := workflow.LockModelGroups(ctx, tx, account); err != nil {
+			return err
+		}
 		var provider, login string
 		var leases, refreshes int64 // they go with it
 		err := tx.QueryRow(ctx, `DELETE FROM broker_provider_logins l WHERE account_id = $1 AND id::text = $2 RETURNING provider, login,

@@ -71,10 +71,7 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 	}
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var before ModelGroup
-		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
-			return err
-		}
-		if err := lockModels(ctx, tx, account); err != nil {
+		if err := LockModelGroups(ctx, tx, account); err != nil {
 			return err
 		}
 		var duplicate bool
@@ -169,6 +166,9 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 		}
 		action, change := "model_group.create", modelGroupState(g)
 		if id != "" {
+			if err := excludeRemovedBrokerChoices(ctx, tx, account, before.Members, g); err != nil {
+				return err
+			}
 			action = "model_group.update"
 			change = map[string]any{"name": g.Name, "revision": g.Revision, "before": modelGroupState(before), "after": modelGroupState(g),
 				"changed_fields": audit.ChangedFields(modelGroupState(before), modelGroupState(g))}
