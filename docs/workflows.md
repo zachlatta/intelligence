@@ -1077,6 +1077,11 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   outcome becomes a `gate_attestations` row (`kind` check: `result` pass, fail, timeout, skipped or
   error, the command, exit code, duration, output tail and `rebase_of`); a host that could not run
   them gives one `runner` row of result error. A `gate_checks` run event sums them up.
+- **Waiting for them.** An orchestrator that has nothing left but the checks ends its turn, and does not
+  ask again meanwhile (`waitForChecks`). When they finish the server sends it a message
+  (`tellChecksDone`): at once if they failed, or if the gate's review has passed at that commit. While
+  the reviewer is still at work it is not told that they passed, as the verdict brings it back. A run
+  whose checks are queued or run is not taken for stalled.
 - **Surviving a host client restart.** `run_container_gate`, `run_container_land` and
   `run_container_verify` run detached in the container, in a process group of their own
   (`internal/runner/attempt.go`), with their pid, output, exit status and result in

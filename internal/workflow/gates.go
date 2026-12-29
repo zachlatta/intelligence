@@ -216,6 +216,38 @@ func (e *Engine) enteringGate(ctx context.Context, tx pgx.Tx, r run, to int) (st
 	return "\n\nThe mechanical checks have started at " + shortSha(head) + ".", nil
 }
 
+// waitForChecks is what an orchestrator does while a gate's checks run. Asking again every few minutes
+// makes it read its whole conversation again each time.
+const waitForChecks = "Do not run this move again meanwhile, set a timer or poll. Once this gate's review is in and only the checks are left, " +
+	"end your turn: Intelligence sends you a message when they finish, or as soon as they failed."
+
+// checksRunning is true of a run r whose gate's checks are queued or run on its host: it waits for tellChecksDone.
+const checksRunning = `EXISTS (SELECT 1 FROM commands g WHERE g.kind='run_container_gate' AND g.args->>'runId'=r.id::text AND g.status IN ('queued','sent','running'))`
+
+// tellChecksDone tells r's orchestrator that the checks of its gate step finished at sha, when that is what it waits
+// for: they failed, or the gate's review passed there. Otherwise the reviewer is still at work, whose verdict brings
+// the orchestrator back anyway.
+func (e *Engine) tellChecksDone(ctx context.Context, tx pgx.Tx, r run, step int, sha, verdict, results string) error {
+	if !serviceCanTell(r) || r.Step != step || step >= len(r.Def.Steps) || r.Def.Steps[step].Kind != KindGate {
+		return nil
+	}
+	next := "This gate's review passed there too: run intelligence workflow next --run " + r.ID + " now."
+	if verdict == "passed" {
+		var review string
+		err := tx.QueryRow(ctx, `SELECT coalesce((SELECT result FROM gate_attestations WHERE run_id = $1 AND step = $2 AND sha = $3 AND kind = 'review'
+			ORDER BY id DESC LIMIT 1), '')`, r.ID, step, sha).Scan(&review)
+		if err != nil || review != runner.GatePass {
+			return err
+		}
+	} else {
+		next = "Run intelligence workflow next --run " + r.ID + " to read what failed and what to do about it."
+	}
+	if err := e.wakeForService(ctx, tx, &r, "Resumed: the gate's checks finished."); err != nil {
+		return err
+	}
+	return e.sendInput(ctx, tx, r, "message", "The checks "+verdict, fmt.Sprintf("The mechanical checks at %s %s: %s. %s", shortSha(sha), verdict, results, next), nil)
+}
+
 // requireAttestations refuses leaving r's gate step (by m) unless its checks and review pass at its
 // current HEAD.
 func (e *Engine) requireAttestations(ctx context.Context, tx pgx.Tx, r run, m Move) error {
@@ -244,9 +276,9 @@ func (e *Engine) requireAttestations(ctx context.Context, tx pgx.Tx, r run, m Mo
 			what = "run again"
 		}
 		return conflict("Not moved: leaving this gate needs the mechanical checks (.intelligence/gates.yaml) passing at the run's current commit, %s, "+
-			"and they %s there now. Do not end your turn: carry on with the review, and run this move again in a few minutes.", at, what)
+			"and they %s there now. Carry on with the review. "+waitForChecks, at, what)
 	case !g.finished() || len(g.checks) == 0:
-		return conflict("Not moved: the mechanical checks at %s are still running (since %s). Do not end your turn: run this move again in a few minutes.",
+		return conflict("Not moved: the mechanical checks at %s are still running (since %s). "+waitForChecks,
 			at, g.created.UTC().Format(time.RFC3339))
 	case !g.passed():
 		var b strings.Builder
@@ -626,6 +658,9 @@ func (e *Engine) gateCommandUpdated(ctx context.Context, c fleet.Command, res ho
 		}
 		if err := e.event(ctx, tx, r, "gate_checks", ptr(a.Step), nil,
 			fmt.Sprintf("Mechanical checks at %s %s: %s.", shortSha(a.Sha), verdict, strings.Join(summary, ", "))); err != nil {
+			return err
+		}
+		if err := e.tellChecksDone(ctx, tx, r, a.Step, a.Sha, verdict, strings.Join(summary, ", ")); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))

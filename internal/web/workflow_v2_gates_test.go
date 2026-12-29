@@ -184,7 +184,7 @@ func TestV2GateAttestations(t *testing.T) {
 	if code, msg := g.sockMove(run, orch, `{"move":"next"}`); code != http.StatusConflict || !strings.Contains(msg, "still running") {
 		t.Fatalf("next while the checks run: %d %s", code, msg)
 	}
-	if kinds := strings.Join(g.deliver(), ","); kinds != "run_container_gate" {
+	if kinds := strings.Join(g.deliver(), ","); kinds != "run_container_gate,send_message" { // told that a check failed
 		t.Fatalf("host-a ran %s", kinds)
 	}
 	if got := checks(head2); got != "feature:pass,todos:fail" {
@@ -236,6 +236,101 @@ func TestV2GateAttestations(t *testing.T) {
 	_ = g.d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'gate_checks'`, run).Scan(&events)
 	if events != 3 {
 		t.Fatalf("%d gate_checks events, want one per commit checked", events)
+	}
+}
+
+// Whoever waits only for a gate's checks ends its turn instead of asking again and again, and hears when
+// they finish: once the review is in, or when a check failed. It is not told of checks that passed while
+// the reviewer is still at work, whose verdict brings it back anyway, and it does not stall meanwhile.
+func TestV2GateTellsWhenItsChecksFinish(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		reviewed bool
+		file     string
+		told     string // in the message; "" for none
+	}{
+		"the review is in":            {true, "package app\n", "passed"},
+		"the reviewer is at work":     {false, "package app\n", ""},
+		"a check fails, no review":    {false, "// TODO\n", "todos fail"},
+		"a check fails, reviewed too": {true, "// TODO\n", "todos fail"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newV2Rig(t)
+			ctx := t.Context()
+			d := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+			d.Steps = []workflow.Step{
+				{ID: "build", Kind: workflow.KindStep, Title: "Do the work", Instructions: "Do {{input}}."},
+				{ID: "meets", Kind: workflow.KindGate, Title: "Meets the request", Instructions: "Review it."},
+				{ID: "ship", Kind: workflow.KindStep, Title: "Ship it", Instructions: "Ship it."},
+			}
+			run := g.start(g.workflow("Gated", d), "Add a feature")
+			g.pass()
+			g.deliver()
+			var orch string
+			if err := g.d.Owner.QueryRow(ctx, `SELECT orchestrator_id FROM workflow_runs WHERE id = $1`, run).Scan(&orch); err != nil || orch == "" {
+				t.Fatalf("orchestrator %q (%v)", orch, err)
+			}
+			g.daemon.SetAgents(runAgent(orch, ""), runAgent("builder-1", orch))
+			work := filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12], "work", "app")
+			for name, body := range map[string]string{"feature.go": c.file, ".intelligence/gates.yaml": "checks:\n  - {name: todos, run: '! grep -q TODO feature.go'}\n"} {
+				_ = os.MkdirAll(filepath.Dir(filepath.Join(work, name)), 0o755)
+				if err := os.WriteFile(filepath.Join(work, name), []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e2eGit(t, work, "add", ".")
+			e2eGit(t, work, "commit", "-q", "-m", "feature")
+			if code, msg := g.sockMove(run, orch, `{"move":"next","summary":"built it"}`); code != http.StatusOK {
+				t.Fatalf("next into the gate: %d %s", code, msg)
+			}
+			g.daemon.SetAgents(runAgent(orch, ""), runAgent("builder-1", orch), runAgent("reviewer-1", orch))
+			if c.reviewed {
+				if code, msg := g.sockMove(run, "reviewer-1", `{"move":"review","verdict":"pass","summary":"Meets the request."}`); code != http.StatusOK {
+					t.Fatalf("review: %d %s", code, msg)
+				}
+			}
+			if code, msg := g.sockMove(run, orch, `{"move":"next"}`); code != http.StatusConflict || !strings.Contains(msg, "still running") || !strings.Contains(msg, "end your turn") {
+				t.Fatalf("next while the checks run: %d %s", code, msg)
+			}
+			stalls := func() int {
+				t.Helper()
+				if _, err := g.d.Owner.Exec(ctx, `UPDATE workflow_runs SET stall_checked_at = NULL WHERE id = $1`, run); err != nil {
+					t.Fatal(err)
+				}
+				if err := g.h.srv.wf.ReconcileContainerStalls(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return g.count(`SELECT count(*) FROM workflow_runs WHERE id = $1 AND stall_checked_at IS NOT NULL`, run)
+			}
+			if stalls() != 0 {
+				t.Error("the watchdog looks at a run whose checks run")
+			}
+			g.deliver()
+			if stalls() != 1 {
+				t.Error("the watchdog leaves the run alone although its checks are over")
+			}
+			var told []string
+			rows, err := g.d.Owner.Query(ctx, `SELECT args->>'text' FROM commands WHERE kind = 'send_message' AND args->>'text' LIKE '%checks at%' ORDER BY created_at`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rows.Next() {
+				var s string
+				_ = rows.Scan(&s)
+				told = append(told, s)
+			}
+			rows.Close()
+			if c.told == "" {
+				if len(told) != 0 {
+					t.Fatalf("told %q before the review was in", told)
+				}
+				return
+			}
+			if len(told) != 1 || !strings.Contains(told[0], c.told) || !strings.Contains(told[0], "intelligence workflow next --run "+run) {
+				t.Fatalf("told %q, want one message with %q", told, c.told)
+			}
+		})
 	}
 }
 

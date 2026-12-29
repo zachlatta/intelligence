@@ -37,7 +37,8 @@ const V2GateRule = "V2 gate attestations: leaving this gate (next, skip or done)
 	"a fix committed here passes this gate and is then refused at land. " +
 	"A commit that changes " + runner.EnvironmentFile + " is checked in the setup it brings, not the run's, and only once that very commit passed " +
 	"`intelligence environment try`: run it in the checkout before you enter the gate, and again after any new commit, a rebase too. " +
-	"A refused next says what is missing; while the checks run, carry on and try again in a few minutes."
+	"A refused next says what is missing. While the checks run, carry on with the review; once only the checks are left, end your turn: " +
+	"Intelligence sends you a message when they finish. Never poll them, set a timer for them or run next again before that message."
 
 // V2SignoffRule is appended to each sign-off step of a V2 run: its policy decides the step.
 const V2SignoffRule = "V2 sign-off: this run's sign-off policy decides this step, not the instructions above. " +
