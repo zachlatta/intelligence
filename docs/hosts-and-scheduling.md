@@ -107,7 +107,9 @@ The change from `running` to **Stalled** records the reason in `error` and write
 one `stalled` event. Later phase changes write `model_wait`, except that entering
 `held` writes one more `stalled` event to wake the owning bot. Read
 `workflow_runs.orchestrator_recovery` for the phase and command. Input and replies
-queue during this wait. Resume and other wakes cannot bypass it.
+queue during this wait. If the run gave up its place on the host, it stays stalled
+until the host has room. The watchdog rechecks safety before waking it. A transcript
+message during recovery returns 409. Use **Additional input** on the run instead.
 
 An explicit model stays pinned. Once both quota windows are freshly above reserve, the
 original eligible session can continue with its own context, including completed and
@@ -185,11 +187,13 @@ can carry on and clear the run's marker with their next valid move; they do not 
 unlock. A running run's label edits and messages still do not reset its recovery budget.
 
 **Resume** on the runs list or run page calls `POST /api/workflow-runs/{id}/resume` with `{}`.
-It starts a new recovery generation at the same step on the same orchestrator, reported as
-`idle`, `closed` or `error`, or wakes a parked one whose wake-up failed. It requires a fresh online
-host without active workers, permission blocks, pending commands or agents waiting for a working
-login. It returns 204 on success, 409 when unsafe or not stalled, and 404 outside the account.
-Resume never replaces agents or approves tools.
+For an ordinary stall it starts a new recovery generation at the same step on the same
+orchestrator, reported as `idle`, `closed` or `error`, or wakes a parked one whose wake-up
+failed. During quota recovery it can continue the original session or finish a handoff
+the watchdog started, as described above. Resume requires a fresh online host without
+active workers, permission blocks, pending commands or agents waiting for a working login.
+It never approves tools. It returns 204 on success, 409 when unsafe or not stalled, and
+404 outside the account.
 
 **Retry** on a failed run's page calls `POST /api/workflow-runs/{id}/retry` with `{}` (or
 `{"withoutEnvironment": true}` for a V2 run: Repository environments (V2), A bad file on the base branch). It starts a
