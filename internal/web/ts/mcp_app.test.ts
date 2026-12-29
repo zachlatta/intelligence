@@ -201,6 +201,22 @@ describe("mcp review app", () => {
     expect(text()).toContain("Approved · posted");
   });
 
+  const channelReply = {
+    channel: "general", channelName: "General", topicId: "00000000-0000-4000-8000-0000000000aa", topic: "Plan for the shed", text: "@alpha-bot can it <b>start</b> on Monday?\n\nThe second part of it.",
+    effects: ["Wakes @alpha-bot to answer.", "Tells @beta-bot without waking."],
+  };
+
+  test("a reply for Channels shows the topic it answers, all it says and what it does", async () => {
+    const h = start((sql) => sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(channelPost({ proposed_doc: channelReply })));
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
+    await settle();
+    const label = [...document.querySelectorAll("*")].find((e) => e.childElementCount === 0 && e.textContent === "Reply in");
+    expect(label?.parentElement?.textContent ?? "no Reply in").toContain("Plan for the shed");
+    for (const want of ["Message for Channels", "#general", channelReply.text, "Posted in your name.", ...channelReply.effects]) expect(text()).toContain(want);
+    expect(text()).not.toContain("New topic");
+  });
+
   test("in a bot's chat it is approved with its text in view, and offers no Undo after", async () => {
     const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=b1.demo`;
     const show = async (row: Record<string, unknown>): Promise<void> => {
@@ -220,6 +236,14 @@ describe("mcp review app", () => {
     expect(text()).toContain("Example Agent wants to start the topic “Feed is late” in #general, in your name.");
     expect(document.querySelector("[data-whole-text]")?.textContent).toBe("@alpha-bot why is <b>the feed</b> late?");
     expect(document.querySelector("iframe")).not.toBeNull();
+    await reset();
+    // a reply says which topic it answers, not that it starts one
+    await show(channelPost({ proposed_doc: channelReply }));
+    expect(text()).toContain("Example Agent wants to reply in “Plan for the shed” (#general), in your name.");
+    expect(text()).not.toContain("start the topic");
+    expect(document.querySelector("[data-whole-text]")?.textContent).toBe(channelReply.text);
+    for (const want of channelReply.effects) expect(text()).toContain(want);
+    expect(document.querySelector("iframe")?.getAttribute("src")).toContain(`/embed/workflow-proposals/${PROPOSAL}`);
     await reset();
     // a message that cannot be read here is not approved here
     await show(channelPost({ proposed_doc: null }));

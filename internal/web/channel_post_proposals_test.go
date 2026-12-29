@@ -165,6 +165,40 @@ func TestChannelPostReplyFromThePanel(t *testing.T) {
 	}
 }
 
+// An approved reply wakes the bot it mentions, in the topic it answers: once, and not before the approval.
+func TestChannelPostReplyWakesTheBotItMentions(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServerWithPublicURL(t, "https://intel.example.com")
+	ts := h.(*testServer)
+	if rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"alpha-bot","name":"Alpha","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m","commsWakesEnabled":true}`, sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body)
+	}
+	at := ownerPosts(t, h, "/api/comms/topics", `{"channel":"general","topic":"Plan","text":"Thoughts?"}`)
+	_, token := mintMCP(t, h)
+	var filed struct{ ID string }
+	decodeBotBody(t, []byte(mcpOK(t, h, token, "propose_mutation", postProposal(map[string]any{"topicId": at.Topic.ID, "text": "@alpha-bot: can it start on Monday?"}))), &filed)
+	check := func(when string, want int) {
+		t.Helper()
+		for what, n := range map[string][2]int{
+			"messages of the proposal":              {ts.count(t, `SELECT count(*) FROM comms_messages WHERE proposal_id = $1`, filed.ID), want},
+			"of them in its topic, whole":           {ts.count(t, `SELECT count(*) FROM comms_messages WHERE proposal_id = $1 AND topic_id = $2::uuid AND body = '@alpha-bot: can it start on Monday?'`, filed.ID, at.Topic.ID), want},
+			"messages in all":                       {ts.count(t, `SELECT count(*) FROM comms_messages`), 1 + want},
+			"topics":                                {ts.count(t, `SELECT count(*) FROM comms_topics`), 1},
+			"comms turns of alpha-bot in the topic": {ts.count(t, `SELECT count(*) FROM bot_turns t JOIN bots b ON b.id = t.bot_id WHERE b.slug = 'alpha-bot' AND t.kind = 'comms' AND t.topic_id = $1::uuid`, at.Topic.ID), want},
+			"turns in all":                          {ts.count(t, `SELECT count(*) FROM bot_turns`), want},
+		} {
+			if n[0] != n[1] {
+				t.Errorf("%s: %s = %d, want %d", when, what, n[0], n[1])
+			}
+		}
+	}
+	check("before approval", 0)
+	decideProposalAs(t, h, filed.ID, "approve", `{"revision":1}`, http.StatusOK)
+	check("approved", 1)
+	decideProposalAs(t, h, filed.ID, "approve", `{"revision":1}`, http.StatusConflict)
+	check("approved again", 1)
+}
+
 // The owner edits before approving; what was reviewed before the edit is not approved, and only the edit is posted.
 func TestChannelPostEdit(t *testing.T) {
 	t.Parallel()
