@@ -23,6 +23,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/gateway"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/lead"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -111,7 +112,14 @@ func (a *app) bindReleases(cfg Config) {
 	a.wf.ReleaseSetup = workflow.ReleaseSetup{Missing: r.Missing, Signs: a.signsFor}
 	a.wf.ReleaseBroker = r.Broker
 	a.wf.TrainCoalesce = r.Coalesce
+	lifetime := r.Lifetime
+	if lifetime == nil {
+		lifetime = cfg.Context
+	}
 	if a.wf.ContainerReleases {
+		a.wf.ContainerReleaseActive = func() bool {
+			return lifetime.Err() == nil && (cfg.Lead == nil || cfg.Lead.State() == lead.Leading)
+		}
 		a.wf.MainTip = r.GitHub.Contains
 		a.wf.Delivery = a.deliveryReads(r.GitHub)
 	}
@@ -122,10 +130,6 @@ func (a *app) bindReleases(cfg Config) {
 	if r.Broker == nil {
 		a.wf.ReleaseSetup.Missing = []string{"BROKER_SOCKET"}
 		return
-	}
-	lifetime := r.Lifetime
-	if lifetime == nil {
-		lifetime = cfg.Context
 	}
 	bound := make(map[releaseKey]*workflow.ReleaseSettings, len(all))
 	files := make(map[string]*releaseFile, len(all))

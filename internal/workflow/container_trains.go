@@ -240,11 +240,17 @@ type containerTrainCandidate struct {
 	priority int
 }
 
+func (e *Engine) canStartContainerTrain() bool {
+	return e.ContainerReleases && (e.ContainerReleaseActive == nil || e.ContainerReleaseActive())
+}
+
+var errContainerReleaseStopped = errors.New("server stopped starting container trains")
+
 // advanceContainerTrain coalesces waiting handovers for k, selects 1..runner.DefaultMaxBatch
 // ready items (respecting priority and solo), picks an online V2 container host, and enqueues
 // hostclient.RunContainerTrainKind.
 func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
-	if !e.ContainerReleases || e.hasBinding(k) {
+	if !e.canStartContainerTrain() || e.hasBinding(k) {
 		return nil
 	}
 	var coalesceDelay time.Duration
@@ -423,6 +429,10 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 			Remote: k.repo,
 			Rules:  a.host.Rules,
 		}
+		// The server may have stopped leading while we waited for the runs' locks.
+		if !e.canStartContainerTrain() {
+			return errContainerReleaseStopped
+		}
 		var trainID string
 		if err := tx.QueryRow(ctx, `INSERT INTO repo_merge_trains
 			(account_id, repo, mode, state, host, runtime, release_phase, release_lane, release_until, release_build, solo_why, created_at)
@@ -478,13 +488,22 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 		if err != nil {
 			return err
 		}
+		if !e.canStartContainerTrain() {
+			return errContainerReleaseStopped
+		}
 		cmd, err := fleet.EnqueueTx(ctx, tx, host, hostclient.RunContainerTrainKind, rawArgs, containerTrainTTL, now)
 		if err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `UPDATE repo_merge_trains SET command_id = $2 WHERE id = $1`, trainID, cmd.ID)
+		if err == nil && !e.canStartContainerTrain() {
+			return errContainerReleaseStopped // roll back the train, its command and the handover assignments together
+		}
 		return err
 	})
+	if errors.Is(err, errContainerReleaseStopped) {
+		return nil
+	}
 	if err == nil && coalesceDelay > 0 {
 		e.scheduleCoalesceWake(k, coalesceDelay)
 	}
@@ -495,7 +514,7 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 // dispatches as soon as its TrainCoalesce MaxWait expires instead of waiting for the next 60s
 // watchdog tick. Only active when e.Deferred is wired (real server runtime).
 func (e *Engine) scheduleCoalesceWake(k queueRepo, delay time.Duration) {
-	if e.Deferred == nil || delay <= 0 {
+	if e.Deferred == nil || delay <= 0 || !e.canStartContainerTrain() {
 		return
 	}
 	e.coalesceMu.Lock()
@@ -512,6 +531,9 @@ func (e *Engine) scheduleCoalesceWake(k queueRepo, delay time.Duration) {
 		e.coalesceMu.Lock()
 		delete(e.coalesceTimers, k)
 		e.coalesceMu.Unlock()
+		if !e.canStartContainerTrain() {
+			return
+		}
 		e.Deferred(func(ctx context.Context) {
 			if err := e.advanceContainerTrain(ctx, k); err != nil && ctx.Err() == nil {
 				log.Printf("container train coalesce wakeup (%s): %v", k.repo, err)

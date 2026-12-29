@@ -326,14 +326,15 @@ func TestV2TrainHostRoutesEndToEnd(t *testing.T) {
 	broker := &fakeRepoCheckerBroker{resp: v2RepoCheck(repo, base, rules, "")}
 	now := time.Date(2026, 12, 29, 2, 30, 0, 0, time.UTC)
 
-	srv := newServer(t, d, d.Owner, "v", func(c *Config) {
+	configure := func(c *Config) {
 		c.Now = func() time.Time { return now }
 		c.WorkflowContainerRuntime = true
 		c.SecretBox = box
 		c.RunCheckpoints = s3.store()
 		c.Releases = ReleaseConfig{Broker: broker}
 		c.GatewayURL = "https://gateway.test:8443"
-	})
+	}
+	srv := newServer(t, d, d.Owner, "v", configure)
 	httpSrv := httptest.NewServer(anon(srv))
 	t.Cleanup(httpSrv.Close)
 
@@ -438,7 +439,44 @@ func TestV2TrainHostRoutesEndToEnd(t *testing.T) {
 	run1ID, bundle1ID, bundle1Key := addRun(1, head1, bundle1Bytes, bundle1SHA)
 	run2ID, _, _ := addRun(2, head2, bundle2Bytes, bundle2SHA)
 
-	// ReconcileLand places the real container train and enqueues hostclient.RunContainerTrainKind.
+	t.Run("retiring server leaves both handovers for its successor", func(t *testing.T) {
+		lifetime, end := context.WithCancel(t.Context())
+		defer end()
+		clock := now
+		old := newServer(t, d, d.Owner, "v", configure, func(c *Config) {
+			c.Now = func() time.Time { return clock }
+			c.Releases.Lifetime = lifetime
+			c.Releases.Coalesce = &workflow.CoalesceConfig{TargetMinBatch: 3, MaxWait: time.Millisecond}
+		}).srv
+
+		// Hold the timer's work until releases stop, while requests still have a live context.
+		wake := make(chan func(context.Context), 1)
+		old.wf.Deferred = func(work func(context.Context)) { wake <- work }
+		if err := old.wf.ReconcileLand(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case work := <-wake:
+			end()
+			clock = now.Add(time.Second)
+			work(old.cfg.Context)
+		case <-time.After(5 * time.Second):
+			t.Fatal("no coalescing wakeup")
+		}
+		if err := old.wf.ReconcileLand(old.cfg.Context); err != nil {
+			t.Fatal(err)
+		}
+		var pending int
+		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM repo_land_requests
+			WHERE status = 'landing' AND handover IS NOT NULL AND train_id IS NULL`).Scan(&pending); err != nil {
+			t.Fatal(err)
+		}
+		if pending != 2 {
+			t.Fatalf("retiring server left %d pending handovers, want both", pending)
+		}
+	})
+
+	// The next server places both handovers in one train and enqueues hostclient.RunContainerTrainKind.
 	if err := srv.srv.wf.ReconcileLand(t.Context()); err != nil {
 		t.Fatalf("ReconcileLand: %v", err)
 	}

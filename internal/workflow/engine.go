@@ -84,6 +84,9 @@ type Engine struct {
 	// .intelligence/release.json, ephemeral fenced container trains on any online V2 host) for
 	// repositories without a legacy BindReleases env setup.
 	ContainerReleases bool
+	// ContainerReleaseActive reports whether this server can still start container trains.
+	// Nil allows starts. A retiring server can still take handovers and finish existing trains.
+	ContainerReleaseActive func() bool
 	// CheckRepo inspects a repository's GitHub App installation, branch protection rules, and
 	// .intelligence/{queue.txt,release.json} via the secret broker (POST /v1/github/check-repo).
 	CheckRepo func(ctx context.Context, account int64, repo, branch string) (secretbroker.GitHubRepoCheck, error)
