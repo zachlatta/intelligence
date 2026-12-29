@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Rebuild the devbox image with current tools and publish it, unattended:
 #
-#   1. refresh every pinned input to releases at least a day old (refreshversions), into a copy
+#   1. ask for the newest Paseo version a machine has proven (intelligence paseo proven-version) and
+#      refresh every other pinned input to releases at least a day old (refreshversions), into a copy
 #      of versions.env under .factory-scratch (the committed file is the baseline, not changed);
 #   2. build the image from this checkout with that copy (image/build);
 #   3. smoke-test the built image: Paseo, Codex, Claude Code and Chrome run and are the pinned versions,
 #      Paseo is at least the devbox minimum (older ones list flat Antigravity models only), and OCR
 #      and HEIC decoding work (image/check-ocr-heic);
-#   4. publish it (intelligence devbox-image publish): the server hands out presigned upload URLs,
+#   4. ask again, and stop unless the Paseo inside the image is that version: one machine may have
+#      proven a newer one, or a rollback held this one, while the image was built;
+#   5. publish it (intelligence devbox-image publish): the server hands out presigned upload URLs,
 #      checks the upload, makes it the active image new boxes install, retires the one before and
 #      prunes old ones. The object storage keys never reach this host.
 #
@@ -18,7 +21,11 @@
 #
 # Environment:
 #   DEVBOX_REBUILD_NO_ACTIVATE=1   upload, but leave the active image as it is
-#   DEVBOX_REBUILD_SKIP_REFRESH=1  build from the committed versions.env
+#   DEVBOX_REBUILD_SKIP_REFRESH=1  build from the committed versions.env (refused unless its Paseo is
+#                                  the proven version)
+#   DEVBOX_REBUILD_CLI             the intelligence binary that names the proven Paseo and publishes
+#                                  (default: built from this checkout, since the host's installed one
+#                                  may predate it)
 #   DEVBOX_MIRRORS                 passed to image/build
 set -euo pipefail
 
@@ -37,16 +44,23 @@ flock -n 9 || die "another rebuild holds $scratch/rebuild.lock"
   die "the checkout has local changes; rebuild publishes only committed code"
 echo "rebuild: $(git -C "$repo" rev-parse HEAD) ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
 
+cli=${DEVBOX_REBUILD_CLI:-}
+if [ -z "$cli" ]; then
+  cli="$scratch/intelligence-rebuild"
+  make -C "$repo" --no-print-directory build-web # the binary embeds internal/web/dist, which is not committed
+  (cd "$repo" && CGO_ENABLED=0 go build -trimpath -o "$cli" ./cmd/intelligence)
+fi
+paseo=$("$cli" paseo proven-version) || die "no proven Paseo version to build with"
+
 versions="$scratch/versions.rebuild.env"
 if [ "${DEVBOX_REBUILD_SKIP_REFRESH:-}" = 1 ]; then
   cp "$here/versions.env" "$versions"
 else
-  (cd "$repo" && go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env -out "$versions")
+  (cd "$repo" && go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env -paseo "$paseo" -out "$versions")
 fi
-
-# The CLI that publishes, from this checkout (the host's installed one may predate devbox-image).
-cli="$scratch/intelligence-rebuild"
-(cd "$repo" && CGO_ENABLED=0 go build -trimpath -o "$cli" ./cmd/intelligence)
+# shellcheck source=deploy/devbox/versions.env
+. "$versions"
+[ "$PASEO_VERSION" = "$paseo" ] || die "versions.env pins Paseo $PASEO_VERSION, but $paseo is the proven version"
 
 out="$scratch/rebuild-out"
 rm -rf "$out"
@@ -59,17 +73,15 @@ set -- "$out"/*.manifest.json
 [ "$#" -eq 1 ] && [ -f "$1" ] || die "want exactly one manifest in $out"
 manifest=$1
 
-# shellcheck source=deploy/devbox/versions.env
-. "$versions"
 smoke() { # smoke <command...>: run it in the built image, offline
   docker run --rm --network none --entrypoint /bin/sh "$tag" -c "$*" 2>&1
 }
-paseo_got=$(smoke paseo --version | tail -n 1)
+paseo_got=$(docker run --rm --network none --entrypoint /bin/sh "$tag" -c 'paseo --version' | tail -n 1)
 codex_got=$(smoke codex --version | tail -n 1)
 claude_got=$(smoke claude --version | tail -n 1)
 chrome_got=$(smoke chromium --version | tail -n 1)
 echo "rebuild: smoke: paseo $paseo_got, codex $codex_got, claude $claude_got, chrome $chrome_got"
-case "$paseo_got" in *"$PASEO_VERSION"*) ;; *) die "paseo --version said '$paseo_got', want $PASEO_VERSION" ;; esac
+[ "$paseo_got" = "$PASEO_VERSION" ] || die "paseo --version said '$paseo_got', want $PASEO_VERSION"
 case "$codex_got" in *"$CODEX_VERSION"*) ;; *) die "codex --version said '$codex_got', want $CODEX_VERSION" ;; esac
 case "$claude_got" in *"$CLAUDE_VERSION"*) ;; *) die "claude --version said '$claude_got', want $CLAUDE_VERSION" ;; esac
 case "$chrome_got" in *"${CHROME_VERSION%-*}"*) ;; *) die "chromium --version said '$chrome_got', want ${CHROME_VERSION%-*}" ;; esac
@@ -79,6 +91,8 @@ min=$(sed -n 's/^const MinDevboxPaseoVersion = "\(.*\)"$/\1/p' "$repo/internal/h
 [ -n "$min" ] || die "no MinDevboxPaseoVersion in internal/hostclient/paseoversion.go"
 lowest=$(printf '%s\n%s\n' "$min" "$PASEO_VERSION" | sort -t. -k1,1n -k2,2n -k3,3n | head -n 1)
 [ "$lowest" = "$min" ] || die "Paseo $PASEO_VERSION is older than the devbox minimum $min"
+
+"$cli" paseo proven-version --installed "$paseo_got" >/dev/null || die "nothing is published"
 
 publish=(publish)
 if [ "${DEVBOX_REBUILD_NO_ACTIVATE:-}" = 1 ]; then

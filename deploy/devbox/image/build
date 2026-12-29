@@ -48,7 +48,7 @@ out=${DEVBOX_OUT:-$scratch/out}
 ctx="$scratch/context"
 mkdir -p "$out" "$scratch"
 
-for c in docker go git python3 zstd sha256sum; do
+for c in docker go git make python3 zstd sha256sum; do
   command -v "$c" >/dev/null || { echo "build: $c is required" >&2; exit 1; }
 done
 
@@ -61,6 +61,8 @@ install -D -m 644 "$repo/deploy/intelligence-probe.service" "$ctx/rootfs/etc/sys
 install -m 755 "$devbox/wipe/devbox-wipe" "$ctx/devbox-wipe"
 
 # The intelligence client (host and probe), built from this commit like deploy/install-host does.
+# It embeds internal/web/dist, which is not committed.
+make -C "$repo" --no-print-directory build-web
 (cd "$repo" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.buildCommit=$commit" \
   -o "$ctx/inputs/intelligence" ./cmd/intelligence)
 for tool in agy pdw; do

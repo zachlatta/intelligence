@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Rebuild the intelligence-runtime image with current tools, push it and publish it, unattended:
 #
-#   1. refresh every pinned input to releases at least a day old (deploy/devbox/refreshversions,
-#      the devbox rebuild's own), into a copy of versions.env under .factory-scratch (the committed
+#   1. ask for the newest Paseo version a machine has proven (intelligence paseo proven-version) and
+#      refresh every other pinned input to releases at least a day old (deploy/devbox/refreshversions,
+#      both as the devbox rebuild does), into a copy of versions.env under .factory-scratch (the committed
 #      file is the baseline, not changed);
 #   2. build, check and push the image from this checkout with that copy (build, RUNTIME_PUSH=1);
-#   3. publish it (intelligence runtime-image publish): the server checks the manifest again and
+#   3. ask again, and stop unless the Paseo inside the image is that version: one machine may have
+#      proven a newer one, or a rollback held this one, while the image was built;
+#   4. publish it (intelligence runtime-image publish): the server checks the manifest again and
 #      records it in runtime_images, where the newest published image is the one new run
 #      containers start from.
 #
@@ -18,9 +21,11 @@
 # Environment:
 #   RUNTIME_GATEWAY_CA            required: the gateway CA certificate (no key) the image trusts
 #   RUNTIME_REBUILD_NO_PUBLISH=1  build and check only: no push, no publish, no CA needed
-#   RUNTIME_REBUILD_SKIP_REFRESH=1  build from the committed versions.env
-#   RUNTIME_REBUILD_CLI           the intelligence binary that publishes (default: built from this
-#                                 checkout, since the host's installed one may predate it)
+#   RUNTIME_REBUILD_SKIP_REFRESH=1  build from the committed versions.env (refused unless its Paseo is
+#                                 the proven version)
+#   RUNTIME_REBUILD_CLI           the intelligence binary that names the proven Paseo and publishes
+#                                 (default: built from this checkout, since the host's installed one
+#                                 may predate it)
 #   RUNTIME_REGISTRY, RUNTIME_AGY passed to build
 set -euo pipefail
 
@@ -50,18 +55,23 @@ flock -n 9 || die "another rebuild holds $scratch/rebuild.lock"
   die "the checkout has local changes; rebuild publishes only committed code"
 echo "rebuild: $(git -C "$repo" rev-parse HEAD) ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
 
+cli=${RUNTIME_REBUILD_CLI:-}
+if [ -z "$cli" ]; then
+  cli="$scratch/intelligence-rebuild"
+  make -C "$repo" --no-print-directory build-web # the binary embeds internal/web/dist, which is not committed
+  (cd "$repo" && CGO_ENABLED=0 go build -trimpath -o "$cli" ./cmd/intelligence)
+fi
+paseo=$("$cli" paseo proven-version) || die "no proven Paseo version to build with"
+
 versions="$scratch/versions.rebuild.env"
 if [ "${RUNTIME_REBUILD_SKIP_REFRESH:-}" = 1 ]; then
   cp "$repo/deploy/devbox/versions.env" "$versions"
 else
-  (cd "$repo" && go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env -out "$versions")
+  (cd "$repo" && go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env -paseo "$paseo" -out "$versions")
 fi
-
-cli=${RUNTIME_REBUILD_CLI:-}
-if [ -n "$publish" ] && [ -z "$cli" ]; then
-  cli="$scratch/intelligence-rebuild"
-  (cd "$repo" && CGO_ENABLED=0 go build -trimpath -o "$cli" ./cmd/intelligence)
-fi
+# shellcheck source=deploy/devbox/versions.env
+. "$versions"
+[ "$PASEO_VERSION" = "$paseo" ] || die "versions.env pins Paseo $PASEO_VERSION, but $paseo is the proven version"
 
 out="$scratch/rebuild-out"
 rm -rf "$out"
@@ -76,6 +86,9 @@ set -- "$out"/*.manifest.json
 manifest=$1
 name=$(basename "$manifest" .manifest.json)
 version=${name#intelligence-runtime-}
+
+paseo_got=$(docker run --rm --network none --entrypoint paseo "intelligence-runtime:$version" --version | tail -n 1)
+"$cli" paseo proven-version --installed "$paseo_got" >/dev/null || die "nothing is published"
 
 if [ -z "$publish" ]; then
   echo "rebuild: built intelligence-runtime:$version; not pushed or published (RUNTIME_REBUILD_NO_PUBLISH=1)"

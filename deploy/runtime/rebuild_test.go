@@ -29,6 +29,41 @@ const fakeRecorder = `#!/bin/sh
 echo "$*" >> "$CALLS/$(basename "$0")"
 `
 
+// fakeIntelligence is fakeRecorder with 0.22.4 as the proven Paseo version, or $PROVEN (nothing:
+// none is proven), and $PROVEN_LATER once the image is built.
+const fakeIntelligence = fakeRecorder + `case "$1 $2" in "paseo proven-version")
+  proven=${PROVEN-0.22.4}
+  [ ! -e "$CALLS/build" ] || proven=${PROVEN_LATER:-$proven}
+  [ -n "$proven" ] || { echo "no version is proven" >&2; exit 1; }
+  [ "$#" -eq 2 ] || [ "$3 $4" = "--installed $proven" ] || { echo "the image has Paseo $4, not $proven" >&2; exit 1; }
+  echo "$proven" ;;
+esac
+`
+
+// fakeDocker is fakeRecorder with an image whose paseo --version says 0.22.4, or $IMAGE_PASEO.
+const fakeDocker = fakeRecorder + `case "$*" in *"--entrypoint paseo "*) echo "${IMAGE_PASEO-0.22.4}" ;; esac
+`
+
+// fakeGo stands in for go run ./deploy/devbox/refreshversions: it writes the Paseo it is given.
+const fakeGo = fakeRecorder + `while [ "$#" -gt 1 ]; do
+  case "$1" in -paseo) paseo=$2 ;; -out) out=$2 ;; esac
+  shift
+done
+printf 'APT_SNAPSHOT=20261205T000000Z\nPASEO_VERSION=%s\n' "$paseo" > "$out"
+`
+
+// published is the intelligence calls that publish, without those that ask for the proven Paseo.
+func published(t *testing.T, calls string) string {
+	t.Helper()
+	var out strings.Builder
+	for line := range strings.Lines(callsOf(t, calls, "intelligence")) {
+		if !strings.HasPrefix(line, "paseo proven-version") {
+			out.WriteString(line)
+		}
+	}
+	return out.String()
+}
+
 // rebuildCheckout is a committed checkout holding the rebuild script, as the builder's clone does.
 func rebuildCheckout(t *testing.T) (repo, calls, bin string) {
 	t.Helper()
@@ -52,10 +87,11 @@ func rebuildCheckout(t *testing.T) (repo, calls, bin string) {
 	}
 	write(filepath.Join(repo, "deploy", "runtime", "rebuild"), read(t, "rebuild"), 0o755)
 	write(filepath.Join(repo, "deploy", "runtime", "build"), fakeBuild, 0o755)
-	write(filepath.Join(repo, "deploy", "devbox", "versions.env"), "APT_SNAPSHOT=20261205T000000Z\n", 0o644)
+	write(filepath.Join(repo, "deploy", "devbox", "versions.env"), "APT_SNAPSHOT=20261205T000000Z\nPASEO_VERSION=0.22.4\n", 0o644)
 	write(filepath.Join(repo, ".gitignore"), ".factory-scratch/\n", 0o644)
-	write(filepath.Join(bin, "docker"), fakeRecorder, 0o755)
-	write(filepath.Join(bin, "intelligence"), fakeRecorder, 0o755)
+	write(filepath.Join(bin, "docker"), fakeDocker, 0o755)
+	write(filepath.Join(bin, "intelligence"), fakeIntelligence, 0o755)
+	write(filepath.Join(bin, "go"), fakeGo, 0o755)
 	for _, args := range [][]string{
 		{"init", "-q", "-b", "main"},
 		{"-c", "user.name=t", "-c", "user.email=t@example.com", "add", "-A"},
@@ -128,7 +164,7 @@ func TestRebuildPushesAndPublishes(t *testing.T) {
 		}
 	}
 	manifest := filepath.Join(scratch, "rebuild-out", "intelligence-runtime-20261205-abc-v1.manifest.json")
-	if got, want := callsOf(t, calls, "intelligence"), "runtime-image publish "+manifest+"\n"; got != want {
+	if got, want := published(t, calls), "runtime-image publish "+manifest+"\n"; got != want {
 		t.Errorf("intelligence calls = %q, want %q", got, want)
 	}
 	if _, err := os.Stat(filepath.Join(scratch, "intelligence-runtime-20261205-abc-v1.manifest.json")); err != nil {
@@ -166,7 +202,7 @@ func TestRebuildRefusesWhatCannotBePublished(t *testing.T) {
 	if b := callsOf(t, calls, "build"); b != "" {
 		t.Errorf("build ran:\n%s", b)
 	}
-	if p := callsOf(t, calls, "intelligence"); p != "" {
+	if p := published(t, calls); p != "" {
 		t.Errorf("publish ran: %s", p)
 	}
 }
@@ -183,7 +219,7 @@ func TestRebuildNoPublishBuildsLocally(t *testing.T) {
 	if b := callsOf(t, calls, "build"); !strings.Contains(b, "RUNTIME_PUSH=\n") {
 		t.Errorf("build pushed:\n%s", b)
 	}
-	if p := callsOf(t, calls, "intelligence"); p != "" {
+	if p := published(t, calls); p != "" {
 		t.Errorf("publish ran: %s", p)
 	}
 }
@@ -199,8 +235,50 @@ func TestRebuildStopsWhenTheBuildFails(t *testing.T) {
 	if out, code := runRebuild(t, repo, calls, bin, "RUNTIME_GATEWAY_CA="+ca, "FAIL_BUILD=1"); code == 0 {
 		t.Errorf("rebuild succeeded after a failed build:\n%s", out)
 	}
-	if p := callsOf(t, calls, "intelligence"); p != "" {
+	if p := published(t, calls); p != "" {
 		t.Errorf("publish ran: %s", p)
+	}
+}
+
+// TestRebuildTakesOnlyTheProvenPaseo: the image is built with the version the machines have
+// proven, and nothing is published when none is, when the committed pin is another one, when the
+// built image has another one, or when what is proven changed during the build.
+func TestRebuildTakesOnlyTheProvenPaseo(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		env   []string
+		built string // the PASEO_VERSION built with, "" when nothing may be built
+		why   string // in the output of a refusal, "" when it publishes
+	}{
+		"the proven one, not npm's newest":  {[]string{"RUNTIME_REBUILD_SKIP_REFRESH=", "PROVEN=0.23.1", "IMAGE_PASEO=0.23.1"}, "0.23.1", ""},
+		"none is proven":                    {[]string{"PROVEN="}, "", "no version is proven"},
+		"the committed pin is older":        {[]string{"PROVEN=0.23.1"}, "", "0.23.1 is the proven version"},
+		"the image has an older one":        {[]string{"IMAGE_PASEO=0.18.2"}, "0.22.4", "the image has Paseo 0.18.2"},
+		"the image has none":                {[]string{"IMAGE_PASEO="}, "0.22.4", "nothing is published"},
+		"a newer one was proven in between": {[]string{"PROVEN_LATER=0.23.1"}, "0.22.4", "the image has Paseo 0.22.4"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			repo, calls, bin := rebuildCheckout(t)
+			ca := filepath.Join(filepath.Dir(repo), "gateway-ca.crt")
+			if err := os.WriteFile(ca, []byte("cert"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			out, code := runRebuild(t, repo, calls, bin, append([]string{"RUNTIME_GATEWAY_CA=" + ca}, tc.env...)...)
+			if (code == 0) != (tc.why == "") || !strings.Contains(out, tc.why) || (published(t, calls) == "") != (tc.why != "") {
+				t.Errorf("exit %d, published %q, want %q:\n%s", code, published(t, calls), tc.why, out)
+			}
+			if tc.built == "" {
+				if b := callsOf(t, calls, "build"); b != "" {
+					t.Errorf("build ran:\n%s", b)
+				}
+				return
+			}
+			pins, err := os.ReadFile(filepath.Join(repo, ".factory-scratch", "runtime", "versions.rebuild.env"))
+			if err != nil || !strings.Contains(string(pins), "PASEO_VERSION="+tc.built+"\n") {
+				t.Errorf("built with %q, %v; want Paseo %s", pins, err, tc.built)
+			}
+		})
 	}
 }
 

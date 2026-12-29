@@ -1,12 +1,13 @@
 // Command refreshversions writes a copy of deploy/devbox/versions.env with every input moved to its
 // newest release that is at least a day old (the cooldown keeps a just-published, possibly pulled
-// release out of the image): the apt snapshot and npm cutoff, Paseo, Codex, Claude Code, Go,
+// release out of the image): the apt snapshot and npm cutoff, Codex, Claude Code, Go,
 // Node (same major), Bun, uv, Docker CE, Tailscale, Chrome and the base image digest, each download's
-// sha256 from its vendor. Go, Docker CE, Tailscale, Chrome and the base image publish no release time in
+// sha256 from its vendor. Paseo is not one of them: it takes the version in -paseo, the one the
+// machines have proven (intelligence paseo proven-version). Go, Docker CE, Tailscale, Chrome and the base image publish no release time in
 // the indexes read here, so they take the newest release without the cooldown. A source that
 // cannot be read keeps its current pin, with a warning.
 //
-//	go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env -out <file>
+//	go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env -paseo <version> -out <file>
 //
 // deploy/devbox/rebuild builds the image from that file (DEVBOX_VERSIONS) without committing it;
 // the build's manifest records every version.
@@ -63,10 +64,11 @@ var DefaultSources = Sources{
 func main() {
 	in := flag.String("in", "deploy/devbox/versions.env", "the pinned versions to start from")
 	out := flag.String("out", "", "where to write the refreshed versions (required)")
+	paseo := flag.String("paseo", "", "the Paseo version the machines have proven: intelligence paseo proven-version (required)")
 	cooldown := flag.Duration("cooldown", 24*time.Hour, "only releases at least this old")
 	flag.Parse()
-	if *out == "" {
-		fmt.Fprintln(os.Stderr, "refreshversions: -out is required")
+	if *out == "" || *paseo == "" {
+		fmt.Fprintln(os.Stderr, "refreshversions: -out and -paseo are required")
 		os.Exit(2)
 	}
 	raw, err := os.ReadFile(*in)
@@ -79,7 +81,11 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	now := time.Now().UTC()
-	got, changes, warnings := Refresh(ctx, string(raw), src, now.Add(-*cooldown), now)
+	got, changes, warnings, err := Refresh(ctx, string(raw), src, *paseo, now.Add(-*cooldown), now)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "refreshversions:", err)
+		os.Exit(1)
+	}
 	for _, w := range warnings {
 		fmt.Fprintln(os.Stderr, "refreshversions: warning:", w)
 	}
@@ -92,9 +98,10 @@ func main() {
 	}
 }
 
-// Refresh returns versions.env text with each pin resolved as of cutoff, the changes made
-// ("KEY: old -> new") and the sources that kept their pin (warnings).
-func Refresh(ctx context.Context, env string, src Sources, cutoff, now time.Time) (string, []string, []string) {
+// Refresh returns versions.env text with Paseo at the version paseo and each other pin resolved as
+// of cutoff, the changes made ("KEY: old -> new") and the sources that kept their pin (warnings).
+// It errs when that Paseo cannot be installed.
+func Refresh(ctx context.Context, env string, src Sources, paseo string, cutoff, now time.Time) (string, []string, []string, error) {
 	cur := parseEnv(env)
 	r := &resolver{src: src, cur: cur, cutoff: cutoff.UTC(), next: map[string]string{}}
 	if r.src.HTTP == nil {
@@ -108,7 +115,6 @@ func Refresh(ctx context.Context, env string, src Sources, cutoff, now time.Time
 		name string
 		fn   func(context.Context) error
 	}{
-		{"paseo", func(ctx context.Context) error { return r.npm(ctx, "@getpaseo/cli", "PASEO_VERSION") }},
 		{"codex", func(ctx context.Context) error { return r.npm(ctx, "@openai/codex", "CODEX_VERSION") }},
 		{"claude", r.claude},
 		{"go", r.golang},
@@ -121,6 +127,13 @@ func Refresh(ctx context.Context, env string, src Sources, cutoff, now time.Time
 		{"base image", r.baseImage},
 	}
 	var warnings []string
+	warning, err := r.paseo(ctx, paseo)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if warning != "" {
+		warnings = append(warnings, warning)
+	}
 	for _, s := range steps {
 		if err := s.fn(ctx); err != nil {
 			warnings = append(warnings, fmt.Sprintf("%s: %v (kept the current pin)", s.name, err))
@@ -133,7 +146,7 @@ func Refresh(ctx context.Context, env string, src Sources, cutoff, now time.Time
 			changes = append(changes, fmt.Sprintf("%s: %s -> %s", k, cur[k], v))
 		}
 	}
-	return out, changes, warnings
+	return out, changes, warnings, nil
 }
 
 type resolver struct {
@@ -174,17 +187,50 @@ func (r *resolver) getJSON(ctx context.Context, url string, out any) error {
 	return json.Unmarshal(b, out)
 }
 
-// npm pins pkg to its newest stable version published before the npm cutoff (NPM_BEFORE, which
-// npm install --before also applies to the package itself).
-func (r *resolver) npm(ctx context.Context, pkg, key string) error {
+// paseo pins Paseo to version, whatever npm has newer. npm install --before (NPM_BEFORE) finds no
+// version published later, so one inside the cooldown is refused here, with the reason. When npm
+// does not answer that is left to the build, with a warning.
+func (r *resolver) paseo(ctx context.Context, version string) (warning string, err error) {
+	if _, ok := semver(version); !ok {
+		return "", fmt.Errorf("%q is not a stable version of Paseo", version)
+	}
+	times, err := r.npmTimes(ctx, "@getpaseo/cli")
+	if err != nil {
+		r.set("PASEO_VERSION", version)
+		return fmt.Sprintf("paseo: %v (took %s without a look at its age)", err, version), nil
+	}
+	at, ok := times[version]
+	if !ok {
+		return "", fmt.Errorf("npm has no Paseo %s", version)
+	}
+	if at.After(r.npmCutoff) {
+		return "", fmt.Errorf("the proven Paseo %s was published %s, inside the cooldown (npm installs only what was out at %s): a later build takes it",
+			version, at.Format(time.RFC3339), r.npmCutoff.Format(time.RFC3339))
+	}
+	r.set("PASEO_VERSION", version)
+	return "", nil
+}
+
+// npmTimes is when each version of pkg was published.
+func (r *resolver) npmTimes(ctx context.Context, pkg string) (map[string]time.Time, error) {
 	var doc struct {
 		Time map[string]time.Time `json:"time"`
 	}
 	if err := r.getJSON(ctx, r.src.NPM+"/"+strings.Replace(pkg, "/", "%2F", 1), &doc); err != nil {
+		return nil, err
+	}
+	return doc.Time, nil
+}
+
+// npm pins pkg to its newest stable version published before the npm cutoff (NPM_BEFORE, which
+// npm install --before also applies to the package itself).
+func (r *resolver) npm(ctx context.Context, pkg, key string) error {
+	times, err := r.npmTimes(ctx, pkg)
+	if err != nil {
 		return err
 	}
 	best := ""
-	for v, at := range doc.Time {
+	for v, at := range times {
 		if _, ok := semver(v); !ok || at.After(r.npmCutoff) {
 			continue
 		}

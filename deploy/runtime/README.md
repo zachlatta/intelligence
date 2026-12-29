@@ -76,7 +76,7 @@ the two variables nothing is written. `intelligence runner` (T2.3) takes this jo
 
 ## Building
 
-On a Linux amd64 host with Docker, Go, git and python3:
+On a Linux amd64 host with Docker, Go, git, make and python3:
 
 ```
 RUNTIME_GATEWAY_CA=<path to the gateway CA certificate> deploy/runtime/build
@@ -167,21 +167,28 @@ catalog with them. So the image builder rebuilds and publishes it every Monday, 
 Friday at 10:00 UTC (`systemd/runtime-image-rebuild.timer`), after that day's devbox rebuild
 (07:00 UTC), with `rebuild`:
 
-1. `deploy/devbox/refreshversions` writes a copy of `versions.env` to `.factory-scratch/runtime/`
-   with every input at its newest release at least a day old (the devbox rebuild's rule, so both
-   images normally run the same CLIs); the version ends in `-v<hash of its pins>`.
+1. `intelligence paseo proven-version` names the newest Paseo a machine has proven
+   (docs/hosts-and-scheduling.md, "The Paseo version of new images"), and
+   `deploy/devbox/refreshversions` writes a copy of `versions.env` to `.factory-scratch/runtime/`
+   with that Paseo and every other input at its newest release at least a day old (the devbox
+   rebuild's rule, so both images normally run the same CLIs); the version ends in `-v<hash of its
+   pins>`.
 2. `build` builds, checks and pushes it (`RUNTIME_PUSH=1`) with the gateway CA.
-3. `intelligence runtime-image publish` records it; then the local tags are removed and the
+3. `intelligence paseo proven-version --installed <what the image's paseo --version said>` asks
+   again: an image whose Paseo is older than the proven version, or not proven, is not published, so
+   no run starts from it. `build` and `runtime-image publish` by hand (above) do not ask.
+4. `intelligence runtime-image publish` records it; then the local tags are removed and the
    manifest is kept in `.factory-scratch/runtime/`.
 
 It refuses to start without `RUNTIME_GATEWAY_CA` (the server would refuse the image) or with local
 changes in the checkout. `RUNTIME_REBUILD_NO_PUBLISH=1` builds and checks without pushing or
-publishing; `RUNTIME_REBUILD_SKIP_REFRESH=1` builds from the committed pins.
+publishing; `RUNTIME_REBUILD_SKIP_REFRESH=1` builds from the committed pins,
+if their Paseo is the proven version.
 
 To set up a builder: a permanent, enrolled host (`~/.config/intelligence/host.env` and
 `host.key`, or `HOST_SERVER`/`HOST_KEY_FILE` in the env file) named in the server's
 `RUNTIME_IMAGE_PUBLISHERS`, with Docker logged in to `ghcr.io` with a `write:packages` token
-(`registry-login` with that token's file), Go, git, python3 and `agy`. Clone the repository to
+(`registry-login` with that token's file), Go, git, make, python3 and `agy`. Clone the repository to
 `~/.local/share/intelligence-runtime-image`, keep the gateway CA certificate (no key) on the host,
 put the host's `PATH`, `RUNTIME_GATEWAY_CA=<its path>` and any `RUNTIME_AGY` in
 `~/.config/intelligence/runtime-image-rebuild.env`, install the two units from `systemd/` as user

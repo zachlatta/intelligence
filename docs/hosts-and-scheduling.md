@@ -483,6 +483,44 @@ later change there (`updatedAt`) over the v2 record, removes nothing, never writ
 refuses while the daemon runs. `--check` only reports, runs beside a live daemon, and exits 1 when
 the v2 file is missing a change.
 
+**Paseo 0.23 moves its stores into `~/.paseo/paseo.db`.** Its first start imports the agents, workspaces
+and receipts into tables there, writes the row `legacy_json_import_v1` in each store's meta table and
+renames the files to `*.migrated`. From that row on it never reads the files again, so the row decides
+here too:
+
+- `intelligence paseo reconcile-workspaces` refuses such a home (`workspace_registry_meta`, or the
+  marker `projects/workspaces.v2.json.sqlite-migrated`), changes nothing and exits 1, with `--check`
+  too. It also refuses when it cannot read the database to tell. An older Paseo started on a moved
+  home shows no workspaces and no sessions: put back a copy of the home made before the move.
+- The `Paseo GUI` tag comes from the creation receipts: from `creations/`, else from
+  `creation_claims` and `creation_receipts` when `creation_store_meta` has the row. A database that
+  cannot be read is an error that is tried again, never "no receipt".
+
+The host opens the database read-only, beside a running daemon or without one, with the pure Go
+driver `modernc.org/sqlite`: the client is built without cgo for Linux and macOS, and a host need not
+have a `sqlite3` command.
+
+### The Paseo version of new images
+
+New devboxes and run containers get the Paseo of their image, so the scheduled rebuilds
+(`deploy/devbox/rebuild`, `deploy/runtime/rebuild`) take the newest version a machine has proven, not
+npm's newest. `intelligence paseo proven-version`, on the image builder, prints it. It is the newer of:
+
+- the newest stable version in `proven` of the Paseo updater's record,
+  `~/.local/state/paseo-update/state.json` (`{"proven": {"<version>": {"host", "at"}}}`);
+- the stable version every connected machine runs now (`host_status`: online, connected, not
+  archived), unless the record's `first` says a machine is still trying it.
+
+A version under an unexpired hold (`~/.config/paseo-update/holds/<version>.json`, which a rollback
+writes) is neither. So a new release reaches images by itself once it is proven, and stops at a
+rollback. With no record the machines alone decide.
+
+It refuses, and nothing is built or published, when neither gives a version: the machines differ,
+one reports no stable version, none is connected, or the server does not answer. It always refuses
+when the record or a hold is there but cannot be read. Each rebuild asks before the build and again
+before it publishes, with what the built image's own `paseo --version` said (`--installed`): any other
+version, older or newer, is refused.
+
 ### Unattended permission recovery
 
 The host watches pending permissions from its initial agent read and pushed updates once a

@@ -141,9 +141,10 @@ name `gemini-4-neon` with a thinking level then fail with "Model or thinking una
 permanent host rebuilds it every Monday, Wednesday and Friday (`systemd/devbox-image-rebuild.timer`)
 with `rebuild`:
 
-1. `refreshversions` writes a copy of `versions.env` to `.factory-scratch/devbox/` with every input at
-   its newest release that is at least a day old: the apt snapshot and npm cutoff (that day's
-   midnight), Paseo, Codex, Claude Code's stable channel, Go, Node (same major), Bun, uv, Docker CE,
+1. `intelligence paseo proven-version` names the newest Paseo a machine has proven (below), and
+   `refreshversions` writes a copy of `versions.env` to `.factory-scratch/devbox/` with that Paseo and
+   every other input at its newest release that is at least a day old: the apt snapshot and npm
+   cutoff (that day's midnight), Codex, Claude Code's stable channel, Go, Node (same major), Bun, uv, Docker CE,
    Tailscale, Chrome and the `ubuntu` base digest, each sha256 from its vendor (Go, Docker CE,
    Tailscale, Chrome and the base digest have no release time to read, so they take the newest). A source it cannot read
    keeps its pin, with a warning. The committed `versions.env` stays the baseline.
@@ -152,10 +153,18 @@ with `rebuild`:
 3. The built image must run `paseo`, `codex`, `claude` and `chromium` at the pinned versions, with
    Paseo at least `MinDevboxPaseoVersion` (`internal/hostclient/paseoversion.go`), and pass
    `image/check-ocr-heic`: `tesseract` has English and `heif-convert` decodes a HEIC picture.
-4. `intelligence devbox-image publish <manifest>` publishes it through the image catalog (below).
+4. `intelligence paseo proven-version --installed <what the image's paseo --version said>` asks again:
+   an image whose Paseo is older than the proven version, or not proven, is not published.
+5. `intelligence devbox-image publish <manifest>` publishes it through the image catalog (below).
+
+**Which Paseo is proven** is the same question for this image and the run image
+(`deploy/runtime/rebuild`), and docs/hosts-and-scheduling.md, "The Paseo version of new images", has the
+answer. When there is none the rebuild stops before it builds, and the active image stays. A version
+proven within a day of its release waits for a later build, as npm installs nothing newer than the
+cutoff.
 
 To set up a builder: the host must be enrolled (`~/.config/intelligence/host.env` and `host.key`),
-have Docker, Go, git, python3, zstd, `agy` and `pdw`, and be named in the server's
+have Docker, Go, git, make, python3, zstd, `agy` and `pdw`, and be named in the server's
 `DEVBOXES_IMAGE_PUBLISHERS`. Clone the repository to `~/.local/share/intelligence-devbox-image`, put
 the host's `PATH` (and any `DEVBOX_MIRRORS`, `DEVBOX_AGY`, `DEVBOX_PDW`) in
 `~/.config/intelligence/devbox-image-rebuild.env`, install the two units from `systemd/` as user

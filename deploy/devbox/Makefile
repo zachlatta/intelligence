@@ -10,9 +10,11 @@ image:
 rebuild:
 	./rebuild
 
-# a refreshed copy of versions.env in .factory-scratch/devbox (the committed file is unchanged)
+# a refreshed copy of versions.env in .factory-scratch/devbox (the committed file is unchanged), with
+# the Paseo version the machines have proven, or PASEO=
 refresh-versions:
-	cd ../.. && go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env -out .factory-scratch/devbox/versions.refreshed.env
+	cd ../.. && go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env \
+		-paseo "$${PASEO:-$$(intelligence paseo proven-version)}" -out .factory-scratch/devbox/versions.refreshed.env
 
 # the private image bucket: created if missing, then checked (reachable, unsigned listing refused).
 # Same environment as upload.

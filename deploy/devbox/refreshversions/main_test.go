@@ -31,7 +31,7 @@ func upstream(t *testing.T, broken map[string]bool) *httptest.Server {
 	mux.HandleFunc("/npm/@getpaseo%2Fcli", guard("paseo", func(w http.ResponseWriter, r *http.Request) {
 		js(w, map[string]any{"time": map[string]string{
 			"created": "2023-01-01T00:00:00Z", "modified": "2024-03-09T19:15:55Z",
-			"0.15.4": "2024-02-01T00:00:00Z", "0.18.2": "2024-03-06T06:12:22Z",
+			"0.15.4": "2024-02-01T00:00:00Z", "0.17.5": "2024-03-01T00:00:00Z", "0.18.2": "2024-03-06T06:12:22Z",
 			"0.19.0-beta.1": "2024-03-08T14:20:26Z", "0.19.0": "2024-03-09T08:24:58Z", "0.19.1": "2024-03-09T19:15:55Z",
 		}})
 	}))
@@ -113,12 +113,15 @@ func TestRefreshMovesEveryPinPastTheCooldown(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2024, 3, 10, 2, 0, 0, 0, time.UTC)
-	got, changes, warnings := Refresh(context.Background(), string(env), sources(upstream(t, nil)), now.Add(-24*time.Hour), now)
+	got, changes, warnings, err := Refresh(context.Background(), string(env), sources(upstream(t, nil)), "0.17.5", now.Add(-24*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	m := parseEnv(got)
 	want := map[string]string{
 		"APT_SNAPSHOT":      "20240309T000000Z",
 		"NPM_BEFORE":        "2024-03-09T00:00:00Z",
-		"PASEO_VERSION":     "0.18.2", // 0.19.x are inside the cooldown; betas never count
+		"PASEO_VERSION":     "0.17.5", // the proven version: 0.18.2 is out long enough too, but no machine has proven it
 		"CODEX_VERSION":     "0.173.0",
 		"CLAUDE_VERSION":    "2.1.340",
 		"CLAUDE_SHA256":     sha('c'),
@@ -157,11 +160,11 @@ func TestRefreshMovesEveryPinPastTheCooldown(t *testing.T) {
 	}
 	found := false
 	for _, c := range changes {
-		if strings.HasPrefix(c, "PASEO_VERSION: ") && strings.HasSuffix(c, "-> 0.18.2") {
+		if strings.HasPrefix(c, "PASEO_VERSION: ") && strings.HasSuffix(c, "-> 0.17.5") {
 			found = true
 		}
 	}
-	if !found && parseEnv(string(env))["PASEO_VERSION"] != "0.18.2" {
+	if !found && parseEnv(string(env))["PASEO_VERSION"] != "0.17.5" {
 		t.Errorf("changes = %q, want the Paseo bump", changes)
 	}
 }
@@ -174,11 +177,17 @@ func TestRefreshKeepsPinsWhoseSourceIsDown(t *testing.T) {
 	}
 	cur := parseEnv(string(env))
 	now := time.Date(2024, 3, 10, 2, 0, 0, 0, time.UTC)
-	got, _, warnings := Refresh(context.Background(), string(env), sources(upstream(t, map[string]bool{"paseo": true, "chrome": true, "base": true})),
-		now.Add(-24*time.Hour), now)
+	got, _, warnings, err := Refresh(context.Background(), string(env), sources(upstream(t, map[string]bool{"paseo": true, "chrome": true, "base": true})),
+		"0.17.5", now.Add(-24*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	m := parseEnv(got)
-	if m["PASEO_VERSION"] != cur["PASEO_VERSION"] || m["BASE_IMAGE"] != cur["BASE_IMAGE"] {
-		t.Errorf("a down source changed its pin: paseo %q, base %q", m["PASEO_VERSION"], m["BASE_IMAGE"])
+	if m["PASEO_VERSION"] != "0.17.5" { // comes from the machines, not from npm
+		t.Errorf("PASEO_VERSION = %q with npm down, want the proven 0.17.5", m["PASEO_VERSION"])
+	}
+	if m["BASE_IMAGE"] != cur["BASE_IMAGE"] {
+		t.Errorf("a down source changed its pin: base %q", m["BASE_IMAGE"])
 	}
 	if m["CHROME_VERSION"] == "" || m["CHROME_VERSION"] != cur["CHROME_VERSION"] || m["CHROME_SHA256"] != cur["CHROME_SHA256"] {
 		t.Errorf("a down source changed Chrome's pin: %q", m["CHROME_VERSION"])
@@ -190,6 +199,25 @@ func TestRefreshKeepsPinsWhoseSourceIsDown(t *testing.T) {
 	for _, w := range []string{"paseo", "chrome", "base image"} {
 		if !strings.Contains(joined, w) {
 			t.Errorf("warnings %q missing %q", joined, w)
+		}
+	}
+}
+
+// npm install --before cannot install a version published inside the cooldown, and one npm does not
+// know cannot be installed at all: the refresh says so instead of pinning another version.
+func TestRefreshRefusesAProvenPaseoThatCannotBeInstalled(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2024, 3, 10, 2, 0, 0, 0, time.UTC)
+	for version, why := range map[string]string{
+		"0.19.0":        "cooldown", // published after the cutoff's midnight
+		"0.18.9":        "npm has no",
+		"":              "not a stable version",
+		"0.18":          "not a stable version",
+		"0.19.0-beta.1": "not a stable version",
+	} {
+		_, _, _, err := Refresh(context.Background(), "PASEO_VERSION=0.15.4\n", sources(upstream(t, nil)), version, now.Add(-24*time.Hour), now)
+		if err == nil || !strings.Contains(err.Error(), why) {
+			t.Errorf("Paseo %q: %v, want %q", version, err, why)
 		}
 	}
 }
