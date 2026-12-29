@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 )
@@ -25,8 +24,8 @@ const oldBigrams = `CREATE FUNCTION pg_temp.old_bigrams(s text) RETURNS text[] L
 $$`
 
 // TestBotMessageBigrams: the index on bot_message_bigrams is not made again when the function changes, so
-// every text must keep the bigrams it had. A long text takes about a third of the time it took. Both are
-// timed on one connection, in turns, so a busy machine slows both.
+// every text must keep the bigrams it had. That a long message saves
+// in time is for TestBotMessageSearchLargeUnbrokenBody in internal/web.
 func TestBotMessageBigrams(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -38,16 +37,14 @@ func TestBotMessageBigrams(t *testing.T) {
 	if _, err := c.Exec(ctx, oldBigrams); err != nil {
 		t.Fatal(err)
 	}
-	of := func(function, text string) ([]string, time.Duration) {
+	of := func(function, text string) []string {
 		t.Helper()
 		var got []string
-		start := time.Now()
 		if err := c.QueryRow(ctx, "SELECT "+function+"($1)", text).Scan(&got); err != nil {
 			t.Fatal(err)
 		}
-		took := time.Since(start)
 		slices.Sort(got)
-		return got, took
+		return got
 	}
 	rnd := rand.New(rand.NewPCG(1, 2))
 	random := func(n int, alphabet string) string {
@@ -62,25 +59,11 @@ func TestBotMessageBigrams(t *testing.T) {
 	for range 200 {
 		texts = append(texts, random(rnd.IntN(60), "aAbB1 \t\n\u00a0\u2003\u3000éÉe\u0301İiıIßẞΣσς東京👩\u200d%_\\'"))
 	}
+	texts = append(texts, strings.Repeat("abcdefghij0123456789", 10000)+"kö東京unbroken99")
 	for _, text := range texts {
-		got, _ := of("bot_message_bigrams", text)
-		if want, _ := of("pg_temp.old_bigrams", text); !slices.Equal(got, want) {
-			t.Errorf("bigrams of %q = %q, want %q", text, got, want)
+		got := of("bot_message_bigrams", text)
+		if want := of("pg_temp.old_bigrams", text); !slices.Equal(got, want) {
+			t.Errorf("bigrams of %.200q = %q, want %q", text, got, want)
 		}
 	}
-
-	long := strings.Repeat("abcdefghij0123456789", 10000) + "kö東京unbroken99"
-	before, now := time.Hour, time.Hour
-	for range 3 {
-		want, old := of("pg_temp.old_bigrams", long)
-		got, took := of("bot_message_bigrams", long)
-		if !slices.Equal(got, want) {
-			t.Fatalf("a long text has the bigrams %q, want %q", got, want)
-		}
-		before, now = min(before, old), min(now, took)
-	}
-	if now >= before {
-		t.Errorf("a long text takes %v, and took only %v before", now, before)
-	}
-	t.Logf("a long text: %v, before %v", now, before)
 }
