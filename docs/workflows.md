@@ -1401,7 +1401,8 @@ that can start it now: 72% of its memory and 85% of its processor with this run 
 
 **Overflow.** Such a run queued because its host has no room moves at the next
 pass of the queue (at most 15 seconds) to the machine with the most room of those that can start it at
-once; while its own host can, it stays. It keeps its place by age. Only a run that
+once; while its own host can, it stays. A permanent host that is usually full takes it only when it had room
+at least as often as the run's own host (Usual room, below). It keeps its place by age. Only a run that
 has done no work moves: not one that has started, was answered back into the queue, or came home from
 a devbox. A schedule's run overflows to permanent hosts only, never to a devbox, and only when its
 schedule names no host: schedules older than this rule were each given their workflow's host by
@@ -4136,12 +4137,20 @@ named a host for, a long wait, a release from dependencies, or a start retry who
 host must have had room for it in at least half of the minutes of its last 6 hours (`host_minutes`,
 judged by the host's own limits and the check that decides there, the stops of the dynamic check
 included, with what runs used in them counted as used: `internal/workflow/usual_room.go`), as well as
-now. A small host that looks free for a minute is passed over, and the run waits where it is or goes to
-the next one, also when a dependency releases it while its own host is disconnected. Only a released run
+now. When the run's own host was as full, waiting there is no better: a host with room now but less than
+that usual share still takes the run when it had room in at least as large a share of those hours as the
+host the run waits on, judged the same way by that host's own limits. The run goes to such a host only to
+start at once, never to queue there. This needs an hour of history of the run's own host, and that it is
+a permanent one (no laptop or burst devbox); otherwise the half decides alone. A small host that looks
+free for a minute is passed over, and the run waits where it is or goes to
+the next one, also when a dependency releases it while its own host is disconnected. When a host with
+room now is passed over so, `queue_reason` says it with both hosts' numbers: "it stays on host-1, its
+workflow's own: host-2 has room now, but had room for it in only 30 of its last 300 minutes (10%): under
+half, and a smaller share than host-1's 60 of 300 (20%)". Only a released run
 whose own host lacks its repository goes to a host without usual room, as it would fail where it is. The
 hours are judged by their own minutes, also on a host that has since stopped sending any, and judging
 them changes nothing on the host: a saved setup it is making goes on until a run asks for room there. The
-history is read before any queue lock is taken. With under an hour of it, room now decides alone, as it does for burst devboxes, for immediate
+history is read before any queue lock is taken, once for each host in a pass of the queue. With under an hour of it, room now decides alone, as it does for burst devboxes, for immediate
 runs, for a new run's first host, and when a person or an agent chooses the host, `auto` included.
 
 The server starts queued runs on a host, in order, each that the projection leaves room for (above;

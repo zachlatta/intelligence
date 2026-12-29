@@ -193,8 +193,13 @@ func (e *Engine) mostRoom(ctx context.Context, tx pgx.Tx, hosts []string, home s
 
 // waitsHere says, after why a run has to wait on host, why it waits there though nobody named it.
 func waitsHere(host, home string) string {
+	return "; nobody named a machine for it, so it waits on " + ownWords(host, home) + ", and goes to the one with the most room once any can start it"
+}
+
+// ownWords is host, and that it is the workflow's own when it is home.
+func ownWords(host, home string) string {
 	if host == home {
 		host += ", its workflow's own"
 	}
-	return "; nobody named a machine for it, so it waits on " + host + ", and goes to the one with the most room once any can start it"
+	return host
 }

@@ -484,8 +484,10 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		c.away = away
 		return c, nil
 	}
-	if err := scheduler.YieldBuild(ctx, tx, host, now); err != nil {
-		return nil, err
+	if ctx.Value(lookingKey{}) == nil { // passedOver asks for no room
+		if err := scheduler.YieldBuild(ctx, tx, host, now); err != nil {
+			return nil, err
+		}
 	}
 	diskFree, err := loadHostDiskFree(ctx, tx, host)
 	if err != nil {
@@ -1400,6 +1402,7 @@ func (e *Engine) recordAdmission(ctx context.Context, tx pgx.Tx, runID, host, st
 // (room). Runs started by hand go first, then immediate runs, which start whatever the load.
 func (e *Engine) StartQueued(ctx context.Context) error {
 	e.refreshWorkflowCPU(ctx)
+	ctx = withUsualPass(ctx)
 	var errs []error
 	if err := e.ReconcileDependencies(ctx); err != nil {
 		errs = append(errs, err)

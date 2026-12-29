@@ -199,9 +199,9 @@ func (r run) placedOnRelease() bool {
 
 // placeReleased places a run nobody named a host for whose dependencies are done, before its release
 // checks its repository on its host: on the connected, available host with its repository that has the
-// most room (mostRoom) and has had room most of the last hours, else such a host without room now (its
-// own first), where it queues. With none that usually has room it stays with its own host, connected or
-// not, unless that will not do (releaseHosts): then any connected one with the repository will. With none
+// most room (mostRoom) and has had room most of the last hours, or as often as its own host (usualHosts),
+// else a host that usually has room but none now (its own first), where it queues. With none of those it
+// stays with its own host, connected or not, unless that will not do (releaseHosts): then any connected one with the repository will. With none
 // connected, it goes to a host of the account's that reports it. It stays when its host is one of those,
 // or when no host of the account's reports the repository (the release then fails it, saying so).
 // The caller holds lockReleaseQueues and the run's row, and read the usual room before (withReleaseRoom).
@@ -255,8 +255,13 @@ func (e *Engine) placeReleased(ctx context.Context, tx pgx.Tx, r run) (run, erro
 		if len(repos) > 0 {
 			ref = repos[0]
 		}
-		usual, _ := usualFrom(ctx, hosts)
-		if len(usual) == 0 { // its own host is not among them, and none of them usually has room
+		read := usualFrom(ctx)
+		ask := r.asks(ref, len(repos) > 0, r.Priority, rk.Tier)
+		if target, why, err = e.mostRoom(ctx, tx, read.movable(hosts), r.Def.Host, ask); err != nil {
+			return r, err
+		}
+		usual := read.usual(hosts)
+		if target == "" && len(usual) == 0 { // its own host is not among them, and none of them usually has room
 			if len(repos) == 0 {
 				return r, nil
 			}
@@ -264,9 +269,9 @@ func (e *Engine) placeReleased(ctx context.Context, tx pgx.Tx, r run) (run, erro
 				return r, err
 			}
 			usual = hosts // its own host will not do: it lacks the repository, or is a devbox the run cannot use
-		}
-		if target, why, err = e.mostRoom(ctx, tx, usual, r.Def.Host, r.asks(ref, len(repos) > 0, r.Priority, rk.Tier)); err != nil {
-			return r, err
+			if target, why, err = e.mostRoom(ctx, tx, usual, r.Def.Host, ask); err != nil {
+				return r, err
+			}
 		}
 		if target == "" {
 			target = preferring(usual, r.Host)[0]
@@ -883,8 +888,8 @@ func moverWords(ctx context.Context) string {
 // runs for host auto, and runs whose maker named no host (mayOverflowSQL), whenever theirs has none;
 // and runs on a non-ephemeral host onto any ready ephemeral burst host that they may use
 // (devbox_logins.go), has the repository and has room. A permanent host must also have had room most of
-// the last hours (usual_room.go). A run on a host someone named stays there. One
-// whose maker is unknown (host_named NULL) is moved once, after waiting there longer than
+// the last hours, or as often as the run's own host (usual_room.go). A run on a host someone named stays
+// there. One whose maker is unknown (host_named NULL) is moved once, after waiting there longer than
 // Limits.ReplaceAfter. Running runs are never moved.
 func (e *Engine) replaceQueued(ctx context.Context) error {
 	ctx = withCandidateMemo(ctx)
@@ -953,16 +958,24 @@ const unbegunSQL = `(r.runtime = 'paseo' AND NOT r.start_retry_queued AND r.star
 	AND r.resume_queued_at IS NULL AND r.workspace_id = '' AND (NOT r.started_by_hand OR r.host_auto))`
 
 // whyHere is what a run r that waits on its host, and that the queue may move at once, adds to why it
-// waits ("" for any other): which other hosts cannot take it only because it is not clear which of
-// several folders is its project (repoPlaces.unclear), and that it waits there though nobody named the
+// waits: which hosts with room now it was kept from, as they usually lack it (notePassedOver, for a run
+// that may move only after a long wait too), and ("" for any other) which other hosts cannot take it only
+// because it is not clear which of several folders is its project (repoPlaces.unclear), and that it waits there though nobody named the
 // host. They are the hosts replaceOne would choose among otherwise. places are r's account's.
 func (e *Engine) whyHere(ctx context.Context, tx pgx.Tx, r run, places repoPlaces) (string, error) {
 	if r.Status != Queued || len(places) < 2 {
 		return "", nil
 	}
 	var movable bool
-	if err := tx.QueryRow(ctx, "SELECT "+unbegunSQL+" AND (r.host_auto OR "+mayOverflowSQL+") FROM workflow_runs r WHERE r.id = $1", r.ID).Scan(&movable); err != nil || !movable {
+	if err := tx.QueryRow(ctx, "SELECT "+unbegunSQL+" AND (r.host_auto OR "+mayOverflowSQL+") FROM workflow_runs r WHERE r.id = $1", r.ID).Scan(&movable); err != nil {
 		return "", err
+	}
+	passed := passedOverNote(ctx, r)
+	if !movable {
+		if passed != "" {
+			passed = "; it stays on " + ownWords(r.Host, r.Def.Host) + ": " + passed
+		}
+		return passed, nil
 	}
 	unclear, err := e.keptByUnclearProject(ctx, tx, r, places)
 	if err != nil {
@@ -970,6 +983,9 @@ func (e *Engine) whyHere(ctx context.Context, tx pgx.Tx, r run, places repoPlace
 	}
 	if unclear != "" {
 		unclear = "; " + unclear
+	}
+	if passed != "" {
+		return unclear + "; nobody named a machine for it, but it stays on " + ownWords(r.Host, r.Def.Host) + ": " + passed, nil
 	}
 	return unclear + waitsHere(r.Host, r.Def.Host), nil
 }
@@ -1065,9 +1081,12 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 	if others, err = e.filterDevboxLifetime(ctx, tx, others, r.Account, r.WorkflowID, e.Now()); err != nil || len(others) == 0 && !leaves {
 		return err
 	}
-	if others, err = e.usualHosts(ctx, tx, others, r, repoRef{r.Host, r.Repo}, r.ProjectSelected); err != nil || len(others) == 0 && !leaves {
+	usual, err := e.usualHosts(ctx, tx, others, r, repoRef{r.Host, r.Repo}, r.ProjectSelected)
+	if err != nil {
 		return err
 	}
+	all := others
+	others = usual.movable(all)
 	if err := lockQueues(ctx, tx, append([]string{r.Host, home}, others...)...); err != nil {
 		return err
 	}
@@ -1116,8 +1135,15 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 	if h, err := e.firstWithRoom(ctx, tx, []string{r.Host}, ask); err != nil || h != "" {
 		return err
 	}
+	// mostRoom is the host it goes to; with none, the run says which with room now it was kept from.
+	mostRoom := func() (host, why string, err error) {
+		if host, why, err = e.mostRoom(ctx, tx, others, r.Def.Host, ask); err == nil && host == "" {
+			err = e.notePassedOver(ctx, tx, r, usual, all, ask)
+		}
+		return host, why, err
+	}
 	if r.HostAuto {
-		h, why, err := e.mostRoom(ctx, tx, others, r.Def.Host, ask)
+		h, why, err := mostRoom()
 		if err != nil || h == "" {
 			return err
 		}
@@ -1141,7 +1167,7 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 		}
 	}
 	if overflows {
-		h, why, err := e.mostRoom(ctx, tx, others, r.Def.Host, ask)
+		h, why, err := mostRoom()
 		if err != nil || h == "" {
 			return err
 		}
@@ -1150,7 +1176,7 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 	if replaced || e.Limits.ReplaceAfter <= 0 || e.Now().Before(queuedAt.Add(e.Limits.ReplaceAfter)) {
 		return nil
 	}
-	h, why, err := e.mostRoom(ctx, tx, others, r.Def.Host, ask)
+	h, why, err := mostRoom()
 	if err != nil || h == "" {
 		return err
 	}
