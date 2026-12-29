@@ -3304,7 +3304,7 @@ func (e *Engine) recordDecision(ctx context.Context, tx pgx.Tx, r run, approve b
 		if err != nil {
 			return err
 		}
-		return e.approveChange(ctx, tx, r, event, "")
+		return e.approveChange(ctx, tx, r, event, SignoffChange{})
 	case agentTokenActorFrom(ctx).Deny:
 		return e.event(ctx, tx, r, "denied", ptr(r.Step), nil, recorded)
 	}

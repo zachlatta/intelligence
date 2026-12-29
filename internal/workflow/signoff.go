@@ -177,9 +177,12 @@ func (e *Engine) decideSignoff(ctx context.Context, tx pgx.Tx, r run, id int64, 
 		if err != nil {
 			return "", err
 		}
-		approved := ""
+		var approved SignoffChange
 		if head := signoffHead(ctx); head != nil {
-			approved = *head
+			approved.Head = *head
+		}
+		if change != nil {
+			approved.Base = change.Base
 		}
 		if err := e.approveChange(ctx, tx, r, event, approved); err != nil {
 			return "", err
@@ -266,6 +269,9 @@ func (e *Engine) signoffChangeRead(ctx context.Context, c fleet.Command, res hos
 			decideCtx = withCheckpointDelivery(decideCtx, res.RunContainer.Checkpoint)
 		}
 		d := signoff.Decide(ctx, signoff.PolicyRisk, false, change, e.classifier())
+		if !d.Human && (change == nil || !commitRe.MatchString(change.Base) || !commitRe.MatchString(change.Head) || change.Head != res.RunContainer.Checkpoint.Head) {
+			d = signoff.Decision{Human: true, Reasons: []string{"the checkpoint must identify the committed range reviewed separately from the working tree"}}
+		}
 		d = setupNeedsPerson(d, change)
 		if change == nil && c.Error != "" {
 			d.Reasons = append(d.Reasons, "the checkpoint failed: "+c.Error)

@@ -992,7 +992,10 @@ or `back`):
   then it is told the outcome.
 - **The run's own change.** The runner reads the change from the merge base of HEAD and
   `origin/<base>` (`runner.reviewChange`), so work the base branch gained meanwhile is not counted
-  as the run's; the checkpoint's bundle, restore and delivery still go from the branch's tip. It
+  as the run's. It reviews the committed range through HEAD and the working changes on top
+  separately. Each version contributes its paths and added lines. The checkout first fetches any
+  file contents of the change it lacks (it is a blobless clone). The checkpoint's bundle,
+  restore and delivery still go from the branch's tip. It
   holds the change for Zach (`signoff.Diff.Hold`, the reasons `ancestry:` and `overlap:`) when that
   is unclear: no merge base or several (a criss-cross merge), a shallow checkout, a base branch
   reset under the run, or work both sides changed. A reset shows by the commit the run started
@@ -1012,12 +1015,17 @@ or `back`):
   Makefile), agent instructions (`AGENTS.md`, `CLAUDE.md`) or a file that decides what a public
   repository shows (`.gitignore`, `.gitleaks*`, `hygiene/`, `.intelligence/`). When none match, an
   independent content classifier (`signoff.Classifier`; the default is deterministic) needs him for
-  more than 50 files or 2,000 changed lines, more than 10 deletions, a non-image binary, a change
+  more than 50 files or 2,000 changed lines, more than 10 deletions, any file Git treats as binary
+  (including by attribute), a change
   too large to read, or an added line that looks like a private key or credential, a schema change,
   a program run, a download piped into a shell or TLS checks turned off. A change that could not
   be read or is held needs him; an empty one is approved.
 - **Approved.** A `signoff_auto` event records the reasons and the run moves on to its next step
-  by itself, as by `next`.
+  by itself, as by `next`. A risk approval records the merge base and HEAD in
+  `signoff_changes`. In `signoff_reviews.files`, edits on top have `uncommitted: true`.
+  Before an ordinary land or a container train can push, the runner checks the approved
+  range against the freshly fetched branch and compares the complete committed path list,
+  including both names of a rename. A change needs a fresh review if those checks disagree.
 - **Needs Zach.** A `signoff_required` event records the reasons; the run stays on the step, and
   only his Approve sign-off in a signed-in browser, in an MCP Apps chat's sign-off card with his
   password (`show_signoff`, Inline review cards in MCP Apps hosts), or by an agent approval token he

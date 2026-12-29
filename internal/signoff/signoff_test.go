@@ -109,7 +109,8 @@ func TestContentClassifier(t *testing.T) {
 			return d
 		}(), "deletes"},
 		{"binary", &Diff{Files: []File{{Path: "bin/tool", Status: "A", Binary: true}}}, "binary"},
-		{"image", &Diff{Files: []File{{Path: "docs/shot.png", Status: "A", Binary: true}}}, ""},
+		{"image", &Diff{Files: []File{{Path: "docs/shot.png", Status: "A", Binary: true}}}, "binary"},
+		{"deleted binary", &Diff{Files: []File{{Path: "docs/data", Status: "D", Binary: true}}}, "binary"},
 		{"truncated", &Diff{Files: []File{{Path: "docs/a.md", Status: "M", Added: 1}}, Truncated: true}, "too large to read"},
 	} {
 		high, reasons, err := c.Classify(ctx, tc.d)
@@ -133,6 +134,32 @@ type stubClassifier struct {
 	reasons []string
 	err     error
 	calls   int
+}
+
+func TestRiskRequiresReadableContent(t *testing.T) {
+	t.Parallel()
+	for _, d := range []*Diff{
+		{Files: []File{{Path: "sample", Status: "M", Binary: true}}},
+		{Truncated: true},
+	} {
+		if got := Decide(t.Context(), PolicyRisk, false, d, &stubClassifier{}); !got.Human {
+			t.Errorf("need a person for %+v", d)
+		}
+	}
+}
+
+// A file with a committed and an uncommitted version is one file in the reasons a person reads.
+func TestReasonsCountBothVersionsOnce(t *testing.T) {
+	t.Parallel()
+	both := func(binary bool) *Diff {
+		return &Diff{Files: []File{{Path: "guide.md", Status: "A", Binary: binary}, {Path: "guide.md", Status: "M", Binary: binary, Uncommitted: true}}}
+	}
+	if got := Decide(t.Context(), PolicyRisk, false, both(false), &stubClassifier{}); got.Human || !strings.Contains(got.Reasons[0], "none of the 1 changed files") {
+		t.Errorf("want one changed file, got %+v", got)
+	}
+	if got := Decide(t.Context(), PolicyRisk, false, both(true), &stubClassifier{}); !got.Human || len(got.Reasons) != 1 {
+		t.Errorf("want one reason for the binary file, got %+v", got)
+	}
 }
 
 func (s *stubClassifier) Classify(context.Context, *Diff) (bool, []string, error) {

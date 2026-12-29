@@ -45,13 +45,16 @@ func reviewedEnvironment(r run, decision string, change *signoff.Diff) signoff.E
 // setupNeedsPerson has a person decide on a change whose commits change the environment file, or in which
 // it could not be read, whatever else was found of the change.
 func setupNeedsPerson(d signoff.Decision, change *signoff.Diff) signoff.Decision {
-	if d.Human || change == nil || change.Environment == nil {
+	if change == nil || change.Environment == nil {
 		return d
 	}
-	switch change.Environment.State {
-	case signoff.EnvironmentChanged:
-		return signoff.Decision{Human: true, Reasons: []string{"setup: the commits change " + runner.EnvironmentFile + ", which every later run starts with"}}
-	case signoff.EnvironmentUnread:
+	switch {
+	case change.Environment.State == signoff.EnvironmentChanged:
+		if !d.Human {
+			d = signoff.Decision{Human: true}
+		}
+		d.Reasons = append(d.Reasons, "setup: the commits change "+runner.EnvironmentFile+", which every later run starts with")
+	case !d.Human && change.Environment.State == signoff.EnvironmentUnread:
 		return signoff.Decision{Human: true, Reasons: []string{"setup: " + runner.EnvironmentFile + " could not be read: " + change.Environment.Reason}}
 	}
 	return d

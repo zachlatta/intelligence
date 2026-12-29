@@ -43,6 +43,8 @@ const (
 
 // Diff is a run's change against its base: every file it touches and the lines it adds.
 type Diff struct {
+	// Head identifies the commit read separately from the working tree.
+	Head  string `json:"head,omitempty"`
 	Files []File `json:"files"`
 	// Added is the change's added lines as `+++ b/<path>` headers each followed by its `+` lines
 	// (a zero-context unified diff without its removals), at most MaxAddedBytes.
@@ -93,12 +95,13 @@ type EnvironmentChange struct {
 // File is one changed path: Status is git's (A, M, D, R, C, T), OldPath a rename's or copy's
 // source, Added and Deleted its line counts (0 for a binary file).
 type File struct {
-	Path    string `json:"path"`
-	OldPath string `json:"oldPath,omitempty"`
-	Status  string `json:"status"`
-	Added   int    `json:"added"`
-	Deleted int    `json:"deleted"`
-	Binary  bool   `json:"binary,omitempty"`
+	Path        string `json:"path"`
+	OldPath     string `json:"oldPath,omitempty"`
+	Status      string `json:"status"`
+	Added       int    `json:"added"`
+	Deleted     int    `json:"deleted"`
+	Binary      bool   `json:"binary,omitempty"`
+	Uncommitted bool   `json:"uncommitted,omitempty"` // an edit on top of Head
 }
 
 // Classifier is the independent half of the risk policy: it reads the change (not the run's
@@ -133,7 +136,10 @@ func Decide(ctx context.Context, policy string, requireHuman bool, d *Diff, c Cl
 	if rules := PathRules(d); len(rules) > 0 {
 		return Decision{Human: true, Reasons: rules}
 	}
-	reasons := []string{fmt.Sprintf("paths: none of the %d changed files is high risk", len(d.Files))}
+	if why := unreadableContent(d); len(why) != 0 {
+		return Decision{Human: true, Reasons: why}
+	}
+	reasons := []string{fmt.Sprintf("paths: none of the %d changed files is high risk", changedFiles(d))}
 	high, why, err := c.Classify(ctx, d)
 	if err != nil {
 		return Decision{Human: true, Reasons: append(reasons, "classifier failed: "+err.Error())}
@@ -257,8 +263,8 @@ func PathRules(d *Diff) []string {
 }
 
 // ContentClassifier is the default Classifier: deterministic, and blind to the path rules. It
-// calls a change high risk when it is too big to review at a glance, deletes much, adds a binary
-// that is not an image, or adds a line that looks like a secret, a schema change, a program run,
+// calls a change high risk when it is too big to review at a glance, deletes much, touches a binary
+// file, or adds a line that looks like a secret, a schema change, a program run,
 // a piped install or TLS checks turned off.
 type ContentClassifier struct{}
 
@@ -282,26 +288,41 @@ var contentRules = []struct {
 	{"removes files recursively from the root", regexp.MustCompile(`\brm\s+-[a-z]*r[a-z]*f?\s+/(\s|$)`)},
 }
 
-var imageExt = []string{".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".avif"}
+// changedFiles counts d's paths: one with a committed and an uncommitted version is one file.
+func changedFiles(d *Diff) int {
+	paths := map[string]bool{}
+	for _, f := range d.Files {
+		paths[f.Path] = true
+	}
+	return len(paths)
+}
 
-// Classify implements Classifier.
-func (ContentClassifier) Classify(_ context.Context, d *Diff) (bool, []string, error) {
+// unreadableContent says why no classifier can judge d by its added lines.
+func unreadableContent(d *Diff) []string {
 	var why []string
 	if d.Truncated {
 		why = append(why, "content: the change is too large to read whole")
 	}
+	for _, f := range d.Files {
+		if reason := "content: touches a binary file, " + f.Path; f.Binary && !slices.Contains(why, reason) {
+			why = append(why, reason)
+		}
+	}
+	return why
+}
+
+// Classify implements Classifier.
+func (ContentClassifier) Classify(_ context.Context, d *Diff) (bool, []string, error) {
+	why := unreadableContent(d)
 	lines, deletes := 0, 0
 	for _, f := range d.Files {
 		lines += f.Added + f.Deleted
 		if f.Status == "D" {
 			deletes++
 		}
-		if f.Binary && f.Status != "D" && !slices.Contains(imageExt, strings.ToLower(path.Ext(f.Path))) {
-			why = append(why, "content: adds or changes a binary file, "+f.Path)
-		}
 	}
-	if len(d.Files) > maxLowFiles {
-		why = append(why, fmt.Sprintf("content: changes %d files (more than %d)", len(d.Files), maxLowFiles))
+	if n := changedFiles(d); n > maxLowFiles {
+		why = append(why, fmt.Sprintf("content: changes %d files (more than %d)", n, maxLowFiles))
 	}
 	if lines > maxLowLines {
 		why = append(why, fmt.Sprintf("content: a large change, %d lines (more than %d)", lines, maxLowLines))

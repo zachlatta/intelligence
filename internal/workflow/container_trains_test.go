@@ -14,10 +14,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
+	"github.com/zachlatta/intelligence/internal/signoff"
 )
 
 type containerTrainRig struct {
@@ -1396,7 +1398,7 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 
 		insertReview := func(runID, sha, filesJSON, envState string) {
 			r.exec(`UPDATE workflow_run_events SET kind = 'signoff_auto' WHERE run_id = $1 AND kind = 'signoff_approved'`, runID)
-			r.exec(`UPDATE signoff_changes SET ask_event_id = NULL, base = DEFAULT, patch = DEFAULT WHERE run_id = $1`, runID)
+			r.exec(`UPDATE signoff_changes SET ask_event_id = NULL, patch = DEFAULT WHERE run_id = $1`, runID)
 			r.exec(`INSERT INTO signoff_reviews (account_id, run_id, step, policy, decision, reasons, files, truncated, sha, environment_state, created_at, decided_at)
 				VALUES (1, $1, 1, 'risk', 'auto', '["low risk"]'::jsonb, $2::jsonb, false, $3, $4, $5, $5)`,
 				runID, filesJSON, sha, envState, r.now)
@@ -1404,7 +1406,7 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 
 		// Normal docs edit: ordinary `intelligence workflow land` (trainFlag=false) admits to container train.
 		runOK, shaOK, _, _ := r.addV2Run("worker-a", nil, "")
-		insertReview(runOK, shaOK, `[{"path":"docs/routes.md","status":"M","added":4,"deleted":0}]`, "unchanged")
+		insertReview(runOK, shaOK, `[{"path":"docs/routes.md","status":"M","added":4,"deleted":0},{"path":"notes.md","status":"A","uncommitted":true}]`, "unchanged")
 		if err := pgx.BeginFunc(t.Context(), r.p, func(tx pgx.Tx) error {
 			line, err := r.e.queueLine(t.Context(), tx, r.k)
 			if err != nil {
@@ -1430,6 +1432,10 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 		if got := r.one(`SELECT CASE WHEN status = 'landing' AND handover IS NOT NULL AND train_id IS NOT NULL
 			THEN 'assigned' ELSE status || ': ' || detail END FROM repo_land_requests WHERE run_id = $1`, runOK); got != "assigned" {
 			t.Fatalf("expected container train assignment, got %q", got)
+		}
+		if got := r.one(`SELECT coalesce(c.args #>> '{items,0,reviewDigest}', '') FROM repo_land_requests q
+			JOIN repo_merge_trains m ON m.id=q.train_id JOIN commands c ON c.id=m.command_id WHERE q.run_id=$1`, runOK); got != runner.TrainDigest([]string{"docs/routes.md"}) {
+			t.Errorf("missing committed paths in train command: %q", got)
 		}
 
 		// Workflow file edit in signoff_reviews.files must still fall back to ordinary single-run land.
@@ -1671,6 +1677,112 @@ func TestContainerTrainUncertainOtherOutcomes(t *testing.T) {
 			r.reconcile()
 			r.wantUncertain(train, run)
 		})
+	}
+}
+
+func TestRiskReviewRecordsCommittedRange(t *testing.T) {
+	t.Parallel()
+	r := newContainerTrainRig(t)
+	id, sha, _, _ := r.addV2Run("worker-a", nil, "")
+	r.exec(`UPDATE workflow_runs SET step=1 WHERE id=$1`, id)
+	r.exec(`INSERT INTO workflow_run_events(account_id,run_id,step,to_step,kind,at,text)
+		VALUES(1,$1,2,1,'back',$2,'review')`, id, r.now)
+	cmd := r.one(`INSERT INTO commands(host,kind,args,status,created_at,expires_at)
+		VALUES('worker-a',$1,'{}','succeeded',$2,$3) RETURNING id::text`, hostclient.RunContainerCheckpointKind, r.now, r.now.Add(time.Hour))
+	r.exec(`INSERT INTO signoff_reviews(account_id,run_id,step,policy,decision,command_id,created_at)
+		VALUES(1,$1,1,'risk','pending',$2,$3)`, id, cmd, r.now)
+	change := &signoff.Diff{Base: r.base, Head: sha, Files: []signoff.File{
+		{Path: "guide.md", OldPath: "overview.md", Status: "R"},
+		{Path: "guide.md", Status: "M", Uncommitted: true},
+	}}
+	ok, err := r.e.signoffChangeRead(t.Context(), fleet.Command{ID: cmd, Host: "worker-a", Status: hostclient.CommandSucceeded},
+		hostclient.CommandResult{RunContainer: &hostclient.RunContainerResult{Checkpoint: &runner.CheckpointResult{Head: sha, Change: change}}})
+	if err != nil || !ok {
+		t.Fatalf("review handled=%v error=%v", ok, err)
+	}
+	if got := r.one(`SELECT base FROM land_approvals WHERE run_id=$1 AND sha=$2`, id, sha); got != r.base {
+		t.Fatalf("recorded base = %q", got)
+	}
+	if _, err := r.handV2Land("worker-a", id, sha, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.one(`SELECT coalesce(c.args #>> '{approval,reviewDigest}','') FROM repo_land_requests q JOIN commands c ON c.id=q.command_id WHERE q.run_id=$1`, id); got != runner.TrainDigest([]string{"guide.md", "overview.md"}) {
+		t.Fatalf("ordinary land must verify both names of the committed rename, got %q", got)
+	}
+}
+
+func TestContainerTrainLeaseRequiresReadyRun(t *testing.T) {
+	t.Parallel()
+	r := newContainerTrainRig(t)
+	r.checkAndConfirmLand()
+	id := r.queueChange()
+	r.reconcile()
+	train := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1`, id)
+	cred, err := r.e.MintTrainCredentials(t.Context(), 1, "worker-a", train, "container-1", r.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.exec(`UPDATE workflow_runs SET status=$2 WHERE id=$1`, id, WaitingQuota)
+	lease, err := r.e.AcquireTrainLease(t.Context(), 1, "worker-a", train, cred.RootToken, runner.TrainLeaseRequest{
+		ContainerID: "container-1", Base: r.base, Tip: strings.Repeat("b", 40), RulesDigest: runner.TrainDigest(r.rules),
+	})
+	if err != nil || lease.Acquired || !strings.Contains(lease.RefusedReason, "Waiting") {
+		t.Fatalf("want wait, acquired=%v refusal=%q err=%v", lease.Acquired, lease.RefusedReason, err)
+	}
+}
+
+func TestContainerTrainWaitsForLatestGate(t *testing.T) {
+	t.Parallel()
+	r := newContainerTrainRig(t)
+	r.checkAndConfirmLand()
+	r.exec(`UPDATE workflow_versions SET definition=jsonb_set(definition,'{steps,0,kind}','"gate"') WHERE workflow_id=$1`, r.wf)
+	id, sha, _, _ := r.addV2Run("worker-a", nil, "")
+	r.exec(`INSERT INTO signoff_reviews(account_id,run_id,step,policy,decision,sha,created_at,decided_at)
+		VALUES(1,$1,1,'risk','human',$2,$3,$3)`, id, sha, r.now)
+	r.exec(`INSERT INTO gate_attestations(account_id,run_id,step,sha,kind,check_name,result,agent_id)
+		VALUES(1,$1,0,$2,'review','review','pass','checker')`, id, sha)
+	start := func(at time.Time) string {
+		return r.one(`INSERT INTO commands(host,kind,args,status,created_at,expires_at)
+			VALUES('worker-a',$1,jsonb_build_object('runId',$2::text,'sha',$3::text),'sent',$4,$5) RETURNING id::text`,
+			hostclient.RunContainerGateKind, id, sha, at, at.Add(time.Hour))
+	}
+	pass := func(cmd string) {
+		r.exec(`UPDATE commands SET status='succeeded',finished_at=$2 WHERE id=$1`, cmd, r.now)
+		r.exec(`INSERT INTO gate_attestations(account_id,run_id,step,sha,kind,check_name,result,command_id)
+			VALUES(1,$1,0,$2,'check','test','pass',$3)`, id, sha, cmd)
+	}
+	pass(start(r.now.Add(-time.Minute)))
+	if _, err := r.handV2Land("worker-a", id, sha, false); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcile()
+	train := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1`, id)
+	cred, err := r.e.MintTrainCredentials(t.Context(), 1, "worker-a", train, "container-1", r.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := start(r.now)
+	// A pending check must preserve the handover even on its last retry.
+	r.exec(`UPDATE repo_land_requests SET release_tries=$2 WHERE run_id=$1`, id, maxTrainRetries-1)
+	lease, err := r.e.AcquireTrainLease(t.Context(), 1, "worker-a", train, cred.RootToken, runner.TrainLeaseRequest{
+		ContainerID: "container-1", Base: r.base, Tip: strings.Repeat("b", 40), RulesDigest: runner.TrainDigest(r.rules),
+	})
+	if err != nil || lease.Acquired || lease.PushGatewayToken != "" || lease.LeaseID != "" {
+		t.Fatalf("pending gate must wait, acquired=%v err=%v", lease.Acquired, err)
+	}
+	if !lease.Waiting || !strings.Contains(strings.ToLower(lease.RefusedReason), "waiting") {
+		t.Errorf("want a retryable wait, got %q", lease.RefusedReason)
+	}
+	r.finishCommand(train, 1, runner.ContainerTrainResult{Outcome: runner.TrainOutcomeNotRun, Detail: lease.RefusedReason, LeaseWaiting: lease.Waiting,
+		Items: []runner.ContainerTrainItemResult{{RunID: id, Status: "applied"}}})
+	r.reconcile()
+	if got := r.one(`SELECT status FROM repo_land_requests WHERE run_id=$1 AND lease_id IS NULL AND train_id IS NULL`, id); got != "landing" {
+		t.Fatalf("want open handover while waiting, got %s", got)
+	}
+	pass(cmd)
+	r.reconcile()
+	if got := r.one(`SELECT train_id::text FROM repo_land_requests WHERE run_id=$1 AND status='landing'`, id); got == "" || got == train {
+		t.Fatal("expected another train after the gate passed")
 	}
 }
 

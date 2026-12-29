@@ -143,8 +143,8 @@ func (e *Engine) recordAskedChange(ctx context.Context, tx pgx.Tx, r run, askEve
 }
 
 // approveChange records that approval event approved what r asked for on this visit to its sign-off
-// step, with no hold. A V2 run's policy approves the commit sha it read, with no ask.
-func (e *Engine) approveChange(ctx context.Context, tx pgx.Tx, r run, event int64, sha string) error {
+// step, with no hold. A V2 run's policy approves the range it read, with no ask.
+func (e *Engine) approveChange(ctx context.Context, tx pgx.Tx, r run, event int64, approved SignoffChange) error {
 	if err := approvalWaits(ctx, tx, r); err != nil {
 		return err
 	}
@@ -162,8 +162,8 @@ func (e *Engine) approveChange(ctx context.Context, tx pgx.Tx, r run, event int6
 			return err
 		}
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO signoff_changes (account_id, run_id, step, sha, created_at, approved_at, approved_event_id)
-		VALUES ($1, $2, $3, $4, $5, $5, $6)`, r.Account, r.ID, r.Step, sha, e.Now(), event)
+	_, err = tx.Exec(ctx, `INSERT INTO signoff_changes (account_id, run_id, step, sha, created_at, approved_at, approved_event_id, base)
+		VALUES ($1, $2, $3, $4, $5, $5, $6, $7)`, r.Account, r.ID, r.Step, approved.Head, e.Now(), event, approved.Base)
 	return err
 }
 
@@ -241,7 +241,7 @@ func (e *Engine) holdApproval(ctx context.Context, tx pgx.Tx, r run, hold, promp
 	if err := e.withdrawHold(ctx, tx, r.ID, "another approval replaced it"); err != nil {
 		return false, "", err
 	}
-	if err := e.approveChange(ctx, tx, r, event, ""); err != nil {
+	if err := e.approveChange(ctx, tx, r, event, SignoffChange{}); err != nil {
 		return false, "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE signoff_changes SET hold_kind = $2, hold_state = 'waiting', hold_run_id = $3, hold_prompt = $4 WHERE approved_event_id = $1`,

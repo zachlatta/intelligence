@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/gittest"
 	"github.com/zachlatta/intelligence/internal/signoff"
@@ -208,6 +209,455 @@ func wantHuman(t *testing.T, d *signoff.Diff, why ...string) {
 	}
 }
 
+func (r *cpRepo) configureTextFilter() {
+	r.git("config", "filter.upper.clean", "tr 'a-z_' 'A-Z '")
+	r.git("config", "filter.upper.smudge", "tr A-Z a-z")
+	r.git("config", "filter.upper.required", "true")
+}
+
+// Give the edit a timestamp strictly before the checkpoint's index.
+func (r *cpRepo) filteredEdit(body string) (Meta, string) {
+	r.t.Helper()
+	r.write("local.txt", body)
+	at := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(filepath.Join(r.dir, "local.txt"), at, at); err != nil {
+		r.t.Fatal(err)
+	}
+	out := filepath.Join(r.t.TempDir(), "cp")
+	m, err := WriteCheckpoint(r.t.Context(), r.env, r.dir, "main", out)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return m, out
+}
+
+func TestCheckpointRespectsCheckoutRules(t *testing.T) {
+	t.Parallel()
+	for _, rule := range []string{"repository excludes", "configured excludes", "global excludes", "required filter"} {
+		t.Run(rule, func(t *testing.T) {
+			r := newCPRepo(t)
+			switch rule {
+			case "repository excludes":
+				r.write(".git/info/exclude", "local.txt\n")
+			case "configured excludes":
+				file := filepath.Join(t.TempDir(), "ignore")
+				if err := os.WriteFile(file, []byte("local.txt\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				r.git("config", "core.excludesFile", file)
+			case "global excludes":
+				xdg := t.TempDir()
+				r.env = withEnv(r.env, "XDG_CONFIG_HOME="+xdg)
+				if err := os.Mkdir(filepath.Join(xdg, "git"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(xdg, "git", "ignore"), []byte("local.txt\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "required filter":
+				r.configureTextFilter()
+				r.write(".gitattributes", "local.txt filter=upper\n")
+				r.write("local.txt", "sample\n")
+				r.setMain(r.commitAll("text format"))
+			}
+			r.write("guide.md", "guide\n")
+			r.commitAll("guide")
+			r.write("local.txt", "sample\n")
+			if status := r.git("status", "--porcelain"); status != "" {
+				t.Fatalf("expected a clean checkout, got %s", status)
+			}
+			m := r.checkpoint()
+			if m.Diff != nil {
+				t.Errorf("clean checkout has a %d byte working diff", m.Diff.Bytes)
+			}
+			wantFiles(t, m.Change, map[string]string{"guide.md": "A"})
+			wantAuto(t, m.Change)
+			if rule == "required filter" {
+				edit, out := r.filteredEdit("updated\n")
+				diff, err := os.ReadFile(filepath.Join(out, DiffName))
+				if err != nil || !strings.Contains(string(diff), "+UPDATED\n") || !strings.Contains(edit.Change.Added, "+UPDATED\n") || r.git("diff", "--cached", "--name-only") != "" {
+					t.Errorf("want the normalized edit in the checkpoint and review: %s, %v, %+v", diff, err, edit.Change)
+				}
+				schema, _ := r.filteredEdit("alter_table example\n")
+				wantHuman(t, schema.Change, "schema change")
+			}
+		})
+	}
+}
+
+func TestCheckpointRestoresFilteredBinary(t *testing.T) {
+	t.Parallel()
+	r := newCPRepo(t)
+	r.configureTextFilter()
+	r.write(".gitattributes", "local.txt filter=upper\n")
+	r.write("local.txt", "sample\x00\n")
+	r.setMain(r.commitAll("sample"))
+	const updated = "updated\x00\n"
+	m, out := r.filteredEdit(updated)
+	wantHuman(t, m.Change, "binary")
+	dst := &cpRepo{t: t, dir: t.TempDir(), env: r.env}
+	r.git("clone", "-q", "--no-local", "--no-checkout", r.dir, dst.dir)
+	dst.configureTextFilter()
+	blob := r.git("hash-object", "--path=local.txt", "local.txt")
+	if _, code := gitCode(t.Context(), dst.env, dst.dir, "cat-file", "-e", blob); code != 1 {
+		t.Fatalf("expected a fresh clone without the edited blob, got exit %d", code)
+	}
+	if err := restore(t.Context(), dst.env, dst.dir, out, m); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst.dir, "local.txt")); err != nil || string(got) != updated {
+		t.Fatalf("restored %q, %v", got, err)
+	}
+}
+
+func TestSignoffBloblessOverlap(t *testing.T) {
+	t.Parallel()
+	src := newCPRepo(t)
+	src.git("config", "uploadpack.allowFilter", "true")
+	src.git("config", "uploadpack.allowAnySHA1InWant", "true")
+	body := strings.Repeat("A paragraph of the guide.\n", 60)
+	src.write("docs/old.md", body)
+	src.git("branch", "-f", "main", src.commitAll("page"))
+	r := &cpRepo{t: t, dir: t.TempDir(), env: src.env}
+	r.git("clone", "-q", "--filter=blob:none", "-b", "main", (&url.URL{Scheme: "file", Path: src.dir}).String(), ".")
+	r.git("config", startBaseKey, r.git("rev-parse", "HEAD"))
+	r.write("guide.md", "guide\n")
+	r.commitAll("guide")
+	src.git("mv", "docs/old.md", "docs/new.md")
+	src.write("docs/new.md", body+"one more line\n")
+	src.git("branch", "-f", "main", src.commitAll("move page"))
+	r.git("fetch", "-q", "origin")
+	missing := "?" + src.git("rev-parse", "HEAD:docs/new.md")
+	checkMissing := func() {
+		t.Helper()
+		if !strings.Contains(r.git("rev-list", "--objects", "--missing=print", "origin/main", "--not", "HEAD"), missing) {
+			t.Fatal("expected the new page to remain on the remote")
+		}
+	}
+	checkMissing()
+	d := r.checkpoint().Change
+	wantFiles(t, d, map[string]string{"guide.md": "A"})
+	wantAuto(t, d)
+	for _, name := range []string{"docs/old.md", "docs/new.md"} {
+		r.write(name, "another edit\n")
+		wantHuman(t, r.checkpoint().Change, "overlap:", name)
+	}
+	checkMissing()
+}
+
+// A blobless checkout lacks what it never checked out: the merge base's version of a file the run
+// deleted or moved, once a restore starts from a newer main, or main's own after a soft reset.
+func TestReviewFetchesMissingContent(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"delete", "rename", "soft reset"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			src := newCPRepo(t)
+			src.git("config", "uploadpack.allowFilter", "true")
+			src.git("config", "uploadpack.allowAnySHA1InWant", "true")
+			body := strings.Repeat("A paragraph of the guide.\n", 60)
+			src.write("docs/page.md", body)
+			base := src.commitAll("page")
+			src.git("branch", "-f", "main", base)
+			clone := func() *cpRepo {
+				r := &cpRepo{t: t, dir: t.TempDir(), env: src.env}
+				r.git("clone", "-q", "--filter=blob:none", "-b", "main", (&url.URL{Scheme: "file", Path: src.dir}).String(), ".")
+				r.git("config", startBaseKey, base)
+				return r
+			}
+			moveMain := func() string {
+				c := src.commitOn([]string{base}, map[string]string{"docs/page.md": body + "Another line.\n"})
+				src.git("branch", "-f", "main", c)
+				return c
+			}
+			r := clone()
+			missing := func(id string) {
+				t.Helper()
+				if !strings.Contains(r.git("rev-list", "--objects", "--missing=print", "HEAD", "origin/main"), "?"+id) {
+					t.Fatal("expected the checkout to lack the page")
+				}
+			}
+			if kind == "soft reset" {
+				tip := moveMain()
+				r.git("fetch", "-q", "origin")
+				r.git("reset", "-q", "--soft", "origin/main")
+				r.git("rm", "-q", "--cached", "docs/page.md")
+				if err := os.Remove(filepath.Join(r.dir, "docs/page.md")); err != nil {
+					t.Fatal(err)
+				}
+				missing(src.git("rev-parse", tip+":docs/page.md"))
+				wantFiles(t, r.checkpoint().Change, map[string]string{"docs/page.md": "D"})
+				return
+			}
+			if kind == "delete" {
+				r.git("rm", "-q", "docs/page.md")
+			} else {
+				r.git("mv", "docs/page.md", "docs/guide.md")
+				r.write("docs/guide.md", body+"One more line.\n")
+			}
+			r.commitAll("edit")
+			out := filepath.Join(t.TempDir(), "cp")
+			m, err := WriteCheckpoint(t.Context(), r.env, r.dir, "main", out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			moveMain()
+			for _, read := range []string{"checkpoint", "patch"} {
+				r = clone()
+				if err := restore(t.Context(), r.env, r.dir, out, m); err != nil {
+					t.Fatal(err)
+				}
+				missing(src.git("rev-parse", base+":docs/page.md"))
+				if read == "checkpoint" {
+					wantHuman(t, r.checkpoint().Change, "overlap:", "docs/page.md")
+				} else if ids, err := PatchIDs(t.Context(), r.env, r.dir, base, m.Head); err != nil || len(ids) == 0 {
+					t.Fatalf("patch ids %v, %v", ids, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSignoffReviewsBothVersions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, file, commit, work, reason string }{
+		{"committed path", "internal/auth/token.go", "package auth // edited\n", "package auth\n", "auth:"},
+		{"committed line", "internal/app.go", "package app\n// ALTER TABLE example\n", "package app\n// notes\n", "schema change"},
+		{"working line", "internal/app.go", "package app\n// notes\n", "package app\n// ALTER TABLE example\n", "schema change"},
+		{"two small edits", "docs/a.md", "revised\n", "final\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newCPRepo(t)
+			r.write(tc.file, tc.commit)
+			r.commitAll("update")
+			r.write(tc.file, tc.work)
+			d := r.checkpoint().Change
+			if tc.reason != "" {
+				wantHuman(t, d, tc.reason)
+			} else {
+				wantAuto(t, d)
+			}
+			if len(d.Files) != 2 || d.Files[0].Path != tc.file || d.Files[1].Path != tc.file || d.Files[0].Uncommitted || !d.Files[1].Uncommitted {
+				t.Fatalf("want both versions of %s, got %+v", tc.file, d.Files)
+			}
+		})
+	}
+}
+
+func TestSignoffBinaryContentNeedsReview(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, body, attr string }{
+		{"git", "a\x00b", ""},
+		{"attributes", "sample\n", "*.png binary\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newCPRepo(t)
+			if tc.attr != "" {
+				r.write(".gitattributes", tc.attr)
+				r.setMain(r.commitAll("file types"))
+			}
+			r.write("sample.png", tc.body)
+			wantHuman(t, r.checkpoint().Change, "binary")
+			r.commitAll("sample")
+			wantHuman(t, r.checkpoint().Change, "binary")
+		})
+	}
+	t.Run("rename", func(t *testing.T) {
+		r := newCPRepo(t)
+		r.write(".gitattributes", "*.dat binary\n")
+		r.write("sample.dat", "sample\n")
+		r.setMain(r.commitAll("sample"))
+		r.git("mv", "sample.dat", "another.txt")
+		wantHuman(t, r.checkpoint().Change, "binary")
+	})
+}
+
+// Both landing paths must agree with the checkpoint about the complete committed tree.
+func TestReviewUsesPublishedObjects(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, path, body, reason string }{
+		{"committed content", "app.go", "// ALTER TABLE example\n", "schema change"},
+		{"published parents", "guide.md", "guide\n", ""},
+		{"published history", "guide.md", "guide\n", ""},
+		{"binary data", "sample.dat", "a\x00b", "binary"},
+		{"committed attributes", "sample.dat", "data\n", "binary"},
+		{"gitlink", "migrations/lib", "", "migration:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := defaultContainerTrainRules()
+			q := newTrainTestRepo(t, rules, "mode land\n", "", map[string]string{".gitattributes": "*.dat binary\n"})
+			g := &landRig{t: t, clone: q.work, remote: q.remote}
+			gitT(t, q.work, "config", startBaseKey, q.base)
+			files := map[string]string{"note.md": "note\n"}
+			if tc.body != "" {
+				files[tc.path] = tc.body
+			}
+			head := g.commit(q.work, "notes", files)
+			env := g.env()
+			info := filepath.Join(q.work, ".git", "info")
+			if err := os.MkdirAll(info, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			switch tc.name {
+			case "committed content":
+				gitT(t, q.work, "replace", head+":"+tc.path, head+":note.md")
+			case "published parents", "published history":
+				file := filepath.Join(info, "grafts")
+				if tc.name == "published history" {
+					file = filepath.Join(t.TempDir(), "parents")
+					env = withEnv(env, "GIT_GRAFT_FILE="+file)
+				}
+				if err := os.WriteFile(file, []byte(head+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "binary data", "committed attributes":
+				if err := os.WriteFile(filepath.Join(info, "attributes"), []byte("*.dat diff\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "gitlink":
+				gitT(t, q.work, "update-index", "--add", "--cacheinfo", "160000,"+q.base+","+tc.path)
+				gitT(t, q.work, "commit", "-qm", "library")
+				head = gitT(t, q.work, "rev-parse", "HEAD")
+				gitT(t, q.work, "config", "diff.ignoreSubmodules", "all")
+			}
+			dir := t.TempDir()
+			m, err := WriteCheckpoint(t.Context(), env, q.work, "main", dir)
+			if err != nil || m.Bundle == nil || m.Change == nil || m.Head != head || m.Change.Base != q.base {
+				t.Fatalf("checkpoint %+v, %v", m, err)
+			}
+			d := m.Change
+			if tc.reason == "" {
+				wantAuto(t, d)
+			} else if got := decide(d); !got.Human || !strings.Contains(strings.Join(got.Reasons, " "), tc.reason) {
+				t.Errorf("need a person for %s, got %+v", tc.reason, got)
+			}
+			paths, err := changedPaths(t.Context(), env, q.work, q.base, head)
+			if err != nil || !slices.Contains(paths, tc.path) || !slices.ContainsFunc(d.Files, func(f signoff.File) bool {
+				return !f.Uncommitted && f.Path == tc.path
+			}) {
+				t.Errorf("committed paths %v, %v, review %+v", paths, err, d.Files)
+			}
+			if patch, err := PatchIDs(t.Context(), env, q.work, q.base, head); err != nil || len(patch) != len(paths) {
+				t.Errorf("want one patch for each committed path, got %v, %v", patch, err)
+			}
+			// Only a complete automatic approval may proceed.
+			approved := []string{"note.md"}
+			wantLand, wantTrain := LandPatchChanged, TrainOutcomeNotRun
+			if tc.reason == "" {
+				approved = append(approved, tc.path)
+				slices.Sort(approved)
+				wantLand, wantTrain = LandLanded, TrainOutcomeReady
+			}
+			digest := TrainDigest(approved)
+			it := ContainerTrainItem{RequestID: 101, RunID: testTrainRunID(1), HeadSHA: head, BaseSHA: d.Base,
+				ReviewDigest: digest, BundleID: "bundle-1", BundleBytes: m.Bundle.Bytes, BundleSHA: m.Bundle.SHA256}
+			if err := os.Rename(filepath.Join(dir, BundleName), filepath.Join(dir, trainBundleFile(it.BundleID))); err != nil {
+				t.Fatal(err)
+			}
+			out, err := TrainPrepare(t.Context(), TrainPrepareInput{
+				TrainID: testTrainID, Repo: q.remoteURL(), Branch: "main", Rules: rules, RulesDigest: TrainDigest(rules),
+				Items: []ContainerTrainItem{it}, BundlesDir: dir, WorkDir: filepath.Join(t.TempDir(), "train"),
+			})
+			if err != nil || out.Outcome != wantTrain || len(out.Items) != 1 || wantTrain == TrainOutcomeNotRun && out.Items[0].Status != PlanEdited {
+				t.Errorf("train %+v, %v", out, err)
+			}
+			got := g.landEnv(head, head, env, func(o *LandOptions) {
+				o.Approval = &LandApproval{Sha: head, Base: d.Base, ReviewDigest: digest}
+			})
+			if got.Outcome != wantLand || wantLand == LandPatchChanged && g.remoteMain() != q.base {
+				t.Errorf("land %s, %s", got.Outcome, got.Detail)
+			}
+		})
+	}
+}
+
+func TestReviewBinaryEvidence(t *testing.T) {
+	t.Parallel()
+	r := newCPRepo(t)
+	r.write(".gitattributes", "*.bin diff\n*.dat binary\n")
+	r.setMain(r.commitAll("formats"))
+	local := filepath.Join(t.TempDir(), "attributes")
+	if err := os.WriteFile(local, []byte("*.raw diff\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.git("config", "core.attributesFile", local)
+	for _, name := range []string{"one.raw", "two.bin", "three.dat"} {
+		r.write(name, "a\x00b")
+	}
+	r.write("three.dat", "text")
+	for _, work := range []bool{true, false} {
+		if !work {
+			r.commitAll("samples")
+		}
+		d := r.checkpoint().Change
+		if len(d.Files) != 3 || slices.ContainsFunc(d.Files, func(f signoff.File) bool { return !f.Binary || f.Uncommitted != work }) {
+			t.Errorf("working=%v, want three binary files, got %+v", work, d.Files)
+		}
+		wantHuman(t, d, "binary")
+	}
+}
+
+func TestReviewCoversRemoteBaseAndCommittedPaths(t *testing.T) {
+	t.Parallel()
+	files := map[string]string{"guide.md": "guide\n", "index.md": "index\n"}
+	for _, tc := range []struct {
+		name      string
+		paths     []string
+		localBase bool
+	}{
+		{"remote ancestry", []string{}, true},
+		{"complete review", []string{"guide.md"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newLandRig(t, landGates)
+			base := g.remoteMain()
+			head := g.commit(g.clone, "docs", files)
+			a := &LandApproval{Sha: head, Base: base, ReviewDigest: TrainDigest(tc.paths)}
+			if tc.localBase {
+				a.Base = head
+			}
+			got := g.land(head, head, func(o *LandOptions) { o.Approval = a })
+			if got.Outcome != LandPatchChanged || g.remoteMain() != base {
+				t.Errorf("ordinary land = %s, want fresh sign-off", got.Outcome)
+			}
+
+			rules := defaultContainerTrainRules()
+			q := newTrainTestRepo(t, rules, "mode land\n", "", nil)
+			bundles := t.TempDir()
+			it, _ := q.makeItem(1, 101, "docs", files, bundles)
+			if tc.localBase {
+				it.BaseSHA = it.HeadSHA
+			}
+			it.ReviewDigest = TrainDigest(tc.paths)
+			out, err := TrainPrepare(t.Context(), TrainPrepareInput{
+				TrainID: testTrainID, Repo: q.remoteURL(), Branch: "main", Rules: rules, RulesDigest: TrainDigest(rules),
+				Items: []ContainerTrainItem{it}, BundlesDir: bundles, WorkDir: filepath.Join(t.TempDir(), "train"),
+			})
+			if err != nil || out.Outcome != TrainOutcomeNotRun || len(out.Items) != 1 || out.Items[0].Status != PlanEdited {
+				t.Errorf("queue outcome %+v, %v, want fresh sign-off", out, err)
+			}
+		})
+	}
+	t.Run("disjoint progress", func(t *testing.T) {
+		digest := TrainDigest([]string{"guide.md", "index.md"})
+		g := newLandRig(t, landGates)
+		base := g.remoteMain()
+		head := g.commit(g.clone, "docs", files)
+		g.moveMain("more docs", map[string]string{"extra.md": "more\n"})
+		got := g.land(head, head, func(o *LandOptions) {
+			o.Approval = &LandApproval{Sha: head, Base: base, ReviewDigest: digest}
+		})
+		if got.Outcome != LandLanded {
+			t.Fatalf("ordinary land: %s %s", got.Outcome, got.Detail)
+		}
+		q := newPlanRig(t, nil)
+		it := q.signed("docs", files)
+		it.Patch, it.ReviewDigest = nil, digest
+		q.moveMain("more docs", map[string]string{"extra.md": "more\n"})
+		wantCars(t, q.plan(nil), 0, 1)
+	})
+}
+
 // Main has not moved: the change is the run's commits, its staged edits and its untracked files.
 func TestSignoffChangeFastForward(t *testing.T) {
 	t.Parallel()
@@ -271,7 +721,10 @@ func TestSignoffChangeSquashLanded(t *testing.T) {
 	r.write("docs/b.md", "# B\n\nA later section.\n")
 	r.git("rm", "-q", "docs/a.md")
 	m = r.checkpoint()
-	wantFiles(t, m.Change, map[string]string{"docs/b.md": "A", "docs/a.md": "D"})
+	wantFiles(t, m.Change, map[string]string{"docs/b.md": "M", "docs/a.md": "D"})
+	if len(m.Change.Files) != 4 || m.Change.Files[1].Status != "A" || m.Change.Files[1].Uncommitted {
+		t.Fatalf("expected both committed and working versions: %+v", m.Change.Files)
+	}
 	if !strings.Contains(m.Change.Added, "+A later section.") {
 		t.Fatalf("added %q", m.Change.Added)
 	}

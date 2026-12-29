@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/signoff"
 )
 
 // LandApprovalRule is appended to a V1 land step at runtime, so saved workflows get it too.
@@ -283,6 +284,51 @@ func (e *Engine) finishLandReview(ctx context.Context, tx pgx.Tx, r run, a landA
 	return e.backToSignoff(ctx, tx, r, a, "the review that ran again at the land step found: "+summary, "Back to the sign-off")
 }
 
+// A risk approval names the committed files separately from any edits on top.
+// Both landing paths compare their sorted names, including both ends of renames,
+// with Git's complete list for the approved range.
+type landReview struct {
+	paths              []string
+	digest             string
+	environmentChanged bool
+}
+
+func reviewForLand(ctx context.Context, tx pgx.Tx, r run, change int64) (landReview, error) {
+	var review landReview
+	var auto, complete bool
+	var raw []byte
+	err := tx.QueryRow(ctx, `SELECT e.kind='signoff_auto', coalesce(s.sha=c.sha AND NOT s.truncated AND
+		s.decision=CASE WHEN e.kind='signoff_auto' THEN 'auto' ELSE 'human' END, false),
+		s.files, coalesce(s.environment_state='changed',false)
+		FROM signoff_changes c JOIN workflow_run_events e ON e.id=c.approved_event_id AND e.run_id=c.run_id
+		LEFT JOIN LATERAL (SELECT * FROM signoff_reviews WHERE run_id=c.run_id AND step=c.step ORDER BY id DESC LIMIT 1) s ON true
+		WHERE c.run_id=$1 AND c.id=$2`, r.ID, change).Scan(&auto, &complete, &raw, &review.environmentChanged)
+	if err != nil {
+		return review, err
+	}
+	var files []signoff.File
+	if complete && json.Unmarshal(raw, &files) == nil {
+		for _, f := range files {
+			if f.Uncommitted {
+				continue
+			}
+			if f.Path == "" || (f.Status == "R" && f.OldPath == "") {
+				review.paths = nil
+				break
+			}
+			review.paths = append(review.paths, f.Path)
+			if f.OldPath != "" && f.Status != "C" {
+				review.paths = append(review.paths, f.OldPath)
+			}
+		}
+	}
+	if auto && r.Def.SignoffPolicy() == signoff.PolicyRisk {
+		slices.Sort(review.paths)
+		review.digest = runner.TrainDigest(review.paths)
+	}
+	return review, nil
+}
+
 // landServiceApproval is what the land service compares V2 run r's land q with, nil when nothing.
 func landServiceApproval(ctx context.Context, tx pgx.Tx, r run, q landRequest) (*runner.LandApproval, error) {
 	if q.Kind == landKindRevert {
@@ -292,7 +338,11 @@ func landServiceApproval(ctx context.Context, tx pgx.Tx, r run, q landRequest) (
 	if err != nil || a == nil {
 		return nil, err
 	}
-	return &runner.LandApproval{Sha: a.sha, Base: a.base, Patch: a.patch, Reviewed: a.reviewed, Repo: q.Repo[strings.LastIndex(q.Repo, "/")+1:]}, nil
+	review, err := reviewForLand(ctx, tx, r, a.change)
+	if err != nil {
+		return nil, err
+	}
+	return &runner.LandApproval{Sha: a.sha, Base: a.base, Patch: a.patch, Reviewed: a.reviewed, ReviewDigest: review.digest, Repo: q.Repo[strings.LastIndex(q.Repo, "/")+1:]}, nil
 }
 
 // landCompared records what a land of V2 run r found when it compared its commit with the approved

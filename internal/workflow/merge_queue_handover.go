@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -83,7 +82,7 @@ func (h handover) equal(other handover) bool {
 
 func equalPlanItem(a, b runner.PlanItem) bool {
 	return a.RunID == b.RunID && a.Sha == b.Sha && a.Base == b.Base && slices.Equal(a.Patch, b.Patch) &&
-		a.Bundle == b.Bundle && a.Bytes == b.Bytes && a.SHA256 == b.SHA256 && a.SoloWhy == b.SoloWhy
+		a.ReviewDigest == b.ReviewDigest && a.Bundle == b.Bundle && a.Bytes == b.Bytes && a.SHA256 == b.SHA256 && a.SoloWhy == b.SoloWhy
 }
 
 // Keep the watchdog's continuation budget, but start a fresh idle interval
@@ -383,35 +382,22 @@ func trainRecords(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo,
 		return h, conflict("Approval is for another step.")
 	}
 	if v2ReviewFiles {
-		var rawFiles []byte
-		var truncated bool
-		var envState string
-		err := tx.QueryRow(ctx, `SELECT coalesce(files, '[]'::jsonb), truncated, coalesce(environment_state, '')
-			FROM signoff_reviews WHERE run_id = $1 AND step = $2 ORDER BY id DESC LIMIT 1`, r.ID, sign).
-			Scan(&rawFiles, &truncated, &envState)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return h, conflict("Missing signed file list. Land the ordinary way.")
-		}
+		review, err := reviewForLand(ctx, tx, r, h.Change)
 		if err != nil {
 			return h, err
 		}
-		if envState == "changed" {
+		if review.environmentChanged {
 			return h, conflict("%s", runner.EnvironmentLandReason)
 		}
-		var files []struct {
-			Path string `json:"path"`
-		}
-		if err := json.Unmarshal(rawFiles, &files); err != nil || truncated || len(files) == 0 {
+		if len(review.paths) == 0 || review.digest != "" && !commitRe.MatchString(h.Item.Base) {
 			return h, conflict("Incomplete signed file list. Land the ordinary way.")
 		}
-		for _, f := range files {
-			if f.Path == "" {
-				return h, conflict("Incomplete signed file list. Land the ordinary way.")
-			}
-			if f.Path == runner.EnvironmentFile {
+		h.Item.ReviewDigest = review.digest
+		for _, path := range review.paths {
+			if path == runner.EnvironmentFile {
 				return h, conflict("%s", runner.EnvironmentLandReason)
 			}
-			if runner.IsWorkflowFile(f.Path) {
+			if runner.IsWorkflowFile(path) {
 				return h, conflict("%s", runner.WorkflowLandReason)
 			}
 		}
@@ -440,7 +426,7 @@ func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueR
 				return h, err
 			}
 			if verdict == "waiting" {
-				return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for a required gate."}
+				return h, runWaits("Waiting for a required gate.")
 			}
 			if verdict != "pass" {
 				return h, conflict("A required gate is missing.")

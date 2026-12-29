@@ -147,6 +147,7 @@ func RunLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 }
 
 func runLand(ctx context.Context, env []string, repo string, o LandOptions) (LandResult, error) {
+	env = asPushed(env)
 	res := LandResult{Sha: o.Sha}
 	if !shaRE.MatchString(o.Sha) || (o.Attested != "" && !shaRE.MatchString(o.Attested)) {
 		return res, errors.New("land needs a commit's id")
@@ -179,8 +180,8 @@ func runLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 	if remote == "" {
 		remote = "origin"
 	}
-	netEnv := withEnv(env, o.PushEnv...)
 	failed := "" // why the last try's checks failed, on a base that moved meanwhile
+	netEnv := asPushed(withEnv(env, o.PushEnv...))
 	for attempt := 1; attempt <= tries; attempt++ {
 		res.Attempts = attempt
 		res.Checks, res.Rechecked, res.RecheckSkipped, res.Range, res.Landed = nil, false, "", "", ""

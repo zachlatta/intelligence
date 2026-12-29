@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/signoff"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
@@ -45,6 +46,24 @@ func TestDefinitionSignoff(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.err) {
 			t.Errorf("%s/%q: error %v, want %q", tc.runtime, tc.signoff, err, tc.err)
 		}
+	}
+}
+
+func TestSetupChangeKeepsOtherReviewReasons(t *testing.T) {
+	t.Parallel()
+	change := &signoff.Diff{
+		Files:       []signoff.File{{Path: runner.EnvironmentFile, Status: "M"}},
+		Environment: &signoff.EnvironmentChange{State: signoff.EnvironmentChanged},
+	}
+	d := signoff.Decide(t.Context(), signoff.PolicyRisk, false, change, signoff.ContentClassifier{})
+	got := setupNeedsPerson(d, change)
+	if !got.Human || len(got.Reasons) != 2 || !strings.HasPrefix(got.Reasons[0], "visibility:") ||
+		!strings.HasPrefix(got.Reasons[1], "setup: the commits change "+runner.EnvironmentFile) {
+		t.Errorf("want both visibility and setup reasons, got %+v", got)
+	}
+	got = setupNeedsPerson(signoff.Decision{Reasons: []string{"no changes to land"}}, change)
+	if !got.Human || len(got.Reasons) != 1 || !strings.HasPrefix(got.Reasons[0], "setup:") {
+		t.Errorf("want the setup reason alone when it requires review, got %+v", got)
 	}
 }
 

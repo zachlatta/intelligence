@@ -396,6 +396,7 @@ type TrainLeaseRequest struct {
 type TrainLeaseResponse struct {
 	Acquired         bool      `json:"acquired"`
 	LaneBusy         bool      `json:"lane_busy,omitempty"`
+	Waiting          bool      `json:"waiting,omitempty"` // a member is temporarily unavailable
 	LeaseID          string    `json:"lease_id,omitempty"`
 	PushGatewayToken string    `json:"push_gateway_token,omitempty"`
 	ExpiresAt        time.Time `json:"expires_at,omitempty"`

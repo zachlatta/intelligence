@@ -252,7 +252,16 @@ func gitPaths(ctx context.Context, env []string, repo string, args ...string) ([
 }
 
 func changedPaths(ctx context.Context, env []string, repo, a, b string) ([]string, error) {
-	return gitPaths(ctx, env, repo, "diff", "-z", "--name-only", "--no-renames", a, b)
+	view, cleanup, err := reviewGit(ctx, env, repo)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	return reviewPaths(ctx, view, envOf(view, "GIT_DIR"), a, b)
+}
+
+func reviewPaths(ctx context.Context, view []string, repo, a, b string) ([]string, error) {
+	return gitPaths(ctx, view, repo, "diff-tree", "-r", "-z", "--no-commit-id", "--name-only", "--no-renames", "--ignore-submodules=none", a, b, "--")
 }
 
 // MaxPatchFiles bounds the patch ids kept of one change; a larger one keeps a single id for all.
@@ -263,6 +272,7 @@ const MaxPatchFiles = 2000
 // no context lines, which main may change. Built files are left out, and the migrations it adds are
 // named without their time.
 func PatchIDs(ctx context.Context, env []string, repo, base, head string) ([]string, error) {
+	env = asPushed(env)
 	list, err := landListAt(ctx, env, repo, base)
 	if err != nil {
 		return nil, err
@@ -271,16 +281,25 @@ func PatchIDs(ctx context.Context, env []string, repo, base, head string) ([]str
 }
 
 func patchIDs(ctx context.Context, env []string, repo, base, head string, list LandList) ([]string, error) {
-	names, err := list.migrationNames(ctx, env, repo, base, head)
+	if err := fetchReviewed(ctx, env, repo, "diff-tree", "-r", "-z", "--raw", "--no-renames", base, head); err != nil {
+		return nil, err
+	}
+	view, cleanup, err := reviewGit(ctx, env, repo)
 	if err != nil {
 		return nil, err
 	}
-	paths, err := changedPaths(ctx, env, repo, base, head)
+	defer cleanup()
+	viewDir := envOf(view, "GIT_DIR")
+	names, err := list.migrationNames(ctx, view, viewDir, base, head)
 	if err != nil {
 		return nil, err
 	}
-	diff, err := gitBytes(ctx, env, repo, "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff", "--no-color", "--no-ext-diff",
-		"--no-textconv", "--no-renames", "--unified=0", "--binary", base, head)
+	paths, err := reviewPaths(ctx, view, viewDir, base, head)
+	if err != nil {
+		return nil, err
+	}
+	diff, err := gitBytes(ctx, view, viewDir, "--attr-source="+head, "diff", "--no-color", "--no-ext-diff",
+		"--no-textconv", "--no-renames", "--ignore-submodules=none", "--unified=0", "--binary", base, head, "--")
 	if err != nil {
 		return nil, err
 	}
@@ -312,6 +331,7 @@ func patchIDs(ctx context.Context, env []string, repo, base, head string, list L
 }
 
 type LandQuery struct {
+	ReviewDigest string // of the committed paths an automatic risk review read ("" when a person approved)
 	exactNames   bool
 	Approved     string   // the commit the sign-off approved
 	ApprovedBase string   // the base branch's commit it was on, and its PatchIDs, as the approval kept them:
@@ -373,11 +393,31 @@ func (c LandCheck) Verdict() (string, string) {
 	return LandRuleLand, "a clean rebase of the approved change, and the base branch changed none of its files" + since
 }
 
+// verifyReview binds an automatic decision to the whole signed range. Both landing
+// paths call it with the branch they just fetched, before accepting a rebase.
+func verifyReview(ctx context.Context, env []string, repo, remote, head, base, digest string) string {
+	env = asPushed(env)
+	bases, err := mergeBases(ctx, env, repo, remote, head)
+	if err != nil || len(bases) != 1 || bases[0] != base {
+		return "the automatic review needs a verified merge base on the fetched branch"
+	}
+	paths, err := changedPaths(ctx, env, repo, base, head)
+	if err != nil {
+		return "the committed paths could not be read"
+	}
+	slices.Sort(paths)
+	if TrainDigest(paths) != digest {
+		return "the automatic review must cover all committed paths"
+	}
+	return ""
+}
+
 // CheckLand compares q.Head, on q.Base, with the approved commit. The patch is the approved one when
 // its lines are the same in each file (PatchIDs) and its tree is exactly the approved commit
 // replayed on the base, so an edit or a line moved elsewhere shows; built files and the
 // time in the name of a migration it adds may differ.
 func CheckLand(ctx context.Context, env []string, repo string, q LandQuery) (LandCheck, error) {
+	env = asPushed(env)
 	c := LandCheck{Approved: q.Approved, Always: slices.Contains(alwaysReview, strings.ToLower(q.Repo))}
 	if !shaRE.MatchString(q.Approved) || (q.Reviewed != "" && !shaRE.MatchString(q.Reviewed)) {
 		return c, errors.New("a land check needs the approved commit's id")
@@ -398,6 +438,12 @@ func CheckLand(ctx context.Context, env []string, repo string, q LandQuery) (Lan
 	}
 	list.exactNames = q.exactNames
 	from := q.ApprovedBase
+	if q.ReviewDigest != "" {
+		if why := verifyReview(ctx, env, repo, c.Base, q.Approved, from, q.ReviewDigest); why != "" {
+			c.From, c.Changed = c.Base, why
+			return c, nil
+		}
+	}
 	_, missing := git(ctx, env, repo, "cat-file", "-e", q.Approved+"^{commit}")
 	if missing == nil {
 		if from, err = git(ctx, env, repo, "merge-base", c.Base, q.Approved); err != nil {

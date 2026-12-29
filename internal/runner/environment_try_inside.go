@@ -69,9 +69,12 @@ func EnvironmentFingerprint(source string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// asPushed is env with git reading objects as a push sends them, whatever replacement refs the
-// checkout has.
-func asPushed(env []string) []string { return withEnv(env, "GIT_NO_REPLACE_OBJECTS=1") }
+// asPushed reads the objects and parent links Git publishes.
+func asPushed(env []string) []string {
+	// An empty path keeps Git's ordinary negative answers silent. Even an
+	// empty readable file makes Git print a deprecation notice on stderr.
+	return withEnv(env, "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE=")
+}
 
 // writeTryCommit packs commit sha of repo into out, for a run whose base branch is base. from, "" for
 // none, is a commit of the base branch to pack too, with what a check may read of the change from it.

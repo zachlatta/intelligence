@@ -460,17 +460,18 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 				return err
 			}
 			trainItems = append(trainItems, runner.ContainerTrainItem{
-				RequestID:   ch.req.ID,
-				RunID:       ch.req.RunID,
-				BundleID:    ch.item.Bundle,
-				BundleSHA:   ch.item.SHA256,
-				BundleBytes: ch.item.Bytes,
-				BaseSHA:     ch.item.Base,
-				HeadSHA:     ch.item.Sha,
-				Patch:       ch.item.Patch,
-				Title:       ch.title,
-				SoloWhy:     ch.soloWhy,
-				Priority:    ch.priority,
+				ReviewDigest: ch.item.ReviewDigest,
+				RequestID:    ch.req.ID,
+				RunID:        ch.req.RunID,
+				BundleID:     ch.item.Bundle,
+				BundleSHA:    ch.item.SHA256,
+				BundleBytes:  ch.item.Bytes,
+				BaseSHA:      ch.item.Base,
+				HeadSHA:      ch.item.Sha,
+				Patch:        ch.item.Patch,
+				Title:        ch.title,
+				SoloWhy:      ch.soloWhy,
+				Priority:     ch.priority,
 			})
 		}
 
@@ -726,6 +727,7 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 
 	var (
 		refused  string
+		waiting  bool
 		laneBusy bool
 		leaseID  string
 	)
@@ -873,14 +875,16 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 			cur, err := trainEligibility(ctx, tx, a, k, runs[q.RunID], line)
 			if err != nil {
 				var no *Refusal
-				if errors.As(err, &no) {
-					if !no.HostNotReady {
-						refused = "item no longer approved: " + no.Msg
-						return nil
-					}
-				} else {
+				if !errors.As(err, &no) || no == nil {
 					return err
 				}
+				if no.HostNotReady {
+					waiting = true
+					refused = no.Msg
+				} else {
+					refused = "item no longer approved: " + no.Msg
+				}
+				return nil
 			}
 			if q.Step != cur.Step || q.SHA != cur.Item.Sha || !q.Saved.equal(cur) {
 				refused = "item handover no longer matches run approval"
@@ -995,7 +999,7 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 				return runner.TrainLeaseResponse{}, err
 			}
 		}
-		return runner.TrainLeaseResponse{LaneBusy: laneBusy, RefusedReason: refused}, nil
+		return runner.TrainLeaseResponse{LaneBusy: laneBusy, Waiting: waiting, RefusedReason: refused}, nil
 	}
 
 	gwTok, gw, err := e.RunCreds.MintGateway(ctx, rootToken, binding, runcreds.GatewaySpec{
@@ -1497,7 +1501,7 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 			if why == "" {
 				why = "container train did not run"
 			}
-			if err := refuseUnplannedItems(ctx, tx, t.ID, tr.Items, why, now); err != nil {
+			if err := refuseUnplannedItems(ctx, tx, t.ID, tr, why, now); err != nil {
 				return err
 			}
 			if err := requeueClean(why); err != nil {
@@ -1723,8 +1727,8 @@ func (e *Engine) canSelfSettleBaseMoved(ctx context.Context, tx pgx.Tx, t releas
 
 // As in saveAssembly, a change left out of the plan needs a new handover
 // unless it was deferred. Conflicts have their own container outcome.
-func refuseUnplannedItems(ctx context.Context, tx pgx.Tx, train string, items []runner.ContainerTrainItemResult, why string, now time.Time) error {
-	for _, it := range items {
+func refuseUnplannedItems(ctx context.Context, tx pgx.Tx, train string, result *runner.ContainerTrainResult, why string, now time.Time) error {
+	for _, it := range result.Items {
 		switch it.Status {
 		case runner.PlanSchema, runner.PlanChanged, runner.PlanEdited, runner.PlanNoCommits, runner.PlanOnMain:
 			detail := strings.TrimSpace(it.Status + " " + it.Why)
@@ -1734,6 +1738,10 @@ func refuseUnplannedItems(ctx context.Context, tx pgx.Tx, train string, items []
 				return err
 			}
 		}
+	}
+	// A known wait leaves the handover open until the member is ready.
+	if result.LeaseWaiting {
+		return nil
 	}
 	// Charge a try only when no member was refused. Keep the limit per
 	// handover across trains so a new arrival never inherits another's tries.

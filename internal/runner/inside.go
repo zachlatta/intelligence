@@ -746,6 +746,7 @@ func restore(ctx context.Context, env []string, repo, dir string, m Meta) error 
 // the merge base, with earlier base commits the run had, which origin/<base> must still contain).
 // The checkout and its index are left as they were.
 func WriteCheckpoint(ctx context.Context, env []string, repo, base, out string, earlier ...string) (Meta, error) {
+	env = asPushed(env)
 	var m Meta
 	if err := os.RemoveAll(out); err != nil {
 		return m, err
@@ -785,24 +786,36 @@ func WriteCheckpoint(ctx context.Context, env []string, repo, base, out string, 
 			return m, err
 		}
 	}
-	// The uncommitted changes, through a throwaway index so the agent's own is untouched.
-	idx := filepath.Join(out, ".index")
-	ienv := withEnv(env, "GIT_INDEX_FILE="+idx)
-	if _, err := git(ctx, ienv, repo, "read-tree", "HEAD"); err != nil {
+	// Collect working files with the checkout's excludes and clean filters.
+	// Keep the index self-contained for the separate review below.
+	index := filepath.Join(out, ".index")
+	defer func() { _ = os.Remove(index) }()
+	collect := withEnv(env, "GIT_INDEX_FILE="+index)
+	for _, args := range [][]string{{"read-tree", head}, {"add", "--all"}} {
+		opts := []string{"-c", "core.splitIndex=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.DevNull}
+		if _, err := git(ctx, collect, repo, append(opts, args...)...); err != nil {
+			return m, err
+		}
+	}
+	if err := fetchReviewed(ctx, collect, repo, "diff-index", "--cached", "-z", "--raw", "--no-renames", head); err != nil {
 		return m, err
 	}
-	if _, err := git(ctx, ienv, repo, "add", "--all"); err != nil {
+	// The isolated reader shares the object store and the throwaway index.
+	// Committed changes are always read directly from the published trees.
+	view, cleanup, err := reviewGit(ctx, env, repo)
+	if err != nil {
 		return m, err
 	}
-	diff, err := gitBytes(ctx, ienv, repo, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "HEAD")
+	defer cleanup()
+	view = withEnv(view, "GIT_INDEX_FILE="+index)
+	diff, err := gitBytes(ctx, view, envOf(view, "GIT_DIR"), "--attr-source="+head, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--ignore-submodules=none", head)
 	start, startErr := readStartBase(ctx, env, repo)
 	if startErr == nil && shaRE.MatchString(start) {
 		m.StartBase = start
 	}
 	if err == nil && m.BaseCommit != "" {
-		m.Change, err = reviewChange(ctx, env, ienv, repo, "origin/"+m.Base, head, m.BaseCommit, start, startErr, earlier)
+		m.Change, err = reviewChange(ctx, env, view, repo, "origin/"+m.Base, head, m.BaseCommit, start, startErr, earlier)
 	}
-	_ = os.Remove(idx)
 	if err != nil {
 		return m, err
 	}
@@ -822,18 +835,29 @@ func WriteCheckpoint(ctx context.Context, env []string, repo, base, out string, 
 	return m, writeFileAtomic(filepath.Join(out, MetaName), b, 0o600)
 }
 
-// readChange reads the change from base to the index env names (the checkout's commits and its
-// uncommitted work): each changed file, with renames found, and the added lines, within
-// signoff's limits.
-func readChange(ctx context.Context, env []string, repo, base string) (*signoff.Diff, error) {
-	d := &signoff.Diff{Files: []signoff.File{}}
-	status, err := gitBytes(ctx, env, repo, "diff", "--cached", "-z", "-M", "--name-status", "--no-ext-diff", base)
+// appendChange reads one range into the checkpoint's shared file and line budgets.
+// An empty tip means the throwaway index with the working tree on top of head.
+func appendChange(ctx context.Context, env []string, repo, base, tip string, d *signoff.Diff) error {
+	diff := func(attrs string, args ...string) ([]byte, error) {
+		cmd := []string{"--attr-source=" + attrs, "diff", "-M", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=none"}
+		cmd = append(cmd, args...)
+		if tip == "" {
+			cmd = append(cmd, "--cached", base)
+		} else {
+			cmd = append(cmd, base, tip)
+		}
+		return gitBytes(ctx, env, repo, append(cmd, "--")...)
+	}
+	status, err := diff(d.Head, "-z", "--name-status")
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if len(status) == 0 {
+		return nil
 	}
 	byPath := map[string]int{}
 	for f := strings.Split(strings.TrimSuffix(string(status), "\x00"), "\x00"); len(f) >= 2; {
-		file := signoff.File{Status: f[0][:1], Path: f[1]}
+		file := signoff.File{Status: f[0][:1], Path: f[1], Uncommitted: tip == ""}
 		f = f[2:]
 		if (file.Status == "R" || file.Status == "C") && len(f) >= 1 {
 			file.OldPath, file.Path, f = file.Path, f[0], f[1:]
@@ -845,10 +869,45 @@ func readChange(ctx context.Context, env []string, repo, base string) (*signoff.
 		byPath[file.Path] = len(d.Files)
 		d.Files = append(d.Files, file)
 	}
-	numstat, err := gitBytes(ctx, env, repo, "diff", "--cached", "-z", "-M", "--numstat", "--no-ext-diff", base)
+	// Review needs both Git's default content detection and the committed
+	// attributes. A binary result from either is conclusive.
+	empty, err := git(ctx, env, repo, "hash-object", "-t", "tree", "--stdin")
 	if err != nil {
-		return nil, err
+		return err
 	}
+	for _, source := range []string{empty, d.Head} {
+		numstat, err := diff(source, "-z", "--numstat")
+		if err != nil {
+			return err
+		}
+		readNumstat(d, byPath, numstat)
+	}
+	patch, err := diff(d.Head, "-U0")
+	if err != nil {
+		return err
+	}
+	var added strings.Builder
+	added.WriteString(d.Added)
+	for line := range strings.SplitSeq(string(patch), "\n") {
+		keep := strings.HasPrefix(line, "+")
+		if strings.HasPrefix(line, "+++ ") && strings.HasSuffix(line, "/dev/null") {
+			keep = false
+		}
+		if !keep {
+			continue
+		}
+		if added.Len()+len(line)+1 > signoff.MaxAddedBytes {
+			d.Truncated = true
+			break
+		}
+		added.WriteString(line)
+		added.WriteByte('\n')
+	}
+	d.Added = added.String()
+	return nil
+}
+
+func readNumstat(d *signoff.Diff, byPath map[string]int, numstat []byte) {
 	for rest := string(numstat); rest != ""; {
 		var rec string
 		rec, rest, _ = strings.Cut(rest, "\x00")
@@ -867,33 +926,12 @@ func readChange(ctx context.Context, env []string, repo, base string) (*signoff.
 		}
 		if counts[0] == "-" {
 			d.Files[i].Binary = true
-			continue
+			d.Files[i].Added, d.Files[i].Deleted = 0, 0
+		} else if !d.Files[i].Binary {
+			_, _ = fmt.Sscan(counts[0], &d.Files[i].Added)
+			_, _ = fmt.Sscan(counts[1], &d.Files[i].Deleted)
 		}
-		_, _ = fmt.Sscan(counts[0], &d.Files[i].Added)
-		_, _ = fmt.Sscan(counts[1], &d.Files[i].Deleted)
 	}
-	patch, err := gitBytes(ctx, env, repo, "diff", "--cached", "-M", "-U0", "--no-color", "--no-ext-diff", base)
-	if err != nil {
-		return nil, err
-	}
-	var added strings.Builder
-	for line := range strings.SplitSeq(string(patch), "\n") {
-		keep := strings.HasPrefix(line, "+")
-		if strings.HasPrefix(line, "+++ ") && strings.HasSuffix(line, "/dev/null") {
-			keep = false
-		}
-		if !keep {
-			continue
-		}
-		if added.Len()+len(line)+1 > signoff.MaxAddedBytes {
-			d.Truncated = true
-			break
-		}
-		added.WriteString(line)
-		added.WriteByte('\n')
-	}
-	d.Added = added.String()
-	return d, nil
 }
 
 func gitBytes(ctx context.Context, env []string, dir string, args ...string) ([]byte, error) {

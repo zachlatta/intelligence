@@ -248,7 +248,10 @@ func landAttested(ctx context.Context, tx pgx.Tx, r run, head string) (string, e
 	if err != nil {
 		return "", err
 	}
-	if again && (g == nil || !g.finished()) {
+	if g != nil && !g.finished() {
+		return "", runWaits("Waiting for a required gate. The mechanical checks are still running.")
+	}
+	if again && g == nil {
 		return "", conflict("Not landed yet: the review ran again and passed at %s, and its mechanical checks are still running. Run intelligence workflow land --run %s again in a few minutes.",
 			shortSha(head), r.ID)
 	}
@@ -285,7 +288,7 @@ func landAttested(ctx context.Context, tx pgx.Tx, r run, head string) (string, e
 			}
 		}
 	}
-	if g == nil || !g.finished() || !g.passed() {
+	if g == nil || !g.passed() {
 		problems = append(problems, landProblem{last, "the required mechanical checks have not passed at this commit"})
 	}
 	if len(problems) == 0 {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path"
 	"slices"
@@ -76,13 +77,70 @@ func gitCode(ctx context.Context, env []string, repo string, args ...string) (st
 	return "", -1
 }
 
+// reviewGit shares Git's object store. Review and landing use a private Git
+// directory and configuration, with attributes supplied by the reviewed tree.
+// Run reads from that directory so Git uses the stored, clean-filtered blobs.
+func reviewGit(ctx context.Context, env []string, repo string) ([]string, func(), error) {
+	source, err := git(ctx, asPushed(env), repo, "rev-parse", "--show-object-format", "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return nil, nil, err
+	}
+	format, objects, ok := strings.Cut(source, "\n")
+	if !ok || objects == "" {
+		return nil, nil, errors.New("cannot locate the repository's object store")
+	}
+	dir, err := os.MkdirTemp("", "review-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	view := asPushed([]string{"PATH=" + envOf(env, "PATH"), "HOME=" + dir, "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_ATTR_NOSYSTEM=1"})
+	if _, err := git(ctx, view, dir, "init", "-q", "--bare", "--template=", "--object-format="+format); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return append(view, "GIT_DIR="+dir, "GIT_OBJECT_DIRECTORY="+objects), cleanup, nil
+}
+
+// fetchReviewed has the checkout fetch the file contents a comparison (diff-tree's or diff-index's
+// arguments) names and a blobless clone may lack: a reviewGit view has no origin to ask.
+func fetchReviewed(ctx context.Context, env []string, repo string, compare ...string) error {
+	raw, err := gitBytes(ctx, env, repo, append(compare, "--")...)
+	if err != nil {
+		return err
+	}
+	var ids strings.Builder
+	fields := strings.Split(string(raw), "\x00") // ":<modes> <ids> <status>", then its path
+	for i := 0; i+1 < len(fields); i += 2 {
+		f := strings.Fields(strings.TrimPrefix(fields[i], ":"))
+		if len(f) != 5 {
+			return errors.New("git's list of changed files could not be read")
+		}
+		for side := range 2 {
+			if mode, id := f[side], f[side+2]; mode != "160000" && strings.Trim(id, "0") != "" {
+				ids.WriteString(id + "\n")
+			}
+		}
+	}
+	if ids.Len() == 0 {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch-check")
+	cmd.Dir, cmd.Env, cmd.Stdin = repo, env, strings.NewReader(ids.String())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git cat-file: %w: %s", err, Redact(strings.TrimSpace(string(out))))
+	}
+	return nil
+}
+
 // reviewChange reads the change a sign-off reviews from the checkout: from the merge base of head
-// and baseCommit (origin/<base> as ref names it) to the index ienv names (HEAD and the uncommitted
-// work). start is the commit the run started from (startBaseKey; startErr when it could not be
+// and baseCommit (origin/<base> as ref names it) to head and then the working index.
+// start is the commit the run started from (startBaseKey; startErr when it could not be
 // read) and earlier other base commits the run had (a restored checkpoint's): baseCommit must
 // still contain each. Doubts about the ancestry become Hold reasons, never a failed checkpoint;
 // a change that cannot be read at all is an error.
-func reviewChange(ctx context.Context, env, ienv []string, repo, ref, head, baseCommit, start string, startErr error, earlier []string) (*signoff.Diff, error) {
+func reviewChange(ctx context.Context, env, view []string, repo, ref, head, baseCommit, start string, startErr error, earlier []string) (*signoff.Diff, error) {
 	var hold []string
 	switch {
 	case startErr != nil:
@@ -95,13 +153,19 @@ func reviewChange(ctx context.Context, env, ienv []string, repo, ref, head, base
 	}
 	from, ancestry := changeBase(ctx, env, repo, ref, head, baseCommit, earlier)
 	hold = append(hold, ancestry...)
-	d, err := readChange(ctx, ienv, repo, from)
-	if err != nil {
+	d := &signoff.Diff{Base: from, Head: head, Files: []signoff.File{}}
+	viewDir := envOf(view, "GIT_DIR")
+	if err := fetchReviewed(ctx, env, repo, "diff-tree", "-r", "-z", "--raw", "--no-renames", from, head); err != nil {
 		return nil, err
 	}
-	d.Base = from
+	if err := appendChange(ctx, view, viewDir, from, head, d); err != nil {
+		return nil, err
+	}
+	if err := appendChange(ctx, view, viewDir, head, "", d); err != nil {
+		return nil, err
+	}
 	if len(hold) == 0 && from != baseCommit {
-		hold = overlap(ctx, env, ienv, repo, ref, from, baseCommit, d)
+		hold = overlap(ctx, view, viewDir, ref, from, baseCommit, d)
 	}
 	d.Hold = hold
 	// Of the commits, unlike the rest: they are what lands, whatever the index and the working tree hold.
@@ -196,28 +260,22 @@ func resetHolds(ctx context.Context, env []string, repo, ref, baseCommit string,
 // collide on a path both changed (a rename's old path included), and on a file one side changed
 // where the other changed something inside a folder of that name (a slash-delimited prefix, so
 // docs/guide and docs/guide-2/page.md do not). Such a path is no overlap when the run's version
-// of it, in its work (the index ienv names) or at its HEAD, is baseCommit's: the run's work
+// of it, in the working index or at its HEAD, is baseCommit's: the run's work
 // already landed, with or without an edit on top since. A read that fails is a reason too.
-func overlap(ctx context.Context, env, ienv []string, repo, ref, mb, baseCommit string, d *signoff.Diff) []string {
-	out, err := gitBytes(ctx, env, repo, "diff", "-z", "--name-status", "-M", "--no-ext-diff", mb, baseCommit)
+func overlap(ctx context.Context, env []string, repo, ref, mb, baseCommit string, d *signoff.Diff) []string {
+	// Tree entries give us both paths of a rename without needing either
+	// file's contents, which a blobless checkout may not have fetched.
+	paths, err := reviewPaths(ctx, env, repo, mb, baseCommit)
 	if err != nil {
 		return []string{"overlap: what " + ref + " changed since the merge base could not be read: " + err.Error()}
 	}
 	theirs := map[string]bool{}
 	under := map[string][]string{} // a folder → the paths the base branch changed in it
-	fields := strings.Split(strings.TrimRight(string(out), "\x00"), "\x00")
-	for i := 0; i < len(fields) && fields[i] != ""; {
-		n := 1
-		if fields[i][0] == 'R' || fields[i][0] == 'C' {
-			n = 2
+	for _, p := range paths {
+		theirs[p] = true
+		for dir := path.Dir(p); dir != "." && dir != "/"; dir = path.Dir(dir) {
+			under[dir] = append(under[dir], p)
 		}
-		for _, p := range fields[i+1 : min(i+1+n, len(fields))] {
-			theirs[p] = true
-			for dir := path.Dir(p); dir != "." && dir != "/"; dir = path.Dir(dir) {
-				under[dir] = append(under[dir], p)
-			}
-		}
-		i += 1 + n
 	}
 	var involved []string
 	seen := map[string]bool{}
@@ -257,20 +315,20 @@ func overlap(ctx context.Context, env, ienv []string, repo, ref, mb, baseCommit 
 	if len(involved) == 0 {
 		return nil
 	}
-	differs := func(e []string, args ...string) (map[string]bool, error) {
-		out, err := gitBytes(ctx, withEnv(e, "GIT_LITERAL_PATHSPECS=1"), repo,
-			append(append([]string{"diff", "-z", "--name-only", "--no-renames", "--no-ext-diff"}, args...), append([]string{"--"}, involved...)...)...)
+	differs := func(args ...string) (map[string]bool, error) {
+		out, err := gitBytes(ctx, withEnv(env, "GIT_LITERAL_PATHSPECS=1"), repo,
+			append(append([]string{"diff", "-z", "--name-only", "--no-renames", "--no-ext-diff", "--ignore-submodules=none"}, args...), append([]string{"--"}, involved...)...)...)
 		set := map[string]bool{}
 		for _, p := range strings.Split(string(out), "\x00") {
 			set[p] = true
 		}
 		return set, err
 	}
-	fromWork, err := differs(ienv, "--cached", baseCommit)
+	fromWork, err := differs("--cached", baseCommit)
 	if err != nil {
 		return []string{"overlap: whether this run's versions of " + listed(involved, 10) + " match " + ref + "'s could not be read: " + err.Error()}
 	}
-	fromHead, err := differs(env, baseCommit, "HEAD")
+	fromHead, err := differs(baseCommit, d.Head)
 	if err != nil {
 		return []string{"overlap: whether this run's commits' versions of " + listed(involved, 10) + " match " + ref + "'s could not be read: " + err.Error()}
 	}

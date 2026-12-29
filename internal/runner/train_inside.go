@@ -255,14 +255,15 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 	for _, it := range in.Items {
 		reqByRun[it.RunID] = it
 		planItems = append(planItems, PlanItem{
-			RunID:   it.RunID,
-			Sha:     it.HeadSHA,
-			Base:    it.BaseSHA,
-			Patch:   it.Patch,
-			Bundle:  it.BundleID,
-			Bytes:   it.BundleBytes,
-			SHA256:  it.BundleSHA,
-			SoloWhy: it.SoloWhy,
+			ReviewDigest: it.ReviewDigest,
+			RunID:        it.RunID,
+			Sha:          it.HeadSHA,
+			Base:         it.BaseSHA,
+			Patch:        it.Patch,
+			Bundle:       it.BundleID,
+			Bytes:        it.BundleBytes,
+			SHA256:       it.BundleSHA,
+			SoloWhy:      it.SoloWhy,
 		})
 	}
 

@@ -55,17 +55,18 @@ const (
 
 // ContainerTrainItem is one ordered change in a V2 container merge queue train.
 type ContainerTrainItem struct {
-	RequestID   int64    `json:"requestId,omitempty"`
-	RunID       string   `json:"runId"`
-	BundleID    string   `json:"bundleId"`
-	BundleSHA   string   `json:"bundleSha"`
-	BundleBytes int64    `json:"bundleBytes"`
-	BaseSHA     string   `json:"baseSha,omitempty"`
-	HeadSHA     string   `json:"headSha"`
-	Patch       []string `json:"patch,omitempty"`
-	Title       string   `json:"title,omitempty"`
-	SoloWhy     string   `json:"soloWhy,omitempty"`
-	Priority    int      `json:"priority,omitempty"`
+	ReviewDigest string   `json:"reviewDigest,omitempty"`
+	RequestID    int64    `json:"requestId,omitempty"`
+	RunID        string   `json:"runId"`
+	BundleID     string   `json:"bundleId"`
+	BundleSHA    string   `json:"bundleSha"`
+	BundleBytes  int64    `json:"bundleBytes"`
+	BaseSHA      string   `json:"baseSha,omitempty"`
+	HeadSHA      string   `json:"headSha"`
+	Patch        []string `json:"patch,omitempty"`
+	Title        string   `json:"title,omitempty"`
+	SoloWhy      string   `json:"soloWhy,omitempty"`
+	Priority     int      `json:"priority,omitempty"`
 }
 
 // ContainerTrainArgs is the payload of the run_container_train host command.
@@ -101,6 +102,7 @@ type ContainerTrainItemResult struct {
 // ContainerTrainResult is the result returned by Manager.Train and run_container_train.
 type ContainerTrainResult struct {
 	Outcome          string                     `json:"outcome"`
+	LeaseWaiting     bool                       `json:"leaseWaiting,omitempty"`
 	Base             string                     `json:"base,omitempty"`
 	Tip              string                     `json:"tip,omitempty"`
 	Items            []ContainerTrainItemResult `json:"items,omitempty"`
@@ -628,13 +630,17 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 			return finish(res), nil
 		}
 		outcome := classifyLeaseRefusal(lease.RefusedReason)
+		if lease.Waiting {
+			outcome = TrainOutcomeNotRun
+		}
 		return finish(ContainerTrainResult{
-			Outcome: outcome,
-			Base:    prepOut.Base,
-			Tip:     prepOut.Tip,
-			Items:   prepOut.Items,
-			Checks:  prepOut.Checks,
-			Detail:  "lease refused: " + Redact(cmp.Or(lease.RefusedReason, "not acquired")),
+			LeaseWaiting: lease.Waiting,
+			Outcome:      outcome,
+			Base:         prepOut.Base,
+			Tip:          prepOut.Tip,
+			Items:        prepOut.Items,
+			Checks:       prepOut.Checks,
+			Detail:       "lease refused: " + Redact(cmp.Or(lease.RefusedReason, "not acquired")),
 		}), nil
 	}
 

@@ -17,15 +17,16 @@ import (
 // LandApproval is the approval a run lands on: the approved commit, the base branch's commit it was
 // on and its PatchIDs, and the commit whose repeated review at the land step passed last.
 type LandApproval struct {
-	Sha      string   `json:"sha"`
-	Base     string   `json:"base,omitempty"`
-	Patch    []string `json:"patch,omitempty"`
-	Reviewed string   `json:"reviewed,omitempty"`
-	Repo     string   `json:"repo,omitempty"` // the repository's name; LandWorktree reads it from origin
+	ReviewDigest string   `json:"reviewDigest,omitempty"` // automatic risk review's committed paths
+	Sha          string   `json:"sha"`
+	Base         string   `json:"base,omitempty"`
+	Patch        []string `json:"patch,omitempty"`
+	Reviewed     string   `json:"reviewed,omitempty"`
+	Repo         string   `json:"repo,omitempty"` // the repository's name; LandWorktree reads it from origin
 }
 
 func (a LandApproval) query(head, base string) LandQuery {
-	return LandQuery{Approved: a.Sha, ApprovedBase: a.Base, Patch: a.Patch, Reviewed: a.Reviewed, Head: head, Base: base, Repo: a.Repo}
+	return LandQuery{Approved: a.Sha, ApprovedBase: a.Base, ReviewDigest: a.ReviewDigest, Patch: a.Patch, Reviewed: a.Reviewed, Head: head, Base: base, Repo: a.Repo}
 }
 
 // WorktreeChange is the commit checked out in dir, the commit of origin's default branch it is on as

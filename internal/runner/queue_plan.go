@@ -50,14 +50,15 @@ const (
 // PlanItem is a signed change: the approved commit, main's commit it was on and its PatchIDs (as
 // signoff_changes keeps them), and the bundle its commits come in.
 type PlanItem struct {
-	RunID   string   `json:"runId"`
-	Sha     string   `json:"sha"`
-	Base    string   `json:"base,omitempty"`
-	Patch   []string `json:"patch,omitempty"`
-	Bundle  string   `json:"bundle"`
-	Bytes   int64    `json:"bytes"`
-	SHA256  string   `json:"sha256"`
-	SoloWhy string   `json:"soloWhy,omitempty"` // its owner asked for a train of its own
+	ReviewDigest string   `json:"reviewDigest,omitempty"`
+	RunID        string   `json:"runId"`
+	Sha          string   `json:"sha"`
+	Base         string   `json:"base,omitempty"`
+	Patch        []string `json:"patch,omitempty"`
+	Bundle       string   `json:"bundle"`
+	Bytes        int64    `json:"bytes"`
+	SHA256       string   `json:"sha256"`
+	SoloWhy      string   `json:"soloWhy,omitempty"` // its owner asked for a train of its own
 }
 
 // PlanRequest is a repository's queue in order. SinceBase, when set, is the base of the last plan of
@@ -285,7 +286,7 @@ func PlanQueue(ctx context.Context, q PlanRequest, o PlanOptions) (PlanResult, e
 		return res, nil
 	}
 	// From here on no login and no configuration of the host's is needed, nor its hooks and filters.
-	env := queueIdentity(withEnv(netEnv, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true"))
+	env := asPushed(queueIdentity(withEnv(netEnv, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true")))
 	if _, rerr := git(ctx, env, repo, "cat-file", "-e", res.Base+":"+ReleaseFile); rerr == nil {
 		if raw, berr := configBlob(ctx, env, repo, res.Base+":"+ReleaseFile); berr != nil {
 			res.ReleaseRulesError = berr.Error()
@@ -525,6 +526,11 @@ func (p *planner) receive(ctx context.Context, it PlanItem) (waiting, *PlanOutco
 	}
 	if w.files, err = changedPaths(ctx, p.env, p.repo, w.base, it.Sha); err != nil {
 		return w, nil, err
+	}
+	if it.ReviewDigest != "" && len(w.files) > 0 {
+		if why := verifyReview(ctx, p.env, p.repo, p.base, it.Sha, it.Base, it.ReviewDigest); why != "" {
+			return out(PlanEdited, "%s", why)
+		}
 	}
 	if p.o.release && slices.Contains(w.files, EnvironmentFile) {
 		return out(PlanChanged, "%s", EnvironmentLandReason)
