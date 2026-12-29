@@ -1537,20 +1537,26 @@ func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) er
 		queued = false
 		var id int64
 		var account int64
-		var botID, thread, author, turnStatus string
-		var wanted bool
-		err := tx.QueryRow(ctx, `SELECT m.id, m.account_id, m.bot_id::text, m.thread_id::text, m.author, coalesce(t.status, ''), `+messageInputSQL+`
-			FROM bot_messages m LEFT JOIN bot_turns t ON t.id = m.turn_id
-			WHERE m.steer_command_id = $1 AND m.steered_at IS NULL FOR UPDATE OF m`, commandID).
-			Scan(&id, &account, &botID, &thread, &author, &turnStatus, &wanted)
+		var botID, thread string
+		var delivered bool
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM bots WHERE id IN
+			(SELECT bot_id FROM bot_messages WHERE steer_command_id=$1 AND steered_at IS NULL) FOR NO KEY UPDATE`, commandID); err != nil {
+			return nil, err
+		}
+		err := tx.QueryRow(ctx, `SELECT m.id, m.account_id, m.bot_id::text, m.thread_id::text,
+				t.status='running' AND (NOT (c.args ? 'afterCommand') OR
+					((c.args->>'afterCommand') IS NOT DISTINCT FROM t.start_command_id::text AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome=''))
+			FROM bot_turns t JOIN bot_messages m ON t.id = m.turn_id JOIN commands c ON c.id=m.steer_command_id
+			WHERE m.steer_command_id = $1 AND m.steered_at IS NULL ORDER BY m.id LIMIT 1 FOR UPDATE OF t,m`, commandID).
+			Scan(&id, &account, &botID, &thread, &delivered)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
 		}
-		if c.status == hostclient.CommandSucceeded && turnStatus == TurnRunning {
-			if _, err := tx.Exec(ctx, `UPDATE bot_messages SET steered_at = $2 WHERE id = $1`, id, now); err != nil {
+		if c.status == hostclient.CommandSucceeded && delivered {
+			if _, err := tx.Exec(ctx, `UPDATE bot_messages SET steered_at = $2 WHERE steer_command_id = $1 AND steered_at IS NULL`, commandID, now); err != nil {
 				return nil, err
 			}
 			// the agent's idle time before the follow-up is no reason to end the turn
@@ -1559,21 +1565,11 @@ func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) er
 			}
 			return nil, publish(ctx, tx, account, botID)
 		}
-		if !wanted {
-			// A late send failure must not split a withdrawn follow-up
-			// away from its retry or put it back in the queue.
-			_, err := tx.Exec(ctx, `UPDATE bot_messages SET steer_command_id=NULL WHERE id=$1`, id)
+		queued, err = queueFollowUpsTx(ctx, tx, account, botID, thread, commandID, now)
+		if err != nil || !queued {
 			return nil, err
 		}
-		e.logf("bot %s: follow-up %d not steered into its turn (%s %s): queued", botID, id, c.status, c.errText)
-		turn, err := queueMessageTurn(ctx, tx, account, botID, thread, id, author, nil, false, false, now)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2, steer_command_id = NULL WHERE id = $1`, id, turn); err != nil {
-			return nil, err
-		}
-		queued = true
+		e.logf("bot %s: follow-ups for command %s not steered into their turn (%s %s): queued", botID, commandID, c.status, c.errText)
 		return nil, publish(ctx, tx, account, botID)
 	})
 	if err == nil && queued {
@@ -1586,6 +1582,11 @@ func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) er
 // its start tried again or failed (startFailedTx).
 func (e *Engine) turnStarted(ctx context.Context, commandID string, c commandRow) error {
 	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+		// Match the post/dispatch lock order. A fallback can join a queued prompt
+		// only while no other pass is taking that prompt to start it.
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM bots WHERE id=(SELECT bot_id FROM bot_turns WHERE start_command_id=$1) FOR NO KEY UPDATE`, commandID); err != nil {
+			return nil, err
+		}
 		t, err := scanTurn(tx.QueryRow(ctx, `SELECT `+turnColumns+` FROM bot_turns WHERE start_command_id = $1 FOR UPDATE`, commandID))
 		if errors.Is(err, ErrNotFound) {
 			return nil, e.strayStartTx(ctx, tx, commandID, c, now)
@@ -1594,6 +1595,13 @@ func (e *Engine) turnStarted(ctx context.Context, commandID string, c commandRow
 			return nil, err
 		}
 		started := c.status == hostclient.CommandSucceeded && c.result.AgentID != ""
+		agent := ""
+		if started {
+			agent = caller.Clean(c.result.AgentID)
+		}
+		if err := startingSteersTx(ctx, tx, t, commandID, agent, now); err != nil {
+			return nil, err
+		}
 		switch {
 		case t.Status == TurnFailed && started:
 			if err := e.lateStartTx(ctx, tx, t, c, now); err != nil {
@@ -1936,6 +1944,9 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 		if back, err := e.sendFinalBackTx(ctx, tx, t, x, now); err != nil {
 			return nil, err
 		} else if back {
+			if err := recordAnsweredSteersTx(ctx, tx, t, now); err != nil {
+				return nil, err
+			}
 			held = true
 			return nil, publish(ctx, tx, account, t.BotID)
 		}
@@ -2271,6 +2282,9 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, whol
 		return "", "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
+		return "", "", err
+	}
+	if err := recordAnsweredSteersTx(ctx, tx, t, now); err != nil {
 		return "", "", err
 	}
 	_, err = tx.Exec(ctx, `UPDATE bot_turns SET replied = true WHERE id = $1`, t.ID)
@@ -2745,6 +2759,9 @@ func loadBotAny(ctx context.Context, q querier, account int64, id string) (Bot, 
 // sweep follows the engine's commands whose results it may have missed (a server restart) or
 // that expired without one.
 func (e *Engine) sweep(ctx context.Context) error {
+	if err := e.recoverSteers(ctx); err != nil {
+		return err
+	}
 	rows, err := e.Store.DB.Query(ctx, `SELECT c.id::text FROM commands c WHERE c.id IN (
 			SELECT start_command_id FROM bot_turns WHERE (status = 'starting' OR status = 'running' AND agent_id = '') AND start_command_id IS NOT NULL
 			UNION ALL SELECT collect_command_id FROM bot_turns WHERE collect_command_id IS NOT NULL AND collected_at IS NULL

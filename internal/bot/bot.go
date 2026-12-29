@@ -1083,12 +1083,11 @@ func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thre
 	return turn, err
 }
 
-// steerTx steers message m into the thread's running chat turn when it can: a paseo turn whose
-// agent is working (running) and that has neither replied nor ended itself, with no turn queued
-// behind it and no file attached. It queues the send_message (steer) to the turn's host and
-// returns the turn and that command; "" when m is not steered. The engine follows the command
-// (Engine.steered): undelivered, m is queued for a turn after all. ahead: m goes before what is queued (SendWaitingNow).
-// Then no reply under way that takes it, or one whose turn is locked, is errNoReplyTakes.
+// steerTx returns the Paseo chat turn that takes m and the command to track.
+// During startup this is the start command, which startingSteersTx replaces
+// with a send_message once the agent is known. A running agent gets the send
+// immediately. Empty IDs leave m for the queue. SendWaitingNow (ahead) skips
+// the queue but needs a running agent and an unlocked turn or gets errNoReplyTakes.
 func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string, m Message, ids []string, ahead bool, now time.Time) (turn, command string, err error) {
 	if len(ids) > 0 || m.reports || m.aside {
 		return "", "", nil
@@ -1097,16 +1096,17 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 	if ahead { // the bot is locked, and what has the turn may need it next: a message that waits can go on waiting
 		lock += ` SKIP LOCKED`
 	}
-	var host, agent string
-	var seen *int64
-	var noting bool
-	err = tx.QueryRow(ctx, `SELECT t.id::text, t.host, t.agent_id, t.main_seen_id, t.note_command_id IS NOT NULL FROM bot_turns t JOIN agents a ON a.host = t.host AND a.id = t.agent_id
-		WHERE t.thread_id = $1 AND t.kind = 'message' AND t.status = 'running' AND t.runtime = 'paseo' AND t.agent_id <> ''
-		  AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome = '' AND NOT t.reports AND a.status = 'running'
+	var host, agent, start string
+	err = tx.QueryRow(ctx, `SELECT t.id::text, t.host, t.agent_id,
+		CASE WHEN t.status = 'starting' THEN t.start_command_id::text ELSE '' END FROM bot_turns t
+		WHERE t.thread_id = $1 AND t.kind = 'message' AND t.runtime = 'paseo'
+		  AND (NOT $2 AND t.status = 'starting' AND t.start_command_id IS NOT NULL
+		    OR t.status = 'running' AND t.agent_id <> '' AND EXISTS (SELECT 1 FROM agents a WHERE a.host=t.host AND a.id=t.agent_id AND a.status='running'))
+		  AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome = '' AND NOT t.reports
 		  AND t.`+acceptsNewInput+`
 		  AND NOT EXISTS (SELECT 1 FROM workflow_proposal_routes d WHERE d.wake_message_id=t.trigger_message_id)
 		  AND ($2 OR NOT EXISTS (SELECT 1 FROM bot_turns q WHERE q.thread_id = t.thread_id AND q.kind = 'message' AND q.status = 'queued'))
-		ORDER BY t.created_at DESC LIMIT 1`+lock, thread, ahead).Scan(&turn, &host, &agent, &seen, &noting)
+		ORDER BY t.created_at DESC LIMIT 1`+lock, thread, ahead).Scan(&turn, &host, &agent, &start)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if ahead {
 			return "", "", errNoReplyTakes
@@ -1116,12 +1116,39 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 	if err != nil {
 		return "", "", err
 	}
-	text := fmt.Sprintf("--- Follow-up in turn %s (bot %s) ---\n\n[%s, %s]\n%s\n\n"+
+	if start != "" {
+		// Follow this exact attempt until turnStarted replaces it with the send.
+		return turn, start, nil
+	}
+	return sendFollowUpTx(ctx, tx, b, thread, []Message{m}, turn, host, agent, nil, now)
+}
+
+func sendFollowUpTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, messages []Message, turn, host, agent string, after *string, now time.Time) (string, string, error) {
+	var seen *int64
+	var noting bool
+	var err error
+	var body strings.Builder
+	var newestOwner int64
+	for i, m := range messages {
+		if i != 0 {
+			body.WriteString("\n\n")
+		}
+		fmt.Fprintf(&body, "[%s, %s]\n%s", saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), m.Body)
+		if m.Origin == OriginOwner {
+			newestOwner = m.ID
+		}
+	}
+	if b.OwnerMain && thread == b.DefaultThreadID && newestOwner != 0 {
+		err = tx.QueryRow(ctx, `SELECT main_seen_id, note_command_id IS NOT NULL FROM bot_turns WHERE id=$1`, turn).Scan(&seen, &noting)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	text := fmt.Sprintf("--- Follow-up in turn %s (bot %s) ---\n\n%s\n\n"+
 		"This came in while you were working on this turn. Answer it together with the earlier messages, in one final "+
 		"answer (posted to the thread for you). If you already posted your answer with `intelligence bot reply` (an `--ack` is not one), reply again for this.\n",
-		turn, b.Slug, saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), m.Body)
-	tells := b.OwnerMain && thread == b.DefaultThreadID && m.Origin == OriginOwner && seen != nil
-	if tells { // what came into the chat after the turn began, which the owner may be speaking of
+		turn, b.Slug, body.String())
+	if seen != nil { // what came into the chat after the turn began, which the owner may be speaking of
 		var o otherSide
 		if o.Posts, o.PostsMore, err = unseenPostsTx(ctx, tx, b, *seen, turn); err != nil {
 			return "", "", err
@@ -1134,21 +1161,23 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 		o.writeOpenDecision(&also)
 		text += also.String()
 	}
-	if m.askedID != 0 {
-		text += "\n" + askedNote(m.askedID)
+	for _, m := range messages {
+		if m.askedID != 0 {
+			text += "\n" + askedNote(m.askedID)
+		}
 	}
 	var d Dispatch
 	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refused command queues a turn instead
 		var err error
-		d, err = enqueue(ctx, sp, host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: agent, Text: text, Behavior: hostclient.Steer}, steerTTL, now)
+		d, err = enqueue(ctx, sp, host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: agent, Text: text, Behavior: hostclient.Steer, AfterCommand: after}, steerTTL, now)
 		return err
 	})
 	if err != nil {
 		log.Printf("bot %s: follow-up not steered into turn %s: %v", b.ID, turn, err)
 		return "", "", nil
 	}
-	if tells && !noting { // as tellRunning: undelivered, the next turn is told (Engine.noted)
-		_, err = tx.Exec(ctx, `UPDATE bot_turns SET note_command_id = $2, note_from_id = main_seen_id, main_seen_id = greatest(main_seen_id, $3) WHERE id = $1`, turn, d.CommandID, m.ID)
+	if seen != nil && !noting { // as tellRunning: undelivered, the next turn is told (Engine.noted)
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET note_command_id = $2, note_from_id = main_seen_id, main_seen_id = greatest(main_seen_id, $3) WHERE id = $1`, turn, d.CommandID, newestOwner)
 	}
 	return turn, d.CommandID, err
 }
@@ -1353,13 +1382,21 @@ func nameClientMessage(ctx context.Context, tx pgx.Tx, m *Message, clientID stri
 
 // insertUserMessageTx records m, said to a bot, in its thread, and gives it its id.
 func insertUserMessageTx(ctx context.Context, tx pgx.Tx, account int64, m *Message) error {
-	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at,
-			asked_message_id, answer_to_message_id, copy_of_message_id, from_turn_id, no_answer, urgent, untold)
-		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7, nullif($8, 0), nullif($9, 0), nullif($10, 0), nullif($11, '')::uuid, $12, $13, $14) RETURNING id`,
-		account, m.BotID, m.ThreadID, m.Origin, m.Author, m.Body, m.CreatedAt, m.askedID, m.answerTo, m.copyOf, m.fromTurn, m.noAnswer, m.urgent, m.untold).Scan(&m.ID); err != nil {
+	if err := insertUserRowTx(ctx, tx, account, m); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, m.ThreadID, m.CreatedAt)
+	return touchThreadTx(ctx, tx, *m)
+}
+
+func insertUserRowTx(ctx context.Context, tx pgx.Tx, account int64, m *Message) error {
+	return tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at,
+			asked_message_id, answer_to_message_id, copy_of_message_id, from_turn_id, no_answer, urgent, untold)
+		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7, nullif($8, 0), nullif($9, 0), nullif($10, 0), nullif($11, '')::uuid, $12, $13, $14) RETURNING id`,
+		account, m.BotID, m.ThreadID, m.Origin, m.Author, m.Body, m.CreatedAt, m.askedID, m.answerTo, m.copyOf, m.fromTurn, m.noAnswer, m.urgent, m.untold).Scan(&m.ID)
+}
+
+func touchThreadTx(ctx context.Context, tx pgx.Tx, m Message) error {
+	_, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = greatest(last_message_at, $2) WHERE id = $1`, m.ThreadID, m.CreatedAt)
 	return err
 }
 
@@ -1370,7 +1407,9 @@ func insertUserMessageTx(ctx context.Context, tx pgx.Tx, account int64, m *Messa
 func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, out Message, goalID string, notAnswer bool, ids []string, now time.Time) (Message, error) {
 	out.BotID, out.Role, out.CreatedAt = b.ID, "user", now
 	thread := out.ThreadID
-	if err := insertUserMessageTx(ctx, tx, account, &out); err != nil {
+	// A reply locks its turn before updating the thread. Take the same order
+	// here: steerTx can wait for that reply while holding the new message.
+	if err := insertUserRowTx(ctx, tx, account, &out); err != nil {
 		return Message{}, err
 	}
 	if out.Origin == OriginOwner && !notAnswer {
@@ -1378,8 +1417,10 @@ func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, out M
 			WHERE account_id = $1 AND bot_id = $2::uuid AND thread_id = $3::uuid AND status = 'needs_input' AND ($4 = '' OR id::text = lower($4))
 			ORDER BY updated_at DESC, id LIMIT 1 FOR UPDATE`, account, b.ID, thread, goalID))
 		if err == nil {
-			err = answerGoalTx(ctx, tx, account, b, g, &out, now)
-			return out, err
+			if err := answerGoalTx(ctx, tx, account, b, g, &out, now); err != nil {
+				return out, err
+			}
+			return out, touchThreadTx(ctx, tx, out)
 		}
 		if !errors.Is(err, ErrNotFound) {
 			return Message{}, err
@@ -1411,7 +1452,7 @@ func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, out M
 	if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE id = $1`, out.ID, out.TurnID); err != nil {
 		return Message{}, err
 	}
-	return out, nil
+	return out, touchThreadTx(ctx, tx, out)
 }
 
 // MarkRead moves the account's read cursor on its bot ref (bot_reads) to the bot's newest message,

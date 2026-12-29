@@ -235,7 +235,11 @@ func TestEngineRunsAChatTurnPostsItsAnswerAndSyncsItsWorkspace(t *testing.T) {
 	if turn.Status != TurnStarting || turn.Host != "host-1" || extra["runtime"] != "paseo" {
 		t.Fatalf("turn = %+v %v", turn, extra)
 	}
-	// One turn at a time: a second message waits.
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-1"}, "")
+	if turn, _ = f.turn(m.TurnID); turn.Status != TurnRunning || turn.AgentID != "agent-1" {
+		t.Fatalf("after start = %+v", turn)
+	}
+	// The agent has not reported running yet. A second message waits.
 	m2, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "And next week?")
 	if err != nil {
 		t.Fatal(err)
@@ -243,11 +247,6 @@ func TestEngineRunsAChatTurnPostsItsAnswerAndSyncsItsWorkspace(t *testing.T) {
 	f.pass()
 	if n := len(f.commands(hostclient.BotTurnStartKind)); n != 1 {
 		t.Fatalf("starts while one runs = %d", n)
-	}
-
-	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-1"}, "")
-	if turn, _ = f.turn(m.TurnID); turn.Status != TurnRunning || turn.AgentID != "agent-1" {
-		t.Fatalf("after start = %+v", turn)
 	}
 	f.agent("agent-1", "running", 1, "Working on it")
 	f.pass()

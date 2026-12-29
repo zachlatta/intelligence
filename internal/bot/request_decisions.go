@@ -125,7 +125,9 @@ func takeMessagesTx(ctx context.Context, tx pgx.Tx, turn string, id int64, now t
 ), expired AS (
  UPDATE commands SET status='expired',finished_at=$3 WHERE id IN (
    SELECT id FROM commands WHERE id IN (SELECT steer_command_id FROM pending)
-   AND status='queued' AND sent_at IS NULL FOR UPDATE NOWAIT)
+   -- A starting turn shares its start with all pending follow-ups.
+   -- Only a send contains the withdrawn text.
+   AND kind='send_message' AND status='queued' AND sent_at IS NULL FOR UPDATE NOWAIT)
 )
 UPDATE bot_messages SET steer_command_id=NULL WHERE id IN (SELECT id FROM pending)`, turn, id, now)
 	return requestLockError(err)

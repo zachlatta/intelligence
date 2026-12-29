@@ -160,10 +160,22 @@ start, which reads every new message. A follow-up to the thread's running chat t
 turn whose agent is `running`, that has neither replied, nor had its reply sent back, nor ended itself, with no turn queued
 behind it, and the message attaches no file) joins that turn instead: it is steered into the
 turn's agent (`send_message`, `steer`, headed with the turn's id and asking for one answer to
-both), and `bot_messages.steer_command_id` records the command. Until the host delivers it
-(`steered_at`) the turn does not end, and for 10 seconds after (the host's report may lag); a
-steer that fails or expires, or lands after the turn ended, queues the message for a turn as any
-other.
+both), and `bot_messages.steer_command_id` records the command.
+
+While the turn is `starting`, an eligible follow-up records the `bot_turn_start` ID in that
+column. Once the host returns an agent, the engine queues one `send_message` for those
+follow-ups in message order and replaces the start ID with the send ID in the same transaction.
+The host can claim or replay that send only while the original turn still accepts replies.
+An answer (including one held for revision) records any successful delivery so a restart
+cannot queue it again. The engine recovers missed results and retires unclaimed sends to
+closed turns on its next pass. A failed start or undelivered batch queues the remaining follow-ups
+together. Withdrawing one follow-up leaves the shared start intact. The engine checks each
+message again before sending or requeueing it. Owner cancellation notices and automatic
+request retries never take new input.
+
+The engine ignores an idle report while a steer is pending and for 10 seconds after delivery
+(`steered_at`), since the host's report may lag. A steer that fails or expires, or lands after
+the turn ended, queues the message for a turn as any other.
 
 Only message turns with a new message from the owner or a copy of one get the following
 instructions (`ackPrompt`). Urgent steps come first. Quick answers take one short reply.

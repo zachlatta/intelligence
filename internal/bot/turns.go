@@ -300,8 +300,12 @@ func (s *Store) reply(ctx context.Context, account int64, host, turnID, text str
 			if refusal, err = s.tooLongTx(ctx, tx, *t, text, now); err != nil {
 				return err
 			}
-			if refusal, err = s.askSettledTx(ctx, tx, *t, text, asks, refusal, now); err != nil || refusal != nil {
+			if refusal, err = s.askSettledTx(ctx, tx, *t, text, asks, refusal, now); err != nil {
 				return err
+			}
+			if refusal != nil {
+				// A held answer may be posted by the end-of-turn trigger.
+				return recordAnsweredSteersTx(ctx, tx, *t, now)
 			}
 		}
 		var err error
@@ -336,6 +340,9 @@ func postReplyTx(ctx context.Context, tx pgx.Tx, t Turn, text string, ack bool, 
 		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil || ack {
+		return out, err
+	}
+	if err := recordAnsweredSteersTx(ctx, tx, t, now); err != nil {
 		return out, err
 	}
 	_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
