@@ -38,6 +38,7 @@ label.check input { width: auto; margin: 2px 0 0; }
 </style>
 <div id="embed" class="panel{{if .Compact}} compact{{end}}"{{if .Bots}} data-bots{{end}}
   data-kind="signoff"
+  data-needs-password="{{.NeedsPassword}}"
   data-state="{{.State}}"
   data-run-id="{{.RunID}}"
   data-ask="{{.Ask}}"
@@ -82,7 +83,7 @@ label.check input { width: auto; margin: 2px 0 0; }
   {{template "signoff-environment" .Review}}
   <form id="decide-form" class="decide" style="border-top:0;padding-top:0;" {{.Form "reply"}} autocomplete="off">
     {{template "signoff-secrets-start" .}}
-    <input id="approve-password" type="password" name="password" placeholder="Intelligence password to decide" aria-label="Your Intelligence password" autocomplete="current-password" required>
+    {{if .NeedsPassword}}<input id="approve-password" type="password" name="password" placeholder="Intelligence password to decide" aria-label="Your Intelligence password" autocomplete="current-password" required>{{end}}
     <div class="compact-actions">
       <button type="button" data-action="not-now">Not now</button>
       <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled data-keep-disabled{{end}} {{.FormButton "approve"}}>Approve</button>
@@ -104,7 +105,7 @@ label.check input { width: auto; margin: 2px 0 0; }
     <input type="hidden" name="theme" value="{{.Theme}}">
     <input type="hidden" name="compact" value="1">
     <input type="hidden" name="version" value="{{.Version}}">
-    <input id="approve-password" type="password" name="password" placeholder="Intelligence password to approve" aria-label="Your Intelligence password" autocomplete="current-password" required>
+    {{if .NeedsPassword}}<input id="approve-password" type="password" name="password" placeholder="Intelligence password to approve" aria-label="Your Intelligence password" autocomplete="current-password" required>{{end}}
     <div class="compact-actions">
       <button type="button" data-action="not-now">Not now</button>
       <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled data-keep-disabled{{end}} {{.Button "approve"}}>Approve</button>
@@ -119,7 +120,7 @@ label.check input { width: auto; margin: 2px 0 0; }
       <input type="hidden" name="compact" value="1">
       <input type="hidden" name="version" value="{{.Version}}">
       <textarea name="text" maxlength="20000" required placeholder="What should the run change or answer?" aria-label="Reply without approving"></textarea>
-      <input id="reply-password" type="password" name="password" placeholder="Intelligence password" aria-label="Your Intelligence password" autocomplete="current-password" required>
+      {{if .NeedsPassword}}<input id="reply-password" type="password" name="password" placeholder="Intelligence password" aria-label="Your Intelligence password" autocomplete="current-password" required>{{end}}
       <button type="submit" data-action="reply" {{.Button "reply"}}>Send reply</button>
     </form>
   </details>
@@ -158,10 +159,10 @@ label.check input { width: auto; margin: 2px 0 0; }
   <form id="decide-form" class="decide" {{.Form "reply"}} autocomplete="off">
     {{template "signoff-secrets-start" .}}
     <textarea name="text" maxlength="20000" placeholder="Optional note with your approval, or your reply. Never put a secret here." aria-label="Note or reply"></textarea>
-    <div class="field">
+    {{if .NeedsPassword}}<div class="field">
       <label for="approve-password">Your Intelligence password, to confirm it is you ({{.Username}})</label>
       <input id="approve-password" type="password" name="password" autocomplete="current-password" required>
-    </div>
+    </div>{{end}}
     <div class="confirm">
       <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled data-keep-disabled{{end}} {{.FormButton "approve"}}>Approve sign-off</button>
       <button type="submit" data-action="reply" {{.FormButton "reply"}}>Send without approving</button>
@@ -175,10 +176,10 @@ label.check input { width: auto; margin: 2px 0 0; }
     <input type="hidden" name="version" value="{{.Version}}">
     <input type="text" name="text" maxlength="4000" placeholder="Optional note with your approval" aria-label="Note with your approval">
     <div class="confirm">
-      <div class="field">
+      {{if .NeedsPassword}}<div class="field">
         <label for="approve-password">Your Intelligence password, to confirm it is you ({{.Username}})</label>
         <input id="approve-password" type="password" name="password" autocomplete="current-password" required>
-      </div>
+      </div>{{end}}
       <button type="submit" class="primary" data-action="approve"{{if .SetupUnread}} disabled data-keep-disabled{{end}} {{.Button "approve"}}>Approve sign-off</button>
     </div>
   </form>
@@ -191,10 +192,10 @@ label.check input { width: auto; margin: 2px 0 0; }
       <input type="hidden" name="version" value="{{.Version}}">
       <textarea name="text" maxlength="20000" required placeholder="What should the run change or answer? This does not approve the sign-off." aria-label="Reply without approving"></textarea>
       <div class="confirm">
-        <div class="field">
+        {{if .NeedsPassword}}<div class="field">
           <label for="reply-password">Your Intelligence password ({{.Username}})</label>
           <input id="reply-password" type="password" name="password" autocomplete="current-password" required>
-        </div>
+        </div>{{end}}
         <button type="submit" data-action="reply" {{.Button "reply"}}>Send reply</button>
       </div>
     </form>

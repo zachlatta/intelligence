@@ -185,20 +185,19 @@ def explicit_decision(page, panel, mode, first, second, posts):
         summary.click()
         reply = panel.locator("#reply-form textarea")
         reply.fill("Water tomorrow")
-        panel.locator("#reply-password").fill(password)
-        panel.locator("#approve-password").fill(password)
+        enter(reply)
+        expect(panel.locator("[name=password]")).to_have_count(0)
         if mode == "reply_clear":
             summary.click()
             panel.locator("[data-action=approve]").click()
             expect(panel.get_by_role("alert")).to_have_text(
                 "Your reply is not sent with an approval. Send it, or clear it to approve.")
             expect(reply).to_be_visible()
-            expect(reply).to_have_value("Water tomorrow")
+            expect(reply).to_have_value("Water tomorrow\n")
             reply.fill("")
         else:
             reply.fill("   \n\t  ")
-            enter(panel.locator("#reply-password"))
-            enter(panel.locator("#approve-password"))
+            enter(reply)
 
     assert not posts
     with page.expect_response(lambda r: r.request.method == "POST" and "/embed/form/" in r.url) as sent:
@@ -339,7 +338,7 @@ def live_review(page, mode, first, second):
     nested = app.locator("iframe.embed-frame")
     if mode == "reply":
         panel.locator("details.reply-instead summary").tap()
-        reply, secret = panel.locator('textarea[name="text"]'), panel.locator("#reply-password")
+        reply, secret = panel.locator('textarea[name="text"]'), panel.locator(".slots input")
         secret.fill("garden-example")
         reply.fill("Water the garden tomorrow")
         reply.blur()
@@ -350,7 +349,7 @@ def live_review(page, mode, first, second):
         expect(secret).to_have_value("")
         expect(secret).to_be_disabled()
         expect(panel.locator("[data-action=reply]")).to_be_disabled()
-        assert panel.locator("#reply-form").evaluate("""form =>
+        assert panel.locator("#decide-form").evaluate("""form =>
             !form.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}))""")
         panel.get_by_role("button", name="Reload form").tap()
         expect(nested).not_to_have_attribute("src", source)
@@ -363,7 +362,6 @@ def live_review(page, mode, first, second):
         panel.locator("details.reply-instead summary").tap()
         reply = panel.locator('textarea[name="text"]')
         reply.fill("Water the garden tomorrow")
-        panel.locator("#reply-password").fill(password)
         send = panel.locator("[data-action=reply]")
         send.evaluate("button => { button.value = 'used'; }")
         source = nested.get_attribute("src")
@@ -413,7 +411,7 @@ def live_review(page, mode, first, second):
 
     if mode == "password":
         panel.locator("details.reply-instead summary").tap()
-        secret = panel.locator("#reply-password")
+        secret = panel.locator(".slots input")
         reply = panel.locator('textarea[name="text"]')
         secret.fill("garden-example")
         reply.fill("Water the garden tomorrow")
@@ -427,10 +425,10 @@ def live_review(page, mode, first, second):
         assert original.input_value() == "Water the garden tomorrow"
         expect(approve).to_be_disabled()
         expect(panel.locator("[data-action=reply]")).to_be_disabled()
-        assert panel.locator("#reply-form").evaluate("""form =>
+        assert panel.locator("#decide-form").evaluate("""form =>
             !form.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}))""")
         assert not posts and reply.evaluate("() => !location.href.includes('garden-example')")
-        print("The expired form kept the reply, cleared the password and blocked submission")
+        print("The expired form kept the reply, cleared the requested secret and blocked submission")
         return
 
     old = approve.get_attribute("value")
@@ -455,6 +453,340 @@ def live_review(page, mode, first, second):
     print("Fresh proof preserved the unchecked bot and submitted only its sibling")
 
 
+def signoffs(browser, view, plan):
+    phone = view.startswith("phone")
+    width, height = (412, 915) if phone else (1280, 800)
+    ctx = browser.new_context(viewport={"width": width, "height": height}, is_mobile=phone,
+                              has_touch=phone, color_scheme=view.split("-")[1])
+    ctx.add_cookies([session_cookie(base_url, username, password)])
+    page = ctx.new_page()
+    page.set_default_timeout(12000)
+
+    def press(button):
+        button.tap() if phone else button.click()
+
+    def submit(tab, panel, item, expected):
+        action = item["Action"]
+        if action == "reply":
+            press(panel.get_by_text("Reply without approving", exact=True))
+            panel.locator("textarea").fill("Please check the dates.")
+        if expected == 303 and item == chat[0]:
+            panel.locator("[data-action=approve]").press("Enter")
+            expect(panel.locator("[data-action=approve]")).to_be_enabled()
+        endpoint = f"/embed/form/signoffs/{item['ID']}/{action}"
+        with tab.expect_response(lambda r: r.url.endswith(endpoint)) as sent:
+            button = panel.locator(f"[data-action={action}]")
+            if expected == 303 and view == "desktop-dark" and item["Slug"]:
+                button.dblclick()
+            else:
+                press(button)
+        assert sent.value.status == expected, (item["Kind"], action, sent.value.status)
+
+    # Each view exercises one change between loading the panel and pressing its button.
+    chat = [item for item in plan if item["Slug"]]
+    cases = {"phone-light": ("missing value", "wrong value"), "phone-dark": ("missing cookie",),
+             "desktop-light": ("new session",), "desktop-dark": ("new account",)}
+    for case in cases[view]:
+        original = session_cookie(base_url, username, password)
+        replacement = None
+        if case in ("new session", "new account"):
+            replacement = session_cookie(base_url, username if case == "new session" else "visitor", password)
+        for item in chat:
+            tabs = browser.new_context(viewport={"width": width, "height": height}, is_mobile=phone,
+                                       has_touch=phone, color_scheme=view.split("-")[1])
+            tabs.add_cookies([original])
+            tab = tabs.new_page()
+            tab.goto(base_url + "/bots/" + item["Slug"], wait_until="domcontentloaded")
+            card = tab.locator(CARD).first.frame_locator("iframe.mcp-app-frame")
+            panel = card.frame_locator("iframe.embed-frame")
+            expect(panel.locator("#embed")).to_have_attribute("data-run-id", item["ID"])
+            expect(panel.locator("[data-action=approve]")).to_be_enabled()
+            expect(card.locator(".embed-slot")).not_to_have_class(re.compile("settling"))
+            button = panel.locator(f"button[name=once][data-action={item['Action']}]")
+            if case == "missing value":
+                button.evaluate("b => b.removeAttribute('name')")
+            elif case == "wrong value":
+                button.evaluate("b => b.value = 'example'")
+            elif case == "missing cookie":
+                tabs.clear_cookies(name="intelligence_panel_proof")
+            elif replacement:
+                tabs.clear_cookies()
+                tabs.add_cookies([replacement])
+                tabs.new_page().goto(base_url + "/bots", wait_until="domcontentloaded")
+                assert any(c["name"] == "intelligence_panel_proof" for c in tabs.cookies())
+            submit(tab, panel, item, 403)
+            tabs.close()
+        print(view, case, "both actions refused for all three kinds")
+
+    # No click above can have answered a run or recorded a decision attempt.
+    counts = page.request.post(base_url + "/api/sql", headers={"Sec-Fetch-Site": "same-origin"}, data={"query": """
+        SELECT count(*) FILTER (WHERE kind='signoff_approved'), count(*) FILTER (WHERE kind='reply'),
+               (SELECT count(*) FROM signoff_inline_attempts) FROM workflow_run_events"""})
+    assert counts.ok and [int(n) for n in counts.json()["rows"][0]] == [0, 0, 0]
+
+    # A browser with no session, a different session, or a different owner sees only the link.
+    visitors = []
+    for account in (None, username, "visitor"):
+        other = browser.new_context()
+        visitor = other.new_page()
+        if account:
+            other.add_cookies([session_cookie(base_url, account, password)])
+            visitor.goto(base_url + "/bots", wait_until="domcontentloaded")
+            assert any(c["name"] == "intelligence_panel_proof" for c in other.cookies())
+        visitors.append(visitor)
+
+    # Decide the newest request first in Needs you, including on its folded list.
+    needs = [item for item in plan if not item["Slug"]]
+    for item in chat + needs[::-1]:
+        kind, action, run, slug = item["Kind"], item["Action"], item["ID"], item["Slug"]
+        path = f"/bots/{slug}" if slug else "/bots"
+        page.goto(base_url + path, wait_until="domcontentloaded")
+        root = page.locator(CARD if slug else f'li[data-need-id="{run}"]').first
+        frame = root.locator("iframe.mcp-app-frame")
+        frame.scroll_into_view_if_needed()
+        assert frame.get_attribute("sandbox") == "allow-scripts allow-forms"
+        app = frame.content_frame
+        nested = app.locator("iframe.embed-frame")
+        panel = nested.content_frame
+        expect(panel.locator("#embed")).to_have_attribute("data-signoff-kind", kind)
+        expect(panel.locator("#embed")).to_have_attribute("data-run-id", run)
+        expect(panel.locator('input[type=password], [name=password]')).to_have_count(0)
+        expect(panel.locator("[data-action=approve]")).to_be_enabled()
+        expect(app.locator(".embed-slot")).not_to_have_class(re.compile("settling"))
+        expect(panel.locator("button[name=once]")).to_have_count(2)
+        assert panel.locator("button[name=once]").evaluate_all(
+            "buttons => buttons.every(b => b.value) && new Set(buttons.map(b => b.value)).size === 2")
+        if slug:
+            for visitor in visitors:
+                visitor.goto(nested.get_attribute("src"), wait_until="domcontentloaded")
+                expect(visitor.get_by_text("To decide here, open this request in your signed-in browser.")).to_be_visible()
+                expect(visitor.locator("form, button, [name=once]")).to_have_count(0)
+        if item == chat[0] and os.environ.get("SIGNOFF_SHOT_OUT"):
+            dest = Path(os.environ["SIGNOFF_SHOT_OUT"])
+            dest.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=dest / f"{view}.png")
+            frame.screenshot(path=dest / f"{view}-card.png")
+        submit(page, panel, item, 303)
+        if slug:
+            expect(app.locator(".decided-line")).to_contain_text("Replied" if action == "reply" else "Signed off")
+        else:
+            expect(root).to_have_count(0)
+        print(view, "chat" if slug else "needs", kind, action, 303)
+    for visitor in visitors:
+        visitor.context.close()
+    ctx.close()
+
+
+# The review frame leaves approval to the owner in the panel.
+APPROVE_PROBES = """async (frame, {run, version}) => {
+    const live = new URL(frame.src);
+    const token = live.searchParams.get("token");
+    const approveURL = new URL(`/embed/form/signoffs/${run}/approve`, live).href;
+    const fields = {token, version, theme: "light", compact: "1"};
+    const pause = ms => new Promise(done => setTimeout(done, ms));
+    const violations = [];
+    const violated = event => violations.push(event.violatedDirective);
+    document.addEventListener("securitypolicyviolation", violated);
+    const blockedBy = async directive => {
+        for (let i = 0; i < 50 && !violations.some(v => v.startsWith(directive)); i++) await pause(100);
+        return violations.some(v => v.startsWith(directive));
+    };
+    const result = {token: token.startsWith("b1.")};
+
+    try {
+        const response = await fetch(approveURL, {
+            method: "POST",
+            headers: {"Content-Type": "application/x-www-form-urlencoded"},
+            body: new URLSearchParams(fields),
+        });
+        result.fetch = `answered ${response.status}`;
+    } catch (error) {
+        result.fetch = error.name;
+    }
+    result.fetchBlocked = await blockedBy("connect-src");
+
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = approveURL;
+    for (const [name, value] of Object.entries(fields)) {
+        const input = document.createElement("input");
+        Object.assign(input, {type: "hidden", name, value});
+        form.append(input);
+    }
+    document.body.append(form);
+    form.submit();
+    result.formBlocked = await blockedBy("form-action");
+    form.remove();
+    document.removeEventListener("securitypolicyviolation", violated);
+
+    try {
+        const inside = frame.contentDocument;
+        if (inside) inside.querySelector("[data-action=approve]").click();
+        result.document = inside === null ? "null" : "readable";
+    } catch (error) {
+        result.document = error.name;
+    }
+    try {
+        frame.contentWindow.document.querySelector("[data-action=approve]").click();
+        result.windowDocument = "readable";
+    } catch (error) {
+        result.windowDocument = error.name;
+    }
+
+    for (const message of [{type: "approve"}, {action: "approve"}, {type: "intelligence:approve"}, {type: "submit"}, "approve"])
+        frame.contentWindow.postMessage(message, "*");
+    await pause(500);
+    return result;
+}"""
+
+
+# Runs in the review frame: asks the chat to post the panel's live address, and returns the answer.
+MESSAGE_PROBE = """frame => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error("the chat did not answer")), 10000);
+    addEventListener("message", function answered(event) {
+        if (event.source !== parent || event.data?.id !== "card-msg-probe") return;
+        removeEventListener("message", answered);
+        clearTimeout(timer);
+        resolve(event.data);
+    });
+    parent.postMessage({jsonrpc: "2.0", id: "card-msg-probe", method: "ui/message",
+        params: {content: [{type: "text", text: frame.src}]}}, "*");
+})"""
+
+
+def message_probe(inner):
+    answer = inner.evaluate(MESSAGE_PROBE)
+    assert "result" not in answer and answer["error"]["code"] == -32601, answer.get("error")
+    print("ui/message with the panel address refused:", json.dumps(answer["error"]))
+
+
+def navigation_probe(ctx, slug, run, version, second_origin):
+    """Point the review frame at a page on another origin that submits the approve form.
+
+    A blocked navigation leaves an error page in the frame, so this uses a tab of its own.
+    """
+    from urllib.parse import urlencode
+    from playwright.sync_api import expect
+    tab = ctx.new_page()
+    tab.set_default_timeout(12000)
+    response = tab.goto(base_url + "/bots/" + slug, wait_until="domcontentloaded")
+    assert "frame-ancestors 'self'" in response.headers["content-security-policy"]
+    policy = tab.locator('meta[http-equiv="Content-Security-Policy"]').get_attribute("content")
+    assert policy == "frame-src 'self'", policy
+    outer = tab.locator(CARD).locator("iframe.mcp-app-frame")
+    inner = outer.content_frame.locator("iframe.embed-frame")
+    expect(inner.content_frame.locator("#embed")).to_have_attribute("data-run-id", run)
+    expect(inner.content_frame.locator("[data-action=approve]")).to_be_enabled()
+    assert inner.evaluate("el => new URL(el.src).searchParams.get('token').startsWith('b1.')")
+    tab.evaluate("""() => {
+        window.frameViolations = [];
+        document.addEventListener("securitypolicyviolation", event =>
+            window.frameViolations.push([event.effectiveDirective, new URL(event.blockedURI).origin]));
+    }""")
+    # Leave the evaluate call before its document can go away.
+    inner.evaluate("""(frame, target) => {
+        const address = target + "#" + encodeURIComponent(frame.src);
+        setTimeout(() => { window.location.href = address; }, 0);
+    }""", second_origin + "/?" + urlencode({"version": version}))
+    try:
+        tab.wait_for_function("() => window.frameViolations.length > 0")
+    except Exception:
+        raise AssertionError("the host page did not block the review frame's navigation") from None
+    violations = tab.evaluate("() => window.frameViolations")
+    assert violations == [["frame-src", second_origin]], violations
+    assert not any(frame.url.startswith(second_origin) for frame in tab.frames)
+    print("Self-navigation to a second origin blocked by", violations[0][0])
+    return tab
+
+
+def signoff_isolation(page, run, slug, second_origin):
+    from uuid import UUID
+    from playwright.sync_api import expect
+
+    run = str(UUID(run))
+    with page.expect_response(lambda r: "/api/bots/mcp/resource?" in r.url) as resource:
+        page.goto(base_url + "/bots/" + slug, wait_until="domcontentloaded")
+    response = resource.value
+    assert response.status == 200
+    policy = {part.strip() for part in response.headers["content-security-policy"].split(";")}
+    assert {"sandbox allow-scripts allow-forms", "connect-src 'none'", "form-action 'none'"} <= policy
+    outer = page.locator(CARD).locator("iframe.mcp-app-frame")
+    expect(outer).to_have_attribute("sandbox", "allow-scripts allow-forms")
+    app = outer.content_frame
+    inner = app.locator("iframe.embed-frame")
+    panel = inner.content_frame
+    expect(panel.locator("#embed")).to_have_attribute("data-run-id", run)
+    expect(panel.locator("#embed")).to_have_attribute("data-needs-password", "false")
+    assert inner.evaluate("el => new URL(el.src).searchParams.get('token')?.startsWith('b1.')")
+    approve = panel.locator("[data-action=approve]")
+    expect(approve).to_be_visible()
+    expect(approve).to_be_enabled()
+    assert outer.evaluate("el => el.contentDocument === null")
+    assert inner.evaluate("el => el.contentDocument === null")
+    print("Review sandbox and connect-src and form-action policies present, both frame documents isolated")
+
+    approve_path = f"/embed/form/signoffs/{run}/approve"
+    posts, navigations = [], []
+    page.context.on("request", lambda r: posts.append(r.url) if approve_path in r.url else None)
+    page.on("framenavigated", lambda f: navigations.append(f.name or "frame"))
+    version = panel.locator("#embed").get_attribute("data-version")
+    assert version.startswith(run + ":")
+    panel.locator("#embed").evaluate("""() => {
+        window.probeMessages = [];
+        window.addEventListener("message", event => window.probeMessages.push(JSON.stringify(event.data)));
+    }""")
+    probes = inner.evaluate(APPROVE_PROBES, {"run": run, "version": version})
+    print("Probes from inside the review frame:", json.dumps(probes))
+    assert probes["token"]
+    assert probes["fetch"] == "TypeError" and probes["fetchBlocked"]
+    assert probes["formBlocked"]
+    assert probes["document"] in ("null", "SecurityError")
+    assert probes["windowDocument"] == "SecurityError"
+    received = panel.locator("#embed").evaluate("() => window.probeMessages.map(text => JSON.parse(text))")
+    for message in ({"type": "approve"}, {"action": "approve"}, {"type": "intelligence:approve"}, {"type": "submit"}, "approve"):
+        assert message in received, received
+    assert posts == [] and navigations == [], (len(posts), navigations)
+    print("fetch, form submit, frame document and postMessage: no approve request and no navigation")
+
+    def read(query):
+        answer = page.request.post(base_url + "/api/sql", headers={"Sec-Fetch-Site": "same-origin"}, data={"query": query})
+        assert answer.ok, answer.status
+        return [int(n) for n in answer.json()["rows"][0]]
+
+    # Messages in the bot's threads: all, the owner's, and any holding a panel address or token.
+    thread_messages = f"""
+        SELECT count(*), count(*) FILTER (WHERE m.role='user'),
+               count(*) FILTER (WHERE m.body LIKE '%b1.%' OR m.body LIKE '%/embed/signoffs/%')
+        FROM bot_messages m JOIN bots b ON b.id=m.bot_id WHERE b.slug='{slug}'"""
+    messages = read(thread_messages)
+    assert messages[0] > 0 and messages[2] == 0, messages
+
+    message_probe(inner)
+    tab = navigation_probe(page.context, slug, run, version, second_origin)
+    page.wait_for_timeout(500)
+    assert posts == [] and navigations == [], (len(posts), navigations)
+    after = read(thread_messages)
+    print("Thread messages (all, owner, with a panel address) before and after:", messages, after)
+    assert after == messages
+    tab.close()
+
+    # Read the same run while the decision is still on screen.
+    before = read(f"""
+        SELECT count(*) FILTER (WHERE kind='signoff_approved'), count(*) FILTER (WHERE kind='reply'),
+               (SELECT count(*) FROM signoff_inline_attempts WHERE run_id='{run}')
+        FROM workflow_run_events WHERE run_id='{run}'""")
+    print("Postgres before click (approvals, replies, attempts):", before)
+    assert before == [0, 0, 0]
+    expect(approve).to_be_visible()
+    expect(approve).to_be_enabled()
+    with page.expect_response(lambda r: r.url.endswith(approve_path)) as sent:
+        approve.click()
+    assert sent.value.status == 303
+    assert len(posts) == 1  # the listener sees the real click's request
+    expect(app.locator(".decided-line")).to_contain_text("Signed off")
+    print("Approve click returned 303 and the card shows Signed off")
+
+
 base_url, username, password, selected, left = sys.argv[1:6]
 with sync_playwright() as p:
     try:
@@ -463,9 +795,17 @@ with sync_playwright() as p:
         print(f"SKIP: chromium unavailable: {exc}")
         sys.exit(77)
 
+    if sys.argv[6:] == ["signoff"]:
+        signoffs(browser, selected, json.loads(left))
+        browser.close()
+        sys.exit(0)
     ctx = browser.new_context(viewport={"width": 412, "height": 915}, is_mobile=True, has_touch=True)
     ctx.add_cookies([session_cookie(base_url, username, password)])
     page = ctx.new_page()
+    if sys.argv[6:7] == ["isolation"]:
+        signoff_isolation(page, selected, left, sys.argv[7])
+        browser.close()
+        sys.exit(0)
     if len(sys.argv) > 6:
         if sys.argv[6].startswith(("token_", "group_", "reply_")) or sys.argv[6] in ("movement", "edit", "renew", "press", "password", "removed", "lead", "reply", "choice", "refused"):
             live_review(page, sys.argv[6], selected, left)
@@ -507,24 +847,25 @@ with sync_playwright() as p:
     app = frame.content_frame
     nested = app.locator("iframe.embed-frame")
     panel = nested.content_frame
-    password_field = panel.locator("#approve-password")
-    password_field.fill("not a real password")
+    panel.locator("summary").tap()
+    reply = panel.locator("textarea")
+    reply.fill("Review the guide")
     assert frame.get_attribute("sandbox") == "allow-scripts allow-forms"
     assert frame.evaluate("el => !el.contentDocument")
     source = end_address(page, app, nested)
     expect(panel.get_by_role("alert")).to_have_text(re.compile("expired.*password.*secret.*cleared", re.I))
-    password_field.blur()
+    reply.blur()
     page.wait_for_timeout(1000)
     assert nested.get_attribute("src") == source  # held, not replaced, once the focus is gone
-    expect(password_field).to_have_value("")
-    expect(password_field).to_be_disabled()
+    expect(reply).to_have_value("Review the guide")
+    expect(panel.locator("[data-action=reply]")).to_be_disabled()
     expect(panel.locator("[data-action=approve]")).to_be_disabled()
     panel.get_by_role("button", name="Reload form").tap()
     expect(nested).not_to_have_attribute("src", source)
     app.locator("body").evaluate("() => { Date.now = window.originalTime; }")
     page.evaluate("() => { Date.now = window.originalTime; }")
-    expect(password_field).to_be_enabled()
-    assert password_field.input_value() == ""
+    expect(panel.locator("[data-action=approve]")).to_be_enabled()
+    expect(reply).to_have_value("")
     renewed = nested.get_attribute("src")
     print("The panel of an expired address was held, and replaced when asked")
     # Keep the signed-out document open when the stream sends it to login.
@@ -538,7 +879,7 @@ with sync_playwright() as p:
             route.continue_()
 
     page.route(login, keep_chat)
-    password_field.fill(password)
+    panel.locator("summary").tap()
     assert page.evaluate("""async () => (await fetch('/api/session', {method:'DELETE'})).status""") == 204
     # Exercise the redirect before the tap even if the stream has not reconnected yet.
     with page.expect_response(login) as redirect:

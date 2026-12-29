@@ -283,7 +283,7 @@ func (a *app) mcpEmbedRoutes(mux *http.ServeMux) {
 	for _, action := range []string{"approve", "deny", "revoke"} {
 		mux.HandleFunc("POST /embed/form/agent-tokens/{id}/"+action, a.embedFormDecideAgentToken(action))
 	}
-	// A run's sign-off panel decides only by native form, with the owner's password: Approve
+	// A run's sign-off panel decides only by native form: Approve
 	// sign-off, or Reply, which never approves.
 	mux.HandleFunc("GET /embed/signoffs/{id}", a.embedSignoffPage)
 	for _, action := range []string{workflow.SignoffInlineApprove, workflow.SignoffInlineReply} {

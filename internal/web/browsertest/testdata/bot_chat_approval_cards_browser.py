@@ -5,7 +5,7 @@ Verifies:
 - Not now and Approve sit side by side, with Approve the only filled (.primary) button.
 - No full UUID, Z time, or raw JSON outside Details.
 - Details toggles cleanly.
-- Sign-off wrong password shows one plain sentence error and leaves buttons usable; right password folds to one line.
+- One tap signs off and folds the card to one line.
 - Schedule Not now defers locally with Review to reopen; Approve folds to one line.
 - Proposal Approve folds to one line.
 - Long requests are whole at once, keep their place when read, and say when they were edited.
@@ -171,17 +171,11 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
         prop_card.get_by_text(prop_id).first.wait_for(timeout=5000)
         prop_card.locator("details.card-details > summary").click()
 
-        # Sign-off: wrong password shows plain error and leaves buttons usable; right password approves & folds
         signoff_frame = page.locator("[data-chat] iframe.mcp-app-frame").nth(2)
         signoff_card = page.frame_locator("[data-chat] iframe.mcp-app-frame").nth(2)
         signoff_inner = signoff_card.frame_locator("iframe.embed-frame")
-        signoff_inner.locator("#approve-password").fill("wrong-password")
-        signoff_inner.get_by_role("button", name="Approve").click()
-        signoff_inner.locator("#err").get_by_text("password").wait_for(timeout=10000)
-        # The replacement form has its own tap guard and must not restore the password.
-        check(signoff_inner.locator("#approve-password").input_value() == "", "password retained after error")
+        check(not signoff_inner.locator('[name="password"]').count(), "expected session sign-off")
         eventually(lambda: signoff_inner.get_by_role("button", name="Approve").is_enabled(), "signoff Approve enabled after settling", page=page)
-        signoff_inner.locator("#approve-password").fill(password)
         signoff_inner.get_by_role("button", name="Approve").click()
         signoff_card.locator(".decided-line").wait_for(timeout=10000)
         frame_fits(signoff_frame, signoff_card)

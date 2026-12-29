@@ -266,6 +266,62 @@ describe("mcp_host", () => {
     expect(sent).toBe(0);
   });
 
+  for (const location of ["metadata", "structured content"]) {
+    test("ui/message stays unavailable after a session panel in " + location, () => {
+      env = installDom({ url: "https://intelligence.example.com/bots/demo" });
+      const win = env.window as unknown as Window;
+
+      const embedURL = "/embed/example?token=b1.example";
+      const panel = location === "metadata"
+        ? { _meta: { "intelligence/review": { embedURL } } }
+        : { structuredContent: { embedURL } };
+      const sessionCard = { ...sampleCard, ...panel };
+      mounted = mountMCPAppCard(location === "metadata" ? sessionCard : sampleCard, {
+        window: win, document: win.document,
+      });
+      const frame = makeFakeFrame(win, mounted.iframe);
+      frame.send({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+      if (location !== "metadata") mounted.update(sessionCard);
+      expect(JSON.stringify(frame.posted.at(-1))).toContain(embedURL);
+      for (const text of ["Please review the dates.", embedURL]) {
+        frame.send({ jsonrpc: "2.0", id: 1, method: "ui/message", params: { text } });
+        expect(frame.posted.at(-1)).toEqual({ jsonrpc: "2.0", id: 1, error: { code: -32601, message: "cards cannot send chat messages" } });
+      }
+      mounted.update(sampleCard);
+      frame.send({ jsonrpc: "2.0", id: 2, method: "ui/message", params: { text: "Check the dates." } });
+      expect(frame.posted.at(-1)).toEqual({ jsonrpc: "2.0", id: 2, error: { code: -32601, message: "cards cannot send chat messages" } });
+    });
+  }
+
+  test("cards cannot send panel references or release notes to chat", () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/demo" });
+    const win = env.window as unknown as Window;
+
+    mounted = mountMCPAppCard(sampleCard, {
+      window: win, document: win.document,
+    });
+    const frame = makeFakeFrame(win, mounted.iframe);
+    frame.send({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+    const references = ["/embed/example", "%2Fembed%2fexample", "%252Fembed%252Fexample",
+      "b1.example", "m1.example", "v1.example", "%62%31%2Eexample", "m1%2eexample", "%76%31%2eexample"];
+    for (const kind of ["b1", "m1", "v1"]) {
+      const issued = kind === "v1" ? "1700000000000" : "1700000000000000";
+      const caller = kind === "v1" ? "" : sampleCard.id + ".";
+      const token = `${kind}.2.${issued}.1700086400.${caller}example`;
+      references.push(token, token.replaceAll(".", "%2E"), token.slice(0, 9), kind + ".Example_1");
+    }
+    for (const value of references) {
+      const content = [{ type: "text", text: "Check 50% of the list." }, { type: "text", text: "See " + value }];
+      frame.send({ jsonrpc: "2.0", id: 3, method: "ui/message", params: { content } });
+      expect(frame.posted.at(-1)).toEqual({ jsonrpc: "2.0", id: 3, error: { code: -32601, message: "cards cannot send chat messages" } });
+    }
+    const releases = ["release v1.2", "release v1.2.3", "release v1%2E2"];
+    for (const text of releases) {
+      frame.send({ jsonrpc: "2.0", id: 4, method: "ui/message", params: { text } });
+      expect(frame.posted.at(-1)).toEqual({ jsonrpc: "2.0", id: 4, error: { code: -32601, message: "cards cannot send chat messages" } });
+    }
+  });
+
   test("review frames cannot issue decisions or open external or signed addresses", () => {
     env = installDom({ url: "https://intelligence.example.com/bots/demo" });
     const win = env.window as unknown as Window;

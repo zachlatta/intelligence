@@ -400,37 +400,42 @@ or a run's sign-off inline in the chat:
   The panel shows the run, the step, the ask and, for a V2 run, the sign-off policy's reasons and
   the changed files, and offers **Approve sign-off** (optional note) and, apart from it, **Reply
   without approving**. Both decide only by native form post, `POST
-  /embed/form/signoffs/{id}/approve|reply` (fields `token`, `version`, `password`, `text`, `theme`,
-  and for secrets, below, `secret:<request id>` and `withoutSecrets`),
+  /embed/form/signoffs/{id}/approve|reply` (fields `token`, `version`, `text`, `theme`, `once` in Bots
+  or `password` in external MCP hosts, and for secrets, `secret:<request id>` and `withoutSecrets`),
   with the origin, content-type and `Authorization` rules of a proposal's form, and there is no JSON
-  route, so no script ever handles the password. The server checks the account password, that the
+  route. The server checks the signed-in browser proof in Bots (see **Panels in Bots** below)
+  or the account password for links returned by `/mcp`. In both cases it checks that the
   link's ask is the one `version` names, and, under the run's lock, that the run still waits on that
   very ask (a re-ask, even in the same words, is a new one and refused as changed), on a sign-off
   step; then it answers as the run page does (`signoff_approved` for an approval; a reply never approves, and on a
   required or V2 sign-off the orchestrator is told so). The decision and its audit row in
-  `signoff_inline_attempts` commit in one transaction; every refused try is a row too (`bad_password`,
-  `locked` or `refused` with why; never the password or the reply). Wrong passwords
-  (`workflow.InlinePasswordFailures`): five in 15 minutes and the account's sign-off panels refuse
-  decisions for a while. The owner-input runs query lists runs `waiting` or
+  `signoff_inline_attempts` commit in one transaction. Refusals after panel verification record
+  `bad_password`, `locked` or `refused` with a reason, never a password or reply. Five wrong passwords
+  in 15 minutes pause password-based decisions (`workflow.InlinePasswordFailures`). Signed-in
+  Bots sessions can still decide. The owner-input runs query lists runs `waiting` or
   `parked_signoff`, with `needs` (`signoff` or `reply`), and sends agents to `show_signoff`. The card
   reads the run through `query` and stops framing the panel once the run no longer waits on its ask.
 - **Secrets with a sign-off.** When the ask also asks for secrets (`secretsPending`), the same panel,
   full or compact, has a masked field for each (a masked text area for a multiline one). Their names,
   usernames and purposes stand in a dashed box headed "written by the agent, not by Intelligence",
-  escaped, quoted and apart from the account password's field. Approving or replying takes every value,
+  escaped and quoted. Approving or replying takes every requested value,
   or an explicit **Answer without them** (`withoutSecrets=1`), which dismisses them and tells the
-  orchestrator; a blank one is refused (`secrets`), and Enter in a field decides nothing. They are
-  stored as on the run page (Temporary secrets, below: `workflow_run_secrets`, encrypted), in the
-  transaction of the decision, and only after the password, lockout, ask and version checks. A value
-  repeated in the note is refused, as is one that contains the account password (typed in the wrong
-  box). Values travel only in the form's body to Intelligence: never in a URL, the redirect, an error,
+  orchestrator. A field added because the ask mentions a password is optional. The decision
+  transaction stores secrets encrypted in `workflow_run_secrets` after the authentication and
+  version checks. A secret repeated in the note is refused. Bots checks each secret and note
+  against the account password hash, including a check with surrounding whitespace trimmed.
+  External MCP panels refuse any secret or note containing the password entered for the decision.
+  Values travel only in the form's body to Intelligence, never in a URL, the redirect, an error,
   a log, `signoff_inline_attempts`, an event, a tool result or a `postMessage`, and the panel's script
   does not read them. A refused form comes back empty. A run whose pending secrets belong to another
   ask than the link's is not decided here: it gets no `embedURL` and stays on the run page.
 - **Colours.** The card and panels follow the host's `theme` and CSS variables. Where the host names
   none, they use the Bots page's own high-contrast light and dark palettes (`TestMCPAppColorsMatchBots`
   keeps them equal), set before the first paint, so a dark chat never flashes a light or gray panel.
-- **In Bots chat and Needs you**, the same review app shows what will change, the bot's advice,
+- **One-tap sign-off in Bots.** In chat, Needs you and Channels, tap **Approve** to sign off with
+  your current session. **Reply without approving** sends your words to the run. **Not now** leaves
+  the ask pending. These choices apply to ordinary, required and parked sign-offs.
+- **In Bots chat, Needs you and Channels**, the same review app shows what will change, the bot's advice,
   and the decision panel. Choose **Show the whole request** to scroll through a long prompt or
   change above the buttons. A group lets you tick bots separately. The server checks every selected
   request before applying the group in one transaction. The panel waits 0.4 seconds before accepting
@@ -468,7 +473,7 @@ schedule, keep the current model or decline a first approval by deleting the sch
 narrow or deny that one agent token request, with no account password: only keeping or narrowing
 what was asked, only the version the panel showed, and never a request holding a permission the
 panel does not know (agents are instructed to leave the decision to the human and never to approve
-a token for themselves or another agent). `show_signoff`'s `embedURL` likewise only shows the ask
+a token for themselves or another agent). The `show_signoff` link returned by `/mcp` only shows the ask
 (with the names and purposes of the secrets it asks for, never a value):
 approving a sign-off, replying to it or giving its secrets also takes the account password, so the agent
 that asked can never sign off its own work. Each presigned embed token is strictly scoped to one account
@@ -1878,7 +1883,7 @@ retries (`RetryRun`) or `--after` dependent runs.
 **In-run asks.** When the orchestrator asks with `--secret`, the ask shows a password field for each
 (`autocomplete="new-password"`, with Show/Hide), and Zach stores them all with one button, with or
 without a note; a plain reply instead dismisses them. On a sign-off step's ask they can also be given
-in its inline card (Inline review cards in MCP Apps hosts, above), with the account password.
+in its inline card using a signed-in Bots session or the account password in an external MCP host.
 
 - A plain reply never drops them unnoticed. On the run page, Send (or Approve sign-off) with every
   secret field blank shows a confirmation above the reply box first: "2 requested secret(s) are

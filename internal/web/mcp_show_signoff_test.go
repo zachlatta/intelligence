@@ -43,13 +43,13 @@ func showSignoff(t *testing.T, h http.Handler, token, ref string) shownSignoff {
 }
 
 // signoffPanel loads the signed panel at embedURL and returns its body and the version (the ask) it shows.
-func signoffPanel(t *testing.T, h http.Handler, embedURL string) (string, string) {
+func signoffPanel(t *testing.T, h http.Handler, embedURL string, cookies ...*http.Cookie) (string, string) {
 	t.Helper()
 	u, err := url.Parse(embedURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := call(t, anon(h), "GET", u.RequestURI(), "", nil)
+	rec := call(t, anon(h), "GET", u.RequestURI(), "", nil, cookies...)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET %s = %d %s", u.Path, rec.Code, rec.Body)
 	}
@@ -68,9 +68,9 @@ func signoffPanel(t *testing.T, h http.Handler, embedURL string) (string, string
 }
 
 // decideSignoff posts the panel's form and returns the status and the redirect's query.
-func decideSignoff(t *testing.T, h http.Handler, run, action string, form url.Values, headers map[string]string) (int, url.Values) {
+func decideSignoff(t *testing.T, h http.Handler, run, action string, form url.Values, headers map[string]string, cookies ...*http.Cookie) (int, url.Values) {
 	t.Helper()
-	rec := call(t, anon(h), "POST", "/embed/form/signoffs/"+run+"/"+action, form.Encode(), headers)
+	rec := call(t, anon(h), "POST", "/embed/form/signoffs/"+run+"/"+action, form.Encode(), headers, cookies...)
 	if rec.Code != http.StatusSeeOther {
 		return rec.Code, nil
 	}

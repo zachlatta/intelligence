@@ -154,21 +154,25 @@ while it waits on the human (its panel shows the request with everything asked c
 human approves, narrows or denies it there, as with a schedule); `show_signoff` (`id`, a run UUID or unique prefix) shows a
 run on a sign-off step and the ask it waits on (ordinary or required sign-off, or `parked_signoff`),
 writing nothing, with a signed `embedURL` while it waits on that ask (its panel
-shows the ask, and masked fields for any secrets it asks for; Approve sign-off and a separate Reply there each take the account password, and name
-the exact ask shown); `resources/list` and
+shows the ask, and masked fields for any secrets it asks for; Approve sign-off and a separate Reply there each take the
+signed-in session in Bots or the account password in other hosts, and name the exact ask shown); `resources/list` and
 `resources/read` serve that one app as a self-contained HTML document
 (`mimeType: "text/html;profile=mcp-app"`), with `_meta.ui.csp` naming no domains. An unknown URI
 returns error `-32002`. A host such as T3 Code renders it in a sandboxed iframe beside the tool's
 result. Clients without MCP Apps ignore `_meta` and see the same JSON results as before.
 
-The same app opens in Bots chat and Needs you. It shows the request, the bot's advice and
+The same app opens in Bots chat, Needs you and Channels. It shows the request, the bot's advice and
 the decision buttons together. Choose **Show the whole request** to read a long prompt.
 Every decision names the version shown. Each MCP tool puts the panel address in
 `structuredContent.embedURL`. Bots supplies its own address in
 `_meta["intelligence/review"].embedURL`, valid for 24 hours while the session is live and
-the password unchanged. That address decides only in the signed-in browser it was made for; anywhere
-else it links to the request's own page. In Bots you can tick a group of bot changes to decide together,
-undo an applied change or confirm revocation of a live agent token.
+the password unchanged. Only the signed-in browser that received it can decide. Bots checks the
+address, that browser's proof cookie and a one-time value for the button you press. Elsewhere
+the panel links to the request's own page. On the web and in the Android app, tap **Approve**
+to sign off or **Reply without approving** to send a reply only. Enter requested secrets in the
+masked fields. **Not now** leaves the ask pending. Enter in a field never decides.
+In Bots you can select bot changes to approve together, undo an applied bot or workflow change,
+or confirm revocation of a live agent token. Runs and Channels posts have no Undo.
 
 The card shows a proposal (operation, workflow, host, repo, summary, run brief, a definition diff
 for updates, the newest active prefill) or a waiting ask (the question, step, drafted reply and
@@ -191,7 +195,7 @@ other mutations' panels it decides inline without asking for the account passwor
 post naming the version shown, only keeping or narrowing what was asked), so whoever holds the MCP
 token can approve, narrow or deny that request through it. An agent must never approve a token
 for itself or for another agent: show the card and leave the decision to the human, or send them to
-`agentTokenURL` (`/agent-tokens#token-<id>`). `show_signoff`'s `embedURL` is different: it only shows the ask. Approving a
+`agentTokenURL` (`/agent-tokens#token-<id>`). The `show_signoff` link returned by `/mcp` only shows the ask. Approving a
 sign-off or replying to it there takes the account password, so an agent holding the result can
 never sign off its own work; a decision applies only to the very ask the panel showed (a re-ask, even
 in the same words, needs a fresh look). The human gives any secrets the ask wants in that panel too,

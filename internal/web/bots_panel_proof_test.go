@@ -32,8 +32,7 @@ func (s *waitingCardSeeder) panelDecisions(t *testing.T) []panelDecision {
 	_, form = s.reviewPanel(t, "agent-tokens", granted)
 	s.submitPanel(t, "agent-tokens", granted, "approve", form, 303)
 	ids := s.BotGroup(t)
-	answer := url.Values{"password": {testPassword}, "text": {"Check the dates."}}
-	return []panelDecision{
+	decisions := []panelDecision{
 		{"workflow-proposals", s.Card(t, "run", "short", "").ID, "approve", nil},
 		{"workflow-proposals", s.Card(t, "run", "short", "").ID, "reject", nil},
 		{"workflow-proposals", s.Card(t, "workflow_change", "short", "").ID, "approve", nil},
@@ -46,9 +45,14 @@ func (s *waitingCardSeeder) panelDecisions(t *testing.T) []panelDecision {
 		{"agent-tokens", s.Card(t, "token", "short", "").ID, "approve", nil},
 		{"agent-tokens", s.Card(t, "token", "short", "").ID, "deny", nil},
 		{"agent-tokens", granted, "revoke", nil},
-		{"signoffs", s.Card(t, "signoff", "short", "").ID, "approve", answer},
-		{"signoffs", s.Card(t, "signoff", "short", "").ID, "reply", answer},
 	}
+	for _, kind := range []string{"ordinary", "required", "parked"} {
+		for _, action := range []string{"approve", "reply"} {
+			answer := url.Values{"text": {"Check the dates."}}
+			decisions = append(decisions, panelDecision{"signoffs", s.Signoff(t, kind).ID, action, answer})
+		}
+	}
+	return decisions
 }
 
 // recorded is all that a decision could change.
@@ -62,6 +66,7 @@ func (s *waitingCardSeeder) recorded(t *testing.T) string {
   (SELECT jsonb_agg(b.role ORDER BY b.id) FROM bots b),
   (SELECT count(*) FROM workflow_proposal_events),
   (SELECT count(*) FROM workflow_run_events),
+  (SELECT count(*) FROM signoff_inline_attempts),
   (SELECT count(*) FROM audit_events))::text)`)
 }
 
@@ -531,8 +536,14 @@ func TestBotsPagesFrameOnlyThisSiteAndTheOutliner(t *testing.T) {
 		"https://outliner.example.com": `<meta http-equiv="Content-Security-Policy" content="frame-src 'self' https://outliner.example.com">`,
 	} {
 		h, _ := dbServerWithPublicURL(t, "https://intelligence.example.com", func(c *Config) { c.OutlinerURL = outliner })
-		for _, path := range []string{"/bots", "/bots/channels", "/bots-shell"} {
-			body := get(t, h, path, nil).Body.String()
+		seedBotPages(t, h)
+		topic := ownerPosts(t, h, "/api/comms/topics", `{"channel":"general","topic":"Garden","text":"Review the guide"}`).Topic.ID
+		for _, path := range []string{"/bots", "/bots/chief", "/bots/chief/pages/weekly-plan", "/bots/channels", "/bots/channels/general", "/bots/channels/general/" + topic, "/bots-shell"} {
+			rec := get(t, h, path, nil)
+			if rec.Code != 200 || rec.Header().Get("Content-Security-Policy") != "frame-ancestors 'self'" || rec.Header().Get("X-Frame-Options") != "SAMEORIGIN" {
+				t.Errorf("%s: status %d, frame policy %q, options %q", path, rec.Code, rec.Header().Get("Content-Security-Policy"), rec.Header().Get("X-Frame-Options"))
+			}
+			body := rec.Body.String()
 			if at := strings.Index(body, want); at < 0 || at > strings.Index(body, "<script") || strings.Count(body, "http-equiv") != 1 {
 				t.Errorf("%s with the Outliner at %q: no %s before its scripts", path, outliner, want)
 			}

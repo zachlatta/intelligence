@@ -165,17 +165,40 @@ func (s *WaitingCards) Card(t *testing.T, kind, size, decide string) WaitingCard
 		c.ID = id
 		c.Says = append(c.Says, "daily at 08:00 (UTC)", "No end date")
 	case "signoff":
-		wf := s.Workflow(t, "Garden "+tag)
-		c.ID = s.ScanID(t, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, orchestrator_id, title, input, step, status, created_at, updated_at)
-			VALUES ($1, $2::uuid, 1, 'host-1', $3, $4, 'Water', 0, 'waiting', now(), now()) RETURNING id::text`, s.AccountID, wf, fmt.Sprintf("ag-garden-%d", s.n), "Release "+tag)
-		if _, err := s.DB.Owner.Exec(t.Context(), `INSERT INTO workflow_run_events (account_id, run_id, kind, step, text, at) VALUES ($1, $2::uuid, 'ask', 0, $3, now())`, s.AccountID, c.ID, text); err != nil {
-			t.Fatal(err)
-		}
+		c.ID = s.signoffRun(t, "Garden "+tag, "Release "+tag, text)
 		c.Says = append(c.Says, "Release "+tag, "Human sign-off")
 	default:
 		t.Fatalf("no such kind %q", kind)
 	}
 	return c
+}
+
+func (s *WaitingCards) signoffRun(t *testing.T, name, title, note string) string {
+	t.Helper()
+	wf := s.Workflow(t, name)
+	id := s.ScanID(t, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, orchestrator_id, title, input, step, status, note, created_at, updated_at)
+		VALUES ($1, $2::uuid, 1, 'host-1', $3, $4, 'Water', 0, 'waiting', $5, now(), now()) RETURNING id::text`, s.AccountID, wf, fmt.Sprintf("ag-garden-%d", s.n), title, note)
+	Exec(t, s.DB, `INSERT INTO workflow_run_events (account_id, run_id, kind, step, text, at) VALUES ($1, $2::uuid, 'ask', 0, $3, now())`, s.AccountID, id, note)
+	return id
+}
+
+// Signoff seeds a distinct waiting ask for each decision, including a parked V2 run.
+func (s *WaitingCards) Signoff(t *testing.T, kind string) WaitingCard {
+	t.Helper()
+	s.n++
+	id := s.signoffRun(t, fmt.Sprintf("Garden guide, edition %d", s.n), "Publish the garden guide",
+		"Publish the updated watering schedule for the community garden?")
+	switch kind {
+	case "ordinary":
+	case "required":
+		Exec(t, s.DB, `UPDATE workflow_versions v SET definition=jsonb_set(v.definition,'{steps,0,requireHumanSignoff}','true')
+			FROM workflow_runs r WHERE r.id=$1 AND v.workflow_id=r.workflow_id AND v.version=r.version`, id)
+	case "parked":
+		Exec(t, s.DB, `UPDATE workflow_runs SET runtime='container', status='parked_signoff' WHERE id=$1`, id)
+	default:
+		t.Fatalf("unknown sign-off kind %q", kind)
+	}
+	return WaitingCard{Kind: "signoff", ID: id}
 }
 
 // show puts cards in b's chat, one message each, the last the newest.

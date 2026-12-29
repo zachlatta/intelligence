@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/signoff"
@@ -19,20 +20,9 @@ import (
 // owner reads a run's sign-off ask (the run, the step, what it asks and, for a V2 run, why the
 // sign-off policy needs the owner and the changed files) and answers it inside the chat.
 //
-// Its presigned link is signed as an agent token request's is (scope "signoff": one account, one
-// run, 24 hours, dies with a password change), and like that one it only shows: the link travels
-// through the MCP result that the model, the host and any agent sharing the session can read, and
-// the agent that asked for the sign-off must never be able to give it. So both decisions, Approve
-// sign-off and Reply (which never approves), take the account password, typed by the owner into
-// this frame and sent by a native form post that no script reads, and each names the ask it showed
-// (workflow.SignoffAsk.Version, its event id): a re-ask, even in the same words, is refused until
-// the panel shows it. Wrong passwords are counted by workflow.InlinePasswordFailures.
-//
-// An ask that also asks for secrets shows a masked field for each (form field secret:<request id>).
-// The same post carries them, so the same password, link, origin and lockout checks guard them, and
-// the workflow engine seals them as the run's page does. Nothing sends a value back: a refused form
-// comes back empty. A slot's name and purpose are the agent's words, so the panel says so, and a slot
-// holding the account password (which an agent could name one to ask for) is refused.
+// Each decision names the exact ask the panel showed. Bots checks the address, browser proof
+// cookie and one-time form value. A link returned by /mcp requires the owner's password in the native form.
+// Requested secrets travel only in that form and are sealed in the decision transaction.
 
 const embedScopeSignoff = "signoff"
 
@@ -67,6 +57,7 @@ func parseAsk(raw string) int64 {
 
 type embedSignoffPageData struct {
 	panelControls
+	NeedsPassword                  bool
 	Compact                        bool
 	State, Theme, Username, RunID  string
 	Ask                            int64
@@ -148,14 +139,31 @@ func (a *app) embedSignoffPage(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, errEmbedTokenExpired):
 		data.State = "expired"
 	case errors.Is(err, errEmbedTokenInvalid):
+		if strings.HasPrefix(tok, "b1.") {
+			writeEmbedTokenError(w, err)
+			return
+		}
 	case err != nil:
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	default:
 		data.Username = vw.acct.Username
+		data.NeedsPassword = vw.sessionID == ""
+		if !data.NeedsPassword {
+			switch r.URL.Query().Get("err") {
+			case "bad_password", "locked":
+				data.Error = ""
+			case "password_as_secret":
+				data.Error = "Nothing was sent. Keep your Intelligence password out of secrets and notes."
+			}
+		}
 		s, err := a.wf.SignoffAskOf(r.Context(), vw.acct.ID, id, ask)
 		switch {
 		case errors.Is(err, workflow.ErrNotFound):
+			if vw.sessionID != "" {
+				http.NotFound(w, r)
+				return
+			}
 			data.State = "not-found"
 		case errors.Is(err, workflow.ErrNotSignoff):
 			data.State = "not-signoff"
@@ -243,25 +251,32 @@ func askOfVersion(run, version string) int64 {
 }
 
 // embedFormDecideSignoff: POST /embed/form/signoffs/{run}/approve or /reply, a native form post
-// from the panel with the presigned token, the version (ask) shown, the owner's password and text
+// from the panel with the presigned token, the version (ask) shown, the password for MCP links and text
 // (an optional note with an approval; the reply itself) and, for an ask for secrets, a secret:<id>
 // for each or withoutSecrets=1, answered with a 303 back to the panel.
 // There is deliberately no JSON route: no script handles the password.
 func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		refuse := func(reason string) {
+			a.recordRefusal(r, nil, "approval_link.use", "route", "POST /embed/form/signoffs/{id}/"+action, reason)
+		}
 		if !refuseEmbedAuthHeader(w, r) {
+			refuse("authorization_header")
 			return
 		}
 		if !a.embedFormOriginAllowed(r) {
+			refuse("invalid_origin")
 			http.Error(w, "cross-site request refused", http.StatusForbidden)
 			return
 		}
 		if !parseEmbedForm(w, r) {
+			refuse("invalid_form")
 			return
 		}
 		id := r.PathValue("id")
 		if !proposalIDRe.MatchString(id) {
+			refuse("invalid_run")
 			http.Error(w, "invalid run id", http.StatusBadRequest)
 			return
 		}
@@ -270,6 +285,7 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 		// The link is signed for one ask: the version posted must name it, or the token fails.
 		ask := askOfVersion(id, version)
 		if ask <= 0 {
+			refuse("invalid_version")
 			panelConflict(w, r)
 			return
 		}
@@ -291,42 +307,69 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 				log.Printf("run %s: record inline sign-off %s attempt: %v", id, action, err)
 			}
 		}
-		since := a.cfg.Now().Add(-workflow.InlinePasswordFailureWindow)
-		failures, err := a.wf.InlinePasswordFailures(ctx, v.acct.ID, since)
-		if err != nil {
-			http.Error(w, "could not check the decision", http.StatusInternalServerError)
-			return
-		}
-		if failures >= workflow.MaxInlinePasswordFailures {
-			record("locked", "too many wrong passwords")
-			back("err", "locked")
-			return
-		}
-		password := r.PostForm.Get("password")
-		if password == "" {
-			record("refused", "no password")
-			back("err", "bad_password")
-			return
-		}
-		if _, err := a.store.Authenticate(ctx, v.acct.Username, password); err != nil {
-			if !errors.Is(err, accounts.ErrBadCredentials) {
-				http.Error(w, "could not check the password", http.StatusInternalServerError)
+		var since time.Time
+		var password string
+		if v.sessionID == "" {
+			since = a.cfg.Now().Add(-workflow.InlinePasswordFailureWindow)
+			failures, err := a.wf.InlinePasswordFailures(ctx, v.acct.ID, since)
+			if err != nil {
+				http.Error(w, "could not check the decision", http.StatusInternalServerError)
 				return
 			}
-			record("bad_password", "")
-			back("err", "bad_password")
-			return
+			if failures >= workflow.MaxInlinePasswordFailures {
+				record("locked", "too many wrong passwords")
+				back("err", "locked")
+				return
+			}
+			password = r.PostForm.Get("password")
+			if password == "" {
+				record("refused", "no password")
+				back("err", "bad_password")
+				return
+			}
+			if _, err := a.store.Authenticate(ctx, v.acct.Username, password); err != nil {
+				if !errors.Is(err, accounts.ErrBadCredentials) {
+					http.Error(w, "could not check the password", http.StatusInternalServerError)
+					return
+				}
+				record("bad_password", "")
+				back("err", "bad_password")
+				return
+			}
 		}
 		d := workflow.SignoffDecision{Version: version, Action: action, Text: formLines(r.PostForm.Get("text")), WithoutSecrets: r.PostForm.Get("withoutSecrets") == "1"}
-		if strings.Contains(d.Text, password) {
-			record("refused", "the account password was given in text")
-			back("err", "password_as_secret")
+		secrets := embedFormSecrets(r)
+		if v.sessionID != "" && len(secrets) > workflow.MaxSignoffSecrets {
+			record("refused", "too many secret fields")
+			back("err", "secrets")
 			return
 		}
-		for _, s := range embedFormSecrets(r) {
-			if strings.Contains(s.Value, password) {
-				record("refused", "the account password was given as a secret")
-				back("err", "password_as_secret")
+		// External cards can compare against the password just entered. In Bots, compare
+		// whole values against the account hash without changing the value to be sealed.
+		safe := func(value, field string) bool {
+			if v.sessionID == "" {
+				if !strings.Contains(value, password) {
+					return true
+				}
+			} else {
+				matched, err := a.signoffPasswordMatch(r, v, value)
+				if err != nil {
+					http.Error(w, "could not check the password", http.StatusInternalServerError)
+					return false
+				}
+				if !matched {
+					return true
+				}
+			}
+			record("refused", "the account password was given "+field)
+			back("err", "password_as_secret")
+			return false
+		}
+		if !safe(d.Text, "in text") {
+			return
+		}
+		for _, s := range secrets {
+			if !safe(s.Value, "as a secret") {
 				return
 			}
 			d.Secrets = append(d.Secrets, workflow.SecretSubmission{ID: s.Name, Value: s.Value})
@@ -352,6 +395,9 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 		case errors.Is(err, workflow.ErrSignoffSecretsElsewhere):
 			record("refused", err.Error())
 			back("err", "elsewhere")
+		case errors.Is(err, workflow.ErrNotFound) && v.sessionID != "":
+			refuse("not_found")
+			http.NotFound(w, r)
 		case errors.Is(err, workflow.ErrNotFound), errors.Is(err, workflow.ErrSecretsNotConfigured), errors.As(err, &refusal):
 			record("refused", err.Error())
 			back("err", "refused")
@@ -360,4 +406,19 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 			http.Error(w, "could not record the decision", http.StatusInternalServerError)
 		}
 	}
+}
+
+func (a *app) signoffPasswordMatch(r *http.Request, v viewer, value string) (bool, error) {
+	for value != "" {
+		_, err := a.store.Authenticate(r.Context(), v.acct.Username, value)
+		if !errors.Is(err, accounts.ErrBadCredentials) {
+			return err == nil, err
+		}
+		trimmed := strings.TrimSpace(value)
+		if trimmed == value {
+			break
+		}
+		value = trimmed
+	}
+	return false, nil
 }

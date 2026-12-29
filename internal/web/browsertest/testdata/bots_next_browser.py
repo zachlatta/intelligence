@@ -3457,6 +3457,7 @@ def offline(browser):
     offline_page = app.page.reload()
     assert offline_page.headers.get("x-frame-options") == "SAMEORIGIN"
     assert "frame-ancestors 'self'" in offline_page.headers.get("content-security-policy", "")
+    assert "frame-src 'self'" in app.page.locator('meta[http-equiv="Content-Security-Policy"]').get_attribute("content")
     app.page.evaluate("window.samePage = true")
     expect(app.row("With attachment offline")).to_have_attribute("data-kind", "message", timeout=10000)
     expect(app.row("With attachment offline").get_by_role("button", name="lift.txt")).to_be_visible()
@@ -3984,7 +3985,7 @@ def openings(browser):
 
 
 def typed_card(browser):
-    """What someone types in a card in an old part of the chat is still there once they leave it by Latest, or by sending a message."""
+    """A panel keeps its note across Latest, sending from chat and a refused card message."""
     chief = main_thread("chief")
     control("sql", q=f"DELETE FROM bot_messages WHERE thread_id = '{chief}'")
     control("sql", q=f"""INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
@@ -4008,9 +4009,25 @@ def typed_card(browser):
         app.box.fill(words)
         app.chat.get_by_role("button", name="Send").tap()
 
+    def panel_message(app, words):
+        reply = app.chat.frame_locator("iframe.mcp-app-frame").locator("#app").evaluate("""(_, text) => new Promise(resolve => {
+            function receive(event) {
+                if (event.source !== parent || event.data?.id !== 'typed-card') return;
+                removeEventListener('message', receive);
+                clearTimeout(timeout);
+                resolve(event.data.error?.code);
+            }
+            const timeout = setTimeout(() => resolve(null), 5000);
+            addEventListener('message', receive);
+            parent.postMessage({ jsonrpc: '2.0', id: 'typed-card', method: 'ui/message', params: { content: [{ type: 'text', text }] } }, '*');
+        })""", words)
+        check(reply == -32601, "a session panel has no thread messaging")
+        check(not sql(f"SELECT id FROM bot_messages WHERE thread_id='{chief}' AND id>{was} AND role='user' AND body='{words}'"), "expected no thread message")
+        latest(app, words)
+
     lost = []
     for copy in [True, False]:
-        for leave in [latest, send]:
+        for leave in [latest, send, panel_message]:
             what = f"{leave.__name__}, {'with' if copy else 'without'} a saved copy"
             app = App(browser, f"{ROOT}/chief" if copy else ROOT, ahead=copy, viewport={"width": 412, "height": 915}, has_touch=True, is_mobile=True)
             if copy:

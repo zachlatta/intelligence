@@ -250,12 +250,20 @@ func panelRefused(w http.ResponseWriter, r *http.Request, status int, link strin
 	setEmbedPageHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
-	_ = panelRefusedTmpl.Execute(w, struct{ Theme, Link string }{normalizeEmbedTheme(cmp.Or(r.PostForm.Get("theme"), r.URL.Query().Get("theme"))), link})
+	_ = panelRefusedTmpl.Execute(w, struct {
+		Theme, Link    string
+		SignoffChanged bool
+	}{
+		Theme:          normalizeEmbedTheme(cmp.Or(r.PostForm.Get("theme"), r.URL.Query().Get("theme"))),
+		Link:           link,
+		SignoffChanged: status == http.StatusConflict && strings.HasPrefix(r.URL.Path, "/embed/form/signoffs/"),
+	})
 }
 
 var panelRefusedTmpl = template.Must(template.Must(embedProposalTmpl.Clone()).New("refused").Parse(`{{template "embedhead" .}}
 <body>
 <div id="embed" class="panel compact" data-state="changed">
+{{if .SignoffChanged}}<p>This sign-off changed or was already answered. Open the run to see what it needs now.</p>{{end}}
 <p id="err" class="error" role="alert">Nothing was recorded. What you typed or chose was not kept.</p>
 {{with .Link}}<p><a href="{{.}}" target="_blank" rel="noopener" data-action="open">Open in Intelligence</a></p>{{end}}
 </div>

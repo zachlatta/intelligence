@@ -5,7 +5,7 @@
 // An agent token request's panel (/embed/agent-tokens/{id}, data-kind="agent_token") decides only by
 // its native form post. Only its permission checkboxes are copied to a renewed panel.
 // A run's sign-off panel (/embed/signoffs/{run}, data-kind="signoff") is the same: its
-// forms carry the owner's password and the secrets the ask asks for, and this script never reads
+// forms carry any requested secrets and, for external MCP hosts, the account password. This script never reads
 // those: it only shows or masks a secret's field and turns the fields off for an answer without them.
 //
 // Security boundary: this script never accepts approve/reject commands over postMessage.
@@ -203,9 +203,10 @@ function init(): void {
   });
 
   // Chromium can skip the disabled submit button on checkboxes and on macOS selects.
-  // Space still toggles boxes or opens menus. Enter still activates focused buttons.
+  // Space still activates a focused button. In Bots, Enter never sends a sign-off.
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && (ev.target instanceof HTMLSelectElement ||
+        (inBots && rootEl.dataset.kind === "signoff" && ev.target instanceof HTMLButtonElement && ev.target.type === "submit") ||
         (ev.target instanceof HTMLInputElement && ev.target.type === "checkbox"))) {
       ev.preventDefault();
     }
@@ -438,6 +439,7 @@ function init(): void {
     } else if (rootEl?.dataset.kind === "group") {
       msg.members = Array.from(document.querySelectorAll<HTMLInputElement>("input[name=selected]"), (input) => input.value + ":" + input.dataset.revision);
     }
+    if (rootEl?.dataset.kind === "signoff") msg.needsPassword = rootEl.dataset.needsPassword !== "false";
     if (rootEl?.dataset.version) msg.version = rootEl.dataset.version;
     if (rootEl?.dataset.revision) msg.revision = Number(rootEl.dataset.revision);
     postToParent(msg);

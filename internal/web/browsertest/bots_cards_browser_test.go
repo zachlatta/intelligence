@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -30,7 +31,10 @@ func dbServerWithPublicURL(t *testing.T, url string, configure func(*web.Config)
 func cardServer(t *testing.T) *webtest.WaitingCards {
 	t.Helper()
 	return webtest.NewWaitingCards(t, func(url string) http.Handler {
-		h, _ := dbServerWithPublicURL(t, url, func(c *web.Config) { c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!") })
+		h, _ := dbServerWithPublicURL(t, url, func(c *web.Config) {
+			c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
+			c.SecretBox = webtest.SecretBox(t)
+		})
 		return h
 	})
 }
@@ -352,8 +356,8 @@ func seedApprovalCardsServer(t *testing.T) (watched *webtest.WatchedServer, args
 // TestBotChatApprovalCardsBrowser verifies all 4 approval card types (proposal, schedule, sign-off,
 // agent token) in Bot Chat at 412x915 and desktop: <=400px height before decision, side-by-side
 // Not now / Approve with Approve the only filled button, no full IDs / Z times / raw JSON outside
-// Details, live folding within 5s when decided elsewhere, confirmed Revoke, password step-up error
-// recovery, and /workflow-proposals unaffected.
+// Details, live folding within 5s when decided elsewhere, confirmed Revoke, session sign-off,
+// and /workflow-proposals unaffected.
 func TestBotChatApprovalCardsBrowser(t *testing.T) {
 	t.Parallel()
 	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
@@ -437,7 +441,7 @@ func seedSecretSignoffServer(t *testing.T) (baseURL string, h *testServer, d dbt
 
 // TestBotChatSecretSignoffBrowser runs testdata/bot_chat_secret_signoff_browser.py: the cards of one
 // bot turn, captured from its transcript as in real use (a sign-off asking for secrets among them),
-// in light and dark at 390 px and on a desktop. Every card and panel has the Bots page's own colours,
+// in light and dark at 390 and 412 px and on a desktop. Every card and panel has the Bots page's own colours,
 // nothing scrolls sideways, and the sign-off's secrets are given in the chat.
 func TestBotChatSecretSignoffBrowser(t *testing.T) {
 	t.Parallel()
@@ -449,7 +453,7 @@ func TestBotChatSecretSignoffBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, section := range []string{"look", "interactive"} {
+	for _, section := range []string{"look", "interactive", "phone-light", "phone-dark", "desktop-light", "desktop-dark"} {
 		t.Run(section, func(t *testing.T) {
 			t.Parallel()
 			baseURL, h, d, watched, hostKey, runID := seedSecretSignoffServer(t)
@@ -462,11 +466,17 @@ func TestBotChatSecretSignoffBrowser(t *testing.T) {
 				t.Skip(out)
 			}
 			t.Log(strings.TrimSpace(out))
-			if section != "interactive" {
+			if section == "look" {
 				return
 			}
 			if ev := webtest.SignoffEvents(t, h, runID); ev != "ask,reply,signoff_approved" {
 				t.Errorf("events = %s", ev)
+			}
+			var stored, refused int
+			if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE status='stored' AND ciphertext IS NOT NULL),
+ (SELECT count(*) FROM signoff_inline_attempts WHERE run_id=$1 AND outcome='refused')
+ FROM workflow_run_secrets WHERE run_id=$1`, runID).Scan(&stored, &refused); err != nil || stored != 2 || refused != 1 {
+				t.Fatalf("stored=%d refused=%d err=%v", stored, refused, err)
 			}
 			for i, want := range []string{slotToken, slotPEM} {
 				if _, got, msg := webtest.FetchSecretAs(t, h, hostKey, runID, webtest.SecretIDs(t, d, runID)[i]); got != want {
@@ -826,6 +836,117 @@ func TestBotLongRequestBrowser(t *testing.T) {
 	}
 }
 
+func TestBotChatSessionSignoffBrowser(t *testing.T) {
+	t.Parallel()
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	for _, view := range []string{"phone-light", "phone-dark", "desktop-light", "desktop-dark"} {
+		t.Run(view, func(t *testing.T) {
+			t.Parallel()
+			s := cardServer(t)
+			webtest.ExtraAccount(t, s.DB, "visitor")
+			type decision struct{ ID, Kind, Slug, Action string }
+			var plan []decision
+			for _, chat := range []bool{true, false} {
+				for _, item := range []decision{
+					{Kind: "ordinary", Slug: "gardener", Action: "approve"},
+					{Kind: "required", Slug: "editor", Action: "approve"},
+					{Kind: "parked", Slug: "publisher", Action: "approve"},
+					{Kind: "ordinary", Slug: "writer", Action: "reply"},
+					{Kind: "required", Slug: "reviewer", Action: "reply"},
+					{Kind: "parked", Slug: "reader", Action: "reply"},
+				} {
+					card := s.Signoff(t, item.Kind)
+					item.ID = card.ID
+					if chat {
+						s.Show(t, s.Bot(t, item.Slug, "Reviews the garden guide."), []webtest.WaitingCard{card})
+					} else {
+						item.Slug = ""
+					}
+					plan = append(plan, item)
+				}
+			}
+			data, err := json.Marshal(plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			skipped, out, err := runner.Run(t.Context(), filepath.Join("testdata", "bot_panel_session_browser.py"), s.BaseURL, "someone", webtest.Password, view, string(data), "signoff")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if skipped {
+				t.Skip(out)
+			}
+			t.Log(strings.TrimSpace(out))
+			for _, c := range plan {
+				want := "ask,reply"
+				if c.Action == "approve" {
+					want += ",signoff_approved"
+				}
+				if got := webtest.SignoffEvents(t, s.Handler, c.ID); got != want {
+					t.Errorf("got %s, want %s", got, want)
+				}
+				if got := s.SQL(t, "SELECT count(*)::text FROM signoff_inline_attempts WHERE run_id=$1", c.ID); got != "1" {
+					t.Errorf("%s %s: %s attempts, want one", c.Kind, c.Action, got)
+				}
+			}
+		})
+	}
+}
+
+// approveFromElsewhere is a page on another origin. It submits the approve form of the panel whose
+// address is in its fragment.
+const approveFromElsewhere = `<!doctype html><title>Garden</title><body><script>
+const panel = new URL(decodeURIComponent(location.hash.slice(1)));
+const form = document.createElement("form");
+form.method = "POST";
+form.action = new URL(panel.pathname.replace("/embed/", "/embed/form/") + "/approve", panel).href;
+const fields = {token: panel.searchParams.get("token"), version: new URLSearchParams(location.search).get("version"), theme: "light", compact: "1"};
+for (const [name, value] of Object.entries(fields)) {
+	const input = document.createElement("input");
+	Object.assign(input, {type: "hidden", name, value});
+	form.append(input);
+}
+document.body.append(form);
+form.submit();
+</script>`
+
+func TestBotSignoffSandboxIsolationBrowser(t *testing.T) {
+	t.Parallel()
+	s := cardServer(t)
+	var elsewhereHits atomic.Int32
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		elsewhereHits.Add(1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(approveFromElsewhere))
+	}))
+	t.Cleanup(elsewhere.Close)
+	card := s.Signoff(t, "required")
+	s.Show(t, s.Bot(t, "gardener", "Reviews the garden guide."), []webtest.WaitingCard{card})
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	skipped, out, err := runner.Run(t.Context(), filepath.Join("testdata", "bot_panel_session_browser.py"),
+		s.BaseURL, "someone", webtest.Password, card.ID, "gardener", "isolation", elsewhere.URL)
+	if hits := elsewhereHits.Load(); hits != 0 {
+		t.Errorf("the second origin received %d requests, want 0", hits)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped {
+		t.Skip(out)
+	}
+	t.Log(strings.TrimSpace(out))
+	if got := webtest.SignoffEvents(t, s.Handler, card.ID); got != "ask,reply,signoff_approved" {
+		t.Fatalf("events after click = %s", got)
+	}
+	if got := s.SQL(t, `SELECT string_agg(outcome, ',') FROM signoff_inline_attempts WHERE run_id=$1`, card.ID); got != "approved" {
+		t.Fatalf("attempts after click = %s", got)
+	}
+	if got := s.SQL(t, `SELECT count(*)::text FROM bot_messages WHERE body LIKE '%b1.%' OR body LIKE '%/embed/signoffs/%'`); got != "0" {
+		t.Fatalf("messages holding a panel address = %s", got)
+	}
+	t.Log("Postgres after click: one signoff_approved event and one approved attempt; second origin received 0 requests")
+}
+
 func TestBotChatPanelSessionBrowser(t *testing.T) {
 	t.Parallel()
 	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
@@ -983,6 +1104,10 @@ func TestBotsLiveReviewBrowser(t *testing.T) {
 				first, other = webtest.WaitingCard{Kind: "bot_change", ID: ids[0]}, webtest.WaitingCard{Kind: "bot_change", ID: ids[1]}
 			case "password", "reply", "refused", "reply_clear", "reply_spaces":
 				first = s.Card(t, "signoff", "short", "")
+				if mode == "password" || mode == "reply" {
+					webtest.Exec(t, s.DB, `INSERT INTO workflow_run_secrets (account_id,run_id,ask_event_id,name)
+						SELECT account_id,run_id,id,'Garden portal' FROM workflow_run_events WHERE run_id=$1 AND kind='ask'`, first.ID)
+				}
 			case "removed":
 				first = s.Card(t, "schedule", "short", "")
 			}

@@ -742,6 +742,20 @@ describe("mcp review app", () => {
     }
     const embedURL = `${ORIGIN}/embed/signoffs/${RUN}?ask=${ASK}&token=v1.1.1000.2000.sig`;
 
+    test("a session sign-off explains the separate reply", async () => {
+      const h = start(() => sqlResult(signoffRow()), ORIGIN);
+      await settle();
+      h.deliver(signoffResult(embedURL.replace("v1.", "b1.")));
+      await settle();
+      const frame = document.querySelector<HTMLIFrameElement>("iframe.embed-frame")!;
+      env!.window.dispatchEvent(new MessageEvent("message", {
+        origin: ORIGIN, source: frame.contentWindow as unknown as Window,
+        data: { type: "intelligence:embed-ready", needsPassword: false },
+      }) as never);
+      expect(text()).toContain("signed-in session");
+      expect(text()).not.toContain("Intelligence password");
+    });
+
     test("frames the panel for its one ask, reads through a prefixed query tool, and lets go when the run asks again", async () => {
       let row = signoffRow();
       const h = start((sql) => {

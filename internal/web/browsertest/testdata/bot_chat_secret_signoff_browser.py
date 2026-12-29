@@ -1,11 +1,11 @@
 """Headless Chromium test of one bot turn's four MCP App cards in Bot Chat, one of them a sign-off
-that also asks for secrets, in light and dark at 390x844 and 1100x800.
+that also asks for secrets, in light and dark at 390x844, 412x915 and 1100x800.
 
 - Every card, and the panel framed in it, has the Bots page's own colours: no other gray, and field
   borders of 3:1 or more. Nothing scrolls sideways.
 - Coming back to the chat from another, and opening it from a cached copy whose links have ended,
   shows the cards and a working panel.
-- The owner answers there: one press on Approve with the secrets and the password; the card folds.
+- The owner answers there: one press on Approve with the requested secrets; the card folds.
   No value reaches the card, the page, the browser's storage or a URL.
 Exit 77 skips when Playwright/Chromium is unavailable.
 """
@@ -129,11 +129,11 @@ def looks(page, scheme, width):
         check(style(approve, "backgroundColor") == colour["accent"] and style(approve, "color") == colour["panel"], f"{where}: Approve")
         edge = style(inner.locator(".compact-actions button:not(.primary):not([hidden])"), "borderTopColor")
         check(edge == colour["line-strong"] and contrast(edge, colour["panel"]) >= 3, f"{where}: button border {edge}")
-        if shot_dir:
+        if shot_dir and not section.startswith("desktop-"):
             page.screenshot(path=str(shot_dir / f"bots-{tool}-{scheme}-{width}.png"))
         if tool == "show_signoff":
-            check(style(inner.locator("#approve-password"), "borderTopColor") == colour["line-strong"], f"{where}: field border")
-            check(style(inner.locator("#approve-password"), "backgroundColor") == colour["bg"], f"{where}: field background")
+            check(style(inner.locator(".slots input"), "borderTopColor") == colour["line-strong"], f"{where}: field border")
+            check(style(inner.locator(".slots input"), "backgroundColor") == colour["bg"], f"{where}: field background")
             print(f"{where}: height={int(frame.bounding_box()['height'])}px")
 
 
@@ -146,7 +146,11 @@ with sync_playwright() as p, pictured("secret signoff") as browsers:
         sys.exit(77)
     browsers.append(browser)
     cookie = login_cookie()
-    if section == "look":
+    phone = section.startswith("phone-")
+    if section.startswith(("phone-", "desktop-")):
+        scheme = section.split("-")[1]
+        views = [(scheme, 412, 915) if phone else (scheme, 1100, 800)]
+    elif section == "look":
         views = [("light", 1100, 800), ("light", 390, 844), ("dark", 1100, 800)]
     elif section == "interactive":
         views = [("dark", 390, 844)]
@@ -154,13 +158,14 @@ with sync_playwright() as p, pictured("secret signoff") as browsers:
         views = [("light", 1100, 800), ("light", 390, 844), ("dark", 1100, 800), ("dark", 390, 844)]
     page = None
     for scheme, width, height in views:
-        ctx = browser.new_context(viewport={"width": width, "height": height}, color_scheme=scheme, device_scale_factor=2)
+        ctx = browser.new_context(viewport={"width": width, "height": height}, color_scheme=scheme, device_scale_factor=2,
+                                  is_mobile=phone, has_touch=phone)
         ctx.add_cookies([cookie])
         page = ctx.new_page()
         page.goto(base + "/bots/release-bot", wait_until="domcontentloaded")
         wait_live(page)
         looks(page, scheme, width)
-        if section == "look" or (scheme, width) != ("dark", 390):
+        if section == "look" or (section == "all" and (scheme, width) != ("dark", 390)):
             ctx.close()
 
     if section == "look":
@@ -168,34 +173,44 @@ with sync_playwright() as p, pictured("secret signoff") as browsers:
         print("ok")
         sys.exit(0)
 
-    # Another chat and back; then the cached copy, its links ended.
-    page.get_by_role("button", name="Back to Bots").click()
-    page.locator("li[data-bot=other-bot] a").click()
-    page.wait_for_url("**/bots/other-bot")
-    page.get_by_role("button", name="Back to Bots").click()
-    page.locator("li[data-bot=release-bot] a").click()
-    wait_live(page)
-    panel_of(page, "show_signoff")
-    page.wait_for_function("Object.keys(localStorage).some(k => k.startsWith('bots-next:cache:thread:') && localStorage[k].includes('show_signoff'))", timeout=10000)
-    check(not page.evaluate("""() => Object.keys(localStorage).some(k => k.startsWith('bots-next:cache:thread:') &&
-        /embed_?url|token=b1[.]/i.test(localStorage[k]))"""), "saved chat contains a panel address")
-    page.reload(wait_until="domcontentloaded")
-    wait_live(page)
+    if width <= 412:
+        # Another chat and back; then the cached copy, its links ended.
+        page.get_by_role("button", name="Back to Bots").click()
+        page.locator("li[data-bot=other-bot] a").click()
+        page.wait_for_url("**/bots/other-bot")
+        page.get_by_role("button", name="Back to Bots").click()
+        page.locator("li[data-bot=release-bot] a").click()
+        wait_live(page)
+        panel_of(page, "show_signoff")
+        page.wait_for_function("Object.keys(localStorage).some(k => k.startsWith('bots-next:cache:thread:') && localStorage[k].includes('show_signoff'))", timeout=10000)
+        check(not page.evaluate("""() => Object.keys(localStorage).some(k => k.startsWith('bots-next:cache:thread:') &&
+            /embed_?url|token=b1[.]/i.test(localStorage[k]))"""), "saved chat contains a panel address")
+        page.reload(wait_until="domcontentloaded")
+        wait_live(page)
     frame, card, inner = panel_of(page, "show_signoff")
+    approve = inner.get_by_role("button", name="Approve")
+    submit = approve.tap if phone else approve.click
 
     urls = []
     page.on("request", lambda r: urls.append(r.url))
+    check(not inner.locator('[name="password"]').count(), "expected session sign-off")
+    inner.locator(".slots input").fill(password)
+    inner.locator(".slots textarea").fill(secret_pem)
+    submit()
+    inner.locator("#err").get_by_text("Intelligence password").wait_for()
+    check(inner.locator(".slots input").input_value() == "" and inner.locator(".slots textarea").input_value() == "", "expected empty fields")
     inner.locator(".slots input").fill(secret_token)
     inner.locator(".slots textarea").fill(secret_pem)
     page.wait_for_timeout(3500)  # nothing may happen: a poll, each 3 s, does not load the panel again
     check(inner.locator(".slots input").input_value() == secret_token, "the panel was loaded again while in use")
-    inner.locator("#approve-password").fill(password)
+    before = sum("/embed/form/signoffs/" in url for url in urls)
     inner.locator("details.reply-instead summary").click()
     inner.locator('textarea[name="text"]').fill("Water tomorrow")
-    inner.locator("#without-secrets").press("Enter")
-    check(not any("/embed/form/signoffs/" in url for url in urls), "Enter on a checkbox submitted the sign-off")
+    for field in (".slots input", "#without-secrets", "[data-action=reply]", "[data-action=approve]"):
+        inner.locator(field).press("Enter")
+    check(sum("/embed/form/signoffs/" in url for url in urls) == before, "Enter submitted the sign-off")
     with page.expect_request(lambda r: r.method == "POST" and "/embed/form/signoffs/" in r.url) as sent:
-        inner.get_by_role("button", name="Approve").click()
+        submit()
     check("text=Water+tomorrow" in sent.value.post_data, "approval left out the note")
     card.locator(".decided-line").get_by_text("Signed off").wait_for(timeout=10000)
     frame_fits(frame, card)

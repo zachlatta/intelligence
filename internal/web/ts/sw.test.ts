@@ -323,6 +323,23 @@ describe("a saved chat", () => {
     }
   });
 
+  test("keeps the current frame policy when the shell assets stay the same", async () => {
+    const caches = kept(V1, [CHIEF]);
+    for (const origin of [" https://outliner.example.com:8443", ""]) {
+      const meta = `<meta http-equiv="Content-Security-Policy" content="frame-src 'self'${origin}">`;
+      const page = shell(V1).replace("<html>", "<html>" + meta);
+      const worker = loadWorker({ caches, fetch: async () => new Response(page) });
+      const waits: Promise<unknown>[] = [];
+      worker.on("message")({ data: { type: "shell" }, waitUntil: (p: Promise<unknown>) => waits.push(p) });
+      await Promise.all(waits);
+      const offline = loadWorker({ caches, fetch: async () => { throw new Error("offline"); } });
+      const res = await navigate(offline, undefined, at("/bots/channels")) as Response;
+      expect(res.headers.get("Content-Security-Policy")).toBe("frame-ancestors 'self'");
+      expect(res.headers.get("X-Frame-Options")).toBe("SAMEORIGIN");
+      expect(await res.text()).toContain(meta);
+    }
+  });
+
   test("opens from the device at once, without waiting for the server", async () => {
     for (const path of ["/bots/chief", "/bots/b1", "/bots/chief?thread=T1", "/bots/chief?message=4", "/bots/chief?thread=t1&message=5&find=words"]) {
       expect(await opens(path)).toContain('data-offline-shell="saved"');

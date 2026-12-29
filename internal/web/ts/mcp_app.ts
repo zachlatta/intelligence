@@ -19,8 +19,8 @@
 // For a show_signoff result (a run waiting on the owner's sign-off: an ordinary or required V1
 // sign-off step's ask, or a V2 run parked for its sign-off) it shows the run, the step, the ask it
 // was shown for and why the sign-off needs the owner, and frames /embed/signoffs/{run}?ask=..., a
-// link signed for that one ask, where Approve sign-off and a separate Reply each take the account
-// password typed into that frame. Once the run no longer waits on that ask it says so and frames
+// link signed for that one ask. The panel verifies a live session in Bots and the account password
+// in external MCP hosts. Once the run no longer waits on that ask it says so and frames
 // nothing: a later ask needs show_signoff again.
 // An inline host can request the compact layout (renderCompact) in its review context.
 // It reads through the host's tools/call bridge with the read-only query tool, named as the host
@@ -144,6 +144,7 @@ let refused = false; // the panel's place has the answer to a press that recorde
 let afterUse = false; // a replacement waits until the reader leaves the panel
 let loadChanged = false; // the next panel shows another request than the last one did: its buttons wait longer
 let readGroup = ""; // the version in the group address the card last read its members for
+let signoffNeedsPassword = true;
 // waiting: its place is kept, and it loads once the card is near the screen (bot chat only)
 let embedState: "idle" | "waiting" | "loading" | "ready" | "unavailable" = "idle";
 let reviewAgain = false;
@@ -278,7 +279,7 @@ function applyHostContext(ctx: Obj): void {
     }
   }
   // A height that changes alone is the phone's keyboard: a card that shrank for it would move its
-  // buttons as the owner types the password.
+  // buttons as the owner types.
   const keyboard = compactMode && widthSeen === window.innerWidth;
   if (typeof ctx.viewportHeight === "number" && Number.isFinite(ctx.viewportHeight) && ctx.viewportHeight > 0 && !keyboard) {
     widthSeen = window.innerWidth;
@@ -1071,6 +1072,7 @@ function onEmbedMessage(raw: unknown): void {
         return;
       }
       embedMismatches = 0;
+      signoffNeedsPassword = raw.needsPassword !== false;
       embedState = "ready";
       loadChanged = false;
       if (typeof raw.version === "string" && raw.version) embedVersionShown = raw.version;
@@ -1426,6 +1428,7 @@ function footText(): string {
   if (state.target?.kind === "signoff") {
     const t = state.target;
     if (state.status && !signoffWaits(t, state.status)) return checked + "This card was for one ask; it no longer waits on it. See where the run is in Intelligence.";
+    if (embedState === "ready" && !signoffNeedsPassword) return checked + "Approve with your signed-in session or reply without approving.";
     if (embedState === "ready") return checked + "Only you can sign off or reply, with your Intelligence password in the panel below; this chat and the agent cannot.";
     return checked + "Sign off in Intelligence; this card cannot sign off.";
   }

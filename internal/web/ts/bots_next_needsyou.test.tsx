@@ -277,7 +277,7 @@ describe("Needs you review cards", () => {
     const spaces = () => items.map(({ id }) => container.querySelector<HTMLElement>(`[data-need-id="${id}"]`)?.style.minHeight);
     renderNeeds(items.map((row) => ({ ...row, card: undefined })));
     const before = spaces();
-    expect(before).toEqual(["374px", "438px", "411px", "354px"]);
+    expect(before).toEqual(["374px", "438px", "374px", "354px"]);
     renderNeeds(items);
     expect(spaces()).toEqual(before);
     const frames = [...container.querySelectorAll("iframe.mcp-app-frame")];

@@ -465,6 +465,17 @@ describe("mcp_embed.ts", () => {
     expect(signoffPosted).toContainEqual({ type: "intelligence:embed-failed", runId: runID });
   });
 
+  test("a sign-off reports the session decision mode without sending form fields", () => {
+    dom = installDom({ url: "https://intel.example.test/embed/", html: `<body>
+      <div id="embed" data-kind="signoff" data-state="ready" data-needs-password="false">
+        <form id="approve-form"><input name="token" value="example"></form>
+      </div></body>` });
+    const posted: unknown[] = [];
+    Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => posted.push(msg) } });
+    loadTSModule("mcp_embed.ts");
+    expect(posted).toContainEqual({ type: "intelligence:embed-ready", needsPassword: false });
+  });
+
   test("a sign-off's secret fields are shown, masked and turned off, but never read or passed on", async () => {
     const run = "44444444-5555-4666-8777-888888888888";
     dom = installDom({
@@ -832,6 +843,15 @@ describe("a press the panel stops, with what the reader entered still there", ()
     <details><summary>Reply without approving</summary>
       <form id="reply-form"><textarea name="text"></textarea><button data-action="reply">Send reply</button></form>
     </details>`;
+
+  test("Enter never decides a Bots sign-off, even on a focused button", async () => {
+    const p = await open("signoff", separate);
+    for (const selector of ["[data-action=approve]", "[data-action=reply]", "textarea"]) {
+      const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      p.field(selector).dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(selector !== "textarea");
+    }
+  });
 
   for (const empty of ["", "   \n\t  "]) {
     test("approval after a " + (empty ? "whitespace-only" : "cleared") + " separate reply", async () => {

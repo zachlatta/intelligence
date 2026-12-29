@@ -18,7 +18,7 @@ account sees only its own hosts and everything they report.
 | V2 Runtime & Security | [`docs/runtime-and-security.md`](docs/runtime-and-security.md) | Subscription broker, run credentials, secret broker, SSH access, agent API gateway, runtime image, network isolation, run containers, repository environments, saved repo copies, saved setups, container liveness |
 | Hosts & Scheduling | [`docs/hosts-and-scheduling.md`](docs/hosts-and-scheduling.md) | Hosts that come and go, archived hosts, WebSocket stream, host resources/capacity, V2 pool scheduler, eBPF probe, Paseo integration, permission/login recovery, silent hosts, failed run alerts, self-update |
 | Workflows & Triggers | [`docs/workflows.md`](docs/workflows.md) | Workflows, V2 workflow runs, proposed workflow mutations, gates, sign-offs, merge queue, schedules, workflow schedules, email triggers |
-| Bots | [`docs/bots.md`](docs/bots.md) | Bots, routines, goals, lanes, channels, turns, notifications, owner rules |
+| Bots | [`docs/bots.md`](docs/bots.md) | Bots, routines, goals, lanes, channels, [one-tap sign-offs](docs/workflows.md#inline-review-cards-in-mcp-apps-hosts), turns, notifications, owner rules |
 | Development & Testing | [`docs/development.md`](docs/development.md) | Local development, TypeScript type-checking and on-demand web bundling (`internal/web/dist/`), public-repo hygiene, preflight checks, test capacity |
 | HTTP & API Routes | [`docs/routes.md`](docs/routes.md) | Complete HTTP, JSON API, SSE, WebSocket, and MCP route reference |
 | Configuration & Deploy | [`docs/configuration-and-deploy.md`](docs/configuration-and-deploy.md) | Environment variables, API-triggered workflows, voice memo triggers, Coolify deployment, burst devbox operations |

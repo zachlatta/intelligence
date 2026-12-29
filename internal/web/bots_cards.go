@@ -182,6 +182,7 @@ func isReviewRead(query string) bool {
 // endpoint for the Bot Chat MCP Apps Host, serving ui:// HTML strictly to the signed-in owner.
 func (a *app) botMCPResource(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		framedHere(w)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 

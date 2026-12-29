@@ -174,17 +174,8 @@ def decide(chat, i, card, where):
     approving = card["decide"] == "approve"
     button = panel.get_by_role("button", name="Approve" if approving else "Not now")
     inside.locator(".embed-slot:not(.settling)").wait_for(timeout=5000)  # wait until button grace period ends
-    if card["kind"] == "signoff" and approving:
-        # the sign-off still takes the account password: not without one, not with a wrong one
-        chat.tap(button)
-        chat.page.wait_for_timeout(300)
-        check(inside.locator(".decided-line").count() == 0, f"{where}: signed off without a password")
-        panel.locator("#approve-password").fill("not-the-password")
-        chat.tap(button)
-        panel.locator("#err").get_by_text("password").wait_for(timeout=10000)
-        check(inside.locator(".decided-line").count() == 0, f"{where}: signed off with a wrong password")
-        panel.locator("#approve-password").fill(password)
-        print(f"{where}: asked for the password")
+    if card["kind"] == "signoff":
+        check(not panel.locator('[name="password"]').count(), f"{where}: expected session sign-off")
     if not approving and card["kind"] == "schedule":
         confirm_after_double_click(chat.page, panel.locator("[data-action=delete]"), "Delete schedule?", chat.touch)
     else:

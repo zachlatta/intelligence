@@ -87,7 +87,10 @@ type waitingCardSeeder struct {
 func waitingCardServer(t *testing.T) *waitingCardSeeder {
 	t.Helper()
 	return &waitingCardSeeder{once: map[string]string{}, WaitingCards: webtest.NewWaitingCards(t, func(url string) http.Handler {
-		h, _ := dbServerWithPublicURL(t, url, func(c *Config) { c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!") })
+		h, _ := dbServerWithPublicURL(t, url, func(c *Config) {
+			c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
+			c.SecretBox = testSecretBox(t)
+		})
 		return h
 	})}
 }
@@ -171,6 +174,9 @@ func (s *waitingCardSeeder) reviewPanel(t *testing.T, path, id string) (string, 
 		t.Fatal("bad address")
 	}
 	page := call(t, anon(s.Handler), "GET", u.RequestURI()+"&compact=1", "", nil, s.proofCookie(t))
+	if strings.Contains(page.Body.String(), `name="password"`) || strings.Contains(page.Body.String(), "current-password") {
+		t.Errorf("%s: signed-in panel asked for the account password", path)
+	}
 	field := "version"
 	if path == "workflow-proposals" {
 		field = "revision"
@@ -292,7 +298,7 @@ func TestBotCardDecisionsAreCounted(t *testing.T) {
 	decide("workflow-schedules", s.ModelScheduleOf(t), "keep-model", nil)
 	decide("workflow-schedules", s.ScheduleOf(t), "delete", nil)
 	for _, action := range []string{"approve", "reply"} {
-		decide("signoffs", s.Card(t, "signoff", "short", "").ID, action, url.Values{"password": {testPassword}, "text": {"Check the dates."}})
+		decide("signoffs", s.Card(t, "signoff", "short", "").ID, action, url.Values{"text": {"Check the dates."}})
 	}
 	got := s.cardCounts(t)
 	for what, want := range map[string]float64{"proposal approved": 3, "proposal rejected": 1, "proposal undone": 1, "agent token approve": 1, "agent token deny": 1, "agent token revoke": 1, "schedule approve": 1, "schedule keep_model": 1, "schedule delete": 1, "sign-off approve": 1, "sign-off reply": 1} {
@@ -431,6 +437,8 @@ func TestBotsPanelCredentials(t *testing.T) {
 		s := waitingCardServer(t)
 		id := s.Card(t, "run", "short", "").ID
 		page, form := s.reviewPanel(t, "workflow-proposals", id)
+		run := s.Signoff(t, "required")
+		link, fields := s.reviewPanel(t, "signoffs", run.ID)
 		if _, err := s.DB.Owner.Exec(t.Context(), change, s.AccountID); err != nil {
 			t.Fatal(err)
 		}
@@ -439,6 +447,13 @@ func TestBotsPanelCredentials(t *testing.T) {
 			t.Fatal("expired address still available")
 		}
 		s.submitPanel(t, "workflow-proposals", id, "approve", form, 401)
+		if html, _ := signoffPanel(t, s.Handler, link); !strings.Contains(html, `data-state="expired"`) {
+			t.Error("expected expired sign-off")
+		}
+		s.submitPanel(t, "signoffs", run.ID, "approve", fields, 401)
+		if s.Decided(t, run) != "ask" {
+			t.Error("expected pending sign-off")
+		}
 	}
 }
 

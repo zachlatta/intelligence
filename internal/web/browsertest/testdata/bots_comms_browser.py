@@ -373,11 +373,15 @@ def posts(browser):
 def cards(browser):
     """An approval card that a topic's turn opened shows in the topic, and is loaded once."""
     ids = seed()
+    run = sql("SELECT id FROM workflow_runs WHERE title='Deploy release'")[0][0]
+    control("sql", q=f"UPDATE workflow_runs SET orchestrator_id='example-agent' WHERE id='{run}'")
     control("sql", q=f"""WITH t AS (UPDATE bot_turns SET status = 'running', host = 'host-1', agent_id = 'bot-agent-9', started_at = now() WHERE topic_id = '{ids['late']}' AND status = 'queued'
             AND bot_id = (SELECT id FROM bots WHERE slug = 'scout') RETURNING *),
         m AS (INSERT INTO comms_messages (account_id, topic_id, sender_type, sender_bot_id, turn_id, body) SELECT account_id, topic_id, 'bot', bot_id, id, 'Please review this.' FROM t)
         INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, turn_id, server, resource_uri, tool_name, tool_result)
-        SELECT t.account_id, t.bot_id, t.thread_id, t.id, i.server, i.resource_uri, i.tool_name, i.tool_result FROM t, bot_mcp_app_invocations i""")
+        SELECT t.account_id, t.bot_id, t.thread_id, t.id, i.server, i.resource_uri, i.tool_name, i.tool_result FROM t, bot_mcp_app_invocations i
+        UNION ALL SELECT account_id, bot_id, thread_id, id, 'intelligence', 'ui://intelligence/review', 'show_signoff',
+            jsonb_build_object('id','{run}','signoffURL','/workflow-runs/{run}') FROM t""")
     app = open_app(browser, f"{CHANNELS}/engineering/{ids['late']}")
     frame = app.page.locator("article[data-sender=scout] iframe").first
     expect(frame).to_be_visible()
@@ -389,6 +393,20 @@ def cards(browser):
     control("comms", turn=ids["chief"], topic=ids["late"], text="More news.")
     expect(app.page.locator("[data-thread]")).to_contain_text("More news.")
     check(app.marked(app.page.locator("article[data-sender=scout] iframe").first), "the card was loaded again")
+    # The panel loads when its buttons are near the visible part of the topic.
+    signoff = app.page.locator('article[data-sender=scout] iframe[title="show_signoff"]')
+    signoff.scroll_into_view_if_needed()
+    review = signoff.content_frame
+    panel = review.frame_locator("iframe.embed-frame")
+    approve = panel.locator("[data-action=approve]")
+    expect(approve).to_be_enabled()
+    expect(panel.locator('[name="password"]')).to_have_count(0)
+    expect(review.locator(".embed-slot.settling")).to_have_count(0)
+    check(sql(f"SELECT count(*)::int FROM signoff_inline_attempts WHERE run_id='{run}'")[0][0] == 0, "pending sign-off")
+    approve.click()
+    expect(review.locator(".decided-line")).to_contain_text("Signed off")
+    check(sql(f"SELECT kind FROM workflow_run_events WHERE run_id='{run}' AND caller->>'via'='bots_chat' ORDER BY id")
+          == [["reply"], ["signoff_approved"]], "channel sign-off recorded")
     app.done()
 
 
