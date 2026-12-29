@@ -1,0 +1,8 @@
+{
+  "id": "broker-model-groups",
+  "released": "2026-12-29",
+  "title": "New logins join your model groups automatically",
+  "summary": "Add a login in Credentials. Once its quota is known, it joins the groups that already use that provider, with the same models, thinking levels and quota pools. Check Members and alternatives under Plans → Model groups. If you remove or disable an entry there, signing in again leaves your edit in place. Removing the login in Credentials takes it out of the groups.",
+  "media": "broker-model-groups.png",
+  "mediaAlt": "The Code review group lists two logins for the same model and suggests the new login."
+}

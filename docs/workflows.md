@@ -3506,6 +3506,19 @@ and S Tier (`s_tier_model`, was `frontier_models_model`). Empty groups are marke
 models are added. Each member selects a catalog model, thinking level, login and observed quota
 pool. Unmetered entries can be saved disabled until usage is available.
 
+At startup and every minute, the subscription broker checks for newly enrolled logins with
+usage readings from a host or the gateway. For each live group in the account, it adds the
+login after the last matching member for each enabled model, thinking level and quota pool of
+that provider, up to the group's 100-member limit. The selected window must be the longest
+observed in its pool. If a pool reports later, only the original choices still enabled can join.
+The broker keeps that pending list on the login, so a refresh or another sign-in cannot undo
+an edit. Existing logins with any live membership, even disabled, keep their choices on upgrade.
+
+Turning a broker login off keeps the entries but stops suggestions through the broker. A host's
+independent sign-in still works. Removing the login removes its live entries in the same
+transaction. A group that loses its last member stays empty with its token and references intact.
+Each automatic group change increments the revision and records its reason in the audit log.
+
 **The orchestrator and the project finder** start on a fixed model or a model group: **Runs on** in
 the editor, `modelGroup` (the group's token) in the definition's `orchestrator` and `project`,
 instead of `provider`, `model`, `thinking` and `serviceTier`. A schedule can give its runs'

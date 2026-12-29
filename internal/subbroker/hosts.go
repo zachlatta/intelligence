@@ -11,6 +11,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/pdwtokens"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // ErrNoLogin: no such broker login in the account.
@@ -121,6 +122,9 @@ func (b *Broker) Remove(ctx context.Context, account int64, id string) error {
 			return ErrNoLogin
 		}
 		if err != nil {
+			return err
+		}
+		if err := workflow.RemoveBrokerModelMembers(ctx, tx, account, provider, login); err != nil {
 			return err
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{

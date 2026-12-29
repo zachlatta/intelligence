@@ -39,6 +39,8 @@ type ModelMember struct {
 var tokenWords = regexp.MustCompile(`[^a-z0-9]+`)
 var modelSetting = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,159}$`)
 
+const maxModelMembers = 100
+
 // GroupToken matches a model group's token in a step's text, such as {{s_tier_model}}; its submatch is the token
 // without the braces.
 var GroupToken = regexp.MustCompile(`\{\{([a-z][a-z0-9_]*_model)\}\}`)
@@ -61,8 +63,8 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 	if g.Name == "" || len(g.Name) > 100 {
 		return g, bad("a model group needs a name, up to 100 characters")
 	}
-	if len(g.Members) > 100 {
-		return g, bad("at most 100 members per group")
+	if len(g.Members) > maxModelMembers {
+		return g, bad("at most %d members per group", maxModelMembers)
 	}
 	if id != "" && !uuidRe.MatchString(id) {
 		return g, ErrNotFound
@@ -143,9 +145,12 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 			if !valid {
 				return bad("model or thinking level is not in an owned host's catalog")
 			}
+			// A gateway-only login has readings but no host source.
 			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM usage_sources s JOIN host_keys k ON k.host=s.host
       JOIN usage_accounts a ON a.provider=s.provider AND a.account=s.account
-      WHERE k.account_id=$1 AND s.provider=$2 AND s.account=$3)`, account, m.Provider, m.Login).Scan(&valid)
+      WHERE k.account_id=$1 AND s.provider=$2 AND s.account=$3)
+      OR EXISTS(SELECT 1 FROM broker_provider_logins b JOIN usage_accounts a ON a.provider=b.provider AND a.account=b.login
+      WHERE b.account_id=$1 AND b.provider=$2 AND b.login=$3)`, account, m.Provider, m.Login).Scan(&valid)
 			if err != nil {
 				return err
 			}

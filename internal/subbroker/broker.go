@@ -16,6 +16,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/secretbox"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // lockLogin serializes refreshes for one broker login across server instances
@@ -338,7 +339,7 @@ func backoff(n int) time.Duration {
 	return min(d, time.Hour)
 }
 
-// Run refreshes due logins, expires leases past their end and prunes old refresh records, every
+// Run joins metered logins to groups, refreshes due logins, expires leases and prunes refresh records every
 // interval (default 1 minute), until ctx ends.
 func (b *Broker) Run(ctx context.Context, every time.Duration) {
 	if every <= 0 {
@@ -347,6 +348,9 @@ func (b *Broker) Run(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
+		if err := workflow.JoinBrokerModelGroups(ctx, b.DB); err != nil && ctx.Err() == nil {
+			b.logf("broker: join model groups: %v", err)
+		}
 		if _, err := b.RefreshDue(ctx); err != nil && ctx.Err() == nil {
 			b.logf("broker: %v", err)
 		}
