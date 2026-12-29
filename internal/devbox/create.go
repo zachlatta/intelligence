@@ -253,7 +253,7 @@ func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst *Instance
 		}
 	}
 	var lastRefusal *OrderRefusedError
-	var notice *pushItem
+	var pauseID int64
 	// Step reporting is normally best effort. Before risking an order, verify that a
 	// crash will leave resumeOne the order marker and that we still own the lease.
 	req.BeforeOrder = func(ctx context.Context) error {
@@ -278,16 +278,18 @@ func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst *Instance
 		fctx, cancel := freshCtx(ctx)
 		defer cancel()
 		var err error
-		notice, err = r.recordRefusal(fctx, *inst, refused)
+		pauseID, err = r.recordRefusal(fctx, *inst, refused)
 		return err
 	}
 	req.OnOrderPlaced = func(ctx context.Context, orderID string, ordered Spec) error {
-		notice = nil
+		pauseID = 0
 		inst.HourlyUSD, inst.MonthlyUSD = ordered.HourlyUSD, ordered.MonthlyUSD
-		accrued := AccruedCost(inst.CreatedAt, r.now(), ordered.HourlyUSD, ordered.MonthlyUSD)
+		now := r.now()
+		accrued := AccruedCost(inst.CreatedAt, now, ordered.HourlyUSD, ordered.MonthlyUSD)
 		tag, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_order_id = $2,
-			spec_json = $3, hourly_usd = $4, monthly_usd = $5, accrued_usd = $6 WHERE id = $1`,
-			inst.ID, orderID, ordered, ordered.HourlyUSD, ordered.MonthlyUSD, accrued)
+			spec_json = $3, hourly_usd = $4, monthly_usd = $5, accrued_usd = $6,
+			order_placed_at = coalesce(order_placed_at, $7) WHERE id = $1`,
+			inst.ID, orderID, ordered, ordered.HourlyUSD, ordered.MonthlyUSD, accrued, now)
 		if err == nil && tag.RowsAffected() != 1 {
 			err = fmt.Errorf("devbox %s has no row", inst.ID)
 		}
@@ -328,8 +330,8 @@ func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst *Instance
 			log.Printf("devbox: recording the refused order of %s: %v", inst.HostName, rerr)
 		}
 	}
-	if notice != nil && err != nil {
-		r.sendPushes(ctx, []pushItem{*notice})
+	if pauseID != 0 && err != nil {
+		r.notifyOrderPause(ctx, *inst, pauseID)
 	}
 	return ref, err
 }

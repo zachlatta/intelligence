@@ -120,6 +120,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   Robot refuses it (412), the same approval covers up to three replacements in total, cheapest first,
   within 10% above the quoted hourly rate and the spend cap through hard expiry. Sold and refused
   order attempts put the listing on a 24-hour cooldown. Only 412s count toward an account pause.
+  A new order ends earlier pauses. Resuming an existing order preserves its original placement time.
   Confirmed failures before purchase cost nothing. An ambiguous order (5xx, lost response or
   missing transaction ID) stops all retries and keeps the estimated cost pending a check in Robot.
   An auction box has 45 minutes to become ready. Create allows up to 30 minutes for delivery,

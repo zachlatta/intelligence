@@ -476,7 +476,9 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   verified wipe, cancellation now). Its credentials come only from the environment.
   Sold listings and 412 refusals share a limit of three replacements per approval. Both order
   outcomes put the listing on a 24-hour cooldown in `devbox_listing_refusals`. Only 412s count
-  toward a pause in automatic proposals. A clean shutdown before the first order POST lets
+  toward a pause in automatic proposals. The server verifies its lease before each order POST.
+  The first recorded placement (`order_placed_at`) ends earlier pauses. A failed provision
+  sends a notice only if its pause is still current. A clean shutdown before the first POST lets
   the next process start the order. Shutdown between unsuccessful attempts ends provisioning
   with zero accrued cost. If Robot may have accepted an order but returned no usable transaction
   ID, the box keeps its estimated cost and fails without retrying. Check Robot before ordering

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -50,9 +52,10 @@ func (r *Reconciler) recordSoldListing(ctx context.Context, inst Instance, produ
 	return err
 }
 
-// recordRefusal keeps a refused order and returns the pause notice to send if no order goes through.
-func (r *Reconciler) recordRefusal(ctx context.Context, inst Instance, refused *OrderRefusedError) (*pushItem, error) {
+// recordRefusal returns the row ID if this refusal paused automatic proposals.
+func (r *Reconciler) recordRefusal(ctx context.Context, inst Instance, refused *OrderRefusedError) (int64, error) {
 	now := r.now()
+	var id int64
 	var paused *time.Time
 	if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 		var before int
@@ -65,30 +68,43 @@ func (r *Reconciler) recordRefusal(ctx context.Context, inst Instance, refused *
 			until := now.Add(min(refusalPause<<min(before-1, 10), maxRefusalPause))
 			paused = &until
 		}
-		_, err := tx.Exec(ctx, insertListingRefusal, inst.AccountID, inst.Provider, refused.ProductID, refused.Code,
-			truncate([]byte(refused.Message), 500), now, now.Add(listingCooldown), paused)
-		return err
+		return tx.QueryRow(ctx, insertListingRefusal+" RETURNING id", inst.AccountID, inst.Provider, refused.ProductID, refused.Code,
+			truncate([]byte(refused.Message), 500), now, now.Add(listingCooldown), paused).Scan(&id)
 	}); err != nil {
-		return nil, err
+		return 0, err
 	}
-	if paused != nil {
-		return &pushItem{accountID: inst.AccountID, msg: webpush.Message{
-			Title: "Hetzner refuses devbox orders",
-			Body: fmt.Sprintf("It refused several listings in a row, so the account needs something: look in Hetzner Robot (https://robot.hetzner.com). "+
-				"A long queue proposes no devbox for %d h.", int(paused.Sub(now).Hours())),
-			URL: "/hosts#devboxes",
-			Tag: fmt.Sprintf("devbox-refused-%d", now.Unix()),
-		}}, nil
+	if paused == nil {
+		return 0, nil
 	}
-	return nil, nil
+	return id, nil
 }
 
-// A replacement can succeed on the very box that saw the refusal, created before it.
-// Its first robot_ready step marks placement. Later resumes also report that step.
+// Another order may have cleared or extended the pause while we tried replacements.
+func (r *Reconciler) notifyOrderPause(ctx context.Context, inst Instance, pauseID int64) {
+	ctx, cancel := freshCtx(ctx)
+	defer cancel()
+	now := r.now()
+	id, until, err := currentOrderPause(ctx, r.DB, inst.Provider, now)
+	if err != nil {
+		log.Printf("devbox: checking the order pause for %s: %v", inst.HostName, err)
+		return
+	}
+	if id == pauseID {
+		r.sendPushes(ctx, []pushItem{{accountID: inst.AccountID, msg: webpush.Message{
+			Title: "Hetzner refuses devbox orders",
+			Body: fmt.Sprintf("It refused several listings in a row, so the account needs something: look in Hetzner Robot (https://robot.hetzner.com). "+
+				"A long queue proposes no devbox for up to %d h.", int(math.Ceil(until.Sub(now).Hours()))),
+			URL: "/hosts#devboxes",
+			Tag: fmt.Sprintf("devbox-refused-%d", id),
+		}}})
+	}
+}
+
+// The placement time survives a resume. For older rows without one, creation
+// after the refusal is sufficient evidence that the order also came later.
 const orderedSince = `EXISTS (SELECT 1 FROM devbox_instances o
 	WHERE o.provider = f.provider AND (o.provider_order_id <> '' OR o.provider_instance_id <> '')
-	AND (o.created_at > f.refused_at OR (SELECT min(e.at) FROM devbox_instance_events e
-		WHERE e.instance_id = o.id AND e.step = 'robot_ready') >= f.refused_at))`
+	AND (o.order_placed_at >= f.refused_at OR (o.order_placed_at IS NULL AND o.created_at > f.refused_at)))`
 
 // Quotes and orders skip both sold and refused listings until the cooldown ends.
 func refusedListings(ctx context.Context, q queryRunner, provider string, now time.Time) ([]string, error) {
@@ -100,10 +116,17 @@ func refusedListings(ctx context.Context, q queryRunner, provider string, now ti
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-// ordersPaused: provider refused several orders in a row lately and none has gone through since.
-func ordersPaused(ctx context.Context, q queryRunner, provider string, now time.Time) (paused bool, err error) {
-	err = q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM devbox_listing_refusals f
-		WHERE f.provider = $1 AND f.orders_paused_until > $2 AND f.code <> $3 AND NOT `+orderedSince+`)`,
-		provider, now, soldOutCode).Scan(&paused)
-	return paused, err
+func currentOrderPause(ctx context.Context, q queryRunner, provider string, now time.Time) (id int64, until time.Time, err error) {
+	err = q.QueryRow(ctx, `SELECT f.id, f.orders_paused_until FROM devbox_listing_refusals f
+		WHERE f.provider = $1 AND f.orders_paused_until > $2 AND f.code <> $3 AND NOT `+orderedSince+`
+		ORDER BY f.refused_at DESC, f.id DESC LIMIT 1`, provider, now, soldOutCode).Scan(&id, &until)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, time.Time{}, nil
+	}
+	return id, until, err
+}
+
+func ordersPaused(ctx context.Context, q queryRunner, provider string, now time.Time) (bool, error) {
+	id, _, err := currentOrderPause(ctx, q, provider, now)
+	return id != 0, err
 }

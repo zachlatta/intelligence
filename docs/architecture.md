@@ -593,7 +593,7 @@ The hierarchy is hosts > workspaces > agents:
   `session_notice_at` (`deploy/devbox/README.md`, Session uploads),
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
   `reboot`, `unlock` or `connect`; and what a restarted server resumes provisioning from:
-  `spec_json`, `provider_order_id` and the lease `create_token`/`create_lease_until`, with
+  `spec_json`, `provider_order_id`, `order_placed_at` and the lease `create_token`/`create_lease_until`, with
   `create_resumes` counting the resumes), `devbox_instance_events` (each box's history: one row per
   provisioning step with its detail, and per state change or new error, which a trigger on
   `devbox_instances` records whatever made the change) and `devbox_budget_alerts` (the
@@ -621,8 +621,11 @@ The hierarchy is hosts > workspaces > agents:
   or received a 412 refusal (Robot's code and message). Quotes and orders skip both for 24 hours
   (`retry_after`), even if a replacement succeeds. Only 412s count toward the account pause.
   From the second 412 within 48 hours without a successful order, automatic proposals stop until
-  `orders_paused_until` or a successful order. The proposal keeps its original quote. The instance's
-  `spec_json` and rates reflect the listing bought.
+  `orders_paused_until` or a successful order. The proposal keeps its original quote. A single
+  update records the instance's order ID, `order_placed_at`, purchased listing and rates.
+  Retries of that update and later resumes keep the original placement time, so they cannot
+  clear a newer pause. For older orders without a placement time, only a box created after
+  the refusal can clear it.
 - `host_provider_refusals`: providers a host's Paseo daemon refused to start (`Provider 'x' is
   disabled`), which the workflow queue does not place or start runs needing there while the
   refusal stands (Host auto, below).

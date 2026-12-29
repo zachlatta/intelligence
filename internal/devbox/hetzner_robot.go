@@ -729,7 +729,7 @@ func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (st
 		if err != nil {
 			return RobotTransaction{}, false, err
 		}
-		if len(tried) == 0 && req.BeforeOrder != nil {
+		if req.BeforeOrder != nil {
 			if err := req.BeforeOrder(ctx); err != nil {
 				return RobotTransaction{}, false, err
 			}

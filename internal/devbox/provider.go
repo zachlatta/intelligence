@@ -135,7 +135,7 @@ type CreateReq struct {
 	// with the order or server it names, and never place another order. The LUKS passphrase died with
 	// the process, so a server that was already installed is installed again.
 	Resume Resume
-	// BeforeOrder checks that the order step is durable before sending the first order.
+	// BeforeOrder checks the order step and lease before each order POST, including replacements.
 	BeforeOrder func(context.Context) error
 	// OnListingSold records a sale reported by an order attempt before trying another listing.
 	OnListingSold func(ctx context.Context, productID, message string) error

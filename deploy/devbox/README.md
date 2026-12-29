@@ -441,6 +441,7 @@ server refuses to start with any other value.
   it reads the live market and current cooldowns, then picks the cheapest eligible listing it
   has yet to try. Each replacement must meet the original limits, offer at least the approved
   RAM and thread count, cost at most 10% more per hour and fit the spend cap through hard expiry.
+  The worker checks that it still holds the provisioning lease before every order POST.
   The proposal keeps its quote. The instance records the listing bought and its actual rates.
   The order (`addon[]=primary_ipv4`) and Rescue authorize a temporary ed25519 key that is
   removed from Robot when Create returns. Once the order is ready it names the server after the
@@ -472,9 +473,11 @@ server refuses to start with any other value.
   run out, Create reports the last 412 if there was one, otherwise `ErrSoldOut`.
 - **Account pauses.** Only 412s count. A second within 48 hours without a successful order
   pauses automatic proposals for an hour. Each further 412 doubles the pause up to a day.
-  A person can still propose. A successful order ends the pause. If provisioning fails with
-  a pause pending, it sends one push about the latest pause. A successful replacement clears
-  the pending notification.
+  A person can still propose. The server saves `order_placed_at` with the order ID and uses
+  that time to end earlier pauses. A later `robot_ready` step on resume leaves it unchanged.
+  When provisioning fails, the server checks that its own pause is still current before
+  sending one push. It skips the push if another order cleared the pause, a newer pause
+  superseded it or the pause expired.
 - **Cost and uncertain orders.** Approval reserves the first hour against the monthly limit.
   A confirmed failure before purchase resets `accrued_usd` to zero. A lost response, a 5xx or
   a successful live response without a usable transaction ID stops retries with `ErrMaybeOrdered`.

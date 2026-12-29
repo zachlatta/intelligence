@@ -13,6 +13,185 @@ import (
 	"github.com/zachlatta/intelligence/internal/devbox"
 )
 
+func TestReplacementRequiresCurrentLease(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{http.StatusPreconditionFailed, http.StatusConflict} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			now := testNow
+			box := newFakeBox(t)
+			robot := newFakeRobot(t, box, auctionListings(0.18, 0.19)...)
+			robot.orderErr = map[int]int{900001: status}
+			p := newRobotProvider(t, robot, box)
+			spec := approved(t, p)
+			// A different worker claims the row while we fetch a replacement.
+			robot.with(func() {
+				robot.listMarket = func(r *http.Request) bool {
+					tag, err := f.d.Owner.Exec(r.Context(), `UPDATE devbox_instances
+						SET create_token = gen_random_uuid(), create_lease_until = now() + interval '1 minute'
+						WHERE state = 'provisioning' AND step = 'order'`)
+					if err != nil || tag.RowsAffected() != 1 {
+						t.Errorf("lease takeover: %v, %v", tag, err)
+						return false
+					}
+					return true
+				}
+			})
+			rec, _ := newTestDetector(f, p, &fakePush{}, &now)
+			_, err := rec.Provision(t.Context(), f.accountID, "devbox-test", spec, devbox.ProvisionOpts{})
+			if err == nil || !slices.Equal(robot.orderIDs(), []string{"900001"}) {
+				t.Fatalf("old owner returned %v, orders %v, want only the first POST", err, robot.orderIDs())
+			}
+			var id string
+			if err := f.d.Owner.QueryRow(t.Context(), `SELECT id::text FROM devbox_instances`).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			if b := f.box(id); !b.leased || b.state != "provisioning" || b.orderID != "" || b.lastErr != "" {
+				t.Errorf("old owner changed the claimed box: %+v", b)
+			}
+		})
+	}
+}
+
+func refusePair(ctx context.Context, req devbox.CreateReq) error {
+	for _, id := range []string{"900001", "900002"} {
+		if err := req.OnOrderRefused(ctx, &devbox.OrderRefusedError{ProductID: id, Code: "PRECONDITION_FAILED"}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestPlacementEndsPauseWithoutReadyEvent(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	now := testNow
+	fake := devbox.NewFakeProvider(devbox.ProviderHetznerAuction)
+	rec, det := newTestDetector(f, fake, &fakePush{}, &now)
+	placed := now.Add(2 * time.Minute)
+	fake.SetCreateHook(func(ctx context.Context, req devbox.CreateReq) error {
+		now = now.Add(time.Minute)
+		if err := refusePair(ctx, req); err != nil {
+			return err
+		}
+		now = placed
+		if err := req.OnOrderPlaced(ctx, "order-test", req.Spec); err != nil {
+			return err
+		}
+		// A retried write must keep the original time. No robot_ready event arrives.
+		now = now.Add(time.Minute)
+		return req.OnOrderPlaced(ctx, "order-test", req.Spec)
+	})
+	inst, err := rec.Provision(t.Context(), f.accountID, "devbox-test", fake.DefaultSpec, devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE devbox_instances SET state = 'deleted'`)
+	f.queueForBox(now.Add(-15 * time.Minute))
+	if props, err := det.Detect(t.Context()); err != nil || len(props) != 1 {
+		t.Errorf("Detect after placement = %d proposals, %v, want one", len(props), err)
+	}
+	var got time.Time
+	if err := f.d.Owner.QueryRow(t.Context(), `SELECT order_placed_at FROM devbox_instances WHERE id = $1`, inst.ID).Scan(&got); err != nil || !got.Equal(placed) {
+		t.Errorf("placement time = %v, %v, want %v", got, err, placed)
+	}
+}
+
+func TestResumedOrderDoesNotClearNewerPause(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	now := testNow
+	fake := devbox.NewFakeProvider(devbox.ProviderHetznerAuction)
+	rec, det := newTestDetector(f, fake, &fakePush{}, &now)
+	fake.SetCreateHook(func(ctx context.Context, req devbox.CreateReq) error {
+		if req.Resume.OrderID == "order-test" {
+			req.OnStep(ctx, devbox.StepRobotReady, "resumed")
+			return nil
+		}
+		if err := req.OnOrderPlaced(ctx, "order-test", req.Spec); err != nil {
+			return err
+		}
+		// Shut down before the first best-effort robot_ready event.
+		return devbox.ErrHandover
+	})
+	if _, err := rec.Provision(t.Context(), f.accountID, "devbox-test", fake.DefaultSpec, devbox.ProvisionOpts{}); !errors.Is(err, devbox.ErrHandover) {
+		t.Fatalf("expected handover, got %v", err)
+	}
+	now = now.Add(time.Minute)
+	f.exec(`INSERT INTO devbox_listing_refusals
+		(account_id, provider, product_id, code, refused_at, retry_after, orders_paused_until)
+		VALUES ($1, $2, '900002', 'PRECONDITION_FAILED', $3, $4, $5)`,
+		f.accountID, fake.Name(), now, now.Add(24*time.Hour), now.Add(time.Hour))
+	now = now.Add(time.Minute)
+	if err := rec.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rec.WaitProvisions()
+	if reqs := fake.CreateReqs(); len(reqs) != 2 || reqs[1].Resume.OrderID != "order-test" {
+		t.Fatal("expected the recorded order to resume")
+	}
+	f.exec(`UPDATE devbox_instances SET state = 'deleted'`)
+	f.queueForBox(now.Add(-15 * time.Minute))
+	if props, err := det.Detect(t.Context()); err != nil || len(props) != 0 {
+		t.Errorf("Detect after resume = %d proposals, %v, want the newer pause to hold", len(props), err)
+	}
+}
+
+func TestFailedOrderOnlyNotifiesForCurrentPause(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []string{"placed", "superseded", "expired"} {
+		t.Run(outcome, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			now := testNow
+			push := &fakePush{}
+			fake := devbox.NewFakeProvider(devbox.ProviderHetznerAuction)
+			rec, _ := newTestDetector(f, fake, push, &now)
+			rec.MaxActiveBoxes = 2
+			fake.SetCreateHook(func(ctx context.Context, req devbox.CreateReq) error {
+				if req.HostName == "devbox-b" {
+					if outcome == "placed" {
+						return req.OnOrderPlaced(ctx, "order-b", req.Spec)
+					}
+					return refusal("900003")
+				}
+				if err := refusePair(ctx, req); err != nil {
+					return err
+				}
+				if outcome == "expired" {
+					now = now.Add(time.Hour)
+				} else {
+					// Finish B while A still holds its pending notice.
+					now = now.Add(time.Minute)
+					_, err := rec.Provision(ctx, f.accountID, "devbox-b", fake.DefaultSpec, devbox.ProvisionOpts{})
+					var refused *devbox.OrderRefusedError
+					if outcome == "placed" && err != nil || outcome == "superseded" && !errors.As(err, &refused) {
+						t.Fatalf("box B: %v", err)
+					}
+				}
+				return devbox.ErrSoldOut
+			})
+			if _, err := rec.Provision(t.Context(), f.accountID, "devbox-a", fake.DefaultSpec, devbox.ProvisionOpts{}); !errors.Is(err, devbox.ErrSoldOut) {
+				t.Fatalf("box A: %v", err)
+			}
+			var notices []string
+			for _, p := range push.records() {
+				if p.Msg.Title == "Hetzner refuses devbox orders" {
+					notices = append(notices, p.Msg.Body)
+				}
+			}
+			if outcome == "superseded" {
+				if len(notices) != 1 || !strings.Contains(notices[0], "2 h") {
+					t.Errorf("want only B's pause notification, got %v", notices)
+				}
+			} else if len(notices) != 0 {
+				t.Errorf("stale pause notifications: %v", notices)
+			}
+		})
+	}
+}
+
 func TestUnidentifiedAcceptedOrderStopsAtRestart(t *testing.T) {
 	t.Parallel()
 	for name, body := range map[string]string{
