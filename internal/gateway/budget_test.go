@@ -211,12 +211,16 @@ func TestInterceptRefusesARunOverItsBudget(t *testing.T) {
 	g := ih.verifier.grants[ih.token]
 	g.CapTokens = 1000
 	ih.refusal.regrant(g)
+	act := &RunActivity{}
+	ih.proxy.Activity, ih.intercep.Proxy.Activity = act, act
 	c := ih.agyClient(t, ih.ca.pool)
 
 	budgets.set(g.CredentialID, 999)
 	if resp, b := do(t, c, "POST", "https://aicode.googleapis.com/v1alpha:fetchConfig", ih.token, strings.NewReader(`{}`)); resp.StatusCode != 200 {
 		t.Fatalf("under the cap: %d %s", resp.StatusCode, b)
 	}
+	eventually(t, "the served call's activity", func() bool { rows := act.peek(); return len(rows) == 1 && rows[0].InFlight == 0 })
+	act.take()
 	budgets.set(g.CredentialID, 1000)
 	resp, b := do(t, c, "POST", "https://aicode.googleapis.com/v1alpha:fetchConfig", ih.token, strings.NewReader(`{}`))
 	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(b), "intelligence_budget_exceeded") {
@@ -230,6 +234,10 @@ func TestInterceptRefusesARunOverItsBudget(t *testing.T) {
 		t.Errorf("exceeded signalled %+v", budgets.exceeded)
 	}
 	budgets.mu.Unlock()
+	// Nor is the refused call activity of the run, though its bytes went through a tunnel.
+	if rows := act.peek(); len(rows) != 0 {
+		t.Errorf("a call refused over the cap is the run's activity: %+v", rows)
+	}
 }
 
 // A hard revoke cuts a secret route's stream in flight (a git fetch, a PDW call) too, and its

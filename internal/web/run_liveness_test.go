@@ -173,6 +173,12 @@ func TestContainerWatchdogUsesGatewayAndCPULiveness(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	refusedCalls := func(t *testing.T, l *livenessRun, i int) {
+		if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO gateway_requests (account_id, run_id, host, provider, status, error_type, started_at, duration_ms)
+			SELECT account_id, id, 'host-1', 'anthropic', 403, 'intelligence_budget_exceeded', $2, 5 FROM workflow_runs WHERE id = $1`, l.id, f.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	gatewayDown := func(t *testing.T, l *livenessRun, i int) {
 		if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO gateway_heartbeats (instance, started_at, last_seen_at) VALUES ('gw-1', $1, $1)
 			ON CONFLICT (instance) DO NOTHING`, f.clock.Now().Add(-time.Hour)); err != nil {
@@ -192,6 +198,8 @@ func TestContainerWatchdogUsesGatewayAndCPULiveness(t *testing.T) {
 		{"idle run", cpu(100_000), 13, "idle", "no gateway call", 2},
 		{"long stream", both(cpu(1000), stream), 0, "streaming", "", 0},
 		{"gateway calls", both(cpu(1000), calls), 0, "calling", "", 1}, // its first call comes at minute 5: one nudge before it
+		{"only calls refused over the cap", both(cpu(1000), refusedCalls), 13, "idle", "no gateway call", 2},
+		{"calls beside refused ones", both(cpu(1000), calls, refusedCalls), 0, "calling", "", 1},
 		{"dead container", func(t *testing.T, l *livenessRun, i int) { l.sample(t, 0, false, http.StatusOK) }, 13, "container_down", "not running", 0},
 		{"no samples", func(*testing.T, *livenessRun, int) {}, 0, "no_signal", "", 0},
 		{"gateway down", gatewayDown, 0, "gateway_down", "", 0},

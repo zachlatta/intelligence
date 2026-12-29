@@ -550,11 +550,18 @@ func (p *ConnectProxy) open(ctx context.Context, pc *proxyConn, t *Tunnel, clien
 	if key.SNI == "" {
 		key.SNI = t.TargetHost
 	}
+	// An intercepted tunnel's bytes are requests, which count themselves (Proxy.serveGranted and their
+	// records): one refused over the run's token cap must not count.
+	touch := func() {
+		if local == nil {
+			p.Activity.Touch(key.AccountID, key.RunID)
+		}
+	}
 	var sentUp, sentDown atomic.Int64
 	count := func(n *atomic.Int64, up bool) func(int) {
 		return func(b int) {
 			n.Add(int64(b))
-			p.Activity.Touch(key.AccountID, key.RunID)
+			touch()
 			if p.Egress != nil {
 				if up {
 					p.Egress.Add(key, int64(b), 0, 0)
@@ -567,7 +574,7 @@ func (p *ConnectProxy) open(ctx context.Context, pc *proxyConn, t *Tunnel, clien
 	if p.Egress != nil {
 		p.Egress.Add(key, 0, 0, 1)
 	}
-	p.Activity.Touch(key.AccountID, key.RunID)
+	touch()
 	clientConn := &meteredConn{conn: pc.conn, r: io.MultiReader(bytes.NewReader(clientPrefix), client), pc: pc, onRead: count(&sentUp, true)}
 	start := time.Now()
 	if local != nil {

@@ -59,10 +59,26 @@ func (b *Budgets) Used(ctx context.Context, g gatewayauth.Grant) (int64, error) 
 	return n, err
 }
 
-// Exceeded signals once per scope and cap: it stamps the token's cap_exceeded_at, records a
-// gateway_budget_events row (one per run and cap, or per token without a run), and moves a V2 run
-// that is starting or running to waiting_budget (action waiting_budget); anything else is an alert.
-// The server pushes each new row (gatewaybudget). Later refusals change nothing.
+// runBudgetSQL is what a refusal over the cap finds of the token's run ($1; $2 the token, $3 its cap,
+// $4 the run's use, $5 now): whether it is a V2 run, whether it is starting or running, whether the
+// run and cap have their event, and whether the run can go on: a token of it no older than the
+// refused one is live, may call a provider and has room (its own row counts: a cap raised in place).
+const runBudgetSQL = `SELECT r.runtime = 'container', r.status IN ('starting', 'running'),
+		EXISTS (SELECT 1 FROM gateway_budget_events e WHERE e.run_id = r.id AND e.cap_tokens = $3),
+		EXISTS (SELECT 1 FROM derived_credentials d JOIN run_credentials c ON c.id = d.run_credential_id
+			WHERE c.run_id = r.id AND d.kind = 'gateway' AND d.providers <> '{}'
+				AND d.minted_at >= (SELECT minted_at FROM derived_credentials WHERE id = $2::uuid)
+				AND d.revoked_at IS NULL AND (d.expires_at IS NULL OR d.expires_at > $5)
+				AND (d.cap_tokens IS NULL OR d.cap_tokens > $4))
+	FROM workflow_runs r WHERE r.id = $1::uuid`
+
+// Exceeded signals a refusal over the cap. It stamps the token's cap_exceeded_at and records a
+// gateway_budget_events row (one per run and cap, or per token without a run), which the server
+// pushes (gatewaybudget): action waiting_budget for a V2 run, alert for anything else. Every refusal
+// that finds a V2 run starting or running moves it to waiting_budget, also when its event is there
+// already (the run went over while parked, say), without a second push. A V2 run with a newer token
+// that has room is not over its budget: a late call on the old one changes nothing. Neither does a
+// refusal with nothing left to signal, which takes no lock on the run.
 func (b *Budgets) Exceeded(ctx context.Context, g gatewayauth.Grant, provider string, used int64) {
 	now := b.now()
 	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
@@ -70,15 +86,31 @@ func (b *Budgets) Exceeded(ctx context.Context, g gatewayauth.Grant, provider st
 			g.CredentialID, now); err != nil {
 			return err
 		}
-		action, status := "alert", ""
+		action, park := "alert", false
 		if g.RunID != "" {
-			var runtime string
-			err := tx.QueryRow(ctx, `SELECT runtime, status FROM workflow_runs WHERE id = $1::uuid FOR UPDATE`, g.RunID).Scan(&runtime, &status)
-			if err != nil {
+			// Looked at first, then again with the run locked if there is something to do.
+			for _, lock := range []string{"", " FOR UPDATE OF r"} {
+				var v2, live, signalled, room bool
+				if err := tx.QueryRow(ctx, runBudgetSQL+lock, g.RunID, g.CredentialID, g.CapTokens, used, now).
+					Scan(&v2, &live, &signalled, &room); err != nil {
+					return err
+				}
+				park = v2 && live && !room
+				if v2 && room || signalled && !park {
+					return nil
+				}
+				if v2 {
+					action = "waiting_budget"
+				}
+			}
+		}
+		if park {
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = 'waiting_budget', updated_at = $2 WHERE id = $1::uuid`,
+				g.RunID, now); err != nil {
 				return err
 			}
-			if runtime == "container" {
-				action = "waiting_budget"
+			if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(g.RunID)); err != nil {
+				return err
 			}
 		}
 		var id int64
@@ -88,19 +120,10 @@ func (b *Budgets) Exceeded(ctx context.Context, g gatewayauth.Grant, provider st
 			ON CONFLICT DO NOTHING RETURNING id`,
 			g.AccountID, g.CredentialID, g.RunID, g.Host, provider, action, used, g.CapTokens, now).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil // signalled already
+			return nil // recorded and pushed already
 		}
 		if err != nil {
 			return err
-		}
-		if action == "waiting_budget" && (status == "starting" || status == "running") {
-			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = 'waiting_budget', updated_at = $2 WHERE id = $1::uuid`,
-				g.RunID, now); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(g.RunID)); err != nil {
-				return err
-			}
 		}
 		_, err = tx.Exec(ctx, `SELECT pg_notify($1, $2)`, BudgetChannel, strconv.FormatInt(id, 10))
 		return err

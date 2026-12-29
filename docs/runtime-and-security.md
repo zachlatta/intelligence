@@ -174,9 +174,12 @@ runtime is refused, and only the routes below write them.
   workflow's succeeded runs (`workflow_token_baselines`, once it has three), so a workflow's history
   raises the default and never lowers it; `cap_source` says which. Use
   against the cap reads from `gateway_token_budgets` and `run_gateway_budgets`. Over the cap, the
-  gateway refuses (below) and signals once per scope and cap: a V2 run that is starting or running
-  goes to `waiting_budget`, anything else is an alert, each as a `gateway_budget_events` row, and
-  the server sends one push for it (`internal/gatewaybudget`).
+  gateway refuses (below) and signals once per scope and cap, with one `gateway_budget_events` row
+  and one push from the server (`internal/gatewaybudget`): `waiting_budget` for a V2 run, an alert
+  for anything else. Any refusal that finds a V2 run starting or running moves it to
+  `waiting_budget`, without another push, so a run that went over while parked for a sign-off says so
+  at its first call after the approval. A run with a newer live token that has room goes on: a late
+  call on the old token is refused and changes nothing.
 - **Kill switch.** `POST /api/workflow-runs/{id}/gateway/revoke` (signed-in browser session only)
   revokes every live gateway token of the run: the gateway refuses the run's new requests within
   a second or so (by the same `NOTIFY`), and no new gateway token is minted for the run after it
@@ -948,8 +951,9 @@ each CLI behaves behind it.
   before a gateway has ever beaten.
 - **Run activity.** Each gateway process also counts every V2 run's requests in flight (provider
   streams, WebSocket sessions, secret-route calls) and the last time the run started or finished
-  one or moved bytes through a CONNECT tunnel, and writes `gateway_run_activity` every 30 seconds
-  (`RunActivity`): the stall watchdog's gateway signal (Run container liveness (V2)).
+  one or moved bytes through a CONNECT tunnel (an intercepted one counts by its requests), and writes
+  `gateway_run_activity` every 30 seconds (`RunActivity`): the stall watchdog's gateway signal (Run
+  container liveness (V2)). Calls refused over the token cap are left out.
 - **WebSockets, off by default.** With `-websockets` (`INTELLIGENCE_GATEWAY_WEBSOCKETS=true`) the
   gateway relays Codex's Responses over WebSocket: only `GET /backend-api/codex/responses` with an
   Upgrade (what the built-in ChatGPT provider, or a custom one with `supports_websockets = true`,
@@ -986,9 +990,9 @@ each CLI behaves behind it.
   `intelligence_gateway_unavailable`, `intelligence_upstream_unreachable`).
 - **Token caps and revocation.** A request whose token's scope (its run, or the token itself) has
   used its `cap_tokens` (Run credentials, above), as recorded in `gateway_requests`, is refused
-  with 403 `intelligence_budget_exceeded` before any login is touched, and signalled (the run goes
-  to `waiting_budget`, or an alert). The request that crosses the cap is not cut, so a scope can
-  end a turn over it. If the use cannot be read, the request is refused with 503. A revoked token
+  with 403 `intelligence_budget_exceeded` before any login is touched, and signalled (a starting or
+  running V2 run goes to `waiting_budget`, or an alert). The request that crosses the cap is not
+  cut, so a scope can end a turn over it. If the use cannot be read, the request is refused with 503. A revoked token
   is refused as soon as the revocation's `NOTIFY` arrives; a hard revoke (`cut:<id>`) also cuts
   that token's requests in flight, recorded with `error_type` `revoked`.
 - **Credentials.** Every client credential and forwarding header (`Authorization`, `x-api-key`,
@@ -2475,7 +2479,8 @@ without a word is working; one that makes no call and burns no CPU is idle.
   its samples afresh. It answers `{"run_id", "cpu_rate", "busy"}`.
 - **Gateway.** `gateway_run_activity` (Agent API gateway (V2), Run activity): a run's requests in
   flight count only while their row is under 2 minutes old; its last request is the newer of that
-  row's and its newest `gateway_requests` row's end.
+  row's and the end of its newest `gateway_requests` row that was not refused over the token cap
+  (`intelligence_budget_exceeded`): a run that only makes such calls is idle.
 - **State.** `run_liveness_at(run, at)` adds them up, and the view `run_liveness` shows it now for
   every container run (`in_flight`, `last_request_at`, `cpu_rate`, `cpu_busy_at`, `cpu_sampled_at`,
   `container_running`, `phase`, `gateway_up`, `state`, and the watchdog's last reading). `state`

@@ -330,7 +330,6 @@ func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provi
 	defer cancel(nil)
 	r = r.WithContext(ctx)
 	defer p.flights.track(grant.CredentialID, cancel)()
-	defer p.Activity.Begin(grant.AccountID, grant.RunID)()
 
 	rec := Record{AccountID: grant.AccountID, RunID: grant.RunID, BotID: grant.BotID, BotTurnID: grant.BotTurnID,
 		RoutineID: grant.RoutineID, CredentialID: grant.CredentialID, Host: host,
@@ -383,6 +382,9 @@ func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provi
 			return
 		}
 	}
+	// Only from here: a call refused over the cap is no life of the run (run_liveness_at). The other
+	// refusals above count by their records.
+	defer p.Activity.Begin(grant.AccountID, grant.RunID)()
 	if p.Router != nil && ws {
 		session = p.serveRoutedWebSocket(w, r, prov, rest, grant, &rec, start)
 		return
