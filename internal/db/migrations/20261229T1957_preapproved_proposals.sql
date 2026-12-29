@@ -1,3 +1,4 @@
+-- deploy: overlap (every action, row and view column the old server uses stays valid: the action lists only grow, the views only gain columns at the end, and the new checks bind only new actions and a new column whose default passes)
 -- A proposal that a grant of the owner's covers is applied as it is filed (docs/workflows.md).
 -- Applying an agent's own proposals is a permission of its own: a token approved for proposal-approve,
 -- which never takes a proposal its own agent filed, does not gain it.
