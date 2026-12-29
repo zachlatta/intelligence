@@ -2242,8 +2242,8 @@ grants, across turns, with no token to keep:
   waits for, as its page does. The session must cover the run it launches, and all its checks are made at
   launch, its launch repositories included; a run that waits then starts as a queued one does, also
   when the session has ended since. It waits for at most 50 runs of the bot's own
-  account: a V1 (`paseo`) bot, which can read them all (Reading runs, below), may name any; a V2 (`container`) bot,
-  which cannot, only runs it owns or its live session's scope covers (`KnownRuns`). Any other run answers as one
+  account. A V1 (`paseo`) bot may name any of them. A V2 (`container`) bot may name only runs
+  it owns or its live session's scope covers (`KnownRuns`). Any other run answers as one
   that does not exist (404), and counts for no prefix. Refused with 409, and no run made: a launch
   after a run that already failed or was canceled, under `on_success`; one after a run that is itself
   `dependency_blocked`, under either condition, since that one ends only when someone starts or cancels it; and an
