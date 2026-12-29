@@ -11,7 +11,7 @@ type botGoalCLIArgs struct {
 	sub, botFlag, turn                        string
 	goalID, objective, title, criteria        string
 	decision, progress, reason, status, check string
-	thread                                    string
+	thread, waitsFor                          string
 	maxRounds, stallLimit                     int
 	madeProgress, preempt, inContainer        bool
 	pos                                       []string
@@ -19,11 +19,22 @@ type botGoalCLIArgs struct {
 	getenv                                    func(string) string
 	readText                                  func(flagName, raw string) (string, error)
 	withKey                                   func(action string, body any) int
+	pause                                     func(body any) int
 	withToken                                 func(method, path string, body any) int
 	usage                                     func(err error) int
 }
 
+// What a pause that woke the bot that gave the goal says after its answer.
+const (
+	giverWokenNote     = "The bot that gave you this goal was woken. When a goal only waits and needs nothing from anyone, name what it waits for: --waits-for run:<id>|routine:<id>|time:<RFC 3339>."
+	giverAskedNote     = "The bot that gave you this goal was woken, as the reason says more than a wait: that you are stuck, ask something or need a person."
+	resumesNothingNote = "--waits-for resumes nothing by itself: have a routine of yours, or the turn that the end of your own run wakes, run intelligence bot goal resume."
+)
+
 func runBotGoalCLI(c agentTokenClient, a botGoalCLIArgs) int {
+	if a.visited["waits-for"] && a.sub != "pause" {
+		return a.usage(errors.New("--waits-for goes with goal pause"))
+	}
 	targetBot := strings.TrimSpace(a.botFlag)
 	useTurn := targetBot == "" && (a.inContainer || strings.TrimSpace(a.turn) != "" || currentBotTurn(a.getenv) != "")
 	if a.sub == "checkpoint" {
@@ -41,6 +52,9 @@ func runBotGoalCLI(c agentTokenClient, a botGoalCLIArgs) int {
 	}
 	if !botRefRe.MatchString(targetBot) {
 		return a.usage(errors.New("goal outside a turn needs --bot <slug|id>"))
+	}
+	if a.visited["waits-for"] {
+		return a.usage(errors.New("--waits-for is for the bot that works on the goal, in its turn: it goes without --bot"))
 	}
 	return runBotGoalHostCLI(c, a, targetBot, goalRef())
 }
@@ -119,6 +133,15 @@ func runBotGoalTurnCLI(a botGoalCLIArgs, id string) int {
 		}
 		if a.sub == "resume" && a.preempt {
 			req["preempt"] = true
+		}
+		if a.sub == "pause" {
+			if a.visited["waits-for"] {
+				if strings.TrimSpace(a.waitsFor) == "" {
+					return a.usage(errors.New("--waits-for is run:<id>, routine:<id> or time:<RFC 3339>"))
+				}
+				req["waitsFor"] = a.waitsFor
+			}
+			return a.pause(req)
 		}
 		return a.withKey("/goals", req)
 	}

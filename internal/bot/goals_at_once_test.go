@@ -539,7 +539,7 @@ func TestNoGoalIsTakenForAnother(t *testing.T) {
 			t.Errorf("round of %s checkpointed %s (%v)", g[i].Title, got.Title, err)
 		}
 	}
-	if got, err := f.s.HostPauseGoal(f.ctx, f.ann, "host-1", rounds[0], "", "enough"); err != nil || got.ID != g[0].ID {
+	if got, err := f.s.HostPauseGoal(f.ctx, f.ann, "host-1", rounds[0], "", "", "enough"); err != nil || got.ID != g[0].ID {
 		t.Errorf("A's round paused %s (%v)", got.Title, err)
 	}
 
@@ -788,7 +788,7 @@ func TestTheBotIsLockedBeforeItsGoals(t *testing.T) {
 			return f.e.settleTurn(f.ctx, f.ann, chat)
 		},
 		"a turn pauses": func(f *engineFixture, chat, goal string) error {
-			_, err := f.s.HostPauseGoal(f.ctx, f.ann, "host-1", chat, goal, "enough")
+			_, err := f.s.HostPauseGoal(f.ctx, f.ann, "host-1", chat, goal, "", "enough")
 			return err
 		},
 		"a turn cancels": func(f *engineFixture, chat, goal string) error {

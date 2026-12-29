@@ -524,7 +524,8 @@ it with **Only you and the bot in the main chat** in the bot's settings, `PUT /a
   one message when they end close together: once quiet for 15 seconds, at most a minute after the first). While the
   request is open, a bot without `owner_main` hears it the same way. What else its runs need it for is below, *Runs wake their bot*.
 - *Nothing asked for ends without a word.* A goal the owner gave or asked for tells them, or the bot that
-  handed it over, when it finishes, each time it pauses and when its bot stops it. When all the work on something they
+  handed it over, when it finishes, each time it pauses and when its bot stops it. (A bot that handed it over is not
+  woken for a pause that names what the goal waits for (`--waits-for`): *A goal that waits*, under Goals, below.) When all the work on something they
   asked for is over, with no turn, goal, run or ask of it open, and 10 minutes later no post has told them,
   it depends on the last turn (`tellSilentEnds`). When the bot they asked had it and kept quiet on purpose
   (`intelligence bot quiet --summary <why>`, or `NO_REPLY`), that is its decision: nothing is posted, and the
@@ -728,6 +729,43 @@ containers and model groups:
   - *Deploying it and going back.* The first pass of the new server starts goals that already wait behind a
     running one, up to the limit; nothing else about them changes. An older server works on this schema, starts
     no second goal and goes on with two that run. To have one at a time again without a deploy, set `maxGoals` to 1.
+- **A goal that waits** (`internal/bot/goal_waits.go`, `goal_waits_for.go`). A bot that pauses a goal another bot gave
+  it, and names what the goal waits for, does not wake that bot (the giver): `intelligence bot goal pause <id>
+  --waits-for run:<id>|routine:<id>|time:<RFC 3339>`, or `"waitsFor"` with `"op": "pause"` on `POST
+  /api/bot-turns/{id}/goals`. The giver's next turn, of any kind but a reflection or an isolated one, has the notice
+  at its end: what the goal waits for, the reason, and what became of it since.
+  - *It must be there.* One of: a run of the account that has not ended or stalled, an active routine of the bot's own
+    (either by its id or the first 8 digits or more), or a time to come, with its zone and at most 31 days off (a
+    later one is most likely a slip, and would leave the goal asleep). Anything else is refused (400 or 409) with what
+    to do instead, and the goal goes on: for a run that has just ended, to look at its result. The pause's event keeps
+    it (`bot_goal_events.decision`, `waits_for run <id>`). It resumes nothing: a routine of the bot's has to run `goal
+    resume`, or the turn that the run's end wakes. A run's end wakes the bot that owns it, or that started it for
+    something the owner asked (*Runs wake their bot*); the end of anyone else's run wakes nobody here.
+  - *Any other pause wakes the giver*, as before: one without it, whatever its `--reason` says, and one by
+    Intelligence itself (`stalled`, `max_rounds_reached`, a failed turn). So does one with it whose reason also has a
+    word that says that the bot is stuck, asks something, or needs input, a decision, an approval or a person
+    (`reasonAsksMore`, a short list of words; a name alone is not one). The answer then has `giverWoken`, and the
+    command says so and how to avoid it. A round of such a goal, an audit too, has one line on the option
+    (`pauseToWait`), in the turn's own text. The end of a goal always wakes the giver. What a goal asks
+    (`needs_input`) is a post to the owner, and never woke it.
+  - *Who pauses it otherwise* tells whom it always did: the owner, on the page, with `/goal pause` or by dismissing
+    its question, a token (`--bot`), and a goal that makes room for another. A host client from before the option
+    pauses as before it.
+  - *A goal the owner gave to the bot that works on it* tells them of each pause, as ever. One that they asked another
+    bot for is told to that bot, so of a wait they hear when that bot does.
+  - *Nothing is lost.* The notice is kept on the goal (`bot_goals.giver_notice_event`, the pause it is of,
+    `giver_notice_since`, `giver_notice_told`). A turn that fails or is canceled has told nobody. One pause wakes the
+    giver once at most (`tellGiverNotices`): after a day in which it had no turn to be told in, or, told or not, 2
+    hours after what the goal waited for is over (the time has passed, the run has ended or stalled, the routine is
+    not active any more and no turn of it is on its way) when nobody has resumed it. The 2 hours are for a routine
+    that looks every hour, or the turn that a run's end wakes. While the wait holds, a giver that was told is left
+    alone, for weeks if need be. A second wait replaces the first and keeps its day; newer word that wakes the giver
+    (the end, a pause of another kind) drops it. A goal that has gone on wakes nobody for a wait that is over, also
+    when it is paused again for something else: the next turn's line says so. A paused giver is told once it is active
+    again.
+  - *What the owner asked does not end with it.* A goal that only waits counts as work that is open (`tellSilentEnds`,
+    The main chat, above) until the giver is woken for it as above; that turn then brings the owner word, as for any
+    pause.
 - **Checkpoints, mandatory self-audit and safety rails.** Each goal round runs as a `kind='goal'`
   turn (reusing the thread's warm session) and checkpoints via `intelligence bot goal checkpoint
   --id <id> --decision continue|needs_input|audit|complete --progress "..."`. Claiming `complete`

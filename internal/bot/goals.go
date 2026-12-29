@@ -783,6 +783,11 @@ func resolveDefaultGoalForActionTx(ctx context.Context, tx pgx.Tx, account int64
 }
 
 func pauseGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, idOrPrefix, reason, actorName string, now time.Time) (Goal, error) {
+	return pauseGoalForTx(ctx, tx, account, botID, thread, idOrPrefix, "", reason, actorName, now)
+}
+
+// pauseGoalForTx is pauseGoalTx of a goal that waits for waitsFor (waitsForTx), unless that is "".
+func pauseGoalForTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, idOrPrefix, waitsFor, reason, actorName string, now time.Time) (Goal, error) {
 	if err := lockBot(ctx, tx, botID); err != nil { // before its goals, as whoever starts one does
 		return Goal{}, err
 	}
@@ -804,14 +809,18 @@ func pauseGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, i
 	if err := cancelQueuedGoalTurnsTx(ctx, tx, g.ID, actorName, now); err != nil {
 		return Goal{}, err
 	}
-	reason = cmp.Or(strings.TrimSpace(reason), "paused")
+	decision := ""
+	if reason = strings.TrimSpace(reason); waitsFor != "" {
+		decision, reason = waitsForPrefix+waitsFor, cmp.Or(reason, "waits for "+waitsFor)
+	}
+	reason = cmp.Or(reason, "paused")
 	out, err := scanGoal(tx.QueryRow(ctx, `UPDATE bot_goals
 		SET status = 'paused', pause_reason = $2, next_round_after = NULL, updated_at = $3
 		WHERE id = $1::uuid RETURNING `+goalColumns, g.ID, clipText(reason, 500), now))
 	if err != nil {
 		return Goal{}, err
 	}
-	if err := insertGoalEventTx(ctx, tx, account, g.ID, botID, "", g.RoundCount, "paused", "", true, reason, "Paused: "+reason, now); err != nil {
+	if err := insertGoalEventTx(ctx, tx, account, g.ID, botID, "", g.RoundCount, "paused", decision, true, reason, "Paused: "+reason, now); err != nil {
 		return Goal{}, err
 	}
 	return out, publish(ctx, tx, account, botID)
@@ -1017,22 +1026,35 @@ func (s *Store) HostUpdateGoal(ctx context.Context, account int64, host, turnID,
 	return out, err
 }
 
-// HostPauseGoal pauses a goal of the bot whose turn host is running.
-func (s *Store) HostPauseGoal(ctx context.Context, account int64, host, turnID, idOrPrefix, reason string) (Goal, error) {
-	var out Goal
+// PausedGoal is a goal its bot paused, and whether that woke the bot that gave it.
+type PausedGoal struct {
+	Goal
+	GiverWoken bool `json:"giverWoken,omitempty"`
+}
+
+// HostPauseGoal pauses a goal of the bot whose turn host is running. waitsFor is the run, routine or time it waits for, if that is
+// all there is to say (goal_waits_for.go).
+func (s *Store) HostPauseGoal(ctx context.Context, account int64, host, turnID, idOrPrefix, waitsFor, reason string) (PausedGoal, error) {
+	var out PausedGoal
 	var p *pending
 	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
-		var err error
-		if out, err = pauseGoalTx(ctx, tx, account, t.BotID, t.ThreadID, cmp.Or(strings.TrimSpace(idOrPrefix), roundOf(*t)), reason, "turn:"+t.ID, now); err != nil {
+		waits, err := waitsForTx(ctx, tx, account, t.BotID, waitsFor, now)
+		if err != nil {
 			return err
 		}
-		p, err = stoppedItselfTx(ctx, tx, account, *t, out, goalPaused, reason, now)
+		if out.Goal, err = pauseGoalForTx(ctx, tx, account, t.BotID, t.ThreadID, cmp.Or(strings.TrimSpace(idOrPrefix), roundOf(*t)), waits, reason, "turn:"+t.ID, now); err != nil {
+			return err
+		}
+		var told string
+		told, p, err = stoppedItselfTx(ctx, tx, account, *t, out.Goal, goalPaused, waits, reason, now)
+		out.GiverWoken = told == toldBot
 		return err
 	})
-	if err == nil {
-		s.sendPushes(ctx, addPending(nil, p))
+	if err != nil {
+		return PausedGoal{}, err
 	}
-	return out, err
+	s.sendPushes(ctx, addPending(nil, p))
+	return out, nil
 }
 
 // HostResumeGoal resumes a goal of the bot whose turn host is running.
@@ -1055,7 +1077,7 @@ func (s *Store) HostCancelGoal(ctx context.Context, account int64, host, turnID,
 		if out, err = cancelGoalTx(ctx, tx, account, t.BotID, t.ThreadID, cmp.Or(strings.TrimSpace(idOrPrefix), roundOf(*t)), reason, "turn:"+t.ID, now); err != nil {
 			return err
 		}
-		p, err = stoppedItselfTx(ctx, tx, account, *t, out, goalCanceled, reason, now)
+		_, p, err = stoppedItselfTx(ctx, tx, account, *t, out, goalCanceled, "", reason, now)
 		return err
 	})
 	if err == nil {

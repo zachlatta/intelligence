@@ -3,8 +3,10 @@ package web
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/bot"
 )
@@ -153,6 +155,26 @@ func TestBotGoalsAPIAndTurnRoutesAndRLS(t *testing.T) {
 		hostJSON(key1))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Checked first half") {
 		t.Fatalf("turn checkpoint = %d %s", rec.Code, rec.Body)
+	}
+	// A pause names what the goal waits for; what is not there is refused, and the goal goes on.
+	post := func(body string) *httptest.ResponseRecorder {
+		return call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn.ID+"/goals", body, hostJSON(key1))
+	}
+	for waitsFor, want := range map[string]int{"run:0badcafe": http.StatusConflict, "Chief": http.StatusBadRequest, "time:2020-01-02T03:04:05Z": http.StatusConflict} {
+		if rec := post(`{"op":"pause","id":"` + g.ID + `","waitsFor":"` + waitsFor + `"}`); rec.Code != want || !strings.Contains(rec.Body.String(), "The goal is not paused") {
+			t.Errorf("pause for %s = %d %s, want %d", waitsFor, rec.Code, rec.Body, want)
+		}
+	}
+	rec = post(`{"op":"pause","id":"` + g.ID + `","waitsFor":"time:` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"paused"`) || strings.Contains(rec.Body.String(), "giverWoken") {
+		t.Errorf("pause for a time = %d %s", rec.Code, rec.Body)
+	}
+	if rec := post(`{"op":"resume","id":"` + g.ID + `"}`); rec.Code != http.StatusOK {
+		t.Errorf("resume = %d %s", rec.Code, rec.Body)
+	}
+	// as a client that knows no waitsFor sends it
+	if rec := post(`{"op":"pause","id":"` + g.ID + `","reason":"Waiting"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"pauseReason":"Waiting"`) {
+		t.Errorf("pause = %d %s", rec.Code, rec.Body)
 	}
 	// Delegate asGoal=true creates a tracked goal on ops.
 	rec = call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn.ID+"/delegate",

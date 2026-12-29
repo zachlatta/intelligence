@@ -166,7 +166,13 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
   intelligence bot goal show <id-or-prefix> [--bot <slug>]
   intelligence bot goal create [--bot <slug>] --objective <text>|@<file>|- [--title <t>] [--criteria <c>] [--max-rounds <n>] [--stall-limit <n>]
   intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <text> [--made-progress=true|false] [--reason <text>] [--criteria <text>] [--check <id>]
-  intelligence bot goal pause|resume|cancel <id-or-prefix> [--bot <slug>] [--reason <text>]
+  intelligence bot goal resume|cancel <id-or-prefix> [--bot <slug>] [--reason <text>]
+  intelligence bot goal pause <id-or-prefix> [--bot <slug>] [--reason <text>] [--waits-for run:<id>|routine:<id>|time:<RFC 3339>]
+      In a turn, --waits-for names the one thing the goal waits for: a run that goes on, an active routine of yours, or a time
+      to come. Use it only when nothing is needed from anyone: the bot that gave you the goal is then not woken, unless
+      --reason says that you are stuck, ask something or need a person. It resumes nothing by itself: have a routine of
+      yours, or the turn that the end of your own run wakes, resume the goal. Without it that bot is woken. One that is not
+      there is refused, and the goal goes on.
   intelligence bot request done|drop [--turn <id>] --id <message number> --why <text>|@<file>|-      (close a request of the owner's)
   intelligence bot quiet --turn <id> [--summary <text>]
   intelligence bot check --turn <id> --ask <title, topic or goal id> [--request <id>[,<id>...]] [--queue <host/owner/name> --mode off|shadow|land]
@@ -446,7 +452,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	madeProgress := fs.Bool("made-progress", true, "")
 	asGoal := fs.Bool("as-goal", false, "")
 	ack := fs.Bool("ack", false, "")
-	later := str("later")
+	later, waitsFor := str("later"), str("waits-for")
 	preempt := fs.Bool("preempt", false, "")
 	separateJob := fs.Bool("separate-job", false, "")
 	jsonOut := fs.Bool("json", false, "")
@@ -1102,9 +1108,33 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			botFlag: *botFlag, turn: *turn, getenv: getenv,
 			goalID: *goalIDFlag, objective: *objective, title: *title, criteria: *criteria,
 			decision: *decision, progress: *progress, reason: *reason, status: *routineStatus, check: *check,
-			thread: *thread, maxRounds: *maxRounds, stallLimit: *stallLimit,
+			thread: *thread, waitsFor: *waitsFor, maxRounds: *maxRounds, stallLimit: *stallLimit,
 			madeProgress: *madeProgress, preempt: *preempt,
 			readText: readText, withKey: withKey, withToken: withToken, usage: usage,
+			pause: func(body any) int {
+				p, err := turnPath("/goals")
+				if err != nil {
+					return usage(err)
+				}
+				answer := c.do(http.MethodPost, p, "", body)
+				code := c.printJSON(answer)
+				var paused struct {
+					GiverWoken bool `json:"giverWoken"`
+				}
+				if code != 0 || json.Unmarshal(answer.body, &paused) != nil {
+					return code
+				}
+				switch {
+				case paused.GiverWoken && visited["waits-for"]:
+					fmt.Fprintln(stderr, giverAskedNote)
+				case paused.GiverWoken:
+					fmt.Fprintln(stderr, giverWokenNote)
+				}
+				if visited["waits-for"] {
+					fmt.Fprintln(stderr, resumesNothingNote)
+				}
+				return code
+			},
 		})
 	case "request":
 		return runBotRequestCLI(sub, pos, *goalIDFlag, *why, readText, withKey, usage)

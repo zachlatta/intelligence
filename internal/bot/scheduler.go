@@ -178,6 +178,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 		e.queueReflections(ctx),
 		e.stopElsewhere(ctx),
 		e.dispatch(ctx),
+		e.tellGiverNotices(ctx), // after a turn that is told them has started
 		e.tellRunning(ctx),
 		e.tellJoined(ctx),
 		e.postHeld(ctx),

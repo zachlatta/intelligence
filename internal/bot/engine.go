@@ -1015,6 +1015,11 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		if in.Unsaved, err = tellUnsaved(ctx, tx, b.ID, t.ID); err != nil {
 			return nil, err
 		}
+		if !decision && !ownerStop && t.Kind != KindReflect && !args.IsolatedSession { // whose session does not last
+			if in.GiverNotices, err = giverNoticesTx(ctx, tx, b); err != nil {
+				return nil, err
+			}
+		}
 		if !decision { // which has a deadline
 			if in.IdleTopics, err = idleTopicsTx(ctx, tx, account, b, t, cmp.Or(in.OwnerZone, e.HomeZone, time.UTC), now); err != nil {
 				return nil, err
@@ -1384,6 +1389,9 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			return nil, err
 		}
 		if err := heardAtStartTx(ctx, tx, t.ID, now); err != nil {
+			return nil, err
+		}
+		if err := giverNoticesToldTx(ctx, tx, t.ID, in.GiverNotices); err != nil {
 			return nil, err
 		}
 		return nil, publish(ctx, tx, account, b.ID)

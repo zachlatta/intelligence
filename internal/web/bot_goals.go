@@ -38,6 +38,7 @@ type botGoalOp struct {
 	MadeProgress *bool   `json:"madeProgress"`
 	Reason       string  `json:"reason"`
 	Preempt      bool    `json:"preempt"`
+	WaitsFor     string  `json:"waitsFor"` // of a pause: run:<id>, routine:<id> or time:<RFC 3339>
 }
 
 // createBotGoal: POST /api/bots/{id}/goals
@@ -200,7 +201,7 @@ func (a *app) botTurnGoalsPost(acct accounts.Account, host string) http.HandlerF
 			}
 			botJSON(w, http.StatusOK, g)
 		case "pause":
-			g, err := a.bots.HostPauseGoal(ctx, acct.ID, host, turnID, op.ID, op.Reason)
+			g, err := a.bots.HostPauseGoal(ctx, acct.ID, host, turnID, op.ID, op.WaitsFor, op.Reason)
 			if err != nil {
 				botAnswer(w, err)
 				return

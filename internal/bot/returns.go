@@ -398,31 +398,19 @@ func goalOutcomeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, g Goal, end go
 	if err := tx.QueryRow(ctx, `SELECT coalesce(asked_message_id, 0) FROM bot_goals WHERE id = $1::uuid`, g.ID).Scan(&asked); err != nil {
 		return "", nil, err
 	}
-	handed := g.CreatedBy == GoalCreatedByDelegate && g.SourceTurnID != nil
-	if handed {
-		var from, thread string
-		var opening int64
-		var quiet, reports bool
-		err := tx.QueryRow(ctx, `SELECT s.bot_id::text, s.thread_id::text, m.id, m.no_answer, s.goal_id IS NULL FROM bot_messages m JOIN bot_turns s ON s.id = m.from_turn_id
-			WHERE m.thread_id = $1::uuid AND m.from_turn_id = $2::uuid AND m.role = 'user' AND NOT EXISTS (SELECT 1 FROM bot_messages r WHERE r.answer_to_message_id = m.id)
-			ORDER BY m.id LIMIT 1`, g.ThreadID, *g.SourceTurnID).Scan(&from, &thread, &opening, &quiet, &reports)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	x, handed, err := goalGiverTx(ctx, tx, g)
+	if err != nil {
+		return "", nil, err
+	}
+	if handed && x.Quiet {
+		handed = false // it wants to hear nothing
+	} else if handed {
+		sent, err := tellGiverTx(ctx, tx, b, t.ID, g, end, summary, now)
+		if err != nil {
 			return "", nil, err
 		}
-		if err == nil && quiet {
-			handed = false // it wants to hear nothing
-		} else if err == nil {
-			m := Message{askedID: asked, answerTo: opening, reports: asked != 0 && reports}
-			if end == goalPaused {
-				m.answerTo = 0
-			}
-			sent, err := toBotTx(ctx, tx, b, t.ID, from, thread, fmt.Sprintf("The goal you gave me, %q, %s. %s", g.Title, end.Said, clipText(summary, maxReportRunes)), m, now)
-			if err != nil {
-				return "", nil, err
-			}
-			if sent {
-				return toldBot, nil, nil
-			}
+		if sent {
+			return toldBot, nil, nil
 		}
 	}
 	if !b.OwnerMain || g.ThreadID == b.DefaultThreadID {
@@ -452,18 +440,19 @@ func goalOutcomeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, g Goal, end go
 	return toldOwner, p, err
 }
 
-// stoppedItselfTx tells of goal g that its bot stopped itself, in turn t at work beside the main chat.
-func stoppedItselfTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, g Goal, end goalEnd, reason string, now time.Time) (*pending, error) {
+// stoppedItselfTx tells of goal g that its bot stopped itself, in turn t at work beside the main chat, and says whom (goalOutcomeTx).
+// waitsFor is what a paused one waits for, "" when that was not said.
+func stoppedItselfTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, g Goal, end goalEnd, waitsFor, reason string, now time.Time) (told string, p *pending, err error) {
 	b, err := loadBot(ctx, tx, account, t.BotID, true)
 	if err != nil || b.OwnerMain && t.ThreadID == b.DefaultThreadID {
-		return nil, err // the owner has its answer
+		return toldNobody, nil, err // the owner has its answer
 	}
-	why := "It gave no reason."
-	if reason = strings.TrimSpace(reason); reason != "" {
-		why = "Why: " + reason
+	if end == goalPaused {
+		if quiet, err := waitsQuietlyTx(ctx, tx, b, g, waitsFor, reason, now); err != nil || quiet {
+			return toldNobody, nil, err
+		}
 	}
-	_, p, err := goalOutcomeTx(ctx, tx, b, t, g, end, "I stopped it myself. "+why, now)
-	return p, err
+	return goalOutcomeTx(ctx, tx, b, t, g, end, stoppedWords(reason), now)
 }
 
 // runTold is how far back an ended run's end is still news to the bot that started it.
@@ -739,7 +728,8 @@ func (e *Engine) tellSilentEnds(ctx context.Context, ids []int64) error {
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_message_id = m.id AND s.status IN ('queued', 'starting', 'running'))
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns s JOIN comms_messages c ON c.turn_id = s.id JOIN comms_topics o ON o.id = c.topic_id WHERE s.asked_message_id = m.id AND o.status = 'waiting_owner')
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns s JOIN bot_owner_post_joins j ON j.turn_id = s.id WHERE s.asked_message_id = m.id AND j.told_at IS NULL)
-		  AND NOT EXISTS (SELECT 1 FROM bot_goals g WHERE g.asked_message_id = m.id AND g.status IN ('queued', 'active', 'auditing', 'needs_input'))
+		  AND NOT EXISTS (SELECT 1 FROM bot_goals g WHERE g.asked_message_id = m.id AND (g.status IN ('queued', 'active', 'auditing', 'needs_input')
+		    OR ` + stillThatPause + `)) -- it only waits, and its giver hears that by itself (goal_waits.go)
 		  AND NOT EXISTS (SELECT 1 FROM bot_routines r WHERE r.asked_message_id = m.id AND r.status IN ('active', 'pending_approval') AND r.next_at IS NOT NULL)
 		  AND NOT EXISTS (SELECT 1 FROM agent_approval_tokens k JOIN bot_turns s ON s.id = k.requested_bot_turn_id WHERE s.asked_message_id = m.id AND k.status = 'pending' AND k.request_expires_at > $3)
 		  AND NOT EXISTS (SELECT 1 FROM public.bot_request_turn_links(m.id,NULL) l JOIN bot_turns s ON s.id=l.turn_id
