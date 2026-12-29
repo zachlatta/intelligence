@@ -571,7 +571,7 @@ func subAgentModes() string {
 
 // subAgentPromptCache tells the orchestrator how long each Claude sub-agent keeps its prompt cache,
 // which only the launch can say: Intelligence cannot tell a builder from a checker by its process.
-// One launched without it gets the short one (sandbox.RouteRunAgent, runner's paseoEnv).
+// A gateway worker launched without it gets an hour (sandbox.RouteRunAgent, runner's paseoEnv).
 func subAgentPromptCache() string {
 	flags := func(ttl string) string {
 		return "--env " + promptcache.MainEnv + "=" + ttl + " --env " + promptcache.SubagentEnv + "=" + promptcache.Short

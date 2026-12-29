@@ -512,6 +512,23 @@ func TestSuperviseWithoutARepository(t *testing.T) {
 	}
 }
 
+func TestPaseoEnvClaudePromptCache(t *testing.T) {
+	t.Parallel()
+	const main = "CLAUDE_CODE_PROMPT_CACHE_TTL"
+	const sub = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
+	c := Config{Environ: []string{}, relay: "relay.example:8080"}
+	base := c.paseoEnv()
+	if envOf(base, main) != "1h" || envOf(base, sub) != "5m" {
+		t.Errorf("worker inherited %q and %q, want 1h and 5m", envOf(base, main), envOf(base, sub))
+	}
+	// Model Paseo's Claude provider overlaying the launch's --env on the daemon
+	// environment. A checker can shorten its main TTL independently of its subagents.
+	checker := withEnv(base, main+"=5m")
+	if envOf(checker, main) != "5m" || envOf(checker, sub) != "5m" || envHas(checker, main+"=1h") {
+		t.Errorf("checker inherited %q and %q, want only 5m", envOf(checker, main), envOf(checker, sub))
+	}
+}
+
 // A run whose gateway token carries the pdw route (INTELLIGENCE_RUNNER_PDW=on) starts its agents
 // with the pdw CLI pointed at the gateway's /pdw/ route through the runner's relay, signed in with
 // the relay's placeholder: the relay puts the run's gateway token in its place, and the gateway
@@ -537,8 +554,6 @@ func TestPaseoEnvPointsPDWAtTheGateway(t *testing.T) {
 	for _, kv := range []string{"PDW_API_URL=http://127.0.0.1:41234/pdw", "PDW_SECRET_TOKEN=" + RelayPlaceholder,
 		"PDW_CLIENT_NAME=intelligence-run", "PDW_NO_AUTO_UPDATE=1", "INTELLIGENCE_GATEWAY_URL=http://127.0.0.1:41234",
 		"INTELLIGENCE_GATEWAY_PROXY=127.0.0.1:41234", "INTELLIGENCE_RUN_TOKEN=" + RelayPlaceholder,
-		// a sub-agent whose launch names no prompt cache TTL gets the short one
-		"CLAUDE_CODE_PROMPT_CACHE_TTL=5m", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=5m",
 		"NO_PROXY=localhost,gateway.example.com,127.0.0.1,::1"} {
 		if !envHas(env, kv) {
 			t.Errorf("with the pdw route the agents lack %s", kv)

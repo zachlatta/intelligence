@@ -60,12 +60,14 @@ func TestAgentCommandsRunInTheRunsContainer(t *testing.T) {
 	if got := d.AgentStatus(res.AgentID); got == "" {
 		t.Fatal("the orchestrator is not in the run's daemon")
 	}
+	checkTTL(t, d, "1h")
 	finder := `{"runContainer":"` + rcRun + `","cwd":"/work/home","provider":"claude","mode":"bypassPermissions","title":"Find the project",
 		"prompt":"pick","labels":{"intelligence.run":"` + rcRun + `","intelligence.role":"project"}}`
 	fres, err := w.Execute(t.Context(), Command{ID: "c2", Kind: CreateAgentKind, Args: json.RawMessage(finder)})
 	if err != nil || fres.AgentID == "" {
 		t.Fatalf("create_agent in the run's container: %+v %v", fres, err)
 	}
+	checkTTL(t, d, "5m")
 	send := `{"runContainer":"` + rcRun + `","agentId":"` + res.AgentID + `","text":"Zach answered"}`
 	if _, err := w.Execute(t.Context(), Command{ID: "c3", Kind: SendMessageKind, Args: json.RawMessage(send)}); err != nil {
 		t.Fatalf("send_message in the run's container: %v", err)

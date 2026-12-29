@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/promptcache"
 )
 
 var relayEnv = map[string]string{
@@ -326,9 +328,9 @@ func TestRouteRunAgentRoutesBotWorkspaceThroughBotPrefix(t *testing.T) {
 
 const mainTTL, subagentTTL = "CLAUDE_CODE_PROMPT_CACHE_TTL", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
 
-// A Claude sub-agent an orchestrator starts gets the short prompt cache unless its launch names a
-// TTL (`paseo run --env`, as a builder's does), on the relay and on the client gateway alike.
-func TestARunsClaudeAgentGetsTheShortPromptCacheUnlessItsLaunchNamesOne(t *testing.T) {
+// A builder may wait between turns even when its launch omits --env. A fresh checker
+// requests the short cache explicitly. Both routes must respect that choice.
+func TestClaudeWorkerPromptCacheOnRelayAndClientGateway(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
 	now := time.Now()
@@ -338,17 +340,25 @@ func TestARunsClaudeAgentGetsTheShortPromptCacheUnlessItsLaunchNamesOne(t *testi
 		t.Fatal(err)
 	}
 	relayDown := func(string) error { return errors.New("refused") }
-	client := (&clientStub{routes: []string{"claude"}}).route
+	client := func(env, args []string) ([]string, []string, string, bool) {
+		// Match clientgw.Route's default for a session the wrapper leaves unset.
+		return promptcache.Default(env, promptcache.Long), args, "", true
+	}
 	for name, dial := range map[string]func(string) error{"relay": relayUp, "client gateway": relayDown} {
-		for _, ws := range []string{"wks_run", "wks_bot"} {
-			env := []string{"HOME=" + home, "PASEO_WORKSPACE_ID=" + ws}
-			got, _, _, err := execPlan(env, []string{"claude"}, now, dial, 0, client)
-			if err != nil || !has(got, mainTTL+"=5m") || !has(got, subagentTTL+"=5m") {
-				t.Errorf("%s, %s: checker env %v (%v)", name, ws, got, err)
+		for _, tc := range []struct{ ws, launch, want string }{
+			{"wks_run", "", "1h"},
+			{"wks_run", "5m", "5m"},
+			{"wks_run", "1h", "1h"},
+			{"wks_bot", "", "5m"},
+			{"wks_bot", "1h", "1h"},
+		} {
+			env := []string{"HOME=" + home, "PASEO_WORKSPACE_ID=" + tc.ws}
+			if tc.launch != "" {
+				env = append(env, mainTTL+"="+tc.launch)
 			}
-			got, _, _, err = execPlan(append(env, mainTTL+"=1h"), []string{"claude"}, now, dial, 0, client)
-			if err != nil || !has(got, mainTTL+"=1h") || has(got, mainTTL+"=5m") || !has(got, subagentTTL+"=5m") {
-				t.Errorf("%s, %s: builder env %v (%v)", name, ws, got, err)
+			got, _, _, err := execPlan(env, []string{"claude"}, now, dial, 0, client)
+			if err != nil || envValue(got, mainTTL) != tc.want || envValue(got, subagentTTL) != "5m" {
+				t.Errorf("%s, %s, launch %q: want %s and 5m, got %v (%v)", name, tc.ws, tc.launch, tc.want, got, err)
 			}
 		}
 	}

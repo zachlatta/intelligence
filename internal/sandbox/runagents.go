@@ -126,8 +126,8 @@ func DialRelay(addr string) error {
 // RouteRunAgent is env and args for a provider CLI (args[0]) started in a workflow run's workspace
 // in gateway mode: ra's env over env, with no other credential (OverrideEnv) left to override it,
 // and for Codex, when the host token allows codex, the gateway's /openai route as its model
-// provider. Claude gets the short prompt cache unless its launch named one, as an orchestrator's and
-// a builder's do (promptcache). Anything else, an agent bound to a leased broker login
+// provider. Claude run workers default to an hour's prompt cache unless their launch names a
+// lifetime (promptcache). Anything else, an agent bound to a leased broker login
 // (INTELLIGENCE_CREDENTIALS_DIR) included, is returned unchanged. When the agent would be routed but
 // the note is stale or the relay does not answer, it is also unchanged, so it runs on the host's own
 // login, and note says why.
@@ -222,7 +222,11 @@ func routeRunAgent(env, args []string, ra RunAgents, now time.Time, dial func(ad
 		how = relayProvider
 	case p == "claude" && relayAllows(ra, p):
 		how = relayProvider
-		env = promptcache.Default(env, promptcache.Short)
+		ttl := promptcache.Long
+		if botID != "" {
+			ttl = promptcache.Short // A bot's warm session sets its own lifetime.
+		}
+		env = promptcache.Default(env, ttl)
 	}
 	return GatewayEnv(env, add), outArgs, "", how
 }
@@ -242,12 +246,11 @@ func CodexGatewayArgs(args []string, base, envKey string) []string {
 		"-c", `model_provider="intelligence"`}, args[1:]...)
 }
 
-// burstAgent says whether the Paseo agent env starts works in one burst unless its launch says
-// otherwise, so that its prompt cache is the short one: an agent in a run's or a bot's workspace
-// (a checker, say; a builder's launch names the hour itself), or a Paseo schedule's.
+// burstAgent selects the short cache for bot workers and Paseo schedules. Run workers
+// keep the client gateway's hour by default, just as they do on the relay.
 func burstAgent(env []string, ra RunAgents) bool {
 	ws := envValue(env, "PASEO_WORKSPACE_ID")
-	return ws != "" && (slices.Contains(ra.Workspaces, ws) || ra.BotWorkspaces[ws] != "" || scheduleWorkspace(env, ws))
+	return ws != "" && (ra.BotWorkspaces[ws] != "" || !slices.Contains(ra.Workspaces, ws) && scheduleWorkspace(env, ws))
 }
 
 // scheduleWorkspace says whether ws is the workspace of a Paseo schedule's run. Nothing in the

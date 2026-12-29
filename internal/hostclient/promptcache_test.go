@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 )
 
 const (
@@ -46,14 +47,15 @@ func TestCreateAgentSetsThePromptCacheTTLByRole(t *testing.T) {
 			if _, err := execute(t, w, CreateAgentKind, string(args)); err != nil {
 				t.Fatal(err)
 			}
-			checkTTL(t, d.Requests("agent.create.request"), c.want)
+			checkTTL(t, d, c.want)
 		})
 	}
 }
 
 // checkTTL checks the last agent created: its main TTL is want ("" none), its subagents' 5m.
-func checkTTL(t *testing.T, reqs []map[string]any, want string) {
+func checkTTL(t *testing.T, d *paseotest.Daemon, want string) {
 	t.Helper()
+	reqs := d.Requests("agent.create.request")
 	if len(reqs) == 0 {
 		t.Fatal("no agent created")
 	}
@@ -90,7 +92,7 @@ func TestBotTurnStartSetsThePromptCacheTTLByIsolation(t *testing.T) {
 				map[string]any{"provider": c.provider, "model": "", "isolatedSession": c.isolated})); err != nil {
 				t.Fatal(err)
 			}
-			checkTTL(t, d.Requests("agent.create.request"), c.want)
+			checkTTL(t, d, c.want)
 		})
 	}
 }

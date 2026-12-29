@@ -1082,8 +1082,8 @@ func (c *Config) paseoEnv() []string {
 		// intelligence ssh (the gateway's /ssh/ route) and the workflow's proxy secrets
 		// ($INTELLIGENCE_SECRETS_URL/<name>/<path>), through the relay like every gateway call.
 		EnvSSHURL+"="+relay+"/ssh", EnvSecretsURL+"="+relay+"/secrets",
-		// Claude agents whose launch names no prompt cache lifetime (a checker): the short one.
-		promptcache.MainEnv+"="+promptcache.Short, promptcache.SubagentEnv+"="+promptcache.Short)
+		// Paseo overlays each launch's --env on these defaults, so a checker can request 5m.
+		promptcache.MainEnv+"="+promptcache.Long, promptcache.SubagentEnv+"="+promptcache.Short)
 	if c.PDW {
 		set = append(set, "PDW_API_URL="+relay+"/pdw", "PDW_SECRET_TOKEN="+RelayPlaceholder, "PDW_CLIENT_NAME="+PDWClientName, "PDW_NO_AUTO_UPDATE=1")
 	}

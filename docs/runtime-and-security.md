@@ -1242,12 +1242,13 @@ each CLI behaves behind it.
   | A bot's isolated turn (`isolated_session`), and every container bot's turn, which has a container of its own | `5m` | the same |
   | A run's orchestrator | `1h` | the host's launch (`hostclient.createAgent`) |
   | A run's project finder, an answer to a proposal question | `5m` | the same |
-  | A worker that waits (a builder, a lander) | `1h` | the orchestrator's `paseo run --env`, as its prompt says |
-  | A checker or reviewer, or any worker launched without a lifetime | `5m` | the same, else the provider wrapper (V1) or the container's daemon (V2) |
+  | A run worker launched without a lifetime, including a builder or lander | `1h` | the provider wrapper or client gateway (V1), or the container's Paseo daemon (V2) |
+  | A fresh checker, reviewer or other short-lived worker | `5m` | the orchestrator's `paseo run --env CLAUDE_CODE_PROMPT_CACHE_TTL=5m` |
   | A Paseo schedule's agent | `5m` | the provider wrapper, which finds its workspace in Paseo's schedule files |
   | A person's own session (`intelligence client`, T3 Code, a Paseo agent) | `1h` | `clientgw` |
 
-  A lifetime already in the env wins over the wrapper's and `clientgw`'s. A session keeps the env it
+  In V1, the wrapper and `clientgw` respect a lifetime already in the environment. In V2, Paseo
+  applies each agent's `--env` over the daemon's defaults for that launch. A session keeps the env it
   started with: the first turn after a host takes a change to it starts a warm bot's session afresh
   (`env_changed`), and a run's agent keeps its old lifetime until it ends. The gateway and the
   host's relay pass `anthropic-beta` and the body's `cache_control` on as sent (the gateway only adds
