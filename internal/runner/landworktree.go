@@ -109,7 +109,8 @@ func CheckWorktree(ctx context.Context, env []string, dir, test string, progress
 // stands (LandCheck): it fetches origin's default branch, rebases on it (or merges it, when the
 // branch has merges of its own, which a rebase would redo), compares the result with the approved
 // commit and runs the repository's checks on it. A conflict in built files alone does not stop it, and
-// a change of built files is built again (RebaseCommits). It pushes nothing. A conflict, or a build
+// a change of built files is built again (RebaseCommits); a migration that a newer one on the base
+// branch overtook is renamed (renameOvertaken). It pushes nothing. A conflict, or a build
 // that fails, leaves the checkout as it was. progress hears what takes long. test is the test command
 // to run in a repository that declares none; with neither, the error is ErrTestsNotRun.
 //
@@ -156,13 +157,8 @@ func LandWorktree(ctx context.Context, env []string, dir, test string, a LandApp
 		}
 		return c, fmt.Errorf("%s already has every change of this run, from other commits or its build: there is nothing to land", c.Branch)
 	}
-	stale, err := StaleMigrations(ctx, env, dir, head, c.Base)
-	if err != nil {
+	if head, _, err = renameOvertaken(ctx, env, dir, c.Base, head, progress); err != nil {
 		return c, err
-	}
-	if len(stale) > 0 {
-		return c, fmt.Errorf("%s now has a migration as new as this run's, which must run last. Rename each to the current UTC time (git mv, and wherever its name is used), "+
-			"commit only that, and run land again: it counts as the same change\n%s", c.Branch, strings.Join(stale, "\n"))
 	}
 	branch := c.Branch
 	if c, err = CheckLand(ctx, env, dir, a.query(head, c.Base)); err != nil {

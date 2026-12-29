@@ -3044,6 +3044,11 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
     a row, each on the last one's result (`ListAt` then names the base branch's own commit).
   - The line starts with `#` because a host or container that still runs an older version refuses
     words it does not know in this file, and would land nothing until it updated.
+- **A migration that a newer one on the base branch overtook** (`internal/runner/land_migrations.go`, V1
+  and V2) is renamed by the land, as the merge queue does it: every migration of the change gets a new
+  time, in their order, in the run's last commit, and its name changes wherever the change uses it. The
+  comparison with the approval comes after, so other SQL still goes back, and the checks run on the
+  renamed commit.
 - **A repeated review counts for the commit it read.** If the base branch moves again before the push,
   `land` compares again from that commit.
 - **Skipping a sign-off step** needs no approval the first time. Once the run has asked for a sign-off,

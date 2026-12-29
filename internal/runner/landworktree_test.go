@@ -62,17 +62,14 @@ func TestLandChecksFileLimits(t *testing.T) {
 	}
 }
 
-// A migration that main overtook is renamed by hand, once: land says which, and takes the rename as
-// the same change.
-func TestLandWorktreeNamesAnOvertakenMigration(t *testing.T) {
+// A migration that main overtook and somebody renamed by hand is the same change still, and keeps the
+// name they gave it.
+func TestLandWorktreeTakesAMigrationRenamedByHand(t *testing.T) {
 	t.Parallel()
 	const dir = "internal/db/migrations/"
 	g := newRuleRig(t)
 	approved := g.commit(g.clone, "ours", map[string]string{dir + "20260102T0000_ours.sql": "SELECT 2;\n"})
 	g.moveMain("main", map[string]string{dir + "20260103T0000_theirs.sql": "SELECT 3;\n"})
-	if _, err := g.worktree(approved); err == nil || !strings.Contains(err.Error(), dir+"20260102T0000_ours.sql") || !strings.Contains(err.Error(), "same change") {
-		t.Fatalf("an overtaken migration: %v", err)
-	}
 	gitT(t, g.clone, "mv", dir+"20260102T0000_ours.sql", dir+"20260104T0000_ours.sql")
 	gitT(t, g.clone, "commit", "-q", "-m", "rename")
 	c, err := g.worktree(approved)
@@ -80,6 +77,7 @@ func TestLandWorktreeNamesAnOvertakenMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantVerdict(t, c, LandRuleLand)
+	gitT(t, g.clone, "cat-file", "-e", "HEAD:"+dir+"20260104T0000_ours.sql")
 }
 
 // A branch with a merge of its own is merged with main, not rebased: a rebase would redo its merges.

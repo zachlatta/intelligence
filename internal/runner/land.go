@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/url"
 	"os"
@@ -235,6 +236,13 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 			"This land pushed nothing, and cannot tell who pushed them", o.Branch, short(base), short(o.Sha))
 		return true, nil
 	}
+	landed, moves, err := renameOvertaken(ctx, env, scratch, base, landed, io.Discard)
+	if err != nil {
+		return false, err
+	}
+	if len(moves) > 0 {
+		o.Attested = "" // its checks passed under other names
+	}
 	res.Range = base + ".." + landed
 	if o.Approval != nil {
 		c, err := CheckLand(ctx, env, repo, o.Approval.query(landed, base))
@@ -252,6 +260,9 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 		return false, fmt.Errorf("reading %s of %s, before any push: %w", EnvironmentFile, short(landed), err)
 	}
 	if untried != "" {
+		if len(moves) > 0 {
+			untried += ". Rename its migrations too, which a newer one on the base branch overtook: " + movesText(moves)
+		}
 		res.Outcome, res.Detail = LandNotRun, untried
 		return false, nil
 	}
