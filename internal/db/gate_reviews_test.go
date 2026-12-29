@@ -8,7 +8,7 @@ import (
 )
 
 // gateReviewsMigration made V1 gates rest on recorded verdicts.
-const gateReviewsMigration = "20261229T1648_v1_gate_reviews.sql"
+const gateReviewsMigration = "20261229T2218_v1_gate_reviews.sql"
 
 // The safe start: a run under way as the rule goes live is not held to it, and neither is one an
 // older server creates on the new schema. V2 reviews recorded before, or by that server, stay reviews
