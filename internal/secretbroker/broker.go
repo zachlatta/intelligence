@@ -421,14 +421,9 @@ type root struct {
 	HardExpiresAt time.Time
 }
 
-// liveRoot reads the run credential where cond holds and checks it is live: not revoked,
-// suspended, past its hard expiry or idle. The server's sweep revokes those; the broker only
-// refuses them.
-func (b *Broker) liveRoot(ctx context.Context, cond string, arg any) (root, error) {
-	return b.liveRootIn(ctx, b.DB, cond, arg)
-}
-
-// liveRootIn is liveRoot read through q (a delivery's transaction). Strictly run-only.
+// liveRootIn reads the run credential through q where cond holds and checks it is live: not
+// revoked, suspended, past its hard expiry or idle. Strictly run-only (refuses bot turns and
+// container trains).
 func (b *Broker) liveRootIn(ctx context.Context, q querier, cond string, arg any) (root, error) {
 	r, err := b.liveAnyRootIn(ctx, q, cond, arg)
 	if err == nil {
