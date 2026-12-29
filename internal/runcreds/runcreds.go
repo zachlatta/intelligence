@@ -28,6 +28,7 @@ import (
 const (
 	DefaultIdleTimeout = 30 * time.Minute
 	MaxHardTTL         = 24 * time.Hour
+	MaxGateTTL         = 2 * time.Minute           // a routine gate's root: its command has 30 seconds
 	DefaultHostTTL     = 24 * time.Hour            // a host-scoped igt_ from a host key
 	DefaultClientTTL   = 365 * 24 * time.Hour      // a client gateway token, unless asked
 	MaxClientTTL       = 10 * 365 * 24 * time.Hour // the longest a client gateway token lasts
@@ -63,11 +64,13 @@ var (
 )
 
 // Owner is what a root credential belongs to: one workflow run, one turn of a container bot
-// (README, Bots: V2 container turns), or one container merge train. Exactly one is set.
+// (README, Bots: V2 container turns), one container merge train, or one routine gate of a container
+// bot (GateID: its bot_gate_run command's id). Exactly one is set.
 type Owner struct {
 	RunID     string
 	BotTurnID string
 	TrainID   string
+	GateID    string
 }
 
 func (o Owner) valid() bool {
@@ -79,6 +82,9 @@ func (o Owner) valid() bool {
 		n++
 	}
 	if o.TrainID != "" {
+		n++
+	}
+	if o.GateID != "" {
 		n++
 	}
 	return n == 1
@@ -93,6 +99,8 @@ func (o Owner) ok() bool {
 		return isUUID(o.BotTurnID)
 	case o.TrainID != "":
 		return isUUID(o.TrainID)
+	case o.GateID != "":
+		return isUUID(o.GateID)
 	default:
 		return false
 	}
@@ -105,6 +113,8 @@ func (o Owner) column() (string, string) {
 		return "bot_turn_id", o.BotTurnID
 	case o.TrainID != "":
 		return "train_id", o.TrainID
+	case o.GateID != "":
+		return "gate_command_id", o.GateID
 	default:
 		return "run_id", o.RunID
 	}
@@ -112,8 +122,7 @@ func (o Owner) column() (string, string) {
 
 // matches is whether a binding's owner o (zero: any) allows got.
 func (o Owner) matches(got Owner) bool {
-	return (o.RunID == "" && o.BotTurnID == "" && o.TrainID == "") ||
-		(o.RunID == got.RunID && o.BotTurnID == got.BotTurnID && o.TrainID == got.TrainID)
+	return o == Owner{} || o == got
 }
 
 func isUUID(s string) bool {
@@ -250,7 +259,8 @@ func (s *Store) now() time.Time {
 }
 
 // Mint issues a root for the container in r. The run must be the account's, placed on
-// r.Host, not ended, and on the container runtime. A newer generation replaces (revokes) the live
+// r.Host, not ended, and on the container runtime. A gate's lasts at most
+// MaxGateTTL. A newer generation replaces (revokes) the live
 // credential; the same container and generation renews it; anything older, or another container at
 // the same generation, is refused.
 func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, error) {
@@ -273,6 +283,9 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 	if ttl == 0 || ttl > MaxHardTTL {
 		ttl = MaxHardTTL
 	}
+	if r.Owner.GateID != "" {
+		ttl = min(ttl, MaxGateTTL)
+	}
 	if idle > ttl {
 		idle = ttl
 	}
@@ -283,7 +296,13 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		col, owner := r.Owner.column()
 		var host, runtime string
-		if col == "train_id" {
+		var gateBot *string
+		if col == "gate_command_id" {
+			var err error
+			if gateBot, err = placedGate(ctx, tx, r.AccountID, r.Host, owner); err != nil {
+				return err
+			}
+		} else if col == "train_id" {
 			var state string
 			// Locking the merge train serializes mints for it.
 			err := tx.QueryRow(ctx, `SELECT host, state, runtime FROM repo_merge_trains WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`,
@@ -361,12 +380,12 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 		cred = Credential{AccountID: r.AccountID, Owner: r.Owner, Host: r.Host, ContainerID: r.ContainerID,
 			Generation: r.Generation, Scopes: scopes, CreatedAt: now, HardExpiresAt: now.Add(ttl), IdleTimeout: idle}
 		if err := tx.QueryRow(ctx, `INSERT INTO run_credentials
-			(account_id, run_id, bot_turn_id, train_id, host, container_id, generation, token_hash, scopes,
+			(account_id, run_id, bot_turn_id, train_id, gate_command_id, gate_bot_id, host, container_id, generation, token_hash, scopes,
 			 created_at, last_used_at, idle_timeout, hard_expires_at)
-			VALUES ($1, nullif($2, '')::uuid, nullif($11, '')::uuid, nullif($12, '')::uuid, $3, $4, $5, $6, $7, $8, $8, $9, $10)
+			VALUES ($1, nullif($2, '')::uuid, nullif($11, '')::uuid, nullif($12, '')::uuid, nullif($13, '')::uuid, $14::uuid, $3, $4, $5, $6, $7, $8, $8, $9, $10)
 			RETURNING id::text`,
 			r.AccountID, r.Owner.RunID, r.Host, r.ContainerID, r.Generation, hash, scopes,
-			now, idle, cred.HardExpiresAt, r.Owner.BotTurnID, r.Owner.TrainID).Scan(&cred.ID); err != nil {
+			now, idle, cred.HardExpiresAt, r.Owner.BotTurnID, r.Owner.TrainID, r.Owner.GateID, gateBot).Scan(&cred.ID); err != nil {
 			return err
 		}
 		return audit(ctx, tx, r.AccountID, "mint", r.Owner.RunID, cred.ID, "", r.Host, r.ContainerID, "", "run credential")
@@ -375,6 +394,30 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 		return Secret{}, Credential{}, err
 	}
 	return tok, cred, nil
+}
+
+// placedGate locks the gate command id and returns whose gate it is: a bot_gate_run with a container,
+// that host has now, of a live container bot of the account.
+func placedGate(ctx context.Context, tx pgx.Tx, account int64, host, id string) (*string, error) {
+	var at, status, runtime string
+	var contained bool
+	var bot *string
+	err := tx.QueryRow(ctx, `SELECT c.host, c.status, jsonb_typeof(c.args->'container') IS NOT DISTINCT FROM 'object', b.id::text, b.runtime
+		FROM commands c JOIN bots b ON b.id::text = c.args->>'botId' AND b.account_id = $2 AND b.deleted_at IS NULL
+		WHERE c.id = $1::uuid AND c.kind = 'bot_gate_run' FOR UPDATE OF c`, id, account).Scan(&at, &status, &contained, &bot, &runtime)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, ErrNotFound
+	case err != nil:
+		return nil, err
+	case at != host:
+		return nil, ErrNotPlaced
+	case status != "sent" && status != "running":
+		return nil, ErrEnded
+	case !contained || runtime != "container":
+		return nil, ErrNotContainer
+	}
+	return bot, nil
 }
 
 // Authenticate checks a root presented with b. A root past its idle or hard expiry is revoked
@@ -390,10 +433,10 @@ func (s *Store) Authenticate(ctx context.Context, tok string, b Binding) (Creden
 		revoked, suspended bool
 	)
 	err := s.DB.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(bot_turn_id::text, ''), coalesce(train_id::text, ''),
-			host, container_id, generation, scopes, created_at, hard_expires_at, idle_timeout,
+			coalesce(gate_command_id::text, ''), host, container_id, generation, scopes, created_at, hard_expires_at, idle_timeout,
 			coalesce(last_used_at, created_at), revoked_at IS NOT NULL, suspended_at IS NOT NULL
 		FROM run_credentials WHERE token_hash = $1`, hash).
-		Scan(&c.ID, &c.AccountID, &c.Owner.RunID, &c.Owner.BotTurnID, &c.Owner.TrainID, &c.Host, &c.ContainerID, &c.Generation, &c.Scopes,
+		Scan(&c.ID, &c.AccountID, &c.Owner.RunID, &c.Owner.BotTurnID, &c.Owner.TrainID, &c.Owner.GateID, &c.Host, &c.ContainerID, &c.Generation, &c.Scopes,
 			&c.CreatedAt, &c.HardExpiresAt, &c.IdleTimeout, &lastUsed, &revoked, &suspended)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -562,7 +605,7 @@ func (s *Store) Run(ctx context.Context, every time.Duration, logf func(format s
 // one asked for, else the larger of the Store's default and three times the median tokens of the
 // workflow's succeeded runs (once it has three: workflow_token_baselines), so a workflow's history
 // never lowers it below the default. A run whose gateway access was revoked (RevokeRunGateway)
-// gets no token.
+// gets no token. A routine gate's root derives one for PDW alone.
 func (s *Store) MintGateway(ctx context.Context, tok string, b Binding, spec GatewaySpec) (Secret, Gateway, error) {
 	spec, err := spec.clean()
 	if err != nil {
@@ -571,6 +614,9 @@ func (s *Store) MintGateway(ctx context.Context, tok string, b Binding, spec Gat
 	root, err := s.Authenticate(ctx, tok, b)
 	if err != nil {
 		return Secret{}, Gateway{}, err
+	}
+	if root.Owner.GateID != "" && (len(spec.Providers) > 0 || !slices.Equal(spec.Routes, []string{"pdw"})) {
+		return Secret{}, Gateway{}, ErrBadRequest
 	}
 	now := s.now()
 	exp := root.HardExpiresAt

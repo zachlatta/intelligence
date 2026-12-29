@@ -2,6 +2,7 @@ package secretbroker
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -422,12 +423,13 @@ func PDWBotAllows(method, path string) error {
 // policies still govern mutations).
 type pdwPolicy struct {
 	name, access, workflowID string
-	botSlug                  string // a bot turn's bot
+	botSlug                  string // a bot turn's or a routine gate's bot
+	gate                     bool   // a routine gate, which asks for no approval token
 }
 
 // allows checks whether pol's access (read or write) allows method and path on PDW's tools API.
 func (pol pdwPolicy) allows(method, path string) error {
-	if pol.botSlug != "" {
+	if pol.botSlug != "" && !pol.gate {
 		return PDWBotAllows(method, path)
 	}
 	return PDWAllows(pol.access, method, path)
@@ -444,6 +446,9 @@ func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
 	}
 	if rt.Owner.BotTurnID != "" {
 		return b.botPDWPolicy(ctx, rt, pol)
+	}
+	if rt.Owner.GateID != "" {
+		return b.gatePDWPolicy(ctx, rt, pol)
 	}
 	run := rt.Owner.args()
 	var asked *string
@@ -509,6 +514,25 @@ func (b *Broker) botPDWPolicy(ctx context.Context, rt root, pol pdwPolicy) (pdwP
 		return pol, &DeniedError{Reason: "the bot turn has ended, or its bot is archived"}
 	}
 	pol.access = "write"
+	return pol, nil
+}
+
+// gatePDWPolicy is a container bot's routine gate's PDW reach: its bot's own, but for approval tokens,
+// for as long as its run credential lives (the end of its command revokes that).
+func (b *Broker) gatePDWPolicy(ctx context.Context, rt root, pol pdwPolicy) (pdwPolicy, error) {
+	var archived bool
+	err := b.DB.QueryRow(ctx, `SELECT slug, deleted_at IS NOT NULL FROM bots WHERE id = $1::uuid AND account_id = $2`,
+		rt.GateBot, rt.AccountID).Scan(&pol.botSlug, &archived)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pol, ErrUnauthorized
+	}
+	if err != nil {
+		return pol, err
+	}
+	if archived {
+		return pol, &DeniedError{Reason: "the gate's bot is archived"}
+	}
+	pol.access, pol.gate = "write", true
 	return pol, nil
 }
 
@@ -632,10 +656,12 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 		TTL: ttl.String(), IdleTimeout: PDWIdle.String(),
 		Labels: map[string]string{"run_id": rt.Owner.RunID, "workflow_id": pol.workflowID, "host": rt.Host},
 	}
+	// PDW knows a bot's child by its turn; a gate's names its command in the turn's place.
+	turn := cmp.Or(rt.Owner.BotTurnID, rt.Owner.GateID)
 	if pol.botSlug != "" {
 		principal = "bot:" + pol.botSlug
-		req.Name = PDWBotChildPrefix + rt.Owner.BotTurnID
-		req.Labels = map[string]string{"bot_id": pol.botSlug, "turn_id": rt.Owner.BotTurnID, "host": rt.Host}
+		req.Name = PDWBotChildPrefix + turn
+		req.Labels = map[string]string{"bot_id": pol.botSlug, "turn_id": turn, "host": rt.Host}
 	}
 	req.ParentPrincipal = principal
 	child, err := b.PDW.mintChild(ctx, issuer, req)
@@ -650,8 +676,8 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 	}
 	if pol.botSlug != "" && errors.As(err, &pe) && pe.status == http.StatusBadRequest {
 		// A PDW from before bot children knows neither their shape nor their principal.
-		req.ParentPrincipal, req.Name = "", PDWChildPrefix+"bot-"+rt.Owner.BotTurnID
-		req.Labels = map[string]string{"run_id": "bot-" + rt.Owner.BotTurnID, "workflow_id": "bot-" + pol.botSlug, "host": rt.Host}
+		req.ParentPrincipal, req.Name = "", PDWChildPrefix+"bot-"+turn
+		req.Labels = map[string]string{"run_id": "bot-" + turn, "workflow_id": "bot-" + pol.botSlug, "host": rt.Host}
 		child, err = b.PDW.mintChild(ctx, issuer, req)
 	}
 	if err != nil {

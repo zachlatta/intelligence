@@ -89,11 +89,12 @@ func (b *Broker) now() time.Time {
 }
 
 // Owner is what a request is for: one workflow run, one turn of a container bot (for PDW only),
-// or one container merge train (for GitHub only).
+// one container merge train (for GitHub only), or one routine gate of a container bot (for PDW only).
 type Owner struct {
 	RunID     string `json:"run_id,omitempty"`
 	BotTurnID string `json:"bot_turn_id,omitempty"`
 	TrainID   string `json:"train_id,omitempty"`
+	GateID    string `json:"gate_id,omitempty"`
 }
 
 func (o Owner) ok() bool { return isUUID(o.RunID) }
@@ -114,6 +115,9 @@ var errBotTurnRoot = &DeniedError{Reason: "a bot turn's run credential reaches o
 // errTrainRoot refuses a container merge train's run credential everywhere but GitHub: a train
 // reaches no Vaultwarden secret, PDW, SSH session or secret catalog.
 var errTrainRoot = &DeniedError{Reason: "a merge train's run credential reaches only GitHub"}
+
+// errGateRoot refuses a routine gate's run credential everywhere but PDW, as a bot turn's.
+var errGateRoot = &DeniedError{Reason: "a routine gate's run credential reaches only PDW"}
 
 // nullable is s, or NULL when s is empty.
 func nullable(s string) any {
@@ -451,6 +455,7 @@ type root struct {
 	ContainerID   string
 	Generation    int
 	HardExpiresAt time.Time
+	GateBot       string // a routine gate's bot
 }
 
 // liveRootIn reads the run credential through q where cond holds and checks it is live: not
@@ -464,6 +469,8 @@ func (b *Broker) liveRootIn(ctx context.Context, q querier, cond string, arg any
 			return r, errBotTurnRoot
 		case r.Owner.TrainID != "":
 			return r, errTrainRoot
+		case r.Owner.GateID != "":
+			return r, errGateRoot
 		}
 	}
 	return r, err
@@ -481,12 +488,15 @@ func (b *Broker) liveGitHubRootIn(ctx context.Context, q querier, cond string, a
 	if err == nil && r.Owner.BotTurnID != "" {
 		return r, errBotTurnRoot
 	}
+	if err == nil && r.Owner.GateID != "" {
+		return r, errGateRoot
+	}
 	return r, err
 }
 
 // liveAnyRootIn reads any live run credential (run, bot turn, or container merge train). train_id
-// is read via to_jsonb(run_credentials) so a broker deployed before the server applies the
-// container merge queue migration still serves workflow runs and bot turns without failing on 42703.
+// and the gate columns are read via to_jsonb(run_credentials) so a broker deployed before the server
+// applies their migrations still serves workflow runs and bot turns without failing on 42703.
 func (b *Broker) liveAnyRootIn(ctx context.Context, q querier, cond string, arg any) (root, error) {
 	var (
 		r                  root
@@ -495,10 +505,11 @@ func (b *Broker) liveAnyRootIn(ctx context.Context, q querier, cond string, arg 
 	)
 	err := q.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(bot_turn_id::text, ''),
 			coalesce(to_jsonb(run_credentials) ->> 'train_id', ''),
+			coalesce(to_jsonb(run_credentials) ->> 'gate_command_id', ''), coalesce(to_jsonb(run_credentials) ->> 'gate_bot_id', ''),
 			host, container_id, generation, hard_expires_at, coalesce(last_used_at, created_at) + idle_timeout,
 			revoked_at IS NOT NULL, suspended_at IS NOT NULL
 		FROM run_credentials WHERE `+cond, arg).
-		Scan(&r.ID, &r.AccountID, &r.Owner.RunID, &r.Owner.BotTurnID, &r.Owner.TrainID, &r.Host, &r.ContainerID, &r.Generation, &r.HardExpiresAt, &idleEnd, &revoked, &suspended)
+		Scan(&r.ID, &r.AccountID, &r.Owner.RunID, &r.Owner.BotTurnID, &r.Owner.TrainID, &r.Owner.GateID, &r.GateBot, &r.Host, &r.ContainerID, &r.Generation, &r.HardExpiresAt, &idleEnd, &revoked, &suspended)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrUnauthorized
 	}
@@ -624,12 +635,14 @@ func (b *Broker) gatewayRootIn(ctx context.Context, q querier, hash []byte, host
 			return rt, nil, errBotTurnRoot
 		case rt.Owner.TrainID != "":
 			return rt, nil, errTrainRoot
+		case rt.Owner.GateID != "":
+			return rt, nil, errGateRoot
 		}
 	}
 	return rt, routes, err
 }
 
-// gatewayAnyRootIn is gatewayRootIn that also takes a bot turn's gateway token: for PDW only.
+// gatewayAnyRootIn is gatewayRootIn that also takes a bot turn's or a routine gate's gateway token: for PDW only.
 // Container merge trains are refused here.
 func (b *Broker) gatewayAnyRootIn(ctx context.Context, q querier, hash []byte, host string) (root, []string, error) {
 	rt, routes, err := b.gatewayRawRootIn(ctx, q, hash, host)
@@ -645,6 +658,9 @@ func (b *Broker) gatewayGitHubRoot(ctx context.Context, hash []byte, host string
 	rt, routes, err := b.gatewayRawRootIn(ctx, b.DB, hash, host)
 	if err == nil && rt.Owner.BotTurnID != "" {
 		return rt, nil, errBotTurnRoot
+	}
+	if err == nil && rt.Owner.GateID != "" {
+		return rt, nil, errGateRoot
 	}
 	return rt, routes, err
 }
