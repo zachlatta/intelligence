@@ -1214,11 +1214,12 @@ func createAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.Dir,
 	return CommandResult{AgentID: ag.ID, WorkspaceID: ag.WorkspaceID}, err
 }
 
-// promptCacheTTL is how long a Claude agent created with labels keeps its prompt cache, unless its
-// env says (a bot's turn does): a run's orchestrator waits on its workers, while a project finder
-// or an agent answering a question works in one burst.
+// SingleStepScheduleLabel travels in the existing labels map so older hosts can ignore it.
+const SingleStepScheduleLabel = "intelligence.singleStepSchedule"
+
+// Keep the long default for orchestrators from older servers. A bot's own env takes precedence.
 func promptCacheTTL(labels map[string]string) string {
-	if labels["intelligence.run"] != "" && labels["intelligence.role"] == "orchestrator" {
+	if labels["intelligence.run"] != "" && labels["intelligence.role"] == "orchestrator" && labels[SingleStepScheduleLabel] != "true" {
 		return promptcache.Long
 	}
 	return promptcache.Short

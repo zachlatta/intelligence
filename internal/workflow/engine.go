@@ -1548,6 +1548,9 @@ func (e *Engine) orchestratorPrompt(ctx context.Context, tx pgx.Tx, r run, start
 }
 
 func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, error) {
+	if len(r.Def.Steps) == 0 {
+		return nil, errors.New("cannot start an orchestrator without workflow steps")
+	}
 	// A V2 run's orchestrator also starts again in each new container generation (a restore after
 	// Resume, a lost host, a restarted container): it goes on from the step the run is on, with
 	// that step's models filled. A V1 run starts at step 0 unless rescheduled (below).
@@ -1577,6 +1580,9 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 	agent := &hostclient.CreateAgentArgs{Provider: o.Provider, Model: o.Model, Thinking: o.Thinking, ServiceTier: o.ServiceTier, Mode: agentMode(o.Provider),
 		Title: agentTitle("Orchestrator", r.Name, r.Title), Prompt: prompt,
 		Labels: map[string]string{"intelligence.run": r.ID, "intelligence.role": "orchestrator"}, Login: login}
+	if r.Scheduled && len(r.Def.Steps) == 1 {
+		agent.Labels[hostclient.SingleStepScheduleLabel] = "true"
+	}
 	ws := hostclient.CreateWorkspaceArgs{Cwd: "~", Title: wsTitle, Agent: agent}
 	if r.Runtime == RuntimeContainer {
 		// The container's checkout is already on the run's branch: no worktree.

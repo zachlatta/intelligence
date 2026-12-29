@@ -61,6 +61,11 @@ func TestAgentCommandsRunInTheRunsContainer(t *testing.T) {
 		t.Fatal("the orchestrator is not in the run's daemon")
 	}
 	checkTTL(t, d, "1h")
+	scheduled := strings.Replace(ws, `"labels":{`, `"labels":{"intelligence.singleStepSchedule":"true",`, 1)
+	if _, err := w.Execute(t.Context(), Command{ID: "scheduled", Kind: CreateWorkspaceKind, Args: json.RawMessage(scheduled)}); err != nil {
+		t.Fatal(err)
+	}
+	checkTTL(t, d, "5m")
 	finder := `{"runContainer":"` + rcRun + `","cwd":"/work/home","provider":"claude","mode":"bypassPermissions","title":"Find the project",
 		"prompt":"pick","labels":{"intelligence.run":"` + rcRun + `","intelligence.role":"project"}}`
 	fres, err := w.Execute(t.Context(), Command{ID: "c2", Kind: CreateAgentKind, Args: json.RawMessage(finder)})

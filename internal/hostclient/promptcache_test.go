@@ -16,15 +16,17 @@ const (
 	subagentTTL = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
 )
 
-// A run's Claude orchestrator waits on its workers, so it keeps its cache an hour; its project
-// finder and any other agent the server starts work in one short burst. Other providers get neither.
+// Only a positive signal from the server shortens an orchestrator's cache.
 func TestCreateAgentSetsThePromptCacheTTLByRole(t *testing.T) {
 	t.Parallel()
-	for _, c := range []struct{ name, provider, role, want string }{
-		{"orchestrator", "claude", "orchestrator", "1h"},
-		{"project finder", "claude", "project", "5m"},
-		{"no role", "claude", "", "5m"},
-		{"codex orchestrator", "codex", "orchestrator", ""},
+	for _, c := range []struct{ name, provider, role, singleStepSchedule, want string }{
+		{"unmarked orchestrator", "claude", "orchestrator", "", "1h"},
+		{"scheduled task", "claude", "orchestrator", "true", "5m"},
+		{"false", "claude", "orchestrator", "false", "1h"},
+		{"unknown value", "claude", "orchestrator", "yes", "1h"},
+		{"project finder", "claude", "project", "", "5m"},
+		{"no role", "claude", "", "", "5m"},
+		{"codex orchestrator", "codex", "orchestrator", "true", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -39,6 +41,10 @@ func TestCreateAgentSetsThePromptCacheTTLByRole(t *testing.T) {
 			labels := map[string]string{}
 			if c.role != "" {
 				labels = map[string]string{"intelligence.run": "r1", "intelligence.role": c.role}
+				labels["intelligence.future"] = "true"
+			}
+			if c.singleStepSchedule != "" {
+				labels["intelligence.singleStepSchedule"] = c.singleStepSchedule
 			}
 			args, err := json.Marshal(CreateAgentArgs{Cwd: t.TempDir(), Provider: c.provider, Prompt: "go", Labels: labels})
 			if err != nil {
@@ -50,6 +56,40 @@ func TestCreateAgentSetsThePromptCacheTTLByRole(t *testing.T) {
 			checkTTL(t, d, c.want)
 		})
 	}
+}
+
+func TestScheduledOrchestratorKeepsCacheOnResume(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := watcher(t, d)
+	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
+	args := `{"cwd":"/w/app","agent":{"provider":"claude","prompt":"go","labels":{
+		"intelligence.run":"r1","intelligence.role":"orchestrator","intelligence.singleStepSchedule":"true"}}}`
+	res, err := execute(t, w, CreateWorkspaceKind, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := func(s PaseoStatus) bool {
+		for _, a := range s.Agents {
+			if a.ID == res.AgentID {
+				return true
+			}
+		}
+		return false
+	}
+	eventually(t, w, "orchestrator created", live)
+	if _, err := execute(t, w, ArchiveAgentKind, `{"agentId":"`+res.AgentID+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, w, "orchestrator archived", func(s PaseoStatus) bool { return !live(s) })
+	if _, err := execute(t, w, SendMessageKind, `{"agentId":"`+res.AgentID+`","text":"continue"}`); err != nil {
+		t.Fatal(err)
+	}
+	reqs := d.Requests("agent.create.request")
+	if len(reqs) != 1 || len(d.Requests("refresh_agent_request")) != 1 {
+		t.Fatalf("created %d agents across resume", len(reqs))
+	}
+	checkTTL(t, d, "5m")
 }
 
 // checkTTL checks the last agent created: its main TTL is want ("" none), its subagents' 5m.
