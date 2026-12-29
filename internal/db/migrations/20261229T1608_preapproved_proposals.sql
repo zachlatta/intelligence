@@ -42,7 +42,8 @@ COMMENT ON COLUMN workflow_proposals.idempotency_key IS 'Idempotency-Key it was 
 COMMENT ON COLUMN workflow_proposals.request_hash IS 'SHA-256 of the request filed with idempotency_key, to refuse the key for another one';
 COMMENT ON COLUMN workflow_proposals.filed_by_bot_id IS 'The bot whose turn or session filed it, as the server knows it (the turn that the request was made for), whatever the request said of itself; null when no bot is known to have. That bot never approves it, and only that bot replaces it';
 
--- workflow_proposal_status, as 20261224T1601 has it, with what pre-approved the proposal.
+-- workflow_proposal_status, as 20261229T1411_channel_post_proposals has it, with what pre-approved the proposal
+-- and the bot that filed it.
 CREATE OR REPLACE VIEW workflow_proposal_status WITH (security_invoker = true) AS
 SELECT p.id, p.account_id, p.proposer, p.operation, p.workflow_id, p.summary, p.proposed_by, p.run_id,
     p.withdraw_reason, p.replaces_id, p.before_state, p.proposed_state, p.after_state, p.status,
@@ -64,6 +65,7 @@ SELECT p.id, p.account_id, p.proposer, p.operation, p.workflow_id, p.summary, p.
         OR b.deleted_at IS NULL
         OR (p.before_state ? 'updatedAt' AND (p.before_state->>'updatedAt')::timestamptz IS DISTINCT FROM b.updated_at)
     ) THEN 'stale'
+    WHEN p.operation = 'channel_post' AND NOT channel_post_fresh(p.account_id, p.proposed_state) THEN 'stale'
     ELSE 'pending'
 END AS effective_status,
     p.host,
@@ -88,7 +90,7 @@ LEFT JOIN workflows w ON w.id = p.workflow_id
 LEFT JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
 LEFT JOIN bots b ON b.id = p.bot_id;
 
--- Keep the failed request cards from 20261229T1107 and add the two new permission labels.
+-- needs_you_candidates, as 20261229T1411_channel_post_proposals has it, with the two new permission labels.
 CREATE OR REPLACE VIEW public.needs_you_candidates WITH (security_invoker = true) AS
 SELECT x.kind, x.id, x.account_id, x.bot_id, x.thread_id, x.asker, x.title, x.detail, x.action, x.revision, x.asked_at,
        -- one that a bot asks about now is no old one
@@ -204,6 +206,7 @@ FROM (
                WHEN 'bot_create' THEN 'Make a bot: '
                WHEN 'bot_delete' THEN 'Archive a bot: '
                WHEN 'bot_unarchive' THEN 'Bring back an archived bot: '
+               WHEN 'channel_post' THEN 'Post in #' || coalesce((SELECT nullif(q.proposed_state->>'channel', '') FROM workflow_proposals q WHERE q.id = p.id), 'a channel') || ' for you: '
                WHEN 'bot_update' THEN 'Change ' || CASE WHEN p.group_count > 1 THEN p.group_count || ' bots' ELSE coalesce(nullif(p.bot_name, ''), nullif(p.bot_slug, ''), 'a bot') END
                ELSE '' END || CASE WHEN p.operation = 'bot_update' THEN '' ELSE p.summary END,
            CASE WHEN p.operation = 'bot_update' THEN coalesce((SELECT string_agg(

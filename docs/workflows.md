@@ -180,7 +180,9 @@ Reply in an existing topic with `topicId`.
 - The server previews the post in a transaction it rolls back. The review page, framed panel and
   MCP App card show the full message and its effects from `proposed_state`. The preview lists which
   bots will wake, which will only get a notification, why others will stay asleep, and any unknown mentions.
-- **Only the account owner can approve.** Agent tokens and bot sessions receive 403. The owner can
+- **Only the account owner can approve.** Agent tokens and bot sessions receive 403. No grant pre-approves one
+  ([Pre-approved proposals](#pre-approved-proposals)): with `autoApprove: true` (`--auto-approve`) it is refused and
+  nothing is filed; otherwise it waits for the owner. The owner can
   edit the text before approval with `POST /api/workflow-proposals/{id}/edit` and
   `{"post":{"text":"Take the second ferry."}}`. The edit can include a new `summary` and, for a new
   topic, `post.topic` and `post.channel`. Approval of a superseded revision returns 409.
@@ -2233,7 +2235,7 @@ an agent does in work under way is no such change: *Not proposals*, below.
   `workflow` or `workflows` scope (400 otherwise), and a bot's session may hold them. `proposal-approve` never
   covers an agent's own proposal. A session never covers a change to a bot.
 - *Never pre-approved, whatever the grant.* Only the owner can approve proposals to run or change
-  the built-in repository setup workflow or its variants. Secret grants still require the owner's separate review.
+  the built-in repository setup workflow or its variants, and a `channel_post`, which is posted in the owner's name. Secret grants still require the owner's separate review.
   Other exclusions include secret slots, a host the agent picks, an automatic trigger, new or changed `secrets` or
   `pdw`, project, host or runtime; a changed sign-off policy or sign-off step, or steps added, dropped or moved before the
   last one; a workflow with model variants outside the scope; About you and emergency notices of a bot. No proposal

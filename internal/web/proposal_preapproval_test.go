@@ -394,6 +394,65 @@ func TestPreapprovedBotChanges(t *testing.T) {
 	}
 }
 
+// A message for Channels is posted in the owner's name, so no grant pre-approves it: not launch, create or bot_edit,
+// not proposal-auto-approve(-privileged), not a bot's own session. Claimed, it is refused, logged and nothing is
+// filed; unclaimed, it waits for the owner, saying why, and nothing is posted.
+func TestChannelPostIsNeverPreapproved(t *testing.T) {
+	t.Parallel()
+	h, turn, host := commsDemo(t)
+	ts := h.(*testServer)
+	sendReport(t, h, wfReport())
+	key := strings.TrimPrefix(host["Authorization"], "Bearer ")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	post := func(more map[string]any) string {
+		b := postProposal(map[string]any{"channel": "general", "topic": "Feed is late", "text": "@alpha-bot why is the feed late?"})
+		for k, v := range more {
+			b[k] = v
+		}
+		return proposalJSON(t, b)
+	}
+	const owners = "posted in their name"
+	launchID, launch := issueAgentToken(t, h, key, `{"scope":"workflow","scopeValue":"`+wf+`","actions":["launch"],"ttl":"1h"}`)
+	autoID, auto := issueAgentToken(t, h, key, `{"scope":"repo","scopeValue":"/w/app","actions":["proposal-auto-approve","proposal-auto-approve-privileged"],"ttl":"1h"}`)
+	all := botToken(t, h, ts.acct.ID, "create", "bot_edit", "proposal-approve", "proposal-approve-privileged")
+	allID := scalar[string](t, ts.d, `SELECT id::text FROM agent_approval_tokens WHERE token_hash = encode(sha256(convert_to($1, 'UTF8')), 'hex')`, all)
+	for name, tok := range map[string]struct{ id, token string }{"launch": {launchID, launch}, "auto-approve": {autoID, auto}, "scope all": {allID, all}} {
+		hdr := withPreapproval(key, tok.token, "")
+		if _, raw := proposeWith(t, h, post(map[string]any{"autoApprove": true}), hdr, http.StatusForbidden); !strings.Contains(raw, owners) {
+			t.Errorf("%s: claimed = %s, want the owner's", name, raw)
+		}
+		if refusedUses(t, ts.d, tok.id, owners) != 1 {
+			t.Errorf("%s: the refused claim is not in the token's log", name)
+		}
+		if out, raw := proposeWith(t, h, post(nil), hdr, http.StatusCreated); out.Status != "pending" || out.AutoApproved || !strings.Contains(out.AutoApprovalNote, owners) {
+			t.Errorf("%s: unclaimed = %s, want pending for the owner", name, raw)
+		}
+		if out, raw := proposeWith(t, h, post(map[string]any{"autoApprove": false}), hdr, http.StatusCreated); out.Status != "pending" || out.AutoApproved {
+			t.Errorf("%s: autoApprove false = %s", name, raw)
+		}
+	}
+
+	// a bot's own session, from its turn
+	grantBotSession(t, h, key, turn, `{"op":"request","scope":"repo","scopeValue":"/w/app","actions":["proposal-auto-approve","proposal-auto-approve-privileged"],"ttl":"1d"}`)
+	path := "/api/bot-turns/" + turn + "/proposals"
+	if _, raw := proposeAt(t, h, path, post(map[string]any{"autoApprove": true}), host, http.StatusForbidden); !strings.Contains(raw, owners) {
+		t.Errorf("bot session, claimed = %s, want the owner's", raw)
+	}
+	if out, raw := proposeAt(t, h, path, post(nil), host, http.StatusCreated); out.Status != "pending" || out.AutoApproved {
+		t.Errorf("bot session, unclaimed = %s, want pending for the owner", raw)
+	}
+
+	if n := ts.count(t, `SELECT count(*) FROM workflow_proposals WHERE operation = 'channel_post' AND (status <> 'pending' OR auto_approved_action <> '' OR decided_agent_token_id IS NOT NULL)`); n != 0 {
+		t.Errorf("%d channel_post proposals were decided by a grant", n)
+	}
+	if n := ts.count(t, `SELECT count(*) FROM workflow_proposals WHERE operation = 'channel_post'`); n != 7 {
+		t.Errorf("%d channel_post proposals, want the 7 unclaimed ones", n)
+	}
+	if n := ts.count(t, `SELECT count(*) FROM comms_messages WHERE proposal_id IS NOT NULL`) + ts.count(t, `SELECT count(*) FROM comms_topics WHERE title = 'Feed is late'`); n != 0 {
+		t.Errorf("%d messages and topics were posted", n)
+	}
+}
+
 // Every bot action a proposal can make takes the grant that the direct bot route does.
 func TestPreapprovalBotGrantsFollowTheBotRoutes(t *testing.T) {
 	t.Parallel()

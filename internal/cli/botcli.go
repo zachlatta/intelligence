@@ -115,8 +115,9 @@ include --reason saying which request of the owner's this belongs to, and make t
       without that flag it waits for the owner. A bot's own session never covers a change to a bot.
   intelligence bot propose post --channel <channel> --topic <title> --text <text>|@<file>|- --summary <text> [--ref <ref>]... [--owner <bot>] [--reason <text>] [--check <id>]
   intelligence bot propose post --topic-id <topic id> --text <text>|@<file>|- --summary <text> [--ref <ref>]... [--check <id>]
-      A message for Channels that the owner posts in their name by approving it (only they can): @<slug> in it wakes that
-      bot, @_<slug> only tells it. A bot in Channels posts there itself: intelligence bot comms post.
+      A message for Channels that the owner posts in their name by approving it (only they can; no grant
+      pre-approves it, so --auto-approve is refused): @<slug> in it wakes that bot, @_<slug> only tells it. A bot in
+      Channels posts there itself: intelligence bot comms post.
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339> [--too-late-after <RFC 3339>])
       [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]

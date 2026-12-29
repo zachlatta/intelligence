@@ -59,7 +59,7 @@ func (p proposalApproval) checkTx(ctx context.Context, tx pgx.Tx, cur AgentToken
 	}
 	if p.operation == ChannelPost {
 		// It is posted in the owner's name, and bots act on it as their word: no agent gives that.
-		return forbidden("only the account owner approves a message to post in Channels: it is posted in their name")
+		return errChannelPostOwnerOnly
 	}
 	if isPrivilegedProposal(p.operation) && !cur.HasAction(AgentTokenProposalApprovePrivileged) {
 		return forbidden("approving a %s proposal (creating or changing a workflow, bot, schedule, secret, or token) requires the separate %s permission", p.operation, AgentTokenProposalApprovePrivileged)

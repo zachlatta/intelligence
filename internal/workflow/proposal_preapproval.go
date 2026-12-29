@@ -56,6 +56,10 @@ type Preapproval struct {
 	CheckPending bool       // roll back a new question until the bot checks it
 }
 
+// errChannelPostOwnerOnly refuses a channel_post to any agent approval token or bot session, as an approval or a
+// pre-approval: it is posted in the owner's name, and bots act on it as their word.
+var errChannelPostOwnerOnly = forbidden("only the account owner approves a message to post in Channels: it is posted in their name")
+
 // ErrProposalNeedsCheck means File would have left a new proposal pending. Nothing was filed.
 var ErrProposalNeedsCheck = errors.New("check whether the owner needs to decide this proposal")
 
@@ -389,6 +393,9 @@ func (e *Engine) preapprovalTx(ctx context.Context, tx pgx.Tx, t AgentToken, p p
 	no := func(why string) (string, error) {
 		return "", forbidden("this agent's grant does not pre-approve this proposal: %s", why)
 	}
+	if p.op == ChannelPost {
+		return "", errChannelPostOwnerOnly
+	}
 	if p.hasSecretSlots {
 		return no("it declares secret slots, which only the owner fills")
 	}
@@ -571,6 +578,9 @@ func (t AgentToken) checkLaunchRepo(repo string, waits bool) error {
 // filed now. A stale proposal is marked stale and refused through refusal. The proposal, its event and the
 // token's log say who acted, with which token, on the owner's behalf.
 func (e *Engine) applyProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur AgentToken, agentID, action string, auto bool, p proposalRow, verifyErr error, refusal *error) (AgentTokenProposalResult, error) {
+	if p.op == ChannelPost { // posted in the owner's name: never by a grant, whatever checked it
+		return AgentTokenProposalResult{}, errChannelPostOwnerOnly
+	}
 	now := e.Now()
 	actor := agentTokenActorLabel(cur, agentID)
 	out := AgentTokenProposalResult{ProposalID: p.id, Status: "applied", Revision: p.rev, WorkflowID: p.workflowID()}

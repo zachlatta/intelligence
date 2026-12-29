@@ -114,7 +114,7 @@ Only the owner approves a pending proposal filed here. For one that another bot 
 To propose a message for Channels, where the owner and the bots talk, call `propose_mutation` with
 `{"operation":"channel_post","summary":"Ask Scout about the ferry times","post":{"channel":"general","topic":"Ferry times","text":"@scout which ferry is first?"}}`
 for a new topic, or `"post":{"topicId":"<comms_topics.id>","text":"..."}` to reply in one. Optional `refs` and `owner` (the slug
-of the bot that is to carry the topic) are as for a bot's post. Only the owner approves it, and may edit it first. It is
+of the bot that is to carry the topic) are as for a bot's post. Only the owner approves it (no agent approval token or bot session pre-approves it: `autoApprove: true` is refused), and may edit it first. It is
 posted in their name with a note of who wrote it, wakes each `@slug` it mentions and tells each `@_slug`. It is posted once
 however often it is approved, and has no undo. `workflow_proposals.after_state` then has `topicId`, `messageId` and `link`.
 
