@@ -462,7 +462,7 @@ func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
 		return pol, err
 	}
 	pol.workflowID = p.workflowID
-	r, err := b.resolve(ctx, b.DB, rt.AccountID, p, pol.name, "")
+	r, err := b.resolve(ctx, b.DB, rt.AccountID, p, Requested{Name: pol.name})
 	if err != nil {
 		return pol, err
 	}

@@ -321,6 +321,49 @@ func TestRunRepositorySecretsGrantPrecedence(t *testing.T) {
 	check("expired workflow", "granted")
 }
 
+// Two names of the same repository can have different live grants. Neither
+// insertion order nor which name pins the delivery may change the result.
+func TestRunRepositorySecretsConflictingAliases(t *testing.T) {
+	t.Parallel()
+	const name = "example/ENV_KEY"
+	proxy := GrantSpec{Catalog: name, PrincipalKind: "repo", Principal: demoRepo, Delivery: "proxy", Approval: "per_use"}
+	env := GrantSpec{Catalog: name, PrincipalKind: "repo", Principal: "Demo", Delivery: "exec_env"}
+	unpinned := GrantSpec{Catalog: name, PrincipalKind: "repo", Principal: "Demo", Approval: "per_run"}
+	for _, tc := range []struct {
+		name          string
+		first, second GrantSpec
+		broker, view  string
+	}{
+		{"proxy first", proxy, env, "ungranted", "ungranted"},
+		{"exec_env first", env, proxy, "ungranted", "ungranted"},
+		{"stricter first", proxy, unpinned, "per_use", "granted"},
+		{"stricter last", unpinned, proxy, "per_use", "granted"},
+	} {
+		for _, swap := range []bool{false, true} {
+			first, second := tc.first, tc.second
+			if swap {
+				first.Principal, second.Principal = second.Principal, first.Principal
+			}
+			t.Run(tc.name+"/"+first.Principal, func(t *testing.T) {
+				t.Parallel()
+				f := setup(t)
+				f.catalog(t, 1, CatalogEntry{Name: name, VaultItemID: "item-api", DeliveryDefault: "exec_env", Sensitivity: "low"})
+				f.repoRun(t, name)
+				f.grant(t, 1, first)
+				f.grant(t, 1, second)
+				got := f.fromRepo(t, name)
+				var state string
+				if err := f.d.Owner.QueryRow(ctx, `SELECT state FROM run_repository_secrets WHERE run_id = $1 AND name = $2`, f.run, name).Scan(&state); err != nil {
+					t.Fatal(err)
+				}
+				if got != tc.broker || state != tc.view {
+					t.Errorf("broker %s, view %s, want %s and %s", got, state, tc.broker, tc.view)
+				}
+			})
+		}
+	}
+}
+
 // A grant that puts a static value in the container serves a workflow's request, never a
 // repository's; an account-wide proxy grant serves both.
 func TestARepositorysRequestIsDeliveredByProxyOnly(t *testing.T) {

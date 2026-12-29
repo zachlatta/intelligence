@@ -130,7 +130,12 @@ SELECT e.run_id,
                       OR (sg.principal_kind = 'workflow' AND sg.principal = r.workflow_id::text)
                       OR (sg.principal_kind = 'repo' AND sg.principal IN (
                           rtrim(r.repo, '/'), regexp_replace(rtrim(r.repo, '/'), '^.*/', ''), lower(r.repo_url))))
-               ORDER BY CASE sg.principal_kind WHEN 'workflow' THEN 1 WHEN 'repo' THEN 2 ELSE 3 END
+               -- Match grant.beforeRepoAlias within a rank. A pin into the
+               -- container blocks a repository request under every alias.
+               ORDER BY CASE sg.principal_kind WHEN 'workflow' THEN 1 WHEN 'repo' THEN 2 ELSE 3 END,
+                        (coalesce(sg.delivery, 'proxy') <> 'proxy') DESC,
+                        CASE sg.approval WHEN 'per_use' THEN 2 WHEN 'per_run' THEN 1 ELSE 0 END DESC,
+                        sg.principal COLLATE "C", sg.id
                LIMIT 1
            ) = 'proxy' THEN 'granted'
            ELSE 'ungranted'

@@ -60,14 +60,26 @@ func TestEffectiveDelivery(t *testing.T) {
 func TestPickGrantPrefersTheMostSpecific(t *testing.T) {
 	t.Parallel()
 	gs := []grant{{ID: "a", Kind: "account_default"}, {ID: "w", Kind: "workflow"}, {ID: "r", Kind: "repo"}}
-	if g, ok := pickGrant(gs); !ok || g.ID != "w" {
+	if g, ok := pickGrant(gs, "repo"); !ok || g.ID != "w" {
 		t.Fatalf("picked %+v", g)
 	}
-	if g, ok := pickGrant(gs[:1]); !ok || g.ID != "a" {
+	if g, ok := pickGrant(gs[:1], "repo"); !ok || g.ID != "a" {
 		t.Fatalf("picked %+v", g)
 	}
-	if _, ok := pickGrant(nil); ok {
+	if _, ok := pickGrant(nil, "repo"); ok {
 		t.Fatal("no grants picked one")
+	}
+}
+
+func TestPickGrantBreaksRepositoryTiesByPrincipalThenID(t *testing.T) {
+	t.Parallel()
+	a := grant{ID: "b", Kind: "repo", Principal: "Demo"}
+	b := grant{ID: "a", Kind: "repo", Principal: "github.com/example/demo"}
+	c := grant{ID: "c", Kind: "repo", Principal: "Demo"}
+	for _, grants := range [][]grant{{b, c, a}, {a, c, b}} {
+		if got, ok := pickGrant(grants, "repo"); !ok || got.ID != a.ID {
+			t.Errorf("picked %q, want %q", got.ID, a.ID)
+		}
 	}
 }
 

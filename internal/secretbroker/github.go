@@ -624,7 +624,7 @@ func (b *Broker) githubAllowedIn(ctx context.Context, q querier, rt root, repo s
 	if err != nil {
 		return err
 	}
-	r, err := b.resolve(ctx, q, rt.AccountID, p, repo, "")
+	r, err := b.resolve(ctx, q, rt.AccountID, p, Requested{Name: repo})
 	if err != nil {
 		return err
 	}

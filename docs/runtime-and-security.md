@@ -389,8 +389,10 @@ no catalog entry, grants nothing and has no key for a value.
   another delivery, or one under the repository's other names (its last element or clone URL),
   which the broker might pick instead, is 409 until revoked; the same `DELETE` ends it.
 - **Which grant counts.** The run page follows the broker. A live workflow grant takes
-  precedence over a repository grant, which takes precedence over the account default. If the
-  winning grant requires delivery into the container, the repository request stays ungranted.
+  precedence over a repository grant, which takes precedence over the account default. At the
+  winning level, any grant that pins delivery into the container blocks the repository request,
+  even if another name for the same repository allows proxy delivery. Ties go to the stricter
+  approval, then the first principal in byte order, then the lowest grant ID.
   The grant page lists live repository grants under clone URLs and short names even if the file
   no longer requests the secret. Revoking one ends it for every repository matching that name.
 - **What it reaches.** Every V2 run that works in the repository and asks for the secret, whichever

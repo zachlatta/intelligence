@@ -57,11 +57,12 @@ func effectiveDelivery(grant *string, requested, catalogDefault string) string {
 
 // grant is one live secret_grants row that matched a run.
 type grant struct {
-	ID       string
-	Kind     string
-	Delivery *string
-	Approval *string
-	Access   *string
+	ID        string
+	Kind      string
+	Principal string
+	Delivery  *string
+	Approval  *string
+	Access    *string
 	// ExpiresAt is the grant's own deadline (nil: none). A lease delivered under the grant ends by
 	// it.
 	ExpiresAt *time.Time
@@ -83,16 +84,41 @@ const standingKind = "v2_workflows"
 var principalRank = map[string]int{standingKind: -1, "account_default": 0, "repo": 1, "workflow": 2}
 
 // pickGrant is the most specific of the grants that matched: a workflow's over a repository's over
-// the account's default.
-func pickGrant(gs []grant) (grant, bool) {
+// the account's default. Only repository requests are restricted to proxy
+// delivery, so a non-proxy pin blocks those requests alone when aliases tie.
+func pickGrant(gs []grant, source string) (grant, bool) {
 	var best grant
 	found := false
 	for _, g := range gs {
-		if !found || principalRank[g.Kind] > principalRank[best.Kind] {
+		if !found || principalRank[g.Kind] > principalRank[best.Kind] ||
+			(source == "repo" && g.Kind == best.Kind && g.beforeRepoAlias(best)) {
 			best, found = g, true
 		}
 	}
 	return best, found
+}
+
+// beforeRepoAlias matches run_repository_secrets. A pinned container delivery
+// rules out proxy even if another alias allows it. Otherwise take the stricter
+// approval, then compare names bytewise (SQL COLLATE "C") and UUIDs.
+func (g grant) beforeRepoAlias(other grant) bool {
+	blocks := func(g grant) bool { return g.Delivery != nil && *g.Delivery != "proxy" }
+	if blocks(g) != blocks(other) {
+		return blocks(g)
+	}
+	approval := func(g grant) int {
+		if g.Approval == nil {
+			return 0
+		}
+		return approvalRank[*g.Approval]
+	}
+	if a, b := approval(g), approval(other); a != b {
+		return a > b
+	}
+	if g.Principal != other.Principal {
+		return g.Principal < other.Principal
+	}
+	return g.ID < other.ID
 }
 
 // repoPrincipals are the names a run's repository matches a repo grant by: the checkout's

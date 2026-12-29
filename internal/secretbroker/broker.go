@@ -207,9 +207,10 @@ func (r resolved) access(asked *string, admitted string) string {
 	return effectiveAccess(r.grant.Access, asked)
 }
 
-// resolve finds name in the account's catalog and the most specific live grant of it to p.
+// resolve finds the requested entry and the most specific live grant of it to p.
 // It is a DeniedError when there is no such entry or no grant.
-func (b *Broker) resolve(ctx context.Context, q querier, account int64, p principals, name, requested string) (resolved, error) {
+func (b *Broker) resolve(ctx context.Context, q querier, account int64, p principals, req Requested) (resolved, error) {
+	name := req.Name
 	var r resolved
 	var rule []byte
 	err := q.QueryRow(ctx, `SELECT id::text, name, engine, vault_item_id, field, delivery_default, sensitivity, approval,
@@ -233,7 +234,7 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 	// V2 runs created at or after it was granted, and only for PDW (README "Secret broker",
 	// Standing PDW). full: standing access was raised to full before the run was created; read off
 	// the row as JSON, so on a schema that has no full_access_at yet the grant is what it was, read.
-	rows, err := q.Query(ctx, `SELECT id::text, principal_kind, delivery, approval, access, expires_at,
+	rows, err := q.Query(ctx, `SELECT id::text, principal_kind, principal, delivery, approval, access, expires_at,
 			superseded_at IS NOT NULL AND $5 >= superseded_at AS moved,
 			coalesce($5 >= (to_jsonb(secret_grants) ->> 'full_access_at')::timestamptz, false) AS full_access
 		FROM secret_grants
@@ -256,7 +257,7 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 	_, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (struct{}, error) {
 		var g grant
 		var moved, fullAccess bool
-		if err := row.Scan(&g.ID, &g.Kind, &g.Delivery, &g.Approval, &g.Access, &g.ExpiresAt, &moved, &fullAccess); err != nil {
+		if err := row.Scan(&g.ID, &g.Kind, &g.Principal, &g.Delivery, &g.Approval, &g.Access, &g.ExpiresAt, &moved, &fullAccess); err != nil {
 			return struct{}{}, err
 		}
 		full = full || (g.Kind == standingKind && fullAccess)
@@ -270,7 +271,7 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 	if err != nil {
 		return r, err
 	}
-	g, ok := pickGrant(gs)
+	g, ok := pickGrant(gs, req.Source)
 	if ok && readCap {
 		read := "read"
 		g.Access = &read
@@ -279,7 +280,7 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 		return r, &DeniedError{Reason: name + " is not granted to this run's workflow, repository or account"}
 	}
 	r.grant = g
-	r.delivery = effectiveDelivery(g.Delivery, requested, r.DeliveryDefault)
+	r.delivery = effectiveDelivery(g.Delivery, req.Delivery, r.DeliveryDefault)
 	r.approval = effectiveApproval(r.Approval, r.Sensitivity, g.Approval)
 	if g.Kind == standingKind {
 		if r.approval, err = b.standingApproval(ctx, q, r, p); err != nil {
@@ -362,7 +363,7 @@ func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Re
 				return err
 			}
 			d := Decision{Name: req.Name}
-			r, err := b.resolve(ctx, tx, account, p, req.Name, req.Delivery)
+			r, err := b.resolve(ctx, tx, account, p, req)
 			var denied *DeniedError
 			switch {
 			case errors.As(err, &denied):
@@ -743,11 +744,11 @@ func (b *Broker) policy(ctx context.Context, q querier, rt root, name, want stri
 	if err != nil {
 		return resolved{}, "", err
 	}
-	req := ""
+	req := Requested{Name: name, Source: source}
 	if requested != nil {
-		req = *requested
+		req.Delivery = *requested
 	}
-	r, err := b.resolve(ctx, q, rt.AccountID, p, name, req)
+	r, err := b.resolve(ctx, q, rt.AccountID, p, req)
 	if err != nil {
 		return resolved{}, "", err
 	}
