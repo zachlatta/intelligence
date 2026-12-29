@@ -1913,7 +1913,8 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   preserved), `run_artifacts` (each
   checkpoint file's object key, size, sha256, head, branch, base and expiry, 14 days) and
   `run_agent_transcripts` (above). A host client that restarts picks its running run containers up
-  again from `run.json` in each run's directory.
+  again from `run.json` in each run's directory, and goes on with a start whose environment was being
+  made ready (Repository environments, A replaced host client).
 
 ### Repository environments (V2)
 
@@ -2022,9 +2023,27 @@ a setup calls are the checkout's own, so a restarted container runs them as the 
 
 The container's `/tmp` is `noexec`, for setup, gates and agents alike: work that writes a script there
 and runs it needs `env: {TMPDIR: /work/tmp}` and a setup that makes the directory. They run once a
-start, a restart onto a kept checkout included, so write a setup that can run again. A
+start, a new container on a kept checkout included, so write a setup that can run again. A
 failure fails the start, and the run's error has the command, its exit code and the last 20 lines of
 its output (and a service's own), credentials redacted; it is not retried as a passing fault is.
+
+**A replaced host client.** A host client that updates itself is gone at once, but the run's container
+runs on, and so does its setup. The server then sends the same create command again, and the new client
+goes on with the start instead of making the container anew (`internal/runner/rejoin.go`): nothing of the
+services, setup and check is done twice, and a phase already reported is not reported again.
+
+- It needs a start that got as far as `services`, on a record (`run.json`, `start`) of this very command: the
+  same generation, container, image, repository, branch and token scope. The container must run, its status
+  must be readable, and the server must still take the run's credential, which a newer generation, a move or
+  the run's end revokes. In any other case, a start still cloning and a record from an older host client
+  included, the create command does what it always did: it removes the container and does the whole setup
+  again. The first update to a client with this therefore still restarts a setup in progress.
+- `ready` still needs the setup and check to have ended. The proof the runner hands back (No login during setup, below)
+  is kept in the record, which no container sees, so a setup cannot pass for finished while no client looks.
+- A setup or check that failed meanwhile fails the start, as it would have with a client there.
+- The start's time counts from when its container was made, the time without a client included.
+- Only an abrupt end is gone on with. A host client that is told to stop (SIGTERM) still ends its starts.
+- Such a start does not refresh the host's saved copies. A later start does.
 
 **Trying a file.** `intelligence environment try [commit]`, run by an agent in a V2 run's checkout,
 takes a commit of it (`HEAD` unless named; uncommitted changes are not tried) and starts it as a run of

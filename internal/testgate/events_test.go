@@ -51,7 +51,7 @@ func TestDockerEvidence(t *testing.T) {
 	f.write("internal/runner/base.go", "changed")
 	c := f.host(runner)[0]
 	var in string
-	for _, name := range []string{"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerPostgresNeedsEachCapability", "TestEnvironmentRestartBeforeUpdateOnDocker", "TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker"} {
+	for _, name := range []string{"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerPostgresNeedsEachCapability", "TestEnvironmentRestartBeforeUpdateOnDocker", "TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker", "TestAReplacedHostClientOnDocker"} {
 		in += event("runner", name, "pass", "")
 	}
 	if err := c.verify(strings.NewReader(in), &bytes.Buffer{}); err == nil {

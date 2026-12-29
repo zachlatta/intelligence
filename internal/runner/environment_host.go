@@ -55,7 +55,7 @@ func (m *Manager) loadEnvironment(ctx context.Context, r *run, root string, adop
 		return err
 	}
 	if adopt {
-		// Only Create drives the setup handshake. Its replay replaces this container.
+		// Only Create drives the setup handshake: its replay goes on with it, or replaces this container (rejoin).
 		return nil
 	}
 	r.env.worked = pin.Worked
@@ -195,6 +195,10 @@ func (m *Manager) environmentPhase(ctx context.Context, r *run, phase string) er
 	}
 	switch {
 	case phase == PhaseSetup && r.setup.given() && r.setup.again == "":
+		// Before the runner can use it: whoever follows the start knows what to do if it does not serve.
+		if err := m.noteStep(r, func(st *startRecord) { st.SavedID, st.Saved = r.setup.id, &r.setup.copy }); err != nil {
+			return err
+		}
 		if err := writeFileAtomic(filepath.Join(r.dir, "io", EnvSetupCopyName), nil, 0o600); err != nil {
 			return err
 		}

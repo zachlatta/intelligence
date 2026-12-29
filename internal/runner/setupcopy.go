@@ -293,6 +293,9 @@ func (m *Manager) setupAgain(ctx context.Context, r *run, why string) (bool, err
 		return false, nil
 	}
 	s.again = cmp.Or(exitTail(redactOutput(why), 2, 300), "no reason given")
+	if err := m.noteStep(r, func(st *startRecord) { st.Again = s.again }); err != nil {
+		return false, err
+	}
 	m.cfg.Logf("runner: run %s: its saved setup did not serve, setting up from nothing: %s", r.st.RunID, s.again)
 	return true, m.removeServices(ctx, r.st.RunID, r.st.Generation)
 }

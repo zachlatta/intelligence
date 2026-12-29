@@ -98,7 +98,7 @@ func optionalDockerSkip(key, log string) bool {
 		return reason == "set INTELLIGENCE_REGISTRY_TEST=1 to pull an image and remove it" ||
 			reason == "no image to pull and remove: the host has it already" ||
 			reason == "no image to pull and remove: the registry is unavailable"
-	case "runner/TestEnvironmentOnDocker", "runner/TestEnvironmentRestartBeforeUpdateOnDocker", "runner/TestTryOnDocker", "runner/TestSavedSetupOnDocker", "runner/TestOwnChecksOnDocker":
+	case "runner/TestEnvironmentOnDocker", "runner/TestEnvironmentRestartBeforeUpdateOnDocker", "runner/TestTryOnDocker", "runner/TestSavedSetupOnDocker", "runner/TestOwnChecksOnDocker", "runner/TestAReplacedHostClientOnDocker":
 		return strings.HasPrefix(reason, "this host cannot fence run networks (INTELLIGENCE_NETFW_NFT): nft -c -f -: ") ||
 			(key == "runner/TestEnvironmentOnDocker" && reason == "Docker's own bridge cannot reach the internet, so the refusals below would prove nothing")
 	}

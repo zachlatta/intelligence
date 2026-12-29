@@ -35,7 +35,7 @@ var webTests = []string{
 
 var dockerTests = []string{
 	"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerRemovesOnlyAnUnusedImage",
-	"TestDockerPostgresNeedsEachCapability", "TestEnvironmentOnDocker", "TestEnvironmentRestartBeforeUpdateOnDocker",
+	"TestDockerPostgresNeedsEachCapability", "TestEnvironmentOnDocker", "TestEnvironmentRestartBeforeUpdateOnDocker", "TestAReplacedHostClientOnDocker",
 	"TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker",
 }
 

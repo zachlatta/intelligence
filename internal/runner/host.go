@@ -253,6 +253,9 @@ type state struct {
 	Isolated bool `json:"isolated,omitempty"`
 	// CreatedAt is when this container generation was created on this host.
 	CreatedAt time.Time `json:"created_at,omitzero"`
+	// Start is what the next host client needs to follow this start to its end (rejoin.go); nil before the
+	// container is made, and in the record of a host client from before it.
+	Start *startRecord `json:"start,omitempty"`
 }
 
 // owner is the server path of the run (or bot turn) the container belongs to.
@@ -281,6 +284,8 @@ type run struct {
 	closed atomic.Bool
 	// env is the start's own view of the run's environment.
 	env envStart
+	// rejoined: an earlier host client made the container and did part of the start (rejoin.go).
+	rejoined bool
 	// copy is the start's part in the host's saved copies.
 	copy *startCopy
 	// setup is the start's part in its saved setups.
@@ -564,6 +569,13 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		return CreateResult{}, err
 	}
 	m.noteAsked(spec.RunID, spec.Generation)
+	if r, err := m.rejoin(ctx, spec, name); r != nil {
+		if err != nil {
+			defer m.lockRun(spec.RunID)()
+			return m.failStart(ctx, r, err)
+		}
+		return m.finishStart(ctx, r)
+	}
 	// The credential first: a stale generation is refused here, before the run's newer container,
 	// which this host may be running, is touched. Minting a newer one revokes the older's.
 	root, err := m.api.mintRoot(ctx, spec.owner(), name, spec.Generation, spec.Image)
@@ -572,19 +584,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	// From here what the start does to the run on this host is one generation's at a time: its
 	// lock is held but while it waits for the container to be ready.
-	unlock := m.lockRun(spec.RunID)
-	held := true
-	lock := func() {
-		if !held {
-			unlock, held = m.lockRun(spec.RunID), true
-		}
-	}
-	release := func() {
-		if held {
-			held = false
-			unlock()
-		}
-	}
+	release := sync.OnceFunc(m.lockRun(spec.RunID))
 	defer release()
 	if m.removedBefore(spec.RunID, spec.Generation) {
 		// The run was removed while its credential was on its way: the removal stands, and this
@@ -640,39 +640,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	st := state{RunID: spec.RunID, Container: name, Generation: spec.Generation, Image: spec.Image, Repo: spec.Repo,
 		Branch: spec.Branch, Base: spec.Base, Providers: spec.Providers, Routes: spec.Routes, CapTokens: spec.CapTokens, Paseo: !spec.NoPaseo,
 		BotID: spec.BotID, CreatedAt: m.now().UTC(), Transcripts: kept}
-	reportWith := func(ctx context.Context, phase, detail, head, restored string) {
-		if err := m.api.report(ctx, st.owner(), phaseReport{ContainerID: name, Generation: spec.Generation, Image: spec.Image,
-			Phase: phase, Detail: detail, Head: head, Restored: restored}); err != nil {
-			m.cfg.Logf("runner: run %s: reporting %s: %v", spec.RunID, phase, err)
-		}
-	}
-	report := func(phase, detail, head, restored string) { reportWith(ctx, phase, detail, head, restored) }
-	report(PhaseCreating, "", "", "")
 	r := &run{checking: make(chan struct{}, 1), st: st, dir: dir, env: envStart{on: spec.Repo != "" && spec.BotID == "", cpus: spec.CPUs, memoryMB: spec.MemoryMB}}
-	fail := func(err error) (CreateResult, error) {
-		lock() // no newer generation's start acts on the run while this one tears down
-		if r.removed.Load() {
-			// The removal tore it all down and reported it removed: nothing is left to do or say.
-			if !errors.Is(err, errRunRemoved) {
-				err = fmt.Errorf("%w (%v)", errRunRemoved, err)
-			}
-			return CreateResult{}, err
-		}
-		// The start may have failed because its command's time ran out or the host client is
-		// stopping: its teardown and its report still happen, in their own bounded time, so the
-		// server's record says failed rather than the phase it was in.
-		cctx, cancel := m.cleanupContext(ctx)
-		defer cancel()
-		// The work directory stays: it may be a surviving checkout with work no checkpoint has.
-		if cerr := m.teardown(cctx, r, "container_exit", failedStart); cerr != nil {
-			err = fmt.Errorf("%w (and its cleanup failed: %v)", err, cerr)
-		}
-		if IsEnvironmentFailure(err.Error()) {
-			err = fmt.Errorf("%w%s", err, environmentRecovery)
-		}
-		reportWith(cctx, PhaseFailed, err.Error(), "", "")
-		return CreateResult{}, err
-	}
+	m.reportStart(ctx, r, PhaseCreating, "", "", "")
+	fail := func(err error) (CreateResult, error) { return m.failStart(ctx, r, err) }
 	r.setRoot(root)
 	if dirErr != nil {
 		return fail(dirErr)
@@ -756,6 +726,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if err != nil {
 		return fail(err)
 	}
+	if err := m.recordStart(r); err != nil {
+		return fail(fmt.Errorf("recording the start: %w", err))
+	}
 	if err := m.cfg.Engine.Run(ctx, cs); err != nil {
 		return fail(err)
 	}
@@ -763,28 +736,68 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	m.runs[spec.RunID] = r
 	m.mu.Unlock()
 	release()
+	return m.finishStart(ctx, r)
+}
+
+// finishStart waits for r's container, which runs and is in m.runs, and completes its start. The caller does
+// not hold the run's start lock.
+func (m *Manager) finishStart(ctx context.Context, r *run) (CreateResult, error) {
 	status, err := m.waitReady(ctx, r)
 	r.setup.stop()
+	defer m.lockRun(r.st.RunID)() // no newer generation's start acts on the run while this one ends
 	if err != nil {
-		return fail(err)
+		return m.failStart(ctx, r, err)
 	}
-	lock()
 	if r.removed.Load() {
-		return fail(errRunRemoved)
+		return m.failStart(ctx, r, errRunRemoved)
 	}
 	if n, ok := m.superseded(r); ok {
-		return fail(fmt.Errorf("the run container was replaced by a newer generation (%d) on this host", n))
+		return m.failStart(ctx, r, fmt.Errorf("the run container was replaced by a newer generation (%d) on this host", n))
 	}
 	if r.st.Paseo {
-		if _, err := m.Paseo(ctx, spec.RunID); err != nil {
-			return fail(fmt.Errorf("connecting to the run's Paseo daemon: %w", err))
+		if _, err := m.Paseo(ctx, r.st.RunID); err != nil {
+			return m.failStart(ctx, r, fmt.Errorf("connecting to the run's Paseo daemon: %w", err))
 		}
 	}
 	m.startRenewal(r)
-	report(PhaseReady, r.copy.checkoutDetail(status.Checkout), status.Head, status.Restored)
+	m.reportStart(ctx, r, PhaseReady, r.copy.checkoutDetail(status.Checkout), status.Head, status.Restored)
 	m.refreshCopyLater(r, r.copy, status.Checkout)
-	return CreateResult{Container: name, Generation: spec.Generation, Head: status.Head, Restored: status.Restored,
-		Branch: spec.Branch, Base: status.Base}, nil
+	return CreateResult{Container: r.st.Container, Generation: r.st.Generation, Head: status.Head, Restored: status.Restored,
+		Branch: r.st.Branch, Base: status.Base}, nil
+}
+
+// failStart ends r's start for err: it tears down what the start made and reports it failed. The caller holds
+// the run's start lock.
+func (m *Manager) failStart(ctx context.Context, r *run, err error) (CreateResult, error) {
+	if r.removed.Load() {
+		// The removal tore it all down and reported it removed: nothing is left to do or say.
+		if !errors.Is(err, errRunRemoved) {
+			err = fmt.Errorf("%w (%v)", errRunRemoved, err)
+		}
+		return CreateResult{}, err
+	}
+	// The start may have failed because its command's time ran out or the host client is
+	// stopping: its teardown and its report still happen, in their own bounded time, so the
+	// server's record says failed rather than the phase it was in.
+	cctx, cancel := m.cleanupContext(ctx)
+	defer cancel()
+	// The work directory stays: it may be a surviving checkout with work no checkpoint has.
+	if cerr := m.teardown(cctx, r, "container_exit", failedStart); cerr != nil {
+		err = fmt.Errorf("%w (and its cleanup failed: %v)", err, cerr)
+	}
+	if IsEnvironmentFailure(err.Error()) {
+		err = fmt.Errorf("%w%s", err, environmentRecovery)
+	}
+	m.reportStart(cctx, r, PhaseFailed, err.Error(), "", "")
+	return CreateResult{}, err
+}
+
+// reportStart tells the server the phase of r's start.
+func (m *Manager) reportStart(ctx context.Context, r *run, phase, detail, head, restored string) {
+	if err := m.api.report(ctx, r.st.owner(), phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation, Image: r.st.Image,
+		Phase: phase, Detail: detail, Head: head, Restored: restored}); err != nil {
+		m.cfg.Logf("runner: run %s: reporting %s: %v", r.st.RunID, phase, err)
+	}
 }
 
 // runnerEnv is the environment of the container of st, a run's or a try's: what its runner needs and
@@ -838,6 +851,15 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 	ioDir := filepath.Join(r.dir, "io")
 	limit := m.cfg.ReadyTimeout + m.startAllowance(r)
 	started := m.now()
+	if r.rejoined {
+		// The time without a host client counts too.
+		if began := r.st.Start.Began; began.Before(started) {
+			started = began
+		}
+		if r.setup != nil && r.setup.again != "" {
+			limit += m.startAllowance(r)
+		}
+	}
 	last := ""
 	checks := 0
 	for {
@@ -851,6 +873,8 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 			return s, fmt.Errorf("the run container was replaced by a newer generation (%d) on this host", n)
 		}
 		if err == nil && s.Phase != last {
+			// The first phase a rejoined start sees may be one its last host client reported, or did its part of.
+			seen := r.rejoined && last == ""
 			last = s.Phase
 			switch s.Phase {
 			case PhaseReady:
@@ -878,13 +902,26 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 				}
 				if r.try != nil {
 					r.try.began(s.Phase, m.now())
+				} else if seen && r.st.Start.Reported == s.Phase {
+					m.cfg.Logf("runner: run %s: %s goes on under this host client", r.st.RunID, s.Phase)
 				} else if rerr := m.api.report(ctx, r.st.owner(), phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation,
 					Phase: s.Phase, Detail: detail, Head: s.Head}); rerr != nil {
 					m.cfg.Logf("runner: run %s: reporting %s: %v", r.st.RunID, s.Phase, rerr)
+				} else if nerr := m.noteStep(r, func(st *startRecord) { st.Reported = s.Phase }); nerr != nil {
+					m.cfg.Logf("runner: run %s: recording that %s was reported: %v", r.st.RunID, s.Phase, nerr)
 				}
 			}
 			switch s.Phase {
 			case PhaseServices, PhaseSetup, PhaseCheck:
+				if seen && exists(filepath.Join(ioDir, envGoName(s.Phase))) {
+					break // the last host client gave its go
+				}
+				if seen && s.Phase == PhaseServices {
+					// It may have started some. Nothing of the run's has used them.
+					if err := m.removeServices(ctx, r.st.RunID, r.st.Generation); err != nil {
+						return s, err
+					}
+				}
 				if err := m.environmentPhase(ctx, r, s.Phase); err != nil {
 					return s, err
 				}
