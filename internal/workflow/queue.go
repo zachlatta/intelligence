@@ -466,8 +466,7 @@ func (c *capacity) charge(workflow string) (cpuPct, load float64) {
 }
 
 // loadCapacity reads host's capacity (see roomDecision), to judge the runs on it and a candidate of
-// workflowID ("" when the candidate is one of them). A run asks for room, so it ends the making of a
-// saved setup there.
+// workflowID ("" when the candidate is one of them). Reading it never ends a saved setup.
 func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID string) (*capacity, error) {
 	ov, err := loadHostOverride(ctx, tx, host)
 	if err != nil {
@@ -633,21 +632,23 @@ func (e *Engine) claimSetupMemory(ctx context.Context, tx pgx.Tx, r run) error {
 		return err
 	}
 	k := r.candidate(now)
-	p := c.project(k, false)
-	if p.kHeadroom == 0 {
+	if c.project(k, false).kHeadroom == 0 {
 		return nil
 	}
-	free := float64(c.m.MemTotal) - max(p.used, 0) - float64(c.limits.ReservedMemoryBytes)
-	if p.starts+p.peak()+float64(booked) > free {
-		return scheduler.YieldBuild(ctx, tx, r.Host, now)
-	}
-	// Even when the bytes just fit, keeping the build may breach the
-	// admission thresholds. Only change memory in this comparison.
-	if !r.skipsQueue() && c.fits(k, false) == "" {
-		c.m.MemMin -= booked
-		if c.fits(k, false) != "" {
-			return scheduler.YieldBuild(ctx, tx, r.Host, now)
+	// Apply the same policy both ways. A light run can start past another
+	// run's peak, and a ballooned host can grow to meet that peak.
+	fits := func() bool {
+		if r.skipsQueue() {
+			return c.fitsHard(k) == ""
 		}
+		return c.fits(k, false) == ""
+	}
+	if !fits() {
+		return nil
+	}
+	c.m.MemMin -= booked
+	if !fits() {
+		return scheduler.YieldBuild(ctx, tx, r.Host, now)
 	}
 	return nil
 }

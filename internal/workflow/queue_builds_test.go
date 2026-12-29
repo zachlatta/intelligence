@@ -57,6 +57,51 @@ func TestCapacityReadsLeaveSavedSetupRunning(t *testing.T) {
 	}
 }
 
+func queuedFinderBesideSetup(t *testing.T, free, used int64) *containerTrainRig {
+	t.Helper()
+	g := hostMakingSetup(t)
+	g.exec(`UPDATE host_minutes SET mem_available_min = $1 WHERE host = 'worker-a'`, free<<30)
+	g.exec(`INSERT INTO saved_setup_build_minutes (build_id, account_id, minute, mem)
+		SELECT id, account_id, $1, $2 FROM saved_setup_builds`, g.now.Truncate(time.Minute), used<<30)
+	g.exec(`UPDATE hosts SET providers = '[{"name":"claude","models":[{"id":"sonnet"}]}]'`)
+	g.exec(`UPDATE workflow_versions SET definition = '{"host":"worker-a","project":{"mode":"match","provider":"claude","model":"sonnet"},
+		"steps":[{"id":"work","title":"Work","instructions":"go"}]}'`)
+	g.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, host_named, title, input, status, runtime, created_at, updated_at, estimated_memory_bytes)
+		VALUES (1, $1, 1, 'worker-a', true, 'task', 'work', 'queued', 'paseo', $2, $2, $3)`, g.wf, g.now, finderMemory)
+	return g
+}
+
+func TestFinderAndSetupAdmissionPolicy(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		free, peak int64
+		build      string
+	}{
+		{"light", 7, 8, "running"},
+		{"balloon", 5, 8, "running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := queuedFinderBesideSetup(t, tc.free, 4)
+			g.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, runtime, created_at, updated_at, estimated_memory_bytes)
+				VALUES (1, $1, 1, 'worker-a', 'active', 'work', 'running', 'paseo', $2, $2, $3)`, g.wf, g.now.Add(-time.Hour), tc.peak<<30)
+			if tc.name == "balloon" {
+				g.exec(`UPDATE hosts SET mem_ceiling_bytes = $1 WHERE name = 'worker-a'`, 32<<30)
+			}
+			if err := g.e.StartQueued(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := g.one("SELECT status FROM workflow_runs WHERE title = 'task'"); got != FindingProject {
+				t.Errorf("finder %s: %s", got, g.one("SELECT queue_reason FROM workflow_runs WHERE title = 'task'"))
+			}
+			if got := g.one("SELECT result FROM saved_setup_builds"); got != tc.build {
+				t.Errorf("build = %s, want %s", got, tc.build)
+			}
+		})
+	}
+}
+
 func TestV1AdmissionTakesOnlyNeededSetupMemory(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -71,15 +116,7 @@ func TestV1AdmissionTakesOnlyNeededSetupMemory(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			g := hostMakingSetup(t)
-			g.exec(`UPDATE host_minutes SET mem_available_min = $1 WHERE host = 'worker-a'`, tc.free<<30)
-			g.exec(`INSERT INTO saved_setup_build_minutes (build_id, account_id, minute, mem)
-				SELECT id, account_id, $1, $2 FROM saved_setup_builds`, g.now.Truncate(time.Minute), tc.used<<30)
-			g.exec(`UPDATE hosts SET providers = '[{"name":"claude","models":[{"id":"sonnet"}]}]'`)
-			g.exec(`UPDATE workflow_versions SET definition = '{"host":"worker-a","project":{"mode":"match","provider":"claude","model":"sonnet"},
-				"steps":[{"id":"work","title":"Work","instructions":"go"}]}'`)
-			g.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, host_named, title, input, status, runtime, created_at, updated_at, estimated_memory_bytes)
-				VALUES (1, $1, 1, 'worker-a', true, 'task', 'work', 'queued', 'paseo', $2, $2, $3)`, g.wf, g.now, finderMemory)
+			g := queuedFinderBesideSetup(t, tc.free, tc.used)
 			if err := g.e.StartQueued(t.Context()); err != nil {
 				t.Fatal(err)
 			}
