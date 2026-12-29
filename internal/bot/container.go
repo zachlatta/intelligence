@@ -124,19 +124,19 @@ func (ContainerLauncher) RunGate(context.Context, pgx.Tx, GateSpec) (Dispatch, e
 	return Dispatch{}, ErrContainerGate
 }
 
-// TurnContainer is the runtime of the account's turn id that host runs and, for a container
-// turn, the container its run credential is bound to ("" until the host minted it). A turn
-// another host runs is ErrNotFound.
-func (s *Store) TurnContainer(ctx context.Context, account int64, host, id string) (runtime, container string, err error) {
+// TurnContainer returns the turn's runtime, bound container (empty until mint) and whether
+// the turn is active. Another account's or host's turn is ErrNotFound.
+func (s *Store) TurnContainer(ctx context.Context, account int64, host, id string) (runtime, container string, active bool, err error) {
 	if !uuidRe.MatchString(id) {
-		return "", "", ErrNotFound
+		return "", "", false, ErrNotFound
 	}
-	err = s.DB.QueryRow(ctx, `SELECT runtime, container_id FROM bot_turns WHERE id = $1 AND account_id = $2 AND host = $3`,
-		id, account, host).Scan(&runtime, &container)
+	err = s.DB.QueryRow(ctx, `SELECT runtime, container_id, status IN ('starting', 'running')
+		FROM bot_turns WHERE id = $1 AND account_id = $2 AND host = $3`,
+		id, account, host).Scan(&runtime, &container, &active)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", "", ErrNotFound
+		return "", "", false, ErrNotFound
 	}
-	return runtime, container, err
+	return runtime, container, active, err
 }
 
 // BindContainer records the container a container turn's run credential is bound to: the first

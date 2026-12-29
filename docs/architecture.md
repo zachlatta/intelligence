@@ -55,10 +55,11 @@ One binary, with these commands:
   row by default (NULL is an empty field, JSON values are JSON), `--table` aligned columns, `--json`
   the server's answer. `intelligence schema [<filter>]` lists the public tables and views with
   their descriptions, `intelligence describe <name>` one relation's columns, and `intelligence
-  readme` prints the SQL guide (the MCP readme, with these commands for its tools). Not inside a V2
-  run's container: its agent socket serves only the run's own moves.
+  readme` prints the SQL guide (the MCP readme, with these commands for its tools). V2 bot turns
+  send queries through their agent socket to `POST /api/bot-turns/{id}/sql`. V2 workflow run
+  containers cannot use SQL.
 - `intelligence bot ls|show|create|reflect|message|profile|file|routine|reply|advise|quiet|notify|done|fail|session|runs`: bots
-  (Bots, below). `ls` and `show <slug|id>` read through `/api/sql` with the host's key; `create`,
+  (Bots, below). `ls` and `show <slug|id>` read the same way as `intelligence sql`. `create`,
   `reflect`, `message`, `file put|rm` and `routine create|update|run|test-gate` act with an agent approval token; `reply`,
   `advise`, `quiet`, `check`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
   `done`, `fail`, `session request|status|revoke`,
@@ -157,7 +158,7 @@ Each account reads through two connection pools, both as its one role, so slow S
 waiting for a connection. The page pool (4 connections, `application_name` `intelligence-page`) serves
 pages, the API routes and what a page itself asks `/api/sql` from a signed-in browser. The SQL pool
 (3 connections, `intelligence-sql`) serves the queries callers write: `/api/sql` with a host key or a
-read-only SQL token, the MCP read tools and a bot card's `query`. Heavy queries there still wait for
+read-only SQL token, container bot turn SQL, the MCP read tools and a bot card's `query`. Heavy queries there still wait for
 each other. A request that waits over 250 ms for a connection is logged with the pool's name.
 
 Before each deploy the contract is checked (`db.CheckContract`): every relation is in `public` and

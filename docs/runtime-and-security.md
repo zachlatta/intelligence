@@ -1717,7 +1717,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|live-checks|secrets/fetch)`,
   with the host key added host-side. The host itself answers `/v2/environment/try` (Repository
   environments (V2), Trying a file). A container bot turn's socket forwards only its own turn's
-  `/v2/bot-turns/{id}/(reply|advise|quiet|notify|files|owner-profile|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate|cancel)`
+  `/v2/bot-turns/{id}/(reply|advise|quiet|notify|files|sql|owner-profile|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate|cancel)`
   and `.../workflows/<id>/runs`, with the run credential and the container id added too, and of the
   agent's headers only `Accept`, `X-Paseo-Agent-Id` and `Idempotency-Key` (Bots, V2 container turns
   and Agent sessions).

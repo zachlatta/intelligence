@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -132,13 +133,79 @@ func TestSQLCLIRefusesAndReports(t *testing.T) {
 	if code, out, errOut := runSQLCLI(t, boxHome(t, trunc.URL), "", "sql", "--limit", "1", "SELECT 1"); code != 0 || out != "n\n1\n" || !strings.Contains(errOut, "truncated") {
 		t.Fatalf("truncated: %d %q %q", code, out, errOut)
 	}
+}
 
-	// Not through a run container's agent socket: it serves only the run's own routes.
-	env := map[string]string{"HOME": home, runner.EnvAgentSock: filepath.Join(t.TempDir(), "agent.sock")}
-	var out, errb bytes.Buffer
-	if code := SQLCLI(t.Context(), "sql", []string{"SELECT 1"}, func(k string) string { return env[k] }, strings.NewReader(""), &out, &errb, http.DefaultClient); code != 1 ||
-		!strings.Contains(errb.String(), "inside a run's container") {
-		t.Fatalf("in a container: %d %q", code, errb.String())
+func TestSQLOverBotTurnSocket(t *testing.T) {
+	t.Parallel()
+	sock := filepath.Join(t.TempDir(), "sql.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, sent := sqlServer(t, http.StatusOK, `{"columns":[{"name":"name"}],"rows":[["example"]],"rowCount":1}`)
+	srv := &http.Server{Handler: s.Config.Handler}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	env := map[string]string{runner.EnvAgentSock: sock, "INTELLIGENCE_BOT_TURN_ID": testTurn, "PASEO_AGENT_ID": "agent-1"}
+	getenv := func(k string) string { return env[k] }
+	for _, tc := range []struct {
+		cmd     string
+		args    []string
+		queries []string
+		limit   int
+	}{
+		{"sql", []string{"--limit", "3", "SELECT 1"}, []string{"SELECT 1"}, 3},
+		{"schema", []string{"bots"}, []string{"ILIKE '%bots%'"}, 10000},
+		{"describe", []string{"bots"}, []string{"c.relname = 'bots'"}, 10000},
+		{"bot", []string{"ls"}, []string{"FROM bot_status"}, 1000},
+		{"bot", []string{"list"}, []string{"FROM bot_status"}, 1000},
+		{"bot", []string{"show", "example"}, []string{"FROM bot_status", "FROM bot_files", "FROM bot_routine_status"}, 1000},
+	} {
+		var out, errb bytes.Buffer
+		before := len(*sent)
+		var code int
+		if tc.cmd == "bot" {
+			code = BotCLI(t.Context(), tc.args, getenv, nil, &out, &errb, nil)
+		} else {
+			code = SQLCLI(t.Context(), tc.cmd, tc.args, getenv, nil, &out, &errb, nil)
+		}
+		if code != 0 || strings.Count(out.String(), "example") != len(tc.queries) || len(*sent)-before != len(tc.queries) {
+			t.Errorf("%s %v: exit %d, output %q, error %q", tc.cmd, tc.args, code, out.String(), errb.String())
+			continue
+		}
+		for i, req := range (*sent)[before:] {
+			if req.Path != "POST /v2/bot-turns/"+testTurn+"/sql" || req.Auth != "" || req.Agent != "agent-1" ||
+				!strings.Contains(req.Query, tc.queries[i]) || req.Limit != tc.limit {
+				t.Errorf("%s %v: unexpected socket request %+v", tc.cmd, tc.args, req)
+			}
+		}
+	}
+	delete(env, runner.EnvAgentSock)
+	env["INTELLIGENCE_AGENT_SOCKET"] = sock
+	if code := SQLCLI(t.Context(), "sql", []string{"SELECT 1"}, getenv, nil, io.Discard, io.Discard, nil); code != 0 {
+		t.Error("sql did not use INTELLIGENCE_AGENT_SOCKET")
+	}
+	if code := BotCLI(t.Context(), []string{"ls"}, getenv, nil, io.Discard, io.Discard, nil); code != 0 {
+		t.Error("bot ls did not use INTELLIGENCE_AGENT_SOCKET")
+	}
+	delete(env, "INTELLIGENCE_AGENT_SOCKET")
+	env[runner.EnvAgentSock] = sock
+	before := len(*sent)
+	for _, id := range []string{"", "not-a-uuid", testTurn + "/../other"} {
+		env["INTELLIGENCE_BOT_TURN_ID"] = id
+		for _, cmd := range []string{"sql", "schema", "describe"} {
+			var errb bytes.Buffer
+			code := SQLCLI(t.Context(), cmd, []string{"bots"}, getenv, nil, io.Discard, &errb, nil)
+			if code != 1 || errb.String() != "intelligence "+cmd+" does not work inside a run's container: its agent socket serves only the run's own moves\n" {
+				t.Errorf("%s with turn %q: exit %d, error %q", cmd, id, code, errb.String())
+			}
+		}
+		if code := BotCLI(t.Context(), []string{"ls"}, getenv, nil, io.Discard, io.Discard, nil); code != 1 {
+			t.Errorf("bot ls with turn %q: exit %d", id, code)
+		}
+	}
+	if len(*sent) != before {
+		t.Error("a missing or malformed turn ID reached the socket")
 	}
 }
 

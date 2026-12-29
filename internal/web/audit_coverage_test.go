@@ -250,6 +250,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/comms/messages/{message}/reactions": {ExemptReason: "emoji reaction to a chat message, kept in comms_reactions; changes no setting and wakes no bot"},
 	"POST /api/bot-turns/{id}/comms/{op}":          {ExemptReason: "a bot's reads, messages, reactions and resolves in Channels; what it says and resolves is in comms_messages with its turn"},
 	"POST /api/bot-turns/{id}/peer-page":           {ExemptReason: "reads another bot's page; writes nothing"},
+	"POST /api/bot-turns/{id}/sql":                 {ExemptReason: "runs SQL under the account's read-only Postgres role"},
 
 	// --- Devboxes, spending limits, and images ---
 	"POST /api/devbox/proposals":                                {ExemptReason: "creates a pending devbox quote/proposal in devbox_proposals; approve/deny are audited"},

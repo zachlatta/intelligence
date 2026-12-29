@@ -58,13 +58,13 @@ func promptCases() map[string]PromptInput {
 // The test removes ackPrompt, laterPrompt and finalNote before hashing.
 var promptsBeforeChannels = map[string]string{
 	"chat":                        "0e24e16fd8927c4afa00fc7570b635e13e112e64d77a9aff67178a9111bb9dd3",
-	"container":                   "2c4d1f05d06c2b49cc395b31439ec9b2ec67538961205d16a1fb96210f01a969",
+	"container":                   "07bd1dd6818df6f272f6a9ecc6a0f393e66fd19716d7ccc4f1d68ae4b2497863",
 	"heartbeat":                   "0a4b5c04d6d34c3379e0e7d6e1468624845f5c9ac9088ac24609ca8a4d91602a",
 	"lanes":                       "19da57006e38585e6ba8ae96ecad5d4c7457cbbdef1e9b18078cea3e95030c20",
 	"primary":                     "efb1d8f2c6a465f74f5cf9ccfa122c4dfd4bfdeef8716fab4c4773cbe1691375",
 	"routine":                     "893dab78b6e3e590cce9bf20d2b5bfde7a9d38d637b85b82ac87359b377434d6",
 	"owner_rules":                 "d591a2e59538eede4653d0f02e207eea18d64cd58f2baf011a83cf9caf2ca08b",
-	"owner_main, container":       "97e0b4b398b3784bd606d2d05e50e951de49ff404a027f43949f3620b5ce9ce4",
+	"owner_main, container":       "249b3c5b50dd19eb988b3b897fd59bf9bf4ac042a6495ba3c6fc362cc06cd4a3",
 	"owner_main, just turned off": "37b9b83b88c3abff6d8460d616563586218a41d45b90dc0b5f23f9d8730d6138",
 	"broken lines":                "67d76add7f4226f352b821f4924534b1b6a8860391a5351e3262b0b740b89e6b",
 	"owner_main, background":      "499c79f87dda8907e06218324a184061e4b30b1d72ce815a2b502e7c055e233e",

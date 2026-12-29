@@ -537,7 +537,7 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 			t.Fatalf("a credential left the container: %q", a)
 		}
 	}
-	// Nothing but its turn's commands: no bot management, no SQL.
+	// No bot management, and a .turn file alone cannot enable SQL.
 	for _, args := range [][]string{{"ls"}, {"message", "chief", "--text", "x"}, {"create", "--slug", "x"}} {
 		if code := run(args...); code == 0 {
 			t.Fatalf("%v ran inside the container", args)

@@ -92,6 +92,10 @@ func TestAgentSocketForwardsOnlyThisRunsRoutes(t *testing.T) {
 		{http.MethodPost, "/api/workflow-schedules/" + other + "/pause"},
 		{http.MethodPost, "/api/workflow-schedules"},
 		{http.MethodPost, "/api/hosts/agents"},
+		{http.MethodPost, "/api/sql"},
+		{http.MethodPost, "/api/bot-turns/" + runID + "/sql"},
+		{http.MethodPost, "/v2/bot-turns/" + runID + "/sql"},
+		{http.MethodPost, "/v2/bot-turns/" + other + "/sql"},
 		{http.MethodPost, "/api/v2/run-credentials/gateway-tokens"},
 	} {
 		if code := send(c.method, c.target, `{}`); code != http.StatusForbidden {

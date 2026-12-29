@@ -17,6 +17,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
+	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
@@ -150,6 +151,70 @@ func (g *v2Rig) waitTurn(turn string) string {
 	}
 }
 
+func TestBotTurnSQL(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	key := keyOf(t, h, "host-1")
+	foreign := joinHost(t, ts.store, extraAccountFor(t, h, "other"), "host-other")
+	_, turn := startedBotTurn(t, h, "example-reader")
+	_, other := startedBotTurn(t, h, "example-other")
+	container, err := runner.ContainerName(turn, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(id, hostKey, box, token, body string, want int) string {
+		t.Helper()
+		headers := hostJSON(hostKey)
+		headers[runner.ContainerHeader], headers[runTokenHeader] = box, token
+		rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+id+"/sql", body, headers)
+		if rec.Code != want {
+			t.Fatalf("turn SQL: got %d %s, want %d", rec.Code, rec.Body, want)
+		}
+		return rec.Body.String()
+	}
+	read := q("SELECT host, current_setting('application_name') FROM host_keys ORDER BY host")
+	// A Paseo turn has no container credential. It still reads through /api/sql.
+	post(turn, key, "", "", read, http.StatusForbidden)
+	needsExec(t, d, `UPDATE bot_turns SET runtime = 'container', container_id = $1 WHERE id IN ($2, $3)`, container, turn, other)
+	mint := func(owner runcreds.Owner) string {
+		t.Helper()
+		token, _, err := ts.srv.runCreds.Mint(t.Context(), runcreds.MintRequest{
+			AccountID: ts.acct.ID, Host: "host-1", Owner: owner, ContainerID: container,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token.Reveal()
+	}
+	old := mint(runcreds.Owner{BotTurnID: turn})
+	token := mint(runcreds.Owner{BotTurnID: turn})
+	post(turn, key, container, old, read, http.StatusUnauthorized)
+	var result sqlResult
+	body := post(turn, key, container, token, read, http.StatusOK)
+	if err := json.Unmarshal([]byte(body), &result); err != nil || len(result.Rows) != 1 ||
+		result.Rows[0][0] != "host-1" || result.Rows[0][1] != "intelligence-sql" {
+		t.Fatalf("account SQL pool: %s", body)
+	}
+	if body := post(turn, key, container, token, q("DELETE FROM host_keys"), http.StatusBadRequest); !strings.Contains(body, "read-only") {
+		t.Fatalf("write refusal: %s", body)
+	}
+	// Even with the same host and container, only this turn's credential works.
+	post(turn, foreign, container, token, read, http.StatusNotFound)
+	post(other, key, container, token, read, http.StatusForbidden)
+	post(turn, key, "other-container", token, read, http.StatusForbidden)
+	post(turn, key, container, "", read, http.StatusForbidden)
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	var run string
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
+		VALUES ($1, $2, 1, 'host-1', 'Example', 'in', 'running', now(), now(), 'container') RETURNING id::text`, ts.acct.ID, wf).Scan(&run); err != nil {
+		t.Fatal(err)
+	}
+	post(turn, key, container, mint(runcreds.Owner{RunID: run}), read, http.StatusForbidden)
+	needsExec(t, d, `UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1`, turn)
+	post(turn, key, container, token, read, http.StatusForbidden)
+}
+
 // V2 Bot Container: a bot whose runtime is container runs each turn in a fenced V2 run container
 // of its own. Its files are materialized in /work/bot, apart from any checkout and from every
 // other bot's; its agent reaches its own turn's routes only, through its agent socket with the
@@ -222,6 +287,9 @@ func TestV2BotContainerTurnEndToEnd(t *testing.T) {
 	}
 
 	// Its own turn's routes through the agent socket; nothing else.
+	if code, body := g.botSock(turn, http.MethodPost, "/v2/bot-turns/"+turn+"/sql", `{"query":"SELECT slug FROM bot_status ORDER BY slug","limit":1}`); code != http.StatusOK || !strings.Contains(body, `"rows":[["alpha"]]`) || !strings.Contains(body, `"truncated":true`) {
+		t.Fatalf("turn SQL through its socket: %d %s", code, body)
+	}
 	if code, body := g.botSock(turn, http.MethodPost, "/v2/bot-turns/"+turn+"/reply", `{"text":"Here is your week."}`); code != http.StatusCreated {
 		t.Fatalf("alpha's reply through its socket: %d %s", code, body)
 	}

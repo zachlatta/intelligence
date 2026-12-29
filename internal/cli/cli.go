@@ -927,7 +927,10 @@ func HostConfig(getenv func(string) string) (server, key string, err error) {
 const agentSockServer = "http://intelligence-agent-sock"
 
 func agentSock(getenv func(string) string) string {
-	return strings.TrimSpace(getenv(runner.EnvAgentSock))
+	if sock := strings.TrimSpace(getenv(runner.EnvAgentSock)); sock != "" {
+		return sock
+	}
+	return strings.TrimSpace(getenv("INTELLIGENCE_AGENT_SOCKET"))
 }
 
 // HostClient is the client to reach HostConfig's server with: client itself, or inside a run container

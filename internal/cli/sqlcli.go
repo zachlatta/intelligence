@@ -47,9 +47,8 @@ Examples:
   intelligence sql --table 'SELECT at, kind, left(text, 80) FROM workflow_run_events WHERE run_id = ''<run id>'' ORDER BY id'
   intelligence sql @query.sql
 
-It reaches the server with this host's key (HOST_SERVER and the key, as the host client has them),
-so it runs on any enrolled host, unattended. Not inside a V2 run's container: its agent socket
-serves only the run's own moves.`
+On an enrolled host it uses the host's key. In a V2 bot turn it uses the turn's agent socket.
+Workflow run containers cannot query SQL.`
 
 // SQL limits, as /api/sql has them.
 const (
@@ -74,8 +73,19 @@ type sqlAnswer struct {
 	Truncated bool    `json:"truncated"`
 }
 
-// SQLCLI is `intelligence <cmd> args...` for cmd sql, schema or describe: a read-only query
-// through POST /api/sql with this host's key. It returns the exit code.
+// sqlPath selects the host or bot turn route. A socket never falls back to host SQL.
+func sqlPath(getenv func(string) string) string {
+	if agentSock(getenv) == "" {
+		return "/api/sql"
+	}
+	id := strings.ToLower(strings.TrimSpace(getenv("INTELLIGENCE_BOT_TURN_ID")))
+	if !uuidRe.MatchString(id) {
+		return ""
+	}
+	return "/v2/bot-turns/" + id + "/sql"
+}
+
+// SQLCLI runs a read-only query for sql, schema or describe and returns the exit code.
 func SQLCLI(ctx context.Context, cmd string, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client) int {
 	usage := func(err error) int {
 		fmt.Fprintf(stderr, "%v\n\n%s\n", err, SQLCLIUsage)
@@ -139,7 +149,8 @@ func SQLCLI(ctx context.Context, cmd string, args []string, getenv func(string) 
 		return usage(fmt.Errorf("unknown command %q", cmd))
 	}
 
-	if agentSock(getenv) != "" {
+	path := sqlPath(getenv)
+	if path == "" {
 		fmt.Fprintf(stderr, "intelligence %s does not work inside a run's container: its agent socket serves only the run's own moves\n", cmd)
 		return 1
 	}
@@ -151,7 +162,7 @@ func SQLCLI(ctx context.Context, cmd string, args []string, getenv func(string) 
 	body, _ := json.Marshal(map[string]any{"query": query, "limit": *limit})
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(server, "/")+"/api/sql", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(server, "/")+path, bytes.NewReader(body))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

@@ -741,15 +741,10 @@ const ownerReplyRules = `- They read on a phone, fast. The first sentence answer
   you changed unasked, what else waits on them, links to more. Nowhere: what went well, your plans, what you did not do.
 - Plain words: no internal or settings names, run ids or command names; a request's first line says what changes.`
 
-// readingRuns says how a bot of runtime reads workflow runs. A V1 (paseo) turn runs on its host,
-// where intelligence sql reads them with the host's key. A V2 container turn's agent socket serves
-// only its own turn's routes, so /api/sql is out of reach there: its run ids come from the owner
-// or from what it launched.
+// readingRuns tells container bots which reads work through the turn's socket without a host key.
 func readingRuns(runtime string) string {
 	if runtime == RuntimeContainer {
-		return "`intelligence sql` does not work inside your container, and you cannot list runs. " +
-			"Take run ids from the owner's messages (or ask for the run's link), or from " +
-			"what `intelligence bot runs launch` prints (keep those in your memory); never guess one."
+		return "Read runs with `intelligence sql` on `workflow_runs`. Your turn's socket also serves `intelligence schema` and `intelligence describe`. Never guess a run id."
 	}
 	return "Read runs with `intelligence sql` (`workflow_runs`; `intelligence schema` lists the tables)."
 }

@@ -20,11 +20,14 @@ import (
 // calls with the container's run token: for a container turn the server takes them only with that
 // token, live and bound to this host, this turn and the container the turn was bound to.
 
+const botTurnSQLRoute = "POST /api/bot-turns/{id}/sql"
+
 func (a *app) botContainerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/bot-turns/{id}/credentials", a.hostWrite(a.mintBotTurnCredential))
 	mux.HandleFunc("POST /api/v2/bot-turns/{id}/gateway-tokens", a.hostWrite(a.mintBotTurnGatewayToken))
 	mux.HandleFunc("POST /api/v2/bot-turns/{id}/container", a.hostWrite(a.reportBotTurnContainer))
 	mux.HandleFunc("POST /api/bot-turns/{id}/finish", a.hostWrite(a.botTurnBound(a.botTurnFinish)))
+	mux.HandleFunc(botTurnSQLRoute, a.hostRead(a.botTurnBound(a.botTurnSQL)))
 }
 
 // mintBotTurnGatewayToken is POST /api/v2/bot-turns/{id}/gateway-tokens {"providers", "routes",
@@ -119,7 +122,7 @@ func (a *app) reportBotTurnContainer(acct accounts.Account, host string) http.Ha
 			return
 		}
 		id := r.PathValue("id")
-		runtime, container, err := a.bots.TurnContainer(r.Context(), acct.ID, host, id)
+		runtime, container, _, err := a.bots.TurnContainer(r.Context(), acct.ID, host, id)
 		if err != nil {
 			botAnswer(w, err)
 			return
@@ -144,9 +147,15 @@ func (a *app) botTurnBound(h func(accounts.Account, string) http.HandlerFunc) fu
 	return func(acct accounts.Account, host string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			id := r.PathValue("id")
-			runtime, container, err := a.bots.TurnContainer(r.Context(), acct.ID, host, id)
+			runtime, container, active, err := a.bots.TurnContainer(r.Context(), acct.ID, host, id)
 			if err != nil {
 				botAnswer(w, err)
+				return
+			}
+			// SQL has no later bot store operation to check the turn's status. Paseo
+			// turns use /api/sql and cannot take the host-only branch here.
+			if r.Pattern == botTurnSQLRoute && (runtime != bot.RuntimeContainer || !active || r.Header.Get(runTokenHeader) == "") {
+				workflowMessage(w, http.StatusForbidden, "SQL requires an active container turn and its run token")
 				return
 			}
 			if runtime != bot.RuntimeContainer {
@@ -169,6 +178,18 @@ func (a *app) botTurnBound(h func(accounts.Account, string) http.HandlerFunc) fu
 			}
 			h(acct, host)(w, r.WithContext(workflow.WithTurnContainer(r.Context(), given)))
 		}
+	}
+}
+
+// botTurnSQL uses the same account SQL pool and limits as a host key on /api/sql.
+func (a *app) botTurnSQL(acct accounts.Account, _ string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		pool, err := a.store.SQLReader(r.Context(), acct)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		sqlHandler(a.cfg, pool)(w, r)
 	}
 }
 

@@ -338,6 +338,11 @@ origin (another site's request is refused with 403), and those with a body must 
   (`Sec-Fetch-Mode: navigate`, an address opened as a page) is 403 and runs nothing. A client that
   sends no such header reads as before, and a key or an SQL token reads whatever they say. No answer
   is kept by a browser (`Cache-Control: no-store`).
+- `POST /api/bot-turns/{id}/sql` accepts the same JSON and uses the same account SQL pool,
+  limits and response as `POST /api/sql` with a host key. The host forwards
+  `POST /v2/bot-turns/{id}/sql` from the active bot turn's socket with its host key,
+  `X-Intelligence-Run-Token` and `X-Intelligence-Container`. The token must be live and bound
+  to that turn and container. Workflow run credentials cannot use this route.
 - `GET /api/host/binary/{os}/{arch}`: the host binary at the server's version.
 - `GET /install-host`: the standalone host installer (`deploy/install-host`) with `HOST_SERVER` defaulted to this server's origin.
 - `GET /dictation.js`: the dictation engine shared by the new agent and workspace forms, the new

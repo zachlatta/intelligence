@@ -1375,6 +1375,12 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   (`X-Intelligence-Run-Token`, `X-Intelligence-Container`); every other socket route is 403. The
   server takes a container turn's routes only with that token, live, from the turn's host and
   bound to the turn and its container (403 otherwise; a host key alone is not enough).
+- **Read-only SQL.** During a starting or running turn, `intelligence sql`, `schema`, `describe`,
+  `intelligence bot ls` and `bot show` send `POST /v2/bot-turns/{id}/sql` through the agent socket.
+  The host forwards it to `POST /api/bot-turns/{id}/sql`. The turn ID binds the request to the
+  caller. The account's read-only Postgres role determines which rows it can read, including
+  other bots' files and chats in that account. Workflow run sockets refuse SQL, and neither
+  socket forwards `/api/sql`.
 - **Its PDW.** The container's gateway token (`igt_`) reaches `/pdw/` with full PDW `write` access
   (all PDW tools; PDW's own review gate and auto-approval policies still govern mutations),
   enforced by the broker (`PDWAllows`), and only while the turn is `starting` or `running` and the
@@ -1449,11 +1455,8 @@ unarchive`, a `bot_unarchive` proposal, or Undo of a `bot_delete` proposal: all 
   review card, with optimistic concurrency (`baseUpdatedAt`) and Undo.
 - A turn's host, with its key, for the turn it runs (`starting` or `running`) and only that turn's
   bot: the server finds the bot from the turn and never takes one from the caller. Another host's
-  or account's turn is 404, a finished one 409. `/api/bot-turns/{id}/files` is the one bot read
-  that is not SQL, by design: it is the turn's runtime boundary, so a turn's agent reads, searches
-  and writes its own bot's files and no other's. It is not yet a read boundary for a host: in V1 a
-  host key still reads every bot of its account (files included) through `/api/sql`, as any
-  account-scoped reader does.
+  or account's turn is 404. The files route reads, searches and writes only the turn's own
+  bot's files. SQL reads span the account in both runtimes.
 
 A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
@@ -1497,6 +1500,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
 | `POST /api/bot-turns/{id}/checks` `{"ask", "requests"?, "access"?, "queue"?: {"repo", "mode"}}` | the turn's host | 201 a live check of what the turn is about to ask the owner about (Check before asking, above): `{"id", "needsOwner", "items", "ownerSaid", "questions"?, "next"}`; 404 a request that is not the account's |
 | `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?, "check"?}`, or `{"withdraw", "withdrawReason"?}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; `request` is the id of the proposal, permission request or run at its sign-off that a `decision` is about; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary, 1 urgent and 1 emergency a turn (429); `emergency` needs `allow_emergency_notices` (403) |
+| `POST /api/bot-turns/{id}/sql` `{"query", "limit"?}` | the active container turn's host with its bound run token and container ID | same account-wide read-only query, limits and response as `POST /api/sql` |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
 | `GET /api/bot-turns/{id}/owner-profile`, `POST` `{"op": "get"\|"append"\|"write"\|"note"\|"dismiss", ...}` | the turn's host | About you: any bot reads it; the primary bot appends (`text`, `reason`), writes (`content`, `expectSha256`, `reason`), both with `evidenceMessage`? and `notes`? (a pending note is needed unless the turn answers only the owner), and dismisses `notes`; any other bot leaves a `note` (`text`, `ownerMessage`?), in a turn that answers only the owner. 403 when it does not rest on the owner's own words (About you, above) |
 | `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |
@@ -2146,9 +2150,8 @@ decision as summed up) and how many more turns bots may start in it.
 - *Other bots' pages.* `intelligence bot page read <slug> <pages/file.md>` reads a page of another
   bot of the account from Postgres, with no turn of that bot. Only `pages/*.md`; its memory, soul,
   user file, skills, state and daily notes are refused (403), and another account's bot is 404. It is
-  for bots that are let in. A bot on a `paseo` host could read all of this already, through
-  `intelligence sql` with its host's key; a `container` bot, which reaches only its turn's routes,
-  gains it with its switch and loses it again with it.
+  for bots that are let in. The Channels switch controls the page command. SQL can read
+  `bot_files` across the account independently of that switch.
 - *Never in the way of the bot's own work.* A topic's turn is a lane of its own (`lane_id` is the
   topic's id), in a folder or container of its own, and hangs on a hidden thread
   (`bot_threads.topic_id`). It starts after everything else that is due (but a reflection), and only when it leaves the
@@ -2257,14 +2260,9 @@ grants, across turns, with no token to keep:
   runs as it likes: its own earlier ones are only told. An
   `Idempotency-Key` that was used is answered with its run before any of that, and a turn that nobody asked for, such as a
   routine's, is never held back.
-- **Reading runs.** Reads stay SQL, with no read endpoint for bots, so how a bot finds runs
-  depends on its runtime, and its prompt says which (`readingRuns` in `internal/bot/prompt.go`).
-  A V1 (`paseo`) bot's turn runs on its host and reads runs with `intelligence sql` (for example
-  `workflow_runs`). A V2 (`container`) bot cannot: `intelligence sql` does not work inside its
-  container, whose agent socket serves only its own turn's routes, so it cannot list runs. It takes
-  run ids from the owner's messages (asking for the id or the run's link) or from what
-  `intelligence bot runs launch` prints, keeps the ids it launched in its memory to follow them up,
-  and never guesses one.
+- **Reading runs.** Both runtimes can query `workflow_runs` with `intelligence sql`. A Paseo
+  turn uses its host's key and a container turn uses its agent socket. Acting on runs still
+  requires the bot's approved agent session.
 - **Bot-owned runs** (`internal/workflow/run_owner.go`). When a bot starts or proposes a run,
   `workflow_runs.owner_bot_id` and `owner_bot_slug` record the bot (NULL/empty for runs owned by
   Zach; existing runs are not backfilled). While a bot-owned run waits on an ask or sign-off,

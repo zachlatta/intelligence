@@ -44,12 +44,12 @@ const scheduleRefusal = "Nothing changed: a V2 run cannot delete, pause or chang
 	"If this container's CLI does not know that command, it is from before it: say in your result that the schedule still runs, and that its owner can end it at /schedules."
 
 // botTurnSockRoute is a container bot's agent socket's one family of routes: its own turn's
-// commands (`intelligence bot` inside the container), forwarded to /api/bot-turns/{id}/<action>
+// commands and read-only SQL, forwarded to /api/bot-turns/{id}/<action>
 // with the turn's run credential and container, so the server binds each to that credential.
 // They include its agent session's (README, Bots: Agent sessions): asking for it, its status and
 // giving it up, deciding on a run (by id or prefix), acting on the merge queue and launching a workflow's run.
 var botTurnSockRoute = regexp.MustCompile(`^/v2/bot-turns/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/` +
-	`(reply|request|advise|delegate|cards|quiet|checks|notify|files|routines|goals|owner-profile|done|fail|agent-session|peer-page|comms/(?:channels|topics|read|post|react|resolve|withdraw|settle|turns)|runs/[0-9a-f-]{1,36}/(?:approve|deny|reply|input|escalate|cancel)|` +
+	`(reply|request|advise|delegate|cards|quiet|checks|notify|files|sql|routines|goals|owner-profile|done|fail|agent-session|peer-page|comms/(?:channels|topics|read|post|react|resolve|withdraw|settle|turns)|runs/[0-9a-f-]{1,36}/(?:approve|deny|reply|input|escalate|cancel)|` +
 	`proposals/[0-9a-f-]{1,36}/(?:approve|reject|pass|edit|withdraw)|` +
 	`queue/(?:stop|start|items/[0-9a-f-]{1,36}/(?:remove|prioritize))|` +
 	`workflows/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/runs)$`)
@@ -411,7 +411,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// A bot turn's container: its own turn's commands and nothing else.
 		m := botTurnSockRoute.FindStringSubmatch(r.URL.Path)
 		if m == nil || m[1] != runID {
-			sockMessage(w, http.StatusForbidden, "a bot's agent socket serves only its own turn's commands: /v2/bot-turns/<this turn>/(reply|request|advise|delegate|cards|quiet|checks|notify|files|routines|goals|owner-profile|done|fail|agent-session|peer-page|comms/<command>|runs/<run>/<action>|proposals/<proposal>/<action>|queue/<action>|workflows/<id>/runs)")
+			sockMessage(w, http.StatusForbidden, "a bot's agent socket serves only its own turn's commands: /v2/bot-turns/<this turn>/(reply|request|advise|delegate|cards|quiet|checks|notify|files|sql|routines|goals|owner-profile|done|fail|agent-session|peer-page|comms/<command>|runs/<run>/<action>|proposals/<proposal>/<action>|queue/<action>|workflows/<id>/runs)")
 			return
 		}
 		b, err := io.ReadAll(io.LimitReader(r.Body, maxMoveBody+1))

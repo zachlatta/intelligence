@@ -28,7 +28,7 @@ const BotCLIUsage = `usage: intelligence bot <command> ...
 
 Bots are persistent AI teammates with their own files, threads, turns and routines (README, Bots).
 
-Read (this host's key, through /api/sql):
+Read (this host's key or a container bot turn's agent socket):
   intelligence bot ls
   intelligence bot show <slug|id>
 
@@ -334,8 +334,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"reply", "request", "advise", "delegate", "goal", "quiet", "check", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "queue", "proposals", "comms", "page"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, request, advise, delegate, goal, quiet, check, notify, file, routine, profile, done, fail, session, runs, queue, proposals, comms and page")
+	if inContainer && !slices.Contains([]string{"ls", "list", "show", "reply", "request", "advise", "delegate", "goal", "quiet", "check", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "queue", "proposals", "comms", "page"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: ls, show, reply, request, advise, delegate, goal, quiet, check, notify, file, routine, profile, done, fail, session, runs, queue, proposals, comms and page")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
@@ -1303,9 +1303,14 @@ func (c agentTokenClient) printJSON(a agentTokenAnswer) int {
 	return 0
 }
 
-// botSQL prints query's answer as aligned columns, read with this host's key.
+// botSQL prints query's answer as aligned columns.
 func (c agentTokenClient) botSQL(query string) int {
-	a := c.do(http.MethodPost, "/api/sql", "", map[string]any{"query": query, "limit": 1000})
+	path := sqlPath(c.getenv)
+	if path == "" {
+		fmt.Fprintln(c.stderr, "inside a container, reading bots requires a valid INTELLIGENCE_BOT_TURN_ID")
+		return 1
+	}
+	a := c.do(http.MethodPost, path, "", map[string]any{"query": query, "limit": defaultCLISQLLimit})
 	if a.err != nil || a.status/100 != 2 {
 		return c.print(a)
 	}
