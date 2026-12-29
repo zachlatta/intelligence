@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,14 +14,17 @@ import (
 )
 
 // How long a turn may run. The messages of a chat wait behind its running turn, so one that takes on
-// heavy work itself keeps the owner waiting: at wrapUpAfter it is told to save what it found, hand
-// the rest on and answer, and at its limit it is stopped and the owner hears of it. A goal's round and a
-// reflection are work meant to take long, with nobody waiting in their chat, and keep goalTurnLimit.
+// heavy work itself keeps the owner waiting: at wrapUpAfter, and once more at wrapUpFirmAfter, it is told
+// to save what it found, hand the rest on and answer, so that it ends within 10 minutes. At its limit it is
+// stopped and the owner hears of it. A goal's round is told the same, as its next round goes on from its
+// checkpoint. A reflection is meant to take long, with nobody waiting for it: it is told nothing.
 const (
-	chatTurnLimit = 20 * time.Minute // a chat, routine or topic turn, unless it or its bot has a limit of its own
-	goalTurnLimit = 2 * time.Hour
-	wrapUpAfter   = 8 * time.Minute // or half its limit, when that is above chatTurnLimit (wrapUpDelay)
-	wrapUpRetry   = 2 * time.Minute // word to wrap up that did not arrive is sent again after this
+	chatTurnLimit    = 20 * time.Minute // a chat, routine or topic turn, unless it or its bot has a limit of its own
+	goalTurnLimit    = 30 * time.Minute // a goal's round, unless it has a limit of its own
+	reflectTurnLimit = 2 * time.Hour
+	wrapUpAfter      = 5 * time.Minute // or, once, half a limit of its own that is above the usual one (wrapUpTimes)
+	wrapUpFirmAfter  = 8 * time.Minute // told again, more firmly
+	wrapUpRetry      = 2 * time.Minute // word to wrap up is not sent sooner than this after the last, whether that arrived or not
 
 	minTurnLimitMinutes = 15
 	maxTurnLimitMinutes = 240
@@ -33,8 +37,19 @@ func checkTurnLimit(name string, minutes int) error {
 	return nil
 }
 
-// long: x is work that is meant to take long, a goal's round or a reflection.
-func (x running) long() bool { return x.ofGoal || x.kind == "goal" || x.kind == KindReflect }
+// round: x is a goal's round.
+func (x running) round() bool { return x.kind != KindReflect && (x.ofGoal || x.kind == "goal") }
+
+// usualLimit is how long a turn of x's kind may run, with no limit of its own or its bot's.
+func (x running) usualLimit() time.Duration {
+	switch {
+	case x.kind == KindReflect:
+		return reflectTurnLimit
+	case x.round():
+		return goalTurnLimit
+	}
+	return chatTurnLimit
+}
 
 // limit is how long x may run.
 func (e *Engine) limit(x running) time.Duration {
@@ -43,10 +58,8 @@ func (e *Engine) limit(x running) time.Duration {
 		return time.Duration(x.limitMinutes) * time.Minute
 	case e.TurnTimeout > 0:
 		return e.TurnTimeout
-	case x.long():
-		return goalTurnLimit
 	}
-	return chatTurnLimit
+	return x.usualLimit()
 }
 
 // late: x is past its limit and is to be stopped. One whose agent has ended it by itself is not: it ends as any
@@ -62,22 +75,42 @@ func timedOutAfter(limit time.Duration) string {
 	return fmt.Sprintf(timedOutPrefix+"%d minutes", int(limit.Minutes()))
 }
 
-// wrapUpDelay is how long a turn with this limit runs before it is told to wrap up.
-func wrapUpDelay(limit time.Duration) time.Duration {
-	if limit > chatTurnLimit {
-		return limit / 2
+// wrapUpTimes are when a turn is told to wrap up, by how long it has run: twice, or once at half its limit when
+// that is longer than is usual for its kind (own).
+func wrapUpTimes(limit time.Duration, own bool) []time.Duration {
+	if own {
+		return []time.Duration{limit / 2}
 	}
-	return wrapUpAfter
+	return []time.Duration{wrapUpAfter, wrapUpFirmAfter}
 }
 
-// wrapUpDue: x has run long enough to be told to wrap up, and its agent, still at work, was not yet. A
-// container's agent cannot be told: nothing is steered into one. What the turn did so far is no reason to
-// leave it be: one that replied, notified or kept quiet holds up its lane as long as its agent works on.
+// wrapUpDue: x has run long enough to be told to wrap up, and its agent, still at work, was not yet, or not
+// again. A container's agent cannot be told: nothing is steered into one. What the turn did so far is no
+// reason to leave it be: one that replied, notified or kept quiet holds up its lane as long as its agent works on.
 func (e *Engine) wrapUpDue(x running, now time.Time) bool {
 	ran, limit := now.Sub(x.since), e.limit(x)
-	return !x.long() && x.runtime == RuntimePaseo && x.agentID != "" && x.agentStatus == "running" &&
-		x.wrapUpAt == nil && !x.steerPending && (x.wrapUpTried == nil || now.Sub(*x.wrapUpTried) >= wrapUpRetry) &&
-		ran >= wrapUpDelay(limit) && ran < limit
+	if x.kind == KindReflect || x.runtime != RuntimePaseo || x.agentID == "" || x.agentStatus != "running" || x.steerPending ||
+		x.wrapUpTried != nil && now.Sub(*x.wrapUpTried) < wrapUpRetry || ran >= limit {
+		return false
+	}
+	for _, at := range slices.Backward(wrapUpTimes(limit, limit > x.usualLimit())) {
+		if ran >= at { // the last one due: one that was missed is not made up for
+			return x.toldFor() < at
+		}
+	}
+	return false
+}
+
+// toldFor is how long x had run when it was sent the last word to wrap up that arrived, or -1. A later one that did
+// not arrive has a wrapUpTried after wrapUpAt.
+func (x running) toldFor() time.Duration {
+	switch {
+	case x.wrapUpAt == nil:
+		return -1
+	case x.wrapUpTried == nil || x.wrapUpTried.After(*x.wrapUpAt):
+		return x.wrapUpAt.Sub(x.since)
+	}
+	return x.wrapUpTried.Sub(x.since)
 }
 
 // wrapUp steers word to wrap up into x's agent, once it is due.
@@ -94,7 +127,7 @@ func (e *Engine) wrapUp(ctx context.Context, x running, now time.Time) error {
 		if err != nil {
 			return nil, err
 		}
-		text := wrapUpText(b, t, now.Sub(y.since), e.limit(y))
+		text := wrapUpText(b, t, y.round(), y.wrapUpAt != nil, now.Sub(y.since), e.limit(y))
 		var command *string
 		if err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refused command is tried again later
 			d, err := enqueue(ctx, sp, t.Host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: t.AgentID, Text: text, Behavior: hostclient.Steer}, steerTTL, now)
@@ -109,15 +142,27 @@ func (e *Engine) wrapUp(ctx context.Context, x running, now time.Time) error {
 	})
 }
 
-func wrapUpText(b Bot, t Turn, ran, limit time.Duration) string {
+// wrapUpText is word to wrap up. round: t is a goal's round; again: it was told before.
+func wrapUpText(b Bot, t Turn, round, again bool, ran, limit time.Duration) string {
+	now, last := "Wrap up now, to end before 10 minutes", "Then reply now: what is done, what is not, and what you handed on."
+	if ran >= 10*time.Minute {
+		now = "Wrap up now"
+	}
+	if again {
+		now = "You were told before and still work. Stop now: finish the step you are in and end the turn"
+	}
+	if round {
+		last = "Record the checkpoint (`intelligence bot goal checkpoint`) with what is done and what is next, and end this round: the next round goes on from it."
+	}
 	return fmt.Sprintf("--- Time check for your turn %s (bot %s) ---\n\n"+
-		"This turn has run for %d minutes, and other messages may be waiting behind it. It is stopped at %d minutes, and what you have not posted by then is lost. Wrap up now:\n\n"+
-		"- Save what you found so far, and start nothing new here.\n"+
+		"This turn has run for %d minutes, and other messages may be waiting behind it. It is stopped at %d minutes, and what you have not posted by then is lost. %s:\n\n"+
+		"- First finish an urgent safety step (heat, locks, a guest who cannot get in) or an owner's decision you are carrying out or passing on. Never drop one for this. Your own rules on notices, nights included, still hold.\n"+
+		"- Save what you found so far, and start nothing else new here.\n"+
 		"- Hand longer work (a build, a merge, a long browser task) to a workflow run, with what you found; if you cannot start one, leave it undone and say so.\n"+
 		"- Leave nothing half changed.\n"+
-		"- Then reply now: what is done, what is not, and what you handed on. If your whole answer is already sent, or a routine has nothing to tell, answer exactly "+NoReply+".\n\n"+
+		"- %s If your whole answer is already sent, or a routine or round has nothing to tell, answer exactly "+NoReply+".\n\n"+
 		"Your last message of the turn is posted, after a `bot reply` too: give your answer in full.\n",
-		t.ID, b.Slug, int(ran.Minutes()), int(limit.Minutes()))
+		t.ID, b.Slug, int(ran.Minutes()), int(limit.Minutes()), now, last)
 }
 
 // toldToWrapUp follows the send_message of wrapUp commandID, if it is one: once delivered, it keeps the

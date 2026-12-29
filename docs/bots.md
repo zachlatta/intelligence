@@ -1195,14 +1195,16 @@ turn settling asks for the next as soon as it is due:
   again, which a one-time, paused or ended one does not). It has normal urgency:
   quiet hours hold it until they end, and `notify_policy` `urgent_only` lets it through all the same. With
   `none` no alert is sent, as for any other notice: the failed turn shows only in the app and in
-  `bot_turns`. At 8 minutes its agent is told once, by a steer, to save what it
-  found, hand longer work to a workflow run, and reply now (`wrap_up_at`; one that does not arrive is
-  sent again), also when it has replied, notified or kept quiet by then and works on. A retry keeps the turn's own limit. A container's
+  `bot_turns`. At 5 minutes, and again more firmly at 8, its agent is told by a steer to save what it
+  found, hand longer work to a workflow run, and reply now, so that it ends within 10 minutes (`wrap_up_at` is the last that arrived; one
+  that does not arrive is sent again), also when it has replied, notified or kept quiet by then and works on. It is told to finish an
+  urgent safety step (heat, locks, a guest who cannot get in) or an owner's decision first. A retry keeps the turn's own limit. A container's
   agent cannot be steered, so it gets no word before it is stopped. A bot whose turns must be longer has a limit of its
   own: `bots.turn_limit_minutes`, 15 to 240 (`PUT /api/bots/{id} {"turnLimitMinutes": 60}`, `intelligence bot
-  update <bot> --turn-limit 60`, or a proposal; 0 for the default), and it is told at 8 minutes, or at half a limit
-  above 20. The owner alone can give one unfinished turn its own (`POST /api/bots/{id}/turns/{tid}/limit`). A goal's
-  round and a reflection, which are meant to take long, keep 2 hours; workflow runs are no turns and have no such limit.
+  update <bot> --turn-limit 60`, or a proposal; 0 for the default), and it is told at 5 and 8 minutes, or
+  once, at half a limit above 20. The owner alone can give one unfinished turn its own (`POST /api/bots/{id}/turns/{tid}/limit`). A goal's
+  round is told at 5 and 8 minutes too, to record its checkpoint and end, as the next round goes on from it, and is stopped at 30 minutes,
+  whatever its bot's limit (one with a longer limit of its own is told once, at half of it). A reflection, which is meant to take long, is told nothing and keeps 2 hours; workflow runs are no turns and have no such limit.
   A turn whose agent has ended it by itself is not stopped at its limit: only the end of its transcript is waited for (Reconciling, above), and its answer is posted.
 - **A turn that ends in a provider's error** (`internal/bot/provider_error.go`): when the agent's
   last message is the provider's or its CLI's own error (an API error, a usage limit, a refused login;

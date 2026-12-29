@@ -71,7 +71,8 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       --keep-host has its turns stay on the host of its last one; without, a turn goes to the host with the most room of those that may run
       bots (intelligence hosts bot-turns). Files it keeps outside its bot files stay behind when it moves.
       --turn-limit is how long one of its chat, routine or topic turns may run before it is stopped (15 to
-      240 minutes; 0 for the default, 20). It is told to wrap up at 8 minutes, or at half a limit above 20.
+      240 minutes; 0 for the default, 20). It is told to wrap up at 5 minutes and again at 8, or once at half a
+      limit above 20. A goal's round is told the same and is stopped at 30 minutes, whatever this limit.
       Raise it only for a bot whose turns must be long: heavy work belongs in a workflow run.
       --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
       while a goal or routine runs. New bots default to 2; 0 resets to the legacy default of 1.
