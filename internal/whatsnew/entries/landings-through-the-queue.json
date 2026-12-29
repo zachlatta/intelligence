@@ -1,0 +1,8 @@
+{
+  "id": "landings-through-the-queue",
+  "released": "2026-12-29",
+  "title": "Every approved change lands through the merge queue by itself",
+  "summary": "Where a repository's merge queue lands, a run hands its approved change over at its land step, V1 runs included, with no extra step or sign-off. A message says when it landed, or why not. A database change that the queue cannot judge now goes in a release of its own, and Merge queue (/queue, in the menu) says why it is alone. A change that fails leaves after one try and the others go on. While the queue is off or stopped, runs land as before.",
+  "media": "landings-through-the-queue.png",
+  "mediaAlt": "A release on the Merge queue page of a local instance with throwaway data: one change, being tested, marked Alone because the live version cannot be sure to run on its migration, which drops a column."
+}

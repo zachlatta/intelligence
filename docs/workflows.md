@@ -3315,7 +3315,8 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   --run <id>` in the worktree. It fetches, rebases, makes sure the repository's declared checks
   (`.intelligence/gates.yaml`, or `make test` where `AGENTS.md` asks for it) passed, and compares.
   Each decision is a `land_checks` row and a `land_check` event on the run page. A failure goes back
-  to the sign-off. The V2 land service makes the same comparison before its push (Land service).
+  to the sign-off. A change that may land goes in the merge queue while that lands (Where a landing goes,
+  below), and else the run is told to push. The V2 land service makes the same comparison before its push (Land service).
 - **Tested means a pass that a program recorded.** `land` counts a commit as tested only when its
   public checks have just passed on the range to push, and its other declared checks too, or have a
   recorded pass in the checkout for exactly the same files (the commit's tree) with exactly those
@@ -3375,7 +3376,7 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
 
 | After the rebase | What happens |
 | --- | --- |
-| Clean, the same patch, tests pass | It lands. No new sign-off, no new review. |
+| Clean, the same patch, tests pass | It lands, through the merge queue while that lands. No new sign-off, no new review. |
 | The same, but the base branch changed one of the run's files, or both changed a file on the risk list, or the repository is personal-data-warehouse (always, once rebased) | The review gate runs again at the land step, by a fresh checker (`intelligence workflow review`). It finds nothing: it lands on the sign-off it has. It finds something: back to the sign-off step with the finding. |
 | A conflict, another patch, or failing tests | Back to the sign-off step, saying which. |
 
@@ -3556,10 +3557,10 @@ SELECT tag, target_sha, state, tag_object, remote_target, detail FROM release_ta
 #### Merge queue
 
 Signed changes that merge cleanly can go live together, as a train: one test run, one push and one
-watch for all of them, each with its own commits. For now the queue runs in **shadow mode**: it plans
-trains from real sign-offs and shows them on `/queue`, and does nothing else. It runs no tests, pushes
-nothing, writes no `repo_land_requests` row and takes no `repo_land_leases` lease. Every run lands as it
-did before (Approved changes and holds, above; Land service (V2)).
+watch for all of them, each with its own commits. Where a repository's queue lands (Releases, below),
+every ordinary landing goes through it. In **shadow mode** it only plans trains from real sign-offs and
+shows them on `/queue`: it runs no tests, pushes nothing, writes no `repo_land_requests` row and takes no
+`repo_land_leases` lease, and every run lands by itself (Approved changes and holds, above; Land service (V2)).
 `internal/workflow/merge_queue*.go` keeps the line; `internal/runner/queue_*.go` plans it.
 
 - **Turning it on.** A repository opts in with a file of its own, `.intelligence/queue.txt`, read on the
@@ -3592,7 +3593,8 @@ did before (Approved changes and holds, above; Land service (V2)).
   prints the answer, starts a process of its own for this (`intelligence workflow hand-over`, three tries
   of at most 40 seconds, with none of the ask's files open) and is over. So an ask never waits for it,
   nor fails by it, and any other ask hands nothing over. A change whose commits did not come is shown as
-  such.
+  such, and its `intelligence workflow land` uploads them then: the signed commits, whatever the land's
+  rebase made of the worktree (`runner.SignedBundle`), through the same route and its checks.
 - **The upload.** `POST /api/workflow-runs/{id}/change-bundle` gives a host one URL, for one object, for
   a live run of its own (403 for any other), for the commit that run last asked its sign-off for. The
   bundle has at most 50 MiB and the URL lasts five minutes. The size it said is signed into the URL
@@ -3615,24 +3617,29 @@ did before (Approved changes and holds, above; Land service (V2)).
     run again, the change stays in the train and is marked for a second review, with the reason;
   - migrations it adds are given a new time when the base branch has a newer one, in the train's order,
     and the names they are called by in the change go with them;
-  - a migration that the live version is not sure to run on stays out with its change, since a deploy
-    migrates while the version before it still serves. The plan reads the statements as Postgres would
+  - a migration that the live version is not sure to run on has a train to itself, and `/queue` says what the
+    plan could not judge, since a deploy migrates while the version before it still serves. It goes on its
+    sign-off, which is for that very SQL, and on the checks of an ordinary landing, `make preflight`'s own
+    migration rule among them, plus the release rules' `Compatibility` check. So does one that deletes stored
+    data: by SQL that was not signed, nothing does. The plan reads the statements as Postgres would
     (comments, quotes and dollar-quoted bodies too), and does not run them. It takes only those it knows
     to add: a new table, view, function, type or plain index, a column that rows may leave out, new rows,
     and whatever changes only what the same change made. A new function is taken only when its name is
     nowhere on the base branch, in any case, also when a later migration of the change drops it: an
-    overload of a function the live version calls could answer its calls. Everything else is refused,
+    overload of a function the live version calls could answer its calls. Everything else goes alone,
     harmless or not: a drop, rename, new type or constraint on what the live version has, also when it is
     made again after;
     `CREATE OR REPLACE` of a view or function; a unique index or trigger on an old table; a `TRUNCATE` of
     a table the live version has, or of one a key references (it skips `ON DELETE` and cascades); any
     name starting with `pg_` (Postgres looks in its catalogs first); code it does
     not see (`DO`, `SELECT`, `CALL`); and any statement it does not know;
+  - a migration that edits, moves or removes one that ran, that is out of place or badly named, or that the
+    plan cannot read stays out with its change;
   - it is taken out of the finished train again, as a rollback of it alone would do. Migrations stay in
     that, and the README and release notes do not count.
 - **Alone in a train.** A change goes alone when its owner asked (`intelligence workflow ask --solo
-  '<why>'` at the sign-off), when it changes a `solo` path, when its migration deletes rows, or when
-  taking it back conflicts. The page says which.
+  '<why>'` at the sign-off), when it changes a `solo` path, when its migration deletes rows or is one the
+  plan cannot judge, or when taking it back conflicts. The page says which.
   This repository isolates migrations, access and credential handling, approval and landing code,
   and the checks that judge a train. In mixed directories the list names individual files and
   filename patterns. An edit to a shared engine, server, runner or command entry point can still
@@ -3671,8 +3678,8 @@ SELECT train, place, title, state, why FROM repo_merge_queue ORDER BY train NULL
 
 Releases are off until all of this is so: the server has its release settings, a release host is online,
 `.intelligence/queue.txt` on the base branch says `mode land`, `.intelligence/release.json` there is the
-same as the server's rules, and the owner turned landing on. Until then the queue only plans, the server
-refuses `intelligence workflow land --run <id> --train`, and ordinary landing is as it was. A repository
+same as the server's rules, and the owner turned landing on. Until then the queue only plans, and every run
+lands by itself. Where container releases are set up (below), no release host is needed. A repository
 file, an approval, the release of a hold or a write to `repo_queue_settings.mode` cannot turn releases on.
 
 `merge_queue_release_status` gives SQL readers the same release status as `/queue`. Join its
@@ -3704,6 +3711,49 @@ do it and who does it (you, or the server's setup), and what to know first:
   empty (`repo_queue_settings.unwalled_host_allowlist`). Changes from other hosts and from container runs
   land the ordinary way. Saving the list, like saving the bots, keeps the mode; while the queue lands, it
   ends the open handovers, so those runs must hand their changes over again.
+
+##### Where a landing goes
+
+`intelligence workflow land` is one command, and `internal/workflow/land_route.go` decides for V1 and V2
+runs alike where the landing goes, once it is allowed at all. While container releases land, the signed
+change goes in the queue: a `repo_land_requests` row with a `handover`. The run is told not to push and that a
+message will come, and nothing calls it idle meanwhile. It needs no flag and no other sign-off, and a run that
+was at its land step before goes the same way.
+
+- **The evidence is the ordinary landing's.** A V1 run is handed over only when its own land check says that
+  it lands on the sign-off it has. Its gates count as they do there: the run got past them, by `next` or
+  `skip`, at whatever commit. A V2 run's reviews and sign-off count for a commit that the signed one is a clean
+  rebase of (`landAttested`). The release compares the change again on the branch as it is then. Where that
+  rule has the review run again, the change stays out of a container release (`review_needed`), and `land` says how
+  the review runs. A V1 change then goes back in the queue, and a V2 one lands through the land service.
+- **One try for a fault of its own.** A conflict, a failed check, commits that are not the signed ones or
+  a refused migration end the handover, with the reason and the end of what the check said, and the run is
+  told. The others go on. A branch that moved or a computer that went away costs a change nothing. What gives no
+  verdict (a check that fails on the base branch too, a release that could not start, a lane that stays busy)
+  is tried three times. Then the change goes back to its run, whose next `land` goes the ordinary way.
+- **Direct landings.** `repo_land_requests.direct_why` says why a landing did not go through the queue: a
+  change of `.intelligence/environment.yaml` or `.github/workflows/`; a change that its bot or the owner took out
+  of the queue, with their reason; a queue that is off, stopped, or has no computer to release from; commits that
+  did not come; a sign-off from before the owner turned landing on; or a run that was told to push before.
+  They keep their place in the line below. A V1 run's own push is a `landed` row too, written as the run
+  reports it; until then its reason is a `land_direct` event.
+- **When the queue stops, or no computer can take a release** for 20 minutes, a change that waits goes
+  back to its run, which is told to land again. A release that was sent is still followed to its end.
+
+Each landing, with its release or its reason:
+
+```sql
+SELECT q.finished_at, q.repo, q.run_id, q.landed_sha, q.train_id,
+  CASE WHEN q.handover IS NOT NULL THEN 'queue' ELSE 'direct' END AS went, q.direct_why
+FROM repo_land_requests q WHERE q.status = 'landed' AND q.pushed IS NOT FALSE ORDER BY q.finished_at DESC LIMIT 100;
+```
+
+Releases tried against releases pushed, by day:
+
+```sql
+SELECT created_at::date AS day, repo, count(*) AS tries, count(*) FILTER (WHERE tip_sha <> '' AND release_phase = 'closed') AS pushed
+FROM repo_merge_trains WHERE release_phase IS NOT NULL GROUP BY 1, 2 ORDER BY 1 DESC, 2;
+```
 
 ##### Container merge queue releases (V2)
 
@@ -3781,8 +3831,8 @@ on the host. Schema changes also run `Compatibility`. Deployment needs `CI` chec
 `Conditional` path-to-check mappings, `Health`, `BotStart`, additional `Post` checks and a
 positive `Watch` duration such as `5m`.
 
-Only the current orchestrator at the active land step could hand over a clean, freshly signed
-change. Changes to `.intelligence/environment.yaml` and to anything under `.github/workflows/`
+Where a release host makes the releases, only the current orchestrator at the active land step hands over a
+clean, freshly signed change, with `land --train`. Changes to `.intelligence/environment.yaml` and to anything under `.github/workflows/`
 must land the ordinary way, without `--train`. Progress reports
 keep the request alive. A pause or a new approval ends the old handover. A run that waits for its
 model quota, the Agent API gateway, a place on its host or its way back from a devbox leaves its
@@ -3853,8 +3903,8 @@ release, a V2 land or a deploy's verification that goes on. After ten minutes a 
 worktree's reservation that nobody reported, or a release host that does not answer. While the queue
 is stopped it does not ask the release host either. The stopped release is still the owner's to clear.
 
-A change that a container release leaves out in its plan (a conflict, a migration that the live version
-cannot run on, commits that are not the signed ones) is refused by itself as the release goes out, and the
+A change that a container release leaves out in its plan (a conflict, a migration out of place, commits
+that are not the signed ones, a review that runs again) is refused by itself as the release goes out, and the
 others go on in the same release. One that the plan puts in a later train goes back in the line, with no
 try counted. A failing check is found by bisection. The change that fails is refused, and the others are
 checked again without it in a new release, since what was checked had it in.
