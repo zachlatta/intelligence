@@ -503,6 +503,32 @@ func TestContainerTrainPlacementCoalesceAndHostSelection(t *testing.T) {
 	if runner.TrainDigest(args.Rules) != runner.TrainDigest(r.rules) {
 		t.Fatalf("train args rules digest mismatch: got %+v, want %+v", args.Rules, r.rules)
 	}
+	if args.CPUs != containerTrainCPUs || args.MemoryMB != containerTrainMemoryMB {
+		t.Fatalf("train resources on devbox-big = (%v CPUs, %d MiB), want (%v CPUs, %d MiB)",
+			args.CPUs, args.MemoryMB, containerTrainCPUs, containerTrainMemoryMB)
+	}
+}
+
+func TestContainerTrainResourcesSizing(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		allocCPUs float64
+		allocMem  int64
+		wantCPUs  float64
+		wantMemMB int
+	}{
+		{"large host", 43, 100 << 30, 4, 8192},
+		{"medium host", 3, 6 << 30, 3, 6144},
+		{"small host floors at default", 0.5, 2 << 30, 1, 4096},
+		{"unknown capacity falls back to default", 0, 0, 1, 4096},
+	}
+	for _, tc := range cases {
+		cpus, memMB := containerTrainResources(tc.allocCPUs, tc.allocMem)
+		if cpus != tc.wantCPUs || memMB != tc.wantMemMB {
+			t.Errorf("%s: got (%v, %d), want (%v, %d)", tc.name, cpus, memMB, tc.wantCPUs, tc.wantMemMB)
+		}
+	}
 }
 
 func TestContainerTrainBatchLimitAndSolo(t *testing.T) {

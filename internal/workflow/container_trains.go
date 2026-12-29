@@ -39,7 +39,25 @@ const (
 	containerTrainTTL       = landTTL
 	containerTrainPushTTL   = 15 * time.Minute
 	containerTrainPidsLimit = 4096
+	// Merge trains are single-flight per repo on the landing critical path (running cold
+	// linters/tests in a fresh container), so give them up to 4 CPUs / 8 GiB when the host
+	// has the capacity rather than starving them at scheduler.DefaultCPUs (1 CPU).
+	containerTrainCPUs     = 4.0
+	containerTrainMemoryMB = 8192
 )
+
+func containerTrainResources(allocCPUs float64, allocMem int64) (float64, int) {
+	cpus := scheduler.DefaultCPUs
+	if allocCPUs > cpus {
+		cpus = min(containerTrainCPUs, allocCPUs)
+	}
+	defaultMemMB := int(scheduler.DefaultMem >> 20)
+	memMB := defaultMemMB
+	if allocMemMB := int(allocMem >> 20); allocMemMB > memMB {
+		memMB = min(containerTrainMemoryMB, allocMemMB)
+	}
+	return cpus, memMB
+}
 
 // BundleBlobRef identifies a verified bundle object in object storage for streaming to a train
 // host (serving both V2 run_artifacts and V1 repo_change_bundles).
@@ -96,10 +114,17 @@ func (e *Engine) tryContainerTrainHandover(ctx context.Context, tx pgx.Tx, a tra
 }
 
 // pickContainerTrainHost picks any online available V2 container host for account (permanent OR
-// ephemeral burst devbox), preferring the host with the most free RAM and CPU in host_capacity.
-func (e *Engine) pickContainerTrainHost(ctx context.Context, q rowQuerier, account int64) (string, error) {
-	var host string
-	err := q.QueryRow(ctx, `SELECT h.name
+// ephemeral burst devbox), preferring the host with the most free RAM and CPU in host_capacity,
+// and returns its allocatable CPU/memory bounds for sizing the train container.
+func (e *Engine) pickContainerTrainHost(ctx context.Context, q rowQuerier, account int64) (string, float64, int64, error) {
+	var (
+		host      string
+		allocCPUs float64
+		allocMem  int64
+	)
+	err := q.QueryRow(ctx, `SELECT h.name,
+		  coalesce(c.allocatable_cpus, h.cpus, 0)::double precision,
+		  coalesce(c.allocatable_mem, h.mem_total, 0)::bigint
 		FROM hosts h
 		JOIN host_keys i ON i.host = h.name AND i.account_id = $1
 		LEFT JOIN host_capacity c ON c.host = h.name
@@ -115,15 +140,15 @@ func (e *Engine) pickContainerTrainHost(ctx context.Context, q rowQuerier, accou
 		  coalesce(c.cpus_free, c.allocatable_cpus, h.cpus, 0) DESC,
 		  coalesce(c.active_runs, 0) ASC,
 		  h.name ASC
-		LIMIT 1`, account, e.Now(), e.Version).Scan(&host)
+		LIMIT 1`, account, e.Now(), e.Version).Scan(&host, &allocCPUs, &allocMem)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return "", 0, 0, nil
 	}
-	return host, err
+	return host, allocCPUs, allocMem, err
 }
 
 func (e *Engine) hasEligibleContainerTrainHost(ctx context.Context, q rowQuerier, account int64) (bool, error) {
-	host, err := e.pickContainerTrainHost(ctx, q, account)
+	host, _, _, err := e.pickContainerTrainHost(ctx, q, account)
 	return host != "", err
 }
 
@@ -376,10 +401,11 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 			}
 		}
 
-		host, err := e.pickContainerTrainHost(ctx, tx, k.account)
+		host, allocCPUs, allocMem, err := e.pickContainerTrainHost(ctx, tx, k.account)
 		if err != nil || host == "" {
 			return err
 		}
+		trainCPUs, trainMemMB := containerTrainResources(allocCPUs, allocMem)
 		image, err := e.latestRuntimeImage(ctx, tx)
 		if err != nil || image == "" {
 			return err
@@ -440,8 +466,8 @@ func (e *Engine) advanceContainerTrain(ctx context.Context, k queueRepo) error {
 			Image:     image,
 			Rules:     a.host.Rules,
 			Items:     trainItems,
-			CPUs:      scheduler.DefaultCPUs,
-			MemoryMB:  int(scheduler.DefaultMem >> 20),
+			CPUs:      trainCPUs,
+			MemoryMB:  trainMemMB,
 			PidsLimit: containerTrainPidsLimit,
 			Deadline:  deadline,
 		}
