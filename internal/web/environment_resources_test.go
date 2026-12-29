@@ -100,6 +100,28 @@ func TestEnvironmentPinDistinguishesPriorWork(t *testing.T) {
 	}
 }
 
+func TestEnvironmentPinRecognizesWorkspaceWithoutPhaseReports(t *testing.T) {
+	t.Parallel()
+	g, run, post := resourceRun(t)
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET project_agent_id = 'finder' WHERE id = $1`, run); err != nil {
+		t.Fatal(err)
+	}
+	post("environment", "version: 1\nsetup: [make]\n", 200)
+	if _, err := g.d.Owner.Exec(t.Context(), `INSERT INTO run_container_events (run_id, account_id, at, host, container_id, generation, phase)
+		SELECT run_id, account_id, pinned_at - interval '1 minute', 'host-b', 'finder', 0, 'ready' FROM run_environments WHERE run_id = $1`, run); err != nil {
+		t.Fatal(err)
+	}
+	if post("environment/pinned", "", 200)["worked"] == true {
+		t.Error("project finder counted as prior work")
+	}
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET workspace_id = 'workspace', orchestrator_id = 'agent', step = 0 WHERE id = $1`, run); err != nil {
+		t.Fatal(err)
+	}
+	if post("environment/pinned", "", 200)["worked"] != true {
+		t.Error("missed prior orchestrator without phase reports")
+	}
+}
+
 func TestEnvironmentPinChargesOnlyTheIncreaseOnce(t *testing.T) {
 	t.Parallel()
 	g, run, post := resourceRun(t)

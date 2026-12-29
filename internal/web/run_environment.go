@@ -46,13 +46,16 @@ func withoutEnvironment(ctx context.Context, q interface {
 }
 
 // The placement, including a refusal until the scheduler places the run again, is
-// authoritative even when a host replays an older create command. Count work
-// since the pin so a project finder's earlier container does not count.
+// authoritative even when a host replays an older create command. The workspace
+// and orchestrator survive a host loss even if its phase reports never arrived.
+// A finder sets only project_agent_id and its container predates the pin.
 const selectRunEnvironment = `SELECT true, e.found, e.commit_sha, e.source, coalesce(p.req_cpus, 0),
 	coalesce(p.req_mem >> 20, 0), coalesce(p.queue_reason, ''),
-	EXISTS (SELECT 1 FROM run_container_events c WHERE c.run_id = e.run_id
+	r.orchestrator_id <> '' OR r.workspace_id <> '' OR EXISTS (
+		SELECT 1 FROM run_container_events c WHERE c.run_id = e.run_id
 		AND c.at >= e.pinned_at AND c.phase IN ('setup', 'check', 'starting', 'ready'))
-	FROM run_environments e LEFT JOIN run_placements p ON p.run_id = e.run_id AND p.host = $2
+	FROM run_environments e JOIN workflow_runs r ON r.id = e.run_id
+	LEFT JOIN run_placements p ON p.run_id = e.run_id AND p.host = $2
 	WHERE e.run_id = $1`
 
 func (e *runEnvironmentJSON) scan(row pgx.Row) error {

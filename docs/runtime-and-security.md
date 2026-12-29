@@ -2344,7 +2344,9 @@ place as the `setup` phase begins. A file the run has already stays as it is. A 
 A run sent back to the pool for room before checkout is still new. It keeps the pinned file and
 reads its inputs from the new clone, so it can use a saved setup or request one after a miss.
 A run with a checkout, a checkpoint to restore, or an earlier setup or work phase keeps what it
-has. A try of a file always starts from nothing.
+has. After a move, the recorded workspace or orchestrator also identifies a run that worked,
+even if the host never reported its phases. An earlier project finder alone does not count.
+A try of a file always starts from nothing.
 
 **When it does not serve.** If the setup or the check fails after a saved setup, or it cannot be put in place,
 the runner takes away all that it brought and the setup made (the home, and what Git does not track in the
