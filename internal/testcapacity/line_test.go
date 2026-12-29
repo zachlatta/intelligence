@@ -29,6 +29,8 @@ const (
 func TestMain(m *testing.M) {
 	switch os.Getenv(helperEnv) {
 	case asCommand:
+		// Helpers must never sweep the host's shared /var/tmp.
+		preferredGoTempBase = os.Getenv("TEST_CAPACITY_GOTMP_BASE")
 		os.Exit(Main(os.Args[1:], os.Getenv, os.Stderr))
 	case asOldFlock:
 		os.Exit(oldFlock(os.Args[1], os.Args[2:]))
@@ -775,7 +777,7 @@ func TestTheScriptsInsideAnOldWrapper(t *testing.T) {
 		"scripts/with-test-capacity sh -c 'scripts/with-test-capacity --package echo nested ran'"), t: t, name: "chain", done: make(chan struct{})}
 	p.Dir = filepath.Join("..", "..")
 	p.Env = append(os.Environ(), helperEnv+"="+asOldFlock, "NEXT_HELPER=", "INTELLIGENCE_TEST_CAPACITY_HELD=", "INTELLIGENCE_RUNNER_IO=",
-		"INTELLIGENCE_TEST_CAPACITY_DIR="+h.locks, "INTELLIGENCE_TEST_LEGACY_LOCK="+h.old)
+		"INTELLIGENCE_TEST_CAPACITY_DIR="+h.locks, "INTELLIGENCE_TEST_LEGACY_LOCK="+h.old, "GOTMPDIR="+t.TempDir())
 	p.Stdout, p.Stderr = &p.out, &p.out
 	if err := p.Start(); err != nil {
 		t.Fatal(err)

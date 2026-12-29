@@ -519,10 +519,17 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   suite has passed, not beside it, and `internal/web` runs as one process, not two with a heap each
   (`TEST_JOBS=2` and `WEB_GROUPS=2` on make's command line bring both back). When the system's temporary
   directory is in memory (tmpfs or ramfs) and `GOTMPDIR` is not set, Go's temporary files, gigabytes
-  for a suite, go to a directory made on disk: in `$XDG_CACHE_HOME` or `~/.cache`, else in `/var/tmp`.
-  The command names it, and removes it when it ends or is stopped (SIGINT or SIGTERM), before the next
-  suite starts. After a SIGKILL an `intelligence-gotmp-*` directory can stay behind; a later run that
-  makes one in the same place removes those more than a day old. Tests' own `t.TempDir()` stays where it was.
+  for a suite, go to a private `igt-*` directory on disk. The wrapper prefers `/var/tmp` and tries
+  `$XDG_CACHE_HOME` or `~/.cache` if `/var/tmp` is in memory, mounted `noexec` or unwritable.
+  Go runs test binaries under `GOTMPDIR`, and `t.TempDir()` also uses it.
+  Keeping the path short leaves room for the test name and socket filename
+  within Linux's 107-byte Unix socket path limit. If the fallback is too long, set `GOTMPDIR`
+  to a short, writable directory on a disk that allows execution.
+  The wrapper prints the directory it creates and removes it on exit, SIGINT or SIGTERM before
+  the next suite starts. After a SIGKILL, the next run that needs a directory checks both locations
+  for the current user's private directories over a day old. It removes `igt-*` directories only
+  when they contain the wrapper's `.intelligence-gotmp` marker. In the cache it also removes
+  legacy directories named `intelligence-gotmp-` followed by the digits Go generated.
 - **One area's usual loop.** For a change in `internal/web` or `internal/bot`, run one pattern with
   `GOFLAGS='-run=^TestSchedule' make test-pkg PKG=./internal/web`,
   or give a direct `go test` the same `-gcflags` (`GO_TEST_FLAGS` in the Makefile).

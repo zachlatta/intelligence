@@ -58,11 +58,14 @@ func isolatedServer(t *testing.T) string {
 
 	dir := t.TempDir()
 	data := filepath.Join(dir, "data")
-	sock := filepath.Join(dir, "sock")
 	logFile := filepath.Join(dir, "pg.log")
-	if err := os.Mkdir(sock, 0o700); err != nil {
+	// A subtest name in t.TempDir can leave only 11 bytes for GOTMPDIR
+	// before the Postgres socket exceeds Linux's 107-byte limit.
+	sock, err := os.MkdirTemp(os.Getenv("GOTMPDIR"), "pgsock-")
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = os.RemoveAll(sock) })
 	initCmd := exec.Command(filepath.Join(bindir, "initdb"),
 		"--no-sync", "-D", data, "-U", "postgres", "--auth=trust", "--encoding=UTF8", "--locale=C")
 	if out, err := initCmd.CombinedOutput(); err != nil {
