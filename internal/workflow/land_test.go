@@ -118,7 +118,7 @@ func TestLandChecksRuleIsForV1(t *testing.T) {
 			}
 		}
 	}
-	for _, say := range []string{"intelligence workflow checks", "Pass this rule to the worker or checker"} {
+	for _, say := range []string{"intelligence workflow checks", "Pass this rule to the worker or checker", "in addition to the declared checks"} {
 		if !strings.Contains(LandChecksRule, say) {
 			t.Errorf("the rule does not say %q", say)
 		}

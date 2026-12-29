@@ -183,6 +183,9 @@ func TestTrainExplicitCLI(t *testing.T) {
 // one, that land runs the checks itself after a rebase, and that a check's time limit runs in the line.
 func TestLandTextsTellOfRecordedPasses(t *testing.T) {
 	t.Parallel()
+	if !strings.Contains(CLIUsage, "--test adds a required command") {
+		t.Error("checks help must explain how to request an extra suite")
+	}
 	flat := func(s string) string { return strings.Join(strings.Fields(s), " ") }
 	_, help, _ := strings.Cut(flat(CLIUsage), " land --run <id> ")
 	help, _, _ = strings.Cut(help, " checks [--test")
@@ -254,6 +257,9 @@ func TestCLICommandsBesideTheMoves(t *testing.T) {
 	}
 	if b, err := os.ReadFile(record); err != nil || string(b) != "tree "+siblingGit(t, work, "rev-parse", head+"^{tree}")+"\ntest -f ours.txt" {
 		t.Errorf("checks recorded %q (%v)", b, err)
+	}
+	if code, _, errs := cli("checks", "--test", "exit 7"); code != 1 || !strings.Contains(errs, "exit 7") {
+		t.Fatalf("checks ignored the extra suite: exit %d\n%s", code, errs)
 	}
 	if len(asked) != 0 {
 		t.Errorf("checks asked the server %q", asked)

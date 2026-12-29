@@ -1,6 +1,6 @@
 # The gate checks the outgoing range and lints the tree. Only the range check must run again
-# when landing the same tree. Keep its command identical to release.json's Preflight so a
-# train runs it once against the base it already fetched.
+# when landing the same tree. Release trains run both through the sealed Preflight
+# command (ReleaseRules.trainGate).
 #
 # Every land's deploy is verified against the Intelligence server itself (README, Deploy
 # verification (V2)): the runner asks the run's agent socket for the server's own health until the

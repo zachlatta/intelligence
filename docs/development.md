@@ -28,9 +28,10 @@ that pass on the same tree and reruns lint if the rebase changes the tree.
    - Other changes need no host tests. If Git cannot determine the changes, both groups run.
    - When adding a driver to either mixed package, update the list in `internal/testgate/gate.go`.
      `TestHostSelectorsMatchDrivers` checks those lists against the test sources.
-4. `make test` is the full run. In a V1 worktree run it separately when required. Use
-   `intelligence workflow checks` before sign-off to record the declared checks for landing.
-   The CLI ignores `--test` when a required non-public check such as `lint-go` is declared.
+4. `make test` is the full run. When `main` moved, the final V1 review runs
+   `intelligence workflow checks --test 'make test'` after rebasing and committing.
+   This runs the full suite alongside the declared checks and records the pass for landing.
+   A pass of lint alone cannot satisfy the explicit suite request.
    In a V2 container without Docker the suite uses local Postgres 18.
 
 ```sh

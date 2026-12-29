@@ -40,7 +40,7 @@ func TestRepositoryReleaseFile(t *testing.T) {
 			t.Errorf("%s names hosts, which the server's own settings do", ReleaseFile)
 		}
 	}
-	if want := "scripts/preflight -fetch=false"; rules.Preflight != want {
+	if want := "scripts/preflight -fetch=false && make lint-go"; rules.Preflight != want {
 		t.Errorf("preflight is %q, want %q: a release's checkout has no network to fetch with", rules.Preflight, want)
 	}
 	if rules.Suite != "" || rules.Docker != "make test-docker" {
@@ -56,7 +56,8 @@ func TestRepositoryReleaseFile(t *testing.T) {
 	}
 }
 
-// The policy and both copies of gates.yaml share one range check and one lint run.
+// The sealed policy already scans and lints. The train that introduces the split
+// also sees the old public "make preflight" on its base.
 func TestRepositoryTrainChecks(t *testing.T) {
 	t.Parallel()
 	_, rules := repoReleaseRules(t)
@@ -64,8 +65,50 @@ func TestRepositoryTrainChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := newPlanRig(t, map[string]string{GatesFile: string(gates)})
-	g.signed("change", map[string]string{"feature.txt": "new\n"})
+	const old = "checks:\n  - {name: preflight, run: make preflight, public: true, timeout: 10m}\n"
+	for _, policy := range []string{"scripts/preflight -fetch=false && make lint-go", "make preflight"} {
+		for phase, base := range map[string]string{"transition": old, "steady": string(gates)} {
+			t.Run(policy+"/"+phase, func(t *testing.T) {
+				r := rules
+				r.Preflight = policy
+				want := []GateCheck{{Name: "preflight", Run: policy, Timeout: time.Hour, Required: true, Public: true, Heavy: true}}
+				checkTrainPlans(t, r, base, string(gates), want)
+			})
+		}
+	}
+	t.Run("other repository", func(t *testing.T) {
+		r := rules
+		r.Health = "app"
+		r.Preflight = "make preflight"
+		checkTrainPlans(t, r, old, string(gates), []GateCheck{
+			{Name: "preflight", Run: "make preflight", Timeout: time.Hour, Required: true, Public: true},
+			{Name: "preflight", Run: "scripts/preflight -fetch=false", Timeout: 10 * time.Minute, Required: true, Public: true},
+			{Name: "lint-go", Run: "make lint-go", Timeout: DefaultGateTimeout, Required: true, Heavy: true},
+		})
+	})
+	t.Run("base already covers both", func(t *testing.T) {
+		r := rules
+		r.Preflight = "make policy-check"
+		checkTrainPlans(t, r, old, string(gates), []GateCheck{
+			{Name: "preflight", Run: r.Preflight, Timeout: time.Hour, Required: true},
+			{Name: "preflight", Run: "make preflight", Timeout: DefaultGateTimeout, Required: true, Public: true, Heavy: true},
+		})
+	})
+	t.Run("additional base check", func(t *testing.T) {
+		r := rules
+		r.Preflight = "scripts/preflight -fetch=false && make lint-go"
+		base := old + "  - {name: lint-go, run: 'make lint-go && make extra'}\n"
+		checkTrainPlans(t, r, base, string(gates), []GateCheck{
+			{Name: "preflight", Run: r.Preflight, Timeout: time.Hour, Required: true, Public: true, Heavy: true},
+			{Name: "lint-go", Run: "make lint-go && make extra", Timeout: DefaultGateTimeout, Required: true},
+		})
+	})
+}
+
+func checkTrainPlans(t *testing.T, rules ReleaseRules, base, tip string, want []GateCheck) {
+	t.Helper()
+	g := newPlanRig(t, map[string]string{GatesFile: base})
+	g.signed("change", map[string]string{GatesFile: tip, "feature.txt": "new\n"})
 	plan := g.plan(nil)
 	wantCars(t, plan, 0, 1)
 	train := plan.Trains[0]
@@ -77,10 +120,6 @@ func TestRepositoryTrainChecks(t *testing.T) {
 	container, err := containerTrainChecks(t.Context(), h.env(), h.repo(), rules, train)
 	if err != nil {
 		t.Fatal(err)
-	}
-	want := []GateCheck{
-		{Name: "preflight", Run: "scripts/preflight -fetch=false", Timeout: time.Hour, Required: true, Public: true},
-		{Name: "lint-go", Run: "make lint-go", Timeout: DefaultGateTimeout, Required: true, Heavy: true},
 	}
 	if !slices.Equal(container, want) {
 		t.Errorf("container checks: %+v, want %+v", container, want)

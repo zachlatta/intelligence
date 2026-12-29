@@ -190,6 +190,58 @@ func TestLandWorktreeRunsThePublicCheckBesideARecordedPass(t *testing.T) {
 	}
 }
 
+// After updating to a moved main, the final review requests the full suite
+// explicitly. A lint pass alone cannot satisfy that request.
+func TestCheckWorktreeFullSuiteAfterMainMoved(t *testing.T) {
+	t.Parallel()
+	gates, err := os.ReadFile("../../" + GatesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := newLandRig(t, string(gates))
+	bin := t.TempDir()
+	log := filepath.Join(bin, "calls")
+	if err := os.WriteFile(filepath.Join(bin, "make"), []byte(`#!/bin/sh
+echo "$1" >> "$CALLS"
+test "$1" != test || test -z "$FAIL_SUITE"
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := withEnv(g.env(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+log)
+	scripts := filepath.Join(g.clone, "scripts")
+	if err := os.Mkdir(scripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scripts, "preflight"), []byte("#!/bin/sh\necho preflight >> \"$CALLS\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g.commit(g.clone, "ours", nil)
+	base := g.moveMain("other change", map[string]string{"other.txt": "new\n"})
+	gitT(t, g.clone, "pull", "--rebase", "origin", "main")
+	if c, err := CheckWorktree(t.Context(), withEnv(env, "FAIL_SUITE=1"), g.clone, "make test", io.Discard); err != nil || c.Tested || !strings.Contains(c.Failed, "make test") {
+		t.Fatalf("a failing explicit suite must block the pass: %+v %v", c, err)
+	}
+	g.wantNoRecord()
+	if lint, err := CheckWorktree(t.Context(), env, g.clone, "make lint-go", io.Discard); err != nil || !lint.Tested {
+		t.Fatalf("declared lint: %+v %v", lint, err)
+	}
+	c, err := CheckWorktree(t.Context(), env, g.clone, "make test", io.Discard)
+	if err != nil || !c.Tested || c.Base != base || !strings.Contains(c.Checks, "make test") {
+		t.Fatalf("checks after rebase: %+v %v", c, err)
+	}
+	if again, err := CheckWorktree(t.Context(), env, g.clone, "make test", io.Discard); err != nil || !again.Tested {
+		t.Fatalf("repeat checks: %+v %v", again, err)
+	}
+	land, err := LandWorktree(t.Context(), env, g.clone, "", LandApproval{Sha: c.Head}, io.Discard)
+	if err != nil || !land.Tested {
+		t.Fatalf("land: %+v %v", land, err)
+	}
+	want := "preflight\nlint-go\ntest\npreflight\nlint-go\npreflight\nlint-go\ntest\npreflight\npreflight\n"
+	if got, err := os.ReadFile(log); err != nil || string(got) != want {
+		t.Fatalf("ran %q, want %q (%v)", got, want, err)
+	}
+}
+
 // Where every declared check may fail, nothing says that the tests passed.
 func TestLandWorktreeWantsTestsBesideAnOptionalCheck(t *testing.T) {
 	t.Parallel()

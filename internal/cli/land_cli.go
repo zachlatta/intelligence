@@ -69,7 +69,7 @@ func repoLandCheck(ctx context.Context, run, test string, getenv func(string) st
 func checksCLI(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("intelligence workflow checks", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	test := fs.String("test", "", "the test command of a repository that declares no checks")
+	test := fs.String("test", "", "a required test command to run alongside the repository's checks")
 	err := fs.Parse(args)
 	if err == nil && fs.NArg() > 0 {
 		err = fmt.Errorf("checks takes no argument %q", fs.Arg(0))

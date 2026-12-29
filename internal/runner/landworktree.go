@@ -91,7 +91,7 @@ func settledCheckout(ctx context.Context, env []string, dir string) error {
 
 // CheckWorktree runs the repository's checks on the commit checked out in dir, before a sign-off, and
 // records a pass where LandWorktree looks for one, for the files of that commit. Tests whose pass was
-// recorded before do not run again. test is LandWorktree's.
+// recorded before do not run again. An explicit test supplements the declared checks.
 func CheckWorktree(ctx context.Context, env []string, dir, test string, progress io.Writer) (LandCheck, error) {
 	c := LandCheck{Branch: originBranch(ctx, env, dir)}
 	if err := settledCheckout(ctx, env, dir); err != nil {
@@ -185,8 +185,8 @@ var ErrTestsNotRun = errors.New("the repository's tests have not run on this com
 // waited for a review, does not run twice. Only a run of them here that passed writes the record, in
 // dir's own git folder. approved says c is the approved commit on a base that has not moved: an approval
 // is no pass, and land does not start a suite for it, which this machine may not be the one to run.
-// test is the test command for a repository that declares no required check; one whose only required
-// check is public asks for no tests.
+// On checks, test is an explicit suite to run alongside the declared checks. On land,
+// it is the fallback for repositories without required non-public checks.
 func landChecks(ctx context.Context, env []string, dir, test string, c *LandCheck, approved bool, progress io.Writer) error {
 	cfg, source, err := gatesConfigAt(ctx, env, dir, c.Head)
 	if err != nil {
@@ -197,19 +197,18 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 	declared, wanted := false, false
 	for _, k := range cfg.gateChecks() {
 		declared = declared || k.Required
+		if k.Required && k.Run == test {
+			test = "" // an identical required command already blocks a pass on failure
+		}
 		if k.Public {
 			public = append(public, k)
 			continue
 		}
 		tests, wanted = append(tests, k), wanted || k.Required
 	}
-	if wanted && test != "" {
+	if wanted && test != "" && c.Approved != "" {
 		_, _ = fmt.Fprintf(progress, "--test is not used: the repository declares its checks (%s)\n", source)
 		test = ""
-	}
-	if test != "" {
-		source = "--test"
-		tests = append(tests, GateCheck{Name: "test", Run: test, Timeout: 45 * time.Minute, Heavy: true, Required: true})
 	}
 	passed, err := git(ctx, env, dir, "rev-parse", "--git-path", "intelligence-land-checks")
 	if err != nil {
@@ -229,12 +228,34 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 		}
 		return strings.Join(names, ", ")
 	}
-	ran, at := commands(tests), "tree "+tree+"\n"
+	// Gate commands are single lines. Keep the extra suite separate so a plain
+	// land can accept the declared pass, but a lint-only pass cannot satisfy
+	// an explicit suite request. Preserve existing records without extra tests.
+	at := "tree " + tree + "\n"
+	const extra = "\n--test "
+	ran := ""
+	if test != "" {
+		suite := GateCheck{Name: "test", Run: test, Timeout: 45 * time.Minute, Heavy: true, Required: true}
+		if wanted {
+			source += " and --test"
+			ran = commands(tests) + extra + test
+			suite.Name = "--test" // cannot collide with a declared name
+		} else {
+			source = "--test"
+		}
+		tests = append(tests, suite)
+	}
+	if ran == "" {
+		ran = commands(tests)
+	}
 	recorded := ""
 	if b, err := os.ReadFile(passed); err == nil {
 		// With no command given, the one that passed on these files stands.
-		if before, ok := strings.CutPrefix(string(b), at); ok && (before == ran || (!wanted && test == "")) {
-			recorded, tests = "a recorded pass, not run again: "+before+" passed", nil
+		if before, ok := strings.CutPrefix(string(b), at); ok {
+			required, _, _ := strings.Cut(before, extra)
+			if before == ran || (test == "" && (!wanted || required == ran)) {
+				recorded, tests = "a recorded pass, not run again: "+strings.Replace(before, extra, ", ", 1)+" passed", nil
+			}
 		}
 	}
 	if recorded == "" && wanted && approved {

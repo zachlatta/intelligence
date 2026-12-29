@@ -2700,7 +2700,10 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   pass, not run again: ...` or `run now: ...`.
 - **A repository that declares only public checks** needs no recorded pass. In this repository
   V1 also needs a pass of `make lint-go` for the approved tree. Run `intelligence workflow checks`
-  to record it. When the last review calls for the full suite, run `make test` separately.
+  to record it. When the last review calls for the full suite after `main` moved, run
+  `intelligence workflow checks --test 'make test'`. An explicit command runs alongside the
+  declared checks unless an identical required command already covers it. The recorded pass
+  covers both, so a later land on the same tree reruns only the public check.
 - **Run the checks before the sign-off with `intelligence workflow checks`**, in the worktree with
   everything committed, in place of the suite by hand. It is `land`'s own code and record: a pass is
   kept in the checkout's git folder, so a suite that passed does not run again at the land while the
@@ -3030,8 +3033,10 @@ since a repository can be public. Its fields specify the default `Branch`, share
 Every release runs `Preflight`, `Suite` and `Docker`; `Suite` may be left out when `Docker` is the whole
 suite, as in this repository. The checks of `gates.yaml` run too, the base's and the release's own, so a
 change cannot drop a check it is measured by. A command that several of them name runs once, with the
-longest of their limits. In this repository `Preflight` matches the public gate command exactly.
-Both train types take `make lint-go` from the gates, so each runs it once. Plain trains run
+longest of their limits. In this repository the sealed `Preflight` command runs
+`scripts/preflight -fetch=false && make lint-go`. Both train planners use that single command for
+the public scan, lint and the older combined `make preflight` gate when it appears on the base.
+Plain trains run
 `preflight`, `lint-go` and `build` outside the host's full-suite test line.
 `Conditional` names CI checks to watch after the push, by path: it runs nothing
 on the host. Schema changes also run `Compatibility`. Deployment needs `CI` checks,

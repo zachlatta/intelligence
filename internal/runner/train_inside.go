@@ -1075,7 +1075,7 @@ func containerTrainChecks(ctx context.Context, env []string, repo string, r Rele
 			if c.Public {
 				c.Required = true
 			}
-			join(c, false)
+			join(r.trainGate(checks, c), false)
 		}
 	}
 

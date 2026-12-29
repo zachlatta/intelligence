@@ -37,7 +37,7 @@ const LandApprovalRule = "Main moved since the sign-off? The sign-off approves t
 // whichever step that is, for the land not to run it again.
 const LandChecksRule = "Tests and the land: when this step has the repository's full test suite or declared checks run, run them with intelligence workflow checks, in the run's worktree, after any rebase and with everything committed, in place of running the suite by hand. " +
 	"It records a pass of the tests for that commit's files, and neither a later step that runs it nor the land runs them again while the files stay the same. " +
-	"Where the repository declares only public checks, land needs no recorded pass, and a full run that a step asks for is that command with --test '<its full test command>'. " +
+	"When a step asks for a full run, use intelligence workflow checks --test '<its full test command>'. It runs that suite in addition to the declared checks. An identical required command runs once. Where the repository declares only public checks, land needs no recorded pass. " +
 	"A sign-off is no test run: where the repository declares tests, for the approved commit on a main that has not moved, land needs that recorded pass and does not start the checks itself. " +
 	"If land says no pass is recorded, it decided nothing: run that command there, then land again. " +
 	"After a rebase, land runs the checks itself, on the machine it runs on. So where a machine must not run the repository's suite, run neither checks nor land there: say so, and do not push. " +

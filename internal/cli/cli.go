@@ -65,7 +65,8 @@ The agents of a workflow run move it with these, on the run's host:
                                        commands. land takes that pass and does not run them again; it takes no approval, and
                                        no suite run by hand, for one. Use it in place of that suite. A failed or stopped run
                                        records nothing, nor one past a check's time limit, which includes its wait for the
-                                       host's test slot. Tests whose pass is recorded do not run again. --test as for land
+                                       host's test slot. Tests whose pass is recorded do not run again. --test adds a required command
+                                       alongside the declared checks. An identical required command runs once.
   back      --run <id> <step id> --why <text>|@<file>|-
   skip      --run <id> --why <text>|@<file>|-
   ask       --run <id> --note <file>|- [--secret "<name>[: <purpose>]"]... [--multiline-secret "<name>[: <purpose>]"]...

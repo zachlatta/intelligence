@@ -274,6 +274,30 @@ func matchesAny(patterns, files []string) bool {
 	return false
 }
 
+// trainGate lets the ordinary command join merge Intelligence's gates into the
+// combined preflight already on the train. Keep the sealed command verbatim,
+// including in the receipt. Only the self-deploy policy knows what this
+// repository's make preflight runs. Never infer coverage from shell fragments.
+func (r ReleaseRules) trainGate(checks []GateCheck, c GateCheck) GateCheck {
+	if r.Health != SelfDeployURL {
+		return c
+	}
+	switch {
+	case c.Name == "preflight" && c.Public && (c.Run == "scripts/preflight -fetch=false" || c.Run == "make preflight"):
+	case c.Name == "lint-go" && !c.Public && c.Run == "make lint-go":
+	default:
+		return c
+	}
+	for _, have := range checks {
+		if have.Name == "preflight" && have.Required &&
+			(have.Run == "scripts/preflight -fetch=false && make lint-go" || have.Run == "make preflight") {
+			c.Run = have.Run
+			break
+		}
+	}
+	return c
+}
+
 func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, []string, error) {
 	files, err := changedPaths(ctx, h.env(), h.repo(), t.Base, t.Tip)
 	if err != nil {
@@ -347,7 +371,7 @@ func (h TrainHost) commands(ctx context.Context, t PlannedTrain) ([]GateCheck, [
 				post = append(post, "smoke:"+c.Name+":"+c.Run)
 				continue
 			}
-			join(c, false)
+			join(r.trainGate(checks, c), false)
 		}
 	}
 	if r.Suite != "" {
