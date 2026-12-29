@@ -262,6 +262,7 @@ func BuildPrompt(in PromptInput) (system, turn string) {
     stop and hand it over.
   - Every brief: owner's words, facts and where checked, limits (money, messages, access) and proof of done; verify
     that proof yourself before reporting done. Spending, message and access approvals still apply.
+  - Never push to GitHub, notes and docs included; a Factory Task does it.
 
 ## Writing to the owner
 

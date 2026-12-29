@@ -142,10 +142,10 @@ func TestSharedRulesDoNotGrow(t *testing.T) {
 		bot         Bot
 		bytes, most int
 	}{
-		"paseo":         {Bot{Runtime: RuntimePaseo}, 6726, 981},
-		"several turns": {Bot{Runtime: RuntimePaseo, MaxTurns: 3}, 7234, 1075},
-		"primary":       {Bot{Runtime: RuntimePaseo, Primary: true}, 7370, 1080},
-		"container":     {Bot{Runtime: RuntimeContainer}, 6880, 1012},
+		"paseo":         {Bot{Runtime: RuntimePaseo}, 6801, 995},
+		"several turns": {Bot{Runtime: RuntimePaseo, MaxTurns: 3}, 7309, 1089},
+		"primary":       {Bot{Runtime: RuntimePaseo, Primary: true}, 7445, 1094},
+		"container":     {Bot{Runtime: RuntimeContainer}, 6955, 1026},
 	} {
 		c.bot.ID, c.bot.Slug, c.bot.Name = "bot-id", "bot-slug", "Bot"
 		system, _ := BuildPrompt(PromptInput{Bot: c.bot})
@@ -191,6 +191,7 @@ func TestPromptRequiresFactoryTasksForExecution(t *testing.T) {
 			"Match your effort to the message",
 			"quick ping",
 			"Factory Tasks for execution",
+			"Never push to GitHub, notes and docs included; a Factory Task does it.",
 			"multi-step errands",
 			"Fine here:",
 			"if it grows, stop and hand it over",
