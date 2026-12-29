@@ -257,10 +257,10 @@ func TestThisRepositorysGatesParse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Only the public check: a land of this repository asks for no test run.
 	checks, err := ParseGates(src)
 	want := []GateCheck{
-		{Name: "preflight", Run: "make preflight", Timeout: 10 * time.Minute, Required: true, Public: true},
+		{Name: "preflight", Run: "scripts/preflight -fetch=false", Timeout: 10 * time.Minute, Required: true, Public: true},
+		{Name: "lint-go", Run: "make lint-go", Timeout: DefaultGateTimeout, Required: true, Heavy: true},
 	}
 	if err != nil || len(checks) != len(want) {
 		t.Fatalf("%+v %v", checks, err)
@@ -274,6 +274,9 @@ func TestThisRepositorysGatesParse(t *testing.T) {
 	// (V2)): its own health through the run's agent socket, reported and never reverted. The image
 	// build runs no tests, so it and its rollout fit in the default time.
 	cfg, err := ParseGatesConfig(src)
+	if cfg.RebaseRecheck != RecheckAlways {
+		t.Fatalf("a changed tree must run lint again, got rebase_recheck %q", cfg.RebaseRecheck)
+	}
 	if err != nil || cfg.Deploy == nil {
 		t.Fatalf("deploy %+v %v", cfg.Deploy, err)
 	}

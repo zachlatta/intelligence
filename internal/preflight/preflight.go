@@ -74,7 +74,7 @@ type Options struct {
 	// NoHygiene checks only the strings above and production timestamps, not internal/hygiene's
 	// rules: the host's commit hooks in another public repository, which does not follow them.
 	NoHygiene bool
-	Bun       string // bun's path for the bundle check: "" is Root's scripts/bun, "-" has none
+	Bun       string // bun's path for the bundle check: "" uses make preflight-bundle, "-" has none
 	// NoFetch compares with the local base ref as it is. By default Run first fetches the base
 	// (origin/main from origin's main), since a migration only goes out of order against one that
 	// landed after the branch last fetched.
@@ -905,17 +905,18 @@ func checkBundle(ctx context.Context, g gitRunner, o Options, changed []string) 
 		res.Status, res.Note = Skip, "no browser script sources changed"
 		return res, nil
 	}
-	bun := o.Bun
-	if bun == "" {
-		bun = filepath.Join(o.Root, "scripts", "bun") // the pinned one, or none
-	}
-	if bun == "-" {
+	if o.Bun == "-" {
 		res.Status, res.Note = Skip, "browser script sources changed, but there is no Bun here; CI's make build-web checks it"
 		return res, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute) // the first run may fetch Bun
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bun, "scripts/build-web.mjs", "--dry-run")
+	// The runner's setup and checks use separate worktrees. Let Make prepare the
+	// pinned dependencies in this one without building dist or running lint.
+	cmd := exec.CommandContext(ctx, "make", "preflight-bundle")
+	if o.Bun != "" {
+		cmd = exec.CommandContext(ctx, o.Bun, "scripts/build-web.mjs", "--dry-run")
+	}
 	cmd.Dir = o.Root
 	out, err := cmd.CombinedOutput()
 	if err == nil {

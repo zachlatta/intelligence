@@ -601,6 +601,35 @@ func TestBundleFlagsBuildFailureAndTrackedDist(t *testing.T) {
 	})
 }
 
+// A gate or land gets a clean worktree, separate from the environment setup.
+func TestBundleInstallsDependenciesInFreshCheckout(t *testing.T) {
+	if _, err := exec.LookPath("make"); err != nil {
+		t.Skip("no make in the Alpine test stage")
+	}
+	r := newRepo(t)
+	makefile, err := os.ReadFile("../../Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.write("Makefile", string(makefile))
+	r.write("package.json", "{}")
+	r.write("bun.lock", "")
+	r.write("scripts/bun", `#!/bin/sh
+case "$*" in
+  "install --frozen-lockfile --ignore-scripts") mkdir -p node_modules ;;
+  "scripts/build-web.mjs --dry-run") test -f node_modules/.installed ;;
+  *) exit 1 ;;
+esac
+`)
+	if err := os.Chmod(filepath.Join(r.root, "scripts", "bun"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.commit("change dependencies")
+	o := r.opts()
+	o.Bun = ""
+	wantOK(t, run(t, o), CheckBundle)
+}
+
 func TestBundlePassesFreshBuildAndSkipsUntouched(t *testing.T) {
 	r := newRepo(t)
 	r.write("internal/web/ts/nav.ts", "export const x = 1;\n")
@@ -781,7 +810,7 @@ func TestBundleFailsWithoutThePinnedBun(t *testing.T) {
 	}
 	r.commit("change nav\n\nWhat's-New: none")
 	o := r.opts()
-	o.Bun = ""
+	o.Bun = filepath.Join(r.root, "scripts", "bun")
 	wantProblem(t, run(t, o), CheckBundle, "internal/web/dist", "could not fetch Bun 1.2.3")
 }
 

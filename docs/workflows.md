@@ -897,16 +897,18 @@ blocks the move until both are given again at it. V1 runs and their gates are un
 
   ```yaml
   checks:
-    - {name: preflight, run: make preflight, timeout: 10m, public: true}
-    - {name: test, run: make test, timeout: 60m, heavy: true}
+    - {name: preflight, run: scripts/preflight -fetch=false, timeout: 10m, public: true}
+    - {name: lint-go, run: make lint-go, heavy: true}
   ```
 
   Each has a `name` (lower case, digits, `.`, `_`, `-`), a `run` command line (`sh -c`, from the
   top of the checkout), and optionally a `timeout` (default 30 minutes, at most 3 hours; all of them
   together at most 4), `heavy` (runs after the others, so a quick failure comes back first) and
-  `required` (default true; an optional check's failure is only reported) and `public` (the
-  public-repository check: landing runs it again on the rebased range; this repository declares only
-  that one, `make preflight`). A top-level `rebase_recheck: disjoint` lets landing skip the recheck
+  `required` (default true; an optional check's failure is only reported) and `public` (landing
+  runs it again on every outgoing range). This repository requires both checks above. Even on
+  the attested tree, `preflight` scans the commits and messages for private strings, using the
+  base the runner already fetched. A rebase that changes the tree also reruns `lint-go`.
+  A top-level `rebase_recheck: disjoint` lets landing skip the recheck
   when main's new commits touch none of the change's paths (default `always`). `smoke` and the
   top-level `deploy_` keys are for a land's deploy (Deploy verification, below). The file takes block
   or one-line `{…}` mappings of plain or quoted scalars and nothing else of YAML: unknown keys,
@@ -1179,7 +1181,7 @@ it, `internal/runner/verify.go` verifies. A repository that declares none of it 
   CLI and the V2 runners reported the release that added it and no V2 run started before it was
   still live. Its `.intelligence/gates.yaml` now names `deploy_version_url: intelligence:healthz`,
   `deploy_timeout: 30m` (the production image build compiles and type-checks but runs no tests, so it
-  and its rollout fit) and `deploy_on_failure: report`, beside its `preflight` check;
+  and its rollout fit) and `deploy_on_failure: report`, alongside `preflight` and `lint-go`.
   `TestThisRepositorysGatesParse` requires exactly that, and the self-deploy tests verify with
   those very lines.
 - **Waiting for the deploy.** When a land lands and its gates.yaml names a URL, the server keeps a
@@ -2696,9 +2698,9 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   commands. So a full run that passed is not asked for again before the push, also when the commit was
   only reworded. The approval never counts. `checks` in `land_checks.detail` says which: `a recorded
   pass, not run again: ...` or `run now: ...`.
-- **A repository that declares only public checks**, as this one does, needs no recorded pass: `land`
-  runs those checks and asks for no test run. Its tests are the steps' own: the builder's, and one full
-  run in the last review when the base branch moved.
+- **A repository that declares only public checks** needs no recorded pass. In this repository
+  V1 also needs a pass of `make lint-go` for the approved tree. Run `intelligence workflow checks`
+  to record it. When the last review calls for the full suite, run `make test` separately.
 - **Run the checks before the sign-off with `intelligence workflow checks`**, in the worktree with
   everything committed, in place of the suite by hand. It is `land`'s own code and record: a pass is
   kept in the checkout's git folder, so a suite that passed does not run again at the land while the
@@ -3028,7 +3030,10 @@ since a repository can be public. Its fields specify the default `Branch`, share
 Every release runs `Preflight`, `Suite` and `Docker`; `Suite` may be left out when `Docker` is the whole
 suite, as in this repository. The checks of `gates.yaml` run too, the base's and the release's own, so a
 change cannot drop a check it is measured by. A command that several of them name runs once, with the
-longest of their limits. `Conditional` names CI checks to watch after the push, by path: it runs nothing
+longest of their limits. In this repository `Preflight` matches the public gate command exactly.
+Both train types take `make lint-go` from the gates, so each runs it once. Plain trains run
+`preflight`, `lint-go` and `build` outside the host's full-suite test line.
+`Conditional` names CI checks to watch after the push, by path: it runs nothing
 on the host. Schema changes also run `Compatibility`. Deployment needs `CI` checks,
 `Conditional` path-to-check mappings, `Health`, `BotStart`, additional `Post` checks and a
 positive `Watch` duration such as `5m`.

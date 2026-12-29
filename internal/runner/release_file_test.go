@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // This repository's own release rules, as the server and a release host read them.
@@ -38,7 +40,7 @@ func TestRepositoryReleaseFile(t *testing.T) {
 			t.Errorf("%s names hosts, which the server's own settings do", ReleaseFile)
 		}
 	}
-	if want := "scripts/preflight -fetch=false && make lint-go"; rules.Preflight != want {
+	if want := "scripts/preflight -fetch=false"; rules.Preflight != want {
 		t.Errorf("preflight is %q, want %q: a release's checkout has no network to fetch with", rules.Preflight, want)
 	}
 	if rules.Suite != "" || rules.Docker != "make test-docker" {
@@ -51,6 +53,41 @@ func TestRepositoryReleaseFile(t *testing.T) {
 		if out, err := exec.CommandContext(t.Context(), "sh", "-n", "-c", command).CombinedOutput(); err != nil {
 			t.Errorf("%q: %v: %s", command, err, out)
 		}
+	}
+}
+
+// The policy and both copies of gates.yaml share one range check and one lint run.
+func TestRepositoryTrainChecks(t *testing.T) {
+	t.Parallel()
+	_, rules := repoReleaseRules(t)
+	gates, err := os.ReadFile("../../" + GatesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := newPlanRig(t, map[string]string{GatesFile: string(gates)})
+	g.signed("change", map[string]string{"feature.txt": "new\n"})
+	plan := g.plan(nil)
+	wantCars(t, plan, 0, 1)
+	train := plan.Trains[0]
+	h := TrainHost{Dir: g.dir, Remote: g.remote, Rules: rules}
+	plain, _, err := h.commands(t.Context(), train)
+	if err != nil {
+		t.Fatal(err)
+	}
+	container, err := containerTrainChecks(t.Context(), h.env(), h.repo(), rules, train)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []GateCheck{
+		{Name: "preflight", Run: "scripts/preflight -fetch=false", Timeout: time.Hour, Required: true, Public: true},
+		{Name: "lint-go", Run: "make lint-go", Timeout: DefaultGateTimeout, Required: true, Heavy: true},
+	}
+	if !slices.Equal(container, want) {
+		t.Errorf("container checks: %+v, want %+v", container, want)
+	}
+	want = append(want, GateCheck{Name: "docker", Run: rules.Docker, Timeout: time.Hour, Required: true})
+	if !slices.Equal(plain, want) {
+		t.Errorf("plain checks: %+v, want %+v", plain, want)
 	}
 }
 

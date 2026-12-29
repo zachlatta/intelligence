@@ -10,7 +10,7 @@
   "Migrations": [
     "internal/db/migrations/"
   ],
-  "Preflight": "scripts/preflight -fetch=false && make lint-go",
+  "Preflight": "scripts/preflight -fetch=false",
   "Docker": "make test-docker",
   "Compatibility": "base=\"${INTELLIGENCE_LAND_RANGE%%..*}\" && old=\"$(mktemp -d)\" && trap 'rm -rf \"$old\"' EXIT && git archive \"$base\" | tar -xf - -C \"$old\" && cp internal/db/migrations/*.sql \"$old/internal/db/migrations/\" && cd \"$old\" && scripts/with-test-postgres --package go test -count=1 -p 1 ./internal/db ./internal/workflow",
   "CI": [

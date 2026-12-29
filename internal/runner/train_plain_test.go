@@ -193,7 +193,7 @@ func TestPlainTrainChecksLine(t *testing.T) {
 	t.Parallel()
 	file := plainLeaseFile(t)
 	for name, locks := range map[string]bool{
-		"preflight": false, "build": false, "suite": true, "compatibility": true, "docker": true, "test": true,
+		"preflight": false, "build": false, "lint-go": false, "suite": true, "compatibility": true, "docker": true, "test": true,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -459,7 +459,7 @@ func TestPlainTrainChecksRequiresLine(t *testing.T) {
 	dir := t.TempDir()
 	p := plainChecks(t)
 	p.Lock = nil
-	for _, name := range []string{"preflight", "build"} {
+	for _, name := range []string{"preflight", "build", "lint-go"} {
 		refuse := func(context.Context) error { return ErrTrainStep }
 		if _, err := p.Run(t.Context(), refuse, dir, nil, GateCheck{Name: name, Run: ": > ran"}); !errors.Is(err, ErrTrainStep) {
 			t.Errorf("%s ignored the refusal: %v", name, err)

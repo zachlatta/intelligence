@@ -31,7 +31,7 @@ type PlainTrainChecks struct {
 	// Lock takes the host's full-suite test line for command in dir (testcapacity.Acquire). It must
 	// stop waiting when ctx ends, and what it took must outlive ctx, until release. The check
 	// inherits files (testcapacity.Lease.Files), the open files that carry the locks, so the line
-	// stays taken while the check lives even if this process dies. Only preflight and build run
+	// stays taken while the check lives even if this process dies. Only preflight, lint-go and build run
 	// without it: with a nil Lock, or no files, every other check is refused.
 	Lock    func(ctx context.Context, dir, command string) (release func(), files []*os.File, err error)
 	MaxWait time.Duration // for Lock, apart from the check's own timeout; 0 means one hour
@@ -85,7 +85,7 @@ func (p PlainTrainChecks) Run(ctx context.Context, before func(context.Context) 
 		return GateOutcome{}, err
 	}
 	var files []*os.File
-	if c.Name != "preflight" && c.Name != "build" {
+	if c.Name != "preflight" && c.Name != "lint-go" && c.Name != "build" {
 		release, held, err := p.line(ctx, dir, c.Run)
 		if err != nil {
 			return GateOutcome{}, err

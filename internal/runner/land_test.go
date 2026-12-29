@@ -106,6 +106,63 @@ func checkResults(res LandResult) string {
 	return strings.Join(out, ",")
 }
 
+// Exercise the shipped commands with small stand-ins in a real gate and land.
+func TestRepositoryGateAndLandChecks(t *testing.T) {
+	t.Parallel()
+	gates, err := os.ReadFile("../../" + GatesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "make"), []byte("#!/bin/sh\ntest \"$*\" = lint-go\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, message, want, outcome string
+		move                         bool
+	}{
+		{"same tree", "change", "preflight:pass", LandLanded, false},
+		{"changed tree", "change", "lint-go:pass,preflight:pass", LandLanded, true},
+		{"private range", "PRIVATE note", "preflight:fail", LandPublicFailed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newLandRig(t, string(gates))
+			dir := filepath.Join(g.clone, "scripts")
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			const script = `#!/bin/sh
+set -e
+test "$1" = -fetch=false
+test -n "$INTELLIGENCE_LAND_RANGE" || exit 0
+test "$INTELLIGENCE_LAND_RANGE" = "$INTELLIGENCE_LAND_BASE..$(git rev-parse HEAD)"
+messages=$(git log --format=%B "$INTELLIGENCE_LAND_RANGE")
+case "$messages" in *PRIVATE*) exit 1 ;; esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "preflight"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			sha := g.commit(g.clone, tc.message, nil)
+			env := withEnv(withoutEnv(g.env(), "INTELLIGENCE_LAND_RANGE"), "PATH="+bin+":"+os.Getenv("PATH"))
+			gate, err := RunGates(t.Context(), env, g.clone, sha, filepath.Join(t.TempDir(), "gate"))
+			if err != nil || !gate.Passed() || outcomes(gate.Checks) != "preflight:pass,lint-go:pass" {
+				t.Fatalf("gate: %+v %v", gate, err)
+			}
+			if tc.move {
+				g.moveMain("other change", map[string]string{"other.txt": "new\n"})
+			}
+			before := g.remoteMain()
+			res := g.landEnv(sha, gate.Head, env, nil)
+			if res.Outcome != tc.outcome || res.Rechecked != tc.move || checkResults(res) != tc.want {
+				t.Fatalf("land: %+v", res)
+			}
+			if tc.outcome == LandPublicFailed && (res.Pushed || g.remoteMain() != before) {
+				t.Fatal("pushed a private range")
+			}
+		})
+	}
+}
+
 // Main moved since the run's commit was checked: the runner rebases the commit on the new main,
 // runs the required checks again (the tree is not the one they passed on), runs the public check on
 // the rebased range, and pushes the rebased commit to main without a force.

@@ -1,6 +1,6 @@
-# What the runner checks at a commit of this repository (README, Gate attestations (V2)). Only the
-# public repository check is here. The builder runs the tests of a change, and the Factory Task's
-# last review runs the full suite once when main moved: a land asks for no test run of its own.
+# The gate checks the outgoing range and lints the tree. Only the range check must run again
+# when landing the same tree. Keep its command identical to release.json's Preflight so a
+# train runs it once against the base it already fetched.
 #
 # Every land's deploy is verified against the Intelligence server itself (README, Deploy
 # verification (V2)): the runner asks the run's agent socket for the server's own health until the
@@ -12,6 +12,9 @@ deploy_timeout: 30m
 deploy_on_failure: report
 checks:
   - name: preflight
-    run: make preflight
+    run: scripts/preflight -fetch=false
     timeout: 10m
     public: true # every land runs it on the range it pushes (private strings in outgoing commits)
+  - name: lint-go
+    run: make lint-go
+    heavy: true # run after the quick checks, with the default timeout for cold tool builds

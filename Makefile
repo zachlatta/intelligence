@@ -1,4 +1,4 @@
-.PHONY: build test-static test-host test-affected lint-tests
+.PHONY: build test-static test-host test-affected lint-tests preflight-bundle
 .PHONY: test test-suite test-checks test-go test-full test-pkg test-line whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
@@ -168,10 +168,14 @@ whatsnew-shot: $(WEB_DIST)
 # The mechanical checks gates send work back for, in seconds, on the branch's outgoing commits
 # (origin/main..HEAD) and working tree: private strings, a missing What's New entry, migration
 # order and bundle drift (internal/preflight), then the Go strictness wall (lint-go: about 2s warm).
-# Run it before handing off. Gates and the commit hooks run scripts/preflight alone.
+# Run it before handing off. Gates run the two commands separately.
 preflight: $(WEB_DIST)
 	@scripts/preflight
 	@$(MAKE) --no-print-directory lint-go
+
+# Standalone scripts/preflight needs dependencies only when it checks browser inputs.
+preflight-bundle: node_modules/.installed
+	$(BUN) scripts/build-web.mjs --dry-run
 
 # Install the commit hooks (.githooks: preflight's private check) in this worktree only. Workflow
 # worktrees get them from the host when they are made.

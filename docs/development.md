@@ -7,7 +7,9 @@
 
 The tests a change needs are the steps of the Factory Task: the builder's own tests, and one full run
 in the last review when `main` moved. No push, landing or deploy asks for another. Every land runs
-`make preflight` on the range it pushes, whose private strings check refuses the push.
+`scripts/preflight -fetch=false` against the base the runner fetched. A private string anywhere in
+the outgoing commits stops the push. The gate also requires `make lint-go`. A normal V2 land reuses
+that pass on the same tree and reruns lint if the rebase changes the tree.
 
 1. `make preflight` checks outgoing changes and runs `lint-go` (golangci-lint and nilaway). Run it
    before every commit.
@@ -26,8 +28,10 @@ in the last review when `main` moved. No push, landing or deploy asks for anothe
    - Other changes need no host tests. If Git cannot determine the changes, both groups run.
    - When adding a driver to either mixed package, update the list in `internal/testgate/gate.go`.
      `TestHostSelectorsMatchDrivers` checks those lists against the test sources.
-4. `make test` is the full run. In a V1 worktree, `intelligence workflow checks --test 'make test'`
-   records its pass. In a V2 container without Docker it uses local Postgres 18.
+4. `make test` is the full run. In a V1 worktree run it separately when required. Use
+   `intelligence workflow checks` before sign-off to record the declared checks for landing.
+   The CLI ignores `--test` when a required non-public check such as `lint-go` is declared.
+   In a V2 container without Docker the suite uses local Postgres 18.
 
 ```sh
 make test       # typecheck, gofmt, go vet, make lint, cached go test against warm Postgres
@@ -396,9 +400,10 @@ that ref. The commit hooks never fetch.
   branch renames or deletes no migration that is on `origin/main` (one main added since the branch
   began is not missing, only not merged yet). The fix for one ordered too early is a
   `git mv` to the current UTC time, which is safe because it has not landed.
-- **bundle**: when `internal/web/ts/`, `internal/web/dist/`, `scripts/build-web.mjs`, `.bun-version`,
-  `package.json` or `bun.lock` changes, `scripts/bun scripts/build-web.mjs --check` passes. It fails
-  when the pinned Bun cannot be fetched, since nothing then says whether the bundles are stale.
+- **bundle** rejects tracked generated files in `internal/web/dist/`. When `internal/web/ts/`,
+  `scripts/build-web.mjs`, `.bun-version`, `package.json` or `bun.lock` changes, `make preflight-bundle`
+  installs the pinned dependencies if needed and runs `scripts/bun scripts/build-web.mjs --dry-run`.
+  This works in a fresh checkout without writing the bundles. A missing Bun or failed build blocks the check.
 - **busybox**: the lines the branch adds (committed, uncommitted or in a new file) to a shell
   script that a Go test names use no GNU-only option that BusyBox, the Dockerfile's test stage's
   toolset, rejects: `sha256sum -c --quiet`, `grep -P`, `sed -z`, `xargs -d`, `find -printf`,
