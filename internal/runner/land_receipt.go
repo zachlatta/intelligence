@@ -52,6 +52,11 @@ type LandReceipt struct {
 	Attested   string `json:"attested,omitempty"`
 	// Replayed: this answer is the recorded one, for a delivery after the first.
 	Replayed bool `json:"replayed,omitempty"`
+	// Settled: no delivery of this land runs anything on this host from now on, and the answer accounts
+	// for every one before it (an uncertain one by saying that it cannot). It is so when the answer is in
+	// the finished receipt, taken under the request's lock, or when a first delivery ended before it kept
+	// one: any later delivery runs nothing without its receipt.
+	Settled bool `json:"settled,omitempty"`
 }
 
 // LandRequest is one run_container_land: land Sha (rechecking unless its rebased tree is
@@ -288,6 +293,13 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		rb := b
 		return LandResult{Outcome: LandNotRun, Sha: q.Sha, Protocol: LandProtocol, Detail: why, Receipt: &rb}
 	}
+	// before is notRun before there is a receipt. Of a first delivery it is settled: one after it finds no
+	// receipt, and runs nothing.
+	before := func(why string) LandResult {
+		res := notRun(why)
+		res.Receipt.Settled = !q.Redelivery
+		return res
+	}
 	// lost is a redelivery's answer when the host no longer has what the first delivery left: it
 	// may have pushed, and nothing here can say.
 	lost := func(why string, inFlight bool) LandResult {
@@ -300,13 +312,13 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		if q.Redelivery {
 			return lost("the host has no record of the run any more", false), nil
 		}
-		return notRun("the run has no container on this host: nothing ran"), nil
+		return before("the run has no container on this host: nothing ran"), nil
 	}
 	if r.st.Repo == "" {
 		if q.Redelivery {
 			return lost("the run's record on this host has no repository", false), nil
 		}
-		return notRun(ErrNoCheckout.Error() + ": nothing ran"), nil
+		return before(ErrNoCheckout.Error() + ": nothing ran"), nil
 	}
 	b.Container, b.Repo = r.st.Container, r.st.Repo
 	if q.Generation == nil {
@@ -318,17 +330,17 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	case q.Redelivery && q.Repo != "" && q.Repo != r.st.Repo:
 		return lost("this host's container is now of another repository", false), nil
 	case q.Generation != nil && *q.Generation != r.st.Generation:
-		return notRun(fmt.Sprintf("the land was granted for the run's container generation %d, and this host runs generation %d: nothing ran",
+		return before(fmt.Sprintf("the land was granted for the run's container generation %d, and this host runs generation %d: nothing ran",
 			*q.Generation, r.st.Generation)), nil
 	case q.Repo != "" && q.Repo != r.st.Repo:
-		return notRun("the land was granted for another repository than this container's: nothing ran"), nil
+		return before("the land was granted for another repository than this container's: nothing ran"), nil
 	}
 	dir := landReceiptDir(r)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		if q.Redelivery {
 			return lost("the host cannot reach its receipts ("+err.Error()+")", true), nil
 		}
-		return notRun("the host could not keep the land's receipt: " + err.Error()), nil
+		return before("the host could not keep the land's receipt: " + err.Error()), nil
 	}
 	unlock, err := lockFile(ctx, filepath.Join(dir, strconv.FormatInt(q.RequestID, 10)+".lock"))
 	if err != nil {
@@ -352,6 +364,8 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		at := time.Now().UTC()
 		if err := writeLandRecord(path, landRecord{Binding: b, State: landFinished, StartedAt: started, FinishedAt: &at, Result: &res}); err != nil {
 			m.cfg.Logf("runner: run %s: keeping land request %d's receipt: %v", q.RunID, q.RequestID, err)
+		} else {
+			rb.Settled = true // a receipt that is still checking starts the land anew
 		}
 		return res
 	}
@@ -655,7 +669,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	case rerr == nil && rec.State == landFinished && rec.Result != nil:
 		res := *rec.Result
 		rb := b
-		rb.Branch, rb.Replayed = rec.Branch, true // the branch the receipt binds
+		rb.Branch, rb.Replayed, rb.Settled = rec.Branch, true, true // the branch the receipt binds
 		res.Receipt = &rb
 		return res, nil
 	case rerr == nil && rec.State == landPushing:
@@ -813,6 +827,10 @@ func LandEvidenceProblem(l LandResult) string {
 		return "a " + l.Outcome + " result with a push, a range, files or a deploy"
 	case l.Outcome != LandLanded && l.Outcome != LandAlreadyLanded && l.Landed != "":
 		return "a " + l.Outcome + " result with a landed commit"
+	case l.Candidate != "" && l.Outcome != LandUncertain:
+		return "a " + l.Outcome + " result with a commit it may have pushed"
+	case l.Candidate != "" && (!shaRE.MatchString(l.Candidate) || !shaRE.MatchString(l.Base) || l.Candidate == l.Base):
+		return "a commit it may have pushed that is none, or has no base"
 	}
 	for _, c := range l.Checks {
 		switch {

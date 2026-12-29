@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -108,6 +109,9 @@ type LandResult struct {
 	// InFlight (uncertain only): an earlier delivery of this land may still be running, so the land
 	// lease stays held until it expires.
 	InFlight bool `json:"inFlight,omitempty"`
+	// Candidate (uncertain only) is the commit whose push had no clear outcome: Sha, rebased on Base. It is
+	// the only commit of this land that may be on the branch, every earlier try's push having been rejected.
+	Candidate string `json:"candidate,omitempty"`
 	// Receipt binds the result to the request, command and target the host ran it for (host side).
 	Receipt *LandReceipt `json:"receipt,omitempty"`
 }
@@ -618,7 +622,7 @@ func mainLand(ctx context.Context, c *Config, sha, attested, out string, offer b
 	var rec LandResult
 	if ran {
 		rec = LandResult{Outcome: LandUncertain, Sha: sha, Protocol: LandProtocol, Attempts: res.Attempts, Base: res.Base, Branch: res.Branch,
-			Detail: "the land ran (" + res.Outcome + ") but the runner could not record its result: it may have pushed"}
+			Candidate: cmp.Or(res.Candidate, pushedCommit(res)), Detail: "the land ran (" + res.Outcome + ") but the runner could not record its result: it may have pushed"}
 	} else {
 		rec = LandResult{Outcome: LandNotRun, Sha: sha, Protocol: LandProtocol, Detail: Redact(err.Error())}
 	}
@@ -626,6 +630,14 @@ func mainLand(ctx context.Context, c *Config, sha, attested, out string, offer b
 		_ = writeLandResult(filepath.Join(out, LandResultName), b)
 	}
 	return res, err
+}
+
+// pushedCommit is the commit res says this land pushed, "" none.
+func pushedCommit(res LandResult) string {
+	if !res.Pushed {
+		return ""
+	}
+	return res.Landed
 }
 
 // writeLandResult writes a land result file (tests: a write that fails).

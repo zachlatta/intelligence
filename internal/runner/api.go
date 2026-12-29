@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -170,8 +171,37 @@ func (a api) deriveGateway(ctx context.Context, root, container string, provider
 // deriveLandToken derives a gateway token for one land: the git and land routes only, no
 // provider, living at most ttl. The gateway and the broker push with it only while the run holds
 // the repository's land lease.
+//
+// A server that restarts does not fail the land: a 502, a 503 and a refused connection are asked again
+// for landTokenWait at most, and never past ctx. Any other answer stands. Each ask may mint: a token
+// whose answer was lost is only a hash at the server, which nobody can present, and ends with its ttl.
 func (a api) deriveLandToken(ctx context.Context, root, container string, ttl time.Duration) (GatewayToken, error) {
-	return a.deriveRoutes(ctx, root, container, []string{"git", "land"}, ttl)
+	until := time.Now().Add(landTokenWait)
+	for wait := 500 * time.Millisecond; ; wait = min(2*wait, 8*time.Second) {
+		g, err := a.deriveRoutes(ctx, root, container, []string{"git", "land"}, ttl)
+		if err == nil || !serverAway(err) || time.Now().Add(wait).After(until) {
+			return g, err
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return g, err
+		case <-t.C:
+		}
+	}
+}
+
+// landTokenWait is how long a land waits for a server that is away: an ordinary restart takes seconds.
+const landTokenWait = 2 * time.Minute
+
+// serverAway says that err is of a server that is down or starting, not its word on what was asked.
+func serverAway(err error) bool {
+	var ae *APIError
+	if errors.As(err, &ae) {
+		return ae.Status == http.StatusBadGateway || ae.Status == http.StatusServiceUnavailable
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // deriveRoutes derives a gateway token for routes only, no provider, living at most ttl.

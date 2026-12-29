@@ -204,7 +204,7 @@ func TestLandReplayReportsTheReceiptAndRunsNothing(t *testing.T) {
 		t.Fatalf("first: %+v %v", first, err)
 	}
 	want := LandReceipt{RequestID: 7, CommandID: landCmd, RunID: landHostRun, Container: "ir-x-g3", Generation: 3, Repo: "https://github.com/acme/app",
-		Branch: "main", Sha: landSha, Attested: landSha}
+		Branch: "main", Sha: landSha, Attested: landSha, Settled: true}
 	if first.Receipt == nil || *first.Receipt != want {
 		t.Fatalf("receipt %+v, want %+v", first.Receipt, want)
 	}

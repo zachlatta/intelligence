@@ -331,12 +331,12 @@ func (res *LandResult) pushEnded(branch, landed, out string, err error) (over bo
 		res.Detail = "the remote refused the push, so nothing was pushed: " + lastLines(cleanOutput(out), 20)
 		return true
 	case reported && flag == '=':
-		res.Outcome = LandUncertain
+		res.Outcome, res.Candidate = LandUncertain, landed
 		res.Detail = fmt.Sprintf("%s was already at %s when this land pushed it: something else pushed that very commit, and this land "+
 			"cannot tell what. It may have been an earlier delivery of this land", branch, short(landed))
 		return true
 	}
-	res.Outcome = LandUncertain
+	res.Outcome, res.Candidate = LandUncertain, landed
 	said := "git reported no outcome for the branch"
 	if err != nil {
 		said = "the push failed with no outcome for the branch"

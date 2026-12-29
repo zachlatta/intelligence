@@ -149,6 +149,9 @@ func TestRunLandPushInterruptedAfterTheUpdateIsUncertain(t *testing.T) {
 	if g.remoteMain() == before {
 		t.Fatal("the fixture's push did not update the branch")
 	}
+	if res.Candidate != g.remoteMain() || res.Candidate == sha {
+		t.Fatalf("it may have pushed %q, and the branch is at %s", res.Candidate, g.remoteMain())
+	}
 }
 
 // A push interrupted before the update is uncertain too: the client cannot tell the two apart.
