@@ -23,7 +23,8 @@ import (
 // base branch, rebase the commit on it in a scratch worktree, run the required checks again unless
 // the rebased tree is the attested one, run the public-repository checks on the rebased range, and
 // push the rebased commit to the base branch, never with a force. A push rejected because the
-// branch moved starts again, up to Tries times with a jittered backoff. A conflict, a failing check
+// branch moved starts again, up to Tries times with a jittered backoff, and so does a check that failed
+// while the branch moved. A conflict, a failing check
 // or a failing public check lands nothing and says why: the server sends the run back to Build.
 
 // The outcome of a land. Only LandLanded pushed anything, and only with Pushed set: the remote
@@ -179,6 +180,7 @@ func runLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 		remote = "origin"
 	}
 	netEnv := withEnv(env, o.PushEnv...)
+	failed := "" // why the last try's checks failed, on a base that moved meanwhile
 	for attempt := 1; attempt <= tries; attempt++ {
 		res.Attempts = attempt
 		res.Checks, res.Rechecked, res.RecheckSkipped, res.Range, res.Landed = nil, false, "", "", ""
@@ -193,6 +195,11 @@ func runLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 		}
 		res.Base = base
 		pushed, err := landOnce(ctx, env, netEnv, repo, remote, o, attempt, &res)
+		failed = ""
+		if err == nil && (res.Outcome == LandChecksFailed || res.Outcome == LandPublicFailed) && movedPast(ctx, netEnv, repo, remote, o.Branch, base) {
+			// Not an answer about the change (land_restart.go).
+			failed, res.Outcome, res.Detail = "; on the last try "+res.Detail, "", ""
+		}
 		if err != nil || res.Outcome != "" {
 			return res, err
 		}
@@ -204,7 +211,7 @@ func runLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 		}
 	}
 	res.Outcome = LandPushFailed
-	res.Detail = fmt.Sprintf("%s moved before each of %d pushes: landing gave up for now", o.Branch, tries)
+	res.Detail = fmt.Sprintf("%s moved before each of %d pushes: landing gave up for now", o.Branch, tries) + failed
 	return res, nil
 }
 

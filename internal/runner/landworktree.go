@@ -105,7 +105,7 @@ func CheckWorktree(ctx context.Context, env []string, dir, test string, progress
 	return c, err
 }
 
-// LandWorktree gets the commit checked out in dir ready to land on the approval a, and says how it
+// landWorktreeOnce gets the commit checked out in dir ready to land on the approval a, and says how it
 // stands (LandCheck): it fetches origin's default branch, rebases on it (or merges it, when the
 // branch has merges of its own, which a rebase would redo), compares the result with the approved
 // commit and runs the repository's checks on it. A conflict in built files alone does not stop it, and
@@ -115,7 +115,7 @@ func CheckWorktree(ctx context.Context, env []string, dir, test string, progress
 // to run in a repository that declares none; with neither, the error is ErrTestsNotRun.
 //
 // The error is for a check that could not be made: nothing is known then about the sign-off.
-func LandWorktree(ctx context.Context, env []string, dir, test string, a LandApproval, progress io.Writer) (LandCheck, error) {
+func landWorktreeOnce(ctx context.Context, env []string, dir, test string, a LandApproval, progress io.Writer) (LandCheck, error) {
 	c := LandCheck{Approved: a.Sha, Branch: originBranch(ctx, env, dir)}
 	a.Repo = repoName(ctx, env, dir)
 	if err := settledCheckout(ctx, env, dir); err != nil {

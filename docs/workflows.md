@@ -1196,7 +1196,7 @@ themselves (Approved changes and holds).
   `public` checks on the rebased range (`INTELLIGENCE_LAND_BASE`, `INTELLIGENCE_LAND_RANGE`) and
   pushes `<rebased>:refs/heads/<base>` without a force, through the gateway's `/git/` route, where
   the broker mints a `land` token only while the run holds the lease. A push rejected because the
-  branch moved fetches, rebases and checks again, up to 5 tries with a jittered backoff. Only a push
+  branch moved, or a check that failed while it moved, fetches, rebases and checks again, up to 5 tries with a jittered backoff. Only a push
   the remote reports moved the branch to the rebased commit is a land (`pushed`); a commit the
   branch already has is a no-op (`already_landed`: nothing pushed, no range or deploy of its own); a
   rebase that drops every change (`equivalent`) and a refused push pushed nothing; a push git reports
@@ -3049,6 +3049,12 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   time, in their order, in the run's last commit, and its name changes wherever the change uses it. The
   comparison with the approval comes after, so other SQL still goes back, and the checks run on the
   renamed commit.
+- **A check that fails while the base branch moves** (`internal/runner/land_restart.go`) is no answer
+  about the change. Preflight compares with `origin/main`, which all worktrees of a clone share, so
+  another one's fetch can move it between a land's rebase and its preflight. After a failure `land`
+  fetches again: when the base branch has moved past the base it was on, it starts again there, up to
+  3 tries in V1 and within the 5 of a V2 land. When it moved in every one, nothing is decided and
+  nothing goes back: run `land` again. A failure on a base that has not moved goes back.
 - **A repeated review counts for the commit it read.** If the base branch moves again before the push,
   `land` compares again from that commit.
 - **Skipping a sign-off step** needs no approval the first time. Once the run has asked for a sign-off,
