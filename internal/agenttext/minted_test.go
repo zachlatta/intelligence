@@ -47,6 +47,7 @@ var notSecrets = map[string]string{
 	"wks_": "a test workspace", "prj_": "a test project", "pw_": "a test role's password",
 	"iapt-launch-": "a request's idempotency key", "propose-": "a request's idempotency key", "intelligence-": "a binary's name", "intelligence-run-": "a PDW key's name",
 	"GIT_": "git's variables", "GIT_CONFIG_KEY_": "git's variables", "GIT_CONFIG_VALUE_": "git's variables",
+	"http.":   "git's settings",
 	"land-":   "a land receipt's name",
 	"k_live_": "Stripe's", "k_test_": "Stripe's",
 	"upg_": "a test database", "pg_": "a Postgres catalog's name", "response.": "a gateway event's type", "incoming-": "a temporary directory",
