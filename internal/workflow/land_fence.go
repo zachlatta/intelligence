@@ -40,10 +40,14 @@ func lockLandRepo(ctx context.Context, tx pgx.Tx, k queueRepo) error {
 }
 
 // leaseHolds says of the lease l that it holds the lane at $4: not past its expiry, not of a release that
-// stopped or finished, and not of a run that ended before it reported its push.
+// stopped or finished. A container land command can outlive its run, and
+// an uncertain result still needs the owner's decision.
 const leaseHolds = `(l.released_at IS NULL AND l.expires_at>$4 AND (l.train_id IS NULL OR EXISTS(SELECT 1 FROM repo_merge_trains t
  WHERE t.id=l.train_id AND t.state='releasing' AND t.release_phase IN ('reserved','pushing','uncertain','deploying','watching')))
- AND NOT EXISTS(SELECT 1 FROM workflow_runs r WHERE r.id=l.worker_run_id AND r.finished_at IS NOT NULL))`
+ AND NOT EXISTS(SELECT 1 FROM workflow_runs r WHERE r.id=l.worker_run_id AND r.finished_at IS NOT NULL)
+ AND (NOT EXISTS(SELECT 1 FROM workflow_runs r WHERE r.id=l.run_id AND r.finished_at IS NOT NULL)
+ OR EXISTS(SELECT 1 FROM repo_land_requests q WHERE q.lease_id=l.id AND q.run_id=l.run_id
+ AND (q.status='uncertain' OR (q.status='landing' AND q.command_id IS NOT NULL)))))`
 
 // ordinaryHeld says whether something has the lane now, as an ordinary land sees it: a push or a deploy
 // that goes on, or the watch of one. The verification of a release is its lease's. reserved says that a
@@ -186,19 +190,17 @@ func (e *Engine) landUnshared(ctx context.Context, tx pgx.Tx, r run, base, head,
 	return note + "\n\n", e.event(ctx, tx, r, "land_unshared", ptr(r.Step), nil, note+" Range "+base+".."+head+".")
 }
 
-// A fast-forward past the old base that excludes the reserved head rules
-// out that push. Retire only the reservation whose history was read.
-func (e *Engine) retireWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r run, c runner.LandCheck, outcome string) error {
+// Retire only the reservation whose history diverged from the branch.
+func (e *Engine) retireWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r run, branch, tip string, renewing bool) error {
 	v := evidence(ctx)
-	history := v.answers["history"]
-	if v.k != k || v.member != r.ID || v.lease == "" || v.from == c.Base || history.Head != c.Base || history.Result != "pass" {
+	if v.k != k || v.member != r.ID || v.lease == "" || v.branch != branch || !v.diverged(tip) {
 		return nil
 	}
 	a, _, err := e.releases(ctx, tx, k)
-	if err != nil || a.branchName() != c.Branch {
+	if err != nil || a.branchName() != branch {
 		return err
 	}
-	if !a.container && outcome == runner.LandRuleLand {
+	if !a.container && renewing {
 		return nil // reserveWorker renews it against the original sample
 	}
 	if err := lockLandLane(ctx, tx, k, a.lane(k)); err != nil {
@@ -290,8 +292,8 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
 			return "", err
 		}
 		history := v.answers["history"]
-		if from == c.Base && head != c.Head || v.lease != id || v.from != from || v.to != head ||
-			history.Head != c.Base || history.Result != "pass" {
+		repeat := from == c.Base && head == c.Head && history.Head == c.Base && history.Result == "pass"
+		if v.lease != id || v.from != from || v.to != head || v.branch != c.Branch || (!repeat && !v.diverged(c.Base)) {
 			return "", conflict("Cannot rule out the earlier push. Check the protected branch before retrying.")
 		}
 		if _, err := tx.Exec(ctx, "UPDATE repo_land_leases SET released_at=$2 WHERE id=$1", id, e.Now()); err != nil {

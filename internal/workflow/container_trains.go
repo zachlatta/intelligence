@@ -913,6 +913,13 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 		return runner.TrainLeaseResponse{}, err
 	}
 	if refused != "" {
+		if laneBusy {
+			// The checked container is still active. Refresh only after a
+			// valid request was refused solely for the occupied lane.
+			if _, err := e.RunCreds.Heartbeat(ctx, rootToken, binding); err != nil {
+				return runner.TrainLeaseResponse{}, err
+			}
+		}
 		return runner.TrainLeaseResponse{LaneBusy: laneBusy, RefusedReason: refused}, nil
 	}
 

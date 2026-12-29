@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +97,9 @@ func TestLandWorktreeMergesABranchWithMerges(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantVerdict(t, c, LandRuleLand)
+	if !slices.Contains(c.Commits, approved) || !slices.Contains(c.Commits, c.Head) || slices.Contains(c.Commits, c.Base) {
+		t.Fatalf("missing worktree history: %v", c.Commits)
+	}
 	gitT(t, g.clone, "merge-base", "--is-ancestor", approved, "HEAD") // still in the history
 }
 

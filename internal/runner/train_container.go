@@ -317,18 +317,26 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 	cleanup := leftover
 	containerStarted := false
 	defer func() {
+		// A previous teardown may have removed the mounts while leaving
+		// Docker resources behind. Even a stopped container or a network
+		// alone needs the idempotent removal below.
 		if !cleanup {
-			return
+			probe, cancel := m.cleanupContext(ctx)
+			running, err := m.cfg.Engine.Running(probe, containerName)
+			cancel()
+			cleanup = running || err != nil
 		}
-		removeAttemptToken(ioDir, trainPushSubdir)
-		removeAttemptDirSafe(ioDir, trainPushSubdir, true)
-		// A stalled server must not consume the time for local cleanup.
-		revokeCtx, stop := m.cleanupContext(ctx)
-		defer stop()
-		if err := m.api.RevokeTrainCredentials(revokeCtx, args.TrainID); err != nil {
-			var ae *APIError
-			if !errors.As(err, &ae) || (ae.Status != http.StatusUnauthorized && ae.Status != http.StatusNotFound && ae.Status != http.StatusConflict) {
-				m.cfg.Logf("runner: train %s: revoking train credentials: %v", args.TrainID, err)
+		if cleanup {
+			removeAttemptToken(ioDir, trainPushSubdir)
+			removeAttemptDirSafe(ioDir, trainPushSubdir, true)
+			// A stalled server must not consume the time for local cleanup.
+			revokeCtx, stop := m.cleanupContext(ctx)
+			defer stop()
+			if err := m.api.RevokeTrainCredentials(revokeCtx, args.TrainID); err != nil {
+				var ae *APIError
+				if !errors.As(err, &ae) || (ae.Status != http.StatusUnauthorized && ae.Status != http.StatusNotFound && ae.Status != http.StatusConflict) {
+					m.cfg.Logf("runner: train %s: revoking train credentials: %v", args.TrainID, err)
+				}
 			}
 		}
 		removeCtx, done := m.cleanupContext(ctx)

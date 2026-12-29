@@ -598,6 +598,18 @@ func TestTrainHTTPSDelivery(t *testing.T) {
 	}
 }
 
+func TestTrainIntermediateTip(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, "")
+	base := g.remoteMain()
+	middle := g.commit(g.clone, "first", map[string]string{"one": "1"})
+	head := g.commit(g.clone, "second", map[string]string{"two": "2"})
+	h := TrainHost{Remote: g.clone}
+	if h.ExcludesPush(t.Context(), base, head, middle) {
+		t.Fatal("an intermediate tip still accepts the reserved push")
+	}
+}
+
 // TestTrainHistoryMirror: what a push left on the branch is read from a copy of the branch's history that
 // stays on the host: the whole history comes once, later commits as they are added, and nothing when the
 // branch did not move. A first copy that outlasts one question goes on, and answers the next.

@@ -574,7 +574,7 @@ func TestContainerTrainBatchLimitAndSolo(t *testing.T) {
 }
 
 func TestContainerTrainBusyLane(t *testing.T) {
-	for _, scenario := range []string{"expired", "ended", "timeout"} {
+	for _, scenario := range []string{"expired", "ended", "timeout", "idle", "container", "uncertain", "in flight"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			r := newContainerTrainRig(t)
@@ -587,8 +587,27 @@ func TestContainerTrainBusyLane(t *testing.T) {
 				t.Fatal(err)
 			}
 			worker, head, _, _ := r.addV2Run("worker-a", nil, "")
-			r.exec(`INSERT INTO repo_land_leases(account_id,repo,worker_run_id,worker_base,worker_head,release_lane,acquired_at,expires_at)
+			switch scenario {
+			case "container", "uncertain", "in flight":
+				lease := r.one(`INSERT INTO repo_land_leases(account_id,repo,run_id,release_lane,acquired_at,expires_at)
+ VALUES(1,$1,$2,$3,$4,$5) RETURNING id::text`, r.k.repo, worker, r.rules.Lane, r.now, r.now.Add(time.Hour))
+				if scenario != "container" {
+					r.exec(`WITH c AS (INSERT INTO commands(host,kind,args,created_at,expires_at,status,sent_at)
+ VALUES('worker-a','run_container_land','{}',$5,$6,'sent',$5) RETURNING id)
+ INSERT INTO repo_land_requests(account_id,run_id,repo,step,sha,status,lease_id,command_id,requested_at,started_at)
+ SELECT 1,$1,$2,2,$3,'landing',$4,c.id,$5,$5 FROM c`, worker, r.k.repo, head, lease, r.now, r.now.Add(time.Hour))
+					if scenario == "uncertain" {
+						r.exec("UPDATE commands SET status='failed',finished_at=$1 WHERE kind='run_container_land'", r.now)
+						r.exec("UPDATE repo_land_requests SET status='uncertain',finished_at=$2 WHERE run_id=$1", worker, r.now)
+					}
+				}
+			default:
+				if scenario == "idle" {
+					r.now = r.now.Add(runcreds.DefaultIdleTimeout / 2)
+				}
+				r.exec(`INSERT INTO repo_land_leases(account_id,repo,worker_run_id,worker_base,worker_head,release_lane,acquired_at,expires_at)
  VALUES(1,$1,$2,$3,$4,$5,$6,$7)`, r.k.repo, worker, r.base, head, r.rules.Lane, r.now.Add(-time.Minute), r.now.Add(time.Minute))
+			}
 			req := runner.TrainLeaseRequest{ContainerID: "test-container", Base: r.base, Tip: strings.Repeat("d", 40),
 				RulesDigest: runner.TrainDigest(r.rules), Items: []runner.ContainerTrainItemResult{{RunID: id, Status: "applied", RebasedSHA: strings.Repeat("d", 40)}}}
 			acquire := func() runner.TrainLeaseResponse {
@@ -611,12 +630,20 @@ func TestContainerTrainBusyLane(t *testing.T) {
 				}
 				return
 			}
-			if scenario == "expired" {
+			if scenario == "idle" {
+				r.now = r.now.Add(runcreds.DefaultIdleTimeout/2 + time.Second)
+			} else if scenario == "expired" {
 				r.now = r.now.Add(time.Minute)
 			} else {
 				r.exec("UPDATE workflow_runs SET status='canceled',finished_at=$2 WHERE id=$1", worker, r.now)
 			}
 			lease := acquire()
+			if scenario == "uncertain" || scenario == "in flight" {
+				if lease.Acquired || !lease.LaneBusy || r.one(liveLeases) != "1" {
+					t.Fatal("released a possible push")
+				}
+				return
+			}
 			if !lease.Acquired {
 				t.Fatal("still refused", lease.RefusedReason)
 			}

@@ -58,6 +58,28 @@ type trainEvidence struct {
 	fingerprint     string
 	answers         map[string]trainSample
 	lease, from, to string
+	branch          string
+	commits         []string
+}
+
+// Read the history recorded when the worker checked this exact range.
+// Old clients that supplied no history cannot prove a push obsolete.
+func (v *trainEvidence) readWorkerLease(ctx context.Context, q rowQuerier, branch string) error {
+	v.branch = branch
+	return q.QueryRow(ctx, `SELECT l.id::text,l.worker_base,l.worker_head,
+ (SELECT c.detail->'commits' FROM land_checks c WHERE c.run_id=l.worker_run_id
+ AND c.base=l.worker_base AND c.head=l.worker_head AND c.outcome='land'
+ AND c.detail->>'branch'=$2 AND c.created_at<=l.acquired_at ORDER BY c.id DESC LIMIT 1)
+ FROM repo_land_leases l WHERE l.worker_run_id=$1 AND l.released_at IS NULL`, v.member, branch).
+		Scan(&v.lease, &v.from, &v.to, &v.commits)
+}
+
+// The branch history excludes the reserved head. The reserved history
+// must also exclude the branch tip, or a fast-forward may still succeed.
+func (v trainEvidence) diverged(tip string) bool {
+	history := v.answers["history"]
+	return commitRe.MatchString(tip) && tip != v.from && history.Head == tip && history.Result == "pass" &&
+		slices.Contains(v.commits, v.to) && !slices.Contains(v.commits, tip)
 }
 
 type evidenceKey struct{}
@@ -213,6 +235,13 @@ func (e *Engine) freshTrain(ctx context.Context, tx pgx.Tx, sub trainSubject) er
 }
 
 func (e *Engine) sampleMove(ctx context.Context, host, id string, m Move) (context.Context, error) {
+	if m.Move == "back" {
+		var reserved bool
+		err := e.p.QueryRow(ctx, "SELECT EXISTS(SELECT FROM repo_land_leases WHERE worker_run_id=$1 AND released_at IS NULL)", id).Scan(&reserved)
+		if err != nil || !reserved {
+			return ctx, err
+		}
+	}
 	var k queueRepo
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id=$1 AND r.host=$2", id, host))
@@ -233,10 +262,17 @@ func (e *Engine) sampleMove(ctx context.Context, host, id string, m Move) (conte
 		return ctx, err
 	}
 	if a.container {
-		if m.Move != "land" || m.Check == nil || m.Check.Branch != a.branchName() || !commitRe.MatchString(m.Check.Base) || e.Delivery.Branch == nil {
+		if e.Delivery.Branch == nil {
 			return ctx, nil
 		}
-		return e.sampleWorkerHistory(ctx, trainSubject{k: k, member: id}, *m.Check)
+		sub := trainSubject{k: k, member: id}
+		if m.Move == "back" {
+			return e.sampleWorkerHistory(ctx, sub, a.branchName(), "")
+		}
+		if m.Move == "land" && m.Check != nil && m.Check.Branch == a.branchName() && commitRe.MatchString(m.Check.Base) {
+			return e.sampleWorkerHistory(ctx, sub, m.Check.Branch, m.Check.Base)
+		}
+		return ctx, nil
 	}
 	a, found, err := e.onlineHost(ctx, e.p, k, a)
 	if err != nil || !found {
@@ -248,20 +284,27 @@ func (e *Engine) sampleMove(ctx context.Context, host, id string, m Move) (conte
 // Container releases have no permanent host to answer the history question.
 // Read the complete range from the reservation's base to the newly fetched
 // branch tip before taking locks. An incomplete or stale read proves nothing.
-func (e *Engine) sampleWorkerHistory(ctx context.Context, sub trainSubject, c runner.LandCheck) (context.Context, error) {
+func (e *Engine) sampleWorkerHistory(ctx context.Context, sub trainSubject, branch, tip string) (context.Context, error) {
 	v := trainEvidence{trainSubject: sub, at: e.Now()}
-	err := e.p.QueryRow(ctx, `SELECT id::text,worker_base,worker_head FROM repo_land_leases
- WHERE worker_run_id=$1 AND released_at IS NULL AND worker_base<>$2`, sub.member, c.Base).Scan(&v.lease, &v.from, &v.to)
+	err := v.readWorkerLease(ctx, e.p, branch)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ctx, nil
 	}
-	if err != nil {
+	if err != nil || tip == v.from || len(v.commits) == 0 {
 		return ctx, err
 	}
 	work, cancel := context.WithTimeout(ctx, deliveryReadTime)
 	defer cancel()
-	b, err := e.Delivery.Branch(work, sub.k.repo, c.Branch, v.from, c.Base)
-	if err != nil || !b.Contains || b.Tip != c.Base || len(b.Own) == 0 ||
+	if tip == "" {
+		// A direct back did not fetch the branch in the worktree.
+		current, err := e.Delivery.Branch(work, sub.k.repo, branch, v.from, v.to)
+		if err != nil || current.Contains || !commitRe.MatchString(current.Tip) || current.Tip == v.from {
+			return ctx, nil
+		}
+		tip = current.Tip
+	}
+	b, err := e.Delivery.Branch(work, sub.k.repo, branch, v.from, tip)
+	if err != nil || !b.Contains || b.Tip != tip || len(b.Own) == 0 ||
 		slices.ContainsFunc(b.Own, func(commit BranchCommit) bool { return commit.SHA == v.to }) {
 		return ctx, nil
 	}
@@ -335,8 +378,7 @@ func (e *Engine) sampleTrain(ctx context.Context, sub trainSubject, a trainAutho
 			}
 		} else if sub.member != "" {
 			members = []string{sub.member}
-			err = tx.QueryRow(work, `SELECT id::text,worker_base,worker_head FROM repo_land_leases
- WHERE worker_run_id=$1 AND released_at IS NULL`, sub.member).Scan(&v.lease, &v.from, &v.to)
+			err = v.readWorkerLease(work, tx, a.branchName())
 			if err == nil {
 				ask("history", hostclient.TrainInspection{Kind: "history", Base: v.from, Head: v.to})
 			} else if !errors.Is(err, pgx.ErrNoRows) {

@@ -609,8 +609,8 @@ func (h TrainHost) TakeBack(ctx context.Context, b TrainBuild, id string) (strin
 	return "", errors.New("unknown change")
 }
 
-// ExcludesPush requires a complete fast-forward history since the original
-// reservation. Never infer absence from a different tip alone.
+// ExcludesPush checks the branch side of a reservation. When the head
+// is unpublished the caller must also check the worktree's history.
 func (h TrainHost) ExcludesPush(ctx context.Context, base, candidate, observed string) bool {
 	if !shaRE.MatchString(base) || !shaRE.MatchString(candidate) || !shaRE.MatchString(observed) ||
 		len(candidate) != len(observed) || base == candidate || observed == candidate {
@@ -621,6 +621,16 @@ func (h TrainHost) ExcludesPush(ctx context.Context, base, candidate, observed s
 	}
 	if _, err := git(ctx, h.env(), h.Remote, "merge-base", "--is-ancestor", base, observed); err != nil {
 		return false
+	}
+	if observed != base {
+		_, err := git(ctx, h.env(), h.Remote, "rev-parse", "--verify", "--quiet", candidate+"^{commit}")
+		if err == nil {
+			if !errors.Is(trainAncestor(ctx, h.env(), h.Remote, observed, candidate), ErrTrainMismatch) {
+				return false
+			}
+		} else if !gitSaysNo(ctx, err) {
+			return false
+		}
 	}
 	history, err := git(ctx, h.env(), h.Remote, "rev-list", "--max-count=4097", base+".."+observed)
 	commits := strings.Fields(history)

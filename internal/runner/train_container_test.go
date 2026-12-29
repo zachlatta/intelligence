@@ -492,6 +492,7 @@ func TestTrainPushForceWithLeaseAndBaseMoved(t *testing.T) {
 
 type trainFakeNetwork struct {
 	mu      sync.Mutex
+	active  bool
 	created []string
 	removed []string
 }
@@ -499,6 +500,7 @@ type trainFakeNetwork struct {
 func (n *trainFakeNetwork) Create(_ context.Context, runID string, _ netfw.Policy) (netfw.Network, error) {
 	n.mu.Lock()
 	n.created = append(n.created, runID)
+	n.active = true
 	n.mu.Unlock()
 	return netfw.Network{Name: "in-test"}, nil
 }
@@ -506,6 +508,7 @@ func (n *trainFakeNetwork) Create(_ context.Context, runID string, _ netfw.Polic
 func (n *trainFakeNetwork) Remove(_ context.Context, runID string) error {
 	n.mu.Lock()
 	n.removed = append(n.removed, runID)
+	n.active = false
 	n.mu.Unlock()
 	return nil
 }
@@ -659,7 +662,11 @@ func (e *trainFakeEngine) RemoveRun(_ context.Context, runID string) error {
 	return nil
 }
 
-func (e *trainFakeEngine) Running(_ context.Context, _ string) (bool, error) { return true, nil }
+func (e *trainFakeEngine) Running(_ context.Context, _ string) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.active, nil
+}
 
 func newTrainTestManager(t *testing.T, serverURL string, eng Engine, net Network) (*Manager, string) {
 	t.Helper()
@@ -853,7 +860,7 @@ func TestManagerTrainEndToEndHappyPathAndReceiptReplay(t *testing.T) {
 		t.Fatalf("expected durable receipt: %v", err)
 	}
 
-	// Redelivery (attempt 2): must replay receipt and make ZERO new API or container calls!
+	// A clean replay needs no new credentials, container start or push.
 	replay, err := m.Train(t.Context(), testTrainCmd, 2, args)
 	if err != nil {
 		t.Fatalf("replay Manager.Train: %v", err)
@@ -942,7 +949,7 @@ func TestManagerTrainBisectEjectsWithZeroLease(t *testing.T) {
 }
 
 func TestManagerTrainLeftover(t *testing.T) {
-	for _, scenario := range []string{"preparing", "pushing", "finished", "partial start"} {
+	for _, scenario := range []string{"preparing", "pushing", "finished", "partial start", "missing directory", "network only"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			rules := defaultContainerTrainRules()
@@ -981,12 +988,16 @@ func TestManagerTrainLeftover(t *testing.T) {
 			} else {
 				// A previous host process died with the container still attached.
 				attempt = 2
-				eng.active = true
+				eng.active = scenario != "network only"
+				net.active = true
 				net.created = append(net.created, testTrainID)
-				if err := os.MkdirAll(dir, 0700); err != nil {
+				rec := trainRecord{Binding: trainBindingFor(testTrainCmd, args), State: scenario, StartedAt: time.Now()}
+				if scenario == "missing directory" || scenario == "network only" {
+					rec.State = trainStateFinished
+					rec.Result = &ContainerTrainResult{Outcome: TrainOutcomeNotRun}
+				} else if err := os.MkdirAll(dir, 0700); err != nil {
 					t.Fatal(err)
 				}
-				rec := trainRecord{Binding: trainBindingFor(testTrainCmd, args), State: scenario, StartedAt: time.Now()}
 				if scenario == trainStateFinished {
 					rec.Result = &ContainerTrainResult{Outcome: TrainOutcomePushed, Tip: item.HeadSHA}
 				}
@@ -998,7 +1009,10 @@ func TestManagerTrainLeftover(t *testing.T) {
 				}
 			}
 			res, err := m.Train(t.Context(), testTrainCmd, attempt, args)
-			want := map[string]string{"preparing": TrainOutcomePushed, "pushing": TrainOutcomeUncertain, "finished": TrainOutcomePushed, "partial start": TrainOutcomeNotRun}
+			want := map[string]string{
+				"preparing": TrainOutcomePushed, "pushing": TrainOutcomeUncertain, "finished": TrainOutcomePushed,
+				"partial start": TrainOutcomeNotRun, "missing directory": TrainOutcomeNotRun, "network only": TrainOutcomeNotRun,
+			}
 			if err != nil || res.Outcome != want[scenario] {
 				t.Fatalf("delivery: %v %s %s", err, res.Outcome, res.Detail)
 			}
@@ -1012,7 +1026,7 @@ func TestManagerTrainLeftover(t *testing.T) {
 			} else if leases.Load() != 0 || len(eng.execs) != 0 {
 				t.Fatal("unexpected push attempt")
 			}
-			if _, err := os.Stat(dir); !os.IsNotExist(err) || eng.active || len(net.removed) != len(net.created) || revokes.Load() != 1 {
+			if _, err := os.Stat(dir); !os.IsNotExist(err) || eng.active || net.active || scenario != "network only" && revokes.Load() != 1 {
 				t.Fatalf("dir=%v active=%v networks=%d/%d revokes=%d", err, eng.active, len(net.removed), len(net.created), revokes.Load())
 			}
 		})

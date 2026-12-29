@@ -1072,6 +1072,7 @@ func TestTrainWorkerRenewal(t *testing.T) {
 	e := g.engine()
 	land := func(runID, base, head string) error {
 		c := &runner.LandCheck{Head: head, Approved: g.heads[runID], Base: base, From: g.base, Branch: "stable", Moved: base != g.base, Tested: true}
+		c.Commits = []string{head}
 		_, err := e.MoveRun(ctx, "builder", runID, Move{Move: "land", Check: c})
 		return err
 	}

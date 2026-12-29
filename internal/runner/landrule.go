@@ -323,12 +323,13 @@ type LandQuery struct {
 
 // LandCheck is how a commit about to land stands against the approved one.
 type LandCheck struct {
-	Approved string `json:"approved"`
-	Head     string `json:"head"`
-	Base     string `json:"base"`
-	Branch   string `json:"branch,omitempty"` // the base branch
-	From     string `json:"from"`             // the base branch's commit that was approved, or last reviewed at the land step
-	Moved    bool   `json:"moved"`            // the base branch moved since From
+	Commits  []string `json:"commits,omitempty"` // complete Base..Head history from the worktree, when available
+	Approved string   `json:"approved"`
+	Head     string   `json:"head"`
+	Base     string   `json:"base"`
+	Branch   string   `json:"branch,omitempty"` // the base branch
+	From     string   `json:"from"`             // the base branch's commit that was approved, or last reviewed at the land step
+	Moved    bool     `json:"moved"`            // the base branch moved since From
 	// Why the sign-off does not hold: the rebase conflicted, the patch is not the approved one, or
 	// the checks failed on the rebased commit.
 	Conflict string `json:"conflict,omitempty"`

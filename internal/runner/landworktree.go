@@ -173,6 +173,17 @@ func LandWorktree(ctx context.Context, env []string, dir, test string, a LandApp
 		return c, nil
 	}
 	err = landChecks(ctx, env, dir, test, &c, !c.Moved && head == a.Sha, progress)
+	// The protected branch may advance to an intermediate commit of
+	// this push. Only the worktree necessarily has its unpublished head.
+	// Omit the history entirely if it is incomplete or too large.
+	if c.Tested {
+		if shallow, readErr := git(ctx, env, dir, "rev-parse", "--is-shallow-repository"); readErr == nil && shallow == "false" {
+			out, readErr := git(ctx, env, dir, "--no-replace-objects", "rev-list", "--max-count=4097", c.Base+".."+c.Head)
+			if commits := strings.Fields(out); readErr == nil && len(commits) <= 4096 {
+				c.Commits = commits
+			}
+		}
+	}
 	return c, err
 }
 

@@ -15,7 +15,8 @@ import (
 
 func TestWorkerReservationAfterRebase(t *testing.T) {
 	for _, kind := range []string{"host", "container"} {
-		for _, scenario := range []string{"conflict", "delivered", "retry", "unchanged", "unreadable", "timeout"} {
+		for _, scenario := range []string{"conflict", "delivered", "retry", "unchanged", "unreadable", "timeout",
+			"back", "back delivered", "back unreadable", "back intermediate", "intermediate", "intermediate retry", "missing history"} {
 			t.Run(kind+"/"+scenario, func(t *testing.T) {
 				t.Parallel()
 				g := &finishRig{releaseRig: releaseFixture(t, "true")}
@@ -30,14 +31,23 @@ func TestWorkerReservationAfterRebase(t *testing.T) {
 					if repo != g.k.repo || branch != "stable" {
 						t.Fatal("wrong branch")
 					}
-					if scenario == "unreadable" {
+					if strings.HasSuffix(scenario, "unreadable") {
 						return BranchReading{}, context.DeadlineExceeded
 					}
 					return g.branch(base, commit), nil
 				}
 				id := g.add("first", "file", "edit")
+				work := filepath.Dir(g.files[g.one("SELECT id::text FROM repo_change_bundles WHERE run_id=$1", id)])
 				ctx := WithCallerAgentID(t.Context(), "operator")
 				c := runner.LandCheck{Approved: g.heads[id], Head: g.heads[id], Base: g.base, From: g.base, Branch: "stable", Tested: true}
+				intermediate := strings.Contains(scenario, "intermediate")
+				if intermediate {
+					g.git(work, "commit", "--allow-empty", "-qm", "finish")
+					c.Head = g.git(work, "rev-parse", "HEAD")
+				}
+				if scenario != "missing history" {
+					c.Commits = strings.Fields(g.git(work, "rev-list", c.Base+".."+c.Head))
+				}
 				land := func() (string, error) {
 					return e.MoveRun(ctx, "builder", id, Move{Move: "land", Check: &c})
 				}
@@ -45,11 +55,13 @@ func TestWorkerReservationAfterRebase(t *testing.T) {
 					t.Fatal(err)
 				}
 				lease := g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL")
-				work := filepath.Dir(g.files[g.one("SELECT id::text FROM repo_change_bundles WHERE run_id=$1", id)])
-				if scenario == "delivered" {
+				if strings.HasSuffix(scenario, "delivered") {
 					g.git(work, "push", "-q", "origin", "HEAD:stable")
 				}
-				if scenario != "unchanged" {
+				if intermediate {
+					g.git(work, "push", "-q", "origin", g.heads[id]+":stable")
+					c.Base, c.Moved = g.tip(), true
+				} else if scenario != "unchanged" {
 					file := "file"
 					if scenario == "retry" {
 						file = "other"
@@ -57,7 +69,22 @@ func TestWorkerReservationAfterRebase(t *testing.T) {
 					c.Base = g.later(g.commit(file, "another edit", "advance"))
 					c.Moved = true
 				}
+				if strings.HasSuffix(scenario, "unreadable") && kind == "host" {
+					g.silent()
+					e = g.engine()
+				}
 				switch scenario {
+				case "back", "back delivered", "back unreadable", "back intermediate":
+					_, err := e.MoveRun(ctx, "builder", id, Move{Move: "back", Step: "sign", Why: "review again"})
+					if err != nil || g.one("SELECT step::text FROM workflow_runs WHERE id=$1", id) != "0" {
+						t.Fatal("direct back failed", err)
+					}
+				case "intermediate retry":
+					g.git(work, "commit", "--allow-empty", "-qm", "another version")
+					c.Head = g.git(work, "rev-parse", "HEAD")
+					if _, err := land(); err == nil {
+						t.Fatal("the previous push can still fast-forward")
+					}
 				case "timeout":
 					g.silent()
 					e = g.engine()
@@ -85,16 +112,12 @@ func TestWorkerReservationAfterRebase(t *testing.T) {
 						t.Fatal("changed the reservation while the earlier push could still land")
 					}
 				default:
-					if scenario == "unreadable" && kind == "host" {
-						g.silent()
-						e = g.engine()
-					}
 					c.Head, c.Conflict, c.Tested = "", "file", false
 					if _, err := land(); err != nil || g.one("SELECT step::text FROM workflow_runs WHERE id=$1", id) != "0" {
 						t.Fatal("did not go back", err)
 					}
 				}
-				if scenario != "conflict" {
+				if scenario != "conflict" && scenario != "back" {
 					if g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL") != lease {
 						t.Fatal("lost the reservation")
 					}

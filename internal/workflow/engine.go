@@ -1981,7 +1981,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	if m.Tag != nil && (m.Train || (m.Move != "ask" && m.Move != "land")) {
 		return "", bad("a release tag goes with ask at a sign-off step, or with land, and never with a train.")
 	}
-	if e.releasesBound() && (m.Train || (m.Move == "land" && m.Tag == nil) || m.Move == "landed") {
+	if e.releasesBound() && (m.Train || (m.Move == "land" && m.Tag == nil) || m.Move == "landed" || m.Move == "back") {
 		sampled, err := e.sampleMove(ctx, host, runID, m)
 		if err != nil {
 			return "", err
@@ -2581,6 +2581,15 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		}
 		if strings.TrimSpace(m.Why) == "" {
 			return "", bad("say why with --why: the step it goes back to needs to know what is missing.")
+		}
+		if v := evidence(ctx); !serviceMoveFrom(ctx) && v.lease != "" && v.member == r.ID {
+			k, err := e.workerRepo(ctx, tx, r)
+			if err != nil {
+				return "", err
+			}
+			if err := e.retireWorker(ctx, tx, k, r, v.branch, v.answers["history"].Head, false); err != nil {
+				return "", err
+			}
 		}
 		if baseCheckGate(r.Def, r.Step) && r.Def.Steps[to].Kind != KindGate {
 			// The gate reviewed a stale branch as it is and blocks on content: the rebase goes too, to
