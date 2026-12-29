@@ -617,7 +617,8 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 // the room then wait for a later pass, without blocking the host queue.
 func (e *Engine) admissionCapacity(ctx context.Context, tx pgx.Tx, host, workflowID string) (*capacity, error) {
 	c, err := e.loadCapacity(ctx, tx, host, workflowID)
-	if err != nil || c.open || c.hold != "" || c.away != "" {
+	// A look (passedOver) starts nothing, so it claims nothing.
+	if err != nil || c.open || c.hold != "" || c.away != "" || ctx.Value(lookingKey{}) != nil {
 		return c, err
 	}
 	var booked int64

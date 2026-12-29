@@ -369,3 +369,56 @@ func TestV1AdmissionTakesOnlyNeededSetupMemory(t *testing.T) {
 		})
 	}
 }
+
+func passedOverWorkerA(ctx context.Context, tx pgx.Tx, g *containerTrainRig) error {
+	g.t.Helper()
+	u := &usualRoom{lacking: map[string]string{"worker-a": "usually lacks it"}}
+	why, err := g.e.passedOver(ctx, tx, u, []string{"worker-a", "worker-b"}, asking{account: 1, workflowID: g.wf})
+	if err == nil && why != "worker-a has room now, but usually lacks it" {
+		g.t.Errorf("passed over %q, want worker-a", why)
+	}
+	return err
+}
+
+func TestPassedOverLeavesSetupClaimable(t *testing.T) {
+	t.Parallel()
+	g := queuedFinderBesideSetup(t, 1, 4)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
+		if err := passedOverWorkerA(ctx, tx, g); err != nil {
+			return err
+		}
+		// Use other connections while the look's transaction is still open.
+		if _, err := g.p.Exec(ctx, "SELECT FROM saved_setup_builds FOR UPDATE NOWAIT"); err != nil {
+			t.Errorf("lock the build after a look: %v", err)
+		}
+		if err := g.e.StartQueued(ctx); err != nil {
+			return err
+		}
+		if got := g.one("SELECT status FROM workflow_runs"); got != FindingProject {
+			t.Errorf("finder %s: %s", got, g.one("SELECT queue_reason FROM workflow_runs"))
+		}
+		if got := g.one("SELECT result FROM saved_setup_builds"); got != "yielded" {
+			t.Errorf("build %s after the finder took its memory", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPassedOverNamesHostWithLockedSetup(t *testing.T) {
+	t.Parallel()
+	g := queuedFinderBesideSetup(t, 1, 4)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := pgx.BeginFunc(ctx, g.p, func(locked pgx.Tx) error {
+		if _, err := locked.Exec(ctx, "SELECT FROM saved_setup_builds FOR UPDATE"); err != nil {
+			return err
+		}
+		return pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error { return passedOverWorkerA(ctx, tx, g) })
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
