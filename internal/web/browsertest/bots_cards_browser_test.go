@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -928,6 +929,100 @@ func TestBotChatSessionSignoffBrowser(t *testing.T) {
 				}
 				if got := s.SQL(t, "SELECT count(*)::text FROM signoff_inline_attempts WHERE run_id=$1", c.ID); got != "1" {
 					t.Errorf("%s %s: %s attempts, want one", c.Kind, c.Action, got)
+				}
+			}
+		})
+	}
+}
+
+// TestBotsQuestionBrowser runs testdata/bots_question_browser.py on a phone and a desktop: runs ask, a bot
+// shows each question's card, and the owner answers from it. Then it reads back what the runs got.
+func TestBotsQuestionBrowser(t *testing.T) {
+	t.Parallel()
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	const secret = "tok_NEVER_LEAK_QUESTION"
+	// What each run gets in the end: its replies in order, or for two tabs either one. The others get nothing.
+	first, second, page := webtest.QuestionChoices[0]["text"], webtest.QuestionChoices[1]["text"], "Answered on the page."
+	answers := map[string][]string{"choice": {first}, "moves": {first}, "guard": {first}, "typed": {"Only the west bed."},
+		"secret": {`Stored 1 secret(s) in Intelligence: "Garden portal"`}, "needs": {second}, "tabs": {first, second},
+		"page": {page}, "again": {page}, "swap": {page + ";" + page}}
+	for _, view := range []string{"phone", "desktop"} {
+		t.Run(view, func(t *testing.T) {
+			t.Parallel()
+			var s *webtest.WaitingCards
+			var runs, asks map[string]string
+			skipped, out, err := onFreshCards(t, func() (bool, string, error) {
+				s = webtest.NewWaitingCards(t, func(url string) http.Handler {
+					h, _ := dbServerWithPublicURL(t, url, func(c *web.Config) {
+						c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
+						c.SecretBox = webtest.SecretBox(t)
+					})
+					return h
+				})
+				webtest.ExtraAccount(t, s.DB, "visitor")
+				runs, asks = map[string]string{}, map[string]string{}
+				for _, name := range []string{"needs", "swap", "moves", "guard", "choice", "typed", "secret", "long", "error", "tabs", "page", "again", "canceled", "novalue", "wrongvalue", "elsewhere", "signedout"} {
+					var move map[string]any
+					switch name {
+					case "typed":
+						move = map[string]any{"choices": nil}
+					case "guard":
+						move = map[string]any{"note": "Please provide a password, or pick another way."}
+					case "long":
+						var six []map[string]string
+						for _, key := range []string{"A", "B", "C", "D", "E", "F"} {
+							six = append(six, map[string]string{"key": key, "text": key + ": prune the old roses, then plant the new ones along the wall in spring"})
+						}
+						move = map[string]any{"choices": six, "note": strings.Repeat("Look at the bed by the wall, and say what is to be done there.\n\n", 12) + "Which way?"}
+					case "secret", "error":
+						move = map[string]any{"choices": nil, "blockedBy": nil, "secrets": []map[string]string{{"name": "Garden portal", "purpose": "Reads the plan"}}}
+					}
+					c := s.Question(t, move)
+					runs[name] = c.ID
+					asks[name] = s.SQL(t, `SELECT max(id)::text FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, c.ID)
+					if name != "needs" && name != "swap" {
+						s.Show(t, s.Bot(t, "q-"+name, "Plans the garden."), []webtest.WaitingCard{c})
+					}
+				}
+				plan, err := json.Marshal(map[string]any{"runs": runs, "choices": webtest.QuestionChoices, "secret": secret, "hostKey": s.HostKey})
+				if err != nil {
+					t.Fatal(err)
+				}
+				skipped, out, err := runner.Run(t.Context(), filepath.Join("testdata", "bots_question_browser.py"), s.BaseURL, "someone", webtest.Password, view, string(plan))
+				// A try that the network cut short runs again, and may have fewer answers. A wrong answer, one more, an approval or a
+				// leak in it fails the test all the same.
+				for name, run := range runs {
+					got := s.SQL(t, `SELECT coalesce(string_agg(text, ';' ORDER BY id), '') FROM workflow_run_events WHERE run_id = $1 AND kind = 'reply'`, run)
+					whole := slices.Contains(answers[name], got) || got == "" && answers[name] == nil
+					part := (skipped || err != nil) && (got == "" || slices.ContainsFunc(answers[name], func(want string) bool { return strings.HasPrefix(want, got+";") }))
+					if !whole && !part {
+						t.Errorf("%s got %q, want one of %q", name, got, answers[name])
+					}
+				}
+				if got := s.SQL(t, `SELECT count(*)::text FROM workflow_run_events WHERE kind = 'signoff_approved'`); got != "0" {
+					t.Errorf("%s sign-offs from answers", got)
+				}
+				webtest.AssertNoLeak(t, s.DB, runs["secret"], map[string]string{
+					"attempts": s.SQL(t, `SELECT coalesce(string_agg(a::text, ' '), '') FROM signoff_inline_attempts a`),
+					"messages": s.SQL(t, `SELECT string_agg(m::text, ' ') FROM bot_messages m`),
+					"output":   out,
+				}, secret)
+				return skipped, out, err
+			})
+			if err != nil {
+				t.Error(err) // what the database says still helps
+			} else if skipped {
+				t.Skip(out)
+			}
+			t.Log(strings.TrimSpace(out))
+
+			// One reply, its words, who sent it and the ask it answered, and the run no longer waits.
+			const inBots = `SELECT coalesce(string_agg(e.text || '|' || (e.caller->>'kind') || '|' || (e.caller->>'via') || '|' || (e.caller->>'session_id' IS NOT NULL)
+				|| '|' || (SELECT string_agg(a.ask_event_id::text || ':' || a.outcome, ',') FROM signoff_inline_attempts a WHERE a.run_id = e.run_id)
+				|| '|' || (r.status <> 'waiting'), ';'), '') FROM workflow_run_events e JOIN workflow_runs r ON r.id = e.run_id WHERE e.run_id = $1 AND e.kind = 'reply'`
+			for _, name := range []string{"choice", "moves", "guard", "typed", "secret"} {
+				if got, want := s.SQL(t, inBots, runs[name]), answers[name][0]+"|browser|bots_chat|true|"+asks[name]+":replied|true"; got != want {
+					t.Errorf("%s: %q, want %q", name, got, want)
 				}
 			}
 		})

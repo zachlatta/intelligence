@@ -3165,7 +3165,7 @@ def _needs(browser, screens):
         page = app.page
         asks = page.locator("[data-needs] li[data-need]")
         need = lambda i: page.locator(f"li[data-need-id='{i}']")
-        press = lambda button: (app.rested(), button.tap() if screen else button.click())  # a tap just after the rows moved is not taken
+        press = lambda button: (button.scroll_into_view_if_needed(), app.rested(), button.tap() if screen else button.click())  # a tap just after the rows moved, or were scrolled, is not taken
         expect(page.locator("[data-needs-none]")).to_have_text("Nothing needs you")
         expect(asks).to_have_count(0)
 
