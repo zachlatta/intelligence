@@ -117,7 +117,7 @@ func slotWorks(t *testing.T, sp *slotPool, s *slot) {
 	if err := s.readonly.QueryRow(ctx, "SELECT count(*) FROM schema_migrations").Scan(&n); err != nil || n == 0 {
 		t.Fatalf("read %s: %d migrations, %v", s.name, n, err)
 	}
-	if !sp.resetSlot(ctx, s) {
+	if !sp.resetSlot(ctx, s, false) {
 		t.Fatalf("%s cannot be used again", s.name)
 	}
 }

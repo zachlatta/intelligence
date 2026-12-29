@@ -207,11 +207,13 @@ func TestCommandsAnInterruptOrphansEnd(t *testing.T) {
 			}
 		}
 		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-			if p, _ := (&leftovers{}).read(ps["grouped"].pid); p.ppid != ps["shell"].pid {
+			// Both have ended, not only the shell, or the other would count among what end ends.
+			p, _ := (&leftovers{}).read(ps["grouped"].pid)
+			if p.ppid != ps["shell"].pid && !slices.Contains(survivors(ps), "shell") && !slices.Contains(survivors(ps), "stubborn") {
 				return
 			}
 			if time.Now().After(deadline) {
-				t.Fatal("never orphaned")
+				t.Fatalf("not orphaned by the end of its shell: still there: %v", survivors(ps))
 			}
 		}
 	}

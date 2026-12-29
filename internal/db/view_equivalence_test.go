@@ -31,6 +31,11 @@ func TestModelGroupCandidatesMatchesReference(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(ctx) //nolint:errcheck
+		// The reference calls a function for each row. On a new connection Postgres would plan the
+		// function's long query again for each of the first calls, which is nearly all of the time it takes.
+		if _, err := tx.Exec(ctx, "SET LOCAL plan_cache_mode = force_generic_plan"); err != nil {
+			t.Fatal(err)
+		}
 
 		gotRows := queryJSONRows(t, ctx, tx, `
 			SELECT row_to_json(t)::text

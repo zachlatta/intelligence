@@ -262,6 +262,7 @@ type slot struct {
 	readonly    *pgxpool.Pool
 	fingerprint string
 	dirty       atomic.Bool
+	warm        bool // free, and one of the maxWarmSlots; under the slotPool's mu
 
 	// resetConn is the slot's own backend for resets, opened on the first one. Only the test
 	// releasing the slot resets it, so it needs no lock.
@@ -283,7 +284,7 @@ const resetApplicationName = "dbtest-reset"
 // resetConnection is the slot's reset backend. Resets run there, not on an Owner pool backend:
 // clearing accounts fires an FK cascade query per referencing table (58) and row, which costs a
 // backend that has not run them ~50 ms of planning and a warm one ~2 ms, and the Owner pool's
-// backends end with each test while this one stays warm.
+// backends mostly end with each test while this one stays warm.
 func (s *slot) resetConnection(ctx context.Context) (*pgx.Conn, error) {
 	if s.resetConn != nil && !s.resetConn.IsClosed() {
 		return s.resetConn, nil
@@ -336,6 +337,7 @@ type slotPool struct {
 	byName     map[string]*slot
 	byReadonly map[*pgxpool.Pool]*slot
 	all        []*slot
+	warm       int // the free slots that are warm
 
 	disk     func(context.Context, *pgx.Conn) (diskSpace, bool)
 	migrate  func(context.Context, *pgxpool.Pool) error
@@ -914,7 +916,7 @@ func (sp *slotPool) initSlot(ctx context.Context, id int32, name, role, pass str
 					readonly:    ro,
 					fingerprint: savedFP,
 				}
-				if sp.resetSlot(ctx, s) {
+				if sp.resetSlot(ctx, s, false) {
 					return s, nil
 				}
 				s.closeResetConn()
@@ -1127,14 +1129,14 @@ func (sp *slotPool) ensureSchemaInfo(ctx context.Context) error {
 
 // resetSlot verifies the slot's schema/role/seed fingerprint and discovers dirty tables,
 // sequences, and tampered account roles in a single prepared query on the slot's reset
-// connection, once the test's own connections are closed. It then deletes every
+// connection, once the test's own connections are closed (but one, see closeTestConns). It then deletes every
 // row of every dirty table there, where session_replication_role is replica, which skips FK
 // triggers: deleting accounts otherwise runs a cascade query per referencing table (58) and row.
 // Skipping them cannot strand a row, because every table holding rows is dirty and emptied whole,
 // and a seeded table that a test changed fails the fingerprint first.
 // Intact account roles are retained across resets.
 // Returns true if the slot is clean and safe to reuse.
-func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
+func (sp *slotPool) resetSlot(ctx context.Context, s *slot, warm bool) bool {
 	if s.dirty.Load() {
 		return false
 	}
@@ -1146,13 +1148,32 @@ func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
 	if err != nil {
 		return false
 	}
-	s.closeTestConns()
+	s.closeTestConns(ctx, warm)
 	ok, err := sp.inspectAndClear(ctx, conn, s)
 	if err != nil {
 		s.closeResetConn()
 		return false
 	}
 	return ok
+}
+
+// keepWarm says whether s, whose test has ended, is one of the maxWarmSlots that keep a connection. It is
+// until a test takes it, or it is dropped.
+func (sp *slotPool) keepWarm(s *slot) bool {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if !s.warm && sp.warm < maxWarmSlots {
+		s.warm = true
+		sp.warm++
+	}
+	return s.warm
+}
+
+func (sp *slotPool) coolLocked(s *slot) {
+	if s.warm {
+		s.warm = false
+		sp.warm--
+	}
 }
 
 // inspectAndClear checks and clears the slot in one transaction that first locks every table
@@ -1204,13 +1225,18 @@ func (sp *slotPool) inspectAndClear(ctx context.Context, conn *pgx.Conn, s *slot
 	return true, nil
 }
 
-// closeTestConns closes every connection the ended test had: an idle backend keeps the catalog and
-// plans it has read, tens of megabytes, and a slot kept as many as the busiest of its tests opened.
-// Nothing set on a session (SET ROLE, set_config('TimeZone', ...)) reaches the next test either. The
-// owner and read-only pools stay open and connect again when used. A connection still in use, by a
-// server's last write for one, closes when it is given back; so nothing here waits for it. The
+// maxWarmSlots is how many of a process's free slots keep a connection for the next test. An idle backend
+// keeps the catalog and plans it has read, tens of megabytes, so not every slot does: on a machine with
+// many CPUs a suite has a slot for each. But a new backend reads the catalog and plans every query again,
+// and when each test began with new ones the bot, web and db packages took twice as long. Four slots are
+// as many as a CI machine has CPUs, and takeFree gives a warm one first.
+const maxWarmSlots = 4
+
+// closeTestConns closes the connections the ended test had, except one Owner connection when the slot is
+// to stay warm. The owner and read-only pools stay open and connect again when used. A connection still in
+// use, by a server's last write for one, closes when it is given back; so nothing here waits for it. The
 // account pools go too: the next test's come from db.AccountRoles, which checks the role's password.
-func (s *slot) closeTestConns() {
+func (s *slot) closeTestConns(ctx context.Context, warm bool) {
 	s.acctMu.Lock()
 	pools := s.accountPools
 	s.accountPools = nil
@@ -1218,13 +1244,48 @@ func (s *slot) closeTestConns() {
 	for _, p := range pools {
 		go p.Close()
 	}
-	s.owner.Reset()
 	s.readonly.Reset()
+	if !warm || !keepOne(ctx, s.owner) {
+		s.owner.Reset()
+	}
+}
+
+// keepOne closes all of p's connections but one, which it makes like new. It says no, and p is to be
+// reset, when there is none to keep or another is in use: only a reset closes that one as it comes back.
+func keepOne(ctx context.Context, p *pgxpool.Pool) bool {
+	idle := p.AcquireAllIdle(ctx)
+	inUse := int(p.Stat().TotalConns()) > len(idle)
+	kept := false
+	for _, c := range idle {
+		if !inUse && !kept && likeNew(ctx, c.Conn()) {
+			kept = true
+		} else {
+			_ = c.Conn().Close(ctx)
+		}
+		c.Release()
+	}
+	return kept
+}
+
+// likeNew undoes what a test can leave on a session, and keeps what the backend has read: DISCARD ALL
+// without the plans. A session that listens, or has statements that a test prepared by name, is not kept.
+func likeNew(ctx context.Context, c *pgx.Conn) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	b := &pgx.Batch{}
+	for _, q := range []string{"CLOSE ALL", "SET SESSION AUTHORIZATION DEFAULT", "RESET ROLE", "RESET ALL",
+		"SELECT pg_advisory_unlock_all()", "DISCARD TEMP", "DISCARD SEQUENCES"} {
+		b.Queue(q)
+	}
+	fresh := false
+	b.Queue(`SELECT NOT EXISTS (SELECT 1 FROM pg_listening_channels()) AND NOT EXISTS (SELECT 1 FROM pg_prepared_statements WHERE from_sql)`).
+		QueryRow(func(r pgx.Row) error { return r.Scan(&fresh) })
+	return c.SendBatch(ctx, b).Close() == nil && fresh
 }
 
 func (sp *slotPool) release(s *slot) {
 	ctx := context.Background()
-	if sp.resetSlot(ctx, s) {
+	if sp.resetSlot(ctx, s, sp.keepWarm(s)) {
 		sp.mu.Lock()
 		sp.free = append(sp.free, s)
 		sp.mu.Unlock()
@@ -1236,6 +1297,7 @@ func (sp *slotPool) release(s *slot) {
 	sp.mu.Lock()
 	delete(sp.byName, s.name)
 	delete(sp.byReadonly, s.readonly)
+	sp.coolLocked(s)
 	sp.mu.Unlock()
 
 	s.closeResetConn()

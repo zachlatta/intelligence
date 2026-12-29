@@ -250,12 +250,12 @@ func TestSlotIsolationPreventsLeaks(t *testing.T) {
 	})
 }
 
-// TestAnEndedTestLeavesNoConnectionsOpen: connections cost Postgres tens of megabytes each, so the
-// slot of a test that has ended keeps none of the test's, not even one that something still used at
-// the end. Only the slot's own reset connection stays.
+// TestAnEndedTestLeavesOneConnectionAtMost: connections cost Postgres tens of megabytes each, so the slot
+// of a test that has ended keeps one of the test's for the next, and none when something still used one at
+// the end. Beside it only the slot's own reset connection stays.
 //
 // Not parallel: a test beside it could take the released slot and connect to it.
-func TestAnEndedTestLeavesNoConnectionsOpen(t *testing.T) {
+func TestAnEndedTestLeavesOneConnectionAtMost(t *testing.T) {
 	if os.Getenv("TEST_DATABASE_URL") == "" {
 		t.Skip("TEST_DATABASE_URL not set")
 	}
@@ -333,7 +333,98 @@ func TestAnEndedTestLeavesNoConnectionsOpen(t *testing.T) {
 		if err := next.Readonly.QueryRow(ctx, `SELECT count(*) FROM accounts`).Scan(&accounts); err != nil || accounts != 0 {
 			t.Fatalf("the next test sees %d accounts (%v), want none", accounts, err)
 		}
+		var conns []*pgxpool.Conn
+		for _, p := range []*pgxpool.Pool{next.Owner, next.Owner, next.Owner, next.Readonly} {
+			c, err := p.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conns = append(conns, c)
+		}
+		for _, c := range conns {
+			c.Release()
+		}
 	})
+	wantOpen(1, "after a test that had given all back,")
+}
+
+// TestAWarmConnectionIsLikeNew: the connection a slot keeps for its next test has nothing on it that the
+// ended test set, and one that cannot be made so is not kept.
+//
+// Not parallel: a test beside it could take the released slot.
+func TestAWarmConnectionIsLikeNew(t *testing.T) {
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	const state = `SELECT pg_backend_pid(), concat_ws(' ', session_user=current_user, current_setting('TimeZone')=(SELECT reset_val FROM pg_settings WHERE name='TimeZone'),
+		current_setting('row_security'), nullif(current_setting('dbtest.kept', true), ''), to_regclass('pg_temp.left_here'),
+		(SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()),
+		(SELECT count(*) FROM pg_listening_channels()), (SELECT count(*) FROM pg_prepared_statements WHERE from_sql))`
+	const clean = "t t on 0 0 0"
+	ended := func(leave ...string) (pid int) {
+		t.Helper()
+		t.Run("test", func(t *testing.T) {
+			d := New(t)
+			var got string
+			if err := d.Owner.QueryRow(ctx, state).Scan(&pid, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got != clean {
+				t.Errorf("a test begins with %q on its connection, want %q", got, clean)
+			}
+			for _, q := range leave {
+				if _, err := d.Owner.Exec(ctx, q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+		})
+		return pid
+	}
+	first := ended("SELECT 1")
+	second := ended("SET TimeZone='Asia/Tokyo'", "SET row_security=off", "SET dbtest.kept='x'", "SELECT pg_advisory_lock(424242)",
+		"CREATE TEMP TABLE left_here(a int)", "SET ROLE pg_read_all_data")
+	third := ended()
+	if first != second || second != third {
+		t.Errorf("tests one after the other had the backends %d, %d and %d, want one that stays warm", first, second, third)
+	}
+	for _, q := range []string{"LISTEN left_here", "PREPARE left_here AS SELECT 1"} {
+		before := ended(q)
+		if after := ended(); after == before {
+			t.Errorf("a connection was kept after %s", q)
+		}
+	}
+}
+
+// TestFewSlotsStayWarm: however many tests run side by side, few connections stay when they have ended.
+//
+// Not parallel: it counts the connections of every slot of this process.
+func TestFewSlotsStayWarm(t *testing.T) {
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	sp, err := getSlotPool(os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // slots that were warm and are again count once
+		t.Run("tests", func(t *testing.T) {
+			for range maxWarmSlots + 2 {
+				if _, err := New(t).Owner.Exec(t.Context(), "SELECT 1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+		sp.mu.Lock()
+		open, warm := 0, sp.warm
+		for _, s := range sp.free {
+			open += int(s.owner.Stat().TotalConns() + s.readonly.Stat().TotalConns())
+		}
+		sp.mu.Unlock()
+		if open != maxWarmSlots || warm != maxWarmSlots {
+			t.Errorf("%d connections are open and %d slots count as warm, want %d", open, warm, maxWarmSlots)
+		}
+	}
 }
 
 // TestResetClearsRowsOnItsOwnConnection: a released slot comes back with every row gone and every

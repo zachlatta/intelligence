@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -210,8 +211,16 @@ func (sp *slotPool) takeFree() *slot {
 	if n == 0 {
 		return nil
 	}
-	s := sp.free[n-1]
-	sp.free = sp.free[:n-1]
+	at := n - 1
+	for i := at; i >= 0; i-- {
+		if sp.free[i].warm {
+			at = i
+			break
+		}
+	}
+	s := sp.free[at]
+	sp.free = slices.Delete(sp.free, at, at+1)
+	sp.coolLocked(s)
 	if n > 1 {
 		signal(sp.freed) // one more test can go on
 	}
