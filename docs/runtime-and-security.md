@@ -990,11 +990,11 @@ each CLI behaves behind it.
   `intelligence_gateway_unavailable`, `intelligence_upstream_unreachable`).
 - **Token caps and revocation.** A request whose token's scope (its run, or the token itself) has
   used its `cap_tokens` (Run credentials, above), as recorded in `gateway_requests`, is refused
-  with 403 `intelligence_budget_exceeded` before any login is touched, and signalled (a starting or
-  running V2 run goes to `waiting_budget`, or an alert). The request that crosses the cap is not
-  cut, so a scope can end a turn over it. If the use cannot be read, the request is refused with 503. A revoked token
-  is refused as soon as the revocation's `NOTIFY` arrives; a hard revoke (`cut:<id>`) also cuts
-  that token's requests in flight, recorded with `error_type` `revoked`.
+  with 403 `intelligence_budget_exceeded` before any login is touched, and signalled (Run
+  credentials, above). The request that crosses the cap is not cut, so a scope can end a turn over
+  it. If the use cannot be read, the request is refused with 503. A revoked token is refused as soon
+  as the revocation's `NOTIFY` arrives; a hard revoke (`cut:<id>`) also cuts that token's requests
+  in flight, recorded with `error_type` `revoked`.
 - **Credentials.** Every client credential and forwarding header (`Authorization`, `x-api-key`,
   `Proxy-Authorization`, `Cookie`, `Forwarded`, `X-Forwarded-*`, `X-Real-Ip`, `Tailscale-*`) is
   stripped, and the account's broker login's access token is injected as the bearer, with

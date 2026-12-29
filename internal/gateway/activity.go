@@ -16,9 +16,9 @@ const RunActivityEvery = 30 * time.Second
 // RunActivity is a liveness signal for the V2 stall watchdog (README, Run container liveness):
 // each run's requests in flight through this gateway process (provider streams, WebSocket
 // sessions, secret-route calls) and when the run last started or finished one or moved bytes
-// through a CONNECT tunnel. Flush writes it to gateway_run_activity. A nil *RunActivity tracks
-// nothing; requests with no run (a session's or a V1 host's token) and calls refused over the
-// run's token cap are not tracked.
+// through a CONNECT tunnel (an intercepted one counts by its requests). Flush writes it to
+// gateway_run_activity. A nil *RunActivity tracks nothing; requests with no run (a session's or a V1
+// host's token) and calls refused over the run's token cap are not tracked.
 type RunActivity struct {
 	Now func() time.Time // nil: time.Now
 

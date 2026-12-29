@@ -96,7 +96,7 @@ func (b *Budgets) Exceeded(ctx context.Context, g gatewayauth.Grant, provider st
 					return err
 				}
 				park = v2 && live && !room
-				if v2 && room || signalled && !park {
+				if (v2 && room) || (signalled && !park) {
 					return nil
 				}
 				if v2 {
