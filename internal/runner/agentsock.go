@@ -55,6 +55,10 @@ var botTurnSockRoute = regexp.MustCompile(`^/v2/bot-turns/([0-9a-f]{8}-[0-9a-f]{
 	`queue/(?:stop|start|items/[0-9a-f-]{1,36}/(?:remove|prioritize))|` +
 	`workflows/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/runs)$`)
 
+// botGateSockRoute is all a container bot's routine gate's agent socket serves: its read-only SQL, forwarded
+// to /api/bot-gates/{id}/sql with the gate's run credential and container.
+var botGateSockRoute = regexp.MustCompile(`^/v2/bot-gates/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/sql$`)
+
 // maxMoveBody bounds a request to a run route through the socket.
 const maxMoveBody = 8 << 20
 
@@ -408,6 +412,17 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var withRoot, stamp, withContainer bool
 	var move []byte // the body of a stamped move
 	switch {
+	case p.r.st.Gate:
+		if m := botGateSockRoute.FindStringSubmatch(r.URL.Path); m == nil || m[1] != runID {
+			sockMessage(w, http.StatusForbidden, "a routine gate's agent socket serves only its read-only SQL: /v2/bot-gates/<this gate>/sql")
+			return
+		}
+		b, err := io.ReadAll(io.LimitReader(r.Body, maxMoveBody+1))
+		if err != nil || len(b) > maxMoveBody {
+			sockMessage(w, http.StatusRequestEntityTooLarge, "the request is over 8 MiB")
+			return
+		}
+		target, body, withRoot, withContainer = "/api/bot-gates/"+runID+"/sql", bytes.NewReader(b), true, true
 	case p.r.st.BotID != "":
 		// A bot turn's container: its own turn's commands and nothing else.
 		m := botTurnSockRoute.FindStringSubmatch(r.URL.Path)

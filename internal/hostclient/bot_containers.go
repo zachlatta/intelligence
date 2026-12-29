@@ -49,6 +49,40 @@ type BotContainers interface {
 	FinishBotTurn(ctx context.Context, turnID string, finish BotContainerFinish) error
 }
 
+// BotGateContainers is what it adds for their routines' gates, apart so that a stand-in may lack it.
+type BotGateContainers interface {
+	// RunBotGate runs a gate in a container of its own, gone when it returns.
+	RunBotGate(ctx context.Context, g runner.BotGate) (runner.BotGateExit, error)
+}
+
+// runBotContainerGate runs a container bot's gate, command id, in a container of its own with the bot's
+// files as they are now. What the gate writes there goes with the container.
+func (w *Watcher) runBotContainerGate(ctx context.Context, id string, a BotGateRunArgs) (CommandResult, error) {
+	gates, ok := w.RunContainers.(BotGateContainers)
+	if !ok {
+		return CommandResult{}, errors.New("this host does not run container bots (HOST_RUNNER is off)")
+	}
+	limit := w.botGateLimit()
+	stdout, stderr := &capBuffer{max: botGateMaxOutput}, &capBuffer{max: botGateMaxStderr}
+	out, err := gates.RunBotGate(ctx, runner.BotGate{ID: id, BotID: a.BotID, Image: a.Container.Image, Command: a.Command, Routes: a.Container.Routes,
+		TTL: time.Duration(a.Container.TTLSeconds) * time.Second, Limit: limit, Stdout: stdout, Stderr: stderr,
+		Files: func(dir string) error {
+			if err := materializeBotFiles(dir, a.Files, a.KeepFiles); err != nil {
+				return err
+			}
+			main, err := w.existingBotDir(botLane{bot: a.BotID})
+			if err != nil || main == "" {
+				return err
+			}
+			return layUnsaved(main, dir)
+		}})
+	if err != nil {
+		return CommandResult{}, fmt.Errorf("the gate's container: %w", err)
+	}
+	g := botGateResult(out.Code, stdout, stderr, out.Took, limit, out.TimedOut, out.Err)
+	return CommandResult{Gate: &g}, nil
+}
+
 // botContainerPoll is how often the host looks at a container bot turn's agent by default.
 const botContainerPoll = 5 * time.Second
 
@@ -226,4 +260,7 @@ func (w *Watcher) collectBotContainer(ctx context.Context, a BotWorkspaceCollect
 }
 
 // A host's runner runs container bots.
-var _ BotContainers = (*runner.Manager)(nil)
+var (
+	_ BotContainers     = (*runner.Manager)(nil)
+	_ BotGateContainers = (*runner.Manager)(nil)
+)

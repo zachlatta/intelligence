@@ -53,7 +53,8 @@ const BotAgentErrored = "its agent error"
 const (
 	BotFileMaxBytes      = 256 << 10 // a workspace file the host collects, as bot_files holds
 	botCollectMaxBytes   = 8 << 20   // all the content one collect returns
-	botGateMaxOutput     = 1 << 20   // a gate's stdout (and, apart, its stderr)
+	botGateMaxOutput     = 1 << 20   // a gate's stdout
+	botGateMaxStderr     = 64 << 10
 	botGateDefaultLimit  = 30 * time.Second
 	BotMaxFiles          = 2000 // the bot files one command carries
 	botMaxSkillFiles     = 1000 // the companion skill files of a folder that are synced: leaves the others room in BotMaxFiles
@@ -145,6 +146,9 @@ type BotGateRunArgs struct {
 	Files     []BotFile `json:"files,omitempty"`
 	KeepFiles []string  `json:"keepFiles,omitempty"` // as BotTurnStartArgs.KeepFiles
 	AfterTurn string    `json:"afterTurn,omitempty"`
+	// Container runs the gate in a V2 container of its own (a container bot's), with Files in its
+	// /work/bot, not in a folder on this host (bot_containers.go).
+	Container *BotContainerSpec `json:"container,omitempty"`
 }
 
 // BotFileChange is a workspace file that changed during a turn, with its kind (soul, agents,
@@ -398,7 +402,10 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		if strings.TrimSpace(a.Command) == "" || len(a.Command) > 4096 || strings.ContainsRune(a.Command, 0) {
 			return nil, errors.New("bot_gate_run needs a command of at most 4096 bytes")
 		}
-		if len(a.Files) > BotMaxFiles || len(a.Files) > 0 && a.LaneID == "" {
+		if a.Container != nil && (a.Container.Image == "" || a.LaneID != "") {
+			return nil, errors.New("bot_gate_run: a container's gate needs its image, and has no lane's folder")
+		}
+		if len(a.Files) > BotMaxFiles || len(a.Files) > 0 && a.LaneID == "" && a.Container == nil {
 			return nil, fmt.Errorf("bot_gate_run: at most %d files, and only for a lane's folder", BotMaxFiles)
 		}
 		for _, f := range a.Files {
@@ -431,6 +438,9 @@ func (w *Watcher) botsDir() (string, error) {
 func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (CommandResult, error) {
 	switch a := parsed.(type) {
 	case BotGateRunArgs:
+		if a.Container != nil {
+			return w.runBotContainerGate(ctx, cmd.ID, a)
+		}
 		path := gatePath()
 		if err := checkGateTools(path); err != nil {
 			return CommandResult{}, err
@@ -1040,10 +1050,7 @@ func (b *capBuffer) Write(p []byte) (int, error) {
 // reads its verdict (ParseBotGate). A gate that times out, prints too much or cannot start fails
 // closed with why; its result still carries what it printed. path is its PATH (gatePath).
 func (w *Watcher) runBotGate(ctx context.Context, dir, path string, a BotGateRunArgs) BotGateResult {
-	limit := w.botGateTimeout
-	if limit <= 0 {
-		limit = botGateDefaultLimit
-	}
+	limit := w.botGateLimit()
 	cctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, gateShell, "-c", a.Command)
@@ -1054,8 +1061,7 @@ func (w *Watcher) runBotGate(ctx context.Context, dir, path string, a BotGateRun
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 2 * time.Second
-	stdout := &capBuffer{max: botGateMaxOutput}
-	stderr := &capBuffer{max: 64 << 10}
+	stdout, stderr := &capBuffer{max: botGateMaxOutput}, &capBuffer{max: botGateMaxStderr}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	start := time.Now()
 	err := cmd.Run()
@@ -1067,15 +1073,31 @@ func (w *Watcher) runBotGate(ctx context.Context, dir, path string, a BotGateRun
 	case err != nil:
 		exit = -1
 	}
+	if ee != nil {
+		err = nil
+	}
+	return botGateResult(exit, stdout, stderr, time.Since(start), limit, cctx.Err() == context.DeadlineExceeded, err)
+}
+
+func (w *Watcher) botGateLimit() time.Duration {
+	if w.botGateTimeout > 0 {
+		return w.botGateTimeout
+	}
+	return botGateDefaultLimit
+}
+
+// botGateResult is the verdict of a gate that exited with exit after took, or was cut at limit
+// (timedOut), or could not run (err).
+func botGateResult(exit int, stdout, stderr *capBuffer, took, limit time.Duration, timedOut bool, err error) BotGateResult {
 	g := ParseBotGate(exit, stdout.buf.String(), stderr.buf.String())
-	g.DurationMs = time.Since(start).Milliseconds()
+	g.DurationMs = took.Milliseconds()
 	failed := ""
 	switch {
-	case cctx.Err() == context.DeadlineExceeded:
+	case timedOut:
 		failed = fmt.Sprintf("gate command timed out after %s", limit)
 	case stdout.over:
 		failed = "gate command wrote more than 1 MiB to stdout"
-	case err != nil && ee == nil:
+	case err != nil:
 		failed = fmt.Sprintf("gate command could not run: %v", err)
 	}
 	if failed != "" {

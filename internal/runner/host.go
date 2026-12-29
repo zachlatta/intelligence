@@ -237,6 +237,8 @@ type state struct {
 	Paseo          bool      `json:"paseo"`
 	// BotID: the container is a container bot's turn (RunID), not a workflow run's.
 	BotID string `json:"bot_id,omitempty"`
+	// Gate: it is a container bot's routine gate (bot_gate.go), RunID its command's.
+	Gate bool `json:"-"`
 	// Failed marks the record a failed start leaves (its container, network and credential gone,
 	// a checkout it found kept): no command but the run's removal acts on it.
 	Failed bool `json:"failed,omitempty"`
@@ -1989,6 +1991,12 @@ func (m *Manager) Resume(ctx context.Context) error {
 	var errs []error
 	for _, e := range entries {
 		if e.Name() == removeReceiptsDirName || e.Name() == recoveredDirName || e.Name() == savedCopiesDirName || e.Name() == setupBuildDirName {
+			continue
+		}
+		if id := leftBotGate(filepath.Join(m.cfg.StateDir, e.Name())); id != "" { // the last host client died with it
+			if err := m.dropBotGate(ctx, &run{dir: filepath.Join(m.cfg.StateDir, e.Name()), st: state{RunID: id}}); err != nil {
+				errs = append(errs, err)
+			}
 			continue
 		}
 		// A try the last host client was running is over: nothing waits for it any more.

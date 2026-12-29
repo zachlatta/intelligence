@@ -1087,9 +1087,14 @@ func (c *Config) paseoEnv() []string {
 		// Paseo overlays each launch's --env on these defaults, so a checker can request 5m.
 		promptcache.MainEnv+"="+promptcache.Long, promptcache.SubagentEnv+"="+promptcache.Short)
 	if c.PDW {
-		set = append(set, "PDW_API_URL="+relay+"/pdw", "PDW_SECRET_TOKEN="+RelayPlaceholder, "PDW_CLIENT_NAME="+PDWClientName, "PDW_NO_AUTO_UPDATE=1")
+		set = append(set, c.pdwEnv()...)
 	}
 	return c.withServiceNames(withEnv(env, set...))
+}
+
+// pdwEnv points a pdw CLI at the gateway's /pdw/ route through the relay.
+func (c *Config) pdwEnv() []string {
+	return []string{"PDW_API_URL=http://" + c.relay + "/pdw", "PDW_SECRET_TOKEN=" + RelayPlaceholder, "PDW_CLIENT_NAME=" + PDWClientName, "PDW_NO_AUTO_UPDATE=1"}
 }
 
 // The relay's SSH and secrets routes, as a run container's agents find them.
@@ -1364,6 +1369,9 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 func mainWith(ctx context.Context, args []string, getenv func(string) string, environ []string, stdout, stderr io.Writer) int {
 	if len(args) >= 1 && args[0] == "train" {
 		return mainTrain(ctx, args[1:], getenv, environ, stdout, stderr)
+	}
+	if len(args) >= 1 && args[0] == "bot-gate" {
+		return mainBotGate(ctx, args[1:], getenv, environ, stdout, stderr)
 	}
 	c, err := ConfigFromEnv(getenv)
 	if err != nil {
