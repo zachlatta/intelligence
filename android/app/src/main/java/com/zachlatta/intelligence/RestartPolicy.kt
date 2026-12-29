@@ -113,4 +113,106 @@ object RestartPolicy {
      */
     fun tryLimitMs(unanswered: Int, frontMs: Long): Long? =
         TRY_LIMITS_MS.getOrNull(unanswered)?.takeIf { frontMs + it <= TRY_FOR_MS }
+
+    /**
+     * How long a page may stall before it is loaded again, the first, second and third time. The waits grow because a
+     * page whose first script is only slow looks the same, and a new load makes that script start over.
+     */
+    private val STALL_WAITS_MS = longArrayOf(10_000, 20_000, 40_000)
+    private val STALL_LOADS = STALL_WAITS_MS.size
+
+    /** How long to show the waiting message when the page is loading but ineligible for a retry. */
+    private const val LATE_MS = 10_000L
+
+    enum class Stalled { NO, LOAD_AGAIN, GIVE_UP }
+
+    /**
+     * After replacing a hung load, the WebView can receive the entire response but stop in the head
+     * without requesting the first script. The cause is unknown, but reloading the page can free it.
+     *
+     * [startMs]: how long the screen had been in front when the 2 minutes for this began.
+     */
+    class Stall(private val startMs: Long = 0) {
+        /** How often the page was loaded again. */
+        var loads = 0
+            private set
+
+        /** After a retry, even the previous page making progress stops further stall retries. */
+        var begun = false
+            private set
+
+        /** No further automatic loads for this stalled page. */
+        var over = false
+            private set
+
+        /** A page ineligible for a retry has taken longer than the waiting message allows. */
+        var late = false
+            private set
+
+        /** Uptime in ms when we first saw a stall or a slow load, respectively. */
+        private var since: Long? = null
+        private var slowSince: Long? = null
+
+        /**
+         * What to do about a page that is still loading, seen in front at [now], [frontMs] after the screen came.
+         * [byAddress]: the app asked for it by its address, so it is neither the answer to a form nor a link's page.
+         * [whole]: its answer is there to the end. [begins]: it has a body, or a file of its own has finished loading.
+         */
+        fun look(now: Long, frontMs: Long, byAddress: Boolean, whole: Boolean, begins: Boolean): Stalled {
+            if (begins) {
+                if (loads > 0) begun = true
+                over = false
+            }
+            if (begins || !byAddress || !whole) {
+                since = null
+                val from = slowSince ?: now.also { slowSince = it }
+                if (now - from >= LATE_MS) late = true
+                return Stalled.NO
+            }
+            slowSince = null
+            late = false
+            if (over) return Stalled.NO
+            val from = since ?: now.also { since = it }
+            val wait = STALL_WAITS_MS.getOrNull(loads)
+            if (begun || wait == null || !fits(wait, frontMs - startMs, now - from)) {
+                since = null
+                over = true
+                return Stalled.GIVE_UP
+            }
+            if (now - from < wait) return Stalled.NO
+            since = null
+            loads++
+            return Stalled.LOAD_AGAIN
+        }
+
+        /** Whether a [wait] of which [waited] is over ends in the 2 minutes; the look that ends it may be one later. */
+        private fun fits(wait: Long, frontMs: Long, waited: Long) =
+            frontMs <= TRY_FOR_MS && frontMs - waited + wait + LOOK_EVERY_MS <= TRY_FOR_MS
+
+        /** The app left the front: the wait begins again, as long as it was. */
+        fun interrupted() {
+            since = null
+            slowSince = null
+        }
+
+        /** Another page is asked for, or came. */
+        fun newPage() {
+            interrupted()
+            over = false
+            late = false
+        }
+
+        /** The page that was loaded again failed: what had begun is gone. */
+        fun failed() {
+            newPage()
+            begun = false
+        }
+    }
+
+    /** What the log says of a stalled page. It is given no address, so it can tell none. */
+    fun stallLine(what: Stalled, loads: Int): String = "stalled page: " + when (what) {
+        Stalled.LOAD_AGAIN -> (if (loads > 1) "still stalled, " else "") + "loading it again, $loads of $STALL_LOADS"
+        Stalled.GIVE_UP -> "still stalled, given up after $loads of $STALL_LOADS"
+        Stalled.NO -> "it came after $loads of $STALL_LOADS"
+    }
 }

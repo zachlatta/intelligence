@@ -27,6 +27,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import java.time.Duration
 
 /**
@@ -73,6 +74,7 @@ class RestartScreenTest {
         val client get() = shadowOf(web).webViewClient!!
         val cover: View? get() = activity.findViewById(R.id.restart_screen)
         val tries get() = shadowOf(web).reloadInvocations
+        var came = 0 // the last try that brought a page
         val configurator: WebViewConfigurator
             get() = activity.javaClass.getDeclaredField("configurator").apply { isAccessible = true }.get(activity) as WebViewConfigurator
 
@@ -534,6 +536,291 @@ class RestartScreenTest {
         passes(2_000)
         pageIs("error 100")
         uncovered("an error page that came without a failure")
+    }
+
+    /**
+     * For [looks] looks, 2 seconds apart, the page is [what]: its kind, its age in ms, whether its answer is there to the
+     * end, whether it has a body, how many of its files have finished, its elements, and whether all its scripts and
+     * style sheets came. Each try brings the page anew.
+     */
+    private fun Window.sees(what: String, looks: Int) = repeat(looks) {
+        passes(2_000)
+        if (tries != came) {
+            came = tries
+            client.doUpdateVisitedHistory(web, web.url, true)
+        }
+        pageIs(what)
+    }
+
+    /** At which of [looks] looks at a page that stalls it was loaded, a first try after a failure included. */
+    private fun Window.loadedAt(looks: Int) = (1..looks).filter {
+        val before = tries
+        sees(stalled, 1)
+        tries != before
+    }
+
+    /** As it was seen in a WebView: tags of its head, no body, and its first script not there. */
+    private val stalled = "loading 100 1 0 0 4 0"
+    private val beginning = "loading 100 1 1 3 40 1"
+    private fun logged() = ShadowLog.getLogsForTag(RestartScreen.TAG).map { it.msg }
+    private fun Window.says(id: Int, what: String) = assertEquals("$name: $what", activity.getString(id), words(R.id.restart_text))
+
+    @Test
+    fun aStalledPageIsLoadedAgainAndTheLogSaysThatItCame() = inBothWindows {
+        ShadowLog.clear()
+        val address = "$run?find=words"
+        proxyAnswers(address)
+        sees(stalled, 5) // first seen after 2 s, so for 8 s now
+        tried(1, "it may still begin")
+        sees(stalled, 1)
+        tried(2, "after 10 s")
+        opens(address)
+        uncovered("once it came")
+        passes(300_000)
+        tried(2, "at the page")
+        assertEquals(
+            "$name: only the outcome and counts, without the address or query",
+            listOf("stalled page: loading it again, 1 of 3 (4 elements)", "stalled page: it came after 1 of 3"),
+            logged(),
+        )
+    }
+
+    @Test
+    fun aPageThatStaysStalledKeepsTheScreenAndItsButtons() = inBothWindows {
+        ShadowLog.clear()
+        proxyAnswers()
+        // The try after the failure; then 10, 20 and 40 s from the look that first saw the page of the load before.
+        assertEquals(name, listOf(1, 6, 17, 38), loadedAt(38))
+        says(R.string.restart_waiting, "the third load is on its way")
+        assertEquals(name, emptyList<Int>(), loadedAt(1))
+        says(R.string.restart_stopped, "no load is to come")
+        assertEquals(name, emptyList<Int>(), loadedAt(200))
+        says(R.string.restart_stopped, "for good")
+        covered("there is nothing to show")
+        assertTrue(activity.findViewById<View>(R.id.restart_try).isShown && activity.findViewById<View>(R.id.restart_back).isShown)
+        assertEquals("$name: ${logged()}", 4, logged().size)
+        assertEquals("stalled page: still stalled, given up after 3 of 3 (4 elements)", logged().last())
+    }
+
+    @Test
+    fun aTapOnTryAgainBeginsTheWaitsAnew() {
+        // in the wait of 10, 20 and 40 s, and after the end
+        for (looks in listOf(3, 10, 25, 45)) inBothWindows {
+            proxyAnswers()
+            sees(stalled, looks)
+            val before = tries
+            activity.findViewById<View>(R.id.restart_try).performClick()
+            tried(before + 1, "on the button, after $looks looks")
+            sees(stalled, 1)
+            says(R.string.restart_waiting, "a load is to come, after $looks looks")
+            assertEquals("$name, after $looks looks", listOf(5, 16, 37), loadedAt(200)) // one look less: it is the one above
+            says(R.string.restart_stopped, "at the end, after $looks looks")
+        }
+    }
+
+    @Test
+    fun aSlowFirstScriptThatComesIn10SecondsIsWaitedFor() = inBothWindows {
+        ShadowLog.clear()
+        proxyAnswers()
+        sees(stalled, 5)
+        says(R.string.restart_waiting, "it may still begin")
+        sees("loading 100 1 0 1 9 0", 3)
+        says(R.string.restart_waiting, "it has begun")
+        sees("loading 100 1 0 1 9 0", 100)
+        says(R.string.restart_stopped, "it does not open, and is not loaded again")
+        opens(run)
+        uncovered("the page")
+        tried(1, "a slow script")
+        assertEquals(emptyList<String>(), logged())
+    }
+
+    @Test
+    fun aSlowerFirstScriptCostsOneLoad() = inBothWindows {
+        proxyAnswers()
+        sees(stalled, 6)
+        tried(2, "after 10 s")
+        sees(stalled, 4)
+        sees(beginning, 1)
+        says(R.string.restart_waiting, "it has begun")
+        opens(run)
+        uncovered("the page")
+        passes(300_000)
+        tried(2, "one load")
+    }
+
+    @Test
+    fun aLoadAgainThatFailsOrHangsHasTheUsualWaitsAndNoOther() = inBothWindows {
+        proxyAnswers()
+        sees(stalled, 6)
+        tried(2, "loaded again")
+        proxyAnswers()
+        passes(7_999)
+        tried(2, "8 s after a failure")
+        passes(1)
+        tried(3, "the third wait of the tries")
+        passes(14_999)
+        tried(3, "it hangs")
+        passes(1)
+        tried(4, "after 15 s")
+    }
+
+    /** The page stalled and is loaded again; that load is on its way when the first page begins after all. */
+    private fun Window.beginsLate() {
+        ShadowLog.clear()
+        proxyAnswers()
+        sees(stalled, 6)
+        tried(2, "loaded again")
+        passes(2_000)
+        pageIs("loading 12000 1 1 3 40 1") // it came 10 s before it was loaded again
+    }
+
+    @Test
+    fun aPageThatBeginsWhileItIsLoadedAgainEndsTheLoading() = inBothWindows {
+        beginsLate()
+        controller.pause()
+        controller.resume()
+        passes(300_000)
+        tried(2, "no third load")
+        covered("until it is loaded")
+        pageIs("page 312000 1 1 9 90 1")
+        uncovered("the first page")
+        passes(300_000)
+        tried(2, "at the page")
+    }
+
+    @Test
+    fun theWordsAreRightWhenThatLoadHangsAndWhenItsPageComes() = inBothWindows {
+        beginsLate()
+        says(R.string.restart_stopped, "nothing more is tried")
+        passes(60_000)
+        pageIs("loading 72000 1 1 3 40 1")
+        says(R.string.restart_stopped, "still")
+        client.doUpdateVisitedHistory(web, web.url, true)
+        passes(2_000)
+        pageIs(beginning)
+        says(R.string.restart_waiting, "the second page came and is being loaded")
+        opens(web.url!!)
+        uncovered("the second page")
+        tried(2, "no third load")
+    }
+
+    @Test
+    fun theWordsAreRightWhenTheSecondPageStallsToo() = inBothWindows {
+        beginsLate()
+        sees(stalled, 1) // the second page comes
+        says(R.string.restart_stopped, "it is not loaded again")
+        assertEquals(name, "stalled page: still stalled, given up after 1 of 3 (4 elements)", logged().last())
+        sees(stalled, 100)
+        tried(2, "no third load")
+        says(R.string.restart_stopped, "for good")
+        sees(beginning, 1)
+        says(R.string.restart_waiting, "it begins after all")
+        pageIs("page 100 1 1 9 90 1")
+        uncovered("the second page")
+    }
+
+    @Test
+    fun aSlowPageIsNotLoadedAgain() {
+        // its answer is not there to the end; the static Bots page, whose script never runs
+        for (slow in listOf("loading 100 0 0 0 4 0", "starting 100 1 1 0 9 0")) inBothWindows {
+            ShadowLog.clear()
+            proxyAnswers()
+            sees(slow, 5)
+            says(R.string.restart_waiting, "for 8 s, $slow")
+            sees(slow, 100)
+            says(R.string.restart_stopped, "it does not open, $slow")
+            sees(beginning, 100) // it waits for a file
+            tried(1, "a slow page, $slow")
+            assertEquals(emptyList<String>(), logged())
+        }
+    }
+
+    /** A page came 2 s after the failure and stalls. It is loaded again: by itself, or 4 s after it came by a tap. */
+    private fun Window.loadsAgain(byTap: Boolean) {
+        ShadowLog.clear()
+        proxyAnswers()
+        sees(stalled, if (byTap) 3 else 6)
+        if (byTap) activity.findViewById<View>(R.id.restart_try).performClick()
+        tried(2, "loaded again, by a tap: $byTap")
+    }
+
+    @Test
+    fun theOldPageThatOurLoadCutOffDoesNotPassForOneThatCame() {
+        for (byTap in listOf(false, true)) inBothWindows {
+            loadsAgain(byTap)
+            val age = if (byTap) 4_000 else 10_000
+            passes(2_000)
+            pageIs("page ${age + 2_000} 1 1 9 90 0")
+            covered("the old page, complete, without its first script, by a tap: $byTap")
+            passes(2_000)
+            pageIs("loading ${age + 4_000} 1 1 9 90 0")
+            covered("the old page, half done")
+            says(R.string.restart_waiting, "a load is on its way")
+            assertTrue("$name: ${logged()}", logged().none { "came" in it })
+            passes(10_999)
+            tried(2, "within the 15 s of that load")
+            passes(1)
+            tried(3, "after 15 s")
+            sees(stalled, if (byTap) 5 else 10) // the wait of 10 s after a tap, else the second one, of 20
+            tried(3, "the page that then came may still begin")
+            sees(stalled, 1)
+            tried(4, "the loads go on")
+        }
+    }
+
+    @Test
+    fun anOldPageWithAllItsFilesAndANewOneUnheardOfTakeTheScreenAway() {
+        for (byTap in listOf(false, true)) for (there in listOf("page ${if (byTap) 6_000 else 12_000} 1 1 9 90 1", "page 1500 1 1 9 90 0")) inBothWindows {
+            loadsAgain(byTap)
+            passes(2_000)
+            pageIs(there)
+            uncovered("$there, by a tap: $byTap")
+            passes(300_000)
+            tried(2, "at the page")
+        }
+    }
+
+    @Test
+    fun aFormsAnswerThatStallsIsNotLoadedAgain() = inBothWindows {
+        ShadowLog.clear()
+        proxyAnswers(method = "POST")
+        client.doUpdateVisitedHistory(web, web.url, false)
+        sees(stalled, 100)
+        tried(0, "a form")
+        assertEquals(emptyList<String>(), logged())
+    }
+
+    @Test
+    fun aStalledPageHasItsWaitAgainAfterAReturn() = inBothWindows {
+        proxyAnswers()
+        sees(stalled, 6 + 7)
+        tried(2, "12 s into the wait of 20")
+        controller.pause()
+        passes(300_000)
+        controller.resume()
+        pageIs(stalled)
+        says(R.string.restart_waiting, "just in front again")
+        sees(stalled, 9)
+        tried(2, "18 s in front")
+        sees(stalled, 1)
+        tried(3, "20 s in front")
+    }
+
+    @Test
+    fun aFileThatComesIsNotAStalledPage() = inBothWindows {
+        ShadowLog.clear()
+        proxyAnswers()
+        passes(2_000)
+        tried(1, "its load is under way")
+        shadowOf(web).downloadListener.onDownloadStart("https://example.org/example.bin", "", "", "application/octet-stream", 1)
+        repeat(8) { // no page arrives with a file, whatever is there
+            passes(2_000)
+            pageIs(stalled)
+        }
+        covered("until the page before is there")
+        tried(1, "a file")
+        assertEquals("$name: gone back once, and not again for a stall", 1, shadowOf(web).goBackInvocations)
+        assertEquals(emptyList<String>(), logged())
     }
 
     @Test

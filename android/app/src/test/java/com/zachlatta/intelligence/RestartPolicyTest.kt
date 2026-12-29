@@ -1,6 +1,7 @@
 package com.zachlatta.intelligence
 
 import com.zachlatta.intelligence.RestartPolicy.Request
+import com.zachlatta.intelligence.RestartPolicy.Stalled
 import com.zachlatta.intelligence.RestartPolicy.Trouble.NO_CONNECTION
 import com.zachlatta.intelligence.RestartPolicy.Trouble.RESTARTING
 import org.junit.Assert.assertEquals
@@ -126,6 +127,106 @@ class RestartPolicyTest {
         assertTrue(RestartPolicy.isOn(server, "$server/audit?q=a|b"))
         assertFalse(RestartPolicy.isOn("https://other.example.com", run))
         assertFalse(RestartPolicy.isOn("", run))
+    }
+
+    private fun RestartPolicy.Stall.sees(seconds: Int, byAddress: Boolean = true, whole: Boolean = true, begins: Boolean = false, front: Int = seconds) =
+        look(seconds * 1_000L, front * 1_000L, byAddress, whole, begins)
+
+    @Test
+    fun aPageThatStallsIsLoadedAgainAfter10And20And40SecondsAndNeverAFourthTime() {
+        val stall = RestartPolicy.Stall()
+        val steps = (0..300).map { stall.sees(it) }
+        assertEquals("each wait begins a second after the load", listOf(10, 31, 72), steps.indices.filter { steps[it] == Stalled.LOAD_AGAIN })
+        assertEquals("given up once, as soon as no load is to come", listOf(73), steps.indices.filter { steps[it] == Stalled.GIVE_UP })
+        assertEquals(3, stall.loads)
+        assertTrue(stall.over)
+    }
+
+    @Test
+    fun aWaitThatDoesNotFitInThe2MinutesIsNotBegun() {
+        assertEquals(Stalled.GIVE_UP, RestartPolicy.Stall().sees(0, front = 109))
+        val last = RestartPolicy.Stall()
+        assertEquals(Stalled.NO, last.sees(0, front = 108))
+        assertEquals(Stalled.LOAD_AGAIN, last.sees(10, front = 118))
+        val stall = RestartPolicy.Stall()
+        val steps = (60..200).associateWith { stall.sees(it) }.filterValues { it != Stalled.NO }
+        assertEquals(mapOf(70 to Stalled.LOAD_AGAIN, 91 to Stalled.LOAD_AGAIN, 92 to Stalled.GIVE_UP), steps)
+    }
+
+    @Test
+    fun the2MinutesOfAPersonsTryBeginWithIt() {
+        val stall = RestartPolicy.Stall(startMs = 115_000)
+        val steps = (115..400).filter { stall.sees(it) == Stalled.LOAD_AGAIN }
+        assertEquals(listOf(125, 146, 187), steps)
+    }
+
+    @Test
+    fun aFormsAnswerALinksPageAHalfAnswerAndAPageThatHasBegunAreLeft() {
+        val form = RestartPolicy.Stall()
+        val half = RestartPolicy.Stall()
+        val begun = RestartPolicy.Stall()
+        for (second in 0..60) {
+            assertEquals(Stalled.NO, form.sees(second, byAddress = false))
+            assertEquals(Stalled.NO, half.sees(second, whole = false))
+            assertEquals(Stalled.NO, begun.sees(second, begins = true))
+            for (stall in listOf(form, half, begun)) assertEquals("after $second s", second >= 10, stall.late)
+        }
+    }
+
+    @Test
+    fun aSlowFirstScriptIsWaitedForAndLoadedAgainOnlyAfter10Seconds() {
+        val inTime = RestartPolicy.Stall()
+        for (second in 0..9) assertEquals(Stalled.NO, inTime.sees(second))
+        for (second in 10..100) assertEquals(Stalled.NO, inTime.sees(second, begins = true))
+        assertEquals(0, inTime.loads)
+        val slower = RestartPolicy.Stall()
+        slower.sees(0)
+        assertEquals(Stalled.LOAD_AGAIN, slower.sees(10))
+        slower.newPage()
+        for (second in 11..15) assertEquals(Stalled.NO, slower.sees(second))
+        for (second in 16..100) assertEquals(Stalled.NO, slower.sees(second, begins = true))
+        assertEquals(1, slower.loads)
+    }
+
+    @Test
+    fun aWaitBeginsAgainInFrontAsLongAsItWas() {
+        val stall = RestartPolicy.Stall()
+        stall.sees(0)
+        assertEquals(Stalled.NO, stall.sees(9))
+        stall.interrupted()
+        assertEquals(Stalled.NO, stall.sees(300, front = 9))
+        assertEquals(Stalled.NO, stall.sees(309, front = 18))
+        assertEquals(Stalled.LOAD_AGAIN, stall.sees(310, front = 19))
+        stall.sees(311, front = 20)
+        assertEquals(Stalled.NO, stall.sees(330, front = 39))
+        stall.interrupted()
+        assertEquals(Stalled.NO, stall.sees(600, front = 39))
+        assertEquals(Stalled.NO, stall.sees(619, front = 58))
+        assertEquals("20 s once more, not 10 or 40", Stalled.LOAD_AGAIN, stall.sees(620, front = 59))
+    }
+
+    @Test
+    fun aPageThatBeginsWhileItIsLoadedAgainIsNotLoadedAThirdTime() {
+        val stall = RestartPolicy.Stall()
+        stall.sees(0)
+        assertEquals(Stalled.LOAD_AGAIN, stall.sees(10))
+        assertEquals(Stalled.NO, stall.sees(12, byAddress = false, begins = true)) // the first one, late
+        assertTrue(stall.begun)
+        stall.newPage()
+        val steps = (13..200).associateWith { stall.sees(it) } // the page that then came stalls too
+        assertEquals("given up at once", mapOf(13 to Stalled.GIVE_UP), steps.filterValues { it != Stalled.NO })
+        assertEquals(1, stall.loads)
+        assertTrue(stall.over)
+        assertEquals(Stalled.NO, stall.sees(201, begins = true))
+        assertFalse("it begins after all", stall.over || stall.late)
+    }
+
+    @Test
+    fun theLogSaysWhatWasDoneAndWhetherItHelped() {
+        assertEquals("stalled page: loading it again, 1 of 3", RestartPolicy.stallLine(Stalled.LOAD_AGAIN, 1))
+        assertEquals("stalled page: still stalled, loading it again, 2 of 3", RestartPolicy.stallLine(Stalled.LOAD_AGAIN, 2))
+        assertEquals("stalled page: still stalled, given up after 3 of 3", RestartPolicy.stallLine(Stalled.GIVE_UP, 3))
+        assertEquals("stalled page: it came after 1 of 3", RestartPolicy.stallLine(Stalled.NO, 1))
     }
 
     @Test

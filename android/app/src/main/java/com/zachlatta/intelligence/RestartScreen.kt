@@ -3,6 +3,7 @@ package com.zachlatta.intelligence
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -68,8 +69,19 @@ class RestartScreen(
     /** Whether the page last asked for took the place of the one before it. */
     private var arrived = false
 
+    /**
+     * Whether that page came because the app asked for its address, so never for a form that was just sent. Back
+     * to the answer of one counts, but loading that again does not send the form: the WebView asks
+     * onFormResubmission first, which says no unless it is overridden.
+     */
+    private var byAddress = false
+    private var stall = RestartPolicy.Stall()
+
     /** Counts what the WebView was asked to load, so that an answer about an older page is not used. */
     private var load = 0
+
+    /** When it was last asked to, by the phone's uptime. */
+    private var askedAt = 0L
 
     private var tries = 0
     private var unanswered = 0
@@ -99,6 +111,7 @@ class RestartScreen(
         inFront = false
         cancelTry()
         handler.removeCallbacks(watch)
+        stall.interrupted()
     }
 
     /** Ends it for good, with its WebView. */
@@ -146,6 +159,7 @@ class RestartScreen(
             return
         }
         cancelTry()
+        stall.failed()
         trouble = found
         address = request.url
         failedEntry = ""
@@ -158,7 +172,10 @@ class RestartScreen(
 
     /** The page at [url] took the place of the one before it. */
     fun arrived(url: String) {
+        val already = arrived // then this is a step within the page, or the answer to a form sent from it
         arrived = true
+        stall.newPage()
+        byAddress = !already && repeats && awaited.any { RestartPolicy.samePage(it, url) }
         if (awaited.isNotEmpty()) awaited += url
         askAgain = null
         passedOver?.let { (found, request) ->
@@ -227,6 +244,9 @@ class RestartScreen(
      * Lets the screen go if the document in the WebView is a real page of the server, whatever the WebView told
      * of it or did not; and looks again soon. The document must be younger than the screen: until a page that
      * failed takes its place, the one before it is still there.
+     *
+     * So is the one before a load that is on its way. That load ends what the old page was still waiting for, and the
+     * old page then goes on without it and says that it is loaded. It counts only if it has all its scripts and styles.
      */
     private fun lookBelow() {
         handler.removeCallbacks(watch)
@@ -235,27 +255,55 @@ class RestartScreen(
         val since = coverSince
         val covered = SystemClock.uptimeMillis() - since
         webView.evaluateJavascript(LOOK) { answer ->
-            val age = answer.orEmpty().trim('"').substringAfter(' ', "").toLongOrNull()
+            val told = answer.orEmpty().trim('"').split(' ')
+            val age = told.getOrNull(1)?.toLongOrNull()
             if (!isShown || coverSince != since || age == null || age >= covered) return@evaluateJavascript
             if (!RestartPolicy.isOn(server(), webView.url.orEmpty())) return@evaluateJavascript
-            when (kindOf(answer)) {
+            val old = !arrived && age >= SystemClock.uptimeMillis() - askedAt
+            if (old && told.getOrNull(6) != "1") return@evaluateJavascript
+            when (told.first()) {
                 PAGE_APP, PAGE_LOADED -> settle()
                 // The page says it is a 404 or 5xx, but not whose. It is the server's own if it came without a failure.
                 PAGE_ERROR -> if (arrived && trouble == null) settle()
+                PAGE_STARTING, PAGE_LOADING -> lookForStall(told.drop(2).mapNotNull { it.toIntOrNull() })
             }
         }
+    }
+
+    /** Loads a page again that the WebView holds and does not read; see [RestartPolicy.Stall]. [told]: the end of [LOOK]. */
+    private fun lookForStall(told: List<Int>) {
+        if (!inFront || told.size != 5) return
+        val (whole, body, files, elements) = told
+        val step = stall.look(
+            SystemClock.uptimeMillis(), frontSoFar(), byAddress = byAddress && trouble == null,
+            whole = whole == 1, begins = body == 1 || files > 0,
+        )
+        if (stall.begun && !arrived) cancelTry() // it may yet come, or the one on its way: no other is asked for
+        when (step) {
+            RestartPolicy.Stalled.NO -> return sayWhatHappens()
+            RestartPolicy.Stalled.GIVE_UP -> sayWhatHappens()
+            RestartPolicy.Stalled.LOAD_AGAIN -> {
+                address = webView.url.orEmpty() // where a redirect may have led: that entry is loaded again
+                tryAgain()
+            }
+        }
+        Log.i(TAG, RestartPolicy.stallLine(step, stall.loads) + " ($elements elements)")
     }
 
     private fun kindOf(answer: String?) = answer.orEmpty().trim('"').substringBefore(' ')
 
     private fun asked() {
         load++
+        askedAt = SystemClock.uptimeMillis()
+        byAddress = false
+        stall.newPage()
         trouble = null
         passedOver = null
         arrived = false
     }
 
     private fun settle() {
+        if (stall.loads > 0) Log.i(TAG, RestartPolicy.stallLine(RestartPolicy.Stalled.NO, stall.loads))
         trouble = null
         uncover()
         startOver()
@@ -265,6 +313,7 @@ class RestartScreen(
         cancelTry()
         tries = 0
         unanswered = 0
+        stall = RestartPolicy.Stall()
         frontMs = 0
         frontSince = SystemClock.uptimeMillis()
     }
@@ -279,7 +328,7 @@ class RestartScreen(
 
     /** Ends the time of the try under way, so that one that nothing answers does not end the trying. */
     private fun limitTry() {
-        if (!inFront || arrived || nextTry != null) return
+        if (!inFront || arrived || stall.begun || nextTry != null) return
         val left = RestartPolicy.TRY_FOR_MS - frontSoFar()
         if (left <= 0) return
         val limit = RestartPolicy.tryLimitMs(unanswered, frontSoFar())
@@ -339,6 +388,7 @@ class RestartScreen(
 
     private fun pressed() {
         if (movedServer()) return
+        stall = RestartPolicy.Stall(frontSoFar()) // its waits and its 2 minutes begin anew, not those of the tries after a failure
         when {
             repeats || trouble == null -> tryAgain()
             webView.canGoBack() -> goBack()
@@ -363,6 +413,7 @@ class RestartScreen(
         val text = when {
             !repeats -> R.string.restart_sent
             nextTry != null || !inFront -> R.string.restart_waiting
+            arrived && trouble == null && !stall.over && !stall.late -> R.string.restart_waiting // it came, and is being loaded
             else -> R.string.restart_stopped
         }
         cover?.findViewById<TextView>(R.id.restart_text)?.say(text)
@@ -402,6 +453,7 @@ class RestartScreen(
     }
 
     companion object {
+        const val TAG = "RestartScreen"
         const val PAGE_APP = "app"
         const val PAGE_OFFLINE = "offline"
 
@@ -410,17 +462,28 @@ class RestartScreen(
         /** Any other page: loaded, the answer to an error, or not loaded yet. */
         const val PAGE_LOADED = "page"
         const val PAGE_ERROR = "error"
-        private const val PAGE_LOADING = "loading"
+        const val PAGE_LOADING = "loading"
 
         /**
-         * What the document in the WebView is, and its age in ms. A status that the WebView does not tell (before
-         * version 109, or its own error page) counts as an error.
+         * What the document in the WebView is, its age in ms, whether its answer is there to the end (1), whether it
+         * has a body (1), how many of its files have finished loading, for the log only how many elements it has, and
+         * whether every script and style sheet of the server that it names came, with a status of 200 to 399 (1).
+         * Outside Bots, "loading" includes "interactive" until the page is complete. The WebView makes a body by itself
+         * for an empty or an error page, but only at its end; while a page is loading, a body means that the page was
+         * read that far. A status that the WebView does not tell (before version 109, or its own error page) counts as
+         * an error, and that of a file as one that did not come.
          */
         private const val LOOK = "(function(){var a=document.getElementById('bots-next'),e=a||document.body," +
-            "t=e?e.textContent.trim():'',n=performance.getEntriesByType('navigation')[0],s=n&&n.responseStatus||0;" +
+            "t=e?e.textContent.trim():'',n=performance.getEntriesByType('navigation')[0],s=n&&n.responseStatus||0," +
+            "f=performance.getEntriesByType('resource');" +
             "return (t==='${RestartPolicy.OFFLINE_TEXT}'?'$PAGE_OFFLINE':" +
             "a?(a.dataset.offlineShell&&!a.firstChild?'$PAGE_STARTING':'$PAGE_APP'):" +
             "document.readyState!=='complete'?'$PAGE_LOADING':s>0&&s<400?'$PAGE_LOADED':'$PAGE_ERROR')" +
-            "+' '+Math.round(performance.now())})()"
+            "+' '+Math.round(performance.now())+' '+(n&&n.responseEnd>0?1:0)+' '+" +
+            "(document.body?1:0)+' '+f.filter(function(r){return r.responseEnd>0}).length+' '+" +
+            "document.getElementsByTagName('*').length+' '+" +
+            "([].every.call(document.querySelectorAll('script[src],link[rel~=stylesheet]'),function(e){" +
+            "var u=(e.src||e.href).split('#')[0];return u.indexOf(location.origin+'/')!==0||" +
+            "f.some(function(r){return r.name===u&&r.responseStatus>=200&&r.responseStatus<400})})?1:0)})()"
     }
 }
