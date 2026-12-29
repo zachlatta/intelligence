@@ -40,6 +40,13 @@ var ErrHandover = errors.New("devbox provisioning handed over to another server 
 
 func handedOver(ctx context.Context) bool { return errors.Is(context.Cause(ctx), ErrHandover) }
 
+// A lost order response can itself wrap context.Canceled. Never let a new process
+// resume such a box from scratch, even if the old one was shutting down.
+func shouldHandOver(ctx context.Context, err error) bool {
+	return err != nil && !errors.Is(err, ErrMaybeOrdered) &&
+		(errors.Is(err, ErrHandover) || handedOver(ctx) && errors.Is(err, context.Canceled))
+}
+
 // Resume is what an interrupted Create had reached. Zero: nothing was ordered.
 type Resume struct {
 	OrderID            string // the order placed
@@ -153,11 +160,11 @@ func (r *Reconciler) create(base context.Context, inst Instance, job createJob) 
 	ctx, cancel := context.WithTimeout(lctx, left)
 	defer cancel()
 
-	ref, err := r.createWith(ctx, inst, job)
+	ref, err := r.createWith(ctx, &inst, job)
 	// Recorded even when ctx ended (that may be why Create stopped).
 	fctx, fcancel := freshCtx(base)
 	defer fcancel()
-	if errors.Is(err, ErrHandover) || err != nil && handedOver(ctx) && errors.Is(err, context.Canceled) {
+	if shouldHandOver(ctx, err) {
 		// Before an order was recorded nothing was bought, so the resume starts from scratch.
 		if _, rerr := r.DB.Exec(fctx, `UPDATE devbox_instances SET create_lease_until = now(),
 			step = CASE WHEN provider_order_id = '' AND provider_instance_id = '' THEN '' ELSE step END
@@ -170,12 +177,6 @@ func (r *Reconciler) create(base context.Context, inst Instance, job createJob) 
 		return Instance{}, err
 	}
 	if err != nil {
-		var refused *OrderRefusedError
-		if errors.As(err, &refused) {
-			if rerr := r.recordRefusal(fctx, inst, refused); rerr != nil {
-				log.Printf("devbox: recording the refused order of %s: %v", inst.HostName, rerr)
-			}
-		}
 		if ferr := r.failProvision(fctx, inst, job.token, err); ferr != nil {
 			return Instance{}, fmt.Errorf("%w (recording the failure: %v)", err, ferr)
 		}
@@ -203,7 +204,7 @@ type createdRef struct {
 	keysInstalled bool
 }
 
-func (r *Reconciler) createWith(ctx context.Context, inst Instance, job createJob) (createdRef, error) {
+func (r *Reconciler) createWith(ctx context.Context, inst *Instance, job createJob) (createdRef, error) {
 	// every box of the account presents the same synthetic device to the providers
 	ids, err := r.DeviceIDs(ctx, inst.AccountID)
 	if err != nil {
@@ -241,14 +242,29 @@ func (r *Reconciler) createWith(ctx context.Context, inst Instance, job createJo
 
 // createAt asks prov to create the box req describes, recording its steps, its order and, once
 // delivered, its server on inst's row.
-func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst Instance, token string, req CreateReq) (InstanceRef, error) {
+func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst *Instance, token string, req CreateReq) (InstanceRef, error) {
 	req.OnStep = func(ctx context.Context, step, detail string) {
 		if err := r.recordStep(ctx, inst.ID, step, detail); err != nil && ctx.Err() == nil {
 			log.Printf("devbox: recording step %s of %s: %v", step, inst.HostName, err)
 		}
 	}
-	req.OnOrderPlaced = func(ctx context.Context, orderID string) error {
-		tag, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_order_id = $2 WHERE id = $1`, inst.ID, orderID)
+	var lastRefusal *OrderRefusedError
+	var notice *pushItem
+	req.OnOrderRefused = func(ctx context.Context, refused *OrderRefusedError) error {
+		lastRefusal = refused
+		fctx, cancel := freshCtx(ctx)
+		defer cancel()
+		var err error
+		notice, err = r.recordRefusal(fctx, *inst, refused)
+		return err
+	}
+	req.OnOrderPlaced = func(ctx context.Context, orderID string, ordered Spec) error {
+		notice = nil
+		inst.HourlyUSD, inst.MonthlyUSD = ordered.HourlyUSD, ordered.MonthlyUSD
+		accrued := AccruedCost(inst.CreatedAt, r.now(), ordered.HourlyUSD, ordered.MonthlyUSD)
+		tag, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_order_id = $2,
+			spec_json = $3, hourly_usd = $4, monthly_usd = $5, accrued_usd = $6 WHERE id = $1`,
+			inst.ID, orderID, ordered, ordered.HourlyUSD, ordered.MonthlyUSD, accrued)
 		if err == nil && tag.RowsAffected() != 1 {
 			err = fmt.Errorf("devbox %s has no row", inst.ID)
 		}
@@ -281,7 +297,18 @@ func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst Instance,
 			log.Printf("devbox: recording ssh host key of %s: %v", inst.HostName, err)
 		}
 	}
-	return prov.Create(ctx, req)
+	ref, err := prov.Create(ctx, req)
+	// Providers that only return a terminal refusal have not reported it via the callback.
+	var refused *OrderRefusedError
+	if errors.As(err, &refused) && refused != lastRefusal {
+		if rerr := req.OnOrderRefused(ctx, refused); rerr != nil {
+			log.Printf("devbox: recording the refused order of %s: %v", inst.HostName, rerr)
+		}
+	}
+	if notice != nil && err != nil {
+		r.sendPushes(ctx, []pushItem{*notice})
+	}
+	return ref, err
 }
 
 // resumeInterrupted claims every box whose Create was interrupted (its lease ran out or was

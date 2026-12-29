@@ -85,7 +85,7 @@ type RobotProvider struct {
 	// DefaultMaxHourlyLimitUSD, and never below MaxHourlyUSD.
 	MaxHourlyLimitUSD float64
 	EURUSD            float64 // USD per EUR for Robot's euro prices; default 1.20 (conservative)
-	RaceTolerance     float64 // a sold listing may be replaced by one up to this much dearer; default 0.10
+	RaceTolerance     float64 // a replacement may cost up to this much more than approved; default 0.10
 	TestOrders        bool    // send Robot's test=true: validate the order, buy nothing (ErrTestOrder)
 	// SharedAccount: the Robot account also holds servers that are not devboxes, so only servers
 	// named as this install names its boxes (IsHostName with HostNamePrefix) count as ours.
@@ -663,20 +663,26 @@ func (p *RobotProvider) approvedListing(ctx context.Context, req CreateReq) (lis
 	return l, ok && p.affordable(l, req), nil
 }
 
-// equivalents are the listings the race guard allows in place of the approved one, cheapest first.
-func (p *RobotProvider) equivalents(ctx context.Context, req CreateReq) ([]listing, error) {
+// pickEquivalent finds the cheapest untried listing the original approval allows.
+func (p *RobotProvider) pickEquivalent(ctx context.Context, req CreateReq, tried map[int]bool) (listing, bool, error) {
 	products, err := p.Robot.MarketProducts(ctx)
 	if err != nil {
-		return nil, err
+		return listing{}, false, err
 	}
 	var subs []listing
 	for _, pr := range products {
-		if l, ok := p.usable(pr); ok && !slices.Contains(req.Skip, strconv.Itoa(pr.ID)) && p.affordable(l, req) {
+		if tried[pr.ID] || slices.Contains(req.Skip, strconv.Itoa(pr.ID)) {
+			continue
+		}
+		if l, ok := p.usable(pr); ok && p.affordable(l, req) {
 			subs = append(subs, l)
 		}
 	}
+	if len(subs) == 0 {
+		return listing{}, false, nil
+	}
 	byPrice(subs)
-	return subs, nil
+	return subs[0], true, nil
 }
 
 // CheckListing reads the market as order would, and orders nothing.
@@ -684,17 +690,22 @@ func (p *RobotProvider) CheckListing(ctx context.Context, req CreateReq) error {
 	if _, ok, err := p.approvedListing(ctx, req); err != nil || ok {
 		return err
 	}
-	subs, err := p.equivalents(ctx, req)
-	if err == nil && len(subs) == 0 {
+	_, ok, err := p.pickEquivalent(ctx, req, nil)
+	if err == nil && !ok {
 		err = ErrSoldOut
 	}
 	return err
 }
 
-// order places the market order for the approved listing or, if it sold, the cheapest
-// equivalent the race guard allows. It returns the transaction and the listing bought.
+// Robot allows 20 market orders a day. Sold and refused listings share this limit on
+// replacements, whether or not we could try the approved listing itself.
+const maxOrderReplacements = 3
+
+// order tries the approved listing, then affordable equivalents only when Robot definitely
+// placed no order because the listing sold or was refused.
 func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (string, error)) (RobotTransaction, listing, error) {
 	tried := map[int]bool{}
+	var lastRefusal *OrderRefusedError
 	try := func(l listing) (RobotTransaction, bool, error) {
 		tried[l.product.ID] = true
 		keyFP, err := key()
@@ -712,7 +723,19 @@ func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (st
 				p.logf("devbox: auction listing %d gone at order time: %v", l.product.ID, err)
 				return RobotTransaction{}, false, nil
 			}
-			return RobotTransaction{}, false, orderError(l, err)
+			err = orderError(l, err)
+			refused, ok := err.(*OrderRefusedError)
+			if !ok {
+				return RobotTransaction{}, false, err
+			}
+			p.invalidateMarketCache()
+			lastRefusal = refused
+			if req.OnOrderRefused != nil {
+				if err := req.OnOrderRefused(ctx, refused); err != nil {
+					return RobotTransaction{}, false, fmt.Errorf("%w (recording the refusal: %v)", refused, err)
+				}
+			}
+			return RobotTransaction{}, false, nil
 		}
 		p.invalidateMarketCache()
 		return tx, true, nil
@@ -727,18 +750,20 @@ func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (st
 			return tx, l, err
 		}
 	}
-	subs, err := p.equivalents(ctx, req)
-	if err != nil {
-		return RobotTransaction{}, listing{}, err
-	}
-	subs = slices.DeleteFunc(subs, func(l listing) bool { return tried[l.product.ID] })
-	for i, l := range subs {
-		if i == 3 {
-			break // Robot allows 20 market orders a day; never burn them on a race
+	for range maxOrderReplacements {
+		l, ok, err := p.pickEquivalent(ctx, req, tried)
+		if err != nil {
+			return RobotTransaction{}, listing{}, err
+		}
+		if !ok {
+			break
 		}
 		if tx, ok, err := try(l); err != nil || ok {
 			return tx, l, err
 		}
+	}
+	if lastRefusal != nil {
+		return RobotTransaction{}, listing{}, fmt.Errorf("no equivalent could be ordered within the approved limits (listings tried: %d): %w", len(tried), lastRefusal)
 	}
 	return RobotTransaction{}, listing{}, ErrSoldOut
 }
@@ -1050,7 +1075,7 @@ func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef,
 
 	d, err := p.obtain(ctx, req, key)
 	if err != nil {
-		if handedOver(ctx) && !errors.Is(err, ErrHandover) && errors.Is(err, context.Canceled) {
+		if shouldHandOver(ctx, err) && !errors.Is(err, ErrHandover) {
 			err = fmt.Errorf("%w: %w", ErrHandover, err)
 		}
 		return InstanceRef{}, err
@@ -1117,7 +1142,9 @@ func (p *RobotProvider) obtain(ctx context.Context, req CreateReq, key func() (s
 		}
 		orderID = tx.ID
 		p.logf("devbox: ordered auction listing %d ($%.4f/h) for %s: %s", l.product.ID, l.hourly, req.HostName, orderID)
-		if err := p.orderPlaced(ctx, req, orderID); err != nil {
+		ordered := l.spec()
+		ordered.Limits = req.Spec.Limits
+		if err := p.orderPlaced(ctx, req, orderID, ordered); err != nil {
 			return delivered{}, err
 		}
 		req.step(ctx, StepRobotReady, fmt.Sprintf("ordered listing %d ($%.4f/h); waiting for Robot to deliver it", l.product.ID, l.hourly))
@@ -1134,14 +1161,14 @@ func (p *RobotProvider) obtain(ctx context.Context, req CreateReq, key func() (s
 
 // orderPlaced records a placed order through OnOrderPlaced, even while ctx is ending: an order
 // nobody recorded can be neither resumed nor cancelled.
-func (p *RobotProvider) orderPlaced(ctx context.Context, req CreateReq, orderID string) (err error) {
+func (p *RobotProvider) orderPlaced(ctx context.Context, req CreateReq, orderID string, ordered Spec) (err error) {
 	if req.OnOrderPlaced == nil {
 		return nil
 	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	for range 3 {
-		if err = req.OnOrderPlaced(rctx, orderID); err == nil {
+		if err = req.OnOrderPlaced(rctx, orderID, ordered); err == nil {
 			return nil
 		}
 		if sleepCtx(rctx, p.poll()/15) != nil {

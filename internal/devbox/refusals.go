@@ -38,9 +38,8 @@ func (e *OrderRefusedError) Error() string {
 
 var _ ListingChecker = (*RobotProvider)(nil)
 
-// recordRefusal keeps a refused order (devbox_listing_refusals). On the second and each later one in
-// a row it pauses the detector and tells the account where to look.
-func (r *Reconciler) recordRefusal(ctx context.Context, inst Instance, refused *OrderRefusedError) error {
+// recordRefusal keeps a refused order and returns the pause notice to send if no order goes through.
+func (r *Reconciler) recordRefusal(ctx context.Context, inst Instance, refused *OrderRefusedError) (*pushItem, error) {
 	now := r.now()
 	var paused *time.Time
 	if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
@@ -59,23 +58,26 @@ func (r *Reconciler) recordRefusal(ctx context.Context, inst Instance, refused *
 			truncate([]byte(refused.Message), 500), now, now.Add(listingCooldown), paused)
 		return err
 	}); err != nil {
-		return err
+		return nil, err
 	}
 	if paused != nil {
-		r.sendPushes(ctx, []pushItem{{accountID: inst.AccountID, msg: webpush.Message{
+		return &pushItem{accountID: inst.AccountID, msg: webpush.Message{
 			Title: "Hetzner refuses devbox orders",
 			Body: fmt.Sprintf("It refused several listings in a row, so the account needs something: look in Hetzner Robot (https://robot.hetzner.com). "+
 				"A long queue proposes no devbox for %d h.", int(paused.Sub(now).Hours())),
 			URL: "/hosts#devboxes",
 			Tag: fmt.Sprintf("devbox-refused-%d", now.Unix()),
-		}}})
+		}}, nil
 	}
-	return nil
+	return nil, nil
 }
 
-// orderedSince: an order went through at f's provider after the refusal f.
+// A replacement can succeed on the very box that saw the refusal, created before it.
+// Its first robot_ready step marks placement. Later resumes also report that step.
 const orderedSince = `EXISTS (SELECT 1 FROM devbox_instances o
-	WHERE o.provider = f.provider AND o.created_at > f.refused_at AND (o.provider_order_id <> '' OR o.provider_instance_id <> ''))`
+	WHERE o.provider = f.provider AND (o.provider_order_id <> '' OR o.provider_instance_id <> '')
+	AND (o.created_at > f.refused_at OR (SELECT min(e.at) FROM devbox_instance_events e
+		WHERE e.instance_id = o.id AND e.step = 'robot_ready') >= f.refused_at))`
 
 // refusedListings are the listings provider refused lately: not to be quoted or ordered.
 func refusedListings(ctx context.Context, q queryRunner, provider string, now time.Time) ([]string, error) {

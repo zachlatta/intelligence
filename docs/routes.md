@@ -33,7 +33,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   CPUs, `DEVBOXES_MAX_HOURLY_USD`, `DEVBOXES_LOCATIONS`) for this proposal: whole numbers above 0, a
   price above 0 and at most `DEVBOXES_MAX_HOURLY_USD_LIMIT` (default $1.00/h), known locations only
   (400 otherwise). What the quote used is `limits` in the answer and `spec_json->'limits'` on the
-  proposal, and approval's race guard holds a sold listing's substitute to it; a ceiling above the
+  proposal. Any replacement must meet those limits. A ceiling above the
   default raises the box's spend cap to cover its hard lifetime at the quoted price. 200
   `{"proposalId", "provider", "cpus", "ramGiB", "hourlyUsd", "estTotalUsd", ..., "limits",
   "matches", "closest"}`; when no listing matches, 200 with no proposal, `matches: []`, a `note`
@@ -116,7 +116,11 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   is still for sale: 409 if not, which closes the proposal, and 502 if the auction does not answer,
   which leaves it pending; neither orders or costs anything. It then records the box (`state:
   "provisioning"`) and answers at once; the order and install (usually 5 to 10 minutes on a Hetzner
-  auction box) run on the server, so closing the page does not cancel them. An auction box has 45
+  auction box) run on the server, so closing the page does not cancel them. If the listing sells or
+  Robot refuses it (412), the same approval covers up to three replacements in total, cheapest first,
+  within 10% above the quoted hourly rate and the spend cap through hard expiry. If none goes through,
+  confirmed failures cost nothing. An ambiguous order (5xx or lost response) stops all retries and
+  keeps the estimated cost pending a check in Robot. An auction box has 45
   minutes to become ready: Create waits up to 30 for Robot to deliver the server, which usually
   takes 3 to 7 but has taken over 15, and keeps the rest for the install, unlock and readiness
   checks. An order still undelivered then fails the box; if Robot delivers it later, the orphan

@@ -10,7 +10,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/devbox"
 )
 
-func newTestDetector(f *fixture, fake *devbox.FakeProvider, push *fakePush, now *time.Time) (*devbox.Reconciler, *devbox.Detector) {
+func newTestDetector(f *fixture, fake devbox.Provider, push *fakePush, now *time.Time) (*devbox.Reconciler, *devbox.Detector) {
 	rec := &devbox.Reconciler{
 		DB:        f.d.Owner,
 		Providers: map[string]devbox.Provider{fake.Name(): fake},

@@ -46,7 +46,7 @@ func TestAFailureBeforeAnOrderCostsNothing(t *testing.T) {
 		"sold":          {func(context.Context, devbox.CreateReq) error { return devbox.ErrSoldOut }, 0},
 		"anything else": {func(context.Context, devbox.CreateReq) error { return errors.New("no image is active") }, 0},
 		"after its order was placed": {func(ctx context.Context, req devbox.CreateReq) error {
-			if err := req.OnOrderPlaced(ctx, "B20261129-1"); err != nil {
+			if err := req.OnOrderPlaced(ctx, "B20261129-1", req.Spec); err != nil {
 				return err
 			}
 			return errors.New("not delivered")
@@ -366,41 +366,225 @@ func TestRobotCheckListing(t *testing.T) {
 	}
 }
 
-// Robot's 412 is an OrderRefusedError and stops the Create there: no other listing is tried, since
-// the account may be what is refused. Refused listings are neither quoted nor ordered.
+func (f *fakeRobot) orderIDs() (ids []string) {
+	for _, r := range f.requests() {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.Path, "/transaction") {
+			ids = append(ids, r.Form.Get("product_id"))
+		}
+	}
+	return ids
+}
+
+func (f *fixture) checkRefusals(want ...string) {
+	f.t.Helper()
+	var got []string
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT array_agg(product_id ORDER BY id)
+		FROM devbox_listing_refusals WHERE account_id = $1 AND provider = 'hetzner_auction'
+		AND code = 'PRECONDITION_FAILED' AND retry_after = refused_at + interval '24 hours'`, f.accountID).Scan(&got); err != nil {
+		f.t.Fatal(err)
+	}
+	if !slices.Equal(got, want) {
+		f.t.Errorf("refusals = %v, want %v", got, want)
+	}
+}
+
+func auctionListings(prices ...float64) (list []product) {
+	for i, price := range prices {
+		list = append(list, nvme(900001+i, "Intel Core i7-8700", 64, price, "FSN1-DC14", 13000))
+	}
+	return list
+}
+
 func TestRobotOrderRefusedWith412(t *testing.T) {
 	t.Parallel()
-	box := newFakeBox(t)
-	robot := newFakeRobot(t, box, nvme(900001, "Intel Core i7-8700", 64, 0.18, "FSN1-DC14", 13000),
-		nvme(900002, "Intel Core i7-8700", 64, 0.19, "FSN1-DC14", 13000))
-	robot.orderErr = map[int]int{900001: http.StatusPreconditionFailed}
-	p := newRobotProvider(t, robot, box)
-	req := devbox.CreateReq{HostName: "example-devbox-1", Spec: approved(t, p), HardExpiresAt: testNow.Add(8 * time.Hour)}
-	_, err := p.Create(context.Background(), req)
-	var refused *devbox.OrderRefusedError
-	if !errors.As(err, &refused) || refused.ProductID != "900001" || refused.Code != "PRECONDITION_FAILED" || errors.Is(err, devbox.ErrMaybeOrdered) {
-		t.Fatalf("Create = %v, want an OrderRefusedError", err)
-	}
-	orders := func() (ids []string) {
-		for _, r := range robot.requests() {
-			if r.Method == http.MethodPost && strings.HasSuffix(r.Path, "/transaction") {
-				ids = append(ids, r.Form.Get("product_id"))
+	for _, n := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d refused", n), func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			ctx := context.Background()
+			now := testNow
+			box := newFakeBox(t)
+			robot := newFakeRobot(t, box, auctionListings(0.18, 0.19, 0.19, 0.19)...)
+			robot.orderErr = map[int]int{900001: 412}
+			if n == 2 {
+				robot.orderErr[900002] = 412
 			}
-		}
-		return ids
+			p := newRobotProvider(t, robot, box)
+			push := &fakePush{}
+			_, det := newTestDetector(f, p, push, &now)
+			prop, err := det.Propose(ctx, f.accountID, "owner", "a test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			inst, err := det.ApproveProposal(ctx, f.accountID, prop.ID, "owner", devbox.ApprovalOpts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			det.Wait()
+			ids := []string{"900001", "900002", "900003", "900004"}
+			if got := robot.orderIDs(); !slices.Equal(got, ids[:n+1]) {
+				t.Errorf("orders = %v, want %v", got, ids[:n+1])
+			}
+			f.checkRefusals(ids[:n]...)
+			if b := f.box(inst.ID); b.state != "bootstrapping" || b.step != devbox.StepConnect ||
+				b.orderID == "" || b.serverID == "" || box.unlocks != 1 || robot.keyCount() != 0 {
+				t.Fatalf("expected the replacement installed and unlocked, got %+v", b)
+			}
+			var spec devbox.Spec
+			var hourly, monthly, accrued float64
+			if err := f.d.Owner.QueryRow(ctx, `SELECT i.spec_json, i.hourly_usd, i.monthly_usd, i.accrued_usd
+				FROM devbox_instances i JOIN devbox_proposals p ON p.id = i.proposal_id AND p.devbox_id = i.id
+				WHERE i.id = $1 AND p.id = $2 AND p.status = 'approved' AND p.spec_json->>'productId' = '900001'`,
+				inst.ID, prop.ID).Scan(&spec, &hourly, &monthly, &accrued); err != nil {
+				t.Fatal(err)
+			}
+			if spec.ProductID != ids[n] || spec.Limits == nil || spec.HourlyUSD != hourly || spec.MonthlyUSD != monthly ||
+				hourly != usd(0.19) || monthly != usd(0.19*730) || accrued != hourly {
+				t.Errorf("ordered spec = %+v, hourly %v, monthly %v, accrued %v", spec, hourly, monthly, accrued)
+			}
+			// A successful order ends any pause, but its refused listings stay on cooldown.
+			for _, sent := range push.records() {
+				if sent.Msg.Title == "Hetzner refuses devbox orders" {
+					t.Error("warned about a pause despite a successful replacement")
+				}
+			}
+			f.exec(`UPDATE devbox_instances SET state = 'deleted'`)
+			now = now.Add(time.Minute)
+			f.queueForBox(now.Add(-15 * time.Minute))
+			if props, err := det.Detect(ctx); err != nil || len(props) != 1 || props[0].Spec.ProductID != ids[n+1] {
+				t.Errorf("next proposals = %v, %v, want listing %s", props, err, ids[n+1])
+			}
+		})
 	}
-	if got := orders(); !slices.Equal(got, []string{"900001"}) || robot.keyCount() != 0 {
-		t.Errorf("orders = %v, %d keys left", got, robot.keyCount())
+}
+
+func TestRobotOrderFailures(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		statuses []int
+		refused  []string
+		maybe    bool
+	}{
+		{"all refused", []int{412, 412, 412, 412}, []string{"900001", "900002", "900003", "900004"}, false},
+		{"mixed", []int{409, 412, 412, 404}, []string{"900002", "900003"}, false},
+		{"refused then ambiguous", []int{412, 503}, []string{"900001"}, true},
+		{"ambiguous", []int{500}, nil, true},
+		{"refused then throttled", []int{412, 429}, []string{"900001"}, false},
+		{"unauthorized", []int{401}, nil, false},
+		{"forbidden", []int{403}, nil, false},
+		{"other bad request", []int{400}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			ctx := context.Background()
+			now := testNow
+			box := newFakeBox(t)
+			// A fifth eligible listing would succeed if the shared replacement cap were exceeded.
+			robot := newFakeRobot(t, box, auctionListings(0.18, 0.19, 0.19, 0.19, 0.19)...)
+			robot.orderErr = make(map[int]int)
+			for i, status := range tc.statuses {
+				robot.orderErr[900001+i] = status
+			}
+			p := newRobotProvider(t, robot, box)
+			rec, _ := newTestDetector(f, p, &fakePush{}, &now)
+			_, err := rec.Provision(ctx, f.accountID, "devbox-test", approved(t, p), devbox.ProvisionOpts{})
+			if err == nil || errors.Is(err, devbox.ErrMaybeOrdered) != tc.maybe {
+				t.Fatalf("Provision = %v, want failure, maybe ordered = %v", err, tc.maybe)
+			}
+			want := []string{"900001", "900002", "900003", "900004"}[:len(tc.statuses)]
+			if got := robot.orderIDs(); !slices.Equal(got, want) || robot.keyCount() != 0 {
+				t.Errorf("orders = %v, want %v, keys left = %d", got, want, robot.keyCount())
+			}
+			f.checkRefusals(tc.refused...)
+			var orderID string
+			if err := f.d.Owner.QueryRow(ctx, `SELECT provider_order_id FROM devbox_instances`).Scan(&orderID); err != nil {
+				t.Fatal(err)
+			}
+			state, accrued, last := f.failedBox()
+			if state != "failed" || orderID != "" || last != err.Error() || last == "" {
+				t.Errorf("state %s, order %q, last_error %q, err %v", state, orderID, last, err)
+			}
+			if len(tc.statuses) == 4 && !strings.Contains(last, "PRECONDITION_FAILED") {
+				t.Errorf("missing refusal reason in %q", last)
+			}
+			if len(tc.statuses) < 4 {
+				var re *devbox.RobotError
+				if !errors.As(err, &re) || re.Status != tc.statuses[len(tc.statuses)-1] {
+					t.Errorf("lost the final order error: %v", err)
+				}
+			}
+			if tc.maybe && accrued != usd(0.18) || !tc.maybe && accrued != 0 {
+				t.Errorf("accrued_usd = %v, maybe ordered = %v", accrued, tc.maybe)
+			}
+		})
 	}
-	if s, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, Skip: []string{"900001"}}); err != nil || s.ProductID != "900002" {
-		t.Errorf("quote skipping the refused listing = %+v, %v", s, err)
+}
+
+func TestRobotReplacementsWhenApprovedListingOnCooldown(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, auctionListings(0.18, 0.19, 0.19, 0.19, 0.19)...)
+	robot.orderErr = map[int]int{900002: 412, 900003: 409, 900004: 412}
+	p := newRobotProvider(t, robot, box)
+	req := devbox.CreateReq{HostName: "devbox-test", Spec: approved(t, p), Skip: []string{"900001"}}
+	_, err := p.Create(context.Background(), req)
+	if got := robot.orderIDs(); err == nil || !slices.Equal(got, []string{"900002", "900003", "900004"}) {
+		t.Errorf("orders = %v, err = %v, want only three replacements", got, err)
 	}
-	req.Skip = []string{"900001"} // refused since it was proposed: the equivalent is bought
-	if _, err := p.Create(context.Background(), req); err != nil {
-		t.Fatal(err)
+}
+
+// Even if shutdown coincides with a lost answer, handing the order to the next process
+// to start again from scratch could buy two servers.
+func TestAmbiguousOrderDuringShutdownFailsClosed(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	now := testNow
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fake := devbox.NewFakeProvider(devbox.ProviderHetznerAuction)
+	fake.SetCreateHook(func(ctx context.Context, req devbox.CreateReq) error {
+		req.OnStep(ctx, devbox.StepOrder, "ordering")
+		cancel()
+		<-ctx.Done()
+		return fmt.Errorf("%w: %w", devbox.ErrMaybeOrdered, ctx.Err())
+	})
+	rec, _ := newTestDetector(f, fake, &fakePush{}, &now)
+	_, err := rec.Provision(ctx, f.accountID, "devbox-test", fake.DefaultSpec, devbox.ProvisionOpts{})
+	if state, accrued, _ := f.failedBox(); !errors.Is(err, devbox.ErrMaybeOrdered) || state != "failed" || accrued == 0 {
+		t.Errorf("state %s, accrued_usd %v, err %v", state, accrued, err)
 	}
-	if got := orders(); !slices.Equal(got, []string{"900001", "900002"}) {
-		t.Errorf("orders = %v, want the refused listing once", got)
+}
+
+func TestRobotRefusalKeepsApprovalLimits(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		price, cap float64
+	}{
+		{"over ten percent", 0.21, 2.50},
+		{"over spend cap", 0.19, 1.90},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			now := testNow
+			box := newFakeBox(t)
+			robot := newFakeRobot(t, box, auctionListings(0.18, tc.price)...)
+			robot.orderErr = map[int]int{900001: 412}
+			p := newRobotProvider(t, robot, box)
+			rec, _ := newTestDetector(f, p, &fakePush{}, &now)
+			_, err := rec.Provision(context.Background(), f.accountID, "devbox-test", approved(t, p), devbox.ProvisionOpts{SpendCapUSD: tc.cap})
+			var refused *devbox.OrderRefusedError
+			if !errors.As(err, &refused) || refused.ProductID != "900001" || orders(robot) != 1 {
+				t.Fatalf("Provision = %v, orders = %v", err, robot.orderIDs())
+			}
+			f.checkRefusals("900001")
+			if state, accrued, last := f.failedBox(); state != "failed" || accrued != 0 || !strings.Contains(last, "PRECONDITION_FAILED") {
+				t.Errorf("state %s, accrued_usd %v, last_error %q", state, accrued, last)
+			}
+		})
 	}
 }
 

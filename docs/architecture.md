@@ -617,9 +617,11 @@ The hierarchy is hosts > workspaces > agents:
   `workflow_runs.burst_barred` (`scheduled`, `returned` from a box for a missing login, `landing`: it left
   one to land, or `scheduled_landing`: the first and the last) and `burst_accepted_at` (a person
   chose the box, warned) are what it remembers of a run (Burst devboxes and logins, below).
-- `devbox_listing_refusals`: the devbox orders Hetzner refused (Robot's 412), with its message, until
-  when the listing is left alone (`retry_after`) and, from the second in a row, until when a long
-  queue proposes no devbox (`orders_paused_until`). `deploy/devbox/README.md` has the rules.
+- `devbox_listing_refusals` records every listing Hetzner refused (Robot's 412) and its message.
+  Quotes and orders skip each for 24 hours (`retry_after`), even if a replacement succeeds.
+  From the second refusal in a row, a long queue proposes no devbox until `orders_paused_until`
+  or a successful order. The proposal keeps its original quote. The instance's `spec_json` and
+  rates reflect the listing bought.
 - `host_provider_refusals`: providers a host's Paseo daemon refused to start (`Provider 'x' is
   disabled`), which the workflow queue does not place or start runs needing there while the
   refusal stands (Host auto, below).

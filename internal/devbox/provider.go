@@ -124,7 +124,7 @@ type CreateReq struct {
 	Pool          string // target V2 container pool when Runtime is container or both
 	Spec          Spec
 	HardExpiresAt time.Time
-	// SpendCapUSD is the box's spend cap: a provider that substitutes a sold listing never picks
+	// SpendCapUSD is the box's spend cap: a provider that substitutes a listing never picks
 	// one whose price up to HardExpiresAt would exceed it. 0: no cap check.
 	SpendCapUSD float64
 	// Skip are listings never to order (QuoteRequest.Skip).
@@ -133,9 +133,11 @@ type CreateReq struct {
 	// with the order or server it names, and never place another order. The LUKS passphrase died with
 	// the process, so a server that was already installed is installed again.
 	Resume Resume
-	// OnOrderPlaced, if set, is called as soon as the provider has taken the order, before the wait
-	// for its delivery, so an interrupted Create can be resumed and a late delivery recognized.
-	OnOrderPlaced func(ctx context.Context, orderID string) error
+	// OnOrderRefused records each refusal before trying another listing. An error stops Create.
+	OnOrderRefused func(ctx context.Context, refused *OrderRefusedError) error
+	// OnOrderPlaced records the order and the listing actually bought before waiting for delivery,
+	// so an interrupted Create can be resumed and a late delivery recognized.
+	OnOrderPlaced func(ctx context.Context, orderID string, ordered Spec) error
 	// OnOrdered, if set, is called once the provider knows the server's id and address, before
 	// it installs anything (minutes, for a Robot box), so the caller can record it and the orphan
 	// sweep never mistakes the box for a leak. An error stops Create, which then cancels the server.
