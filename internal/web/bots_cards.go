@@ -591,12 +591,21 @@ func (a *app) hydrateReviewTarget(r *http.Request, accountID int64, targetKind, 
 		b, _ := json.Marshal(res)
 		return b, true, nil
 	case "signoff":
+		var shown struct {
+			AskEventID int64  `json:"askEventId"`
+			Kind       string `json:"kind"`
+		}
+		_ = json.Unmarshal(stored, &shown)
 		res, err := a.mcpShowSignoff(r, accountID, targetID)
 		if err != nil && !isMissingTarget(err) && !errors.Is(err, workflow.ErrNotFound) {
 			return nil, false, err
 		}
-		if err != nil {
-			// If the run moved past its sign-off step, check ownership and return a non-actionable
+		// A card stays with the question it was shown for: it never turns into a later one's, nor a
+		// question's into a sign-off's or the other way round.
+		other := err == nil && shown.AskEventID > 0 && res["askEventId"] != shown.AskEventID &&
+			(shown.Kind == workflow.SignoffQuestion || res["kind"] == workflow.SignoffQuestion)
+		if err != nil || other {
+			// If the run moved past its ask, check ownership and return a non-actionable
 			// review link without an embedURL so the card still renders cleanly.
 			var status string
 			qerr := a.cfg.DB.QueryRow(r.Context(), `SELECT status FROM workflow_runs WHERE account_id = $1 AND id = $2::uuid`, accountID, targetID).Scan(&status)
@@ -605,10 +614,6 @@ func (a *app) hydrateReviewTarget(r *http.Request, accountID int64, targetKind, 
 			}
 			// The ask the card was shown for, so it says how that one ended (0: the card reads the
 			// run's newest ask).
-			var shown struct {
-				AskEventID int64 `json:"askEventId"`
-			}
-			_ = json.Unmarshal(stored, &shown)
 			b, _ := json.Marshal(map[string]any{
 				"id":            targetID,
 				"status":        status,

@@ -290,12 +290,24 @@ func (a *app) addRunDependencies(v viewer) http.HandlerFunc {
 	}
 }
 
-// replyToRun: POST /api/workflow-runs/{id}/reply {"text", "approve"?, "askEventId"?, "hold"?}: Zach's answer to the note
-// the run waits on. hold goes with approve: "land after run <id> lands" or "land after run <id>'s watch ends".
+// replyToRun: POST /api/workflow-runs/{id}/reply {"text", "approve"?, "askEventId"?, "hold"?}, or {"choice", "askEventId"}
+// for one of the ask's choices: Zach's answer to the note the run waits on. hold goes with approve: "land after run <id> lands" or "land after run <id>'s watch ends".
 func (a *app) replyToRun(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req replyToRunRequest
 		if !decodeJSON(w, r, &req) {
+			return
+		}
+		if req.Choice != "" {
+			if req.Text != "" || req.Approve || req.Hold != "" {
+				http.Error(w, "a choice is the whole reply: send only choice and askEventId", http.StatusBadRequest)
+				return
+			}
+			if err := a.wf.ReplyChoiceFromBrowser(r.Context(), v.acct.ID, r.PathValue("id"), req.Choice, req.AskEventID); err != nil {
+				workflowError(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		if err := a.wf.ReplyFromBrowserForAsk(workflow.WithSignoffHold(r.Context(), req.Hold), v.acct.ID, r.PathValue("id"), req.Text, req.Approve, req.AskEventID); err != nil {

@@ -102,19 +102,19 @@ func AssertNoLeak(t *testing.T, d dbtest.DB, runID string, extra map[string]stri
 		"workflow_run_secrets":        `SELECT count(*) FROM workflow_run_secrets s WHERE (s.id, s.name, s.purpose, s.username, s.status, s.stored_by, s.purge_reason)::text LIKE '%' || $1 || '%' OR position(convert_to($1, 'UTF8') IN coalesce(s.ciphertext, '')) > 0`,
 		"workflow_run_secret_fetches": `SELECT count(*) FROM workflow_run_secret_fetches f WHERE f::text LIKE '%' || $1 || '%'`,
 	}
-	for _, needle := range needles {
+	for _, needle := range needles { // never printed: a failure's log is kept longer than the test
 		for table, q := range checks {
 			var n int
 			if err := d.Owner.QueryRow(ctx, q, needle).Scan(&n); err != nil {
 				t.Fatalf("%s: %v", table, err)
 			}
 			if n > 0 {
-				t.Errorf("secret %q leaked into %s", needle, table)
+				t.Errorf("a secret leaked into %s", table)
 			}
 		}
 		for where, text := range extra {
 			if strings.Contains(text, needle) {
-				t.Errorf("secret %q leaked into %s", needle, where)
+				t.Errorf("a secret leaked into %s", where)
 			}
 		}
 	}

@@ -101,6 +101,9 @@ type replyToRunRequest struct {
 	Text       string `json:"text"`
 	Approve    bool   `json:"approve,omitempty"`
 	AskEventID int64  `json:"askEventId,omitempty"`
+	// Choice is the key of one of ask AskEventID's choices, whose text is then the reply. It goes
+	// with AskEventID alone.
+	Choice string `json:"choice,omitempty"`
 	// Hold has the approved run land after another one: "land after run <id> lands" or
 	// "land after run <id>'s watch ends". Only with approve.
 	Hold string `json:"hold,omitempty"`

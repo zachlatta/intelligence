@@ -24,6 +24,10 @@ import (
 //   - SignoffParked: a V2 run parked for its sign-off (parked_signoff), which only an explicit
 //     approval moves past too.
 //
+// The same panel shows a run's question (SignoffQuestion): an ask at any other step, or one made
+// ahead. A question is answered, never approved, and only from the owner's live browser session in
+// Bots. Which of the two an ask is depends on the ask alone (isSignoffAsk), not on where the run is.
+//
 // An inline decision is bound to the exact ask it was shown: the ask's event id
 // (workflow_run_events.id), so a re-ask, even with the same words, is a new ask and a panel showing
 // the old one decides nothing. Approving and replying stay two separate actions: Approve sign-off
@@ -37,6 +41,7 @@ const (
 	SignoffOrdinary = "ordinary"
 	SignoffRequired = "required"
 	SignoffParked   = "parked"
+	SignoffQuestion = "question"
 )
 
 // Inline sign-off actions.
@@ -60,8 +65,8 @@ var ErrSignoffSecretsElsewhere = errors.New("this run waits on secrets of anothe
 // ErrSecretInText is a secret's value repeated in the text sent with it.
 var ErrSecretInText = errors.New("a secret value is also in the note")
 
-// ErrNotSignoff is a run that is not on a sign-off step.
-var ErrNotSignoff = errors.New("this run is not on a sign-off step")
+// ErrNotSignoff is a run that is not on a sign-off step and waits on no question.
+var ErrNotSignoff = errors.New("this run is not on a sign-off step and waits on no question")
 
 // SignoffReview is what the V2 sign-off policy found: its decision and reasons, and the files.
 type SignoffReview struct {
@@ -81,13 +86,13 @@ type SignoffSecret struct {
 	Inferred                    bool
 }
 
-// SignoffAsk is a run on a sign-off step and the ask it waits on, if it waits.
+// SignoffAsk is a run on a sign-off step, or with a question, and the ask it waits on, if it waits.
 type SignoffAsk struct {
 	RunID, Title, Workflow, Host, Repo string
 	Status                             string
 	Step                               int
 	StepTitle, StepInstructions        string
-	Kind                               string // SignoffOrdinary, SignoffRequired or SignoffParked
+	Kind                               string // SignoffOrdinary, SignoffRequired, SignoffParked or SignoffQuestion
 	Runtime                            string
 	AskEventID                         int64  // the ask on this visit to the step; 0 when it has not asked
 	Note                               string // what it asks
@@ -98,6 +103,9 @@ type SignoffAsk struct {
 	Secrets                            []SignoffSecret
 	SecretsElsewhere                   bool // it also waits on secrets of another ask: decide on its page
 	Review                             *SignoffReview
+	Choices                            []Choice // the answers a question offers as buttons
+	BlockedBy, BlockedMeaning          string   // why a question is the owner's alone to answer, "" when it is not
+	OnItsPage                          bool     // a question that asks for a login or secret, also only in its words, on a burst devbox: answered on the run's page only
 }
 
 // Version is what an inline decision names: the ask it was shown.
@@ -109,7 +117,7 @@ func (s SignoffAsk) Version() string {
 }
 
 // Decidable says whether the inline panel may decide the ask.
-func (s SignoffAsk) Decidable() bool { return s.Waiting && !s.SecretsElsewhere }
+func (s SignoffAsk) Decidable() bool { return s.Waiting && !s.SecretsElsewhere && !s.OnItsPage }
 
 // HasExplicitSecrets reports whether s has any explicitly requested secret slot (as opposed to
 // only a heuristically inferred optional Credential slot).
@@ -163,14 +171,55 @@ func currentSignoffAsk(ctx context.Context, q pgx.Tx, r run) (int64, string, tim
 	return id, text, at, err
 }
 
-// signoffAskTx reads r on its sign-off step and the ask it waits on. With bound set (an ask event
-// id, as a signed link names it) it shows that ask only: when the run no longer waits on it (it was
+// isSignoffAsk says whether an ask made at step, for later step toStep if not nil, asks for d's
+// sign-off. Any other ask is a question.
+func isSignoffAsk(d Definition, step int, toStep *int) bool {
+	return toStep == nil && step >= 0 && step < len(d.Steps) && d.Steps[step].Kind == KindSignoff
+}
+
+// question is an ask that is not a sign-off's.
+type question struct {
+	ID      int64
+	Text    string
+	At      time.Time
+	Choices []Choice
+}
+
+// openQuestion is the question r waits on, or the one it asked ahead that is still open; the zero
+// question when there is none. It is always the run's latest ask, which is the one a reply answers.
+func openQuestion(ctx context.Context, q pgx.Tx, r run) (question, error) {
+	if r.Status != Waiting {
+		if !AheadAnswerable(r.Status) {
+			return question{}, nil
+		}
+		if ahead, err := openAheadAsk(ctx, q, r.ID); err != nil || !ahead.Open {
+			return question{}, err
+		}
+	}
+	var out question
+	var step int
+	var toStep *int
+	var choices []byte
+	err := q.QueryRow(ctx, `SELECT id, step, to_step, text, at, choices FROM workflow_run_events
+		WHERE run_id = $1 AND kind = 'ask' ORDER BY id DESC LIMIT 1`, r.ID).Scan(&out.ID, &step, &toStep, &out.Text, &out.At, &choices)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return question{}, nil
+	}
+	if err != nil {
+		return question{}, err
+	}
+	if isSignoffAsk(r.Def, step, toStep) {
+		return question{}, nil
+	}
+	out.Choices, err = readChoices(choices)
+	return out, err
+}
+
+// signoffAskTx reads r on its sign-off step and the ask it waits on, or else its question. With
+// bound set (an ask event id, as a signed link names it) it shows that ask only: when the run no longer waits on it (it was
 // answered, the run moved or asked again) it says so, with that ask's own words, and shows nothing
 // that came after it (the later ask, its secrets or a later review).
 func (e *Engine) signoffAskTx(ctx context.Context, tx pgx.Tx, r run, bound int64) (SignoffAsk, error) {
-	if !onSignoffStep(r) && bound == 0 {
-		return SignoffAsk{}, ErrNotSignoff
-	}
 	s := SignoffAsk{RunID: r.ID, Title: r.Title, Workflow: r.Name, Host: r.Host, Repo: r.Repo, Status: r.Status, Step: r.Step, Runtime: r.Runtime}
 	if strings.TrimSpace(r.TaskSummary) != "" {
 		s.Title = r.TaskSummary
@@ -184,28 +233,55 @@ func (e *Engine) signoffAskTx(ctx context.Context, tx pgx.Tx, r run, bound int64
 			return SignoffAsk{}, err
 		}
 	}
+	var asks question
+	if current == 0 {
+		if asks, err = openQuestion(ctx, tx, r); err != nil {
+			return SignoffAsk{}, err
+		}
+		if asks.ID != 0 {
+			current, text, at = asks.ID, asks.Text, asks.At
+		} else if !onSignoffStep(r) && bound == 0 {
+			return SignoffAsk{}, ErrNotSignoff
+		}
+	}
 	if bound != 0 && bound != current {
 		// The ask the link was signed for, as it was asked: its step, words and time, and no more.
 		var step int
-		err := tx.QueryRow(ctx, `SELECT step, text, at FROM workflow_run_events WHERE id = $1 AND run_id = $2 AND kind = 'ask'`,
-			bound, r.ID).Scan(&step, &s.Note, &s.AskedAt)
+		var toStep *int
+		err := tx.QueryRow(ctx, `SELECT step, to_step, text, at FROM workflow_run_events WHERE id = $1 AND run_id = $2 AND kind = 'ask'`,
+			bound, r.ID).Scan(&step, &toStep, &s.Note, &s.AskedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return SignoffAsk{}, ErrNotFound
 		}
 		if err != nil {
 			return SignoffAsk{}, err
 		}
-		if step < 0 || step >= len(r.Def.Steps) || r.Def.Steps[step].Kind != KindSignoff {
+		if step < 0 || step >= len(r.Def.Steps) {
 			return SignoffAsk{}, ErrNotFound
 		}
-		s.Step, s.StepTitle, s.Kind, s.AskEventID = step, r.Def.Steps[step].Title, signoffKindAt(r, step), bound
+		s.Step, s.StepTitle, s.Kind, s.AskEventID = step, r.Def.Steps[step].Title, SignoffQuestion, bound
+		if isSignoffAsk(r.Def, step, toStep) {
+			s.Kind = signoffKindAt(r, step)
+		}
 		s.Status, s.Replaced = "", true
 		return s, nil
 	}
+	if r.Step < 0 || r.Step >= len(r.Def.Steps) {
+		return SignoffAsk{}, ErrNotSignoff
+	}
 	st := r.Def.Steps[r.Step]
-	s.StepTitle, s.StepInstructions, s.Kind = st.Title, st.Instructions, signoffKind(r)
+	s.StepTitle, s.StepInstructions = st.Title, st.Instructions
 	s.AskEventID, s.Note, s.AskedAt = current, text, at
-	s.Waiting = s.AskEventID != 0 && (r.Status == Waiting || r.Status == ParkedSignoff)
+	if asks.ID != 0 {
+		s.Kind, s.Waiting, s.Choices = SignoffQuestion, true, asks.Choices
+		if s.BlockedBy, err = ownerOnlyAsk(ctx, tx, r); err != nil {
+			return SignoffAsk{}, err
+		}
+		s.BlockedMeaning = blockedByMeaning[s.BlockedBy]
+	} else {
+		s.Kind = signoffKind(r)
+		s.Waiting = s.AskEventID != 0 && (r.Status == Waiting || r.Status == ParkedSignoff)
+	}
 	if s.Waiting && strings.TrimSpace(s.Note) == "" {
 		var note string
 		if err := tx.QueryRow(ctx, `SELECT note FROM workflow_runs WHERE id = $1`, r.ID).Scan(&note); err != nil {
@@ -219,7 +295,12 @@ func (e *Engine) signoffAskTx(ctx context.Context, tx pgx.Tx, r run, bound int64
 	if s.Secrets, s.SecretsElsewhere, err = signoffSecretsTx(ctx, tx, r.ID, s.AskEventID); err != nil {
 		return SignoffAsk{}, err
 	}
-	if r.Runtime == RuntimeContainer {
+	if s.Kind == SignoffQuestion && (s.BlockedBy == "credential" || len(s.Secrets) > 0 || len(s.PendingSecrets) > 0) {
+		if s.OnItsPage, err = IsDevbox(ctx, tx, r.Host); err != nil {
+			return SignoffAsk{}, err
+		}
+	}
+	if r.Runtime == RuntimeContainer && s.Kind != SignoffQuestion {
 		var decision string
 		var reasons, files []byte
 		var truncated bool
@@ -258,7 +339,8 @@ func signoffKindAt(r run, step int) string {
 // SignoffAskOf reads account's run runID on its sign-off step and the ask it waits on (bound 0), or
 // the ask bound (an ask event id a signed link names) as signoffAskTx shows it. It reads one
 // consistent snapshot (repeatable read) without locking (for showing; a decision reads it again
-// under the run's lock). ErrNotSignoff when the run is not on a sign-off step and nothing is bound.
+// under the run's lock). ErrNotSignoff when the run is not on a sign-off step, waits on no question
+// and nothing is bound.
 func (e *Engine) SignoffAskOf(ctx context.Context, account int64, runID string, bound int64) (SignoffAsk, error) {
 	if !uuidRe.MatchString(runID) || bound < 0 {
 		return SignoffAsk{}, ErrNotFound
@@ -284,12 +366,14 @@ var ErrInlineLocked = errors.New("too many wrong passwords in inline panels; wai
 
 // SignoffDecision is what the owner decided in the inline panel: Action approve (Approve sign-off,
 // with an optional note) or reply (never an approval), and the ask's secrets: a value for every one,
-// or WithoutSecrets, which dismisses them.
+// or WithoutSecrets, which dismisses them. Choice is the key of one of a question's choices, whose
+// text is then the reply: it takes no Text and no secrets.
 type SignoffDecision struct {
 	Version        string // the SignoffAsk.Version the panel showed
 	Action, Text   string
 	Secrets        []SecretSubmission // the slots filled in
 	WithoutSecrets bool
+	Choice         string
 }
 
 // MaxSignoffSecrets bounds the password comparisons for one sign-off form.
@@ -309,7 +393,10 @@ func (e *Engine) DecideSignoffInline(ctx context.Context, account int64, actor, 
 		return ErrNotFound
 	}
 	text := strings.TrimSpace(d.Text)
-	if action == SignoffInlineReply && text == "" && len(d.Secrets) == 0 {
+	if d.Choice != "" && (action != SignoffInlineReply || text != "" || len(d.Secrets) > 0 || d.WithoutSecrets) {
+		return bad("a choice is the whole reply: send nothing else with it")
+	}
+	if action == SignoffInlineReply && text == "" && len(d.Secrets) == 0 && d.Choice == "" {
 		return bad("write a reply, or approve the sign-off")
 	}
 	for _, sec := range d.Secrets {
@@ -347,7 +434,24 @@ func (e *Engine) DecideSignoffInline(ctx context.Context, account int64, actor, 
 		if s.SecretsElsewhere {
 			return ErrSignoffSecretsElsewhere
 		}
-		if err := e.answerSignoffTx(withTagAskShown(ctx, s.AskEventID), tx, account, actor, runID, s, d, text); err != nil {
+		ctx = withTagAskShown(ctx, s.AskEventID)
+		if s.Kind == SignoffQuestion {
+			switch {
+			case !lockedSince.IsZero():
+				return forbidden("a question is answered in a signed-in Intelligence browser session")
+			case action != SignoffInlineReply:
+				return bad("a question is answered, not approved")
+			case s.OnItsPage:
+				return conflict("answer this question on the run's page")
+			}
+			ctx = withExpectedAskEventID(ctx, s.AskEventID)
+		}
+		if d.Choice != "" {
+			if text, err = choiceText(s.Choices, d.Choice); err != nil {
+				return err
+			}
+		}
+		if err := e.answerSignoffTx(ctx, tx, account, actor, runID, s, d, text); err != nil {
 			return err
 		}
 		outcome := map[string]string{SignoffInlineApprove: "approved", SignoffInlineReply: "replied"}[action]
@@ -400,9 +504,9 @@ func (e *Engine) answerSignoffTx(ctx context.Context, tx pgx.Tx, account int64, 
 	return e.submitSecretsTx(ctx, tx, account, actor, runID, byID, text, approve)
 }
 
-// RecordSignoffInlineAttempt records one decision tried and refused in the inline sign-off panel
-// (bad_password, locked or refused, with why), for ask askEventID (0 when unknown). A decision
-// made is recorded by DecideSignoffInline, in its own transaction.
+// RecordSignoffInlineAttempt records one decision on a sign-off, or answer to a question, tried and
+// refused in the inline panel (bad_password, locked or refused, with why), for ask askEventID (0 when
+// unknown). One that is taken is recorded by DecideSignoffInline, in its own transaction.
 func (e *Engine) RecordSignoffInlineAttempt(ctx context.Context, account int64, runID string, askEventID int64, action, outcome, detail string) error {
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		return recordSignoffInlineAttemptTx(ctx, tx, account, runID, askEventID, action, outcome, detail, e.Now())

@@ -477,8 +477,7 @@ or a run's sign-off inline in the chat:
   `needsDecision`, `askEventId` (the ask, a `workflow_run_events` id), `secretsPending` (names of
   secrets the run also asks for, never values), `signoffURL` (`/workflow-runs/{id}`, the fallback)
   and, while the run waits on that ask and `PUBLIC_URL` is configured, a presigned
-  `embedURL` (`<PUBLIC_URL>/embed/signoffs/{id}?ask=<askEventId>&token=...`). A run on another step
-  is an error that points to `workflow_prefill`. It writes nothing. The link is signed with the
+  `embedURL` (`<PUBLIC_URL>/embed/signoffs/{id}?ask=<askEventId>&token=...`). It writes nothing. The link is signed with the
   scope `signoff:<askEventId>`: one account, one run, one ask, 24 hours, dies with a password
   change. Reopened in an old chat after the run asked again, it shows only that ask, in its own
   words, says it no longer waits on it, and shows nothing later (not the new question, its secrets or
@@ -501,6 +500,30 @@ or a run's sign-off inline in the chat:
   Bots sessions can still decide. The owner-input runs query lists runs `waiting` or
   `parked_signoff`, with `needs` (`signoff` or `reply`), and sends agents to `show_signoff`. The card
   reads the run through `query` and stops framing the panel once the run no longer waits on its ask.
+- **Answering a run's question.** `show_signoff` also shows a run that waits on an ask at any other
+  step, or has one open that it made ahead (`--for-step`), with `kind` `question`, `blockedBy`
+  (`security`, `money`, `destructive` or `credential` when only the owner can answer, else empty) and
+  `blockedMeaning`, its words. The card says no other reason than these: what the agent wrote stays in the question. A
+  run that waits on nothing is an error, except at a sign-off step, which it shows as not asked yet. Whether an ask is a question or a sign-off is a matter of the
+  ask alone (`isSignoffAsk`), and neither is ever treated as the other. The card shows the question
+  first, then why only the owner can answer it, with the run's step, host and repository folded.
+  - *In Bots* the panel has a reply field with **Send answer**, and a button for each choice the run
+    offered (`ask --choice`, Choices, below). There is no Approve. A choice's button posts to
+    `/embed/form/signoffs/{id}/choice/{key}` with no text: the server takes the words from the ask,
+    under the run's lock. Each button has its own one-time value. The checks are a sign-off's
+    (`panelControls`, `usePanelAction`), and the answer goes through the run page's reply: one `reply`
+    event with `via` `bots_chat` and the session, no `signoff_approved`, and a `reply` row in
+    `signoff_inline_attempts`. Requested secrets have the sign-off panel's masked fields.
+  - *Elsewhere* a question has no `embedURL` and no box to send words to the chat: the card shows it with a link to the run's page. The
+    server refuses to answer one through any link that is not a Bots session's, with or without the
+    account password.
+  - *Only a link*, in Bots too, for a run that also waits on secrets of another ask, or that asks for a
+    login or secret, whatever its reason and also only in its words, while it is on a burst devbox.
+  - *Afterwards* the card, with its Details, folds to one line in every open chat: Answered, Asked again or
+    Canceled. A panel that holds something the reader typed stays under the line with nothing left to send (`lib/panel_gate.ts`). A screen reader hears it, and focus goes to the line only if it was in the panel. It stays
+    with the ask it was shown for and never turns into a later question or a sign-off.
+  - Tests: `TestBotsQuestion*`, `TestQuestion*`, `TestReplyToRunWithAChoice` and, in a browser at phone
+    and desktop size, `TestBotsQuestionBrowser`.
 - **Secrets with a sign-off.** When the ask also asks for secrets (`secretsPending`), the same panel,
   full or compact, has a masked field for each (a masked text area for a multiline one). Their names,
   usernames and purposes stand in a dashed box headed "written by the agent, not by Intelligence",
@@ -628,7 +651,11 @@ FROM audit_events
 WHERE summary->>'via' = 'bots_chat' AND result = 'done' AND object_type IN ('agent_token', 'workflow_schedule')
 GROUP BY 1, 2
 UNION ALL
-SELECT 'sign-off', CASE kind WHEN 'signoff_approved' THEN 'approve' ELSE 'reply' END, count(*)
+SELECT CASE WHEN kind = 'signoff_approved' OR (SELECT a.to_step IS NULL AND v.definition->'steps'->a.step->>'kind' = 'signoff'
+         FROM workflow_run_events a JOIN workflow_runs r ON r.id = a.run_id
+         JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
+         WHERE a.run_id = e.run_id AND a.kind = 'ask' AND a.id < e.id ORDER BY a.id DESC LIMIT 1) THEN 'sign-off' ELSE 'question' END,
+       CASE kind WHEN 'signoff_approved' THEN 'approve' ELSE 'reply' END, count(*)
 FROM workflow_run_events e
 WHERE caller->>'via' = 'bots_chat' AND (kind = 'signoff_approved' OR kind = 'reply' AND -- an approval is a reply too
   (SELECT n.kind FROM workflow_run_events n WHERE n.run_id = e.run_id AND n.id > e.id ORDER BY n.id LIMIT 1) IS DISTINCT FROM 'signoff_approved')

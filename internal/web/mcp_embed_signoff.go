@@ -23,6 +23,10 @@ import (
 // Each decision names the exact ask the panel showed. Bots checks the address, browser proof
 // cookie and one-time form value. A link returned by /mcp requires the owner's password in the native form.
 // Requested secrets travel only in that form and are sealed in the decision transaction.
+//
+// A run's question (workflow.SignoffQuestion) uses the same panel: a reply field, and a button for
+// each choice the run offered, with a form and a one-time value of its own. It is answered only in
+// Bots; a link of any other kind shows it with a link to the run's page.
 
 const embedScopeSignoff = "signoff"
 
@@ -74,6 +78,10 @@ type embedSignoffPageData struct {
 	OptionalSecrets             bool
 	SecretsConfigured           bool
 	Review                      *workflow.SignoffReview
+
+	Question                  bool // the ask is a question: it is answered, never approved
+	Choices                   []embedQuestionChoice
+	BlockedBy, BlockedMeaning string
 }
 
 // SetupUnread is whether an approval waits until the setup file's change has been read.
@@ -81,12 +89,21 @@ func (d embedSignoffPageData) SetupUnread() bool {
 	return d.Review != nil && d.Review.Environment.State == signoff.EnvironmentUnread
 }
 
+// embedQuestionChoice is a choice of a question, and the decision its button makes.
+type embedQuestionChoice struct{ Key, Text, Decision string }
+
+// choiceDecision names the decision of a choice's button: the end of its form's address, and what
+// its one-time value is for.
+func choiceDecision(key string) string { return "choice/" + key }
+
 func signoffKindText(kind string) string {
 	switch kind {
 	case workflow.SignoffRequired:
 		return "Required sign-off"
 	case workflow.SignoffParked:
 		return "Sign-off (V2, parked)"
+	case workflow.SignoffQuestion:
+		return "Question from a run"
 	}
 	return "Sign-off"
 }
@@ -95,6 +112,8 @@ func signoffStatusText(s workflow.SignoffAsk) (string, string) {
 	switch {
 	case s.Waiting && len(s.PendingSecrets) > 0:
 		return "Waiting on you · it also asks for secrets", "warn"
+	case s.Waiting && s.Kind == workflow.SignoffQuestion:
+		return "Waiting on your answer", "warn"
 	case s.Waiting:
 		return "Waiting on your sign-off", "warn"
 	case s.AskEventID == 0 && (s.Status == workflow.Running || s.Status == workflow.Waiting):
@@ -158,6 +177,7 @@ func (a *app) embedSignoffPage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s, err := a.wf.SignoffAskOf(r.Context(), vw.acct.ID, id, ask)
+		data.Question = s.Kind == workflow.SignoffQuestion
 		switch {
 		case errors.Is(err, workflow.ErrNotFound):
 			if vw.sessionID != "" {
@@ -194,7 +214,18 @@ func (a *app) embedSignoffPage(w http.ResponseWriter, r *http.Request) {
 			data.Version = s.Version()
 			data.Decide = s.Decidable()
 			var decisions []string
-			if data.Decide {
+			switch {
+			case data.Question:
+				data.BlockedBy, data.BlockedMeaning = s.BlockedBy, s.BlockedMeaning
+				data.Decide = data.Decide && vw.sessionID != ""
+				if data.Decide {
+					decisions = append(decisions, workflow.SignoffInlineReply)
+					for _, c := range s.Choices {
+						data.Choices = append(data.Choices, embedQuestionChoice{c.Key, c.Text, choiceDecision(c.Key)})
+						decisions = append(decisions, choiceDecision(c.Key))
+					}
+				}
+			case data.Decide:
 				decisions = []string{workflow.SignoffInlineApprove, workflow.SignoffInlineReply}
 			}
 			data.panelControls = a.controls(r, vw, "signoffs", id, data.Version, decisions...)
@@ -255,11 +286,19 @@ func askOfVersion(run, version string) int64 {
 // (an optional note with an approval; the reply itself) and, for an ask for secrets, a secret:<id>
 // for each or withoutSecrets=1, answered with a 303 back to the panel.
 // There is deliberately no JSON route: no script handles the password.
+//
+// POST /embed/form/signoffs/{run}/choice/{key} is a reply with one of a question's choices. It takes
+// no text: the engine reads the choice's from the ask.
 func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		choice := r.PathValue("key")
+		decision, route := action, action
+		if choice != "" {
+			decision, route = choiceDecision(choice), "choice/{key}"
+		}
 		refuse := func(reason string) {
-			a.recordRefusal(r, nil, "approval_link.use", "route", "POST /embed/form/signoffs/{id}/"+action, reason)
+			a.recordRefusal(r, nil, "approval_link.use", "route", "POST /embed/form/signoffs/{id}/"+route, reason)
 		}
 		if !refuseEmbedAuthHeader(w, r) {
 			refuse("authorization_header")
@@ -294,7 +333,7 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 			writeEmbedTokenError(w, err)
 			return
 		}
-		if !a.usePanelAction(w, r, v, "signoffs", id, version, action) {
+		if !a.usePanelAction(w, r, v, "signoffs", id, version, decision) {
 			return
 		}
 		ctx := r.Context()
@@ -337,7 +376,7 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 				return
 			}
 		}
-		d := workflow.SignoffDecision{Version: version, Action: action, Text: formLines(r.PostForm.Get("text")), WithoutSecrets: r.PostForm.Get("withoutSecrets") == "1"}
+		d := workflow.SignoffDecision{Version: version, Action: action, Text: formLines(r.PostForm.Get("text")), WithoutSecrets: r.PostForm.Get("withoutSecrets") == "1", Choice: choice}
 		secrets := embedFormSecrets(r)
 		if v.sessionID != "" && len(secrets) > workflow.MaxSignoffSecrets {
 			record("refused", "too many secret fields")

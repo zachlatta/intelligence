@@ -300,8 +300,9 @@ func TestBotCardDecisionsAreCounted(t *testing.T) {
 	for _, action := range []string{"approve", "reply"} {
 		decide("signoffs", s.Card(t, "signoff", "short", "").ID, action, url.Values{"text": {"Check the dates."}})
 	}
+	decide("signoffs", s.Question(t, nil).ID, "reply", url.Values{"text": {"Leave them."}})
 	got := s.cardCounts(t)
-	for what, want := range map[string]float64{"proposal approved": 3, "proposal rejected": 1, "proposal undone": 1, "agent token approve": 1, "agent token deny": 1, "agent token revoke": 1, "schedule approve": 1, "schedule keep_model": 1, "schedule delete": 1, "sign-off approve": 1, "sign-off reply": 1} {
+	for what, want := range map[string]float64{"proposal approved": 3, "proposal rejected": 1, "proposal undone": 1, "agent token approve": 1, "agent token deny": 1, "agent token revoke": 1, "schedule approve": 1, "schedule keep_model": 1, "schedule delete": 1, "sign-off approve": 1, "sign-off reply": 1, "question reply": 1} {
 		if got[what] != want {
 			t.Errorf("%s = %v, want %v", what, got[what], want)
 		}

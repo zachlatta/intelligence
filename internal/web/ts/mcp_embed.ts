@@ -485,6 +485,8 @@ function init(): void {
         guardNativeSubmit(ev);
       });
     }
+    // A question's choices are forms of their own, each a whole answer.
+    document.querySelectorAll<HTMLFormElement>(".choice-form").forEach((form) => form.addEventListener("submit", guardNativeSubmit));
     document.querySelector("details.reply-instead")?.addEventListener("toggle", () => reportHeight());
     document.querySelectorAll<HTMLButtonElement>("[data-toggle-secret]").forEach((btn) => {
       btn.addEventListener("click", () => {

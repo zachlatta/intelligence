@@ -96,8 +96,12 @@ func ownerInputGuide(origin string) string {
 		"account password, typed into Intelligence's own frame, and names the exact ask it showed. Secrets the\n" +
 		"ask wants are given there too, never in the chat (without an `embedURL`, on the run's page).\n" +
 		"Never approve a sign-off for the owner or ask for the password in the chat; without MCP Apps, send\n" +
-		"the owner to `" + origin + "/workflow-runs/<id>`. Other waiting runs (`needs = 'reply'`): `workflow_prefill`\n" +
-		"can draft a reply for the owner to review.\n"
+		"the owner to `" + origin + "/workflow-runs/<id>`.\n\n" +
+		"To show a run's question in the chat (`needs = 'reply'`), call `show_signoff` with its `id` too (`kind`\n" +
+		"`question`): in Bots the card has a button for each answer the run offered and a reply field, and the\n" +
+		"owner answers with their signed-in session; other hosts show the question and a link to its page.\n" +
+		"Nothing in the result can answer it, and an answer never signs anything off. `workflow_prefill` can\n" +
+		"draft a reply for the owner to review.\n"
 }
 
 // renderMCPReadme is the readme with the owner-input guide for this deployment.

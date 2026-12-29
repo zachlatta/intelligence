@@ -139,6 +139,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/workflow-api/runs/{id}/start":               {Trail: "workflow_run_events"},
 	"POST /embed/form/signoffs/{id}/approve":               {Trail: "workflow_run_events"},
 	"POST /embed/form/signoffs/{id}/reply":                 {Trail: "workflow_run_events"},
+	"POST /embed/form/signoffs/{id}/choice/{key}":          {Trail: "workflow_run_events"},
 
 	// --- Workflow proposals (already tracked in workflow_proposal_events) ---
 	"POST /api/workflow-proposals":                                 {Trail: "audit_events"},

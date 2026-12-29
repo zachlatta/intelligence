@@ -1858,7 +1858,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | `proposal` | a pending run or change outside its bot review period | **Approve** or **Not now** in the panel |
   | `permission` | a request for an agent approval token | Narrow the request, approve it or turn it down |
   | `schedule` | a new schedule, an edit or a proposed model | **Approve**, **Keep current** for a model change or **Delete** for a first approval |
-  | `run` | a run waiting for an answer or sign-off | **Answer** for a question. Tap **Approve** or **Reply without approving** for a sign-off using your signed-in session. Open the run for other secret requests. |
+  | `run` | a run waiting for an answer or sign-off | **Answer** for a question, with one of its choices or in words. Tap **Approve** or **Reply without approving** for a sign-off using your signed-in session. Open the run for other secret requests. |
   | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too, a later message withdrawn with **Never mind** does not) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
   | `topic` | a topic of Channels that waits on the owner (`waiting_owner`), since a bot wrote `@owner` there, or its bots used up their turns and no primary bot can be told. The row has the question itself, whole, with the name of the bot that asked, whatever was said since; two questions are both in it | **Open**: the topic, where the owner's message or **Resolve** settles it. The bot that asked can withdraw it, and a bot can settle it with the owner's own later message |
 
@@ -2579,7 +2579,8 @@ grants, across turns, with no token to keep:
   list, waiting-on-you counts, and ask or sign-off notifications, though Zach can still view and
   answer it on the run page. Asks with `--blocked-by credential`, `money`, `destructive`, or
   `security`, asks requesting secrets, and asks the bot explicitly escalates (`intelligence bot
-  runs escalate`) still go to Zach, and the first two kinds refuse the bot's own answer (409).
+  runs escalate`) still go to Zach, and the first two kinds refuse the bot's own answer (409). The bot can show Zach such a
+  question as a card in its chat with `show_signoff` ([Answering a run's question](workflows.md#inline-review-cards-in-mcp-apps-hosts)).
   As a safety fallback so no run is ever lost, a bot-owned run
   returns to Zach's Needs you list (saying which bot has not answered) if it has waited more than
   12 hours, or if its bot is deleted, paused, or has no active session that can answer the run.

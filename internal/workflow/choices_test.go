@@ -67,6 +67,21 @@ func TestChoicesOfAnAsk(t *testing.T) {
 	}
 }
 
+// Which ask is a sign-off's is a matter of the ask alone.
+func TestIsSignoffAsk(t *testing.T) {
+	t.Parallel()
+	d := Definition{Steps: []Step{{Kind: KindStep}, {Kind: KindSignoff}, {Kind: KindStep}}}
+	later := 1
+	for step, want := range map[int]bool{-1: false, 0: false, 1: true, 2: false, 3: false} {
+		if isSignoffAsk(d, step, nil) != want {
+			t.Errorf("step %d", step)
+		}
+	}
+	if isSignoffAsk(d, 0, &later) {
+		t.Error("an ask ahead of the sign-off is a question")
+	}
+}
+
 // The orchestrator of every workflow, saved ones like Factory Task too, hears of --choice.
 func TestOrchestratorsAreToldOfChoices(t *testing.T) {
 	t.Parallel()

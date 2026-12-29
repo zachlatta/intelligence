@@ -201,6 +201,47 @@ func (s *WaitingCards) Signoff(t *testing.T, kind string) WaitingCard {
 	return WaitingCard{Kind: "signoff", ID: id}
 }
 
+// QuestionChoices are the answers Question offers unless told otherwise, with the marks a page must escape.
+var QuestionChoices = []map[string]string{
+	{"key": "A", "text": `Prune the "old" <b>roses</b> & plant 'two' &amp; more`},
+	{"key": "B", "text": "Leave the roses until spring"},
+	{"key": "C", "text": "Ask the gardener first"},
+}
+
+// Question starts a run at a build step before a required sign-off and a last step, and has its agent ask with move, whose
+// fields go over a security question with QuestionChoices. A nil field takes one away.
+func (s *WaitingCards) Question(t *testing.T, move map[string]any) WaitingCard {
+	t.Helper()
+	s.n++
+	state := s.state(fmt.Sprintf("Garden plan, edition %d", s.n), "Plan the beds.")
+	state["definition"].(map[string]any)["steps"] = []any{
+		map[string]any{"id": "build", "title": "Plan the beds", "kind": "step", "instructions": "Plan them."},
+		map[string]any{"id": "signoff", "title": "Human sign-off", "kind": "signoff", "requireHumanSignoff": true, "instructions": "Review and sign off."},
+		map[string]any{"id": "plant", "title": "Plant the beds", "kind": "step", "instructions": "Plant them."},
+	}
+	wf := s.post(t, s.Handler, "/api/workflows", state, SameOriginFetch)
+	id := s.ScanID(t, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, orchestrator_id, workspace_id, title, input, step, status, created_at, updated_at)
+		VALUES ($1, $2::uuid, 1, 'host-1', $3, $4, 'Plan the rose beds', 'Plan', 0, 'running', now(), now()) RETURNING id::text`,
+		s.AccountID, wf, fmt.Sprintf("ag-plan-%d", s.n), fmt.Sprintf("ws-plan-%d", s.n))
+	s.Ask(t, id, move)
+	return WaitingCard{Kind: "question", ID: id}
+}
+
+// Ask has the agent of run ask as Question says, once more if it had asked before.
+func (s *WaitingCards) Ask(t *testing.T, run string, move map[string]any) {
+	t.Helper()
+	Exec(t, s.DB, `UPDATE workflow_runs SET status = 'running' WHERE id = $1`, run)
+	m := map[string]any{"move": "ask", "note": "Which way for the rose beds?", "blockedBy": "security", "choices": QuestionChoices}
+	for k, v := range move {
+		if m[k] = v; v == nil {
+			delete(m, k)
+		}
+	}
+	if code, msg := MoveAny(t, s.Handler, s.HostKey, run, m); code != http.StatusOK {
+		t.Fatalf("ask = %d %s", code, msg)
+	}
+}
+
 // show puts cards in b's chat, one message each, the last the newest.
 func (s *WaitingCards) Show(t *testing.T, b bot.Bot, cards []WaitingCard) {
 	t.Helper()
@@ -213,8 +254,15 @@ func (s *WaitingCards) Show(t *testing.T, b bot.Bot, cards []WaitingCard) {
 			tool, field, path = "show_schedule", "scheduleURL", "/schedules/"
 		case "signoff":
 			tool, field, path = "show_signoff", "signoffURL", "/workflow-runs/"
+		case "question":
+			tool, field, path = "show_signoff", "signoffURL", "/workflow-runs/"
 		}
-		result, _ := json.Marshal(map[string]string{"id": c.ID, field: s.BaseURL + path + c.ID})
+		shown := map[string]any{"id": c.ID, field: s.BaseURL + path + c.ID}
+		if c.Kind == "question" { // the card stays with the ask it was shown for
+			shown["kind"] = "question"
+			shown["askEventId"] = Value[int64](t, s.DB, `SELECT max(id) FROM workflow_run_events WHERE run_id = $1::uuid AND kind = 'ask'`, c.ID)
+		}
+		result, _ := json.Marshal(shown)
 		if _, err := s.DB.Owner.Exec(t.Context(), `WITH m AS (
 				INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 				VALUES ($1, $2, $3, 'bot', 'bot', 'seed', $4, now() - $5 * interval '1 minute') RETURNING *
@@ -235,7 +283,7 @@ func (s *WaitingCards) Decided(t *testing.T, c WaitingCard) string {
 		return s.ScanID(t, `SELECT status FROM agent_approval_tokens WHERE id = $1`, c.ID)
 	case "schedule":
 		return s.ScanID(t, `SELECT coalesce((SELECT status FROM workflow_schedules WHERE id = $1),'deleted')`, c.ID)
-	case "signoff":
+	case "signoff", "question":
 		return s.ScanID(t, `SELECT string_agg(kind, ',' ORDER BY id) FROM workflow_run_events WHERE run_id = $1::uuid`, c.ID)
 	}
 	return s.ScanID(t, `SELECT effective_status FROM workflow_proposal_status WHERE id = $1`, c.ID)

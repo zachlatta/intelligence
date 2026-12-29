@@ -46,6 +46,7 @@ func (s *waitingCardSeeder) panelDecisions(t *testing.T) []panelDecision {
 		{"agent-tokens", s.Card(t, "token", "short", "").ID, "deny", nil},
 		{"agent-tokens", granted, "revoke", nil},
 	}
+	decisions = append(decisions, panelDecision{"signoffs", s.Question(t, nil).ID, "reply", url.Values{"text": {"Leave them."}}})
 	for _, kind := range []string{"ordinary", "required", "parked"} {
 		for _, action := range []string{"approve", "reply"} {
 			answer := url.Values{"text": {"Check the dates."}}

@@ -146,6 +146,7 @@ export interface ReplyToRunRequest {
   text: string;
   approve?: boolean;
   askEventId?: number;
+  choice?: string;
   hold?: string;
 }
 

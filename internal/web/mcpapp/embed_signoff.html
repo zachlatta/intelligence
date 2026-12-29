@@ -30,6 +30,9 @@ details.reply-instead[open] > summary { margin-bottom: 6px; }
 textarea.masked { -webkit-text-security: disc; }
 label.check { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; }
 label.check input { width: auto; margin: 2px 0 0; }
+.choices { display: flex; flex-direction: column; gap: 6px; }
+.choices form { margin: 0; }
+.choices button { width: 100%; min-height: 44px; text-align: left; overflow-wrap: anywhere; white-space: normal; }
 @media (max-width: 420px) {
   .facts { grid-template-columns: 1fr; }
   .facts dt { margin-top: 4px; }
@@ -73,11 +76,12 @@ label.check input { width: auto; margin: 2px 0 0; }
     </dl>
     {{if .Note}}<p class="substance-summary" data-ask>{{.Note}}</p>{{end}}
   </section>
-  <p class="muted">{{if .Decided}}Your answer was sent.{{else}}It was answered, the run moved on, or it asked again.{{end}} To see what it waits on now, open the run in Intelligence or show its sign-off again in the chat.</p>
+  <p class="muted">{{if .Decided}}Your answer was sent.{{else}}It was answered, the run moved on, or it asked again.{{end}} To see what it waits on now, open the run in Intelligence or show {{if .Question}}it{{else}}its sign-off{{end}} again in the chat.</p>
 {{else if eq .State "not-signoff"}}
-  <p class="muted">This run is no longer on a sign-off step. Open it in Intelligence to see where it is.</p>
+  <p class="muted">This run no longer waits on you here. Open it in Intelligence to see where it is.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if .NeedsProof}}{{template "needs-proof" .}}
+{{else if .Question}}{{template "question" .}}
 {{else if and .Compact .Decide .Secrets}}{{template "framed-elsewhere" .}}
   <p id="err" class="error" role="alert">{{.Error}}</p>
   {{template "signoff-environment" .Review}}
@@ -249,3 +253,64 @@ label.check input { width: auto; margin: 2px 0 0; }
       {{end}}
     </section>
     <p class="muted">{{if not .Compact}}Intelligence encrypts secrets for this run’s host and wipes them when the run ends or after 7 days. {{end}}Never type your Intelligence password in the agent’s box.</p>{{end}}
+
+{{define "question"}}
+  {{if not .Compact}}
+  <div class="row">
+    <p class="status tone-{{.StatusTone}}">{{.StatusText}}</p>
+    <p class="muted">Run <span class="mono">{{.RunID}}</span></p>
+  </div>
+  <section class="substance" aria-label="What the run asks">
+    {{if .Note}}<p class="substance-summary" data-ask>{{.Note}}</p>{{end}}
+    {{if .BlockedBy}}<p class="muted" data-blocked-by="{{.BlockedBy}}">Only you can answer this: it is about {{.BlockedMeaning}}.</p>{{end}}
+    <details>
+      <summary>Details</summary>
+      <dl class="facts">
+        {{if .Title}}<dt>Task</dt><dd>{{.Title}}</dd>{{end}}
+        {{if .Workflow}}<dt>Workflow</dt><dd>{{.Workflow}}</dd>{{end}}
+        <dt>Step</dt><dd>{{.StepTitle}}</dd>
+        {{if .Host}}<dt>Host</dt><dd class="mono">{{.Host}}</dd>{{end}}
+        {{if .Repo}}<dt>Repo</dt><dd class="mono">{{.Repo}}</dd>{{end}}
+        {{if .AskedAt}}<dt>Asked</dt><dd><time datetime="{{.AskedAt}}">{{.AskedAt}}</time></dd>{{end}}
+      </dl>
+    </details>
+  </section>
+  {{else if not .Decide}}<p class="status tone-{{.StatusTone}}">{{.StatusText}}</p>{{end}}
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+  {{if .Decide}}{{template "framed-elsewhere" .}}
+  {{template "question-actions" .}}
+  {{else}}
+  <p class="muted">Answer this on the run’s page in Intelligence.</p>
+  <p class="actions"><a href="{{.ReviewPage}}" target="_blank" rel="noopener" data-action="open">Open in Intelligence</a></p>
+  {{end}}
+{{end}}
+
+{{define "question-actions"}}
+  {{if .Choices}}
+  <div class="choices" role="group" aria-label="Answers the run offers">
+    {{range .Choices}}
+    <form class="choice-form" {{$.Form .Decision}} autocomplete="off">
+      <input type="hidden" name="token" value="{{$.Token}}">
+      <input type="hidden" name="theme" value="{{$.Theme}}">
+      {{if $.Compact}}<input type="hidden" name="compact" value="1">{{end}}
+      <input type="hidden" name="version" value="{{$.Version}}">
+      <button type="submit" data-action="choice" data-choice="{{.Key}}" {{$.Button .Decision}}>{{.Text}}</button>
+    </form>
+    {{end}}
+  </div>
+  {{end}}
+  <form id="reply-form" class="decide" style="border-top:0;padding-top:0;" {{.Form "reply"}} autocomplete="off">
+    {{if .Secrets}}{{template "signoff-secrets-start" .}}
+    {{else}}
+    <input type="hidden" name="token" value="{{.Token}}">
+    <input type="hidden" name="theme" value="{{.Theme}}">
+    {{if .Compact}}<input type="hidden" name="compact" value="1">{{end}}
+    <input type="hidden" name="version" value="{{.Version}}">
+    {{end}}
+    <textarea name="text" maxlength="20000"{{if not .Secrets}} required{{end}} placeholder="{{if .Secrets}}Your answer. Never put a secret here.{{else}}{{if .Choices}}Or write your own answer{{else}}Your answer{{end}}{{end}}" aria-label="Your answer"></textarea>
+    <div class="compact-actions">
+      <button type="button" data-action="not-now">Not now</button>
+      <button type="submit" class="primary" data-action="reply" {{.Button "reply"}}>Send answer</button>
+    </div>
+  </form>
+{{end}}

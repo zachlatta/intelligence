@@ -3,10 +3,20 @@ SELECT /* mcp-app:signoff */ r.id, coalesce(nullif(r.task_summary, ''), r.title)
        v.definition->'steps'->r.step->>'title' AS step_title, v.definition->'steps'->r.step->>'kind' AS step_kind,
        coalesce((v.definition->'steps'->r.step->>'requireHumanSignoff')::boolean, false) AS require_human,
        r.status, r.error,
-       (SELECT e.id FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask' AND e.step = r.step
+       coalesce((SELECT e.id FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask' AND e.step = r.step
           AND e.id > (SELECT coalesce(max(x.id), 0) FROM workflow_run_events x WHERE x.run_id = r.id AND x.to_step = r.step)
-        ORDER BY e.id DESC LIMIT 1) AS ask_event_id,
-       a.text AS ask_text, a.at AS asked_at,
+        ORDER BY e.id DESC LIMIT 1),
+        (SELECT e.id FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask' AND e.to_step IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM workflow_run_events x WHERE x.run_id = r.id AND x.kind = 'reply' AND x.id > e.id)
+        ORDER BY e.id DESC LIMIT 1)) AS ask_event_id,
+       a.text AS ask_text, a.at AS asked_at, a.choices,
+       a.id IS NOT NULL AND (a.to_step IS NOT NULL OR coalesce(v.definition->'steps'->a.step->>'kind', '') <> 'signoff') AS is_question,
+       a.to_step IS NOT NULL AND r.status IN ('running', 'stalled', 'waiting_quota', 'waiting_gateway')
+         AND NOT EXISTS (SELECT 1 FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'reply') AS ahead_open,
+       (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind IN ('reply', 'denied')
+          AND NOT EXISTS (SELECT 1 FROM workflow_run_events x WHERE x.run_id = r.id AND x.kind = 'ask' AND x.id > a.id AND x.id < e.id)
+        ORDER BY e.id ASC LIMIT 1) AS answered_at,
+       EXISTS (SELECT 1 FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'ask') AS asked_again,
        (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'signoff_approved' AND e.step = a.step ORDER BY e.id ASC LIMIT 1) AS approved_at,
        (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'reply' AND e.step = a.step ORDER BY e.id ASC LIMIT 1) AS replied_at,
        (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'cancel' ORDER BY e.id ASC LIMIT 1) AS canceled_at,

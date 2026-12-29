@@ -178,7 +178,10 @@ human approves, narrows or denies it there, as with a schedule); `show_signoff` 
 run on a sign-off step and the ask it waits on (ordinary or required sign-off, or `parked_signoff`),
 writing nothing, with a signed `embedURL` while it waits on that ask (its panel
 shows the ask, and masked fields for any secrets it asks for; Approve sign-off and a separate Reply there each take the
-signed-in session in Bots or the account password in other hosts, and name the exact ask shown); `resources/list` and
+signed-in session in Bots or the account password in other hosts, and name the exact ask shown), and also a run that
+waits on a question at any other step, as `kind` `question`: in Bots the human answers it from the card, with a button
+for each answer the run offered or in their own words, and other hosts show it with a link to the run's page
+and no `embedURL`; `resources/list` and
 `resources/read` serve that one app as a self-contained HTML document
 (`mimeType: "text/html;profile=mcp-app"`), with `_meta.ui.csp` naming no domains. An unknown URI
 returns error `-32002`. A host such as T3 Code renders it in a sandboxed iframe beside the tool's
@@ -220,7 +223,7 @@ token can approve, narrow or deny that request through it. An agent must never a
 for itself or for another agent: show the card and leave the decision to the human, or send them to
 `agentTokenURL` (`/agent-tokens#token-<id>`). The `show_signoff` link returned by `/mcp` only shows the ask. Approving a
 sign-off or replying to it there takes the account password, so an agent holding the result can
-never sign off its own work; a decision applies only to the very ask the panel showed (a re-ask, even
+never sign off its own work, and a question's result has no link that could answer it; a decision applies only to the very ask the panel showed (a re-ask, even
 in the same words, needs a fresh look). The human gives any secrets the ask wants in that panel too,
 never in the chat; a run still waiting on secrets of another ask is answered on its page
 (`signoffURL`, `/workflow-runs/<id>`). When

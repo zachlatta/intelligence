@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"strings"
 	"unicode"
@@ -114,4 +115,68 @@ func (e *Engine) askEvent(ctx context.Context, tx pgx.Tx, r run, note string, ch
 	}
 	_, err = tx.Exec(ctx, `UPDATE workflow_run_events SET choices = $2 WHERE id = $1`, id, raw)
 	return id, err
+}
+
+// readChoices is what askEvent kept: none for an ask without choices.
+func readChoices(raw []byte) ([]Choice, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var out []Choice
+	err := json.Unmarshal(raw, &out)
+	return out, err
+}
+
+// choiceText is the text of the choice key among choices, exactly as the ask keeps it.
+func choiceText(choices []Choice, key string) (string, error) {
+	for _, c := range choices {
+		if c.Key == key {
+			return c.Text, nil
+		}
+	}
+	return "", bad("this ask offers no such choice")
+}
+
+// ReplyChoiceFromBrowser is ReplyFromBrowserForAsk with the text of the choice key of ask
+// askEventID, which the run must still wait on.
+func (e *Engine) ReplyChoiceFromBrowser(ctx context.Context, account int64, runID, key string, askEventID int64) error {
+	if !uuidRe.MatchString(runID) {
+		return ErrNotFound
+	}
+	if askEventID <= 0 {
+		return bad("a choice needs the askEventId it was offered with")
+	}
+	ctx = withExpectedAskEventID(ctx, askEventID)
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		r, err := e.lockQueueAndRun(ctx, tx, account, runID)
+		if err != nil {
+			return err
+		}
+		var raw []byte
+		err = tx.QueryRow(ctx, `SELECT choices FROM workflow_run_events WHERE id = $1 AND run_id = $2 AND kind = 'ask'`, askEventID, r.ID).Scan(&raw)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		choices, err := readChoices(raw)
+		if err != nil {
+			return err
+		}
+		text, err := choiceText(choices, key)
+		if err != nil {
+			return err
+		}
+		// A reply may also reach a run that waits on nothing (a stalled one), and an answered ask stays its
+		// latest: a choice is only for the question that is open now.
+		open, err := openQuestion(ctx, tx, r)
+		if err != nil {
+			return err
+		}
+		if open.ID != askEventID {
+			return conflict("%s", questionAnswered)
+		}
+		return e.replyTx(ctx, tx, account, runID, text, true, false)
+	})
 }

@@ -626,7 +626,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `{id}` may be a prefix of the run's id, `X-Paseo-Agent-Id` names the agent, and it answers 200
   `{"message", "runId", "status"}`; 403 during a human sign-off, 409 past the per-run limit or for
   a run waiting on a reply, 404 for another account's run.
-- `POST /api/workflow-runs/{id}/reply` with `{"text", "approve"?, "hold"?, "askEventId"?}`: answers the note the run waits on (204; `hold`, with `approve`, is a run to land after: Approved changes and holds; when `askEventId` is given and no longer matches the run's current ask event, 409 `"This question was answered. Here is the new one."` so an inline answer never lands on a newer question;
+- `POST /api/workflow-runs/{id}/reply` with `{"text", "approve"?, "hold"?, "askEventId"?}`, or `{"choice", "askEventId"}` to reply with the text of that ask's choice of that key (400 for a key it does not offer): answers the note the run waits on (204; `hold`, with `approve`, is a run to land after: Approved changes and holds; when `askEventId` is given and no longer matches the run's current ask event, 409 `"This question was answered. Here is the new one."` so an inline answer never lands on a newer question;
   409 when it waits on none). `"approve": true` is valid only on a sign-off step and also records a
   `signoff_approved` event (empty text becomes “Approved”).
 - `POST /api/agent-tokens` with `{"scope", "scopeValue"?, "workflows"?, "actions", "launchRepos"?,

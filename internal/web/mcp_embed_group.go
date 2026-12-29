@@ -171,6 +171,8 @@ func panelFields(r *http.Request) bool {
 		if strings.HasSuffix(r.URL.Path, "/reject") {
 			fields += " reason"
 		}
+	case strings.HasPrefix(r.URL.Path, "/embed/form/signoffs/") && r.PathValue("key") != "":
+		fields = "version" // a choice is the whole answer
 	case strings.HasPrefix(r.URL.Path, "/embed/form/signoffs/"):
 		fields = "version password text withoutSecrets secret:"
 	case strings.HasPrefix(r.URL.Path, "/embed/form/agent-tokens/"):
