@@ -21,7 +21,9 @@
 // was shown for and why the sign-off needs the owner, and frames /embed/signoffs/{run}?ask=..., a
 // link signed for that one ask. The panel verifies a live session in Bots and the account password
 // in external MCP hosts. Once the run no longer waits on that ask it says so and frames
-// nothing: a later ask needs show_signoff again.
+// nothing: a later ask needs show_signoff again. show_signoff also shows a run's question (an ask at
+// any other step, or one made ahead): the question first, with why only the owner can answer it. Bots
+// frames the same panel, with the run's choices and a reply field; other hosts get only a link.
 // An inline host can request the compact layout (renderCompact) in its review context.
 // It reads through the host's tools/call bridge with the read-only query tool, named as the host
 // knows it: a proxy that lists tools as <prefix>query (PDW's intelligence__query, for one) shows the
@@ -34,9 +36,10 @@ import { PANEL_PX } from "./lib/review_size";
 // The app's reads. Each is one whole statement in a file of its own: a Go test runs it against the
 // schema, and in Bots the server runs these and nothing else (bots_cards.go). $ID is replaced with a
 // checked UUID. PROPOSAL_DETAILS_SQL and PROPOSAL_STATUS_SQL read a proposal. SIGNOFF_SQL reads a run
-// on its sign-off step, with the ask it waits on now (ask_event_id, on this visit to the step) and, of
-// the ask the card was shown for ($ASK), its words, the secrets it asks for and the sign-off policy's
-// review before it. AGENT_TOKEN_SQL reads a request as a whole row of agent_approval_token_status (so
+// on its sign-off step or with a question, with the ask it waits on now (ask_event_id, on this visit to
+// the step, or one made ahead) and, of the ask the card was shown for ($ASK), its words and choices,
+// whether it is a question, how it ended, the secrets it asks for and the sign-off policy's review
+// before it. AGENT_TOKEN_SQL reads a request as a whole row of agent_approval_token_status (so
 // a column added later is seen, not silently dropped), with the names of the workflow or run its
 // scopes name and every workflow it names (agent_approval_token_workflows).
 import PROPOSAL_DETAILS_SQL from "./mcp_reads/proposal-details.sql" with { type: "text" };
@@ -68,6 +71,9 @@ type Tone = "warn" | "ok" | "bad" | "info" | "muted";
 interface Target {
   kind: "proposal" | "ask" | "schedule" | "agent_token" | "signoff";
   id: string; // proposal, run, workflow schedule or agent token request UUID
+  blockedBy?: string; // of a question: why it is the owner's alone, as the server found, and what that means
+  blockedMeaning?: string;
+  question?: boolean; // the result says that it is one, before the card has read it
   ask: number; // a sign-off's ask event id (workflow_run_events.id) the result was for; 0 otherwise
   prefillId: string; // the MCP prefill this result made, if any
   url: string; // the browser page where the human acts
@@ -319,7 +325,8 @@ function onToolResult(result: Obj): void {
     const id = str(sc.id);
     const ask = typeof sc.askEventId === "number" && Number.isSafeInteger(sc.askEventId) && sc.askEventId > 0 ? sc.askEventId : 0;
     const embed = ask ? safeEmbedURL(address, id, "signoffs") : "";
-    state.target = { kind: "signoff", id, ask, prefillId: "", url, embedUrl: embed && new URL(embed).searchParams.get("ask") === String(ask) ? embed : "" };
+    state.target = { kind: "signoff", id, ask, prefillId: "", url, embedUrl: embed && new URL(embed).searchParams.get("ask") === String(ask) ? embed : "",
+      blockedBy: str(sc.blockedBy), blockedMeaning: str(sc.blockedMeaning), question: sc.kind === "question" };
   } else if (str(sc.agentTokenURL) && UUID_RE.test(str(sc.id))) {
     const id = str(sc.id);
     state.target = { kind: "agent_token", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(address, id, "agent-tokens") };
@@ -615,7 +622,35 @@ function targetSQL(t: Target, full: boolean): string {
 // signoffWaits: the run still waits on the very ask the card was shown for.
 function signoffWaits(t: Target, s: Row): boolean {
   const st = str(s.status);
-  return t.ask > 0 && str(s.ask_event_id) === String(t.ask) && (st === "waiting" || st === "parked_signoff");
+  return t.ask > 0 && str(s.ask_event_id) === String(t.ask) && (st === "waiting" || st === "parked_signoff" || yes(s.ahead_open));
+}
+
+function yes(v: Json | undefined): boolean {
+  return v === true || str(v) === "true";
+}
+
+// isQuestion: the ask is not a sign-off's, so it is answered and never approved.
+function isQuestion(s: Row | null | undefined): boolean {
+  return yes(s?.is_question);
+}
+
+// onlyYou is why only the owner can answer the question: the server's reason, never one read out of what
+// the agent wrote. "" when it has none.
+function onlyYou(t: Target): string {
+  return t.blockedBy && t.blockedMeaning ? "Only you can answer this: it is about " + t.blockedMeaning + "." : "";
+}
+
+// questionText is the question as it was asked, less the line the server put above it for that same
+// reason (blockedByText in internal/workflow), which onlyYou says. Any other line stays.
+function questionText(t: Target, raw: string): string {
+  const line = `**Blocked by:** ${t.blockedBy} (${t.blockedMeaning})\n`;
+  return onlyYou(t) && raw.startsWith(line) ? raw.slice(line.length).replace(/^\n+/, "") : raw;
+}
+
+// choiceTexts are the answers a question offers.
+function choiceTexts(s: Row): string[] {
+  const all = parseJsonVal(s.choices);
+  return Array.isArray(all) ? all.map((c) => (isObj(c) ? str(c.text) : "")).filter(Boolean) : [];
 }
 
 // secretsPending is how many secrets the ask still waits on.
@@ -624,6 +659,7 @@ function secretsPending(s: Row): number {
 }
 
 function signoffKind(d: Row): string {
+  if (isQuestion(d)) return "question";
   if (str(d.runtime) === "container" || str(d.status) === "parked_signoff") return "parked";
   return d.require_human === true || str(d.require_human) === "true" ? "required" : "ordinary";
 }
@@ -851,6 +887,26 @@ function tellUse(): void {
   notify("intelligence/panel-activity", { busy: panelBusy, dirty: panelDirty !== "none" });
 }
 
+let openQuestion = ""; // the question the card last showed as open
+
+// said is where a screen reader hears what became of a question. It is there before it says anything, and
+// holds the focus of a panel that went until the result is here.
+function said(): HTMLElement {
+  let line = document.querySelector<HTMLElement>(".said");
+  if (!line) {
+    line = el("p", "said");
+    line.setAttribute("role", "status");
+    line.tabIndex = -1;
+    document.body.append(line);
+  }
+  return line;
+}
+
+// panelFocused: the reader is in the panel now, not in another frame or window that they went to since.
+function panelFocused(): boolean {
+  return !!embedFrame && document.activeElement === embedFrame && document.hasFocus();
+}
+
 function clearEmbed(slot: Element | null, nextState: "idle" | "waiting" | "loading" | "unavailable"): void {
   clearTimeout(embedTimer);
   embedNear?.disconnect();
@@ -940,6 +996,7 @@ function dropPanel(reason: Reason): void {
   const had = shown !== null || embedFor !== "";
   embedFor = "";
   lastRender = "";
+  if (openQuestion && panelFocused()) said().focus({ preventScroll: true });
   clearEmbed(slot, "idle");
   if (!had || !changesRequest(reason)) return;
   loadChanged = true;
@@ -1241,7 +1298,7 @@ function syncEmbed(slot: HTMLElement, t: Target | null, allowEmbed = true): bool
   } else {
     framed = state.gone ? false : t?.kind === "proposal" || (t?.kind === "schedule" && !(state.status && !scheduleNeedsApproval(state.status))) ||
       (t?.kind === "agent_token" && str(state.status?.effective_status) === "pending" && state.unfamiliar.length === 0) ||
-      (t?.kind === "signoff" && !!state.status && signoffWaits(t, state.status));
+      (t?.kind === "signoff" && !!state.status && signoffWaits(t, state.status) && !isQuestion(state.status));
   }
   const baseURL = t && framed && EMBED_ORIGIN && safeOrigin(t.url) === EMBED_ORIGIN ? t.embedUrl : "";
   const wantURL = baseURL ? (() => {
@@ -1282,7 +1339,7 @@ function loadEmbed(slot: HTMLElement, t: Target, wantURL: string): void {
   if (currentTheme) u.searchParams.set("theme", currentTheme);
   const frame = document.createElement("iframe");
   frame.className = "embed-frame pending";
-  frame.title = t.kind === "schedule" ? "Intelligence schedule approval" : t.kind === "agent_token" ? "Intelligence agent token decision" : t.kind === "signoff" ? "Intelligence sign-off" : "Intelligence proposal approval";
+  frame.title = t.kind === "schedule" ? "Intelligence schedule approval" : t.kind === "agent_token" ? "Intelligence agent token decision" : t.kind === "signoff" ? (isQuestion(state.status) ? "Intelligence question" : "Intelligence sign-off") : "Intelligence proposal approval";
   frame.src = u.toString();
   embedFrame = frame;
   slot.replaceChildren(...(wait ? [wait] : []), frame);
@@ -1322,7 +1379,11 @@ function statusLabel(): [string, Tone] {
     return str(s.status) === "waiting" || str(s.status) === "parked_signoff" ? [label, tone] : ["Answered · " + label, tone];
   }
   if (t.kind === "signoff") {
-    if (signoffWaits(t, s)) return [secretsPending(s) ? "Waiting on you · it also asks for secrets" : "Waiting on your sign-off", "warn"];
+    if (signoffWaits(t, s)) return [secretsPending(s) ? "Waiting on you · it also asks for secrets" : isQuestion(s) ? "Waiting on your answer" : "Waiting on your sign-off", "warn"];
+    if (isQuestion(s)) {
+      const { label, tone } = questionEnd(s);
+      return [label, tone];
+    }
     const st = str(s.status);
     if ((st === "waiting" || st === "parked_signoff") && str(s.ask_event_id)) return ["It asked again · show it again", "info"];
     if (FINISHED_RUN.has(st)) return ["Answered · " + run(st)[0], run(st)[1]];
@@ -1363,6 +1424,16 @@ function statusLabel(): [string, Tone] {
     case "undone": return ["Undone", "muted"];
   }
   return [str(s.effective_status) || "Unknown", "muted"];
+}
+
+// questionEnd is how a question the run no longer waits on ended.
+function questionEnd(s: Row): { label: string; tone: Tone; at: string } {
+  const st = str(s.status);
+  if (str(s.answered_at)) return { label: "Answered", tone: "ok", at: localShortTime(s.answered_at) };
+  if (yes(s.asked_again)) return { label: "Asked again", tone: "info", at: "" };
+  if (st === "canceled") return { label: "Canceled", tone: "muted", at: localShortTime(s.canceled_at || s.finished_at) };
+  if (st === "failed") return { label: "Failed", tone: "bad", at: localShortTime(s.finished_at) };
+  return { label: "No longer waiting", tone: "muted", at: "" };
 }
 
 const OPERATION: Record<string, string> = {
@@ -1467,6 +1538,7 @@ function footText(): string {
   if (state.target?.kind === "signoff") {
     const t = state.target;
     if (state.status && !signoffWaits(t, state.status)) return checked + "This card was for one ask; it no longer waits on it. See where the run is in Intelligence.";
+    if (isQuestion(state.status)) return checked + "Only you can answer, in Intelligence; this card cannot reply for you.";
     if (embedState === "ready" && !signoffNeedsPassword) return checked + "Approve with your signed-in session or reply without approving.";
     if (embedState === "ready") return checked + "Only you can sign off or reply, with your Intelligence password in the panel below; this chat and the agent cannot.";
     return checked + "Sign off in Intelligence; this card cannot sign off.";
@@ -1665,6 +1737,8 @@ function compactRisks(t: Target, d: Row, s: Row): Array<{ danger: boolean; text:
       risks.push({ danger: false, text: str(d.updated_by) && str(d.updated_by) !== str(d.created_by) ? "Edited by " + str(d.updated_by) + ": review the updated schedule before approving." : "Edited: this schedule changed while open; review it again before approving." });
     }
   } else if (t.kind === "signoff") {
+    const why = isQuestion(s) ? onlyYou(t) : "";
+    if (why) risks.push({ danger: false, text: why });
     const n = secretsPending(s);
     if (n) {
       risks.push(t.embedUrl ? { danger: false, text: "Also asks for " + (n === 1 ? "a secret" : n + " secrets") + "." }
@@ -1946,6 +2020,7 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
   if (t.kind === "signoff") {
     const wf = str(d.workflow_name) || str(d.title) || "A run";
     const step = str(d.step_title) || "its sign-off step";
+    if (isQuestion(s)) return { sentence: wf + " has a question for you.", facts: [], subject: str(d.title) || wf };
     const sentence = wf + " wants your sign-off on " + step + ".";
     const facts: Array<[string, string]> = [];
     if (str(d.workflow_name) && str(d.title)) facts.push(["Task", str(d.title)]);
@@ -2048,6 +2123,7 @@ function buildWholeBox(t: Target, d: Row, s: Row, facts: Fact[]): { box: HTMLEle
     }
     wholeLabel = "The run asks";
     wholeText = str(s.ask_text) || str(d.ask_text);
+    if (isQuestion(s)) wholeText = questionText(t, wholeText);
   } else {
     for (const [k, v] of facts) dlFacts.push([k, v]);
   }
@@ -2105,6 +2181,7 @@ function compactDecidedInfo(t: Target, d: Row, s: Row): { label: string; tone: T
     const at = localShortTime(s.approved_at || d.approved_at);
     return { label, tone, at, canUndo: false, canRevoke: false };
   }
+  if (t.kind === "signoff" && isQuestion(s)) return { ...questionEnd(s), canUndo: false, canRevoke: false };
   if (t.kind === "signoff") {
     const st = str(s.status);
     const approvedAt = str(s.approved_at || d.approved_at);
@@ -2180,6 +2257,7 @@ function buildCompactDetails(t: Target, d: Row, s: Row): HTMLElement {
     block(inner, "Input each run gets", str(d.input));
   } else if (t.kind === "signoff") {
     field(meta, "Run", t.id);
+    if (isQuestion(s)) questionPlace(meta, d);
     if (str(d.asked_at)) field(meta, "Asked", when(d.asked_at));
     if (meta.childElementCount) inner.append(meta);
     block(inner, "The run asks", str(s.ask_text) || str(d.ask_text), "prose");
@@ -2217,6 +2295,14 @@ function buildCompactDetails(t: Target, d: Row, s: Row): HTMLElement {
     reportSize();
   });
   return details;
+}
+
+// questionPlace is where a question comes from, which stays folded under it.
+function questionPlace(parent: HTMLElement, d: Row): void {
+  if (str(d.workflow_name)) field(parent, "Task", str(d.title));
+  field(parent, "Step", str(d.step_title));
+  field(parent, "Host", str(d.host));
+  field(parent, "Repo", str(d.repo));
 }
 
 function adviceVerdictLabel(v: string): string {
@@ -2321,6 +2407,11 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
 
   const { sentence, facts, subject } = compactSummaryAndFacts(t, d, s);
   const pending = isPendingTarget();
+  const asks = t.kind === "signoff" && isQuestion(s);
+  if (asks && pending) {
+    openQuestion = t.id + ":" + t.ask;
+    said().textContent = "";
+  }
   const op = str(d.operation) || str(state.args.operation);
   const botEffects = t.kind === "proposal" && showsEffects(op) ? parseBotEffects(d) : [];
   const groupMembers = t.kind === "proposal" && op === "bot_update" ? parseGroupMembers(d) : [];
@@ -2356,7 +2447,21 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     card.append(line);
     if (state.readError) card.append(el("p", "error", state.readError));
     else if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
+    const focused = asks ? document.activeElement : null;
+    const inPanel = panelFocused() || (!!focused?.classList.contains("said") && document.hasFocus());
     body.replaceWith(card);
+    if (asks) {
+      detBtn.setAttribute("aria-expanded", String(state.detailsOpen));
+      line.tabIndex = -1;
+      const ended = openQuestion === t.id + ":" + t.ask;
+      if (ended) {
+        openQuestion = "";
+        said().textContent = whatText;
+      }
+      // Drawing it anew must not lose the focus, which goes to the result only from the panel it replaces.
+      if (focused instanceof HTMLElement && focused.dataset.action === "toggle-details") detBtn.focus();
+      else if ((ended && inPanel) || (focused instanceof HTMLElement && focused.classList.contains("decided-line"))) line.focus();
+    }
     if ((info.canUndo || info.canRevoke) && t.embedUrl.includes("token=b1.") && !t.embedUrl.includes("/bot-groups/")) {
       syncEmbed(embedSlot, t);
     }
@@ -2410,9 +2515,8 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     const adviceEl = buildAdviceEl(t, d, s);
     if (adviceEl) card.append(adviceEl);
   }
-  for (const r of compactRisks(t, d, s)) {
-    card.append(el("p", r.danger ? "risk-box danger" : "risk-box", r.text));
-  }
+  const risks = compactRisks(t, d, s).map((r) => el("p", r.danger ? "risk-box danger" : "risk-box", r.text));
+  if (!asks) card.append(...risks);
   let tooLargeDiff = false;
   if (botEffects.length > 0) {
     const box = el("div", "whole-box");
@@ -2488,6 +2592,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
   });
   bar.append(notice, toggle);
   card.append(column, bar);
+  if (asks) card.append(...risks); // a question comes first; what is said of it is never in the part that is cut
   const keep = previous && previous.textContent === column.textContent;
   const scroll = previous?.scrollTop ?? 0;
   body.replaceWith(card);
@@ -2495,6 +2600,8 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     toggle.click();
     column.scrollTop = scroll;
   }
+  column.classList.toggle("fitted", asks);
+  bar.classList.toggle("fitted", asks);
   const overflow = (): void => {
     bar.classList.toggle("fits", column.scrollHeight <= column.clientHeight + 1);
   };
@@ -2536,6 +2643,9 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
 function render(): void {
   const app = document.getElementById("app");
   if (!app) return;
+  const now = state.target;
+  // A question's Details fold with it as it ends. They can be opened again.
+  if (now && openQuestion === now.id + ":" + now.ask && state.status && !isPendingTarget()) state.detailsOpen = false;
   // M3: omit state.polling and transient embedState in compactMode so unchanged polls never redraw or reset scrollTop.
   const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.deferred, state.detailsOpen, state.changedWhileOpen, state.gone, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable"]);
   if (sig === lastRender) {
@@ -2582,7 +2692,7 @@ function render(): void {
   }
 
   const op = str(d.operation) || str(args.operation);
-  const kind = t?.kind === "signoff" ? ({ ordinary: "Sign-off", required: "Required sign-off", parked: "Sign-off · parked run" }[signoffKind(d)] ?? "Sign-off") : t?.kind === "ask" ? "Question from a run" : t?.kind === "schedule" ? "Workflow schedule" : t?.kind === "agent_token" ? "Agent token request" : OPERATION[op] ?? (t ? "Proposal" : "Intelligence review");
+  const kind = t?.kind === "signoff" ? ({ question: "Question from a run", ordinary: "Sign-off", required: "Required sign-off", parked: "Sign-off · parked run" }[signoffKind(d)] ?? "Sign-off") : t?.kind === "ask" ? "Question from a run" : t?.kind === "schedule" ? "Workflow schedule" : t?.kind === "agent_token" ? "Agent token request" : OPERATION[op] ?? (t ? "Proposal" : "Intelligence review");
   const head = el("header", "head");
   const [label, tone] = statusLabel();
   head.append(el("span", "kind", kind), pill(t ? label : "Waiting for the result", t ? tone : "muted"));
@@ -2593,7 +2703,10 @@ function render(): void {
 
   const meta = el("div", "meta");
   let note = "";
-  if (t?.kind === "signoff") {
+  const question = t?.kind === "signoff" && isQuestion(state.status);
+  if (question) {
+    questionPlace(meta, d);
+  } else if (t?.kind === "signoff") {
     field(meta, "Task", str(d.workflow_name) ? str(d.title) : "");
     field(meta, "Step", str(d.step_title));
     field(meta, "Host", str(d.host));
@@ -2660,7 +2773,8 @@ function render(): void {
     field(meta, "Repo", str(d.repo) || str(args.repo));
   }
   if (t) field(meta, t.kind === "ask" || t.kind === "signoff" ? "Run" : t.kind === "schedule" ? "Schedule" : t.kind === "agent_token" ? "Request" : "Proposal", t.id.slice(0, 8));
-  if (meta.childElementCount) card.append(meta);
+  if (t && question) questionBody(card, t, state.status ?? {}, meta);
+  else if (meta.childElementCount) card.append(meta);
   if (note && isPendingTarget()) {
     const p = el("p", "note", note);
     p.dataset.oneBot = "";
@@ -2672,7 +2786,7 @@ function render(): void {
     const adviceEl = buildAdviceEl(t, d, s);
     if (adviceEl) card.append(adviceEl);
   }
-  if (t?.kind === "signoff") {
+  if (t?.kind === "signoff" && !question) {
     const waits = !!state.status && signoffWaits(t, state.status);
     block(card, waits ? "The run asks" : "The run asked", str(s.ask_text) || str(d.ask_text), "prose");
     let review: Json | undefined = s.review ?? d.review;
@@ -2803,12 +2917,31 @@ function render(): void {
 
   body.replaceWith(card);
   syncEmbed(embedSlot, t);
-  const chatKey = t ? t.kind + ":" + t.id : "";
+  // Beside a question the box would look like the place to answer it, or to paste the secret it asks for.
+  const chats = t && !t.question && !question ? t : null;
+  const chatKey = chats ? chats.kind + ":" + chats.id : "";
   if (chatKey !== chatFor) {
     chatFor = chatKey;
-    chatSlot.replaceChildren(...(t ? [chatBox(t)] : []));
+    chatSlot.replaceChildren(...(chats ? [chatBox(chats)] : []));
   }
   reportSize();
+}
+
+// questionBody is a question outside Bots: its words first, then why only the owner answers it and what
+// it offers, with the rest folded. There is nothing here to answer it with.
+function questionBody(card: HTMLElement, t: Target, s: Row, meta: HTMLElement): void {
+  block(card, "The run asks", questionText(t, str(s.ask_text)), "prose");
+  const why = onlyYou(t);
+  if (why) card.append(el("p", "note", why));
+  block(card, "It offers", choiceTexts(s).join("\n"), "prose");
+  const details = el("details", "card-details");
+  details.open = state.detailsOpen;
+  details.append(el("summary", "", "Details"), meta);
+  details.addEventListener("toggle", () => {
+    state.detailsOpen = details.open;
+    reportSize();
+  });
+  card.append(details);
 }
 
 function renderPrefill(card: HTMLElement): void {

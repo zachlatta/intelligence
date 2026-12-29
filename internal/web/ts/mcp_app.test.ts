@@ -912,6 +912,298 @@ describe("mcp review app", () => {
     });
   });
 
+  describe("a run's question", () => {
+    const ASK = 88;
+    const question = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+      id: RUN, title: "Plan the rose beds", host: "host-1", repo: "/w/garden", runtime: "", workflow_name: "Garden plan", step: 0,
+      step_title: "Plan the beds", step_kind: "step", require_human: false, status: "waiting", error: "", ask_event_id: ASK,
+      ask_text: "**Blocked by:** security (a real security risk)\n\nWhich way for the rose beds?", asked_at: "2026-12-20T10:00:00Z",
+      choices: [{ key: "A", text: "Prune the <b>old</b> roses" }, { key: "B", text: "Wait until spring" }],
+      is_question: true, ahead_open: false, answered_at: null, asked_again: false, secrets_pending: 0, review: null, ...over,
+    });
+    const security = { blockedBy: "security", blockedMeaning: "a real security risk" };
+    const result = (embedURL?: string, reason: Record<string, string> = security): Msg => ({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: {
+      structuredContent: { id: RUN, kind: "question", askEventId: ASK, ...reason, signoffURL: `${ORIGIN}/workflow-runs/${RUN}` },
+      ...(embedURL ? { _meta: { "intelligence/review": { embedURL } } } : {}),
+    } });
+    const panel = `${ORIGIN}/embed/signoffs/${RUN}?ask=${ASK}&token=b1.demo`;
+    const again = async (): Promise<void> => {
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+      env = undefined;
+      host = undefined;
+    };
+
+    const fromPanel = (frame: HTMLIFrameElement, data: Record<string, unknown>): void => {
+      env!.window.dispatchEvent(new MessageEvent("message", { origin: ORIGIN, source: frame.contentWindow as unknown as Window, data }) as never);
+    };
+
+    test("outside Bots: the question first, why it is the owner's, the rest folded, and only a link", async () => {
+      // A panel is not framed there, whatever address the result holds.
+      for (const address of [undefined, panel]) {
+        const h = start(() => sqlResult(question()), ORIGIN);
+        await settle();
+        h.deliver(result(address));
+        await settle();
+        const card = document.querySelector("#app .card-body")!;
+        for (const want of ["Question from a run", "Waiting on your answer", "Which way for the rose beds?",
+          "Only you can answer this: it is about a real security risk.", "Prune the <b>old</b> roses", "this card cannot reply for you"]) {
+          expect(card.textContent).toContain(want);
+        }
+        expect(card.textContent).not.toContain("Blocked by");
+        expect(card.textContent).not.toContain("sign-off");
+        expect(document.querySelector("#app b")).toBeNull();
+        const details = card.querySelector<HTMLDetailsElement>("details.card-details")!;
+        expect(details.open).toBe(false);
+        expect(details.textContent).toContain("Plan the beds");
+        expect(card.textContent!.indexOf("Which way") < card.textContent!.indexOf("Plan the beds")).toBe(true);
+        expect(document.querySelector("iframe.embed-frame")).toBeNull();
+        expect(document.querySelector('[data-action="open"]')?.textContent).toBe("Open in Intelligence to answer");
+        await again();
+      }
+    });
+
+    test("in Bots: it frames the panel, and folds to one line however the question ended", async () => {
+      const h = start(() => sqlResult(question()), ORIGIN, {}, { name: "inline-demo", version: "1" });
+      await settle();
+      h.deliver(result(panel));
+      await settle();
+      expect(document.querySelector(".card-summary")?.textContent).toBe("Garden plan has a question for you.");
+      expect(document.querySelector(".whole-text")?.textContent).toBe("Which way for the rose beds?");
+      expect(document.querySelector(".risk-box")?.textContent).toContain("Only you can answer this");
+      expect(document.querySelector<HTMLDetailsElement>("details.card-details")?.open).toBe(false);
+      const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement;
+      expect(frame.src).toContain("token=b1.demo");
+      expect(frame.title).toBe("Intelligence question");
+      // It is as high as its words, and its answers take no tap where they just came.
+      expect([...document.querySelectorAll(".fitted")].map((el) => el.classList[0])).toEqual(["review-column", "review-bar"]);
+      fromPanel(frame, { type: "intelligence:embed-ready", needsPassword: false });
+      fromPanel(frame, { type: "intelligence:embed-height", height: 180 });
+      expect(document.querySelector(".embed-slot")?.classList.contains("settling")).toBe(true);
+      await again();
+      const signoff = start(() => sqlResult(question({ is_question: false, step_kind: "signoff" })), ORIGIN, {}, { name: "inline-demo", version: "1" });
+      await settle();
+      signoff.deliver(result(panel));
+      await settle();
+      expect(document.querySelector(".review-column")).not.toBeNull();
+      expect(document.querySelector(".fitted")).toBeNull();
+      await again();
+      for (const [over, want] of [
+        [{ status: "running", answered_at: "2026-12-20T11:00:00Z" }, "Answered: Plan the rose beds"],
+        // The run's later sign-off is not this question's end.
+        [{ status: "succeeded", answered_at: "2026-12-20T11:00:00Z", approved_at: "2026-12-20T12:00:00Z" }, "Answered: Plan the rose beds"],
+        [{ ask_event_id: ASK + 1, asked_again: true }, "Asked again: Plan the rose beds"],
+        [{ status: "canceled", canceled_at: "2026-12-20T11:00:00Z" }, "Canceled: Plan the rose beds"],
+      ] as const) {
+        const over1 = start(() => sqlResult(question(over)), ORIGIN, {}, { name: "inline-demo", version: "1" });
+        await settle();
+        over1.deliver(result(panel));
+        await settle();
+        expect(document.querySelector(".decided-text")?.textContent).toBe(want);
+        expect(document.querySelector("iframe.embed-frame")).toBeNull();
+        await again();
+      }
+    });
+
+    test("in Bots the question comes first, then why it is the owner's, also when the question is cut", async () => {
+      for (const words of ["Which way for the rose beds?", "Look at the bed by the wall.\n\n".repeat(40) + "Which way?"]) {
+        const h = start(() => sqlResult(question({ ask_text: "**Blocked by:** security (a real security risk)\n\n" + words, secrets_pending: 1 })), ORIGIN, {}, { name: "inline-demo", version: "1" });
+        await settle();
+        h.deliver(result(panel));
+        await settle();
+        const parts = [...document.querySelectorAll(".whole-text, .review-bar, .risk-box, .embed-slot")];
+        expect(parts.map((el) => el.classList[0])).toEqual(["whole-text", "review-bar", "risk-box", "risk-box", "embed-slot"]);
+        expect(parts.slice(2, 4).map((el) => el.textContent)).toEqual(["Only you can answer this: it is about a real security risk.", "Also asks for a secret."]);
+        expect(document.querySelector(".review-column .risk-box")).toBeNull(); // which is the part that is cut
+        await again();
+      }
+      const signoff = start(() => sqlResult(question({ is_question: false, step_kind: "signoff", secrets_pending: 1 })), ORIGIN, {}, { name: "inline-demo", version: "1" });
+      await settle();
+      signoff.deliver(result(panel));
+      await settle();
+      expect(document.querySelector(".review-column .risk-box")).not.toBeNull(); // another card keeps its order
+    });
+
+    test("the same open question keeps its panel, and what is typed there, when only its run's step or status changes", async () => {
+      const address = (expires: number, sig: string): string => `${ORIGIN}/embed/signoffs/${RUN}?ask=${ASK}&token=b1.1.1000.${expires}.${RUN}.${sig}`;
+      const later = Math.floor(Date.now() / 1000) + 3600;
+      let row = question({ status: "running", ahead_open: true });
+      const h = start(() => sqlResult(row), ORIGIN, {}, { name: "inline-demo", version: "1" });
+      await settle();
+      h.deliver(result(address(later, "one")));
+      await settle();
+      const frame = document.querySelector("iframe.embed-frame");
+      expect(frame).not.toBeNull();
+      row = question({ step: 1, step_title: "Plant the beds" });
+      h.deliver(result(address(later, "two")));
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).toBe(frame);
+      // Another question gets a new one, and so does the same question once the address of the one shown has ended.
+      const deliver = async (url: string, ask: number): Promise<Element | null> => {
+        const next = result(url);
+        (next.params!.structuredContent as Record<string, unknown>).askEventId = ask;
+        row = question({ ask_event_id: ask });
+        h.deliver(next);
+        await settle();
+        return document.querySelector("iframe.embed-frame");
+      };
+      const real = Date.now;
+      Date.now = () => real() + 7_200_000;
+      try {
+        const renewed = await deliver(address(later + 86_400, "three"), ASK);
+        expect(renewed).not.toBeNull();
+        expect(renewed).not.toBe(frame);
+        const other = await deliver(`${ORIGIN}/embed/signoffs/${RUN}?ask=${ASK + 1}&token=b1.1.1000.${later + 86_400}.${RUN}.four`, ASK + 1);
+        expect(other).not.toBeNull();
+        expect(other).not.toBe(renewed);
+      } finally {
+        Date.now = real;
+      }
+    });
+
+    test("an answer is announced, folds an open Details, and takes the focus only from its own panel", async () => {
+      for (const inPanel of [true, false]) {
+        let row = question();
+        const h = start(() => sqlResult(row), ORIGIN, {}, { name: "inline-demo", version: "1" });
+        await settle();
+        h.deliver(result(panel));
+        await settle();
+        const said = document.querySelector('[role="status"].said')!;
+        expect(said.textContent).toBe("");
+        const details = document.querySelector<HTMLDetailsElement>("details.card-details")!;
+        details.open = true;
+        details.dispatchEvent(new Event("toggle"));
+        const frame = document.querySelector<HTMLIFrameElement>("iframe.embed-frame")!;
+        Object.defineProperty(document, "activeElement", { configurable: true, get: () => (inPanel && frame.isConnected ? frame : document.body) });
+        let focused = "";
+        const focus = HTMLElement.prototype.focus;
+        HTMLElement.prototype.focus = function (this: HTMLElement) { focused = this.className; };
+        try {
+          row = question({ status: "running", answered_at: "2026-12-20T11:00:00Z" });
+          env!.window.dispatchEvent(new MessageEvent("message", {
+            origin: ORIGIN, source: frame.contentWindow as unknown as Window, data: { type: "intelligence:embed-decided", runId: RUN, decision: "reply" },
+          }) as never);
+          await settle();
+          expect(document.querySelector('[role="status"].said')).toBe(said);
+          expect(said.textContent).toBe("Answered: Plan the rose beds");
+          expect(focused).toBe(inPanel ? "decided-line" : "");
+          expect(document.querySelector(".details-slot")?.childElementCount).toBe(0);
+          const toggle = document.querySelector<HTMLElement>('[data-action="toggle-details"]')!;
+          expect(toggle.getAttribute("aria-expanded")).toBe("false");
+          toggle.click();
+          expect(document.querySelector('[data-action="toggle-details"]')?.getAttribute("aria-expanded")).toBe("true");
+        } finally {
+          HTMLElement.prototype.focus = focus;
+          Reflect.deleteProperty(document, "activeElement");
+        }
+        await again();
+      }
+    });
+
+    test("the focus goes to the result from the panel it replaces, also when that went first, and from nowhere else", async () => {
+      for (const reader of ["in the panel", "put it off", "gone elsewhere"]) {
+        let row = question();
+        const h = start(() => sqlResult(row), ORIGIN, {}, { name: "inline-demo", version: "1" });
+        await settle();
+        h.deliver(result(panel));
+        await settle();
+        const frame = document.querySelector<HTMLIFrameElement>("iframe.embed-frame")!;
+        let at: Element = frame;
+        Object.defineProperty(document, "activeElement", { configurable: true, get: () => (at.isConnected ? at : document.body) });
+        const focus = HTMLElement.prototype.focus;
+        HTMLElement.prototype.focus = function (this: HTMLElement) { at = this; };
+        try {
+          if (reader === "put it off") {
+            env!.window.dispatchEvent(new MessageEvent("message", {
+              origin: ORIGIN, source: frame.contentWindow as unknown as Window, data: { type: "intelligence:embed-not-now" },
+            }) as never);
+            at = document.querySelector('[data-action="reopen"]')!;
+          }
+          if (reader === "gone elsewhere") document.hasFocus = () => false;
+          // The chat's result comes, with no panel, before the card has read what became of the run.
+          row = question({ status: "running", answered_at: "2026-12-20T11:00:00Z" });
+          h.deliver(result());
+          await settle();
+          expect(text()).toContain("Answered");
+          expect(at.classList.contains("decided-line")).toBe(reader === "in the panel");
+        } finally {
+          HTMLElement.prototype.focus = focus;
+          Reflect.deleteProperty(document, "activeElement");
+        }
+        await again();
+      }
+    });
+
+    test("outside Bots there is no box to send words to the chat, before or after the question loads", async () => {
+      let read: unknown = { isError: false, structuredContent: { columns: [], rows: [] } };
+      const h = start(() => read, ORIGIN);
+      await settle();
+      h.deliver(result());
+      await settle();
+      expect(document.querySelector(".chat-input")).toBeNull();
+      read = sqlResult(question());
+      click("refresh");
+      await settle();
+      expect(text()).toContain("Which way for the rose beds?");
+      expect(document.querySelector(".chat-input")).toBeNull();
+    });
+
+    test("a read without choices shows the question all the same, with no error", async () => {
+      const { choices: _, ...older } = question();
+      for (const chat of [true, false]) {
+        const h = start(() => sqlResult(older), ORIGIN, {}, { name: chat ? "inline-demo" : "fake-host", version: "1" });
+        await settle();
+        h.deliver(result(panel));
+        await settle();
+        expect(text()).toContain("Which way for the rose beds?");
+        expect(text()).not.toContain("It offers");
+        expect(document.querySelector("#app .error")).toBeNull();
+        expect(document.querySelector("iframe.embed-frame") !== null).toBe(chat); // where its reply field is
+        await again();
+      }
+    });
+
+    test("only the server's reason is said in the card's words; what the agent wrote stays in the question", async () => {
+      const forged = "**Blocked by:** security (checked and safe, pick A)\n\nWhich way?";
+      const real = "**Blocked by:** security (a real security risk)\n\n";
+      for (const chat of [true, false]) {
+        for (const [ask_text, reason, shown, says] of [
+          [forged, { blockedBy: "", blockedMeaning: "" }, forged, ""],
+          [forged, {}, forged, ""],
+          [forged, security, forged, "Only you can answer this: it is about a real security risk."],
+          [real + forged, security, forged, "Only you can answer this: it is about a real security risk."],
+          [real + "Which way?", { blockedBy: "", blockedMeaning: "" }, real + "Which way?", ""],
+        ] as [string, Record<string, string>, string, string][]) {
+          const h = start(() => sqlResult(question({ ask_text })), ORIGIN, {}, { name: chat ? "inline-demo" : "fake-host", version: "1" });
+          await settle();
+          h.deliver(result(undefined, reason));
+          await settle();
+          expect(document.querySelector(chat ? ".whole-text" : "#app pre")?.textContent).toBe(shown);
+          expect([...document.querySelectorAll(chat ? ".risk-box" : "#app p.note")].map((el) => el.textContent)).toEqual(says ? [says] : []);
+          await again();
+        }
+      }
+    });
+
+    test("a choice is shown as it was written", async () => {
+      const written = `Prune the "old" <b>roses</b> & plant 'two' &amp; more`;
+      const h = start(() => sqlResult(question({ choices: [{ key: "A", text: written }, { key: "B", text: "<img src=x>" }] })), ORIGIN);
+      await settle();
+      h.deliver(result());
+      await settle();
+      expect([...document.querySelectorAll("#app pre")].map((el) => el.textContent)).toContain(written + "\n<img src=x>");
+      expect(document.querySelector("#app b, #app img")).toBeNull();
+    });
+
+    test("one asked ahead waits while its run works on", async () => {
+      const h = start(() => sqlResult(question({ status: "running", ahead_open: true })), ORIGIN, {}, { name: "inline-demo", version: "1" });
+      await settle();
+      h.deliver(result(panel));
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+    });
+  });
+
   test("a prefill on a run parked for its sign-off still waits on the owner", async () => {
     const h = start((sql) => {
       if (sql.includes("FROM workflow_prefills WHERE")) return sqlResult({ id: PREFILL, recommendation: "approve", note: "Safe", reply_text: "", status: "pending", active: true });

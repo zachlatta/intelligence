@@ -116,6 +116,9 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--ring, va
 .review-column .whole-text, .review-column .fact-text { max-height: none; overflow: visible; }
 .review-bar { display: flex; align-items: center; justify-content: space-between; gap: 4px; height: 42px; font-size: 12px; }
 .review-bar.fits { visibility: hidden; }
+/* A question is as high as its words, up to the same height, so its answers stand right under it. */
+.review-column.fitted { height: auto; max-height: 193px; }
+.review-bar.fitted.fits { display: none; }
 .review-bar button.link { min-height: 40px; padding: 0; font-size: 12.5px; }
 .review-bar .note { margin: 0; }
 .card-summary { margin: 0; font-size: 13.5px; font-weight: 500; line-height: 1.4; overflow-wrap: anywhere; }
@@ -155,6 +158,9 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--ring, va
 /* In the review column the column scrolls, not the text (.review-column above). */
 .fact-text { max-height: 12em; overflow-y: auto; overscroll-behavior: contain; }
 .whole-text:focus-visible, .fact-text:focus-visible { outline: 2px solid var(--ring, var(--c-info)); outline-offset: -2px; }
+/* For a screen reader only: what became of a question. */
+.said { position: absolute; top: 0; left: 0; width: 1px; height: 1px; margin: 0; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.decided-line:focus { outline: none; }
 /* The panel's place has its height before the panel is there, and takes no tap while it settles. */
 .card.compact .embed-slot { position: relative; }
 .card.compact .embed-slot.settling > * { pointer-events: none; }
