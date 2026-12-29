@@ -345,6 +345,212 @@ describe("Needs you review cards", () => {
     });
   });
 
+  test("a run's choices are buttons beside the reply field, and a tap sends the choice's key with its ask, once", async () => {
+    const saved = globalThis.fetch;
+    const sent: unknown[] = [];
+    const written = `Sage "green" <b>both</b> coats & 'trim' &amp; more`;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (String(url).startsWith("/api/sql")) {
+        return Response.json({ columns: [], rows: [["Paint the shed", "Which color?", 42, JSON.stringify([{ key: "A", text: written }, { key: "B", text: "Slate" }])]], rowCount: 1 });
+      }
+      if (String(url).endsWith("/reply")) sent.push(JSON.parse(String(init?.body)));
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    try {
+      renderNeeds([need("r1", { kind: "run", action: "answer", revision: 0 })]);
+      await new Promise((resolve) => setTimeout(resolve, 520)); // the rows settle
+      flushSync(() => container.querySelector<HTMLElement>("[data-answer-run]")!.click());
+      await new Promise((resolve) => setTimeout(resolve, 560)); // the question loads, and its buttons settle
+      const buttons = [...container.querySelectorAll<HTMLButtonElement>("[data-choice]")];
+      expect(buttons.map((b) => b.textContent)).toEqual([written, "Slate"]);
+      expect(container.querySelector("[data-choices] b")).toBeNull();
+      expect(container.querySelector("[data-answer-input]")).not.toBeNull();
+      flushSync(() => buttons[0]!.click());
+      flushSync(() => buttons[0]!.click());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(sent).toEqual([{ choice: "A", askEventId: 42 }]);
+    } finally {
+      globalThis.fetch = saved;
+    }
+  });
+
+  test("a run's question read without choices has the reply field, and no error", async () => {
+    const saved = globalThis.fetch;
+    const sent: unknown[] = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (String(url).startsWith("/api/sql")) return Response.json({ columns: [], rows: [["Paint the shed", "Which color?", 42]], rowCount: 1 });
+      if (String(url).endsWith("/reply")) sent.push(JSON.parse(String(init?.body)));
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    try {
+      engine.setRunAnswerDraft("r1", "Sage", 42); // typed before, so the row opens with it
+      renderNeeds([need("r1", { kind: "run", action: "answer", revision: 0 })]);
+      await new Promise((resolve) => setTimeout(resolve, 1100)); // it opens, loads and settles
+      expect(container.querySelector("[data-whole-text]")?.textContent).toBe("Which color?");
+      expect(container.querySelector("[data-choices], [role=alert]")).toBeNull();
+      expect(container.querySelector<HTMLTextAreaElement>("[data-answer-input]")?.value).toBe("Sage");
+      flushSync(() => container.querySelector<HTMLElement>("[data-send-answer]")!.click());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(sent).toEqual([{ text: "Sage", askEventId: 42 }]);
+    } finally {
+      globalThis.fetch = saved;
+    }
+  });
+
+  describe("a run's question", () => {
+    const question = (ask: number, words: string, a: string): unknown[] => ["Paint the shed", words, ask, JSON.stringify([{ key: "A", text: a }, { key: "B", text: "Wait" }])];
+    const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+    const at = (sel: string): HTMLElement | null => container.querySelector<HTMLElement>(sel);
+    const run = (ask: number): NeedsYouRow => need("r1", { kind: "run", action: "answer", revision: 0, exposureRevision: ask });
+    const saved = globalThis.fetch;
+    let row: unknown[];
+    let hold: Promise<void> | null;
+    let answered: Promise<void> | null;
+    let status: number;
+    let sent: unknown[];
+    beforeEach(() => {
+      row = question(42, "Which color?", "Keep both");
+      hold = null;
+      answered = null;
+      status = 204;
+      sent = [];
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        if (String(url).startsWith("/api/sql")) {
+          await hold;
+          return Response.json({ columns: [], rows: [row], rowCount: 1 });
+        }
+        if (String(url).endsWith("/reply")) {
+          sent.push(JSON.parse(String(init?.body)));
+          await answered;
+          if (status === 409) return Response.json({ error: "This question was answered. Here is the new one." }, { status });
+        }
+        return new Response(null, { status: 204 });
+      }) as typeof fetch;
+    });
+    afterEach(() => { globalThis.fetch = saved; });
+    const open = async (): Promise<void> => {
+      renderNeeds([run(42)]);
+      await pause(520);
+      flushSync(() => at("[data-answer-run]")!.click());
+      await pause(560);
+    };
+
+    test("a stale answer takes the old buttons away at once, and none of them comes back for the new question", async () => {
+      await open();
+      const old = at("[data-choice=A]")!;
+      let release: () => void = () => {};
+      hold = new Promise((resolve) => { release = resolve; });
+      row = question(50, "Remove which?", "Remove both");
+      status = 409;
+      flushSync(() => old.click());
+      await pause(20);
+      expect(at("[data-choice], [data-answer-input], [data-send-answer]")).toBeNull(); // the new question is not here yet
+      release();
+      status = 204;
+      await pause(560);
+      const fresh = at("[data-choice=A]")!;
+      expect(fresh.textContent).toBe("Remove both");
+      expect(fresh).not.toBe(old);
+      old.click(); // a key held on it since, let go now
+      expect(sent).toEqual([{ choice: "A", askEventId: 42 }]);
+      expect(at("[data-stale-ask]")?.textContent).toBe("This question was answered. Here is the new one.");
+      flushSync(() => fresh.click());
+      await pause(20);
+      expect(sent[1]).toEqual({ choice: "A", askEventId: 50 });
+    });
+
+    test("a new question of the run replaces an open one, and keeps the words with the notice, also once closed and opened", async () => {
+      await open();
+      const old = at("[data-choice=A]")!;
+      flushSync(() => engine.setRunAnswerDraft("r1", "Sage", 42));
+      row = question(50, "Remove which?", "Remove both");
+      renderNeeds([run(50)]);
+      await pause(20);
+      expect(at("[data-choice=A]")).not.toBe(old);
+      expect(at("[data-whole-text]")?.textContent).toBe("Remove which?");
+      for (let i = 0; i < 2; i++) {
+        expect((at("[data-answer-input]") as HTMLTextAreaElement).value).toBe("Sage");
+        expect(at("[data-stale-ask]")).not.toBeNull();
+        flushSync(() => at("[data-expand]")!.click());
+        flushSync(() => at("[data-expand]")!.click());
+        await pause(20);
+      }
+      expect(engine.store.get().runAnswerDrafts.r1).toEqual({ text: "Sage", askEventId: 42 });
+    });
+
+    test("a press that comes too early, or on a choice beside typed words, says that nothing was sent", async () => {
+      renderNeeds([run(42)]);
+      await pause(520);
+      flushSync(() => at("[data-answer-run]")!.click());
+      await pause(20);
+      const note = at("[data-answer-note]")!;
+      expect(note.getAttribute("role")).toBe("status");
+      flushSync(() => at("[data-choice=A]")!.click());
+      expect(note.textContent).toBe("Nothing sent. Tap again.");
+      flushSync(() => at("[data-expand]")!.click());
+      flushSync(() => engine.setRunAnswerDraft("r1", "Sage", 42));
+      flushSync(() => at("[data-expand]")!.click());
+      await pause(560);
+      flushSync(() => at("[data-choice=A]")!.click());
+      expect(at("[data-answer-note]")?.textContent).toBe("Nothing sent. Clear what you typed, or use Send answer.");
+      expect(sent).toEqual([]);
+      expect((at("[data-answer-input]") as HTMLTextAreaElement).value).toBe("Sage");
+    });
+
+    test("a press on a button that has just moved, or moved while it was held, sends nothing and says so", async () => {
+      await open();
+      const button = at("[data-choice=A]")!;
+      const mouse = (type: string): void => { flushSync(() => { button.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, detail: 1 })); }); };
+      const move = (top: number): void => { button.getBoundingClientRect = () => ({ left: 0, top, width: 100, height: 44 }) as DOMRect; };
+      move(50); // a row above it grew
+      mouse("pointerdown");
+      mouse("click");
+      expect(sent).toEqual([]);
+      expect(at("[data-answer-note]")?.textContent).toBe("Nothing sent. Tap again.");
+      await pause(520);
+      mouse("pointerdown");
+      move(90);
+      await pause(40);
+      move(50);
+      await pause(560); // it is back, and the pause is over
+      mouse("click");
+      expect(sent).toEqual([]);
+      mouse("pointerdown");
+      mouse("click");
+      await pause(20);
+      expect(sent).toEqual([{ choice: "A", askEventId: 42 }]);
+    });
+
+    test("a late answer does not close the row of the run's next question", async () => {
+      await open();
+      let release: () => void = () => {};
+      answered = new Promise((resolve) => { release = resolve; });
+      flushSync(() => at("[data-choice=A]")!.click());
+      renderNeeds([]); // the server knew first
+      row = question(50, "Remove which?", "Remove both");
+      renderNeeds([run(50)]);
+      await pause(520);
+      if (!at("[data-whole]")) flushSync(() => at("[data-answer-run]")!.click());
+      release();
+      await pause(40);
+      expect(at("[data-whole-text]")?.textContent).toBe("Remove which?");
+      expect(at("[data-choice=A]")).not.toBeNull();
+    });
+
+    test("an answered one folds to a line until the server drops it, and the next one of its run is open to answer", async () => {
+      await open();
+      flushSync(() => at("[data-choice=B]")!.click());
+      await pause(20);
+      expect(at("[data-answered]")?.textContent).toContain("Answered: ask r1");
+      expect(at("[data-choice], [data-answer-run]")).toBeNull();
+      renderNeeds([run(50)]);
+      expect(at("[data-answered]")).toBeNull();
+      expect(at("[data-answer-run]")).not.toBeNull();
+      renderNeeds([]);
+      expect(at("[data-need-id=r1]")).toBeNull();
+    });
+  });
+
   test("a run request names the bot its filer only claims to be, not the words that claim it", () => {
     renderNeeds([
       need("r1", { botId: "bot-1", asker: "Fern", askerKind: "claimed", askerVerified: false, askerClaimed: "bot/fern turn aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" }),

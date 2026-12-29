@@ -62,6 +62,11 @@ function unsent(m: OutMessage, nameOf: (botId: string) => string, now: number): 
   };
 }
 
+/** answeredHere says whether the question a run's row shows was answered on this page: that one or a newer one. */
+export function answeredHere(n: Pick<NeedsYouRow, "kind" | "id" | "action" | "exposureRevision">, answered: Readonly<Record<string, number>>): boolean {
+  return n.kind === "run" && n.action === "answer" && n.exposureRevision !== undefined && n.exposureRevision <= (answered[n.id] ?? 0);
+}
+
 export interface NeedLists {
   recent: Need[];
   older: Need[];
@@ -116,6 +121,12 @@ export interface Preview {
   textLabel: string;
   text: string; // whole, as it was written (or plain text for a run's ask)
   askEventId?: number; // for a waiting run's question: the ask event id the answer is bound to
+  choices?: Choice[]; // the answers the run offered with that ask, each a button
+}
+
+export interface Choice {
+  key: string;
+  text: string;
 }
 
 /** askFormRe mirrors needs_you.go's askFormRe: strips a leading "**Blocked by:** <category>: " line. */
@@ -206,10 +217,22 @@ export function plainRunQuestion(raw: string): string {
 export function previewQuery(n: Pick<Need, "kind" | "id" | "revision">): string {
   const id = sqlLiteral(n.id);
   if (n.kind === "permission") return `SELECT title, detail FROM needs_you WHERE kind = 'permission' AND id = ${id}::uuid`;
-  if (n.kind === "run") return `SELECT n.title, n.detail, coalesce((SELECT max(e.id) FROM workflow_run_events e WHERE e.run_id = n.id AND e.kind = 'ask'), 0) FROM needs_you n WHERE n.kind = 'run' AND n.id = ${id}::uuid AND n.action = 'answer'`;
+  if (n.kind === "run") return `SELECT n.title, n.detail, coalesce((SELECT max(e.id) FROM workflow_run_events e WHERE e.run_id = n.id AND e.kind = 'ask'), 0),
+(SELECT e.choices::text FROM workflow_run_events e WHERE e.run_id = n.id AND e.kind = 'ask' ORDER BY e.id DESC LIMIT 1) FROM needs_you n WHERE n.kind = 'run' AND n.id = ${id}::uuid AND n.action = 'answer'`;
   return `SELECT p.summary, p.input, p.before_state->>'name', p.repo, p.before_state->'definition'->'project'->>'mode', p.before_state->'definition'->'project'->>'directory',
 p.host, p.before_state->'definition'->>'host', (SELECT count(*) FROM workflow_proposal_dependencies d WHERE d.proposal_id = p.id)
 FROM workflow_proposals p WHERE p.id = ${id}::uuid AND p.revision = ${Math.trunc(n.revision)} AND p.status = 'pending'`;
+}
+
+/** choicesOf reads an ask's choices (workflow_run_events.choices), none when it has none. */
+function choicesOf(raw: string): Choice[] {
+  if (!raw) return [];
+  try {
+    const all: unknown = JSON.parse(raw);
+    return Array.isArray(all) ? all.filter((c): c is Choice => typeof c?.key === "string" && typeof c?.text === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 /** previewOf is previewQuery's answer, or null when what was asked is gone or was changed. */
@@ -219,11 +242,12 @@ export function previewOf(kind: string, rows: unknown[][]): Preview | null {
   if (kind === "permission") return { facts: [["Asks", row[0] ?? ""]], textLabel: "Why", text: row[1] ?? "" };
   if (kind === "run") {
     const askEventId = Number(row[2] || 0);
+    const choices = choicesOf(row[3] ?? "");
     return {
       facts: [["Run", row[0] ?? ""]],
       textLabel: "Question",
       text: plainRunQuestion(row[1] ?? ""),
-      ...(Number.isFinite(askEventId) && askEventId > 0 ? { askEventId } : {}),
+      ...(Number.isFinite(askEventId) && askEventId > 0 ? { askEventId, ...(choices.length ? { choices } : {}) } : {}),
     };
   }
   const [summary = "", input = "", workflow = "", repo = "", mode = "", directory = "", host = "", ownHost = "", after = "0"] = row;

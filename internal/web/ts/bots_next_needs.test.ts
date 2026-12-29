@@ -6,7 +6,7 @@ import type { BotRosterRow, NeedsYouRow } from "./api/types.gen.ts";
 import type { OutMessage } from "./bots_next/chatstate.ts";
 import { Engine } from "./bots_next/engine.ts";
 import type { KeyValue } from "./bots_next/memory.ts";
-import { rowKey, cardURL, foldNeeds, needLists, plainRunQuestion, previewOf, previewQuery, waited, type Need } from "./bots_next/needs.ts";
+import { answeredHere, rowKey, cardURL, foldNeeds, needLists, plainRunQuestion, previewOf, previewQuery, waited, type Need } from "./bots_next/needs.ts";
 import { NeedsYou } from "./bots_next/needsyou.tsx";
 import { EngineContext } from "./bots_next/ui.tsx";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
@@ -266,6 +266,39 @@ describe("settling", () => {
       text: "Should we use sage green or slate-blue for the shed (https://example.com/shed)?\n\nSecond paragraph with details.",
       askEventId: 42,
     });
+  });
+
+  test("previewOf reads the choices a run offered, and only with the ask they go with", () => {
+    const raw = JSON.stringify([{ key: "A", text: "Sage" }, { key: "B", text: "Slate" }]);
+    expect(previewOf("run", [["Paint the shed", "Which?", 42, raw]])?.choices).toEqual([{ key: "A", text: "Sage" }, { key: "B", text: "Slate" }]);
+    for (const row of [["Paint the shed", "Which?", 42, null], ["Paint the shed", "Which?", 0, raw], ["Paint the shed", "Which?", 42, "{"], ["Paint the shed", "Which?", 42]]) {
+      expect(previewOf("run", [row])?.choices).toBeUndefined();
+    }
+  });
+
+  test("an answer clears and settles only what belongs to the ask it answered", async () => {
+    const run = (ask: number): NeedsYouRow => need("r-1", { kind: "run", action: "answer", revision: 0, exposureRevision: ask });
+    FakeEventSource.sources[0]?.emit("needs", { items: [run(42)], total: 1 });
+    let done: (r: Response) => void = () => {};
+    globalThis.fetch = (() => new Promise((resolve) => { done = resolve; })) as unknown as typeof fetch;
+    engine.setRunAnswerDraft("r-1", "Sage", 42);
+    const late = engine.replyRun(first(), "Sage", 42);
+    // The run went on and asks again before the answer to the first question is known here.
+    FakeEventSource.sources[0]?.emit("needs", { items: [run(50)], total: 1 });
+    engine.setRunAnswerDraft("r-1", "Slate", 50);
+    done(new Response(null, { status: 204 }));
+    expect(await late).toBe("ok");
+    expect(engine.store.get().runAnswerDrafts["r-1"]).toEqual({ text: "Slate", askEventId: 50 });
+    expect(shown()).toHaveLength(1);
+    expect(answeredHere(first(), engine.store.get().answered)).toBe(false);
+    expect(answeredHere({ ...first(), exposureRevision: 42 }, engine.store.get().answered)).toBe(true);
+    // Words written for an earlier question and sent for this one are gone with it.
+    engine.setRunAnswerDraft("r-1", "Slate", 42);
+    const next = engine.replyRun(first(), "Slate", 50);
+    done(new Response(null, { status: 204 }));
+    expect(await next).toBe("ok");
+    expect(engine.store.get().runAnswerDrafts["r-1"]).toBeUndefined();
+    expect(answeredHere(first(), engine.store.get().answered)).toBe(true);
   });
 
   test("replyRun sends askEventId and returns stale without settling on 409 stale ask", async () => {

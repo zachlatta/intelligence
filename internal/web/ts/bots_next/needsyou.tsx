@@ -1,17 +1,22 @@
 // Waiting requests use the same review app in the roster and the chat.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { querySQLRows } from "../api/client";
+import { watchAim, type Aim } from "../lib/aim";
 import { PANEL_PX } from "../lib/review_size";
 import type { BotRosterRow } from "../api/types.gen";
 import { McpApp } from "./message";
 import { Engine } from "./engine";
 import { useShownCards, WeeklyClosures } from "./history";
-import { cardURL, foldNeeds, keepHeld, needLists, NEEDS_SHOWN, rowKey, previewOf, previewQuery, steadyOrder, waited, type Need, type Preview } from "./needs";
+import { answeredHere, cardURL, foldNeeds, keepHeld, needLists, NEEDS_SHOWN, rowKey, previewOf, previewQuery, steadyOrder, waited, type Need, type Preview } from "./needs";
 import { BASE, parseRoute } from "./router";
 import { AnswerButton, cx, Icon, Link, Time, useApp, useEngine } from "./ui";
 
 /** A tap this soon after the rows moved was meant for the one that was there. */
 const MOVED_MS = 500;
+/** What an answer that was not sent says. */
+const EARLY = "Nothing sent. Tap again.";
+const TYPED = "Nothing sent. Clear what you typed, or use Send answer.";
+const NEW_QUESTION = "This question was answered. Here is the new one.";
 
 /** Marks is a set of rows, by rowKey. */
 type Marks = Readonly<Record<string, true>>;
@@ -282,6 +287,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   const [ask, setAsk] = useState<HTMLSpanElement | null>(null);
   const cut = useCut(ask, n.text);
   const saved = useApp((s) => s.offlineUpdated !== "");
+  const answered = useApp((s) => answeredHere(n, s.answered));
   const expandable = n.kind === "run" && n.action === "answer";
   const resume = n.kind === "failed" && bot?.status === "paused"; // a paused bot's turn cannot be tried again until it is resumed
   const retryLabel = resume ? "Resume and retry" : "Retry";
@@ -305,6 +311,12 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
       <Review need={n} saved={saved} onUse={setOpened} onDirty={setDirty} />
       {n.postText && <PostWords need={n} />}
       {more}
+    </li>
+  );
+  // as a sign-off's card shows what was decided, until the server drops the row
+  if (answered) return (
+    <li data-need={n.kind} data-need-id={n.id} data-revision={n.exposureRevision ?? n.revision} className="min-w-0 rounded-[14px] border border-solid border-line bg-raised px-3 py-2">
+      <p data-answered className="m-0 truncate text-[13.5px] text-muted">Answered: {n.text}</p>
     </li>
   );
   const what = (
@@ -339,7 +351,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
         <button type="button" data-more-words aria-expanded={opened} onClick={toggle}
           className="tap flex items-center text-[12.5px] font-medium text-muted pointer-coarse:min-h-11">{opened ? "Less" : "More"}</button>
       )}
-      {expandable && opened && <RunAnswer need={n} card={card} busy={busy} act={act} close={() => setOpened(false)} />}
+      {expandable && opened && <RunAnswer need={n} card={card} busy={busy} act={act} steady={steady} close={() => setOpened(false)} />}
       <div className="flex flex-wrap gap-2 empty:hidden">
         {["preview", "decide", "review"].includes(n.action) && (route
           ? <Link to={route} label={`Open: ${n.text}`} className={quietPill}>Open</Link>
@@ -380,48 +392,94 @@ function useCut(el: HTMLElement | null, text: string): boolean {
 }
 
 /** RunAnswer is a run's whole question, inside its row, and the box that answers it. */
-function RunAnswer({ need: n, card, busy, act, close }: { need: Need; card: string; busy: boolean; act: (fn: () => Promise<boolean>) => () => void; close: () => void }): ReactNode {
+function RunAnswer({ need: n, card, busy, act, steady, close }: {
+  need: Need; card: string; busy: boolean; act: (fn: () => Promise<boolean>) => () => void; steady: () => boolean; close: () => void;
+}): ReactNode {
   const engine = useEngine();
   const [all, setAll] = useState<Preview | "failed" | "gone" | null>(null);
   const savedDraft = n.kind === "run" ? engine.store.get().runAnswerDrafts[n.id] : undefined;
   const [reply, setReply] = useState(() => savedDraft?.text ?? "");
   const [staleNotice, setStaleNotice] = useState("");
   const [reload, setReload] = useState(0);
+  const [note, setNote] = useState({ text: "", at: 0 });
   const shown = useRef(0);
+  const ask = useRef(0); // the one last shown here
+  const form = useRef<HTMLFormElement>(null);
+  const notice = useRef<HTMLParagraphElement>(null);
+  const focused = useRef(false); // the reader was in the form when its question went
   const query = previewQuery(n);
+  const revision = n.exposureRevision ?? 0; // the run's newest ask, as the server's row has it
+  const aim = useRef<Aim | null>(null);
+  useEffect(() => {
+    const el = form.current;
+    if (!el) return;
+    const guard = watchAim(el, () => el.querySelectorAll("button"), MOVED_MS);
+    aim.current = guard;
+    return () => guard.stop();
+  }, []);
   useEffect(() => {
     const stop = new AbortController();
     querySQLRows(query, { signal: stop.signal, redirectOnUnauthorized: true })
       .then((rows) => {
         const pv = previewOf(n.kind, rows);
-        setAll(pv ?? "gone");
-        if (pv && n.kind === "run") {
-          const curDraft = engine.store.get().runAnswerDrafts[n.id];
-          const nextAsk = pv.askEventId ?? 0;
-          if (curDraft && curDraft.text.trim() && curDraft.askEventId > 0 && nextAsk > 0 && curDraft.askEventId !== nextAsk) {
-            setReply(curDraft.text);
-            setStaleNotice("This question was answered. Here is the new one.");
-            engine.setRunAnswerDraft(n.id, curDraft.text, nextAsk);
-          }
-        }
+        // the same question again stays as it is, and takes a tap at once
+        setAll((cur) => (pv && cur && typeof cur === "object" && cur.askEventId === pv.askEventId && cur.text === pv.text ? cur : pv ?? "gone"));
+        const nextAsk = pv?.askEventId ?? 0;
+        if (!nextAsk) return;
+        // the draft keeps the question it was typed for until it is edited, so the notice is there again when the row is reopened
+        const curDraft = engine.store.get().runAnswerDrafts[n.id];
+        const kept = Boolean(curDraft && curDraft.text.trim() && curDraft.askEventId > 0 && curDraft.askEventId !== nextAsk);
+        if (kept && curDraft) setReply(curDraft.text);
+        if (kept || (ask.current > 0 && ask.current !== nextAsk)) setStaleNotice(NEW_QUESTION);
+        ask.current = nextAsk;
       })
       .catch(() => stop.signal.aborted || setAll("failed"));
     return () => stop.abort();
-  }, [query, n.kind, n.id, engine, reload]);
+  }, [query, n.kind, n.id, engine, reload, revision]);
   useLayoutEffect(() => {
     shown.current = performance.now();
   }, [all]);
-  const ready = all !== null && typeof all === "object";
-  const sendAnswer = (): void => {
-    if (!ready || !reply.trim() || performance.now() - shown.current < MOVED_MS) return;
+  // The controls of a question go as soon as the run is known to ask another one.
+  const ready = all !== null && typeof all === "object" && !(all.askEventId && revision > all.askEventId);
+  if (!ready && all !== null && typeof all === "object" && form.current?.contains(document.activeElement)) focused.current = true;
+  useLayoutEffect(() => {
+    if (staleNotice && focused.current && ready) {
+      focused.current = false;
+      notice.current?.focus();
+    }
+  }, [staleNotice, ready]);
+  // One that began too soon after the buttons moved, or was held while they did (lib/aim.ts).
+  const missed = (e: MouseEvent): void => {
+    if (!(e.target instanceof Element && e.target.closest("[data-choice], [data-send-answer]")) || !aim.current) return;
+    if (!aim.current.early(aim.current.press(e.nativeEvent))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    say(EARLY);
+  };
+  const say = (text: string): void => setNote((cur) => ({ text, at: cur.at + 1 }));
+  const send = (choice: boolean, answer: (askEventId: number) => Promise<"ok" | "stale" | "error">): void => {
+    if (!ready || busy) return;
+    if (!steady() || performance.now() - shown.current < MOVED_MS) return say(EARLY);
+    if (choice && reply.trim()) return say(TYPED);
+    say("");
+    const asked = all.askEventId ?? 0;
+    const inForm = form.current?.contains(document.activeElement) ?? false;
     act(async () => {
-      const res = await engine.replyRun(n, reply, all.askEventId ?? 0);
+      const res = await answer(asked);
+      // this row may be gone, and another of the run here in its place
+      const newest = engine.store.get().needs.items.find((row) => row.kind === "run" && row.id === n.id)?.exposureRevision ?? 0;
+      if (ask.current !== asked || newest > asked) return res === "ok"; // the run's next question is here already
+      if (res === "ok") close();
       if (res === "stale") {
-        setStaleNotice("This question was answered. Here is the new one.");
+        focused.current = inForm;
+        setAll(null);
         setReload((r) => r + 1);
       }
       return res === "ok";
     })();
+  };
+  const sendAnswer = (): void => {
+    if (reply.trim()) send(false, (id) => engine.replyRun(n, reply, id));
   };
   return (
     <div data-whole className="flex min-w-0 flex-col gap-2.5 text-[13.5px]">
@@ -436,20 +494,33 @@ function RunAnswer({ need: n, card, busy, act, close }: { need: Need; card: stri
             className="max-h-[40dvh] overflow-y-auto overscroll-contain rounded-[10px] border border-solid border-line bg-bg px-2.5 py-2 whitespace-pre-wrap text-fg wrap-anywhere">{all.text}</div>
         </div>}
       </>}
-      <form className="flex min-w-0 flex-col gap-2" onSubmit={(e) => { e.preventDefault(); sendAnswer(); }}>
-        {staleNotice && <p role="alert" data-stale-ask className="m-0 text-[12.5px] font-medium text-orange">{staleNotice}</p>}
+      <form ref={form} className="flex min-w-0 flex-col gap-2" onClickCapture={missed} onSubmit={(e) => { e.preventDefault(); sendAnswer(); }}>
+        {staleNotice && <p ref={notice} tabIndex={-1} role="alert" data-stale-ask className="m-0 text-[12.5px] font-medium text-orange">{staleNotice}</p>}
+        {ready && all.choices && (
+          <div key={`choices:${all.askEventId ?? 0}`} data-choices role="group" aria-label="Answers the run offers" className="flex min-w-0 flex-col gap-1.5">
+            {all.choices.map((c) => (
+              <button key={c.key} type="button" data-choice={c.key} disabled={busy} onClick={() => send(true, (id) => engine.chooseRun(n, c.key, id))}
+                className="tap w-full rounded-[10px] border border-solid border-line-strong bg-bg px-3 py-2 text-left text-[13.5px] font-semibold text-fg wrap-anywhere disabled:opacity-50 pointer-coarse:min-h-11">{c.text}</button>
+            ))}
+          </div>
+        )}
         {ready && (
-          <textarea data-answer-input rows={2} aria-label="Your answer" placeholder="Your answer…" value={reply} disabled={busy}
+          <textarea key={`answer:${all.askEventId ?? 0}`} data-answer-input rows={2} aria-label="Your answer" placeholder="Your answer…" value={reply} disabled={busy}
             onChange={(e) => {
               const next = e.target.value;
               setReply(next);
               engine.setRunAnswerDraft(n.id, next, all.askEventId ?? 0);
               if (staleNotice) setStaleNotice("");
+              if (note.text) say("");
             }}
             className="w-full resize-y rounded-[10px] border border-solid border-line-strong bg-bg px-2.5 py-2 text-[14px] text-fg focus:border-muted focus:outline-none" />
         )}
+        <div className="grid text-[12.5px] leading-[18px] text-fg-2">{/* it has the room of the longest notice, so nothing moves for one */}
+          <span aria-hidden className="invisible" style={{ gridArea: "1 / 1" }}>{TYPED}</span>
+          <p role="status" data-answer-note className="m-0" style={{ gridArea: "1 / 1" }}>{note.text && <span key={note.at}>{note.text}</span>}</p>
+        </div>
         <div className="flex flex-wrap items-center gap-2">
-          {ready && <button type="submit" data-send-answer disabled={busy || !reply.trim()} className={primaryPill}>Send answer</button>}
+          {ready && <button key={`send:${all.askEventId ?? 0}`} type="submit" data-send-answer disabled={busy || !reply.trim()} className={primaryPill}>Send answer</button>}
           <button type="button" disabled={busy} onClick={close} className={quietPill}>Cancel</button>
           <a data-page href={card} className="tap ml-auto inline-flex items-center px-1 text-[13px] text-muted pointer-coarse:min-h-11">Open its page</a>
         </div>

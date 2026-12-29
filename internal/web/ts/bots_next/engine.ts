@@ -92,6 +92,7 @@ export interface AppState {
   needsAll: boolean; // the reader opened Show N more
   needsOlder: boolean; // and the older requests
   settled: Record<string, true>; // rows of it settled here (needKey), until the server has said so too
+  answered: Record<string, number>; // by run, the newest ask of it answered here: its row folds until the server drops it
   threads: Record<string, ThreadState>; // chats seen this visit, by thread
   threadLists: Record<string, ThreadRow[]>; // by bot
   listedFor: Record<string, string>; // by bot: the thread its list was asked for with, listed if it is there
@@ -293,6 +294,7 @@ export class Engine {
       needsAll: false,
       needsOlder: false,
       settled: {},
+      answered: {},
       threads: deps.offlineSnapshot?.threads ?? {},
       threadLists: {},
       listedFor: {},
@@ -1446,16 +1448,27 @@ export class Engine {
   }
 
   /** replyRun answers a waiting workflow run's plain question from Needs you, bound to askEventId when known. */
-  async replyRun(n: Need, text: string, askEventId = 0): Promise<"ok" | "stale" | "error"> {
+  replyRun(n: Need, text: string, askEventId = 0): Promise<"ok" | "stale" | "error"> {
     const body = text.trim();
-    if (!body) return "error";
+    if (!body) return Promise.resolve("error");
+    return this.answerRun(n, askEventId, askEventId > 0 ? { text: body, askEventId } : { text: body });
+  }
+
+  /** chooseRun answers it with one of the choices of ask askEventId. The server takes the words from the ask. */
+  chooseRun(n: Need, choice: string, askEventId: number): Promise<"ok" | "stale" | "error"> {
+    return this.answerRun(n, askEventId, { choice, askEventId });
+  }
+
+  private async answerRun(n: Need, askEventId: number, answer: Record<string, unknown>): Promise<"ok" | "stale" | "error"> {
     try {
-      await fetchJSON("POST", `/api/workflow-runs/${encodeURIComponent(n.id)}/reply`,
-        askEventId > 0 ? { text: body, askEventId } : { text: body },
+      await fetchJSON("POST", `/api/workflow-runs/${encodeURIComponent(n.id)}/reply`, answer,
         { redirectOnUnauthorized: true });
-      this.setRunAnswerDraft(n.id, "", 0);
+      // The run may ask again before this is known: what was typed for the next ask, and its row, stay.
+      const { runAnswerDrafts, answered } = this.store.get();
+      if (askEventId === 0 || (runAnswerDrafts[n.id]?.askEventId ?? 0) <= askEventId) this.setRunAnswerDraft(n.id, "", 0);
       this.say("Answer sent.");
-      this.settle(n.key);
+      if (askEventId === 0 || n.exposureRevision === undefined) this.settle(n.key);
+      else this.store.set({ answered: { ...answered, [n.id]: Math.max(askEventId, answered[n.id] ?? 0) } });
       this.haptics.once(`decision:run:${n.id}:${askEventId}`, "confirm");
       return "ok";
     } catch (err) {

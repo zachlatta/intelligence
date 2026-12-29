@@ -523,6 +523,10 @@ or a run's sign-off inline in the chat:
     "Nothing sent. Tap again.", also to a screen reader. The keyboard, focus and typing do not wait. A choice tapped while words or a secret are typed sends
     nothing, keeps them and says to clear them or use **Send answer**. In Bots
     Enter sends nothing here either; Space on a button does.
+  - *In Needs you* the same buttons and field open in the row, with the same two notices and the same rule (500 ms). They belong to one ask:
+    they go as soon as the run is known to ask another, and typed words stay with a notice that the
+    question is a new one until they are edited. An answered question is one line, "Answered: …", until the
+    server drops the row, as a sign-off's card there folds to what was decided.
   - *Elsewhere* a question has no `embedURL` and no box to send words to the chat: the card shows it with a link to the run's page. The
     server refuses to answer one through any link that is not a Bots session's, with or without the
     account password.
