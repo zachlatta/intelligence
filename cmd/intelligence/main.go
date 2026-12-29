@@ -85,6 +85,7 @@ var buildCommit string
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	hostclient.AllowPush()
 	cmd := command(os.Args)
 	var err error
 	switch cmd {

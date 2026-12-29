@@ -1413,9 +1413,10 @@ func TestAntigravityBotTurnStartLazyReloadsIdleAgentAfterRotation(t *testing.T) 
 	const turn3 = "00000000-0000-4000-8000-000000000013"
 	botDir := filepath.Join(botsDir, botID)
 	envHash := botEnvFingerprint(map[string]string{
-		botIDEnv:     botID,
-		botTurnIDEnv: turn1,
-		botDirEnv:    botDir,
+		botIDEnv:         botID,
+		botTurnIDEnv:     turn1,
+		botDirEnv:        botDir,
+		gitParametersEnv: NoPushToGitHub,
 	})
 	d.SetAgents(map[string]any{
 		"id":          "agy-bot",
@@ -1539,9 +1540,10 @@ func TestAntigravityRestartAfterRotationLazyReloadsOnSendAndBotTurn(t *testing.T
 	const turn2 = "00000000-0000-4000-8000-000000000022"
 	botDir := filepath.Join(botsDir, botID)
 	envHash := botEnvFingerprint(map[string]string{
-		botIDEnv:     botID,
-		botTurnIDEnv: turn1,
-		botDirEnv:    botDir,
+		botIDEnv:         botID,
+		botTurnIDEnv:     turn1,
+		botDirEnv:        botDir,
+		gitParametersEnv: NoPushToGitHub,
 	})
 	d.SetAgents(
 		map[string]any{"id": "agy-msg", "workspaceId": "w1", "provider": "antigravity", "status": "idle"},

@@ -524,6 +524,7 @@ func createBotAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.D
 // botTurnEnv is the launch environment of the agent that runs a's turn in dir.
 func (w *Watcher) botTurnEnv(a BotTurnStartArgs, lane botLane, dir string) map[string]string {
 	env := botAgentEnv(a, dir)
+	env[gitParametersEnv] = NoPushToGitHub // here, not in botAgentEnv: a container's git goes through its own gateway
 	maps.Copy(env, w.AgentEnv)
 	if w.GatewayRelayAddr != "" && env["ANTHROPIC_BASE_URL"] != "" {
 		env["ANTHROPIC_BASE_URL"] = "http://" + w.GatewayRelayAddr + "/bot/" + lane.key() + "/anthropic"

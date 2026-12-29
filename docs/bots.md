@@ -1278,6 +1278,11 @@ turn settling asks for the next as soon as it is due:
   (`notification_events`), emergency events keep `urgency = "urgent"` and set
   `alert_level = "emergency"` (`alertLevel: "emergency"` in SSE JSON) so older app versions (v3)
   still treat them as urgent rather than normal.
+- **A turn never pushes to GitHub** (`internal/hostclient/bot_push.go`): a Factory Task does. The shared prompt says so, and the env of the agent of a turn on a
+  host has git refuse such a push in one sentence that names a Factory Task (`GIT_CONFIG_PARAMETERS`, a `pushInsteadOf` for each form of a GitHub
+  URL), before it reaches the network. Clone, fetch, pull, other remotes and the saving of its files work as ever. No other agent gets it: the host starts a
+  run's agents, also of a run that a bot started, from its own env, and an `intelligence` command drops it as it starts. It is a reminder, not a wall: a remote
+  with a push URL of its own gets by. A container bot has no such refusal: its git goes through its own gateway.
 - **Gateway attribution on Paseo.** In gateway mode (`HOST_GATEWAY_URL`), a Paseo bot's agent makes
   its model calls through the host's loopback relay, on a path of its lane: `/bot/<id>/anthropic`
   (Claude Code, in the agent's own env), `/bot/<id>/openai/backend-api/codex` (Codex) and
