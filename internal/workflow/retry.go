@@ -113,7 +113,15 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 		if !r.StartedByHand {
 			why, admitReason, priorityReason = "immediate priority retry, ahead of the queue", "immediate priority", PriorityReasonImmediate
 		}
-		_, err := e.dequeueRetry(ctx, tx, r, "retry", why, admitReason, priorityReason)
+		// This retry already holds its place. Check only whether it needs
+		// the setup booking to preserve the host's hard reserve.
+		capacity, err := e.admissionCapacity(ctx, tx, r.Host, r.WorkflowID)
+		if err != nil {
+			return true, msg, err
+		}
+		k := r.candidate(at)
+		r.yieldSetup = capacity.fitsHard(k) == "" && capacity.needsSetupMemory(k, true)
+		_, err = e.dequeueRetry(ctx, tx, r, "retry", why, admitReason, priorityReason)
 		return true, msg, err
 	}
 	if overdue {
@@ -127,7 +135,7 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 			if rkErr != nil {
 				return true, msg, rkErr
 			}
-			if why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), rk.Tier); err != nil {
+			if why, admitReason, r.yieldSetup, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), rk.Tier); err != nil {
 				return true, msg, err
 			}
 			if why == "" {

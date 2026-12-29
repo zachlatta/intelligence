@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -132,6 +133,32 @@ func TestResidentResumeClaimsSetupMemoryForReserve(t *testing.T) {
 	}
 	if got := g.one("SELECT result FROM saved_setup_builds"); got != "yielded" {
 		t.Errorf("build %s with only 1 GiB free below the 2 GiB reserve", got)
+	}
+}
+
+func TestFinderClaimsSetupMemoryDespiteNewHostReport(t *testing.T) {
+	t.Parallel()
+	g := queuedFinderBesideSetup(t, 1, 4)
+	// Commit a CPU report from another connection after the queue picks
+	// the finder and before it launches. The original fit needed the build.
+	reported := false
+	g.e.Logf = func(format string, args ...any) {
+		if strings.Contains(fmt.Sprintf(format, args...), "decision=dequeue") {
+			g.exec(`UPDATE host_minutes SET cpu_avg_pct = 100 WHERE host = 'worker-a'`)
+			reported = true
+		}
+	}
+	if err := g.e.StartQueued(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !reported {
+		t.Fatal("no intervening host report")
+	}
+	if got := g.one("SELECT status FROM workflow_runs"); got != FindingProject {
+		t.Fatalf("finder %s: %s", got, g.one("SELECT queue_reason FROM workflow_runs"))
+	}
+	if got := g.one("SELECT result FROM saved_setup_builds"); got != "yielded" {
+		t.Errorf("build %s after the finder started using its memory", got)
 	}
 }
 

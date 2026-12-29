@@ -288,13 +288,14 @@ func (e *Engine) admitWake(ctx context.Context, tx pgx.Tx, r run) (queueRank, st
 	if err != nil {
 		return rk, "", err
 	}
-	why, admitReason, err := e.roomToResume(ctx, tx, r, rk.Tier)
+	why, admitReason, yieldSetup, err := e.roomToResume(ctx, tx, r, rk.Tier)
 	if err != nil || why != "" {
 		return rk, why, err
 	}
 	if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "wake", admitReason, rk.Reason); err != nil {
 		return rk, "", err
 	}
+	r.yieldSetup = yieldSetup
 	if err := e.claimSetupMemory(ctx, tx, r); err != nil {
 		return rk, "", err
 	}

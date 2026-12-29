@@ -440,12 +440,12 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 				// Its container kept its room on the host through the wait, and a host's queue starts no V2 run.
 				admitReason = "its container is running"
 			} else if r.skipsQueue() {
-				why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
+				why, r.yieldSetup, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
 				if why == "" {
 					admitReason = r.skipReason()
 				}
 			} else {
-				why, admitReason, err = e.roomToResume(ctx, tx, r, rk.Tier)
+				why, admitReason, r.yieldSetup, err = e.roomToResume(ctx, tx, r, rk.Tier)
 			}
 			if err != nil {
 				return err

@@ -108,10 +108,11 @@ func (e *Engine) continueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	priority := r.Def.EffectivePriority()
 	newRank := newRunQueueRank(priority, "", "")
 	var why, admitReason string
+	var yieldSetup bool
 	if priority != PriorityImmediate {
-		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, "", r.WorkflowID, r.Repo, estimate, newRank.Tier)
+		why, admitReason, yieldSetup, err = e.roomDecision(ctx, tx, r.Host, "", r.WorkflowID, r.Repo, estimate, newRank.Tier)
 	} else {
-		why, err = e.roomImmediate(ctx, tx, r.Host, "", r.WorkflowID, r.Repo, estimate)
+		why, yieldSetup, err = e.roomImmediate(ctx, tx, r.Host, "", r.WorkflowID, r.Repo, estimate)
 		if why == "" {
 			admitReason = "immediate priority"
 		}
@@ -154,6 +155,7 @@ func (e *Engine) continueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	} else {
 		e.logAdmissionStage(next.ID, next.Host, "email_continuation", admitReason)
 		e.recordAdmitted(ctx, tx, next.ID)
+		next.yieldSetup = yieldSetup
 		err = e.launch(ctx, tx, next)
 	}
 	return id, true, err
@@ -268,9 +270,9 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 		}
 		var why, admitReason string
 		if !r.skipsQueue() {
-			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), rk.Tier)
+			why, admitReason, r.yieldSetup, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), rk.Tier)
 		} else {
-			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
+			why, r.yieldSetup, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
 			if why == "" {
 				admitReason = r.skipReason()
 			}

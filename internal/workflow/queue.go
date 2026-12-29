@@ -369,6 +369,8 @@ type capacity struct {
 	cores    map[string]workflowCPU // the measured CPU of each workflow with enough history (loadWorkflowCores)
 	runs     []hostRun
 	short    bool // the host is short of memory (shortOfMemory)
+	// The setup booking we locked and can reclaim for this admission, in bytes.
+	setupBooking int64
 	// For the dynamic check (dynamic.go): dynamic has project count by its charges; signals are the
 	// host's readings against their levels; pressure says the host reports CPU pressure, and
 	// pressureUnread that its newest minute lacks it; swapGrowth is swapGrowth at that minute.
@@ -618,65 +620,53 @@ func (e *Engine) admissionCapacity(ctx context.Context, tx pgx.Tx, host, workflo
 		return c, err
 	}
 	var booked int64
-	err = tx.QueryRow(ctx, `SELECT b.mem FROM saved_setup_builds b
-		WHERE b.host = $1 AND b.finished_at IS NULL AND b.expires_at > $2
-		AND NOT EXISTS (SELECT FROM saved_setup_builds s WHERE s.id = b.id FOR NO KEY UPDATE SKIP LOCKED)`,
-		host, e.Now()).Scan(&booked)
+	var locked bool
+	err = tx.QueryRow(ctx, `SELECT b.mem,
+		EXISTS (SELECT FROM saved_setup_builds s WHERE s.id = b.id FOR NO KEY UPDATE SKIP LOCKED)
+		FROM saved_setup_builds b WHERE b.host = $1 AND b.finished_at IS NULL AND b.expires_at > $2`,
+		host, e.Now()).Scan(&booked, &locked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return c, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	c.keepSetup(booked)
+	if locked {
+		c.setupBooking = booked
+	} else {
+		c.keepSetup(booked)
+	}
 	return c, nil
 }
 
-// claimSetupMemory runs after a V1 start secures its place. Compare the
-// projected starts and peaks against room with the build's full booking,
-// including memory it has yet to use. loadCapacity already credited its use.
+// needsSetupMemory checks an admitted candidate against the same host report
+// with the build kept. Even a fully resident run must leave the reserve free.
+// Compare on a copy so the queue keeps its original projection and history.
+func (c capacity) needsSetupMemory(k candidate, hardOnly bool) bool {
+	if c.setupBooking == 0 || c.m.MemTotal <= 0 {
+		return false
+	}
+	c.keepSetup(c.setupBooking)
+	if hardOnly {
+		return c.fitsHard(k) != ""
+	}
+	return c.fits(k, false) != ""
+}
+
+// Claim only after securing the start, while admission still holds the build.
+// A newer host report must not change which memory the start relied on.
 func (e *Engine) claimSetupMemory(ctx context.Context, tx pgx.Tx, r run) error {
-	if r.Runtime == RuntimeContainer {
+	if !r.yieldSetup || r.Runtime == RuntimeContainer {
 		return nil
 	}
-	now := e.Now()
-	var booked int64
-	err := tx.QueryRow(ctx, `SELECT mem FROM saved_setup_builds WHERE host = $1
-		AND finished_at IS NULL AND expires_at > $2 FOR NO KEY UPDATE SKIP LOCKED`, r.Host, now).Scan(&booked)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err != nil || booked == 0 {
-		return err
-	}
-	c, err := e.loadCapacity(ctx, tx, r.Host, r.WorkflowID)
-	if err != nil || c.open || c.hold != "" || c.away != "" || c.m.MemTotal <= 0 {
-		return err
-	}
-	k := r.candidate(now)
-	// Apply the same policy both ways. A light run can start past another
-	// run's peak, and a ballooned host can grow to meet that peak.
-	// Even a fully resident run must leave the host's reserve free.
-	fits := func() bool {
-		if r.skipsQueue() {
-			return c.fitsHard(k) == ""
-		}
-		return c.fits(k, false) == ""
-	}
-	if !fits() {
-		return nil
-	}
-	c.keepSetup(booked)
-	if !fits() {
-		return scheduler.YieldBuild(ctx, tx, r.Host, now)
-	}
-	return nil
+	return scheduler.YieldBuild(ctx, tx, r.Host, e.Now())
 }
 
 func (c *capacity) keepSetup(booked int64) {
 	c.m.MemMin -= booked
 	if c.decidedBy() == decidedDynamic {
 		// Keeping the build also keeps its contribution to past stop levels.
+		c.recent = slices.Clone(c.recent)
 		for i := range c.recent {
 			c.recent[i].BuildMem -= c.recent[i].RunningBuildMem
 		}
@@ -1280,10 +1270,10 @@ func heldFor(ahead int, host string, q run) string {
 // roomImmediate checks only the host's non-bypassable guardrails (away/draining, the free-disk
 // floor, plus any per-host max_concurrent_runs, reserved_memory_bytes, or reserved_cpus overrides)
 // for immediate-priority and started-by-hand runs, and logs the admission decision.
-func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate) (string, error) {
+func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate) (string, bool, error) {
 	c, err := e.admissionCapacity(ctx, tx, host, workflowID)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	k := candidate{ID: candidateID, Created: e.Now(), Memory: memory.Bytes, Source: memory.Source, Workflow: workflowID, Repo: repo}
 	reason := c.fitsHard(k)
@@ -1292,7 +1282,7 @@ func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID
 	} else {
 		e.logAdmission(host, candidateID, "queue", reason, c.overrides.logSummary())
 	}
-	return reason, nil
+	return reason, reason == "" && c.needsSetupMemory(k, true), nil
 }
 
 // roomDecision says why a run (candidate's id, "" for a new one; its workflow, repository and
@@ -1306,11 +1296,11 @@ func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID
 // fairness turn is ahead of a scheduled run only while it can start now. Exactly one of blockReason
 // and admitReason is non-empty. It is judged at its own place, by when it was queued (a new run:
 // now). Call it holding the host's queue lock (lockQueue).
-func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate, candidateTier int) (blockReason, admitReason string, err error) {
+func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate, candidateTier int) (blockReason, admitReason string, yieldSetup bool, err error) {
 	queuedAt := e.Now()
 	if candidateID != "" {
 		if err := tx.QueryRow(ctx, "SELECT coalesce(resume_queued_at, created_at) FROM workflow_runs WHERE id::text = $1", candidateID).Scan(&queuedAt); err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 	}
 	return e.roomQueuedAt(ctx, tx, host, candidateID, workflowID, repo, memory, candidateTier, queuedAt)
@@ -1334,44 +1324,44 @@ func (e *Engine) wakeHold(ctx context.Context, tx pgx.Tx, r run) (string, error)
 
 // roomToResume is roomDecision for waiting run r as its ask is answered: its place in the queue is
 // from now (resume_queued_at, should it have to wait), not from when it was made.
-func (e *Engine) roomToResume(ctx context.Context, tx pgx.Tx, r run, tier int) (blockReason, admitReason string, err error) {
+func (e *Engine) roomToResume(ctx context.Context, tx pgx.Tx, r run, tier int) (blockReason, admitReason string, yieldSetup bool, err error) {
 	if why, err := e.wakeHold(ctx, tx, r); err != nil || why != "" {
-		return why, "", err
+		return why, "", false, err
 	}
 	return e.roomQueuedAt(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), tier, e.Now())
 }
 
-func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate, candidateTier int, queuedAt time.Time) (blockReason, admitReason string, err error) {
+func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate, candidateTier int, queuedAt time.Time) (blockReason, admitReason string, yieldSetup bool, err error) {
 	if candidateTier <= 0 {
 		candidateTier = tierNormal
 	}
 	c, err := e.admissionCapacity(ctx, tx, host, workflowID)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if why, err := e.repositoryHold(ctx, tx, candidateID, workflowID, host, repo); err != nil || why != "" {
 		if why != "" {
 			e.logAdmission(host, candidateID, "queue", why, c.overrides.logSummary())
 		}
-		return why, "", err
+		return why, "", false, err
 	}
 	k := candidate{ID: candidateID, Created: queuedAt, Memory: memory.Bytes, Source: memory.Source, Workflow: workflowID, Repo: repo, Scheduled: scheduledStart(ctx)}
 	if candidateID != "" {
 		if err := tx.QueryRow(ctx, `SELECT schedule_id IS NOT NULL, start_retry_at IS NOT NULL AND (project_agent_id <> '' OR orchestrator_id <> '')
 			FROM workflow_runs WHERE id::text = $1`, candidateID).Scan(&k.Scheduled, &k.BegunRetry); err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 	}
 	queue, created, ranks, err := queuedRuns(ctx, tx, host)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if queue, created, ranks, _, err = e.withoutHeld(ctx, tx, queue, created, ranks); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	queue, created, ranks, err = applyScheduledBurstFairness(ctx, tx, host, c.limits.ScheduledBurstCap, queue, created, ranks)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	var ahead []int
 	mayHold := map[int]bool{} // those ahead without a fairness turn
@@ -1389,17 +1379,17 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 			ahead = append(ahead, i)
 		}
 	}
-	logDecision := func(reason, admit string) (string, string, error) {
+	logDecision := func(reason, admit string) (string, string, bool, error) {
 		if reason == "" {
 			e.logAdmission(host, candidateID, "admit", "host has room ("+admit+")", c.overrides.logSummary())
 		} else {
 			e.logAdmission(host, candidateID, "queue", reason, c.overrides.logSummary())
 		}
-		return reason, admit, nil
+		return reason, admit, reason == "" && c.needsSetupMemory(k, false), nil
 	}
 	hold, err := e.overdueHold(ctx, tx, c, queue, created, ranks, nil)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if hold.holds(c, own, k, mayHold[hold.at]) {
 		return logDecision(hold.reason(c), "")
@@ -1419,7 +1409,7 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 		if q.StartRetryAt != nil {
 			if held, err := e.retryHeld(ctx, tx, q); err != nil || held != "" {
 				if err != nil {
-					return "", "", err
+					return "", "", false, err
 				}
 				continue // a retry held for its backoff or its host does not hold the queue
 			}
@@ -1708,6 +1698,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 				waits = append(waits, c.check(k, r.skipReason(), checkWaited))
 				continue
 			}
+			r.yieldSetup = c.needsSetupMemory(k, true)
 			pick, why, admitReason, priorityReason = &r, startedByHand, "started by hand", PriorityReasonStartedByHand
 			break
 		}
@@ -1727,6 +1718,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 				waits = append(waits, c.check(k, r.skipReason(), checkWaited))
 				continue
 			}
+			r.yieldSetup = c.needsSetupMemory(k, true)
 			pick, why, admitReason, priorityReason = &r, "immediate priority, ahead of the queue", "immediate priority", PriorityReasonImmediate
 			break
 		}
@@ -1756,6 +1748,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			continue
 		}
 		e.logUnheld(c, k)
+		r.yieldSetup = c.needsSetupMemory(k, false)
 		admitReason = admit
 		priorityReason = rk.Reason
 		pick, why = &r, host+" has room ("+admitReason+")"
@@ -1804,6 +1797,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	if err != nil {
 		return false, err
 	}
+	r.yieldSetup = pick.yieldSetup
 	if r.Status == Queued && r.StartedByHand {
 		return true, e.dequeue(ctx, tx, r, "dequeue", why, admitReason, PriorityReasonStartedByHand)
 	}
@@ -1980,10 +1974,12 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 		if err != nil {
 			return err
 		}
-		if reason := c.fitsHard(r.candidate(e.Now())); reason != "" {
+		k := r.candidate(e.Now())
+		if reason := c.fitsHard(k); reason != "" {
 			e.logAdmission(host, r.ID, "hold", reason, c.overrides.logSummary())
 			return conflict("%s", reason)
 		}
+		r.yieldSetup = c.needsSetupMemory(k, true)
 		if r.StartRetryAt == nil {
 			reason, err := catalogReason(ctx, tx, host, runModelNeeds(r))
 			if err != nil {

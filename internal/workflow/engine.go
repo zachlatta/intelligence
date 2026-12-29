@@ -657,6 +657,7 @@ func hasFixedDirectory(ctx context.Context, tx pgx.Tx, account int64, d Definiti
 }
 
 type run struct {
+	yieldSetup                                   bool // this admission needs the locked setup booking, only valid in its transaction
 	Waits                                        bool // eligible to give back its place if idle (runWaitsSQL)
 	ContinuedRun                                 string
 	Runtime                                      string // paseo (V1) or container (V2): workflow_runs.runtime
@@ -1283,12 +1284,13 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			return err
 		}
 		var admitReason string
+		var yieldSetup bool
 		switch {
 		case why != "": // queued, saying why
 		case priority != PriorityImmediate: // immediate skips normal queue thresholds
-			why, admitReason, err = e.roomDecision(ctx, tx, host, "", workflowID, repo, estimate, newRank.Tier)
+			why, admitReason, yieldSetup, err = e.roomDecision(ctx, tx, host, "", workflowID, repo, estimate, newRank.Tier)
 		default: // but not an away host or hard per-host headroom/concurrency overrides
-			why, err = e.roomImmediate(ctx, tx, host, "", workflowID, repo, estimate)
+			why, yieldSetup, err = e.roomImmediate(ctx, tx, host, "", workflowID, repo, estimate)
 			if why == "" {
 				admitReason = "immediate priority"
 			}
@@ -1343,6 +1345,7 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		}
 		e.logAdmissionStage(r.ID, r.Host, "start", admitReason)
 		e.recordAdmitted(ctx, tx, r.ID)
+		r.yieldSetup = yieldSetup
 		return e.launch(ctx, tx, r)
 	}()
 	if errors.Is(err, fleet.ErrUnknownHost) {
@@ -2213,9 +2216,9 @@ func (e *Engine) chooseProject(ctx context.Context, tx pgx.Tx, r run, m Move) (s
 	switch {
 	case why != "": // queued, saying why
 	case !r.skipsQueue():
-		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate, rk.Tier)
+		why, admitReason, r.yieldSetup, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate, rk.Tier)
 	default:
-		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate)
+		why, r.yieldSetup, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate)
 		if why == "" {
 			admitReason = r.skipReason()
 		}
@@ -3325,12 +3328,12 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 	if r.Runtime == RuntimeContainer {
 		admitReason = containerKeepsRoom
 	} else if r.skipsQueue() {
-		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
+		why, r.yieldSetup, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
 		if why == "" {
 			admitReason = r.skipReason()
 		}
 	} else {
-		why, admitReason, err = e.roomToResume(ctx, tx, r, rk.Tier)
+		why, admitReason, r.yieldSetup, err = e.roomToResume(ctx, tx, r, rk.Tier)
 	}
 	if err != nil {
 		return err

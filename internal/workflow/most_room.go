@@ -62,9 +62,9 @@ func (e *Engine) admitting(ctx context.Context, tx pgx.Tx, hosts []string, a ask
 		}
 		var why string
 		if a.priority == PriorityImmediate {
-			why, err = e.roomImmediate(ctx, tx, h, a.id, a.workflowID, repo, est)
+			why, _, err = e.roomImmediate(ctx, tx, h, a.id, a.workflowID, repo, est)
 		} else {
-			why, _, err = e.roomDecision(ctx, tx, h, a.id, a.workflowID, repo, est, a.tier)
+			why, _, _, err = e.roomDecision(ctx, tx, h, a.id, a.workflowID, repo, est, a.tier)
 		}
 		if err != nil {
 			return nil, err
