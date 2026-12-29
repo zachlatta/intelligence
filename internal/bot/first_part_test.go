@@ -9,11 +9,33 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
-// firstPartRule is how a turn is told to send what it has checked before a long step (ackPrompt).
-const firstPartRule = "When you already have a checked fact that answers part of the question and the next step will likely take over 20 s (browser, page fetches, a long job), " +
-	"send that part first, also with `--ack`, once per request at most, in at most 60 words: only facts that no later step should change, and what you are still checking. " +
-	"Skip it when the full answer is seconds away. An urgent step (an alert, heat, a lockout) always goes first. Then finish all the checks as usual; your final answer is still complete, but does not repeat that part at length. " +
-	"If a later check does change it, say so first. After only an ack or this part, never end with NO_REPLY: the full answer is still owed."
+func TestCheckedPartInstructions(t *testing.T) {
+	t.Parallel()
+	const previousBytes = 969
+	if len(ackPrompt) > previousBytes+150 {
+		t.Errorf("ackPrompt is %d bytes, limit %d", len(ackPrompt), previousBytes+150)
+	}
+	for _, rule := range []string{
+		"An urgent step (an alert, heat, a lockout) always goes first.",
+		"Keep quick answers (<30s) to one short reply.",
+		"For >20s of tool work, start with one line using `intelligence bot reply --ack --text \"<what you're checking>\"`",
+		"Say only what you're checking. If refused, go on. This line does not count as the checked part.",
+		"After the first few checks and before each long step, send any checked part of the answer you have so far with `--ack`",
+		"at most once per request, in at most 60 words",
+		"For questions and tasks, say what you found or what you've done and verified, and what's still under way.",
+		"Only report what no later step should change. Never guess or call unchecked work done.",
+		"Skip this part if the full answer is seconds away.",
+		"Finish all checks. If a later check changed the part you sent, say so first.",
+		"Your final answer must stand alone.",
+		"Explicitly answer every question and state the outcome of each action, briefly restating even results already sent.",
+		"Report only verified facts and flag unknowns.",
+		"After only an ack or this part, never end with NO_REPLY. The full answer is still owed.",
+	} {
+		if !strings.Contains(ackPrompt, rule) {
+			t.Errorf("ackPrompt lacks %q", rule)
+		}
+	}
+}
 
 // Only a turn with a message of the owner's is told to send the part it has checked first, once, and in the turn's
 // prompt: the shared rules, whose hash ends a session when it changes, do not have it.
@@ -22,6 +44,12 @@ func TestOnlyAnOwnersTurnIsToldToSendItsCheckedPartFirst(t *testing.T) {
 	b := Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "scout", Name: "Scout", Runtime: RuntimePaseo}
 	box := b
 	box.Runtime = RuntimeContainer
+	lanes := b
+	lanes.MaxTurns, lanes.CommsWakesEnabled, lanes.AllowEmergencyNotices = 2, true, true
+	// Pin the pre-change session hash with topic wakes on. comms_prompt_test.go covers wakes off.
+	if got := SharedRulesHash(lanes); got != "8f978dd76d079c73" {
+		t.Errorf("shared rules changed, hash %q", got)
+	}
 	message, routine, reflect := Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"}, Turn{Kind: "routine"}, Turn{Kind: KindReflect}
 	asks := []Message{{ID: 1, Role: "user", Origin: OriginOwner, Body: "Is the shed locked?"}}
 	other := []Message{{ID: 2, Role: "user", Origin: OriginBot, Author: "bot:chief", Body: "Is the shed locked?"}}
@@ -29,21 +57,28 @@ func TestOnlyAnOwnersTurnIsToldToSendItsCheckedPartFirst(t *testing.T) {
 		in   PromptInput
 		want int
 	}{
-		"the owner's message":        {PromptInput{Bot: b, Turn: message, Messages: asks}, 1},
-		"their first":                {PromptInput{Bot: b, Turn: message, Messages: asks, FirstOwnerTurn: true}, 1},
-		"a session that goes on":     {PromptInput{Bot: b, Turn: message, Messages: asks, Continuing: true}, 1},
-		"in a container":             {PromptInput{Bot: box, Turn: message, Messages: asks}, 1},
-		"two messages and another's": {PromptInput{Bot: b, Turn: message, Messages: slices.Concat(asks, other, asks)}, 1},
-		"a routine":                  {PromptInput{Bot: b, Turn: routine, Routine: &Routine{Name: "Sweep", Instructions: "Look."}}, 0},
-		"another bot's request":      {PromptInput{Bot: b, Turn: message, Messages: other}, 0},
-		"a reflection":               {PromptInput{Bot: b, Turn: reflect}, 0},
-		"a heartbeat":                {PromptInput{Bot: b, Turn: Turn{Kind: "heartbeat"}}, 0},
+		"the owner's message":          {PromptInput{Bot: b, Turn: message, Messages: asks}, 1},
+		"their first":                  {PromptInput{Bot: b, Turn: message, Messages: asks, FirstOwnerTurn: true}, 1},
+		"a session that goes on":       {PromptInput{Bot: b, Turn: message, Messages: asks, Continuing: true}, 1},
+		"in a container":               {PromptInput{Bot: box, Turn: message, Messages: asks}, 1},
+		"with topic wakes":             {PromptInput{Bot: lanes, Turn: message, Messages: asks}, 1},
+		"empty owner text":             {PromptInput{Bot: b, Turn: message, Messages: []Message{{Origin: OriginOwner}}}, 1},
+		"owner copy":                   {PromptInput{Bot: b, Turn: message, Messages: []Message{{Origin: OriginSystem, copyOf: 1}}}, 1},
+		"no messages":                  {PromptInput{Bot: b, Turn: message}, 0},
+		"owner only in history":        {PromptInput{Bot: b, Turn: message, History: asks, Messages: other}, 0},
+		"scheduled background routine": {PromptInput{Bot: lanes, Turn: routine, Scheduled: true, Routine: &Routine{Name: "Sweep"}, Other: otherSide{Side: sideBackground}}, 0},
+		"goal with owner input":        {PromptInput{Bot: b, Turn: Turn{Kind: "goal"}, Goal: &Goal{ID: message.ID}, Messages: asks}, 0},
+		"two messages and another's":   {PromptInput{Bot: b, Turn: message, Messages: slices.Concat(asks, other, asks)}, 1},
+		"a routine":                    {PromptInput{Bot: b, Turn: routine, Routine: &Routine{Name: "Sweep", Instructions: "Look."}}, 0},
+		"another bot's request":        {PromptInput{Bot: b, Turn: message, Messages: other}, 0},
+		"a reflection":                 {PromptInput{Bot: b, Turn: reflect}, 0},
+		"a heartbeat":                  {PromptInput{Bot: b, Turn: Turn{Kind: "heartbeat"}}, 0},
 	} {
 		system, turn := BuildPrompt(tc.in)
-		if n := strings.Count(turn, firstPartRule); n != tc.want {
+		if n := strings.Count(turn, ackPrompt); n != tc.want {
 			t.Errorf("%s: told %d times, want %d:\n%s", name, n, tc.want, turn)
 		}
-		if strings.Contains(system, "checked fact") {
+		if strings.Contains(system, "--ack") || strings.Contains(system, "checked part") {
 			t.Errorf("%s: the shared rules have it, so its hash would end every session", name)
 		}
 	}

@@ -163,17 +163,29 @@ turn's agent (`send_message`, `steer`, headed with the turn's id and asking for 
 both), and `bot_messages.steer_command_id` records the command. Until the host delivers it
 (`steered_at`) the turn does not end, and for 10 seconds after (the host's report may lag); a
 steer that fails or expires, or lands after the turn ended, queues the message for a turn as any
-other. Before longer work on an owner's message the bot says in a line what it is checking
-(`intelligence bot reply --ack`, `bot_messages.ack`): that is no reply, so follow-ups still steer
-into the turn and its answer is still posted and notified. When it already has a checked fact that answers part
-of the question and the next step will likely take over 20 s, it sends that part first, also with `--ack`, once
-per request at most, in at most 60 words: only facts that no later step should change, and what it is still checking.
-It skips that when the full answer is seconds away, and an urgent step (an alert, heat, a lockout) always goes first.
-It then finishes all the checks, and its final answer is still complete, but does not repeat that part at length, and
-says first if a later check changed it. After only an ack or this part it never ends with `NO_REPLY`: the full answer is still owed. The prompt alone sets
-these limits: the server neither counts nor checks them, and stores both kinds alike. The turn prompt asks for both only when the
-turn has a message of the owner's, and a topic's turn may not post an ack; the first such turn
-(`firstOwnerTurnTx`) is also told to shape the bot's own files. A turn goes `queued`, `starting` (a host took it),
+other.
+
+Only message turns with a new message from the owner or a copy of one get the following
+instructions (`ackPrompt`). Urgent steps come first. Quick answers take one short reply.
+For more than 20 seconds of tool work, the bot opens with one line saying only what it is
+checking (`intelligence bot reply --ack`).
+
+After the first few checks and before each long step, the bot looks for a result it can share.
+It sends at most one checked update per request with `--ack`. The opening line does not count
+toward this limit. In at most 60 words the bot reports verified findings or completed work it
+has checked, along with what is still under way. It shares only results that later checks
+should leave unchanged and skips the update if the full answer is seconds away.
+
+The bot finishes all checks and says first if a result changed. Its final answer stands alone,
+answering every question, giving the outcome of each action, briefly restating results already
+sent and flagging unknowns. After only an opening line or a checked update it still owes the
+answer and must never end with `NO_REPLY`. The server stores both kinds of update alike
+(`bot_messages.ack`) and leaves their timing, count and length to the prompt. Follow-ups can
+still steer the turn and the owner still gets a notification for the final answer. A topic's
+turn cannot post an ack.
+
+The first owner turn (`firstOwnerTurnTx`) is also told to shape the bot's own files.
+A turn goes `queued`, `starting` (a host took it),
 `running`, then `succeeded`, `failed` or `canceled`; a thread runs one turn at a time, and the
 threads of a bot that may run several at once run beside each other (Lanes, below). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
 `fleet.BotsTopic`, `bots:<account>`), so a stream or the engine wakes once it commits.

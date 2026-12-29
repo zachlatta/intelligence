@@ -580,10 +580,10 @@ func (in PromptInput) retryNote() string {
 const laterPrompt = "\nIf your answer promises to come back later, post it with `intelligence bot reply --later <2h, or an RFC 3339 time> --text <text>`: you are woken then if you have sent nothing more about it.\n"
 
 // ackPrompt is told on a turn with a message of the owner's.
-const ackPrompt = "\nIf this will take >20s of tool work (research, multi-step queries, launching a run), send a quick 1-line `intelligence bot reply --ack --text \"<what you're checking>\"` first (it does not replace your final answer; if it is refused, just go on); keep quick answers to one short reply (<30s). " +
-	"When you already have a checked fact that answers part of the question and the next step will likely take over 20 s (browser, page fetches, a long job), send that part first, also with `--ack`, once per request at most, in at most 60 words: only facts that no later step should change, and what you are still checking. Skip it when the full answer is seconds away. An urgent step (an alert, heat, a lockout) always goes first. " +
-	"Then finish all the checks as usual; your final answer is still complete, but does not repeat that part at length. If a later check does change it, say so first. " +
-	"After only an ack or this part, never end with " + NoReply + ": the full answer is still owed.\n"
+const ackPrompt = "\nAn urgent step (an alert, heat, a lockout) always goes first. Keep quick answers (<30s) to one short reply.\n" +
+	"For >20s of tool work, start with one line using `intelligence bot reply --ack --text \"<what you're checking>\"`. Say only what you're checking. If refused, go on. This line does not count as the checked part.\n" +
+	"After the first few checks and before each long step, send any checked part of the answer you have so far with `--ack`, at most once per request, in at most 60 words. For questions and tasks, say what you found or what you've done and verified, and what's still under way. Only report what no later step should change. Never guess or call unchecked work done. Skip this part if the full answer is seconds away.\n" +
+	"Finish all checks. If a later check changed the part you sent, say so first. Your final answer must stand alone. Explicitly answer every question and state the outcome of each action, briefly restating even results already sent. Report only verified facts and flag unknowns. After only an ack or this part, never end with " + NoReply + ". The full answer is still owed.\n"
 
 // hasOwnerMessage: one of msgs is the owner's, or a copy of theirs.
 func hasOwnerMessage(msgs []Message) bool {
