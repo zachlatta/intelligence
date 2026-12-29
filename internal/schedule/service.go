@@ -1323,6 +1323,7 @@ func (s *Service) start(ctx context.Context, tx pgx.Tx, sc Schedule, slot, now t
 		var startErr error
 		run, startErr = s.Engine.StartScheduledRunTx(spCtx, sp, sc.Account, workflow.ScheduledRun{
 			ScheduleID: sc.ID, QueuePriority: sc.QueuePriority, WorkflowID: sc.WorkflowID, Title: sc.Name, Host: sc.Host, Repo: sc.Repo,
+			Automatic: kind == "scheduled",
 			Input:     func(v2 bool) string { return runInput(sc, slot, kind, v2) },
 			Override:  workflow.OrchestratorOverride{Group: sc.ModelGroup, Provider: sc.Provider, Model: sc.Model, Thinking: sc.Thinking},
 			DependsOn: deps, RequestedAt: slot,

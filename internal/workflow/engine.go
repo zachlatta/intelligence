@@ -669,7 +669,8 @@ type run struct {
 	FixedAction                                  string // a run that starts no agent (fixed_action.go): its kind, else ""
 	WithoutEnvironment                           bool   // a V2 run started without its repository's environment
 	HostNamed                                    *bool  // whether someone named Host (host_named); nil when unknown
-	Scheduled                                    bool   // a schedule started it (schedule_id)
+	Scheduled                                    bool   // still linked to a schedule, including Run now
+	AutomaticSchedule                            bool   // a slot fired, even if its schedule was later deleted
 	AnswerExpected                               bool
 	Name                                         string
 	Priority                                     string // the effective priority snapshotted at creation: normal or immediate
@@ -706,7 +707,7 @@ const runSelect = `SELECT r.id::text, r.host, r.title, r.task_summary, r.input, 
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
 	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime,
-	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.orchestrator_model_group, r.schedule_id IS NOT NULL, r.without_environment, r.fixed_action, ` + runWaitsSQL + `, r.orchestrator_recovery
+	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.orchestrator_model_group, r.schedule_id IS NOT NULL, r.automatic_schedule, r.without_environment, r.fixed_action, ` + runWaitsSQL + `, r.orchestrator_recovery
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
@@ -716,7 +717,7 @@ func scanRun(row pgx.Row) (run, error) {
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.TaskSummary, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
 		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime,
-		&ov.Provider, &ov.Model, &ov.Thinking, &r.HostNamed, &ov.Group, &r.Scheduled, &r.WithoutEnvironment, &r.FixedAction, &r.Waits, &r.Recovery)
+		&ov.Provider, &ov.Model, &ov.Thinking, &r.HostNamed, &ov.Group, &r.Scheduled, &r.AutomaticSchedule, &r.WithoutEnvironment, &r.FixedAction, &r.Waits, &r.Recovery)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -1144,10 +1145,10 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			now := e.Now()
 			if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, created_at, updated_at,
 				repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
-				estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason, host_named, orchestrator_model_group)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $9, $10, $11, $12, $13, false, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) RETURNING id::text`,
+				estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason, host_named, orchestrator_model_group, automatic_schedule)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $9, $10, $11, $12, $13, false, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28) RETURNING id::text`,
 				account, workflowID, version, host, title, initialSummary, input, WaitingDependency, now, repo, explicitRepo, selected, estimate.Bytes, requestedAt, answerExpected, priority, hostChosen, auto,
-				estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason, named, ov.Group).Scan(&id); err != nil {
+				estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason, named, ov.Group, schedCtx.automatic).Scan(&id); err != nil {
 				return err
 			}
 			if err := insertRunDependenciesTx(ctx, tx, account, id, deps, now); err != nil {
@@ -1296,9 +1297,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, admission_reason, created_at, updated_at,
 			repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
-			estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason, host_named, orchestrator_model_group)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30) RETURNING id::text`, account, workflowID, version, host, title, initialSummary, input,
-			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate.Bytes, why != "", requestedAt, answerExpected, priority, hostChosen, auto, estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason, named, ov.Group).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
+			estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason, host_named, orchestrator_model_group, automatic_schedule)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31) RETURNING id::text`, account, workflowID, version, host, title, initialSummary, input,
+			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate.Bytes, why != "", requestedAt, answerExpected, priority, hostChosen, auto, estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason, named, ov.Group, schedCtx.automatic).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
 			return err
 		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
@@ -1580,7 +1581,7 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 	agent := &hostclient.CreateAgentArgs{Provider: o.Provider, Model: o.Model, Thinking: o.Thinking, ServiceTier: o.ServiceTier, Mode: agentMode(o.Provider),
 		Title: agentTitle("Orchestrator", r.Name, r.Title), Prompt: prompt,
 		Labels: map[string]string{"intelligence.run": r.ID, "intelligence.role": "orchestrator"}, Login: login}
-	if r.Scheduled && len(r.Def.Steps) == 1 {
+	if r.AutomaticSchedule && len(r.Def.Steps) == 1 {
 		agent.Labels[hostclient.SingleStepScheduleLabel] = "true"
 	}
 	ws := hostclient.CreateWorkspaceArgs{Cwd: "~", Title: wsTitle, Agent: agent}

@@ -1297,16 +1297,18 @@ each CLI behaves behind it.
   | --- | --- | --- |
   | A bot's warm session on a Paseo host (chat, goal, a routine that shares it) | `1h` | the host's launch (`hostclient.botAgentEnv`) |
   | A bot's isolated turn (`isolated_session`), and every container bot's turn, which has a container of its own | `5m` | the same |
-  | The orchestrator of a one-step workflow run started by a schedule (V1 or V2) | `5m` | the host's launch (`hostclient.createAgent`) |
-  | All other run orchestrators | `1h` | the same |
+  | The orchestrator of a one-step workflow started automatically by a schedule (V1 or V2) | `5m` | the host's launch (`hostclient.createAgent`) |
+  | All other run orchestrators, including a schedule's **Run now** | `1h` | the same |
   | A run's project finder, an answer to a proposal question | `5m` | the same |
   | A run worker launched without a lifetime, including a builder or lander | `1h` | the provider wrapper or client gateway (V1), or the container's Paseo daemon (V2) |
   | A fresh checker, reviewer or other short-lived worker | `5m` | the orchestrator's `paseo run --env CLAUDE_CODE_PROMPT_CACHE_TTL=5m` |
   | A Paseo schedule's agent | `5m` | the provider wrapper, which finds its workspace in Paseo's schedule files |
   | A person's own session (`intelligence client`, T3 Code, a Paseo agent) | `1h` | `clientgw` |
 
-  The server marks a scheduled run with `intelligence.singleStepSchedule=true` when its saved
-  workflow version has exactly one step. These runs usually finish in one burst. A wait for an
+  The server records automatic firings in `workflow_runs.automatic_schedule`. Deleting the schedule
+  or starting an already queued run by hand leaves that flag unchanged. For automatic firings with
+  exactly one step in the run's saved workflow version, the server sends the orchestrator label
+  `intelligence.singleStepSchedule=true`. These runs usually finish in one burst. A wait for an
   answer or a slow command can expire the cache, but the lifetime stays at `5m` on resume.
   If either the server or host predates the label, the orchestrator keeps `1h`.
 

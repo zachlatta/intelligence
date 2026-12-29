@@ -716,11 +716,8 @@ func TestScheduledStartAndQueuePassDoNotDeadlock(t *testing.T) {
 	}
 }
 
-// A slot that fires while its V2 workflow is being saved waits for the save, and its run is still
-// told how a V2 run ends the schedule.
-func TestV2SlotDuringAWorkflowSaveIsToldTheV2End(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
+func (f *fixture) containerWorkflow() string {
+	f.t.Helper()
 	f.svc.Engine.ContainerRuntime = true
 	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), runtime = 'container', arch = 'amd64', cpus = 8, mem_total = 34359738368, disk_of = 'docker',
 		disk_total = 1099511627776, disk_free = 1099511627776, docker_version = '27.3.1', capacity_at = now() WHERE name = 'host-1'`)
@@ -731,8 +728,17 @@ func TestV2SlotDuringAWorkflowSaveIsToldTheV2End(t *testing.T) {
 		Steps:        []workflow.Step{{ID: "s1", Title: "Do", Kind: workflow.KindStep, Instructions: "do"}},
 	})
 	if err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
+	return wf
+}
+
+// A slot that fires while its V2 workflow is being saved waits for the save, and its run is still
+// told how a V2 run ends the schedule.
+func TestV2SlotDuringAWorkflowSaveIsToldTheV2End(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	wf := f.containerWorkflow()
 	id := f.create(browser, Spec{WorkflowID: wf, Every: "1h", RunsMayEnd: true})
 
 	save, err := f.pool.Begin(f.ctx)

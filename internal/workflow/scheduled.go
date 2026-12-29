@@ -13,6 +13,7 @@ import (
 // input and placement, as a run started by hand would have them.
 type ScheduledRun struct {
 	ScheduleID    string
+	Automatic     bool   // a slot fired, as opposed to Run now
 	QueuePriority string // "scheduled" (default) or "normal"
 	WorkflowID    string
 	Title         string               // the run's title: the schedule's name
@@ -24,19 +25,20 @@ type ScheduledRun struct {
 	RequestedAt   time.Time
 }
 
-// scheduledRunContext is the schedule starting a run: its id and queue priority.
+// V1 can launch inside the start transaction, before the service records the firing.
 type scheduledRunContext struct {
 	scheduleID    string
+	automatic     bool
 	queuePriority string
 }
 
 type scheduledRunCtxKey struct{}
 
-// withScheduledRun marks ctx as starting a run of schedule scheduleID.
-func withScheduledRun(ctx context.Context, scheduleID, queuePriority string) context.Context {
+func withScheduledRun(ctx context.Context, sr ScheduledRun) context.Context {
 	return context.WithValue(ctx, scheduledRunCtxKey{}, scheduledRunContext{
-		scheduleID:    scheduleID,
-		queuePriority: strings.TrimSpace(queuePriority),
+		scheduleID:    sr.ScheduleID,
+		automatic:     sr.Automatic,
+		queuePriority: strings.TrimSpace(sr.QueuePriority),
 	})
 }
 
@@ -53,7 +55,7 @@ func (e *Engine) StartScheduledRunTx(ctx context.Context, tx pgx.Tx, account int
 		return "", bad("schedule %q is not a schedule id", sr.ScheduleID)
 	}
 	ctx = withExplicitTitle(ctx, strings.TrimSpace(sr.Title))
-	ctx = WithOrchestratorOverride(withScheduledRun(ctx, sr.ScheduleID, sr.QueuePriority), sr.Override)
+	ctx = WithOrchestratorOverride(withScheduledRun(ctx, sr), sr.Override)
 	var deps []resolvedDep
 	if len(sr.DependsOn) > 0 {
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
@@ -72,9 +74,11 @@ func (e *Engine) StartScheduledRunTx(ctx context.Context, tx pgx.Tx, account int
 	if err != nil {
 		return "", err
 	}
-	// A V1 run is made with it (its place in the queue needs it); a V2 run gets it here.
-	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET schedule_id = $2 WHERE id = $1 AND account_id = $3 AND schedule_id IS NULL", id, sr.ScheduleID, account); err != nil {
-		return "", err
+	// V1 records both at insertion. V2 waits for placement after commit.
+	if v2 {
+		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET schedule_id = $2, automatic_schedule = $3 WHERE id = $1 AND account_id = $4", id, sr.ScheduleID, sr.Automatic, account); err != nil {
+			return "", err
+		}
 	}
 	return id, nil
 }
