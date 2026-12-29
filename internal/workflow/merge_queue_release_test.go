@@ -995,7 +995,7 @@ func TestTrainSingleLandFence(t *testing.T) {
 					t.Fatal("train raced outstanding worker")
 				}
 				report := func(base string) error {
-					ctx, err := e.sampleMove(ctx, "builder", id, false)
+					ctx, err := e.sampleMove(ctx, "builder", id, Move{Move: "landed"})
 					if err != nil {
 						return err
 					}

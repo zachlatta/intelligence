@@ -1982,7 +1982,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		return "", bad("a release tag goes with ask at a sign-off step, or with land, and never with a train.")
 	}
 	if e.releasesBound() && (m.Train || (m.Move == "land" && m.Tag == nil) || m.Move == "landed") {
-		sampled, err := e.sampleMove(ctx, host, runID, m.Train)
+		sampled, err := e.sampleMove(ctx, host, runID, m)
 		if err != nil {
 			return "", err
 		}

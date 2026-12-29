@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -211,14 +212,14 @@ func (e *Engine) freshTrain(ctx context.Context, tx pgx.Tx, sub trainSubject) er
 	return nil
 }
 
-func (e *Engine) sampleMove(ctx context.Context, host, id string, train bool) (context.Context, error) {
+func (e *Engine) sampleMove(ctx context.Context, host, id string, m Move) (context.Context, error) {
 	var k queueRepo
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id=$1 AND r.host=$2", id, host))
 		if err != nil {
 			return err
 		}
-		if train && (serviceMoveFrom(ctx) || r.Orchestrator == "" || r.Orchestrator != callerAgentIDFrom(ctx)) {
+		if m.Train && (serviceMoveFrom(ctx) || r.Orchestrator == "" || r.Orchestrator != callerAgentIDFrom(ctx)) {
 			return conflict("Only the current orchestrator may hand over a train change.")
 		}
 		k, err = e.workerRepo(ctx, tx, r)
@@ -228,14 +229,45 @@ func (e *Engine) sampleMove(ctx context.Context, host, id string, train bool) (c
 		return ctx, err
 	}
 	a, gate, err := e.releases(ctx, e.p, k)
-	if err != nil || gate == ReleasesOff || a.container {
+	if err != nil || gate == ReleasesOff {
 		return ctx, err
+	}
+	if a.container {
+		if m.Move != "land" || m.Check == nil || m.Check.Branch != a.branchName() || !commitRe.MatchString(m.Check.Base) || e.Delivery.Branch == nil {
+			return ctx, nil
+		}
+		return e.sampleWorkerHistory(ctx, trainSubject{k: k, member: id}, *m.Check)
 	}
 	a, found, err := e.onlineHost(ctx, e.p, k, a)
 	if err != nil || !found {
 		return ctx, err
 	}
 	return e.sampleTrain(ctx, trainSubject{k: k, member: id}, a)
+}
+
+// Container releases have no permanent host to answer the history question.
+// Read the complete range from the reservation's base to the newly fetched
+// branch tip before taking locks. An incomplete or stale read proves nothing.
+func (e *Engine) sampleWorkerHistory(ctx context.Context, sub trainSubject, c runner.LandCheck) (context.Context, error) {
+	v := trainEvidence{trainSubject: sub, at: e.Now()}
+	err := e.p.QueryRow(ctx, `SELECT id::text,worker_base,worker_head FROM repo_land_leases
+ WHERE worker_run_id=$1 AND released_at IS NULL AND worker_base<>$2`, sub.member, c.Base).Scan(&v.lease, &v.from, &v.to)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ctx, nil
+	}
+	if err != nil {
+		return ctx, err
+	}
+	work, cancel := context.WithTimeout(ctx, deliveryReadTime)
+	defer cancel()
+	b, err := e.Delivery.Branch(work, sub.k.repo, c.Branch, v.from, c.Base)
+	if err != nil || !b.Contains || b.Tip != c.Base || len(b.Own) == 0 ||
+		slices.ContainsFunc(b.Own, func(commit BranchCommit) bool { return commit.SHA == v.to }) {
+		return ctx, nil
+	}
+	v.oldest = e.Now()
+	v.answers = map[string]trainSample{"history": {Head: b.Tip, Result: "pass"}}
+	return context.WithValue(ctx, evidenceKey{}, v), nil
 }
 
 func (e *Engine) sampleTrain(ctx context.Context, sub trainSubject, a trainAuthority) (context.Context, error) {

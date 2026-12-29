@@ -159,15 +159,55 @@ func (e *Engine) sharedWaitOver(ctx context.Context, tx pgx.Tx, a trainAuthority
 	return over, err
 }
 
+// Neither a timeout nor a push report settles a different reservation.
+func otherWorkerRange(ctx context.Context, tx pgx.Tx, r run, base, head string) (bool, error) {
+	var other bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM repo_land_leases WHERE worker_run_id=$1 AND released_at IS NULL
+ AND (worker_base,worker_head) IS DISTINCT FROM ($2::text,$3::text))`, r.ID, base, head).Scan(&other)
+	return other, err
+}
+
 // landUnshared lets r push base..head without a reservation, and says why. The branch itself still refuses
 // a push that is not a fast-forward, whichever of the two comes second. The event names the range, and
 // finishWorker takes a report without a reservation for that range alone, until a later land check.
 func (e *Engine) landUnshared(ctx context.Context, tx pgx.Tx, r run, base, head, why string) (string, error) {
+	if other, err := otherWorkerRange(ctx, tx, r, base, head); err != nil {
+		return "", err
+	} else if other {
+		return "", conflict("Cannot rule out the earlier push. Check the protected branch before retrying.")
+	}
 	if _, err := tx.Exec(ctx, "UPDATE repo_land_leases SET released_at = $2 WHERE worker_run_id = $1 AND released_at IS NULL", r.ID, e.Now()); err != nil {
 		return "", err
 	}
 	note := why + " It waited long enough, and lands without the merge queue's reservation."
 	return note + "\n\n", e.event(ctx, tx, r, "land_unshared", ptr(r.Step), nil, note+" Range "+base+".."+head+".")
+}
+
+// A fast-forward past the old base that excludes the reserved head rules
+// out that push. Retire only the reservation whose history was read.
+func (e *Engine) retireWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r run, c runner.LandCheck, outcome string) error {
+	v := evidence(ctx)
+	history := v.answers["history"]
+	if v.k != k || v.member != r.ID || v.lease == "" || v.from == c.Base || history.Head != c.Base || history.Result != "pass" {
+		return nil
+	}
+	a, _, err := e.releases(ctx, tx, k)
+	if err != nil || a.branchName() != c.Branch {
+		return err
+	}
+	if !a.container && outcome == runner.LandRuleLand {
+		return nil // reserveWorker renews it against the original sample
+	}
+	if err := lockLandLane(ctx, tx, k, a.lane(k)); err != nil {
+		return err
+	}
+	if !v.fresh(e.Now()) {
+		return nil
+	}
+	_, err = tx.Exec(ctx, `UPDATE repo_land_leases SET released_at=$1 WHERE id=$2 AND account_id=$3 AND repo=$4
+ AND worker_run_id=$5 AND worker_base=$6 AND worker_head=$7 AND release_lane=$8 AND released_at IS NULL`,
+		e.Now(), v.lease, k.account, k.repo, r.ID, v.from, v.to, a.lane(k))
+	return err
 }
 
 // reserveWorker reserves the branch for the push that r is about to be told to make. With releases off it
@@ -320,13 +360,9 @@ func (e *Engine) finishWorker(ctx context.Context, tx pgx.Tx, r run, l LandRepor
 	if err := lockLandLane(ctx, tx, k, a.lane(k)); err != nil {
 		return err
 	}
-	// Neither evidence nor a timeout settles a reservation that is for another push.
-	var other bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_leases WHERE worker_run_id=$1 AND released_at IS NULL
- AND (worker_base,worker_head) IS DISTINCT FROM ($2::text,$3::text))`, r.ID, l.Base, l.Landed).Scan(&other); err != nil {
+	if other, err := otherWorkerRange(ctx, tx, r, l.Base, l.Landed); err != nil {
 		return err
-	}
-	if other {
+	} else if other {
 		return conflict("No matching worktree push reservation.")
 	}
 	if !a.container {

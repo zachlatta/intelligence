@@ -173,6 +173,9 @@ func (e *Engine) landV1(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	if err := e.recordLandCheck(ctx, tx, r, *a, *c, outcome, why); err != nil {
 		return "", err
 	}
+	if err := e.retireWorker(ctx, tx, k, r, *c, outcome); err != nil {
+		return "", err
+	}
 	switch outcome {
 	case runner.LandRuleLand:
 		note, err := e.reserveWorker(ctx, tx, k, r, *c)

@@ -1,13 +1,120 @@
 package workflow
 
 import (
+	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
+
+func TestWorkerReservationAfterRebase(t *testing.T) {
+	for _, kind := range []string{"host", "container"} {
+		for _, scenario := range []string{"conflict", "delivered", "retry", "unchanged", "unreadable", "timeout"} {
+			t.Run(kind+"/"+scenario, func(t *testing.T) {
+				t.Parallel()
+				g := &finishRig{releaseRig: releaseFixture(t, "true")}
+				if kind == "container" {
+					g.a.container = true
+					g.a.policy = runner.TrainDigest(g.a.host.Rules)
+					g.exec("UPDATE repo_queue_settings SET land_rules=$1,observed_release_rules=$1", g.a.host.Rules)
+					g.confirm()
+				}
+				e := g.engine()
+				e.Delivery.Branch = func(_ context.Context, repo, branch, base, commit string) (BranchReading, error) {
+					if repo != g.k.repo || branch != "stable" {
+						t.Fatal("wrong branch")
+					}
+					if scenario == "unreadable" {
+						return BranchReading{}, context.DeadlineExceeded
+					}
+					return g.branch(base, commit), nil
+				}
+				id := g.add("first", "file", "edit")
+				ctx := WithCallerAgentID(t.Context(), "operator")
+				c := runner.LandCheck{Approved: g.heads[id], Head: g.heads[id], Base: g.base, From: g.base, Branch: "stable", Tested: true}
+				land := func() (string, error) {
+					return e.MoveRun(ctx, "builder", id, Move{Move: "land", Check: &c})
+				}
+				if _, err := land(); err != nil {
+					t.Fatal(err)
+				}
+				lease := g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL")
+				work := filepath.Dir(g.files[g.one("SELECT id::text FROM repo_change_bundles WHERE run_id=$1", id)])
+				if scenario == "delivered" {
+					g.git(work, "push", "-q", "origin", "HEAD:stable")
+				}
+				if scenario != "unchanged" {
+					file := "file"
+					if scenario == "retry" {
+						file = "other"
+					}
+					c.Base = g.later(g.commit(file, "another edit", "advance"))
+					c.Moved = true
+				}
+				switch scenario {
+				case "timeout":
+					g.silent()
+					e = g.engine()
+					c.Head = strings.Repeat("b", 40)
+					if _, err := land(); err == nil {
+						t.Fatal("changed reservation without a branch reading")
+					}
+					g.now = g.now.Add(sharedLeaseWait)
+					e = g.engine()
+					if _, err := land(); err == nil {
+						t.Fatal("time alone invalidated the reservation")
+					}
+				case "retry", "unchanged":
+					g.git(work, "pull", "--rebase", "-q", "origin", "stable")
+					g.git(work, "commit", "--allow-empty", "-qm", "follow up")
+					c.Head = g.git(work, "rev-parse", "HEAD")
+					msg, err := land()
+					if scenario == "retry" {
+						if err != nil || !strings.Contains(msg, "Push now") || g.one("SELECT worker_head FROM repo_land_leases WHERE released_at IS NULL") != c.Head {
+							t.Fatalf("new reservation: %s %v", msg, err)
+						}
+						return
+					}
+					if err == nil {
+						t.Fatal("changed the reservation while the earlier push could still land")
+					}
+				default:
+					if scenario == "unreadable" && kind == "host" {
+						g.silent()
+						e = g.engine()
+					}
+					c.Head, c.Conflict, c.Tested = "", "file", false
+					if _, err := land(); err != nil || g.one("SELECT step::text FROM workflow_runs WHERE id=$1", id) != "0" {
+						t.Fatal("did not go back", err)
+					}
+				}
+				if scenario != "conflict" {
+					if g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL") != lease {
+						t.Fatal("lost the reservation")
+					}
+					return
+				}
+				for _, k := range []queueRepo{g.k, {g.k.account, "example.com/group/other"}} {
+					if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
+						busy, err := e.landBusy(ctx, tx, k, "shared")
+						if busy {
+							t.Errorf("train for %s still blocked", k.repo)
+						}
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
 
 // leased puts a release in phase on g's lane, with its lease until expires.
 func (g *releaseRig) leased(phase string, expires time.Time) {
