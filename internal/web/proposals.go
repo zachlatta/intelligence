@@ -172,7 +172,7 @@ func (a *app) hostPreapproval(r *http.Request, account int64, host string, req *
 	if err != nil {
 		return nothing(err)
 	}
-	if runtime, _, err := a.bots.TurnContainer(ctx, account, host, id); err != nil {
+	if runtime, _, _, err := a.bots.TurnContainer(ctx, account, host, id); err != nil {
 		return nothing(err)
 	} else if runtime == bot.RuntimeContainer { // only its own route binds the caller to its container
 		return nothing(&bot.Error{Status: http.StatusForbidden, Msg: "a container turn files with its own route"})
