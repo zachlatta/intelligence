@@ -380,7 +380,10 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 	}
 
 	itemResults := buildTrainItemResults(in.Items, planRes)
-	hasConflict := slices.ContainsFunc(planRes.Out, func(o PlanOutcome) bool { return o.State == PlanConflict })
+	// A change that conflicts stays out of the train, and the others go on in it. Only when nothing is left
+	// does the conflict end the release.
+	planned := len(planRes.Trains) > 0 && len(planRes.Trains[0].Items) > 0
+	hasConflict := !planned && slices.ContainsFunc(planRes.Out, func(o PlanOutcome) bool { return o.State == PlanConflict })
 	if hasConflict {
 		return TrainPrepareOutput{
 			Outcome: TrainOutcomeConflict,
@@ -389,7 +392,7 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 			Detail:  conflictSummary(planRes.Out),
 		}, nil
 	}
-	if len(planRes.Trains) == 0 || len(planRes.Trains[0].Items) == 0 {
+	if !planned {
 		return TrainPrepareOutput{
 			Outcome: TrainOutcomeNotRun,
 			Base:    planRes.Base,

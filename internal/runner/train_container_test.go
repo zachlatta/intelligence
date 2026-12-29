@@ -288,11 +288,16 @@ func TestTrainPrepareConflictEjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TrainPrepare: %v", err)
 	}
-	if out.Outcome != TrainOutcomeConflict {
-		t.Fatalf("outcome = %q, want %q (detail: %s)", out.Outcome, TrainOutcomeConflict, out.Detail)
+	if out.Outcome != TrainOutcomeReady || len(out.Checks) == 0 {
+		t.Fatalf("the others did not go on: %q with %d checks (detail: %s)", out.Outcome, len(out.Checks), out.Detail)
 	}
-	if len(out.Checks) != 0 {
-		t.Fatalf("expected 0 checks on conflict, got %+v", out.Checks)
+	for _, i := range []int{0, 2} {
+		if out.Items[i].Status != "applied" {
+			t.Fatalf("item %d is %q, want applied", i+1, out.Items[i].Status)
+		}
+	}
+	if out.Items[2].RebasedSHA != out.Tip {
+		t.Fatalf("the tip %s is not the last change that went on, %s", out.Tip, out.Items[2].RebasedSHA)
 	}
 	var foundConflict bool
 	for _, it := range out.Items {
@@ -308,6 +313,14 @@ func TestTrainPrepareConflictEjection(t *testing.T) {
 	}
 	if !foundConflict {
 		t.Fatalf("item2 not reported in %+v", out.Items)
+	}
+
+	// With nothing else to land, the conflict is the outcome, before any check.
+	repo.advanceMain("main edits it too", map[string]string{"shared.txt": "from main\n"})
+	out, err = TrainPrepare(t.Context(), TrainPrepareInput{TrainID: testTrainID, Repo: repo.remoteURL(), Branch: "main", Rules: rules,
+		RulesDigest: TrainDigest(rules), Items: []ContainerTrainItem{item2}, BundlesDir: bundlesDir, WorkDir: filepath.Join(t.TempDir(), "train")})
+	if err != nil || out.Outcome != TrainOutcomeConflict || len(out.Checks) != 0 {
+		t.Fatalf("a lone conflict: %q, %d checks, %v", out.Outcome, len(out.Checks), err)
 	}
 }
 
