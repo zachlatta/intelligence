@@ -536,7 +536,16 @@ var queueStepWords = map[string]string{"fetch": "Main", "commits": "Commits", "a
 	"preflight": "Quick checks", "suite": "Full suite", "docker": "Image build", "compatibility": "Old version on the new schema", "triage": "Finding what failed",
 	"no_verdict": "No verdict", "time_limit": "Out of time", "push": "Sent", "stopped": "Stopped", "cleared": "Cleared by the owner"}
 
+type queueReadOptions struct {
+	containerReleases bool
+	legacy            map[string]bool
+}
+
 func readMergeQueue(ctx context.Context, p *pgxpool.Pool, now time.Time) (queuePage, error) {
+	return readMergeQueueWith(ctx, p, now, queueReadOptions{})
+}
+
+func readMergeQueueWith(ctx context.Context, p *pgxpool.Pool, now time.Time, opts queueReadOptions) (queuePage, error) {
 	var page queuePage
 	rows, err := p.Query(ctx, "SELECT slug, id::text FROM bots WHERE deleted_at IS NULL ORDER BY slug")
 	if err != nil {
@@ -568,22 +577,35 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool, now time.Time) (queueP
 		var q queueRepoView
 		var missing, stale bool
 		var landRulesRaw, observedRulesRaw []byte
+		var obsSHA, obsErr string
 		err := row.Scan(&q.Repo, &q.Mode, &q.FileMode, &q.FileError, &q.Stopped, &q.StoppedReason, &q.StoppedBy, &q.StoppedAt, &q.StopBots, &q.ReorderBots, &q.PlannedAt, &q.PlanError, &q.Login, &q.LoginAt, &q.UnwalledHosts,
-			&landRulesRaw, &observedRulesRaw, &q.Status.ObservedRulesSHA, &q.Status.ObservedRulesError,
+			&landRulesRaw, &observedRulesRaw, &obsSHA, &obsErr,
 			&missing, &stale, &q.Status.Gate, &q.Status.Confirmed, &q.CanConfirm, &q.Status.Binding, &q.Status.Needs, &q.Status.Notices,
 			&q.Status.LoginCheckMatches, &q.Status.LoginCheckFresh, &q.Planning)
-		if len(landRulesRaw) > 0 {
-			if rules, perr := runner.ParseReleaseRules(landRulesRaw); perr == nil {
-				q.Status.ConfirmedRules = &rules
+		isLegacy := opts.legacy[q.Repo]
+		if !isLegacy {
+			// Only non-legacy repos use DB-sealed .intelligence/release.json rules. Legacy RELEASE_*
+			// repos may also have observed_release_rules written by takePlan; leave them strictly
+			// governed by legacy release status so NoticeNoWall, unwalled_host_allowlist, and
+			// legacy CanConfirm are never affected.
+			isUnwalledStatus := !opts.containerReleases && slices.Contains(q.Status.Notices, workflow.NoticeNoWall)
+			if !isUnwalledStatus {
+				q.Status.ObservedRulesSHA = obsSHA
+				q.Status.ObservedRulesError = obsErr
+				if len(landRulesRaw) > 0 {
+					if rules, perr := runner.ParseReleaseRules(landRulesRaw); perr == nil {
+						q.Status.ConfirmedRules = &rules
+					}
+				}
+				if len(observedRulesRaw) > 0 && q.Status.ObservedRulesError == "" {
+					if rules, perr := runner.ParseReleaseRules(observedRulesRaw); perr == nil {
+						q.Status.ObservedRules = &rules
+					}
+				}
+				if opts.containerReleases || q.Status.ConfirmedRules != nil || q.Status.ObservedRules != nil || q.Status.ObservedRulesError != "" {
+					q.Status.ContainerMode = true
+				}
 			}
-		}
-		if len(observedRulesRaw) > 0 && q.Status.ObservedRulesError == "" {
-			if rules, perr := runner.ParseReleaseRules(observedRulesRaw); perr == nil {
-				q.Status.ObservedRules = &rules
-			}
-		}
-		if q.Status.ConfirmedRules != nil || q.Status.ObservedRules != nil || q.Status.ObservedRulesError != "" {
-			q.Status.ContainerMode = true
 		}
 		if missing {
 			q.StatusUnread = "Release status has not been refreshed yet."
@@ -600,7 +622,7 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool, now time.Time) (queueP
 			q.Login, q.LoginAt = nil, nil
 		}
 		q.Status.ExpireLoginCheck(now, q.LoginAt)
-		q.CanConfirm = q.CanConfirm && q.Status.LoginCheckFresh && q.Status.ObservedRulesError == ""
+		q.CanConfirm = q.CanConfirm && q.Status.LoginCheckFresh && (!q.Status.ContainerMode || q.Status.ObservedRulesError == "")
 		names := func(ids []string) []string {
 			var slugs []string
 			for _, b := range page.Bots {
@@ -758,20 +780,23 @@ func (q *queueRepoView) readReleases(ctx context.Context, p *pgxpool.Pool, now t
 
 func (a *app) mergeQueuePage(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		page, err := readMergeQueue(r.Context(), v.pool, a.cfg.Now())
+		var legacy map[string]bool
+		for k := range a.releases {
+			if k.account == v.acct.ID {
+				if legacy == nil {
+					legacy = map[string]bool{}
+				}
+				legacy[k.repo] = true
+			}
+		}
+		page, err := readMergeQueueWith(r.Context(), v.pool, a.cfg.Now(), queueReadOptions{
+			containerReleases: a.wf.ContainerReleases,
+			legacy:            legacy,
+		})
 		if err != nil {
 			log.Printf("merge queue page: %v", err)
 			http.Error(w, "could not read the merge queue", http.StatusInternalServerError)
 			return
-		}
-		if a.wf.ContainerReleases {
-			for i := range page.Repos {
-				q := &page.Repos[i]
-				if a.releases[releaseKey{v.acct.ID, q.Repo}] == nil {
-					q.Status.ContainerMode = true
-					q.Status.Notices = stripNotice(q.Status.Notices, workflow.NoticeNoWall)
-				}
-			}
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if err := renderMergeQueue(w, page); err != nil {

@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"html"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
@@ -562,5 +564,90 @@ func TestV2TrainHostRoutesEndToEnd(t *testing.T) {
 	}
 	if liveCount != 0 {
 		t.Fatalf("expected 0 live run_credentials after revoke, got %d", liveCount)
+	}
+}
+
+// Regression test: when takePlan writes observed_release_rules (or observed_release_rules_error)
+// onto a legacy unwalled RELEASE_* repo, /queue must keep legacy mode — preserving NoticeNoWall,
+// data-queue-hosts (unwalled_host_allowlist), and CanConfirm — even when ContainerReleases is also
+// enabled on the server for other repos.
+func TestLegacyUnwalledReleaseRepoKeepsNoWallWhenObservedRulesPresent(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	s3 := newFakeS3(t)
+	box := testSecretBox(t)
+	fix := fixtureFor(t, d)
+	const repo = "github.com/acme/legacy-unwalled"
+	rules := v2SampleReleaseRules("1m", "make preflight")
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := &fleet.TrainSigner{
+		Key: priv,
+		Target: runner.TrainTarget{
+			Account: fix.acct.ID, GitHubRepoID: 42, Repo: repo, Host: "host-1",
+			Branch: "main", Lane: "production", Version: "v", Authority: "pin",
+			PolicyDigest: runner.TrainDigest(rules),
+		},
+	}
+	legacySettings := workflow.ReleaseSettings{
+		Account: fix.acct.ID, Repo: repo, Branch: "main", AppID: "999",
+		Rules:  rules,
+		Hosts:  []workflow.ReleaseHost{{Name: "host-1", Signer: signer}},
+		Walled: false,
+	}
+	broker := &fakeRepoCheckerBroker{}
+	now := time.Date(2026, 12, 29, 2, 15, 0, 0, time.UTC)
+	srv := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.Now = func() time.Time { return now }
+		c.WorkflowContainerRuntime = true
+		c.SecretBox = box
+		c.RunCheckpoints = s3.store()
+		c.Releases = ReleaseConfig{Settings: &legacySettings, Broker: broker}
+	})
+	if !srv.srv.wf.ContainerReleases {
+		t.Fatal("expected ContainerReleases=true alongside legacy RELEASE_* repo")
+	}
+
+	rulesJSON, _ := json.Marshal(rules)
+	loginJSON, _ := json.Marshal(secretbroker.ReleaseAppCheck{
+		OK:          true,
+		Binding:     legacySettings.Binding(),
+		Permissions: map[string]string{"contents": "write", "metadata": "read"},
+	})
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO repo_queue_settings
+		(account_id, repo, mode, file_mode, land_check, land_checked_at, observed_release_rules, observed_release_rules_sha, observed_release_rules_error, observed_release_rules_at)
+		VALUES ($1, $2, 'shadow', 'land', $3::jsonb, $4, $5::jsonb, '1111111111111111111111111111111111111111', 'stale parse error', $4)`,
+		fix.acct.ID, repo, loginJSON, now, rulesJSON); err != nil {
+		t.Fatal(err)
+	}
+	confirmToken := runner.TrainDigest([]string{legacySettings.Binding(), legacySettings.Policy()})
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO merge_queue_release_status
+		(account_id, repository, effective_mode, confirmed, can_confirm, confirm_token, requirements_json, notices_json, signing_host_ready, rules_mismatch, rules_mismatch_reason, login_check_matches, login_check_fresh, observed_at)
+		VALUES ($1, $2, 'off', false, true, $3, '[{"code":"confirm","who":"owner","message":"You have not turned landing on."}]'::jsonb, $4::jsonb, true, false, '', true, true, now())
+		ON CONFLICT (account_id, repository) DO UPDATE SET
+		 effective_mode = excluded.effective_mode, confirmed = excluded.confirmed, can_confirm = excluded.can_confirm,
+		 confirm_token = excluded.confirm_token, requirements_json = excluded.requirements_json, notices_json = excluded.notices_json,
+		 signing_host_ready = excluded.signing_host_ready, login_check_matches = excluded.login_check_matches,
+		 login_check_fresh = excluded.login_check_fresh, observed_at = excluded.observed_at`,
+		fix.acct.ID, repo, confirmToken, `["`+workflow.NoticeNoWall+`"]`); err != nil {
+		t.Fatal(err)
+	}
+
+	page := html.UnescapeString(get(t, srv, "/queue", nil).Body.String())
+	if !strings.Contains(page, workflow.NoticeNoWall) {
+		t.Fatalf("legacy unwalled repo lost NoticeNoWall on /queue")
+	}
+	if !strings.Contains(page, `data-queue-hosts="`+repo+`"`) {
+		t.Fatalf("legacy unwalled repo lost data-queue-hosts (unwalled_host_allowlist) on /queue")
+	}
+	if !strings.Contains(page, `data-binding="`+confirmToken+`"`) || !strings.Contains(page, `name="password"`) {
+		t.Fatalf("legacy unwalled repo lost CanConfirm / password form despite valid legacy status")
+	}
+	for _, forbidden := range []string{"data-rules-preview", "data-rules-diff", "data-rules-error"} {
+		if strings.Contains(page, forbidden) {
+			t.Errorf("legacy unwalled repo should not render container rules UI %q", forbidden)
+		}
 	}
 }
