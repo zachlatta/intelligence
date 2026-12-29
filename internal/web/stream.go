@@ -80,7 +80,7 @@ func stream(a *app) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		conn, err := websocket.Accept(w, r, nil)
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{hostclient.BotFilesProtocol}})
 		if err != nil {
 			return
 		}
@@ -303,6 +303,7 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 	lastPrivateJSON, _ := json.Marshal(initialPrivate)
 	ping := time.NewTicker(cfg.StreamPing)
 	defer ping.Stop()
+	var files hostclient.BotFileStream
 	options := fleet.ClaimOptions{StreamID: id, Replay: true}
 	for {
 		cmds, err := reg.Claim(ctx, host, options, cfg.Now())
@@ -320,7 +321,14 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 				}
 				continue
 			}
-			if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.CommandFrame, Command: &w}); err != nil {
+			frame := hostclient.Frame{Type: hostclient.CommandFrame, Command: &w}
+			if conn.Subprotocol() == hostclient.BotFilesProtocol && w.Kind == hostclient.BotTurnStartKind {
+				frame, err = files.Pack(w)
+				if err != nil {
+					return err
+				}
+			}
+			if err := hostclient.WriteFrame(ctx, conn, frame); err != nil {
 				return err // still sent: the next stream sends it again
 			}
 		}

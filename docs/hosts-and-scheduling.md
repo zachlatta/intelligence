@@ -255,6 +255,16 @@ open, dialing again 5 seconds after it drops. Each frame is a JSON `hostclient.F
   `ack` once it is stored (or with why not), transcript batches on their own so a large one holds up
   nothing else.
 
+When both peers negotiate the `bot-files-v1` WebSocket subprotocol, a Paseo
+`bot_turn_start` can travel in a `bot_files` frame. For a repeated file object still
+in the stream's dictionary, the server sends the SHA-256 of its earlier JSON in its
+place. Objects under 96 bytes always travel in full. The host checks each reference
+against the immutable bytes it received and restores the complete command before
+dispatch. Both sides evict the oldest literals at 16 MiB or 4,000 entries. A missing
+or invalid reference closes the connection for replay with a fresh dictionary.
+Older peers always use full command frames. The stored command, workspace writes
+and base files used to collect edits stay the same.
+
 Each side pings the other: the host every 30 seconds (an unanswered ping, or a frame not acked in 30
 seconds, drops the stream, and the host dials again) and the server every 20 seconds, recording the
 host as seen. A newer stream for the same host takes it over and ends the older one, on whichever

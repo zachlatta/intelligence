@@ -218,7 +218,7 @@ func (l *Link) session(ctx context.Context) error {
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	conn, resp, err := websocket.Dial(dialCtx, l.url(), &websocket.DialOptions{HTTPClient: l.HTTP,
+	conn, resp, err := websocket.Dial(dialCtx, l.url(), &websocket.DialOptions{HTTPClient: l.HTTP, Subprotocols: []string{BotFilesProtocol},
 		HTTPHeader: http.Header{"Authorization": {"Bearer " + key}}})
 	if resp != nil && l.ServerVersion != nil {
 		l.ServerVersion(resp.Header.Get(VersionHeader))
@@ -271,6 +271,7 @@ func (l *Link) session(ctx context.Context) error {
 		conn.CloseNow()
 	}()
 	go l.ping(ctx, conn)
+	var files BotFileStream
 	for {
 		var f Frame
 		if err := readFrame(ctx, conn, &f); err != nil {
@@ -285,6 +286,14 @@ func (l *Link) session(ctx context.Context) error {
 			if ch != nil {
 				ch <- f
 			}
+		case botFilesFrame:
+			if conn.Subprotocol() != BotFilesProtocol {
+				return errors.New("unexpected bot files frame")
+			}
+			if err := files.restore(f.Command); err != nil {
+				return err
+			}
+			fallthrough
 		case CommandFrame:
 			if f.Command != nil {
 				if f.Command.Kind == MergeQueueReleaseKind && !strings.HasPrefix(l.url(), "wss://") {
