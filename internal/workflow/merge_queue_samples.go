@@ -228,7 +228,7 @@ func (e *Engine) sampleMove(ctx context.Context, host, id string, train bool) (c
 		return ctx, err
 	}
 	a, gate, err := e.releases(ctx, e.p, k)
-	if err != nil || gate == ReleasesOff {
+	if err != nil || gate == ReleasesOff || a.container {
 		return ctx, err
 	}
 	a, found, err := e.onlineHost(ctx, e.p, k, a)

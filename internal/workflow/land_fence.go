@@ -64,7 +64,7 @@ func (e *Engine) ordinaryGate(ctx context.Context, tx pgx.Tx, k queueRepo) (trai
 	if err != nil || gate != ReleasesDraining {
 		return a, gate, err
 	}
-	if held, err := e.ordinaryHeld(ctx, tx, k, a.host.Rules.Lane, true); err != nil || held {
+	if held, err := e.ordinaryHeld(ctx, tx, k, a.lane(k), true); err != nil || held {
 		return a, gate, err
 	}
 	return a, ReleasesOff, nil
@@ -177,25 +177,43 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
 	if err != nil || gate == ReleasesOff {
 		return "", err
 	}
-	if err := lockLandLane(ctx, tx, k, a.host.Rules.Lane); err != nil {
+	lane := a.lane(k)
+	if err := lockLandLane(ctx, tx, k, lane); err != nil {
 		return "", err
 	}
 	// Off frees every reservation with this lock held. One made after that would hold the branch for good.
 	if a, gate, err = e.ordinaryGate(ctx, tx, k); err != nil || gate == ReleasesOff {
 		return "", err
 	}
+	lane = a.lane(k)
 	over, err := e.sharedWaitOver(ctx, tx, a, r)
 	if err != nil {
 		return "", err
 	}
-	if !c.Tested || !commitRe.MatchString(c.Head) || c.Head == c.Base || c.Branch != a.host.Rules.Branch {
+	if !c.Tested || !commitRe.MatchString(c.Head) || c.Head == c.Base || c.Branch != a.branchName() {
 		return "", conflict("The protected branch or base changed. Do not push.")
 	}
 	// Before every way on without a reservation, whether or not the release host answers.
-	if held, err := e.ordinaryHeld(ctx, tx, k, a.host.Rules.Lane, false); err != nil {
+	if held, err := e.ordinaryHeld(ctx, tx, k, lane, false); err != nil {
 		return "", err
 	} else if held {
 		return "", conflict("The land lease or deployment lane is occupied: a push, a deploy or its watch goes on. Do not push. Run this again in a few minutes.")
+	}
+	if a.container {
+		busy, err := e.ordinaryBusy(ctx, tx, k, lane)
+		if err != nil {
+			return "", err
+		}
+		if busy {
+			return e.laneTaken(ctx, tx, r, c, over)
+		}
+		now := e.Now()
+		_, err = tx.Exec(ctx, `INSERT INTO repo_land_leases(account_id,repo,worker_run_id,worker_base,worker_head,release_lane,acquired_at,expires_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, k.account, k.repo, r.ID, c.Base, c.Head, lane, now, now.Add(landTTL))
+		if err != nil {
+			return "", err
+		}
+		return "", e.event(ctx, tx, r, "land_reserved", ptr(r.Step), nil, "Reserved the branch for its push. Range "+c.Base+".."+c.Head+".")
 	}
 	if err := e.freshTrain(ctx, tx, trainSubject{k: k, member: r.ID}); err != nil {
 		if over {
@@ -299,7 +317,7 @@ func (e *Engine) finishWorker(ctx context.Context, tx pgx.Tx, r run, l LandRepor
 	if !held && unshared {
 		return conflict("This is not the push that the run was told to make. Run intelligence workflow land --run %s again.", r.ID)
 	}
-	if err := lockLandLane(ctx, tx, k, a.host.Rules.Lane); err != nil {
+	if err := lockLandLane(ctx, tx, k, a.lane(k)); err != nil {
 		return err
 	}
 	// Neither evidence nor a timeout settles a reservation that is for another push.
@@ -311,21 +329,23 @@ func (e *Engine) finishWorker(ctx context.Context, tx pgx.Tx, r run, l LandRepor
 	if other {
 		return conflict("No matching worktree push reservation.")
 	}
-	fresh := e.freshTrain(ctx, tx, trainSubject{k: k, member: r.ID})
-	head, silent := evidence(ctx).current()
-	if fresh != nil || silent != nil {
-		over, err := e.sharedWaitOver(ctx, tx, a, r)
-		if err != nil {
+	if !a.container {
+		fresh := e.freshTrain(ctx, tx, trainSubject{k: k, member: r.ID})
+		head, silent := evidence(ctx).current()
+		if fresh != nil || silent != nil {
+			over, err := e.sharedWaitOver(ctx, tx, a, r)
+			if err != nil {
+				return err
+			}
+			if !over {
+				return waitShared("Waiting for fresh delivery evidence. Report it again in a minute.")
+			}
+			_, err = e.landUnshared(ctx, tx, r, l.Base, l.Landed, "The merge queue's release host does not answer, so nothing confirms this push.")
 			return err
 		}
-		if !over {
-			return waitShared("Waiting for fresh delivery evidence. Report it again in a minute.")
+		if head != l.Landed {
+			return conflict("Cannot confirm the reported branch tip. The reservation stays held.")
 		}
-		_, err = e.landUnshared(ctx, tx, r, l.Base, l.Landed, "The merge queue's release host does not answer, so nothing confirms this push.")
-		return err
-	}
-	if head != l.Landed {
-		return conflict("Cannot confirm the reported branch tip. The reservation stays held.")
 	}
 	tag, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at=$6 WHERE account_id=$1 AND repo=$2 AND worker_run_id=$3
  AND worker_base=$4 AND worker_head=$5 AND released_at IS NULL`, k.account, k.repo, r.ID, l.Base, l.Landed, e.Now())

@@ -522,6 +522,23 @@ func (e *Engine) takePlan(ctx context.Context, tx pgx.Tx, k queueRepo, s queueSe
 	if _, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET file_mode = $3, file_error = $4 WHERE account_id = $1 AND repo = $2`, k.account, k.repo, fileMode, p.ConfigError); err != nil {
 		return err
 	}
+	if p.ReleaseRules != nil {
+		rulesJSON, err := json.Marshal(p.ReleaseRules)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE repo_queue_settings
+			SET observed_release_rules = $3::jsonb, observed_release_rules_sha = $4, observed_release_rules_error = '', observed_release_rules_at = $5
+			WHERE account_id = $1 AND repo = $2`, k.account, k.repo, string(rulesJSON), p.Base, now); err != nil {
+			return err
+		}
+	} else if p.ReleaseRulesError != "" {
+		if _, err := tx.Exec(ctx, `UPDATE repo_queue_settings
+			SET observed_release_rules = NULL, observed_release_rules_sha = $3, observed_release_rules_error = $4, observed_release_rules_at = $5
+			WHERE account_id = $1 AND repo = $2`, k.account, k.repo, p.Base, p.ReleaseRulesError, now); err != nil {
+			return err
+		}
+	}
 	if p.Mode == runner.QueueOff && (s.fileMode == queueNoFile || s.fileMode == runner.QueueOff) { // as it was: nothing to drop, or to tell
 		if _, err := tx.Exec(ctx, `DELETE FROM repo_merge_trains WHERE id = $1`, train); err != nil {
 			return err

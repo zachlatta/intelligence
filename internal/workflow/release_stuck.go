@@ -51,7 +51,19 @@ func (e *Engine) ResolveStuckTrain(ctx context.Context, a QueueActor, id, why st
 		return conflict("This server cannot read the branch. Nothing was changed.")
 	}
 	b := seen.Build
-	contains, err := e.MainTip(ctx, k.repo, b.Rules.Branch, b.Train.Tip)
+	branch := b.Rules.Branch
+	if branch == "" {
+		if a, ok, _ := e.authority(ctx, e.p, k); ok {
+			branch = a.branchName()
+		} else {
+			branch = "main"
+		}
+	}
+	tip := b.Train.Tip
+	if tip == "" {
+		_ = e.p.QueryRow(ctx, "SELECT tip_sha FROM repo_merge_trains WHERE id = $1", id).Scan(&tip)
+	}
+	contains, err := e.MainTip(ctx, k.repo, branch, tip)
 	if err != nil {
 		return conflict("The branch could not be read. Nothing was changed. Try again.")
 	}
@@ -59,9 +71,9 @@ func (e *Engine) ResolveStuckTrain(ctx context.Context, a QueueActor, id, why st
 	if deploying && !contains {
 		return conflict("The branch no longer contains this delivery. Check the deployment.")
 	}
-	text := fmt.Sprintf("resolved by owner: commit %s not on %s after push host went away", shortSha(b.Train.Tip), b.Rules.Branch)
+	text := fmt.Sprintf("resolved by owner: commit %s not on %s after push host went away", shortSha(tip), branch)
 	if contains {
-		text = fmt.Sprintf("resolved by owner: commit %s is on %s", shortSha(b.Train.Tip), b.Rules.Branch)
+		text = fmt.Sprintf("resolved by owner: commit %s is on %s", shortSha(tip), branch)
 	}
 	if why != "" {
 		text += " (" + why + ")"
@@ -116,8 +128,22 @@ func (e *Engine) ResolveStuckTrain(ctx context.Context, a QueueActor, id, why st
 			return conflict("The release's host came or went meanwhile. Reload the page.") // the record would say otherwise
 		}
 		if !deploying {
-			if err := t.delivered(ctx, tx, now); err != nil {
-				return err
+			if b.Rules.Watch != "" {
+				if err := t.delivered(ctx, tx, now); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status = 'landed', base_sha = coalesce(nullif(base_sha,''), $2),
+					landed_sha = coalesce(nullif(landed_sha,''), $3),
+					land_range = coalesce(nullif(base_sha,''), $2) || '..' || coalesce(nullif(landed_sha,''), $3),
+					pushed = true, finished_at = $4, detail = $5
+					WHERE train_id = $1 AND status = 'landing'`, t.ID, b.Train.Base, tip, now, text); err != nil {
+					return err
+				}
+				if err := t.release(ctx, tx, now); err != nil {
+					return err
+				}
+				return t.step(ctx, tx, "closed", text, now)
 			}
 		}
 		if watched {

@@ -34,7 +34,10 @@ func trainStanding(ctx context.Context, tx pgx.Tx, r run) (message, status strin
 		return "", "", err
 	}
 	switch {
-	case state == landLanded && verdict == runner.VerifyVerified:
+	case state == landLanded && (verdict == runner.VerifyVerified || verdict == ""):
+		if verdict == "" {
+			return "Train landed.", runner.VerifyVerified, nil
+		}
 		return "Train landed and its deployment is verified.", runner.VerifyVerified, nil
 	case state == landFailed && verdict != verifyVerifying:
 		return "Train deployment failed verification: " + detail, verifyFailed, nil

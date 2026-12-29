@@ -337,7 +337,7 @@ func (e *Engine) SetQueue(ctx context.Context, a QueueActor, c QueueSettingsChan
 	said, _ := json.Marshal(c)
 	k := queueRepo{a.Account, c.Repo}
 	return e.changeQueue(ctx, queueRepo{a.Account, c.Repo}, a, "merge_queue.settings", "settings", "", string(said), func(tx pgx.Tx, _ queueSettings) error {
-		land, err := e.nextConfirmation(ctx, tx, k, a, c, binding)
+		land, landRules, setRules, err := e.nextConfirmation(ctx, tx, k, a, c, binding)
 		if err != nil {
 			return err
 		}
@@ -386,10 +386,10 @@ func (e *Engine) SetQueue(ctx context.Context, a QueueActor, c QueueSettingsChan
 				land.ConfirmedAt = now
 			}
 			land.Write = write.UTC()
-			return e.saveConfirmation(ctx, tx, k, *land)
+			return e.saveConfirmationRules(ctx, tx, k, *land, landRules, setRules)
 		}
 		// None stands after this write, so one that is over goes too.
-		if _, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET land_confirmed_at = NULL, land_confirmed_write = NULL, land_binding = NULL, land_policy = NULL, land_seal = NULL
+		if _, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET land_confirmed_at = NULL, land_confirmed_write = NULL, land_binding = NULL, land_policy = NULL, land_seal = NULL, land_rules = NULL
 			WHERE account_id = $1 AND repo = $2`, k.account, k.repo); err != nil {
 			return err
 		}
@@ -430,9 +430,9 @@ func hostAllowlist(in map[string][]string) (map[string][]string, error) {
 
 // landingConfirmed says whether the owner turned landing on for k, also while the queue is stopped.
 func (e *Engine) landingConfirmed(ctx context.Context, q rowQuerier, k queueRepo) (bool, error) {
-	a, ok := e.binding(k)
-	if !ok {
-		return false, nil
+	a, ok, err := e.authority(ctx, q, k)
+	if err != nil || !ok {
+		return false, err
 	}
 	s, err := readLandSettings(ctx, q, k)
 	if err != nil {
@@ -446,29 +446,33 @@ func (e *Engine) landingConfirmed(ctx context.Context, q rowQuerier, k queueRepo
 // nil when landing is not on after it. Only the owner with their password makes a new one. Any other
 // change while it is on, as of the bots that may stop the queue, keeps the one there is: the form sends the
 // mode with it as it stands. Land by itself, or with a setup to confirm, asks for landing and is no such change.
-func (e *Engine) nextConfirmation(ctx context.Context, tx pgx.Tx, k queueRepo, a QueueActor, change QueueSettingsChange, binding string) (*landConfirmation, error) {
+func (e *Engine) nextConfirmation(ctx context.Context, tx pgx.Tx, k queueRepo, a QueueActor, change QueueSettingsChange, binding string) (*landConfirmation, []byte, bool, error) {
 	mode := change.Mode
 	if mode != nil && *mode != runner.QueueLand {
-		return nil, nil
+		return nil, nil, false, nil
 	}
 	edits := change.StopBotSlugs != nil || change.ReorderBotSlugs != nil || change.UnwalledHostAllowlist != nil
 	s, err := readLandSettings(ctx, tx, k)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	bound, ok := e.binding(k)
+	if !ok && e.ContainerReleases {
+		bound, ok = e.containerAuthority(k, s), true
+	}
 	if ok {
 		if c, on := e.confirmation(k, bound, s); on && !a.Confirmed && edits && binding == "" {
-			return &c, nil
+			return &c, nil, false, nil
 		}
 	}
 	if mode == nil {
-		return nil, nil
+		return nil, nil, false, nil
 	}
-	if err := e.readyToLand(k, a, s, binding); err != nil {
-		return nil, err
+	bound, rulesJSON, err := e.readyToLand(k, a, s, binding)
+	if err != nil {
+		return nil, nil, false, err
 	}
-	return &landConfirmation{Account: k.account, Repo: k.repo, SessionID: a.SessionID, Binding: bound.binding, Policy: bound.policy}, nil
+	return &landConfirmation{Account: k.account, Repo: k.repo, SessionID: a.SessionID, Binding: bound.binding, Policy: bound.policy}, rulesJSON, bound.container, nil
 }
 
 // recordSolo keeps why r's owner wants its change in a train of its own, from the ask it makes for its

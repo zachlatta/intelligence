@@ -19,22 +19,44 @@ import (
 // BindReleases supplies it, and it acts only while the owner's confirmation
 // stands (releases). No grant API or client command can construct it.
 type trainAuthority struct {
-	sampling *trainSampling
-	signer   *fleet.TrainSigner
-	members  map[string]*fleet.TrainSigner
-	workers  *sync.WaitGroup
-	lifetime context.Context // service lifetime, independent of a reconciliation pass
-	observe  func(context.Context, string, string) trainSample
-	host     runner.TrainHost
-	others   []trainBinding // the other hosts that may take a release over, in order
-	since    time.Time
-	binding  string                                                 // ReleaseSettings.Binding: what the owner confirms
-	policy   string                                                 // ReleaseSettings.Policy
-	walled   bool                                                   // its checks run where they can reach nothing of their host's user
-	wait     time.Duration                                          // for an ordinary land beside releases; 0 is sharedLeaseWait
-	budget   time.Duration                                          // of one step of the local worker; 0 is landTTL
-	head     func(context.Context, string) string                   // clean checkout, empty if unknown
-	probe    func(context.Context, string, string) (string, string) // observed commit and verdict
+	sampling  *trainSampling
+	signer    *fleet.TrainSigner
+	members   map[string]*fleet.TrainSigner
+	workers   *sync.WaitGroup
+	lifetime  context.Context // service lifetime, independent of a reconciliation pass
+	observe   func(context.Context, string, string) trainSample
+	host      runner.TrainHost
+	others    []trainBinding // the other hosts that may take a release over, in order
+	since     time.Time
+	binding   string // ReleaseSettings.Binding or ContainerReleaseBinding: what the owner confirms
+	policy    string // ReleaseSettings.Policy or TrainDigest(land_rules)
+	walled    bool   // its checks run where they can reach nothing of their host's user
+	container bool   // dynamic DB-sealed V2 container train authority (zero RELEASE_* env vars)
+	branch    string // base branch name for container authorities (keeps host.Rules untouched)
+	wait      time.Duration
+	budget    time.Duration
+	head      func(context.Context, string) string                   // clean checkout, empty if unknown
+	probe     func(context.Context, string, string) (string, string) // observed commit and verdict
+}
+
+func (a trainAuthority) branchName() string {
+	if a.branch != "" {
+		return a.branch
+	}
+	if a.host.Rules.Branch != "" {
+		return a.host.Rules.Branch
+	}
+	return "main"
+}
+
+func (a trainAuthority) lane(k queueRepo) string {
+	if a.host.Rules.Lane != "" {
+		return a.host.Rules.Lane
+	}
+	if a.container {
+		return k.repo
+	}
+	return ""
 }
 
 // trainBinding is one more host with its own release identity. It has the same repository, branch and
@@ -81,7 +103,9 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string,
 	if err != nil {
 		return "", err
 	}
-	if _, ok := e.binding(k); !ok {
+	if _, ok, err := e.authority(ctx, tx, k); err != nil {
+		return "", err
+	} else if !ok {
 		return "", conflict("No release authority for this repository.")
 	}
 	a, err := e.queueEnabled(ctx, tx, k)
@@ -106,12 +130,23 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string,
 	if m.Move != "land" || m.Paused {
 		return "", conflict("A train needs an active land step.")
 	}
-	a, found, err := e.onlineHost(ctx, tx, k, a)
-	if err != nil {
-		return "", err
-	}
-	if !found {
-		return "", &Refusal{Conflict: true, HostNotReady: true, Msg: "Release host unavailable."}
+	if a.container {
+		ready, err := e.hasEligibleContainerTrainHost(ctx, tx, k.account)
+		if err != nil {
+			return "", err
+		}
+		if !ready {
+			return "", &Refusal{Conflict: true, HostNotReady: true, Msg: "Release host unavailable."}
+		}
+	} else {
+		var found bool
+		a, found, err = e.onlineHost(ctx, tx, k, a)
+		if err != nil {
+			return "", err
+		}
+		if !found {
+			return "", &Refusal{Conflict: true, HostNotReady: true, Msg: "Release host unavailable."}
+		}
 	}
 	if err := a.admits(ctx, tx, k, r); err != nil {
 		return "", err
@@ -121,8 +156,10 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string,
 	} else if old != nil && old.open() {
 		return "", conflict("A land is already in progress.")
 	}
-	if err := e.freshTrain(ctx, tx, trainSubject{k: k, member: runID}); err != nil {
-		return "", &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for fresh checkout evidence."}
+	if !a.container {
+		if err := e.freshTrain(ctx, tx, trainSubject{k: k, member: runID}); err != nil {
+			return "", &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for fresh checkout evidence."}
+		}
 	}
 	line, err := e.queueLine(ctx, tx, k)
 	if err != nil {
@@ -218,7 +255,7 @@ func knownWait(err error) bool {
 // With a wait, the handover is complete, except for a run on a devbox: that one names no change.
 func trainRecords(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo, r run, line []queueChange) (handover, error) {
 	h := handover{Step: r.Step, Host: r.Host, Runtime: r.Runtime, Orchestrator: r.Orchestrator, Since: a.since.UTC()}
-	if a.since.IsZero() || a.workers == nil || a.lifetime == nil || a.signer == nil && (a.observe == nil || a.head == nil || a.probe == nil) {
+	if a.since.IsZero() || (!a.container && (a.workers == nil || a.lifetime == nil || a.signer == nil && (a.observe == nil || a.head == nil || a.probe == nil))) {
 		return h, conflict("Missing release authority.")
 	}
 	var ended, paused bool
@@ -253,15 +290,17 @@ func trainRecords(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo,
 	} else if wait && waits == nil {
 		waits = runWaits("Waiting for model quota.")
 	}
-	if moving, err := goingHome(ctx, tx, r); err != nil {
-		return h, err
-	} else if moving {
-		return h, runWaits("Waiting for the run to return from its devbox.")
-	}
-	if box, err := IsDevbox(ctx, tx, r.Host); err != nil {
-		return h, err
-	} else if box {
-		return h, runWaits("Waiting for a permanent run host.")
+	if !(a.walled && r.Runtime == RuntimeContainer) {
+		if moving, err := goingHome(ctx, tx, r); err != nil {
+			return h, err
+		} else if moving {
+			return h, runWaits("Waiting for the run to return from its devbox.")
+		}
+		if box, err := IsDevbox(ctx, tx, r.Host); err != nil {
+			return h, err
+		} else if box {
+			return h, runWaits("Waiting for a permanent run host.")
+		}
 	}
 	// Again for the host that this release is on now, which need not be the one it was handed to.
 	if err := a.admits(ctx, tx, k, r); err != nil {
@@ -335,10 +374,28 @@ func trainRecords(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo,
 }
 
 // trainEligibility is trainRecords, and what the hosts say of r's checkout and its gates.
+// Walled container trains skip HOST_RELEASE_MEMBER_KEY inspection and verify gates directly from
+// server-recorded gate attestations / gate heads (bundles come from V2 run_artifacts or V1
+// repo_change_bundles).
 func trainEligibility(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo, r run, line []queueChange) (handover, error) {
 	h, err := trainRecords(ctx, tx, a, k, r, line)
 	if err != nil {
 		return h, err
+	}
+	if a.container {
+		for _, i := range gatesBefore(r.Def, r.Step) {
+			verdict, err := gateEvidence(ctx, tx, k, r.ID, r.Def.Steps[i].ID, h.Item.Sha)
+			if err != nil {
+				return h, err
+			}
+			if verdict == "waiting" {
+				return h, &Refusal{Conflict: true, HostNotReady: true, Msg: "Waiting for a required gate."}
+			}
+			if verdict != "pass" {
+				return h, conflict("A required gate is missing.")
+			}
+		}
+		return h, nil
 	}
 	member := evidence(ctx).answers["member:"+r.ID]
 	if head := member.Head; head == "" || member.Result != "pass" {

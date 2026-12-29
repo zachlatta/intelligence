@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -34,20 +35,26 @@ type ReleaseNeed struct {
 
 // ReleaseStatus is how releases of a repository stand.
 type ReleaseStatus struct {
-	Gate                ReleaseGate   `json:"gate"`
-	Binding             string        `json:"binding"` // what turning them on confirms; "" when they are not set up
-	Needs               []ReleaseNeed `json:"needs"`   // in the order to do them; none while they are on
-	Notices             []string      `json:"notices"` // what to know. They stop nothing
-	Confirmed           bool          `json:"confirmed"`
-	SigningHostReady    bool          `json:"signingHostReady"`
-	RulesMismatchReason string        `json:"rulesMismatchReason"`
-	LoginCheckMatches   bool          `json:"loginCheckMatches"`
-	LoginCheckFresh     bool          `json:"loginCheckFresh"`
+	Gate                ReleaseGate          `json:"gate"`
+	Binding             string               `json:"binding"` // what turning them on confirms; "" when they are not set up
+	Needs               []ReleaseNeed        `json:"needs"`   // in the order to do them; none while they are on
+	Notices             []string             `json:"notices"` // what to know. They stop nothing
+	Confirmed           bool                 `json:"confirmed"`
+	SigningHostReady    bool                 `json:"signingHostReady"`
+	RulesMismatchReason string               `json:"rulesMismatchReason"`
+	LoginCheckMatches   bool                 `json:"loginCheckMatches"`
+	LoginCheckFresh     bool                 `json:"loginCheckFresh"`
+	ConfirmedRules      *runner.ReleaseRules `json:"confirmedRules,omitempty"`
+	ObservedRules       *runner.ReleaseRules `json:"observedRules,omitempty"`
+	ObservedRulesSHA    string               `json:"observedRulesSha,omitempty"`
+	ObservedRulesError  string               `json:"observedRulesError,omitempty"`
+	ContainerMode       bool                 `json:"containerMode,omitempty"`
 }
 
 // CanConfirm says only the owner's password is still needed.
 func (s ReleaseStatus) CanConfirm() bool {
-	return s.Gate != ReleasesLand && s.Binding != "" && len(s.Needs) == 1 && s.Needs[0].Code == "confirm"
+	return s.Gate != ReleasesLand && s.Binding != "" && s.ObservedRulesError == "" &&
+		len(s.Needs) == 1 && (s.Needs[0].Code == "confirm" || s.Needs[0].Code == "rules_changed")
 }
 
 func loginCheckNeed() ReleaseNeed {
@@ -71,7 +78,7 @@ func (s *ReleaseStatus) ExpireLoginCheck(now time.Time, checkedAt *time.Time) {
 		case "login":
 			s.Needs[i] = loginCheckNeed()
 			return
-		case "confirm":
+		case "confirm", "rules_changed":
 			s.Needs = slices.Insert(s.Needs, i, loginCheckNeed())
 			return
 		}
@@ -118,6 +125,9 @@ func (e *Engine) releaseStatus(ctx context.Context, k queueRepo, s landSettings)
 		out.Needs = append(out.Needs, ReleaseNeed{Code: code, Text: text, Who: who})
 	}
 	a, bound := e.binding(k)
+	if !bound && e.ContainerReleases {
+		return e.containerReleaseStatus(ctx, k, s)
+	}
 	if !bound {
 		names := strings.Join(e.ReleaseSetup.Missing, ", ")
 		if names == "" {
@@ -183,6 +193,296 @@ func (e *Engine) releaseStatus(ctx context.Context, k queueRepo, s landSettings)
 	return out, nil
 }
 
+// storedContainerRepoCheck is written to repo_queue_settings.land_check for container releases: it
+// embeds secretbroker.ReleaseAppCheck so existing /queue readers unmarshal it cleanly, while also
+// carrying the GitHub App ID and branch name from secretbroker.GitHubRepoCheck.
+type storedContainerRepoCheck struct {
+	secretbroker.ReleaseAppCheck
+	AppID      string `json:"app_id,omitempty"`
+	BranchName string `json:"branch_name,omitempty"`
+	Repo       string `json:"repo,omitempty"`
+}
+
+func parseContainerRepoCheck(raw []byte) (storedContainerRepoCheck, bool) {
+	if len(raw) == 0 {
+		return storedContainerRepoCheck{}, false
+	}
+	var c storedContainerRepoCheck
+	if json.Unmarshal(raw, &c) == nil && (c.AppID != "" || c.BranchName != "") {
+		return c, true
+	}
+	// Fallback: accept raw secretbroker.GitHubRepoCheck JSON directly.
+	var g secretbroker.GitHubRepoCheck
+	if json.Unmarshal(raw, &g) == nil && (g.AppID != "" || g.Branch != "") {
+		out := storedContainerRepoCheck{
+			ReleaseAppCheck: secretbroker.ReleaseAppCheck{
+				OK:          g.OK,
+				Code:        g.Code,
+				Reason:      g.Reason,
+				Permissions: g.Permissions,
+				Branch: &secretbroker.ReleaseBranch{
+					OK:      g.OK,
+					Code:    g.Code,
+					Reason:  g.Reason,
+					Tip:     g.BaseSHA,
+					Rules:   g.Rules,
+					Bypass:  g.Bypass,
+					Revoked: g.Revoked,
+				},
+			},
+			AppID:      g.AppID,
+			BranchName: g.Branch,
+			Repo:       g.Repo,
+		}
+		return out, true
+	}
+	return storedContainerRepoCheck{}, false
+}
+
+func (e *Engine) containerReleaseStatus(ctx context.Context, k queueRepo, s landSettings) (ReleaseStatus, error) {
+	out := ReleaseStatus{
+		Gate:               ReleasesOff,
+		Needs:              []ReleaseNeed{},
+		Notices:            []string{},
+		ObservedRulesSHA:   s.observedRulesSHA,
+		ObservedRulesError: s.observedRulesError,
+		ContainerMode:      true,
+	}
+	need := func(code, who, text string) {
+		out.Needs = append(out.Needs, ReleaseNeed{Code: code, Text: text, Who: who})
+	}
+	a := e.containerAuthority(k, s)
+	if len(s.landRules) > 0 {
+		if confirmedRules, err := runner.ParseReleaseRules(s.landRules); err == nil {
+			out.ConfirmedRules = &confirmedRules
+		}
+	}
+	var observedPolicy string
+	if s.observedRulesError == "" && len(s.observedRules) > 0 {
+		if obs, err := runner.ParseReleaseRules(s.observedRules); err == nil {
+			out.ObservedRules = &obs
+			observedPolicy = runner.TrainDigest(obs)
+		}
+	}
+	if a.binding != "" && observedPolicy != "" {
+		out.Binding = runner.TrainDigest([]any{a.binding, observedPolicy})
+	}
+	_, out.Gate = e.gateOf(k, a, s)
+
+	chk, hasCheck := parseContainerRepoCheck(s.check)
+	checked := hasCheck && a.binding != "" && (chk.Binding == "" || chk.Binding == a.binding) && s.checkedAt != nil
+	out.LoginCheckMatches = checked
+	out.LoginCheckFresh = checked && releaseCheckFresh(e.Now(), s.checkedAt)
+	if checked && chk.Branch != nil && chk.Branch.Bypass == secretbroker.ReleaseBypassUnknown {
+		out.Notices = append(out.Notices, noticeBypass)
+	}
+	if out.Gate == ReleasesDraining {
+		out.Notices = append(out.Notices, noticeOneSent)
+	}
+
+	if e.SecretBox == nil {
+		need("no_sealing_key", NeedSetup, "The server has no key to seal a confirmation with.")
+	}
+	hostReady, err := e.hasEligibleContainerTrainHost(ctx, e.p, k.account)
+	if err != nil {
+		return out, err
+	}
+	imageRef, err := e.latestRuntimeImage(ctx, e.p)
+	if err != nil {
+		return out, err
+	}
+	out.SigningHostReady = hostReady && imageRef != ""
+	if !hostReady {
+		need("no_host", NeedSetup, "No container host is online with this version.")
+	}
+	if imageRef == "" {
+		need("no_image", NeedSetup, "No runtime image is published yet.")
+	}
+	if s.fileMode != runner.QueueLand {
+		need("file_mode", NeedSetup, runner.QueueFile+" on the main branch does not say mode land.")
+	}
+
+	c, confirmed := e.confirmation(k, a, s)
+	if confirmed && !containerRulesDrifted(s, c.Policy) {
+		out.Confirmed = true
+		return out, nil
+	}
+	switch {
+	case !out.LoginCheckFresh:
+		out.Needs = append(out.Needs, loginCheckNeed())
+	case !chk.OK:
+		reason := chk.Reason
+		if reason == "" {
+			reason = "The release login check failed."
+		}
+		need("login", NeedOwner, reason)
+	}
+	if confirmed && containerRulesDrifted(s, c.Policy) {
+		if s.observedRulesError != "" {
+			out.RulesMismatchReason = s.observedRulesError
+		} else {
+			out.RulesMismatchReason = runner.ReleaseFile + " changed on the base branch since it was confirmed."
+		}
+		out.Notices = append(out.Notices, noticeStale)
+		need("rules_changed", NeedOwner, out.RulesMismatchReason)
+		return out, nil
+	}
+	if s.observedRulesError != "" {
+		out.RulesMismatchReason = s.observedRulesError
+		need("rules_changed", NeedOwner, s.observedRulesError)
+		return out, nil
+	}
+	if observedPolicy == "" {
+		need("rules_changed", NeedOwner, runner.ReleaseFile+" has not been read from the base branch yet.")
+		return out, nil
+	}
+	if s.mode == runner.QueueLand && s.confirmedAt != nil {
+		out.Notices = append(out.Notices, noticeStale)
+	}
+	need("confirm", NeedOwner, "You have not turned landing on.")
+	return out, nil
+}
+
+// CheckReleaseLogin inspects repo via the secret broker's GitHubCheckRepo endpoint and persists
+// the login check, queue file mode, and observed release rules on repo_queue_settings.
+func (e *Engine) CheckReleaseLogin(ctx context.Context, a QueueActor, repo string) (secretbroker.GitHubRepoCheck, error) {
+	if a.BotID != "" || a.SessionID == "" {
+		return secretbroker.GitHubRepoCheck{}, forbidden("only the owner checks the release login")
+	}
+	if !queueRepoRe.MatchString(repo) {
+		return secretbroker.GitHubRepoCheck{}, ErrNotFound
+	}
+	if !e.ContainerReleases || e.CheckRepo == nil {
+		return secretbroker.GitHubRepoCheck{}, conflict("This server is not set up for container releases of this repository.")
+	}
+	check, err := e.CheckRepo(ctx, a.Account, repo, "")
+	if err != nil {
+		return secretbroker.GitHubRepoCheck{}, err
+	}
+	if err := e.RecordRepoCheck(ctx, a, repo, check); err != nil {
+		return secretbroker.GitHubRepoCheck{}, err
+	}
+	return check, nil
+}
+
+// RecordRepoCheck persists a broker GitHubRepoCheck result into repo_queue_settings: land_check,
+// land_checked_at, file_mode/file_error (from QueueFile), and observed_release_rules* (from
+// ReleaseFile). It turns nothing on.
+func (e *Engine) RecordRepoCheck(ctx context.Context, a QueueActor, repo string, c secretbroker.GitHubRepoCheck) error {
+	if a.BotID != "" || a.SessionID == "" {
+		return forbidden("only the owner checks the release login")
+	}
+	if !queueRepoRe.MatchString(repo) {
+		return ErrNotFound
+	}
+	stored := storedContainerRepoCheck{
+		ReleaseAppCheck: secretbroker.ReleaseAppCheck{
+			OK:          c.OK,
+			Code:        c.Code,
+			Reason:      c.Reason,
+			Permissions: c.Permissions,
+		},
+		AppID:      c.AppID,
+		BranchName: c.Branch,
+		Repo:       repo,
+	}
+	if c.AppID != "" && c.Branch != "" {
+		stored.Binding = ContainerReleaseBinding(a.Account, repo, c.Branch, c.AppID)
+	}
+	if c.Branch != "" || c.BaseSHA != "" {
+		stored.Branch = &secretbroker.ReleaseBranch{
+			OK:      c.OK,
+			Code:    c.Code,
+			Reason:  c.Reason,
+			Tip:     c.BaseSHA,
+			Rules:   c.Rules,
+			Bypass:  c.Bypass,
+			Revoked: c.Revoked,
+		}
+	}
+	data, err := json.Marshal(stored)
+	if err != nil {
+		return err
+	}
+	now := e.Now()
+	readFiles := c.BaseSHA != ""
+	var (
+		fileMode, fileError string
+		obsRulesJSON        []byte
+		obsRulesErr         string
+	)
+	if readFiles {
+		switch {
+		case c.QueueFile.Error != "":
+			fileMode, fileError = runner.QueueOff, c.QueueFile.Error
+		case !c.QueueFile.Found:
+			fileMode, fileError = queueNoFile, ""
+		default:
+			cfg, perr := runner.ParseQueueFile([]byte(c.QueueFile.Content))
+			if perr != nil {
+				fileMode, fileError = runner.QueueOff, perr.Error()
+			} else {
+				fileMode, fileError = cfg.Mode, ""
+			}
+		}
+		switch {
+		case c.ReleaseFile.Error != "":
+			obsRulesErr = c.ReleaseFile.Error
+		case !c.ReleaseFile.Found:
+			obsRulesErr = fmt.Sprintf("%s was not found on %s.", runner.ReleaseFile, c.Branch)
+		default:
+			rules, perr := runner.ParseReleaseRules([]byte(c.ReleaseFile.Content))
+			if perr != nil {
+				obsRulesErr = perr.Error()
+			} else if rules.Branch != "" && c.Branch != "" && rules.Branch != c.Branch {
+				obsRulesErr = fmt.Sprintf("%s branch %q does not match %q.", runner.ReleaseFile, rules.Branch, c.Branch)
+			} else {
+				obsRulesJSON, err = json.Marshal(rules)
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		var tagRows int64
+		if readFiles {
+			var obsParam any
+			if len(obsRulesJSON) > 0 {
+				obsParam = string(obsRulesJSON)
+			}
+			tag, err := tx.Exec(ctx, `UPDATE repo_queue_settings
+				SET land_check = $3, land_checked_at = $4,
+				    file_mode = $5, file_error = $6,
+				    observed_release_rules = $7::jsonb,
+				    observed_release_rules_sha = $8,
+				    observed_release_rules_error = $9,
+				    observed_release_rules_at = $4
+				WHERE account_id = $1 AND repo = $2`,
+				a.Account, repo, data, now, fileMode, fileError, obsParam, c.BaseSHA, obsRulesErr)
+			if err != nil {
+				return err
+			}
+			tagRows = tag.RowsAffected()
+		} else {
+			tag, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET land_check = $3, land_checked_at = $4 WHERE account_id = $1 AND repo = $2`,
+				a.Account, repo, data, now)
+			if err != nil {
+				return err
+			}
+			tagRows = tag.RowsAffected()
+		}
+		if tagRows == 0 {
+			return ErrNotFound
+		}
+		return e.auditRelease(ctx, tx, queueRepo{a.Account, repo}, "merge_queue.check_login", map[string]any{"ok": c.OK, "release_result_code": c.Code})
+	})
+	if err == nil {
+		e.refreshQueueStatus(ctx, queueRepo{a.Account, repo})
+	}
+	return err
+}
+
 // releaseCheckOf is the last check of the release App's login; false when there is none.
 func (a trainAuthority) releaseCheckOf(s landSettings) (secretbroker.ReleaseAppCheck, bool) {
 	var c secretbroker.ReleaseAppCheck
@@ -231,22 +531,51 @@ func (e *Engine) SaveReleaseCheck(ctx context.Context, a QueueActor, repo string
 
 // readyToLand refuses to turn releases of k on while something is missing that only its owner can see to.
 // binding is the setup that they were shown.
-func (e *Engine) readyToLand(k queueRepo, a QueueActor, s landSettings, binding string) error {
+func (e *Engine) readyToLand(k queueRepo, a QueueActor, s landSettings, binding string) (trainAuthority, []byte, error) {
 	bound, ok := e.binding(k)
+	if !ok && e.ContainerReleases {
+		bound, ok = e.containerAuthority(k, s), true
+	}
 	switch {
 	case !a.Confirmed || a.SessionID == "" || a.BotID != "":
-		return forbidden("only the owner turns landing on, signed in on the Merge queue page, with their password")
+		return trainAuthority{}, nil, forbidden("only the owner turns landing on, signed in on the Merge queue page, with their password")
 	case !ok:
-		return conflict("This server is not set up for releases of this repository.")
+		return trainAuthority{}, nil, conflict("This server is not set up for releases of this repository.")
 	case e.SecretBox == nil:
-		return conflict("The server has no key to seal a confirmation with.")
-	case binding == "" || binding != bound.confirmationToken():
-		return conflict("The release setup changed. Reload the page.")
+		return trainAuthority{}, nil, conflict("The server has no key to seal a confirmation with.")
 	case s.fileMode != runner.QueueLand:
-		return conflict("%s on the main branch does not say mode land.", runner.QueueFile)
+		return trainAuthority{}, nil, conflict("%s on the main branch does not say mode land.", runner.QueueFile)
 	}
-	if c, ok := bound.releaseCheckOf(s); !ok || !c.OK || !releaseCheckFresh(e.Now(), s.checkedAt) {
-		return conflict("Check the release login first.")
+	if !bound.container {
+		if binding == "" || binding != bound.confirmationToken() {
+			return trainAuthority{}, nil, conflict("The release setup changed. Reload the page.")
+		}
+		if c, ok := bound.releaseCheckOf(s); !ok || !c.OK || !releaseCheckFresh(e.Now(), s.checkedAt) {
+			return trainAuthority{}, nil, conflict("Check the release login first.")
+		}
+		return bound, nil, nil
 	}
-	return nil
+	chk, hasCheck := parseContainerRepoCheck(s.check)
+	if !hasCheck || bound.binding == "" || !chk.OK || !releaseCheckFresh(e.Now(), s.checkedAt) {
+		return trainAuthority{}, nil, conflict("Check the release login first.")
+	}
+	if s.observedRulesError != "" || len(s.observedRules) == 0 {
+		return trainAuthority{}, nil, conflict("%s on the base branch is missing or invalid.", runner.ReleaseFile)
+	}
+	obs, err := runner.ParseReleaseRules(s.observedRules)
+	if err != nil {
+		return trainAuthority{}, nil, conflict("%s on the base branch is invalid: %s", runner.ReleaseFile, err)
+	}
+	obsJSON, err := json.Marshal(obs)
+	if err != nil {
+		return trainAuthority{}, nil, err
+	}
+	obsPolicy := runner.TrainDigest(obs)
+	bound.policy = obsPolicy
+	bound.host.Rules = obs
+	wantToken := runner.TrainDigest([]any{bound.binding, obsPolicy})
+	if binding == "" || binding != wantToken {
+		return trainAuthority{}, nil, conflict("The release setup changed. Reload the page.")
+	}
+	return bound, obsJSON, nil
 }

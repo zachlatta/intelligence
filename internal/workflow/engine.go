@@ -21,9 +21,11 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 	"github.com/zachlatta/intelligence/internal/plans"
+	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/scheduler"
 	"github.com/zachlatta/intelligence/internal/secretbox"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/signoff"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
@@ -78,6 +80,19 @@ type Engine struct {
 	// ContainerRuntime lets a workflow with runtime v2 start runs, each in its own container placed
 	// by the pool scheduler (WORKFLOW_CONTAINER_RUNTIME; container_runs.go). Off, they are refused.
 	ContainerRuntime bool
+	// ContainerReleases enables devbox-native V2 container merge queue releases (DB-sealed
+	// .intelligence/release.json, ephemeral fenced container trains on any online V2 host) for
+	// repositories without a legacy BindReleases env setup.
+	ContainerReleases bool
+	// CheckRepo inspects a repository's GitHub App installation, branch protection rules, and
+	// .intelligence/{queue.txt,release.json} via the secret broker (POST /v1/github/check-repo).
+	CheckRepo func(ctx context.Context, account int64, repo, branch string) (secretbroker.GitHubRepoCheck, error)
+	// RunCreds mints, authenticates, derives gateway tokens from, and revokes V2 container train
+	// credentials (container_trains.go).
+	RunCreds *runcreds.Store
+	// GatewayURL is returned by MintTrainCredentials when configured; hosts fall back to their
+	// own configured gateway URL when empty.
+	GatewayURL string
 	// Version is the server's: a V2 run's container gets the permanent hosts' Claude models on a
 	// host that runs it (fleet.ContainerClaudeModels). "" sends none.
 	Version string
@@ -1644,6 +1659,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	}
 	if c.Kind == hostclient.RunContainerLandKind {
 		return e.landCommandUpdated(ctx, c, res) // land.go
+	}
+	if c.Kind == hostclient.RunContainerTrainKind {
+		return e.finishContainerTrain(ctx, c, res) // container_trains.go
 	}
 	if c.Kind == hostclient.MergeQueuePlanKind {
 		return e.finishPlan(ctx, c) // merge_queue.go

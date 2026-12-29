@@ -391,6 +391,20 @@ func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 	if err != nil {
 		return "", err
 	}
+	// When a walled V2 container release authority is active and landing is on, admit eligible V2
+	// container runs (including runs on ephemeral burst devboxes) into the merge queue train
+	// handover while keeping .intelligence/environment.yaml and .github/workflows/ changes on
+	// ordinary single-run land.
+	k := queueRepo{r.Account, key}
+	if a, gate, err := e.releases(ctx, tx, k); err != nil {
+		return "", err
+	} else if a.walled && a.container && gate == ReleasesLand {
+		if msg, handed, err := e.tryContainerTrainHandover(ctx, tx, a, k, r, head, attested); err != nil {
+			return "", err
+		} else if handed {
+			return msg, nil
+		}
+	}
 	nq, err := scanLandRequest(tx.QueryRow(ctx, `INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, attested, requested_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING `+landRequestCols, r.Account, r.ID, key, r.Step, head, attested, e.Now()))
 	if err != nil {
@@ -523,6 +537,9 @@ func (e *Engine) ReconcileLand(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	if err := e.reconcileFinishedContainerTrains(ctx, at); err != nil {
+		errs = append(errs, err)
+	}
 	if err := e.reconcileReleases(ctx); err != nil {
 		errs = append(errs, err)
 	}
@@ -563,7 +580,11 @@ func (e *Engine) reconcileLandBestEffort(ctx context.Context) {
 // grants never give it twice (repo_land_leases_one_live would refuse the second anyway).
 func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo string) error {
 	k := queueRepo{account, repo}
-	bound, _ := e.binding(k)
+	bound, _, err := e.authority(ctx, tx, k)
+	if err != nil {
+		return err
+	}
+	boundLane := bound.lane(k)
 	if err := lockLandRepo(ctx, tx, k); err != nil {
 		return err
 	}
@@ -572,12 +593,12 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 		account, repo).Scan(&waiting); err != nil || !waiting {
 		return err
 	}
-	if bound.host.Rules.Lane != "" {
-		if err := lockLandLane(ctx, tx, k, bound.host.Rules.Lane); err != nil {
+	if boundLane != "" {
+		if err := lockLandLane(ctx, tx, k, boundLane); err != nil {
 			return err
 		}
 	}
-	if err := e.endLeases(ctx, tx, k, bound.host.Rules.Lane); err != nil {
+	if err := e.endLeases(ctx, tx, k, boundLane); err != nil {
 		return err
 	}
 	a, gate, err := e.ordinaryGate(ctx, tx, k)
@@ -587,10 +608,11 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 	var lane *string // shared with the queue's releases
 	at := e.Now()
 	if gate != ReleasesOff {
-		if busy, err := e.ordinaryBusy(ctx, tx, k, a.host.Rules.Lane); err != nil || busy {
+		aLane := a.lane(k)
+		if busy, err := e.ordinaryBusy(ctx, tx, k, aLane); err != nil || busy {
 			return err
 		}
-		lane = &a.host.Rules.Lane
+		lane = &aLane
 	} else if _, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at = $3 WHERE account_id = $1 AND repo = $2 AND worker_run_id IS NOT NULL AND released_at IS NULL`,
 		account, repo, at); err != nil { // a worktree's reservation counts only beside releases
 		return err
