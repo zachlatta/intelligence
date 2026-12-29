@@ -146,8 +146,8 @@ func main() {
 		// nil client: one that never follows a redirect, so a credential goes only to the server named
 		os.Exit(subbroker.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, nil, nil))
 	case "paseo":
-		// host-side maintenance of the local Paseo daemon's state (its workspace registries)
-		os.Exit(runPaseo(os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
+		// the local Paseo daemon's workspace registries, and the Paseo version new images take
+		os.Exit(runPaseo(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "commit-check":
 		os.Exit(runCommitCheck(ctx, os.Args[2:], os.Getenv, os.Hostname, os.Stderr))
 	case "environment":

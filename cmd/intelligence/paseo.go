@@ -1,23 +1,33 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"path/filepath"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
-const paseoUsage = "usage: intelligence paseo reconcile-workspaces [--home DIR] [--check]"
+const paseoUsage = `usage: intelligence paseo reconcile-workspaces [--home DIR] [--check]
+       intelligence paseo proven-version [--installed <version>]`
 
 // runPaseo is `intelligence paseo`: host-side maintenance of the local Paseo daemon's state.
 //
 // reconcile-workspaces merges into Paseo 0.22's projects/workspaces.v2.json the workspaces a
 // rollback to an earlier Paseo wrote only to projects/workspaces.json (paseo.ReconcileWorkspaces).
 // Run it with the daemon stopped, before a host returns to 0.22. --check only reports, and exits 1
-// when the v2 registry is missing a change.
-func runPaseo(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+// when the v2 registry is missing a change. On a home that Paseo 0.23 has moved into paseo.db it
+// refuses, with --check too (exit 1, the reason on stderr).
+//
+// proven-version is cli.ProvenPaseoCLI.
+func runPaseo(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer, client *http.Client) int {
+	if len(args) > 0 && args[0] == "proven-version" {
+		return cli.ProvenPaseoCLI(ctx, args[1:], getenv, stdout, stderr, client)
+	}
 	if len(args) == 0 || args[0] != "reconcile-workspaces" {
 		fmt.Fprintln(stderr, paseoUsage)
 		return 2

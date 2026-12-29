@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,7 +33,7 @@ func TestPaseoReconcileWorkspacesCommand(t *testing.T) {
 	}
 	run := func(args ...string) (int, string) {
 		var out bytes.Buffer
-		code := runPaseo(args, getenv, &out, &out)
+		code := runPaseo(t.Context(), args, getenv, &out, &out, http.DefaultClient)
 		return code, out.String()
 	}
 
@@ -51,5 +52,17 @@ func TestPaseoReconcileWorkspacesCommand(t *testing.T) {
 	write("workspaces.v2.json", `{`)
 	if code, out := run("reconcile-workspaces"); code != 1 || out == "" {
 		t.Errorf("an unreadable registry = %d %q", code, out)
+	}
+
+	// A home that Paseo 0.23 has moved into paseo.db: no "nothing to do", and exit 1.
+	write("workspaces.v2.json", `[]`)
+	write("workspaces.v2.json.sqlite-migrated", `{"migratedToSqlite":true}`)
+	for _, args := range [][]string{{"reconcile-workspaces"}, {"reconcile-workspaces", "--check"}} {
+		if code, out := run(args...); code != 1 || !strings.Contains(out, "paseo.db") || strings.Contains(out, "nothing to do") {
+			t.Errorf("%q on a moved home = %d %q, want a refusal", args, code, out)
+		}
+	}
+	if code, out := run("proven-version", "--bogus"); code != 2 || !strings.Contains(out, "proven-version") {
+		t.Errorf("proven-version --bogus = %d %q, want its usage", code, out)
 	}
 }
