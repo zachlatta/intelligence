@@ -279,16 +279,18 @@ func TestUsualRoomOfAHostThatStoppedSendingMeasurements(t *testing.T) {
 	}
 }
 
-// Judging a host's last hours leaves the saved setup it is making alone. It ends when a run asks for
-// room there.
+// Judging a host's last hours leaves its build alone. Only a move that
+// admits the run into the build's booked memory ends it.
 func TestJudgingUsualRoomLeavesTheMakingOfASavedSetupAlone(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
 		used         float64
+		booked       int64
 		host, result string
 	}{
-		"a host passed over": {0.93, "host-a", "running"},
-		"a host chosen":      {0.3, "host-b", "yielded"},
+		"a host passed over": {0.93, 50, "host-a", "running"},
+		"room for both":      {0.3, 12, "host-b", "running"},
+		"needs the booking":  {0.3, 50, "host-b", "yielded"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -300,7 +302,7 @@ func TestJudgingUsualRoomLeavesTheMakingOfASavedSetupAlone(t *testing.T) {
 			ownerExec(t, f.d, `UPDATE host_minutes SET cpu_avg_pct = 5 WHERE host = 'host-b'`)
 			ownerExec(t, f.d, `INSERT INTO saved_setup_builds (account_id, host, pool, repo, commit_sha, fingerprint, mem, started_at, expires_at)
 				SELECT account_id, 'host-b', 'default', 'github.com/acme/app', repeat('a', 40), repeat('b', 64), $1, $2, $2::timestamptz + interval '1 hour'
-				FROM host_keys WHERE host = 'host-b'`, 12*gib, f.clock.Now())
+				FROM host_keys WHERE host = 'host-b'`, c.booked*gib, f.clock.Now())
 			if err := f.h.(*testServer).srv.wf.StartQueued(t.Context()); err != nil {
 				t.Fatal(err)
 			}

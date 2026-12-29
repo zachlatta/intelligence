@@ -4203,9 +4203,9 @@ room now is passed over so, `queue_reason` says it with both hosts' numbers: "it
 workflow's own: host-2 has room now, but had room for it in only 30 of its last 300 minutes (10%): under
 half, and a smaller share than host-1's 60 of 300 (20%)". Only a released run
 whose own host lacks its repository goes to a host without usual room, as it would fail where it is. The
-hours are judged by their own minutes, also on a host that has since stopped sending any, and judging
-them changes nothing on the host: a saved setup it is making goes on until a run asks for room there. The
-history is read before any queue lock is taken, once for each host in a pass of the queue. With under an hour of it, room now decides alone, as it does for burst devboxes, for immediate
+hours are judged by their own minutes, also on a host that has since stopped sending any. Reading
+history leaves a saved setup running. Only an admission that needs its memory ends the build.
+The history is read before any queue lock is taken, once for each host in a pass of the queue. With under an hour of it, room now decides alone, as it does for burst devboxes, for immediate
 runs, for a new run's first host, and when a person or an agent chooses the host, `auto` included.
 
 The server starts queued runs on a host, in order, each that the projection leaves room for (above;
