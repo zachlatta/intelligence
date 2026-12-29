@@ -1495,6 +1495,32 @@ each CLI behaves behind it.
 
   To roll back, redeploy the previous gateway: its rows read `unrecorded` again, and nothing else
   changes.
+- **What ended runs cost.** Two views read the above for whole runs. "Finished" is
+  `workflow_runs.finished_at`; all of a run's requests count, whenever they were made; tokens are
+  input, cache write, cache read and output; costs are the list-price estimates of `run_llm_usage`
+  (`model_prices`), and both views add up to it. V1 (`paseo`) runs have no gateway attribution, so
+  what they used is unknown, never zero.
+  - `succeeded_run_costs`: one row per workflow, provider, model and role (`run_agent_roles`, or
+    `unknown` when no one agent is known to have made the requests), over runs that succeeded in the last
+    168 hours: `succeeded_runs` in which that role used that model, `median_tokens`, `max_tokens`,
+    `median_est_cost_usd` and `max_est_cost_usd` per run, and the totals `tokens` and `est_cost_usd`. A cost is
+    NULL when any of its tokens has no price. `outlier` is true when the median cost is more than
+    twice `compared_median_est_cost_usd`, the median of the medians of the same workflow and role's
+    other provider and model pairs that have a price and at least three runs (`compared_pairs` of
+    them), and NULL with nothing to compare. The row itself may have fewer than three runs, so
+    read `succeeded_runs` beside it. V1 runs have no row.
+  - `ended_run_spend`: one row per workflow, `runtime` and `window_hours` (24, 72 and 168; each
+    includes the shorter ones, so pick one): runs, tokens and cost in all, and of those that
+    succeeded, were canceled and failed, which add up to the total. `replaced_*` is the part of
+    `canceled_*` whose cancel names the run that replaced it (`workflow_run_events.replaced_by`; a
+    cancel with `finished_in` is not counted there). `over_cap_*` is of runs that ended over their
+    token cap: the gateway recorded a hit (`gateway_budget_events`) and the run is still at or over
+    its newest token's cap, or used no tokens in a request started after the hit. A run that went on
+    under a raised cap is not one. It overlaps the other three, so never add it to them.
+    `succeeded_token_share` is from 0 to 1, and NULL when no spend is attributed; over several
+    workflows, divide the sums. Costs here are of the priced tokens only, NULL when none is, and
+    `unpriced_tokens` says how many are missing. V1 rows count their runs; their tokens, costs, share
+    and `over_cap_runs` are NULL.
 - **Secret-injection routes.** The same pipeline serves non-LLM secrets, so their values never
   reach a host or a container: they come from the secret broker over its Unix socket
   (`-broker-socket`, `INTELLIGENCE_GATEWAY_BROKER_SOCKET`, by default the broker's own path) and

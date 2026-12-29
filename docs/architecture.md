@@ -552,6 +552,9 @@ The hierarchy is hosts > workspaces > agents:
   (`requested`, `workflow_median` or `default`; empty with no cap) and `cap_exceeded_at`, and a
   client gateway token's `client_name`, and `workflow_runs.status`
   may be `waiting_budget`, `waiting_gateway` or `waiting_quota` (V2 runs only; V2 workflow runs). Views: `run_llm_usage` (per run, provider and model),
+  `succeeded_run_costs` (a succeeded run's median and highest tokens and cost over the last 7 days, per workflow,
+  provider, model and agent role, with `outlier`) and `ended_run_spend` (where ended runs' tokens and cost went, per
+  workflow, runtime and `window_hours`), both in [What ended runs cost](runtime-and-security.md#agent-api-gateway-v2),
   `workflow_llm_usage` (per workflow), `bot_llm_usage` (per bot and turn, provider and model:
   `bot_id`, `bot_slug`, `bot_name`, `bot_turn_id`, `turn_kind`, `routine_id`, `runtime`, `provider`,
   `model`, `requests`, `errors`, `rate_limited`, `input_tokens`, `cache_write_tokens`,

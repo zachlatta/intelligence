@@ -56,6 +56,8 @@ one for a wrong table the names most like it: correct the query from it.
 | Workflow schedules, their firings, V2 end requests, and which wait for approval | `workflow_schedules`, `workflow_schedule_status`, `workflow_schedule_firings`, `workflow_schedule_end_requests` |
 | Whether each workflow schedule slot of the last 30 days ran on time, and why not | `workflow_schedule_slots` (`outcome`, `cause`, `reason`), `workflow_schedule_periods` |
 | Resources, usage, diffs | `host_current`, `host_minutes`, `host_days`, `host_filesystems`, `agent_days`, `usage_current`, `workspace_diff_files` |
+| What a succeeded V2 run costs by workflow, provider, model and agent role, last 7 days, and which pair costs over twice the others | `succeeded_run_costs` (`outlier`; NULL: nothing to compare with) |
+| Where ended runs' tokens and cost went (succeeded, canceled, failed, over their cap, carried on by another run) | `ended_run_spend` (pick one `window_hours`: 24, 72 or 168) |
 | Released features (What's New) and which this account has not seen | `whats_new`, `whats_new_unseen` |
 | Broken or soon-ending logins, agents a dead login stopped, and how each was recovered | `login_alerts`, `login_incidents`, `agent_interruptions` (status, outcome, run_id) |
 | Weekly cards closed without owner action, by Monday UTC week of closure | `needs_you_weekly` (zero if absent), `needs_you_history` for individual outcomes |
@@ -277,6 +279,22 @@ What is in flight, and what does it wait for (the runs others wait for first wit
 ```sql
 SELECT name, owner, state, waits_on, head, runs_behind, needs_owner, status_text, status_age_minutes, status_current
 FROM workflow_runs_in_flight ORDER BY state, runs_behind DESC LIMIT 100
+```
+
+How much of the last week's token spend went to runs that succeeded (`ended_run_spend` has a row for
+each workflow, runtime and window). Replaced runs' tokens are part of the canceled ones, and those of
+runs that ended over their cap are in the other three too, so never add either. V1 runs
+(`runtime = 'paseo'`) have no gateway attribution: their tokens are NULL, which is unknown, not zero.
+Costs are list-price estimates of the priced tokens; `unpriced_tokens` says how many are missing:
+
+```sql
+SELECT runtime, sum(runs) AS runs, sum(tokens) AS tokens,
+       round(sum(succeeded_tokens) / nullif(sum(tokens), 0), 4) AS succeeded_share,
+       sum(canceled_tokens) AS canceled_tokens, sum(replaced_tokens) AS of_which_replaced,
+       sum(failed_tokens) AS failed_tokens, sum(over_cap_tokens) AS over_cap_tokens,
+       sum(est_cost_usd) AS est_cost_usd, sum(unpriced_tokens) AS unpriced_tokens
+FROM ended_run_spend WHERE window_hours = 168
+GROUP BY runtime ORDER BY runtime
 ```
 
 Find live and retained agents by host and literal title substring:

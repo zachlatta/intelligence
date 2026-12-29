@@ -100,6 +100,9 @@ func TestMCPGuideExamples(t *testing.T) {
 	wf := createWorkflow(t, h, def)
 	run := startRun(t, h, wf, "Guide fixture")
 	overdue := startRun(t, h, wf, "Overdue guide fixture")
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status='canceled', finished_at=now() WHERE id=$1`, startRun(t, h, wf, "Ended guide fixture")); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET requested_at='2020-01-01T12:00:00Z' WHERE id=$1 OR id=$2`, run, overdue); err != nil {
 		t.Fatal(err)
 	}
@@ -112,8 +115,8 @@ func TestMCPGuideExamples(t *testing.T) {
 	_, token := mintMCP(t, h)
 	call(t, h, "DELETE", "/api/hosts/not-mine", "", sameOriginFetch) // refused, for the audit log's examples
 	parts := strings.Split(mcpReadme, "```sql\n")
-	if len(parts) != 14 {
-		t.Fatalf("expected thirteen SQL examples, got %d", len(parts)-1)
+	if len(parts) != 15 {
+		t.Fatalf("expected fourteen SQL examples, got %d", len(parts)-1)
 	}
 	for _, part := range parts[1:] {
 		query := strings.SplitN(part, "```", 2)[0]
