@@ -523,14 +523,31 @@ func (e *Engine) takePlan(ctx context.Context, tx pgx.Tx, k queueRepo, s queueSe
 		return err
 	}
 	if p.ReleaseRules != nil {
-		rulesJSON, err := json.Marshal(p.ReleaseRules)
-		if err != nil {
-			return err
+		var branchErr string
+		if p.ReleaseRules.Branch != "" {
+			var landCheck []byte
+			if err := tx.QueryRow(ctx, `SELECT land_check FROM repo_queue_settings WHERE account_id = $1 AND repo = $2`, k.account, k.repo).Scan(&landCheck); err == nil {
+				if chk, ok := parseContainerRepoCheck(landCheck); ok && chk.BranchName != "" && p.ReleaseRules.Branch != chk.BranchName {
+					branchErr = fmt.Sprintf("%s branch %q does not match %q.", runner.ReleaseFile, p.ReleaseRules.Branch, chk.BranchName)
+				}
+			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE repo_queue_settings
-			SET observed_release_rules = $3::jsonb, observed_release_rules_sha = $4, observed_release_rules_error = '', observed_release_rules_at = $5
-			WHERE account_id = $1 AND repo = $2`, k.account, k.repo, string(rulesJSON), p.Base, now); err != nil {
-			return err
+		if branchErr != "" {
+			if _, err := tx.Exec(ctx, `UPDATE repo_queue_settings
+				SET observed_release_rules = NULL, observed_release_rules_sha = $3, observed_release_rules_error = $4, observed_release_rules_at = $5
+				WHERE account_id = $1 AND repo = $2`, k.account, k.repo, p.Base, branchErr, now); err != nil {
+				return err
+			}
+		} else {
+			rulesJSON, err := json.Marshal(p.ReleaseRules)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE repo_queue_settings
+				SET observed_release_rules = $3::jsonb, observed_release_rules_sha = $4, observed_release_rules_error = '', observed_release_rules_at = $5
+				WHERE account_id = $1 AND repo = $2`, k.account, k.repo, string(rulesJSON), p.Base, now); err != nil {
+				return err
+			}
 		}
 	} else if p.ReleaseRulesError != "" {
 		if _, err := tx.Exec(ctx, `UPDATE repo_queue_settings

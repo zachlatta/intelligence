@@ -1048,6 +1048,105 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 			t.Fatalf("legacy gate/confirmed broken when ContainerReleases=true: %+v", st)
 		}
 	})
+
+	t.Run("policy_mismatch from queue.txt shadow drift updates file_mode and stays ReleasesOff", func(t *testing.T) {
+		t.Parallel()
+		r := newContainerTrainRig(t)
+		r.checkAndConfirmLand()
+		run1, sha1, _, _ := r.addV2Run("worker-a", nil, "")
+		if _, err := r.handV2Land("worker-a", run1, sha1, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.e.ReconcileLand(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		cmdID := r.one(`SELECT command_id::text FROM repo_merge_trains WHERE runtime='container' AND state='releasing'`)
+
+		// .intelligence/queue.txt changes to mode shadow while release.json stays identical.
+		r.check.QueueFile = secretbroker.GitHubRepoFile{Found: true, Content: "mode shadow\n"}
+		r.check.BaseSHA = strings.Repeat("d", 40)
+
+		resBytes := mustJSON(hostclient.CommandResult{
+			RunContainer: &hostclient.RunContainerResult{
+				Train: &runner.ContainerTrainResult{
+					Outcome: runner.TrainOutcomePolicyMismatch,
+					Base:    r.check.BaseSHA,
+					Detail:  ".intelligence/queue.txt mode is shadow, want land",
+				},
+			},
+		})
+		r.exec(`UPDATE commands SET status='succeeded', result=$2, finished_at=$3 WHERE id=$1`, cmdID, resBytes, r.now)
+		if err := r.e.CommandUpdated(t.Context(), cmdID); err != nil {
+			t.Fatalf("CommandUpdated queue.txt policy_mismatch: %v", err)
+		}
+		if got := r.one(`SELECT file_mode FROM repo_queue_settings WHERE account_id=1 AND repo=$1`, r.k.repo); got != runner.QueueShadow {
+			t.Fatalf("file_mode after queue.txt drift = %q, want shadow", got)
+		}
+		if got, _ := r.e.ReleaseGate(t.Context(), 1, r.k.repo); got != ReleasesOff {
+			t.Fatalf("gate after queue.txt drift = %s, want off", got)
+		}
+		// Another ReconcileLand must NOT dispatch a looping train.
+		if err := r.e.ReconcileLand(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if n := r.one(`SELECT count(*)::text FROM repo_merge_trains WHERE runtime='container' AND state='releasing'`); n != "0" {
+			t.Fatalf("must not loop container trains after queue.txt drift, got %s releasing trains", n)
+		}
+	})
+
+	t.Run("branch mismatch in release.json is rejected by finishPlan and readyToLand", func(t *testing.T) {
+		t.Parallel()
+		r := newContainerTrainRig(t)
+		if _, err := r.e.CheckReleaseLogin(t.Context(), releaseOwner(), r.k.repo); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate finishPlan reporting release.json with wrong branch ("other" vs checked "main").
+		badRules := r.rules
+		badRules.Branch = "other"
+		planCmdID := r.one(`INSERT INTO commands (host, kind, args, status, result, created_at, expires_at, finished_at)
+			VALUES ('worker-a', $1, $2, 'succeeded', $3, $4, $5, $4) RETURNING id::text`,
+			hostclient.MergeQueuePlanKind,
+			mustJSON(runner.PlanRequest{Remote: "https://" + r.k.repo}),
+			mustJSON(hostclient.CommandResult{QueuePlan: &runner.PlanResult{
+				Mode:         runner.QueueLand,
+				Base:         strings.Repeat("b", 40),
+				ReleaseRules: &badRules,
+			}}),
+			r.now, r.now.Add(time.Hour))
+		r.exec(`INSERT INTO repo_merge_trains (account_id, repo, mode, state, host, command_id, inputs, created_at)
+			VALUES (1, $1, 'shadow', 'assembling', 'worker-a', $2, 'in', $3)`, r.k.repo, planCmdID, r.now)
+		cmd, err := r.e.reg.Command(t.Context(), planCmdID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.e.finishPlan(t.Context(), cmd); err != nil {
+			t.Fatalf("finishPlan branch mismatch: %v", err)
+		}
+		if got := r.one(`SELECT observed_release_rules_error FROM repo_queue_settings WHERE account_id=1 AND repo=$1`, r.k.repo); !strings.Contains(got, "does not match") {
+			t.Fatalf("expected branch mismatch error from finishPlan, got %q", got)
+		}
+
+		// Even if a mismatched-branch rule were directly present in observed_release_rules, readyToLand refuses to seal it.
+		badJSON, _ := json.Marshal(badRules)
+		r.exec(`UPDATE repo_queue_settings SET observed_release_rules = $2::jsonb, observed_release_rules_error = '' WHERE account_id=1 AND repo=$1`, r.k.repo, string(badJSON))
+		st, err := r.e.ReleaseStatus(t.Context(), 1, r.k.repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.CanConfirm() || !strings.Contains(st.ObservedRulesError, "does not match") {
+			t.Fatalf("expected branch mismatch to block CanConfirm, got %+v", st)
+		}
+		mode := runner.QueueLand
+		wantBinding := ContainerReleaseBinding(1, r.k.repo, "main", "9001")
+		forgedToken := runner.TrainDigest([]any{wantBinding, runner.TrainDigest(badRules)})
+		if err := r.e.SetQueue(t.Context(), r.ownerConfirmed(), QueueSettingsChange{
+			Repo:        r.k.repo,
+			Mode:        &mode,
+			LandBinding: forgedToken,
+		}); err == nil {
+			t.Fatal("expected SetQueue/readyToLand to refuse sealing mismatched branch rules")
+		}
+	})
 }
 
 func mustJSON(v any) []byte {

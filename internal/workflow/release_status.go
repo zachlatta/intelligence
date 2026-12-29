@@ -258,10 +258,16 @@ func (e *Engine) containerReleaseStatus(ctx context.Context, k queueRepo, s land
 		}
 	}
 	var observedPolicy string
+	var branchMismatchErr string
 	if s.observedRulesError == "" && len(s.observedRules) > 0 {
 		if obs, err := runner.ParseReleaseRules(s.observedRules); err == nil {
-			out.ObservedRules = &obs
-			observedPolicy = runner.TrainDigest(obs)
+			if obs.Branch != "" && a.branch != "" && obs.Branch != a.branch {
+				branchMismatchErr = fmt.Sprintf("%s branch %q does not match %q.", runner.ReleaseFile, obs.Branch, a.branch)
+				out.ObservedRulesError = branchMismatchErr
+			} else {
+				out.ObservedRules = &obs
+				observedPolicy = runner.TrainDigest(obs)
+			}
 		}
 	}
 	if a.binding != "" && observedPolicy != "" {
@@ -327,9 +333,13 @@ func (e *Engine) containerReleaseStatus(ctx context.Context, k queueRepo, s land
 		need("rules_changed", NeedOwner, out.RulesMismatchReason)
 		return out, nil
 	}
-	if s.observedRulesError != "" {
-		out.RulesMismatchReason = s.observedRulesError
-		need("rules_changed", NeedOwner, s.observedRulesError)
+	if s.observedRulesError != "" || branchMismatchErr != "" {
+		why := s.observedRulesError
+		if why == "" {
+			why = branchMismatchErr
+		}
+		out.RulesMismatchReason = why
+		need("rules_changed", NeedOwner, why)
 		return out, nil
 	}
 	if observedPolicy == "" {
@@ -363,6 +373,49 @@ func (e *Engine) CheckReleaseLogin(ctx context.Context, a QueueActor, repo strin
 		return secretbroker.GitHubRepoCheck{}, err
 	}
 	return check, nil
+}
+
+type parsedRepoFiles struct {
+	fileMode, fileError string
+	obsRulesJSON        []byte
+	obsRulesErr         string
+}
+
+func parseRepoConfigFiles(c secretbroker.GitHubRepoCheck) (parsedRepoFiles, error) {
+	var out parsedRepoFiles
+	switch {
+	case c.QueueFile.Error != "":
+		out.fileMode, out.fileError = runner.QueueOff, c.QueueFile.Error
+	case !c.QueueFile.Found:
+		out.fileMode, out.fileError = queueNoFile, ""
+	default:
+		cfg, perr := runner.ParseQueueFile([]byte(c.QueueFile.Content))
+		if perr != nil {
+			out.fileMode, out.fileError = runner.QueueOff, perr.Error()
+		} else {
+			out.fileMode, out.fileError = cfg.Mode, ""
+		}
+	}
+	switch {
+	case c.ReleaseFile.Error != "":
+		out.obsRulesErr = c.ReleaseFile.Error
+	case !c.ReleaseFile.Found:
+		out.obsRulesErr = fmt.Sprintf("%s was not found on %s.", runner.ReleaseFile, c.Branch)
+	default:
+		rules, perr := runner.ParseReleaseRules([]byte(c.ReleaseFile.Content))
+		if perr != nil {
+			out.obsRulesErr = perr.Error()
+		} else if rules.Branch != "" && c.Branch != "" && rules.Branch != c.Branch {
+			out.obsRulesErr = fmt.Sprintf("%s branch %q does not match %q.", runner.ReleaseFile, rules.Branch, c.Branch)
+		} else {
+			var err error
+			out.obsRulesJSON, err = json.Marshal(rules)
+			if err != nil {
+				return parsedRepoFiles{}, err
+			}
+		}
+	}
+	return out, nil
 }
 
 // RecordRepoCheck persists a broker GitHubRepoCheck result into repo_queue_settings: land_check,
@@ -406,50 +459,19 @@ func (e *Engine) RecordRepoCheck(ctx context.Context, a QueueActor, repo string,
 	}
 	now := e.Now()
 	readFiles := c.BaseSHA != ""
-	var (
-		fileMode, fileError string
-		obsRulesJSON        []byte
-		obsRulesErr         string
-	)
+	var parsed parsedRepoFiles
 	if readFiles {
-		switch {
-		case c.QueueFile.Error != "":
-			fileMode, fileError = runner.QueueOff, c.QueueFile.Error
-		case !c.QueueFile.Found:
-			fileMode, fileError = queueNoFile, ""
-		default:
-			cfg, perr := runner.ParseQueueFile([]byte(c.QueueFile.Content))
-			if perr != nil {
-				fileMode, fileError = runner.QueueOff, perr.Error()
-			} else {
-				fileMode, fileError = cfg.Mode, ""
-			}
-		}
-		switch {
-		case c.ReleaseFile.Error != "":
-			obsRulesErr = c.ReleaseFile.Error
-		case !c.ReleaseFile.Found:
-			obsRulesErr = fmt.Sprintf("%s was not found on %s.", runner.ReleaseFile, c.Branch)
-		default:
-			rules, perr := runner.ParseReleaseRules([]byte(c.ReleaseFile.Content))
-			if perr != nil {
-				obsRulesErr = perr.Error()
-			} else if rules.Branch != "" && c.Branch != "" && rules.Branch != c.Branch {
-				obsRulesErr = fmt.Sprintf("%s branch %q does not match %q.", runner.ReleaseFile, rules.Branch, c.Branch)
-			} else {
-				obsRulesJSON, err = json.Marshal(rules)
-				if err != nil {
-					return err
-				}
-			}
+		parsed, err = parseRepoConfigFiles(c)
+		if err != nil {
+			return err
 		}
 	}
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var tagRows int64
 		if readFiles {
 			var obsParam any
-			if len(obsRulesJSON) > 0 {
-				obsParam = string(obsRulesJSON)
+			if len(parsed.obsRulesJSON) > 0 {
+				obsParam = string(parsed.obsRulesJSON)
 			}
 			tag, err := tx.Exec(ctx, `UPDATE repo_queue_settings
 				SET land_check = $3, land_checked_at = $4,
@@ -459,7 +481,7 @@ func (e *Engine) RecordRepoCheck(ctx context.Context, a QueueActor, repo string,
 				    observed_release_rules_error = $9,
 				    observed_release_rules_at = $4
 				WHERE account_id = $1 AND repo = $2`,
-				a.Account, repo, data, now, fileMode, fileError, obsParam, c.BaseSHA, obsRulesErr)
+				a.Account, repo, data, now, parsed.fileMode, parsed.fileError, obsParam, c.BaseSHA, parsed.obsRulesErr)
 			if err != nil {
 				return err
 			}
@@ -565,6 +587,9 @@ func (e *Engine) readyToLand(k queueRepo, a QueueActor, s landSettings, binding 
 	obs, err := runner.ParseReleaseRules(s.observedRules)
 	if err != nil {
 		return trainAuthority{}, nil, conflict("%s on the base branch is invalid: %s", runner.ReleaseFile, err)
+	}
+	if obs.Branch != "" && bound.branch != "" && obs.Branch != bound.branch {
+		return trainAuthority{}, nil, conflict("%s branch %q does not match %q.", runner.ReleaseFile, obs.Branch, bound.branch)
 	}
 	obsJSON, err := json.Marshal(obs)
 	if err != nil {

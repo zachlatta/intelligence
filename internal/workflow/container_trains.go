@@ -650,10 +650,11 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 			return nil
 		}
 
-		// Re-verify root credential is still live inside the atomic tx.
+		// Re-verify root credential is still live (not revoked, suspended, hard-expired, or idle-expired) inside the atomic tx.
 		var credLive bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM run_credentials
-			WHERE id = $1::uuid AND train_id = $2::uuid AND revoked_at IS NULL AND suspended_at IS NULL AND hard_expires_at > $3)`,
+			WHERE id = $1::uuid AND train_id = $2::uuid AND revoked_at IS NULL AND suspended_at IS NULL
+			  AND hard_expires_at > $3 AND coalesce(last_used_at, created_at) + idle_timeout > $3)`,
 			cred.ID, trainID, e.Now()).Scan(&credLive); err != nil {
 			return err
 		}
@@ -917,9 +918,10 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 	}
 
 	var (
-		retryClean     bool
-		policyMismatch bool
-		branch         string
+		retryClean        bool
+		policyMismatch    bool
+		policyMismatchWhy string
+		branch            string
 	)
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if _, err := readQueueSettings(ctx, tx, k); err != nil && !errors.Is(err, ErrNotFound) {
@@ -1225,6 +1227,7 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 				return err
 			}
 			policyMismatch = true
+			policyMismatchWhy = why
 			return t.step(ctx, tx, "restarted", why, now)
 
 		case runner.TrainOutcomeChecksFailed:
@@ -1295,7 +1298,7 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 		return err
 	}
 	if policyMismatch {
-		e.refreshObservedRulesFromBroker(ctx, k, branch)
+		e.refreshObservedRulesFromBroker(ctx, k, branch, policyMismatchWhy)
 	}
 	e.refreshQueueStatus(ctx, k)
 	if err := e.tellContainerTrains(ctx, k); err != nil && ctx.Err() == nil {
@@ -1309,10 +1312,10 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 	return nil
 }
 
-// refreshObservedRulesFromBroker asks e.CheckRepo for the latest .intelligence/release.json on
-// branch after a policy_mismatch outcome so /queue can immediately display the diff for owner
-// re-confirmation.
-func (e *Engine) refreshObservedRulesFromBroker(ctx context.Context, k queueRepo, branch string) {
+// refreshObservedRulesFromBroker asks e.CheckRepo for the latest .intelligence/queue.txt and
+// .intelligence/release.json on branch after a policy_mismatch outcome so /queue reflects both
+// queue-file and release-rules drift (preventing dispatch loops when queue.txt moved off land).
+func (e *Engine) refreshObservedRulesFromBroker(ctx context.Context, k queueRepo, branch, mismatchWhy string) {
 	if e.CheckRepo == nil {
 		return
 	}
@@ -1320,35 +1323,36 @@ func (e *Engine) refreshObservedRulesFromBroker(ctx context.Context, k queueRepo
 	if err != nil || chk.BaseSHA == "" {
 		return
 	}
+	parsed, err := parseRepoConfigFiles(chk)
+	if err != nil {
+		return
+	}
 	now := e.Now()
-	var (
-		obsJSON []byte
-		obsErr  string
-	)
-	switch {
-	case chk.ReleaseFile.Error != "":
-		obsErr = chk.ReleaseFile.Error
-	case !chk.ReleaseFile.Found:
-		obsErr = fmt.Sprintf("%s was not found on %s.", runner.ReleaseFile, chk.Branch)
-	default:
-		rules, perr := runner.ParseReleaseRules([]byte(chk.ReleaseFile.Content))
-		if perr != nil {
-			obsErr = perr.Error()
-		} else {
-			obsJSON, _ = json.Marshal(rules)
+	// If queue.txt still says land AND release.json parses identically to the sealed land_policy
+	// (e.g. a non-file policy mismatch such as a missing required ancestor), retain mismatchWhy so
+	// gateOf stays fail-closed instead of looping train dispatches.
+	if parsed.fileMode == runner.QueueLand && parsed.obsRulesErr == "" && len(parsed.obsRulesJSON) > 0 {
+		var sealedPolicy string
+		if err := e.p.QueryRow(ctx, `SELECT coalesce(land_policy, '') FROM repo_queue_settings WHERE account_id = $1 AND repo = $2`,
+			k.account, k.repo).Scan(&sealedPolicy); err == nil && sealedPolicy != "" {
+			if rules, perr := runner.ParseReleaseRules(parsed.obsRulesJSON); perr == nil && runner.TrainDigest(rules) == sealedPolicy {
+				parsed.obsRulesErr = mismatchWhy
+			}
 		}
 	}
 	var obsParam any
-	if len(obsJSON) > 0 {
-		obsParam = string(obsJSON)
+	if len(parsed.obsRulesJSON) > 0 {
+		obsParam = string(parsed.obsRulesJSON)
 	}
 	_, _ = e.p.Exec(ctx, `UPDATE repo_queue_settings
-		SET observed_release_rules = $3::jsonb,
-		    observed_release_rules_sha = $4,
-		    observed_release_rules_error = $5,
-		    observed_release_rules_at = $6
+		SET file_mode = $3,
+		    file_error = $4,
+		    observed_release_rules = $5::jsonb,
+		    observed_release_rules_sha = $6,
+		    observed_release_rules_error = $7,
+		    observed_release_rules_at = $8
 		WHERE account_id = $1 AND repo = $2`,
-		k.account, k.repo, obsParam, chk.BaseSHA, obsErr, now)
+		k.account, k.repo, parsed.fileMode, parsed.fileError, obsParam, chk.BaseSHA, parsed.obsRulesErr, now)
 }
 
 // tellContainerTrains sends outcome messages to runs whose container train finished (reusing
