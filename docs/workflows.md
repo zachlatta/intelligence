@@ -2962,6 +2962,27 @@ do it and who does it (you, or the server's setup), and what to know first:
   land the ordinary way. Saving the list, like saving the bots, keeps the mode; while the queue lands, it
   ends the open handovers, so those runs must hand their changes over again.
 
+##### Container merge queue releases (V2)
+
+When `WORKFLOW_CONTAINER_RUNTIME=on`, `INTELLIGENCE_SECRETS_KEY`, `RUN_CHECKPOINTS_S3_*`, and
+`BROKER_SOCKET` are configured, repositories without legacy `RELEASE_*` environment variables can run
+walled merge queue releases inside ephemeral V2 containers on any online container host (permanent or
+burst devbox):
+
+- **DB-sealed `.intelligence/release.json`:** **Check the release login** (`POST /api/queue/check-login`)
+  asks the secret broker (`/v1/github/check-repo`) about the account's GitHub App permissions, branch
+  rules, `.intelligence/queue.txt`, and `.intelligence/release.json`, storing the observed rules on
+  `repo_queue_settings`. Turning on **Land** shows a preview of `.intelligence/release.json` (or a
+  line-by-line diff when the file changed since last confirmation) above the password input and seals
+  `land_rules` alongside `land_seal`. Because checks run isolated inside ephemeral V2 containers, the
+  unwalled host allowlist and no-wall notice are omitted.
+- **Ephemeral container train routes:** a host executing `run_container_train` authenticates with its
+  host key to mint ephemeral train credentials (`POST /api/v2/trains/{id}/credentials`), download
+  verified V1/V2 change bundles (`POST /api/queue/trains/{id}/bundles/{bundle}`), acquire the push lease
+  and short-lived push token after checks pass (`POST /api/v2/trains/{id}/acquire-lease`, with
+  `X-Intelligence-Run-Token`), and revoke train credentials at teardown
+  (`POST /api/v2/trains/{id}/revoke-credentials`).
+
 Off starts nothing new, but a push that was already sent cannot be called back: that release is still
 watched to its end, and the badge says so (Finishing a release).
 

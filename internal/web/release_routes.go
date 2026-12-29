@@ -80,12 +80,39 @@ const maxReleasePush = secretbroker.DefaultReleaseMaxPush + 4096
 // releaseAnswerWait is how long the broker may take after a grant's end: it deletes its token before it answers.
 const releaseAnswerWait = 30 * time.Second
 
+// GitHubRepoChecker asks the secret broker about a repository's GitHub App permissions,
+// branch protection rules, and .intelligence/{queue.txt,release.json}
+// (secretbroker.Client.GitHubCheckRepo).
+type GitHubRepoChecker interface {
+	GitHubCheckRepo(ctx context.Context, req secretbroker.GitHubCheckRepoRequest) (secretbroker.GitHubRepoCheck, error)
+}
+
+func repoChecker(cfg Config) GitHubRepoChecker {
+	if cfg.RepoChecker != nil {
+		return cfg.RepoChecker
+	}
+	if c, ok := cfg.Releases.Broker.(GitHubRepoChecker); ok && c != nil {
+		return c
+	}
+	if c, ok := cfg.GitCredentials.(GitHubRepoChecker); ok && c != nil {
+		return c
+	}
+	if c, ok := cfg.SecretRequests.(GitHubRepoChecker); ok && c != nil {
+		return c
+	}
+	return nil
+}
+
 // bindReleases gives the engine what cfg says. A setup that does not fit binds nothing, and /queue says so.
 func (a *app) bindReleases(cfg Config) {
 	r := cfg.Releases
 	a.wf.ReleaseSetup = workflow.ReleaseSetup{Missing: r.Missing, Signs: a.signsFor}
 	a.wf.ReleaseBroker = r.Broker
 	a.wf.TrainCoalesce = r.Coalesce
+	if a.wf.ContainerReleases {
+		a.wf.MainTip = r.GitHub.Contains
+		a.wf.Delivery = a.deliveryReads(r.GitHub)
+	}
 	all := r.allSettings()
 	if len(all) == 0 || len(r.Missing) > 0 {
 		return
@@ -406,6 +433,22 @@ func (a *app) checkReleaseLogin(by workflow.QueueActor) http.HandlerFunc {
 		}
 		s, broker := a.releases[releaseKey{by.Account, req.Repo}], a.cfg.Releases.Broker
 		if s == nil {
+			if a.wf.ContainerReleases && a.wf.CheckRepo != nil {
+				check, err := a.wf.CheckReleaseLogin(r.Context(), by, req.Repo)
+				if err != nil {
+					var ref *workflow.Refusal
+					if errors.Is(err, workflow.ErrNotFound) || errors.As(err, &ref) {
+						queueAnswer(w, err)
+						return
+					}
+					log.Printf("merge queue container login check: %v", err)
+					workflowMessage(w, http.StatusBadGateway, "The secret broker did not answer. Please try again.")
+					return
+				}
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, check)
+				return
+			}
 			workflowMessage(w, http.StatusConflict, "This server is not set up for releases of this repository.")
 			return
 		}

@@ -1,8 +1,10 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"html/template"
 	"io"
@@ -259,8 +261,107 @@ func (q queueRepoView) Releasing() bool { return q.Status.Gate == workflow.Relea
 func (q queueRepoView) Draining() bool  { return q.Status.Gate == workflow.ReleasesDraining }
 
 // Unwalled says that the owner names the hosts whose runs' changes a release may test.
+// Container releases run isolated inside V2 containers and never use unwalled_host_allowlist.
 func (q queueRepoView) Unwalled() bool {
-	return slices.Contains(q.Status.Notices, workflow.NoticeNoWall)
+	return !q.Status.ContainerMode && slices.Contains(q.Status.Notices, workflow.NoticeNoWall)
+}
+
+type queueRuleDiffLine struct {
+	Kind string // "same", "del", "add"
+	Text string
+}
+
+func prettyReleaseRules(r *runner.ReleaseRules) string {
+	if r == nil {
+		return ""
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(r); err != nil {
+		return ""
+	}
+	return strings.TrimRight(buf.String(), "\n")
+}
+
+// ObservedRulesPretty returns the pretty-printed .intelligence/release.json that will be sealed.
+func (q queueRepoView) ObservedRulesPretty() string {
+	return prettyReleaseRules(q.Status.ObservedRules)
+}
+
+// RulesChanged reports whether the owner previously confirmed rules that differ from the rules now
+// observed on the base branch.
+func (q queueRepoView) RulesChanged() bool {
+	if q.Status.ConfirmedRules == nil || q.Status.ObservedRules == nil {
+		return false
+	}
+	return runner.TrainDigest(*q.Status.ConfirmedRules) != runner.TrainDigest(*q.Status.ObservedRules)
+}
+
+// RulesDiff returns a minimal line-by-line diff between ConfirmedRules and ObservedRules.
+func (q queueRepoView) RulesDiff() []queueRuleDiffLine {
+	if !q.RulesChanged() {
+		return nil
+	}
+	oldLines := strings.Split(prettyReleaseRules(q.Status.ConfirmedRules), "\n")
+	newLines := strings.Split(prettyReleaseRules(q.Status.ObservedRules), "\n")
+	return diffRuleLines(oldLines, newLines)
+}
+
+func diffRuleLines(a, b []string) []queueRuleDiffLine {
+	n, m := len(a), len(b)
+	lcs := make([][]int, n+1)
+	for i := range lcs {
+		lcs[i] = make([]int, m+1)
+	}
+	for i := n - 1; i >= 0; i-- {
+		for j := m - 1; j >= 0; j-- {
+			if a[i] == b[j] {
+				lcs[i][j] = lcs[i+1][j+1] + 1
+			} else if lcs[i+1][j] >= lcs[i][j+1] {
+				lcs[i][j] = lcs[i+1][j]
+			} else {
+				lcs[i][j] = lcs[i][j+1]
+			}
+		}
+	}
+	out := make([]queueRuleDiffLine, 0, max(n, m))
+	i, j := 0, 0
+	for i < n && j < m {
+		switch {
+		case a[i] == b[j]:
+			out = append(out, queueRuleDiffLine{Kind: "same", Text: a[i]})
+			i++
+			j++
+		case lcs[i+1][j] >= lcs[i][j+1]:
+			out = append(out, queueRuleDiffLine{Kind: "del", Text: a[i]})
+			i++
+		default:
+			out = append(out, queueRuleDiffLine{Kind: "add", Text: b[j]})
+			j++
+		}
+	}
+	for ; i < n; i++ {
+		out = append(out, queueRuleDiffLine{Kind: "del", Text: a[i]})
+	}
+	for ; j < m; j++ {
+		out = append(out, queueRuleDiffLine{Kind: "add", Text: b[j]})
+	}
+	return out
+}
+
+func stripNotice(notices []string, target string) []string {
+	if !slices.Contains(notices, target) {
+		return notices
+	}
+	out := make([]string, 0, len(notices))
+	for _, n := range notices {
+		if n != target {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 type queueHostRow struct{ Release, Runs string }
@@ -449,6 +550,7 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool, now time.Time) (queueP
 	// others there are, for it may hold the lane; so does one that a release left stopped.
 	rows, err = p.Query(ctx, `SELECT repo, mode, file_mode, file_error, stopped, stopped_reason, stopped_by, stopped_at,
 			stop_bot_ids, reorder_bot_ids, planned_at, plan_error, land_check, land_checked_at, unwalled_host_allowlist,
+			s.land_rules, s.observed_release_rules, coalesce(s.observed_release_rules_sha, ''), coalesce(s.observed_release_rules_error, ''),
 			o.observed_at IS NULL, coalesce(o.observed_at < now() - $1::interval, false),
 			coalesce(o.effective_mode,''), coalesce(o.confirmed,false), coalesce(o.can_confirm,false), coalesce(o.confirm_token,''),
 			o.requirements_json, o.notices_json, coalesce(o.login_check_matches,false), coalesce(o.login_check_fresh,false),
@@ -465,9 +567,24 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool, now time.Time) (queueP
 	page.Repos, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueRepoView, error) {
 		var q queueRepoView
 		var missing, stale bool
+		var landRulesRaw, observedRulesRaw []byte
 		err := row.Scan(&q.Repo, &q.Mode, &q.FileMode, &q.FileError, &q.Stopped, &q.StoppedReason, &q.StoppedBy, &q.StoppedAt, &q.StopBots, &q.ReorderBots, &q.PlannedAt, &q.PlanError, &q.Login, &q.LoginAt, &q.UnwalledHosts,
+			&landRulesRaw, &observedRulesRaw, &q.Status.ObservedRulesSHA, &q.Status.ObservedRulesError,
 			&missing, &stale, &q.Status.Gate, &q.Status.Confirmed, &q.CanConfirm, &q.Status.Binding, &q.Status.Needs, &q.Status.Notices,
 			&q.Status.LoginCheckMatches, &q.Status.LoginCheckFresh, &q.Planning)
+		if len(landRulesRaw) > 0 {
+			if rules, perr := runner.ParseReleaseRules(landRulesRaw); perr == nil {
+				q.Status.ConfirmedRules = &rules
+			}
+		}
+		if len(observedRulesRaw) > 0 && q.Status.ObservedRulesError == "" {
+			if rules, perr := runner.ParseReleaseRules(observedRulesRaw); perr == nil {
+				q.Status.ObservedRules = &rules
+			}
+		}
+		if q.Status.ConfirmedRules != nil || q.Status.ObservedRules != nil || q.Status.ObservedRulesError != "" {
+			q.Status.ContainerMode = true
+		}
 		if missing {
 			q.StatusUnread = "Release status has not been refreshed yet."
 		} else if stale {
@@ -476,11 +593,14 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool, now time.Time) (queueP
 		if q.StatusUnread != "" {
 			q.Status, q.CanConfirm = workflow.ReleaseStatus{}, false
 		}
+		if q.Status.ContainerMode {
+			q.Status.Notices = stripNotice(q.Status.Notices, workflow.NoticeNoWall)
+		}
 		if !q.Status.LoginCheckMatches {
 			q.Login, q.LoginAt = nil, nil
 		}
 		q.Status.ExpireLoginCheck(now, q.LoginAt)
-		q.CanConfirm = q.CanConfirm && q.Status.LoginCheckFresh
+		q.CanConfirm = q.CanConfirm && q.Status.LoginCheckFresh && q.Status.ObservedRulesError == ""
 		names := func(ids []string) []string {
 			var slugs []string
 			for _, b := range page.Bots {
@@ -643,6 +763,15 @@ func (a *app) mergeQueuePage(v viewer) http.HandlerFunc {
 			log.Printf("merge queue page: %v", err)
 			http.Error(w, "could not read the merge queue", http.StatusInternalServerError)
 			return
+		}
+		if a.wf.ContainerReleases {
+			for i := range page.Repos {
+				q := &page.Repos[i]
+				if a.releases[releaseKey{v.acct.ID, q.Repo}] == nil {
+					q.Status.ContainerMode = true
+					q.Status.Notices = stripNotice(q.Status.Notices, workflow.NoticeNoWall)
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if err := renderMergeQueue(w, page); err != nil {

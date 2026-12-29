@@ -153,6 +153,14 @@ type Config struct {
 	// admission: the secrets its workflow declares (its PDW access) are requested when the
 	// container's run credential is minted; nil requests none, so the broker grants none.
 	SecretRequests SecretRequests
+	// RepoChecker inspects a repository's GitHub App permissions, branch protection, and
+	// .intelligence/{queue.txt,release.json} via the secret broker (POST /v1/github/check-repo).
+	// When nil, the server checks whether Releases.Broker, GitCredentials, or SecretRequests
+	// implements GitHubRepoChecker (all three are *secretbroker.Client in production).
+	RepoChecker GitHubRepoChecker
+	// GatewayURL is optionally returned to container merge trains when minting train credentials.
+	// Empty lets each host fall back to its own configured gateway URL.
+	GatewayURL string
 	// EmbedSigningKey (EMBED_SIGNING_KEY) optionally overrides the HMAC-SHA256 key used to sign presigned MCP App
 	// embed tokens; when empty, a domain-separated key is derived from the server's database
 	// read-only password. EmbedTokenTTL sets how long presigned embed links stay valid (default 24h).
@@ -330,6 +338,19 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		a.wf.Bundles = cfg.RunCheckpoints // signed changes for the merge queue go where checkpoints go
 	}
 	a.wf.Logf = cfg.AdmissionLogf
+	a.runCreds = &runcreds.Store{DB: cfg.DB, Now: cfg.Now, DefaultCapTokens: cfg.GatewayDefaultCapTokens}
+	a.wf.RunCreds = a.runCreds
+	a.wf.GatewayURL = cfg.GatewayURL
+	if checker := repoChecker(cfg); cfg.WorkflowContainerRuntime && cfg.SecretBox != nil && cfg.RunCheckpoints != nil && checker != nil {
+		a.wf.ContainerReleases = true
+		a.wf.CheckRepo = func(ctx context.Context, account int64, repo, branch string) (secretbroker.GitHubRepoCheck, error) {
+			return checker.GitHubCheckRepo(ctx, secretbroker.GitHubCheckRepoRequest{
+				AccountID: account,
+				Repo:      repo,
+				Branch:    branch,
+			})
+		}
+	}
 	a.bindReleases(cfg) // before any request or background work
 	if cfg.DB != nil {
 		ctx, cancel := context.WithTimeout(cfg.Context, 10*time.Second)
@@ -340,7 +361,6 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	}
 	a.schedules = &schedule.Service{DB: cfg.DB, Engine: a.wf, Now: cfg.Now, Started: a.kickQueue}
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
-	a.runCreds = &runcreds.Store{DB: cfg.DB, Now: cfg.Now, DefaultCapTokens: cfg.GatewayDefaultCapTokens}
 	a.secretAdmin = &secretbroker.Admin{DB: cfg.DB, Now: cfg.Now}
 	if a.pdwTokens = pdwtokens.NewIssuer(cfg.DevboxPDW, cfg.DB, cfg.SecretBox); a.pdwTokens != nil {
 		a.pdwTokens.Now = cfg.Now
@@ -631,6 +651,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.settingsRoutes(mux)
 	a.mergeQueueRoutes(mux)
 	a.releaseRoutes(mux)
+	a.trainRoutes(mux)
 	a.pdwSettingsRoutes(mux)
 	a.proxySecretRoutes(mux)
 	a.sshAccessRoutes(mux)

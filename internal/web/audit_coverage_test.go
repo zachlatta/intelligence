@@ -341,6 +341,10 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/queue/releases/{command}/git/git-receive-pack":      {Trail: "audit_events"},
 	"POST /api/queue/releases/{command}/step":                      {ExemptReason: "reads: whether the next check of a triage may still start; it grants nothing"},
 	"POST /api/queue/releases/{command}/bundles/{bundle}":          {ExemptReason: "reads: a short-lived URL for a bundle that a release asked of this host names"},
+	"POST /api/v2/trains/{id}/credentials":                         {Trail: "secret_events"},
+	"POST /api/v2/trains/{id}/acquire-lease":                       {Trail: "audit_events"},
+	"POST /api/v2/trains/{id}/revoke-credentials":                  {ExemptReason: "revokes a container train's ephemeral run_credentials row (cascading to derived_credentials and NOTIFY run_credential_revoked)"},
+	"POST /api/queue/trains/{id}/bundles/{bundle}":                 {ExemptReason: "reads: streams a verified change bundle for a container train assigned to this host"},
 }
 
 type discoveredRoute struct {

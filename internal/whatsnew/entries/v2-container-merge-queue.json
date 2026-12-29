@@ -1,0 +1,8 @@
+{
+  "id": "v2-container-merge-queue",
+  "released": "2026-12-29",
+  "title": "Run merge queue releases in ephemeral V2 containers with sealed release rules",
+  "summary": "On Merge queue (/queue), repositories without legacy RELEASE_* host settings can now run isolated release trains inside ephemeral V2 containers on any online container host. Check the release login reads .intelligence/release.json from the base branch through the secret broker, and turning on Land previews the rules (or shows a line-by-line diff whenever they change) before sealing them with your password.",
+  "media": "v2-container-merge-queue.png",
+  "mediaAlt": "The Mode card on the Merge queue page showing a line-by-line diff of .intelligence/release.json above the password confirmation form and Turn on landing button, alongside the passing release login check."
+}

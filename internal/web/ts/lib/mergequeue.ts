@@ -119,7 +119,12 @@ export function mountMergeQueue(root: Document, saved: () => void, ask: (questio
         say(out, "warn", "Type your password.");
         return;
       }
-      void run(confirm, () => saveQueueSettings({ repo, mode: "land", password: typed, landBinding: form.dataset.binding ?? "" }), out);
+      const landBinding = form.dataset.binding ?? "";
+      if (landBinding === "") {
+        say(out, "warn", "The release setup is not ready. Reload the page.");
+        return;
+      }
+      void run(confirm, () => saveQueueSettings({ repo, mode: "land", password: typed, landBinding }), out);
     });
   }
   for (const card of root.querySelectorAll<HTMLElement>("[data-queue-hosts]")) {

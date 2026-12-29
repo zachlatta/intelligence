@@ -255,3 +255,32 @@ test("closing the confirmation forgets the password", async () => {
   expect(land.getAttribute("aria-expanded")).toBe("false");
   expect(sent).toEqual([]);
 });
+
+test("container release login check accepts GitHubRepoCheck JSON and refreshes the page", async () => {
+  answer = { ok: true, branch: "main", app_id: "123456", permissions: { contents: "write", metadata: "read" } };
+  await press('[data-act="check-login"]');
+  expect(sent).toEqual([{ method: "POST", url: "/api/queue/check-login", body: { repo: "github.com/acme/app" } }]);
+  expect(modeSays()).toBe("The release login has what it needs.");
+  expect(saved).toBe(1);
+});
+
+test("confirming with an empty binding refuses locally without posting", async () => {
+  const form = document.querySelector(CONFIRM) as HTMLFormElement;
+  form.dataset.binding = "";
+  const password = document.querySelector('[name="password"]') as HTMLInputElement;
+  password.value = "secret";
+  await submit(CONFIRM);
+  expect(sent).toEqual([]);
+  expect(modeSays()).toBe("The release setup is not ready. Reload the page.");
+  expect(password.value).toBe("");
+});
+
+test("rules error panel opens without a confirmation form and posts nothing", async () => {
+  const panel = document.querySelector("[data-land-panel]") as HTMLElement;
+  panel.innerHTML = `<p class="banner" data-rules-error>Could not seal .intelligence/release.json: invalid JSON</p>`;
+  const land = await press('[data-act="mode-land"]');
+  expect(panel.hidden).toBe(false);
+  expect(land.getAttribute("aria-expanded")).toBe("true");
+  expect(panel.querySelector("form")).toBeNull();
+  expect(sent).toEqual([]);
+});

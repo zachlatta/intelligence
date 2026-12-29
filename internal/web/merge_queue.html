@@ -36,6 +36,13 @@
   .queue-needs li { display: flex; align-items: baseline; gap: .6rem; padding: .3rem 0; }
   .queue-needs .badge { flex: none; }
   .queue-needs span:last-child { min-width: 0; overflow-wrap: anywhere; }
+  .queue-rules-box { margin: .6rem 0 .8rem; font-size: 13px; }
+  .queue-rules-box summary { cursor: pointer; font-weight: 550; }
+  .queue-rules-json, .queue-rules-diff { margin: .4rem 0 0; padding: .6rem .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-subtle); overflow-x: auto; max-height: 22rem; font-family: var(--mono); font-size: 12px; line-height: 1.45; }
+  .queue-rules-diff span { display: block; padding: 0 .25rem; }
+  .queue-rules-diff .diff-add { background: var(--green-bg); color: var(--green); }
+  .queue-rules-diff .diff-del { background: var(--red-bg); color: var(--red); }
+  .queue-rules-diff .diff-same { color: var(--fg-2); }
 </style>
 </head>
 <body>
@@ -125,8 +132,17 @@
     </div>
     <p class="meta">Off plans nothing. Shadow plans and shows trains. Land also tests and pushes them, and needs your password. Off and Shadow take effect at once. A change to .github/workflows/ or .intelligence/environment.yaml always lands the ordinary way, without --train.</p>
     <div data-land-panel hidden>
+      {{with .Status.ObservedRulesError}}<p class="banner" data-rules-error>Could not seal .intelligence/release.json: {{.}}</p>{{end}}
       {{if .CanConfirm}}<h4>Turn on landing for {{.Repo}}</h4>
       <p>The queue will test signed changes together and push them to the base branch by itself.</p>
+      {{if .RulesChanged}}<div class="queue-rules-box" data-rules-diff>
+        <p><b>.intelligence/release.json changed</b>{{with .Status.ObservedRulesSHA}} (at {{short .}}){{end}}. Review what changed before sealing it with your password:</p>
+        <pre class="queue-rules-diff"><code>{{range .RulesDiff}}<span class="diff-{{.Kind}}">{{if eq .Kind "add"}}+ {{else if eq .Kind "del"}}- {{else}}  {{end}}{{.Text}}</span>{{end}}</code></pre>
+      </div>
+      {{else if .Status.ObservedRules}}<details class="queue-rules-box" data-rules-preview open>
+        <summary>.intelligence/release.json to seal{{with .Status.ObservedRulesSHA}} (at {{short .}}){{end}}</summary>
+        <pre class="queue-rules-json"><code>{{.ObservedRulesPretty}}</code></pre>
+      </details>{{end}}
       <form class="queue-form" data-binding="{{.Status.Binding}}" aria-label="Turn on landing for {{.Repo}}" novalidate>
         <div><label for="password-{{.Repo}}">Your password</label><input id="password-{{.Repo}}" name="password" type="password" autocomplete="current-password"></div>
         <button class="btn danger" type="submit">Turn on landing</button>
