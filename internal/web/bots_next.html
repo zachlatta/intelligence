@@ -15,7 +15,7 @@
 <body class="bots-next-body" data-quiet-whatsnew>
 {{if .Shell}}<div id="bots-next" data-offline-shell="1"></div>
 <script src="/bots_saved.js"></script>
-{{template "commonjs"}}{{template "botscripts" .}}
+{{template "botscripts" .}}{{template "commonjs"}}
 {{end}}{{template "top" "/bots"}}
 {{if not .Shell}}<div id="bots-next"></div>
 <script type="application/json" id="bots-next-data">{{.Boot}}</script>

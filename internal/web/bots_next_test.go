@@ -445,3 +445,42 @@ func TestBotsPageSessionLookupErrorSetsAppHeader(t *testing.T) {
 		t.Fatalf("X-Intelligence-App = %q, want %q", got, "1")
 	}
 }
+
+func TestBotsNextShellScriptOrder(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	page := get(t, h, "/bots-shell", nil).Body.String()
+	saved := strings.Index(page, `src="/bots_saved.js?shell=`)
+	chat := strings.Index(page, `src="/bots_next.js?shell=`)
+	shared := strings.Index(page, `src="/pwa.js?shell=`)
+	if saved < 0 || saved >= chat || chat >= shared {
+		t.Fatalf("script positions: saved %d, chat %d, shared %d", saved, chat, shared)
+	}
+}
+
+func TestBotStreamColdCards(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	chief := seedBotPages(t, h)
+	ts := h.(*testServer)
+	var queries sentQueries
+	rec := httptest.NewRecorder()
+	s := &botPageStreamer{a: ts.srv, ctx: t.Context(), v: viewer{acct: ts.acct, pool: tracedPool(t, d, &queries)}, r: httptest.NewRequest(http.MethodGet, "/api/bots/chief/stream", nil), w: rec, flusher: rec,
+		ref: botRef{ID: chief.ID, Slug: chief.Slug, Thread: chief.DefaultThreadID}, cursor: &streamCursor{}, cardKeys: map[int64]string{}, mended: map[int64]bool{}}
+	defer s.unfollow()
+	for _, first := range []bool{true, false} {
+		queries.sent = nil
+		if err := s.refresh(first); err != nil {
+			t.Fatal(err)
+		}
+		reads := 0
+		for _, q := range queries.sent {
+			if strings.Contains(q.SQL, "FROM bot_mcp_app_invocations") {
+				reads++
+			}
+		}
+		if reads != 1 {
+			t.Errorf("first=%v: read cards %d times, want once", first, reads)
+		}
+	}
+}

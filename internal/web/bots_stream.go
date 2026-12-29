@@ -1311,8 +1311,13 @@ func (s *botPageStreamer) refresh(first bool) error {
 			return err
 		}
 	}
-	if err := s.refreshCards(first); err != nil {
-		return err
+	// A fresh tail already carries the cards (including in the revision of
+	// each kept message). The subscription predates that read, so a late
+	// capture wakes the next refresh. Resumes can also need older cards.
+	if !first || limit != botStreamTail || s.allCards {
+		if err := s.refreshCards(first); err != nil {
+			return err
+		}
 	}
 	if err := s.follow(); err != nil {
 		return err
