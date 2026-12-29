@@ -248,3 +248,39 @@ func TestACarriedMessageThatCannotBeStoredAsASecretIsRefused(t *testing.T) {
 	}
 	r.wantIn("what its sender reads", r.str(`SELECT status || ': ' || error FROM commands WHERE id = $1`, id), "failed: ", "looks like a secret", "in a secret field instead")
 }
+
+// The agent at home may cancel the run on a message that the owner sent, and on nobody else's.
+func TestOnlyTheOwnersCarriedMessageAllowsACancel(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		sender  audit.Actor // zero: none on record
+		silent  bool        // no message at all
+		allowed bool
+	}{
+		"no message":                 {silent: true},
+		"the owner in the browser":   {sender: audit.Actor{Kind: audit.ActorBrowser, ID: "owner"}, allowed: true},
+		"no known sender":            {},
+		"an agent with a host's key": {sender: audit.Actor{Kind: audit.ActorHostKey, ID: "host-9"}},
+		"a bot's turn":               {sender: audit.Actor{Kind: audit.ActorBotTurn, ID: "turn-9"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newCapRig(t)
+			if !tc.silent {
+				r.message(audit.WithActor(t.Context(), tc.sender), "orch-1", "Stop this run.")
+			}
+			r.startedAtHome()
+			_, err := r.eng.MoveRun(t.Context(), "seed-host", r.run, workflow.Move{Move: "cancel", Why: "The owner asked to stop."})
+			if err != nil && !strings.Contains(err.Error(), "cancel is only allowed when a human reply or input arrived") {
+				t.Fatal(err)
+			}
+			want := workflow.Running
+			if tc.allowed {
+				want = workflow.Canceled
+			}
+			if got := r.str(`SELECT status FROM workflow_runs WHERE id = $1`, r.run); got != want || (err == nil) != tc.allowed {
+				t.Errorf("after the cancel the run is %s (%v), want %s", got, err, want)
+			}
+		})
+	}
+}

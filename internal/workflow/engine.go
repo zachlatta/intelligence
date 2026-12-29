@@ -3806,7 +3806,9 @@ const cancelNeedsHumanAsk = "cancel is only allowed when a human reply or input 
 
 // hasHumanMessageSinceLastAskOrStatus reports whether the run has a human reply or input
 // strictly after its latest ask, status, or step move. Non-human replies and inputs (API keys,
-// MCP clients, host agents, agent approval tokens, and automatic standing inputs) do not count.
+// MCP clients, host agents, agent approval tokens, and automatic standing inputs) do not count. Nor does
+// an input whose caller alone says that it is not the human's: a message a move carried (carryMessages), or
+// one whose token or API key is deleted.
 func hasHumanMessageSinceLastAskOrStatus(ctx context.Context, tx pgx.Tx, runID string) (bool, error) {
 	var humanID int64
 	if err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM workflow_run_events
@@ -3816,7 +3818,8 @@ func hasHumanMessageSinceLastAskOrStatus(ctx context.Context, tx pgx.Tx, runID s
 		  AND mcp_token_id IS NULL
 		  AND actor_host IS NULL
 		  AND agent_token_id IS NULL
-		  AND standing_input_id IS NULL`, runID).Scan(&humanID); err != nil {
+		  AND standing_input_id IS NULL
+		  AND (kind = 'reply' OR coalesce(caller->>'kind', 'browser') IN ('browser', 'server'))`, runID).Scan(&humanID); err != nil {
 		return false, err
 	}
 	if humanID == 0 {
