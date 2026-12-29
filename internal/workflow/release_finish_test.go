@@ -85,6 +85,10 @@ func (g *finishRig) liveCheck() {
 	}
 }
 
+// idleTransactions names the transactions that are open and wait for their client.
+const idleTransactions = `SELECT ARRAY(SELECT pid||' '||xact_start FROM pg_stat_activity
+ WHERE datname=current_database() AND pid<>pg_backend_pid() AND state LIKE 'idle in transaction%')::text`
+
 // reader is an engine that can read what became of the release. No transaction is open while it reads.
 func (g *finishRig) reader() *Engine {
 	g.t.Helper()
@@ -94,8 +98,14 @@ func (g *finishRig) reader() *Engine {
 	e.Now = func() time.Time { return g.now }
 	read := func() {
 		g.reads++
-		if n := g.one("SELECT count(*)::text FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND state LIKE 'idle in transaction%'"); n != "0" {
-			g.t.Errorf("%s transactions are open while the server reads", n)
+		// Other work of the server goes on beside a read, and has short transactions of its own. One that
+		// the reader has stays open for as long as it reads, so wait for those of now to end.
+		open := g.one(idleTransactions)
+		for deadline := time.Now().Add(10 * time.Second); open != "{}"; time.Sleep(5 * time.Millisecond) {
+			if open = g.one("SELECT ARRAY(SELECT unnest($1::text[]) INTERSECT SELECT unnest(("+idleTransactions+")::text[]))::text", open); open != "{}" && time.Now().After(deadline) {
+				g.t.Errorf("transactions %s are open while the server reads", open)
+				return
+			}
 		}
 	}
 	e.Delivery = DeliveryReads{

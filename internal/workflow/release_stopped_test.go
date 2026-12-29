@@ -669,6 +669,75 @@ func TestNonCIFailureStrictlyHalts(t *testing.T) {
 	}
 }
 
+// TestCIOnlyStopWaitsForThePassBesideIt: a pass that prepares releases has the queue's settings and its
+// releases for a moment, beside the look at a stopped one. What that look decided waits for it. A revert
+// that is on the branch and in no record would next be read as a branch that moved, and halt the queue.
+func TestCIOnlyStopWaitsForThePassBesideIt(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ name, base, want string }{
+		{"halts", "fail", "stopped true"},
+		{"reverts", "pass", "closed false"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			g := releaseFixture(t, "true")
+			g.hand(g.add("first", "one", "1"))
+			g.until("deploying")
+			tip := g.tip()
+			g.probe = func(sha, name string) (string, string) {
+				if strings.HasPrefix(name, "ci:") && (sha == tip || c.base == "fail") {
+					return sha, "fail"
+				}
+				return sha, "pass"
+			}
+			g.until("stopped")
+			g.now = g.now.Add(5 * time.Minute)
+			g.tick() // the first red poll, which only waits
+			g.now = g.now.Add(4 * time.Minute)
+
+			ctx := t.Context()
+			pass, err := g.p.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pass.Rollback(ctx) //nolint:errcheck
+			var pid int
+			if err := pass.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readQueueSettings(ctx, pass, g.k); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pass.Exec(ctx, "SELECT 1 FROM repo_merge_trains WHERE release_phase='stopped' FOR UPDATE"); err != nil {
+				t.Fatal(err)
+			}
+			looked := make(chan error, 1)
+			id := g.one("SELECT id::text FROM repo_merge_trains WHERE release_phase='stopped'")
+			go func() { looked <- g.engine().lookAtStopped(ctx, g.k, g.a, id) }()
+			for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+				if len(looked) == 1 || g.one("SELECT (count(*)>0)::text FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))", pid) == "true" {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the look neither ends nor waits for the pass")
+				}
+			}
+			if err := pass.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-looked; err != nil {
+				t.Fatal(err)
+			}
+			if got := g.one("SELECT release_phase||' '||(SELECT stopped::text FROM repo_queue_settings) FROM repo_merge_trains WHERE id=$1", id); got != c.want {
+				t.Fatalf("the look left the release and the queue's stop as %s, want %s", got, c.want)
+			}
+			if moved := g.tip() != tip; moved != (c.base == "pass") {
+				t.Fatalf("a revert on the branch: %v", moved)
+			}
+		})
+	}
+}
+
 // TestCIOnlyUnsafeRevertHaltsForOwner: when CI stays deterministically red but safe revert is
 // impossible (branch drifted, base is also red, or a non-CI check fails during re-poll), the
 // queue strictly halts for owner recovery and never pushes blindly.

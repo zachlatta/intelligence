@@ -466,6 +466,9 @@ func (e *Engine) recordAutoRevert(ctx context.Context, k queueRepo, t releaseTra
 		if err := k.lock(ctx, tx); err != nil {
 			return err
 		}
+		if err := waitForPass(ctx, tx, k); err != nil {
+			return err
+		}
 		if err := lockLandLane(ctx, tx, k, t.Build.Rules.Lane); err != nil {
 			return err
 		}
@@ -517,9 +520,22 @@ func (e *Engine) recordAutoRevert(ctx context.Context, k queueRepo, t releaseTra
 	})
 }
 
+// waitForPass takes the queue's settings, as a pass that prepares releases does before it takes their
+// rows (advanceTrains). It works beside the look at a stopped release, whose NOWAIT on that row would
+// otherwise drop what the look decided: a halt, or the record of a revert that is on the branch already.
+func waitForPass(ctx context.Context, tx pgx.Tx, k queueRepo) error {
+	if _, err := readQueueSettings(ctx, tx, k); err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	return nil
+}
+
 func (e *Engine) haltStoppedTrain(ctx context.Context, k queueRepo, t releaseTrain, lease string, read map[string]trainSample, why string, now time.Time) error {
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if err := k.lock(ctx, tx); err != nil {
+			return err
+		}
+		if err := waitForPass(ctx, tx, k); err != nil {
 			return err
 		}
 		if err := lockLandLane(ctx, tx, k, t.Build.Rules.Lane); err != nil {
