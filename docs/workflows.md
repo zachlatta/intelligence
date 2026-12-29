@@ -440,8 +440,9 @@ or a run's sign-off inline in the chat:
   Enter in a panel field never submits a decision. If a sign-off has separate boxes for approval
   and reply, send or clear your reply before approving, and clear any approval note before replying.
   A proposal with filled secret fields asks you to clear them before declining.
-  You can undo an applied change other than a run. For a group, each applied bot has its own
-  Undo. Chat and Needs you show the group’s results for 24 hours in the session that decided it.
+  You can undo an applied bot or workflow change. Runs and Channels posts have no Undo.
+  For a group, each applied bot has its own Undo. Chat and Needs you show the group’s results
+  for 24 hours in the session that decided it.
 - **Panel addresses in Bots** arrive only in the stream result's
   `_meta["intelligence/review"].embedURL`. Only a signed-in browser session without an Authorization
   header can read these streams. The address lasts 24 hours and names the session by its UUID.

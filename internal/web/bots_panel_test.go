@@ -228,6 +228,28 @@ func (s *waitingCardSeeder) submitPanel(t *testing.T, path, id, action string, f
 	return rec.Body.String()
 }
 
+func TestBotsPanelChannelPostHasNoUndo(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	ts := s.Handler.(*testServer)
+	id := proposeBot(t, s.Handler, s.HostKey, "agent-1", postProposal(map[string]any{"channel": "general", "topic": "Plan", "text": "Start on Monday."}))
+	page, form := s.reviewPanel(t, "workflow-proposals", id)
+	s.submitPanel(t, "workflow-proposals", id, "approve", form, 303)
+	rec := call(t, anon(s.Handler), "GET", page+"&compact=1", "", nil, s.proofCookie(t))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Approved · posted") || strings.Contains(rec.Body.String(), `data-action="undo"`) {
+		t.Error("the original panel should show the posted message's status without Undo")
+	}
+	r := httptest.NewRequest("GET", "/api/bots/stream", nil)
+	r.AddCookie(ts.cookie)
+	if _, ok := ts.srv.signedIn(httptest.NewRecorder(), r); !ok {
+		t.Fatal("no session")
+	}
+	card, ok, err := ts.srv.reviewResult(r, s.AccountID, botStreamCard{}, "proposal", id, []byte(`{"status":"applied"}`))
+	if err != nil || !ok || card.Meta != nil {
+		t.Errorf("expected a posted message's card without an Undo address, ok=%v err=%v", ok, err)
+	}
+}
+
 func TestBotCardDecisionsAreCounted(t *testing.T) {
 	t.Parallel()
 	s := waitingCardServer(t)

@@ -202,11 +202,14 @@ describe("mcp review app", () => {
   });
 
   test("in a bot's chat it is approved with its text in view, and offers no Undo after", async () => {
-    const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=t`;
+    const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=b1.demo`;
     const show = async (row: Record<string, unknown>): Promise<void> => {
-      const h = start((sql) => sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row), ORIGIN, {}, { name: "intelligence-bot-chat", version: "1" });
+      const h = start((sql) => sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row), ORIGIN, { "intelligence/review": { compact: true } });
       await settle();
-      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: {
+        _meta: { "intelligence/review": { embedURL } },
+        structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` },
+      } });
       await settle();
     };
     const reset = async (): Promise<void> => {
@@ -225,6 +228,7 @@ describe("mcp review app", () => {
     await show(channelPost({ effective_status: "applied", decided_at: "2026-01-02T00:00:00Z" }));
     expect(text()).toContain("Approved");
     expect(document.querySelector('[data-action="undo"]')).toBeNull();
+    expect(document.querySelector("iframe")).toBeNull();
   });
 
   test("a prefill on a waiting ask shows the question and the drafted reply", async () => {

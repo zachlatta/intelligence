@@ -430,6 +430,10 @@ type embedProposalPageData struct {
 	Error             string
 }
 
+func panelCanUndo(operation string) bool {
+	return operation != "run" && operation != workflow.ChannelPost
+}
+
 func embedOperationLabel(op string) string {
 	switch op {
 	case "run":
@@ -578,7 +582,7 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 			data.State = "ready"
 			data.OperationLabel = embedOperationLabel(data.Operation)
 			data.Pending = data.Status == "pending"
-			data.CanUndo = v.sessionID != "" && data.Status == "applied" && data.Operation != "run"
+			data.CanUndo = v.sessionID != "" && data.Status == "applied" && panelCanUndo(data.Operation)
 			var decisions []string
 			switch {
 			case data.CanUndo:

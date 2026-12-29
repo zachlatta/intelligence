@@ -682,10 +682,10 @@ func (a *app) reviewResult(r *http.Request, account int64, c botStreamCard, kind
 					address = a.groupURL(r, account, id, group)
 				}
 			} else if result["status"] == "applied" {
-				var undo bool
-				if err := a.cfg.DB.QueryRow(r.Context(), "SELECT operation <> 'run' FROM workflow_proposals WHERE account_id=$1 AND id=$2", account, id).Scan(&undo); lookupFailure(err) != nil {
+				var operation string
+				if err := a.cfg.DB.QueryRow(r.Context(), "SELECT operation FROM workflow_proposals WHERE account_id=$1 AND id=$2", account, id).Scan(&operation); lookupFailure(err) != nil {
 					return botStreamCard{}, false, err
-				} else if undo {
+				} else if err == nil && panelCanUndo(operation) {
 					address = a.embedProposalURL(r, account, id)
 				}
 			}
