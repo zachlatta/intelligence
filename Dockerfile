@@ -63,9 +63,9 @@ RUN --mount=type=bind,from=modules,source=/go/pkg/mod,target=/go/pkg/mod,rw \
 # go test starts a package's tests only once every package before it on its command line is
 # built, so the slowest packages come first.
 FROM postgres:18-alpine@sha256:4239b4eefbca93fc6c8acc998198c6fdccfdf74d1c05f4aebf882998bdc01411 AS test
-# git: workflow naming tests check branch names. The browser script tests run in the web-test stage;
+# Bash and Git run the repository scripts in temporary checkouts. Browser tests run in web-test;
 # their Go callers skip here, where there is no Bun (INTELLIGENCE_NO_BUN: scripts/bun would fetch one).
-RUN apk add --no-cache git jemalloc
+RUN apk add --no-cache bash git jemalloc
 ENV PATH=/usr/local/go/bin:$PATH GOPATH=/go GOCACHE=/root/.cache/go-build GOTOOLCHAIN=local GOFLAGS=-mod=mod CGO_ENABLED=0 INTELLIGENCE_NO_BUN=1
 WORKDIR /src
 # CI passes "alpine" for the BusyBox and root cases (cmd/testshard).

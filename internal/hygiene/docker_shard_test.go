@@ -19,6 +19,12 @@ func dockerShardProblems(dockerfile, workflow string) []string {
 	}
 	check(strings.Contains(dockerfile, "\nARG TEST_SHARD=\n") && strings.Count(dockerfile, "ARG TEST_SHARD") == 1 &&
 		!strings.Contains(dockerfile, "ENV TEST_SHARD"), "the test stage does not run every test by default")
+	_, stage, _ := strings.Cut(dockerfile, " AS test\n")
+	stage, _, _ = strings.Cut(stage, "\nFROM ")
+	for _, tool := range []string{"bash", "git"} {
+		check(regexp.MustCompile(`(?m)^RUN apk add --no-cache .*\b`+tool+`\b`).MatchString(stage),
+			"the test stage needs "+tool+" for the shell script tests")
+	}
 	job := regexp.MustCompile(`(?ms)^  docker-test:\n(.*?)(?:^  \S|\z)`).FindString(workflow)
 	check(!strings.Contains(job, "matrix:") &&
 		strings.Contains(job, "\n        run: docker build --target test --build-arg TEST_SHARD=alpine --output type=cacheonly .\n"),
@@ -85,6 +91,7 @@ func TestTheTestStageRunsEveryTestOrItsShard(t *testing.T) {
 		"a shard from ENV":   {"\nARG TEST_SHARD=\n", "\nARG TEST_SHARD=\nENV TEST_SHARD=1/3\n"},
 		"whole suite twice":  {"--build-arg TEST_SHARD=alpine ", ""},
 		"Alpine matrix":      {"  docker-test:\n", "  docker-test:\n    strategy:\n      matrix: {shard: [1, 2]}\n"},
+		"no bash":            {"--no-cache bash ", "--no-cache "},
 	} {
 		d, w := strings.Replace(dockerfile, change[0], change[1], 1), strings.Replace(workflow, change[0], change[1], 1)
 		if d == dockerfile && w == workflow {

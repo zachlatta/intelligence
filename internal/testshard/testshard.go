@@ -42,12 +42,23 @@ var alpineTests = map[string][]string{
 		"TestRuntimeEnvPointsTheCLIsAtTheGateway", "TestRuntimeEnvWithoutAGatewayChangesNothing",
 		"TestRuntimeEnvRefusesBadValues", "TestRegistryLoginReadsTheTokenFromAPrivateFile",
 	},
+	// These exercise address discovery with a fake Docker CLI and real loopback listeners.
+	"internal/dbtest": {
+		"TestWithTestPostgresOneShotContainersKeepTheirAddress", "TestWithTestPostgresWarmContainerKeepsItsAddress",
+		"TestWithTestPostgresWithoutItsOwnNetwork",
+	},
+	"internal/hostclient": {"TestPublicWorktreeGetsTheHostsHooks"},
 	"internal/hygiene": {
 		"TestGofmtCheckReadsWhatGitWouldCommit", "TestGofmtCheckFailsWhenItsToolsDo",
-		"TestGofmtCheckWithoutGit", "TestGofmtCheckReadsAnyName", "TestTheTestStageRunsEveryTestOrItsShard",
+		"TestGofmtCheckWithoutGit", "TestGofmtCheckReadsAnyName", "TestSkipUnchangedSeesAnyName",
+		"TestTheTestStageRunsEveryTestOrItsShard",
 	},
 	"internal/preflight": {"TestBusyBoxRejectsEveryOptionPreflightFlags", "TestBunFetchesWithWget"},
-	"internal/runner":    {"TestAttemptAliveScriptFailsClosedOnToolFailure", "TestRunContainerAgentsFollowGatewayTokenRotation"},
+	"internal/runner": {
+		"TestAttemptAliveScriptFailsClosedOnToolFailure", "TestNewCommandIDTerminatesPriorAttemptAndRespectsPIDSafety",
+		"TestLandRebuildsConflictingBuiltFiles", "TestRunContainerAgentsFollowGatewayTokenRotation", "TestTrainGuardProbe",
+	},
+	"internal/sshaccess": {"TestWrapRunsTheCommandVerbatimUnderSh"},
 	"internal/testcapacity": {
 		"TestCapacitySharedAcrossUsers", "TestCPULimitForEachMachine", "TestWithTestCapacitySetsTheCPULimit",
 		"TestWithTestPostgresWarmTmpfsSize",
@@ -125,6 +136,8 @@ func Main(args []string) error {
 	}
 	mine := packagesFor(s, module, pkgs)
 	if args[0] == "alpine" {
+		// Show each pass and skip in the Docker build log, even on a green run.
+		goFlags = append([]string{"-v"}, goFlags...)
 		mine = slices.DeleteFunc(mine, func(pkg string) bool {
 			return alpineTests[strings.TrimPrefix(pkg, module+"/")] == nil
 		})

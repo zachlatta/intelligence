@@ -40,7 +40,9 @@ func repoScript(t *testing.T, dir, bin, shell, script string, args ...string) (s
 	}
 	cmd := exec.CommandContext(t.Context(), shell, append([]string{filepath.Join(root, script)}, args...)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "PATH="+path, "HOME="+t.TempDir(), "GIT_CONFIG_NOSYSTEM=1", "CI=", "INTELLIGENCE_NO_SKIP=0")
+	// The telemetry child of "go env" can still be writing to HOME when TempDir cleans it up.
+	cmd.Env = append(os.Environ(), "PATH="+path, "HOME="+t.TempDir(), "GIT_CONFIG_NOSYSTEM=1",
+		"TEST_TELEMETRY_DIR="+os.DevNull, "CI=", "INTELLIGENCE_NO_SKIP=0")
 	out, err := cmd.CombinedOutput()
 	return string(out), err == nil
 }

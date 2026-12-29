@@ -103,6 +103,27 @@ func TestEveryTestIsInOneShard(t *testing.T) {
 	}
 }
 
+// The static BusyBox check cannot see shell code embedded in Go. Keep a real
+// execution of each of these scripts on Alpine, including the tools they call.
+func TestAlpineRunsShellScripts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ pkg, test string }{
+		{"internal/runner", "TestNewCommandIDTerminatesPriorAttemptAndRespectsPIDSafety"},
+		{"internal/runner", "TestLandRebuildsConflictingBuiltFiles"},
+		{"internal/runner", "TestTrainGuardProbe"},
+		{"internal/hostclient", "TestPublicWorktreeGetsTheHostsHooks"},
+		{"internal/hygiene", "TestSkipUnchangedSeesAnyName"},
+		{"internal/sshaccess", "TestWrapRunsTheCommandVerbatimUnderSh"},
+		{"internal/dbtest", "TestWithTestPostgresOneShotContainersKeepTheirAddress"},
+		{"internal/dbtest", "TestWithTestPostgresWarmContainerKeepsItsAddress"},
+		{"internal/dbtest", "TestWithTestPostgresWithoutItsOwnNetwork"},
+	} {
+		if !slices.Contains(alpineTests[tc.pkg], tc.test) {
+			t.Errorf("%s/%s needs to run under BusyBox", tc.pkg, tc.test)
+		}
+	}
+}
+
 func TestParseTestsRefusesWhatItCannotRead(t *testing.T) {
 	t.Parallel()
 	got, err := parseTests("TestA\nFuzzB\nExampleC_d\nBenchmarkÉ\nTest\n")
@@ -208,7 +229,11 @@ func TestLintOnly(t *testing.T) {}
 		for _, shard := range []string{"ubuntu:1/2", "ubuntu:2/2", "alpine"} {
 			flags := []string{flag}
 			if shard == "alpine" {
-				flags = append(flags, "-tags=lint")
+				// As in docker-test, each pass or skip must be visible without an explicit -v.
+				flags = []string{"-tags=lint"}
+				if flag == "-list=." {
+					flags = append(flags, flag)
+				}
 			}
 			out, err := run(shard, "", flags...)
 			if err != nil {

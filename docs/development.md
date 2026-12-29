@@ -62,9 +62,14 @@ host tools and a non-root user. New packages and tests run here by default. The 
 Each other package goes to one Ubuntu shard by weight. Subtests stay with their parent.
 
 `alpineTests` in `internal/testshard` names the exceptions by package and test. The Alpine job runs
-those tests and the Ubuntu shards leave them out. They cover BusyBox options, shell scripts, and a
-test that switches user IDs as root. Add a test here if it needs that environment. A stale name fails
-the shard. The separate `lint` job runs the lint-tagged checks in `LINT_TESTS` once. The Docker test
+those tests and the Ubuntu shards leave them out. They cover BusyBox options, deployment scripts,
+formatting and cache keys, CPU limits, Postgres address discovery with a fake Docker CLI, and
+switching user IDs as root. They also exercise shell code embedded in Go that the static BusyBox
+check cannot read, including runner process groups, rebuilds and the SSH supervisor. When adding
+a shell path, include a representative test here if it can run in the test stage with Bash and Git
+but without a checkout's Git metadata, Docker daemon, browser or Bun. A stale name fails the shard.
+The Alpine job prints each test result so skips are visible in the Docker build log.
+The separate `lint` job runs the lint-tagged checks in `LINT_TESTS` once. The Docker test
 stage compiles with that tag too, but its CI selection contains only ordinary tests.
 
 Use `go run ./cmd/testshard ubuntu:2/4 go test -list=. ./...` or
