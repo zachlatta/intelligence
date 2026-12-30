@@ -45,13 +45,24 @@ func ownResultPath(r *run, command string) string {
 
 // readSetupChange asks r's container what sha does to the environment file (setupChange). The runner is
 // named by its path, as in a container of the commit's own: the run's PATH has no say in which one answers.
-func (m *Manager) readSetupChange(ctx context.Context, r *run, sha string, fetch bool, reviewed []string) (setupChange, error) {
+func (m *Manager) readSetupChange(ctx context.Context, r *run, sha string, fetch bool, reviewed []string, approval *LandApproval) (setupChange, error) {
 	var c setupChange
 	argv := []string{RunnerBinary, "runner", "setup-change", "--sha", sha}
 	if fetch {
 		argv = append(argv, "--fetch")
 	}
 	var vars []string
+	if approval != nil {
+		// V2 requires the original commit itself, even with a saved patch.
+		// A missing commit must stop both comparisons before checks.
+		a := *approval
+		a.Patch = nil
+		b, err := json.Marshal(a)
+		if err != nil {
+			return c, err
+		}
+		vars = append(vars, setupApprovalEnv+"="+string(b))
+	}
 	if len(reviewed) > 0 {
 		vars = append(vars, GateReviewedEnv+"="+strings.Join(reviewed, ","))
 	}
@@ -110,7 +121,7 @@ func (m *Manager) ownGate(ctx context.Context, r *run, command, sha string, revi
 	if g := readOwnResult(r, command, sha); g != nil {
 		return g, nil
 	}
-	c, err := m.readSetupChange(ctx, r, sha, false, reviewed)
+	c, err := m.readSetupChange(ctx, r, sha, false, reviewed, nil)
 	if err != nil || !c.Changed {
 		return nil, err
 	}
@@ -224,7 +235,7 @@ func (m *Manager) ownLandChecks(ctx context.Context, r *run, q LandRequest) (own
 		return l, nil
 	}
 	r.tries.supersede(attemptKindLand, q.CommandID)
-	c, err := m.readSetupChange(ctx, r, q.Sha, true, nil)
+	c, err := m.readSetupChange(ctx, r, q.Sha, true, nil, q.Approval)
 	if err != nil {
 		return l, err
 	}
@@ -237,7 +248,7 @@ func (m *Manager) ownLandChecks(ctx context.Context, r *run, q LandRequest) (own
 		return l, nil
 	}
 	signed := shown == signoffNotNeeded || shown == environmentStep(c.BaseFile, c.Fingerprint)
-	if c.untried(tried) != "" || !c.OnBase || !signed || len(c.Checks) == 0 {
+	if c.untried(tried) != "" || !c.OnBase || (q.Approval != nil && !c.ApprovalOK) || !signed || len(c.Checks) == 0 {
 		return l, nil
 	}
 	required, public := landCheckKinds(c.Checks)

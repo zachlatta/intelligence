@@ -50,7 +50,7 @@ func (m *Manager) checkEnvironmentFor(ctx context.Context, r *run, sha string) (
 	}
 	// They run beside the run's logins, so only in a setup the base branch has: a tried file that is not that
 	// one has its checks in a container of its own (environment_own.go), or none.
-	base, err := m.readSetupChange(ctx, r, sha, true, nil)
+	base, err := m.readSetupChange(ctx, r, sha, true, nil, nil)
 	if err != nil {
 		return nil, nil, err
 	}

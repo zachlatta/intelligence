@@ -1168,9 +1168,13 @@ verdicts (V1), below).
   runs it again on every outgoing range). This repository requires both checks above. Even on
   the attested tree, `preflight` scans the commits and messages for private strings, using the
   base the runner already fetched. A rebase that changes the tree also reruns `lint-go`.
-  A top-level `rebase_recheck: disjoint` lets landing skip the recheck
-  when main's new commits touch none of the change's paths (default `always`). `smoke` and the
-  top-level `deploy_` keys are for a land's deploy (Deploy verification, below). The file takes block
+  Required checks start without inherited Make flags so dry runs and ignored errors cannot
+  count as passes.
+  A top-level `rebase_recheck: disjoint` lets landing skip the recheck when main's new
+  commits touch none of the change's paths and the gate declarations match (default
+  `always`). Changes to check names, commands, timeouts or settings require a recheck.
+  `smoke` and the top-level `deploy_` keys are for a land's deploy (Deploy verification,
+  below). The file takes block
   or one-line `{…}` mappings of plain or quoted scalars and nothing else of YAML: unknown keys,
   nested values, anchors and block scalars are refused, and a bad file fails the checks. With no
   file, a repository whose `AGENTS.md` runs `make test` gets that one check (45 minutes, heavy); one
@@ -1404,9 +1408,12 @@ themselves (Approved changes and holds).
   pushes nothing. The runner reads the base branch (the run's configured base, else the repository's
   default branch) from the repository on record, rebases the commit on it in a scratch
   worktree (its own under `/work/.land/`, one land at a time per container under
-  `/work/.land/.lock`; hooks off; built files as in Approved changes and holds), runs the required
-  checks again on the rebased commit unless its tree is the attested one's (or `rebase_recheck: disjoint`
-  applies), compares it with the change the run's sign-off approved (Approved changes and holds) and runs the
+  `/work/.land/.lock`; hooks off; built files as in Approved changes and holds), then compares it with
+  the approved change. A required review stops the attempt before the landing checks and records
+  no passes. When the change needs its own environment, the runner also verifies the
+  approval against the recorded repository before starting separate checks. Each attempt
+  compares again and runs the required checks unless covered by the attestation (Declaring
+  checks, above). Before every push the runner runs the
   `public` checks on the rebased range (`INTELLIGENCE_LAND_BASE`, `INTELLIGENCE_LAND_RANGE`). What it
   decides it reads in a bare repository of its own over the checkout's objects, with its own Git
   configuration: the checkout's hooks, settings, remotes and refs belong to the run's agents. It stops by

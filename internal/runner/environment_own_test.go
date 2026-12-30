@@ -141,6 +141,25 @@ func TestACommitIsCheckedInTheSetupItBrings(t *testing.T) {
 	}
 }
 
+func TestReviewBeforeOwnLandChecks(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{"shared.txt": manyLines(nil)})
+	base := g.main(t)
+	approved := g.commit(t, map[string]string{"shared.txt": manyLines(map[int]string{1: "ours"}), EnvironmentFile: ownFile("new"), GatesFile: needsOwn("new")})
+	gitT(t, g.work, "switch", "-q", "--detach", base)
+	g.commit(t, map[string]string{"shared.txt": manyLines(map[int]string{30: "theirs"})})
+	gitT(t, g.work, "push", "-q", "origin", "HEAD:main")
+	gitT(t, g.work, "cherry-pick", approved)
+	head := gitT(t, g.work, "rev-parse", "HEAD")
+	g.passTry(t, head)
+	q := g.landRequest(7, head, head)
+	q.Approval = &LandApproval{Sha: approved, Base: base}
+	res, err := g.m.Land(t.Context(), q)
+	if err != nil || res.Outcome != LandReviewNeeded || len(g.eng.commands("checks")) != 0 {
+		t.Fatalf("land %+v: %v, checks %v", res, err, g.eng.commands("checks"))
+	}
+}
+
 // Without a passing try of exactly this commit with exactly this file nothing runs, at a gate or at a
 // land, and both say to run the try first: a file nobody tried, one whose try failed, one with a mistake,
 // the same file on a commit a rebase or an amendment made anew, and another file.
@@ -853,5 +872,28 @@ func TestAnUnlandedSetupIsNeverASavedSetup(t *testing.T) {
 	built := g.srv.built()
 	if len(built) != 2 || built[1].Commit != sha || built[1].Source != file || built[1].Result != SetupSaved {
 		t.Errorf("once landed: %+v", built)
+	}
+}
+
+func TestOwnChecksRequireOriginalApproval(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{"shared.txt": manyLines(nil)})
+	base := g.main(t)
+	approved := g.commit(t, map[string]string{"shared.txt": manyLines(map[int]string{1: "ours"}), EnvironmentFile: ownFile("new"), GatesFile: needsOwn("new")})
+	patch, err := PatchIDs(t.Context(), gateEnv(t), g.work, base, approved)
+	if err != nil || len(patch) == 0 {
+		t.Fatalf("patch: %v", err)
+	}
+	gitT(t, g.work, "switch", "-q", "--detach", base)
+	g.commit(t, map[string]string{"shared.txt": manyLines(map[int]string{30: "theirs"})})
+	gitT(t, g.work, "push", "-q", "origin", "HEAD:main")
+	gitT(t, g.work, "cherry-pick", approved)
+	head := gitT(t, g.work, "rev-parse", "HEAD")
+	g.passTry(t, head)
+	q := g.landRequest(7, head, head)
+	q.Approval = &LandApproval{Sha: strings.Repeat("1", 40), Base: base, Patch: patch}
+	res, err := g.m.Land(t.Context(), q)
+	if err != nil || res.Outcome != LandPatchChanged || res.Pushed || len(g.eng.commands("checks")) != 0 {
+		t.Fatalf("land %+v: %v, checks %v", res, err, g.eng.commands("checks"))
 	}
 }

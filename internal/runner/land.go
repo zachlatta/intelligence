@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,7 +48,7 @@ const (
 	// outcome, the branch was already at the commit, or a delivery of this land started and never
 	// recorded how it ended). Nothing retries it on its own.
 	LandUncertain = "uncertain"
-	// LandReviewNeeded: rebased, the commit is the approved change and its checks passed, but the base
+	// LandReviewNeeded: rebased, the commit is the approved change, but the base
 	// branch moved in a way that wants the review gate again (LandCheck.Verdict). Nothing was pushed.
 	LandReviewNeeded = "review_needed"
 	// LandPatchChanged: the rebased commit is not the change the sign-off approved. Nothing was pushed.
@@ -277,8 +278,12 @@ func landOnce(ctx context.Context, env, ownEnv []string, repo, own string, o Lan
 			return false, fmt.Errorf("comparing %s with the approved commit, before any push: %w", short(landed), err)
 		}
 		c.Branch, res.Check = o.Branch, &c
-		if outcome, why := c.Verdict(); outcome == LandRuleSignoff {
+		switch outcome, why := c.Verdict(); outcome {
+		case LandRuleSignoff:
 			res.Outcome, res.Detail = LandPatchChanged, why
+			return false, nil
+		case LandRuleReview:
+			res.Outcome, res.Detail = LandReviewNeeded, why
 			return false, nil
 		}
 	}
@@ -358,13 +363,6 @@ func landOnce(ctx context.Context, env, ownEnv []string, repo, own string, o Lan
 			return false, nil
 		}
 	}
-	if res.Check != nil {
-		// Last, so a review is asked for only of a commit whose checks pass.
-		if outcome, why := res.Check.Verdict(); outcome == LandRuleReview {
-			res.Outcome, res.Detail = LandReviewNeeded, why
-			return false, nil
-		}
-	}
 	if o.Offer != "" {
 		if err := writeOffer(ctx, ownEnv, own, o.Offer, base, landed, o); err != nil {
 			return false, err
@@ -414,6 +412,12 @@ func pushStatus(out, ref string) (byte, string, bool) {
 // recheckNeeded says whether landed needs the required checks again, and if not, why.
 func recheckNeeded(ctx context.Context, env []string, repo string, o LandOptions, base, landed string, cfg GatesConfig) (bool, string, error) {
 	if o.Attested == "" {
+		return true, "", nil
+	}
+	// Disjoint paths say nothing about which checks the earlier gate ran.
+	// Read both declarations as published, including their default settings.
+	prior, _, err := gatesConfigAt(ctx, env, repo, o.Attested)
+	if err != nil || !slices.Equal(prior.gateChecks(), cfg.gateChecks()) {
 		return true, "", nil
 	}
 	tree := func(c string) (string, error) { return git(ctx, env, repo, "rev-parse", c+"^{tree}") }

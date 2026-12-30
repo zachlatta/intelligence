@@ -435,7 +435,7 @@ func TestTheBaseBranchsSetupIsReadFromTheRunsRepository(t *testing.T) {
 	gitT(t, other, "commit", "-q", "-a", "-m", "another file")
 	gitT(t, g.work, "remote", "set-url", "origin", other)
 	gitT(t, g.work, "config", "url."+other+".insteadOf", "file://"+g.bare)
-	c, err := g.m.readSetupChange(t.Context(), g.m.get(startRun), gitT(t, g.work, "rev-parse", "HEAD"), true, nil)
+	c, err := g.m.readSetupChange(t.Context(), g.m.get(startRun), gitT(t, g.work, "rev-parse", "HEAD"), true, nil, nil)
 	if err != nil || c.BaseFile != EnvironmentFingerprint(file) {
 		t.Fatalf("%+v (%v)", c, err)
 	}

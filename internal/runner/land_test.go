@@ -481,3 +481,84 @@ func TestChecksSetUpTheirEnvironmentFirst(t *testing.T) {
 		t.Errorf("left %s", left)
 	}
 }
+
+func gateAt(t *testing.T, g *landRig, env []string, head string) GateResult {
+	t.Helper()
+	res, err := RunGates(t.Context(), env, g.clone, head, filepath.Join(t.TempDir(), "gate"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func TestLintMakeModes(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, "checks:\n  - {name: lint-go, run: make lint-go}\n")
+	base := g.remoteMain()
+	head := g.commit(g.clone, "require lint", map[string]string{"Makefile": "lint-go:\n\t@false\n"})
+	for _, flag := range []string{"MAKEFLAGS=n", "MAKEFLAGS=--just-print", "MFLAGS=-t", "GNUMAKEFLAGS=--ignore-errors", "MAKEFLAGS=i", EnvCheckEnvironment + `={"env":{"MAKEFLAGS":"n"}}`} {
+		t.Run(flag, func(t *testing.T) {
+			env := withEnv(g.env(), flag)
+			gate := gateAt(t, g, env, head)
+			if gate.Passed() {
+				t.Errorf("lint did not fail: %+v", gate)
+			}
+			res := g.landEnv(head, "", env, nil)
+			if res.Outcome != LandChecksFailed || res.Pushed || g.remoteMain() != base {
+				t.Fatalf("land: %+v", res)
+			}
+		})
+	}
+}
+
+func TestLandOtherChecks(t *testing.T) {
+	t.Parallel()
+	const checks = "rebase_recheck: disjoint\nchecks:\n  - {name: eslint, run: 'true', required: true}\n  - {name: suite, run: 'test -f README.md'}\n"
+	for _, tc := range []struct {
+		name, replacement string
+	}{
+		{"same tree", ""}, {"optional", ""}, {"disjoint", ""},
+		{"renamed", "name: analysis"}, {"timeout", "name: eslint, timeout: 1m"},
+		{"settings", "name: eslint, heavy: true"}, {"command", "name: eslint, run: 'exit 0'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gates := checks
+			if tc.name == "optional" {
+				gates = strings.Replace(gates, "required: true", "required: false", 1)
+			}
+			p := newPushRig(t, gates)
+			head := p.g.commit(p.clone, "change", map[string]string{"notes": "text"})
+			if tc.name == "disjoint" {
+				p.g.moveMain("other", map[string]string{"other": "other"})
+			} else if tc.replacement != "" {
+				old := "name: eslint"
+				if tc.name == "command" {
+					old += ", run: 'true'"
+				}
+				p.g.moveMain("checks", map[string]string{GatesFile: strings.Replace(gates, old, tc.replacement, 1)})
+			}
+			q := p.req(head)
+			q.Attested = head
+			res := p.land(t, q)
+			if !res.Pushed || res.Rechecked != (tc.replacement != "") || (tc.replacement == "" && len(res.Checks) != 0) {
+				t.Fatalf("land: %+v", res)
+			}
+		})
+	}
+}
+
+func TestLandChangedChecksOnDisjointBase(t *testing.T) {
+	t.Parallel()
+	const disjoint = "rebase_recheck: disjoint\n"
+	g := newLandRig(t, disjoint+landGates)
+	head := g.commit(g.clone, "add text", map[string]string{"notes": "text\n"})
+	if !gateAt(t, g, g.env(), head).Passed() {
+		t.Fatal("original checks failed")
+	}
+	base := g.moveMain("change checks", map[string]string{GatesFile: disjoint + strings.Replace(landGates, "readme, run: test -f README.md", "analysis, run: go vet ./...", 1)})
+	res := g.land(head, head, nil)
+	if res.Outcome != LandChecksFailed || checkResults(res) != "analysis:fail" || res.Pushed || g.remoteMain() != base {
+		t.Fatalf("land: %+v", res)
+	}
+}

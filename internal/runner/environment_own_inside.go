@@ -41,9 +41,12 @@ const (
 	ownLand = "land" // a land's: the required checks, then the public ones
 )
 
+const setupApprovalEnv = "INTELLIGENCE_SETUP_APPROVAL"
+
 // setupChange is what a commit does to the environment file, against where it left the base branch.
 type setupChange struct {
-	Commit string `json:"commit"`
+	Commit     string `json:"commit"`
+	ApprovalOK bool   `json:"approvalOK,omitempty"`
 	// BaseFile names the file as the base branch has it now (environmentVersion.id); "" when there is no
 	// telling, for a commit without the file.
 	BaseFile string `json:"baseFile,omitempty"`
@@ -192,6 +195,37 @@ func mainSetupChange(ctx context.Context, c *Config, sha string, fetch bool, rev
 	}
 	res, err := readSetupChange(ctx, c.gitEnv(), dir, ref, sha, reviewed)
 	if err == nil && fetch {
+		// The host can start a separate container before runner land.
+		// Compare the approval first, against the same base it will check.
+		if raw := envOf(c.environ(), setupApprovalEnv); raw != "" && res.Changed && res.OnBase {
+			var a LandApproval
+			if err := json.Unmarshal([]byte(raw), &a); err != nil {
+				return res, err
+			}
+			branch, err := recordedBranch(ctx, c)
+			if err != nil {
+				return res, err
+			}
+			url, _, err := CloneURL(c.Repo)
+			if err != nil {
+				return res, err
+			}
+			own, env, cleanup, err := ownRepo(ctx, c.gitEnv(), dir, url, c.Work)
+			if err != nil {
+				return res, err
+			}
+			defer cleanup()
+			base, err := fetchBase(ctx, c.gitEnv(), env, dir, own, branch)
+			if err != nil || base != res.Base {
+				return res, err
+			}
+			check, err := CheckLand(ctx, attributesOf(env, base), own, a.v2Query(sha, base))
+			if err != nil {
+				return res, err
+			}
+			outcome, _ := check.Verdict()
+			res.ApprovalOK = outcome == LandRuleLand
+		}
 		if res.BaseFile, err = c.baseEnvironment(ctx); err != nil {
 			err = fmt.Errorf("reading %s on the base branch: %w", EnvironmentFile, err)
 		}

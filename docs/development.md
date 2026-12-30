@@ -6,10 +6,12 @@
 ## Develop
 
 The tests a change needs are the steps of the Factory Task: the builder's own tests, and one full run
-in the last review when `main` moved. No push, landing or deploy asks for another. Every land runs
+in the last review when `main` moved. No push, landing or deploy asks for another. Before each V2 push the runner runs
 `scripts/preflight -fetch=false` against the base the runner fetched. A private string anywhere in
 the outgoing commits stops the push. The gate also requires `make lint-go`. A normal V2 land reuses
-that pass on the same tree and reruns lint if the rebase changes the tree.
+that pass on the same tree and reruns lint if the rebase changes the tree. The land service
+decides whether overlap requires [another review](workflows.md#approved-changes-and-holds)
+before starting checks, including checks in a separate environment.
 
 1. `make preflight` checks outgoing changes and gofmt, and runs `lint-tests` (the checks of the whole repository,
    which the tests of the changed packages leave out) and `lint-go` (golangci-lint and nilaway). Run it

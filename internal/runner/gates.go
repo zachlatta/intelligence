@@ -540,6 +540,13 @@ func runLoggedCheck(ctx context.Context, env []string, dir string, c GateCheck, 
 		o.Result, o.ExitCode, o.Output = GateError, -1, err.Error()
 		return o
 	}
+	// A parent make or the check environment can put nested invocations
+	// in print-only, touch or ignore-errors mode.
+	if c.Required {
+		for _, k := range []string{"MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEOVERRIDES"} {
+			env = withoutEnv(env, k)
+		}
+	}
 	cctx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "sh", "-c", c.Run)

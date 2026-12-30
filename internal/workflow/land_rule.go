@@ -358,7 +358,7 @@ func (e *Engine) landCompared(ctx context.Context, tx pgx.Tx, r run, c runner.La
 	}
 	switch outcome {
 	case runner.LandRuleReview:
-		return true, e.sendInput(ctx, tx, r, "message", "The review runs again before the land", fmt.Sprintf("The land service rebased this run's commit and its checks passed, but it pushed nothing yet.\n\n"+
+		return true, e.sendInput(ctx, tx, r, "message", "The review runs again before the land", fmt.Sprintf("The land service rebased this run's commit and stopped for review before pushing. The required checks must pass before it can land.\n\n"+
 			"First rebase the checkout, changing nothing else: git fetch origin, then git rebase origin/%s.\n\n%s", c.Branch, e.reviewAgainText(r, *a, why, "HEAD", c.Base)), nil)
 	case runner.LandRuleSignoff:
 		_, err := e.backToSignoff(withServiceMove(ctx), tx, r, *a, why, "Back to the sign-off")
