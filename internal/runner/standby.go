@@ -266,19 +266,19 @@ func (m *Manager) buildStandby(s *standby) error {
 // Docker labels are immutable. A host-only receipt moves with the bind
 // mounts so the ordinary removal and retry paths can find the physical
 // container even after losing run.json or restarting the host client.
-func readStandby(dir, runID string) (string, error) {
+func readStandby(dir string) (owner, physical string, err error) {
 	data, err := os.ReadFile(filepath.Join(dir, standbyReceipt))
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+		return "", "", nil
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	owner, id, ok := strings.Cut(string(data), " ")
-	if !ok || owner != runID || !runIDRE.MatchString(id) || id == runID {
-		return "", errors.New("invalid standby receipt")
+	owner, physical, ok := strings.Cut(string(data), " ")
+	if !ok || !runIDRE.MatchString(owner) || !runIDRE.MatchString(physical) || physical == owner {
+		return "", "", errors.New("invalid standby receipt")
 	}
-	return id, nil
+	return owner, physical, nil
 }
 
 func (m *Manager) removePhysical(ctx context.Context, id string) error {
@@ -293,9 +293,12 @@ func (m *Manager) removeRun(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	physical, err := readStandby(dir, id)
+	owner, physical, err := readStandby(dir)
 	if err != nil {
 		return err
+	}
+	if owner != "" && owner != id {
+		return errors.New("misplaced standby receipt")
 	}
 	receipt := physical != ""
 	if r, err := m.load(id); err == nil && r.st.StandbyID != "" {
@@ -320,21 +323,13 @@ func (m *Manager) removeRun(ctx context.Context, id string) error {
 // The host may die between moving the directories and saving run.json.
 // Nothing has been sent and no gateway token was issued at that point.
 func (m *Manager) reapUnrecorded(ctx context.Context, dir string) error {
-	data, err := os.ReadFile(filepath.Join(dir, standbyReceipt))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	id, physical, err := readStandby(dir)
+	if err != nil || id == "" {
 		return err
 	}
-	id, _, _ := strings.Cut(string(data), " ")
 	want, err := m.runDir(id)
-	if err != nil || dir != want || !runIDRE.MatchString(id) {
+	if err != nil || dir != want {
 		return errors.New("misplaced standby receipt")
-	}
-	physical, err := readStandby(dir, id)
-	if err != nil {
-		return err
 	}
 	if err := m.removePhysical(ctx, physical); err != nil {
 		return err
@@ -354,7 +349,27 @@ func (m *Manager) discardStandby(ctx context.Context, id string) error {
 	if err := m.cfg.Network.Remove(ctx, id); err != nil {
 		return err
 	}
-	return os.RemoveAll(m.standbyDir(id))
+	// The host may have stopped mid-switch, before the directory moved.
+	// A cold fallback with its own directory now owns the turn network.
+	dir := m.standbyDir(id)
+	owner, physical, err := readStandby(dir)
+	if err != nil {
+		return err
+	}
+	if owner != "" {
+		turn, err := m.runDir(owner)
+		if err != nil || physical != id {
+			return errors.New("misplaced standby receipt")
+		}
+		if _, err := os.Lstat(turn); errors.Is(err, os.ErrNotExist) {
+			if err := m.cfg.Network.Remove(ctx, owner); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+	return os.RemoveAll(dir)
 }
 
 func (m *Manager) takeStandby(ctx context.Context, spec CreateSpec, dir, name string) string {
@@ -421,6 +436,10 @@ func (m *Manager) bindStandby(ctx context.Context, d Docker, id string, spec Cre
 	if err := checkStandby(from, id); err != nil {
 		return err
 	}
+	// Record both networks before creating the second one.
+	if err := writeFileAtomic(filepath.Join(from, standbyReceipt), []byte(spec.RunID+" "+id), 0600); err != nil {
+		return err
+	}
 	if _, err := m.cfg.Network.Create(ctx, spec.RunID, m.cfg.Policy); err != nil {
 		return err
 	}
@@ -449,9 +468,6 @@ func (m *Manager) bindStandby(ctx context.Context, d Docker, id string, spec Cre
 	defer c.Close()
 	if agents, err := c.AgentsWithArchived(ctx); err != nil || len(agents) != 0 {
 		return errors.New("idle daemon unavailable or already used")
-	}
-	if err := os.WriteFile(filepath.Join(from, standbyReceipt), []byte(spec.RunID+" "+id), 0600); err != nil {
-		return err
 	}
 	data := spec.BotID + " " + spec.RunID + " " + spec.Branch + "\n"
 	if err := writeFileAtomic(filepath.Join(ioDir, standbyBinding), []byte(data), 0600); err != nil {

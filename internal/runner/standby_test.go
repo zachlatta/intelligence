@@ -264,12 +264,19 @@ func TestStandbyScopeAndIdentity(t *testing.T) {
 			t.Fatal("ineligible container warmed")
 		}
 	}
-	dir := t.TempDir()
+	m := &Manager{cfg: HostConfig{StateDir: t.TempDir(), Engine: &standbyCleanup{}}}
+	dir, err := m.runDir(botTurnRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	for _, data := range []string{"", botTurnRun + " ../bad", otherTurn + " " + botOfTurn, botTurnRun + " " + botTurnRun} {
 		if err := os.WriteFile(filepath.Join(dir, standbyReceipt), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readStandby(dir, botTurnRun); err == nil {
+		if err := m.removeRun(t.Context(), botTurnRun); err == nil {
 			t.Fatal("accepted corrupt or stale receipt")
 		}
 	}

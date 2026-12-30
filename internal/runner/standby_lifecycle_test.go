@@ -120,6 +120,45 @@ func (h *standbyHost) empty(t *testing.T) {
 	}
 }
 
+// Simulate a host restart after the turn network was created, before the
+// standby directory moved. A cold fallback may already own that network.
+func TestStandbyInterruptedNetworkSwitch(t *testing.T) {
+	for _, mode := range []string{"interrupted", "cold fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newStandbyHost(t)
+			m := h.m
+			defer m.Close()
+			ioDir := filepath.Join(m.standbyDir(otherTurn), "io")
+			if err := os.MkdirAll(ioDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			c := Config{IO: ioDir, RunID: otherTurn}
+			c.report(Status{Phase: phaseStandby})
+			h.containers[otherTurn], h.networks[otherTurn] = true, true
+			dir, err := m.runDir(botTurnRun)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := Docker{Command: filepath.Join(t.TempDir(), "missing")}
+			if err := m.bindStandby(t.Context(), d, otherTurn, CreateSpec{RunID: botTurnRun}, dir, "example"); err == nil || !h.networks[botTurnRun] {
+				t.Fatalf("did not interrupt the network switch: %v", err)
+			}
+			cold := mode == "cold fallback"
+			if cold {
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Resume(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if h.containers[otherTurn] || h.networks[otherTurn] || h.networks[botTurnRun] != cold {
+				t.Fatalf("after restart: containers %v, networks %v", h.containers, h.networks)
+			}
+		})
+	}
+}
+
 func TestStandbyEviction(t *testing.T) {
 	for _, mode := range []string{"expiry", "low memory", "pressure", "shutdown"} {
 		t.Run(mode, func(t *testing.T) {

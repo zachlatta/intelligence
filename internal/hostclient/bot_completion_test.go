@@ -24,9 +24,9 @@ func TestContainerCompletion(t *testing.T) {
 			}
 			id := res.AgentID
 			deadline := time.Now().Add(time.Second)
-			for len(f.d.Requests("fetch_agents_request")) == 0 {
+			for len(f.d.Requests("fetch_agents_request")) == 0 || len(f.d.Requests("fetch_agent_request")) == 0 {
 				if time.Now().After(deadline) {
-					t.Fatal("never subscribed to turn updates")
+					t.Fatal("never subscribed and inspected the running agent")
 				}
 				time.Sleep(time.Millisecond)
 			}
@@ -57,8 +57,14 @@ func TestContainerCompletion(t *testing.T) {
 				f.d.Write(id, paseotest.Message("assistant_message", answer))
 				f.d.MoveAgent(id, "idle")
 			}
-			for range 3 {
-				f.d.MoveAgent(id, "idle")
+			// Repeat the same snapshot. MoveAgent advances updatedAt, which
+			// correctly starts another quiet interval if a poll intervenes.
+			for _, a := range f.d.Agents() {
+				if a["id"] == id {
+					for range 3 {
+						f.d.Push("agent_update", map[string]any{"kind": "upsert", "agent": a})
+					}
+				}
 			}
 			select {
 			case got := <-f.finished:
