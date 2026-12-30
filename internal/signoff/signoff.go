@@ -171,17 +171,89 @@ func anyPrefix(base string, prefixes ...string) bool {
 	return false
 }
 
-// sensitiveWord matches auth, session and crypto code by a path segment or file name.
-var sensitiveWord = regexp.MustCompile(`(^|[^a-z])(auth|oauth|session|crypto|jwt|password|passwd|credential|secret|login|permission|rbac|acl|tls|cert|signing)`)
+// sensitiveWord matches standalone auth, crypto, secret, and access-control words on path
+// boundaries (preventing substring false positives such as author, certain, or aclocal, and
+// keeping generic agent/provider login and session names separate).
+var sensitiveWord = regexp.MustCompile(`(^|[^a-z])(` +
+	`auth|authn|authz|authenticate|authentication|authorize|authorization|authenticator|` +
+	`oauth|oidc|saml|sso|jwt|jwk|jwks|` +
+	`password|passwd|signin|sign_in|sign-in|signup|sign_up|sign-up|` +
+	`credential|credentials|creds|secret|secrets|` +
+	`permission|permissions|rbac|acl|acls|csrf|xsrf|` +
+	`crypto|crypt|cipher|hmac|kms|tls|mtls|ssl|` +
+	`cert|certs|certificate|certificates|` +
+	`signing|signer|signature|signatures|vault|keychain|keystore` +
+	`)($|[^a-z])`)
+
+// compoundSecurityWord matches concatenated Go-style security package or file names that carry
+// no word separator before auth/secret/credential/creds (for example gatewayauth, secretbox,
+// secretbroker, devboxsecrets, gitcredential, runcreds, sshaccess, pdwtokens).
+var compoundSecurityWord = regexp.MustCompile(`(^|[^a-z])(` +
+	`[a-z]+auth|` +
+	`[a-z]+secrets?|secret(box|broker|cli|file|key|store|vault)s?|` +
+	`[a-z]+credentials?|[a-z]+creds|` +
+	`sshaccess|pdwtokens` +
+	`)($|[^a-z])`)
+
+// authSessionStem matches basenames (sans extension and test/spec suffix) that represent user or
+// HTTP authentication sessions or login handlers, excluding agent/bot/devbox/provider session and
+// login-alert files such as bot_sessions.go, container_sessions.go, logins.ts, or devbox_logins.go.
+var authSessionStem = regexp.MustCompile(`^(` +
+	`sessions?|login|` +
+	`(user|http|web|browser|cookie|embed|account|pdw)[._-]sessions?|` +
+	`sessions?[._-](store|cookie|middleware|token|manager|handler|key)|` +
+	`(user|web|browser|account)[._-]login|` +
+	`login[._-](handler|controller|middleware|service|form|page|route|flow)` +
+	`)$`)
+
+func isDocOrChangelog(segs []string, base string) bool {
+	switch path.Ext(base) {
+	case ".md", ".rst", ".adoc":
+		return true
+	}
+	dirs := segs[:len(segs)-1]
+	for i := 0; i+1 < len(dirs); i++ {
+		if dirs[i] == "whatsnew" && (dirs[i+1] == "entries" || dirs[i+1] == "media") {
+			return true
+		}
+	}
+	return false
+}
+
+// fileStem strips the trailing extension and optional test/spec/type suffix from a lowercased
+// basename so session.go, session_test.go, session.test.ts, and session.spec.js all yield "session".
+func fileStem(base string) string {
+	s := strings.TrimSuffix(base, path.Ext(base))
+	for _, suf := range []string{".test", ".spec", "_test", "-test", "_spec", "-spec", ".d"} {
+		if trimmed, ok := strings.CutSuffix(s, suf); ok {
+			return trimmed
+		}
+	}
+	return s
+}
+
+func isAuthPath(p string, segs []string, base string) bool {
+	if isDocOrChangelog(segs, base) {
+		return false
+	}
+	dirs := segs[:len(segs)-1]
+	if anySeg(dirs, "accounts", "auth", "authn", "authz", "crypto", "secrets", "credentials", "security", "session", "sessions") {
+		return true
+	}
+	stem := fileStem(base)
+	// Gateway login loading unseals broker OAuth access tokens (unlike web login alert UI or quota ranking).
+	if stem == "logins" && anySeg(dirs, "gateway") {
+		return true
+	}
+	return sensitiveWord.MatchString(p) || compoundSecurityWord.MatchString(p) || authSessionStem.MatchString(stem)
+}
 
 var pathRules = []pathRule{
 	{"migration", func(p string, segs []string, base string) bool {
 		return anySeg(segs[:len(segs)-1], "migrations", "migration", "migrate", "alembic") ||
 			path.Ext(base) == ".sql" || base == "schema.rb" || base == "structure.sql"
 	}},
-	{"auth", func(p string, _ []string, _ string) bool {
-		return sensitiveWord.MatchString(strings.ToLower(p))
-	}},
+	{"auth", isAuthPath},
 	{"deploy", func(p string, segs []string, base string) bool {
 		return anyPrefix(base, "dockerfile", "docker-compose", "compose.y", "procfile", "fly.toml", "nixpacks", "railway.", "render.yaml",
 			"vercel.json", "netlify.toml", ".env", "coolify") || strings.HasSuffix(base, ".dockerfile") ||

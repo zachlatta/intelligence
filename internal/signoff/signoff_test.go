@@ -71,6 +71,131 @@ func TestPathRules(t *testing.T) {
 	}
 }
 
+// PathRules avoids false positives on non-auth files containing generic substrings like
+// login, session, author, or cert while strictly retaining human sign-off for auth, crypto,
+// secrets, external side effects, migrations, .intelligence, and visibility files.
+func TestPathRulesTightenedAuthAndRetention(t *testing.T) {
+	t.Parallel()
+	lowRisk := []string{
+		// Non-auth agent/bot/devbox/container/worker session paths
+		"internal/bot/container_sessions.go",
+		"internal/bot/onetime_sessions.go",
+		"internal/bot/session_continuity_test.go",
+		"internal/devbox/sessionupload.go",
+		"internal/devbox/sessionrelay.go",
+		"internal/hostclient/sessioncollect.go",
+		"internal/runner/bot_sessions.go",
+		"internal/runner/box_sessions.go",
+		"internal/web/run_agent_sessions.go",
+		"internal/web/devbox_sessions.go",
+		"internal/web/archived_worker_sessions_test.go",
+		"internal/web/gemini_native_sessions_test.go",
+		"internal/web/browsertest/testdata/bot_panel_session_browser.py",
+		// Non-auth provider login alerts, recovery, placement, and quota files
+		"internal/web/logins.go",
+		"internal/web/ts/logins.ts",
+		"internal/web/ts/logins.test.ts",
+		"internal/web/login_recovery_test.go",
+		"internal/workflow/devbox_logins.go",
+		"internal/fleet/login_alerts_hosts_test.go",
+		"internal/subbroker/login_quota.go",
+		"internal/db/antigravity_named_login_test.go",
+		"internal/devbox/session.upload.ts",
+		"INTERNAL/WEB/LOGINS.GO",
+		// Substring prefix collisions on non-security words
+		"internal/git/author.go",
+		"docs/authors.md",
+		"internal/check/certainty.go",
+		"build/aclocal.m4",
+		// Documentation and What's New metadata
+		"docs/auth-overview.md",
+		"docs/login-recovery.md",
+		"internal/whatsnew/entries/plans-and-logins.json",
+	}
+	for _, p := range lowRisk {
+		if got := PathRules(files(p)); len(got) != 0 {
+			t.Errorf("%s: false positive rules %v, want none", p, got)
+		}
+	}
+
+	highRisk := []struct {
+		path string
+		rule string
+	}{
+		// Auth, HTTP/browser sessions, user sign-in, access control
+		{"internal/auth/session.go", "auth"},
+		{"Internal/Auth/Session.go", "auth"},
+		{"internal/web/auth.go", "auth"},
+		{"internal/web/session.go", "auth"},
+		{"internal/web/session_test.go", "auth"},
+		{"internal/web/session.test.ts", "auth"},
+		{"internal/web/session_store.go", "auth"},
+		{"internal/web/session.middleware.ts", "auth"},
+		{"internal/web/cookie_session.go", "auth"},
+		{"internal/web/ts/lib/pdw_session.ts", "auth"},
+		{"internal/web/ts/pdw_session.test.ts", "auth"},
+		{"pkg/session/store.go", "auth"},
+		{"internal/web/login.go", "auth"},
+		{"internal/web/login_handler.go", "auth"},
+		{"internal/web/login.handler.ts", "auth"},
+		{"internal/gateway/logins.go", "auth"},
+		{"internal/gateway/logins_test.go", "auth"},
+		{"internal/accounts/sign_in.go", "auth"},
+		{"internal/accounts/password.go", "auth"},
+		{"internal/accounts/mcp.go", "auth"},
+		{"internal/accounts/sql_tokens.go", "auth"},
+		{"internal/gatewayauth/gatewayauth.go", "auth"},
+		{"internal/rbac/policy.go", "auth"},
+		{"internal/web/acl.go", "auth"},
+		{"internal/paseo/permissions.go", "auth"},
+		{"internal/sshaccess/sshaccess.go", "auth"},
+		{"internal/whatsnew/auth.go", "auth"},
+		// Crypto, TLS, certificates, signing, JWT
+		{"internal/crypto/seal.go", "auth"},
+		{"internal/tls/config.go", "auth"},
+		{"internal/net/mtls.go", "auth"},
+		{"internal/pki/certs.go", "auth"},
+		{"internal/token/signing.go", "auth"},
+		{"internal/jwt/verify.go", "auth"},
+		// Secrets & credentials (including .txt files)
+		{"internal/secretbox/secretbox.go", "auth"},
+		{"internal/secretbroker/broker.go", "auth"},
+		{"internal/devboxsecrets/devboxsecrets.go", "auth"},
+		{"internal/gitcredential/gitcredential.go", "auth"},
+		{"internal/runcreds/token.go", "auth"},
+		{"internal/pdwtokens/pdwtokens.go", "auth"},
+		{"internal/web/credentials.go", "auth"},
+		{"internal/web/ts/lib/proxysecrets.ts", "auth"},
+		{"internal/vault/client.go", "auth"},
+		{"config/secrets.txt", "auth"},
+		// External side effects (deploy, CI, dependencies, agent instructions)
+		{"deploy/runtime/registry-login", "deploy"},
+		{"deploy/secret-broker/README.md", "deploy"},
+		{".env.production", "deploy"},
+		{".github/workflows/release.yml", "ci"},
+		{"go.mod", "dependency"},
+		{"AGENTS.md", "agents"},
+		// Migrations
+		{"internal/db/migrations/20261230T0000_drop_legacy.sql", "migration"},
+		// .intelligence & visibility
+		{".intelligence/environment.yaml", "visibility"},
+		{".intelligence/gates.yaml", "visibility"},
+		{"SECURITY.md", "visibility"},
+		{"internal/hygiene/hygiene_test.go", "visibility"},
+	}
+	for _, tc := range highRisk {
+		got := PathRules(files(tc.path))
+		if len(got) != 1 || !strings.HasPrefix(got[0], tc.rule+": ") || !strings.Contains(got[0], tc.path) {
+			t.Errorf("%s: rules %v, want one %q", tc.path, got, tc.rule)
+		}
+	}
+	// Renaming out of an auth path still triggers auth via OldPath.
+	renamed := &Diff{Files: []File{{Path: "internal/bot/container_sessions.go", OldPath: "internal/accounts/sign_in.go", Status: "R"}}}
+	if got := PathRules(renamed); len(got) != 1 || !strings.HasPrefix(got[0], "auth: ") {
+		t.Errorf("renamed auth file: %v", got)
+	}
+}
+
 // The content classifier reads what was added, independently of the path rules.
 func TestContentClassifier(t *testing.T) {
 	t.Parallel()
