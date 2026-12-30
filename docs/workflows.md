@@ -3726,14 +3726,17 @@ was at its land step before goes the same way.
 - **The evidence is the ordinary landing's.** A V1 run is handed over only when its own land check says that
   it lands on the sign-off it has. Its gates count as they do there: the run got past them, by `next` or
   `skip`, at whatever commit. A V2 run's reviews and sign-off count for a commit that the signed one is a clean
-  rebase of (`landAttested`). The release compares the change again on the branch as it is then. Where that
+  rebase of (`landAttested`), and a release holds it to the paths that an automatic risk review read, as the
+  land service does (`reviewForLand`). A person or an agent approves a V1 run's sign-off, so it has no such
+  review. The release compares the change again on the branch as it is then. Where that
   rule has the review run again, the change stays out of a container release (`review_needed`), and `land` says how
   the review runs. A V1 change then goes back in the queue, and a V2 one lands through the land service.
 - **One try for a fault of its own.** A conflict, a failed check, commits that are not the signed ones or
   a refused migration end the handover, with the reason and the end of what the check said, and the run is
   told. The others go on. A branch that moved or a computer that went away costs a change nothing. What gives no
   verdict (a check that fails on the base branch too, a release that could not start, a lane that stays busy)
-  is tried three times. Then the change goes back to its run, whose next `land` goes the ordinary way.
+  is tried three times. A V2 change whose required checks run again is only waited for: the release ends, no try
+  is counted, and the others go on without it. Then the change goes back to its run, whose next `land` goes the ordinary way.
 - **Direct landings.** `repo_land_requests.direct_why` says why a landing did not go through the queue: a
   change of `.intelligence/environment.yaml` or `.github/workflows/`; a change that its bot or the owner took out
   of the queue, with their reason; a queue that is off, stopped, or has no computer to release from; commits that

@@ -1,6 +1,9 @@
 package runner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -145,5 +148,37 @@ func TestTrainPrepareRenamesAnOvertakenMigration(t *testing.T) {
 	got := trainItemOf(t, out, it)
 	if out.Outcome != TrainOutcomeReady || len(got.Migrations) != 1 || got.Migrations[0].From != "20260102T0000_late.sql" || got.Migrations[0].To <= "20260103T0000_newer.sql" {
 		t.Fatalf("%+v", out)
+	}
+}
+
+// The plan holds a change to the paths that its automatic review read: a change with another path stays out, and
+// the one beside it goes on. The commits that a land uploads later, from a worktree it rebased, are the same range.
+func TestTrainPrepareReviewedPaths(t *testing.T) {
+	t.Parallel()
+	repo := newTrainTestRepo(t, defaultContainerTrainRules(), "mode land\n", "", nil)
+	bundles := filepath.Join(t.TempDir(), "bundles")
+	part, _ := repo.makeItem(1, 101, "two files", map[string]string{"a.txt": "one\n", "b.txt": "two\n"}, bundles)
+	other, _ := repo.makeItem(2, 102, "another", map[string]string{"c.txt": "three\n"}, bundles)
+	part.ReviewDigest = TrainDigest([]string{"a.txt"})
+	out := repo.prepare(bundles, part, other)
+	if got := trainItemOf(t, out, part); got.Status != PlanEdited || !strings.Contains(got.Why, "must cover all committed paths") || trainItemOf(t, out, other).Status != "applied" {
+		t.Fatalf("a path that the review did not read: %+v", out)
+	}
+
+	part.ReviewDigest = TrainDigest([]string{"a.txt", "b.txt"})
+	repo.advanceMain("moved", map[string]string{"d.txt": "four\n"})
+	gitT(t, repo.work, "checkout", "-q", "-B", "rebased", part.HeadSHA)
+	gitT(t, repo.work, "rebase", "-q", "origin/main")
+	raw, err := SignedBundle(t.Context(), queueIdentity(os.Environ()), repo.work, part.BaseSHA, part.HeadSHA, MaxChangeBundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	part.BundleID, part.BundleBytes, part.BundleSHA = "bundle-late", int64(len(raw)), hex.EncodeToString(sum[:])
+	if err := os.WriteFile(filepath.Join(bundles, trainBundleFile(part.BundleID)), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out = repo.prepare(bundles, part, other); trainItemOf(t, out, part).Status != "applied" {
+		t.Fatalf("the signed commits, uploaded at the land: %+v", out)
 	}
 }
