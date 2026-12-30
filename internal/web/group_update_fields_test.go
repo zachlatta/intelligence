@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/schedule"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -91,7 +92,17 @@ func TestProposalChangesShowEveryFieldOfAWorkflow(t *testing.T) {
 			TreeSource: &workflow.ProjectTreeSource{Directory: "/w/app", Path: "tree.md"}, ModelGroup: "g", Provider: "p", Model: "m", Thinking: "t", ServiceTier: "s", Instructions: "i"},
 		Orchestrator: workflow.Orchestrator{ModelGroup: "g", Provider: "p", Model: "m", Thinking: "t", ServiceTier: "s", Instructions: "i"},
 		Steps:        []workflow.Step{fullStep()},
-		Runtime:      "v2", Signoff: "always", PDW: "read", Secrets: []string{"acme/KEY"},
+		Runtime:      "v2", Driver: workflow.DriverDirect,
+		Direct: &workflow.DirectCodingConfig{
+			Builder:            &workflow.DirectModelConfig{ModelGroup: "g", Provider: "p", Model: "m", Thinking: "t", ServiceTier: "s"},
+			Reviewer:           &workflow.DirectModelConfig{ModelGroup: "g", Provider: "p", Model: "m", Thinking: "t", ServiceTier: "s"},
+			MaxCheckRetries:    2,
+			MaxReviewSendBacks: 1,
+			BuildTokenCap:      10_000_000,
+			ReviewTokenCap:     5_000_000,
+			Checks:             []runner.GateCheck{{Name: "test-unit", Run: "make test-unit", Required: true, Heavy: false, Timeout: time.Minute}},
+		},
+		Signoff: "always", PDW: "read", Secrets: []string{"acme/KEY"},
 		Resources: &workflow.ContainerResources{CPUs: 2, MemoryMB: 1024, DiskGB: 5},
 	}}
 	eachFieldChanged(t, base, func(path string, changed workflow.WorkflowState) {

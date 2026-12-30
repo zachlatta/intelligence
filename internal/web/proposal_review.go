@@ -71,6 +71,8 @@ func proposalChanges(a, b *workflow.WorkflowState) []proposalChange {
 		return v
 	}
 	add("Runtime", unset(x.Runtime), unset(y.Runtime))
+	add("Driver", unset(x.Driver), unset(y.Driver))
+	add("Direct coding config", prettyProposal(x.Direct), prettyProposal(y.Direct))
 	add("Sign-off policy", unset(x.Signoff), unset(y.Signoff))
 	add("PDW access", unset(x.PDW), unset(y.PDW))
 	add("Secrets", strings.Join(x.Secrets, "\n"), strings.Join(y.Secrets, "\n"))

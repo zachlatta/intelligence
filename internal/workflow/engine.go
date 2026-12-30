@@ -1404,7 +1404,14 @@ func checkWorkflowProviders(ctx context.Context, tx pgx.Tx, d Definition, needFi
 		return err
 	}
 	var providers []string // a model group offers no disabled provider
-	if GroupRef(d.Orchestrator.ModelGroup) == "" {
+	if d.IsDirect() {
+		if b := d.directBuilderModel(); GroupRef(b.ModelGroup) == "" {
+			providers = append(providers, b.Provider)
+		}
+		if rv := d.directReviewerModel(); GroupRef(rv.ModelGroup) == "" {
+			providers = append(providers, rv.Provider)
+		}
+	} else if GroupRef(d.Orchestrator.ModelGroup) == "" {
 		providers = append(providers, d.Orchestrator.Provider)
 	}
 	if d.Project.Mode == ProjectMatch && needFinder && GroupRef(d.Project.ModelGroup) == "" {
@@ -1747,12 +1754,26 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	if c.Kind == hostclient.RunContainerVerifyKind {
 		return e.verifyCommandUpdated(ctx, c, res) // verify.go
 	}
+	if c.Kind == hostclient.RunContainerDirectTurnKind {
+		return e.directTurnCommandUpdated(ctx, c, res) // direct_coding.go
+	}
+	if c.Kind == hostclient.RunContainerDirectCheckKind {
+		return e.directCheckCommandUpdated(ctx, c, res) // direct_coding.go
+	}
+	if c.Kind == hostclient.RunContainerMergePushKind {
+		return e.directMergePushCommandUpdated(ctx, c, res) // direct_coding.go
+	}
 	if c.Kind == hostclient.RunContainerCheckpointKind {
 		if err := e.recordEnvironmentChange(ctx, c, res); err != nil { // signoff_environment.go
 			return err
 		}
+		// A direct V2 coding run's risk sign-off may wait on the change this checkpoint read.
+		handled, err := e.directSignoffChangeRead(ctx, c, res)
+		if handled || err != nil {
+			return err
+		}
 		// A V2 run's sign-off may wait on the change this checkpoint read.
-		handled, err := e.signoffChangeRead(ctx, c, res)
+		handled, err = e.signoffChangeRead(ctx, c, res)
 		if handled && err == nil {
 			e.reconcileDependenciesBestEffort(ctx)
 		}
@@ -3167,6 +3188,9 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if recorded == "" {
 		recorded = text
 	}
+	if handled, err := e.directReplyDecision(ctx, tx, r, text, recorded, approve); handled || err != nil {
+		return err
+	}
 	heading := "Zach replied to your note:"
 	signoffNote := ""
 	if actor.KeyID != "" {
@@ -3926,6 +3950,9 @@ func (e *Engine) cancelRunTx(ctx context.Context, tx pgx.Tx, r run, reason strin
 		return conflict("this run is already over (%s)", r.Status)
 	}
 	if err := e.cancelFixedAction(ctx, tx, r); err != nil {
+		return err
+	}
+	if err := e.cancelDirectRun(ctx, tx, r, reason); err != nil {
 		return err
 	}
 	// A container run's agents go with its container (below).

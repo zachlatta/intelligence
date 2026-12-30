@@ -40,6 +40,11 @@ type Definition struct {
 	// the host's Paseo daemon), or v2 or container (V2: the project finder, orchestrator and
 	// sub-agents all run in the run's own container, placed by the pool scheduler).
 	Runtime string `json:"runtime,omitempty"`
+	// Driver selects how V2 runs are driven: "" or "orchestrator" (default LLM orchestrator), or
+	// "direct" (Go-driven 3-step V2 coding state machine with zero LLM orchestrator tokens).
+	Driver string `json:"driver,omitempty"`
+	// Direct configures models, retry caps, token caps, and optional custom checks for Driver="direct".
+	Direct *DirectCodingConfig `json:"direct,omitempty"`
 	// Signoff is a V2 workflow's sign-off policy (internal/signoff): none, risk (also "") or always.
 	// A V1 workflow names none: its sign-off steps work as they always have.
 	Signoff string `json:"signoff,omitempty"`
@@ -173,6 +178,147 @@ func v2Repo(repo string) bool {
 	return err == nil
 }
 
+// Drivers a V2 workflow can name (Definition.Driver).
+const (
+	DriverOrchestrator = "orchestrator"
+	DriverDirect       = "direct"
+)
+
+// IsDirect reports whether runs of d execute via the Go-driven 3-step V2 coding state machine
+// (zero LLM orchestrator tokens).
+func (d Definition) IsDirect() bool { return d.Driver == DriverDirect }
+
+// DirectModelConfig selects a model for the Builder or fresh Reviewer in a direct V2 coding run.
+type DirectModelConfig struct {
+	ModelGroup  string `json:"modelGroup,omitempty"`
+	Provider    string `json:"provider,omitempty"`
+	Model       string `json:"model,omitempty"`
+	Thinking    string `json:"thinking,omitempty"`
+	ServiceTier string `json:"serviceTier,omitempty"`
+}
+
+// DirectCodingConfig configures a Go-driven 3-step V2 coding workflow (Driver="direct").
+type DirectCodingConfig struct {
+	Builder            *DirectModelConfig `json:"builder,omitempty"`
+	Reviewer           *DirectModelConfig `json:"reviewer,omitempty"`
+	MaxCheckRetries    int                `json:"maxCheckRetries,omitempty"`    // default 3, hard cap 1..3
+	MaxReviewSendBacks int                `json:"maxReviewSendBacks,omitempty"` // default 2, hard cap 1..2
+	BuildTokenCap      int64              `json:"buildTokenCap,omitempty"`      // default 40M
+	ReviewTokenCap     int64              `json:"reviewTokenCap,omitempty"`     // default 15M
+	Checks             []runner.GateCheck `json:"checks,omitempty"`             // empty uses DefaultDirectChecks
+}
+
+// Default and hard-cap limits for direct V2 coding workflows.
+const (
+	DefaultDirectMaxCheckRetries    = 3
+	HardMaxDirectCheckRetries       = 3
+	DefaultDirectMaxReviewSendBacks = 2
+	HardMaxDirectReviewSendBacks    = 2
+	DefaultDirectBuildTokenCap      = 40_000_000
+	DefaultDirectReviewTokenCap     = 15_000_000
+	HardMaxDirectBuildTokenCap      = 100_000_000
+	HardMaxDirectReviewTokenCap     = 50_000_000
+)
+
+// DirectCodingSteps returns the canonical steps for a Go-driven V2 coding workflow:
+// (a) Build & deterministic checks, (b) One fresh combined review, (c) Risk sign-off + Merge queue.
+func DirectCodingSteps() []Step {
+	return []Step{
+		{ID: "build", Kind: KindStep, Title: "Build & checks", Instructions: "Driven directly in Go: spawn Builder, commit changes, and run deterministic checks (preflight, lint-go, test-unit, test-affected)."},
+		{ID: "review", Kind: KindGate, Title: "Combined review", Instructions: "Driven directly in Go: one fresh independent reviewer checks correctness/scope + tests, codebase fit/simplicity, and risk/hygiene."},
+		{ID: "signoff", Kind: KindSignoff, Title: "Risk sign-off", Instructions: "Driven directly in Go: evaluate internal/signoff policy on HEAD; low-risk pushes directly to the merge queue, high-risk parks for inline human approval."},
+		{ID: LandStepID, Kind: KindStep, Title: "Merge queue", Instructions: "Driven directly in Go: push verified, approved HEAD to the Git-proxy merge queue and finish."},
+	}
+}
+
+func (d Definition) directBuilderModel() DirectModelConfig {
+	if d.Direct != nil && d.Direct.Builder != nil {
+		return *d.Direct.Builder
+	}
+	return DirectModelConfig{
+		ModelGroup:  d.Orchestrator.ModelGroup,
+		Provider:    d.Orchestrator.Provider,
+		Model:       d.Orchestrator.Model,
+		Thinking:    d.Orchestrator.Thinking,
+		ServiceTier: d.Orchestrator.ServiceTier,
+	}
+}
+
+func (d Definition) directReviewerModel() DirectModelConfig {
+	if d.Direct != nil && d.Direct.Reviewer != nil {
+		return *d.Direct.Reviewer
+	}
+	return d.directBuilderModel()
+}
+
+func (d Definition) checkDirect() error {
+	switch d.Driver {
+	case "", DriverOrchestrator:
+		if d.Direct != nil {
+			return errors.New("direct configuration is only valid when driver is direct")
+		}
+		return nil
+	case DriverDirect:
+		if !d.IsV2() {
+			return errors.New("driver direct requires the V2 runtime (runtime v2)")
+		}
+	default:
+		return fmt.Errorf("driver %q: want %s or %s (or leave it empty for %s)", d.Driver, DriverOrchestrator, DriverDirect, DriverOrchestrator)
+	}
+	b := d.directBuilderModel()
+	if strings.TrimSpace(b.Provider) == "" && GroupRef(b.ModelGroup) == "" {
+		return errors.New("direct workflow needs a builder provider or modelGroup")
+	}
+	if err := checkOneModel("builder", b.ModelGroup, b.Provider, b.Model, b.Thinking, b.ServiceTier); err != nil {
+		return err
+	}
+	if err := checkServiceTier("builder", b.Provider, b.ServiceTier); err != nil {
+		return err
+	}
+	rv := d.directReviewerModel()
+	if strings.TrimSpace(rv.Provider) == "" && GroupRef(rv.ModelGroup) == "" {
+		return errors.New("direct workflow needs a reviewer provider or modelGroup")
+	}
+	if err := checkOneModel("reviewer", rv.ModelGroup, rv.Provider, rv.Model, rv.Thinking, rv.ServiceTier); err != nil {
+		return err
+	}
+	if err := checkServiceTier("reviewer", rv.Provider, rv.ServiceTier); err != nil {
+		return err
+	}
+	if d.Direct != nil {
+		if d.Direct.MaxCheckRetries < 0 || d.Direct.MaxCheckRetries > HardMaxDirectCheckRetries {
+			return fmt.Errorf("direct.maxCheckRetries %d: want 1..%d", d.Direct.MaxCheckRetries, HardMaxDirectCheckRetries)
+		}
+		if d.Direct.MaxReviewSendBacks < 0 || d.Direct.MaxReviewSendBacks > HardMaxDirectReviewSendBacks {
+			return fmt.Errorf("direct.maxReviewSendBacks %d: want 1..%d", d.Direct.MaxReviewSendBacks, HardMaxDirectReviewSendBacks)
+		}
+		if d.Direct.BuildTokenCap < 0 || d.Direct.BuildTokenCap > HardMaxDirectBuildTokenCap {
+			return fmt.Errorf("direct.buildTokenCap %d: want 0..%d", d.Direct.BuildTokenCap, HardMaxDirectBuildTokenCap)
+		}
+		if d.Direct.ReviewTokenCap < 0 || d.Direct.ReviewTokenCap > HardMaxDirectReviewTokenCap {
+			return fmt.Errorf("direct.reviewTokenCap %d: want 0..%d", d.Direct.ReviewTokenCap, HardMaxDirectReviewTokenCap)
+		}
+	}
+	if len(d.Steps) > 0 {
+		gateIdx, signoffIdx, landIdx := -1, -1, -1
+		for i, s := range d.Steps {
+			if s.Kind == KindGate && gateIdx < 0 {
+				gateIdx = i
+			}
+			if s.Kind == KindSignoff && signoffIdx < 0 {
+				signoffIdx = i
+			}
+			if s.ID == LandStepID {
+				landIdx = i
+			}
+		}
+		if gateIdx < 0 || signoffIdx < 0 || landIdx < 0 || !(gateIdx < signoffIdx && signoffIdx < landIdx) {
+			return errors.New("direct workflow custom steps must include a gate step, a signoff step, and a land step in order (or leave steps empty for defaults)")
+		}
+	}
+	return nil
+}
+
 // IsV2 says whether runs of d run in V2 run containers.
 func (d Definition) IsV2() bool { return d.EffectiveRuntime() == RuntimeContainer }
 
@@ -296,6 +442,23 @@ func (d Definition) normalized() Definition {
 		d.Resources = nil // names nothing: the same as leaving it out
 	}
 	d.Orchestrator.ModelGroup, d.Project.ModelGroup = GroupRef(d.Orchestrator.ModelGroup), GroupRef(d.Project.ModelGroup)
+	if d.Direct != nil {
+		cp := *d.Direct
+		if cp.Builder != nil {
+			b := *cp.Builder
+			b.ModelGroup = GroupRef(b.ModelGroup)
+			cp.Builder = &b
+		}
+		if cp.Reviewer != nil {
+			r := *cp.Reviewer
+			r.ModelGroup = GroupRef(r.ModelGroup)
+			cp.Reviewer = &r
+		}
+		d.Direct = &cp
+	}
+	if d.IsDirect() && len(d.Steps) == 0 {
+		d.Steps = DirectCodingSteps()
+	}
 	if d.Project.Mode == ProjectFixed && d.Project.Directory != "" && !d.IsV2() { // V2: a URL, kept as written
 		d.Project.Directory = path.Clean(d.Project.Directory)
 	}
@@ -392,16 +555,19 @@ func (d Definition) Validate() error {
 		return errors.New("a mapped project needs at least one route")
 	case d.Project.Mode == ProjectMap && (!blank(d.Project.Directory) || !blank(d.Project.ModelGroup) || !blank(d.Project.Provider) || !blank(d.Project.Model) || !blank(d.Project.Thinking) || !blank(d.Project.ServiceTier) || !blank(d.Project.Instructions)):
 		return errors.New("a mapped project must not set fixed directory or finder agent fields")
-	case blank(d.Orchestrator.Provider) && GroupRef(d.Orchestrator.ModelGroup) == "":
+	case !d.IsDirect() && blank(d.Orchestrator.Provider) && GroupRef(d.Orchestrator.ModelGroup) == "":
 		return errors.New("the orchestrator needs a provider or a modelGroup")
-	case strings.TrimSpace(d.Orchestrator.Provider) == "antigravity" && !blank(d.Orchestrator.Thinking):
+	case !d.IsDirect() && strings.TrimSpace(d.Orchestrator.Provider) == "antigravity" && !blank(d.Orchestrator.Thinking):
 		return errors.New("orchestrator: antigravity selects thinking level through the model ID; leave thinking empty")
-	case blank(d.Orchestrator.Instructions):
+	case !d.IsDirect() && blank(d.Orchestrator.Instructions):
 		return errors.New("the orchestrator needs instructions")
-	case len(d.Steps) == 0:
+	case !d.IsDirect() && len(d.Steps) == 0:
 		return errors.New("a workflow needs at least one step")
 	}
 	if err := checkDefinitionRuntime(d.Runtime); err != nil {
+		return err
+	}
+	if err := d.checkDirect(); err != nil {
 		return err
 	}
 	if err := signoff.CheckPolicy(d.Signoff); err != nil {
@@ -411,8 +577,10 @@ func (d Definition) Validate() error {
 		return fmt.Errorf("signoff %q: a sign-off policy needs the V2 runtime (runtime v2)", d.Signoff)
 	}
 	o, p := d.Orchestrator, d.Project
-	if err := checkOneModel("orchestrator", o.ModelGroup, o.Provider, o.Model, o.Thinking, o.ServiceTier); err != nil {
-		return err
+	if !d.IsDirect() || !blank(o.Provider) || GroupRef(o.ModelGroup) != "" {
+		if err := checkOneModel("orchestrator", o.ModelGroup, o.Provider, o.Model, o.Thinking, o.ServiceTier); err != nil {
+			return err
+		}
 	}
 	if d.Project.Mode == ProjectMatch {
 		if err := checkOneModel("project finder", p.ModelGroup, p.Provider, p.Model, p.Thinking, p.ServiceTier); err != nil {

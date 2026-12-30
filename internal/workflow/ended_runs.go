@@ -164,7 +164,8 @@ func EndedRuns(ctx context.Context, q Querier, account int64, day string) ([]End
 	if err != nil {
 		return nil, err
 	}
-	rows, err := q.Query(ctx, `SELECT r.id::text, r.title, r.task_summary, r.status, r.error, r.orchestrator_id = '' AND r.project_agent_id = '' AND r.fixed_action = '',
+	rows, err := q.Query(ctx, `SELECT r.id::text, r.title, r.task_summary, r.status, r.error,
+			r.orchestrator_id = '' AND r.project_agent_id = '' AND r.fixed_action = '' AND NOT EXISTS (SELECT 1 FROM workflow_direct_runs dr WHERE dr.run_id = r.id AND dr.builder_agent_id <> ''),
 			r.fixed_action <> '',
 			w.deleted_at IS NOT NULL,
 			coalesce(r.id=ANY(d.dropped_run_ids),false) AS dropped, d.dropped_run_ids IS NULL,

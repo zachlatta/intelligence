@@ -237,6 +237,7 @@ func (e *Engine) retryFailedRunsForWorkflow(ctx context.Context, tx pgx.Tx, acco
 		  AND r.status = $3
 		  AND r.orchestrator_id = ''
 		  AND r.fixed_action = ''
+		  AND NOT EXISTS (SELECT 1 FROM workflow_direct_runs dr WHERE dr.run_id = r.id AND dr.builder_agent_id <> '')
 		  AND r.version < $4
 		  AND r.finished_at >= $5
 		  AND NOT EXISTS (SELECT 1 FROM workflow_runs r2 WHERE r2.retried_from_run_id = r.id)

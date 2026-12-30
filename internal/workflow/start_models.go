@@ -278,6 +278,9 @@ func (e *Engine) startInContainer(ctx context.Context, tx pgx.Tx, r run) error {
 		if !r.ProjectSelected {
 			return e.startFinder(ctx, sp, r)
 		}
+		if r.Def.IsDirect() {
+			return e.startDirectRun(ctx, sp, r)
+		}
 		return e.startOrchestrator(ctx, sp, r, r.Repo)
 	})
 	var no *noModelError

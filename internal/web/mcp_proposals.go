@@ -338,6 +338,8 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`and its runs and run proposals take dependsOn as V1's do; ` +
 	`a V2 run proposal's repo is the repository's https URL (https://github.com/<owner>/<repo>), a GitHub ssh remote, ` +
 	`or a directory one of the account's hosts reports, which is resolved to its origin's https URL when proposed. ` +
+	`driver (V2 only, optional) is orchestrator (default LLM orchestrator) or direct (Go-driven 3-step V2 coding state machine with zero LLM orchestrator tokens: Build + deterministic checks, one fresh combined Reviewer, Risk sign-off + Git-proxy merge queue). ` +
+	`direct (when driver is direct, optional) configures {builder?, reviewer?, maxCheckRetries? (1..3), maxReviewSendBacks? (1..2), buildTokenCap?, reviewTokenCap?, checks?}. ` +
 	`signoff (V2 only) is none, ` +
 	`risk ` +
 	`or always. ` +

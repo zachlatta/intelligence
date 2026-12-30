@@ -1573,6 +1573,24 @@ func mainWith(ctx context.Context, args []string, getenv func(string) string, en
 		}
 		_, _ = fmt.Fprintln(stdout, string(out))
 		return 0
+	case args[0] == "direct-check":
+		if len(args) != 5 || args[1] != "--sha" || !shaRE.MatchString(args[2]) || args[3] != "--out" || !filepath.IsAbs(args[4]) {
+			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner direct-check --sha COMMIT_ID --out ABSOLUTE_DIR")
+			return 2
+		}
+		checks, err := directChecksFromEnv(getenv)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "intelligence runner direct-check: "+Redact(err.Error()))
+			return 2
+		}
+		res, err := mainDirectCheck(ctx, &c, args[2], filepath.Clean(args[4]), checks)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "intelligence runner direct-check: "+Redact(err.Error()))
+			return 1
+		}
+		b, _ := json.Marshal(res)
+		_, _ = fmt.Fprintln(stdout, string(b))
+		return 0
 	case args[0] == "gate":
 		if len(args) != 5 || args[1] != "--sha" || !shaRE.MatchString(args[2]) || args[3] != "--out" || !filepath.IsAbs(args[4]) {
 			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner gate --sha COMMIT_ID --out ABSOLUTE_DIR")

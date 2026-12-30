@@ -582,7 +582,7 @@ func (e *Engine) RunStallWatchdog(ctx context.Context) {
 	defer tick.Stop()
 	runStallWatchdog(ctx, tick.C, func(ctx context.Context) error {
 		return errors.Join(e.ReconcileStalls(ctx), e.ReconcileContainerStalls(ctx), e.ReconcileContainerWaits(ctx),
-			e.ReconcileSignoffReviews(ctx), e.ReconcileBotWaitFallbacks(ctx), e.SendAgentAskAlerts(ctx), e.TellLongWaits(ctx), e.TellAskers(ctx), e.WakePrimaryBotForAdvice(ctx), e.ReconcileHolds(ctx), e.SendSignoffDigests(ctx), e.SendEndedRunDigests(ctx), e.SettleUncertainLands(ctx), e.ReconcileLand(ctx),
+			e.ReconcileSignoffReviews(ctx), e.ReconcileDirectRuns(ctx), e.ReconcileBotWaitFallbacks(ctx), e.SendAgentAskAlerts(ctx), e.TellLongWaits(ctx), e.TellAskers(ctx), e.WakePrimaryBotForAdvice(ctx), e.ReconcileHolds(ctx), e.SendSignoffDigests(ctx), e.SendEndedRunDigests(ctx), e.SettleUncertainLands(ctx), e.ReconcileLand(ctx),
 			e.ReconcileAgentStops(ctx), e.ReconcileFixedActions(ctx), e.ReconcileMergeQueue(ctx), e.SweepChangeBundles(ctx), e.SweepHandovers(ctx))
 	})
 }

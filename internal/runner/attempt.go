@@ -31,9 +31,10 @@ import (
 // same kind, any stale prior attempt's process group is verified and terminated first.
 
 const (
-	attemptKindGate   = "gate"
-	attemptKindLand   = "land"
-	attemptKindVerify = "verify"
+	attemptKindGate        = "gate"
+	attemptKindLand        = "land"
+	attemptKindVerify      = "verify"
+	attemptKindDirectCheck = "direct-check"
 
 	attemptsDirName = "attempts"
 	attemptMetaVer  = 1

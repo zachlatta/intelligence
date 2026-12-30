@@ -27,6 +27,7 @@ import (
 // the merge queue, or whose gate's checks run.
 const containerStallEligible = `r.runtime='container' AND r.status='running' AND r.pending_command IS NULL
  AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
+ AND NOT EXISTS (SELECT 1 FROM workflow_direct_runs d WHERE d.run_id=r.id)
  AND NOT EXISTS (SELECT 1 FROM repo_land_requests q WHERE q.run_id=r.id AND (q.status='waiting' OR ` + handedOver + `))
  AND NOT ` + checksRunning + ` AND ` + notWaitingOnLiveRun
 

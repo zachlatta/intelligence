@@ -37,6 +37,15 @@ const (
 	// container: Phase 1 prepares, checks and bisects with read-only git access; Phase 2 acquires
 	// the land lease and pushes with --force-with-lease. It may run as long as the command lives.
 	RunContainerTrainKind = "run_container_train"
+	// RunContainerDirectTurnKind runs one Builder or fresh Reviewer turn in a direct (no-orchestrator)
+	// V2 coding workflow and waits in Go until the agent finishes its turn.
+	RunContainerDirectTurnKind = "run_container_direct_turn"
+	// RunContainerDirectCheckKind runs deterministic checks (preflight, lint-go, test-unit,
+	// test-affected) at one commit in a clean scratch worktree inside the run container.
+	RunContainerDirectCheckKind = "run_container_direct_check"
+	// RunContainerMergePushKind pushes an approved, verified commit to the container's Git proxy
+	// merge queue ref (refs/heads/merge/<target>/<runId>).
+	RunContainerMergePushKind = "run_container_merge_push"
 )
 
 // RunContainers runs a host's V2 run containers (runner.Manager).
@@ -64,6 +73,16 @@ type TrainContainers interface {
 }
 
 var _ TrainContainers = (*runner.Manager)(nil)
+
+// DirectRunContainers is the optional interface a host with its runner on (runner.Manager)
+// implements for direct (orchestrator-free) V2 coding workflow operations.
+type DirectRunContainers interface {
+	DirectTurn(ctx context.Context, spec runner.DirectTurnSpec) (runner.DirectTurnResult, error)
+	DirectCheck(ctx context.Context, spec runner.DirectCheckSpec) (runner.DirectCheckResult, error)
+	MergePush(ctx context.Context, spec runner.MergePushSpec) (runner.MergePushResult, error)
+}
+
+var _ DirectRunContainers = (*runner.Manager)(nil)
 
 // ContainerTrainArgs, ContainerTrainItem, ContainerTrainItemResult and ContainerTrainResult alias
 // runner's canonical container train command payload and result types.
@@ -168,18 +187,50 @@ type RunContainerVerifyArgs struct {
 	VerificationID int64  `json:"verificationId"`
 }
 
+// RunContainerDirectTurnArgs runs one Builder or fresh Reviewer turn inside a direct V2 coding run.
+type RunContainerDirectTurnArgs struct {
+	RunID          string `json:"runId"`
+	Role           string `json:"role"`
+	Prompt         string `json:"prompt"`
+	ReuseAgentID   string `json:"reuseAgentId,omitempty"`
+	ExcludeAgentID string `json:"excludeAgentId,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Provider       string `json:"provider,omitempty"`
+	Model          string `json:"model,omitempty"`
+	Thinking       string `json:"thinking,omitempty"`
+	ServiceTier    string `json:"serviceTier,omitempty"`
+	TimeoutSeconds int64  `json:"timeoutSeconds,omitempty"`
+}
+
+// RunContainerDirectCheckArgs runs deterministic checks on commit Sha in a clean scratch worktree.
+type RunContainerDirectCheckArgs struct {
+	RunID  string             `json:"runId"`
+	Sha    string             `json:"sha"`
+	Checks []runner.GateCheck `json:"checks,omitempty"`
+}
+
+// RunContainerMergePushArgs pushes verified, signed-off commit Sha to refs/heads/merge/<target>/<runId>.
+type RunContainerMergePushArgs struct {
+	RunID  string `json:"runId"`
+	Sha    string `json:"sha"`
+	Target string `json:"target"`
+}
+
 var commitIDPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 // RunContainerResult carries the one outcome its command kind has; the others stay nil.
 type RunContainerResult struct {
-	Create     *runner.CreateResult     `json:"create,omitempty"`
-	Exec       *runner.ExecResult       `json:"exec,omitempty"`
-	Checkpoint *runner.CheckpointResult `json:"checkpoint,omitempty"`
-	Remove     *runner.RemoveResult     `json:"remove,omitempty"`
-	Gate       *runner.GateResult       `json:"gate,omitempty"`
-	Land       *runner.LandResult       `json:"land,omitempty"`
-	Verify     *runner.VerifyResult     `json:"verify,omitempty"`
-	Train      *ContainerTrainResult    `json:"train,omitempty"`
+	Create      *runner.CreateResult      `json:"create,omitempty"`
+	Exec        *runner.ExecResult        `json:"exec,omitempty"`
+	Checkpoint  *runner.CheckpointResult  `json:"checkpoint,omitempty"`
+	Remove      *runner.RemoveResult      `json:"remove,omitempty"`
+	Gate        *runner.GateResult        `json:"gate,omitempty"`
+	Land        *runner.LandResult        `json:"land,omitempty"`
+	Verify      *runner.VerifyResult      `json:"verify,omitempty"`
+	Train       *ContainerTrainResult     `json:"train,omitempty"`
+	DirectTurn  *runner.DirectTurnResult  `json:"directTurn,omitempty"`
+	DirectCheck *runner.DirectCheckResult `json:"directCheck,omitempty"`
+	MergePush   *runner.MergePushResult   `json:"mergePush,omitempty"`
 }
 
 var checkpointReasons = map[string]bool{"next": true, "back": true, "skip": true, "done": true, "manual": true}
@@ -290,6 +341,42 @@ func parseRunContainer(kind string, decode func(any) error) (any, error) {
 			return nil, fmt.Errorf("run_container_train: %w", err)
 		}
 		return a, nil
+	case RunContainerDirectTurnKind:
+		var a RunContainerDirectTurnArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		if !runIDOK(a.RunID) || (a.Role != runner.DirectRoleBuilder && a.Role != runner.DirectRoleReviewer) || strings.TrimSpace(a.Prompt) == "" {
+			return nil, errors.New("run_container_direct_turn needs runId, role (builder or reviewer) and prompt")
+		}
+		if a.Role == runner.DirectRoleReviewer && a.ReuseAgentID != "" {
+			return nil, errors.New("run_container_direct_turn reviewer cannot reuse an agent")
+		}
+		if a.ReuseAgentID == "" && strings.TrimSpace(a.Provider) == "" {
+			return nil, errors.New("run_container_direct_turn needs provider when creating an agent")
+		}
+		if a.TimeoutSeconds < 0 || a.TimeoutSeconds > 6*3600 {
+			return nil, errors.New("run_container_direct_turn timeoutSeconds out of range")
+		}
+		return a, nil
+	case RunContainerDirectCheckKind:
+		var a RunContainerDirectCheckArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		if !runIDOK(a.RunID) || !commitIDPattern.MatchString(a.Sha) {
+			return nil, errors.New("run_container_direct_check needs runId and commit sha")
+		}
+		return a, nil
+	case RunContainerMergePushKind:
+		var a RunContainerMergePushArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		if !runIDOK(a.RunID) || !commitIDPattern.MatchString(a.Sha) || !runner.ValidBranch(a.Target) {
+			return nil, errors.New("run_container_merge_push needs runId, commit sha and valid target branch")
+		}
+		return a, nil
 	}
 	return nil, fmt.Errorf("unknown command kind %q", kind)
 }
@@ -297,7 +384,7 @@ func parseRunContainer(kind string, decode func(any) error) (any, error) {
 func isRunContainerKind(kind string) bool {
 	switch kind {
 	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind, RunContainerLandKind,
-		RunContainerVerifyKind, RunContainerTrainKind:
+		RunContainerVerifyKind, RunContainerTrainKind, RunContainerDirectTurnKind, RunContainerDirectCheckKind, RunContainerMergePushKind:
 		return true
 	}
 	return false
@@ -386,6 +473,64 @@ func executeRunContainer(ctx context.Context, rc RunContainers, cmd Command, par
 			return CommandResult{}, err
 		}
 		out.Train = &r
+	case RunContainerDirectTurnArgs:
+		dc, ok := rc.(DirectRunContainers)
+		if !ok {
+			return CommandResult{}, errors.New("this host does not run direct V2 coding turns")
+		}
+		var r runner.DirectTurnResult
+		r, err = dc.DirectTurn(ctx, runner.DirectTurnSpec{
+			RunID:          a.RunID,
+			CommandID:      cmd.ID,
+			Role:           a.Role,
+			Prompt:         a.Prompt,
+			ReuseAgentID:   a.ReuseAgentID,
+			ExcludeAgentID: a.ExcludeAgentID,
+			Title:          a.Title,
+			Provider:       a.Provider,
+			Model:          a.Model,
+			Thinking:       a.Thinking,
+			ServiceTier:    a.ServiceTier,
+			Timeout:        time.Duration(a.TimeoutSeconds) * time.Second,
+		})
+		if err != nil {
+			return CommandResult{}, err
+		}
+		out.DirectTurn = &r
+	case RunContainerDirectCheckArgs:
+		if !runner.ValidCommandID(cmd.ID) {
+			return CommandResult{}, errors.New("run_container_direct_check needs a valid command id")
+		}
+		dc, ok := rc.(DirectRunContainers)
+		if !ok {
+			return CommandResult{}, errors.New("this host does not run direct V2 checks")
+		}
+		var r runner.DirectCheckResult
+		r, err = dc.DirectCheck(ctx, runner.DirectCheckSpec{
+			RunID:     a.RunID,
+			CommandID: cmd.ID,
+			Sha:       a.Sha,
+			Checks:    a.Checks,
+		})
+		if err != nil {
+			return CommandResult{}, err
+		}
+		out.DirectCheck = &r
+	case RunContainerMergePushArgs:
+		dc, ok := rc.(DirectRunContainers)
+		if !ok {
+			return CommandResult{}, errors.New("this host does not run direct merge pushes")
+		}
+		var r runner.MergePushResult
+		r, err = dc.MergePush(ctx, runner.MergePushSpec{
+			RunID:  a.RunID,
+			Sha:    a.Sha,
+			Target: a.Target,
+		})
+		if err != nil {
+			return CommandResult{}, err
+		}
+		out.MergePush = &r
 	default:
 		return CommandResult{}, errors.New("not a run container command")
 	}

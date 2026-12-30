@@ -127,13 +127,14 @@ func (g *gateRun) passed() bool {
 	return true
 }
 
-// latestGateRun is the latest run of run's checks at sha, or nil.
+// latestGateRun is the latest run of run's checks at sha (either a standard gate check or a direct
+// coding workflow's deterministic check), or nil.
 func latestGateRun(ctx context.Context, tx pgx.Tx, runID, sha string) (*gateRun, error) {
 	g := &gateRun{}
 	err := tx.QueryRow(ctx, `SELECT id::text, status, created_at, error,
-		(SELECT count(*) FROM commands c2 WHERE c2.kind = $3 AND c2.args->>'runId' = $1 AND c2.args->>'sha' = $2)::int
-		FROM commands WHERE kind = $3 AND args->>'runId' = $1 AND args->>'sha' = $2
-		ORDER BY created_at DESC, id DESC LIMIT 1`, runID, sha, hostclient.RunContainerGateKind).Scan(&g.commandID, &g.status, &g.created, &g.cmdErr, &g.attempts)
+		(SELECT count(*) FROM commands c2 WHERE c2.kind IN ($3, $4) AND c2.args->>'runId' = $1 AND c2.args->>'sha' = $2)::int
+		FROM commands WHERE kind IN ($3, $4) AND args->>'runId' = $1 AND args->>'sha' = $2
+		ORDER BY created_at DESC, id DESC LIMIT 1`, runID, sha, hostclient.RunContainerGateKind, hostclient.RunContainerDirectCheckKind).Scan(&g.commandID, &g.status, &g.created, &g.cmdErr, &g.attempts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

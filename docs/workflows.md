@@ -1193,6 +1193,37 @@ or `back`):
 Not yet: post-land verification (T3.5); a mapped project; the reviewer is deterministic, not a
 model; a parked run's container is not hibernated.
 
+#### Direct V2 coding workflows (no LLM orchestrator)
+
+A V2 workflow with `"driver": "direct"` runs its coding pipeline through a durable Go state
+machine (`internal/workflow/direct_coding.go` and `internal/runner/direct_coding.go`) instead of
+spawning an LLM orchestrator (`orchestrator_id` stays empty, zero orchestrator tokens):
+
+- **Step 1 — Build & deterministic checks (`building` → `checking`).** Go spawns a Builder agent
+  in the container's Paseo daemon (`run_container_direct_turn`), waits in Go until it commits
+  cleanly, and runs deterministic verification checks (`run_container_direct_check`: `preflight`,
+  `lint-go`, `test-unit`, `test-affected`, or configured overrides) in a clean scratch worktree at
+  `HEAD`. On failure, Go feeds truncated, token-redacted failure output back to the **same**
+  Builder agent up to `direct.maxCheckRetries` (default 3, hard cap 1–3).
+- **Step 2 — One fresh combined reviewer (`reviewing`).** Once checks pass, Go spawns one
+  independent fresh Reviewer (`agentId != builder_agent_id`) on the verified diff covering
+  (i) correctness/scope and meaningful tests, (ii) codebase fit and simplicity, and (iii) risk and
+  hygiene. Only real bugs, missing requirements, security/hygiene defects, or clear bloat fail;
+  non-blocking nits are recorded under `followups`. On failure, blockers go back to the same
+  Builder up to `direct.maxReviewSendBacks` (default 2, hard cap 1–2); subsequent fresh re-reviews
+  are scoped strictly to prior blockers and regressions.
+- **Step 3 — Risk sign-off & merge queue (`signoff_reading` → `pushing` | `parked_signoff`).** Go
+  reads `signoff.Diff` at `HEAD` via checkpoint and evaluates `internal/signoff/signoff.go`. Low-risk
+  changes auto-approve and push `HEAD:refs/heads/merge/<target>/<run_id>` (`run_container_merge_push`)
+  to the container's Git-proxy merge queue and finish immediately. High-risk changes post a standard
+  inline approval card (`signoff_reviews`, `ask`, `parked_signoff`, usable via `show_signoff`) and
+  park the container at 0 tokens; owner approval pushes directly to the merge queue in Go.
+- **Durability, isolation & caps.** Every state transition is persisted in `workflow_direct_runs`
+  and `workflow_direct_transitions` (both in `public` with account-scoped RLS) and reconciled across
+  restarts by `ReconcileDirectRuns`. Active Builders and Reviewers are never woken or interrupted by
+  unrelated sibling lands on `main`, and per-step token caps (`direct.buildTokenCap`,
+  `direct.reviewTokenCap`) bound each step via `derived_credentials` and `gateway_requests`.
+
 #### Test observations (V2)
 
 `workflow_test_results` is an account-scoped SQL view of diagnostic evidence.

@@ -520,7 +520,7 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		}
 		return a, nil
 	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind, RunContainerLandKind,
-		RunContainerVerifyKind, RunContainerTrainKind:
+		RunContainerVerifyKind, RunContainerTrainKind, RunContainerDirectTurnKind, RunContainerDirectCheckKind, RunContainerMergePushKind:
 		return parseRunContainer(kind, decode) // run_containers.go
 	case BotTurnStartKind, BotWorkspaceCollectKind, BotGateRunKind, BotSessionDropKind:
 		return parseBot(kind, decode) // bots.go
@@ -1425,7 +1425,7 @@ func (r *Runner) run(ctx context.Context, cmd Command) CommandUpdate {
 		timeout = 5 * time.Minute
 	}
 	deadline := now().Add(timeout)
-	if cmd.Kind == MergeQueueReleaseKind || (cmd.waitsForTurn() || cmd.Kind == RunContainerGateKind || cmd.Kind == RunContainerLandKind || cmd.Kind == RunContainerVerifyKind || cmd.Kind == RunContainerTrainKind || cmd.Kind == MergeQueuePlanKind || cmd.Kind == FixedActionKind) && cmd.ExpiresAt.After(deadline) {
+	if cmd.Kind == MergeQueueReleaseKind || (cmd.waitsForTurn() || cmd.Kind == RunContainerGateKind || cmd.Kind == RunContainerLandKind || cmd.Kind == RunContainerVerifyKind || cmd.Kind == RunContainerTrainKind || cmd.Kind == RunContainerDirectTurnKind || cmd.Kind == RunContainerDirectCheckKind || cmd.Kind == RunContainerMergePushKind || cmd.Kind == MergeQueuePlanKind || cmd.Kind == FixedActionKind) && cmd.ExpiresAt.After(deadline) {
 		deadline = cmd.ExpiresAt
 	}
 	if cmd.Kind == RunContainerCreateKind {

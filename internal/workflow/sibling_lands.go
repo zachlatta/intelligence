@@ -293,7 +293,7 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.repo, r.host,
 		coalesce((SELECT max(h.origin_url) FROM host_repositories h WHERE h.host = r.host AND h.directory = r.repo), '')
 		FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version)
-		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.repo <> '' AND r.orchestrator_id <> '' AND `+noticeReachesSQL+`
+		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.repo <> '' AND r.orchestrator_id <> '' AND coalesce(v.definition->>'driver', '') <> 'direct' AND `+noticeReachesSQL+`
 		AND (lower(btrim(r.activity_waiting_on)) = $2
 			OR CASE WHEN v.definition->'steps'->r.step->>'id' = $3 THEN r.status = $4
 				ELSE $5 OR v.definition->'steps'->r.step->>'id' IS DISTINCT FROM 'main' AND coalesce(v.definition->'steps'->r.step->>'kind', $6) = $6 END)
