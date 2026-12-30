@@ -1299,6 +1299,8 @@ turn settling asks for the next as soon as it is due:
 - **Last 24 hours in SQL.** `bot_owner_starts_24h` has one row per owner message and account percentiles
   in seconds. Inputs to an already running turn can have negative intervals. Missing timings stay null.
   `bot_turn_audit_24h` connects attempts, retries, non-ack answer IDs, durations and failure events.
+  For failed turns and goal pauses, `failure_notice_state` distinguishes policy suppression from
+  quiet-hours deferral and delivery. The first decision time survives later delivery.
   `bot_routine_audit_24h` shows slots, skips, gate results, missed jobs and notice dispositions.
   Both include unfinished work. `alerted_in_15m` is null without an attributed notification event.
   A shared outage notice can precede a terminal failure. These timestamps measure event recording,

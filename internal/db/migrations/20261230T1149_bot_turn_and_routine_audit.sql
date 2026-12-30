@@ -1,3 +1,13 @@
+-- Keep the first decision even if quiet hours defer delivery. A goal
+-- pause belongs to its event so resuming cannot overwrite a receipt.
+ALTER TABLE bot_turns
+    ADD COLUMN failure_notice_state text,
+    ADD COLUMN failure_notice_recorded_at timestamptz;
+ALTER TABLE bot_goal_events
+    ADD COLUMN pause_notice_state text,
+    ADD COLUMN pause_notice_recorded_at timestamptz,
+    ADD COLUMN pause_event_id bigint;
+
 -- Keep the original clocks, including a message added to an already running
 -- turn. NULL durations do not enter the percentiles but the messages stay.
 CREATE VIEW public.bot_owner_starts_24h WITH (security_invoker = true) AS
@@ -35,11 +45,17 @@ WITH attempts AS (
            extract(epoch FROM coalesce(t.finished_at, now()) - t.running_at) AS elapsed_seconds,
            t.retry_of_turn_id, ARRAY(SELECT r.id FROM bot_turns r WHERE r.retry_of_turn_id = t.id ORDER BY r.created_at) AS retries,
            a.visible_answers, a.answer_ids, a.first_answer_at,
+           CASE WHEN g.pause_notice_state IS NOT NULL THEN 'goal_pause'
+                WHEN t.failure_notice_state IS NOT NULL AND t.retry_of_turn_id IS NOT NULL THEN 'retry'
+                WHEN t.failure_notice_state IS NOT NULL THEN 'failure' END AS failure_notice_kind,
+           coalesce(g.pause_notice_state, t.failure_notice_state) AS failure_notice_state,
+           coalesce(g.pause_notice_recorded_at, t.failure_notice_recorded_at) AS failure_notice_recorded_at,
            t.retry_alerted_at AS failure_marked_at, t.start_event_id, se.created_at AS start_alert_at,
-           coalesce(t.failure_event_id, f.notice_event_id, CASE WHEN t.start_failed THEN t.start_event_id END) AS alert_event_id,
+           coalesce(g.pause_event_id, t.failure_event_id, f.notice_event_id, CASE WHEN t.start_failed THEN t.start_event_id END) AS alert_event_id,
            coalesce(ev.created_at, f.notice_sent_at, CASE WHEN t.start_failed THEN se.created_at END) AS alert_at
     FROM bot_turns t JOIN bots b ON b.id = t.bot_id
-    LEFT JOIN notification_events ev ON ev.id = t.failure_event_id
+    LEFT JOIN bot_goal_events g ON g.turn_id = t.id AND g.pause_notice_state IS NOT NULL
+    LEFT JOIN notification_events ev ON ev.id = coalesce(g.pause_event_id, t.failure_event_id)
     LEFT JOIN notification_events se ON se.id = t.start_event_id
     LEFT JOIN bot_routine_firings f ON f.turn_id = t.id AND f.notice_kind = 'pause'
     CROSS JOIN LATERAL (

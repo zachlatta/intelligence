@@ -491,7 +491,7 @@ const turnQuestions = `SELECT t.asked_message_id AS id WHERE t.asked_message_id 
  WHERE u.turn_id=t.id AND u.role='user' AND u.origin_class='owner'`
 
 // tryRetryFailedAlertTx tries to deliver the failed-retry owner notice at urgency, marking
-// retry_alerted_at only when the notice is actually recorded (or when the bot never notifies).
+// retry_alerted_at on delivery, terminal suppression or coverage by another notice.
 func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string, providerErr bool, urgency string, now time.Time) (*pending, error) {
 	b, err := loadBotAny(ctx, tx, account, t.BotID)
 	if err != nil {
@@ -516,7 +516,7 @@ func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 			return nil, err
 		}
 	}
-	if covered || !passes(b.NotifyPolicy, UrgencyUrgent) {
+	if covered {
 		_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
 		return nil, err
 	}
@@ -530,14 +530,28 @@ func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 		_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at=$2 WHERE id=$1`, t.ID, now)
 		return nil, err
 	}
+	// Check the original urgency even on a later all-day quiet sweep.
+	// Preserve the explicit exception for ordinary hard timeouts.
+	timeout := t.TimedOut && t.Kind != "goal" && t.GoalID == nil
+	if !passes(b.NotifyPolicy, UrgencyNormal) && !(timeout && b.NotifyPolicy == NotifyUrgentOnly) {
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at=$2, failure_notice_state='suppressed',
+			failure_notice_recorded_at=coalesce(failure_notice_recorded_at,$2) WHERE id=$1`, t.ID, now)
+		return nil, err
+	}
 	p, err := retryFailedNoticeTx(ctx, tx, b, t, why, providerErr, urgency, now)
-	if err != nil || p == nil {
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET failure_notice_recorded_at=$2, failure_notice_state='deferred'
+			WHERE id=$1 AND failure_notice_state IS NULL`, t.ID, now)
 		return nil, err
 	}
 	if err := p.linkCardTx(ctx, tx, "failed", card, ""); err != nil {
 		return nil, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2, start_alerted = true, start_delayed_since = NULL, failure_event_id=$3 WHERE id = $1`, t.ID, now, p.eventID)
+	_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2, start_alerted = true, start_delayed_since = NULL, failure_event_id=$3,
+		failure_notice_state='sent', failure_notice_recorded_at=coalesce(failure_notice_recorded_at,$2) WHERE id = $1`, t.ID, now, p.eventID)
 	return p, err
 }
 
@@ -858,16 +872,14 @@ func tryRoutinePausedAlertTx(ctx context.Context, tx pgx.Tx, account int64, rout
 	return sendRoutineNotice(ctx, tx, b, routineID, "pause", b.Name+": routine paused", body, urgency, now)
 }
 
-// tryGoalPausedAlertTx tries to deliver a goal auto-pause alert and sets pause_alerted_at only
-// when the notice is actually recorded (or when the bot never notifies).
+// A goal pause has its own receipt, independent of a later resume.
 func tryGoalPausedAlertTx(ctx context.Context, tx pgx.Tx, account int64, goalID, botID, threadID, noticeMsg, urgency string, now time.Time) (*pending, error) {
 	b, err := loadBotAny(ctx, tx, account, botID)
 	if err != nil {
 		return nil, err
 	}
-	if !passes(b.NotifyPolicy, UrgencyUrgent) {
-		_, err := tx.Exec(ctx, `UPDATE bot_goals SET pause_alerted_at = $2 WHERE id = $1::uuid`, goalID, now)
-		return nil, err
+	if !passes(b.NotifyPolicy, UrgencyNormal) {
+		return nil, recordGoalPause(ctx, tx, goalID, "suppressed", nil, now)
 	}
 	var msgID int64
 	if threadID != "" {
@@ -882,11 +894,25 @@ func tryGoalPausedAlertTx(ctx context.Context, tx pgx.Tx, account int64, goalID,
 			0)`, threadID, wantBody).Scan(&msgID)
 	}
 	p, err := noticeMessageTx(ctx, tx, b, threadID, msgID, "bot_alert", b.Name+": goal paused", noticeMsg, urgency, now)
-	if err != nil || p == nil {
+	if err != nil {
 		return nil, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE bot_goals SET pause_alerted_at = $2 WHERE id = $1::uuid`, goalID, now)
-	return p, err
+	if p == nil {
+		return nil, recordGoalPause(ctx, tx, goalID, "deferred", nil, now)
+	}
+	return p, recordGoalPause(ctx, tx, goalID, "sent", p.eventID, now)
+}
+
+func recordGoalPause(ctx context.Context, tx pgx.Tx, goalID, state string, event any, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE bot_goal_events SET pause_notice_state=$2, pause_event_id=$3,
+		pause_notice_recorded_at=coalesce(pause_notice_recorded_at,$4)
+		WHERE id=(SELECT id FROM bot_goal_events WHERE goal_id=$1 AND kind IN ('paused','stalled') ORDER BY id DESC LIMIT 1)
+		AND (pause_notice_state IS NULL OR pause_notice_state='deferred' AND $2 <> 'deferred')`, goalID, state, event, now)
+	if err != nil || state == "deferred" {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_goals SET pause_alerted_at=$2 WHERE id=$1`, goalID, now)
+	return err
 }
 
 // A long night can include both now and twelve hours later. Only a
