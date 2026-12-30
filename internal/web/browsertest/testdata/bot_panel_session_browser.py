@@ -460,6 +460,9 @@ def live_review(page, mode, first, second):
     print("Fresh proof preserved the unchecked bot and submitted only its sibling")
 
 
+OWN_READS = re.compile(r"^[^?]*/(bots|api/bots|api/comms)(/|\?|$)")  # what a Bots page and its cards ask for by themselves
+
+
 def signoffs(browser, view, plan):
     phone = view.startswith("phone")
     width, height = (412, 915) if phone else (1280, 800)
@@ -516,17 +519,22 @@ def signoffs(browser, view, plan):
                 button.evaluate("b => b.value = 'example'")
             elif case == "missing cookie":
                 # Each answer to the page itself brings a new cookie. On a busy machine one came before the press.
-                tabs.route(re.compile(r"^[^?]*/(bots|api/bots|api/comms)(/|\?|$)"), lambda route: route.abort())
+                tabs.route(OWN_READS, lambda route: route.abort())
                 for _ in range(30):  # an answer that was on its way already brings one too
                     tabs.clear_cookies(name="intelligence_panel_proof")
                     tab.wait_for_timeout(300)
                     if not any(c["name"] == "intelligence_panel_proof" for c in tabs.cookies()):
                         break
             elif replacement:
+                # The card asks again every 3 seconds, and for another account it rightly takes the panel away, which
+                # leaves nothing to press. On a busy machine that came before the press, so this tab asks no more.
+                tab.route(OWN_READS, lambda route: route.abort())
                 tabs.clear_cookies()
                 tabs.add_cookies([replacement])
                 tabs.new_page().goto(base_url + "/bots", wait_until="domcontentloaded")
                 assert any(c["name"] == "intelligence_panel_proof" for c in tabs.cookies())
+                if item == chat[0]:
+                    tab.wait_for_timeout(3500)  # as long as a busy machine can take to get here: past the card's next poll
             submit(tab, panel, item, 403)
             tabs.close()
         print(view, case, "both actions refused for all three kinds")
