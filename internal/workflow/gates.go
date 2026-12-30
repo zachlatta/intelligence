@@ -239,12 +239,19 @@ const checksRunning = `EXISTS (SELECT 1 FROM commands g WHERE g.kind='run_contai
 
 // tellChecksDone tells r's orchestrator that the checks of its gate step finished at sha, when that is what it waits
 // for: they failed, or the gate's review passed there. Otherwise the reviewer is still at work, whose verdict brings
-// the orchestrator back anyway.
+// the orchestrator back anyway. The land step is told too: when its review ran again, the checks do as well.
 func (e *Engine) tellChecksDone(ctx context.Context, tx pgx.Tx, r run, step int, sha, verdict, results string) error {
-	if !serviceCanTell(r) || r.Step != step || step >= len(r.Def.Steps) || r.Def.Steps[step].Kind != KindGate {
+	if !serviceCanTell(r) || r.Step != step || step >= len(r.Def.Steps) {
 		return nil
 	}
-	next := "This gate's review passed there too: run intelligence workflow next --run " + r.ID + " now."
+	landing := r.Def.Steps[step].ID == LandStepID
+	if !landing && r.Def.Steps[step].Kind != KindGate {
+		return nil
+	}
+	next, move := "This gate's review passed there too: run intelligence workflow next --run "+r.ID+" now.", "next"
+	if landing {
+		next, move = "The repeated review passed there too: run intelligence workflow land --run "+r.ID+" now.", "land"
+	}
 	if verdict == "passed" {
 		var review string
 		err := tx.QueryRow(ctx, `SELECT coalesce((SELECT result FROM gate_attestations WHERE run_id = $1 AND step = $2 AND sha = $3 AND kind = 'review'
@@ -253,7 +260,7 @@ func (e *Engine) tellChecksDone(ctx context.Context, tx pgx.Tx, r run, step int,
 			return err
 		}
 	} else {
-		next = "Run intelligence workflow next --run " + r.ID + " to read what failed and what to do about it."
+		next = "Run intelligence workflow " + move + " --run " + r.ID + " to read what failed and what to do about it."
 	}
 	if err := e.wakeForService(ctx, tx, &r, "Resumed: the gate's checks finished."); err != nil {
 		return err

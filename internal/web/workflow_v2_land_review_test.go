@@ -499,6 +499,10 @@ func TestV2LandRepeatsTheReviewAndKeepsTheSignoff(t *testing.T) {
 				return
 			}
 			f.g.deliver()
+			// Its orchestrator ended its turn when only the checks were left.
+			if got := f.g.lastMessage(f.run); !strings.Contains(got, "checks at "+f.head()[:12]+" passed") || !strings.Contains(got, "run intelligence workflow land --run "+f.run+" now") {
+				t.Errorf("after the checks passed its orchestrator was told %q", got)
+			}
 			f.move(f.orch, `{"move":"land"}`)
 			f.g.deliverUntil("it lands", func() bool {
 				return countRows(t, f.g.d, `SELECT count(*) FROM repo_land_requests WHERE run_id = $1 AND status = 'landed'`, f.run) == 1
