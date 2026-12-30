@@ -2372,6 +2372,16 @@ it: the end of a run (told to its bot as that of a run nobody asked for), the an
 told, or a promise, which closes as `replaced`. Its parts have no line in the chat and no notice (*Steps of a request*, above),
 also when they started after it was opened again, and it takes no run from another request that shares its turn.
 
+- `intelligence bot request open --id <n> --carrier <slug> --why <text>` opens one that still needs an end, with that live bot
+  as its carrier (`opened_carrier_bot_id`). The links alone would hand it back at once, so for such a request
+  `bot_request_facts_for` counts no answer, stop, repeat or dismissal from before `settled_at`, and names that bot as the
+  carrier whenever no other bot is at work on it. Later work moves and ends it as usual: a hand-on, run or goal takes it for as
+  long as it goes on, and an answer closes it, from the bot first asked or from the new carrier in its own chat (such as
+  `intelligence bot notify --reason asked --asked <n>`). So do `done` and `drop` from the carrier, and **Never mind**. Opening
+  is refused while another bot is at work on it. If the carrier is archived, the bot first asked carries it. If that one is
+  archived too, the request goes back to `unknown`, with no drop to show, and can be opened with another bot. A run launched for
+  it later still tells its bot of its end, once, as any run does.
+
 A request in any other state keeps the rules above, and `drop` is for its carrier alone.
 
 **Kept promises** (`internal/bot/followups.go`; migration `20261227T1956_bot_followups.sql`). A bot that
