@@ -50,6 +50,8 @@ type Command struct {
 	BotTurnKey string `json:"botTurnKey,omitempty"`
 	// received is when it came here, on this host's clock: before it waited for anything.
 	received time.Time
+	// mark is this delivery's, of a bot_turn_start (bot_start_marks.go).
+	mark *botStartMark
 }
 
 // arrived notes when the command came, unless that is known.
@@ -275,7 +277,8 @@ type CommandResult struct {
 	RunContainer         *RunContainerResult `json:"runContainer,omitempty"`    // run_container_*: what it did
 	Reused               bool                `json:"reused,omitempty"`          // bot_turn_start: it continued the bot's warm agent
 	ReuseSkipReason      string              `json:"reuseSkipReason,omitempty"` // bot_turn_start: why it did not continue ReuseAgentID
-	NotStarted           bool                `json:"notStarted,omitempty"`      // bot_turn_start failed, and certainly no agent got the turn
+	NotStarted           bool                `json:"notStarted,omitempty"`      // bot_turn_start failed, and certainly no agent got the turn from this delivery
+	NeverGiven           bool                `json:"neverGiven,omitempty"`      // with notStarted: nor from any earlier delivery (bot_start_marks.go)
 	BotStart             *BotStartTimes      `json:"botStart,omitempty"`        // bot_turn_start: how long each step took (botstarttimes.go)
 	BotFiles             *BotFilesResult     `json:"botFiles,omitempty"`        // bot_workspace_collect: what changed (bots.go)
 	BotSession           *BotSessionKept     `json:"botSession,omitempty"`      // bot_workspace_collect: whether the turn's session is kept (bot_sessions.go)
@@ -557,7 +560,8 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	cmd.arrived()
 	parsed, err := ParseCommand(cmd.Kind, cmd.Args)
 	if err != nil {
-		return CommandResult{NotStarted: cmd.Kind == BotTurnStartKind}, err
+		start := cmd.Kind == BotTurnStartKind
+		return CommandResult{NotStarted: start, NeverGiven: start && w.BotStartMarks.NeverGiven(cmd)}, err
 	}
 	if a, ok := parsed.(TrainArgs); ok {
 		return w.executeTrain(ctx, cmd, a)
@@ -1312,6 +1316,8 @@ type Runner struct {
 	Now     func() time.Time
 	Timeout time.Duration // per command; default 5 minutes
 	Retry   time.Duration // between attempts to report a result; default 2s
+	// NeverGiven is BotStartMarks.NeverGiven, for a bot_turn_start that expired before Exec; nil: not known.
+	NeverGiven func(cmd Command) bool
 
 	mu       sync.Mutex
 	running  map[string]bool
@@ -1404,7 +1410,7 @@ func (r *Runner) run(ctx context.Context, cmd Command) CommandUpdate {
 	if !cmd.ExpiresAt.IsZero() && now().After(cmd.ExpiresAt) {
 		u := CommandUpdate{ID: cmd.ID, Status: CommandFailed, Error: "expired before the host could start it"}
 		if cmd.Kind == BotTurnStartKind {
-			u.Result = json.RawMessage(`{"notStarted":true}`)
+			u.Result, _ = json.Marshal(CommandResult{NotStarted: true, NeverGiven: r.NeverGiven != nil && r.NeverGiven(cmd)})
 		}
 		return u
 	}

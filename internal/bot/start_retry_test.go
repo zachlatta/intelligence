@@ -250,6 +250,33 @@ func TestAnUncertainStartIsNeverRetriedByItself(t *testing.T) {
 	}
 }
 
+// A host that notes what it gives to agents knows of every delivery, also after a restart.
+func TestAStartThatWasNeverGivenIsRetriedHoweverOftenItWasDelivered(t *testing.T) {
+	t.Parallel()
+	for _, runtime := range []string{RuntimePaseo, RuntimeContainer} {
+		t.Run(runtime, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.bot(f.ann, "chief")
+			m := f.post("chief", "Pay the invoice.")
+			f.pass()
+			id := f.commands(hostclient.BotTurnStartKind)[0].ID
+			f.exec(`UPDATE bot_turns SET runtime = $2 WHERE id = $1`, m.TurnID, runtime)
+			f.exec(`UPDATE commands SET sent_at = $2, attempts = 3 WHERE id = $1`, id, f.clock.Now())
+			f.finish(id, hostclient.CommandFailed, hostclient.CommandResult{NotStarted: true, NeverGiven: true}, noEnv)
+			turn, _ := f.turn(m.TurnID)
+			if turn.Status != TurnQueued || turn.StartFailures != 1 || turn.StartUncertain || turn.StartRetryAt == nil {
+				t.Fatalf("turn = %+v", turn)
+			}
+			f.clock.Add(time.Minute)
+			f.pass()
+			if f.starts() != 2 {
+				t.Fatalf("starts = %d, want the retry", f.starts())
+			}
+		})
+	}
+}
+
 func TestAStartNoHostTookIsRetriedAndCannotBeTakenLater(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)

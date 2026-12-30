@@ -488,7 +488,8 @@ func gateAfreshTx(ctx context.Context, tx pgx.Tx, id string) (bool, error) {
 
 // startFailureOf is what a finished bot_turn_start with no agent says. It is certain that nothing
 // started when the command never left the server (a start still undelivered is expired here, under
-// its row lock, so no host can take it afterwards), or when the only host delivery of it says so.
+// its row lock, so no host can take it afterwards), or when the host says so: of every delivery of it
+// (neverGiven; a command keeps its host), or, from an older host, of the only one.
 func startFailureOf(ctx context.Context, tx pgx.Tx, commandID string, c commandRow, now time.Time) (startFailure, error) {
 	f := startFailure{why: c.errText}
 	if f.why == "" {
@@ -514,7 +515,7 @@ func startFailureOf(ctx context.Context, tx pgx.Tx, commandID string, c commandR
 		f.why = "expired before the host was connected to receive it"
 	}
 	f.certain = sent == nil && status == hostclient.CommandExpired ||
-		c.status == hostclient.CommandFailed && c.result.NotStarted && attempts <= 1
+		c.status == hostclient.CommandFailed && (c.result.NeverGiven || c.result.NotStarted && attempts <= 1)
 	return f, nil
 }
 

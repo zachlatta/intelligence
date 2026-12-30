@@ -116,7 +116,8 @@ func partyTx(ctx context.Context, tx pgx.Tx, account int64, host, agent string) 
 			JOIN commands c ON c.host = $2 AND c.kind = 'bot_turn_start' AND c.created_at BETWEEN f.made - interval '2 hours' AND f.made + interval '10 minutes'
 			WHERE c.result->>'agentId' = f.id OR coalesce(c.result->>'agentId', '') = '' AND c.sent_at IS NOT NULL
 				AND f.made <= c.expires_at + interval '1 hour' AND coalesce(c.args->'container', 'null') = 'null'
-				AND NOT (c.status = 'failed' AND c.attempts <= 1 AND coalesce(c.result->>'notStarted', '') = 'true')
+				AND NOT (c.status = 'failed' AND (coalesce(c.result->>'neverGiven', '') = 'true'
+					OR c.attempts <= 1 AND coalesce(c.result->>'notStarted', '') = 'true'))
 		)
 		SELECT f.id, f.recorded, coalesce(o.bot, ''), coalesce(o.known, false) FROM family f LEFT JOIN ofbot o ON o.id = f.id`, agent, host, account)
 	if err != nil {

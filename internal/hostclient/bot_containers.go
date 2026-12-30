@@ -186,7 +186,7 @@ func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTur
 	ag := CreateAgentArgs{WorkspaceID: ws.ID, Cwd: runner.BotWorkDir, Provider: a.Provider, Model: a.Model, Thinking: a.Thinking, Mode: a.Mode,
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
 	create := func(ctx context.Context, c *paseo.Client) (CommandResult, error) {
-		res, err := createBotAgent(ctx, c, nil, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
+		res, err := createBotAgent(ctx, c, nil, env, ag, cmd, key+":agent", key+":agent:retry:"+cmd.ID)
 		res.WorkspaceID = cmp.Or(res.WorkspaceID, ws.ID)
 		if err != nil {
 			return res, fmt.Errorf("bot agent: %w", err)

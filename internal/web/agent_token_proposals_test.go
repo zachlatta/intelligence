@@ -1017,27 +1017,31 @@ func TestProposalApprovalNeedsTheTurnsAgentOnRecord(t *testing.T) {
 	// The agents of the bot's other starts are its own: one that was replaced or came late, whether its
 	// answer has come or not.
 	needsExec(t, d, `INSERT INTO agents (host, id, workspace_id, created_at) VALUES ('host-1', 'agent-late', 'w-app', now()), ('host-1', 'agent-before', 'w-app', now() - interval '1 hour')`)
-	start := func(bot, status, result string, sent bool) string {
+	start := func(bot, status, result string, sent bool, attempts int) string {
 		t.Helper()
 		return needsValue[string](t, d, `INSERT INTO commands (host, kind, args, status, result, attempts, created_at, expires_at, sent_at)
-			VALUES ('host-1', 'bot_turn_start', jsonb_build_object('botId', $1::text), $2, nullif($3, '')::jsonb, 1, now() - interval '1 minute', now() + interval '9 minutes', CASE WHEN $4 THEN now() END) RETURNING id::text`,
-			bot, status, result, sent)
+			VALUES ('host-1', 'bot_turn_start', jsonb_build_object('botId', $1::text), $2, nullif($3, '')::jsonb, $5, now() - interval '1 minute', now() + interval '9 minutes', CASE WHEN $4 THEN now() END) RETURNING id::text`,
+			bot, status, result, sent, attempts)
 	}
 	check("another agent, no start open", "agent-1", "agent-late", 200, "")
 	for what, c := range map[string]struct {
 		status, result string
 		sent           bool
+		attempts       int
 		want           int
 	}{
-		"answered with that agent":    {"succeeded", `{"agentId":"agent-late"}`, true, 403},
-		"answered with another agent": {"succeeded", `{"agentId":"agent-1"}`, true, 200},
-		"sent, no answer yet":         {"sent", "", true, 403},
-		"running on the host":         {"running", "", true, 403},
-		"failed, and nobody can say":  {"failed", `{}`, true, 403},
-		"failed, nothing started":     {"failed", `{"notStarted":true}`, true, 200},
-		"never sent":                  {"expired", "", false, 200},
+		"answered with that agent":                 {"succeeded", `{"agentId":"agent-late"}`, true, 1, 403},
+		"answered with another agent":              {"succeeded", `{"agentId":"agent-1"}`, true, 1, 200},
+		"sent, no answer yet":                      {"sent", "", true, 1, 403},
+		"running on the host":                      {"running", "", true, 1, 403},
+		"failed, and nobody can say":               {"failed", `{}`, true, 1, 403},
+		"failed, nothing started":                  {"failed", `{"notStarted":true}`, true, 1, 200},
+		"failed again, and only the last is known": {"failed", `{"notStarted":true}`, true, 2, 403},
+		"failed again, and never given":            {"failed", `{"notStarted":true,"neverGiven":true}`, true, 2, 200},
+		"done after one never given":               {"succeeded", `{"neverGiven":true}`, true, 2, 403},
+		"never sent":                               {"expired", "", false, 1, 200},
 	} {
-		cmd := start(b.ID, c.status, c.result, c.sent)
+		cmd := start(b.ID, c.status, c.result, c.sent, c.attempts)
 		says := ""
 		if c.want == 403 {
 			says = ownWords
@@ -1048,10 +1052,10 @@ func TestProposalApprovalNeedsTheTurnsAgentOnRecord(t *testing.T) {
 	}
 	other, otherTurn := startedBotTurn(t, h, "fern")
 	knownTurn(t, d, otherTurn, "agent-of-fern")
-	start(b.ID, "sent", "", true)
+	start(b.ID, "sent", "", true, 1)
 	needsExec(t, d, `UPDATE agents SET created_at = now() WHERE id = 'agent-of-fern'`)
 	check("a start open, the agent of another bot", "agent-1", "agent-of-fern", 200, "")
-	start(other.ID, "succeeded", `{"agentId":"agent-late"}`, true)
+	start(other.ID, "succeeded", `{"agentId":"agent-late"}`, true, 1)
 	check("a start open, an agent another bot's start made", "agent-1", "agent-late", 200, "")
 
 	// So a token that such an agent asked for acts as the bot.

@@ -582,7 +582,7 @@ func (b *Client) newRunner() *Runner {
 			b.syncSchedules(ctx) // so the server has the change before the command's result
 		}
 		return res, err
-	}}
+	}, NeverGiven: func(cmd Command) bool { return b.Watcher.BotStartMarks.NeverGiven(cmd) }}
 }
 
 func (b *Client) runCommands(ctx context.Context, runner *Runner) {

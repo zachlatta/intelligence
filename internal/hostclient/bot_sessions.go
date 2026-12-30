@@ -160,7 +160,8 @@ const (
 )
 
 // resumeBotSession has the turn go on with the session its start names. It answers why it does not, and errors only
-// when the agent may have got the turn: a new agent would then run it a second time.
+// when the agent may have got the turn (a new agent would then run it a second time) or no agent can be given it
+// (botStartMark.set).
 func (w *Watcher) resumeBotSession(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, workspace string, clock *botStartClock) (res CommandResult, from *paseo.Cursor, why string, err error) {
 	k, s := w.botSessions(), a.Container.Session
 	if s == nil || k == nil {
@@ -228,10 +229,14 @@ func (w *Watcher) resumeBotSession(ctx context.Context, c *paseo.Client, cmd Com
 		return leave(skipSettings, err)
 	}
 	times.HandoffUnixMs = clock.last.UnixMilli()
+	if err := cmd.mark.set(); err != nil {
+		return CommandResult{}, nil, "", err
+	}
 	err = c.SendMessage(ctx, ag.ID, a.TurnPrompt, cmd.ID, paseo.Steer)
 	clock.lap(&clock.times.SendMs)
 	if err != nil {
 		if paseo.NotSent(err) || paseo.Refused(err) {
+			cmd.mark.takeBack()
 			return leave(skipSend, err)
 		}
 		return CommandResult{}, nil, "", &mayHaveStartedError{fmt.Errorf("sending the turn to the bot's agent: %w", err)}

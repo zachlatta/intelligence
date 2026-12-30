@@ -492,9 +492,11 @@ func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (Comm
 		if a.Container != nil {
 			start = w.startBotContainerTurn
 		}
+		cmd.mark = w.BotStartMarks.command(cmd.ID)
 		res, err := start(ctx, cmd, a)
 		var maybe *mayHaveStartedError
 		res.NotStarted = err != nil && !errors.As(err, &maybe)
+		res.NeverGiven = res.NotStarted && cmd.mark != nil && !cmd.mark.failed && w.BotStartMarks.NeverGiven(cmd)
 		return res, err
 	}
 	return CommandResult{}, fmt.Errorf("unknown command kind %q", cmd.Kind)
@@ -509,29 +511,38 @@ func (e *mayHaveStartedError) Unwrap() error { return e.error }
 
 // createBotAgent is createAgent for a bot's turn. A failure is a mayHaveStartedError unless the
 // request never left this host, or the daemon refused it and keeps no agent (archived ones
-// included) with the command's label. A check that does not prove so leaves the start in doubt.
-func createBotAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.Dir, env map[string]string, a CreateAgentArgs, cmdID, key, freshKey string) (CommandResult, error) {
+// included) with the command's label. A check that does not prove so leaves the start in doubt. cmd's mark is
+// made before the request, and taken back with that proof.
+func createBotAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.Dir, env map[string]string, a CreateAgentArgs, cmd Command, key, freshKey string) (CommandResult, error) {
 	if _, err := LoginEnv(creds, a.Provider, a.Login); err != nil {
 		return CommandResult{}, err
 	}
-	res, err := createAgent(ctx, c, creds, env, a, cmdID, key, freshKey)
+	if err := cmd.mark.set(); err != nil {
+		return CommandResult{}, err
+	}
+	res, err := createAgent(ctx, c, creds, env, a, cmd.ID, key, freshKey)
 	if err == nil && res.AgentID == "" {
 		err = errors.New("the Paseo daemon started no agent")
 	}
-	if err == nil || paseo.NotSent(err) {
+	if err == nil {
+		return res, nil
+	}
+	if paseo.NotSent(err) {
+		cmd.mark.takeBack()
 		return res, err
 	}
 	if paseo.Refused(err) {
 		began := time.Now()
-		made, lerr := c.HasAgentLabelled(ctx, "intelligence.command", cmdID)
+		made, lerr := c.HasAgentLabelled(ctx, "intelligence.command", cmd.ID)
 		took := time.Since(began).Round(time.Millisecond)
 		switch {
 		case lerr != nil:
-			log.Printf("bot start %s refused; whether it left an agent is unknown (%s): %v", cmdID, took, lerr)
+			log.Printf("bot start %s refused; whether it left an agent is unknown (%s): %v", cmd.ID, took, lerr)
 		case made:
-			log.Printf("bot start %s refused, but it left an agent (%s)", cmdID, took)
+			log.Printf("bot start %s refused, but it left an agent (%s)", cmd.ID, took)
 		default:
-			log.Printf("bot start %s refused and left no agent (%s)", cmdID, took)
+			log.Printf("bot start %s refused and left no agent (%s)", cmd.ID, took)
+			cmd.mark.takeBack()
 			return res, err
 		}
 	}
@@ -656,7 +667,7 @@ func (w *Watcher) startBotTurnSteps(ctx context.Context, cmd Command, a BotTurnS
 	ag := CreateAgentArgs{WorkspaceID: wsID, Cwd: dir, Provider: a.Provider, Model: model, Thinking: thinking, Mode: a.Mode,
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
 	gen := w.antigravityLeaseGen()
-	res, err := createBotAgent(ctx, c, w.Credentials, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
+	res, err := createBotAgent(ctx, c, w.Credentials, env, ag, cmd, key+":agent", key+":agent:retry:"+cmd.ID)
 	clock.lap(&clock.times.CreateMs)
 	res.WorkspaceID = cmp.Or(res.WorkspaceID, wsID)
 	res.ReuseSkipReason = skipReason
@@ -709,7 +720,7 @@ func botEnvFingerprint(env map[string]string) string {
 // directory, on the same provider, model and launch environment, not errored), reloading it first
 // if idle-closed, archived or holding an Antigravity token from before a lease rotation. It returns
 // why it fell back when ok is false and err is nil, and errors only when the agent may have got the
-// turn: a new agent would then run it a second time.
+// turn (a new agent would then run it a second time) or no agent can be given it (botStartMark.set).
 func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, dir, model, text, envHash string, clock *botStartClock) (CommandResult, string, bool, error) {
 	unlock, err := w.lockAgent(ctx, a.ReuseAgentID)
 	clock.lap(&clock.times.LockMs)
@@ -774,10 +785,14 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 	if err := noteAgentTurn(dir, ag.ID, a.TurnID); err != nil {
 		return CommandResult{}, "note_turn_failed", false, nil
 	}
+	if err := cmd.mark.set(); err != nil {
+		return CommandResult{}, "", false, err
+	}
 	err = c.SendMessage(ctx, ag.ID, text, cmd.ID, paseo.Steer)
 	clock.lap(&clock.times.SendMs)
 	if err != nil {
 		if paseo.NotSent(err) || paseo.Refused(err) {
+			cmd.mark.takeBack()
 			return CommandResult{}, "send_refused", false, nil
 		}
 		return CommandResult{}, "", false, &mayHaveStartedError{fmt.Errorf("sending the turn to the bot's agent: %w", err)}

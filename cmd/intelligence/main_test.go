@@ -302,6 +302,21 @@ func TestHostAutoUpdateCanBeTurnedOff(t *testing.T) {
 	}
 }
 
+func TestHostKeepsTheMarksOfBotStartsInItsStateDirectory(t *testing.T) {
+	home := t.TempDir()
+	m := botStartMarks(home)
+	if m == nil || m.Dir != filepath.Join(home, ".local", "state", "intelligence-host", "bot-starts") {
+		t.Fatalf("marks = %+v", m)
+	}
+	cmd := hostclient.Command{ID: "start", Kind: hostclient.BotTurnStartKind, Attempt: 1}
+	if !m.NeverGiven(cmd) {
+		t.Error("the store was not opened")
+	}
+	if botStartMarks("") != nil {
+		t.Error("a store with no home directory")
+	}
+}
+
 func TestHostPaseoHome(t *testing.T) {
 	base := map[string]string{"HOST_SERVER": "https://x", "DEVBOX_TOKEN": "t", "HOME": "/home/someone"}
 	c, err := hostConfig(env(base), func() (string, error) { return "h", nil })

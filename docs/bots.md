@@ -1003,8 +1003,14 @@ turn settling asks for the next as soon as it is due:
   seconds, then doubling to 5 minutes (a one-time routine's scheduled run: to 15 once it has failed
   for an hour), for 24 hours. It is
   certain when the server refused the start (no eligible model, say), when the command expired
-  before any host was sent it, or when the host, sent it once, answers `notStarted`: it failed before
-  asking Paseo for an agent, or Paseo refused and keeps no agent with the command's label. The bot's
+  before any host was sent it, or when the host answers `neverGiven`, or, sent it once, `notStarted`. `notStarted`
+  is of that delivery: it failed before asking Paseo for an agent, or Paseo refused and keeps no agent with
+  the command's label. `neverGiven` is of every delivery, so a start that a restart of the host client
+  cut off, and that then fails, is retried too. For it the host notes the command in
+  `~/.local/state/intelligence-host/bot-starts` (`internal/hostclient/bot_start_marks.go`) just before each
+  request that can give an agent the turn, on the host and in a container, and takes back only its own note, with
+  the same proof. It does not make the request without the note, keeps notes for 7 days, and does not say
+  `neverGiven` when they cannot be read, or of a command sent again that is older than the directory. The bot's
   other turns run meanwhile, and a new message in the thread joins the waiting turn and has it tried
   at once. When the time is up, or a retry cannot help (a start too large to send, a runtime this
   server lacks), or it is not certain (a start sent with no answer, or an older host's failure), the

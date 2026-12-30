@@ -1313,6 +1313,7 @@ func runHost(ctx context.Context) error {
 	if home != "" {
 		b.Watcher.FreshAgentsFile = filepath.Join(home, ".local", "state", "intelligence-host", "fresh-agents.json")
 	}
+	b.Watcher.BotStartMarks = botStartMarks(home)
 	if c.AgentEnv != nil {
 		b.Watcher.AgentEnv = c.AgentEnv
 		log.Printf("agents reach their providers through %s", c.AgentEnv["HTTPS_PROXY"])
@@ -1466,6 +1467,19 @@ func runHost(ctx context.Context) error {
 	}
 	log.Printf("intelligence host %s streaming as %s to %s (self-update %v)", v, c.Name, c.Server, b.Update != nil)
 	return b.Run(ctx)
+}
+
+// botStartMarks is the store of which bot turns' starts may have reached an agent, in home's state directory. One that
+// cannot be opened is still used: it is opened again at each start, which fails without it.
+func botStartMarks(home string) *hostclient.BotStartMarks {
+	if home == "" {
+		return nil
+	}
+	m := &hostclient.BotStartMarks{Dir: filepath.Join(home, ".local", "state", "intelligence-host", "bot-starts")}
+	if err := m.Open(); err != nil {
+		log.Printf("the marks of bot starts: %v", err)
+	}
+	return m
 }
 
 // runAgentsSync is the writer of the provider wrapper's note for home's user: the run workspaces,

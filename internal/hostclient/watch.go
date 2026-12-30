@@ -86,13 +86,16 @@ type Watcher struct {
 	// FreshAgentsFile keeps, for the next host client, which Antigravity agents hold the login as it is
 	// leased now (freshagents.go); "" keeps none.
 	FreshAgentsFile string
-	botGateTimeout  time.Duration                    // a gate command's limit; default 30s (tests shorten it)
-	slowBotStart    time.Duration                    // a bot turn's start past this is logged; default 5s (tests shorten it)
-	botTranscripts  sync.Map                         // turn ID -> *botTranscript until the last upload or collection
-	botLive         sync.Map                         // turn ID -> *liveBotTurn while a container turn is watched
-	runTranscripts  sync.Map                         // runner.RunContainerRef -> *runTranscript
-	botDirLocks     sync.Map                         // bot folder -> *sync.Mutex (lockBotDir)
-	logf            func(format string, args ...any) // default log.Printf
+	// BotStartMarks keeps which bot turns' starts may have reached an agent (bot_start_marks.go); nil: none,
+	// and a start that was delivered more than once is then in doubt.
+	BotStartMarks  *BotStartMarks
+	botGateTimeout time.Duration                    // a gate command's limit; default 30s (tests shorten it)
+	slowBotStart   time.Duration                    // a bot turn's start past this is logged; default 5s (tests shorten it)
+	botTranscripts sync.Map                         // turn ID -> *botTranscript until the last upload or collection
+	botLive        sync.Map                         // turn ID -> *liveBotTurn while a container turn is watched
+	runTranscripts sync.Map                         // runner.RunContainerRef -> *runTranscript
+	botDirLocks    sync.Map                         // bot folder -> *sync.Mutex (lockBotDir)
+	logf           func(format string, args ...any) // default log.Printf
 
 	visOnce    sync.Once
 	visibility *visibilityCache
