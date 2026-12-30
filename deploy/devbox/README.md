@@ -357,7 +357,7 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   and the host client writes it RAM-only as `pdw-ingest.env` (`PDW_API_URL`, `PDW_INGEST_SECRET` and
   `AGENT_SESSIONS_ACCOUNT`), which starts the uploader unit. The server refuses to start on a key
   shorter than 32 characters, or one equal to another PDW token it holds (`DEVBOXES_PDW_ISSUER_TOKEN`,
-  `PDW_SECRET_TOKEN`, `PDW_API_KEY`, `PDW_NOTIFY_KEY`). Unset, boxes upload nothing.
+  `PDW_SECRET_TOKEN`, `PDW_API_KEY`, `PDW_NOTIFY_KEY`). Unset, boxes send PDW nothing (Session relay, below).
   The teardown of a box that was ever ready, for whatever reason, sends the last sessions before
   anything is revoked: once its runs have ended or been evacuated and their agents stopped, the
   reconciler queues `devbox_upload_sessions`, and the host client stops the uploader and runs `pdw
@@ -402,8 +402,9 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   - *Its owner is told once* (Web Push and the notification feed, `session_notice_at`): after the
     second failed try, with why and until when it can still be saved, or as the wipe starts if there is
     no time for another. If a later try works, a second notice says so.
-  - *With no upload key set* a box is wiped without waiting, which could not help, and its owner gets
-    the same one notice, unless no agent was seen on it and it said within the last 5 minutes that it
+  - *With no upload key set* the box holds no PDW key, and its sessions go through Intelligence to a
+    permanent host instead (Session relay, below), under these same rules. Where no permanent host
+    collects them, a box is wiped without waiting, which could not help, and its owner gets the same one notice, unless no agent was seen on it and it said within the last 5 minutes that it
     has no session files. One that has not said lately (it is offline) may have some, so that is told.
   - *What "confirmed" shows* (`sessions_confirmed_at`): PDW answered 2xx to every batch, so its inbox
     has every complete line pdw read from the session files; the host client could open them all, and pdw
@@ -417,6 +418,45 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   when it last finished a pass (`devbox_instances.pdw_upload_running`, `pdw_upload_last_pass_at`);
   one that is not running, or has finished no pass for 15 minutes, shows in `pdw_upload_problem` and
   in the box's history, and the box stays ready.
+- **Session relay.** Without `DEVBOXES_PDW_INGEST_SECRET`, a box's session files reach a permanent
+  host, whose own uploader sends them to PDW with every other agent's. It needs no key but each host's
+  own, and `INTELLIGENCE_SECRETS_KEY` on the server.
+  1. The box's host client sends each Claude Code, Codex, pi and Antigravity session file, whole, every
+     5 minutes if it has grown, and once more for `devbox_upload_sessions` at its teardown. It follows no
+     symlink, of a file or of any directory on the way to one. A rollout that Codex compressed is sent
+     unpacked, under its first name. With each pass it lists what it has (`burst_session_lists`),
+     and at its teardown it looks again each time it asks how far its files are.
+  2. The server takes files only from an active burst devbox, as that box's own, and keeps them sealed
+     with `INTELLIGENCE_SECRETS_KEY` (`burst_session_copies`, `burst_session_chunks`), as it does a
+     run's work on its way home. A longer copy replaces a shorter one, never the other way around.
+     A box whose wipe began, or that lost its key, while it sent is refused at the end.
+  3. A permanent host that runs containers (`HOST_RUNNER=on`, `HOST_RUNNER_TRANSCRIPTS_DIR` not `off`;
+     no laptop) looks for them every 15 seconds, and every 2 while some come. One host has a
+     box's new sessions (`burst_session_homes`); another takes over when it has not asked for 5 minutes. A
+     session that a host has fetched stays that host's (`burst_session_copies.host`), so no two hosts upload
+     the same lines to PDW: what it grew by waits, sealed, until that host is back. Only one that a host
+     never confirmed, and that may collect no more (archived, removed, made a laptop), goes to another. The host
+     writes each file under `HOST_RUNNER_TRANSCRIPTS_DIR`, following no symlink below it, checks its
+     sum, has it on disk, and only then confirms it, and the server deletes its contents. A longer file already
+     there stays. A host that may collect no more can neither read nor confirm.
+     `<id>` is the box's `devbox_instances.id`, in the form of a run's copies so that the uploader reads them:
+     `.claude/projects/intelligence-run-<id>/`, `.codex/sessions/intelligence-run-<id>/YYYY/MM/DD/`,
+     `.pi/agent/sessions/intelligence-run-<id>/` and
+     `.intelligence/antigravity-sessions/intelligence-run-<id>-<session>/`.
+  4. The last upload counts as `sent` once every file is confirmed, and the box is wiped early only if the
+     server finds so too: no copy waits here, not even of a file that is gone from the box, and each file
+     that the box listed for that upload, or counted since, is saved in its latest version. The retries, pauses, notice, hard end
+     and spend cap are those above.
+
+  Limits: 256 MiB a file, 1 GiB and 4,096 files a box. When only files that can never be saved are left (over a
+  limit, behind a symlink, or not named as the tool names them) the wipe does not wait for them. One that could
+  not be read or unpacked is tried again like any failed upload. What is not saved is told with counts, each file
+  once, by its latest version: `1 of 5 session files saved on host-1, 1 more kept sealed in Intelligence
+  until a permanent host collects them, 1 only in an earlier version, 2 never sent`. A copy that waits is
+  collected after the wipe too, and is deleted 7 days after its box is gone, which the box's history then says.
+  Where no permanent host has asked for a day, boxes send nothing and are wiped as with uploads off.
+  "Saved" shows that the file is on the permanent host's disk, not that PDW has it yet. No log, event or
+  command names a session file or holds any of it.
 - **SSH trust material.** `devbox-install` reports the box's Ed25519 host public key and SHA256
   fingerprint, which Intelligence stores on `devbox_instances` and distributes to enrolled fleet
   hosts over their stream (written to `~/.config/intelligence/devbox_known_hosts` and a managed

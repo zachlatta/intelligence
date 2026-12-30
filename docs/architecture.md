@@ -624,7 +624,9 @@ The hierarchy is hosts > workspaces > agents:
   `pdw_upload_problem`, and of its last session upload, `session_files`,
   `session_files_at`, `ran_agent_at`, `final_upload_lead_min`,
   `final_upload_started_at`, `final_upload_retry_at`, `sessions_confirmed_at` and
-  `session_notice_at` (`deploy/devbox/README.md`, Session uploads),
+  `session_notice_at` (`deploy/devbox/README.md`, Session uploads; `burst_session_copies`,
+  `burst_session_chunks`, `burst_session_lists`, `burst_session_homes` and `burst_session_collectors` hold session files on their
+  way to a permanent host, sealed: Session relay there),
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
   `reboot`, `unlock` or `connect`; and what a restarted server resumes provisioning from:
   `spec_json`, `provider_order_id`, `order_placed_at` and the lease `create_token`/`create_lease_until`, with
@@ -1036,6 +1038,9 @@ While a run waits to leave its devbox it counts as active, so the devbox is not 
 as idle, and nothing wakes its agent there: the stall watchdog (its second try of a failed wake-up
 included), login recovery and a returned model leave it alone, and an answer, message or additional
 input is kept for the agent that starts at home.
+
+The box's agent session files leave it on a way of their own, for as long as it lives and once more before its
+wipe, sealed on the server in the same manner: `deploy/devbox/README.md`, Session relay.
 
 **Going back to a server from before this.** Fix forward instead: an older server asks a devbox for the
 push that newer clients refuse, and cannot read the work saved here, so a run on its way home would go on

@@ -201,9 +201,10 @@ type app struct {
 	schedules        *schedule.Service // workflow schedules: fires them and changes them
 	mail             *email.Service    // reads connected mailboxes; nil when email triggers are off
 	broker           *subbroker.Broker
-	pdwTokens        *pdwtokens.Issuer   // nil: hosts get no PDW access
-	runCreds         *runcreds.Store     // V2 run credentials (irt_) and gateway tokens (igt_)
-	secretAdmin      *secretbroker.Admin // V2 secret broker policy: catalog, grants, approval decisions
+	sessions         *devbox.SessionRelay // devboxes' session files on their way to a permanent host; nil: off
+	pdwTokens        *pdwtokens.Issuer    // nil: hosts get no PDW access
+	runCreds         *runcreds.Store      // V2 run credentials (irt_) and gateway tokens (igt_)
+	secretAdmin      *secretbroker.Admin  // V2 secret broker policy: catalog, grants, approval decisions
 	devboxRec        *devbox.Reconciler
 	devboxDet        *devbox.Detector
 	sched            *scheduler.Scheduler
@@ -394,9 +395,11 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	if a.pdwTokens = pdwtokens.NewIssuer(cfg.DevboxPDW, cfg.DB, cfg.SecretBox); a.pdwTokens != nil {
 		a.pdwTokens.Now = cfg.Now
 	}
+	a.sessions = sessionRelay(cfg)
 	a.devboxRec = cfg.DevboxReconciler
 	a.devboxDet = cfg.DevboxDetector
 	if a.devboxRec != nil {
+		a.devboxRec.SessionRelay = a.sessions != nil
 		if a.devboxRec.DB == nil {
 			a.devboxRec.DB = cfg.DB
 		}
@@ -744,6 +747,11 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /ssh-targets", a.page(func(v viewer) http.HandlerFunc { return sshTargetsPage(cfg, v) }))
 	mux.HandleFunc("PUT /api/workflow-runs/{id}/handover", a.storeHandover)
 	mux.HandleFunc("GET /api/workflow-runs/{id}/handover", a.loadHandover)
+	mux.HandleFunc("POST /api/devbox-sessions/offer", a.offerSessions())
+	mux.HandleFunc("PUT /api/devbox-sessions", a.storeSession)
+	mux.HandleFunc("POST /api/devbox-sessions/collect", a.collectSessions())
+	mux.HandleFunc("GET /api/devbox-sessions/{id}", a.loadSession)
+	mux.HandleFunc("POST /api/devbox-sessions/{id}/collected", a.sessionCollected())
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/{secret}/delete", a.write(a.deleteRunSecret))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/input", a.runInput)
 	mux.HandleFunc("POST /api/workflow-standing-inputs", a.createStandingInput)

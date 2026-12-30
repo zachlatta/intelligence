@@ -673,6 +673,18 @@ origin (another site's request is refused with 403), and those with a body must 
 - `GET /api/workflow-runs/{id}/handover[?id=]` with `Authorization: Bearer <host key>`: that bundle, for
   the run's home host only (403 otherwise; 409 once collected, replaced or expired). `X-Handover-Branch`,
   `-Head` and `-Sha256` describe it. The bytes are in no SQL answer but sealed.
+- The devbox session relay (`deploy/devbox/README.md`), each with `Authorization: Bearer <host key>`:
+  - `POST /api/devbox-sessions/offer` `{"files": [{"kind", "path", "bytes", "sha256"}], "others", "never", "counted", "ageMs"}`, an
+    active burst devbox only (403): `{"on", "states", "waiting"}`, for each file `wanted`, `held` (sealed
+    here), `saved` (on a permanent host) or `refused` (over a limit, badly named, or without a sum as the box
+    cannot send it), and how many copies of the box's are held. `others` counts files it cannot name, `never` those of them that no try can save (a file has its own `never`), `counted` is
+    the box's own count of its session files then, and `ageMs` how long ago it looked.
+  - `PUT /api/devbox-sessions` with the file as the body and those four fields as a query in
+    `X-Session-File`: 400 for a bad name or a body not as announced, 413 over a limit, 409 when nobody collects.
+  - `POST /api/devbox-sessions/collect` `{}`, a permanent host only: `{"copies"}`, those that wait for it.
+  - `GET /api/devbox-sessions/{id}`: one's bytes, and `POST /api/devbox-sessions/{id}/collected` `{"bytes",
+    "sha256"}`: it is on disk. Both 403 for any host but the one the file goes to, and
+    for that one once it may collect no more (archived, removed, ephemeral or intermittent).
 - `POST /api/v2/runs/{id}/credentials` with
   `{"container_id", "generation", "image_digest"}` and `Authorization: Bearer <the host key>`: a
   container's `irt_` root (Run credentials, above). 201 `{"credential_id", "token", "generation",

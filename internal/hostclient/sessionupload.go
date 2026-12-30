@@ -45,6 +45,8 @@ type SessionUploadResult struct {
 	Detail  string `json:"detail,omitempty"`
 	// NoSessionFiles: the box looked and has none. Only this shows that it has nothing to save.
 	NoSessionFiles bool `json:"noSessionFiles,omitempty"`
+	// LeftOut: every other session file is saved, and this many never will be, whatever is tried.
+	LeftOut int `json:"leftOut,omitempty"`
 }
 
 // SessionUploaderStatus is how the box's uploader is doing, sent with each lease sync.
@@ -58,6 +60,7 @@ type SessionUploader struct {
 	Home    string
 	EnvFile string        // devboxsecrets.PDWIngestFile, in RAM
 	Limit   time.Duration // default DefaultFinalUploadLimit
+	Relay   *SessionRelay // sends the sessions through the server while the box has no upload key
 	// Run runs a command and returns its output; nil env: the host client's own. Tests replace it.
 	Run func(ctx context.Context, env []string, name string, args ...string) ([]byte, error)
 }
@@ -101,6 +104,11 @@ func (u *SessionUploader) Final(ctx context.Context) SessionUploadResult {
 	// read before anything else: the lease sync removes it once the server stops sending the key
 	key, err := os.ReadFile(u.EnvFile)
 	if errors.Is(err, os.ErrNotExist) {
+		if u.Relay != nil {
+			if res, on := u.Relay.Final(ctx); on {
+				return res
+			}
+		}
 		files, unread := sessionFiles(u.Home)
 		return SessionUploadResult{Outcome: SessionsSkipped, Detail: "the box had no upload key", NoSessionFiles: files+unread == 0}
 	}

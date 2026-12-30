@@ -65,6 +65,8 @@ type savingBox struct {
 	createdAt, hardEnd         time.Time
 	hourlyUSD, monthlyUSD, cap float64
 	problem                    string // why its last try failed, as recorded
+	uploads                    bool   // its sessions go somewhere before its wipe (loadSaving)
+	relay                      relayed
 }
 
 func loadSavingBox(ctx context.Context, tx pgx.Tx, id string) (b savingBox, err error) {
@@ -114,21 +116,22 @@ func (r *Reconciler) wipeBy(b savingBox, started time.Time) time.Time {
 	return by
 }
 
-// uploadLead is how much earlier than its wipe a hard-end teardown starts (UploadRetryMargin).
-func (r *Reconciler) uploadLead() time.Duration {
-	if r.SessionUploads {
-		return UploadRetryMargin
+// publishUploadLeadTx is how much earlier than its wipe a hard-end teardown of accountID's boxes starts
+// (UploadRetryMargin, or none where their sessions go nowhere). It keeps final_upload_lead_min current on
+// the live ones, so that whoever reads when a box's teardown begins (placement, a waiting run's page)
+// counts the lead.
+func (r *Reconciler) publishUploadLeadTx(ctx context.Context, tx pgx.Tx, accountID int64, now time.Time) (lead time.Duration, _ error) {
+	uploads, err := r.savesSessionsTx(ctx, tx, accountID, now)
+	if err != nil {
+		return 0, err
 	}
-	return 0
-}
-
-// publishUploadLeadTx keeps final_upload_lead_min current on live boxes for accountID, so that
-// whoever reads when a box's teardown begins (placement, a waiting run's page) counts the lead.
-func (r *Reconciler) publishUploadLeadTx(ctx context.Context, tx pgx.Tx, accountID int64) error {
-	_, err := tx.Exec(ctx, `UPDATE devbox_instances SET final_upload_lead_min = $1
+	if uploads {
+		lead = UploadRetryMargin
+	}
+	_, err = tx.Exec(ctx, `UPDATE devbox_instances SET final_upload_lead_min = $1
 		WHERE account_id = $2 AND state NOT IN ('wiping', 'deleting', 'deleted', 'failed') AND final_upload_lead_min <> $1`,
-		int(r.uploadLead()/time.Minute), accountID)
-	return err
+		int(lead/time.Minute), accountID)
+	return lead, err
 }
 
 // noteAgentsTx marks the ready boxes of accountID an agent is seen to have run on (ran_agent_at):
@@ -172,7 +175,7 @@ func (r *Reconciler) beginTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]p
 		if err := noteAgentsForBoxTx(ctx, tx, id, now); err != nil {
 			return err
 		}
-		b, err := loadSavingBox(ctx, tx, id)
+		b, err := r.loadSaving(ctx, tx, id, now)
 		if err != nil {
 			return err
 		}
@@ -182,7 +185,7 @@ func (r *Reconciler) beginTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]p
 		if b.reason == "" {
 			b.reason = reason
 		}
-		if !r.SessionUploads {
+		if !b.uploads {
 			if b.ranAgentAt == nil && b.saidEmptyAt != nil && now.Sub(*b.saidEmptyAt) <= sessionFilesFresh {
 				return startTeardownTx(ctx, tx, id, hostName, reason, now)
 			}
@@ -203,7 +206,7 @@ func (r *Reconciler) beginTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]p
 // continueTeardownTx moves on the teardown of a box that waits for its last session upload.
 func (r *Reconciler) continueTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, id string, now time.Time) error {
 	return r.savingStepTx(ctx, tx, pushes, id, "", now, func(tx pgx.Tx) error {
-		b, err := loadSavingBox(ctx, tx, id)
+		b, err := r.loadSaving(ctx, tx, id, now)
 		if err != nil {
 			return err
 		}
@@ -226,7 +229,7 @@ func (r *Reconciler) savingStepTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 	}
 	log.Printf("devbox %s: save its sessions: %v", id, err)
 	err = pgx.BeginFunc(ctx, tx, func(tx pgx.Tx) error {
-		b, err := loadSavingBox(ctx, tx, id)
+		b, err := r.loadSaving(ctx, tx, id, now)
 		if err != nil {
 			return err
 		}
@@ -284,7 +287,7 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 			[]string{hostclient.CancelAgentKind, hostclient.StopRunAgentsKind}, now).Scan(&stopping); err != nil {
 			return err
 		}
-		if stopping && r.SessionUploads && now.Before(b.startedAt.Add(stopWait)) && !now.Add(Every+Every/2).After(by) {
+		if stopping && b.uploads && now.Before(b.startedAt.Add(stopWait)) && !now.Add(Every+Every/2).After(by) {
 			return nil
 		}
 		return r.askForSessionsTx(ctx, tx, pushes, b, by, now)
@@ -318,11 +321,13 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 			outcome = hostclient.SessionsFailed + " (" + b.problem + ")"
 		case writing:
 			outcome = writtenSince
+		case b.relay.unconfirmed(asked, empty) != "": // whatever the box says
+			outcome = b.relay.unconfirmed(asked, empty)
 		case empty:
 			return r.wipeEmptyTx(ctx, tx, pushes, b, now)
 		case seen:
 			return r.wipeSavedTx(ctx, tx, pushes, b, outcome, now)
-		case r.SessionUploads && !over &&
+		case b.uploads && !over &&
 			(answered != nil && now.Before(answered.Add(unseenWait)) || now.Add(2*uploadRetryFirst).After(by)):
 			return nil // its next report says, or there is no time for another try
 		default:
@@ -331,9 +336,19 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 	}
 	if b.retryAt != nil { // the outcome is recorded: pausing
 		switch {
-		case !r.SessionUploads:
+		case !b.uploads:
 			return r.wipeUnsavedTx(ctx, tx, pushes, b, uploadsOff, now)
 		case over:
+			if b.relay.all() && b.relay.listedSince(asked) { // collected since the last try, which listed them all
+				if writing, seen, err := stillWritingTx(ctx, tx, b.host, asked, answered); err != nil {
+					return err
+				} else if seen && !writing {
+					return r.wipeSavedTx(ctx, tx, pushes, b, hostclient.SessionsSent, now)
+				}
+			}
+			if b.counts() != "" { // they may have changed since the last try
+				return r.wipeUnsavedTx(ctx, tx, pushes, b, outcome, now)
+			}
 			return r.wipeAnywayTx(ctx, tx, pushes, b, outcome, now)
 		case now.Before(*b.retryAt):
 			return nil
@@ -348,7 +363,11 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 			next = soon
 		}
 	}
-	if !r.SessionUploads || next.Add(uploadRetryFirst).After(by) {
+	hopeless, err := leftOutOnlyTx(ctx, tx, b, raw, status, asked, answered)
+	if err != nil {
+		return err
+	}
+	if hopeless || !b.uploads || next.Add(uploadRetryFirst).After(by) {
 		return r.wipeUnsavedTx(ctx, tx, pushes, b, outcome, now)
 	}
 	if err := recordUploadTx(ctx, tx, b.id, outcome, now); err != nil {
@@ -365,9 +384,13 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 	if err != nil {
 		return err
 	}
+	left := "what is not in PDW is lost"
+	if counts := b.counts(); counts != "" {
+		left = "what never reached Intelligence goes with it. So far: " + counts
+	}
 	return r.tellOnceTx(ctx, tx, pushes, b, b.host+": agent sessions not saved yet",
-		fmt.Sprintf("%s are not confirmed in PDW: %s. Intelligence keeps trying until %s. After that the box is wiped, and what is not in PDW is lost.",
-			b.sessions(), plainOutcome(outcome), until), now)
+		fmt.Sprintf("%s are not confirmed %s: %s. Intelligence keeps trying until %s. After that the box is wiped, and %s.",
+			b.sessions(), b.where(), plainOutcome(outcome), until, left), now)
 }
 
 // stillWritingTx reports whether an agent on host may have written to its session files after an
@@ -392,7 +415,7 @@ func stillWritingTx(ctx context.Context, tx pgx.Tx, host string, asked time.Time
 
 // askForSessionsTx queues one try of b's last session upload, which ends by by.
 func (r *Reconciler) askForSessionsTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, b savingBox, by, now time.Time) error {
-	if !r.SessionUploads {
+	if !b.uploads {
 		return r.wipeUnsavedTx(ctx, tx, pushes, b, uploadsOff, now)
 	}
 	_, err := fleet.EnqueueTx(ctx, tx, b.host, hostclient.DevboxUploadSessionsKind, nil, min(FinalUploadLimit, by.Sub(now)), now)
@@ -407,8 +430,11 @@ func (r *Reconciler) askForSessionsTx(ctx context.Context, tx pgx.Tx, pushes *[]
 }
 
 // wipeSavedTx starts the wipe of a box whose sessions are confirmed, and tells its owner so if they
-// were told otherwise.
+// were told otherwise. Its history counts what the server has seen saved, where it has.
 func (r *Reconciler) wipeSavedTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, b savingBox, outcome string, now time.Time) error {
+	if counts := b.counts(); counts != "" {
+		outcome = hostclient.SessionsSent + " (" + counts + ")"
+	}
 	if err := recordUploadTx(ctx, tx, b.id, outcome, now); err != nil {
 		return err
 	}
@@ -417,7 +443,7 @@ func (r *Reconciler) wipeSavedTx(ctx context.Context, tx pgx.Tx, pushes *[]pushI
 	}
 	if b.toldAt != nil {
 		if err := r.tellTx(ctx, tx, pushes, b, b.host+": agent sessions saved",
-			fmt.Sprintf("A later try worked: the agent sessions on %s are confirmed in PDW, and the box is being wiped.", b.host), now); err != nil {
+			fmt.Sprintf("A later try worked: the agent sessions on %s are confirmed %s, and the box is being wiped.", b.host, b.where()), now); err != nil {
 			return err
 		}
 	}
@@ -445,7 +471,7 @@ func (r *Reconciler) wipeEmptyTx(ctx context.Context, tx pgx.Tx, pushes *[]pushI
 // wipeUnsavedTx records why b's sessions are not confirmed and starts its wipe all the same: there
 // is no time left, or waiting cannot help.
 func (r *Reconciler) wipeUnsavedTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, b savingBox, outcome string, now time.Time) error {
-	if err := recordUploadTx(ctx, tx, b.id, outcome, now); err != nil {
+	if err := recordUploadTx(ctx, tx, b.id, b.withCounts(outcome), now); err != nil {
 		return err
 	}
 	return r.wipeAnywayTx(ctx, tx, pushes, b, outcome, now)
@@ -457,9 +483,16 @@ func (r *Reconciler) wipeAnywayTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 	if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET pdw_upload_problem = $2, final_upload_retry_at = NULL WHERE id = $1`, b.id, plainOutcome(outcome)); err != nil {
 		return err
 	}
-	if err := r.tellOnceTx(ctx, tx, pushes, b, b.host+": wiped with agent sessions not in PDW",
-		fmt.Sprintf("%s are not confirmed in PDW: %s. They can no longer be saved: the box is being wiped now.",
-			b.sessions(), plainOutcome(outcome)), now); err != nil {
+	title, body := b.host+": wiped with agent sessions not "+b.where(),
+		fmt.Sprintf("%s are not confirmed %s: %s. They can no longer be saved: the box is being wiped now.", b.sessions(), b.where(), plainOutcome(outcome))
+	if counts := b.counts(); b.relay.all() {
+		title = b.host + ": wiped, the last lines of its agent sessions not confirmed"
+		body = fmt.Sprintf("%s may have grown since they were saved: %s. At last count, %s. The box is being wiped now.", b.sessions(), plainOutcome(outcome), counts)
+	} else if counts != "" {
+		title = b.host + ": wiped with agent sessions not all saved"
+		body = fmt.Sprintf("%s are not all confirmed on a permanent host: %s. %s. The box is being wiped now.", b.sessions(), plainOutcome(outcome), counts)
+	}
+	if err := r.tellOnceTx(ctx, tx, pushes, b, title, body, now); err != nil {
 		return err
 	}
 	return startTeardownTx(ctx, tx, b.id, b.host, b.reason, now)
@@ -483,6 +516,19 @@ func plainOutcome(outcome string) string {
 		return strings.TrimSuffix(why, ")")
 	}
 	return "the upload " + outcome
+}
+
+// leftOutOnlyTx says whether a try of b's failed only for files that no other try can save either (over a
+// limit, say), and no agent on it may still write: waiting cannot help then. The box says so, and by what it
+// listed, and counted since, the server knows of no other file that is not saved.
+func leftOutOnlyTx(ctx context.Context, tx pgx.Tx, b savingBox, raw []byte, status string, asked time.Time, answered *time.Time) (bool, error) {
+	var res hostclient.CommandResult
+	if status != hostclient.CommandSucceeded || json.Unmarshal(raw, &res) != nil || res.SessionUpload == nil || res.SessionUpload.LeftOut == 0 ||
+		!b.relay.listedSince(asked) || b.relay.open+b.relay.waiting > 0 {
+		return false, nil
+	}
+	writing, seen, err := stillWritingTx(ctx, tx, b.host, asked, answered)
+	return seen && !writing, err
 }
 
 func saysNoSessionFiles(raw []byte) bool {

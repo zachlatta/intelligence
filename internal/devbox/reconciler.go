@@ -140,7 +140,10 @@ type Reconciler struct {
 	// early only when PDW has its sessions or it says it has none, and its uploader is watched
 	// (sessionupload.go).
 	SessionUploads bool
-	Now            func() time.Time
+	// SessionRelay: without that key, boxes send their session files through this server to a permanent
+	// host, wherever the account has one that collects them (sessionrelay.go).
+	SessionRelay bool
+	Now          func() time.Time
 
 	mu              sync.Mutex
 	lastOrphanSweep time.Time
@@ -682,6 +685,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	if err := r.watchUploaders(ctx, now); err != nil && ctx.Err() == nil {
 		log.Printf("devbox session uploads: %v", err)
 	}
+	r.sweepSessionCopies(ctx, now)
 
 	// Boxes whose Create a restart interrupted: go on with them. Neither this nor the clones below
 	// may keep the teardowns, which stop the billing, from running.
@@ -743,7 +747,8 @@ func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountI
 	if err := noteAgentsTx(ctx, tx, accountID, now); err != nil {
 		return nil, nil, nil, err
 	}
-	if err := r.publishUploadLeadTx(ctx, tx, accountID); err != nil {
+	uploadLead, err := r.publishUploadLeadTx(ctx, tx, accountID, now)
+	if err != nil {
 		return nil, nil, nil, err
 	}
 
@@ -917,7 +922,7 @@ func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountI
 			}
 			teardownAt := inst.hardExpiresAt.Add(-budget)
 			if inst.readyAt != nil {
-				teardownAt = teardownAt.Add(-r.uploadLead())
+				teardownAt = teardownAt.Add(-uploadLead)
 			}
 			if !now.Before(teardownAt) {
 				ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.accountID, inst.id, inst.hostName, "hard_lifetime", inst.hardExpiresAt, budget, now)
@@ -959,7 +964,7 @@ func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountI
 		}
 		// The hard-cap teardown starts one wipe budget early, so the box is cancelled by the cap, and
 		// earlier still by the time its last session upload may need.
-		teardownAt := inst.hardExpiresAt.Add(-budget - r.uploadLead())
+		teardownAt := inst.hardExpiresAt.Add(-budget - uploadLead)
 		if !now.Before(teardownAt) {
 			ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.accountID, inst.id, inst.hostName, "hard_lifetime", inst.hardExpiresAt, budget, now)
 			if err != nil {
@@ -1126,10 +1131,14 @@ func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, pushes 
 	// started early for the last session upload ends it early too, so a save that hangs leaves a try.
 	evacDeadline := hardExpiresAt
 	limit := time.Duration(0)
+	uploads, err := r.savesSessionsTx(ctx, tx, accountID, now)
+	if err != nil {
+		return nil, nil, err
+	}
 	switch {
 	case reason == endedByOwner:
 		limit = ownerEndSave
-	case reason == "spend_cap" || r.SessionUploads:
+	case reason == "spend_cap" || uploads:
 		limit = budget
 	}
 	if limit > 0 {

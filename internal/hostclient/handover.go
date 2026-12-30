@@ -89,7 +89,8 @@ func validHandover(h Handover) error {
 	return nil
 }
 
-// HandoverLink stores and loads runs' bundles on the server, with the host's key.
+// HandoverLink stores and loads runs' bundles on the server, with the host's key, and devboxes' session
+// files (sessionrelay.go, sessioncollect.go).
 type HandoverLink struct {
 	Server string
 	Key    func(context.Context) (string, error)
@@ -97,18 +98,33 @@ type HandoverLink struct {
 }
 
 func (l *HandoverLink) do(ctx context.Context, method, runID string, q url.Values, body io.Reader, size int64) (*http.Response, error) {
+	return l.call(ctx, method, "/api/workflow-runs/"+url.PathEscape(runID)+"/handover?"+q.Encode(), "application/octet-stream", nil, body, size)
+}
+
+// ServerRefusal is an answer of the server other than 200, in its own words.
+type ServerRefusal struct {
+	Status int
+	Msg    string
+}
+
+func (r *ServerRefusal) Error() string { return "the Intelligence server answered: " + r.Msg }
+
+// call asks the server for path with the host's key; the caller closes the answer's body.
+func (l *HandoverLink) call(ctx context.Context, method, path, contentType string, header http.Header, body io.Reader, size int64) (*http.Response, error) {
 	key, err := l.Key(ctx)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, method,
-		strings.TrimRight(l.Server, "/")+"/api/workflow-runs/"+url.PathEscape(runID)+"/handover?"+q.Encode(), body)
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(l.Server, "/")+path, body)
 	if err != nil {
 		return nil, err
 	}
+	for k, v := range header {
+		req.Header[k] = v
+	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	if body != nil {
-		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Content-Type", contentType)
 		req.ContentLength = size
 	}
 	client := l.HTTP
@@ -132,7 +148,7 @@ func (l *HandoverLink) do(ctx context.Context, method, runID string, q url.Value
 		if json.Unmarshal(b, &out) != nil || out.Message == "" {
 			out.Message = res.Status
 		}
-		return nil, fmt.Errorf("the Intelligence server answered: %s", out.Message)
+		return nil, &ServerRefusal{Status: res.StatusCode, Msg: out.Message}
 	}
 	return res, nil
 }

@@ -1352,7 +1352,9 @@ func runHost(ctx context.Context) error {
 		meters.BrokerDir = dir.Path
 		b.SwitchLogin = hostclient.SwitchWithLeases(dir, b.SwitchLogin)
 		if c.DevboxWipe { // the devbox image's PDW agent-sessions uploader (sessionupload.go)
-			b.Watcher.SessionUploader = &hostclient.SessionUploader{Home: home, EnvFile: dir.PDWIngestPath()}
+			relay := &hostclient.SessionRelay{Home: home, Link: &hostclient.HandoverLink{Server: c.Server, Key: b.Link.Keys.Key}}
+			b.Watcher.SessionUploader = &hostclient.SessionUploader{Home: home, EnvFile: dir.PDWIngestPath(), Relay: relay}
+			go relay.Run(ctx) // without a PDW key, its session files go to a permanent host through the server
 		}
 		b.Leases = &hostclient.LeaseSync{
 			Dir:         dir,
@@ -1419,6 +1421,9 @@ func runHost(ctx context.Context) error {
 		defer mgr.Close()
 		b.Watcher.RunContainers = mgr
 		members.Generation, members.Exec = mgr.Generation, mgr.Exec
+		if c.Runner.TranscriptDir != "" && !c.DevboxWipe { // burst devboxes' session files land beside the run containers'
+			go (&hostclient.SessionCollector{Dir: c.Runner.TranscriptDir, Link: &hostclient.HandoverLink{Server: c.Server, Key: b.Link.Keys.Key}}).Run(ctx)
+		}
 		log.Printf("run containers: on, state in %s, gateway %s", c.Runner.StateDir, c.Runner.GatewayURL)
 	}
 	// HOST_RELEASE_*: this host makes the merge queue's releases, or says how its runs' checkouts stand

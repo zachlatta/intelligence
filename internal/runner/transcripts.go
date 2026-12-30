@@ -219,15 +219,20 @@ func holdsTranscript(dest string, f TranscriptFile) bool {
 		return false
 	}
 	defer func() { _ = root.Close() }()
-	in, err := root.OpenFile(f.Path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	return sameInRoot(root, f.Path, f.Bytes, f.SHA256)
+}
+
+// sameInRoot says whether root's file at name is a regular one of size bytes with SHA-256 sum.
+func sameInRoot(root *os.Root, name string, size int64, sum string) bool {
+	in, err := root.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return false
 	}
 	defer func() { _ = in.Close() }()
-	if st, err := in.Stat(); err != nil || !st.Mode().IsRegular() || st.Size() != f.Bytes {
+	if st, err := in.Stat(); err != nil || !st.Mode().IsRegular() || st.Size() != size {
 		return false
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(in, f.Bytes))
-	return err == nil && n == f.Bytes && hex.EncodeToString(h.Sum(nil)) == f.SHA256
+	n, err := io.Copy(h, io.LimitReader(in, size))
+	return err == nil && n == size && hex.EncodeToString(h.Sum(nil)) == sum
 }

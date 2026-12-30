@@ -391,7 +391,8 @@ Host (in `~/.config/intelligence/host.env`):
   turns this off too.
 - `HOST_RUNNER_TRANSCRIPTS_DIR`: where the agents' session files are copied out of run containers
   (Run containers (V2), Agent transcripts), an absolute path; default `HOME`, so they land among the
-  host's own `~/.claude/projects` and `~/.codex/sessions`; `off` copies none.
+  host's own `~/.claude/projects` and `~/.codex/sessions`; `off` copies none. Burst devboxes' session
+  files are collected into it too (`deploy/devbox/README.md`, Session relay).
 
 Hosts were called dev boxes until migration `0011`. A host installed then runs the new binary when
 it updates itself, from its old unit, and keeps working: `intelligence devbox` is `intelligence host`,
@@ -508,7 +509,10 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   delegated issuer; it needs `INTELLIGENCE_SECRETS_KEY`) each box's `pdw` reads PDW through this
   server (Subscription broker's PDW access, above). With
   `DEVBOXES_PDW_INGEST_SECRET` and `DEVBOXES_PDW_INGEST_ACCOUNT` each box sends its agent sessions to
-  PDW while it lives, and the last of them before its disk is wiped. Every box of an account also presents
+  PDW while it lives, and the last of them before its disk is wiped. Without that key it sends them,
+  just so, to the server with its own host key, and a permanent host with `HOST_RUNNER=on` collects them for its
+  own PDW uploader (`INTELLIGENCE_SECRETS_KEY` seals them on the way; `deploy/devbox/README.md`,
+  Session relay). Every box of an account also presents
   one synthetic device to each provider (`ephemeral_host_device_ids`: Claude's `machineID` and `userID`,
   Codex's and agy's `installation_id`, written into the box before its first boot), not a new
   machine per box. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;
