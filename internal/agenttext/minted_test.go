@@ -53,7 +53,7 @@ var notSecrets = map[string]string{
 	"upg_": "a test database", "pg_": "a Postgres catalog's name", "response.": "a gateway event's type", "incoming-": "a temporary directory",
 	"tag_": "a run event's kind", "devbox-autoapprove-": "a notification's tag", "train-work-": "a merge train's directory",
 	"packs-": "a temporary directory", "igt-": "a temporary directory", "show_": "an MCP tool's name", "s3.": "AWS's service name",
-	"it-": "a merge train's container",
+	"it-":  "a merge train's container",
 	"bot_": "a proposal's operation", "bot_routine_": "a proposal's operation", "model_group_": "a proposal's operation",
 }
 

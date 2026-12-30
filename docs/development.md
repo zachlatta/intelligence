@@ -11,7 +11,7 @@ in the last review when `main` moved. No push, landing or deploy asks for anothe
 the outgoing commits stops the push. The gate also requires `make lint-go`. A normal V2 land reuses
 that pass on the same tree and reruns lint if the rebase changes the tree.
 
-1. `make preflight` checks outgoing changes and runs `lint-tests` (the checks of the whole repository,
+1. `make preflight` checks outgoing changes and gofmt, and runs `lint-tests` (the checks of the whole repository,
    which the tests of the changed packages leave out) and `lint-go` (golangci-lint and nilaway). Run it
    before every commit.
 2. `make test-static` runs the TypeScript check when available, gofmt, go vet and `lint-tests` too. It

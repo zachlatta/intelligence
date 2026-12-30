@@ -168,10 +168,11 @@ whatsnew-shot: $(WEB_DIST)
 
 # The mechanical checks gates send work back for, in seconds, on the branch's outgoing commits
 # (origin/main..HEAD) and working tree: private strings, a missing What's New entry, migration
-# order and bundle drift (internal/preflight), then the checks of the whole repository (lint-tests: about
+# order and bundle drift (internal/preflight), gofmt, then the checks of the whole repository (lint-tests: about
 # 12s), which the tests of the changed packages leave out, and the Go strictness wall (lint-go: about 2s
 # warm). Run it before handing off. Gates run scripts/preflight and lint-go separately.
 preflight: $(WEB_DIST)
+	@scripts/gofmt-check
 	@scripts/preflight
 	@$(MAKE) --no-print-directory lint-tests
 	@$(MAKE) --no-print-directory lint-go
