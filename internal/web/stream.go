@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -122,9 +123,10 @@ func stream(a *app) http.HandlerFunc {
 		}
 		defer a.releaseStreams.attach(id, signs)()
 		a.refreshReleaseHost(ctx, host)
+		var starts streamStarts
 		go func() {
 			defer cancel()
-			if err := sendCommands(ctx, cfg, reg, changes, conn, host, id, devboxKeys, private, devboxChanged, replaced, retryReport, sign); err != nil && ctx.Err() == nil {
+			if err := sendCommands(ctx, cfg, reg, changes, conn, host, id, devboxKeys, private, devboxChanged, replaced, retryReport, sign, &starts); err != nil && ctx.Err() == nil {
 				log.Printf("stream %s: %v", host, err)
 			}
 		}()
@@ -133,14 +135,24 @@ func stream(a *app) http.HandlerFunc {
 		// running, so a frame that took longer to store than a ping waits would otherwise drop the
 		// stream before its ack, and the host would send the same frames again on every stream.
 		// Transcript batches have their own goroutine, in order, so a large one does not hold up
-		// the host's reports and command updates; the rest are stored one at a time, in order.
+		// the host's reports. A turn's start waits on its running ack before doing any work.
+		// Store those updates in order too, without waiting on an unrelated report.
 		var workers sync.WaitGroup
 		defer workers.Wait() // after cancel (deferred later, so run first): the frames being stored stop
 		transcripts := make(chan hostclient.Frame, 16)
 		defer close(transcripts)
+		updates := make(chan hostclient.Frame, streamBacklog)
+		defer close(updates)
 		frames := make(chan hostclient.Frame, streamBacklog)
 		defer close(frames)
 		defer cancel()
+		workers.Go(func() {
+			for f := range updates {
+				if err := hostclient.WriteFrame(ctx, conn, storeFrame(ctx, a, host, id, f, true)); err != nil {
+					cancel()
+				}
+			}
+		})
 		workers.Go(func() {
 			for f := range transcripts {
 				if err := hostclient.WriteFrame(ctx, conn, receive(ctx, a, host, id, f)); err != nil {
@@ -182,6 +194,8 @@ func stream(a *app) http.HandlerFunc {
 			queue := frames
 			if f.Type == hostclient.TranscriptFrame {
 				queue = transcripts
+			} else if f.Type == hostclient.CommandUpdateFrame && f.Update != nil && starts.has(f.Update.ID) {
+				queue = updates
 			}
 			select {
 			case queue <- f:
@@ -198,6 +212,27 @@ func stream(a *app) http.HandlerFunc {
 // and the reading should not have to wait for room.
 const streamBacklog = 64
 
+// Remember only starts sent on this stream. A late or replayed update
+// outside the window takes the ordinary path with the same host check.
+type streamStarts struct {
+	mu   sync.Mutex
+	ids  [streamBacklog]string
+	next int
+}
+
+func (s *streamStarts) note(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ids[s.next] = id
+	s.next = (s.next + 1) % len(s.ids)
+}
+
+func (s *streamStarts) has(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return id != "" && slices.Contains(s.ids[:], id)
+}
+
 // newStreamID is a random (version 4) uuid naming one stream.
 func newStreamID() string {
 	b := make([]byte, 16)
@@ -209,6 +244,10 @@ func newStreamID() string {
 
 // receive stores one of the host's frames and says how it went.
 func receive(ctx context.Context, a *app, host, streamID string, f hostclient.Frame) hostclient.Frame {
+	return storeFrame(ctx, a, host, streamID, f, false)
+}
+
+func storeFrame(ctx context.Context, a *app, host, streamID string, f hostclient.Frame, botStart bool) hostclient.Frame {
 	cfg, reg := a.cfg, a.reg
 	ack := hostclient.Frame{Type: hostclient.AckFrame, ID: f.ID}
 	var err error
@@ -237,6 +276,11 @@ func receive(ctx context.Context, a *app, host, streamID string, f hostclient.Fr
 		if errors.Is(err, fleet.ErrUnknownCommand) {
 			err = nil // nothing to record, and nothing the host can do about it
 		} else if err == nil {
+			// A running bot start frees no capacity and advances neither
+			// engine. Avoid reading its entire prompt again before the ack.
+			if botStart && f.Update.Status == hostclient.CommandRunning {
+				break
+			}
 			err = a.wf.CommandUpdated(ctx, f.Update.ID)                            // a workflow run waiting on it moves on
 			if berr := a.botEngine.CommandUpdated(ctx, f.Update.ID); berr != nil { // a bot's turn or gate moves on
 				log.Printf("bot command %s: %v", f.Update.ID, berr)
@@ -296,7 +340,7 @@ type trainSign func(context.Context, fleet.Command, *hostclient.Command) error
 // taken the host (replaced).
 func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes *fleet.Changes, conn *websocket.Conn,
 	host, id string, initialKeys []hostclient.KnownHost, initialPrivate *hostclient.FleetPrivate,
-	devboxChanged, replaced, retryReport <-chan struct{}, sign trainSign) error {
+	devboxChanged, replaced, retryReport <-chan struct{}, sign trainSign, starts *streamStarts) error {
 	queued, stop := changes.Subscribe(fleet.CommandsTopic(host))
 	defer stop()
 	lastKeysJSON, _ := json.Marshal(initialKeys)
@@ -329,6 +373,9 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 				if err != nil {
 					return err
 				}
+			}
+			if w.Kind == hostclient.BotTurnStartKind {
+				starts.note(w.ID)
 			}
 			if err := hostclient.WriteFrame(ctx, conn, frame); err != nil {
 				return err // still sent: the next stream sends it again

@@ -18,6 +18,8 @@ const ReloadError = "error"
 // BotStartTimes is how long each step of a bot_turn_start took, in milliseconds, and what made it
 // slow. It holds no text of the turn.
 type BotStartTimes struct {
+	PickupMs    int64 `json:"pickupMs"`    // receipt to runner, before TotalMs
+	ProgressMs  int64 `json:"progressMs"`  // running update round trip, before TotalMs
 	FilesMs     int64 `json:"filesMs"`     // the bot's files written
 	ConnectMs   int64 `json:"connectMs"`   // waiting for the connection to the Paseo daemon
 	LockMs      int64 `json:"lockMs"`      // waiting for the warm agent's lock

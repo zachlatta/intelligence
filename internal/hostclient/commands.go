@@ -1397,7 +1397,9 @@ func (r *Runner) run(ctx context.Context, cmd Command) CommandUpdate {
 		}
 		return u
 	}
+	progress := time.Now()
 	_ = r.Report(ctx, CommandUpdate{ID: cmd.ID, Status: CommandRunning}) // progress only: the result is what must arrive
+	progressWait := time.Since(progress)
 	timeout := r.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
@@ -1412,6 +1414,10 @@ func (r *Runner) run(ctx context.Context, cmd Command) CommandUpdate {
 	ectx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	res, err := r.Exec(ectx, cmd)
+	if res.BotStart != nil && !cmd.received.IsZero() {
+		res.BotStart.PickupMs = progress.Sub(cmd.received).Milliseconds()
+		res.BotStart.ProgressMs = progressWait.Milliseconds()
+	}
 	if cmd.Kind == MergeQueueReleaseKind && err != nil {
 		return CommandUpdate{ID: cmd.ID, Status: CommandFailed, Error: "release_failed"}
 	}
