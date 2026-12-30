@@ -555,7 +555,7 @@ func mainVerify(ctx context.Context, c *Config, sha, base, out string) (VerifyRe
 	if dir == "" {
 		return VerifyResult{}, errors.New("this run has no repository")
 	}
-	env := c.gitEnv()
+	env := asPushed(c.gitEnv())
 	if c.GitName != "" && c.GitEmail != "" {
 		env = withEnv(env, "GIT_AUTHOR_NAME="+c.GitName, "GIT_AUTHOR_EMAIL="+c.GitEmail,
 			"GIT_COMMITTER_NAME="+c.GitName, "GIT_COMMITTER_EMAIL="+c.GitEmail)

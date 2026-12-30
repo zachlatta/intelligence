@@ -50,7 +50,7 @@ func (h GitHubTrain) remote() string {
 }
 
 func trainCheckEnv() []string {
-	return []string{"PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1"}
+	return asPushed([]string{"PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"})
 }
 
 type trainBuffer struct{ data bytes.Buffer }

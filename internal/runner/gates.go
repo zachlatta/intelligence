@@ -740,13 +740,14 @@ func mainGate(ctx context.Context, c *Config, sha, out string, reviewed, passed 
 	if dir == "" {
 		return GateResult{}, errors.New("this run has no repository")
 	}
-	res, err := runGates(ctx, c.gitEnv(), c.gitEnv(), dir, sha, filepath.Join(c.Work, ".gates", sha[:12]), passed)
+	env := asPushed(c.gitEnv()) // the runner's git and the checks': a pass stands for the commit as it is pushed
+	res, err := runGates(ctx, env, env, dir, sha, filepath.Join(c.Work, ".gates", sha[:12]), passed)
 	if err != nil {
 		return res, err
 	}
 	if ref := c.baseRef(ctx, dir); ref != "" && len(reviewed) > 0 {
 		// Without it the server holds each review to the commit itself.
-		res.RebaseOf = RebaseOf(ctx, c.gitEnv(), dir, sha, ref, reviewed)
+		res.RebaseOf = RebaseOf(ctx, env, dir, sha, ref, reviewed)
 	}
 	b, err := json.Marshal(res)
 	if err != nil {

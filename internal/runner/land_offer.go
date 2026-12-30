@@ -47,8 +47,8 @@ func isolatedGitEnv(env []string, dir string) ([]string, error) {
 			kept = append(kept, kv)
 		}
 	}
-	return withEnv(kept, "HOME="+dir, "XDG_CONFIG_HOME="+dir, "GIT_CONFIG_GLOBAL="+name, "GIT_CONFIG_NOSYSTEM=1",
-		"GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1"), nil
+	return asPushed(withEnv(kept, "HOME="+dir, "XDG_CONFIG_HOME="+dir, "GIT_CONFIG_GLOBAL="+name, "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0")), nil
 }
 
 // ownRepo is a bare repository of the runner's own in a new directory in parent, with the objects of
@@ -227,7 +227,11 @@ func offerObjects(ctx context.Context, env []string, repo, base, landed, sha, ap
 		}
 		fileVersions(each, &ids)
 	}
-	for _, c := range []string{base, landed} {
+	// The approved commit's too: its patch is read with the attributes it has.
+	for _, c := range []string{base, landed, sha, approved} {
+		if c != base && c != landed && !hasCommit(ctx, env, repo, c) {
+			continue
+		}
 		if err := ruleFiles(ctx, env, repo, c, &ids); err != nil {
 			return "", err
 		}

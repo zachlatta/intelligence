@@ -251,11 +251,11 @@ func (g hostGit) env() []string {
 	}
 	set := []string{"HOME=" + g.home, "XDG_CONFIG_HOME=" + g.home, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_CEILING_DIRECTORIES=" + filepath.Dir(g.dir), // no repository above dir is this one
-		"GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", noLazyFetch, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(config))}
+		"GIT_TERMINAL_PROMPT=0", noLazyFetch, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(config))}
 	for i, kv := range config {
 		set = append(set, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, kv[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, kv[1]))
 	}
-	return withEnv(env, set...)
+	return asPushed(withEnv(env, set...))
 }
 
 // refreshCopyLater brings c's copy up to date once the run is ready, beside it, and then has the setup saved

@@ -92,8 +92,8 @@ func (p TrainProof) Green(b TrainBuild) bool {
 
 func (h TrainHost) repo() string { return queueRepoDir(h.Dir, h.Remote) }
 func (h TrainHost) env() []string {
-	return queueIdentity([]string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
-		"GIT_ALLOW_PROTOCOL=file", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1"})
+	return asPushed(queueIdentity([]string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_ALLOW_PROTOCOL=file", "GIT_TERMINAL_PROMPT=0"}))
 }
 
 // Current verifies the actual target and protections on every observation.

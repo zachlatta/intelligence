@@ -265,7 +265,7 @@ func mainOwnChecks(ctx context.Context, c *Config, sha, base, packs, kind string
 	}
 	defer stop()
 	// What the setup had: none of the run's settings, routes or logins (setupEnv).
-	checkEnv := withEnv(c.setupEnv(proxy), "GIT_TERMINAL_PROMPT=0")
+	checkEnv := asPushed(withEnv(c.setupEnv(proxy), "GIT_TERMINAL_PROMPT=0"))
 	if v := envOf(c.environ(), EnvCheckEnvironment); v != "" {
 		checkEnv = withEnv(checkEnv, EnvCheckEnvironment+"="+v)
 	}

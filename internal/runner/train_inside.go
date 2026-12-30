@@ -848,7 +848,7 @@ func trainPushWithEnv(ctx context.Context, baseEnv []string, in TrainPushInput) 
 		return TrainPushOutput{Outcome: TrainOutcomeNotRun, Base: in.Base, Tip: in.Tip, Detail: "preparing the push: " + Redact(err.Error())}, nil
 	}
 	defer cleanup()
-	pushEnv := withEnv(ownEnv, pushExtra...)
+	pushEnv := asPushed(withEnv(ownEnv, pushExtra...))
 
 	dstRef := "refs/heads/" + in.Branch
 	push := append([]string{"-c", fmt.Sprintf("http.postBuffer=%d", trainPostBuffer)}, pushArgs(pushURL, in.Branch, in.Base, in.Tip)...)
@@ -894,14 +894,13 @@ func trainPushWithEnv(ctx context.Context, baseEnv []string, in TrainPushInput) 
 }
 
 func trainCleanEnv(base []string) []string {
-	return queueIdentity(withEnv(base,
+	return asPushed(queueIdentity(withEnv(base,
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_EDITOR=true",
 		"GIT_SEQUENCE_EDITOR=true",
-		"GIT_NO_REPLACE_OBJECTS=1",
-	))
+	)))
 }
 
 // trainGitRemote resolves the remote URL and extra git auth env for read-only (push=false) or

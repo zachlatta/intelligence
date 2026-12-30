@@ -382,7 +382,7 @@ func landOnce(ctx context.Context, env, ownEnv []string, repo, own string, o Lan
 	if err != nil {
 		return false, fmt.Errorf("reading what %s changes, before any push: %w", res.Range, err)
 	}
-	out, err := gitOutput(ctx, withEnv(ownEnv, o.PushEnv...), own, pushArgs(o.PushURL, o.Branch, base, landed)...)
+	out, err := gitOutput(ctx, asPushed(withEnv(ownEnv, o.PushEnv...)), own, pushArgs(o.PushURL, o.Branch, base, landed)...)
 	if o.afterPush != nil {
 		o.afterPush()
 	}
