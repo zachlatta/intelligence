@@ -273,7 +273,7 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, session *botSess
 		}
 		// A late continuation may have started while we read the timeline.
 		current, err := c.InspectAgent(ctx, agentID)
-		if err != nil || current == nil || current.Status != "idle" || current.WaitingOn > 0 || !current.UpdatedAt.Equal(ag.UpdatedAt) {
+		if err != nil || current == nil || current.Status != "idle" || !current.UpdatedAt.Equal(ag.UpdatedAt) {
 			watch.idle = 0
 			continue
 		}

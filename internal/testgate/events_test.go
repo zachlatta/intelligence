@@ -64,6 +64,21 @@ func TestDockerEvidence(t *testing.T) {
 		why = "    environment_docker_test.go:123: " + why + "\n"
 		in += event("runner", name, "output", why) + event("runner", name, "skip", "")
 	}
+	const spare = "TestStandbyOnDocker"
+	if err := c.verify(strings.NewReader(in), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), spare) {
+		t.Fatalf("missing standby result was not reported: %v", err)
+	}
+	for why, allowed := range map[string]bool{
+		"needs a pinned local runner image": true, nft: true, offline: false, registry: false,
+		"no Docker: daemon unavailable": false, "needs a pinned local runner image: malformed": false,
+	} {
+		skip := event("runner", spare, "output", "    standby_docker_test.go:15: "+why+"\n") + event("runner", spare, "skip", "")
+		var log bytes.Buffer
+		if err := c.verify(strings.NewReader(in+skip), &log); (err == nil) != allowed || !strings.Contains(log.String(), "SKIP runner/"+spare) {
+			t.Errorf("standby skip %q: %v, %s", why, err, log.String())
+		}
+	}
+	in += event("runner", spare, "pass", "")
 	var out bytes.Buffer
 	if err := c.verify(strings.NewReader(in), &out); err != nil {
 		t.Fatal(err)

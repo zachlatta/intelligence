@@ -37,7 +37,7 @@ var webTests = []string{
 var dockerTests = []string{
 	"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerRemovesOnlyAnUnusedImage",
 	"TestDockerPostgresNeedsEachCapability", "TestEnvironmentOnDocker", "TestEnvironmentRestartBeforeUpdateOnDocker", "TestAReplacedHostClientOnDocker",
-	"TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker",
+	"TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker", "TestStandbyOnDocker",
 }
 
 // webDockerTests need internal/web's test server and database beside the Docker daemon.

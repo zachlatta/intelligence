@@ -55,8 +55,17 @@ func (s CreateSpec) standbyKey() standbyKey {
 }
 
 type botStandbys struct {
-	mu   sync.Mutex
-	slot *standby
+	mu     sync.Mutex
+	slot   *standby
+	sample func(time.Time) resources.Sample
+}
+
+// Give each sampler its own reader. Boot, claim and idle checks can overlap.
+func (p *botStandbys) sampler() func(time.Time) resources.Sample {
+	if p.sample != nil {
+		return p.sample
+	}
+	return new(resources.Reader).Sample
 }
 
 type standby struct {
@@ -135,12 +144,12 @@ func (m *Manager) standbyDir(id string) string {
 func standbyName(id string) string { return "ir-idle-" + id }
 
 func (m *Manager) offerStandby(key standbyKey) {
-	if _, ok := m.cfg.Engine.(Docker); !ok || key.image == "" {
+	if key.image == "" {
 		return
 	}
 	m.background(func(ctx context.Context) {
-		var stats resources.Reader
-		if !standbyRoom(stats.Sample(time.Now())) {
+		sample := m.bots.sampler()
+		if !standbyRoom(sample(time.Now())) {
 			return
 		}
 		s := m.bots.reserve(ctx, key)
@@ -172,7 +181,7 @@ func (m *Manager) offerStandby(key standbyKey) {
 			case <-s.ctx.Done():
 				return
 			case now := <-tick.C:
-				if !now.Before(s.expires) || !standbyRoom(stats.Sample(now)) {
+				if !now.Before(s.expires) || !standbyRoom(sample(now)) {
 					return
 				}
 			}
@@ -229,7 +238,7 @@ func (m *Manager) buildStandby(s *standby) error {
 	if err := m.cfg.Engine.Run(ctx, cs); err != nil {
 		return err
 	}
-	var stats resources.Reader
+	sample := m.bots.sampler()
 	pressure := time.NewTicker(time.Second)
 	defer pressure.Stop()
 	for {
@@ -237,7 +246,7 @@ func (m *Manager) buildStandby(s *standby) error {
 		case <-s.ctx.Done():
 			return s.ctx.Err()
 		case now := <-pressure.C:
-			if !standbyRoom(stats.Sample(now)) {
+			if !standbyRoom(sample(now)) {
 				return errors.New("insufficient memory for idle container")
 			}
 		case <-ctx.Done():
@@ -363,8 +372,8 @@ func (m *Manager) takeStandby(ctx context.Context, spec CreateSpec, dir, name st
 	if !spec.ResumeBot {
 		key = standbyKey{}
 	}
-	var stats resources.Reader
-	s := m.bots.take(key, time.Now(), standbyRoom(stats.Sample(time.Now())))
+	sample := m.bots.sampler()
+	s := m.bots.take(key, time.Now(), standbyRoom(sample(time.Now())))
 	if s == nil {
 		return ""
 	}

@@ -1425,8 +1425,10 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
 - **Preparing the next container** (`internal/runner/standby.go`). After starting a session turn
   without a repository, a Docker host can start one spare container. Only a follow-up that asks
   to resume a session can take it, on its first start attempt. Retries start from scratch.
-  A busy host can skip this work. A turn never waits for a
-  spare to finish starting.
+  A long turn can outlast its spare. When collection succeeds and the host kept the session,
+  it can start a fresh spare if no other run is active and memory permits. A starting or
+  ready spare keeps its original deadline. Failed or discarded turns do not trigger a
+  replacement. A turn never waits for a spare to finish starting.
   - The spare starts its own Paseo on a separate network with an empty allowlist. Its work and
     socket directories start empty. It has the image tools, fleet model list and local relay
     placeholders. It has no agent, bot identity, bot files, session, host login, agent socket
@@ -1446,7 +1448,8 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
     On restart the host discards unclaimed spares. Docker labels cannot be changed, so a
     private receipt beside the turn's work directory identifies the original container for
     removal. A used container always goes away at collection. Only its saved session can
-    go on to the next turn.
+    go on to the next turn. Before rolling back to a host client that cannot read standby
+    metadata, drain active turns and let the host discard its spare.
   - To exercise claim, disposal and fallback with a local runtime, set
     `INTELLIGENCE_BOT_GATE_IMAGE` to the image by digest and run
     `go test -p 1 -count=1 -run '^TestStandbyOnDocker$' ./internal/runner`
@@ -1614,7 +1617,9 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
 - **Its end.** The host subscribes to the container's Paseo agent updates and also polls
   every second, including when the subscription fails or disconnects. An idle update can
   trigger the first inspection. The host waits a full second before confirming idle, even
-  if several updates arrive. A continuation or changed agent record restarts that wait.
+  if several updates arrive. Background work (`waitingOn`) can outlive an answer and does
+  not delay it by itself. If the agent wakes up, or its `updatedAt` changes between idle
+  polls, the host requires a fresh second of stable idle.
   The host checks again after reading the timeline. One watcher handles both updates and
   polls. Once the agent settles (ten idle observations if it has said and done nothing),
   the host reads the container's Paseo

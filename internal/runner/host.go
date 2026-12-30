@@ -284,6 +284,7 @@ type run struct {
 	mu     sync.Mutex
 	root   atomic.Pointer[string] // st.Root, as last set
 	st     state
+	spare  standbyKey // Docker settings for a session turn's next container
 	dir    string
 	sock   *agentSock
 	paseo  *paseo.Client
@@ -692,6 +693,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		Branch: spec.Branch, Base: spec.Base, Providers: spec.Providers, Routes: spec.Routes, CapTokens: spec.CapTokens, Paseo: !spec.NoPaseo,
 		BotID: spec.BotID, StandbyID: standbyID, CreatedAt: m.now().UTC(), Transcripts: kept}
 	r := &run{checking: make(chan struct{}, 1), st: st, dir: dir, env: envStart{on: spec.Repo != "" && spec.BotID == "", cpus: spec.CPUs, memoryMB: spec.MemoryMB}}
+	if _, ok := m.cfg.Engine.(Docker); ok {
+		r.spare = spec.standbyKey()
+	}
 	m.reportStart(ctx, r, PhaseCreating, "", "", "")
 	fail := func(err error) (CreateResult, error) { return m.failStart(ctx, r, err) }
 	r.setRoot(root)
@@ -801,7 +805,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		result.StandbyMs = bindTime.Milliseconds()
 	}
 	if err == nil && spec.BotSession {
-		m.offerStandby(spec.standbyKey())
+		m.offerStandby(r.spare)
 	}
 	result.RunBegan, result.RunEnded = began, ended
 	return result, err
@@ -1617,6 +1621,7 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect, prior
 	stopped, err := m.teardownWithStatus(ctx, r, "container_exit", how)
 	r.mu.Lock()
 	res.Transcripts = r.st.Transcripts
+	session := r.st.KeepSession
 	r.mu.Unlock()
 	if err != nil {
 		// Not removed: the record stays, so the removal can be run again.
@@ -1630,6 +1635,12 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect, prior
 		return removeOutcome{res, kept, cpOutcome, stopped}, err
 	}
 	report(PhaseRemoved, res.CheckpointError)
+	// A long turn can outlast the spare offered at start. Replenish only
+	// after successful collection, when there is a session to resume and
+	// no other active container needs the room. A live slot wins.
+	if r.spare.image != "" && session != nil && m.sessions.has(*session) && len(m.Runs()) == 0 {
+		m.offerStandby(r.spare)
+	}
 	return removeOutcome{res, kept, cpOutcome, stopped}, nil
 }
 

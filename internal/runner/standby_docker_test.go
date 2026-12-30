@@ -11,8 +11,11 @@ import (
 
 func TestStandbyOnDocker(t *testing.T) {
 	image := os.Getenv("INTELLIGENCE_BOT_GATE_IMAGE")
-	if !imageRE.MatchString(image) {
+	if image == "" {
 		t.Skip("needs a pinned local runner image")
+	}
+	if !imageRE.MatchString(image) {
+		t.Fatal("INTELLIGENCE_BOT_GATE_IMAGE must be pinned by digest")
 	}
 	h := NewBotTurnsOnDocker(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	m := h.Manager

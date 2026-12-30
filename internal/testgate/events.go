@@ -95,6 +95,8 @@ func optionalDockerSkip(key, log string) bool {
 	}
 	const noFence = "this host cannot fence run networks (INTELLIGENCE_NETFW_NFT): nft -c -f -: "
 	switch key {
+	case "runner/TestStandbyOnDocker":
+		return reason == "needs a pinned local runner image" || strings.HasPrefix(reason, noFence)
 	case "web/TestBotGateOnDocker", "web/TestBotTranscriptOnDocker":
 		return strings.HasPrefix(reason, noFence) || strings.HasPrefix(reason, "this host may not pull the runtime image (INTELLIGENCE_BOT_GATE_IMAGE): ")
 	case "runner/TestDockerRemovesOnlyAnUnusedImage":

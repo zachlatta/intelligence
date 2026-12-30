@@ -63,7 +63,9 @@ func (b *botCompletion) wait(ctx context.Context, agent string) bool {
 }
 
 func (b *botCompletion) observe(a *paseo.Agent) bool {
-	if a.Status != "idle" || a.WaitingOn > 0 {
+	// Background work can outlive an answer. A wake-up changes the
+	// status or updatedAt and starts a new quiet interval.
+	if a.Status != "idle" {
 		b.idle = 0
 		return false
 	}
