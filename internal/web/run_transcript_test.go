@@ -433,6 +433,40 @@ func TestRunTranscriptBinding(t *testing.T) {
 	}
 }
 
+// A new agent is recorded while something else has the run and then wants its container (testAttempt): the two
+// wait for each other in turn, never both at once.
+func TestRunTranscriptLocksTheRunFirst(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	run, _ := g.startedRun(g.workflow("Ship it", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})), "Prune the trees")
+	p := g.poster(run)
+	tx, err := g.d.Owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(t.Context(), `SELECT 1 FROM workflow_runs WHERE id = $1 FOR UPDATE`, run); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 1)
+	go func() {
+		done <- call(t, anon(g.h), http.MethodPost, "/api/v2/runs/"+run+"/container/transcript",
+			fmt.Sprintf(`{"containerId":%q,"generation":0,"agents":[{"id":"mine-1","status":"running"}]}`, p.box), p.hdrs).Code
+	}()
+	eventually(t, "the report to wait for the run", func() bool {
+		return needsValue[bool](t, g.d, `SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')`)
+	})
+	if _, err := tx.Exec(t.Context(), `SELECT 1 FROM run_containers WHERE run_id = $1 FOR UPDATE NOWAIT`, run); err != nil {
+		t.Errorf("the report holds the container while it waits for the run: %v", err)
+	}
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if code := <-done; code != http.StatusOK {
+		t.Errorf("the report: %d", code)
+	}
+}
+
 // At a limit what is stored stays, the run's other agents go on, and the page says so.
 func TestRunTranscriptLimits(t *testing.T) {
 	t.Parallel()

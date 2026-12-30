@@ -128,7 +128,11 @@ func (w *Watcher) runTranscript(ref runner.RunContainerRef, post RunTranscripts)
 		}
 	}
 	t := newRunTranscript(ref, w.RunContainers, post, w.log)
-	w.runTranscripts.Store(ref, t)
+	if v, ok := w.runTranscripts.LoadOrStore(ref, t); ok { // the watcher and the last look may both come first
+		if first, ok := v.(*runTranscript); ok {
+			return first
+		}
+	}
 	return t
 }
 

@@ -58,6 +58,12 @@ func (r *Registry) StoreRunTranscript(ctx context.Context, account int64, host, 
 	}
 	var ans runner.RunTranscriptAnswer
 	err := pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
+		if len(in.Agents) > 0 {
+			// A new agent's foreign key locks the run: before its container, as whoever locks both does.
+			if _, err := tx.Exec(ctx, "SELECT 1 FROM workflow_runs WHERE id = $1 AND account_id = $2 FOR KEY SHARE", run, account); err != nil {
+				return err
+			}
+		}
 		if err := c.bind(ctx, tx, host, at); err != nil {
 			return err
 		}
