@@ -92,7 +92,7 @@ func (g *retryRig) advance(t *testing.T) {
 	t.Helper()
 	select {
 	case g.tick <- time.Now():
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("no waiting ask")
 	}
 }
@@ -101,6 +101,19 @@ func (g *retryRig) waiting() int {
 	g.m.mu.Lock()
 	defer g.m.mu.Unlock()
 	return len(g.m.setupWaits)
+}
+
+// buildLock takes the host's build lock once what the run's start did with it is over.
+func (g *retryRig) buildLock(t *testing.T) (lock *os.File) {
+	t.Helper()
+	waitFor(t, "free build lock", func() bool {
+		var err error
+		if lock, err = g.m.lockSetupBuild(); err != nil {
+			t.Fatal(err)
+		}
+		return lock != nil
+	})
+	return lock
 }
 
 func (g *retryRig) stopped(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -304,7 +305,11 @@ func TestBotGateSocketServesOnlyItsSQL(t *testing.T) {
 func TestDockerExecStreams(t *testing.T) {
 	t.Parallel()
 	docker := filepath.Join(t.TempDir(), "docker")
-	if err := os.WriteFile(docker, []byte("#!/bin/sh\necho \"$*\"\necho warn >&2\ncase \"$*\" in *slow*) exec sleep 30;; esac\nexit 7\n"), 0o700); err != nil {
+	// A process that another test forks while the script is open for writing would keep it busy.
+	syscall.ForkLock.RLock()
+	err := os.WriteFile(docker, []byte("#!/bin/sh\necho \"$*\"\necho warn >&2\ncase \"$*\" in *slow*) exec sleep 30;; esac\nexit 7\n"), 0o700)
+	syscall.ForkLock.RUnlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	var out, errb bytes.Buffer

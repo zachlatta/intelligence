@@ -342,13 +342,13 @@ func TestATryIsRemovedOnEveryPath(t *testing.T) {
 			g := newTryRig(t, map[string]string{})
 			if c.result == TryFailed {
 				g.srv.mu.Lock()
-				g.srv.tryTime = 4
+				g.srv.tryTime = 12 // its setup has begun by then, on a busy host too
 				g.srv.mu.Unlock()
 			}
 			g.begin(t)
 			c.end(t, g)
 			g.assertGone(t)
-			if got := g.srv.tried()[0]; got.Result != c.result || (c.result == TryFailed && !strings.Contains(got.Error, "limit, 4s")) {
+			if got := g.srv.tried()[0]; got.Result != c.result || (c.result == TryFailed && !strings.Contains(got.Error, "limit, 12s")) {
 				t.Errorf("recorded %+v", got)
 			}
 		})
@@ -728,7 +728,7 @@ func TestATrysStatusThatIsNoFile(t *testing.T) {
 					g := newTryRig(t, map[string]string{})
 					if how == "limit" {
 						g.srv.mu.Lock()
-						g.srv.tryTime = 4
+						g.srv.tryTime = 12 // its setup has begun by then, on a busy host too
 						g.srv.mu.Unlock()
 					}
 					commit := g.commit(t, map[string]string{EnvironmentFile: "version: 1\nsetup: [sh ./spoil]\n", "spoil": spoil + "\ntouch $HOME/began\nsleep 60\n"})

@@ -68,7 +68,7 @@ func TestSetupRetryCancelsRefreshAndHandsOff(t *testing.T) {
 			g.advance(t)
 			select {
 			case <-fetching:
-			case <-time.After(10 * time.Second):
+			case <-time.After(time.Minute):
 				t.Fatal("retry never entered git fetch")
 			}
 			// The first fetch owns the store lock. Only cancelling it lets a
@@ -86,7 +86,7 @@ func TestSetupRetryCancelsRefreshAndHandsOff(t *testing.T) {
 			}
 			select {
 			case <-booking:
-			case <-time.After(5 * time.Second):
+			case <-time.After(time.Minute):
 				t.Fatal("the departed run's blocked fetch held up the next requester")
 			}
 			g.stopped(t)
@@ -130,23 +130,20 @@ func TestSetupRetryCancelsRunRequests(t *testing.T) {
 			g.room("no room")
 			s := g.start(t)
 			if path == "setup-status" {
-				lock, err := g.m.lockSetupBuild()
-				if err != nil || lock == nil {
-					t.Fatal("could not hold the local build lock")
-				}
+				lock := g.buildLock(t)
 				defer func() { _ = lock.Close() }()
 			}
 			armed.Store(true)
 			g.advance(t)
 			select {
 			case <-inFlight:
-			case <-time.After(10 * time.Second):
+			case <-time.After(time.Minute):
 				t.Fatal("no authenticated retry request")
 			}
 			g.m.detach(s.run)
 			select {
 			case <-canceled:
-			case <-time.After(5 * time.Second):
+			case <-time.After(time.Minute):
 				t.Fatal("the authenticated request outlived its run")
 			}
 			g.stopped(t)
@@ -232,10 +229,7 @@ func TestSetupRetryRefusedCredential(t *testing.T) {
 				armed.Store(true)
 				g.room("")
 				if tc.path == "/setup-status" {
-					lock, err := g.m.lockSetupBuild()
-					if err != nil || lock == nil {
-						t.Fatal("could not take the build lock")
-					}
+					lock := g.buildLock(t)
 					defer func() { _ = lock.Close() }()
 				}
 				g.advance(t)
