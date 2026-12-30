@@ -225,7 +225,7 @@ func TestBotStreamSaysWhatTheOwnerChanged(t *testing.T) {
 	if e, g := back.of("edited"), back.of("removed"); len(e) != 1 || len(g) != 1 || decodeFrame[botStreamRemoved](t, g[0]).ID != c.second.ID {
 		t.Errorf("a page that is back hears %d edited, %d removed", len(e), len(g))
 	}
-	c.row(`UPDATE bot_turns SET runtime = 'container' WHERE id = $1 RETURNING id::text`, c.turn)
+	c.row(`UPDATE bot_turns SET runtime = 'container', idle_since = now() WHERE id = $1 RETURNING id::text`, c.turn)
 	// a turn beside the main chat was told of the message that waits
 	beside := c.row(`INSERT INTO bot_threads (account_id, bot_id, title) SELECT account_id, id, 'Beside' FROM bots WHERE id = $1 RETURNING id::text`, c.chief.ID)
 	c.row(`INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, agent_id, started_at, finished_at, main_seen_id)
@@ -233,7 +233,7 @@ func TestBotStreamSaysWhatTheOwnerChanged(t *testing.T) {
 	if _, err := c.d.Owner.Exec(t.Context(), fleet.NotifySQL, fleet.BotTopic(c.chief.ID)); err != nil {
 		t.Fatal(err)
 	}
-	if st := decodeFrame[botStreamState](t, back.read(t, r, func(f sseFrame) bool { return f.Event == "bot" })); !strings.Contains(st.NotNow, "container") || st.HeardTo != c.first.ID {
+	if st := decodeFrame[botStreamState](t, back.read(t, r, func(f sseFrame) bool { return f.Event == "bot" })); !strings.Contains(st.NotNow, "at this moment") || st.HeardTo != c.first.ID {
 		t.Errorf("notNow = %q, heardTo = %d, want %d", st.NotNow, st.HeardTo, c.first.ID)
 	}
 }
