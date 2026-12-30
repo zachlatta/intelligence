@@ -293,7 +293,7 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 	}
 	if t.RoutineID != nil {
 		var pausedNow bool
-		if pausedNow, p, err = routineFailedTx(ctx, tx, *t.RoutineID, t.ID, now); err != nil {
+		if pausedNow, p, err = routineFailedTx(ctx, tx, *t.RoutineID, t.ID, 0, now); err != nil {
 			return nil, err
 		}
 		// Only when THIS failure transitioned the routine to auto_paused does the pause alert
@@ -530,7 +530,7 @@ func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 	if err := p.linkCardTx(ctx, tx, "failed", card, ""); err != nil {
 		return nil, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2, start_alerted = true, start_delayed_since = NULL WHERE id = $1`, t.ID, now)
+	_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2, start_alerted = true, start_delayed_since = NULL, failure_event_id=$3 WHERE id = $1`, t.ID, now, p.eventID)
 	return p, err
 }
 
@@ -838,27 +838,17 @@ func (e *Engine) alertPendingFailures(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// tryRoutinePausedAlertTx tries to deliver a routine auto-pause alert and sets pause_alerted_at
-// only when the notice is actually recorded (or when the bot never notifies).
+// A suppressed pause, like a delivered one, is not retried after a policy change.
 func tryRoutinePausedAlertTx(ctx context.Context, tx pgx.Tx, account int64, routineID, botID, name string, failures int, urgency string, now time.Time) (*pending, error) {
 	b, err := loadBot(ctx, tx, account, botID, false)
 	if err != nil {
-		return nil, err
-	}
-	if !passes(b.NotifyPolicy, UrgencyUrgent) {
-		_, err := tx.Exec(ctx, `UPDATE bot_routines SET pause_alerted_at = $2 WHERE id = $1`, routineID, now)
 		return nil, err
 	}
 	body := fmt.Sprintf("%q failed %d times in a row and paused itself. Fix it, then resume it.", name, failures)
 	if failures == 0 { // changed since, which starts its count over
 		body = fmt.Sprintf("%q kept failing and paused itself. Fix it, then resume it.", name)
 	}
-	p, err := noticeTx(ctx, tx, b, "", "bot_routine_paused", b.Name+": routine paused", body, urgency, now)
-	if err != nil || p == nil {
-		return nil, err
-	}
-	_, err = tx.Exec(ctx, `UPDATE bot_routines SET pause_alerted_at = $2 WHERE id = $1`, routineID, now)
-	return p, err
+	return sendRoutineNotice(ctx, tx, b, routineID, "pause", b.Name+": routine paused", body, urgency, now)
 }
 
 // tryGoalPausedAlertTx tries to deliver a goal auto-pause alert and sets pause_alerted_at only
@@ -892,7 +882,8 @@ func tryGoalPausedAlertTx(ctx context.Context, tx pgx.Tx, account int64, goalID,
 	return p, err
 }
 
-// botAllDayQuietTx reports whether botID's quiet hours cover the entire day (both now and 12h later).
+// A long night can include both now and twelve hours later. Only a
+// window with equal endpoints or a single minute off is all-day quiet.
 func botAllDayQuietTx(ctx context.Context, tx pgx.Tx, account int64, botID string, now time.Time) (bool, error) {
 	b, err := loadBotAny(ctx, tx, account, botID)
 	if err != nil {
@@ -900,25 +891,19 @@ func botAllDayQuietTx(ctx context.Context, tx pgx.Tx, account int64, botID strin
 	}
 	var quiet QuietHours
 	_ = json.Unmarshal(b.QuietHours, &quiet)
-	return quiet.quiet(now) && quiet.quiet(now.Add(12*time.Hour)), nil
+	if !quiet.quiet(now) {
+		return false, nil
+	}
+	span := (minutes(quiet.End) - minutes(quiet.Start) + 1440) % 1440
+	return span == 0 || span == 1439, nil
 }
 
-// tryGateErrorAlertTx tries to deliver a repeated-gate-error alert and sets gate_error_alerted_at
-// only when the notice is actually recorded (or when the bot never notifies).
+// A quiet gate notice waits for the end of quiet hours or a clean verdict.
 func tryGateErrorAlertTx(ctx context.Context, tx pgx.Tx, account int64, routineID, botID, rName string, gateErrors int, failure, urgency string, now time.Time) (*pending, error) {
 	b, err := loadBotAny(ctx, tx, account, botID)
 	if err != nil {
 		return nil, err
 	}
-	if !passes(b.NotifyPolicy, UrgencyUrgent) {
-		_, err := tx.Exec(ctx, `UPDATE bot_routines SET gate_error_alerted_at = $2 WHERE id = $1`, routineID, now)
-		return nil, err
-	}
-	p, err := noticeTx(ctx, tx, b, "", "bot_alert", b.Name+": routine gate failing",
+	return sendRoutineNotice(ctx, tx, b, routineID, "gate_error", b.Name+": routine gate failing",
 		fmt.Sprintf("The gate of %q failed %d times in a row: %s", rName, gateErrors, clipText(failure, 200)), urgency, now)
-	if err != nil || p == nil {
-		return nil, err
-	}
-	_, err = tx.Exec(ctx, `UPDATE bot_routines SET gate_error_alerted_at = $2 WHERE id = $1`, routineID, now)
-	return p, err
 }

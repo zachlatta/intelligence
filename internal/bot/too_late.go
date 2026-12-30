@@ -271,9 +271,17 @@ func missedOfTurnTx(ctx context.Context, tx pgx.Tx, id string) (all, untold []st
 }
 
 // missedToldTx notes that the owner has been told of the expired routines that turns were to tell their bot of.
-func missedToldTx(ctx context.Context, tx pgx.Tx, turns []string, now time.Time) error {
-	_, err := tx.Exec(ctx, `UPDATE bot_routine_firings f SET expiry_alerted_at = $2 FROM bot_messages m
-		WHERE m.id = f.expiry_message_id AND m.turn_id = ANY($1::uuid[]) AND f.expiry_alerted_at IS NULL`, turns, now)
+func missedToldTx(ctx context.Context, tx pgx.Tx, turns []string, p *pending, now time.Time) error {
+	var event any
+	if p != nil {
+		event = p.eventID
+	}
+	_, err := tx.Exec(ctx, `UPDATE bot_routine_firings f
+		SET expiry_alerted_at = $2, notice_recorded_at = $2, notice_kind = 'expiry', notice_event_id = $3,
+		    notice_state = CASE WHEN $3::bigint IS NULL THEN 'suppressed' ELSE 'sent' END,
+		    notice_sent_at = CASE WHEN $3::bigint IS NOT NULL THEN $2::timestamptz END
+		FROM bot_messages m
+		WHERE m.id = f.expiry_message_id AND m.turn_id = ANY($1::uuid[]) AND f.expiry_alerted_at IS NULL`, turns, now, event)
 	return err
 }
 
@@ -345,14 +353,14 @@ func alertMissedTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time)
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := missedToldTx(ctx, tx, turns, now); err != nil { // also of a bot that may send none
+		if err := missedToldTx(ctx, tx, turns, p, now); err != nil { // also of a bot that may send none
 			return nil, nil, err
 		}
 		if p == nil {
 			continue
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true, retry_alerted_at = CASE WHEN status = 'failed' THEN $2 ELSE retry_alerted_at END
-			WHERE id = ANY($1::uuid[])`, turns, now); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true, start_event_id = $3, retry_alerted_at = CASE WHEN status = 'failed' THEN $2 ELSE retry_alerted_at END
+			WHERE id = ANY($1::uuid[])`, turns, now, p.eventID); err != nil {
 			return nil, nil, err
 		}
 		ps, bots = addPending(ps, p), append(bots, b.ID)

@@ -170,6 +170,9 @@ func TestATurnGivenUpOnInQuietHoursAlerts(t *testing.T) {
 	f.clock.Add(time.Hour)
 	f.pass()
 	f.alerts(1, "later")
+	if f.count("SELECT count(*) FROM bot_turns t JOIN notification_events e ON e.id=coalesce(t.failure_event_id,t.start_event_id) WHERE t.start_failed") != 1 {
+		t.Fatal("failed start missing its alert event")
+	}
 }
 
 // One alert covers an outage's bots, messages and routines; a clean start ends it, and the next
@@ -448,6 +451,10 @@ func (f *engineFixture) staggered(extra time.Duration) (first Routine) {
 	f.exec(`UPDATE hosts SET connected = false`)
 	f.failFor(4*time.Hour + extra)
 	f.alerts(1, "during the outage")
+	if f.count(`SELECT count(DISTINCT f.bot_id) FROM bot_routine_firings f
+		JOIN notification_events e ON e.id=f.notice_event_id WHERE f.notice_kind='outage'`) == 0 {
+		f.t.Fatal("no missed gate has its outage event")
+	}
 	return first
 }
 

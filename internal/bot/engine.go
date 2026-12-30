@@ -604,7 +604,7 @@ func turnNoticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, turnID, thread s
 // routineFailedTx counts a failed turn (or gate) of routine id; at its limit the routine pauses
 // itself (auto_paused) and the owner hears of it once, unless turnID (empty for a gate) already
 // sent a notice. pausedNow is true only when this call transitioned the routine to auto_paused.
-func routineFailedTx(ctx context.Context, tx pgx.Tx, id, turnID string, now time.Time) (pausedNow bool, p *pending, err error) {
+func routineFailedTx(ctx context.Context, tx pgx.Tx, id, turnID string, firing int64, now time.Time) (pausedNow bool, p *pending, err error) {
 	var before, after, name, botID string
 	var account int64
 	var failures int
@@ -631,12 +631,18 @@ func routineFailedTx(ctx context.Context, tx pgx.Tx, id, turnID string, now time
 	if err := auditRoutineMove(ctx, tx, id, before, false, now); err != nil {
 		return true, nil, err
 	}
+	if err := routineNoticeSource(ctx, tx, id, turnID, firing); err != nil {
+		return true, nil, err
+	}
 	if turnID != "" {
 		var sent int
 		if err := tx.QueryRow(ctx, `SELECT notify_count FROM bot_turns WHERE id = $1`, turnID).Scan(&sent); err != nil {
 			return true, nil, err
 		}
 		if sent > 0 {
+			if err := recordRoutineNotice(ctx, tx, id, "pause", "covered", nil, now); err != nil {
+				return true, nil, err
+			}
 			if _, err := tx.Exec(ctx, `UPDATE bot_routines SET pause_alerted_at = $2 WHERE id = $1`, id, now); err != nil {
 				return true, nil, err
 			}

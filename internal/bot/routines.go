@@ -483,6 +483,11 @@ func settleRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, was Routine, re
 		}
 	}
 	// One left auto-paused keeps pause_alerted_at: a change to it is no new pause to tell of.
+	if r.Status != RoutineAutoPaused {
+		if err := routineNoticeSource(ctx, tx, r.ID, "", 0); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_gate_errors = 0, gate_error_alerted_at = NULL,
 			pause_alerted_at = CASE WHEN $2 THEN pause_alerted_at END
 		WHERE id = $1`, r.ID, r.Status == RoutineAutoPaused); err != nil {

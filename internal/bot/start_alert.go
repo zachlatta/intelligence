@@ -290,10 +290,25 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 			}
 			if _, err := tx.Exec(ctx, `UPDATE bot_turns
 				SET start_alerted = true,
+				    start_event_id = $3,
 				    retry_alerted_at = CASE WHEN retry_of_turn_id IS NOT NULL AND status = 'failed' THEN $2 ELSE retry_alerted_at END
 				WHERE bot_id = ANY($1::uuid[])
 				  AND (status IN ('queued', 'starting') OR (status = 'failed' AND start_failed))
-				  AND start_delayed_since IS NOT NULL AND NOT `+awayTurn("bot_turns"), ids, now); err != nil {
+				  AND start_delayed_since IS NOT NULL AND NOT `+awayTurn("bot_turns"), ids, now, p.eventID); err != nil {
+				return nil, err
+			}
+			// One event may name several bots. Attribute it only to their
+			// missed gate attempts within this outage, never to a verdict.
+			if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings f
+				SET notice_kind = 'outage', notice_state = 'sent', notice_event_id = $3,
+				    notice_recorded_at = $2, notice_sent_at = $2
+				FROM bot_routines r
+				WHERE r.bot_id = ANY($1::uuid[]) AND r.gate_alerted_at = $2
+				  AND f.routine_id = r.id AND f.at >= r.gate_failing_since AND f.notice_state IS NULL
+				  AND (f.status = 'skipped' AND starts_with(f.reason, $4)
+				       OR f.status = 'gate_failed' AND NOT EXISTS (
+				           SELECT 1 FROM commands c WHERE c.id = f.gate_command_id AND c.result->'gate' IS NOT NULL))`,
+				ids, now, p.eventID, gateRefused); err != nil {
 				return nil, err
 			}
 			return addPending(ps, p), mark(now, nil)

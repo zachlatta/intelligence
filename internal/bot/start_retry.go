@@ -251,13 +251,13 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 	if err := p.linkCardTx(ctx, tx, "failed", card, ""); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true, retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true, retry_alerted_at = $2, failure_event_id = $3 WHERE id = $1`, t.ID, now, p.eventID); err != nil {
 		return nil, err
 	}
 	if len(untold) == 0 {
 		return p, nil
 	}
-	return p, missedToldTx(ctx, tx, []string{t.ID}, now)
+	return p, missedToldTx(ctx, tx, []string{t.ID}, p, now)
 }
 
 // askedBotHearsOfStartTx reports whether the bot the owner asked hears that turn id, at work on it, could not

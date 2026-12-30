@@ -1286,6 +1286,17 @@ turn settling asks for the next as soon as it is due:
   bot has answered the owner in that thread since. This alert, a failing gate's
   (`gate_error_alerted_at`) and a routine's or goal's own pause (`pause_alerted_at`), when quiet hours
   hold them back, are sent once those end, or after 10 minutes if they never do.
+- **Routine notices.** An inactive bot or a policy that excludes ordinary notices closes a gate or pause
+  notice without sending it. Each triggering firing keeps its own `notice_state`, `notice_recorded_at`,
+  and, for delivery, `notice_event_id` and `notice_sent_at`. A deferred notice can be retired by recovery.
+  The routine's alert markers prevent duplicates. Use the firing's event for evidence of notification.
+- **Last 24 hours in SQL.** `bot_owner_starts_24h` has one row per owner message and account percentiles
+  in seconds. Inputs to an already running turn can have negative intervals. Missing timings stay null.
+  `bot_turn_audit_24h` connects attempts, retries, non-ack answer IDs, durations and failure events.
+  `bot_routine_audit_24h` shows slots, skips, gate results, missed jobs and notice dispositions.
+  Both include unfinished work. `alerted_in_15m` is null without an attributed notification event.
+  A shared outage notice can precede a terminal failure. These timestamps measure event recording,
+  independent of delivery to a device.
 - **Settling.** Each finished turn queues `bot_workspace_collect`, which returns the bot's
   workspace files (`SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`, `memory/*.md`,
   each skill's `SKILL.md` in its skills directory, `pages/*.md`, `state/*.json`; each at most 256 KiB of UTF-8, no hidden,

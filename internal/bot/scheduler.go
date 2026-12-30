@@ -429,7 +429,7 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 				Scan(&gateErrors, &alertedAt, &rName); err != nil {
 				return nil, err
 			}
-			_, p, err := routineFailedTx(ctx, tx, routineID, "", now)
+			_, p, err := routineFailedTx(ctx, tx, routineID, "", firing, now)
 			if err != nil {
 				return nil, err
 			}
@@ -438,6 +438,11 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 				return nil, err
 			}
 			if p == nil && rStatus == RoutineActive && gateErrors >= gateErrorAlertAfter && alertedAt == nil {
+				if gateErrors == gateErrorAlertAfter {
+					if err := routineNoticeSource(ctx, tx, routineID, "", firing); err != nil {
+						return nil, err
+					}
+				}
 				p, err = tryGateErrorAlertTx(ctx, tx, account, routineID, botID, rName, gateErrors, failure, UrgencyNormal, now)
 				if err != nil {
 					return nil, err
@@ -449,19 +454,16 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 		if err := gatePassedTx(ctx, tx, firing, g); err != nil {
 			return nil, err
 		}
+		if err := resetGateFailures(ctx, tx, routineID, wake); err != nil {
+			return nil, err
+		}
 		summary := clipText(g.Summary, 2000)
 		if !wake {
 			if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET status = 'gate_skipped', reason = $2, gate_summary = $2 WHERE id = $1`,
 				firing, summary); err != nil {
 				return nil, err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_failures = 0, consecutive_gate_errors = 0, gate_error_alerted_at = NULL WHERE id = $1`, routineID); err != nil {
-				return nil, err
-			}
 			return nil, publish(ctx, tx, account, botID)
-		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_gate_errors = 0, gate_error_alerted_at = NULL WHERE id = $1`, routineID); err != nil {
-			return nil, err
 		}
 		r, err := scanRoutine(tx.QueryRow(ctx, `SELECT `+routineColumns+` FROM bot_routines WHERE id = $1 FOR UPDATE`, routineID))
 		if err != nil {
