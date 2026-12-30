@@ -147,5 +147,11 @@ func saidLast(entries []finishedEntry, seq int) bool {
 // finishedNow: x's agent has looked finished for finishedQuiet.
 func (e *Engine) finishedNow(ctx context.Context, q reader, x running, now time.Time) (bool, error) {
 	quiet, ok, err := e.looksFinished(ctx, q, x, now)
-	return ok && quiet >= finishedQuiet, err
+	wait := finishedQuiet
+	if e.ordinary(x) && x.toldFor() >= wrapUpFirmAfter {
+		// A recorded outcome and a final answer after the firm steer still
+		// have to pass every transcript and continuous-report check above.
+		wait = time.Minute
+	}
+	return ok && quiet >= wait, err
 }

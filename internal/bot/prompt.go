@@ -343,6 +343,9 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 	tr := in.Turn
 	fmt.Fprintf(&t, "--- Turn %s (bot %s, %s) ---\n", tr.ID, bt.Slug, tr.Kind)
 	t.WriteString(in.timeNote())
+	if (tr.Kind == "message" || tr.Kind == "routine") && tr.GoalID == nil && tr.LimitMinutes == 0 && bt.TurnLimitMinutes == 0 {
+		t.WriteString("Bound each read and connection wait. Before 9 minutes save progress, pending decisions and unfinished actions in your files, then reply or hand off longer work. Never repeat an uncertain action. Finish urgent safety steps first. Keep all approval and night rules.\n")
+	}
 	t.WriteString(in.lateNote())
 	t.WriteString(in.retryNote())
 	t.WriteString(in.awayNote())

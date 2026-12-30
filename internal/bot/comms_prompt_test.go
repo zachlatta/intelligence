@@ -93,7 +93,16 @@ func TestAPromptWithoutTopicWakesIsWhatItWasBeforeChannels(t *testing.T) {
 		if n := strings.Count(turn, finalNote); n != asked {
 			t.Errorf("%s: told %d times that its final answer is posted after a reply too, want %d", name, n, asked)
 		}
-		turn = strings.NewReplacer(ackPrompt, "", laterPrompt, "", finalNote, "").Replace(turn) // TestThePromptSaysHowToPromise
+		// Check the exact later addition separately before comparing the historical bytes.
+		const bounds = "Bound each read and connection wait. Before 9 minutes save progress, pending decisions and unfinished actions in your files, then reply or hand off longer work. Never repeat an uncertain action. Finish urgent safety steps first. Keep all approval and night rules.\n"
+		want := 0
+		if (in.Turn.Kind == "message" || in.Turn.Kind == "routine") && in.Turn.GoalID == nil && in.Turn.LimitMinutes == 0 && in.Bot.TurnLimitMinutes == 0 {
+			want = 1
+		}
+		if n := strings.Count(turn, bounds); n != want {
+			t.Errorf("%s: got %d time reminders, want %d", name, n, want)
+		}
+		turn = strings.NewReplacer(ackPrompt, "", laterPrompt, "", finalNote, "", bounds, "").Replace(turn) // TestThePromptSaysHowToPromise
 		sum := sha256.Sum256([]byte(system + "\x00" + turn + "\x00" + SharedRulesHash(in.Bot)))
 		if got := hex.EncodeToString(sum[:]); got != promptsBeforeChannels[name] {
 			t.Errorf("%s: %q: %q,", name, name, got)

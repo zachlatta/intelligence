@@ -153,6 +153,12 @@ func trailingProviderWarnLine(t string) (string, bool) {
 
 func clipProviderError(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
+	// The parser can echo part of the rejected request. Keep that out of
+	// the failure notice and the next attempt's context.
+	const invalidJSON = "INVALID_ARGUMENT (code 400): Invalid JSON payload received."
+	if strings.HasPrefix(s, invalidJSON) {
+		return invalidJSON
+	}
 	return clipText(s, 400)
 }
 

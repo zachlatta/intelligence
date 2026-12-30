@@ -1262,6 +1262,13 @@ turn settling asks for the next as soon as it is due:
   round is told at 5 and 8 minutes too, to record its checkpoint and end, as the next round goes on from it, and is stopped at 30 minutes,
   whatever its bot's limit (one with a longer limit of its own is told once, at half of it). A reflection, which is meant to take long, is told nothing and keeps 2 hours; workflow runs are no turns and have no such limit.
   A turn whose agent has ended it by itself is not stopped at its limit: only the end of its transcript is waited for (Reconciling, above), and its answer is posted.
+- **Long chats and routines** (`internal/bot/stall.go`). For a default message or routine turn, the engine
+  records `handoff_at` and `handoff_seq` at eight minutes. The same turn keeps its inputs, files and lane.
+  After the firm steer, a turn with the full evidence of completion above needs one minute of quiet reports.
+  From minute nine, if the agent has only received input or thought, with no progress for a minute,
+  the host may stop it once. It checks the live agent and transcript again first. Only a confirmed stop,
+  idle report and complete unchanged transcript allow a single retry. Any tool use rules out this recovery.
+  The usual limit still applies to work in progress. Explicit limits and goal rounds keep their own timing.
 - **A turn that ends in a provider's error** (`internal/bot/provider_error.go`): when the agent's
   last message is the provider's or its CLI's own error (an API error, a usage limit, a refused login;
   `DetectProviderError`, which leaves alone a reply that only talks about one), it is never posted as

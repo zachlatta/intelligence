@@ -40,6 +40,7 @@ type running struct {
 	wholeAt                *time.Time // the host's clock: the status its host had read all of the transcript at (transcripts.whole_at)
 	kind                   string
 	ofGoal                 bool
+	handed                 bool
 	limitMinutes           int        // the limit set for the turn, or for its bot; 0: none
 	wrapUpTried, wrapUpAt  *time.Time // when it was last sent word to wrap up, and when that arrived
 	hostAwaySince          *time.Time // since when the host's reports come without its Paseo daemon, and so without agents
@@ -61,7 +62,7 @@ func runningTurns(ctx context.Context, q interface {
 				WHERE NOT EXISTS (SELECT 1 FROM transcript_entries u WHERE u.host = t.host AND u.agent_id = t.agent_id AND u.kind = 'user_message'
 					AND u.item->>'clientMessageId' = sent.id::text)),
 			tr.whole_at, h.disconnected_since, coalesce(x.cut, false),
-			t.kind, t.goal_id IS NOT NULL, coalesce(t.turn_limit_minutes, CASE WHEN t.kind NOT IN ('goal', 'reflect') AND t.goal_id IS NULL THEN b.turn_limit_minutes END, 0), t.wrap_up_tried_at, t.wrap_up_at
+			t.kind, t.goal_id IS NOT NULL, coalesce(t.turn_limit_minutes, CASE WHEN t.kind NOT IN ('goal', 'reflect') AND t.goal_id IS NULL THEN b.turn_limit_minutes END, 0), t.wrap_up_tried_at, t.wrap_up_at, t.handoff_at IS NOT NULL
 		FROM bot_turns t JOIN bots b ON b.id = t.bot_id LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id LEFT JOIN hosts h ON h.name = t.host
 		LEFT JOIN transcripts tr ON tr.host = t.host AND tr.agent_id = t.agent_id
 		LEFT JOIN LATERAL (SELECT max(e.at) AS at, max(e.received_at) AS received_at,
@@ -76,7 +77,7 @@ func runningTurns(ctx context.Context, q interface {
 		var x running
 		return x, r.Scan(&x.id, &x.account, &x.host, &x.agentID, &x.runtime, &x.outcome, &x.agentStatus, &x.agentKnown, &x.since, &x.idleSince, &x.replied, &x.answered, &x.steerPending, &x.steeredAt,
 			&x.updatedAt, &x.lastAt, &x.reportedAt, &x.receivedAt, &x.heard, &x.wholeAt, &x.hostAwaySince, &x.cutLast,
-			&x.kind, &x.ofGoal, &x.limitMinutes, &x.wrapUpTried, &x.wrapUpAt)
+			&x.kind, &x.ofGoal, &x.limitMinutes, &x.wrapUpTried, &x.wrapUpAt, &x.handed)
 	})
 }
 

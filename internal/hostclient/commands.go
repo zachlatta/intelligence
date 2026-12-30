@@ -207,6 +207,7 @@ type AgentArgs struct {
 	Behavior     string             `json:"behavior,omitempty"`   // send_message: steer (""), interrupt or queue
 	Live         string             `json:"live,omitempty"`       // watch_agent: LiveFast while someone watches, else LiveSteady
 	OnlyIfIdle   bool               `json:"onlyIfIdle,omitempty"` // archive_agent: not while it or a sub-agent of it is in use (AgentBusy)
+	IfStalled    *StallCheck        `json:"ifStalled,omitempty"`
 }
 
 // How a message treats the agent's running turn. Each starts a turn when the agent is not running.
@@ -240,6 +241,7 @@ func (c Command) waitsForTurn() bool {
 }
 
 type CommandResult struct {
+	StallStopped         bool                `json:"stallStopped,omitempty"`
 	NotDelivered         bool                `json:"notDelivered,omitempty"` // failure before calling SendMessage
 	FailureStage         string              `json:"failureStage,omitempty"`
 	AgentGone            bool                `json:"agentGone,omitempty"`
@@ -304,7 +306,7 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		args = json.RawMessage("{}")
 	}
 	// A V2 run's agent command names its run's container beside its own arguments.
-	_, args, err := splitRunContainer(kind, args)
+	run, args, err := splitRunContainer(kind, args)
 	if err != nil {
 		return nil, err
 	}
@@ -399,6 +401,9 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		switch {
 		case a.AgentID == "":
 			return nil, fmt.Errorf("%s needs agentId", kind)
+		case a.IfStalled != nil && (kind != CancelAgentKind || run != "" || a.IfStalled.UpdatedAt.IsZero() ||
+			a.IfStalled.Epoch == "" || a.IfStalled.After < 0 || a.IfStalled.Seq <= a.IfStalled.After):
+			return nil, errors.New("ifStalled requires a host agent and a valid turn cursor")
 		case kind != SendMessageKind && a.AfterCommand != nil:
 			return nil, fmt.Errorf("%s takes no afterCommand", kind)
 		case kind != SendMessageKind && len(a.UnparkAgents) > 0:
@@ -828,6 +833,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			}
 			return r, c.ArchiveAgent(ctx, a.AgentID)
 		case CancelAgentKind:
+			if a.IfStalled != nil {
+				return w.stopStalled(ctx, c, a.AgentID, *a.IfStalled)
+			}
 			return r, c.CancelAgent(ctx, a.AgentID)
 		case RefreshAgentKind:
 			unlock, err := w.lockAgent(ctx, a.AgentID)

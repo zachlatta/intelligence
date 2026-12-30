@@ -1853,6 +1853,9 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 	} else if over { // also at its limit: what it did is whole
 		return e.finalize(ctx, x.account, x.id)
 	}
+	if handled, err := e.checkStall(ctx, x, now); err != nil || handled {
+		return err
+	}
 	switch {
 	case e.late(x, now):
 		return fail(timedOutAfter(e.limit(x)))

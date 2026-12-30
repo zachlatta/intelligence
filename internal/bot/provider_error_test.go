@@ -101,6 +101,17 @@ func TestDetectProviderErrorIgnoresNormalReplies(t *testing.T) {
 
 func TestEngineProviderErrorRetriesOnAnotherGroupModel(t *testing.T) {
 	t.Parallel()
+	checkGroupRetry(t, "NOT_FOUND (code 404): Requested entity was not found.", "NOT_FOUND (code 404)")
+}
+
+func TestInvalidPayloadRetriesWithoutEchoingInput(t *testing.T) {
+	t.Parallel()
+	const invalid = "INVALID_ARGUMENT (code 400): Invalid JSON payload received."
+	checkGroupRetry(t, invalid+" Unexpected token. example-fragment", invalid)
+}
+
+func checkGroupRetry(t *testing.T, failure, want string) {
+	t.Helper()
 	f := newEngineFixture(t)
 	fg := f.modelGroup(f.ann, "Primary Models", "primary_models_model")
 	models := &fakeModels{t: f.t, choices: map[string][]workflow.ModelChoice{
@@ -126,15 +137,15 @@ func TestEngineProviderErrorRetriesOnAnotherGroupModel(t *testing.T) {
 	}
 	turn1ID := startArgs(t, starts[0]).TurnID
 	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
-	f.agent("agent-1", "idle", 1, "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n")
+	f.agent("agent-1", "idle", 1, "\n⚠ "+failure+"\n")
 	f.pass()
 	f.clock.Add(15 * time.Second)
 	f.pass()
 
 	// Original turn must be failed with the error, never posted as a reply.
 	turn1, _ := f.turn(turn1ID)
-	if turn1.Status != TurnFailed || turn1.Outcome != "failed" || turn1.Replied || !strings.Contains(turn1.Error, "NOT_FOUND (code 404)") {
-		t.Fatalf("turn1 = %+v; want failed with NOT_FOUND error and not replied", turn1)
+	if turn1.Status != TurnFailed || turn1.Outcome != "failed" || turn1.Replied || !strings.Contains(turn1.Error, want) || strings.Contains(turn1.Error, "example-fragment") {
+		t.Fatalf("turn1 = %+v; want failed with %q and not replied", turn1, want)
 	}
 	if n := f.count(`SELECT count(*) FROM bot_messages WHERE bot_id = $1 AND role = 'bot'`, b.ID); n != 0 {
 		t.Fatalf("posted %d bot messages for provider error; want 0", n)

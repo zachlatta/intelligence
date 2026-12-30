@@ -83,9 +83,14 @@ func doneFamily(ctx context.Context, c *paseo.Client, id string) (ids []string, 
 
 // inUse is why ag, by the daemon's word, still has something to do, or "".
 func inUse(ag paseo.Agent) string {
-	switch {
-	case busy(ag.Status):
+	if busy(ag.Status) {
 		return "it is " + ag.Status
+	}
+	return otherWork(ag)
+}
+
+func otherWork(ag paseo.Agent) string {
+	switch {
 	case len(ag.PendingPermissions) > 0 || strings.EqualFold(ag.AttentionReason, "permission"):
 		return "it waits for a permission"
 	case ag.BackgroundWork.Count > 0 || ag.WaitingOn > 0:
