@@ -74,12 +74,14 @@ class SettingsActivity : AppCompatActivity() {
                 feedbackText.text = "Enter quiet hours in 24-hour HH:MM format (for example 23:00 and 08:00)."
                 return@setOnClickListener
             }
+            // The stream is opened with these two; a new one for anything else would only cut a good one.
+            val streamChanged = normalized != prefs.serverUrl || suppressCheck.isChecked != prefs.suppressPhoneWebPush
             prefs.serverUrl = normalized
             prefs.suppressPhoneWebPush = suppressCheck.isChecked
             prefs.quietStartMinutes = startMin
             prefs.quietEndMinutes = endMin
             AlertRuntime.coordinator(this).onTimezoneOrSettingsChanged()
-            NotificationStreamService.start(this, forceReconnect = true)
+            NotificationStreamService.start(this, forceReconnect = streamChanged)
             startActivity(
                 Intent(this, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
