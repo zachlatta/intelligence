@@ -36,6 +36,8 @@ func TestReviewGoFlags(t *testing.T) {
 		{"", []string{"-list", ".", "-list="}, true, false},
 		{"", []string{"-list=", "--list", "Test"}, false, false},
 		{"-list=Test", nil, false, false},
+		{"", []string{"./pkg", "-args", "-foo"}, false, false},
+		{"", []string{"./pkg", "--", "-json"}, false, false},
 		{"", []string{"-run", "-json"}, true, false},
 		{"", []string{"-json", "--json=false"}, true, false},
 		{`"-ldflags=-s -json -w"`, nil, true, false},
@@ -45,7 +47,7 @@ func TestReviewGoFlags(t *testing.T) {
 		{"", []string{"-json=t"}, true, true},
 		{"", []string{"-json=TRUE"}, true, true},
 	} {
-		observe, raw, _ := reviewGoFlags(tc.defaults, tc.args)
+		observe, raw, _, _ := reviewGoFlags(tc.defaults, tc.args)
 		if observe != tc.observe || raw != tc.raw {
 			t.Errorf("GOFLAGS=%q args=%q: observe=%v raw=%v", tc.defaults, tc.args, observe, raw)
 		}
@@ -132,6 +134,7 @@ func main(){
 		{"default", "-json", "json", []string{"test"}},
 		{"quoted", "'-ldflags=-s -w' \"-json=True\"", "json", []string{"test"}},
 		{"override", "-json", "quiet", []string{"test", "-json=0"}},
+		{"last override", "", "quiet", []string{"test", "-json", "--json=false", "-list="}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), shim, append(tc.args, "-p=1", "-count=1", ".")...)
@@ -164,6 +167,24 @@ func main(){
 				}
 			} else if !bytes.HasPrefix(stdout, []byte("ok  \t")) || bytes.Contains(stdout, []byte("quiet output")) {
 				t.Fatalf("expected quiet summary, got %q", stdout)
+			}
+		})
+	}
+	for _, args := range [][]string{
+		{"test", "-run"}, {"test", "-timeout"}, {"test", "-count"}, {"test", "-tags"},
+		{"test", "-list"}, {"test", "-skip"}, {"test", "-parallel"}, {"test", "-p"},
+		{"test", "-json=0", ".", "-run"},
+	} {
+		arg := args[len(args)-1]
+		t.Run("missing "+arg, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), shim, args...)
+			cmd.Dir, cmd.Env = dir, withEnv(env, "GOFLAGS=")
+			out, err := cmd.CombinedOutput()
+			for len(reports) > 0 {
+				<-reports
+			}
+			if err == nil || cmd.ProcessState.ExitCode() != 2 || !bytes.Contains(out, []byte("flag needs an argument: "+arg)) {
+				t.Fatalf("expected missing value error with exit 2, got %v: %s", err, out)
 			}
 		})
 	}

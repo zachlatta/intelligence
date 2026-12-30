@@ -67,7 +67,7 @@ exec /usr/local/go/bin/go "$@"
 // GOFLAGS permits quotes around an entire field, with no escape processing.
 var goFlagFields = regexp.MustCompile(`'[^']*'|"[^"]*"|[^ \t\r\n]+`)
 
-func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool) {
+func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool, afterJSON int) {
 	flags := goFlagFields.FindAllString(defaults, -1)
 	for i, f := range flags {
 		if len(f) >= 2 && (f[0] == '"' || f[0] == '\'') && f[len(f)-1] == f[0] {
@@ -77,11 +77,12 @@ func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool) 
 	// Go applies command-line flags after defaults. A later empty list
 	// selector clears a previous one and actually runs the tests.
 	list := ""
+	nDefaults := len(flags)
 	flags = append(flags, args...)
 	for i := 0; i < len(flags); i++ {
 		arg := flags[i]
 		if arg == "--" {
-			return false, false, false
+			return false, false, false, 0
 		}
 		if strings.HasPrefix(arg, "--") {
 			arg = arg[1:]
@@ -89,12 +90,12 @@ func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool) 
 		name, value, hasValue := strings.Cut(arg, "=")
 		switch name {
 		case "-c", "-args", "-bench", "-benchmem", "-benchtime", "-fuzz", "-fuzztime", "-fuzzminimizetime":
-			return false, false, false
+			return false, false, false, 0
 		case "-list", "-test.list":
 			if !hasValue {
 				i++
 				if i == len(flags) {
-					return false, false, false
+					return false, false, false, 0
 				}
 				value = flags[i]
 			}
@@ -104,11 +105,14 @@ func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool) 
 			if hasValue {
 				var err error
 				if on, err = strconv.ParseBool(value); err != nil {
-					return false, false, false
+					return false, false, false, 0
 				}
 			}
 			if name == "-json" {
 				raw = on
+				if i >= nDefaults {
+					afterJSON = i - nDefaults + 1
+				}
 			} else {
 				verbose = on
 			}
@@ -118,7 +122,7 @@ func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool) 
 			}
 		}
 	}
-	return list == "", raw, verbose
+	return list == "", raw, verbose, afterJSON
 }
 
 // ReviewGo is called inside the run only. Remove our PATH entry before
@@ -164,12 +168,12 @@ func reviewTests(ctx context.Context, dir string, args, env []string, client *ht
 			defaults = string(b)
 		}
 	}
-	observe, raw, verbose := reviewGoFlags(defaults, args[1:])
+	observe, raw, verbose, afterJSON := reviewGoFlags(defaults, args[1:])
 	enabled := observe && send()
 	if enabled && !raw {
-		// Override even an explicit -json=false internally. The caller
-		// still gets quiet text through renderGo.
-		args = append(slices.Clone(args), "-json")
+		// Insert just after "test" or the last explicit -json=false.
+		// Appending could supply a missing value to a trailing flag like -run.
+		args = slices.Insert(slices.Clip(args), 1+afterJSON, "-json")
 	}
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stderr = dir, env, os.Stdin, stderr
