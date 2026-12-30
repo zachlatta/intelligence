@@ -424,10 +424,15 @@ func TestAckReplyPreservesFinalAnswerAndPhoneNotificationContainer(t *testing.T)
 		t.Fatalf("container ack triggered premature push: %+v", f.push.msgs)
 	}
 
-	// A container's agent takes no message on the way: a follow-up waits for a turn of its own.
+	// An ack leaves the turn open to a follow-up. Its host refuses this one, which then waits for a turn of its own.
 	m2 := f.post("box", "And the weekly ones.")
-	if m2.TurnID == "" || m2.TurnID == m.TurnID {
-		t.Fatalf("follow-up to a container turn = turn %q, want one of its own", m2.TurnID)
+	_, sends := f.steers("agent-box")
+	if m2.TurnID != m.TurnID || len(sends) != 1 {
+		t.Fatalf("follow-up to a container turn = turn %q with %d sends, want it steered", m2.TurnID, len(sends))
+	}
+	f.finish(sends[0], hostclient.CommandFailed, hostclient.CommandResult{NotDelivered: true}, "the turn has ended")
+	if m2.TurnID = f.text(`SELECT turn_id::text FROM bot_messages WHERE id = $1`, m2.ID); m2.TurnID == m.TurnID {
+		t.Fatal("the refused follow-up has no turn of its own")
 	}
 
 	if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, hostclient.BotContainerFinish{Answer: "Nightly logs are clean: zero errors."}); err != nil {

@@ -1602,6 +1602,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 // delivered to a turn still running, the message is the turn's (steered_at); not delivered, or
 // delivered once the turn had ended, it is queued for a turn as any message is. A send_message
 // that steered no message is no concern of the engine.
+//
+// A container's host holds the turn's end back until its agent had what was delivered, and names that in it
+// (FinishContainer), so one delivered to a turn whose end is still to come is left to that end.
 func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) error {
 	if err := errors.Join(e.noted(ctx, commandID, c), e.toldToWrapUp(ctx, commandID, c)); err != nil {
 		return err
@@ -1612,29 +1615,33 @@ func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) er
 		var id int64
 		var account int64
 		var botID, thread string
-		var delivered bool
+		var delivered, ending bool
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM bots WHERE id IN
 			(SELECT bot_id FROM bot_messages WHERE steer_command_id=$1 AND steered_at IS NULL) FOR NO KEY UPDATE`, commandID); err != nil {
 			return nil, err
 		}
 		err := tx.QueryRow(ctx, `SELECT m.id, m.account_id, m.bot_id::text, m.thread_id::text,
-				t.status='running' AND (NOT (c.args ? 'afterCommand') OR
-					((c.args->>'afterCommand') IS NOT DISTINCT FROM t.start_command_id::text AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome=''))
+				t.status='running' AND (t.runtime='container' OR NOT (c.args ? 'afterCommand') OR
+					((c.args->>'afterCommand') IS NOT DISTINCT FROM t.start_command_id::text AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome='')),
+				`+containerTakesMore+` AND t.status='succeeded' AND t.settled_at IS NULL
 			FROM bot_turns t JOIN bot_messages m ON t.id = m.turn_id JOIN commands c ON c.id=m.steer_command_id
 			WHERE m.steer_command_id = $1 AND m.steered_at IS NULL ORDER BY m.id LIMIT 1 FOR UPDATE OF t,m`, commandID).
-			Scan(&id, &account, &botID, &thread, &delivered)
+			Scan(&id, &account, &botID, &thread, &delivered, &ending)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
 		}
+		if c.status == hostclient.CommandSucceeded && ending { // it ended itself (`bot done`); sweep comes back to it
+			return nil, nil
+		}
 		if c.status == hostclient.CommandSucceeded && delivered {
 			if _, err := tx.Exec(ctx, `UPDATE bot_messages SET steered_at = $2 WHERE steer_command_id = $1 AND steered_at IS NULL`, commandID, now); err != nil {
 				return nil, err
 			}
 			// the agent's idle time before the follow-up is no reason to end the turn
-			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET idle_since = NULL WHERE id = (SELECT turn_id FROM bot_messages WHERE id = $1)`, id); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET idle_since = NULL WHERE runtime = 'paseo' AND id = (SELECT turn_id FROM bot_messages WHERE id = $1)`, id); err != nil {
 				return nil, err
 			}
 			return nil, publish(ctx, tx, account, botID)
@@ -2548,6 +2555,16 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 			if starting, err := startUnderWay(ctx, tx, t.ID, now); err != nil || starting {
 				e.wakeIn(min(doneWaitMax-now.Sub(*t.FinishedAt), idlePoll))
 				return nil, err
+			}
+		}
+		if runtime == RuntimeContainer && t.FinishedAt != nil && now.Sub(*t.FinishedAt) < doneWaitMax {
+			// What its host refused as it ended waits for a turn of its own, and must not go with this one's answer.
+			var pending bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND steer_command_id IS NOT NULL AND steered_at IS NULL)`, t.ID).Scan(&pending); err != nil {
+				return nil, err
+			} else if pending {
+				e.wakeIn(min(doneWaitMax-now.Sub(*t.FinishedAt), idlePoll))
+				return nil, nil
 			}
 		}
 		var out []pending

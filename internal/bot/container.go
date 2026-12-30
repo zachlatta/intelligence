@@ -196,6 +196,21 @@ func (s *Store) BindContainer(ctx context.Context, account int64, host, id, cont
 	return err
 }
 
+// steeredByFinishTx records what the agent of container turn id got while it worked, by its host's word as the turn ends:
+// the results of the send_messages come apart, and one that came after the end would have its message queued again.
+// What is not among commands was refused, or will be: its result has it queued (Engine.steered).
+func steeredByFinishTx(ctx context.Context, tx pgx.Tx, id string, commands []string, now time.Time) error {
+	commands = slices.DeleteFunc(slices.Clone(commands), func(c string) bool { return !uuidRe.MatchString(c) })
+	if len(commands) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_messages SET steered_at = $3 WHERE turn_id = $1 AND steer_command_id = ANY($2::uuid[]) AND steered_at IS NULL`, id, commands, now); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE bot_turns SET note_command_id = NULL, note_from_id = NULL, noted_at = $3 WHERE id = $1 AND note_command_id = ANY($2::uuid[])`, id, commands, now)
+	return err
+}
+
 // FinishContainer ends the container turn host is running once its agent finished: finish.Error
 // fails it; else its final text after the turn's last `bot reply` is posted as the bot's reply
 // unless already posted or quiet (HEARTBEAT_OK / NO_REPLY; countedAnswerTx) or a reflection's, which is only its
@@ -239,6 +254,9 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 			return conflict("turn %s is %s: a host acts only for a turn it is running", t.ID, t.Status)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET idle_since = coalesce(idle_since, $2) WHERE id = $1`, t.ID, now); err != nil {
+			return err
+		}
+		if err := steeredByFinishTx(ctx, tx, t.ID, finish.Steered, now); err != nil {
 			return err
 		}
 		if err := noteSessionTx(ctx, tx, t.ID, finish.Session, now); err != nil {

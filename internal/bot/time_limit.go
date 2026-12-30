@@ -85,11 +85,16 @@ func wrapUpTimes(limit time.Duration, own bool) []time.Duration {
 }
 
 // wrapUpDue: x has run long enough to be told to wrap up, and its agent, still at work, was not yet, or not
-// again. A container's agent cannot be told: nothing is steered into one. What the turn did so far is no
-// reason to leave it be: one that replied, notified or kept quiet holds up its lane as long as its agent works on.
+// again. A container's is at work until its host says that the turn is over (FinishContainer); the host does not pass
+// the word on to one that is idle. What the turn did so far is no reason to leave it be: one that replied, notified or
+// kept quiet holds up its lane as long as its agent works on.
 func (e *Engine) wrapUpDue(x running, now time.Time) bool {
 	ran, limit := now.Sub(x.since), e.limit(x)
-	if x.kind == KindReflect || x.runtime != RuntimePaseo || x.agentID == "" || x.agentStatus != "running" || x.steerPending ||
+	working := x.agentStatus == "running"
+	if x.runtime == RuntimeContainer {
+		working = x.idleSince == nil
+	}
+	if x.kind == KindReflect || x.agentID == "" || !working || x.steerPending ||
 		x.wrapUpTried != nil && now.Sub(*x.wrapUpTried) < wrapUpRetry || ran >= limit {
 		return false
 	}
@@ -132,9 +137,11 @@ func (e *Engine) wrapUp(ctx context.Context, x running, now time.Time) error {
 			return nil, err
 		}
 		text := wrapUpText(b, t, y.round(), y.wrapUpAt != nil, now.Sub(y.since), e.limit(y))
+		args := steerInto(y.runtime, t.ID, t.AgentID, text)
+		args.OnlyIfRunning = args.BotTurnID != ""
 		var command *string
 		if err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refused command is tried again later
-			d, err := enqueue(ctx, sp, t.Host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: t.AgentID, Text: text, Behavior: hostclient.Steer}, steerTTL, now)
+			d, err := enqueue(ctx, sp, t.Host, hostclient.SendMessageKind, args, steerTTL, now)
 			command = &d.CommandID
 			return err
 		}); err != nil {
@@ -170,11 +177,11 @@ func wrapUpText(b Bot, t Turn, round, again bool, ran, limit time.Duration) stri
 }
 
 // toldToWrapUp follows the send_message of wrapUp commandID, if it is one: once delivered, it keeps the
-// turn open a moment, as any follow-up does (reconcile).
+// turn open a moment, as any follow-up does (reconcile). A container's idle_since is its host's word that it is over.
 func (e *Engine) toldToWrapUp(ctx context.Context, commandID string, c commandRow) error {
 	_, err := e.Store.DB.Exec(ctx, `UPDATE bot_turns SET wrap_up_command_id = NULL,
 			wrap_up_at = CASE WHEN $2 AND status = 'running' THEN $3 ELSE wrap_up_at END,
-			idle_since = CASE WHEN $2 THEN NULL ELSE idle_since END
+			idle_since = CASE WHEN $2 AND runtime = 'paseo' THEN NULL ELSE idle_since END
 		WHERE wrap_up_command_id = $1`, commandID, c.status == hostclient.CommandSucceeded, e.Store.now())
 	return err
 }

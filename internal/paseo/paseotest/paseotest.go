@@ -809,6 +809,10 @@ func (f *Daemon) change(c *websocket.Conn, id string, msg map[string]any) bool {
 					"error": "Invalid message", "code": "invalid_message"}))
 				return true
 			}
+			if f.live && f.hasMessageLocked(ag, msg["messageId"]) { // a repeat of one it has changes nothing
+				f.write(c, session("send_agent_message_response", map[string]any{"requestId": id, "agentId": ag, "accepted": true, "error": nil}))
+				return true
+			}
 			// a message starts a turn (or joins the running one)
 			f.agents[i]["status"] = "running"
 			// Only a client's message sets this: the daemon records an agent's, or a notice that a

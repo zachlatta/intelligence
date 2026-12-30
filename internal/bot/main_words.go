@@ -560,7 +560,7 @@ func (e *Engine) tellRunning(ctx context.Context) error {
 func (e *Engine) noted(ctx context.Context, commandID string, c commandRow) error {
 	_, err := e.Store.DB.Exec(ctx, `UPDATE bot_turns SET note_command_id = NULL, note_from_id = NULL,
 			noted_at = CASE WHEN $2 AND status = 'running' THEN $3 ELSE noted_at END,
-			idle_since = CASE WHEN $2 THEN NULL ELSE idle_since END,
+			idle_since = CASE WHEN $2 AND runtime = 'paseo' THEN NULL ELSE idle_since END,
 			main_seen_id = CASE WHEN $2 AND status = 'running' THEN main_seen_id ELSE coalesce(note_from_id, main_seen_id) END
 		WHERE note_command_id = $1`, commandID, c.status == hostclient.CommandSucceeded, e.Store.now())
 	return err

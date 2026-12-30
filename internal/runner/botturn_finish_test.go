@@ -177,3 +177,25 @@ func TestFinishBotTurnCallsOnceWhenTheConnectionBreaks(t *testing.T) {
 		t.Errorf("finish calls %q", got)
 	}
 }
+
+// A server from before steered refuses it, and still gets the rest.
+func TestFinishBotTurnFallsBackForAServerWithoutSteered(t *testing.T) {
+	t.Parallel()
+	finish := placedFinish
+	finish.Steered = []string{"0123abcd-0000-4000-8000-0000000b0c01"}
+	all := strings.TrimSuffix(placedBody, "}") + `,"steered":["0123abcd-0000-4000-8000-0000000b0c01"]}`
+	for takes, want := range map[string][]string{all: {all}, placedBody: {all, placedBody}} {
+		m, bodies, _ := finishServer(t, func(w http.ResponseWriter, body string) {
+			if body != takes {
+				w.WriteHeader(http.StatusBadRequest)
+			}
+			_, _ = io.WriteString(w, `{}`)
+		})
+		if err := m.FinishBotTurn(t.Context(), botTurnRun, finish); err != nil {
+			t.Fatal(err)
+		}
+		if got := bodies(); !slices.Equal(got, want) {
+			t.Errorf("finish calls %q, want %q", got, want)
+		}
+	}
+}

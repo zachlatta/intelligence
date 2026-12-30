@@ -140,7 +140,9 @@ func (w *Watcher) startBotContainerTurn(ctx context.Context, cmd Command, a BotT
 		return res, err
 	}
 	tr := w.trackBotTranscript(a.TurnID, res.AgentID, session, bc)
-	go w.watchBotContainerTurn(a.TurnID, res.AgentID, session, rc, bc, tr)
+	live := newLiveBotTurn(res.AgentID)
+	w.botLive.Store(a.TurnID, live) // before the start's result, which a follow-up may come right after
+	go w.watchBotContainerTurn(a.TurnID, live, session, rc, bc, tr)
 	return res, nil
 }
 
@@ -207,88 +209,114 @@ func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTur
 	}}, err
 }
 
-// watchBotContainerTurn waits for the turn's agent to settle (idle twice in a row after it did something),
-// then reports its last answer; an agent that errors or closes fails the turn. session: bot_sessions.go.
-func (w *Watcher) watchBotContainerTurn(turnID, agentID string, session *botSessionWatch, rc RunContainers, bc BotContainers, tr *botTranscript) {
+// watchBotContainerTurn waits for the turn's agent to settle (idle twice in a row after it did something, and after it
+// had each message steered into it), then reports its last answer; an agent that errors or closes fails the turn.
+// Each look has the turn to itself, so a steer comes wholly before or after it (bot_steer.go). session: bot_sessions.go.
+func (w *Watcher) watchBotContainerTurn(turnID string, live *liveBotTurn, session *botSessionWatch, rc RunContainers, bc BotContainers, tr *botTranscript) {
 	ctx, cancel := context.WithTimeout(context.Background(), botContainerWatch)
 	defer cancel()
+	defer func() {
+		live.end()
+		w.botLive.CompareAndDelete(turnID, live)
+	}()
 	watch := botCompletion{interval: cmp.Or(w.BotContainerPoll, botContainerPoll)}
 	watch.subscribe(ctx, rc, turnID)
-	for first := true; first || watch.wait(ctx, agentID); first = false {
+	agentID, steers := live.agent, 0
+	// look answers how the turn ended (nil: its container is gone), once it is over.
+	look := func() (finish *BotContainerFinish, over bool) {
+		if !live.hold(ctx) {
+			return nil, true
+		}
+		defer live.release()
+		defer func() { agentID = live.agent }()
+		if n := len(live.steers); n != steers {
+			steers, watch.idle = n, 0
+		}
+		ends := func(f BotContainerFinish, ag *paseo.Agent) (*BotContainerFinish, bool) {
+			live.over = true // from here on no steer is taken: the server queues it a turn of its own
+			f.Steered = live.taken()
+			f = session.finish(f, ag)
+			return &f, true
+		}
 		c, err := rc.Paseo(ctx, turnID)
 		if err != nil {
-			if errors.Is(err, runner.ErrNoRun) {
-				return // collected and removed
-			}
-			continue
+			live.over = errors.Is(err, runner.ErrNoRun) // collected and removed
+			return nil, live.over
 		}
-		ag, err := c.InspectAgent(ctx, agentID)
+		ag, err := c.InspectAgent(ctx, live.agent)
 		if err != nil || ag == nil {
-			continue
+			return nil, false
 		}
-		// anew has a new agent take the turn, if agentID could do nothing in it for its session's sake.
-		anew := func(tl paseo.Timeline, errored, asked bool) (tookOver, over bool) {
+		// anew has a new agent take the turn, if this one could do nothing in it for its session's sake.
+		anew := func(tl paseo.Timeline, errored, asked bool) (tookOver bool, err error) {
 			if !goesNoFurther(tl, errored, asked) {
-				return false, false
+				return false, nil
 			}
-			id, tookOver, err := session.startAnew(ctx, c, turnID, agentID)
+			id, tookOver, err := session.startAnew(ctx, c, turnID, live.agent)
 			if err != nil {
-				w.finishBotContainerTurn(ctx, bc, turnID, session.finish(BotContainerFinish{Error: "its session did not go on, and no new agent started: " + err.Error()}, nil))
-				return true, true
+				return false, fmt.Errorf("its session did not go on, and no new agent started: %w", err)
 			}
 			if tookOver {
-				agentID, watch.idle = id, 0
+				live.agent, watch.idle = id, 0
 				tr.replaced(id)
 			}
-			return tookOver, false
+			return tookOver, nil
 		}
 		switch ag.Status {
 		case "error":
 			var finish BotContainerFinish
-			if tl, asked, terr := session.timeline(ctx, c, agentID); terr == nil {
-				if tookOver, over := anew(tl, true, asked); over {
-					return
+			if tl, asked, terr := session.timeline(ctx, c, live.agent); terr == nil {
+				if tookOver, err := anew(tl, true, asked); err != nil {
+					return ends(BotContainerFinish{Error: err.Error()}, nil)
 				} else if tookOver {
-					continue
+					return nil, false
 				}
 				if asked {
 					w.ended(tr, tl)
 				}
-				finish = SummarizeBotTurn(tl.Entries, turnID)
+				finish = SummarizeBotTurn(live.answered(tl.Entries), turnID)
 			}
 			finish.Error = BotAgentErrored
-			w.finishBotContainerTurn(ctx, bc, turnID, session.finish(finish, ag))
-			return
+			return ends(finish, ag)
 		case "closed":
-			w.finishBotContainerTurn(ctx, bc, turnID, session.finish(BotContainerFinish{Error: "its agent " + ag.Status}, ag))
-			return
+			return ends(BotContainerFinish{Error: "its agent " + ag.Status}, ag)
+		}
+		if !live.passOn(ctx, rc, turnID) {
+			watch.idle = 0
+			return nil, false
 		}
 		if !watch.observe(ag) {
 			tr.poll(c)
-			continue
+			return nil, false
 		}
-		tl, asked, err := session.timeline(ctx, c, agentID)
-		if err != nil || !asked && watch.idle < messageWait || !begun(tl) && watch.idle < beginWait {
-			continue
+		tl, asked, err := session.timeline(ctx, c, live.agent)
+		if err != nil || !asked && watch.idle < messageWait || !begun(tl) && watch.idle < beginWait || watch.idle < live.looks(tl.Entries) {
+			return nil, false
 		}
 		// A late continuation may have started while we read the timeline.
-		current, err := c.InspectAgent(ctx, agentID)
+		current, err := c.InspectAgent(ctx, live.agent)
 		if err != nil || current == nil || current.Status != "idle" || !current.UpdatedAt.Equal(ag.UpdatedAt) {
 			watch.idle = 0
-			continue
+			return nil, false
 		}
-		if tookOver, over := anew(tl, false, asked); over {
-			return
+		if tookOver, err := anew(tl, false, asked); err != nil {
+			return ends(BotContainerFinish{Error: err.Error()}, nil)
 		} else if tookOver {
-			continue
+			return nil, false
 		}
 		if !asked {
-			w.finishBotContainerTurn(ctx, bc, turnID, session.finish(BotContainerFinish{Error: "its agent never took the turn's message"}, ag))
-			return
+			return ends(BotContainerFinish{Error: "its agent never took the turn's message"}, ag)
 		}
 		w.ended(tr, tl)
-		w.finishBotContainerTurn(ctx, bc, turnID, session.finish(SummarizeBotTurn(tl.Entries, turnID), ag))
-		return
+		return ends(SummarizeBotTurn(live.answered(tl.Entries), turnID), ag)
+	}
+	for first := true; first || watch.wait(ctx, agentID); first = false {
+		if finish, over := look(); over {
+			if finish != nil {
+				w.finishBotContainerTurn(ctx, bc, turnID, *finish)
+			}
+			return
+		}
 	}
 }
 

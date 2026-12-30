@@ -156,11 +156,12 @@ same bot).
 
 **Threads, messages and turns.** Every bot has a default thread, made with it. A posted message
 queues a `bot_turns` row (`queued`), unless its thread already has a message turn waiting to
-start, which reads every new message. A follow-up to the thread's running chat turn (a `paseo`
-turn whose agent is `running`, that has neither replied, nor had its reply sent back, nor ended itself, with no turn queued
+start, which reads every new message. A follow-up to the thread's running chat turn (a
+turn whose agent is `running`, or a container's that its host has not finished, that has neither replied, nor had its reply sent back, nor ended itself, with no turn queued
 behind it, and the message attaches no file) joins that turn instead: it is steered into the
 turn's agent (`send_message`, `steer`, headed with the turn's id and asking for one answer to
-both), and `bot_messages.steer_command_id` records the command.
+both), and `bot_messages.steer_command_id` records the command. How a container's agent gets it, and why none is lost
+or answered twice as its turn ends, is under V2 container turns (Follow-ups and wrap-ups).
 
 While the turn is `starting`, an eligible follow-up records the `bot_turn_start` ID in that
 column. Once the host returns an agent, the engine queues one `send_message` for those
@@ -358,7 +359,7 @@ behind a reply, marked "Next, after this reply", has **Send now**, **Edit** and 
   new message, take the place of the other change, or, when the message is gone, it is put in the box.
 - *Send now* puts the message into the reply under way, as a follow-up sent while the bot works goes. Others that
   wait stay. If the computer does not deliver it, it waits again. A reply takes none when it is given already or only
-  starting, when the bot works on a goal or a routine there or runs in a container, or when its agent is not
+  starting, when the bot works on a goal or a routine there, or when its agent is not
   working; nor does any reply take a message with files. The button is then faint, says why on a tap (`notNow` in the
   stream's state), and the message goes next as it would have. It never stops the reply under way.
 - *What other work has heard is not taken back.* With `owner_main`, work beside the main chat is told at once what the
@@ -1255,7 +1256,7 @@ turn settling asks for the next as soon as it is due:
   found, hand longer work to a workflow run, and reply now, so that it ends within 10 minutes (`wrap_up_at` is the last that arrived; one
   that does not arrive is sent again), also when it has replied, notified or kept quiet by then and works on. It is told to finish an
   urgent safety step (heat, locks, a guest who cannot get in) or an owner's decision first. A retry keeps the turn's own limit. A container's
-  agent cannot be steered, so it gets no word before it is stopped. A bot whose turns must be longer has a limit of its
+  agent is told at the same times; its host leaves one that is idle alone, as it may be done. A bot whose turns must be longer has a limit of its
   own: `bots.turn_limit_minutes`, 15 to 240 (`PUT /api/bots/{id} {"turnLimitMinutes": 60}`, `intelligence bot
   update <bot> --turn-limit 60`, or a proposal; 0 for the default), and it is told at 5 and 8 minutes, or
   once, at half a limit above 20. The owner alone can give one unfinished turn its own (`POST /api/bots/{id}/turns/{tid}/limit`). A goal's
@@ -1678,6 +1679,24 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
     and that host's next start clears away the rest.
   - *Releases.* A host older than this refuses the command, and a secret broker older than this refuses
     its PDW calls. Both fail closed.
+- **Follow-ups and wrap-ups** (`internal/hostclient/bot_steer.go`). What the owner says while a container turn starts or runs,
+  *Send now*, and the word to wrap up at 5 and 8 minutes are steered into its agent as into a host's own: a `send_message`
+  with `botTurnId`, for whichever agent has the turn by then.
+  - *One at a time.* The turn's watcher (Its end, below) and a steer never act at once: each look at the agent, and each
+    send, has the turn to itself. So a steer comes wholly before the watcher decides that the turn is over, or wholly after.
+  - *Before:* idle is counted anew. `finish` waits until the message is in the agent's timeline (at most 120 looks at an idle
+    agent, one a second), the agent did something after it (at most 10), and it settled again. An agent that says nothing
+    more keeps the answer it had given. When a new agent takes over the turn (`session_failed`), it first gets what was steered into the one before.
+  - *After*, or when the agent errored or closed, the container is gone, or the command is about to expire: the command fails with
+    `notDelivered`, nothing is sent, and the server queues the message a turn. So does a wrap-up (`onlyIfRunning`) for an idle agent,
+    which is told again 2 minutes later if its turn still runs.
+  - *A connection that breaks as a message is sent:* the agent's timeline tells whether it arrived, else it is sent again under the same
+    id, which Paseo takes once.
+  - *On the server* the end and the results come apart. `finish` names the commands whose messages the agent got (`steered`), so a
+    result that comes after it does not queue one again. One that was refused goes to a turn of its own, and the turn that ended does not settle before that
+    (2 minutes at most). While a turn that ended itself (`intelligence bot done`) waits for its `finish`, a delivered message waits with it.
+  - *Mixed versions.* An older host refuses `botTurnId` as unknown before it sends anything, so the message is queued a turn as before. An
+    older server never sends one, and gets `finish` once more without `steered` if it refuses that.
 - **Its end.** The host subscribes to the container's Paseo agent updates and also polls
   every second, including when the subscription fails or disconnects. An idle update can
   trigger the first inspection. The host waits a full second before confirming idle, even
@@ -1692,7 +1711,7 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   (`repliesBefore`), and the last texts of the agent's own turns before it when it began the later ones by itself (`earlier`, for
   a quiet last word, as in Reconciling), and, when the start asked, `session`: its provider's id and how many tokens its context has. The server keeps only the ids it recorded for the turn (a host's older client sends
   none, so nothing is posted after a reply; a host that gets a 400, as from an older server, sends
-  `finish` once more without `session`, then without `earlier`, then without the other two) and posts the final answer unless the turn kept quiet, the
+  `finish` once more without `steered`, then without `session`, then without `earlier`, then without the other two) and posts the final answer unless the turn kept quiet, the
   answer is empty or `HEARTBEAT_OK` / `NO_REPLY`, or it is already among what the turn posted
   (ignoring spaces and line breaks) — including when the agent already ended itself with
   `intelligence bot done` (settling waits up to 2 minutes for `finish` before collecting the container,

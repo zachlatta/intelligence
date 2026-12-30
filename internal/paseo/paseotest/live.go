@@ -1,6 +1,7 @@
 package paseotest
 
 import (
+	"slices"
 	"time"
 )
 
@@ -36,6 +37,13 @@ func (f *Daemon) writeLocked(agent string, item map[string]any, last bool) {
 	e := Entry(seq, seq, item)
 	e["timestamp"] = f.now()
 	f.timelines[agent] = timeline{"e-" + agent, append(tl.entries[:seq-1:seq-1], e)}
+}
+
+func (f *Daemon) hasMessageLocked(agent string, id any) bool {
+	return slices.ContainsFunc(f.timelines[agent].entries, func(e map[string]any) bool {
+		item, _ := e["item"].(map[string]any)
+		return id != nil && item["clientMessageId"] == id
+	})
 }
 
 func (f *Daemon) now() string {

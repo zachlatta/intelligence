@@ -1,0 +1,342 @@
+package hostclient
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
+	"github.com/zachlatta/intelligence/internal/runner"
+)
+
+// steer sends text to the turn at work, as the server does: named by the agent that the start reported.
+func (f *sessionContainers) steer(t *testing.T, w *Watcher, id, agent, text string, more string) (CommandResult, error) {
+	t.Helper()
+	args := fmt.Sprintf(`{"agentId":%q,"text":%q,"behavior":"steer","botTurnId":%q%s}`, agent, text, testTurnID, more)
+	return w.Execute(t.Context(), Command{ID: id, Kind: SendMessageKind, Args: json.RawMessage(args), ExpiresAt: time.Now().Add(2 * time.Minute)})
+}
+
+// got are the texts that agent was sent under an id of a steer.
+func (f *sessionContainers) got(agent string) (texts []string) {
+	for _, m := range f.d.Requests("send_agent_message_request") {
+		if text, _ := m["text"].(string); m["agentId"] == agent && text != "New turn." {
+			texts = append(texts, text)
+		}
+	}
+	return texts
+}
+
+func (f *sessionContainers) notFinished(t *testing.T, d time.Duration, when string) {
+	t.Helper()
+	select {
+	case got := <-f.finished:
+		t.Fatalf("%s: it finished: %+v", when, got)
+	case <-time.After(d):
+	}
+}
+
+func steeredTurn(t *testing.T, poll time.Duration) (*sessionContainers, *Watcher, string) {
+	t.Helper()
+	f, w := newSessionContainers(t)
+	w.BotContainerPoll = poll
+	res, err := execute(t, w, BotTurnStartKind, resumeArgs(t, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, w, res.AgentID
+}
+
+func undelivered(t *testing.T, res CommandResult, err error) {
+	t.Helper()
+	if err == nil || !res.NotDelivered {
+		t.Fatalf("the steer = %+v, %v, want it not delivered", res, err)
+	}
+}
+
+func TestASteerIntoAContainerTurnIsAnsweredInIt(t *testing.T) {
+	t.Parallel()
+	f, w, agent := steeredTurn(t, 10*time.Millisecond)
+	f.d.Write(agent, paseotest.Message("assistant_message", "Looking."))
+	if res, err := f.steer(t, w, "s1", agent, "Also the pump.", ""); err != nil || res.AgentID != agent {
+		t.Fatalf("steer = %+v, %v", res, err)
+	}
+	sent := f.d.Requests("send_agent_message_request")
+	if m := sent[len(sent)-1]; m["activeTurnBehavior"] != paseo.Steer || m["messageId"] != "s1" {
+		t.Errorf("sent %v", m)
+	}
+	f.d.Write(agent, paseotest.Message("assistant_message", "The shed and the pump."))
+	f.d.MoveAgent(agent, "idle")
+	if got := f.finish(t); got.Answer != "The shed and the pump." || got.Error != "" || !slices.Equal(got.Steered, []string{"s1"}) {
+		t.Errorf("finish = %+v", got)
+	}
+}
+
+// A steer that comes as the agent rests, one look before its turn is over, keeps the turn open: until the agent has
+// begun on it, however idle it looks, and until it settles again.
+func TestASteerJustBeforeTheEndHoldsTheEnd(t *testing.T) {
+	t.Parallel()
+	const poll = 100 * time.Millisecond
+	f, w, agent := steeredTurn(t, poll)
+	f.d.Write(agent, paseotest.Message("assistant_message", "The shed."))
+	f.d.MoveAgent(agent, "idle")
+	time.Sleep(poll / 2)
+	if _, err := f.steer(t, w, "s1", agent, "Also the pump.", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.d.MoveAgent(agent, "idle") // it has not begun yet
+	f.notFinished(t, 5*poll, "before the agent began on the follow-up")
+	f.d.MoveAgent(agent, "running")
+	f.notFinished(t, 3*poll, "while it works on it")
+	f.d.Write(agent, paseotest.Message("assistant_message", "The shed and the pump."))
+	f.d.MoveAgent(agent, "idle")
+	if got := f.finish(t); got.Answer != "The shed and the pump." || !slices.Equal(got.Steered, []string{"s1"}) {
+		t.Errorf("finish = %+v", got)
+	}
+	f.notFinished(t, 3*poll, "a second time")
+}
+
+func TestAnAgentThatSaysNothingToASteerKeepsItsAnswer(t *testing.T) {
+	t.Parallel()
+	f, w, agent := steeredTurn(t, 10*time.Millisecond)
+	f.d.Write(agent, paseotest.Message("assistant_message", "The shed."))
+	if _, err := f.steer(t, w, "s1", agent, "Wrap up.", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.d.MoveAgent(agent, "idle")
+	if got := f.finish(t); got.Answer != "The shed." {
+		t.Errorf("finish = %+v", got)
+	}
+}
+
+func TestASteerOnItsWayHoldsTheEnd(t *testing.T) {
+	t.Parallel()
+	const poll = 20 * time.Millisecond
+	f, w, agent := steeredTurn(t, poll)
+	f.d.Write(agent, paseotest.Message("assistant_message", "The shed."))
+	f.d.Delay("send_agent_message_request", 500*time.Millisecond)
+	done := make(chan error, 1)
+	go func() { _, err := f.steer(t, w, "s1", agent, "Also the pump.", ""); done <- err }()
+	for !w.busyTurn(testTurnID) {
+		time.Sleep(time.Millisecond)
+	}
+	f.d.MoveAgent(agent, "idle")
+	f.notFinished(t, 10*poll, "with a follow-up on its way")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	f.d.Write(agent, paseotest.Message("assistant_message", "The shed and the pump."))
+	f.d.MoveAgent(agent, "idle")
+	if got := f.finish(t); got.Answer != "The shed and the pump." {
+		t.Errorf("finish = %+v", got)
+	}
+}
+
+// busyTurn reports whether somebody has the turn just now.
+func (w *Watcher) busyTurn(turn string) bool {
+	v, ok := w.botLive.Load(turn)
+	if !ok {
+		return false
+	}
+	time.Sleep(50 * time.Millisecond) // a look is over by then
+	return len(v.(*liveBotTurn).held) == 1
+}
+
+func TestASteerTooLateIsNotDelivered(t *testing.T) {
+	t.Parallel()
+	t.Run("the turn has ended", func(t *testing.T) {
+		t.Parallel()
+		f, w, agent := steeredTurn(t, 10*time.Millisecond)
+		f.d.Write(agent, paseotest.Message("assistant_message", "The shed."))
+		f.d.MoveAgent(agent, "idle")
+		if got := f.finish(t); got.Answer != "The shed." || len(got.Steered) != 0 {
+			t.Errorf("finish = %+v", got)
+		}
+		res, err := f.steer(t, w, "s1", agent, "Also the pump.", "")
+		undelivered(t, res, err)
+		if got := f.got(agent); len(got) != 0 {
+			t.Errorf("the agent got %q", got)
+		}
+	})
+	for _, status := range []string{"error", "closed"} {
+		t.Run("its agent is "+status, func(t *testing.T) {
+			t.Parallel()
+			f, w, agent := steeredTurn(t, time.Hour) // the watcher has not seen it
+			f.d.Write(agent, paseotest.ToolCall("Bash", "completed"))
+			time.Sleep(50 * time.Millisecond)
+			f.d.MoveAgent(agent, status)
+			res, err := f.steer(t, w, "s1", agent, "Also the pump.", "")
+			undelivered(t, res, err)
+			if got := f.got(agent); len(got) != 0 {
+				t.Errorf("the agent got %q", got)
+			}
+			if got := f.finish(t); got.Error == "" || len(got.Steered) != 0 {
+				t.Errorf("finish = %+v", got)
+			}
+		})
+	}
+	t.Run("its container is gone", func(t *testing.T) {
+		t.Parallel()
+		w := &Watcher{RunContainers: &fakeBotContainers{paseoErr: runner.ErrNoRun}}
+		w.botLive.Store(testTurnID, newLiveBotTurn("agent-1"))
+		res, err := (&sessionContainers{}).steer(t, w, "s1", "agent-1", "Also the pump.", "")
+		undelivered(t, res, err)
+	})
+	t.Run("a turn this host does not know", func(t *testing.T) {
+		t.Parallel()
+		for _, w := range []*Watcher{{}, {RunContainers: &fakeBotContainers{}}} {
+			res, err := (&sessionContainers{}).steer(t, w, "s1", "agent-1", "Also the pump.", "")
+			undelivered(t, res, err)
+		}
+	})
+	t.Run("its command is about to expire", func(t *testing.T) {
+		t.Parallel()
+		f, w, agent := steeredTurn(t, 10*time.Millisecond)
+		now := time.Now()
+		args := fmt.Sprintf(`{"agentId":%q,"text":"Late.","behavior":"steer","botTurnId":%q}`, agent, testTurnID)
+		// By the server's clock, which is an hour ahead of this host's.
+		res, err := w.Execute(t.Context(), Command{ID: "s1", Kind: SendMessageKind, Args: json.RawMessage(args), ServerTime: now.Add(time.Hour), ExpiresAt: now.Add(time.Hour + time.Second)})
+		undelivered(t, res, err)
+		if got := f.got(agent); len(got) != 0 {
+			t.Errorf("the agent got %q", got)
+		}
+	})
+}
+
+// Word to wrap up is for an agent at work: one that rests has said its last word.
+func TestAWrapUpIsNotSentToAnIdleAgent(t *testing.T) {
+	t.Parallel()
+	f, w, agent := steeredTurn(t, 300*time.Millisecond)
+	if _, err := f.steer(t, w, "s1", agent, "Wrap up.", `,"onlyIfRunning":true`); err != nil {
+		t.Fatal(err)
+	}
+	f.d.Write(agent, paseotest.Message("assistant_message", "The shed."))
+	f.d.MoveAgent(agent, "idle")
+	res, err := f.steer(t, w, "s2", agent, "Wrap up now.", `,"onlyIfRunning":true`)
+	undelivered(t, res, err)
+	if got := f.finish(t); got.Answer != "The shed." || !slices.Equal(got.Steered, []string{"s1"}) {
+		t.Errorf("finish = %+v", got)
+	}
+}
+
+// A new agent that takes over the turn is told what the one before it was, once, and gets what comes after.
+func TestSteersFollowTheTurnToItsNewAgent(t *testing.T) {
+	t.Parallel()
+	f, w, agent := steeredTurn(t, 10*time.Millisecond)
+	if _, err := f.steer(t, w, "s1", agent, "Also the pump.", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.d.MoveAgent(agent, "error") // it did nothing: its session does not go on
+	var next string
+	for deadline := time.Now().Add(5 * time.Second); next == "" || len(f.got(next)) == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the new agent %q got nothing", next)
+		}
+		for _, a := range f.d.Agents() {
+			if a["id"] != agent {
+				next = a["id"].(string)
+			}
+		}
+	}
+	if res, err := f.steer(t, w, "s2", agent, "And the gate.", ""); err != nil || res.AgentID != next {
+		t.Fatalf("a steer that names the first agent = %+v, %v", res, err)
+	}
+	f.d.Write(next, paseotest.Message("assistant_message", "All three."))
+	f.d.MoveAgent(next, "idle")
+	if got := f.finish(t); got.Answer != "All three." || !slices.Equal(got.Steered, []string{"s1", "s2"}) {
+		t.Errorf("finish = %+v", got)
+	}
+	if got, want := f.got(next), []string{"Also the pump.", "And the gate."}; !slices.Equal(got, want) {
+		t.Errorf("the new agent got %q, want %q", got, want)
+	}
+}
+
+// The connection breaks once the daemon has the message, before it answers.
+func TestASteerWhoseConnectionBreaksArrivesOnce(t *testing.T) {
+	t.Parallel()
+	f, w, agent := steeredTurn(t, time.Hour)
+	f.d.Delay("send_agent_message_request", 300*time.Millisecond)
+	go func() {
+		for len(f.got(agent)) == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		f.d.DropAll()
+	}()
+	if res, err := f.steer(t, w, "s1", agent, "Also the pump.", ""); err != nil || res.NotDelivered {
+		t.Fatalf("steer = %+v, %v", res, err)
+	}
+	c, err := f.Paseo(t.Context(), testTurnID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tl, err := c.Timeline(t.Context(), agent, nil)
+	if err != nil || !hasSteer(tl.Entries, "s1") {
+		t.Fatalf("it is not in the agent's timeline: %v", err)
+	}
+	n := 0
+	for _, e := range tl.Entries {
+		if id, _ := messageID(e); id == "s1" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("it is there %d times", n)
+	}
+}
+
+// Whenever a steer comes, it is either refused or part of the turn that ends after it: never both, never neither.
+func TestASteerRacesTheEnd(t *testing.T) {
+	t.Parallel()
+	for i := range 24 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			f, w, agent := steeredTurn(t, 10*time.Millisecond)
+			f.d.Write(agent, paseotest.Message("assistant_message", "The shed."))
+			f.d.MoveAgent(agent, "idle")
+			time.Sleep(time.Duration(2*i) * time.Millisecond)
+			res, err := f.steer(t, w, "s1", agent, "Also the pump.", "")
+			if err == nil {
+				f.d.Write(agent, paseotest.Message("assistant_message", "The shed and the pump."))
+				f.d.MoveAgent(agent, "idle")
+			} else {
+				undelivered(t, res, err)
+			}
+			got := f.finish(t)
+			if took := slices.Contains(got.Steered, "s1"); took != (err == nil) || took != (got.Answer == "The shed and the pump.") || took != (len(f.got(agent)) == 1) {
+				t.Errorf("the steer: %v; finish = %+v; the agent got %q", err, got, f.got(agent))
+			}
+			f.notFinished(t, 50*time.Millisecond, "a second time")
+		})
+	}
+}
+
+func TestParseBotTurnSteer(t *testing.T) {
+	t.Parallel()
+	const turn = `"botTurnId":"` + testTurnID + `"`
+	ok := `{"agentId":"a","text":"Hi.","behavior":"steer",` + turn + `}`
+	if _, err := ParseCommand(SendMessageKind, json.RawMessage(ok)); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ kind, args string }{
+		{SendMessageKind, `{"agentId":"a","text":"Hi.","behavior":"steer","botTurnId":"../x"}`},
+		{SendMessageKind, `{"agentId":"a","text":"Hi.","behavior":"queue",` + turn + `}`},
+		{SendMessageKind, `{"agentId":"a","text":"Hi.","behavior":"steer","onlyIfRunning":true}`},
+		{SendMessageKind, `{"agentId":"a","text":"Hi.","behavior":"steer","unparkAgents":["b"],` + turn + `}`},
+		{CancelAgentKind, `{"agentId":"a",` + turn + `}`},
+	} {
+		if _, err := ParseCommand(c.kind, json.RawMessage(c.args)); err == nil {
+			t.Errorf("%s took %s", c.kind, c.args)
+		}
+	}
+	// A host refuses an argument it does not know before it sends anything, as one from before botTurnId does with that.
+	f, w, agent := steeredTurn(t, 10*time.Millisecond)
+	if _, err := f.steer(t, w, "s1", agent, "Also the pump.", `,"fromTheFuture":1`); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Errorf("an unknown argument: %v", err)
+	}
+	if got := f.got(agent); len(got) != 0 {
+		t.Errorf("the agent got %q", got)
+	}
+}

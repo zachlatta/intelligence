@@ -2390,6 +2390,9 @@ type BotTurnFinish struct {
 	Error   string          `json:"error,omitempty"`
 	// Session is what the lane's next turn may go on with, for a turn whose start asked (hostclient.BotContainerSession).
 	Session *BotTurnSession `json:"session,omitempty"`
+	// Steered are the send_message commands whose text the agent got during the turn, before the host saw it
+	// settle: their results come apart, and may come later. A host whose client is older gets none sent.
+	Steered []string `json:"steered,omitempty"`
 }
 
 // BotTurnSession is what the lane's next turn may go on with, and what went wrong with the one this turn was to.
@@ -2411,9 +2414,9 @@ type EarlierAnswer struct {
 }
 
 // FinishBotTurn tells the server a container bot's turn's agent finished with finish (its last
-// message and where its replies stand, or Error), with the turn's run credential. A server older than Session,
+// message and where its replies stand, or Error), with the turn's run credential. A server older than Steered, Session,
 // Earlier, or ReplyIDs and RepliesBefore, refuses them with a 400, so finish is then sent once more without
-// Session, once more without Earlier too, and once more without all of them.
+// Steered, once more without Session too, once more without Earlier too, and once more without all of them.
 func (m *Manager) FinishBotTurn(ctx context.Context, turnID string, finish BotTurnFinish) error {
 	r := m.get(turnID)
 	if r == nil || r.st.BotID == "" {
@@ -2427,6 +2430,11 @@ func (m *Manager) FinishBotTurn(ctx context.Context, turnID string, finish BotTu
 		return errors.As(err, &ae) && ae.Status == http.StatusBadRequest
 	}
 	err := post()
+	if refused(err) && len(finish.Steered) > 0 {
+		m.cfg.Logf("runner: bot turn %s: finishing it again without its follow-ups: %v", turnID, err)
+		finish.Steered = nil
+		err = post()
+	}
 	if refused(err) && finish.Session != nil {
 		m.cfg.Logf("runner: bot turn %s: finishing it again without its session: %v", turnID, err)
 		finish.Session = nil

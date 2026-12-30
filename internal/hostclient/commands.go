@@ -208,6 +208,10 @@ type AgentArgs struct {
 	Live         string             `json:"live,omitempty"`       // watch_agent: LiveFast while someone watches, else LiveSteady
 	OnlyIfIdle   bool               `json:"onlyIfIdle,omitempty"` // archive_agent: not while it or a sub-agent of it is in use (AgentBusy)
 	IfStalled    *StallCheck        `json:"ifStalled,omitempty"`
+	// BotTurnID has a send_message steer the agent at work on that container bot turn (bot_steer.go), whichever agent
+	// that is by then. A host from before it refuses the field, and so sends nothing.
+	BotTurnID     string `json:"botTurnId,omitempty"`
+	OnlyIfRunning bool   `json:"onlyIfRunning,omitempty"` // with BotTurnID: not to an agent that is idle, which may be done
 }
 
 // How a message treats the agent's running turn. Each starts a turn when the agent is not running.
@@ -418,6 +422,10 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 			return nil, fmt.Errorf("%s takes no live", kind)
 		case kind == SendMessageKind && a.Text == "":
 			return nil, errors.New("send_message needs text")
+		case a.BotTurnID == "" && a.OnlyIfRunning:
+			return nil, fmt.Errorf("%s takes onlyIfRunning only with botTurnId", kind)
+		case a.BotTurnID != "" && (kind != SendMessageKind || !botUUIDRe.MatchString(a.BotTurnID) || a.Behavior != Steer || len(a.UnparkAgents)+len(a.Attachments) > 0):
+			return nil, errors.New("botTurnId is the lower-case UUID of the turn that a send_message steers with text alone")
 		case kind == SendMessageKind && !validBehavior(a.Behavior):
 			return nil, fmt.Errorf("send_message: behavior %q is not steer, interrupt or queue", a.Behavior)
 		case kind != SendMessageKind && len(a.Attachments) > 0:
@@ -590,6 +598,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	}
 	if isRunContainerKind(cmd.Kind) {
 		return executeRunContainer(ctx, w.RunContainers, cmd, parsed)
+	}
+	if a, ok := parsed.(AgentArgs); ok && a.BotTurnID != "" {
+		return w.steerBotContainer(ctx, cmd, a) // bot_steer.go
 	}
 	if run, _, _ := splitRunContainer(cmd.Kind, cmd.Args); run != "" {
 		return w.executeInRunContainer(ctx, cmd, run, parsed)

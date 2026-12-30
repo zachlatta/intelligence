@@ -353,7 +353,7 @@ func TestTurnLimits(t *testing.T) {
 		"a goal's, longer":       {`UPDATE bot_turns SET kind = 'goal', turn_limit_minutes = 60`, 59, "timed out after 60 minutes", []int{30}},
 		"a reflection":           {`UPDATE bots SET turn_limit_minutes = 15; UPDATE bot_turns SET kind = 'reflect'`, 119, "timed out after 120 minutes", nil},
 		"a reflection, its own":  {`UPDATE bot_turns SET kind = 'reflect', turn_limit_minutes = 30`, 29, "timed out after 30 minutes", nil},
-		"a turn in a container":  {`UPDATE bot_turns SET runtime = 'container'`, 19, "timed out after 20 minutes", nil},
+		"a turn in a container":  {`UPDATE bot_turns SET runtime = 'container'`, 19, "timed out after 20 minutes", usual},
 		"a turn in a topic":      {`UPDATE bot_turns SET kind = 'comms'; UPDATE bot_messages SET turn_id = NULL`, 19, "timed out after 20 minutes", usual}, // a message in it would have joined it (one_request.go)
 		"a routine's":            {`UPDATE bot_turns SET kind = 'routine'`, 19, "timed out after 20 minutes", usual},
 	} {

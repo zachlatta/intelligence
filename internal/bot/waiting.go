@@ -173,12 +173,13 @@ var errNoReplyTakes = errors.New("no reply under way takes this message")
 
 // WhyNotNow is why the reply under way in thread cannot take a message now, in words for the owner; "" when it can.
 func WhyNotNow(ctx context.Context, q querier, thread string) (string, error) {
-	var kind, status, runtime, agent string
+	var kind, status, agent string
 	var answered, reports bool
-	err := q.QueryRow(ctx, `SELECT t.kind, t.status, t.runtime, coalesce(a.status, ''), t.replied OR t.reply_held_at IS NOT NULL OR t.outcome <> '', t.reports
+	err := q.QueryRow(ctx, `SELECT t.kind, t.status, CASE WHEN t.runtime <> 'container' THEN coalesce(a.status, '')
+			WHEN `+containerTakesMore+` AND t.agent_id <> '' THEN 'running' ELSE '' END, t.replied OR t.reply_held_at IS NOT NULL OR t.outcome <> '', t.reports
 		FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 		WHERE t.thread_id = $1 AND t.kind <> 'reflect' AND t.status IN ('starting', 'running')
-		ORDER BY t.kind = 'message' DESC, t.created_at DESC LIMIT 1`, thread).Scan(&kind, &status, &runtime, &agent, &answered, &reports)
+		ORDER BY t.kind = 'message' DESC, t.created_at DESC LIMIT 1`, thread).Scan(&kind, &status, &agent, &answered, &reports)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return "The bot is between replies. This message goes next.", nil
@@ -188,8 +189,6 @@ func WhyNotNow(ctx context.Context, q querier, thread string) (string, error) {
 		return "The bot is working on a goal, which takes no messages. This one goes next.", nil
 	case kind != "message":
 		return "The bot is running a routine, which takes no messages. This one goes next.", nil
-	case runtime != RuntimePaseo:
-		return "This bot works in a container, which takes no messages while it works. This one goes next.", nil
 	case answered:
 		return "The bot has answered and is finishing up. This message goes next.", nil
 	case reports:

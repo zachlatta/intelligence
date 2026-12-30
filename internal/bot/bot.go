@@ -1126,7 +1126,20 @@ func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thre
 	return turn, err
 }
 
-// steerTx returns the Paseo chat turn that takes m and the command to track.
+// containerTakesMore is the condition that the agent of container turn t, whose status its host does not report, is still
+// at work: only FinishContainer says that it is done. Its host refuses what comes too late (hostclient, bot_steer.go).
+const containerTakesMore = `t.runtime = 'container' AND t.idle_since IS NULL`
+
+// steerInto is what steers text into agent, at work on turn, which runs on runtime.
+func steerInto(runtime, turn, agent, text string) hostclient.AgentArgs {
+	a := hostclient.AgentArgs{AgentID: agent, Text: text, Behavior: hostclient.Steer}
+	if runtime == RuntimeContainer {
+		a.BotTurnID = turn
+	}
+	return a
+}
+
+// steerTx returns the chat turn that takes m and the command to track.
 // During startup this is the start command, which startingSteersTx replaces
 // with a send_message once the agent is known. A running agent gets the send
 // immediately. Empty IDs leave m for the queue. SendWaitingNow (ahead) skips
@@ -1142,9 +1155,10 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 	var host, agent, start string
 	err = tx.QueryRow(ctx, `SELECT t.id::text, t.host, t.agent_id,
 		CASE WHEN t.status = 'starting' THEN t.start_command_id::text ELSE '' END FROM bot_turns t
-		WHERE t.thread_id = $1 AND t.kind = 'message' AND t.runtime = 'paseo'
+		WHERE t.thread_id = $1 AND t.kind = 'message'
 		  AND (NOT $2 AND t.status = 'starting' AND t.start_command_id IS NOT NULL
-		    OR t.status = 'running' AND t.agent_id <> '' AND EXISTS (SELECT 1 FROM agents a WHERE a.host=t.host AND a.id=t.agent_id AND a.status='running'))
+		    OR t.status = 'running' AND t.agent_id <> '' AND (`+containerTakesMore+`
+			OR t.runtime = 'paseo' AND EXISTS (SELECT 1 FROM agents a WHERE a.host=t.host AND a.id=t.agent_id AND a.status='running')))
 		  AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome = '' AND NOT t.reports
 		  AND t.`+acceptsNewInput+`
 		  AND NOT EXISTS (SELECT 1 FROM workflow_proposal_routes d WHERE d.wake_message_id=t.trigger_message_id)
@@ -1172,6 +1186,10 @@ func sendFollowUpTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, messag
 	var err error
 	var body strings.Builder
 	var newestOwner int64
+	var runtime string
+	if err := tx.QueryRow(ctx, `SELECT runtime FROM bot_turns WHERE id=$1`, turn).Scan(&runtime); err != nil {
+		return "", "", err
+	}
 	for i, m := range messages {
 		if i != 0 {
 			body.WriteString("\n\n")
@@ -1210,9 +1228,11 @@ func sendFollowUpTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, messag
 		}
 	}
 	var d Dispatch
+	args := steerInto(runtime, turn, agent, text)
+	args.AfterCommand = after
 	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refused command queues a turn instead
 		var err error
-		d, err = enqueue(ctx, sp, host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: agent, Text: text, Behavior: hostclient.Steer, AfterCommand: after}, steerTTL, now)
+		d, err = enqueue(ctx, sp, host, hostclient.SendMessageKind, args, steerTTL, now)
 		return err
 	})
 	if err != nil {

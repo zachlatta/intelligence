@@ -174,7 +174,7 @@ func TestAWaitingMessageIsSentNow(t *testing.T) {
 func TestSendNowSaysWhyNot(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct{ sql, want string }{
-		"container": {`UPDATE bot_turns SET runtime = 'container' WHERE id = $1`, "container"},
+		"container": {`UPDATE bot_turns SET runtime = 'container', idle_since = now() WHERE id = $1`, "at this moment"},
 		"replied":   {`UPDATE bot_turns SET replied = true WHERE id = $1`, "finishing up"},
 		"starting":  {`UPDATE bot_turns SET status = 'starting' WHERE id = $1`, "getting started"},
 		"ended":     {`UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1`, "between replies"},
