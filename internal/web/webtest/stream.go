@@ -2,6 +2,7 @@ package webtest
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/resources"
 )
@@ -206,9 +208,20 @@ func HostReport(host, root string) hostclient.Report {
 	rep := WorkflowReport()
 	rep.Name = host
 	rep.Paseo.Hostname = host
-	rep.Paseo.Workspaces = []hostclient.Workspace{{ID: "w-" + host, Name: "App", Directory: root, ProjectRoot: root}}
-	rep.Paseo.Agents = nil
+	rep.Paseo.Workspaces[0].ProjectRoot = root
 	return rep
+}
+
+func HostMinutePct(t *testing.T, b *Host, minute time.Time, cpu, mem float64) {
+	t.Helper()
+	const total = 100 << 30
+	rep := resources.Report{Minutes: []resources.Minute{{
+		Minute: minute, Samples: 12, CPUs: 8, CPUAvgPct: &cpu, CPUMaxPct: &cpu, Load1: 1,
+		MemTotal: total, MemAvailableMin: uint64(total * (1 - mem)),
+	}}}
+	if ack := b.Call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
 }
 
 func HostMinute(t *testing.T, b *Host, minute time.Time, cpus int, cpu float64, memTotal, memAvail uint64) {
@@ -237,5 +250,39 @@ func MemMinute(t *testing.T, b *Host, m time.Time, total, available int64) {
 	}}}
 	if ack := b.Call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
+	}
+}
+
+func SetArchived(t *testing.T, h http.Handler, host string, on bool) {
+	t.Helper()
+	body := `{"archived":false}`
+	if on {
+		body = `{"archived":true}`
+	}
+	if rec := Call(t, h, http.MethodPost, "/api/hosts/"+host+"/archived", body, SameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("POST /api/hosts/%s/archived %s = %d %s", host, body, rec.Code, rec.Body)
+	}
+}
+
+func HostRuns(t *testing.T, d dbtest.DB, wf, host, repo string, peaks ...int64) {
+	t.Helper()
+	for i, peak := range peaks {
+		var id string
+		if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status,
+			created_at, updated_at, finished_at, repo, project_selected)
+			SELECT w.account_id, w.id, w.version, $2, 'past job', 'past job', 'succeeded', now()-interval '2 hours', now(),
+				now()-interval '1 hour', $3, true
+			FROM workflows w WHERE w.id = $1 RETURNING id::text`, wf, host, repo).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		agent := fmt.Sprintf("past-%s-%s-%s-%d", host, repo, wf, i)
+		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_run_agents (run_id, host, agent_id, agent, workspace, captured_at)
+			VALUES ($1, $2, $3, '{}', '{}', now())`, id, host, agent); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO agent_minutes (host, agent_id, minute, mem_max)
+			VALUES ($1, $2, date_trunc('minute',now()-interval '90 minutes'), $3)`, host, agent, peak); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

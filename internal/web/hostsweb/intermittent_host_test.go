@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"bytes"
@@ -52,7 +52,7 @@ func hostAvailability(t *testing.T, h http.Handler, host string) (string, bool) 
 // goes unanswered.
 func asleep(t *testing.T, d dbtest.DB, b *rawHost) {
 	t.Helper()
-	b.conn.Close(websocket.StatusGoingAway, "")
+	b.Conn.Close(websocket.StatusGoingAway, "")
 	ownerExec(t, d, "UPDATE hosts SET stream_id = NULL WHERE name = 'host-1'")
 }
 
@@ -201,7 +201,7 @@ func TestRunsWaitForAnAwayIntermittentHost(t *testing.T) {
 			t.Errorf("run %s should start once host-1 is back: %v", id, s)
 		}
 	}
-	if c := b.command(); c.Kind != hostclient.CreateWorkspaceKind {
+	if c := b.Command(); c.Kind != hostclient.CreateWorkspaceKind {
 		t.Errorf("command = %s", c.Kind)
 	}
 }
@@ -234,7 +234,7 @@ func TestAStartRetryWaitsForAnIntermittentHostToComeBack(t *testing.T) {
 			// one clock for the server's own retry reconciliation and queue, and this test's engine
 			d := dbtest.New(t)
 			clock := onlineClock()
-			h := newServer(t, d, d.Owner, "v", func(c *Config) { clock.keepOnline(c); c.QueueInterval = time.Hour })
+			h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; manualHeartbeats(c); c.QueueInterval = time.Hour })
 			b := sendReport(t, h, wfReport())
 			if intermittent {
 				markIntermittent(t, h, "host-1", true)
@@ -242,8 +242,8 @@ func TestAStartRetryWaitsForAnIntermittentHostToComeBack(t *testing.T) {
 			}
 			hostMinute(t, b, clock.Now().Add(-time.Minute), 10, 0.2)
 			run := startRun(t, h, fixedWorkflow(t, h), "a run its host slept on")
-			c := b.command()
-			if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandFailed, Error: "daemon unavailable"}}); ack.Error != "" {
+			c := b.Command()
+			if ack := b.Call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandFailed, Error: "daemon unavailable"}}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
 			asleep(t, d, b)
@@ -272,7 +272,7 @@ func TestAStartRetryWaitsForAnIntermittentHostToComeBack(t *testing.T) {
 			// sends a minute: the retry goes
 			back := openStream(t, h, "host-1")
 			rep := wfReport()
-			if ack := back.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+			if ack := back.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
 			ownerExec(t, d, "UPDATE hosts SET online_since = $1 WHERE name = 'host-1'", at.Add(-2*time.Minute))

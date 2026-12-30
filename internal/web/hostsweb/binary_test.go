@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"crypto/sha256"

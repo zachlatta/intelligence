@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"encoding/json"
@@ -84,7 +84,7 @@ func hostPDWServer(t *testing.T, pdw *hostPDW) (h *testServer, d dbtest.DB, sync
 	})
 	boxKey = keyOf(t, h, "pdw-box")
 	ownerExec(t, d, `INSERT INTO broker_lease_hosts (account_id, host, kind, providers, lease_hours, enabled, pdw, created_at, updated_at)
-		VALUES ($1, 'pdw-box', 'devbox', '{}', 24, true, true, now(), now())`, h.acct.ID)
+		VALUES ($1, 'pdw-box', 'devbox', '{}', 24, true, true, now(), now())`, h.Account.ID)
 	return h, d, func(key string) hostclient.LeaseBundle {
 		t.Helper()
 		rec := call(t, anon(h), http.MethodPost, "/api/broker/leases/sync", `{}`, map[string]string{"Authorization": "Bearer " + key})

@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"encoding/json"
@@ -13,7 +13,7 @@ import (
 func TestSecretBrokerPolicyRoutesNeedABrowserSession(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
-	acct := h.(*testServer).fixture.acct
+	acct := h.(*testServer).Fixture.Account
 	key := keyOf(t, h, "host-a")
 	browser := func(method, path, body string, want int) []byte {
 		t.Helper()
@@ -114,7 +114,7 @@ func TestSecretBrokerPolicyRoutesNeedABrowserSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	ts := h.(*testServer)
-	asOther := sessionFor(t, ts.store, extraAccountFor(t, h, "other"))
+	asOther := sessionFor(t, ts.Store, extraAccountFor(t, h, "other"))
 	for _, verb := range []string{"approve", "deny"} {
 		if rec := call(t, h, http.MethodPost, "/api/secret-approvals/"+ended+"/"+verb, "{}", sameOriginFetch, asOther); rec.Code != http.StatusNotFound {
 			t.Fatalf("another account's %s: %d %s", verb, rec.Code, rec.Body)

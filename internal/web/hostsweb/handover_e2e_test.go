@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"context"
@@ -110,7 +110,7 @@ func newMoveRig(t *testing.T) *moveRig {
 
 	r.onBox(now())
 	r.rec = &devbox.Reconciler{DB: r.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": devbox.NewFakeProvider("hetzner_auction")},
-		Runs: r.h.srv.wf, WipeTimeout: 2 * time.Minute, Now: now}
+		Runs: r.h.App.Workflows(), WipeTimeout: 2 * time.Minute, Now: now}
 	return r
 }
 
@@ -193,7 +193,7 @@ func (r *moveRig) status() string {
 func (r *moveRig) pass() {
 	r.t.Helper()
 	ctx := r.t.Context()
-	if err := errors.Join(r.rec.Reconcile(ctx), r.h.srv.wf.StartQueued(ctx), r.h.srv.wf.RetryStarts(ctx)); err != nil {
+	if err := errors.Join(r.rec.Reconcile(ctx), r.h.App.Workflows().StartQueued(ctx), r.h.App.Workflows().RetryStarts(ctx)); err != nil {
 		r.t.Fatal(err)
 	}
 }
@@ -201,7 +201,7 @@ func (r *moveRig) pass() {
 // tearDown has the box at its hard-cap teardown, one wipe budget (2 minutes) before its cap.
 func (r *moveRig) tearDown() {
 	r.t.Helper()
-	r.exec(`UPDATE devbox_instances SET hard_expires_at = $2 WHERE host_name = $1`, moveBox, r.h.srv.now().Add(2*time.Minute))
+	r.exec(`UPDATE devbox_instances SET hard_expires_at = $2 WHERE host_name = $1`, moveBox, r.h.App.Now().Add(2*time.Minute))
 }
 
 // missLogin has the run's agent say that a login is missing on the box.

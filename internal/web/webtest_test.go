@@ -2,6 +2,7 @@ package web
 
 import (
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/web/webtest"
@@ -25,9 +26,12 @@ var (
 	decodeBotBody    = webtest.Decode
 	extraAccount     = webtest.ExtraAccount
 	hostJSON         = webtest.HostJSON
+	hostRuns         = webtest.HostRuns
 	joinHost         = webtest.JoinHost
 	keyOf            = webtest.KeyOf
 	needsExec        = webtest.Exec
+	ownerExec        = webtest.Exec
+	setArchived      = webtest.SetArchived
 	sameOriginFetch  = webtest.SameOriginFetch
 	serve            = webtest.Serve
 	sessionFor       = webtest.SessionFor
@@ -45,17 +49,12 @@ var (
 
 	addAudit            = webtest.AddAudit
 	fakeAssemblyAI      = webtest.FakeAssemblyAI
-	jsonString          = webtest.JSON
 	reviewDigest        = webtest.SSHReviewDigest
 	seedBotPages        = webtest.SeedBotPages
 	seedCardTestTargets = webtest.SeedCardTestTargets
 	seedRunAccess       = webtest.SeedRunAccess
-	sshTarget           = webtest.SSHTarget
-	sshTargetBody       = webtest.SSHTargetBody
 	sshTargetBodyOf     = webtest.SSHTargetBodyOf
-	sshTestRun          = webtest.SSHTestRun
 	synthHostKey        = webtest.SynthHostKey
-	synthPrivateKey     = webtest.SynthPrivateKey
 
 	demoText        = webtest.DemoText
 	demoTool        = webtest.DemoTool
@@ -69,7 +68,6 @@ var (
 	mcpJSON           = webtest.MCPJSON
 	mcpRaw            = webtest.MCPRaw
 	otherAccountToken = webtest.OtherAccountMCPToken
-	signoffWorkflow   = webtest.SignoffWorkflow
 	extractEmbedToken = webtest.ExtractEmbedToken
 	embedJSON         = webtest.EmbedJSON
 	opaqueForm        = webtest.OpaqueForm
@@ -102,4 +100,9 @@ type (
 func needsValue[T any](t *testing.T, d dbtest.DB, sql string, args ...any) T {
 	t.Helper()
 	return webtest.Value[T](t, d, sql, args...)
+}
+
+func hostMinuteWithSize(t *testing.T, b *rawHost, minute time.Time, cpus int, cpu float64, memTotal, memAvail uint64) {
+	t.Helper()
+	webtest.HostMinute(t, b.Host, minute, cpus, cpu, memTotal, memAvail)
 }

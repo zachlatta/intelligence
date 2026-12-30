@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"bytes"
@@ -119,7 +119,7 @@ func TestOnlyTheRunsHostsMayStoreAndReadItsWork(t *testing.T) {
 	if n := r.str(`SELECT count(*) FROM run_handover_chunks WHERE position('sentinel'::bytea IN sealed) > 0`); n != "0" {
 		t.Error("the work is readable by SQL")
 	}
-	if err := r.h.srv.wf.EvacuateFromDevbox(t.Context(), r.account(), r.run, "test"); err != nil {
+	if err := r.h.App.Workflows().EvacuateFromDevbox(t.Context(), r.account(), r.run, "test"); err != nil {
 		t.Fatal(err)
 	}
 	for who, key := range map[string]string{"the box": box, "another host": other} {
@@ -204,10 +204,10 @@ func TestWorkThatArrivesAfterTheRunStoppedIsKept(t *testing.T) {
 	r := newHandoverRig(t)
 	body := []byte("late work")
 	sum := sha256.Sum256(body)
-	err := r.h.srv.wf.StoreHandover(t.Context(), r.account(), r.run, moveBox, r.command,
+	err := r.h.App.Workflows().StoreHandover(t.Context(), r.account(), r.run, moveBox, r.command,
 		hostclient.HandoverMeta{Head: strings.Repeat("1", 40), Bytes: int64(len(body)), SHA256: hex.EncodeToString(sum[:])},
 		&endingReader{Reader: bytes.NewReader(body), end: func() {
-			if err := r.h.srv.wf.CancelWithReason(t.Context(), r.account(), r.run, "out of time"); err != nil {
+			if err := r.h.App.Workflows().CancelWithReason(t.Context(), r.account(), r.run, "out of time"); err != nil {
 				t.Error(err)
 			}
 		}})
@@ -237,7 +237,7 @@ func TestARunAlreadyHomeIsNotMovedAgain(t *testing.T) {
 		t.Fatalf("store: %d %s", code, msg)
 	}
 	for n := range 2 {
-		if err := r.h.srv.wf.EvacuateFromDevbox(t.Context(), r.account(), r.run, "test"); err != nil {
+		if err := r.h.App.Workflows().EvacuateFromDevbox(t.Context(), r.account(), r.run, "test"); err != nil {
 			t.Errorf("move %d: %v", n+1, err)
 		}
 		if s, moves := r.status(), r.str(`SELECT count(*) FROM workflow_run_host_moves WHERE run_id = $1 AND kind = 'reschedule'`, r.run); s != "queued "+moveHome || moves != "1" {

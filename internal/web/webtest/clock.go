@@ -32,3 +32,7 @@ func (c *Clock) Set(t time.Time) {
 	defer c.mu.Unlock()
 	c.t = t
 }
+
+func OnlineClock() *Clock {
+	return NewClock(time.Now().UTC().Truncate(time.Minute).Add(time.Hour))
+}

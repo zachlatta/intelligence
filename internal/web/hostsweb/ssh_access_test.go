@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"crypto/ed25519"
@@ -20,7 +20,7 @@ import (
 func TestSSHAccessRoutesNeedABrowserSession(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
-	acct := h.(*testServer).fixture.acct
+	acct := h.(*testServer).Fixture.Account
 	key := keyOf(t, h, "host-a")
 	browser := func(method, path, body string, want int) []byte {
 		t.Helper()

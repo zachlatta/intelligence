@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/bot"
@@ -60,3 +61,4 @@ func (t *TestApp) Registry() *fleet.Registry        { return t.app.reg }
 func (t *TestApp) Broker() *subbroker.Broker        { return t.app.broker }
 func (t *TestApp) Mail() *email.Service             { return t.app.mail }
 func (t *TestApp) DevboxDetector() *devbox.Detector { return t.app.devboxDet }
+func (t *TestApp) Now() time.Time                   { return t.app.now() }

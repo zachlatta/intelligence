@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"fmt"
@@ -19,7 +19,7 @@ func TestARunGoesHomeForTheReasonItsAgentGave(t *testing.T) {
 			t.Parallel()
 			r := newHandoverRig(t)
 			var logged strings.Builder
-			r.h.srv.wf.Logf = func(format string, args ...any) { fmt.Fprintf(&logged, format+"\n", args...) }
+			r.h.App.Workflows().Logf = func(format string, args ...any) { fmt.Fprintf(&logged, format+"\n", args...) }
 			// An ask is the move that can come without words.
 			code, msg := move(t, r.h, keyOf(t, r.h, moveBox), r.run, map[string]string{"move": "ask", "note": tc.why, "blockedBy": "credential"})
 			if code != http.StatusOK {
@@ -27,7 +27,7 @@ func TestARunGoesHomeForTheReasonItsAgentGave(t *testing.T) {
 			}
 			r.exec(`INSERT INTO run_handovers (account_id, run_id, from_host, branch, head, started_at, stored_at)
 				SELECT account_id, id, host, branch, repeat('1', 40), now(), now() FROM workflow_runs WHERE id = $1`, r.run)
-			if err := r.h.srv.wf.ReconcileDevboxReturns(t.Context()); err != nil {
+			if err := r.h.App.Workflows().ReconcileDevboxReturns(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			moved := r.str(`SELECT text FROM workflow_run_events WHERE run_id = $1 AND kind = 'moved' ORDER BY id DESC LIMIT 1`, r.run)
@@ -49,11 +49,11 @@ func TestARunThatGoesHomeToLandSaysSo(t *testing.T) {
 	t.Parallel()
 	r := newHandoverRig(t)
 	var logged strings.Builder
-	r.h.srv.wf.Logf = func(format string, args ...any) { fmt.Fprintf(&logged, format+"\n", args...) }
+	r.h.App.Workflows().Logf = func(format string, args ...any) { fmt.Fprintf(&logged, format+"\n", args...) }
 	r.exec(`UPDATE workflow_runs SET burst_barred = 'landing' WHERE id = $1`, r.run)
 	r.exec(`INSERT INTO run_handovers (account_id, run_id, from_host, branch, head, started_at, stored_at)
 		SELECT account_id, id, host, branch, repeat('1', 40), now(), now() FROM workflow_runs WHERE id = $1`, r.run)
-	if err := r.h.srv.wf.ReconcileDevboxReturns(t.Context()); err != nil {
+	if err := r.h.App.Workflows().ReconcileDevboxReturns(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	const want = "landing and deploying run on its own computer"

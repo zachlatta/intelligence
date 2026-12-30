@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"bytes"
@@ -34,7 +34,7 @@ func TestSQLAcceptsAHostKey(t *testing.T) {
 	h, _ := dbServer(t)
 	sendReport(t, h, sampleReport)
 	key := keyOf(t, h, "host-1")
-	bobKey := joinHost(t, h.(*testServer).store, extraAccountFor(t, h, "bob"), "bob-host")
+	bobKey := joinHost(t, h.(*testServer).Store, extraAccountFor(t, h, "bob"), "bob-host")
 
 	code, r := hostSQL(t, h, key, "SELECT name FROM host_status ORDER BY name")
 	if code != http.StatusOK || r.RowCount != 1 || r.Rows[0][0] != "host-1" {
@@ -82,9 +82,9 @@ func TestHostKeyRunInputIsAnAgentsInput(t *testing.T) {
 	h, d := dbServer(t)
 	host := sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
-	bobKey := joinHost(t, h.(*testServer).store, extraAccountFor(t, h, "bob"), "bob-host")
+	bobKey := joinHost(t, h.(*testServer).Store, extraAccountFor(t, h, "bob"), "bob-host")
 	run := startRun(t, h, fixedWorkflow(t, h), "Improve the help page")
-	succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	succeed(t, host, host.Command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
 	agent := map[string]string{workflow.AgentHeader: "agent-7"}
 	input := func(k, ref, text string) *httpResult {
 		b, _ := json.Marshal(map[string]string{"text": text})
@@ -111,7 +111,7 @@ func TestHostKeyRunInputIsAnAgentsInput(t *testing.T) {
 	if err := json.Unmarshal([]byte(r.body), &out); err != nil || out.RunID != run || out.Message == "" {
 		t.Fatalf("host input answer = %s (%v)", r.body, err)
 	}
-	cmd := host.command()
+	cmd := host.Command()
 	var args hostclient.AgentArgs
 	if err := json.Unmarshal(cmd.Args, &args); err != nil {
 		t.Fatal(err)
@@ -142,7 +142,7 @@ func TestHostKeyRunInputIsAnAgentsInput(t *testing.T) {
 		if r := input(key, run, "More guidance"); r.code != http.StatusOK {
 			t.Fatalf("input %d = %d %s", i, r.code, r.body)
 		}
-		succeed(t, host, host.command(), `{}`)
+		succeed(t, host, host.Command(), `{}`)
 	}
 	if r := input(key, run, "One too many"); r.code != http.StatusConflict || !strings.Contains(r.body, "rate limit") {
 		t.Fatalf("over the limit = %d %s, want 409 naming the rate limit", r.code, r.body)
@@ -159,7 +159,7 @@ func TestHostKeyRunInputRefusedDuringHumanSignoff(t *testing.T) {
 	host := sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 	run := startRun(t, h, signoffWorkflow(t, h), "Ship it")
-	succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	succeed(t, host, host.Command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
 	if rec := callAPI(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/moves", key, `{"move":"next","summary":"Built"}`); rec.Code != http.StatusOK {
 		t.Fatalf("next = %d %s", rec.Code, rec.Body)
 	}
@@ -182,7 +182,7 @@ func TestTheCLIReadsAndSendsInputThroughTheServer(t *testing.T) {
 	host := sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 	run := startRun(t, h, fixedWorkflow(t, h), "Improve the help page")
-	succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	succeed(t, host, host.Command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
 	srv := httptest.NewServer(anon(h))
 	t.Cleanup(srv.Close)
 	keyFile := filepath.Join(t.TempDir(), "host.key")

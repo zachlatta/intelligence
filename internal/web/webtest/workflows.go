@@ -220,3 +220,73 @@ func ClaimAgentToken(t *testing.T, h http.Handler, key, id, secret string) (int,
 	_ = json.Unmarshal(rec.Body.Bytes(), &out)
 	return rec.Code, out.Token
 }
+
+func RunField(t *testing.T, h http.Handler, run, col string) any {
+	t.Helper()
+	code, r := SQLPost(t, h, SQLQuery("SELECT "+col+" FROM workflow_runs WHERE id = '"+run+"'"))
+	if code != http.StatusOK || len(r.Rows) != 1 {
+		t.Fatalf("run %s %s: %d %+v", run, col, code, r)
+	}
+	return r.Rows[0][0]
+}
+
+func StartRunOn(t *testing.T, h http.Handler, wf, input, host string) (int, string) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"workflowId": wf, "input": input, "host": host})
+	rec := Call(t, h, http.MethodPost, "/api/workflow-runs", string(body), SameOriginFetch)
+	var out struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if rec.Code == http.StatusCreated {
+		return rec.Code, out.ID
+	}
+	return rec.Code, rec.Body.String()
+}
+
+func StartNamed(t *testing.T, h http.Handler, wf, input, host string) string {
+	t.Helper()
+	code, run := StartRunOn(t, h, wf, input, host)
+	if code != http.StatusCreated {
+		t.Fatalf("start on %s = %d %s", host, code, run)
+	}
+	return run
+}
+
+func RunHost(t *testing.T, h http.Handler, run string) (string, bool) {
+	t.Helper()
+	code, r := SQLPost(t, h, SQLQuery(`SELECT host, host_chosen FROM workflow_runs WHERE id = '`+run+`'`))
+	if code != http.StatusOK || len(r.Rows) != 1 {
+		t.Fatalf("run %s: %d %+v", run, code, r)
+	}
+	hName, _ := r.Rows[0][0].(string)
+	chosen, _ := r.Rows[0][1].(bool)
+	return hName, chosen
+}
+
+func StartedOrchestrator(t *testing.T, b *Host, agent string) string {
+	t.Helper()
+	ws := b.Command()
+	var wa hostclient.CreateWorkspaceArgs
+	_ = json.Unmarshal(ws.Args, &wa)
+	if ws.Kind != hostclient.CreateWorkspaceKind || wa.Agent == nil {
+		t.Fatalf("want the orchestrator's workspace, got %s %s", ws.Kind, ws.Args)
+	}
+	Succeed(t, b, ws, `{"workspaceId":"w-`+agent+`","agentId":"`+agent+`"}`)
+	return wa.Agent.Prompt
+}
+
+func RunScheduleNowAPI(t *testing.T, h http.Handler, scheduleID string) string {
+	t.Helper()
+	rec := Call(t, h, http.MethodPost, "/api/workflow-schedules/"+scheduleID+"/run", `{}`, SameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("run schedule %s now = %d %s", scheduleID, rec.Code, rec.Body)
+	}
+	var out struct {
+		RunID string `json:"runId"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.RunID == "" {
+		t.Fatalf("decode run schedule response: %v %s", err, rec.Body)
+	}
+	return out.RunID
+}

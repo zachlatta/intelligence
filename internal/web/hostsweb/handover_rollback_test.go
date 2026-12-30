@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"net/http"
@@ -11,7 +11,7 @@ import (
 // written there and as the read-only role.
 func (r *handoverRig) mayGoBack() (answer string, leaving, handovers, devboxes float64) {
 	r.t.Helper()
-	doc, err := os.ReadFile("../../docs/architecture.md")
+	doc, err := os.ReadFile("../../../docs/architecture.md")
 	if err != nil {
 		r.t.Fatal(err)
 	}

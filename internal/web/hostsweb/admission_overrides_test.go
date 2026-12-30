@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"encoding/json"
@@ -27,7 +27,7 @@ func hostMinuteWithSize(t *testing.T, b *rawHost, minute time.Time, cpus int, cp
 		MemTotal:        memTotal,
 		MemAvailableMin: memAvail,
 	}}}
-	if ack := b.call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep}); ack.Error != "" {
+	if ack := b.Call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
 }
@@ -114,7 +114,7 @@ func TestHostAdmissionOverrideAPIAndHostsPage(t *testing.T) {
 func TestHostAdmissionOverridePrecedenceAndReservedFloorEndToEnd(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	clock := newClock(time.Now().UTC().Truncate(time.Minute))
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
 
 	// Enroll two hosts: host-1 (with conservative override) and host-2 (global defaults).
@@ -187,7 +187,7 @@ func TestHostAdmissionOverridePrecedenceAndReservedFloorEndToEnd(t *testing.T) {
 func TestImmediateAndStartedByHandRespectHardOverrides(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	clock := newClock(time.Now().UTC().Truncate(time.Minute))
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
 
 	sendReport(t, h, wfReport())
@@ -267,7 +267,7 @@ func TestImmediateAndStartedByHandRespectHardOverrides(t *testing.T) {
 func TestRealAdmissionDecisionsEmitLogs(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	clock := newClock(time.Now().UTC().Truncate(time.Minute))
 	var mu sync.Mutex
 	var logs []string
 	h := newServer(t, d, d.Owner, "v", func(c *Config) {

@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"bytes"
@@ -218,7 +218,7 @@ func TestDevboxLastSessionLineReachesPDWEndToEnd(t *testing.T) {
 		c.SecretBox = testSecretBox(t)
 		c.DevboxPDWIngest = testIngest(pdwSrv.URL)
 	})
-	inst, err := rec.Provision(t.Context(), h.acct.ID, "burst-e2e", devbox.Spec{Provider: "hetzner_auction", ProductID: "auc-64", HourlyUSD: 0.18, MonthlyUSD: 111}, devbox.ProvisionOpts{})
+	inst, err := rec.Provision(t.Context(), h.Account.ID, "burst-e2e", devbox.Spec{Provider: "hetzner_auction", ProductID: "auc-64", HourlyUSD: 0.18, MonthlyUSD: 111}, devbox.ProvisionOpts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +359,7 @@ func TestDevboxLastSessionLineReachesPDWEndToEnd(t *testing.T) {
 		t.Error("the key is in the log")
 	}
 	// the teardown ended the box's host key too; were it still syncing, it would lose the upload key
-	set(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ('burst-e2e', $1, $2, now())`, h.acct.ID, keyHash)
+	set(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ('burst-e2e', $1, $2, now())`, h.Account.ID, keyHash)
 	if err := sync.SyncOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}

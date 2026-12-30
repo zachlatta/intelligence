@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"bytes"
@@ -312,7 +312,7 @@ func TestArchivedHostsDemo(t *testing.T) {
 	}
 	setArchived(t, h, "old-server", true)
 	srv := serve(t, h)
-	info := fmt.Sprintf(`{"url":%q,"cookie":%q,"value":%q}`, srv.URL, h.cookie.Name, h.cookie.Value)
+	info := fmt.Sprintf(`{"url":%q,"cookie":%q,"value":%q}`, srv.URL, h.Cookie.Name, h.Cookie.Value)
 	if err := os.WriteFile(filepath.Join(dir, "demo.json"), []byte(info), 0o600); err != nil {
 		t.Fatal(err)
 	}

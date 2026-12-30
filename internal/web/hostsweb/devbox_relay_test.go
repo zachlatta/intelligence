@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"bytes"
@@ -78,7 +78,7 @@ func newRelayRig(t *testing.T) *relayRig {
 	now := r.now()
 	keyOf(t, r.h, relayHome)
 	r.exec(`INSERT INTO hosts (name, last_seen) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING`, relayHome, now)
-	inst, err := r.rec.Provision(t.Context(), r.h.acct.ID, relayBox, devbox.Spec{Provider: "hetzner_auction", ProductID: "auc-64", HourlyUSD: 0.18, MonthlyUSD: 111}, devbox.ProvisionOpts{})
+	inst, err := r.rec.Provision(t.Context(), r.h.Account.ID, relayBox, devbox.Spec{Provider: "hetzner_auction", ProductID: "auc-64", HourlyUSD: 0.18, MonthlyUSD: 111}, devbox.ProvisionOpts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1291,7 +1291,7 @@ func TestWhoLosesTheRightMidwayIsRefused(t *testing.T) {
 		{"draining", `UPDATE devbox_instances SET state = 'draining' WHERE host_name = $1`, `UPDATE devbox_instances SET state = 'ready' WHERE host_name = $1`, 200},
 	} {
 		in := &midway{bytes.NewReader(body), func() { r.exec(tc.sql, relayBox) }}
-		if got := status(relay.Store(t.Context(), r.h.acct.ID, relayBox, sessionBytes(fmt.Sprintf("app/%d.jsonl", i), body), in)); got != tc.want {
+		if got := status(relay.Store(t.Context(), r.h.Account.ID, relayBox, sessionBytes(fmt.Sprintf("app/%d.jsonl", i), body), in)); got != tc.want {
 			t.Errorf("a box that is %s while it sends: %d, want %d", tc.name, got, tc.want)
 		}
 		r.exec(tc.undo, relayBox)
@@ -1300,13 +1300,13 @@ func TestWhoLosesTheRightMidwayIsRefused(t *testing.T) {
 		t.Fatalf("what was refused left %s", got)
 	}
 
-	copies, err := relay.Collect(t.Context(), r.h.acct.ID, relayHome)
+	copies, err := relay.Collect(t.Context(), r.h.Account.ID, relayHome)
 	if err != nil || len(copies) != 1 {
 		t.Fatal(copies, err)
 	}
 	c := copies[0]
 	confirm := func() int {
-		return status(relay.Collected(t.Context(), r.h.acct.ID, relayHome, c.ID, c.Bytes, c.SHA256))
+		return status(relay.Collected(t.Context(), r.h.Account.ID, relayHome, c.ID, c.Bytes, c.SHA256))
 	}
 	for _, tc := range [][2]string{
 		{`UPDATE hosts SET archived_at = now() WHERE name = $1`, `UPDATE hosts SET archived_at = NULL WHERE name = $1`},
@@ -1315,7 +1315,7 @@ func TestWhoLosesTheRightMidwayIsRefused(t *testing.T) {
 		{`UPDATE host_keys SET host = 'away' WHERE host = $1`, `UPDATE host_keys SET host = $1 WHERE host = 'away'`},
 	} {
 		r.exec(tc[0], relayHome)
-		if _, err := relay.Copy(t.Context(), r.h.acct.ID, relayHome, c.ID); status(err) != 403 {
+		if _, err := relay.Copy(t.Context(), r.h.Account.ID, relayHome, c.ID); status(err) != 403 {
 			t.Errorf("after %s it may still read", tc[0])
 		}
 		if got := confirm(); got != 403 {
@@ -1326,7 +1326,7 @@ func TestWhoLosesTheRightMidwayIsRefused(t *testing.T) {
 	if got := r.left(); got != "1 copies, 1 waiting, 1 pieces" {
 		t.Fatalf("a host that may not confirm changed what waits: %s", got)
 	}
-	if _, err := relay.Copy(t.Context(), r.h.acct.ID, relayHome, c.ID); err != nil || confirm() != 200 {
+	if _, err := relay.Copy(t.Context(), r.h.Account.ID, relayHome, c.ID); err != nil || confirm() != 200 {
 		t.Errorf("a host that may again is refused: %v", err)
 	}
 }

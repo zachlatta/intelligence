@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"encoding/json"
@@ -156,7 +156,7 @@ func TestSSHTargetsPage(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	ts := h.(*testServer)
-	acct := ts.fixture.acct
+	acct := ts.Fixture.Account
 	key := keyOf(t, h, "host-a")
 
 	if page := call(t, h, http.MethodGet, "/account", "", nil); page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `href="/ssh-targets"`) {
@@ -222,7 +222,7 @@ func TestSSHTargetsPage(t *testing.T) {
 	}
 
 	// Another account sees none of it and cannot remove it.
-	other := sessionFor(t, ts.store, extraAccountFor(t, h, "other"))
+	other := sessionFor(t, ts.Store, extraAccountFor(t, h, "other"))
 	otherPage := call(t, h, http.MethodGet, "/ssh-targets", "", nil, other)
 	if otherPage.Code != http.StatusOK || strings.Contains(otherPage.Body.String(), created.ID) || strings.Contains(otherPage.Body.String(), strings.ReplaceAll(fp, "+", "&#43;")) ||
 		!strings.Contains(otherPage.Body.String(), `id="ca-missing"`) {

@@ -6,8 +6,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -143,4 +146,43 @@ func Value[T any](t *testing.T, d dbtest.DB, sql string, args ...any) T {
 		t.Fatal(err)
 	}
 	return v
+}
+
+func PageProblem(rec *httptest.ResponseRecorder) string {
+	if rec.Code == http.StatusOK {
+		return ""
+	}
+	return fmt.Sprintf("status %d: %.300s", rec.Code, strings.TrimSpace(rec.Body.String()))
+}
+
+func CallAPI(t *testing.T, h http.Handler, method, path, key, body string, extra ...map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	hdrs := map[string]string{}
+	if key != "" {
+		hdrs["Authorization"] = "Bearer " + key
+	}
+	for _, m := range extra {
+		for k, v := range m {
+			hdrs[k] = v
+		}
+	}
+	return Call(t, Anon(h), method, path, body, hdrs)
+}
+
+func Eventually(t *testing.T, what string, f func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if f() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func PDWCLI() string {
+	if p := os.Getenv("INTELLIGENCE_TEST_PDW_CLI"); p != "" {
+		return p
+	}
+	p, _ := exec.LookPath("pdw")
+	return p
 }
