@@ -44,6 +44,9 @@ func dockerT(t *testing.T, args ...string) string {
 // The host check requires real Docker. Ordinary runs can skip it.
 func dockerPostgresByDigest(t *testing.T) string {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping Docker test in -short mode")
+	}
 	if out, err := exec.Command("docker", "version", "--format", "{{.Server.Version}}").CombinedOutput(); err != nil {
 		if requireDocker() {
 			t.Fatalf("no Docker: %v: %s", err, strings.TrimSpace(string(out)))

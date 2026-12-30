@@ -70,6 +70,9 @@ func (s shortGates) RunBotGate(ctx context.Context, g runner.BotGate) (runner.Bo
 // one is missing; make test-host, which requires the test, takes only two reasons for that (testgate).
 func requireGateDocker(t *testing.T) (image string, fence *netfw.Manager) {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping Docker test in -short mode")
+	}
 	missing := func(optional bool, format string, args ...any) {
 		t.Helper()
 		if !optional && os.Getenv("INTELLIGENCE_REQUIRE_RUNNER_DOCKER_TESTS") == "1" {

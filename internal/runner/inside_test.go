@@ -24,6 +24,9 @@ const testRun = "0123abcd-0000-4000-8000-000000000001"
 // test then clones by its path with --template=gittest.Template(t).
 func gitT(t *testing.T, dir string, args ...string) string {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping git integration test in -short mode")
+	}
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com",

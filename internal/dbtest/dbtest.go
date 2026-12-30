@@ -47,6 +47,9 @@ func RunWithTemplate(m *testing.M) int {
 // pools were mutated are dropped and recreated on demand.
 func New(t testing.TB) DB {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping database test in -short mode")
+	}
 	base := os.Getenv("TEST_DATABASE_URL")
 	if base == "" {
 		t.Fatal("TEST_DATABASE_URL is not set: run make test or make test-pkg PKG=./internal/yourpackage")

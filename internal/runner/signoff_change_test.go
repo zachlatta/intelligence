@@ -62,6 +62,9 @@ func newCPRepo(t *testing.T) *cpRepo {
 
 func (r *cpRepo) git(args ...string) string {
 	r.t.Helper()
+	if testing.Short() {
+		r.t.Skip("skipping git integration test in -short mode")
+	}
 	cmd := exec.Command("git", args...)
 	cmd.Dir, cmd.Env = r.dir, r.env
 	out, err := cmd.CombinedOutput()

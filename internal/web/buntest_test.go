@@ -25,6 +25,9 @@ var pinnedBun = sync.OnceValues(func() (string, error) {
 // skips the tests that need it, as in the Dockerfile's test stage, which has another stage for them.
 func requireBun(t *testing.T) string {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping Bun test in -short mode")
+	}
 	if os.Getenv("INTELLIGENCE_NO_BUN") != "" {
 		t.Skip("INTELLIGENCE_NO_BUN is set; skipping what runs under Bun (CI and make test run it)")
 	}

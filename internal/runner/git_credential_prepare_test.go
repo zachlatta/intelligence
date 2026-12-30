@@ -67,6 +67,9 @@ func installGitCredentialShim(t *testing.T) string {
 // testGit runs git outside any user or system config.
 func testGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping git integration test in -short mode")
+	}
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "GIT_TEMPLATE_DIR="+gittest.Template(t), "GIT_CONFIG_NOSYSTEM=1",

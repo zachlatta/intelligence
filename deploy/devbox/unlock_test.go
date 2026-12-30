@@ -62,6 +62,9 @@ type unlockBox struct {
 
 func newUnlockBox(t *testing.T) *unlockBox {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping initramfs shell pipeline test in -short mode")
+	}
 	need(t, "sh", "readlink", "tr", "cut", "sleep", "kill")
 	dir := t.TempDir()
 	b := &unlockBox{t: t, dir: dir, tab: filepath.Join(dir, "crypttab"), src: filepath.Join(dir, "luks.img")}

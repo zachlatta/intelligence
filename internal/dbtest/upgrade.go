@@ -238,6 +238,9 @@ func (c *upgradeCache) ensureMilestone(ctx context.Context, idx int) (string, er
 // migrations from scratch. Only Owner, Name, and OwnerURL are populated; Readonly is nil.
 func NewBeforeMigration(t testing.TB, before string) DB {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping database test in -short mode")
+	}
 	base := os.Getenv("TEST_DATABASE_URL")
 	if base == "" {
 		t.Fatal("TEST_DATABASE_URL is not set: run make test or make test-pkg PKG=./internal/yourpackage")

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"testing"
 )
 
 // BrowserEnv, set, makes the tests that skip without uv, Playwright or Chromium fail instead.
@@ -76,6 +77,9 @@ var (
 // downloading anything from PyPI or fetching Python.
 func (r PlaywrightRunner) Check(ctx context.Context) (skipped bool, reason string, err error) {
 	if r.UVBin == "" && r.Env == nil {
+		if testing.Short() {
+			return true, "skipping browser test in -short mode", nil
+		}
 		defaultPlaywrightCheckOnce.Do(func() {
 			uvPath, lookErr := r.bin()
 			if lookErr != nil {
@@ -129,6 +133,9 @@ func (r PlaywrightRunner) Check(ctx context.Context) (skipped bool, reason strin
 // RunDriver runs script under uv offline with Playwright. Exit 77 skips unless Require is set;
 // any other non-zero exit always fails so broken approvals or drivers are never hidden.
 func (r PlaywrightRunner) RunDriver(ctx context.Context, script string, args ...string) (skipped bool, output string, err error) {
+	if r.UVBin == "" && r.Env == nil && testing.Short() {
+		return true, "skipping browser test in -short mode", nil
+	}
 	uvPath, err := r.bin()
 	if err != nil {
 		if r.Require {

@@ -88,6 +88,9 @@ func procRole(role string) {
 // agentProcs starts agent id's processes and returns each one's pid by role.
 func agentProcs(t *testing.T, id, provider string, env ...string) map[string]process {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping /proc process-tree test in -short mode")
+	}
 	r, wr, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)

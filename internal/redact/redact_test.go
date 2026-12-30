@@ -392,6 +392,9 @@ var pairRuns = map[string]struct{ head, part string }{
 
 // Tool output is not to be trusted, and long: time to hide in it goes up only as its length does.
 func TestPairingTakesTimeByLength(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 256 KB timing stress test in -short mode")
+	}
 	const size, most = 256 << 10, 15 * time.Second // about one second when it does
 	for name, run := range pairRuns {
 		t.Run(name, func(t *testing.T) {
@@ -457,6 +460,9 @@ func TestJSONKeepsShape(t *testing.T) {
 // Stored text is counted by rule with SQL, so each precise rule finds the same cases in Postgres.
 func TestRulesMatchTheSameInPostgres(t *testing.T) {
 	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping database test in -short mode")
+	}
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
 		t.Fatal("TEST_DATABASE_URL is not set: run make test-pkg PKG=./internal/redact")

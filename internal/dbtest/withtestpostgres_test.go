@@ -62,6 +62,9 @@ func pathWithout(t *testing.T, without ...string) string {
 // the Docker one, a second suite beside it on its own port, and gone when the command ends.
 func TestWithTestPostgresRunsALocalPostgresWithoutDocker(t *testing.T) {
 	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping database test in -short mode")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("Postgres refuses to run as root")
 	}

@@ -88,6 +88,9 @@ func (m wordModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // runtimeImage is the published runtime image, by digest, if this machine has it: the registry's is private.
 func runtimeImage(t *testing.T) string {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping Docker test in -short mode")
+	}
 	const name = "ghcr.io/zachlatta/intelligence-runtime"
 	out, err := exec.Command("docker", "image", "ls", "--digests", "--format", "{{.Digest}}", name).Output()
 	if err != nil {

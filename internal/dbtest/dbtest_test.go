@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -112,11 +113,21 @@ func TestMain(m *testing.M) {}
 	}
 }
 
-func TestPoolCapsMaxConns(t *testing.T) {
-	t.Parallel()
-	if os.Getenv("TEST_DATABASE_URL") == "" {
+func requireTestDB(t *testing.T) string {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping database test in -short mode")
+	}
+	base := os.Getenv("TEST_DATABASE_URL")
+	if base == "" {
 		t.Skip("TEST_DATABASE_URL not set")
 	}
+	return base
+}
+
+func TestPoolCapsMaxConns(t *testing.T) {
+	t.Parallel()
+	requireTestDB(t)
 	d := New(t)
 	if got := d.Owner.Config().MaxConns; got != 4 {
 		t.Errorf("Owner MaxConns = %d, want 4", got)
@@ -137,9 +148,7 @@ func TestPoolCapsMaxConns(t *testing.T) {
 //
 // Not parallel: sequential subtests intentionally pop the slot released by the prior subtest.
 func TestSlotIsolationPreventsLeaks(t *testing.T) {
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
+	requireTestDB(t)
 	ctx := context.Background()
 
 	// 1. Session GUC on owner pool + SET ROLE on cached account-role pool must reset on reuse.
@@ -256,11 +265,9 @@ func TestSlotIsolationPreventsLeaks(t *testing.T) {
 //
 // Not parallel: a test beside it could take the released slot and connect to it.
 func TestAnEndedTestLeavesOneConnectionAtMost(t *testing.T) {
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
+	base := requireTestDB(t)
 	ctx := context.Background()
-	watch, err := pgx.Connect(ctx, os.Getenv("TEST_DATABASE_URL"))
+	watch, err := pgx.Connect(ctx, base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,9 +360,7 @@ func TestAnEndedTestLeavesOneConnectionAtMost(t *testing.T) {
 //
 // Not parallel: a test beside it could take the released slot.
 func TestAWarmConnectionIsLikeNew(t *testing.T) {
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
+	requireTestDB(t)
 	ctx := context.Background()
 	const state = `SELECT pg_backend_pid(), concat_ws(' ', session_user=current_user, current_setting('TimeZone')=(SELECT reset_val FROM pg_settings WHERE name='TimeZone'),
 		current_setting('row_security'), nullif(current_setting('dbtest.kept', true), ''), to_regclass('pg_temp.left_here'),
@@ -400,10 +405,8 @@ func TestAWarmConnectionIsLikeNew(t *testing.T) {
 //
 // Not parallel: it counts the connections of every slot of this process.
 func TestFewSlotsStayWarm(t *testing.T) {
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	sp, err := getSlotPool(os.Getenv("TEST_DATABASE_URL"))
+	base := requireTestDB(t)
+	sp, err := getSlotPool(base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,9 +438,7 @@ func TestFewSlotsStayWarm(t *testing.T) {
 //
 // Not parallel: the second subtest pops the slot the first released.
 func TestResetClearsRowsOnItsOwnConnection(t *testing.T) {
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
+	requireTestDB(t)
 	ctx := context.Background()
 	var filled string
 	t.Run("fill", func(t *testing.T) {
@@ -490,9 +491,7 @@ func TestResetClearsRowsOnItsOwnConnection(t *testing.T) {
 //
 // Not parallel: the second subtest pops the slot the first released.
 func TestResetWaitsForAWriteStillInFlight(t *testing.T) {
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
+	requireTestDB(t)
 	ctx := context.Background()
 	var filled string
 	t.Run("write_in_flight_at_release", func(t *testing.T) {
@@ -542,10 +541,7 @@ func TestResetWaitsForAWriteStillInFlight(t *testing.T) {
 // slot advisory lock.
 func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
 	t.Parallel()
-	base := os.Getenv("TEST_DATABASE_URL")
-	if base == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
+	base := requireTestDB(t)
 	ctx := context.Background()
 	admin, err := pgx.Connect(ctx, base)
 	if err != nil {
@@ -637,9 +633,7 @@ func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
 // The cache holds a page pool and a SQL pool per role: a test that asks for one never gets the other.
 func TestCachedAccountPoolsKeepTheirKind(t *testing.T) {
 	t.Parallel()
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
+	requireTestDB(t)
 	ctx := t.Context()
 	d := New(t)
 	first := db.NewAccountRoles(d.Owner, d.Readonly)
@@ -672,5 +666,45 @@ func TestCachedAccountPoolsKeepTheirKind(t *testing.T) {
 	}
 	if page == sql || page2 != page || sql2 != sql {
 		t.Errorf("cached pools: page %p then %p, SQL %p then %p", page, page2, sql, sql2)
+	}
+}
+
+const shortModeHelperEnv = "INTELLIGENCE_DBTEST_SHORT_HELPER"
+
+func TestShortModeHelper(t *testing.T) {
+	t.Parallel()
+	switch os.Getenv(shortModeHelperEnv) {
+	case "new":
+		_ = New(t)
+		t.Fatal("New did not skip in -short mode")
+	case "before":
+		_ = NewBeforeMigration(t, "0002_host_keys.sql")
+		t.Fatal("NewBeforeMigration did not skip in -short mode")
+	default:
+		t.Skip("only invoked by TestNewSkipsInShortMode")
+	}
+}
+
+func TestNewSkipsInShortMode(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"new", "before"} {
+		for _, dbURL := range []string{"", "postgres://invalid.invalid:1/db"} {
+			name := mode + "/unset"
+			if dbURL != "" {
+				name = mode + "/set"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.short", "-test.run=^TestShortModeHelper$", "-test.v")
+				cmd.Env = append(os.Environ(), shortModeHelperEnv+"="+mode, "TEST_DATABASE_URL="+dbURL)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("expected skip in -short mode, got err=%v:\n%s", err, out)
+				}
+				if !strings.Contains(string(out), "--- SKIP: TestShortModeHelper") {
+					t.Fatalf("expected SKIP output in -short mode:\n%s", out)
+				}
+			})
+		}
 	}
 }

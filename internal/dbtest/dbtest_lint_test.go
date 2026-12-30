@@ -20,6 +20,7 @@ func databasePackages(t *testing.T) (uses, clones map[string]bool) {
 	t.Helper()
 	root := filepath.Join("..", "..")
 	uses, clones = map[string]bool{}, map[string]bool{}
+	fset := token.NewFileSet()
 	err := filepath.WalkDir(root, func(path string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -42,7 +43,16 @@ func databasePackages(t *testing.T) (uses, clones map[string]bool) {
 			return err
 		}
 		if strings.Contains(string(src), `"github.com/zachlatta/intelligence/internal/dbtest"`) {
-			uses[dir] = true
+			f, err := parser.ParseFile(fset, path, src, parser.ImportsOnly)
+			if err != nil {
+				return err
+			}
+			for _, imp := range f.Imports {
+				if imp.Path.Value == `"github.com/zachlatta/intelligence/internal/dbtest"` {
+					uses[dir] = true
+					break
+				}
+			}
 		}
 		if strings.Contains(string(src), "dbtest.RunWithTemplate(m)") {
 			clones[dir] = true

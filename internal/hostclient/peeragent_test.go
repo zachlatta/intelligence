@@ -33,6 +33,9 @@ func TestPeerCaller(t *testing.T) {
 // names. A process that says it is another agent, or that left the daemon's tree, is nobody's.
 func TestPeerAgentAsksTheKernel(t *testing.T) {
 	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping /proc process-tree test in -short mode")
+	}
 	if runtime.GOOS != "linux" {
 		t.Skip("reads /proc")
 	}
@@ -91,6 +94,9 @@ func TestPeerAgentAsksTheKernel(t *testing.T) {
 
 func TestPeerAgentRefusesAConnectionItCannotSee(t *testing.T) {
 	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping /proc process-tree test in -short mode")
+	}
 	if runtime.GOOS != "linux" {
 		t.Skip("reads /proc")
 	}

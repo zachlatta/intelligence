@@ -44,6 +44,9 @@ func newSizedSlotPool(base, hash string) *slotPool {
 // Falls back to smallServer when local Postgres binaries are unavailable or running as root.
 func isolatedServer(t *testing.T) string {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping database test in -short mode")
+	}
 	bindir := pgBinDir()
 	if bindir == "" || os.Geteuid() == 0 {
 		base, _ := smallServer(t)
@@ -138,6 +141,9 @@ func smallServer(t *testing.T) (base string, sh func(script string) string) {
 // The image declares a volume, so each container has one of its own, which must go with it.
 func TestTheSmallServerLeavesNoVolume(t *testing.T) {
 	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping database test in -short mode")
+	}
 	var volume string
 	t.Run("server", func(t *testing.T) {
 		_, sh := smallServer(t)
@@ -202,6 +208,9 @@ func TestTheSmallServerIsRemovedWithItsVolume(t *testing.T) {
 // once, want more databases than the disk holds. The cleanup has nothing to drop: all are in use.
 func TestRunsOfSeveralVersionsShareADiskTooSmallForAll(t *testing.T) {
 	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping database test in -short mode")
+	}
 	base, sh := smallServer(t)
 	ctx := t.Context()
 	admin, err := pgx.Connect(ctx, base)
@@ -321,6 +330,9 @@ func TestProcessesThatLookAtOnceDoNotTakeTheSameRoom(t *testing.T) {
 // and the ones in use stay.
 func TestADatabaseThatDoesNotFitTakesTheRoomOfIdleOnes(t *testing.T) {
 	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping database test in -short mode")
+	}
 	base, sh := smallServer(t)
 	const mine, other = "deadbeef0110", "deadbeef0111"
 	idleMine, busy, sp := newSizedSlotPool(base, mine), newSizedSlotPool(base, other), newSizedSlotPool(base, mine)

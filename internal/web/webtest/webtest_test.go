@@ -3,6 +3,9 @@ package webtest
 import (
 	"context"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -69,5 +72,43 @@ func TestJoinHostFastMatchesEnrollment(t *testing.T) {
 		if got1[i] != got2[i] {
 			t.Errorf("row %d: JoinHost=%q HostKey=%q", i, got1[i], got2[i])
 		}
+	}
+}
+
+const playwrightShortHelperEnv = "INTELLIGENCE_WEBTEST_SHORT_HELPER"
+
+func TestPlaywrightShortModeHelper(t *testing.T) {
+	t.Parallel()
+	if os.Getenv(playwrightShortHelperEnv) != "1" {
+		t.Skip("only invoked by TestPlaywrightRunnerSkipsInShortMode")
+	}
+	if !testing.Short() {
+		t.Fatal("helper expects -test.short")
+	}
+	// Default runner skips in -short mode even when Require is true and uv is absent.
+	r := PlaywrightRunner{Require: true}
+	if skipped, reason, err := r.Check(t.Context()); err != nil || !skipped || reason == "" {
+		t.Fatalf("Check in -short mode = (skipped=%v, reason=%q, err=%v), want skipped=true err=nil", skipped, reason, err)
+	}
+	if skipped, out, err := r.RunDriver(t.Context(), "driver.py"); err != nil || !skipped || out == "" {
+		t.Fatalf("RunDriver in -short mode = (skipped=%v, out=%q, err=%v), want skipped=true err=nil", skipped, out, err)
+	}
+	// Explicit UVBin/Env runners (used by unit tests of PlaywrightRunner itself) still execute.
+	missing := filepath.Join(t.TempDir(), "no-such-uv")
+	if skipped, _, err := (PlaywrightRunner{UVBin: missing, Require: true}).Check(t.Context()); skipped || err == nil {
+		t.Fatalf("explicit UVBin Check in -short mode = (skipped=%v, err=%v), want skipped=false err!=nil", skipped, err)
+	}
+}
+
+func TestPlaywrightRunnerSkipsInShortMode(t *testing.T) {
+	t.Parallel()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.short", "-test.run=^TestPlaywrightShortModeHelper$", "-test.v")
+	cmd.Env = append(os.Environ(), playwrightShortHelperEnv+"=1", "PATH="+t.TempDir(), BrowserEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("PlaywrightRunner -short helper failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "--- PASS: TestPlaywrightShortModeHelper") {
+		t.Fatalf("unexpected output:\n%s", out)
 	}
 }

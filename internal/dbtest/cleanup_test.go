@@ -59,6 +59,9 @@ func waitHeld(t *testing.T, admin *pgx.Conn, hash string, n int) {
 // invented migration version are on it. Whatever the test leaves of that version goes at its end.
 func cleanupServer(t *testing.T, hash string) (base string, admin *pgx.Conn, databases func() []string) {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping database test in -short mode")
+	}
 	base = os.Getenv("TEST_DATABASE_URL")
 	if base == "" {
 		t.Skip("TEST_DATABASE_URL not set")

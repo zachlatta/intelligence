@@ -1,4 +1,4 @@
-.PHONY: build test-static test-host test-affected lint-tests preflight-bundle
+.PHONY: build test-static test-host test-affected test-unit lint-tests preflight-bundle
 .PHONY: test test-suite test-checks test-go test-full test-pkg test-line whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web build-generated check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
@@ -47,7 +47,7 @@ VET_FAILED = { echo "A path above may start with another checkout's folder, wher
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
 # (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
-LINT_TESTS := ^(TestLocalGoSuiteStartsSlowPackagesFirst|TestCleanCheckoutMakeTestInstallsBunDepsBeforeGoTestsAndChecks|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestWebTestsDoNotListTheirOwnDirectory|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerStagesMountTheSource|TestDockerTestStageRunsTheSlowestPackagesFirst|TestImageBuildRunsNoTests|TestImageBuildCompilesEveryReleaseBinary|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly|TestNoMintedPrefixIsForgotten)$$
+LINT_TESTS := ^(TestLocalGoSuiteStartsSlowPackagesFirst|TestCleanCheckoutMakeTestInstallsBunDepsBeforeGoTestsAndChecks|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestWebTestsDoNotListTheirOwnDirectory|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerStagesMountTheSource|TestDockerTestStageRunsTheSlowestPackagesFirst|TestImageBuildRunsNoTests|TestImageBuildCompilesEveryReleaseBinary|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly|TestNoMintedPrefixIsForgotten|TestPurePackagesDoNotImportDBTest)$$
 LINT_FLAGS = $(GO_TEST_FLAGS)
 
 # Optional full native run. Database tests need TEST_DATABASE_URL (a superuser URL); without it,
@@ -94,6 +94,12 @@ test-host: $(WEB_DIST)
 
 test-affected: $(WEB_DIST)
 	@$(GO_TEST_ENV) go run ./cmd/testgate -affected $(GO_TEST_FLAGS)
+
+# Pure-Go unit tier: runs with zero Postgres, Docker, or Chromium (dbtest, browser, and Docker
+# tests skip cleanly under -short). Reuses GO_TEST_FLAGS so Go's build and test caches match the
+# rest of the suite.
+test-unit: $(WEB_DIST)
+	TEST_DATABASE_URL= $(GO_TEST_ENV) go test -short $(GO_TEST_FLAGS) ./...
 
 test-checks: typecheck-if-available
 	scripts/skip-unchanged fmt-vet ':(glob)**/*.go' go.mod go.sum Makefile scripts/gofmt-check -- $(MAKE) --no-print-directory fmt-vet

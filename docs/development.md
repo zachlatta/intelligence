@@ -107,6 +107,7 @@ or empty plan stops the command. For a clean checkout, supply the intended range
 ### Optional local commands
 
 ```sh
+make test-unit  # pure-Go unit tier (go test -short -vet=off ./..., zero Postgres/Docker/Chromium)
 make test       # typecheck, gofmt, go vet, make lint, cached go test against warm Postgres
 make test-full  # same as make test with -count=1 (uncached full run)
 make lint       # repo-wide walk checks (hygiene, doc comments, clock formatting, dbtest rules), then lint-go
@@ -126,6 +127,12 @@ before either starts and a failed install stops the suite before either runs. `I
 leaves out type-checking and the browser script tests on a machine that cannot have Bun; the image
 build requires the type check.
 The `test-go` target starts long packages first and includes every package matched by `./...`.
+`make test-unit` runs `go test -short` over `./...` with `TEST_DATABASE_URL` unset: `internal/dbtest`,
+Playwright browser helpers (`internal/web/webtest`), Bun helpers, real Docker helpers, and heavy
+subprocess/stress integration tests (`internal/runner`, `internal/hostclient`, `internal/secretbroker`,
+`internal/redact`, `deploy/devbox`) skip cleanly under `-short`, while pure-Go unit tests run with zero Postgres, Docker,
+or Chromium. `make lint`'s `TestPurePackagesDoNotImportDBTest` enforces that pure packages do not
+import `internal/dbtest` (only the DB-backed packages listed in `allowedDBTestPackages` may import it).
 
 CI divides the Go tests between four Ubuntu shards and one Alpine job. The Ubuntu jobs run
 `make test-go` with `TEST_SHARD=ubuntu:1/4` through `ubuntu:4/4`. They have the checkout, Bun, Docker,

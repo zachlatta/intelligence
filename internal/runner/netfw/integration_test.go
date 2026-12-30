@@ -26,6 +26,9 @@ import (
 //
 //	INTELLIGENCE_NETFW_TEST=1 INTELLIGENCE_NETFW_NFT="sudo -n nft" go test -run Isolation -v ./internal/runner/netfw
 func TestIsolationOnThisHost(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Docker/nftables test in -short mode")
+	}
 	if os.Getenv("INTELLIGENCE_NETFW_TEST") != "1" {
 		t.Skip("set INTELLIGENCE_NETFW_TEST=1 (with Docker and nft privilege) to fence real networks")
 	}

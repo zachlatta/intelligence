@@ -83,6 +83,9 @@ func TestReviewGoFlagValues(t *testing.T) {
 
 func TestReviewGoCommands(t *testing.T) {
 	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping nested go test/go run integration test in -short mode")
+	}
 	dir := t.TempDir()
 	write := func(name, body string) {
 		t.Helper()
