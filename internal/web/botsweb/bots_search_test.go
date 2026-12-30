@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"bytes"
@@ -14,43 +14,6 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// botMessageSearchSQL builds the exact read-only SQL query the /bots search box sends to /api/sql.
-// Keep in sync with internal/web/ts/bots_next/search.ts (messageSearchQuery).
-func botMessageSearchSQL(query string) string {
-	lit := "'" + strings.ReplaceAll(strings.ReplaceAll(query, "\x00", ""), "'", "''") + "'"
-	return fmt.Sprintf("SELECT id, bot_id, bot_slug, bot_name, archived, thread_id, is_default_thread, role, from_owner, sender, snippet, created_at, between_bots FROM search_bot_messages(%s, 50)", lit)
-}
-
-type sqlAPIResp struct {
-	Columns []any   `json:"columns"`
-	Rows    [][]any `json:"rows"`
-	Error   string  `json:"error"`
-}
-
-func runSQLAPI(t *testing.T, h http.Handler, cookie *http.Cookie, query string) sqlAPIResp {
-	t.Helper()
-	body, err := json.Marshal(map[string]string{"query": query})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cookies []*http.Cookie
-	if cookie != nil {
-		cookies = []*http.Cookie{cookie}
-	}
-	rec := call(t, h, http.MethodPost, "/api/sql", string(body), sameOriginFetch, cookies...)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /api/sql = %d: %s", rec.Code, rec.Body.String())
-	}
-	var resp sqlAPIResp
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode sql resp: %v", err)
-	}
-	if resp.Error != "" {
-		t.Fatalf("sql error: %s", resp.Error)
-	}
-	return resp
-}
-
 // TestBotMessageSearchIsolationAndOrdering verifies that message search via /api/sql:
 //   - covers all threads and archived bots of the signed-in account,
 //   - matches case-insensitively, partial words, IDs, URLs, and LIKE wildcard chars,
@@ -63,34 +26,34 @@ func TestBotMessageSearchIsolationAndOrdering(t *testing.T) {
 	ctx := t.Context()
 
 	// Create a second account with its own session cookie and bots/messages.
-	otherAcct, err := ts.store.Create(ctx, "other-search-user", testPassword)
+	otherAcct, err := ts.Store.Create(ctx, "other-search-user", testPassword)
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherCookie := sessionFor(t, ts.store, otherAcct)
+	otherCookie := sessionFor(t, ts.Store, otherAcct)
 
 	// Seed Account A: active bot (main + side thread), archived bot, between-bots message (newest).
 	var botA, botArch, botB string
 	var thAMain, thASide, thArch, thB string
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, provider, model, bg_provider, bg_model, created_by)
-		VALUES ($1, 'maple', 'Maple', 'Helper', 'claude', 'm', 'claude', 'm', 'seed') RETURNING id::text`, ts.acct.ID).Scan(&botA); err != nil {
+		VALUES ($1, 'maple', 'Maple', 'Helper', 'claude', 'm', 'claude', 'm', 'seed') RETURNING id::text`, ts.Account.ID).Scan(&botA); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, provider, model, bg_provider, bg_model, status, deleted_at, created_by)
-		VALUES ($1, 'fern', 'Fern', 'Old bot', 'claude', 'm', 'claude', 'm', 'archived', now(), 'seed') RETURNING id::text`, ts.acct.ID).Scan(&botArch); err != nil {
+		VALUES ($1, 'fern', 'Fern', 'Old bot', 'claude', 'm', 'claude', 'm', 'archived', now(), 'seed') RETURNING id::text`, ts.Account.ID).Scan(&botArch); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, provider, model, bg_provider, bg_model, created_by)
 		VALUES ($1, 'other-bot', 'OtherBot', 'Other', 'claude', 'm', 'claude', 'm', 'seed') RETURNING id::text`, otherAcct.ID).Scan(&botB); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by) VALUES ($1, $2, '', true, 'seed') RETURNING id::text`, ts.acct.ID, botA).Scan(&thAMain); err != nil {
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by) VALUES ($1, $2, '', true, 'seed') RETURNING id::text`, ts.Account.ID, botA).Scan(&thAMain); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by) VALUES ($1, $2, 'Side', false, 'seed') RETURNING id::text`, ts.acct.ID, botA).Scan(&thASide); err != nil {
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by) VALUES ($1, $2, 'Side', false, 'seed') RETURNING id::text`, ts.Account.ID, botA).Scan(&thASide); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by) VALUES ($1, $2, '', true, 'seed') RETURNING id::text`, ts.acct.ID, botArch).Scan(&thArch); err != nil {
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by) VALUES ($1, $2, '', true, 'seed') RETURNING id::text`, ts.Account.ID, botArch).Scan(&thArch); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by) VALUES ($1, $2, '', true, 'seed') RETURNING id::text`, otherAcct.ID, botB).Scan(&thB); err != nil {
@@ -102,25 +65,25 @@ func TestBotMessageSearchIsolationAndOrdering(t *testing.T) {
 	// Older owner message in main thread with URL, UUID, and %/_ characters.
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 		VALUES ($1, $2, $3, 'user', 'owner', 'account:demo', 'Check the Lantern_42 pass (50% off) at https://example.org/pass/11111111-2222', $4) RETURNING id`,
-		ts.acct.ID, botA, thAMain, now.Add(-3*time.Hour)).Scan(&idOwnerOld); err != nil {
+		ts.Account.ID, botA, thAMain, now.Add(-3*time.Hour)).Scan(&idOwnerOld); err != nil {
 		t.Fatal(err)
 	}
 	// Archived bot reply.
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 		VALUES ($1, $2, $3, 'bot', 'bot', 'turn:00000000-0000-0000-0000-000000000000', 'Archived LANTERN note in shed.', $4) RETURNING id`,
-		ts.acct.ID, botArch, thArch, now.Add(-2*time.Hour)).Scan(&idArch); err != nil {
+		ts.Account.ID, botArch, thArch, now.Add(-2*time.Hour)).Scan(&idArch); err != nil {
 		t.Fatal(err)
 	}
 	// Newer owner message in side thread.
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 		VALUES ($1, $2, $3, 'user', 'owner', 'account:demo', 'Bring the extra lantern batteries.', $4) RETURNING id`,
-		ts.acct.ID, botA, thASide, now.Add(-1*time.Hour)).Scan(&idSideNew); err != nil {
+		ts.Account.ID, botA, thASide, now.Add(-1*time.Hour)).Scan(&idSideNew); err != nil {
 		t.Fatal(err)
 	}
 	// Newest message overall, but between bots!
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 		VALUES ($1, $2, $3, 'user', 'bot', 'bot:scout', 'Synced lantern status between bots.', $4) RETURNING id`,
-		ts.acct.ID, botA, thAMain, now.Add(-5*time.Minute)).Scan(&idBetweenNewest); err != nil {
+		ts.Account.ID, botA, thAMain, now.Add(-5*time.Minute)).Scan(&idBetweenNewest); err != nil {
 		t.Fatal(err)
 	}
 	// Other account's message with the exact same keyword and URL.
@@ -192,7 +155,7 @@ func TestBotMessageSearchUnicodeTwoChar(t *testing.T) {
 		var id int64
 		if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 			VALUES ($1, $2, $3, 'user', 'owner', 'account:demo', $4, now() - ($5 * interval '1 minute')) RETURNING id`,
-			ts.acct.ID, chief.ID, chief.DefaultThreadID, s.body, len(samples)-i).Scan(&id); err != nil {
+			ts.Account.ID, chief.ID, chief.DefaultThreadID, s.body, len(samples)-i).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
 		for _, q := range s.queries {
@@ -225,13 +188,13 @@ func TestBotStreamAndSearchAgreeOnBetweenBots(t *testing.T) {
 	var tOwner string
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, status, host, outcome, replied, created_by, created_at, started_at, finished_at)
 		VALUES ($1, $2, $3, 'message', 'foreground', 'succeeded', 'host-1', 'replied', true, 'seed', $4, $4, $4) RETURNING id::text`,
-		ts.acct.ID, chief.ID, chief.DefaultThreadID, now.Add(-6*time.Minute)).Scan(&tOwner); err != nil {
+		ts.Account.ID, chief.ID, chief.DefaultThreadID, now.Add(-6*time.Minute)).Scan(&tOwner); err != nil {
 		t.Fatal(err)
 	}
 	var mOwnerUser, mOwnerBot int64
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, turn_id, body, created_at)
 		VALUES ($1, $2, $3, 'user', 'owner', 'account:demo', $4, 'agree-token owner question', $5) RETURNING id`,
-		ts.acct.ID, chief.ID, chief.DefaultThreadID, tOwner, now.Add(-6*time.Minute)).Scan(&mOwnerUser); err != nil {
+		ts.Account.ID, chief.ID, chief.DefaultThreadID, tOwner, now.Add(-6*time.Minute)).Scan(&mOwnerUser); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Owner.Exec(ctx, `UPDATE bot_turns SET trigger_message_id = $1 WHERE id = $2`, mOwnerUser, tOwner); err != nil {
@@ -239,7 +202,7 @@ func TestBotStreamAndSearchAgreeOnBetweenBots(t *testing.T) {
 	}
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, turn_id, body, created_at)
 		VALUES ($1, $2, $3, 'bot', 'bot', 'turn:' || $4, $4::uuid, 'agree-token owner reply', $5) RETURNING id`,
-		ts.acct.ID, chief.ID, chief.DefaultThreadID, tOwner, now.Add(-5*time.Minute)).Scan(&mOwnerBot); err != nil {
+		ts.Account.ID, chief.ID, chief.DefaultThreadID, tOwner, now.Add(-5*time.Minute)).Scan(&mOwnerBot); err != nil {
 		t.Fatal(err)
 	}
 
@@ -247,13 +210,13 @@ func TestBotStreamAndSearchAgreeOnBetweenBots(t *testing.T) {
 	var tBot string
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, status, host, outcome, replied, created_by, created_at, started_at, finished_at)
 		VALUES ($1, $2, $3, 'message', 'foreground', 'succeeded', 'host-1', 'replied', true, 'seed', $4, $4, $4) RETURNING id::text`,
-		ts.acct.ID, chief.ID, chief.DefaultThreadID, now.Add(-4*time.Minute)).Scan(&tBot); err != nil {
+		ts.Account.ID, chief.ID, chief.DefaultThreadID, now.Add(-4*time.Minute)).Scan(&tBot); err != nil {
 		t.Fatal(err)
 	}
 	var mBotUser, mBotReply int64
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, turn_id, body, created_at)
 		VALUES ($1, $2, $3, 'user', 'bot', 'bot:scout', $4, 'agree-token bot ask', $5) RETURNING id`,
-		ts.acct.ID, chief.ID, chief.DefaultThreadID, tBot, now.Add(-4*time.Minute)).Scan(&mBotUser); err != nil {
+		ts.Account.ID, chief.ID, chief.DefaultThreadID, tBot, now.Add(-4*time.Minute)).Scan(&mBotUser); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Owner.Exec(ctx, `UPDATE bot_turns SET trigger_message_id = $1 WHERE id = $2`, mBotUser, tBot); err != nil {
@@ -261,7 +224,7 @@ func TestBotStreamAndSearchAgreeOnBetweenBots(t *testing.T) {
 	}
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, turn_id, body, created_at)
 		VALUES ($1, $2, $3, 'bot', 'bot', 'turn:' || $4, $4::uuid, 'agree-token bot reply', $5) RETURNING id`,
-		ts.acct.ID, chief.ID, chief.DefaultThreadID, tBot, now.Add(-3*time.Minute)).Scan(&mBotReply); err != nil {
+		ts.Account.ID, chief.ID, chief.DefaultThreadID, tBot, now.Add(-3*time.Minute)).Scan(&mBotReply); err != nil {
 		t.Fatal(err)
 	}
 
@@ -269,13 +232,13 @@ func TestBotStreamAndSearchAgreeOnBetweenBots(t *testing.T) {
 	var tAsked string
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, status, host, outcome, replied, asked_owner, created_by, created_at, started_at, finished_at)
 		VALUES ($1, $2, $3, 'message', 'foreground', 'succeeded', 'host-1', 'replied', true, true, 'seed', $4, $4, $4) RETURNING id::text`,
-		ts.acct.ID, chief.ID, chief.DefaultThreadID, now.Add(-2*time.Minute)).Scan(&tAsked); err != nil {
+		ts.Account.ID, chief.ID, chief.DefaultThreadID, now.Add(-2*time.Minute)).Scan(&tAsked); err != nil {
 		t.Fatal(err)
 	}
 	var mAskedUser, mAskedReply int64
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, turn_id, body, created_at)
 		VALUES ($1, $2, $3, 'user', 'bot', 'bot:scout', $4, 'agree-token ask owner trigger', $5) RETURNING id`,
-		ts.acct.ID, chief.ID, chief.DefaultThreadID, tAsked, now.Add(-2*time.Minute)).Scan(&mAskedUser); err != nil {
+		ts.Account.ID, chief.ID, chief.DefaultThreadID, tAsked, now.Add(-2*time.Minute)).Scan(&mAskedUser); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Owner.Exec(ctx, `UPDATE bot_turns SET trigger_message_id = $1 WHERE id = $2`, mAskedUser, tAsked); err != nil {
@@ -283,7 +246,7 @@ func TestBotStreamAndSearchAgreeOnBetweenBots(t *testing.T) {
 	}
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, turn_id, body, created_at)
 		VALUES ($1, $2, $3, 'bot', 'bot', 'turn:' || $4, $4::uuid, 'agree-token asked owner reply', $5) RETURNING id`,
-		ts.acct.ID, chief.ID, chief.DefaultThreadID, tAsked, now.Add(-1*time.Minute)).Scan(&mAskedReply); err != nil {
+		ts.Account.ID, chief.ID, chief.DefaultThreadID, tAsked, now.Add(-1*time.Minute)).Scan(&mAskedReply); err != nil {
 		t.Fatal(err)
 	}
 
@@ -342,7 +305,7 @@ func TestBotStreamAroundAndNewer(t *testing.T) {
 	rows, err := d.Owner.Query(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 		SELECT $1, $2, $3, CASE WHEN n % 2 = 1 THEN 'user' ELSE 'bot' END, CASE WHEN n % 2 = 1 THEN 'owner' ELSE 'bot' END, 'seed',
 		       'Message #' || n, now() - interval '1 day' + n * interval '1 minute'
-		FROM generate_series(1, 120) n RETURNING id`, ts.acct.ID, chief.ID, chief.DefaultThreadID)
+		FROM generate_series(1, 120) n RETURNING id`, ts.Account.ID, chief.ID, chief.DefaultThreadID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -490,11 +453,11 @@ func TestBotMessageSearchSpeed(t *testing.T) {
 	ts := h.(*testServer)
 	ctx := t.Context()
 
-	otherAcct, err := ts.store.Create(ctx, "bench-other", testPassword)
+	otherAcct, err := ts.Store.Create(ctx, "bench-other", testPassword)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Seed 10 bots for ts.acct (1 archived), 25,000 linked bot_turns, and 50,000 varied ~920-char
+	// Seed 10 bots for ts.Account (1 archived), 25,000 linked bot_turns, and 50,000 varied ~920-char
 	// messages (mix of owner messages, bot replies, and between-bots turns), plus 5,000 messages
 	// for otherAcct.
 	for _, q := range []string{
@@ -537,12 +500,12 @@ func TestBotMessageSearchSpeed(t *testing.T) {
 		 FROM bot_messages m
 		 WHERE m.turn_id = t.id AND m.role = 'user' AND t.account_id = $1`,
 	} {
-		if _, err := d.Owner.Exec(ctx, q, ts.acct.ID); err != nil {
+		if _, err := d.Owner.Exec(ctx, q, ts.Account.ID); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var count int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM bot_messages WHERE account_id = $1`, ts.acct.ID).Scan(&count); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM bot_messages WHERE account_id = $1`, ts.Account.ID).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 50000 {
@@ -569,7 +532,7 @@ FROM th, generate_series(1, 5000) n;`
 		t.Fatal(err)
 	}
 
-	pool, err := ts.store.Reader(ctx, ts.acct)
+	pool, err := ts.Store.Reader(ctx, ts.Account)
 	if err != nil {
 		t.Fatal(err)
 	}

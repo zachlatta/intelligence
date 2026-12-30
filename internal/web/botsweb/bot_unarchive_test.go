@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"encoding/json"
@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 func archivable(t *testing.T, h http.Handler, slug, name string, primary bool) bot.Bot {
@@ -30,33 +29,9 @@ func archiveOf(t *testing.T, h http.Handler, b bot.Bot) {
 	}
 }
 
-// proposeBot files a bot proposal with host key key, as agent agentID, and answers its id.
-func proposeBot(t *testing.T, h http.Handler, key, agentID string, body map[string]any) string {
+func botIs(t *testing.T, s *testServer, id string) (state string) {
 	t.Helper()
-	b, _ := json.Marshal(body)
-	rec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", string(b),
-		map[string]string{"Authorization": "Bearer " + key, "Content-Type": "application/json", workflow.AgentHeader: agentID})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("propose %v = %d %s", body, rec.Code, rec.Body)
-	}
-	var out struct {
-		ID string `json:"id"`
-	}
-	decodeBotBody(t, rec.Body.Bytes(), &out)
-	return out.ID
-}
-
-func (s *testServer) botIs(t *testing.T, id string) (state string) {
-	t.Helper()
-	if err := s.d.Owner.QueryRow(t.Context(), `SELECT concat_ws(' ', slug, status, CASE WHEN is_primary THEN 'primary' END, CASE WHEN deleted_at IS NOT NULL THEN 'deleted' END) FROM bots WHERE id = $1`, id).Scan(&state); err != nil {
-		t.Fatal(err)
-	}
-	return state
-}
-
-func (s *testServer) proposalIs(t *testing.T, id string) (state string) {
-	t.Helper()
-	if err := s.d.Owner.QueryRow(t.Context(), `SELECT effective_status FROM workflow_proposal_status WHERE id = $1`, id).Scan(&state); err != nil {
+	if err := s.DB.Owner.QueryRow(t.Context(), `SELECT concat_ws(' ', slug, status, CASE WHEN is_primary THEN 'primary' END, CASE WHEN deleted_at IS NOT NULL THEN 'deleted' END) FROM bots WHERE id = $1`, id).Scan(&state); err != nil {
 		t.Fatal(err)
 	}
 	return state
@@ -72,7 +47,7 @@ func TestUnarchiveRoute(t *testing.T) {
 
 	// a token for archiving, whenever approved, does not bring bots back
 	for _, actions := range [][]string{{"bot_delete"}, {"bot_edit", "bot_delete", "create", "input"}} {
-		if rec := call(t, anon(h), http.MethodPost, url, `{}`, tokenJSON(botToken(t, h, ts.acct.ID, actions...))); rec.Code != http.StatusForbidden {
+		if rec := call(t, anon(h), http.MethodPost, url, `{}`, tokenJSON(botToken(t, h, ts.Account.ID, actions...))); rec.Code != http.StatusForbidden {
 			t.Errorf("unarchive with %v = %d %s, want 403", actions, rec.Code, rec.Body)
 		}
 	}
@@ -83,7 +58,7 @@ func TestUnarchiveRoute(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodPost, url, `{}`, tokenJSON(botToken(t, h, other.ID, "bot_unarchive"))); rec.Code != http.StatusNotFound {
 		t.Errorf("another account's unarchive = %d %s, want 404", rec.Code, rec.Body)
 	}
-	if got := ts.botIs(t, b.ID); got != "scout archived deleted" {
+	if got := botIs(t, ts, b.ID); got != "scout archived deleted" {
 		t.Fatalf("after refusals the bot is %q", got)
 	}
 
@@ -94,7 +69,7 @@ func TestUnarchiveRoute(t *testing.T) {
 			t.Fatalf("tap %d = %d %s", i, rec.Code, rec.Body)
 		}
 	}
-	if got := ts.botIs(t, b.ID); got != "scout active primary" {
+	if got := botIs(t, ts, b.ID); got != "scout active primary" {
 		t.Errorf("back it is %q", got)
 	}
 
@@ -104,10 +79,10 @@ func TestUnarchiveRoute(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, url, `{}`, sameOriginFetch); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "“New Scout” has the short name scout now, so nothing was changed.") {
 		t.Errorf("taken = %d %s", rec.Code, rec.Body)
 	}
-	if rec := call(t, anon(h), http.MethodPost, url, `{"slug":"scout-2"}`, tokenJSON(botToken(t, h, ts.acct.ID, "bot_unarchive"))); rec.Code != http.StatusOK {
+	if rec := call(t, anon(h), http.MethodPost, url, `{"slug":"scout-2"}`, tokenJSON(botToken(t, h, ts.Account.ID, "bot_unarchive"))); rec.Code != http.StatusOK {
 		t.Errorf("under another name = %d %s", rec.Code, rec.Body)
 	}
-	if got := ts.botIs(t, b.ID); got != "scout-2 active primary" {
+	if got := botIs(t, ts, b.ID); got != "scout-2 active primary" {
 		t.Errorf("back it is %q", got)
 	}
 }
@@ -143,11 +118,11 @@ func TestUnarchiveProposal(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, "/api/bots/scout/unarchive", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
 		t.Fatalf("unarchive = %d %s", rec.Code, rec.Body)
 	}
-	if got := ts.proposalIs(t, stale); got != "stale" {
+	if got := ts.ProposalIs(t, stale); got != "stale" {
 		t.Errorf("once it is back the proposal is %s, want stale", got)
 	}
 	archiveOf(t, h, b)
-	if got := ts.proposalIs(t, stale); got != "stale" {
+	if got := ts.ProposalIs(t, stale); got != "stale" {
 		t.Errorf("once it is archived again the proposal is %s, want stale", got)
 	}
 	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+stale+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusConflict {
@@ -157,17 +132,17 @@ func TestUnarchiveProposal(t *testing.T) {
 	// neither the agent that filed it nor a token without the privileged permission approves it
 	id := proposeBot(t, h, key, "agent-helper", ask)
 	for _, actions := range [][]string{{"proposal-approve"}, {"proposal-approve", "bot_unarchive", "bot_delete"}, {"proposal-approve", "proposal-approve-privileged"}} {
-		if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+id+"/approve", `{}`, tokenJSON(botToken(t, h, ts.acct.ID, actions...))); rec.Code != http.StatusForbidden {
+		if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+id+"/approve", `{}`, tokenJSON(botToken(t, h, ts.Account.ID, actions...))); rec.Code != http.StatusForbidden {
 			t.Errorf("approve with %v = %d %s, want 403", actions, rec.Code, rec.Body)
 		}
 	}
-	if got := ts.botIs(t, b.ID); got != "scout archived deleted" {
+	if got := botIs(t, ts, b.ID); got != "scout archived deleted" {
 		t.Fatalf("after refusals the bot is %q", got)
 	}
 	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
 		t.Fatalf("approve = %d %s", rec.Code, rec.Body)
 	}
-	if got := ts.botIs(t, b.ID); got != "scout active" {
+	if got := botIs(t, ts, b.ID); got != "scout active" {
 		t.Errorf("approved it is %q", got)
 	}
 	if rec := call(t, h, http.MethodGet, "/workflow-proposals/"+id, "", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "The bot is back.") {
@@ -176,14 +151,14 @@ func TestUnarchiveProposal(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/undo", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
 		t.Fatalf("undo = %d %s", rec.Code, rec.Body)
 	}
-	if got := ts.botIs(t, b.ID); got != "scout archived deleted" {
+	if got := botIs(t, ts, b.ID); got != "scout archived deleted" {
 		t.Errorf("undone it is %q", got)
 	}
 
 	// another agent's token with the privileged permission may, as for bot_delete
 	id = proposeBot(t, h, key, knownFiler, ask)
-	approver := botToken(t, h, ts.acct.ID, "proposal-approve", "proposal-approve-privileged")
-	knownApprover(t, ts.d)
+	approver := botToken(t, h, ts.Account.ID, "proposal-approve", "proposal-approve-privileged")
+	knownApprover(t, ts.DB)
 	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+id+"/approve", `{}`, tokenJSON(approver)); rec.Code != http.StatusOK {
 		t.Errorf("approve with the privileged permission = %d %s", rec.Code, rec.Body)
 	}
@@ -195,7 +170,7 @@ func TestUnarchiveProposal(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "New Scout") {
 		t.Errorf("approve with its name taken = %d %s, want 409", rec.Code, rec.Body)
 	}
-	if got := ts.botIs(t, b.ID); got != "scout archived deleted" {
+	if got := botIs(t, ts, b.ID); got != "scout archived deleted" {
 		t.Errorf("refused it is %q", got)
 	}
 	ask["bot"] = map[string]any{"slug": "scout-2"}
@@ -203,7 +178,7 @@ func TestUnarchiveProposal(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
 		t.Errorf("approve under another name = %d %s", rec.Code, rec.Body)
 	}
-	if got := ts.botIs(t, b.ID); got != "scout-2 active" {
+	if got := botIs(t, ts, b.ID); got != "scout-2 active" {
 		t.Errorf("approved it is %q", got)
 	}
 }
@@ -229,7 +204,7 @@ func TestBotNeverBringsABotBackAlone(t *testing.T) {
 			t.Errorf("a bot approves the proposal of %s = %d %s, want 403", agent, rec.Code, rec.Body)
 		}
 	}
-	if got := ts.botIs(t, b.ID); got != "scout archived deleted" {
+	if got := botIs(t, ts, b.ID); got != "scout archived deleted" {
 		t.Errorf("the bot is %q", got)
 	}
 }
@@ -254,11 +229,11 @@ func TestUndoBotDeleteKeepsTheNewPrimary(t *testing.T) {
 		if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/undo", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
 			t.Fatalf("undo = %d %s", rec.Code, rec.Body)
 		}
-		if got := ts.botIs(t, b.ID); got != want {
+		if got := botIs(t, ts, b.ID); got != want {
 			t.Errorf("after Undo it is %q, want %q", got, want)
 		}
-		if newOne && ts.botIs(t, next.ID) != "second active primary" {
-			t.Errorf("the new primary is %q", ts.botIs(t, next.ID))
+		if newOne && botIs(t, ts, next.ID) != "second active primary" {
+			t.Errorf("the new primary is %q", botIs(t, ts, next.ID))
 		}
 		archiveOf(t, h, b)
 	}
@@ -306,7 +281,7 @@ func TestUndoBotDeleteSaysWhatDidNotComeBack(t *testing.T) {
 	if strings.Contains(page, whole) {
 		t.Errorf("the undone card says %q", whole)
 	}
-	if got := ts.botIs(t, first.ID); got != "first active" {
+	if got := botIs(t, ts, first.ID); got != "first active" {
 		t.Errorf("the bot is %q", got)
 	}
 }

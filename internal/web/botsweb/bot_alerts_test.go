@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"bufio"
@@ -125,7 +125,7 @@ func TestBotDeviceAlertEndToEndAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sseReq.AddCookie(ts.cookie)
+	sseReq.AddCookie(ts.Cookie)
 	sseResp, err := http.DefaultClient.Do(sseReq)
 	if err != nil || sseResp.StatusCode != http.StatusOK {
 		t.Fatalf("open notification stream: err=%v status=%v", err, sseResp)
@@ -383,7 +383,7 @@ func TestBotDeviceAlertEndToEndAndIsolation(t *testing.T) {
 	// 8. Owner-only creation & revocation: host key, agent approval token (even with bot_edit/create),
 	//    workflow API key, SQL token, and anonymous caller are all refused.
 	hostKey := keyOf(t, h, "host-1")
-	agentTok := botToken(t, h, ts.acct.ID, "create", "bot_edit", "bot_delete")
+	agentTok := botToken(t, h, ts.Account.ID, "create", "bot_edit", "bot_delete")
 	sqlTokRec := call(t, h, http.MethodPost, "/api/sql-tokens", `{"name":"ro","ttl_days":7}`, sameOriginFetch)
 	if sqlTokRec.Code != http.StatusCreated {
 		t.Fatalf("create sql token: %d %s", sqlTokRec.Code, sqlTokRec.Body)
@@ -412,7 +412,7 @@ func TestBotDeviceAlertEndToEndAndIsolation(t *testing.T) {
 
 	// 9. Cross-account isolation: bob cannot create/revoke keys for ann's bot and sees 0 rows in SQL.
 	bob := extraAccountFor(t, h, "bob")
-	bobCookie := sessionFor(t, ts.store, bob)
+	bobCookie := sessionFor(t, ts.Store, bob)
 	if r := call(t, anon(h), http.MethodPost, "/api/bots/"+b.ID+"/alert-keys", `{"deviceName":"bob-dev"}`, sameOriginFetch, bobCookie); r.Code != http.StatusNotFound {
 		t.Fatalf("bob create alert key on ann's bot = %d %s, want 404", r.Code, r.Body)
 	}
@@ -477,7 +477,7 @@ func TestBotDeviceAlertEndToEndAndIsolation(t *testing.T) {
 	// 11. Archiving a bot revokes its alert keys in the same transaction; undoing the archive
 	//     does NOT restore them (old key still receives the identical plain 401 refusal).
 	liveKey := issueBotAlertKey(t, h, b.ID, `{"deviceName":"rack-2","ttlDays":30}`)
-	mcpTok, err := ts.store.CreateMCPToken(ctx, ts.acct)
+	mcpTok, err := ts.Store.CreateMCPToken(ctx, ts.Account)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"crypto/sha256"
@@ -19,32 +19,8 @@ func turnKeyed(h http.Handler, hdr map[string]string, turnURL string) map[string
 
 // botToken inserts a live, claimed agent approval token of account with scope all carrying
 // actions, and returns the raw token.
-func botToken(t *testing.T, h http.Handler, account int64, actions ...string) string {
-	t.Helper()
-	return scopedBotToken(t, h, account, "all", "", actions...)
-}
-
 // scopedBotToken is botToken with the granted scope and scope value (a workflows scope gets one
 // random workflow id).
-func scopedBotToken(t *testing.T, h http.Handler, account int64, scope, value string, actions ...string) string {
-	t.Helper()
-	ts := h.(*testServer)
-	var raw string
-	if err := ts.d.Owner.QueryRow(t.Context(), `SELECT 'iapt_' || replace(gen_random_uuid()::text, '-', '')`).Scan(&raw); err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256([]byte(raw))
-	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO agent_approval_tokens
-		(account_id, status, requested_host, requested_scope, requested_actions, requested_ttl_seconds, claim_hash, created_at,
-		 request_expires_at, scope, scope_value, workflow_ids, actions, ttl_seconds, decided_at, expires_at, claimed_at, token_hash)
-		VALUES ($1, 'approved', 'host-1', 'all', $2, 3600, gen_random_uuid()::text, now(), now() + interval '1 day', $4, $5,
-		        CASE WHEN $4 = 'workflows' THEN ARRAY[gen_random_uuid()] ELSE '{}'::uuid[] END, $2, 3600,
-		        now(), now() + interval '1 hour', now(), $3)`, account, actions, hex.EncodeToString(sum[:]), scope, value); err != nil {
-		t.Fatal(err)
-	}
-	return raw
-}
-
 // TestBotAPIOwnerTokensAndHostTurns: the owner makes and changes bots in a browser; an agent
 // token makes, seeds and messages them only within its actions, and every use is audited; a
 // host acts only for the turn it runs, on that turn's bot's files only; and nobody without a
@@ -53,7 +29,7 @@ func TestBotAPIOwnerTokensAndHostTurns(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	ts := h.(*testServer)
-	acct := ts.acct.ID
+	acct := ts.Account.ID
 	key1 := keyOf(t, h, "host-1")
 	key2 := keyOf(t, h, "host-2")
 
@@ -80,7 +56,7 @@ func TestBotAPIOwnerTokensAndHostTurns(t *testing.T) {
 
 	// Another account's session gets 404 for this bot.
 	other := extraAccountFor(t, h, "other")
-	otherCookie := sessionFor(t, ts.store, other)
+	otherCookie := sessionFor(t, ts.Store, other)
 	if rec := call(t, anon(h), http.MethodPost, "/api/bots/chief/messages", `{"text":"hi"}`, sameOriginFetch, otherCookie); rec.Code != http.StatusNotFound {
 		t.Fatalf("cross-account message = %d %s", rec.Code, rec.Body)
 	}
@@ -131,10 +107,10 @@ func TestBotAPIOwnerTokensAndHostTurns(t *testing.T) {
 	}
 	var msg bot.Message
 	decodeBotBody(t, rec.Body.Bytes(), &msg)
-	if _, err := ts.srv.bots.PutFile(t.Context(), acct, bot.Owner("someone"), "helper", "secret.md", "Helper's own note.", ""); err != nil {
+	if _, err := ts.App.Bots().PutFile(t.Context(), acct, bot.Owner("someone"), "helper", "secret.md", "Helper's own note.", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ts.srv.bots.StartTurn(t.Context(), acct, msg.TurnID, "host-1", "agent-1"); err != nil {
+	if _, err := ts.App.Bots().StartTurn(t.Context(), acct, msg.TurnID, "host-1", "agent-1"); err != nil {
 		t.Fatal(err)
 	}
 	turnURL := "/api/bot-turns/" + msg.TurnID
@@ -235,7 +211,7 @@ func tokenUses(t *testing.T, h http.Handler, raw string) string {
 	t.Helper()
 	sum := sha256.Sum256([]byte(raw))
 	var out *string
-	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `SELECT string_agg(u.action || ':' || u.allowed || ':' || u.refusal, '|' ORDER BY u.id)
+	if err := h.(*testServer).DB.Owner.QueryRow(t.Context(), `SELECT string_agg(u.action || ':' || u.allowed || ':' || u.refusal, '|' ORDER BY u.id)
 		FROM agent_approval_token_uses u JOIN agent_approval_tokens k ON k.id = u.token_id WHERE k.token_hash = $1`, hex.EncodeToString(sum[:])).Scan(&out); err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +304,7 @@ func TestBotRoutineHostAPI(t *testing.T) {
 func TestBotTokensNeedScopeAll(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
-	acct := h.(*testServer).acct.ID
+	acct := h.(*testServer).Account.ID
 	if rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"helper","name":"Helper","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`, sameOriginFetch); rec.Code != http.StatusCreated {
 		t.Fatalf("owner create = %d %s", rec.Code, rec.Body)
 	}
@@ -374,7 +350,7 @@ func TestBotTokensNeedScopeAll(t *testing.T) {
 func TestBotTokensCannotChangeProtectedBots(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
-	acct := h.(*testServer).acct.ID
+	acct := h.(*testServer).Account.ID
 	for _, body := range []string{
 		`{"slug":"chief","name":"Chief","primary":true,"provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
 		`{"slug":"plain","name":"Plain","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
@@ -440,7 +416,7 @@ func TestBotTurnDelegateRoute(t *testing.T) {
 	}
 	var m bot.Message
 	decodeBotBody(t, rec.Body.Bytes(), &m)
-	if _, err := ts.srv.bots.StartTurn(t.Context(), ts.acct.ID, m.TurnID, "host-1", "a-1"); err != nil {
+	if _, err := ts.App.Bots().StartTurn(t.Context(), ts.Account.ID, m.TurnID, "host-1", "a-1"); err != nil {
 		t.Fatal(err)
 	}
 	delRec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+m.TurnID+"/delegate", `{"to":"ops","text":"Check disk on host-1."}`, hostJSON)
@@ -452,7 +428,7 @@ func TestBotTurnDelegateRoute(t *testing.T) {
 	if delMsg.Origin != bot.OriginBot || delMsg.TurnID == "" {
 		t.Fatalf("delegated msg = %+v", delMsg)
 	}
-	if _, err := ts.srv.bots.StartTurn(t.Context(), ts.acct.ID, delMsg.TurnID, "host-1", "a-2"); err != nil {
+	if _, err := ts.App.Bots().StartTurn(t.Context(), ts.Account.ID, delMsg.TurnID, "host-1", "a-2"); err != nil {
 		t.Fatal(err)
 	}
 	// Non-primary bot (and delegated turn) is refused 403.
@@ -477,7 +453,7 @@ func TestBotTurnAckReplyRoute(t *testing.T) {
 	}
 	var m bot.Message
 	decodeBotBody(t, rec.Body.Bytes(), &m)
-	if _, err := ts.srv.bots.StartTurn(t.Context(), ts.acct.ID, m.TurnID, "host-1", "a-1"); err != nil {
+	if _, err := ts.App.Bots().StartTurn(t.Context(), ts.Account.ID, m.TurnID, "host-1", "a-1"); err != nil {
 		t.Fatal(err)
 	}
 	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+m.TurnID+"/reply", `{"text":"Checking backups now.","ack":true}`, hostJSON(key)); rec.Code != http.StatusCreated {
@@ -500,11 +476,11 @@ func TestBotTurnAckReplyRoute(t *testing.T) {
 	if !replied || outcome != "replied" {
 		t.Fatalf("after final reply: replied=%v outcome=%q, want true and replied", replied, outcome)
 	}
-	_, r := openBotStream(t, serve(t, h), ts.cookie, "/api/bots/chief/stream", "")
+	_, r := openBotStream(t, serve(t, h), ts.Cookie, "/api/bots/chief/stream", "")
 	var frames runStreamLog
-	frames.read(t, r, func(f sseFrame) bool { return f.Event == "ready" })
+	frames.Read(t, r, func(f sseFrame) bool { return f.Event == "ready" })
 	acks := map[string]bool{}
-	for _, f := range frames.of("message") {
+	for _, f := range frames.Of("message") {
 		m := decodeFrame[botStreamMessage](t, f)
 		acks[m.Body] = m.Ack
 	}

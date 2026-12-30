@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"bytes"
@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/cli"
-	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
 // Whether bots may run on a host is off for a new one, is set from the account page's session, and each change of it is
@@ -71,13 +70,6 @@ func TestAHostIsAllowedToRunBotTurns(t *testing.T) {
 }
 
 // allowBotTurns allows host, which has reported, to run bots.
-func allowBotTurns(t *testing.T, d dbtest.DB, host string) {
-	t.Helper()
-	if tag, err := d.Owner.Exec(t.Context(), "UPDATE hosts SET bot_turns_allowed = true WHERE name = $1", host); err != nil || tag.RowsAffected() != 1 {
-		t.Fatalf("allow %s: %v %v", host, tag, err)
-	}
-}
-
 // Bots are let onto a host by the owner's signed-in browser, or by an agent whose approval token may edit bots. A host's key never lets them,
 // onto its own host or another, or an agent on a host that may not run bots could open it for itself; but it closes
 // one, so that anything can. Each change is audited with who made it, and a refused attempt changes nothing.
@@ -122,7 +114,7 @@ func TestWhoMaySwitchBotTurns(t *testing.T) {
 			h, d := dbServer(t)
 			sendReport(t, h, wfReport())
 			sendReport(t, h, hostReport("host-2", "/w/app"))
-			caller, header := c.as(t, h, h.(*testServer).acct.ID)
+			caller, header := c.as(t, h, h.(*testServer).Account.ID)
 			for i, step := range []struct {
 				on   bool
 				want int
@@ -159,10 +151,6 @@ func TestWhoMaySwitchBotTurns(t *testing.T) {
 	}
 }
 
-func bearer(token string) map[string]string {
-	return map[string]string{"Authorization": "Bearer " + token, "Content-Type": "application/json"}
-}
-
 // `intelligence hosts bot-turns <host> off` works on any enrolled host with that host's key; on takes an agent approval token, and
 // without one it says so and asks nothing of the server.
 func TestTheHostsCLISwitchesBotTurns(t *testing.T) {
@@ -179,7 +167,7 @@ func TestTheHostsCLISwitchesBotTurns(t *testing.T) {
 		}
 		return file
 	}
-	account := h.(*testServer).acct.ID
+	account := h.(*testServer).Account.ID
 	editor, other := botToken(t, h, account, "bot_edit"), botToken(t, h, account, "create")
 	srv := httptest.NewServer(anon(h))
 	t.Cleanup(srv.Close)

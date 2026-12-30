@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"net/http"
@@ -12,7 +12,7 @@ func TestBotTurnLimitAPI(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
 	ts := h.(*testServer)
-	acct := ts.acct.ID
+	acct := ts.Account.ID
 	keyOf(t, h, "host-1")
 	rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"example-bot","name":"Example","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m","turnLimitMinutes":30}`, sameOriginFetch)
 	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"turnLimitMinutes":30`) {
@@ -71,7 +71,7 @@ func TestBotProposalSetsTurnLimit(t *testing.T) {
 		if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
 			t.Fatalf("approve = %d %s", rec.Code, rec.Body)
 		}
-		if b, err := ts.srv.bots.Get(t.Context(), ts.acct.ID, "example-bot"); err != nil || b.TurnLimitMinutes != want {
+		if b, err := ts.App.Bots().Get(t.Context(), ts.Account.ID, "example-bot"); err != nil || b.TurnLimitMinutes != want {
 			t.Errorf("limit = %d (%v), want %d", b.TurnLimitMinutes, err, want)
 		}
 	}

@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"encoding/json"
@@ -18,7 +18,7 @@ func TestBotProposalsLifecycleMCPAndHostAPI(t *testing.T) {
 	t.Parallel()
 	h, d := dbServerWithPublicURL(t, "https://intel.example.com")
 	ts := h.(*testServer)
-	acct := ts.acct.ID
+	acct := ts.Account.ID
 	hostKey := keyOf(t, h, "host-1")
 	_, mcpTok := mintMCP(t, h)
 
@@ -293,8 +293,8 @@ func TestBotProposalsStaleAndCrossAccountIsolation(t *testing.T) {
 
 	// Cross-account isolation: another account cannot view or approve this proposal, nor propose against ops.
 	other := extraAccountFor(t, h, "other")
-	otherCookie := sessionFor(t, ts.store, other)
-	otherMCP, err := ts.store.CreateMCPToken(t.Context(), other)
+	otherCookie := sessionFor(t, ts.Store, other)
+	otherMCP, err := ts.Store.CreateMCPToken(t.Context(), other)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestAgentTokenBotEditAndDelete(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	ts := h.(*testServer)
-	acct := ts.acct.ID
+	acct := ts.Account.ID
 	hostKey := keyOf(t, h, "host-1")
 
 	// Requesting bot_edit with a narrower scope than all is refused at request time.

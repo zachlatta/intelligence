@@ -1,6 +1,7 @@
 package web
 
 import (
+	"net/http"
 	"testing"
 	"time"
 
@@ -81,6 +82,11 @@ var (
 	runStatus         = webtest.RunStatus
 	v1SignoffWorkflow = webtest.V1SignoffWorkflow
 	jsonNumber        = webtest.JSONNumber
+
+	allowBotTurns       = webtest.AllowBotTurns
+	proposeBot          = webtest.ProposeBot
+	runSQLAPI           = webtest.RunSQLAPI
+	botMessageSearchSQL = webtest.BotMessageSearchSQL
 )
 
 const (
@@ -105,4 +111,19 @@ func needsValue[T any](t *testing.T, d dbtest.DB, sql string, args ...any) T {
 func hostMinuteWithSize(t *testing.T, b *rawHost, minute time.Time, cpus int, cpu float64, memTotal, memAvail uint64) {
 	t.Helper()
 	webtest.HostMinute(t, b.Host, minute, cpus, cpu, memTotal, memAvail)
+}
+
+func botToken(t *testing.T, h http.Handler, account int64, actions ...string) string {
+	t.Helper()
+	return webtest.BotToken(t, h.(*testServer).d, account, actions...)
+}
+
+func scopedBotToken(t *testing.T, h http.Handler, account int64, scope, value string, actions ...string) string {
+	t.Helper()
+	return webtest.ScopedBotToken(t, h.(*testServer).d, account, scope, value, actions...)
+}
+
+func (s *testServer) proposalIs(t *testing.T, id string) string {
+	t.Helper()
+	return webtest.ProposalStatus(t, s.d, id)
 }

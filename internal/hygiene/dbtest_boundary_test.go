@@ -47,6 +47,7 @@ var allowedDBTestPackages = map[string]bool{
 	"internal/timing":          true,
 	"internal/voicememo":       true,
 	"internal/web":             true,
+	"internal/web/botsweb":     true,
 	"internal/web/browsertest": true,
 	"internal/web/hostsweb":    true,
 	"internal/web/mcpweb":      true,

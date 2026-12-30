@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"net/http"
@@ -29,7 +29,7 @@ func TestBotTurnReplySendsALongOneBackOnce(t *testing.T) {
 		t.Fatalf("the second try = %d %s", code, body)
 	}
 	// how often, and what it took, by README's query
-	if got := runSQLAPI(t, h, h.(*testServer).cookie, `SELECT date(t.reply_held_at) AS day, count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY m.created_at - t.reply_held_at) AS median_wait
+	if got := runSQLAPI(t, h, h.(*testServer).Cookie, `SELECT date(t.reply_held_at) AS day, count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY m.created_at - t.reply_held_at) AS median_wait
 		FROM bot_turns t JOIN LATERAL (SELECT min(created_at) AS created_at FROM bot_messages WHERE turn_id = t.id AND role = 'bot') m ON true WHERE t.reply_held_at IS NOT NULL GROUP BY 1 ORDER BY 1`); len(got.Rows) != 1 {
 		t.Errorf("counted %v", got.Rows)
 	}

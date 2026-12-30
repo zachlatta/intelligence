@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"encoding/json"
@@ -20,7 +20,7 @@ func answerGates(t *testing.T, ts *testServer, result hostclient.BotGateResult) 
 	}
 	go func() {
 		for t.Context().Err() == nil {
-			_, _ = ts.d.Owner.Exec(t.Context(), `UPDATE commands SET status = 'succeeded', result = $1, finished_at = now()
+			_, _ = ts.DB.Owner.Exec(t.Context(), `UPDATE commands SET status = 'succeeded', result = $1, finished_at = now()
 				WHERE kind = 'bot_gate_run' AND status = 'queued'`, b)
 			time.Sleep(20 * time.Millisecond)
 		}
@@ -34,8 +34,8 @@ func TestBotGateTestRoutes(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	ts := h.(*testServer)
-	acct := ts.acct.ID
-	ts.srv.botEngine.GateTestWait = 10 * time.Second
+	acct := ts.Account.ID
+	ts.App.BotEngine().GateTestWait = 10 * time.Second
 	key1 := keyOf(t, h, "host-1")
 	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO hosts (name, last_seen, connected) VALUES ('host-1', now(), true)
 		ON CONFLICT (name) DO UPDATE SET last_seen = now(), connected = true`); err != nil {
@@ -111,7 +111,7 @@ func TestBotGateTestRoutes(t *testing.T) {
 		}
 	}
 	other := extraAccountFor(t, h, "other")
-	if rec := call(t, anon(h), http.MethodPost, path, `{}`, sameOriginFetch, sessionFor(t, ts.store, other)); rec.Code != http.StatusNotFound {
+	if rec := call(t, anon(h), http.MethodPost, path, `{}`, sameOriginFetch, sessionFor(t, ts.Store, other)); rec.Code != http.StatusNotFound {
 		t.Fatalf("cross-account gate test = %d %s", rec.Code, rec.Body)
 	}
 
@@ -138,7 +138,7 @@ func TestBotReadRoute(t *testing.T) {
 	decodeBotBody(t, rec.Body.Bytes(), &b)
 	var newest int64
 	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, body)
-		VALUES ($1, $2, $3, 'bot', 'bot', 'news'), ($1, $2, $3, 'bot', 'routine', 'alert') RETURNING id`, ts.acct.ID, b.ID, b.DefaultThreadID).Scan(&newest); err != nil {
+		VALUES ($1, $2, $3, 'bot', 'bot', 'news'), ($1, $2, $3, 'bot', 'routine', 'alert') RETURNING id`, ts.Account.ID, b.ID, b.DefaultThreadID).Scan(&newest); err != nil {
 		t.Fatal(err)
 	}
 	unread := func() int {
@@ -152,7 +152,7 @@ func TestBotReadRoute(t *testing.T) {
 	if n := unread(); n != 2 {
 		t.Fatalf("unread = %d", n)
 	}
-	talker := botToken(t, h, ts.acct.ID, "input", "launch", "create")
+	talker := botToken(t, h, ts.Account.ID, "input", "launch", "create")
 	if rec := call(t, anon(h), http.MethodPost, "/api/bots/chief/read", `{}`, tokenJSON(talker)); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("token read = %d %s", rec.Code, rec.Body)
 	}
@@ -160,7 +160,7 @@ func TestBotReadRoute(t *testing.T) {
 		t.Fatalf("anonymous read = %d %s", rec.Code, rec.Body)
 	}
 	other := extraAccountFor(t, h, "other")
-	if rec := call(t, anon(h), http.MethodPost, "/api/bots/chief/read", `{}`, sameOriginFetch, sessionFor(t, ts.store, other)); rec.Code != http.StatusNotFound {
+	if rec := call(t, anon(h), http.MethodPost, "/api/bots/chief/read", `{}`, sameOriginFetch, sessionFor(t, ts.Store, other)); rec.Code != http.StatusNotFound {
 		t.Fatalf("cross-account read = %d %s", rec.Code, rec.Body)
 	}
 	if n := unread(); n != 2 {

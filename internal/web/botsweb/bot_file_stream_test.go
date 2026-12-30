@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"context"
@@ -126,7 +126,7 @@ func TestWarmBotOlderHost(t *testing.T) {
 			t.Fatal(err)
 		}
 		var actual hostclient.BotTurnStartArgs
-		if err := json.Unmarshal(b.command().Args, &actual); err != nil || !slices.Equal(actual.Files, a.Files) {
+		if err := json.Unmarshal(b.Command().Args, &actual); err != nil || !slices.Equal(actual.Files, a.Files) {
 			t.Fatalf("legacy delivery: %v", err)
 		}
 	}

@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"encoding/json"
@@ -18,7 +18,7 @@ func TestBotsThreadsQuery(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	chief := seedBotPages(t, h)
-	source, err := os.ReadFile("ts/bots_next/engine.ts")
+	source, err := os.ReadFile("../ts/bots_next/engine.ts")
 	if err != nil {
 		t.Fatal(err)
 	}

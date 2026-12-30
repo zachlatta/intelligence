@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"encoding/json"
@@ -97,7 +97,7 @@ func TestBotGoalsAPIAndTurnRoutesAndRLS(t *testing.T) {
 
 	// 2. Cross-account RLS isolation: another account sees 0 rows via /api/sql and gets 404 on writes.
 	other := extraAccountFor(t, h, "other")
-	otherCookie := sessionFor(t, ts.store, other)
+	otherCookie := sessionFor(t, ts.Store, other)
 	if got := sqlRead(anon(h), `SELECT id::text FROM bot_goals`, otherCookie); len(got) != 0 {
 		t.Fatalf("cross-account /api/sql bot_goals leaked %d rows", len(got))
 	}
@@ -117,19 +117,19 @@ func TestBotGoalsAPIAndTurnRoutesAndRLS(t *testing.T) {
 	}
 
 	// 3. Turn-scoped routes: POST /api/bot-turns/{id}/goals (list, show, checkpoint) and delegate asGoal=true.
-	bs := &bot.Store{DB: ts.d.Owner}
-	turn, err := bs.NextTurn(t.Context(), ts.acct.ID, chief.ID)
+	bs := &bot.Store{DB: ts.DB.Owner}
+	turn, err := bs.NextTurn(t.Context(), ts.Account.ID, chief.ID)
 	if err != nil {
-		m, merr := bs.PostMessage(t.Context(), ts.acct.ID, bot.Owner("ann"), chief.ID, "", "checking in")
+		m, merr := bs.PostMessage(t.Context(), ts.Account.ID, bot.Owner("ann"), chief.ID, "", "checking in")
 		if merr != nil {
 			t.Fatal(merr)
 		}
-		turn, err = bs.GetTurn(t.Context(), ts.acct.ID, m.TurnID)
+		turn, err = bs.GetTurn(t.Context(), ts.Account.ID, m.TurnID)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := bs.StartTurn(t.Context(), ts.acct.ID, turn.ID, "host-1", "ag-1"); err != nil {
+	if _, err := bs.StartTurn(t.Context(), ts.Account.ID, turn.ID, "host-1", "ag-1"); err != nil {
 		t.Fatal(err)
 	}
 

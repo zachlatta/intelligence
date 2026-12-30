@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"context"
@@ -19,12 +19,12 @@ func TestBotStartPassesSlowHostFrame(t *testing.T) {
 	if _, err := d.Owner.Exec(ctx, `UPDATE hosts SET bot_turns_allowed=true WHERE name='host-1'`); err != nil {
 		t.Fatal(err)
 	}
-	b.conn.CloseNow()
+	b.Conn.CloseNow()
 	if _, err := d.Owner.Exec(ctx, `INSERT INTO commands(host,kind,args,created_at,expires_at) VALUES ('host-1','bot_turn_start','{}',now(),now()+interval '1 minute')`); err != nil {
 		t.Fatal(err)
 	}
 	b = openStream(t, h, "host-1")
-	cmd := b.command()
+	cmd := b.Command()
 	tx, err := d.Owner.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +36,7 @@ func TestBotStartPassesSlowHostFrame(t *testing.T) {
 	rep := resources.Report{Minutes: []resources.Minute{{Minute: time.Now().UTC().Truncate(time.Minute), Samples: 12, MemTotal: 100, MemAvailableMin: 40}}}
 	send := func(f hostclient.Frame) {
 		t.Helper()
-		if err := hostclient.WriteFrame(ctx, b.conn, f); err != nil {
+		if err := hostclient.WriteFrame(ctx, b.Conn, f); err != nil {
 			t.Fatal(err)
 		}
 	}

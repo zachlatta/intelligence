@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"encoding/json"
@@ -20,7 +20,7 @@ func TestAnArchivedBotAgentsPageStaysReadable(t *testing.T) {
 	host := sendReport(t, h, sampleReport)
 	report := func(rep hostclient.Report) {
 		t.Helper()
-		if ack := host.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+		if ack := host.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 			t.Fatal(ack.Error)
 		}
 	}
@@ -28,7 +28,7 @@ func TestAnArchivedBotAgentsPageStaysReadable(t *testing.T) {
 	for _, id := range []string{agentA1, other} {
 		tr := batch(true, "e1", tentry(1, `{"type":"assistant_message","text":"The gate is fixed."}`))
 		tr.AgentID = id
-		if ack := host.call(hostclient.Frame{Type: hostclient.TranscriptFrame, Transcript: &tr}); ack.Error != "" {
+		if ack := host.Call(hostclient.Frame{Type: hostclient.TranscriptFrame, Transcript: &tr}); ack.Error != "" {
 			t.Fatal(ack.Error)
 		}
 	}
@@ -37,10 +37,10 @@ func TestAnArchivedBotAgentsPageStaysReadable(t *testing.T) {
 	}
 	var m bot.Message
 	decodeBotBody(t, call(t, h, http.MethodPost, "/api/bots/alpha-bot/messages", `{"text":"Fix the gate"}`, sameOriginFetch).Body.Bytes(), &m)
-	if _, err := ts.srv.bots.StartTurn(t.Context(), ts.acct.ID, m.TurnID, "host-1", agentA1); err != nil {
+	if _, err := ts.App.Bots().StartTurn(t.Context(), ts.Account.ID, m.TurnID, "host-1", agentA1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ts.srv.bots.Done(t.Context(), ts.acct.ID, "host-1", m.TurnID, "done"); err != nil {
+	if _, err := ts.App.Bots().Done(t.Context(), ts.Account.ID, "host-1", m.TurnID, "done"); err != nil {
 		t.Fatal(err)
 	}
 

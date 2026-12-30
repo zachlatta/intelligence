@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"encoding/json"
@@ -42,7 +42,7 @@ func TestBotProposalsInProposalLifecycle(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	ts := h.(*testServer)
-	acct := ts.acct.ID
+	acct := ts.Account.ID
 	sendReport(t, h, wfReport()) // its agents, one of which files
 	hostKey := keyOf(t, h, "host-1")
 
@@ -176,7 +176,7 @@ func TestAgentTokenCannotApproveEmergencyNoticeGrantProposal(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	ts := h.(*testServer)
-	acct := ts.acct.ID
+	acct := ts.Account.ID
 	sendReport(t, h, wfReport()) // its agents, one of which files
 	hostKey := keyOf(t, h, "host-1")
 

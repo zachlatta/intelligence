@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"bytes"
@@ -21,7 +21,7 @@ func TestAboutYouOverTheAPIAndCLI(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
 	ts := h.(*testServer)
-	acct := ts.acct.ID
+	acct := ts.Account.ID
 	hostKey := keyOf(t, h, "host-1")
 	owner := func(method, path, body string, want int, into any) {
 		t.Helper()
@@ -40,7 +40,7 @@ func TestAboutYouOverTheAPIAndCLI(t *testing.T) {
 		t.Helper()
 		var m bot.Message
 		owner(http.MethodPost, "/api/bots/"+b+"/messages", fmt.Sprintf(`{"text":%q}`, text), http.StatusCreated, &m)
-		if _, err := ts.srv.bots.StartTurn(t.Context(), acct, m.TurnID, "host-1", "agent-"+b); err != nil {
+		if _, err := ts.App.Bots().StartTurn(t.Context(), acct, m.TurnID, "host-1", "agent-"+b); err != nil {
 			t.Fatal(err)
 		}
 		return m.TurnID, m.ID
@@ -49,7 +49,7 @@ func TestAboutYouOverTheAPIAndCLI(t *testing.T) {
 	srv := httptest.NewServer(anon(h))
 	t.Cleanup(srv.Close)
 	dir := t.TempDir()
-	for name, content := range map[string]string{"key": hostKey, "session": ts.cookie.Value} {
+	for name, content := range map[string]string{"key": hostKey, "session": ts.Cookie.Value} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}

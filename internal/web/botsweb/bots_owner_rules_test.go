@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"bytes"
@@ -19,7 +19,7 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	ts := h.(*testServer)
-	acct := ts.acct.ID
+	acct := ts.Account.ID
 	hostKey := keyOf(t, h, "host-1")
 
 	// Anonymous gets 401.
@@ -112,7 +112,7 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 	srv := httptest.NewServer(anon(h))
 	t.Cleanup(srv.Close)
 	dir := t.TempDir()
-	for name, content := range map[string]string{"key": hostKey, "session": ts.cookie.Value, "token": editTok} {
+	for name, content := range map[string]string{"key": hostKey, "session": ts.Cookie.Value, "token": editTok} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -152,7 +152,7 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 	}
 	var m bot.Message
 	decodeBotBody(t, rec.Body.Bytes(), &m)
-	if err := ts.srv.botEngine.Pass(t.Context()); err != nil {
+	if err := ts.App.BotEngine().Pass(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	var raw []byte

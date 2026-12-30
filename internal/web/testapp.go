@@ -62,3 +62,4 @@ func (t *TestApp) Broker() *subbroker.Broker        { return t.app.broker }
 func (t *TestApp) Mail() *email.Service             { return t.app.mail }
 func (t *TestApp) DevboxDetector() *devbox.Detector { return t.app.devboxDet }
 func (t *TestApp) Now() time.Time                   { return t.app.now() }
+func (t *TestApp) BotTurnKey(turn string) string    { return botTurnKey(t.app.embedSignKey, turn) }

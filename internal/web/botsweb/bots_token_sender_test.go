@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"bytes"
@@ -31,7 +31,7 @@ func TestBotMessageFromATurnBringsItsAnswerBack(t *testing.T) {
 			t.Fatalf("switch = %d %s", rec.Code, rec.Body)
 		}
 	}
-	token := botToken(t, h, ts.acct.ID, "input")
+	token := botToken(t, h, ts.Account.ID, "input")
 	sum := sha256.Sum256([]byte(token))
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE agent_approval_tokens SET requested_agent_id = 'agent-old' WHERE token_hash = $1`, hex.EncodeToString(sum[:])); err != nil {
 		t.Fatal(err)
@@ -41,13 +41,13 @@ func TestBotMessageFromATurnBringsItsAnswerBack(t *testing.T) {
 		rec := call(t, h, http.MethodPost, "/api/bots/alpha-bot/messages", `{"text":"`+text+`"}`, sameOriginFetch)
 		var m bot.Message
 		decodeBotBody(t, rec.Body.Bytes(), &m)
-		if _, err := ts.srv.bots.StartTurn(t.Context(), ts.acct.ID, m.TurnID, "host-1", agent); err != nil {
+		if _, err := ts.App.Bots().StartTurn(t.Context(), ts.Account.ID, m.TurnID, "host-1", agent); err != nil {
 			t.Fatal(err)
 		}
 		return m.TurnID
 	}
 	old := ask("Hi", "agent-old")
-	if _, err := ts.srv.bots.Done(t.Context(), ts.acct.ID, "host-1", old, ""); err != nil {
+	if _, err := ts.App.Bots().Done(t.Context(), ts.Account.ID, "host-1", old, ""); err != nil {
 		t.Fatal(err)
 	}
 	turn := ask("Ask Beta", "agent-new")
