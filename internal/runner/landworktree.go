@@ -195,7 +195,8 @@ func landWorktreeOnce(ctx context.Context, env []string, dir, test string, a Lan
 var ErrTestsNotRun = errors.New("the repository's tests have not run on this commit")
 
 // landChecks runs the checks the repository declares on c's commit, checked out in dir. Its public ones
-// run every time, since they read the range that is pushed. Its tests run unless a pass of the same
+// read the range that is pushed, so a land runs them every time; checks before it take a pass of theirs on the same
+// commit and base. Its tests run unless a pass of the same
 // commands is recorded for the same files: a suite that passed before the sign-off, or before a land
 // waited for a review, does not run twice. Only a run of them here that passed writes the record, in
 // dir's own git folder. Each one's pass is kept too (checkPasses), so after one failed only that one runs
@@ -285,19 +286,31 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 			"the repository's normal test command as its AGENTS.md or README names it. Do not push before", ErrTestsNotRun, short(c.Head), GatesFile)
 	}
 	each := checkPasses{file: passed + "-each", at: at}
-	var stand []string
-	if before := each.read(); recorded == "" && len(before) > 0 {
-		tests = slices.DeleteFunc(tests, func(k GateCheck) bool {
-			if !slices.Contains(before, k.Run) {
+	var stand, publicStand []string
+	without := func(checks []GateCheck, passed []string, stand *[]string) []GateCheck {
+		return slices.DeleteFunc(checks, func(k GateCheck) bool {
+			if !slices.Contains(passed, k.Run) {
 				return false
 			}
-			stand = append(stand, k.Run)
+			*stand = append(*stand, k.Run)
 			return true
 		})
 	}
-	if len(stand) > 0 {
-		recorded = "a recorded pass, not run again: " + strings.Join(stand, ", ") + " passed"
-		_, _ = fmt.Fprintf(progress, "Passed on these files before, not run again: %s\n", strings.Join(stand, ", "))
+	ranged := checkPasses{file: passed + "-range", at: "range " + c.Base + ".." + c.Head + "\n"}
+	if c.Approved == "" {
+		public = without(public, ranged.read(), &publicStand)
+	}
+	if recorded == "" {
+		tests = without(tests, each.read(), &stand)
+	}
+	if all := append(slices.Clone(publicStand), stand...); len(all) > 0 {
+		names := strings.Join(all, ", ")
+		if recorded == "" {
+			recorded = "a recorded pass, not run again: " + names + " passed"
+		} else {
+			recorded += ", as did " + names
+		}
+		_, _ = fmt.Fprintf(progress, "Passed on these files before, not run again: %s\n", names)
 	}
 	checks := append(slices.Clone(public), tests...)
 	if len(checks) == 0 {
@@ -332,6 +345,16 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 	changed := now != c.Head || st != ""
 	if ok && changed {
 		return fmt.Errorf("%w: the checkout changed while they ran on %s, so their pass is not recorded. It is at %s now\n%s", ErrTestsNotRun, short(c.Head), short(now), lastLines(st, 20))
+	}
+	if !changed {
+		for _, o := range out {
+			if o.Result == GatePass && slices.ContainsFunc(public, func(k GateCheck) bool { return k.Name == o.Name && k.Run == o.Run }) {
+				publicStand = append(publicStand, o.Run)
+			}
+		}
+		if err := ranged.write(publicStand); err != nil {
+			return err
+		}
 	}
 	if !changed && len(tests) > 0 {
 		for _, o := range out {

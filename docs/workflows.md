@@ -3333,7 +3333,8 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   to record it. When the last review calls for the full suite after `main` moved, run
   `intelligence workflow checks --test 'make test'`. An explicit command runs alongside the
   declared checks unless an identical required command already covers it. The recorded pass
-  covers both, so a later land on the same tree reruns only the public check.
+  covers both, so a later land on the same tree reruns only the public check. `workflow checks` itself, run
+  again on the same commit and base, takes the public check's pass too; a land never does.
 - **Run the checks before the sign-off with `intelligence workflow checks`**, in the worktree with
   everything committed, in place of the suite by hand. It is `land`'s own code and record: a pass is
   kept in the checkout's git folder, so a suite that passed does not run again at the land while the

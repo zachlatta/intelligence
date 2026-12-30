@@ -239,7 +239,7 @@ test "$1" != test || test -z "$FAIL_SUITE"
 	if err != nil || !land.Tested {
 		t.Fatalf("land: %+v %v", land, err)
 	}
-	want := "preflight\nlint-go\ntest\npreflight\npreflight\ntest\npreflight\npreflight\n" // lint passed once on these files
+	want := "preflight\nlint-go\ntest\ntest\npreflight\n" // each passed once on this commit and base; the land reads its range again
 	if got, err := os.ReadFile(log); err != nil || string(got) != want {
 		t.Fatalf("ran %q, want %q (%v)", got, want, err)
 	}
