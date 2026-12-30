@@ -53,6 +53,7 @@ type Daemon struct {
 	created            map[string]map[string]any // what each creation idempotency key made
 	createdRequest     map[string]string         // each creation key's request, to refuse a different one
 	refuseCreateAgent  func(msg map[string]any) string
+	importAgent        importAnswer         // OnImport
 	loseCreateReply    *string              // LoseCreateReply
 	ignoreLabelFilter  bool                 // IgnoreLabelFilter
 	onAgentPage        func(map[string]any) // OnAgentPage
@@ -77,6 +78,8 @@ type Daemon struct {
 	timelineSubs map[string]timelineSub
 }
 
+type importAnswer = func(msg map[string]any) (agent map[string]any, timeline []map[string]any, refusal string)
+
 type timelineSub struct {
 	conn   *websocket.Conn
 	agents map[string]bool
@@ -87,6 +90,15 @@ type timelineSub struct {
 func (f *Daemon) RefuseCreateAgent(fn func(msg map[string]any) string) {
 	f.mu.Lock()
 	f.refuseCreateAgent = fn
+	f.mu.Unlock()
+}
+
+// OnImport answers import_agent_request with what fn makes of it: changes to the imported agent's snapshot, the
+// timeline it has from its session, and a refusal ("" for none). Without fn an import is an agent with no history, as
+// Claude's of a session it does not have is.
+func (f *Daemon) OnImport(fn importAnswer) {
+	f.mu.Lock()
+	f.importAgent = fn
 	f.mu.Unlock()
 }
 
@@ -669,6 +681,46 @@ func (f *Daemon) change(c *websocket.Conn, id string, msg map[string]any) bool {
 			return true
 		}
 		f.write(c, session("agent.create.response", map[string]any{"requestId": id, "agent": a, "error": nil}))
+	case "import_agent_request":
+		provider, handle := str("providerId"), str("providerHandleId")
+		if provider == "antigravity" && !strings.HasPrefix(handle, "plugin:") {
+			f.write(c, session("status", map[string]any{"requestId": id, "status": "agent_create_failed", "error": "Invalid plugin provider persistence handle"}))
+			return true
+		}
+		var patch map[string]any
+		var entries []map[string]any
+		if fn := f.importAgent; fn != nil {
+			var refusal string
+			if patch, entries, refusal = fn(msg); refusal != "" {
+				f.write(c, session("status", map[string]any{"requestId": id, "status": "agent_create_failed", "error": refusal}))
+				return true
+			}
+		}
+		f.nextID++
+		a := Agent(fmt.Sprintf("agent-%d", f.nextID), str("workspaceId"), "idle")
+		a["cwd"], a["provider"], a["labels"], a["currentModeId"] = str("cwd"), provider, msg["labels"], "default"
+		a["persistence"] = map[string]any{"sessionId": handle}
+		maps.Copy(a, patch)
+		f.agents = append(f.agents, a)
+		if f.timelines == nil {
+			f.timelines = map[string]timeline{}
+		}
+		f.timelines[fmt.Sprint(a["id"])] = timeline{"e-" + fmt.Sprint(a["id"]), entries} // as writeLocked's
+		f.pushLocked("agent_update", map[string]any{"kind": "upsert", "agent": a, "project": map[string]any{}})
+		f.write(c, session("status", map[string]any{"requestId": id, "status": "agent_resumed", "agentId": a["id"], "timelineSize": len(entries), "agent": a}))
+	case "set_agent_model_request", "set_agent_thinking_request", "set_agent_mode_request":
+		i := f.find(f.agents, str("agentId"))
+		if i < 0 {
+			f.write(c, session("rpc_error", map[string]any{"requestId": id, "error": "Request failed: Agent not found", "code": "handler_error"}))
+			return true
+		}
+		typ := str("type")
+		for from, to := range map[string]string{"modelId": "model", "thinkingOptionId": "thinkingOptionId", "modeId": "currentModeId"} {
+			if v := str(from); v != "" {
+				f.agents[i][to] = v
+			}
+		}
+		f.write(c, session(strings.TrimSuffix(typ, "request")+"response", map[string]any{"requestId": id, "agentId": str("agentId"), "accepted": true, "error": nil}))
 	case "archive_workspace_request":
 		ws := str("workspaceId")
 		i := f.find(f.workspaces, ws)

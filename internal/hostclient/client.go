@@ -251,7 +251,7 @@ func (b *Client) report(ctx context.Context, reported ...*latest) {
 			}
 		}
 		sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := b.Link.Report(sendCtx, Report{Name: b.Name, Version: b.Version, Paseo: snap, CollectedAt: time.Now(), StartRetryKeys: true, ScopedRemove: true, BotLanes: true, BotKeepFiles: true, RunHandovers: b.Watcher.Handovers != nil, Identity: idPtr})
+		err := b.Link.Report(sendCtx, Report{Name: b.Name, Version: b.Version, Paseo: snap, CollectedAt: time.Now(), StartRetryKeys: true, ScopedRemove: true, BotLanes: true, BotKeepFiles: true, BotSessions: b.Watcher.botSessions() != nil, RunHandovers: b.Watcher.Handovers != nil, Identity: idPtr})
 		cancel()
 		if err != nil {
 			if msg := err.Error(); msg != lastErr && ctx.Err() == nil {

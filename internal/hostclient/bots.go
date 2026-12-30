@@ -131,6 +131,9 @@ type BotWorkspaceCollectArgs struct {
 	Container bool `json:"container,omitempty"`
 	// Discard (with Container): the turn was canceled: remove its container without reading it.
 	Discard bool `json:"discard,omitempty"`
+	// KeepSession (with Container): what the turn's session is kept as (bot_sessions.go). A host that does not report
+	// BotSessions refuses it, so the server never sends it one.
+	KeepSession *BotSessionKeep `json:"keepSession,omitempty"`
 }
 
 // BotGateRunArgs run Command with sh -c in the bot's directory.
@@ -349,6 +352,11 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		if a.Container != nil && (a.Container.Image == "" || a.ReuseAgentID != "") {
 			return nil, errors.New("bot_turn_start: a container turn needs its image, and starts a fresh agent")
 		}
+		if a.Container != nil {
+			if err := a.Container.Session.check(a); err != nil {
+				return nil, err
+			}
+		}
 		if len(a.Files) > BotMaxFiles {
 			return nil, fmt.Errorf("bot_turn_start: at most %d files", BotMaxFiles)
 		}
@@ -385,12 +393,19 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		if a.Discard && !a.Container {
 			return nil, errors.New("bot_workspace_collect discards only a container turn's container")
 		}
+		if a.KeepSession != nil {
+			if err := a.session().Validate(); err != nil || !a.Container {
+				return nil, errors.Join(errors.New("bot_workspace_collect keeps only a container turn's session, by its ids"), err)
+			}
+		}
 		for p := range a.Base {
 			if err := BotFilePath(p); err != nil {
 				return nil, fmt.Errorf("bot_workspace_collect: %w", err)
 			}
 		}
 		return a, nil
+	case BotSessionDropKind:
+		return parseBotSessionDrop(decode)
 	case BotGateRunKind:
 		var a BotGateRunArgs
 		if err := decode(&a); err != nil {
@@ -402,8 +417,8 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		if strings.TrimSpace(a.Command) == "" || len(a.Command) > 4096 || strings.ContainsRune(a.Command, 0) {
 			return nil, errors.New("bot_gate_run needs a command of at most 4096 bytes")
 		}
-		if a.Container != nil && (a.Container.Image == "" || a.LaneID != "") {
-			return nil, errors.New("bot_gate_run: a container's gate needs its image, and has no lane's folder")
+		if a.Container != nil && (a.Container.Image == "" || a.LaneID != "" || a.Container.Session != nil) {
+			return nil, errors.New("bot_gate_run: a container's gate needs its image, and has no lane's folder or session")
 		}
 		if len(a.Files) > BotMaxFiles || len(a.Files) > 0 && a.LaneID == "" && a.Container == nil {
 			return nil, fmt.Errorf("bot_gate_run: at most %d files, and only for a lane's folder", BotMaxFiles)
@@ -419,7 +434,7 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 }
 
 func isBotKind(kind string) bool {
-	return kind == BotTurnStartKind || kind == BotWorkspaceCollectKind || kind == BotGateRunKind
+	return kind == BotTurnStartKind || kind == BotWorkspaceCollectKind || kind == BotGateRunKind || kind == BotSessionDropKind
 }
 
 // botsDir is where bots' directories are: BotsDir, else ~/.local/share/intelligence/bots.
@@ -469,6 +484,8 @@ func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (Comm
 		}
 		r, err := collectBotWorkspace(dir, a.Base)
 		return CommandResult{BotFiles: &r}, err
+	case BotSessionDropArgs:
+		return w.dropBotSession(a)
 	case BotTurnStartArgs:
 		defer w.noteBotStart(a.ReuseAgentID)()
 		start := w.startBotTurn
@@ -539,13 +556,13 @@ func (w *Watcher) botTurnEnv(a BotTurnStartArgs, lane botLane, dir string) map[s
 }
 
 // botAgentEnv is what the agent of a's turn is told of its bot, in a container too, and for Claude
-// how long to keep its prompt cache: a warm session goes on after the turn, while an isolated one,
-// and any in a container (each turn has its own), ends with it.
+// how long to keep its prompt cache: a warm session goes on after the turn, while an isolated one ends with it, as does
+// one in a container that is not to be kept.
 func botAgentEnv(a BotTurnStartArgs, dir string) map[string]string {
 	env := map[string]string{botIDEnv: a.BotID, botTurnIDEnv: a.TurnID, botDirEnv: dir}
 	if a.Provider == "claude" {
 		ttl := promptcache.Long
-		if a.IsolatedSession || a.Container != nil {
+		if a.IsolatedSession || a.Container != nil && a.Container.Session == nil {
 			ttl = promptcache.Short
 		}
 		maps.Copy(env, promptcache.Env(ttl))

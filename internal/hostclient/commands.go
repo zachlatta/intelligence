@@ -269,6 +269,7 @@ type CommandResult struct {
 	NotStarted           bool                `json:"notStarted,omitempty"`      // bot_turn_start failed, and certainly no agent got the turn
 	BotStart             *BotStartTimes      `json:"botStart,omitempty"`        // bot_turn_start: how long each step took (botstarttimes.go)
 	BotFiles             *BotFilesResult     `json:"botFiles,omitempty"`        // bot_workspace_collect: what changed (bots.go)
+	BotSession           *BotSessionKept     `json:"botSession,omitempty"`      // bot_workspace_collect: whether the turn's session is kept (bot_sessions.go)
 	Gate                 *BotGateResult      `json:"gate,omitempty"`            // bot_gate_run: the gate's verdict (bots.go)
 	StopRun              *StopRunResult      `json:"stopRun,omitempty"`         // stop_run_agents: what it stopped and left alone
 	FixedAction          *FixedActionResult  `json:"fixedAction,omitempty"`     // fixed_action: what its phase found (fixed_action.go)
@@ -502,7 +503,7 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind, RunContainerLandKind,
 		RunContainerVerifyKind, RunContainerTrainKind:
 		return parseRunContainer(kind, decode) // run_containers.go
-	case BotTurnStartKind, BotWorkspaceCollectKind, BotGateRunKind:
+	case BotTurnStartKind, BotWorkspaceCollectKind, BotGateRunKind, BotSessionDropKind:
 		return parseBot(kind, decode) // bots.go
 	case MergeQueuePlanKind:
 		if len(args) > MaxPlanBytes {

@@ -239,6 +239,8 @@ type state struct {
 	BotID string `json:"bot_id,omitempty"`
 	// Gate: it is a container bot's routine gate (bot_gate.go), RunID its command's.
 	Gate bool `json:"-"`
+	// KeepSession is the session the container's removal keeps for the bot's next turn (bot_sessions.go).
+	KeepSession *BotSession `json:"keep_session,omitempty"`
 	// Failed marks the record a failed start leaves (its container, network and credential gone,
 	// a checkout it found kept): no command but the run's removal acts on it.
 	Failed bool `json:"failed,omitempty"`
@@ -331,13 +333,17 @@ type Manager struct {
 	images sync.Mutex
 	// saved are the host's saved copies; nil when they are off.
 	saved *savedCopies
+	// sessions are the bots' kept sessions; sessionsLost says, by turn, why one was not kept (bot_sessions.go).
+	sessions     *botSessions
+	sessionsLost map[string]string
 	// setupWaits holds at most one waiter per account and repository under mu.
 	setupWaits map[copyID][]*run
 	setupDone  sync.WaitGroup
 	// bg is what the manager does beside its commands, until Close.
 	bg       context.Context
 	bgCancel context.CancelFunc
-	bgDone   sync.WaitGroup
+	bgDone   sync.WaitGroup // of what ends by itself
+	sweeping sync.WaitGroup // the bots' kept sessions, until Close
 }
 
 // NewManager refuses a cfg without the network fence: a run container never starts unfenced.
@@ -385,6 +391,7 @@ func NewManager(cfg HostConfig) (*Manager, error) {
 	}
 	m := &Manager{cfg: cfg, api: api{server: cfg.Server, key: cfg.Key, client: cfg.Client}, runs: map[string]*run{}, started: map[string]int{}}
 	m.bg, m.bgCancel = context.WithCancel(context.Background())
+	m.sessions = &botSessions{dir: filepath.Join(cfg.StateDir, botSessionsDirName), now: m.now, logf: cfg.Logf}
 	if cfg.SavedCopies {
 		m.saved = newSavedCopies(cfg.StateDir, m.now, cfg.Logf)
 	}
@@ -1733,6 +1740,7 @@ func (m *Manager) teardownWithStatus(ctx context.Context, r *run, reason string,
 	if how != failedStart {
 		if stopped {
 			m.collectTranscripts(r)
+			m.keepBotSession(r)
 		}
 		m.saveReceipts(r)
 	}
@@ -2048,6 +2056,7 @@ func (m *Manager) syncAgentSessions(ctx context.Context, r *run, list []paseo.Ag
 func (m *Manager) Resume(ctx context.Context) error {
 	pruneRemoveReceipts(m.removeReceiptsDir(), m.now().UTC(), m.removeReceiptTTL(), maxRemoveReceipts, "")
 	pruneRecoveredDirs(m.recoveredRootDir(), m.now().UTC(), m.recoveredTTL(), maxRecoveredDirs, "")
+	m.sweepBotSessions()
 	m.pruneServiceImages(ctx)
 	m.resumeSetupBuild(ctx)
 	if m.saved != nil {
@@ -2064,7 +2073,7 @@ func (m *Manager) Resume(ctx context.Context) error {
 	}
 	var errs []error
 	for _, e := range entries {
-		if e.Name() == removeReceiptsDirName || e.Name() == recoveredDirName || e.Name() == savedCopiesDirName || e.Name() == setupBuildDirName {
+		if e.Name() == removeReceiptsDirName || e.Name() == recoveredDirName || e.Name() == savedCopiesDirName || e.Name() == setupBuildDirName || e.Name() == botSessionsDirName {
 			continue
 		}
 		if id := leftBotGate(filepath.Join(m.cfg.StateDir, e.Name())); id != "" { // the last host client died with it
@@ -2210,6 +2219,7 @@ func (m *Manager) Close() {
 	m.bgCancel()
 	m.mu.Unlock()
 	m.bgDone.Wait()
+	m.sweeping.Wait()
 	m.setupDone.Wait()
 }
 
@@ -2283,6 +2293,20 @@ type BotTurnFinish struct {
 	// long as it began each turn after them by itself. A host whose client is older sends none.
 	Earlier []EarlierAnswer `json:"earlier,omitempty"`
 	Error   string          `json:"error,omitempty"`
+	// Session is what the lane's next turn may go on with, for a turn whose start asked (hostclient.BotContainerSession).
+	Session *BotTurnSession `json:"session,omitempty"`
+}
+
+// BotTurnSession is what the lane's next turn may go on with, and what went wrong with the one this turn was to.
+type BotTurnSession struct {
+	ID string `json:"id,omitempty"` // the provider's own; empty when the turn failed or the host does not know it
+	// The tokens in its context, and the most its model takes: 0 when the provider did not say.
+	ContextTokens int64 `json:"contextTokens,omitempty"`
+	ContextWindow int64 `json:"contextWindow,omitempty"`
+	// ResumeFailed is why the session the turn began to go on with could not, and AgentID the new agent that then did the
+	// whole turn.
+	ResumeFailed string `json:"resumeFailed,omitempty"`
+	AgentID      string `json:"agentId,omitempty"`
 }
 
 // EarlierAnswer is the last text of one of the agent's own turns; the first RepliesBefore of the ReplyIDs come before it.
@@ -2292,9 +2316,9 @@ type EarlierAnswer struct {
 }
 
 // FinishBotTurn tells the server a container bot's turn's agent finished with finish (its last
-// message and where its replies stand, or Error), with the turn's run credential. A server older than
-// Earlier, or than ReplyIDs and RepliesBefore, refuses them with a 400, so finish is then sent once more without
-// Earlier, and once more without all three.
+// message and where its replies stand, or Error), with the turn's run credential. A server older than Session,
+// Earlier, or ReplyIDs and RepliesBefore, refuses them with a 400, so finish is then sent once more without
+// Session, once more without Earlier too, and once more without all of them.
 func (m *Manager) FinishBotTurn(ctx context.Context, turnID string, finish BotTurnFinish) error {
 	r := m.get(turnID)
 	if r == nil || r.st.BotID == "" {
@@ -2308,6 +2332,11 @@ func (m *Manager) FinishBotTurn(ctx context.Context, turnID string, finish BotTu
 		return errors.As(err, &ae) && ae.Status == http.StatusBadRequest
 	}
 	err := post()
+	if refused(err) && finish.Session != nil {
+		m.cfg.Logf("runner: bot turn %s: finishing it again without its session: %v", turnID, err)
+		finish.Session = nil
+		err = post()
+	}
 	if refused(err) && len(finish.Earlier) > 0 {
 		m.cfg.Logf("runner: bot turn %s: finishing it again without its earlier answers: %v", turnID, err)
 		finish.Earlier = nil

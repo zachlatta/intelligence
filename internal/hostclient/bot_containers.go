@@ -36,6 +36,8 @@ type BotContainerSpec struct {
 	Generation int `json:"generation,omitempty"`
 	// ClaudeModels are RunContainerCreateArgs.ClaudeModels, for the turn's container.
 	ClaudeModels []Model `json:"claudeModels,omitempty"`
+	// Session is the turn's part in its lane's session (bot_sessions.go); nil: none, as for an isolated turn.
+	Session *BotContainerSession `json:"session,omitempty"`
 }
 
 // BotContainerFinish aliases runner.BotTurnFinish for callers in hostclient, bot, and web.
@@ -84,7 +86,7 @@ func (w *Watcher) runBotContainerGate(ctx context.Context, id string, a BotGateR
 }
 
 // botContainerPoll is how often the host looks at a container bot turn's agent by default.
-const botContainerPoll = 5 * time.Second
+const botContainerPoll = time.Second
 
 // botContainerWatch bounds how long the host watches one turn (the server's turn timeout is 2h).
 const botContainerWatch = 3 * time.Hour
@@ -112,7 +114,7 @@ func (w *Watcher) startBotContainerTurn(ctx context.Context, cmd Command, a BotT
 	if _, err := rc.Create(ctx, spec); err != nil {
 		return CommandResult{}, fmt.Errorf("the bot turn's container: %w", err)
 	}
-	res, err := w.startInBotContainer(ctx, cmd, a, rc, bc)
+	res, session, err := w.startInBotContainer(ctx, cmd, a, rc, bc)
 	if err != nil {
 		// No agent: the container goes now rather than at the turn's settling.
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
@@ -122,39 +124,39 @@ func (w *Watcher) startBotContainerTurn(ctx context.Context, cmd Command, a BotT
 		}
 		return res, err
 	}
-	go w.watchBotContainerTurn(a.TurnID, res.AgentID, rc, bc)
+	go w.watchBotContainerTurn(a.TurnID, res.AgentID, session, rc, bc)
 	return res, nil
 }
 
-func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTurnStartArgs, rc RunContainers, bc BotContainers) (CommandResult, error) {
+func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTurnStartArgs, rc RunContainers, bc BotContainers) (CommandResult, *botSessionWatch, error) {
 	dir, err := bc.BotDir(a.TurnID)
 	if err != nil {
-		return CommandResult{}, err
+		return CommandResult{}, nil, err
 	}
 	if err := materializeBotFiles(dir, a.Files, a.KeepFiles); err != nil {
-		return CommandResult{}, err
+		return CommandResult{}, nil, err
 	}
 	if main, err := w.existingBotDir(botLane{bot: a.BotID}); err != nil {
-		return CommandResult{}, err
+		return CommandResult{}, nil, err
 	} else if main != "" {
 		if err := layUnsaved(main, dir); err != nil {
-			return CommandResult{}, err
+			return CommandResult{}, nil, err
 		}
 	}
 	if err := materializeImages(dir, a.Attachments); err != nil {
-		return CommandResult{}, err
+		return CommandResult{}, nil, err
 	}
 	if err := writeBotFile(dir, botTurnFile, a.TurnID+"\n"); err != nil {
-		return CommandResult{}, err
+		return CommandResult{}, nil, err
 	}
 	c, err := rc.Paseo(ctx, a.TurnID)
 	if err != nil {
-		return CommandResult{}, fmt.Errorf("the bot turn's Paseo daemon: %w", err)
+		return CommandResult{}, nil, fmt.Errorf("the bot turn's Paseo daemon: %w", err)
 	}
 	key := cmp.Or(cmd.IdempotencyKey, cmd.ID)
 	ws, err := c.CreateWorkspace(ctx, paseo.CreateWorkspace{Cwd: runner.BotWorkDir, Title: a.Title, IdempotencyKey: key + ":workspace"})
 	if err != nil {
-		return CommandResult{}, fmt.Errorf("bot workspace: %w", err)
+		return CommandResult{}, nil, fmt.Errorf("bot workspace: %w", err)
 	}
 	labels := map[string]string{botLabel: a.BotID, botTurnLabel: a.TurnID}
 	maps.Copy(labels, a.Labels)
@@ -162,17 +164,31 @@ func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTur
 	env := botAgentEnv(a, runner.BotWorkDir)
 	ag := CreateAgentArgs{WorkspaceID: ws.ID, Cwd: runner.BotWorkDir, Provider: a.Provider, Model: a.Model, Thinking: a.Thinking, Mode: a.Mode,
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
-	res, err := createBotAgent(ctx, c, nil, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
-	res.WorkspaceID = cmp.Or(res.WorkspaceID, ws.ID)
-	if err != nil {
-		return res, fmt.Errorf("bot agent: %w", err)
+	create := func(ctx context.Context, c *paseo.Client) (CommandResult, error) {
+		res, err := createBotAgent(ctx, c, nil, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
+		res.WorkspaceID = cmp.Or(res.WorkspaceID, ws.ID)
+		if err != nil {
+			return res, fmt.Errorf("bot agent: %w", err)
+		}
+		return res, nil
 	}
-	return res, nil
+	res, from, why, err := w.resumeBotSession(ctx, c, cmd, a, ws.ID)
+	if err == nil && !res.Reused {
+		res, err = create(ctx, c)
+		res.ReuseSkipReason = why
+	}
+	if a.Container.Session == nil {
+		return res, nil, err
+	}
+	return res, &botSessionWatch{from: from, anew: func(ctx context.Context, c *paseo.Client) (string, error) {
+		res, err := create(ctx, c)
+		return res.AgentID, err
+	}}, err
 }
 
-// watchBotContainerTurn waits for the turn's agent to settle (idle twice in a row after it ran),
-// then reports its last answer; an agent that errors or closes fails the turn.
-func (w *Watcher) watchBotContainerTurn(turnID, agentID string, rc RunContainers, bc BotContainers) {
+// watchBotContainerTurn waits for the turn's agent to settle (idle twice in a row after it did something),
+// then reports its last answer; an agent that errors or closes fails the turn. session: bot_sessions.go.
+func (w *Watcher) watchBotContainerTurn(turnID, agentID string, session *botSessionWatch, rc RunContainers, bc BotContainers) {
 	ctx, cancel := context.WithTimeout(context.Background(), botContainerWatch)
 	defer cancel()
 	idle := 0
@@ -195,17 +211,37 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, rc RunContainers
 		if err != nil || ag == nil {
 			continue
 		}
+		// anew has a new agent take the turn, if agentID could do nothing in it for its session's sake.
+		anew := func(tl paseo.Timeline, errored, asked bool) (tookOver, over bool) {
+			if !goesNoFurther(tl, errored, asked) {
+				return false, false
+			}
+			id, tookOver, err := session.startAnew(ctx, c, turnID, agentID)
+			if err != nil {
+				w.finishBotContainerTurn(ctx, bc, turnID, session.finish(BotContainerFinish{Error: "its session did not go on, and no new agent started: " + err.Error()}, nil))
+				return true, true
+			}
+			if tookOver {
+				agentID, idle = id, 0
+			}
+			return tookOver, false
+		}
 		switch ag.Status {
 		case "error":
 			var finish BotContainerFinish
-			if tl, terr := c.Timeline(ctx, agentID, nil); terr == nil {
+			if tl, asked, terr := session.timeline(ctx, c, agentID); terr == nil {
+				if tookOver, over := anew(tl, true, asked); over {
+					return
+				} else if tookOver {
+					continue
+				}
 				finish = SummarizeBotTurn(tl.Entries, turnID)
 			}
 			finish.Error = BotAgentErrored
-			w.finishBotContainerTurn(ctx, bc, turnID, finish)
+			w.finishBotContainerTurn(ctx, bc, turnID, session.finish(finish, ag))
 			return
 		case "closed":
-			w.finishBotContainerTurn(ctx, bc, turnID, BotContainerFinish{Error: "its agent " + ag.Status})
+			w.finishBotContainerTurn(ctx, bc, turnID, session.finish(BotContainerFinish{Error: "its agent " + ag.Status}, ag))
 			return
 		case "idle":
 			idle++
@@ -215,11 +251,20 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, rc RunContainers
 		if idle < 2 {
 			continue
 		}
-		tl, err := c.Timeline(ctx, agentID, nil)
-		if err != nil {
+		tl, asked, err := session.timeline(ctx, c, agentID)
+		if err != nil || !asked && idle < messageWait || !begun(tl) && idle < beginWait {
 			continue
 		}
-		w.finishBotContainerTurn(ctx, bc, turnID, SummarizeBotTurn(tl.Entries, turnID))
+		if tookOver, over := anew(tl, false, asked); over {
+			return
+		} else if tookOver {
+			continue
+		}
+		if !asked {
+			w.finishBotContainerTurn(ctx, bc, turnID, session.finish(BotContainerFinish{Error: "its agent never took the turn's message"}, ag))
+			return
+		}
+		w.finishBotContainerTurn(ctx, bc, turnID, session.finish(SummarizeBotTurn(tl.Entries, turnID), ag))
 		return
 	}
 }
@@ -253,10 +298,11 @@ func (w *Watcher) collectBotContainer(ctx context.Context, a BotWorkspaceCollect
 	} else if !errors.Is(derr, runner.ErrNoRun) {
 		return CommandResult{}, derr
 	}
+	w.keepSession(a)
 	if _, err := rc.Remove(ctx, a.TurnID, false); err != nil {
 		return CommandResult{BotFiles: &out}, fmt.Errorf("removing the bot turn's container: %w", err)
 	}
-	return CommandResult{BotFiles: &out}, nil
+	return CommandResult{BotFiles: &out, BotSession: w.keptSession(a)}, nil
 }
 
 // A host's runner runs container bots.

@@ -89,7 +89,7 @@ func TestContainerGateThatDoesNotRunIsAFailedCommand(t *testing.T) {
 	if res, err = (&Watcher{BotsDir: t.TempDir()}).Execute(t.Context(), cmd); err == nil || !strings.Contains(err.Error(), "HOST_RUNNER") || res.Gate != nil {
 		t.Fatalf("with no runner: %+v %v", res, err)
 	}
-	for _, bad := range []string{`"container":{}`, `"container":{"image":"x"},"laneId":"` + testLane + `"`} {
+	for _, bad := range []string{`"container":{}`, `"container":{"image":"x"},"laneId":"` + testLane + `"`, `"container":{"image":"x","session":{"laneId":"` + testLane + `"}}`} {
 		if _, err := ParseCommand(BotGateRunKind, json.RawMessage(`{"botId":"`+testBotID+`","command":"true",`+bad+`}`)); err == nil {
 			t.Errorf("took %s", bad)
 		}

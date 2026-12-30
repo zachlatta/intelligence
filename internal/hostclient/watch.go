@@ -52,7 +52,7 @@ type Watcher struct {
 	// RunContainers, when set (HOST_RUNNER=on), runs the V2 run_container_* commands on this
 	// host. Nil: the host refuses them.
 	RunContainers RunContainers
-	// BotContainerPoll is how often the host looks at a container bot turn's agent (0: 5s).
+	// BotContainerPoll is how often the host looks at a container bot turn's agent (0: 1s).
 	BotContainerPoll time.Duration
 	// DiagnoseProvider, when set, runs a provider diagnostic when a provider is in error state;
 	// nil runs `paseo provider diagnostic <provider>`.
