@@ -1,21 +1,14 @@
 package web
 
 import (
-	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
-	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/web/webtest"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // pageRoutes are the patterns that mux serves through app.page, read from this package's source: the ones
@@ -108,70 +101,6 @@ func TestPagesAreFramedOnlyByThisSite(t *testing.T) {
 	}
 }
 
-// sitePages is what there is of each kind of page, with the addresses that name it.
-type sitePages struct {
-	pages                             map[string]string // by the route's pattern: a new page needs an address here
-	workflow, run, proposal, schedule string
-}
-
-// seedSitePages makes something of every kind there is a page of.
-func seedSitePages(t *testing.T, h http.Handler) sitePages {
-	t.Helper()
-	sendReport(t, h, wfReport())
-	seedBotPages(t, h)
-	wf := createWorkflow(t, h, workflow.Starting)
-	run := startRun(t, h, wf, "Ship the thing")
-	proposal := proposalForQuestion(t, h)
-	_, _, schedule := createSchedule(t, h, sameOriginFetch, `{"workflowId":"`+wf+`","name":"Watch","input":"Watch.","every":"1h"}`)
-	topic := ownerPosts(t, h, "/api/comms/topics", `{"channel":"general","topic":"Feed","text":"Look"}`).Topic.ID
-	sendSchedules(t, h, sampleSchedules)
-	sendBatch(t, h, batch(true, "ep1", tentry(1, `{"type":"user_message","text":"go"}`)))
-
-	pages := map[string]string{
-		"/agent-tokens":                "/agent-tokens",
-		"/settings":                    "/settings",
-		"/queue":                       "/queue",
-		"/queue/releases":              "/queue/releases",
-		"/settings/pdw":                "/settings/pdw",
-		"/proxy-secrets":               "/proxy-secrets",
-		"/whats-new":                   "/whats-new",
-		"/audit":                       "/audit",
-		"/account":                     "/account",
-		"/hosts":                       "/hosts",
-		"/hosts/{host}/workspaces/new": "/hosts/host-1/workspaces/new",
-		"/hosts/{host}/workspaces/{ws}/agents/new":   newAgentPath,
-		"/hosts/{host}/agents/{agent}":               "/hosts/host-1/agents/" + agentA1,
-		"/hosts/{host}/agents/{agent}/entries/{seq}": "/hosts/host-1/agents/" + agentA1 + "/entries/1",
-		"/hosts/{host}/schedules/new":                "/hosts/host-1/schedules/new",
-		"/hosts/{host}/schedules/{id}":               "/hosts/host-1/schedules/sch-nightly",
-		"/schedules":                                 "/schedules",
-		"/schedules/new":                             "/schedules/new",
-		"/schedules/{id}":                            "/schedules/" + schedule,
-		"/workflow-proposals":                        "/workflow-proposals",
-		"/workflow-proposals/{id}":                   "/workflow-proposals/" + proposal,
-		"/workflows":                                 "/workflows",
-		"/workflows/email":                           "/workflows/email",
-		"/workflows/voice-memos":                     "/workflows/voice-memos",
-		"/workflows/{id}":                            "/workflows/" + wf,
-		"/workflows/{id}/versions/{version}":         "/workflows/" + wf + "/versions/1",
-		"/workflow-runs/{id}":                        "/workflow-runs/" + run,
-		"/credentials":                               "/credentials",
-		"/ssh-targets":                               "/ssh-targets",
-		"/ended-runs/{day}":                          "/ended-runs/2026-12-25",
-		"/usage":                                     "/usage",
-		"/resources":                                 "/resources",
-		"/bots":                                      "/bots",
-		"/bots/{slug}":                               "/bots/chief",
-		"/bots/{slug}/pages/{name}":                  "/bots/chief/pages/weekly-plan",
-		"/bots/channels":                             "/bots/channels",
-		"/bots/channels/{channel}":                   "/bots/channels/general",
-		"/bots/{slug}/{channel}/{topic}":             "/bots/channels/general/" + topic,
-		"/bots-next":                                 "/bots-next", // goes to /bots
-		"/bots-next/{rest...}":                       "/bots-next/chief",
-	}
-	return sitePages{pages, wf, run, proposal, schedule}
-}
-
 func testPagePolicies(t *testing.T, pdw string) {
 	h, _ := dbServerWithPublicURL(t, "https://intelligence.example.com", func(c *Config) { c.PDWReviewOrigin, c.PDWAccount = pdw, "someone" })
 	strict := strictPolicy(Config{PDWReviewOrigin: pdw})
@@ -181,8 +110,8 @@ func testPagePolicies(t *testing.T, pdw string) {
 		}
 		return strings.Replace(strict, "frame-ancestors 'self'", "frame-ancestors "+who, 1)
 	}
-	site := seedSitePages(t, h)
-	pages, run, proposal, schedule := site.pages, site.run, site.proposal, site.schedule
+	site := webtest.SeedSitePages(t, h)
+	pages, run, proposal, schedule := site.Pages, site.Run, site.Proposal, site.Schedule
 
 	framing := func(t *testing.T, header http.Header, csp, xfo string) {
 		t.Helper()
@@ -289,53 +218,5 @@ func testPagePolicies(t *testing.T, pdw string) {
 		if got := get(t, h, path, nil).Header().Get("Content-Security-Policy"); !strings.HasPrefix(got, "sandbox allow-scripts allow-forms; default-src 'none'; ") || !strings.Contains(got, "connect-src 'none'") {
 			t.Errorf("%s: Content-Security-Policy = %q", path, got)
 		}
-	}
-}
-
-// Every page works with the strict policy that PDW's review app brings: in Chromium nothing it does is stopped, and a
-// script or handler put into it by someone does not run. Without the policy both do
-// (testdata/strict_pages_browser.py). Skipped without uv or Chromium.
-func TestStrictPagesBrowser(t *testing.T) {
-	t.Parallel()
-	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
-	if skipped, reason, err := runner.Check(t.Context()); err != nil {
-		t.Fatal(err)
-	} else if skipped {
-		t.Skip(reason)
-	}
-	for name, origin := range map[string]string{"on": examplePDW, "off": ""} {
-		if origin == "" && os.Getenv(StrictPagesEnv) != "" {
-			continue // no app is without it then
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			d := dbtest.New(t)
-			srv := httptest.NewUnstartedServer(nil)
-			t.Cleanup(srv.Close)
-			base := "http://" + srv.Listener.Addr().String()
-			h := newServer(t, d, d.Owner, "test", func(c *Config) {
-				c.PublicURL, c.PDWReviewOrigin, c.PDWAccount, c.EmbedSigningKey = base, origin, "someone", []byte("test-embed-signing-key-32-bytes!!")
-				c.AssemblyAIKey = "throwaway"
-			})
-			site := seedSitePages(t, h)
-			srv.Config.Handler = anon(h)
-			srv.Start()
-			paths := []string{"/gmail/callback", "/nothing-here", "/bots/nobody", "/whats-new/media/bots-one-tap-signoff.png", "/icon.svg",
-				"/workflow-runs/" + site.run + "?embed=1", "/workflow-proposals/" + site.proposal + "?embed=1", "/bots?about=1",
-				"/embed/workflow-proposals/" + site.proposal, "/embed/signoffs/" + site.run}
-			for _, path := range site.pages {
-				paths = append(paths, path)
-			}
-			if origin != "" {
-				paths = append(paths, pdwSigninPath)
-			}
-			slices.Sort(paths)
-			list, _ := json.Marshal(paths)
-			_, out, err := runner.RunDriver(t.Context(), filepath.Join("testdata", "strict_pages_browser.py"), base, h.cookie.Name, h.cookie.Value, name, string(list))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Log(out)
-		})
 	}
 }

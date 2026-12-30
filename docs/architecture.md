@@ -1295,7 +1295,7 @@ what's new and Dismiss.
   when it is throwaway). `internal/whatsnew` tests check every entry (it loads, and its demo is
   present, small enough and used).
 - `make whatsnew-shot PAGE=/path OUT=internal/whatsnew/media/<id>.png` captures a screenshot
-  demo that way (`TestWhatsNewShot` in `internal/web`): the server on its own test database,
+  demo that way (`TestWhatsNewShot` in `internal/web/browsertest`): the server on its own test database,
   signed in, with `host-1` reporting, plus the rows in `SEED=<file.sql>`; the page loads in headless
   Chromium (Playwright through uv), types `FILL` in the page's first search box if given, clicks `CLICK` (a CSS selector) first if given, for a panel
   the page opens on a click, and saves as a PNG, cropped to `SELECTOR` if given, failing over

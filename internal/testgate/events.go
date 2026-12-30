@@ -22,10 +22,9 @@ func (c command) verify(in io.Reader, out io.Writer) error {
 		for _, test := range c.docker {
 			required[c.pkg+"/"+test] = true
 		}
-	case c.pkg == "web":
-		required["web/TestBrowserNetworkChanged"] = true
 	case c.pkg == "web/browsertest":
 		required["web/browsertest/TestAuditBrowser"] = true
+		required["web/browsertest/TestBrowserNetworkChanged"] = true
 	}
 	var problems []error
 	var skips []string

@@ -2,18 +2,12 @@ package web
 
 import (
 	"encoding/json"
-	"errors"
 	"maps"
-	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -660,81 +654,5 @@ func TestMCPOwnerInputAgentTokensQueryRuns(t *testing.T) {
 	got := mcpOK(t, h, token, "query", map[string]any{"query": ownerInputAgentTokensSQL})
 	if !strings.Contains(got, waiting.ID) || strings.Contains(got, decided.ID) || !strings.Contains(got, `"rowCount":1`) {
 		t.Errorf("owner-input agent tokens = %s", got)
-	}
-}
-
-// TestMCPAgentTokenBrowser runs testdata/mcp_agent_token_browser.py in headless Chromium against
-// synthetic requests: an MCP Apps host renders show_agent_token's card, which frames the panel
-// without login or cookies, both with allow-same-origin and in T3 Code's opaque-origin sandbox
-// behind a PDW-style tool-name prefix. The panel opens with every action asked checked and no
-// password field; a fetch of its form changes nothing; the owner narrows and approves, and denies; a
-// decision made on /agent-tokens, an ended request and a server without an embed origin show as
-// such. Skipped unless MCP_APP_BROWSER_OUT is set (What's New captures its screenshots).
-func TestMCPAgentTokenBrowser(t *testing.T) {
-	t.Parallel()
-	out := os.Getenv("MCP_APP_BROWSER_OUT")
-	if out == "" {
-		t.Skip("MCP_APP_BROWSER_OUT not set")
-	}
-	if _, err := exec.LookPath("uv"); err != nil {
-		t.Skip("uv not available")
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	baseURL := "http://" + ln.Addr().String()
-	h, d := dbServerWithPublicURL(t, baseURL)
-	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
-	srv.Start()
-	t.Cleanup(srv.Close)
-
-	sendReport(t, h, wfReport())
-	key := keyOf(t, h, "host-1")
-	wf := scheduleWorkflow(t, h)
-	asAgent := func(agent, body string) agentTokenRequested {
-		rec := call(t, h, http.MethodPost, "/api/agent-tokens", body, map[string]string{"Authorization": "Bearer " + key, "Content-Type": "application/json", workflow.AgentHeader: agent})
-		var out agentTokenRequested
-		if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
-			t.Fatalf("request = %d %s", rec.Code, rec.Body)
-		}
-		return out
-	}
-	approve := asAgent("agent-docs", `{"scope":"workflow","scopeValue":"`+wf+`","actions":["approve","input"],"ttl":"8h","reason":"Approve the docs sign-offs while I am away"}`)
-	deny := asAgent("agent-broad", `{"scope":"all","actions":["approve","deny","input"],"ttl":"24h","reason":"Handle everything"}`)
-	elsewhere := asAgent("agent-docs", `{"scope":"workflow","scopeValue":"`+wf+`","actions":["approve","deny"],"ttl":"2h"}`)
-	ended := asAgent("agent-late", `{"scope":"all","actions":["input"],"ttl":"1h"}`)
-	if _, err := d.Owner.Exec(t.Context(), `UPDATE agent_approval_tokens SET request_expires_at = now() - interval '1 minute' WHERE id = $1`, ended.ID); err != nil {
-		t.Fatal(err)
-	}
-	fallback := asAgent("agent-docs", `{"scope":"all","actions":["approve"],"ttl":"1h"}`)
-	_, token := mintMCP(t, h)
-
-	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python",
-		filepath.Join("testdata", "mcp_agent_token_browser.py"), baseURL, token, "someone", testPassword,
-		approve.ID, deny.ID, elsewhere.ID, ended.ID, fallback.ID, out)
-	cmd.Env = os.Environ()
-	b, err := cmd.CombinedOutput()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 77 {
-			t.Skipf("playwright/chromium unavailable: %s", strings.TrimSpace(string(b)))
-		}
-		t.Fatalf("MCP agent token browser check failed: %v\n%s", err, b)
-	}
-	for id, want := range map[string]string{
-		approve.ID:   "approved workflow input 3600 mcp_card",
-		deny.ID:      "denied   0 mcp_card",
-		elsewhere.ID: "approved workflow deny 7200 browser",
-		ended.ID:     "pending   0 ",
-		fallback.ID:  "pending   0 ",
-	} {
-		status, scope, _, actions, ttl, via, _ := agentTokenState(t, h, id)
-		if got := strings.Join([]string{status, scope, actions, strconv.Itoa(ttl), via}, " "); got != want {
-			t.Errorf("request %s = %q, want %q", id, got, want)
-		}
-	}
-	if code, _ := claimAgentToken(t, h, key, approve.ID, approve.ClaimSecret); code != http.StatusOK {
-		t.Errorf("claim after inline approval = %d", code)
 	}
 }

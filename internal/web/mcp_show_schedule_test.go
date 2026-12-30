@@ -2,14 +2,8 @@ package web
 
 import (
 	"encoding/json"
-	"errors"
-	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -314,54 +308,5 @@ func TestMCPOwnerInputSchedulesQueryRuns(t *testing.T) {
 	got := mcpOK(t, h, token, "query", map[string]any{"query": ownerInputSchedulesSQL})
 	if !strings.Contains(got, pending) || !strings.Contains(got, staged) || strings.Contains(got, mine) || !strings.Contains(got, `"rowCount":2`) {
 		t.Errorf("owner-input schedules = %s", got)
-	}
-}
-
-// TestMCPScheduleApprovalBrowser runs testdata/mcp_schedule_browser.py in headless Chromium: an
-// MCP Apps host renders show_schedule's card, which frames the presigned schedule panel without any
-// login or cookies; Approve there starts the schedule and the card turns Approved, both with
-// allow-same-origin and in T3 Code's opaque-origin sandbox. Skipped unless MCP_APP_BROWSER_OUT is
-// set (What's New captures its screenshots).
-func TestMCPScheduleApprovalBrowser(t *testing.T) {
-	t.Parallel()
-	out := os.Getenv("MCP_APP_BROWSER_OUT")
-	if out == "" {
-		t.Skip("MCP_APP_BROWSER_OUT not set")
-	}
-	if _, err := exec.LookPath("uv"); err != nil {
-		t.Skip("uv not available")
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	baseURL := "http://" + ln.Addr().String()
-	h, _ := dbServerWithPublicURL(t, baseURL)
-	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
-	srv.Start()
-	t.Cleanup(srv.Close)
-
-	sendReport(t, h, wfReport())
-	wf := scheduleWorkflow(t, h)
-	asHost := map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1")}
-	_, _, first := createSchedule(t, anon(h), asHost, `{"workflowId":"`+wf+`","name":"Weekly dependency report","input":"List the dependencies with new releases this week.\n\nOpen one issue per major upgrade, with its changelog.","cron":"0 9 * * 1","timezone":"America/New_York","maxRuns":26,"source":"agent:release-helper"}`)
-	_, _, second := createSchedule(t, anon(h), asHost, `{"workflowId":"`+wf+`","name":"Nightly link check","input":"Check every link on the docs site.","every":"24h"}`)
-	_, token := mintMCP(t, h)
-
-	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python",
-		filepath.Join("testdata", "mcp_schedule_browser.py"), baseURL, token, first, second, out)
-	cmd.Env = os.Environ()
-	b, err := cmd.CombinedOutput()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 77 {
-			t.Skipf("playwright/chromium unavailable: %s", strings.TrimSpace(string(b)))
-		}
-		t.Fatalf("MCP schedule browser check failed: %v\n%s", err, b)
-	}
-	for _, id := range []string{first, second} {
-		if s := scheduleStatus(t, h, id); s != "active" {
-			t.Errorf("schedule %s = %s, want active", id, s)
-		}
 	}
 }

@@ -6,14 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
-	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -141,43 +139,6 @@ func (p requestPanel) refuseForeign(t *testing.T, h *testServer, id, action stri
 	other.fields = maps.Clone(p.fields)
 	other.fields.Set("version", "1")
 	other.post(t, h, action, 401)
-}
-
-func TestOwnerReviewBrowser(t *testing.T) {
-	t.Parallel()
-	srv := httptest.NewUnstartedServer(nil)
-	base := "http://" + srv.Listener.Addr().String()
-	h := rentalServer(t, base)
-	srv.Config.Handler = anon(h)
-	srv.Start()
-	t.Cleanup(srv.Close)
-	_, key := mintMCP(t, h)
-	access := webtest.SeedRunAccess(t, h, h.d)
-	var wf string
-	if err := h.d.Owner.QueryRow(t.Context(), "SELECT workflow_id::text FROM workflow_runs WHERE id=$1", access.Live).Scan(&wf); err != nil {
-		t.Fatal(err)
-	}
-	combined := func(name string) string {
-		id := hostReview(t, h, wf, name)
-		f := machineFixture{h, h.d, wf, map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1")}}
-		f.ask(t, id, `{"provider":"claude","model":"claude-opus-5-5"}`)
-		return id
-	}
-	cases := []string{
-		h.cookie.Name, h.cookie.Value, rental(t, h), pendingInput(t, h), hostReview(t, h, wf, "Lunch"), access.PDWApproval,
-		"standing_input", pendingInput(t, h), pendingInput(t, h),
-		"run_access", access.ProxyApproval, access.PDWApproval,
-		"schedule", combined("News"), combined("Summary"),
-		"devbox", rental(t, h), rental(t, h),
-	}
-	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
-	skipped, out, err := runner.Run(t.Context(), "testdata/owner_review.py", append([]string{base, key}, cases...)...)
-	if skipped {
-		t.Skip(out)
-	}
-	if err != nil {
-		t.Fatalf("review browser failed: %s", out)
-	}
 }
 
 func TestRentalCard(t *testing.T) {

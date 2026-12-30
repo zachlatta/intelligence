@@ -4,9 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -342,43 +339,5 @@ func TestRealAdmissionDecisionsEmitLogs(t *testing.T) {
 	}
 	if !has("workflow admission:", "host=host-1", "run="+queued, "decision=dequeue", "overrides=none") {
 		t.Errorf("missing dequeue log for queued run in:\n%s", strings.Join(snapshot, "\n"))
-	}
-}
-
-// Captures a What's New screenshot from a local throwaway instance when ADMISSION_OVERRIDES_DEMO_OUT is set.
-func TestCaptureAdmissionOverridesDemo(t *testing.T) {
-	t.Parallel()
-	out := os.Getenv("ADMISSION_OVERRIDES_DEMO_OUT")
-	if out == "" {
-		t.Skip("ADMISSION_OVERRIDES_DEMO_OUT not set")
-	}
-	h, _ := dbServer(t)
-	rep1 := hostclient.Report{Name: "build-box", Version: "v", Paseo: hostclient.PaseoStatus{Connected: true, Version: "1.0"}}
-	sendReport(t, h, rep1)
-	rep2 := hostclient.Report{Name: "overflow-box", Version: "v", Paseo: hostclient.PaseoStatus{Connected: true, Version: "1.0"}}
-	sendReport(t, h, rep2)
-	b1 := openStream(t, h, "build-box")
-	b2 := openStream(t, h, "overflow-box")
-	const g = uint64(1 << 30)
-	now := time.Now().UTC().Truncate(time.Minute)
-	hostMinuteWithSize(t, b1, now, 8, 34, 32*g, 18*g)
-	hostMinuteWithSize(t, b2, now, 8, 22, 16*g, 9*g)
-
-	ovBody := `{"maxConcurrentRuns":2,"cpuPct":70,"memPct":75,"memPeakPct":90,"loadPerCpu":1.0,"reservedMemoryBytes":4294967296,"reservedCpus":2,"note":"Reserve headroom for browser automation"}`
-	if rec := call(t, h, http.MethodPut, "/api/hosts/overflow-box/admission", ovBody, sameOriginFetch); rec.Code != http.StatusNoContent {
-		t.Fatalf("PUT admission override = %d %s", rec.Code, rec.Body)
-	}
-
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.AddCookie(h.(*testServer).cookie)
-		h.ServeHTTP(w, r)
-	}))
-	defer ts.Close()
-
-	chrome := "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-	cmd := exec.Command(chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars",
-		"--window-size=920,520", "--screenshot="+out, ts.URL+"/hosts")
-	if b, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("chrome screenshot failed: %v\n%s", err, b)
 	}
 }

@@ -20,7 +20,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/gitcredential"
-	"github.com/zachlatta/intelligence/internal/web/webtest"
 )
 
 func TestMain(m *testing.M) {
@@ -47,7 +46,6 @@ func TestMain(m *testing.M) {
 			os.Exit(runWebGroups(parallel, groups))
 		}
 	}
-	webtest.UseBrowserHelp("testdata")
 	code := dbtest.RunWithTemplate(m)
 	if v2BareTmplRoot != "" {
 		_ = os.RemoveAll(v2BareTmplRoot)

@@ -2,9 +2,6 @@ package web
 
 import (
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -241,49 +238,5 @@ func TestImmediateAndStartNowHoldWhenHostLowOnDisk(t *testing.T) {
 	})
 	if s := runField(t, h, immID, "status"); s == "queued" {
 		t.Fatalf("immediate/started_by_hand run should dequeue once disk recovers, still queued: %v", runField(t, h, immID, "queue_reason"))
-	}
-}
-
-func TestCaptureLowDiskQueueDemo(t *testing.T) {
-	t.Parallel()
-	out := os.Getenv("LOW_DISK_DEMO_OUT")
-	chrome := os.Getenv("DEMO_CHROME")
-	if out == "" || chrome == "" {
-		t.Skip("LOW_DISK_DEMO_OUT or DEMO_CHROME not set")
-	}
-	h, _ := dbServer(t)
-	b1 := sendReport(t, h, hostclient.Report{Name: "build-box", Version: "v", Paseo: hostclient.PaseoStatus{Connected: true, Version: "1.0"}})
-	b2 := sendReport(t, h, hostclient.Report{Name: "worker-box", Version: "v", Paseo: hostclient.PaseoStatus{Connected: true, Version: "1.0"}})
-
-	const g = uint64(1 << 30)
-	now := time.Now().UTC().Truncate(time.Minute)
-	cpu1, cpu2 := 18.0, 22.0
-	rep1 := resources.Report{Minutes: []resources.Minute{{
-		Minute: now, Samples: 12, CPUs: 8, CPUAvgPct: &cpu1, CPUMaxPct: &cpu1, Load1: 0.9,
-		MemTotal: 32 * g, MemAvailableMin: 21 * g, DiskTotal: 200 * g, DiskAvailableMin: 18 * g / 10,
-		Filesystems: []resources.Filesystem{{Mount: "/", Device: "/dev/nvme0n1p1", Type: "ext4", Total: 200 * g, Available: 18 * g / 10}},
-	}}}
-	if ack := b1.call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep1}); ack.Error != "" {
-		t.Fatal(ack.Error)
-	}
-	rep2 := resources.Report{Minutes: []resources.Minute{{
-		Minute: now, Samples: 12, CPUs: 16, CPUAvgPct: &cpu2, CPUMaxPct: &cpu2, Load1: 1.4,
-		MemTotal: 64 * g, MemAvailableMin: 48 * g, DiskTotal: 500 * g, DiskAvailableMin: 310 * g,
-		Filesystems: []resources.Filesystem{{Mount: "/", Device: "/dev/nvme0n1p1", Type: "ext4", Total: 500 * g, Available: 310 * g}},
-	}}}
-	if ack := b2.call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep2}); ack.Error != "" {
-		t.Fatal(ack.Error)
-	}
-
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.AddCookie(h.(*testServer).cookie)
-		h.ServeHTTP(w, r)
-	}))
-	defer ts.Close()
-
-	cmd := exec.Command(chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
-		"--window-size=960,540", "--screenshot="+out, ts.URL+"/hosts")
-	if b, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("chrome screenshot failed: %v\n%s", err, b)
 	}
 }

@@ -2,14 +2,8 @@ package web
 
 import (
 	"encoding/json"
-	"errors"
-	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -622,84 +616,6 @@ func TestMCPSignoffDecisionAndAuditCommitTogether(t *testing.T) {
 	if ev := signoffEvents(t, h, run); ev != "ask,reply,signoff_approved" {
 		t.Errorf("events = %s", ev)
 	}
-}
-
-// TestMCPSignoffBrowser runs testdata/mcp_signoff_browser.py in headless Chromium against synthetic
-// runs waiting on a sign-off: an MCP Apps host renders show_signoff's card at 390 and 760 px, in T3
-// Code's opaque-origin sandbox behind a host that knows only prefixed tool names (as PDW lists them),
-// and in a same-origin sandbox. Only the owner's password decides: the MCP result alone changes
-// nothing; the owner replies without approving one, approves another, and a parked V2 sign-off shows
-// as such. Skipped unless MCP_APP_BROWSER_OUT is set (What's New captures its screenshots).
-func TestMCPSignoffBrowser(t *testing.T) {
-	t.Parallel()
-	out := os.Getenv("MCP_APP_BROWSER_OUT")
-	if out == "" {
-		t.Skip("MCP_APP_BROWSER_OUT not set")
-	}
-	if _, err := exec.LookPath("uv"); err != nil {
-		t.Skip("uv not available")
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	baseURL := "http://" + ln.Addr().String()
-	h, d := dbServerWithPublicURL(t, baseURL, func(c *Config) { c.SecretBox = testSecretBox(t) })
-	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
-	srv.Start()
-	t.Cleanup(srv.Close)
-
-	host := sendReport(t, h, wfReport())
-	key := keyOf(t, h, "host-1")
-	asked := func(required bool, input, agent, note string, secrets ...map[string]any) string {
-		wf := v1SignoffWorkflow(t, h, "/w/"+agent, required)
-		run := launchedRun(t, h, host, wf, input, agent)
-		if code, msg := move(t, h, key, run, map[string]string{"move": "next", "summary": "Built"}); code != http.StatusOK {
-			t.Fatalf("next = %d %s", code, msg)
-		}
-		if code, msg := moveAny(t, h, key, run, map[string]any{"move": "ask", "note": note, "secrets": secrets}); code != http.StatusOK {
-			t.Fatalf("ask = %d %s", code, msg)
-		}
-		succeed(t, host, host.command(), `{}`)
-		return run
-	}
-	ordinary := asked(false, "Tidy the docs index", "orch-a", "Approve the docs change? It renames two pages and fixes their links.")
-	required := asked(true, "Rotate the docs search key", "orch-b", "Sign off the key rotation?")
-	parked := asked(false, "Add the billing table", "orch-c", "Please sign off the new billing table.")
-	// Parked as a V2 run's sign-off leaves it (TestMCPShowSignoffParkedV2 plays it for real).
-	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status = 'parked_signoff', runtime = 'container' WHERE id = $1`, parked); err != nil {
-		t.Fatal(err)
-	}
-	secret := asked(true, "Publish the docs site", "orch-d", "Publish it? I need the deploy token and the signing key.",
-		map[string]any{"name": "Deploy token", "purpose": "Publishes the docs site", "username": "deployer"}, map[string]any{"name": "Signing key", "multiline": true})
-	_, token := mintMCP(t, h)
-
-	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python",
-		filepath.Join("testdata", "mcp_signoff_browser.py"), baseURL, token, testPassword, ordinary, required, parked, out, secret, slotToken, slotPEM)
-	cmd.Env = os.Environ()
-	b, err := cmd.CombinedOutput()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 77 {
-			t.Skipf("playwright/chromium unavailable: %s", strings.TrimSpace(string(b)))
-		}
-		t.Fatalf("MCP sign-off browser check failed: %v\n%s", err, b)
-	}
-	if ev := signoffEvents(t, h, ordinary); ev != "ask,reply" {
-		t.Errorf("ordinary run events = %s", ev)
-	}
-	if ev := signoffEvents(t, h, required); ev != "ask,reply,signoff_approved" {
-		t.Errorf("required run events = %s", ev)
-	}
-	if ev := signoffEvents(t, h, secret); ev != "ask,reply,signoff_approved" {
-		t.Errorf("run asking for secrets: events = %s", ev)
-	}
-	for i, want := range []string{slotToken, slotPEM} {
-		if _, got, msg := fetchSecretAs(t, h, key, secret, secretIDs(t, d, secret)[i]); got != want {
-			t.Errorf("secret %d stored as %q (%s), want %q", i, got, msg, want)
-		}
-	}
-	assertNoLeak(t, d, secret, nil, slotToken, "NEVER_LEAK_PEM", testPassword)
 }
 
 // In Bots every decision button arrives off until the frame is checked, so an Approve that waits for

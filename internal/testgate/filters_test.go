@@ -17,14 +17,14 @@ func TestInheritedGoFilters(t *testing.T) {
 		packages []string
 		defaults bool
 	}{
-		{"browser", []string{web, browsers}, false},
+		{"browser", []string{browsers}, false},
 		{"docker", []string{runner, gates}, true},
-		{"both", []string{web, browsers, runner, gates}, true},
+		{"both", []string{browsers, runner, gates}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := repo(t)
 			f.docker = true
-			if slices.Contains(tc.packages, web) {
+			if slices.Contains(tc.packages, browsers) {
 				f.write("internal/bot/base.go", "changed")
 			}
 			if slices.Contains(tc.packages, runner) {
@@ -35,6 +35,7 @@ func TestInheritedGoFilters(t *testing.T) {
 			f.write("go.mod", "module example.com/fixture\n\ngo 1.23\n")
 			f.write("probe/probe_test.go", `package probe
 import "testing"
+func TestV2SignoffBrowser(t *testing.T) {}
 func TestBrowserNetworkChanged(t *testing.T) {}
 func TestBotChatApprovalCardsBrowser(t *testing.T) {}
 func TestOldPageProbesUntilTheNewPageArrives(t *testing.T) {}
@@ -67,7 +68,7 @@ func TestBotChatMCPAppBrowserRunner(t *testing.T) {}
 					t.Fatalf("%v: %v\n%s", args, err, out)
 				}
 				for test, group := range map[string]string{
-					"TestBrowserNetworkChanged": web, "TestBotChatApprovalCardsBrowser": browsers,
+					"TestBrowserNetworkChanged": browsers, "TestBotChatApprovalCardsBrowser": browsers,
 					"TestDockerServiceIsConfined": runner, "TestSavedSetupOnDocker": runner, "TestBotGateOnDocker": gates,
 					"TestOldPageProbesUntilTheNewPageArrives": browsers, "TestOrdinary": "",
 					"TestAFailedBrowserTestSaysWhatItsServerDid": "", "TestBotChatMCPAppBrowserRunner": "",

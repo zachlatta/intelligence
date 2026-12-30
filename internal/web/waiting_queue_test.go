@@ -3,9 +3,6 @@ package web
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -656,71 +653,6 @@ func TestWaitingRunBuffersMessageTxUntilAnswered(t *testing.T) {
 	}
 	if cmd.Kind != hostclient.SendMessageKind || !strings.Contains(args.Text, "Yes, proceed") || !strings.Contains(args.Text, "Also include Q3 totals") {
 		t.Fatalf("resume message missing reply or buffered follow-up: %s %+v", cmd.Kind, args)
-	}
-}
-
-// Captures a What's New screenshot from a local throwaway instance when WAITING_QUEUE_DEMO_SCRIPT is set.
-func TestWaitingQueueDemoScreenshot(t *testing.T) {
-	t.Parallel()
-	script := os.Getenv("WAITING_QUEUE_DEMO_SCRIPT")
-	out := os.Getenv("WAITING_QUEUE_DEMO_OUT")
-	if script == "" || out == "" {
-		t.Skip("WAITING_QUEUE_DEMO_SCRIPT / WAITING_QUEUE_DEMO_OUT not set")
-	}
-	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
-	h := newServer(t, d, d.Owner, "v", func(c *Config) {
-		c.QueueInterval = time.Hour
-		c.Now = clock.Now
-	})
-	b := sendReport(t, h, wfReport())
-	wf := namedWorkflow(t, h, "Factory Task", "/w/app")
-	memMinute(t, b, clock.Now(), 16*gib, 12*gib)
-
-	// Run 1: asks a question -> waiting (not holding the queue).
-	runAsk := startRun(t, h, wf, "Add CSV export to invoices")
-	succeed(t, b, b.command(), `{"workspaceId":"w-1","agentId":"orch-1"}`)
-	if code, msg := move(t, h, keyOf(t, h, "host-1"), runAsk, map[string]string{"move": "ask", "note": "Should the CSV include archived invoices by default?"}); code != http.StatusOK {
-		t.Fatalf("ask 1: %d %s", code, msg)
-	}
-	succeed(t, b, b.command(), `{"workspaceId":"w-1","agentId":"orch-1","archivedAgents":1}`)
-
-	// Run 2: asks a question, then gets answered while host is full -> answered, first in queue.
-	runAnswered := startRun(t, h, wf, "Update billing copy")
-	succeed(t, b, b.command(), `{"workspaceId":"w-2","agentId":"orch-2"}`)
-	if code, msg := move(t, h, keyOf(t, h, "host-1"), runAnswered, map[string]string{"move": "ask", "note": "Keep annual discount note?"}); code != http.StatusOK {
-		t.Fatalf("ask 2: %d %s", code, msg)
-	}
-	succeed(t, b, b.command(), `{"workspaceId":"w-2","agentId":"orch-2","archivedAgents":1}`)
-
-	// Run 3: running on host-1, filling memory.
-	startRun(t, h, wf, "Fix webhook retry backoff")
-	succeed(t, b, b.command(), `{"workspaceId":"w-3","agentId":"orch-3"}`)
-	clock.Add(time.Minute)
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO agent_minutes (host, agent_id, minute, mem_max) VALUES ('host-1', 'orch-3', $1, $2)`,
-		clock.Now(), 4*gib); err != nil {
-		t.Fatal(err)
-	}
-	memMinute(t, b, clock.Now(), 16*gib, 4*gib)
-
-	// Run 4: normal queued run behind Run 3.
-	clock.Add(time.Second)
-	startRun(t, h, wf, "Refactor worker pool")
-
-	// Answer Run 2 while host is full -> jumps to position 1 (answered — first in queue).
-	clock.Add(time.Second)
-	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+runAnswered+"/reply", `{"text":"Yes, keep the annual note."}`, sameOriginFetch); rec.Code != http.StatusNoContent {
-		t.Fatalf("reply: %d %s", rec.Code, rec.Body)
-	}
-
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		signedIn(h, r)
-		h.ServeHTTP(w, r)
-	}))
-	defer ts.Close()
-	cmd := exec.Command("uv", "run", "--with", "playwright", "python", script, ts.URL+"/workflows", out)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("screenshot failed: %v\n%s", err, output)
 	}
 }
 

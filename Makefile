@@ -189,7 +189,7 @@ whatsnew-shot: $(WEB_DIST)
 		WHATSNEW_SHOT_SELECTOR='$(SELECTOR)' WHATSNEW_SHOT_FILL='$(FILL)' WHATSNEW_SHOT_CLICK='$(CLICK)' WHATSNEW_SHOT_SEED='$(if $(SEED),$(abspath $(SEED)))' \
 		WHATSNEW_SHOT_SCHEME='$(SCHEME)' WHATSNEW_SHOT_TOUCH='$(TOUCH)' \
 		WHATSNEW_SHOT_WIDTH='$(WIDTH)' WHATSNEW_SHOT_HEIGHT='$(HEIGHT)' \
-		go test -count=1 -run '^TestWhatsNewShot$$' -v ./internal/web
+		go test -count=1 -run '^TestWhatsNewShot$$' -v ./internal/web/browsertest
 
 # The mechanical checks gates send work back for, in seconds, on the branch's outgoing commits
 # (origin/main..HEAD) and working tree: private strings, a missing What's New entry, migration
