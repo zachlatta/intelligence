@@ -21,7 +21,8 @@ type gate struct {
 
 type command struct {
 	args, env []string
-	pkg       string // internal package whose driver results must appear in the JSON stream
+	pkg       string   // internal package whose driver results must appear in the JSON stream
+	docker    []string // or, for real Docker tests, these results
 }
 
 // TestHostSelectorsMatchDrivers checks these lists against the test sources.
@@ -39,6 +40,16 @@ var dockerTests = []string{
 	"TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker",
 }
 
+// webDockerTests need internal/web's test server and database beside the Docker daemon.
+var webDockerTests = []string{"TestBotGateOnDocker"}
+
+// botGateCode is what runs a container bot's gate outside internal/runner: a change to it needs
+// webDockerTests too.
+var botGateCode = []string{
+	"internal/cli/sqlcli.go", "internal/hostclient/bot_containers.go", "internal/hostclient/bots.go", "internal/runcreds/runcreds.go",
+	"internal/secretbroker/pdw.go", "internal/web/bot_containers.go", "internal/web/bot_gate_docker_test.go",
+}
+
 // Run from the checkout root with the Go flags shared by the Makefile's test targets.
 func Run(flags []string) error {
 	g := gate{root: ".", getenv: os.Getenv, out: os.Stdout, run: execute,
@@ -52,9 +63,12 @@ func (g gate) check(flags []string) error {
 	v2 := g.getenv("INTELLIGENCE_RUNNER_IO") == "/run/intelligence/sock" &&
 		g.getenv("INTELLIGENCE_RUNNER_WORK") == "/work" && g.getenv("INTELLIGENCE_RUN_ID") != ""
 	localPG := v2 && !g.docker()
-	browser, runner, diffErr := g.hostTests()
-	if runner && (localPG || (!v2 && !g.docker())) {
+	browser, runner, botGate, diffErr := g.hostTests()
+	if botGate && (localPG || (!v2 && !g.docker())) {
 		why := "internal/runner changed"
+		if !runner {
+			why = "a container bot's gate code changed"
+		}
 		if diffErr != nil {
 			why = diffErr.Error() + ". Cannot rule out internal/runner changes"
 		}
@@ -65,7 +79,7 @@ func (g gate) check(flags []string) error {
 	}
 	if diffErr != nil {
 		fmt.Fprintf(g.out, "%v. Running both browser and Docker tests.\n", diffErr)
-	} else if !browser && !runner {
+	} else if !browser && !botGate {
 		fmt.Fprintln(g.out, "No host-only browser or Docker tests needed for these changes.")
 		return nil
 	}
@@ -82,19 +96,23 @@ func (g gate) check(flags []string) error {
 			env = append(env, "INTELLIGENCE_TEST_PG_LOCAL=1")
 		}
 		err = errors.Join(
-			g.goTest(flags, "web", webTests, env...),
-			g.goTest(flags, "web/browsertest", nil, env...),
+			g.goTest(flags, command{pkg: "web", env: env}, webTests),
+			g.goTest(flags, command{pkg: "web/browsertest", env: env}, nil),
 		)
 	}
+	docker := []string{"INTELLIGENCE_REQUIRE_RUNNER_DOCKER_TESTS=1"}
 	if runner {
-		err = errors.Join(err, g.goTest(flags, "runner", dockerTests, "INTELLIGENCE_REQUIRE_RUNNER_DOCKER_TESTS=1"))
+		err = errors.Join(err, g.goTest(flags, command{pkg: "runner", env: docker, docker: dockerTests}, dockerTests))
+	}
+	if botGate {
+		err = errors.Join(err, g.goTest(flags, command{pkg: "web", env: docker, docker: webDockerTests}, webDockerTests))
 	}
 	return err
 }
 
 // Each package needs its own selector and evidence.
-func (g gate) goTest(flags []string, pkg string, tests []string, env ...string) error {
-	c := command{args: []string{"scripts/with-test-postgres", "--package", "go", "test"}, env: env, pkg: pkg}
+func (g gate) goTest(flags []string, c command, tests []string) error {
+	c.args = []string{"scripts/with-test-postgres", "--package", "go", "test"}
 	if g.getenv("TEST_DATABASE_URL") != "" {
 		c.args[0] = "scripts/with-test-capacity"
 	}
@@ -104,7 +122,7 @@ func (g gate) goTest(flags []string, pkg string, tests []string, env ...string) 
 	if len(tests) > 0 {
 		run = "^(" + strings.Join(tests, "|") + ")$"
 	}
-	c.args = append(c.args, "-run="+run, "-skip=", "-list=", "-count=1", "-json", "./internal/"+pkg)
+	c.args = append(c.args, "-run="+run, "-skip=", "-list=", "-count=1", "-json", "./internal/"+c.pkg)
 	fmt.Fprintln(g.out, strings.Join(c.args, " "))
 	return g.run(c)
 }

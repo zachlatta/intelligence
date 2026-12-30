@@ -110,6 +110,7 @@ func TestHostSelectorsMatchDrivers(t *testing.T) {
 			"BOT_CHAT_MCP_APP_BROWSER", "--headless", "CREDENTIALS_SCRIPT", "SIGNOFF_DEMO_SCRIPT",
 		}, webTests},
 		runnerSelector,
+		{"../web", []string{"requireGateDocker"}, webDockerTests},
 	} {
 		files, err := filepath.Glob(filepath.Join(tc.dir, "*_test.go"))
 		if err != nil {

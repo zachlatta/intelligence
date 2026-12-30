@@ -14,18 +14,18 @@ import (
 var browserDependency = regexp.MustCompile(`(?i)uv not available|playwright|\bchrom(e|ium)\b`)
 
 // Require an actual browser driver in each package and account for every
-// real-Docker test (dockerTests). Package success alone includes skipped tests.
+// real-Docker test the command names. Package success alone includes skipped tests.
 func (c command) verify(in io.Reader, out io.Writer) error {
 	required := map[string]bool{}
-	switch c.pkg {
-	case "web":
-		required["web/TestBrowserNetworkChanged"] = true
-	case "web/browsertest":
-		required["web/browsertest/TestAuditBrowser"] = true
-	case "runner":
-		for _, test := range dockerTests {
-			required["runner/"+test] = true
+	switch {
+	case len(c.docker) > 0:
+		for _, test := range c.docker {
+			required[c.pkg+"/"+test] = true
 		}
+	case c.pkg == "web":
+		required["web/TestBrowserNetworkChanged"] = true
+	case c.pkg == "web/browsertest":
+		required["web/browsertest/TestAuditBrowser"] = true
 	}
 	var problems []error
 	var skips []string
@@ -63,13 +63,13 @@ func (c command) verify(in io.Reader, out io.Writer) error {
 		case "skip":
 			reason := strings.TrimSpace(strings.Join(logs[key], ""))
 			delete(logs, key)
-			if pkg == "runner" {
+			if len(c.docker) > 0 {
 				skips = append(skips, "SKIP "+key+" "+reason)
 				if optionalDockerSkip(key, reason) {
 					delete(required, key)
 				}
 			}
-			if (pkg == "web" || pkg == "web/browsertest") && browserDependency.MatchString(reason) {
+			if len(c.docker) == 0 && (pkg == "web" || pkg == "web/browsertest") && browserDependency.MatchString(reason) {
 				problems = append(problems, fmt.Errorf("browser test skipped: %s %s", key, reason))
 			}
 		}
@@ -93,13 +93,16 @@ func optionalDockerSkip(key, log string) bool {
 	if i := strings.LastIndex(log, ".go:"); i >= 0 {
 		_, reason, _ = strings.Cut(log[i:], ": ")
 	}
+	const noFence = "this host cannot fence run networks (INTELLIGENCE_NETFW_NFT): nft -c -f -: "
 	switch key {
+	case "web/TestBotGateOnDocker":
+		return strings.HasPrefix(reason, noFence) || strings.HasPrefix(reason, "this host may not pull the runtime image (INTELLIGENCE_BOT_GATE_IMAGE): ")
 	case "runner/TestDockerRemovesOnlyAnUnusedImage":
 		return reason == "set INTELLIGENCE_REGISTRY_TEST=1 to pull an image and remove it" ||
 			reason == "no image to pull and remove: the host has it already" ||
 			reason == "no image to pull and remove: the registry is unavailable"
 	case "runner/TestEnvironmentOnDocker", "runner/TestEnvironmentRestartBeforeUpdateOnDocker", "runner/TestTryOnDocker", "runner/TestSavedSetupOnDocker", "runner/TestOwnChecksOnDocker", "runner/TestAReplacedHostClientOnDocker":
-		return strings.HasPrefix(reason, "this host cannot fence run networks (INTELLIGENCE_NETFW_NFT): nft -c -f -: ") ||
+		return strings.HasPrefix(reason, noFence) ||
 			(key == "runner/TestEnvironmentOnDocker" && reason == "Docker's own bridge cannot reach the internet, so the refusals below would prove nothing")
 	}
 	return false

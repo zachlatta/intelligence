@@ -18,8 +18,8 @@ func TestInheritedGoFilters(t *testing.T) {
 		defaults bool
 	}{
 		{"browser", []string{web, browsers}, false},
-		{"docker", []string{runner}, true},
-		{"both", []string{web, browsers, runner}, true},
+		{"docker", []string{runner, gates}, true},
+		{"both", []string{web, browsers, runner, gates}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := repo(t)
@@ -40,6 +40,7 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {}
 func TestOldPageProbesUntilTheNewPageArrives(t *testing.T) {}
 func TestDockerServiceIsConfined(t *testing.T) {}
 func TestSavedSetupOnDocker(t *testing.T) {}
+func TestBotGateOnDocker(t *testing.T) {}
 func TestOrdinary(t *testing.T) {}
 func TestAFailedBrowserTestSaysWhatItsServerDid(t *testing.T) {}
 func TestBotChatMCPAppBrowserRunner(t *testing.T) {}
@@ -53,6 +54,9 @@ func TestBotChatMCPAppBrowserRunner(t *testing.T) {}
 			}
 			for _, c := range tests {
 				pkg := c.args[len(c.args)-1]
+				if pkg == web && len(c.docker) > 0 {
+					pkg = gates
+				}
 				flags := c.args[slices.Index(c.args, "test")+1 : len(c.args)-1]
 				args := append([]string{"test", "-v"}, flags...)
 				cmd := exec.CommandContext(t.Context(), "go", append(args, "./probe", "./empty")...)
@@ -64,7 +68,7 @@ func TestBotChatMCPAppBrowserRunner(t *testing.T) {}
 				}
 				for test, group := range map[string]string{
 					"TestBrowserNetworkChanged": web, "TestBotChatApprovalCardsBrowser": browsers,
-					"TestDockerServiceIsConfined": runner, "TestSavedSetupOnDocker": runner,
+					"TestDockerServiceIsConfined": runner, "TestSavedSetupOnDocker": runner, "TestBotGateOnDocker": gates,
 					"TestOldPageProbesUntilTheNewPageArrives": browsers, "TestOrdinary": "",
 					"TestAFailedBrowserTestSaysWhatItsServerDid": "", "TestBotChatMCPAppBrowserRunner": "",
 				} {

@@ -85,6 +85,7 @@ const (
 	web      = "./internal/web"
 	browsers = "./internal/web/browsertest"
 	runner   = "./internal/runner"
+	gates    = "./internal/web (Docker)" // the web package again, for its Docker tests
 )
 
 func (f *fixture) host(packages ...string) []command {
@@ -114,7 +115,11 @@ func (f *fixture) host(packages ...string) []command {
 	for i, pkg := range packages {
 		c := tests[i]
 		run := "-run="
+		docker := pkg == runner || pkg == gates
 		switch pkg {
+		case gates:
+			run += "^(" + strings.Join(webDockerTests, "|") + ")$"
+			pkg = web
 		case web:
 			run += "^(" + strings.Join(webTests, "|") + ")$"
 		case runner:
@@ -124,9 +129,9 @@ func (f *fixture) host(packages ...string) []command {
 		if !slices.Equal(c.args, want) {
 			f.t.Fatalf("got %v, want %v", c.args, want)
 		}
-		if slices.Contains(c.env, "BOT_CHAT_MCP_APP_BROWSER=1") != (pkg != runner) ||
-			slices.Contains(c.env, "INTELLIGENCE_WEB_GROUPS=1") != (pkg != runner) ||
-			slices.Contains(c.env, "INTELLIGENCE_REQUIRE_RUNNER_DOCKER_TESTS=1") != (pkg == runner) {
+		if slices.Contains(c.env, "BOT_CHAT_MCP_APP_BROWSER=1") == docker ||
+			slices.Contains(c.env, "INTELLIGENCE_WEB_GROUPS=1") == docker ||
+			slices.Contains(c.env, "INTELLIGENCE_REQUIRE_RUNNER_DOCKER_TESTS=1") != docker {
 			f.t.Fatalf("wrong environment for %s: %+v", pkg, c)
 		}
 		if err := c.verify(strings.NewReader(""), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), strings.TrimPrefix(pkg, "./internal/")+"/Test") {
@@ -217,15 +222,15 @@ func TestHostRanges(t *testing.T) {
 	f.write("internal/web/base.go", "second")
 	f.git("commit", "-qam", "second")
 	f.write("internal/runner/base.go", "unstaged")
-	f.host(web, browsers, runner)
+	f.host(web, browsers, runner, gates)
 	f.env["INTELLIGENCE_GATE_SHA"] = f.git("rev-parse", "HEAD")
 	f.host(web, browsers)
 	f.env["INTELLIGENCE_GATE_BASE"] = "main"
-	f.host(web, browsers, runner)
+	f.host(web, browsers, runner, gates)
 	f.env["INTELLIGENCE_LAND_BASE"] = first
 	f.host(web, browsers)
 	f.env["INTELLIGENCE_LAND_RANGE"] = "main.." + first
-	f.host(runner)
+	f.host(runner, gates)
 }
 
 func TestHostMovesAndStagedEdits(t *testing.T) {
@@ -238,7 +243,7 @@ func TestHostMovesAndStagedEdits(t *testing.T) {
 	f.host(web, browsers)
 	f.git("mv", "internal/runner/base.go", "internal/web/moved.go")
 	f.git("commit", "-qam", "move")
-	f.host(web, browsers, runner)
+	f.host(web, browsers, runner, gates)
 }
 
 func TestHostPostgres(t *testing.T) {
@@ -275,7 +280,7 @@ func TestUnknownCommittedChanges(t *testing.T) {
 				f.env["INTELLIGENCE_LAND_RANGE"] = "missing..HEAD"
 			}
 			f.docker = true
-			f.host(web, browsers, runner)
+			f.host(web, browsers, runner, gates)
 			if !strings.Contains(f.log.String(), "both") || strings.Contains(f.log.String(), "./...") {
 				t.Fatalf("unexpected fallback: %s", f.log.String())
 			}
@@ -296,10 +301,48 @@ func TestRunnerRequiresDocker(t *testing.T) {
 		t.Fatalf("missing Docker: %v %v", err, f.commands)
 	}
 	f.docker = true
-	f.host(runner)
+	f.host(runner, gates)
 	f.v2()
 	f.docker = false
 	if err := f.check(); err == nil || !strings.Contains(err.Error(), "land this change with a V1 run") || len(f.commands) > 0 {
 		t.Fatalf("%v %v", err, f.commands)
+	}
+}
+
+// The gate's real Docker test is in internal/web, and its code in several packages.
+func TestHostBotGateCode(t *testing.T) {
+	t.Parallel()
+	for path, packages := range map[string][]string{
+		"internal/runner/bot_gate.go":                {runner, gates},
+		"internal/runner/netfw/netfw.go":             {runner, gates},
+		"internal/cli/sqlcli.go":                     {gates},
+		"internal/hostclient/bot_containers.go":      {gates},
+		"internal/hostclient/bots.go":                {gates},
+		"internal/runcreds/runcreds.go":              {gates},
+		"internal/secretbroker/pdw.go":               {gates},
+		"internal/web/bot_containers.go":             {web, browsers, gates},
+		"internal/web/bot_gate_docker_test.go":       {web, browsers, gates},
+		"internal/web/bots.go":                       {web, browsers},
+		"internal/hostclient/bot_containers_test.go": nil,
+	} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			f := repo(t)
+			f.docker = true
+			f.write(path, "package example")
+			f.host(packages...)
+			if len(packages) == 0 || packages[len(packages)-1] != gates {
+				return
+			}
+			f.docker = false
+			if err := f.check(); err == nil || !strings.Contains(err.Error(), "changed. Real Docker tests require") || len(f.commands) > 0 {
+				t.Fatalf("missing Docker: %v %v", err, f.commands)
+			}
+		})
+	}
+	for _, path := range botGateCode { // a renamed file must not leave the list silently
+		if _, err := os.Stat(filepath.Join("../..", path)); err != nil {
+			t.Error(err)
+		}
 	}
 }

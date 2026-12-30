@@ -49,7 +49,7 @@ func TestDockerEvidence(t *testing.T) {
 	f := repo(t)
 	f.docker = true
 	f.write("internal/runner/base.go", "changed")
-	c := f.host(runner)[0]
+	c := f.host(runner, gates)[0]
 	var in string
 	for _, name := range []string{"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerPostgresNeedsEachCapability", "TestEnvironmentRestartBeforeUpdateOnDocker", "TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker", "TestAReplacedHostClientOnDocker"} {
 		in += event("runner", name, "pass", "")
@@ -100,5 +100,29 @@ func TestDockerEvidence(t *testing.T) {
 	in = strings.Replace(in, "this host cannot fence run networks", "no Docker", 1)
 	if err := c.verify(strings.NewReader(in), &out); err == nil {
 		t.Fatal("accepted no Docker")
+	}
+}
+
+func TestBotGateDockerEvidence(t *testing.T) {
+	t.Parallel()
+	f := repo(t)
+	f.docker = true
+	f.write("internal/runner/bot_gate.go", "changed")
+	c := f.host(runner, gates)[1]
+	const name = "TestBotGateOnDocker"
+	if err := c.verify(strings.NewReader(event("web", name, "pass", "")), &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	for why, allowed := range map[string]bool{
+		"this host cannot fence run networks (INTELLIGENCE_NETFW_NFT): nft -c -f -: permission denied":        true,
+		"this host cannot fence run networks (INTELLIGENCE_NETFW_NFT): docker version --format: no daemon":    false,
+		"this host may not pull the runtime image (INTELLIGENCE_BOT_GATE_IMAGE): docker pull --quiet: denied": true,
+		"no Docker: exit status 1": false,
+	} {
+		in := event("web", name, "output", "    bot_gate_docker_test.go:12: "+why+"\n") + event("web", name, "skip", "")
+		var out bytes.Buffer
+		if err := c.verify(strings.NewReader(in), &out); (err == nil) != allowed || !strings.Contains(out.String(), "SKIP web/"+name) {
+			t.Errorf("skipped with %q: %v, printed %q", why, err, out.String())
+		}
 	}
 }

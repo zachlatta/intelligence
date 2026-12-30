@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 )
 
@@ -68,18 +69,19 @@ func (g gate) changes() ([]string, error) {
 }
 
 // A failed comparison cannot rule out either group of host tests.
-func (g gate) hostTests() (browser, runner bool, err error) {
+func (g gate) hostTests() (browser, runner, botGate bool, err error) {
 	paths, err := g.changes()
 	if err != nil {
-		return true, true, err
+		return true, true, true, err
 	}
 	for _, p := range paths {
 		switch {
 		case strings.HasPrefix(p, "internal/web/"), strings.HasPrefix(p, "internal/bot/"):
 			browser = true
 		case strings.HasPrefix(p, "internal/runner/"):
-			runner = true
+			runner, botGate = true, true
 		}
+		botGate = botGate || slices.Contains(botGateCode, p)
 	}
-	return browser, runner, nil
+	return browser, runner, botGate, nil
 }

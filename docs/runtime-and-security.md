@@ -2277,6 +2277,14 @@ name, and neither the service nor the run container reaches the internet, the ho
 service. `TestTryOnDocker`, with the same variable, asks for tries from inside a real run container: a
 file that is wrong, then right, beside the run's own Postgres. They skip without Docker, and the last two
 without `nft`.
+`INTELLIGENCE_NETFW_NFT="sudo -n nft" scripts/with-test-postgres --package go test -count=1 -v -run TestBotGateOnDocker ./internal/web`
+(after `make build-web`) runs a container bot's gate (`docs/bots.md`, Its gates) in the published runtime image, which a host must
+have or be able to pull, with this checkout's binary. One gate reads SQL and PDW and one is cut at its
+limit, and then no container, network, network rule or directory of either is left and the host has
+revoked its credential. `INTELLIGENCE_BOT_GATE_FULL_LIMIT=1` waits for the real 30 seconds,
+`INTELLIGENCE_BOT_GATE_IMAGE` names another image by digest and `INTELLIGENCE_BOT_GATE_BINARY` another
+binary. A test that is killed can leave its `ir-<id>` container and network and its state directory
+(`ir*` in the temporary directory).
 `INTELLIGENCE_REGISTRY_TEST=1` has `TestDockerRemovesOnlyAnUnusedImage` pull a small image and remove it.
 
 ### Saved copies of repositories (V2)

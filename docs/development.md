@@ -22,9 +22,11 @@ that pass on the same tree and reruns lint if the rebase changes the tree.
    - Changes under `internal/web` or `internal/bot` require uv, offline Playwright and Chromium.
      The check runs the browser tests in `internal/web` by name and all of the dedicated
      `internal/web/browsertest` package. It verifies that a real driver passed in each package.
-   - Changes under `internal/runner` run only its seven real Docker tests. The check requires a
-     working daemon and reports optional registry, bridge and nftables skips. A V2 container without
-     one refuses runner changes or an unknown diff: make those with a V1 run.
+   - Changes under `internal/runner` run its real Docker tests (`dockerTests` in
+     `internal/testgate/gate.go`) and `TestBotGateOnDocker` in `internal/web`. That last one also runs
+     when the other code of a container bot's gate changes (`botGateCode`, same file). The check requires
+     a working daemon and reports optional registry, bridge, nftables and private-image skips. A V2
+     container without one refuses these changes or an unknown diff: make those with a V1 run.
    - Other changes need no host tests. If Git cannot determine the changes, both groups run.
    - When adding a driver to either mixed package, update the list in `internal/testgate/gate.go`.
      `TestHostSelectorsMatchDrivers` checks those lists against the test sources.
