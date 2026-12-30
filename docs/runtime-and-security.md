@@ -1832,7 +1832,34 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   waiting for the container it removed stops at once, without a teardown or a report of its own;
   and the server refuses (409) any phase but `removed` for a generation already reported removed, so
   a late report cannot bring it back (a newer generation's reports go on as ever).
-- **Agent transcripts.** The run's agents write their CLI sessions in the container's `HOME`
+- **What the agents say, live.** A run's agents are in its container's own Paseo daemon, which no
+  report of the host shows. The host client (`hostclient.WatchRunTranscripts`) lists each container's
+  agents every 2 seconds, archived ones included, reads what is new in the timelines of those that are
+  loaded, and posts it to `POST /api/v2/runs/{id}/container/transcript`: `agents` when they changed, or
+  one agent's `transcript`, in place of the server's copy or, with `append`, after it. It is the sync of
+  the host's own agents (`TranscriptSync`), with the entry limits, checks and hiding of secrets of a container bot's turn
+  (`docs/bots.md`). The run page, the agents' pages and the workflow API read them as they read a V1 run's.
+  - *Whose.* It takes the container's run credential, and only the container and generation the run
+    has now, on the host it is placed on (401, 403 or 409 otherwise). The guest names its agents, so an id is refused that
+    the host's own Paseo, another run, a bot's turn or an existing transcript has; a parent outside the run is left out. The guest's agent
+    socket does not forward the route. The agents are in `workflow_run_agents` with their `container_id`,
+    archived: the recorded views show them closed, `agents` never has them, nothing can write to
+    them, and they count neither as the host's load nor as agents on record.
+  - *The last words.* Just before a container stops, at the run's end or as its next container
+    replaces it, the host reads once more (`HostConfig.BeforeRemove`), for at most 5 seconds. An ended
+    run's credential is revoked, so that report carries the removal's command, as the last checkpoint
+    does. A container left on a lost host sends nothing more.
+  - *Nothing waits for it.* Each container has its own pass, and a failure is tried again, up to 30 seconds
+    apart. No move, gate, land or removal fails for a transcript. What an agent said just before it was
+    archived can be missed, as reading an archived agent would start it again.
+  - *Limits.* 8,192 entries and 16 MiB an agent, 64 MiB and 500 agents a run. At a limit what is
+    stored stays, the other agents go on, `workflow_run_agents.transcript_limit` says whose limit it was, and the pages
+    and the API say what is missing. An entry over 8 MiB is replaced by a note.
+  - *When there is nothing.* The run page says why: the host's client is too old
+    (`hosts.run_transcripts_since`), the host is away, the container cannot be read
+    (`run_containers.transcripts_unread_since`), or the run ended before its host could send them.
+    Runs from before are not backfilled.
+- **Agent session files.** The run's agents write their CLI sessions in the container's `HOME`
   (`/work/home`: Claude Code's `.claude/projects`, Codex's `.codex/sessions`, agy's
   `.gemini/antigravity-cli/brain`, below), which goes with the
   container. After each checkpoint and at removal the host copies them
@@ -1851,7 +1878,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   Codex sends the gateway) when its date and time are real (Gregorian leap years, hours 00-23,
   minutes and seconds 00-59), else empty: a suffix after the UUID, another prefix, an impossible
   or malformed date or time, or upper case stand for no session, and the row is still kept. A copy that fails is logged; the move or removal goes on.
-- **The last transcripts.** The agents' CLIs still write as their container stops: its SIGTERM has
+- **The last session files.** The agents' CLIs still write as their container stops: its SIGTERM has
   the runner stop Paseo, and they flush, archive or even start a session. So a removal copies twice,
   before the stop (what there is, should the stop lose it) and after it, just before the run's
   directory goes; a kept checkout's removal does too. The credential's revocation and the network's
@@ -2322,7 +2349,8 @@ have or be able to pull, with this checkout's binary. One gate reads SQL and PDW
 limit, and then no container, network, network rule or directory of either is left and the host has
 revoked its credential. `INTELLIGENCE_BOT_GATE_FULL_LIMIT=1` waits for the real 30 seconds,
 `INTELLIGENCE_BOT_GATE_IMAGE` names another image by digest and `INTELLIGENCE_BOT_GATE_BINARY` another
-binary. A test that is killed can leave its `ir-<id>` container and network and its state directory
+binary. `TestBotTranscriptOnDocker` and `TestRunTranscriptOnDocker`, run the same way, have the real CLI
+work in a bot's and in a run's container, and read its words from the database before and after it goes. A test that is killed can leave its `ir-<id>` container and network and its state directory
 (`ir*` in the temporary directory).
 `INTELLIGENCE_REGISTRY_TEST=1` has `TestDockerRemovesOnlyAnUnusedImage` pull a small image and remove it.
 

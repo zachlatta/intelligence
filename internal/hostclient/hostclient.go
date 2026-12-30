@@ -15,12 +15,13 @@ type Report struct {
 	CollectedAt    time.Time     `json:"collectedAt"` // when the host read it
 	Version        string        `json:"version"`     // the client binary's commit
 	Paseo          PaseoStatus   `json:"paseo"`
-	StartRetryKeys bool          `json:"startRetryKeys"`         // understands stable creation keys on retry deliveries
-	ScopedRemove   bool          `json:"scopedRemove,omitempty"` // understands container-scoped abandoned run_container_remove
-	BotLanes       bool          `json:"botLanes"`               // gives each bot thread and routine a folder of its own (laneId)
-	BotKeepFiles   bool          `json:"botKeepFiles,omitempty"` // syncs companion skill files, and keeps those a bot command names (keepFiles)
-	BotSessions    bool          `json:"botSessions,omitempty"`  // keeps a container bot's session from one turn to the next (bot_sessions.go)
-	RunHandovers   bool          `json:"runHandovers,omitempty"` // hands a run's branch to the server and starts one from there (handover.go)
+	StartRetryKeys bool          `json:"startRetryKeys"`           // understands stable creation keys on retry deliveries
+	ScopedRemove   bool          `json:"scopedRemove,omitempty"`   // understands container-scoped abandoned run_container_remove
+	BotLanes       bool          `json:"botLanes"`                 // gives each bot thread and routine a folder of its own (laneId)
+	BotKeepFiles   bool          `json:"botKeepFiles,omitempty"`   // syncs companion skill files, and keeps those a bot command names (keepFiles)
+	BotSessions    bool          `json:"botSessions,omitempty"`    // keeps a container bot's session from one turn to the next (bot_sessions.go)
+	RunTranscripts bool          `json:"runTranscripts,omitempty"` // sends the transcripts of its V2 run containers' agents (run_transcript.go)
+	RunHandovers   bool          `json:"runHandovers,omitempty"`   // hands a run's branch to the server and starts one from there (handover.go)
 	Identity       *HostIdentity `json:"identity,omitempty"`
 }
 

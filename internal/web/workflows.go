@@ -1254,7 +1254,13 @@ func stepViews(r runRow, events []runEvent, visits []stepVisit, now time.Time) [
 type agentRow struct {
 	ID, Title, Provider, Model, Status, Parent string
 	Depth                                      int
+	Host                                       string // where it is: a V2 run's agents stay where each of its containers was
+	Container                                  bool   // it is a V2 run's, in its container
+	Limit                                      string // workflow_run_agents.transcript_limit
+	Entries                                    int    // a V2 run's: how many entries of its transcript are stored
 }
+
+func (a agentRow) URL() string { return "/hosts/" + a.Host + "/agents/" + a.ID }
 
 // runAgentsSQL reads a run's agent tree: $1 host, $2 roots, $3 live, $4 run, $5 finished_at.
 //
@@ -1287,9 +1293,64 @@ const runAgentsSQL = `WITH RECURSIVE members AS (
 		FROM members a JOIN tree t ON a.parent_id = t.id WHERE t.depth < 6)
 		SELECT id, title, provider, model, status, parent_id, depth FROM tree ORDER BY path`
 
+// containerAgentsSQL reads the agents of all of V2 run $1's containers, by when they started.
+const containerAgentsSQL = `SELECT h.agent_id, coalesce(h.agent ->> 'title', ''), coalesce(h.agent ->> 'provider', ''), coalesce(h.agent ->> 'model', ''),
+		` + fleet.ContainerAgentStatus + `, coalesce(h.agent ->> 'parent_id', ''), h.host, h.transcript_limit, h.transcript_entries
+	FROM workflow_run_agents h JOIN workflow_runs r ON r.id = h.run_id
+	WHERE h.run_id = $1 AND h.container_id <> ''
+	ORDER BY (h.agent ->> 'created_at')::timestamptz, h.agent_id`
+
+// containerAgents are a V2 run's agents as a tree in order. An earlier container's stay, so there may be more
+// than one orchestrator. The parents are the guest's word: an agent that they put in a circle is listed too.
+func containerAgents(ctx context.Context, p *pgxpool.Pool, run string) ([]agentRow, error) {
+	rows, err := p.Query(ctx, containerAgentsSQL, run)
+	if err != nil {
+		return nil, err
+	}
+	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (agentRow, error) {
+		a := agentRow{Container: true}
+		err := row.Scan(&a.ID, &a.Title, &a.Provider, &a.Model, &a.Status, &a.Parent, &a.Host, &a.Limit, &a.Entries)
+		return a, err
+	})
+	if err != nil || len(list) == 0 {
+		return nil, err
+	}
+	type key struct{ host, id string }
+	known, children, done := map[key]bool{}, map[key][]agentRow{}, map[key]bool{}
+	for _, a := range list {
+		known[key{a.Host, a.ID}] = true
+		children[key{a.Host, a.Parent}] = append(children[key{a.Host, a.Parent}], a)
+	}
+	out := make([]agentRow, 0, len(list))
+	var add func(a agentRow, depth int)
+	add = func(a agentRow, depth int) {
+		k := key{a.Host, a.ID}
+		if done[k] {
+			return
+		}
+		done[k], a.Depth = true, min(depth, 6)
+		out = append(out, a)
+		for _, c := range children[k] {
+			add(c, depth+1)
+		}
+	}
+	for _, a := range list {
+		if !known[key{a.Host, a.Parent}] {
+			add(a, 0)
+		}
+	}
+	for _, a := range list {
+		add(a, 0)
+	}
+	return out, nil
+}
+
 // runAgents are the run's project finder and orchestrator on its host, and the orchestrator's
-// sub-agents, theirs, and so on, as a tree in order.
+// sub-agents, theirs, and so on, as a tree in order; or, for a V2 run, its containers' (containerAgents).
 func runAgents(ctx context.Context, p *pgxpool.Pool, r runRow) ([]agentRow, error) {
+	if inside, err := containerAgents(ctx, p, r.ID); err != nil || len(inside) > 0 {
+		return inside, err
+	}
 	roots := []string{}
 	for _, id := range []string{r.ProjectAgent, r.Orchestrator} {
 		if id != "" {
@@ -1305,7 +1366,7 @@ func runAgents(ctx context.Context, p *pgxpool.Pool, r runRow) ([]agentRow, erro
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (agentRow, error) {
-		var a agentRow
+		a := agentRow{Host: r.Host}
 		err := row.Scan(&a.ID, &a.Title, &a.Provider, &a.Model, &a.Status, &a.Parent, &a.Depth)
 		return a, err
 	})
@@ -1918,12 +1979,15 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		var verdicts []gateVerdict
-		if !v2 {
-			if verdicts, err = readGateVerdicts(ctx, v.pool, id, run.Steps); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
+		verdicts, err := readGateVerdicts(ctx, v.pool, id, run.Steps)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		note, err := transcriptNote(ctx, v.pool, run, agents)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
 		environment, err := readRunEnvironment(ctx, v.pool, id)
 		if err != nil {
@@ -1967,7 +2031,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 		slices.Reverse(emails) // oldest first, as a thread reads
 		renderWorkflows(w, "run", map[string]any{"RunV2": v2, "GateVerdicts": verdicts, "Environment": environment, "Checkout": checkout, "EnvironmentTries": tries, "SignoffEnvironment": signoffEnvironment, "WithoutEnvironment": without,
 			"EnvironmentFailed": v2 && workflow.EnvironmentFailedStart(run.Error), "Version": cfg.Version, "Now": cfg.Now(), "Run": run, "WaitTarget": waitTarget, "Steps": stepViews(run, events, visits, cfg.Now()),
-			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "StartedBySchedule": startedBy, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
+			"Agents": agents, "TranscriptNote": note, "TranscriptURL": orchestratorURL(run, agents), "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "StartedBySchedule": startedBy, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
 			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil, "AskAhead": askAhead, "AskAheadNote": askAheadNote,
 			"DevboxTeardownAt": devboxTeardownAt, "DevboxTeardownIn": devboxTeardownIn,
 			"Dependencies": dependencies, "Dependents": dependents, "AskPrefill": askPrefill, "FollowUpModels": followUpModels, "ModelOverride": modelOverride, "ActiveStandingInputs": activeStanding, "LiveChecks": liveChecks, "Embed": embedded(w, r)})

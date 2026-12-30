@@ -1320,6 +1320,8 @@ agent, which starts a closed agent again. An agent's transcript is copied while 
 kept after Paseo closes it; one closed before syncing reached it has none until it is opened again.
 A transcript goes when its agent is gone from a connected host's report (archived), unless a
 workflow run retains that agent or it ran a bot's turn; a host that loses its daemon keeps its transcripts.
+Agents in containers have their own way here: a bot's turn (`docs/bots.md`) and a V2 run
+(`docs/runtime-and-security.md`, What the agents say, live).
 
 **Secrets in transcripts.** Before an entry is stored, what looks like a secret in any string of its item
 (object keys too) becomes `[REDACTED]`, and `kind`, `text` and what is made from them (interruptions, a

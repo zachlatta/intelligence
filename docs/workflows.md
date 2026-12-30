@@ -2990,7 +2990,10 @@ Their synced transcripts and last workspace diffs remain in `transcripts`, `tran
 and `workspace_diffs`; late transcript batches are accepted too. History preserves what the host
 reported, not unsynced messages. Archived agents appear closed in history and stay off the live
 fleet page. Confirmed archived transcript pages are read-only: they show neither Archive nor chat controls,
-and the commands API refuses agent writes with 409. `workflow_run_agents.archived` records absence
+and the commands API refuses agent writes with 409. A V2 run's agents, which its host reads in the
+run's container, are kept in the same tables with their `container_id`, those of each container the run
+had, and their pages are read-only and live while they work
+([What the agents say, live](runtime-and-security.md#run-containers-v2)). `workflow_run_agents.archived` records absence
 from a connected daemon's complete agent list. `archived_workflow_agents` also recognizes a
 successful archive command for that agent's workspace. An outage alone does not mark an agent
 archived or disable its controls; a prior confirmation survives an outage. Live closed agents

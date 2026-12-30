@@ -56,6 +56,8 @@ type Watcher struct {
 	RunContainers RunContainers
 	// BotContainerPoll is how often the host looks at a container bot turn's agent (0: 1s).
 	BotContainerPoll time.Duration
+	// RunTranscriptPoll is how often the host looks for what is new in its run containers' transcripts (0: 2s).
+	RunTranscriptPoll time.Duration
 	// DiagnoseProvider, when set, runs a provider diagnostic when a provider is in error state;
 	// nil runs `paseo provider diagnostic <provider>`.
 	DiagnoseProvider func(ctx context.Context, provider string) error
@@ -87,6 +89,7 @@ type Watcher struct {
 	botGateTimeout  time.Duration                    // a gate command's limit; default 30s (tests shorten it)
 	slowBotStart    time.Duration                    // a bot turn's start past this is logged; default 5s (tests shorten it)
 	botTranscripts  sync.Map                         // turn ID -> *botTranscript until the last upload or collection
+	runTranscripts  sync.Map                         // runner.RunContainerRef -> *runTranscript
 	botDirLocks     sync.Map                         // bot folder -> *sync.Mutex (lockBotDir)
 	logf            func(format string, args ...any) // default log.Printf
 

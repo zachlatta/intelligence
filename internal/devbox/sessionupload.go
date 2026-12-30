@@ -143,7 +143,7 @@ func noteAgentsTx(ctx context.Context, tx pgx.Tx, accountID int64, now time.Time
 		WHERE d.account_id = $3 AND d.ran_agent_at IS NULL AND d.ready_at IS NOT NULL AND d.state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
 		  AND (d.session_files > 0
 		    OR EXISTS (SELECT 1 FROM agents a WHERE a.host = d.host_name)
-		    OR EXISTS (SELECT 1 FROM workflow_run_agents a WHERE a.host = d.host_name)
+		    OR EXISTS (SELECT 1 FROM workflow_run_agents a WHERE a.host = d.host_name AND a.container_id = '')
 		    OR EXISTS (SELECT 1 FROM bot_turn_agents a WHERE a.host = d.host_name AND NOT (a.agent ? 'container_turn'))
 		    OR EXISTS (SELECT 1 FROM agent_minutes a WHERE a.host = d.host_name)
 		    OR EXISTS (SELECT 1 FROM commands c WHERE c.host = d.host_name AND c.kind = $2 AND c.sent_at IS NOT NULL AND c.status <> 'failed'))`,
@@ -156,7 +156,7 @@ func noteAgentsForBoxTx(ctx context.Context, tx pgx.Tx, boxID string, now time.T
 		WHERE d.id = $3 AND d.ran_agent_at IS NULL AND d.ready_at IS NOT NULL AND d.state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
 		  AND (d.session_files > 0
 		    OR EXISTS (SELECT 1 FROM agents a WHERE a.host = d.host_name)
-		    OR EXISTS (SELECT 1 FROM workflow_run_agents a WHERE a.host = d.host_name)
+		    OR EXISTS (SELECT 1 FROM workflow_run_agents a WHERE a.host = d.host_name AND a.container_id = '')
 		    OR EXISTS (SELECT 1 FROM bot_turn_agents a WHERE a.host = d.host_name AND NOT (a.agent ? 'container_turn'))
 		    OR EXISTS (SELECT 1 FROM agent_minutes a WHERE a.host = d.host_name)
 		    OR EXISTS (SELECT 1 FROM commands c WHERE c.host = d.host_name AND c.kind = $2 AND c.sent_at IS NOT NULL AND c.status <> 'failed'))`,

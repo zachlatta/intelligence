@@ -10,7 +10,8 @@ const PAGE = `<main data-run-id="run-1"><section id="chat">
   <h2><span id="stream-dot"></span>Live</h2><span id="stream-status"></span>
   <input type="checkbox" id="show-activity">
   <div id="agent-tabs"></div>
-  <div id="chat-scroll"><div id="chat-log"></div></div>
+  <div id="chat-scroll"><div id="chat-log"></div><p id="chat-empty">Waiting…</p></div>
+  <p id="transcript-note" hidden></p>
   <button id="jump-latest" hidden>Jump to latest</button>
   <a id="open-transcript" hidden></a>
 </section></main>`;
@@ -89,7 +90,7 @@ describe("workflows_run/chat.ts", () => {
   test("opens the run's stream and lists every agent's blocks and the run's moves in time order", () => {
     expect(es().url).toBe("/api/workflow-runs/run-1/stream");
     es().emit("run", state());
-    es().emit("agents", { agents: AGENTS });
+    es().emit("agents", { agents: AGENTS, note: "" });
     es().emit("run_event", event(1, "started", 0));
     es().emit("run_event", event(2, "next", 30, { toStep: 1, toStepTitle: "Build" }));
     es().emit("blocks", blocks("orch", 0, [[1, 10, "<p>orch one</p>"], [2, 40, "<p>orch two</p>"]], { reset: true }));
@@ -111,7 +112,7 @@ describe("workflows_run/chat.ts", () => {
   });
 
   test("a blocks event replaces the agent's blocks from its first seq on, and only that agent's", () => {
-    es().emit("agents", { agents: AGENTS });
+    es().emit("agents", { agents: AGENTS, note: "" });
     es().emit("blocks", blocks("build", 0, [[1, 1, "<p>a</p>"], [2, 2, "<p>tool running</p>"]], { reset: true }));
     es().emit("blocks", blocks("orch", 0, [[1, 3, "<p>o</p>"]], { reset: true }));
     es().emit("blocks", blocks("build", 2, [[2, 2, "<p>tool done</p>"], [3, 4, "<p>next</p>"]]));
@@ -124,7 +125,7 @@ describe("workflows_run/chat.ts", () => {
   });
 
   test("follows the newest while at the end; scrolled up, it stays put and counts what is new", () => {
-    es().emit("agents", { agents: AGENTS });
+    es().emit("agents", { agents: AGENTS, note: "" });
     es().emit("blocks", blocks("orch", 0, [[1, 1, "<p>1</p>"], [2, 2, "<p>2</p>"], [3, 3, "<p>3</p>"]], { reset: true }));
     es().emit("ready", state());
     expect(scroller.scrollTop).toBe(scroller.scrollHeight - 400);
@@ -148,7 +149,7 @@ describe("workflows_run/chat.ts", () => {
   });
 
   test("an agent's tab shows its blocks and the run's moves alone", () => {
-    es().emit("agents", { agents: AGENTS });
+    es().emit("agents", { agents: AGENTS, note: "" });
     es().emit("run_event", event(1, "next", 5, { toStepTitle: "Build" }));
     es().emit("run_event", event(2, "status", 6));
     es().emit("blocks", blocks("orch", 0, [[1, 1, "<p>o1</p>"]], { reset: true }));
@@ -162,6 +163,17 @@ describe("workflows_run/chat.ts", () => {
     expect(link.getAttribute("href")).toBe("/hosts/host-1/agents/build");
     (document.querySelector('.agent-tab[data-agent=""]') as HTMLButtonElement).click();
     expect(shown().length).toBe(4);
+  });
+
+  test("a note says what is missing in place of waiting, and the link leads only to a listed agent", () => {
+    const note = document.getElementById("transcript-note") as HTMLElement;
+    const waiting = document.getElementById("chat-empty") as HTMLElement;
+    const link = document.getElementById("open-transcript") as HTMLAnchorElement;
+    es().emit("agents", { agents: [], note: "The container cannot be read just now." });
+    expect([note.hidden, note.textContent, waiting.hidden, link.hidden]).toEqual([false, "The container cannot be read just now.", true, true]);
+    // a second container has its own orchestrator: the link is to the newest
+    es().emit("agents", { agents: [agent("old", "orchestrator", "Before", "closed"), agent("new", "orchestrator", "Now")], note: "" });
+    expect([note.hidden, waiting.hidden, link.hidden, link.getAttribute("href")]).toEqual([true, false, false, "/hosts/host-1/agents/new"]);
   });
 
   test("activity updates are quiet lines, shown on request; a move tells the page to refresh", () => {
@@ -190,7 +202,7 @@ describe("workflows_run/chat.ts", () => {
   });
 
   test("a truncated transcript links to the whole; done closes the stream", () => {
-    es().emit("agents", { agents: AGENTS });
+    es().emit("agents", { agents: AGENTS, note: "" });
     es().emit("blocks", blocks("orch", 151, [[151, 9, "<p>late</p>"]], { reset: true, truncated: true }));
     const earlier = document.querySelector<HTMLAnchorElement>(".ci-earlier a");
     expect(earlier?.getAttribute("href")).toBe("/hosts/host-1/agents/orch");

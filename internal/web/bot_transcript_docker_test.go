@@ -44,18 +44,7 @@ func TestBotTranscriptOnDocker(t *testing.T) {
 			}
 			stop, block, delta = "end_turn", map[string]any{"type": "text", "text": ""}, map[string]any{"type": "text_delta", "text": "Picked " + fruit + "."}
 		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		send := func(kind string, data map[string]any) {
-			data["type"] = kind
-			raw, _ := json.Marshal(data)
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, raw)
-		}
-		send("message_start", map[string]any{"message": map[string]any{"type": "message", "id": fmt.Sprint("msg_", time.Now().UnixNano()), "role": "assistant", "model": "claude-opus-5-5", "content": []any{}, "usage": map[string]int{"input_tokens": 100, "output_tokens": 1}}})
-		send("content_block_start", map[string]any{"index": 0, "content_block": block})
-		send("content_block_delta", map[string]any{"index": 0, "delta": delta})
-		send("content_block_stop", map[string]any{"index": 0})
-		send("message_delta", map[string]any{"delta": map[string]string{"stop_reason": stop}, "usage": map[string]int{"output_tokens": 10}})
-		send("message_stop", map[string]any{})
+		claudeStreams(w, stop, block, delta)
 	}))
 	g := newV2RigWith(t, func(c *runner.HostConfig, _ string) {
 		c.GatewayURL = "http://" + at.String()
@@ -102,4 +91,20 @@ func TestBotTranscriptOnDocker(t *testing.T) {
 		}
 		first = turn
 	}
+}
+
+// claudeStreams is a Claude model's answer of one content block, as its API streams it.
+func claudeStreams(w http.ResponseWriter, stop string, block, delta map[string]any) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	send := func(kind string, data map[string]any) {
+		data["type"] = kind
+		raw, _ := json.Marshal(data)
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, raw)
+	}
+	send("message_start", map[string]any{"message": map[string]any{"type": "message", "id": fmt.Sprint("msg_", time.Now().UnixNano()), "role": "assistant", "model": "claude-opus-5-5", "content": []any{}, "usage": map[string]int{"input_tokens": 100, "output_tokens": 1}}})
+	send("content_block_start", map[string]any{"index": 0, "content_block": block})
+	send("content_block_delta", map[string]any{"index": 0, "delta": delta})
+	send("content_block_stop", map[string]any{"index": 0})
+	send("message_delta", map[string]any{"delta": map[string]string{"stop_reason": stop}, "usage": map[string]int{"output_tokens": 10}})
+	send("message_stop", map[string]any{})
 }

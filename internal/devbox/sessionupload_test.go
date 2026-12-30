@@ -414,6 +414,13 @@ func TestWhichBoxesUploadLast(t *testing.T) {
 		b.exec(`DELETE FROM agents WHERE host = $1`, uploadHost)
 		b.exec(`INSERT INTO bot_turn_agents (host, agent_id, workspace_id, agent, workspace, captured_at, archived)
 			VALUES ($1, 'guest', 'box', '{"container_turn":"turn"}', '{}', $2, true)`, uploadHost, t0)
+		const id = "aaaaaaaa-0000-4000-8000-000000000001"
+		b.exec(`INSERT INTO workflows (id, account_id, name, version, created_at, updated_at) SELECT $2::uuid, account_id, 'inside', 1, $3, $3 FROM devbox_instances WHERE id = $1`, b.id, id, t0)
+		b.exec(`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) SELECT id, 1, account_id, '{}', created_at FROM workflows WHERE id = $1`, id)
+		b.exec(`INSERT INTO workflow_runs (id, account_id, workflow_id, version, host, title, input, status, runtime, created_at, updated_at, finished_at)
+			SELECT id, account_id, id, 1, $2, 'inside', '', 'succeeded', 'container', $3, $3, $3 FROM workflows WHERE id = $1`, id, uploadHost, t0)
+		b.exec(`INSERT INTO workflow_run_agents (run_id, host, agent_id, agent, workspace, captured_at, archived, container_id)
+			VALUES ($1, $2, 'guest-2', '{}', '{}', $3, true, 'ir-x-g0')`, id, uploadHost, t0)
 		b.tick(t0.Add(time.Minute))
 		if b.text(`SELECT ran_agent_at FROM devbox_instances WHERE id = $1`, b.id) != "" {
 			t.Fatal("a container counted as a host agent")

@@ -298,6 +298,15 @@ type apiRunAgent struct {
 	Status   string `json:"status"`
 	ParentID string `json:"parentId,omitempty"`
 	Depth    int    `json:"depth"`
+	Host     string `json:"host,omitempty"` // when it is not the run's: a V2 run's earlier container was elsewhere
+}
+
+func newAPIRunAgent(run runRow, ag agentRow) apiRunAgent {
+	out := apiRunAgent{ID: ag.ID, Title: ag.Title, Provider: ag.Provider, Model: ag.Model, Status: ag.Status, ParentID: ag.Parent, Depth: ag.Depth}
+	if ag.Host != run.Host {
+		out.Host = ag.Host
+	}
+	return out
 }
 
 type apiRunDetail struct {
@@ -313,6 +322,7 @@ type apiTranscriptSummary struct {
 	Epoch      string     `json:"epoch,omitempty"`
 	SyncedAt   *time.Time `json:"syncedAt,omitempty"`
 	EntryCount int        `json:"entryCount"`
+	Limit      string     `json:"limit,omitempty"` // whose limit cut it short: agent or run
 }
 
 type apiTranscriptEntry struct {
@@ -707,10 +717,7 @@ func (a *app) apiGetRun(c apiCaller) http.HandlerFunc {
 		}
 		agents := make([]apiRunAgent, len(agentRows))
 		for i, ag := range agentRows {
-			agents[i] = apiRunAgent{
-				ID: ag.ID, Title: ag.Title, Provider: ag.Provider, Model: ag.Model,
-				Status: ag.Status, ParentID: ag.Parent, Depth: ag.Depth,
-			}
+			agents[i] = newAPIRunAgent(row, ag)
 		}
 		writeJSON(w, apiRunDetail{
 			apiRunSummary: runSummaryFromRow(row),
@@ -743,18 +750,13 @@ func (a *app) apiListRunTranscripts(c apiCaller) http.HandlerFunc {
 		}
 		out := make([]apiTranscriptSummary, len(agentRows))
 		for i, ag := range agentRows {
-			ts := apiTranscriptSummary{
-				apiRunAgent: apiRunAgent{
-					ID: ag.ID, Title: ag.Title, Provider: ag.Provider, Model: ag.Model,
-					Status: ag.Status, ParentID: ag.Parent, Depth: ag.Depth,
-				},
-			}
+			ts := apiTranscriptSummary{apiRunAgent: newAPIRunAgent(row, ag), Limit: ag.Limit}
 			var epoch string
 			var synced time.Time
 			var count int
 			err := c.pool.QueryRow(ctx, `SELECT t.epoch, t.synced_at,
 				(SELECT count(*) FROM transcript_entries e WHERE e.host = t.host AND e.agent_id = t.agent_id)::int
-				FROM transcripts t WHERE t.host = $1 AND t.agent_id = $2`, row.Host, ag.ID).Scan(&epoch, &synced, &count)
+				FROM transcripts t WHERE t.host = $1 AND t.agent_id = $2`, ag.Host, ag.ID).Scan(&epoch, &synced, &count)
 			if err == nil {
 				s := synced.UTC()
 				ts.Epoch = epoch
@@ -766,7 +768,16 @@ func (a *app) apiListRunTranscripts(c apiCaller) http.HandlerFunc {
 			}
 			out[i] = ts
 		}
-		writeJSON(w, map[string]any{"runId": id, "host": row.Host, "transcripts": out})
+		note, err := transcriptNote(ctx, c.pool, row, agentRows)
+		if err != nil {
+			apiError(w, http.StatusInternalServerError, "could not read transcript metadata")
+			return
+		}
+		answer := map[string]any{"runId": id, "host": row.Host, "transcripts": out}
+		if note != "" {
+			answer["note"] = note
+		}
+		writeJSON(w, answer)
 	}
 }
 
@@ -790,14 +801,14 @@ func (a *app) apiGetRunTranscript(c apiCaller) http.HandlerFunc {
 			apiError(w, http.StatusInternalServerError, "could not read run agents")
 			return
 		}
-		belongs := false
+		host := ""
 		for _, ag := range agentRows {
 			if ag.ID == agentID {
-				belongs = true
+				host = ag.Host
 				break
 			}
 		}
-		if !belongs {
+		if host == "" {
 			apiError(w, http.StatusNotFound, "no such agent in this run")
 			return
 		}
@@ -826,10 +837,10 @@ func (a *app) apiGetRunTranscript(c apiCaller) http.HandlerFunc {
 			}
 			limit = int(n)
 		}
-		tr, err := c.reg.TranscriptPage(ctx, row.Host, agentID, fromSeq, limit+1)
+		tr, err := c.reg.TranscriptPage(ctx, host, agentID, fromSeq, limit+1)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeJSON(w, map[string]any{
-				"runId": id, "agentId": agentID, "host": row.Host,
+				"runId": id, "agentId": agentID, "host": host,
 				"epoch": "", "entries": []apiTranscriptEntry{}, "hasMore": false,
 			})
 			return
@@ -855,7 +866,7 @@ func (a *app) apiGetRunTranscript(c apiCaller) http.HandlerFunc {
 		writeJSON(w, map[string]any{
 			"runId":    id,
 			"agentId":  agentID,
-			"host":     row.Host,
+			"host":     host,
 			"epoch":    epoch,
 			"syncedAt": syncedAt.UTC(),
 			"entries":  entries,
@@ -1051,7 +1062,7 @@ func (a *app) apiStreamRun(c apiCaller) http.HandlerFunc {
 			}
 		}()
 
-		syncAgentSubs := func(host string, agents []agentRow) {
+		syncAgentSubs := func(agents []agentRow) {
 			if !includeTranscripts {
 				return
 			}
@@ -1059,7 +1070,7 @@ func (a *app) apiStreamRun(c apiCaller) http.HandlerFunc {
 				if _, exists := transcriptStops[ag.ID]; exists {
 					continue
 				}
-				ch, stop := a.changes.Subscribe(fleet.TranscriptTopic(host, ag.ID))
+				ch, stop := a.changes.Subscribe(fleet.TranscriptTopic(ag.Host, ag.ID))
 				done := make(chan struct{})
 				go func() {
 					for {
@@ -1091,10 +1102,10 @@ func (a *app) apiStreamRun(c apiCaller) http.HandlerFunc {
 			if err != nil {
 				return err
 			}
-			syncAgentSubs(rr.Host, agents)
+			syncAgentSubs(agents)
 			for _, ag := range agents {
 				var epoch string
-				err := c.pool.QueryRow(ctx, `SELECT epoch FROM transcripts WHERE host = $1 AND agent_id = $2`, rr.Host, ag.ID).Scan(&epoch)
+				err := c.pool.QueryRow(ctx, `SELECT epoch FROM transcripts WHERE host = $1 AND agent_id = $2`, ag.Host, ag.ID).Scan(&epoch)
 				if errors.Is(err, pgx.ErrNoRows) {
 					continue
 				}
@@ -1108,7 +1119,7 @@ func (a *app) apiStreamRun(c apiCaller) http.HandlerFunc {
 				} else {
 					cur = nil
 				}
-				tr, err := c.reg.Transcript(ctx, rr.Host, ag.ID, fromSeq)
+				tr, err := c.reg.Transcript(ctx, ag.Host, ag.ID, fromSeq)
 				if errors.Is(err, pgx.ErrNoRows) {
 					continue
 				}

@@ -313,6 +313,7 @@ type runStreamAgent struct {
 // runStreamAgents is "agents": the run's agents, in tree order, whenever they change.
 type runStreamAgents struct {
 	Agents []runStreamAgent `json:"agents"`
+	Note   string           `json:"note"` // why none of their messages are there, or what is missing from them; "" for nothing
 }
 
 // runStreamEvent is "run_event": one of the run's events (a move, an ask, a reply, an activity

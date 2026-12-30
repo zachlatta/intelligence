@@ -46,7 +46,17 @@ var blocksTmpl = transcriptTmpl
 // agentContext finds an agent on host, its workspace and the other agents in that workspace. It
 // reads that workspace alone (fleet.Registry.AgentWorkspace), not the whole fleet.
 func agentContext(r *http.Request, reg *fleet.Registry, host, agentID string) (*fleet.AgentView, *fleet.WorkspaceAgents, []fleet.AgentView, error) {
-	return reg.AgentWorkspace(r.Context(), host, agentID)
+	agent, ws, siblings, err := reg.AgentWorkspace(r.Context(), host, agentID)
+	if err != nil || agent == nil {
+		return agent, ws, siblings, err
+	}
+	if agent.Container, err = reg.RunContainerAgent(r.Context(), host, agentID); err != nil {
+		return nil, nil, nil, err
+	}
+	if agent.Container != nil {
+		agent.Status = agent.Container.Status // its record says closed: the host's own Paseo has no such agent
+	}
+	return agent, ws, siblings, nil
 }
 
 // working: the agent is in a turn (or starting one), so it is doing work right now.

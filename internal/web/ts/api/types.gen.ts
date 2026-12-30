@@ -198,6 +198,7 @@ export interface RunStreamAgent {
 
 export interface RunStreamAgents {
   agents: RunStreamAgent[];
+  note: string;
 }
 
 export interface RunStreamEvent {

@@ -555,7 +555,9 @@ origin (another site's request is refused with 403), and those with a body must 
     the idempotency payload.
   - `GET /api/workflow-api/runs?status=&limit=&cursor=`: lists runs of this workflow, newest first.
   - `GET /api/workflow-api/runs/{id}`: one run's state, steps, events (including `apiKeyId` / `apiKeyName`) and agents (404 outside this workflow).
-  - `GET /api/workflow-api/runs/{id}/transcripts`: the run's agents and their transcript metadata.
+  - `GET /api/workflow-api/runs/{id}/transcripts`: the run's agents and their transcript metadata:
+    `limit` (`agent` or `run`) on one that was cut short, `host` on one that is not on the run's, and a
+    `note` when a V2 run's are missing, with why.
   - `GET /api/workflow-api/runs/{id}/transcripts/{agentId}?from_seq=&after_seq=&limit=`: one agent's
     synced transcript entries (404 if the agent does not belong to this run). Poll with `from_seq`
     (inclusive) rather than `after_seq` to observe in-place growth of the newest streaming entry.
@@ -593,7 +595,8 @@ origin (another site's request is refused with 403), and those with a body must 
 - `GET /api/workflow-runs/{id}/stream`: Server-Sent Events that keep the run page live, read
   through the signed-in account's read-only role (401 signed out, 404 for a run it cannot see).
   `run` (status, step, current activity) first and on every change; `agents` (the run's agents in
-  tree order, each with its role and transcript link) first and on every change; `run_event`, each
+  tree order, each with its role and transcript link) first and on every change, with a `note` when some of what
+  they said is missing, or why none of it is there; `run_event`, each
   of `workflow_run_events` rendered as the page shows it, with its step titles and whether it is
   a move; `blocks`, each agent's transcript as the transcript page's blocks (a message, reasoning,
   or a run of tool calls folded to one line each), starting from its last 150 entries, then its

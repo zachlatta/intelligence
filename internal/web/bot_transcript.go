@@ -31,30 +31,8 @@ func (a *app) botTurnTranscript(acct accounts.Account, host string) http.Handler
 			}
 		}
 		var s runner.BotTranscript
-		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, runner.MaxBotTranscriptBytes))
-		d.DisallowUnknownFields()
-		if err := d.Decode(&s); err != nil {
-			var large *http.MaxBytesError
-			if errors.As(err, &large) || errors.Is(err, runner.ErrBotTranscriptLimit) {
-				workflowMessage(w, 413, "transcript too large")
-				return
-			}
-			workflowMessage(w, 400, "invalid transcript")
+		if !decodeTranscript(w, r, &s, func() *runner.BotTranscript { return &s }) {
 			return
-		}
-		if d.Decode(new(json.RawMessage)) != io.EOF || s.Epoch == "" || len(s.Epoch) > 256 || len(s.Entries) == 0 {
-			workflowMessage(w, 400, "invalid snapshot")
-			return
-		}
-		last := -1
-		for _, e := range s.Entries {
-			var item struct{ Type string }
-			if e.SeqStart <= last || e.SeqEnd < e.SeqStart || e.SeqEnd > math.MaxInt32 ||
-				json.Unmarshal(e.Item, &item) != nil || item.Type == "" {
-				workflowMessage(w, 400, "invalid entry")
-				return
-			}
-			last = e.SeqStart
 		}
 		err := a.reg.StoreBotTranscript(r.Context(), acct.ID, host, turn, box, collect, s, a.cfg.Now())
 		if errors.Is(err, fleet.ErrUnknownAgent) {
@@ -68,4 +46,43 @@ func (a *app) botTurnTranscript(acct accounts.Account, host string) http.Handler
 		}
 		writeJSON(w, map[string]any{})
 	}
+}
+
+// decodeTranscript reads a container's transcript request into in, and checks the entries that transcript finds
+// there (nil: it has none). It answers the refusal itself.
+func decodeTranscript(w http.ResponseWriter, r *http.Request, in any, transcript func() *runner.BotTranscript) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, runner.MaxBotTranscriptBytes))
+	d.DisallowUnknownFields()
+	if err := d.Decode(in); err != nil {
+		var large *http.MaxBytesError
+		if errors.As(err, &large) || errors.Is(err, runner.ErrBotTranscriptLimit) {
+			workflowMessage(w, 413, "transcript too large")
+			return false
+		}
+		workflowMessage(w, 400, "invalid transcript")
+		return false
+	}
+	if d.Decode(new(json.RawMessage)) != io.EOF {
+		workflowMessage(w, 400, "invalid transcript")
+		return false
+	}
+	s := transcript()
+	if s == nil {
+		return true
+	}
+	if s.Epoch == "" || len(s.Epoch) > 256 || len(s.Entries) == 0 {
+		workflowMessage(w, 400, "invalid snapshot")
+		return false
+	}
+	last := -1
+	for _, e := range s.Entries {
+		var item struct{ Type string }
+		if e.SeqStart <= last || e.SeqEnd < e.SeqStart || e.SeqEnd > math.MaxInt32 ||
+			json.Unmarshal(e.Item, &item) != nil || item.Type == "" {
+			workflowMessage(w, 400, "invalid entry")
+			return false
+		}
+		last = e.SeqStart
+	}
+	return true
 }

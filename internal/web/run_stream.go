@@ -82,7 +82,7 @@ func (a *app) runPageStream(v viewer) http.HandlerFunc {
 		w.WriteHeader(http.StatusOK)
 
 		s := &runPageStreamer{a: a, v: v, w: w, flusher: flusher, ctx: ctx, id: id, cursor: cursor,
-			subs: map[string]func(){}, dirty: map[string]bool{}, wake: make(chan struct{}, 1)}
+			hosts: map[string]string{}, subs: map[string]func(){}, dirty: map[string]bool{}, wake: make(chan struct{}, 1)}
 		defer s.stopSubs()
 		if err := s.snapshot(row); err != nil {
 			s.fail(err)
@@ -132,7 +132,10 @@ func (a *app) runPageStream(v viewer) http.HandlerFunc {
 				}
 				return
 			case <-ticker.C:
-				// a missed wake costs at most an interval
+				// a missed wake costs at most an interval, and nothing wakes for a host that went away
+				if err := s.syncAgents(); err != nil {
+					return
+				}
 				if err := s.flushAll(); err != nil {
 					return
 				}
@@ -189,6 +192,8 @@ type runPageStreamer struct {
 	row    runRow
 	state  runStreamRun
 	agents []runStreamAgent
+	hosts  map[string]string // each agent's host
+	note   string            // transcriptNote
 
 	mu    sync.Mutex
 	subs  map[string]func() // agent id -> stop following its transcript
@@ -289,11 +294,20 @@ func (s *runPageStreamer) syncAgents() error {
 			role = "orchestrator"
 		case s.row.ProjectAgent:
 			role = "project"
+		default:
+			if ag.Container && ag.Depth == 0 { // an earlier container's
+				role = "orchestrator"
+			}
 		}
 		agents = append(agents, runStreamAgent{ID: ag.ID, Title: ag.Title, Provider: ag.Provider, Model: ag.Model, Status: ag.Status,
-			ParentID: ag.Parent, Depth: ag.Depth, Role: role, URL: "/hosts/" + s.row.Host + "/agents/" + ag.ID})
+			ParentID: ag.Parent, Depth: ag.Depth, Role: role, URL: ag.URL()})
+		s.hosts[ag.ID] = ag.Host
 	}
-	if s.agents != nil && slices.Equal(agents, s.agents) {
+	note, err := transcriptNote(s.ctx, s.v.pool, s.row, rows)
+	if err != nil {
+		return err
+	}
+	if s.agents != nil && slices.Equal(agents, s.agents) && note == s.note {
 		return nil
 	}
 	added := []string{}
@@ -306,8 +320,8 @@ func (s *runPageStreamer) syncAgents() error {
 			added = append(added, ag.ID)
 		}
 	}
-	s.agents = agents
-	if err := s.send("agents", "", runStreamAgents{Agents: agents}); err != nil {
+	s.agents, s.note = agents, note
+	if err := s.send("agents", "", runStreamAgents{Agents: agents, Note: note}); err != nil {
 		return err
 	}
 	for _, id := range added {
@@ -320,7 +334,7 @@ func (s *runPageStreamer) syncAgents() error {
 
 // follow marks agent dirty, and wakes the stream, whenever its transcript changes.
 func (s *runPageStreamer) follow(agent string) {
-	ch, stop := s.a.changes.Subscribe(fleet.TranscriptTopic(s.row.Host, agent))
+	ch, stop := s.a.changes.Subscribe(fleet.TranscriptTopic(s.hosts[agent], agent))
 	done := make(chan struct{})
 	go func() {
 		for {
@@ -383,7 +397,7 @@ func (s *runPageStreamer) flushAll() error {
 // grown, a tool call finished, or more blocks followed), or, for a transcript it has not sent (or
 // one the host replaced), from its last runStreamTail entries; nothing when the tail is unchanged.
 func (s *runPageStreamer) flushAgent(agent string) error {
-	out, pos, ok, err := agentStreamBlocks(s.ctx, s.a.cfg.Now(), s.v, s.row.Host, agent, s.cursor.agents[agent])
+	out, pos, ok, err := agentStreamBlocks(s.ctx, s.a.cfg.Now(), s.v, s.hosts[agent], agent, s.cursor.agents[agent])
 	if err != nil || pos == nil {
 		return err
 	}

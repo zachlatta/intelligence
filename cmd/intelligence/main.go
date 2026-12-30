@@ -1432,6 +1432,7 @@ func runHost(ctx context.Context) error {
 		cfg := c.Runner.managerConfig()
 		keys := b.Link.Keys
 		cfg.Server, cfg.Key, cfg.Logf = c.Server, func() (string, error) { return keys.Key(ctx) }, log.Printf
+		cfg.BeforeRemove = b.Watcher.LastRunTranscripts
 		if n, ok := cfg.Network.(*netfw.Manager); ok {
 			if _, err := n.Reconcile(ctx); err != nil {
 				log.Printf("run networks: %v", err)

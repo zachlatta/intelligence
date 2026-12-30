@@ -52,9 +52,10 @@ type WorkspaceAgents struct {
 type AgentView struct {
 	PermissionStuck bool `json:"permissionStuck"`
 	hostclient.Agent
-	TranscriptSynced  bool `json:"transcriptSynced"`
-	TranscriptEntries int  `json:"transcriptEntries"` // 0 from ListWithoutEntryCounts
-	Archived          bool `json:"archived"`
+	TranscriptSynced  bool               `json:"transcriptSynced"`
+	TranscriptEntries int                `json:"transcriptEntries"` // 0 from ListWithoutEntryCounts
+	Archived          bool               `json:"archived"`
+	Container         *RunContainerAgent `json:"-"` // what is known of a run container's agent (Registry.RunContainerAgent); nil for the host's own
 }
 
 type Registry struct{ p *pgxpool.Pool }
@@ -92,8 +93,8 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 			if err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, "UPDATE hosts SET start_retry_keys = $3, scoped_remove = $4, bot_lanes = $5, bot_keep_files = $6, run_handovers = $7, bot_sessions = $8 WHERE name = $1 AND stream_id = $2",
-				rep.Name, stream, rep.StartRetryKeys, rep.ScopedRemove, rep.BotLanes, rep.BotKeepFiles, rep.RunHandovers, rep.BotSessions); err != nil {
+			if _, err := tx.Exec(ctx, "UPDATE hosts SET start_retry_keys = $3, scoped_remove = $4, bot_lanes = $5, bot_keep_files = $6, run_handovers = $7, bot_sessions = $8, run_transcripts_since = CASE WHEN $9 THEN coalesce(run_transcripts_since, $10) END WHERE name = $1 AND stream_id = $2",
+				rep.Name, stream, rep.StartRetryKeys, rep.ScopedRemove, rep.BotLanes, rep.BotKeepFiles, rep.RunHandovers, rep.BotSessions, rep.RunTranscripts, at); err != nil {
 				return err
 			}
 			// Only wake legacy-refused cleanups when ScopedRemove transitions to true on this

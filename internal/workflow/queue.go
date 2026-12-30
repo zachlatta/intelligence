@@ -581,7 +581,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		LEFT JOIN LATERAL (
 			SELECT coalesce(sum(m.mem_max), 0)::bigint AS bytes, coalesce(bool_or(m.waits_for_tests), false) AS in_test_line,
 				coalesce(sum(m.cpu_seconds), 0)::float8 / 60 AS cores
-			FROM (SELECT agent_id FROM workflow_run_agents WHERE run_id = r.id
+			FROM (SELECT agent_id FROM workflow_run_agents WHERE run_id = r.id AND container_id = ''
 				UNION SELECT r.orchestrator_id WHERE r.orchestrator_id <> ''
 				UNION SELECT r.project_agent_id WHERE r.project_agent_id <> '') members
 			JOIN agent_minutes m ON m.host = r.host AND m.agent_id = members.agent_id AND m.minute = $2

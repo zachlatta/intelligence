@@ -152,7 +152,7 @@ func (f *runAgentsFixture) check() []agentRow {
 		f.t.Fatal(err)
 	}
 	want, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (agentRow, error) {
-		var a agentRow
+		a := agentRow{Host: r.Host}
 		err := row.Scan(&a.ID, &a.Title, &a.Provider, &a.Model, &a.Status, &a.Parent, &a.Depth)
 		return a, err
 	})

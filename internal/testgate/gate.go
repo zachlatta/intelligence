@@ -41,15 +41,17 @@ var dockerTests = []string{
 }
 
 // webDockerTests need internal/web's test server and database beside the Docker daemon.
-var webDockerTests = []string{"TestBotGateOnDocker", "TestBotTranscriptOnDocker"}
+var webDockerTests = []string{"TestBotGateOnDocker", "TestBotTranscriptOnDocker", "TestRunTranscriptOnDocker"}
 
-// botGateCode is what runs a container bot's gate or saves its transcript outside internal/runner: a change to it needs
+// botGateCode is what runs a container bot's gate or saves a container's transcripts outside internal/runner: a change to it needs
 // webDockerTests too.
 var botGateCode = []string{
 	"internal/cli/sqlcli.go", "internal/fleet/bot_transcript.go", "internal/hostclient/bot_containers.go",
-	"internal/hostclient/bot_transcript.go", "internal/hostclient/bots.go", "internal/runcreds/runcreds.go",
+	"internal/hostclient/bot_transcript.go", "internal/hostclient/bots.go", "internal/hostclient/container_transcript.go",
+	"internal/hostclient/run_transcript.go", "internal/fleet/run_transcript.go", "internal/runcreds/runcreds.go",
 	"internal/secretbroker/broker.go", "internal/secretbroker/pdw.go", "internal/web/bot_containers.go",
 	"internal/web/bot_gate_docker_test.go", "internal/web/bot_transcript.go", "internal/web/bot_transcript_docker_test.go",
+	"internal/web/run_transcript.go", "internal/web/run_transcript_docker_test.go",
 	"internal/web/run_credentials.go",
 }
 

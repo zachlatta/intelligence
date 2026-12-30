@@ -28,14 +28,23 @@ type gateVerdict struct {
 
 func (g gateVerdict) Who() string { return cmp.Or(g.Title, g.Agent) }
 
-// readGateVerdicts are run runID's, a V1 run's, in the order they were given.
+// URL is the reviewer's transcript page, "" when the server does not know the agent (a V2 run whose host did not
+// send its container's).
+func (g gateVerdict) URL() string {
+	if g.Host == "" {
+		return ""
+	}
+	return "/hosts/" + g.Host + "/agents/" + g.Agent
+}
+
+// readGateVerdicts are run runID's, in the order they were given.
 func readGateVerdicts(ctx context.Context, p *pgxpool.Pool, runID string, steps []workflow.Step) ([]gateVerdict, error) {
 	rows, err := p.Query(ctx, `SELECT a.step, a.result, a.agent_id, coalesce(h.agent->>'title', ''), coalesce(h.agent->>'provider', ''), coalesce(h.agent->>'model', ''),
-			coalesce(h.host, r.host), a.work, a.sha, a.report_name, a.log_tail, '' AS unchecked, a.created_at AS at,
+			coalesce(h.host, CASE WHEN r.runtime = 'paseo' THEN r.host END, ''), a.work, a.sha, a.report_name, a.log_tail, '' AS unchecked, a.created_at AS at,
 			(SELECT max(g.passed_at) FROM gate_passes g WHERE g.attestation_id = a.id)
 		FROM gate_attestations a JOIN workflow_runs r ON r.id = a.run_id
 		LEFT JOIN LATERAL (SELECT host, agent FROM workflow_run_agents WHERE run_id = a.run_id AND agent_id = a.agent_id ORDER BY captured_at DESC LIMIT 1) h ON true
-		WHERE a.run_id = $1 AND a.kind = 'review' AND r.runtime = 'paseo'
+		WHERE a.run_id = $1 AND a.kind = 'review'
 		UNION ALL
 		SELECT step, '', '', '', '', '', '', '', '', '', '', unchecked, passed_at, passed_at FROM gate_passes WHERE run_id = $1 AND unchecked <> ''
 		ORDER BY at`, runID)

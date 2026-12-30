@@ -97,7 +97,7 @@ func optionalDockerSkip(key, log string) bool {
 	switch key {
 	case "runner/TestStandbyOnDocker":
 		return reason == "needs a pinned local runner image" || strings.HasPrefix(reason, noFence)
-	case "web/TestBotGateOnDocker", "web/TestBotTranscriptOnDocker":
+	case "web/TestBotGateOnDocker", "web/TestBotTranscriptOnDocker", "web/TestRunTranscriptOnDocker":
 		return strings.HasPrefix(reason, noFence) || strings.HasPrefix(reason, "this host may not pull the runtime image (INTELLIGENCE_BOT_GATE_IMAGE): ")
 	case "runner/TestDockerRemovesOnlyAnUnusedImage":
 		return reason == "set INTELLIGENCE_REGISTRY_TEST=1 to pull an image and remove it" ||

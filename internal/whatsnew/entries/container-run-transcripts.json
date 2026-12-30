@@ -1,0 +1,8 @@
+{
+  "id": "container-run-transcripts",
+  "released": "2026-12-30",
+  "title": "Follow a V2 run’s agents as they work",
+  "summary": "A V2 run’s page now shows what its agents say and do, live, and keeps it after the run ends. Open a run from Workflows: pick an agent’s tab, or open its full transcript. If something could not be saved, the page says why.",
+  "media": "container-run-transcripts.png",
+  "mediaAlt": "The Activity card of a V2 run, with tabs for its orchestrator and builder and the builder’s messages and test commands."
+}

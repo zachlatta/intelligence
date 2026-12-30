@@ -19,17 +19,27 @@ type containerTurn struct {
 // StoreBotTranscript records only the agent already assigned to a turn. The host,
 // container and turn come from the authenticated request, never the guest.
 func (r *Registry) StoreBotTranscript(ctx context.Context, account int64, host, turn, container, collect string, s runner.BotTranscript, at time.Time) error {
+	return r.storeTranscript(ctx, snapshotBatch(host, s), at, &containerTurn{account, turn, container, collect})
+}
+
+// containerOwner is the container that a transcript is from. admit refuses an agent that is not its own, and
+// may leave entries out of the batch.
+type containerOwner interface {
+	admit(ctx context.Context, tx pgx.Tx, b *hostclient.TranscriptBatch, at time.Time) error
+}
+
+func snapshotBatch(host string, s runner.BotTranscript) hostclient.TranscriptBatch {
 	b := hostclient.TranscriptBatch{Host: host, AgentID: s.AgentID, Epoch: s.Epoch, Replace: true}
 	for _, e := range s.Entries {
 		b.Entries = append(b.Entries, hostclient.TranscriptEntry{SeqStart: e.SeqStart, SeqEnd: e.SeqEnd, TurnID: e.TurnID, Provider: e.Provider, At: e.Timestamp, Item: e.Item})
 	}
-	return r.storeTranscript(ctx, b, at, &containerTurn{account, turn, container, collect})
+	return b
 }
 
-// record supplies the read-only transcript page with its archived agent and
+// admit supplies the read-only transcript page with its archived agent and
 // workspace. A guest could choose an existing ID. Never claim a host agent,
 // a run's agent, another turn's agent or an existing archive for that ID.
-func (t *containerTurn) record(ctx context.Context, tx pgx.Tx, host, agent string, at time.Time) error {
+func (t *containerTurn) admit(ctx context.Context, tx pgx.Tx, b *hostclient.TranscriptBatch, at time.Time) error {
 	var bot string
 	err := tx.QueryRow(ctx, `INSERT INTO bot_turn_agents AS k
 		(host, agent_id, workspace_id, agent, workspace, captured_at, archived)
@@ -56,7 +66,7 @@ func (t *containerTurn) record(ctx context.Context, tx pgx.Tx, host, agent strin
 		  AND NOT EXISTS (SELECT FROM bot_turns o WHERE o.host = $4 AND o.agent_id = $5 AND o.agent_id <> '' AND o.id <> t.id)
 		ON CONFLICT (host, agent_id) DO UPDATE SET captured_at = excluded.captured_at, agent = excluded.agent
 		WHERE k.agent->>'container_turn' = excluded.agent->>'container_turn' AND k.captured_at <= excluded.captured_at
-		RETURNING agent->>'bot'`, t.id, t.account, t.container, host, agent, at, t.collect).Scan(&bot)
+		RETURNING agent->>'bot'`, t.id, t.account, t.container, b.Host, b.AgentID, at, t.collect).Scan(&bot)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnknownAgent
 	}

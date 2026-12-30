@@ -66,6 +66,8 @@ func newV2Host(t *testing.T, g *v2Rig, name string, srvURL string, clientHostCfg
 	cfg.Engine = eng
 	cfg.Network = nw
 	cfg.Policy = netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9}))
+	w := &hostclient.Watcher{RunTranscriptPoll: 20 * time.Millisecond}
+	cfg.BeforeRemove = w.LastRunTranscripts
 	if clientHostCfg != nil {
 		clientHostCfg(&cfg)
 	}
@@ -74,9 +76,10 @@ func newV2Host(t *testing.T, g *v2Rig, name string, srvURL string, clientHostCfg
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
+	w.RunContainers = m
 	return &v2Host{
 		name: name, key: key, daemon: daemon, state: state, copies: copies,
-		eng: eng, nw: nw, m: m, w: &hostclient.Watcher{RunContainers: m}, cfg: cfg,
+		eng: eng, nw: nw, m: m, w: w, cfg: cfg,
 	}
 }
 

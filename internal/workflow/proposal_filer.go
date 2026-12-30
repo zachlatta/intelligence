@@ -15,7 +15,8 @@ import (
 // Who filed, edited and approves a proposal, when an agent token or bot session would approve it. An approval
 // needs each of them on the server's own record, and none of the others to be the approver:
 //   - an agent is on record when a host's key names the host, and that host has reported the agent
-//     (recorded_agents) and every agent that started it. V1 host keys are shared by the agents on a host;
+//     (recorded_agents) and every agent that started it. V1 host keys are shared by the agents on a host. An
+//     agent of a run's container is not: the record is what its guest said;
 //   - a bot is on record by its session: for an approval, by the live turn that uses it, once the server has
 //     that turn's agent on record, or, for a container turn, by the run token of the turn's own container.
 //
@@ -103,7 +104,9 @@ func partyTx(ctx context.Context, tx pgx.Tx, account int64, host, agent string) 
 			SELECT r.parent_id FROM up CROSS JOIN LATERAL ( -- OFFSET 0: by index, one agent at a time
 				SELECT parent_id FROM recorded_agents WHERE host = $2 AND id = up.id OFFSET 0) r WHERE coalesce(r.parent_id, '') <> ''
 		), family AS MATERIALIZED (
-			SELECT up.id, r.id IS NOT NULL AS recorded, coalesce(r.created_at, now()) AS made
+			SELECT up.id, r.id IS NOT NULL AND NOT EXISTS ( -- a guest's own word for its agents puts none on record
+				SELECT 1 FROM workflow_run_agents g WHERE g.host = $2 AND g.agent_id = up.id AND g.container_id <> ''
+					AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.host = $2 AND a.id = up.id)) AS recorded, coalesce(r.created_at, now()) AS made
 			FROM up LEFT JOIN LATERAL (SELECT id, created_at FROM recorded_agents WHERE host = $2 AND id = up.id LIMIT 1) r ON true
 		), ofbot AS (
 			SELECT f.id, t.bot_id::text AS bot, true AS known FROM family f JOIN bot_turns t ON t.host = $2 AND t.agent_id = f.id AND t.account_id = $3

@@ -61,6 +61,11 @@ type HostConfig struct {
 	TryStop            time.Duration // how long a run's end waits for its environment try to remove itself, before it removes the try; default a minute
 	StopGrace          time.Duration // SIGTERM to SIGKILL at removal; default 30 seconds
 	SessionSyncTimeout time.Duration // pre-transition session metadata sync cap; default 3 seconds
+	// BeforeRemove, when set, is called just before a run's container stops: at its removal, after the last
+	// checkpoint, or as the run's next container replaces it. It is the last look at the agents' timelines
+	// (hostclient.Watcher.LastRunTranscripts). command is the removal's fleet command, "" for none. It bounds its
+	// own time, and the run goes on whatever comes of it.
+	BeforeRemove func(ctx context.Context, run RunContainerRef, command string)
 	// TranscriptDir is where the agents' session files are copied out of each run's container (at
 	// each checkpoint and at removal), for the host's agent session ingest: the host user's
 	// home, so they land among its own ~/.claude/projects and ~/.codex/sessions. "" copies none.
@@ -293,6 +298,8 @@ type run struct {
 	// removed is set by the run's removal: a start still waiting for this container stops, and
 	// leaves the removal's outcome as it is.
 	removed atomic.Bool
+	// ready is once the container's start has ended well: its Paseo daemon can be read.
+	ready atomic.Bool
 	// closed has the agent socket refuse everything: the run's setup and check are running (isolate).
 	closed atomic.Bool
 	// env is the start's own view of the run's environment.
@@ -623,6 +630,10 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 			return m.failStart(ctx, r, err)
 		}
 		return m.finishStart(ctx, r)
+	}
+	// An earlier container of the run here (its project finder's) goes, and its credential with the next line's.
+	if ref, ok := m.earlier(spec); ok && m.cfg.BeforeRemove != nil {
+		m.cfg.BeforeRemove(ctx, ref, "")
 	}
 	// The credential first: a stale generation is refused here, before the run's newer container,
 	// which this host may be running, is touched. Minting a newer one revokes the older's.
@@ -1318,6 +1329,17 @@ func (m *Manager) Checkpoint(ctx context.Context, runID, reason string, step *in
 	return m.checkpoint(ctx, runID, reason, step, "")
 }
 
+// earlier is the container of an older generation that spec's run has here.
+func (m *Manager) earlier(spec CreateSpec) (RunContainerRef, bool) {
+	m.mu.Lock()
+	r := m.runs[spec.RunID]
+	m.mu.Unlock()
+	if r == nil || !r.saysThings() || r.st.Generation >= spec.Generation {
+		return RunContainerRef{}, false
+	}
+	return RunContainerRef{spec.RunID, r.st.Generation}, true
+}
+
 // checkpoint is Checkpoint, recorded with the removal command collect when it is not "" (the
 // run has ended: its run credential is revoked).
 func (m *Manager) checkpoint(ctx context.Context, runID, reason string, step *int, collect string) (CheckpointResult, error) {
@@ -1511,7 +1533,7 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		return RemoveResult{}, errors.New("a run container needs the run's id")
 	}
 	defer m.lockForRemoval(runID, -1)()
-	out, err := m.removeLocked(ctx, runID, collect, false)
+	out, err := m.removeLocked(ctx, runID, "", collect, false)
 	return out.res, err
 }
 
@@ -1525,8 +1547,8 @@ type removeOutcome struct {
 
 // removeLocked is Remove with the run's lock held. priorCheckpointSaved says an earlier attempt
 // saved the last checkpoint and the container has been stopped since: with nothing newer to
-// collect, the checkout need not be kept.
-func (m *Manager) removeLocked(ctx context.Context, runID string, collect, priorCheckpointSaved bool) (removeOutcome, error) {
+// collect, the checkout need not be kept. command is the fleet command it runs, "" for none.
+func (m *Manager) removeLocked(ctx context.Context, runID, command string, collect, priorCheckpointSaved bool) (removeOutcome, error) {
 	r := m.record(runID)
 	gen := -1
 	if r != nil {
@@ -1617,6 +1639,9 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect, prior
 		} else {
 			res.CheckpointError += "; " + checkoutKept
 		}
+	}
+	if m.cfg.BeforeRemove != nil && r.saysThings() {
+		m.cfg.BeforeRemove(ctx, RunContainerRef{runID, r.st.Generation}, command)
 	}
 	// The agents' sessions as they are now, should the stop lose or cut short one; the teardown
 	// copies them again once the container has stopped.
@@ -1938,6 +1963,7 @@ func (m *Manager) Generation(runID string) (int, bool) {
 // startRenewal heartbeats the run's credential and renews it, and its gateway token, before they
 // end, and samples its container's CPU for the stall watchdog, until the run is detached.
 func (m *Manager) startRenewal(r *run) {
+	r.ready.Store(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel, r.done = cancel, make(chan struct{})
 	go func() {

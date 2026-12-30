@@ -49,6 +49,7 @@ func (a *app) runContainerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/runs/{id}/container", a.hostWrite(a.reportRunContainer))
 	mux.HandleFunc("POST /api/v2/runs/{id}/container/usage", a.hostWrite(a.reportRunContainerUsage))
 	mux.HandleFunc("POST /api/v2/runs/{id}/container/agent-sessions", a.hostWrite(a.reportRunAgentSessions))
+	mux.HandleFunc("POST /api/v2/runs/{id}/container/transcript", a.hostWrite(a.storeRunTranscript))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints", a.hostWrite(a.createCheckpoint))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/latest", a.hostWrite(a.latestCheckpoint))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/{checkpoint}/complete", a.hostWrite(a.completeCheckpoint))
@@ -138,7 +139,9 @@ func (a *app) reportRunContainer(acct accounts.Account, host string) http.Handle
 					cpu_rate = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.cpu_rate END,
 					running = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.running END,
 					daemon_restarts = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.daemon_restarts ELSE 0 END,
-					daemon_gone = run_containers.generation = EXCLUDED.generation AND run_containers.daemon_gone`,
+					daemon_gone = run_containers.generation = EXCLUDED.generation AND run_containers.daemon_gone,
+					transcripts_unread_since = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.transcripts_unread_since END,
+					transcripts_omitted = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.transcripts_omitted ELSE 0 END`,
 				runID, acct.ID, host, in.ContainerID, in.Generation, in.Image, in.Phase, in.Detail, in.Head, in.Restored, a.now()); err != nil {
 				return err
 			}

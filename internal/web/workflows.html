@@ -586,12 +586,13 @@
     <button type="button" role="tab" class="agent-tab" data-agent="" aria-selected="true">All agents</button>
     {{range .Agents}}<button type="button" role="tab" class="agent-tab" data-agent="{{.ID}}" aria-selected="false"><span class="ag-dot{{if eq .Status "running"}} on{{end}}"></span>{{or .Title .ID}}</button>{{end}}
   </div>
+  <p class="banner note transcript-note" id="transcript-note" role="status"{{if not .TranscriptNote}} hidden{{end}}>{{.TranscriptNote}}</p>
   <div class="chat-scroll" id="chat-scroll" tabindex="0">
     <div class="chat-log" id="chat-log" aria-live="polite" aria-relevant="additions"></div>
-    <p class="chat-empty" id="chat-empty">{{if .Run.Orchestrator}}Waiting for the agents' first words…{{else if .Run.FixedAction}}No agent works on this run: its one step is fixed. What came of it is in its history.{{else if .Run.Live}}The orchestrator's messages and tool calls show here as it works.{{else}}No agent ran.{{end}}</p>
+    <p class="chat-empty" id="chat-empty"{{if .TranscriptNote}} hidden{{end}}>{{if .Run.Orchestrator}}Waiting for the agents' first words…{{else if .Run.FixedAction}}No agent works on this run: its one step is fixed. What came of it is in its history.{{else if .Run.Live}}The orchestrator's messages and tool calls show here as it works.{{else}}No agent ran.{{end}}</p>
   </div>
   <button type="button" class="btn sm jump-latest" id="jump-latest" hidden>Jump to latest ↓</button>
-  <div class="chat-foot" id="chat-foot"><a id="open-transcript" class="meta"{{if .Run.Orchestrator}} href="/hosts/{{.Run.Host}}/agents/{{.Run.Orchestrator}}"{{else}} hidden{{end}}>Open the full transcript ↗</a></div>
+  <div class="chat-foot" id="chat-foot"><a id="open-transcript" class="meta"{{if .TranscriptURL}} href="{{.TranscriptURL}}"{{else}} hidden{{end}}>Open the full transcript ↗</a></div>
 </section>
 <div id="ask">{{if or (eq .Run.Status "waiting") (eq .Run.Status "parked_signoff") .AskAhead}}
 {{$cur := index .Run.Steps .Run.Step}}{{$human := and (not $.AskAhead) (or $cur.RequireHumanSignoff (eq .Run.Status "parked_signoff"))}}{{$signoff := or $human (and (not $.AskAhead) (eq $cur.Kind "signoff"))}}
@@ -735,12 +736,12 @@
 <section class="card side-card" id="run-agents"><div class="card-head"><h2>Agents</h2><span class="meta grow">{{plural (len .Agents) "agent"}}</span></div><div class="card-body">
   {{if and .Run.ProjectSelected (eq .Run.Status "queued")}}<p class="meta">Orchestrator is waiting for host capacity.</p>{{end}}
   {{if .Agents}}<div class="tree">{{range .Agents}}<div class="ag" style="padding-left:{{.Depth}}.2rem"><span class="status{{if eq .Status "running"}} st-running{{end}}">{{.Status}}</span>
-    <a href="/hosts/{{$.Run.Host}}/agents/{{.ID}}">{{or .Title .ID}}</a><span class="meta">{{.Provider}}{{with .Model}} · {{.}}{{end}}</span></div>{{end}}</div>
-  {{else if .Run.Orchestrator}}<p class="meta">Its agents show here once the host reports them.</p>{{else if .Run.ProjectSelected}}{{if ne .Run.Status "queued"}}<p class="meta">The project is selected; no orchestrator has been reported.</p>{{end}}{{else}}<p class="meta">Starts once the project is found.</p>{{end}}</div></section>
+    <a href="{{.URL}}">{{or .Title .ID}}</a><span class="meta">{{.Provider}}{{with .Model}} · {{.}}{{end}}</span></div>{{end}}</div>
+  {{else if .TranscriptNote}}<p class="meta">None to show: Activity says why.</p>{{else if .Run.Orchestrator}}<p class="meta">Its agents show here once the host reports them.</p>{{else if .Run.ProjectSelected}}{{if ne .Run.Status "queued"}}<p class="meta">The project is selected; no orchestrator has been reported.</p>{{end}}{{else}}<p class="meta">Starts once the project is found.</p>{{end}}</div></section>
 {{if .GateVerdicts}}<section class="card side-card" id="gate-verdicts"><div class="card-head"><h2>Gate verdicts</h2><span class="meta grow">who reviewed which work</span></div><div class="card-body">
   <ul class="verdicts">{{range $g := .GateVerdicts}}<li>
     <div class="verdict-head">{{if .Unchecked}}<span class="badge orange">not checked</span>{{else if eq .Result "pass"}}<span class="badge green">pass</span>{{else}}<span class="badge red">{{.Result}}</span>{{end}} <b>{{.Gate}}</b> <span class="meta">{{at .At "short"}}</span></div>
-    {{if .Unchecked}}<div class="meta">The run left this gate with no verdict: {{.Unchecked}}.</div>{{else}}<div>By <a href="/hosts/{{.Host}}/agents/{{.Agent}}">{{.Who}}</a>{{with .Provider}} <span class="meta">({{.}}{{with $g.Model}} · {{.}}{{end}})</span>{{end}}, on {{if eq .Work "report"}}report <span class="mono">{{.Report}}</span> <span class="mono meta" title="SHA-256 {{.Sha}}">{{short .Sha}}</span>{{else}}commit <span class="mono" title="{{.Sha}}">{{short .Sha}}</span>{{end}}</div>
+    {{if .Unchecked}}<div class="meta">The run left this gate with no verdict: {{.Unchecked}}.</div>{{else}}<div>By {{if .URL}}<a href="{{.URL}}">{{.Who}}</a>{{else}}{{.Who}}{{end}}{{with .Provider}} <span class="meta">({{.}}{{with $g.Model}} · {{.}}{{end}})</span>{{end}}, on {{if eq .Work "report"}}report <span class="mono">{{.Report}}</span> <span class="mono meta" title="SHA-256 {{.Sha}}">{{short .Sha}}</span>{{else}}commit <span class="mono" title="{{.Sha}}">{{short .Sha}}</span>{{end}}</div>
     {{with .Summary}}<div class="md">{{localMarkdown .}}</div>{{end}}
     {{with .PassedAt}}<div class="meta">The run left the gate on it {{at . "short"}}.</div>{{end}}{{end}}</li>{{end}}</ul></div></section>{{end}}
 <section class="card side-card"><div class="card-head"><h2>Steps</h2></div><div class="card-body step-list">

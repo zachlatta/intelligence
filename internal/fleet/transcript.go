@@ -42,16 +42,27 @@ func (r *Registry) StoreTranscript(ctx context.Context, b hostclient.TranscriptB
 	return r.storeTranscript(ctx, b, at, nil)
 }
 
-func (r *Registry) storeTranscript(ctx context.Context, b hostclient.TranscriptBatch, at time.Time, turn *containerTurn) error {
+func (r *Registry) storeTranscript(ctx context.Context, b hostclient.TranscriptBatch, at time.Time, owner containerOwner) error {
+	// Before the transaction: hiding a large batch's secrets takes a while, and it holds locks others wait for.
+	b.Entries = slices.Clone(b.Entries)
+	for i := range b.Entries {
+		item, err := storable(b.Entries[i].Item)
+		if err != nil {
+			return err
+		}
+		b.Entries[i].Item = item
+	}
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
-		if turn != nil {
-			if err := turn.record(ctx, tx, b.Host, b.AgentID, at); err != nil {
+		if owner != nil {
+			if err := owner.admit(ctx, tx, &b, at); err != nil {
 				return err
 			}
 		} else {
 			var known bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM recorded_agents WHERE host = $1 AND id = $2)
-				AND NOT EXISTS (SELECT FROM bot_turn_agents WHERE host = $1 AND agent_id = $2 AND agent ? 'container_turn')`, b.Host, b.AgentID).Scan(&known); err != nil {
+				AND NOT EXISTS (SELECT FROM bot_turn_agents WHERE host = $1 AND agent_id = $2 AND agent ? 'container_turn')
+				AND NOT EXISTS (SELECT FROM workflow_run_agents h WHERE h.host = $1 AND h.agent_id = $2 AND h.container_id <> ''
+					AND NOT EXISTS (SELECT FROM agents a WHERE a.host = $1 AND a.id = $2))`, b.Host, b.AgentID).Scan(&known); err != nil {
 				return err
 			}
 			if !known {
@@ -76,13 +87,7 @@ func (r *Registry) storeTranscript(ctx context.Context, b hostclient.TranscriptB
 				return ErrEpochChanged
 			}
 		}
-		entries := slices.Clone(b.Entries)
-		for i := range entries {
-			e := &entries[i]
-			var err error
-			if e.Item, err = storable(e.Item); err != nil {
-				return err
-			}
+		for _, e := range b.Entries {
 			if _, err := tx.Exec(ctx, `INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, turn_id, provider, at, item, received_at)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 				ON CONFLICT (host, agent_id, seq_start) DO UPDATE SET seq_end = EXCLUDED.seq_end, turn_id = EXCLUDED.turn_id,
@@ -97,8 +102,8 @@ func (r *Registry) storeTranscript(ctx context.Context, b hostclient.TranscriptB
 				return err
 			}
 		}
-		if turn == nil { // A guest cannot report trouble with a host login.
-			if err := recordInterruptions(ctx, tx, b.Host, b.AgentID, entries, at); err != nil {
+		if owner == nil { // A guest cannot report trouble with a host login.
+			if err := recordInterruptions(ctx, tx, b.Host, b.AgentID, b.Entries, at); err != nil {
 				return err
 			}
 		}
@@ -131,6 +136,7 @@ func (r *Registry) TranscriptCursors(ctx context.Context, host string) (map[stri
 		LEFT JOIN live_gaps g ON g.agent_id = t.agent_id
 		WHERE t.host = $1 AND NOT EXISTS (SELECT FROM bot_turn_agents k
 			WHERE k.host = t.host AND k.agent_id = t.agent_id AND k.agent ? 'container_turn')
+		  AND NOT EXISTS (SELECT FROM workflow_run_agents k WHERE k.host = t.host AND k.agent_id = t.agent_id AND k.container_id <> '')
 		GROUP BY t.agent_id, t.epoch, g.agent_id`, host)
 	if err != nil {
 		return nil, err
@@ -225,7 +231,9 @@ func storable(item json.RawMessage) (json.RawMessage, error) {
 	if !json.Valid(item) {
 		return nil, errors.New("transcript entry item is not JSON")
 	}
-	if bytes.Contains(item, []byte(`\u0000`)) {
+	// Half of a surrogate pair, as from output cut in the middle of a character, is JSON to Go but not to
+	// Postgres: decoding it leaves U+FFFD too.
+	if bytes.Contains(item, []byte(`\u0000`)) || bytes.Contains(item, []byte(`\ud`)) || bytes.Contains(item, []byte(`\uD`)) {
 		var v any
 		dec := json.NewDecoder(bytes.NewReader(item))
 		dec.UseNumber()

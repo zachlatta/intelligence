@@ -53,7 +53,7 @@ const queuedWorkSQL = `(r.status='queued' AND r.resume_queued_at IS NOT NULL AND
 // reported before capture. UNION terminates even on a parent cycle.
 const runMembersSQL = `WITH RECURSIVE members(id) AS (
    (SELECT r.orchestrator_id UNION SELECT r.project_agent_id WHERE r.project_agent_id<>''
-    UNION SELECT agent_id FROM workflow_run_agents WHERE run_id=r.id AND host=r.host
+    UNION SELECT agent_id FROM workflow_run_agents WHERE run_id=r.id AND host=r.host AND container_id=''
     UNION SELECT id FROM agents WHERE host=r.host AND workspace_id=nullif(r.workspace_id,''))
    UNION SELECT a.id FROM agents a JOIN members p ON a.parent_id=p.id WHERE a.host=r.host
  )`

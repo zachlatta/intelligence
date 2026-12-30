@@ -115,6 +115,7 @@
   scroll-behavior: auto; }
 .chat-empty { color: var(--muted); font-size: 13px; text-align: center; margin: 3rem 0; }
 .chat-log:not(:empty) + .chat-empty { display: none; }
+.transcript-note { margin: .5rem .8rem 0; }
 .chat-foot { display: flex; justify-content: flex-end; gap: .8rem; padding: .45rem 1rem; border-top: 1px solid var(--line); font-size: 12px; }
 .jump-latest { position: absolute; left: 50%; transform: translateX(-50%); bottom: 2.9rem; z-index: 2; border-radius: 999px;
   box-shadow: var(--shadow-md); background: var(--panel); }

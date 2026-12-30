@@ -7,6 +7,7 @@ import { openSSEStream, type SSEStream } from "../api/sse";
 import type {
   RunSSEEventMap,
   RunStreamAgent,
+  RunStreamAgents,
   RunStreamBlocks,
   RunStreamEvent,
   RunStreamRun,
@@ -100,6 +101,8 @@ export function mountRunChat(section: HTMLElement, opts: RunChatOptions): RunCha
   const dot = section.querySelector<HTMLElement>("#stream-dot");
   const activity = section.querySelector<HTMLInputElement>("#show-activity");
   const transcriptLink = section.querySelector<HTMLAnchorElement>("#open-transcript");
+  const empty = section.querySelector<HTMLElement>("#chat-empty");
+  const noteBox = section.querySelector<HTMLElement>("#transcript-note");
   const fmt =
     opts.formatTime ??
     ((d: Date) => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }));
@@ -326,6 +329,18 @@ export function mountRunChat(section: HTMLElement, opts: RunChatOptions): RunCha
     tabs.replaceChildren(...list);
   };
 
+  // linkTranscript points the link at the selected agent, else at the newest orchestrator: an agent of the
+  // list, which the server knows.
+  const linkTranscript = (): void => {
+    if (!transcriptLink) return;
+    const a = agents.get(selected);
+    const target = a ?? Array.from(agents.values()).findLast((x) => x.role === "orchestrator");
+    transcriptLink.hidden = !target;
+    if (!target) return;
+    transcriptLink.href = target.url;
+    transcriptLink.textContent = `Open ${a ? `${shortLabel(a)}'s` : "the orchestrator's"} full transcript ↗`;
+  };
+
   const select = (agent: string): void => {
     selected = agents.has(agent) ? agent : "";
     for (const b of Array.from(tabs?.querySelectorAll<HTMLElement>(".agent-tab") ?? [])) {
@@ -335,15 +350,7 @@ export function mountRunChat(section: HTMLElement, opts: RunChatOptions): RunCha
       const el = child as HTMLElement;
       el.hidden = !visible(el);
     }
-    const a = agents.get(selected);
-    if (transcriptLink) {
-      const target = a ?? Array.from(agents.values()).find((x) => x.role === "orchestrator");
-      if (target) {
-        transcriptLink.href = target.url;
-        transcriptLink.hidden = false;
-        transcriptLink.textContent = `Open ${a ? `${shortLabel(a)}'s` : "the orchestrator's"} full transcript ↗`;
-      }
-    }
+    linkTranscript();
     relink();
     following = true;
     unseen = 0;
@@ -356,11 +363,17 @@ export function mountRunChat(section: HTMLElement, opts: RunChatOptions): RunCha
     if (b) select(b.dataset.agent || "");
   });
 
-  const onAgents = (list: RunStreamAgent[]): void => {
+  const onAgents = ({ agents: list, note }: RunStreamAgents): void => {
     agents.clear();
     for (const a of list) agents.set(a.id, a);
     renderTabs();
     if (selected && !agents.has(selected)) select("");
+    else linkTranscript();
+    if (empty) empty.hidden = !!note; // the note says why nothing is there
+    if (noteBox) {
+      noteBox.textContent = note;
+      noteBox.hidden = !note;
+    }
     // headers of blocks already shown take the agents' current names
     for (const el of Array.from(log?.querySelectorAll<HTMLElement>(".ci-block .ci-agent a") ?? [])) {
       const id = el.closest<HTMLElement>(".ci-block")?.dataset.agent || "";
@@ -387,7 +400,7 @@ export function mountRunChat(section: HTMLElement, opts: RunChatOptions): RunCha
     },
     on: {
       run: onRun,
-      agents: (d) => onAgents(d.agents),
+      agents: (d) => onAgents(d),
       run_event: onEvent,
       blocks: onBlocks,
       ready: (s) => {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 // TranscriptBatch is part of one agent's transcript. Replace starts the transcript over (a first
@@ -39,11 +40,7 @@ type TranscriptEntry struct {
 	Item     json.RawMessage `json:"item"`
 }
 
-type TranscriptCursor struct {
-	Epoch        string `json:"epoch"`
-	LastSeqStart int    `json:"lastSeqStart"`
-	LastSeqEnd   int    `json:"lastSeqEnd"`
-}
+type TranscriptCursor = runner.TranscriptCursor
 
 // TranscriptSync copies the transcripts of the host's loaded agents to the server. It reads each
 // agent's timeline from the daemon (Timeline) only while the agent is loaded: reading a closed
@@ -60,6 +57,9 @@ type TranscriptSync struct {
 	// DirExists, when set, reports whether an agent's cwd exists on disk; nil skips the check.
 	DirExists func(path string) bool
 	MaxBatch  int // bytes per upload; default 4 MB
+	// NoPushes says that no PushStreamEvent comes (a run's container): Sync alone then has to notice a tool
+	// call that ends after later entries, so it reads again from the earliest one still running.
+	NoPushes bool
 
 	cursors          map[string]TranscriptCursor           // the server's copy, by agent
 	synced           map[string]time.Time                  // each agent's UpdatedAt when it was last synced
@@ -68,6 +68,7 @@ type TranscriptSync struct {
 	active           map[string]TranscriptEntry            // latest projected entry per agent for chunk merging
 	toolCalls        map[string]map[string]TranscriptEntry // agentID -> callId -> latest tool_call entry
 	lastTextSeqStart map[string]int                        // earliest stream-pushed text SeqStart not yet reconciled by Sync
+	openTool         map[string]int                        // with NoPushes: SeqStart of the earliest tool call still running
 	sentDigest       map[string]map[int][32]byte           // agentID -> SeqStart -> sha256(SeqEnd, Item) last sent
 }
 
@@ -369,7 +370,7 @@ func mergeToolCallItem(prevRaw json.RawMessage, incoming map[string]any) (json.R
 // Reset forgets what the server has, so the next Sync reads its cursors again (a new stream: the
 // server may have changed meanwhile).
 func (s *TranscriptSync) Reset() {
-	s.cursors, s.synced, s.syncedStatus, s.streamDirty, s.active, s.toolCalls, s.lastTextSeqStart, s.sentDigest = nil, nil, nil, nil, nil, nil, nil, nil
+	s.cursors, s.synced, s.syncedStatus, s.streamDirty, s.active, s.toolCalls, s.lastTextSeqStart, s.sentDigest, s.openTool = nil, nil, nil, nil, nil, nil, nil, nil, nil
 }
 
 // loaded statuses: the daemon holds these agents' timelines, so reading one starts nothing.
@@ -441,6 +442,9 @@ func wholeAt(a Agent) *time.Time {
 	return &a.UpdatedAt
 }
 
+// maxReread is how many seqs back a Sync goes for a tool call that still ran (NoPushes).
+const maxReread = 200
+
 func (s *TranscriptSync) syncAgent(ctx context.Context, a Agent) error {
 	id, running, read := a.ID, a.Status == "running", wholeAt(a)
 	cur, have := s.cursors[id]
@@ -451,6 +455,10 @@ func (s *TranscriptSync) syncAgent(ctx context.Context, a Agent) error {
 		fromSeq := cur.LastSeqStart
 		if textSeq := s.lastTextSeqStart[id]; textSeq > 0 && textSeq < fromSeq {
 			fromSeq = textSeq
+		}
+		// Not far back while the agent works: a command it left running would have each Sync read all since.
+		if open := s.openTool[id]; open > 0 && open < fromSeq && (!running || fromSeq-open <= maxReread) {
+			fromSeq = open
 		}
 		after = &paseo.Cursor{Epoch: cur.Epoch, Seq: fromSeq - 1}
 	}
@@ -498,7 +506,7 @@ func (s *TranscriptSync) syncAgent(ctx context.Context, a Agent) error {
 				skip = false
 			}
 		}
-		if skip {
+		if skip && !s.NoPushes {
 			return nothingNew()
 		}
 	}
@@ -569,6 +577,11 @@ func (s *TranscriptSync) upload(ctx context.Context, id string, tl paseo.Timelin
 		}
 		s.active[id] = TranscriptEntry{SeqStart: last.SeqStart, SeqEnd: last.SeqEnd, TurnID: last.TurnID, Provider: last.Provider, At: last.Timestamp, Item: last.Item}
 	}
+	if s.NoPushes {
+		s.noteOpenTool(id, tl, whole)
+		s.cursors[id] = cur
+		return nil // the rest is for pushes
+	}
 	// Authoritative Timeline reconciliation supersedes any stream-pushed text repair marker.
 	delete(s.lastTextSeqStart, id)
 	if whole && s.toolCalls != nil {
@@ -590,4 +603,23 @@ func (s *TranscriptSync) upload(ctx context.Context, id string, tl paseo.Timelin
 	}
 	s.cursors[id] = cur
 	return nil
+}
+
+// noteOpenTool keeps where the earliest tool call still running of what was read starts.
+func (s *TranscriptSync) noteOpenTool(id string, tl paseo.Timeline, whole bool) {
+	if s.openTool == nil {
+		s.openTool = map[string]int{}
+	}
+	if prev := s.openTool[id]; whole || prev > 0 && len(tl.Entries) > 0 && tl.Entries[0].SeqStart <= prev {
+		delete(s.openTool, id) // read again: what follows says whether it still runs
+	}
+	for _, e := range tl.Entries {
+		var it struct{ Type, Status string }
+		if json.Unmarshal(e.Item, &it) == nil && it.Type == "tool_call" && it.Status == "running" {
+			if prev := s.openTool[id]; prev == 0 || e.SeqStart < prev {
+				s.openTool[id] = e.SeqStart
+			}
+			return
+		}
+	}
 }

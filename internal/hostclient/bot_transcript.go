@@ -23,7 +23,7 @@ type botTranscript struct {
 	turn     string
 	assigned string // start result, authoritative until finish
 	post     botTranscriptSender
-	busy     chan struct{}
+	busy     uploads
 	digest   [32]byte // last acknowledged snapshot, protected by busy
 
 	mu     sync.Mutex
@@ -38,7 +38,7 @@ func (w *Watcher) trackBotTranscript(turn, agent string, s *botSessionWatch, bc 
 	if !ok {
 		return nil
 	}
-	tr := &botTranscript{turn: turn, assigned: agent, agent: agent, post: sender, busy: make(chan struct{}, 1)}
+	tr := &botTranscript{turn: turn, assigned: agent, agent: agent, post: sender, busy: newUploads()}
 	if s != nil {
 		tr.from = s.from
 	}
@@ -60,16 +60,11 @@ func (tr *botTranscript) poll(c *paseo.Client) {
 	if tr == nil {
 		return
 	}
-	select {
-	case tr.busy <- struct{}{}:
-		go func() {
-			defer func() { <-tr.busy }()
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			tr.send(ctx, c, "")
-		}()
-	default:
-	}
+	tr.busy.start(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		tr.send(ctx, c, "")
+	})
 }
 
 // ended reuses the exact timeline from which the answer was read. If it is
@@ -89,16 +84,12 @@ func (w *Watcher) ended(tr *botTranscript, tl paseo.Timeline) {
 }
 
 func (w *Watcher) flushBotTranscript(ctx context.Context, tr *botTranscript, c *paseo.Client, collect string) {
-	select {
-	case <-ctx.Done():
-		return
-	case tr.busy <- struct{}{}:
-		defer func() { <-tr.busy }()
-	}
-	if tr.send(ctx, c, collect) {
-		tr.expiry.Stop()
-		w.botTranscripts.CompareAndDelete(tr.turn, tr)
-	}
+	tr.busy.wait(ctx, func() {
+		if tr.send(ctx, c, collect) {
+			tr.expiry.Stop()
+			w.botTranscripts.CompareAndDelete(tr.turn, tr)
+		}
+	})
 }
 
 func (w *Watcher) collectBotTranscript(ctx context.Context, turn, command string, rc RunContainers) {
@@ -108,11 +99,7 @@ func (w *Watcher) collectBotTranscript(ctx context.Context, turn, command string
 	}
 	tr := v.(*botTranscript)
 	tr.expiry.Stop()
-	budget := 3 * time.Second
-	if deadline, ok := ctx.Deadline(); ok {
-		budget = min(budget, time.Until(deadline)/4) // leave time for session collection and removal
-	}
-	ctx, cancel := context.WithTimeout(ctx, budget)
+	ctx, cancel := lastUpload(ctx, 3*time.Second)
 	defer cancel()
 	tr.mu.Lock()
 	cached := tr.final != nil

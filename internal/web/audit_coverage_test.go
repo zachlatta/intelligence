@@ -294,6 +294,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/v2/bot-turns/{id}/container":                    {ExemptReason: "high-frequency container bot turn telemetry"},
 	"POST /api/v2/runs/{id}/container":                         {ExemptReason: "high-frequency V2 run container phase telemetry"},
 	"POST /api/v2/runs/{id}/container/usage":                   {ExemptReason: "high-frequency V2 run container resource usage telemetry (~500/day)"},
+	"POST /api/v2/runs/{id}/container/transcript":              {ExemptReason: "a run container's transcripts are kept in transcript_entries, never copied to the audit log"},
 	"POST /api/v2/runs/{id}/container/agent-sessions":          {ExemptReason: "high-frequency V2 container agent session telemetry (~180/day)"},
 	"POST /api/v2/runs/{id}/environment":                       {ExemptReason: "a V2 run's own container settles its environment once; run_environments keeps the commit, source and time"},
 	"POST /api/v2/runs/{id}/environment/pinned":                {ExemptReason: "read-like lookup of the environment a V2 run has settled on"},

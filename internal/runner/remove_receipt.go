@@ -460,7 +460,7 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 				// No replacement is recorded: still run the idempotent sweep so an undelivered
 				// attempt never leaves an unrecorded container running or drops kept-checkout info,
 				// then report uncertainty since any prior completed removal's transcripts are unknown.
-				out, sweepErr := m.removeLocked(ctx, req.RunID, req.Collect, false)
+				out, sweepErr := m.removeLocked(ctx, req.RunID, req.CommandID, req.Collect, false)
 				why := "redelivered removal has no local receipt and the container record is absent"
 				out.res.Uncertain = true
 				out.res.UncertainReason = why
@@ -523,7 +523,7 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 		// checkpoint without keeping the checkout when the earlier attempt confirmed the container
 		// stopped and nothing newer existed to collect.
 		priorCheckpointSaved := base.CheckpointOutcome == cpOutcomeSaved && base.Checkpoint != nil && base.ContainerStopped
-		out, err = m.removeLocked(ctx, req.RunID, req.Collect, priorCheckpointSaved)
+		out, err = m.removeLocked(ctx, req.RunID, req.CommandID, req.Collect, priorCheckpointSaved)
 	}
 	if out.stopped {
 		base.ContainerStopped = true

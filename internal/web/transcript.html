@@ -260,6 +260,8 @@
   <main id="transcript" data-base="{{.Base}}" data-epoch="{{.Transcript.Epoch}}" data-live="{{if .Live}}1{{end}}">
   {{if .Synced}}
     {{if .Blocks}}{{template "blocks" .BlocksData}}{{else}}<p class="empty">Nothing in this transcript yet.</p>{{end}}
+  {{else if .Agent.Container}}
+    <p class="empty">{{if eq .Agent.Status "closed"}}No messages of this agent were saved before it ended.{{else}}No messages of this agent yet: they arrive as it works.{{end}}</p>
   {{else if eq .Agent.Status "closed"}}
     <p class="empty">No transcript synced: this agent was closed before syncing reached it. Reading a closed
     agent's transcript from Paseo would start it again, so it is synced once it is open in Paseo.</p>
@@ -268,7 +270,8 @@
   {{end}}
   </main>
 </div>
-{{if .Agent.Archived}}<div class="wrap"><p class="banner note">This agent was archived. This transcript is read-only.</p></div>{{else}}
+{{with .Agent.Container}}{{if .Limit}}<div class="wrap"><p class="banner note" id="transcript-limit">This transcript reached the most that is kept of {{if eq .Limit "run"}}one run's agents{{else}}one agent{{end}}. What the agent did after that is not saved.</p></div>{{end}}{{end}}
+{{if .Agent.Container}}<div class="wrap"><p class="banner note">This agent {{if .Live}}works{{else}}worked{{end}} in its run's own container. This transcript is read-only.</p></div>{{else if .Agent.Archived}}<div class="wrap"><p class="banner note">This agent was archived. This transcript is read-only.</p></div>{{else}}
 <form id="chat" class="chat" data-commands="{{.Chat.Commands}}" data-agent="{{.Agent.ID}}" data-host="{{.Host}}"
   data-pending-sql="{{.Chat.PendingSQL}}" data-queue-ttl="{{.Chat.QueueTTL}}" data-status="{{.Agent.Status}}"{{if .Chat.Dictation}} data-dictation="{{.Chat.Dictation}}"{{end}}><div class="wrap">
   <ul id="pending" class="pending" aria-label="Messages not yet delivered" hidden></ul>

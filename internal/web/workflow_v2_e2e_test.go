@@ -169,6 +169,8 @@ func newV2RigWith(t *testing.T, setup func(c *runner.HostConfig, bare string), o
 		Client: s3.srv.Client(), Engine: eng, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
 		GatewayURL: "https://gateway.invalid:8443", GitName: "Run", GitEmail: "run@example.com", ReadyTimeout: 30 * time.Second,
 		Heartbeat: time.Hour, Logf: t.Logf}
+	w := &hostclient.Watcher{RunTranscriptPoll: 20 * time.Millisecond}
+	cfg.BeforeRemove = w.LastRunTranscripts
 	if setup != nil {
 		setup(&cfg, bare)
 	}
@@ -177,8 +179,9 @@ func newV2RigWith(t *testing.T, setup func(c *runner.HostConfig, bare string), o
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
+	w.RunContainers = m
 	return &v2Rig{t: t, d: d, h: h, key: key, repo: (&url.URL{Scheme: "file", Path: bare}).String(), daemon: daemon, state: state, copies: copies, tools: tools, eng: eng, m: m,
-		w: &hostclient.Watcher{RunContainers: m}, reg: fleet.New(d.Owner),
+		w: w, reg: fleet.New(d.Owner),
 		sched: &scheduler.Scheduler{DB: d.Owner, Launch: h.srv.wf.LaunchContainer, Logf: t.Logf}, cfg: cfg}
 }
 

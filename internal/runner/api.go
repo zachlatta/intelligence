@@ -26,7 +26,7 @@ const runTokenHeader = "X-Intelligence-Run-Token"
 // CollectCommandHeader carries, in place of a run credential, the id of the run_container_remove
 // (a run) or bot_workspace_collect (a bot's turn) command the host is running for one that has ended
 // (its credentials revoked the moment it ended): the server takes it, from that host, for one thing
-// only, the removal's last checkpoint or the turn's last transcript (README, Run containers (V2), Remove).
+// only, the removal's last checkpoint or the last of a run's or turn's transcripts (README, Run containers (V2), Remove).
 const CollectCommandHeader = "X-Intelligence-Collect-Command"
 
 // checkpointAuth is how the host records a checkpoint or bot transcript: with the container's run credential, or,
@@ -72,11 +72,17 @@ func (a api) post(ctx context.Context, path, root string, in, out any) error {
 	return a.postAs(ctx, path, runTokenHeader, root, in, out)
 }
 
+// encoded is a body that is JSON already.
+type encoded []byte
+
 // postAs is post with the credential val in header name ("" for none).
 func (a api) postAs(ctx context.Context, path, name, val string, in, out any) error {
-	b, err := json.Marshal(in)
-	if err != nil {
-		return err
+	b, ready := in.(encoded)
+	if !ready {
+		var err error
+		if b, err = json.Marshal(in); err != nil {
+			return err
+		}
 	}
 	key, err := a.key()
 	if err != nil || strings.TrimSpace(key) == "" {
