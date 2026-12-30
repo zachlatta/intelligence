@@ -20,3 +20,18 @@ func TestACommandDropsTheBotsPushRefusal(t *testing.T) {
 		t.Errorf("then %s = %q", name, got)
 	}
 }
+
+// The wrapper that Paseo starts Codex and Antigravity through is no command of the turn's: the agent that it becomes keeps the refusal.
+func TestTheProviderWrapperKeepsTheBotsPushRefusal(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"intelligence", "sandbox", "exec", "--", "codex", "app-server"}, true}, {[]string{"intelligence", "client", "exec", "codex"}, true},
+		{[]string{"intelligence", "sandbox", "cleanup"}, false}, {[]string{"intelligence", "workflow", "land"}, false}, {[]string{"intelligence"}, false},
+	} {
+		if got := startsAgent(c.args); got != c.want {
+			t.Errorf("%q = %v", c.args, got)
+		}
+	}
+}

@@ -85,7 +85,9 @@ var buildCommit string
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	hostclient.AllowPush()
+	if !startsAgent(os.Args) {
+		hostclient.AllowPush()
+	}
 	cmd := command(os.Args)
 	var err error
 	switch cmd {
@@ -170,6 +172,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+// startsAgent says whether args are the wrapper that Paseo starts an agent program through, or the client gateway's. It does no
+// work of its own: the agent it becomes is the bot's turn's, and keeps the refusal to push.
+func startsAgent(args []string) bool {
+	return len(args) > 2 && args[2] == "exec" && (args[1] == "sandbox" || args[1] == "client")
 }
 
 // command is the command os.Args names: server when none. devbox is host, its name before dev
