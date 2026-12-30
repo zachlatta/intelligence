@@ -1,7 +1,8 @@
 package testgate
 
 import (
-	"bytes"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -21,9 +22,13 @@ func TestAffectedPackagesDependencyGraph(t *testing.T) {
 	}
 
 	t.Run("direct and transitive reverse dependents including test imports", func(t *testing.T) {
-		got, full, reason := AffectedPackages([]string{"internal/leaf/foo.go"}, "/repo", mod, pkgs)
-		if full || reason != "" {
-			t.Fatalf("unexpected fallback: full=%v reason=%q", full, reason)
+		plan, err := selectPackages([]string{"internal/leaf/foo.go"}, mod, pkgs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := plan.patterns()
+		if plan.full != "" {
+			t.Fatal(plan.full)
 		}
 		want := []string{
 			"./internal/leaf",
@@ -38,16 +43,17 @@ func TestAffectedPackagesDependencyGraph(t *testing.T) {
 		}
 	})
 
-	t.Run("mid change excludes leaf and unrelated", func(t *testing.T) {
-		got, full, _ := AffectedPackages([]string{"internal/mid/bar_test.go"}, "/repo", mod, pkgs)
+	t.Run("test files cannot affect importing binaries", func(t *testing.T) {
+		plan, err := selectPackages([]string{"internal/mid/bar_test.go"}, mod, pkgs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, full := plan.patterns(), plan.full != ""
 		if full {
 			t.Fatal("unexpected full fallback")
 		}
 		want := []string{
 			"./internal/mid",
-			"./internal/top",
-			"./internal/web",
-			"./internal/xtestonly",
 		}
 		if !slices.Equal(got, want) {
 			t.Errorf("got %v, want %v", got, want)
@@ -55,7 +61,11 @@ func TestAffectedPackagesDependencyGraph(t *testing.T) {
 	})
 
 	t.Run("non-go asset inside package maps to owning package", func(t *testing.T) {
-		got, full, _ := AffectedPackages([]string{"internal/web/ts/nav.ts"}, "/repo", mod, pkgs)
+		plan, err := selectPackages([]string{"internal/web/ts/nav.ts"}, mod, pkgs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, full := plan.patterns(), plan.full != ""
 		if full {
 			t.Fatal("unexpected full fallback")
 		}
@@ -65,13 +75,9 @@ func TestAffectedPackagesDependencyGraph(t *testing.T) {
 		}
 	})
 
-	t.Run("docs-only change selects no Go packages", func(t *testing.T) {
-		got, full, _ := AffectedPackages([]string{"README.md", "docs/bots.md", "AGENTS.md"}, "/repo", mod, pkgs)
-		if full {
-			t.Fatal("unexpected full fallback")
-		}
-		if len(got) != 0 {
-			t.Errorf("got %v, want no packages", got)
+	t.Run("docs without scanners cannot give an empty pass", func(t *testing.T) {
+		if _, err := selectPackages([]string{"docs/bots.md"}, mod, pkgs); err == nil {
+			t.Fatal("empty pass")
 		}
 	})
 }
@@ -85,23 +91,15 @@ func TestAffectedPackagesFallbackRules(t *testing.T) {
 	for _, trigger := range []string{
 		"go.mod",
 		"go.sum",
-		"Dockerfile",
-		"Makefile",
-		"internal/db/migrations/20261228T2030_add_col.sql",
-		"tools/go.mod",
-		"tools/go.sum",
-		".bun-version",
-		"package.json",
-		"bun.lock",
-		"scripts/build-web.mjs",
-		"scripts/with-test-postgres",
-		".intelligence/release.json",
-		".intelligence/queue.txt",
-		".intelligence/landing.txt",
-		".github/workflows/ci.yml",
+		"go.work", "go.work.sum", "Makefile", "scripts/with-test-capacity", "scripts/test-cpus",
+		"scripts/with-test-postgres", "scripts/browser-tests-last",
 	} {
 		t.Run(trigger, func(t *testing.T) {
-			got, full, reason := AffectedPackages([]string{"internal/leaf/a.go", trigger}, "/repo", mod, pkgs)
+			plan, err := selectPackages([]string{"internal/leaf/a.go", trigger}, mod, pkgs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, full, reason := plan.patterns(), plan.full != "", plan.full
 			if !full || !slices.Equal(got, []string{"./..."}) || !strings.Contains(reason, trigger) {
 				t.Errorf("%s: got (%v, full=%v, reason=%q), want full fallback naming %s", trigger, got, full, reason, trigger)
 			}
@@ -144,10 +142,15 @@ func TestAffectedRunUsesGoListAndDiff(t *testing.T) {
 		if err := runAffected(f); err != nil {
 			t.Fatal(err)
 		}
-		if len(f.commands) != 1 {
-			t.Fatalf("commands = %v, want 1", f.commands)
+		if len(f.commands) != 2 || !slices.Equal(f.commands[0].args, []string{"make", "lint-tests"}) {
+			t.Fatalf("commands = %v, want lint and go test", f.commands)
 		}
-		got := f.commands[0].args
+		got := f.commands[1].args
+		for _, flag := range []string{"-skip=", "-list=", "-run=", "-count=1", "-p=2"} {
+			if !slices.Contains(got, flag) {
+				t.Errorf("missing %s in %s", flag, got)
+			}
+		}
 		if !slices.Contains(got, "./internal/a") || !slices.Contains(got, "./internal/b") || slices.Contains(got, "./internal/c") {
 			t.Errorf("ran %v, want ./internal/a and ./internal/b without ./internal/c", got)
 		}
@@ -158,22 +161,157 @@ func TestAffectedRunUsesGoListAndDiff(t *testing.T) {
 		if err := runAffected(f); err != nil {
 			t.Fatal(err)
 		}
-		if len(f.commands) != 1 || !slices.Contains(f.commands[0].args, "./...") {
+		if len(f.commands) != 2 || !slices.Contains(f.commands[1].args, "./...") {
 			t.Fatalf("expected ./... fallback, got %v", f.commands)
 		}
 	})
 
-	t.Run("unresolvable diff falls back to ./...", func(t *testing.T) {
+	t.Run("unresolvable diff stops without a test pass", func(t *testing.T) {
 		f.env["INTELLIGENCE_LAND_RANGE"] = "missing..HEAD"
-		defer delete(f.env, "INTELLIGENCE_LAND_RANGE")
-		if err := runAffected(f); err != nil {
-			t.Fatal(err)
-		}
-		if len(f.commands) != 1 || !slices.Contains(f.commands[0].args, "./...") {
-			t.Fatalf("expected ./... fallback on unresolvable diff, got %v", f.commands)
-		}
-		if !bytes.Contains(f.log.Bytes(), []byte("./...")) {
-			t.Errorf("log %q should mention fallback to ./...", f.log.String())
+		if err := runAffected(f); err == nil || len(f.commands) > 0 {
+			t.Fatalf("err %v commands %v", err, f.commands)
 		}
 	})
+}
+
+func TestAffectedRealDiff(t *testing.T) {
+	t.Parallel()
+	f := repo(t)
+	f.write("go.mod", "module example.com/app\n\ngo 1.24\n")
+	f.write("internal/reader/check_test.go", `package reader
+ import ("os"; "testing")
+ func TestOutside(t *testing.T) {_,_=os.ReadFile("../web/base.go")}
+ `)
+	f.write("internal/db/db.go", "package db")
+	f.write("internal/support/db.go", `package support; import _ "example.com/app/internal/db"`)
+	f.write("internal/data/data_test.go", `package data_test; import _ "example.com/app/internal/support"`)
+	f.write("internal/shell/shell_test.go", `package shell; const env = "TEST_DATABASE_URL"`)
+	f.write("internal/leaf/leaf.go", "package leaf")
+	f.write("internal/leaf/gone.go", "package leaf")
+	f.write("internal/bot/a.go", `package bot; import _ "example.com/app/internal/leaf"`)
+	f.write("internal/workflow/b.go", `package workflow; import _ "example.com/app/internal/bot"`)
+	f.write("internal/web/a.go", `package example; import _ "example.com/app/internal/workflow"`)
+	f.write("internal/web/a_test.go", `package example
+ import ("os"; "testing")
+ func readSource(){_,_=os.ReadFile("../bot/a.go")}
+ func TestRules(t *testing.T){readSource()}
+ func TestOther(t *testing.T){_ = os.Symlink("../unrelated", "link")}
+ `)
+	f.git("add", ".")
+	f.git("commit", "-qm", "packages")
+	f.env["INTELLIGENCE_GATE_BASE"] = "HEAD"
+	g := gate{root: f.root, gitEnv: fixtureGitEnv(), getenv: func(k string) string { return f.env[k] }, out: &f.log, run: func(c command) error { f.commands = append(f.commands, c); return nil }}
+	check := func(want, skip []string) {
+		t.Helper()
+		f.commands = nil
+		f.log.Reset()
+		if err := g.checkAffected(nil); err != nil {
+			t.Fatal(err)
+		}
+		var args []string
+		for _, c := range f.commands {
+			args = append(args, c.args...)
+		}
+		for _, p := range append(want, "reader") {
+			if !slices.Contains(args, "./internal/"+p) {
+				t.Fatalf("missing %s in %v", p, args)
+			}
+		}
+		for _, p := range skip {
+			if slices.Contains(args, "./internal/"+p) || !strings.Contains(f.log.String(), "skip ./internal/"+p) {
+				t.Fatalf("expected explained skip of %s: %s", p, &f.log)
+			}
+		}
+		if slices.Contains(args, "./...") {
+			t.Fatal(args)
+		}
+	}
+	if err := g.checkAffected(nil); err == nil {
+		t.Fatal("empty diff passed")
+	}
+	f.write("README.md", "docs")
+	check(nil, []string{"leaf"})
+	if !strings.Contains(f.log.String(), "TestRules") || strings.Contains(f.log.String(), "TestOther") {
+		t.Fatal(f.log.String())
+	}
+	f.write("internal/db/migrations/add.sql", "select 1;")
+	check([]string{"data", "db", "shell", "support"}, []string{"leaf", "bot"})
+	f.write("internal/unknown/unknown_test.go", `package unknown; import _ "example.com/app/internal/missinghelper"`)
+	check([]string{"unknown"}, []string{"leaf"})
+	f.write("internal/unknown/unknown_test.go", "package unknown")
+	f.write("internal/bad/bad_test.go", "package bad; func broken(")
+	check([]string{"bad"}, []string{"leaf"})
+	f.write("internal/bad/bad_test.go", "package bad")
+	f.git("rm", "-q", "internal/leaf/gone.go")
+	check([]string{"leaf", "bot", "workflow", "web"}, nil)
+	f.git("restore", "--staged", "--worktree", "internal/leaf/gone.go")
+	f.git("mv", "internal/leaf/gone.go", "internal/runner/new.go")
+	f.write("internal/runner/new.go", "package example")
+	check([]string{"leaf", "runner", "bot", "workflow", "web"}, nil)
+	if err := os.Remove(filepath.Join(f.root, "internal/leaf/leaf.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.checkAffected(nil); err == nil {
+		t.Fatal("lost package passed")
+	}
+	f.write("internal/leaf/leaf.go", "package leaf")
+	f.write("future.odd", "unknown")
+	if err := g.checkAffected(nil); err == nil {
+		t.Fatal("unclassified input passed")
+	}
+}
+
+func TestAffectedSpecialInputs(t *testing.T) {
+	t.Parallel()
+	const mod = "example.com/app"
+	var pkgs []PackageInfo
+	for _, d := range []string{"internal/testgate", "internal/web", "internal/web/browsertest", "internal/runtimeimage", "internal/runner", "internal/workflow", "internal/hygiene", "internal/preflight", "internal/testshard", "internal/testcapacity", "deploy/runtime"} {
+		pkgs = append(pkgs, PackageInfo{ImportPath: mod + "/" + d})
+	}
+	for file, owner := range map[string]string{
+		"Dockerfile": "internal/hygiene", "Dockerfile.runner": "deploy/runtime", "tools/go.mod": "internal/preflight",
+		".github/workflows/ci.yml": "internal/testshard", ".intelligence/gates.yaml": "internal/runner", "scripts/build-web.mjs": "internal/web",
+		"bun.lock": "internal/web", "internal/web/ts/app.ts": "internal/web",
+		"internal/web/sw.js": "internal/web", "internal/web/mcpapp/review.html": "internal/web",
+	} {
+		plan, err := selectPackages([]string{file}, mod, pkgs)
+		if err != nil || plan.full != "" || plan.whole["./"+owner] == "" || (owner == "internal/web" && !plan.web) {
+			t.Errorf("%s: %+v, %v", file, plan, err)
+		}
+	}
+}
+
+func TestAffectedMissingConsumer(t *testing.T) {
+	t.Parallel()
+	const mod = "example.com/app"
+	pkgs := []PackageInfo{{ImportPath: mod + "/internal/hygiene"}}
+	if _, err := selectPackages([]string{"bun.lock"}, mod, pkgs); err == nil {
+		t.Fatal("lost the web package but passed on hygiene alone")
+	}
+}
+
+func TestAffectedReaders(t *testing.T) {
+	t.Parallel()
+	for dir, checks := range map[string][]string{
+		"workflow": {"TestEveryStatusLineWeSuggestIsTaken"},
+		"runner":   {"TestTheReadmesGatesParse", "TestThisRepositorysGatesParse", "TestThisQueuesMigrationOnlyAdds", "TestRepositoryTrainChecks", "TestThisRepositorysQueueFile"},
+		"bot":      {"TestStripPanelAddresses", "TestTheRollbackStatementTurnsEveryBotOff"},
+		"db":       {"TestContractHoldsOnAFreshDatabase", "TestReleaseStatusReadOnlyContract", "TestOneQuestionIsOneRow", "TestShippedMigrationsAreWellNamed"},
+		"web":      {"TestAPITypesGen", "TestDocumentedAuditQueriesRun", "TestEveryChangingRouteIsAuditedOrExempt", "TestWriteRoutesAreUnderAPIOrMCP", "TestHandlersUseSharedRequireJSON", "TestPagesAreFramedOnlyByThisSite", "TestBotCardDecisionsAreCounted", "TestCharactersAreTheSameEverywhere", "TestV2SelfDeployVerificationUsesTheShippedConfig", "TestEveryCSSVariableIsDefined"},
+	} {
+		p := PackageInfo{Dir: filepath.Join("..", dir)}
+		files, err := filepath.Glob(filepath.Join(p.Dir, "*_test.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			p.TestGoFiles = append(p.TestGoFiles, filepath.Base(f))
+		}
+		inspectSources(&p)
+		for _, check := range checks {
+			if !slices.Contains(p.readers, check) {
+				t.Errorf("missed %s.%s", dir, check)
+			}
+		}
+	}
 }

@@ -32,9 +32,9 @@ or on the linked page. The schedule keeps its current settings until the owner d
 - **Build browser bundles on demand:** `make build-web` (uses `scripts/bun`, never bare `bun`;
   `internal/web/dist/` is git-ignored and built automatically by `Makefile` Go targets).
 - **Run mechanical preflight + Go strictness wall:** `make preflight` (or `scripts/preflight -fetch=false`).
-- **Run affected Go package tests:** `make test-affected` (`cmd/testgate -affected`; runs only
-  packages affected by your diff plus their reverse dependents, falling back to `./...` on
-  `go.mod`, `go.sum`, `Dockerfile`, `Makefile`, or `internal/db/migrations/` changes).
+- **Before a push, test the diff on the newest `main`** with `make test-affected`, even when
+  `main` moved. GitHub runs the only routine full suite after the push. See
+  [diff tests and shared harness exceptions](docs/development.md#diff-tests).
 - **Run host-only browser/Docker tests for your diff:** `make test-host`.
 - **Run static checks (typecheck, gofmt, go vet, lint tests):** `make test-static`.
 - **Run full native suite (optional):** `make test` (see [`docs/development.md`](docs/development.md)).

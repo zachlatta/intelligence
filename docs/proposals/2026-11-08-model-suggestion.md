@@ -79,7 +79,7 @@ Several runs can choose the same capacity between polls. In advisory rollout, sh
 
 For each code change, write the failing Go test, observe failure, then implement. Use a fake clock to test the existing 15-minute freshness boundary, reset-to-null behavior, unknown routing, shared pools, plan expiry, effort eligibility, pace, diversity, ties, and rate-limit fallback. Test LastUsage counter deduplication and reset handling with fake Paseo data.
 
-Add database and CLI tests for run/step/visit linkage, first-step and `Engine.move` output, override persistence, archive survival, and cross-account isolation. Verify every new relation through `db.CheckContract`, verify account A cannot read account B, and verify SQL writes fail. Test allocation races and lease recovery before default acceptance. Run `make test` before every commit.
+Add database and CLI tests for run/step/visit linkage, first-step and `Engine.move` output, override persistence, archive survival, and cross-account isolation. Verify every new relation through `db.CheckContract`, verify account A cannot read account B, and verify SQL writes fail. Test allocation races and lease recovery before default acceptance. Before a push, test the diff on the newest `main` with `make test-affected`, even when `main` moved. GitHub runs the full suite after the push.
 
 1. Validate existing readings, quota mappings, catalog IDs, and expiry dates. Begin advisory suggestions on one workflow without changing explicit model defaults.
 2. Record choices and outcomes. Compare quota failures, elapsed time, completion rates, and checker findings by step kind. Do not claim quality differences from small samples.

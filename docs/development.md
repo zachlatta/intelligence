@@ -5,8 +5,9 @@
 
 ## Develop
 
-The tests a change needs are the steps of the Factory Task: the builder's own tests, and one full run
-in the last review when `main` moved. No push, landing or deploy asks for another. Before each V2 push the runner runs
+Before a push, test the diff on the newest `main`, even when `main` moved.
+GitHub runs the only routine full suite after the push. Keep the reviews, verify the deploy
+and be ready to revert immediately. Before each V2 push the runner runs
 `scripts/preflight -fetch=false` against the base the runner fetched. A private string anywhere in
 the outgoing commits stops the push. The gate also requires `make lint-go`. A normal V2 land reuses
 that pass on the same tree and reruns lint if the rebase changes the tree. The land service
@@ -33,11 +34,46 @@ before starting checks, including checks in a separate environment.
    - Other changes need no host tests. If Git cannot determine the changes, both groups run.
    - When adding a driver to either mixed package, update the list in `internal/testgate/gate.go`.
      `TestHostSelectorsMatchDrivers` checks those lists against the test sources.
-4. `make test` is the full run. When `main` moved, the final V1 review runs
-   `intelligence workflow checks --test 'make test'` after rebasing and committing.
-   This runs the full suite alongside the declared checks and records the pass for landing.
-   A pass of lint alone cannot satisfy the explicit suite request.
-   In a V2 container without Docker the suite uses local Postgres 18.
+4. Fetch and integrate the latest `origin/main`, then run `make test-affected`. In V1, record
+   it alongside the declared checks with `intelligence workflow checks --test 'make test-affected'`
+   after committing. In a V2 container without Docker the tests use local Postgres 18.
+
+### Diff tests
+
+`make test-affected` uses the same diff as `make test-host`. Preview it with
+`go run ./cmd/testgate -list-affected`. Standard output lists packages and standard error
+explains each decision. A failed comparison, empty diff, unowned input, missing package
+or empty plan stops the command. For a clean checkout, supply the intended range with
+`INTELLIGENCE_LAND_RANGE=<base>..<head>` and run on the head tree.
+
+- Go files and assets select their owning package and production importers recursively.
+  Internal and external test imports also select their test binary. The path stops there.
+  A changed `_test.go` file belongs only to its own test binary. Keep genuine dependents
+  whole, including web, bot and workflow. A test can reach a change through package
+  initialization, a shared server, a callback or a shared database template.
+- Migration SQL selects database users. `go list -test` supplies each test binary's dependencies,
+  including helpers and external tests. Look for `internal/db`, `internal/dbtest`, `testdb`,
+  pgx and `database/sql`, and scan source for database environment and psql use.
+  Incomplete loads and unreadable or invalid source select the package. A failed inventory
+  stops selection.
+- Even docs run `make lint-tests` and the repository checks in `internal/testgate/affected.go`.
+  These cover the agent text, hygiene, preflight, database harness, test tools, redaction,
+  release notes and deployment fixtures. In mixed packages `readers.go` finds tests that
+  inspect source, migration files, the database contract or other directories and follows
+  their helper names. The printed `-run` includes their subtests. Add a regression test for
+  any new way of reading repository inputs that import analysis cannot see.
+- Dockerfiles and CI definitions select their configuration checks. Runtime image and
+  workflow configuration also select their consumers. Bun inputs select the web packages,
+  preflight and hygiene. Browser script, review template, fixture and Bun inputs also run `make test-web`.
+  Lint tools, hooks and preflight scripts select their checks. Run preflight and static
+  checks separately as above.
+- Only `go.mod`, `go.sum`, `go.work` and `go.work.sum` (Go dependencies and toolchain),
+  `Makefile` (commands and compiler flags), `scripts/with-test-capacity` and
+  `scripts/test-cpus` (isolation and parallelism), `scripts/with-test-postgres` (test launcher
+  and database) and `scripts/browser-tests-last` (suite enumeration and scheduling)
+  select `./...`. Moving the base alone never expands a run.
+
+### Optional local commands
 
 ```sh
 make test       # typecheck, gofmt, go vet, make lint, cached go test against warm Postgres

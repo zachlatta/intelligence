@@ -18,9 +18,10 @@ Read `README.md` first (it links to the per-subsystem docs under `docs/`).
   `internal/web/browsertest`; changes under `internal/runner` need its real Docker tests. `make
   test-host` picks those by your diff, and `make test-static` type-checks, vets and runs the repo-wide
   checks.
-- The full suite runs once more only when `main` moved, in the Factory Task's last review: `make test`,
-  or in a V1 worktree `intelligence workflow checks --test 'make test'`, which records the pass.
-  Nothing else asks for it: not the land, the push or the deploy. A V2 container without Docker uses
+- Before a push, test the diff on the newest `main`. Run `make test-affected` even when
+  `main` moved. In a V1 worktree record it with `intelligence workflow checks --test 'make test-affected'`.
+  GitHub runs the only routine full suite after the push. Keep the reviews, verify the deploy
+  and be ready to revert immediately. A V2 container without Docker uses
   local Postgres and cannot run the runner's Docker tests: use V1 for runner changes.
 - `intelligence workflow land` runs `make preflight` on the range it pushes. A private string there
   stops the push.
@@ -61,9 +62,9 @@ Read `README.md` first (it links to the per-subsystem docs under `docs/`).
   from `internal/web/ts/` by `make build-web` (`scripts/bun scripts/build-web.mjs`). The `Makefile`
   Go targets (`build`, `test`, `test-static`, `test-host`, `test-affected`, `test-pkg`, `lint`,
   `preflight`, `run`) automatically ensure `internal/web/dist/` is built before invoking Go.
-- `make test-affected` (`cmd/testgate -affected`) runs only Go packages affected by your diff plus
-  their reverse dependents, falling back to `./...` on `go.mod`, `go.sum`, `Dockerfile`,
-  `Makefile`, `internal/db/migrations/` or an unresolvable diff.
+- `make test-affected` includes repository checks, changed packages and affected importers.
+  Migrations select database users. Only shared Go module, workspace and test harness inputs
+  select `./...`. A broken or empty selection stops the run. See [selection rules](docs/development.md#diff-tests).
 - Keep `main` deployable: every push to `main` deploys to production.
 - The production image build runs no tests. It type-checks, checks `internal/web/dist` and compiles
   every release binary; any of those failing means nothing deploys. CI is for information: no push,

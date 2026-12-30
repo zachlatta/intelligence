@@ -7,7 +7,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
-// The gates before the one that rebases on main check the base before any full test run; the
+// The gates before the one that rebases on main check the base before testing; the
 // rebase gate and those after it do not (rebasing is their work). The land step says to report a
 // push the run makes itself.
 func TestStepsSayWhenToCheckTheBaseAndReportALand(t *testing.T) {
@@ -100,8 +100,8 @@ func TestNoticeTextAdvisesTargetedTestsAndNoFullSuite(t *testing.T) {
 		"targeted tests",
 		"git rebase origin/main",
 		"waste work",
-		"Do not run the full test suite on a sibling landing",
-		"when the run is next to land",
+		"AGENTS.md", "test the diff on the newest main",
+		"When the run is next to land",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("noticeText missing %q:\n%s", want, text)

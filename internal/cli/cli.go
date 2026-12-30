@@ -121,7 +121,7 @@ The agents of a workflow run move it with these, on the run's host:
                                        launch settings; ranks this host's candidates unless --host names another.
                                        Not inside a V2 run's container: there, use suggest --run <id> <group_token>
   claim     --run <id> <link or name>      claim a deliverable before building; refused, naming the run, when a live run holds it
-  base-check --run <id>                  before a gate's full test run, in the run's worktree: fetches origin and checks whether
+  base-check --run <id>                  before a gate tests the diff, in the run's worktree: fetches origin and checks whether
                                        the branch conflicts with its base branch, lacks a rename of paths it changes, or is far
                                        behind; a stale branch at such a gate goes back to the build step for a rebase at once
                                        (next and skip carry the same check)

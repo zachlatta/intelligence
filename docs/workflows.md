@@ -3209,7 +3209,7 @@ before sending it back only to rebase.
   2026-12-08 a run at its land step asked Zach whether to fix a failing image build; a sibling fixed
   and landed it eight minutes later, and the ask sat 2 h 29 min more until Zach answered.
 - **The gates.** The gates before the one that rebases on main or lands (Meets the request and Fits
-  the codebase in the starting workflow) check the base before any full test run. `intelligence
+  the codebase in the starting workflow) check the base before testing. `intelligence
   workflow base-check --run <id>`, which their checker runs first, and `next` and `skip`, fetch
   origin's default branch in the worktree and read (`runner.CheckBase`) whether the branch conflicts
   with it (`git merge-tree`), lacks a rename or move of a path it changes, or is more than 30 commits
@@ -3218,9 +3218,9 @@ before sending it back only to rebase.
 - **Rebase once per run.** When a later step rebases (Up to date with main, or the land step), a
   stale branch that only conflicts or is far behind is not sent back: `base-check` tells the
   checker to review the run's own change against its merge base (`git diff $(git merge-base HEAD
-  origin/main)`), pass or block on its content only, and skip the full test run and say so, and
+  origin/main)`), pass or block on its content only, and skip the diff tests and say so, and
   `next` or `skip` into the gate goes on with the same note. Up to date with main rebases, resolves
-  and runs the full tests once. If the gate blocks on content anyway, its `back` carries the rebase
+  and runs the tests required by the repository's `AGENTS.md`. If the gate blocks on content anyway, its `back` carries the rebase
   too (one trip, not two): a `back` to a work step from a gate whose latest check since the run
   entered it was a stale branch reviewed as it is appends the rebase to its why (a `back` to an
   earlier gate does not: that gate checks the base itself). On 2026-12-07 one repository had 26
@@ -3456,8 +3456,11 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   pass, not run again: ...` or `run now: ...`.
 - **A repository that declares only public checks** needs no recorded pass. In this repository
   V1 also needs a pass of `make lint-go` for the approved tree. Run `intelligence workflow checks`
-  to record it. When the last review calls for the full suite after `main` moved, run
-  `intelligence workflow checks --test 'make test'`. An explicit command runs alongside the
+  to record it. Before a push, test the diff on the newest `main`, even when `main` moved.
+  Run [`make test-affected`](development.md#diff-tests), recorded in V1 with
+  `intelligence workflow checks --test 'make test-affected'`. GitHub runs the only routine full
+  suite after the push. Keep the reviews, verify the deploy and be ready to revert immediately.
+  An explicit command runs alongside the
   declared checks unless an identical required command already covers it. The recorded pass
   covers both, so a later land on the same tree reruns only the public check. `workflow checks` itself, run
   again on the same commit and base, takes the public check's pass too; a land never does.

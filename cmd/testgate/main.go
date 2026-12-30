@@ -18,7 +18,11 @@ func main() {
 			}
 			return
 		case "-list-affected", "--list-affected":
-			pkgs, _, _ := testgate.ListAffected()
+			pkgs, err := testgate.ListAffected()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
 			for _, p := range pkgs {
 				fmt.Println(p)
 			}

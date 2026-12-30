@@ -185,6 +185,6 @@ Open decisions for Zach, with recommendations:
 
 ## Verification and proposed external follow-up
 
-This step delivers documentation only. No API implementation or new tests were needed. Before committing, run the repository's full `make test`, including hygiene and the read-only SQL contract against a throwaway database. The handoff records its result.
+This step delivers documentation only. No API implementation or new tests were needed. Before a push, test the diff on the newest `main` with `make test-affected`, including hygiene and the read-only SQL contract against a throwaway database. GitHub runs the full suite after the push. The handoff records its result.
 
 For a later authorized step: repair the confirmed broken dispatcher route through the trusted submission path; recheck and reconcile its ledger before replay; update stale `zrl-bot-email` and dispatcher instructions after the actual migration is verified. Do not restart the retired board. Do not change `ALLOWED_RECIPIENTS` as part of workflow intake. No external configuration change is required to land this report.

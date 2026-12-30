@@ -141,7 +141,7 @@ func TestALandTellsOnlyRunsThatCanUseIt(t *testing.T) {
 	}
 }
 
-// A branch that a sibling's land left stale goes back for a rebase before any gate's full test run:
+// A branch that a sibling's land left stale goes back for a rebase before any gate's diff tests:
 // next into Meets the request is refused, and Meets' checker's base-check, which comes before its
 // test run, sends the run back to Do the work at once and tells its orchestrator. A fresh branch
 // goes on.
@@ -169,7 +169,7 @@ func TestAStaleBranchGoesBackForARebaseBeforeTheGateRunsTests(t *testing.T) {
 	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "rebased", "base": fresh}); code != http.StatusOK || step() != 1 {
 		t.Fatalf("next into Meets on a fresh branch: %d %s", code, msg)
 	}
-	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "base-check", "base": fresh}); code != http.StatusOK || !strings.Contains(msg, "full test run") || step() != 1 {
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "base-check", "base": fresh}); code != http.StatusOK || !strings.Contains(msg, "diff tests") || step() != 1 {
 		t.Fatalf("a fresh base-check: %d %s (step %v)", code, msg, step())
 	}
 
@@ -223,7 +223,7 @@ func TestAStaleBranchGoesBackForARebaseBeforeTheGateRunsTests(t *testing.T) {
 // The 2026-12-07 case: a busy repository, where a sibling lands a conflicting change between the
 // build and the second gate. Sending the run back to rebase there is thrown away (main moves again
 // before the run reaches Up to date with main), so the gates before the rebase step review the
-// stale branch as it is, against its merge base, and skip the full test run; Up to date with main
+// stale branch as it is, against its merge base, and skip the diff tests; Up to date with main
 // rebases once. The run never goes back to Do the work.
 func TestAStaleBranchIsReviewedAsItIsAndRebasesOnceAtUpToDateWithMain(t *testing.T) {
 	t.Parallel()
@@ -254,7 +254,7 @@ func TestAStaleBranchIsReviewedAsItIsAndRebasesOnceAtUpToDateWithMain(t *testing
 	if code != http.StatusOK || step() != 2 {
 		t.Fatalf("a conflicting base-check at Fits: %d %s (step %v)", code, msg, step())
 	}
-	for _, want := range []string{"git diff $(git merge-base HEAD origin/main)", "skip the full test run", "step 4 (Up to date with main)", "internal/web/app.go"} {
+	for _, want := range []string{"git diff $(git merge-base HEAD origin/main)", "skip the diff tests", "step 4 (Up to date with main)", "internal/web/app.go"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("Fits' base-check lacks %q:\n%s", want, msg)
 		}
@@ -271,7 +271,7 @@ func TestAStaleBranchIsReviewedAsItIsAndRebasesOnceAtUpToDateWithMain(t *testing
 		t.Fatalf("a stale base-check at Up to date with main: %d %s (step %v)", code, msg, step())
 	}
 	var checks, backs int
-	_ = d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE kind = 'base_check' AND step = 2 AND text LIKE 'Stale, reviewed as it is:%skips the full test run; step 4 (Up to date with main) rebases it once.'),
+	_ = d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE kind = 'base_check' AND step = 2 AND text LIKE 'Stale, reviewed as it is:%skips the diff tests; step 4 (Up to date with main) rebases it once.'),
 		count(*) FILTER (WHERE kind = 'back') FROM workflow_run_events WHERE run_id = $1`, run).Scan(&checks, &backs)
 	if checks != 1 || backs != 0 {
 		t.Fatalf("%d stale base_check events at Fits and %d back events, want 1 and 0", checks, backs)
