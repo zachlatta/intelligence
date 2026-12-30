@@ -175,6 +175,43 @@ func TestATurnGivenUpOnInQuietHoursAlerts(t *testing.T) {
 	}
 }
 
+func TestAutomaticStartRetryKeepsOutageAlert(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []string{TurnFailed, TurnSucceeded} {
+		t.Run(outcome, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.clock.Add(time.Now().UTC().Truncate(time.Second).Sub(f.clock.Now()))
+			f.bot(f.ann, "helper")
+			id := f.post("helper", "Check the list").TurnID
+			f.pass()
+			f.failFor(alertAfter + time.Minute)
+			f.alerts(1, "outage")
+			f.clock.Add(startRetryGap)
+			f.pass()
+			f.refuse(noEnv)
+			f.clock.Add(startRetryGap)
+			f.pass()
+			if outcome == TurnFailed {
+				cmd := f.liveStart()
+				f.exec("UPDATE commands SET sent_at=$2, attempts=1 WHERE id=$1", cmd, f.clock.Now())
+				f.finish(cmd, hostclient.CommandFailed, nil, "deadline exceeded")
+			} else {
+				f.run(id, "fresh")
+				f.done(id)
+			}
+			f.pass()
+			f.alerts(1, "after automatic retry")
+			if f.count(`SELECT count(*) FROM bot_turn_audit_24h a JOIN notification_events e ON e.id=a.start_event_id
+				WHERE a.turn_id=$1 AND a.status=$2 AND e.kind='bot_alert' AND a.start_alert_at=e.created_at
+				AND CASE WHEN a.start_failed THEN a.failure_notice_state='sent' AND a.alert_event_id=e.id
+				ELSE a.failure_notice_state IS NULL AND a.alert_event_id IS NULL END`, id, outcome) != 1 {
+				t.Fatal("automatic retry lost or misattributed the outage alert")
+			}
+		})
+	}
+}
+
 // One alert covers an outage's bots, messages and routines; a clean start ends it, and the next
 // outage alerts again.
 func TestDelayedStartsAlertOncePerOutage(t *testing.T) {

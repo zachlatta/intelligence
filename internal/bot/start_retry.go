@@ -328,7 +328,6 @@ func requeueTurnTx(ctx context.Context, tx pgx.Tx, id, why string, at *time.Time
 	}
 	_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'queued', outcome = '', error = $2, start_retry_at = $3, start_retry_until = $4,
 			start_failed = false, start_uncertain = false, finished_at = NULL, settled_at = NULL, started_at = NULL, running_at = NULL,
-			failure_event_id = NULL, start_event_id = NULL, failure_notice_state = NULL, failure_notice_recorded_at = NULL,
 			idle_since = NULL, host = '', runtime = '', provider = '', model = '', thinking = '', isolated_session = false,
 			start_command_id = NULL, workspace_id = '', container_id = '', base_files = '{}', transcript_seq = -1,
 			model_group_id = NULL, model_suggestion_id = NULL, backup_for = '',
@@ -753,7 +752,9 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 		if err := requeueTurnTx(ctx, tx, t.ID, t.Error, nil, now.Add(startRetryFor), now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL, start_alerted = false, retry_alerted_at = NULL WHERE id = $1`, t.ID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL, start_alerted = false, retry_alerted_at = NULL,
+			failure_event_id = NULL, start_event_id = NULL, failure_notice_state = NULL, failure_notice_recorded_at = NULL
+			WHERE id = $1`, t.ID); err != nil {
 			return err
 		}
 		return oneTimeWaitsTx(ctx, tx, t.RoutineID, "its run is being retried", true, now)
