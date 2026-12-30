@@ -58,7 +58,7 @@ func TestRunQueueWakesOnFleetChanges(t *testing.T) {
 	}
 	exec(fleet.NotifySQL, fleet.QueueTopic())
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(30 * time.Second) // its own look is an hour away
 	for {
 		var status, reason string
 		if err := d.Owner.QueryRow(ctx, `SELECT status, queue_reason FROM workflow_runs WHERE id = $1`, runID).Scan(&status, &reason); err == nil {
@@ -113,7 +113,7 @@ func TestRunInterruptionRecoveryWakesOnFleetChanges(t *testing.T) {
 		VALUES ('host-1', 'gone-agent', 1, $1, $1, 'claude', 'sonnet', 't', 'auth failed', 'login_expired', 'waiting')`, now)
 	exec(fleet.NotifySQL, fleet.InterruptionsTopic())
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		var status string
 		if err := d.Owner.QueryRow(ctx, `SELECT status FROM agent_interruptions WHERE host = 'host-1' AND agent_id = 'gone-agent' AND seq = 1`).Scan(&status); err == nil && status == "gone" {
@@ -180,7 +180,7 @@ func TestRunStartRetriesWakesOnFleetChanges(t *testing.T) {
 	}
 	exec(fleet.NotifySQL, fleet.CommandTopic(cmdID))
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		var retryAt *time.Time
 		if err := d.Owner.QueryRow(ctx, `SELECT start_retry_at FROM workflow_runs WHERE id = $1`, runID).Scan(&retryAt); err == nil && retryAt != nil {

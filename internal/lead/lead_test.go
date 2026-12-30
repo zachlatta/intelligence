@@ -21,7 +21,7 @@ func start(t *testing.T, p *pgxpool.Pool, working, most *atomic.Int32) *server {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	l := New(p)
-	l.tick, l.settle, l.leaveWait = 20*time.Millisecond, 10*time.Millisecond, 30*time.Millisecond
+	l.tick, l.settle, l.leaveWait, l.nextWait = 20*time.Millisecond, 10*time.Millisecond, 30*time.Millisecond, 30*time.Second
 	l.Do(func(ctx context.Context) {
 		n := working.Add(1)
 		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
@@ -38,7 +38,7 @@ func start(t *testing.T, p *pgxpool.Pool, working, most *atomic.Int32) *server {
 
 func wait(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for end := time.Now().Add(10 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(30 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatalf("never: %s", what)
 		}

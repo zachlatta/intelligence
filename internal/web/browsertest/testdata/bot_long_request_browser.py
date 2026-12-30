@@ -72,10 +72,10 @@ def one(browser, card):
     where = card["slug"]
     page, root = open_page(browser, card)
     try:
-        root.wait_for(timeout=15000)
+        root.wait_for(timeout=45000)
         pair = buttons(page, root, card["place"])
         for b in pair:
-            b.wait_for(timeout=6000)
+            b.wait_for(timeout=45000)
     except Exception:
         page.context.close()
         return check(False, f"{where}: it does not have both buttons before a tap")

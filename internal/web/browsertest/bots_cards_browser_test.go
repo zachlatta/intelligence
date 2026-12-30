@@ -2,6 +2,7 @@ package browsertest
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -37,6 +38,27 @@ func cardServer(t *testing.T) *webtest.WaitingCards {
 		})
 		return h
 	})
+}
+
+// onFreshCards runs a driver on a card server that play makes, as playBotsPart runs a part: once more, on a new
+// one, when it failed and the browser dropped a request because the computer's network changed. On a machine
+// where containers start and end all the time that is often.
+func onFreshCards(t *testing.T, play func() (skipped bool, out string, err error)) (skipped bool, out string, err error) {
+	t.Helper()
+	run := playBotsPart(t.Log, func() botsPartRun {
+		skipped, out, err = play()
+		switch {
+		case err != nil:
+			return botsPartRun{out: out, failure: err.Error(), networkChanged: strings.Contains(out, "net::ERR_NETWORK_CHANGED")}
+		case skipped:
+			return botsPartRun{skipped: out}
+		}
+		return botsPartRun{out: out}
+	})
+	if run.failure != "" {
+		return false, out, errors.New(run.failure)
+	}
+	return skipped, out, err
 }
 
 var waitingCardKinds = []string{"run", "dependent_run", "workflow_change", "bot_change", "token", "schedule", "signoff"}
@@ -771,58 +793,61 @@ func TestBotLongRequestBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	s := cardServer(t)
 	type long struct {
 		webtest.WaitingCard
 		Place string `json:"place"`
 		View  string `json:"view"`
 		Slug  string `json:"slug"`
 	}
+	var s *webtest.WaitingCards
 	var plan []long
-	names := []string{"Fern", "Clover", "Juniper", "Willow", "Maple", "Cedar", "Laurel", "Hazel", "Rose", "Lily", "Iris", "Birch", "Sage", "Dahlia", "Basil", "Olive"}
-	for _, place := range []string{"chat", "needs"} { // Needs you has the newest first, and is read once the chats are done
-		for _, view := range []string{"phone", "laptop"} {
-			for _, kind := range []string{"run", "bot_change"} {
-				for _, decide := range []string{"approve", "reject"} {
-					name := names[len(plan)]
-					slug := strings.ToLower(name)
-					last := "LAST-LINE-" + slug
-					var text strings.Builder
-					for i := range 200 {
-						if kind == "bot_change" {
-							fmt.Fprintf(&text, "Bed %d\n", i+1)
-						} else {
-							fmt.Fprintf(&text, "%d. Water bed %d of the example garden, and write down how dry it was.\n", i+1, i+1)
+	skipped, out, err := onFreshCards(t, func() (bool, string, error) {
+		s, plan = cardServer(t), nil
+		names := []string{"Fern", "Clover", "Juniper", "Willow", "Maple", "Cedar", "Laurel", "Hazel", "Rose", "Lily", "Iris", "Birch", "Sage", "Dahlia", "Basil", "Olive"}
+		for _, place := range []string{"chat", "needs"} { // Needs you has the newest first, and is read once the chats are done
+			for _, view := range []string{"phone", "laptop"} {
+				for _, kind := range []string{"run", "bot_change"} {
+					for _, decide := range []string{"approve", "reject"} {
+						name := names[len(plan)]
+						slug := strings.ToLower(name)
+						last := "LAST-LINE-" + slug
+						var text strings.Builder
+						for i := range 200 {
+							if kind == "bot_change" {
+								fmt.Fprintf(&text, "Bed %d\n", i+1)
+							} else {
+								fmt.Fprintf(&text, "%d. Water bed %d of the example garden, and write down how dry it was.\n", i+1, i+1)
+							}
 						}
+						text.WriteString(last)
+						card := webtest.WaitingCard{Kind: kind, Size: "long", Decide: decide, Says: []string{last}}
+						body := map[string]any{"operation": "run", "summary": "Check the soil and water the dry beds.", "input": text.String(), "host": "host-1"}
+						if kind == "run" {
+							body["workflowId"] = s.Workflow(t, name+" Garden")
+						} else {
+							s.Bot(t, "garden-"+slug, "Waters the beds.")
+							body = map[string]any{"operation": "bot_update", "botSlug": "garden-" + slug, "summary": "Check the soil and water the dry beds.", "reason": "The beds dry out in the afternoon.",
+								"bot": map[string]any{"name": "garden-" + slug, "role": text.String(), "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"}}
+						}
+						card.ID = s.Propose(t, body)
+						if place == "chat" {
+							s.Show(t, s.Bot(t, slug, "Checks the garden."), []webtest.WaitingCard{card})
+						}
+						plan = append(plan, long{card, place, view, slug})
 					}
-					text.WriteString(last)
-					card := webtest.WaitingCard{Kind: kind, Size: "long", Decide: decide, Says: []string{last}}
-					body := map[string]any{"operation": "run", "summary": "Check the soil and water the dry beds.", "input": text.String(), "host": "host-1"}
-					if kind == "run" {
-						body["workflowId"] = s.Workflow(t, name+" Garden")
-					} else {
-						s.Bot(t, "garden-"+slug, "Waters the beds.")
-						body = map[string]any{"operation": "bot_update", "botSlug": "garden-" + slug, "summary": "Check the soil and water the dry beds.", "reason": "The beds dry out in the afternoon.",
-							"bot": map[string]any{"name": "garden-" + slug, "role": text.String(), "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"}}
-					}
-					card.ID = s.Propose(t, body)
-					if place == "chat" {
-						s.Show(t, s.Bot(t, slug, "Checks the garden."), []webtest.WaitingCard{card})
-					}
-					plan = append(plan, long{card, place, view, slug})
 				}
 			}
 		}
-	}
-	planFile := filepath.Join(t.TempDir(), "plan.json")
-	rawPlan, err := json.Marshal(plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(planFile, rawPlan, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	skipped, out, err := runner.RunDriver(t.Context(), filepath.Join("testdata", "bot_long_request_browser.py"), s.BaseURL, "someone", webtest.Password, planFile)
+		planFile := filepath.Join(t.TempDir(), "plan.json")
+		rawPlan, err := json.Marshal(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(planFile, rawPlan, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return runner.RunDriver(t.Context(), filepath.Join("testdata", "bot_long_request_browser.py"), s.BaseURL, "someone", webtest.Password, planFile)
+	})
 	if err != nil {
 		t.Error(err) // what the database says still helps
 	} else if skipped {
@@ -842,34 +867,37 @@ func TestBotChatSessionSignoffBrowser(t *testing.T) {
 	for _, view := range []string{"phone-light", "phone-dark", "desktop-light", "desktop-dark"} {
 		t.Run(view, func(t *testing.T) {
 			t.Parallel()
-			s := cardServer(t)
-			webtest.ExtraAccount(t, s.DB, "visitor")
 			type decision struct{ ID, Kind, Slug, Action string }
+			var s *webtest.WaitingCards
 			var plan []decision
-			for _, chat := range []bool{true, false} {
-				for _, item := range []decision{
-					{Kind: "ordinary", Slug: "gardener", Action: "approve"},
-					{Kind: "required", Slug: "editor", Action: "approve"},
-					{Kind: "parked", Slug: "publisher", Action: "approve"},
-					{Kind: "ordinary", Slug: "writer", Action: "reply"},
-					{Kind: "required", Slug: "reviewer", Action: "reply"},
-					{Kind: "parked", Slug: "reader", Action: "reply"},
-				} {
-					card := s.Signoff(t, item.Kind)
-					item.ID = card.ID
-					if chat {
-						s.Show(t, s.Bot(t, item.Slug, "Reviews the garden guide."), []webtest.WaitingCard{card})
-					} else {
-						item.Slug = ""
+			skipped, out, err := onFreshCards(t, func() (bool, string, error) {
+				s, plan = cardServer(t), nil
+				webtest.ExtraAccount(t, s.DB, "visitor")
+				for _, chat := range []bool{true, false} {
+					for _, item := range []decision{
+						{Kind: "ordinary", Slug: "gardener", Action: "approve"},
+						{Kind: "required", Slug: "editor", Action: "approve"},
+						{Kind: "parked", Slug: "publisher", Action: "approve"},
+						{Kind: "ordinary", Slug: "writer", Action: "reply"},
+						{Kind: "required", Slug: "reviewer", Action: "reply"},
+						{Kind: "parked", Slug: "reader", Action: "reply"},
+					} {
+						card := s.Signoff(t, item.Kind)
+						item.ID = card.ID
+						if chat {
+							s.Show(t, s.Bot(t, item.Slug, "Reviews the garden guide."), []webtest.WaitingCard{card})
+						} else {
+							item.Slug = ""
+						}
+						plan = append(plan, item)
 					}
-					plan = append(plan, item)
 				}
-			}
-			data, err := json.Marshal(plan)
-			if err != nil {
-				t.Fatal(err)
-			}
-			skipped, out, err := runner.Run(t.Context(), filepath.Join("testdata", "bot_panel_session_browser.py"), s.BaseURL, "someone", webtest.Password, view, string(data), "signoff")
+				data, err := json.Marshal(plan)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return runner.Run(t.Context(), filepath.Join("testdata", "bot_panel_session_browser.py"), s.BaseURL, "someone", webtest.Password, view, string(data), "signoff")
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -996,11 +1024,15 @@ func TestBotsPanelProofBrowser(t *testing.T) {
 	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
 	for _, size := range []string{"desktop", "phone"} {
 		t.Run(size, func(t *testing.T) {
-			s := cardServer(t)
-			kept, tapped := s.Card(t, "run", "short", ""), s.Card(t, "workflow_change", "short", "")
-			s.Show(t, s.Bot(t, "inbox", "Reviews the garden."), []webtest.WaitingCard{kept})
-			s.Show(t, s.Bot(t, "other", "Reviews changes."), []webtest.WaitingCard{tapped})
-			skipped, out, err := runner.RunDriver(t.Context(), filepath.Join("testdata", "bots_panel_proof_browser.py"), s.BaseURL, "someone", webtest.Password, size, kept.ID, tapped.ID)
+			var s *webtest.WaitingCards
+			var kept, tapped webtest.WaitingCard
+			skipped, out, err := onFreshCards(t, func() (bool, string, error) {
+				s = cardServer(t)
+				kept, tapped = s.Card(t, "run", "short", ""), s.Card(t, "workflow_change", "short", "")
+				s.Show(t, s.Bot(t, "inbox", "Reviews the garden."), []webtest.WaitingCard{kept})
+				s.Show(t, s.Bot(t, "other", "Reviews changes."), []webtest.WaitingCard{tapped})
+				return runner.RunDriver(t.Context(), filepath.Join("testdata", "bots_panel_proof_browser.py"), s.BaseURL, "someone", webtest.Password, size, kept.ID, tapped.ID)
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1052,16 +1084,19 @@ func TestBotChatGroupBrowser(t *testing.T) {
 	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
 	for _, mode := range []string{"chat", "needs", "partial", "duplicate"} {
 		t.Run(mode, func(t *testing.T) {
-			s := cardServer(t)
+			var s *webtest.WaitingCards
 			var ids [2]string
-			if mode == "duplicate" {
-				s.Bot(t, "gardener", "Waters the beds.")
-				ids = [2]string{s.ChangeRole(t, "gardener"), s.ChangeRole(t, "gardener")}
-			} else {
-				ids = s.BotGroup(t)
-			}
-			s.Show(t, s.Bot(t, "team", "Reviews the garden."), []webtest.WaitingCard{{Kind: "bot_change", ID: ids[0]}})
-			skipped, out, err := runner.Run(t.Context(), filepath.Join("testdata", "bot_panel_session_browser.py"), s.BaseURL, "someone", webtest.Password, ids[0], ids[1], mode)
+			skipped, out, err := onFreshCards(t, func() (bool, string, error) {
+				s = cardServer(t)
+				if mode == "duplicate" {
+					s.Bot(t, "gardener", "Waters the beds.")
+					ids = [2]string{s.ChangeRole(t, "gardener"), s.ChangeRole(t, "gardener")}
+				} else {
+					ids = s.BotGroup(t)
+				}
+				s.Show(t, s.Bot(t, "team", "Reviews the garden."), []webtest.WaitingCard{{Kind: "bot_change", ID: ids[0]}})
+				return runner.Run(t.Context(), filepath.Join("testdata", "bot_panel_session_browser.py"), s.BaseURL, "someone", webtest.Password, ids[0], ids[1], mode)
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1089,36 +1124,39 @@ func TestBotsLiveReviewBrowser(t *testing.T) {
 	for _, mode := range []string{"movement", "edit", "renew", "press", "password", "removed", "lead", "reply", "choice", "refused",
 		"token_approve", "token_deny", "group_approve", "group_reject", "reply_clear", "reply_spaces"} {
 		t.Run(mode, func(t *testing.T) {
-			s := cardServer(t)
+			var s *webtest.WaitingCards
 			var first, other webtest.WaitingCard
-			switch mode {
-			case "movement":
-				other = s.Card(t, "workflow_change", "short", "")
-				first = s.Card(t, "workflow_change", "short", "")
-			case "edit":
-				first = s.Card(t, "run", "short", "")
-			case "token_approve", "token_deny":
-				first = s.Card(t, "token", "long", "")
-			case "renew", "press", "lead", "choice", "group_approve", "group_reject":
-				ids := s.BotGroup(t)
-				first, other = webtest.WaitingCard{Kind: "bot_change", ID: ids[0]}, webtest.WaitingCard{Kind: "bot_change", ID: ids[1]}
-			case "password", "reply", "refused", "reply_clear", "reply_spaces":
-				first = s.Card(t, "signoff", "short", "")
-				if mode == "password" || mode == "reply" {
-					webtest.Exec(t, s.DB, `INSERT INTO workflow_run_secrets (account_id,run_id,ask_event_id,name)
+			skipped, out, err := onFreshCards(t, func() (bool, string, error) {
+				s, first, other = cardServer(t), webtest.WaitingCard{}, webtest.WaitingCard{}
+				switch mode {
+				case "movement":
+					other = s.Card(t, "workflow_change", "short", "")
+					first = s.Card(t, "workflow_change", "short", "")
+				case "edit":
+					first = s.Card(t, "run", "short", "")
+				case "token_approve", "token_deny":
+					first = s.Card(t, "token", "long", "")
+				case "renew", "press", "lead", "choice", "group_approve", "group_reject":
+					ids := s.BotGroup(t)
+					first, other = webtest.WaitingCard{Kind: "bot_change", ID: ids[0]}, webtest.WaitingCard{Kind: "bot_change", ID: ids[1]}
+				case "password", "reply", "refused", "reply_clear", "reply_spaces":
+					first = s.Card(t, "signoff", "short", "")
+					if mode == "password" || mode == "reply" {
+						webtest.Exec(t, s.DB, `INSERT INTO workflow_run_secrets (account_id,run_id,ask_event_id,name)
 						SELECT account_id,run_id,id,'Garden portal' FROM workflow_run_events WHERE run_id=$1 AND kind='ask'`, first.ID)
+					}
+				case "removed":
+					first = s.Card(t, "schedule", "short", "")
 				}
-			case "removed":
-				first = s.Card(t, "schedule", "short", "")
-			}
-			s.Show(t, s.Bot(t, "inbox", "Reviews requests."), []webtest.WaitingCard{first})
-			args := []string{s.BaseURL, "someone", webtest.Password, first.ID, other.ID, mode}
-			if mode == "lead" { // files a request that joins the group while it is reviewed
-				s.Bot(t, "grouped-later", "Waters the beds.")
-				request, _ := json.Marshal(map[string]any{"headers": webtest.HostJSON(s.HostKey), "body": webtest.RoleChange("grouped-later")})
-				args = append(args, string(request))
-			}
-			skipped, out, err := runner.Run(t.Context(), filepath.Join("testdata", "bot_panel_session_browser.py"), args...)
+				s.Show(t, s.Bot(t, "inbox", "Reviews requests."), []webtest.WaitingCard{first})
+				args := []string{s.BaseURL, "someone", webtest.Password, first.ID, other.ID, mode}
+				if mode == "lead" { // files a request that joins the group while it is reviewed
+					s.Bot(t, "grouped-later", "Waters the beds.")
+					request, _ := json.Marshal(map[string]any{"headers": webtest.HostJSON(s.HostKey), "body": webtest.RoleChange("grouped-later")})
+					args = append(args, string(request))
+				}
+				return runner.Run(t.Context(), filepath.Join("testdata", "bot_panel_session_browser.py"), args...)
+			})
 			if err != nil {
 				t.Fatal(err)
 			}

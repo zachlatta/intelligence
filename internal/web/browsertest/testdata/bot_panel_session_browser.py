@@ -513,6 +513,8 @@ def signoffs(browser, view, plan):
             elif case == "wrong value":
                 button.evaluate("b => b.value = 'example'")
             elif case == "missing cookie":
+                # Each answer to the page itself brings a new cookie. On a busy machine one came before the press.
+                tabs.route(re.compile(r"^[^?]*/(bots|api/bots|api/comms)(/|\?|$)"), lambda route: route.abort())
                 tabs.clear_cookies(name="intelligence_panel_proof")
             elif replacement:
                 tabs.clear_cookies()

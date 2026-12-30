@@ -67,10 +67,11 @@ type Lead struct {
 	stopWait  time.Duration // the longest it waits for its work to end
 	settle    time.Duration // after the next one leads, how long the proxy has to see it
 	leaveWait time.Duration // after it says it left, how long the proxy has to see that
+	nextWait  time.Duration // how long the next server has to take over from one that stops
 }
 
 func New(p *pgxpool.Pool) *Lead {
-	return &Lead{p: p, done: make(chan struct{}), tick: time.Second, stopWait: 6 * time.Second, settle: time.Second, leaveWait: 2 * time.Second}
+	return &Lead{p: p, done: make(chan struct{}), tick: time.Second, stopWait: 6 * time.Second, settle: time.Second, leaveWait: 2 * time.Second, nextWait: 5 * time.Second}
 }
 
 // Do has the leader run work, whose context ends when it leads no longer. Add it before Run.
@@ -300,7 +301,7 @@ func (l *Lead) Handover() bool {
 		l.set(Left)
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), l.nextWait)
 	defer cancel()
 	for {
 		if other, err := Other(ctx, l.p); err == nil && other {
