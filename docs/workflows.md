@@ -1445,6 +1445,7 @@ last one pushed, and a run that cannot land goes back to its build step by itsel
 asking Zach. `internal/workflow/land.go` drives it, `internal/runner/land.go` lands. While a
 repository's merge queue lands, it lands the changes of V1 and V2 runs alike, and the land service only
 those that go around it (Where a landing goes). A V1 run whose change goes around the queue pushes it itself.
+A V2 run whose landing step pushes its branch does not come here: see Merging pushed branches.
 
 - **Asking.** At its step with id `land` (the Starting workflow's "Land and deploy"), the
   orchestrator keeps the reviewed HEAD, clean (with no gate before the step, it commits everything)
@@ -1482,7 +1483,7 @@ those that go around it (Where a landing goes). A V1 run whose change goes aroun
   commits only; files Git ignores do not count), and HEAD has no commit past the base branch (an
   unchanged run, one that only caught up with main, one whose work main already has) or the service
   landed that HEAD for the run (a `landed` request for that commit or the commit it landed as, so a
-  land the service rebased counts). Otherwise the move is refused (409) and the run stays: when the
+  land the service rebased counts), or the run pushed that HEAD to be merged (Merging pushed branches). Otherwise the move is refused (409) and the run stays: when the
   host could not read the checkout (a move not through the socket, a failed read), to try again,
   with no earlier land taken for what the run has now; else with what to do: commit, go on to the
   land step and land there, `intelligence workflow land` at it, or, after an edit since a land,
@@ -3746,12 +3747,88 @@ another repository, or move, overwrite or delete a tag.
 SELECT tag, target_sha, state, tag_object, remote_target, detail FROM release_tag_requests ORDER BY id DESC;
 ```
 
+#### Merging pushed branches
+
+A V2 run ends by pushing its reviewed commit. Merging it is somebody else's job: a queue that needs no run, no file in the
+repository and no setup or confirmation for one. V1 runs, and V2 runs whose steps still say `intelligence workflow
+land`, land as before (Land service (V2); Merge queue, below) and take turns with it.
+
+1. In a run's container `origin` is Intelligence's Git proxy. Reads go on to GitHub. A push stays on a private Git
+   server that Intelligence keeps.
+2. The landing step runs `git push origin HEAD:merge/<target branch>/<run>`, and the run is over.
+3. The queue merges a repository's branches one at a time, the oldest first: an ordinary Git merge that keeps the
+   original commits, the checks on the result, then a push to GitHub. It is plain code, with no agent.
+4. A conflict or a failed check leaves the branch **stuck**: whoever asked is told, and the others go on. An agent that
+   resolves it is not built yet. Its place is there: the state `agent`, and `carried_by`, the branch that merges
+   others with it.
+
+A run does this once the gateway takes pushes: `workflow_runs.merge_target` is recorded as its container is first made, if every live
+gateway says that it does (`gateway_heartbeats.takes_pushes`), and its prompts then say to push (`V2PushRule`), whatever the saved
+workflow says. A run without it, and one that was under way when the gateway was released, lands with the land service to its end.
+
+No run waits for a merge. `/queue` shows every branch by state, and stops or starts all merging.
+
+- **The proxy** (`internal/gitproxy`, in the gateway's `/git/` route; `originThroughGateway` in the runner). Git in the
+  container puts the loopback relay in the place of the repository's `.git` address, which `remote.origin.url` keeps, so
+  what asks which repository this is still hears it. A push from a token without the `land` route, which every run's
+  is, never goes on to GitHub, and GitHub is only read for it, with a login that cannot write. The target's
+  history is there as `refs/mirror/<branch>`, no branch, so that Git never answers "fetch first" by itself, which would start a rebase.
+  A refusal is one sentence with the right command. The gateway's disk is a cache. The commits
+  are kept in the database (`merge_bundles`, sealed) before the push is answered, and deleted once merged.
+- **What may be pushed** (`internal/workflow/merge_branches.go`). The run's own branch alone, for the target that was
+  recorded as its container was first made (`workflow_runs.merge_target`); at its land step; the very commit
+  that its reviews, required checks and sign-off are of, by the rule of the land service (`landAttested`). A run that is over,
+  a delete, a tag, another ref or two at once are refused. A change of
+  `.intelligence/environment.yaml` or `.github/workflows/` is refused with `intelligence workflow land`, which has that change's own checks.
+  Pushing the same commit again changes nothing, but for a stuck one, which is tried again. A newer commit takes the place of one that waits.
+- **The merge** (`merge_run.go`, `internal/runner/merge.go`). A container of its own on any V2 host, the engine of the
+  older queue's container releases. It has a login that only reads, merges, gives migrations that a newer one on the target
+  overtook a later time inside the merge commit, and runs what a release or a land checks: `gates.yaml` of the target
+  and of the merge, `release.json`'s commands where the target has that file, and the migration screen, which holds the
+  result to the strict order. A clean merge asks for no new review, also where the target changed the same file.
+- **Right before the push** (`leaseMerge`) the server looks at all of it again: this container merges the branch now, its login
+  stands, the switch is on, the run did not go back to work and nothing took the approval back, the result has the approved
+  commit and the checks passed, and GitHub, read at that moment, has the target where the merge was made. Only then does it give the lease and a
+  push login of 15 minutes. The step that pushes makes the merge once more from the two commits, and pushes only if it is
+  the same commit. It never forces. When the target moved, the branch goes back in line at no cost. The container's login is not
+  ended by idle time, as the checks can take hours; the merge's end, on any path, ends it.
+- **An unclear push.** When nobody heard how a push ended, its logins end, and the repository's next branch waits. Five minutes later,
+  and until it is clear, the server reads the branch from GitHub: with the merge there it is merged, and with only what came before it, it is merged again.
+- **A try without a result** (a computer that went away, a target that fails the check without the change) is made
+  again after 2, 4, 6 and 8 minutes. After the fifth the branch is stuck. The branches behind it go on meanwhile.
+- **After the merge** (`merge_after.go`) the other runs on the repository hear of it, and a run that waits for this one
+  starts. The deploy is looked at as in Deploy verification, without the run and with nobody waiting: the server knows its
+  own version, and for another URL a container polls it and runs the smoke checks. `deploy_on_failure: auto_revert`
+  is only reported here, as a revert is a change nobody reviewed; so are smoke checks of a repository whose URL is `intelligence:healthz`, which are not run.
+  The bot that started the run hears that it is live, or why not, in the thread it asked in; else the
+  owner does. The owner hears of everything stuck or not live.
+- **What got round it.** Every ten minutes the server reads each target's new commits, and matches the branch's own line (first
+  parents) with the merges, releases and V2 landings it knows. The rest is on the page as **Got there another way**
+  (`merge_strays`): a V1 job that pushes to main is one. It stops nothing; to the queue the target moved. The owner is told once for each
+  repository in which no V1 run worked for 30 days. It reads the newest 100 commits, and says when there were more.
+- **One switch** (`merge_switch`, `POST /api/merges/switch`) stops all merging in every project. What is pushed meanwhile waits in line. A
+  merge under way comes to its last look and goes back in line; a push that GitHub already has cannot be called back.
+
+`merge_branches` has a row for each original run, also when one branch carried several. When each merged, as which
+commit, and when that was live (`MergeTimesSQL`):
+
+```sql
+SELECT b.run_id, b.repo, b.target, b.pushed_at, b.merged_at, b.merged_sha, b.live_at
+FROM merge_branches b
+WHERE b.merged_at IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM merge_branches c WHERE c.carried_by = b.id)
+ORDER BY b.merged_at, b.id;
+```
+
+`live_at` is the merge's time where the repository names no deploy to look at. A merge under way is a row of
+`repo_merge_trains` in the state `merging`, which nothing of the older queue looks for.
+
 #### Merge queue
 
 Signed changes that merge cleanly can go live together, as a train: one test run, one push and one
 watch for all of them, each with its own commits. Where a repository's queue lands (Releases, below),
 every ordinary landing goes through it. In **shadow mode** it only plans trains from real sign-offs and
-shows them on `/queue`: it runs no tests, pushes nothing, writes no `repo_land_requests` row and takes no
+shows them on `/queue/releases`: it runs no tests, pushes nothing, writes no `repo_land_requests` row and takes no
 `repo_land_leases` lease, and every run lands by itself (Approved changes and holds, above; Land service (V2)).
 `internal/workflow/merge_queue*.go` keeps the line; `internal/runner/queue_*.go` plans it.
 
@@ -3769,11 +3846,11 @@ shows them on `/queue`: it runs no tests, pushes nothing, writes no `repo_land_r
   train of their own, and why. Without the file, or with a line it cannot read, a repository has no
   queue. The queue first hears of a repository from a V1 run's host, which reads the file before it hands
   over a change, or from a V2 run with a sign-off that stands: then the first plan reads the file. A
-  repository without it is looked at again each hour, and `/queue` does not show it (`file_mode` `none`). The words are not in `gates.yaml` or `landing.txt`, as older clients refuse a file with a word
+  repository without it is looked at again each hour, and `/queue/releases` does not show it (`file_mode` `none`). The words are not in `gates.yaml` or `landing.txt`, as older clients refuse a file with a word
   they do not know.
 - **Off without a deploy.** The mode in effect is the lower of the file's and the account's setting on
-  `/queue` (`repo_queue_settings.mode`). Off drops the plans at once, also one that a machine is making.
-  On `/queue`, Off and Shadow take one press. Land needs the owner's password (Releases, below). Saving
+  `/queue/releases` (`repo_queue_settings.mode`). Off drops the plans at once, also one that a machine is making.
+  On `/queue/releases`, Off and Shadow take one press. Land needs the owner's password (Releases, below). Saving
   the bots' names there leaves the mode as it is.
 - **What is in the line.** Each live run of the repository whose latest sign-off stands
   (`land_approvals`, with no denial since), V1 and V2 alike, in the order they were signed. A run that
@@ -3809,7 +3886,7 @@ shows them on `/queue`: it runs no tests, pushes nothing, writes no `repo_land_r
     run again, the change stays in the train and is marked for a second review, with the reason;
   - migrations it adds are given a new time when the base branch has a newer one, in the train's order,
     and the names they are called by in the change go with them;
-  - a migration that the live version is not sure to run on has a train to itself, and `/queue` says what the
+  - a migration that the live version is not sure to run on has a train to itself, and `/queue/releases` says what the
     plan could not judge, since a deploy migrates while the version before it still serves. It goes on its
     sign-off, which is for that very SQL, and on the checks of an ordinary landing, `make preflight`'s own
     migration rule among them, plus the release rules' `Compatibility` check. So does one that deletes stored
@@ -3874,7 +3951,7 @@ same as the server's rules, and the owner turned landing on. Until then the queu
 lands by itself. Where container releases are set up (below), no release host is needed. A repository
 file, an approval, the release of a hold or a write to `repo_queue_settings.mode` cannot turn releases on.
 
-`merge_queue_release_status` gives SQL readers the same release status as `/queue`. Join its
+`merge_queue_release_status` gives SQL readers the same release status as `/queue/releases`. Join its
 `(account_id, repository)` to `repo_queue_settings(account_id, repo)`. The server refreshes it at
 startup, on changes and on the minute queue pass. If the row is missing or `observed_at` is more
 than two minutes old, the status is unknown. A release may still be running. The page keeps the
@@ -3886,10 +3963,10 @@ the owner already confirmed it.
 The `confirm_token` is a public digest of the current setup and rules. The server checks the live
 settings on every confirmation and push.
 
-When the server's own next version waits for a database dump, or did not go live for one, `/queue` says so at
-the top (`deploy_waits`).
+When the server's own next version waits for a database dump, or did not go live for one, `/queue` and
+`/queue/releases` say so at the top (`deploy_waits`).
 
-`/queue` has a **Mode** card for each repository. It says what is still missing for land, in the order to
+`/queue/releases` has a **Mode** card for each repository. It says what is still missing for land, in the order to
 do it and who does it (you, or the server's setup), and what to know first:
 
 - **Check the release login** asks what the release App may do and how the branch is protected. It pushes
@@ -4000,7 +4077,7 @@ release shows as Landed, not checked. The same action is available during deploy
 its receipt or signing connection. It leaves a working watch alone.
 
 The setup is in environment variables. With none of them, nothing is set up. With some missing or wrong,
-nothing is either: the server says which on `/queue`, a host says it in its log, and both go on with all
+nothing is either: the server says which on `/queue/releases`, a host says it in its log, and both go on with all
 else.
 
 - **Server:** `RELEASE_REPO` (`github.com/<owner>/<name>`), `RELEASE_REPO_ID`, `RELEASE_BRANCH`,
@@ -4087,6 +4164,9 @@ reservation, the land service before it gives its lease, and the queue before it
   with its oldest change. The change of a release that failed asks anew then, so a release that keeps
   failing lets those who waited go first. Several ordinary landings before one release keep the order
   they had among themselves before: V2 requests by age, and V1 runs as they take the free branch.
+- **A run that asks again while it has the branch itself** is told so, and never waits for itself. The same push on the
+  same base is to be made now, on the reservation it has, which gets no longer. Asked for another base or commit, the reservation stays,
+  since the earlier push may be on its way: the run hears what to check, and how to report a push that arrived.
 - **Nobody holds the line for long.** A release keeps the others waiting only while its host is heard
   from, its command is not over, its container was not torn down, and for at most 20 minutes from its
   start: twice what the checks usually take, so that a slow one is still left in peace. One that never
@@ -4122,13 +4202,13 @@ checked again without it in a new release, since what was checked had it in.
 
 Until a stopped release is cleared, the server has a release host read the branch and the release's
 CI jobs again every three minutes, in every mode. The answers are in `repo_merge_trains.release_samples`, beside what the
-watch saw, as `now:current`, `now:contains` and `now:ci:<job>`, each with its time. `/queue` shows them, and
+watch saw, as `now:current`, `now:contains` and `now:ci:<job>`, each with its time. `/queue/releases` shows them, and
 calls one that is over ten minutes old or did not come not known. **Clear this release**, with a reason, is
 the owner's: it is the lease recovery of the queue settings API. The release then ends as `closed` if the
 branch has it and as `blocked` if not. It keeps why it stopped, its changes stay failed, and two steps
 (`stopped` and `cleared`) say when it stopped and what was seen at the press. The queue stays stopped.
 
-A single run that has the branch (a V2 land, or a worktree's reservation) is on `/queue` as **Has the branch
+A single run that has the branch (a V2 land, or a worktree's reservation) is on `/queue/releases` as **Has the branch
 now**: which run, why, since when and until when at the latest. When nobody knows how its land ended, the
 owner has **Clear this landing**, with a reason, once the queue is stopped, the land's command is over and
 its tokens ended. The server reads the branch again at the press and refuses if it moved. When the host's answer contradicts
@@ -4139,7 +4219,7 @@ queue is stopped then, so the next ordinary landing goes at once, and releases o
 Where releases run in containers there is no release host, so the server reads the branch itself, and only
 a single run's uncertain land can be cleared so.
 
-`/queue` shows each release that is not over, and the last three that are: its phase in words, why it
+`/queue/releases` shows each release that is not over, and the last three that are: its phase in words, why it
 waits or stopped, how far it is, its host and commits, its changes with why one was left out, and its
 steps. The changes handed over and in no release yet are listed with what they wait for. Each release
 that can still be stopped has the queue's stop, for those who may use it (`POST /api/queue/stop`),

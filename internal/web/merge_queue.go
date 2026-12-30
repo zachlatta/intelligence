@@ -25,7 +25,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// The merge queue (README, Merge queue): /queue shows each repository's trains, what stays out and
+// The older merge queue (docs/workflows.md, Merge queue), which V1 runs land through: /queue/releases shows each repository's trains, what stays out and
 // why; its buttons call the /api/queue/ routes. A bot acts from its turn, with its agent session. A host
 // hands over its V1 runs' signed commits, and the host that plans the trains reads them.
 
@@ -42,7 +42,8 @@ var (
 )
 
 func (a *app) mergeQueueRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /queue", a.page(a.mergeQueuePage))
+	a.mergesRoutes(mux)
+	mux.HandleFunc("GET /queue/releases", a.page(a.mergeQueuePage))
 	mux.HandleFunc("GET /merge_queue.js", mergeQueueScript)
 	mux.HandleFunc("POST /api/queue/items/{run_id}/remove", a.queueWrite(a.removeFromQueue))
 	mux.HandleFunc("POST /api/queue/items/{run_id}/prioritize", a.queueWrite(a.putFirstInQueue))

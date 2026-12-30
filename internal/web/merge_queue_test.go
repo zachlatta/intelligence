@@ -217,7 +217,7 @@ func TestMergeQueueShadowPlansAndTouchesNothing(t *testing.T) {
 	if n := g.count(`SELECT count(*) FROM repo_merge_train_steps`); n < 4 {
 		t.Errorf("%d steps are recorded", n)
 	}
-	page := get(t, g.h, "/queue", nil).Body.String()
+	page := get(t, g.h, "/queue/releases", nil).Body.String()
 	for _, want := range []string{"Shadow mode", "Current train", "Next train", "signs people in (login/)", one.id, two.id, three.id, `href="/queue" aria-current="page"`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("/queue does not say %q", want)
@@ -413,7 +413,7 @@ func TestMergeQueueSoloAndOffSwitch(t *testing.T) {
 	if n := g.count(`SELECT count(*) FROM repo_merge_trains WHERE state IN ('assembling', 'planned')`); n != 0 {
 		t.Fatalf("%d plans while the queue is off", n)
 	}
-	if page := get(t, g.h, "/queue", nil).Body.String(); !strings.Contains(page, "The queue is turned off here") {
+	if page := get(t, g.h, "/queue/releases", nil).Body.String(); !strings.Contains(page, "The queue is turned off here") {
 		t.Error("/queue does not say that it is off")
 	}
 	// Land takes the owner's password, and changes nothing without it.
@@ -458,7 +458,7 @@ func TestARepositoryWithoutAQueueFileIsAsBefore(t *testing.T) {
 	if n := g.count(`SELECT (SELECT count(*) FROM repo_queue_settings) + (SELECT count(*) FROM repo_change_bundles) + (SELECT count(*) FROM repo_merge_trains)`); n != 0 || g.s3.count() != 0 {
 		t.Errorf("%d rows and %d objects", n, g.s3.count())
 	}
-	if page := get(t, g.h, "/queue", nil).Body.String(); !strings.Contains(page, "No repository has a merge queue yet") {
+	if page := get(t, g.h, "/queue/releases", nil).Body.String(); !strings.Contains(page, "No repository has a merge queue yet") {
 		t.Error("/queue does not say that there is none")
 	}
 }

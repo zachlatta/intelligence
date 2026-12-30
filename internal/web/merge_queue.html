@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Merge queue · Intelligence</title>
+<title>Releases · Intelligence</title>
 {{template "css"}}
 <script src="/merge_queue.js" defer></script>
 <style>
@@ -49,7 +49,7 @@
 {{template "top" "/queue"}}
 <main class="container page mid" data-page="queue">
 <div class="page-head">
-  <div><h1>Merge queue</h1><p class="sub">Signed changes that merge cleanly, put together in trains.</p></div>
+  <div><h1>Releases</h1><p class="sub">How V1 runs land: signed changes that merge cleanly, put together in trains. V2 runs push their work to <a href="/queue">Merging</a>.</p></div>
 </div>
 <p class="progress" id="queue-progress" role="status"></p>
 {{with .Deploy}}<p class="banner" data-deploy-wait>{{.}} This version goes on answering.</p>{{end}}

@@ -331,7 +331,7 @@ func TestAMergeQueueOfOnlyV2Runs(t *testing.T) {
 	if n := off.count(`SELECT count(*) FROM commands WHERE kind = 'merge_queue_plan'`); n != 1 {
 		t.Errorf("it is looked at %d times in a minute", n)
 	}
-	if page := get(t, off.h, "/queue", nil).Body.String(); !strings.Contains(page, "No repository has a merge queue yet") {
+	if page := get(t, off.h, "/queue/releases", nil).Body.String(); !strings.Contains(page, "No repository has a merge queue yet") {
 		t.Error("/queue shows a repository that has no queue")
 	}
 }

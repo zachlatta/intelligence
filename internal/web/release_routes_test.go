@@ -400,7 +400,7 @@ func newPushRig(t *testing.T, mod ...func(*Config)) *pushRig {
 			g.stopHost()
 		}
 		pages := ""
-		for _, page := range []string{"/queue", "/audit"} {
+		for _, page := range []string{"/queue/releases", "/audit"} {
 			rec := get(t, g.h, page, nil)
 			if rec.Code != http.StatusOK {
 				t.Errorf("%s: %d", page, rec.Code)
@@ -599,7 +599,7 @@ func TestQueueConfirmChangedSetup(t *testing.T) {
 			if !g.checkLogin().OK {
 				t.Fatal("the original login failed")
 			}
-			page := get(t, g.h, "/queue", nil)
+			page := get(t, g.h, "/queue/releases", nil)
 			_, form, ok := strings.Cut(page.Body.String(), `data-binding="`)
 			token, _, _ := strings.Cut(form, `"`)
 			if !ok || token != g.formToken() {
@@ -1021,7 +1021,7 @@ func TestReleaseWorkEndsBeforeTheServerDoes(t *testing.T) {
 	if got := g.one("SELECT count(*)::text FROM repo_merge_trains WHERE release_phase IS NOT NULL"); got != "0" {
 		t.Fatalf("a server that stops started %s releases", got)
 	}
-	if rec := get(t, g.h, "/queue", nil); rec.Code != http.StatusOK {
+	if rec := get(t, g.h, "/queue/releases", nil); rec.Code != http.StatusOK {
 		t.Fatalf("it answers /queue with %d", rec.Code)
 	}
 }
@@ -1548,7 +1548,7 @@ func TestReleaseReturningHostCannotWatch(t *testing.T) {
 			if got := g.one("SELECT available::text FROM host_status WHERE name='host-1'"); got != "true" {
 				t.Fatal("returning host is offline")
 			}
-			if page := get(t, g.h, "/queue", nil); !strings.Contains(page.Body.String(), `data-resolve="`+id+`"`) {
+			if page := get(t, g.h, "/queue/releases", nil); !strings.Contains(page.Body.String(), `data-resolve="`+id+`"`) {
 				t.Error("owner has no recovery action")
 			}
 			if rec := settle(); rec.Code != http.StatusOK {
@@ -1560,7 +1560,7 @@ func TestReleaseReturningHostCannotWatch(t *testing.T) {
 				JOIN repo_land_requests q ON q.train_id=t.id JOIN repo_deploy_verifications v ON v.land_request_id=q.id WHERE t.id=$1`, id); got != "closed true true true failed failed" {
 				t.Fatal(got)
 			}
-			if page := get(t, g.h, "/queue", nil); !strings.Contains(page.Body.String(), "Landed, not checked") {
+			if page := get(t, g.h, "/queue/releases", nil); !strings.Contains(page.Body.String(), "Landed, not checked") {
 				t.Error("missing unverified delivery")
 			}
 			if rec := settle(); rec.Code != http.StatusConflict {

@@ -166,6 +166,17 @@ type stopQueueRequest struct {
 	Why  string `json:"why,omitempty"`
 }
 
+// switchMergingRequest is POST /api/merges/switch: on is required.
+type switchMergingRequest struct {
+	On  *bool  `json:"on" tstype:"boolean"`
+	Why string `json:"why,omitempty"`
+}
+
+// removeMergeRequest is POST /api/merges/{id}/remove.
+type removeMergeRequest struct {
+	Why string `json:"why,omitempty"`
+}
+
 // gateReviewsSetting is PUT /api/gate-reviews, and its answer: enforced is required.
 type gateReviewsSetting struct {
 	Enforced *bool `json:"enforced" tstype:"boolean"`

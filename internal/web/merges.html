@@ -1,0 +1,64 @@
+{{define "merges"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Merging · Intelligence</title>
+{{template "css"}}
+<script src="/merges.js" defer></script>
+<style>
+  .merge-how { margin: 0; padding-left: 1.3rem; }
+  .merge-how li { padding: .15rem 0; }
+  .merge-list { list-style: none; margin: 0; padding: 0; }
+  .merge-list > li { padding: .65rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .merge-list > li:first-child { border-top: 0; padding-top: 0; }
+  .merge-list > li:last-child { padding-bottom: 0; }
+  .merge-list a { font-weight: 550; }
+  .merge-list p { margin: .25rem 0 0; font-size: 13px; }
+  .merge-list .detail { white-space: pre-wrap; max-height: 16rem; overflow: auto; }
+  .merge-list .form-actions { margin-top: .5rem; }
+</style>
+</head>
+<body>
+{{template "top" "/queue"}}
+<main class="container page mid" data-page="queue">
+<div class="page-head">
+  <div><h1>Merging</h1><p class="sub">Finished work on its way to being live.</p></div>
+</div>
+<p class="progress" id="merge-progress" role="status"></p>
+{{with .Deploy}}<p class="banner" data-deploy-wait>{{.}} This version goes on answering.</p>{{end}}
+<section class="card" data-merge-switch>
+  <div class="card-head"><h2>How it works</h2>{{if .Off}}<span class="badge red">Off</span>{{else}}<span class="badge green">On</span>{{end}}</div>
+  <div class="card-body">
+    {{with .Off}}<p class="banner">Merging was switched off by {{.By}}, {{at .At "minute"}}{{with .Why}}: {{.}}{{end}}. Nothing merges in any project. New work waits below.</p>{{end}}
+    <ol class="merge-how">
+      <li>A run pushes its reviewed work to Intelligence. The run is over.</li>
+      <li>Intelligence merges it into the project, one piece of work at a time, and keeps its commits.</li>
+      <li>It runs the project's checks on the result, sends it to GitHub, and looks whether it is live.</li>
+      <li>If the work conflicts or a check fails, it is stuck: you are told, and the rest goes on.</li>
+    </ol>
+    <div class="form-actions">{{if .Off}}<button class="btn" type="button" data-act="on">Switch merging on</button>{{else}}<button class="btn danger" type="button" data-act="off">Stop all merging</button>{{end}}</div>
+  </div>
+</section>
+{{range .Groups}}
+<section class="card" data-merge-state="{{.Name}}">
+  <div class="card-head"><h2>{{.Name}}</h2><span class="badge{{with .Level}} {{.}}{{end}}">{{len .Branches}}</span><span class="meta">{{.Says}}</span></div>
+  <div class="card-body"><ul class="merge-list">{{range .Branches}}<li data-merge="{{.ID}}">
+    <a href="/workflow-runs/{{.Run}}">{{.Title}}</a>
+    <p class="meta">{{.Project}} into {{.Target}} · {{if .LiveSince}}live {{at .LiveSince "minute"}}, {{.Waited}} after it was pushed{{else}}pushed {{at .Pushed "minute"}}, {{.Waited}} ago{{end}}{{if .Merged}} · {{with .CommitURL}}<a href="{{.}}" rel="noreferrer">{{end}}{{short .Merged}}{{if .CommitURL}}</a>{{end}}{{end}}</p>
+    {{with .Detail}}<p class="detail">{{.}}</p>{{end}}
+    {{if or (eq .State "stuck") (eq .State "waiting")}}<div class="form-actions">{{if eq .State "stuck"}}<button class="btn" type="button" data-act="retry">Try again</button>{{end}}<button class="btn" type="button" data-act="remove">Do not merge it</button></div>{{end}}
+  </li>{{end}}</ul></div>
+</section>
+{{end}}
+{{if .Empty}}<section class="card"><div class="card-body"><p class="meta">Nothing is on its way.</p></div></section>{{end}}
+{{if .Strays}}<section class="card" data-merge-strays>
+  <div class="card-head"><h2>Got there another way</h2><span class="badge orange">{{len .Strays}}</span></div>
+  <div class="card-body"><p>These commits are on a project's branch, and Intelligence did not merge them. They stop nothing here.</p>
+  <ul class="merge-list">{{range .Strays}}<li>{{with .CommitURL}}<a href="{{.}}" rel="noreferrer">{{end}}{{or .Title "No title"}}{{if .CommitURL}}</a>{{end}}<p class="meta">{{.Project}}, {{.Branch}} · {{short .SHA}} · {{at .At "minute"}}</p></li>{{end}}</ul></div>
+</section>{{end}}
+{{range .Unread}}<p class="banner note">{{.Project}}, {{.Branch}}: {{.Problem}}</p>{{end}}
+<p class="meta"><a href="/queue/releases">How V1 runs and older releases land</a></p>
+</main>
+</body>
+</html>{{end}}

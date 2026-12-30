@@ -131,6 +131,7 @@ func seedSitePages(t *testing.T, h http.Handler) sitePages {
 		"/agent-tokens":                "/agent-tokens",
 		"/settings":                    "/settings",
 		"/queue":                       "/queue",
+		"/queue/releases":              "/queue/releases",
 		"/settings/pdw":                "/settings/pdw",
 		"/proxy-secrets":               "/proxy-secrets",
 		"/whats-new":                   "/whats-new",

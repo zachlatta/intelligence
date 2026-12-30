@@ -41,7 +41,7 @@ func TestQueueClearsAHeldLanding(t *testing.T) {
 	lease := webtest.SeedHeldLand(t, d, srv.acct.ID)
 	rules, _ := json.Marshal(runner.ReleaseRules{Branch: "main", Lane: "shared", Preflight: "true", Suite: "true"})
 	webtest.Exec(t, d, "UPDATE repo_queue_settings SET observed_release_rules = $1, land_rules = $1", rules)
-	card := func() string { return holdCardRe.FindString(get(t, srv, "/queue", nil).Body.String()) }
+	card := func() string { return holdCardRe.FindString(get(t, srv, "/queue/releases", nil).Body.String()) }
 	says := func(control bool, parts ...string) {
 		t.Helper()
 		got := card()
@@ -74,7 +74,7 @@ func TestQueueClearsAHeldLanding(t *testing.T) {
 		if rec := call(t, anon(srv), http.MethodPost, "/api/queue/settings", body, hdr); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
 			t.Errorf("%s: %d %s", who, rec.Code, rec.Body)
 		}
-		if rec := call(t, anon(srv), http.MethodGet, "/queue", "", hdr); rec.Code == http.StatusOK || strings.Contains(rec.Body.String(), lease) {
+		if rec := call(t, anon(srv), http.MethodGet, "/queue/releases", "", hdr); rec.Code == http.StatusOK || strings.Contains(rec.Body.String(), lease) {
 			t.Errorf("%s sees the page: %d", who, rec.Code)
 		}
 	}

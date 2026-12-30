@@ -701,6 +701,9 @@ one repository and to a profile's least permissions, never `workflows`, `adminis
   `already_expired`) and clears the sealed copy. A failed delete is `failed:<why>`, keeps the sealed
   token and is tried again every sweep until the token expires on its own (one hour at most).
 
+A V2 run's own push never asks for a login that can write: the gateway keeps it on Intelligence's private Git server
+([Merging pushed branches](workflows.md#merging-pushed-branches)), and `origin` in the container is that route.
+
 `intelligence git-credential` is the container's side. The host agent's git config for the
 container names it, with `useHttpPath` so git says which repository:
 
@@ -1546,9 +1549,10 @@ each CLI behaves behind it.
   - `/git/<owner>/<repo>[.git]/...` (route `git`): git smart HTTP only (`info/refs` and
     `git-upload-pack` to fetch, `git-receive-pack` to push) to `github.com` with an installation
     token as Basic auth (`/v1/github/proxy`: a read token, or a land token to push); anything else
-    is 403. A push also needs the route `land` and the run must hold the repository's live land
+    is 403. A push to GitHub needs the route `land` and the repository's live land
     lease (`repo_land_leases`), or it is refused before a land token is asked for; the broker
-    checks both again.
+    checks both again. A run's token without `land`, which every run's container has, pushes to Intelligence's
+    private Git server instead, which answers here ([Merging pushed branches](workflows.md#merging-pushed-branches)).
   - `/secrets/<name>/<path>` (route `secrets` or `secrets/<name>`; a `/` in the name is `%2F`): a
     catalog proxy secret, filled into its `proxy_rule` header template (the container's own copy
     of that header is dropped) and sent only to the rule's host over HTTPS, under its path prefix

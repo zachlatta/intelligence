@@ -141,7 +141,7 @@ with sync_playwright() as p:
     page = ctx.new_page()
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
-    page.goto(base + "/queue", wait_until="load")
+    page.goto(base + "/queue/releases", wait_until="load")
     release = page.locator("[data-release]")
     press = (lambda b: b.tap()) if phone else (lambda b: b.click())
     expect(page.locator("section[data-queue] .card-head .badge")).to_have_text(QUEUE[state])

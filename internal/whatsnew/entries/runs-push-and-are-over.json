@@ -1,0 +1,7 @@
+{
+  "id": "runs-push-and-are-over",
+  "title": "A run pushes its work and is over; Intelligence merges it",
+  "summary": "Merging (/queue) replaces the Merge queue page. A V2 run pushes its reviewed work and is done, and Intelligence merges it into the project, checks the result, sends it to GitHub and looks whether it is live. The page shows each piece of work as stuck, merging, waiting or live, the commits that got there another way, and one button that stops all merging. How V1 runs land is on /queue/releases.",
+  "media": "runs-push-and-are-over.png",
+  "mediaAlt": "The Merging page: how it works in four lines with a Stop all merging button, then a stuck change with the file it conflicts in, one being merged, two waiting and one that is live."
+}

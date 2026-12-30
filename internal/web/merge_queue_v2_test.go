@@ -219,7 +219,7 @@ func TestV2CheckReleaseLoginAndQueueConfirmFlow(t *testing.T) {
 
 	// 2. GET /queue renders repo cleanly with first-time .intelligence/release.json preview inside [data-land-panel]
 	// above the password input, and omits NoticeNoWall and unwalled_host_allowlist.
-	page := html.UnescapeString(get(t, srv, "/queue", nil).Body.String())
+	page := html.UnescapeString(get(t, srv, "/queue/releases", nil).Body.String())
 	panelRe := regexp.MustCompile(`(?s)<div data-land-panel[^>]*>(.*?)</div>\s*<p class="progress" data-result`)
 	panel := panelRe.FindString(page)
 	if panel == "" {
@@ -253,7 +253,7 @@ func TestV2CheckReleaseLoginAndQueueConfirmFlow(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("turn on land: %d %s", rec.Code, rec.Body.String())
 	}
-	page = html.UnescapeString(get(t, srv, "/queue", nil).Body.String())
+	page = html.UnescapeString(get(t, srv, "/queue/releases", nil).Body.String())
 	if !strings.Contains(page, "Releases on") {
 		t.Fatalf("expected Releases on badge after confirmation")
 	}
@@ -264,7 +264,7 @@ func TestV2CheckReleaseLoginAndQueueConfirmFlow(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("check-login v2: %d %s", rec.Code, rec.Body.String())
 	}
-	page = html.UnescapeString(get(t, srv, "/queue", nil).Body.String())
+	page = html.UnescapeString(get(t, srv, "/queue/releases", nil).Body.String())
 	panel = panelRe.FindString(page)
 	diffIdx := strings.Index(panel, "data-rules-diff")
 	passwordIdx = strings.Index(panel, `name="password"`)
@@ -295,7 +295,7 @@ func TestV2CheckReleaseLoginAndQueueConfirmFlow(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("check-login error: %d %s", rec.Code, rec.Body.String())
 	}
-	page = html.UnescapeString(get(t, srv, "/queue", nil).Body.String())
+	page = html.UnescapeString(get(t, srv, "/queue/releases", nil).Body.String())
 	panel = panelRe.FindString(page)
 	if !strings.Contains(panel, "data-rules-error") || !strings.Contains(panel, "malformed JSON in .intelligence/release.json") {
 		t.Fatalf("expected data-rules-error banner in [data-land-panel]:\n%s", panel)
@@ -692,7 +692,7 @@ func TestLegacyUnwalledReleaseRepoKeepsNoWallWhenObservedRulesPresent(t *testing
 		t.Fatal(err)
 	}
 
-	page := html.UnescapeString(get(t, srv, "/queue", nil).Body.String())
+	page := html.UnescapeString(get(t, srv, "/queue/releases", nil).Body.String())
 	if !strings.Contains(page, workflow.NoticeNoWall) {
 		t.Fatalf("legacy unwalled repo lost NoticeNoWall on /queue")
 	}

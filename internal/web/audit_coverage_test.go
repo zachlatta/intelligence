@@ -362,6 +362,9 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	// --- The merge queue ---
 	"POST /api/queue/items/{run_id}/remove":                        {Trail: "audit_events"},
 	"POST /api/queue/items/{run_id}/prioritize":                    {Trail: "audit_events"},
+	"POST /api/merges/switch":                                      {Trail: "audit_events"},
+	"POST /api/merges/{id}/retry":                                  {Trail: "audit_events"},
+	"POST /api/merges/{id}/remove":                                 {Trail: "audit_events"},
 	"POST /api/queue/stop":                                         {Trail: "audit_events"},
 	"POST /api/queue/start":                                        {Trail: "audit_events"},
 	"POST /api/bot-turns/{id}/queue/{action}":                      {Trail: "agent_approval_token_uses"},

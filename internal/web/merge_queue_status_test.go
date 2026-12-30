@@ -39,7 +39,7 @@ func TestQueueReleaseStatusSQL(t *testing.T) {
 			canConfirm != ready || signs != signing || differs != mismatch || (reason != "") != differs {
 			t.Fatalf("mode %s active %v draining %v confirmed %v ready %v signing %v mismatch %v %q fresh %v", mode, active, draining, confirmed, canConfirm, signs, differs, reason, fresh)
 		}
-		page := html.UnescapeString(get(t, g.h, "/queue", nil).Body.String())
+		page := html.UnescapeString(get(t, g.h, "/queue/releases", nil).Body.String())
 		if strings.Contains(page, "Releases on") != active || strings.Contains(page, "Finishing a release") != draining ||
 			strings.Contains(page, `data-binding="`) != canConfirm || canConfirm && (token == "" || !strings.Contains(page, `data-binding="`+token+`"`)) {
 			t.Fatal("release badge or confirmation disagrees with SQL")
@@ -67,7 +67,7 @@ func TestQueueReleaseStatusSQL(t *testing.T) {
 	// A restart with incomplete settings must replace the previous server's observation.
 	newServer(t, g.d, g.d.Owner, "v", func(c *Config) { c.Releases = ReleaseConfig{Missing: []string{"RELEASE_BRANCH"}} })
 	check("off", false, false, false, "server_setup")
-	if !strings.Contains(get(t, g.h, "/queue", nil).Body.String(), "RELEASE_BRANCH") {
+	if !strings.Contains(get(t, g.h, "/queue/releases", nil).Body.String(), "RELEASE_BRANCH") {
 		t.Fatal("missing setting not shown")
 	}
 	var differ atomic.Bool
@@ -95,7 +95,7 @@ func TestQueueReleaseStatusSQL(t *testing.T) {
 	g.checkLogin()
 	check("off", true, true, false, "confirm")
 	if g.one("SELECT (login_check_matches AND login_check_fresh)::text FROM merge_queue_release_status") != "true" ||
-		!strings.Contains(get(t, g.h, "/queue", nil).Body.String(), "contents (write)") {
+		!strings.Contains(get(t, g.h, "/queue/releases", nil).Body.String(), "contents (write)") {
 		t.Fatal("missing login check")
 	}
 	differ.Store(true)
@@ -112,7 +112,7 @@ func TestQueueReleaseStatusSQL(t *testing.T) {
 		t.Fatal(rec.Code)
 	}
 	if g.one("SELECT (confirmed AND NOT active AND NOT can_confirm)::text FROM merge_queue_release_status") != "true" ||
-		!strings.Contains(get(t, g.h, "/queue", nil).Body.String(), "Landing is confirmed already") {
+		!strings.Contains(get(t, g.h, "/queue/releases", nil).Body.String(), "Landing is confirmed already") {
 		t.Fatal("a stop must preserve the confirmation")
 	}
 	if rec := g.browser("/api/queue/start", `{"repo":"`+queueRepo+`"}`); rec.Code != http.StatusOK {
@@ -160,7 +160,7 @@ func checkOtherQueueAccount(t *testing.T, g *pushRig, refresh func()) {
 	if err := second.QueryRow(ctx, `SELECT count(*) FROM merge_queue_release_status WHERE account_id=$1 AND NOT active AND confirm_token=''`, other.ID).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("second account's status: %d, %v", count, err)
 	}
-	res := call(t, anon(g.h), http.MethodGet, "/queue", "", nil, sessionFor(t, g.h.store, other))
+	res := call(t, anon(g.h), http.MethodGet, "/queue/releases", "", nil, sessionFor(t, g.h.store, other))
 	if res.Code != 200 || !strings.Contains(res.Body.String(), "server_setup") || strings.Contains(res.Body.String(), "Releases on") || strings.Contains(res.Body.String(), workflow.NoticeNoWall) {
 		t.Fatal("other account sees the wrong status")
 	}
@@ -205,7 +205,7 @@ func TestQueueLoginExpiry(t *testing.T) {
 			active != on || confirmed != on || ready != savedReady {
 			t.Fatalf("age %s: SQL checked %v matches %v fresh %v active %v confirmed %v ready %v: %v", age, checked, matches, fresh, active, confirmed, ready, err)
 		}
-		page := get(t, g.h, "/queue", nil).Body.String()
+		page := get(t, g.h, "/queue/releases", nil).Body.String()
 		for part, want := range map[string]bool{
 			"Releases on":      on,
 			"Not checked yet.": false,
@@ -252,7 +252,7 @@ func TestQueueMissingAndStaleReleaseStatus(t *testing.T) {
 	token := g.formToken()
 	assertUnknown := func(want string) {
 		t.Helper()
-		page := get(t, g.h, "/queue", nil).Body.String()
+		page := get(t, g.h, "/queue/releases", nil).Body.String()
 		for _, part := range []string{want, `data-act="stop"`, `data-act="mode-off"`, `data-act="mode-shadow"`} {
 			if !strings.Contains(page, part) {
 				t.Fatalf("missing %q", part)
@@ -264,7 +264,7 @@ func TestQueueMissingAndStaleReleaseStatus(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(get(t, g.h, "/queue", nil).Body.String(), token) {
+	if !strings.Contains(get(t, g.h, "/queue/releases", nil).Body.String(), token) {
 		t.Fatal("expected a fresh confirmation form")
 	}
 	g.exec("UPDATE merge_queue_release_status SET observed_at=now()-interval '3 minutes'")
@@ -282,7 +282,7 @@ func TestQueueMissingAndStaleReleaseStatus(t *testing.T) {
 		VALUES($1,$2,'land','releasing','host-1','uncertain','shared','{}',now(),now()-interval '20 minutes')`, g.settings.Account, queueRepo)
 	g.exec("UPDATE merge_queue_release_status SET observed_at=now()-interval '3 minutes'")
 	assertUnknown("Release status is out of date")
-	if !strings.Contains(get(t, g.h, "/queue", nil).Body.String(), `data-act="resolve"`) {
+	if !strings.Contains(get(t, g.h, "/queue/releases", nil).Body.String(), `data-act="resolve"`) {
 		t.Fatal("stale observation hid a stuck release")
 	}
 	if gate, err := g.wf.ReleaseGate(t.Context(), g.settings.Account, queueRepo); err != nil || gate != workflow.ReleasesLand {

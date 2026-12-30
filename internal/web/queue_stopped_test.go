@@ -271,7 +271,7 @@ func TestReleaseStoppedAndCleared(t *testing.T) {
 		return g.one("SELECT coalesce(release_samples->'now:contains'->>'Result', '') FROM repo_merge_trains") == "pass"
 	})
 	tip, lease := g.forge.main(), g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL")
-	card := releaseCardRe.FindString(get(t, g.h, "/queue", nil).Body.String())
+	card := releaseCardRe.FindString(get(t, g.h, "/queue/releases", nil).Body.String())
 	for _, part := range []string{`data-clear="` + lease + `"`, `data-tip="` + tip + `"`, `name="why"`, "and has the release.", "checks: has not passed"} {
 		if !strings.Contains(card, part) {
 			t.Errorf("the page does not say %q", part)
@@ -298,7 +298,7 @@ func TestReleaseStoppedAndCleared(t *testing.T) {
 			JOIN repo_land_requests q ON q.train_id = t.id JOIN repo_deploy_verifications v ON v.land_request_id = q.id`); got != "closed t t failed failed" {
 		t.Errorf("it is %s", got)
 	}
-	card = releaseCardRe.FindString(get(t, g.h, "/queue", nil).Body.String())
+	card = releaseCardRe.FindString(get(t, g.h, "/queue/releases", nil).Body.String())
 	if !strings.Contains(card, "Landed, then stopped") || strings.Contains(card, "will not land") || strings.Contains(card, "passed the watch") {
 		t.Errorf("the page says %s", card)
 	}

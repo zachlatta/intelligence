@@ -72,6 +72,11 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   `serverMonthlyUsd` and the same for `box`); 400 for an amount that is not whole cents above 0; 409
   `{"error", "confirmNeeded": true, "fromUsd", "toUsd"}` for a large raise sent without `confirm`;
   503 on a server without devboxes.
+- `GET /queue`: what V2 runs pushed, by state ([Merging pushed branches](workflows.md#merging-pushed-branches));
+  `GET /queue/releases`: the older queue. `POST /api/merges/switch` `{"on": true|false, "why"?}` starts or stops
+  all merging; `POST /api/merges/{id}/retry` `{}` puts a stuck branch back in line, and `POST /api/merges/{id}/remove`
+  `{"why"?}` takes a waiting or stuck one out. For the owner's browser only: 200 `{"message"}`, 403, 404 for no
+  such branch, 409 for one that is in another state now.
 - `POST /api/queue/items/{run_id}/remove` `{"why"?, "undo"?: true}`: takes a run's change out of the
   merge queue, or puts it back; `POST /api/queue/items/{run_id}/prioritize` `{}`: puts it first;
   `POST /api/queue/stop` and `/start` take `{"repo", "why"?}`. These routes and the settings route
@@ -84,7 +89,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   ID returns 409. Reload before retrying. An unknown slug returns 400. A standalone grant change
   without `mode` or `botIds` explicitly grants rights to the current holders of the submitted names.
   `"mode": "land"` also takes `"password"`, the owner's, and `"landBinding"`, the token for the setup
-  and rules shown on `/queue`. 403 for a wrong password, 429 after five wrong ones in 15 minutes, 409 when either changed or
+  and rules shown on `/queue/releases`. 403 for a wrong password, 429 after five wrong ones in 15 minutes, 409 when either changed or
   the release login was not checked in the last ten minutes. A change that leaves out `mode` keeps land on,
   and ends the open handovers. `"unwalledHostAllowlist"` `{"<release host>": ["<run host>"]}` replaces the
   whole list of hosts whose runs a release host may test; `{}` clears it, and a bad name is 400.

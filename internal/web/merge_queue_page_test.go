@@ -33,7 +33,7 @@ func TestQueueShowsReleases(t *testing.T) {
 			t.Parallel()
 			h, d := dbServer(t)
 			change := webtest.SeedReleases(t, d, h.(*testServer).acct.ID, phase)
-			page := get(t, h, "/queue", nil).Body.String()
+			page := get(t, h, "/queue/releases", nil).Body.String()
 			card := regexp.MustCompile(`(?s)<section class="card" data-release=.*?</section>`).FindString(page)
 			if card == "" {
 				t.Fatal("no release is shown")
@@ -159,7 +159,7 @@ func TestQueuePlanIsNoRelease(t *testing.T) {
 	if err := h.(*testServer).srv.wf.RefreshReleaseStatuses(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	page := get(t, h, "/queue", nil).Body.String()
+	page := get(t, h, "/queue/releases", nil).Body.String()
 	for _, part := range []string{`<span class="badge">Planned</span>`, change, "tests and pushes nothing"} {
 		if !strings.Contains(page, part) {
 			t.Errorf("the plan does not say %q", part)
@@ -179,7 +179,7 @@ func TestQueueWithNothingBoundClaimsNoReleases(t *testing.T) {
 	if err := h.(*testServer).srv.wf.RefreshReleaseStatuses(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	page := html.UnescapeString(get(t, h, "/queue", nil).Body.String())
+	page := html.UnescapeString(get(t, h, "/queue/releases", nil).Body.String())
 	if badge := queueBadge(t, page); badge != "Shadow mode" {
 		t.Errorf("the badge says %q", badge)
 	}
@@ -470,11 +470,21 @@ func TestQueueHostListShowsWhileChecksHaveNoWall(t *testing.T) {
 }
 
 // TestQueueSaysWhatHoldsUpTheNextVersion: a new server that waits for a database dump, or gave up on one, is
-// on /queue for as long as that is news.
+// on /queue and /queue/releases for as long as that is news.
 func TestQueueSaysWhatHoldsUpTheNextVersion(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
-	says := func() bool { return strings.Contains(get(t, h, "/queue", nil).Body.String(), "data-deploy-wait") }
+	says := func() bool {
+		t.Helper()
+		on := func(path string) bool {
+			return strings.Contains(get(t, h, path, nil).Body.String(), "data-deploy-wait")
+		}
+		merging := on("/queue")
+		if releases := on("/queue/releases"); releases != merging {
+			t.Fatalf("shown on /queue %v, on /queue/releases %v", merging, releases)
+		}
+		return merging
+	}
 	if says() {
 		t.Fatal("something holds up a version, with none on its way")
 	}

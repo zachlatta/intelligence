@@ -1174,6 +1174,15 @@ export interface StopQueueRequest {
   why?: string;
 }
 
+export interface SwitchMergingRequest {
+  on?: boolean;
+  why?: string;
+}
+
+export interface RemoveMergeRequest {
+  why?: string;
+}
+
 export interface QueueSettingsChange {
   repo: string;
   mode?: string | null;
