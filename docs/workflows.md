@@ -1747,7 +1747,8 @@ guessed from a task's text.
 - **A missing login sends the run home, once.** A run on a box that asks for a credential, or fails
   with `--blocked-by credential`, neither waits for a person nor fails: its branch is saved on the
   server ([Moving a run off a burst devbox](architecture.md#moving-a-run-off-a-burst-devbox)), and it is queued on its own host at the same step
-  (a `devbox_return` event). If its work cannot be saved within 10 minutes of the box first being
+  (a `devbox_return` event with what the agent said was missing, which the `moved` event repeats, or says
+  that it gave no reason). If its work cannot be saved within 10 minutes of the box first being
   asked it fails, says where the work is, and keeps its worktree; a box whose client is too old to
   be asked is waited for instead. Its new orchestrator is told that part of the step may be done
   already, and to check before repeating anything outside the repository (a message, an order). Any

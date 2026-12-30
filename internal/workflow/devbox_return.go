@@ -103,7 +103,7 @@ func (e *Engine) returnFromDevbox(ctx context.Context, tx pgx.Tx, r run, m Move)
 		said = strings.TrimSpace(m.Note)
 	}
 	if said == "" {
-		said = "A login is missing."
+		said = noReturnReason
 	}
 	if err := e.leaveDevbox(ctx, tx, r, "returned", said); err != nil {
 		return "", false, err
@@ -139,12 +139,30 @@ func leavingDevbox(barred string) bool {
 
 func landingBar(barred string) bool { return barred == "landing" || barred == "scheduled_landing" }
 
-// whyItLeaves is what barred (leavingDevbox) says of a run on its way off its box.
-func whyItLeaves(barred string) string {
+// noReturnReason is a devbox_return event's text when the agent that asked to go home did not say why.
+const noReturnReason = "The agent gave no reason."
+
+// maxReturnReason is how many characters of an agent's words the moved event repeats: the devbox_return
+// event has them all.
+const maxReturnReason = 300
+
+// whyItLeaves is why a run marked barred (leavingDevbox) is on its way off its box: said is the text of
+// its devbox_return event, its agent's own words when it asked to go. logged is the same without them, for
+// the server's log.
+func whyItLeaves(barred, said string) (why, logged string) {
 	if landingBar(barred) {
-		return "landing and deploying run on its own computer, not on a burst devbox"
+		why = "landing and deploying run on its own computer, not on a burst devbox"
+		return why, why
 	}
-	return "a login this run needs is missing on that burst devbox"
+	logged = "its agent asked to"
+	said = oneLine(said)
+	if said == "" || said == noReturnReason {
+		return logged + ", and gave no reason", logged
+	}
+	if words := []rune(said); len(words) > maxReturnReason {
+		said = string(words[:maxReturnReason]) + "…"
+	}
+	return logged + ": " + said, logged
 }
 
 // onItsWayHome is a live run r (workflow_runs) still on a burst devbox that it is leaving
@@ -246,28 +264,29 @@ func saveRequest(account int64, runID, host, workspace, branch string, since tim
 // A return that fails is tried again on the next queue pass; when no host can take the run, the run
 // says why, once.
 func (e *Engine) ReconcileDevboxReturns(ctx context.Context) error {
-	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.account_id, r.burst_barred FROM workflow_runs r
+	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.account_id, r.burst_barred, coalesce((SELECT text FROM workflow_run_events
+			WHERE run_id = r.id AND kind = 'devbox_return' ORDER BY id DESC LIMIT 1), '') FROM workflow_runs r
 		WHERE `+onItsWayHome+`
 		ORDER BY r.created_at, r.id`)
 	if err != nil {
 		return err
 	}
 	type returning struct {
-		id, barred string
-		account    int64
+		id, barred, said string
+		account          int64
 	}
 	runs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (v returning, err error) {
-		return v, row.Scan(&v.id, &v.account, &v.barred)
+		return v, row.Scan(&v.id, &v.account, &v.barred, &v.said)
 	})
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, r := range runs {
-		reason := whyItLeaves(r.barred)
+		reason, logged := whyItLeaves(r.barred, r.said)
 		saved, err := e.saveReturning(ctx, r.account, r.id, reason)
 		if err == nil && saved {
-			err = e.EvacuateFromDevbox(ctx, r.account, r.id, reason)
+			err = e.evacuate(ctx, r.account, r.id, reason, logged)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("return run %s from its devbox: %w", r.id, err))

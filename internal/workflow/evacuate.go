@@ -21,12 +21,18 @@ import (
 // its project, and an error if that work is not stored or the run is not a V1 run, so the caller can
 // fall back to stopping the run.
 func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, reason string) error {
+	return e.evacuate(ctx, account, runID, reason, reason)
+}
+
+// evacuate is EvacuateFromDevbox with a reason of its own for the server's log, which holds no agent's words.
+func (e *Engine) evacuate(ctx context.Context, account int64, runID, reason, logged string) error {
 	if !uuidRe.MatchString(runID) {
 		return ErrNotFound
 	}
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		reason = "devbox hit hard lifetime/spend cap"
+		logged = reason
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
@@ -209,7 +215,7 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 		if err := e.event(ctx, tx, r, "moved", nil, nil, detail); err != nil {
 			return err
 		}
-		e.logAdmission(homeHost, r.ID, "move", fmt.Sprintf("reschedule from %s: %s", r.Host, reason), "none")
+		e.logAdmission(homeHost, r.ID, "move", fmt.Sprintf("reschedule from %s: %s", r.Host, logged), "none")
 		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
 		return err
 	})
