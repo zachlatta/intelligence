@@ -21,7 +21,8 @@ func start(t *testing.T, p *pgxpool.Pool, working, most *atomic.Int32) *server {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	l := New(p)
-	l.tick, l.settle, l.leaveWait, l.nextWait = 20*time.Millisecond, 10*time.Millisecond, 30*time.Millisecond, 30*time.Second
+	// settle stays a second: the next one holds the lock some time before it says that it leads
+	l.tick, l.leaveWait, l.nextWait = 20*time.Millisecond, 30*time.Millisecond, 30*time.Second
 	l.Do(func(ctx context.Context) {
 		n := working.Add(1)
 		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
