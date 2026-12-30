@@ -149,6 +149,19 @@ func TestWorkflowMedianNeverLowersTheDefaultCap(t *testing.T) {
 	check("median below the package's default", 0, 0, DefaultCapTokens, CapDefault)
 	check("requested below both", 7000, 50, 50, CapRequested)
 
+	// Raised by hand: the run's later tokens have the higher cap, and none a lower one than without it.
+	raise := func(to int64) {
+		t.Helper()
+		if _, err := f.d.Owner.Exec(ctx, `UPDATE workflow_runs SET token_cap_tokens = $2 WHERE id = $1`, f.run, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raise(8000)
+	check("raised", 100, 0, 8000, CapRequested)
+	check("raised above what is requested", 100, 50, 8000, CapRequested)
+	raise(200)
+	check("raised to less than the median", 100, 0, 6000, CapWorkflowMedian)
+
 	// A host-scoped token has no workflow: the default, whatever the median.
 	f.s.DefaultCapTokens = 100
 	_, h, err := f.s.MintHostGateway(ctx, 1, "host-a", GatewaySpec{Providers: []string{"claude"}})

@@ -2348,7 +2348,8 @@ grants, across turns, with no token to keep:
   session revokes its earlier live one; approving with `create` is refused; an archived bot's is
   refused (409).
 - **Using it.** Only the bot's own running turns use it: `intelligence bot runs
-  approve|deny|reply|input|escalate --run <id or prefix> [--text|--why ...]`, `intelligence bot runs cancel` (see [Dropped runs](hosts-and-scheduling.md#dropped-runs)) and `intelligence bot runs launch
+  approve|deny|reply|input|escalate --run <id or prefix> [--text|--why ...]`, `intelligence bot runs cancel` (see [Dropped runs](hosts-and-scheduling.md#dropped-runs)), `intelligence bot runs raise-cap
+  --run <id or prefix> --text 150M` (a V2 run of its own at its token cap goes on) and `intelligence bot runs launch
   --workflow <id> --input ... [--repo <r>] [--after <run>]... [--separate-job]`, plus `intelligence bot proposals
   approve|reject|edit|withdraw --proposal <id or prefix> [--why ...]` (the bot-turn routes above, the agent token routes'
   own handlers and checks: scope, actions, launch repositories, sign-off rules, proposal self-approval

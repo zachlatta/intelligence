@@ -628,12 +628,13 @@ func (s *Store) MintGateway(ctx context.Context, tok string, b Binding, spec Gat
 		CapTokens: spec.CapTokens, CapSource: CapRequested}
 	if root.Owner.RunID != "" {
 		var revoked bool
-		var baseline *int64
+		var baseline, raised *int64
 		if err := s.DB.QueryRow(ctx, `SELECT
 				EXISTS (SELECT 1 FROM gateway_revocations WHERE run_id = $1::uuid),
+				(SELECT token_cap_tokens FROM workflow_runs WHERE id = $1::uuid),
 				(SELECT b.default_cap_tokens FROM workflow_runs r
 				   JOIN workflow_token_baselines b ON b.account_id = r.account_id AND b.workflow_id = r.workflow_id
-				  WHERE r.id = $1::uuid)`, root.Owner.RunID).Scan(&revoked, &baseline); err != nil {
+				  WHERE r.id = $1::uuid)`, root.Owner.RunID).Scan(&revoked, &raised, &baseline); err != nil {
 			return Secret{}, Gateway{}, err
 		}
 		if revoked {
@@ -641,6 +642,9 @@ func (s *Store) MintGateway(ctx context.Context, tok string, b Binding, spec Gat
 		}
 		if g.CapTokens == 0 && baseline != nil && *baseline > s.defaultCap() {
 			g.CapTokens, g.CapSource = *baseline, CapWorkflowMedian
+		}
+		if raised != nil && *raised > max(g.CapTokens, s.defaultCap()) { // the run went on after its cap was raised
+			g.CapTokens, g.CapSource = *raised, CapRequested
 		}
 	}
 	if g.CapTokens == 0 {

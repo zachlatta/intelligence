@@ -36,30 +36,15 @@ func liveBot(ctx context.Context, tx pgx.Tx, account int64, ref string) (id, slu
 // gave it, for what that covers; without one, or for what is Zach's alone, the run waits on Zach as before.
 func (e *Engine) handWithAgentToken(ctx context.Context, t AgentToken, runID, ref, agentID string) error {
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
+		cur, r, err := e.ownRunForToken(ctx, tx, t, runID, agentID, "give away")
 		if err != nil {
 			return err
 		}
-		if !agentTokenLive(cur, e.Now()) {
-			return ErrAgentTokenInvalid
-		}
-		if !cur.HasAction(AgentTokenLaunch) {
-			return forbidden("this agent approval token does not allow %s (needed to give a run it started to a bot; it allows %s)", AgentTokenLaunch, strings.Join(cur.Actions, ", "))
-		}
-		r, err := e.lockQueueAndRun(ctx, tx, cur.Account, runID)
-		if err != nil {
-			return err
-		}
-		if err := r.checkAgentInput(agentID); err != nil {
-			return err
-		}
-		var owner, token string
-		if err := tx.QueryRow(ctx, `SELECT coalesce(nullif(owner_bot_slug, ''), owner_bot_id::text, ''), coalesce(agent_token_id::text, '') FROM workflow_runs WHERE id = $1`, r.ID).Scan(&owner, &token); err != nil {
+		var owner string
+		if err := tx.QueryRow(ctx, `SELECT coalesce(nullif(owner_bot_slug, ''), owner_bot_id::text, '') FROM workflow_runs WHERE id = $1`, r.ID).Scan(&owner); err != nil {
 			return err
 		}
 		switch {
-		case token != cur.ID || cur.BotID != "":
-			return forbidden("this agent approval token can only give away runs it started")
 		case owner != "":
 			return conflict("this run already belongs to the bot %s", owner)
 		case r.Status == Succeeded || r.Status == Failed || r.Status == Canceled:
@@ -69,8 +54,7 @@ func (e *Engine) handWithAgentToken(ctx context.Context, t AgentToken, runID, re
 		if err != nil {
 			return err
 		}
-		now := e.Now()
-		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET owner_bot_id = $2, owner_bot_slug = $3, updated_at = $4 WHERE id = $1`, r.ID, id, slug, now); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET owner_bot_id = $2, owner_bot_slug = $3, updated_at = $4 WHERE id = $1`, r.ID, id, slug, e.Now()); err != nil {
 			return err
 		}
 		actx := withAgentTokenActor(ctx, agentTokenActor{TokenID: cur.ID, AgentID: agentID})
@@ -80,22 +64,7 @@ func (e *Engine) handWithAgentToken(ctx context.Context, t AgentToken, runID, re
 		if err := e.refreshActivity(ctx, tx, r); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, bot_turn_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`, cur.ID, cur.Account, r.ID, r.WorkflowID, AgentTokenHand, agentID, now, botTurnOf(ctx))
-		return err
+		return e.usedAgentToken(ctx, tx, cur, r, AgentTokenHand, agentID)
 	})
-	if err != nil {
-		var runRef, wfRef any
-		if uuidRe.MatchString(runID) {
-			var wf string
-			if qerr := e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, t.Account).Scan(&wf); qerr == nil {
-				runRef, wfRef = runID, wf
-			}
-		}
-		return e.recordAgentTokenRefusal(ctx, t, AgentTokenHand, agentID, runRef, wfRef, "", err, "no such run in this account")
-	}
-	return nil
+	return e.refusedAgentToken(ctx, t, AgentTokenHand, agentID, runID, err)
 }

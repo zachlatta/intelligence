@@ -820,6 +820,9 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 	if action == AgentTokenCancel {
 		return false, e.cancelWithAgentToken(ctx, t, runID, text, agentID)
 	}
+	if action == AgentTokenRaiseCap {
+		return false, e.raiseCapWithAgentToken(ctx, t, runID, text, agentID)
+	}
 	if action == AgentTokenHand {
 		return false, e.handWithAgentToken(ctx, t, runID, text, agentID)
 	}

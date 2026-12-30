@@ -2515,6 +2515,9 @@ selected its repository yet is covered by no repo scope.
    active bot, as `--owner-bot <bot>` on `launch` (`"ownerBot"`) does from the start. Its questions and sign-offs then wait on that
    bot (`workflow_run_waits`), which answers with its own session and gets nothing more by it. Without one, a run
    whose token may not answer asks Zach at once. What is Zach's alone still goes to Zach.
+   `raise-cap --run <id> --to 150M` (needs launch; body `{"text": "150M"}`) raises the token cap of a live V2 run this
+   token started, or, with a bot's session, of one its bot owns (`intelligence bot runs raise-cap --run <id> --text 150M`),
+   up to 300M (Token caps, [Runtime and security](runtime-and-security.md)). A run over its cap goes on where it was.
    The orchestrator reads each as an agent's, sent with Zach's token on his behalf, never as Zach's
    own words; the run page names the agent and the token. That holds for input queued before the
    orchestrator starts, and when a message that carried a reply or input fails and it goes again

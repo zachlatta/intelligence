@@ -72,6 +72,8 @@ time he allows (README, Agent approval tokens).
   hand    --run <id> --to <bot>  give a live run this token started to a bot, which then answers its
                                 questions and sign-offs with the session it has (needs launch). Without
                                 one they wait on Zach at once when this token may not answer them
+  raise-cap  --run <id> --to <tokens>  raise the token cap of a V2 run this token started, up to 300M
+                                (needs launch): one that waits for its budget goes on, with its work
   launch  --workflow <id> --input <text>|@<file>|- [--repo <repo>] [--owner-bot <bot>] [--idempotency-key <key>]
                                 start a run of a selected workflow (needs launch), as the Workflows
                                 page would: its sign-off steps still apply. One key starts at most
@@ -172,7 +174,7 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 			_ = os.Remove(path)
 		}
 		return code
-	case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenCancel, workflow.AgentTokenHand:
+	case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenCancel, workflow.AgentTokenHand, workflow.AgentTokenRaiseCap:
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		runRef := fs.String("run", "", "")
@@ -213,9 +215,9 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		if (cmd == "reply" || cmd == workflow.AgentTokenInput) && strings.TrimSpace(body) == "" {
 			return usage(fmt.Errorf("%s needs --text", cmd))
 		}
-		if hand := cmd == workflow.AgentTokenHand; hand != (*to != "") || hand && body != "" {
-			return usage(errors.New("hand needs --run <id> --to <bot>, and nothing else takes --to"))
-		} else if hand {
+		if named := cmd == workflow.AgentTokenHand || cmd == workflow.AgentTokenRaiseCap; named != (*to != "") || named && body != "" {
+			return usage(errors.New("hand needs --run <id> --to <bot>, raise-cap --run <id> --to <tokens>, and nothing else takes --to"))
+		} else if named {
 			body = *to
 		}
 		if cmd == workflow.AgentTokenCancel {

@@ -568,9 +568,9 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 			return
 		}
 		switch action {
-		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate, workflow.AgentTokenCancel, workflow.AgentTokenHand:
+		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate, workflow.AgentTokenCancel, workflow.AgentTokenHand, workflow.AgentTokenRaiseCap:
 		default:
-			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input, escalate, cancel or hand")
+			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input, escalate, cancel, hand or raise-cap")
 			return
 		}
 		if len(req.Text) > workflow.MaxAPITextBytes {
@@ -616,7 +616,7 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 		}
 		status := ""
 		_ = a.cfg.DB.QueryRow(r.Context(), "SELECT status FROM workflow_runs WHERE id = $1 AND account_id = $2", id, t.Account).Scan(&status)
-		done := map[string]string{"approve": "Approved the sign-off of", "deny": "Denied what was asked by", "reply": "Replied to", "input": "Sent input to", "escalate": "Escalated", "cancel": "Canceled", "hand": "Gave a bot"}[action]
+		done := map[string]string{"approve": "Approved the sign-off of", "deny": "Denied what was asked by", "reply": "Replied to", "input": "Sent input to", "escalate": "Escalated", "cancel": "Canceled", "hand": "Gave a bot", "raise-cap": "Raised the token cap of"}[action]
 		msg := done + " run " + id + " (" + status + ") with agent approval token " + short(t.ID) + ", on Zach's behalf."
 		if storedAsSecret {
 			name := workflow.DefaultCredentialSecretName

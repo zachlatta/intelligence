@@ -180,6 +180,10 @@ runtime is refused, and only the routes below write them.
   `waiting_budget`, without another push, so a run that went over while parked for a sign-off says so
   at its first call after the approval. A run with a newer live token that has room goes on: a late
   call on the old token is refused and changes nothing.
+  The cap of a V2 run is raised, never lowered, with `raise-cap` ([Agent approval tokens](workflows.md#agent-approval-tokens),
+  step 4), to at most 300,000,000: its live tokens get the new cap at once, `workflow_runs.token_cap_tokens` keeps it for
+  the tokens minted later, and a run in `waiting_budget` is `running` again, its orchestrator told to go on. The gateway
+  may hold the old cap for 30 seconds.
 - **Kill switch.** `POST /api/workflow-runs/{id}/gateway/revoke` (signed-in browser session only)
   revokes every live gateway token of the run: the gateway refuses the run's new requests within
   a second or so (by the same `NOTIFY`), and no new gateway token is minted for the run after it

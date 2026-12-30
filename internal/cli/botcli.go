@@ -248,6 +248,8 @@ approval link, and once they approve it every later turn of this bot manages run
       approve [--hold 'land after run <id> lands' or "land after run <id>'s watch ends"]: the run waits for that run, then
       lands. A hold is never a time. An approval stays good when main moves: never send a run back only to rebase.
   intelligence bot runs cancel --turn <id> --run <id or prefix> (` + workflow.CancelOptions + `)
+  intelligence bot runs raise-cap --turn <id> --run <id or prefix> --text 150M   the token cap of a V2 run of yours, up to 300M: one
+      that waits for its budget goes on with its work, where a new run would do it once more
   intelligence bot runs launch --turn <id> --workflow <id> --input <text>|@<file>|- [--repo <repo>]
       [--after <run id or prefix>]... [--after-condition on_success|on_any_finish] [--idempotency-key <key>] [--separate-job]
       --after lines it up: it starts by itself once each run named has succeeded (on_any_finish: has ended, however),
@@ -1185,7 +1187,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			"ttl": *ttl, "reason": why}, *check)))
 	case "runs":
 		switch sub {
-		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate, workflow.AgentTokenCancel:
+		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate, workflow.AgentTokenCancel, workflow.AgentTokenRaiseCap:
 			ref := strings.ToLower(strings.TrimSpace(*runRef))
 			if !botRunRefRe.MatchString(ref) {
 				return usage(errors.New("--run is the run's id or a prefix of it"))
@@ -1230,7 +1232,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			}
 			return c.print(c.retrying(p, "", key, workflow.AgentTokenLaunchRequest{Input: in, Repo: *repo, DependsOn: after, DependencyCondition: *afterCondition, SeparateJob: *separateJob}))
 		}
-		return usage(fmt.Errorf("runs %q: want approve, deny, reply, input, escalate, cancel, launch, action or clear", sub))
+		return usage(fmt.Errorf("runs %q: want approve, deny, reply, input, escalate, cancel, raise-cap, launch, action or clear", sub))
 	case "queue":
 		reasonText, err := readText("--why", *why)
 		if err != nil {
@@ -1381,6 +1383,10 @@ func botRunActionBody(sub, msg, hold, check string, outcome cancelFlags, readTex
 		msg, err = outcome.resolve(readText, msg)
 		if err != nil {
 			return nil, err
+		}
+	case workflow.AgentTokenRaiseCap:
+		if strings.TrimSpace(msg) == "" {
+			return nil, errors.New("runs raise-cap needs --text <tokens>, such as 150M")
 		}
 	case "reply", workflow.AgentTokenInput:
 		if strings.TrimSpace(msg) == "" {

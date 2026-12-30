@@ -198,9 +198,9 @@ func (a *app) actAsBot(acct accounts.Account, host, pathID string, h func(workfl
 func (a *app) botSessionRunAction(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch strings.ToLower(r.PathValue("action")) {
-		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate, workflow.AgentTokenCancel:
+		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate, workflow.AgentTokenCancel, workflow.AgentTokenRaiseCap:
 		default:
-			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input, escalate or cancel")
+			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input, escalate, cancel or raise-cap")
 			return
 		}
 		if strings.EqualFold(r.PathValue("action"), workflow.AgentTokenEscalate) {
