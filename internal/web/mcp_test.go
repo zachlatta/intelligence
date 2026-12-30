@@ -158,6 +158,9 @@ func TestMCPPagingAndTimeout(t *testing.T) {
 	if !strings.Contains(got, `"rowCount":2`) || !strings.Contains(got, `"truncated":true`) {
 		t.Fatal(got)
 	}
+	if got = tool("query", q("SELECT nope FROM bots")); !strings.Contains(got, `"isError":true`) || !strings.Contains(got, "bots: id, ") {
+		t.Fatal(got)
+	}
 	// Password changes revoke integration credentials as well as browser sessions.
 	if err := h.store.ChangePassword(t.Context(), h.acct.ID, testPassword, "a new password"); err != nil {
 		t.Fatal(err)

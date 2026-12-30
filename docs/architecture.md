@@ -53,7 +53,8 @@ One binary, with these commands:
   through `/api/sql` with the host's key, so an agent on any enrolled host monitors runs, reads
   their events, checks proposals and queries any table unattended. It prints CSV with a header
   row by default (NULL is an empty field, JSON values are JSON), `--table` aligned columns, `--json`
-  the server's answer. `intelligence schema [<filter>]` lists the public tables and views with
+  the server's answer. A wrong column or table name is answered with the ones there are.
+  `intelligence schema [<filter>]` lists the public tables and views with
   their descriptions, `intelligence describe <name>` one relation's columns, and `intelligence
   readme` prints the SQL guide (the MCP readme, with these commands for its tools). V2 bot turns
   send queries through their agent socket to `POST /api/bot-turns/{id}/sql`, and their routines'

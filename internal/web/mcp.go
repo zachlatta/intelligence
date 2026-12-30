@@ -191,7 +191,7 @@ func (a *app) mcp(w http.ResponseWriter, r *http.Request) {
 		}
 		res, err := runReadonly(r.Context(), a.cfg, pool, sqlRequest{Query: query, Limit: limit}, args...)
 		if err != nil {
-			mcpResult(w, id, map[string]any{"isError": true, "content": []any{map[string]string{"type": "text", "text": err.Error()}}})
+			mcpResult(w, id, map[string]any{"isError": true, "content": []any{map[string]string{"type": "text", "text": sqlErrorText(err)}}})
 			return
 		}
 		body, _ := json.Marshal(res)

@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -61,14 +63,26 @@ func sqlHandler(cfg Config, p *pgxpool.Pool) http.HandlerFunc {
 		req.Limit = min(req.Limit, maxSQLLimit)
 		res, err := runReadonly(r.Context(), cfg, p, req)
 		if err != nil {
-			sqlError(w, http.StatusBadRequest, err.Error())
+			sqlFailed(w, err)
 			return
 		}
 		writeJSON(w, res)
 	}
 }
 
+// runReadonly runs req's query. A query that names a column or table that is not there fails with a
+// *hintedError.
 func runReadonly(ctx context.Context, cfg Config, p *pgxpool.Pool, req sqlRequest, args ...any) (sqlResponse, error) {
+	res, err := queryReadonly(ctx, cfg, p, req, args...) // gives its connection back before the hint takes one
+	if err != nil {
+		if hint := sqlHint(ctx, p, req.Query, err); hint != "" {
+			err = &hintedError{err, hint}
+		}
+	}
+	return res, err
+}
+
+func queryReadonly(ctx context.Context, cfg Config, p *pgxpool.Pool, req sqlRequest, args ...any) (sqlResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, cfg.SQLTimeout+2e9)
 	defer cancel()
 	tx, err := p.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
@@ -96,6 +110,10 @@ func runReadonly(ctx context.Context, cfg Config, p *pgxpool.Pool, req sqlReques
 	for rows.Next() {
 		if len(res.Rows) == req.Limit {
 			res.Truncated = true
+			// Closing the rows reads the rest of them, up to the statement timeout: stop the query first.
+			// Postgres has passed the cancel on when this returns, so it meets no later query. If it
+			// fails, the rest is read as before.
+			_ = tx.Conn().PgConn().CancelRequest(ctx)
 			break
 		}
 		vals, err := rows.Values()
@@ -127,16 +145,110 @@ func jsonValue(v any) any {
 	return v
 }
 
+// pgFriendly is a Postgres error in our words.
+type pgFriendly struct {
+	text string
+	pg   *pgconn.PgError
+}
+
+func (e *pgFriendly) Error() string { return e.text }
+func (e *pgFriendly) Unwrap() error { return e.pg }
+
 // friendly is a Postgres error with its code, and a plain word for a timeout.
 func friendly(err error) error {
 	var pg *pgconn.PgError
 	if errors.As(err, &pg) {
 		if pg.Code == "57014" {
-			return fmt.Errorf("query cancelled by statement timeout: %s", pg.Message)
+			return &pgFriendly{fmt.Sprintf("query cancelled by statement timeout: %s", pg.Message), pg}
 		}
-		return fmt.Errorf("%s (SQLSTATE %s)", pg.Message, pg.Code)
+		return &pgFriendly{fmt.Sprintf("%s (SQLSTATE %s)", pg.Message, pg.Code), pg}
 	}
 	return err
+}
+
+// hintedError is a query's error with what would have been right, for the caller's next query.
+type hintedError struct {
+	error
+	hint string
+}
+
+func (e *hintedError) Unwrap() error { return e.error }
+
+// sqlErrorText is a query's error with its hint, for an answer that is one text.
+func sqlErrorText(err error) string {
+	var h *hintedError
+	if errors.As(err, &h) {
+		return h.Error() + "\n" + h.hint
+	}
+	return err.Error()
+}
+
+const (
+	maxHintRelations = 4 // tables and views whose columns a hint lists
+	hintTimeout      = time.Second
+)
+
+var (
+	// sqlNotNames is what of a query names nothing: comments and strings.
+	sqlNotNames     = regexp.MustCompile(`(?s)--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'`)
+	sqlNames        = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+	missingRelation = regexp.MustCompile(`^relation "(?:public\.)?([^".]+)" does not exist$`)
+)
+
+// sqlHint is what a query that named a missing column or table could have named: the columns of the
+// public tables and views it reads, or the names most like the table's. "" for any other error, or
+// when nothing fits. Without it a caller asks for the columns, and then again.
+func sqlHint(ctx context.Context, p *pgxpool.Pool, query string, err error) string {
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, hintTimeout)
+	defer cancel()
+	lines := func(head, sql string, args ...any) string {
+		rows, err := p.Query(ctx, sql, args...)
+		if err != nil {
+			return ""
+		}
+		found, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil || len(found) == 0 {
+			return ""
+		}
+		return head + strings.Join(found, "\n")
+	}
+	switch pg.Code {
+	case "42703": // undefined_column
+		var names []string
+		for _, n := range sqlNames.FindAllString(sqlNotNames.ReplaceAllString(query, " "), -1) {
+			names = append(names, strings.ToLower(n))
+		}
+		return lines("The tables and views it reads have these columns:\n", `SELECT c.relname || ': ' || string_agg(a.attname, ', ' ORDER BY a.attnum)
+			FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'v', 'm', 'p') AND c.relname = ANY ($1)
+			GROUP BY c.relname ORDER BY array_position($1, c.relname::text) LIMIT $2`, names, maxHintRelations)
+	case "42P01": // undefined_table
+		m := missingRelation.FindStringSubmatch(pg.Message)
+		if m == nil {
+			return ""
+		}
+		return lines("Tables and views with names like it:\n", `SELECT c.relname::text FROM pg_class c
+			CROSS JOIN LATERAL (SELECT greatest(similarity(c.relname, $1), word_similarity($1, c.relname)) AS like_it) s
+			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'v', 'm', 'p') AND s.like_it >= 0.4
+			ORDER BY s.like_it DESC, c.relname LIMIT 6`, m[1])
+	}
+	return ""
+}
+
+// sqlFailed answers a query's error: {"error"}, and {"hint"} when there is one.
+func sqlFailed(w http.ResponseWriter, err error) {
+	answer := map[string]string{"error": err.Error()}
+	var h *hintedError
+	if errors.As(err, &h) {
+		answer["hint"] = h.hint
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(answer)
 }
 
 func sqlError(w http.ResponseWriter, code int, msg string) {

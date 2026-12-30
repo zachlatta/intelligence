@@ -125,6 +125,10 @@ func TestSQLCLIRefusesAndReports(t *testing.T) {
 	if code, out, errOut := runSQLCLI(t, boxHome(t, bad.URL), "", "sql", "DELETE FROM hosts"); code != 1 || out != "" || !strings.Contains(errOut, "read-only transaction") {
 		t.Fatalf("refusal: %d %q %q", code, out, errOut)
 	}
+	hinted, _ := sqlServer(t, http.StatusBadRequest, `{"error":"column \"nope\" does not exist (SQLSTATE 42703)","hint":"columns:\nbots: id, slug"}`)
+	if code, out, errOut := runSQLCLI(t, boxHome(t, hinted.URL), "", "sql", "SELECT nope FROM bots"); code != 1 || out != "" || errOut != "column \"nope\" does not exist (SQLSTATE 42703) (400 Bad Request)\ncolumns:\nbots: id, slug\n" {
+		t.Fatalf("hint: %d %q %q", code, out, errOut)
+	}
 	unauth, _ := sqlServer(t, http.StatusUnauthorized, `{"message":"bad or missing host key"}`)
 	if code, _, errOut := runSQLCLI(t, boxHome(t, unauth.URL), "", "sql", "SELECT 1"); code != 1 || !strings.Contains(errOut, "bad or missing host key") {
 		t.Fatalf("401: %d %q", code, errOut)

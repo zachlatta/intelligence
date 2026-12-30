@@ -191,6 +191,10 @@ func SQLCLI(ctx context.Context, cmd string, args []string, getenv func(string) 
 	}
 	if resp.StatusCode/100 != 2 {
 		fmt.Fprintf(stderr, "%s (%s)\n", serverError(raw), resp.Status)
+		var more struct{ Hint string } // the columns or tables there are, when the query named one that is not
+		if json.Unmarshal(raw, &more) == nil && more.Hint != "" {
+			fmt.Fprintln(stderr, more.Hint)
+		}
 		return 1
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))

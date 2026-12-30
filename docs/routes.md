@@ -340,7 +340,10 @@ origin (another site's request is refused with 403), and those with a body must 
   when it refuses. Nothing is stored.
 - `POST /api/sql` with `{"query": "...", "limit": 1000}`, or `GET /api/sql?q=...&limit=`: one
   read-only query, as the account's own role, so it reads only the account's rows. Returns `{"columns": [{"name", "type"}], "rows": [[...]], "rowCount",
-  "truncated"}`, or 400 with `{"error"}`. At most 10000 rows; 5 seconds per query. It takes a
+  "truncated"}`, or 400 with `{"error", "hint"?}`: a query that names a column that is not there gets
+  the columns of the tables and views it reads as `hint`, and one that names a table that is not
+  there the names most like it, so that the next query needs no look-up. At most 10000 rows; the
+  query is stopped once it has more than its limit; 5 seconds per query. It takes a
   signed-in session or a host's key (`Authorization: Bearer`, as `intelligence sql` sends it),
   which reads as the key's account through the same role; a request with a key is never read as a
   session, and a bad key is 401. A session reads only from this site's own pages: a request a browser

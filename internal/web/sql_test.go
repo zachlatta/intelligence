@@ -24,6 +24,7 @@ type sqlResult struct {
 	RowCount  int     `json:"rowCount"`
 	Truncated bool    `json:"truncated"`
 	Error     string  `json:"error"`
+	Hint      string  `json:"hint"`
 }
 
 func sqlPost(t *testing.T, h http.Handler, body string) (int, sqlResult) {
@@ -97,6 +98,66 @@ func TestSQLCapsRows(t *testing.T) {
 	}
 	if _, r := sqlPost(t, h, `{"query": "SELECT generate_series(1, 5)", "limit": 10}`); r.Truncated || r.RowCount != 5 {
 		t.Errorf("5 rows under a limit of 10: rowCount %d truncated %v", r.RowCount, r.Truncated)
+	}
+}
+
+// A query past its limit stops there: reading the rest held one of the few SQL connections, and the
+// caller, until the statement timeout.
+func TestSQLStopsAtTheLimit(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.SQLTimeout = 20 * time.Second })
+	start := time.Now()
+	code, r := sqlPost(t, h, `{"query": "SELECT generate_series(1, 2000000000)", "limit": 3}`)
+	if took := time.Since(start); code != http.StatusOK || r.RowCount != 3 || !r.Truncated || took > 10*time.Second {
+		t.Fatalf("status %d rowCount %d truncated %v after %v: %s", code, r.RowCount, r.Truncated, took, r.Error)
+	}
+	for range 5 { // what stopped it reaches no later query on the connection
+		if code, r := sqlPost(t, h, q("SELECT count(*)::text FROM hosts")); code != http.StatusOK {
+			t.Fatalf("the next query: %d %s", code, r.Error)
+		}
+	}
+}
+
+// A query that names a column or table that is not there is answered with the ones that are, so the
+// caller's next query is right without another to look them up.
+func TestSQLNamesTheColumnsThereAre(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	for _, c := range []struct {
+		name, query string
+		want, not   []string
+	}{
+		{"a column", "SELECT nope FROM bot_routine_firings", []string{"bot_routine_firings: id, ", "routine_id"}, nil},
+		{"through an alias", "SELECT m.nope FROM bots b JOIN bot_messages m ON m.bot_id = b.id", []string{"bots: id, ", "bot_messages: id, ", "created_at"}, nil},
+		{"a view", `SELECT nope FROM public."host_status"`, []string{"host_status: ", "running_agents"}, nil},
+		{"names in text and comments", "SELECT nope /* agents */ FROM bots -- hosts\nWHERE slug <> 'x''workspaces'", []string{"bots: "}, []string{"agents: ", "hosts: ", "workspaces: "}},
+		{"a table", "SELECT * FROM workflow_run_steps", []string{"workflow_run_step_times"}, []string{": id"}},
+		{"a table like none", "SELECT * FROM zzqqxx", nil, []string{"zz"}},
+		{"another mistake", "SELECT slug FROM bots WHERE", nil, []string{"bots"}},
+		{"another schema's table", "SELECT nope FROM pg_catalog.pg_authid", nil, []string{"rolpassword"}},
+	} {
+		code, r := sqlPost(t, h, q(c.query))
+		if code != http.StatusBadRequest || !strings.Contains(r.Error, "SQLSTATE 42") {
+			t.Errorf("%s: %d %q", c.name, code, r.Error)
+		}
+		if len(c.want) == 0 && r.Hint != "" {
+			t.Errorf("%s: hint %q, want none", c.name, r.Hint)
+		}
+		for _, w := range c.want {
+			if !strings.Contains(r.Hint, w) {
+				t.Errorf("%s: hint %q lacks %q", c.name, r.Hint, w)
+			}
+		}
+		for _, n := range c.not {
+			if strings.Contains(r.Hint, n) {
+				t.Errorf("%s: hint %q has %q", c.name, r.Hint, n)
+			}
+		}
+	}
+	// A query of many tables names a few, not a page of them.
+	if _, r := sqlPost(t, h, q("SELECT nope FROM bots, hosts, agents, workspaces, workflows, workflow_runs")); strings.Count(r.Hint, "\n") != maxHintRelations {
+		t.Errorf("hint of many tables: %q", r.Hint)
 	}
 }
 
