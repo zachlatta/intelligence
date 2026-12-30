@@ -383,7 +383,7 @@ The hierarchy is hosts > workspaces > agents:
   `bot_unsaved_files` (files a turn left that could not be saved, why and where each is kept, and files near the size limit: Bots, Files that were not saved, below),
   `bot_archives` (each time a bot was archived, and what it was then: Bots, Archive and Unarchive, below),
   `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer), `bot_owner_post_joins` (the bots that wait for the same answer) and `bot_run_outcomes` (the ended runs a bot was told of, that it started for something the owner asked): Bots, The main chat, below;
-  `bot_run_wakes` (each ask, stall and end that the runs a bot owns woke it for, once): Bots, Runs wake their bot, below;
+  `bot_run_wakes` (each ask, stall, used-up token cap and end that the runs a bot owns woke it for, once): Bots, Runs wake their bot, below;
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
   start now), `bot_routines` and `bot_routine_firings`, `bot_alert_keys` (scoped `ibak_` device alert
   keys bound to one bot and one named device, with expiry, SHA-256 hash only, `last_used_at` and

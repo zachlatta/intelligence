@@ -117,6 +117,23 @@ func TestSendPushesEachEventOnce(t *testing.T) {
 	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM notification_events WHERE account_id = 1 AND kind = 'gateway_budget'`).Scan(&events); err != nil || events != 4 {
 		t.Errorf("%d notification events (%v), want 4 (two per Send)", events, err)
 	}
+
+	// A bot's run is the bot's to settle (bot_run_wakes): the owner hears of the host's token only.
+	var bot string
+	exec(`INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model) VALUES (1, 'painter', 'Painter', 'claude', 'm', 'claude', 'm') RETURNING id::text`, &bot)
+	exec(`UPDATE workflow_runs SET owner_bot_id = $1 WHERE id = $2`, nil, bot, run)
+	exec(`UPDATE gateway_budget_events SET notified_at = NULL`, nil)
+	if sent, err := n.Send(ctx); err != nil || sent != 2 {
+		t.Fatalf("Send: %d %v", sent, err)
+	}
+	if msgs := p.all(); len(msgs) != 3 || strings.Contains(msgs[2].URL, run) {
+		t.Errorf("pushes %+v", msgs[2:])
+	}
+	exec(`UPDATE bots SET status = 'paused'`, nil)
+	exec(`UPDATE gateway_budget_events SET notified_at = NULL`, nil)
+	if _, err := n.Send(ctx); err != nil || len(p.all()) != 5 {
+		t.Errorf("with its bot paused: %d pushes, %v", len(p.all()), err)
+	}
 }
 
 // Run sends on the gateway's NOTIFY, well before its poll.

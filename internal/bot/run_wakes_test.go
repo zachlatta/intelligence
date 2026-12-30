@@ -117,7 +117,9 @@ func TestARunWakesTheBotThatOwnsIt(t *testing.T) {
 		}, []string{"waits for your sign-off", `step 2 of 2, "Sign off"`, "> Ready to land."}},
 		"a parked sign-off": {func(f *runsFixture, run string) { f.asksNow(run, "parked_signoff", "Ready to land.") },
 			[]string{"waits for your sign-off", "> Ready to land."}},
-		"a stall":  {func(f *runsFixture, run string) { f.stalls(run) }, []string{"stalled", "> It is idle."}},
+		"a stall": {func(f *runsFixture, run string) { f.stalls(run) }, []string{"stalled", "> It is idle."}},
+		"a token cap": {func(f *runsFixture, run string) { f.usesItsCap(run, 100_000_000) },
+			[]string{"used up its token cap", "> 100,000,123 of 100,000,000 tokens", "intelligence bot runs raise-cap --run <id>"}},
 		"success":  {func(f *runsFixture, run string) { f.ends(run, "succeeded", "") }, []string{"finished"}},
 		"failure":  {func(f *runsFixture, run string) { f.ends(run, "failed", "The tests fail.") }, []string{"failed", "> The tests fail."}},
 		"a cancel": {func(f *runsFixture, run string) { f.ends(run, "canceled", "") }, []string{"was canceled"}},
@@ -172,6 +174,32 @@ func TestOnlyANewAskOrStallWakesAgain(t *testing.T) {
 	f.goesOn(run)
 	f.settled()
 	f.wantWakes("an ask answered before the wake", 4)
+}
+
+// usesItsCap has the gateway refuse run at its cap.
+func (f *runsFixture) usesItsCap(run string, tokens int64) {
+	f.t.Helper()
+	f.exec(`UPDATE workflow_runs SET status = 'waiting_budget' WHERE id = $1`, run)
+	token := f.str(`INSERT INTO derived_credentials (account_id, kind, host, token_hash, delivery, cap_tokens, cap_source)
+		VALUES ($1, 'gateway', 'host-1', sha256(gen_random_uuid()::text::bytea), 'exec_env', $2, 'default') RETURNING id::text`, f.ann, tokens)
+	f.exec(`INSERT INTO gateway_budget_events (account_id, credential_id, run_id, host, provider, action, used_tokens, cap_tokens, at)
+		VALUES ($1, $5, $2, 'host-1', 'claude', 'waiting_budget', $3::bigint + 123, $3, $4)`, f.ann, run, tokens, f.clock.Now(), token)
+}
+
+// A run whose cap was raised wakes its bot once more when it has used up that one too.
+func TestARaisedCapThatIsUsedUpWakesAgain(t *testing.T) {
+	t.Parallel()
+	f := newRunsFixture(t, true)
+	run := f.owned("Paint the door")
+	f.usesItsCap(run, 100_000_000)
+	f.settled()
+	f.wantWakes("at its cap", 1)
+	f.goesOn(run)
+	f.settled()
+	f.wantWakes("on its way again", 1)
+	f.usesItsCap(run, 150_000_000)
+	f.settled()
+	has(t, "the second wake", f.wantWakes("at the raised cap", 2)[1], "150,000,123 of 150,000,000 tokens")
 }
 
 // What is not the bot's to act on wakes nobody.

@@ -14,7 +14,7 @@ import (
 )
 
 // What a bot's own workflow runs wake it for (README, Bots: Runs wake their bot): an ask or sign-off that
-// waits on it, a stall and an end. Each is an event with a row in bot_run_wakes, so it wakes the bot once,
+// waits on it, a stall, a token cap used up and an end. Each is an event with a row in bot_run_wakes, so it wakes the bot once,
 // and what happened together is one message. The end of a run that it started for something the owner
 // asked is told by tellRunOutcomes instead, as the outcome of that.
 
@@ -36,6 +36,7 @@ const (
 	runAsks    = "ask"
 	runStalled = "stalled"
 	runEnded   = "ended"
+	runBudget  = "budget" // it used up its token cap, which its bot can raise (workflow.AgentTokenRaiseCap)
 )
 
 // runChange is a change of a run that its bot was not told of.
@@ -86,8 +87,11 @@ const runChanges = ` FROM workflow_runs r JOIN bots b ON b.id = r.owner_bot_id A
 		SELECT CASE r.status WHEN 'stalled' THEN '` + runStalled + `' ELSE '` + runAsks + `' END, coalesce(max(v.id), 0), coalesce(max(v.at), r.updated_at)
 		FROM workflow_run_events v WHERE v.run_id = r.id AND v.kind = CASE r.status WHEN 'stalled' THEN 'stalled' ELSE 'ask' END
 		HAVING r.status IN ('waiting', 'parked_signoff', 'stalled')
+		UNION ALL
+		SELECT '` + runBudget + `', max(g.id), max(g.at) FROM gateway_budget_events g WHERE g.run_id = r.id
+		HAVING r.status = 'waiting_budget' AND max(g.id) IS NOT NULL
 	) c
-	WHERE (r.status IN ('waiting', 'parked_signoff', 'stalled')
+	WHERE (r.status IN ('waiting', 'parked_signoff', 'stalled', 'waiting_budget')
 		OR r.status IN ('succeeded', 'failed', 'canceled') AND (r.finished_at > $1::timestamptz - interval '` + runTold + `' OR r.id=ANY($2::uuid[]))
 			AND NOT EXISTS (SELECT 1 FROM bot_archives v WHERE v.bot_id = b.id AND v.restored_at >= r.finished_at)
 			AND NOT EXISTS (SELECT 1 FROM bot_run_outcomes o WHERE o.run_id = r.id AND o.bot_id = b.id AND o.told_at >= r.finished_at)
@@ -227,7 +231,8 @@ func runChangesTx(ctx context.Context, tx pgx.Tx, b Bot, now time.Time, older []
 	rows, err := tx.Query(ctx, `SELECT r.id::text, coalesce(nullif(btrim(r.task_summary), ''), r.title), r.status, c.kind, c.event, c.at, r.step,
 			coalesce(jsonb_array_length(d.steps), 0), coalesce(d.steps->r.step->>'title', ''),
 			r.status = 'parked_signoff' OR coalesce(d.steps->r.step->>'kind', '') = 'signoff' OR coalesce((d.steps->r.step->>'requireHumanSignoff')::boolean, false),
-			CASE c.kind WHEN '`+runAsks+`' THEN r.note ELSE `+runWhy+` END, `+ownerCanceledRun+`
+			CASE c.kind WHEN '`+runAsks+`' THEN r.note WHEN '`+runBudget+`' THEN (SELECT format('%s of %s tokens', to_char(g.used_tokens, 'FM999,999,999,999'), to_char(g.cap_tokens, 'FM999,999,999,999'))
+				FROM gateway_budget_events g WHERE g.id = c.event) ELSE `+runWhy+` END, `+ownerCanceledRun+`
 		FROM (SELECT r.id AS run, c.*`+runChanges+` AND b.id = $3) c JOIN workflow_runs r ON r.id = c.run
 		LEFT JOIN LATERAL (SELECT v.definition->'steps' AS steps FROM workflow_versions v WHERE v.workflow_id = r.workflow_id AND v.version = r.version) d ON true
 		ORDER BY c.at, r.id`, now, older, b.ID)
@@ -271,7 +276,7 @@ func runsWake(list []runChange) string {
 	} else {
 		fmt.Fprintf(&s, "%d workflow runs you own changed:\n", len(list))
 	}
-	var answer bool
+	var answer, budget bool
 	for _, c := range list {
 		fmt.Fprintf(&s, "\n- Run %s, %q, ", c.Run, oneLiner(c.Title, 200))
 		words := runWhyLabel(c.Status)
@@ -281,6 +286,9 @@ func runsWake(list []runChange) string {
 		case c.Kind == runStalled:
 			s.WriteString("stalled")
 			words = "Why"
+		case c.Kind == runBudget:
+			s.WriteString("used up its token cap and stands still")
+			words, budget = "It used", true
 		case c.Signoff:
 			s.WriteString("waits for your sign-off")
 			words, answer = "It says", true
@@ -302,7 +310,11 @@ func runsWake(list []runChange) string {
 	if answer {
 		s.WriteString(" Answer with `intelligence bot runs approve|deny|reply|escalate --run <id>`.")
 	}
-	s.WriteString(" Intelligence tells you once of each ask, stall and end, so keep no routine that polls your runs." +
+	if budget {
+		s.WriteString(" A run at its cap keeps its container and its work. If it moves forward, let it go on: `intelligence bot runs raise-cap --run <id> --text 150M`" +
+			" (at most 300M). If it goes in circles, end it with what it has. Do not cancel it to start the same work again.")
+	}
+	s.WriteString(" Intelligence tells you once of each ask, stall, used-up cap and end, so keep no routine that polls your runs." +
 		" With nothing for the owner, end with `intelligence bot quiet`.")
 	return s.String()
 }

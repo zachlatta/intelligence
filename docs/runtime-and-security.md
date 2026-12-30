@@ -179,7 +179,7 @@ runtime is refused, and only the routes below write them.
   against the cap reads from `gateway_token_budgets` and `run_gateway_budgets`. Over the cap, the
   gateway refuses (below) and signals once per scope and cap, with one `gateway_budget_events` row
   and one push from the server (`internal/gatewaybudget`): `waiting_budget` for a V2 run, an alert
-  for anything else. Any refusal that finds a V2 run starting or running moves it to
+  for anything else. For a run that an active bot owns, the bot is woken in place of the push. Any refusal that finds a V2 run starting or running moves it to
   `waiting_budget`, without another push, so a run that went over while parked for a sign-off says so
   at its first call after the approval. A run with a newer live token that has room goes on: a late
   call on the old token is refused and changes nothing.

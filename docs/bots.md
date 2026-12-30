@@ -2643,6 +2643,8 @@ grants, across turns, with no token to keep:
   ```sql
   SELECT told_at, run_id, kind, run_status, message_id FROM bot_run_wakes ORDER BY told_at DESC LIMIT 20;
   ```
+  A V2 run that used up its token cap (`waiting_budget`) wakes it too, once for each cap, with what it used and how to raise the
+  cap (`bot runs raise-cap`). The owner's devices then hear nothing of it, unless the bot is paused or archived.
 - **An agent's runs.** A run that an agent started with its agent approval token
   (`workflow_runs.agent_token_id`) asks that agent first: while the token is live and lets it answer
   (`input`, or `approve` at a sign-off, in its scope), the run neither alerts Zach nor is in their

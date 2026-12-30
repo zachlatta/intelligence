@@ -60,6 +60,7 @@ type event struct {
 	runID, host, provider string
 	action, title         string
 	used, capTokens       int64
+	bots                  bool // the run is a bot's, which is woken for it and can raise its cap (bot.wakeForRuns)
 }
 
 func (e event) message() webpush.Message {
@@ -93,7 +94,8 @@ func (n *Notifier) Send(ctx context.Context) (int, error) {
 	var evs []event
 	err := pgx.BeginFunc(ctx, n.DB, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT e.id, e.account_id, coalesce(e.run_id::text, ''), e.host, e.provider, e.action,
-				coalesce(r.title, ''), e.used_tokens, e.cap_tokens
+				coalesce(r.title, ''), e.used_tokens, e.cap_tokens,
+				e.action = 'waiting_budget' AND EXISTS (SELECT 1 FROM bots b WHERE b.id = r.owner_bot_id AND b.status = 'active' AND b.deleted_at IS NULL)
 			FROM gateway_budget_events e LEFT JOIN workflow_runs r ON r.id = e.run_id
 			WHERE e.notified_at IS NULL
 			ORDER BY e.id
@@ -104,7 +106,7 @@ func (n *Notifier) Send(ctx context.Context) (int, error) {
 		}
 		evs, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (event, error) {
 			var e event
-			return e, r.Scan(&e.id, &e.account, &e.runID, &e.host, &e.provider, &e.action, &e.title, &e.used, &e.capTokens)
+			return e, r.Scan(&e.id, &e.account, &e.runID, &e.host, &e.provider, &e.action, &e.title, &e.used, &e.capTokens, &e.bots)
 		})
 		if err != nil {
 			return err
@@ -116,7 +118,9 @@ func (n *Notifier) Send(ctx context.Context) (int, error) {
 			if e.runID != "" {
 				conv, convTitle = "workflow-"+e.runID, e.title
 			}
-			if _, err := webpush.RecordEvent(ctx, tx, e.account, webpush.NotificationEvent{Kind: "gateway_budget",
+			if e.bots {
+				// its bot's to settle
+			} else if _, err := webpush.RecordEvent(ctx, tx, e.account, webpush.NotificationEvent{Kind: "gateway_budget",
 				ConversationID: conv, ConversationTitle: convTitle, Title: msg.Title, Body: msg.Body, URL: msg.URL, Tag: msg.Tag,
 				CreatedAt: now}); err != nil {
 				return err
@@ -133,6 +137,9 @@ func (n *Notifier) Send(ctx context.Context) (int, error) {
 	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	for _, e := range evs {
+		if e.bots {
+			continue
+		}
 		if _, _, perr := n.Push.SendAccount(bounded, e.account, e.message()); perr != nil {
 			n.logf("gateway budget push (event %d): %v", e.id, perr)
 			msg := perr.Error()
