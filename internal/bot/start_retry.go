@@ -231,10 +231,10 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 		body, startAlerted = missedNotice(untold, missedNotStarted), false
 	}
 	if startAlerted {
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2,
+			failure_notice_state = CASE WHEN start_event_id IS NULL THEN 'covered' ELSE 'sent' END,
+			failure_notice_recorded_at = coalesce(failure_notice_recorded_at, $2) WHERE id = $1`, t.ID, now)
+		return nil, err
 	}
 	b, err := loadBotAny(ctx, tx, account, t.BotID)
 	if err != nil {
@@ -245,13 +245,23 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 		return nil, err
 	}
 	p, err := noticeMessageTx(ctx, tx, b, t.ThreadID, turnMessageIDTx(ctx, tx, t.ID), "bot_alert", b.Name+" could not start", body, UrgencyNormal, now)
-	if err != nil || p == nil {
-		return p, err
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		state := "deferred"
+		if !passes(b.NotifyPolicy, UrgencyNormal) {
+			state = "suppressed"
+		}
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET failure_notice_state=$2,
+			failure_notice_recorded_at=coalesce(failure_notice_recorded_at,$3) WHERE id=$1`, t.ID, state, now)
+		return nil, err
 	}
 	if err := p.linkCardTx(ctx, tx, "failed", card, ""); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true, retry_alerted_at = $2, failure_event_id = $3 WHERE id = $1`, t.ID, now, p.eventID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true, retry_alerted_at = $2, failure_event_id = $3,
+		failure_notice_state='sent', failure_notice_recorded_at=coalesce(failure_notice_recorded_at,$2) WHERE id = $1`, t.ID, now, p.eventID); err != nil {
 		return nil, err
 	}
 	if len(untold) == 0 {
@@ -318,6 +328,7 @@ func requeueTurnTx(ctx context.Context, tx pgx.Tx, id, why string, at *time.Time
 	}
 	_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'queued', outcome = '', error = $2, start_retry_at = $3, start_retry_until = $4,
 			start_failed = false, start_uncertain = false, finished_at = NULL, settled_at = NULL, started_at = NULL, running_at = NULL,
+			failure_event_id = NULL, start_event_id = NULL, failure_notice_state = NULL, failure_notice_recorded_at = NULL,
 			idle_since = NULL, host = '', runtime = '', provider = '', model = '', thinking = '', isolated_session = false,
 			start_command_id = NULL, workspace_id = '', container_id = '', base_files = '{}', transcript_seq = -1,
 			model_group_id = NULL, model_suggestion_id = NULL, backup_for = '',

@@ -359,7 +359,7 @@ func alertMissedTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time)
 		if p == nil {
 			continue
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true, start_event_id = $3, retry_alerted_at = CASE WHEN status = 'failed' THEN $2 ELSE retry_alerted_at END
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET `+startAlertReceipt+`, retry_alerted_at = CASE WHEN status = 'failed' THEN $2 ELSE retry_alerted_at END
 			WHERE id = ANY($1::uuid[])`, turns, now, p.eventID); err != nil {
 			return nil, nil, err
 		}

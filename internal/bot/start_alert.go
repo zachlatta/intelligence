@@ -157,6 +157,12 @@ var delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.ms
 	JOIN bots b ON b.id = d.bot_id AND b.status = 'active' AND b.deleted_at IS NULL
  AND (NOT d.finished OR d.failed IS NULL OR EXISTS (SELECT 1 FROM needs_you_candidates n WHERE n.kind='failed' AND n.id=d.failed))`
 
+// An outage can also cover a terminal start failure. Keep the original
+// decision time and leave still-waiting turns without a failure receipt.
+const startAlertReceipt = `start_alerted = true, start_event_id = $3,
+	failure_notice_state = CASE WHEN start_failed THEN 'sent' ELSE failure_notice_state END,
+	failure_notice_recorded_at = CASE WHEN start_failed THEN coalesce(failure_notice_recorded_at, $2) ELSE failure_notice_recorded_at END`
+
 // alertDelayed alerts the owner of each account with something delayed (delayedSQL) that no alert
 // of the outage covers yet, and of the expired routines a bot has been unable to hear of (alertMissedTx).
 func (e *Engine) alertDelayed(ctx context.Context) error {
@@ -289,8 +295,7 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 				}
 			}
 			if _, err := tx.Exec(ctx, `UPDATE bot_turns
-				SET start_alerted = true,
-				    start_event_id = $3,
+				SET `+startAlertReceipt+`,
 				    retry_alerted_at = CASE WHEN retry_of_turn_id IS NOT NULL AND status = 'failed' THEN $2 ELSE retry_alerted_at END
 				WHERE bot_id = ANY($1::uuid[])
 				  AND (status IN ('queued', 'starting') OR (status = 'failed' AND start_failed))

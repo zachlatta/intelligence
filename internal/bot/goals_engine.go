@@ -385,7 +385,12 @@ func (e *Engine) settleGoalTx(ctx context.Context, tx pgx.Tx, account int64, b B
 			return err
 		}
 		if pushes = addPending(pushes, sent); told == toldBot || sent != nil || t.NotifyCount > 0 && !unansweredOwner {
-			if _, err := tx.Exec(ctx, `UPDATE bot_goals SET pause_alerted_at = $2 WHERE id = $1::uuid`, g.ID, now); err != nil {
+			if sent != nil {
+				err = recordGoalPause(ctx, tx, g.ID, "sent", sent.eventID, now)
+			} else {
+				err = recordGoalPause(ctx, tx, g.ID, "covered", nil, now)
+			}
+			if err != nil {
 				return err
 			}
 			if t.RetryOfTurnID != nil {
