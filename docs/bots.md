@@ -1769,8 +1769,9 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/reply` `{"text", "ack"?, "later"?}` | the turn's host | 201 post the bot's reply to the turn's thread (`replied`, outcome `replied`); 422, once a turn, when it is too long for the owner (Length of a reply, above); with `"ack": true`, posts a short word of what it is checking, or the part it has already checked, before the answer (`bot_messages.ack`), and leaves `replied` false: the owner's follow-ups still steer into the turn, its final answer is still posted and notified, and failing after it is failing to answer; with `later` (`45m`, `2h` or an RFC 3339 time), a promise to come back about the owner's message by then (Kept promises, below), and 409 in a turn that has none of theirs |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text", "noAnswer"?, "urgent"?}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, at most 5 per turn; 403 for what another bot asked of it, and past 5 requests in one chain of requests and answers) |
 | `POST /api/bot-turns/{id}/advise` `{"id", "revision", "verdict", "reason"}` or `{"id", "revision", "withdraw": true}` | the turn's host (primary bot only) | 200 the primary bot's one-line advice on an open proposal or permission (`workflow_prefills`, `source = 'primary_bot'`), recorded, replaced or withdrawn; 403 on its own request, 409 when it is closed or at another revision |
-| `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
-| `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` proxy for app-visible read-only tools (`query` for Intelligence via read-only `/api/sql`, or PDW tools verified as `readOnlyHint` + `visibility: ["app"]`) |
+| `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | the document of a Bot Chat MCP App, under a policy of its own that puts it in an opaque origin (`sandbox allow-scripts allow-forms`): `ui://intelligence/review`, or for the account that reviews PDW's requests the empty frame for `ui://pdw/mutation-review` (PDW's review app, below); 404 for any other |
+| `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` for `ui://intelligence/review`: its read-only `query`, with the card's own statements only. No other server's tools are relayed |
+| `GET /app-signin/pdw` | anyone | where PDW's sign-in returns to: a static page whose script finishes it in the browser; 404 while `PDW_REVIEW_ORIGIN` is unset (PDW's review app, below) |
 | `POST /api/bot-turns/{id}/request` `{"id", "op": "done"\|"drop", "why"}` | the turn's host | 200 `{"id"}`: the request of message `id`, which the turn's bot carries, is closed (Still open, below); 404 when another bot carries it, 409 when it has closed, is busy or, for `done`, was sent again |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
 | `POST /api/bot-turns/{id}/checks` `{"ask", "requests"?, "access"?, "queue"?: {"repo", "mode"}}` | the turn's host | 201 a live check of what the turn is about to ask the owner about (Check before asking, above): `{"id", "needsOwner", "items", "ownerSaid", "questions"?, "next"}`; 404 a request that is not the account's |
@@ -2035,10 +2036,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   `embedURL`s on read (`bot_mcp_app_invocations` keeps none, and a stored transcript hides their tokens). A card sent again reaches its running app only when
   what it says changed or the app's link has expired, so a panel being filled in is not reloaded. The first-party `ui://intelligence/review` app
   draws compactly (Inline review cards in MCP Apps hosts). Its `query` calls go to `POST /api/bots/mcp/tools/call`, which runs only the card's own
-  statements (`ts/mcp_reads/*.sql`) and refuses any other. No card posts to the chat (`ui/message` is refused). External /
-  PDW MCP Apps run in an opaque-origin sandbox (`sandbox="allow-scripts allow-forms"`), forward
-  `tools/call` strictly to app-visible read-only tools via `POST /api/bots/mcp/tools/call`, and
-  confirm before opening external links. A proposal in the Outliner has a card of its own kind (The
+  statements (`ts/mcp_reads/*.sql`) and refuses any other. No card posts to the chat (`ui/message` is refused). A PDW request has PDW's own app
+  (PDW's review app, below). A proposal in the Outliner has a card of its own kind (The
   Outliner's proposal card). Living pages open from the header's ▾ menu and
   from the slide-over Workspace drawer, over the whole chat (with Edit and All pages), each at its
   own address, `/bots/{slug}/pages/{name}`. Its composer is one rounded pill (Enter sends,
@@ -2664,3 +2663,46 @@ grants, across turns, with no token to keep:
 For example, each live bot and its queue: `SELECT slug, status, queued_turns, active_turn_status,
 active_routines FROM bot_status WHERE deleted_at IS NULL ORDER BY slug`.
 
+### PDW's review app
+
+With `PDW_REVIEW_ORIGIN` set (`docs/configuration-and-deploy.md`), a PDW request that a bot's message
+links to shows under it as PDW's own review app (`ui://pdw/mutation-review`), where the owner approves,
+edits and rejects it. Unset, there is the link and nothing else.
+
+- **Who.** Only the account `PDW_INTELLIGENCE_ACCOUNT` names, after a sign-in to PDW in that browser.
+  Another account sees the link.
+- **What makes a card** (`withPDWLinks` in `internal/web/pdw_review.go`, on each read, so nothing is
+  stored). A link in a bot's message, background posts and Channels included, whoever filed the request, or
+  a request the message's turn proposed. Not a link in talk between bots, which stays folded in a chat. It
+  must be a link as the chat shows it, so not one in code or in the server's own lines (plain text), to exactly
+  PDW's origin and `/mutation-review/requests/{id}`. A request has one card in a message. A link's card leaves the message its
+  quick replies.
+- **The sign-in** is to PDW itself, returns to `/app-signin/pdw`, and is kept in the browser.
+  `ts/lib/pdw_session.ts` and its tests have the rest.
+- **Asking PDW.** The browser asks PDW itself; this server relays nothing. What PDW answers about a request
+  goes only to the frame of that request's card.
+- **The frame.** `GET /api/bots/mcp/resource` answers an empty document with its own policy, and the page
+  posts it the app's HTML, which it read from PDW. A `srcdoc` or `blob:` frame would inherit the page's
+  policy, and the app is one inline script. The frame has `sandbox="allow-scripts allow-forms"`, so this
+  origin's storage is closed to it; it may frame PDW and connect to nothing.
+- **Trouble.** Signed out, or when the app does not load (PDW is away), a card is the link and one button.
+  Signed out, it waits for the owner to sign in. Signed in, it tries again every 30 seconds and when the
+  network is back, while the page is visible.
+
+**The page policy.** While the setting is on, every answer has one strict policy (`strictPolicy`): scripts
+from this origin's own files only, connections to this origin, PDW and dictation's stream, frames of this
+origin and the Outliner. These have one of their own:
+
+| What | Its policy |
+|---|---|
+| Review panels (`/embed/...`) | as before: this origin's scripts, no inline script, framed by any app |
+| `/api/bots/mcp/resource` (both apps) | inline scripts, in an opaque origin, connecting to nothing |
+| `/app-signin/pdw`, `/settings` | the strict one, framed by nobody |
+| The proxy's own "Intelligence is restarting" page (`deploy/proxy/haproxy.cfg`) | none: the app is not there to give it one. It is fixed text, with no script and nothing from a request |
+
+- **Adding a page or a script:** no inline script, handler or `eval`, and no `blob:` script.
+  `TestTemplatesHaveNoExecutableInlineScripts` and `TestStrictPagesBrowser` (every page in Chromium) fail otherwise.
+  Set `INTELLIGENCE_TEST_STRICT_PAGES=1` to run any browser test with the policy on.
+- **No frame of this origin has `allow-same-origin`** (`TestNoFrameOfThisOriginHasAllowSameOrigin`).
+  The Outliner's has it, on its own origin.
+- Inline styles stay allowed: they are in many pages, and run nothing.

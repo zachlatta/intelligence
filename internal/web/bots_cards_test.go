@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -227,102 +226,11 @@ func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing
 	}
 }
 
-func TestBotMCPResourceAndToolsCallProxy(t *testing.T) {
+func TestBotMCPResourceAndToolsCall(t *testing.T) {
 	t.Parallel()
-	// Mock PDW MCP server implementing standard resources/read, tools/list, and tools/call.
-	pdwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/mcp" || r.Header.Get("Authorization") != "Bearer pdw-test-key" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		var req struct {
-			ID     any             `json:"id"`
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "bad json", http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		switch req.Method {
-		case "resources/read":
-			var p struct {
-				URI string `json:"uri"`
-			}
-			_ = json.Unmarshal(req.Params, &p)
-			if p.URI != "ui://pdw/mutation" {
-				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": mcpResourceNotFound, "message": "not found"}})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      req.ID,
-				"result": map[string]any{
-					"contents": []any{map[string]any{
-						"uri":      "ui://pdw/mutation",
-						"mimeType": "text/html;profile=mcp-app",
-						"text":     "<!doctype html><html><body>PDW Mutation App</body></html>",
-						"_meta": map[string]any{
-							"ui": map[string]any{
-								"csp": map[string]any{
-									"frameDomains": []string{"https://pdw.example.com", "javascript:alert(1)"},
-								},
-							},
-						},
-					}},
-				},
-			})
-		case "tools/list":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      req.ID,
-				"result": map[string]any{
-					"tools": []any{
-						map[string]any{
-							"name":        "mutation_review_status",
-							"annotations": map[string]any{"readOnlyHint": true},
-							"_meta":       map[string]any{"ui": map[string]any{"visibility": []string{"model", "app"}}},
-						},
-						map[string]any{
-							"name":        "propose_mutation",
-							"annotations": map[string]any{"readOnlyHint": false},
-							"_meta":       map[string]any{"ui": map[string]any{"visibility": []string{"model", "app"}}},
-						},
-						map[string]any{
-							"name":        "model_only_read",
-							"annotations": map[string]any{"readOnlyHint": true},
-							"_meta":       map[string]any{"ui": map[string]any{"visibility": []string{"model"}}},
-						},
-					},
-				},
-			})
-		case "tools/call":
-			var p struct {
-				Name string `json:"name"`
-			}
-			_ = json.Unmarshal(req.Params, &p)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      req.ID,
-				"result": map[string]any{
-					"isError":           false,
-					"structuredContent": map[string]any{"tool": p.Name, "status": "pending"},
-					"content":           []any{map[string]any{"type": "text", "text": `{"status":"pending"}`}},
-				},
-			})
-		}
-	}))
-	defer pdwSrv.Close()
-
 	h, _ := dbServerWithPublicURL(t, "https://intelligence.example.com", func(c *Config) {
-		c.PDWURL = pdwSrv.URL
-		c.PDWKey = "pdw-test-key"
-		c.PDWAccount = "someone"
+		c.PDWURL, c.PDWKey, c.PDWAccount = "https://pdw.example.com", "pdw-test-key", "someone"
 	})
-	ts := h.(*testServer)
-	bob := extraAccountFor(t, ts, "bob")
-	bobSession := sessionFor(t, ts.store, bob)
 
 	// 1. Unauthenticated resource read is refused (401).
 	if rec := call(t, anon(h), http.MethodGet, "/api/bots/mcp/resource?server=intelligence&uri=ui://intelligence/review", "", nil); rec.Code != http.StatusUnauthorized {
@@ -344,23 +252,11 @@ func TestBotMCPResourceAndToolsCallProxy(t *testing.T) {
 		t.Errorf("intelligence resource missing data-embed-origin")
 	}
 
-	// 3. PDW resource read proxies standard MCP resources/read with opaque-origin sandbox CSP.
-	rec = get(t, h, "/api/bots/mcp/resource?server=pdw&uri=ui://pdw/mutation", nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "PDW Mutation App") {
-		t.Fatalf("GET pdw resource = %d %s", rec.Code, rec.Body)
-	}
-	pdwCSP := rec.Header().Get("Content-Security-Policy")
-	for _, want := range []string{"sandbox allow-scripts allow-forms;", "frame-src https://pdw.example.com;", "img-src data:;"} {
-		if !strings.Contains(pdwCSP, want) {
-			t.Errorf("pdw CSP %q missing %q", pdwCSP, want)
+	// 3. Nothing of PDW's is relayed.
+	for _, uri := range []string{"ui://pdw/mutation", "ui://pdw/mutation-review", "ui://pdw/approval-token-review"} {
+		if rec := get(t, h, "/api/bots/mcp/resource?server=pdw&uri="+uri, nil); rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", uri, rec.Code)
 		}
-	}
-	if strings.Contains(pdwCSP, "allow-same-origin") || strings.Contains(pdwCSP, "javascript:") {
-		t.Errorf("pdw CSP unsafe: %q", pdwCSP)
-	}
-	// Bob (not PDWAccount) cannot read PDW resources.
-	if rec := call(t, h, http.MethodGet, "/api/bots/mcp/resource?server=pdw&uri=ui://pdw/mutation", "", nil, bobSession); rec.Code != http.StatusNotFound {
-		t.Fatalf("bob GET pdw resource = %d, want 404", rec.Code)
 	}
 
 	// 4. POST /api/bots/mcp/tools/call: intelligence allows only the review card's own reads, exactly as
@@ -409,41 +305,9 @@ func TestBotMCPResourceAndToolsCallProxy(t *testing.T) {
 		t.Fatalf("intelligence write tool = %d, want 403", rec.Code)
 	}
 
-	// 5. POST /api/bots/mcp/tools/call: pdw allows only app-visible read-only tools.
-	rec = call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"pdw","name":"mutation_review_status","arguments":{"id":"mut-1"}}`, sameOriginFetch)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"mutation_review_status"`) {
-		t.Fatalf("pdw read-only app tool = %d %s", rec.Code, rec.Body)
-	}
-	for _, blocked := range []string{"propose_mutation", "model_only_read", "unknown_tool"} {
-		rec = call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"pdw","name":"`+blocked+`","arguments":{}}`, sameOriginFetch)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("pdw blocked tool %q = %d, want 403", blocked, rec.Code)
-		}
-	}
-}
-
-// With PDW_URL and PDW_KEY set but no PDW_ACCOUNT, no account may reach the operator's PDW MCP
-// server through Bot Chat (voice memos refuse the same way), so the proxy fails closed.
-func TestBotMCPPDWProxyRequiresNamedPDWAccount(t *testing.T) {
-	t.Parallel()
-	var hits atomic.Int32
-	pdwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		http.Error(w, "should not be called", http.StatusTeapot)
-	}))
-	defer pdwSrv.Close()
-	h, _ := dbServerWithPublicURL(t, "https://intelligence.example.com", func(c *Config) {
-		c.PDWURL = pdwSrv.URL
-		c.PDWKey = "pdw-test-key"
-	})
-	if rec := get(t, h, "/api/bots/mcp/resource?server=pdw&uri=ui://pdw/mutation", nil); rec.Code != http.StatusNotFound {
-		t.Fatalf("GET pdw resource without PDW_ACCOUNT = %d, want 404", rec.Code)
-	}
-	if rec := call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"pdw","name":"mutation_review_status","arguments":{}}`, sameOriginFetch); rec.Code != http.StatusNotFound {
-		t.Fatalf("POST pdw tools/call without PDW_ACCOUNT = %d, want 404", rec.Code)
-	}
-	if n := hits.Load(); n != 0 {
-		t.Fatalf("PDW MCP server called %d times, want 0", n)
+	// 5. No tool of PDW's either.
+	if rec := call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"pdw","name":"mutation_review_status","arguments":{"request_id":"req_1"}}`, sameOriginFetch); rec.Code != http.StatusNotFound {
+		t.Errorf("a PDW tool = %d, want 404", rec.Code)
 	}
 }
 

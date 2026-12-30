@@ -270,7 +270,7 @@ describe("mcp_host", () => {
     expect(posts).toEqual([`POST /api/bots/mcp/tools/call {"server":"intelligence","name":"query","arguments":{"query":"SELECT 1"}}`]);
   });
 
-  test("external / PDW MCP App runs in opaque-origin sandbox, proxies tools/call, blocks ui/message, and confirms external links", async () => {
+  test("another MCP App runs in an opaque-origin sandbox, has its tools/call answered by the page alone, blocks ui/message, and confirms external links", async () => {
     env = installDom({ url: "https://intelligence.example.com/bots/chief" });
     const win = env.window as unknown as Window;
     const opened: string[] = [];
@@ -316,7 +316,7 @@ describe("mcp_host", () => {
     sendFromOpaque({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: { protocolVersion: "2026-01-26" } });
     expect(posted[0]?.targetOrigin).toBe("*");
 
-    // tools/call forwards to server-side proxy for card.server
+    // tools/call goes to the page that mounted it
     sendFromOpaque({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "mutation_review_status", arguments: { id: "mut-1" } } });
     await new Promise((r) => setTimeout(r, 10));
     expect(toolCalls).toEqual([{ server: "pdw", name: "mutation_review_status", args: { id: "mut-1" } }]);
@@ -352,6 +352,22 @@ describe("mcp_host", () => {
     win.dispatchEvent(new MessageEvent("message", { data: { jsonrpc: "2.0", id: 6, method: "ui/initialize" }, origin: "null", source: {} as Window }));
     win.dispatchEvent(new MessageEvent("message", { data: { jsonrpc: "2.0", id: 7, method: "ui/initialize" }, origin: "https://intelligence.example.com", source: fakeContentWindow }));
     expect(posted.length).toBe(countBefore);
+  });
+
+  test("another MCP App whose page answers no tools has them refused, and the server is not asked", async () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/chief" });
+    const win = env.window as unknown as Window;
+    let sent = 0;
+    globalThis.fetch = (async () => {
+      sent++;
+      return new Response("{}");
+    }) as unknown as typeof fetch;
+    mounted = mountMCPAppCard({ ...sampleCard, server: "pdw", resourceUri: "ui://pdw/x", appUrl: "/api/bots/mcp/resource?server=pdw&uri=ui%3A%2F%2Fpdw%2Fx" }, { window: win, document: env.window.document as unknown as Document });
+    const { posted, send } = makeFakeFrame(win, mounted.iframe);
+    send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "mutation_review_status", arguments: {} } });
+    await new Promise((r) => setTimeout(r, 1));
+    expect(posted).toEqual([{ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "tool call refused" } }]);
+    expect(sent).toBe(0);
   });
 
   test("a review card cannot send a message to the chat", async () => {

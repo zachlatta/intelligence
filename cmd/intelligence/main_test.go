@@ -483,6 +483,32 @@ func TestServerConfigReadsTheAssemblyAIKey(t *testing.T) {
 	}
 }
 
+// PDW_REVIEW_ORIGIN is PDW's exact https origin, never Intelligence's own, and needs the account that reviews
+// there. Unset, PDW's review app is off.
+func TestPDWReviewOriginSetting(t *testing.T) {
+	base := map[string]string{"DATABASE_URL": "postgres://app:p@db/app", "READONLY_DATABASE_URL": "postgres://ro:p@db/app", "PUBLIC_URL": "https://intelligence.example.com",
+		"PDW_URL": "https://pdw.example.com", "PDW_API_KEY": "test-key", "PDW_INTELLIGENCE_ACCOUNT": "owner"}
+	for raw, want := range map[string]string{"": "", " ": "", "https://pdw.example.com": "https://pdw.example.com", "https://PDW.example.com:443/": "https://pdw.example.com", "https://pdw.example.com:8443": "https://pdw.example.com:8443"} {
+		base["PDW_REVIEW_ORIGIN"] = raw
+		if c, err := serverConfig(env(base)); err != nil || c.PDWReviewOrigin != want {
+			t.Errorf("PDW_REVIEW_ORIGIN=%q: %q, %v; want %q", raw, c.PDWReviewOrigin, err, want)
+		}
+	}
+	for _, bad := range []string{"http://pdw.example.com", "http://localhost:8080", "https://pdw.example.com/mcp", "https://someone@example.com", "https://*.example.com", "pdw.example.com", "https://intelligence.example.com", "https://a.example.com https://b.example.com", "https://pdw.example.com;script-src *"} {
+		base["PDW_REVIEW_ORIGIN"] = bad
+		if c, err := serverConfig(env(base)); err == nil || !strings.Contains(err.Error(), "PDW_REVIEW_ORIGIN") {
+			t.Errorf("PDW_REVIEW_ORIGIN=%q accepted as %q: %v", bad, c.PDWReviewOrigin, err)
+		}
+	}
+	base["PDW_REVIEW_ORIGIN"] = "https://pdw.example.com"
+	delete(base, "PDW_URL")
+	delete(base, "PDW_API_KEY")
+	delete(base, "PDW_INTELLIGENCE_ACCOUNT")
+	if _, err := serverConfig(env(base)); err == nil || !strings.Contains(err.Error(), "PDW_INTELLIGENCE_ACCOUNT") {
+		t.Errorf("without the account that reviews: %v", err)
+	}
+}
+
 // OUTLINER_URL is one exact origin, written as a browser writes it, and never Intelligence's own: the
 // page frames it with allow-same-origin.
 func TestServerConfigReadsTheOutlinersAddress(t *testing.T) {

@@ -23,6 +23,7 @@ import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
+import { forgetPDWSignIn } from "../lib/pdw_session";
 import { type QuickReplies, applyEvent, emptyThread, hasNewer, hasOlder, haveOf, lastMessageId, openAt, openEnd, openPosts, quickReplies, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { dropPick, LIMITS, overLimit, pick, uploadBlob } from "./attachments";
 import { Ahead } from "./ahead";
@@ -283,6 +284,7 @@ export class Engine {
     if (!this.stale) this.keepBots();
     if (!deps.offlineSnapshot && this.accountId) {
       // Wipe any other account's cached chats immediately, then schedule the new roster write on idle.
+      this.dropPDWSignIn();
       this.cache.ensureAccount(this.accountId);
       this.cache.scheduleRoster(this.accountId, deps.boot.roster.bots);
     }
@@ -428,6 +430,11 @@ export class Engine {
   private async mine(): Promise<void> {
     if (!this.confirmed) await this.hydrating;
     if (!this.confirmed) throw new NetworkError(); // it waits, and goes out once that is known
+  }
+
+  /** dropPDWSignIn forgets a sign-in to PDW when this account does not review PDW's requests here. */
+  private dropPDWSignIn(): void {
+    if (!this.boot.pdwReview) forgetPDWSignIn();
   }
 
   /** vanish takes all that is shown off the page, which is about to go: it is not this reader's to see. */
@@ -1010,11 +1017,13 @@ export class Engine {
       if (next.account && this.accountId && next.account !== this.accountId) {
         // another account signed in on this device: what is saved, and shown, is not theirs
         this.vanish();
+        forgetPDWSignIn();
         await clearOfflineData();
         await fromServer();
         return;
       }
-      this.boot = { ...this.boot, version: next.version, account: next.account, presets: next.presets, dictation: next.dictation, pingMs: next.pingMs, outliner: next.outliner };
+      this.boot = { ...this.boot, version: next.version, account: next.account, presets: next.presets, dictation: next.dictation, pingMs: next.pingMs, outliner: next.outliner, pdwReview: next.pdwReview };
+      this.dropPDWSignIn();
       if (this.stale && complete) {
         this.stale = false;
         this.bots = new Set(next.roster.bots.map((b) => b.id));

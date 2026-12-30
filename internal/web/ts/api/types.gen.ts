@@ -809,6 +809,7 @@ export interface BotsNextBoot {
   dictation: string;
   pingMs: number;
   outliner?: string;
+  pdwReview?: string;
 }
 
 export interface BotStreamState {

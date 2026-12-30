@@ -280,6 +280,7 @@ function Questions({ list }: { list: readonly CommsMessage[] }): ReactNode {
         <div key={m.id} data-question={m.id} className="min-w-0">
           <p className="flex items-center gap-2"><span className="truncate font-semibold">{m.sender === "bot" ? (botBySlug(roster, m.bot)?.name ?? m.bot) : "Channels"}</span><Time at={m.createdAt} className="shrink-0 text-xs text-muted" /></p>
           <TopicText html={m.html} names={[...m.mentions, ...m.silent, "owner"]} mine={false} />
+          <Cards cards={m.cards} saved={false} />
         </div>
       ))}
     </section>

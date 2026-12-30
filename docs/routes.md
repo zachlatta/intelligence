@@ -380,7 +380,10 @@ origin (another site's request is refused with 403), and those with a body must 
 - `GET /dictation.js`: the dictation engine shared by the new agent and workspace forms, the new
   and edit schedule forms, the new task box, the workflow run dialog, the reply to a waiting run
   and workflow proposal questions. Each uses the small row; `large: true` gives a composer-wide
-  action bar instead.
+  action bar instead. It loads `GET /dictation_tap.js`, its AudioWorklet, as a file of its own, since the
+  pages' strict policy (`docs/bots.md`, PDW's review app) runs no script from a `blob:`.
+- `GET /app-signin/pdw`: where PDW's sign-in returns to, with its script `GET /pdw_signin.js`
+  (`docs/bots.md`, PDW's review app); 404 while `PDW_REVIEW_ORIGIN` is unset.
 - `POST /api/attachments` with `{"name", "data"}` (base64 file bytes, up to 4 MiB): stores one file
   in `attachments` and answers 201 with `{"id", "reference"}` (see Attachments, above).
 - `GET /attachments.js`: the file and image picker shared by the chat box, the new agent and

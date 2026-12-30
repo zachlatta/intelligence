@@ -1,14 +1,10 @@
 package web
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"embed"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -16,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -45,30 +40,14 @@ type botStreamMessageCards struct {
 	Cards     []botStreamCard `json:"cards"`
 }
 
-const (
-	pdwMCPTimeout      = 10 * time.Second
-	maxPDWMCPBodyBytes = 2 << 20
-)
-
-// pdwConfiguredFor reports whether acct may reach the operator's PDW MCP server: PDW_URL,
-// PDW_KEY and PDW_ACCOUNT are all set and acct is PDW_ACCOUNT (as for voice memos). It fails
-// closed, so an unset PDW_ACCOUNT never shares the operator's PDW key with every account.
-func (a *app) pdwConfiguredFor(acct accounts.Account) bool {
-	if strings.TrimSpace(a.cfg.PDWURL) == "" || strings.TrimSpace(a.cfg.PDWKey) == "" || a.cfg.PDWAccount == "" {
-		return false
-	}
-	return acct.Username == a.cfg.PDWAccount
-}
-
 // botMCPResourceCSP builds the strict Content-Security-Policy for GET /api/bots/mcp/resource.
 // First-party ui://intelligence/review frames only Intelligence's own embedOrigin (PUBLIC_URL).
-// External / PDW MCP Apps always run in an opaque-origin sandbox (no allow-same-origin), with
-// frame-src restricted to validated origins declared in the resource's _meta.ui.csp.frameDomains.
-// It frames none of the own origins or hosts, of whatever card.
-func botMCPResourceCSP(frameDomains []string, own ...string) string {
+// PDW's review app frames only PDW's (PDW_REVIEW_ORIGIN). Both run in an opaque-origin sandbox (no
+// allow-same-origin).
+func botMCPResourceCSP(frameDomains []string) string {
 	var validFrames []string
 	for _, raw := range frameDomains {
-		if o := validFrameOrigin(raw, own...); o != "" && !slices.Contains(validFrames, o) {
+		if o := validFrameOrigin(raw); o != "" && !slices.Contains(validFrames, o) {
 			validFrames = append(validFrames, o)
 		}
 	}
@@ -83,9 +62,8 @@ func botMCPResourceCSP(frameDomains []string, own ...string) string {
 }
 
 // validFrameOrigin returns raw's origin, written one way, when a card may frame it: https, or http on
-// this machine, and one exact host. A wildcard, a host a browser would read as another, and any of
-// own (origins or hosts of this server) are refused.
-func validFrameOrigin(raw string, own ...string) string {
+// this machine, and one exact host. A wildcard and a host a browser would read as another are refused.
+func validFrameOrigin(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.User != nil || u.Scheme != "https" && u.Scheme != "http" {
 		return ""
@@ -93,16 +71,6 @@ func validFrameOrigin(raw string, own ...string) string {
 	host, port, ok := frameHost(u.Host)
 	if !ok || u.Scheme == "http" && host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
 		return ""
-	}
-	for _, o := range own {
-		for one := range strings.SplitSeq(o, ",") { // X-Forwarded-Host may list several
-			if _, after, found := strings.Cut(one, "://"); found {
-				one = after
-			}
-			if h, p, ok := frameHost(strings.TrimSpace(one)); ok && h == host && p == port {
-				return ""
-			}
-		}
 	}
 	if port != "" {
 		host += ":" + port
@@ -209,22 +177,11 @@ func (a *app) botMCPResource(v viewer) http.HandlerFunc {
 			return
 
 		case bot.MCPServerPDW:
-			if !a.pdwConfiguredFor(v.acct) {
-				http.NotFound(w, r)
+			if origin := a.pdwReviewFor(v.acct); origin != "" && uri == pdwReviewAppURI {
+				servePDWAppFrame(w, origin)
 				return
 			}
-			htmlDoc, frameDomains, err := a.readPDWMCPResource(r.Context(), uri)
-			if errors.Is(err, errMCPResourceNotFound) {
-				http.NotFound(w, r)
-				return
-			}
-			if err != nil {
-				http.Error(w, "could not read MCP app resource", http.StatusBadGateway)
-				return
-			}
-			w.Header().Set("Content-Security-Policy", botMCPResourceCSP(frameDomains, embedOrigin(a.cfg), r.Host, r.Header.Get("X-Forwarded-Host")))
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write([]byte(htmlDoc))
+			http.NotFound(w, r)
 			return
 
 		default:
@@ -233,117 +190,8 @@ func (a *app) botMCPResource(v viewer) http.HandlerFunc {
 	}
 }
 
-var errMCPResourceNotFound = errors.New("mcp resource not found")
-
-// callPDWMCP sends one JSON-RPC 2.0 request to PDW's standard Streamable HTTP MCP endpoint
-// (<PDWURL>/mcp), accepting either application/json or text/event-stream responses.
-func (a *app) callPDWMCP(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	ctx, cancel := context.WithTimeout(ctx, pdwMCPTimeout)
-	defer cancel()
-	payload, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  method,
-		"params":  params,
-	})
-	if err != nil {
-		return nil, err
-	}
-	endpoint := strings.TrimRight(strings.TrimSpace(a.cfg.PDWURL), "/") + "/mcp"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+a.cfg.PDWKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("MCP-Protocol-Version", mcpVersion)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPDWMCPBodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, errMCPResourceNotFound
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("pdw mcp %s: status %d", method, resp.StatusCode)
-	}
-	rawJSON := body
-	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		sc := bufio.NewScanner(bytes.NewReader(body))
-		sc.Buffer(make([]byte, 64<<10), maxPDWMCPBodyBytes)
-		var last []byte
-		for sc.Scan() {
-			if data, ok := strings.CutPrefix(sc.Text(), "data: "); ok {
-				trimmed := strings.TrimSpace(data)
-				if strings.HasPrefix(trimmed, "{") {
-					last = []byte(trimmed)
-				}
-			}
-		}
-		if len(last) > 0 {
-			rawJSON = last
-		}
-	}
-	var rpc struct {
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(rawJSON, &rpc); err != nil {
-		return nil, err
-	}
-	if rpc.Error != nil {
-		if rpc.Error.Code == mcpResourceNotFound {
-			return nil, errMCPResourceNotFound
-		}
-		return nil, fmt.Errorf("pdw mcp %s: %d %s", method, rpc.Error.Code, rpc.Error.Message)
-	}
-	return rpc.Result, nil
-}
-
-func (a *app) readPDWMCPResource(ctx context.Context, uri string) (htmlDoc string, frameDomains []string, err error) {
-	raw, err := a.callPDWMCP(ctx, "resources/read", map[string]string{"uri": uri})
-	if err != nil {
-		return "", nil, err
-	}
-	var res struct {
-		Contents []struct {
-			URI      string `json:"uri"`
-			MimeType string `json:"mimeType"`
-			Text     string `json:"text"`
-			Meta     struct {
-				UI struct {
-					CSP struct {
-						FrameDomains []string `json:"frameDomains"`
-					} `json:"csp"`
-				} `json:"ui"`
-			} `json:"_meta"`
-		} `json:"contents"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return "", nil, err
-	}
-	if len(res.Contents) == 0 || strings.TrimSpace(res.Contents[0].Text) == "" {
-		return "", nil, errMCPResourceNotFound
-	}
-	c := res.Contents[0]
-	if c.MimeType != "" && !strings.HasPrefix(strings.ToLower(c.MimeType), "text/html") {
-		return "", nil, errMCPResourceNotFound
-	}
-	return c.Text, c.Meta.UI.CSP.FrameDomains, nil
-}
-
-// botMCPToolsCallRequest is POST /api/bots/mcp/tools/call: standard MCP Apps Host tools/call
-// proxy for app-visible read-only tools.
+// botMCPToolsCallRequest is POST /api/bots/mcp/tools/call: the tools/call of a card's app,
+// which is only the review card's own reads.
 type botMCPToolsCallRequest struct {
 	Server    string          `json:"server"`
 	Name      string          `json:"name"`
@@ -407,75 +255,10 @@ func (a *app) botMCPToolsCall(v viewer) http.HandlerFunc {
 			})
 			return
 
-		case bot.MCPServerPDW:
-			if !a.pdwConfiguredFor(v.acct) {
-				http.Error(w, "pdw mcp server is not configured", http.StatusNotFound)
-				return
-			}
-			allowed, err := a.isPDWAppVisibleReadTool(r.Context(), name)
-			if err != nil {
-				http.Error(w, "could not verify pdw tool", http.StatusBadGateway)
-				return
-			}
-			if !allowed {
-				http.Error(w, "tool is not an app-visible read-only tool", http.StatusForbidden)
-				return
-			}
-			var argsObj any = map[string]any{}
-			if len(req.Arguments) > 0 {
-				if err := json.Unmarshal(req.Arguments, &argsObj); err != nil {
-					http.Error(w, "invalid arguments", http.StatusBadRequest)
-					return
-				}
-			}
-			res, err := a.callPDWMCP(r.Context(), "tools/call", map[string]any{
-				"name":      name,
-				"arguments": argsObj,
-			})
-			if err != nil {
-				writeJSON(w, map[string]any{
-					"isError": true,
-					"content": []any{map[string]any{"type": "text", "text": err.Error()}},
-				})
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(res)
-			return
-
 		default:
 			http.Error(w, "unknown mcp server", http.StatusNotFound)
 		}
 	}
-}
-
-func (a *app) isPDWAppVisibleReadTool(ctx context.Context, name string) (bool, error) {
-	raw, err := a.callPDWMCP(ctx, "tools/list", map[string]any{})
-	if err != nil {
-		return false, err
-	}
-	var list struct {
-		Tools []struct {
-			Name        string `json:"name"`
-			Annotations struct {
-				ReadOnlyHint bool `json:"readOnlyHint"`
-			} `json:"annotations"`
-			Meta struct {
-				UI struct {
-					Visibility []string `json:"visibility"`
-				} `json:"ui"`
-			} `json:"_meta"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal(raw, &list); err != nil {
-		return false, err
-	}
-	for _, t := range list.Tools {
-		if t.Name == name {
-			return t.Annotations.ReadOnlyHint && slices.Contains(t.Meta.UI.Visibility, "app"), nil
-		}
-	}
-	return false, nil
 }
 
 // hydrateBotMessageCards reads bot_mcp_app_invocations for msgIDs through the signed-in owner's
@@ -520,6 +303,12 @@ func (a *app) hydrateBotMessageCards(ctx context.Context, r *http.Request, v vie
 			out[row.msgID] = append(out[row.msgID], card)
 		}
 	}
+	for id := range out {
+		out[id] = oneCardPerPDWRequest(out[id])
+	}
+	if err := a.addPDWLinks(ctx, v, msgIDs, out); err != nil {
+		return nil, nil, err
+	}
 	return out, failed, nil
 }
 
@@ -553,15 +342,13 @@ func (a *app) hydrateOneMCPApp(r *http.Request, acct accounts.Account, id, serve
 		return a.reviewResult(r, acct.ID, c, kind, targetID, sc)
 
 	case bot.MCPServerPDW:
-		if !a.pdwConfiguredFor(acct) {
+		var result struct {
+			RequestID string `json:"request_id"`
+		}
+		if a.pdwReviewFor(acct) == "" || uri != pdwReviewAppURI || json.Unmarshal(toolResult, &result) != nil || !pdwRequestID.MatchString(result.RequestID) {
 			return botStreamCard{}, false, nil
 		}
-		if len(toolResult) > 0 && json.Valid(toolResult) {
-			c.StructuredContent = bot.StripEmbedURLs(toolResult)
-		} else {
-			c.StructuredContent = json.RawMessage(`{}`)
-		}
-		return c, true, nil
+		return pdwCard(id, result.RequestID), true, nil
 
 	case bot.MCPServerOutliner:
 		path := bot.OutlinerCardPath(toolResult)

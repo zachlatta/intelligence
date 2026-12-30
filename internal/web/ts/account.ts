@@ -2,6 +2,7 @@
 
 import { wireClientGatewayTokens } from "./lib/gatewaytokens";
 import { clearOfflineData } from "./lib/offline_clear";
+import { forgetPDWSignIn } from "./lib/pdw_session";
 import { wireHostArchiveButtons } from "./lib/hostarchive";
 import { wireHostRemoveButtons } from "./lib/hostremove";
 import { wireSQLTokens } from "./lib/sqltokens";
@@ -207,6 +208,7 @@ if (mcpCreate && mcpSecret && mcpValue && mcpOut && mcpTokens && mcpUrl) {
   document.getElementById("sign-out")?.addEventListener("click", () => {
     void send("DELETE", "/api/session", null, null, async () => {
       await clearOfflineData();
+      forgetPDWSignIn();
       location.href = "/login";
     });
   });

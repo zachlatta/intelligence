@@ -13,6 +13,7 @@ import { patchHTML } from "./html";
 import { cardURL, holdsRequest, needKey, requestAlone, steadyOrder, withGroupResults, type Need } from "./needs";
 import { PostRequest } from "./needsyou";
 import { isOutlinerCard, OutlinerCard } from "./outliner_card";
+import { isPDWCard, PDWCard } from "./pdw_card";
 import { sharedPictures } from "./pictures";
 import { parseRoute } from "./router";
 import { EditWaiting, WaitingControls } from "./waiting";
@@ -139,6 +140,8 @@ const isReview = (c: BotStreamCard): boolean => c.server === "intelligence" && c
 /** Cards are the cards of a message. The app of a review card that the message no longer has stays in its place, to say
  *  so, or to hold what the reader changed in it. */
 export function Cards({ cards, saved, results }: { cards: BotStreamCard[]; saved: boolean; results?: BotGroupResult[] }): ReactNode {
+  const pdw = useEngine().boot.pdwReview;
+  useApp((s) => s.bootRev); // the page may be older than this script, and learn the address later
   const before = useRef<BotStreamCard[]>([]);
   const has = new Set(cards.map((c) => c.id));
   const gone = new Set(saved ? [] : before.current.filter((c) => isReview(c) && !has.has(c.id)));
@@ -146,7 +149,7 @@ export function Cards({ cards, saved, results }: { cards: BotStreamCard[]; saved
   useLayoutEffect(() => {
     if (!saved) before.current = list;
   });
-  return withGroupResults(list, results).map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} gone={gone.has(c)} saved={saved} />));
+  return withGroupResults(list, results).map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : isPDWCard(c) ? pdw && <PDWCard key={c.id} card={c} origin={pdw} /> : <McpApp key={c.id} card={c} gone={gone.has(c)} saved={saved} />));
 }
 
 /** CopyMessage copies the whole message as it was written, also what is folded in it, and turns into a tick. */

@@ -40,7 +40,8 @@ var dictationKeyterms = []string{
 
 const (
 	assemblyAITokenURL = "https://token.assemblyai.com/v1/token"
-	assemblyAIStream   = "wss://streaming.assemblyai.com/v3/ws"
+	assemblyAIOrigin   = "wss://streaming.assemblyai.com"
+	assemblyAIStream   = assemblyAIOrigin + "/v3/ws"
 	dictationTokenPath = "/api/dictation/token"
 	// the token must be used to open a stream within this, and the stream lasts at most maxDictation
 	dictationTokenTTL = 60

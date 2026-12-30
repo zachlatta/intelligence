@@ -5,6 +5,7 @@ import { mountDevboxWork } from "./hosts/devbox_work";
 import { mountDevboxes } from "./hosts/devboxes";
 import { mountTree, refreshTree } from "./hosts/tree";
 import { clearOfflineData } from "./lib/offline_clear";
+import { forgetPDWSignIn } from "./lib/pdw_session";
 
 const devboxes = document.getElementById("devboxes");
 if (devboxes) {
@@ -26,6 +27,7 @@ if (devboxes) {
 document.getElementById("sign-out")?.addEventListener("click", async () => {
   await fetch("/api/session", { method: "DELETE" });
   await clearOfflineData();
+  forgetPDWSignIn();
   location.href = "/login";
 });
 

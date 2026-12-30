@@ -119,7 +119,7 @@ func (a *app) viewerOf(r *http.Request) (viewer, error) {
 
 // framedHere lets only this site's own pages frame w's. A page that sets its own values after it keeps them.
 func framedHere(w http.ResponseWriter) {
-	w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
+	setFrameAncestors(w, "'self'")
 	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 }
 

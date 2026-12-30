@@ -52,6 +52,10 @@ describe("quick replies", () => {
   test("never stand beside an approval", () => {
     const post = (over: Partial<BotStreamPost>): BotStreamPost => ({ id: "p", reason: "decision", status: "posted", title: "When?", about: [], ...over }) as BotStreamPost;
     expect(offered(thread([asks(2, { cards: [{ id: "c" } as BotStreamCard] })]))).toEqual([]);
+    const linked = { id: "pdw-2-req_1" } as BotStreamCard; // only shown beside the message, for a link in it
+    expect(offered(thread([asks(2, { cards: [linked] })]))).toHaveLength(2);
+    expect(offered(thread([asks(2, { cards: [linked] }), msg(3, { role: "system", originClass: "system" })]))).toHaveLength(2); // and a line of the server's after it
+    expect(offered(thread([asks(2, { cards: [linked, { id: "c" } as BotStreamCard] })]))).toEqual([]);
     expect(offered(thread([asks(2, { post: post({ request: { kind: "proposal", id: "x" } }) })]))).toEqual([]);
     expect(offered(thread([asks(2, { post: post({}) })]))).toHaveLength(2);
     expect(offered(thread([asks(2, { post: post({}) })], { bot: state({ posts: [post({ status: "dismissed" })] }) }))).toEqual([]); // as it is now

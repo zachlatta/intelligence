@@ -23,6 +23,9 @@ var layoutHTML string
 //go:embed dictation.js
 var dictationJS []byte
 
+//go:embed dictation_tap.js
+var dictationTapJS []byte
+
 // submitKeysJS is the ⌘/Ctrl Enter handler every page loads with its stylesheet ("css").
 //
 //go:embed dist/submitkeys.js
@@ -49,6 +52,7 @@ var modelGroupsHTML string
 var (
 	stylesheet        = asset("ui.css", "text/css; charset=utf-8", uiCSS)
 	dictationScript   = asset("dictation.js", "text/javascript; charset=utf-8", dictationJS)
+	dictationTap      = asset("dictation_tap.js", "text/javascript; charset=utf-8", dictationTapJS)
 	submitKeysScript  = asset("submitkeys.js", "text/javascript; charset=utf-8", submitKeysJS)
 	navScript         = asset("nav.js", "text/javascript; charset=utf-8", navJS)
 	attachmentsScript = asset("attachments.js", "text/javascript; charset=utf-8", attachmentsJS)

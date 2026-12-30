@@ -462,7 +462,6 @@ func TestPanelActionsAreBounded(t *testing.T) {
 
 func TestValidFrameOrigin(t *testing.T) {
 	t.Parallel()
-	own := []string{"https://Intelligence.Example.com", "localhost:8080", "proxy.example.com, [2001:db8::1]:8443"}
 	for raw, want := range map[string]string{
 		"https://pdw.example.com":           "https://pdw.example.com",
 		" https://PDW.example.com:443/a?b ": "https://pdw.example.com",
@@ -472,19 +471,9 @@ func TestValidFrameOrigin(t *testing.T) {
 		"http://[::1]:9000":                 "http://[::1]:9000",
 		"https://[2001:db8:0:0::2]":         "https://[2001:db8::2]",
 
-		// this server, however it is written
-		"https://intelligence.example.com":        "",
-		"https://INTELLIGENCE.example.COM":        "",
-		"https://intelligence.example.com.":       "",
-		"https://intelligence.example.com:443":    "",
-		"https://intelligence.example.com:0443":   "",
-		"https://intelligence.example.com:":       "",
-		"https://intelligence.example.com./embed": "",
-		"http://localhost:8080":                   "",
-		"https://LOCALHOST.:8080":                 "",
-		"https://proxy.example.com":               "",
-		"https://[2001:db8::1]:8443":              "",
-		"https://[2001:0DB8:0:0:0:0:0:1]:8443":    "",
+		"https://pdw.example.com:0443":         "https://pdw.example.com",
+		"https://pdw.example.com:":             "https://pdw.example.com",
+		"https://[2001:0DB8:0:0:0:0:0:1]:8443": "https://[2001:db8::1]:8443",
 
 		// more than one host, or one a browser reads as another
 		"https://*":                     "",
@@ -504,28 +493,23 @@ func TestValidFrameOrigin(t *testing.T) {
 		"https://a b.example.com":       "",
 		"https://someone@example.com":   "",
 
-		"http://pdw.example.com":     "",
-		"javascript:alert(1)":        "",
-		"data:text/html,x":           "",
-		"https:":                     "",
-		"https://":                   "",
-		"https:///path":              "",
-		"":                           "",
-		"*":                          "",
-		"'self'":                     "",
-		"//intelligence.example.com": "",
+		"http://pdw.example.com": "",
+		"javascript:alert(1)":    "",
+		"data:text/html,x":       "",
+		"https:":                 "",
+		"https://":               "",
+		"https:///path":          "",
+		"":                       "",
+		"*":                      "",
+		"'self'":                 "",
+		"//pdw.example.com":      "",
 	} {
-		if got := validFrameOrigin(raw, own...); got != want {
+		if got := validFrameOrigin(raw); got != want {
 			t.Errorf("validFrameOrigin(%q) = %q, want %q", raw, got, want)
 		}
 	}
-	// Our own review card frames our origin, and only that.
-	if csp := botMCPResourceCSP([]string{"https://intelligence.example.com"}); !strings.Contains(csp, "; frame-src https://intelligence.example.com; frame-ancestors 'self'") {
-		t.Errorf("the review card's policy: %s", csp)
-	}
-	csp := botMCPResourceCSP([]string{"https://intelligence.example.com", "https://*.example.com", "https://pdw.example.com"}, own...)
-	if !strings.Contains(csp, "; frame-src https://pdw.example.com; ") {
-		t.Errorf("another card's policy: %s", csp)
+	if csp := botMCPResourceCSP([]string{"https://*.example.com", "https://pdw.example.com"}); !strings.Contains(csp, "; frame-src https://pdw.example.com; frame-ancestors 'self'") {
+		t.Errorf("a card's policy: %s", csp)
 	}
 }
 

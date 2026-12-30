@@ -74,8 +74,6 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
     bar.style.setProperty('--level', level.toFixed(3));
   }
   const stopTicker = () => { clearInterval(ticker); ticker = 0; };
-  const tap = 'class Tap extends AudioWorkletProcessor { process(inputs) { const c = inputs[0] && inputs[0][0];' +
-    ' if (c) this.port.postMessage(c.slice(0)); return true; } } registerProcessor("tap", Tap);';
   let session = null;
 
   const words = s => {
@@ -179,9 +177,7 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
       const ctx = s.ctx = new AudioCtx();
       if (ctx.state === 'suspended') await ctx.resume();
       if (!ctx.audioWorklet) throw new Error('this browser does not support AudioWorklet microphone streaming');
-      const mod = URL.createObjectURL(new Blob([tap], { type: 'application/javascript' }));
-      await ctx.audioWorklet.addModule(mod);
-      URL.revokeObjectURL(mod);
+      await ctx.audioWorklet.addModule('/dictation_tap.js'); // a file: the pages' policy runs no script from a blob:
       if (session !== s) return release(s);
       // 16-bit PCM in 50ms chunks, queued until the stream opens so nothing said early is lost
       const per = Math.round(ctx.sampleRate / 20);

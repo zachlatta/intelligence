@@ -7,6 +7,8 @@ interface Window {
   dictation?: (options: any) => any;
   /** Injected by the Android WebView (WebViewConfigurator.kt) for tactile cues on the same origin. */
   IntelligenceHaptics?: { postMessage: (cue: string) => void };
+  /** Injected by the Android WebView: keeps the sign-in page of the origin it is sent in the app, and says it back. */
+  IntelligenceSignIn?: { postMessage: (origin: string) => void; onmessage: ((e: MessageEvent) => void) | null };
   /** Set by model-groups.js. */
   modelGroups?: { groups: () => any; open: (...args: any[]) => any };
   /** Safari before 14.1 names AudioContext this way; dictation.js falls back to it. */
@@ -47,3 +49,9 @@ declare var imageAttachments:
  * test a parsed Date with isNaN(d). The standard library types the argument as number only.
  */
 declare function isNaN(date: Date): boolean;
+
+/** What an AudioWorklet's own global scope has (dictation_tap.js). */
+declare class AudioWorkletProcessor {
+  readonly port: MessagePort;
+}
+declare function registerProcessor(name: string, processor: new () => AudioWorkletProcessor): void;

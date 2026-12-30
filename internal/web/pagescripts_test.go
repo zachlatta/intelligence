@@ -3,42 +3,56 @@ package web
 import (
 	"io/fs"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 )
 
 var (
-	scriptOpenRe    = regexp.MustCompile(`<script\b[^>]*>`)
-	inlineHandlerRe = regexp.MustCompile(`<[a-zA-Z][^>]*\son[a-z]+\s*=`)
+	scriptOpenRe    = regexp.MustCompile(`(?i)<script\b[^>]*>`)
+	inlineHandlerRe = regexp.MustCompile(`(?i)<[a-z][^<>]*\son[a-z]+\s*=|(?:href|src|action)\s*=\s*["']?\s*javascript:`)
 )
 
-// TestTemplatesHaveNoExecutableInlineScripts ensures every HTML template keeps executable code in
-// TypeScript modules bundled into internal/web/dist/ (only external src= scripts and
-// type="application/json" data islands are allowed in templates, and no inline on* handlers).
+// TestTemplatesHaveNoExecutableInlineScripts ensures every page, whether a template or written in Go, keeps
+// executable code in files of its own: only external src= scripts and type="application/json" data islands are
+// allowed, and no inline on* handlers or javascript: addresses. The strict page policy (strictPolicy) stops
+// the rest.
 func TestTemplatesHaveNoExecutableInlineScripts(t *testing.T) {
 	t.Parallel()
-	paths, err := fs.Glob(sourceFiles, "*.html")
+	seen := map[string]int{} // script tags, by the kind of file
+	err := fs.WalkDir(sourceFiles, ".", func(path string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		ext := filepath.Ext(path)
+		if e.IsDir() || ext != ".html" && ext != ".go" || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		// the documents of MCP Apps, which are served in an opaque origin with a policy of their own
+		if path == "mcpapp/review.html" || path == "pdw_review.go" {
+			return nil
+		}
+		raw, err := sourceFiles.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, tag := range scriptOpenRe.FindAllString(string(raw), -1) {
+			seen[ext]++
+			if !strings.Contains(tag, " src=") && !strings.Contains(tag, `type="application/json"`) {
+				t.Errorf("%s has executable inline script tag %q", path, tag)
+			}
+		}
+		for _, tag := range inlineHandlerRe.FindAllString(string(raw), -1) {
+			t.Errorf("%s has an inline event handler or javascript: address in %q", path, tag)
+		}
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(paths) == 0 {
-		t.Fatal("no HTML templates found")
-	}
-	for _, p := range paths {
-		raw, err := sourceFiles.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, tag := range scriptOpenRe.FindAllString(string(raw), -1) {
-			if strings.Contains(tag, "src=") || strings.Contains(tag, `type="application/json"`) {
-				continue
-			}
-			t.Errorf("%s has executable inline script tag %q", p, tag)
-		}
-		for _, tag := range inlineHandlerRe.FindAllString(string(raw), -1) {
-			t.Errorf("%s has an inline event handler in %q", p, tag)
-		}
+	if seen[".html"] == 0 || seen[".go"] == 0 {
+		t.Errorf("script tags read: %v, want some in templates and in Go", seen)
 	}
 }
 

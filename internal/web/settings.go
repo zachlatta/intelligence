@@ -152,7 +152,7 @@ func (a *app) settingsPage(v viewer) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		// No other page may frame this one and trick a click on Save.
-		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		setFrameAncestors(w, "'none'")
 		w.Header().Set("X-Frame-Options", "DENY")
 		if err := settingsTmpl.ExecuteTemplate(w, "settings", data); err != nil {
 			log.Printf("settings page: %v", err)

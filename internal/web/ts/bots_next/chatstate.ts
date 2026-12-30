@@ -3,6 +3,7 @@
 // run turns in several threads at once, so nothing here assumes the bot has one. No DOM.
 
 import type {
+  BotStreamCard,
   BotSSEEventMap,
   BotStreamActivity,
   BotStreamGoal,
@@ -502,15 +503,18 @@ export interface QuickReplies {
   choices: string[];
 }
 
+/** isLinkCard is whether a card was made by a link in the message (pdwLinkCard, internal/web/pdw_review.go), not by the bot's turn. */
+const isLinkCard = (c: BotStreamCard): boolean => c.id.startsWith("pdw-");
+
 /**
  * quickReplies are the answers to show as buttons: of the bot's newest message to the reader, while nothing came after it (but
- * the server's own lines, which answer nothing) and nothing is on its way there. A message with a card, or that is about a request, never
- * has any: those are settled by their own buttons.
+ * the server's own lines, which answer nothing) and nothing is on its way there. A message with a card of its own, or that is about a
+ * request, never has any: those are settled by their own buttons.
  */
 export function quickReplies(t: ThreadState | undefined, outbox: readonly OutMessage[]): QuickReplies | null {
   if (!t?.ready || t.windowed) return null;
   const last = t.messages.findLast((m) => !m.ack && !m.betweenBots && m.role !== "system");
-  if (!last?.choices?.length || last.role !== "bot" || last.cards?.length) return null;
+  if (!last?.choices?.length || last.role !== "bot" || last.cards?.some((c) => !isLinkCard(c))) return null;
   if (outbox.some((o) => o.threadId === last.threadId)) return null;
   const post = last.post && ((t.bot?.posts ?? []).find((p) => p.id === last.post?.id) ?? last.post);
   if (post && (post.request || post.status !== "posted")) return null;

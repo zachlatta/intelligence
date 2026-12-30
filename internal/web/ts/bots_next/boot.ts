@@ -3,8 +3,8 @@
 
 import type { BotRosterRow, BotsNextBoot, BotsNextPreset, NeedsYou, NeedsYouRow } from "../api/types.gen";
 
-// Every field has its default here, or this does not compile; but outliner, which is not there when there is none.
-const BOOT: Required<Omit<BotsNextBoot, "outliner">> = {
+// Every field has its default here, or this does not compile; but outliner and pdwReview, which are not there when there is none.
+const BOOT: Required<Omit<BotsNextBoot, "outliner" | "pdwReview">> = {
   version: "", account: "", roster: { bots: [] }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 30_000,
 };
 const NEEDS: Required<Omit<NeedsYou, "groupResults">> = BOOT.needs;
@@ -54,6 +54,7 @@ export function completeBoot(raw: unknown): { boot: BotsNextBoot; complete: bool
       needs: { ...needs, items: whole(needs.items, NEED) },
       presets: whole(boot.presets, PRESET),
       outliner: typeof boot.outliner === "string" ? boot.outliner : undefined,
+      pdwReview: typeof boot.pdwReview === "string" ? boot.pdwReview : undefined,
     },
     complete,
   };

@@ -8,9 +8,9 @@
 //   sandbox="allow-scripts allow-forms". Its `query` tools/call goes to POST
 //   /api/bots/mcp/tools/call too, which runs only the card's own fixed reads (ts/mcp_reads).
 // - No MCP App posts to the chat: ui/message is refused.
-// - External / PDW MCP Apps run in an opaque-origin sandbox (sandbox="allow-scripts allow-forms",
-//   no allow-same-origin) and proxy tools/call through POST /api/bots/mcp/tools/call, which
-//   enforces server-side app-visible read-only tool allowlisting.
+// - Any other MCP App (PDW's review app: bots_next/pdw_card.tsx) runs in an opaque-origin sandbox
+//   (sandbox="allow-scripts allow-forms", no allow-same-origin) and calls only what the page that
+//   mounts it answers itself (callServerTool): this site's server relays nothing for it.
 // - `ui/open-link` only opens `/` paths that resolve to this same origin and `https:` (or same-origin
 //   `http:`) URLs; other schemes and any ASCII control character are refused.
 // - The Outliner's proposal card is not an MCP App and shares none of the above but the link check:
@@ -115,6 +115,8 @@ export function currentHostTheme(doc: Document = document, win: Window = window)
 
 export interface MCPAppHostOptions {
   callServerTool?: (server: string, name: string, args: Obj) => Promise<Obj>;
+  /** For an app this page reads itself: its HTML, given to the empty frame at appUrl when that asks. */
+  appHTML?: () => Promise<string>;
   openLink?: (url: string) => void;
   confirmOpenLink?: (url: string) => boolean;
   renew?: () => void;
@@ -271,6 +273,9 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
     const params = isObj(msg.params) ? msg.params : {};
 
     switch (method) {
+      case "intelligence/frame-ready":
+        void opts.appHTML?.().then((html) => postToApp({ jsonrpc: "2.0", method: "intelligence/app-html", params: { html } }), () => {});
+        return;
       case "ui/initialize": {
         const { theme, variables } = currentHostTheme(doc, win);
         replyResult(id, {
@@ -320,7 +325,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
           if (id !== undefined) replyError(id, -32602, "unsafe url");
           return;
         }
-        // External / PDW apps cannot silently open external URLs.
+        // Other apps cannot silently open external URLs.
         if (!firstParty && !safe.startsWith("/")) {
           let isSameOrigin = false;
           try {
@@ -399,13 +404,11 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
             });
           return;
         }
-        // External / PDW MCP Apps: forward to server-side proxy which enforces app-visible
-        // read-only tool allowlisting for card.server.
-        if (!name || !card.server) {
-          if (id !== undefined) replyError(id, -32602, "tool name is required");
+        if (!name || !opts.callServerTool) {
+          if (id !== undefined) replyError(id, -32602, "tool call refused");
           return;
         }
-        void callServerTool(card.server, name, args)
+        void opts.callServerTool(card.server, name, args)
           .then((res) => {
             if (id !== undefined) replyResult(id, res);
           })

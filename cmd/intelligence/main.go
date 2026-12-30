@@ -238,6 +238,7 @@ type serverSettings struct {
 	// PDW_URL (an HTTPS origin), PDW_API_KEY (a feed:voice-memos key) and PDW_INTELLIGENCE_ACCOUNT
 	// (the username whose workflows its voice memos start) turn voice memo triggers on; unset, they are off.
 	PDWURL, PDWKey, PDWAccount string
+	PDWReviewOrigin            string // PDW_REVIEW_ORIGIN: PDW's origin, whose review app a bot's chat shows; unset: off
 	// PDW_NOTIFY_KEY (a PDW agent token, which reaches its notify tool) sends a phone notification
 	// through PDW when a host of PDW_INTELLIGENCE_ACCOUNT's stops reporting, and when it reports
 	// again; unset, the alert goes only to the notification feed, Web Push and the banner.
@@ -336,6 +337,21 @@ func outlinerOrigin(raw, publicURL string) (string, error) {
 	}
 	if o == webOrigin(publicURL) {
 		return "", errors.New("OUTLINER_URL is PUBLIC_URL: the Outliner needs an origin of its own")
+	}
+	return o, nil
+}
+
+// pdwReviewOrigin is PDW_REVIEW_ORIGIN: PDW's exact https origin, or "" for off. Never Intelligence's own.
+func pdwReviewOrigin(raw, publicURL string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	o := webOrigin(raw)
+	if !strings.HasPrefix(o, "https://") {
+		return "", fmt.Errorf("PDW_REVIEW_ORIGIN %q: want only PDW's https origin, such as https://pdw.example.com", raw)
+	}
+	if o == webOrigin(publicURL) {
+		return "", errors.New("PDW_REVIEW_ORIGIN is PUBLIC_URL: PDW needs an origin of its own")
 	}
 	return o, nil
 }
@@ -443,6 +459,12 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 		if e != nil || u.Scheme != "https" || u.Host == "" || (u.Path != "" && u.Path != "/") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || c.PDWKey == "" || c.PDWAccount == "" {
 			return c, errors.New("voice memo triggers need PDW_URL (HTTPS origin), PDW_API_KEY and PDW_INTELLIGENCE_ACCOUNT")
 		}
+	}
+	if c.PDWReviewOrigin, err = pdwReviewOrigin(getenv("PDW_REVIEW_ORIGIN"), c.PublicURL); err != nil {
+		return c, err
+	}
+	if c.PDWReviewOrigin != "" && c.PDWAccount == "" {
+		return c, errors.New("PDW_REVIEW_ORIGIN needs PDW_INTELLIGENCE_ACCOUNT (who reviews PDW's requests here)")
 	}
 	c.PDWNotifyKey = getenv("PDW_NOTIFY_KEY")
 	if c.PDWNotifyKey != "" && (c.PDWURL == "" || c.PDWAccount == "") {
@@ -840,7 +862,7 @@ func serve(ctx context.Context) error {
 	releaseConfig.Lifetime = ctx // the next server goes on with each release, as with the rest of the background work
 	handler, waitReleases := web.NewServer(web.Config{Context: answering, Lead: leads, Version: v, DB: owner, Readonly: ro, BinDir: c.BinDir,
 		AssemblyAIKey: c.AssemblyAIKey, DictationKeyterms: c.DictationKeyterms, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmbedSigningKey: []byte(c.EmbedSigningKey), EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
-		OutlinerURL: c.OutlinerURL, PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
+		OutlinerURL: c.OutlinerURL, PDWReviewOrigin: c.PDWReviewOrigin, PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 		HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
 		BrokerEndpoints:          subbroker.DefaultEndpoints(os.Getenv),
 		WorkflowContainerRuntime: c.WorkflowContainerRuntime, FixedActionsOff: c.FixedActionsOff, BotReplyWords: c.BotReplyWords, BotAskChecks: c.BotAskChecks, HostMonitoringOrder: c.HostMonitoringOrder,

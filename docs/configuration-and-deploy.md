@@ -220,6 +220,12 @@ Server:
   Empty by default: no cards. It must be on the same site as `PUBLIC_URL` (or the card's sign-in does not
   hold) but not the same origin, and the Outliner must allow `PUBLIC_URL`'s origin to frame it. The
   server does not start with another form of address. Pages already open show cards once reloaded.
+- `PDW_REVIEW_ORIGIN`: optional, not secret; PDW's origin, exactly `https://host[:port]`. It shows PDW's
+  own review app in the Bots chat of `PDW_INTELLIGENCE_ACCOUNT`, which it needs, and gives every page a strict
+  script policy (`docs/bots.md`, PDW's review app). PDW must have the other end: `PDW_REVIEW_PAGE_ORIGIN`, the
+  origin people open Intelligence at, and `PDW_REVIEW_PAGE_REDIRECT_URI`, that origin with
+  `/app-signin/pdw`. An Android app too old to keep the sign-in in its window says to update. Unset, chats
+  have only links. The server does not start with another form of address.
 - `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT`: optional, together; turn on native
   Web Push notifications for the installable PWA (Android Chrome "Add to Home screen" / "Install
   app"). Generate a fresh key pair with `intelligence vapid-keys -subject mailto:you@example.com`

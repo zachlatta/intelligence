@@ -52,8 +52,7 @@ func embedded(w http.ResponseWriter, r *http.Request) bool {
 	if r.URL.Query().Get("embed") != "1" {
 		return false
 	}
-	w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
-	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+	framedHere(w)
 	return true
 }
 

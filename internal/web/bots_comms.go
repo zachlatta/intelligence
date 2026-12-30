@@ -157,7 +157,18 @@ func (a *app) readCommsThread(ctx context.Context, r *http.Request, v viewer, to
 	}
 	cards, err := a.hydrateTopicCards(ctx, r, v, topic, turns)
 	for id, list := range cards {
-		out.Messages[last[id]].Cards = list
+		out.Messages[last[id]].Cards = oneCardPerPDWRequest(list)
+	}
+	if origin := a.pdwReviewFor(v.acct); origin != "" {
+		shown := map[int64]bool{}
+		for _, list := range [][]commsMessage{out.Messages, out.Questions} { // a question can be older than the messages shown
+			for i, m := range list {
+				if m.Sender == bot.SenderBot && !shown[m.ID] {
+					list[i].Cards = withPDWLinks(m.Cards, "t"+strconv.FormatInt(m.ID, 10), m.Body, origin)
+				}
+				shown[m.ID] = true
+			}
+		}
 	}
 	return out, err
 }

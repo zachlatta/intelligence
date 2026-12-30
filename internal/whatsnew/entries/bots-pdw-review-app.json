@@ -1,0 +1,8 @@
+{
+  "id": "bots-pdw-review-app",
+  "released": "2026-12-29",
+  "title": "Review PDW requests in Bots chat",
+  "summary": "Once it is turned on, a PDW request that a bot links to in Bots or Channels shows as PDW's own review app under the message. Sign in to PDW, then approve, edit or reject right there.",
+  "media": "bots-pdw-review-app.png",
+  "mediaAlt": "A bot's message with PDW's review app under it: an example picnic to add to a calendar, with Approve and Reject."
+}

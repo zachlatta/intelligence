@@ -50,6 +50,9 @@ type Config struct {
 	// OutlinerURL is the Outliner's origin (OUTLINER_URL): the one site whose proposal cards a bot's
 	// chat frames. "": none.
 	OutlinerURL string
+	// PDWReviewOrigin is PDW's origin (PDW_REVIEW_ORIGIN) when PDWAccount reviews PDW's requests in
+	// PDW's own app in a chat, signed in to PDW in the browser (pdw_review.go). "": off.
+	PDWReviewOrigin string
 	// HostAlerts, when set, gets one phone notification when a host of PDWAccount's stops
 	// reporting for hostwatch.After, and one when it reports again (internal/hostwatch),
 	// and one when an answer-expected run of PDWAccount's fails (workflow.Engine.Notify).
@@ -557,6 +560,8 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("/mcp", a.mcp)
 	mux.HandleFunc("/mcp/{$}", a.mcp)
 	mux.HandleFunc("GET /login", loginPage(cfg))
+	mux.HandleFunc("GET "+pdwSigninPath, pdwSignin(cfg))
+	mux.HandleFunc("GET /pdw_signin.js", pdwSigninScript)
 	mux.HandleFunc("GET /manifest.webmanifest", manifestAsset)
 	mux.HandleFunc("GET /sw.js", serviceWorkerScript)
 	mux.HandleFunc("GET /pwa.js", pwaScript)
@@ -577,6 +582,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /api/notifications/stream", a.read(a.notificationStream))
 	mux.HandleFunc("GET /ui.css", stylesheet)
 	mux.HandleFunc("GET /dictation.js", dictationScript)
+	mux.HandleFunc("GET /dictation_tap.js", dictationTap)
 	mux.HandleFunc("GET /attachments.js", attachmentsScript)
 	mux.HandleFunc("POST /api/attachments", a.write(a.uploadAttachment))
 	mux.HandleFunc("GET /submitkeys.js", submitKeysScript)
@@ -823,6 +829,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		http.Redirect(w, r, "/workflows", http.StatusFound)
 	})
 	// text responses are compressed, and every request is timed (http_requests), that included
+	strict := strictPolicy(cfg)
 	served := timed(cfg.Timing, a.waits, time.Now, compressed(mux))
 	// every response names the server's version, so a host sees on any call that it should update
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -830,6 +837,10 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		// and says that it is the app's own, a redirect and a 404 for an unknown address included: sw.js and
 		// the Android app (RestartPolicy) take a 404 or 5xx without this for a proxy's, while the server is away
 		w.Header().Set("X-Intelligence-App", "1")
+		if strict != "" {
+			w.Header().Set("X-Content-Type-Options", "nosniff") // so that only what is served as a script can be one
+			w.Header().Set("Content-Security-Policy", strict)   // of every answer, errors too; the few with a policy of their own replace it
+		}
 		// the proxy asks a few times a second: not timed, and without the database
 		if r.URL.Path == "/readyz" {
 			readyz(cfg, w)

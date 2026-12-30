@@ -308,9 +308,10 @@ type botsNextBoot struct {
 	Roster    botRoster        `json:"roster"`
 	Needs     needsYou         `json:"needs"`
 	Presets   []botsNextPreset `json:"presets"`
-	Dictation string           `json:"dictation"`          // where dictation gets its token; "" when it is off
-	PingMs    int64            `json:"pingMs"`             // how often the roster stream sends ping
-	Outliner  string           `json:"outliner,omitempty"` // the only origin whose proposal cards a chat may frame; none: no cards
+	Dictation string           `json:"dictation"`           // where dictation gets its token; "" when it is off
+	PingMs    int64            `json:"pingMs"`              // how often the roster stream sends ping
+	Outliner  string           `json:"outliner,omitempty"`  // the only origin whose proposal cards a chat may frame; none: no cards
+	PDWReview string           `json:"pdwReview,omitempty"` // PDW's origin, when this account reviews its requests in the chat (pdw_review.go)
 }
 
 // botsNextMoved is /bots-next and everything under it, where the app was before it became /bots: it
@@ -381,7 +382,7 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 			fail(err)
 			return
 		}
-		boot := botsNextBoot{Version: a.cfg.Version, Account: strconv.FormatInt(v.acct.ID, 10), Roster: roster, Needs: needs, Dictation: dictationPath(a.cfg), PingMs: defaultSSEInterval.Milliseconds(), Outliner: a.cfg.OutlinerURL}
+		boot := botsNextBoot{Version: a.cfg.Version, Account: strconv.FormatInt(v.acct.ID, 10), Roster: roster, Needs: needs, Dictation: dictationPath(a.cfg), PingMs: defaultSSEInterval.Milliseconds(), Outliner: a.cfg.OutlinerURL, PDWReview: a.pdwReviewFor(v.acct)}
 		if a.sseKeepalive > 0 {
 			boot.PingMs = a.sseKeepalive.Milliseconds()
 		}
@@ -393,7 +394,7 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 			fail(err)
 			return
 		}
-		data["Outliner"] = a.cfg.OutlinerURL
+		data["Outliner"], data["Policy"] = a.cfg.OutlinerURL, strictMetaPolicy(a.cfg)
 		data["Boot"] = template.JS(b) //nolint:gosec // json.Marshal output, inert in a type="application/json" script
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if err := botsNextTmpl.ExecuteTemplate(w, "botsnext", data); err != nil {

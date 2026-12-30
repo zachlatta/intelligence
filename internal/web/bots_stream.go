@@ -172,7 +172,7 @@ type botStreamMessage struct {
 	WaitedUntil *time.Time      `json:"waitedUntil,omitempty" tstype:"string | null"`
 	Cards       []botStreamCard `json:"cards,omitempty"`
 	// Choices are the answers that a bot's question offers (botChoices), which the chat shows as buttons while
-	// it is the last word there. Never those of a message with a card or a request, which have buttons of their own.
+	// it is the last word there. Never those of a message with a card of its own or a request, which have buttons of their own.
 	Choices   []string  `json:"choices,omitempty"`
 	CreatedAt time.Time `json:"createdAt" tstype:"string"`
 	// Rev stands for all of the above: a page that kept the message says it back (?have=), and is sent the
@@ -743,8 +743,8 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 		if of.ID != 0 { // the owner's own words, passed on
 			m.CopyOf, m.FromOwner, m.Sender, m.BetweenBots = &of, true, "", false
 		}
-		if m.BetweenBots && m.Role == "bot" && botSpeaksTo(m.Body, v.acct.Username, botOwnerName) {
-			m.BetweenBots = false
+		if m.Role == "bot" {
+			m.BetweenBots = replyBetweenBots(v, m.BetweenBots, m.Body)
 		}
 		if m.BetweenBots && m.Role == "user" {
 			m.About = botAbout(m.Body)
@@ -802,11 +802,17 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 		if cards := cardsByMsg[msgs[i].ID]; len(cards) > 0 {
 			msgs[i].Cards = cards
 		}
-		if m := &msgs[i]; m.Role == "bot" && !m.toBots && !m.Ack && len(m.Cards) == 0 && (m.Post == nil || m.Post.Request == nil && m.Post.Status == "posted") {
+		if m := &msgs[i]; m.Role == "bot" && !m.toBots && !m.Ack && !ownCards(m.Cards) && (m.Post == nil || m.Post.Request == nil && m.Post.Status == "posted") {
 			m.Choices = botChoices(m.Body)
 		}
 	}
 	return msgs, nil
+}
+
+// replyBetweenBots is whether a bot's message is talk between bots: marked is what bot_message_search says, and one
+// that speaks to the owner is theirs all the same.
+func replyBetweenBots(v viewer, marked bool, body string) bool {
+	return marked && !botSpeaksTo(body, v.acct.Username, botOwnerName)
 }
 
 // tagOrAttachment matches an HTML tag or an attachment reference in text.
