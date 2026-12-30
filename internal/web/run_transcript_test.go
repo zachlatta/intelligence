@@ -714,3 +714,111 @@ func TestOnlyStartedRunContainersAreRead(t *testing.T) {
 		t.Errorf("last looks at %v, want the run alone", last)
 	}
 }
+
+// A timeline of more entries than are kept, read by the host's own watcher: the most that is kept is stored, the
+// page and the API say that it was cut, and the container's other agents are heard as promptly as before.
+func TestRunTranscriptEntryLimitThroughTheWatcher(t *testing.T) {
+	t.Parallel()
+	const most = runner.MaxBotTranscriptEntries
+	for _, n := range []int{most, most + 1, most + 10} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			t.Parallel()
+			g := newV2Rig(t)
+			canSend(t, g.d, "host-a")
+			wf := g.workflow("Ship it", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo}))
+			run, _ := g.startedRun(wf, "Prune the trees")
+			orch := g.orchestrator(run)
+			long := make([]map[string]any, n)
+			for i := range long {
+				long[i] = said(i+1, "assistant_message", "x")
+			}
+			g.daemon.SetTimeline("long-1", "e1", long...)
+			g.daemon.SetTimeline(orch, "e1", said(1, "user_message", "One."))
+			g.daemon.SetAgents(guest(orch, "", "Orchestrator", "running"), guest("long-1", orch, "Long one", "running"))
+			watchTranscripts(t, g.w)
+			var stored int
+			for deadline := time.Now().Add(20 * time.Second); stored < most && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				stored = needsValue[int](t, g.d, "SELECT count(*) FROM transcript_entries WHERE agent_id = 'long-1'")
+			}
+			if stored != most {
+				t.Fatalf("stored %d of %d entries, want %d", stored, n, most)
+			}
+			for i := range 3 {
+				word := fmt.Sprintf("Word %d.", i)
+				g.daemon.SetTimeline(orch, "e1", said(1, "user_message", "One."), said(2, "assistant_message", word))
+				eventually(t, "the other agent's "+word, func() bool { return strings.HasSuffix(entryTexts(t, g.d, "host-a", orch), word) })
+			}
+			want, note := "", "The transcript of Long one reached the most that is kept of one agent"
+			if n > most {
+				want = "agent"
+			}
+			if got := needsValue[string](t, g.d, "SELECT transcript_limit FROM workflow_run_agents WHERE agent_id = 'long-1'"); got != want {
+				t.Errorf("of %d entries the limit is %q, want %q", n, got, want)
+			}
+			ownerExec(t, g.d, "UPDATE hosts SET last_seen = now() WHERE name = 'host-a'")
+			_, key := issueAPIKey(t, g.h, wf, "reader")
+			api := callAPI(t, g.h, http.MethodGet, "/api/workflow-api/runs/"+run+"/transcripts", key, "").Body.String()
+			if said := strings.Contains(g.page(run), note); said != (n > most) {
+				t.Errorf("of %d entries, the page's notice: %v", n, said)
+			}
+			if said := strings.Contains(api, note) && strings.Contains(api, `"limit":"agent"`); said != (n > most) {
+				t.Errorf("of %d entries, the API's notice: %v", n, said)
+			}
+		})
+	}
+}
+
+// What the server cannot store of one agent, or the daemon cannot read, is tried again later and later for that
+// agent alone.
+func TestOneAgentsFailuresHoldUpNoOther(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{http.StatusInternalServerError, http.StatusRequestEntityTooLarge, 0} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			t.Parallel()
+			var refused atomic.Int32
+			g := newV2RigWith(t, func(c *runner.HostConfig, _ string) {
+				base := c.Client.Transport
+				c.Client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(r.URL.Path, "/container/transcript") {
+						b, _ := io.ReadAll(r.Body)
+						r.Body = io.NopCloser(strings.NewReader(string(b)))
+						if strings.Contains(string(b), `"transcript":{"agentId":"bad-1"`) {
+							refused.Add(1)
+							return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+						}
+					}
+					return base.RoundTrip(r)
+				})}
+			})
+			run, _ := g.startedRun(g.workflow("Ship it", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})), "Prune the trees")
+			orch := g.orchestrator(run)
+			if status != 0 { // else the daemon has no timeline of it
+				g.daemon.SetTimeline("bad-1", "e1", said(1, "assistant_message", "x"))
+			}
+			g.daemon.SetTimeline(orch, "e1", said(1, "user_message", "One."))
+			g.daemon.SetAgents(guest(orch, "", "Orchestrator", "running"), guest("bad-1", orch, "Bad one", "running"))
+			reads := func() (n int) {
+				for _, r := range g.daemon.Requests("fetch_agent_timeline_request") {
+					if r["agentId"] == "bad-1" {
+						n++
+					}
+				}
+				return n
+			}
+			watchTranscripts(t, g.w)
+			eventually(t, "a failure", func() bool { return reads() > 0 && (status == 0 || refused.Load() > 0) })
+			for i := range 5 {
+				word := fmt.Sprintf("Word %d.", i)
+				g.daemon.SetTimeline(orch, "e1", said(1, "user_message", "One."), said(2, "assistant_message", word))
+				start := time.Now()
+				eventually(t, "the other agent's "+word, func() bool { return strings.HasSuffix(entryTexts(t, g.d, "host-a", orch), word) })
+				if took := time.Since(start); took > 1500*time.Millisecond {
+					t.Fatalf("the other agent waited %s", took)
+				}
+			}
+			if n := reads(); n > 3 {
+				t.Errorf("the failing agent was read %d times, at no distance", n)
+			}
+		})
+	}
+}

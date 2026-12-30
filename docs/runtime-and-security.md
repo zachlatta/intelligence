@@ -1850,7 +1850,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
     run's credential is revoked, so that report carries the removal's command, as the last checkpoint
     does. A container left on a lost host sends nothing more.
   - *Nothing waits for it.* Each container has its own pass, and a failure is tried again, up to 30 seconds
-    apart. No move, gate, land or removal fails for a transcript. What an agent said just before it was
+    apart: for the container when it or the server is away, for one agent alone when only its timeline fails. No move, gate, land or removal fails for a transcript. What an agent said just before it was
     archived can be missed, as reading an archived agent would start it again.
   - *Limits.* 8,192 entries and 16 MiB an agent, 64 MiB and 500 agents a run. At a limit what is
     stored stays, the other agents go on, `workflow_run_agents.transcript_limit` says whose limit it was, and the pages

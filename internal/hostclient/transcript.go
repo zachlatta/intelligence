@@ -57,6 +57,8 @@ type TranscriptSync struct {
 	// DirExists, when set, reports whether an agent's cwd exists on disk; nil skips the check.
 	DirExists func(path string) bool
 	MaxBatch  int // bytes per upload; default 4 MB
+	// MaxEntries is the most entries per upload, for a server that takes no more in one; 0: any number.
+	MaxEntries int
 	// NoPushes says that no PushStreamEvent comes (a run's container): Sync alone then has to notice a tool
 	// call that ends after later entries, so it reads again from the earliest one still running.
 	NoPushes bool
@@ -517,7 +519,7 @@ func (s *TranscriptSync) syncAgent(ctx context.Context, a Agent) error {
 	return err
 }
 
-// upload sends tl's entries in batches of at most MaxBatch bytes; with whole, the first replaces
+// upload sends tl's entries in batches of at most MaxBatch bytes and MaxEntries entries; with whole, the first replaces
 // the server's copy. read, when set, goes with the last as its WholeAt. It records the new cursor.
 func (s *TranscriptSync) upload(ctx context.Context, id string, tl paseo.Timeline, whole bool, read *time.Time) error {
 	max := s.MaxBatch
@@ -543,7 +545,7 @@ func (s *TranscriptSync) upload(ctx context.Context, id string, tl paseo.Timelin
 			edited = true
 		}
 		n := len(e.Item) + 200
-		if len(batch.Entries) > 0 && size+n > max {
+		if len(batch.Entries) > 0 && (size+n > max || s.MaxEntries > 0 && len(batch.Entries) >= s.MaxEntries) {
 			if err := flush(); err != nil {
 				return err
 			}

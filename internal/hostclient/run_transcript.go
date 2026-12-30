@@ -67,12 +67,20 @@ type runTranscript struct {
 	fails   int             // passes in a row that the container or the server failed
 	next    time.Time       // not before then
 	lastErr string
-	sendErr error // the pass's first failure to send
+	sendErr error // the pass's first failure to reach the server, or its refusal of the container
+	held    map[string]heldAgent
+}
+
+// heldAgent is an agent whose own timeline could not be read or stored: it alone waits before the next try.
+type heldAgent struct {
+	fails int
+	next  time.Time
+	now   bool // it failed in this pass
 }
 
 func newRunTranscript(ref runner.RunContainerRef, rc RunContainers, post RunTranscripts, logf func(string, ...any)) *runTranscript {
-	t := &runTranscript{ref: ref, rc: rc, post: post, logf: logf, busy: newUploads(), done: map[string]bool{}}
-	t.sync = TranscriptSync{Timeline: t.timeline, Send: t.send, NoPushes: true}
+	t := &runTranscript{ref: ref, rc: rc, post: post, logf: logf, busy: newUploads(), done: map[string]bool{}, held: map[string]heldAgent{}}
+	t.sync = TranscriptSync{Timeline: t.timeline, Send: t.send, NoPushes: true, MaxEntries: runner.MaxBotTranscriptEntries}
 	return t
 }
 
@@ -171,7 +179,10 @@ func (t *runTranscript) pass(ctx context.Context) {
 	var agents []Agent
 	for _, a := range list {
 		// An archived agent's process has gone, and reading its timeline would start it again.
-		if a.ArchivedAt.IsZero() && !t.done[a.ID] {
+		if a.ArchivedAt.IsZero() && !t.done[a.ID] && (t.last.Load() || !time.Now().Before(t.held[a.ID].next)) {
+			h := t.held[a.ID]
+			h.now = false
+			t.held[a.ID] = h
 			agents = append(agents, Agent{ID: a.ID, Status: a.Status, UpdatedAt: a.UpdatedAt})
 		}
 	}
@@ -179,12 +190,19 @@ func (t *runTranscript) pass(ctx context.Context) {
 	if err = nil; len(agents) > 0 {
 		err = t.sync.Sync(ctx, agents)
 	}
+	for _, a := range agents {
+		if !t.held[a.ID].now {
+			delete(t.held, a.ID)
+		}
+	}
 	if t.sendErr != nil {
 		t.failed(t.sendErr)
 		return
 	}
 	t.fails, t.next = 0, time.Time{}
-	t.note(err) // one agent's timeline that cannot be read holds up no other
+	if err != nil || len(t.held) == 0 { // what an agent is held for has been said, and is not over
+		t.note(err)
+	}
 }
 
 func (t *runTranscript) read(ctx context.Context) ([]paseo.Agent, error) {
@@ -206,11 +224,24 @@ func (t *runTranscript) timeline(ctx context.Context, agent string, after *paseo
 	if err != nil {
 		return paseo.Timeline{}, err
 	}
-	return c.Timeline(ctx, agent, after)
+	tl, err := c.Timeline(ctx, agent, after)
+	if err != nil {
+		t.hold(agent)
+	}
+	return tl, err
+}
+
+func retryAfter(fails int) time.Time {
+	return time.Now().Add(min(defaultRunTransPoll<<min(fails, 10), runTranscriptWait))
+}
+
+func (t *runTranscript) hold(agent string) {
+	h := t.held[agent]
+	t.held[agent] = heldAgent{fails: h.fails + 1, next: retryAfter(h.fails), now: true}
 }
 
 func (t *runTranscript) failed(err error) {
-	t.next = time.Now().Add(min(defaultRunTransPoll<<min(t.fails, 10), runTranscriptWait))
+	t.next = retryAfter(t.fails)
 	t.fails++
 	t.note(err)
 }
@@ -236,6 +267,11 @@ func (t *runTranscript) report(ctx context.Context, in runner.RunTranscript) (ru
 		ans, err = t.post.PostRunTranscript(ctx, t.ref, "", in)
 	}
 	return ans, err
+}
+
+func answered(err error) bool {
+	var refusal *runner.APIError
+	return errors.As(err, &refusal)
 }
 
 func refusedWith(err error, status int) bool {
@@ -308,6 +344,9 @@ func (t *runTranscript) send(ctx context.Context, b TranscriptBatch) error {
 	case refusedWith(err, http.StatusForbidden) || refusedWith(err, http.StatusBadRequest):
 		t.logf("run %s: the server does not take the transcript of agent %q: %v", t.ref.RunID, b.AgentID, err)
 		t.done[b.AgentID] = true
+	case answered(err) && !refusedWith(err, http.StatusUnauthorized) && !refusedWith(err, http.StatusConflict):
+		t.hold(b.AgentID) // the server is there: this batch is the trouble
+		return err
 	case err != nil:
 		if t.sendErr == nil {
 			t.sendErr = err

@@ -137,3 +137,40 @@ func TestTranscriptTriesComeFurtherApart(t *testing.T) {
 		t.Fatalf("still tries every %s", last)
 	}
 }
+
+// A batch ends at its most entries or its most bytes, whichever comes first; without MaxEntries, as for the
+// host's own agents, the bytes alone count.
+func TestUploadBatches(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		most    int   // MaxEntries
+		sizes   []int // each entry's text
+		batches []int
+	}{
+		{"exactly the most", 3, []int{1, 1, 1}, []int{3}},
+		{"one more", 3, []int{1, 1, 1, 1}, []int{3, 1}},
+		{"no most", 0, []int{1, 1, 1, 1}, []int{4}},
+		{"one over the bytes", 3, []int{5000}, []int{1}},
+		{"over the bytes between small ones", 3, []int{1, 5000, 1, 1, 1, 1}, []int{1, 1, 3, 1}},
+	} {
+		var tl paseo.Timeline
+		for i, n := range tc.sizes {
+			tl.Entries = append(tl.Entries, paseo.TimelineEntry{SeqStart: i + 1, SeqEnd: i + 1,
+				Item: json.RawMessage(`{"type":"assistant_message","text":"` + strings.Repeat("x", n) + `"}`)})
+		}
+		var got []int
+		var replaced []bool
+		s := &TranscriptSync{MaxBatch: 2000, MaxEntries: tc.most, cursors: map[string]TranscriptCursor{},
+			Send: func(_ context.Context, b TranscriptBatch) error {
+				got, replaced = append(got, len(b.Entries)), append(replaced, b.Replace)
+				return nil
+			}}
+		if err := s.upload(t.Context(), "a", tl, true, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, tc.batches) || !replaced[0] || slices.Contains(replaced[1:], true) {
+			t.Errorf("%s: batches of %v (replacing %v), want %v", tc.name, got, replaced, tc.batches)
+		}
+	}
+}
