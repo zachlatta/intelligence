@@ -1,0 +1,8 @@
+{
+  "id": "start-a-github-workflow-without-an-agent",
+  "released": "2026-12-30",
+  "title": "Bots start a GitHub workflow you listed, without an agent",
+  "summary": "A bot can now ask for one start of a GitHub workflow, such as the slow tests of a branch, as a workflow run with no agent. You say which bot may start which workflow, and with which inputs, with intelligence bot starts. The run checks that the branch is at the commit the bot named, starts the workflow once and wakes the bot with how it ended. Asking again gives the same run. You see it as a run on Workflows, with its history.",
+  "media": "start-a-github-workflow-without-an-agent.png",
+  "mediaAlt": "A finished workflow run's page on a local instance with throwaway data, titled Start the GitHub workflow test.yml of acme/app. Beside its status it says one fixed step, no agent. Its activity shows what it claimed and that test.yml ended as success, with a link to it on GitHub."
+}

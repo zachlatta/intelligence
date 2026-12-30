@@ -90,6 +90,8 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       goals and access. Name it by its id, or by its slug when only one archived bot had it. --slug gives it
       a new one, for when a live bot has its own.
   intelligence bot maintains <bot> <shared skill> on|off      whether it may edit that skill with runs action   (needs bot_edit)
+  intelligence bot starts <bot> <owner/repo> <workflow file> on|off [--inputs <name>[,<name>...]]                (needs bot_edit)
+      whether it may start that GitHub workflow with runs action, and with which inputs
   intelligence bot clears <bot> --input @<file>      an app whose failed deployment may be built again when <bot> clears it   (needs bot_edit)
       {"name": "example-app", "providerId": "<app id>", "repo": "acme/app", "branch": "main", "healthUrl": "https://example.com/healthz",
        "claim": "acme/app deploy", "watchMinutes": 30}, or {"name": "example-app", "remove": true}
@@ -264,10 +266,11 @@ approval link, and once they approve it every later turn of this bot manages run
       When another turn of yours did so, or is at work, for the same request (one turn of a bot sent both, or both come
       from one message), no run starts (exit 1) unless you say with --separate-job that this is another job.
   intelligence bot runs action --turn <id> --workflow <id> --input @<file>|-
-      One retry of a failed CI job, or one reviewed edit of a shared skill you maintain, as a run with no agent: use it
-      instead of doing either in your turn. It answers at once, checks, acts once and wakes you with what came of it.
+      One retry of a failed CI job, one start of a GitHub workflow the owner lets you start, or one reviewed edit of a
+      shared skill you maintain, as a run with no agent: use it instead of doing any of them in your turn. It answers at once, checks, acts once and wakes you with what came of it.
       The same request again is the same run. The file is one of:
         {"kind": "ci_retry", "reason": "<why>", "ci": {"repo": "acme/app", "commit": "<40 hex>", "run": <run id>, "attempt": 1, "job": <failed job id>}}
+        {"kind": "workflow_start", "reason": "<why>", "start": {"repo": "acme/app", "workflow": "test.yml", "branch": "main", "commit": "<40 hex, where the branch is>", "inputs": {"<name>": "<value>"}}}
         {"kind": "skill_edit", "reason": "<why>", "skill": {"name": "example-skill", "version": 5, "edits": [{"oldText": "<exact>", "newText": "<exact>"}]}}
         {"kind": "production_retry", "reason": "<why>", "production": {"app": "example-app", "release": "<approved release>", "commit": "<40 hex>", "deployment": "<failed deployment id>"}}
       The last builds a failed deployment once more, and only with a clearance for exactly that:
@@ -361,7 +364,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
-	if cmd == "maintains" || cmd == "clears" || cmd == "runs" && len(rest) > 0 && (rest[0] == "action" || rest[0] == "clear") {
+	if cmd == "maintains" || cmd == "clears" || cmd == "starts" || cmd == "runs" && len(rest) > 0 && (rest[0] == "action" || rest[0] == "clear") {
 		return fixedActionCLI(c, cmd, rest, inContainer, stdin, usage)
 	}
 	if cmd == "comms" || cmd == "page" {

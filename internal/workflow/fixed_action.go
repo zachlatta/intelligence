@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +22,7 @@ import (
 )
 
 // Fixed actions (docs/workflows.md#fixed-actions). A bot asks, with its agent session, for one typed
-// thing: one retry of a failed CI job, one reviewed edit of a shared skill, or one more build of a failed
+// thing: one retry of a failed CI job, one start of a GitHub workflow, one reviewed edit of a shared skill, or one more build of a failed
 // deployment that was cleared (fixed_production.go). It is a run of a workflow the
 // session may launch, on that workflow's host, but its one step is fixed: the host does it
 // (hostclient.FixedActions), and no project finder, orchestrator, builder or reviewer starts.
@@ -43,6 +45,7 @@ const (
 // fixedFollowFor is how long what came of each kind is looked up before it is given up as unknown.
 var fixedFollowFor = map[string]time.Duration{
 	hostclient.FixedCIRetry:         6 * time.Hour,
+	hostclient.FixedWorkflowStart:   6 * time.Hour,
 	hostclient.FixedSkillEdit:       15 * time.Minute,
 	hostclient.FixedProductionRetry: fixedBuildFor,
 }
@@ -54,10 +57,11 @@ type FixedActionRequest struct {
 	CI         *hostclient.CIRetry         `json:"ci,omitempty"`
 	Skill      *hostclient.SkillEdit       `json:"skill,omitempty"`
 	Production *hostclient.ProductionRetry `json:"production,omitempty"`
+	Start      *hostclient.WorkflowStart   `json:"start,omitempty"`
 }
 
 func (q FixedActionRequest) args(run, phase string) hostclient.FixedActionArgs {
-	return hostclient.FixedActionArgs{RunID: run, Kind: q.Kind, Phase: phase, CI: q.CI, Skill: q.Skill, Production: q.Production}
+	return hostclient.FixedActionArgs{RunID: run, Kind: q.Kind, Phase: phase, CI: q.CI, Skill: q.Skill, Production: q.Production, Start: q.Start}
 }
 
 // check refuses a request that is not one of a fixed kind, or that holds a secret.
@@ -99,6 +103,12 @@ func (q FixedActionRequest) dedupeKey() (string, error) {
 		b, err := json.Marshal(q.Skill.Edits)
 		sum := sha256.Sum256(b)
 		return fmt.Sprintf("%s|%s|%d|%s", q.Kind, q.Skill.Name, q.Skill.Version, hex.EncodeToString(sum[:])), err
+	case q.Start != nil: // JSON writes a map's keys in order
+		inputs, err := json.Marshal(q.Start.Inputs)
+		if len(q.Start.Inputs) == 0 {
+			inputs = nil
+		}
+		return fmt.Sprintf("%s|%s|%s|%s|%s|%s", q.Kind, strings.ToLower(q.Start.Repo), q.Start.File, q.Start.Branch, q.Start.Commit, inputs), err
 	case q.Production != nil: // the one retry of a commit's build, whichever deployment is named
 		return fmt.Sprintf("%s|%s|%s", q.Kind, q.Production.App, q.Production.Commit), nil
 	}
@@ -111,6 +121,8 @@ func (q FixedActionRequest) claim() string {
 		return fmt.Sprintf("https://github.com/%s/actions/runs/%d", strings.ToLower(q.CI.Repo), q.CI.Run)
 	case q.Skill != nil:
 		return "shared skill " + q.Skill.Name
+	case q.Start != nil:
+		return fmt.Sprintf("GitHub workflow %s of %s at %s", q.Start.File, strings.ToLower(q.Start.Repo), q.Start.Commit)
 	}
 	return ""
 }
@@ -121,6 +133,8 @@ func (q FixedActionRequest) title() string {
 		return "Retry one failed CI job of " + q.CI.Repo
 	case q.Skill != nil:
 		return "Edit the shared skill " + q.Skill.Name
+	case q.Start != nil:
+		return "Start the GitHub workflow " + q.Start.File + " of " + q.Start.Repo
 	case q.Production != nil:
 		return "Build one failed deployment of " + q.Production.App + " again"
 	}
@@ -144,6 +158,12 @@ func (q FixedActionRequest) input() string {
 			}
 			fmt.Fprintf(&b, "\nEdit %d, of the %s. Before:\n\n%s\n\nAfter:\n\n%s\n", i+1, field, e.OldText, e.NewText)
 		}
+	case q.Start != nil:
+		fmt.Fprintf(&b, "- Branch: %s\n- Commit it must be at: %s\n", q.Start.Branch, q.Start.Commit)
+		for _, name := range slices.Sorted(maps.Keys(q.Start.Inputs)) {
+			fmt.Fprintf(&b, "- Input %s: %s\n", name, q.Start.Inputs[name])
+		}
+		b.WriteString("\nGitHub starts that workflow once, and nothing else.\n")
 	case q.Production != nil:
 		fmt.Fprintf(&b, "- Release: %s\n- Commit: %s\n- Failed deployment: %s\n\nOne build, with a recorded clearance, then the watch. Nothing is pushed, no check is skipped and there is no other retry.\n",
 			q.Production.Release, q.Production.Commit, q.Production.Deployment)
@@ -187,6 +207,11 @@ func (e *Engine) fixedActionAuthority(ctx context.Context, tx pgx.Tx, t AgentTok
 		return fixedRepoAuthority(ctx, tx, t, d, "github.com/"+strings.ToLower(q.CI.Repo))
 	case q.Skill != nil:
 		return fixedSkillAuthority(ctx, tx, t, q.Skill.Name)
+	case q.Start != nil:
+		if err := fixedRepoAuthority(ctx, tx, t, d, "github.com/"+strings.ToLower(q.Start.Repo)); err != nil {
+			return err
+		}
+		return fixedStartAuthority(ctx, tx, t, *q.Start)
 	case q.Production != nil:
 		return fixedProductionAuthority(ctx, tx, t, d, *q.Production, e.Now())
 	}
@@ -257,6 +282,29 @@ func fixedSkillAuthority(ctx context.Context, tx pgx.Tx, t AgentToken, skill str
 		return forbidden("this bot does not maintain the shared skill %s: send the edit to %s", skill, strings.Join(others, " or "))
 	}
 	return forbidden("no bot is recorded as maintaining the shared skill %s: the owner says who does (intelligence bot maintains), or launch an ordinary run", skill)
+}
+
+// fixedStartAuthority: the owner lets t's bot start that workflow, with those inputs.
+func fixedStartAuthority(ctx context.Context, tx pgx.Tx, t AgentToken, s hostclient.WorkflowStart) error {
+	var inputs []string
+	err := tx.QueryRow(ctx, `SELECT inputs FROM startable_workflows WHERE account_id = $1 AND repo = lower($2) AND file = $3 AND bot_id = $4`,
+		t.Account, s.Repo, s.File, t.BotID).Scan(&inputs)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return forbidden("this bot is not recorded as one that starts %s of %s: the owner says which workflows it may start (intelligence bot starts), or launch an ordinary run", s.File, s.Repo)
+	}
+	if err != nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.Inputs)) {
+		if !slices.Contains(inputs, name) {
+			allowed := "it takes none"
+			if len(inputs) > 0 {
+				allowed = "it takes " + strings.Join(inputs, ", ")
+			}
+			return forbidden("this bot may not start %s with the input %s: %s", s.File, name, allowed)
+		}
+	}
+	return nil
 }
 
 // StartFixedAction is a bot, in the turn ctx acts for, asking with its session t for q as a run of
@@ -432,6 +480,9 @@ func loadFixedAction(ctx context.Context, tx pgx.Tx, where string, args ...any) 
 func (e *Engine) queueFixedAction(ctx context.Context, tx pgx.Tx, a fixedAction, phase string, last bool) error {
 	args := a.Request.args(a.Run, phase)
 	args.Last = last
+	if args.Start != nil && phase == hostclient.FixedFollow {
+		args.StartedRun, _ = strconv.ParseInt(a.Receipt["run"], 10, 64) // 0: not known yet, so it is looked for
+	}
 	args.Provenance = fmt.Sprintf("intelligence/bot/%s/turn/%s/run/%s", a.BotSlug, a.Turn, a.Run)
 	ttl := fixedStartTTL
 	if phase == hostclient.FixedFollow {

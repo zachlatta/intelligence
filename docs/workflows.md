@@ -3170,9 +3170,9 @@ The routes are `POST /api/workflow-runs/{id}/moves` (`{"move":"landed","by"}` or
 
 #### Fixed actions
 
-One retry of a failed CI job, or one reviewed edit of a shared skill, needs no agent. A bot asks for it
+One retry of a failed CI job, one start of a GitHub workflow, or one reviewed edit of a shared skill, needs no agent. A bot asks for it
 with its agent session, and it is a run of a workflow that session may launch, on that workflow's host,
-whose one step is fixed (`internal/workflow/fixed_action.go`, `internal/hostclient/fixed_action.go`). No
+whose one step is fixed (`internal/workflow/fixed_action.go`, `internal/hostclient/fixed_action.go`, `fixed_start.go`). No
 project finder, orchestrator, builder, reviewer or worktree starts, and the run takes no place in its
 host's queue.
 
@@ -3185,6 +3185,11 @@ intelligence bot runs action --workflow <id> --input @request.json
 ```json
 {"kind": "ci_retry", "reason": "The runner lost its disk.",
  "ci": {"repo": "acme/app", "commit": "<40 hex>", "run": 900, "attempt": 1, "job": 2}}
+```
+
+```json
+{"kind": "workflow_start", "reason": "The branch is ready for its slow tests.",
+ "start": {"repo": "acme/app", "workflow": "test.yml", "branch": "topic", "commit": "<40 hex>", "inputs": {"suite": "slow"}}}
 ```
 
 ```json
@@ -3206,12 +3211,20 @@ The command answers with the run at once. The run's end wakes the bot with what 
   For an edit the bot maintains that skill (`skill_maintainers`): being allowed to launch gives nothing
   over a skill. `intelligence bot maintains <bot> <skill> on|off` says who does (`POST /api/bots/{id}/maintains`):
   the owner signed in, or an agent approval token that may edit bots, never a bot's own session. A refusal
-  names the bots that do, so that the edit can go to them.
+  names the bots that do, so that the edit can go to them. For a start the repository is checked as for a retry, and the
+  bot is listed for that workflow file and every input it names (`startable_workflows`). The same people say so:
+  `intelligence bot starts <bot> <owner/repo> <workflow file> on|off [--inputs <name>,...]` (`POST /api/bots/{id}/starts`). Said
+  again, the inputs are replaced. With none listed the request may give none.
 - **A CI retry** is refused unless the run is of that commit, its latest attempt is the one named and has
   finished, and that job failed in it (or timed out). A job has one retry in all: one that failed in an earlier
   attempt and was run again since is refused, whoever ran it again. GitHub also runs again whatever depends on the
   job; the outcome names those jobs. Its next attempt lists every job under a new id, so a job counts as run
   again only when its times are new, and the rest as carried over. The run succeeds only if the whole attempt did.
+- **A workflow start** (`workflow_dispatch`) is refused unless the workflow is active and the branch is at the commit named. GitHub
+  starts a branch, not a commit, so when the branch moves in the moment between, the run fails and says at which commit the
+  workflow runs. The host follows the GitHub run that the answer names. When the answer was lost, that is the one run started by hand on that branch and
+  commit since the grant; of two, nobody can tell which, and the outcome is `unknown`. The run succeeds only if the
+  workflow did. The same workflow, branch, commit and inputs are the same request, so a job that failed in it is a `ci_retry`.
 - **A skill edit** replaces exact text, there exactly once, in the body or the description of the version
   named. It is refused for another version, a router, or edits that replace more than half of the body. Files,
   tags, new skills and deletions need an ordinary run. PDW checks the version again as it saves. The host then
@@ -3222,7 +3235,7 @@ The command answers with the run at once. The run's end wakes the bot with what 
 - **When an answer is lost.** Once a run was let act, only reads follow, whatever happened: the host restarted, the
   command came twice or expired, or the provider's answer never came. The host looks for the attempt that began
   after the grant, the version whose history names the run, or the new build. If nothing shows what came of it the outcome is
-  `unknown`, the run fails and nothing is sent again. A retry is followed for 6 hours, an edit for 15 minutes,
+  `unknown`, the run fails and nothing is sent again. A retry or a start is followed for 6 hours, an edit for 15 minutes,
   a build for 1 hour and then its watch.
 - **Off.** `WORKFLOW_FIXED_ACTIONS=off` ([Configuration](configuration-and-deploy.md#configuration)) starts none and lets none act that has not yet. What
   was sent is followed to its end, every record stays, and ordinary launches go on.

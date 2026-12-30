@@ -21,8 +21,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/redact"
 )
 
-// Fixed actions (docs/workflows.md#fixed-actions): one retry of a failed CI job, or one reviewed edit of a
-// shared skill, that a workflow run makes with no agent. The server queues the command after it recorded the
+// Fixed actions (docs/workflows.md#fixed-actions): one retry of a failed CI job, one start of a GitHub
+// workflow, or one reviewed edit of a shared skill, that a workflow run makes with no agent. The server queues the command after it recorded the
 // run; this host checks the provider with the login its owner already gave it (gh, pdw), asks the server for
 // the run's one grant, and acts once. A command can arrive twice and an answer can be lost, so nothing here
 // ever acts without that grant, the server gives it once, and what follows only reads.
@@ -32,8 +32,9 @@ const FixedActionKind = "fixed_action"
 
 // The kinds of fixed action.
 const (
-	FixedCIRetry   = "ci_retry"
-	FixedSkillEdit = "skill_edit"
+	FixedCIRetry       = "ci_retry"
+	FixedSkillEdit     = "skill_edit"
+	FixedWorkflowStart = "workflow_start" // fixed_start.go
 )
 
 // The phases of one: start checks, asks for the grant and acts; follow only reads what came of it.
@@ -85,6 +86,8 @@ type FixedActionArgs struct {
 	CI         *CIRetry         `json:"ci,omitempty"`
 	Skill      *SkillEdit       `json:"skill,omitempty"`
 	Production *ProductionRetry `json:"production,omitempty"`
+	Start      *WorkflowStart   `json:"start,omitempty"`
+	StartedRun int64            `json:"startedRun,omitempty"` // workflow_start, follow: the GitHub run it started, once known
 }
 
 type FixedActionResult struct {
@@ -116,22 +119,38 @@ const (
 func (a FixedActionArgs) Check() error {
 	switch a.Kind {
 	case FixedCIRetry:
-		if a.CI == nil || a.Skill != nil || a.Production != nil {
+		if a.CI == nil || a.targets() != 1 {
 			return errors.New("ci_retry needs ci, and only that")
 		}
 		return a.CI.check()
 	case FixedSkillEdit:
-		if a.Skill == nil || a.CI != nil || a.Production != nil {
+		if a.Skill == nil || a.targets() != 1 {
 			return errors.New("skill_edit needs skill, and only that")
 		}
 		return a.Skill.check()
 	case FixedProductionRetry:
-		if a.Production == nil || a.CI != nil || a.Skill != nil {
+		if a.Production == nil || a.targets() != 1 {
 			return errors.New("production_retry needs production, and only that")
 		}
 		return a.Production.checkTarget()
+	case FixedWorkflowStart:
+		if a.Start == nil || a.targets() != 1 {
+			return errors.New("workflow_start needs start, and only that")
+		}
+		return a.Start.check()
 	}
-	return fmt.Errorf("unknown fixed action %q: want %s, %s or %s", a.Kind, FixedCIRetry, FixedSkillEdit, FixedProductionRetry)
+	return fmt.Errorf("unknown fixed action %q: want %s, %s, %s or %s", a.Kind, FixedCIRetry, FixedWorkflowStart, FixedSkillEdit, FixedProductionRetry)
+}
+
+// targets counts the kinds a names a target for.
+func (a FixedActionArgs) targets() int {
+	n := 0
+	for _, has := range []bool{a.CI != nil, a.Skill != nil, a.Production != nil, a.Start != nil} {
+		if has {
+			n++
+		}
+	}
+	return n
 }
 
 func (c CIRetry) check() error {
@@ -219,6 +238,10 @@ func (f *FixedActions) Do(ctx context.Context, command string, a FixedActionArgs
 		r, err = f.startCI(ctx, command, a)
 	case a.Kind == FixedCIRetry && a.CI != nil:
 		r, err = f.follow(ctx, a, func(ctx context.Context, last bool) (FixedActionResult, error) { return f.lookCI(ctx, a, last) })
+	case a.Kind == FixedWorkflowStart && a.Start != nil && a.Phase == FixedStart:
+		r, err = f.startWorkflow(ctx, command, a)
+	case a.Kind == FixedWorkflowStart && a.Start != nil:
+		r, err = f.follow(ctx, a, func(ctx context.Context, last bool) (FixedActionResult, error) { return f.lookWorkflow(ctx, &a, last) })
 	case a.Kind == FixedSkillEdit && a.Skill != nil && a.Phase == FixedStart:
 		r, err = f.startSkill(ctx, command, a)
 	case a.Kind == FixedSkillEdit && a.Skill != nil:
@@ -391,14 +414,7 @@ func (f *FixedActions) startCI(ctx context.Context, command string, a FixedActio
 		return r, nil
 	}
 	out, stderr, err := f.Exec(ctx, nil, "gh", "api", "-i", "-X", http.MethodPost, fmt.Sprintf("repos/%s/actions/jobs/%d/rerun", c.Repo, c.Job))
-	status := 0
-	if m := httpStatusRe.FindSubmatch(out); m != nil {
-		status, _ = strconv.Atoi(string(m[1]))
-	}
-	receipt := map[string]string{"httpStatus": strconv.Itoa(status)}
-	if m := githubReceipt.FindSubmatch(out); m != nil {
-		receipt["requestId"] = string(m[1])
-	}
+	status, receipt := githubAnswer(out)
 	switch {
 	case status/100 == 2:
 		return FixedActionResult{Dispatched: true, Receipt: receipt,
@@ -407,6 +423,19 @@ func (f *FixedActions) startCI(ctx context.Context, command string, a FixedActio
 		return FixedActionResult{Outcome: FixedFailed, Receipt: receipt, Summary: fmt.Sprintf("GitHub refused the retry (HTTP %d): %s", status, providerError(stderr, err))}, nil
 	}
 	return FixedActionResult{Receipt: receipt, Summary: "GitHub's answer to the retry was lost: " + providerError(stderr, err)}, nil
+}
+
+// githubAnswer is the status of an answer that gh printed with its headers (0 for none), and its receipt.
+func githubAnswer(out []byte) (int, map[string]string) {
+	status := 0
+	if m := httpStatusRe.FindSubmatch(out); m != nil {
+		status, _ = strconv.Atoi(string(m[1]))
+	}
+	receipt := map[string]string{"httpStatus": strconv.Itoa(status)}
+	if m := githubReceipt.FindSubmatch(out); m != nil {
+		receipt["requestId"] = string(m[1])
+	}
+	return status, receipt
 }
 
 // lookCI looks for the attempt after a's, and at what ran in it.

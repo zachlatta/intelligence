@@ -12,15 +12,34 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// fixedActionCLI is `intelligence bot runs action`, for the bot whose turn this is, and `intelligence bot maintains`.
+// fixedActionCLI is `intelligence bot runs action`, for the bot whose turn this is, and `intelligence bot maintains`, `clears` and `starts`.
 func fixedActionCLI(c agentTokenClient, cmd string, args []string, inContainer bool, stdin io.Reader, usage func(error) int) int {
 	fs := flag.NewFlagSet("intelligence bot "+cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	turn, workflowID, input := fs.String("turn", "", ""), fs.String("workflow", "", ""), fs.String("input", "", "")
+	inputs := fs.String("inputs", "", "")
 	tokenFile, tokenID := fs.String("token-file", "", ""), fs.String("token", "", "")
 	pos, err := botFlags(fs, args)
 	if err != nil {
 		return usage(err)
+	}
+	if *inputs != "" && cmd != "starts" {
+		return usage(errors.New("--inputs is for starts"))
+	}
+	if cmd == "starts" {
+		if len(pos) != 4 || !botRefRe.MatchString(pos[0]) || pos[3] != "on" && pos[3] != "off" {
+			return usage(errors.New("want: starts <bot> <owner/repo> <workflow file> on|off [--inputs <name>[,<name>...]]"))
+		}
+		body := map[string]any{"repo": pos[1], "workflow": pos[2], "starts": pos[3] == "on"}
+		if *inputs != "" {
+			body["inputs"] = strings.Split(*inputs, ",")
+		}
+		t, _, err := c.token(*tokenFile, *tokenID)
+		if err != nil {
+			fmt.Fprintln(c.stderr, err)
+			return 1
+		}
+		return c.print(c.do(http.MethodPost, "/api/bots/"+pos[0]+"/starts", t, body))
 	}
 	if cmd == "maintains" {
 		if len(pos) != 3 || !botRefRe.MatchString(pos[0]) || pos[2] != "on" && pos[2] != "off" {

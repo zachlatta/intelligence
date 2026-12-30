@@ -241,6 +241,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/bots/{id}/clears":                             {Trail: "audit_events"},
 	"POST /api/bot-turns/{id}/production-clearances":         {Trail: "audit_events"},
 	"POST /api/bots/{id}/maintains":                          {Trail: "audit_events"},
+	"POST /api/bots/{id}/starts":                             {Trail: "audit_events"},
 
 	// --- Channels ---
 	"PUT /api/comms/settings":                      {Trail: "audit_events"},

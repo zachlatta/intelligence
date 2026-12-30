@@ -27,7 +27,7 @@ const (
 )
 
 func (q FixedActionRequest) checkProduction() error {
-	if q.Production == nil || q.CI != nil || q.Skill != nil {
+	if q.Production == nil || q.CI != nil || q.Skill != nil || q.Start != nil {
 		return errors.New("production_retry needs production, and only that")
 	}
 	if q.Production.Target != nil {

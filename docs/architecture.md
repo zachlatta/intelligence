@@ -352,9 +352,9 @@ The hierarchy is hosts > workspaces > agents:
   the value; Temporary secrets, below), with the views
   `workflow_run_step_visits` (each time a run was on a step, from its moves) and
   `workflow_run_step_times` (each step's visits and time spent, the current one to now): Workflows, below.
-- `workflow_fixed_actions` (each CI retry, skill edit or production rebuild that a bot had made by a run with no agent: the request, who
+- `workflow_fixed_actions` (each CI retry, GitHub workflow start, skill edit or production rebuild that a bot had made by a run with no agent: the request, who
   asked and by what authority, its times, receipt and outcome) and `skill_maintainers` (which bots may edit which
-  shared skills that way), `production_apps` and `production_clearances` (the apps whose failed deployment may be built
+  shared skills that way), `startable_workflows` (which bots may start which GitHub workflows, and with which inputs), `production_apps` and `production_clearances` (the apps whose failed deployment may be built
   again, and each word that one may): [Fixed actions](workflows.md#fixed-actions). `workflow_runs.fixed_action` names the kind.
 - `agent_approval_tokens` (each agent's request for a temporary approval token: the host and
   agent that asked, why, the scope, actions and lifetime asked for and granted, the decision, when
