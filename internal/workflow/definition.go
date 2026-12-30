@@ -124,7 +124,7 @@ func (d Definition) containerRoutes() []string {
 	if !d.IsV2() {
 		return nil
 	}
-	routes := []string{"ssh"}
+	routes := []string{"ssh", "git"} // git: origin is the gateway, which reads for the run and keeps its pushes
 	if d.EffectivePDW() != "" {
 		routes = append(routes, "pdw")
 	}
@@ -489,11 +489,12 @@ type Vars struct {
 	ResumeContext            string       // optional handoff context when resuming a run moved off a devbox
 	PDWAccess                string       // a V2 run's PDW access as its container was admitted (none, read or write); "" when not recorded
 	GateReviews              bool         // a V1 run whose gates need a recorded verdict (gate_reviews.go)
+	MergeTarget              string       // what a V2 run that pushes its work has it merged into; "" for one the land service lands
 	PDWAwaiting              bool         // the owner has yet to approve PDW for the run: PDWAccess is what it has once they do
 }
 
 func (v Vars) fill(s string) string {
-	return strings.NewReplacer("{{run}}", v.Run, "{{input}}", v.Input, "{{repo}}", v.Repo, "{{branch}}", v.Branch).Replace(s)
+	return strings.NewReplacer("{{run}}", v.Run, "{{input}}", v.Input, "{{repo}}", v.Repo, "{{branch}}", v.Branch, "{{push}}", mergeCommand(v.MergeTarget, v.Run)).Replace(s)
 }
 
 // ProjectPrompt is what the project finder is told: its instructions, the input, the host's

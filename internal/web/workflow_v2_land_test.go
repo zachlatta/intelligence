@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/gatewayhealth"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -66,8 +67,19 @@ func landRigWith(t *testing.T, n int, gates string) (*v2Rig, []landRun) {
 // landRigOn is landRigWith with last as its workflow's second and last step.
 func landRigOn(t *testing.T, n int, gates string, last workflow.Step) (*v2Rig, []landRun) {
 	t.Helper()
-	g := newV2Rig(t)
+	return landRigUsing(t, n, gates, last, nil)
+}
+
+// landRigUsing is landRigOn with host-a's runner and the server set up by setup and opts (newV2RigWith).
+func landRigUsing(t *testing.T, n int, gates string, last workflow.Step, setup func(*runner.HostConfig, string), opts ...func(*Config)) (*v2Rig, []landRun) {
+	t.Helper()
+	g := newV2RigWith(t, setup, opts...)
 	ctx := t.Context()
+	if setup != nil {
+		if err := gatewayhealth.Beat(ctx, g.d.Owner, "gw-1", "v", time.Now(), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// The fake remote's main gets its checks.
 	seed := filepath.Join(t.TempDir(), "seed")
 	e2eGit(t, filepath.Dir(seed), "clone", "-q", g.repo, seed)

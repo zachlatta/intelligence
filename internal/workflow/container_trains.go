@@ -121,7 +121,7 @@ func (e *Engine) reconcileFinishedContainerTrains(ctx context.Context, at time.T
 	rows, err := e.p.Query(ctx, `SELECT t.command_id::text
 		FROM repo_merge_trains t
 		JOIN commands c ON c.id = t.command_id
-		WHERE t.runtime = 'container' AND t.state = 'releasing'
+		WHERE t.runtime = 'container' AND (t.state = 'releasing' OR t.state = 'merging' AND t.release_phase <> 'uncertain')
 		  AND (c.status IN ('failed', 'expired', 'succeeded') OR c.expires_at <= $1)
 		ORDER BY t.created_at LIMIT 100`, at)
 	if err != nil {
@@ -521,6 +521,11 @@ func (e *Engine) MintTrainCredentials(ctx context.Context, accountID int64, host
 		return runner.TrainCredential{}, bad("train credentials require a host, container id and digest-pinned image")
 	}
 	_, digest, _ := strings.Cut(image, "@")
+	if branch, err := e.isMerge(ctx, accountID, trainID); err != nil {
+		return runner.TrainCredential{}, err
+	} else if branch != 0 {
+		return e.mintMerge(ctx, accountID, host, trainID, containerID) // merge_run.go
+	}
 
 	var repo string
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
@@ -658,6 +663,11 @@ func (e *Engine) AcquireTrainLease(ctx context.Context, accountID int64, host, t
 	}
 	if cred.AccountID != accountID {
 		return runner.TrainLeaseResponse{}, forbidden("train credential belongs to another account")
+	}
+	if branch, err := e.isMerge(ctx, accountID, trainID); err != nil {
+		return runner.TrainLeaseResponse{}, err
+	} else if branch != 0 {
+		return e.leaseMerge(ctx, cred, binding, rootToken, trainID, req) // merge_run.go
 	}
 
 	var repo, trainBranch string
@@ -1029,6 +1039,9 @@ func (e *Engine) RevokeTrainCredentials(ctx context.Context, accountID int64, ho
 
 // finishContainerTrain processes a finished or expired run_container_train command.
 func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res hostclient.CommandResult) error {
+	if merge, err := e.finishMerge(ctx, c, res); err != nil || merge {
+		return err
+	}
 	var k queueRepo
 	if err := e.p.QueryRow(ctx, `SELECT account_id, repo FROM repo_merge_trains
 		WHERE command_id = $1::uuid AND runtime = 'container' AND state = 'releasing'`, c.ID).Scan(&k.account, &k.repo); errors.Is(err, pgx.ErrNoRows) {

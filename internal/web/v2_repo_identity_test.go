@@ -66,7 +66,7 @@ func TestV2FixedRunCarriesRepoURL(t *testing.T) {
 		t.Fatalf("repo %q repo_url %q", repo, repoURL)
 	}
 	g.pass()
-	if a := g.createArgs(run); a.Repo != repo || strings.Join(a.Routes, ",") != "ssh,pdw" {
+	if a := g.createArgs(run); a.Repo != repo || strings.Join(a.Routes, ",") != "ssh,git,pdw" {
 		t.Fatalf("run_container_create repo %q routes %v: a workflow that names no pdw gets the ssh route and pdw (read by default)", a.Repo, a.Routes)
 	}
 }
@@ -149,11 +149,11 @@ func TestV2PDWWorkflowGetsThePDWRoute(t *testing.T) {
 	plain := g.start(g.workflow("No PDW", out), "Fix it")
 	g.pass()
 	for _, r := range []string{run, byDefault} {
-		if a := g.createArgs(r); strings.Join(a.Routes, ",") != "ssh,pdw" {
-			t.Fatalf("routes %v, want ssh,pdw", a.Routes)
+		if a := g.createArgs(r); strings.Join(a.Routes, ",") != "ssh,git,pdw" {
+			t.Fatalf("routes %v, want ssh,git,pdw", a.Routes)
 		}
 	}
-	if a := g.createArgs(plain); strings.Join(a.Routes, ",") != "ssh" {
+	if a := g.createArgs(plain); strings.Join(a.Routes, ",") != "ssh,git" {
 		t.Fatalf("a workflow that opts out of PDW has routes %v, want ssh alone", a.Routes)
 	}
 	g.deliver()
@@ -334,8 +334,8 @@ func TestV2AdmissionRequestsDeclaredSecrets(t *testing.T) {
 		t.Errorf("the run that opts out of pdw asked for %s", got)
 	}
 	for r, want := range map[string]string{
-		byDefault: "ssh,pdw,secrets/example/STRIPE_KEY,secrets/example/APIFY_TOKEN",
-		optOut:    "ssh,secrets/example/STRIPE_KEY,secrets/example/APIFY_TOKEN",
+		byDefault: "ssh,git,pdw,secrets/example/STRIPE_KEY,secrets/example/APIFY_TOKEN",
+		optOut:    "ssh,git,secrets/example/STRIPE_KEY,secrets/example/APIFY_TOKEN",
 	} {
 		if a := g.createArgs(r); strings.Join(a.Routes, ",") != want {
 			t.Errorf("run %s routes %v, want %s", r, a.Routes, want)

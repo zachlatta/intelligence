@@ -780,6 +780,15 @@ func (e *Engine) containerCommandUpdated(ctx context.Context, tx pgx.Tx, r run, 
 		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET pending_command = NULL, updated_at = $2 WHERE id = $1", r.ID, at); err != nil {
 			return err
 		}
+		// What the run's work merges into, read before any agent was there. Later containers do not change it.
+		if c := res.RunContainer; c != nil && c.Create != nil && runner.ValidBranch(c.Create.Base) && r.Repo != "" {
+			// While a gateway that is not of this yet still answers, the run lands with the land service, to its end.
+			if err := tx.QueryRow(ctx, `UPDATE workflow_runs SET merge_target = CASE WHEN merge_target = '' AND orchestrator_id = ''
+					AND coalesce((SELECT bool_and(takes_pushes) FROM gateway_heartbeats WHERE last_seen_at > $3), false) THEN $2 ELSE merge_target END
+				WHERE id = $1 RETURNING merge_target`, r.ID, c.Create.Base, at.Add(-3*time.Minute)).Scan(&r.MergeTarget); err != nil {
+				return err
+			}
+		}
 		// The project finder when the run has no repository yet; else (or after the finder chose
 		// one, or when the run was placed again) the orchestrator.
 		return e.startInContainer(ctx, tx, r)

@@ -314,7 +314,7 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 				return err
 			case host != r.Host:
 				return ErrNotPlaced
-			case state != "releasing":
+			case state != "releasing" && state != "merging":
 				return ErrEnded
 			case runtime != "container":
 				return ErrNotContainer

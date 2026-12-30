@@ -22,6 +22,30 @@ func v2Prompts(t *testing.T, d Definition, v Vars) (orchestrator string, steps [
 // report a push with `landed` (which the server refuses for V2): the starting workflow and a saved
 // one with its own wording alike. The V2 text replaces V1's push rules; V1's own text is unchanged
 // (TestWorkflowsLandWithoutPullRequests).
+// A run that was started with a gateway that takes pushes is told to push its branch and to stop, in every step and
+// whatever its workflow says; none of its steps has the land service's rule beside it.
+func TestV2RunThatPushesIsToldNothingElse(t *testing.T) {
+	t.Parallel()
+	saved := clone(Starting)
+	saved.Steps[saved.Index("land")].Instructions = "Rebase and git push origin HEAD:main, then wait for the deploy."
+	v := Vars{Run: "run-1", Input: "Fix the example page", Repo: "https://github.com/example/app", Branch: "wf-1", MergeTarget: "main"}
+	orch, steps := v2Prompts(t, saved, v)
+	for i, p := range append([]string{orch}, steps...) {
+		if strings.Count(p, v.fill(V2PushRule)) != 1 || strings.Contains(p, V2LandingRule[:200]) || strings.Contains(p, "{{") {
+			t.Errorf("prompt %d does not have the push rule alone", i)
+		}
+	}
+	land := steps[saved.Index("land")]
+	for _, want := range []string{"git push origin HEAD:merge/main/run-1", "the run is over", "Do not wait for the merge", "intelligence workflow back --run run-1 build"} {
+		if !strings.Contains(land, want) {
+			t.Errorf("the land step does not say %q", want)
+		}
+	}
+	if strings.Contains(land, "Then wait for Intelligence's message") {
+		t.Error("the land step says to wait")
+	}
+}
+
 func TestV2InstructionsNeverSayToPush(t *testing.T) {
 	t.Parallel()
 	saved := clone(Starting)

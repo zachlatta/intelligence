@@ -368,6 +368,9 @@ func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 	if err != nil {
 		return "", conflict("%s", err)
 	}
+	if said, err := pushedStanding(ctx, tx, r.ID); err != nil || said != "" {
+		return said, err
+	}
 	q, err := latestLandRequest(ctx, tx, r.ID)
 	if err != nil {
 		return "", err
@@ -555,6 +558,9 @@ func (e *Engine) ReconcileLand(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	if err := e.reconcileVerifications(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	if err := e.reconcileMerges(ctx); err != nil {
 		errs = append(errs, err)
 	}
 	rows, err = e.p.Query(ctx, `SELECT DISTINCT account_id, repo FROM repo_land_requests WHERE status IN ('waiting', 'landing') LIMIT 500`)

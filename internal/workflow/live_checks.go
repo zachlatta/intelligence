@@ -50,6 +50,12 @@ func liveCheckHow(r run) string {
 // V2 run's last land (verify.go) is a check of that land, done by the land service: it does while
 // nothing else landed.
 func requireLiveCheck(ctx context.Context, tx pgx.Tx, r run, f FinishReport, answer *landingAnswer) error {
+	// A run that pushed its branch is over with that: the queue looks at the deploy, and tells whoever asked.
+	var pushed bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM merge_branches m WHERE m.run_id = $1 AND m.state NOT IN ('replaced', 'removed')
+		AND NOT EXISTS (SELECT 1 FROM repo_land_requests q WHERE q.run_id = m.run_id AND q.requested_at > m.pushed_at))`, r.ID).Scan(&pushed); err != nil || pushed {
+		return err
+	}
 	var recorded, changed, checked bool
 	var finishedOn int64 // a failed release's delivery landed too, when the run finishes on it
 	if d := finishedDelivery(ctx, r.ID); d != nil {

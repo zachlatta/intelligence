@@ -582,6 +582,11 @@ func (b *Broker) githubAllowedIn(ctx context.Context, q querier, rt root, repo s
 			  AND s.land_confirmed_write = s.updated_at
 			  AND s.land_seal IS NOT NULL
 			  AND s.land_binding IS NOT NULL
+		) OR EXISTS ( -- the merge of a branch that a run pushed, which needs no setup of its repository
+			SELECT 1 FROM repo_merge_trains t
+			WHERE t.id = $1::uuid AND t.account_id = $2 AND t.state = 'merging' AND t.runtime = 'container' AND t.merge_branch_id IS NOT NULL
+			  AND t.host = $3 AND lower(t.repo) = lower($4)
+			  AND NOT EXISTS (SELECT 1 FROM merge_switch w WHERE w.account_id = t.account_id AND w.stopped)
 		)`, rt.Owner.TrainID, rt.AccountID, rt.Host, repo).Scan(&ok)
 		if err != nil {
 			return err
@@ -762,7 +767,20 @@ type GitHubCheckRepoRequest struct {
 	AccountID int64  `json:"account_id"`
 	Repo      string `json:"repo"`             // github.com/<owner>/<name>
 	Branch    string `json:"branch,omitempty"` // "": repository's default branch
+	// History asks for the branch's newest commits and nothing else of the repository's setup.
+	History bool `json:"history,omitempty"`
 }
+
+// GitHubCommit is one commit of a branch's history, newest first in GitHubRepoCheck.History.
+type GitHubCommit struct {
+	SHA         string    `json:"sha"`
+	Parents     []string  `json:"parents,omitempty"`
+	Title       string    `json:"title,omitempty"` // the first line of its message
+	CommittedAt time.Time `json:"committed_at"`
+}
+
+// githubHistory is how many commits a branch's history is read back.
+const githubHistory = 100
 
 // GitHubRepoFile is one configuration file read from the repository's branch.
 type GitHubRepoFile struct {
@@ -787,7 +805,8 @@ type GitHubRepoCheck struct {
 	Bypass      string            `json:"bypass,omitempty"`
 	QueueFile   GitHubRepoFile    `json:"queue_file"`
 	ReleaseFile GitHubRepoFile    `json:"release_file"`
-	Revoked     bool              `json:"revoked"` // a short-lived read-only token was minted and deleted
+	History     []GitHubCommit    `json:"history,omitempty"` // of a request for it
+	Revoked     bool              `json:"revoked"`           // a short-lived read-only token was minted and deleted
 }
 
 const maxGitHubRepoFileBytes = 64 << 10
@@ -934,6 +953,13 @@ func (b *Broker) GitHubCheckRepo(ctx context.Context, req GitHubCheckRepoRequest
 		return fail(codeGitHubDown, "GitHub did not answer as expected.")
 	}
 	out.BaseSHA = at.Commit.SHA
+	if req.History {
+		if out.History, err = readGitHubHistory(get, out.BaseSHA); err != nil {
+			return fail(codeGitHubDown, "GitHub did not answer as expected.")
+		}
+		out.OK = true
+		return out, nil
+	}
 
 	// Read .intelligence/queue.txt and .intelligence/release.json at the exact BaseSHA.
 	out.QueueFile = b.readGitHubFile(get, ".intelligence/queue.txt", out.BaseSHA)
@@ -949,6 +975,42 @@ func (b *Broker) GitHubCheckRepo(ctx context.Context, req GitHubCheckRepoRequest
 		return fail(code, reason)
 	}
 	out.OK = true
+	return out, nil
+}
+
+// readGitHubHistory is the newest commits of the history that ends at tip.
+func readGitHubHistory(get func(path string, dst any) (int, error), tip string) ([]GitHubCommit, error) {
+	var list []struct {
+		SHA    string `json:"sha"`
+		Commit struct {
+			Message   string `json:"message"`
+			Committer struct {
+				Date time.Time `json:"date"`
+			} `json:"committer"`
+		} `json:"commit"`
+		Parents []struct {
+			SHA string `json:"sha"`
+		} `json:"parents"`
+	}
+	status, err := get(fmt.Sprintf("/commits?sha=%s&per_page=%d", tip, githubHistory), &list)
+	if err != nil || status != http.StatusOK || len(list) == 0 || list[0].SHA != tip {
+		return nil, errors.Join(ErrGitHub, err)
+	}
+	out := make([]GitHubCommit, 0, len(list))
+	for _, c := range list {
+		if !oidRE.MatchString(c.SHA) {
+			return nil, ErrGitHub
+		}
+		title, _, _ := strings.Cut(c.Commit.Message, "\n")
+		if r := []rune(title); len(r) > 200 {
+			title = string(r[:200])
+		}
+		g := GitHubCommit{SHA: c.SHA, Title: title, CommittedAt: c.Commit.Committer.Date}
+		for _, p := range c.Parents {
+			g.Parents = append(g.Parents, p.SHA)
+		}
+		out = append(out, g)
+	}
 	return out, nil
 }
 

@@ -49,6 +49,7 @@ var notSecrets = map[string]string{
 	"GIT_": "git's variables", "GIT_CONFIG_KEY_": "git's variables", "GIT_CONFIG_VALUE_": "git's variables",
 	"http.":   "git's settings",
 	"land-":   "a land receipt's name",
+	"merge-":  "a pushed branch's commits, by its id",
 	"k_live_": "Stripe's", "k_test_": "Stripe's",
 	"upg_": "a test database", "pg_": "a Postgres catalog's name", "response.": "a gateway event's type", "incoming-": "a temporary directory",
 	"tag_": "a run event's kind", "devbox-autoapprove-": "a notification's tag", "train-work-": "a merge train's directory",

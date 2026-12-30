@@ -38,10 +38,12 @@ import (
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
 	"github.com/zachlatta/intelligence/internal/gatewayhealth"
+	"github.com/zachlatta/intelligence/internal/gitproxy"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/subbroker"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // DefaultDrainTimeout is how long a stopping gateway waits for requests in flight: the longest
@@ -96,6 +98,8 @@ type Config struct {
 	// agent on a V1 host shares. Zero: a run's (DefaultRunCap, DefaultBucketRate).
 	HostRunCap     int
 	HostBucketRate float64
+	// GitDir is the private Git server's cache of the repositories that runs push to (internal/gitproxy).
+	GitDir string
 	// SpoolDir holds request records while the database is unreachable; SpoolMax bounds it in bytes.
 	SpoolDir string
 	SpoolMax int64
@@ -112,6 +116,7 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	c := Config{HTTPAddr: ":8443", ProxyAddr: ":3128", DrainTimeout: DefaultDrainTimeout,
 		DatabaseURL: getenv("DATABASE_URL"), SecretsKey: getenv("INTELLIGENCE_SECRETS_KEY"), CAPath: getenv("INTELLIGENCE_GATEWAY_CA"),
 		TailscaleSocket: DefaultTailscaleSocket, TrustForwarded: true,
+		GitDir:   filepath.Join(os.TempDir(), "intelligence-gateway-git"),
 		SpoolDir: filepath.Join(os.TempDir(), "intelligence-gateway-spool"), SpoolMax: DefaultSpoolMax,
 		BrokerSocket: secretbroker.DefaultSocket,
 		HubKey:       strings.TrimSpace(getenv("INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY")), HubAccount: strings.TrimSpace(getenv("INTELLIGENCE_GATEWAY_HUB_ACCOUNT"))}
@@ -134,6 +139,9 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 			return Config{}, fmt.Errorf("INTELLIGENCE_GATEWAY_WEBSOCKETS: %w", err)
 		}
 		c.WebSockets = b
+	}
+	if v := getenv("INTELLIGENCE_GATEWAY_GIT_DIR"); v != "" {
+		c.GitDir = v
 	}
 	if v := getenv("INTELLIGENCE_GATEWAY_SPOOL_DIR"); v != "" {
 		c.SpoolDir = v
@@ -181,6 +189,7 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	fs.DurationVar(&c.DrainTimeout, "drain-timeout", c.DrainTimeout, "how long SIGTERM waits for requests in flight; env INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT")
 	fs.StringVar(&c.TailscaleSocket, "tailscale-socket", c.TailscaleSocket, "tailscaled's local API socket, for WhoIs; env INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET")
 	fs.BoolVar(&c.TrustForwarded, "trust-forwarded", c.TrustForwarded, "on loopback connections (tailscale serve), take the caller from X-Forwarded-For; env INTELLIGENCE_GATEWAY_TRUST_FORWARDED")
+	fs.StringVar(&c.GitDir, "git-dir", c.GitDir, "the cache of the repositories that runs push to; env INTELLIGENCE_GATEWAY_GIT_DIR")
 	fs.StringVar(&c.SpoolDir, "spool-dir", c.SpoolDir, "where request records wait while the database is unreachable; env INTELLIGENCE_GATEWAY_SPOOL_DIR")
 	fs.BoolVar(&c.WebSockets, "websockets", c.WebSockets, "relay Codex's Responses over WebSocket frame by frame (off: upgrades are refused with 403); env INTELLIGENCE_GATEWAY_WEBSOCKETS")
 	fs.Int64Var(&c.SpoolMax, "spool-max-bytes", c.SpoolMax, "the spool's bound; env INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES")
@@ -311,6 +320,12 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		TrustedForwarders:          c.TrustedForwarders,
 		WebSockets:                 c.WebSockets,
 	}
+	if err := os.MkdirAll(c.GitDir, 0o700); err != nil {
+		_, _ = httpLn.Close(), proxyLn.Close()
+		return fmt.Errorf("the private Git server's cache: %w", err)
+	}
+	merges := workflow.NewEngine(pool, nil)
+	merges.SecretBox = box
 	secrets := &SecretRoutes{
 		Verifier:                   verifier,
 		WhoIs:                      whois,
@@ -321,6 +336,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		TrustForwardedFromLoopback: c.TrustForwarded,
 		TrustedForwarders:          c.TrustedForwarders,
 		Next:                       proxy,
+		Pushes:                     &gitproxy.Server{Dir: c.GitDir, Rules: workflow.MergeGate{E: merges}},
 	}
 	// SSH sessions to administration targets, under the run's SSH grants (README, SSH access (V2)).
 	sshGrants := &DBSSHGrants{DB: pool}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -43,7 +44,7 @@ func lockLandRepo(ctx context.Context, tx pgx.Tx, k queueRepo) error {
 // stopped or finished. A container land command can outlive its run, and
 // an uncertain result still needs the owner's decision.
 const leaseHolds = `(l.released_at IS NULL AND l.expires_at>$4 AND (l.train_id IS NULL OR EXISTS(SELECT 1 FROM repo_merge_trains t
- WHERE t.id=l.train_id AND t.state='releasing' AND t.release_phase IN ('reserved','pushing','uncertain','deploying','watching')))
+ WHERE t.id=l.train_id AND t.state IN ('releasing','merging') AND t.release_phase IN ('reserved','pushing','uncertain','deploying','watching')))
  AND NOT EXISTS(SELECT 1 FROM workflow_runs r WHERE r.id=l.worker_run_id AND r.finished_at IS NOT NULL)
  AND (NOT EXISTS(SELECT 1 FROM workflow_runs r WHERE r.id=l.run_id AND r.finished_at IS NOT NULL)
  OR EXISTS(SELECT 1 FROM repo_land_requests q WHERE q.lease_id=l.id AND q.run_id=l.run_id
@@ -125,6 +126,7 @@ func (e *Engine) landBusy(ctx context.Context, tx pgx.Tx, k queueRepo, lane stri
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_leases WHERE account_id=$1 AND (repo=ANY($2) OR release_lane=$3) AND released_at IS NULL)
  OR EXISTS(SELECT 1 FROM repo_merge_trains WHERE account_id=$1 AND (repo=ANY($2) OR release_lane=$3) AND state='releasing'
  AND release_phase IN ('reserved','pushing','uncertain','deploying','watching','stopped'))
+ OR EXISTS(SELECT 1 FROM repo_merge_trains WHERE account_id=$1 AND (repo=ANY($2) OR release_lane=$3) AND state='merging' AND release_phase IN ('pushing','uncertain'))
  OR EXISTS(SELECT 1 FROM repo_deploy_verifications WHERE account_id=$1 AND repo=ANY($2) AND status='verifying')`, k.account, e.laneRepos(k, lane), lane).Scan(&busy)
 	return busy, err
 }
@@ -245,6 +247,11 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
 		return "", err
 	}
 	lane = a.lane(k)
+	if a.container {
+		if held, err := e.ownReservation(ctx, tx, k, r, c); err != nil || held != "" {
+			return held, err
+		}
+	}
 	over, err := e.sharedWaitOver(ctx, tx, a, r)
 	if err != nil {
 		return "", err
@@ -340,6 +347,30 @@ func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r ru
 		return "", err
 	}
 	return "", e.event(ctx, tx, r, "land_reserved", ptr(r.Step), nil, "Reserved the branch for its push. Range "+c.Base+".."+c.Head+"."+ahead)
+}
+
+// ownReservation answers r when it asks again while it holds the branch itself: "" when it does not. The same push on
+// the same base is told again, on the reservation it has, which gets no longer. Any other is refused: a push that r was
+// told to make before may be on its way, and r's word does not show that it is not.
+func (e *Engine) ownReservation(ctx context.Context, tx pgx.Tx, k queueRepo, r run, c runner.LandCheck) (string, error) {
+	var base, head string
+	var until time.Time
+	err := tx.QueryRow(ctx, `SELECT worker_base, worker_head, expires_at FROM repo_land_leases WHERE account_id=$1 AND repo=$2 AND worker_run_id=$3
+ AND released_at IS NULL AND expires_at>$4 FOR UPDATE`, k.account, k.repo, r.ID, e.Now()).Scan(&base, &head, &until)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return "", nil
+	case err != nil:
+		return "", err
+	case c.Base == head:
+		return "", conflict("The push of this run's reservation is on the branch: %s is its newest commit. Do not push again. Report it: intelligence workflow landed --run %s --range %s..%s", shortSha(head), r.ID, base, head)
+	case c.Tested && c.Base == base && c.Head == head:
+		return fmt.Sprintf("This run holds the branch already, until %s, for this very push: %s..%s.\n\n", until.UTC().Format(time.RFC3339), base, head), nil
+	}
+	return "", conflict("This run holds the branch itself, for the push of %s..%s, and now asks for %s..%s. That earlier push may still be on its way, so the reservation stays. Do not push. "+
+		"Check whether the branch has %s: git fetch origin, then git merge-base --is-ancestor %s origin/<branch>. If it has, report it: intelligence workflow landed --run %s --range %s..%s. "+
+		"If it does not, run intelligence workflow land --run %s again once the reservation ends at %s.",
+		base, head, c.Base, c.Head, shortSha(head), head, r.ID, base, head, r.ID, until.UTC().Format(time.RFC3339))
 }
 
 // laneTaken answers r while another worktree's reservation has the lane, the one holder that is left once

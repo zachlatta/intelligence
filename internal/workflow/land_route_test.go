@@ -324,7 +324,7 @@ func TestRouteV1AtItsLandStepDuringTheDeploy(t *testing.T) {
 	g.exec(`INSERT INTO repo_land_leases(account_id,repo,worker_run_id,worker_base,worker_head,release_lane,acquired_at,expires_at) VALUES(1,$1,$2,$3,$4,'app-lane',$5,$6)`,
 		g.k.repo, pushing, g.base, g.heads[pushing], g.now, g.now.Add(time.Hour))
 	g.exec("INSERT INTO workflow_run_events(run_id,account_id,at,kind,step,text) VALUES($1,1,$2,'land_reserved',1,$3)", pushing, g.now, "Range "+g.base+".."+g.heads[pushing]+".")
-	if msg, _ := g.landV1(pushing); strings.Contains(msg, queuedText) || g.one("SELECT count(*)::text FROM repo_land_requests") != "0" {
+	if msg, _ := g.landV1(pushing); strings.Contains(msg, queuedText) || g.one("SELECT count(*)::text FROM repo_land_requests WHERE handover IS NOT NULL") != "0" {
 		t.Fatalf("queued what it may be pushing: %q", msg)
 	}
 	g.landedV1(pushing)

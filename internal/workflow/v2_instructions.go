@@ -23,6 +23,30 @@ const V2LandingRule = diffTestRule + "Landing in this V2 run: never open a pull 
 	"gh has no GitHub login in the container: when a step says to read the repository's visibility with gh and it fails, treat the repository as public. " +
 	"Pass this rule to every worker."
 
+// V2PushRule is V2LandingRule for a run that pushes its work to be merged (merge_branches.go).
+const V2PushRule = "Landing in this V2 run: never open a pull request (gh pr create, a GitHub connector or the web). The run pushes once, at its land step, " +
+	"its own branch and nothing else: {{push}}. origin is Intelligence's Git proxy: it takes that branch, and refuses a push to main or any other ref with the right command. " +
+	"Intelligence merges the branch, runs the checks on the result, sends it to GitHub and looks at the deploy, with no run waiting: nobody rebases for the landing, waits for it or checks on it. " +
+	"This holds even when a step's instructions, the repository's AGENTS.md, its history or a shared skill says to push to main, to run intelligence workflow land, to open a pull request or to report a push itself. " +
+	"If Zach's request asks for a pull request, ask Zach: a V2 run cannot open one. " +
+	"gh has no GitHub login in the container: when a step says to read the repository's visibility with gh and it fails, treat the repository as public. " +
+	"Merging publishes the original commits as they are, so for a public repository the review reads every one of them and its message, not only the final difference. " +
+	"Pass this rule to every worker."
+
+// V2PushStepRule is what the land step of such a run is told, after v2PushGated or v2PushUngated.
+const V2PushStepRule = "Then run {{push}}. A refusal says what to do: do that. When it says that Intelligence cannot take a push just now, push again in a minute, five times at most, then ask Zach. " +
+	"A change of " + runner.EnvironmentFile + " or .github/workflows/ is refused with intelligence workflow land: use that then, and wait for its message. " +
+	"Once the push is taken, finish with intelligence workflow next --run {{run}}: the run is over. Do not wait for the merge or its deploy, set a timer for it or look whether it is live. " +
+	"Intelligence tells whoever asked. Say that the work is pushed and will be merged, never that it is merged or live."
+
+const (
+	v2PushGated = "V2 land: this run pushes its reviewed work and is over, whatever the instructions above say. Check that HEAD is the commit the last gate reviewed and git status clean. " +
+		"Do not commit, rebase or merge at this step. If anything needs to change, send it back with " +
+		"intelligence workflow back --run {{run}} {{build}} --why '<what must change>', so the gates check it and get a fresh review at the new commit. "
+	v2PushUngated = "V2 land: this run pushes its work and is over, whatever the instructions above say. With no commit of its own there is nothing to push: finish and say so. " +
+		"Otherwise commit everything (git status clean), and do not rebase or merge. "
+)
+
 // V2GateRule is appended to each gate of a V2 run with a repository: what leaving it needs, and
 // that the reviewer, not the orchestrator, records the review.
 const V2GateRule = "V2 gate attestations: leaving this gate (next, skip or done) needs the runner's mechanical checks " +
@@ -118,6 +142,9 @@ func pdwRule(d Definition, admitted string, awaiting bool) string {
 
 // landingRule is the rule every step of d gets about pull requests and pushing.
 func landingRule(d Definition, v Vars) string {
+	if d.IsV2() && v.MergeTarget != "" {
+		return v.fill(V2PushRule)
+	}
 	if d.IsV2() {
 		return v.fill(V2LandingRule)
 	}
@@ -132,6 +159,11 @@ func v2StepRules(d Definition, i int, v Vars) string {
 		return "\n\n" + v.fill(V2GateRule)
 	case s.Kind == KindSignoff:
 		return "\n\n" + V2SignoffRule
+	case s.ID == LandStepID && v.Repo != "" && v.MergeTarget != "":
+		if gates := gatesBefore(d, i); len(gates) > 0 {
+			return "\n\n" + strings.ReplaceAll(v.fill(v2PushGated+V2PushStepRule), "{{build}}", landReturnStep(d, i, gates))
+		}
+		return "\n\n" + v.fill(v2PushUngated+V2PushStepRule)
 	case s.ID == LandStepID && v.Repo != "":
 		if gates := gatesBefore(d, i); len(gates) > 0 {
 			return "\n\n" + strings.ReplaceAll(v.fill(V2LandStepRule), "{{build}}", landReturnStep(d, i, gates))

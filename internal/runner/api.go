@@ -440,6 +440,7 @@ type TrainLeaseRequest struct {
 	RulesDigest string                     `json:"rules_digest,omitempty"`
 	Items       []ContainerTrainItemResult `json:"items,omitempty"`
 	Checks      []GateOutcome              `json:"checks,omitempty"`
+	Deploy      *DeployConfig              `json:"deploy,omitempty"` // of a merge: how its commit says that it is live
 	// RootToken, when set, is forwarded in X-Intelligence-Run-Token beside the host key.
 	RootToken string `json:"-"`
 }

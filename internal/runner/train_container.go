@@ -82,6 +82,7 @@ type ContainerTrainArgs struct {
 	MemoryMB  int                  `json:"memoryMb,omitempty"`
 	PidsLimit int                  `json:"pidsLimit,omitempty"`
 	Deadline  time.Time            `json:"deadline,omitempty"`
+	Merge     *MergeSpec           `json:"merge,omitempty"` // one pushed branch (merge.go), and no release
 }
 
 // ContainerTrainItemResult is the per-item outcome of a container train.
@@ -116,6 +117,7 @@ type ContainerTrainResult struct {
 	ReceiptDigest    string                     `json:"receiptDigest,omitempty"`
 	Replayed         bool                       `json:"replayed,omitempty"`
 	LeaseID          string                     `json:"leaseId,omitempty"`
+	Deploy           *DeployConfig              `json:"deploy,omitempty"` // of a merge: how to look at its deploy
 }
 
 // ValidImageRef reports whether image is a digest-pinned container image reference.
@@ -134,13 +136,18 @@ func (a ContainerTrainArgs) Validate() error {
 		return errors.New("branch is not a valid branch name")
 	case !ValidImageRef(a.Image):
 		return errors.New("image must be pinned by digest (image@sha256:...)")
-	case len(a.Items) == 0 || len(a.Items) > MaxContainerTrainItems:
+	case (len(a.Items) == 0 || len(a.Items) > MaxContainerTrainItems) && a.Merge == nil:
 		return fmt.Errorf("items must contain between 1 and %d items", MaxContainerTrainItems)
 	case a.CPUs < 0 || a.CPUs > 256 || a.MemoryMB < 0 || a.MemoryMB > 1<<21 || a.PidsLimit < 0:
 		return errors.New("resources out of range")
 	}
 	if _, _, err := CloneURL(a.Repo); err != nil {
 		return err
+	}
+	if a.Merge != nil {
+		if err := a.Merge.valid(len(a.Items)); err != nil {
+			return err
+		}
 	}
 	seenRuns := make(map[string]bool, len(a.Items))
 	for i, it := range a.Items {
@@ -202,7 +209,7 @@ func trainBindingFor(cmdID string, args ContainerTrainArgs) trainReceiptBinding 
 		Branch:      args.Branch,
 		Image:       args.Image,
 		RulesDigest: TrainDigest(args.Rules),
-		ItemsDigest: TrainDigest(args.Items),
+		ItemsDigest: args.itemsDigest(),
 	}
 }
 
@@ -266,6 +273,7 @@ func validTrainPrepareOutcome(o string) bool {
 	return slices.Contains([]string{
 		TrainOutcomeReady, TrainOutcomeTriageEjected, TrainOutcomeConflict,
 		TrainOutcomePolicyMismatch, TrainOutcomeChecksFailed, TrainOutcomeNotRun,
+		TrainOutcomeLive, TrainOutcomeNotLive,
 	}, o)
 }
 
@@ -441,6 +449,9 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 	}
 
 	hostName, _ := os.Hostname()
+	if args.Merge != nil {
+		hostName = "" // the host's key says which it is, whatever the machine calls itself
+	}
 	cred, err := m.api.MintTrainCredentials(ctx, args.TrainID, hostName, containerName, args.Image)
 	if err != nil {
 		return finish(ContainerTrainResult{Outcome: TrainOutcomeNotRun, Detail: "minting train credentials: " + Redact(err.Error())}), nil
@@ -569,6 +580,7 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 		GatewayURL:        gwURL,
 		SavedCopy:         savedCommit,
 		AllowNeedServices: true,
+		Merge:             args.Merge,
 	}
 	prepOut, prepDone := m.execTrainPrepare(ctx, containerName, ioDir, trainPrepareInName, trainPrepareOutName, prepIn)
 	if prepDone != nil {
@@ -688,6 +700,10 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 		WorkDir:    filepath.Join(WorkDir, trainWorkSubdir),
 		TokenPath:  filepath.Join(IODir, trainPushSubdir, LandTokenName),
 		GatewayURL: gwURL,
+		Merge:      args.Merge,
+	}
+	if args.Merge != nil {
+		pushIn.Head = args.Items[0].HeadSHA
 	}
 	pushInBytes, err := json.Marshal(pushIn)
 	if err != nil {
@@ -746,6 +762,7 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 		LeaseID: lease.LeaseID,
 		Items:   slices.Clone(prepOut.Items),
 		Checks:  prepOut.Checks,
+		Deploy:  prepOut.Deploy,
 	}
 	if pushErr != nil {
 		baseRes.Outcome = TrainOutcomeUncertain
@@ -809,6 +826,7 @@ func trainResultFromPrepare(p TrainPrepareOutput) ContainerTrainResult {
 		Checks:           p.Checks,
 		Probes:           p.Probes,
 		Detail:           Redact(p.Detail),
+		Deploy:           p.Deploy,
 	}
 }
 

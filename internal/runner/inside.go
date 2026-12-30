@@ -520,6 +520,39 @@ func (c *Config) configureGit(ctx context.Context) error {
 	return nil
 }
 
+// originThroughGateway makes origin Intelligence's Git proxy: git reads the run's repository through the relay (c.relay),
+// which the gateway answers with what GitHub has, and a push stays on Intelligence's private Git server there and never
+// reaches GitHub. The relay puts the run's own token on each request, so git holds no login. The address of origin stays
+// the repository's, so whatever asks what repository this is hears that; git alone puts the relay in its place. The .git
+// at its end keeps it from matching a repository whose name only begins the same.
+func (c *Config) originThroughGateway(ctx context.Context) error {
+	u, err := url.Parse(c.Repo)
+	if c.relay == "" || c.Repo == "" || err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") {
+		return nil
+	}
+	cloneURL, name, err := CloneURL(c.Repo)
+	if err != nil {
+		return err
+	}
+	env, origin := c.gitEnv(), strings.TrimSuffix(cloneURL, ".git")+".git"
+	set := [][]string{{"config", "--global", "url.http://" + c.relay + "/git" + strings.TrimPrefix(origin, "https://github.com") + ".insteadOf", origin}}
+	if repo := filepath.Join(c.Work, name); isCheckout(repo) {
+		set = append(set, []string{"-C", repo, "config", "remote.origin.url", origin})
+	}
+	// The relay of an earlier container of this run had another port.
+	if old, err := git(ctx, env, c.Work, "config", "--global", "--name-only", "--get-regexp", `^url\.http://127\.0\.0\.1:.*/git/.*\.insteadof$`); err == nil {
+		for _, key := range strings.Fields(old) {
+			set = append([][]string{{"config", "--global", "--unset-all", key}}, set...)
+		}
+	}
+	for _, args := range set {
+		if _, err := git(ctx, env, c.Work, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // cleanGitEnv is gitEnv with a HOME and a git configuration of its own, in dir: the credential helper
 // and nothing else, so no hook, URL rewrite or filter from the run's HOME.
 func (c *Config) cleanGitEnv(dir string) ([]string, error) {
@@ -1357,6 +1390,9 @@ func Supervise(ctx context.Context, c *Config) error {
 		}
 		defer stopRelay()
 		c.relay = addr
+		if err := c.originThroughGateway(ctx); err != nil {
+			return fail(fmt.Errorf("making origin the gateway: %w", err))
+		}
 		env = c.paseoEnv()
 		var cleanup func()
 		env, cleanup = reviewGoPath(c, env)

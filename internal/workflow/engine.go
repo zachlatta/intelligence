@@ -93,6 +93,8 @@ type Engine struct {
 	// CheckRepo inspects a repository's GitHub App installation, branch protection rules, and
 	// .intelligence/{queue.txt,release.json} via the secret broker (POST /v1/github/check-repo).
 	CheckRepo func(ctx context.Context, account int64, repo, branch string) (secretbroker.GitHubRepoCheck, error)
+	// ReadBranch reads a branch's newest commits from GitHub now, through the secret broker (merge_run.go).
+	ReadBranch func(ctx context.Context, account int64, repo, branch string) (secretbroker.GitHubRepoCheck, error)
 	// RunCreds mints, authenticates, derives gateway tokens from, and revokes V2 container train
 	// credentials (container_trains.go).
 	RunCreds *runcreds.Store
@@ -666,6 +668,7 @@ type run struct {
 	Waits                                        bool // eligible to give back its place if idle (runWaitsSQL)
 	ContinuedRun                                 string
 	Runtime                                      string // paseo (V1) or container (V2): workflow_runs.runtime
+	MergeTarget                                  string // what a V2 run that pushes its work has it merged into (merge_branches.go); "" for one that does not
 	ID, Host, Title, Input, Status, Repo, Branch string
 	TaskSummary                                  string
 	RequestedRepo                                string // explicit repo requested for the run; preserved across retries
@@ -718,14 +721,14 @@ func (r run) skipReason() string {
 }
 
 func (r run) vars() Vars {
-	return Vars{Run: r.ID, Input: r.Input, Repo: r.Repo, Branch: r.Branch, TaskSummary: r.TaskSummary}
+	return Vars{Run: r.ID, Input: r.Input, Repo: r.Repo, Branch: r.Branch, TaskSummary: r.TaskSummary, MergeTarget: r.MergeTarget}
 }
 
 const runSelect = `SELECT r.id::text, r.host, r.title, r.task_summary, r.input, r.status, r.repo, r.branch, r.requested_repo, r.account_id, r.step, r.workspace_id,
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
 	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_options, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime,
-	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.orchestrator_model_group, r.schedule_id IS NOT NULL, r.automatic_schedule, r.without_environment, r.fixed_action, ` + runWaitsSQL + `, r.orchestrator_recovery
+	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.orchestrator_model_group, r.schedule_id IS NOT NULL, r.automatic_schedule, r.without_environment, r.fixed_action, ` + runWaitsSQL + `, r.orchestrator_recovery, r.merge_target
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
@@ -735,7 +738,7 @@ func scanRun(row pgx.Row) (run, error) {
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.TaskSummary, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
 		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeOptions, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime,
-		&ov.Provider, &ov.Model, &ov.Thinking, &r.HostNamed, &ov.Group, &r.Scheduled, &r.AutomaticSchedule, &r.WithoutEnvironment, &r.FixedAction, &r.Waits, &r.Recovery)
+		&ov.Provider, &ov.Model, &ov.Thinking, &r.HostNamed, &ov.Group, &r.Scheduled, &r.AutomaticSchedule, &r.WithoutEnvironment, &r.FixedAction, &r.Waits, &r.Recovery, &r.MergeTarget)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}

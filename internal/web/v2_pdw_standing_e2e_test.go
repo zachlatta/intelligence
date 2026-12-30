@@ -102,7 +102,7 @@ func TestV2StandingFullPDWEndToEnd(t *testing.T) {
 	expect("a workflow that names read", runs["read"], false, "read-only access")
 	expect("a stricter grant", runs["stricter"], false, "read-only access")
 	expect("a run from before", early, false, "read-only access")
-	if a := g.createArgs(runs["none"]); strings.Join(a.Routes, ",") != "ssh" || strings.Contains(g.orchestratorPrompt(runs["none"]), "PDW in this V2 run") {
+	if a := g.createArgs(runs["none"]); strings.Join(a.Routes, ",") != "ssh,git" || strings.Contains(g.orchestratorPrompt(runs["none"]), "PDW in this V2 run") {
 		t.Errorf("a workflow that names none has PDW: routes %v", a.Routes)
 	}
 	predates := func(d *secretbroker.Decision) { d.StandingFull = false }

@@ -278,6 +278,7 @@ type checkRepoFakeGitHub struct {
 	rules         []map[string]any
 	rulesets      map[string]string // ruleset_id -> current_user_can_bypass ("never", "always", or "403")
 	files         map[string]string // path -> content
+	history       []map[string]any  // the default branch's commits, newest first
 	mints         int
 	deletes       int
 	activeTokens  map[string]bool
@@ -389,6 +390,8 @@ func (g *checkRepoFakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeGH(w, http.StatusOK, map[string]any{"name": br, "commit": map[string]string{"sha": sha}})
+	case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/private-repo/commits" && g.activeTokens[tok]:
+		writeGH(w, http.StatusOK, g.history)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/private-repo/rules/branches/"):
 		if !g.activeTokens[tok] {
 			writeGH(w, http.StatusUnauthorized, map[string]string{"message": "need token"})

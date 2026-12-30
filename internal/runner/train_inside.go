@@ -37,6 +37,7 @@ type TrainPrepareInput struct {
 	SavedCopy         string               `json:"savedCopy,omitempty"`
 	Stage             string               `json:"stage,omitempty"`
 	AllowNeedServices bool                 `json:"allowNeedServices,omitempty"`
+	Merge             *MergeSpec           `json:"merge,omitempty"` // one pushed branch (merge.go), and no release
 }
 
 // TrainPrepareOutput is the JSON output of `intelligence runner train prepare`.
@@ -51,6 +52,7 @@ type TrainPrepareOutput struct {
 	Probes           CheckHistory               `json:"probes,omitempty"`
 	Detail           string                     `json:"detail,omitempty"`
 	Environment      *Environment               `json:"environment,omitempty"`
+	Deploy           *DeployConfig              `json:"deploy,omitempty"` // of a merge that is ready: how to look at its deploy
 }
 
 type trainPlanState struct {
@@ -70,6 +72,9 @@ type TrainPushInput struct {
 	WorkDir    string `json:"workDir"`
 	TokenPath  string `json:"tokenPath,omitempty"`
 	GatewayURL string `json:"gatewayUrl,omitempty"`
+	// Of a merge: its spec, and the approved commit it is of. The merge is made again, and only that commit is pushed.
+	Merge *MergeSpec `json:"merge,omitempty"`
+	Head  string     `json:"head,omitempty"`
 }
 
 // TrainPushOutput is the JSON output of `intelligence runner train push`.
@@ -228,7 +233,23 @@ func TrainPrepare(ctx context.Context, in TrainPrepareInput) (TrainPrepareOutput
 }
 
 func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareInput) (TrainPrepareOutput, error) {
-	if !ValidBranch(in.Branch) || len(in.Items) == 0 || !filepath.IsAbs(in.WorkDir) || !filepath.IsAbs(in.BundlesDir) {
+	out, err := prepareTrain(ctx, baseEnv, in)
+	if err != nil || in.Merge == nil || out.Outcome != TrainOutcomeReady {
+		return out, err
+	}
+	if out.Deploy, err = deployAt(ctx, trainCleanEnv(baseEnv), in.WorkDir, out.Tip); err != nil {
+		out.Outcome, out.Detail = TrainOutcomeNotRun, Redact(err.Error())
+	}
+	return out, nil
+}
+
+func prepareTrain(ctx context.Context, baseEnv []string, in TrainPrepareInput) (TrainPrepareOutput, error) {
+	if in.Merge != nil {
+		if err := in.Merge.valid(len(in.Items)); err != nil {
+			return TrainPrepareOutput{Outcome: TrainOutcomeNotRun, Detail: err.Error()}, nil
+		}
+	}
+	if !ValidBranch(in.Branch) || len(in.Items) == 0 && in.Merge == nil || !filepath.IsAbs(in.WorkDir) || !filepath.IsAbs(in.BundlesDir) {
 		return TrainPrepareOutput{Outcome: TrainOutcomeNotRun, Detail: "invalid prepare arguments"}, nil
 	}
 	cloneURL, _, err := CloneURL(in.Repo)
@@ -286,6 +307,14 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 	_ = os.RemoveAll(planDir)
 	if err := os.MkdirAll(planDir, 0o700); err != nil {
 		return TrainPrepareOutput{Outcome: TrainOutcomeNotRun, Detail: err.Error()}, nil
+	}
+
+	if in.Merge != nil {
+		bare := queueRepoDir(planDir, cloneURL)
+		if in.Merge.Sha != "" {
+			return mergeDeploy(ctx, baseCleanEnv, netEnv, remoteURL, bare, in)
+		}
+		return mergePrepare(ctx, baseCleanEnv, netEnv, remoteURL, bare, statePath, in)
 	}
 
 	proxyAddr, stopProxy, err := serveTrainEgress(baseCleanEnv, in.GatewayPath)
@@ -405,9 +434,13 @@ func trainPrepareWithEnv(ctx context.Context, baseEnv []string, in TrainPrepareI
 		}, nil
 	}
 
-	train := planRes.Trains[0]
-	bareRepo := queueRepoDir(planDir, cloneURL)
+	return prepareChecks(ctx, baseCleanEnv, queueRepoDir(planDir, cloneURL), statePath, in, planRes.Trains[0], reqByRun, itemResults)
+}
 
+// prepareChecks checks train out and runs its checks, or says that the host has to start services first.
+func prepareChecks(ctx context.Context, baseCleanEnv []string, bareRepo, statePath string, in TrainPrepareInput, train PlannedTrain,
+	reqByRun map[string]ContainerTrainItem, itemResults []ContainerTrainItemResult) (TrainPrepareOutput, error) {
+	parent := filepath.Dir(in.WorkDir)
 	checks, err := containerTrainChecks(ctx, baseCleanEnv, bareRepo, in.Rules, train)
 	if err != nil {
 		outcome := TrainOutcomeNotRun
@@ -842,6 +875,12 @@ func trainPushWithEnv(ctx context.Context, baseEnv []string, in TrainPushInput) 
 			Tip:     in.Tip,
 			Detail:  "worktree is dirty before push",
 		}, nil
+	}
+
+	if in.Merge != nil {
+		if err := sameMerge(ctx, env, in.WorkDir, in.Base, in.Head, in.Tip, in.Merge.Message); err != nil {
+			return TrainPushOutput{Outcome: TrainOutcomeNotRun, Base: in.Base, Tip: in.Tip, Detail: "not the approved merge: " + Redact(err.Error())}, nil
+		}
 	}
 
 	pushURL, pushExtra, err := trainGitRemote(cloneURL, in.GatewayURL, in.TokenPath, true)

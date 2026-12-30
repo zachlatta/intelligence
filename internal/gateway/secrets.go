@@ -21,7 +21,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/gatewayauth"
 	"github.com/zachlatta/intelligence/internal/gatewayrelay"
+	"github.com/zachlatta/intelligence/internal/gitproxy"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
 
@@ -190,7 +192,9 @@ const approvalHeader = "X-Intelligence-Approval"
 //	                                checks each method and path against the run's PDW access)
 //	/git/<owner>/<repo>[.git]/...   a GitHub token, git smart HTTP only (info/refs,
 //	                                git-upload-pack; git-receive-pack only with the land route
-//	                                and the run's land lease)
+//	                                and the land lease). A run without the land route, which is
+//	                                every run's container, pushes to Intelligence's own private Git
+//	                                server here instead (Pushes)
 //	/secrets/<name>/<path>          a catalog proxy secret, filled into its proxy_rule's header
 //	                                template, only to the rule's host, path prefix and methods
 //
@@ -214,11 +218,13 @@ type SecretRoutes struct {
 	// and decodes it, so every response body can be checked for values.
 	Transport                  http.RoundTripper
 	TrustForwardedFromLoopback bool
-	TrustedForwarders          *Forwarders   // as Proxy's
-	IdleTimeout                time.Duration // zero: DefaultIdleTimeout
-	CacheTTL                   time.Duration // zero: DefaultSecretCacheTTL
-	Logf                       func(format string, args ...any)
-	Now                        func() time.Time
+	TrustedForwarders          *Forwarders // as Proxy's
+	// Pushes takes what runs push (docs/workflows.md, Merging pushed branches): none of it goes on to GitHub. nil: refused.
+	Pushes      *gitproxy.Server
+	IdleTimeout time.Duration // zero: DefaultIdleTimeout
+	CacheTTL    time.Duration // zero: DefaultSecretCacheTTL
+	Logf        func(format string, args ...any)
+	Now         func() time.Time
 
 	transportOnce sync.Once
 	transport     http.RoundTripper
@@ -505,6 +511,10 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			refuse(http.StatusForbidden, errForbidden, "this gateway token does not allow the git route")
 			return
 		}
+		if rt.push && !grant.AllowsGit(true) && grant.RunID != "" && grant.TrainID == "" && s.Pushes != nil {
+			s.takePush(w, r, rt, grant, req, &rec, start, refuse)
+			return
+		}
 		if rt.push {
 			if !grant.AllowsGit(true) {
 				refuse(http.StatusForbidden, errForbidden, "push needs the land route: this gateway token can only fetch")
@@ -570,6 +580,33 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Rejected = sec.credentialID // PDW refused the token, so did nothing: still not sent
 	}
+}
+
+// takePush has the private Git server take a run's push. GitHub is only read for it, with the run's own read token.
+func (s *SecretRoutes) takePush(w http.ResponseWriter, r *http.Request, rt secretRoute, grant gatewayauth.Grant, req SecretRequest, rec *Record, start time.Time,
+	refuse func(int, string, string)) {
+	req.Push = false
+	sec, err := s.secret(r.Context(), grant.CredentialID, req)
+	if err != nil {
+		status, typ, msg := s.brokerRefusal(rt, err)
+		refuse(status, typ, msg)
+		return
+	}
+	up := s.GitHubUpstream
+	if up == nil {
+		up = &url.URL{Scheme: "https", Host: strings.TrimPrefix(GitHubUpstream, "https://")}
+	}
+	from := gitproxy.Remote{URL: strings.TrimSuffix(up.String(), "/") + "/" + rt.name + ".git",
+		Authorization: "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+sec.value))}
+	repo := "github.com/" + rt.name
+	rec.Status = http.StatusOK
+	if r.Method == http.MethodGet {
+		s.Pushes.Refs(w, r, grant.AccountID, grant.RunID, repo, from)
+	} else {
+		s.Pushes.Receive(w, r, grant.AccountID, grant.RunID, repo, from)
+	}
+	ttfb := int(s.now().Sub(start).Milliseconds())
+	rec.TTFB = &ttfb
 }
 
 // maxPDWBody bounds a /pdw/ request body, which the gateway holds to replay once: PDW's tools

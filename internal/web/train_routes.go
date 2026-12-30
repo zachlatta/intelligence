@@ -100,6 +100,17 @@ func (a *app) downloadTrainBundle(acct accounts.Account, host string) http.Handl
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
+		if strings.HasPrefix(r.PathValue("bundle"), "merge-") { // the commits of a pushed branch, which the database keeps
+			data, err := a.wf.MergeBundle(r.Context(), acct.ID, host, r.PathValue("id"), r.PathValue("bundle"))
+			if err != nil {
+				workflowResult(w, "", err)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			_, _ = w.Write(data)
+			return
+		}
 		if a.cfg.RunCheckpoints == nil {
 			workflowMessage(w, http.StatusServiceUnavailable, workflow.ErrNoBundleStore.Error())
 			return

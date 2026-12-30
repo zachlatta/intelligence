@@ -39,10 +39,10 @@ type Execer interface {
 }
 
 // Beat records that the gateway instance (version, started at started) is alive at at. A late
-// write never moves its row back.
+// write never moves its row back. It takes the pushes of V2 runs, as every gateway of this version does.
 func Beat(ctx context.Context, db Execer, instance, version string, started, at time.Time) error {
-	_, err := db.Exec(ctx, `INSERT INTO gateway_heartbeats (instance, version, started_at, last_seen_at) VALUES ($1, $2, $3, $4)
-		ON CONFLICT (instance) DO UPDATE SET version = EXCLUDED.version, started_at = EXCLUDED.started_at,
+	_, err := db.Exec(ctx, `INSERT INTO gateway_heartbeats (instance, version, started_at, last_seen_at, takes_pushes) VALUES ($1, $2, $3, $4, true)
+		ON CONFLICT (instance) DO UPDATE SET version = EXCLUDED.version, started_at = EXCLUDED.started_at, takes_pushes = true,
 			last_seen_at = greatest(gateway_heartbeats.last_seen_at, EXCLUDED.last_seen_at)`, instance, version, started, at)
 	return err
 }

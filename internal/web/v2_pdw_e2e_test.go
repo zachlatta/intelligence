@@ -575,7 +575,7 @@ func TestV2DefaultPDWEndToEnd(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(g.runHome(runs["out"]), ".claude", "CLAUDE.md")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the opted-out run's agents got the PDW startup reminder: %v", err)
 	}
-	if a := g.createArgs(runs["out"]); strings.Join(a.Routes, ",") != "ssh" {
+	if a := g.createArgs(runs["out"]); strings.Join(a.Routes, ",") != "ssh,git" {
 		t.Fatalf("the opted-out run's routes: %v, want ssh alone", a.Routes)
 	}
 	if n := g.count(`SELECT count(*) FROM secret_requests WHERE run_id = $1`, runs["out"]); n != 0 {

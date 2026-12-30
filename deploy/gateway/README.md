@@ -95,6 +95,13 @@ providers through this one resource. Until the release, the running gateway beha
   every request, logs that the holds cannot be read or written, and holds no model or group. To roll
   back, point the resource at the previous tag; the holds left behind end by themselves and nothing
   else reads them but views. Leave the migration in place: the server before it works with it too.
+- **Pushes of V2 runs.** The gateway takes what a V2 run pushes and keeps it for the merge queue
+  ([Merging pushed branches](../../docs/workflows.md#merging-pushed-branches)); none of it goes on to GitHub.
+  Release it after the server that has the tables, and after the secret broker of the same version: a
+  merge's container gets its GitHub login from that one. Releasing it is what turns this on: runs
+  started from then on are told to push, and those under way land as before. To roll back, point the resource at the
+  previous tag: new runs land as before, a run that was told to push and has not cannot, and branches already pushed
+  are in the database and are merged without the gateway's new part.
 - **Bot turns on requests.** The gateway writes `bot_id`, `bot_turn_id` and `routine_id` on
   `gateway_requests` from the token it verified. One released before that leaves them empty, and the
   database fills them from the request's `credential_id` (trigger `gateway_requests_bot_turn`), so no
@@ -152,6 +159,7 @@ Each flag falls back to its environment variable, then its default. Set them in 
 | `-tailscale-socket` | `INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled's local API, for WhoIs |
 | `-trust-forwarded` | `INTELLIGENCE_GATEWAY_TRUST_FORWARDED` | `true` | On loopback connections, the caller is the last `X-Forwarded-For` entry (HTTP) or the PROXY protocol header's source (3128) |
 | `-connect-deny` | `INTELLIGENCE_GATEWAY_CONNECT_DENY` | empty | Host names (with subdomains), IPs and CIDRs the CONNECT proxy refuses, comma-separated |
+| `-git-dir` | `INTELLIGENCE_GATEWAY_GIT_DIR` | the temp dir's `intelligence-gateway-git` | The private Git server's cache: the history of the branches that V2 runs push for. Nothing in it is needed after a restart; on a volume, the first push after one is quicker |
 | `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records and egress counts wait while the database is down |
 | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` | The spool's bound in bytes |
 | `-ca` | `INTELLIGENCE_GATEWAY_CA` | empty | PEM file with the interception CA's certificate and key; empty intercepts nothing |

@@ -102,6 +102,8 @@ COPY --from=build /out/intelligence /release-binary
 FROM alpine:3@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # Patch the base's OS packages: alpine images lag Alpine's security fixes (OpenSSL CVE-2026-124709, CVE-2026-107494).
 RUN apk upgrade --no-cache
+# The gateway takes V2 runs' pushes with Git's own programs (internal/gitproxy).
+RUN apk add --no-cache git
 RUN adduser -D -H -u 65532 app
 # Without the type check there is no image: BuildKit runs only the stages that the last one needs.
 COPY --from=typecheck /typecheck-passed /usr/local/share/intelligence/typecheck-passed

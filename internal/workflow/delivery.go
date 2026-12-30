@@ -23,7 +23,8 @@ import (
 //   - HEAD has no commit origin's base branch lacks (an unchanged run, one that only caught up
 //     with main, one whose work main already has), or the land service landed that HEAD for the
 //     run (repo_land_requests: landed, the commit asked or the commit it landed as, so a land the
-//     service rebased counts), or the run named the run that landed it or said why nothing was to
+//     service rebased counts), or the run pushed that HEAD as its branch to be merged (merge_branches.go),
+//     which is all that is left for it to do, or the run named the run that landed it or said why nothing was to
 //     land, at that HEAD (finish.go).
 //
 // Anything else is refused (409), and the run stays where it is: when the host could not read the
@@ -102,7 +103,10 @@ func landDelivered(ctx context.Context, tx pgx.Tx, runID, head string) (delivere
 	}
 	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_requests WHERE run_id = $1 AND kind = 'land' AND status = 'landed'
 		AND (sha = $2 OR landed_sha = $2))`, runID, head).Scan(&delivered)
-	return delivered, err
+	if err != nil || delivered {
+		return delivered, err
+	}
+	return landDeliveredByPush(ctx, tx, runID, head)
 }
 
 // aheadText is a count of commits past the base branch; a checkpoint's 1 means at least one.
@@ -113,6 +117,15 @@ func aheadText(n int) string {
 // writeLandNext says how r gets its work landed, from where it is.
 func writeLandNext(b *strings.Builder, r run, land int, step Step) {
 	switch {
+	case r.MergeTarget != "" && r.Step == land:
+		fmt.Fprintf(b, "Push it: %s. That is all: nothing waits for the merge.", mergeCommand(r.MergeTarget, r.ID))
+		b.WriteString(otherWays(r))
+		return
+	case r.MergeTarget != "" && r.Step < land:
+		fmt.Fprintf(b, "Carry on to the land step (step %d, %s) with intelligence workflow next --run %s, through every step before it, and push it there: %s.",
+			land+1, step.Title, r.ID, mergeCommand(r.MergeTarget, r.ID))
+		b.WriteString(otherWays(r))
+		return
 	case r.Step < land:
 		fmt.Fprintf(b, "Carry on to the land step (step %d, %s) with intelligence workflow next --run %s, through every step before it, "+
 			"and land there with intelligence workflow land --run %s.", land+1, step.Title, r.ID, r.ID)

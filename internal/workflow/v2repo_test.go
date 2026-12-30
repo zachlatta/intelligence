@@ -100,7 +100,7 @@ func TestDefinitionPDW(t *testing.T) {
 		}
 		want := "" // a V1 run's token carries no secret routes
 		if d.IsV2() {
-			want = "ssh" // every V2 run may ask for SSH sessions: each still needs the owner's grant
+			want = "ssh,git" // every V2 run may ask for SSH sessions: each still needs the owner's grant
 		}
 		if tc.want != "" {
 			want += ",pdw"
@@ -125,9 +125,9 @@ func TestV2WorkflowDeclaresProxySecrets(t *testing.T) {
 	// The default (no pdw named) and the opt-out (none) both keep the ssh route and the declared
 	// secrets' routes: only pdw itself comes and goes.
 	for _, tc := range []struct{ pdw, want string }{
-		{"", "ssh,pdw,secrets/acme/STRIPE_KEY,secrets/ops/APIFY_TOKEN"},
-		{PDWWrite, "ssh,pdw,secrets/acme/STRIPE_KEY,secrets/ops/APIFY_TOKEN"},
-		{PDWNone, "ssh,secrets/acme/STRIPE_KEY,secrets/ops/APIFY_TOKEN"},
+		{"", "ssh,git,pdw,secrets/acme/STRIPE_KEY,secrets/ops/APIFY_TOKEN"},
+		{PDWWrite, "ssh,git,pdw,secrets/acme/STRIPE_KEY,secrets/ops/APIFY_TOKEN"},
+		{PDWNone, "ssh,git,secrets/acme/STRIPE_KEY,secrets/ops/APIFY_TOKEN"},
 	} {
 		c := d
 		c.PDW = tc.pdw

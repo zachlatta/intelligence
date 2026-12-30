@@ -373,6 +373,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.wf.GatewayURL = cfg.GatewayURL
 	if checker := repoChecker(cfg); cfg.WorkflowContainerRuntime && cfg.SecretBox != nil && cfg.RunCheckpoints != nil && checker != nil {
 		a.wf.ContainerReleases = true
+		a.wf.ReadBranch = func(ctx context.Context, account int64, repo, branch string) (secretbroker.GitHubRepoCheck, error) {
+			return checker.GitHubCheckRepo(ctx, secretbroker.GitHubCheckRepoRequest{AccountID: account, Repo: repo, Branch: branch, History: true})
+		}
 		a.wf.CheckRepo = func(ctx context.Context, account int64, repo, branch string) (secretbroker.GitHubRepoCheck, error) {
 			return checker.GitHubCheckRepo(ctx, secretbroker.GitHubCheckRepoRequest{
 				AccountID: account,
