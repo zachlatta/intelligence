@@ -122,6 +122,37 @@ func (r *earlyRig) wantReloads(what string, n int) {
 	}
 }
 
+// A rotation can happen while the host is disconnected, when its list of agents is empty.
+func TestReconnectRecoversMissedEarlyReload(t *testing.T) {
+	t.Parallel()
+	r := newEarlyRig(t)
+	id := r.agent(1, nil)
+	r.d.WriteTo(id, time.Now().Add(-10*time.Minute))
+	r.move(id, "idle")
+	busyID := r.agent(2, nil)
+	r.d.WriteTo(busyID, time.Now().Add(-10*time.Minute))
+	const delay = 250 * time.Millisecond
+	r.d.Delay("refresh_agent_request", delay)
+	w := &Watcher{Dial: r.w.Dial, BotsDir: r.w.BotsDir, Credentials: r.w.Credentials, earlyGrace: 50 * time.Millisecond}
+	w.NoteAntigravityRotated()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { w.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
+	r.awaitReload(1)
+	for deadline := time.Now().Add(3 * time.Second); w.antigravityAgentStale(id); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("missed reload never finished")
+		}
+	}
+	res, err := w.Execute(ctx, Command{ID: "resumed", Kind: BotTurnStartKind, Args: json.RawMessage(r.args(1, map[string]any{"reuseAgentId": id}))})
+	if err != nil || !res.Reused || res.BotStart.ReloadReason != ReloadNone || res.BotStart.ReloadMs != 0 || !slices.Equal(r.reloads(), []string{id}) {
+		t.Fatalf("start = %+v, err %v, reloads %v", res.BotStart, err, r.reloads())
+	}
+	t.Logf("reload of %v completed before dispatch, start took %dms", delay, res.BotStart.TotalMs)
+}
+
 func TestRotationReloadsAWarmBotAgentBeforeItsNextTurn(t *testing.T) {
 	t.Parallel()
 	const reload = 400 * time.Millisecond

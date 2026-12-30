@@ -136,12 +136,13 @@ type Watcher struct {
 	// early reloads of stale Antigravity bot agents (earlyreload.go): the agents waiting for one,
 	// the one under way, the bot turn starts under way for each agent, and the early reload
 	// such a start met
-	earlyQueue []string
-	earlyWake  chan struct{}
-	early      map[string]*earlyReload
-	botStarts  map[string]int
-	earlyMet   map[string]metEarlyReload
-	earlyGrace time.Duration // default EarlyReloadGrace (tests shorten it)
+	earlyQueue     []string
+	earlyWake      chan struct{}
+	early          map[string]*earlyReload
+	botStarts      map[string]int
+	earlyMet       map[string]metEarlyReload
+	earlyGrace     time.Duration // default EarlyReloadGrace (tests shorten it)
+	earlyConnected time.Time     // a newly discovered idle agent may have just finished a turn
 
 	agentLocks map[string]*agentLockEntry // lockAgent's, one per agent in use
 
@@ -334,6 +335,12 @@ func (w *Watcher) session(ctx context.Context) error {
 	w.agents = make(map[string]paseo.Agent, len(agents))
 	for _, a := range agents {
 		w.agents[a.ID] = a
+	}
+	// A rotation while disconnected has no agents to queue. Rebuild that queue
+	// from the complete snapshot, including after a host client update.
+	if w.agyLeaseGen != 0 {
+		w.earlyConnected = w.now()
+		w.queueEarlyReloadsLocked()
 	}
 	w.wakeLocked()
 	w.mu.Unlock()
@@ -732,8 +739,7 @@ func (w *Watcher) lockAgent(ctx context.Context, agentID string) (func(), error)
 // seedAntigravityLeaseState initializes the Antigravity rotation generation before LeaseSync
 // starts. If an Antigravity lease file already exists on disk (such as after a hostclient restart
 // or self-update), the agents that the host client before this one knew to hold these very files are
-// fresh (FreshAgentsFile). Any other idle agent has unknown token freshness and lazily reloads once on
-// its next turn delivery, without being eagerly woken.
+// fresh (FreshAgentsFile). Of the others only recent, reusable bot agents qualify for an early reload.
 func (w *Watcher) seedAntigravityLeaseState(dir string) {
 	lease := antigravityLeaseSum(dir)
 	fresh := readFreshAgents(w.FreshAgentsFile, lease)

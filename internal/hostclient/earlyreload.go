@@ -126,7 +126,11 @@ func (w *Watcher) queueEarlyReloadLocked(agent string) {
 // turn's end, as known now. It is never kept, since another turn may come and go meanwhile. Called with
 // w.mu held.
 func (w *Watcher) earlyReloadInLocked(ag *paseo.Agent) time.Duration {
-	end, _ := w.lastTurnEndLocked(ag)
+	end, from := w.lastTurnEndLocked(ag)
+	if from == IdleFromLastMessage && w.earlyConnected.After(end) {
+		// Leave the server time to settle a turn that ended while disconnected.
+		end = w.earlyConnected
+	}
 	return end.Add(cmp.Or(w.earlyGrace, EarlyReloadGrace)).Sub(w.now())
 }
 
