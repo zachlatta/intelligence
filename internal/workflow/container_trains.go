@@ -1733,7 +1733,7 @@ func (e *Engine) tellContainerTrains(ctx context.Context, k queueRepo) error {
 	rows, err := e.p.Query(ctx, `SELECT q.id, q.run_id::text, coalesce(q.train_id::text, ''), q.step,
 			CASE WHEN q.status = 'landing' THEN 'delivered' ELSE q.status END, coalesce(q.base_sha, ''), coalesce(q.landed_sha, ''), q.detail,
 			q.lease_id IS NOT NULL, coalesce(nullif(btrim(r.task_summary), ''), r.title), r.host, r.repo,
-			coalesce(t.runtime = 'container', false), q.release_tries
+			coalesce(t.runtime = 'container', false), q.release_tries, `+releaseToldRange+`
 		FROM (SELECT * FROM repo_land_requests WHERE account_id = $1 AND repo = $2 AND `+untoldRelease+` ORDER BY id LIMIT 200) q
 		JOIN workflow_runs r ON r.id = q.run_id
 		LEFT JOIN repo_merge_trains t ON t.id = q.train_id

@@ -197,6 +197,9 @@ func (e *Engine) landV1(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 		if err := e.event(ctx, tx, r, landDirectEvent, ptr(r.Step), nil, direct); err != nil {
 			return "", err
 		}
+		if err := e.recordTold(ctx, tx, r, c.Base, c.Head, direct); err != nil {
+			return "", err
+		}
 		return note + fmt.Sprintf("Land it on the sign-off it has: %s. Checks: %s. No new sign-off and no new review.\n\n"+
 			"Push now, from this worktree and without a force: git push origin HEAD:%s. Then report it: intelligence workflow landed --run %s --range %s..%s. "+
 			"If the push is rejected because the base branch moved, run intelligence workflow land --run %s again. "+

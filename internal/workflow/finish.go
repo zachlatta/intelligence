@@ -89,6 +89,16 @@ func (e *Engine) requireFinish(ctx context.Context, tx pgx.Tx, r run, m Move, fi
 	if !finishing || r.Repo == "" {
 		return nil
 	}
+	if err := e.mayFinish(ctx, tx, r, m); err != nil {
+		return err
+	}
+	if f := m.Finish; r.Runtime != RuntimeContainer && f.problem() == "" && f.Head != "" {
+		return e.settleFinish(ctx, tx, r, *f)
+	}
+	return nil
+}
+
+func (e *Engine) mayFinish(ctx context.Context, tx pgx.Tx, r run, m Move) error {
 	var held bool
 	if err := tx.QueryRow(ctx, `SELECT finish_rule FROM workflow_runs WHERE id = $1`, r.ID).Scan(&held); err != nil || !held {
 		return err

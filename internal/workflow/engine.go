@@ -2142,7 +2142,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		// so a grant's error (perhaps another repository's) does not fail it.
 		e.reconcileLandBestEffort(ctx)
 	}
-	if m.Move == "landed" && m.Landed != nil {
+	if m.Move == "landed" && m.Landed != nil && !m.Landed.known {
 		// The other runs are told after the move commits, each in a transaction of its own: a
 		// message locks its run's row, and two runs telling each other at once must not deadlock.
 		if r, err := scanRun(e.p.QueryRow(ctx, runSelect+"WHERE r.id = $1", runID)); err == nil {

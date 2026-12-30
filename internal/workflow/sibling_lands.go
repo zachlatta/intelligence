@@ -46,6 +46,8 @@ type LandReport struct {
 	Landed  string   `json:"landed"`
 	Files   int      `json:"files"`
 	Renamed []string `json:"renamed,omitempty"` // "old → new"
+
+	known bool // on record already: nobody is told of it again
 }
 
 // maxNoticeRenames bounds the renames a notice lists; the rest are counted.
@@ -444,10 +446,14 @@ func (e *Engine) landed(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	case r.Repo == "":
 		return "", conflict("This run has no repository: there is no other run on it to tell.")
 	}
+	if known, err := landingKnown(ctx, tx, r, l.Landed); err != nil || known != "" {
+		l.known = true
+		return known, err
+	}
 	if err := e.finishWorker(ctx, tx, r, *l); err != nil {
 		return "", err
 	}
-	if err := e.recordDirectPush(ctx, tx, r, *l); err != nil {
+	if err := e.settlePush(ctx, tx, r, *l, &l.Files, "pushed by the run from its worktree", ""); err != nil {
 		return "", err
 	}
 	text := fmt.Sprintf("Pushed %s..%s to the base branch: %d %s changed", shortSha(l.Base), shortSha(l.Landed), l.Files, plural(l.Files, "file", "files"))

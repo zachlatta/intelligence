@@ -303,7 +303,7 @@ func TestTurningReleasesOff(t *testing.T) {
 			t.Fatal(err)
 		}
 		if g.one(live) != "0" || g.gate(g.engine()) != ReleasesOff || g.one("SELECT release_phase FROM repo_merge_trains WHERE release_phase IS NOT NULL") != "blocked" ||
-			g.one("SELECT status FROM repo_land_requests") != landCanceled ||
+			g.one("SELECT status FROM repo_land_requests WHERE handover IS NOT NULL") != landCanceled ||
 			g.one("SELECT (num_nonnulls(land_confirmed_at,land_confirmed_write,land_binding,land_policy,land_seal)=0)::text FROM repo_queue_settings") != "true" {
 			t.Fatalf("%s left something on", mode)
 		}
@@ -354,7 +354,7 @@ func TestTurningReleasesOffUnbound(t *testing.T) {
 	if err := e.SetQueue(t.Context(), releaseOwner(), QueueSettingsChange{Repo: g.k.repo, Mode: &off}); err != nil {
 		t.Fatal(err)
 	}
-	if got := g.one(`SELECT (SELECT count(*) FROM repo_land_leases WHERE released_at IS NULL)||' '||(SELECT status FROM repo_land_requests)||' '||
+	if got := g.one(`SELECT (SELECT count(*) FROM repo_land_leases WHERE released_at IS NULL)||' '||(SELECT status FROM repo_land_requests WHERE handover IS NOT NULL)||' '||
 		(SELECT release_phase FROM repo_merge_trains WHERE release_phase IS NOT NULL)`); got != "0 "+landCanceled+" blocked" {
 		t.Fatal("left behind: ", got)
 	}

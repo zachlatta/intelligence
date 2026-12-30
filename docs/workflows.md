@@ -3735,17 +3735,29 @@ was at its land step before goes the same way.
   change of `.intelligence/environment.yaml` or `.github/workflows/`; a change that its bot or the owner took out
   of the queue, with their reason; a queue that is off, stopped, or has no computer to release from; commits that
   did not come; a sign-off from before the owner turned landing on; or a run that was told to push before.
-  They keep their place in the line below. A V1 run's own push is a `landed` row too, written as the run
-  reports it; until then its reason is a `land_direct` event.
+  They keep their place in the line below.
+- **One landing, one row** (`internal/workflow/land_record.go`). The row of a V1 run's own push is written
+  as the run is told to push, with that moment's reason: `uncertain`, as nobody follows the push. It becomes
+  `landed` when the push is seen, whichever comes first: the run's report (`landed`), or Git's word on the
+  run's commits as it finishes. A push nobody told it to make gets its row then. `pushed` is false when another
+  run had put that very commit there, and NULL when nobody can say who did. A push that the branch does not
+  have at the finish is `canceled`. One of a run that failed or was canceled without a report stays
+  `uncertain`. A run that reports what the queue landed is told so, and adds nothing.
+- **Already on the base branch.** When the queue finds that, the message names the range the run was told to push
+  before, for it to report, or says that another landing brought the change. A report of a range that the
+  run was not told to push is refused while the queue lands, as before.
 - **When the queue stops, or no computer can take a release** for 20 minutes, a change that waits goes
   back to its run, which is told to land again. A release that was sent is still followed to its end.
 
-Each landing, with its release or its reason:
+Each landing, with its release or its reason, and each push that may have landed (`uncertain`). A release that
+landed and then failed its deployment is `failed`, with its `landed_sha`:
 
 ```sql
-SELECT q.finished_at, q.repo, q.run_id, q.landed_sha, q.train_id,
+SELECT q.finished_at, q.status, q.repo, q.run_id, q.landed_sha, q.train_id,
   CASE WHEN q.handover IS NOT NULL THEN 'queue' ELSE 'direct' END AS went, q.direct_why
-FROM repo_land_requests q WHERE q.status = 'landed' AND q.pushed IS NOT FALSE ORDER BY q.finished_at DESC LIMIT 100;
+FROM repo_land_requests q WHERE q.status = 'landed' AND q.pushed IS NOT FALSE OR q.status = 'uncertain'
+  OR q.handover IS NOT NULL AND q.landed_sha <> ''
+ORDER BY q.finished_at DESC LIMIT 100;
 ```
 
 Releases tried against releases pushed, by day:

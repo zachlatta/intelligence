@@ -368,11 +368,12 @@ func (e *Engine) finishWorker(ctx context.Context, tx pgx.Tx, r run, l LandRepor
 	// Owner recovery holds the lane while recording member events.
 	// Never wait on that lane while holding a member's run lock.
 	// A reservation that is held is always settled below, whatever the run was told before it.
+	// A run whose change the queue found on the branch may still report the push it was told to make before.
 	var open, held, unshared, same bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM repo_land_requests
  WHERE run_id=$1 AND handover IS NOT NULL AND status IN ('waiting','landing')),
  EXISTS(SELECT 1 FROM repo_land_leases WHERE worker_run_id=$1 AND released_at IS NULL),
- d.kind IS NOT DISTINCT FROM 'land_unshared', coalesce(strpos(d.text,$2)>0,false)
+ d.kind IS NOT DISTINCT FROM 'land_unshared', coalesce(strpos(d.text,$2)>0,false) OR `+foundOnBranch+` AND `+toldRange+`
  FROM (SELECT 1) one LEFT JOIN LATERAL (SELECT u.kind,u.text FROM workflow_run_events u WHERE u.run_id=$1 AND u.kind IN ('land_check','land_reserved','land_unshared')
  AND u.id>coalesce((SELECT max(p.id) FROM workflow_run_events p WHERE p.run_id=$1 AND p.kind='landed'),0) ORDER BY u.id DESC LIMIT 1) d ON true`,
 		r.ID, l.Base+".."+l.Landed).Scan(&open, &held, &unshared, &same); err != nil {

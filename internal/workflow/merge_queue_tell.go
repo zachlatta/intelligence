@@ -29,7 +29,12 @@ type releaseOutcome struct {
 	Title, Host, Repo             string
 	Container                     bool
 	Tries                         int
+	ToldRange                     string // what it was told to push before, by itself
 }
+
+// releaseToldRange is releaseOutcome.ToldRange of the request q.
+const releaseToldRange = `coalesce((SELECT d.land_range FROM repo_land_requests d WHERE d.run_id = q.run_id AND d.handover IS NULL AND d.status = 'uncertain' ORDER BY d.id DESC LIMIT 1),
+	(SELECT substring(u.text from '[0-9a-f]{40,64}\.\.[0-9a-f]{40,64}') FROM workflow_run_events u WHERE u.run_id = q.run_id AND u.kind IN ('land_reserved', 'land_unshared') ORDER BY u.id DESC LIMIT 1), '')`
 
 // reached says the change is, or may be, on the branch: its release was sent.
 func (o releaseOutcome) reached() bool { return o.Landed != "" || o.Lease }
@@ -50,7 +55,7 @@ func (e *Engine) tellTrains(ctx context.Context, k queueRepo, a trainAuthority) 
 	rows, err := e.p.Query(ctx, `SELECT q.id, q.run_id::text, coalesce(q.train_id::text, ''), q.step,
 			CASE WHEN q.status = 'landing' THEN 'delivered' ELSE q.status END, coalesce(q.base_sha, ''), coalesce(q.landed_sha, ''), q.detail,
 			q.lease_id IS NOT NULL, coalesce(nullif(btrim(r.task_summary), ''), r.title), r.host, r.repo,
-			coalesce(t.runtime = 'container', false), q.release_tries
+			coalesce(t.runtime = 'container', false), q.release_tries, `+releaseToldRange+`
 		FROM (SELECT * FROM repo_land_requests WHERE account_id = $1 AND repo = $2 AND `+untoldRelease+` ORDER BY id LIMIT 200) q
 		JOIN workflow_runs r ON r.id = q.run_id
 		LEFT JOIN repo_merge_trains t ON t.id = q.train_id
@@ -152,8 +157,12 @@ func (o releaseOutcome) words(with string) (what, text string) {
 	case o.Tries >= maxTrainRetries:
 		return "Left out of the release", left + "Nothing shows that the change is at fault. Run " + again + " again: it lands the ordinary way."
 	case strings.HasPrefix(detail, runner.PlanOnMain):
-		return "Already on the base branch", left + "If this run pushed it, report that: intelligence workflow landed --run " + o.RunID +
-			" --range <base>..<pushed>. Else check that the base branch has what this run should deliver, and carry on with the step."
+		if o.ToldRange != "" {
+			return "Already on the base branch", left + "This run was told to push it before, so report that push: intelligence workflow landed --run " + o.RunID +
+				" --range " + o.ToldRange + ". Then carry on with the step."
+		}
+		return "Already on the base branch", left + "Another landing brought it, as this run was not told to push it. Check that the base branch has what this run should deliver, " +
+			"name the run that landed it if it is another one (intelligence workflow landed --run " + o.RunID + " --by <run id>), and carry on with the step."
 	}
 	return "Left out of the release", left + "Fix what that says, then run " + again + " again. " +
 		"A commit that changes needs a new sign-off first. An urgent change can go around the queue once its bot takes it out with a reason: " +

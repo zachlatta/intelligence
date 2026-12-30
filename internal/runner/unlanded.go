@@ -23,6 +23,7 @@ type Unlanded struct {
 	Commits []string `json:"commits,omitempty"` // their ids, newest first, at most maxUnlanded
 	Newest  int64    `json:"newest,omitempty"`  // when the newest of them was committed, a Unix time
 	Landed  []string `json:"landed,omitempty"`  // own commits it has, as they are or in another form, at most maxUnlanded
+	Pushed  []string `json:"pushed"`            // those of Landed that it has as they are, newest first; nil from a client that did not say
 }
 
 // ReadUnlanded reads the commits of the run that has repo as its workspace, on branch, since since.
@@ -75,7 +76,7 @@ func ReadUnlanded(ctx context.Context, env []string, repo, branch, base string, 
 	if err != nil {
 		return u, err
 	}
-	u.Landed = landed
+	u.Landed, u.Pushed = landed, append([]string{}, landed...)
 
 	tips := []string{head}
 	if own != "" {

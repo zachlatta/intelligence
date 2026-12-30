@@ -3,8 +3,7 @@ package workflow
 // Where an ordinary landing goes (docs/workflows.md, Merge queue, Releases). `intelligence workflow land` is one
 // command for V1 and V2 runs, and routeLand decides for both of them, once the landing itself is allowed (landV1,
 // landAttested): the signed change goes in the merge queue while that lands, or the run lands the ordinary way,
-// with the reason kept in repo_land_requests.direct_why. A V1 run pushes itself then, so its reason waits in an
-// event until it reports the push.
+// with the reason kept in repo_land_requests.direct_why. A V1 run pushes itself then (land_record.go).
 
 import (
 	"cmp"
@@ -176,34 +175,13 @@ func queueGaveBack(ctx context.Context, tx pgx.Tx, r run) (string, error) {
 	return "", nil
 }
 
-// toldToPush says whether r may be about to push what it was told to before: its reservation is open, or it was
-// let go without one for this very range. The queue takes no change that its run may be pushing.
+// toldToPush says whether r may be about to push what it was told to before: its reservation is open, or this very
+// range is one it was told to push and nothing has shown yet. The queue takes no change that its run may be pushing.
 func toldToPush(ctx context.Context, tx pgx.Tx, r run, c runner.LandCheck, now time.Time) (told bool, err error) {
 	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_leases WHERE worker_run_id = $1 AND released_at IS NULL AND expires_at > $3)
+		OR EXISTS (SELECT 1 FROM repo_land_requests WHERE run_id = $1 AND handover IS NULL AND kind = 'land' AND status = 'uncertain' AND land_range = $2)
 		OR coalesce((SELECT u.kind = 'land_unshared' AND strpos(u.text, $2) > 0 FROM workflow_run_events u
 			WHERE u.run_id = $1 AND u.kind IN ('land_reserved', 'land_unshared', 'landed', 'back') ORDER BY u.id DESC LIMIT 1), false)`,
 		r.ID, c.Base+".."+c.Head, now).Scan(&told)
 	return told, err
-}
-
-// recordDirectPush keeps V1 run r's own push l beside the queue's landings, with the reason it was told. A
-// repository with no address that landings know it by has no such row.
-func (e *Engine) recordDirectPush(ctx context.Context, tx pgx.Tx, r run, l LandReport) error {
-	var origin string
-	if err := tx.QueryRow(ctx, "SELECT coalesce(max(origin_url),'') FROM host_repositories WHERE host=$1 AND directory=$2", r.Host, r.Repo).Scan(&origin); err != nil {
-		return err
-	}
-	repo, _ := repoIdentity(r.Repo, r.Host, origin)
-	if !queueRepoRe.MatchString(repo) {
-		return nil
-	}
-	_, err := tx.Exec(ctx, `INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, status, base_sha, landed_sha, land_range, files, pushed,
-			attempts, requested_at, finished_at, detail, direct_why)
-		SELECT $1, $2, $3, $4, $6, 'landed', $5, $6, $5::text || '..' || $6::text, $7, true, 1, $8, $8, 'pushed by the run from its worktree',
-			coalesce((SELECT d.text FROM workflow_run_events d WHERE d.run_id = $2 AND d.kind = '`+landDirectEvent+`'
-				AND d.id > coalesce((SELECT max(p.id) FROM workflow_run_events p WHERE p.run_id = $2 AND p.kind = 'landed'), 0) ORDER BY d.id DESC LIMIT 1),
-				'It pushed without asking to land.')
-		WHERE NOT EXISTS (SELECT 1 FROM repo_land_requests WHERE run_id = $2 AND land_range = $5::text || '..' || $6::text AND handover IS NULL)`,
-		r.Account, r.ID, repo, r.Step, l.Base, l.Landed, l.Files, e.Now())
-	return err
 }
