@@ -43,7 +43,7 @@ import java.util.concurrent.Executors
  * - Enables JS, DOM storage, and WebAudio/MediaStream for AssemblyAI microphone dictation
  * - Appends IntelligenceAndroid/1.0 to the User-Agent so the web UI skips duplicate Web Push prompts
  * - Bridges WebChromeClient.onPermissionRequest(RESOURCE_AUDIO_CAPTURE) to Android RECORD_AUDIO permission
- * - Keeps same-origin navigation inside the WebView and wakes NotificationStreamService once signed in
+ * - Keeps same-origin navigation, and PDW's sign-in page ([PDWSignIn]), inside the WebView and wakes NotificationStreamService once signed in
  * - Opens the system picker for <input type="file"> (photos and files, single or multiple)
  * - Covers a page of the server that cannot be loaded with [RestartScreen]
  * - Saves <a download> links: same-origin URLs through DownloadManager, blob: URLs by reading them in the page and writing them to Downloads
@@ -71,6 +71,10 @@ class WebViewConfigurator(
 
     /** The origin each registered page message listener accepts, by listener name. */
     private val listenerOrigins = mutableMapOf<String, String>()
+    /** The origin whose sign-in page stays in this window, once a page of [signInServer] has named it. */
+    private var signInOrigin: String? = null
+        get() = field.takeIf { signInServer != null && signInServer == UrlNormalizer.originOf(serverUrlProvider()) }
+    private var signInServer: String? = null
     private var selectionScript: ScriptHandler? = null
     private var inputs: PersonInputs? = null
     private var restart: RestartScreen? = null
@@ -195,6 +199,7 @@ class WebViewConfigurator(
         }
         syncDownloadListener()
         syncHapticsListener()
+        syncSignInListener()
         syncSelections()
 
         restart = RestartScreen(
@@ -219,6 +224,7 @@ class WebViewConfigurator(
                     if (request.isForMainFrame) restart?.pageGoesTo(target.toString(), request.isRedirect)
                     return false
                 }
+                if (PDWSignIn.staysHere(signInOrigin, target.toString(), request.isForMainFrame)) return false
                 return try {
                     val viewIntent = Intent(Intent.ACTION_VIEW, target).apply {
                         if (openExternalInNewTask) {
@@ -393,6 +399,7 @@ class WebViewConfigurator(
         restart?.leaving(url) { webView?.loadUrl(url) }
         syncDownloadListener()
         syncHapticsListener()
+        syncSignInListener()
         syncSelections()
         webView?.let { syncPanelCookies(it, url) }
         webView?.loadUrl(url)
@@ -411,7 +418,7 @@ class WebViewConfigurator(
      * Lets the server's own origin post to [name] in the page, following the origin when the server
      * changes. [onMessage] checks the frame and origin of each message itself.
      */
-    private fun syncListener(name: String, onMessage: (data: String?, sourceOrigin: String, isMainFrame: Boolean) -> Unit) {
+    private fun syncListener(name: String, onMessage: (data: String?, sourceOrigin: String, isMainFrame: Boolean, reply: (String) -> Unit) -> Unit) {
         val view = webView ?: return
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
         val wanted = UrlNormalizer.originOf(serverUrlProvider())
@@ -423,8 +430,8 @@ class WebViewConfigurator(
         if (wanted == null || (change != FileTransfers.ListenerChange.ADD && change != FileTransfers.ListenerChange.REPLACE)) {
             return
         }
-        WebViewCompat.addWebMessageListener(view, name, setOf(wanted)) { _, message, sourceOrigin, isMainFrame, _ ->
-            onMessage(message.data, sourceOrigin.toString(), isMainFrame)
+        WebViewCompat.addWebMessageListener(view, name, setOf(wanted)) { _, message, sourceOrigin, isMainFrame, replyProxy ->
+            onMessage(message.data, sourceOrigin.toString(), isMainFrame) { replyProxy.postMessage(it) }
         }
         listenerOrigins[name] = wanted
     }
@@ -432,9 +439,22 @@ class WebViewConfigurator(
     /** Receives tactile cue names from the page and plays them; see [Haptics.handleMessage] for what is ignored. */
     private fun syncHapticsListener() {
         val player = Haptics.viewPlayer(webView ?: return)
-        syncListener(Haptics.LISTENER_NAME) { data, sourceOrigin, isMainFrame ->
+        syncListener(Haptics.LISTENER_NAME) { data, sourceOrigin, isMainFrame, _ ->
             Haptics.handleMessage(serverUrlProvider(), sourceOrigin, isMainFrame, data, player)
         }
+    }
+
+    /** Learns which site's sign-in page is to stay in this window; see [PDWSignIn]. */
+    private fun syncSignInListener() = syncListener(PDWSignIn.LISTENER_NAME) { data, sourceOrigin, isMainFrame, reply ->
+        reply(receiveSignIn(data, sourceOrigin, isMainFrame))
+    }
+
+    /** What the page hears back: the origin it named, or nothing when that is not taken. */
+    internal fun receiveSignIn(data: String?, sourceOrigin: String, isMainFrame: Boolean): String {
+        val origin = PDWSignIn.originFrom(serverUrlProvider(), sourceOrigin, isMainFrame, data) ?: return ""
+        signInOrigin = origin
+        signInServer = UrlNormalizer.originOf(serverUrlProvider())
+        return origin
     }
 
     /** Learns what a person chooses in the page; see [PageSelections]. */
@@ -442,7 +462,7 @@ class WebViewConfigurator(
         val view = webView ?: return
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         val before = listenerOrigins[PageSelections.LISTENER_NAME]
-        syncListener(PageSelections.LISTENER_NAME, ::receiveSelection)
+        syncListener(PageSelections.LISTENER_NAME) { data, sourceOrigin, isMainFrame, _ -> receiveSelection(data, sourceOrigin, isMainFrame) }
         val origin = listenerOrigins[PageSelections.LISTENER_NAME]
         if (origin == before) return
         selectionScript?.remove()
@@ -460,7 +480,7 @@ class WebViewConfigurator(
      * Receives blob: downloads that [FileTransfers.blobFetchScript] reads in the page. Only the
      * server's own origin, in the main frame, can post to it.
      */
-    private fun syncDownloadListener() = syncListener(DOWNLOAD_LISTENER) { data, sourceOrigin, isMainFrame ->
+    private fun syncDownloadListener() = syncListener(DOWNLOAD_LISTENER) { data, sourceOrigin, isMainFrame, _ ->
         if (!isMainFrame || !UrlNormalizer.isSameOrigin(serverUrlProvider(), sourceOrigin)) return@syncListener
         val download = data?.let { FileTransfers.decodeBlobDownload(it) }
         if (download == null) {
