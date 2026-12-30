@@ -15,5 +15,6 @@ type leftovers struct {
 func (l *leftovers) note(int, []string)                                  { l.unchecked = true }
 func (l *leftovers) end(context.Context, int, []string, func() []string) {}
 func (l *leftovers) working(int, []string) bool                          { return false }
+func (l *leftovers) shellGone(int, string) bool                          { return false }
 func (l *leftovers) notEnded() []string                                  { return nil }
 func (l *leftovers) leftAlone() []string                                 { return nil }

@@ -22,6 +22,7 @@ const retryableRequest = ` FROM bot_requests q
  WHERE q.state='open' AND NOT q.historical AND b.status='active' AND b.deleted_at IS NULL
  AND t.kind='message' AND t.status='failed' AND t.settled_at IS NOT NULL AND t.finished_at <= $1 AND t.finished_at > $4
  AND t.retry_of_turn_id IS NULL AND NOT t.start_failed AND NOT t.timed_out AND t.dismissed_at IS NULL AND NOT t.replied
+ AND t.stall_command_id IS NULL
  AND NOT EXISTS (SELECT 1 FROM bot_messages r WHERE r.turn_id=t.id AND r.role='bot' AND NOT r.ack)
  AND NOT EXISTS (SELECT 1 FROM bot_messages r LEFT JOIN bot_requests newer ON newer.asked_message_id=r.id
      WHERE r.thread_id=t.thread_id AND r.role='user' AND r.origin_class='owner' AND r.id>m.id

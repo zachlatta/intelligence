@@ -33,8 +33,8 @@ func TestStalledTurnCheckpoint(t *testing.T) {
 		recover bool
 	}{
 		{"silent", thought(), "", true},
-		{"open action", used("shell", "running"), "", false},
-		{"action already taken", used("shell", "completed"), "", false},
+		{"open remote action", used("remote", "running"), "", false},
+		{"action with a question", used("shell", "completed"), "asked_owner=true", false},
 		{"background", background(), "", false},
 		{"answer coming", said("Here is the result."), "", false},
 		{"held", thought(), "held_reply='pending',reply_held_at=running_at", false},
@@ -156,6 +156,92 @@ func TestStalledTurnRace(t *testing.T) {
 				if f.status() != TurnSucceeded {
 					t.Fatal("lost answer")
 				}
+			}
+		})
+	}
+}
+
+func TestStalledToolHandoff(t *testing.T) {
+	t.Parallel()
+	for _, what := range []string{"completed", "open shell", "answer during stop", "busy", "new input", "extended", "not confirmed"} {
+		t.Run(what, func(t *testing.T) {
+			t.Parallel()
+			status := "completed"
+			if what == "open shell" {
+				status = "running"
+			}
+			f := newStuck(t, false, asked("first"), said("Checking the list."), used("edit_file", "completed"), used("Bash", status))
+			f.ack(f.turnID, "I am checking the list.")
+			f.clock.Add(8 * time.Minute)
+			f.pass()
+			_, ids := f.steers(stuckAgent)
+			if len(ids) != 1 {
+				t.Fatalf("steers %v", ids)
+			}
+			f.finish(ids[0], hostclient.CommandSucceeded, hostclient.CommandResult{}, "")
+			f.entry(stuckAgent, 5, f.clock.Now(), asked(ids[0]))
+			f.report(stuckAgent, "running", new(f.clock.Now()))
+			f.pass()
+			switch what {
+			case "busy":
+				f.entry(stuckAgent, 6, f.clock.Now(), used("edit_file", "completed"))
+			case "new input":
+				f.entry(stuckAgent, 6, f.clock.Now(), asked("followup"))
+			case "extended":
+				f.exec("UPDATE bots SET turn_limit_minutes=30")
+			}
+			f.quiet(90 * time.Second)
+			stops := f.commands(hostclient.CancelAgentKind)
+			if what == "busy" || what == "extended" || what == "new input" {
+				if len(stops) != 0 || f.status() != TurnRunning {
+					t.Fatal("interrupted live work")
+				}
+				return
+			}
+			if len(stops) != 1 || f.status() != TurnRunning {
+				t.Fatalf("expected one conditional stop, got %d", len(stops))
+			}
+			f.e = NewEngine(f.s)
+			f.pass()
+			if f.status() != TurnRunning || len(f.commands(hostclient.CancelAgentKind)) != 1 {
+				t.Fatal("deploy lost pending stop")
+			}
+			f.finish(stops[0].ID, hostclient.CommandSucceeded, map[string]any{"stallStopped": what != "not confirmed"}, "")
+			if what == "not confirmed" {
+				f.pass()
+				if f.status() != TurnRunning {
+					t.Fatal("unconfirmed stop")
+				}
+				return
+			}
+			if what == "open shell" {
+				f.entry(stuckAgent, 4, f.clock.Now(), used("Bash", "canceled"))
+				f.exec("UPDATE transcript_entries SET seq_end=6 WHERE agent_id=$1 AND seq_start=4", stuckAgent)
+			}
+			answer := ""
+			if what == "answer during stop" {
+				answer = "The list is ready."
+			}
+			f.e = NewEngine(f.s)
+			f.agent(stuckAgent, "idle", 6, answer)
+			f.pass()
+			f.quiet(5 * time.Second)
+			if what == "answer during stop" {
+				if f.status() != TurnSucceeded || f.count("SELECT count(*) FROM bot_messages WHERE turn_id=$1 AND body=$2", f.turnID, answer) != 1 {
+					t.Fatal("lost concurrent answer")
+				}
+				return
+			}
+			if f.status() != TurnFailed || f.count(`SELECT count(*) FROM bot_turns t JOIN commands c ON c.id=t.stall_command_id WHERE t.id=$1 AND t.finished_at<t.running_at+interval '10 minutes' AND NOT t.timed_out AND t.handoff_at<t.finished_at AND t.handoff_seq=4 AND c.args->'ifStalled'->'actions'->0->>'name'='edit_file' AND c.args->'ifStalled'->'actions'->1->>'status'=$2`, f.turnID, status) != 1 {
+				t.Fatalf("missing handoff: %s", f.status())
+			}
+			f.reportLeft(f.turnID, map[string]string{"MEMORY.md": "The list was updated."})
+			if f.count("SELECT count(*) FROM bot_files WHERE path='MEMORY.md' AND content='The list was updated.'") != 1 {
+				t.Fatal("edit lost")
+			}
+			f.quiet(10 * time.Minute)
+			if f.count("SELECT count(*) FROM bot_turns WHERE retry_of_turn_id=$1", f.turnID) != 0 || f.count("SELECT count(*) FROM bot_messages m JOIN bot_requests q ON q.asked_message_id=m.id WHERE m.turn_id=$1 AND q.state='open'", f.turnID) != 1 || f.count("SELECT count(*) FROM bot_messages WHERE turn_id=$1 AND ack", f.turnID) != 1 || len(f.commands(hostclient.BotWorkspaceCollectKind)) == 0 {
+				t.Fatal("request, acknowledgement or edits lost, or tools replayed")
 			}
 		})
 	}

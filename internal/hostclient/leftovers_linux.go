@@ -225,6 +225,24 @@ func (l *leftovers) working(daemon int, agents []string) bool {
 	return len(l.running(agents)) > 0
 }
 
+// An open shell is only safe to interrupt if we can see the agent
+// under this daemon and no tool process, even a detached one.
+func (l *leftovers) shellGone(daemon int, agent string) bool {
+	if l.unchecked {
+		return false
+	}
+	seen := false
+	for _, p := range l.last {
+		if p.agent == agent && !p.dead {
+			if p.tool != "" {
+				return false
+			}
+			seen = seen || under(l.last, p, daemon)
+		}
+	}
+	return seen
+}
+
 // end ends the noted commands of agents, which no longer work: SIGTERM, then SIGKILL for what is
 // still there after the grace. What they start meanwhile is noted and ended too. still, if any, is
 // asked before each round of signals which agents may still have theirs ended: one that works again,

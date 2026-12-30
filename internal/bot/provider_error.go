@@ -166,6 +166,13 @@ func clipProviderError(s string) string {
 // its goal must still be active or auditing, and the turn must not have already recorded a
 // checkpoint (which settleGoalTurnTx advances cleanly on its own).
 func canRetryProviderTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
+	// An error may arrive while a conditional stop is in flight. A
+	// handoff with actions must never become a fresh provider attempt.
+	var actions bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns t JOIN commands c ON c.id=t.stall_command_id
+		WHERE t.id=$1 AND c.args->'ifStalled'->'actions' IS NOT NULL)`, t.ID).Scan(&actions); err != nil || actions {
+		return false, err
+	}
 	if t.Kind == "message" {
 		return hasRetryInputTx(ctx, tx, t.ID)
 	}
