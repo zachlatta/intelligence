@@ -168,6 +168,11 @@ func TestAPartIsLiveOnceItsLandingIsVerified(t *testing.T) {
 	f.settled()
 	f.wantLines("checked", "Live: “Fix the gate”. 2 of 3 parts done, 1 still open.")
 
+	// It pushed by itself and did not report it. Its row, made as it finished, is no later landing.
+	f.clock.Add(time.Minute)
+	f.exec(`INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, landed_sha, status, finished_at) VALUES ($1, $2, 'github.com/example/app', 0, $3, $3, 'landed', $4)`,
+		f.ann, runs[0], strings.Repeat("b", 40), f.clock.Now())
+
 	// A check from before the last landing says nothing of that one.
 	f.clock.Add(time.Hour)
 	f.checked(runs[1], true)
@@ -181,6 +186,7 @@ func TestAPartIsLiveOnceItsLandingIsVerified(t *testing.T) {
 	f.exec(`DELETE FROM workflow_run_events WHERE run_id = $1`, runs[1])
 	f.exec(`DELETE FROM workflow_run_live_checks WHERE run_id = $1`, runs[1])
 	sha := strings.Repeat("a", 40)
+	f.exec(`UPDATE workflow_runs SET runtime = 'container' WHERE id = $1`, runs[1])
 	req := f.str(`INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, landed_sha, status, finished_at) VALUES ($1, $2, 'github.com/example/app', 0, $3, $3, 'landed', $4) RETURNING id::text`,
 		f.ann, runs[1], sha, f.clock.Now())
 	f.exec(`INSERT INTO repo_deploy_verifications (account_id, run_id, land_request_id, repo, step, sha, version_url, timeout_seconds, status, finished_at)
