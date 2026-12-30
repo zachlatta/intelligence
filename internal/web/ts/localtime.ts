@@ -7,6 +7,7 @@ const FORMATS: Record<string, Intl.DateTimeFormatOptions> = {
   time: clock,
   clock: { hour: "2-digit", minute: "2-digit", hourCycle: "h23" },
   day: { month: "short", day: "numeric" },
+  date: { year: "numeric", month: "long", day: "numeric" },
   short: { month: "short", day: "numeric", ...clock },
   seconds: { month: "short", day: "numeric", ...clock, second: "2-digit", timeZoneName: "short" },
   weekday: { weekday: "short", month: "short", day: "numeric", ...clock, timeZoneName: "short" },

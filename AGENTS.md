@@ -112,11 +112,12 @@ as a file of its own, `internal/whatsnew/entries/<id>.json`: a new page, tab, bu
 ability, integration or visible behaviour. Fixes, refactors and internal changes do not.
 `internal/whatsnew/entries.json` holds the older entries and is **frozen** by preflight: do not add,
 edit or remove anything in it; put every new entry in `internal/whatsnew/entries/<id>.json`.
-Give it a short plain summary of what the feature is and where to find it, and a demo in
+Give it a short plain summary of what the feature is and where to find it, no date (the server
+records when it first publishes each note, and the page goes by that), and a demo in
 `internal/whatsnew/media/`: every entry has one (the tests fail without it). Make it a GIF of the
 feature in use, or a screenshot of where it shows if nothing moves, captured from a local instance
-with throwaway data, under 1.5 MiB. Never change a released entry's `id`. README's What's New
-section has the format.
+with throwaway data, under 1.5 MiB. Never change a released entry's `id`.
+`internal/whatsnew/entries/README.md` has the format.
 
 - `make preflight` checks it: when the branch changes a page template, style sheet, browser
   script or image under `internal/web` and adds no entry, it fails, and a malformed entry file or a

@@ -26,7 +26,7 @@
   <header>
     <h2>{{.Title}}</h2>
     {{if .Unseen}}<span class="badge blue">New</span>{{end}}
-    <time datetime="{{.Released.Format "2006-01-02"}}">{{.Released.Format "January 2, 2006"}}</time>
+    {{at .Published "date"}}
   </header>
   <p>{{.Summary}}</p>
   {{if .MediaURL}}{{if .Video}}<video class="demo" src="{{.MediaURL}}" autoplay loop muted playsinline aria-label="{{.MediaAlt}}"></video>

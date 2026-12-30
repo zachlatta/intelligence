@@ -378,7 +378,7 @@ func TestWhatsNewFlagsNewEntryWithoutItsDemo(t *testing.T) {
 
 // noteJSON is a valid release note for id, whose demo is <id>.png.
 func noteJSON(id string) string {
-	return `{"id":"` + id + `","released":"2026-01-02","title":"Title","summary":"Summary.","media":"` + id + `.png","mediaAlt":"Alt"}` + "\n"
+	return `{"id":"` + id + `","title":"Title","summary":"Summary.","media":"` + id + `.png","mediaAlt":"Alt"}` + "\n"
 }
 
 // A release note in a file of its own satisfies CheckWhatsNew.
@@ -419,7 +419,7 @@ func TestWhatsNewFlagsABadNoteFile(t *testing.T) {
 	for _, tc := range []struct{ name, file, body, reason string }{
 		{"broken JSON", file, `{"id":`, "not a release note"},
 		{"unknown field", file, strings.Replace(good, `"title"`, `"extra":1,"title"`, 1), `"extra"`},
-		{"bad date", file, strings.Replace(good, "2026-01-02", "2026-02-30", 1), "YYYY-MM-DD"},
+		{"bad date", file, strings.Replace(good, `"title"`, `"released":"2026-02-30","title"`, 1), "YYYY-MM-DD"},
 		{"name is not the id", "internal/whatsnew/entries/other.json", good, "want new-button.json"},
 		{"id also in entries.json", "internal/whatsnew/entries/first.json", noteJSON("first"), "also in entries.json"},
 		{"stray file", "internal/whatsnew/entries/new-button.txt", good, "belong in"},

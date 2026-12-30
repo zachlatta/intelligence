@@ -29,16 +29,16 @@ var (
 // whatsNewEntry is one release note as the What's New page shows it.
 type whatsNewEntry struct {
 	ID, Title, Summary, MediaURL, MediaAlt string
-	Released                               time.Time
+	Published                              time.Time
 	Unseen                                 bool
 }
 
 func (e whatsNewEntry) Video() bool { return strings.HasSuffix(strings.ToLower(e.MediaURL), ".mp4") }
 
 // whatsNewSQL is the release notes, newest first, and whether the reading account has seen each.
-const whatsNewSQL = `SELECT w.id, w.title, w.summary, w.media_url, w.media_alt, w.released_on,
+const whatsNewSQL = `SELECT w.id, w.title, w.summary, w.media_url, w.media_alt, w.published_at,
 	NOT EXISTS (SELECT 1 FROM whats_new_seen s WHERE s.entry_id = w.id AND s.account_id = current_account_id())
-	FROM whats_new w ORDER BY w.released_on DESC, w.position`
+	FROM whats_new w ORDER BY w.published_at DESC, w.position, w.id`
 
 // whatsNewPage lists the release notes, marking those the account had not seen. It writes
 // nothing: whatsnew.js marks them seen through the API once they are shown.
@@ -51,7 +51,7 @@ func whatsNewPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		entries, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (whatsNewEntry, error) {
 			var e whatsNewEntry
-			return e, row.Scan(&e.ID, &e.Title, &e.Summary, &e.MediaURL, &e.MediaAlt, &e.Released, &e.Unseen)
+			return e, row.Scan(&e.ID, &e.Title, &e.Summary, &e.MediaURL, &e.MediaAlt, &e.Published, &e.Unseen)
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

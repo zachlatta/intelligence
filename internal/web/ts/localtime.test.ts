@@ -19,6 +19,7 @@ async function runInZone(zone: string): Promise<[string, string][]> {
       <svg><text id="t3" data-datetime="2026-11-11T18:57:05Z" data-format="day">Nov 11</text></svg>
       <time id="t4" datetime="2026-11-10">November 10, 2026</time>
       <time id="t5" datetime="2026-11-11T18:57:05Z" data-format="clock">18:57</time>
+      <time id="t6" datetime="2026-11-11T18:57:05Z" data-format="date">November 11, 2026</time>
     </body>`,
   });
 
@@ -26,7 +27,7 @@ async function runInZone(zone: string): Promise<[string, string][]> {
     Object.defineProperty(dom.document, "readyState", { configurable: true, value: "complete" });
     loadTSModule("localtime.ts");
 
-    const ids = ["t0", "t1", "t2", "t3", "t4", "t5"];
+    const ids = ["t0", "t1", "t2", "t3", "t4", "t5", "t6"];
     return ids.map((id) => {
       const el = dom.document.getElementById(id) as unknown as HTMLElement;
       return [el.textContent ?? "", el.title ?? ""];
@@ -53,6 +54,7 @@ describe("localtime.ts", () => {
       "Nov 11",
       "November 10, 2026",
       "13:57",
+      "November 11, 2026",
     ]);
     expect(tokyo.map(([text]) => text)).toEqual([
       "3:57 AM",
@@ -61,6 +63,7 @@ describe("localtime.ts", () => {
       "Nov 12",
       "November 10, 2026",
       "03:57",
+      "November 12, 2026",
     ]);
 
     // The title is the full local instant, with its zone.

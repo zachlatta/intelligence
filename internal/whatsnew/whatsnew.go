@@ -1,5 +1,5 @@
-// Package whatsnew holds Intelligence's release notes: what each user-visible feature is, when it
-// shipped and a demo of it. Each is a file of its own, entries/<id>.json (the older ones are together
+// Package whatsnew holds Intelligence's release notes: what each user-visible feature is and a demo
+// of it. Each is a file of its own, entries/<id>.json (the older ones are together
 // in entries.json), with its demo in media/, all built into the binary, and the server syncs them
 // into the whats_new table when it starts, so they read with SQL like all other state. Each
 // account's seen entries are in whats_new_seen, written through POST /api/whats-new/seen.
@@ -36,7 +36,7 @@ var Media embed.FS
 
 const MediaURL = "/whats-new/media/"
 
-// Entries is every release note this build ships, in the order they are listed (notes.Load).
+// Entries is every release note this build ships, in notes.Load's order.
 func Entries() ([]Entry, error) { return notes.Load(entriesFS) }
 
 // MediaType is the content type of a demo file, or "" for a kind a page cannot show.
@@ -57,12 +57,13 @@ func MediaType(name string) string {
 }
 
 // Sync makes the whats_new table hold exactly entries: it adds the new, changes the edited and
-// removes the gone (and with them who had seen them), in one transaction.
+// removes the gone (and with them who had seen them), in one transaction. The database gives each new
+// one its published_at, now, the same for all of one Sync; nothing here ever changes it.
 func Sync(ctx context.Context, p *pgxpool.Pool, entries []Entry) error {
 	return pgx.BeginFunc(ctx, p, func(tx pgx.Tx) error {
 		ids := make([]string, len(entries))
 		for i, e := range entries {
-			if _, err := time.Parse(time.DateOnly, e.Released); err != nil {
+			if _, err := time.Parse(time.DateOnly, e.Released); err != nil && e.Released != "" {
 				return fmt.Errorf("entry %s: released %q is not YYYY-MM-DD", e.ID, e.Released)
 			}
 			media := ""
@@ -70,9 +71,10 @@ func Sync(ctx context.Context, p *pgxpool.Pool, entries []Entry) error {
 				media = MediaURL + e.Media
 			}
 			ids[i] = e.ID
-			if _, err := tx.Exec(ctx, `INSERT INTO whats_new (id, released_on, title, summary, media_url, media_alt, position)
-				VALUES ($1, $2, $3, $4, $5, $6, $7)
-				ON CONFLICT (id) DO UPDATE SET released_on = excluded.released_on, title = excluded.title,
+			// a note with no typed day has the day it was added: a build before published_at goes by it
+			if _, err := tx.Exec(ctx, `INSERT INTO whats_new AS w (id, released_on, title, summary, media_url, media_alt, position)
+				VALUES ($1, coalesce(nullif($2, '')::date, (now() AT TIME ZONE 'utc')::date), $3, $4, $5, $6, $7)
+				ON CONFLICT (id) DO UPDATE SET released_on = coalesce(nullif($2, '')::date, w.released_on), title = excluded.title,
 					summary = excluded.summary, media_url = excluded.media_url, media_alt = excluded.media_alt,
 					position = excluded.position`,
 				e.ID, e.Released, e.Title, e.Summary, media, e.MediaAlt, i); err != nil {

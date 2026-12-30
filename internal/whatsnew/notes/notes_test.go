@@ -15,6 +15,9 @@ func note(id, released string) string {
 	return `{"id":"` + id + `","released":"` + released + `","title":"Title","summary":"Summary.","media":"` + id + `.png","mediaAlt":"Alt"}`
 }
 
+// bare is one without a typed day, the form for a new one.
+func bare(id string) string { return strings.Replace(note(id, ""), `"released":"",`, "", 1) }
+
 func legacy(notes ...string) string { return "[\n" + strings.Join(notes, ",\n") + "\n]\n" }
 
 // folder is a file system with legacy as entries.json and files in entries/, beside its README.
@@ -54,6 +57,12 @@ func TestLoadOrder(t *testing.T) {
 				"newest.json":  note("newest", "2026-01-06"),
 				"between.json": note("between", "2026-01-02"),
 				"oldest.json":  note("oldest", "2025-12-31"),
+			}},
+		{"notes without a day come before the dated ones, by id", "a-bare b-bare newest m-old z-old a-old k-old b-old",
+			map[string]string{
+				"b-bare.json": bare("b-bare"),
+				"newest.json": note("newest", "2026-01-06"),
+				"a-bare.json": bare("a-bare"),
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -122,9 +131,10 @@ func TestLoadRefuses(t *testing.T) {
 		{"entries.json not newest first", legacy(note("one", day), note("two", "2026-01-03")), nil, []string{"entries.json: ", "two", "newest first"}},
 	}
 	for _, bad := range []string{"2026-02-30", "2026/01/01", "not-a-date", "", "2026-1-2", "2026-01-02T00:00:00Z"} {
-		cases = append(cases,
-			refusal{"date " + bad, "[]", one("one.json", note("one", bad)), []string{"entries/one.json: ", "YYYY-MM-DD"}},
-			refusal{"entries.json date " + bad, legacy(note("one", bad)), nil, []string{"entries.json: ", "one", "YYYY-MM-DD"}})
+		cases = append(cases, refusal{"entries.json date " + bad, legacy(note("one", bad)), nil, []string{"entries.json: ", "one", "YYYY-MM-DD"}})
+		if bad != "" { // a note with a file of its own needs no day, but one it gives is a day
+			cases = append(cases, refusal{"date " + bad, "[]", one("one.json", note("one", bad)), []string{"entries/one.json: ", "YYYY-MM-DD"}})
+		}
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

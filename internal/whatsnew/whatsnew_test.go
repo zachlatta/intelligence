@@ -135,7 +135,7 @@ func TestSyncKeepsWhatWasSeen(t *testing.T) {
 		return s
 	}
 	const (
-		order = "SELECT string_agg(id, ' ' ORDER BY released_on DESC, position) FROM whats_new"
+		order = "SELECT string_agg(id, ' ' ORDER BY published_at DESC, position, id) FROM whats_new"
 		seen  = "SELECT string_agg(s::text, ' ' ORDER BY account_id, entry_id) FROM whats_new_seen s"
 	)
 	sync()
@@ -155,11 +155,62 @@ func TestSyncKeepsWhatWasSeen(t *testing.T) {
 	files["entries/new.json"] = &fstest.MapFile{Data: []byte(note("new", "2026-01-02"))}
 	files["entries/late.json"] = &fstest.MapFile{Data: []byte(note("late", "2025-12-31"))}
 	sync()
-	if got := list(order); got != "new b a c late" {
+	if got := list(order); got != "new late b a c" { // a typed day long past does not bury a note that is new here
 		t.Errorf("after: %q", got)
 	}
 	if after := list(seen); after != before {
 		t.Errorf("seen rows changed:\n before %s\n after  %s", before, after)
+	}
+}
+
+// A note is published when Sync first adds it, whatever day its author typed, and stays so.
+func TestSyncKeepsWhenEachWasPublished(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	ctx := context.Background()
+	sync := func(entries ...Entry) {
+		t.Helper()
+		if err := Sync(ctx, d.Owner, entries); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text := func(query string) string {
+		t.Helper()
+		var s string
+		if err := d.Owner.QueryRow(ctx, query).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	const published = "SELECT string_agg(id || ' ' || published_at, ', ' ORDER BY id) FROM whats_new WHERE id IN ('b', 'a')"
+	a, b := Entry{ID: "a", Title: "A", Summary: "a"}, Entry{ID: "b", Title: "B", Summary: "b", Released: "2026-01-02"}
+	sync(b, a) // one deploy
+	if got := text("SELECT count(DISTINCT published_at)::text || ' ' || bool_and(published_at > now() - interval '1 hour') FROM whats_new"); got != "1 true" {
+		t.Fatalf("notes of one deploy: %s, want one time, now", got)
+	}
+	if got := text("SELECT released_on::text FROM whats_new WHERE id = 'a'"); got != text("SELECT (now() AT TIME ZONE 'utc')::date::text") {
+		t.Errorf("a note without a typed day has the day %s", got)
+	}
+	// both have been out for a while
+	if _, err := d.Owner.Exec(ctx, "UPDATE whats_new SET published_at = published_at - interval '3 days', released_on = released_on - 3"); err != nil {
+		t.Fatal(err)
+	}
+	was, day := text(published), text("SELECT released_on::text FROM whats_new WHERE id = 'a'")
+
+	a.Title, b.Released = "A, edited", "2026-05-06"
+	z := Entry{ID: "z", Released: "2025-01-01", Title: "Z", Summary: "z"}
+	for range 2 { // the deploy that edits both and adds z, and a restart
+		sync(b, a, z)
+		if got := text(published); got != was {
+			t.Fatalf("published times moved:\n%s\nwas:\n%s", got, was)
+		}
+	}
+	if got := text("SELECT title || ' ' || released_on FROM whats_new WHERE id = 'a'"); got != "A, edited "+day {
+		t.Errorf("the edited note is %q, want its new title and its day %s", got, day)
+	}
+	// newest first; b and a, of one deploy, stay in the order they were listed in
+	if got := rows(t, d.Readonly); !strings.HasPrefix(got, "z 2025-01-01") || strings.Index(got, "|b ") > strings.Index(got, "|a ") {
+		t.Errorf("order: %q", got)
 	}
 }
 
@@ -187,7 +238,7 @@ func rows(t *testing.T, p interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }) string {
 	t.Helper()
-	r, err := p.Query(context.Background(), "SELECT id, released_on::text, title, summary, media_url, media_alt FROM whats_new ORDER BY released_on DESC, position")
+	r, err := p.Query(context.Background(), "SELECT id, released_on::text, title, summary, media_url, media_alt FROM whats_new ORDER BY published_at DESC, position, id")
 	if err != nil {
 		t.Fatal(err)
 	}

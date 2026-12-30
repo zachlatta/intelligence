@@ -15,6 +15,7 @@ func TestLocalTimeMarkup(t *testing.T) {
 	for _, tc := range []struct{ format, want string }{
 		{"time", `<time datetime="2026-11-11T23:57:05Z" data-format="time" title="2026-11-11T23:57:05Z">23:57 UTC</time>`},
 		{"day", `<time datetime="2026-11-11T23:57:05Z" data-format="day" title="2026-11-11T23:57:05Z">Nov 11</time>`},
+		{"date", `<time datetime="2026-11-11T23:57:05Z" data-format="date" title="2026-11-11T23:57:05Z">November 11, 2026</time>`},
 		{"short", `<time datetime="2026-11-11T23:57:05Z" data-format="short" title="2026-11-11T23:57:05Z">Nov 11 23:57 UTC</time>`},
 		{"seconds", `<time datetime="2026-11-11T23:57:05Z" data-format="seconds" title="2026-11-11T23:57:05Z">Nov 11 23:57:05 UTC</time>`},
 		{"weekday", `<time datetime="2026-11-11T23:57:05Z" data-format="weekday" title="2026-11-11T23:57:05Z">Wed Nov 11 23:57 UTC</time>`},

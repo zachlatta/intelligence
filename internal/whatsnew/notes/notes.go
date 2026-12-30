@@ -8,6 +8,7 @@ package notes
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,8 +22,8 @@ import (
 )
 
 type Entry struct {
-	ID       string `json:"id"`       // a lowercase slug, never changed once released: seen state keys on it
-	Released string `json:"released"` // YYYY-MM-DD
+	ID       string `json:"id"`                 // a lowercase slug, never changed once released: seen state keys on it
+	Released string `json:"released,omitempty"` // YYYY-MM-DD, or none: the list goes by when the server published it
 	Title    string `json:"title"`
 	Summary  string `json:"summary"`            // a few plain sentences: what it is and where to find it
 	Media    string `json:"media,omitempty"`    // a file in media/: a GIF, image or short MP4 demo
@@ -47,9 +48,10 @@ type FileError struct {
 
 func (e *FileError) Error() string { return e.File + ": " + e.Reason }
 
-// Load reads every note in fsys, from ListFile and Dir together, in the order they are listed:
+// Load reads every note in fsys, from ListFile and Dir together. The What's New page lists them by
+// when the server first published each; among those it published at once, in the order given here:
 //
-//  1. newest first by release date;
+//  1. those without a typed day (Released), then newest first by it;
 //  2. on the same date, the notes with a file each before those in ListFile;
 //  3. among notes with a file each, by id, A to Z; among those in ListFile, in the list's order.
 //
@@ -78,7 +80,12 @@ func Load(fsys fs.FS) ([]Entry, error) {
 	}
 	all = append(all, list...)
 	// dates are YYYY-MM-DD, so they sort as text; the sort is stable, so equal dates stay as they are
-	slices.SortStableFunc(all, func(a, b Entry) int { return strings.Compare(b.Released, a.Released) })
+	slices.SortStableFunc(all, func(a, b Entry) int {
+		if a.Released == "" || b.Released == "" {
+			return cmp.Compare(len(a.Released), len(b.Released))
+		}
+		return strings.Compare(b.Released, a.Released)
+	})
 	return all, nil
 }
 
@@ -158,6 +165,9 @@ func parseList(b []byte) ([]Entry, []*FileError) {
 		for _, reason := range check(e) {
 			bad(reason)
 		}
+		if e.Released == "" {
+			bad("it needs a released date (YYYY-MM-DD)")
+		}
 		if i > 0 && e.Released > list[i-1].Released {
 			bad("entries go newest first, but it is newer than the one before it")
 		}
@@ -188,7 +198,7 @@ func check(e Entry) []string {
 	if !slug.MatchString(e.ID) {
 		bad = append(bad, fmt.Sprintf("id %q is not a lowercase slug", e.ID))
 	}
-	if _, err := time.Parse(time.DateOnly, e.Released); err != nil {
+	if _, err := time.Parse(time.DateOnly, e.Released); err != nil && e.Released != "" {
 		bad = append(bad, fmt.Sprintf("released %q is not a date (YYYY-MM-DD)", e.Released))
 	}
 	if strings.TrimSpace(e.Title) == "" {

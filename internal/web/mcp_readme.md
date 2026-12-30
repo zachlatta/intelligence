@@ -58,7 +58,7 @@ one for a wrong table the names most like it: correct the query from it.
 | Resources, usage, diffs | `host_current`, `host_minutes`, `host_days`, `host_filesystems`, `agent_days`, `usage_current`, `workspace_diff_files` |
 | What a succeeded V2 run costs by workflow, provider, model and agent role, last 7 days, and which pair costs over twice the others | `succeeded_run_costs` (`outlier`; NULL: nothing to compare with) |
 | Where ended runs' tokens and cost went (succeeded, canceled, failed, over their cap, carried on by another run) | `ended_run_spend` (pick one `window_hours`: 24, 72 or 168) |
-| Released features (What's New) and which this account has not seen | `whats_new`, `whats_new_unseen` |
+| Released features (What's New), newest first by `published_at`, and which this account has not seen | `whats_new`, `whats_new_unseen` |
 | Broken or soon-ending logins, agents a dead login stopped, and how each was recovered | `login_alerts`, `login_incidents`, `agent_interruptions` (status, outcome, run_id) |
 | Weekly cards closed without owner action, by Monday UTC week of closure | `needs_you_weekly` (zero if absent), `needs_you_history` for individual outcomes |
 | What waits on the owner now, in one list: asks, proposals, permissions, runs, unanswered messages | `needs_you` (`NOT older` for the last 7 days) |

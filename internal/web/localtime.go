@@ -25,6 +25,7 @@ var localFormats = map[string]string{
 	"clock":   "15:04",
 	"time":    "15:04 MST",                // a clock time, in a list of one day's events
 	"day":     "Jan 2",                    // a day, on a chart's axis
+	"date":    "January 2, 2006",          // a day with its year
 	"short":   "Jan 2 15:04 MST",          // a day and time
 	"seconds": "Jan 2 15:04:05 MST",       // a day and time to the second
 	"weekday": "Mon Jan 2 15:04 MST",      // a day of the week, day and time

@@ -4,16 +4,25 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/whatsnew"
 )
 
-// unseenIDs is what the account behind cookie has not seen, read as the browser does: through /api/sql.
+var unseenQuery = regexp.MustCompile(`"(SELECT id, title FROM whats_new_unseen [^"]*)"`)
+
+// unseenIDs is what the account behind cookie has not seen, read as the browser does: with
+// whatsnew.js's own query, through /api/sql.
 func unseenIDs(t *testing.T, h http.Handler, cookies ...*http.Cookie) []string {
 	t.Helper()
-	r := call(t, h, "POST", "/api/sql", `{"query":"SELECT id FROM whats_new_unseen ORDER BY released_on DESC, position"}`, nil, cookies...)
+	query := unseenQuery.FindSubmatch(whatsNewJS)
+	if query == nil {
+		t.Fatal("whatsnew.js has no query of whats_new_unseen")
+	}
+	r := call(t, h, "POST", "/api/sql", `{"query":"`+string(query[1])+`"}`, nil, cookies...)
 	if r.Code != 200 {
 		t.Fatalf("sql: %d %s", r.Code, r.Body)
 	}
@@ -134,6 +143,51 @@ func TestWhatsNew(t *testing.T) {
 	r = call(t, anon(h), "POST", "/api/sql", `{"query":"SELECT count(*) FROM whats_new_seen"}`, nil, otherCookie)
 	if !strings.Contains(r.Body.String(), `[["0"]]`) && !strings.Contains(r.Body.String(), `[[0]]`) {
 		t.Fatalf("another account reads seen rows not its own: %s", r.Body)
+	}
+}
+
+// The page and the unseen list go by when each note was published here, also within a day, and the
+// page shows that time's day, in the reader's zone, not the day an author typed.
+func TestWhatsNewGoesByWhenPublished(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ctx := context.Background()
+	day := func(offset string) (s string) {
+		t.Helper()
+		if err := d.Owner.QueryRow(ctx, "SELECT ((now() AT TIME ZONE 'utc')::date + $1::int)::text", offset).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	apple := whatsnew.Entry{ID: "apple", Released: day("0"), Title: "Apple", Summary: "It is first."}
+	pear := whatsnew.Entry{ID: "pear", Released: day("0"), Title: "Pear", Summary: "It is later the same day."}
+	quince := whatsnew.Entry{ID: "quince", Released: day("-40"), Title: "Quince", Summary: "Its author typed an old day."}
+	// each deploy carries every note so far; the ones before it have been out for a second more
+	for _, deploy := range [][]whatsnew.Entry{{apple}, {apple, pear}, {apple, pear, quince}} {
+		if _, err := d.Owner.Exec(ctx, "UPDATE whats_new SET published_at = published_at - interval '1 second'"); err != nil {
+			t.Fatal(err)
+		}
+		if err := whatsnew.Sync(ctx, d.Owner, deploy); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(unseenIDs(t, h), " "); got != "quince pear apple" {
+		t.Errorf("unseen: %s", got)
+	}
+	body := call(t, h, "GET", "/whats-new", "", nil).Body.String()
+	var shown []string
+	for _, m := range regexp.MustCompile(`<article [^>]*id="([^"]*)"`).FindAllStringSubmatch(body, -1) {
+		shown = append(shown, m[1])
+	}
+	if got := strings.Join(shown, " "); got != "quince pear apple" {
+		t.Errorf("page: %s", got)
+	}
+	var at time.Time
+	if err := d.Owner.QueryRow(ctx, "SELECT published_at FROM whats_new WHERE id = 'quince'").Scan(&at); err != nil {
+		t.Fatal(err)
+	}
+	if want := string(localTime(at, "date")); !strings.Contains(body, want) || !strings.Contains(want, `data-format="date"`) {
+		t.Errorf("the page lacks %s:\n%s", want, body)
 	}
 }
 

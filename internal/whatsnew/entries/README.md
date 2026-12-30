@@ -7,7 +7,6 @@ which holds the older ones and still loads.
 ```json
 {
   "id": "example-note",
-  "released": "2026-01-31",
   "title": "What people can do now",
   "summary": "A few plain sentences: what it is and where to find it.",
   "media": "example-note.png",
@@ -15,5 +14,9 @@ which holds the older ones and still loads.
 }
 ```
 
-The demo goes in `../media/`. Only notes and this README belong in this folder. The repository
-README's What's New section has the rules and the order the notes are listed in.
+A note has no date: the server records when it first publishes each one, and the page lists them by
+that, newest first. `released` (`YYYY-MM-DD`), which older notes have, is optional and only orders
+notes published together.
+
+The demo goes in `../media/`. Only notes and this README belong in this folder. What's New in
+`docs/architecture.md` has the rules and the order the notes are listed in.

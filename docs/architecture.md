@@ -1229,8 +1229,8 @@ its active turn and earlier queued messages end. Uploads use the same account is
 ### What's New
 
 The What's New tab (`/whats-new`) lists each user-visible feature as it ships, newest first: its
-title, release date, a short summary and a demo (a GIF, image or short MP4). When the account has
-entries it has not seen, the tab shows how many on every page (a number, also in the tab's
+title, the day it was published (in the reader's time zone), a short summary and a demo (a GIF, image
+or short MP4). When the account has entries it has not seen, the tab shows how many on every page (a number, also in the tab's
 accessible name: "What's New, 3 unseen") and a note under the top bar names the newest, with See
 what's new and Dismiss.
 
@@ -1241,22 +1241,28 @@ what's new and Dismiss.
   after migrating, it syncs them into `whats_new` (`whatsnew.Sync`): new entries are added, edited
   ones changed, removed ones (and who had seen them) deleted. An entry's `id` keys who has seen it,
   so it never changes once released.
-- The order (`notes.Load`, in `internal/whatsnew/notes`): newest first by `released`; on the same
-  date, entries with a file of their own first, by `id` from A to Z, then those in `entries.json`,
-  in that file's order. `entries.json` itself must go newest first, so its entries always keep their
-  order among themselves.
+- The order, on the page and in the note under the top bar: newest first by `published_at`, when the
+  server first added the entry. The database sets it on insert; no author types it, and no edit,
+  restart or deploy changes it. The page shows its day, so the day always agrees with the order.
+  A build that does not have an entry deletes its row, so after a rollback past it the entry comes
+  back as new. Entries from before the column have the time of the commit that brought them to
+  `main`; those of the very first list, which has no such commit, keep their typed day.
+- Entries one deploy publishes share a time and go by `position` (`notes.Load`, in
+  `internal/whatsnew/notes`): those without `released`, then newest first by it; on the same date,
+  entries with a file of their own first, by `id` from A to Z, then those in `entries.json`, in that
+  file's order. `entries.json` itself must go newest first.
 - Loading refuses, and names the file of: an `id` that repeats (in either form or across the two), a
   file not named after its `id`, an unknown field or anything after the JSON, a `released` that is
-  no real `YYYY-MM-DD` date, a missing title, summary or alt text, a summary that is too long, and
-  anything in `entries/` but entries and its README (hidden files that are not `.json` are ignored).
+  no real `YYYY-MM-DD` date (only `entries.json` must have one), a missing title, summary or
+  alt text, a summary that is too long, and anything in `entries/` but entries and its README (hidden files that are not `.json` are ignored).
 - Seen state is per account, in `whats_new_seen`. `whatsnew.js` (every page loads it) reads
   `whats_new_unseen` through `/api/sql` for the count and the note. The page itself writes nothing:
   it marks the entries it shows unseen (`data-unseen`, with a New badge), and the script then sends
   `POST /api/whats-new/seen` with their ids. Dismissing the note sends the same.
 - **Every change that ships a feature people can see adds an entry**, `entries/<id>.json`, in the
-  same change. It is one JSON object: a lowercase-slug `id`, `released` (the day it lands,
-  `YYYY-MM-DD`), a `title`, a `summary` of a few plain sentences (what it is and where to find it,
-  at most 600 bytes), and a `media` demo in `media/` with `mediaAlt` text.
+  same change. It is one JSON object: a lowercase-slug `id`, a `title`, a `summary` of a few plain
+  sentences (what it is and where to find it, at most 600 bytes), and a `media` demo in `media/` with `mediaAlt` text. It needs no date
+  (`released`, which older ones have, is optional).
   **Every entry has a demo**: a GIF of the feature in use, or, for one with nothing that moves,
   a screenshot of where it shows (a feature with no page of its own still shows somewhere: a badge,
   a column, a log line). Keep each under 1.5 MiB (about 800 pixels wide, 3 frames a second, 64

@@ -636,7 +636,7 @@ func checkWhatsNew(g gitRunner, o Options, mergeBase string, changed []string, m
 	entries, err := parseEntries(b)
 	if err != nil {
 		res.Problems = append(res.Problems, Problem{Check: CheckWhatsNew, Where: entriesPath, Reason: "not a JSON list of entries: " + err.Error(),
-			Fix: "fix the JSON; README's What's New section has the format."})
+			Fix: "fix the JSON; What's New in docs/architecture.md has the format."})
 		return finish(res), nil
 	}
 	now := map[string]bool{}
@@ -736,7 +736,7 @@ func entryFor(changed, added []string, messages []message) Result {
 	res.Problems = append(res.Problems, Problem{Check: CheckWhatsNew, Where: where,
 		Reason: "the web interface changed, but there is no new What's New entry",
 		Fix: "if people can see the change (a new page, tab, button or visible behaviour), add it as a file of its own, " + notesDir +
-			"/<id>.json, with a demo in " + mediaDir + "/ (README's What's New section; " + shotFix + "); if it is a fix, refactor or internal change, " +
+			"/<id>.json, with a demo in " + mediaDir + "/ (" + notesDir + "/README.md has the format; " + shotFix + "); if it is a fix, refactor or internal change, " +
 			"add a `What's-New: none (<why>)` line to a commit message."})
 	return finish(res)
 }
