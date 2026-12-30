@@ -35,6 +35,7 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -655,6 +656,7 @@ func devboxConfig(getenv func(string) string) (*devbox.Reconciler, *devbox.Detec
 		IdleTimeout:       idleTimeout,
 		HardLifetime:      hardLifetime,
 		SSHAuthorizedKeys: sshKeys,
+		GatewayProviders:  prov.GatewayProviders(),
 	}
 	// at teardown, the box's own host client destroys its LUKS header before the Rescue wipe
 	prov.LiveHeaderWipe = rec.HostHeaderWipe(prov.Name())
@@ -1025,6 +1027,22 @@ type hostGateway struct {
 	Agents bool
 }
 
+// hostGatewayProviders are the providers routed through Intelligence's gateway on this host:
+// clientgw.RoutedProviders(home) plus, while gateway mode is routing new agents (HOST_GATEWAY_URL
+// with HOST_GATEWAY_AGENTS=on), its HOST_GATEWAY_PROVIDERS.
+func hostGatewayProviders(home string, g *hostGateway) []string {
+	out := clientgw.RoutedProviders(home)
+	if g != nil && g.Agents {
+		for _, p := range g.Spec.Providers {
+			if !slices.Contains(out, p) {
+				out = append(out, p)
+			}
+		}
+		slices.Sort(out)
+	}
+	return out
+}
+
 // defaultGatewayRelay is the relay's address unless HOST_GATEWAY_RELAY names another. It is kept
 // in agents' env, so it stays the same across restarts.
 const defaultGatewayRelay = "127.0.0.1:13128"
@@ -1292,9 +1310,11 @@ func runHost(ctx context.Context) error {
 	// every 5 minutes: each plan's usage, per login, from each provider's own meter
 	meters := &usage.Reader{Home: home}
 	meters.ProxyEnv = c.MeterEnv // on a devbox the meters reach the providers through the agent proxy too
-	// the providers whose CLIs and Paseo agents run through the client gateway here: the host's own
-	// sign-ins for them are not what its agents use, so they are not read (or alerted on)
-	meters.GatewayProviders = func() []string { return clientgw.RoutedProviders(home) }
+	// the providers whose CLIs and Paseo agents run through Intelligence's gateway here (either via
+	// client-gateway.json or via gateway mode's relay while HOST_GATEWAY_AGENTS=on): the host's own
+	// sign-ins for them are not what its agents use, so they are not read (or alerted on), and
+	// plans.BrokerLogin leaves them on the gateway instead of pinning orchestrators to local leases
+	meters.GatewayProviders = func() []string { return hostGatewayProviders(home, c.Gateway) }
 	b.Usage = &hostclient.UsageSync{Read: meters.Read}
 	// on the server's switch_login: the Claude login every Claude agent on this host uses
 	b.SwitchLogin = func(ctx context.Context, provider, login string) (int, error) {

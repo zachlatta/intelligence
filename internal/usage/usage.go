@@ -125,9 +125,10 @@ type Reader struct {
 	// (HTTPS_PROXY, HTTP_PROXY, NO_PROXY), and every tool the reader runs gets it in its env.
 	ProxyEnv map[string]string
 	// GatewayProviders are the providers whose agents and CLIs on this host run through
-	// Intelligence's gateway (clientgw.RoutedProviders), asked at each read: their own sign-ins
-	// here are not what the agents use, so they are not read (a Source with Gateway set, holding
-	// only leased logins), and an expired one raises nothing. nil: none.
+	// Intelligence's gateway (clientgw.RoutedProviders and, when gateway mode is routing agents,
+	// HOST_GATEWAY_PROVIDERS), asked at each read: their own sign-ins here are not what the agents
+	// use, so they are not read (a Source with Gateway set, holding only leased logins), and an
+	// expired one raises nothing. nil: none.
 	GatewayProviders func() []string
 }
 

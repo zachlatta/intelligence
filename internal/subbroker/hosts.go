@@ -467,15 +467,24 @@ func (b *Broker) RenewHosts(ctx context.Context) (int, error) {
 // its own, with read-only PDW access (internal/pdwtokens); its first lease sync (within a
 // minute) gets them. In the reconciler's transaction.
 func EnableDevboxTx(ctx context.Context, tx pgx.Tx, account int64, host string, now time.Time) error {
+	return EnableDevboxProvidersTx(ctx, tx, account, host, Providers, now)
+}
+
+// EnableDevboxProvidersTx is EnableDevboxTx for a specific provider subset (possibly empty when
+// every provider runs through Intelligence's gateway, keeping read-only PDW access enabled).
+func EnableDevboxProvidersTx(ctx context.Context, tx pgx.Tx, account int64, host string, providers []string, now time.Time) error {
+	if providers == nil {
+		providers = []string{}
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO broker_lease_hosts (account_id, host, kind, providers, lease_hours, enabled, pdw, created_at, updated_at)
 		VALUES ($1, $2, 'devbox', $3, 24, true, true, $4, $4)
 		ON CONFLICT (account_id, host) DO UPDATE SET kind = 'devbox', providers = EXCLUDED.providers, enabled = true, pdw = true, updated_at = EXCLUDED.updated_at`,
-		account, host, Providers, now); err != nil {
+		account, host, providers, now); err != nil {
 		return err
 	}
 	return audit.RecordTx(ctx, tx, audit.Entry{
 		CreatedAt: now, AccountID: audit.AccountID(account), Action: "broker_lease_host.set", ObjectType: "broker_lease_host", ObjectID: host,
-		Summary: map[string]any{"kind": "devbox", "after": map[string]any{"providers": Providers, "lease_hours": 24, "pdw": true}},
+		Summary: map[string]any{"kind": "devbox", "after": map[string]any{"providers": providers, "lease_hours": 24, "pdw": true}},
 	})
 }
 

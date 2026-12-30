@@ -332,6 +332,13 @@ func writeRoots(o *Overlay) error {
 	return writeFileAtomic(o.Roots, buf.Bytes(), 0o644)
 }
 
+// CheckCA says whether data is one or more PEM CA certificates and nothing else: never a private
+// key, which the gateway's own CA file holds beside its certificate. It returns the first
+// certificate's subject.
+func CheckCA(data []byte) (string, error) {
+	return checkCA(data)
+}
+
 // checkCA says whether data is one or more PEM CA certificates and nothing else: never a private
 // key, which the gateway's own CA file holds beside its certificate. It returns the first
 // certificate's subject.

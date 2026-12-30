@@ -29,6 +29,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	deploydevbox "github.com/zachlatta/intelligence/deploy/devbox"
+	"github.com/zachlatta/intelligence/internal/clientgw"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/pdwtokens"
 )
@@ -102,6 +103,8 @@ type RobotProvider struct {
 
 	// Overlay returns the files to install for a box (enrollment), or nil.
 	Overlay func(ctx context.Context, req CreateReq) ([]OverlayFile, error)
+	// gatewayProviders are the V1/both providers routed through the gateway by Overlay.
+	gatewayProviders []string
 	// LiveHeaderWipe, if set, destroys the LUKS header on the running box before the Rescue wipe
 	// (devbox-wipe header --live, through the host client). Best effort: its error is logged.
 	LiveHeaderWipe func(ctx context.Context, providerID string) error
@@ -170,6 +173,9 @@ var (
 )
 
 func (p *RobotProvider) Name() string { return ProviderHetznerAuction }
+
+// GatewayProviders are the V1/both providers enrolled boxes route through Intelligence's gateway.
+func (p *RobotProvider) GatewayProviders() []string { return slices.Clone(p.gatewayProviders) }
 
 // RobotPostDeliveryReserve is how much of the Create deadline the order wait leaves for the work
 // after delivery: Rescue, the install, the reboot and the unlock (4 to 5 minutes when nothing
@@ -1749,6 +1755,14 @@ func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvide
 	enroll.RunnerGatewayAddrs = strings.TrimSpace(getenv("DEVBOXES_RUNNER_GATEWAY_ADDRS"))
 	enroll.RunnerNFT = strings.TrimSpace(getenv("DEVBOXES_RUNNER_NFT"))
 	enroll.RunnerToolsDir = strings.TrimSpace(getenv("DEVBOXES_RUNNER_TOOLS_DIR"))
+	if rawCA := strings.TrimSpace(getenv("DEVBOXES_GATEWAY_CA")); rawCA != "" {
+		ca := []byte(rawCA + "\n")
+		if _, err := clientgw.CheckCA(ca); err != nil {
+			return nil, fmt.Errorf("DEVBOXES_GATEWAY_CA: %w", err)
+		}
+		enroll.GatewayCA = ca
+	}
+	p.gatewayProviders = enroll.GatewayProviders()
 	p.Overlay = func(_ context.Context, req CreateReq) ([]OverlayFile, error) { return enroll.Files(req) }
 	if p.Robot.BaseURL == "" {
 		p.Robot.BaseURL = DefaultRobotURL

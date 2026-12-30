@@ -212,3 +212,64 @@ func TestConcurrentSavesKeepTheLonger(t *testing.T) {
 		}
 	})
 }
+
+func TestSaveBoxSessionHostWritesDeviceMarker(t *testing.T) {
+	dest := t.TempDir()
+	const host = "devbox-20261230-abc123"
+	body := "line\n"
+	sum := sha256.Sum256([]byte(body))
+	hexSum := hex.EncodeToString(sum[:])
+
+	for _, tc := range []struct {
+		kind, name, marker string
+	}{
+		{"claude", "app/s1.jsonl", ".claude/projects/intelligence-run-" + boxA + "/" + BoxDeviceFile},
+		{"codex", boxRollout, ".codex/sessions/intelligence-run-" + boxA + "/" + BoxDeviceFile},
+		{"pi", "app/p1.jsonl", ".pi/agent/sessions/intelligence-run-" + boxA + "/" + BoxDeviceFile},
+		{"antigravity", boxSession, ".intelligence/antigravity-sessions/intelligence-run-" + boxA + "-" + boxSession + "/" + BoxDeviceFile},
+	} {
+		err := SaveBoxSessionHost(dest, boxA, host, tc.kind, tc.name, int64(len(body)), hexSum, func() (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(body)), nil
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.kind, err)
+		}
+		p := filepath.Join(dest, tc.marker)
+		got, err := os.ReadFile(p)
+		if err != nil || string(got) != host+"\n" {
+			t.Errorf("%s marker %s = %q (%v), want %q", tc.kind, tc.marker, got, err, host+"\n")
+		}
+		if st, err := os.Stat(p); err != nil || st.Mode().Perm() != 0o600 {
+			t.Errorf("%s marker mode = %v (%v), want 0600", tc.kind, st.Mode(), err)
+		}
+	}
+
+	// Invalid host names are refused.
+	for _, bad := range []string{"../evil", "UPPER", "has space", "-leading"} {
+		err := SaveBoxSessionHost(dest, boxA, bad, "claude", "app/s2.jsonl", int64(len(body)), hexSum, func() (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(body)), nil
+		})
+		if err == nil {
+			t.Errorf("host %q was accepted", bad)
+		}
+	}
+
+	// Symlink at .intelligence-device is refused.
+	symDest := t.TempDir()
+	boxDir := filepath.Join(symDest, ".claude/projects/intelligence-run-"+boxA)
+	if err := os.MkdirAll(boxDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "victim")
+	if err := errors.Join(os.WriteFile(outside, []byte("keep"), 0o600), os.Symlink(outside, filepath.Join(boxDir, BoxDeviceFile))); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveBoxSessionHost(symDest, boxA, host, "claude", "app/s1.jsonl", int64(len(body)), hexSum, func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader(body)), nil
+	}); err == nil {
+		t.Error("symlinked device marker was accepted")
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "keep" {
+		t.Errorf("outside file changed to %q", b)
+	}
+}

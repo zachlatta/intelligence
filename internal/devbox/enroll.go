@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/clientgw"
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
@@ -53,11 +54,28 @@ type Enrollment struct {
 	GitUserName  string
 	GitUserEmail string
 	// V2 container runner settings (written to host.env when CreateReq.Runtime is container or both).
-	RunnerGatewayURL   string // HOST_RUNNER_GATEWAY_URL
-	RunnerGatewayProxy string // HOST_RUNNER_GATEWAY_PROXY
+	// RunnerGatewayURL and RunnerGatewayProxy also configure gateway mode (HOST_GATEWAY_*) and
+	// client-gateway.{json,token} on V1 Paseo / both boxes when set.
+	RunnerGatewayURL   string // HOST_RUNNER_GATEWAY_URL and HOST_GATEWAY_URL
+	RunnerGatewayProxy string // HOST_RUNNER_GATEWAY_PROXY and HOST_GATEWAY_PROXY
 	RunnerGatewayAddrs string // HOST_RUNNER_GATEWAY_ADDRS
 	RunnerNFT          string // HOST_RUNNER_NFT; default "sudo -n nft"
 	RunnerToolsDir     string // HOST_RUNNER_TOOLS_DIR
+	// GatewayCA is the optional PEM CA certificate installed as client-gateway-ca.crt so V1/both
+	// boxes can also route Antigravity through Intelligence's gateway.
+	GatewayCA []byte
+}
+
+// GatewayProviders are the providers a V1/both devbox routes through Intelligence's gateway when
+// RunnerGatewayURL is configured: claude and codex, plus antigravity when GatewayCA is set.
+func (e *Enrollment) GatewayProviders() []string {
+	if strings.TrimSpace(e.RunnerGatewayURL) == "" {
+		return nil
+	}
+	if len(e.GatewayCA) > 0 {
+		return []string{"claude", "codex", "antigravity"}
+	}
+	return []string{"claude", "codex"}
 }
 
 // Paths on the box.
@@ -107,6 +125,16 @@ ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-
 			hostEnv += "HOST_AGENT_NO_PROXY=" + strings.Join(e.AgentNoProxy, ",") + "\n"
 		}
 	}
+	gwURL := strings.TrimSpace(e.RunnerGatewayURL)
+	gwProxy := strings.TrimSpace(e.RunnerGatewayProxy)
+	paseoGateway := gwURL != "" && req.Runtime != RuntimeContainer
+	if paseoGateway {
+		hostEnv += "HOST_GATEWAY_URL=" + gwURL + "\n"
+		if gwProxy != "" {
+			hostEnv += "HOST_GATEWAY_PROXY=" + gwProxy + "\n"
+		}
+		hostEnv += "HOST_GATEWAY_PROVIDERS=claude,codex\nHOST_GATEWAY_AGENTS=on\n"
+	}
 	if req.Runtime == RuntimeContainer || req.Runtime == RuntimeBoth {
 		pool := req.Pool
 		if pool == "" {
@@ -143,6 +171,29 @@ ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-
 		{Path: strings.TrimPrefix(TailscaleAuthKeyPath, "/"), Mode: 0o600, Data: []byte(e.TailscaleAuthKey + "\n")},
 		{Path: tailscaleJoinDropIn, Mode: 0o644, Data: []byte(join)},
 	}
+	if paseoGateway && req.ClientGatewayToken != "" {
+		if !strings.HasPrefix(req.ClientGatewayToken, "igt_") || strings.ContainsAny(req.ClientGatewayToken, " \t\r\n") {
+			return nil, errors.New("invalid client gateway token for devbox enrollment")
+		}
+		cfg := clientgw.Config{
+			GatewayURL: gwURL,
+			Providers:  e.GatewayProviders(),
+			Proxy:      gwProxy,
+		}
+		if len(e.GatewayCA) > 0 {
+			caPath := home + "client-gateway-ca.crt"
+			files = append(files, OverlayFile{Path: caPath, Mode: 0o644, UID: uid, GID: gid, Data: slices.Clone(e.GatewayCA)})
+			cfg.GatewayCA = "/" + caPath
+		}
+		cfgJSON, err := json.MarshalIndent(cfg, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		files = append(files,
+			OverlayFile{Path: home + "client-gateway.token", Mode: 0o600, UID: uid, GID: gid, Data: []byte(req.ClientGatewayToken + "\n")},
+			OverlayFile{Path: home + "client-gateway.json", Mode: 0o600, UID: uid, GID: gid, Data: append(cfgJSON, '\n')},
+		)
+	}
 	// Configure ~/.gitconfig to read GitHub HTTPS credentials from RAM-only /run/devbox-secrets/git-credentials.
 	var gitCfg strings.Builder
 	gitCfg.WriteString("[credential \"https://github.com\"]\n\thelper =\n\thelper = store --file=" + devboxsecrets.DefaultDir + "/" + devboxsecrets.GitCredentialsFile + "\n[init]\n\tdefaultBranch = main\n")
@@ -173,8 +224,23 @@ ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-
 			}
 		}
 	}
-	// agy runs under the provider wrapper, which renews its leased token for it (internal/agylease).
+	// agy runs under the provider wrapper, which renews its leased token for it (internal/agylease)
+	// or routes through client-gateway.json when configured. In gateway mode, claude and codex run
+	// under the same wrapper so Paseo agents route through the host client's gateway relay.
 	bin := "/home/" + user + "/.local/bin/"
+	if paseoGateway {
+		for _, wrap := range []struct{ prov, cmd string }{
+			{"claude", "/usr/local/bin/claude"},
+			{"codex", "/usr/local/bin/codex"},
+		} {
+			entry, ok := paseoProviders[wrap.prov].(map[string]any)
+			if !ok {
+				entry = map[string]any{}
+				paseoProviders[wrap.prov] = entry
+			}
+			entry["command"] = []string{bin + "intelligence", "sandbox", "exec", "--", wrap.cmd}
+		}
+	}
 	agy, ok := paseoProviders["antigravity"].(map[string]any)
 	if !ok {
 		agy = map[string]any{}
