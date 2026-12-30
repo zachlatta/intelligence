@@ -54,9 +54,12 @@ type GroupItem struct {
 	State json.RawMessage `json:"state"`
 }
 
-// ScheduleProposalHandler reads, checks and changes one schedule of a schedule_update proposal in the
-// proposal's transaction. Implemented by *schedule.Service. States are schedule.Snapshots.
+// ScheduleProposalHandler checks and changes schedules in the decision transaction.
+// *schedule.Service uses ActionSnapshot for one action and Snapshot for group edits.
 type ScheduleProposalHandler interface {
+	PrepareActionTx(context.Context, pgx.Tx, int64, ProposalRequest) (before, proposed []byte, err error)
+	ActionFreshTx(ctx context.Context, tx pgx.Tx, account int64, op string, before []byte) (bool, error)
+	ApplyActionTx(ctx context.Context, tx pgx.Tx, account int64, owner, op string, state []byte, details map[string]any) (after []byte, run string, stale bool, err error)
 	PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64, id string, baseRevision int, patch json.RawMessage) (name string, before, proposed json.RawMessage, err error)
 	// ProposalFreshTx says whether schedule id is still as state has it, but for what firing it moves.
 	ProposalFreshTx(ctx context.Context, tx pgx.Tx, account int64, id string, state json.RawMessage) (bool, error)
@@ -330,14 +333,17 @@ func noVariantWithSource(ctx context.Context, tx pgx.Tx, account int64, items []
 	return bad("%s is a model variant of %s, whose change reaches it: propose them one after the other (nothing was proposed)", variant, source)
 }
 
-// lockGroupSchedulesTx locks the schedules that proposal id changes, if it is a schedule_update. A
+// lockGroupSchedulesTx locks the schedules that proposal id changes, including a single action. A
 // decision calls it before it locks the account, since a schedule that fires is locked first and then
 // starts its run under the account's lock. FOR NO KEY UPDATE, as lockQueue asks of whoever may go on to
 // wait: a run that refers to the schedule is written meanwhile.
 func lockGroupSchedulesTx(ctx context.Context, tx pgx.Tx, account int64, id string) error {
 	_, err := tx.Exec(ctx, `SELECT 1 FROM workflow_schedules s WHERE s.account_id = $2 AND s.id IN (
 		SELECT (i->>'id')::uuid FROM workflow_proposals p, jsonb_array_elements(p.before_state->'items') i
-		WHERE p.id = $1 AND p.account_id = $2 AND p.operation = 'schedule_update') ORDER BY s.id FOR NO KEY UPDATE OF s`, id, account)
+		WHERE p.id = $1 AND p.account_id = $2 AND p.operation = 'schedule_update'
+		UNION ALL
+		SELECT p.object_id::uuid FROM workflow_proposals p WHERE p.id=$1 AND p.account_id=$2
+			AND p.operation IN ('schedule_pause','schedule_resume','schedule_run','schedule_delete')) ORDER BY s.id FOR NO KEY UPDATE OF s`, id, account)
 	return err
 }
 

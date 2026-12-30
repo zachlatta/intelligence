@@ -419,9 +419,6 @@ func TestUpdatesSayWhatChanged(t *testing.T) {
 	}
 }
 
-// What a host key (an agent) may do: create and change, but nothing fires until Zach approves it
-// in a browser; narrowing (pause, delete) is always fine; it may resume or run now only what he
-// approved.
 func TestHostKeySchedulesWaitForBrowserApproval(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -446,8 +443,13 @@ func TestHostKeySchedulesWaitForBrowserApproval(t *testing.T) {
 	if s := f.get(id); s.Status != StatusActive || s.NextFireAt == nil || s.ApprovedBy != "alice" {
 		t.Fatalf("approved: %+v", s)
 	}
-	// Approved: the agent may run it now, pause it and resume it.
-	run, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil)
+	// Even after approval, direct actions require the owner.
+	_, err = f.svc.RunNow(f.ctx, f.account, agent, id, nil)
+	wantStatus(t, err, 403)
+	wantStatus(t, f.svc.Pause(f.ctx, f.account, agent, id), 403)
+	wantStatus(t, f.svc.Resume(f.ctx, f.account, agent, id, nil), 403)
+	wantStatus(t, f.svc.Delete(f.ctx, f.account, agent, id), 403)
+	run, err := f.svc.RunNow(f.ctx, f.account, browser, id, nil)
 	if err != nil || run == "" {
 		t.Fatalf("run now: %q %v", run, err)
 	}
@@ -457,13 +459,13 @@ func TestHostKeySchedulesWaitForBrowserApproval(t *testing.T) {
 	// Run now again while that run is live: skip says so instead of starting another.
 	_, err = f.svc.RunNow(f.ctx, f.account, browser, id, nil)
 	wantStatus(t, err, 409)
-	if err := f.svc.Pause(f.ctx, f.account, agent, id); err != nil {
+	if err := f.svc.Pause(f.ctx, f.account, browser, id); err != nil {
 		t.Fatal(err)
 	}
 	if s := f.get(id); s.Status != StatusPaused || s.NextFireAt != nil {
 		t.Fatalf("paused: %+v", s)
 	}
-	if err := f.svc.Resume(f.ctx, f.account, agent, id, nil); err != nil {
+	if err := f.svc.Resume(f.ctx, f.account, browser, id, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Any change by a host key goes back for approval.
@@ -486,7 +488,7 @@ func TestHostKeySchedulesWaitForBrowserApproval(t *testing.T) {
 	if s := f.get(id); s.Status != StatusActive || s.Cron != "0 6 * * *" || s.EverySeconds != nil || s.NextFireAt == nil {
 		t.Fatalf("after browser update: %+v", s)
 	}
-	if err := f.svc.Delete(f.ctx, f.account, agent, id); err != nil {
+	if err := f.svc.Delete(f.ctx, f.account, browser, id); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.svc.Get(f.ctx, f.account, id); !errors.Is(err, ErrNotFound) {
@@ -577,8 +579,7 @@ func TestUpdateKeepsTheTimeZoneUnlessTheCadenceLeavesCron(t *testing.T) {
 }
 
 // TestAHostCanStageAPausedScheduleForApproval: a host key makes a schedule paused; it fires
-// nothing and the host cannot resume it until a browser approves it, and approval keeps it paused,
-// so the host can resume it at the moment it chooses (a cutover from another scheduler).
+// nothing before approval and stays paused afterward until the owner resumes it.
 func TestAHostCanStageAPausedScheduleForApproval(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -600,7 +601,7 @@ func TestAHostCanStageAPausedScheduleForApproval(t *testing.T) {
 	if s := f.get(id); s.Status != StatusPaused || s.ApprovedAt == nil || s.ApprovedBy != "alice" || s.NextFireAt != nil {
 		t.Fatalf("approved stays paused: %+v", s)
 	}
-	if err := f.svc.Resume(f.ctx, f.account, agent, id, nil); err != nil {
+	if err := f.svc.Resume(f.ctx, f.account, browser, id, nil); err != nil {
 		t.Fatal(err)
 	}
 	if s := f.get(id); s.Status != StatusActive || s.NextFireAt == nil {
@@ -778,22 +779,20 @@ func TestV2SlotDuringAWorkflowSaveIsToldTheV2End(t *testing.T) {
 	}
 }
 
-// TestAnEndedScheduleIsRunByHandOnlyInTheBrowser: a host's key runs an approved schedule by hand until it
-// ends; after that only a browser does, and resuming it gives the key its run back.
 func TestAnEndedScheduleIsRunByHandOnlyInTheBrowser(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	id := f.create(browser, Spec{Every: "1h", MaxRuns: ptr(1), Overlap: OverlapAllow})
-	if _, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil); err != nil {
-		t.Fatalf("a host key's run of an active schedule: %v", err)
+	if _, err := f.svc.RunNow(f.ctx, f.account, browser, id, nil); err != nil {
+		t.Fatalf("an owner's run of an active schedule: %v", err)
 	}
-	if err := f.svc.Pause(f.ctx, f.account, agent, id); err != nil {
+	if err := f.svc.Pause(f.ctx, f.account, browser, id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil); err != nil {
-		t.Fatalf("a host key's run of a paused schedule: %v", err)
+	if _, err := f.svc.RunNow(f.ctx, f.account, browser, id, nil); err != nil {
+		t.Fatalf("an owner's run of a paused schedule: %v", err)
 	}
-	if err := f.svc.Resume(f.ctx, f.account, agent, id, nil); err != nil {
+	if err := f.svc.Resume(f.ctx, f.account, browser, id, nil); err != nil {
 		t.Fatal(err)
 	}
 	f.clock.Set(f.clock.Now().Add(time.Hour))
@@ -802,7 +801,7 @@ func TestAnEndedScheduleIsRunByHandOnlyInTheBrowser(t *testing.T) {
 		t.Fatalf("after its only run the schedule is %s", s.Status)
 	}
 	before := f.runs(id)
-	_, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil)
+	err := checkAction(f.get(id), "schedule_run", f.clock.Now())
 	wantStatus(t, err, 409)
 	if err != nil && !strings.Contains(err.Error(), "ended") {
 		t.Errorf("refusal %q does not say it ended", err)
@@ -818,14 +817,11 @@ func TestAnEndedScheduleIsRunByHandOnlyInTheBrowser(t *testing.T) {
 	}
 	f.ok(f.svc.Update(f.ctx, f.account, browser, id, Patch{MaxRuns: ptr(5)}))
 	f.ok(f.svc.Resume(f.ctx, f.account, browser, id, nil))
-	if _, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil); err != nil {
-		t.Errorf("a host key's run of the resumed schedule: %v", err)
+	if _, err := f.svc.RunNow(f.ctx, f.account, browser, id, nil); err != nil {
+		t.Errorf("an owner's run of the resumed schedule: %v", err)
 	}
 }
 
-// TestAScheduleOutOfSlotsIsRunByHandOnlyInTheBrowser: a paused schedule that could not resume, for its expiry,
-// its runs or its slots, is run by hand only in a browser, as one that has ended is; so is an active one from
-// its expiry on, before the clock gets to it. Within its bounds a paused one still takes a host key's run.
 func TestAScheduleOutOfSlotsIsRunByHandOnlyInTheBrowser(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -857,17 +853,17 @@ func TestAScheduleOutOfSlotsIsRunByHandOnlyInTheBrowser(t *testing.T) {
 				f.tick()
 			}
 			if !tc.active {
-				f.ok(f.svc.Pause(f.ctx, f.account, agent, id))
+				f.ok(f.svc.Pause(f.ctx, f.account, browser, id))
 			}
-			if _, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil); err != nil {
-				t.Fatalf("a host key's run within the bounds: %v", err)
+			if _, err := f.svc.RunNow(f.ctx, f.account, browser, id, nil); err != nil {
+				t.Fatalf("an owner's run within the bounds: %v", err)
 			}
 			if tc.patch != nil {
 				f.ok(f.svc.Update(f.ctx, f.account, browser, id, *tc.patch))
 			}
 			f.clock.Set(f.clock.Now().Add(2 * time.Hour))
 			was, before := f.get(id), f.runs(id)
-			_, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil)
+			err := checkAction(f.get(id), "schedule_run", f.clock.Now())
 			wantStatus(t, err, 409)
 			if err != nil && !strings.Contains(err.Error(), tc.says) {
 				t.Errorf("refusal %q does not say %q", err, tc.says)

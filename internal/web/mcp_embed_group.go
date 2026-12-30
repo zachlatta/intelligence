@@ -165,6 +165,9 @@ func panelFields(r *http.Request) bool {
 	switch {
 	case strings.HasPrefix(r.URL.Path, "/embed/form/workflow-proposals/"):
 		fields = "revision"
+		if !strings.HasPrefix(r.PostForm.Get("token"), "b1.") && !strings.HasSuffix(r.URL.Path, "/undo") {
+			fields += " password"
+		}
 		if strings.HasSuffix(r.URL.Path, "/approve") {
 			fields += " acceptNoLogins secret:"
 		}

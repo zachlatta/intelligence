@@ -15,9 +15,9 @@ func proposalMCPTools() []mcpTool {
 	_ = json.Unmarshal(proposalSchema, &schema)
 	return []mcpTool{
 		{"comment_proposal", "Post an answer or comment in a proposal discussion. Include questionId to complete a dispatched answer job idempotently. Read workflow_proposal_comments and workflow_proposal_question_status with query first. Does not approve or change workflows.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "text"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "text": map[string]any{"type": "string", "minLength": 1, "maxLength": 20000}, "questionId": map[string]any{"type": "integer", "minimum": 1, "description": "Optional dispatched reviewer question id; links one answer and completes its job"}}}, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, nil},
-		{"propose_mutation", "Propose creating, replacing or deleting a workflow, changing several workflows or several schedules in one request, starting a workflow run, or creating, updating or deleting a bot or one of its routines (pause and resume included), changing a model group, or turning a provider's plan on or off, after approval, or at once when an agent approval token sent as the X-Intelligence-Agent-Token header covers it. Returns id, status, approvalURL, and (while pending with PUBLIC_URL configured) a 24h presigned embedURL scoped to that proposal for inline MCP App approval without cookies; without PUBLIC_URL, review pending proposals at approvalURL in a signed-in browser. Call propose_mutation_help first.", schema, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, mcpUIToolMeta()},
+		{"propose_mutation", "Propose creating, replacing or deleting a workflow, changing several workflows or several schedules in one request, asking the owner to pause, resume, run or delete one schedule, starting a workflow run, or creating, updating or deleting a bot or one of its routines (pause and resume included), changing a model group, or turning a provider's plan on or off, after approval, or at once when an agent approval token sent as the X-Intelligence-Agent-Token header covers it. Schedule proposals always need the owner. For a schedule action, external cards also require the owner’s password in Intelligence’s frame. Returns id, status, approvalURL, and (while pending with PUBLIC_URL configured) a 24h presigned embedURL scoped to that proposal for inline MCP App approval without cookies; without PUBLIC_URL, review pending proposals at approvalURL in a signed-in browser. Call propose_mutation_help first.", schema, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, mcpUIToolMeta()},
 		{"withdraw_mutation", "Withdraw this MCP token's pending proposal with a required reason; cannot withdraw another token's or host's proposal.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "reason"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "reason": map[string]any{"type": "string", "minLength": 1, "maxLength": 2000}}}, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, nil},
-		{"show_proposal", "Show an existing workflow proposal in this account again, by id or unique prefix, for the human to review: when they ask to see a proposal or what still needs their input, call this for each pending proposal instead of proposing it again. Returns id, status (workflow_proposal_status.effective_status), approvalURL and, while the proposal is pending and PUBLIC_URL is configured, a fresh 24h presigned embedURL scoped to that proposal, so the MCP App card frames inline Approve and Reject. It creates no proposal and changes no proposal or suggested edit.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "workflow_proposals.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
+		{"show_proposal", "Show an existing workflow proposal in this account again, by id or unique prefix, for the human to review: when they ask to see a proposal or what still needs their input, call this for each pending proposal instead of proposing it again. Returns id, status (workflow_proposal_status.effective_status), approvalURL and, while the proposal is pending and PUBLIC_URL is configured, a fresh 24h presigned embedURL scoped to that proposal, so the MCP App card frames inline Approve and Reject. For a schedule action, either decision needs the owner’s password in the external frame or their signed-in session in Bots. It creates no proposal and changes no proposal or suggested edit.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "workflow_proposals.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
 		{"propose_mutation_help", "Workflow mutation schema, full example, review/undo rules, SQL discovery guidance and the queries and links for what needs owner input.", map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, nil},
 	}
 }
@@ -125,7 +125,7 @@ func (a *app) mcpProposalCall(w http.ResponseWriter, r *http.Request, id json.Ra
 // botShapeNames and botColorNames are what a bot's character is made of, for the help.
 var botShapeNames, botColorNames = strings.Join(bot.AvatarShapes, ", "), strings.Join(bot.AvatarColors, ", ")
 
-var proposalHelp = `One proposal changes one workflow, changes several workflows or several schedules together, starts one run, creates/updates/deletes/brings back one bot, posts one message in Channels, or changes one routine, model group or provider plan, atomically. ` +
+var proposalHelp = `One proposal changes one workflow, changes several workflows or several schedules together, requests one schedule action, starts one run, creates/updates/deletes/brings back one bot, posts one message in Channels, or changes one routine, model group or provider plan, atomically. ` +
 	`For bots: operation=bot_create requires bot {slug, ` +
 	`name, ` +
 	`avatarShape?, ` +
@@ -267,9 +267,11 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`baseRevision guards against workflow_schedules.revision). ` +
 	`Either is one request with one summary, whose card shows the change of each item: approval applies all of them or none, ` +
 	`a change of any one since makes the whole proposal stale, and Undo restores them together. ` +
-	`Only the owner approves a schedule_update. ` +
-	`A schedule keeps firing as it is until then; one that waits for approval itself (a change of only its model or host too) or has ended is refused, ` +
-	`and so is a model variant beside its source workflow. ` +
+	`Only the owner approves a schedule_update. For one schedule use operation=schedule_pause, schedule_resume, schedule_run or schedule_delete with scheduleId, summary and optional baseRevision (workflow_schedules.revision). Include proposedBy and reason. ` +
+	`The same pending action returns the existing proposal. Only the owner decides. Resume and Run now require prior schedule approval and no pending host or model change. ` +
+	`Pause and Delete can be requested while a change waits. Delete also works before first approval. Neither approves any change. An approved staged schedule stays paused until the owner resumes it or approves schedule_resume. ` +
+	`Run now uses the saved input and overlap rule. Delete removes firing history and keeps runs. Only pause and resume support Undo. These actions exclude ended schedules. ` +
+	`For schedule_update, resolve outstanding approvals first. Ended schedules and a model variant beside its source workflow are refused. ` +
 	`summary is safe Markdown (up to 2000 bytes); ` +
 	`make the first line say in plain words what changes for the owner, with no settings names (e.g. "Send the weekly summary on Mondays", ` +
 	`not "schedule_cron: 0 9 * * 1"), then explain why. ` +
@@ -372,9 +374,9 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`or ultrafast; omit it for the default speed). ` +
 	`The example includes a valid complete definition. ` +
 	`For pending proposals when PUBLIC_URL is configured, propose_mutation and proposal-targeted workflow_prefill also return a presigned embedURL (scoped to that account and proposal, valid for 24 hours) ` +
-	`so the MCP App can approve or reject inline without cookies or browser login; ` +
-	`whoever holds the MCP token receives embedURL and therefore technically has the capability to approve or reject that proposal via embedURL, ` +
-	`though agents should let the human review and click Approve or Reject rather than calling embedURL themselves. ` +
+	`so the human can approve or reject in the MCP App. For schedule_pause, schedule_resume, schedule_run and schedule_delete, the link alone cannot decide. ` +
+	`Both decisions require the owner’s password in Intelligence’s external panel or their signed-in session in Bots. Never ask for a password in chat. ` +
+	`For other proposals, whoever holds the MCP token can approve or reject via embedURL. Leave all decisions to the human. ` +
 	`When PUBLIC_URL is not configured, the owner reviews pending proposals at approvalURL in a signed-in browser. Pre-approval works with or without PUBLIC_URL. ` +
 	`To show an existing proposal again, call show_proposal {id}: it writes nothing and returns a fresh embedURL while the proposal is pending. ` +
 	`Proposals expire after seven days. ` +
@@ -408,7 +410,7 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`autoApprove true claims the approval: the request is refused and nothing is filed when no grant covers it. ` +
 	`autoApprove false has the owner review it all the same. ` +
 	`Only the owner approves proposals for the built-in repository setup workflow and its variants. ` +
-	`Never pre-approved: secret slots, automatic triggers, secrets or data access, another project, host or runtime, a changed sign-off, and any schedule_update. ` +
+	`Never pre-approved: secret slots, automatic triggers, secrets or data access, another project, host or runtime, a changed sign-off, and any schedule proposal. ` +
 	`A workflow_update is pre-approved only when the grant covers the change of every workflow in it. ` +
 	`idempotencyKey (or the Idempotency-Key header) makes a retry safe: the same request with the same key returns the first proposal (replayed true) and starts nothing twice. ` +
 	`There is no MCP tool to approve, reject or undo a proposal (undo always requires a signed-in browser).`
@@ -431,7 +433,7 @@ var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":fa
 	`"delete",` +
 	`"run",` +
 	`"workflow_update",` +
-	`"schedule_update",` +
+	`"schedule_update","schedule_pause","schedule_resume","schedule_run","schedule_delete",` +
 	`"bot_create",` +
 	`"bot_update",` +
 	`"bot_delete",` +
@@ -475,6 +477,7 @@ var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":fa
 	`"name":{"type":"string","maxLength":100},` +
 	`"description":{"type":"string"},` +
 	`"definition":{"type":"object","description":"Full replacement definition, as for operation=update"}}}}}},` +
+	`"scheduleId":{"type":"string","format":"uuid","description":"Required for schedule_pause, schedule_resume, schedule_run and schedule_delete"},` +
 	`"schedules":{"type":"array","minItems":1,"maxItems":20,"description":"schedule_update only: the workflow schedules it changes with one summary and one decision, all of them or none","items":{"type":"object","additionalProperties":false,"required":[` +
 	`"scheduleId",` +
 	`"schedule"` +
@@ -511,7 +514,7 @@ var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":fa
 	`"routineId":{"type":"string","description":"bot_routines.id, required for bot_routine_update/bot_routine_delete"},` +
 	`"routine":{"type":"object","additionalProperties":false,"description":"New routine for bot_routine_create, or only what changes for bot_routine_update","properties":{"name":{"type":"string"},"instructions":{"type":"string"},"cron":{"type":"string"},"every":{"type":"string","description":"Duration such as 30m or 2h"},"at":{"type":"string","description":"RFC 3339 time to run once"},"tooLateAfter":{"type":"string"},"tz":{"type":"string"},"host":{"type":"string","description":"Computer it runs on; empty for its bot's"},"gateCommand":{"type":"string"},"isolatedSession":{"type":"boolean"},"overlapPolicy":{"type":"string","enum":["skip","queue"]},"modelClass":{"type":"string","enum":["background","foreground"]},"maxConsecutiveFailures":{"type":"integer","minimum":0,"maximum":100},"postsToMain":{"type":"boolean"},"status":{"type":"string","enum":["active","paused"]}}},` +
 	`"modelGroupId":{"type":"string","description":"model_groups.id or token, required for model_group_update/model_group_delete"},` +
-	`"baseRevision":{"type":"integer","minimum":1,"description":"Optional model_groups.revision guard"},` +
+	`"baseRevision":{"type":"integer","minimum":1,"description":"Optional model_groups.revision or workflow_schedules.revision guard"},` +
 	`"modelGroup":{"type":"object","additionalProperties":false,"description":"New model group, or what changes: name, or members (the whole list, in order)","properties":{"name":{"type":"string","maxLength":100},"members":{"type":"array","maxItems":100,"items":{"type":"object","additionalProperties":false,"required":["provider","model","login"],"properties":{"provider":{"type":"string"},"model":{"type":"string"},"thinking":{"type":"string"},"login":{"type":"string"},"longWindow":{"type":"string","description":"Longest usage_current.window_id of its quota pool"},"eligibleUntil":{"type":"string"},"enabled":{"type":"boolean"}}}}}},` +
 	`"plan":{"type":"object","additionalProperties":false,"required":["provider","enabled"],"description":"plan_update: whether agents may be started with a provider, for the whole server","properties":{"provider":{"type":"string"},"enabled":{"type":"boolean"}}},` +
 	`"proposedBy":{"type":"string","maxLength":500,"description":"Optional Paseo agent id or proposer label; authenticated credential remains authoritative"},` +

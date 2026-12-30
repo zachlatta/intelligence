@@ -396,8 +396,8 @@ or a run's sign-off inline in the chat:
 - **Inline proposal approval.** When `PUBLIC_URL` is configured, `propose_mutation` and
   proposal-targeted `workflow_prefill` results include a presigned `embedURL`
   (`<PUBLIC_URL>/embed/workflow-proposals/{id}?token=...`), which the card frames inside the chat
-  without needing cookies or an embedded login (third-party and partitioned cookies are dropped in
-  sandboxed MCP App hosts). Each token is HMAC-SHA256 signed with a server-only key
+  without cookies. For pause, resume, run now and delete of a schedule, the owner must also
+  enter their password in the external panel to approve or reject. Bots uses the signed-in session. Each token is HMAC-SHA256 signed with a server-only key
   (`EMBED_SIGNING_KEY`, or by default one derived from the database read-only role password), scoped strictly to one account and one proposal UUID,
   expires after 24 hours, and is invalidated automatically if the account's password changes.
   Approve and reject (`POST /embed/api/workflow-proposals/{id}/approve|reject`) require that
@@ -468,7 +468,8 @@ or a run's sign-off inline in the chat:
   proposal's. A schedule changed since (an agent edited it again) is refused with `409` and the
   panel redraws the new version saying why, so a click never approves what was not shown. The
   approval is recorded as the account's browser approval (`approved_by` is its username), and a
-  staged schedule stays paused for its host to resume, as on the schedules page. `show_schedule`
+  staged schedule stays paused until the owner resumes it on the schedules page or approves
+  a `schedule_resume` proposal. `show_schedule`
   writes nothing. The owner-input guide lists schedules waiting for approval and sends agents to it.
 - **Signing off a run.** A run waiting on a sign-off step's ask (an ordinary V1 sign-off, as the
   Factory Task's, or a `requireHumanSignoff` one) or parked for its V2 sign-off (`parked_signoff`)
@@ -587,10 +588,11 @@ or a run's sign-off inline in the chat:
 Threat model. When `PUBLIC_URL` is configured, `propose_mutation`, proposal-targeted
 `workflow_prefill`, `show_proposal` (pending proposals only) and `show_schedule` (schedules waiting
 for approval only) return a presigned `embedURL` in the tool result so inline approval works
-without cookies or a browser session. That means whoever holds the MCP token receives `embedURL`
-and therefore technically has the capability to approve or reject that proposal via `embedURL`
-without a browser login (agents are instructed to leave approval and rejection to the human rather
-than calling `embedURL` themselves); a schedule's `embedURL` likewise lets its holder approve that
+without cookies or a browser session. For `schedule_pause`, `schedule_resume`, `schedule_run`
+and `schedule_delete`, the link alone cannot decide the request. Both decisions require the
+owner's password inside the external panel or their signed-in session in Bots. For other proposals,
+whoever holds the MCP token can approve or reject via `embedURL`. Agents must leave decisions
+to the owner. The separate `show_schedule` link lets its holder approve that
 schedule, keep the current model or decline a first approval by deleting the schedule. `show_agent_token`'s `embedURL` likewise lets its holder approve,
 narrow or deny that one agent token request, with no account password: only keeping or narrowing
 what was asked, only the version the panel showed, and never a request holding a permission the
@@ -738,9 +740,35 @@ per schedule) and starts each run as any workflow run starts, through the run qu
 host capacity and failed run alerts. So a schedule outlives a host, and runs on whichever host the
 workflow (or the schedule's `host`, `auto` for any connected host with the repository) names when
 its slot comes. A run records its schedule in `workflow_runs.schedule_id`, takes the schedule's
-name as its title, and its input ends with a line naming the schedule and how to end it, so the
-agent can stop it when its work is done: a V1 run with `intelligence schedule delete`, a V2 run as
-Ending from a run (below) says.
+name as its title and gets instructions for requesting a stop. A V1 run asks the owner to delete
+the schedule. A V2 run can end its own schedule if authorized (Ending from a run, below).
+
+`intelligence schedule pause|resume|run|delete <id> [--why <text>] [--check <id>]` prints a review link.
+If a bot gets a filing check, repeat the command with the returned `--check` value.
+For the API, send the same request to `POST /api/workflow-proposals` or MCP `propose_mutation`.
+For example, an agent can request an extra run with the following JSON.
+
+```json
+{"operation":"schedule_run","scheduleId":"<id>","baseRevision":2,"summary":"Check the orchard again","reason":"The forecast changed"}
+```
+
+The four operations are `schedule_pause`, `schedule_resume`, `schedule_run` and `schedule_delete`.
+Each takes one schedule ID. The optional `baseRevision` is `workflow_schedules.revision`.
+Only the owner can decide, on the review page or the shared card. Bots uses the signed-in browser.
+Other chat hosts ask the owner to confirm in Intelligence’s password field inside the card.
+Resume and Run now require prior schedule approval and no pending host or model change.
+Pause can stop an active schedule while a change waits. Delete can also remove a schedule
+awaiting its first approval. Neither approves any change. A change to the waiting request
+invalidates the proposal or its Undo.
+Repeating the same pending action returns the existing proposal even with a different reason
+or revision. Each accepted idempotency key replays that proposal after the owner decides. A firing can move the next slot shown at filing. Changes to settings,
+revision or status, an end or deletion invalidate the request.
+
+Pause and Resume can be undone while the resulting schedule is unchanged. Run now uses the
+saved input and overlap rule, starts at most one run and records `started_run_id`. Delete removes
+the firing history and keeps the runs. Neither has Undo. Read the proposal's `object_id` for
+the schedule ID and match its ID to `summary->>'proposal_id'` on the applied schedule audit event.
+The host key identifies the machine. Caller-supplied agent names are self-reported.
 
 - **Cadence.** One of a five-field cron expression in an IANA time zone (`timezone`, UTC by
   default; names, ranges, steps and `@daily`-style macros; a slot in a spring-forward gap runs an
@@ -760,12 +788,8 @@ Ending from a run (below) says.
   schedule ends after its run. A schedule whose workflow is deleted ends too.
 - **Approval.** A schedule made or changed in a signed-in browser is active at once. One made or
   changed with a host key (`intelligence schedule`, so an agent can schedule follow-up work) is
-  `pending_approval` and fires nothing until a browser approves it; a host key can pause or delete
-  any schedule of its account, resume one that was approved, and run one that was approved until it
-  ends; an ended one, one past `expiresAt`, or a paused one with no run or slot left is run by
-  hand only in a browser (409). A host key can stage one
-  (`"paused": true`): it is paused and waits for approval, approval keeps it paused, and the host
-  resumes it when it chooses, so a cutover from another scheduler starts it on the minute. In an
+  `pending_approval` and fires nothing until the owner approves it. A host key can stage one
+  with `"paused": true`. Approval keeps it paused until the owner resumes it. In an
   MCP Apps chat such as T3 Code, `show_schedule` shows a schedule waiting for approval with an
   inline Approve that approves only the version shown (Inline review cards, above).
 - **Approved as read.** Approve in a browser names the version its page showed (`{"version"}`, the
@@ -801,8 +825,9 @@ Ending from a run (below) says.
 one: `201 {"id", "status", "nextFireAt"}`. `PUT /api/workflow-schedules/{id}` changes the fields it
 names (`"maxRuns": 0` and `"expiresAt": ""` clear them; a cadence field replaces the cadence; a new `"cron"` keeps the schedule's `"timezone"` unless it names one, `"timezone"` alone moves a cron schedule, and `"every"` or `"at"` clears it),
 `"runsMayEnd"` lets its V2 runs end it, `DELETE` deletes it (its runs stay), and `POST .../pause`, `.../resume`, `.../approve` (browser
-only, with `{"version"}`: Approved as read, above) and `.../run` (a run now, outside the cadence: `201 {"runId"}`) act on it. Each takes a
-signed-in browser session or a host's bearer key. `/schedules` lists them above the Paseo daemon
+only, with `{"version"}`: Approved as read, above) and `.../run` (a run now, outside the cadence: `201 {"runId"}`) act on it. Create and update accept a browser session or a host key.
+Pause, resume, run and delete require the owner's browser session. A host key gets 403 and
+directions for filing the corresponding proposal. `/schedules` lists them above the Paseo daemon
 schedules.
 
 #### Slots that did not run
@@ -845,7 +870,7 @@ WHERE slot > now() - interval '7 days' GROUP BY 1, 2 ORDER BY 1, 2
 
 #### Ending from a run
 
-A V1 run has its host's key, so it can pause or delete any schedule of the account. A V2 run has no
+A V1 run asks through its host and reports the review link. Its schedule continues until approval. A V2 run has no
 host key, and its agent socket serves none of the schedule routes. It has one action instead:
 `intelligence schedule end <id> [--why <text>]` ends the schedule whose slot started it
 (`internal/schedule/end.go`). The schedule becomes `ended` (with the run and its reason in
@@ -881,7 +906,7 @@ stay. It cannot delete, make, change, pause, resume or run a schedule.
   the schedule means it. Not allowed, or started by hand: not to try, and to say so in its result.
 - **Saved instructions.** A schedule's own input may still say `intelligence schedule delete <id>`.
   Inside a V2 run that command ends the schedule, under the same checks, and says that it did not
-  delete it; `pause` is refused and names `end`. On a V1 host both do what they always did.
+  delete it; `pause` is refused and names `end`. On a V1 host both commands file proposals.
 - **Older CLIs.** A container keeps the CLI it was started with. One from before `end` does not know
   the command, and its `delete` still sends the general request: the socket refuses it (403), says
   that nothing changed and what to do, and the command exits 1. An older host client or server
@@ -2460,7 +2485,7 @@ and with `proposal-approve`, `proposal-reject`, `proposal-edit`, `proposal-withd
 `proposal-approve-privileged`, handling the full proposal lifecycle within the token's scope
 (`all`, `repo`, `workflow`, or `workflows`, matched on the proposal's `workflow_id` and `repo`;
 bot proposals have neither, so only an `all` scope covers them; a `workflow_update` is covered when
-every workflow it changes is, and no token or bot session approves a `schedule_update`).
+every workflow it changes is, and no token or bot session approves a schedule proposal).
 Each proposal permission is off by default and shown as its own checkbox with a one-line risk note
 on `/agent-tokens`. A token or bot session never approves a proposal its own agent or bot filed or
 edited itself (what Zach granted for its own is applied as it is filed: Pre-approved proposals, below), never approves a run proposal that declares secret slots (Zach approves it, and
@@ -2550,7 +2575,7 @@ an agent does in work under way is no such change: *Not proposals*, below.
   covers an agent's own proposal. A session never covers a change to a bot, its routines, a model group or a plan; a bot's own
   routines need no grant (A bot's routines, above).
 - *Never pre-approved, whatever the grant.* Only the owner can approve proposals to run or change
-  the built-in repository setup workflow or its variants, a `schedule_update`, and a `channel_post`, which is posted in the owner's name. Secret grants still require the owner's separate review.
+  the built-in repository setup workflow or its variants, any schedule proposal, and a `channel_post`, which is posted in the owner's name. Secret grants still require the owner's separate review.
   Other exclusions include secret slots, a host the agent picks, an automatic trigger, new or changed `secrets` or
   `pdw`, project, host or runtime; a changed sign-off policy or sign-off step, or steps added, dropped or moved before the
   last one; a workflow with model variants outside the scope; a `workflow_update` in which any one workflow is

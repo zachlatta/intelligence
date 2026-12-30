@@ -32,7 +32,7 @@
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if .NeedsApproval}}{{template "framed-elsewhere" .}}
   <div class="row">
-    <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if .ModelAsked}}Approving changes only its model. It keeps running on the current one until then.{{else if .Staged}}Approving lets its agent start it: it stays paused until its host resumes it.{{else}}Approving lets it start a run at each slot.{{end}}</p>
+    <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if .ModelAsked}}Approving changes only its model. It keeps running on the current one until then.{{else if .Staged}}After approval it stays paused until you resume it.{{else}}Approving lets it start a run at each slot.{{end}}</p>
   </div>
   <section class="substance" aria-label="Schedule details">
     <div class="substance-head">

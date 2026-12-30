@@ -94,6 +94,21 @@ details.compact-more > summary::-webkit-details-marker { display: none; }
 details.compact-more[open] > summary { margin-bottom: 6px; }
 </style>
 </head>
+{{end}}{{define "schedule-decision"}}
+<form data-native {{.Form "approve"}}>
+  <button type="submit" disabled hidden></button>
+  <input type="hidden" name="token" value="{{.Token}}">
+  <input type="hidden" name="theme" value="{{.Theme}}">
+  <input type="hidden" name="revision" value="{{.Revision}}">
+  {{if .Compact}}<input type="hidden" name="compact" value="1">{{end}}
+  <label>Your Intelligence password to decide as {{.Username}}
+    <input type="password" name="password" autocomplete="current-password" required>
+  </label>
+  <div class="actions">
+    <button type="submit" class="primary" data-action="approve" {{.FormButton "approve"}}>Approve</button>
+    <button type="submit" class="danger" data-action="reject" {{.FormButton "reject"}}>Reject</button>
+  </div>
+</form>
 {{end}}{{define "needs-proof"}}
   <p class="muted" id="needs-proof">To decide here, open this request in your signed-in browser.</p>
   <p class="actions"><a href="{{.ReviewPage}}" target="_blank" rel="noopener" data-action="open">Open in Intelligence</a></p>
@@ -151,6 +166,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
   </div>
   {{end}}
   {{with .HostWarning}}<p class="status-bad" id="host-warning">{{.}}</p>{{end}}
+  {{if and .Schedule (not .Bots)}}{{template "schedule-decision" .}}{{else}}
   <div class="compact-actions">
     <form id="reject-form" class="action-form" {{.Form "reject"}}>
       <button type="submit" disabled hidden></button>
@@ -174,6 +190,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
     <summary>Add note</summary>
     <input id="reject-reason" class="reject-reason" name="reason" form="reject-form" type="text" placeholder="Optional reason if declining" aria-label="Optional reason">
   </details>
+  {{end}}
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if .Pending}}{{template "framed-elsewhere" .}}
   <div class="row">
@@ -187,6 +204,12 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
     {{if .WorkflowName}}<p class="substance-wf">{{.WorkflowName}}</p>{{end}}
     {{if .AskerLine}}<p class="muted">{{.AskerLine}}</p>{{end}}
     {{if .Reason}}<p class="substance-summary"><strong>Why:</strong> {{.Reason}}</p>{{end}}
+    {{with .Schedule}}
+    <p class="substance-summary"><strong>{{.Effect}}</strong></p>
+    <p class="substance-meta">Schedule {{.ID}} · {{.Status}} · revision {{.Revision}}</p>
+    <p>Workflow · {{.WorkflowName}}<br>Cadence · {{.Cadence}}<br>Host · {{.Place}}<br>Next slot when requested · {{with .NextFireAt}}{{.UTC}}{{else}}None while paused{{end}}<br>Overlap · {{.Overlap}}</p>
+    {{if eq $.Operation "schedule_run"}}<strong>Full input</strong><pre class="substance-pre" tabindex="0">{{.Input}}</pre>{{end}}
+    {{end}}
     {{if .BotEffects}}
     <ul class="changes">
       {{range .BotEffects}}<li>{{if .Effect}}<strong>{{.Effect}}</strong><br>{{end}}{{.Label}}: {{if .Long}}<pre class="substance-pre" tabindex="0">{{range .Lines}}{{if eq .Kind "added"}}+ {{else if eq .Kind "removed"}}− {{else}}  {{end}}{{.Text}}
@@ -239,6 +262,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
   </div>
   {{end}}
   {{with .HostWarning}}<p class="status-bad" id="host-warning">{{.}}</p>{{end}}
+  {{if and .Schedule (not .Bots)}}{{template "schedule-decision" .}}{{else}}
   <div class="actions">
     <form id="approve-form" class="action-form" {{.Form "approve"}}>
       <button type="submit" disabled hidden></button>
@@ -257,6 +281,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
     </form>
     <input id="reject-reason" class="reject-reason" name="reason" form="reject-form" type="text" placeholder="Rejection reason (optional)" aria-label="Rejection reason (optional)">
   </div>
+  {{end}}
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else}}
   <div class="row">

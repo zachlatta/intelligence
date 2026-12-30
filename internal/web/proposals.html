@@ -237,13 +237,25 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 <div class="crumbs"><a href="/workflow-proposals">Proposals</a><span class="sep">/</span>Review</div>
 <section class="review-hero"><span class="review-hero-icon op-{{.Operation}}" aria-hidden="true">{{.OperationIcon}}</span><div class="review-hero-main">
 <div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span>{{if .IsGroup}}<span class="badge">{{.GroupCount}} bots</span>{{end}}{{if .OwnerOnly}}<span class="badge">Owner only</span>{{end}}{{if not .IsGroup}}<span>{{.Target}}{{if .IsBot}}{{if .BotSlug}} · <code>{{.BotSlug}}</code>{{end}}{{else if eq .Operation "channel_post"}}{{else if .BaseVersion}} · v{{.BaseVersion}}{{else if .IsSeveral}}{{else if eq .Noun "workflow"}} · new workflow{{else}} · {{.Noun}}{{end}}</span>{{end}}</div>
-<h1>{{if .IsGroup}}Change {{.GroupCount}} bots{{else if .Post}}{{if .Post.TopicID}}Reply in {{.Target}}{{else}}Start a topic in {{.Target}}{{end}}{{else if .IsSeveral}}Change {{.Target}}{{else}}Review {{.Target}}{{end}}</h1>
+<h1>{{if .Schedule}}{{.Schedule.Title}} · {{.Target}}{{else if .IsGroup}}Change {{.GroupCount}} bots{{else if .Post}}{{if .Post.TopicID}}Reply in {{.Target}}{{else}}Start a topic in {{.Target}}{{end}}{{else if .IsSeveral}}Change {{.Target}}{{else}}Review {{.Target}}{{end}}</h1>
 <div class="asker-banner" data-asker-kind="{{.AskerKind}}" data-asker-verified="{{.AskerVerified}}">
-  <div><strong>Asked by:</strong> {{if eq .AskerKind "bot"}}{{.AskerName}}{{else if eq .AskerKind "run"}}Run: <a href="/workflow-runs/{{.AskerRunID}}">{{.AskerName}}</a>{{else if eq .AskerKind "agent"}}{{.AskerName}}{{with .AskerHost}} · {{.}}{{end}}{{else if eq .AskerKind "claimed"}}{{if .AskerRunID}}<a href="/workflow-runs/{{.AskerRunID}}">{{.AskerClaimed}}</a>{{else}}{{.AskerClaimed}}{{end}}<span class="asker-badge">claimed — not verified</span>{{with .AskerHost}} · {{.}}{{end}} · {{at .Created "minute"}}{{else}}The asker did not say who it is{{with .AskerHost}} · from <code>{{.}}</code>{{else}} · from <code>{{.Proposer}}</code>{{end}} · {{at .Created "minute"}}{{end}}</div>
+  <div><strong>Asked by:</strong> {{if .Schedule}}{{.Schedule.AskedBy}}{{with .AskerHost}} · {{.}}{{end}}{{else if eq .AskerKind "bot"}}{{.AskerName}}{{else if eq .AskerKind "run"}}Run: <a href="/workflow-runs/{{.AskerRunID}}">{{.AskerName}}</a>{{else if eq .AskerKind "agent"}}{{.AskerName}}{{with .AskerHost}} · {{.}}{{end}}{{else if eq .AskerKind "claimed"}}{{if .AskerRunID}}<a href="/workflow-runs/{{.AskerRunID}}">{{.AskerClaimed}}</a>{{else}}{{.AskerClaimed}}{{end}}<span class="asker-badge">claimed — not verified</span>{{with .AskerHost}} · {{.}}{{end}} · {{at .Created "minute"}}{{else}}The asker did not say who it is{{with .AskerHost}} · from <code>{{.}}</code>{{else}} · from <code>{{.Proposer}}</code>{{end}} · {{at .Created "minute"}}{{end}}</div>
   {{if .Whys}}<p class="asker-reason">Why, for each bot:</p>
   <ul class="asker-reasons" data-proposal-reasons>{{range .Whys}}<li><strong>{{.Bots}}:</strong> {{or .Reason "no reason given"}}</li>{{end}}</ul>
   {{else if .Why}}<p class="asker-reason" data-proposal-reason><strong>Why:</strong> {{.Why}}</p>{{end}}
 </div>
+{{with .Schedule}}
+<dl class="review-facts">
+<div><dt>Schedule</dt><dd>{{if and (eq $.Operation "schedule_delete") (eq $.Status "applied")}}{{.Name}}{{else}}<a href="/schedules/{{.ID}}">{{.Name}}</a>{{end}} · {{.Status}} · revision {{.Revision}}</dd></div>
+<div><dt>Workflow</dt><dd><a href="/workflows/{{.WorkflowID}}">{{.WorkflowName}}</a></dd></div>
+<div><dt>Cadence</dt><dd>{{.Cadence}}</dd></div>
+<div><dt>Host</dt><dd>{{.Place}}</dd></div>
+<div><dt>Next slot when requested</dt><dd>{{with .NextFireAt}}{{at . "minute"}}{{else}}None while paused{{end}}</dd></div>
+<div><dt>Overlap</dt><dd>{{.Overlap}}</dd></div>
+</dl>
+{{if $.Pending}}<p><strong>On approval</strong> · {{.Effect}}</p>{{end}}
+{{if eq $.Operation "schedule_run"}}<h2>Full input</h2><pre class="review-text">{{.Input}}</pre>{{end}}
+{{end}}
 {{if and (eq .Operation "bot_update") .BotEffects}}
 <ul class="effect-list" data-bot-effects>
   {{range .BotEffects}}
@@ -352,6 +364,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 <label for="post-topic">Topic</label><input type="text" id="post-topic" value="{{.Topic}}">{{end}}
 <label for="post-text">Message</label><textarea id="post-text" rows="8" required>{{.Text}}</textarea>
 <div class="review-actions"><button type="submit" class="btn">Save edits</button><span class="meta">Approving stays a separate step.</span></div><p id="edit-post-error" class="error" role="alert"></p></form></details>{{end}}
+{{else with .Schedule}}<p class="meta">Schedule ID · <code>{{.ID}}</code></p>
 {{else}}{{if eq .Operation "run"}}<section class="review-card" id="task"><div class="review-card-head"><div><p class="eyebrow">Task</p><h2>Full task input</h2></div><span class="chip">{{.Target}} · v{{.BaseVersion}}</span></div>
 <div class="task-input md">{{markdown .Input}}</div>
 <details class="review-raw"><summary>Plain text</summary><pre class="review-text">{{.Input}}</pre></details></section>
@@ -389,7 +402,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 <h2><a href="/workflow-proposals/{{.ID}}">{{if .IsGroup}}Change {{.GroupCount}} bots{{if .BotEffects}}: {{(index .BotEffects 0).Effect}}{{end}}{{else if and (eq .Operation "bot_update") .BotEffects}}Change {{.Target}}: {{or (index .BotEffects 0).Effect (index .BotEffects 0).Label}}{{else}}{{.Headline}}{{end}}</a></h2>
 {{if .IsGroup}}<div class="group-bot-strip">{{range .GroupMembers}}<span class="group-bot-pill"><span class="bot-avatar-sm tone-{{.Tone}}" style="width:1.25rem;height:1.25rem;font-size:.7rem" aria-hidden="true">{{.Avatar}}</span>{{.BotName}}</span>{{end}}</div>{{end}}
 {{if and .Pending .AdviceVerdict (not .IsGroup)}}<p class="review-advice v-{{.AdviceVerdict}}" data-advice data-advice-verdict="{{.AdviceVerdict}}"><strong>{{.AdviceSpeaker}}: {{.AdviceVerdictLabel}}.</strong> {{.AdviceReason}}</p>{{else if and .Pending .FromPrimaryBot (not .IsGroup)}}<p class="review-advice muted" data-advice data-advice-self>Own request — no separate advice.</p>{{end}}
-<p class="proposal-row-meta"><span>{{if eq .AskerKind "bot"}}Asked by {{.AskerName}}{{else if eq .AskerKind "run"}}Asked by run {{.AskerName}}{{else if eq .AskerKind "agent"}}Asked by {{.AskerName}}{{else if eq .AskerKind "claimed"}}Claimed: {{.AskerClaimed}}{{else}}Unknown asker{{with .AskerHost}} ({{.}}){{end}}{{end}}</span>{{if .TokenCreated}}<span>{{.Proposer}} · MCP token created {{at .TokenCreated "minute"}}</span>{{end}}{{range .Whys}}<span>Why ({{.Bots}}): {{or .Reason "no reason given"}}</span>{{else}}{{with .Why}}<span>Why: {{.}}</span>{{end}}{{end}}<span>Created {{at .Created "minute"}}</span>{{if not .Decided}}<span>Expires {{at .Expiry "minute"}}</span>{{else}}<span>Decided {{at .Decided "minute"}}</span>{{end}}{{with .Undone}}<span>Undone {{at . "minute"}}</span>{{end}}</p>
+<p class="proposal-row-meta"><span>{{if eq .AskerKind "bot"}}Asked by {{.AskerName}}{{with .AskerHost}} · {{.}}{{end}}{{else if eq .AskerKind "run"}}Asked by run {{.AskerName}}{{else if eq .AskerKind "agent"}}Asked by {{.AskerName}}{{else if eq .AskerKind "claimed"}}Claimed: {{.AskerClaimed}}{{with .AskerHost}} · {{.}}{{end}}{{else}}Unknown asker{{with .AskerHost}} ({{.}}){{end}}{{end}}</span>{{if .TokenCreated}}<span>{{.Proposer}} · MCP token created {{at .TokenCreated "minute"}}</span>{{end}}{{range .Whys}}<span>Why ({{.Bots}}): {{or .Reason "no reason given"}}</span>{{else}}{{with .Why}}<span>Why: {{.}}</span>{{end}}{{end}}<span>Created {{at .Created "minute"}}</span>{{if not .Decided}}<span>Expires {{at .Expiry "minute"}}</span>{{else}}<span>Decided {{at .Decided "minute"}}</span>{{end}}{{with .Undone}}<span>Undone {{at . "minute"}}</span>{{end}}</p>
 {{if or .Dependencies .Dependents}}<p class="proposal-row-meta">{{if .Dependencies}}<span>Waits on: {{range $i, $d := .Dependencies}}{{if $i}}, {{end}}<a href="{{$d.URL}}">{{or $d.Title $d.ShortID}}</a> ({{$d.Status}}){{end}}</span>{{end}}{{if .Dependents}}<span>Blocks: {{range $i, $d := .Dependents}}{{if $i}}, {{end}}<a href="{{$d.URL}}">{{or $d.Title $d.ShortID}}</a> ({{$d.Status}}){{end}}</span>{{end}}</p>{{end}}
 </div></article>{{end}}</div>{{else}}<p class="empty-state">No proposals yet.</p>{{end}}</main></body></html>{{end}}
 

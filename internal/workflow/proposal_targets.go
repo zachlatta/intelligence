@@ -19,12 +19,18 @@ import (
 // plan. Each has a state before and after, and is prepared, applied, undone and checked for being out of
 // date here, whoever decides it: the owner, an agent token, or no one when it was approved in advance.
 
-// targetOperations excludes workflow changes, runs and Channels posts, which have their own handlers.
-var targetOperations = []string{"bot_create", "bot_update", "bot_delete", "bot_unarchive",
-	"bot_routine_create", "bot_routine_update", "bot_routine_delete",
-	"model_group_create", "model_group_update", "model_group_delete", "plan_update"}
+var scheduleActions = []string{"schedule_pause", "schedule_resume", "schedule_run", "schedule_delete"}
 
-// IsTargetOperation reports whether op changes a bot, routine, model group or provider plan.
+// targetOperations excludes workflow changes, runs and Channels posts, which have their own handlers.
+var targetOperations = slices.Concat([]string{"bot_create", "bot_update", "bot_delete", "bot_unarchive",
+	"bot_routine_create", "bot_routine_update", "bot_routine_delete",
+	"model_group_create", "model_group_update", "model_group_delete", "plan_update"}, scheduleActions)
+
+func IsScheduleAction(op string) bool {
+	return slices.Contains(scheduleActions, op)
+}
+
+// IsTargetOperation reports whether op changes one non-workflow target.
 func IsTargetOperation(op string) bool { return slices.Contains(targetOperations, op) }
 
 // IsRoutineOperation reports whether op is about a bot's routine.
@@ -34,11 +40,11 @@ func IsRoutineOperation(op string) bool {
 
 // IsSettingsOperation reports whether op is about a model group or a provider's plan.
 func IsSettingsOperation(op string) bool {
-	return IsTargetOperation(op) && !strings.HasPrefix(op, "bot_")
+	return IsTargetOperation(op) && !strings.HasPrefix(op, "bot_") && !IsScheduleAction(op)
 }
 
 // IsBotOperation reports whether op is about a bot or one of its routines.
-func IsBotOperation(op string) bool { return IsTargetOperation(op) && !IsSettingsOperation(op) }
+func IsBotOperation(op string) bool { return IsTargetOperation(op) && strings.HasPrefix(op, "bot_") }
 
 // ProposalNoun is what op changes, in a word or two.
 func ProposalNoun(op string) string {
@@ -51,7 +57,7 @@ func ProposalNoun(op string) string {
 		return "plan"
 	case IsSettingsOperation(op):
 		return "model group"
-	case op == OpScheduleUpdate:
+	case op == OpScheduleUpdate || IsScheduleAction(op):
 		return "schedule"
 	case op == ChannelPost:
 		return "channel or topic"
@@ -71,8 +77,15 @@ func (r ProposalRequest) checkTarget() error {
 	if !routine && (r.RoutineID != "" || given(r.Routine)) {
 		return bad("routineId and routine are only supported for bot_routine_create, bot_routine_update and bot_routine_delete proposals")
 	}
-	if !group && (r.ModelGroupID != "" || r.BaseRevision != 0 || r.ModelGroup != nil) {
-		return bad("modelGroupId, baseRevision and modelGroup are only supported for model_group_create, model_group_update and model_group_delete proposals")
+	if IsScheduleAction(op) {
+		if !uuidRe.MatchString(r.ScheduleID) || r.BaseRevision < 0 {
+			return bad("%s requires scheduleId and accepts an optional baseRevision", op)
+		}
+	} else if r.ScheduleID != "" {
+		return bad("scheduleId is only for a single schedule action")
+	}
+	if !group && (r.ModelGroupID != "" || r.BaseRevision != 0 && !IsScheduleAction(op) || r.ModelGroup != nil) {
+		return bad("modelGroupId and modelGroup require a model group proposal. baseRevision is for model groups and schedule actions")
 	}
 	if op != "plan_update" && r.Plan != nil {
 		return bad("plan is only supported for plan_update proposals")
@@ -122,7 +135,7 @@ func (r ProposalRequest) checkTarget() error {
 
 // targetObjectID is workflow_proposals.object_id of a proposal of op with state (before or after it).
 func targetObjectID(op string, state []byte) string {
-	if !IsRoutineOperation(op) && !IsSettingsOperation(op) {
+	if !IsRoutineOperation(op) && !IsSettingsOperation(op) && !IsScheduleAction(op) {
 		return ""
 	}
 	var s struct{ ID, Provider string }
@@ -136,6 +149,13 @@ var errNoBotProposals = bad("bot proposals are not enabled on this server")
 
 // prepareTargetTx validates r and is the bot it is about, if any, and the states before and after.
 func (e *Engine) prepareTargetTx(ctx context.Context, tx pgx.Tx, account int64, r ProposalRequest) (string, []byte, []byte, error) {
+	if IsScheduleAction(r.Operation) {
+		if e.ScheduleProposals == nil {
+			return "", nil, nil, bad("schedule proposals are not enabled on this server")
+		}
+		before, proposed, err := e.ScheduleProposals.PrepareActionTx(ctx, tx, account, r)
+		return "", before, proposed, err
+	}
 	if IsSettingsOperation(r.Operation) {
 		before, proposed, err := e.prepareSettingsTx(ctx, tx, account, r)
 		return "", before, proposed, err
@@ -173,6 +193,12 @@ func (e *Engine) undoTargetTx(ctx context.Context, tx pgx.Tx, account int64, act
 }
 
 func (e *Engine) targetFreshTx(ctx context.Context, tx pgx.Tx, account int64, op, botID string, before []byte) (bool, error) {
+	if IsScheduleAction(op) {
+		if e.ScheduleProposals == nil {
+			return false, bad("schedule proposals are not enabled on this server")
+		}
+		return e.ScheduleProposals.ActionFreshTx(ctx, tx, account, op, before)
+	}
 	if IsSettingsOperation(op) {
 		return e.settingsFreshTx(ctx, tx, account, op, before)
 	}

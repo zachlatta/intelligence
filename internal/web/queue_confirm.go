@@ -27,24 +27,33 @@ var confirming sync.Mutex
 // confirmOwner says whether password is that of by, who is signed in; if not, it answers. Each wrong one
 // is a row of the audit log, which is also the count, so a restart forgives none.
 func (a *app) confirmOwner(w http.ResponseWriter, r *http.Request, by workflow.QueueActor, repo, password string) bool {
+	if by.SessionID == "" {
+		workflowMessage(w, http.StatusForbidden, "Sign in to confirm this decision.")
+		return false
+	}
+	return a.confirmPassword(w, r, by.Account, by.Username, password, "merge_queue.confirm", "merge_queue", repo)
+}
+
+// confirmPassword serializes checks and counts failed attempts for this type of confirmation.
+func (a *app) confirmPassword(w http.ResponseWriter, r *http.Request, account int64, username, password, action, kind, id string) bool {
 	confirming.Lock()
 	defer confirming.Unlock()
 	fail := func(err error) bool {
-		log.Printf("merge queue confirmation: %v", err)
+		log.Printf("%s: %v", action, err)
 		workflowMessage(w, http.StatusInternalServerError, "Could not check the password. Please try again.")
 		return false
 	}
 	var wrong int
-	if err := a.cfg.DB.QueryRow(r.Context(), `SELECT count(*) FROM audit_events WHERE account_id = $1 AND action = 'merge_queue.confirm' AND result = $2 AND created_at > $3`,
-		by.Account, audit.ResultRefused, a.cfg.Now().Add(-confirmWindow)).Scan(&wrong); err != nil {
+	if err := a.cfg.DB.QueryRow(r.Context(), `SELECT count(*) FROM audit_events WHERE account_id = $1 AND action = $4 AND result = $2 AND created_at > $3`,
+		account, audit.ResultRefused, a.cfg.Now().Add(-confirmWindow), action).Scan(&wrong); err != nil {
 		return fail(err)
 	}
 	if wrong >= confirmTries {
 		workflowMessage(w, http.StatusTooManyRequests, "Too many tries. Wait 15 minutes.")
 		return false
 	}
-	acct, err := a.store.Authenticate(r.Context(), by.Username, password)
-	if err == nil && acct.ID == by.Account && by.SessionID != "" {
+	acct, err := a.store.Authenticate(r.Context(), username, password)
+	if err == nil && acct.ID == account {
 		return true
 	}
 	if err != nil && !errors.Is(err, accounts.ErrBadCredentials) {
@@ -56,8 +65,8 @@ func (a *app) confirmOwner(w http.ResponseWriter, r *http.Request, by workflow.Q
 	// A caller that hangs up does not take the count with it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 	defer cancel()
-	if err := audit.Record(ctx, a.cfg.DB, audit.Entry{CreatedAt: a.cfg.Now(), AccountID: audit.AccountID(by.Account), Actor: audit.ActorFrom(r.Context()),
-		Action: "merge_queue.confirm", ObjectType: "merge_queue", ObjectID: repo, Result: audit.ResultRefused, Summary: map[string]any{"reason": "wrong_password"}}); err != nil {
+	if err := audit.Record(ctx, a.cfg.DB, audit.Entry{CreatedAt: a.cfg.Now(), AccountID: audit.AccountID(account), Actor: audit.ActorFrom(r.Context()),
+		Action: action, ObjectType: kind, ObjectID: id, Result: audit.ResultRefused, Summary: map[string]any{"reason": "wrong_password"}}); err != nil {
 		return fail(err)
 	}
 	workflowMessage(w, http.StatusForbidden, "The password was not accepted.")

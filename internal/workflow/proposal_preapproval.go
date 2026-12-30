@@ -64,7 +64,7 @@ type Preapproval struct {
 // pre-approval: it is posted in the owner's name, and bots act on it as their word.
 var errChannelPostOwnerOnly = forbidden("only the account owner approves a message to post in Channels: it is posted in their name")
 
-// errScheduleUpdateOwnerOnly refuses a schedule_update to any agent approval token or bot session, as an approval or a
+// errScheduleUpdateOwnerOnly refuses schedule proposals to any agent approval token or bot session, as an approval or a
 // pre-approval, as for a schedule changed with a host's key (schedule.Service.Approve).
 var errScheduleUpdateOwnerOnly = forbidden("only the owner approves a change to a schedule, in Intelligence")
 
@@ -173,6 +173,9 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 			return Filing{}, record(err)
 		}
 	}
+	if claimed && IsScheduleAction(r.Operation) {
+		return Filing{}, refuse(errScheduleUpdateOwnerOnly)
+	}
 	reqs, err := r.each()
 	if err != nil {
 		return Filing{}, err
@@ -219,6 +222,25 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 				return err
 			}
 		}
+		// Return a pending action before a bot's duplicate-question check. Preserve the
+		// original filer's attribution and idempotency key.
+		if IsScheduleAction(r.Operation) {
+			pending, err := pendingActionTx(ctx, tx, account, r)
+			if err != nil {
+				return err
+			}
+			if pending != "" {
+				if err := rememberActionKey(ctx, tx, account, proposer, key, hash, pending); err != nil {
+					return err
+				}
+				r.ProposedBy, _, _, err = scheduleFilerTx(ctx, tx, account, proposer, r.ProposedBy)
+				if err != nil {
+					return err
+				}
+				out = Filing{Replayed: true, Proposals: []FiledProposal{{ID: pending, Status: "pending"}}}
+				return e.auditProposal(ctx, tx, account, pending, "requested", actionDetails(pending, r, proposer))
+			}
+		}
 		waits := with.CheckPending && !claimed && (!wanted || cur.ID == "" || notLive != nil)
 		mayBeOwn := wanted && IsRoutineOperation(r.Operation) && provenTurnOf(ctx) != ""
 		if waits && !mayBeOwn {
@@ -241,6 +263,11 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 			}
 			out.Proposals = append(out.Proposals, FiledProposal{Bot: named[botID], ID: id, Status: "pending", WorkflowID: one.WorkflowID, BotID: botID})
 			if key != "" {
+				if IsScheduleAction(r.Operation) {
+					if err := rememberActionKey(ctx, tx, account, proposer, key, hash, id); err != nil {
+						return err
+					}
+				}
 				if _, err := tx.Exec(ctx, `UPDATE workflow_proposals SET idempotency_key = $2, request_hash = $3 WHERE id = $1`, id, key, hash); err != nil {
 					return err
 				}
@@ -377,11 +404,19 @@ func (r ProposalRequest) each() ([]ProposalRequest, error) {
 
 // filedBefore is what the same agent, of the same bot if it is a bot's, filed with key before (Replayed), or nothing.
 func filedBefore(ctx context.Context, tx pgx.Tx, account int64, proposer, agent, bot, key, hash string) (Filing, error) {
-	rows, err := tx.Query(ctx, `SELECT p.id::text, p.status, coalesce(p.started_run_id::text, ''), coalesce(p.workflow_id::text, ''), coalesce(p.bot_id::text, ''),
-			CASE WHEN p.auto_approved_action <> '' THEN coalesce(p.decided_agent_token_id::text, '') ELSE '' END, p.auto_approved_action, p.pre_approval = 'own_routine', p.request_hash, coalesce(b.slug, '')
-		FROM workflow_proposals p LEFT JOIN bots b ON b.id = p.bot_id
-		WHERE p.account_id = $1 AND p.proposer = $2 AND p.filed_by_agent_id = $3 AND p.idempotency_key = $4
-			AND p.filed_by_bot_id IS NOT DISTINCT FROM $5 ORDER BY p.created_at, p.id`, account, proposer, agent, key, nullableUUID(bot))
+	rows, err := tx.Query(ctx, `WITH matches AS (
+ SELECT id, request_hash FROM workflow_proposals
+ WHERE account_id=$1 AND proposer=$2 AND filed_by_agent_id=$3 AND idempotency_key=$4
+ AND filed_by_bot_id IS NOT DISTINCT FROM $5::uuid
+ AND operation NOT IN ('schedule_pause','schedule_resume','schedule_run','schedule_delete')
+ UNION ALL
+ SELECT proposal_id,request_hash FROM workflow_schedule_action_keys
+ WHERE account_id=$1 AND proposer=$2 AND caller_agent=$3 AND idempotency_key=$4 AND caller_bot=coalesce($5::uuid::text,'')
+ )
+ SELECT p.id::text, p.status, coalesce(p.started_run_id::text, ''), coalesce(p.workflow_id::text, ''), coalesce(p.bot_id::text, ''),
+			CASE WHEN p.auto_approved_action <> '' THEN coalesce(p.decided_agent_token_id::text, '') ELSE '' END, p.auto_approved_action, p.pre_approval = 'own_routine', m.request_hash, coalesce(b.slug, '')
+		FROM matches m JOIN workflow_proposals p ON p.id=m.id AND p.account_id=$1 LEFT JOIN bots b ON b.id = p.bot_id
+ ORDER BY p.created_at, p.id`, account, proposer, agent, key, nullableUUID(bot))
 	if err != nil {
 		return Filing{}, err
 	}
@@ -421,7 +456,7 @@ func (e *Engine) preapprovalTx(ctx context.Context, tx pgx.Tx, t AgentToken, p p
 	if p.op == ChannelPost {
 		return "", errChannelPostOwnerOnly
 	}
-	if p.op == OpScheduleUpdate {
+	if p.op == OpScheduleUpdate || IsScheduleAction(p.op) {
 		return "", errScheduleUpdateOwnerOnly
 	}
 	if p.hasSecretSlots {
@@ -642,7 +677,7 @@ func (e *Engine) applyProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur Ag
 	if p.op == ChannelPost { // posted in the owner's name: never by a grant, whatever checked it
 		return AgentTokenProposalResult{}, errChannelPostOwnerOnly
 	}
-	if p.op == OpScheduleUpdate {
+	if p.op == OpScheduleUpdate || IsScheduleAction(p.op) {
 		return AgentTokenProposalResult{}, errScheduleUpdateOwnerOnly
 	}
 	now := e.Now()

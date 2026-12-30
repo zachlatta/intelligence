@@ -46,7 +46,9 @@ func scheduleError(w http.ResponseWriter, err error) {
 	workflowError(w, err)
 }
 
-func (a *app) routeWorkflowSchedules(mux *http.ServeMux) {
+func (a *app) routeWorkflowSchedules(mux interface {
+	HandleFunc(string, func(http.ResponseWriter, *http.Request))
+}) {
 	mux.HandleFunc("POST /api/workflow-schedules", a.scheduleRoute(a.createSchedule))
 	mux.HandleFunc("PUT /api/workflow-schedules/{id}", a.scheduleRoute(a.updateSchedule))
 	mux.HandleFunc("DELETE /api/workflow-schedules/{id}", a.scheduleRoute(a.scheduleAction("delete")))

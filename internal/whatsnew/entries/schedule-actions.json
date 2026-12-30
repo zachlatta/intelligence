@@ -1,0 +1,8 @@
+{
+  "id": "schedule-actions",
+  "released": "2026-12-30",
+  "title": "Review an agent’s request to pause, resume, run or delete a schedule",
+  "summary": "Open Proposals or the review card in chat to see who asked, why and which schedule will change. Run now shows the full input. You can approve or reject each request. The schedule continues as before while you decide.",
+  "media": "schedule-actions.png",
+  "mediaAlt": "A Run now proposal for Orchard watering shows the requester, schedule, next slot and full input above the owner’s decision buttons."
+}

@@ -47,8 +47,9 @@ type ProposalRequest struct {
 	Summary     string         `json:"summary"`
 	Workflow    *WorkflowState `json:"workflow,omitempty"`
 	// Workflows and Schedules are what a workflow_update or schedule_update changes, all or none.
-	Workflows []WorkflowChange `json:"workflows,omitempty"`
-	Schedules []ScheduleChange `json:"schedules,omitempty"`
+	Workflows  []WorkflowChange `json:"workflows,omitempty"`
+	ScheduleID string           `json:"scheduleId,omitempty"`
+	Schedules  []ScheduleChange `json:"schedules,omitempty"`
 	// Bot lifecycle proposal fields (bot_create, bot_update, bot_delete, bot_unarchive).
 	BotID         string          `json:"botId,omitempty"`
 	BotSlug       string          `json:"botSlug,omitempty"`
@@ -98,8 +99,7 @@ type proposalFilerAgentKey struct{}
 type expectedProposalRevisionKey struct{}
 type decidedTogetherKey struct{}
 
-// WithProposalFilerAgent attaches the server-observed filing agent identity (e.g. X-Paseo-Agent
-// header) to ctx so Propose records it in workflow_proposals.filed_by_agent_id.
+// WithProposalFilerAgent keeps the caller's agent header for attribution and replay.
 func WithProposalFilerAgent(ctx context.Context, agentID string) context.Context {
 	return context.WithValue(ctx, proposalFilerAgentKey{}, caller.Clean(agentID))
 }
@@ -197,6 +197,15 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 	if r.BotIDs != nil {
 		return "", bad("one proposal is for one bot: botIds files several")
 	}
+	if IsScheduleAction(r.Operation) {
+		// Use the same account-serialized replay as the API. Schedule actions
+		// always wait for the owner, even when filed with a grant.
+		filing, err := e.File(ctx, account, proposer, r, Preapproval{})
+		if err != nil {
+			return "", err
+		}
+		return filing.Proposals[0].ID, nil
+	}
 	var id string
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var err error
@@ -236,6 +245,14 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 	}
 	if strings.TrimSpace(r.Summary) == "" || len(r.Summary) > 2000 {
 		return "", "", bad("summary is required (up to 2000 characters)")
+	}
+	filedByAgent, filedByBot := proposalFilerAgentOf(ctx), filingBotOf(ctx)
+	if IsScheduleAction(r.Operation) {
+		var err error
+		r.ProposedBy, filedByAgent, filedByBot, err = scheduleFilerTx(ctx, tx, account, proposer, r.ProposedBy)
+		if err != nil {
+			return "", "", err
+		}
 	}
 	isBot := IsBotOperation(r.Operation)
 	isPost, hasPost := r.Operation == ChannelPost, given(r.Post)
@@ -305,7 +322,7 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 			return "", "", err
 		}
 	default:
-		if !IsRoutineOperation(r.Operation) && !IsSettingsOperation(r.Operation) { // checkTarget has checked those
+		if !IsRoutineOperation(r.Operation) && !IsSettingsOperation(r.Operation) && !IsScheduleAction(r.Operation) { // checkTarget has checked those
 			return "", "", bad("operation must be create, update, delete, run, workflow_update, schedule_update, %s or channel_post", strings.Join(targetOperations, ", "))
 		}
 	}
@@ -537,7 +554,6 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 				return err
 			}
 		}
-		filedByAgent := proposalFilerAgentOf(ctx)
 		var ownerBotID, ownerBotSlug string
 		if r.Operation == "run" {
 			var oerr error
@@ -551,7 +567,7 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 			}
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots,filed_by_agent_id,bot_id,owner_bot_id,owner_bot_slug,reason,filed_by_bot_id,object_id)
-   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid,NULLIF($18,'')::uuid,$19,$20,NULLIF($21,'')::uuid,$22) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent, botID, ownerBotID, ownerBotSlug, r.Reason, filingBotOf(ctx), targetObjectID(r.Operation, b)).Scan(&id); err != nil {
+   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid,NULLIF($18,'')::uuid,$19,$20,NULLIF($21,'')::uuid,$22) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent, botID, ownerBotID, ownerBotSlug, r.Reason, filedByBot, targetObjectID(r.Operation, b)).Scan(&id); err != nil {
 			return err
 		}
 		if len(deps) > 0 {
@@ -568,6 +584,9 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 			}
 		}
 		filed := map[string]any{"operation": r.Operation}
+		if IsScheduleAction(r.Operation) {
+			filed = actionDetails(id, r, proposer)
+		}
 		for key, about := range map[string]string{"workflow_id": r.WorkflowID, "bot_id": botID, "replaces_id": r.ReplacesID} {
 			if about != "" {
 				filed[key] = about
@@ -599,7 +618,13 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 	default:
 		return forbidden("only the owner can decide a proposal here")
 	}
-	after, refusal, err := e.decideOn(ctx, e.p, account, actorUsername, id, action, reason, secrets)
+	var after func(context.Context)
+	var refusal error
+	err := e.CheckingRepository(ctx, func(ctx context.Context) error {
+		var err error
+		after, refusal, err = e.decideOn(ctx, e.p, account, actorUsername, id, action, reason, secrets)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -747,6 +772,17 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 			if wantRev := expectedProposalRevisionOf(ctx); wantRev > 0 && rev != wantRev {
 				return conflict("proposal changed (now revision %d, you reviewed revision %d); reload and review it again", rev, wantRev)
 			}
+		}
+		if IsScheduleAction(operation) {
+			stale, err := e.decideScheduleTx(ctx, tx, account, actorUsername, id, operation, action, rev, before, after)
+			if err != nil {
+				return err
+			}
+			if stale {
+				refusal = conflict("proposal is stale; schedule changed")
+				return set("stale")
+			}
+			return nil
 		}
 		if IsTargetOperation(operation) {
 			botID := ""

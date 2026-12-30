@@ -207,6 +207,9 @@ func (e *Engine) RejectProposalWithAgentToken(ctx context.Context, t AgentToken,
 		if wid != nil {
 			wfID = *wid
 		}
+		if IsScheduleAction(op) {
+			return errScheduleUpdateOwnerOnly
+		}
 		if !agentTokenProposalInScope(cur, op, wfID, repo, before, proposed) {
 			return forbidden("this proposal is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
 		}

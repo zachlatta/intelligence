@@ -178,6 +178,28 @@ with sync_playwright() as p:
     page.wait_for_timeout(250)
     page.screenshot(path=os.path.join(out_dir, "embed-approved.png"), full_page=True)
 
+    for case in json.loads(sys.argv[10]):
+        action, decision = case["action"], case["decision"]
+        tool = mcp("tools/call", {"name": "show_proposal", "arguments": {"id": case["id"]}})
+        frame = ctx.new_page()
+        frame.expose_function("hostToolsCall", lambda raw: mcp("tools/call", json.loads(raw)))
+        frame.set_content(HOST)
+        frame.evaluate(HOST_JS, ["proposal", doc, THEME, {}, tool, "allow-scripts allow-same-origin allow-forms"])
+        card = frame.frame_locator('iframe[data-name="proposal"]')
+        panel = card.frame_locator('iframe.embed-frame')
+        for target in (card, panel):
+            for text in ["Orchard " + action, "Reports app task", "Next slot", "Garden helper", "New forecast",
+                         {"run": "Check the last tree.", "delete": "firing history", "pause": "Pause", "resume": "Resume"}[action]]:
+                target.get_by_text(text).first.wait_for(timeout=10000)
+        panel.locator('input[name="password"]').fill(sys.argv[11])
+        if decision == "overlap":
+            panel.locator("[data-action=approve]").click()
+            panel.get_by_text("overlap skip").first.wait_for(timeout=10000)
+        else:
+            panel.locator("[data-action=" + decision + "]").click()
+            card.get_by_text("Approved" if decision == "approve" else "Rejected").first.wait_for(timeout=10000)
+        frame.close()
+
     # 2. Real T3 Code nested sandbox (allow-scripts allow-forms, NO allow-same-origin) via MCP App.
     ctx_nested = browser.new_context(viewport={"width": 760, "height": 900}, device_scale_factor=2)
     page_nested = ctx_nested.new_page()

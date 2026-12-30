@@ -404,8 +404,7 @@ func TestV2ScheduleEndNeedsTheActiveGeneration(t *testing.T) {
 	}
 }
 
-// V1 stays as it was: the same words in the run's input, and the host key deletes and pauses.
-func TestV1ScheduleStopIsUnchanged(t *testing.T) {
+func TestV1ScheduleStopRequestsOwnerDecision(t *testing.T) {
 	t.Parallel()
 	g := newEndRig(t)
 	sendReport(t, g.h, wfReport())
@@ -425,24 +424,21 @@ func TestV1ScheduleStopIsUnchanged(t *testing.T) {
 	}
 	id := make1()
 	g.slot()
-	want := "Check the price.\n\n---\nScheduled run of “Price watch” (Intelligence schedule " + id + "), slot 2027-03-01T10:00:00Z. " +
-		"It runs unattended on a schedule; to end the schedule, run: intelligence schedule delete " + id
-	if got := g.str(`SELECT input FROM workflow_runs WHERE schedule_id = $1`, id); got != want {
-		t.Fatalf("a V1 run's input:\n%s\nwant\n%s", got, want)
-	}
-	if c, out := g.exec(env, "schedule", "pause", id); c != 0 || g.status(id) != "paused" {
-		t.Fatalf("V1 pause: exit %d %s", c, out)
-	}
-	if c, out := g.exec(env, "schedule", "resume", id); c != 0 || g.status(id) != "active" {
-		t.Fatalf("V1 resume: exit %d %s", c, out)
+	input := g.str(`SELECT input FROM workflow_runs WHERE schedule_id = $1`, id)
+	for _, want := range []string{"intelligence schedule delete " + id, "until the owner", "result", "do not claim"} {
+		if !strings.Contains(input, want) {
+			t.Errorf("missing %q in %s", want, input)
+		}
 	}
 	if c, out := g.exec(env, "schedule", "end", id); c == 0 || !strings.Contains(out, "V2") {
 		t.Fatalf("end outside a container: exit %d %s", c, out)
 	}
-	if c, out := g.exec(env, "schedule", "delete", id); c != 0 || !strings.Contains(out, "deleted schedule "+id+"; its runs stay") {
-		t.Fatalf("V1 delete: exit %d %s", c, out)
+	for range 2 {
+		if c, out := g.exec(env, "schedule", "delete", id); c != 0 || !strings.Contains(out, "Nothing changed yet") || !strings.Contains(out, "/workflow-proposals/") {
+			t.Fatalf("V1 delete %d %s", c, out)
+		}
 	}
-	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_schedules WHERE id = $1`, id); n != 0 {
-		t.Fatal("a V1 delete kept the schedule")
+	if g.status(id) != "active" || countRows(t, g.d, `SELECT count(*) FROM workflow_proposals WHERE object_id=$1 AND operation='schedule_delete' AND status='pending'`, id) != 1 {
+		t.Fatal("want one request and a running schedule")
 	}
 }

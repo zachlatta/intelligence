@@ -61,7 +61,7 @@ func ReadFiling(ctx context.Context, tx pgx.Tx, account int64, bot string, r Pro
 }
 
 func readFiling(ctx context.Context, tx pgx.Tx, account int64, bot string, r ProposalRequest, bots BotProposalHandler, now time.Time) (LiveState, error) {
-	out := LiveState{Outcome: LiveAsk, Source: "workflow_proposal_status", Scope: strings.TrimSpace(r.Operation + " " + r.WorkflowID + r.ModelGroupID + r.BotID + r.BotSlug + " " + r.RoutineID + r.Repo),
+	out := LiveState{Outcome: LiveAsk, Source: "workflow_proposal_status", Scope: strings.TrimSpace(r.Operation + " " + r.WorkflowID + r.ScheduleID + r.ModelGroupID + r.BotID + r.BotSlug + " " + r.RoutineID + r.Repo),
 		State: "the same is not proposed already, nor turned down by the owner"}
 	var deps []resolvedDep
 	if r.Operation == "run" {
@@ -160,7 +160,7 @@ func sameProposalsTx(ctx context.Context, tx pgx.Tx, account int64, r ProposalRe
 			if !slices.Equal(theirs, deps) {
 				continue
 			}
-		case "delete", "bot_delete": // there is one way to
+		case "delete", "bot_delete", "schedule_pause", "schedule_resume", "schedule_run", "schedule_delete": // there is one way to
 		case ChannelPost:
 			if !bytes.Equal(postChange(f.proposed), wanted) {
 				continue
@@ -210,6 +210,9 @@ func filingChange(ctx context.Context, tx pgx.Tx, account int64, r ProposalReque
 			if change, err = groupFiling(ctx, sp, account, r, bots); err != nil {
 				return err
 			}
+			return errUndo
+		case IsScheduleAction(r.Operation):
+			objectID = strings.ToLower(r.ScheduleID)
 			return errUndo
 		case IsTargetOperation(r.Operation):
 			if err := r.checkTarget(); err != nil {

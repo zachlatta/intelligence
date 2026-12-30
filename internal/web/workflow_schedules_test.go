@@ -120,13 +120,6 @@ func TestHostKeySchedulesWaitForApproval(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/approve", versionBody(shownVersion(t, h, id, "approve")), sameOriginFetch); rec.Code != http.StatusNoContent || scheduleStatus(t, h, id) != "active" {
 		t.Fatalf("browser approve = %d %s", rec.Code, rec.Body)
 	}
-	// A run's stop condition ends its own schedule with the host's key.
-	if rec := call(t, anon(h), http.MethodPost, "/api/workflow-schedules/"+id+"/pause", `{}`, asHost); rec.Code != http.StatusNoContent {
-		t.Fatalf("host pause = %d %s", rec.Code, rec.Body)
-	}
-	if rec := call(t, anon(h), http.MethodDelete, "/api/workflow-schedules/"+id, `{}`, asHost); rec.Code != http.StatusNoContent {
-		t.Fatalf("host delete = %d %s", rec.Code, rec.Body)
-	}
 }
 
 func TestSchedulePagesListAndEditWorkflowSchedules(t *testing.T) {
@@ -180,9 +173,9 @@ func TestSchedulePagesListAndEditWorkflowSchedules(t *testing.T) {
 	}
 }
 
-// TestAStagedScheduleIsApprovedPausedAndResumedByItsHost: a host stages a paused schedule; the
-// list offers Approve for it and counts it as waiting; approval keeps it paused; the host resumes it.
-func TestAStagedScheduleIsApprovedPausedAndResumedByItsHost(t *testing.T) {
+// TestAStagedScheduleIsApprovedPausedAndResumedByItsOwner: a host stages a paused schedule; the
+// list offers Approve for it and counts it as waiting; approval keeps it paused; the owner resumes it.
+func TestAStagedScheduleIsApprovedPausedAndResumedByItsOwner(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
 	sendReport(t, h, wfReport())
@@ -210,8 +203,8 @@ func TestAStagedScheduleIsApprovedPausedAndResumedByItsHost(t *testing.T) {
 	if strings.Contains(get(t, h, "/schedules", nil).Body.String(), `data-ws-action="approve" data-schedule="`+id+`"`) {
 		t.Error("an approved paused schedule should not offer Approve again")
 	}
-	if rec := call(t, anon(h), http.MethodPost, "/api/workflow-schedules/"+id+"/resume", `{}`, asHost); rec.Code != http.StatusNoContent || scheduleStatus(t, h, id) != "active" {
-		t.Fatalf("host resume after approval = %d, status %s", rec.Code, scheduleStatus(t, h, id))
+	if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/resume", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent || scheduleStatus(t, h, id) != "active" {
+		t.Fatalf("owner resume after approval = %d, status %s", rec.Code, scheduleStatus(t, h, id))
 	}
 }
 
@@ -276,7 +269,7 @@ func TestAnUnapprovedScheduleIsActedOnAsShown(t *testing.T) {
 				t.Fatalf("%s: edit = %d %s", what, rec.Code, rec.Body)
 			}
 			if c.staged != "" { // the edit made it wait, no longer paused
-				if rec := call(t, anon(h), http.MethodPost, "/api/workflow-schedules/"+id+"/pause", `{}`, asHost); rec.Code != http.StatusNoContent {
+				if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/pause", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent {
 					t.Fatalf("%s: pause = %d %s", what, rec.Code, rec.Body)
 				}
 			}
@@ -294,25 +287,19 @@ func TestAnUnapprovedScheduleIsActedOnAsShown(t *testing.T) {
 	}
 }
 
-// An approved schedule is resumed and run with no version, from a browser and with a host's key.
+// An approved schedule is resumed and run with no version, from a browser.
 func TestAnApprovedScheduleResumesAndRunsWithNoVersion(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
 	sendReport(t, h, wfReport())
 	wf := scheduleWorkflow(t, h)
-	asHost := map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1")}
 	_, _, id := createSchedule(t, h, sameOriginFetch, `{"workflowId":"`+wf+`","name":"Watch","input":"Watch.","every":"1h","overlap":"allow"}`)
-	for who, c := range map[string]struct {
-		h      http.Handler
-		header map[string]string
-	}{"browser": {h, sameOriginFetch}, "host key": {anon(h), asHost}} {
-		for _, step := range []struct {
-			action string
-			want   int
-		}{{"pause", http.StatusNoContent}, {"run", http.StatusCreated}, {"resume", http.StatusNoContent}, {"run", http.StatusCreated}} {
-			if rec := call(t, c.h, http.MethodPost, "/api/workflow-schedules/"+id+"/"+step.action, `{}`, c.header); rec.Code != step.want {
-				t.Errorf("%s by a %s = %d %s, want %d", step.action, who, rec.Code, rec.Body, step.want)
-			}
+	for _, step := range []struct {
+		action string
+		want   int
+	}{{"pause", http.StatusNoContent}, {"run", http.StatusCreated}, {"resume", http.StatusNoContent}, {"run", http.StatusCreated}} {
+		if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/"+step.action, `{}`, sameOriginFetch); rec.Code != step.want {
+			t.Errorf("%s by browser = %d %s, want %d", step.action, rec.Code, rec.Body, step.want)
 		}
 	}
 	if v := shownVersion(t, h, id, "run"); v != "" {

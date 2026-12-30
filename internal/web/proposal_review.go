@@ -313,6 +313,7 @@ func routineName(was, will map[string]any) string {
 }
 
 type proposalView struct {
+	Schedule                                                                                                                           *scheduleActionReview
 	WaitingBot                                                                                                                         string
 	WaitUntil                                                                                                                          *time.Time
 	PassReason                                                                                                                         string
@@ -456,13 +457,15 @@ func (p proposalView) Headline() string {
 // OperationIcon is the hero's badge: a run starts something, the rest edit a workflow or bot.
 func (p proposalView) OperationIcon() string {
 	switch p.Operation {
-	case "run":
+	case "run", "schedule_run", "schedule_resume":
 		return "▶"
+	case "schedule_pause":
+		return "Ⅱ"
 	case "create", "bot_create", "bot_routine_create", "model_group_create":
 		return "+"
 	case "update", "bot_update", "bot_routine_update", "model_group_update", "plan_update", workflow.OpWorkflowUpdate, workflow.OpScheduleUpdate:
 		return "✎"
-	case "delete", "bot_delete", "bot_routine_delete", "model_group_delete":
+	case "delete", "schedule_delete", "bot_delete", "bot_routine_delete", "model_group_delete":
 		return "−"
 	case "bot_unarchive":
 		return "↺"
@@ -508,7 +511,13 @@ type proposalDecision struct{ Title, Detail string }
 
 // Decision says, in a few words, where the proposal stands and what its buttons do.
 func (p proposalView) Decision() proposalDecision {
-	run := p.Operation == "run"
+	run := p.Operation == "run" || p.Operation == "schedule_run"
+	if p.Schedule != nil && p.Pending {
+		return proposalDecision{p.Schedule.Title, p.Schedule.Name}
+	}
+	if p.Operation == "schedule_delete" && p.Status == "applied" {
+		return proposalDecision{"Deleted", "The schedule and its firing history are gone. Its runs stay."}
+	}
 	if p.Operation == workflow.ChannelPost {
 		switch p.Status {
 		case "pending":
@@ -682,7 +691,15 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 			p.HostWarning = workflow.DevboxNoLogins(p.Host)
 		}
 		p.Reopenable = p.Status == "rejected" && time.Now().Before(p.Expiry)
-		p.Applied = p.Status == "applied" && p.Operation != "run" && p.Operation != workflow.ChannelPost
+		p.Applied = p.Status == "applied" && panelCanUndo(p.Operation)
+		if workflow.IsScheduleAction(p.Operation) {
+			action, err := reviewScheduleAction(p.Operation, before, after)
+			if err != nil {
+				return p, err
+			}
+			p.Schedule, p.Target, p.OwnerOnly = action, action.Name, true
+			return p, nil
+		}
 		if p.Operation == workflow.ChannelPost {
 			p.Post = &bot.PostSnapshot{}
 			if err := json.Unmarshal(after, p.Post); err != nil {

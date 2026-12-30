@@ -80,7 +80,7 @@ Postgres booleans are real booleans; JSON columns are `jsonb` (`->>` extracts te
 Call `propose_mutation_help` for the schema and a full workflow example. Read the current
 workflow and definition (or bot) with `query` before preparing a replacement. `propose_mutation`
 files a workflow (`create`, `update`, `delete`, `run`), several workflows (`workflow_update`) or schedules
-(`schedule_update`), bot (`bot_create`, `bot_update`,
+(`schedule_update`), a schedule action (`schedule_pause`, `schedule_resume`, `schedule_run`, `schedule_delete`), bot (`bot_create`, `bot_update`,
 `bot_delete`, `bot_unarchive`), bot routine (`bot_routine_create`, `bot_routine_update`, `bot_routine_delete`),
 model group (`model_group_create`, `model_group_update`, `model_group_delete`) or provider plan (`plan_update`)
 proposal and returns its id, status and approvalURL. Share that
@@ -95,6 +95,16 @@ its slug now. To pause a bot's routine, propose `bot_routine_update` with `botSl
 `"routine": {"status": "paused"}`: no agent token is needed. `workflow_proposals.object_id` is the routine, model
 group or provider, and `pre_approval` says why a change needed no one's yes (a bot's to its own routine).
 `proposal_setting_effects(operation, before_state, proposed_state)` lists each setting before and after.
+To request one schedule action, supply `scheduleId`, `summary` and optionally `baseRevision`
+from `workflow_schedules.revision`. Include `proposedBy` and `reason` for the reviewer.
+Only the owner decides. Use `show_proposal` to display the existing request. Repeating an
+action returns its pending proposal. An edit or end invalidates it. A firing alone leaves it
+current. Resume and Run now require an approved schedule with no host or model change waiting.
+Pause and Delete can be requested while a change waits. Delete also works before first approval.
+Neither grants any outstanding approval. Only pause and resume have Undo. An approved staged
+schedule stays paused until the owner resumes it or approves `schedule_resume`.
+Run now starts one extra run subject to overlap. Delete removes firing history and keeps runs.
+
 One decision about several workflows or schedules is one proposal: `workflow_update` takes
 `workflows: [{workflowId, baseVersion, workflow}]`, and `schedule_update` takes
 `schedules: [{scheduleId, baseRevision?, schedule}]` (a partial patch; `baseRevision` is
@@ -115,7 +125,7 @@ proposal immediately (`status` is `applied`), with `X-Paseo-Agent-Id` naming who
 `claude-session:<session id>` or `codex-session:<thread id>`); a use that names nobody is refused.
 Never put the token in tool arguments. Set
 `autoApprove` to false to require review, or true to refuse anything outside the grant.
-A `workflow_update` is covered only when the grant covers the change of every workflow in it, and a `schedule_update` never is.
+A `workflow_update` is covered only when the grant covers the change of every workflow in it, and schedule proposals are never covered.
 Reuse the same `idempotencyKey` when retrying a request.
 
 Only the owner approves a pending proposal filed here. For one that another bot or agent may approve, file it with the
@@ -212,7 +222,8 @@ The outer card calls no write tool itself (no approval, undo, sign-off or answer
 For pending proposals when `PUBLIC_URL` is configured, `propose_mutation` and proposal-targeted `workflow_prefill` return
 a presigned `embedURL` (scoped to that account and proposal, valid for 24 hours) so the card can
 frame Intelligence's approval panel and let the human approve or reject inline without cookies or
-browser login. Because `embedURL` is returned in the tool result, whoever holds the MCP token
+browser login. A single schedule action requires the owner's signed-in session in Bots or their
+password inside the external panel. Never ask for it in chat. For other proposals, because `embedURL` is returned in the tool result, whoever holds the MCP token
 technically has the capability to approve or reject that proposal via `embedURL`; agents should
 still leave approval and rejection to the human rather than calling `embedURL` themselves. The
 same holds for `show_schedule`'s `embedURL`: whoever holds the MCP token can approve that schedule

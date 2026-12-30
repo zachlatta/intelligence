@@ -64,13 +64,13 @@ func (p proposalApproval) checkTx(ctx context.Context, tx pgx.Tx, cur AgentToken
 	if isPrivilegedProposal(p.operation) && !cur.HasAction(AgentTokenProposalApprovePrivileged) {
 		return forbidden("approving a %s proposal (creating or changing a workflow, bot, schedule, secret, or token) requires the separate %s permission", p.operation, AgentTokenProposalApprovePrivileged)
 	}
+	if p.operation == OpScheduleUpdate || IsScheduleAction(p.operation) {
+		return errScheduleUpdateOwnerOnly
+	}
 	if IsTargetOperation(p.operation) && cur.BotID != "" {
 		// A bot's session never edits or deletes bots directly (bot_edit, bot_delete and
 		// bot_unarchive are refused for it), so it never approves a bot lifecycle change either.
 		return forbidden("a bot's agent session cannot approve a %s proposal: the owner, or an agent token granted %s, approves changes to bots, their routines, model groups and plans", p.operation, AgentTokenProposalApprovePrivileged)
-	}
-	if p.operation == OpScheduleUpdate {
-		return errScheduleUpdateOwnerOnly
 	}
 
 	if err := who.checkKnown(p.by); err != nil {

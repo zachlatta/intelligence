@@ -249,7 +249,7 @@ func TestScheduleEmbedApprovesOnlyTheVersionShown(t *testing.T) {
 		t.Fatalf("form-approved schedule = %s", s)
 	}
 
-	// Staged: approval keeps it paused for its host to resume.
+	// Staged: approval keeps it paused for its owner to resume.
 	_, _, staged := createSchedule(t, anon(h), asHost, `{"workflowId":"`+wf+`","name":"Staged","input":"Watch.","every":"1h","paused":true}`)
 	s := showSchedule(t, h, token, staged)
 	if s.Status != "paused" || !s.NeedsApproval || s.EmbedURL == "" {

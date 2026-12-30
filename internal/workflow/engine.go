@@ -162,8 +162,9 @@ type Refusal struct {
 	// HostNotReady: refused only because of a brief host state that fixes itself (the host reports
 	// no repositories yet, or did not read a Git outline in time). A dependent run's start-time
 	// validation retries it (startCheckWait); a caller that asked directly can simply ask again.
-	HostNotReady bool
-	Msg          string
+	HostNotReady    bool
+	ScheduleOverlap bool // Run now skipped because a run of this schedule is still active
+	Msg             string
 }
 
 func (r *Refusal) Error() string { return r.Msg }

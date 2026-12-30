@@ -99,16 +99,16 @@ func TestAPauseSaysFromWhenToWhenAndByWhom(t *testing.T) {
 	f.clock.Set(day(10, 30))
 	f.ok(f.svc.Pause(f.ctx, f.account, browser, id))
 	f.to(id, day(14, 30))
-	f.ok(f.svc.Resume(f.ctx, f.account, agent, id, nil))
+	f.ok(f.svc.Resume(f.ctx, f.account, Actor{Browser: true, Name: "owner"}, id, nil))
 	f.to(id, day(15, 0))
 
 	rows := f.slots(id, day(9, 0))
 	wantSlots(t, rows, "14T10:00 started", "14T11:00 not_run/paused", "14T12:00 not_run/paused", "14T13:00 not_run/paused", "14T14:00 not_run/paused", "14T15:00 started")
 	for _, r := range rows[1:5] {
-		if !isAt(r.from, day(10, 30)) || !isAt(r.until, day(14, 30)) || r.by != "browser:alice" || r.endBy != "host:host-1" {
+		if !isAt(r.from, day(10, 30)) || !isAt(r.until, day(14, 30)) || r.by != "browser:alice" || r.endBy != "browser:owner" {
 			t.Errorf("%s: paused %v by %q to %v by %q", r.at, r.from, r.by, r.until, r.endBy)
 		}
-		for _, want := range []string{"paused", "2026-12-14T10:30:00Z", "browser:alice", "2026-12-14T14:30:00Z", "host:host-1"} {
+		for _, want := range []string{"paused", "2026-12-14T10:30:00Z", "browser:alice", "2026-12-14T14:30:00Z", "browser:owner"} {
 			if !strings.Contains(r.reason, want) {
 				t.Errorf("reason %q does not say %q", r.reason, want)
 			}
@@ -125,7 +125,7 @@ func TestAPauseThatNeverEnds(t *testing.T) {
 	f := newFixture(t)
 	id := f.create(browser, Spec{Cron: "0 9 * * *"})
 	f.clock.Set(day(12, 0))
-	f.ok(f.svc.Pause(f.ctx, f.account, agent, id))
+	f.ok(f.svc.Pause(f.ctx, f.account, browser, id))
 	// Changed meanwhile, by somebody else: still the one pause, by who paused it.
 	f.clock.Set(day(12, 0).AddDate(0, 0, 3))
 	f.ok(f.svc.Update(f.ctx, f.account, browser, id, Patch{Cron: ptr("0 10 * * *")}))
@@ -133,7 +133,7 @@ func TestAPauseThatNeverEnds(t *testing.T) {
 	rows := f.slots(id, day(9, 0))
 	wantSlots(t, rows, "15T09:00 not_run/paused", "16T09:00 not_run/paused", "17T09:00 not_run/paused", "18T10:00 not_run/paused", "19T10:00 not_run/paused")
 	for _, r := range rows {
-		if !isAt(r.from, day(12, 0)) || r.until != nil || r.by != "host:host-1" || r.endBy != "" || !strings.Contains(r.reason, "still paused") {
+		if !isAt(r.from, day(12, 0)) || r.until != nil || r.by != "browser:alice" || r.endBy != "" || !strings.Contains(r.reason, "still paused") {
 			t.Errorf("%+v", r)
 		}
 	}
@@ -566,7 +566,7 @@ func TestRecordingChangesNoFiring(t *testing.T) {
 				f.ok(f.svc.Pause(f.ctx, f.account, browser, ids[0]))
 				f.ok(f.svc.Approve(f.ctx, f.account, browser, ids[4]))
 			case 5:
-				f.ok(f.svc.Resume(f.ctx, f.account, agent, ids[0], nil))
+				f.ok(f.svc.Resume(f.ctx, f.account, browser, ids[0], nil))
 				f.ok(f.svc.Update(f.ctx, f.account, browser, ids[1], Patch{Every: ptr("25m")}))
 			}
 			f.tick()

@@ -7,8 +7,9 @@
 // live status through the read-only `query` tool (tools/call). It has no network access of its
 // own. When PUBLIC_URL is configured and the tool result includes a presigned, proposal-scoped
 // embedURL, it frames Intelligence's /embed/workflow-proposals/{id} panel so the human can approve
-// or reject inline without cookies or browser login (for a show_schedule result, a schedule-scoped
-// embedURL frames /embed/workflow-schedules/{id}); otherwise its main button asks the host to
+// or reject inline. A schedule action requires the owner's password in an external host or the
+// signed-in session in Bots. For show_schedule, a separate schedule-scoped embedURL frames
+// /embed/workflow-schedules/{id}. Without an embedURL the main button asks the host to
 // open the proposal's review page or the run page (ui/open-link), where the human acts in a
 // signed-in browser, and the card follows the outcome by polling.
 // For a show_agent_token result (an agent's request for an approval token) it shows who asked,
@@ -1474,6 +1475,10 @@ const OPERATION: Record<string, string> = {
   delete: "Workflow deletion proposal",
   workflow_update: "Change of several workflows",
   schedule_update: "Change of several schedules",
+  schedule_pause: "Pause schedule",
+  schedule_resume: "Resume schedule",
+  schedule_run: "Run now",
+  schedule_delete: "Delete schedule",
   bot_create: "New bot proposal",
   bot_update: "Bot change proposal",
   bot_delete: "Bot deletion proposal",
@@ -1490,6 +1495,7 @@ const OPERATION: Record<string, string> = {
 
 // proposalNoun is what a proposal of op is about (ProposalNoun in internal/workflow).
 function proposalNoun(op: string): string {
+  if (op.startsWith("schedule_")) return "schedule";
   if (op.startsWith("bot_routine_")) return "routine";
   if (op.startsWith("bot_")) return "bot";
   if (op.startsWith("model_group_")) return "model group";
@@ -1684,6 +1690,33 @@ function channelPost(d: Row): { reply: boolean; channel: string; topic: string; 
   if (str(d.operation) !== "channel_post" || !isObj(doc)) return null;
   const refs = Array.isArray(doc.refs) ? doc.refs.filter(isObj).map((r) => str(r.kind).replace(/_/g, " ") + ": " + (str(r.title) || str(r.id) || str(r.path))) : [];
   return { reply: str(doc.topicId) !== "", channel: "#" + str(doc.channel), topic: str(doc.topic), text: str(doc.text), effects: strings(doc.effects), refs };
+}
+
+function scheduleAction(op: string, d: Row) {
+  const effects: Record<string, string> = {
+    schedule_pause: "Stops future slots until you resume the schedule. Existing runs continue.",
+    schedule_resume: "Restarts the schedule at its next available slot.",
+    schedule_run: "Starts one extra run without moving the next slot. The overlap rule still applies.",
+    schedule_delete: "Deletes the schedule and its firing history. Its runs stay. This cannot be undone.",
+  };
+  const effect = effects[op];
+  if (!effect || !op.startsWith("schedule_")) return null;
+  const sc = parseJsonVal(d.before_doc);
+  const request = parseJsonVal(d.proposed_doc);
+  if (!isObj(sc) || !isObj(request)) return null;
+  const cadence = cadenceText({ ...sc, every_seconds: sc.everySeconds ?? null, run_at: sc.at ?? null });
+  const facts: Fact[] = [
+    ["Asked by", [str(request.askedBy), str(d.asker_host)].filter(Boolean).join(" · ")],
+    ["Why", str(d.reason) || str(d.summary)],
+    ["On approval", effect],
+    ["Workflow", str(sc.workflowName)],
+    ["Cadence", [cadence, str(sc.timezone)].filter(Boolean).join(" · ")],
+    ["Host", str(sc.host) || "The machine with the most room"],
+    ["Status", str(sc.status)],
+    ["Next slot when requested", str(sc.nextFireAt) ? when(sc.nextFireAt) : "None while paused"],
+    ["Overlap", str(sc.overlap)],
+  ];
+  return { facts, id: str(sc.id), name: str(sc.name), input: op === "schedule_run" ? str(sc.input) : "" };
 }
 
 const isSeveral = (op: string): boolean => op === "workflow_update" || op === "schedule_update";
@@ -1966,6 +1999,11 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
       if (exp) facts.push(["Expires", exp]);
       return { sentence: `${who} wants to ${where}, in your name.`, facts, subject: summary || where };
     }
+    const schedule = scheduleAction(op, d);
+    if (schedule) {
+      if (str(d.reason)) schedule.facts.push(["Summary", summary]);
+      return { sentence: OPERATION[op] + " · " + schedule.name, facts: schedule.facts, subject: schedule.name };
+    }
     const verb: Record<string, string> = {
       create: "create workflow",
       update: "update workflow",
@@ -2096,7 +2134,12 @@ function buildWholeBox(t: Target, d: Row, s: Row, facts: Fact[]): { box: HTMLEle
       wholeText = str(d.input) || str(state.args.input);
     } else {
       for (const [k, v] of facts) dlFacts.push([k, v]);
-      if ((op === "update" || op === "bot_update") && d.before_doc && d.proposed_doc) {
+      if (op === "schedule_run") {
+        wholeLabel = "Full input";
+        wholeText = scheduleAction(op, d)?.input ?? "";
+        wholeProse = false;
+        if (!wholeText) tooLarge = true;
+      } else if ((op === "update" || op === "bot_update") && d.before_doc && d.proposed_doc) {
         wholeLabel = "Change";
         wholeText = lineDiff(pretty(d.before_doc), pretty(d.proposed_doc));
         wholeProse = false;
@@ -2203,7 +2246,7 @@ function compactDecidedInfo(t: Target, d: Row, s: Row): { label: string; tone: T
     const op = str(s.operation) || str(d.operation);
     const label = eff === "applied" ? "Approved" : eff === "rejected" ? "Declined" : eff === "undone" ? "Undone" : eff === "withdrawn" ? "Withdrawn" : eff === "expired" ? "Expired" : eff === "stale" ? "Stale" : rawLabel;
     const at = localShortTime(s.decided_at || d.decided_at);
-    return { label, tone, at, canUndo: eff === "applied" && op !== "run" && op !== "channel_post" && !changesRoutine(d), canRevoke: false };
+    return { label, tone, at, canUndo: eff === "applied" && op !== "run" && op !== "channel_post" && op !== "schedule_run" && op !== "schedule_delete" && !changesRoutine(d), canRevoke: false };
   }
   if (t.kind === "schedule") {
     if (s.status === "deleted") return { label: "Deleted", tone: "muted", at: "", canUndo: false, canRevoke: false };
@@ -2259,6 +2302,7 @@ function buildCompactDetails(t: Target, d: Row, s: Row): HTMLElement {
     if (str(d.decision_note)) block(inner, "Note", str(d.decision_note), "prose");
   } else if (t.kind === "proposal") {
     field(meta, "Proposal", t.id);
+    field(meta, "Schedule", scheduleAction(op, d)?.id ?? "");
     if (str(d.proposer)) field(meta, "Proposer", str(d.proposer));
     if (str(d.expires_at)) field(meta, "Expires", when(d.expires_at));
     if (meta.childElementCount) inner.append(meta);
@@ -2885,6 +2929,12 @@ function render(): void {
       block(card, "Filer’s words", str(d.summary) || str(args.summary), "prose");
     } else {
       block(card, "Summary", str(d.summary) || str(args.summary), "prose");
+    }
+    const action = scheduleAction(op, d);
+    if (action) {
+      field(card, "Schedule", action.name + " · " + action.id);
+      for (const [label, value] of action.facts) field(card, label, value);
+      block(card, "Full input", action.input);
     }
     if (op === "run") block(card, "Task brief", str(d.input) || str(args.input));
     if (op === "update" && d.before_doc && d.proposed_doc) {

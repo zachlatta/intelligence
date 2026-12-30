@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 type cliCall struct {
@@ -23,6 +25,11 @@ type cliCall struct {
 // task", and every write with a schedule id.
 func scheduleCLIServer(t *testing.T) (*httptest.Server, func() []cliCall, func(string) string) {
 	t.Helper()
+	return scheduleCLIAs(t, "orchard-helper")
+}
+
+func scheduleCLIAs(t *testing.T, wantAgent string) (*httptest.Server, func() []cliCall, func(string) string) {
+	t.Helper()
 	keyFile := filepath.Join(t.TempDir(), "host.key")
 	if err := os.WriteFile(keyFile, []byte("test-host-key\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -33,6 +40,7 @@ func scheduleCLIServer(t *testing.T) (*httptest.Server, func() []cliCall, func(s
 		raw, _ := io.ReadAll(r.Body)
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
+
 		mu.Lock()
 		calls = append(calls, cliCall{r.Method, r.URL.Path, r.Header.Get("Authorization"), body})
 		mu.Unlock()
@@ -48,11 +56,12 @@ func scheduleCLIServer(t *testing.T) (*httptest.Server, func() []cliCall, func(s
 		case r.Method == http.MethodPost && r.URL.Path == "/api/workflow-schedules":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","status":"pending_approval","nextFireAt":null}`))
-		case strings.HasSuffix(r.URL.Path, "/run"):
+		case r.URL.Path == "/api/workflow-proposals":
+			if got := r.Header.Get(workflow.AgentHeader); got != wantAgent {
+				t.Errorf("caller %q, want %q", got, wantAgent)
+			}
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"runId":"99999999-8888-7777-6666-555555555555"}`))
-		case strings.HasSuffix(r.URL.Path, "/resume"):
-			http.Error(w, "schedule Daily briefing waits for approval in a browser; a host key cannot resume it", http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"approvalURL":"https://example.test/review","status":"pending"}`))
 		default:
 			w.WriteHeader(http.StatusNoContent)
 		}
@@ -60,6 +69,8 @@ func scheduleCLIServer(t *testing.T) (*httptest.Server, func() []cliCall, func(s
 	t.Cleanup(srv.Close)
 	getenv := func(k string) string {
 		switch k {
+		case "PASEO_AGENT_ID":
+			return "orchard-helper"
 		case "HOST_SERVER":
 			return srv.URL
 		case "HOST_KEY_FILE":
@@ -120,15 +131,12 @@ func TestScheduleCLIActionsAndReads(t *testing.T) {
 		args         []string
 		method, path string
 	}{
-		{[]string{"pause", id}, http.MethodPost, "/api/workflow-schedules/" + id + "/pause"},
-		{[]string{"delete", id}, http.MethodDelete, "/api/workflow-schedules/" + id},
-		{[]string{"run", id}, http.MethodPost, "/api/workflow-schedules/" + id + "/run"},
 		{[]string{"update", id, "--every", "2h", "--input", "-"}, http.MethodPut, "/api/workflow-schedules/" + id},
 		{[]string{"ls"}, http.MethodPost, "/api/sql"},
 		{[]string{"show", id}, http.MethodPost, "/api/sql"},
 	} {
 		before := len(calls())
-		code, out, errText := run(tt.args...)
+		code, _, errText := run(tt.args...)
 		if code != 0 {
 			t.Errorf("%v: exit %d: %s", tt.args, code, errText)
 			continue
@@ -136,9 +144,6 @@ func TestScheduleCLIActionsAndReads(t *testing.T) {
 		cs := calls()[before:]
 		if len(cs) == 0 || cs[0].method != tt.method || cs[0].path != tt.path {
 			t.Errorf("%v: calls %+v, want %s %s", tt.args, cs, tt.method, tt.path)
-		}
-		if tt.args[0] == "run" && !strings.Contains(out, "99999999-8888-7777-6666-555555555555") {
-			t.Errorf("run: output %q should name the run", out)
 		}
 		if tt.args[0] == "update" && (cs[0].body["every"] != "2h" || cs[0].body["input"] != "from stdin" || len(cs[0].body) != 2) {
 			t.Errorf("update body %+v: want only every and input", cs[0].body)
@@ -153,8 +158,19 @@ func TestScheduleCLIActionsAndReads(t *testing.T) {
 			t.Errorf("update %s sent %+v", arg, b)
 		}
 	}
-	if code, _, errText := run("resume", id); code != 1 || !strings.Contains(errText, "approval") {
-		t.Errorf("refused resume: exit %d %q", code, errText)
+	for _, action := range []string{"pause", "resume", "run", "delete"} {
+		for _, why := range []string{"", "New forecast"} {
+			args := []string{action, id}
+			if why != "" {
+				args = append(args, "--why", why)
+			}
+			code, out, errText := run(args...)
+			cs := calls()
+			c := cs[len(cs)-1]
+			if code != 0 || !strings.Contains(out, "https://example.test/review") || !strings.Contains(out, "Nothing changed yet") || c.path != "/api/workflow-proposals" || c.method != "POST" || c.body["scheduleId"] != id || c.body["operation"] != "schedule_"+action || c.body["reason"] != why || c.auth != "Bearer test-host-key" {
+				t.Errorf("%s: %d %q %s %+v", action, code, out, errText, c)
+			}
+		}
 	}
 	for _, bad := range [][]string{{}, {"pause"}, {"create", "--name", "x"}, {"nope", id}, {"create", "--workflow", "w", "--name", "n", "--input", "i"}} {
 		if code, _, _ := run(bad...); code != 2 {
@@ -164,7 +180,7 @@ func TestScheduleCLIActionsAndReads(t *testing.T) {
 }
 
 // TestScheduleCLIUpdateTakesAZoneAloneAndSaysWhatItDid: --tz alone moves a cron schedule to
-// another zone, and pause and resume say so in plain words.
+// another zone.
 func TestScheduleCLIUpdateTakesAZoneAloneAndSaysWhatItDid(t *testing.T) {
 	t.Parallel()
 	keyFile := filepath.Join(t.TempDir(), "host.key")
@@ -198,11 +214,6 @@ func TestScheduleCLIUpdateTakesAZoneAloneAndSaysWhatItDid(t *testing.T) {
 	mu.Unlock()
 	if last["timezone"] != "Europe/London" || len(last) != 1 {
 		t.Errorf("update --tz body %+v: want only the zone", last)
-	}
-	for cmd, want := range map[string]string{"pause": "paused schedule " + id + "\n", "resume": "resumed schedule " + id + "\n"} {
-		if code, out, errText := run(cmd, id); code != 0 || out != want {
-			t.Errorf("%s: exit %d out %q (%s), want %q", cmd, code, out, errText, want)
-		}
 	}
 }
 
@@ -256,5 +267,25 @@ func TestScheduleCLIAsksForAMachine(t *testing.T) {
 	}
 	if n := len(calls()); n != 2 {
 		t.Errorf("%d requests, want 2: a refused one sends nothing", n)
+	}
+}
+
+func TestScheduleCLISession(t *testing.T) {
+	t.Parallel()
+
+	for name, want := range map[string]string{"CLAUDE_CODE_SESSION_ID": "claude-session:orchard", "CODEX_THREAD_ID": "codex-session:orchard"} {
+		srv, _, base := scheduleCLIAs(t, want)
+		env := func(k string) string {
+			switch k {
+			case "PASEO_AGENT_ID":
+				return ""
+			case name:
+				return "orchard"
+			}
+			return base(k)
+		}
+		if code := ScheduleCLI(t.Context(), []string{"delete", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}, env, nil, io.Discard, io.Discard, srv.Client()); code != 0 {
+			t.Fatal(code)
+		}
 	}
 }

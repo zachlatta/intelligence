@@ -14,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/caller"
 	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // ScheduleCLIUsage is `intelligence schedule`'s help.
@@ -30,7 +32,7 @@ const ScheduleCLIUsage = `usage: intelligence schedule ls [--json]
        intelligence schedule update <id> [any create flag] (only what it names changes; a new
                                     --cron keeps the zone, and --tz alone moves a cron schedule)
        intelligence schedule update <id> --host <host>|auto|'' [--why <text>]
-       intelligence schedule pause|resume|run|delete <id>
+       intelligence schedule pause|resume|run|delete <id> [--why <text>] [--check <id>]
        intelligence schedule end <id> [--why <text>]     (only inside a V2 run the schedule started)
 
 A workflow schedule starts a run of a workflow, with the same input each time, on a cadence: a
@@ -54,10 +56,11 @@ are a fixed one. Either replaces the other; on update an empty value ('') clears
 Made or changed with this host's key, a schedule waits for approval in a browser (/schedules)
 before it fires. An approved schedule whose model alone or host alone changes keeps firing as approved
 until the change is approved, so it misses no run: --host '' asks for no named host (the one with the
-most room), and --why says why, on the list where changes of host are approved (/schedules). pause and delete always work with it (so a V1 run's
-stop condition can end its own schedule); resume and run only work on a schedule that was approved.
-create --paused stages one: approval keeps it paused, and resume starts it when you choose (a cutover
-from another scheduler).
+most room), and --why says why, on the list where changes of host are approved (/schedules).
+pause, resume, run and delete request the owner's approval and print the review link.
+If a bot filing asks for a check, repeat it with the returned --check <id>.
+Nothing changes until approval. Repeat the command to find the same pending proposal.
+create --paused stages a schedule. Approval leaves it paused until the owner resumes it.
 
 A V2 run has no host key. It can do one thing to a schedule: end, for the schedule whose slot started
 it, when that schedule was approved with --runs-may-end (--runs-may-end=false takes it back) and has
@@ -137,10 +140,10 @@ func ScheduleCLI(ctx context.Context, args []string, getenv func(string) string,
 		if err != nil {
 			return usage(err)
 		}
-		if len(more) > 0 {
-			return usage(fmt.Errorf("%s takes only the schedule id", cmd))
-		}
 		if agentSock(getenv) != "" {
+			if len(more) > 0 {
+				return usage(fmt.Errorf("%s takes only a schedule id inside a V2 run", cmd))
+			}
 			if cmd == "delete" {
 				fmt.Fprintln(stderr, "A V2 run cannot delete a schedule; ending it instead, which keeps its history.")
 				return endOwnSchedule(ctx, id, "", getenv, stdout, stderr, client)
@@ -148,26 +151,33 @@ func ScheduleCLI(ctx context.Context, args []string, getenv func(string) string,
 			fmt.Fprintf(stderr, "Nothing changed: a V2 run cannot %s a schedule. To end the schedule that started this run, run: intelligence schedule end %s\n", cmd, id)
 			return 1
 		}
-		method, path := http.MethodPost, "/api/workflow-schedules/"+url.PathEscape(id)+"/"+cmd
-		if cmd == "delete" {
-			method, path = http.MethodDelete, "/api/workflow-schedules/"+url.PathEscape(id)
+		fs := flag.NewFlagSet("intelligence schedule "+cmd, flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		why := fs.String("why", "", "")
+		check := fs.String("check", "", "")
+		if err := fs.Parse(more); err != nil {
+			return usage(err)
 		}
-		raw, code := scheduleRequest(ctx, method, path, map[string]any{}, getenv, stderr, client)
+		if fs.NArg() > 0 {
+			return usage(fmt.Errorf("unexpected argument %q", fs.Arg(0)))
+		}
+		request := map[string]struct{ operation, summary string }{
+			"pause":  {"schedule_pause", "Pause this schedule"},
+			"resume": {"schedule_resume", "Resume this schedule"},
+			"run":    {"schedule_run", "Run this schedule now"},
+			"delete": {"schedule_delete", "Delete this schedule"},
+		}[cmd]
+		body := map[string]string{"operation": request.operation, "scheduleId": id, "summary": request.summary, "reason": *why}
+		raw, code := scheduleRequest(ctx, http.MethodPost, "/api/workflow-proposals", withCheck(body, *check), getenv, stderr, client)
 		if code != 0 {
 			return code
 		}
-		switch cmd {
-		case "run":
-			var out struct {
-				RunID string `json:"runId"`
-			}
-			_ = json.Unmarshal(raw, &out)
-			fmt.Fprintf(stdout, "started run %s\n", out.RunID)
-		case "delete":
-			fmt.Fprintf(stdout, "deleted schedule %s; its runs stay\n", id)
-		default:
-			fmt.Fprintf(stdout, "%s schedule %s\n", map[string]string{"pause": "paused", "resume": "resumed"}[cmd], id)
+		var out struct{ ApprovalURL, Status string }
+		if json.Unmarshal(raw, &out) != nil || out.ApprovalURL == "" || out.Status != "pending" {
+			fmt.Fprintln(stderr, "The server did not confirm a pending proposal.")
+			return 1
 		}
+		fmt.Fprintf(stdout, "Nothing changed yet. Waiting for the owner's decision on %s for schedule %s. Review at %s\n", cmd, id, out.ApprovalURL)
 		return 0
 	case "create", "update":
 		var id string
@@ -436,6 +446,9 @@ func scheduleRequest(ctx context.Context, method, path string, body any, getenv 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	setHostKey(req, key)
+	if agent := caller.FromEnv(getenv); agent != "" {
+		req.Header.Set(workflow.AgentHeader, agent)
+	}
 	res, err := HostClient(getenv, client).Do(req)
 	if err != nil {
 		fmt.Fprintln(stderr, err)

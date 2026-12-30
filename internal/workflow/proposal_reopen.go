@@ -51,6 +51,15 @@ func (e *Engine) reopenProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 			return conflict("proposal is stale; its channel or topic changed")
 		}
 	} else if IsTargetOperation(operation) {
+		if IsScheduleAction(operation) {
+			pending, err := pendingActionTx(ctx, tx, account, ProposalRequest{Operation: operation, ScheduleID: targetObjectID(operation, before)})
+			if err != nil {
+				return err
+			}
+			if pending != "" {
+				return conflict("the same schedule action is already pending")
+			}
+		}
 		botID := ""
 		if bid != nil {
 			botID = *bid

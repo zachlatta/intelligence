@@ -616,9 +616,32 @@ func TestMCPEmbedApprovalBrowser(t *testing.T) {
 		"note": "Small and self-contained; ready to approve inline.",
 	})
 
+	var actions []map[string]string
+	for _, action := range scheduleActions {
+		decisions := []string{"approve", "reject"}
+		if action == "run" {
+			decisions = append(decisions, "overlap")
+		}
+		for _, decision := range decisions {
+			spec := map[string]any{"workflowId": wf.ID, "name": "Orchard " + action + " " + decision, "input": "Water the trees.\nCheck the last tree.", "every": "3h", "paused": action == "resume"}
+			code, _, id := createSchedule(t, h, sameOriginFetch, proposalJSON(t, spec))
+			if code != 201 {
+				t.Fatal(code)
+			}
+			if decision == "overlap" {
+				if r := call(t, h, "POST", "/api/workflow-schedules/"+id+"/run", "{}", sameOriginFetch); r.Code != 201 {
+					t.Fatal(r.Body)
+				}
+			}
+			var p proposedAnswer
+			decodeBotBody(t, []byte(mcpOK(t, h, token, "propose_mutation", map[string]any{"operation": "schedule_" + action, "summary": "Adjust watering", "scheduleId": id, "proposedBy": "Garden helper", "reason": "New forecast"})), &p)
+			actions = append(actions, map[string]string{"action": action, "decision": decision, "id": p.ID})
+		}
+	}
+	cases, _ := json.Marshal(actions)
 	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python",
 		filepath.Join("testdata", "mcp_embed_browser.py"),
-		baseURL, token, propSameOrigin, embedSameOrigin, propNestedApprove, embedNestedApprove, propDirectReject, embedDirectReject, out)
+		baseURL, token, propSameOrigin, embedSameOrigin, propNestedApprove, embedNestedApprove, propDirectReject, embedDirectReject, out, string(cases), testPassword)
 	cmd.Env = os.Environ()
 	b, err := cmd.CombinedOutput()
 	if err != nil {
@@ -627,6 +650,17 @@ func TestMCPEmbedApprovalBrowser(t *testing.T) {
 			t.Skipf("playwright/chromium unavailable: %s", strings.TrimSpace(string(b)))
 		}
 		t.Fatalf("MCP embed browser check failed: %v\n%s", err, b)
+	}
+	for _, c := range actions {
+		if c["decision"] == "overlap" {
+			if got := needsValue[string](t, d, `SELECT count(*)::text FROM workflow_runs r JOIN workflow_proposals p ON p.object_id=r.schedule_id::text WHERE p.id=$1 AND p.started_run_id IS NULL`, c["id"]); got != "1" {
+				t.Errorf("overlap run count %s", got)
+			}
+		}
+
+		if got := needsValue[string](t, d, "SELECT status FROM workflow_proposals WHERE id=$1", c["id"]); got != map[string]string{"approve": "applied", "reject": "rejected", "overlap": "pending"}[c["decision"]] {
+			t.Errorf("%s %s: %s", c["action"], c["decision"], got)
+		}
 	}
 	for _, want := range []struct{ id, status string }{
 		{propSameOrigin, "applied"},

@@ -69,7 +69,7 @@ type Error struct {
 	Status int
 	Msg    string
 	Stale  bool   // the schedule changed since the version the caller read (asSeen)
-	Code   string // EndFromRun's refusal, as workflow_schedule_end_requests.code records it
+	Code   string // identifies overlap and EndFromRun refusals
 }
 
 func (e *Error) Error() string { return e.Msg }
@@ -1069,25 +1069,44 @@ func saveEnded(ctx context.Context, tx pgx.Tx, sc Schedule, now time.Time) error
 	return save(ctx, tx, sc, now)
 }
 
-// Pause stops a schedule firing until it is resumed. Anyone may pause.
+func proposeInstead(action string) error {
+	return forbidden("Only the owner can do this in a browser. Propose schedule_%s with scheduleId and summary at POST /api/workflow-proposals or use the latest intelligence schedule %s <id>.", action, action)
+}
+
+// Pause stops a schedule firing until it is resumed.
 func (s *Service) Pause(ctx context.Context, account int64, actor Actor, id string) error {
+	if !actor.Browser {
+		return proposeInstead("pause")
+	}
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
-		switch sc.Status {
-		case StatusEnded:
-			return conflict("schedule %s has ended (%s)", sc.Name, sc.EndReason)
-		case StatusPaused:
-			return nil
-		}
-		beforeStatus := sc.Status
-		sc.Status, sc.NextFireAt, sc.PausedAt, sc.UpdatedBy = StatusPaused, nil, &now, actor.label()
-		return audit.RecordTx(ctx, tx, audit.Entry{
-			CreatedAt:  now,
-			AccountID:  audit.AccountID(account),
-			Action:     "workflow_schedule.pause",
-			ObjectType: "workflow_schedule",
-			ObjectID:   sc.ID,
-			Summary:    map[string]any{"name": sc.Name, "before": beforeStatus, "after": sc.Status},
-		})
+		return pauseTx(ctx, tx, sc, actor, now, nil)
+	})
+}
+
+func actionSummary(details map[string]any, name, before, after string) map[string]any {
+	if details == nil {
+		details = map[string]any{}
+	}
+	details["name"], details["before"], details["after"] = name, before, after
+	return details
+}
+
+func pauseTx(ctx context.Context, tx pgx.Tx, sc *Schedule, actor Actor, now time.Time, details map[string]any) error {
+	switch sc.Status {
+	case StatusEnded:
+		return conflict("schedule %s has ended (%s)", sc.Name, sc.EndReason)
+	case StatusPaused:
+		return nil
+	}
+	beforeStatus := sc.Status
+	sc.Status, sc.NextFireAt, sc.PausedAt, sc.UpdatedBy = StatusPaused, nil, &now, actor.label()
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt:  now,
+		AccountID:  audit.AccountID(sc.Account),
+		Action:     "workflow_schedule.pause",
+		ObjectType: "workflow_schedule",
+		ObjectID:   sc.ID,
+		Summary:    actionSummary(details, sc.Name, beforeStatus, sc.Status),
 	})
 }
 
@@ -1108,36 +1127,39 @@ func (s *Schedule) asSeen(actor Actor, seen *time.Time) error {
 	return nil
 }
 
-// Resume fires a paused (or ended, with room left) schedule again from its next slot. A host
-// key resumes only a schedule approved in a browser; a browser's resume approves it, as seen (asSeen).
+// Resume starts the next slot and can approve a schedule the owner has reviewed.
 func (s *Service) Resume(ctx context.Context, account int64, actor Actor, id string, seen *time.Time) error {
+	if !actor.Browser {
+		return proposeInstead("resume")
+	}
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
-		if !actor.Browser && (sc.ApprovedAt == nil || sc.Status == StatusPendingApproval) {
-			return forbidden("schedule %s waits for approval in a browser; a host key cannot resume it", sc.Name)
-		}
-		if err := sc.asSeen(actor, seen); err != nil {
-			return err
-		}
-		if sc.Status == StatusActive {
-			return nil
-		}
-		beforeStatus := sc.Status
-		if actor.Browser && sc.ApprovedAt == nil {
-			sc.ApprovedAt, sc.ApprovedBy = &now, actor.Name
-		}
-		activate(sc, now)
-		sc.UpdatedBy = actor.label()
-		if sc.Status == StatusEnded {
-			return conflict("schedule %s cannot resume: %s; change its bounds first", sc.Name, sc.EndReason)
-		}
-		return audit.RecordTx(ctx, tx, audit.Entry{
-			CreatedAt:  now,
-			AccountID:  audit.AccountID(account),
-			Action:     "workflow_schedule.resume",
-			ObjectType: "workflow_schedule",
-			ObjectID:   sc.ID,
-			Summary:    map[string]any{"name": sc.Name, "before": beforeStatus, "after": sc.Status},
-		})
+		return resumeTx(ctx, tx, sc, actor, now, seen, nil)
+	})
+}
+
+func resumeTx(ctx context.Context, tx pgx.Tx, sc *Schedule, actor Actor, now time.Time, seen *time.Time, details map[string]any) error {
+	if err := sc.asSeen(actor, seen); err != nil {
+		return err
+	}
+	if sc.Status == StatusActive {
+		return nil
+	}
+	beforeStatus := sc.Status
+	if sc.ApprovedAt == nil {
+		sc.ApprovedAt, sc.ApprovedBy = &now, actor.Name
+	}
+	activate(sc, now)
+	sc.UpdatedBy = actor.label()
+	if sc.Status == StatusEnded {
+		return conflict("schedule %s cannot resume: %s; change its bounds first", sc.Name, sc.EndReason)
+	}
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt:  now,
+		AccountID:  audit.AccountID(sc.Account),
+		Action:     "workflow_schedule.resume",
+		ObjectType: "workflow_schedule",
+		ObjectID:   sc.ID,
+		Summary:    actionSummary(details, sc.Name, beforeStatus, sc.Status),
 	})
 }
 
@@ -1234,7 +1256,7 @@ func (s *Service) DeleteNeverApproved(ctx context.Context, account int64, actor 
 		if !never {
 			return conflict("schedule %s is not one that waits for its first approval; open it in Intelligence", sc.Name)
 		}
-		return s.deleteTx(ctx, tx, account, id)
+		return s.deleteTx(ctx, tx, account, id, nil)
 	})
 }
 
@@ -1311,15 +1333,18 @@ func (s *Service) approveChecked(ctx context.Context, account int64, actor Actor
 	})
 }
 
-// Delete removes a schedule and its firings; its runs stay. Anyone may delete.
-func (s *Service) Delete(ctx context.Context, account int64, _ Actor, id string) error {
+// Delete removes a schedule and its firings; its runs stay.
+func (s *Service) Delete(ctx context.Context, account int64, actor Actor, id string) error {
+	if !actor.Browser {
+		return proposeInstead("delete")
+	}
 	if !validID(id) {
 		return ErrNotFound
 	}
-	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error { return s.deleteTx(ctx, tx, account, id) })
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error { return s.deleteTx(ctx, tx, account, id, nil) })
 }
 
-func (s *Service) deleteTx(ctx context.Context, tx pgx.Tx, account int64, id string) error {
+func (s *Service) deleteTx(ctx context.Context, tx pgx.Tx, account int64, id string, details map[string]any) error {
 	now := s.now()
 	var name, workflowID string
 	var firings int64 // they go with it
@@ -1332,22 +1357,25 @@ func (s *Service) deleteTx(ctx context.Context, tx pgx.Tx, account int64, id str
 	if err != nil {
 		return err
 	}
+	if details == nil {
+		details = map[string]any{}
+	}
+	details["name"], details["workflow_id"] = name, workflowID
 	return audit.RecordTx(ctx, tx, audit.Entry{
-		CreatedAt:     now,
-		AccountID:     audit.AccountID(account),
-		Action:        "workflow_schedule.delete",
+		CreatedAt: now, AccountID: audit.AccountID(account), Action: "workflow_schedule.delete",
 		ObjectType:    "workflow_schedule",
 		ObjectID:      id,
-		Summary:       map[string]any{"name": name, "workflow_id": workflowID},
+		Summary:       details,
 		DeletedCounts: map[string]int64{"workflow_schedules": 1, "workflow_schedule_firings": firings},
 	})
 }
 
 // RunNow starts a run of the schedule now, outside its cadence (a manual firing that moves no
 // slot and counts toward no maxRuns). Overlap skip refuses (409) while a run of it is unfinished.
-// A host key runs only a schedule approved in a browser that is not over; a browser runs one that is, and
-// one never approved as seen (asSeen).
 func (s *Service) RunNow(ctx context.Context, account int64, actor Actor, id string, seen *time.Time) (run string, err error) {
+	if !actor.Browser {
+		return "", proposeInstead("run")
+	}
 	err = s.Engine.CheckingRepository(ctx, func(ctx context.Context) (err error) {
 		run, err = s.runNow(ctx, account, actor, id, seen)
 		return err
@@ -1365,29 +1393,7 @@ func (s *Service) runNow(ctx context.Context, account int64, actor Actor, id str
 		if err != nil {
 			return err
 		}
-		if !actor.Browser && (sc.ApprovedAt == nil || sc.Status == StatusPendingApproval) {
-			return forbidden("schedule %s waits for approval in a browser; a host key cannot run it", sc.Name)
-		}
-		if why, over := isOver(sc, now); over && !actor.Browser {
-			return conflict("schedule %s has ended (%s), so a host key cannot run it: run it, or change its bounds and resume it, in a browser", sc.Name, why)
-		}
-		if err := sc.asSeen(actor, seen); err != nil {
-			return err
-		}
-		live, err := liveRuns(txCtx, tx, sc.ID)
-		if err != nil {
-			return err
-		}
-		var deps []string
-		if len(live) > 0 {
-			switch sc.Overlap {
-			case OverlapSkip:
-				return conflict("run %s of schedule %s is still %s (overlap skip): wait for it, or set overlap to queue or allow", live[0].id, sc.Name, live[0].status)
-			case OverlapQueue:
-				deps = []string{live[0].id}
-			}
-		}
-		run, refused, err = s.start(txCtx, tx, sc, now, now, "manual", actor.label(), deps, "Run now by "+actor.label())
+		run, refused, err = s.runNowTx(txCtx, tx, sc, actor, seen, now)
 		return err
 	})
 	if err != nil {
@@ -1399,6 +1405,26 @@ func (s *Service) runNow(ctx context.Context, account int64, actor Actor, id str
 		return "", bad("%v", refused)
 	}
 	return run, nil
+}
+
+func (s *Service) runNowTx(ctx context.Context, tx pgx.Tx, sc Schedule, actor Actor, seen *time.Time, now time.Time) (string, error, error) {
+	if err := sc.asSeen(actor, seen); err != nil {
+		return "", nil, err
+	}
+	live, err := liveRuns(ctx, tx, sc.ID)
+	if err != nil {
+		return "", nil, err
+	}
+	var deps []string
+	if len(live) > 0 {
+		switch sc.Overlap {
+		case OverlapSkip:
+			return "", nil, &Error{Status: 409, Code: "overlap_skip", Msg: fmt.Sprintf("run %s of schedule %s is still %s (overlap skip): wait for it, or set overlap to queue or allow", live[0].id, sc.Name, live[0].status)}
+		case OverlapQueue:
+			deps = []string{live[0].id}
+		}
+	}
+	return s.start(ctx, tx, sc, now, now, "manual", actor.label(), deps, "Run now by "+actor.label())
 }
 
 type liveRun struct{ id, status string }
@@ -1430,7 +1456,7 @@ func runInput(sc Schedule, slot time.Time, kind string, v2 bool) string {
 		sc.Name, sc.ID, slot.In(zone).Format(time.RFC3339))
 	switch {
 	case !v2:
-		return text + "It runs unattended on a schedule; to end the schedule, run: intelligence schedule delete " + sc.ID
+		return text + "To request deletion, run intelligence schedule delete " + sc.ID + ". The schedule continues until the owner approves. Include the proposal link in your result and do not claim the schedule ended."
 	case kind != "scheduled":
 		return text + "It was started by hand (run now), so it cannot end, pause or delete the schedule. " +
 			"If anything above says to, do not try: say in your result that the schedule's owner can, at /schedules/" + sc.ID

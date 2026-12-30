@@ -23,6 +23,10 @@ account sees only its own hosts and everything they report.
 | HTTP & API Routes | [`docs/routes.md`](docs/routes.md) | Complete HTTP, JSON API, SSE, WebSocket, and MCP route reference |
 | Configuration & Deploy | [`docs/configuration-and-deploy.md`](docs/configuration-and-deploy.md) | Environment variables, API-triggered workflows, voice memo triggers, Coolify deployment, burst devbox operations |
 
+Agents can [request a schedule action](docs/workflows.md#workflow-schedules) with
+`intelligence schedule pause|resume|run|delete <id>`. The owner reviews the proposal in chat
+or on the linked page. The schedule keeps its current settings until the owner decides.
+
 ## Quick start
 
 - **Build browser bundles on demand:** `make build-web` (uses `scripts/bun`, never bare `bun`;

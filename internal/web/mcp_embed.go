@@ -382,6 +382,8 @@ func keepCompact(r *http.Request, q url.Values) url.Values {
 
 func embedErrorMessage(code string) string {
 	switch code {
+	case "schedule_overlap":
+		return "A run of this schedule is still active (overlap skip). Wait for it to finish before trying again. No new run started."
 	case "decide_failed":
 		return "Could not record decision. The proposal may have changed or expired. Nothing was recorded. Any note you typed was not kept: enter it again."
 	case "proposal_changed":
@@ -416,6 +418,7 @@ type embedProposalPageData struct {
 	BotEffects        []needsYouBotChange
 	Reason            string
 	AskerLine         string
+	Schedule          *scheduleActionReview
 	CreateDetails     string
 	Items             []proposalItem // of a workflow_update or schedule_update
 	ComesBack         []string       // of a bot_unarchive proposal
@@ -434,7 +437,7 @@ type embedProposalPageData struct {
 }
 
 func panelCanUndo(operation string) bool {
-	return operation != "run" && operation != workflow.ChannelPost
+	return operation != "run" && operation != workflow.ChannelPost && operation != "schedule_run" && operation != "schedule_delete"
 }
 
 func embedOperationLabel(op string) string {
@@ -643,6 +646,20 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 				data.WorkflowName = "#" + data.Post.Channel
 				break
 			}
+			if workflow.IsScheduleAction(data.Operation) {
+				review, err := reviewScheduleAction(data.Operation, beforeJSON, proposedJSON)
+				if err != nil {
+					http.Error(w, err.Error(), 500)
+					return
+				}
+				data.Schedule = review
+				data.OperationLabel = review.Title + " · schedule"
+				data.AskerLine = "Asked by " + review.AskedBy
+				if askerHost != "" {
+					data.AskerLine += " · " + askerHost
+				}
+				break
+			}
 			if workflow.IsSettingsOperation(data.Operation) {
 				break // its changes (BotEffects) say it all
 			}
@@ -783,6 +800,28 @@ func writeEmbedTokenError(w http.ResponseWriter, err error) {
 	}
 }
 
+// A signed external link identifies a proposal, but only the owner decides a schedule
+// action. Bots already checked its browser session and single-use form proof.
+func (a *app) confirmScheduleDecision(w http.ResponseWriter, r *http.Request, v viewer, id string) bool {
+	if v.sessionID != "" {
+		return true
+	}
+	var op string
+	if err := a.cfg.DB.QueryRow(r.Context(), "SELECT operation FROM workflow_proposals WHERE account_id=$1 AND id=$2", v.acct.ID, id).Scan(&op); err != nil {
+		http.Error(w, "Could not find this proposal.", http.StatusNotFound)
+		return false
+	}
+	if !workflow.IsScheduleAction(op) {
+		return true
+	}
+	password := r.PostForm.Get("password")
+	if password == "" || strings.Contains(r.PostForm.Get("reason"), password) {
+		http.Error(w, "Confirm with your password in the schedule review panel.", http.StatusForbidden)
+		return false
+	}
+	return a.confirmPassword(w, r, v.acct.ID, v.acct.Username, password, "workflow_proposal.confirm", "workflow_proposal", id)
+}
+
 func (a *app) embedDecideProposal(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -812,6 +851,9 @@ func (a *app) embedDecideProposal(action string) http.HandlerFunc {
 		}
 		if body.Revision <= 0 {
 			http.Error(w, "revision required", http.StatusConflict)
+			return
+		}
+		if !a.confirmScheduleDecision(w, r, v, id) {
 			return
 		}
 		if err := a.decideShownProposal(r, v, id, action, body); err != nil {
@@ -898,13 +940,20 @@ func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 			return
 		}
 		body := decideProposalRequest{Revision: rev, Reason: strings.TrimSpace(r.PostForm.Get("reason")), Secrets: embedFormSecrets(r), AcceptNoLogins: r.PostForm.Get("acceptNoLogins") == "true"}
+		if !a.confirmScheduleDecision(w, r, v, id) {
+			return
+		}
 		if err := a.decideShownProposal(r, v, id, action, body); err != nil {
 			var ref *workflow.Refusal
-			if errors.As(err, &ref) && ref.Conflict {
-				panelConflict(w, r)
-				return
-			}
 			errCode := "decide_failed"
+			if errors.As(err, &ref) && ref.Conflict {
+				if !ref.ScheduleOverlap {
+					panelConflict(w, r)
+					return
+				}
+				// Keep user input and internal errors out of redirect URLs.
+				errCode = "schedule_overlap"
+			}
 			http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, keepCompact(r, url.Values{"err": {errCode}})), http.StatusSeeOther)
 			return
 		}

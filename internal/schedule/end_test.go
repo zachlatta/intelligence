@@ -80,8 +80,8 @@ func TestRevisionCountsChangesNotFirings(t *testing.T) {
 	}{
 		{"an edit", func() error { return f.svc.Update(f.ctx, f.account, browser, id, Patch{Input: ptr("Else.")}) }},
 		{"allowing its runs to end it", func() error { return f.svc.Update(f.ctx, f.account, browser, id, Patch{RunsMayEnd: ptr(true)}) }},
-		{"a pause", func() error { return f.svc.Pause(f.ctx, f.account, agent, id) }},
-		{"a resume", func() error { return f.svc.Resume(f.ctx, f.account, agent, id, nil) }},
+		{"a pause", func() error { return f.svc.Pause(f.ctx, f.account, browser, id) }},
+		{"a resume", func() error { return f.svc.Resume(f.ctx, f.account, browser, id, nil) }},
 		{"a host's edit", func() error { return f.svc.Update(f.ctx, f.account, agent, id, Patch{Name: ptr("New")}) }},
 		{"an approval", func() error { return f.svc.Approve(f.ctx, f.account, browser, id) }},
 		// A server from before versions writes the row without knowing the column.
