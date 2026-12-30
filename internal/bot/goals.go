@@ -1036,6 +1036,7 @@ type PausedGoal struct {
 // HostPauseGoal pauses a goal of the bot whose turn host is running. waitsFor is the run, routine or time it waits for, if that is
 // all there is to say (goal_waits_for.go).
 func (s *Store) HostPauseGoal(ctx context.Context, account int64, host, turnID, idOrPrefix, waitsFor, reason string) (PausedGoal, error) {
+	reason = hidePairing(reason) // it is told on, too
 	var out PausedGoal
 	var p *pending
 	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
@@ -1071,6 +1072,7 @@ func (s *Store) HostResumeGoal(ctx context.Context, account int64, host, turnID,
 
 // HostCancelGoal cancels a goal of the bot whose turn host is running.
 func (s *Store) HostCancelGoal(ctx context.Context, account int64, host, turnID, idOrPrefix, reason string) (Goal, error) {
+	reason = hidePairing(reason)
 	var out Goal
 	var p *pending
 	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {

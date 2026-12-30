@@ -534,8 +534,8 @@ func noticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID
 	if noticeHeldBackReason(b.NotifyPolicy, b.QuietHours, urgency, now) != "" {
 		return nil, nil
 	}
-	title = clipText(noticeTitle(b.Name, title), maxNoticeTitle)
-	body = clipText(webpush.PlainText(InView(body)), maxNoticeBodyRune)
+	title = clipText(noticeTitle(b.Name, hidePairing(title)), maxNoticeTitle)
+	body = clipText(webpush.PlainText(InView(hidePairing(body))), maxNoticeBodyRune)
 	url, err := noticeURLTx(ctx, tx, b, thread, msgID)
 	if err != nil {
 		return nil, err

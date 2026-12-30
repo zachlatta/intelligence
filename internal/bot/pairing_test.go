@@ -157,6 +157,46 @@ func TestReasonsAndDescriptionsAreKeptWithoutPairingTokens(t *testing.T) {
 	f.noPairIn("after a post was withdrawn")
 }
 
+// Why a bot stopped a goal of the owner's goes to a post and to the phone as well: without the token in each.
+func TestABotsReasonToStopAGoalIsToldWithoutPairingTokens(t *testing.T) {
+	t.Parallel()
+	const why = "t3code://pair?token=" + madeUpPair + "&label=desk"
+	for what, stop := range map[string]func(f *engineFixture, turn, goal string) error{
+		"Paused": func(f *engineFixture, turn, goal string) error {
+			_, err := f.s.HostPauseGoal(f.ctx, f.ann, "host-1", turn, goal, "", why)
+			return err
+		},
+		"Canceled": func(f *engineFixture, turn, goal string) error {
+			_, err := f.s.HostCancelGoal(f.ctx, f.ann, "host-1", turn, goal, why)
+			return err
+		},
+	} {
+		t.Run(what, func(t *testing.T) {
+			f := newEngineFixture(t)
+			b := f.onBot("chief", "Chief")
+			f.post1("chief", owner, NewMessage{Text: "/goal Sort the attic"})
+			g := f.goal(b, f.count1(`SELECT id::text FROM bot_goals WHERE title = 'Sort the attic'`), GoalActive)
+			f.pass()
+			turn := f.queuedGoal(g)
+			f.run(turn, "agent-goal")
+			if err := stop(f, turn, g.ID); err != nil {
+				t.Fatal(err)
+			}
+			f.noPairIn("after the bot stopped its goal")
+			told := false
+			for _, msg := range f.push.msgs {
+				if strings.Contains(msg.Title+msg.Body, madeUpPair) {
+					t.Errorf("pushed %q, %q", msg.Title, msg.Body)
+				}
+				told = told || strings.Contains(msg.Body, what+": Sort the attic") && strings.Contains(msg.Body, "t3code://pair?token="+redact.Marker+"&label=desk")
+			}
+			if !told {
+				t.Errorf("the phone was not told why: %+v", f.push.msgs)
+			}
+		})
+	}
+}
+
 // Each way a bot's words get to its chat, none of which posts them twice for the token that was hidden.
 func TestABotsRepliesAreKeptWithoutPairingTokens(t *testing.T) {
 	t.Parallel()
