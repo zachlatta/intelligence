@@ -3457,13 +3457,22 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
 - **A repository that declares only public checks** needs no recorded pass. In this repository
   V1 also needs a pass of `make lint-go` for the approved tree. Run `intelligence workflow checks`
   to record it. Before a push, test the diff on the newest `main`, even when `main` moved.
-  Run [`make test-affected`](development.md#diff-tests), recorded in V1 with
-  `intelligence workflow checks --test 'make test-affected'`. GitHub runs the only routine full
+  The declared checks here are `scripts/preflight -fetch=false` and `make lint-go`. Separately
+  [verify the integrated change](development.md#testing-the-integrated-change) with
+  `make test-affected`, `make test-host` and `make test-static`. Record the base and tree.
+  If the base advances after review, repeat the diff checks in a detached worktree before
+  submitting to land. Either runtime can hand the change to the merge queue. In V1 verify
+  the rebased HEAD again if land permits a direct push. Use `intelligence workflow checks
+  --test 'make test-affected'` to record the affected run. In V2 preserve the reviewed HEAD.
+  Fetch again before pushing or submitting. The V2
+  service can rebase again after submission. Report and test any unverified landed range at once.
+  GitHub runs the only routine full
   suite after the push. Keep the reviews, verify the deploy and be ready to revert immediately.
-  An explicit command runs alongside the
-  declared checks unless an identical required command already covers it. The recorded pass
-  covers both, so a later land on the same tree reruns only the public check. `workflow checks` itself, run
-  again on the same commit and base, takes the public check's pass too; a land never does.
+  An explicit command on V1 `checks` runs alongside the declared checks unless an identical
+  required command already covers it. With required non-public checks, `land` ignores a
+  supplementary `--test`. Only the public check must rerun at land on the same tested tree.
+  On the same commit and base, `workflow checks` can reuse the public check's pass too.
+  A land always reruns the public check.
 - **Run the checks before the sign-off with `intelligence workflow checks`**, in the worktree with
   everything committed, in place of the suite by hand. It is `land`'s own code and record: a pass is
   kept in the checkout's git folder, so a suite that passed does not run again at the land while the

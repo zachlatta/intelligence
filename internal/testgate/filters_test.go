@@ -46,7 +46,7 @@ func TestAFailedBrowserTestSaysWhatItsServerDid(t *testing.T) {}
 func TestBotChatMCPAppBrowserRunner(t *testing.T) {}
 `)
 			f.write("empty/empty.go", "package empty\n")
-			goenv, goflags := "off", "-p=1 -run=^TestOrdinary$ -skip=Test -list=."
+			goenv, goflags := "off", "-p=1 -count=0 -run=^TestOrdinary$ -skip=Test -list=."
 			if tc.defaults {
 				goenv = filepath.Join(f.root, "goenv")
 				f.write("goenv", "GOFLAGS="+goflags+"\n")
@@ -88,9 +88,34 @@ func TestLintOverridesInheritedFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, rest, found := strings.Cut(string(data), "\nlint-tests:\n")
-	recipe, _, _ := strings.Cut(rest, "\n\n")
-	if !found || !strings.Contains(recipe, "-run '$(LINT_TESTS)'") || !strings.Contains(recipe, " -skip= ") || !strings.Contains(recipe, " -list= ") {
-		t.Fatalf("lint must override inherited -run, -skip and -list: %s", recipe)
+	f := repo(t)
+	f.write("Makefile", string(data))
+	f.write("go.mod", "module example.com/fixture\n\ngo 1.24\n")
+	for _, script := range []string{"skip-unchanged", "test-cpus"} {
+		src, err := os.ReadFile(filepath.Join("../../scripts", script))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.write("scripts/"+script, string(src))
+		if err := os.Chmod(filepath.Join(f.root, "scripts", script), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, pkg := range []string{"hygiene", "dbtest", "preflight", "agenttext"} {
+		f.write("internal/"+pkg+"/probe_test.go", `//go:build lint
+
+package probe
+import "testing"
+func TestNoMintedPrefixIsForgotten(t *testing.T) {}
+func TestOrdinary(t *testing.T) { t.Fatal("outside lint filter") }
+`)
+	}
+	cmd := exec.CommandContext(t.Context(), "make", "lint-tests", "LINT_FLAGS=-p=2 -v")
+	cmd.Dir = f.root
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOENV=off", "INTELLIGENCE_NO_SKIP=1",
+		"GOFLAGS=-count=0 -run=TestOrdinary -skip=Test -list=.")
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.Count(string(out), "--- PASS: TestNoMintedPrefixIsForgotten") != 4 {
+		t.Fatalf("expected a real lint pass in each package: %v\n%s", err, out)
 	}
 }

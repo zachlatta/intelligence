@@ -126,7 +126,7 @@ lint: $(WEB_DIST) lint-tests
 lint-tests: $(WEB_DIST)
 
 lint-tests:
-	scripts/skip-unchanged lint --tree -- env $(GO_TEST_ENV) go test -tags=lint $(LINT_FLAGS) -skip= -list= -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest ./internal/preflight ./internal/agenttext
+	scripts/skip-unchanged lint --tree -- env $(GO_TEST_ENV) go test -tags=lint $(LINT_FLAGS) -count=1 -skip= -list= -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest ./internal/preflight ./internal/agenttext
 
 # The Go strictness wall: golangci-lint (.golangci.yml: errcheck, exhaustive, govet, ineffassign,
 # staticcheck, unused) and nilaway (nil dereferences, through go vet -vettool). Both are pinned in

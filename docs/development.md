@@ -34,9 +34,38 @@ before starting checks, including checks in a separate environment.
    - Other changes need no host tests. If Git cannot determine the changes, both groups run.
    - When adding a driver to either mixed package, update the list in `internal/testgate/gate.go`.
      `TestHostSelectorsMatchDrivers` checks those lists against the test sources.
-4. Fetch and integrate the latest `origin/main`, then run `make test-affected`. In V1, record
-   it alongside the declared checks with `intelligence workflow checks --test 'make test-affected'`
-   after committing. In a V2 container without Docker the tests use local Postgres 18.
+4. Run `make test-affected` on the integrated change. In a V2 container without Docker
+   the tests use local Postgres 18.
+
+### Testing the integrated change
+
+Fetch `origin` and integrate the newest `origin/main` before running the diff checks.
+Record the base SHA, resulting tree (`git rev-parse HEAD^{tree}`), commands and results in
+`.factory-scratch/test-runs.md`. Reuse a pass only for that base, tree and command. Run
+`make test-static`, `make test-host` and `make test-affected` where evidence is missing.
+For a detached checkout, set `INTELLIGENCE_LAND_RANGE=<base>..<integrated-head>` to the
+two commit IDs for these commands. Stop on failure or conflict and send fixes through review.
+
+The mechanical checks declared in `.intelligence/gates.yaml` are `scripts/preflight -fetch=false`
+and `make lint-go`. The land service verifies those checks. Workers must verify the three
+additional commands separately, including when the base advances after review.
+
+- **V1** — Verify the integrated change before `intelligence workflow land` because it can
+  hand the change to the merge queue. If the base advanced, test a detached copy as in V2.
+  If the queue takes the change, do not push. When land authorizes a direct push,
+  check the evidence on the rebased HEAD. Record affected tests with
+  `intelligence workflow checks --test 'make test-affected'`. This repository declares a
+  required non-public check, so `land` ignores a supplementary `--test` passed to it.
+  Fetch again just before pushing. If the base changed or the push is rejected as stale,
+  repeat land and verify the new result. Never force a push.
+- **V2** — Keep the reviewed HEAD clean and unchanged. Before submitting to the service,
+  fetch and check the base. If it advanced, create a separate detached worktree at the
+  reviewed commit under `.factory-scratch/`, rebase that copy onto the fetched base and
+  test the integrated result there. Fetch again and repeat if the base moved. Submit only
+  from the original reviewed checkout. The service can rebase again between submission and
+  push without returning control to the worker. Compare the actual landed base and tree
+  with the record. If they differ, report the missing pre-push evidence and immediately
+  test the exact landed range on its head tree. Verify the deploy and be ready to revert.
 
 ### Diff tests
 
@@ -54,13 +83,15 @@ or empty plan stops the command. For a clean checkout, supply the intended range
 - Migration SQL selects database users. `go list -test` supplies each test binary's dependencies,
   including helpers and external tests. Look for `internal/db`, `internal/dbtest`, `testdb`,
   pgx and `database/sql`, and scan source for database environment and psql use.
-  Incomplete loads and unreadable or invalid source select the package. A failed inventory
-  stops selection.
+  Errors in a package, test variant, binary or its dependencies select the owning package,
+  as do incomplete loads and unreadable or invalid source. A failed inventory stops selection.
 - Even docs run `make lint-tests` and the repository checks in `internal/testgate/affected.go`.
   These cover the agent text, hygiene, preflight, database harness, test tools, redaction,
   release notes and deployment fixtures. In mixed packages `readers.go` finds tests that
   inspect source, migration files, the database contract or other directories and follows
-  their helper names. The printed `-run` includes their subtests. Add a regression test for
+  their helpers. File reads count even with computed or unknown paths. Local method types
+  distinguish unrelated helpers with the same name where possible. The printed `-run`
+  includes their subtests. Add a regression test for
   any new way of reading repository inputs that import analysis cannot see.
 - Dockerfiles and CI definitions select their configuration checks. Runtime image and
   workflow configuration also select their consumers. Bun inputs select the web packages,

@@ -28,13 +28,16 @@ import (
 // LandApprovalRule is appended to a V1 land step at runtime, so saved workflows get it too.
 const LandApprovalRule = "Main moved since the sign-off? The sign-off approves the change, not the commit of main it sat on, so this rule replaces what this step says about going back when main moved. " +
 	"Before any push, the worker runs intelligence workflow land --run {{run}} in the run's worktree, with everything committed. It fetches and rebases, makes sure the repository's checks passed on the result (when the repository declares none, add --test '<command>', its normal test command as its AGENTS.md or README names it), " +
-	"compares it with the approved commit, and says which of these to do: nothing, because the merge queue has the change (do not push, report it and end the turn: a message says when it landed, or why not); push now, when the change lands the ordinary way; have a fresh checker run the review gate again, with the sign-off kept; or, when the rebase conflicts, the change is not the approved one or the checks fail, " +
+	"compares it with the approved commit, and says which of these to do: nothing, because the merge queue has the change (do not push, report it and end the turn: a message says when it landed, or why not); finish the repository's tests before pushing when the change lands the ordinary way; have a fresh checker run the review gate again, with the sign-off kept; or, when the rebase conflicts, the change is not the approved one or the checks fail, " +
 	"nothing more, because Intelligence has sent the run back to its sign-off step with the reason. Do not send the run back only to rebase, and do not rebase or edit by hand before running it. " +
-	"The checks: public ones always run, and a repository that declares no others needs no test run here. A recorded pass of the others on the same files stands, and after a rebase it runs them itself, where a check's time limit includes its wait for the host's test slot. " +
+	"Public checks always run. For other declared checks a recorded pass on the same files stands, and after a rebase it runs them itself, where a check's time limit includes its wait for the host's test slot. " +
 	"For the approved commit on a main that has not moved, with no recorded pass of the declared tests, it refuses, starts no checks and decides nothing: record a pass with intelligence workflow checks in this worktree, then run it again. " +
-	"If the push is rejected because main moved again, run it again; never force. Pass this rule to the worker that pushes."
+	"Because land can hand the change to the merge queue, verify the diff tests required by AGENTS.md before submitting. If the base moved, test the integrated change in a separate detached worktree first. " +
+	"On permission to push, verify the diff tests on the rebased HEAD against the fetched base before pushing. Run any missing tests there and stop on failure. " +
+	"Then fetch again. If main advanced or the push is rejected as stale, repeat land and the diff tests on the new result, never force. Pass this rule to the worker that pushes."
 
-const diffTestRule = "Before a push, test the diff on the newest main as the repository's AGENTS.md directs. This overrides generic full-suite instructions. Where GitHub runs the only full suite after the push, keep testing the diff even when main moved. "
+const diffTestRule = "Before a push, test the diff on the newest main as the repository's AGENTS.md directs. This overrides generic full-suite instructions. Where GitHub runs the only full suite after the push, keep testing the diff even when main moved. " +
+	"Land verifies the declared checks (.intelligence/gates.yaml or the repository fallback). Separately record the tested base and tree for any additional diff tests required by AGENTS.md. Reuse only matching passes. "
 
 // LandChecksRule is appended at runtime to each step of a V1 workflow up to and including its land
 // (landChecksStep), so saved workflows get it too.
@@ -43,7 +46,8 @@ const LandChecksRule = "Tests and the land: " + diffTestRule + "Run the reposito
 	"For a test command required by AGENTS.md, use intelligence workflow checks --test '<that command>'. It runs that command in addition to the declared checks. An identical required command runs once. Where the repository declares only public checks, land needs no recorded pass. " +
 	"A sign-off is no test run: where the repository declares tests, for the approved commit on a main that has not moved, land needs that recorded pass and does not start the checks itself. " +
 	"If land says no pass is recorded, it decided nothing: run that command there, then land again. " +
-	"After a rebase, land runs the checks itself, on the machine it runs on. So where a machine must not run the repository's suite, run neither checks nor land there: say so, and do not push. " +
+	"After a rebase, land runs the declared checks itself. With required non-public checks, land ignores supplementary --test commands. Run those with checks on the integrated commit before pushing. " +
+	"So where a machine must not run the repository's suite, run neither checks nor land there: say so, and do not push. " +
 	"A check's time limit (its timeout in .intelligence/gates.yaml; 45 minutes for a make test that AGENTS.md asks for, or for --test) includes its wait for the host's test slot: one that runs out in the line records no pass, and in a land sends the run back to its sign-off. " +
 	"Pass this rule to the worker or checker that runs the tests."
 

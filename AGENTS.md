@@ -18,12 +18,22 @@ Read `README.md` first (it links to the per-subsystem docs under `docs/`).
   `internal/web/browsertest`; changes under `internal/runner` need its real Docker tests. `make
   test-host` picks those by your diff, and `make test-static` type-checks, vets and runs the repo-wide
   checks.
-- Before a push, test the diff on the newest `main`. Run `make test-affected` even when
-  `main` moved. In a V1 worktree record it with `intelligence workflow checks --test 'make test-affected'`.
+- Before a push, test the diff on the newest `main`. Fetch and integrate it, then record the
+  base, resulting tree and passing `make test-affected`, `make test-host` and `make test-static`.
+  Fetch again before push or handoff. If `main` advanced after review, repeat on the new base.
+  Stop on failure. The declared land checks are `scripts/preflight -fetch=false` and `make lint-go`.
+  Their pass alone says nothing about these additional tests.
+- In V1 verify before `intelligence workflow land` can hand the change to the merge queue.
+  If it permits a direct push, verify the rebased HEAD before pushing.
+  Use `intelligence workflow checks --test 'make test-affected'` for the affected run.
+  In V2 leave the reviewed HEAD untouched and test a changed base in a detached worktree
+  before submitting. The service can rebase again after submission. Compare the landed
+  base and tree with the record and report and test any mismatch immediately
+  ([landing procedure](docs/development.md#testing-the-integrated-change)).
   GitHub runs the only routine full suite after the push. Keep the reviews, verify the deploy
   and be ready to revert immediately. A V2 container without Docker uses
   local Postgres and cannot run the runner's Docker tests: use V1 for runner changes.
-- `intelligence workflow land` runs `make preflight` on the range it pushes. A private string there
+- `intelligence workflow land` runs the public preflight script on the outgoing range. A private string there
   stops the push.
 - For an optional full native run, use `make test` (typecheck, gofmt, `go vet ./...`, `make lint` with its golangci-lint and nilaway
   wall `make lint-go`, and `go test ./...` against the warm tmpfs Postgres container, or a

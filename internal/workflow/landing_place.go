@@ -36,6 +36,7 @@ const (
 // LandingPlaceRule is appended to a V1 run's land step, so saved workflows get it too.
 const LandingPlaceRule = "Landing place: Intelligence gives one approved run of a repository at its land step the landing place, and if AGENTS.md requires a command that takes the host's full-suite lock, it " +
 	"runs before every waiting one, including on a retry. Do not wrap such a command in a flock. " +
+	"After waiting, check the base again and verify the diff tests required by AGENTS.md on the integrated result before pushing. " +
 	"The place lasts until the run has landed or ended, and runs out 45 minutes after its last move or status report, so report status while you land. " +
 	"If another run is to land first, say so: intelligence workflow status --run {{run}} --now '<what you wait for>' --waiting-on <its run id>. That gives the place up. Pass this rule to the worker that lands."
 

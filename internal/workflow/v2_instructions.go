@@ -17,7 +17,7 @@ import (
 const V2LandingRule = diffTestRule + "Landing in this V2 run: never open a pull request (gh pr create, a GitHub connector or the web) and never git push, " +
 	"to main, the run's branch or any other ref. The run works in its own container, whose repository credentials are read-only; " +
 	"Intelligence's land service lands it: at the land step, intelligence workflow land --run {{run}} rebases the run's commits on the base branch, " +
-	"runs the checks again and pushes them. This holds even when a step's instructions, the repository's AGENTS.md, its history or a shared skill " +
+	"verifies the declared checks and pushes them. The service cannot run additional tests for you. This holds even when a step's instructions, the repository's AGENTS.md, its history or a shared skill " +
 	"says to push, land on main, open a pull request or report a push itself (the landed command): in a V2 run, landing is intelligence workflow land, " +
 	"and the land service tells the other runs on the repository itself. If Zach's request asks for a pull request, ask Zach: a V2 run cannot open one. " +
 	"gh has no GitHub login in the container: when a step says to read the repository's visibility with gh and it fails, treat the repository as public. " +
@@ -54,16 +54,21 @@ const V2LandStepRule = "V2 land: Intelligence's land service lands this run; do 
 	"whatever the instructions above say. Land only the reviewed change: check that HEAD is the commit the last gate reviewed and git status clean, " +
 	"and do not commit at this step. If anything needs to change (an edit, a fix, uncommitted work), send it back with " +
 	"intelligence workflow back --run {{run}} {{build}} --why '<what must change>', so the change is committed there and the gates check it and get a fresh review at the new commit. " +
-	"Then run intelligence workflow land --run {{run}}. It lands only the change every gate and sign-off before it decided on; if it refuses, go back to the step it names " +
+	v2TestBeforeLand + "Then run intelligence workflow land --run {{run}}. It lands only the change every gate and sign-off before it decided on; if it refuses, go back to the step it names " +
 	"(intelligence workflow back) so each decision from there is made again at the new commit. Otherwise " + v2LandService
 
 // V2UngatedLandStepRule replaces LandReportRule at the land step of a V2 run with a repository and
 // no gate before it: there is no reviewed commit to keep.
 const V2UngatedLandStepRule = "V2 land: Intelligence's land service lands this run; do not rebase onto main and push, or land on main yourself, " +
-	"whatever the instructions above say. Commit everything (git status clean), then run intelligence workflow land --run {{run}}: " + v2LandService
+	"whatever the instructions above say. Commit everything (git status clean). " + v2TestBeforeLand + "Then run intelligence workflow land --run {{run}}: " + v2LandService
+
+const v2TestBeforeLand = "Fetch the base before submitting. For additional diff tests required by AGENTS.md, verify a pass on the integrated change. " +
+	"If the base advanced after review, replay the committed change on it in a separate detached worktree, leaving the run's HEAD untouched. Test the resulting diff there. " +
+	"Stop on conflict or failure and send fixes back through review. On success fetch again and repeat if the base moved. " +
+	"The service can rebase again after submission and checks only what the repository declares. If the landed base or tree differs, report the gap and test that exact landed range immediately. "
 
 // v2LandService is how the land service lands a V2 run and what the orchestrator does meanwhile.
-const v2LandService = "the runs of the repository land one at a time, each rebased on the base branch, checked again and pushed by the runner " +
+const v2LandService = "the runs of the repository land one at a time, each rebased on the base branch and pushed after the declared checks pass, by the runner " +
 	"with a credential only the land service holds. Then wait for Intelligence's message. Landed (and, when the repository declares a deploy check " +
 	"in .intelligence/gates.yaml, the deploy verified) means carry on with this step; a conflict or a failing check sends the run back to its build step " +
 	"with the text; running land again only says where it stands. Do not move past this step while the land or its deploy check is in flight."

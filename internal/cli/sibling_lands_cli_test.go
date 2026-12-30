@@ -193,7 +193,7 @@ func TestLandTextsTellOfRecordedPasses(t *testing.T) {
 		text string
 		says []string
 	}{
-		"LandChecksRule":   {workflow.LandChecksRule, []string{"After a rebase, land runs the checks itself", "must not run the repository's suite", "time limit", "wait for the host's test slot"}},
+		"LandChecksRule":   {workflow.LandChecksRule, []string{"After a rebase, land runs the declared checks itself", "land ignores supplementary --test", "must not run the repository's suite", "time limit", "wait for the host's test slot"}},
 		"LandApprovalRule": {workflow.LandApprovalRule, []string{"recorded pass", "intelligence workflow checks", "refuses", "after a rebase it runs them itself", "time limit"}},
 		"land's help":      {help, []string{"recorded pass", "refuses", "record one with checks", "After a rebase it runs them itself"}},
 	} {

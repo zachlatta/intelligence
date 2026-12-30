@@ -60,7 +60,8 @@ The agents of a workflow run move it with these, on the run's host:
                                        nothing. It uploads the signed commits for the queue if the server lacks them. The checks: public ones always run. For the others it takes a recorded pass of the same files. After a
                                        rebase it runs them itself, on this machine. For the approved commit on an unmoved
                                        base with no recorded pass it refuses and starts none: record one with checks first.
-                                       A repository that declares only public checks needs no test run here.
+                                       With required non-public checks, land ignores extra --test commands. Verify any
+                                       additional AGENTS.md tests on the rebased result before pushing.
                                        One that declares no checks (.intelligence/gates.yaml, or make test in
                                        its AGENTS.md) needs --test, its normal test command: land runs it on the rebased
                                        commit and decides nothing until it has. A V2 run (no --test): the merge queue lands it, or else the land service lands the run's commit (one run of a repository

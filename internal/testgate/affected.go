@@ -21,8 +21,11 @@ type PackageInfo struct {
 	Imports, TestImports, XTestImports, Deps []string
 	GoFiles, TestGoFiles, XTestGoFiles       []string
 	Incomplete                               bool
+	Error                                    *struct{}
+	DepsErrors                               []struct{}
 	Module                                   *struct{ Path string }
 	database                                 bool
+	readsAtInit                              bool
 	readers                                  []string
 }
 
@@ -194,6 +197,10 @@ func selectPackages(changed []string, module string, pkgs []PackageInfo) (select
 		if pkg.Incomplete {
 			s.whole[pattern] = "incomplete package or unreadable source"
 		}
+		// Running any selected test already executes init and TestMain.
+		if pkg.readsAtInit && len(pkg.readers) == 0 {
+			s.whole[pattern] = "possible repository read during test setup"
+		}
 		if s.whole[pattern] != "" {
 			continue
 		}
@@ -228,7 +235,7 @@ func selectPackages(changed []string, module string, pkgs []PackageInfo) (select
 }
 
 func (g gate) listPackages() (string, []PackageInfo, error) {
-	cmd := exec.Command("go", "list", "-e", "-test", "-json=ImportPath,Module,ForTest,Dir,Imports,TestImports,XTestImports,Deps,GoFiles,TestGoFiles,XTestGoFiles,Incomplete", "./...")
+	cmd := exec.Command("go", "list", "-e", "-test", "-json=ImportPath,Module,ForTest,Dir,Imports,TestImports,XTestImports,Deps,GoFiles,TestGoFiles,XTestGoFiles,Incomplete,Error,DepsErrors", "./...")
 	cmd.Dir = g.root
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -240,6 +247,7 @@ func (g gate) listPackages() (string, []PackageInfo, error) {
 	var pkgs []PackageInfo
 	var module string
 	binaries := map[string]PackageInfo{}
+	brokenTests := map[string]bool{}
 	for {
 		var p PackageInfo
 		if err := dec.Decode(&p); err != nil {
@@ -248,7 +256,13 @@ func (g gate) listPackages() (string, []PackageInfo, error) {
 			}
 			return "", nil, fmt.Errorf("decode go list: %w", err)
 		}
+		// A .test binary can report Incomplete=false even when one of
+		// its internal or external test variants has a missing import.
+		p.Incomplete = p.Incomplete || p.Error != nil || len(p.DepsErrors) != 0
 		if p.ForTest != "" {
+			if p.Incomplete {
+				brokenTests[p.ForTest] = true
+			}
 			continue
 		}
 		if name, ok := strings.CutSuffix(p.ImportPath, ".test"); ok {
@@ -267,7 +281,7 @@ func (g gate) listPackages() (string, []PackageInfo, error) {
 	for i := range pkgs {
 		p := &pkgs[i]
 		binary, ok := binaries[p.ImportPath]
-		if binary.Incomplete || (!ok && len(p.TestGoFiles)+len(p.XTestGoFiles) > 0) {
+		if brokenTests[p.ImportPath] || binary.Incomplete || (!ok && len(p.TestGoFiles)+len(p.XTestGoFiles) > 0) {
 			p.Incomplete = true
 		}
 		// Go computes Deps for the actual test binary, including external tests,

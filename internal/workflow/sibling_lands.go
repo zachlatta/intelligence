@@ -59,7 +59,7 @@ const BaseCheckRule = "Stale branches: before testing in this gate, the checker 
 	"It takes seconds: it fetches origin and reads whether the branch conflicts with the base branch, lacks a rename or move of paths it changes, or is far behind. " +
 	"When a later step rebases on main (Up to date with main, or the land step), a branch that only conflicts or is far behind is not sent back: " +
 	"the checker reviews the run's own change against its merge base (git diff $(git merge-base HEAD origin/main)), passes or blocks on its content only, " +
-	"skips the diff tests and says so in its report; that later step rebases, resolves and runs the tests required by AGENTS.md once, and a back from this gate carries the rebase too. " +
+	"skips the diff tests and says so in its report. The later step verifies the tests required by AGENTS.md on the integrated change. A back from this gate carries the rebase too. " +
 	"A branch that lacks a rename or move of paths it changes, or any stale branch when no later step rebases, goes back to its build step for a rebase at once; " +
 	"the checker then runs no tests, reports that, and ends its turn. " +
 	"next and skip into this gate check the same. Pass this rule to the checker."
@@ -355,7 +355,7 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 // openAskNotice ends the notice to a run waiting on an open ask at its land step.
 const openAskNotice = "\n\nThis run was waiting on your open ask at its land step, and main moved under it: check whether your open ask is still needed. " +
 	"Intelligence woke you with this notice, and the ask no longer shows to Zach. Fetch and read what landed. " +
-	"If the landed commits resolve it, go on: carry on with the land step (rebase on origin/main and land) and say in the run what resolved it. " +
+	"If the landed commits resolve it, go on: carry on with the land step, verify the diff tests on the updated base and say in the run what resolved it. " +
 	"If it is still needed, ask again (intelligence workflow ask), replacing it with what is still open after the landing."
 
 // tellOpenAsk tells account's run runID, waiting on an open ask at its land step, of a sibling's
@@ -427,7 +427,7 @@ func noticeText(n landNotice, shown string) (what, text string) {
 		"If a builder of this run is working now, pass this on to it (paseo send <its id> \"<this message>\"). "+
 		"It fetches (git fetch origin) and reads what landed (git diff --stat %s %s), then carries on with targeted tests. "+
 		"Rebase early (git rebase origin/main) only if building on the old tree would waste work. "+
-		"When the run is next to land, test the diff on the newest main as the repository's AGENTS.md directs. A sibling landing alone never calls for the full suite. "+
+		"When the run is next to land, test the diff on the newest main as the repository's AGENTS.md directs. If main advances after review, verify the integrated diff again before push or handoff. A sibling landing alone never calls for the full suite. "+
 		"A run at a gate or later needs nothing now: the gates check the base before testing (intelligence workflow base-check).",
 		n.runID, oneLine(n.title), kind, at, shown, changed, moved, n.base, n.landed)
 	return what, text

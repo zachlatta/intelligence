@@ -261,6 +261,91 @@ func TestAffectedRealDiff(t *testing.T) {
 	}
 }
 
+func TestAffectedMigrationWithBrokenTestImports(t *testing.T) {
+	t.Parallel()
+	f := repo(t)
+	f.write("go.mod", "module example.com/app\n\ngo 1.24\n")
+	for _, name := range []string{"inside", "outside"} {
+		f.write(name+"/base.go", "package "+name)
+		pkg := name
+		if name == "outside" {
+			pkg += "_test"
+		}
+		f.write(name+"/broken_test.go", "package "+pkg+`
+import ("testing"; _ "example.com/app/missing")
+func TestUnknown(t *testing.T) {}
+`)
+	}
+	f.write("internal/agenttext/base.go", "package agenttext")
+	f.git("add", ".")
+	f.git("commit", "-qm", "broken tests already in the base")
+	f.write("internal/db/migrations/add.sql", "select 1;")
+	f.env["INTELLIGENCE_GATE_BASE"] = "HEAD"
+	g := gate{root: f.root, gitEnv: fixtureGitEnv(), getenv: func(k string) string { return f.env[k] }, out: &f.log}
+	plan, err := g.selectAffected()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"./inside", "./outside"} {
+		if plan.whole[name] == "" {
+			t.Errorf("missing broken %s in migration plan:\n%s", name, &f.log)
+		}
+	}
+	if plan.full != "" || plan.whole[web] != "" {
+		t.Fatalf("unexpected expansion:\n%s", &f.log)
+	}
+}
+
+func TestAffectedIndirectReaderPaths(t *testing.T) {
+	t.Parallel()
+	f := repo(t)
+	f.write("go.mod", "module example.com/app\n\ngo 1.24\n")
+	f.write("internal/contracts/paths.go", `package contracts
+import "path/filepath"
+const source = "../web/base.go"
+var file = filepath.Join("..", "web", "base.go")
+`)
+	f.write("internal/contracts/read_test.go", `package contracts
+import ("os"; "testing")
+var shared, _ = os.ReadFile(source)
+type scanner struct{}
+type unrelated struct{}
+func (scanner) check() { read(source) }
+func (unrelated) check() {}
+func TestMethod(t *testing.T) { scanner{}.check() }
+func TestUnrelated(t *testing.T) { unrelated{}.check() }
+func TestValue(t *testing.T) { _ = shared }
+func TestConstant(t *testing.T) { _, _ = os.ReadFile(source) }
+func TestVariable(t *testing.T) { _, _ = os.Open(file) }
+func read(path string) { _, _ = os.ReadFile(path) }
+func TestUnknown(t *testing.T) { read(os.Getenv("SOURCE")) }
+func TestOther(t *testing.T) {}
+`)
+	f.write("internal/initread/read_test.go", `package initread
+import ("os"; "testing")
+var contents, _ = os.ReadFile(os.Getenv("SOURCE"))
+func TestContents(t *testing.T) {}
+`)
+	mod, pkgs, err := (gate{root: f.root}).listPackages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"internal/web/base.go", "docs/routes.md"} {
+		plan, err := selectPackages([]string{file}, mod, pkgs)
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		want := []string{"TestConstant", "TestMethod", "TestUnknown", "TestValue", "TestVariable"}
+		if got := plan.partial["./internal/contracts"]; !slices.Equal(got, want) {
+			t.Errorf("%s: readers %v, want %v", file, got, want)
+		}
+		if plan.whole["./internal/initread"] == "" {
+			t.Errorf("%s: missing package initializer", file)
+		}
+	}
+}
+
 func TestAffectedSpecialInputs(t *testing.T) {
 	t.Parallel()
 	const mod = "example.com/app"

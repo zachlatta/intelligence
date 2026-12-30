@@ -124,3 +124,26 @@ func TestLandChecksRuleIsForV1(t *testing.T) {
 		}
 	}
 }
+
+func TestLandChecksRuleAfterReview(t *testing.T) {
+	t.Parallel()
+	for _, rule := range []string{LandChecksRule, V2LandingRule} {
+		for _, want := range []string{"declared checks", "AGENTS.md", "tested base and tree", "diff tests"} {
+			if !strings.Contains(rule, want) {
+				t.Errorf("missing %q in %s", want, rule)
+			}
+		}
+	}
+	for _, want := range []string{"merge queue", "before submitting", "before pushing", "rebased HEAD", "fetch again", "never force"} {
+		if !strings.Contains(LandApprovalRule, want) {
+			t.Errorf("V1 land missing %q", want)
+		}
+	}
+	for _, rule := range []string{V2LandStepRule, V2UngatedLandStepRule} {
+		for _, want := range []string{"detached worktree", "fetch again", "before submitting", "after submission"} {
+			if !strings.Contains(rule, want) {
+				t.Errorf("V2 land missing %q", want)
+			}
+		}
+	}
+}
