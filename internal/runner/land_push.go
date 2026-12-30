@@ -206,13 +206,60 @@ func (m *Manager) pushOffer(ctx context.Context, r *run, q LandRequest, setup ow
 		defer cancelAt()
 	}
 	answer, said, perr := g.output(pctx, "", pushArgs(remote, res.Branch, res.Base, landed)...)
-	if !res.pushEnded(res.Branch, landed, answer+said, perr) {
+	arrived := func() (bool, bool) {
+		// Beside the push's own time, for that may be what ran out; never past the land's lease.
+		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), landFetchTimeout)
+		defer cancel()
+		if at, ok := ctx.Deadline(); ok {
+			var cancelAt context.CancelFunc
+			actx, cancelAt = context.WithDeadline(actx, at)
+			defer cancelAt()
+		}
+		g.dir = dir
+		return hostArrived(actx, g, remote, res.Branch, res.Base, landed)
+	}
+	if !res.pushEnded(res.Branch, landed, answer+said, perr, arrived) {
 		return res, true, nil
 	}
 	if res.Pushed {
 		res.Range, res.Files, res.Renamed, res.Deploy = res.Base+".."+landed, files, renamed, deploy
 	}
 	return res, false, nil
+}
+
+// hostArrived reads whether remote's branch has commit, whose push was onto base. known is false when it
+// cannot be read. The repository a push goes from has not every file, which a fetch into it would have to
+// build on: the branch's commits alone go into a new one, in g's directory.
+func hostArrived(ctx context.Context, g hostGit, remote, branch, base, commit string) (has, known bool) {
+	tip, err := landTip(ctx, g, remote, branch)
+	switch {
+	case err != nil:
+		return false, false
+	case tip.Commit == commit:
+		return true, true
+	case tip.Commit == base:
+		return false, true
+	}
+	repo := filepath.Join(g.dir, "branch.git")
+	if _, err := g.run(ctx, "", "init", "--quiet", "--bare", "--template=", repo); err != nil {
+		return false, false
+	}
+	g.dir = repo
+	for _, kv := range promisorConfig(remote) {
+		if _, err := g.run(ctx, "", "config", kv[0], kv[1]); err != nil {
+			return false, false
+		}
+	}
+	ref := "refs/heads/" + branch
+	if _, err := g.run(ctx, "", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--filter=tree:0", "origin",
+		"+"+ref+":"+ref); err != nil {
+		return false, false
+	}
+	history, err := g.run(ctx, "", "rev-list", ref)
+	if err != nil {
+		return false, false
+	}
+	return slices.Contains(strings.Fields(history), commit), true
 }
 
 func landPushLock(r *run, request int64) string {

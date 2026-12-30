@@ -864,10 +864,7 @@ func trainPushWithEnv(ctx context.Context, baseEnv []string, in TrainPushInput) 
 			Base:    in.Base,
 			Tip:     in.Tip,
 		}, nil
-	case reported && flag == '!' && (strings.Contains(summary, "stale info") ||
-		strings.Contains(summary, "[rejected]") ||
-		strings.Contains(summary, "non-fast-forward") ||
-		strings.Contains(summary, "fetch first")):
+	case reported && flag == '!' && gitRejected(summary): // the server reads the branch before it believes this
 		return TrainPushOutput{
 			Outcome: TrainOutcomeBaseMoved,
 			Base:    in.Base,

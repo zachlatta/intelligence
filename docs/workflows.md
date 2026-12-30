@@ -1440,8 +1440,13 @@ those that go around it (Where a landing goes). A V1 run whose change goes aroun
   made ready again, up to 5 tries with a jittered backoff. Only a push
   the remote reports moved the branch to the rebased commit is a land (`pushed`); a commit the
   branch already has is a no-op (`already_landed`: nothing pushed, no range or deploy of its own); a
-  rebase that drops every change (`equivalent`) and a refused push pushed nothing; a push git reports
-  no outcome for, or reports up to date, is `uncertain`, and names the commit it may have pushed
+  rebase that drops every change (`equivalent`) and a refused push pushed nothing. A push counts as refused
+  only for a reason of the remote's that is on a short list of decisions (a hook, a protected branch, a
+  repository rule, a workflow file: `remoteRefused` in `internal/runner/land.go`), and only while the branch does
+  not have the commit. When git rejects it because the branch moved, the host reads the branch first, and has it
+  made ready again only if the commit is not there. A push git reports no outcome for, or reports up to date, or one
+  with any other answer (a push that arrived twice can hear that the branch is not where it was, which is its own
+  first arrival's doing) is `uncertain`, and names the commit it may have pushed
   (`candidate`). The deploy configuration is the pushed
   commit's, never the branch's tip's. A container started before hosts pushed gets this host's runner for the land.
 - **Receipts.** A host can get one `run_container_land` more than once (a stream that came back,

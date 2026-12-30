@@ -315,20 +315,26 @@ func pushArgs(url, branch, base, landed string) []string {
 }
 
 // pushEnded sets in res how git's push of landed ended, from what git said (out) and its error, and says
-// whether the land is over: not when the branch moved, which pushed nothing.
-func (res *LandResult) pushEnded(branch, landed, out string, err error) (over bool) {
+// whether the land is over: not when the branch moved, which pushed nothing. Only a named decision of the
+// remote, or git's own rejection, proves that, and either only beside a new reading of the branch (arrived:
+// whether it has landed, and whether that is known). All else is uncertain.
+func (res *LandResult) pushEnded(branch, landed, out string, err error, arrived func() (has, known bool)) (over bool) {
 	flag, summary, reported := pushStatus(out, "refs/heads/"+branch)
+	mine, named := reported && flag == '!' && gitRejected(summary), reported && flag == '!' && remoteRefused(summary)
+	if mine || named {
+		has, known := arrived()
+		mine, named = mine && known && !has, named && !has
+	}
 	switch {
 	case reported && (flag == ' ' || flag == '*'):
 		// The remote reported the branch moved to landed: this land's push.
 		res.Outcome, res.Landed, res.Pushed = LandLanded, landed, true
 		return true
-	case reported && flag == '!' && (strings.Contains(summary, "[rejected]") || strings.Contains(summary, "non-fast-forward") ||
-		strings.Contains(summary, "fetch first")):
-		return false // the branch moved: nothing pushed, try again
-	case reported && flag == '!':
+	case mine:
+		return false // the branch moved, and nothing was pushed: try again
+	case named:
 		res.Outcome = LandPushFailed
-		res.Detail = "the remote refused the push, so nothing was pushed: " + lastLines(cleanOutput(out), 20)
+		res.Detail = "the remote refused the push " + cleanOutput(summary) + ", so nothing was pushed: " + lastLines(cleanOutput(out), 20)
 		return true
 	case reported && flag == '=':
 		res.Outcome, res.Candidate = LandUncertain, landed
@@ -338,7 +344,9 @@ func (res *LandResult) pushEnded(branch, landed, out string, err error) (over bo
 	}
 	res.Outcome, res.Candidate = LandUncertain, landed
 	said := "git reported no outcome for the branch"
-	if err != nil {
+	if reported {
+		said = "git's word on the branch does not prove that it was refused (" + cleanOutput(summary) + ")"
+	} else if err != nil {
 		said = "the push failed with no outcome for the branch"
 	}
 	res.Detail = fmt.Sprintf("pushing %s (%s rebased on %s) to %s: %s, so it may or may not have moved the branch: %s", short(landed),

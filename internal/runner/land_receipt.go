@@ -827,6 +827,8 @@ func LandEvidenceProblem(l LandResult) string {
 		return "a " + l.Outcome + " result with a push, a range, files or a deploy"
 	case l.Outcome != LandLanded && l.Outcome != LandAlreadyLanded && l.Landed != "":
 		return "a " + l.Outcome + " result with a landed commit"
+	case l.Outcome == LandPushFailed && strings.HasPrefix(l.Detail, olderRefusal) && !olderRefusalProven(l.Detail):
+		return "a refused push that nothing shows was refused"
 	case l.Candidate != "" && l.Outcome != LandUncertain:
 		return "a " + l.Outcome + " result with a commit it may have pushed"
 	case l.Candidate != "" && (!shaRE.MatchString(l.Candidate) || !shaRE.MatchString(l.Base) || l.Candidate == l.Base):

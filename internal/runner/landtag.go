@@ -321,19 +321,24 @@ func (c TagCheckout) Publish(ctx context.Context, name, object, target string) T
 	pctx, cancel := context.WithTimeout(ctx, tagPushTimeout)
 	defer cancel()
 	out, err := c.push(pctx, name, object, false)
-	refused := false
-	if p, perr := readTagPush(out); perr == nil && err != nil {
-		refused = p.flag == "!" && p.refs == object+":"+tagRef(name) &&
-			(strings.HasPrefix(p.summary, "[rejected]") || strings.HasPrefix(p.summary, "[remote rejected]"))
+	word := ""
+	if p, perr := readTagPush(out); perr == nil && err != nil && p.flag == "!" && p.refs == object+":"+tagRef(name) {
+		word = p.summary
 	}
 	o := c.Look(context.WithoutCancel(ctx), name, object, target)
 	switch {
 	case o.Outcome == TagPublished && err != nil:
 		o.Detail += "; the push itself reported an error"
-	case o.Outcome != TagPublished && refused:
+	case o.Outcome != TagPublished && tagRefused(word, o.Outcome):
 		o.Outcome, o.Detail = TagRejected, "the remote rejected the push; "+o.Detail
 	}
 	return o
+}
+
+// tagRefused says that word, git's of a push with the flag '!', proves that the tag was not taken, after
+// origin was seen as saw. git's own [rejected] does so only beside what origin was seen to have (remoteRefused).
+func tagRefused(word, saw string) bool {
+	return remoteRefused(word) || gitRejected(word) && saw != TagUnknown
 }
 
 // Look says what origin has of a tag whose push was allowed before. It only reads.

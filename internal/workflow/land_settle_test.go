@@ -111,7 +111,14 @@ func TestLandDeliveredTwice(t *testing.T) {
 	}{
 		"nothing ran, and the host vouches for it": {notRun, true, landFailed, false},
 		"nothing ran, as an older host says":       {notRun, false, landUncertain, true},
-		"the first delivery is unknown":            {runner.LandResult{Outcome: runner.LandUncertain, InFlight: true, Detail: "no receipt of it"}, true, landUncertain, true},
+		"refused by the remote itself": {runner.LandResult{Outcome: runner.LandPushFailed, Attempts: 1,
+			Detail: "the remote refused the push, so nothing was pushed: !\tx:refs/heads/main\t[remote rejected] (hook declined)"}, true, landFailed, false},
+		"the remote gave no word on the branch": {runner.LandResult{Outcome: runner.LandPushFailed, Attempts: 1,
+			Detail: "the remote refused the push, so nothing was pushed: !\tx:refs/heads/main\t[remote failure] (remote failed to report status)"}, true, landUncertain, true},
+		"the remote gave a reason that proves nothing": {runner.LandResult{Outcome: runner.LandPushFailed, Attempts: 1,
+			Detail: "the remote refused the push, so nothing was pushed: !\tx:refs/heads/main\t[remote rejected] (reference already exists)"}, true, landUncertain, true},
+		"the push gave no clear answer": {uncertainPush(strings.Repeat("e", 40)), true, landUncertain, true},
+		"the first delivery is unknown": {runner.LandResult{Outcome: runner.LandUncertain, InFlight: true, Detail: "no receipt of it"}, true, landUncertain, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

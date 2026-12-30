@@ -1189,6 +1189,17 @@ func TestTrainOwnerResolution(t *testing.T) {
 					t.Fatal("cleared an outstanding command")
 				}
 				g.exec("UPDATE commands SET status='expired',finished_at=now() WHERE id IN (SELECT command_id FROM repo_land_requests)")
+				if !legacy {
+					// It is over, but a token that it could push with still lives.
+					g.exec(`WITH c AS (INSERT INTO run_credentials(account_id,run_id,host,container_id,generation,token_hash,created_at,hard_expires_at)
+						SELECT 1,run_id,'builder','c',1,decode(repeat('ab',32),'hex'),$1,$1::timestamptz+interval '1 day' FROM repo_land_requests RETURNING id)
+						INSERT INTO derived_credentials(account_id,run_credential_id,kind,host,token_hash,delivery,routes,minted_at,expires_at)
+						SELECT 1,id,'gateway','builder',decode(repeat('cd',32),'hex'),'exec_env','{git,land}',$1,$1::timestamptz+interval '10 minutes' FROM c`, g.now)
+					if err := e.SetQueue(ctx, owner, c); err == nil || !strings.Contains(err.Error(), "may still be accepted") {
+						t.Fatal("cleared while its token lives", err)
+					}
+					g.exec("UPDATE derived_credentials SET revoked_at=$1", g.now.Add(-landPushOver))
+				}
 				if legacy {
 					g.exec("UPDATE repo_land_leases SET expires_at=now()+interval '1 hour' WHERE id=$1", lease)
 					if e.SetQueue(ctx, owner, c) == nil {
