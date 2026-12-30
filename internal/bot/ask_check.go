@@ -260,7 +260,7 @@ func keepCheckTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, ask string, item
 	return c, nil
 }
 
-func askName(s string) string { return clipText(oneLineText(s), 300) }
+func askName(s string) string { return clipText(oneLineText(hidePairing(s)), 300) }
 
 func asksOwner(x CheckItem) bool { return x.Outcome == workflow.LiveAsk }
 

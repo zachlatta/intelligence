@@ -332,7 +332,7 @@ func postReplyTx(ctx context.Context, tx pgx.Tx, t Turn, text string, ack bool, 
 	a := turnActor(t)
 	out := Message{BotID: t.BotID, ThreadID: t.ThreadID, Role: "bot", Origin: a.Origin, Author: a.Name, Body: text, TurnID: t.ID, CreatedAt: now}
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at, ack)
-		VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8, $9) RETURNING id`, t.Account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now, ack).Scan(&out.ID); err != nil {
+		VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8, $9) RETURNING id`, t.Account, t.BotID, t.ThreadID, a.Origin, a.Name, hidePairing(text), t.ID, now, ack).Scan(&out.ID); err != nil {
 		return out, err
 	}
 	if !ack { // the turn's cards go with its answer
@@ -355,7 +355,7 @@ func clipSummary(s string) (string, error) {
 	if len(s) > maxSummaryBytes || !utf8Valid(s) {
 		return "", bad("the summary must be UTF-8 text of at most %d bytes", maxSummaryBytes)
 	}
-	return s, nil
+	return hidePairing(s), nil
 }
 
 // Quiet marks the routine or heartbeat turn host is running as having found nothing new
@@ -552,7 +552,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	if err != nil {
 		return Notified{}, err
 	}
-	body := strings.TrimSpace(n.Body)
+	body := hidePairing(strings.TrimSpace(n.Body))
 	if len([]rune(body)) > maxNoticeBodyRune || !utf8Valid(body) {
 		return Notified{}, bad("the body is longer than %d characters", maxNoticeBodyRune)
 	}

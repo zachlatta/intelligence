@@ -67,9 +67,9 @@ func TestContainerTranscriptEnds(t *testing.T) {
 			g.w.BotContainerPoll = 30 * time.Millisecond
 			g.transcriptBot()
 			turn, agent := g.askOrchard("Inspect the trees.")
-			secret := "ghp_" + strings.Repeat("Q", 36)
+			secret, pair := "ghp_"+strings.Repeat("Q", 36), strings.Repeat("QX7Z", 3) // made up
 			tool := paseotest.ToolCall("Bash", "completed")
-			tool["detail"] = map[string]string{"type": "shell", "command": "ls", "output": "apple " + secret}
+			tool["detail"] = map[string]string{"type": "shell", "command": "ls", "output": "apple " + secret + " t3code://pair?token=" + pair + "&label=desk"}
 			entries := []map[string]any{paseotest.Entry(1, 1, paseotest.Message("user_message", "Inspect the trees.")), paseotest.Entry(2, 2, tool), paseotest.Entry(3, 3, paseotest.Message("assistant_message", "Three trees."))}
 			if end == "cancel" || end == "limit" {
 				g.daemon.SetAgents(paseotest.Agent(agent, "wks", "running"))
@@ -129,7 +129,7 @@ func TestContainerTranscriptEnds(t *testing.T) {
 			if err != nil || len(tr.Entries) != 3 || tr.Entries[2].Text != "Three trees." {
 				t.Fatalf("missing transcript: %d, %v", len(tr.Entries), err)
 			}
-			if item := string(tr.Entries[1].Item); strings.Contains(item, secret) || !strings.Contains(item, redact.Marker) {
+			if item := string(tr.Entries[1].Item); strings.Contains(item, secret) || strings.Contains(item, pair) || !strings.Contains(item, "t3code://pair?token="+redact.Marker+"&label=desk") {
 				t.Fatal("tool output not redacted")
 			}
 			if n := needsValue[int](t, g.d, "SELECT count(*) FROM agents WHERE id=$1", agent); n != 0 {

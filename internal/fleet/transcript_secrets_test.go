@@ -69,6 +69,39 @@ func TestTranscriptHidesSecrets(t *testing.T) {
 	storedItem(t, r, "a1", 3)
 }
 
+// The token of a T3 pairing link goes from what was said, a tool's input and its output; the link's other parts stay.
+func TestTranscriptHidesPairingTokens(t *testing.T) {
+	t.Parallel()
+	r := New(dbtest.New(t).Owner)
+	record(t, r, full(), time.Now())
+	code := strings.Repeat("QX7Z", 3) // made up
+	web := "https://box.example.com:3773/pair?a=1#token=" + code + "&b=2"
+	app := "t3code://pair?pairingUrl=https%3A%2F%2Fbox.example.com%2Fpair%23token%3D" + code + "&label=desk"
+	safe := "https://example.com/docs?token=kept"
+	storeT(t, r, hostclient.TranscriptBatch{Host: "host-1", AgentID: "a1", Epoch: "ep1", Replace: true, Entries: []hostclient.TranscriptEntry{
+		entry(1, 1, `{"type":"user_message","text":"open `+web+` or `+app+`, see `+safe+`"}`),
+		entry(2, 2, toolItem(t, map[string]any{"type": "shell", "command": "open '" + web + "'", "output": "App link: " + app + "\n" + safe})),
+		entry(3, 3, `{"type":"assistant_message","text":"[Pair](`+web+`)"}`),
+	}})
+	hide := func(s string) string { return strings.ReplaceAll(s, code, redact.Marker) }
+	if e := storedItem(t, r, "a1", 1); e.Text != hide("open "+web+" or "+app+", see "+safe) {
+		t.Errorf("text = %q", e.Text)
+	}
+	var tool struct {
+		Detail struct{ Command, Output string }
+	}
+	if err := json.Unmarshal(storedItem(t, r, "a1", 2).Item, &tool); err != nil || tool.Detail.Command != hide("open '"+web+"'") || tool.Detail.Output != hide("App link: "+app+"\n"+safe) {
+		t.Errorf("tool = %+v, %v", tool, err)
+	}
+	if e := storedItem(t, r, "a1", 3); e.Text != hide("[Pair]("+web+")") {
+		t.Errorf("text = %q", e.Text)
+	}
+	var kept int
+	if err := r.p.QueryRow(ctx, `SELECT count(*) FROM transcript_entries e WHERE strpos(e::text, $1) > 0`, code).Scan(&kept); err != nil || kept != 0 {
+		t.Errorf("%d entries hold the token, %v", kept, err)
+	}
+}
+
 func TestTranscriptHidesEmbedTokens(t *testing.T) {
 	t.Parallel()
 	r := New(dbtest.New(t).Owner)

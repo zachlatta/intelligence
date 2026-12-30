@@ -2130,7 +2130,7 @@ func mayAnswer(t Turn) bool {
 
 // clipReply is an agent's final text as a reply: trimmed, and cut to what a message holds.
 func clipReply(s string) string {
-	s = strings.TrimSpace(s)
+	s = hidePairing(strings.TrimSpace(s))
 	if len(s) > maxMessageBytes {
 		return strings.ToValidUTF8(s[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
 	}
@@ -2388,7 +2388,7 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, whol
 	a := turnActor(t)
 	var msgID int64
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
-		VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8) RETURNING id`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now).Scan(&msgID); err != nil {
+		VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8) RETURNING id`, account, t.BotID, t.ThreadID, a.Origin, a.Name, hidePairing(text), t.ID, now).Scan(&msgID); err != nil {
 		return "", "", err
 	}
 	if _, err := captureTurnMCPAppsTx(ctx, tx, account, t, msgID, now); err != nil {
@@ -2421,7 +2421,7 @@ func keepsQuietTx(ctx context.Context, tx pgx.Tx, t Turn, text string) (bool, er
 	if why == "" {
 		return true, nil
 	}
-	_, err := tx.Exec(ctx, `UPDATE bot_turns SET summary = $2 WHERE id = $1`, t.ID, clipText(why, maxSummaryBytes/4))
+	_, err := tx.Exec(ctx, `UPDATE bot_turns SET summary = $2 WHERE id = $1`, t.ID, clipText(hidePairing(why), maxSummaryBytes/4))
 	return true, err
 }
 

@@ -60,6 +60,23 @@ const (
 	urlAfter = `,;|()'&\[\]`
 )
 
+const (
+	// pairPath is where a T3 pairing link has its token: a web page's /pair, or t3code://pair (any scheme's). In
+	// the parameters of another link it is URL-encoded, once or more.
+	pairPath = `(?:/|%(?:25)*2[Ff])pair(?:\\*/|%(?:25)*2[Ff])?`
+	// pairParams may stand between that and the separator before token=: the start of the query or the
+	// fragment, and what comes after it.
+	pairParams = `(?:(?:[?#]|\\+u00(?:23|3[Ff])|%(?:25)*(?:23|3[Ff]))[^\s"\x60<>]*?)??`
+	// A token ends where its parameter does, and before what closes a sentence or a link around it. It never
+	// starts as a placeholder does ($VAR, {var}, <var>, Marker). In an encoded link an encoded & ends it too.
+	pairChar = `[A-Za-z0-9._~+/=:@!*-]`
+	pairLast = `[A-Za-z0-9_~+/=-]`
+	pairHex  = `%[0-9A-Fa-f]{2}`
+	pairIn   = `%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[14579A-Fa-f])`
+	pairRaw  = pairPath + pairParams + `(?:[?#&;]|\\+u00(?:2[36]|3[Ff]))token(?:=|\\+u003[Dd])`
+	pairEnc  = pairPath + pairParams + `%(?:25)*(?:2[36]|3[FfBb])token(?:=|%(?:25)*3[Dd])`
+)
+
 // urlPassword is a password before a URL's host: 4 characters or more, up to the last @ before the host.
 // end is what it does not hold, and slash what it may hold before its first @ besides.
 //
@@ -178,6 +195,12 @@ var Rules = []Rule{
 		Name: "embed_token", Precise: true,
 		Pattern: `(/embed\\*/[^\s"\x60<>]*?` + tokenParam + `)[A-Za-z0-9._%~+-]{8,}|(` + tokenParam + `)v1\.[0-9][A-Za-z0-9._%-]{6,}|[bm]1\.[0-9]{1,19}\.[0-9]{16}\.[0-9]{10}\.[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}|v1\.[0-9]{1,19}\.[0-9]{13}\.[0-9]{10}\.[A-Za-z0-9_-]{43}`,
 		repl:    "${1}${2}" + Marker, any: []string{"/embed", "v1.", "b1.", "m1."},
+	},
+	{ // the token of a link that pairs a device with T3 Code
+		Name: pairingRule, Precise: true,
+		Pattern: `(` + pairRaw + `)(?:` + pairChar + `|` + pairHex + `)*(?:` + pairLast + `|` + pairHex + `)` +
+			`|(` + pairEnc + `)(?:` + pairChar + `|` + pairIn + `)*(?:` + pairLast + `|` + pairIn + `)`,
+		repl: "${1}${2}" + Marker, any: []string{"/pair", "2Fpair", "2fpair"}, and: "token",
 	},
 	{
 		Name:    "url_credentials",
@@ -415,4 +438,16 @@ func walk(v any, found map[string]bool) any {
 		return out
 	}
 	return v
+}
+
+const pairingRule = "pairing_token"
+
+// Pairing hides the token of each T3 pairing link in s, and nothing else.
+func Pairing(s string) string {
+	for i := range Rules {
+		if Rules[i].Name == pairingRule {
+			s, _ = Rules[i].hide(s)
+		}
+	}
+	return s
 }

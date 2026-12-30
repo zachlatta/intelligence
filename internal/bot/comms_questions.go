@@ -121,7 +121,7 @@ func (s *Store) inTopic(ctx context.Context, account int64, host, turnID, topic 
 
 // HostWithdrawQuestion takes back a question of the bot whose turn host is running, saying why in the topic.
 func (s *Store) HostWithdrawQuestion(ctx context.Context, account int64, host, turnID, topic, why string, id int64) (Topic, error) {
-	why = strings.TrimSpace(why)
+	why = hidePairing(strings.TrimSpace(why))
 	if why == "" || len(why) > maxDecisionBytes || !utf8Valid(why) {
 		return Topic{}, bad("say why the owner is needed no more: UTF-8 text of at most %d bytes", maxDecisionBytes)
 	}

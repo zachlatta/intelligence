@@ -188,6 +188,7 @@ func deriveGoalTitle(title, objective string) (string, error) {
 	if !utf8Valid(t) {
 		return "", bad("goal title must be valid UTF-8")
 	}
+	t = hidePairing(t)
 	runes := []rune(t)
 	if len(runes) > maxGoalTitleRunes {
 		t = strings.TrimSpace(string(runes[:maxGoalTitleRunes-1])) + "…"
@@ -203,7 +204,7 @@ func checkGoalText(name, s string, required bool) (string, error) {
 	if len(s) > maxGoalTextBytes || !utf8Valid(s) {
 		return "", bad("goal %s must be valid UTF-8 of at most %d bytes", name, maxGoalTextBytes)
 	}
-	return s, nil
+	return hidePairing(s), nil
 }
 
 func checkGoalBounds(maxRounds, stallLimit int) (int, int, error) {
@@ -444,7 +445,7 @@ func openGoalThreadTx(ctx context.Context, tx pgx.Tx, b Bot, title, objective, c
 		objective += "\n\nFinished when: " + criteria
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7)`, b.Account, b.ID, thread, origin, actorName, objective, now)
+		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7)`, b.Account, b.ID, thread, origin, actorName, hidePairing(objective), now)
 	return thread, err
 }
 
@@ -1100,7 +1101,7 @@ func (s *Store) CheckpointGoal(ctx context.Context, account int64, host, turnID 
 	if err != nil {
 		return Goal{}, err
 	}
-	reason := strings.TrimSpace(in.Reason)
+	reason := hidePairing(strings.TrimSpace(in.Reason))
 	if len(reason) > maxGoalProgressBytes || !utf8Valid(reason) {
 		return Goal{}, bad("reason must be valid UTF-8 of at most %d bytes", maxGoalProgressBytes)
 	}
@@ -1226,7 +1227,7 @@ func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account i
 	userMsg := Message{BotID: b.ID, ThreadID: thread, Role: "user", Origin: actor.Origin, Author: actor.Name, Body: text, CreatedAt: now}
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`,
-		account, b.ID, thread, actor.Origin, actor.Name, text, now).Scan(&userMsg.ID); err != nil {
+		account, b.ID, thread, actor.Origin, actor.Name, hidePairing(text), now).Scan(&userMsg.ID); err != nil {
 		return Message{}, true, err
 	}
 	rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "/goal"))
@@ -1292,7 +1293,7 @@ func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account i
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at, asked_message_id)
 		VALUES ($1, $2, $3, 'bot', 'bot', 'goal-command', $4, $5, $6)`,
-		account, b.ID, thread, reply, now.Add(time.Millisecond), userMsg.ID); err != nil {
+		account, b.ID, thread, hidePairing(reply), now.Add(time.Millisecond), userMsg.ID); err != nil {
 		return Message{}, true, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, thread, now.Add(time.Millisecond)); err != nil {

@@ -533,7 +533,7 @@ func (s *Store) askSettledTx(ctx context.Context, tx pgx.Tx, t Turn, text string
 		return long, nil
 	}
 	if long == nil {
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET held_reply = $2, reply_held_at = $3 WHERE id = $1`, t.ID, text, now); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET held_reply = $2, reply_held_at = $3 WHERE id = $1`, t.ID, hidePairing(text), now); err != nil {
 			return nil, err
 		}
 	}
@@ -576,7 +576,7 @@ func (e *Engine) sendFinalBackTx(ctx context.Context, tx pgx.Tx, t Turn, x runni
 		if err != nil {
 			return err
 		}
-		_, err = sp.Exec(ctx, `UPDATE bot_turns SET held_reply = $2, reply_held_at = $3, held_command_id = $4::uuid, note_command_id = $4::uuid, note_from_id = NULL, idle_since = NULL WHERE id = $1`, t.ID, text, now, d.CommandID)
+		_, err = sp.Exec(ctx, `UPDATE bot_turns SET held_reply = $2, reply_held_at = $3, held_command_id = $4::uuid, note_command_id = $4::uuid, note_from_id = NULL, idle_since = NULL WHERE id = $1`, t.ID, hidePairing(text), now, d.CommandID)
 		return err
 	}); err != nil {
 		e.logf("bot %s: turn %s was not asked to write its answer again: %v", b.ID, t.ID, err)

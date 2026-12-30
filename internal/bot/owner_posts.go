@@ -144,7 +144,7 @@ func newPostTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, 
 			about_message_ids, asked_message_id, created_at, request_kind, request_id, request_ask_id, topic_id, topic_message_id, decision_kind)
 		VALUES ($1, $2, $3, CASE WHEN $18 THEN 'released' ELSE 'waiting' END, $4, $5, $6, nullif($7, '')::uuid, nullif($8, '')::uuid, nullif($9, '')::uuid, $10, nullif($11, 0), $12,
 			$13, nullif($14, '')::uuid, $15, nullif($16, '')::uuid, nullif($17, 0), nullif($19, '')) RETURNING id::text`,
-		b.Account, b.ID, p.Reason, p.Title, p.Body, p.Urgency, p.TurnID, p.ThreadID, p.GoalID, p.About, p.Asked, now,
+		b.Account, b.ID, p.Reason, hidePairing(p.Title), hidePairing(p.Body), p.Urgency, p.TurnID, p.ThreadID, p.GoalID, p.About, p.Asked, now,
 		p.Request.Kind, p.Request.ID, p.Request.Ask, p.TopicID, p.TopicMessage, released, p.Kind).Scan(&p.ID); err != nil {
 		return p, err
 	}
@@ -177,7 +177,7 @@ func postItTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, n
 	}
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at, asked_message_id)
 		VALUES ($1, $2, $3, 'bot', 'bot', $4, $5, $6, nullif($7, 0)) RETURNING id`,
-		b.Account, b.ID, b.DefaultThreadID, postAuthor, cmp.Or(text, postText(p.Title, p.Body)), now, p.Asked).Scan(&p.Message); err != nil {
+		b.Account, b.ID, b.DefaultThreadID, postAuthor, hidePairing(cmp.Or(text, postText(p.Title, p.Body))), now, p.Asked).Scan(&p.Message); err != nil {
 		return p, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, b.DefaultThreadID, now); err != nil {
@@ -191,7 +191,7 @@ func postItTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, n
 // postNoticeMessageTx writes body to b's thread as the bot, of no turn.
 func postNoticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread, body string, now time.Time) error {
 	if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-		VALUES ($1, $2, $3, 'bot', 'bot', $4, $5, $6)`, b.Account, b.ID, thread, postAuthor, body, now); err != nil {
+		VALUES ($1, $2, $3, 'bot', 'bot', $4, $5, $6)`, b.Account, b.ID, thread, postAuthor, hidePairing(body), now); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, thread, now)

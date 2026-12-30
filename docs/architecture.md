@@ -1358,7 +1358,13 @@ Agents in containers have their own way here: a bot's turn (`docs/bots.md`) and 
 bot's final answer, handoffs) read the hidden copy. An entry sent again is hidden again. The rules are in
 `internal/redact`, one set shared with session handoffs. Stored entries get only its precise ones: passwords in
 URLs, private keys (also only their start or end), keys and tokens of known shape, signed tokens (JWTs),
-password hashes, and the tokens of embed links.
+password hashes, and the tokens of embed links and of T3 pairing links.
+
+A T3 pairing link is any address whose path ends in `/pair`, and `t3code://pair`. The value of its `token`
+parameter is hidden, in the query or the fragment, with any parameters before and after it, and also when the link
+is URL-encoded within another. Its host and other parameters stay. Bots' messages and Channels hide it too
+(`docs/bots.md`, Pairing links). Not found: a code that stands alone, without its link, and a link to a host's
+root (`https://host/#token=`).
 
 A URL's password is what stands between `user:` and the last `@` before its host, also when it starts with an
 `@` or the URL's slashes are escaped (`:\/\/`): 4 characters or more, or fewer with an `@` among them. A database

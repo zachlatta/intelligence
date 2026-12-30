@@ -39,7 +39,7 @@ func (s *Store) tooLongTx(ctx context.Context, tx pgx.Tx, t Turn, text string, n
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND role = 'user' AND origin_class = 'owner' AND copy_of_message_id IS NULL)`, t.ID).Scan(&checked); err != nil || !checked {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET held_reply = $2, reply_held_at = $3 WHERE id = $1`, t.ID, text, now); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET held_reply = $2, reply_held_at = $3 WHERE id = $1`, t.ID, hidePairing(text), now); err != nil {
 		return nil, err
 	}
 	return &Error{Status: 422, Msg: fmt.Sprintf(hostclient.ReplySentBack+" %d words at once, and at most %d fit. Send it again now with `intelligence bot reply`: "+

@@ -65,7 +65,7 @@ func (s *Store) EditWaiting(ctx context.Context, account int64, actor Actor, ref
 		if m.Body == text { // done already: an earlier try whose answer was lost
 			return nil
 		}
-		if m.Body != was {
+		if m.Body != was && m.Body != hidePairing(was) {
 			return refuseWaiting(WaitingChanged, *m, "This message was changed somewhere else in the meantime.")
 		}
 		if err := unheardTx(ctx, tx, b, *m); err != nil {
@@ -80,7 +80,7 @@ func (s *Store) EditWaiting(ctx context.Context, account int64, actor Actor, ref
 		if !slices.Equal(had, has) {
 			return bad("an edit keeps the message's files: remove the message to send others")
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_messages SET body = $2 WHERE id = $1`, m.ID, text); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE bot_messages SET body = $2 WHERE id = $1`, m.ID, hidePairing(text)); err != nil {
 			return err
 		}
 		m.Body = text

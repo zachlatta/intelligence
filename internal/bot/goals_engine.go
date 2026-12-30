@@ -223,7 +223,7 @@ func postGoalNoticeMessageTx(ctx context.Context, tx pgx.Tx, account int64, g Go
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
 		VALUES ($1, $2::uuid, $3::uuid, 'bot', 'bot', 'goal-engine', $4, $5, $6)`,
-		account, g.BotID, g.ThreadID, clipText(body, maxMessageBytes), turnRef, now); err != nil {
+		account, g.BotID, g.ThreadID, clipText(hidePairing(body), maxMessageBytes), turnRef, now); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1::uuid`, g.ThreadID, now)

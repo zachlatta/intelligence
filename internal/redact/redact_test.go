@@ -3,6 +3,7 @@ package redact
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -27,6 +28,9 @@ const caseID = "00000000-0000-4000-8000-000000000001"
 // embedToken has the shape of an embed link's token, and a signature no key made.
 var embedToken = "v1.7.1700000000000.1700086400." + strings.Repeat("Zz9_", 10) + "Zz9"
 var panelToken = ".7.1700000000000000.1700086400." + caseID + "." + strings.Repeat("Zz9_", 10) + "Zz9"
+
+// pairToken has the shape of a pairing code, and pairs with nothing.
+var pairToken = strings.Repeat("QX7Z", 3)
 
 func key(prefix, chars string, n int) string { return prefix + strings.Repeat(chars, n) }
 
@@ -99,6 +103,23 @@ var ruleCases = []struct{ name, in, hide, rule string }{
 	{"Bots panel token alone", "T=b1" + panelToken + "; echo", "Zz9_Zz9_", "embed_token"},
 	{"MCP panel token alone", "T=m1" + panelToken + "; echo", "Zz9_Zz9_", "embed_token"},
 
+	{"pairing link, fragment", "open https://box.example.com:3773/pair#token=" + pairToken + " now", pairToken, "pairing_token"},
+	{"pairing link, query", "https://box.example.com/pair?token=" + pairToken, pairToken, "pairing_token"},
+	{"pairing link, short token", "https://box.example.com/pair#token=" + "Zq7", "Zq7", "pairing_token"},
+	{"pairing link, slash after the path", "https://box.example.com/pair/?token=" + pairToken, pairToken, "pairing_token"},
+	{"pairing link, parameters around a fragment token", "https://box.example.com/pair#foo=1&token=" + pairToken + "&bar=2", pairToken, "pairing_token"},
+	{"pairing link, query before the fragment", "https://app.example.com/pair?host=https%3A%2F%2Fbox.example.com%3A3773%2F#token=" + pairToken, pairToken, "pairing_token"},
+	{"pairing link, its path alone", "GET /pair?a=1&token=" + pairToken + " 200", pairToken, "pairing_token"},
+	{"pairing link in escaped JSON", `{\"url\":\"https:\/\/box.example.com\/pair?a=1\u0026token=` + pairToken + `\"}`, pairToken, "pairing_token"},
+	{"pairing link in HTML", `<a href='https://box.example.com/pair?a=1&amp;token=` + pairToken + `'>`, pairToken, "pairing_token"},
+	{"pairing link in Markdown", "**[Pair](https://box.example.com/pair#token=" + pairToken + ")**", pairToken, "pairing_token"},
+	{"app pairing link", "t3code://pair?token=" + pairToken, pairToken, "pairing_token"},
+	{"app pairing link, parameters around", "t3code://pair?host=box.example.com&token=" + pairToken + "&label=desk", pairToken, "pairing_token"},
+	{"app pairing link, fragment", "t3code://pair#token=" + pairToken + "&label=desk", pairToken, "pairing_token"},
+	{"app pairing link around a web one", "t3code://pair?pairingUrl=https%3A%2F%2Fbox.example.com%2Fpair%23token%3D" + pairToken + "&label=desk", pairToken, "pairing_token"},
+	{"app pairing link of another channel", "t3code-dev://pair?pairingUrl=https%3a%2f%2fbox.example.com%2fpair%3ftoken%3d" + pairToken, pairToken, "pairing_token"},
+	{"pairing link encoded twice", "https://example.com/go?to=t3code%3A%2F%2Fpair%3FpairingUrl%3Dhttps%253A%252F%252Fbox.example.com%252Fpair%2523token%253D" + pairToken, pairToken, "pairing_token"},
+
 	{"signed token", key("ey"+"J", "Ab1", 5) + "." + key("ey"+"J", "Ab1", 5) + "." + strings.Repeat("Ab1", 5), "Ab1Ab1", "jwt"},
 
 	{"empty password", "postgres://app:@" + "db.example.com/app mysql://root:@localhost:3306/app redis://:@cache https://alice:@" + "example.com,bob@example.com", "", ""},
@@ -121,6 +142,11 @@ var ruleCases = []struct{ name, in, hide, rule string }{
 	{"embed link without its token", "/embed/workflow-proposals/" + caseID + "?token=${token} /embed/schedules/{id}?token=<token> embed.html?token=x", "", ""},
 	{"name that starts like a key", "sk-" + "loading-spinner-overlay-container task-1234567890-1234567890-1234", "", ""},
 	{"SSH key types", "sk-" + "ssh-ed25519-cert-v01@" + "openssh.com,sk-" + "ecdsa-sha2-nistp256@" + "openssh.com", "", ""},
+	{"pairing link without its token", "https://box.example.com/pair https://box.example.com/pair?host=box.example.com#label=desk t3code://pair?label=desk /pair#token= ", "", ""},
+	{"pairing link with a placeholder", "https://box.example.com/pair#token=<token> t3code://pair?token=${TOKEN} /pair?token={token} /pair?token=$TOKEN /pair#token=... /pair#token=" + Marker, "", ""},
+	{"token of another page", "https://example.com/page?token=abcdef https://example.com/pairs?token=abcdef https://example.com/repair#token=abcdef https://example.com/pair/new?token=abcdef", "", ""},
+	{"other parameter of a pairing link", "https://box.example.com/pair?mytoken=abcdef&tokens=abcdef&a=token", "", ""},
+	{"approval link", "https://app.example.com/workflow-proposals/" + caseID + " https://app.example.com/agent-tokens#token-" + caseID, "", ""},
 	{"hash and id", "sha256:" + strings.Repeat("0a1b", 16) + " 00000000-0000-4000-8000-000000000001", "", ""},
 }
 
@@ -252,6 +278,49 @@ func TestStoredKeepsWhatIsAroundASecret(t *testing.T) {
 	got, _ = Stored("before\n" + pemBegin + "\n" + keyLine + "\n" + pemEnd + "\nafter this")
 	if want := "before\n" + Marker + "\nafter this"; got != want {
 		t.Errorf("key: %q, want %q", got, want)
+	}
+}
+
+// Only the value of a pairing link's token goes: its host, its other parameters and the text around it stay.
+func TestPairingHidesOnlyTheToken(t *testing.T) {
+	t.Parallel()
+	tok := pairToken
+	for _, in := range []string{
+		"Open https://box.example.com:3773/pair#token=%s.",
+		"Open https://box.example.com:3773/pair?token=%s, then go on",
+		"(https://box.example.com/pair#foo=1&token=%s&bar=2)",
+		"https://box.example.com/pair?token=%s&host=a.example.com#label=desk",
+		"https://box.example.com/pair?token=%s#token=%s&bar=2",
+		"https://box.example.com/pair?token=%s&token=%s",
+		"https://box.example.com/pair?host=http://[::1]:3773&token=%s",
+		"t3code://pair?token=%s&label=desk&next=https://example.com/docs",
+		"t3code://pair?label=desk#a=1&token=%s&b=2",
+		"t3code://pair?pairingUrl=https%%3A%%2F%%2Fbox.example.com%%2Fpair%%23a%%3D1%%26token%%3D%s%%26b%%3D2&label=desk",
+		"t3code://pair?pairingUrl=https%%3A%%2F%%2Fbox.example.com%%2Fpair%%23token%%3D%s&token=%s&label=desk",
+		"[Pair](https://box.example.com/pair#token=%s) or [the app](t3code://pair?token=%s), see https://example.com/docs?token=kept",
+		"https://box.example.com/pair#token=%s\nhttps://example.com/docs?token=kept",
+	} {
+		args := func(v string) []any { return slices.Repeat([]any{v}, strings.Count(in, "%s")) }
+		text, want := fmt.Sprintf(in, args(tok)...), fmt.Sprintf(in, args(Marker)...)
+		if got := Pairing(text); got != want {
+			t.Errorf("Pairing = %q\nwant      %q", got, want)
+		}
+		if got, hit := Stored(text); got != want || !slices.Equal(hit, []string{"pairing_token"}) {
+			t.Errorf("Stored = %q (%v)\nwant     %q", got, hit, want)
+		}
+		if got := Pairing(want); got != want {
+			t.Errorf("a second pass changed %q to %q", want, got)
+		}
+	}
+	// percent-encoded characters of a token go with it
+	if got := Pairing("/pair#token=ab%26cd%2Fef&x=1"); got != "/pair#token="+Marker+"&x=1" {
+		t.Errorf("encoded token: %q", got)
+	}
+	// and it leaves every other secret to the other rules
+	for _, tc := range ruleCases {
+		if got := Pairing(tc.in); tc.rule != "pairing_token" && got != tc.in {
+			t.Errorf("%s: Pairing changed it to %q", tc.name, got)
+		}
 	}
 }
 

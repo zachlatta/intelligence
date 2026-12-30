@@ -150,7 +150,7 @@ func (s *Store) RevisePostTx(ctx context.Context, tx pgx.Tx, account int64, prop
 
 func (s *Store) preparePostTx(ctx context.Context, tx pgx.Tx, account int64, p ProposedPost) (PostSnapshot, error) {
 	post := CommsPost{Channel: p.Channel, Topic: p.Topic, Text: p.Text, Refs: p.Refs, Owner: p.Owner}
-	snap := PostSnapshot{TopicID: p.TopicID, Text: strings.TrimSpace(p.Text), Refs: []PostRef{}, Wakes: []string{}, Tells: []string{}, NotWoken: []Wake{}, Unknown: []string{}}
+	snap := PostSnapshot{TopicID: p.TopicID, Text: hidePairing(strings.TrimSpace(p.Text)), Refs: []PostRef{}, Wakes: []string{}, Tells: []string{}, NotWoken: []Wake{}, Unknown: []string{}}
 	switch {
 	case p.TopicID != "" && p.Topic != "":
 		return snap, bad("post takes topicId, to reply in a topic, or channel and topic, to start one: not both")

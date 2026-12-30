@@ -327,7 +327,7 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 		}
 		a := turnActor(*t)
 		if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
-			VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8)`, account, t.BotID, t.ThreadID, a.Origin, a.Name, answer, t.ID, now); err != nil {
+			VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8)`, account, t.BotID, t.ThreadID, a.Origin, a.Name, hidePairing(answer), t.ID, now); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {

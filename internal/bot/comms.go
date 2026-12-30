@@ -715,7 +715,7 @@ func openTopic(ctx context.Context, tx pgx.Tx, account int64, from commsSender, 
 		ORDER BY last_message_at DESC LIMIT 1`, channelID, title).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = tx.QueryRow(ctx, `INSERT INTO comms_topics (account_id, channel_id, title, max_bot_turns, created_by, created_at, last_message_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING id::text`, account, channelID, title, topicHeadroom, from.wokenBy(), now).Scan(&id)
+			VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING id::text`, account, channelID, hidePairing(title), topicHeadroom, from.wokenBy(), now).Scan(&id)
 	}
 	if err != nil {
 		return lockedTopic{}, err
@@ -743,7 +743,7 @@ func commsBots(ctx context.Context, tx pgx.Tx, account int64, slugs []string) (m
 
 func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender, p CommsPost, now time.Time) (CommsPosted, error) {
 	out := CommsPosted{Wakes: []Wake{}}
-	text := strings.TrimSpace(p.Text)
+	text := hidePairing(strings.TrimSpace(p.Text))
 	switch {
 	case text == "":
 		return out, bad("the message is empty")
@@ -1021,7 +1021,7 @@ func insertTopicMessageTx(ctx context.Context, tx pgx.Tx, account int64, topic s
 	var id int64
 	err = tx.QueryRow(ctx, `INSERT INTO comms_messages (account_id, topic_id, sender_type, sender_bot_id, turn_id, body, mentions, silent_mentions, refs, created_at, proposal_id)
 		VALUES ($1, $2, $3, nullif($4, '')::uuid, nullif($5, '')::uuid, $6, coalesce($7::uuid[], '{}'), coalesce($8::uuid[], '{}'), $9, $10, nullif($11, '')::uuid) RETURNING id`,
-		account, topic, m.sender, m.bot, m.turn, m.body, m.mentions, m.silent, refs, now, m.proposal).Scan(&id)
+		account, topic, m.sender, m.bot, m.turn, hidePairing(m.body), m.mentions, m.silent, refs, now, m.proposal).Scan(&id)
 	return id, err
 }
 
@@ -1266,7 +1266,7 @@ func (s *Store) HostResolveTopic(ctx context.Context, account int64, host, turnI
 }
 
 func resolveTopicTx(ctx context.Context, tx pgx.Tx, account int64, id, decision, by, turn string, now time.Time) (Topic, error) {
-	decision = strings.TrimSpace(decision)
+	decision = hidePairing(strings.TrimSpace(decision))
 	if len(decision) > maxDecisionBytes || !utf8Valid(decision) {
 		return Topic{}, bad("the decision must be UTF-8 text of at most %d bytes", maxDecisionBytes)
 	}

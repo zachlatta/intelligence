@@ -508,7 +508,7 @@ func oneLine(what, v string, maxRunes int, required bool) (string, error) {
 	if strings.ContainsAny(v, "\x00\r\n") {
 		return "", bad("%s must be one line", what)
 	}
-	return v, nil
+	return hidePairing(v), nil
 }
 
 // checkModel checks a fixed provider/model/thinking; with a model group (grouped) it may be
@@ -1245,6 +1245,7 @@ func sendFollowUpTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, messag
 	return turn, d.CommandID, err
 }
 
+// checkBody is text as a message holds it (hidePairing), or why it cannot be one.
 func checkBody(text string) (string, error) {
 	if strings.TrimSpace(text) == "" {
 		return "", bad("the message is empty")
@@ -1255,7 +1256,7 @@ func checkBody(text string) (string, error) {
 	if !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
 		return "", bad("the message must be UTF-8 text without NUL characters")
 	}
-	return text, nil
+	return hidePairing(text), nil
 }
 
 // PostMessage posts text to a thread of the account's bot ref names (its default thread when
@@ -1322,7 +1323,7 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 		if clientID != "" {
 			sent, err := clientMessage(ctx, tx, b.ID, clientID)
 			switch {
-			case err == nil && (sent.Body != text || sent.ThreadID != thread):
+			case err == nil && (hidePairing(sent.Body) != text || sent.ThreadID != thread):
 				if edited, err := editedTx(ctx, tx, account, sent.ID); err != nil {
 					return err
 				} else if !edited || sent.ThreadID != thread {
@@ -1452,10 +1453,11 @@ func insertUserMessageTx(ctx context.Context, tx pgx.Tx, account int64, m *Messa
 }
 
 func insertUserRowTx(ctx context.Context, tx pgx.Tx, account int64, m *Message) error {
+	m.Body = hidePairing(m.Body) // what steers a running agent is this too
 	return tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at,
 			asked_message_id, answer_to_message_id, copy_of_message_id, from_turn_id, no_answer, urgent, untold)
 		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7, nullif($8, 0), nullif($9, 0), nullif($10, 0), nullif($11, '')::uuid, $12, $13, $14) RETURNING id`,
-		account, m.BotID, m.ThreadID, m.Origin, m.Author, m.Body, m.CreatedAt, m.askedID, m.answerTo, m.copyOf, m.fromTurn, m.noAnswer, m.urgent, m.untold).Scan(&m.ID)
+		account, m.BotID, m.ThreadID, m.Origin, m.Author, hidePairing(m.Body), m.CreatedAt, m.askedID, m.answerTo, m.copyOf, m.fromTurn, m.noAnswer, m.urgent, m.untold).Scan(&m.ID)
 }
 
 func touchThreadTx(ctx context.Context, tx pgx.Tx, m Message) error {

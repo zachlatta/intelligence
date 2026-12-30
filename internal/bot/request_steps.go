@@ -298,7 +298,7 @@ func tellFreshTx(ctx context.Context, tx pgx.Tx, b Bot, asked int64, thread stri
 		}
 		m.Body = stepsLine(parts, steps)
 		if m.ID != 0 {
-			if _, err := tx.Exec(ctx, `UPDATE bot_messages SET body = $2 WHERE id = $1`, m.ID, m.Body); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bot_messages SET body = $2 WHERE id = $1`, m.ID, hidePairing(m.Body)); err != nil {
 				return err
 			}
 			if err := auditWaiting(ctx, tx, b.Account, MessageAuditEdit, m, now); err != nil { // open pages take it from there
@@ -306,7 +306,7 @@ func tellFreshTx(ctx context.Context, tx pgx.Tx, b Bot, asked int64, thread stri
 			}
 		} else {
 			if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at, asked_message_id)
-				VALUES ($1, $2, $3, 'system', 'system', $4, $5, $6, $7) RETURNING id`, b.Account, b.ID, thread, stepsAuthor, m.Body, now, asked).Scan(&m.ID); err != nil {
+				VALUES ($1, $2, $3, 'system', 'system', $4, $5, $6, $7) RETURNING id`, b.Account, b.ID, thread, stepsAuthor, hidePairing(m.Body), now, asked).Scan(&m.ID); err != nil {
 				return err
 			}
 			if err := touchThreadTx(ctx, tx, m); err != nil {

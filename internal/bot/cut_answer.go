@@ -305,7 +305,7 @@ func stillCutTx(ctx context.Context, tx pgx.Tx, topic bool, id int64, cut string
 
 // mendMessageTx puts text in place of the cut one of chat message id, and marks it as put right.
 func mendMessageTx(ctx context.Context, tx pgx.Tx, id int64, text string) error {
-	_, err := tx.Exec(ctx, `UPDATE bot_messages SET body = $2, client_message_id = $3 WHERE id = $1`, id, text, fmt.Sprint(wholeMark, id))
+	_, err := tx.Exec(ctx, `UPDATE bot_messages SET body = $2, client_message_id = $3 WHERE id = $1`, id, hidePairing(text), fmt.Sprint(wholeMark, id))
 	return err
 }
 
@@ -314,7 +314,7 @@ func mendMessageTx(ctx context.Context, tx pgx.Tx, id int64, text string) error 
 // message after its answer is not put right again (finalPost). A name in code is no mention, here as in any message
 // (parseMentions): it makes no new message and wakes no one.
 func mendTopicPostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, id int64, cut, whole string, now time.Time) (bool, error) {
-	if _, err := tx.Exec(ctx, `UPDATE comms_messages SET body = $2 WHERE id = $1`, id, clipTopicText(whole)); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE comms_messages SET body = $2 WHERE id = $1`, id, clipTopicText(hidePairing(whole))); err != nil {
 		return false, err
 	}
 	if _, err := captureTurnMCPAppsTx(ctx, tx, account, t, 0, now); err != nil {
@@ -369,7 +369,7 @@ func mendPassedOnTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, cut, whole, l
 	}
 	if err == nil {
 		title, body, text = answerPost(whole)
-		if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET title = $2, body = $3 WHERE id = $1`, post, title, body); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET title = $2, body = $3 WHERE id = $1`, post, hidePairing(title), hidePairing(body)); err != nil {
 			return false, err
 		}
 		if err := mendMessageTx(ctx, tx, message, text); err != nil {

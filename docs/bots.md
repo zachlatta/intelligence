@@ -302,6 +302,15 @@ writes the files under the bot's directory (`.factory-scratch/attachments/<uuid>
 workspace sync never reads them back. The bot files the turn carries make room in the host frame
 for the files, base64.
 
+**Pairing links** (`internal/bot/pairing.go`). Whoever has a T3 pairing link's token can pair, so no message keeps
+it: `[REDACTED]` stands in its place, and the rest of the link and the text stay. This holds for all that is written to
+`bot_messages` and `comms_messages`, by the owner or a bot, and for what goes with them: a reply that is held, topics'
+titles and decisions, posts to the owner, notices, goals, turns' summaries and proposed Channels posts. The chat, the
+phone and the bot's prompt read what is stored, so a link sent through a bot's chat pairs nothing: open it where it was made.
+The rule is `pairing_token` in `internal/redact`, which stored transcripts use as well (Secrets in transcripts,
+`docs/architecture.md`). Messages stored before are left as they are. A bot's files, its routines' instructions and attached files
+are not messages, and are kept as written.
+
 **Details of a reply** (`internal/bot/details.go`). A bot ends a reply with what the owner may also want
 to know, under a line that has only the word `Details`. The chat shows what is above the line, then
 that word as one quiet line that opens the rest in place. The message is kept as it was written
