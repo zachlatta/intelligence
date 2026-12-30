@@ -16,13 +16,9 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLEncoder
@@ -61,9 +57,7 @@ object NotificationFilter {
 class NotificationStreamService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var streamJob: Job? = null
-    @Volatile
-    private var activeCall: Call? = null
+    private val streams = StreamRuns(scope)
     private var foregroundStarted = false
     private var timeReceiverRegistered = false
 
@@ -186,8 +180,8 @@ class NotificationStreamService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (intent?.action == ACTION_RECONNECT || streamJob == null || streamJob?.isActive != true) {
-            restartStream()
+        if (intent?.action == ACTION_RECONNECT || !streams.isActive) {
+            streams.replace(::runLoop)
         }
         return START_STICKY
     }
@@ -202,33 +196,26 @@ class NotificationStreamService : Service() {
             }
             timeReceiverRegistered = false
         }
-        activeCall?.cancel()
-        streamJob?.cancel()
+        streams.stop()
         scope.cancel()
         ActiveConversationTracker.updateStreamStatus("Disconnected")
         super.onDestroy()
     }
 
-    private fun restartStream() {
-        activeCall?.cancel()
-        streamJob?.cancel()
-        streamJob = scope.launch { runLoop() }
-    }
-
-    private suspend fun runLoop() {
+    private suspend fun runLoop(run: StreamRuns.Run) {
         var backoffMs = 2_000L
         val coordinator = AlertRuntime.coordinator(this)
-        while (scope.isActive) {
+        while (run.isActive) {
             val serverUrl = prefs.serverUrl.trimEnd('/')
             if (serverUrl.isBlank()) {
-                needsOwner("Set server URL in Settings")
+                needsOwner(run, "Set server URL in Settings")
                 delay(10_000L)
                 continue
             }
 
             val cookieHeader = CookieManager.getInstance().getCookie(serverUrl).orEmpty()
             if (!cookieHeader.contains("intelligence_session=")) {
-                needsOwner("Sign in to enable notifications")
+                needsOwner(run, "Sign in to enable notifications")
                 delay(5_000L)
                 continue
             }
@@ -261,70 +248,40 @@ class NotificationStreamService : Service() {
                 reqBuilder.header("Last-Event-ID", lastId)
             }
 
-            reconnecting(if (BuildConfig.BOTS_ONLY) connectingStatus else "Connecting…")
+            reconnecting(run, if (BuildConfig.BOTS_ONLY) connectingStatus else "Connecting…")
             var unauthorized = false
             try {
                 val call = httpClient.newCall(reqBuilder.build())
-                activeCall = call
+                run.own(call)
                 call.execute().use { resp ->
                     when {
                         resp.code == 401 -> {
                             unauthorized = true
-                            needsOwner("Signed out — open app to sign in")
+                            needsOwner(run, "Signed out — open app to sign in")
                         }
                         !resp.isSuccessful -> {
-                            reconnecting("Stream error (HTTP ${resp.code}), retrying…")
+                            reconnecting(run, "Stream error (HTTP ${resp.code}), retrying…")
                         }
                         else -> {
                             backoffMs = 2_000L
-                            ActiveConversationTracker.updateStreamStatus(connectedStatus)
-                            serviceNotice.onConnected()
+                            run.ifActive {
+                                ActiveConversationTracker.updateStreamStatus(connectedStatus)
+                                serviceNotice.onConnected()
+                            }
                             val body = resp.body ?: return@use
                             val source = body.source()
                             val parser = SseParser()
-                            while (scope.isActive && !source.exhausted()) {
+                            while (run.isActive && !source.exhausted()) {
                                 val line = source.readUtf8Line() ?: break
                                 val frame = parser.feedLine(line) ?: continue
-                                if (frame.id.isNotBlank() && (frame.event == "notification" || frame.event == "connected")) {
-                                    prefs.lastEventId = frame.id
-                                }
-                                when (frame.event) {
-                                    "notification" -> {
-                                        val ev = SseParser.parseNotificationEvent(frame.data)
-                                        if (ev != null && NotificationFilter.shouldNotify(BuildConfig.BOTS_ONLY, ev)) {
-                                            coordinator.onNotificationEvent(ev)
-                                        }
-                                    }
-                                    "conversation_read", "card_closed" -> {
-                                        val readEv = SseParser.parseConversationReadEvent(frame.data)
-                                        if (readEv != null) {
-                                            if (frame.event == "card_closed") {
-                                                coordinator.onCardClosed(readEv.conversationId, readEv.eventIds)
-                                            } else {
-                                                coordinator.onConversationReadElsewhere(readEv.conversationId, readEv.eventIds)
-                                            }
-                                        }
-                                    }
-                                    "unread_replay" -> {
-                                        val ev = SseParser.parseNotificationEvent(frame.data)
-                                        if (ev != null && NotificationFilter.shouldNotify(BuildConfig.BOTS_ONLY, ev)) {
-                                            coordinator.onUnreadReplayEvent(ev)
-                                        }
-                                    }
-                                    "unread_replay_done" -> {
-                                        prefs.needsUnreadReplay = false
-                                        prefs.lastAppVersionCode = BuildConfig.VERSION_CODE
-                                    }
-                                }
+                                run.ifActive { handle(frame, coordinator) }
                             }
                         }
                     }
                 }
             } catch (e: Exception) {
-                if (!scope.isActive) return
-                reconnecting("Reconnecting (${e.javaClass.simpleName})…")
-            } finally {
-                activeCall = null
+                if (!run.isActive) return
+                reconnecting(run, "Reconnecting (${e.javaClass.simpleName})…")
             }
 
             if (unauthorized) {
@@ -336,13 +293,47 @@ class NotificationStreamService : Service() {
         }
     }
 
+    private fun handle(frame: SseEvent, coordinator: AlertCoordinator) {
+        if (frame.id.isNotBlank() && (frame.event == "notification" || frame.event == "connected")) {
+            prefs.lastEventId = frame.id
+        }
+        when (frame.event) {
+            "notification" -> {
+                val ev = SseParser.parseNotificationEvent(frame.data)
+                if (ev != null && NotificationFilter.shouldNotify(BuildConfig.BOTS_ONLY, ev)) {
+                    coordinator.onNotificationEvent(ev)
+                }
+            }
+            "conversation_read", "card_closed" -> {
+                val readEv = SseParser.parseConversationReadEvent(frame.data)
+                if (readEv != null) {
+                    if (frame.event == "card_closed") {
+                        coordinator.onCardClosed(readEv.conversationId, readEv.eventIds)
+                    } else {
+                        coordinator.onConversationReadElsewhere(readEv.conversationId, readEv.eventIds)
+                    }
+                }
+            }
+            "unread_replay" -> {
+                val ev = SseParser.parseNotificationEvent(frame.data)
+                if (ev != null && NotificationFilter.shouldNotify(BuildConfig.BOTS_ONLY, ev)) {
+                    coordinator.onUnreadReplayEvent(ev)
+                }
+            }
+            "unread_replay_done" -> {
+                prefs.needsUnreadReplay = false
+                prefs.lastAppVersionCode = BuildConfig.VERSION_CODE
+            }
+        }
+    }
+
     /** [status] shows in Settings; the notification says so only once it lasts. */
-    private fun reconnecting(status: String) {
+    private fun reconnecting(run: StreamRuns.Run, status: String) = run.ifActive {
         ActiveConversationTracker.updateStreamStatus(status)
         serviceNotice.onReconnecting()
     }
 
-    private fun needsOwner(status: String) {
+    private fun needsOwner(run: StreamRuns.Run, status: String) = run.ifActive {
         ActiveConversationTracker.updateStreamStatus(status)
         serviceNotice.onOwnerNeeded(status)
     }
