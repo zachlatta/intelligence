@@ -62,8 +62,8 @@ func (p runsPage) StatusLink(status string) string { p.Status = status; return p
 func (p runsPage) ClearSearch() string             { p.Query = ""; return p.link(1) }
 
 // runSearchText is what a search reads of a run: its summary and title, prompt, workflow, status,
-// host, project, branch (which holds the run's id) and workspace.
-const runSearchText = `concat_ws(' ', r.task_summary, r.title, r.input, w.name, r.status, r.host, r.repo, r.branch, r.workspace_title)`
+// assigned host, project, branch (which holds the run's id) and workspace.
+const runSearchText = `concat_ws(' ', r.task_summary, r.title, r.input, w.name, r.status, (SELECT a.assigned_host FROM workflow_run_assigned_hosts a WHERE a.run_id = r.id), r.repo, r.branch, r.workspace_title)`
 
 // likeEscape makes s match itself in LIKE: "%" and "_" are not wildcards.
 func likeEscape(s string) string {

@@ -732,6 +732,7 @@ type runRow struct {
 	ActivityETAEstimated                                                 bool
 	ActivityWaitingOn                                                    string
 	FixedAction                                                          string // its kind, for a run that starts no agent (workflow.StartFixedAction)
+	AssignedHost                                                         string // as shown: auto while any host may take it (workflow_run_assigned_hosts); Host is where it is
 	WaitedRunID, WaitedRunTitle                                          string // the run that it waits on, if it is one (WaitsOn)
 	ActivitySupersededBy                                                 string // workflow_run_activity: queued, held, waiting, stalled, ended or resumed; "" at work
 	CurrentActivity                                                      string
@@ -879,7 +880,8 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  coalesce((SELECT u.agent_id FROM agent_approval_token_uses u WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'launch' AND u.allowed ORDER BY u.id LIMIT 1), ''),
  coalesce(r.owner_bot_id::text, ''), r.owner_bot_slug, r.ask_blocked_by, r.escalated_to_owner, r.escalated_reason, coalesce(r.repo_url, ''),
  activity.needs_owner, activity.activity_waiting_on, EXISTS (SELECT 1 FROM signoff_changes h WHERE h.run_id = r.id AND h.hold_state = 'waiting'),
- coalesce(q.queue_priority_reason, ''), r.queue_priority_reason, coalesce(sched.queue_priority, ''), r.paused_at, activity.activity_superseded_by, coalesce(waited.id, ''), coalesce(waited.title, ''), r.fixed_action
+ coalesce(q.queue_priority_reason, ''), r.queue_priority_reason, coalesce(sched.queue_priority, ''), r.paused_at, activity.activity_superseded_by, coalesce(waited.id, ''), coalesce(waited.title, ''), r.fixed_action,
+ (SELECT a.assigned_host FROM workflow_run_assigned_hosts a WHERE a.run_id = r.id)
 	FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
  CROSS JOIN LATERAL (SELECT * FROM workflow_run_activity a WHERE a.run_id = r.id OFFSET 0) activity
 	LEFT JOIN workflow_run_queue_priority q ON q.run_id = r.id
@@ -902,7 +904,7 @@ func scanRunRow(row pgx.CollectableRow) (runRow, error) {
 	var steps, answers []byte
 	err := row.Scan(&r.ID, &r.Title, &r.Input, &r.Status, &r.Host, &r.Repo, &r.Branch, &r.Workflow, &r.WorkflowID, &r.WorkspaceID, &r.WorkspaceTitle,
 		&r.Orchestrator, &r.ProjectAgent, &r.Note, &r.Error, &r.Step, &r.Version, &steps, &r.CreatedAt, &r.UpdatedAt, &r.FinishedAt, &r.WorkflowDeleted,
-		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.Woken, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL, &r.WaitNeedsOwner, &r.WaitTargetName, &r.WaitHeld, &r.LiveQueuePriorityReason, &r.QueuePriorityReason, &r.ScheduleQueuePriority, &r.PausedAt, &r.ActivitySupersededBy, &r.WaitedRunID, &r.WaitedRunTitle, &r.FixedAction)
+		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.Woken, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL, &r.WaitNeedsOwner, &r.WaitTargetName, &r.WaitHeld, &r.LiveQueuePriorityReason, &r.QueuePriorityReason, &r.ScheduleQueuePriority, &r.PausedAt, &r.ActivitySupersededBy, &r.WaitedRunID, &r.WaitedRunTitle, &r.FixedAction, &r.AssignedHost)
 	if err == nil {
 		if r.WaitHeld {
 			r.WaitTargetName = r.WaitsOn().String()
@@ -973,21 +975,21 @@ func (r runRow) Where() string {
 
 // InLine says where a queued run is in its host's queue: "2nd in line for host-1",
 // or "answered — first in queue for host-1" for an answered run back in the queue ("woken" for one
-// that waited on another run).
+// that waited on another run). A run any host may take waits for auto.
 func (r runRow) InLine() string {
 	if r.ResumeQueued() {
 		if r.Position == 1 {
-			return r.ResumedBy() + " — first in queue for " + r.Host
+			return r.ResumedBy() + " — first in queue for " + r.AssignedHost
 		}
 		if r.Position > 1 {
-			return r.ResumedBy() + " — " + ordinal(r.Position) + " in line for " + r.Host
+			return r.ResumedBy() + " — " + ordinal(r.Position) + " in line for " + r.AssignedHost
 		}
-		return r.ResumedBy() + " — queued for room on " + r.Host
+		return r.ResumedBy() + " — queued for room on " + r.AssignedHost
 	}
 	if r.Position < 1 {
-		return "queued for room on " + r.Host
+		return "queued for room on " + r.AssignedHost
 	}
-	return ordinal(r.Position) + " in line for " + r.Host
+	return ordinal(r.Position) + " in line for " + r.AssignedHost
 }
 
 func ordinal(n int) string {
@@ -1489,20 +1491,21 @@ func runStatusTabs(selected string) []runStatusTab {
 	return tabs
 }
 
-// queueHead is the run next in a host's queue (workflow_run_queue) and why it waits.
+// queueHead is the run next in a host's queue (workflow_run_queue) and why it waits. The runs any host
+// may take are one line, whichever hosts' queues they wait in.
 type queueHead struct {
-	Host, RunID, Title, Reason string
-	Queued                     int  // runs in the host's queue, the head included
-	ResumeQueued               bool // an answered waiting run, back in the queue
+	Host, RunID, Title, Reason string // Host is auto, or the one the runs are assigned to
+	Queued                     int    // runs assigned to Host in a queue, the head included
+	ResumeQueued               bool   // an answered waiting run, back in the queue
 }
 
 // readQueueHeads reads each host's queue head, so the Workflows page can say what holds the queue.
 func readQueueHeads(ctx context.Context, p *pgxpool.Pool) ([]queueHead, error) {
-	rows, err := p.Query(ctx, `SELECT q.host, q.run_id::text, q.title, q.queue_reason,
-		(SELECT count(*) FROM workflow_run_queue a WHERE a.host = q.host)::int,
-		r.resume_queued_at IS NOT NULL
+	rows, err := p.Query(ctx, `SELECT DISTINCT ON (a.assigned_host) a.assigned_host, q.run_id::text, q.title, q.queue_reason,
+		(count(*) OVER (PARTITION BY a.assigned_host))::int, r.resume_queued_at IS NOT NULL
 		FROM workflow_run_queue q JOIN workflow_runs r ON r.id = q.run_id
-		WHERE q.position = 1 ORDER BY q.host`)
+		JOIN workflow_run_assigned_hosts a ON a.run_id = q.run_id
+		ORDER BY a.assigned_host, q.position, r.created_at, r.id`)
 	if err != nil {
 		return nil, err
 	}

@@ -240,7 +240,8 @@ type apiRunSummary struct {
 	Status            string     `json:"status"`
 	Title             string     `json:"title"`
 	TaskSummary       string     `json:"taskSummary,omitempty"`
-	Host              string     `json:"host"`
+	Host              string     `json:"host"`         // the host it is on, or whose queue it waits in
+	AssignedHost      string     `json:"assignedHost"` // "auto" while any host may take it
 	Repo              string     `json:"repo,omitempty"`
 	Branch            string     `json:"branch,omitempty"`
 	WorkspaceID       string     `json:"workspaceId,omitempty"`
@@ -363,6 +364,7 @@ func runSummaryFromRow(r runRow) apiRunSummary {
 		Title:             r.Title,
 		TaskSummary:       r.TaskSummary,
 		Host:              r.Host,
+		AssignedHost:      r.AssignedHost,
 		Repo:              r.Repo,
 		Branch:            r.Branch,
 		WorkspaceID:       r.WorkspaceID,
@@ -997,7 +999,7 @@ func runTerminal(status string) bool {
 }
 
 func runSnapshotChanged(a, b apiRunSummary) bool {
-	if a.Status != b.Status || a.Step != b.Step || a.Note != b.Note || a.Error != b.Error ||
+	if a.AssignedHost != b.AssignedHost || a.Status != b.Status || a.Step != b.Step || a.Note != b.Note || a.Error != b.Error ||
 		a.TaskSummary != b.TaskSummary || a.CurrentActivity != b.CurrentActivity ||
 		a.OrchestratorID != b.OrchestratorID || a.ProjectAgentID != b.ProjectAgentID ||
 		a.QueueReason != b.QueueReason || a.QueuePosition != b.QueuePosition ||

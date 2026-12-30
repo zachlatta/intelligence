@@ -45,7 +45,7 @@ func readRunDependencies(ctx context.Context, p *pgxpool.Pool, runID string) (up
 			target_status,
 			condition,
 			state,
-			target_host,
+			coalesce((SELECT a.assigned_host FROM workflow_run_assigned_hosts a WHERE a.run_id = resolved_run_id), target_host),
 			target_repo
 		FROM workflow_run_dependency_status
 		WHERE run_id = $1
@@ -116,7 +116,7 @@ func readProposalDependencies(ctx context.Context, p *pgxpool.Pool, proposalID s
 			target_status,
 			condition,
 			state,
-			target_host,
+			coalesce((SELECT a.assigned_host FROM workflow_run_assigned_hosts a WHERE a.run_id = resolved_run_id), target_host),
 			target_repo
 		FROM workflow_proposal_dependency_status
 		WHERE proposal_id = $1

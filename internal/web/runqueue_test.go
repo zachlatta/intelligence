@@ -82,10 +82,10 @@ func TestABusyHostQueuesNewRunsAndStartsThemInOrder(t *testing.T) {
 	if !strings.Contains(page, "queued") || !strings.Contains(page, "97%") || !strings.Contains(page, `id="start-now"`) {
 		t.Errorf("the run page should show the run queued, why, and a way to start it now")
 	}
-	if list := get(t, h, "/workflows", nil).Body.String(); !strings.Contains(list, "queued") || !strings.Contains(list, "2nd in line for host-1") {
+	if list := get(t, h, "/workflows", nil).Body.String(); !strings.Contains(list, "queued") || !strings.Contains(list, "2nd in line for auto") {
 		t.Errorf("the runs list should show the runs queued, and where in line")
 	}
-	if !strings.Contains(page, "1st in line for host-1") || !strings.Contains(page, "<span>queued ") || strings.Contains(page, ">Started<") {
+	if !strings.Contains(page, "1st in line for auto") || !strings.Contains(page, "<span>queued ") || strings.Contains(page, ">Started<") {
 		t.Errorf("the run page should say where in line it is, and that it was queued, not started")
 	}
 

@@ -1,0 +1,7 @@
+{
+  "id": "runs-on-auto",
+  "title": "See which runs any machine can take",
+  "summary": "A workflow run now shows auto as its host while any machine can take it. It shows a machine’s name only when you choose that machine or once the run starts there. Look on the Workflows page, the workflow map or the run’s own page.",
+  "media": "runs-on-auto.png",
+  "mediaAlt": "The runs list on the Workflows page: a queued run any machine can take shows auto, and a running one and one queued for a chosen machine show host-1."
+}

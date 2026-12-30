@@ -72,8 +72,8 @@ export function rowsOf(res: SQLResult | null | undefined): Record<string, unknow
   });
 }
 
-export const NODES_SQL = "SELECT kind, id::text AS id, status, state, title, summary, workflow_name, host, repo, step, step_count, step_title, ask_kind, queue_reason, queue_position, current_activity, note, error, created_at, updated_at FROM workflow_graph_nodes ORDER BY created_at, id";
-export const EDGES_SQL = "SELECT from_kind, from_id::text AS from_id, to_kind, to_id::text AS to_id, condition, state, from_status, from_title, from_workflow_name, from_host FROM workflow_graph_edges ORDER BY to_id, from_id";
+export const NODES_SQL = "SELECT kind, id::text AS id, status, state, title, summary, workflow_name, coalesce((SELECT a.assigned_host FROM workflow_run_assigned_hosts a WHERE n.kind = 'run' AND a.run_id = n.id), n.host) AS host, repo, step, step_count, step_title, ask_kind, queue_reason, queue_position, current_activity, note, error, created_at, updated_at FROM workflow_graph_nodes n ORDER BY created_at, id";
+export const EDGES_SQL = "SELECT from_kind, from_id::text AS from_id, to_kind, to_id::text AS to_id, condition, state, from_status, from_title, from_workflow_name, coalesce((SELECT a.assigned_host FROM workflow_run_assigned_hosts a WHERE e.from_kind = 'run' AND a.run_id = e.from_id), e.from_host) AS from_host FROM workflow_graph_edges e ORDER BY to_id, from_id";
 
 const str = (v: unknown): string => (v === null || v === undefined ? "" : String(v));
 const num = (v: unknown, d = 0): number => {

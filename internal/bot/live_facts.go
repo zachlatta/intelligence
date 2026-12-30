@@ -83,7 +83,7 @@ type liveItem struct {
 	Linked []liveItem // of a run, the decisions that link to it (linkPosts)
 }
 
-// liveRuns are the account's open runs on one host ("": on none yet).
+// liveRuns are the account's open runs assigned to one host ("": to none yet, as any may take them).
 type liveRuns struct {
 	Host                              string
 	Running, Queued, Waiting, Stalled int
@@ -150,10 +150,11 @@ const liveOwedSQL = `SELECT 'run', w.run_id::text, coalesce(nullif(w.bot_name, '
 // A stalled run holds its slot, as host_capacity counts it, but does not run.
 const liveRunsSQL = `SELECT host, count(*) FILTER (WHERE kind = 'running'), count(*) FILTER (WHERE kind = 'queued'),
 		count(*) FILTER (WHERE kind = 'waiting'), count(*) FILTER (WHERE kind = 'stalled')
-	FROM (SELECT host, CASE WHEN status IN ('queued', 'stalled') THEN status
+	FROM (SELECT coalesce(nullif(a.assigned_host, 'auto'), '') AS host, CASE WHEN status IN ('queued', 'stalled') THEN status
 			WHEN status IN ('waiting', 'parked_signoff', 'waiting_dependency', 'dependency_blocked', 'waiting_quota', 'waiting_gateway', 'waiting_budget') THEN 'waiting'
 			ELSE 'running' END AS kind
-		FROM workflow_runs WHERE account_id = $1 AND status NOT IN ('succeeded', 'failed', 'canceled')) r
+		FROM workflow_runs r JOIN workflow_run_assigned_hosts a ON a.run_id = r.id
+		WHERE r.account_id = $1 AND status NOT IN ('succeeded', 'failed', 'canceled')) r
 	GROUP BY host ORDER BY host`
 
 // host_capacity's *_free are 0, not NULL, for a host with no slot limit and for one with no reading of the last 3

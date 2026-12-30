@@ -402,7 +402,7 @@
     <span class="status {{.StatusClass}}">{{.StatusLabel}}</span>
     <div class="live-main">
       <a class="live-title" href="/workflow-runs/{{.ID}}">{{.Title}}</a>
-      <div class="live-meta">{{.Workflow}}{{with .StepOf}} · {{.}}{{end}}{{if not .Position}} · <span class="mono">{{.Host}}</span>{{end}}{{if .Repo}} · <span class="mono" title="{{.Repo}}">{{.RepoName}}</span>{{end}}</div>
+      <div class="live-meta">{{.Workflow}}{{with .StepOf}} · {{.}}{{end}}{{if not .Position}} · <span class="mono">{{.AssignedHost}}</span>{{end}}{{if .Repo}} · <span class="mono" title="{{.Repo}}">{{.RepoName}}</span>{{end}}</div>
       {{if .Steps}}<div class="steps-bar" aria-hidden="true">{{range .StepMarks}}<i class="{{.State}}" title="{{.Title}}"></i>{{end}}</div>{{end}}
       {{if .CurrentActivity}}<div class="run-activity live-now">{{template "activity" (activityView . $.Now)}}</div>{{end}}
     </div>
@@ -425,7 +425,7 @@
   <thead><tr><th>Status</th><th>What</th><th>Workflow</th><th>Now</th><th>Asked → answered</th><th class="n">Started</th></tr></thead>
   <tbody>{{range .Runs}}<tr>
     <td><span class="status {{.StatusClass}}">{{.StatusLabel}}</span>{{if eq .Status "stalled"}} <button class="btn sm" data-resume-run="{{.ID}}">Resume</button>{{end}}</td>
-    <td class="run-what"><a href="/workflow-runs/{{.ID}}">{{.Title}}</a><div class="meta"><span class="mono">{{.Host}}</span>{{if .Repo}} · <span class="mono" title="{{.Repo}}">{{.RepoName}}</span>{{end}}</div></td>
+    <td class="run-what"><a href="/workflow-runs/{{.ID}}">{{.Title}}</a><div class="meta"><span class="mono">{{.AssignedHost}}</span>{{if .Repo}} · <span class="mono" title="{{.Repo}}">{{.RepoName}}</span>{{end}}</div></td>
     <td>{{.Workflow}} <span class="meta">v{{.Version}}{{if .WorkflowDeleted}} (deleted){{end}}</span>{{if .APIKeyID}} <span class="badge" title="Triggered via API{{with .APIKeyName}} ({{.}}){{end}}">API</span>{{end}}</td>
     <td class="run-activity">{{if .CurrentActivity}}{{template "activity" (activityView . $.Now)}}{{else}}<span class="meta">{{.Where}}</span>{{end}}</td>
     <td>{{if .MissingAnswer}}<span class="status st-error">{{.AnswerTiming}}</span>{{else}}{{.AnswerTiming}}{{end}}{{with .UncheckedTiming}}<div class="meta">{{.}}</div>{{end}}</td><td class="n meta">{{ago $.Now .CreatedAt}}</td></tr>{{end}}</tbody>
@@ -527,7 +527,7 @@
 <div class="page-head run-head">
   <div class="run-title"><h1>{{.Run.Title}}</h1>
     <div class="run-meta"><span class="status {{.Run.StatusClass}}">{{.Run.StatusLabel}}</span>
-      <span><b>{{.Run.Workflow}}</b> v{{.Run.Version}}{{if .Run.WorkflowDeleted}} (deleted){{end}}</span><span>on <b class="mono">{{.Run.Host}}</b></span>
+      <span><b>{{.Run.Workflow}}</b> v{{.Run.Version}}{{if .Run.WorkflowDeleted}} (deleted){{end}}</span><span>on <b class="mono"{{if eq .Run.AssignedHost "auto"}} title="Nobody named a machine for it"{{end}}>{{.Run.AssignedHost}}</b></span>
       {{if .Run.Repo}}<span><b class="mono">{{.Run.Repo}}</b>{{if .Run.Branch}} @ <span class="mono">{{.Run.Branch}}</span>{{end}}</span>{{end}}
       {{if .Run.WorkspaceTitle}}<span>workspace <b>{{.Run.WorkspaceTitle}}</b></span>{{end}}
       {{if .Run.RetriedFrom}}<span>retry of <a href="/workflow-runs/{{.Run.RetriedFrom}}">run {{runPrefix .Run.RetriedFrom}}</a></span>{{end}}
@@ -746,7 +746,7 @@
     {{with .PassedAt}}<div class="meta">The run left the gate on it {{at . "short"}}.</div>{{end}}{{end}}</li>{{end}}</ul></div></section>{{end}}
 <section class="card side-card"><div class="card-head"><h2>Steps</h2></div><div class="card-body step-list">
   <details class="step-detail"><summary><span class="status {{if .Run.ProjectSelected}}st-done{{else if eq .Run.Status "finding_project"}}st-running{{else if eq .Run.Status "queued"}}st-queued{{else}}st-done{{end}}">{{if .Run.ProjectSelected}}done{{else if eq .Run.Status "finding_project"}}running{{else if eq .Run.Status "queued"}}queued{{else}}done{{end}}</span><span class="sd-title">Find the project</span></summary>
-    <div class="nb">{{if .Run.ProjectSelected}}{{if .Run.Repo}}<span class="mono">{{.Run.Repo}}</span>{{if .Run.Branch}}, worktree <span class="mono">{{.Run.Branch}}</span>{{end}}{{else}}No repository: the home directory.{{end}}{{else if eq .Run.Status "queued"}}Waits in the queue for room on <span class="mono">{{.Run.Host}}</span>.{{else if eq .Run.Status "finding_project"}}An agent is choosing the repository.{{else}}Project selection did not finish.{{end}}
+    <div class="nb">{{if .Run.ProjectSelected}}{{if .Run.Repo}}<span class="mono">{{.Run.Repo}}</span>{{if .Run.Branch}}, worktree <span class="mono">{{.Run.Branch}}</span>{{end}}{{else}}No repository: the home directory.{{end}}{{else if eq .Run.Status "queued"}}Waits in the queue for room on <span class="mono">{{.Run.AssignedHost}}</span>.{{else if eq .Run.Status "finding_project"}}An agent is choosing the repository.{{else}}Project selection did not finish.{{end}}
     <ul class="events">{{range .Before}}<li><span class="t">{{at .At "time"}}</span>{{template "run-event-body" .}}</li>{{end}}</ul></div></details>
   {{range $i, $s := .Steps}}
   <details class="step-detail k-{{.Kind}} r-{{.State}}"{{if or (eq .State "running") (eq .State "asking") (eq .State "stalled")}} open{{end}}><summary><span class="status st-{{.State}}">{{.Label}}</span><span class="sd-title"><span class="sd-kind">{{kind .Kind}} {{.N}}</span> {{.Title}}</span>

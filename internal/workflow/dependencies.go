@@ -1141,7 +1141,7 @@ func loadDependencyOutcomes(ctx context.Context, tx pgx.Tx, runID string) ([]Dep
 			ds.target_status,
 			ds.condition,
 			ds.state,
-			ds.target_host,
+			coalesce((SELECT a.assigned_host FROM workflow_run_assigned_hosts a WHERE a.run_id = ds.resolved_run_id), ds.target_host),
 			ds.target_repo,
 			coalesce(tr.branch, ''),
 			coalesce(tr.error, ''),

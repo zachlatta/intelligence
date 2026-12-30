@@ -465,6 +465,10 @@ func TestLiveFactsOfMachines(t *testing.T) {
 	f.exec(`UPDATE workflow_runs SET status = 'running', host = 'slot-host' WHERE id = $1`, factsRun2)
 	f.waitingRun(f.ann, "00000000-0000-4000-8000-0000000000b3", "In line")
 	f.exec(`UPDATE workflow_runs SET status = 'queued', host = '' WHERE id = '00000000-0000-4000-8000-0000000000b3'`)
+	f.waitingRun(f.ann, "00000000-0000-4000-8000-0000000000b4", "In line for any machine")
+	f.exec(`UPDATE workflow_runs SET status = 'queued', host = 'slot-host', host_named = false WHERE id = '00000000-0000-4000-8000-0000000000b4'`)
+	f.waitingRun(f.ann, "00000000-0000-4000-8000-0000000000b5", "In line for this one")
+	f.exec(`UPDATE workflow_runs SET status = 'queued', host = 'slot-host', host_named = true WHERE id = '00000000-0000-4000-8000-0000000000b5'`)
 
 	line := map[string]string{}
 	facts := f.e.readLiveFacts(f.ctx, f.ann)
@@ -477,11 +481,11 @@ func TestLiveFactsOfMachines(t *testing.T) {
 		}
 	}
 	wantAll(t, "host-1", line["host-1"], "0 running, 0 queued, 1 waiting", "slots: no limit", "3.0 CPUs, 4.0 GiB memory free (1m ago)")
-	wantAll(t, "slot-host", line["slot-host"], "1 running", "slots: 1 of 2 free")
+	wantAll(t, "slot-host", line["slot-host"], "1 running, 1 queued", "slots: 1 of 2 free")
 	wantAll(t, "old-host", line["old-host"], "slots: no limit", "CPUs and memory not checked (read 2")
 	wantAll(t, "away-host", line["away-host"], "away, seen 5h ago", "slots: no limit", "CPUs and memory not checked (read 5h ago)")
 	wantAll(t, "new-host", line["new-host"], "CPUs and memory not checked (no reading yet)")
-	wantAll(t, "no machine", line["no machine yet"], "0 running, 1 queued, 0 waiting")
+	wantAll(t, "no machine", line["no machine yet"], "0 running, 2 queued, 0 waiting")
 	if strings.Contains(got, "0 free") || strings.Contains(got, " 0.0 ") {
 		t.Errorf("no limit or no reading shows as 0 free:\n%s", got)
 	}
