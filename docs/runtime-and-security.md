@@ -1711,6 +1711,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   when the repository declares one (Repository environments (V2), below). It reports each phase
   (`cloning`, `restoring`, `services`, `setup`, `check`, `starting`, `ready`, `failed`, ...) in
   `io/status.json` and as a JSON line on stdout, with any token redacted.
+  A daemon that takes no connection for about 30 seconds is started again (`keepPaseo`): when its supervisor is
+  killed, as when the container runs out of memory, the daemon and every agent end with it. The agents are kept in the
+  daemon's folder, so the server's next message, such as the stall watchdog's continuation, has them go on.
   On SIGTERM it stops the daemon and writes its last checkpoint to `io/collect`.
 - **Paseo.** The host dials each run's daemon over its socket (`paseo.Target.Socket`), one
   connection per run (`Manager.Paseo`), so it can serve many runs' daemons beside its own. It dials

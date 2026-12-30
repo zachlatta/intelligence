@@ -191,8 +191,10 @@ type Config struct {
 	StartPaseo func(ctx context.Context, home string, env []string) error
 	// StopPaseo stops it (default `paseo daemon stop`).
 	StopPaseo func(ctx context.Context, home string, env []string) error
-	Stdout    io.Writer
-	Now       func() time.Time
+	// PaseoCheckEvery is how often keepPaseo looks for the daemon (default paseoCheckEvery). Tests shorten it.
+	PaseoCheckEvery time.Duration
+	Stdout          io.Writer
+	Now             func() time.Time
 
 	// SavedCopy is the commit of the repository's saved copy the host left in RepoCopyDir (EnvSavedCopy);
 	// "" for none.
@@ -1350,14 +1352,7 @@ func Supervise(ctx context.Context, c *Config) error {
 		if err := writeClaudeModels(c.IO, home); err != nil {
 			return fail(fmt.Errorf("the Paseo daemon's Claude models: %w", err))
 		}
-		if err := c.startPaseo(ctx, home, env); err != nil {
-			return fail(fmt.Errorf("starting the Paseo daemon: %w", err))
-		}
-		cred, err := waitPaseo(ctx, home, 2*time.Minute)
-		if err != nil {
-			return fail(fmt.Errorf("the Paseo daemon published neither an owner socket nor a local credential: %w", err))
-		}
-		if err := writeFileAtomic(filepath.Join(c.IO, PaseoCredName), []byte(cred), 0o600); err != nil {
+		if err := c.servePaseo(ctx, home, env); err != nil {
 			return fail(err)
 		}
 		if err := bridge(ctx, filepath.Join(c.IO, PaseoSockName), func() (string, string, error) { return paseoUpstream(home) }); err != nil {
@@ -1366,6 +1361,9 @@ func Supervise(ctx context.Context, c *Config) error {
 	}
 	st.Phase = PhaseReady
 	c.report(st)
+	if c.Paseo {
+		c.keepPaseo(ctx, home, env)
+	}
 	<-ctx.Done()
 
 	// Collect: at most two minutes, on a context of its own since ctx is done.
