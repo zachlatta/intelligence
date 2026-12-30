@@ -97,7 +97,7 @@ func keptSessionTx(ctx context.Context, tx pgx.Tx, b Bot, lane, prev string, t T
 		if err != nil {
 			return nil, "", err
 		}
-		if why := contextBreak(turns, now); why != "" { // there is no handoff to wait for: the thread's history is in the prompt
+		if why := contextBreak(turns, now); why != "" { // use any available handoff without delaying rotation
 			return nil, why, nil
 		}
 	}

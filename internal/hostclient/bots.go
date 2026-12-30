@@ -473,7 +473,7 @@ func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (Comm
 		return CommandResult{Gate: &g}, nil
 	case BotWorkspaceCollectArgs:
 		if a.Container {
-			return w.collectBotContainer(ctx, a)
+			return w.collectBotContainer(ctx, cmd.ID, a)
 		}
 		dir, err := w.existingBotDir(botLane{a.BotID, a.LaneID})
 		if err != nil {

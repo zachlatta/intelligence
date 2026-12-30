@@ -223,6 +223,25 @@ func TestABotsSessionOnDocker(t *testing.T) {
 				t.Fatalf("session %s in %s, then %s in %s", one.fin.Session.ID, one.container, two.fin.Session.ID, two.container)
 			}
 			s.end(two)
+			for turn, prompt := range map[*endedTurn]string{one: told, two: asked} {
+				tr := host.Transcript(turn.id)
+				var messages, answers []string
+				for _, e := range tr.Entries {
+					var item struct{ Type, Text string }
+					if err := json.Unmarshal(e.Item, &item); err != nil {
+						t.Fatal(err)
+					}
+					switch item.Type {
+					case "user_message":
+						messages = append(messages, item.Text)
+					case "assistant_message":
+						answers = append(answers, item.Text)
+					}
+				}
+				if tr.AgentID != turn.res.AgentID || len(messages) != 1 || !strings.Contains(messages[0], prompt) || !strings.Contains(strings.Join(answers, ""), known) {
+					t.Fatalf("expected this turn's message and answer, got %d entries, %d messages and %d answers", len(tr.Entries), len(messages), len(answers))
+				}
+			}
 
 			three := s.ask(bot, lane, asked, two)
 			s.wants(three, known, true, "")

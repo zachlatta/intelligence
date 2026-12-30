@@ -1090,7 +1090,8 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		// What a routine's last session did, and the host that is on: it is told that only on another (spec.Placed),
 		// or when it leaves that session for its size.
 		var routineHandoff, sessionHost string
-		if routine := t.Kind == "routine" && !args.IsolatedSession; chat || routine || tooLarge != "" {
+		largeContainer := !args.IsolatedSession && (keptBreak == breakHighContextIdle || keptBreak == breakHighContextSustained)
+		if routine := t.Kind == "routine" && !args.IsolatedSession; chat || routine || tooLarge != "" || largeContainer {
 			// Build the new-session handoff from the lane's most recent session that did useful
 			// work, skipping newer failed attempts that did none (and noting them in the handoff).
 			handoff, on, of, err := loadLaneHandoff(ctx, tx, b, lane)
@@ -1113,7 +1114,7 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 					tooLarge = ""
 				}
 			}
-			if chat || tooLarge != "" {
+			if chat || tooLarge != "" || largeContainer {
 				in.Handoff, hadPriorSession = handoff, on != ""
 			}
 		}
@@ -1240,7 +1241,7 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 				}
 			}
 			spec.ModelGroup = groupName
-			first, err := e.firstModels(ctx, tx, b, t, lane, fixed, group, groupName, prefer, args.IsolatedSession || tooLarge != "" || keptBreak == breakHighContextIdle || keptBreak == breakHighContextSustained)
+			first, err := e.firstModels(ctx, tx, b, t, lane, fixed, group, groupName, prefer, args.IsolatedSession || tooLarge != "" || largeContainer)
 			if err != nil {
 				return nil, err
 			}
@@ -1848,8 +1849,8 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 	case e.late(x, now):
 		return fail(timedOutAfter(e.limit(x)))
 	case x.runtime == RuntimeContainer:
-		// Its agent is in its container's own Paseo daemon, which the host watches and reports on
-		// (finish); the host's agents and transcripts know nothing of it.
+		// The host watches the guest daemon. Only its finish reports the outcome,
+		// even when we already have the entire transcript.
 		return nil
 	case x.agentID == "":
 		return nil

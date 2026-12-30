@@ -6078,6 +6078,43 @@ def work(browser):
         app.done()
 
 
+def container_work(browser):
+    app = App(browser, f"{ROOT}/chief", **TALL)
+    app.box.fill("Check the build.")
+    app.chat.get_by_role("button", name="Send").tap()
+    expect(app.row("Check the build.")).to_have_attribute("data-kind", "message")
+    turn = control("container", thread=main_thread("chief"))
+    row = app.chat.locator(f"article[data-turn-id='{turn}'][data-role=bot]")
+    step = row.locator("[data-step]")
+    summary = row.locator("[data-doing] > summary")
+    control("containerSteps", turn=turn)
+    expect(step).to_have_text("Running tests", timeout=2000)
+    control("containerSteps", turn=turn, answer="The build passed.")
+    expect(app.chat.locator(f"article[data-turn-id='{turn}'][data-kind=live]")).to_have_count(0)
+    expect(row).to_have_attribute("data-kind", "message")
+    expect(summary).to_contain_text("Ran 1 command")
+    expect(step).to_have_count(0)
+    app.page.reload()
+    app.page.evaluate("window.samePage = true")
+    expect(summary).to_contain_text("Ran 1 command")
+    summary.tap()
+    expect(step).to_have_text("Running tests")
+    step.get_by_role("button").first.tap()
+    expect(step.locator("[data-detail=shown]")).to_contain_text("All checks passed.")
+    if OUT:
+        app.scroller("b => b.scrollTop = b.scrollHeight")
+        app.still()
+        row.screenshot(path=f"{OUT}/container-steps.png")
+    with app.page.expect_popup() as opened:
+        row.locator("[data-transcript]").first.tap()
+    page = opened.value
+    for text in ["Check the build.", "make test", "The build passed."]:
+        expect(page.locator("body")).to_contain_text(text)
+    expect(page.locator("#chat, #archive")).to_have_count(0)
+    page.close()
+    app.done()
+
+
 def work_scroll(browser):
     """Neither steps that come, nor one that opens, nor the work that folds at its end, moves what a reader who scrolled up reads."""
     chief = main_thread("chief")

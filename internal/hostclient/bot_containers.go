@@ -124,7 +124,8 @@ func (w *Watcher) startBotContainerTurn(ctx context.Context, cmd Command, a BotT
 		}
 		return res, err
 	}
-	go w.watchBotContainerTurn(a.TurnID, res.AgentID, session, rc, bc)
+	tr := w.trackBotTranscript(a.TurnID, res.AgentID, session, bc)
+	go w.watchBotContainerTurn(a.TurnID, res.AgentID, session, rc, bc, tr)
 	return res, nil
 }
 
@@ -188,7 +189,7 @@ func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTur
 
 // watchBotContainerTurn waits for the turn's agent to settle (idle twice in a row after it did something),
 // then reports its last answer; an agent that errors or closes fails the turn. session: bot_sessions.go.
-func (w *Watcher) watchBotContainerTurn(turnID, agentID string, session *botSessionWatch, rc RunContainers, bc BotContainers) {
+func (w *Watcher) watchBotContainerTurn(turnID, agentID string, session *botSessionWatch, rc RunContainers, bc BotContainers, tr *botTranscript) {
 	ctx, cancel := context.WithTimeout(context.Background(), botContainerWatch)
 	defer cancel()
 	idle := 0
@@ -223,6 +224,7 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, session *botSess
 			}
 			if tookOver {
 				agentID, idle = id, 0
+				tr.replaced(id)
 			}
 			return tookOver, false
 		}
@@ -234,6 +236,9 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, session *botSess
 					return
 				} else if tookOver {
 					continue
+				}
+				if asked {
+					w.ended(tr, tl)
 				}
 				finish = SummarizeBotTurn(tl.Entries, turnID)
 			}
@@ -249,6 +254,7 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, session *botSess
 			idle = 0
 		}
 		if idle < 2 {
+			tr.poll(c)
 			continue
 		}
 		tl, asked, err := session.timeline(ctx, c, agentID)
@@ -264,6 +270,7 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, session *botSess
 			w.finishBotContainerTurn(ctx, bc, turnID, session.finish(BotContainerFinish{Error: "its agent never took the turn's message"}, ag))
 			return
 		}
+		w.ended(tr, tl)
 		w.finishBotContainerTurn(ctx, bc, turnID, session.finish(SummarizeBotTurn(tl.Entries, turnID), ag))
 		return
 	}
@@ -278,7 +285,7 @@ func (w *Watcher) finishBotContainerTurn(ctx context.Context, bc BotContainers, 
 // collectBotContainer reads the turn's /work/bot back, then removes its container. A container
 // already gone (a restarted host with no record, an earlier collect) has nothing to give. What cannot be
 // saved is kept in the bot's folder on the host; the container stays when that fails, as it has the only copy.
-func (w *Watcher) collectBotContainer(ctx context.Context, a BotWorkspaceCollectArgs) (CommandResult, error) {
+func (w *Watcher) collectBotContainer(ctx context.Context, command string, a BotWorkspaceCollectArgs) (CommandResult, error) {
 	rc, bc, err := w.botContainers()
 	if err != nil {
 		return CommandResult{}, err
@@ -298,6 +305,7 @@ func (w *Watcher) collectBotContainer(ctx context.Context, a BotWorkspaceCollect
 	} else if !errors.Is(derr, runner.ErrNoRun) {
 		return CommandResult{}, derr
 	}
+	w.collectBotTranscript(ctx, a.TurnID, command, rc)
 	w.keepSession(a)
 	if _, err := rc.Remove(ctx, a.TurnID, false); err != nil {
 		return CommandResult{BotFiles: &out}, fmt.Errorf("removing the bot turn's container: %w", err)

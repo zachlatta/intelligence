@@ -319,6 +319,38 @@ func (f *boxFixture) between(status string) {
 	f.exec(`UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE status = 'queued'`) // a retry of its own
 }
 
+func TestLargeContainerRoutineHandoff(t *testing.T) {
+	t.Parallel()
+	f := newBoxFixture(t)
+	name, inst, every, isolated := "Inventory", "Check supplies.", "3h", false
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, f.b.ID, RoutineSpec{Name: &name, Instructions: &inst, Every: &every, IsolatedSession: &isolated})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func() string {
+		id, err := f.s.RunRoutine(f.ctx, f.ann, owner, f.b.ID, r.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	one := run()
+	host, a := f.starts(one)
+	f.runs(one, a)
+	f.ends(one, &runner.BotTurnSession{ID: boxSession, ContextTokens: 300_000, ContextWindow: 1_000_000})
+	f.collected(one, &hostclient.BotSessionKept{Kept: true})
+	agent := f.column(one, "agent_id")
+	f.exec(`INSERT INTO transcripts(host,agent_id,epoch,synced_at) VALUES($1,$2,'epoch',now())`, host, agent)
+	f.exec(`INSERT INTO transcript_entries(host,agent_id,seq_start,seq_end,item,received_at)
+ VALUES($1,$2,1,1,'{"type":"assistant_message","text":"Plums counted."}',now())`, host, agent)
+	f.clock.Add(highIdle)
+	two := run()
+	_, next := f.starts(two)
+	if next.Container.Resumes() || !strings.Contains(next.Prompt, "Plums counted.") || !strings.Contains(next.Prompt, "FROM transcript_entries") || f.column(two, "replaced_agent_id") != "" {
+		t.Fatal("expected a fresh session with the last turn's work and no host archive")
+	}
+}
+
 // A session that has been large for three hours, over all the turns that went on with it, is left; and one that a turn
 // went on with only counts from there.
 func TestAContainerSessionLargeForHoursIsLeft(t *testing.T) {

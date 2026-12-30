@@ -31,6 +31,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/web"
 	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -402,6 +404,29 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		demo.unavailable.Store(number("unavailable"))
 		demo.lose.Store(number("lose"))
 		return "", nil
+	case "container":
+		var turn, botID string
+		err := db.QueryRow(ctx, `UPDATE bot_turns SET status='running',host='host-1',runtime='container',container_id='box',agent_id='orchard',transcript_seq=-1,started_at=now(),running_at=now()
+ WHERE id=(SELECT id FROM bot_turns WHERE thread_id=$1 AND status='queued' ORDER BY created_at LIMIT 1)
+ RETURNING id::text,bot_id::text`, v("thread")).Scan(&turn, &botID)
+		if err != nil {
+			return "", err
+		}
+		return turn, wake(botID)
+	case "containerSteps":
+		items := []string{webtest.DemoText("user_message", "Check the build."), webtest.DemoTool("Bash", "completed", map[string]any{"type": "shell", "command": "make test", "output": "All checks passed."})}
+		if v("answer") != "" {
+			items = append(items, webtest.DemoText("assistant_message", v("answer")))
+		}
+		s := runner.BotTranscript{AgentID: "orchard", Epoch: "one"}
+		for i, item := range items {
+			s.Entries = append(s.Entries, paseo.TimelineEntry{SeqStart: i + 1, SeqEnd: i + 1, Provider: "claude", Timestamp: time.Now(), Item: json.RawMessage(item)})
+		}
+		err := demo.transcript.Reg.StoreBotTranscript(ctx, demo.h.Account.ID, "host-1", v("turn"), "box", "", s, time.Now())
+		if err == nil && v("answer") != "" {
+			_, err = (&bot.Store{DB: db}).FinishContainer(ctx, demo.h.Account.ID, "host-1", v("turn"), runner.BotTurnFinish{Answer: v("answer")})
+		}
+		return "", err
 	case "start": // the oldest queued turn of a thread starts, with an agent of its own
 		demo.agents++
 		if demo.agents > botsNextAgents {
@@ -788,7 +813,7 @@ func TestBotsNextBrowser(t *testing.T) {
 		"jumps", "archived", "thousand", "workspace", "live",
 		"reconnecting", "owner_main", "quick_replies", "unread", "folds",
 		"copying_desktop", "copying_phone",
-		"waiting_message", "phone", "scrolling", "offline", "work", "ahead",
+		"waiting_message", "phone", "scrolling", "offline", "work", "container_work", "ahead",
 		"questions", "sending", "edit_files", "switching", "creating", "studio", "about",
 		"edit_interrupted", "edit_full", "edit_missing", "draft_retry",
 		"details", "reading", "tabs", "starts", "threads", "reply", "addresses",

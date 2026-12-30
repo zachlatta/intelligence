@@ -350,7 +350,7 @@ func BuildSessionHandoff(prev HandoffSession, entries []HandoffEntry) string {
 	}
 
 	readMore := ""
-	if prev.Runtime != RuntimeContainer && prev.Host != "" && prev.AgentID != "" {
+	if (prev.Runtime != RuntimeContainer || len(entries) > 0) && prev.Host != "" && prev.AgentID != "" {
 		cmd := fmt.Sprintf(
 			`intelligence sql "SELECT seq_start, kind, tool, status, left(text, 400) AS text FROM transcript_entries WHERE host = '%s' AND agent_id = '%s' ORDER BY seq_start DESC LIMIT 40"`,
 			escapeSQLSingle(prev.Host), escapeSQLSingle(prev.AgentID),

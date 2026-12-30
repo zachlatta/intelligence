@@ -176,6 +176,12 @@ asyncio.run(main())`
 func TestBotGateOnDocker(t *testing.T) {
 	t.Parallel()
 	image, fence := requireGateDocker(t)
+	bin, nft := botDockerTools(t, fence)
+	testBotGate(t, image, fence, bin, nft)
+}
+
+func botDockerTools(t *testing.T, fence *netfw.Manager) (string, func(...string) (string, error)) {
+	t.Helper()
 	nft := func(args ...string) (string, error) {
 		out, err := exec.Command(fence.NFT[0], append(slices.Clone(fence.NFT[1:]), args...)...).CombinedOutput()
 		return string(out), err
@@ -196,6 +202,10 @@ func TestBotGateOnDocker(t *testing.T) {
 			t.Fatalf("building the runner: %v: %s", err, out)
 		}
 	}
+	return bin, nft
+}
+
+func testBotGate(t *testing.T, image string, fence *netfw.Manager, bin string, nft func(...string) (string, error)) {
 	pdw := pdwCLI()
 	if pdw == "" {
 		t.Log("no pdw CLI here: a curl stand-in makes its call")

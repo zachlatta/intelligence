@@ -39,13 +39,24 @@ type Entry struct {
 // StoreTranscript stores a batch of an agent's transcript as its host sent it, without the secrets in
 // it (storable). Everything that keeps or reads the entries later works from what is stored.
 func (r *Registry) StoreTranscript(ctx context.Context, b hostclient.TranscriptBatch, at time.Time) error {
+	return r.storeTranscript(ctx, b, at, nil)
+}
+
+func (r *Registry) storeTranscript(ctx context.Context, b hostclient.TranscriptBatch, at time.Time, turn *containerTurn) error {
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
-		var known bool
-		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM recorded_agents WHERE host = $1 AND id = $2)", b.Host, b.AgentID).Scan(&known); err != nil {
-			return err
-		}
-		if !known {
-			return ErrUnknownAgent
+		if turn != nil {
+			if err := turn.record(ctx, tx, b.Host, b.AgentID, at); err != nil {
+				return err
+			}
+		} else {
+			var known bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM recorded_agents WHERE host = $1 AND id = $2)
+				AND NOT EXISTS (SELECT FROM bot_turn_agents WHERE host = $1 AND agent_id = $2 AND agent ? 'container_turn')`, b.Host, b.AgentID).Scan(&known); err != nil {
+				return err
+			}
+			if !known {
+				return ErrUnknownAgent
+			}
 		}
 		if b.Replace {
 			if _, err := tx.Exec(ctx, "DELETE FROM transcripts WHERE host = $1 AND agent_id = $2", b.Host, b.AgentID); err != nil {
@@ -86,8 +97,10 @@ func (r *Registry) StoreTranscript(ctx context.Context, b hostclient.TranscriptB
 				return err
 			}
 		}
-		if err := recordInterruptions(ctx, tx, b.Host, b.AgentID, entries, at); err != nil {
-			return err
+		if turn == nil { // A guest cannot report trouble with a host login.
+			if err := recordInterruptions(ctx, tx, b.Host, b.AgentID, entries, at); err != nil {
+				return err
+			}
 		}
 		_, err := tx.Exec(ctx, notifySQL, TranscriptTopic(b.Host, b.AgentID))
 		return err
@@ -116,7 +129,8 @@ func (r *Registry) TranscriptCursors(ctx context.Context, host string) (map[stri
 		FROM transcripts t
 		LEFT JOIN transcript_entries e ON e.host = t.host AND e.agent_id = t.agent_id
 		LEFT JOIN live_gaps g ON g.agent_id = t.agent_id
-		WHERE t.host = $1
+		WHERE t.host = $1 AND NOT EXISTS (SELECT FROM bot_turn_agents k
+			WHERE k.host = t.host AND k.agent_id = t.agent_id AND k.agent ? 'container_turn')
 		GROUP BY t.agent_id, t.epoch, g.agent_id`, host)
 	if err != nil {
 		return nil, err

@@ -2328,7 +2328,7 @@ func (m *Manager) FinishBotTurn(ctx context.Context, turnID string, finish BotTu
 		return ErrNoRun
 	}
 	post := func() error {
-		return m.api.postBotTurn(ctx, turnID, r.currentRoot(), r.st.Container, "finish", finish, nil)
+		return m.api.postBotTurn(ctx, turnID, checkpointAuth{Root: r.currentRoot()}, r.st.Container, "finish", finish, nil)
 	}
 	refused := func(err error) bool {
 		var ae *APIError

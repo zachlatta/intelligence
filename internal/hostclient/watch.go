@@ -84,6 +84,7 @@ type Watcher struct {
 	FreshAgentsFile string
 	botGateTimeout  time.Duration                    // a gate command's limit; default 30s (tests shorten it)
 	slowBotStart    time.Duration                    // a bot turn's start past this is logged; default 5s (tests shorten it)
+	botTranscripts  sync.Map                         // turn ID -> *botTranscript until the last upload or collection
 	botDirLocks     sync.Map                         // bot folder -> *sync.Mutex (lockBotDir)
 	logf            func(format string, args ...any) // default log.Printf
 

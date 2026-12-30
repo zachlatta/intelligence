@@ -110,7 +110,8 @@ func TestBotGateDockerEvidence(t *testing.T) {
 	f.write("internal/runner/bot_gate.go", "changed")
 	c := f.host(runner, gates)[1]
 	const name = "TestBotGateOnDocker"
-	if err := c.verify(strings.NewReader(event("web", name, "pass", "")), &bytes.Buffer{}); err != nil {
+	other := event("web", "TestBotTranscriptOnDocker", "pass", "")
+	if err := c.verify(strings.NewReader(other+event("web", name, "pass", "")), &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
 	for why, allowed := range map[string]bool{
@@ -119,7 +120,7 @@ func TestBotGateDockerEvidence(t *testing.T) {
 		"this host may not pull the runtime image (INTELLIGENCE_BOT_GATE_IMAGE): docker pull --quiet: denied": true,
 		"no Docker: exit status 1": false,
 	} {
-		in := event("web", name, "output", "    bot_gate_docker_test.go:12: "+why+"\n") + event("web", name, "skip", "")
+		in := other + event("web", name, "output", "    bot_gate_docker_test.go:12: "+why+"\n") + event("web", name, "skip", "")
 		var out bytes.Buffer
 		if err := c.verify(strings.NewReader(in), &out); (err == nil) != allowed || !strings.Contains(out.String(), "SKIP web/"+name) {
 			t.Errorf("skipped with %q: %v, printed %q", why, err, out.String())

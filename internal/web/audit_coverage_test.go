@@ -229,6 +229,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/bot-turns/{id}/goals":                         {Trail: "bot_goal_events"},
 	"POST /api/bot-turns/{id}/done":                          {ExemptReason: "bot turn completion recorded on bot_turns"},
 	"POST /api/bot-turns/{id}/fail":                          {ExemptReason: "bot turn failure recorded on bot_turns"},
+	"POST /api/bot-turns/{id}/transcript":                    {ExemptReason: "turn snapshots are kept in transcript_entries, never copied to the audit log"},
 	"POST /api/bot-turns/{id}/finish":                        {ExemptReason: "container bot turn exit recorded on bot_turns"},
 	"POST /api/bot-turns/{id}/agent-session":                 {Trail: "audit_events"},
 	"POST /api/bot-turns/{id}/runs/{run}/{action}":           {Trail: "agent_approval_token_uses"},

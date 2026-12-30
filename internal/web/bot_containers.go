@@ -30,6 +30,7 @@ func (a *app) botContainerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/bot-turns/{id}/gateway-tokens", a.hostWrite(a.mintBotTurnGatewayToken))
 	mux.HandleFunc("POST /api/v2/bot-turns/{id}/container", a.hostWrite(a.reportBotTurnContainer))
 	mux.HandleFunc("POST /api/bot-turns/{id}/finish", a.hostWrite(a.botTurnBound(a.botTurnFinish)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/transcript", a.hostWrite(a.botTurnTranscript))
 	mux.HandleFunc(botTurnSQLRoute, a.hostRead(a.botTurnBound(a.botTurnSQL)))
 	mux.HandleFunc("POST /api/v2/bot-gates/{id}/credentials", a.hostWrite(a.mintBotGateCredential))
 	mux.HandleFunc("POST /api/bot-gates/{id}/sql", a.hostRead(a.botGateSQL))

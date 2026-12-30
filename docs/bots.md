@@ -1440,8 +1440,9 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
     when to start anew are a warm agent's: `rules_changed`, `rules_untracked`, `model_changed`, `isolated_session`,
     `provider_error_retry`, `prev_turn_failed` (also when the lane's last turn was canceled), `host_moved` (its host is away or may
     not run bots: the turn never waits for it) and Large sessions, above. The host says how many tokens the context has with
-    `finish`. A session whose size is not known is not kept (`context_unknown`), and a large one is left without waiting for a
-    handoff, as a container's agent leaves no transcript to make one of: the new session has the conversation's history.
+    `finish`. A session whose size is not known is not kept (`context_unknown`), and a large one is left when the size rules apply.
+    The next session gets a handoff from the lane's saved work when available. A missing transcript does
+    not delay the switch. Chat turns also have their recent conversation history.
     There are a few of its own, which a turn on a host's Paseo never says: `runtime_changed` (the lane's last session was on a host's own
     Paseo, as after a bot moves to containers), `main_chat_changed` (it was from before the main chat became the owner's alone, or stopped being so), `start_failed` (an earlier start of the same turn may have had the session), `routine_idle` (a routine's was
     idle for an hour, as an agent that Paseo closes), `session_not_kept` and `session_expired`.
@@ -1486,6 +1487,20 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   caller. The account's read-only Postgres role determines which rows it can read, including
   other bots' files and chats in that account. Workflow run sockets refuse SQL, and neither
   socket forwards `/api/sql`.
+- **Its transcript.** The host watches the container's Paseo timeline once a second. The chat shows
+  the steps as they arrive. Tap one to see its details. After the reply they fold into a summary.
+  **Transcript** opens the saved conversation, including tool results. On a resumed session the host
+  reads from the end of the import, using the same boundary as it uses to find the answer.
+  The host posts changed snapshots to `POST /api/bot-turns/{id}/transcript` with the turn's run token.
+  The agent socket does not forward this route. The server checks the assigned host, container and agent,
+  and accepts at most 8,192 entries and 16 MiB. It hides secrets as it does for host transcripts.
+  The agent and workspace appear only in the recorded views, through an archived `bot_turn_agents`
+  row. The host's Paseo has neither.
+  The last upload runs independently of `finish`. If it is still needed, including after a stop or
+  cancellation, the host has up to three seconds at collection. The token is already revoked then.
+  As for a run's final checkpoint, the server checks the host's `X-Intelligence-Collect-Command`
+  against this turn's active removal command instead. If the timeline is unavailable or an upload
+  fails, the last saved copy stays and removal proceeds.
 - **Its PDW.** The container's gateway token (`igt_`) reaches `/pdw/` with full PDW `write` access
   (all PDW tools; PDW's own review gate and auto-approval policies still govern mutations),
   enforced by the broker (`PDWAllows`), and only while the turn is `starting` or `running` and the
@@ -1537,8 +1552,7 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
 - **Canceled.** A container turn canceled (or whose bot is archived) after a host took it has its
   container, and so its agent, removed: once its start command has finished, so the removal never
   overtakes the container's creation, the engine queues `bot_workspace_collect` with `container`
-  and `discard`, which removes the container without reading it; nothing the agent left in
-  `/work/bot` is synced back. Its credential was revoked when it was canceled.
+  and `discard`. The host can still save the timeline. It skips the files in `/work/bot`. Its credential was revoked when it was canceled.
 
 **Archive and Unarchive** (`bot_archives`; `internal/bot/archive.go`). Archiving a bot cancels its
 turns and goals, ends its routines (`status_reason` `bot deleted`) and its agent session, and keeps

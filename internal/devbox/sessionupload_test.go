@@ -408,6 +408,22 @@ func TestLastUploadKeepsTheHardEnd(t *testing.T) {
 func TestWhichBoxesUploadLast(t *testing.T) {
 	t.Parallel()
 	hard := t0.Add(2 * time.Hour)
+	t.Run("only a container transcript", func(t *testing.T) {
+		t.Parallel()
+		b := newUploadBox(t, devbox.ProvisionOpts{HardLifetime: 2 * time.Hour})
+		b.exec(`DELETE FROM agents WHERE host = $1`, uploadHost)
+		b.exec(`INSERT INTO bot_turn_agents (host, agent_id, workspace_id, agent, workspace, captured_at, archived)
+			VALUES ($1, 'guest', 'box', '{"container_turn":"turn"}', '{}', $2, true)`, uploadHost, t0)
+		b.tick(t0.Add(time.Minute))
+		if b.text(`SELECT ran_agent_at FROM devbox_instances WHERE id = $1`, b.id) != "" {
+			t.Fatal("a container counted as a host agent")
+		}
+		b.tick(hard.Add(-20 * time.Minute))
+		// Every ready box is asked for a final upload, even if it may be empty.
+		if b.uploads() != "1" || b.text(`SELECT ran_agent_at FROM devbox_instances WHERE id = $1`, b.id) != "" {
+			t.Fatal("teardown should still accept an empty host session directory")
+		}
+	})
 	t.Run("no key", func(t *testing.T) {
 		t.Parallel()
 		b := newUploadBox(t, devbox.ProvisionOpts{HardLifetime: 2 * time.Hour})

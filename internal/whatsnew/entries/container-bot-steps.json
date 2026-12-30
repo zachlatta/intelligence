@@ -1,0 +1,8 @@
+{
+  "id": "container-bot-steps",
+  "released": "2026-12-30",
+  "title": "Follow a container bot’s work in chat",
+  "summary": "In Bots, you can now tap a step to see what a bot running in a container did. When it replies, open the summary to revisit its steps or choose Transcript for the full turn.",
+  "media": "container-bot-steps.png",
+  "mediaAlt": "A test command and its output open above a bot’s reply in chat."
+}

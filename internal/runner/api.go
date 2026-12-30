@@ -23,12 +23,12 @@ import (
 const runTokenHeader = "X-Intelligence-Run-Token"
 
 // CollectCommandHeader carries, in place of a run credential, the id of the run_container_remove
-// command the host is running for a run that has ended (its credentials revoked the moment it
-// ended): the server takes it, from that host, for one thing only, the removal's last checkpoint
-// (README, Run containers (V2), Remove).
+// (a run) or bot_workspace_collect (a bot's turn) command the host is running for one that has ended
+// (its credentials revoked the moment it ended): the server takes it, from that host, for one thing
+// only, the removal's last checkpoint or the turn's last transcript (README, Run containers (V2), Remove).
 const CollectCommandHeader = "X-Intelligence-Collect-Command"
 
-// checkpointAuth is how the host records a checkpoint: with the container's run credential, or,
+// checkpointAuth is how the host records a checkpoint or bot transcript: with the container's run credential, or,
 // once the run has ended, with its removal command's id (Collect).
 type checkpointAuth struct {
 	Root    string
@@ -321,11 +321,14 @@ func (a api) latestCheckpoint(ctx context.Context, runID, root, container string
 const ContainerHeader = "X-Intelligence-Container"
 
 // postBotTurn posts in to the bot turn's /api/bot-turns/{id}/<action> with the turn's run
-// credential and its container.
-func (a api) postBotTurn(ctx context.Context, turnID, root, container, action string, in, out any) error {
+// credential or collection command and its container.
+func (a api) postBotTurn(ctx context.Context, turnID string, auth checkpointAuth, container, action string, in, out any) error {
 	b, err := json.Marshal(in)
 	if err != nil {
 		return err
+	}
+	if action == "transcript" && len(b) > MaxBotTranscriptBytes {
+		return errors.New("bot transcript too large")
 	}
 	key, err := a.key()
 	if err != nil || strings.TrimSpace(key) == "" {
@@ -337,7 +340,7 @@ func (a api) postBotTurn(ctx context.Context, turnID, root, container, action st
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
-	req.Header.Set(runTokenHeader, root)
+	req.Header.Set(auth.header())
 	req.Header.Set(ContainerHeader, container)
 	resp, err := a.client.Do(req)
 	if err != nil {
