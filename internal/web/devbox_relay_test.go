@@ -493,6 +493,10 @@ func TestWhoMaySendAndCollectSessions(t *testing.T) {
 	}
 	refused("no key", 401, good, "", body)
 	refused("a permanent host's key", 403, good, relayHome, body)
+	if n := r.str(`SELECT count(*) FROM audit_events WHERE actor_kind = 'host_key' AND actor_id = $1
+		AND action = 'request.refused' AND object_id = 'PUT /api/devbox-sessions'`, relayHome); n != "1" {
+		t.Errorf("the refused upload has %s audit records, want one", n)
+	}
 	for _, name := range []string{"../s.jsonl", "/etc/s.jsonl", "app/../../s.jsonl", "app/s.txt", "app//s.jsonl", ""} {
 		refused("the name "+name, 400, sessionBytes(name, body), relayBox, body)
 	}
@@ -538,6 +542,10 @@ func TestWhoMaySendAndCollectSessions(t *testing.T) {
 		if code, msg := r.do(http.MethodGet, "/api/devbox-sessions/"+id, host, nil, nil); code != 403 || strings.Contains(msg, "words") {
 			t.Errorf("%s reads the copy: %d %s", host, code, msg)
 		}
+		if n := r.str(`SELECT count(*) FROM audit_events WHERE actor_kind = 'host_key' AND actor_id = $1
+			AND action = 'request.refused' AND object_id = $2`, host, "GET /api/devbox-sessions/"+id); n != "1" {
+			t.Errorf("the refused download by %s has %s audit records, want one", host, n)
+		}
 		if code, _ := r.do(http.MethodPost, "/api/devbox-sessions/"+id+"/collected", host, have, nil); code != 403 {
 			t.Errorf("%s confirms the copy: %d", host, code)
 		}
@@ -559,6 +567,20 @@ func TestWhoMaySendAndCollectSessions(t *testing.T) {
 		if code, _ := r.do(http.MethodPost, "/api/devbox-sessions/offer", relayBox, []byte(`{"files":[]}`), nil); code != 403 {
 			t.Errorf("a box that is %s may offer: %d", state, code)
 		}
+	}
+}
+
+func TestSessionRelayRefusesCrossSiteWrites(t *testing.T) {
+	t.Parallel()
+	r := newRelayRig(t)
+	r.collect(0)
+	body := []byte("words\n")
+	headers := map[string]string{"Sec-Fetch-Site": "cross-site", hostclient.SessionFileHeader: sessionBytes("app/s.jsonl", body).Header()}
+	if code, _ := r.do(http.MethodPut, "/api/devbox-sessions", relayBox, body, headers); code != 403 {
+		t.Errorf("cross-site upload returned %d, want 403", code)
+	}
+	if code, _ := r.do(http.MethodPost, "/api/devbox-sessions/offer", relayBox, []byte(`{"files":[]}`), headers); code != 403 {
+		t.Errorf("cross-site offer returned %d, want 403", code)
 	}
 }
 

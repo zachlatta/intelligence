@@ -120,7 +120,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/workflow-runs/{id}/resume":                  {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/schedule/end":            {Trail: "workflow_run_events", ExemptReason: "a schedule a run ends is on that run's events; each request, refused ones too, is on workflow_schedule_end_requests"},
 	"PUT /api/workflow-runs/{id}/handover":                 {ExemptReason: "only the burst devbox a run is on stores its work, and only for a save command the server queued; run_handovers keeps the host, commit, size and times"},
-	"POST /api/devbox-sessions/offer":                      {ExemptReason: "changes nothing: says which session files the server lacks"},
+	"POST /api/devbox-sessions/offer":                      {ExemptReason: "a burst devbox reports its session files as often as every two seconds; burst_session_lists keeps its latest list and when it looked"},
 	"PUT /api/devbox-sessions":                             {ExemptReason: "only an active burst devbox sends its own session files, every few minutes; burst_session_copies keeps the box, size and times"},
 	"POST /api/devbox-sessions/collect":                    {ExemptReason: "a permanent host asks every few seconds; burst_session_collectors and burst_session_homes keep which and since when"},
 	"POST /api/devbox-sessions/{id}/collected":             {ExemptReason: "burst_session_copies keeps which host has each file and since when"},

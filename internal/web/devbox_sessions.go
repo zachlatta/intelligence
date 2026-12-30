@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -40,25 +41,20 @@ func relayResult(w http.ResponseWriter, v any, err error) {
 
 // relayJSON is a relay route that takes JSON of at most limit bytes into a T; off is its answer without a relay.
 func relayJSON[T any](a *app, limit int64, off any, do func(r *http.Request, account int64, host string, in T) (any, error)) http.HandlerFunc {
-	return a.recordRefused(func(w http.ResponseWriter, r *http.Request) {
-		if !requireJSON(w, r) {
-			return
+	return a.hostWrite(func(acct accounts.Account, host string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var in T
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(&in); err != nil {
+				workflowMessage(w, http.StatusBadRequest, "the request could not be read")
+				return
+			}
+			if a.sessions == nil {
+				writeJSON(w, off)
+				return
+			}
+			v, err := do(r, acct.ID, host, in)
+			relayResult(w, v, err)
 		}
-		acct, host, ok := a.hostCaller(w, r)
-		if !ok {
-			return
-		}
-		var in T
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(&in); err != nil {
-			workflowMessage(w, http.StatusBadRequest, "the request could not be read")
-			return
-		}
-		if a.sessions == nil {
-			writeJSON(w, off)
-			return
-		}
-		v, err := do(r, acct.ID, host, in)
-		relayResult(w, v, err)
 	})
 }
 
@@ -97,6 +93,10 @@ func (a *app) sessionCollected() http.HandlerFunc {
 // storeSession is PUT /api/devbox-sessions, from a devbox, with a session file as its body and what it is
 // in X-Session-File (hostclient.SessionFile.Header).
 func (a *app) storeSession(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
 	acct, host, ok := a.hostCaller(w, r)
 	if !ok {
 		return
