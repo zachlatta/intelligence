@@ -65,7 +65,6 @@ func pickContainerHost(ctx context.Context, tx pgx.Tx, account int64, pinned, pr
 	return host, err
 }
 
-// newestImage is the newest published runtime image.
 func newestImage(ctx context.Context, tx pgx.Tx) (string, error) {
 	var image string
 	err := tx.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&image)

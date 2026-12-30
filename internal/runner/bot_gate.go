@@ -81,7 +81,7 @@ func (d Docker) EnsureImage(ctx context.Context, image string) error {
 	return err
 }
 
-// BotGate is one gate to run.
+// BotGate comes from the server that asked for it. The host adds no access of its own to it.
 type BotGate struct {
 	ID      string // its bot_gate_run command's
 	BotID   string
