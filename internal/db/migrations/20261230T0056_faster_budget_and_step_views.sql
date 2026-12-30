@@ -34,19 +34,20 @@ WHERE d.kind = 'gateway';
 
 -- It grouped by the run's whole workflow definition, which Postgres unpacked and compared for every
 -- visit of every run. It now adds up each run's own visits, and reads the definition for the titles.
+-- run_id is workflow_runs' own, so that a filter or join on it leaves runs out before their visits are read.
 CREATE OR REPLACE VIEW workflow_run_step_times WITH (security_invoker = true) AS
-SELECT t.run_id, t.account_id, t.step,
+SELECT r.id AS run_id, t.account_id, t.step,
     coalesce(v.definition -> 'steps' -> t.step ->> 'id', '') AS step_id,
     coalesce(v.definition -> 'steps' -> t.step ->> 'title', '') AS title,
     t.visits, t.time_spent, t.current
 FROM workflow_runs r
 JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
 CROSS JOIN LATERAL (
-    SELECT s.run_id, s.account_id, s.step,
+    SELECT s.account_id, s.step,
         count(*)::integer AS visits,
         sum(coalesce(s.ended_at, now()) - s.started_at) AS time_spent,
         bool_or(s.ended_at IS NULL) AS current
     FROM workflow_run_step_visits s
     WHERE s.run_id = r.id
-    GROUP BY s.run_id, s.account_id, s.step
+    GROUP BY s.account_id, s.step
 ) t;

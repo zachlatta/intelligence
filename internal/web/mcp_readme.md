@@ -22,6 +22,8 @@ and `structuredContent`. Default limit 1000, maximum 10000; default timeout 5 se
 request limit 1 MiB plus 64 KiB, so a full run brief fits. Use explicit columns, filters,
 ordering and LIMIT. A timeout means
 narrow the query. When truncated, continue with a stable key cursor, not an unbounded retry.
+An error for a wrong column lists the columns of the relations the query reads (at most four), and
+one for a wrong table the names most like it: correct the query from it.
 
 ## Where to look
 

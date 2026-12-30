@@ -826,7 +826,8 @@ the owner sees the request. A released revision never enters the advice queue.
 
 The guide returns Markdown text. The three SQL tools return `columns`, `rows`, `rowCount`, `truncated`, as both JSON text and
 MCP `structuredContent`. The default is 1000 rows, maximum 10000, with the SQL timeout (5 seconds
-by default) and a request limit of 1 MiB plus 64 KiB. SQL failures return tool `isError: true`; protocol and
+by default) and a request limit of 1 MiB plus 64 KiB. SQL failures return tool `isError: true`, with the
+columns or table names there are when the query named a wrong one; protocol and
 argument errors return JSON-RPC errors. Call `readme` first, then `schema_overview` to find
 relations and `describe_table` for exact columns before SQL. The embedded
 [SQL guide](../internal/web/mcp_readme.md) includes tested examples to list runs, read one run

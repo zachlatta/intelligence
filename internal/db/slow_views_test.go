@@ -104,7 +104,12 @@ func TestStepTimesAreCheapForSomeRuns(t *testing.T) {
 			t.Errorf("it groups by the whole definition: %s", l)
 		}
 	}
-	if !strings.Contains(plan, "Index Scan using workflow_run_events_run") {
+	// The view's own workflow_runs is the caller's, so the runs not asked for are left out before
+	// their moves are read.
+	if !strings.Contains(plan, "Index Cond: (workflow_run_events.run_id = r.id)") || strings.Count(plan, " on public.workflow_runs ") != 1 {
 		t.Errorf("it reads the moves of every run:\n%s", plan)
+	}
+	if plan := planText(t, ann, "SELECT * FROM workflow_run_step_times WHERE run_id = '"+run+"'"); !strings.Contains(plan, "(r.id = '"+run+"'::uuid)") || strings.Contains(plan, "One-Time Filter") {
+		t.Errorf("it goes through every run for one:\n%s", plan)
 	}
 }
