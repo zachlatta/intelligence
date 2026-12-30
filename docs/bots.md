@@ -2362,6 +2362,11 @@ own turn, also when another bot carries it. Each way to do so is a file of its o
 any bot, changes nothing and answers `"already": true`, also when two bots make it one after the other. A different one is
 refused with a 409 that says what the request is now. Two at the very same moment: one wins, and the other is told to try again.
 
+- `intelligence bot request link --id <n> --answer <message number>` closes one that has an answer: `ended_by_id` and
+  `ended_at` are that message's. It must be of the same account, a bot's own words and no `--ack`, later than the request by
+  number and by time, and stand in a bot's main chat or in a thread the owner has written in. `--why` is optional: without it
+  the reason names the message.
+
 No notice, wake or drop card follows, then or later. News from before a request was opened again does not touch, name or move
 it: the end of a run (told to its bot as that of a run nobody asked for), the answer of a turn that had ended, a failure not yet
 told, or a promise, which closes as `replaced`. Its parts have no line in the chat and no notice (*Steps of a request*, above),
