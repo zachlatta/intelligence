@@ -717,7 +717,7 @@ function init(): void {
     });
   }
 
-  if (["approve", "reject", "undo", "keep-model", "delete"].includes(decided)) {
+  if (["approve", "reject", "undo", "keep-model", "approve-host", "keep-host", "delete"].includes(decided)) {
     postToParent(decidedMessage(decided));
   } else if (errEl?.textContent?.trim()) {
     postToParent(failedMessage());

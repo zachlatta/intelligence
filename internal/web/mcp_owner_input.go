@@ -47,11 +47,14 @@ ORDER BY t.created_at DESC, t.id DESC LIMIT 50`
 
 const ownerInputPlaceholder = "{{owner_input}}"
 
+const ownerInputRequestsSQL = `SELECT 'show_' || kind AS tool, id, title, source, asked_at, link
+FROM pending_review_requests ORDER BY asked_at DESC`
+
 // ownerInputGuide is the "What needs owner input" guide, with links on the deployment at origin
 // (requestOrigin), so agents never guess the hostname.
 func ownerInputGuide(origin string) string {
 	return "## What needs owner input\n\n" +
-		"To answer \"what needs my input\", run the four queries with `query` and link each row. A proposal\n" +
+		"To answer \"what needs my input\", run the queries below with `query` and link each row. A proposal\n" +
 		"needs review while `workflow_proposal_status.effective_status = 'pending'` (not expired or\n" +
 		"stale) and it has no row in `workflow_proposal_bot_waits`. A run needs a reply or sign-off while\n" +
 		"`workflow_runs.status = 'waiting'` (an ask) or `status = 'parked_signoff'` (a V2 run parked for its sign-off);\n" +
@@ -62,10 +65,12 @@ func ownerInputGuide(origin string) string {
 		"```sql\n" + ownerInputProposalsSQL + "\n```\n\n" +
 		"Runs waiting on the owner (asks and sign-offs, parked ones included), newest first, with the current step's title:\n\n" +
 		"```sql\n" + ownerInputRunsSQL + "\n```\n\n" +
+		"For rentals, standing inputs and run access to a secret or PDW, call the listed read tool with the request id. Leave each decision to the owner.\n\n" +
+		"```sql\n" + ownerInputRequestsSQL + "\n```\n\n" +
 		"Workflow schedules an agent made or changed, which fire nothing until the owner approves them\n" +
 		"(`pending_approval`, or staged `paused` with `approved_at IS NULL`), and approved ones that keep firing\n" +
-		"while an agent's change of only their model (`pending_model`) or only their host (`pending_host`, with\n" +
-		"why; decided only at `" + origin + "/schedules#machine-changes`) waits:\n\n" +
+		"while changes wait for approval (`pending_model` and `pending_host`, with\n" +
+		"why). Review each separately in `show_schedule` or at `" + origin + "/schedules#machine-changes`:\n\n" +
 		"```sql\n" + ownerInputSchedulesSQL + "\n```\n\n" +
 		"Agents' requests for an approval token, which work only once the owner approves them\n" +
 		"(`agent_approval_token_status.effective_status = 'pending'`; `requested_ttl_seconds` counts from approval):\n\n" +

@@ -1915,7 +1915,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   `Mascot.lookOf` in the Android app say the same (`TestCharactersAreTheSameEverywhere`). `bots.emoji` (at most 16
   characters) stays for what draws no character, as an older Android app.
 - **Needs you**, at the top of `/bots`: a row for each thing that waits on the owner, newest first, or
-  the line "Nothing needs you". The list and menu count read `needs_you` and the schedules
+  the line "Nothing needs you". The list and menu count read `needs_you`, `pending_review_requests` and schedules
   waiting for approval in `workflow_schedules`.
   The view shares run waits with the alerts and the Workflows page through `workflow_run_waits`.
   Postgres plans it again on each new connection, and the time that takes grows with its plan.
@@ -1950,7 +1950,10 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | `decision` | the decision open in a bot's main chat (`owner_main`), a goal's too, which then has no row of its own; "2 more wait" counts those behind it (`more_waiting`) | **Answer**: the main chat, the box answering that post; or **Dismiss** |
   | `proposal` | a pending run or change outside its bot review period | **Approve** or **Not now** in the panel |
   | `permission` | a request for an agent approval token | Narrow the request, approve it or turn it down |
-  | `schedule` | a new schedule, an edit or a proposed model | **Approve**, **Keep current** for a model change or **Delete** for a first approval |
+  | `schedule` | a new schedule, an edit or a proposed model or host | Approve or delete a first request. Approve or keep the current model and host independently. |
+  | `devbox` | a rental quote | Approve at the shown or lower limits, or deny |
+  | `standing_input` | instructions for future runs | Approve or withdraw |
+  | `run_access` | a run asking for a stored secret or PDW | Approve or deny |
   | `run` | a run waiting for an answer or sign-off | **Answer** for a question, with one of its choices or in words. Tap **Approve** or **Reply without approving** for a sign-off using your signed-in session. Open the run for other secret requests. |
   | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too, a later message withdrawn with **Never mind** does not) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
   | `topic` | a topic of Channels that waits on the owner (`waiting_owner`), since a bot wrote `@owner` there, or its bots used up their turns and no primary bot can be told. The row has the question itself, whole, with the name of the bot that asked, whatever was said since; two questions are both in it | **Open**: the topic, where the owner's message or **Resolve** settles it. The bot that asked can withdraw it, and a bot can settle it with the owner's own later message |

@@ -664,6 +664,9 @@ func TestQuestionAtASignoffStepIsNotApproved(t *testing.T) {
 	if ev := signoffEvents(t, s.Handler, run); ev != "ask,reply" {
 		t.Errorf("events = %s", ev)
 	}
+	if code, totals := sqlPost(t, s.Handler, q(countsSQL)); code != http.StatusOK || len(totals.Rows) != 0 {
+		t.Error("an answer to an earlier question counted as a sign-off decision")
+	}
 }
 
 // Of answers sent at the same moment, from open cards and from Needs you, the run gets one.

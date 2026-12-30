@@ -215,10 +215,13 @@ func (e *Engine) CreateStandingInput(ctx context.Context, account int64, req Sta
 
 // ApproveStandingInput approves a pending, unexpired, unwithdrawn standing input for account.
 func (e *Engine) ApproveStandingInput(ctx context.Context, account int64, id, approvedBy string) (StandingInput, error) {
+	return e.ApproveShownStandingInput(ctx, account, id, approvedBy, "")
+}
+
+func (e *Engine) ApproveShownStandingInput(ctx context.Context, account int64, id, approvedBy, version string) (StandingInput, error) {
 	if !uuidRe.MatchString(id) {
 		return StandingInput{}, ErrNotFound
 	}
-	now := e.Now().UTC()
 	var out StandingInput
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var approved bool
@@ -226,7 +229,7 @@ func (e *Engine) ApproveStandingInput(ctx context.Context, account int64, id, ap
 		var withdrawnAt *time.Time
 		var wfID *string
 		err := tx.QueryRow(ctx, `SELECT text, workflow_id::text, repo, scope, created_at, expires_at, created_by, approved, withdrawn_at
-			FROM workflow_standing_inputs WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account).Scan(
+			FROM workflow_standing_inputs WHERE id=$1 AND account_id=$2 AND ($3='' OR xmin::text=$3) FOR UPDATE`, id, account, version).Scan(
 			&out.Text, &wfID, &out.Repo, &out.Scope, &out.CreatedAt, &expiresAt, &out.CreatedBy, &approved, &withdrawnAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -237,6 +240,7 @@ func (e *Engine) ApproveStandingInput(ctx context.Context, account int64, id, ap
 		if withdrawnAt != nil {
 			return conflict("standing input has already been withdrawn")
 		}
+		now := e.Now().UTC()
 		if !expiresAt.After(now) {
 			return conflict("standing input has expired")
 		}
@@ -270,6 +274,10 @@ func (e *Engine) ApproveStandingInput(ctx context.Context, account int64, id, ap
 // WithdrawStandingInput marks a standing input withdrawn so it stops applying to future runs.
 // Nothing is deleted.
 func (e *Engine) WithdrawStandingInput(ctx context.Context, account int64, id, withdrawnBy, reason string) error {
+	return e.WithdrawShownStandingInput(ctx, account, id, withdrawnBy, reason, "")
+}
+
+func (e *Engine) WithdrawShownStandingInput(ctx context.Context, account int64, id, withdrawnBy, reason, version string) error {
 	if !uuidRe.MatchString(id) {
 		return ErrNotFound
 	}
@@ -277,10 +285,11 @@ func (e *Engine) WithdrawStandingInput(ctx context.Context, account int64, id, w
 	if len(reason) > maxStandingReasonLen {
 		return bad("reason must be at most %d characters", maxStandingReasonLen)
 	}
-	now := e.Now().UTC()
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var withdrawnAt *time.Time
-		err := tx.QueryRow(ctx, `SELECT withdrawn_at FROM workflow_standing_inputs WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account).Scan(&withdrawnAt)
+		var approved bool
+		var expires time.Time
+		err := tx.QueryRow(ctx, `SELECT withdrawn_at,approved,expires_at FROM workflow_standing_inputs WHERE id=$1 AND account_id=$2 AND ($3='' OR xmin::text=$3) FOR UPDATE`, id, account, version).Scan(&withdrawnAt, &approved, &expires)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -290,14 +299,19 @@ func (e *Engine) WithdrawStandingInput(ctx context.Context, account int64, id, w
 		if withdrawnAt != nil {
 			return conflict("standing input is already withdrawn")
 		}
+		now := e.Now().UTC()
+		waiting := !approved && now.Before(expires)
+		if version != "" && !waiting {
+			return conflict("standing input is no longer waiting")
+		}
 		if _, err = tx.Exec(ctx, `UPDATE workflow_standing_inputs SET withdrawn_at=$3, withdrawn_by=$4, withdraw_reason=$5 WHERE id=$1 AND account_id=$2`,
 			id, account, now, withdrawnBy, reason); err != nil {
 			return err
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
-			CreatedAt:  now,
-			AccountID:  audit.AccountID(account),
-			Action:     "standing_input.withdraw",
+			CreatedAt: now,
+			AccountID: audit.AccountID(account),
+			Action:    "standing_input.withdraw", Summary: map[string]any{"waiting": waiting},
 			ObjectType: "workflow_standing_input",
 			ObjectID:   id,
 		})

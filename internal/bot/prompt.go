@@ -279,8 +279,9 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 ## intelligence bot
 
 - ` + "`intelligence bot reply --text <text>|@<file>|-`" + `: post to the thread (or your final answer is); pass --turn <id> if asked
-- Inline reviews: for an approval in chat, call its MCP review tool (or via ` + "`pdw call`" + `): ` + "`intelligence__show_proposal`" + `, ` + "`intelligence__show_agent_token`" + `, ` + "`intelligence__show_schedule`" + `,
-  ` + "`intelligence__show_signoff`" + `, ` + "`propose_mutation`" + ` or any with an MCP App (` + "`_meta.ui.resourceUri`" + `)
+- For cards via MCP or ` + "`pdw call`" + `, prefix ` + "`show_proposal`, `show_agent_token`, `show_schedule`, `show_devbox`" + `,
+  ` + "`show_run_access`, `show_standing_input` and `show_signoff`" + ` with ` + "`intelligence__`" + `. ` + "`propose_mutation`" + ` and any MCP App tool
+  (` + "`_meta.ui.resourceUri`" + `) also show cards.
 - ` + "`intelligence bot quiet [--summary <text>]`" + `: a routine found nothing new: post nothing`)
 	if bt.AllowEmergencyNotices {
 		b.WriteString("\n- `intelligence bot notify --reason decision|asked|urgent --title <t> [--body <b>] [--urgency low|normal|urgent|emergency]`: tell the owner on their phone, at most one ordinary, one urgent, and one emergency notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when needed" + kindRule + ". Use `--urgency emergency` (sounds even at night) ONLY for real emergencies: a guest cannot get in; heat failing with guests or a pet inside, or pipes about to freeze; fire, flood, a break-in or someone in danger. Never for a failed bot, a login or a deploy")

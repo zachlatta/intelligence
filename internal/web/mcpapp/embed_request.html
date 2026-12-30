@@ -6,6 +6,26 @@
 {{else}}
 {{template "framed-elsewhere" .}}
 <section class="substance">
+{{with .Standing}}
+  <div class="substance-head"><strong class="substance-wf">Standing input</strong></div>
+  <dl class="facts">
+    <dt>Asked by</dt><dd>{{.CreatedBy}}</dd>
+    <dt>Scope</dt><dd>{{if .WorkflowID}}Workflow {{.WorkflowID}}{{else}}All workflows{{end}} · {{if .Repo}}{{.Repo}}{{else}}All repositories{{end}}</dd>
+  </dl>
+  <pre class="substance-pre">{{.Text}}</pre>
+{{end}}
+{{with .Access}}
+  <div class="substance-head"><strong class="substance-wf">{{$.Permission}}</strong></div>
+  <dl class="facts">
+    <dt>Run</dt><dd>{{.Title}} · {{.RunID}}</dd>
+    <dt>Asked by</dt><dd>{{.Source}} · workflow {{.WorkflowID}}</dd>
+    <dt>Duration</dt><dd>{{if eq .Scope "per_use"}}one use before this run ends{{else}}until this run ends{{end}}</dd>
+    <dt>Possible delivery</dt><dd>{{$.Delivery}}{{if $.InContainer}} · The run may receive the value in its container.{{end}}</dd>
+    {{if .RequestedDelivery}}<dt>Requested</dt><dd>{{.RequestedDelivery}}</dd>{{end}}
+    {{if .Why}}<dt>Reason</dt><dd>{{.Why}}</dd>{{end}}
+    {{if .Cost}}<dt>Estimate</dt><dd>{{.Cost}}</dd>{{end}}
+  </dl>
+{{end}}
 {{with .Rental}}
   <div class="substance-head"><strong class="substance-wf">{{.Provider}} · {{.Spec.ProductID}} · {{.Spec.Location}}</strong>
     <span class="substance-meta">${{.HourlyUSD}} per hour</span></div>

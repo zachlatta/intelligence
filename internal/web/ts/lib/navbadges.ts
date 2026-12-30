@@ -4,7 +4,7 @@
 
 export const PROPOSALS_QUERY = "SELECT count(*) FROM needs_you WHERE kind = 'proposal'";
 export const BOTS_UNREAD_QUERY = "SELECT count(*) FROM bot_status WHERE deleted_at IS NULL AND unread_count > 0";
-export const NEEDS_YOU_QUERY = "SELECT (SELECT count(*) FROM needs_you WHERE NOT older) + (SELECT count(*) FROM workflow_schedules WHERE (status='pending_approval' OR status='paused' AND approved_at IS NULL OR pending_model IS NOT NULL) AND updated_at >= now()-interval '7 days')";
+export const NEEDS_YOU_QUERY = "SELECT (SELECT count(*) FROM needs_you WHERE NOT older) + (SELECT count(*) FROM workflow_schedules WHERE (status='pending_approval' OR status='paused' AND approved_at IS NULL OR pending_model IS NOT NULL OR pending_host IS NOT NULL) AND updated_at >= now()-interval '7 days') + (SELECT count(*) FROM pending_review_requests WHERE asked_at >= now()-interval '7 days')";
 
 /** A count whose connection was lost is asked for again after each of these (ms): a phone that changes networks drops it. */
 const AGAIN_MS = [500, 1000, 2000];

@@ -1,8 +1,8 @@
 {
   "id": "review-rental",
   "released": "2026-12-30",
-  "title": "Review a dev box rental in chat",
-  "summary": "In Bots or a chat that supports MCP Apps, ask to see a pending rental. Check the machine, work and hourly price. You can lower the spending cap or time limits before approving, or deny the rental.",
+  "title": "Review rentals and other requests in chat",
+  "summary": "In Bots or a chat that supports MCP Apps, ask to see a pending rental. Check the machine, work and hourly price. You can lower the spending cap or time limits before approving, or deny the rental. You can also review standing inputs, run access to a secret or PDW, and changes to a schedule’s host.",
   "media": "review-rental.png",
-  "mediaAlt": "A rental review shows the machine and price, three editable limits, and Approve and Deny buttons."
+  "mediaAlt": "A rental review shows the machine and price, three editable limits, and a notice about automatic retries for up to three hours above Approve and Deny."
 }

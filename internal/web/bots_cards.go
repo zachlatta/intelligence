@@ -422,9 +422,12 @@ func (a *app) hydrateReviewTarget(r *http.Request, accountID int64, targetKind, 
 		b, _ := json.Marshal(res)
 		return b, true, nil
 	case "schedule":
-		res, err := a.mcpShowSchedule(r, accountID, targetID)
+		res, address, err := a.mcpShowSchedule(r, accountID, targetID)
 		if err != nil {
 			return nil, false, lookupFailure(err)
+		}
+		if address != "" {
+			res["embedURL"] = address
 		}
 		b, _ := json.Marshal(res)
 		return b, true, nil
@@ -571,6 +574,9 @@ func (a *app) withReviewCards(r *http.Request, v viewer, next needsYou) (needsYo
 		var kind string
 		var raw map[string]any
 		switch n.Kind {
+		case "devbox", "standing_input", "run_access":
+			kind = n.Kind
+			raw = map[string]any{"id": n.ID, "requestKind": n.Kind}
 		case "proposal":
 			kind = "proposal"
 			raw = map[string]any{"id": n.ID, "approvalURL": a.proposalURL(r, n.ID)}

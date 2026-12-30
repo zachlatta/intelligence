@@ -190,7 +190,7 @@ func panelFields(r *http.Request) bool {
 		if strings.HasSuffix(r.URL.Path, "/approve") {
 			fields += " idle lifetime cap"
 		}
-	case strings.HasPrefix(r.URL.Path, "/embed/form/workflow-schedules/"):
+	case strings.HasPrefix(r.URL.Path, "/embed/form/standing_input/"), strings.HasPrefix(r.URL.Path, "/embed/form/run_access/"), strings.HasPrefix(r.URL.Path, "/embed/form/workflow-schedules/"):
 		fields = "version"
 	default:
 		return false

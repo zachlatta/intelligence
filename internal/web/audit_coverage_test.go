@@ -264,6 +264,8 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/bot-gates/{id}/sql":                 {ExemptReason: "runs SQL under the account's read-only Postgres role"},
 
 	// --- Devboxes, spending limits, and images ---
+	"POST /embed/form/standing_input/{id}/{action}":             {Trail: "audit_events"},
+	"POST /embed/form/run_access/{id}/{action}":                 {Trail: "audit_events"},
 	"POST /embed/form/devbox/{id}/{action}":                     {Trail: "audit_events"},
 	"POST /api/devbox/proposals":                                {ExemptReason: "creates a pending devbox quote/proposal in devbox_proposals; approve/deny are audited"},
 	"POST /api/devbox/proposals/{id}/approve":                   {Trail: "audit_events"},
@@ -396,8 +398,16 @@ var routeStringConsts = map[string]string{
 // changing route with no entry, an entry for no route, and any registration whose pattern cannot be
 // read from the source, since that one could be a changing route nobody accounted for.
 func checkChangingRoutesAudited(files map[string]string, policy map[string]auditRouteSpec) []string {
-	var discovered []discoveredRoute
+	discovered, errs := changingRegistrations(files)
 	seen := map[string]bool{}
+	for _, r := range discovered {
+		seen[r.pattern] = true
+	}
+	return append(errs, coverageErrors(discovered, policy, seen)...)
+}
+
+func changingRegistrations(files map[string]string) ([]discoveredRoute, []string) {
+	var discovered []discoveredRoute
 	var errs []string
 
 	fset := token.NewFileSet()
@@ -430,13 +440,17 @@ func checkChangingRoutesAudited(files map[string]string, policy map[string]audit
 		walkRouteRegistrations(fset, filename, file, known, func(r discoveredRoute) {
 			if isChangingRoutePattern(r.pattern) {
 				discovered = append(discovered, r)
-				seen[r.pattern] = true
 			}
 		}, func(at token.Pos) {
 			errs = append(errs, fmt.Sprintf("%s registers a route this test cannot read: write its pattern as a literal, a constant of this package or a loop over literals (or add its constant to routeStringConsts)", fset.Position(at)))
 		})
 	}
 
+	return discovered, errs
+}
+
+func coverageErrors(discovered []discoveredRoute, policy map[string]auditRouteSpec, seen map[string]bool) []string {
+	var errs []string
 	for _, r := range discovered {
 		spec, ok := policy[r.pattern]
 		if !ok {
@@ -576,6 +590,13 @@ func evalRoutePattern(e ast.Expr, known map[string][]string) []string {
 
 func TestEveryChangingRouteIsAuditedOrExempt(t *testing.T) {
 	t.Parallel()
+	for _, msg := range checkChangingRoutesAudited(webSources(t), routeAuditPolicy) {
+		t.Error(msg)
+	}
+}
+
+func webSources(t *testing.T) map[string]string {
+	t.Helper()
 	entries, err := sourceFiles.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
@@ -592,10 +613,11 @@ func TestEveryChangingRouteIsAuditedOrExempt(t *testing.T) {
 		}
 		files[name] = string(b)
 	}
-	for _, msg := range checkChangingRoutesAudited(files, routeAuditPolicy) {
-		t.Error(msg)
-	}
+	return files
+}
 
+func TestChangingRouteDiscovery(t *testing.T) {
+	t.Parallel()
 	// However a new changing route is written, it fails until it is accounted for.
 	for name, c := range map[string]struct{ src, finding string }{
 		"a literal":              {`func reg(mux M) { mux.HandleFunc("POST /api/widgets", nil) }`, `"POST /api/widgets"`},

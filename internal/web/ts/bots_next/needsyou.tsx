@@ -273,6 +273,7 @@ export function PostRequest({ need, saved, onDirty, children }: { need: Need; sa
 function reviewSpace(n: Need): number | undefined {
   const frame = 300 + 14; // compact text and controls, top margin and row borders
   switch (n.kind) {
+    case "devbox": case "standing_input": case "run_access": return 55 + PANEL_PX[n.kind];
     case "schedule": return frame + PANEL_PX.schedule;
     case "run": return n.action === "review" ? frame + PANEL_PX.signoff : undefined;
     case "proposal": return frame + (n.groupCount > 1 ? PANEL_PX.group : PANEL_PX.proposal);

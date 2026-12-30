@@ -484,6 +484,10 @@ func (a *Admin) RevokeGrant(ctx context.Context, account int64, by, id string) e
 // reads it as run_ended). The run's row is locked for share while deciding, so a run ending at the
 // same moment either ends first (and the decision is refused) or waits for the decision.
 func (a *Admin) DecideApproval(ctx context.Context, account int64, by, id string, approve bool) error {
+	return a.DecideShownApproval(ctx, account, by, id, approve, "")
+}
+
+func (a *Admin) DecideShownApproval(ctx context.Context, account int64, by, id string, approve bool, version string) error {
 	if !isUUID(id) || by == "" {
 		return ErrNotFound
 	}
@@ -495,7 +499,7 @@ func (a *Admin) DecideApproval(ctx context.Context, account int64, by, id string
 		var current, run string
 		err := tx.QueryRow(ctx, `SELECT sa.status, r.status FROM secret_approvals sa JOIN workflow_runs r ON r.id = sa.run_id
 			WHERE sa.id = $1::uuid AND sa.account_id = $2
-			FOR NO KEY UPDATE OF sa FOR SHARE OF r`, id, account).Scan(&current, &run)
+			FOR NO KEY UPDATE OF sa FOR UPDATE OF r`, id, account).Scan(&current, &run)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			return ErrNotFound
@@ -505,6 +509,11 @@ func (a *Admin) DecideApproval(ctx context.Context, account int64, by, id string
 			return ErrNotFound
 		case runEnded(run):
 			return ErrRunEnded
+		}
+		if version != "" {
+			if err := a.checkReview(ctx, tx, account, id, version); err != nil {
+				return err
+			}
 		}
 		now := a.now()
 		if _, err = tx.Exec(ctx, `UPDATE secret_approvals SET status = $2, decided_at = $3, decided_by = $4

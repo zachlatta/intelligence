@@ -176,12 +176,19 @@ To list the suggestions still waiting on the human, query `workflow_prefills WHE
 
 The server speaks the MCP Apps extension (`io.modelcontextprotocol/ui`, app protocol `2026-01-26`).
 `initialize` advertises `resources` and the extension; `tools/list` gives `propose_mutation`,
-`workflow_prefill`, `show_proposal`, `show_schedule`, `show_agent_token` and `show_signoff` `_meta.ui.resourceUri: "ui://intelligence/review"`
+`workflow_prefill`, `show_proposal`, `show_schedule`, `show_devbox`, `show_standing_input`, `show_run_access`, `show_agent_token` and `show_signoff` `_meta.ui.resourceUri: "ui://intelligence/review"`
 and `query` `_meta.ui.visibility: ["model", "app"]` with no card (the card reads through it);
 `show_proposal` (`id` or unique prefix) shows an existing proposal again, writing nothing, with a
 fresh signed `embedURL` while it is pending; `show_schedule` (`id` or unique prefix) shows a
-workflow schedule, writing nothing, with a fresh signed `embedURL` while it waits for approval
-(the panel acts only on the version it shows); `show_agent_token` (`id` or unique
+workflow schedule, writing nothing. Changes of host and model have separate decisions
+in the same card. With a host change waiting, only the app receives the private panel address.
+For a rental, standing input or run access request, use the full request id from
+`pending_review_requests` with `show_devbox`, `show_standing_input` or `show_run_access`.
+The owner can keep or reduce rental limits, approve or withdraw standing text, or approve or deny
+the run's requested access. Never include a secret value. Only the human decides, and each decision
+applies to the version shown.
+
+`show_agent_token` (`id` or unique
 prefix) shows an agent's request for an approval token, writing nothing, with a signed `embedURL`
 while it waits on the human (its panel shows the request with everything asked checked, and the
 human approves, narrows or denies it there, as with a schedule); `show_signoff` (`id`, a run UUID or unique prefix) shows a

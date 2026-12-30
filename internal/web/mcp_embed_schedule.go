@@ -43,7 +43,17 @@ func parseScheduleVersion(v string) (time.Time, bool) {
 	return time.UnixMicro(n), true
 }
 
+const hostPanelScope = "schedule-host:"
+
+// The timestamp stays first for the compact card's consistency check.
+// The host signature also covers any model change displayed alongside it.
+func hostPanelVersion(s schedule.Schedule) string {
+	return panelScheduleVersion(s) + ".host." + s.HostChangeVersion()
+}
+
 type embedSchedulePageData struct {
+	HostAsked, HostWhy, HostBy string
+	Changed                    bool
 	panelControls
 	Compact        bool
 	State          string
@@ -138,7 +148,15 @@ func (a *app) embedSchedulePage(w http.ResponseWriter, r *http.Request) {
 		ScheduleID: id,
 		Error:      embedErrorMessage(r.URL.Query().Get("err")),
 	}
-	v, err := a.embedViewerFor(r, embedScopeSchedule, id, tok)
+	version := r.URL.Query().Get("version")
+	scope := embedScopeSchedule
+	if version != "" {
+		if !ownerPanelHeaders(w, r) {
+			return
+		}
+		scope = hostPanelScope + version
+	}
+	v, err := a.embedViewerFor(r, scope, id, tok)
 	switch {
 	case errors.Is(err, errEmbedTokenExpired):
 		data.State = "expired"
@@ -158,6 +176,8 @@ func (a *app) embedSchedulePage(w http.ResponseWriter, r *http.Request) {
 		case err != nil:
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
+		case s.Expired(a.cfg.Now()):
+			data.State = "schedule-expired"
 		default:
 			data.State = "ready"
 			// The workflow's name, read as the account (row-level security), never another's.
@@ -175,7 +195,7 @@ func (a *app) embedSchedulePage(w http.ResponseWriter, r *http.Request) {
 			data.CreatedBy, data.UpdatedBy, data.Source = s.CreatedBy, s.UpdatedBy, s.Source
 			data.Input, data.InputTruncated = truncateRunes(strings.TrimSpace(s.Input), embedScheduleInputRunes)
 			data.Status, data.StatusText, data.Approved = s.Status, scheduleStatusText(s), s.ApprovedAt != nil
-			data.NeedsApproval = s.NeedsApproval()
+			data.NeedsApproval = s.NeedsScheduleOrModelApproval()
 			data.RunsMayEnd = s.RunsMayEnd
 			data.Staged = s.Status == schedule.StatusPaused && s.PendingModel == nil
 			data.Version = panelScheduleVersion(s)
@@ -198,6 +218,19 @@ func (a *app) embedSchedulePage(w http.ResponseWriter, r *http.Request) {
 					decisions = append(decisions, "keep-model")
 				} else if data.CanDelete {
 					decisions = append(decisions, "delete")
+				}
+			}
+			if version != "" {
+				data.Version = version
+				data.Decided = r.URL.Query().Get("decided")
+				data.Changed = s.PendingHost == nil || version != hostPanelVersion(s)
+				if data.Changed {
+					data.NeedsApproval = false
+					decisions = nil
+				} else {
+					data.NeedsApproval = true
+					data.HostAsked, data.HostWhy, data.HostBy = schedule.HostText(s.PendingHost.Host), s.PendingHost.Why, s.PendingHost.By
+					decisions = append(decisions, "approve-host", "keep-host")
 				}
 			}
 			data.panelControls = a.controls(r, v, "workflow-schedules", id, data.Version, decisions...)
@@ -269,7 +302,16 @@ func (a *app) embedFormApproveSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok := r.PostForm.Get("token")
-	v, err := a.embedViewerFor(r, embedScopeSchedule, id, tok)
+	action, version := r.PathValue("action"), r.PostForm.Get("version")
+	scope := embedScopeSchedule
+	host := strings.Contains(version, ".host.")
+	if host || action == "approve-host" || action == "keep-host" {
+		if !ownerPanelHeaders(w, r) {
+			return
+		}
+		scope = hostPanelScope + version
+	}
+	v, err := a.embedViewerFor(r, scope, id, tok)
 	if err != nil {
 		writeEmbedTokenError(w, err)
 		return
@@ -277,11 +319,41 @@ func (a *app) embedFormApproveSchedule(w http.ResponseWriter, r *http.Request) {
 	back := func(extra url.Values) {
 		http.Redirect(w, r, embedRedirectURL("/embed/workflow-schedules/"+id, tok, r.PostForm.Get("theme"), keepCompact(r, extra)), http.StatusSeeOther)
 	}
-	action := r.PathValue("action")
 	if !a.usePanelAction(w, r, v, "workflow-schedules", id, r.PostForm.Get("version"), action) {
 		return
 	}
-	if a.decidePanelSchedule(w, r, v, id, action, r.PostForm.Get("version")) {
+	if host {
+		sc, err := a.schedules.Get(r.Context(), v.acct.ID, id)
+		if err != nil || sc.PendingHost == nil || version != hostPanelVersion(sc) {
+			panelConflict(w, r)
+			return
+		}
+		actor := schedule.Actor{Browser: true, Name: v.acct.Username}
+		switch action {
+		case "approve-host":
+			err = a.schedules.ApproveHost(r.Context(), v.acct.ID, actor, id, sc.HostChangeVersion())
+		case "keep-host":
+			err = a.schedules.KeepHost(r.Context(), v.acct.ID, actor, id, sc.HostChangeVersion())
+		case "approve", "keep-model":
+			if sc.PendingModel == nil {
+				panelConflict(w, r)
+				return
+			}
+			if !a.decidePanelSchedule(w, r, v, id, action, panelScheduleVersion(sc)) {
+				return
+			}
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		if err != nil {
+			panelConflict(w, r)
+			return
+		}
+		back(url.Values{"decided": {action}, "version": {version}})
+		return
+	}
+	if a.decidePanelSchedule(w, r, v, id, action, version) {
 		back(url.Values{"decided": {action}})
 	}
 }

@@ -50,6 +50,8 @@ import RUN_SQL from "./mcp_reads/run.sql" with { type: "text" };
 import SIGNOFF_SQL from "./mcp_reads/signoff.sql" with { type: "text" };
 import PREFILL_SQL from "./mcp_reads/prefill.sql" with { type: "text" };
 import PROPOSAL_PREFILL_SQL from "./mcp_reads/proposal-prefill.sql" with { type: "text" };
+import INPUT_SQL from "./mcp_reads/standing_input.sql" with { type: "text" };
+import ACCESS_SQL from "./mcp_reads/run_access.sql" with { type: "text" };
 import DEVBOX_SQL from "./mcp_reads/devbox.sql" with { type: "text" };
 import SCHEDULE_SQL from "./mcp_reads/schedule.sql" with { type: "text" };
 import AGENT_TOKEN_SQL from "./mcp_reads/agent-token.sql" with { type: "text" };
@@ -72,6 +74,8 @@ type Row = { [k: string]: Json };
 type Tone = "warn" | "ok" | "bad" | "info" | "muted";
 
 const requests = {
+  standing_input: { title: "Standing input", query: INPUT_SQL },
+  run_access: { title: "Run access", query: ACCESS_SQL },
   devbox: { title: "Dev box rental", query: DEVBOX_SQL },
 };
 type RequestKind = keyof typeof requests;
@@ -177,7 +181,7 @@ let initialized = false; // the host answered ui/initialize; nothing but it is s
 let compactMode = false; // true when hosted inside Intelligence Bot Chat
 // The tools this card's own tool might be (the tools whose results it renders), longest first, so
 // the prefix a host or proxy put before them is what is left.
-const CARD_TOOLS = ["propose_mutation", "workflow_prefill", "show_agent_token", "show_proposal", "show_schedule", "show_devbox", "show_signoff"];
+const CARD_TOOLS = ["show_standing_input", "propose_mutation", "workflow_prefill", "show_run_access", "show_agent_token", "show_proposal", "show_schedule", "show_devbox", "show_signoff"];
 let toolPrefix = ""; // what the host puts before this server's tool names ("" when nothing)
 
 // prefixOf is the prefix before one of CARD_TOOLS in name (a tool name as the host knows it), or "".
@@ -354,7 +358,7 @@ function onToolResult(result: Obj): void {
     state.target = { kind: "agent_token", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(address, id, "agent-tokens") };
   } else if (str(sc.scheduleURL) && UUID_RE.test(str(sc.id))) {
     const id = str(sc.id);
-    state.target = { kind: "schedule", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(address, id, "workflow-schedules") };
+    state.target = { kind: "schedule", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(sc.hostPending ? (isObj(review) ? str(review.embedURL) : "") : address, id, "workflow-schedules") };
   } else if (str(sc.approvalURL) && UUID_RE.test(str(sc.id))) {
     const id = str(sc.id);
     state.target = { kind: "proposal", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(address, id) || safeEmbedURL(address, id, "bot-groups") };
@@ -701,8 +705,9 @@ function readRow(t: Target, row: Row | undefined): Row | null {
 // approved, waits for the owner (as the schedules page offers Approve), as does a change of only the
 // model of an approved one, which keeps running meanwhile.
 function scheduleNeedsApproval(s: Row): boolean {
+  if (s.expired === true) return false;
   const st = str(s.status);
-  return modelAsked(s) !== "" || st === "pending_approval" || (st === "paused" && !s.approved_at);
+  return !!hostAsked(s) || modelAsked(s) !== "" || st === "pending_approval" || (st === "paused" && !s.approved_at);
 }
 
 const CRON_DAYS: Record<string, string> = { "*": "daily", "1-5": "weekdays", "0,6": "weekends", "6,0": "weekends", "0": "Sundays", "7": "Sundays",
@@ -751,6 +756,11 @@ function modelAsked(s: Row): string {
   return modelText(s.pending_model, s.group_names);
 }
 
+function hostAsked(s: Row): string {
+  const host = parseJsonVal(s.pending_host);
+  return isObj(host) ? schedulePlace(host) : "";
+}
+
 function schedulePlace(s: Row): string {
   const host = str(s.host);
   return host === "auto" ? "any host with room" : host || "the machine with the most room";
@@ -785,7 +795,7 @@ async function readTarget(full = false): Promise<void> {
   try {
     let [row] = await query(targetSQL(t, full));
     if (read !== readNumber) return;
-    if (old && t.kind === "schedule" && !row) row = { ...old, status: "deleted", pending_model: null };
+    if (old && t.kind === "schedule" && !row) row = { ...old, status: "deleted", pending_model: null, pending_host: null };
     if (old && row && t.kind === "proposal" &&
         (row.revision !== old.revision || row.content_hash !== old.content_hash) && !full) {
       full = true;
@@ -995,7 +1005,8 @@ function whyReplace(t: Target | null, address: string): Reason | null {
   }
   if (!address) return shown.group ? "members" : "gone";
   // A live read can already have advanced while the frame still has the previous signature.
-  if (isRequest(t.kind) && new URL(address).searchParams.get("version") !== new URL(shown.address).searchParams.get("version")) return "revision";
+  if ((isRequest(t.kind) || t.kind === "schedule") &&
+      new URL(address).searchParams.get("version") !== new URL(shown.address).searchParams.get("version")) return "revision";
   // A new address alone is no reason to load a panel again while its own is good.
   return address !== shown.address && (!embedFrame || addressEnded(shown.address)) ? "address" : null;
 }
@@ -1213,9 +1224,10 @@ function onEmbedMessage(raw: unknown): void {
       notifyDecisionResult("confirm");
       decidedHere();
       if (state.target?.embedUrl.includes("/bot-groups/")) return refreshGroup(state.target);
+      if (state.target?.kind === "schedule" && state.target.embedUrl.includes("version=")) refreshAddress(state.target);
       if (raw.decision === "delete") {
         dropPanel("revision");
-        state.status = { ...state.status, status: "deleted", pending_model: null };
+        state.status = { ...state.status, status: "deleted", pending_model: null, pending_host: null };
         state.details = state.status;
         schedulePoll();
         return;
@@ -1234,7 +1246,7 @@ function onEmbedMessage(raw: unknown): void {
       return;
     case "intelligence:embed-changed":
       notifyDecisionResult("reject");
-      if (state.target && isRequest(state.target.kind)) refreshAddress(state.target);
+      if (state.target && (isRequest(state.target.kind) || state.target.kind === "schedule" && state.target.embedUrl.includes("version="))) refreshAddress(state.target);
       if (panelDirty !== "none") return pressRefused(raw.kept === true);
       decidedHere();
       if (state.target?.embedUrl.includes("/bot-groups/")) return refreshGroup(state.target);
@@ -1462,6 +1474,8 @@ function statusLabel(): [string, Tone] {
     return [str(s.effective_status) || "Unknown", "muted"];
   }
   if (t.kind === "schedule") {
+    if (s.expired === true) return ["Expired", "muted"];
+    if (hostAsked(s)) return [modelAsked(s) ? "New model and host waiting for approval" : "New host waiting for approval", "warn"];
     if (modelAsked(s)) return ["New model waiting for your approval", "warn"];
     switch (str(s.status)) {
       case "pending_approval": return ["Waiting for your approval", "warn"];
@@ -2094,6 +2108,7 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
     const execution: Fact[] = [["Model", modelText(d.model_now, d.group_names)]];
     if (str(d.queue_priority) && d.queue_priority !== "scheduled") execution.push(["Queue priority", str(d.queue_priority)]);
     if (Number(d.catch_up_seconds ?? 3600) !== 3600) execution.push(["Catch-up", String(d.catch_up_seconds) + " seconds"]);
+    if (hostAsked(d)) execution.push(["Requested host", hostAsked(d)]);
     const asked = modelAsked(d);
     if (asked) {
       const facts: Array<[string, string]> = [["Now", modelText(d.model_now, d.group_names)], ["Asked for", asked], ["Runs", whenText + ", unchanged until you approve"], ...execution.slice(1)];
@@ -2277,6 +2292,7 @@ function compactDecidedInfo(t: Target, d: Row, s: Row): { label: string; tone: T
     return { label, tone, at, canUndo: eff === "applied" && op !== "run" && op !== "channel_post" && op !== "schedule_run" && op !== "schedule_delete" && !changesRoutine(d), canRevoke: false };
   }
   if (t.kind === "schedule") {
+    if (s.expired === true) return { label: "Expired", tone: "muted", at: "", canUndo: false, canRevoke: false };
     if (s.status === "deleted") return { label: "Deleted", tone: "muted", at: "", canUndo: false, canRevoke: false };
     const st = str(s.status);
     const label = s.approved_at ? (st === "paused" ? "Approved · paused" : "Approved") : st === "ended" ? "Ended" : rawLabel;
@@ -2857,6 +2873,7 @@ function render(): void {
     field(meta, "When", when && str(d.timezone) ? when + " (" + str(d.timezone) + ")" : when);
     if (state.details) field(meta, "Runs on", schedulePlace(d));
     field(meta, "Repo", str(d.repo));
+    if (hostAsked(d)) field(meta, "Requested host", hostAsked(d));
     field(meta, "Model", modelText(d.model_now, d.group_names) + (modelAsked(d) ? " → " + modelAsked(d) : ""));
     if (str(d.queue_priority) && d.queue_priority !== "scheduled") field(meta, "Queue priority", str(d.queue_priority));
     if (Number(d.catch_up_seconds ?? 3600) !== 3600) field(meta, "Catch-up", String(d.catch_up_seconds) + " seconds");

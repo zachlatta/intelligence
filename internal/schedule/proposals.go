@@ -105,7 +105,7 @@ func (s *Service) prepare(ctx context.Context, tx pgx.Tx, account int64, sc Sche
 	switch {
 	case baseRevision != 0 && baseRevision != sc.Revision:
 		return nil, nil, conflict("schedule changed (now revision %d); read its latest state and propose again", sc.Revision)
-	case sc.NeedsApproval() || sc.PendingHost != nil:
+	case sc.NeedsApproval():
 		return nil, nil, conflict("schedule, or a change of it, waits for approval: that is decided first")
 	case sc.Status == StatusEnded:
 		return nil, nil, conflict("schedule has ended (%s)", sc.EndReason)

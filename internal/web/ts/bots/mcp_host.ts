@@ -160,7 +160,7 @@ function embedExpired(card: BotStreamCard, now: number): boolean {
 function reviewLink(raw: string, origin: string): boolean {
   if (!origin) return false;
   const u = new URL(raw, origin);
-  if (u.href === origin + "/hosts#devboxes") return true;
+  if (u.href === origin + "/hosts#devboxes" || u.href === origin + "/workflows#standing-inputs") return true;
   return u.origin === origin && !u.username && !u.password && !u.search && (!u.hash || (u.pathname === "/agent-tokens" && UUID_RE.test(u.hash.slice(7)) && u.hash.startsWith("#token-"))) &&
     /^\/(?:workflow-proposals|schedules|workflow-runs|agent-tokens|agent-approval-tokens)(?:\/[\da-f-]{36})?$/.test(u.pathname);
 }
@@ -378,7 +378,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
               ? String(rawVersion)
               : "";
         // The kinds Needs you names them by, so one decision has one key in both views.
-        const kindMap: Record<string, string> = { proposal: "proposal", schedule: "schedule", agent_token: "permission", signoff: "run" };
+        const kindMap: Record<string, string> = { proposal: "proposal", schedule: "schedule", devbox: "devbox", standing_input: "standing_input", run_access: "run_access", agent_token: "permission", signoff: "run" };
         const kind = kindMap[rawKind];
         if (outcome && kind && targetId) {
           const suffix = targetVersion ? `:${targetVersion}` : "";

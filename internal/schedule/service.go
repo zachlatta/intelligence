@@ -13,6 +13,8 @@ package schedule
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -287,8 +289,7 @@ type Schedule struct {
 	Revision       int        `json:"revision"` // counted by the database (workflow_schedules_count_revision)
 	// PendingModel is a change of its model waiting for approval while it fires on without it.
 	PendingModel *ModelChange `json:"pendingModel"`
-	// PendingHost is a change of its host waiting the same way. It is decided only on /schedules
-	// (ApproveHost, KeepHost), so NeedsApproval, what Approve and the chat's panel decide, leaves it out.
+	// A host change waits independently of a model change.
 	PendingHost *HostChange `json:"pendingHost"`
 }
 
@@ -298,7 +299,8 @@ func (s Schedule) HostChangeVersion() string {
 	if s.PendingHost == nil {
 		return ""
 	}
-	return strconv.FormatInt(s.PendingHost.At.UnixMicro(), 10) + "." + strconv.Itoa(s.Revision)
+	b, _ := json.Marshal(s.PendingHost)
+	return fmt.Sprintf("%d.%d.%x", s.PendingHost.At.UnixMicro(), s.Revision, sha256.Sum256(b))
 }
 
 func (s Schedule) Uses() Model { return Model{s.ModelGroup, s.Provider, s.Model, s.Thinking} }
@@ -307,9 +309,17 @@ func (s *Schedule) use(m Model) {
 	s.ModelGroup, s.Provider, s.Model, s.Thinking = m.ModelGroup, m.Provider, m.Model, m.Thinking
 }
 
-// NeedsApproval: a host key made or changed s and no browser has approved it since: it fires nothing,
-// or (PendingModel) fires on as it was approved.
+func (s Schedule) Expired(now time.Time) bool {
+	return s.ExpiresAt != nil && !s.ExpiresAt.After(now)
+}
+
 func (s Schedule) NeedsApproval() bool {
+	return s.PendingHost != nil || s.NeedsScheduleOrModelApproval()
+}
+
+// NeedsScheduleOrModelApproval identifies the decisions handled by Approve.
+// Only ApproveHost and KeepHost can decide a host change.
+func (s Schedule) NeedsScheduleOrModelApproval() bool {
 	return s.Status == StatusPendingApproval || s.Status == StatusPaused && s.ApprovedAt == nil || s.PendingModel != nil
 }
 
@@ -664,7 +674,7 @@ func activate(sc *Schedule, now time.Time) {
 func isOver(sc Schedule, now time.Time) (why string, over bool) {
 	switch {
 	case sc.Status == StatusEnded:
-	case sc.ExpiresAt != nil && !sc.ExpiresAt.After(now):
+	case sc.Expired(now):
 		end(&sc, now, "expired at "+sc.ExpiresAt.UTC().Format(time.RFC3339))
 	case sc.RunAt != nil && now.Sub(*sc.RunAt) > time.Duration(sc.CatchUpSeconds)*time.Second:
 		end(&sc, now, "its only slot, "+sc.RunAt.UTC().Format(time.RFC3339)+", has passed")
@@ -1038,8 +1048,9 @@ func (s *Service) decideHost(ctx context.Context, account int64, actor Actor, id
 	if version == "" {
 		return ErrUnseen
 	}
-	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
-		if sc.PendingHost == nil || version != sc.HostChangeVersion() {
+	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, _ time.Time) error {
+		now := s.now()
+		if _, over := isOver(*sc, now); over || sc.PendingHost == nil || version != sc.HostChangeVersion() {
 			return &Error{Status: 412, Msg: fmt.Sprintf("schedule %s changed since you read it; review it again", sc.Name), Stale: true}
 		}
 		asked := sc.PendingHost.Host
@@ -1145,7 +1156,8 @@ func resumeTx(ctx context.Context, tx pgx.Tx, sc *Schedule, actor Actor, now tim
 		return nil
 	}
 	beforeStatus := sc.Status
-	if sc.ApprovedAt == nil {
+	grantedApproval := sc.ApprovedAt == nil
+	if grantedApproval {
 		sc.ApprovedAt, sc.ApprovedBy = &now, actor.Name
 	}
 	activate(sc, now)
@@ -1153,13 +1165,15 @@ func resumeTx(ctx context.Context, tx pgx.Tx, sc *Schedule, actor Actor, now tim
 	if sc.Status == StatusEnded {
 		return conflict("schedule %s cannot resume: %s; change its bounds first", sc.Name, sc.EndReason)
 	}
+	summary := actionSummary(details, sc.Name, beforeStatus, sc.Status)
+	summary["granted_approval"] = grantedApproval
 	return audit.RecordTx(ctx, tx, audit.Entry{
 		CreatedAt:  now,
 		AccountID:  audit.AccountID(sc.Account),
 		Action:     "workflow_schedule.resume",
 		ObjectType: "workflow_schedule",
 		ObjectID:   sc.ID,
-		Summary:    actionSummary(details, sc.Name, beforeStatus, sc.Status),
+		Summary:    summary,
 	})
 }
 
@@ -1201,10 +1215,10 @@ func (s Schedule) is(shown Shown) bool {
 // Stale) when it changed since, (409) when it does not wait.
 func (s *Service) ApproveShown(ctx context.Context, account int64, actor Actor, id string, shown Shown) error {
 	return s.approveChecked(ctx, account, actor, id, func(sc Schedule) error {
-		if !sc.NeedsApproval() {
+		if !sc.NeedsScheduleOrModelApproval() {
 			return conflict("schedule %s does not wait for approval any more", sc.Name)
 		}
-		if !sc.is(shown) {
+		if sc.Expired(s.now()) || !sc.is(shown) {
 			return changedSince(sc)
 		}
 		return nil
@@ -1218,7 +1232,7 @@ func (s *Service) KeepModelShown(ctx context.Context, account int64, actor Actor
 		if sc.PendingModel == nil {
 			return conflict("schedule %s has no new model waiting any more", sc.Name)
 		}
-		if !sc.is(shown) {
+		if sc.Expired(s.now()) || !sc.is(shown) {
 			return changedSince(sc)
 		}
 		return nil
@@ -1347,10 +1361,11 @@ func (s *Service) Delete(ctx context.Context, account int64, actor Actor, id str
 func (s *Service) deleteTx(ctx context.Context, tx pgx.Tx, account int64, id string, details map[string]any) error {
 	now := s.now()
 	var name, workflowID string
+	var waiting bool
 	var firings int64 // they go with it
 	err := tx.QueryRow(ctx, `DELETE FROM workflow_schedules s WHERE id = $1 AND account_id = $2
-			RETURNING name, workflow_id::text, (SELECT count(*) FROM workflow_schedule_firings f WHERE f.schedule_id = s.id)`, id, account).
-		Scan(&name, &workflowID, &firings)
+			RETURNING name, workflow_id::text, (SELECT count(*) FROM workflow_schedule_firings f WHERE f.schedule_id = s.id), `+neverApproved, id, account).
+		Scan(&name, &workflowID, &firings, &waiting)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -1361,6 +1376,7 @@ func (s *Service) deleteTx(ctx context.Context, tx pgx.Tx, account int64, id str
 		details = map[string]any{}
 	}
 	details["name"], details["workflow_id"] = name, workflowID
+	details["waiting"] = waiting
 	return audit.RecordTx(ctx, tx, audit.Entry{
 		CreatedAt: now, AccountID: audit.AccountID(account), Action: "workflow_schedule.delete",
 		ObjectType:    "workflow_schedule",

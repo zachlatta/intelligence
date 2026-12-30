@@ -371,7 +371,7 @@ or a run's sign-off inline in the chat:
 
 - `initialize` advertises the `resources` capability and the extension (`mimeTypes:
   ["text/html;profile=mcp-app"]`). `tools/list` gives `propose_mutation`, `workflow_prefill`,
-  `show_proposal`, `show_schedule`, `show_agent_token` and `show_signoff` `_meta.ui.resourceUri: "ui://intelligence/review"` (visible
+  `show_proposal`, `show_schedule`, `show_devbox`, `show_standing_input`, `show_run_access`, `show_agent_token` and `show_signoff` `_meta.ui.resourceUri: "ui://intelligence/review"` (visible
   to the model and the app). `query` has `_meta.ui.visibility: ["model", "app"]` and no
   `resourceUri`: it shows no card, but the card reads its details and live status through it, so a
   host or proxy that only lets an app call tools marked for it still serves those reads.
@@ -452,12 +452,13 @@ or a run's sign-off inline in the chat:
 - **Approving a schedule.** A workflow schedule an agent made or changed with a host key waits for
   approval (Workflow schedules, below). `show_schedule` (`id`, a schedule UUID or unique prefix in
   the token's account) returns `id`, `name`, `status`, `needsApproval` (`pending_approval`, or a
-  staged schedule `paused` with `approved_at` NULL, or one with a new model waiting, `pending_model`), `scheduleURL` (`/schedules/{id}`) and, while it
-  needs approval and `PUBLIC_URL` is configured, a presigned `embedURL`
-  (`<PUBLIC_URL>/embed/workflow-schedules/{id}?token=...`). The card then shows the schedule (its
+  staged schedule `paused` with `approved_at` NULL, or one with `pending_model` or `pending_host`),
+  and `scheduleURL` (`/schedules/{id}`). With `PUBLIC_URL` configured, a schedule awaiting approval
+  also has a signed panel. Host changes use private metadata and a separate version-bound signature.
+  The card then shows the schedule (its
   workflow, cadence in words, placement, limits, who made or changed it and the input each run
   gets). Its panel can approve it, keep the current model when another model is proposed,
-  or delete a never-approved schedule after confirmation. Its token is signed with the scope `schedule` (so a proposal's token opens no schedule and
+  or delete a never-approved schedule after confirmation. The ordinary schedule token is signed with the scope `schedule` (so a proposal's token opens no schedule and
   a schedule's opens no proposal), for one account and one schedule, for 24 hours, and dies with a
   password change. An approval names the version the panel showed (`version`, the schedule's
   `updated_at` in microseconds and a fingerprint of the revision, state and requested model)
@@ -649,6 +650,26 @@ Panels in other apps (`m1.` addresses) use none of this. Tests: `TestBotsPanel*`
 `TestPanelActionsAreBounded`, `TestValidFrameOrigin`, `TestBotsPagesFrameOnlyThisSiteAndTheOutliner`, `TestBotMCPResourceAndToolsCallProxy` and `TestBotsPanelProofBrowser`
 (desktop and phone; set `BOT_CHAT_MCP_APP_BROWSER=1`).
 
+For a row in `pending_review_requests`, use its full id with `show_devbox` (approve with the
+same or lower limits, or deny), `show_standing_input` (approve or withdraw), or `show_run_access`
+(approve or deny access until the run ends or for one use). A run access card describes the
+permission and delivery without retrieving a secret. These cards and `show_schedule` with a host
+change receive a version-specific address only in private result metadata. Keep metadata private and leave every decision to the owner.
+
+Count successful owner decisions by surface over the last 30 days with read-only SQL.
+Each proposal uses its operation, including routine and model group operations. An approval
+that also records a reply counts once. Resuming a schedule counts only when the owner
+grants approval by resuming it. Schedule deletion and input withdrawal count only
+for pending requests where the events identify that state.
+
+```sql
+SELECT kind, surface, count(*) AS decisions
+FROM approval_decisions
+WHERE decided_at >= now() - interval '30 days'
+GROUP BY kind, surface
+ORDER BY kind, surface
+```
+
 Decisions record `via` and the browser session ID (`bots_chat`, `session_id`) or the MCP
 token ID (`mcp_card`, `mcp_token_id`) in the event caller or audit summary. To count decisions
 in Bots, including Undo and Revoke, run this read-only query.
@@ -815,9 +836,8 @@ The host key identifies the machine. Caller-supplied agent names are self-report
   turns down one, or all it lists at once: `POST .../approve-host` and `POST .../keep-host`, each with
   `{"version"}`, for the owner's own browser session only (a host key, an agent token or any other
   `Authorization` header is `403`). The version is `pending_host`'s `at` in microseconds, a dot and
-  the schedule's `revision`. A change asked for again, or a schedule changed, since is `412`, and the
-  others are unaffected; a slot that fires meanwhile changes neither. `show_schedule`'s inline panel does
-  not decide a change of machine.
+  the schedule's `revision`, followed by a digest of the host request. A change asked for again, or a schedule changed, since is `412`, and the
+  others are unaffected; a slot that fires meanwhile changes neither. `show_schedule` shows each host and model change with its own pair of buttons.
 
 `POST /api/workflow-schedules` with `{"workflowId", "name", "input", "cron", "timezone"}` (or
 `"every": "2h"`, or `"at"`; and optionally `"host"`, `"repo"`, `"modelGroup"` or `"provider"`, `"model"`,

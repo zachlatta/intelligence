@@ -795,7 +795,11 @@ apply immediately. `withdraw_mutation` takes id and a required reason, and `prop
 returns the schema and an example. `show_proposal` (annotated read-only) takes a proposal `id` or
 unique prefix and returns its `id`, `status`, `approvalURL` and, while pending, a fresh presigned
 `embedURL` (Reopening a proposal, above). `show_schedule` (annotated read-only) does the same for a
-workflow schedule, with `scheduleURL` and `needsApproval` (Approving a schedule, above), and
+workflow schedule, with `scheduleURL` and `needsApproval` (Approving a schedule, above). For
+a schedule with a host change waiting, the address is private app metadata. The same rule
+applies to `show_devbox`, `show_standing_input` and `show_run_access`. Read
+`pending_review_requests` to find their ids and `approval_decisions` for decision counts.
+Use
 `show_agent_token` for an agent approval token request, with `agentTokenURL` and `needsDecision`
 (Deciding an agent token request, above). They also return JSON text and `structuredContent`.
 `comment_proposal` is also a write to review state: it takes `id` and `text` and posts a discussion

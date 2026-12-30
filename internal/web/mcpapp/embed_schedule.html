@@ -8,7 +8,9 @@
   data-version="{{.Version}}"
   data-status="{{.Status}}"
   data-decided="{{.Decided}}">
-{{if eq .State "expired"}}
+{{if eq .State "schedule-expired"}}
+  <p class="muted">This schedule has expired.</p>
+{{else if eq .State "expired"}}
   <p class="muted">This inline approval link has expired. Use Open in Intelligence to review this schedule.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if eq .State "invalid"}}
@@ -18,6 +20,32 @@
   <p class="muted">Schedule not found in {{.Username}}’s account. It may have been deleted.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if .NeedsProof}}{{template "needs-proof" .}}
+{{else if .Changed}}
+  <p class="muted">This schedule changed. Review the current schedule before deciding.</p>
+{{else if .HostAsked}}{{template "framed-elsewhere" .}}
+  <section class="substance">
+    <p class="substance-wf">{{.Name}}</p>
+    <dl class="facts">
+      <dt>Host</dt><dd>{{.Place}} → <strong>{{.HostAsked}}</strong></dd>
+      <dt>Asked by</dt><dd>{{.HostBy}}</dd>
+      {{if .HostWhy}}<dt>Reason</dt><dd>{{.HostWhy}}</dd>{{end}}
+    </dl>
+    <div class="actions">
+      <form data-native {{.Form "approve-host"}}>{{template "scheduleFields" .}}
+        <button class="primary" data-action="approve-host" {{.Button "approve-host"}}>Approve new host</button></form>
+      <form data-native {{.Form "keep-host"}}>{{template "scheduleFields" .}}
+        <button data-action="keep-host" {{.Button "keep-host"}}>Keep current host</button></form>
+    </div>
+    {{if .ModelAsked}}
+    <p>Model · {{.Orchestrator}} → <strong>{{.ModelAsked}}</strong></p>
+    <div class="actions">
+      <form data-native {{.Form "approve"}}>{{template "scheduleFields" .}}
+        <button class="primary" data-action="approve" {{.Button "approve"}}>Approve new model</button></form>
+      {{template "turnDownSchedule" .}}
+    </div>
+    {{end}}
+  </section>
+  <p id="err" class="error" role="alert"></p>
 {{else if and .Compact .NeedsApproval}}{{template "framed-elsewhere" .}}
   <div class="compact-actions">
     {{template "turnDownSchedule" .}}
@@ -73,6 +101,13 @@
 <script src="/embed/embed.js"></script>
 </body>
 </html>
+
+{{define "scheduleFields"}}
+  <input type="hidden" name="token" value="{{.Token}}">
+  <input type="hidden" name="theme" value="{{.Theme}}">
+  <input type="hidden" name="version" value="{{.Version}}">
+  {{if .Compact}}<input type="hidden" name="compact" value="1">{{end}}
+{{end}}
 
 {{define "turnDownSchedule"}}
 {{if or .ModelAsked .CanDelete}}

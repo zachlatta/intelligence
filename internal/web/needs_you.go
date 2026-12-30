@@ -139,7 +139,7 @@ type needsYouRow struct {
 	// PassReason is why a bot handed the request to the owner. Text and Reason have it too.
 	PassReason      string             `json:"passReason,omitempty"`
 	Card            *botStreamCard     `json:"card,omitempty" tstype:"BotStreamCard | undefined"`
-	Kind            string             `json:"kind"` // goal, decision, proposal, permission, schedule, run, failed or topic
+	Kind            string             `json:"kind"` // goal, decision, proposal, permission, schedule, devbox, standing_input, run_access, run, failed or topic
 	ID              string             `json:"id"`   // the goal, post, proposal, token, schedule, run, turn or topic
 	BotID           string             `json:"botId"`
 	ThreadID        string             `json:"threadId"`
@@ -207,7 +207,12 @@ var needsYouQuery = `WITH waiting AS (SELECT kind, id::text AS id, coalesce(bot_
  SELECT 'schedule',id::text,'','',created_by,name,'','review',revision,
    updated_at, updated_at < now()-interval '7 days','','','',false,false,0,'',
    '','','','','','',false,'','','','','','',1,'',revision::bigint
- FROM workflow_schedules WHERE status='pending_approval' OR (status='paused' AND approved_at IS NULL) OR pending_model IS NOT NULL)
+ FROM workflow_schedules WHERE status='pending_approval' OR (status='paused' AND approved_at IS NULL) OR pending_model IS NOT NULL OR pending_host IS NOT NULL
+ UNION ALL
+ SELECT kind,id::text,'','',source,title,'','review',1,
+   asked_at, asked_at < now()-interval '7 days','','','',false,false,0,link,
+   '','','','','','',false,'','','','','','',1,'',1::bigint
+ FROM pending_review_requests)
  SELECT waiting.*, count(*) OVER ()::int, count(*) FILTER (WHERE NOT older) OVER ()::int FROM waiting ORDER BY older, asked_at DESC, id LIMIT ` + strconv.Itoa(needsYouMost)
 
 func readNeedsYou(ctx context.Context, p *pgxpool.Pool) (needsYou, error) {

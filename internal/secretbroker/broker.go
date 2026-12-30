@@ -228,6 +228,13 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 		return r, err
 	}
 	r.ProxyRule = rule
+	return b.resolveGrant(ctx, q, p, req, r.entry)
+}
+
+// resolveGrant applies the same grant precedence and caps to fetches and approval reviews.
+// Reviews supply only the catalog's policy fields.
+func (b *Broker) resolveGrant(ctx context.Context, q querier, p principals, req Requested, catalog entry) (resolved, error) {
+	r := resolved{entry: catalog}
 	repos := p.repos
 	if repos == nil {
 		repos = []string{}
@@ -281,7 +288,7 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 		g.Access = &read
 	}
 	if !ok {
-		return r, &DeniedError{Reason: name + " is not granted to this run's workflow, repository or account"}
+		return r, &DeniedError{Reason: req.Name + " is not granted to this run's workflow, repository or account"}
 	}
 	r.grant = g
 	r.delivery = effectiveDelivery(g.Delivery, req.Delivery, r.DeliveryDefault)

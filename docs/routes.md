@@ -5,6 +5,12 @@
 
 ## Routes
 
+The read-only MCP tools `show_devbox`, `show_standing_input`, `show_run_access` and
+`show_schedule` open [owner review cards](workflows.md). Their embedded forms use a signed
+review scoped to the request. For rentals, standing inputs, run access and schedule host
+changes the signature also binds the version. Each form calls the same service as the
+signed-in page. Only the card receives the private panel address for these decisions.
+
 Every page and read route needs a signed-in account and shows only its own hosts: a page sends a
 browser that is not signed in to `/login`, and an API route answers 401. Only `/healthz`, `/readyz`, `/login`, `/bots-shell`,
 the account and enrollment routes, the host binaries and the streams (with a host key) are open.

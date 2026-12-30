@@ -535,16 +535,20 @@ describe("mcp review app", () => {
     }
   });
 
-  for (const kind of ["devbox"]) {
+  for (const kind of ["devbox", "standing_input", "run_access", "schedule"]) {
     for (const first of ["status", "renewal"]) {
       test(`${kind} replaces the signed version with ${first} first`, async () => {
         const status = delayedRead();
         const renewal = delayedRead();
+        const schedule = kind === "schedule";
         const result = (version: string) => ({
-          structuredContent: { id: PROPOSAL, requestKind: kind, reviewURL: ORIGIN + "/hosts" },
-          _meta: { "intelligence/review": { embedURL: `${ORIGIN}/embed/${kind}/${PROPOSAL}?token=demo&version=${version}` } },
+          structuredContent: schedule ? { id: PROPOSAL, hostPending: true, scheduleURL: ORIGIN + "/schedules/" + PROPOSAL }
+            : { id: PROPOSAL, requestKind: kind, reviewURL: ORIGIN + "/hosts" },
+          _meta: { "intelligence/review": { embedURL: `${ORIGIN}/embed/${schedule ? "workflow-schedules" : kind}/${PROPOSAL}?token=demo&version=${version}` } },
         });
-        const row = (version: string) => sqlResult({ status: "pending", version });
+        const row = (version: string) => sqlResult(schedule
+          ? { id: PROPOSAL, status: "active", version_us: version, pending_host: { host: "auto" } }
+          : { status: "pending", version });
         const h = start(() => row("1"), ORIGIN);
         await settle();
         h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: result("1") });
@@ -1459,6 +1463,24 @@ describe("mcp review app", () => {
       expect(text()).toContain("Plan number 4");
       expect(frame.isConnected).toBe(false);
       expect(document.querySelector("iframe.embed-frame.pending") === null).toBe(false);
+    });
+
+    test("an expired schedule drops both controls and shows expiry in Bots", async () => {
+      let expired = false;
+      const h = start(() => sqlResult({ id: SCHEDULE, status: "active", approved_at: "earlier", expired,
+        name: "Field report", pending_host: { host: "auto" }, pending_model: { model: "sample" } }), ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: {
+        structuredContent: { id: SCHEDULE, hostPending: true, scheduleURL: ORIGIN + "/schedules/" + SCHEDULE },
+        _meta: { "intelligence/review": { embedURL: ORIGIN + "/embed/workflow-schedules/" + SCHEDULE + "?token=b1.demo&version=1" } },
+      } });
+      await settle();
+      expect(document.querySelector("iframe.embed-frame") !== null).toBe(true);
+      expired = true;
+      click("refresh");
+      await settle();
+      expect(document.querySelector("iframe.embed-frame") === null).toBe(true);
+      expect(text()).toContain("Expired");
     });
 
     test("a missing schedule ends the review, a failed refresh does not", async () => {

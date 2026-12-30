@@ -99,6 +99,19 @@ func (p requestPanel) post(t *testing.T, h *testServer, action string, want int)
 		}
 	}
 	w := call(t, anon(h), "POST", p.path+action, p.fields.Encode(), framedForm, cookies...)
+	if w.Code >= 400 && (strings.Contains(w.Body.String(), p.fields.Get("token")) || strings.Contains(w.Body.String(), "private-fixture-value") || strings.Contains(w.Body.String(), "embedURL")) {
+		t.Fatal("private data in refusal")
+	}
+	if w.Code == http.StatusSeeOther {
+		// Refusals record the POST route. No event may include the
+		// panel's GET address, the signature, or a catalog reference.
+		panelPath := strings.TrimSuffix(strings.Replace(p.path, "/embed/form/", "/embed/", 1), "/")
+		var leaked bool
+		err := h.d.Owner.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM audit_events e WHERE strpos(to_jsonb(e)::text,$1)>0 OR strpos(to_jsonb(e)::text,'private-fixture-value')>0 OR strpos(to_jsonb(e)::text,$2)>0 OR strpos(to_jsonb(e)::text,'?token=')>0 OR strpos(to_jsonb(e)::text,'embedURL')>0)`, p.fields.Get("token"), panelPath).Scan(&leaked)
+		if err != nil || leaked {
+			t.Fatal("private data in audit")
+		}
+	}
 	if w.Code != want {
 		t.Fatalf("%s got %d want %d", action, w.Code, want)
 	}
@@ -139,7 +152,22 @@ func TestOwnerReviewBrowser(t *testing.T) {
 	srv.Start()
 	t.Cleanup(srv.Close)
 	_, key := mintMCP(t, h)
+	access := webtest.SeedRunAccess(t, h, h.d)
+	var wf string
+	if err := h.d.Owner.QueryRow(t.Context(), "SELECT workflow_id::text FROM workflow_runs WHERE id=$1", access.Live).Scan(&wf); err != nil {
+		t.Fatal(err)
+	}
+	combined := func(name string) string {
+		id := hostReview(t, h, wf, name)
+		f := machineFixture{h, h.d, wf, map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1")}}
+		f.ask(t, id, `{"provider":"claude","model":"claude-opus-5-5"}`)
+		return id
+	}
 	cases := []string{
+		h.cookie.Name, h.cookie.Value, rental(t, h), pendingInput(t, h), hostReview(t, h, wf, "Lunch"), access.PDWApproval,
+		"standing_input", pendingInput(t, h), pendingInput(t, h),
+		"run_access", access.ProxyApproval, access.PDWApproval,
+		"schedule", combined("News"), combined("Summary"),
 		"devbox", rental(t, h), rental(t, h),
 	}
 	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
@@ -199,6 +227,7 @@ func TestRentalCard(t *testing.T) {
 	}
 	p.post(t, h, "deny", 409)
 	p.post(t, h, "approve", 409)
+	assertSurfaces(t, h, "devbox")
 	code, res := sqlPost(t, h, q(`SELECT summary->>'via' FROM audit_events WHERE action IN ('devbox_proposal.approve','devbox_proposal.deny') AND result='done' ORDER BY action`))
 	if code != 200 || len(res.Rows) != 2 || res.Rows[0][0] != "mcp_card" || res.Rows[1][0] != "bots_chat" {
 		t.Fatal("missing rental surfaces")

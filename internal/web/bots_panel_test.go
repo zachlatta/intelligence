@@ -301,6 +301,16 @@ func TestBotCardDecisionsAreCounted(t *testing.T) {
 		decide("signoffs", s.Card(t, "signoff", "short", "").ID, action, url.Values{"text": {"Check the dates."}})
 	}
 	decide("signoffs", s.Question(t, nil).ID, "reply", url.Values{"text": {"Leave them."}})
+	code, totals := sqlPost(t, ts, q(countsSQL))
+	counts := map[string]float64{}
+	for _, row := range totals.Rows {
+		if row[1] == "bots_chat" {
+			counts[row[0].(string)] += row[2].(float64)
+		}
+	}
+	if code != 200 || counts["schedule"] != 2 || counts["schedule_model"] != 1 || counts["agent_token"] != 3 || counts["signoff"] != 2 || counts["bot_update"] != 2 {
+		t.Errorf("unexpected owner decisions %d %v", code, counts)
+	}
 	got := s.cardCounts(t)
 	for what, want := range map[string]float64{"proposal approved": 3, "proposal rejected": 1, "proposal undone": 1, "agent token approve": 1, "agent token deny": 1, "agent token revoke": 1, "schedule approve": 1, "schedule keep_model": 1, "schedule delete": 1, "sign-off approve": 1, "sign-off reply": 1, "question reply": 1} {
 		if got[what] != want {

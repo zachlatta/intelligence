@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/devbox"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -22,6 +23,10 @@ import (
 // only the identity, current status and ordinary signed-in page.
 type reviewRequest struct {
 	panelControls
+	Standing                                                      *workflow.StandingInput
+	Access                                                        *secretbroker.ApprovalReview
+	Permission, Delivery                                          string
+	InContainer                                                   bool
 	Kind, ID, Version, Status, Page, Theme, Token, Decline, Error string
 	Compact, Changed                                              bool
 	Rental                                                        *devbox.Proposal
@@ -29,7 +34,9 @@ type reviewRequest struct {
 }
 
 var requestTools = map[string]string{
-	"devbox": "Show a dev box rental for the owner to approve with the same or lower limits, or deny.",
+	"standing_input": "Show the full standing input, where it applies and who asked, for the owner to approve or withdraw.",
+	"run_access":     "Show the access requested by a run for the owner to approve or deny, by secret approval id. Never returns credential values.",
+	"devbox":         "Show a dev box rental for the owner to approve with the same or lower limits, or deny.",
 }
 
 //go:embed ts/hosts/rental-retry.txt
@@ -45,6 +52,46 @@ func (a *app) readRequest(r *http.Request, account int64, kind, id string) (revi
 		return d, pgx.ErrNoRows
 	}
 	switch kind {
+	case "standing_input":
+		d.Page, d.Decline = "/workflows#standing-inputs", "withdraw"
+		s := new(workflow.StandingInput)
+		d.Standing = s
+		err := a.cfg.DB.QueryRow(r.Context(), `SELECT i.xmin::text,v.effective_status,i.text,coalesce(i.workflow_id::text,''),i.repo,i.created_by,i.expires_at
+ FROM workflow_standing_inputs i JOIN workflow_standing_input_status v USING(id)
+ WHERE i.account_id=$1 AND i.id=$2`, account, id).Scan(&d.Version, &d.Status, &s.Text, &s.WorkflowID, &s.Repo, &s.CreatedBy, &s.ExpiresAt)
+		if err != nil {
+			return d, err
+		}
+		d.Expires = s.ExpiresAt.UTC().Format(time.RFC3339)
+	case "run_access":
+		access, err := a.secretAdmin.ReviewApproval(r.Context(), account, id)
+		if err != nil {
+			return d, err
+		}
+		d.Page = "/workflow-runs/" + access.RunID
+		d.Access = &access
+		d.Status, d.Version = access.Status, access.Version
+		d.Permission = "Use " + access.Name + " for API calls"
+		if access.Engine == "pdw" {
+			d.Permission = "PDW"
+			switch access.Access {
+			case "write":
+				d.Permission += " · may read and write"
+			case "read":
+				d.Permission += " · read-only"
+			}
+		}
+		switch access.Delivery {
+		case "proxy":
+			d.Delivery = "gateway proxy"
+		case "exec_env":
+			d.Delivery, d.InContainer = "environment variable (exec_env)", true
+		case "tmpfs_file":
+			d.Delivery, d.InContainer = "in-memory file (tmpfs_file)", true
+		default:
+			d.Delivery = "No matching live grant"
+		}
+
 	case "devbox":
 		p := new(devbox.Proposal)
 		d.Rental = p
@@ -182,6 +229,15 @@ func (a *app) requestPanel(kind string) http.HandlerFunc {
 func (a *app) decideRequest(r *http.Request, v viewer, d reviewRequest, action string) error {
 	ctx, account, by := r.Context(), v.acct.ID, v.acct.Username
 	switch d.Kind {
+	case "standing_input":
+		if action == "withdraw" {
+			return a.wf.WithdrawShownStandingInput(ctx, account, d.ID, by, "", d.Version)
+		}
+		_, err := a.wf.ApproveShownStandingInput(ctx, account, d.ID, by, d.Version)
+		return err
+	case "run_access":
+		return a.secretAdmin.DecideShownApproval(ctx, account, by, d.ID, action == "approve", d.Version)
+
 	case "devbox":
 		if a.devboxDet == nil {
 			return devbox.ErrProposalNotFound

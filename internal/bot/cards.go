@@ -63,6 +63,8 @@ var (
 		"show_proposal",
 		"show_schedule",
 		"show_devbox",
+		"show_run_access",
+		"show_standing_input",
 		"show_agent_token",
 		"show_signoff",
 	}
@@ -545,8 +547,7 @@ func inferMCPServer(resourceURI, explicitServer, metaServer string, viaPDW bool)
 	return ""
 }
 
-// ReviewTargetFromResult identifies the Intelligence review target (proposal, signoff, schedule,
-// agent_token, or ask) referenced by a ui://intelligence/review tool_result.
+// ReviewTargetFromResult identifies the request referenced by a shared review card.
 func ReviewTargetFromResult(raw json.RawMessage) (kind, id string) {
 	var m map[string]any
 	if json.Unmarshal(raw, &m) != nil || m == nil {
@@ -558,7 +559,7 @@ func ReviewTargetFromResult(raw json.RawMessage) (kind, id string) {
 	}
 	idVal := strings.ToLower(str("id"))
 	switch {
-	case str("requestKind") == "devbox" && uuidRe.MatchString(idVal):
+	case (str("requestKind") == "devbox" || str("requestKind") == "standing_input" || str("requestKind") == "run_access") && uuidRe.MatchString(idVal):
 		return str("requestKind"), idVal
 	case str("signoffURL") != "" && uuidRe.MatchString(idVal):
 		return "signoff", idVal
@@ -610,6 +611,10 @@ func verifyAccountReviewTarget(ctx context.Context, tx pgx.Tx, account int64, ki
 		query = `SELECT 1 FROM workflow_proposals WHERE account_id = $1 AND id = $2::uuid`
 	case "signoff", "ask":
 		query = `SELECT 1 FROM workflow_runs WHERE account_id = $1 AND id = $2::uuid`
+	case "standing_input":
+		query = `SELECT 1 FROM workflow_standing_inputs WHERE account_id=$1 AND id=$2::uuid`
+	case "run_access":
+		query = `SELECT 1 FROM secret_approvals WHERE account_id=$1 AND id=$2::uuid`
 	case "devbox":
 		query = `SELECT 1 FROM devbox_proposals WHERE account_id=$1 AND id=$2::uuid`
 	case "schedule":

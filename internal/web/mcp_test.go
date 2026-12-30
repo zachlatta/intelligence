@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 	"golang.org/x/net/html"
 	"net/http"
@@ -545,7 +546,7 @@ func TestMCPAppsToolsListAttachesTheReviewApp(t *testing.T) {
 	// query has no card of its own (no resourceUri) but is visible to the app as well as the model:
 	// the card reads its details and live status through it, and a host or proxy that only lets an
 	// app call tools marked for it would otherwise refuse those reads.
-	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI, "show_proposal": mcpReviewAppURI, "show_devbox": mcpReviewAppURI, "show_schedule": mcpReviewAppURI, "show_agent_token": mcpReviewAppURI, "show_signoff": mcpReviewAppURI, "query": ""}
+	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI, "show_proposal": mcpReviewAppURI, "show_devbox": mcpReviewAppURI, "show_standing_input": mcpReviewAppURI, "show_run_access": mcpReviewAppURI, "show_schedule": mcpReviewAppURI, "show_agent_token": mcpReviewAppURI, "show_signoff": mcpReviewAppURI, "query": ""}
 	if len(withUI) != len(want) {
 		t.Fatalf("tools with a UI = %v, want %v", withUI, want)
 	}
@@ -822,7 +823,7 @@ func TestMCPReviewAppBehaviour(t *testing.T) {
 	runBunTest(t, "ts/mcp_app.test.ts", "")
 }
 
-var mcpAppSQLRe = regexp.MustCompile("`(SELECT /\\* mcp-app:([a-z-]+) \\*/[^`]*)`")
+var mcpAppSQLRe = regexp.MustCompile("`(SELECT /\\* mcp-app:([a-z_-]+) \\*/[^`]*)`")
 
 // TestMCPReviewAppQueriesMatchTheSchema runs every read the served review app makes, through the
 // MCP query tool as the app does, against real proposals, a waiting ask and their prefills, so a
@@ -855,8 +856,11 @@ func TestMCPReviewAppQueriesMatchTheSchema(t *testing.T) {
 	}
 
 	ts := h.(*testServer)
+	access := webtest.SeedRunAccess(t, h, ts.d)
 	ids := map[string][]string{
 		"devbox":           {rental(t, ts)},
+		"standing_input":   {pendingInput(t, ts)},
+		"run_access":       {access.ProxyApproval, access.PDWApproval},
 		"proposal-details": {proposal.ID}, "proposal-status": {proposal.ID}, "proposal-prefill": {proposal.ID},
 		"run": {run}, "prefill": {proposalPrefill.ID, askPrefill.ID}, "schedule": {schedule},
 		"agent-token": {asked.ID, granted.ID}, "signoff": {run},

@@ -20,7 +20,7 @@ func TestMCPOnlySQLReadSurface(t *testing.T) {
 		"propose_mutation": true, "withdraw_mutation": true, "propose_mutation_help": true, "comment_proposal": true,
 		"workflow_input": true, "workflow_prefill": true, "suggest_model": true,
 		"show_proposal": true, "show_schedule": true, "show_agent_token": true, "show_signoff": true,
-		"show_devbox": true}
+		"show_devbox": true, "show_run_access": true, "show_standing_input": true}
 	for _, tool := range mcpTools() {
 		if !want[tool.Name] {
 			t.Errorf("unexpected tool %s", tool.Name)

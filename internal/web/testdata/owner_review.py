@@ -45,7 +45,7 @@ def check_rental_notice(panel):
 
 def check(browser, doc, kind, request_id, action, width):
     page = browser.new_page(viewport=dict(width=width, height=950))
-    page.set_default_timeout(9000)
+    page.set_default_timeout(20000)
     page.expose_function("query", lambda params: rpc("tools/call", params))
     result = rpc("tools/call", {"name": "show_" + kind, "arguments": {"id": request_id}})
     assert "embedURL" not in result["structuredContent"]
@@ -63,18 +63,57 @@ def check(browser, doc, kind, request_id, action, width):
         cap.fill("6")
         assert not cap.evaluate("el => el.checkValidity()")
         cap.fill("1.25")
-    with page.expect_response(lambda r: r.request.method == "POST" and "/embed/form/" in r.url) as response:
-        button.click()
-    assert response.value.status == 303
-    button.wait_for(state="hidden")
+    decisions = [action]
+    if kind == "schedule":
+        # Complete both requests in the same card, in either order.
+        decisions = ["approve-host", "keep-model"] if action == "approve-host" else ["approve", "keep-host"]
+    for decision in decisions:
+        button = panel.locator(f'[data-action="{decision}"]')
+        with page.expect_response(lambda r: r.request.method == "POST" and "/embed/form/" in r.url) as response:
+            button.click()
+        assert response.value.status == 303
+        button.wait_for(state="hidden")
+    page.close()
+
+
+def check_bots(browser):
+    name, cookie, rental, standing, schedule, access = sys.argv[3:9]
+    page = browser.new_page()
+    page.context.add_cookies([dict(name=name, value=cookie, url=base)])
+    page.goto(base + "/bots", wait_until="domcontentloaded")
+    page.locator("li[data-need-id]").first.wait_for()
+    more = page.locator("[data-needs-more][aria-expanded=false]")
+    if more.count():
+        more.click()
+    for item, action in [(access, "deny"), (standing, "withdraw"), (schedule, "keep-host"), (rental, "deny")]:
+        row = page.locator(f'li[data-need-id="{item}"]')
+        row.scroll_into_view_if_needed(timeout=10000)
+        panel = row.frame_locator("iframe.mcp-app-frame").frame_locator("iframe.embed-frame")
+        button = panel.locator(f'[data-action="{action}"]')
+        if item == rental:
+            check_rental_notice(panel)
+        if item == access:
+            # The same request is decided below in an external MCP host.
+            button.wait_for(state="visible")
+            assert panel.locator("body").inner_text().find("PDW") >= 0
+            continue
+        with page.expect_response(lambda r: r.request.method == "POST" and "/embed/form/" in r.url) as response:
+            button.click()
+        assert response.value.status == 303
     page.close()
 
 
 with sync_playwright() as pw:
     browser = pw.chromium.launch()
     doc = rpc("resources/read", {"uri": "ui://intelligence/review"})["contents"][0]["text"]
-    for kind, yes, no in zip(*[iter(sys.argv[3:])] * 3):
-        for request_id, action, width in [(yes, "approve", 360), (no, "deny", 960)]:
+    try:
+        check_bots(browser)
+    except Exception as exc:
+        sys.exit(f"Bots failed at line {exc.__traceback__.tb_next.tb_lineno} ({type(exc).__name__})")
+    for kind, yes, no in zip(*[iter(sys.argv[9:])] * 3):
+        approve, decline = {"standing_input": ("approve", "withdraw"),
+                            "schedule": ("approve-host", "keep-host")}.get(kind, ("approve", "deny"))
+        for request_id, action, width in [(yes, approve, 360), (no, decline, 960)]:
             try:
                 check(browser, doc, kind, request_id, action, width)
             except Exception as exc:

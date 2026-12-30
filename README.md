@@ -6,6 +6,9 @@ workflows, bots, and subscription plan usage over time, and all of its state liv
 is readable with read-only SQL (`/api/sql`). People sign in to accounts with a password, and each
 account sees only its own hosts and everything they report.
 
+Owners can [review requests in Bots or an MCP App](docs/workflows.md), including dev box rentals,
+standing inputs, run access to secrets or PDW, and schedule changes to a host or model.
+
 > **Documentation lives in `docs/`.** Do not add subsystem documentation to this file on routine
 > changes — update the relevant file under [`docs/`](docs/) instead to avoid shared-file merge
 > conflicts (see `AGENTS.md`).
