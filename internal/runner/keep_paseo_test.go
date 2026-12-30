@@ -97,6 +97,57 @@ func TestADeadPaseoDaemonIsStartedAgain(t *testing.T) {
 	}
 }
 
+// A container is ready once its daemon takes connections, not when it only says where it will.
+func TestTheContainerIsReadyOnceItsDaemonAnswers(t *testing.T) {
+	t.Parallel()
+	c := testConfig(t, origin(t))
+	c.Paseo = true
+	c.StartPaseo = func(_ context.Context, home string, _ []string) error {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return err
+		}
+		addr := l.Addr().String()
+		_ = l.Close()
+		time.AfterFunc(700*time.Millisecond, func() {
+			l, err := net.Listen("tcp", addr)
+			if err != nil {
+				return // another process took the port: the test then fails for want of a daemon
+			}
+			t.Cleanup(func() { _ = l.Close() })
+			for {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				_, _ = io.WriteString(conn, "daemon")
+				_ = conn.Close()
+			}
+		})
+		if err := os.WriteFile(filepath.Join(home, "paseo.pid"), []byte(`{"listen":"`+addr+`"}`), 0o600); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(home, "local-credential"), []byte("tok_1"), 0o600)
+	}
+	c.StopPaseo = func(context.Context, string, []string) error { return nil }
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Supervise(ctx, c) }()
+	waitFor(t, "ready container", func() bool { s, _ := ReadStatus(c.IO); return s.Phase == PhaseReady })
+	conn, err := net.Dial("unix", filepath.Join(c.IO, PaseoSockName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := io.ReadAll(conn); string(b) != "daemon" {
+		t.Errorf("the host reaches %q as the container is ready", b)
+	}
+	_ = conn.Close()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A daemon that ends again and again is given up on, and the runner's status says how often it was started.
 func TestAPaseoDaemonThatKeepsEndingIsGivenUp(t *testing.T) {
 	t.Parallel()
@@ -105,8 +156,18 @@ func TestAPaseoDaemonThatKeepsEndingIsGivenUp(t *testing.T) {
 	var starts atomic.Int32
 	c.StartPaseo = func(_ context.Context, home string, _ []string) error {
 		starts.Add(1)
-		// It said where it listens, and ended.
-		if err := os.WriteFile(filepath.Join(home, "paseo.pid"), []byte(`{"listen":"127.0.0.1:1"}`), 0o600); err != nil {
+		// It takes one connection, and ends.
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return err
+		}
+		go func() {
+			if conn, err := l.Accept(); err == nil {
+				_ = conn.Close()
+			}
+			_ = l.Close()
+		}()
+		if err := os.WriteFile(filepath.Join(home, "paseo.pid"), []byte(`{"listen":"`+l.Addr().String()+`"}`), 0o600); err != nil {
 			return err
 		}
 		return os.WriteFile(filepath.Join(home, "local-credential"), []byte("tok_1"), 0o600)

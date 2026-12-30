@@ -170,7 +170,12 @@ func TestNoEnvironmentFileChangesNothing(t *testing.T) {
 		r.c.Paseo = true
 		r.c.StartPaseo = func(_ context.Context, home string, env []string) error {
 			agents[on] = env
-			return os.WriteFile(filepath.Join(home, "paseo.pid"), []byte(`{"listen":"127.0.0.1:1"}`), 0o600)
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				return err
+			}
+			t.Cleanup(func() { _ = l.Close() })
+			return os.WriteFile(filepath.Join(home, "paseo.pid"), []byte(`{"listen":"`+l.Addr().String()+`"}`), 0o600)
 		}
 		r.c.StopPaseo = func(context.Context, string, []string) error { return nil }
 		r.c.Environ = append(r.c.Environ, "PASEO_X=1")

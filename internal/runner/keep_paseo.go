@@ -14,6 +14,8 @@ import (
 const (
 	paseoCheckEvery = 10 * time.Second
 	paseoMissed     = 3
+	// paseoAnswerWithin is how long the daemon has to take connections once it said where.
+	paseoAnswerWithin = 30 * time.Second
 	// maxPaseoRestarts is how often within paseoRestartsIn it starts the daemon again: one that ends more often than that
 	// has too little memory for what the run does, and would only use up more.
 	maxPaseoRestarts = 5
@@ -89,6 +91,17 @@ func (c *Config) servePaseo(ctx context.Context, home string, env []string) erro
 	cred, err := waitPaseo(ctx, home, 2*time.Minute)
 	if err != nil {
 		return fmt.Errorf("the Paseo daemon published neither an owner socket nor a local credential: %w", err)
+	}
+	// On a busy host it can say where it listens a moment before it takes a connection.
+	for deadline := time.Now().Add(paseoAnswerWithin); !paseoAnswers(ctx, home); {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the Paseo daemon took no connection within %s", paseoAnswerWithin)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	return writeFileAtomic(filepath.Join(c.IO, PaseoCredName), []byte(cred), 0o600)
 }

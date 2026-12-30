@@ -827,7 +827,12 @@ func (m *Manager) finishStart(ctx context.Context, r *run) (CreateResult, error)
 		return m.failStart(ctx, r, fmt.Errorf("the run container was replaced by a newer generation (%d) on this host", n))
 	}
 	if r.st.Paseo {
-		if _, err := m.Paseo(ctx, r.st.RunID); err != nil {
+		// Its supervisor starts a daemon that ends again within seconds, as one may as the container starts.
+		_, err := m.Paseo(ctx, r.st.RunID)
+		for deadline := time.Now().Add(paseoAnswerWithin); err != nil && ctx.Err() == nil && !errors.Is(err, ErrNoRun) && time.Now().Before(deadline); _, err = m.Paseo(ctx, r.st.RunID) {
+			time.Sleep(500 * time.Millisecond)
+		}
+		if err != nil {
 			return m.failStart(ctx, r, fmt.Errorf("connecting to the run's Paseo daemon: %w", err))
 		}
 	}
