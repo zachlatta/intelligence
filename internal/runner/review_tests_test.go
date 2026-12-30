@@ -39,6 +39,7 @@ func TestReviewGoFlags(t *testing.T) {
 		{"", []string{"./pkg", "-args", "-foo"}, false, false},
 		{"", []string{"./pkg", "--", "-json"}, false, false},
 		{"", []string{"-run", "-json"}, true, false},
+		{"", []string{"-C", "-json", "./..."}, true, false},
 		{"", []string{"-json", "--json=false"}, true, false},
 		{`"-ldflags=-s -json -w"`, nil, true, false},
 		{`'-ldflags=-s -w' "-json=True"`, nil, true, true},
@@ -68,10 +69,12 @@ func TestReviewGoCommands(t *testing.T) {
 		}
 	}
 	write("go.mod", "module example.org/demo\n")
-	write("read_test.go", `package demo
+	const readTest = `package demo
 import "testing"
 func TestRead(t *testing.T){ t.Log("quiet output") }
-`)
+`
+	write("read_test.go", readTest)
+	write("nested/read_test.go", readTest)
 	// Like testgate and the capacity wrapper, resolve Go from the PATH
 	// inherited from go run. Neither launcher knows about the observer.
 	const launcher = `package main
@@ -135,19 +138,28 @@ func main(){
 		{"quoted", "'-ldflags=-s -w' \"-json=True\"", "json", []string{"test"}},
 		{"override", "-json", "quiet", []string{"test", "-json=0"}},
 		{"last override", "", "quiet", []string{"test", "-json", "--json=false", "-list="}},
+		{"chdir", "", "quiet", []string{"test", "-C", "nested", "./..."}},
+		{"chdir equals", "", "quiet", []string{"test", "-C=nested", "./..."}},
+		{"chdir long", "", "quiet", []string{"test", "--C", "nested", "./..."}},
+		{"chdir long equals", "", "quiet", []string{"test", "--C=nested", "./..."}},
+		{"chdir override", "-json", "quiet", []string{"test", "-C", "nested", "-json=0", "./..."}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.CommandContext(t.Context(), shim, append(tc.args, "-p=1", "-count=1", ".")...)
+			args := tc.args
+			if args[len(args)-1] != "./..." {
+				args = append(args, ".")
+			}
+			cmd := exec.CommandContext(t.Context(), shim, append(args, "-p=1", "-count=1")...)
 			cmd.Dir, cmd.Env = dir, withEnv(env, "GOFLAGS="+tc.defaults)
 			var stderr bytes.Buffer
 			cmd.Stderr = &stderr
 			stdout, err := cmd.Output()
-			if err != nil {
-				t.Fatalf("%v: %s", err, stderr.String())
-			}
 			var seen []TestObservation
 			for len(reports) > 0 {
 				seen = append(seen, <-reports)
+			}
+			if err != nil {
+				t.Fatalf("%v: %s", err, stderr.String())
 			}
 			if tc.mode == "list" {
 				if len(seen) != 0 || !bytes.Contains(stdout, []byte("TestRead")) {
@@ -174,6 +186,7 @@ func main(){
 		{"test", "-run"}, {"test", "-timeout"}, {"test", "-count"}, {"test", "-tags"},
 		{"test", "-list"}, {"test", "-skip"}, {"test", "-parallel"}, {"test", "-p"},
 		{"test", "-json=0", ".", "-run"},
+		{"test", "-C"}, {"test", "-C", "nested", "-run"},
 	} {
 		arg := args[len(args)-1]
 		t.Run("missing "+arg, func(t *testing.T) {

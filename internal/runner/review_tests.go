@@ -67,7 +67,7 @@ exec /usr/local/go/bin/go "$@"
 // GOFLAGS permits quotes around an entire field, with no escape processing.
 var goFlagFields = regexp.MustCompile(`'[^']*'|"[^"]*"|[^ \t\r\n]+`)
 
-func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool, afterJSON int) {
+func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool, jsonAt int) {
 	flags := goFlagFields.FindAllString(defaults, -1)
 	for i, f := range flags {
 		if len(f) >= 2 && (f[0] == '"' || f[0] == '\'') && f[len(f)-1] == f[0] {
@@ -91,7 +91,11 @@ func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool, 
 		switch name {
 		case "-c", "-args", "-bench", "-benchmem", "-benchtime", "-fuzz", "-fuzztime", "-fuzzminimizetime":
 			return false, false, false, 0
-		case "-list", "-test.list":
+		case "-C", "-list", "-test.list":
+			// Go consumes -C and its directory before parsing any other flags.
+			if name == "-C" && i != nDefaults {
+				return false, false, false, 0
+			}
 			if !hasValue {
 				i++
 				if i == len(flags) {
@@ -99,7 +103,11 @@ func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool, 
 				}
 				value = flags[i]
 			}
-			list = value
+			if name == "-C" {
+				jsonAt = i - nDefaults + 1
+			} else {
+				list = value
+			}
 		case "-json", "-v", "-test.v":
 			on := true
 			if hasValue {
@@ -111,7 +119,7 @@ func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool, 
 			if name == "-json" {
 				raw = on
 				if i >= nDefaults {
-					afterJSON = i - nDefaults + 1
+					jsonAt = i - nDefaults + 1
 				}
 			} else {
 				verbose = on
@@ -122,7 +130,7 @@ func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool, 
 			}
 		}
 	}
-	return list == "", raw, verbose, afterJSON
+	return list == "", raw, verbose, jsonAt
 }
 
 // ReviewGo is called inside the run only. Remove our PATH entry before
@@ -168,12 +176,12 @@ func reviewTests(ctx context.Context, dir string, args, env []string, client *ht
 			defaults = string(b)
 		}
 	}
-	observe, raw, verbose, afterJSON := reviewGoFlags(defaults, args[1:])
+	observe, raw, verbose, jsonAt := reviewGoFlags(defaults, args[1:])
 	enabled := observe && send()
 	if enabled && !raw {
-		// Insert just after "test" or the last explicit -json=false.
+		// Keep a leading -C first and override any explicit -json=false.
 		// Appending could supply a missing value to a trailing flag like -run.
-		args = slices.Insert(slices.Clip(args), 1+afterJSON, "-json")
+		args = slices.Insert(slices.Clip(args), 1+jsonAt, "-json")
 	}
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stderr = dir, env, os.Stdin, stderr
