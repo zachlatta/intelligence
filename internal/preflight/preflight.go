@@ -82,7 +82,10 @@ type Options struct {
 	// (origin/main from origin's main), since a migration only goes out of order against one that
 	// landed after the branch last fetched.
 	NoFetch bool
-	Now     func() time.Time
+	// AtGate is a review gate of a run that has yet to land. A migration that main overtook only warns there: the land gives
+	// it a later name, which its approval covers, and checks the result, where the same is an error.
+	AtGate bool
+	Now    func() time.Time
 }
 
 // A Problem is one thing to fix: where it is, what is wrong and how to fix it.
@@ -847,6 +850,7 @@ func checkMigrations(g gitRunner, o Options, mergeBase string) (Result, error) {
 	}
 	sort.Strings(added)
 	stamp := o.Now().UTC().Format("20060102T1504")
+	var late []string // overtaken by main's newest, at a gate
 	for _, name := range added {
 		p := migrationsDir + "/" + name
 		m := migrationName.FindStringSubmatch(name)
@@ -862,7 +866,9 @@ func checkMigrations(g gitRunner, o Options, mergeBase string) (Result, error) {
 				Fix:    fmt.Sprintf("git mv %s %s/%s_%s.sql", p, migrationsDir, stamp, m[2])})
 			continue
 		}
-		if name < newest {
+		if name < newest && o.AtGate {
+			late = append(late, name)
+		} else if name < newest {
 			res.Problems = append(res.Problems, Problem{Check: CheckMigrations, Where: p,
 				Reason: fmt.Sprintf("orders before %s, which is on %s and applied in production already, so it would run out of order", newest, o.Base),
 				Fix:    fmt.Sprintf("it has not landed, so rename it to the current UTC time: git mv %s %s/%s_%s.sql", p, migrationsDir, stamp, m[2])})
@@ -888,6 +894,11 @@ func checkMigrations(g gitRunner, o Options, mergeBase string) (Result, error) {
 	}
 	if len(added) == 0 && len(gone) == 0 {
 		res.Note = "no migration added"
+	}
+	if len(late) > 0 && len(res.Problems) == 0 {
+		res.Status = Warn
+		res.Note = fmt.Sprintf("%s order%s before %s, which is on %s: nothing to do now, the land gives a later time and checks the result",
+			strings.Join(late, ", "), map[bool]string{true: "s"}[len(late) == 1], newest, o.Base)
 	}
 	return finish(res), nil
 }

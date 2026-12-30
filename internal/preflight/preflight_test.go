@@ -505,6 +505,28 @@ func TestMigrationsFlagsOneOrderedBeforeMain(t *testing.T) {
 	}
 }
 
+// At a gate the land is still to come, which renames such a migration itself. What it cannot put right is refused there too.
+func TestMigrationsAtAGateOnlyWarnOfOneOrderedBeforeMain(t *testing.T) {
+	r := newRepo(t)
+	const late = "internal/db/migrations/20261119T0900_gadgets.sql"
+	r.write(late, "CREATE TABLE gadgets (id bigint PRIMARY KEY);\n")
+	r.commit("add gadgets")
+	o := r.opts()
+	o.AtGate = true
+	c := check(t, run(t, o), CheckMigrations)
+	if c.Status != Warn || len(c.Problems) != 0 || !strings.Contains(c.Note, "20261119T0900_gadgets.sql orders before 20261120T1000_widgets.sql") {
+		t.Fatalf("at a gate: %+v", c)
+	}
+	r.write(late, "ALTER TABLE widgets DROP COLUMN name;\n")
+	r.commit("drop a column")
+	wantProblem(t, run(t, o), CheckMigrations, late, "the version before it still serves")
+	r.write(late, "CREATE TABLE gadgets (id bigint PRIMARY KEY);\n")
+	r.write("internal/db/migrations/0051_more.sql", "SELECT 1;\n")
+	wantProblem(t, run(t, o), CheckMigrations, "0051_more.sql", "bad name")
+	r.git("mv", "internal/db/migrations/20261120T1000_widgets.sql", "internal/db/migrations/20261130T1000_widgets.sql")
+	wantProblem(t, run(t, o), CheckMigrations, "20261120T1000_widgets.sql", "on origin/main")
+}
+
 func TestMigrationsFlagsBadNamesAndLandedRenames(t *testing.T) {
 	r := newRepo(t)
 	r.write("internal/db/migrations/0051_more.sql", "SELECT 1;\n")

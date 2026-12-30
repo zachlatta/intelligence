@@ -38,7 +38,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "preflight: not in a git repository")
 		os.Exit(2)
 	}
-	o := preflight.Options{Root: strings.TrimSpace(string(top)), Base: *base, NoFetch: !*fetch}
+	o := preflight.Options{Root: strings.TrimSpace(string(top)), Base: *base, NoFetch: !*fetch,
+		AtGate: os.Getenv("INTELLIGENCE_GATE_CHECK") != "" && os.Getenv("INTELLIGENCE_LAND_RANGE") == ""}
 	o.LoadPrivate(os.Getenv, os.Hostname)
 	ctx := context.Background()
 	var results []preflight.Result

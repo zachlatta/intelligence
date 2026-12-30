@@ -3460,6 +3460,9 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   comparison with the approval comes after, so other SQL still goes back, and the checks run on the
   renamed commit. For a V2 land the host finds the same names on its own copy, and takes only the time
   they start at.
+  A V2 run's gates, also the ones that run again before the land, only warn of such a migration (`make preflight` with
+  `INTELLIGENCE_GATE_CHECK` and no `INTELLIGENCE_LAND_RANGE`), since the land puts it right; a land, a release, `workflow
+  checks` and a run by hand refuse it, and every other fault of a migration is refused at a gate too.
 - **A check that fails while the base branch moves** (`internal/runner/land_restart.go`) is no answer
   about the change. Preflight compares with `origin/main`, which all worktrees of a clone share, so
   another one's fetch can move it between a land's rebase and its preflight. After a failure `land`

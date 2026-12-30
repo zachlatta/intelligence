@@ -509,3 +509,58 @@ func TestV2LandRepeatsTheReviewAndKeepsTheSignoff(t *testing.T) {
 		})
 	}
 }
+
+// main got a newer migration, and changed one of the run's files. The gate that runs again before the land leaves the order of
+// the migrations to the land, which gives the run's a later name and checks that: no new sign-off.
+func TestV2LandRenamesAMigrationThatItsGatesLeave(t *testing.T) {
+	t.Parallel()
+	const dir = "internal/db/migrations/"
+	f := newFactoryRun(t, "", true)
+	if err := os.WriteFile(f.flag, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gates, err := os.ReadFile(filepath.Join(f.seed, runner.GatesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Preflight's rule in short, with the two settings that it knows a gate by.
+	f.g.commit(f.seed, "order.sh", `test -n "$INTELLIGENCE_GATE_CHECK" && test -z "$INTELLIGENCE_LAND_RANGE" && exit 0
+ours=$(git diff --name-only --diff-filter=A "$INTELLIGENCE_LAND_RANGE" -- internal/db/migrations/ | head -n 1)
+last=$(git ls-tree --name-only HEAD internal/db/migrations/ | tail -n 1)
+test -z "$ours" || test "$ours" = "$last"
+`)
+	f.g.commit(f.seed, runner.GatesFile, string(gates)+"  - {name: order, run: sh order.sh, public: true}\n")
+	f.g.commit(f.seed, "shared.txt", "one\n\ntwo\n\nthree\n\nfour\n")
+	f.g.commit(f.seed, dir+"20260101T0000_first.sql", "SELECT 1;\n")
+	e2eGit(t, f.seed, "push", "-q", "origin", "HEAD:main")
+	e2eGit(t, f.work, "pull", "-q", "--rebase", "origin", "main")
+	f.g.commit(f.work, "shared.txt", "one\n\ntwo\n\nthree\n\nFOUR\n")
+	f.g.commit(f.work, dir+"20260102T0000_ours.sql", "SELECT 2;\n")
+	f.build()
+	for _, gate := range []string{"meets", "fit", "main"} {
+		f.passGate(gate)
+	}
+	f.signOff()
+	f.passGate("public")
+	f.at(workflow.LandStepID)
+	f.g.commit(f.seed, "shared.txt", "ONE\n\ntwo\n\nthree\n\nfour\n")
+	f.g.commit(f.seed, dir+"20260103T0000_theirs.sql", "SELECT 3;\n")
+	e2eGit(t, f.seed, "push", "-q", "origin", "HEAD:main")
+	f.move(f.orch, `{"move":"land"}`)
+	f.g.deliver()
+	e2eGit(t, f.work, "pull", "-q", "--rebase", "origin", "main")
+	f.addAgent("reviewer-again")
+	f.move("reviewer-again", `{"move":"review","verdict":"pass","summary":"ONE and FOUR."}`)
+	f.g.deliver()
+	f.move(f.orch, `{"move":"land"}`)
+	f.g.deliverUntil("it lands", func() bool {
+		return countRows(t, f.g.d, `SELECT count(*) FROM repo_land_requests WHERE run_id = $1 AND status = 'landed'`, f.run) == 1
+	})
+	names := strings.Fields(f.g.remoteGit("ls-tree", "--name-only", "main", dir))
+	if len(names) != 3 || !strings.HasSuffix(names[2], "_ours.sql") || names[2] == dir+"20260102T0000_ours.sql" {
+		t.Errorf("main has the migrations %q", names)
+	}
+	if asks := countRows(t, f.g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind IN ('ask', 'back')`, f.run); asks != 1 {
+		t.Errorf("%d asks and backs, want the one ask", asks)
+	}
+}
