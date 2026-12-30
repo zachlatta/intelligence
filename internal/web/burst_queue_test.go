@@ -499,7 +499,7 @@ func TestAHostShortOfMemoryHoldsOnlyHeavyRuns(t *testing.T) {
 		}
 	}
 	for range 2 {
-		f.minute(total, 8*gib, used)
+		f.minute(total, 48*gib, used)
 		pressure(25)
 	}
 	next := startRun(t, f.h, wf, "comes while memory is short")

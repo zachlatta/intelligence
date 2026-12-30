@@ -423,8 +423,9 @@ func TestIdleQueueWake(t *testing.T) {
 				ownerExec(t, f.d, "UPDATE hosts SET disk_total=100,disk_free=1,capacity_at=now()")
 				expected = "disk"
 			case "pressure":
+				f.report(256*gib, 200*gib, nil)
 				f.clock.Add(30 * time.Second)
-				f.report(32*gib, 4*gib, nil)
+				f.report(256*gib, 200*gib, nil)
 				ownerExec(t, f.d, "UPDATE host_minutes SET psi_mem_some=50")
 				expected = "short of memory"
 			default:
