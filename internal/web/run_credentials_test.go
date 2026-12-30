@@ -150,3 +150,70 @@ func TestRunCredentialRoutes(t *testing.T) {
 		}
 	}
 }
+
+// While merging is switched off, the route that gives a landing its push token answers 409 and mints none. A token that
+// only reads, and a landing after the switch is on again, get theirs.
+func TestThePushTokenRouteRefusesWhileMergingIsStopped(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	acct := h.(*testServer).fixture.acct
+	key := keyOf(t, h, "host-a")
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := d.Owner.Exec(t.Context(), q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const run = "00000000-0000-4000-8000-0000000000f1"
+	exec(`INSERT INTO workflows (id, account_id, name, version, created_at, updated_at) VALUES ('00000000-0000-4000-8000-0000000000e1', $1, 'task', 1, now(), now())`, acct.ID)
+	exec(`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ('00000000-0000-4000-8000-0000000000e1', 1, $1, '{"steps":[]}', now())`, acct.ID)
+	exec(`INSERT INTO workflow_runs (id, account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
+		VALUES ($2, $1, '00000000-0000-4000-8000-0000000000e1', 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container')`, acct.ID, run)
+	exec(`INSERT INTO run_containers (run_id, account_id, host, container_id, generation, phase) VALUES ($2, $1, 'host-a', 'c1', 0, 'ready')`, acct.ID, run)
+	exec(`INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, status) VALUES ($1, $2, 'github.com/acme/widgets', 0, repeat('a', 40), 'landing')`, acct.ID, run)
+
+	publishTestImage(t, d, testImageDigest)
+	hdr := map[string]string{"Authorization": "Bearer " + key}
+	rec := call(t, anon(h), http.MethodPost, "/api/v2/runs/"+run+"/credentials", `{"container_id":"c1","generation":0,"image_digest":"`+testImageDigest+`"}`, hdr)
+	var root credentialJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &root); err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("the run's credential: %d %v", rec.Code, err)
+	}
+	hdr[runTokenHeader] = root.Token
+	minted := func() (n int) {
+		t.Helper()
+		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM derived_credentials`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	ask := func(when, routes string, want int) {
+		t.Helper()
+		before := minted()
+		rec := call(t, anon(h), http.MethodPost, "/api/v2/run-credentials/gateway-tokens", `{"container_id":"c1","routes":[`+routes+`]}`, hdr)
+		if rec.Code != want {
+			t.Fatalf("%s: %d, want %d", when, rec.Code, want)
+		}
+		if want == http.StatusConflict {
+			if body := rec.Body.String(); !strings.Contains(body, "merging is switched off") || strings.Contains(body, "igt_") {
+				t.Fatalf("%s: the refusal does not say why, or has a token", when)
+			}
+			if minted() != before {
+				t.Fatalf("%s: a token was minted", when)
+			}
+		}
+	}
+	flip := func(on string) {
+		t.Helper()
+		if rec := call(t, h, http.MethodPost, "/api/merges/switch", `{"on":`+on+`,"why":"a bad deploy"}`, sameOriginFetch); rec.Code != http.StatusOK {
+			t.Fatalf("the switch: %d %s", rec.Code, rec.Body)
+		}
+	}
+	const push = `"git","land"`
+	ask("merging is on", push, http.StatusCreated)
+	flip("false")
+	ask("merging is stopped", push, http.StatusConflict)
+	ask("merging is stopped, a token to read", `"git"`, http.StatusCreated)
+	flip("true")
+	ask("merging is on again", push, http.StatusCreated)
+}
