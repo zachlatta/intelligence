@@ -47,7 +47,8 @@ var webDockerTests = []string{"TestBotGateOnDocker"}
 // webDockerTests too.
 var botGateCode = []string{
 	"internal/cli/sqlcli.go", "internal/hostclient/bot_containers.go", "internal/hostclient/bots.go", "internal/runcreds/runcreds.go",
-	"internal/secretbroker/pdw.go", "internal/web/bot_containers.go", "internal/web/bot_gate_docker_test.go",
+	"internal/secretbroker/broker.go", "internal/secretbroker/pdw.go", "internal/web/bot_containers.go",
+	"internal/web/bot_gate_docker_test.go", "internal/web/run_credentials.go",
 }
 
 // Run from the checkout root with the Go flags shared by the Makefile's test targets.

@@ -319,10 +319,15 @@ func TestHostBotGateCode(t *testing.T) {
 		"internal/hostclient/bot_containers.go":      {gates},
 		"internal/hostclient/bots.go":                {gates},
 		"internal/runcreds/runcreds.go":              {gates},
+		"internal/secretbroker/broker.go":            {gates},
 		"internal/secretbroker/pdw.go":               {gates},
 		"internal/web/bot_containers.go":             {web, browsers, gates},
 		"internal/web/bot_gate_docker_test.go":       {web, browsers, gates},
+		"internal/web/run_credentials.go":            {web, browsers, gates},
 		"internal/web/bots.go":                       {web, browsers},
+		"internal/secretbroker/workflow_pdw.go":      nil,
+		"internal/gateway/secrets.go":                nil,
+		"internal/hostclient/commands.go":            nil,
 		"internal/hostclient/bot_containers_test.go": nil,
 	} {
 		t.Run(path, func(t *testing.T) {
