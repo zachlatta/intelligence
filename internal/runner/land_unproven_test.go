@@ -338,7 +338,14 @@ func TestPushFailedNeedsItsProof(t *testing.T) {
 // A land that an older host started, whose container pushed by itself, answers for a first try only, too.
 func TestOlderContainerAnswersOnlyForItsFirstTry(t *testing.T) {
 	t.Parallel()
-	for tries, want := range map[int]string{1: LandConflict, 2: LandUncertain} {
+	for _, tc := range []struct {
+		outcome string
+		tries   int
+		want    string
+	}{
+		{LandConflict, 1, LandConflict}, {LandConflict, 2, LandUncertain},
+		{LandNotRun, 1, LandNotRun}, {LandNotRun, 2, LandUncertain}, {LandNotRun, 0, LandUncertain}, // it does not say which
+	} {
 		h := newLandHost(t, "https://github.com/acme/app")
 		olderReceipt(t, landRecordPath(filepath.Join(h.dir, "land"), 7), landRecord{Binding: landBinding(), State: landStarted, StartedAt: time.Now()})
 		r := h.m.get(landHostRun)
@@ -347,15 +354,19 @@ func TestOlderContainerAnswersOnlyForItsFirstTry(t *testing.T) {
 			t.Fatal(err)
 		}
 		out := filepath.Join(h.dir, "io", attemptDirName(attemptKindLand, landCmd))
-		writeLand(t, out, LandResult{Outcome: LandConflict, Sha: landSha, Base: landBase, Protocol: LandProtocol, Attempts: tries, Branch: "main", Conflict: "x"})
-		if err := os.WriteFile(filepath.Join(out, attemptExitFile), []byte("0"), 0o600); err != nil {
+		l, exit := LandResult{Outcome: tc.outcome, Sha: landSha, Base: landBase, Protocol: LandProtocol, Attempts: tc.tries, Branch: "main"}, "1"
+		if tc.outcome == LandConflict {
+			l.Conflict, exit = "x", "0"
+		}
+		writeLand(t, out, l)
+		if err := os.WriteFile(filepath.Join(out, attemptExitFile), []byte(exit), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		q := landReq(landCmd)
 		q.Redelivery = true
 		res, err := h.m.Land(t.Context(), q)
-		if err != nil || res.Outcome != want || (res.Base != "") != (tries == 1) || LandEvidenceProblem(res) != "" {
-			t.Errorf("after %d tries: %+v %v", tries, res, err)
+		if err != nil || res.Outcome != tc.want || res.Base != "" && tc.tries != 1 || LandEvidenceProblem(res) != "" {
+			t.Errorf("%s after %d tries: %+v %v", tc.outcome, tc.tries, res, err)
 		}
 	}
 }

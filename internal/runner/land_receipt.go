@@ -403,9 +403,13 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	dirName := attemptDirName(attemptKindLand, q.CommandID)
 	out := filepath.Join(ioDir, dirName)
 	legacyDirName := fmt.Sprintf("land-%d-%s", q.RequestID, q.Sha)
+	offered, try := true, 1
 	finish := func(started time.Time, res LandResult) LandResult {
 		if res.Outcome == LandUncertain {
 			res.Branch = cmp.Or(res.Branch, r.st.Base) // else the server would ask the default branch for it
+		}
+		if res.Outcome == LandNotRun {
+			res.Attempts = cmp.Or(res.Attempts, try) // that it was the first is proof without a settled receipt, too
 		}
 		rb := b
 		if res.Branch != "" {
@@ -421,7 +425,6 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		return res
 	}
 	var setup ownLandSetup // of the land this delivery starts
-	offered, try := true, 1
 	record := func(started time.Time, state string) error {
 		return writeLandRecord(path, landRecord{Binding: b, State: state, StartedAt: started, Offer: true, Try: try})
 	}
@@ -437,7 +440,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	finishOutcome := func(started time.Time, outcome attemptOutcome, replayed bool) (LandResult, error) {
 		removeAttemptToken(ioDir, dirName)
 		l, lerr := ReadLandResult(out)
-		if !offered && lerr == nil && l.Attempts > 1 {
+		if !offered && lerr == nil && l.Attempts != 1 {
 			l = olderAnswer(l)
 		}
 		if offered && lerr == nil && outcome.ExitCode == 0 && l.Sha == q.Sha {
@@ -583,7 +586,9 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	// a container whose own knows no such land.
 	runTry = func(started time.Time, older bool) (LandResult, error) {
 		if err := record(started, landStarted); err != nil {
-			return notRun("the host could not record the land's start: " + err.Error()), nil
+			res := notRun("the host could not record the land's start: " + err.Error())
+			res.Attempts = try
+			return res, nil
 		}
 		unlockKind, err := lockFile(ctx, attemptLockPath(r, attemptKindLand))
 		if err != nil {
@@ -840,7 +845,9 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	}
 	started := time.Now().UTC()
 	if err := record(started, landChecking); err != nil {
-		return notRun("the host could not record the land's start: " + err.Error()), nil
+		res := notRun("the host could not record the land's start: " + err.Error())
+		res.Attempts = try
+		return res, nil
 	}
 	// Whether the environment file it lands passed a try, and was shown at the sign-off: the server's
 	// record, not the container's word. Asked before there is a token or a service, so a refusal leaves none.

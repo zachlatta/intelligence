@@ -465,18 +465,22 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 	if !found {
 		return conflict("No release host is online to read the branch. Nothing was changed.")
 	}
-	ctx, err = e.sampleTrain(ctx, sub, a)
+	if err := e.releaseHostCanClear(ctx, e.p, k, c.ResolveLease, a.host.Rules.Branch); err != nil {
+		return err
+	}
+	sampled, err := e.sampleTrain(ctx, sub, a)
 	if err != nil {
 		return err
 	}
-	if head, err := evidence(ctx).current(); err == nil && head != c.ObservedTip {
+	if head, err := evidence(sampled).current(); err == nil && head != c.ObservedTip {
 		return conflict("The branch moved to %s since you looked at it. Nothing was changed. Reload the page.", shortSha(head))
 	}
 	text := fmt.Sprintf("Owner confirmed senders stopped for lease %s at %s. %s", c.ResolveLease, c.ObservedTip, why)
-	if saw := evidence(ctx).saw(c.ObservedTip); saw != "" {
+	if saw := evidence(sampled).saw(c.ObservedTip); saw != "" {
 		text += " (" + saw + ")"
 	}
-	return e.changeQueue(ctx, k, actor, "merge_queue.resolve_lease", "settings", "", text, func(tx pgx.Tx, s queueSettings) error {
+	return e.clearLease(ctx, k, actor, text, func(tx pgx.Tx, s queueSettings) error {
+		ctx := sampled
 		// The queue's lock is held, so of two presses at once the second sees what the first did.
 		if err := leaseOver(ctx, tx, k, c.ResolveLease); err != nil {
 			return err
@@ -549,10 +553,8 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 			if !terminal {
 				return conflict("The single-run land is still active or has no terminal evidence.")
 			}
-			if held, err := heldLands(ctx, tx, now, k.account, k.repo, c.ResolveLease, ""); err != nil {
+			if err := e.releaseHostCanClear(ctx, tx, k, c.ResolveLease, a.host.Rules.Branch); err != nil {
 				return err
-			} else if len(held) == 1 && held[0].MayPush {
-				return conflict("The push of this landing may still be accepted. Nothing was changed. Try again in a few minutes.")
 			}
 		default:
 			return conflict("Missing land owner.")

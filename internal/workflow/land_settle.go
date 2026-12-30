@@ -19,7 +19,7 @@ import (
 // An uncertain land of a single run keeps the land lease, for its push may have happened (land.go). It is
 // settled here by what the branch holds, once nothing can push for it any more:
 //
-//   - its command is over;
+//   - its command is over, and succeeded: what a failed one left is no evidence (finishLand);
 //   - the host's answer is one judgeLand takes as it is: bound to this very land, and not contradicting itself;
 //   - the host settled its receipt (runner.LandReceipt.Settled, or a replay), and does not say that something of
 //     it may still run (InFlight), so no delivery of it, late, queued or lost, runs anything on that host any more;
@@ -56,7 +56,7 @@ const (
 const heldLandSQL = `SELECT l.id::text, l.account_id, l.repo, coalesce(l.run_id, l.worker_run_id)::text, l.worker_run_id IS NOT NULL,
 	coalesce(nullif(btrim(r.task_summary), ''), r.title), r.host, l.acquired_at, l.expires_at,
 	coalesce(q.id, 0), coalesce(q.status, ''), coalesce(q.detail, ''), coalesce(q.sha, ''), coalesce(q.attested, ''), coalesce(q.base_sha, ''),
-	coalesce(q.command_id::text, ''), coalesce(c.status IN ('failed', 'expired', 'succeeded') AND c.finished_at IS NOT NULL, false), c.args, c.result,
+	coalesce(q.command_id::text, ''), coalesce(c.status IN ('failed', 'expired', 'succeeded') AND c.finished_at IS NOT NULL, false), coalesce(c.status = 'succeeded', false), c.args, c.result,
 	p.possible, p.live
 	FROM repo_land_leases l
 	JOIN workflow_runs r ON r.id = coalesce(l.run_id, l.worker_run_id)
@@ -84,6 +84,7 @@ type HeldLand struct {
 	sha, base        string
 	attested         string
 	command          string
+	succeeded        bool // its command did
 	args, result     []byte
 	couldPush        bool // a token it could push with was live at some time since Since
 	candidate        string
@@ -95,7 +96,7 @@ type HeldLand struct {
 func scanHeldLand(row pgx.CollectableRow) (HeldLand, error) {
 	var u HeldLand
 	if err := row.Scan(&u.Lease, &u.account, &u.Repo, &u.Run, &u.Worktree, &u.Title, &u.host, &u.Since, &u.Until, &u.request, &u.Status, &u.Detail,
-		&u.sha, &u.attested, &u.base, &u.command, &u.Over, &u.args, &u.result, &u.couldPush, &u.MayPush); err != nil {
+		&u.sha, &u.attested, &u.base, &u.command, &u.Over, &u.succeeded, &u.args, &u.result, &u.couldPush, &u.MayPush); err != nil {
 		return u, err
 	}
 	var res hostclient.CommandResult
@@ -119,7 +120,7 @@ func scanHeldLand(row pgx.CollectableRow) (HeldLand, error) {
 		u.base = "" // an older host's last try: its base may have an earlier one's commit
 	}
 	// An older host's replay may leave out that the run has a base branch of its own.
-	u.settledOnTheHost = !l.InFlight && (rc.Settled || rc.Replayed && u.branch != "")
+	u.settledOnTheHost = u.succeeded && !l.InFlight && (rc.Settled || rc.Replayed && u.branch != "")
 	return u, nil
 }
 
@@ -138,9 +139,11 @@ func (u HeldLand) settles() bool {
 	return u.unknown() && u.settledOnTheHost && !u.MayPush && strings.HasPrefix(u.Repo, "github.com/") && commitRe.MatchString(u.sha)
 }
 
-func heldLands(ctx context.Context, q interface {
+type heldLandReader interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-}, now time.Time, account int64, repo, lease, lock string) ([]HeldLand, error) {
+}
+
+func heldLands(ctx context.Context, q heldLandReader, now time.Time, account int64, repo, lease, lock string) ([]HeldLand, error) {
 	rows, err := q.Query(ctx, heldLandSQL+" ORDER BY l.acquired_at, l.id LIMIT 100"+lock, account, repo, lease, now, landPushOver)
 	if err != nil {
 		return nil, err
@@ -210,8 +213,8 @@ func (e *Engine) landEnd(ctx context.Context, u HeldLand) (settledLand, error) {
 		return settledLand{}, errNoObservation
 	}
 	end := settledLand{tip: at.Tip, branch: at.Branch}
-	there := func(commit string) (settledLand, error) {
-		end.status, end.landed = landLanded, commit
+	there := func(at BranchTip, commit string) (settledLand, error) {
+		end.tip, end.status, end.landed = at.Tip, landLanded, commit
 		end.why = fmt.Sprintf("%s has %s (read at %s, once nothing could push it any more)", at.Branch, shortSha(commit), shortSha(at.Tip))
 		return end, nil
 	}
@@ -221,15 +224,20 @@ func (e *Engine) landEnd(ctx context.Context, u HeldLand) (settledLand, error) {
 		return end, nil
 	}
 	if at.Contains {
-		return there(u.sha)
+		return there(at, u.sha)
 	}
 	if u.candidate != "" {
 		again, err := e.Delivery.Tip(ctx, u.Repo, at.Branch, u.candidate)
 		if err != nil {
 			return settledLand{}, err
 		}
-		if again.Contains {
-			return there(u.candidate)
+		switch {
+		case !commitRe.MatchString(again.Tip) || again.Branch != at.Branch:
+			return settledLand{}, errNoObservation
+		case again.Contains:
+			return there(again, u.candidate)
+		case again.Tip != at.Tip: // it moved in between: that it has neither is not known of either tip
+			return settledLand{}, errNoObservation
 		}
 		return gone("nor " + shortSha(u.candidate) + ", the commit it may have pushed")
 	}
@@ -345,6 +353,34 @@ func (e *Engine) HeldTip(ctx context.Context, u HeldLand) string {
 	return at.Tip
 }
 
+// cannotClear is why the owner cannot clear u whoever reads the branch, nil when they can.
+func (u HeldLand) cannotClear() error {
+	switch {
+	case u.MayPush:
+		return conflict("The push of this landing may still be accepted. Nothing was changed. Try again in a few minutes.")
+	case u.OtherBranch:
+		return conflict("The host's answer contradicts itself about the branch, so it is not known which one to look at. Nothing was changed. "+
+			"The branch is free at %s at the latest.", u.Until.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// releaseHostCanClear is cannotClear of the single run that has lease, where a release host reads the branch,
+// which is always read. A lease that holds nothing any more has nothing to look at.
+func (e *Engine) releaseHostCanClear(ctx context.Context, q heldLandReader, k queueRepo, lease, read string) error {
+	held, err := heldLands(ctx, q, e.Now(), k.account, k.repo, lease, "")
+	if err != nil || len(held) != 1 {
+		return err
+	}
+	if err := held[0].cannotClear(); err != nil {
+		return err
+	}
+	if held[0].branch != "" && held[0].branch != read {
+		return conflict("This landing goes to %s, and the release host reads %s. Nothing was changed.", held[0].branch, read)
+	}
+	return nil
+}
+
 // clearHeldLand is resolveLandLease where no release host is set up: container releases have none, so the
 // server reads the branch itself. Only the lease of a single run's land whose result nobody knows is
 // cleared so. The land itself stays uncertain: the owner's word frees the branch, and proves nothing.
@@ -357,12 +393,8 @@ func (e *Engine) clearHeldLand(ctx context.Context, actor QueueActor, k queueRep
 		return conflict("Only the lease of a landing that is over with an unknown result can be cleared here. Nothing was changed.")
 	}
 	u := held[0]
-	if u.MayPush {
-		return conflict("The push of this landing may still be accepted. Nothing was changed. Try again in a few minutes.")
-	}
-	if u.OtherBranch {
-		return conflict("The host's answer contradicts itself about the branch, so it is not known which one to look at. Nothing was changed. "+
-			"The branch is free at %s at the latest.", u.Until.UTC().Format(time.RFC3339))
+	if err := u.cannotClear(); err != nil {
+		return err
 	}
 	if e.Delivery.Tip == nil {
 		return conflict("This server cannot read the branch. Nothing was changed.")
@@ -380,7 +412,7 @@ func (e *Engine) clearHeldLand(ctx context.Context, actor QueueActor, k queueRep
 	}
 	text := fmt.Sprintf("Owner confirmed senders stopped for lease %s at %s. %s (%s at %s %s the run's commit %s.)", c.ResolveLease, c.ObservedTip, why,
 		cmp.Or(at.Branch, "The branch"), shortSha(at.Tip), saw, shortSha(u.sha))
-	err = e.changeQueue(ctx, k, actor, "merge_queue.resolve_lease", "settings", "", text, func(tx pgx.Tx, s queueSettings) error {
+	return e.clearLease(ctx, k, actor, text, func(tx pgx.Tx, s queueSettings) error {
 		if err := leaseOver(ctx, tx, k, c.ResolveLease); err != nil {
 			return err
 		}
@@ -398,8 +430,13 @@ func (e *Engine) clearHeldLand(ctx context.Context, actor QueueActor, k queueRep
 		_, err := tx.Exec(ctx, "UPDATE repo_land_leases SET released_at = $2 WHERE id = $1 AND released_at IS NULL", c.ResolveLease, e.Now())
 		return err
 	})
-	if err == nil {
-		e.reconcileLandBestEffort(ctx) // the queue is stopped, so ordinary landings are next: V2 lands, V1 is called
+}
+
+// clearLease has the owner clear a lease as clear does, and the branch go to the next in line at once.
+func (e *Engine) clearLease(ctx context.Context, k queueRepo, actor QueueActor, text string, clear func(tx pgx.Tx, s queueSettings) error) error {
+	if err := e.changeQueue(ctx, k, actor, "merge_queue.resolve_lease", "settings", "", text, clear); err != nil {
+		return err
 	}
-	return err
+	e.reconcileLandBestEffort(ctx) // the queue is stopped, so ordinary landings are next: V2 lands, V1 is called
+	return nil
 }

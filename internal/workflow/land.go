@@ -1029,10 +1029,11 @@ type landVerdict struct {
 func judgeLand(c fleet.Command, q landRequest, args hostclient.RunContainerLandArgs, l *runner.LandResult) landVerdict {
 	v := judgeLandResult(c, q, args, l)
 	// Nor may an earlier try of the same delivery have pushed. A host from before it settled its answers took git's
-	// rejection of a try alone for proof, without reading the branch.
-	if l != nil && l.Attempts > 1 && (l.Receipt == nil || !l.Receipt.Settled) && v.pushed != nil && !*v.pushed && v.status != landLanded {
-		return landVerdict{status: landUncertain, detail: fmt.Sprintf("an older host answers that nothing was pushed at try %d (%s), and does not "+
-			"vouch for the tries before it: one may have pushed", l.Attempts, strings.TrimSpace(v.detail))}
+	// rejection of a try alone for proof, without reading the branch. Only its counted first try proves it: it also
+	// left the count out (0) of a land that ended between two tries.
+	if l != nil && l.Attempts != 1 && (l.Receipt == nil || !l.Receipt.Settled) && v.pushed != nil && !*v.pushed && v.status != landLanded {
+		return landVerdict{status: landUncertain, detail: fmt.Sprintf("an older host answers that nothing was pushed after %s (%s), and does not "+
+			"vouch for each: one may have pushed", map[bool]string{true: "an unknown number of tries", false: fmt.Sprintf("%d tries", l.Attempts)}[l.Attempts <= 0], strings.TrimSpace(v.detail))}
 	}
 	// A command the server sent more than once may have pushed on an earlier delivery. An answer
 	// that nothing was pushed holds only for a command never sent, or as the host's word on every

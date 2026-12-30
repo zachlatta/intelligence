@@ -64,13 +64,19 @@ func (g *heldRig) answer(l runner.LandResult, settled bool) {
 // answerBent is answer with something of the bound result changed by bend.
 func (g *heldRig) answerBent(l runner.LandResult, settled bool, bend func(*runner.LandResult)) {
 	g.t.Helper()
+	g.answerAs(hostclient.CommandSucceeded, l, settled, bend)
+}
+
+// answerAs is answerBent of a command that ended as status.
+func (g *heldRig) answerAs(status string, l runner.LandResult, settled bool, bend func(*runner.LandResult)) {
+	g.t.Helper()
 	l.Sha, l.Protocol = g.sha, runner.LandProtocol
 	l.Receipt = &runner.LandReceipt{RequestID: g.request, CommandID: g.command, RunID: g.run, Generation: 3, Repo: "https://" + g.k.repo, Branch: l.Branch, Sha: g.sha, Settled: settled}
 	if bend != nil {
 		bend(&l)
 	}
 	b, _ := json.Marshal(hostclient.CommandResult{RunContainer: &hostclient.RunContainerResult{Land: &l}})
-	if err := g.e.reg.UpdateCommand(g.t.Context(), "worker-a", hostclient.CommandUpdate{ID: g.command, Status: hostclient.CommandSucceeded, Result: b}, g.now); err != nil {
+	if err := g.e.reg.UpdateCommand(g.t.Context(), "worker-a", hostclient.CommandUpdate{ID: g.command, Status: status, Result: b}, g.now); err != nil {
 		g.t.Fatal(err)
 	}
 	if err := g.e.CommandUpdated(g.t.Context(), g.command); err != nil {
@@ -167,6 +173,210 @@ func TestOlderHostAnswersOnlyForItsFirstTry(t *testing.T) {
 	g.answer(runner.LandResult{Outcome: runner.LandLanded, Attempts: 2, Base: d, Landed: e, Range: d + ".." + e, Pushed: true, Branch: "main",
 		RecheckSkipped: "it declares none"}, false)
 	g.want(landLanded, false)
+}
+
+// Not run is no exception: an older host said so with no count, also when its time ran out before another try.
+// Only a counted first try, or an answer that the host settles, proves that no try pushed.
+func TestNotRunNeedsAKnownFirstTry(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		tries, deliveries int
+		replayed, settled bool
+		status            string
+	}{
+		{0, 1, false, false, landUncertain},
+		{0, 2, true, false, landUncertain},
+		{2, 1, false, false, landUncertain},
+		{2, 2, true, false, landUncertain},
+		{1, 2, false, false, landUncertain}, // another delivery may have pushed
+		{1, 1, false, false, landFailed},
+		{1, 2, true, false, landFailed},
+		{0, 1, false, true, landFailed},
+		{0, 2, false, true, landFailed},
+		{0, 2, true, true, landFailed},
+		{3, 2, true, true, landFailed},
+	} {
+		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
+			t.Parallel()
+			g := newHeldRig(t)
+			g.exec("UPDATE commands SET attempts=$1", tc.deliveries)
+			g.answerBent(runner.LandResult{Outcome: runner.LandNotRun, Attempts: tc.tries, Detail: "the land ran out of time before its next try"}, tc.settled,
+				func(l *runner.LandResult) { l.Receipt.Replayed = tc.replayed })
+			g.want(tc.status, tc.status == landUncertain)
+		})
+	}
+}
+
+// What a command that failed or expired left behind is no evidence, as for the land itself (finishLand): only a
+// succeeded one's answer settles. The owner can clear any of them.
+func TestOnlyASucceededCommandsAnswerSettles(t *testing.T) {
+	t.Parallel()
+	candidate := strings.Repeat("e", 40)
+	for _, status := range []string{hostclient.CommandSucceeded, hostclient.CommandFailed, hostclient.CommandExpired} {
+		for _, there := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/there=%v", status, there), func(t *testing.T) {
+				t.Parallel()
+				g := newHeldRig(t)
+				g.answerAs(hostclient.CommandSucceeded, uncertainPush(candidate), true, nil)
+				g.exec("UPDATE commands SET status=$1", status)
+				if there {
+					g.tip = candidate
+				}
+				g.settle()
+				if status == hostclient.CommandSucceeded {
+					g.want(map[bool]string{true: landLanded, false: landFailed}[there], false)
+					return
+				}
+				g.want(landUncertain, true)
+				if g.reads != 0 {
+					t.Errorf("read %q", g.branches)
+				}
+				if err := g.e.StopQueue(t.Context(), releaseOwner(), g.k.repo, true, "review"); err != nil {
+					t.Fatal(err)
+				}
+				c := QueueSettingsChange{Repo: g.k.repo, ResolveLease: g.lease, ObservedTip: g.tip, SendersDrained: true, Resolution: "looked at the branch"}
+				if err := g.e.SetQueue(t.Context(), releaseOwner(), c); err != nil {
+					t.Fatal(err)
+				}
+				g.want(landUncertain, false)
+			})
+		}
+	}
+	g := newHeldRig(t)
+	g.answerAs(hostclient.CommandFailed, uncertainPush(candidate), true, nil)
+	g.tip = candidate
+	g.settle()
+	g.want(landUncertain, true)
+}
+
+// A branch may move between the readings for the two commits. That it has one is so at the tip it was seen at; that
+// it has neither takes one tip for both, and waits for the next look otherwise.
+func TestSettlingIsOfOneTip(t *testing.T) {
+	t.Parallel()
+	candidate, first, second := strings.Repeat("e", 40), strings.Repeat("a", 40), strings.Repeat("b", 40)
+	for _, tc := range []struct {
+		name   string
+		second BranchTip
+		status string
+	}{
+		{"moved, with the candidate", BranchTip{"main", second, true}, landLanded},
+		{"moved, without it", BranchTip{"main", second, false}, landUncertain},
+		{"another branch, with it", BranchTip{"stable", first, true}, landUncertain},
+		{"no tip", BranchTip{"main", "", true}, landUncertain},
+		{"one tip, with it", BranchTip{"main", first, true}, landLanded},
+		{"one tip, without it", BranchTip{"main", first, false}, landFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := newHeldRig(t)
+			g.answer(uncertainPush(candidate), true)
+			g.e.Delivery.Tip = func(_ context.Context, _, _, commit string) (BranchTip, error) {
+				if commit == g.sha {
+					return BranchTip{Branch: "main", Tip: first}, nil
+				}
+				return tc.second, nil
+			}
+			g.settle()
+			g.want(tc.status, tc.status == landUncertain)
+			if tc.status == landUncertain {
+				if n := g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.land_settled'"); n != "0" {
+					t.Errorf("%s records", n)
+				}
+				// It is one tip again by the next look.
+				g.e.Delivery.Tip = func(context.Context, string, string, string) (BranchTip, error) {
+					return BranchTip{Branch: "main", Tip: second}, nil
+				}
+				g.now = g.now.Add(landLookRetry)
+				g.settle()
+				g.want(landFailed, false)
+				return
+			}
+			if detail := g.one("SELECT detail FROM repo_land_requests WHERE id=$1", g.request); !strings.Contains(detail, "read at "+shortSha(tc.second.Tip)) {
+				t.Errorf("it says %s", detail)
+			}
+			if tip := g.one("SELECT summary->>'tip' FROM audit_events WHERE action='merge_queue.land_settled'"); tip != tc.second.Tip {
+				t.Errorf("the record is of %s", tip)
+			}
+		})
+	}
+}
+
+// Where a release host reads the branch, clearing an unknown land goes by the same rules: not on an answer whose
+// branches contradict, nor one for a branch that host does not read. Once cleared, the next landing goes at once.
+func TestReleaseHostClearsAHeldLand(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, result, receipt, refused string }{
+		{"the release branch", "stable", "stable", ""},
+		{"no branch named", "", "", ""},
+		{"branches that contradict", "main", "stable", "contradict"},
+		{"only its receipt has a branch", "", "stable", "contradict"},
+		{"another branch", "main", "main", "reads stable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := releaseFixture(t, "true")
+			e, ctx := g.engine(), t.Context()
+			ask := func(name string) string {
+				id := g.add("container", name, "new")
+				report := WithRunnerReport(WithCallerAgentID(ctx, "operator"), RunnerReport{Head: g.heads[id], HasDelivery: true})
+				if _, err := e.MoveRun(report, "builder", id, Move{Move: "land"}); err != nil {
+					t.Fatal(err)
+				}
+				return id
+			}
+			id := ask("ordinary")
+			var command string
+			var args hostclient.RunContainerLandArgs
+			if err := g.p.QueryRow(ctx, "SELECT id::text,args FROM commands WHERE id IN (SELECT command_id FROM repo_land_requests)").Scan(&command, &args); err != nil {
+				t.Fatal(err)
+			}
+			rc := &runner.LandReceipt{RunID: id, Repo: args.Repo, RequestID: args.RequestID, CommandID: command, Sha: args.Sha, Attested: args.Attested, Branch: tc.receipt, Settled: true}
+			if args.Generation != nil {
+				rc.Generation = *args.Generation
+			}
+			b, _ := json.Marshal(hostclient.CommandResult{RunContainer: &hostclient.RunContainerResult{Land: &runner.LandResult{Outcome: runner.LandUncertain,
+				Protocol: runner.LandProtocol, Branch: tc.result, Attempts: 1, Sha: args.Sha, Receipt: rc}}})
+			if err := e.reg.UpdateCommand(ctx, "builder", hostclient.CommandUpdate{ID: command, Status: hostclient.CommandSucceeded, Result: b}, g.now); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.CommandUpdated(ctx, command); err != nil {
+				t.Fatal(err)
+			}
+			lease := g.one("SELECT id::text FROM repo_land_leases WHERE released_at IS NULL")
+			if err := e.StopQueue(ctx, releaseOwner(), g.k.repo, true, "review"); err != nil {
+				t.Fatal(err)
+			}
+			next := ask("other")
+			want := func(status string, held string) {
+				t.Helper()
+				if got := g.one("SELECT status FROM repo_land_requests WHERE run_id=$1", next); got != status {
+					t.Errorf("the next landing is %s, want %s", got, status)
+				}
+				if got := g.one("SELECT (released_at IS NULL)::text FROM repo_land_leases WHERE id=$1", lease); got != held {
+					t.Errorf("the lease is held: %s", got)
+				}
+			}
+			want(landWaiting, "true")
+			c := QueueSettingsChange{Repo: g.k.repo, ResolveLease: lease, ObservedTip: strings.Repeat("9", 40), SendersDrained: true, Resolution: "looked at the branch"}
+			if err := e.SetQueue(ctx, releaseOwner(), c); err == nil {
+				t.Fatal("cleared at another tip")
+			}
+			want(landWaiting, "true")
+			c.ObservedTip = g.tip()
+			err := e.SetQueue(ctx, releaseOwner(), c)
+			if tc.refused != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.refused) {
+					t.Errorf("cleared: %v", err)
+				}
+				want(landWaiting, "true")
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want(landLanding, "false")
+		})
+	}
 }
 
 // An uncertain land settles both ways from the branch, and only once nothing can push for it.

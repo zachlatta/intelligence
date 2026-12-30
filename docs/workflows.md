@@ -1468,7 +1468,7 @@ those that go around it (Where a landing goes). A V1 run whose change goes aroun
   records nothing and does not call its answer `settled`. Nothing runs again. A receipt says that each try before
   its last is known to have pushed nothing (`proven`). An older host client's does not, for that client went
   to another try without reading the branch: a land that it left at a second try or later, or whose
-  finished receipt says that nothing was pushed at one, is `uncertain`, runs nothing, and names neither
+  finished receipt says that nothing was pushed at one or does not say at which, is `uncertain`, runs nothing, and names neither
   a commit nor a base that an earlier try could be in. A receipt bound to another
   command, commit or container, or unreadable, is uncertain too; a land granted for another container
   generation or repository runs nothing. The server says which delivery a command is (`attempt`,
@@ -1520,13 +1520,13 @@ those that go around it (Where a landing goes). A V1 run whose change goes aroun
   a no-op lands with neither.
 - **An uncertain land** that kept the lease is settled by what the branch holds
   (`internal/workflow/land_settle.go`, once a minute), and only when all of this is so: its command is
-  over; the host's answer is bound to this very land and does not contradict itself, as for any other result;
+  over and succeeded (what a failed one left is no evidence); the host's answer is bound to this very land and does not contradict itself, as for any other result;
   it is `settled` or a replay, and does not say that something may still run, so no late delivery runs; and every gateway token of the
   run with the `land` route ended five minutes ago, so nothing can push, even if the land's process still
   runs. Only then does the server read the branch from GitHub, whose answer can be 90 seconds old. The land
   counts as `landed` when the branch has the run's commit or the `candidate`: a rebased form is known by
   its id alone, so one with a changed patch is another commit like any other. It counts as `failed`, with
-  nothing pushed, when the branch has neither and one of these holds: the `candidate` is known; no token
+  nothing pushed, when the branch has neither and one of these holds: the `candidate` is known (and both were looked for at one tip; else it waits for the next look); no token
   that could push was live since the lease was given; or the branch is at a commit the server knew before
   the lease, or that the land rebased on, which cannot have a later commit in its history. Anything else (a
   reading that fails, a private repository, an older host, a branch that moved while nobody knows what was
@@ -3983,7 +3983,8 @@ A single run that has the branch (a V2 land, or a worktree's reservation) is on 
 now**: which run, why, since when and until when at the latest. When nobody knows how its land ended, the
 owner has **Clear this landing**, with a reason, once the queue is stopped, the land's command is over and
 its tokens ended. The server reads the branch again at the press and refuses if it moved. When the host's answer contradicts
-itself about which branch it is, none is read in its place, and the landing cannot be cleared. The land itself
+itself about which branch it is, none is read in its place, and the landing cannot be cleared, nor can one to another branch than the one a release
+host reads. The land itself
 stays `uncertain`. This is the same lease recovery of the queue settings API, for the owner's browser only. The
 queue is stopped then, so the next ordinary landing goes at once, and releases once it is started again.
 Where releases run in containers there is no release host, so the server reads the branch itself, and only

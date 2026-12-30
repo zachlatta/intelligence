@@ -119,7 +119,7 @@ func TestLandUnprovenAnswersAreNotSettled(t *testing.T) {
 		writeLand(t, out, LandResult{Outcome: LandNotRun, Sha: landSha, Protocol: LandProtocol, Detail: "fetching main: no route"})
 		return ExecResult{ExitCode: 1, Output: "no route"}, nil
 	}
-	if res, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil || res.Outcome != LandNotRun || res.Receipt.Settled {
+	if res, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil || res.Outcome != LandNotRun || res.Receipt.Settled || res.Attempts != 1 {
 		t.Fatalf("an answer it could not keep: %+v %+v %v", res, res.Receipt, err)
 	}
 }
