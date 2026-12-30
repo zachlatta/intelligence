@@ -282,7 +282,7 @@ func TestRouteDirectReasons(t *testing.T) {
 			g.exec("UPDATE repo_queue_settings SET stopped=true,stopped_at=now(),stopped_reason='a look first'")
 		}, "The merge queue is stopped: a look first"},
 		"off":     {func(g *lineRig, _ string) { g.exec("UPDATE repo_queue_settings SET mode='off'") }, "its mode is off"},
-		"no host": {func(g *lineRig, _ string) { g.exec("UPDATE hosts SET client_version='older'") }, noReleaseHost},
+		"no host": {func(g *lineRig, _ string) { g.exec("UPDATE hosts SET last_seen=$1", g.now.Add(-releaseHostSeen)) }, noReleaseHost},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -291,7 +291,7 @@ func TestRouteDirectReasons(t *testing.T) {
 			c.set(g, v1)
 			g.direct(v1, c.why)
 			g.landedV1(v1)
-			g.exec("UPDATE hosts SET client_version='current'")
+			g.exec("UPDATE hosts SET last_seen=$1", g.now)
 			if got := g.one("SELECT status||':'||land_range||':'||direct_why FROM repo_land_requests WHERE run_id=$1", v1); !strings.HasPrefix(got, "landed:"+g.base+".."+g.heads[v1]+":") || !strings.Contains(got, c.why) {
 				t.Errorf("V1: %s", got)
 			}
@@ -428,8 +428,8 @@ func TestRouteGivesBack(t *testing.T) {
 	g := newLineRig(t)
 	id := g.signedV1()
 	other, train := g.release()
+	g.exec("UPDATE hosts SET client_version='older'") // it updates itself after a deploy, so the change waits
 	g.queues(id)
-	g.exec("UPDATE hosts SET client_version='older'")
 	g.finish(train, runner.ContainerTrainResult{Outcome: runner.TrainOutcomeBaseMoved})
 	for range 3 {
 		g.reconcile()
@@ -438,7 +438,7 @@ func TestRouteGivesBack(t *testing.T) {
 		}
 		g.wait(5 * time.Minute)
 	}
-	g.wait(releaseHostWait)
+	g.now = g.now.Add(releaseHostWait) // and the host is silent
 	g.reconcile()
 	for _, run := range []string{id, other} {
 		if g.status(run) != landCanceled {
@@ -450,6 +450,7 @@ func TestRouteGivesBack(t *testing.T) {
 	g.landedV1(id)
 
 	g.exec("UPDATE hosts SET client_version='current'")
+	g.wait(0)
 	stopped := g.signedV1()
 	g.queues(stopped)
 	g.exec("UPDATE repo_queue_settings SET stopped=true,stopped_at=now(),stopped_reason='a look first'")
@@ -459,4 +460,20 @@ func TestRouteGivesBack(t *testing.T) {
 	}
 	g.told(stopped, "a look first")
 	g.direct(stopped, "a look first")
+}
+
+// Why a migration goes alone is found as its release is put together, and /queue shows it from the release.
+func TestRouteSaysWhyAReleaseIsOneChange(t *testing.T) {
+	t.Parallel()
+	g := newLineRig(t)
+	id := g.signedV1()
+	g.queues(id)
+	it := applied(id)
+	it.SoloWhy = "the live version cannot be sure to run on its migration: DROP COLUMN"
+	if lease := g.arm(g.train(id), it); !lease.Acquired {
+		t.Fatal(lease.RefusedReason)
+	}
+	if got := g.one("SELECT solo_why FROM repo_merge_trains WHERE id=$1", g.train(id)); got != it.SoloWhy {
+		t.Fatal(got)
+	}
 }

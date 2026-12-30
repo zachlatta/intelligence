@@ -85,9 +85,14 @@ func (e *Engine) routeLand(ctx context.Context, tx pgx.Tx, k queueRepo, r run, h
 
 const noReleaseHost = "No computer can take a release of the merge queue now."
 
-// canRelease says whether a container release of k could start now, but for what waits in its line.
+// canRelease says whether a computer of k's account can take a container release soon. One that was heard from
+// lately and is still on another version counts: it updates itself after a deploy, which every landing brings,
+// and the change waits for it (waitForReleaseHost).
 func (e *Engine) canRelease(ctx context.Context, tx pgx.Tx, k queueRepo) (bool, error) {
-	if found, err := e.hasEligibleContainerTrainHost(ctx, tx, k.account); err != nil || !found {
+	var found bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM hosts h JOIN host_keys i ON i.host = h.name AND i.account_id = $1
+		WHERE h.runtime IN ('container', 'both') AND h.archived_at IS NULL AND NOT h.draining AND h.last_seen > $2)`,
+		k.account, e.Now().Add(-releaseHostSeen)).Scan(&found); err != nil || !found {
 		return false, err
 	}
 	image, err := e.latestRuntimeImage(ctx, tx)
@@ -100,6 +105,9 @@ const noHostEvent = "release_no_host"
 // releaseHostWait is how long a handed-over change waits for one. A deploy has every host update itself, which
 // takes minutes. After it the change goes back to its run, which lands the ordinary way.
 const releaseHostWait = releaseHoldLimit
+
+// releaseHostSeen is how lately a computer must have been heard from for a change to wait for it.
+const releaseHostSeen = 5 * time.Minute
 
 // waitForReleaseHost notes that no computer can take requests, which are in no release, and gives back those that
 // waited long enough.
