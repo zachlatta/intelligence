@@ -235,7 +235,21 @@ func (e *Engine) retireWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r run
 // does nothing. note is for r's orchestrator.
 func (e *Engine) reserveWorker(ctx context.Context, tx pgx.Tx, k queueRepo, r run, c runner.LandCheck) (note string, err error) {
 	a, gate, err := e.ordinaryGate(ctx, tx, k)
-	if err != nil || gate == ReleasesOff {
+	if err != nil {
+		return "", err
+	}
+	if gate == ReleasesOff {
+		// No reservation without releases. A branch that was pushed to be merged has its place in the line all the same.
+		if inLine, err := e.lineHolds(ctx, tx, k, gate); err != nil || !inLine {
+			return "", err
+		}
+		if err := lockLandRepo(ctx, tx, k); err != nil {
+			return "", err
+		}
+		wait, _, err := e.ordinaryTurn(ctx, tx, k, a, r.ID)
+		if err == nil && wait != "" {
+			err = waitTurn(wait)
+		}
 		return "", err
 	}
 	lane := a.lane(k)

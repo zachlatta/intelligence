@@ -162,6 +162,9 @@ func (e *Engine) handToTrain(ctx context.Context, tx pgx.Tx, host, runID string,
 	if err := a.admits(ctx, tx, k, r); err != nil {
 		return "", err
 	}
+	if err := mustPush(ctx, tx, r, runnerReportFrom(ctx).Head); err != nil {
+		return "", err
+	}
 	if old, err := latestLandRequest(ctx, tx, r.ID); err != nil {
 		return "", err
 	} else if old != nil && old.open() {
@@ -295,6 +298,14 @@ func trainRecords(ctx context.Context, tx pgx.Tx, a trainAuthority, k queueRepo,
 	}
 	if !onLandStep(r) || r.Def.Steps[r.Step].Kind != KindStep {
 		return h, conflict("No active landing step.")
+	}
+	if r.Runtime == RuntimeContainer && waits == nil {
+		// The one switch holds a V2 change also in a release, up to its push. V1's go on without it.
+		if stopped, err := mergingStopped(ctx, tx, k.account); err != nil {
+			return h, err
+		} else if stopped {
+			waits = runWaits(switchedOff)
+		}
 	}
 	if wait, err := hasOpenModelWait(ctx, tx, r.ID); err != nil {
 		return h, err

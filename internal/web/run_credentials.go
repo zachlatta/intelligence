@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/gatewayauth"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/runtimeimage"
@@ -402,7 +404,18 @@ func (a *app) mintRunGatewayToken(_ accounts.Account, host string) http.HandlerF
 			return
 		}
 		tok, b := runBinding(r, host, in.ContainerID)
-		sec, g, err := a.runCreds.MintGateway(r.Context(), tok, b, in.spec())
+		spec := in.spec()
+		if slices.Contains(spec.Routes, gatewayauth.RouteLand) {
+			if held, err := a.wf.LandingHeld(r.Context(), host, in.ContainerID); err != nil || held {
+				if err == nil {
+					workflowMessage(w, http.StatusConflict, "merging is switched off, so nothing is pushed")
+					return
+				}
+				runCredentialError(w, err)
+				return
+			}
+		}
+		sec, g, err := a.runCreds.MintGateway(r.Context(), tok, b, spec)
 		if err != nil {
 			runCredentialError(w, err)
 			return

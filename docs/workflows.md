@@ -3751,7 +3751,8 @@ SELECT tag, target_sha, state, tag_object, remote_target, detail FROM release_ta
 
 A V2 run ends by pushing its reviewed commit. Merging it is somebody else's job: a queue that needs no run, no file in the
 repository and no setup or confirmation for one. V1 runs, and V2 runs whose steps still say `intelligence workflow
-land`, land as before (Land service (V2); Merge queue, below) and take turns with it.
+land`, land as before (Land service (V2); Merge queue, below) and take turns with it: a pushed branch has its place in the
+repository's one line by when it was pushed.
 
 1. In a run's container `origin` is Intelligence's Git proxy. Reads go on to GitHub. A push stays on a private Git
    server that Intelligence keeps.
@@ -3806,8 +3807,17 @@ No run waits for a merge. `/queue` shows every branch by state, and stops or sta
   parents) with the merges, releases and V2 landings it knows. The rest is on the page as **Got there another way**
   (`merge_strays`): a V1 job that pushes to main is one. It stops nothing; to the queue the target moved. The owner is told once for each
   repository in which no V1 run worked for 30 days. It reads the newest 100 commits, and says when there were more.
-- **One switch** (`merge_switch`, `POST /api/merges/switch`) stops all merging in every project. What is pushed meanwhile waits in line. A
-  merge under way comes to its last look and goes back in line; a push that GitHub already has cannot be called back.
+- **Its place in the line** (`land_line.go`, One after the other, below). A branch asks as it is pushed, and anew when a merge of it ends
+  without landing, as a release does. V1 landings, V2 landings and releases that ask later wait for it, those that asked earlier go before it, and
+  the line's limits hold: a merge keeps the others waiting for 20 minutes at most, and a landing has 20 minutes to take its turn. It holds
+  in a repository without a queue file too, while it has a branch to merge.
+- **A target that keeps moving.** What pushes to the target by itself, without `intelligence workflow land`, is in no line. When the target
+  moved, or stayed busy, the branch loses no try. The page counts it (`merge_branches.moves`), and after five times whoever asked and the owner are told, once.
+- **The land service and a run that pushes.** `intelligence workflow land` refuses such a run with the push command, but for the very
+  commit whose push was refused for the environment file or a workflow file (`workflow_runs.land_service_sha`, which Git read).
+- **One switch** (`merge_switch`, `POST /api/merges/switch`) stops every V2 run's work, in every project: the merges here, the land
+  service, and V2 changes in the older queue's releases. No lease is given, and right before a push the server's login for it and the
+  gateway look again. What waits keeps its place. A push that GitHub already has cannot be called back. V1 runs land as before, and release tags go out.
 
 `merge_branches` has a row for each original run, also when one branch carried several. When each merged, as which
 commit, and when that was live (`MergeTimesSQL`):

@@ -20,8 +20,8 @@ func TestMergeContainerGetsALoginOnlyWhileItMerges(t *testing.T) {
 		}
 	}
 	var branch int64
-	if err := f.d.Owner.QueryRow(t.Context(), `INSERT INTO merge_branches (account_id, run_id, repo, target, sha, title, state, pushed_at, updated_at)
-		VALUES (1, $1, $2, 'main', $3, 'Add a page', 'merging', now(), now()) RETURNING id`, f.run, repo, strings.Repeat("b", 40)).Scan(&branch); err != nil {
+	if err := f.d.Owner.QueryRow(t.Context(), `INSERT INTO merge_branches (account_id, run_id, repo, target, sha, title, state, pushed_at, asked_at, updated_at)
+		VALUES (1, $1, $2, 'main', $3, 'Add a page', 'merging', now(), now(), now()) RETURNING id`, f.run, repo, strings.Repeat("b", 40)).Scan(&branch); err != nil {
 		t.Fatal(err)
 	}
 	var train string

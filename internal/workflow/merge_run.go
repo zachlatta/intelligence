@@ -34,7 +34,9 @@ import (
 const (
 	// mergeTries is how often a branch is tried without a verdict on it (a computer that went away, a target that fails
 	// the check by itself) before somebody has to look.
-	mergeTries    = 5
+	mergeTries = 5
+	// mergeMoves is after how many merges that found their target moved somebody is told.
+	mergeMoves    = 5
 	mergeTryAgain = 2 * time.Minute // times the tries so far
 	// mergeSettle is how long after its logins ended a push that nobody heard of can still not have arrived.
 	mergeSettle = 5 * time.Minute
@@ -125,6 +127,11 @@ func (e *Engine) startMerge(ctx context.Context, k queueRepo) error {
 			return err
 		} else if busy {
 			return b.note(ctx, tx, "Another landing of this project goes first.", e.Now())
+		}
+		if wait, err := e.mergeTurn(ctx, tx, k); err != nil {
+			return err
+		} else if wait != "" {
+			return b.note(ctx, tx, wait, e.Now())
 		}
 		var bundle runner.ContainerTrainItem
 		if err := tx.QueryRow(ctx, `SELECT sha256, bytes FROM merge_bundles WHERE branch_id = $1`, b.ID).Scan(&bundle.BundleSHA, &bundle.BundleBytes); err != nil {
@@ -504,7 +511,8 @@ func (e *Engine) mergeEnded(ctx context.Context, tx pgx.Tx, b mergeBranch, t mer
 		}
 	case runner.TrainOutcomePolicyMismatch:
 		stuck = true
-	case runner.TrainOutcomeBaseMoved, runner.TrainOutcomeLaneTimeout: // costs it nothing
+	case runner.TrainOutcomeBaseMoved, runner.TrainOutcomeLaneTimeout: // costs it no try
+		return b.movedUnder(ctx, tx, now)
 	default:
 		return b.again(ctx, tx, why, now)
 	}
@@ -517,6 +525,13 @@ func (e *Engine) mergeEnded(ctx context.Context, tx pgx.Tx, b mergeBranch, t mer
 	return err
 }
 
+// movedUnder puts b back in line after its target moved under its merge, or stayed busy. What pushes to the target by
+// itself is in no line, so this can go on: the page counts it, and tellMerges tells somebody after mergeMoves.
+func (b mergeBranch) movedUnder(ctx context.Context, tx pgx.Tx, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE merge_branches SET state = 'waiting', train_id = NULL, moves = moves + 1, asked_at = $2, updated_at = $2, files = '{}', detail = '' WHERE id = $1`, b.ID, now)
+	return err
+}
+
 // again puts b back in line after a try that came to no result, a while later each time, and after the last leaves it
 // to somebody.
 func (b mergeBranch) again(ctx context.Context, tx pgx.Tx, why string, now time.Time) error {
@@ -524,7 +539,7 @@ func (b mergeBranch) again(ctx context.Context, tx pgx.Tx, why string, now time.
 	if tries >= mergeTries {
 		state, why = mergeStuck, fmt.Sprintf("It was tried %d times without a result: %s", tries, why)
 	}
-	_, err := tx.Exec(ctx, `UPDATE merge_branches SET state = $2, train_id = NULL, detail = $3, tries = $4, updated_at = $5, next_try = $6 WHERE id = $1`,
+	_, err := tx.Exec(ctx, `UPDATE merge_branches SET state = $2, train_id = NULL, detail = $3, tries = $4, updated_at = $5, asked_at = $5, next_try = $6 WHERE id = $1`,
 		b.ID, state, why, tries, now, now.Add(time.Duration(tries)*mergeTryAgain))
 	return err
 }

@@ -845,7 +845,7 @@ func TestStillWaiting(t *testing.T) {
 	t.Parallel()
 	at := func(m int) time.Time { return time.Unix(0, 0).Add(time.Duration(m) * time.Minute) }
 	land, release := int(landTurnLimit/time.Minute), int(releaseTurnLimit/time.Minute)
-	a, r, b := landClaim{"a", at(0)}, landClaim{"", at(1)}, landClaim{"b", at(2)}
+	a, r, b := landClaim{run: "a", asked: at(0)}, landClaim{run: "", asked: at(1)}, landClaim{run: "b", asked: at(2)}
 	for _, tc := range []struct{ free, now, left int }{
 		{10, 10, 3}, {10, 9 + land, 3}, {10, 10 + land, 2}, {10, 9 + land + release, 2}, {10, 10 + land + release, 1}, {10, 10 + 2*land + release, 0},
 		{0, land, 2},

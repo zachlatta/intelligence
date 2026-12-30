@@ -25,6 +25,7 @@ const (
 	// mergeWatchFor is how long after a merge its deploy still counts, once nobody waits for it any more.
 	mergeWatchFor = 24 * time.Hour
 	notLive       = "not_live"
+	keepsMoving   = "moving"
 )
 
 // followMerged sees which merged branches are live. A project that names no deploy to look at is live as it is merged.
@@ -131,7 +132,8 @@ func (e *Engine) deployLooked(ctx context.Context, tx pgx.Tx, b mergeBranch, t m
 // in the thread it asked in, else the owner. The owner hears of everything that needs somebody.
 func (e *Engine) tellMerges(ctx context.Context) error {
 	rows, err := e.p.Query(ctx, `SELECT id FROM merge_branches WHERE told <> CASE WHEN state = 'merged' THEN 'not_live' ELSE state END
-		AND (state IN ('live', 'stuck') OR state = 'merged' AND deploy_tries >= $1) AND updated_at > $2 ORDER BY id LIMIT 50`, mergeDeployTries, e.Now().Add(-mergeWatchFor))
+		AND (state IN ('live', 'stuck') OR state = 'merged' AND deploy_tries >= $1) AND updated_at > $2
+		OR told = '' AND state IN ('waiting', 'merging') AND moves >= $3 ORDER BY id LIMIT 50`, mergeDeployTries, e.Now().Add(-mergeWatchFor), mergeMoves)
 	if err != nil {
 		return err
 	}
@@ -145,16 +147,20 @@ func (e *Engine) tellMerges(ctx context.Context) error {
 		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 			var b mergeBranch
 			var told, detail, live string
-			err := tx.QueryRow(ctx, `SELECT `+mergeBranchCols+`, b.told, b.detail, b.deploy_url FROM merge_branches b WHERE b.id = $1 FOR UPDATE`, id).
-				Scan(&b.ID, &b.Account, &b.Run, &b.Repo, &b.Target, &b.SHA, &b.Title, &b.State, &b.Train, &b.Tries, &told, &detail, &live)
+			var moves int
+			err := tx.QueryRow(ctx, `SELECT `+mergeBranchCols+`, b.told, b.detail, b.deploy_url, b.moves FROM merge_branches b WHERE b.id = $1 FOR UPDATE`, id).
+				Scan(&b.ID, &b.Account, &b.Run, &b.Repo, &b.Target, &b.SHA, &b.Title, &b.State, &b.Train, &b.Tries, &told, &detail, &live, &moves)
 			if err != nil {
 				return err
 			}
 			outcome := b.State
-			if outcome == mergeMerged {
+			switch {
+			case outcome == mergeMerged:
 				outcome = notLive
+			case moves >= mergeMoves && (outcome == mergeWaiting || outcome == mergeMerging):
+				outcome = keepsMoving
 			}
-			if told == outcome || !slices.Contains([]string{mergeLive, mergeStuck, notLive}, outcome) {
+			if told == outcome || !slices.Contains([]string{mergeLive, mergeStuck, notLive, keepsMoving}, outcome) {
 				return nil
 			}
 			if _, err := tx.Exec(ctx, `UPDATE merge_branches SET told = $2 WHERE id = $1`, id, outcome); err != nil {
@@ -169,6 +175,8 @@ func (e *Engine) tellMerges(ctx context.Context) error {
 				}
 			case notLive:
 				text = title + ": " + detail
+			case keepsMoving:
+				text = fmt.Sprintf("%s is not merged yet: %s moved, or was busy, %d times just as it was ready. It is tried again each time. Something keeps pushing there without the queue; stop that for a while, or stop the merge on /queue.", title, b.Target, moves)
 			default:
 				text = title + " could not be merged into " + b.Target + ": " + detail
 			}
@@ -177,7 +185,7 @@ func (e *Engine) tellMerges(ctx context.Context) error {
 				return err
 			}
 			if outcome != mergeLive || !asked {
-				push = append(push, pendingPush{accountID: b.Account, msg: webpush.Message{Title: map[string]string{mergeLive: "Live", mergeStuck: "Stuck: needs you", notLive: "Merged, not live"}[outcome],
+				push = append(push, pendingPush{accountID: b.Account, msg: webpush.Message{Title: map[string]string{mergeLive: "Live", mergeStuck: "Stuck: needs you", notLive: "Merged, not live", keepsMoving: "A merge keeps missing its turn"}[outcome],
 					Body: clipRunes(oneLine(text), 200), URL: "/queue", Tag: fmt.Sprintf("merge-%d", b.ID)}})
 			}
 			return nil

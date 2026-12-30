@@ -5,7 +5,7 @@ package workflow
 // landings (V1 and V2) and releases of one repository therefore go one after the other, in the order they
 // asked. landLine reads who has the branch and who waits. ordinaryTurn and releaseTurn are the two sides of
 // the rule, and every path asks one of them, with the repository's land lock held, as it takes the branch:
-// reserveWorker (V1), grantLand (V2), advanceContainerTrain and advanceTrains (the queue).
+// reserveWorker (V1), grantLand (V2), advanceContainerTrain and advanceTrains (the queue), startMerge (pushed branches).
 //
 // It covers a release from its start to its push. From there on the lane's own rule (ordinaryHeld, landBusy)
 // holds it, as before. The lane can be shared by several repositories; this line is one repository's.
@@ -39,10 +39,10 @@ const (
 	releaseTurnLimit = 3 * time.Minute
 )
 
-// releaseChecks says of the release t that it is under way at $3 and has not come to its push: it started
+// releaseChecks says of the release t, or the merge of a pushed branch, that it is under way at $3 and has not come to its push: it started
 // less than $4 ago, its host is there, and in a container, its command is not over and its container was not
 // torn down.
-const releaseChecks = `(t.state='releasing' AND t.release_phase IN ('assembling','testing','checking','triage','ready')
+const releaseChecks = `(t.state IN ('releasing','merging') AND t.release_phase IN ('assembling','testing','checking','triage','ready')
  AND t.created_at>$4 AND EXISTS(SELECT 1 FROM hosts h WHERE h.name=t.host AND host_availability(h,$3) NOT IN ('archived','offline','away'))
  AND (t.runtime<>'container' OR (EXISTS(SELECT 1 FROM commands c WHERE c.id=t.command_id AND c.status IN ('queued','sent','running') AND c.expires_at>$3)
   AND (NOT EXISTS(SELECT 1 FROM run_credentials c WHERE c.train_id=t.id)
@@ -63,9 +63,11 @@ const landAskOver = `'landed','next','skip','back','land_reserved','land_unshare
 const waitsForLandTurn = `EXISTS(SELECT 1 FROM workflow_run_events w WHERE w.run_id=r.id AND w.kind='` + landTurnEvent + `'
  AND NOT EXISTS(SELECT 1 FROM workflow_run_events p WHERE p.run_id=r.id AND p.id>w.id AND p.kind IN ('` + landTurnCameEvent + `',` + landAskOver + `)))`
 
-// landClaim is a place in the line: the ordinary landing of a run, or the queue's next release (run "").
+// landClaim is a place in the line: the ordinary landing of a run, or what the server starts itself (run ""): the
+// queue's next release, or the merge of the oldest pushed branch.
 type landClaim struct {
 	run   string
+	merge bool
 	asked time.Time
 }
 
@@ -92,7 +94,8 @@ func stillWaiting(claims []landClaim, free, now time.Time) []landClaim {
 
 // branchLine is who has a repository's branch, or a release's word for it, and who waits.
 type branchLine struct {
-	checking string      // the release that is under way and has not come to its push
+	checking string      // the release, or the merge of a pushed branch, that is under way and has not come to its push
+	merging  bool        // it is a merge
 	held     bool        // an ordinary landing has the branch
 	holders  []string    // the V1 runs among those
 	reverts  []string    // the V2 runs whose failed deploy waits to be taken back
@@ -106,9 +109,10 @@ func (e *Engine) landLine(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAu
 	var releasing bool
 	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT t.id::text FROM repo_merge_trains t WHERE t.account_id=$1 AND t.repo=$2 AND `+releaseChecks+` ORDER BY t.created_at LIMIT 1),''),
  EXISTS(SELECT 1 FROM repo_merge_trains t WHERE t.account_id=$1 AND t.repo=$2 AND t.state='releasing'),
- coalesce(greatest((SELECT max(ended_at) FROM repo_merge_trains WHERE account_id=$1 AND repo=$2 AND release_phase IS NOT NULL),
+ EXISTS(SELECT 1 FROM repo_merge_trains t WHERE t.account_id=$1 AND t.repo=$2 AND t.state='merging' AND t.release_lane IS NOT NULL),
+ coalesce(greatest((SELECT max(ended_at) FROM repo_merge_trains WHERE account_id=$1 AND repo=$2 AND (release_phase IS NOT NULL OR merge_branch_id IS NOT NULL AND release_lane IS NOT NULL)),
   (SELECT max(finished_at) FROM repo_deploy_verifications WHERE account_id=$1 AND repo=$2)),'epoch')`,
-		k.account, k.repo, now, now.Add(-releaseHoldLimit)).Scan(&l.checking, &releasing, &free); err != nil {
+		k.account, k.repo, now, now.Add(-releaseHoldLimit)).Scan(&l.checking, &releasing, &l.merging, &free); err != nil {
 		return l, err
 	}
 	// While a lease holds the branch no turn passes, but for a worktree's reservation: nobody may ever report
@@ -141,6 +145,15 @@ func (e *Engine) landLine(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAu
 			l.claims = append(l.claims, landClaim{asked: *asked})
 		}
 	}
+	if !l.merging {
+		asked, err := e.mergeClaim(ctx, tx, k)
+		if err != nil {
+			return l, err
+		}
+		if asked != nil {
+			l.claims = append(l.claims, landClaim{merge: true, asked: *asked})
+		}
+	}
 	slices.SortStableFunc(l.claims, func(a, b landClaim) int { return a.asked.Compare(b.asked) })
 	l.claims = stillWaiting(l.claims, free, now)
 	return l, nil
@@ -150,7 +163,7 @@ func (e *Engine) landLine(ctx context.Context, tx pgx.Tx, k queueRepo, a trainAu
 // told to wait. A V1 run that stalled, or asks its owner something, is out until it goes on.
 func (e *Engine) landClaims(ctx context.Context, tx pgx.Tx, k queueRepo) ([]landClaim, error) {
 	rows, err := tx.Query(ctx, `SELECT q.run_id::text, '', '', '', q.requested_at FROM repo_land_requests q
- WHERE q.account_id=$1 AND q.repo=$2 AND q.status='waiting' AND q.handover IS NULL
+ WHERE q.account_id=$1 AND q.repo=$2 AND q.status='waiting' AND q.handover IS NULL AND NOT EXISTS (SELECT 1 FROM merge_switch s WHERE s.account_id=q.account_id AND s.stopped)
  UNION ALL SELECT r.id::text, r.repo, r.host, coalesce((SELECT max(o.origin_url) FROM host_repositories o WHERE o.host=r.host AND o.directory=r.repo),''), w.asked
  FROM workflow_runs r CROSS JOIN LATERAL (SELECT min(w.at) AS asked FROM workflow_run_events w WHERE w.run_id=r.id AND w.kind IN ('land_waiting','`+landTurnEvent+`')
   AND w.id>coalesce((SELECT max(p.id) FROM workflow_run_events p WHERE p.run_id=r.id AND p.kind IN (`+landAskOver+`)),0)) w
@@ -172,6 +185,52 @@ func (e *Engine) landClaims(ctx context.Context, tx pgx.Tx, k queueRepo) ([]land
 		return nil
 	})
 	return claims, err
+}
+
+// mergeClaim is when the oldest pushed branch that can be merged now took its place: as it was pushed, or as its last
+// merge ended, like a release (releaseClaim). nil: there is none, or nothing could merge it.
+func (e *Engine) mergeClaim(ctx context.Context, tx pgx.Tx, k queueRepo) (*time.Time, error) {
+	var asked *time.Time
+	if err := tx.QueryRow(ctx, `SELECT min(b.asked_at) FROM merge_branches b WHERE b.account_id=$1 AND b.repo=$2 AND b.state='waiting' AND (b.next_try IS NULL OR b.next_try<=$3)
+ AND NOT EXISTS (SELECT 1 FROM merge_switch w WHERE w.account_id=b.account_id AND w.stopped)`, k.account, k.repo, e.Now()).Scan(&asked); err != nil || asked == nil {
+		return nil, err
+	}
+	if found, err := e.hasEligibleContainerTrainHost(ctx, tx, k.account); err != nil || !found {
+		return nil, err
+	}
+	if image, err := e.latestRuntimeImage(ctx, tx); err != nil || image == "" {
+		return nil, err
+	}
+	return asked, nil
+}
+
+// lineHolds says whether k's landings go by the line at gate: while its releases land, and wherever a branch was pushed
+// to be merged, with no other setup.
+func (e *Engine) lineHolds(ctx context.Context, tx pgx.Tx, k queueRepo, gate ReleaseGate) (holds bool, err error) {
+	if gate == ReleasesLand {
+		return true, nil
+	}
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM merge_branches WHERE account_id=$1 AND repo=$2 AND state IN ('waiting','merging'))
+ AND NOT EXISTS (SELECT 1 FROM merge_switch WHERE account_id=$1 AND stopped)`, k.account, k.repo).Scan(&holds)
+	return holds, err
+}
+
+// mergeTurn says why the merge of k's next pushed branch may not start yet, "" when it may.
+func (e *Engine) mergeTurn(ctx context.Context, tx pgx.Tx, k queueRepo) (string, error) {
+	a, _, err := e.releases(ctx, tx, k)
+	if err != nil {
+		return "", err
+	}
+	l, err := e.landLine(ctx, tx, k, a)
+	switch {
+	case err != nil:
+		return "", err
+	case l.held || l.checking != "" || len(l.reverts) > 0:
+		return "Another landing of this project is under way. It goes first.", nil
+	case len(l.claims) > 0 && !l.claims[0].merge:
+		return "Another landing of this project asked first.", nil
+	}
+	return "", nil
 }
 
 // releaseClaim is when the queue's next release asked: with its oldest change. A change whose release
@@ -214,14 +273,18 @@ func (e *Engine) ordinaryTurn(ctx context.Context, tx pgx.Tx, k queueRepo, a tra
 		return "", "", nil // it renews what it has
 	}
 	if l.checking != "" {
-		wait = "A release of this repository is under way and pushes first, so this landing waits its turn."
+		if wait = "A release of this repository is under way and pushes first, so this landing waits its turn."; l.merging {
+			wait = "A branch that a run pushed is being merged and goes first, so this landing waits its turn."
+		}
 	} else {
 		mine := slices.IndexFunc(l.claims, func(c landClaim) bool { return c.run == runID })
 		next := slices.IndexFunc(l.claims, func(c landClaim) bool { return c.run == "" })
 		if next < 0 || mine >= 0 && mine < next {
 			return "", "", nil
 		}
-		wait = "A release of this repository asked to land first, so this landing waits its turn."
+		if wait = "A release of this repository asked to land first, so this landing waits its turn."; l.claims[next].merge {
+			wait = "A branch that a run pushed asked to land first, so this landing waits its turn."
+		}
 	}
 	because := "it is the revert of a deploy that failed"
 	if !slices.Contains(l.reverts, runID) {
@@ -247,6 +310,8 @@ func (e *Engine) releaseTurn(ctx context.Context, tx pgx.Tx, k queueRepo, a trai
 		return "The release starts once the ordinary landing that has the branch is over.", nil
 	case len(l.reverts) > 0:
 		return "The revert of a deploy that failed waits to land. The release starts after it.", nil
+	case l.checking != "" || len(l.claims) > 0 && l.claims[0].merge:
+		return "A branch that a run pushed is merged first. The release starts after it.", nil
 	case len(l.claims) > 0 && l.claims[0].run != "":
 		return "An ordinary landing of this repository asked first. The release starts after it.", nil
 	}
@@ -352,7 +417,9 @@ func (e *Engine) callLandTurn(ctx context.Context, tx pgx.Tx, account int64, id 
 			return err
 		}
 	}
-	if gate == ReleasesLand {
+	if inLine, err := e.lineHolds(ctx, tx, k, gate); err != nil {
+		return err
+	} else if inLine {
 		if wait, _, err := e.ordinaryTurn(ctx, tx, k, a, id); err != nil || wait != "" {
 			return err
 		}

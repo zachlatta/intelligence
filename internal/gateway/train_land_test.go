@@ -159,6 +159,56 @@ func TestTrainLandRoutesAndLeaseCheck(t *testing.T) {
 		t.Fatalf("broker push token requests = %d, want 2 (push must bypass in-memory cache)", pushCalls)
 	}
 
+	// The one switch holds a merge's push, and a landing's of a V2 run, at the very last moment. A tag is no landing.
+	leases := &DBLandLeases{DB: pool, Now: f.clk.now}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := f.d.Owner.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	holds := func(want bool, what string) {
+		t.Helper()
+		got, err := leases.HoldsTrain(ctx, 1, trainID, "acme/widgets")
+		if err != nil || got != want {
+			t.Fatalf("%s: may push %v (%v), want %v", what, got, err, want)
+		}
+	}
+	exec(`INSERT INTO merge_switch (account_id, stopped, at) VALUES (1, true, now())`)
+	holds(true, "a release with no V2 change, switched off")
+	exec(`UPDATE workflow_runs SET runtime = 'container' WHERE id = $1`, runID)
+	exec(`INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, status, lease_id) SELECT 1, $1, repo, 0, repeat('a', 40), 'landing', id FROM repo_land_leases WHERE train_id = $2 AND released_at IS NULL`, runID, trainID)
+	holds(false, "a release with a V2 change, switched off")
+	if s := doGit("POST", "/git/acme/widgets.git/git-receive-pack", trainPush.Reveal()); s != 403 {
+		t.Fatalf("its push: %d", s)
+	}
+	exec(`UPDATE merge_switch SET stopped = false`)
+	holds(true, "switched on")
+	exec(`UPDATE repo_land_leases SET released_at = $1 WHERE train_id = $2`, f.clk.now(), trainID)
+	exec(`INSERT INTO repo_land_leases (account_id, repo, run_id, acquired_at, expires_at) VALUES (1, 'github.com/acme/widgets', $1, $2, $3)`, runID, f.clk.now(), f.clk.now().Add(time.Minute))
+	run := func() bool {
+		t.Helper()
+		ok, err := leases.Holds(ctx, 1, runID, "acme/widgets")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	exec(`UPDATE merge_switch SET stopped = true`)
+	if !run() {
+		t.Fatal("a lease with no landing, such as a tag's, is held by the switch")
+	}
+	exec(`UPDATE repo_land_requests SET lease_id = (SELECT id FROM repo_land_leases WHERE run_id = $1 AND released_at IS NULL)`, runID)
+	if run() {
+		t.Fatal("a V2 run's landing may push while merging is switched off")
+	}
+	exec(`UPDATE merge_switch SET stopped = false`)
+	if !run() {
+		t.Fatal("switched on, it may not")
+	}
+	exec(`UPDATE repo_land_leases SET released_at = $1`, f.clk.now())
+	exec(`INSERT INTO repo_land_leases (account_id, repo, train_id, acquired_at, expires_at) VALUES (1, 'github.com/acme/widgets', $1, $2, $3)`, trainID, f.clk.now(), f.clk.now().Add(time.Minute))
+
 	// Releasing the train lease stops pushes immediately.
 	if _, err := f.d.Owner.Exec(ctx, `UPDATE repo_land_leases SET released_at = $1 WHERE train_id = $2`, f.clk.now(), trainID); err != nil {
 		t.Fatal(err)

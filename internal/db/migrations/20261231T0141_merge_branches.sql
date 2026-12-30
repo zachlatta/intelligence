@@ -8,6 +8,9 @@
 ALTER TABLE workflow_runs ADD COLUMN merge_target text NOT NULL DEFAULT '';
 COMMENT ON COLUMN workflow_runs.merge_target IS 'The branch a V2 run''s work merges into, as its container was first made with it, while the gateway takes pushes; it never changes after. '''' otherwise: the run lands with the land service, or is a V1 run';
 
+ALTER TABLE workflow_runs ADD COLUMN land_service_sha text NOT NULL DEFAULT '';
+COMMENT ON COLUMN workflow_runs.land_service_sha IS 'The pushed commit that the queue does not take because it changes the environment file or a GitHub workflow: the one commit that a run with a merge_target may land with the land service';
+
 ALTER TABLE gateway_heartbeats ADD COLUMN takes_pushes boolean NOT NULL DEFAULT false;
 COMMENT ON COLUMN gateway_heartbeats.takes_pushes IS 'This gateway takes what V2 runs push. Only runs whose container was made while every live gateway did are told to push; an older gateway leaves it false';
 
@@ -28,6 +31,8 @@ CREATE TABLE merge_branches (
     train_id     uuid,
     tries        integer NOT NULL DEFAULT 0 CHECK (tries >= 0),
     next_try     timestamptz,
+    moves        integer NOT NULL DEFAULT 0 CHECK (moves >= 0),
+    asked_at     timestamptz NOT NULL,
     pushed_at    timestamptz NOT NULL,
     started_at   timestamptz,
     base_sha     text NOT NULL DEFAULT '',
@@ -54,10 +59,12 @@ COMMENT ON COLUMN merge_branches.state IS 'waiting (in line), merging, agent (an
 COMMENT ON COLUMN merge_branches.decisions IS 'The run''s newest sign-off decision when it was accepted: a later one that is no approval takes it out of line';
 COMMENT ON COLUMN merge_branches.reviews IS 'The run''s newest review when it was accepted: a later one that does not pass takes it out of line';
 COMMENT ON COLUMN merge_branches.carried_by IS 'The branch that merges this one with others, or with a conflict resolved; its merge is this one''s too';
+COMMENT ON COLUMN merge_branches.moves IS 'How often its merge was ready, or nearly, and the target had moved or was busy. It costs no try, and somebody is told once it happens often';
+COMMENT ON COLUMN merge_branches.asked_at IS 'Its place in the repository''s one line of landings: when it was pushed, or when its last merge ended without landing it';
 COMMENT ON COLUMN merge_branches.next_try IS 'Not merged again before this, after a try that came to no result; the branches behind it go on';
 COMMENT ON COLUMN merge_branches.merged_sha IS 'The merge commit on the target that has it';
 COMMENT ON COLUMN merge_branches.live_at IS 'When the deploy was seen to run it; the merge''s time for a repository that declares no deploy to look at';
-COMMENT ON COLUMN merge_branches.told IS 'The outcome whoever asked was last told: live, stuck or not_live';
+COMMENT ON COLUMN merge_branches.told IS 'The outcome whoever asked was last told: live, stuck, not_live or moving (the target keeps moving under it)';
 
 CREATE TABLE merge_bundles (
     branch_id  bigint PRIMARY KEY REFERENCES merge_branches(id) ON DELETE CASCADE,

@@ -34,8 +34,8 @@ func TestTheMergingPage(t *testing.T) {
 		t.Helper()
 		exec(`WITH r AS (INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
 				VALUES (1, '00000000-0000-4000-8000-0000000000e1', 1, 'host-a', $1, 'x', 'succeeded', now(), now(), 'container') RETURNING id)
-			INSERT INTO merge_branches (account_id, run_id, repo, target, sha, title, state, detail, pushed_at, updated_at, merged_at, merged_sha, live_at)
-			SELECT 1, id, 'github.com/acme/app', 'main', repeat('a', 40), $1, $2, $3, now() - interval '65 minutes', now(),
+			INSERT INTO merge_branches (account_id, run_id, repo, target, sha, title, state, detail, pushed_at, asked_at, updated_at, merged_at, merged_sha, live_at)
+			SELECT 1, id, 'github.com/acme/app', 'main', repeat('a', 40), $1, $2, $3, now() - interval '65 minutes', now() - interval '65 minutes', now(),
 				CASE WHEN $2 IN ('merged', 'live') THEN now() END, CASE WHEN $2 IN ('merged', 'live') THEN repeat('b', 40) ELSE '' END, CASE WHEN $2 = 'live' THEN now() END FROM r`, title, state, detail)
 	}
 	branch("Fix the header", "stuck", "It conflicts with main in header.go.")

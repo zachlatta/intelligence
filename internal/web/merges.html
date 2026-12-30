@@ -30,7 +30,7 @@
 <section class="card" data-merge-switch>
   <div class="card-head"><h2>How it works</h2>{{if .Off}}<span class="badge red">Off</span>{{else}}<span class="badge green">On</span>{{end}}</div>
   <div class="card-body">
-    {{with .Off}}<p class="banner">Merging was switched off by {{.By}}, {{at .At "minute"}}{{with .Why}}: {{.}}{{end}}. Nothing merges in any project. New work waits below.</p>{{end}}
+    {{with .Off}}<p class="banner">Merging was switched off by {{.By}}, {{at .At "minute"}}{{with .Why}}: {{.}}{{end}}. No V2 run's work reaches any project. New work waits. V1 runs still land by themselves.</p>{{end}}
     <ol class="merge-how">
       <li>A run pushes its reviewed work to Intelligence. The run is over.</li>
       <li>Intelligence merges it into the project, one piece of work at a time, and keeps its commits.</li>
@@ -46,6 +46,7 @@
   <div class="card-body"><ul class="merge-list">{{range .Branches}}<li data-merge="{{.ID}}">
     <a href="/workflow-runs/{{.Run}}">{{.Title}}</a>
     <p class="meta">{{.Project}} into {{.Target}} · {{if .LiveSince}}live {{at .LiveSince "minute"}}, {{.Waited}} after it was pushed{{else}}pushed {{at .Pushed "minute"}}, {{.Waited}} ago{{end}}{{if .Merged}} · {{with .CommitURL}}<a href="{{.}}" rel="noreferrer">{{end}}{{short .Merged}}{{if .CommitURL}}</a>{{end}}{{end}}</p>
+    {{if and .Moves (or (eq .State "waiting") (eq .State "merging"))}}<p>{{.Target}} moved, or was busy, {{if eq .Moves 1}}once{{else}}{{.Moves}} times{{end}} just as this was ready. It is tried again each time.</p>{{end}}
     {{with .Detail}}<p class="detail">{{.}}</p>{{end}}
     {{if or (eq .State "stuck") (eq .State "waiting")}}<div class="form-actions">{{if eq .State "stuck"}}<button class="btn" type="button" data-act="retry">Try again</button>{{end}}<button class="btn" type="button" data-act="remove">Do not merge it</button></div>{{end}}
   </li>{{end}}</ul></div>

@@ -148,9 +148,12 @@ func (d *DBLandLeases) Holds(ctx context.Context, account int64, run, repo strin
 		return false, nil // a host-scoped token never lands
 	}
 	var held bool
-	err := d.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_leases
+	// The one switch (merge_switch) holds the push of a landing here, at its last moment. A tag is no landing.
+	err := d.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_leases l
 		WHERE account_id = $1 AND repo = 'github.com/' || lower($2) AND run_id = $3::uuid
-		  AND released_at IS NULL AND expires_at > $4)`, account, repo, run, now).Scan(&held)
+		  AND released_at IS NULL AND expires_at > $4
+		  AND NOT (EXISTS (SELECT 1 FROM merge_switch w WHERE w.account_id = l.account_id AND w.stopped)
+			AND EXISTS (SELECT 1 FROM repo_land_requests q WHERE q.lease_id = l.id)))`, account, repo, run, now).Scan(&held)
 	return held, err
 }
 
@@ -163,9 +166,12 @@ func (d *DBLandLeases) HoldsTrain(ctx context.Context, account int64, train, rep
 		return false, nil
 	}
 	var held bool
-	err := d.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_leases
+	err := d.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_leases l
 		WHERE account_id = $1 AND repo = 'github.com/' || lower($2) AND train_id = $3::uuid
-		  AND released_at IS NULL AND expires_at > $4)`, account, repo, train, now).Scan(&held)
+		  AND released_at IS NULL AND expires_at > $4
+		  AND NOT (EXISTS (SELECT 1 FROM merge_switch w WHERE w.account_id = l.account_id AND w.stopped)
+			AND (EXISTS (SELECT 1 FROM repo_merge_trains t WHERE t.id = l.train_id AND t.merge_branch_id IS NOT NULL)
+				OR EXISTS (SELECT 1 FROM repo_land_requests q JOIN workflow_runs r ON r.id = q.run_id WHERE q.lease_id = l.id AND r.runtime = 'container'))))`, account, repo, train, now).Scan(&held)
 	return held, err
 }
 
@@ -537,7 +543,7 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if !held {
-				refuse(http.StatusForbidden, errForbidden, "push refused: this run does not hold the land lease of "+rt.name)
+				refuse(http.StatusForbidden, errForbidden, "push refused: this run does not hold the land lease of "+rt.name+", or merging is switched off")
 				return
 			}
 		}

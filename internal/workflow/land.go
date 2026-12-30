@@ -400,6 +400,9 @@ func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		}
 		return landedMessage(r, *q), nil
 	}
+	if err := mustPush(ctx, tx, r, head); err != nil {
+		return "", err
+	}
 	attested, err := landAttested(ctx, tx, r, head)
 	if err != nil {
 		return "", err
@@ -610,6 +613,12 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 		account, repo).Scan(&waiting); err != nil || !waiting {
 		return err
 	}
+	if stopped, err := mergingStopped(ctx, tx, account); err != nil {
+		return err
+	} else if stopped { // the one switch holds V2 landings; no V1 run has such a request
+		_, err := tx.Exec(ctx, `UPDATE repo_land_requests SET detail = $3 WHERE account_id = $1 AND repo = $2 AND status = 'waiting' AND detail <> $3`, account, repo, switchedOff)
+		return err
+	}
 	if boundLane != "" {
 		if err := lockLandLane(ctx, tx, k, boundLane); err != nil {
 			return err
@@ -662,7 +671,9 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 			continue
 		}
 		var ahead string
-		if gate == ReleasesLand {
+		if inLine, err := e.lineHolds(ctx, tx, k, gate); err != nil {
+			return err
+		} else if inLine {
 			wait, before, err := e.ordinaryTurn(ctx, tx, k, a, q.RunID)
 			if err != nil {
 				return err
@@ -771,6 +782,13 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 			if _, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at = $2 WHERE id = $1 AND released_at IS NULL`, *q.LeaseID, at); err != nil {
 				return err
 			}
+		}
+		if stopped, err := mergingStopped(ctx, tx, account); err != nil {
+			return err
+		} else if stopped && v.status == landFailed && !v.holdLease && r.Step == q.Step && serviceCanTell(r) {
+			// Nothing was pushed, as merging was switched off meanwhile: it keeps its place, and lands once that is on again.
+			_, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status = 'waiting', lease_id = NULL, command_id = NULL, started_at = NULL, detail = $2 WHERE id = $1`, q.ID, switchedOff)
+			return err
 		}
 		status, detail := v.status, v.detail
 		q.Status, q.Detail, q.Pushed = status, detail, v.pushed

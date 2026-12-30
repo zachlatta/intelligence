@@ -137,19 +137,21 @@ func (g MergeGate) Accept(ctx context.Context, p gitproxy.Push, c gitproxy.Commi
 	if e.SecretBox == nil {
 		return errors.New("no key to seal the pushed commits with")
 	}
-	return pushRefusal(pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	ownChecks := false
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		r, target, err := e.mayPush(ctx, tx, p)
 		if err != nil {
 			return err
 		}
 		for _, f := range c.Files {
 			if f == runner.EnvironmentFile || runner.IsWorkflowFile(f) {
+				ownChecks = true
 				return conflict("Not pushed: a change of %s is not merged this way, because it has checks of its own. Land it with intelligence workflow land --run %s", f, r.ID)
 			}
 		}
 		now := e.Now()
 		tag, err := tx.Exec(ctx, `UPDATE merge_branches SET state = CASE WHEN state = 'stuck' THEN 'waiting' ELSE state END, tries = CASE WHEN state = 'stuck' THEN 0 ELSE tries END,
-				detail = CASE WHEN state = 'stuck' THEN '' ELSE detail END, next_try = NULL, told = CASE WHEN state = 'stuck' THEN '' ELSE told END, updated_at = $3
+				detail = CASE WHEN state = 'stuck' THEN '' ELSE detail END, next_try = NULL, moves = CASE WHEN state = 'stuck' THEN 0 ELSE moves END, asked_at = CASE WHEN state = 'stuck' THEN $3 ELSE asked_at END, told = CASE WHEN state = 'stuck' THEN '' ELSE told END, updated_at = $3
 			WHERE run_id = $1 AND sha = $2 AND state IN ('waiting', 'merging', 'agent', 'stuck')`, r.ID, p.SHA, now)
 		if err != nil || tag.RowsAffected() > 0 {
 			return err
@@ -162,9 +164,9 @@ func (g MergeGate) Accept(ctx context.Context, p gitproxy.Push, c gitproxy.Commi
 			title = r.Title
 		}
 		var id int64
-		if err := tx.QueryRow(ctx, `INSERT INTO merge_branches (account_id, run_id, repo, target, sha, title, decisions, reviews, pushed_at, updated_at)
+		if err := tx.QueryRow(ctx, `INSERT INTO merge_branches (account_id, run_id, repo, target, sha, title, decisions, reviews, pushed_at, asked_at, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, (SELECT coalesce(max(id), 0) FROM signoff_reviews WHERE run_id = $2),
-				(SELECT coalesce(max(id), 0) FROM gate_attestations WHERE run_id = $2 AND kind = 'review'), $7, $7) RETURNING id`,
+				(SELECT coalesce(max(id), 0) FROM gate_attestations WHERE run_id = $2 AND kind = 'review'), $7, $7, $7) RETURNING id`,
 			r.Account, r.ID, p.Repo, target, p.SHA, oneLine(title), now).Scan(&id); err != nil {
 			return err
 		}
@@ -183,7 +185,30 @@ func (g MergeGate) Accept(ctx context.Context, p gitproxy.Push, c gitproxy.Commi
 			return err
 		}
 		return e.event(ctx, tx, r, "merge_pushed", ptr(r.Step), nil, "Pushed "+shortSha(p.SHA)+" to be merged into "+target+". The run's work is done.")
-	}))
+	})
+	if ownChecks {
+		// The one commit that this run may land with the land service: Git read what it changes, not the run.
+		if _, uerr := e.p.Exec(ctx, "UPDATE workflow_runs SET land_service_sha = $2 WHERE id = $1", p.Run, p.SHA); uerr != nil {
+			return uerr
+		}
+	}
+	return pushRefusal(err)
+}
+
+// mustPush refuses the land service to a run that pushes its work, but for the commit that the queue does not take.
+func mustPush(ctx context.Context, tx pgx.Tx, r run, head string) error {
+	if r.MergeTarget == "" {
+		return nil
+	}
+	var allowed string
+	if err := tx.QueryRow(ctx, "SELECT land_service_sha FROM workflow_runs WHERE id = $1", r.ID).Scan(&allowed); err != nil {
+		return err
+	}
+	if head != "" && head == allowed {
+		return nil
+	}
+	return conflict("Not landed: this run does not land its work, it pushes it. Run %s, and it is over. Only a change of %s or .github/workflows/ lands here, and the push says so.",
+		mergeCommand(r.MergeTarget, r.ID), runner.EnvironmentFile)
 }
 
 func bundleAAD(branch int64) string { return fmt.Sprintf("merge_bundles:%d", branch) }
@@ -258,10 +283,19 @@ func mergingStopped(ctx context.Context, q rowQuerier, account int64) (stopped b
 	return stopped, err
 }
 
+const switchedOff = "Merging is switched off."
+
+// LandingHeld says whether the run in container on host lands with the land service while merging is switched off.
+func (e *Engine) LandingHeld(ctx context.Context, host, container string) (held bool, err error) {
+	err = e.p.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM run_containers c JOIN repo_land_requests q ON q.run_id = c.run_id AND q.status = 'landing' AND q.handover IS NULL
+		JOIN merge_switch w ON w.account_id = c.account_id AND w.stopped WHERE c.host = $1 AND c.container_id = $2)`, host, container).Scan(&held)
+	return held, err
+}
+
 // RetryMerge puts a stuck branch back in line, and RemoveMerge takes a waiting or stuck one out for good.
 func (e *Engine) RetryMerge(ctx context.Context, a QueueActor, id int64) error {
 	return e.ownerMerge(ctx, a, id, "merges.retry", []string{mergeStuck}, "", func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE merge_branches SET state = 'waiting', tries = 0, detail = '', files = '{}', told = '', next_try = NULL, updated_at = $2 WHERE id = $1`, id, e.Now())
+		_, err := tx.Exec(ctx, `UPDATE merge_branches SET state = 'waiting', tries = 0, detail = '', files = '{}', told = '', next_try = NULL, moves = 0, asked_at = $2, updated_at = $2 WHERE id = $1`, id, e.Now())
 		return err
 	})
 }

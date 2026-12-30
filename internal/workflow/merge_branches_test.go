@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/gitproxy"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -232,11 +234,30 @@ func TestOnlyReviewedWorkGetsInLine(t *testing.T) {
 		set(f[2])
 	}
 	wantRefused(t, "its environment file", g.push(run, ref, sha, runner.EnvironmentFile), "intelligence workflow land --run "+run)
+	g.exec(`UPDATE workflow_runs SET land_service_sha = '' WHERE id = $1`, run)
 	g.mustPush(run, sha)
 	g.mustPush(run, sha) // the answer was lost, and Git pushes again
 	if n := g.one(`SELECT count(*)::text FROM merge_branches`); n != "1" {
 		t.Fatalf("%s branches in line", n)
 	}
+	// The land service takes only the commit whose push was refused for its files, and nothing else of this run.
+	other, otherSHA := g.reviewed()
+	if _, err := g.handV2Land("worker-a", other, otherSHA, false); err == nil || !strings.Contains(err.Error(), "git push origin HEAD:merge/main/"+other) {
+		t.Fatalf("an ordinary change to the land service: %v", err)
+	}
+	if _, err := g.handV2Land("worker-a", other, otherSHA, true); err == nil {
+		t.Fatal("an ordinary change into a release")
+	}
+	if n := g.one(`SELECT count(*)::text FROM repo_land_requests`); n != "0" {
+		t.Fatalf("%s landings asked for", n)
+	}
+	wantRefused(t, "a workflow file", g.push(other, "refs/heads/merge/main/"+other, otherSHA, ".github/workflows/ci.yml"), "intelligence workflow land --run "+other)
+	if _, err := g.handV2Land("worker-a", other, otherSHA, false); err != nil {
+		t.Fatalf("that commit with the land service: %v", err)
+	}
+	g.exec(`UPDATE repo_land_requests SET status = 'canceled', finished_at = now()`)
+	g.exec(`UPDATE repo_land_leases SET released_at = now()`)
+
 	// The run's part is done: it may finish, and is told not to land again.
 	if got, err := g.handV2Land("worker-a", run, sha, false); err != nil || !strings.Contains(got, "waits in line") {
 		t.Fatalf("land after the push: %q %v", got, err)
@@ -534,6 +555,199 @@ func TestOneSwitchStopsAllMerging(t *testing.T) {
 	g.pass()
 	g.want(run, mergeMerging) // the oldest first, and one at a time
 	g.want(late, mergeWaiting)
+}
+
+// The switch also holds the land service, which V2 runs from before and changes of the environment file go through: no
+// lease while it is off, no push for one that has it, and each keeps its place.
+func TestTheSwitchHoldsTheLandServiceUpToThePush(t *testing.T) {
+	t.Parallel()
+	g := newMergeRig(t)
+	owner := QueueActor{Account: 1, Username: "owner", SessionID: "s"}
+	flip := func(on bool) {
+		t.Helper()
+		if err := g.e.SwitchMerging(t.Context(), owner, on, "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run, sha := g.reviewed()
+	g.exec(`UPDATE workflow_runs SET merge_target = '' WHERE id = $1`, run) // started before
+	standing := func() string {
+		return g.one(`SELECT q.status || ' lease ' || (q.lease_id IS NOT NULL) || ' ' || q.detail FROM repo_land_requests q WHERE run_id = $1`, run)
+	}
+	flip(false)
+	if _, err := g.handV2Land("worker-a", run, sha, false); err != nil {
+		t.Fatal(err)
+	}
+	g.pass()
+	if got := standing(); got != "waiting lease false "+switchedOff {
+		t.Fatalf("switched off before the lease: %s", got)
+	}
+	flip(true)
+	g.pass()
+	if got := standing(); !strings.HasPrefix(got, "landing lease true") {
+		t.Fatalf("switched on: %s", got)
+	}
+	held := func() bool {
+		t.Helper()
+		held, err := g.e.LandingHeld(t.Context(), "worker-a", "run-"+run[:8])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return held
+	}
+	if held() {
+		t.Fatal("held while it is on")
+	}
+	flip(false)
+	if !held() {
+		t.Fatal("a landing under way gets its push login")
+	}
+	cmd := g.one(`SELECT command_id::text FROM repo_land_requests WHERE run_id = $1`, run)
+	var args hostclient.RunContainerLandArgs
+	if err := g.p.QueryRow(t.Context(), `SELECT args FROM commands WHERE id = $1`, cmd).Scan(&args); err != nil {
+		t.Fatal(err)
+	}
+	g.exec(`UPDATE commands SET status = 'succeeded', finished_at = $2, result = $3 WHERE id = $1`, cmd, g.now, mustJSON(hostclient.CommandResult{RunContainer: &hostclient.RunContainerResult{
+		Land: &runner.LandResult{Outcome: runner.LandNotRun, Sha: sha, Protocol: runner.LandProtocol, Detail: "the land token: merging is switched off",
+			Receipt: &runner.LandReceipt{RunID: run, Repo: args.Repo, RequestID: args.RequestID, CommandID: cmd, Sha: sha, Attested: args.Attested, Generation: 1, Settled: true}}}}))
+	g.pass()
+	if got := standing(); got != "waiting lease false "+switchedOff {
+		t.Fatalf("switched off before the push: %s", got)
+	}
+	flip(true)
+	g.pass()
+	if got := standing(); !strings.HasPrefix(got, "landing lease true") {
+		t.Fatalf("on again: %s", got)
+	}
+}
+
+// A release with a V2 change does not start, or push, while the switch is off. A V1 change's does.
+func TestTheSwitchHoldsAV2ChangeInARelease(t *testing.T) {
+	t.Parallel()
+	r := newContainerTrainRig(t)
+	r.checkAndConfirmLand()
+	stop := func(on bool) {
+		r.exec(`INSERT INTO merge_switch (account_id, stopped, at) VALUES (1, $1, now()) ON CONFLICT (account_id) DO UPDATE SET stopped = $1`, on)
+	}
+	run := r.queueChange()
+	stop(true)
+	r.reconcile()
+	assigned := func() string {
+		return r.one(`SELECT coalesce(train_id::text, '') FROM repo_land_requests WHERE run_id = $1 AND status = 'landing'`, run)
+	}
+	if got := assigned(); got != "" {
+		t.Fatal("a release started")
+	}
+	stop(false)
+	r.reconcile()
+	train := assigned()
+	cred, err := r.e.MintTrainCredentials(t.Context(), 1, "worker-a", train, "container-1", r.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop(true)
+	lease, err := r.e.AcquireTrainLease(t.Context(), 1, "worker-a", train, cred.RootToken, runner.TrainLeaseRequest{ContainerID: "container-1", Base: r.base, Tip: strings.Repeat("b", 40), RulesDigest: runner.TrainDigest(r.rules)})
+	if err != nil || lease.Acquired || !lease.Waiting {
+		t.Fatalf("right before its push: %+v %v", lease, err)
+	}
+}
+
+// v1Asks has a V1 run ask to push head on base now, and says whether it may.
+func (g *mergeRig) v1Asks(id, base, head string) error {
+	g.t.Helper()
+	g.exec(`UPDATE hosts SET last_seen = $1, capacity_at = $1`, g.now) // the host still answers
+	err := pgx.BeginFunc(g.t.Context(), g.p, func(tx pgx.Tx) error {
+		r, err := g.e.lockRun(g.t.Context(), tx, 1, id)
+		if err != nil {
+			return err
+		}
+		_, err = g.e.reserveWorker(g.t.Context(), tx, g.k, r, runner.LandCheck{Base: base, Head: head, Branch: "main", Tested: true})
+		return err
+	})
+	g.e.noteSharedWait(g.t.Context(), id, err)
+	return err
+}
+
+// Pushed branches and V1 landings take turns in the order they asked, with and without the older queue's setup.
+func TestAPushedBranchHasItsPlaceInTheLine(t *testing.T) {
+	t.Parallel()
+	for _, releases := range []bool{true, false} {
+		t.Run(fmt.Sprintf("releases=%v", releases), func(t *testing.T) {
+			t.Parallel()
+			g := newMergeRig(t)
+			if releases {
+				g.exec(`INSERT INTO repo_queue_settings (account_id, repo, mode, file_mode) VALUES (1, $1, 'shadow', 'shadow')`, g.k.repo)
+				g.checkAndConfirmLand()
+			}
+			v1 := func(name string) string {
+				return g.one(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, runtime, repo, title, input, status, step, orchestrator_id, created_at, updated_at)
+					VALUES (1, $1, 1, 'worker-a', 'paseo', $4, $2, 'x', 'running', 3, 'orch-1', $3, $3) RETURNING id::text`, g.wf, name, g.now, "https://"+g.k.repo)
+			}
+			run, sha := g.reviewed()
+			g.mustPush(run, sha)
+			g.now = g.now.Add(time.Minute)
+			later := v1("later")
+			if err := g.v1Asks(later, g.base, commitID(900)); err == nil || !strings.Contains(err.Error(), "A branch that a run pushed asked to land first") {
+				t.Fatalf("a V1 landing before the branch that was pushed earlier: %v", err)
+			}
+			w := g.begins(run)
+			g.now = g.now.Add(8 * time.Minute)
+			if err := g.v1Asks(later, g.base, commitID(900)); err == nil || !strings.Contains(err.Error(), "is being merged") {
+				t.Fatalf("a V1 landing while the merge is checked: %v", err)
+			}
+			next, nextSHA := g.reviewed()
+			g.mustPush(next, nextSHA) // after the V1 run asked
+			g.pushed(w, g.mustLease(w))
+			g.want(run, mergeLive)
+			g.pass()
+			g.want(next, mergeWaiting) // the V1 run's turn
+			if err := g.v1Asks(later, w.tip, commitID(901)); err != nil {
+				t.Fatalf("the V1 run in its turn: %v", err)
+			}
+			g.exec(`UPDATE repo_land_leases SET released_at = $1 WHERE released_at IS NULL`, g.now)
+			g.exec(`INSERT INTO workflow_run_events (account_id, run_id, step, kind, at, text) VALUES (1, $1, 3, 'landed', $2, 'x')`, later, g.now)
+			g.pass()
+			g.want(next, mergeMerging)
+			// A merge that takes too long does not keep the others out for good.
+			slow := v1("after a slow one")
+			g.now = g.now.Add(releaseHoldLimit + time.Minute)
+			if err := g.v1Asks(slow, w.tip, commitID(902)); err != nil {
+				t.Fatalf("past the limit: %v", err)
+			}
+		})
+	}
+}
+
+// What pushes to the target by itself is in no line. A branch that it keeps out shows that, and somebody hears, once.
+func TestATargetThatKeepsMovingIsSaid(t *testing.T) {
+	t.Parallel()
+	g := newMergeRig(t)
+	sent := &sentPushes{}
+	g.e.Push = sent
+	run, sha := g.reviewed()
+	g.mustPush(run, sha)
+	for i := range mergeMoves + 2 {
+		w := g.begins(run)
+		g.now = g.now.Add(8 * time.Minute)
+		g.history = append([]secretbroker.GitHubCommit{{SHA: commitID(900 + i), Parents: []string{w.base}, Title: "direct"}}, g.history...)
+		g.refused("a target that moved", w, nil)
+		g.reports(w, runner.ContainerTrainResult{Outcome: runner.TrainOutcomeBaseMoved, Base: w.base, Tip: w.tip})
+	}
+	if got := g.one(`SELECT moves || ' ' || tries || ' ' || told FROM merge_branches WHERE run_id = $1`, run); got != fmt.Sprintf("%d 0 moving", mergeMoves+2) {
+		t.Fatalf("moves, tries, told: %s", got)
+	}
+	said := 0
+	for _, s := range *sent {
+		if strings.Contains(s, "keeps missing its turn") {
+			said++
+		}
+	}
+	if said != 1 {
+		t.Fatalf("sent %q", *sent)
+	}
+	w := g.begins(run)
+	g.pushed(w, g.mustLease(w))
+	g.want(run, mergeLive)
 }
 
 // Catch 7, and a V1 job that pushes straight to main: its commit shows as one without a merge record. To the queue its
