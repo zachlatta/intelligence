@@ -263,11 +263,13 @@ const liveNoticeStatuses = "('" + Running + "','" + Waiting + "','" + Stalled + 
 // on, whose saved prompt takes the notice.
 const noticeReachesSQL = `(r.status IN ` + liveNoticeStatuses + ` OR (r.status = '` + Queued + `' AND r.resume_queued_at IS NOT NULL))`
 
-// tellSiblings sends n to the orchestrator of each other live run on n's repository, except those
-// at their land step (they rebase as they land) that are not waiting on an open ask or on the
-// landing run (status --waiting-on, as a refused ask about its claim says: claim_wait.go), each in a
+// tellSiblings sends n to the orchestrator of each other live run on n's repository that can still use it, each in a
 // transaction of its own, records on the landing run whom it told, and returns how many it told and
-// on which repository. A run waiting on an ask at its land step is told too, and woken to act on it
+// on which repository. Those are the runs at a work step. One at a gate, at the step that rebases or at a sign-off needs
+// nothing: the gate checks the base itself, and each notice is a turn of its orchestrator's model. It is told all the
+// same of files that were renamed or moved, which may be ones it changes. One at its land step rebases as it lands.
+// Whatever its step, a run that waits on the landing run (status --waiting-on, as a refused ask about its claim says:
+// claim_wait.go) is told, and one that waits on an open ask at its land step. A run waiting on an ask at its land step is told too, and woken to act on it
 // (tellOpenAsk): on 2026-12-08 such a run asked Zach whether to fix a failing image build that a
 // sibling fixed and landed eight minutes later, and its ask sat for 2 h 29 min after that.
 func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, error) {
@@ -283,8 +285,10 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 		(v.definition->'steps'->r.step->>'id') IS NOT DISTINCT FROM $3
 		FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version)
 		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.repo <> '' AND r.orchestrator_id <> '' AND `+noticeReachesSQL+`
-		AND ((v.definition->'steps'->r.step->>'id') IS DISTINCT FROM $3 OR r.status = $4 OR lower(btrim(r.activity_waiting_on)) = $2)
-		ORDER BY r.created_at LIMIT 500`, n.account, n.runID, LandStepID, Waiting)
+		AND (lower(btrim(r.activity_waiting_on)) = $2
+			OR CASE WHEN v.definition->'steps'->r.step->>'id' = $3 THEN r.status = $4
+				ELSE $5 OR v.definition->'steps'->r.step->>'id' IS DISTINCT FROM 'main' AND coalesce(v.definition->'steps'->r.step->>'kind', $6) = $6 END)
+		ORDER BY r.created_at LIMIT 500`, n.account, n.runID, LandStepID, Waiting, len(n.renamed) > 0, KindStep)
 	if err != nil {
 		return 0, "", err
 	}

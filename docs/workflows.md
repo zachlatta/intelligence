@@ -3066,9 +3066,11 @@ before sending it back only to rebase.
   land step's rule says so; `{"move":"landed","landed":{"base","landed","files","renamed"}}`). A
   run's repository is its origin (an https, ssh or scp-like remote, as the land lease names it), or
   for a checkout with none its host and directory.
-- **The notice.** Each other live run on that repository with an orchestrator, except runs at their
-  land step not waiting on an ask (they rebase as they land), gets one message: the landed range,
-  how many files changed, and what was renamed or moved. Its orchestrator passes it to an active
+- **The notice.** Each other live run on that repository with an orchestrator that is at a work step gets one
+  message: the landed range, how many files changed, and what was renamed or moved. A run at a gate, at Up to date
+  with main or at a sign-off gets it only when files were renamed or moved, since the gate checks the base itself and each
+  message is a turn of its orchestrator. A run at its land step gets it only when it waits on an ask (it rebases as it lands);
+  one that waits on the landing run (`--waiting-on`) always does. Its orchestrator passes it to an active
   builder, which rebases now if the change touches its files or renames paths. The landing run records whom it told (a
   `land_notice` event).
 - **A run waiting on an ask at its land step** is told too: the land may have resolved what it

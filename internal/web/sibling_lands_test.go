@@ -2,6 +2,7 @@ package web
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -86,6 +87,57 @@ func TestALandTellsTheOtherLiveRunsOnItsRepository(t *testing.T) {
 	// A malformed report is refused.
 	if code, msg := moveAny(t, h, key, rename, map[string]any{"move": "landed", "landed": map[string]any{"base": "nope", "landed": landLanded}}); code != http.StatusBadRequest {
 		t.Fatalf("a bad range: %d %s", code, msg)
+	}
+}
+
+// Only a run at a work step hears of a land that renamed nothing: a gate checks the base itself, and each notice is a
+// turn of an orchestrator's model. One that waits on the landing run hears of it wherever it is.
+func TestALandTellsOnlyRunsThatCanUseIt(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	b := openStream(t, h, "host-1")
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	wf := createWorkflow(t, h, def)
+	lands := startRun(t, h, wf, "Change: menu")
+	startedOrchestrator(t, b, "orch-lands")
+	at := map[string]string{}
+	for _, step := range append(slices.Clone(workflow.Starting.Steps), workflow.Step{ID: "waits on it"}) {
+		if step.ID == workflow.LandStepID {
+			continue
+		}
+		run := startRun(t, h, wf, "Change: "+step.ID)
+		startedOrchestrator(t, b, "orch-"+step.ID)
+		at[step.ID] = run
+		i := slices.IndexFunc(workflow.Starting.Steps, func(s workflow.Step) bool { return s.ID == step.ID })
+		if i < 0 {
+			ownerExec(t, d, `UPDATE workflow_runs SET step = 1, activity_waiting_on = $2 WHERE id = $1`, run, lands)
+			continue
+		}
+		ownerExec(t, d, `UPDATE workflow_runs SET step = $2 WHERE id = $1`, run, i)
+	}
+	report := func(landed string, renamed ...string) string {
+		t.Helper()
+		if code, msg := moveAny(t, h, key, lands, map[string]any{"move": "landed", "landed": map[string]any{"base": landBase, "landed": landed, "files": 3, "renamed": renamed}}); code != http.StatusOK {
+			t.Fatalf("landed: %d %s", code, msg)
+		}
+		return needsValue[string](t, d, `SELECT text FROM workflow_run_events WHERE run_id = '`+lands+`' AND kind = 'land_notice' ORDER BY id DESC LIMIT 1`)
+	}
+	told := report(landLanded)
+	for id, run := range at {
+		i := slices.IndexFunc(workflow.Starting.Steps, func(s workflow.Step) bool { return s.ID == id })
+		want := i < 0 || workflow.Starting.Steps[i].Kind == workflow.KindStep && id != "main"
+		if got := strings.Contains(told, run); got != want {
+			t.Errorf("the run at %q was told: %v, want %v", id, got, want)
+		}
+	}
+	told = report(strings.Repeat("3", 40), "a.go → b.go")
+	for id, run := range at {
+		if !strings.Contains(told, run) {
+			t.Errorf("the run at %q was not told of a rename", id)
+		}
 	}
 }
 
