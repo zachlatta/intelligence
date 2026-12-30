@@ -194,7 +194,6 @@ func TestPromptRequiresFactoryTasksForExecution(t *testing.T) {
 			"Never push to GitHub, notes and docs included; a Factory Task does it.",
 			"multi-step errands",
 			"Fine here:",
-			"if it grows, stop and hand it over",
 			"Every brief:",
 			"owner's words",
 			"proof of done",
@@ -211,6 +210,29 @@ func TestPromptRequiresFactoryTasksForExecution(t *testing.T) {
 			t.Errorf("runtime %s: want Factory Tasks rule right after quick-message rule (quickIdx=%d, factoryIdx=%d)", runtime, quickIdx, factoryIdx)
 		} else if between := system[quickIdx:factoryIdx]; strings.Contains(between, "\n- ") {
 			t.Errorf("runtime %s: unexpected bullet between quick-message and Factory Tasks rules: %q", runtime, between)
+		}
+	}
+}
+
+// What a bot changes in its own turn, and what it always hands to a workflow.
+func TestPromptSaysWhatATurnMayChange(t *testing.T) {
+	t.Parallel()
+	for _, runtime := range []string{RuntimePaseo, RuntimeContainer} {
+		for _, primary := range []bool{false, true} {
+			system, _ := BuildPrompt(PromptInput{Bot: Bot{ID: "bot-id", Slug: "example-bot", Name: "Example", Runtime: runtime, Primary: primary}})
+			for _, want := range []string{
+				"Fine here: own files/routines, messages, shared skills, urgent safety (heat/locks).",
+				"Hand off: reruns, services/timers, prod settings, DB writes, big work.",
+			} {
+				if !strings.Contains(system, want) {
+					t.Errorf("%s, primary %v: the prompt lacks %q", runtime, primary, want)
+				}
+			}
+			for _, old := range []string{"one quick safe action", "(rerun, message, setting)"} {
+				if strings.Contains(system, old) {
+					t.Errorf("%s, primary %v: the prompt still says %q", runtime, primary, old)
+				}
+			}
 		}
 	}
 }

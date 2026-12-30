@@ -57,21 +57,21 @@ func promptCases() map[string]PromptInput {
 // They also explain how to set up a repository, and say never to push to GitHub.
 // The test removes ackPrompt, laterPrompt and finalNote before hashing.
 var promptsBeforeChannels = map[string]string{
-	"chat":                        "c47ca941681e870ade73ac32886e68038105725d924379293092e3bffc010758",
-	"container":                   "72716e3c3e32b16d292872422ce0c4d7126096d4c11d43fd1aa81ee68778d25f",
-	"heartbeat":                   "874cebb93e19c9d20fcf8cb96c45a814f4afa10afa6c857042978fe28ef357a3",
-	"lanes":                       "2cbb0531fae845f940927e7077652603b81987b2a9b415a5e0d959890b5487c3",
-	"primary":                     "03f6acbf6c75924f19110d2df0b34702b517977e5f6ea29ba04c87f25cac6ec7",
-	"routine":                     "dc8b695dda3ebadbcfe8216e6d9caa0ab9d5f33d4dd4423ebccb11b310ebc492",
-	"owner_rules":                 "936c76482fccbcc6eef12494addf60b9641dc292fc1038a35728e5dc9e9a1bfe",
-	"owner_main, container":       "6a19d9288d7f53e321866533f98855f78961c7d7f7b213723becc5eb165eab49",
-	"owner_main, just turned off": "89f0874d9d46ac3e25464875c3837b61a66153c409d1a1aaf592313d96b3d3e0",
-	"broken lines":                "64c67044c296e1bc982f8df677238ed0f40db64a01da8bc1a2bc672e9a9d48f1",
-	"owner_main, background":      "80342350a84c2e57cc4dd4d846145ca28f5bbf6ad03e4596fa1c718893a3ac1b",
-	"owner_main, goes on":         "fdd2ea56ed4a912bc54758d420a4f7f9dc157e85e6bd6e4f40f636473afb4ef3",
-	"owner_main, for another":     "eb3ea0432dde79e6c3ff3a836906e93bedd9cdede5afb13cd5d89950343550b1",
-	"owner_main, routine":         "61ef1a45acee9d3b43edb635c4c545e8eca4b5b55323eaf6cbe88e1b90a4b13e",
-	"owner_main, main":            "7b543f8db1a1fc2309b99d4cb876fe5aa44a1b326b47aa5445fdfec9610e6cf7",
+	"chat":                        "e9a25ab12a8da76e3418d3500eb8039b45a58056b89cf86362ec00de52b08365",
+	"container":                   "30d81db245702441fef8920d0d896ba81b98a9158724e2f736c3aa945746477a",
+	"heartbeat":                   "c78f495fc973176b3684e869c4a095be9de7b690b763936ee151959765824dd3",
+	"lanes":                       "fe4477cbb349a5f08fe1682b72e98b2d63467cfc9372c7888fd09ebcd5cdc763",
+	"primary":                     "85f62521341130d4dee618bb408b32978d4ec8389d304813dc251dd802c209f1",
+	"routine":                     "a447d12339229642f4641f24e1fcf88de36e881f5c3e81f51a3793b6c82bd83c",
+	"owner_rules":                 "462eb78e91970d7322e1f0fad9b86af873524d66556673af543426dcf1163109",
+	"owner_main, container":       "1eb4c186b59e3d30bc7ea7380c5fc797c41f47783cd2708c211123aadb7cd7c6",
+	"owner_main, just turned off": "414a9d43158e0107f09be905ae9312e728846a6b83e0617eadb5d8edd843a74d",
+	"broken lines":                "5f16ac7440bbb85144dbf09df3e0b58dacd6ab67b46825156f72b60f4427948c",
+	"owner_main, background":      "c1204ad95be8eaa2a72df88e53a47a717718e4c92f0078a321748d4cc3fb6d7a",
+	"owner_main, goes on":         "c010a0a7143001fc52653b9f1f7a136daeca39908ff855fc5c6763e6995001f2",
+	"owner_main, for another":     "c885de520d3640b1906aa5d13200d8f667473b34b85ede1d6e2acc42deb44b65",
+	"owner_main, routine":         "45ceedc7514ec1628f886237128d38cda52d843828d6db4a5c0c0361883aa173",
+	"owner_main, main":            "a600b423aa72cffddf438ec541712a06f4cfc1323e34f01f79ceff7f5b9a0108",
 }
 
 // finalNote is what a message turn is told of its final answer.

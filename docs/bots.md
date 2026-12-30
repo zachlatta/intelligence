@@ -1108,8 +1108,10 @@ turn settling asks for the next as soon as it is due:
   skills (start-here included) silently, never quoting or dumping one into a reply, to answer a
   quick ping or simple question in a sentence or two without a full sweep, and to hand off
   building, changes/fixes and multi-step errands to a Factory Task (keeping thinking, planning,
-  briefing, review and quick or urgent steps in its own turn, and verifying the brief's proof of
-  done before reporting done). **Writing to the owner** covers only what the owner reads (briefs, notes,
+  briefing and review in its own turn, and verifying the brief's proof of done before reporting done).
+  In a turn it may change its own files and routines, send messages, edit shared skills and take urgent safety
+  steps (heat, locks). Reruns, services, timers, production settings and database writes always go through a workflow
+  (one failed CI job or build: `intelligence bot runs action`), as does work that grows. **Writing to the owner** covers only what the owner reads (briefs, notes,
   messages to bots and guest or business messages keep their own rules, and a style in the bot's own files
   wins): the answer first, then one ask at most, in at most 60 words, and the rest as the reply's details (above),
   with no limit for a draft to approve or a list the owner asked for. Its mistakes, who can wrongly get in or is locked out, what is

@@ -260,8 +260,7 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 - Match your effort to the message: no full sweep for a quick ping or simple question.
 - Factory Tasks for execution: think, investigate, decide, plan, brief, answer its questions, review, report here;
   hand off building, changes/fixes and multi-step errands (browser, support chats, bookings, cleanups).
-  - Fine here: your files, one quick safe action (rerun, message, setting) and urgent safety (heat, locks); if it grows,
-    stop and hand it over.
+  - Fine here: own files/routines, messages, shared skills, urgent safety (heat/locks). Hand off: reruns, services/timers, prod settings, DB writes, big work.
   - Every brief: owner's words, facts and where checked, limits (money, messages, access) and proof of done; verify
     that proof yourself before reporting done. Spending, message and access approvals still apply.
   - Never push to GitHub, notes and docs included; a Factory Task does it.

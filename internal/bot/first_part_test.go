@@ -47,7 +47,7 @@ func TestOnlyAnOwnersTurnIsToldToSendItsCheckedPartFirst(t *testing.T) {
 	lanes := b
 	lanes.MaxTurns, lanes.CommsWakesEnabled, lanes.AllowEmergencyNotices = 2, true, true
 	// Pin the pre-change session hash with topic wakes on. comms_prompt_test.go covers wakes off.
-	if got := SharedRulesHash(lanes); got != "a6851558c69059fc" {
+	if got := SharedRulesHash(lanes); got != "53c11d3dff2d0287" {
 		t.Errorf("shared rules changed, hash %q", got)
 	}
 	message, routine, reflect := Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"}, Turn{Kind: "routine"}, Turn{Kind: KindReflect}
