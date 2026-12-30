@@ -22,6 +22,8 @@ import (
 const (
 	mergeDeployTries = 3
 	mergeReadEvery   = 10 * time.Minute
+	// matchReadWithin is how long one read of a target may take, some 3 s as a rule: every landing waits for this loop.
+	matchReadWithin = 20 * time.Second
 	// mergeWatchFor is how long after a merge its deploy still counts, once nobody waits for it any more.
 	mergeWatchFor = 24 * time.Hour
 	notLive       = "not_live"
@@ -230,7 +232,9 @@ func (e *Engine) matchTargets(ctx context.Context) error {
 	var errs []error
 	for _, t := range list {
 		k := queueRepo{t.Account, t.Repo}
-		chk, rerr := e.readTarget(ctx, k, t.Branch)
+		rctx, cancel := context.WithTimeout(ctx, matchReadWithin)
+		chk, rerr := e.readTarget(rctx, k, t.Branch)
+		cancel()
 		var push *pendingPush
 		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 			now := e.Now()

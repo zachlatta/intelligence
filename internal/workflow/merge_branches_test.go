@@ -792,6 +792,30 @@ func TestAPushThatGotRoundTheQueueShowsAndStopsNothing(t *testing.T) {
 	}
 }
 
+// Matching runs in the same loop as every landing, so a GitHub that does not answer holds it for a moment only.
+func TestMatchingWaitsForGitHubOnlyAMoment(t *testing.T) {
+	t.Parallel()
+	g := newMergeRig(t)
+	run, sha := g.reviewed()
+	g.mustPush(run, sha)
+	g.pass()
+	reads := 0
+	g.e.ReadBranch = func(ctx context.Context, _ int64, _, _ string) (secretbroker.GitHubRepoCheck, error) {
+		reads++
+		if at, ok := ctx.Deadline(); !ok || time.Until(at) > matchReadWithin {
+			t.Errorf("read %d may take until %v (%v)", reads, at, ok)
+		}
+		return secretbroker.GitHubRepoCheck{}, context.DeadlineExceeded
+	}
+	g.now = g.now.Add(mergeReadEvery + time.Minute)
+	if err := g.e.matchTargets(t.Context()); err != nil || reads != 1 {
+		t.Fatalf("%d reads, %v", reads, err)
+	}
+	if got := g.one(`SELECT problem FROM merge_targets`); !strings.Contains(got, "could not be read") {
+		t.Fatalf("the page does not hear it: %q", got)
+	}
+}
+
 // Every original run has its own row with its times, also when one branch carried several.
 func TestTheTimesOfEachOriginalRun(t *testing.T) {
 	t.Parallel()
