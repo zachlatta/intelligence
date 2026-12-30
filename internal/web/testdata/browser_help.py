@@ -27,6 +27,7 @@ NETWORK_CHANGED = "net::ERR_NETWORK_CHANGED"
 ERROR_PAGE = "chrome-error://chromewebdata/"
 LOAD_CHANGED = re.compile(r"^(?:Page\.(?:goto|reload): )?" + re.escape(NETWORK_CHANGED) + r"(?:\s|$)")
 network_changes = []  # when it was seen, and on what, of the whole part: only what starts a part clears it
+refusals = []  # what a page's own Content-Security-Policy stopped in it: a page of ours must not ask for that
 offline = set()  # the contexts that a test has in offline mode
 contexts = WeakSet()
 
@@ -112,6 +113,28 @@ def changed_until_now(browser):
     return bool(network_changes)
 
 
+def policy_refusal(message):
+    # Who may frame a page (frame-ancestors) is no need of the page's, and tests try it on purpose. A test's own page
+    # (about:blank), in the place of another app, has that app's policy.
+    if message.page and message.page.url == "about:blank":
+        return
+    if message.type == "error" and "Content Security Policy" in message.text and "frame-ancestors" not in message.text:
+        refusals.append(f"{message.page.url if message.page else ''} (at {(message.location or {}).get('url')}): {message.text[:400]}")
+
+
+def refused_on_purpose(what):
+    """Forgets what a policy stopped until now, which must be something: the test has just tried it."""
+    assert refusals, f"no policy stopped {what}"
+    refusals.clear()
+
+
+def no_refusals():
+    """Fails when a policy stopped anything in a page since the last call, but for what a test tried on purpose."""
+    found, refusals[:] = list(refusals), []
+    if found:
+        raise AssertionError("a page's policy stopped what the page does:\n" + "\n".join(found[:10]))
+
+
 def report_on_failure(exit_playwright):
     def exit_driver(driver, *args):
         # Before Playwright shuts down, even a hung page has a last committed URL.
@@ -119,8 +142,18 @@ def report_on_failure(exit_playwright):
             for context in contexts:
                 for page in context.pages:
                     print("Page URL:", page.url, file=sys.stderr)
-        return exit_playwright(driver, *args)
+        left = exit_playwright(driver, *args)
+        if not args or args[0] is None:
+            no_refusals()
+        return left
     return exit_driver
+
+
+def as_function(wait):
+    """Playwright evaluates a bare expression as a string in the page, which a page's policy can refuse. A function it does not."""
+    def waited(page, expression, **kwargs):
+        return wait(page, expression if "=>" in expression else f"() => ({expression})", **kwargs)
+    return waited
 
 
 def listens(new_context):
@@ -130,6 +163,7 @@ def listens(new_context):
             offline.add(ctx)
         contexts.add(ctx)
         ctx.on("requestfailed", partial(request_failed, ctx))
+        ctx.on("console", policy_refusal)
         return ctx
     return made
 
@@ -139,6 +173,7 @@ if Browser:
 
     PlaywrightContextManager.__exit__ = report_on_failure(PlaywrightContextManager.__exit__)
     native_reload = Page.reload
+    Page.wait_for_function = as_function(Page.wait_for_function)
     Page.goto, Page.reload = loads_again(Page.goto), loads_again(Page.reload)
     Browser.new_context, BrowserContext.set_offline = listens(Browser.new_context), notes_offline(BrowserContext.set_offline)
 

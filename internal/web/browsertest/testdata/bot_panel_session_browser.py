@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from browser_help import refused_on_purpose
+
 try:
     from playwright.sync_api import expect, sync_playwright
 except Exception as exc:
@@ -683,7 +685,7 @@ def navigation_probe(ctx, slug, run, version, second_origin):
     response = tab.goto(base_url + "/bots/" + slug, wait_until="domcontentloaded")
     assert "frame-ancestors 'self'" in response.headers["content-security-policy"]
     policy = tab.locator('meta[http-equiv="Content-Security-Policy"]').get_attribute("content")
-    assert policy == "frame-src 'self'", policy
+    assert "frame-src 'self'" in policy.split("; "), policy
     outer = tab.locator(CARD).locator("iframe.mcp-app-frame")
     inner = outer.content_frame.locator("iframe.embed-frame")
     expect(inner.content_frame.locator("#embed")).to_have_attribute("data-run-id", run)
@@ -704,7 +706,9 @@ def navigation_probe(ctx, slug, run, version, second_origin):
     except Exception:
         raise AssertionError("the host page did not block the review frame's navigation") from None
     violations = tab.evaluate("() => window.frameViolations")
-    assert violations == [["frame-src", second_origin]], violations
+    # one for each policy of the page: its own in the document, and the strict one that PDW's review app brings
+    assert violations and all(v == ["frame-src", second_origin] for v in violations), violations
+    refused_on_purpose("the review frame's navigation")
     assert not any(frame.url.startswith(second_origin) for frame in tab.frames)
     print("Self-navigation to a second origin blocked by", violations[0][0])
     return tab

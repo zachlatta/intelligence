@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"net/http"
+	"os"
 
 	"github.com/zachlatta/intelligence/internal/timing"
 )
@@ -14,12 +15,20 @@ type TestApp struct {
 	app *app
 }
 
+// StrictPagesEnv, set, gives every test's app the strict page policy that PDW's review app brings
+// (strictPolicy), so that the browser tests, which fail on anything a policy stops, show that no page needs
+// what it forbids.
+const StrictPagesEnv = "INTELLIGENCE_TEST_STRICT_PAGES"
+
 // NewTestApp is New for a test, starting no background worker.
 func NewTestApp(cfg Config) *TestApp {
 	if cfg.Timing == nil {
 		// Avoid allocating a 10,000-slot (~800 KiB) request-timing channel and background
 		// flush/prune loop on every test server that does not inspect http_requests.
 		cfg.Timing = timing.New(cfg.DB, 64)
+	}
+	if cfg.PDWReviewOrigin == "" && os.Getenv(StrictPagesEnv) != "" {
+		cfg.PDWReviewOrigin = "https://pdw.example.com"
 	}
 	h, a := newHandlerApp(cfg, false)
 	return &TestApp{Handler: h, app: a}

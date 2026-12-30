@@ -5612,8 +5612,11 @@ def outliner(browser):
     real.evaluate("window.same = true")
     app.mark(frame)
     # messages from another window, though they say the same
-    app.page.evaluate("""() => { const f = document.createElement('iframe'); f.id = 'foreign'; f.srcdoc = `<script>for (const [method, params] of [['ui/notifications/size-changed', { height: 77 }], ['ui/open-link', { url: 'https://example.com/' }]])
-        parent.postMessage({ jsonrpc: '2.0', method, params }, '*')</` + `script>`; document.body.append(f); }""")
+    app.page.evaluate("() => { const f = document.createElement('iframe'); f.id = 'foreign'; document.body.append(f); }")
+    app.page.locator("#foreign").element_handle().content_frame().evaluate("""() => {
+        for (const [method, params] of [['ui/notifications/size-changed', { height: 77 }], ['ui/open-link', { url: 'https://example.com/' }]])
+            setTimeout(m => parent.postMessage(m, '*'), 0, { jsonrpc: '2.0', method, params });
+    }""")
     # a turn works, more arrives, the bot shows the same proposal again with the list, the reader scrolls and looks at another chat
     turn_text = "Still at it"
 
@@ -7206,6 +7209,7 @@ def run_worker(parts):
                 suite = req.get("suite", "")
                 browser_help.network_changes.clear()
                 browser_help.offline.clear()
+                browser_help.refusals.clear()
                 buf = io.StringIO()
                 began = time.time()
                 ok = True
@@ -7216,6 +7220,7 @@ def run_worker(parts):
                         if suite not in suites:  # a module beside this one
                             suites[suite] = vars(importlib.import_module(suite))
                         suites[suite][part](chromium)
+                        browser_help.no_refusals()
                         print(f"ok {part} in {time.time() - began:.1f}s")
                 except Exception:
                     ok = False

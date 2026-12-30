@@ -4,6 +4,7 @@ One request stays undecided through every way of using its panel's address elsew
 in the chat decides another, once. Exit 77 skips when Playwright or Chromium is unavailable.
 """
 import json
+import os
 import sys
 import threading
 import urllib.error
@@ -12,6 +13,8 @@ import urllib.request
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from browser_help import refused_on_purpose
 
 try:
     from playwright.sync_api import sync_playwright
@@ -237,11 +240,17 @@ with sync_playwright() as p:
 
     # Another site in a page of this one: the panel in that is not where Bots puts one.
     away.goto(base + "/account", wait_until="domcontentloaded")
+    visits.clear()
     away.evaluate("html => { document.body.innerHTML = html; }", f'<iframe style="width:400px;height:720px" src="{escape(frames(whole))}"></iframe>')
-    inner = away.frame_locator("iframe").frame_locator("iframe")
-    press_everything(inner, "with another site between")
-    between = inner.locator("#embed").evaluate("() => [...location.ancestorOrigins]")
-    check(between == [other, base], f"between: {between}")
+    if os.environ.get("INTELLIGENCE_TEST_STRICT_PAGES"):  # then no page of this site frames another at all
+        away.wait_for_timeout(1000)
+        check(visits == [], f"a page of this site framed another: {visits}")
+        refused_on_purpose("a frame of another site")
+    else:
+        inner = away.frame_locator("iframe").frame_locator("iframe")
+        press_everything(inner, "with another site between")
+        between = inner.locator("#embed").evaluate("() => [...location.ancestorOrigins]")
+        check(between == [other, base], f"between: {between}")
 
     # A card cannot take its frame to another site, nor frame one.
     review, _ = card("inbox")
@@ -254,6 +263,7 @@ with sync_playwright() as p:
     }""", frames(whole))
     page.wait_for_timeout(1500)
     check(visits == [] and not [f.url for f in page.frames if f.url.startswith(other)], f"a card reached another site: {visits}")
+    refused_on_purpose("a card on its way to another site")
     away.wait_for_timeout(500)
     check(sent == [], f"a framed panel posted {sent}")
     undecided("a panel framed elsewhere")
