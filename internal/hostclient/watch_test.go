@@ -50,6 +50,50 @@ func daemon(t *testing.T) *paseotest.Daemon {
 	return d
 }
 
+func TestWatcherReportsLiveWorkBetweenTurns(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	a := paseotest.Agent("a1", "w1", "idle")
+	a["waitingOn"] = 2
+	a["backgroundWork"] = map[string]int{"count": 1}
+	d.SetAgents(a)
+	w := watcher(t, d)
+	check := func(title string, want int) {
+		t.Helper()
+		s := eventually(t, w, title, func(s PaseoStatus) bool {
+			return len(s.Agents) == 1 && s.Agents[0].Title == title
+		})
+		if a := s.Agents[0]; a.WaitingOn != want || a.Status != "idle" {
+			t.Errorf("%s: status %s, waiting on %d, want idle and %d", title, a.Status, a.WaitingOn, want)
+		}
+	}
+	check("Agent a1", 2)
+	for _, tc := range []struct {
+		title string
+		wait  any
+		work  map[string]int
+		want  int
+	}{
+		{"subscription", 1, nil, 1},
+		{"explicit zero", 0, map[string]int{"count": 1}, 0},
+		{"legacy command", nil, map[string]int{"count": 1}, 1},
+		{"heartbeat only", nil, map[string]int{"count": 1, "runningCount": 0}, 0},
+		{"command and heartbeat", nil, map[string]int{"count": 3, "runningCount": 2}, 2},
+		{"session gone", nil, nil, 0},
+	} {
+		ag := paseotest.Agent("a1", "w1", "idle")
+		ag["title"] = tc.title
+		if tc.wait != nil {
+			ag["waitingOn"] = tc.wait
+		}
+		if tc.work != nil {
+			ag["backgroundWork"] = tc.work
+		}
+		d.Push("agent_update", map[string]any{"kind": "upsert", "agent": ag})
+		check(tc.title, tc.want)
+	}
+}
+
 func TestWatcherReadsTheDaemon(t *testing.T) {
 	t.Parallel()
 	w := watcher(t, daemon(t))

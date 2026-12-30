@@ -44,7 +44,9 @@ in order once the host is available; and the host raises no silent-host alert.
 
 After `next`, `skip` or `back`, the orchestrator starts the returned step immediately. It
 launches workers with `paseo run --no-wait` so it can inspect each one and enforce the step's
-model, workspace and review rules. It then calls Paseo's `subscribe_agent` with each worker ID.
+model, workspace and review rules. To give the same worker another task, use
+`paseo send --no-wait <id> "<message>"`. After every launch or reassignment call Paseo's
+idempotent `subscribe_agent` with that worker ID to create or confirm the subscription.
 An already settled worker needs attention now. For active workers the orchestrator can end
 its turn. Paseo keeps the subscriptions across turns and daemon restarts, and sends the
 worker's outcome or request for attention. A new message can arrive first. Check the current
@@ -97,8 +99,12 @@ transition. For example, brief wakeups can produce attempts at minutes 2 and 13,
 minute 26. The minute worker and host reporting can add their normal scheduling delay.
 
 The watchdog checks the same workspace, recorded workers and descendants as host admission,
-including workers whose parent link is missing after a reconnect. Active workers and permission
-blocks prevent automatic recovery. Worker or
+including workers whose parent link is missing after a reconnect. The host reports the number
+of active background jobs and awaited agents as `agents.waiting_on`. It uses Paseo's
+`waitingOn`, falling back to `backgroundWork.runningCount` or, on older daemons, `backgroundWork.count`.
+An idle turn with work outstanding still holds its place and prevents automatic recovery.
+When the last work disappears, the idle window starts afresh. Active workers and permission
+blocks also prevent automatic recovery. Worker or
 agent snapshot changes and stale/offline hosts reset the idle window; pending commands pause
 reconciliation until they clear. Ordinary idle recovery keeps the existing agent and every gate. Hosts send
 a full snapshot every 30 seconds; the watchdog requires a heartbeat and a report received within

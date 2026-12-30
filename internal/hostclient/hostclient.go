@@ -122,7 +122,8 @@ type Agent struct {
 	Provider          string    `json:"provider"` // claude, codex, ...
 	Model             string    `json:"model"`
 	Thinking          string    `json:"thinking"`
-	Status            string    `json:"status"` // running, idle, closed, error, ...
+	Status            string    `json:"status"`              // running, idle, closed, error, ...
+	WaitingOn         int       `json:"waitingOn,omitempty"` // active background work and awaited agents
 	Cwd               string    `json:"cwd"`
 	RequiresAttention bool      `json:"requiresAttention"`
 	AttentionReason   string    `json:"attentionReason,omitempty"`

@@ -549,7 +549,7 @@ func (w *Watcher) Snapshot() PaseoStatus {
 	for _, a := range w.agents {
 		model, thinking := flatAgentModel(w.catalog, a.Provider, a.ModelName(), a.Thinking())
 		s.Agents = append(s.Agents, Agent{ID: a.ID, WorkspaceID: a.WorkspaceID, ParentID: a.ParentAgentID(), Title: a.Title,
-			Provider: a.Provider, Model: model, Thinking: thinking, Status: a.Status, Cwd: a.Cwd,
+			Provider: a.Provider, Model: model, Thinking: thinking, Status: a.Status, WaitingOn: a.WaitCount(), Cwd: a.Cwd,
 			RequiresAttention: a.RequiresAttention, AttentionReason: a.AttentionReason, CreatedAt: a.CreatedAt,
 			UpdatedAt: a.UpdatedAt, LastUserMessageAt: a.LastUserMessageAt, Live: a.Labels[LiveLabel],
 			ContextTokens: int64(max(a.LastUsage.ContextTokens, 0)), ContextWindow: int64(max(a.LastUsage.ContextWindow, 0))})

@@ -61,7 +61,7 @@ const runMembersSQL = `WITH RECURSIVE members(id) AS (
 const workOrRecentSendSQL = `EXISTS (
  ` + runMembersSQL + `
  SELECT 1 FROM agents a JOIN members m ON m.id=a.id WHERE a.host=r.host
-   AND (a.status NOT IN ('idle','closed','error') OR a.attention_reason='permission')
+   AND (a.waiting_on>0 OR a.status NOT IN ('idle','closed','error') OR a.attention_reason='permission')
  UNION ALL SELECT 1 FROM permission_resolutions p JOIN members m ON m.id=p.agent_id
    WHERE p.host=r.host AND p.status IN ('pending','error','stuck') AND p.cleared_at IS NULL
  UNION ALL SELECT 1 FROM agent_interruptions i WHERE i.host=r.host

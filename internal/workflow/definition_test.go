@@ -841,6 +841,25 @@ func TestPublicRepositoryChecksReadEveryOutgoingCommit(t *testing.T) {
 	}
 }
 
+func TestSavedWorkerReuseIsAsynchronous(t *testing.T) {
+	t.Parallel()
+	const old = "Reuse with paseo send <id> <message> and wait in the foreground."
+	d := Definition{Orchestrator: Orchestrator{Instructions: old}, Steps: []Step{
+		{ID: "work", Title: "Work", Instructions: old}, {ID: "fix", Title: "Fix", Instructions: old},
+	}}
+	for _, prompt := range []string{mustOrchestratorPrompt(t, "Saved", d, Vars{}), mustStepMessage(t, d, 1, Vars{})} {
+		before, rule, ok := strings.Cut(prompt, "overrides older")
+		if !strings.Contains(before, old) || strings.Contains(rule, old) {
+			t.Fatal("saved instructions must precede the override")
+		}
+		if !ok || !strings.Contains(rule, "paseo send --no-wait <id>") ||
+			!strings.Contains(rule, "after every launch or reassignment") || !strings.Contains(rule, "subscribe_agent") ||
+			!strings.Contains(rule, "already idle") || !strings.Contains(rule, "Only if subscription fails") {
+			t.Errorf("missing async reuse, renewed subscription, immediate result or fallback in %q", rule)
+		}
+	}
+}
+
 func TestOrchestratorLifecycleForEveryDefinition(t *testing.T) {
 	t.Parallel()
 	for _, d := range []Definition{Starting, {Orchestrator: Orchestrator{Instructions: "Always poll workers."}, Steps: []Step{{ID: "one", Title: "One"}}}} {

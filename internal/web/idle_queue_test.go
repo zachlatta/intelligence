@@ -116,7 +116,7 @@ func TestIdleQueueDeployHolder(t *testing.T) {
 
 func TestIdleQueueEvidence(t *testing.T) {
 	t.Parallel()
-	for _, why := range []string{"worker", "command", "test line", "stale", "missing", "no minute", "no minute stale", "self-start", "reported progress", "login", "login resumed"} {
+	for _, why := range []string{"worker", "background", "command", "test line", "stale", "missing", "no minute", "no minute stale", "self-start", "reported progress", "login", "login resumed"} {
 		t.Run(why, func(t *testing.T) {
 			t.Parallel()
 			f := newBurstHost(t)
@@ -129,6 +129,12 @@ func TestIdleQueueEvidence(t *testing.T) {
 			switch why {
 			case "self-start":
 				f.showAgents(map[string]string{"orch": "running"})
+			case "background":
+				rep := wfReport()
+				rep.Paseo.Agents = []hostclient.Agent{{ID: "orch", WorkspaceID: "w-orch", Status: "idle", WaitingOn: 1}}
+				if ack := f.b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+					t.Fatal(ack.Error)
+				}
 			case "worker":
 				rep := wfReport()
 				rep.Paseo.Agents = []hostclient.Agent{{ID: "orch", WorkspaceID: "w-orch", Status: "idle"}, {ID: "child", ParentID: "orch", WorkspaceID: "other", Status: "initializing"}}

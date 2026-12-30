@@ -94,7 +94,7 @@ const idleSnapshot = `WITH tree AS (
    AND h.stream_id IS NOT NULL AND h.last_seen > $3::timestamptz-interval '1 minute'
    AND h.report_received_at > $3::timestamptz-interval '1 minute'),
  coalesce((SELECT status FROM tree WHERE id=$2),''),
- EXISTS(SELECT 1 FROM tree WHERE (id<>$2 AND status NOT IN ('idle','closed','error')) OR attention_reason='permission')
+ EXISTS(SELECT 1 FROM tree WHERE waiting_on>0 OR (id<>$2 AND status NOT IN ('idle','closed','error')) OR attention_reason='permission')
  OR EXISTS(SELECT 1 FROM permission_resolutions p JOIN tree t ON p.host=t.host AND p.agent_id=t.id
    WHERE p.status IN ('pending','error','stuck') AND p.cleared_at IS NULL),
  EXISTS(SELECT 1 FROM commands c WHERE c.host=$1 AND c.status IN ('queued','sent','running')

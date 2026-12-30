@@ -178,7 +178,7 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 			}
 			arows = append(arows, []any{rep.Name, a.ID, a.WorkspaceID, a.ParentID, a.Title, a.Provider, a.Model, a.Thinking,
 				a.Status, a.Cwd, a.RequiresAttention, a.AttentionReason, nullTime(a.CreatedAt), nullTime(a.UpdatedAt),
-				nullTime(a.LastUserMessageAt), nullCount(a.ContextTokens), nullCount(a.ContextWindow)})
+				nullTime(a.LastUserMessageAt), nullCount(a.ContextTokens), nullCount(a.ContextWindow), max(a.WaitingOn, 0)})
 		}
 		if err := keepBotAgents(ctx, tx, rep.Name, slices.Collect(maps.Keys(seen)), at); err != nil {
 			return err
@@ -192,7 +192,7 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 		}
 		if err := mergeRows(ctx, tx, "agents", []string{"host", "id", "workspace_id", "parent_id", "title",
 			"provider", "model", "thinking", "status", "cwd", "requires_attention", "attention_reason", "created_at",
-			"updated_at", "last_user_message_at", "context_tokens", "context_window"}, arows); err != nil {
+			"updated_at", "last_user_message_at", "context_tokens", "context_window", "waiting_on"}, arows); err != nil {
 			return err
 		}
 		if err := removeMissing(ctx, tx, "agents", rep.Name, slices.Collect(maps.Keys(seen))); err != nil {

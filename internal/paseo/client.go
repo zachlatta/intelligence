@@ -103,11 +103,28 @@ type Agent struct {
 	ArchivedAt         time.Time              `json:"archivedAt"`
 	RequiresAttention  bool                   `json:"requiresAttention"`
 	AttentionReason    string                 `json:"attentionReason"`
-	BackgroundWork     struct{ Count int }    `json:"backgroundWork"` // what it started that outlives its turn, heartbeats too; an older daemon sends neither
-	WaitingOn          int                    `json:"waitingOn"`      // that, but for what only wakes it later, and the agents it waits to hear from
+	BackgroundWork     BackgroundWork         `json:"backgroundWork"`
+	WaitingOn          *int                   `json:"waitingOn"`
 	Labels             map[string]string      `json:"labels"`
 	Persistence        Persistence            `json:"persistence"`
 	LastUsage          Usage                  `json:"lastUsage"`
+}
+
+type BackgroundWork struct {
+	Count        int  `json:"count"` // includes heartbeats
+	RunningCount *int `json:"runningCount"`
+}
+
+// WaitCount follows Paseo's getAgentWaitingOn. An explicit zero wins. Older
+// daemons only report background work, sometimes without a running count.
+func (a Agent) WaitCount() int {
+	if a.WaitingOn != nil {
+		return max(*a.WaitingOn, 0)
+	}
+	if a.BackgroundWork.RunningCount != nil {
+		return max(*a.BackgroundWork.RunningCount, 0)
+	}
+	return max(a.BackgroundWork.Count, 0)
 }
 
 // Usage is what the daemon last heard from an agent's provider of its session's context: the tokens in it

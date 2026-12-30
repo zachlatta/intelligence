@@ -690,7 +690,8 @@ func StepMessage(d Definition, i int, v Vars) (string, error) {
 
 // Saved definitions can still demand a foreground polling loop. Scope the
 // exception to the orchestrator waiting for a worker, including after recovery.
-const workerWaitRule = "Orchestrator only (overrides older worker-wait instructions): after launch and required checks, use Paseo's subscribe_agent with the worker's agentId. " +
+const workerWaitRule = "Orchestrator only (overrides older worker-wait instructions): reassign a worker with paseo send --no-wait <id> \"<message>\". " +
+	"Keep all required checks. Then, after every launch or reassignment, call Paseo's idempotent subscribe_agent with the worker's agentId to confirm or renew the subscription. " +
 	"Follow its guidance. If already idle with no pending work, closed or in error, inspect the result now. For active workers, report the wait without --paused and end your turn when nothing else is due. No polling or waiting updates. " +
 	"Only if subscription fails or is unavailable, run paseo wait <id> once without a timeout. Claude Code Bash (run_in_background=true) and Antigravity run_command can wake you on background completion. In Codex keep that one wait in the foreground with long yields. " +
 	"On wake, if interrupted or after compaction, verify the current step, worker and outcome against run records and any review ledger. Ignore stale notices. Use paseo inspect <id> and paseo logs <id> --tail 10 as needed. Restore only missing waits for active workers."
