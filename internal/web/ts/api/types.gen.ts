@@ -1306,6 +1306,7 @@ export interface DevboxView {
   idle_timeout_min: number;
   hard_expires_at: string;
   end_requested_at?: string | null;
+  order_again_until?: string | null;
   spend_cap_usd: number;
   accrued_usd: number;
   hard_cap_warned_at?: string | null;

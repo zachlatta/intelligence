@@ -71,7 +71,8 @@ type devboxView struct {
 	IdleSince          *string                     `json:"idle_since"`
 	IdleTimeoutMin     int                         `json:"idle_timeout_min"`
 	HardExpiresAt      string                      `json:"hard_expires_at"`
-	EndRequestedAt     *string                     `json:"end_requested_at"` // when its owner ended it
+	EndRequestedAt     *string                     `json:"end_requested_at"`  // when its owner ended it
+	OrderAgainUntil    *string                     `json:"order_again_until"` // nobody would sell it: until when it is ordered again by itself
 	SpendCapUSD        float64                     `json:"spend_cap_usd"`
 	AccruedUSD         float64                     `json:"accrued_usd"`
 	HardCapWarnedAt    *string                     `json:"hard_cap_warned_at"`
@@ -130,6 +131,7 @@ const devboxesQuery = `SELECT coalesce(jsonb_agg(b ORDER BY (b->>'active')::bool
 FROM (
 	SELECT to_jsonb(s) || jsonb_build_object(
 		'end_requested_at', (SELECT i.end_requested_at FROM devbox_instances i WHERE i.id = s.id),
+		'order_again_until', (` + devbox.OrderAgainUntilSQL + `),
 		'events', coalesce((SELECT jsonb_agg(jsonb_build_object('at', e.at, 'state', e.state, 'step', e.step,
 				'detail', left(e.detail, 500), 'error', e.error) ORDER BY e.id)
 			FROM (SELECT * FROM devbox_instance_events e WHERE e.instance_id = s.id ORDER BY e.id DESC LIMIT 60) e), '[]'::jsonb),

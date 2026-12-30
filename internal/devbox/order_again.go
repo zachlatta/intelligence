@@ -22,6 +22,12 @@ const (
 	orderAgainMost  = time.Hour
 )
 
+// OrderAgainUntilSQL reads until when box s (devbox_status) is ordered again by itself, NULL when it is not.
+const OrderAgainUntilSQL = `SELECT p.decided_at + interval '3 hours' FROM devbox_instances i JOIN devbox_proposals p ON p.devbox_id = i.id
+	WHERE i.id = s.id AND i.state = 'failed' AND i.not_sold_at IS NOT NULL AND NOT p.auto_approved AND p.decided_at > now() - interval '3 hours'
+	  AND NOT EXISTS (SELECT 1 FROM devbox_proposals n WHERE n.account_id = p.account_id AND n.status = 'approved' AND NOT n.auto_approved
+		AND n.decided_at > p.decided_at + interval '1 minute')`
+
 // notSold says whether a Create that failed with err bought nothing because the provider would not sell: it may be
 // tried again as it was approved. An order that may have been placed is never tried again.
 func notSold(err error) bool {
@@ -31,7 +37,8 @@ func notSold(err error) bool {
 
 // orderAgain orders each approved box anew that its provider would not sell, once it is due. The approval's price,
 // spend cap and times hold for it as they did, and so do the account's limits as they are now: while one of them is
-// in the way it waits. A box that the server approved by itself is left to the detector, which looks at the queue.
+// in the way it waits. A box that the server approved by itself is left to the detector, which looks at the queue. The
+// owner stops it with RequestEnd, or by approving another box after it failed, which takes its place.
 func (d *Detector) orderAgain(ctx context.Context) error {
 	if d.Reconciler == nil {
 		return nil
@@ -41,6 +48,8 @@ func (d *Detector) orderAgain(ctx context.Context) error {
 		FROM devbox_proposals p JOIN devbox_instances i ON i.id = p.devbox_id
 		WHERE p.status = 'approved' AND NOT p.auto_approved AND p.decided_at > $1::timestamptz - $2::interval
 		  AND i.state = 'failed' AND i.not_sold_at IS NOT NULL
+		  AND NOT EXISTS (SELECT 1 FROM devbox_proposals n WHERE n.account_id = p.account_id AND n.status = 'approved' AND NOT n.auto_approved
+			AND n.decided_at > p.decided_at + interval '1 minute')
 		  AND i.not_sold_at <= $1::timestamptz - least($4::interval, $3::interval * power(2, (SELECT count(*) - 1 FROM devbox_instances b WHERE b.proposal_id = p.id)))
 		ORDER BY p.decided_at`, now, orderAgainFor, orderAgainAfter, orderAgainMost)
 	if err != nil {

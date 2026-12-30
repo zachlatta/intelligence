@@ -233,6 +233,9 @@ type usageReport struct {
 	Generation   int    `json:"generation"`
 	Running      bool   `json:"running"`
 	CPUUsageUsec int64  `json:"cpu_usage_usec"`
+	// Of the runner's status (Status), as the container wrote it.
+	DaemonRestarts int  `json:"daemon_restarts,omitempty"`
+	DaemonGone     bool `json:"daemon_gone,omitempty"`
 }
 
 func (a api) usage(ctx context.Context, runID string, u usageReport) error {

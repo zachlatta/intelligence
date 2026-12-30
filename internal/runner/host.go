@@ -1963,7 +1963,9 @@ func (m *Manager) sampleUsage(ctx context.Context, r *run) error {
 	if err != nil {
 		return err
 	}
-	return m.api.usage(ctx, runID, usageReport{ContainerID: container, Generation: gen, Running: u.Running, CPUUsageUsec: u.CPUUsageUsec})
+	s, _ := ReadStatus(filepath.Join(r.dir, "io")) // an unreadable one says nothing
+	return m.api.usage(ctx, runID, usageReport{ContainerID: container, Generation: gen, Running: u.Running, CPUUsageUsec: u.CPUUsageUsec,
+		DaemonRestarts: s.DaemonRestarts, DaemonGone: s.DaemonGone})
 }
 
 // ReportAgentSessions reads which provider session each agent of the run's Paseo daemon holds

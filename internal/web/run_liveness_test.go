@@ -288,3 +288,34 @@ func TestContainerWatchdogIgnoresPaseoRuns(t *testing.T) {
 		t.Fatalf("the container watchdog touched a paseo run:\n%s\n%s\nliveness %q", before, got, liveness)
 	}
 }
+
+// The agent service in a run's container ended and was started again, as the host's minute sample says: the run shows it,
+// and its orchestrator, which stopped with it, is told at once. When it ended for good the run shows that.
+func TestARestartedAgentServiceIsToldOnce(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	l := newLivenessRun(t, f)
+	sample := func(more string, events, messages int) {
+		t.Helper()
+		f.clock.Add(time.Minute)
+		l.post(t, "/api/v2/runs/"+l.id+"/container/usage", fmt.Sprintf(`{"container_id":%q,"generation":%d,"running":true,"cpu_usage_usec":1%s}`, l.ctr, l.gen, more), http.StatusOK)
+		gotEvents := countRows(t, f.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'container' AND text LIKE 'The agent service in%'`, l.id)
+		gotMessages := countRows(t, f.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'message' AND text LIKE 'The agent service in%'`, l.id)
+		if gotEvents != events || gotMessages != messages {
+			t.Fatalf("after %q: %d events and %d messages, want %d and %d", more, gotEvents, gotMessages, events, messages)
+		}
+	}
+	sample("", 0, 0)
+	sample(`,"daemon_restarts":1`, 1, 1)
+	sample(`,"daemon_restarts":1`, 1, 1)
+	sample("", 1, 1) // the host could not read it this time
+	sample(`,"daemon_restarts":2`, 2, 2)
+	sample(`,"daemon_restarts":2,"daemon_gone":true`, 3, 2)
+	sample(`,"daemon_restarts":2,"daemon_gone":true`, 3, 2)
+	l.post(t, "/api/v2/runs/"+l.id+"/container/usage", `{"container_id":"`+l.ctr+`","generation":0,"running":true,"cpu_usage_usec":1,"daemon_restarts":-1}`, http.StatusBadRequest)
+
+	// A new container counts from the start.
+	l.gen, l.ctr = 1, "ir-"+l.id[:8]+"-g1"
+	l.phase(t, "ready", http.StatusOK)
+	sample(`,"daemon_restarts":1`, 4, 3)
+}

@@ -138,6 +138,9 @@ type Status struct {
 	// SetupAgain is why the environment is made ready a second time, from nothing: the saved setup did not
 	// serve.
 	SetupAgain string `json:"setup_again,omitempty"`
+	// DaemonRestarts is how often keepPaseo started the Paseo daemon again, and DaemonGone that it will not once more.
+	DaemonRestarts int  `json:"daemon_restarts,omitempty"`
+	DaemonGone     bool `json:"daemon_gone,omitempty"`
 }
 
 // Meta describes a checkpoint: the commit it restores to and the files that hold it.
@@ -1368,7 +1371,7 @@ func Supervise(ctx context.Context, c *Config) error {
 	st.Phase = PhaseReady
 	c.report(st)
 	if c.Paseo {
-		c.keepPaseo(ctx, home, env)
+		c.keepPaseo(ctx, home, env, &st)
 	}
 	<-ctx.Done()
 

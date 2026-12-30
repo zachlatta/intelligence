@@ -306,6 +306,12 @@ function historyHTML(b: DevboxView): string {
 
 // The owner's way to end a box before its limits do, and what an end that was asked for waits on.
 function endHTML(b: DevboxView): string {
+  const again = t(b.order_again_until);
+  if (again !== null) {
+    return `<div class="dbx-end"><p class="meta">Nothing was bought. It is ordered again by itself, within the same limits: ${live("", again, "until", "{} left")}.</p>` +
+      `<button type="button" class="btn sm dbx-end-btn" data-devbox-id="${esc(b.id)}" data-host="${esc(b.host_name)}" data-stop="1">Stop ordering</button>` +
+      `<span class="dbx-end-msg" role="status"></span></div>`;
+  }
   const asked = t(b.end_requested_at);
   if (asked !== null) {
     if (!b.active || b.state !== "draining") return "";
@@ -685,10 +691,11 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     const host = btn.dataset.host ?? "";
     const runs = Number(btn.dataset.runs ?? "0");
     const moves = runs > 0 ? ` Its ${plural(runs, "run")} will move to your own machines and go on there.` : "";
-    if (!confirm(`End ${host}?${moves} Then its disk is wiped and it goes back to the provider.`)) return;
+    const stop = btn.dataset.stop === "1"; // nothing was bought, so nothing is lost
+    if (!stop && !confirm(`End ${host}?${moves} Then its disk is wiped and it goes back to the provider.`)) return;
     const say = btn.parentElement?.querySelector<HTMLElement>(".dbx-end-msg");
     btn.disabled = true;
-    if (say) say.textContent = "Ending…";
+    if (say) say.textContent = stop ? "Stopping…" : "Ending…";
     try {
       await endDevbox(btn.dataset.devboxId ?? ""); // the stream then shows the box on its way out
     } catch (err) {

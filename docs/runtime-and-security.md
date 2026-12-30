@@ -1713,7 +1713,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   `io/status.json` and as a JSON line on stdout, with any token redacted.
   A daemon that takes no connection for about 30 seconds is started again (`keepPaseo`): when its supervisor is
   killed, as when the container runs out of memory, the daemon and every agent end with it. The agents are kept in the
-  daemon's folder, so the server's next message, such as the stall watchdog's continuation, has them go on.
+  daemon's folder, so the next message to one has it go on. At most five times an hour; after that the container is left
+  as it is, and the run stalls. `io/status.json` counts it (`daemon_restarts`, `daemon_gone`), the host's minute sample passes that on,
+  and the server records each as a `container` event of the run and tells its orchestrator at once (`run_containers.daemon_restarts`).
   On SIGTERM it stops the daemon and writes its last checkpoint to `io/collect`.
 - **Paseo.** The host dials each run's daemon over its socket (`paseo.Target.Socket`), one
   connection per run (`Manager.Paseo`), so it can serve many runs' daemons beside its own. It dials

@@ -300,6 +300,16 @@ describe("hosts/devboxes.ts", () => {
       expect(text(".dbx-end")).toContain("Moving 2 runs off it first.");
       stream().emit("devboxes", payload([box({ state: "provisioning" })]));
       expect(section.querySelector(".dbx-end")).toBeNull();
+
+      // One that nobody would sell is ordered again by itself until its owner stops that.
+      stream().emit("devboxes", payload([box({ state: "failed", active: false, order_again_until: iso(120) })]));
+      expect(text(".dbx-end")).toContain("Nothing was bought. It is ordered again by itself");
+      const before = asked.length;
+      await press();
+      expect(asked).toHaveLength(before);
+      expect(calls.at(-1)).toBe("POST /api/devboxes/11111111-0000-4000-8000-000000000001/end");
+      stream().emit("devboxes", payload([box({ state: "failed", active: false, end_requested_at: iso(-1) })]));
+      expect(section.querySelector(".dbx-end")).toBeNull();
     } finally {
       globalThis.fetch = origFetch;
       globalThis.confirm = origConfirm;

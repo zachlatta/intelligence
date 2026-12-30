@@ -136,7 +136,9 @@ func (a *app) reportRunContainer(acct accounts.Account, host string) http.Handle
 					cpu_usage_usec = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.cpu_usage_usec END,
 					cpu_sampled_at = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.cpu_sampled_at END,
 					cpu_rate = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.cpu_rate END,
-					running = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.running END`,
+					running = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.running END,
+					daemon_restarts = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.daemon_restarts ELSE 0 END,
+					daemon_gone = run_containers.generation = EXCLUDED.generation AND run_containers.daemon_gone`,
 				runID, acct.ID, host, in.ContainerID, in.Generation, in.Image, in.Phase, in.Detail, in.Head, in.Restored, a.now()); err != nil {
 				return err
 			}

@@ -104,6 +104,11 @@ func TestWhatIsNotOrderedAgain(t *testing.T) {
 		"the server approved it by itself": {refusal("900001"), `UPDATE devbox_proposals SET auto_approved = true`, 16 * time.Minute, 1},
 		"as many boxes as are allowed": {refusal("900001"), `INSERT INTO devbox_instances (account_id, host_name, provider, hourly_usd, state, created_at, hard_expires_at)
 			SELECT account_id, 'devbox-other-' || n, provider, 0.18, 'ready', created_at, hard_expires_at FROM devbox_instances, generate_series(1, 50) n`, 16 * time.Minute, 1},
+		"the owner approved another since": {refusal("900001"), `INSERT INTO devbox_proposals (account_id, status, provider, spec_json, hourly_usd, est_hours, est_total_usd, idle_timeout_min,
+				hard_lifetime_min, spend_cap_usd, trigger_reason, queued_run_ids, created_at, expires_at, decided_at, decided_by, repos, runtime, pool)
+			SELECT account_id, status, provider, spec_json, hourly_usd, est_hours, est_total_usd, idle_timeout_min, hard_lifetime_min, spend_cap_usd, trigger_reason, queued_run_ids,
+				created_at, expires_at, decided_at + interval '5 minutes', decided_by, repos, runtime, pool FROM devbox_proposals`, 16 * time.Minute, 1},
+		"the owner stopped it": {refusal("900001"), "stop", 16 * time.Minute, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -112,16 +117,23 @@ func TestWhatIsNotOrderedAgain(t *testing.T) {
 			now := t0
 			fake := devbox.NewFakeProvider("hetzner_auction")
 			fake.CreateErr = c.err
-			_, det := newTestDetector(f, fake, &fakePush{}, &now)
+			rec, det := newTestDetector(f, fake, &fakePush{}, &now)
 			prop, err := det.Propose(ctx, f.accountID, "owner", "a test")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := det.ApproveProposal(ctx, f.accountID, prop.ID, "owner", devbox.ApprovalOpts{}); err != nil {
+			inst, err := det.ApproveProposal(ctx, f.accountID, prop.ID, "owner", devbox.ApprovalOpts{})
+			if err != nil {
 				t.Fatal(err)
 			}
 			det.Wait()
-			if c.change != "" {
+			if c.change == "stop" {
+				for range 2 { // asked again, it changes nothing
+					if _, err := rec.RequestEnd(ctx, f.accountID, "owner", inst.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else if c.change != "" {
 				f.exec(c.change)
 			}
 			now = now.Add(c.wait)

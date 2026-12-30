@@ -96,3 +96,36 @@ func TestADeadPaseoDaemonIsStartedAgain(t *testing.T) {
 		t.Errorf("%d starts, want 3", n)
 	}
 }
+
+// A daemon that ends again and again is given up on, and the runner's status says how often it was started.
+func TestAPaseoDaemonThatKeepsEndingIsGivenUp(t *testing.T) {
+	t.Parallel()
+	c := testConfig(t, origin(t))
+	c.Paseo, c.PaseoCheckEvery = true, 5*time.Millisecond
+	var starts atomic.Int32
+	c.StartPaseo = func(_ context.Context, home string, _ []string) error {
+		starts.Add(1)
+		// It said where it listens, and ended.
+		if err := os.WriteFile(filepath.Join(home, "paseo.pid"), []byte(`{"listen":"127.0.0.1:1"}`), 0o600); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(home, "local-credential"), []byte("tok_1"), 0o600)
+	}
+	c.StopPaseo = func(context.Context, string, []string) error { return nil }
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Supervise(ctx, c) }()
+	var s Status
+	waitFor(t, "end of the new starts", func() bool { s, _ = ReadStatus(c.IO); return s.DaemonGone })
+	if s.Phase != PhaseReady || s.DaemonRestarts != maxPaseoRestarts {
+		t.Errorf("the status is %+v", s)
+	}
+	time.Sleep(20 * c.PaseoCheckEvery)
+	if n := starts.Load(); n != 1+maxPaseoRestarts {
+		t.Errorf("%d starts", n)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

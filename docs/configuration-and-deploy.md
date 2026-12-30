@@ -491,7 +491,8 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   ordered again by itself for three hours after the approval: 15 minutes later, then 30, then each hour, one listing at
   a time (Robot takes 20 orders a day), within the same price, spend cap and times and the limits as they are then. Each
   try is a box of its own; the last one is the proposal's (`internal/devbox/order_again.go`). Hetzner refuses every listing
-  while the account has as many servers as it may have, and for up to about an hour after one is canceled.
+  while the account has as many servers as it may have, and for up to about an hour after one is canceled. The box says on
+  `/hosts` until when, with **Stop ordering** (`POST /api/devboxes/{id}/end`); another box that a person approves later takes its place.
   The first recorded placement (`order_placed_at`) ends earlier pauses. A failed provision
   sends a notice only if its pause is still current. A clean shutdown before the first POST lets
   the next process start the order. Shutdown between unsuccessful attempts ends provisioning
