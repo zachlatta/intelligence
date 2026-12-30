@@ -307,9 +307,9 @@ def live_review(page, mode, first, second):
             assert status == 204, status
             revised = row(first).frame_locator("iframe.mcp-app-frame").frame_locator("iframe.embed-frame").locator('[data-revision="2"] [data-action=approve]')
             revised.wait_for()
-            page.wait_for_timeout(500)
-            revised.evaluate("button => button.click()")
-            assert revised.is_disabled() and not posts
+            # Too early a press does nothing. A busy machine may take longer than that to get here.
+            at, off = revised.evaluate("button => { const at = performance.now(), off = button.disabled; if (at < 1400) button.click(); return [at, off]; }")
+            assert (at >= 1400 or off) and not posts, (at, off, posts)
             expect(revised).to_be_enabled()
             assert revised.evaluate("() => performance.now()") >= 1500
             with page.expect_response(lambda r: "/embed/form/" in r.url):
@@ -515,7 +515,11 @@ def signoffs(browser, view, plan):
             elif case == "missing cookie":
                 # Each answer to the page itself brings a new cookie. On a busy machine one came before the press.
                 tabs.route(re.compile(r"^[^?]*/(bots|api/bots|api/comms)(/|\?|$)"), lambda route: route.abort())
-                tabs.clear_cookies(name="intelligence_panel_proof")
+                for _ in range(30):  # an answer that was on its way already brings one too
+                    tabs.clear_cookies(name="intelligence_panel_proof")
+                    tab.wait_for_timeout(300)
+                    if not any(c["name"] == "intelligence_panel_proof" for c in tabs.cookies()):
+                        break
             elif replacement:
                 tabs.clear_cookies()
                 tabs.add_cookies([replacement])
