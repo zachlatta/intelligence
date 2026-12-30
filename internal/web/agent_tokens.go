@@ -547,7 +547,7 @@ func sentInput(storedAsSecret bool, answer map[string]any) map[string]any {
 
 // agentTokenRunAction: POST /api/agent-token/runs/{id}/{action} {"text", "hold"?} with the token: approve
 // (a sign-off, with a hold on another run if it should land after that one), deny (what a waiting run asked), reply (to an ask), input (more input), escalate
-// or cancel (for runs it owns/started, with launch). {id} may be a prefix of the run's id.
+// or cancel (for runs it owns/started, with launch), or hand (text: a bot's slug, which then answers what the run asks; for a run it started, with launch). {id} may be a prefix of the run's id.
 // 200 {"message", "runId", "status", "storedAsSecret"}: storedAsSecret, and message with it, say that
 // the text looked like a secret, so the run got that secret to fetch and none of the text.
 func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
@@ -568,9 +568,9 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 			return
 		}
 		switch action {
-		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate, workflow.AgentTokenCancel:
+		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate, workflow.AgentTokenCancel, workflow.AgentTokenHand:
 		default:
-			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input, escalate or cancel")
+			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input, escalate, cancel or hand")
 			return
 		}
 		if len(req.Text) > workflow.MaxAPITextBytes {
@@ -616,7 +616,7 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 		}
 		status := ""
 		_ = a.cfg.DB.QueryRow(r.Context(), "SELECT status FROM workflow_runs WHERE id = $1 AND account_id = $2", id, t.Account).Scan(&status)
-		done := map[string]string{"approve": "Approved the sign-off of", "deny": "Denied what was asked by", "reply": "Replied to", "input": "Sent input to", "escalate": "Escalated", "cancel": "Canceled"}[action]
+		done := map[string]string{"approve": "Approved the sign-off of", "deny": "Denied what was asked by", "reply": "Replied to", "input": "Sent input to", "escalate": "Escalated", "cancel": "Canceled", "hand": "Gave a bot"}[action]
 		msg := done + " run " + id + " (" + status + ") with agent approval token " + short(t.ID) + ", on Zach's behalf."
 		if storedAsSecret {
 			name := workflow.DefaultCredentialSecretName

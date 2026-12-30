@@ -300,6 +300,7 @@ var agentTokenUseWords = map[string]struct{ Did, Try, On string }{
 	workflow.AgentTokenInput:    {"Sent instructions to", "send instructions to", "run"},
 	workflow.AgentTokenEscalate: {"Passed to you the question of", "pass to you the question of", "run"},
 	workflow.AgentTokenCancel:   {"Canceled", "cancel", "run"},
+	workflow.AgentTokenHand:     {"Gave a bot the questions of", "give a bot the questions of", "run"},
 	workflow.AgentTokenLaunch:   {"Started", "start a run of", "launch"},
 	workflow.AgentTokenCreate:   {"Made the workflow", "make a workflow", "workflow"},
 

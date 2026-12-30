@@ -33,6 +33,8 @@ type AgentTokenLaunchRequest struct {
 	DependencyCondition string   `json:"dependencyCondition,omitempty"`
 	// SeparateJob: a bot's turn launches though another turn of the bot is on the same request (oneJobTx).
 	SeparateJob bool `json:"separateJob,omitempty"`
+	// OwnerBot is the bot, by slug, that an agent gives the run to as it starts (handWithAgentToken). A bot's own run is its own.
+	OwnerBot string `json:"ownerBot,omitempty"`
 }
 
 // requestHash is what an idempotency key stands for: the launch, what it waits for included, in
@@ -43,6 +45,9 @@ func (req AgentTokenLaunchRequest) requestHash(workflowID, repo, condition strin
 		deps := slices.Clone(req.DependsOn)
 		slices.Sort(deps)
 		parts = append(append(parts, condition), slices.Compact(deps)...)
+	}
+	if req.OwnerBot != "" {
+		parts = append(parts, "owner "+req.OwnerBot)
 	}
 	return agentTokenRequestHash(parts...)
 }
@@ -349,6 +354,14 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		ownerBotID, ownerBotSlug, err := resolveBotOwnerTx(ctx, tx, cur.Account, cur.BotID, agentID, cur.RequestedAgentID)
 		if err != nil {
 			return err
+		}
+		if req.OwnerBot != "" {
+			if ownerBotID != "" || ownerBotSlug != "" {
+				return bad("the bot %s starts this run, so it is its own: leave ownerBot out", ownerBotSlug)
+			}
+			if ownerBotID, ownerBotSlug, err = liveBot(ctx, tx, cur.Account, req.OwnerBot); err != nil {
+				return err
+			}
 		}
 		note, err := oneJobTx(ctx, tx, cur.Account, req.SeparateJob, e.Now())
 		if err != nil {

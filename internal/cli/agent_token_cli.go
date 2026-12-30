@@ -69,7 +69,10 @@ time he allows (README, Agent approval tokens).
   reply   --run <id> --text <text>|@<file>|-     answer the run's ask without approving (needs input)
   input   --run <id> --text <text>|@<file>|-     send a live run more input (needs input)
   cancel  --run <id> (` + workflow.CancelOptions + `)  cancel a live run this token started (needs launch)
-  launch  --workflow <id> --input <text>|@<file>|- [--repo <repo>] [--idempotency-key <key>]
+  hand    --run <id> --to <bot>  give a live run this token started to a bot, which then answers its
+                                questions and sign-offs with the session it has (needs launch). Without
+                                one they wait on Zach at once when this token may not answer them
+  launch  --workflow <id> --input <text>|@<file>|- [--repo <repo>] [--owner-bot <bot>] [--idempotency-key <key>]
                                 start a run of a selected workflow (needs launch), as the Workflows
                                 page would: its sign-off steps still apply. One key starts at most
                                 one run: the CLI makes a key and retries a failed send with it, and
@@ -169,13 +172,14 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 			_ = os.Remove(path)
 		}
 		return code
-	case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenCancel:
+	case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenCancel, workflow.AgentTokenHand:
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		runRef := fs.String("run", "", "")
 		text := fs.String("text", "", "")
 		why := fs.String("why", "", "")
 		hold := fs.String("hold", "", "")
+		to := fs.String("to", "", "")
 		var outcome cancelFlags
 		if cmd == workflow.AgentTokenCancel {
 			outcome.flags(fs)
@@ -209,6 +213,11 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		if (cmd == "reply" || cmd == workflow.AgentTokenInput) && strings.TrimSpace(body) == "" {
 			return usage(fmt.Errorf("%s needs --text", cmd))
 		}
+		if hand := cmd == workflow.AgentTokenHand; hand != (*to != "") || hand && body != "" {
+			return usage(errors.New("hand needs --run <id> --to <bot>, and nothing else takes --to"))
+		} else if hand {
+			body = *to
+		}
 		if cmd == workflow.AgentTokenCancel {
 			if err := tf.resolve("--dropped-because", &outcome.DroppedBecause); err != nil {
 				return usage(err)
@@ -233,6 +242,7 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		wf := fs.String("workflow", "", "")
 		input := fs.String("input", "", "")
 		repo := fs.String("repo", "", "")
+		owner := fs.String("owner-bot", "", "")
 		idem := fs.String("idempotency-key", "", "")
 		tokenFile := fs.String("token-file", "", "")
 		tokenID := fs.String("token", "", "")
@@ -270,7 +280,7 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		if r != "" {
 			r = repoOf(c.ctx, r, c.getenv("PWD"))
 		}
-		return c.print(c.retrying("/api/agent-token/workflows/"+id+"/runs", token, key, workflow.AgentTokenLaunchRequest{Input: *input, Repo: r}))
+		return c.print(c.retrying("/api/agent-token/workflows/"+id+"/runs", token, key, workflow.AgentTokenLaunchRequest{Input: *input, Repo: r, OwnerBot: *owner}))
 	case workflow.AgentTokenCreate:
 		if len(rest) == 0 || (strings.HasPrefix(rest[0], "-") && rest[0] != "-") {
 			return usage(errors.New("create needs a JSON file, @<file> or - for standard input"))

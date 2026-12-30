@@ -2503,14 +2503,18 @@ selected its repository yet is covered by no repo scope.
    or, with a bot's session, one its bot owns; any other run is refused (403). The run ends
    `canceled`, its `cancel` event says who and why, no notice is sent at once (the morning list of ended
    runs has it) and its branch stays.
+   `hand --run <id> --to <bot>` (needs launch; body `{"text": "<bot>"}`) gives a live run this token started to an
+   active bot, as `--owner-bot <bot>` on `launch` (`"ownerBot"`) does from the start. Its questions and sign-offs then wait on that
+   bot (`workflow_run_waits`), which answers with its own session and gets nothing more by it. Without one, a run
+   whose token may not answer asks Zach at once. What is Zach's alone still goes to Zach.
    The orchestrator reads each as an agent's, sent with Zach's token on his behalf, never as Zach's
    own words; the run page names the agent and the token. That holds for input queued before the
    orchestrator starts, and when a message that carried a reply or input fails and it goes again
    (with a continuation, or with the refusal of an ask it already answered): the redelivery names
    the agent and token, not Zach.
    `intelligence agent-token launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]
-   [--idempotency-key <key>]` (`POST /api/agent-token/workflows/{id}/runs` with `{"input",
-   "repo"?, "dependsOn"?, "dependencyCondition"?}` and an `Idempotency-Key` header: 201 `{"runId",
+   [--owner-bot <bot>] [--idempotency-key <key>]` (`POST /api/agent-token/workflows/{id}/runs` with `{"input",
+   "repo"?, "dependsOn"?, "dependencyCondition"?, "ownerBot"?}` and an `Idempotency-Key` header: 201 `{"runId",
    "runURL", "replayed": false, "status", "dependsOn"?}`, 200 for
    a retry; `dependsOn` as a bot's `--after`, Bots: Agent sessions) starts a run (Launch, above); the CLI makes a key and retries a send that failed with
    it. `intelligence agent-token create <file>|- [--idempotency-key <key>]` (`POST
