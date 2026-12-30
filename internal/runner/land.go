@@ -82,6 +82,8 @@ const LandResultName = "land.json"
 
 // LandResult is what the server keeps of a land: only a landed one pushed anything.
 type LandResult struct {
+	// Observations from discarded tries, including the last if no offer
+	// survived a moving base. These never stand in for the final checks.
 	Earlier CheckHistory `json:"earlier,omitempty"`
 	Outcome string       `json:"outcome"`
 	Sha     string       `json:"sha"`              // the commit asked to land
@@ -198,13 +200,8 @@ func runLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 	}
 	failed := "" // why the last try's checks failed, on a base that moved meanwhile
 	for attempt := 1; attempt <= tries; attempt++ {
-		if attempt > 1 && attempt <= DefaultLandTries {
-			for _, check := range res.Checks {
-				res.Earlier = append(res.Earlier, check.Evidence(attempt-1))
-			}
-			if res.RecheckSkipped != "" {
-				res.Earlier = append(res.Earlier, GateOutcome{Name: "recheck", Result: GateSkipped}.Evidence(attempt-1))
-			}
+		if attempt > 1 {
+			res.Earlier = res.Earlier.withLandTry(attempt-1, res)
 		}
 		res.Attempts = attempt
 		res.Checks, res.Rechecked, res.RecheckSkipped, res.Range, res.Landed = nil, false, "", "", ""
@@ -232,6 +229,23 @@ func runLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 	}
 	res.gaveUp(o.Branch, tries, failed)
 	return res, nil
+}
+
+// Only retain bounded diagnostics from a discarded try. A guest cannot
+// supply history, try numbers or arbitrary text through its check outcomes.
+func (h CheckHistory) withLandTry(n int, l LandResult) CheckHistory {
+	if n < 1 || n > DefaultLandTries || len(l.Checks) > MaxGateChecks {
+		return h
+	}
+	for _, check := range l.Checks {
+		if c := check.Evidence(n); c.Valid() {
+			h = append(h, c)
+		}
+	}
+	if l.RecheckSkipped != "" {
+		h = append(h, GateOutcome{Name: "recheck", Result: GateSkipped}.Evidence(n))
+	}
+	return h
 }
 
 // landBackoff is the wait after a try whose base branch moved.

@@ -109,6 +109,8 @@ type landRecord struct {
 	// host started. Try is the try that started last.
 	Offer bool `json:"offer,omitempty"`
 	Try   int  `json:"try,omitempty"`
+	// While a retry is in progress. The finished receipt uses Result.Earlier.
+	Earlier CheckHistory `json:"earlier,omitempty"`
 	// Base and Landed are, in landPushing, what is pushed and what it is on.
 	Base   string `json:"base,omitempty"`
 	Landed string `json:"landed,omitempty"`
@@ -144,7 +146,7 @@ func olderAnswer(l LandResult) LandResult {
 		return l
 	}
 	was := l
-	l = LandResult{Outcome: LandUncertain, Sha: was.Sha, Protocol: LandProtocol, Branch: was.Branch, Attempts: was.Attempts,
+	l = LandResult{Outcome: LandUncertain, Sha: was.Sha, Protocol: LandProtocol, Branch: was.Branch, Attempts: was.Attempts, Earlier: was.Earlier,
 		Detail: "an older version answered that nothing was pushed (" + was.Outcome + "), and did not read the branch after each push: " +
 			"it may have pushed. " + was.Detail}
 	if first {
@@ -404,12 +406,17 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	out := filepath.Join(ioDir, dirName)
 	legacyDirName := fmt.Sprintf("land-%d-%s", q.RequestID, q.Sha)
 	offered, try := true, 1
+	var earlier CheckHistory
 	finish := func(started time.Time, res LandResult) LandResult {
 		if res.Outcome == LandUncertain {
 			res.Branch = cmp.Or(res.Branch, r.st.Base) // else the server would ask the default branch for it
 		}
 		if res.Outcome == LandNotRun {
 			res.Attempts = cmp.Or(res.Attempts, try) // that it was the first is proof without a settled receipt, too
+		}
+		if offered {
+			// With host pushes the guest runs just one try per invocation.
+			res.Earlier = earlier
 		}
 		rb := b
 		if res.Branch != "" {
@@ -426,7 +433,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	}
 	var setup ownLandSetup // of the land this delivery starts
 	record := func(started time.Time, state string) error {
-		return writeLandRecord(path, landRecord{Binding: b, State: state, StartedAt: started, Offer: true, Try: try})
+		return writeLandRecord(path, landRecord{Binding: b, State: state, StartedAt: started, Offer: true, Try: try, Earlier: earlier})
 	}
 	// died is how a land ended whose attempt in the container is over with no answer, or with one that is none.
 	died := func(started time.Time, why string) LandResult {
@@ -452,7 +459,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 				settled = true
 				res, moved, err = m.landOffered(ctx, r, q, &setup, l, dirName, func(branch, base, landed string) error {
 					return writeLandRecord(path, landRecord{Binding: b, State: landPushing, StartedAt: started, Offer: true, Try: try,
-						Branch: branch, Base: base, Landed: landed})
+						Branch: branch, Base: base, Landed: landed, Earlier: earlier})
 				})
 			case LandChecksFailed, LandPublicFailed:
 				var rerr error
@@ -471,6 +478,11 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 					return LandResult{}, ctx.Err() // before any push: what the runner left stays for the next delivery
 				}
 				again := moved && try < DefaultLandTries
+				// A moved base can leave only the new tip in res. Take the
+				// diagnostics from this try before recording the next one.
+				if moved && (again || len(res.Checks) == 0) {
+					earlier = earlier.withLandTry(try, l)
+				}
 				if again {
 					try++
 					// Nothing of the land runs or was pushed until the next try starts.
@@ -588,6 +600,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		if err := record(started, landStarted); err != nil {
 			res := notRun("the host could not record the land's start: " + err.Error())
 			res.Attempts = try
+			res.Earlier = earlier
 			return res, nil
 		}
 		unlockKind, err := lockFile(ctx, attemptLockPath(r, attemptKindLand))
@@ -724,6 +737,9 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		return finishOutcome(started, outcome, false)
 	}
 	rec, rerr := readLandRecord(path)
+	if rerr == nil && rec.Binding == b {
+		earlier = rec.Earlier
+	}
 	anew := rerr == nil && rec.Binding == b && rec.State == landChecking && !rec.unprovenTries()
 	switch {
 	case anew:
@@ -772,7 +788,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 			// Not the last word: a later delivery waits for that push again.
 			rb := b
 			rb.Branch = res.Branch
-			res.Receipt = &rb
+			res.Receipt, res.Earlier = &rb, earlier
 			return res, nil
 		}
 		cleanupAttempt(r, attemptKindLand, q.CommandID)
@@ -847,6 +863,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	if err := record(started, landChecking); err != nil {
 		res := notRun("the host could not record the land's start: " + err.Error())
 		res.Attempts = try
+		res.Earlier = earlier
 		return res, nil
 	}
 	// Whether the environment file it lands passed a try, and was shown at the sign-off: the server's

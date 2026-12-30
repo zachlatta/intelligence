@@ -32,6 +32,22 @@ func TestLandTestResultsRetry(t *testing.T) {
 	if got := r.one(`SELECT string_agg(try_no||':'||result,',' ORDER BY try_no) FROM workflow_test_results WHERE source='land' AND run_id=$1 AND step=5 AND test_key=$2`, run, key); got != "1:fail,2:pass" {
 		t.Fatal(got)
 	}
+	// When the base moves on every try, even the last offer is discarded.
+	exhausted := l
+	exhausted.Outcome, exhausted.Checks = runner.LandPushFailed, nil
+	last := l.Earlier[0]
+	last.Try = 2
+	exhausted.Earlier = append(exhausted.Earlier, last)
+	q.Command = "33333333-3333-4333-8333-333333333333"
+	if err := pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
+		saveLandTests(ctx, tx, r.k.account, q, &exhausted)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.one(`SELECT string_agg(try_no||':'||result,',' ORDER BY try_no) FROM workflow_test_results WHERE attempt=$1`, q.Command); got != "1:fail,2:fail" {
+		t.Fatal(got)
+	}
 	// An older producer can report the try count but only the last check.
 	q.Command = "22222222-2222-4222-8222-222222222222"
 	l.Earlier = nil

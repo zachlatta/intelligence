@@ -153,6 +153,9 @@ func TestHostLandsAgainWhenTheBaseMoved(t *testing.T) {
 	if res.Outcome != LandLanded || res.Attempts != 3 || res.Landed != p.g.remoteMain() {
 		t.Fatalf("land %+v", res)
 	}
+	if len(res.Earlier) != 4 || res.Earlier[0].Try != 1 || res.Earlier[2].Try != 2 || res.Earlier[2].Verdict != GatePass {
+		t.Fatalf("lost checks from ready offers: %+v", res.Earlier)
+	}
 
 	p = newPushRig(t, landGates)
 	sha = p.g.commit(p.clone, "add a", map[string]string{"a.txt": "a\n"})
@@ -274,6 +277,90 @@ func TestHostChecksTheSetupFileItself(t *testing.T) {
 	res := p.land(t, p.req(sha))
 	if res.Outcome != LandNotRun || !strings.Contains(res.Detail, RunTheTryFirst) || p.g.remoteMain() != main {
 		t.Fatalf("land %+v", res)
+	}
+}
+
+func TestHostLandRetryObservationsOverARestart(t *testing.T) {
+	t.Parallel()
+	g, approved, env, runs := raceRig(t, "1")
+	p := pushRigOn(t, g, g.clone)
+	p.c.Environ = env
+	q := p.req(approved)
+	q.Approval = &LandApproval{Sha: approved}
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	p.cfg.landWait = func(int) time.Duration {
+		stop() // after recording the retry, before launching it
+		return time.Minute
+	}
+	p.restart(t)
+	key := testKey("example.org/demo/TestRead")
+	p.edit = func(_ string, l *LandResult) {
+		c := &l.Checks[0]
+		c.Tests = &checkReport{State: "complete", Tests: []TestResult{{Key: key, Result: c.Result}}}
+		c.Output = "private-value"
+		// The host alone assigns try numbers.
+		l.Earlier = CheckHistory{GateOutcome{Name: "suite", Result: GatePass}.Evidence(1)}
+	}
+	if _, err := p.m.Land(ctx, q); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stopping between tries: %v", err)
+	}
+	// Snapshot the actual pushing receipt before the host replaces it.
+	path := landRecordPath(filepath.Join(p.dir, "land"), q.RequestID)
+	if err := os.Symlink(path, filepath.Join(g.remote, "current-receipt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(g.remote, "hooks", "pre-receive"), []byte("#!/bin/sh\ncp current-receipt pushing-receipt\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	q.Redelivery = true
+	for _, replay := range []bool{false, true} {
+		p.restart(t)
+		res := p.land(t, q)
+		if res.Outcome != LandLanded || res.Attempts != 2 || runs() != 2 || res.Receipt.Replayed != replay {
+			t.Fatalf("land after restart: %+v", res)
+		}
+		if len(res.Earlier) != 2 || res.Earlier[0].Try != 1 || res.Earlier[0].Verdict != GateFail ||
+			!slices.Equal(res.Earlier[0].Tests, []TestResult{{Key: key, Result: GateFail}}) ||
+			res.Checks[0].Tests == nil || !slices.Equal(res.Checks[0].Tests.Tests, []TestResult{{Key: key, Result: GatePass}}) {
+			t.Fatalf("retry evidence: %+v", res.Earlier)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil || strings.Contains(string(b), "private-value") {
+			t.Fatal("expected a receipt without check output", err)
+		}
+	}
+	snapshot := filepath.Join(g.remote, "pushing-receipt")
+	rec, err := readLandRecord(snapshot)
+	if err != nil || rec.State != landPushing || rec.Try != 2 || len(rec.Earlier) != 2 || rec.Earlier[0].Verdict != GateFail {
+		t.Fatalf("pushing receipt lost the first try: %+v %v", rec, err)
+	}
+	if err := writeLandRecord(path, rec); err != nil {
+		t.Fatal(err)
+	}
+	p.restart(t)
+	for range 2 {
+		res := p.land(t, q)
+		if res.Outcome != LandUncertain || res.Attempts != 2 || res.Candidate != rec.Landed || len(res.Earlier) != 2 ||
+			!slices.Equal(res.Earlier[0].Tests, []TestResult{{Key: key, Result: GateFail}}) || runs() != 2 {
+			t.Fatalf("recovered push: %+v", res)
+		}
+	}
+}
+
+func TestLandHistoryIsNotPushEvidence(t *testing.T) {
+	t.Parallel()
+	history := CheckHistory{GateOutcome{Name: "suite", Result: GatePass}.Evidence(1)}
+	for _, tries := range []int{0, 2} {
+		l := LandResult{Outcome: LandNotRun, Attempts: tries, Earlier: history, Base: landBase, Sha: landSha, Protocol: LandProtocol}
+		if why := LandEvidenceProblem(l); why != "" {
+			t.Fatal(why)
+		}
+		got := olderAnswer(l)
+		if got.Outcome != LandUncertain || got.Attempts != tries || got.Base != "" || got.Candidate != "" ||
+			len(got.Earlier) != 1 || LandEvidenceProblem(got) != "" {
+			t.Fatalf("older answer: %+v", got)
+		}
 	}
 }
 

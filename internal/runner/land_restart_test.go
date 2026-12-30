@@ -148,6 +148,12 @@ func TestHostStartsAgainWhenTheBaseMovesUnderACheck(t *testing.T) {
 		if res.Outcome != LandLanded || res.Attempts != 2 || runs() != 2 || res.Landed != g.remoteMain() {
 			t.Fatalf("after %d runs of the check: %+v", runs(), res)
 		}
+		// The neighbouring checkout fetched the other repository. This
+		// check passed, but the host still saw the real branch move.
+		if len(res.Earlier) != 2 || res.Earlier[0].Try != 1 || res.Earlier[0].Verdict != GatePass ||
+			res.Earlier[1].State != "skipped" || res.Checks[0].Result != GatePass {
+			t.Fatalf("lost check before retry: %+v", res.Earlier)
+		}
 	})
 	t.Run("keeps moving", func(t *testing.T) {
 		t.Parallel()
@@ -155,6 +161,12 @@ func TestHostStartsAgainWhenTheBaseMovesUnderACheck(t *testing.T) {
 		res := hostRace(t, g, approved, env)
 		if res.Outcome != LandPushFailed || res.Attempts != DefaultLandTries || runs() != DefaultLandTries || !strings.Contains(res.Detail, "a public-repository check failed") {
 			t.Fatalf("after %d runs of the check: %+v", runs(), res)
+		}
+		for n := 1; n <= DefaultLandTries; n++ {
+			i := 2 * (n - 1)
+			if len(res.Earlier) <= i || res.Earlier[i].Try != n || res.Earlier[i].Verdict != GateFail {
+				t.Fatalf("missing failure on try %d: %+v", n, res.Earlier)
+			}
 		}
 	})
 	t.Run("not moved", func(t *testing.T) {

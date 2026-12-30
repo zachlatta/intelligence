@@ -69,7 +69,9 @@ func saveLandTests(ctx context.Context, tx pgx.Tx, account int64, q landRequest,
 		// including those that stopped before producing any check output.
 		for n := 1; n <= l.Attempts; n++ {
 			before := len(a.checks)
-			if n == l.Attempts {
+			// A final offer discarded on a moving base has diagnostics
+			// in history only. Prefer final checks whenever available.
+			if n == l.Attempts && (l.Outcome != runner.LandPushFailed || len(l.Checks) > 0 || l.RecheckSkipped != "") {
 				a.add(n, l.Checks)
 				if l.RecheckSkipped != "" {
 					a.add(n, []runner.GateOutcome{{Name: "recheck", Result: runner.GateSkipped}})
