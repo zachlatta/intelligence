@@ -92,7 +92,7 @@
   <div class="plan-wrap">
     {{template "plan" (planAt $.Now .Plan)}}
     {{if not .Windows}}<p class="meta">Quota unknown. {{if $.PlanError}}Readings unavailable.{{else}}No reading yet.{{end}}</p>{{end}}
-    <div class="repairs"></div>
+    {{if or (not .Saved) .Saved.HasEmailID}}<div class="repairs"></div>{{end}}
     {{if .Saved}}
       {{if or (ne .Label .Saved.Login) (and .Saved.Plan (ne .Saved.Plan .Plan.Plan))}}<p class="meta">Saved as {{.Saved.Login}} {{.Saved.Plan}}</p>{{end}}
       {{template "saved-login" .Saved}}

@@ -152,8 +152,26 @@ func TestPlansAmbiguousIDs(t *testing.T) {
 	for _, id := range []string{"default", "slot-1", "account-abc", "@", "bad@@example.com", "not a valid@example.com"} {
 		plans := fleet.PlansView{Plans: []fleet.Plan{{Provider: "claude", Account: id}}}
 		logins := []credLogin{{ID: "1", Provider: "claude", Login: id}}
-		if len(planCards(plans, logins, nil, nil, now, now)) != 2 {
+		cards := planCards(plans, logins, nil, nil, now, now)
+		if len(cards) != 2 {
 			t.Errorf("joined %q", id)
+			continue
+		}
+		// logins.js attaches host repairs by provider and account. Only the
+		// usage card can receive them when a saved login shares this alias.
+		var page strings.Builder
+		if err := usageTmpl.Execute(&page, map[string]any{"Now": now, "Days": 7, "Cards": cards}); err != nil {
+			t.Fatal(err)
+		}
+		sections := strings.Split(page.String(), `class="card plan-card"`)[1:]
+		if len(sections) != 2 {
+			t.Fatalf("expected two separate cards for %q", id)
+		}
+		for _, section := range sections {
+			card, _, _ := strings.Cut(section, "</section>")
+			if strings.Contains(card, `class="repairs"`) == strings.Contains(card, `class="saved-login"`) {
+				t.Errorf("host repairs must target only the usage card for %q", id)
+			}
 		}
 	}
 }

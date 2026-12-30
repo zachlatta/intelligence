@@ -270,7 +270,7 @@ func TestHostPDWRouteWithoutAnIssuer(t *testing.T) {
 }
 
 // POST /api/broker/hosts: "pdw" turns a host's PDW access on with its providers kept, and the
-// Credentials page's {host, providers} keeps it on.
+// Plans page's {host, providers} keeps it on.
 func TestLeaseHostRouteKeepsOmittedSettings(t *testing.T) {
 	t.Parallel()
 	h, d := dbServerWithSecrets(t, testSecretBox(t))

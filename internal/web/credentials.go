@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"net/http"
+	"net/mail"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -36,14 +37,23 @@ type credLogin struct {
 	LeasedHosts                                          []string
 }
 
+// HasEmailID applies the same identity rule to usage readings and host alerts.
+func (l credLogin) HasEmailID() bool {
+	addr, err := mail.ParseAddress(l.Login)
+	if err != nil || addr == nil {
+		return false
+	}
+	return addr.Address == l.Login && l.Login == subbroker.NormalizeLogin(l.Login)
+}
+
 type credLease struct {
 	ID, Host, Provider, Login           string
-	IssuedAt, ExpiresAt                 time.Time
+	ExpiresAt                           time.Time
 	LastSyncedAt, SyncedAccessExpiresAt *time.Time
 }
 
 type credHost struct {
-	Name, Kind      string
+	Name            string
 	Ephemeral, Live bool
 	Leased          bool // the broker leases to it on its own
 	Providers       []string
@@ -88,7 +98,7 @@ func (v viewer) savedLogins(ctx context.Context) ([]credLogin, error) {
 }
 
 func (v viewer) liveLeases(ctx context.Context) ([]credLease, error) {
-	rows, err := v.pool.Query(ctx, `SELECT id::text, host, provider, login, issued_at, expires_at, last_synced_at, synced_access_expires_at
+	rows, err := v.pool.Query(ctx, `SELECT id::text, host, provider, login, expires_at, last_synced_at, synced_access_expires_at
 			FROM devbox_credential_leases WHERE revoked_at IS NULL AND expires_at > now()
 			ORDER BY host, array_position(ARRAY['claude','codex','antigravity'], provider), login`)
 	if err != nil {
@@ -96,12 +106,12 @@ func (v viewer) liveLeases(ctx context.Context) ([]credLease, error) {
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (credLease, error) {
 		var l credLease
-		return l, row.Scan(&l.ID, &l.Host, &l.Provider, &l.Login, &l.IssuedAt, &l.ExpiresAt, &l.LastSyncedAt, &l.SyncedAccessExpiresAt)
+		return l, row.Scan(&l.ID, &l.Host, &l.Provider, &l.Login, &l.ExpiresAt, &l.LastSyncedAt, &l.SyncedAccessExpiresAt)
 	})
 }
 
 func (v viewer) leaseHosts(ctx context.Context) ([]credHost, error) {
-	rows, err := v.pool.Query(ctx, `SELECT h.name, coalesce(b.kind, ''), h.ephemeral, h.online, b.host IS NOT NULL AND b.enabled,
+	rows, err := v.pool.Query(ctx, `SELECT h.name, h.ephemeral, h.online, b.host IS NOT NULL AND b.enabled,
 				coalesce(b.providers, ARRAY[]::text[]), coalesce(b.lease_hours, 24)
 			FROM host_status h LEFT JOIN broker_lease_hosts b ON b.host = h.name
 			WHERE NOT h.archived AND coalesce(h.availability, 'offline') <> 'archived'
@@ -112,7 +122,7 @@ func (v viewer) leaseHosts(ctx context.Context) ([]credHost, error) {
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (credHost, error) {
 		var h credHost
-		return h, row.Scan(&h.Name, &h.Kind, &h.Ephemeral, &h.Live, &h.Leased, &h.Providers, &h.LeaseHours)
+		return h, row.Scan(&h.Name, &h.Ephemeral, &h.Live, &h.Leased, &h.Providers, &h.LeaseHours)
 	})
 }
 

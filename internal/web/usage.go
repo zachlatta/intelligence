@@ -7,7 +7,6 @@ import (
 	"html/template"
 	"math"
 	"net/http"
-	"net/mail"
 	"slices"
 	"strconv"
 	"strings"
@@ -48,8 +47,8 @@ var usageFuncs = template.FuncMap{
 
 var usageTmpl = template.Must(template.Must(template.New("usage").Funcs(localFuncs).Funcs(usageFuncs).Parse(usageHTML)).Parse(planHTML + layoutHTML + modelGroupsHTML + credentialsHTML))
 
-// usagePage shows every login's plan, a chart of each over the last ?days= (default 7), and how
-// much of each week each login used.
+// usagePage combines plan readings and weekly peaks with the account's saved
+// logins, host settings and leases. Charts cover the last ?days= (default 7).
 func usagePage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		days := 7
@@ -111,8 +110,7 @@ func planCards(plans fleet.PlansView, logins []credLogin, hist []fleet.Series, p
 	matched := make(map[string]bool)
 	saved := make(map[key]*credLogin)
 	for i, l := range logins {
-		addr, err := mail.ParseAddress(l.Login)
-		if err == nil && addr.Address == l.Login && l.Login == subbroker.NormalizeLogin(l.Login) {
+		if l.HasEmailID() {
 			saved[key{l.Provider, l.Login}] = &logins[i]
 		}
 	}
