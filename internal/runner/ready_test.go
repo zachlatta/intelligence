@@ -8,6 +8,25 @@ import (
 	"time"
 )
 
+func TestBotReadinessPoll(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		bot   bool
+		phase string
+		age   time.Duration
+		want  time.Duration
+	}{
+		{true, PhaseStarting, 3 * time.Second, 25 * time.Millisecond},
+		{true, PhaseStarting, 15 * time.Second, 200 * time.Millisecond},
+		{true, PhaseCloning, time.Second, 200 * time.Millisecond},
+		{false, PhaseStarting, time.Second, 200 * time.Millisecond},
+	} {
+		if got := readyPoll(tc.bot, tc.phase, tc.age); got != tc.want {
+			t.Errorf("%+v: got %v", tc, got)
+		}
+	}
+}
+
 // exitedEngine is a container that exited at once, leaving output.
 type exitedEngine struct {
 	Engine

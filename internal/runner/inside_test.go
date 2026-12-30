@@ -512,6 +512,18 @@ func TestSuperviseWithoutARepository(t *testing.T) {
 	}
 }
 
+func TestPaseoCompileCacheOnlyForBotTurns(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ key, want string }{
+		{EnvBotTurnID, "/opt/paseo-cache"}, {EnvBotGateID, ""}, {EnvRunID, ""},
+	} {
+		c := Config{Work: t.TempDir(), Environ: []string{tc.key + "=example"}}
+		if got := envOf(c.paseoEnv(), "NODE_COMPILE_CACHE"); got != tc.want {
+			t.Errorf("%s: cache = %q", tc.key, got)
+		}
+	}
+}
+
 func TestPaseoEnvClaudePromptCache(t *testing.T) {
 	t.Parallel()
 	const main = "CLAUDE_CODE_PROMPT_CACHE_TTL"

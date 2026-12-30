@@ -123,7 +123,18 @@ ENV LANG=en_US.UTF-8 \
     NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
     PATH=/opt/intelligence/tools/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
+# Seed only Node's bytecode. The daemon's disposable home and sockets never
+# enter a layer. Node keys by uid. Other uids compile normally on a miss.
+RUN install -d -o 1000 -g 1000 /opt/paseo-cache
 USER 1000:1000
+RUN --network=none --mount=type=tmpfs,target=/tmp \
+    export HOME=/tmp/seed NODE_COMPILE_CACHE=/opt/paseo-cache \
+ && mkdir -p "$HOME" \
+ && paseo daemon start --home "$HOME/.paseo" >/dev/null \
+ && paseo daemon stop --home "$HOME/.paseo" >/dev/null \
+ && chmod -R a=rX /opt/paseo-cache \
+ && test -d "$(node -p 'require("node:module").getCompileCacheDir()')"
+
 WORKDIR /home/runner
 ENTRYPOINT ["/usr/local/bin/intelligence-runtime-env"]
 CMD ["sleep", "infinity"]

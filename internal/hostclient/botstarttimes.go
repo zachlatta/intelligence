@@ -44,6 +44,7 @@ type BotContainerTimes struct {
 	RunEndedUnixMs  int64 `json:"runEndedUnixMs,omitempty"`
 	HandoffUnixMs   int64 `json:"handoffUnixMs,omitempty"`
 	PrepareMs       int64 `json:"prepareMs"`
+	StandbyMs       int64 `json:"standbyMs,omitempty"`
 	RunMs           int64 `json:"runMs"`
 	DaemonMs        int64 `json:"daemonMs"`
 	SessionWriteMs  int64 `json:"sessionWriteMs"`

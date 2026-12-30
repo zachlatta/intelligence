@@ -155,6 +155,9 @@ func (c timedContainerStart) Create(ctx context.Context, s runner.CreateSpec) (r
 	out.RunBegan = time.Now()
 	time.Sleep(15 * time.Millisecond)
 	out.RunEnded = time.Now()
+	if s.BotSession && s.ResumeBot {
+		out.StandbyMs = 11
+	}
 	time.Sleep(20 * time.Millisecond)
 	return out, err
 }
@@ -186,6 +189,9 @@ func TestContainerStartTimings(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := times.Container
+	if c["standbyMs"] != 11 {
+		t.Fatalf("missing claim timing: %s", b)
+	}
 	if c["prepareMs"] < 10 || c["runMs"] < 15 || c["daemonMs"] < 20 || c["runEndedUnixMs"] < before+25 ||
 		c["handoffUnixMs"] < c["runEndedUnixMs"]+65 {
 		t.Fatalf("missing engine boundaries: %s", b)

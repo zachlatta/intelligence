@@ -113,9 +113,11 @@ func (w *Watcher) startBotContainerTurn(ctx context.Context, cmd Command, a BotT
 	}
 	s := a.Container
 	spec := runner.CreateSpec{RunID: a.TurnID, Generation: s.Generation, BotID: a.BotID, Image: s.Image, Repo: s.Repo, Branch: "bot-" + a.TurnID[:8],
+		BotSession: s.Session != nil && !a.IsolatedSession, ResumeBot: s.Resumes(),
 		CPUs: s.CPUs, MemoryMB: s.MemoryMB, Providers: s.Providers, Routes: s.Routes, NoRestore: true,
 		TTL: time.Duration(s.TTLSeconds) * time.Second, ClaudeModels: PaseoModels(s.ClaudeModels)}
 	created, err := rc.Create(ctx, spec)
+	times.StandbyMs = created.StandbyMs
 	if !created.RunBegan.IsZero() {
 		clock.lapAt(&times.PrepareMs, created.RunBegan)
 		clock.lapAt(&times.RunMs, created.RunEnded)
@@ -210,15 +212,9 @@ func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTur
 func (w *Watcher) watchBotContainerTurn(turnID, agentID string, session *botSessionWatch, rc RunContainers, bc BotContainers, tr *botTranscript) {
 	ctx, cancel := context.WithTimeout(context.Background(), botContainerWatch)
 	defer cancel()
-	idle := 0
-	t := time.NewTicker(cmp.Or(w.BotContainerPoll, botContainerPoll))
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
+	watch := botCompletion{interval: cmp.Or(w.BotContainerPoll, botContainerPoll)}
+	watch.subscribe(ctx, rc, turnID)
+	for first := true; first || watch.wait(ctx, agentID); first = false {
 		c, err := rc.Paseo(ctx, turnID)
 		if err != nil {
 			if errors.Is(err, runner.ErrNoRun) {
@@ -241,7 +237,7 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, session *botSess
 				return true, true
 			}
 			if tookOver {
-				agentID, idle = id, 0
+				agentID, watch.idle = id, 0
 				tr.replaced(id)
 			}
 			return tookOver, false
@@ -266,17 +262,19 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, session *botSess
 		case "closed":
 			w.finishBotContainerTurn(ctx, bc, turnID, session.finish(BotContainerFinish{Error: "its agent " + ag.Status}, ag))
 			return
-		case "idle":
-			idle++
-		default:
-			idle = 0
 		}
-		if idle < 2 {
+		if !watch.observe(ag) {
 			tr.poll(c)
 			continue
 		}
 		tl, asked, err := session.timeline(ctx, c, agentID)
-		if err != nil || !asked && idle < messageWait || !begun(tl) && idle < beginWait {
+		if err != nil || !asked && watch.idle < messageWait || !begun(tl) && watch.idle < beginWait {
+			continue
+		}
+		// A late continuation may have started while we read the timeline.
+		current, err := c.InspectAgent(ctx, agentID)
+		if err != nil || current == nil || current.Status != "idle" || current.WaitingOn > 0 || !current.UpdatedAt.Equal(ag.UpdatedAt) {
+			watch.idle = 0
 			continue
 		}
 		if tookOver, over := anew(tl, false, asked); over {

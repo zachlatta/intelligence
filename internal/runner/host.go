@@ -115,7 +115,9 @@ type CreateSpec struct {
 	// BotID makes this a container bot's turn (README, Bots: V2 container turns): RunID is the
 	// turn's id, the server's owner of the credential is the turn (/api/v2/bot-turns/<id>), the
 	// bot's files live in /work/bot (BotDir), and the agent socket serves only the turn's routes.
-	BotID string
+	BotID      string
+	BotSession bool // a session lane can seed one idle container
+	ResumeBot  bool // only a follow-up can claim it
 	// ClaudeModels are Claude models the container's Paseo offers beside its own (ClaudeModelsName).
 	ClaudeModels []paseo.ModelConfig
 }
@@ -145,6 +147,7 @@ type CreateResult struct {
 	// Host-local boundaries of Engine.Run, absent when rejoining a start.
 	RunBegan   time.Time `json:"-"`
 	RunEnded   time.Time `json:"-"`
+	StandbyMs  int64     `json:"-"` // part of preparation, zero on a cold start
 	Container  string    `json:"container"`
 	Generation int       `json:"generation"`
 	Head       string    `json:"head"`
@@ -242,7 +245,8 @@ type state struct {
 	GatewayExpires time.Time `json:"gateway_expires_at"`
 	Paseo          bool      `json:"paseo"`
 	// BotID: the container is a container bot's turn (RunID), not a workflow run's.
-	BotID string `json:"bot_id,omitempty"`
+	BotID     string `json:"bot_id,omitempty"`
+	StandbyID string `json:"standby_id,omitempty"` // original Docker label after a claim
 	// Gate: it is a container bot's routine gate (bot_gate.go), RunID its command's.
 	Gate bool `json:"-"`
 	// KeepSession is the session the container's removal keeps for the bot's next turn (bot_sessions.go).
@@ -314,6 +318,7 @@ type run struct {
 // Manager keeps one container per run on this host; each run's state is also on disk (run.json),
 // so a restarted host client can Resume, Checkpoint or Remove it.
 type Manager struct {
+	bots botStandbys
 	cfg  HostConfig
 	api  api
 	mu   sync.Mutex
@@ -652,7 +657,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	// One container per run: the run's earlier one (if this host has one) goes.
 	finder := m.finderBefore(ctx, spec)
 	m.detach(spec.RunID)
-	if err := errors.Join(m.dropTry(ctx, dir), m.cfg.Engine.RemoveRun(ctx, spec.RunID)); err != nil {
+	if err := errors.Join(m.dropTry(ctx, dir), m.removeRun(ctx, spec.RunID)); err != nil {
 		_ = m.api.revoke(ctx, root.Token, name, "container_exit")
 		return CreateResult{}, err
 	}
@@ -662,12 +667,16 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		return CreateResult{}, err
 	}
 	_, repoName, _ := CloneURL(spec.Repo)
+	bindStart := time.Now()
+	standbyID := m.takeStandby(ctx, spec, dir, name)
+	warm := standbyID != ""
+	bindTime := time.Since(bindStart)
 	ioDir, work := filepath.Join(dir, "io"), filepath.Join(dir, "work")
 	dirErr := os.MkdirAll(work, 0o700)
 	if dirErr == nil && spec.BotID != "" {
 		dirErr = os.MkdirAll(filepath.Join(work, "bot"), 0o700)
 	}
-	if dirErr == nil {
+	if dirErr == nil && !warm {
 		dirErr = os.RemoveAll(ioDir)
 	}
 	if dirErr == nil {
@@ -681,7 +690,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	st := state{RunID: spec.RunID, Container: name, Generation: spec.Generation, Image: spec.Image, Repo: spec.Repo,
 		Branch: spec.Branch, Base: spec.Base, Providers: spec.Providers, Routes: spec.Routes, CapTokens: spec.CapTokens, Paseo: !spec.NoPaseo,
-		BotID: spec.BotID, CreatedAt: m.now().UTC(), Transcripts: kept}
+		BotID: spec.BotID, StandbyID: standbyID, CreatedAt: m.now().UTC(), Transcripts: kept}
 	r := &run{checking: make(chan struct{}, 1), st: st, dir: dir, env: envStart{on: spec.Repo != "" && spec.BotID == "", cpus: spec.CPUs, memoryMB: spec.MemoryMB}}
 	m.reportStart(ctx, r, PhaseCreating, "", "", "")
 	fail := func(err error) (CreateResult, error) { return m.failStart(ctx, r, err) }
@@ -689,8 +698,10 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if dirErr != nil {
 		return fail(dirErr)
 	}
-	if _, err := m.cfg.Network.Create(ctx, spec.RunID, m.cfg.Policy); err != nil {
-		return fail(fmt.Errorf("the run network: %w", err))
+	if !warm {
+		if _, err := m.cfg.Network.Create(ctx, spec.RunID, m.cfg.Policy); err != nil {
+			return fail(fmt.Errorf("the run network: %w", err))
+		}
 	}
 	if err := m.save(r); err != nil {
 		return fail(err)
@@ -772,7 +783,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		return fail(fmt.Errorf("recording the start: %w", err))
 	}
 	began := time.Now()
-	err = m.cfg.Engine.Run(ctx, cs)
+	if !warm {
+		err = m.cfg.Engine.Run(ctx, cs)
+	}
 	ended := time.Now()
 	if err != nil {
 		result, err := fail(err)
@@ -784,6 +797,12 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	m.mu.Unlock()
 	release()
 	result, err := m.finishStart(ctx, r)
+	if warm {
+		result.StandbyMs = bindTime.Milliseconds()
+	}
+	if err == nil && spec.BotSession {
+		m.offerStandby(spec.standbyKey())
+	}
 	result.RunBegan, result.RunEnded = began, ended
 	return result, err
 }
@@ -895,6 +914,13 @@ func (m *Manager) containerSpec(r *run, env map[string]string, ttl time.Duration
 		Entrypoint: RunnerBinary, Cmd: []string{"runner"}}, nil
 }
 
+func readyPoll(bot bool, phase string, age time.Duration) time.Duration {
+	if bot && phase == PhaseStarting && age < 15*time.Second {
+		return 25 * time.Millisecond
+	}
+	return 200 * time.Millisecond
+}
+
 // waitReady waits for the runner's ready (or failed) status, reporting its phases as they come.
 func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 	ioDir := filepath.Join(r.dir, "io")
@@ -910,7 +936,7 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 		}
 	}
 	last := ""
-	checks := 0
+	checkAt := time.Now().Add(4800 * time.Millisecond)
 	for {
 		if r.removed.Load() {
 			return Status{}, errRunRemoved
@@ -987,7 +1013,8 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 			}
 			limit += more
 		}
-		if checks++; checks%25 == 0 {
+		if time.Now().After(checkAt) {
+			checkAt = time.Now().Add(5 * time.Second)
 			if ok, err := m.cfg.Engine.Running(ctx, r.st.Container); err == nil && !ok {
 				if s, err := ReadStatus(ioDir); err == nil && s.Phase == PhaseFailed {
 					return s, fmt.Errorf(containerFailed+"%s", s.Error)
@@ -1001,7 +1028,7 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 		select {
 		case <-ctx.Done():
 			return s, ctx.Err()
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(readyPoll(r.st.BotID != "", last, m.now().Sub(started))):
 		}
 	}
 }
@@ -1499,7 +1526,7 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect, prior
 	m.noteRemoved(runID, gen)
 	if r == nil {
 		// Nothing recorded: still make sure no container or network of the run is left.
-		rmErr := m.cfg.Engine.RemoveRun(ctx, runID)
+		rmErr := m.removeRun(ctx, runID)
 		err := errors.Join(rmErr, m.cfg.Network.Remove(ctx, runID))
 		var res RemoveResult
 		var kept bool
@@ -1724,7 +1751,7 @@ func (m *Manager) teardownWithStatus(ctx context.Context, r *run, reason string,
 		if err := m.dropTry(ctx, r.dir); err != nil {
 			errs = append(errs, err)
 		}
-		if err := m.cfg.Engine.RemoveRun(ctx, r.st.RunID); err != nil {
+		if err := m.removeRun(ctx, r.st.RunID); err != nil {
 			errs = append(errs, fmt.Errorf("removing its containers: %w", err))
 		} else {
 			stopped = true
@@ -2088,6 +2115,12 @@ func (m *Manager) Resume(ctx context.Context) error {
 	}
 	var errs []error
 	for _, e := range entries {
+		if id, ok := strings.CutPrefix(e.Name(), standbyPrefix); ok && runIDRE.MatchString(id) {
+			if err := m.discardStandby(ctx, id); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
 		if e.Name() == removeReceiptsDirName || e.Name() == recoveredDirName || e.Name() == savedCopiesDirName || e.Name() == setupBuildDirName || e.Name() == botSessionsDirName {
 			continue
 		}
@@ -2105,6 +2138,11 @@ func (m *Manager) Resume(ctx context.Context) error {
 		}
 		b, err := os.ReadFile(filepath.Join(m.cfg.StateDir, e.Name(), "run.json"))
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && e.IsDir() {
+				if err := m.reapUnrecorded(ctx, filepath.Join(m.cfg.StateDir, e.Name())); err != nil {
+					errs = append(errs, err)
+				}
+			}
 			continue
 		}
 		var st state

@@ -1422,6 +1422,35 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   this one, so each has a container and credential of its own), the bot's providers, `claudeModels` (Run
   containers (V2): Claude models), and the gateway route `pdw` (full PDW write access;
   PDW's own review gate still governs mutations).
+- **Preparing the next container** (`internal/runner/standby.go`). After starting a session turn
+  without a repository, a Docker host can start one spare container. Only a follow-up that asks
+  to resume a session can take it, on its first start attempt. Retries start from scratch.
+  A busy host can skip this work. A turn never waits for a
+  spare to finish starting.
+  - The spare starts its own Paseo on a separate network with an empty allowlist. Its work and
+    socket directories start empty. It has the image tools, fleet model list and local relay
+    placeholders. It has no agent, bot identity, bot files, session, host login, agent socket
+    or gateway credential. The image also seeds a read-only Node compile cache for the default
+    runner user. A cache miss or a different user falls back to normal compilation.
+  - A host can claim the spare once, under a lock. The image digest, resource limits, lifetime,
+    PDW setting and fleet models must match. After the server accepts the turn's generation
+    and container name, the host renames the container and switches it to the turn's fenced
+    network. It checks the daemon and waits for the runner to acknowledge the new identity.
+    Provider launchers pick up that identity at exec, including for an imported session.
+    Only then does the host supply the turn's gateway credential, agent socket, files and
+    session. A failed check discards the spare and the same start proceeds normally before
+    any prompt is sent.
+  - The host drops an idle spare after two minutes, on shutdown, on incompatible work or
+    under memory pressure. It requires at least 4 GiB available and, where measured, less
+    than 1% memory stall time over ten seconds. An orphan expires inside the container too.
+    On restart the host discards unclaimed spares. Docker labels cannot be changed, so a
+    private receipt beside the turn's work directory identifies the original container for
+    removal. A used container always goes away at collection. Only its saved session can
+    go on to the next turn.
+  - To exercise claim, disposal and fallback with a local runtime, set
+    `INTELLIGENCE_BOT_GATE_IMAGE` to the image by digest and run
+    `go test -p 1 -count=1 -run '^TestStandbyOnDocker$' ./internal/runner`
+    on a host with Docker and the runner's network fence.
 - **Its session** (`internal/bot/container_sessions.go`, `internal/hostclient/bot_sessions.go`,
   `internal/runner/bot_sessions.go`). A turn goes on in the session of its lane's last turn, in a new container, with only
   the turn's own prompt, as a warm agent does on a host. What goes from one container to the next is the provider's session
@@ -1474,6 +1503,9 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   `result.botStart`, including failed starts. Its `container` object times preparation through
   network and credential setup (`prepareMs`), Docker create and start together (`runMs`),
   then the wait for the runner, checkout if any, Paseo connection and ready report (`daemonMs`).
+  A start that took a spare includes `standbyMs` within `prepareMs`. It counts the network
+  switch, health check and binding. In this case `runMs` is zero because Docker already
+  started the container, and `daemonMs` covers the final connection and ready report.
   The host then writes files, gets the connection and creates the workspace (`filesMs`,
   `connectMs`, `workspaceMs` on `botStart`). On resume, `container` adds `sessionWriteMs`
   (including dropping the saved copy), `sessionImportMs`, `historyMs` (checking the imported
@@ -1579,7 +1611,13 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
     and that host's next start clears away the rest.
   - *Releases.* A host older than this refuses the command, and a secret broker older than this refuses
     its PDW calls. Both fail closed.
-- **Its end.** The host looks at the agent every second: idle twice in a row (ten times, if it has said and done nothing), it reads the container's Paseo
+- **Its end.** The host subscribes to the container's Paseo agent updates and also polls
+  every second, including when the subscription fails or disconnects. An idle update can
+  trigger the first inspection. The host waits a full second before confirming idle, even
+  if several updates arrive. A continuation or changed agent record restarts that wait.
+  The host checks again after reading the timeline. One watcher handles both updates and
+  polls. Once the agent settles (ten idle observations if it has said and done nothing),
+  the host reads the container's Paseo
   timeline in transcript order and posts `POST /api/bot-turns/{id}/finish` with the last text, the ids
   of the replies its tool calls show, in order (`replyIds`), and how many of them come before that text
   (`repliesBefore`), and the last texts of the agent's own turns before it when it began the later ones by itself (`earlier`, for

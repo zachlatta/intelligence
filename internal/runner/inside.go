@@ -1111,6 +1111,9 @@ func readGateway(ioDir string) (GatewayToken, error) {
 func (c *Config) paseoEnv() []string {
 	set := []string{"HOME=" + c.home(), EnvAgentSock + "=" + filepath.Join(c.IO, AgentSockName), EnvRunID + "=" + c.RunID,
 		EnvWork + "=" + c.Work, EnvIO + "=" + c.IO}
+	if envOf(c.environ(), EnvBotTurnID) != "" || envOf(c.environ(), envStandby) == "on" {
+		set = append(set, "NODE_COMPILE_CACHE=/opt/paseo-cache")
+	}
 	if c.SecretDir != "" {
 		set = append(set, EnvSecretDir+"="+c.SecretDir)
 	}
@@ -1355,6 +1358,14 @@ func Supervise(ctx context.Context, c *Config) error {
 		defer stopRelay()
 		c.relay = addr
 		env = c.paseoEnv()
+		if envOf(c.environ(), envStandby) == "on" {
+			// The container's temporary filesystem is noexec.
+			path, err := standbyProviders(c.Work, envOf(env, "PATH"))
+			if err != nil {
+				return fail(err)
+			}
+			env = withEnv(env, "PATH="+path)
+		}
 		if err := os.MkdirAll(home, 0o700); err != nil {
 			return fail(err)
 		}
@@ -1367,6 +1378,14 @@ func Supervise(ctx context.Context, c *Config) error {
 		if err := bridge(ctx, filepath.Join(c.IO, PaseoSockName), func() (string, string, error) { return paseoUpstream(home) }); err != nil {
 			return fail(fmt.Errorf("serving the Paseo socket: %w", err))
 		}
+	}
+	if envOf(c.environ(), envStandby) == "on" {
+		st.Phase = phaseStandby
+		c.report(st)
+		if !c.awaitStandby(ctx) {
+			return nil
+		}
+		st.Branch = c.Branch
 	}
 	st.Phase = PhaseReady
 	c.report(st)
