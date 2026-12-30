@@ -274,7 +274,7 @@ func (w *Watcher) watchBotContainerTurn(turnID string, live *liveBotTurn, sessio
 				if asked {
 					w.ended(tr, tl)
 				}
-				finish = SummarizeBotTurn(live.answered(tl.Entries), turnID)
+				finish = live.summary(tl.Entries, turnID)
 			}
 			finish.Error = BotAgentErrored
 			return ends(finish, ag)
@@ -308,7 +308,7 @@ func (w *Watcher) watchBotContainerTurn(turnID string, live *liveBotTurn, sessio
 			return ends(BotContainerFinish{Error: "its agent never took the turn's message"}, ag)
 		}
 		w.ended(tr, tl)
-		return ends(SummarizeBotTurn(live.answered(tl.Entries), turnID), ag)
+		return ends(live.summary(tl.Entries, turnID), ag)
 	}
 	for first := true; first || watch.wait(ctx, agentID); first = false {
 		if finish, over := look(); over {

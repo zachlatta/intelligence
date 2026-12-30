@@ -99,16 +99,69 @@ func TestASteerJustBeforeTheEndHoldsTheEnd(t *testing.T) {
 	f.notFinished(t, 3*poll, "a second time")
 }
 
-func TestAnAgentThatSaysNothingToASteerKeepsItsAnswer(t *testing.T) {
+// The rest of the text that the agent was writing comes after the steer. That is no answer to it: the agent rests, and only
+// then begins on it.
+func TestTheRestOfAnAnswerIsNotTheAnswerToASteer(t *testing.T) {
 	t.Parallel()
-	f, w, agent := steeredTurn(t, 10*time.Millisecond)
-	f.d.Write(agent, paseotest.Message("assistant_message", "The shed."))
-	if _, err := f.steer(t, w, "s1", agent, "Wrap up.", ""); err != nil {
+	const poll = 100 * time.Millisecond
+	f, w, agent := steeredTurn(t, poll)
+	f.d.Write(agent, paseotest.Message("assistant_message", "The shed is"))
+	if _, err := f.steer(t, w, "s1", agent, "Also the pump.", ""); err != nil {
 		t.Fatal(err)
 	}
+	f.d.Write(agent, paseotest.Message("assistant_message", " tidy."))
+	for _, then := range []string{"The pump needs a part.", "The shed is tidy. The pump needs a part."} {
+		f.d.MoveAgent(agent, "idle")
+		f.notFinished(t, 6*poll, "as the agent rests")
+		f.d.MoveAgent(agent, "running")
+		f.notFinished(t, 3*poll, "while it works on the follow-up")
+		f.d.Write(agent, paseotest.Message("assistant_message", then))
+	}
 	f.d.MoveAgent(agent, "idle")
-	if got := f.finish(t); got.Answer != "The shed." {
+	if got := f.finish(t); got.Answer != "The shed is tidy. The pump needs a part." || !slices.Equal(got.Steered, []string{"s1"}) {
 		t.Errorf("finish = %+v", got)
+	}
+}
+
+// A steer takes back nothing that the agent said before it.
+func TestAnAnswerBeforeASteerIsKept(t *testing.T) {
+	t.Parallel()
+	said := func(text string) map[string]any { return paseotest.Message("assistant_message", text) }
+	replied := paseotest.ToolCall("Bash", "completed")
+	replied["detail"] = map[string]any{"type": "shell", "command": "intelligence bot reply --text @r.md", "output": `{"id": 42,`}
+	for name, tc := range map[string]struct {
+		before string
+		after  []map[string]any
+		want   string
+		ids    []int64
+		placed int
+	}{
+		"nothing more":        {before: "The shed.", want: "The shed."},
+		"it thought":          {"The shed.", []map[string]any{paseotest.Message("reasoning", "Nothing to add.")}, "The shed.", nil, 0},
+		"it called a tool":    {"The shed.", []map[string]any{paseotest.ToolCall("Bash", "completed")}, "The shed.", nil, 0},
+		"it replied":          {"The shed.", []map[string]any{replied}, "The shed.", []int64{42}, 0}, // before that reply, so not posted
+		"it replied and said": {"The shed.", []map[string]any{replied, said("All done.")}, "All done.", []int64{42}, 1},
+		"a new text":          {"The shed.", []map[string]any{said("The shed and the pump.")}, "The shed and the pump.", nil, 0},
+		"a text cut in two":   {"The shed is", []map[string]any{said(" tidy.")}, "The shed is tidy.", nil, 0},
+		"cut, then a tool":    {"The shed is ", []map[string]any{said("tidy."), paseotest.ToolCall("Bash", "completed")}, "The shed is tidy.", nil, 0},
+		"a quiet last word":   {"The shed is tidy ", []map[string]any{said("NO_REPLY")}, "NO_REPLY", nil, 0},
+		"text after a tool":   {"The shed is", []map[string]any{paseotest.ToolCall("Bash", "completed"), said("Tidy now.")}, "Tidy now.", nil, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f, w, agent := steeredTurn(t, 10*time.Millisecond)
+			f.d.Write(agent, said(tc.before))
+			if _, err := f.steer(t, w, "s1", agent, "Wrap up.", ""); err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range tc.after {
+				f.d.Write(agent, item)
+			}
+			f.d.MoveAgent(agent, "idle")
+			if got := f.finish(t); got.Answer != tc.want || !slices.Equal(got.ReplyIDs, tc.ids) || got.RepliesBefore != tc.placed {
+				t.Errorf("finish = %+v, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -20,16 +20,17 @@ import (
 // SummarizeBotTurn reads a turn's transcript: the last text its agent wrote, those of its own turns before
 // (Earlier), and the ids of the replies its tool calls show, in order.
 func SummarizeBotTurn(entries []paseo.TimelineEntry, turnID string) BotContainerFinish {
-	return summarizeBotTurn(entries, turnID, false)
+	return summarizeBotTurn(entries, turnID, false, nil)
 }
 
 // SummarizeSyncedTurn is SummarizeBotTurn for a transcript as the server has it, where a message to the agent
 // does not end what it said before, and an error entry is no text of its.
 func SummarizeSyncedTurn(entries []paseo.TimelineEntry, turnID string) BotContainerFinish {
-	return summarizeBotTurn(entries, turnID, true)
+	return summarizeBotTurn(entries, turnID, true, nil)
 }
 
-func summarizeBotTurn(entries []paseo.TimelineEntry, turnID string, synced bool) BotContainerFinish {
+// summarizeBotTurn: steered (nil: none) tells the messages that joined the turn at work, which count as in a synced transcript.
+func summarizeBotTurn(entries []paseo.TimelineEntry, turnID string, synced bool, steered func(paseo.TimelineEntry) bool) BotContainerFinish {
 	var out BotContainerFinish
 	var own agentTurns
 	for _, e := range entries {
@@ -42,10 +43,11 @@ func summarizeBotTurn(entries []paseo.TimelineEntry, turnID string, synced bool)
 		}
 		switch it.Type {
 		case "user_message":
-			if !synced {
+			keep := synced || steered != nil && steered(e)
+			if !keep {
 				out.Answer = ""
 			}
-			own = own.asked(e.TurnID, synced)
+			own = own.asked(e.TurnID, keep)
 		case "tool_call":
 			own = own.worked(e.TurnID)
 			for _, id := range shownReplyIDs(e.Item, turnID) {

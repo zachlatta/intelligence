@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -84,8 +87,9 @@ func (l *liveBotTurn) passOn(ctx context.Context, rc RunContainers, turn string)
 	return true
 }
 
-// looks is how many looks at an idle agent it takes to believe that it is done with what was steered into it: a message
-// it accepted may not be in its timeline yet, or not be begun on.
+// looks is how many looks in a row at an idle agent it takes to believe that it is done, once something was steered into
+// it. What follows the message in its timeline does not tell that the agent took it up: it may be the end of what the agent
+// was at, before it rests a moment and begins on the message in a turn of its own.
 func (l *liveBotTurn) looks(entries []paseo.TimelineEntry) int {
 	if len(l.steers) == 0 {
 		return 0
@@ -95,22 +99,59 @@ func (l *liveBotTurn) looks(entries []paseo.TimelineEntry) int {
 			return messageWait
 		}
 	}
-	if len(l.answered(entries)) != len(entries) {
-		return beginWait
-	}
-	return 0
+	return beginWait
 }
 
-// answered is entries without the steered messages at its end, after which the agent did nothing more: what it said before
-// them is then still its last word.
-func (l *liveBotTurn) answered(entries []paseo.TimelineEntry) []paseo.TimelineEntry {
-	for n := len(entries); n > 0; n-- {
-		id, message := messageID(entries[n-1])
-		if !message || !slices.ContainsFunc(l.steers, func(s botSteer) bool { return s.id == id }) {
-			return entries[:n]
+func (l *liveBotTurn) isSteer(e paseo.TimelineEntry) bool {
+	id, message := messageID(e)
+	return message && slices.ContainsFunc(l.steers, func(s botSteer) bool { return s.id == id })
+}
+
+// summary is SummarizeBotTurn for a turn that messages were steered into: they take back nothing the agent said before.
+func (l *liveBotTurn) summary(entries []paseo.TimelineEntry, turnID string) BotContainerFinish {
+	return summarizeBotTurn(l.whole(entries), turnID, false, l.isSteer)
+}
+
+// whole is entries with each text that a steered message fell into made whole again, in the entry that ends it.
+func (l *liveBotTurn) whole(entries []paseo.TimelineEntry) []paseo.TimelineEntry {
+	entries = slices.Clone(entries)
+	last := -1 // the text that only steered messages have followed
+	for i, e := range entries {
+		if l.isSteer(e) {
+			continue
 		}
+		text, said := agentText(e)
+		if !said {
+			last = -1
+			continue
+		}
+		if last >= 0 && last < i-1 && entries[last].TurnID == e.TurnID {
+			if before, _ := agentText(entries[last]); goesOn(before, text) {
+				entries[i].Item, _ = json.Marshal(map[string]string{"type": "assistant_message", "text": before + text})
+			}
+		}
+		last = i
 	}
-	return nil
+	return entries
+}
+
+func agentText(e paseo.TimelineEntry) (text string, said bool) {
+	var it struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	return it.Text, json.Unmarshal(e.Item, &it) == nil && it.Type == "assistant_message"
+}
+
+// goesOn is whether after is the rest of the text before, cut in the middle, and not a text of its own.
+func goesOn(before, after string) bool {
+	end, _ := utf8.DecodeLastRuneInString(before)
+	start, _ := utf8.DecodeRuneInString(after)
+	if word := strings.TrimSpace(after); strings.HasPrefix(word, "NO_REPLY") || strings.HasPrefix(word, "HEARTBEAT_OK") {
+		return false // the agent's word that it says no more
+	}
+	return before != "" && after != "" &&
+		(unicode.IsSpace(end) || unicode.IsSpace(start) || unicode.IsLower(start) || unicode.IsLetter(end) || unicode.IsDigit(end) || strings.ContainsRune(",;(-", end))
 }
 
 // messageID is the id that a message to the agent was sent with; message is false for any other entry.
