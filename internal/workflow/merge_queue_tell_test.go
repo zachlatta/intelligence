@@ -40,9 +40,10 @@ func TestTrainTellsOfALandedRelease(t *testing.T) {
 	g.exec("UPDATE workflow_runs SET title='Change one' WHERE id=$1", first)
 	g.exec("UPDATE workflow_runs SET title='Change two' WHERE id=$1", second)
 	building := g.add("second", "three", "c")
-	// Its workflow has a step to build in.
-	g.exec(`INSERT INTO workflow_versions(workflow_id,version,account_id,definition,created_at) VALUES($1,2,1,'{"steps":[{"id":"build","kind":"step"},{"id":"land","kind":"step"}]}',now())`, g.wf)
-	g.exec("UPDATE workflow_runs SET step=0, version=2 WHERE id=$1", building)
+	// The release fixture starts at sign-off. Give the building sibling a workflow with a step to build in.
+	g.exec(`INSERT INTO workflow_versions(workflow_id,version,account_id,definition,created_at)
+ VALUES($1,2,1,'{"steps":[{"id":"build","kind":"step"},{"id":"sign","kind":"signoff"},{"id":"land","kind":"step"}]}',now())`, g.wf)
+	g.exec("UPDATE workflow_runs SET version=2,step=0 WHERE id=$1", building)
 	g.hand(first)
 	g.hand(second)
 	g.until("watching")

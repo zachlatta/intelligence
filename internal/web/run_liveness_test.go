@@ -196,6 +196,7 @@ func TestContainerWatchdogUsesGatewayAndCPULiveness(t *testing.T) {
 	}{
 		{"cpu-busy silent run", cpu(30_000_000), 0, "working_silently", "", 0},
 		{"idle run", cpu(100_000), 13, "idle", "no gateway call", 2},
+		{"paused run", cpu(100_000), 0, "idle", "", 0},
 		{"long stream", both(cpu(1000), stream), 0, "streaming", "", 0},
 		{"gateway calls", both(cpu(1000), calls), 0, "calling", "", 1}, // its first call comes at minute 5: one nudge before it
 		{"only calls refused over the cap", both(cpu(1000), refusedCalls), 13, "idle", "no gateway call", 2},
@@ -209,6 +210,9 @@ func TestContainerWatchdogUsesGatewayAndCPULiveness(t *testing.T) {
 				t.Fatal(err)
 			}
 			l := newLivenessRun(t, f)
+			if tc.name == "paused run" {
+				setRun(t, f.d, l.id, "paused_at=$2, activity_waiting_on='more room'", f.clock.Now())
+			}
 			engine := workflow.NewEngine(f.d.Owner, f.clock.Now)
 			usec = 0
 			stalledAt := 0

@@ -58,6 +58,7 @@ func TestIdleQueueDeliveredAfterReport(t *testing.T) {
 			f.clock.Add(time.Second)
 			if how == "land notice" {
 				f.pauseRun(run)
+				setRun(t, f.d, run, "activity_waiting_on=$2", other)
 				if code, msg := moveAny(t, f.h, keyOf(t, f.h, "host-1"), other, map[string]any{"move": "landed", "landed": map[string]any{"base": landBase, "landed": landLanded, "files": 1}}); code != http.StatusOK {
 					t.Fatal(msg)
 				}
@@ -71,6 +72,9 @@ func TestIdleQueueDeliveredAfterReport(t *testing.T) {
 			f.showAgents(map[string]string{"idle": "idle", "other": "running"}) // before the host ran the command
 			f.clock.Add(time.Second)
 			f.message("idle") // delivered: its turn has begun, and no report shows it yet
+			if how == "land notice" {
+				f.pauseRun(run)
+			}
 			next := startRun(t, f.h, wf, "next")
 			if f.status(next) != workflow.Queued {
 				t.Fatal("the woken run's place was given away")

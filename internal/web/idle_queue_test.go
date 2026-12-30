@@ -306,6 +306,7 @@ func TestIdleQueueWakeBeforeNextReport(t *testing.T) {
 	wf := fixedWorkflow(t, f.h)
 	run, other := f.going(wf, "idle"), f.going(wf, "other")
 	f.pauseRun(run)
+	setRun(t, f.d, run, "activity_waiting_on=$2", other)
 	f.showAgents(map[string]string{"idle": "idle", "other": "running"})
 	f.capRuns(2)
 	f.clock.Add(time.Second)
@@ -313,6 +314,7 @@ func TestIdleQueueWakeBeforeNextReport(t *testing.T) {
 		t.Fatal(msg)
 	}
 	f.message("idle")
+	f.pauseRun(run) // The new turn has yielded again but the report still predates it.
 	next := startRun(t, f.h, wf, "another run")
 	if f.status(next) != workflow.Queued {
 		t.Fatal("old report gave a just-woken run's place away")
@@ -446,6 +448,7 @@ func TestIdleQueueWake(t *testing.T) {
 					want = "Continue this workflow"
 				}
 			case "land":
+				setRun(t, f.d, run, "activity_waiting_on=$2", other)
 				if code, msg := moveAny(t, f.h, keyOf(t, f.h, "host-1"), other, map[string]any{"move": "landed", "landed": map[string]any{"base": landBase, "landed": landLanded, "files": 1}}); code != http.StatusOK {
 					t.Fatal(msg)
 				}

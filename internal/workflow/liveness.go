@@ -132,8 +132,9 @@ func (e *Engine) reconcileContainerStall(ctx context.Context, tx pgx.Tx, r run) 
 	var previous string
 	var since *time.Time
 	var event *int64
-	if err := tx.QueryRow(ctx, `SELECT idle_observation,idle_since,
- (SELECT event_id FROM workflow_run_latest_transition WHERE run_id=$1) FROM workflow_runs WHERE id=$1`, r.ID).Scan(&previous, &since, &event); err != nil {
+	var paused bool
+	if err := tx.QueryRow(ctx, `SELECT idle_observation,idle_since,`+stillPausedSQL+`,
+ (SELECT event_id FROM workflow_run_latest_transition WHERE run_id=$1) FROM workflow_runs r WHERE id=$1`, r.ID).Scan(&previous, &since, &paused, &event); err != nil {
 		return err
 	}
 	modelWait, err := hasOpenModelWait(ctx, tx, r.ID)
@@ -142,6 +143,9 @@ func (e *Engine) reconcileContainerStall(ctx context.Context, tx pgx.Tx, r run) 
 	}
 	if modelWait {
 		state = "model_wait" // waiting for a model's quota is not idleness
+	}
+	if paused && state == LivenessIdle {
+		state = "paused" // clear the idle window, but still surface a dead container
 	}
 	// A lifecycle transition starts a new window, as in V1.
 	observation := "liveness:" + state

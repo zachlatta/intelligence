@@ -42,9 +42,22 @@ start retry waits, unspent, however long the host is away (an ordinary host offl
 that has), and is due afresh when the host returns; the queue starts
 in order once the host is available; and the host raises no silent-host alert.
 
-Orchestrators continue in the same turn after `next`, `skip` and `back`, and wait for workers
-in the foreground. They end the turn after a successful `ask` (not an ask ahead, below) or when
-the run is over. This lifecycle rule wraps every definition, including saved workflows.
+After `next`, `skip` or `back`, the orchestrator starts the returned step immediately. It
+launches workers with `paseo run --no-wait` so it can inspect each one and enforce the step's
+model, workspace and review rules. It then calls Paseo's `subscribe_agent` with each worker ID.
+An already settled worker needs attention now. For active workers the orchestrator can end
+its turn. Paseo keeps the subscriptions across turns and daemon restarts, and sends the
+worker's outcome or request for attention. A new message can arrive first. Check the current
+step, worker and actual results before acting on a notification or repeating an action.
+The same rule applies to saved definitions, including ones with older polling instructions.
+An ordinary `ask` still ends the turn until a reply arrives. An ask ahead keeps work going.
+
+A worker wait keeps the run running. Never mark it `--paused`. If a subscription is
+unavailable, use one `paseo wait <id>` without a timeout. Claude Code's background Bash
+and Antigravity's background commands can notify on completion. Codex should keep that
+fallback command in the foreground. A shell wait can disappear on interruption or restart.
+The watchdog below recovers a missed wake independently of Paseo's notifications. The
+[container watchdog](runtime-and-security.md) covers V2 runs.
 
 **Ask early for what only Zach can give.** Every step's rules (`EarlyAskRule`, passed to every
 worker) say: when a worker finds that this or a later step needs something only Zach can give (a
@@ -83,7 +96,9 @@ needs twelve unchanged idle minutes. There are still at most two attempts per li
 transition. For example, brief wakeups can produce attempts at minutes 2 and 13, then a stall at
 minute 26. The minute worker and host reporting can add their normal scheduling delay.
 
-Running or initializing workers and permission blocks prevent automatic recovery. Worker or
+The watchdog checks the same workspace, recorded workers and descendants as host admission,
+including workers whose parent link is missing after a reconnect. Active workers and permission
+blocks prevent automatic recovery. Worker or
 agent snapshot changes and stale/offline hosts reset the idle window; pending commands pause
 reconciliation until they clear. Ordinary idle recovery keeps the existing agent and every gate. Hosts send
 a full snapshot every 30 seconds; the watchdog requires a heartbeat and a report received within
@@ -564,10 +579,13 @@ tools to `permissions.deny` in the worktree's `.claude/settings.local.json`, kee
 already there, and lists that file in the repository's `info/exclude`. Paseo starts Claude with
 user, project and local settings, so every sub-agent started in that worktree loses those tools, in
 `bypassPermissions` too. A sub-agent an orchestrator starts in `~` (a run with no repository) has
-only the instruction: a settings file there would change Zach's own sessions. Generated workflow
-instructions say why and to wait in the foreground with one bounded loop instead
-(`hostclient.WakeupRule`). Antigravity runs through a Paseo plugin whose launch has no setting for
-its background tasks, so its agents get only the instruction.
+only the instruction. A settings file there would change Zach's own sessions. Workers keep their
+turn open until they finish. The orchestrator uses Paseo's notifications as described above.
+
+The host sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000` for Claude Code workflow orchestrators
+at launch. Claude summarizes older context as the conversation grows. The run, its current step
+and recorded checks still live in Postgres. After compaction, consult those records and any
+review ledger before continuing. Workers and other harnesses keep their own settings.
 
 When investigating a stalled workflow, check the host's `client_version` against the deployed
 server before assuming this recovery is active. Check both the orchestrator and its workers

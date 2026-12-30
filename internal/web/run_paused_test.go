@@ -164,11 +164,18 @@ func TestAPausedRunStaysPausedThroughANotice(t *testing.T) {
 	if g.pausedAt() == nil {
 		t.Error("a label or another run's land ended the pause")
 	}
+	const sends = "SELECT count(*) FROM commands WHERE kind='send_message' AND args->>'agentId'='orch-1'"
+	if n := countRows(t, g.d, sends); n != 0 {
+		t.Errorf("the pause flag survived but Paseo got %d wakeups", n)
+	}
 	// Paused for that very run, it goes on when it lands.
 	g.must(map[string]any{"move": "status", "now": "Stopped until the fence is painted", "paused": true, "waitingOn": other})
 	lands()
 	if g.pausedAt() != nil {
 		t.Error("the run it was paused for landed, and it is still paused")
+	}
+	if n := countRows(t, g.d, sends); n != 1 {
+		t.Errorf("got %d wakeups, want just the land it waited for", n)
 	}
 }
 

@@ -2408,8 +2408,9 @@ than running. It must say what it waits for, with
 status, step and memory estimate. The queue gives its place back while its host shows it idle
 (The run queue), and the watchdog leaves an intentional idle pause alone. The pause ends when
 the run reports again without it, makes any other move but `summarize`, gets input or a message,
-or changes status or step. A sibling land notice ends it only when the run waited for that sibling
-or the notice has to queue for room.
+or changes status or step. A sibling land notice ends it only when the run waited for that sibling.
+An unrelated land that the run would hear of ([The notice](#sibling-lands-and-stale-branches)) goes
+into its history without a message or a place in the queue, even when files were renamed.
 Lines older than 30 minutes are marked stale. Ended runs show “Last activity”. A run that was queued,
 held for another run, parked on an ask or stalled is no longer doing what it last reported, so its
 line reads “Queued now. Last report: …” (Held for another run, Waiting, Stalled), and its page heads the line **Last**
@@ -3215,12 +3216,18 @@ before sending it back only to rebase.
   run's repository is its origin (an https, ssh or scp-like remote, as the land lease names it), or
   for a checkout with none its host and directory.
 - **The notice.** Each other live run on that repository with an orchestrator that is at a work step gets one
-  message: the landed range, how many files changed, and what was renamed or moved. A run at a gate, at Up to date
-  with main or at a sign-off gets it only when files were renamed or moved, since the gate checks the base itself and each
-  message is a turn of its orchestrator. A run at its land step gets it only when it waits on an ask (it rebases as it lands);
-  one that waits on the landing run (`--waiting-on`) always does. Its orchestrator passes it to an active
-  builder, which rebases now if the change touches its files or renames paths. The landing run records whom it told (a
-  `land_notice` event).
+  message: the landed range, how many files changed, and what was renamed or moved. Its orchestrator passes it to an
+  active builder, which rebases now if the change touches its files or renames paths. A run at a gate, at Up to date
+  with main or at a sign-off gets it only when files were renamed or moved, since the gate checks the base itself and
+  each message is a turn of its orchestrator. A run at its land step gets it only when it waits on an ask (it rebases as
+  it lands). A run that waits on the landing run (`--waiting-on`) always gets it, even if it stalled.
+- **Runs the notice does not wake.** A run that would get the notice but is paused, stalled, parked, held for budget,
+  quota, a gateway or a model, or waiting on another live run gets no message, renames or not. It keeps its state and
+  takes no place in the queue, and the notice goes into its own history (a `land_notice` event). A stalled run with
+  undelivered mail keeps the notice with that mail for its next input. A pending question keeps the notice for the
+  reply, except at the land step, as below.
+- **The landing run's record.** The landing run records whom it told (a `land_notice` event): every run that got the
+  notice, as a message or only in its own history. A run that the land skips is not in that list.
 - **A run waiting on an ask at its land step** is told too: the land may have resolved what it
   asked. Its parked orchestrator wakes with the notice (a `message` event; the run is running
   again and the ask no longer shows to Zach), which says to check whether the ask is still needed

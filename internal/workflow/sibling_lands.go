@@ -9,7 +9,7 @@ package workflow
 //
 //   - when a run lands on its repository's main (the V2 land service lands it, or a V1 run reports
 //     the push it made with `intelligence workflow landed`), Intelligence tells each other live run
-//     on that repository, through its orchestrator, the landed range, how many files changed and
+//     on that repository, waking active builders, the landed range, how many files changed and
 //     what was renamed or moved, so its builder rebases during the build;
 //   - the gates before the one that rebases (Meets and Fits in the starting workflow) check the
 //     base first (`intelligence workflow base-check`, and next or skip into them): a
@@ -68,11 +68,14 @@ const BaseCheckRule = "Stale branches: before testing in this gate, the checker 
 const LandReportRule = "Sibling runs: if this run pushes to the base branch itself (the merge queue did not take its change), note the base branch's commit just before the push " +
 	"(git rev-parse origin/main after fetching) and, right after a successful push, report it from the worktree: " +
 	"intelligence workflow landed --run {{run}} --range <that commit>..<the pushed commit>. " +
-	"Intelligence then tells the other live runs on this repository at once, so their builders rebase during the build instead of finding a stale base at a gate. Pass this rule to the worker that pushes."
+	"Intelligence then tells active builders on this repository through their orchestrators. Pass this rule to the worker that pushes."
 
 // rebaseStep says step s is where a run rebases on main itself: the starting workflow's Up to date
 // with main (id main), or its land step.
 func rebaseStep(s Step) bool { return s.ID == "main" || s.ID == LandStepID }
+
+// workStep says s is a step where a run builds, so every land on its repository is news to it.
+func workStep(s Step) bool { return (s.Kind == KindStep || s.Kind == "") && !rebaseStep(s) }
 
 // baseCheckGate says step i of d is a gate that checks the base before testing: a gate
 // before the step that rebases on main or lands. That step and the gates after it rebase as their
@@ -263,13 +266,20 @@ const liveNoticeStatuses = "('" + Running + "','" + Waiting + "','" + Stalled + 
 // on, whose saved prompt takes the notice.
 const noticeReachesSQL = `(r.status IN ` + liveNoticeStatuses + ` OR (r.status = '` + Queued + `' AND r.resume_queued_at IS NOT NULL))`
 
-// tellSiblings sends n to the orchestrator of each other live run on n's repository that can still use it, each in a
-// transaction of its own, records on the landing run whom it told, and returns how many it told and
-// on which repository. Those are the runs at a work step. One at a gate, at the step that rebases or at a sign-off needs
-// nothing: the gate checks the base itself, and each notice is a turn of its orchestrator's model. It is told all the
-// same of files that were renamed or moved, which may be ones it changes. One at its land step rebases as it lands.
-// Whatever its step, a run that waits on the landing run (status --waiting-on, as a refused ask about its claim says:
-// claim_wait.go) is told, and one that waits on an open ask at its land step. A run waiting on an ask at its land step is told too, and woken to act on it
+// tellSiblings tells the other live runs on n's repository that can use it, each in a transaction of its own, records on
+// the landing run whom it told, and returns how many it told and on which repository.
+//
+// The query picks the runs. A run at a work step hears of every land. One at a gate, at the step that rebases or at a
+// sign-off hears only of files that were renamed or moved, which may be ones it changes: otherwise the gate checks the
+// base itself, and each notice is a turn of its orchestrator's model. One at its land step rebases as it lands, so it
+// hears only when it waits on an open ask. A run that waits on the landing run (status --waiting-on, as a refused ask
+// about its claim says: claim_wait.go) hears whatever its step.
+//
+// Of the picked runs, one that is paused, stalled, held or waiting on another live run is not woken, renames or not: it
+// keeps its state, and the notice goes into its own history (quietLandNotice), or with the undelivered mail of a stalled
+// run that has some (holdNotice). It counts as told: the landing run records every run that has the notice.
+//
+// A run waiting on an ask at its land step is woken to act on the notice
 // (tellOpenAsk): on 2026-12-08 such a run asked Zach whether to fix a failing image build that a
 // sibling fixed and landed eight minutes later, and its ask sat for 2 h 29 min after that.
 func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, error) {
@@ -281,8 +291,7 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 	}
 	key, shown := repoIdentity(n.repo, n.host, origin)
 	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.repo, r.host,
-		coalesce((SELECT max(h.origin_url) FROM host_repositories h WHERE h.host = r.host AND h.directory = r.repo), ''),
-		(v.definition->'steps'->r.step->>'id') IS NOT DISTINCT FROM $3
+		coalesce((SELECT max(h.origin_url) FROM host_repositories h WHERE h.host = r.host AND h.directory = r.repo), '')
 		FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version)
 		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.repo <> '' AND r.orchestrator_id <> '' AND `+noticeReachesSQL+`
 		AND (lower(btrim(r.activity_waiting_on)) = $2
@@ -294,16 +303,19 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 	}
 	type sibling struct {
 		id, repo, host, origin string
-		landing                bool // at its land step, waiting on an open ask or on the landing run
 	}
 	sibs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (sibling, error) {
 		var s sibling
-		return s, row.Scan(&s.id, &s.repo, &s.host, &s.origin, &s.landing)
+		return s, row.Scan(&s.id, &s.repo, &s.host, &s.origin)
 	})
 	if err != nil {
 		return 0, "", err
 	}
 	what, text := noticeText(n, shown)
+	// History-only notices bypass messageLocked, so check the text on both paths.
+	if err := agenttext.Validate(what + "\n" + text); err != nil {
+		return 0, shown, bad("%s", err)
+	}
 	var told []string
 	var errs []error
 	for _, s := range sibs {
@@ -318,15 +330,26 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 			if err != nil {
 				return err
 			}
+			if err := r.notFixed(); err != nil {
+				return err
+			}
 			waited, err := tx.Exec(ctx, `UPDATE workflow_runs SET activity_waiting_on = '', paused_at = NULL WHERE id::text = $1 AND lower(btrim(activity_waiting_on)) = $2`, s.id, n.runID)
 			if err != nil {
 				return err
 			}
-			if s.landing && r.Status == Waiting {
+			if onLandStep(r) && r.Status == Waiting {
 				return e.tellOpenAsk(ctx, tx, n.account, s.id, what, text)
 			}
 			if waited.RowsAffected() > 0 {
 				r.Waits = true
+			} else if r.Status == Stalled && r.ContinuedRun != "" {
+				// Keep the notice with any undelivered mail for the next real input.
+				return e.holdNotice(ctx, tx, r, "message", what, what+":\n\n"+text)
+			} else if quiet, err := quietLandNotice(ctx, tx, r, len(n.renamed) > 0); err != nil {
+				return err
+			} else if quiet {
+				facts, _, _ := strings.Cut(text, "\n\n")
+				return e.event(ctx, tx, r, "land_notice", nil, nil, what+": "+facts)
 			}
 			return e.messageLocked(ctx, tx, r, what, text)
 		})
@@ -350,6 +373,26 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 		}
 	}
 	return len(told), shown, errors.Join(errs...)
+}
+
+// quietLandNotice says that a land r did not wait for goes only into r's history: r is paused, stalled, held or waiting
+// on another live run, and even a message that keeps paused_at starts a turn. It reads the locked run, so it also
+// catches one that moved since tellSiblings picked it to a step where this land, with renamed files or not, is no news.
+func quietLandNotice(ctx context.Context, tx pgx.Tx, r run, renamed bool) (bool, error) {
+	switch r.Status {
+	case Stalled, ParkedSignoff, WaitingBudget, WaitingQuota, WaitingGateway:
+		return true, nil
+	case Running:
+		if r.Step < 0 || r.Step >= len(r.Def.Steps) || onLandStep(r) || !renamed && !workStep(r.Def.Steps[r.Step]) {
+			return true, nil
+		}
+		var quiet bool
+		err := tx.QueryRow(ctx, `SELECT r.paused_at IS NOT NULL OR NOT `+notWaitingOnLiveRun+`
+ OR EXISTS (SELECT 1 FROM workflow_model_waits WHERE run_id=r.id AND resolved_at IS NULL)
+ FROM workflow_runs r WHERE r.id=$1`, r.ID).Scan(&quiet)
+		return quiet, err
+	}
+	return false, nil // messageLocked buffers waiting and queued runs and rejects ended ones.
 }
 
 // openAskNotice ends the notice to a run waiting on an open ask at its land step.
@@ -424,7 +467,7 @@ func noticeText(n landNotice, shown string) (what, text string) {
 		}
 	}
 	text = fmt.Sprintf("Run %s (“%s”) %s %s on %s: %s; %s.\n\n"+
-		"If a builder of this run is working now, pass this on to it (paseo send <its id> \"<this message>\"). "+
+		"If a builder of this run is working now, pass this on to it (paseo send --no-wait <its id> \"<this message>\"). "+
 		"It fetches (git fetch origin) and reads what landed (git diff --stat %s %s), then carries on with targeted tests. "+
 		"Rebase early (git rebase origin/main) only if building on the old tree would waste work. "+
 		"When the run is next to land, test the diff on the newest main as the repository's AGENTS.md directs. If main advances after review, verify the integrated diff again before push or handoff. A sibling landing alone never calls for the full suite. "+
