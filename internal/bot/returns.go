@@ -398,13 +398,12 @@ func goalOutcomeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, g Goal, end go
 	if err := tx.QueryRow(ctx, `SELECT coalesce(asked_message_id, 0) FROM bot_goals WHERE id = $1::uuid`, g.ID).Scan(&asked); err != nil {
 		return "", nil, err
 	}
-	x, handed, err := goalGiverTx(ctx, tx, g)
+	x, given, err := goalGiverTx(ctx, tx, g)
 	if err != nil {
 		return "", nil, err
 	}
-	if handed && x.Quiet {
-		handed = false // it wants to hear nothing
-	} else if handed {
+	handed := g.CreatedBy == GoalCreatedByDelegate && g.SourceTurnID != nil && !x.Quiet // also when its end has been told
+	if given && handed {
 		sent, err := tellGiverTx(ctx, tx, b, t.ID, g, end, summary, now)
 		if err != nil {
 			return "", nil, err

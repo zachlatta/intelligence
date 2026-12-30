@@ -524,9 +524,9 @@ it with **Only you and the bot in the main chat** in the bot's settings, `PUT /a
   one message when they end close together: once quiet for 15 seconds, at most a minute after the first). While the
   request is open, a bot without `owner_main` hears it the same way. What else its runs need it for is below, *Runs wake their bot*.
 - *Nothing asked for ends without a word.* A goal the owner gave or asked for tells them, or the bot that
-  handed it over, when it finishes, each time it pauses and when its bot stops it. (A bot that handed it over is not
-  woken for a pause that names what the goal waits for (`--waits-for`): *A goal that waits*, under Goals, below.) When all the work on something they
-  asked for is over, with no turn, goal, run or ask of it open, and 10 minutes later no post has told them,
+  handed it over, when it finishes, each time it pauses and when its bot stops it. The bot that handed it over is not
+  woken for a pause that names what the goal waits for (*A goal that waits*, under Goals, below). When all the work on
+  something they asked for is over, with no turn, goal, run or ask of it open, and 10 minutes later no post has told them,
   it depends on the last turn (`tellSilentEnds`). When the bot they asked had it and kept quiet on purpose
   (`intelligence bot quiet --summary <why>`, or `NO_REPLY`), that is its decision: nothing is posted, and the
   main chat's next turn has it, with why, in its list of background work. When the turn failed, or another

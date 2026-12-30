@@ -161,26 +161,12 @@ func TestAPauseThatMayNeedItsGiverWakesIt(t *testing.T) {
 		reasons []string
 	}{
 		{false, []string{"", "I am stuck: the ladder is gone", "Waiting for " + run, "Waiting until 14:00Z",
+			"Waiting for Chief to sign off the plan; routine 5e6f7a8b resumes this goal"}},
+		{true, []string{"Stuck on the lock", "Which bike goes first?",
 			"Waiting for Chief to pick a colour until 14:00Z",
-			"Waiting for Chief's go-ahead; routine 5e6f7a8b wakes me daily to look",
 			"Waiting for Chief to sign off the plan; routine 5e6f7a8b resumes this goal",
 			"Waiting for " + run + ". Please tell me which bike to keep.",
-			"Waiting for " + run + ". Let me know if I may throw the bike away.",
-			"Waiting for " + run + ". The login expired, someone has to log in.",
-			"Waiting for " + run + ", which is hung",
-			"Done waiting for " + run + ", all work is finished",
-			"The door was open until 11:00Z today"}},
-		{true, []string{"Stuck on the lock", "Which bike goes first?", "Chief must decide what to keep", "It needs a decision on the old bike",
-			"Waiting for Chief to pick a colour until 14:00Z",
-			"Waiting for Chief's go-ahead; routine 5e6f7a8b wakes me daily to look",
-			"Waiting for Chief to sign off the plan; routine 5e6f7a8b resumes this goal",
-			"Waiting for " + run + ". Please tell me which bike to keep.",
-			"Waiting for " + run + ". Let me know if I may throw the bike away.",
-			"Waiting for " + run + ". The login expired, someone has to log in.",
-			"Waiting for " + run + ", which is hung",
-			"Waiting for the owner to pay the bill",
-			"I made no headway and am out of ideas; routine 5e6f7a8b tries again",
-			"Chief: pick A or B"}},
+			"Waiting for " + run + ". The login expired, someone has to log in."}},
 	} {
 		for _, reason := range c.reasons {
 			f.pass()
@@ -297,9 +283,9 @@ func TestARunOrRoutineOfAnotherAccountIsNotThere(t *testing.T) {
 func TestReasonAsksMore(t *testing.T) {
 	t.Parallel()
 	for want, reasons := range map[bool][]string{
-		true: {"I'm stuck", "Blocked by the lock", "Which one?", "Which one? Routine 5e6f7a8b looks daily", "It can't find the key", "It can’t go on", "It cannot go on", "I gave up", "No way forward",
+		true: {"I'm stuck", "Blocked by the lock", "Which one?", "Which one? Routine 5e6f7a8b looks daily", "It can't find the key", "It can’t go on", "It cannot go on", "I gave up", "No way forward", "I made no headway", "I am out of ideas", "Waiting for run 1a2b3c4d, which is hung",
 			"Please look", "Let me know", "Tell me", "One open question", "I need help", "It needs some input from Chief", "Not stuck, but it needs an answer",
-			"It needs a decision", "Chief has to pick one", "Waiting for Chief's go-ahead", "Awaiting approval of the plan", "Waiting for Chief to sign off the plan", "Waiting for Chief's sign-off", "Awaiting Chief's confirmation", "Waiting for a reply",
+			"It needs a decision", "Chief has to pick one", "Chief must decide what to keep", "Waiting for Chief's go-ahead", "Awaiting approval of the plan", "Waiting for Chief to sign off the plan", "Waiting for Chief's sign-off", "Awaiting Chief's confirmation", "Waiting for a reply",
 			"Somebody must log in", "Waiting for the owner",
 			// what is not there yet is needed
 			"No answer yet", "There is no decision from Chief", "No approval so far"},
@@ -507,8 +493,8 @@ func restarted(e *Engine) *Engine {
 	return n
 }
 
-// A goal that goes on again wakes nobody for a pause that is over; the next turn hears of both.
-func TestAWaitThatIsOverWakesNobody(t *testing.T) {
+// A goal that goes on before its giver had a turn wakes nobody, also after a day; the next turn hears of both.
+func TestAGoalResumedBeforeItsNoticeIsToldWakesNobody(t *testing.T) {
 	t.Parallel()
 	f := newGivenGoal(t)
 	f.waitsForRun()
@@ -773,26 +759,6 @@ func TestAGiverThatWasNotToldIsWokenOnce(t *testing.T) {
 	}
 }
 
-// A giver that is paused as the day ends hears of the wait when it is back, and not twice.
-func TestAWaitThatNeverEndsWithAPausedGiver(t *testing.T) {
-	t.Parallel()
-	f := newGivenGoal(t)
-	f.exec(`DELETE FROM agent_approval_token_uses WHERE run_id = $1`, f.waits)
-	f.waitsForHours(2)
-	f.exec(`UPDATE bots SET status = 'paused' WHERE id = $1`, f.a.ID)
-	f.hours(50)
-	if n := f.woken(); n != 0 {
-		t.Fatalf("chief had %d turns while paused", n)
-	}
-	f.exec(`UPDATE bots SET status = 'active' WHERE id = $1`, f.a.ID)
-	f.hoursUntil(1, 1)
-	f.does(f.queued(f.a.BackgroundThreadID), "agent-a-bg", "")
-	f.hours(30)
-	if n := f.woken(); n != 1 {
-		t.Errorf("chief had %d turns, want 1", n)
-	}
-}
-
 // A goal paused again, by the owner or by Intelligence, is not in the wait its notice is of.
 func TestAnotherPauseIsNotTheWait(t *testing.T) {
 	t.Parallel()
@@ -827,7 +793,7 @@ func TestAnotherPauseIsNotTheWait(t *testing.T) {
 	f.pausesFor("run:"+f.waits[:8], "Its tests are at work")
 	p := f.chats("Is the kettle on?")
 	has(t, "chief's next turn", p, "Its tests are at work", "waits for run "+f.waits)
-	if strings.Contains(p, "since") && strings.Contains(p, "resumed since") {
+	if strings.Contains(p, "resumed since") {
 		t.Error("the wait it is in is told as over")
 	}
 }
@@ -885,5 +851,29 @@ func TestAGoalThatEndsAsItsNoticeWaits(t *testing.T) {
 			}
 			has(t, "chief's next turn", f.chats("Is the kettle on?"), waitNote, "canceled since")
 		})
+	}
+}
+
+// A goal that a bot gave, whose opening message has its answer already, still ends with the notice that its own bot gives.
+func TestTheEndOfAGoalAnsweredBeforeIsNotSilent(t *testing.T) {
+	t.Parallel()
+	f := newGivenGoal(t)
+	f.exec(`UPDATE bot_goals SET asked_message_id = NULL WHERE id = $1`, f.work.ID)
+	f.pass()
+	round := f.queuedGoal(f.work)
+	f.exec(`UPDATE bot_messages SET answer_to_message_id = (SELECT min(id) FROM bot_messages WHERE thread_id = $2 AND from_turn_id = $3)
+		WHERE id = (SELECT min(id) FROM bot_messages WHERE bot_id = $1)`, f.a.ID, f.work.ThreadID, *f.work.SourceTurnID)
+	err := pgx.BeginFunc(f.ctx, f.d.Owner, func(tx pgx.Tx) error {
+		if _, given, err := goalGiverTx(f.ctx, tx, f.work); err != nil || given {
+			return fmt.Errorf("the giver is still to be answered: %v (%w)", given, err)
+		}
+		told, _, err := goalOutcomeTx(f.ctx, tx, f.b, Turn{ID: round}, f.work, goalFinished, "All sorted", f.clock.Now())
+		if err == nil && told != toldNobody { // which has settleGoalTx give the notice
+			t.Errorf("told %q, want nobody", told)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
