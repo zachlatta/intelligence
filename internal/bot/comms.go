@@ -281,7 +281,7 @@ func (s *Store) CreateChannel(ctx context.Context, account int64, actor Actor, s
 	if slug == "pages" { // /bots/<slug>/pages/<name> is a bot's page
 		return Channel{}, bad("a channel cannot be called pages")
 	}
-	description = strings.TrimSpace(description)
+	description = hidePairing(strings.TrimSpace(description))
 	if utf8.RuneCountInString(description) > maxRoleRunes || !utf8Valid(description) {
 		return Channel{}, bad("description is longer than %d characters", maxRoleRunes)
 	}

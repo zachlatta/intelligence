@@ -522,7 +522,7 @@ func (s *Store) WithdrawPost(ctx context.Context, account int64, host, turnID, i
 
 // WithdrawPostWithReason keeps the bot's optional explanation on the post it took back.
 func (s *Store) WithdrawPostWithReason(ctx context.Context, account int64, host, turnID, id, reason string) error {
-	reason = strings.TrimSpace(reason)
+	reason = hidePairing(strings.TrimSpace(reason))
 	if len(reason) > maxWithdrawReason || strings.ContainsRune(reason, 0) {
 		return bad("withdrawal reason must be at most %d bytes", maxWithdrawReason)
 	}

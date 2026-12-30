@@ -312,6 +312,39 @@ func TestPairingHidesOnlyTheToken(t *testing.T) {
 			t.Errorf("a second pass changed %q to %q", want, got)
 		}
 	}
+	// a link ends where its text does, and the token of another link in one of its parameters is not its own
+	for _, in := range []string{
+		"[Pair](https://box.example.com:3773/pair#token=%s),[Docs](https://example.com/docs?token=kept)",
+		"[Pair](https://box.example.com:3773/pair#token=%s)[Docs](https://example.com/docs?token=kept)",
+		"[Pair](https://box.example.com/pair?token=%s&b=2)[Docs](https://example.com/docs?a=1&token=kept)",
+		`https://box.example.com/pair#token=%s\nhttps://example.com/docs?token=kept`,
+		`https://box.example.com/pair?token=%s&b=2\r\nhttps://example.com/docs?a=1&token=kept`,
+		`https://box.example.com/pair?token=%s&b=2\thttps://example.com/docs?a=1&token=kept`,
+		"https://box.example.com/pair?a=1,https://example.com/docs?token=kept",
+		"https://box.example.com/pair?a=1,https://example.com/docs?b=2&token=kept",
+		"https://box.example.com/pair?a=1;https://example.com/docs?b=2&token=kept#token=kept",
+		"https://box.example.com/pair?a=1|https://example.com/docs#b=2&token=kept",
+		"https://box.example.com/pair,https://example.com/docs?token=kept",
+		"['https://box.example.com/pair?token=%s&a=1','https://example.com/docs?b=2&token=kept']",
+		"t3code://pair?a=1&token=%s&next=https%%3A%%2F%%2Fe.example.com%%2Fx%%3Ftoken%%3Dkept",
+		"t3code://pair?next=https%%3A%%2F%%2Fe.example.com%%2Fx%%3Fa%%3D1%%26token%%3Dkept&token=%s",
+		"https://box.example.com/pair?next=https://e.example.com/x?token=kept",
+		"https://box.example.com/pair?next=https://e.example.com/x?token=kept&token=%s&b=2",
+		"t3code://pair?pairingUrl=https%%3A%%2F%%2Fbox.example.com%%2Fpair%%3Ftoken%%3D%s%%26next%%3Dhttps%%253A%%252F%%252Fe.example.com%%252Fx%%253Ftoken%%253Dkept",
+		"t3code://pair?pairingUrl=https%%3A%%2F%%2Fbox.example.com%%2F%%23token%%3D%s&label=desk",
+		"https://box.example.com/pair?scopes=a,b:c&token=%s",
+		"https://box.example.com/pair?a=x,y&host=http://[::1]:3773&label=desk(old)&token=%s&b=2",
+		`https:\/\/box.example.com\/pair?next=https:\/\/e.example.com\/x\u0026token=%s\u0026b=2`,
+		"https://box.example.com/pair?a=1&amp;b=2&amp;token=%s&amp;c=3",
+	} {
+		args := func(v string) []any { return slices.Repeat([]any{v}, strings.Count(in, "%s")) }
+		text, want := fmt.Sprintf(in, args(tok)...), fmt.Sprintf(in, args(Marker)...)
+		for _, x := range []string{text, want} {
+			if got := Pairing(x); got != want {
+				t.Errorf("Pairing = %q\nwant      %q", got, want)
+			}
+		}
+	}
 	// percent-encoded characters of a token go with it
 	if got := Pairing("/pair#token=ab%26cd%2Fef&x=1"); got != "/pair#token="+Marker+"&x=1" {
 		t.Errorf("encoded token: %q", got)

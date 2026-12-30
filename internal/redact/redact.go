@@ -60,22 +60,53 @@ const (
 	urlAfter = `,;|()'&\[\]`
 )
 
+// The parts of a T3 pairing link: a web page's /pair, or t3code://pair (any scheme's). Only a parameter of the link itself is
+// its token, so a separator counts only where it is one: ? right after the path, the first #, and each &. The
+// link ends where its text does, and what follows that, another link say, is not of it.
 const (
-	// pairPath is where a T3 pairing link has its token: a web page's /pair, or t3code://pair (any scheme's). In
-	// the parameters of another link it is URL-encoded, once or more.
-	pairPath = `(?:/|%(?:25)*2[Ff])pair(?:\\*/|%(?:25)*2[Ff])?`
-	// pairParams may stand between that and the separator before token=: the start of the query or the
-	// fragment, and what comes after it.
-	pairParams = `(?:(?:[?#]|\\+u00(?:23|3[Ff])|%(?:25)*(?:23|3[Ff]))[^\s"\x60<>]*?)??`
+	pairAnd   = `(?:&(?:amp;)?|\\+u0026)`
+	pairEq    = `(?:=|\\+u003[Dd])`
+	pairQuery = `(?:\?|\\+u003[Ff])`
+	pairHash  = `(?:#|\\+u0023)`
+	// pairAtom is a part of a parameter that holds what else ends a link: a slash as JSON escapes it, a letter after
+	// an apostrophe, an IP address, Marker, or words in brackets.
+	pairAtom = `\\+/|\\+u003[Dd]|'[A-Za-z0-9]|\[(?:[0-9A-Fa-f:.%]+|REDACTED)\]|\([^\s"\x60<>\\()&#]*\)`
+	pairText = `(?:[^\s"\x60<>\\'()\[\]|,;#]|` + pairAtom + `)`
+	// pairList goes on after a comma or the like up to the next &, unless a URL begins there or a query does.
+	pairList = `[|,;](?:[^\s"\x60<>\\'()\[\]&#?:]|:[^\s"\x60<>\\'()\[\]&#?/|,;]|` + pairAtom + `)*`
+	pairPart = `(?:` + pairText + `|` + pairList + pairAnd + `)*`
+	pairPre  = `(?:` + pairPart + `(?:` + pairList + `)?` + pairAnd + `)?`
+
 	// A token ends where its parameter does, and before what closes a sentence or a link around it. It never
 	// starts as a placeholder does ($VAR, {var}, <var>, Marker). In an encoded link an encoded & ends it too.
 	pairChar = `[A-Za-z0-9._~+/=:@!*-]`
 	pairLast = `[A-Za-z0-9_~+/=-]`
-	pairHex  = `%[0-9A-Fa-f]{2}`
-	pairIn   = `%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[14579A-Fa-f])`
-	pairRaw  = pairPath + pairParams + `(?:[?#&;]|\\+u00(?:2[36]|3[Ff]))token(?:=|\\+u003[Dd])`
-	pairEnc  = pairPath + pairParams + `%(?:25)*(?:2[36]|3[FfBb])token(?:=|%(?:25)*3[Dd])`
+
+	pairRaw = `/pair(?:\\*/)?(?:` + pairQuery + pairPre + `|(?:` + pairQuery + pairPart + `(?:` + pairList + `)?)?` + pairHash + pairPre + `)token` + pairEq
+	// pairApp is the link within t3code://pair?pairingUrl=, which pairs whatever its path is.
+	pairApp = `/pair(?:\\*/)?` + pairQuery + pairPre + `pairingUrl` + pairEq
+	pairHex = `%[0-9A-Fa-f]{2}`
 )
+
+// pairIn is what pairRaw is, for a link URL-encoded in a parameter of another, once (pct is %) or twice (%25).
+// pairInValue is its token.
+func pairIn(pct string) string {
+	text := `(?:` + pairChar + `|` + pairInHex(pct) + `|\[REDACTED\])*`
+	pre := `(?:` + text + pct + `26)?`
+	first := `(?:` + pct + `3[Ff]` + pre + `|(?:` + pct + `3[Ff]` + text + `)?` + pct + `23` + pre + `)`
+	eq := `token(?:=|` + pct + `3[Dd])`
+	return `(?:/|` + pct + `2[Ff])pair(?:/|` + pct + `2[Ff])?` + first + eq +
+		`|` + pairApp + text + `(?:` + pct + `(?:3[Ff]|2[36]))` + eq
+}
+
+// pairInHex is an encoded character of a parameter's value: not & or #, nor a space or a quote.
+func pairInHex(pct string) string {
+	return pct + `(?:[013-9A-Fa-f][0-9A-Fa-f]|2[14579A-Fa-f])`
+}
+
+func pairInValue(pct string) string {
+	return `(?:` + pairChar + `|` + pairInHex(pct) + `)*(?:` + pairLast + `|` + pairInHex(pct) + `)`
+}
 
 // urlPassword is a password before a URL's host: 4 characters or more, up to the last @ before the host.
 // end is what it does not hold, and slash what it may hold before its first @ besides.
@@ -199,8 +230,8 @@ var Rules = []Rule{
 	{ // the token of a link that pairs a device with T3 Code
 		Name: pairingRule, Precise: true,
 		Pattern: `(` + pairRaw + `)(?:` + pairChar + `|` + pairHex + `)*(?:` + pairLast + `|` + pairHex + `)` +
-			`|(` + pairEnc + `)(?:` + pairChar + `|` + pairIn + `)*(?:` + pairLast + `|` + pairIn + `)`,
-		repl: "${1}${2}" + Marker, any: []string{"/pair", "2Fpair", "2fpair"}, and: "token",
+			`|(` + pairIn(`%`) + `)` + pairInValue(`%`) + `|(` + pairIn(`%25`) + `)` + pairInValue(`%25`),
+		repl: "${1}${2}${3}" + Marker, any: []string{"/pair", "2Fpair", "2fpair"}, and: "token",
 	},
 	{
 		Name:    "url_credentials",

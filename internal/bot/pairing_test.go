@@ -103,6 +103,60 @@ func TestAnOwnersMessageIsKeptWithoutPairingTokens(t *testing.T) {
 	f.noPairIn("after the owner's message")
 }
 
+// A pairing link beside an ordinary one leaves that one as it is.
+func TestALinkBesideAPairingLinkKeepsItsToken(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	const pair, docs = "[Pair](https://box.example.com:3773/pair#token=", "),[Docs](https://example.com/docs?token=kept)"
+	m, _, err := f.s.Post(f.ctx, f.ann, owner, "chief", NewMessage{Text: pair + madeUpPair + docs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := f.body(m.ID), pair+redact.Marker+docs; got != want {
+		t.Errorf("stored %q\nwant   %q", got, want)
+	}
+}
+
+// What is said of a channel, a goal and a post when each is made or ended is kept without tokens too.
+func TestReasonsAndDescriptionsAreKeptWithoutPairingTokens(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "chief")
+	c, err := f.s.CreateChannel(f.ctx, f.ann, owner, "desk", "Desk", withPairs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.wantStored("the channel's description", c.Description)
+	f.noPairIn("after a channel was made")
+
+	g, err := f.s.CreateGoal(f.ctx, f.ann, owner, b.ID, CreateGoalInput{Title: "Sort", Objective: "Sort the attic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	why := "Wait: " + pairLinks[3]
+	if got, err := f.s.PauseGoal(f.ctx, f.ann, owner, b.ID, g.ID, why); err != nil || got.PauseReason != strings.ReplaceAll(why, madeUpPair, redact.Marker) {
+		t.Errorf("pause: %q, %v", got.PauseReason, err)
+	}
+	f.noPairIn("after a goal was paused")
+	if got, err := f.s.CancelGoal(f.ctx, f.ann, owner, b.ID, g.ID, why); err != nil || got.PauseReason != strings.ReplaceAll(why, madeUpPair, redact.Marker) {
+		t.Errorf("cancel: %q, %v", got.PauseReason, err)
+	}
+	f.noPairIn("after a goal was canceled")
+
+	f.ownerMain("chief", true)
+	turn := f.working("chief")
+	var post string
+	if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_owner_posts (account_id, bot_id, reason, status, title, body, urgency, created_at)
+		VALUES ($1, $2, 'decision', 'waiting', 'Which day?', '', 'normal', now()) RETURNING id::text`, f.ann, b.ID).Scan(&post); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.WithdrawPostWithReason(f.ctx, f.ann, "host-1", turn, post, why); err != nil {
+		t.Fatal(err)
+	}
+	f.noPairIn("after a post was withdrawn")
+}
+
 // Each way a bot's words get to its chat, none of which posts them twice for the token that was hidden.
 func TestABotsRepliesAreKeptWithoutPairingTokens(t *testing.T) {
 	t.Parallel()

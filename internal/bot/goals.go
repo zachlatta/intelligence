@@ -811,7 +811,7 @@ func pauseGoalForTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread
 		return Goal{}, err
 	}
 	decision := ""
-	if reason = strings.TrimSpace(reason); waitsFor != "" {
+	if reason = hidePairing(strings.TrimSpace(reason)); waitsFor != "" {
 		decision, reason = waitsForPrefix+waitsFor, cmp.Or(reason, "waits for "+waitsFor)
 	}
 	reason = cmp.Or(reason, "paused")
@@ -939,7 +939,7 @@ func cancelGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, 
 	if err := cancelQueuedGoalTurnsTx(ctx, tx, g.ID, actorName, now); err != nil {
 		return Goal{}, err
 	}
-	reason = cmp.Or(strings.TrimSpace(reason), "canceled")
+	reason = cmp.Or(hidePairing(strings.TrimSpace(reason)), "canceled")
 	out, err := scanGoal(tx.QueryRow(ctx, `UPDATE bot_goals
 		SET status = 'canceled', pause_reason = $2, next_round_after = NULL, updated_at = $3
 		WHERE id = $1::uuid RETURNING `+goalColumns, g.ID, clipText(reason, 500), now))

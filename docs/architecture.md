@@ -1362,7 +1362,8 @@ password hashes, and the tokens of embed links and of T3 pairing links.
 
 A T3 pairing link is any address whose path ends in `/pair`, and `t3code://pair`. The value of its `token`
 parameter is hidden, in the query or the fragment, with any parameters before and after it, and also when the link
-is URL-encoded within another. Its host and other parameters stay. Bots' messages and Channels hide it too
+is URL-encoded within another, once or twice. Its host and other parameters stay, and so does another link beside it
+or in one of its parameters, with a `token` of its own. Bots' messages and Channels hide it too
 (`docs/bots.md`, Pairing links). Not found: a code that stands alone, without its link, and a link to a host's
 root (`https://host/#token=`).
 
