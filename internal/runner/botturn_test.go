@@ -61,10 +61,14 @@ func TestABotTurnContainerIsBoundToItsTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
+	beforeCreate := time.Now()
 	res, err := m.Create(t.Context(), CreateSpec{RunID: botTurnRun, BotID: botOfTurn, Image: "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64),
 		Branch: "bot", NoPaseo: true, Routes: []string{"pdw"}})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if res.RunBegan.Before(beforeCreate) || res.RunEnded.Before(res.RunBegan) || res.RunEnded.After(time.Now()) {
+		t.Fatalf("missing container engine boundaries: %+v", res)
 	}
 	mu.Lock()
 	first := calls[0]

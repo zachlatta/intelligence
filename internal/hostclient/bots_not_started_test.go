@@ -141,6 +141,9 @@ func TestBotContainerStartThatFailsBeforeItsAgent(t *testing.T) {
 	if len(f.created) != 1 || f.created[0].Generation != 2 || len(f.removed) != 1 {
 		t.Fatalf("created %+v, removed %v", f.created, f.removed)
 	}
+	if res.BotStart == nil {
+		t.Fatal("missing timings for failed container start")
+	}
 }
 
 var _ BotContainers = (*fakeBotContainers)(nil)

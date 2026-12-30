@@ -161,7 +161,7 @@ const (
 
 // resumeBotSession has the turn go on with the session its start names. It answers why it does not, and errors only
 // when the agent may have got the turn: a new agent would then run it a second time.
-func (w *Watcher) resumeBotSession(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, workspace string) (res CommandResult, from *paseo.Cursor, why string, err error) {
+func (w *Watcher) resumeBotSession(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, workspace string, clock *botStartClock) (res CommandResult, from *paseo.Cursor, why string, err error) {
 	k, s := w.botSessions(), a.Container.Session
 	if s == nil || k == nil {
 		return res, nil, "", nil
@@ -180,6 +180,8 @@ func (w *Watcher) resumeBotSession(ctx context.Context, c *paseo.Client, cmd Com
 	if derr := k.DropBotSession(a.BotID, s.LaneID, ""); derr != nil { // one that is not this turn's is of no use to any
 		log.Printf("bot turn %s: dropping its lane's old session: %v", a.TurnID, derr)
 	}
+	times := clock.times.Container
+	clock.lap(&times.SessionWriteMs)
 	if errors.Is(err, runner.ErrNoBotSession) {
 		return skip(skipSessionMissing, err)
 	} else if err != nil {
@@ -190,6 +192,7 @@ func (w *Watcher) resumeBotSession(ctx context.Context, c *paseo.Client, cmd Com
 	labels := map[string]string{botLabel: a.BotID, botTurnLabel: a.TurnID}
 	maps.Copy(labels, a.Labels)
 	ag, err := c.ImportAgent(ictx, paseo.ImportAgent{WorkspaceID: workspace, Cwd: runner.BotWorkDir, Provider: a.Provider, SessionID: s.Resume.SessionID, Labels: labels})
+	clock.lap(&times.SessionImportMs)
 	if err != nil {
 		return skip(skipImport, err)
 	}
@@ -203,6 +206,7 @@ func (w *Watcher) resumeBotSession(ctx context.Context, c *paseo.Client, cmd Com
 		return leave(skipWrongSession, fmt.Errorf("the agent has session %.60q", got))
 	}
 	old, err := c.Timeline(ictx, ag.ID, nil)
+	clock.lap(&times.HistoryMs)
 	if err != nil {
 		return leave(skipImport, err)
 	}
@@ -219,10 +223,14 @@ func (w *Watcher) resumeBotSession(ctx context.Context, c *paseo.Client, cmd Com
 	if mode := cmp.Or(a.Mode, paseo.UnattendedMode(a.Provider)); err == nil && mode != "" {
 		err = c.SetAgentMode(ictx, ag.ID, mode)
 	}
+	clock.lap(&times.SettingsMs)
 	if err != nil {
 		return leave(skipSettings, err)
 	}
-	if err := c.SendMessage(ctx, ag.ID, a.TurnPrompt, cmd.ID, paseo.Steer); err != nil {
+	times.HandoffUnixMs = clock.last.UnixMilli()
+	err = c.SendMessage(ctx, ag.ID, a.TurnPrompt, cmd.ID, paseo.Steer)
+	clock.lap(&clock.times.SendMs)
+	if err != nil {
 		if paseo.NotSent(err) || paseo.Refused(err) {
 			return leave(skipSend, err)
 		}

@@ -320,7 +320,7 @@ func TestAContainerTurnsUnsavedFilesReachItsNextContainer(t *testing.T) {
 	got := unsavedOf(t, res)
 	f.dir = t.TempDir() // the next turn's container
 	f.paseoErr = errors.New("no daemon")
-	if _, _, err := w.startInBotContainer(t.Context(), Command{ID: "s"}, BotTurnStartArgs{BotID: testBotID, TurnID: testLaneTurn, Container: &BotContainerSpec{}}, f, f); err == nil {
+	if _, _, err := w.startInBotContainer(t.Context(), Command{ID: "s"}, BotTurnStartArgs{BotID: testBotID, TurnID: testLaneTurn, Container: &BotContainerSpec{}}, f, f, newBotStartClock()); err == nil {
 		t.Fatal("the fake container has no daemon, and yet the turn started")
 	}
 	for p, want := range map[string]string{"MEMORY.md": big, logo: "\x89PNG\x00"} {

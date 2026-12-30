@@ -1083,12 +1083,13 @@ turn settling asks for the next as soon as it is due:
   seconds, and keeps which Antigravity agents hold the current login in
   `~/.local/state/intelligence-host/fresh-agents.json` (`internal/hostclient/freshagents.go`), so that
   an update makes no warm agent `stale`. A host
-  client from before it, and a container turn, report none:
+  client from before it reports none. For container starts see V2 container turns below.
 
   ```sql
   SELECT result->'botStart'->>'reloadReason' AS reason, count(*),
     percentile_cont(0.9) WITHIN GROUP (ORDER BY (result->'botStart'->>'totalMs')::int) AS p90_ms
-  FROM commands WHERE kind = 'bot_turn_start' AND result ? 'botStart' GROUP BY 1;
+  FROM commands WHERE kind = 'bot_turn_start' AND result ? 'botStart'
+    AND NOT (result->'botStart' ? 'container') GROUP BY 1;
   ```
 - **The prompt** (`internal/bot/prompt.go`) gives the bot's identity (name, slug, role, bot and
   turn ids), `SOUL.md`, `AGENTS.md` and `USER.md` (4,000 characters each) and `MEMORY.md`
@@ -1469,6 +1470,51 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   the turn's agent there in the container's own Paseo daemon, with `INTELLIGENCE_BOT_ID`,
   `INTELLIGENCE_BOT_TURN_ID` and `INTELLIGENCE_BOT_DIR=/work/bot`. No host login, env or other
   bot's files go in.
+- **Timing a container turn.** Join `bot_turns.start_command_id` to `commands.id` for the host's
+  `result.botStart`, including failed starts. Its `container` object times preparation through
+  network and credential setup (`prepareMs`), Docker create and start together (`runMs`),
+  then the wait for the runner, checkout if any, Paseo connection and ready report (`daemonMs`).
+  The host then writes files, gets the connection and creates the workspace (`filesMs`,
+  `connectMs`, `workspaceMs` on `botStart`). On resume, `container` adds `sessionWriteMs`
+  (including dropping the saved copy), `sessionImportMs`, `historyMs` (checking the imported
+  timeline) and `settingsMs`. The host times the send with `sendMs` or a fresh agent with
+  `createMs`. A zero can mean skipped or less than one millisecond.
+
+  The command can finish before the first model request. Use gateway and message timestamps
+  for the rest. This query shows recent warm chats in milliseconds, with no message text.
+  `handoffUnixMs` marks the host asking Paseo to send, which can overlap provider startup.
+  The host, gateway and server clocks must agree for cross-machine differences. A missing
+  generation or final reply leaves its time null. For tool turns the request span includes
+  the tools between generations, and a bot can post a reply before its last request ends.
+
+  ```sql
+  WITH starts AS (
+    SELECT t.id, t.created_at, c.sent_at, c.result->'botStart' AS steps,
+           c.result#>'{botStart,container}' AS timing
+    FROM bot_turns t JOIN commands c ON c.id = t.start_command_id
+    WHERE t.runtime = 'container' AND t.kind = 'message' AND t.reused_agent
+      AND c.result#>'{botStart,container}' IS NOT NULL
+    ORDER BY t.created_at DESC LIMIT 50
+  )
+  SELECT s.id, s.steps,
+    round(extract(epoch FROM s.sent_at - s.created_at) * 1000) AS queue_ms,
+    (s.timing->>'startedUnixMs')::bigint - round(extract(epoch FROM s.sent_at) * 1000) AS dispatch_ms,
+    (s.timing->>'runEndedUnixMs')::bigint - round(extract(epoch FROM s.created_at) * 1000) AS queued_to_started_ms,
+    round(extract(epoch FROM g.first_at) * 1000) - (s.timing->>'handoffUnixMs')::bigint AS handoff_to_request_ms,
+    round(extract(epoch FROM g.done_at - g.first_at) * 1000) AS request_span_ms,
+    round(extract(epoch FROM a.posted_at - g.done_at) * 1000) AS done_to_reply_ms
+  FROM starts s
+  CROSS JOIN LATERAL (
+    SELECT min(started_at) AS first_at, max(started_at + duration_ms * interval '1 ms') AS done_at
+    FROM gateway_requests WHERE bot_turn_id = s.id
+      AND path IN ('/v1/messages', '/v1internal:streamGenerateContent', '/backend-api/codex/responses')
+  ) g
+  CROSS JOIN LATERAL (
+    SELECT max(created_at) AS posted_at FROM bot_messages
+    WHERE turn_id = s.id AND role = 'bot' AND NOT ack
+  ) a
+  ORDER BY s.created_at DESC;
+  ```
 - **Its credential.** The host mints the container's `irt_` with `POST
   /api/v2/bot-turns/{id}/credentials` (`run_credentials.bot_turn_id`, not a run: exactly one of
   `run_id` and `bot_turn_id`), which binds the turn to that container (`bot_turns.container_id`,

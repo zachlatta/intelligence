@@ -102,7 +102,11 @@ func (w *Watcher) botContainers() (RunContainers, BotContainers, error) {
 
 // startBotContainerTurn starts the turn's container, writes the bot's files into its /work/bot
 // and starts the turn's agent there; a watcher then reports the agent's answer.
-func (w *Watcher) startBotContainerTurn(ctx context.Context, cmd Command, a BotTurnStartArgs) (CommandResult, error) {
+func (w *Watcher) startBotContainerTurn(ctx context.Context, cmd Command, a BotTurnStartArgs) (res CommandResult, err error) {
+	clock := newBotStartClock()
+	times := &BotContainerTimes{StartedUnixMs: clock.start.UnixMilli()}
+	clock.times.Container = times
+	defer func() { res.BotStart = clock.done() }()
 	rc, bc, err := w.botContainers()
 	if err != nil {
 		return CommandResult{}, err
@@ -111,10 +115,19 @@ func (w *Watcher) startBotContainerTurn(ctx context.Context, cmd Command, a BotT
 	spec := runner.CreateSpec{RunID: a.TurnID, Generation: s.Generation, BotID: a.BotID, Image: s.Image, Repo: s.Repo, Branch: "bot-" + a.TurnID[:8],
 		CPUs: s.CPUs, MemoryMB: s.MemoryMB, Providers: s.Providers, Routes: s.Routes, NoRestore: true,
 		TTL: time.Duration(s.TTLSeconds) * time.Second, ClaudeModels: PaseoModels(s.ClaudeModels)}
-	if _, err := rc.Create(ctx, spec); err != nil {
+	created, err := rc.Create(ctx, spec)
+	if !created.RunBegan.IsZero() {
+		clock.lapAt(&times.PrepareMs, created.RunBegan)
+		clock.lapAt(&times.RunMs, created.RunEnded)
+		times.RunEndedUnixMs = created.RunEnded.UnixMilli()
+	} else if err != nil {
+		clock.lap(&times.PrepareMs)
+	}
+	clock.lap(&times.DaemonMs)
+	if err != nil {
 		return CommandResult{}, fmt.Errorf("the bot turn's container: %w", err)
 	}
-	res, session, err := w.startInBotContainer(ctx, cmd, a, rc, bc)
+	res, session, err := w.startInBotContainer(ctx, cmd, a, rc, bc, clock)
 	if err != nil {
 		// No agent: the container goes now rather than at the turn's settling.
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
@@ -129,7 +142,7 @@ func (w *Watcher) startBotContainerTurn(ctx context.Context, cmd Command, a BotT
 	return res, nil
 }
 
-func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTurnStartArgs, rc RunContainers, bc BotContainers) (CommandResult, *botSessionWatch, error) {
+func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTurnStartArgs, rc RunContainers, bc BotContainers, clock *botStartClock) (CommandResult, *botSessionWatch, error) {
 	dir, err := bc.BotDir(a.TurnID)
 	if err != nil {
 		return CommandResult{}, nil, err
@@ -150,12 +163,15 @@ func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTur
 	if err := writeBotFile(dir, botTurnFile, a.TurnID+"\n"); err != nil {
 		return CommandResult{}, nil, err
 	}
+	clock.lap(&clock.times.FilesMs)
 	c, err := rc.Paseo(ctx, a.TurnID)
+	clock.lap(&clock.times.ConnectMs)
 	if err != nil {
 		return CommandResult{}, nil, fmt.Errorf("the bot turn's Paseo daemon: %w", err)
 	}
 	key := cmp.Or(cmd.IdempotencyKey, cmd.ID)
 	ws, err := c.CreateWorkspace(ctx, paseo.CreateWorkspace{Cwd: runner.BotWorkDir, Title: a.Title, IdempotencyKey: key + ":workspace"})
+	clock.lap(&clock.times.WorkspaceMs)
 	if err != nil {
 		return CommandResult{}, nil, fmt.Errorf("bot workspace: %w", err)
 	}
@@ -173,9 +189,11 @@ func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTur
 		}
 		return res, nil
 	}
-	res, from, why, err := w.resumeBotSession(ctx, c, cmd, a, ws.ID)
+	res, from, why, err := w.resumeBotSession(ctx, c, cmd, a, ws.ID, clock)
 	if err == nil && !res.Reused {
+		clock.times.Container.HandoffUnixMs = time.Now().UnixMilli()
 		res, err = create(ctx, c)
+		clock.lap(&clock.times.CreateMs)
 		res.ReuseSkipReason = why
 	}
 	if a.Container.Session == nil {

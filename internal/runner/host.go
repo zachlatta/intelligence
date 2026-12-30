@@ -142,12 +142,15 @@ func (s CreateSpec) owner() string {
 // CreateResult names the container and where its checkout starts: Restored is set when that
 // is a checkpoint rather than the base branch.
 type CreateResult struct {
-	Container  string `json:"container"`
-	Generation int    `json:"generation"`
-	Head       string `json:"head"`
-	Restored   string `json:"restored,omitempty"`
-	Branch     string `json:"branch"`
-	Base       string `json:"base"`
+	// Host-local boundaries of Engine.Run, absent when rejoining a start.
+	RunBegan   time.Time `json:"-"`
+	RunEnded   time.Time `json:"-"`
+	Container  string    `json:"container"`
+	Generation int       `json:"generation"`
+	Head       string    `json:"head"`
+	Restored   string    `json:"restored,omitempty"`
+	Branch     string    `json:"branch"`
+	Base       string    `json:"base"`
 }
 
 // CheckpointResult has no CheckpointID when the checkout had nothing past its base to keep.
@@ -768,14 +771,21 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if err := m.recordStart(r); err != nil {
 		return fail(fmt.Errorf("recording the start: %w", err))
 	}
-	if err := m.cfg.Engine.Run(ctx, cs); err != nil {
-		return fail(err)
+	began := time.Now()
+	err = m.cfg.Engine.Run(ctx, cs)
+	ended := time.Now()
+	if err != nil {
+		result, err := fail(err)
+		result.RunBegan, result.RunEnded = began, ended
+		return result, err
 	}
 	m.mu.Lock()
 	m.runs[spec.RunID] = r
 	m.mu.Unlock()
 	release()
-	return m.finishStart(ctx, r)
+	result, err := m.finishStart(ctx, r)
+	result.RunBegan, result.RunEnded = began, ended
+	return result, err
 }
 
 // finishStart waits for r's container, which runs and is in m.runs, and completes its start. The caller does

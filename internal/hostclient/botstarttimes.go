@@ -16,7 +16,7 @@ const defaultSlowBotStart = 5 * time.Second
 const ReloadError = "error"
 
 // BotStartTimes is how long each step of a bot_turn_start took, in milliseconds, and what made it
-// slow. It holds no text of the turn. Container turns have none.
+// slow. It holds no text of the turn.
 type BotStartTimes struct {
 	FilesMs     int64 `json:"filesMs"`     // the bot's files written
 	ConnectMs   int64 `json:"connectMs"`   // waiting for the connection to the Paseo daemon
@@ -31,8 +31,25 @@ type BotStartTimes struct {
 	ReloadReason string `json:"reloadReason"`
 	// IdleMs is how long the warm agent had been idle when the start began, counted from IdleFrom.
 	// Absent for a new agent, one still in a turn and one whose last turn is not known.
-	IdleMs   *int64 `json:"idleMs,omitempty"`
-	IdleFrom string `json:"idleFrom,omitempty"`
+	IdleMs    *int64             `json:"idleMs,omitempty"`
+	IdleFrom  string             `json:"idleFrom,omitempty"`
+	Container *BotContainerTimes `json:"container,omitempty"`
+}
+
+// BotContainerTimes splits the steps specific to container turns. The wall times
+// line up with the server's dispatch and gateway records. Durations use the host's
+// monotonic clock. Handoff is when we ask Paseo to send or create, before its reply.
+type BotContainerTimes struct {
+	StartedUnixMs   int64 `json:"startedUnixMs"`
+	RunEndedUnixMs  int64 `json:"runEndedUnixMs,omitempty"`
+	HandoffUnixMs   int64 `json:"handoffUnixMs,omitempty"`
+	PrepareMs       int64 `json:"prepareMs"`
+	RunMs           int64 `json:"runMs"`
+	DaemonMs        int64 `json:"daemonMs"`
+	SessionWriteMs  int64 `json:"sessionWriteMs"`
+	SessionImportMs int64 `json:"sessionImportMs"`
+	HistoryMs       int64 `json:"historyMs"`
+	SettingsMs      int64 `json:"settingsMs"`
 }
 
 // botStartClock times a start's steps: each lap is the time since the one before it.
@@ -47,7 +64,10 @@ func newBotStartClock() *botStartClock {
 }
 
 func (c *botStartClock) lap(step *int64) {
-	now := time.Now()
+	c.lapAt(step, time.Now())
+}
+
+func (c *botStartClock) lapAt(step *int64, now time.Time) {
 	*step += now.Sub(c.last).Milliseconds()
 	c.last = now
 }

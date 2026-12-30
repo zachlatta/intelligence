@@ -147,6 +147,63 @@ func TestAContainerTurnGoesOnWithItsLanesSession(t *testing.T) {
 	}
 }
 
+type timedContainerStart struct{ *sessionContainers }
+
+func (c timedContainerStart) Create(ctx context.Context, s runner.CreateSpec) (runner.CreateResult, error) {
+	out, err := c.sessionContainers.Create(ctx, s)
+	time.Sleep(10 * time.Millisecond)
+	out.RunBegan = time.Now()
+	time.Sleep(15 * time.Millisecond)
+	out.RunEnded = time.Now()
+	time.Sleep(20 * time.Millisecond)
+	return out, err
+}
+
+func TestContainerStartTimings(t *testing.T) {
+	t.Parallel()
+	f, w := newSessionContainers(t)
+	w.RunContainers = timedContainerStart{f}
+	for _, step := range []string{"import_agent_request", "fetch_agent_timeline_request", "set_agent_mode_request", "send_agent_message_request"} {
+		f.d.Delay(step, 15*time.Millisecond)
+	}
+	before := time.Now().UnixMilli()
+	res, err := execute(t, w, BotTurnStartKind, resumeArgs(t, nil))
+	if err != nil || !res.Reused {
+		t.Fatalf("resume: %v, reused %v", err, res.Reused)
+	}
+	if res.BotStart == nil {
+		t.Fatal("missing botStart on a resumed container turn")
+	}
+	b, err := json.Marshal(res.BotStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var times struct {
+		Container       map[string]int64
+		SendMs, TotalMs int64
+	}
+	if err := json.Unmarshal(b, &times); err != nil {
+		t.Fatal(err)
+	}
+	c := times.Container
+	if c["prepareMs"] < 10 || c["runMs"] < 15 || c["daemonMs"] < 20 || c["runEndedUnixMs"] < before+25 ||
+		c["handoffUnixMs"] < c["runEndedUnixMs"]+65 {
+		t.Fatalf("missing engine boundaries: %s", b)
+	}
+	if _, ok := c["sessionWriteMs"]; !ok || c["sessionImportMs"] < 15 || c["historyMs"] < 15 || c["settingsMs"] < 15 ||
+		times.SendMs < 15 || times.TotalMs < 60 || c["startedUnixMs"] < before || c["handoffUnixMs"] < before+45 || c["handoffUnixMs"] > time.Now().UnixMilli() {
+		t.Fatalf("incomplete timings: %s", b)
+	}
+	for _, private := range []string{"New turn.", "Turn one.", testSession, testTurnID, testBotID} {
+		if strings.Contains(string(b), private) {
+			t.Fatalf("turn data in botStart: %s", b)
+		}
+	}
+	f.d.Write(res.AgentID, paseotest.Message("assistant_message", "Done."))
+	f.d.MoveAgent(res.AgentID, "idle")
+	f.finish(t)
+}
+
 func (f *sessionContainers) setUsage(agent string, tokens, window any) {
 	for _, a := range f.d.Agents() {
 		if a["id"] == agent {
