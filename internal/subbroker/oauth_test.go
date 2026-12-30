@@ -92,7 +92,7 @@ func TestBrowserEnrollClaude(t *testing.T) {
 	if _, err := FinishEnroll(t.Context(), nil, box, e, 7, start.Ticket, "the-code#wrong-state", now); err == nil {
 		t.Fatal("a code for another sign-in was taken")
 	}
-	if _, err := FinishEnroll(t.Context(), nil, box, e, 7, start.Ticket, "the-code#"+state, now.Add(time.Hour)); err == nil {
+	if _, err := FinishEnroll(t.Context(), nil, box, e, 7, start.Ticket, "the-code#"+state, now.Add(time.Hour)); err == nil || !strings.Contains(err.Error(), "15 minutes") {
 		t.Fatal("a stale ticket was taken")
 	}
 	got, err := FinishEnroll(t.Context(), nil, box, e, 7, start.Ticket, " the-code#"+state+"\n", now)
@@ -116,7 +116,7 @@ func TestBrowserEnrollClaude(t *testing.T) {
 func TestBrowserEnrollRefusesAnotherAccount(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
-	fake := newFakeAuthServer(t, map[string]any{"access_token": "a", "refresh_token": "r", "expires_in": 60,
+	fake := newFakeAuthServer(t, map[string]any{"access_token": "dummy-access", "refresh_token": "dummy-refresh", "expires_in": 60,
 		"account": map[string]any{"email_address": "other@example.com"}})
 	e := Endpoints{ClaudeTokenURL: fake.srv.URL, ClaudeClientID: "c"}
 	box := newBox(t)
@@ -218,5 +218,42 @@ func TestBrowserEnrollClaudeReadsTheProfile(t *testing.T) {
 	}
 	if DefaultEndpoints(func(string) string { return "" }).ClaudeProfileURL != "https://api.anthropic.com/api/oauth/profile" {
 		t.Fatal("default profile endpoint")
+	}
+}
+
+func TestBrowserEnrollErrorsDoNotEchoInput(t *testing.T) {
+	t.Parallel()
+	box := newBox(t)
+	now := time.Now()
+	for _, tc := range []struct {
+		response string
+		status   int
+		want     string
+	}{
+		{`{"error":"invalid_grant"}`, 400, "invalid_grant"},
+		{`{"error":"privateinput"}`, 400, "refused the code"},
+		{`{"error":"invalid_privateinput"}`, 400, "refused the code"},
+		{`{"error":"privatedata","refresh_token":"privatedata"}`, 400, "refused the code"},
+		{`{"account":{"email_address":"privateinput@example.com"},"access_token":"dummy","refresh_token":"dummy"}`, 200, "different account"},
+		{`{"account":{"email_address":"privateinput"},"access_token":"dummy","refresh_token":"dummy"}`, 200, "different account"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			_, _ = io.WriteString(w, tc.response)
+		}))
+		t.Cleanup(srv.Close)
+		e := Endpoints{ClaudeTokenURL: srv.URL, ClaudeClientID: "test"}
+		start, err := StartEnroll(box, e, 1, Claude, "user@example.com", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := url.Parse(start.AuthorizeURL)
+		if err != nil {
+			t.Fatal("bad authorization URL")
+		}
+		_, err = FinishEnroll(t.Context(), nil, box, e, 1, start.Ticket, "privateinput#"+u.Query().Get("state"), now)
+		if err == nil || strings.Contains(err.Error(), "private") || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("want safe response with %q", tc.want)
+		}
 	}
 }

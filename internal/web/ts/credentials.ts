@@ -33,7 +33,7 @@ function say(text: string, warn?: boolean): void {
   progress.className = warn ? "progress warn" : "progress meta";
 }
 
-async function api(method: string, path: string, body?: unknown): Promise<Record<string, unknown>> {
+async function api(method: string, path: string, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
   const res = await fetch(path, {
     method,
     cache: "no-store",
@@ -45,10 +45,19 @@ async function api(method: string, path: string, body?: unknown): Promise<Record
     location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
     return new Promise(() => {});
   }
-  // A failed exchange must never reflect pasted input in the page.
-  if (path.endsWith("/file") || path.endsWith("/finish")) {
-    if (!res.ok) throw new Error("Sign-in failed. Check the account and try a fresh sign-in.");
-    return {};
+  // Only the broker's enrollment handler can supply a reason. Never show
+  // raw HTTP errors, proxy pages or an echo of the submitted value.
+  if (path === "/api/broker/enroll/file" || path === "/api/broker/enroll/finish") {
+    if (res.ok) return {};
+    if (res.headers.get("X-Enrollment-Error") === "1") {
+      const reply = await res.json().catch(() => null);
+      const reason = reply?.message;
+      const pasted = String(body?.file ?? body?.code ?? "").trim();
+      if (typeof reason === "string" && reason.trim() && !(pasted && reason.includes(pasted))) {
+        throw new Error("Sign-in failed. " + reason);
+      }
+    }
+    throw new Error("Sign-in failed. No details were available.");
   }
   const text = await res.text();
   let parsed: Record<string, unknown> = {};

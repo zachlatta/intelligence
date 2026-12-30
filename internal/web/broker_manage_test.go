@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/subbroker"
 )
 
 // The Plans page's writes, signed in: enroll a login from a pasted credential file, refresh
@@ -264,5 +266,64 @@ func TestCredentialsPageBrowser(t *testing.T) {
 	fmt.Println(string(got))
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPlansEnrollmentErrors(t *testing.T) {
+	t.Parallel()
+	// Empty endpoints make a valid exchange fail locally without a provider.
+	now := time.Now()
+	h := &app{cfg: Config{Now: func() time.Time { return now }}, broker: &subbroker.Broker{Box: testSecretBox(t)}}
+	off := &app{cfg: h.cfg, broker: &subbroker.Broker{}}
+	v := viewer{}
+	start := call(t, h.startBrokerEnroll(v), "POST", "/api/broker/enroll/start", `{"provider":"claude","login":"user@example.com"}`, sameOriginFetch)
+	var grant struct{ Ticket, AuthorizeURL string }
+	if start.Code != 200 || json.Unmarshal(start.Body.Bytes(), &grant) != nil {
+		t.Fatal("start failed")
+	}
+	u, err := url.Parse(grant.AuthorizeURL)
+	if err != nil {
+		t.Fatal("invalid authorization URL")
+	}
+	finish := func(state string) string {
+		b, _ := json.Marshal(map[string]string{"ticket": grant.Ticket, "code": "private-input#" + state})
+		return string(b)
+	}
+	file := func(provider, contents string) string {
+		b, _ := json.Marshal(map[string]string{"login": "user@example.com", "provider": provider, "file": contents})
+		return string(b)
+	}
+	for _, tc := range []struct {
+		handler    http.Handler
+		path, body string
+		status     int
+		want       string
+	}{
+		{h.enrollBrokerFile(v), "file", file("codex", "{}"), 400, "an API-key login is not a subscription"},
+		{h.enrollBrokerFile(v), "file", file("private-input", "private-input"), 400, "claude, codex or antigravity"},
+		{h.enrollBrokerFile(v), "file", file("claude", "private-input"), 400, "credential file is not JSON"},
+		{h.enrollBrokerFile(v), "file", file("antigravity", `{"id_token_email":"other@example.com","access_token":"private-input","refresh_token":"dummy"}`), 400, "other@example.com, not user@example.com"},
+		{h.enrollBrokerFile(v), "file", file("antigravity", `{"id_token_email":"private-input","access_token":"private-input","refresh_token":"dummy"}`), 400, "different account"},
+		{h.finishBrokerEnroll(v), "finish", finish("wrong"), 400, "code is from another sign-in"},
+		{h.finishBrokerEnroll(v), "finish", finish(u.Query().Get("state")), 500, "unreachable"},
+		{off.finishBrokerEnroll(v), "finish", finish("wrong"), 503, "subscription broker needs"},
+		{off.enrollBrokerFile(v), "file", file("codex", "{}"), 503, "subscription broker needs"},
+	} {
+		r := call(t, tc.handler, "POST", "/api/broker/enroll/"+tc.path, tc.body, sameOriginFetch)
+		var body struct{ Message string }
+		if r.Code != tc.status || r.Header().Get("X-Enrollment-Error") != "1" || json.Unmarshal(r.Body.Bytes(), &body) != nil || !strings.Contains(body.Message, tc.want) || strings.Contains(r.Body.String(), "private-input") {
+			t.Errorf("%s: want safe %d with %q, got %d", tc.path, tc.status, tc.want, r.Code)
+		}
+	}
+	now = now.Add(16 * time.Minute)
+	r := call(t, h.finishBrokerEnroll(v), "POST", "/api/broker/enroll/finish", finish("wrong"), sameOriginFetch)
+	if r.Code != 400 || r.Header().Get("X-Enrollment-Error") != "1" || !strings.Contains(r.Body.String(), "15 minutes") {
+		t.Error("missing ticket expiry explanation")
+	}
+	for _, handler := range []http.Handler{h.finishBrokerEnroll(v), h.enrollBrokerFile(v)} {
+		r := call(t, handler, "POST", "/", "{", sameOriginFetch)
+		if r.Code != 400 || r.Header().Get("X-Enrollment-Error") != "" {
+			t.Error("a decoder error was marked safe to display")
+		}
 	}
 }

@@ -27,7 +27,13 @@ def check(browser, width, scheme):
     page.goto(base + "/usage?days=7")
     expect(page.locator(".segmented .on")).to_have_text("7d")
     expect(page.locator("#login-history")).to_contain_text("Test task")
-    card = page.locator(".plan-card")
+    card = page.locator('.plan-card[data-account="user@example.com"]')
+    local = page.locator('.plan-card[data-account="host-only@example.com"]')
+    for item in ["login broken", "No matching saved login", "How to fix the login on host-1"]:
+        expect(local).to_contain_text(item)
+    expect(local.locator(".repairs details")).to_have_count(1)
+    expect(card.locator(".repairs details")).to_have_count(1)
+    expect(local.locator(".repairs")).not_to_contain_text("user@example.com")
     for item in ["login broken", "82% left", "Provider unavailable", "How to fix"]:
         expect(card).to_contain_text(item)
     page.locator('[data-act=reenroll]').click()
@@ -87,6 +93,14 @@ def check(browser, width, scheme):
         assert requests[-1] == "/api/broker/enroll/finish"
         assert "private input" not in page.content() + page.url + page.evaluate(
             "JSON.stringify([localStorage, sessionStorage, history.state])")
+        reason = "the sign-in took longer than 15 minutes: start again"
+        page.route("**/api/broker/enroll/finish", lambda r: r.fulfill(
+            status=400, headers={"X-Enrollment-Error": "1"}, json={"message": reason}))
+        code.fill("private input")
+        box.locator("[data-act=finish]").click()
+        expect(page.locator("#progress")).to_contain_text(reason)
+        expect(code).to_have_value("")
+        assert "private input" not in page.content() + page.url
         page.route("**/api/broker/enroll/finish", lambda r: r.fulfill(status=201, json={}))
         code.fill("new input")
         with page.expect_event("load"):
@@ -94,11 +108,18 @@ def check(browser, width, scheme):
         expect(page).to_have_url(base + "/usage?days=7")
         expect(box).to_be_hidden()
         expect(code).to_have_value("")
-        page.locator(".login-alert.broken").get_by_role("button", name="Dismiss").click()
+        for _ in range(2):
+            page.locator(".login-alert.broken").first.get_by_role("button", name="Dismiss").click()
         page.reload()
         expect(card).to_contain_text("How to fix")
+        expect(local).to_contain_text("How to fix")
         expect(page.locator(".login-alert.broken")).to_have_count(0)
     if width == 390 and scheme == "dark":
+        with page.expect_event("load"):
+            page.locator(".login-alert.broken").filter(has_not_text="user@example.com").get_by_role("button", name="Mark fixed").click()
+        expect(local).not_to_contain_text("login broken")
+        expect(local.locator(".repairs details")).to_have_count(0)
+        expect(card).to_contain_text("How to fix")
         with page.expect_event("load"):
             page.get_by_role("button", name="Mark fixed").click()
         expect(card).not_to_contain_text("login broken")

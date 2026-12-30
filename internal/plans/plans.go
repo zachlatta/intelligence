@@ -95,6 +95,7 @@ type PlanHost struct {
 	ObservedAt      time.Time `json:"observedAt,omitzero"`
 	ReceivedAt      time.Time `json:"receivedAt,omitzero"`
 	LoginExpiresAt  time.Time `json:"loginExpiresAt,omitzero"`
+	IncidentID      string    `json:"-"` // match the host badge to login_alerts on Plans
 	IncidentReason  string    `json:"incidentReason,omitempty"`
 	IncidentMessage string    `json:"incidentMessage,omitempty"`
 }
@@ -197,7 +198,7 @@ func List(ctx context.Context, q Querier) (View, error) {
 
 	// Derive per-host auth, ActiveOn, Error, and Note from the single plan_host_auth view.
 	rows, err = q.Query(ctx, `SELECT provider, account, host, host_online, active, switchable, coalesce(slot, 0), auth_source,
-		ok, stale, status, error, note, observed_at, received_at, login_expires_at, incident_reason, incident_message
+		ok, stale, status, error, note, observed_at, received_at, login_expires_at, incident_reason, incident_message, coalesce(incident_id::text, '')
 		FROM plan_host_auth
 		WHERE NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = plan_host_auth.provider AND NOT ps.enabled)
 		ORDER BY provider, account, active DESC, host`)
@@ -215,7 +216,7 @@ func List(ctx context.Context, q Querier) (View, error) {
 		var okFlag, staleFlag bool
 		var obs, exp *time.Time
 		if err := rows.Scan(&prov, &acct, &h.Host, &h.Online, &h.Active, &h.Switchable, &h.Slot, &h.AuthSource,
-			&okFlag, &staleFlag, &h.Status, &h.Error, &h.Note, &obs, &h.ReceivedAt, &exp, &h.IncidentReason, &h.IncidentMessage); err != nil {
+			&okFlag, &staleFlag, &h.Status, &h.Error, &h.Note, &obs, &h.ReceivedAt, &exp, &h.IncidentReason, &h.IncidentMessage, &h.IncidentID); err != nil {
 			rows.Close()
 			return v, err
 		}

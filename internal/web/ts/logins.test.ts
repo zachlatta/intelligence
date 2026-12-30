@@ -201,7 +201,7 @@ describe("logins.ts", () => {
     shown: () => string[];
     press: (note: number, button: string) => Promise<void>;
     posts: unknown[];
-  }) => Promise<void>): Promise<void> {
+  }) => Promise<void>, cards = ""): Promise<void> {
     const dom = installDom({ url: "https://intelligence.test/" });
     try {
       Object.defineProperty(dom.document, "readyState", { configurable: true, value: "complete" });
@@ -226,7 +226,7 @@ describe("logins.ts", () => {
         load: async (rows) => {
           alerts = rows;
           document.title = "Hosts · Intelligence";
-          document.body.innerHTML = `<header class="topbar"></header>`;
+          document.body.innerHTML = `<header class="topbar"></header>${cards}`;
           loadTSModule("logins.ts");
           await tick(5);
           return shown();
@@ -245,6 +245,31 @@ describe("logins.ts", () => {
   const change = (row: unknown[], at: Record<number, unknown>): unknown[] => row.map((v, i) => (i in at ? at[i] : v));
   const ID = 1, HOST = 2, LOGIN = 4, SINCE = 12, EXPIRES = 13, INTERRUPTED = 14;
   const ada = "ada@example.com", grace = "grace@example.com";
+
+  test("Plans matches an unnamed incident only by ID, independently of banner dismissal", async () => {
+    const card = (login: string, id = "") => `<section class="plan-card" data-provider="claude" data-account="${login}">
+      <span class="badge"${id ? ` data-incident-id="${id}"` : ""}></span><div class="repairs"></div></section>`;
+    const repairs = (login: string) => document.querySelector(`[data-account="${login}"] .repairs`)?.textContent;
+    const local = "host-only@example.com";
+    const alerts = [change(unknown, { [ID]: "9007199254740993" }), broken, expiring];
+    await browser(async (b) => {
+      await b.load(alerts);
+      expect(repairs(local)).toContain("How to fix the login on host-2");
+      expect(repairs(local)).toContain("First step");
+      expect(repairs("other@example.com")).toBe("");
+      expect(repairs("standby@example.com")).toBe("");
+      expect(repairs(ada)).toContain(cmd);
+      expect(repairs(ada)).not.toContain("host-2");
+      expect(repairs(grace)).toContain("How to fix the login on host-1");
+      await b.press(0, "Dismiss");
+      expect(await b.load(alerts)).toEqual([ada, grace]);
+      expect(repairs(local)).toContain("First step");
+      await b.load([broken]);
+      expect(repairs(local)).toBe("");
+      expect(repairs(ada)).toContain(cmd);
+    }, card(local, "9007199254740993") + card("other@example.com", "9007199254740992") +
+      card("standby@example.com") + card(ada, "7") + card(grace));
+  });
 
   test("Dismiss hides that alert at once and on later pages, and nothing else", async () => {
     await browser(async (b) => {

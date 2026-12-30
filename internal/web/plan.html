@@ -6,7 +6,7 @@
   <span class="meta grow">{{if and .ActiveOn (not .Hosts)}}active on {{join .ActiveOn ", "}}{{end}}</span>
 </div>
 {{if .Hosts}}
-<div class="plan-hosts">{{range .Hosts}}<span class="badge {{hostAuthClass .}}" title="{{hostAuthTitle $.Now .}}">{{hostAuthLabel $.Now .}}</span>{{end}}</div>
+<div class="plan-hosts">{{range .Hosts}}<span class="badge {{hostAuthClass .}}" title="{{hostAuthTitle $.Now .}}"{{with .IncidentID}} data-incident-id="{{.}}"{{end}}>{{hostAuthLabel $.Now .}}</span>{{end}}</div>
 {{end}}
 {{$shownErr := false}}
 {{range .Hosts}}{{if and .Error (or (eq .Status "error") (eq .Status "broken"))}}<p class="plan-err">{{.Host}}: {{.Error}}</p>{{$shownErr = true}}{{end}}{{end}}

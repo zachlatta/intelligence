@@ -236,6 +236,17 @@ func brokerLoginAnswer(w http.ResponseWriter, l subbroker.Login, err error) {
 	writeJSON(w, l)
 }
 
+// Only mark broker-generated enrollment failures as safe for the page.
+// Decoder errors and other HTTP responses can contain submitted data.
+func enrollmentError(w http.ResponseWriter, err error) {
+	w.Header().Set("X-Enrollment-Error", "1")
+	if errors.Is(err, subbroker.ErrTokenEndpointUnreachable) {
+		workflowMessage(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	brokerError(w, err)
+}
+
 // enrollBrokerFile: POST /api/broker/enroll/file {"provider", "login", "file"}: seals a credential
 // file from a fresh, dedicated sign-in (pasted on the page) as a broker login. 201 with it.
 func (a *app) enrollBrokerFile(v viewer) http.HandlerFunc {
@@ -251,7 +262,7 @@ func (a *app) enrollBrokerFile(v viewer) http.HandlerFunc {
 		}
 		l, err := a.broker.Enroll(r.Context(), v.acct.ID, "web", req.Provider, req.Login, []byte(req.File))
 		if err != nil {
-			brokerError(w, err)
+			enrollmentError(w, err)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -296,12 +307,12 @@ func (a *app) finishBrokerEnroll(v viewer) http.HandlerFunc {
 		}
 		res, err := subbroker.FinishEnroll(r.Context(), a.broker.HTTP, a.broker.Box, a.broker.Endpoints, v.acct.ID, req.Ticket, req.Code, a.cfg.Now())
 		if err != nil {
-			brokerError(w, err)
+			enrollmentError(w, err)
 			return
 		}
 		l, err := a.broker.Enroll(r.Context(), v.acct.ID, "web", res.Provider, res.Login, res.File)
 		if err != nil {
-			brokerError(w, err)
+			enrollmentError(w, err)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

@@ -114,12 +114,16 @@ func (b *Broker) Enroll(ctx context.Context, account int64, host, provider, logi
 	if login == "" {
 		return Login{}, invalid(errors.New("name the login (its email)"))
 	}
+	// ParseFile includes the provider in its errors. Only pass known names.
+	if !slices.Contains(Providers, provider) {
+		return Login{}, invalid(errors.New("choose claude, codex or antigravity"))
+	}
 	c, err := ParseFile(provider, file)
 	if err != nil {
 		return Login{}, invalid(err)
 	}
 	if email := NormalizeLogin(c.Email); email != "" && email != login {
-		return Login{}, invalid(fmt.Errorf("that sign-in is %s, not %s: not enrolling it", email, login))
+		return Login{}, enrollmentMismatch(email, login, c.AccessToken, c.RefreshToken, c.IDToken)
 	}
 	// a login the server cannot refresh would fail at its first refresh, within the hour
 	if err := b.Endpoints.CanRefresh(provider); err != nil {

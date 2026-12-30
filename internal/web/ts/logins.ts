@@ -168,7 +168,7 @@ function unavailable(message: string): void {
 }
 
 async function alerts(): Promise<void> {
-  const rows = await sql(`SELECT kind, incident_id, host, provider, login, label, reason, message, fix, command, first_step, source,
+  const rows = await sql(`SELECT kind, incident_id::text, host, provider, login, label, reason, message, fix, command, first_step, source,
     since, expires_at, interrupted, waiting, recovered, stuck FROM login_alerts ORDER BY kind, since`);
   if (!rows) return unavailable("Login alerts unavailable.");
   const keys = ["kind", "incident_id", "host", "provider", "login", "label", "reason", "message", "fix", "command", "first_step",
@@ -177,8 +177,12 @@ async function alerts(): Promise<void> {
   // Dismissing a banner doesn't repair the login. Keep host-specific
   // instructions on its card, even after the banner has been hidden.
   for (const card of document.querySelectorAll<HTMLElement>(".plan-card")) {
+    // An incident without a login applies only where plan_host_auth
+    // attached it. Keep bigint IDs as text through SQL, JSON and the DOM.
+    const incidents = new Set(Array.from(card.querySelectorAll<HTMLElement>("[data-incident-id]"), (h) => h.dataset.incidentId));
     for (const a of all) {
-      if (a.source !== "broker" && a.login && a.login === card.dataset.account && a.provider === card.dataset.provider) {
+      if (a.source === "broker" || a.provider !== card.dataset.provider) continue;
+      if (a.login ? a.login === card.dataset.account : a.incident_id != null && incidents.has(String(a.incident_id))) {
         card.querySelector(".repairs")?.append(repair(a, "How to fix the login on " + a.host));
       }
     }

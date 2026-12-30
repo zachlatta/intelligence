@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"strings"
 	"time"
@@ -173,6 +174,32 @@ func pastedCode(pasted string) (code, state string) {
 	return strings.TrimSpace(code), strings.TrimSpace(state)
 }
 
+// ErrTokenEndpointUnreachable carries no request or response data.
+var ErrTokenEndpointUnreachable = errors.New("token endpoint unreachable")
+
+func containsEnrollmentSecret(text string, private ...string) bool {
+	text = strings.ToLower(text)
+	for _, value := range private {
+		if value != "" && strings.Contains(text, strings.ToLower(value)) {
+			return true
+		}
+	}
+	return false
+}
+
+// The account field may come from a pasted file or a provider response.
+// Only show plain email addresses when explaining a mismatch.
+func enrollmentMismatch(email, login string, private ...string) error {
+	const fallback = "this sign-in belongs to a different account"
+	for _, address := range []string{email, login} {
+		parsed, err := mail.ParseAddress(address)
+		if err != nil || parsed.Address != address || containsEnrollmentSecret(address, private...) {
+			return invalid(errors.New(fallback))
+		}
+	}
+	return invalid(fmt.Errorf("you signed in as %s, not %s: sign in as %s, or name %s", email, login, login, email))
+}
+
 // FinishEnroll exchanges the pasted code for the sign-in's grant and returns its credential file.
 // The ticket must be account's, unexpired, and its state the one the provider sent back.
 func FinishEnroll(ctx context.Context, client *http.Client, box *secretbox.Box, e Endpoints, account int64, ticket, pasted string, now time.Time) (EnrollResult, error) {
@@ -229,7 +256,7 @@ func FinishEnroll(ctx context.Context, client *http.Client, box *secretbox.Box, 
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return EnrollResult{}, fmt.Errorf("%s token endpoint unreachable", t.Provider)
+		return EnrollResult{}, fmt.Errorf("%s %w", t.Provider, ErrTokenEndpointUnreachable)
 	}
 	defer res.Body.Close()
 	rawRes, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
@@ -247,7 +274,12 @@ func FinishEnroll(ctx context.Context, client *http.Client, box *secretbox.Box, 
 	}
 	_ = json.Unmarshal(rawRes, &out)
 	if res.StatusCode != http.StatusOK {
-		return EnrollResult{}, invalid(fmt.Errorf("%s refused the code: %s %s (start again)", t.Provider, res.Status, errorCode(out.Error)))
+		reason := errorCode(out.Error)
+		if containsEnrollmentSecret(reason, code, state, out.AccessToken, out.RefreshToken, out.IDToken) {
+			reason = ""
+		}
+		status := strings.TrimSpace(fmt.Sprintf("%d %s %s", res.StatusCode, http.StatusText(res.StatusCode), reason))
+		return EnrollResult{}, invalid(fmt.Errorf("%s refused the code: %s (start again)", t.Provider, status))
 	}
 	if out.AccessToken == "" || out.RefreshToken == "" {
 		return EnrollResult{}, invalid(fmt.Errorf("%s gave no access and refresh token", t.Provider))
@@ -297,7 +329,7 @@ func FinishEnroll(ctx context.Context, client *http.Client, box *secretbox.Box, 
 		return EnrollResult{}, invalid(errors.New("the provider did not say whose sign-in this is: name the login and start again"))
 	}
 	if email != "" && email != login {
-		return EnrollResult{}, invalid(fmt.Errorf("you signed in as %s, not %s: sign in as %s, or name %s", email, login, login, email))
+		return EnrollResult{}, enrollmentMismatch(email, login, code, state, out.AccessToken, out.RefreshToken, out.IDToken)
 	}
 	b, err := json.MarshalIndent(file, "", "  ")
 	return EnrollResult{Provider: t.Provider, Login: login, File: b}, err

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -154,5 +155,33 @@ func TestPlansAmbiguousIDs(t *testing.T) {
 		if len(planCards(plans, logins, nil, nil, now, now)) != 2 {
 			t.Errorf("joined %q", id)
 		}
+	}
+}
+
+func TestPlansIncidentIDs(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	seedUsage(t, d)
+	var id int64
+	err := d.Owner.QueryRow(t.Context(), `INSERT INTO login_incidents(host,provider,login,reason,source,opened_at,last_seen_at)
+	VALUES ('host-1','claude','','login_expired','transcript',now(),now()) RETURNING id`).Scan(&id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := get(t, h, "/usage", nil).Body.String()
+	attr := fmt.Sprintf(`data-incident-id="%d"`, id)
+	_, active, _ := strings.Cut(page, `data-account="ada@example.com"`)
+	active, _, _ = strings.Cut(active, "</section>")
+	if !strings.Contains(active, "login broken") || !strings.Contains(active, attr) || strings.Count(page, attr) != 1 {
+		t.Error("only the active login should carry the unnamed incident")
+	}
+	api := get(t, h, "/api/usage", nil)
+	if api.Code != http.StatusOK || !strings.Contains(api.Body.String(), "ada@example.com") || strings.Contains(strings.ToLower(api.Body.String()), `"incidentid"`) {
+		t.Error("usage API should return the login without page incident IDs")
+	}
+	rec := call(t, h, http.MethodPost, fmt.Sprintf("/api/login-incidents/%d/resolve", id), `{"note":"fixed"}`, sameOriginFetch)
+	if rec.Code != 204 || strings.Contains(get(t, h, "/usage", nil).Body.String(), attr) {
+		t.Error("resolved incident still attached")
 	}
 }
