@@ -144,18 +144,28 @@ lint-tests:
 
 # The Go strictness wall: golangci-lint (.golangci.yml: errcheck, exhaustive, govet, ineffassign,
 # staticcheck, unused) and nilaway (nil dereferences, through go vet -vettool). Both are pinned in
-# tools/go.mod and built by `go tool` into Go's build cache, so no host needs them installed.
+# tools/go.mod. When a prebuilt binary on PATH matches tools/go.mod and the active Go toolchain
+# (scripts/lint-tool, e.g. baked into Dockerfile.runner), lint-go runs it directly; otherwise it
+# falls back to `go tool -modfile=tools/go.mod` into Go's build cache.
 # nilaway checks this module's non-test code only (-include-pkgs, -exclude-test-files): a nil
 # panic in a test fails that test.
 # Measured on a 24-core host: warm ~1.5s + ~0.7s; after an exported edit in internal/workflow ~14s
-# + ~4s; cold (empty GOCACHE and lint cache, tools built too) ~29s + ~8s. In a V2 container (4 CPUs, a
-# busy host) cold takes 8 to 11 minutes, and a new folder at the same commit 15s (LINT_GOFLAGS).
+# + ~4s; cold (empty GOCACHE and lint cache, tools built too) ~29s + ~8s.
 GO_TOOL := go tool -modfile=tools/go.mod
 NILAWAY_FLAGS = -include-pkgs=$(shell go list -m) -exclude-test-files
 
 lint-go: $(WEB_DIST)
-	$(LINT_GOFLAGS) $(GO_TOOL) golangci-lint run ./...
-	$(LINT_GOFLAGS) go vet -vettool="$$($(LINT_GOFLAGS) $(GO_TOOL) -n nilaway)" $(NILAWAY_FLAGS) ./... || $(VET_FAILED)
+	@golangci=$$([ -x scripts/lint-tool ] && scripts/lint-tool golangci-lint || true); \
+	if [ -n "$$golangci" ]; then \
+		$(LINT_GOFLAGS) "$$golangci" run ./...; \
+	else \
+		$(LINT_GOFLAGS) $(GO_TOOL) golangci-lint run ./...; \
+	fi
+	@nilaway=$$([ -x scripts/lint-tool ] && scripts/lint-tool nilaway || true); \
+	if [ -z "$$nilaway" ]; then \
+		nilaway=$$($(LINT_GOFLAGS) $(GO_TOOL) -n nilaway) || exit $$?; \
+	fi; \
+	$(LINT_GOFLAGS) go vet -vettool="$$nilaway" $(NILAWAY_FLAGS) ./... || $(VET_FAILED)
 
 # Share the suite's cacheable flags and warm Postgres. Set package concurrency separately.
 # It needs one of the host's two slots, not the full-suite lock, unless PKG names every package.

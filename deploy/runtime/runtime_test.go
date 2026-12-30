@@ -250,6 +250,10 @@ func TestDockerfileRunner(t *testing.T) {
 		" zsh ",
 		" shellcheck ",
 		"https://go.dev/dl/go${GO_VERSION}",
+		"COPY tools/go.mod tools/go.sum /tmp/tools/",
+		"go build -mod=readonly -trimpath -ldflags='-s -w' -o /usr/local/bin/golangci-lint github.com/golangci/golangci-lint/v2/cmd/golangci-lint",
+		"go build -mod=readonly -trimpath -ldflags='-s -w' -o /usr/local/bin/nilaway go.uber.org/nilaway/cmd/nilaway",
+		"GOTOOLCHAIN=local",
 		"google-chrome-stable_${CHROME_VERSION}_amd64.deb",
 		`echo "$CHROME_SHA256  /tmp/chrome.deb" | sha256sum -c -`,
 		`repo_add_once="false"`,
@@ -276,14 +280,23 @@ func TestDockerfileRunner(t *testing.T) {
 	if !strings.Contains(build, "deploy/devbox/versions.env") || !strings.Contains(build, "SCAN_ALLOW_PLACEHOLDERS=1") {
 		t.Error("deploy/runtime/build does not build from the devbox pins or scan with placeholders allowed")
 	}
+	if !strings.Contains(build, `"$repo/tools/go.mod"`) || !strings.Contains(build, `"$repo/tools/go.sum"`) {
+		t.Error("deploy/runtime/build does not copy tools/go.mod and tools/go.sum into the build context")
+	}
+	if !strings.Contains(build, "golangci-lint --version") || !strings.Contains(build, "nilaway -V=full") {
+		t.Error("deploy/runtime/build does not verify the baked golangci-lint and nilaway binaries")
+	}
 	if !strings.Contains(build, "chromium --version") || !strings.Contains(build, `"${CHROME_VERSION%-*}"`) {
 		t.Error("deploy/runtime/build does not check that the built image's chromium is the pinned one")
 	}
 	if !strings.Contains(build, `<"$repo/deploy/devbox/image/check-ocr-heic"`) {
 		t.Error("deploy/runtime/build does not run check-ocr-heic in the built image")
 	}
-	if !strings.Contains(read(t, "README.md"), "`chromium`") {
-		t.Error("README.md does not name the browser")
+	readme := read(t, "README.md")
+	for _, want := range []string{"`chromium`", "`golangci-lint`", "`nilaway`"} {
+		if !strings.Contains(readme, want) {
+			t.Errorf("README.md does not name %s", want)
+		}
 	}
 }
 

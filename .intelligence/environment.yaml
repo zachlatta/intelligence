@@ -7,11 +7,22 @@ resources:
 env:
   TMPDIR: /work/tmp
 
+inputs:
+  - go.mod
+  - go.sum
+  - bun.lock
+  - tools/go.mod
+  - tools/go.sum
+  - .golangci.yml
+
 setup:
   - mkdir -p /work/tmp
   - go mod download
   - go -C tools mod download
   - make build-web
+  # Warm GOCACHE ($HOME/.cache/go-build) and GOLANGCI_LINT_CACHE ($HOME/.cache/golangci-lint)
+  # so saved setups carry them into new runs and gates.
+  - make lint-go
 
 check:
   # The check lacks the runner variables that normally put test locks in TMPDIR.

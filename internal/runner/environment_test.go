@@ -261,6 +261,24 @@ func TestRepositoryEnvironmentResources(t *testing.T) {
 	if e.Resources == nil || e.Resources.CPUs != 4 || e.Resources.MemoryMB != 8192 {
 		t.Fatalf("repository resources = %+v", e.Resources)
 	}
+	for _, want := range []string{"go.sum", "bun.lock", "tools/go.sum", ".golangci.yml"} {
+		if !slices.Contains(e.Inputs, want) {
+			t.Errorf("%s inputs %v lacks %q", EnvironmentFile, e.Inputs, want)
+		}
+	}
+	for _, in := range e.Inputs {
+		if _, err := os.Stat("../../" + in); err != nil {
+			t.Errorf("%s input %q does not exist: %v", EnvironmentFile, in, err)
+		}
+	}
+	for _, k := range []string{"GOCACHE", "GOLANGCI_LINT_CACHE"} {
+		if v, ok := e.Env[k]; ok {
+			t.Errorf("%s should leave %s at its $HOME/.cache default (packed by saved setups), got %q", EnvironmentFile, k, v)
+		}
+	}
+	if e.Setup == nil || !slices.Contains(e.Setup.Run, "make lint-go") {
+		t.Errorf("%s setup %+v does not warm lint caches with make lint-go", EnvironmentFile, e.Setup)
+	}
 }
 
 func TestEnvironmentResourceLimits(t *testing.T) {

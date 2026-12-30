@@ -79,6 +79,17 @@ RUN . /usr/share/intelligence-runtime/versions.env \
       "@openai/codex@${CODEX_VERSION}" "@getpaseo/cli@${PASEO_VERSION}" \
  && rm -rf /tmp/* /root/.npm
 
+# Prebuilt Go lint tools pinned by tools/go.mod (golangci-lint and nilaway). Makefile's lint-go
+# uses them when their embedded Go toolchain, module version and dependencies match tools/go.mod,
+# avoiding rebuilding them on every fresh container.
+COPY tools/go.mod tools/go.sum /tmp/tools/
+RUN cd /tmp/tools \
+ && GOPATH=/tmp/gopath GOCACHE=/tmp/gocache CGO_ENABLED=0 GOTOOLCHAIN=local \
+    go build -mod=readonly -trimpath -ldflags='-s -w' -o /usr/local/bin/golangci-lint github.com/golangci/golangci-lint/v2/cmd/golangci-lint \
+ && GOPATH=/tmp/gopath GOCACHE=/tmp/gocache CGO_ENABLED=0 GOTOOLCHAIN=local \
+    go build -mod=readonly -trimpath -ldflags='-s -w' -o /usr/local/bin/nilaway go.uber.org/nilaway/cmd/nilaway \
+ && rm -rf /tmp/tools /tmp/gopath /tmp/gocache
+
 # agy has no public pinned download: the build copies it from the build host and checks it
 # against inputs.sha256, which the manifest records. pdw is not baked (it comes with the tools
 # volume), and neither is intelligence (the host bind-mounts its own verified binary).

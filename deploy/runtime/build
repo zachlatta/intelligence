@@ -36,7 +36,7 @@ done
 commit=$(git -C "$repo" rev-parse HEAD)
 short=${commit:0:12}
 dirty=""
-if [ -n "$(git -C "$repo" status --porcelain -- Dockerfile.runner deploy/runtime deploy/devbox/versions.env cmd internal go.mod go.sum)" ]; then
+if [ -n "$(git -C "$repo" status --porcelain -- Dockerfile.runner deploy/runtime deploy/devbox/versions.env tools/go.mod tools/go.sum cmd internal go.mod go.sum)" ]; then
   dirty="-dirty"
 fi
 pins=""
@@ -51,9 +51,10 @@ mkdir -p "$out" "$scratch"
 
 echo "build: intelligence-runtime $version"
 rm -rf "$ctx"
-mkdir -p "$ctx/inputs"
+mkdir -p "$ctx/inputs" "$ctx/tools"
 cp "$repo/Dockerfile.runner" "$ctx/Dockerfile"
 cp "$versions_file" "$ctx/versions.env"
+cp "$repo/tools/go.mod" "$repo/tools/go.sum" "$ctx/tools/"
 cp -a "$here/rootfs" "$ctx/rootfs"
 
 # The intelligence binary is not baked (hosts bind-mount their own); this build uses one to check
@@ -89,8 +90,8 @@ docker export -o "$raw" "$cid"
 SCAN_ALLOW_PLACEHOLDERS=1 DEVBOX_USER=runner python3 "$repo/deploy/devbox/image/scan-secrets" "$raw"
 rm -f "$raw"
 
-# The CLIs and the browser run, at the pinned versions.
-docker run --rm --network none "$tag" sh -c 'claude --version; codex --version; paseo --version; agy --version; chromium --version' \
+# The CLIs, lint tools and the browser run, at the pinned versions.
+docker run --rm --network none "$tag" sh -c 'claude --version; codex --version; paseo --version; agy --version; chromium --version; golangci-lint --version; nilaway -V=full' \
   > "$scratch/versions.txt" 2>&1 || { cat "$scratch/versions.txt" >&2; echo "build: a CLI does not run" >&2; exit 1; }
 paseo_got=$(docker run --rm --network none --entrypoint paseo "$tag" --version | tail -n 1)
 [ "$paseo_got" = "$PASEO_VERSION" ] || { echo "build: paseo --version said '$paseo_got', want $PASEO_VERSION" >&2; exit 1; }

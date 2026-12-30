@@ -51,7 +51,7 @@ fi
 exec 9>"$scratch/rebuild.lock"
 flock -n 9 || die "another rebuild holds $scratch/rebuild.lock"
 
-[ -z "$(git -C "$repo" status --porcelain -- Dockerfile.runner deploy cmd internal go.mod go.sum)" ] ||
+[ -z "$(git -C "$repo" status --porcelain -- Dockerfile.runner deploy tools/go.mod tools/go.sum cmd internal go.mod go.sum)" ] ||
   die "the checkout has local changes; rebuild publishes only committed code"
 echo "rebuild: $(git -C "$repo" rev-parse HEAD) ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
 

@@ -332,9 +332,12 @@ changes a directory other tests' cache entries recorded, so they would re-run ev
 `make lint-go` is the Go strictness wall, which `make lint`, `make preflight` and CI run. It runs
 golangci-lint v2 with `errcheck`, `exhaustive`, `govet`, `ineffassign`, `staticcheck` (every check
 but the quick fixes) and `unused` (`.golangci.yml`), then nilaway, Uber's nil-dereference checker,
-through `go vet -vettool` on this module's non-test code. Both are pinned in `tools/go.mod` and run
-with `go tool -modfile=tools/go.mod`, so no host installs them: the first run builds them into Go's
-build cache. A finding fails the build. Fix it; where the code is right and the analyzer cannot see
+through `go vet -vettool` on this module's non-test code. Both are pinned in `tools/go.mod`.
+`Dockerfile.runner` bakes both binaries from `tools/go.mod` and `tools/go.sum`, and `scripts/lint-tool`
+uses a prebuilt binary on `PATH` whenever its embedded Go toolchain, module version and dependencies
+match `tools/go.mod` (tested by `TestLintGoUsesVersionMatchedPrebuiltBinaries` in `internal/testcapacity`);
+otherwise `make lint-go` falls back to `go tool -modfile=tools/go.mod`, so no host needs them
+installed. A finding fails the build. Fix it; where the code is right and the analyzer cannot see
 why, say so on the line (`//nolint:staticcheck // ST1005: Gmail is a name`, `//exhaustive:ignore`
 under a comment giving the reason). nilaway has no line-level ignore: restate the code so the guard
 is explicit. Bump a tool with `go get -modfile=tools/go.mod -tool <module>@<version>`. Warm, the
@@ -343,10 +346,13 @@ about 15; cold (empty caches, as on a fresh runner), about 35.
 
 `make lint-go` and `go vet` run with `-trimpath` and the tests' compiler flags (`LINT_GOFLAGS` in the
 `Makefile`). Every V2 gate and land checks out a new folder, and without `-trimpath` Go's build cache
-keys a package by its folder, so each lint there compiled the whole repository and ran nilaway on it again. In a
-V2 container (4 CPUs, a busy host) the first lint of a run, usually the builder's `make preflight`, takes 8
-to 11 minutes, as little is cached yet. One of the same files in a new folder, such as the gate's after it,
-took over 4 minutes before and takes about 15 seconds now.
+keys a package by its folder, so each lint there compiled the whole repository and ran nilaway on it again.
+`.intelligence/environment.yaml` tracks `go.mod`, `go.sum`, `bun.lock`, `tools/go.mod`,
+`tools/go.sum` and `.golangci.yml` as setup `inputs`, and warms `GOCACHE` (`$HOME/.cache/go-build`)
+and `GOLANGCI_LINT_CACHE` (`$HOME/.cache/golangci-lint`) with `make lint-go` during setup so saved
+setups carry them into new runs. In a V2 container (4 CPUs, 8 GiB RAM), a completely cold setup
+takes about 6 to 7 minutes once to populate the saved setup, and a new run restored from it (or a
+gate/land in a new folder) runs `make lint-go` in about 10 seconds instead of 8 to 11 minutes.
 After a change, only the changed packages and those that depend on them are checked again, wherever the
 first lint of it runs: an exported change in `internal/workflow` took about 4 minutes there. Run lint
 through `make`: a bare `go vet` or `golangci-lint` has other flags and fills the cache a second time.

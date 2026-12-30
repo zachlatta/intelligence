@@ -362,6 +362,7 @@ func TestAffectedSpecialInputs(t *testing.T) {
 	}
 	for file, owner := range map[string]string{
 		"Dockerfile": "internal/hygiene", "Dockerfile.runner": "deploy/runtime", "tools/go.mod": "internal/preflight",
+		"scripts/lint-tool":        "internal/testcapacity",
 		".github/workflows/ci.yml": "internal/testshard", ".intelligence/gates.yaml": "internal/runner", "scripts/build-web.mjs": "internal/web",
 		"bun.lock": "internal/web", "internal/web/ts/app.ts": "internal/web",
 		"internal/web/sw.js": "internal/web", "internal/web/mcpapp/review.html": "internal/web",

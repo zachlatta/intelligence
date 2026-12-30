@@ -93,6 +93,8 @@ func external(p string) (owners []string, known bool) {
 		return []string{"deploy/runtime", "internal/runtimeimage", "internal/runner"}, true
 	case "Dockerfile", "scripts/base-images", ".github/workflows/ci.yml", ".github/workflows/base-image-drift.yml":
 		return []string{"internal/hygiene", "internal/testshard", "internal/testcapacity"}, true
+	case "scripts/lint-tool":
+		return []string{"internal/hygiene", "internal/preflight", "internal/testcapacity"}, true
 	case "scripts/gofmt-check", "scripts/skip-unchanged", "scripts/preflight",
 		".githooks/pre-commit", ".githooks/commit-msg", "tools/go.mod", "tools/go.sum",
 		".golangci.yml", ".gitleaks.toml", ".gitleaksignore", ".gitignore":

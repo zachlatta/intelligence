@@ -1,0 +1,100 @@
+#!/bin/sh
+# Resolve a pinned Go lint tool (golangci-lint or nilaway) from PATH when its embedded Go
+# toolchain, module version and dependencies match tools/go.mod. Prints the binary path and
+# exits 0 on a match; exits 1 so callers fall back to `go tool -modfile=tools/go.mod`.
+set -eu
+
+[ $# -eq 1 ] && [ -n "$1" ] || exit 1
+tool=$1
+[ -f tools/go.mod ] || exit 1
+
+bin=$(command -v "$tool" 2>/dev/null || true)
+[ -n "$bin" ] && [ -x "$bin" ] || exit 1
+
+goversion=$(go env GOVERSION 2>/dev/null || true)
+[ -n "$goversion" ] || exit 1
+
+go version -m "$bin" 2>/dev/null | awk -v tool="$tool" -v goversion="$goversion" '
+function record_tool(pkg,    base) {
+	base = pkg
+	sub(/^.*\//, "", base)
+	if (base == tool) {
+		matches++
+		want_path = pkg
+	}
+}
+BEGIN {
+	ok = 1
+}
+NR == FNR {
+	sub(/\/\/.*/, "")
+	gsub(/^[ \t]+|[ \t]+$/, "")
+	if ($0 == "") next
+	if ($0 == ")") {
+		in_tool = 0
+		in_req = 0
+		next
+	}
+	if ($1 == "replace") {
+		has_replace = 1
+		next
+	}
+	if ($1 == "tool" && $2 == "(") {
+		in_tool = 1
+		next
+	}
+	if ($1 == "tool" && NF == 2) {
+		record_tool($2)
+		next
+	}
+	if (in_tool) {
+		record_tool($1)
+		next
+	}
+	if ($1 == "require" && $2 == "(") {
+		in_req = 1
+		next
+	}
+	if ($1 == "require" && NF >= 3) {
+		want[$2] = $3
+		next
+	}
+	if (in_req && NF >= 2) {
+		want[$1] = $2
+		next
+	}
+	next
+}
+{
+	vln++
+	if (vln == 1) {
+		if (NF < 2 || $NF != goversion) ok = 0
+		next
+	}
+	if ($1 == "path") {
+		got_path = $2
+		next
+	}
+	if ($1 == "mod") {
+		seen_mod = 1
+		if (NF < 3 || want[$2] != $3) ok = 0
+		next
+	}
+	if ($1 == "dep") {
+		if (NF < 3 || want[$2] != $3) ok = 0
+		next
+	}
+	if ($1 == "=>") {
+		ok = 0
+		next
+	}
+}
+END {
+	if (ok && !has_replace && vln > 0 && seen_mod && matches == 1 && got_path == want_path) {
+		exit 0
+	}
+	exit 1
+}
+' tools/go.mod - || exit 1
+
+printf '%s\n' "$bin"

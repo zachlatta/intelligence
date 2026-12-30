@@ -30,7 +30,8 @@ to T2.4). V1 hosts and devboxes are unchanged.
   `rsync`, `zsh`, `shellcheck`, a full browser for repositories' own browser tests (Google
   Chrome's `.deb`, as `google-chrome` and `chromium`, with its libraries and fonts, since Ubuntu's
   `chromium-browser` only installs a snap; in a run container, start it with `--no-sandbox
-  --disable-dev-shm-usage`), Go, Node, Bun, uv, `claude` (native), `codex` and `paseo` (npm).
+  --disable-dev-shm-usage`), Go (plus prebuilt `golangci-lint` and `nilaway` binaries built from
+  `tools/go.mod` and `tools/go.sum`), Node, Bun, uv, `claude` (native), `codex` and `paseo` (npm).
   `agy` has no public pinned download, so the build copies the build host's
   (`RUNTIME_AGY`, else `agy` on `PATH`) and records its sha256 in the manifest and in
   `/usr/share/intelligence-runtime/inputs.sha256`.
