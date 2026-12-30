@@ -11,10 +11,11 @@ in the last review when `main` moved. No push, landing or deploy asks for anothe
 the outgoing commits stops the push. The gate also requires `make lint-go`. A normal V2 land reuses
 that pass on the same tree and reruns lint if the rebase changes the tree.
 
-1. `make preflight` checks outgoing changes and runs `lint-go` (golangci-lint and nilaway). Run it
+1. `make preflight` checks outgoing changes and runs `lint-tests` (the checks of the whole repository,
+   which the tests of the changed packages leave out) and `lint-go` (golangci-lint and nilaway). Run it
    before every commit.
-2. `make test-static` runs the TypeScript check when available, gofmt, go vet and the same
-   lint-tagged Go tests as `make lint`. It leaves `lint-go` to preflight.
+2. `make test-static` runs the TypeScript check when available, gofmt, go vet and `lint-tests` too. It
+   leaves `lint-go` to preflight.
 3. `make test-host` selects tests that need a browser or a Docker daemon. It uses the landing
    range if supplied. Otherwise it compares the commit with the supplied base or the merge base
    with `origin/main` or `main`. Local runs include staged, unstaged and untracked non-ignored
@@ -385,7 +386,7 @@ approval before CI runs.
 ### Preflight
 
 ```sh
-make preflight   # the mechanical checks, on origin/main..HEAD and the working tree, then make lint-go
+make preflight   # the mechanical checks, on origin/main..HEAD and the working tree, then make lint
 make hooks       # run its private check as this worktree's commit hooks
 ```
 

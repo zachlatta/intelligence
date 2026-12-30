@@ -39,7 +39,7 @@ GO_TEST_FLAGS += -gcflags='github.com/zachlatta/intelligence/...=-dwarf=false -l
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
 # (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
-LINT_TESTS := ^(TestLocalGoSuiteStartsSlowPackagesFirst|TestCleanCheckoutMakeTestInstallsBunDepsBeforeGoTestsAndChecks|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestWebTestsDoNotListTheirOwnDirectory|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerStagesMountTheSource|TestDockerTestStageRunsTheSlowestPackagesFirst|TestImageBuildRunsNoTests|TestImageBuildCompilesEveryReleaseBinary|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
+LINT_TESTS := ^(TestLocalGoSuiteStartsSlowPackagesFirst|TestCleanCheckoutMakeTestInstallsBunDepsBeforeGoTestsAndChecks|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestWebTestsDoNotListTheirOwnDirectory|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerStagesMountTheSource|TestDockerTestStageRunsTheSlowestPackagesFirst|TestImageBuildRunsNoTests|TestImageBuildCompilesEveryReleaseBinary|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly|TestNoMintedPrefixIsForgotten)$$
 LINT_FLAGS = $(GO_TEST_FLAGS)
 
 # Optional full native run. Database tests need TEST_DATABASE_URL (a superuser URL); without it,
@@ -126,7 +126,7 @@ lint: $(WEB_DIST) lint-tests
 lint-tests: $(WEB_DIST)
 
 lint-tests:
-	scripts/skip-unchanged lint --tree -- env $(GO_TEST_ENV) go test -tags=lint $(LINT_FLAGS) -skip= -list= -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest ./internal/preflight
+	scripts/skip-unchanged lint --tree -- env $(GO_TEST_ENV) go test -tags=lint $(LINT_FLAGS) -skip= -list= -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest ./internal/preflight ./internal/agenttext
 
 # The Go strictness wall: golangci-lint (.golangci.yml: errcheck, exhaustive, govet, ineffassign,
 # staticcheck, unused) and nilaway (nil dereferences, through go vet -vettool). Both are pinned in
@@ -168,10 +168,12 @@ whatsnew-shot: $(WEB_DIST)
 
 # The mechanical checks gates send work back for, in seconds, on the branch's outgoing commits
 # (origin/main..HEAD) and working tree: private strings, a missing What's New entry, migration
-# order and bundle drift (internal/preflight), then the Go strictness wall (lint-go: about 2s warm).
-# Run it before handing off. Gates run the two commands separately.
+# order and bundle drift (internal/preflight), then the checks of the whole repository (lint-tests: about
+# 12s), which the tests of the changed packages leave out, and the Go strictness wall (lint-go: about 2s
+# warm). Run it before handing off. Gates run scripts/preflight and lint-go separately.
 preflight: $(WEB_DIST)
 	@scripts/preflight
+	@$(MAKE) --no-print-directory lint-tests
 	@$(MAKE) --no-print-directory lint-go
 
 # Standalone scripts/preflight needs dependencies only when it checks browser inputs.
