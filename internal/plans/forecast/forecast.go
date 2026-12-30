@@ -55,30 +55,130 @@ type pace struct {
 	demand            []event
 }
 
-// PendingDrop reports a possible refill without enough observations to
-// use the new balance. A short burst can repeat the same bad response.
-func PendingDrop(rows []Reading) bool {
-	if len(rows) < 2 {
-		return false
+const (
+	largeChange      = 5
+	confirmationSpan = 15 * time.Minute
+)
+
+// A lower level must persist for three runs. Allow one intervening
+// high in the same cycle and up to two replies from an older cycle.
+// At the end of the history use elapsed observation time instead.
+func checkDrop(rows []Reading, high float64, reset time.Time) (confirmed, pending bool) {
+	first := rows[0]
+	low, rebounds, older := 0, 0, 0
+	for _, r := range rows {
+		if !reset.IsZero() && !r.First.Before(reset) {
+			return false, false
+		}
+		if r.Reset.Before(first.Reset) {
+			// If the previous deadline persists, the change itself
+			// was transient. Don't look ahead to a later refill.
+			older++
+			if older > 2 {
+				return false, false
+			}
+			continue
+		}
+		if r.Used <= high-3 {
+			// Alternating replies can keep repeating the same low.
+			// Start over at its last occurrence before the climb.
+			if low == 1 && rebounds+older > 0 && r.Used == first.Used {
+				return false, false
+			}
+			low++
+			if low == 3 {
+				return true, false
+			}
+		} else {
+			rebounds++
+			if rebounds == 2 {
+				return false, false
+			}
+		}
 	}
-	r := rows[len(rows)-1]
-	prev := rows[len(rows)-2]
-	return prev.Used-r.Used >= 5 && prev.Reset.After(r.First) && (r.Count < 2 || r.Last.Sub(r.First) < 15*time.Minute)
+	if low != len(rows) {
+		return false, false
+	}
+	last := rows[len(rows)-1]
+	if (low >= 2 || first.Count >= 2) && last.Last.Sub(first.First) >= confirmationSpan {
+		return true, false
+	}
+	return false, true
 }
 
-// Use the running high within each uninterrupted climb. A late response
-// cannot spend a point a second time. Only start a new climb after a
-// substantial fall confirmed by another observation below the old level.
+// PendingDrop reports a possible refill without enough observations to
+// use the new balance, including a pair of low readings in quick succession.
+func PendingDrop(rows []Reading) bool {
+	for i := len(rows) - 1; i >= max(1, len(rows)-2); i-- {
+		prev := rows[i-1]
+		if prev.Used-rows[i].Used >= largeChange && prev.Reset.After(rows[i].First) {
+			// Returning to the previous level after one spike doesn't
+			// make the current balance suspect.
+			if i > 1 && rows[i].Used >= rows[i-2].Used-1 && !sustained(prev) {
+				continue
+			}
+			_, pending := checkDrop(rows[i:], prev.Used, prev.Reset)
+			return pending
+		}
+	}
+	return false
+}
+
+func sustained(r Reading) bool {
+	return r.Count >= 2 && r.Last.Sub(r.First) >= confirmationSpan
+}
+
+// An isolated jump is not demand. A sustained run or a subsequent
+// reading at the new level confirms it. Allow ordinary one-point jitter.
+func checkRise(rows []Reading, high float64, reset time.Time) (confirmed, pending bool) {
+	r := rows[0]
+	if sustained(r) {
+		return true, false
+	}
+	for _, next := range rows[1:] {
+		if next.Reset.Before(reset) {
+			continue
+		}
+		if !r.Reset.IsZero() && !next.First.Before(r.Reset) {
+			break
+		}
+		if r.Used-high < largeChange && high-next.Used >= largeChange {
+			// An ordinary step just before a refill.
+			return true, false
+		}
+		return next.Used >= r.Used-1, false
+	}
+	large := r.Used-high >= largeChange
+	return !large, large && len(rows) == 1
+}
+
+// Use the running high within each confirmed climb. Filter expired
+// responses before looking ahead so they cannot corroborate a peak.
 func measure(rows []Reading, now time.Time) pace {
 	var p pace
-	var high float64
-	var reset, last time.Time
-	for i, r := range rows {
+	valid := make([]Reading, 0, len(rows))
+	for _, r := range rows {
 		if r.Last.Before(now.Add(-Week)) || r.First.After(now) {
 			continue
 		}
 		if math.IsNaN(r.Used) || r.Used < 0 || r.Used > 100 || r.Last.Before(r.First) {
 			p.Incomplete = true
+			continue
+		}
+		if !r.Reset.IsZero() && !r.Reset.After(r.First) {
+			continue
+		}
+		valid = append(valid, r)
+	}
+	var high float64
+	var reset, last time.Time
+	for i, r := range valid {
+		if r.Reset.Before(reset) {
+			// Forecast would otherwise use the obsolete balance as
+			// the current supply, even though it isn't part of demand.
+			if i == len(valid)-1 {
+				p.Incomplete = true
+			}
 			continue
 		}
 		if p.start.IsZero() {
@@ -92,15 +192,27 @@ func measure(rows []Reading, now time.Time) pace {
 		}
 		last = r.Last
 		scheduled := !reset.IsZero() && !r.First.Before(reset)
-		if !scheduled && r.Used < high {
-			if high-r.Used < 5 {
+		if scheduled {
+			high = 0
+		} else if r.Used >= high && r.Reset.After(reset) && i+1 < len(valid) && valid[i+1].Reset.Before(r.Reset) {
+			// A one-off deadline correction during a climb should
+			// not invalidate the rest of the current cycle.
+			r.Reset = reset
+		}
+		if r.Used-high > 1 {
+			ok, pending := checkRise(valid[i:], high, reset)
+			if !ok {
+				p.Incomplete = p.Incomplete || pending
 				continue
 			}
-			if i+1 < len(rows) && rows[i+1].Used > high-3 {
+		}
+		if r.Used < high {
+			if high-r.Used < largeChange {
 				continue
 			}
-			if i+1 == len(rows) && PendingDrop(rows) {
-				p.Incomplete = true
+			ok, pending := checkDrop(valid[i:], high, reset)
+			if !ok {
+				p.Incomplete = p.Incomplete || pending
 				continue
 			}
 			if reset.IsZero() {
@@ -114,9 +226,6 @@ func measure(rows []Reading, now time.Time) pace {
 			// A partial refill need not have gone to zero. The first
 			// lower level is a baseline, just as for a new login.
 			high = r.Used
-		}
-		if scheduled {
-			high = 0
 		}
 		delta := r.Used - high
 		high, reset = r.Used, r.Reset
