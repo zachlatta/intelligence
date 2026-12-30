@@ -37,11 +37,7 @@ func DeployMark(sql string) (mode, why string) {
 }
 
 // PendingRestart names the migrations not applied yet that no older server may run beside.
-func PendingRestart(ctx context.Context, p *pgxpool.Pool) ([]string, error) {
-	return pendingRestart(ctx, p, migrationDir())
-}
-
-func pendingRestart(ctx context.Context, p *pgxpool.Pool, dir fs.FS) ([]string, error) {
+func PendingRestart(ctx context.Context, p *pgxpool.Pool, dir fs.FS) ([]string, error) {
 	names, err := migrationNames(dir)
 	if err != nil {
 		return nil, err
@@ -91,12 +87,22 @@ func RestartTried(ctx context.Context, p *pgxpool.Pool, server, version string) 
 	return tried, err
 }
 
-// RecordRestart notes that server is about to have the running one step aside for migrations.
-func RecordRestart(ctx context.Context, p *pgxpool.Pool, server, version string, migrations []string) error {
+// RecordRestart notes that server is about to have the running one step aside for migrations. The try it
+// returns is for ForgetRestart; 0 is none on record.
+func RecordRestart(ctx context.Context, p *pgxpool.Pool, server, version string, migrations []string) (try int64, err error) {
 	if made, err := restartsMade(ctx, p); err != nil || !made {
-		return err
+		return 0, err
 	}
-	_, err := p.Exec(ctx, "INSERT INTO deploy_restarts (server, version, migrations) VALUES ($1, $2, $3)", server, version, migrations)
+	err = p.QueryRow(ctx, "INSERT INTO deploy_restarts (server, version, migrations) VALUES ($1, $2, $3) RETURNING id", server, version, migrations).Scan(&try)
+	return try, err
+}
+
+// ForgetRestart takes back a try that a dump held up: the server may have the running one step aside again.
+func ForgetRestart(ctx context.Context, p *pgxpool.Pool, try int64) error {
+	if try == 0 {
+		return nil
+	}
+	_, err := p.Exec(ctx, "DELETE FROM deploy_restarts WHERE id = $1", try)
 	return err
 }
 
@@ -106,50 +112,72 @@ func restartsMade(ctx context.Context, p *pgxpool.Pool) (made bool, err error) {
 	return made, err
 }
 
-const (
-	// besideLimit is the longest one migration may take beside a server that answers: what it locks
-	// is held for that long, and that server's requests wait.
-	besideLimit = 10 * time.Second
-	// besideLockWait is how long it waits for a table in use. Everything that comes after it on that
-	// table waits behind it, so it gives up soon and tries again, besideLockTries times.
-	besideLockWait  = time.Second
-	besideLockTries = 30
-)
-
-// MigrateBeside is Migrate while another server answers on the same database. A migration that
-// takes longer than besideLimit is undone, and is an error.
-func MigrateBeside(ctx context.Context, p *pgxpool.Pool) error {
-	return migrateWithin(ctx, p, migrationDir(), besideLimit)
+// pace is how a migration goes about its locks. The zero one waits for each as long as it takes, and
+// tries once.
+type pace struct {
+	limit time.Duration // the longest one migration may take; 0: as long as it does
+	// lockWait is how long it waits for a table in use. Everything that comes after it on that table
+	// waits behind it, so it gives up soon and tries again, lockTries times in all.
+	lockWait time.Duration
 }
 
-// apply runs one migration and records it. A limit bounds how long it may take, and its waits for
-// locks; zero is none.
-func apply(ctx context.Context, conn *pgxpool.Conn, version, sql string, limit time.Duration) error {
+const lockTries = 30
+
+var (
+	// beside a server that answers: what a migration locks is held for its limit at most, and that
+	// server's requests wait.
+	beside = pace{limit: 10 * time.Second, lockWait: time.Second}
+	// alone, no request waits, and a dump that began just before is soon found to hold the table.
+	alone = pace{lockWait: 3 * time.Second}
+)
+
+// MigrateBeside applies dir's migrations while another server answers on the same database. One that
+// takes longer than its limit is undone, and is an error. One that a dump holds up is ErrDump.
+func MigrateBeside(ctx context.Context, p *pgxpool.Pool, dir fs.FS) error {
+	return migrateWithin(ctx, p, dir, beside)
+}
+
+// MigrateAlone applies dir's migrations while no other server answers. One that a dump holds up is ErrDump.
+func MigrateAlone(ctx context.Context, p *pgxpool.Pool, dir fs.FS) error {
+	return migrateWithin(ctx, p, dir, alone)
+}
+
+// apply runs one migration and records it, at pace by.
+func apply(ctx context.Context, conn *pgxpool.Conn, version, sql string, by pace) error {
 	for try := 1; ; try++ {
-		err := applyOnce(ctx, conn, version, sql, limit)
+		err := applyOnce(ctx, conn, version, sql, by)
 		var pg *pgconn.PgError
 		busy := errors.As(err, &pg) && (pg.Code == "55P03" || pg.Code == "40P01") // lock_not_available, deadlock_detected
-		if limit == 0 || !busy || try == besideLockTries {
+		if by.lockWait == 0 || !busy {
+			return err
+		}
+		// not tried again beside a dump: each try holds up that table's other users, and all would fail
+		if dump, derr := DumpRunning(ctx, conn); derr != nil {
+			return errors.Join(err, derr)
+		} else if dump {
+			return fmt.Errorf("%w: %w", ErrDump, err)
+		}
+		if try == lockTries {
 			return err
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(besideLockWait / 2):
+		case <-time.After(by.lockWait / 2):
 		}
 	}
 }
 
-func applyOnce(ctx context.Context, conn *pgxpool.Conn, version, sql string, limit time.Duration) error {
+func applyOnce(ctx context.Context, conn *pgxpool.Conn, version, sql string, by pace) error {
 	bounded := ctx
-	if limit > 0 {
+	if by.limit > 0 {
 		var cancel context.CancelFunc
-		bounded, cancel = context.WithTimeout(ctx, limit)
+		bounded, cancel = context.WithTimeout(ctx, by.limit)
 		defer cancel()
 	}
 	err := pgx.BeginFunc(bounded, conn, func(tx pgx.Tx) error {
-		if limit > 0 {
-			if _, err := tx.Exec(bounded, fmt.Sprintf("SET LOCAL lock_timeout = %d", besideLockWait.Milliseconds())); err != nil {
+		if by.lockWait > 0 {
+			if _, err := tx.Exec(bounded, fmt.Sprintf("SET LOCAL lock_timeout = %d", by.lockWait.Milliseconds())); err != nil {
 				return err
 			}
 		}
@@ -160,7 +188,7 @@ func applyOnce(ctx context.Context, conn *pgxpool.Conn, version, sql string, lim
 		return err
 	})
 	if err != nil && ctx.Err() == nil && bounded.Err() != nil {
-		return fmt.Errorf("it took more than %v while the server before this one answers, so it was undone: make it shorter, or mark it `-- deploy: restart (why)`: %w", limit, err)
+		return fmt.Errorf("it took more than %v while the server before this one answers, so it was undone: make it shorter, or mark it `-- deploy: restart (why)`: %w", by.limit, err)
 	}
 	return err
 }

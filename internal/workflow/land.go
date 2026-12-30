@@ -380,7 +380,11 @@ func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		return "", err
 	}
 	if v != nil && v.Status == verifyVerifying {
-		return verificationStanding(r, *v), nil
+		held, err := deployHeld(ctx, tx, *v)
+		if err != nil {
+			return "", err
+		}
+		return verificationStanding(r, *v) + held, nil
 	}
 	head := runnerReportFrom(ctx).Head
 	if head == "" {

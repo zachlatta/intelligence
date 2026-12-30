@@ -25,6 +25,10 @@ done. If it fails, the old server goes on by itself. A container's restart polic
 again and again, but it finds its earlier try in `deploy_restarts` (by container and version) and leaves the
 old server alone. A new deploy is a new container, and may try once more.
 
+While a database dump (`pg_dump`) holds the tables a migration needs, the new server waits for it, up to 20
+minutes, and is not healthy yet. The old one goes on answering, and steps aside for a migration marked
+`-- deploy: restart` only after the dump (`docs/architecture.md`, Database dumps).
+
 ## What callers see when no server is ready
 
 - A page (GET or HEAD that accepts HTML, not under `/api/`): 503 and a page that reloads itself.
@@ -42,7 +46,12 @@ The server's containers need, in the deploy tool:
 - one network alias they all share, on the network the proxy joins;
 - no published port. Two containers cannot share one, so a deploy with one stops the old first;
 - no fixed container name, for the same reason;
-- `/healthz` as the health check, with a start period that covers the longest migration (120 s);
+- `/healthz` as the health check, with a start period of 25 minutes (1500 s): it covers the longest wait
+  for a database dump, 20 minutes, and the longest migration. No deploy takes longer for it when the new
+  server is healthy sooner, as long as the deploy tool looks at the health from the start (Coolify does;
+  an old version waited out the start period). The deploy tool's limit on a whole deploy has to be
+  longer still. A new server that never becomes healthy takes as long to fail, unless someone cancels
+  its deploy;
 - a stop grace period of 60 s: the handover takes up to 14 s, requests under way up to 30 s, and work on releases up to 5 s.
 
 Then, in this directory, with the alias:

@@ -162,6 +162,26 @@ When the server migrates beside another, each migration also waits at most a sec
 lock and is undone if it takes over ten seconds (`db.MigrateBeside`); the new server then stops, and
 the old one goes on.
 
+**Database dumps.** `pg_dump`, as the nightly backup runs it, holds every table until it ends, which can
+take many minutes, and an `ALTER TABLE` cannot run beside it. A migration that finds a table held while
+a dump runs is undone, and the new server waits for the dump to end, holding nothing, then goes on with
+its migrations (`internal/deploy`, `internal/db/dump.go`). The old server answers meanwhile.
+
+- Every deploy is held here, whoever asked for it, and a dump that began after the build or between two
+  migrations is waited for too. Before the push there is no such wait: a dump can start after it.
+- With nothing to migrate, or only what a dump does not hold up (a new table, say), there is no wait.
+- For a `-- deploy: restart` migration the old server steps aside only once no dump runs. If one starts
+  in the seconds that takes, the new server lets the old one answer again, and waits.
+- The wait is 20 minutes at most in all, counted from the container's first one. Then the new server
+  stops with an error that names the dump, and the old one goes on. The dump is never touched.
+- `deploy_waits` has each wait: which version, since and until when, and how it ended. `/queue` shows it
+  while it lasts, and why the last deploy failed when it was for that. So do `intelligence workflow land` and
+  the outcome of a V2 run's deploy verification.
+- **The deploy tool must wait longer than that for the new server's health**, or it ends the deploy
+  first (`deploy/proxy/README.md`, Setting it up).
+- A dump is a session whose `application_name` is `pg_dump`, the name `pg_dump` gives itself. One that
+  `PGAPPNAME` renames is not seen, and then a migration gives up after its 30 tries.
+
 Each account reads only its own rows, and Postgres enforces it, not the app: every table has
 row-level security, and every view is `security_invoker`, so it reads as whoever queries it. A
 policy or view reads the account as `(SELECT current_account_id())`, never a bare

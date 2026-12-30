@@ -196,6 +196,7 @@ type Config struct {
 
 type app struct {
 	cfg              Config
+	started          time.Time // a deploy that failed before it is no news
 	routes           *http.ServeMux
 	store            *accounts.Store
 	reg              *fleet.Registry // as the owner: for the host streams and for writes
@@ -328,7 +329,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	store := accounts.New(cfg.DB, roles)
 	store.Now = cfg.Now
 	store.SignInKey = deriveServerKey(cfg, "intelligence-sign-in-backoff:v1")
-	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), botsSignKey: deriveServerKey(cfg, "intelligence-bots-panel:v1"), panelProofKey: deriveServerKey(cfg, "intelligence-bots-panel-cookie:v1"), refusals: audit.DefaultRefusalLimiter(cfg.Now), waits: newPageWaits(time.Now)}
+	a := &app{cfg: cfg, started: time.Now(), routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), botsSignKey: deriveServerKey(cfg, "intelligence-bots-panel:v1"), panelProofKey: deriveServerKey(cfg, "intelligence-bots-panel-cookie:v1"), refusals: audit.DefaultRefusalLimiter(cfg.Now), waits: newPageWaits(time.Now)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
 	a.wf.RepositoryAccess = a.requireRepositoryAccess
 	a.wf.FixedActionsOff = cfg.FixedActionsOff

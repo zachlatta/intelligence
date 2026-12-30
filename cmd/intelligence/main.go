@@ -40,14 +40,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/zachlatta/intelligence/internal/agylease"
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/capacity"
 	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/clientgw"
 	"github.com/zachlatta/intelligence/internal/db"
+	"github.com/zachlatta/intelligence/internal/deploy"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/email"
@@ -808,7 +807,7 @@ func serve(ctx context.Context) error {
 	defer owner.Close()
 	leads := lead.New(owner)
 	defer leads.Close()
-	if err := migrate(ctx, owner, leads, v); err != nil {
+	if err := deploy.Migrate(ctx, owner, leads, v); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 	if err := db.EnsureReadonlyRole(ctx, owner, c.ReadonlyRole, c.ReadonlyPassword); err != nil {
@@ -886,71 +885,6 @@ func serve(ctx context.Context) error {
 	log.Printf("intelligence %s listening on %s; read-only SQL contract holds", v, srv.Addr)
 	go leads.Run(ctx)
 	return endReleases(serveUntil(ctx, srv, ln, drainAlone, leads), 5*time.Second, waitReleases)
-}
-
-// migrate brings the database up to date. While another server answers on it, each migration may
-// hold its locks only briefly (db.MigrateBeside); one marked `-- deploy: restart` has that server
-// step aside first, and nothing answers until this one does. That server does so once for each new one:
-// when the migration fails, a container's restart policy starts it again at once, and must not take
-// the running server down each time.
-func migrate(ctx context.Context, owner *pgxpool.Pool, leads *lead.Lead, v string) error {
-	restart, err := db.PendingRestart(ctx, owner)
-	if err != nil {
-		return err
-	}
-	if len(restart) > 0 {
-		server, err := os.Hostname()
-		if err != nil {
-			return err
-		}
-		tried, err := db.RestartTried(ctx, owner, server, v)
-		if err != nil {
-			return err
-		}
-		if tried {
-			answers, err := leaderReturns(ctx, owner)
-			if err != nil {
-				return err
-			}
-			if answers {
-				return fmt.Errorf("this server has failed at %s before, so the one that answers is left to go on: deploy again to try again", strings.Join(restart, ", "))
-			}
-		}
-		if err := db.RecordRestart(ctx, owner, server, v, restart); err != nil {
-			return err
-		}
-		log.Printf("migrate: the server that answers steps aside for %s", strings.Join(restart, ", "))
-		bounded, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		if err := leads.TakeOver(bounded); err != nil {
-			return err
-		}
-		return db.Migrate(ctx, owner)
-	}
-	beside, err := lead.Other(ctx, owner)
-	if err != nil {
-		return err
-	}
-	if beside {
-		return db.MigrateBeside(ctx, owner)
-	}
-	return db.Migrate(ctx, owner)
-}
-
-// leaderReturns waits a while for a server to lead: one that stepped aside takes a moment to go on
-// after the one it did so for has failed.
-func leaderReturns(ctx context.Context, owner *pgxpool.Pool) (bool, error) {
-	for try := 0; ; try++ {
-		leads, err := lead.Other(ctx, owner)
-		if err != nil || leads || try == 40 {
-			return leads, err
-		}
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
 }
 
 const (

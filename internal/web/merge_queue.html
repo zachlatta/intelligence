@@ -52,6 +52,7 @@
   <div><h1>Merge queue</h1><p class="sub">Signed changes that merge cleanly, put together in trains.</p></div>
 </div>
 <p class="progress" id="queue-progress" role="status"></p>
+{{with .Deploy}}<p class="banner" data-deploy-wait>{{.}} This version goes on answering.</p>{{end}}
 {{range $q := .Repos}}
 <section class="card" data-queue="{{.Repo}}">
   <div class="card-head"><h2>{{.Repo}}</h2>

@@ -41,7 +41,7 @@ var (
 // (names and contents in apply order). Test helpers use it to key shared template databases.
 func MigrationHash() string {
 	migrationHashOnce.Do(func() {
-		dir := migrationDir()
+		dir := Migrations()
 		names, err := migrationNames(dir)
 		if err != nil {
 			panic(err)
@@ -64,11 +64,11 @@ func MigrationHash() string {
 
 // Migrate applies the migrations not yet recorded in schema_migrations, in order (migrationOrder).
 func Migrate(ctx context.Context, p *pgxpool.Pool) error {
-	return migrateFrom(ctx, p, migrationDir())
+	return migrateFrom(ctx, p, Migrations())
 }
 
-// migrationDir is the shipped migrations, rooted at internal/db/migrations.
-func migrationDir() fs.FS {
+// Migrations is the shipped migrations, rooted at internal/db/migrations.
+func Migrations() fs.FS {
 	dir, err := fs.Sub(migrations, "migrations")
 	if err != nil {
 		panic(err) // a constant, valid path
@@ -81,11 +81,11 @@ func migrationDir() fs.FS {
 // sorts. A file that sorts before ones already applied (an older timestamp merged from a parallel
 // branch) is applied, not refused: parallel branches produce exactly that.
 func migrateFrom(ctx context.Context, p *pgxpool.Pool, dir fs.FS) error {
-	return migrateWithin(ctx, p, dir, 0)
+	return migrateWithin(ctx, p, dir, pace{})
 }
 
-// migrateWithin is migrateFrom, with each migration limited to limit (apply).
-func migrateWithin(ctx context.Context, p *pgxpool.Pool, dir fs.FS, limit time.Duration) error {
+// migrateWithin is migrateFrom, with each migration at pace by (apply).
+func migrateWithin(ctx context.Context, p *pgxpool.Pool, dir fs.FS, by pace) error {
 	names, err := migrationNames(dir)
 	if err != nil {
 		return err
@@ -124,7 +124,7 @@ func migrateWithin(ctx context.Context, p *pgxpool.Pool, dir fs.FS, limit time.D
 		if err != nil {
 			return err
 		}
-		if err := apply(ctx, conn, version, string(sql), limit); err != nil {
+		if err := apply(ctx, conn, version, string(sql), by); err != nil {
 			return fmt.Errorf("migration %s: %w", version, err)
 		}
 		applied[version] = true

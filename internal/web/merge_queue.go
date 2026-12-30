@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -227,8 +228,9 @@ func (a *app) planBundle(acct accounts.Account, host string) http.HandlerFunc {
 type queueBot struct{ Slug, ID string }
 
 type queuePage struct {
-	Repos []queueRepoView
-	Bots  []queueBot
+	Deploy string // what holds up this server's next version
+	Repos  []queueRepoView
+	Bots   []queueBot
 }
 
 type queueRepoView struct {
@@ -805,6 +807,9 @@ func (a *app) mergeQueuePage(v viewer) http.HandlerFunc {
 			log.Printf("merge queue page: %v", err)
 			http.Error(w, "could not read the merge queue", http.StatusInternalServerError)
 			return
+		}
+		if page.Deploy, err = db.DeployWait(r.Context(), a.cfg.DB, a.started); err != nil {
+			log.Printf("merge queue page: %v", err)
 		}
 		for i := range page.Repos {
 			for j := range page.Repos[i].Held {

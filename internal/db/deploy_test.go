@@ -45,18 +45,18 @@ func TestPendingRestartIsTheUnappliedMarkedOnes(t *testing.T) {
 		"20260101T0000_a.sql": {Data: []byte("-- deploy: restart (old)\nCREATE TABLE deploy_a (n int);")},
 		"20260102T0000_b.sql": {Data: []byte("CREATE TABLE deploy_b (n int);")},
 	}
-	if got, err := db.PendingRestartIn(ctx, p, dir); err != nil || len(got) != 1 {
+	if got, err := db.PendingRestart(ctx, p, dir); err != nil || len(got) != 1 {
 		t.Fatalf("on a database never migrated: %v, %v; want the one marked", got, err)
 	}
 	if err := db.MigrateWithin(ctx, p, dir, 0); err != nil {
 		t.Fatal(err)
 	}
 	dir["20260103T0000_c.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE deploy_c (n int);")}
-	if got, err := db.PendingRestartIn(ctx, p, dir); err != nil || len(got) != 0 {
+	if got, err := db.PendingRestart(ctx, p, dir); err != nil || len(got) != 0 {
 		t.Fatalf("with only an ordinary one left: %v, %v; want none", got, err)
 	}
 	dir["20260104T0000_d.sql"] = &fstest.MapFile{Data: []byte("-- deploy: restart (gone)\nDROP TABLE deploy_a;")}
-	if got, err := db.PendingRestartIn(ctx, p, dir); err != nil || len(got) != 1 || got[0] != "20260104T0000_d" {
+	if got, err := db.PendingRestart(ctx, p, dir); err != nil || len(got) != 1 || got[0] != "20260104T0000_d" {
 		t.Fatalf("pending = %v, %v; want 20260104T0000_d", got, err)
 	}
 }
@@ -116,13 +116,13 @@ func TestRestartTriedIsForTheSameServerAndVersion(t *testing.T) {
 	if tried, err := db.RestartTried(ctx, p, "a", "1"); err != nil || tried {
 		t.Fatalf("before the table: %v, %v", tried, err)
 	}
-	if err := db.RecordRestart(ctx, p, "a", "1", []string{"m"}); err != nil {
+	if _, err := db.RecordRestart(ctx, p, "a", "1", []string{"m"}); err != nil {
 		t.Fatalf("before the table: %v", err)
 	}
 	if err := db.Migrate(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.RecordRestart(ctx, p, "a", "1", []string{"m"}); err != nil {
+	if _, err := db.RecordRestart(ctx, p, "a", "1", []string{"m"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -144,6 +145,19 @@ func verificationStanding(r run, v deployVerification) string {
 		strings.ReplaceAll(v.Status, "_", " "), v.Detail)
 }
 
+// deployHeld is what holds up the deploy that v waits for, after a space: the server's own new version waits
+// for a database dump, or gave up on one. It is "" when nothing does, or nobody here can say.
+func deployHeld(ctx context.Context, tx pgx.Tx, v deployVerification) (string, error) {
+	if v.URL != runner.SelfDeployURL {
+		return "", nil
+	}
+	held, err := db.DeployWait(ctx, tx, v.Started)
+	if held != "" {
+		held = " " + held
+	}
+	return held, err
+}
+
 // verifyCommandUpdated follows a finished run_container_verify.
 func (e *Engine) verifyCommandUpdated(ctx context.Context, c fleet.Command, res hostclient.CommandResult) error {
 	if c.Status != hostclient.CommandSucceeded && c.Status != hostclient.CommandFailed && c.Status != hostclient.CommandExpired {
@@ -197,6 +211,15 @@ func (e *Engine) finishVerify(ctx context.Context, c fleet.Command, res hostclie
 			v.Status, v.Detail, v.Seen, v.Polls = out.Outcome, out.Detail, out.Seen, out.Polls
 			if out.Checks != nil {
 				checks = out.Checks
+			}
+			if v.Status == runner.VerifyTimedOut {
+				held, err := deployHeld(ctx, tx, v)
+				if err != nil {
+					return err
+				}
+				if held != "" {
+					v.Detail = strings.TrimSuffix(v.Detail, ".") + "." + held
+				}
 			}
 		case out.Outcome == runner.VerifyNone:
 			// The landed commit's gates.yaml changed its mind: nothing to verify.

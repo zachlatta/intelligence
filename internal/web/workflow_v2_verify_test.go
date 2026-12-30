@@ -232,6 +232,27 @@ func TestV2SelfDeployVerificationUsesTheShippedConfig(t *testing.T) {
 	if msg := g.lastMessageTo(r.orch, "Landed %"); !strings.Contains(msg, "verifies the deploy") || !strings.Contains(msg, runner.SelfDeployURL) {
 		t.Fatalf("the landed message: %s", msg)
 	}
+	// the new version waits for a database dump, and then gives up on it
+	if _, err := g.d.Owner.Exec(ctx, `INSERT INTO deploy_waits (server, version, status, detail, until) VALUES ('new', $1, 'waiting', 'it waits for a dump', now())`, sha); err != nil {
+		t.Fatal(err)
+	}
+	if code, msg := g.sockMove(r.id, r.orch, `{"move":"land"}`); code != http.StatusOK || !strings.Contains(msg, "it waits for a dump") {
+		t.Fatalf("land while the new version waits: %d %s", code, msg)
+	}
+	if _, err := g.d.Owner.Exec(ctx, `UPDATE deploy_waits SET status = 'gave_up', detail = 'the dump is stuck', seen_at = now() + interval '1 minute'`); err != nil {
+		t.Fatal(err)
+	}
+	u := hostclient.CommandUpdate{ID: held[0].ID, Status: hostclient.CommandSucceeded}
+	u.Result, _ = json.Marshal(hostclient.CommandResult{RunContainer: &hostclient.RunContainerResult{Verify: &runner.VerifyResult{Outcome: runner.VerifyTimedOut, Sha: sha, Detail: "never reported it"}}})
+	if err := g.reg.UpdateCommand(ctx, "host-a", u, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.h.srv.wf.CommandUpdated(ctx, held[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if told := g.lastMessageTo(r.orch, "The deploy of %"); !strings.Contains(told, "never reported it. The new version") || !strings.Contains(told, "the dump is stuck") {
+		t.Fatalf("the report does not say why: %s", told)
+	}
 }
 
 // With deploy_on_failure: auto_revert, the deploy reports the landed commit but a smoke check

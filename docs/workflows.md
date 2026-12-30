@@ -1680,14 +1680,16 @@ it, `internal/runner/verify.go` verifies. A repository that declares none of it 
   checks), so the Intelligence repository declared it in a land of its own, once the server, the
   CLI and the V2 runners reported the release that added it and no V2 run started before it was
   still live. Its `.intelligence/gates.yaml` now names `deploy_version_url: intelligence:healthz`,
-  `deploy_timeout: 30m` (the production image build compiles and type-checks but runs no tests, so it
-  and its rollout fit) and `deploy_on_failure: report`, alongside `preflight` and `lint-go`.
+  `deploy_timeout: 30m` (the production image build compiles and type-checks but runs no tests, and a
+  new server may wait 20 minutes for a database dump, so both fit) and `deploy_on_failure: report`, alongside `preflight` and `lint-go`.
   `TestThisRepositorysGatesParse` requires exactly that, and the self-deploy tests verify with
   those very lines.
 - **Waiting for the deploy.** When a land lands and its gates.yaml names a URL, the server keeps a
   `repo_deploy_verifications` row (status `verifying`), records a `deploy_verifying` event, queues
   `run_container_verify` (`runId`, `sha`, `base`, `verificationId`; it lives the timeout, the smoke
-  checks' timeouts and 30 minutes) and tells the orchestrator to wait. The runner (`intelligence
+  checks' timeouts and 30 minutes) and tells the orchestrator to wait. While Intelligence's own new version
+  waits for a database dump ([State](architecture.md#state-and-the-read-only-sql-contract)), `land` says so, and a
+  verification that times out says so too. The runner (`intelligence
   runner verify --sha <landed> --base <base> --out <io dir>`) polls the URL every 15 seconds,
   through the run's gateway proxy, until its answer names the landed commit (its full id, or at
   least its first 7 digits) or a later commit that has it (another land deployed on top, fetched
@@ -3860,6 +3862,9 @@ The last matching `land_check` still shows its permissions after expiry. Expiry 
 the owner already confirmed it.
 The `confirm_token` is a public digest of the current setup and rules. The server checks the live
 settings on every confirmation and push.
+
+When the server's own next version waits for a database dump, or did not go live for one, `/queue` says so at
+the top (`deploy_waits`).
 
 `/queue` has a **Mode** card for each repository. It says what is still missing for land, in the order to
 do it and who does it (you, or the server's setup), and what to know first:

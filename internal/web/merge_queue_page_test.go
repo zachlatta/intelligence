@@ -468,3 +468,34 @@ func TestQueueHostListShowsWhileChecksHaveNoWall(t *testing.T) {
 		t.Error("the list shows although the checks have a wall")
 	}
 }
+
+// TestQueueSaysWhatHoldsUpTheNextVersion: a new server that waits for a database dump, or gave up on one, is
+// on /queue for as long as that is news.
+func TestQueueSaysWhatHoldsUpTheNextVersion(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	says := func() bool { return strings.Contains(get(t, h, "/queue", nil).Body.String(), "data-deploy-wait") }
+	if says() {
+		t.Fatal("something holds up a version, with none on its way")
+	}
+	for _, c := range []struct {
+		status, seen string
+		want         bool
+	}{
+		{"waiting", "0 seconds", true},
+		{"waiting", "-2 minutes", false}, // its server was killed
+		{"over", "0 seconds", false},
+		{"gave_up", "1 second", true},
+		{"stopped", "1 second", true},
+		{"gave_up", "-1 hour", false}, // before this server started, so another version is live since
+	} {
+		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO deploy_waits (server, version, status, detail, until, seen_at)
+			VALUES ('new', 'abc1234', $1, 'because of <a dump>', now(), now() + $2::text::interval)
+			ON CONFLICT (server, version) DO UPDATE SET status = excluded.status, seen_at = excluded.seen_at`, c.status, c.seen); err != nil {
+			t.Fatal(err)
+		}
+		if got := says(); got != c.want {
+			t.Errorf("%s, written %s from now: shown %v, want %v", c.status, c.seen, got, c.want)
+		}
+	}
+}
