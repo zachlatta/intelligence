@@ -193,6 +193,8 @@ which `scripts/with-test-capacity` sets) has the warm container's disk size, 4, 
 (`INTELLIGENCE_TEST_PG_TMPFS_SIZE` sets it), 6 GB of memory more than that, and eight times a
 container's usual CPU share. On Linux with a user manager the suite itself runs in a scope with ten times
 the CPU weight of the user's other work, so that its browser tests, which wait on a clock, pass on a busy host.
+For the same reason a local suite runs `internal/web/browsertest` by itself, after every other package
+(`scripts/browser-tests-last`). CI spreads its packages over jobs instead.
 
 Without Docker (a V2 run
 container, which is never given the host's socket), or with `INTELLIGENCE_TEST_PG_LOCAL=1`, it runs a

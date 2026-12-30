@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Run a whole suite's go test in two parts: every other package first, then the browser tests alone.
+#   scripts/browser-tests-last go test [FLAGS] ./PACKAGE... ./...
+#
+# The browser tests press buttons in Chromium and wait on a clock. Beside eleven other packages, on a machine
+# that also has other work, a page took so long to draw that they gave up, a few in nearly every suite. They
+# take a few minutes by themselves. Both parts run whatever the first gives, so one suite tells of all failures.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+browser=./internal/web/browsertest
+command=() packages=()
+for arg in "$@"; do
+  case "$arg" in
+    ./...)
+      all=$(go list ./...) || exit 1
+      for package in $all; do
+        case "$package" in */internal/web/browsertest) ;; *) packages+=("$package") ;; esac
+      done ;;
+    "$browser") ;;
+    ./*) packages+=("$arg") ;;
+    *) command+=("$arg") ;;
+  esac
+done
+status=0
+"${command[@]}" "${packages[@]}" || status=$?
+cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+[ "$cpus" -lt 24 ] || command+=(-parallel=8)
+"${command[@]}" "$browser" || status=$?
+exit "$status"

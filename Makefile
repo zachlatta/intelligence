@@ -56,7 +56,8 @@ TEST_JOBS := $(if $(TEST_CPUS),1,$(shell if [ "$(NPROC)" -ge 6 ]; then echo 2; e
 TEST_PACKAGES := ./internal/web ./internal/bot ./internal/web/browsertest ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
 # CI uses TEST_SHARD=ubuntu:2/4 for the second host shard, excluding the Alpine cases
 # (internal/testshard). Anywhere else the suite is whole.
-TEST_SHARD_CMD = $(if $(TEST_SHARD),$(if $(CI),go run ./cmd/testshard $(TEST_SHARD),$(error TEST_SHARD runs part of the suite: it is for CI)))
+# There scripts/browser-tests-last runs it, on a machine that also has other work.
+TEST_SHARD_CMD = $(if $(TEST_SHARD),$(if $(CI),go run ./cmd/testshard $(TEST_SHARD),$(error TEST_SHARD runs part of the suite: it is for CI)),$(if $(CI),,$(wildcard scripts/browser-tests-last)))
 # The pinned Bun (.bun-version), fetched when the machine's own is another version or missing.
 BUN := scripts/bun
 # Share one frozen, script-free install prerequisite across test-go and test-checks so neither job
