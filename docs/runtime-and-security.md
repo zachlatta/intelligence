@@ -1314,7 +1314,8 @@ each CLI behaves behind it.
   | All other run orchestrators, including a schedule's **Run now** | `1h` | the same |
   | A run's project finder, an answer to a proposal question | `5m` | the same |
   | A run worker launched without a lifetime, including a builder or lander | `1h` | the provider wrapper or client gateway (V1), or the container's Paseo daemon (V2) |
-  | A fresh checker, reviewer or other short-lived worker | `5m` | the orchestrator's `paseo run --env CLAUDE_CODE_PROMPT_CACHE_TTL=5m` |
+  | A checker or reviewer that only reads and reports once, or another short-lived worker | `5m` | the orchestrator's `paseo run --env CLAUDE_CODE_PROMPT_CACHE_TTL=5m` |
+  | A checker or reviewer that waits on tests of over 5 minutes, or that is asked to look again | `1h` | the same, with `1h` |
   | A Paseo schedule's agent | `5m` | the provider wrapper, which finds its workspace in Paseo's schedule files |
   | A person's own session (`intelligence client`, T3 Code, a Paseo agent) | `1h` | `clientgw` |
 

@@ -578,8 +578,9 @@ func subAgentPromptCache() string {
 		return "--env " + promptcache.MainEnv + "=" + ttl + " --env " + promptcache.SubagentEnv + "=" + promptcache.Short
 	}
 	return "Start each Claude sub-agent (--provider claude/...) with the prompt cache that fits its work: " +
-		flags(promptcache.Long) + " for a builder, a lander or any other worker that waits on tests, reviews or sign-offs or gets more work later; " +
-		flags(promptcache.Short) + " for a fresh checker or reviewer, or any task done in one short burst. Other providers take neither."
+		flags(promptcache.Long) + " for a builder, a lander or any other worker that waits on tests, reviews or sign-offs or gets more work later, " +
+		"a checker or reviewer too when it runs tests that take over 5 minutes or when you will ask the same one to look again; " +
+		flags(promptcache.Short) + " for a checker or reviewer that only reads and reports once, or any task done in one short burst. Other providers take neither."
 }
 
 // OrchestratorPrompt is the orchestrator's first message: its standing instructions, the mode and

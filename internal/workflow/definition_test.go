@@ -521,7 +521,8 @@ func TestTheOrchestratorPicksEachClaudeWorkersPromptCacheTTL(t *testing.T) {
 	p := mustOrchestratorPrompt(t, "Task", d, Vars{Run: "run-1", Input: "x"})
 	for _, want := range []string{
 		"--env CLAUDE_CODE_PROMPT_CACHE_TTL=1h --env CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=5m for a builder",
-		"--env CLAUDE_CODE_PROMPT_CACHE_TTL=5m --env CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=5m for a fresh checker or reviewer",
+		"--env CLAUDE_CODE_PROMPT_CACHE_TTL=5m --env CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=5m for a checker or reviewer that only reads and reports once",
+		"a checker or reviewer too when it runs tests that take over 5 minutes or when you will ask the same one to look again",
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("orchestrator prompt misses %q", want)
