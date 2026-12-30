@@ -376,7 +376,7 @@ func TestOtherStopsHoldWhenPressureDoesNotCount(t *testing.T) {
 	for want, change := range map[string]func(*recentMinute){
 		"memory 82% used now (starts stop at 80%":    func(m *recentMinute) { m.MemAvailable = gib(128 * 0.18) },
 		"load 1.60 per CPU now (starts stop at 1.50": func(m *recentMinute) { m.Load1 = 48 * 1.6 },
-		"short of memory": func(m *recentMinute) { m.Pressure = ptrFloat(50) },
+		"short of memory": func(m *recentMinute) { m.Pressure, m.MemAvailable = ptrFloat(50), gib(128*0.24) },
 	} {
 		ms := idleMinutes(70, 70, 70)
 		for i := range ms {

@@ -17,6 +17,9 @@ type BotRoom struct {
 	// OnlyCPU says that it is short of processors alone. Work that starts there would add to that, but an
 	// agent that is loaded already mostly waits for its model.
 	OnlyCPU bool
+	// Holds says that it can hold on to an agent that it has loaded: as it is now, it keeps to its limits on memory,
+	// and no program there waits for any.
+	Holds bool
 	// Left is the share of it left with the turn on it, in whole percents: the tighter of memory and
 	// processors (roomLeft). Measured is false for a host whose measurements do not say.
 	Left     float64
@@ -63,6 +66,7 @@ func (e *Engine) BotRoomsTx(ctx context.Context, tx pgx.Tx, hosts []string) ([]B
 			r.Short = host + " is short of memory: programs have been waiting for it, or swap has grown fast"
 		}
 		r.OnlyCPU = r.Short != "" && !c.short && c.fitsButForCPU(turn)
+		r.Holds = ok && c.holds()
 		out = append(out, r)
 	}
 	last := func(b bool) int {
@@ -75,6 +79,15 @@ func (e *Engine) BotRoomsTx(ctx context.Context, tx pgx.Tx, hosts []string) ([]B
 		return cmp.Or(cmp.Compare(last(a.Short != ""), last(b.Short != "")), cmp.Compare(last(!a.Measured), last(!b.Measured)), cmp.Compare(b.Left, a.Left))
 	})
 	return out, nil
+}
+
+// holds says whether the host keeps to its limits on memory as it is now. An agent that is loaded there is in what the host
+// uses already, so going on with it adds nothing, and what else starts there does not depend on it. Elsewhere it would be
+// loaded anew, and this one stays loaded until that is done.
+func (c *capacity) holds() bool {
+	d := *c
+	d.runs = nil
+	return !c.short && d.fitsButForCPU(candidate{})
 }
 
 // fitsButForCPU says whether k would fit the host's limits if none of them were on its processors.

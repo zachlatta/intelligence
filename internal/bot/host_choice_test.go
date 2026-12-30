@@ -157,6 +157,16 @@ func TestTurnsThatStartTogetherSpread(t *testing.T) {
 	}
 }
 
+// turnsStart has n turns of other bots start on host, which its newest minute does not show yet.
+func (f *engineFixture) turnsStart(host string, n int) {
+	f.t.Helper()
+	for i := range n {
+		slug := fmt.Sprintf("wren-%d", i)
+		f.botOff(f.ann, slug)
+		f.exec(`UPDATE bot_turns SET status = 'running', host = $2, runtime = 'paseo', started_at = $3 WHERE id = $1`, f.say(slug, "", "Hi"), host, f.clock.Now().Add(time.Second))
+	}
+}
+
 func TestAWarmAgentKeepsItsBotUntilItsHostIsShortOfMemory(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
@@ -165,13 +175,21 @@ func TestAWarmAgentKeepsItsBotUntilItsHostIsShortOfMemory(t *testing.T) {
 	}{
 		"the other has more room": {func(f *engineFixture) { f.loads(load{70, 60}, load{5, 5}) }, "host-1"},
 		"short of memory":         {func(f *engineFixture) { f.loads(load{90, 10}, busier) }, "host-2"},
-		"short of CPU":            {func(f *engineFixture) { f.loads(load{20, 95}, busier) }, "host-1"},
-		"short of both":           {func(f *engineFixture) { f.loads(load{90, 95}, busier) }, "host-2"},
+		"no memory for one more":  {func(f *engineFixture) { f.loads(load{78, 10}, busier); f.turnsStart("host-1", 1) }, "host-1"},
+		"nor processors":          {func(f *engineFixture) { f.loads(load{78, 95}, busier); f.turnsStart("host-1", 1) }, "host-1"},
+		"many others start there": {func(f *engineFixture) { f.loads(load{60, 10}, busier); f.turnsStart("host-1", 9) }, "host-1"},
+		"no memory for one more, and its agent is closed": {func(f *engineFixture) {
+			f.agent("agent-1", "closed", 0, "")
+			f.loads(load{78, 10}, busier)
+			f.turnsStart("host-1", 1)
+		}, "host-2"},
+		"short of CPU":  {func(f *engineFixture) { f.loads(load{20, 95}, busier) }, "host-1"},
+		"short of both": {func(f *engineFixture) { f.loads(load{90, 95}, busier) }, "host-2"},
 		"programs wait for memory": {func(f *engineFixture) {
 			for range 2 {
 				f.clock.Add(time.Minute)
-				f.loads(calm, busier)
-				f.minute("host-1", calm, 40)
+				f.loads(load{76, 20}, busier)
+				f.minute("host-1", load{76, 20}, 40)
 			}
 		}, "host-2"},
 		"it measures itself no more": {func(f *engineFixture) {

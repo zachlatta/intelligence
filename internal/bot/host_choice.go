@@ -91,6 +91,7 @@ type placing struct {
 	prefer string // where the bot's folder is
 	warm   bool   // an agent or gate there may go on with the work: it stays there while that host is not short of room
 	agent  bool   // it is an agent: it stays also while that host is short of processors alone, since elsewhere it would start over
+	loaded bool   // and one that is loaded: it stays also while that host only has no memory for one more
 	stay   bool   // it stays there however full that is: its agent is at work there, or a keep_host bot's gate on its good host
 }
 
@@ -108,7 +109,7 @@ func (p PaseoLauncher) hosts(ctx context.Context, tx pgx.Tx, account int64, at p
 	}
 	out := make([]string, 0, len(rooms))
 	for _, r := range rooms {
-		if there && r.Host == at.prefer && (at.stay || at.warm && r.Short == "" || at.agent && r.OnlyCPU) {
+		if there && r.Host == at.prefer && (at.stay || at.warm && r.Short == "" || at.agent && r.OnlyCPU || at.loaded && r.Holds) {
 			out = slices.Insert(out, 0, r.Host)
 			continue
 		}

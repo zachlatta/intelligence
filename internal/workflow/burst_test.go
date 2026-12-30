@@ -134,6 +134,15 @@ func TestShortOfMemoryTakesMoreThanOneMinuteAndEndsAfterFiveClear(t *testing.T) 
 			t.Errorf("%s: short of memory = %v, want %v", tc.name, got, tc.want)
 		}
 	}
+	for free, want := range map[int64]bool{2: true, 6: true, 7: false, 16: false} { // of 24 GiB
+		ms := memoryMinutes([]float64{40, 40}, nil)
+		for i := range ms {
+			ms[i].MemAvailable = free * testGiB
+		}
+		if got := checkedLimits().shortOfMemory(ms); got != want {
+			t.Errorf("programs wait with %d GiB free: short of memory = %v, want %v", free, got, want)
+		}
+	}
 }
 
 func TestOnlyHeavyRunsWaitWhileTheHostIsShortOfMemory(t *testing.T) {

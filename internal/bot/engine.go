@@ -77,11 +77,11 @@ type StartSpec struct {
 	Bot       Bot
 	Now       time.Time
 	ReuseHost string
-	// Warm: an agent on ReuseHost may go on with the turn. AtWork: it is at work there now. GateHost is the host whose
+	// Warm: an agent on ReuseHost may go on with the turn. Loaded: it is loaded there, idle or not. AtWork: it is at work there now. GateHost is the host whose
 	// gate woke the turn, "" without one. A launcher that chooses among hosts weighs them (placing).
-	Warm, AtWork bool
-	GateHost     string
-	Lane         string // the turn's lane, which runs on one host at a time
+	Warm, Loaded, AtWork bool
+	GateHost             string
+	Lane                 string // the turn's lane, which runs on one host at a time
 	// OnlyHost, when set, is the one host the turn may go to, if it may at all: the lane's last agent goes on there.
 	OnlyHost string
 	// Placed, when set, completes Args for host, where the turn starts: a launcher calls it once, last before it queues the start.
@@ -218,9 +218,10 @@ func (p PaseoLauncher) placeTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (s
 		}
 		return host, s.modelOn(ctx, tx, host)
 	}
-	at := placing{bot: s.Bot, prefer: s.ReuseHost, warm: s.Warm, agent: s.Warm, stay: s.AtWork}
+	at := placing{bot: s.Bot, prefer: s.ReuseHost, warm: s.Warm, agent: s.Warm, loaded: s.Loaded, stay: s.AtWork}
 	if s.GateHost != "" && !s.AtWork && !s.Bot.KeepHost {
-		at.prefer, at.warm, at.agent = s.GateHost, true, s.Warm && s.GateHost == s.ReuseHost
+		there := s.GateHost == s.ReuseHost
+		at.prefer, at.warm, at.agent, at.loaded = s.GateHost, true, s.Warm && there, s.Loaded && there
 	}
 	hosts, err := p.hosts(ctx, tx, s.Account, at, s.Now)
 	if err != nil {
@@ -1209,6 +1210,7 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: placed, Now: now, ReuseHost: prevHost, Args: &args, MainFolderBusy: mainBusy, Topic: t.Kind == KindComms, Before: before,
 			Lane: lane, Session: kept, Warm: args.ReuseAgentID != "" || mayContinue && group != ""}
 		spec.AtWork = spec.Warm && prevAgentStatus == "running"
+		spec.Loaded = spec.Warm && prevAgentStatus != "" && prevAgentStatus != "closed" && prevAgentStatus != "error"
 		if spec.GateHost, err = gateRanOn(ctx, tx, t.ID); err != nil {
 			return nil, err
 		}

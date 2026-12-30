@@ -199,11 +199,14 @@ type recentMinute struct {
 // tells is swap growing fast, or programs waiting for memory. A single minute of either also comes
 // in a calm hour, so it takes two within five minutes, and then five minutes without one to end, so
 // that the queue does not open and close with every reading.
+//
+// Programs also wait for memory at the limit of their own container, which the host's reading counts
+// too: with over a quarter of its memory free, the host is not the one that lacks it.
 func (l Limits) shortOfMemory(ms []recentMinute) bool {
 	var tight []time.Time
 	short := false
 	for i, m := range ms {
-		if l.PressurePct > 0 && m.Pressure != nil && *m.Pressure >= l.PressurePct ||
+		if l.PressurePct > 0 && m.Pressure != nil && *m.Pressure >= l.PressurePct && m.MemAvailable <= m.MemTotal/4 ||
 			l.SwapGrowthPct > 0 && swapGrowth(ms[:i+1]) >= l.SwapGrowthPct {
 			tight = append(tight, m.At)
 		}

@@ -4144,7 +4144,8 @@ only these checks keep waiting; neither do runs that skip the queue.
   (“heavy runs start one at a time, each once a minute's measurement shows the one before it”),
   unless every run could be at its peak at once with memory below `WORKFLOW_QUEUE_MEM_PCT` (80%).
 - **Not while the host is short of memory.** A minute is tight when programs waited for memory in 10%
-  or more of its worst ten seconds (`host_minutes.psi_mem_some`; not on macOS), or when swap in use
+  or more of its worst ten seconds (`host_minutes.psi_mem_some`; not on macOS) with a quarter of the host's
+  memory free or less (with more, it is a container at its own limit that waits), or when swap in use
   grew by 8% of the host's memory within five minutes. Two tight minutes within five hold heavy
   starts, and five minutes in a row without one release them, so a single spike neither closes nor
   opens the queue. How full swap is does not count: pages swapped out long ago stay out.
