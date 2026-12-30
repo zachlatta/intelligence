@@ -2,6 +2,7 @@
 package forecast
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"time"
@@ -30,15 +31,29 @@ type Meter struct {
 }
 
 type Gap struct {
-	Provider      string
 	After, Refill time.Duration
 	Short         float64
+}
+
+// Load is what one pace asks of a provider: its first gap in the coming
+// week, if any, and how many more plans a whole week at that pace takes.
+type Load struct {
+	Gap
+	Extra int
+}
+
+// Need is a provider that runs out or falls short at one of the two paces.
+// Refill is its soonest one.
+type Need struct {
+	Provider   string
+	Slow, Fast Load
+	Refill     time.Duration
 }
 
 type Outlook struct {
 	DayRate, WeekRate float64
 	Ready             bool
-	Slow, Fast        Gap
+	Tight             []Need // the first to run out comes first
 	Early, Needed     []string
 }
 
@@ -329,6 +344,24 @@ func project(now time.Time, pool []Supply, rate float64) Gap {
 	return Gap{}
 }
 
+// Each plan supplies its usable points once a week. The tolerance keeps
+// binary rounding from adding a plan when the demand is a whole number.
+func extraPlans(weekly float64, plans int) int {
+	return max(0, int(math.Ceil(weekly/Usable-1e-9))-plans)
+}
+
+// Order by the faster pace, to the minute, as the page shows it. A provider
+// that is short but doesn't run out this week comes last.
+func compareNeeds(a, b Need) int {
+	out := func(g Gap) time.Duration {
+		if g.Short == 0 {
+			return Week
+		}
+		return g.After.Round(time.Minute)
+	}
+	return cmp.Or(cmp.Compare(out(a.Fast.Gap), out(b.Fast.Gap)), cmp.Compare(out(a.Slow.Gap), out(b.Slow.Gap)), cmp.Compare(a.Provider, b.Provider))
+}
+
 // Forecast keeps the provider mix of the last day at both observed
 // overall rates. A new login contributes only changes since its first read.
 func Forecast(now time.Time, meters []Meter) Outlook {
@@ -374,18 +407,18 @@ func Forecast(now time.Time, meters []Meter) Outlook {
 	}
 	out.Ready = true
 	out.DayRate, out.WeekRate = daily, weekly
-	first := func(total float64) Gap {
-		var earliest Gap
-		for provider, pool := range pools {
-			gap := project(now, slices.Clone(pool), total*rates[provider]/daily)
-			if gap.Short > 0 && (earliest.Short == 0 || gap.After < earliest.After || (gap.After == earliest.After && provider < earliest.Provider)) {
-				earliest = gap
-				earliest.Provider = provider
-			}
+	for provider, pool := range pools {
+		load := func(total float64) Load {
+			rate := total * rates[provider] / daily
+			return Load{Gap: project(now, slices.Clone(pool), rate), Extra: extraPlans(rate*7, len(pool))}
 		}
-		return earliest
+		n := Need{Provider: provider, Slow: load(min(weekly, daily)), Fast: load(max(weekly, daily))}
+		if n.Fast.Extra == 0 && n.Fast.Short == 0 {
+			continue
+		}
+		n.Refill = slices.MinFunc(pool, func(a, b Supply) int { return a.Reset.Compare(b.Reset) }).Reset.Sub(now)
+		out.Tight = append(out.Tight, n)
 	}
-	out.Slow = first(min(weekly, daily))
-	out.Fast = first(max(weekly, daily))
+	slices.SortFunc(out.Tight, compareNeeds)
 	return out
 }

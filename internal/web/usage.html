@@ -126,10 +126,12 @@
       <span class="meta">{{if .Read}}Average of {{.Read}} fresh main weekly limit{{if ne .Read 1}}s{{end}}{{if .Unknown}} · {{end}}{{end}}{{if .Unknown}}{{.Unknown}} unknown{{end}}</span>
     </div>
   </div>
-  <p class="verdict{{if .Short}} warn{{end}}">{{.Verdict}}</p>
+  {{range .Verdicts}}<p class="verdict{{if .Warn}} warn{{end}}">{{.Text}}</p>{{end}}
   {{range .Warnings}}<p class="warn">{{.}}</p>{{end}}
+  {{range .Notes}}<p class="meta">{{.}}</p>{{end}}
   <p class="meta">{{if .Rates}}{{.Rates}}.{{else}}24h and 7d rates unavailable.{{end}}
-    Assumes today’s share of work per provider, {{.Usable}} usable points per login and scheduled refills only.</p>
+    Assumes today’s share of work per provider, {{.Usable}} usable points per plan and scheduled refills only.
+    Extra plans are counted at the same size as the current ones. Work held back by an empty plan is not seen, so the real need can be higher.</p>
   <div class="fee-actions">
     <details name="plan-info"><summary>By provider</summary>
       <div id="fee-split">{{range .Split}}<p>{{.}}</p>{{end}}</div>

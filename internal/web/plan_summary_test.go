@@ -2,6 +2,7 @@ package web
 
 import (
 	"html"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -30,7 +31,7 @@ func TestSubscriptionSummary(t *testing.T) {
 	}
 	cards[2].Windows[0].Stale = true
 	s := summarize(now, list, cards, nil)
-	if s.Amount != "At least EUR 3 + $11.25" || s.Missing != 1 || len(s.Split) != 2 || s.Used != "45%" || s.Left != "55%" || s.Unknown != 1 || s.Read != 2 || len(s.Warnings) != 1 || !strings.Contains(s.Warnings[0], "special") || !strings.Contains(s.Verdict, "Not enough") {
+	if s.Amount != "At least EUR 3 + $11.25" || s.Missing != 1 || len(s.Split) != 2 || s.Used != "45%" || s.Left != "55%" || s.Unknown != 1 || s.Read != 2 || len(s.Warnings) != 1 || !strings.Contains(s.Warnings[0], "special") || !strings.Contains(verdictText(s.Verdicts), "Not enough") {
 		t.Fatalf("%+v", s)
 	}
 	cards[0].Windows[0].Elapsed = true
@@ -44,29 +45,108 @@ func TestSubscriptionSummary(t *testing.T) {
 	}
 }
 
+func verdictText(lines []planLine) string {
+	var texts []string
+	for _, l := range lines {
+		texts = append(texts, l.Text)
+	}
+	return strings.Join(texts, " ")
+}
+
 func TestPlanVerdict(t *testing.T) {
 	t.Parallel()
-	tiny := forecast.Gap{Provider: "claude", Short: 0.4, Refill: 30 * time.Second}
-	if got := planVerdict(forecast.Outlook{Ready: true, Fast: tiny, Slow: tiny}); !strings.Contains(got, "under a minute") || strings.Contains(got, "1 points") {
-		t.Errorf("near reset: %s", got)
+	const h = time.Hour
+	load := func(extra int, after, refill time.Duration) forecast.Load {
+		return forecast.Load{Extra: extra, Gap: forecast.Gap{After: after, Refill: refill, Short: 7}}
 	}
-	gap := forecast.Gap{Provider: "codex", Short: 20, After: 3 * time.Hour, Refill: 8 * time.Hour}
+	lasts := func(extra int) forecast.Load { return forecast.Load{Extra: extra} }
+	need := func(provider string, slow, fast forecast.Load) forecast.Need {
+		return forecast.Need{Provider: provider, Slow: slow, Fast: fast, Refill: 52 * h}
+	}
 	for _, tc := range []struct {
-		f    forecast.Outlook
-		text []string
+		name  string
+		needs []forecast.Need
+		want  []planLine
 	}{
-		{forecast.Outlook{}, []string{"Not enough"}},
-		{forecast.Outlook{Ready: true}, []string{"Enough", "7 days"}},
-		{forecast.Outlook{Ready: true, Fast: gap}, []string{"Codex", "3h", "20 points", "8h", "slower"}},
-		{forecast.Outlook{Ready: true, Fast: gap, Slow: forecast.Gap{Provider: "codex", Short: 10, After: 5 * time.Hour, Refill: 8 * time.Hour}}, []string{"3h–5h", "10–20 points", "8h"}},
-		{forecast.Outlook{Ready: true, Fast: gap, Slow: forecast.Gap{Provider: "claude", Short: 4, After: 12 * time.Hour, Refill: 18 * time.Hour}}, []string{"Claude", "4 points", "Codex", "20 points"}},
+		{"enough", nil, []planLine{{Text: "Enough for the next 7 days at both rates."}}},
+		{"short before the refill", []forecast.Need{need("claude", load(2, 37*h, 52*h), load(4, 26*h, 52*h))},
+			[]planLine{{"Claude needs 2–4 more plans to keep going all week. It runs out in 1d 2h to 1d 13h, then refills in 2d 4h.", true}}},
+		{"one plan, same time", []forecast.Need{need("claude", load(1, 26*h, 52*h), load(1, 26*h, 52*h))},
+			[]planLine{{"Claude needs 1 more plan to keep going all week. It runs out in 1d 2h, then refills in 2d 4h.", true}}},
+		{"same count, out now", []forecast.Need{need("codex", load(2, 0, 90*time.Minute), load(2, 0, 90*time.Minute))},
+			[]planLine{{"Codex needs 2 more plans to keep going all week. It is out now and refills in 1h 30m.", true}}},
+		{"refill within a minute", []forecast.Need{need("codex", load(1, 0, 20*time.Second), load(1, 0, 20*time.Second))},
+			[]planLine{{"Codex needs 1 more plan to keep going all week. It is out now and refills in under a minute.", true}}},
+		{"short without running out", []forecast.Need{need("claude", lasts(1), lasts(2))},
+			[]planLine{{"Claude needs 1–2 more plans to keep going all week. What is left lasts the next 7 days, with the next refill in 2d 4h.", true}}},
+		{"different refills", []forecast.Need{need("claude", load(1, 60*h, 70*h), load(1, 45*time.Minute, 5*h))},
+			[]planLine{{"Claude needs 1 more plan to keep going all week. At the faster pace it runs out in 45m, then refills in 5h 0m. At the slower pace it runs out in 2d 12h, then refills in 2d 22h.", true}}},
+		{"gap only", []forecast.Need{need("claude", load(0, 37*h, 52*h), load(0, 26*h, 52*h))},
+			[]planLine{{"Claude has enough for the week, so no extra plan is needed. It runs out in 1d 2h to 1d 13h, then refills in 2d 4h.", false}}},
+		{"gap at the faster pace only", []forecast.Need{need("claude", lasts(0), load(0, 26*h, 52*h))},
+			[]planLine{{"Claude has enough for the week, so no extra plan is needed. At the faster pace it runs out in 1d 2h, then refills in 2d 4h. At the slower pace it lasts the next 7 days.", false}}},
+		{"faster pace short", []forecast.Need{need("codex", lasts(0), load(1, 5*h, 52*h))},
+			[]planLine{{"Codex fits the slower pace over the week, but needs 1 more plan at the faster one. At the faster pace it runs out in 5h 0m, then refills in 2d 4h. At the slower pace it lasts the next 7 days.", true}}},
+		{"two providers", []forecast.Need{need("codex", load(1, 3*h, 52*h), load(1, 3*h, 52*h)), need("claude", load(2, 9*h, 52*h), load(3, 9*h, 52*h))},
+			[]planLine{
+				{"Codex needs 1 more plan to keep going all week. It runs out in 3h 0m, then refills in 2d 4h.", true},
+				{"Claude needs 2–3 more plans to keep going all week. It runs out in 9h 0m, then refills in 2d 4h.", true},
+			}},
 	} {
-		got := planVerdict(tc.f)
-		for _, part := range tc.text {
-			if !strings.Contains(got, part) {
-				t.Errorf("missing %s in %s", part, got)
-			}
+		got := planVerdict(forecast.Outlook{Ready: true, Tight: tc.needs})
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s:\ngot  %+v\nwant %+v", tc.name, got, tc.want)
 		}
+		if strings.Contains(verdictText(got), "point") {
+			t.Errorf("%s: points in %+v", tc.name, got)
+		}
+	}
+	if got := planVerdict(forecast.Outlook{}); len(got) != 1 || got[0].Warn || !strings.Contains(got[0].Text, "Not enough") {
+		t.Errorf("not ready: %+v", got)
+	}
+}
+
+func TestSummaryWarnsOnlyForAction(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2032, 3, 2, 12, 0, 0, 0, time.UTC)
+	window := func(id string, used float64) fleet.PlanWindow {
+		left := 100 - used
+		return fleet.PlanWindow{ID: id, LastObserved: now, UsedPct: used, RemainingPct: &left, ResetsAt: now.Add(48 * time.Hour)}
+	}
+	groups := func(used float64) planSummary {
+		var list []subscription
+		var cards []planCard
+		for _, login := range []string{"alice@example.com", "bob@example.com"} {
+			list = append(list, subscription{Provider: "antigravity", Login: login})
+			cards = append(cards, planCard{Plan: fleet.Plan{Provider: "antigravity", Account: login, Windows: []fleet.PlanWindow{window("group/7d", used)}}})
+			used = 5
+		}
+		return summarize(now, list, cards, nil)
+	}
+	separate := []string{"Antigravity reports separate weekly groups only."}
+	if s := groups(89); len(s.Warnings) != 0 || !slices.Equal(s.Notes, separate) {
+		t.Errorf("groups with room: %+v", s)
+	}
+	if s := groups(90); len(s.Warnings) != 1 || !strings.Contains(s.Warnings[0], "10% left") || !slices.Equal(s.Notes, separate) {
+		t.Errorf("group nearly used up: %+v", s)
+	}
+	// An early refill in the last hours, then more use.
+	refilled := func(before float64) planSummary {
+		var runs []fleet.WeeklyReading
+		for i, used := range []float64{before - 10, before, 0, 6, 12} {
+			at := now.Add(time.Duration(i-4) * time.Hour)
+			runs = append(runs, fleet.WeeklyReading{First: at, Last: at.Add(30 * time.Minute), Reset: now.Add(48 * time.Hour), Used: used, Count: 6})
+		}
+		runs[4].First, runs[4].Last = now.Add(-30*time.Minute), now
+		return summarize(now, []subscription{{Provider: "codex", Login: "a"}},
+			[]planCard{{Plan: fleet.Plan{Provider: "codex", Account: "a", Windows: []fleet.PlanWindow{window("7d", 12)}}}},
+			[]fleet.Series{{Provider: "codex", Account: "a", Window: "7d", Weekly: runs}})
+	}
+	if s := refilled(30); len(s.Warnings) != 0 || len(s.Notes) != 1 || !strings.Contains(s.Notes[0], "refilled early") {
+		t.Errorf("refill not needed: %+v", s)
+	}
+	if s := refilled(90); len(s.Notes) != 0 || len(s.Warnings) != 1 || !strings.Contains(s.Warnings[0], "needed an early refill") {
+		t.Errorf("refill needed: %+v", s)
 	}
 }
 
@@ -87,7 +167,7 @@ func TestWeeklySummaryCoverage(t *testing.T) {
 	check := func(subs []subscription, verdict string) {
 		t.Helper()
 		s := summarize(now, subs, cards, hist)
-		if !strings.Contains(s.Verdict, verdict) {
+		if !strings.Contains(verdictText(s.Verdicts), verdict) {
 			t.Errorf("want %q in %+v", verdict, s)
 		}
 	}
@@ -123,7 +203,7 @@ func TestPlansSummaryPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := html.UnescapeString(get(t, h, "/usage?days=1", nil).Body.String())
-	for _, want := range []string{"id=\"plan-summary\"", "EUR 8 + $12.34", "30%", "70% left", "2 unknown", "<b>muse</b> · muse@example.com", "Not enough", "2032-03-04", "Average", "24h", "7d", "share"} {
+	for _, want := range []string{"id=\"plan-summary\"", "EUR 8 + $12.34", "30%", "70% left", "2 unknown", "<b>muse</b> · muse@example.com", "Not enough", "2032-03-04", "Average", "24h", "7d", "share", "same size", "real need can be higher"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("missing %q", want)
 		}

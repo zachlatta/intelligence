@@ -9,6 +9,40 @@ import (
 	"github.com/zachlatta/intelligence/internal/web/webtest"
 )
 
+const outlookSeed = `
+CREATE TEMP TABLE demo (provider text, login text, win text, reset_h int, base int, rate int, prev_rate int);
+INSERT INTO demo VALUES
+  ('claude','alice@example.com','7d',74,0,19,11),
+  ('claude','bob@example.com','7d',98,0,18,10),
+  ('codex','alice@example.com','7d',20,45,8,5),
+  ('codex','bob@example.com','7d',44,53,8,5),
+  ('antigravity','alice@example.com','group/7d',90,0,6,6);
+UPDATE provider_plan_settings SET enabled=true WHERE provider='antigravity';
+INSERT INTO usage_accounts (provider,account,label,plan,first_seen,last_seen)
+SELECT provider,login,login,'Pro',now()-interval '20 days',now() FROM demo;
+INSERT INTO usage_sources (host,provider,account,ok,auth_source,received_at,observed_at)
+SELECT 'host-1',provider,login,true,'cswap',now(),now() FROM demo;
+-- Hourly readings for a week, with one scheduled refill in each login.
+INSERT INTO usage_readings (provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed,observations)
+SELECT provider,login,win,604800,
+       CASE WHEN h < 168-reset_h THEN base + round((168-reset_h-h)*rate/24.0) ELSE round((336-reset_h-h)*prev_rate/24.0) END,
+       now() + make_interval(hours => CASE WHEN h < 168-reset_h THEN reset_h ELSE reset_h-168 END, mins => 30),
+       now() - make_interval(hours => h, mins => 20), now() - make_interval(hours => h), 3
+FROM demo, generate_series(0,167) h;
+`
+
+// Claude is short of plans, Codex only has a gap before a refill, and
+// Antigravity has no main weekly window.
+func TestPlansOutlookBrowser(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	webtest.SendReport(t, h, webtest.WorkflowReport())
+	if _, err := d.Owner.Exec(t.Context(), outlookSeed); err != nil {
+		t.Fatal(err)
+	}
+	runPlansScript(t, h, "outlook")
+}
+
 func TestPlansBrowser(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
@@ -39,9 +73,14 @@ VALUES ('host-1','claude','','logged_out','transcript',now(),now());
 	if err != nil {
 		t.Fatal(err)
 	}
+	runPlansScript(t, h, "logins")
+}
+
+func runPlansScript(t *testing.T, h *testServer, mode string) {
+	t.Helper()
 	srv := httptest.NewServer(h)
 	defer srv.Close()
-	skipped, out, err := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}.Run(t.Context(), filepath.Join("testdata", "plans_browser.py"), srv.URL, h.Cookie.Name, h.Cookie.Value)
+	skipped, out, err := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}.Run(t.Context(), filepath.Join("testdata", "plans_browser.py"), srv.URL, h.Cookie.Name, h.Cookie.Value, mode)
 	if skipped {
 		t.Skip(out)
 	}

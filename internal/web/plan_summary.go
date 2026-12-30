@@ -14,11 +14,17 @@ import (
 )
 
 type planSummary struct {
-	Subscriptions                      []subscription
-	Amount, Used, Left, Verdict, Rates string
-	Missing, Read, Unknown, Usable     int
-	Split, Warnings                    []string
-	Short                              bool
+	Subscriptions                  []subscription
+	Amount, Used, Left, Rates      string
+	Missing, Read, Unknown, Usable int
+	Verdicts                       []planLine
+	// Warnings ask for something to be done. Notes don't.
+	Split, Warnings, Notes []string
+}
+
+type planLine struct {
+	Text string
+	Warn bool
 }
 
 func providerName(id string) string {
@@ -114,7 +120,9 @@ func summarize(now time.Time, list []subscription, cards []planCard, hist []flee
 		}
 		if !main && group {
 			groupOnly++
-			s.Warnings = append(s.Warnings, providerName(sub.Provider)+" reports separate weekly groups only.")
+			if note := providerName(sub.Provider) + " reports separate weekly groups only."; !slices.Contains(s.Notes, note) {
+				s.Notes = append(s.Notes, note)
+			}
 		}
 	}
 	for _, provider := range slices.Sorted(maps.Keys(byProvider)) {
@@ -137,63 +145,75 @@ func summarize(now time.Time, list []subscription, cards []planCard, hist []flee
 	if f.Ready {
 		s.Rates = fmt.Sprintf("24h pace %.1f · 7d pace %.1f points/day", f.DayRate, f.WeekRate)
 	}
-	s.Verdict = planVerdict(f)
-	s.Short = f.Ready && f.Fast.Short > 0
+	s.Verdicts = planVerdict(f)
 	for _, provider := range f.Early {
-		warning := providerName(provider) + " refilled early this week."
 		if slices.Contains(f.Needed, provider) {
-			warning = providerName(provider) + " needed an early refill to cover this week’s usage."
+			s.Warnings = append(s.Warnings, providerName(provider)+" needed an early refill to cover this week’s usage.")
+		} else {
+			s.Notes = append(s.Notes, providerName(provider)+" refilled early this week.")
 		}
-		s.Warnings = append(s.Warnings, warning)
 	}
 	return s
 }
 
-func planVerdict(f forecast.Outlook) string {
+// planVerdict gives each provider that needs plans or runs out a line of its
+// own. Only one that needs plans is a warning.
+func planVerdict(f forecast.Outlook) []planLine {
 	if !f.Ready {
-		return "Not enough recent data to forecast the next 7 days."
+		return []planLine{{Text: "Not enough recent data to forecast the next 7 days."}}
 	}
-	if f.Fast.Short == 0 {
-		return "Enough for the next 7 days at both rates."
+	if len(f.Tight) == 0 {
+		return []planLine{{Text: "Enough for the next 7 days at both rates."}}
 	}
-	span := func(d time.Duration) string {
-		if d < time.Minute {
-			return "now"
+	var lines []planLine
+	for _, n := range f.Tight {
+		lines = append(lines, planLine{Text: providerName(n.Provider) + " " + weekNeed(n) + " " + runOut(n), Warn: n.Fast.Extra > 0})
+	}
+	return lines
+}
+
+func weekNeed(n forecast.Need) string {
+	slow, fast := n.Slow.Extra, n.Fast.Extra
+	if fast == 0 {
+		return "has enough for the week, so no extra plan is needed."
+	}
+	count := strconv.Itoa(fast)
+	if slow > 0 && slow < fast {
+		count = fmt.Sprintf("%d–%d", slow, fast)
+	}
+	plans := count + " more plans"
+	if fast == 1 {
+		plans = "1 more plan"
+	}
+	if slow == 0 {
+		return "fits the slower pace over the week, but needs " + plans + " at the faster one."
+	}
+	return "needs " + plans + " to keep going all week."
+}
+
+func runOut(n forecast.Need) string {
+	slow, fast := n.Slow.Gap, n.Fast.Gap
+	refill := func(d time.Duration) string {
+		if text := inDuration(d); text != "now" {
+			return text
 		}
-		if d < time.Hour {
-			return fmt.Sprintf("%dm", int(d.Minutes()))
-		}
-		return fmt.Sprintf("%.0fh", d.Hours())
+		return "in under a minute"
 	}
-	between := func(a, b string) string {
-		if a == b {
-			return a
-		}
-		return a + "–" + b
+	at := func(g forecast.Gap) string {
+		return "it runs out " + inDuration(g.After) + ", then refills " + refill(g.Refill) + "."
 	}
-	describe := func(g, end forecast.Gap) string {
-		when := "in " + between(span(g.After), span(end.After))
-		if span(g.After) == "now" {
-			when = "now"
-		}
-		points := func(n float64) string { return fmt.Sprintf("%.0f", max(1, n)) }
-		short := between(points(end.Short), points(g.Short))
-		unit := "points"
-		if short == "1" {
-			unit = "point"
-		}
-		refill := span(g.Refill)
-		if refill == "now" {
-			refill = "under a minute"
-		}
-		return fmt.Sprintf("%s runs out %s, about %s %s short until its refill in %s", providerName(g.Provider), when, short, unit, refill)
+	first, last := inDuration(fast.After), inDuration(slow.After)
+	switch {
+	case fast.Short == 0:
+		return "What is left lasts the next 7 days, with the next refill " + refill(n.Refill) + "."
+	case first == "now":
+		return "It is out now and refills " + refill(fast.Refill) + "."
+	case slow.Short == 0:
+		return "At the faster pace " + at(fast) + " At the slower pace it lasts the next 7 days."
+	case slow.Refill != fast.Refill:
+		return "At the faster pace " + at(fast) + " At the slower pace " + at(slow)
+	case first != last:
+		first += " to " + strings.TrimPrefix(last, "in ")
 	}
-	fast := describe(f.Fast, f.Fast)
-	if f.Slow.Short == 0 {
-		return fast + " at the faster pace, but the slower pace fits."
-	}
-	if f.Fast.Provider == f.Slow.Provider && f.Fast.Refill == f.Slow.Refill {
-		return describe(f.Fast, f.Slow) + "."
-	}
-	return "At the faster pace " + fast + ", and at the slower pace " + describe(f.Slow, f.Slow) + "."
+	return "It runs out " + first + ", then refills " + refill(fast.Refill) + "."
 }

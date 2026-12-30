@@ -1,9 +1,42 @@
 """Real pages on a throwaway database. Broker writes are intercepted in the browser."""
+import re
 import sys
 from urllib.parse import urlparse
 from playwright.sync_api import sync_playwright, expect
 
-base, name, value = sys.argv[1:4]
+base, name, value, mode = sys.argv[1:5]
+
+
+CAVEATS = ["share of work per provider", "same size as the current ones", "real need can be higher"]
+
+
+def check_outlook(browser, width, scheme):
+    ctx = browser.new_context(viewport={"width": width, "height": 820}, color_scheme=scheme, has_touch=width < 600)
+    ctx.add_cookies([{"name": name, "value": value, "url": base}])
+    page = ctx.new_page()
+    page.set_default_timeout(5000)
+    page.goto(base + "/usage")
+    summary = page.locator("#plan-summary")
+    verdicts = summary.locator(".verdict")
+    # Codex runs out first, but only Claude needs something done.
+    expect(verdicts).to_have_count(2)
+    expect(verdicts.nth(0)).to_have_text(re.compile(
+        r"^Codex has enough for the week, so no extra plan is needed\. It runs out in \dh \d+m( to \dh \d+m)?, then refills in 20h \d+m\.$"))
+    expect(verdicts.nth(1)).to_have_text(re.compile(
+        r"^Claude needs 1 more plan to keep going all week\. It runs out in 1d \d+h( to \dd \d+h)?, then refills in 3d 2h\.$"))
+    assert "point" not in " ".join(verdicts.all_text_contents())
+    expect(summary.locator("p.warn")).to_have_count(1)
+    expect(summary.locator("p.warn")).to_contain_text("Claude needs")
+    note = summary.locator("p.meta", has_text="Antigravity reports separate weekly groups only.")
+    expect(note).to_have_count(1)
+    color = "el => getComputedStyle(el).color"
+    red = verdicts.nth(1).evaluate(color)
+    assert red not in [verdicts.nth(0).evaluate(color), note.evaluate(color)]
+    for item in CAVEATS + ["points/day"]:
+        expect(page.locator("#plan-summary > p.meta").last).to_contain_text(item)
+    assert summary.evaluate("el => el.scrollWidth <= el.clientWidth")
+    ctx.close()
+    print(width, scheme, "outlook passed")
 
 
 def check(browser, width, scheme):
@@ -30,6 +63,10 @@ def check(browser, width, scheme):
     summary = page.locator("#plan-summary")
     expect(summary).to_contain_text("18.5%")
     expect(summary).to_contain_text("1 unknown")
+    expect(summary.locator(".verdict")).to_contain_text("Not enough recent data")
+    expect(summary.locator("p.warn")).to_have_count(0)
+    for item in CAVEATS:
+        expect(summary).to_contain_text(item)
     if width < 600:
         # Keep the amount and its unit on one line even for fractional values.
         assert summary.locator(".plan-numbers small").evaluate("el => el.getClientRects().length === 1")
@@ -176,5 +213,5 @@ with sync_playwright() as p:
     browser = p.chromium.launch()
     for size in [1440, 390]:
         for theme in ["light", "dark"]:
-            check(browser, size, theme)
+            (check_outlook if mode == "outlook" else check)(browser, size, theme)
     browser.close()

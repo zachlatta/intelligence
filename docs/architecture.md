@@ -1161,8 +1161,14 @@ per day. It ignores decreases until a scheduled reset or a fall of five points c
 by the next run or a sustained final reading. The first observed balance is a baseline.
 Each provider gets its most recent day's fraction of the total rate at both speeds.
 The projection uses balances expiring soonest first, up to the broker reserve, over the
-next seven days. Replaying observed demand without early refills checks whether those
-refills were necessary. Login limits differ in size, so a point represents one percent
+next seven days. Extra plans are each provider's weekly demand at either speed divided by
+the usable points of one plan, rounded up, less the plans it has now. Providers are listed
+with the first to run out first. One with enough for the week can still run out before a
+refill when its refills are badly spread: that needs no plan, and is not a warning. The
+count assumes extra plans of the same size as the current ones. Work held back by an empty
+plan never becomes use, so the real need can be higher. Replaying observed demand without
+early refills checks whether those refills were necessary; only one that was is a warning.
+Login limits differ in size, so a point represents one percent
 of a login's weekly allowance and has no fixed token or dollar equivalent.
 
 ### Activity estimates

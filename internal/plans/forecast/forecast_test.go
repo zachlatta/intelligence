@@ -1,6 +1,8 @@
 package forecast
 
 import (
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -188,7 +190,7 @@ func TestLateReadingDoesNotChangeForecast(t *testing.T) {
 		}
 	}
 	f := Forecast(now, []Meter{{Provider: "codex", Supply: Supply{10, reset.Add(Week)}, History: history}})
-	if !f.Ready || f.DayRate != 11.5 || f.WeekRate != 83.5/7 || len(f.Early) > 0 || f.Fast.Short != 0 || f.Slow.Short != 0 {
+	if !f.Ready || f.DayRate != 11.5 || f.WeekRate != 83.5/7 || len(f.Early) > 0 || len(f.Tight) > 0 {
 		t.Fatalf("forecast: %+v", f)
 	}
 }
@@ -223,31 +225,175 @@ func TestRefillCannotExplainAnEarlierShortage(t *testing.T) {
 	}
 }
 
+// demand is a login with no refill in its last week: its use rose by week
+// points in seven days, day of them in the last one.
+func demand(provider string, used, day, week float64, refill time.Duration) Meter {
+	rows := series(make([]float64, 169)...)
+	reset := forecastNow.Add(refill)
+	for i := range rows {
+		rows[i].Reset = reset
+		switch {
+		case i < 60:
+			rows[i].Used = used - week
+		case i < 167:
+			rows[i].Used = used - day
+		default:
+			rows[i].Used = used
+		}
+	}
+	return Meter{Provider: provider, Supply: Supply{Used: used, Reset: reset}, History: rows}
+}
+
+func TestExtraPlans(t *testing.T) {
+	whole := float64(Usable)
+	for _, tc := range []struct {
+		weekly      float64
+		plans, want int
+	}{
+		{0, 1, 0},
+		{whole - 0.01, 1, 0},
+		{whole, 1, 0},
+		{whole + 0.01, 1, 1},
+		{whole / 7 * 7, 1, 0},
+		{(whole*0.1 + whole*0.2) * 10, 3, 0},
+		{3*whole - 0.01, 1, 2},
+		{3 * whole, 1, 2},
+		{3*whole + 0.01, 1, 3},
+		{whole, 4, 0},
+	} {
+		if got := extraPlans(tc.weekly, tc.plans); got != tc.want {
+			t.Errorf("%g over %d plans: %d more, want %d", tc.weekly, tc.plans, got, tc.want)
+		}
+	}
+}
+
+func TestWeeklyNeed(t *testing.T) {
+	wholeDay := float64(Usable) / 7
+	for _, tc := range []struct {
+		name   string
+		meters []Meter
+		want   []Need
+	}{
+		{
+			// All of today's work is on Claude, at 20 a day. The week's
+			// total across both providers was 28 a day.
+			"short over the week and before the refill",
+			[]Meter{demand("claude", 90, 20, 56, day), demand("codex", 80, 0, 70, day), demand("codex", 80, 0, 70, day)},
+			[]Need{{
+				Provider: "claude", Refill: day,
+				Slow: Load{Extra: 1, Gap: Gap{After: 6 * time.Hour, Refill: day, Short: 15}},
+				Fast: Load{Extra: 2, Gap: Gap{After: 5 * day / 28, Refill: day, Short: 23}},
+			}},
+		},
+		{
+			"enough over the week with a gap",
+			[]Meter{demand("claude", 94, 10, 35, 30*time.Hour), demand("claude", 94, 10, 35, 100*time.Hour)},
+			[]Need{{
+				Provider: "claude", Refill: 30 * time.Hour,
+				Slow: Load{Gap: Gap{After: 288 * time.Minute, Refill: 30 * time.Hour, Short: 10.5}},
+				Fast: Load{Gap: Gap{After: 144 * time.Minute, Refill: 30 * time.Hour, Short: 23}},
+			}},
+		},
+		{
+			"short only at the fast pace",
+			[]Meter{demand("claude", 90, 20, 70, day)},
+			[]Need{{
+				Provider: "claude", Refill: day,
+				Slow: Load{Gap: Gap{After: 12 * time.Hour, Refill: day, Short: 5}},
+				Fast: Load{Extra: 1, Gap: Gap{After: 6 * time.Hour, Refill: day, Short: 15}},
+			}},
+		},
+		{
+			"short over the week without running out in it",
+			[]Meter{demand("claude", 14, 14, 14, 100*time.Hour)},
+			[]Need{{Provider: "claude", Refill: 100 * time.Hour, Fast: Load{Extra: 1}}},
+		},
+		{
+			"exactly whole plans",
+			[]Meter{demand("claude", 14, wholeDay, wholeDay, 90*time.Hour), demand("codex", 14, wholeDay, wholeDay, 90*time.Hour), demand("codex", 14, wholeDay, wholeDay, 90*time.Hour)},
+			nil,
+		},
+		{
+			"just over a whole plan",
+			[]Meter{demand("claude", 14, wholeDay+0.01, wholeDay+0.01, 90*time.Hour)},
+			[]Need{{Provider: "claude", Refill: 90 * time.Hour, Fast: Load{Extra: 1}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := Forecast(forecastNow, tc.meters)
+			if !f.Ready || len(f.Tight) != len(tc.want) {
+				t.Fatalf("outlook: %+v", f)
+			}
+			for i, want := range tc.want {
+				got := f.Tight[i]
+				for _, l := range []*Load{&got.Slow, &got.Fast, &want.Slow, &want.Fast} {
+					l.After = l.After.Round(time.Second)
+					l.Short = math.Round(l.Short*1000) / 1000
+				}
+				if got != want {
+					t.Errorf("got  %+v\nwant %+v", got, want)
+				}
+			}
+		})
+	}
+}
+
+// The week's use is exactly one whole plan, but dividing it into a daily
+// rate and multiplying back lands just above 95 in binary.
+func TestWholePlanWithoutDrift(t *testing.T) {
+	f := Forecast(forecastNow, []Meter{demand("claude", 95, 20, 95, 100*time.Hour)})
+	if !f.Ready || len(f.Tight) == 0 || f.Tight[0].Provider != "claude" || f.Tight[0].Slow.Extra != 0 || f.Tight[0].Fast.Extra != 1 {
+		t.Fatalf("outlook: %+v", f)
+	}
+}
+
+func TestShortProvidersInOrder(t *testing.T) {
+	order := func(meters ...Meter) string {
+		f := Forecast(forecastNow, meters)
+		var names []string
+		for _, n := range f.Tight {
+			if n.Fast.Extra == 0 {
+				t.Errorf("%s isn't short: %+v", n.Provider, n)
+			}
+			names = append(names, n.Provider)
+		}
+		return strings.Join(names, " ")
+	}
+	later := demand("antigravity", 80, 20, 40, day)
+	sooner := demand("codex", 90, 20, 40, day)
+	never := demand("agy", 14, 14, 14, 100*time.Hour)
+	if got := order(never, later, sooner); got != "codex antigravity agy" {
+		t.Errorf("order: %s", got)
+	}
+	tied := sooner
+	tied.Provider = "claude"
+	for range 20 {
+		if got := order(sooner, tied); got != "claude codex" {
+			t.Fatalf("tie: %s", got)
+		}
+	}
+}
+
 func TestForecastRange(t *testing.T) {
 	now := forecastNow
-	login := func(provider string, used, day float64) Meter {
-		rows := series(make([]float64, 169)...)
-		for i := range rows {
-			rows[i].Used = used - day
-		}
-		rows[167].Used, rows[168].Used = used, used
-		return Meter{Provider: provider, Supply: Supply{Used: used, Reset: now.Add(24 * time.Hour)}, History: rows}
+	login := func(provider string, used, used24h float64) Meter {
+		return demand(provider, used, used24h, used24h, day)
 	}
 	first := login("claude", 90, 20)
 	second := login("codex", 91, 24)
 	f := Forecast(now, []Meter{first, second})
-	if !f.Ready || f.Fast.Provider != "codex" || f.Fast.After != 4*time.Hour || f.Slow.Short != 0 {
+	if !f.Ready || len(f.Tight) != 2 || f.Tight[0].Provider != "codex" || f.Tight[0].Fast.After != 4*time.Hour || f.Tight[0].Slow.Short != 0 {
 		t.Fatalf("range: %+v", f)
 	}
 	fresh := login("codex", 80, 0)
 	fresh.History = fresh.History[166:]
-	if f := Forecast(now, []Meter{first, second, fresh}); !f.Ready || f.Fast.Provider != "claude" || f.Fast.After != 6*time.Hour {
+	if f := Forecast(now, []Meter{first, second, fresh}); !f.Ready || len(f.Tight) == 0 || f.Tight[0].Provider != "claude" || f.Tight[0].Fast.After != 6*time.Hour {
 		t.Fatalf("new login: %+v", f)
 	}
 	if f := Forecast(now, []Meter{fresh}); f.Ready {
 		t.Fatalf("invented history: %+v", f)
 	}
-	if f := Forecast(now, []Meter{login("codex", 10, 1)}); !f.Ready || f.Fast.Short != 0 {
+	if f := Forecast(now, []Meter{login("codex", 10, 1)}); !f.Ready || len(f.Tight) > 0 {
 		t.Fatalf("enough: %+v", f)
 	}
 	gap := login("codex", 90, 10)
