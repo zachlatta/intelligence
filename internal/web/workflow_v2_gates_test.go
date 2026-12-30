@@ -135,6 +135,11 @@ func TestV2GateAttestations(t *testing.T) {
 	if got := checks(head1); got != "feature:pass,todos:pass" {
 		t.Fatalf("attestations at the build's commit: %q", got)
 	}
+	var observations int
+	if err := g.d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_test_results
+ WHERE run_id=$1 AND step=1 AND source='gate' AND check_result='pass' AND result='missing' AND test_key IS NULL`, run).Scan(&observations); err != nil || observations != 2 {
+		t.Fatalf("gate diagnostics %d: %v", observations, err)
+	}
 	var builders []string
 	rows, _ := g.d.Owner.Query(ctx, `SELECT agent_id FROM workflow_run_step_agents WHERE run_id = $1 AND step = 0 ORDER BY agent_id`, run)
 	for rows.Next() {

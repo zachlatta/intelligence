@@ -48,6 +48,7 @@ type TrainPrepareOutput struct {
 	CulpritRunID     string                     `json:"culpritRunId,omitempty"`
 	CulpritRequestID int64                      `json:"culpritRequestId,omitempty"`
 	Checks           []GateOutcome              `json:"checks,omitempty"`
+	Probes           CheckHistory               `json:"probes,omitempty"`
 	Detail           string                     `json:"detail,omitempty"`
 	Environment      *Environment               `json:"environment,omitempty"`
 }
@@ -659,7 +660,9 @@ func triageFailedTrain(
 	outcomes []GateOutcome,
 	failedCheck GateCheck,
 	repoEnv *Environment,
-) (TrainPrepareOutput, error) {
+) (result TrainPrepareOutput, err error) {
+	var probes []CheckEvidence
+	defer func() { result.Probes = probes }()
 	failsAt := func(head string) (bool, error) {
 		dir, err := os.MkdirTemp(scratchParent, ".train-bisect-")
 		if err != nil {
@@ -673,6 +676,7 @@ func triageFailedTrain(
 			return false, fmt.Errorf("environment setup at %s: %w", short(head), err)
 		}
 		o := runCheck(ctx, withEnv(execEnv, "INTELLIGENCE_LAND_RANGE="+train.Base+".."+head, "INTELLIGENCE_GATE_CHECK="+failedCheck.Name), dir, failedCheck)
+		probes = append(probes, o.Evidence(len(probes)+1))
 		if o.Result != GatePass && o.Result != GateFail {
 			return false, fmt.Errorf("check %s was inconclusive (%s)", failedCheck.Name, o.Result)
 		}

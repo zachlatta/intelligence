@@ -79,14 +79,15 @@ type GatesConfig struct {
 
 // GateOutcome is one check's result at a commit; Output keeps only the last 8 KiB, tokens redacted.
 type GateOutcome struct {
-	Name       string `json:"name"`
-	Run        string `json:"run"`
-	Required   bool   `json:"required"`
-	Heavy      bool   `json:"heavy,omitempty"`
-	Result     string `json:"result"`
-	ExitCode   int    `json:"exitCode"`
-	DurationMS int64  `json:"durationMs"`
-	Output     string `json:"output,omitempty"` // the tail of its output, tokens redacted
+	Tests      *checkReport `json:"tests,omitempty"`
+	Name       string       `json:"name"`
+	Run        string       `json:"run"`
+	Required   bool         `json:"required"`
+	Heavy      bool         `json:"heavy,omitempty"`
+	Result     string       `json:"result"`
+	ExitCode   int          `json:"exitCode"`
+	DurationMS int64        `json:"durationMs"`
+	Output     string       `json:"output,omitempty"` // the tail of its output, tokens redacted
 }
 
 // GateResult is every check's outcome at one commit.
@@ -517,6 +518,7 @@ func runGates(ctx context.Context, env, checkEnv []string, repo, sha, scratch st
 		switch {
 		case !c.Public && slices.Contains(passed, c.Run):
 			o.Result, o.Output = GatePass, "Passed at this commit before, so it did not run again."
+			o.Tests = &checkReport{State: "cached"}
 		case !failed:
 			o = runCheck(ctx, withEnv(checkEnv, "INTELLIGENCE_GATE_CHECK="+c.Name, "INTELLIGENCE_GATE_SHA="+sha), wt, c)
 			failed = c.Required && o.Result != GatePass
@@ -562,6 +564,12 @@ func runLoggedCheck(ctx context.Context, env []string, dir string, c GateCheck, 
 	if log != nil {
 		w = io.MultiWriter(tail, log) // neither returns an error
 	}
+	// A literal Go JSON check has a dedicated event stream. Do not
+	// interpret shell pipelines, command echoes or arbitrary text as results.
+	var scan goEvidence
+	if directJSONCheck.MatchString(c.Run) {
+		w = io.MultiWriter(w, &scan)
+	}
 	cmd.Stdout, cmd.Stderr = w, w
 	start := time.Now()
 	err = cmd.Run()
@@ -581,6 +589,10 @@ func runLoggedCheck(ctx context.Context, env []string, dir string, c GateCheck, 
 	}
 	tail.Close()
 	o.Output = cleanOutput(out.String())
+	if directJSONCheck.MatchString(c.Run) {
+		r := checkReport(scan.report(checkTests))
+		o.Tests = &r
+	}
 	return o
 }
 

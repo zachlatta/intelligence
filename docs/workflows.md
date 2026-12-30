@@ -1143,6 +1143,64 @@ or `back`):
 Not yet: post-land verification (T3.5); a mapped project; the reviewer is deterministic, not a
 model; a parked run's container is not hibernated.
 
+#### Test observations (V2)
+
+`workflow_test_results` is an account-scoped SQL view of diagnostic evidence.
+A row identifies a run and its zero-based step, an invocation (`attempt`), a
+`try_no` within it, a check and, when available, a top-level Go test. For example,
+to find failures and reruns of a particular test on a run, replace the UUID and
+the package path and function name below.
+
+```sql
+SELECT run_id, step, source, recorded_at, attempt, try_no, check_no, test_no,
+       check_key, check_result, test_key, result, reason, coverage
+FROM workflow_test_results
+WHERE account_id = (SELECT current_account_id())
+  AND run_id = '11111111-1111-4111-8111-111111111111'
+  AND step BETWEEN 2 AND 6
+  AND recorded_at >= now() - interval '7 days'
+  AND (test_key IS NULL OR test_key = encode(sha256(convert_to(
+      'example.org/demo/TestRead', 'UTF8')), 'hex'))
+ORDER BY recorded_at DESC, attempt, try_no, check_no, test_no
+LIMIT 200;
+```
+
+- **Agent tests.** In new V2 containers for this repository, the agent PATH
+  wraps `go test`. It reports the start through the run socket before starting
+  Go and the finish under the same random ID. The server binds the start to
+  the active container generation and step. Concurrent calls have separate
+  IDs. Repeating a finish cannot overwrite it. The observer uses Go's JSON
+  mode and prints package summaries and bounded failure diagnostics for quiet
+  callers. Explicit JSON goes through unchanged. If registration fails the
+  original invocation runs without observation. A missing finish stays missing.
+  Calls bypassing PATH, nested commands in test binaries, other tools,
+  older containers and special modes such as compile-only, benchmarks,
+  fuzzing, listing or passing custom arguments may leave no row. Like any
+  guest report, these observations cannot prove that a test ran.
+- **Automatic work.** A gate uses the command's step, a land the request's
+  step and a container train each member's step at assignment. Attempts use
+  command IDs, including on redelivery. A land retains earlier tries even
+  when the base moves. A train shares one observation among members. Count
+  it once by attempt, try, check and test position. Try 1 is the train, 2 the
+  base probe and later probes test prefixes. Probes do not attribute failures
+  to individual changes. A replacement train gets a new command ID.
+- **Interpretation.** `check_result` is the enclosing process or check status.
+  Only a paired Go run and terminal event in a finished package yields a
+  test result. Automatic commands keep their existing arguments. A direct
+  `go test -json` check with simple arguments can provide named results.
+  Shell scripts, ordinary text and truncated tails cannot. A null test key
+  means no individual evidence. `missing`, `unknown`, `cached`, `skipped`,
+  `truncated` and `no_tests` never imply a passing test. Coverage applies to
+  the whole invocation, so a truncated report may contain some complete
+  results. A repeated test within a command has a separate `test_no`.
+- **Bounds and trust.** Each run accepts up to 256 agent attempts with 8192
+  results apiece. Automatic checks keep up to 48 results per check, favoring
+  failures. Test keys hash the full package path, slash and top-level name.
+  Subtest names are discarded. Check keys use fixed labels or a digest.
+  Reasons are fixed categories. No command, output, session transcript or
+  assertion message goes into `workflow_test_attempts`. The view supplies
+  no evidence for sign-off or permission to land. There is no backfill.
+
 #### Gate attestations (V2)
 
 A V2 run with a repository leaves a gate step (`next`, `skip` or `done`) only with the runner's

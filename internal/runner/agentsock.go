@@ -27,11 +27,11 @@ const gitCredentialRoute = "/v2/git-credential"
 
 // runAgentRoute is a server route an agent in the run's container may call through its socket, for
 // its own run only: moves, suggestions, answers, live checks, secret fetches and the end of the
-// schedule that started it (scheduleEndAction).
-var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(moves|suggestions|answers|answer-resolution|live-checks|secrets/fetch|schedule/end)$`)
+// schedule that started it (scheduleEndAction), and test observations.
+var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(moves|suggestions|answers|answer-resolution|live-checks|test-attempts|secrets/fetch|schedule/end)$`)
 
-// scheduleEndAction is a run's request to end the schedule that started it. It alone of the run
-// routes goes with the run's credential and container, which the server binds it to.
+// scheduleEndAction is a run's request to end the schedule that started it.
+// Like test reports, it carries the run credential and container binding.
 const scheduleEndAction = "schedule/end"
 
 // scheduleRoutes is where the CLI's general schedule commands go. The socket serves none of them;
@@ -465,7 +465,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			stamp, move = movesStamped(b), b
 		}
 		stamp = stamp || m[2] == "live-checks"
-		if m[2] == scheduleEndAction {
+		if m[2] == scheduleEndAction || m[2] == "test-attempts" {
 			withRoot, withContainer = true, true
 		}
 	}

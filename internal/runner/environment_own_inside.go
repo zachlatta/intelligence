@@ -332,6 +332,15 @@ func mainOwnChecks(ctx context.Context, c *Config, sha, base, packs, kind string
 // takes.
 func (c ownChecks) fitted() ([]byte, error) {
 	c.Checks = slices.Clone(c.Checks)
+	if b, err := json.Marshal(c); err == nil && len(b) <= maxExecOutput*3/4 {
+		return b, nil
+	}
+	// Reserve the existing output budget for required evidence.
+	for i := range c.Checks {
+		if r := c.Checks[i].Tests; r != nil && len(r.Tests) > 0 {
+			c.Checks[i].Tests = &checkReport{State: "truncated"}
+		}
+	}
 	for keep := maxGateOutput; ; keep /= 2 {
 		for i := range c.Checks {
 			if out := c.Checks[i].Output; len(out) > keep {

@@ -765,6 +765,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `landed` takes `by` (the run that landed this one's commits) or `nothing` (why nothing was to land). Answers
   `{"message"}`, what the agent reads next; 400 or 409 (with the reason as the message) for a move
   that cannot be made, 404 for a run not on that host.
+- `POST /api/workflow-runs/{id}/test-attempts` starts or finishes a diagnostic Go observation. The run socket adds the host key, current run credential and container binding. Send an `attempt` UUID, then the same UUID with `exit` and `report` (see Test observations in `docs/workflows.md`).
 - `POST /api/workflow-runs/{id}/live-checks` and `POST /api/live-checks/{id}/close`: record a run's
   live check, and close an open one (Its live check, above).
 - `GET /workflows/email`: the mailbox (connect, the account holder's own addresses, disconnect) and

@@ -432,6 +432,9 @@ func TestTrainPrepareBisectIsolatesCulprit(t *testing.T) {
 		t.Fatal(err)
 	}
 	runs := len(strings.Fields(string(rawCount)))
+	if len(out.Probes) != runs-1 || out.Probes[0].Verdict != GatePass {
+		t.Fatalf("probes: %+v", out.Probes)
+	}
 	if runs > 4 {
 		t.Fatalf("expected O(log B) <= 4 check invocations for B=4, got %d", runs)
 	}

@@ -111,6 +111,7 @@ type ContainerTrainResult struct {
 	CulpritRunID     string                     `json:"culpritRunId,omitempty"`
 	CulpritRequestID int64                      `json:"culpritRequestId,omitempty"`
 	Checks           []GateOutcome              `json:"checks,omitempty"`
+	Probes           CheckHistory               `json:"probes,omitempty"`
 	Detail           string                     `json:"detail,omitempty"`
 	ReceiptDigest    string                     `json:"receiptDigest,omitempty"`
 	Replayed         bool                       `json:"replayed,omitempty"`
@@ -606,6 +607,10 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 	}
 
 	// Phase 2: Acquire land lease ONLY after Phase 1 is completely green.
+	leaseChecks := slices.Clone(prepOut.Checks)
+	for i := range leaseChecks {
+		leaseChecks[i].Tests = nil
+	}
 	lease, err := m.waitTrainLease(ctx, args.TrainID, TrainLeaseRequest{
 		ContainerID: containerName,
 		CommandID:   cmdID,
@@ -613,7 +618,7 @@ func (m *Manager) Train(ctx context.Context, cmdID string, attempt int, args Con
 		Tip:         prepOut.Tip,
 		RulesDigest: binding.RulesDigest,
 		Items:       prepOut.Items,
-		Checks:      prepOut.Checks,
+		Checks:      leaseChecks,
 		RootToken:   cred.RootToken,
 	})
 	if err != nil {
@@ -802,6 +807,7 @@ func trainResultFromPrepare(p TrainPrepareOutput) ContainerTrainResult {
 		CulpritRunID:     p.CulpritRunID,
 		CulpritRequestID: p.CulpritRequestID,
 		Checks:           p.Checks,
+		Probes:           p.Probes,
 		Detail:           Redact(p.Detail),
 	}
 }

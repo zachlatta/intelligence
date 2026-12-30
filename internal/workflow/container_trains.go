@@ -1119,6 +1119,7 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 			}
 		}
 
+		saveTrainTests(ctx, tx, k.account, t.ID, c, tr)
 		// Record check outcomes when present.
 		if tr != nil {
 			for _, ck := range tr.Checks {
@@ -1463,6 +1464,7 @@ func (e *Engine) finishContainerTrain(ctx context.Context, c fleet.Command, res 
 			}
 			// Record check outcomes when settling a fresh push-time refusal.
 			if t.Phase != "uncertain" && tr != nil {
+				saveTrainTests(ctx, tx, k.account, t.ID, c, tr)
 				for _, ck := range tr.Checks {
 					if err := t.note(ctx, tx, ck.Name, ck.Result == runner.GatePass, ck.Run, now); err != nil {
 						return err

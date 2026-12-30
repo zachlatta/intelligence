@@ -85,6 +85,10 @@ var buildCommit string
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// A test inherits exactly the agent's Git restrictions.
+	if len(os.Args) >= 4 && os.Args[1] == "runner" && os.Args[2] == "review-go" && os.Args[3] == "test" {
+		os.Exit(runner.ReviewGo(ctx, os.Args[3:]))
+	}
 	if !startsAgent(os.Args) {
 		hostclient.AllowPush()
 	}

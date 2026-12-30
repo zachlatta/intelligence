@@ -82,11 +82,12 @@ const LandResultName = "land.json"
 
 // LandResult is what the server keeps of a land: only a landed one pushed anything.
 type LandResult struct {
-	Outcome string `json:"outcome"`
-	Sha     string `json:"sha"`              // the commit asked to land
-	Base    string `json:"base,omitempty"`   // the base branch's commit it rebased on (the last try's)
-	Landed  string `json:"landed,omitempty"` // the commit pushed (landed only)
-	Range   string `json:"range,omitempty"`  // base..landed: what the public checks read
+	Earlier CheckHistory `json:"earlier,omitempty"`
+	Outcome string       `json:"outcome"`
+	Sha     string       `json:"sha"`              // the commit asked to land
+	Base    string       `json:"base,omitempty"`   // the base branch's commit it rebased on (the last try's)
+	Landed  string       `json:"landed,omitempty"` // the commit pushed (landed only)
+	Range   string       `json:"range,omitempty"`  // base..landed: what the public checks read
 	// Files and Renamed are what base..landed changed (landed only): other live runs on the
 	// repository are told, so their builders rebase now when it touches their work.
 	Files          int           `json:"files,omitempty"`
@@ -197,6 +198,14 @@ func runLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 	}
 	failed := "" // why the last try's checks failed, on a base that moved meanwhile
 	for attempt := 1; attempt <= tries; attempt++ {
+		if attempt > 1 && attempt <= DefaultLandTries {
+			for _, check := range res.Checks {
+				res.Earlier = append(res.Earlier, check.Evidence(attempt-1))
+			}
+			if res.RecheckSkipped != "" {
+				res.Earlier = append(res.Earlier, GateOutcome{Name: "recheck", Result: GateSkipped}.Evidence(attempt-1))
+			}
+		}
 		res.Attempts = attempt
 		res.Checks, res.Rechecked, res.RecheckSkipped, res.Range, res.Landed = nil, false, "", "", ""
 		res.Files, res.Renamed, res.Deploy, res.Check = 0, nil, nil, nil
@@ -679,6 +688,7 @@ func mainLand(ctx context.Context, c *Config, sha, attested, out string, offer b
 	} else {
 		rec = LandResult{Outcome: LandNotRun, Sha: sha, Protocol: LandProtocol, Detail: Redact(err.Error())}
 	}
+	rec.Earlier = res.Earlier
 	if b, merr := json.Marshal(rec); merr == nil && os.MkdirAll(out, 0o700) == nil {
 		_ = writeLandResult(filepath.Join(out, LandResultName), b)
 	}

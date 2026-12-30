@@ -127,6 +127,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/workflow-runs/{id}/retry":                   {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/moves":                   {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/answers":                 {Trail: "audit_events"},
+	"POST /api/workflow-runs/{id}/test-attempts":           {ExemptReason: "bounded V2 test telemetry, retained in workflow_test_attempts like container agent session reports"},
 	"POST /api/workflow-runs/{id}/live-checks":             {Trail: "workflow_run_events"},
 	"POST /api/live-checks/{id}/close":                     {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/answer-resolution":       {Trail: "audit_events"},

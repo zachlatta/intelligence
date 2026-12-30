@@ -1358,6 +1358,9 @@ func Supervise(ctx context.Context, c *Config) error {
 		defer stopRelay()
 		c.relay = addr
 		env = c.paseoEnv()
+		var cleanup func()
+		env, cleanup = reviewGoPath(c, env)
+		defer cleanup()
 		if envOf(c.environ(), envStandby) == "on" {
 			// The container's temporary filesystem is noexec.
 			path, err := standbyProviders(c.Work, envOf(env, "PATH"))

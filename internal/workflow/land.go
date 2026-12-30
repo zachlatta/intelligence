@@ -785,6 +785,7 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 				kept := make([]runner.GateOutcome, 0, len(l.Checks))
 				for _, ck := range l.Checks {
 					ck.Output = ""
+					ck.Tests = nil
 					kept = append(kept, ck)
 				}
 				checks, _ = json.Marshal(kept)
@@ -810,6 +811,7 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 			q.Pushed, rng, files, branch, skipped, checks, deploy, receipt); err != nil {
 			return err
 		}
+		saveLandTests(ctx, tx, account, q, l)
 		pushed := v.pushed != nil && *v.pushed
 		if status == landLanded && pushed && l != nil && commitRe.MatchString(q.BaseSha) && q.LandedSha != q.BaseSha {
 			// main moved by this land's own push: the other live runs on the repository are told once this commits

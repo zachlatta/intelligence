@@ -666,6 +666,16 @@ func (e *Engine) gateCommandUpdated(ctx context.Context, c fleet.Command, res ho
 		if added == 0 {
 			return nil // recorded already
 		}
+		observation := testAttempt{account: r.Account, run: r.ID, step: a.Step, id: c.ID, source: "gate"}
+		if c.Status == hostclient.CommandSucceeded && g != nil && g.Head == a.Sha {
+			observation.add(1, g.Checks)
+			if len(g.Checks) == 0 {
+				observation.checks = []runner.CheckEvidence{{Try: 1, Check: "none", Verdict: runner.GatePass, TestReport: runner.TestReport{State: "no_tests"}}}
+			}
+		} else {
+			observation.add(1, []runner.GateOutcome{{Name: "runner", Result: runner.GateError}})
+		}
+		observation.save(ctx, tx)
 		verdict := "passed"
 		for _, o := range out {
 			if o.required && o.result != runner.GatePass {

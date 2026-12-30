@@ -72,7 +72,8 @@ func TestLandStartsAgainWhenTheBaseMovesUnderACheck(t *testing.T) {
 		t.Parallel()
 		g, approved, env, runs := raceRig(t, "1")
 		res := g.landEnv(approved, "", env, func(o *LandOptions) { o.Approval = &LandApproval{Sha: approved} })
-		if res.Outcome != LandLanded || res.Attempts != 2 || runs() != 2 || LandEvidenceProblem(res) != "" {
+		if res.Outcome != LandLanded || res.Attempts != 2 || runs() != 2 || LandEvidenceProblem(res) != "" ||
+			len(res.Earlier) != 2 || res.Earlier[0].Verdict != GateFail || res.Earlier[0].Try != 1 || res.Checks[0].Result != GatePass {
 			t.Fatalf("after %d runs of the check: %+v", runs(), res)
 		}
 	})
