@@ -24,7 +24,7 @@ const (
 
 // What closes a promise (bot_followups.closed_by), beside what followupClosed finds.
 const (
-	followupReplaced = "replaced" // by a newer one about the same message, or the owner stopped its turn, or its request closed
+	followupReplaced = "replaced" // by a newer one about the same message, or the owner stopped its turn, or its request closed or was opened again
 	followupAlerted  = "alerted"  // the owner was told that it was not kept
 	followupDropped  = "dropped"  // its bot was archived, or tells the owner nothing (notify policy)
 )
@@ -113,7 +113,8 @@ const followupClosed = `CASE
 		) linked JOIN bot_turns t ON t.id=linked.id
 		WHERE t.status='canceled' AND t.canceled_by LIKE 'account:%'
 	) THEN '` + followupReplaced + `'
-	WHEN EXISTS (SELECT 1 FROM bot_requests d WHERE d.asked_message_id = f.asked_message_id AND d.ended_at IS NOT NULL) THEN '` + followupReplaced + `'
+	WHEN EXISTS (SELECT 1 FROM bot_requests q WHERE q.asked_message_id = f.asked_message_id AND (q.ended_at IS NOT NULL
+		OR ` + openedSince + `f.created_at)) THEN '` + followupReplaced + `'
 	WHEN EXISTS (SELECT 1 FROM bot_goals g JOIN bots b ON b.id = g.bot_id AND NOT b.owner_main JOIN bot_goal_events e ON e.goal_id = g.id AND e.turn_id IS NOT NULL
 		WHERE g.asked_message_id = f.asked_message_id AND g.bot_id = f.bot_id
 		  AND e.kind IN ('completed', 'paused', 'stalled', 'needs_input') AND NOT (e.kind = 'paused' AND e.decision = 'needs_input') AND e.created_at >= f.created_at) THEN 'goal'

@@ -164,7 +164,7 @@ func TestRequestBusyDecisionReturnsConflict(t *testing.T) {
 		if op == "dismiss" {
 			err = f.s.DismissRequest(f.ctx, f.ann, "chief", m.ID)
 		} else {
-			err = f.s.DecideRequest(f.ctx, f.ann, "host-1", m.TurnID, m.ID, op, "Checked the trail")
+			err = f.decide(m.TurnID, m.ID, op, "Checked the trail")
 		}
 		if Status(err) != 409 || !strings.Contains(err.Error(), "try again") {
 			t.Fatalf("%s should offer another try, got %v", op, err)
@@ -394,7 +394,7 @@ func TestRequestBusyDropStaysVisibleUntilShown(t *testing.T) {
 	t.Parallel()
 	f := chief(t, true)
 	m, _ := f.startChat("chief", "Check the trail", "agent-first")
-	if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", m.TurnID, m.ID, "drop", "Trail closed"); err != nil {
+	if err := f.decide(m.TurnID, m.ID, "drop", "Trail closed"); err != nil {
 		t.Fatal(err)
 	}
 	writer := f.requestWriter()

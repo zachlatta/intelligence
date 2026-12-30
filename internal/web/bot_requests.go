@@ -9,20 +9,20 @@ import (
 
 func (a *app) botTurnRequest(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			ID  int64  `json:"id"`
-			Op  string `json:"op"`
-			Why string `json:"why"`
-		}
+		var in bot.RequestDecision
 		if !decodeBot(w, r, &in) {
 			return
 		}
-		if err := a.bots.DecideRequest(r.Context(), acct.ID, host, r.PathValue("id"), in.ID, in.Op, in.Why); err != nil {
+		already, err := a.bots.DecideRequest(r.Context(), acct.ID, host, r.PathValue("id"), in)
+		if err != nil {
 			botAnswer(w, err)
 			return
 		}
 		a.botEngine.Kick()
-		botJSON(w, http.StatusOK, map[string]int64{"id": in.ID})
+		botJSON(w, http.StatusOK, struct {
+			ID      int64 `json:"id"`
+			Already bool  `json:"already,omitempty"`
+		}{in.ID, already})
 	}
 }
 

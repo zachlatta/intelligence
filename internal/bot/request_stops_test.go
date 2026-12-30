@@ -450,7 +450,7 @@ func TestRequestClosedBeforeTimeoutStillReportsStop(t *testing.T) {
 	t.Parallel()
 	f := chief(t, true)
 	m, _ := f.startChat("chief", "Check the timetable", "agent-1")
-	if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", m.TurnID, m.ID, "done", "Already checked"); err != nil {
+	if err := f.decide(m.TurnID, m.ID, "done", "Already checked"); err != nil {
 		t.Fatal(err)
 	}
 	f.works("agent-1", 21*time.Minute)
@@ -692,7 +692,7 @@ func TestRequestClosedFollowUpCannotBeSteered(t *testing.T) {
 	for _, op := range []string{"done", "drop"} {
 		t.Run(op, func(t *testing.T) {
 			f, running, first, second := waitingFixture(t)
-			if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", running.TurnID, second.ID, op, "Already checked"); err != nil {
+			if err := f.decide(running.TurnID, second.ID, op, "Already checked"); err != nil {
 				t.Fatal(err)
 			}
 			_, err := f.s.SendWaitingNow(f.ctx, f.ann, owner, "chief", second.ID)
@@ -712,7 +712,7 @@ func TestRequestProviderRetryWithoutOpenInput(t *testing.T) {
 	t.Parallel()
 	f := chief(t, true)
 	m, _ := f.startChat("chief", "Check the trail", "agent-first")
-	if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", m.TurnID, m.ID, "done", "Already checked"); err != nil {
+	if err := f.decide(m.TurnID, m.ID, "done", "Already checked"); err != nil {
 		t.Fatal(err)
 	}
 	f.agent("agent-first", "idle", 1, "API Error: 503 Service Unavailable")

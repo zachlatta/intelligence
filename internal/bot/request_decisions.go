@@ -11,21 +11,59 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// DecideRequest records a decision of the running carrier, including the
-// turn that made it. Neither the account nor the bot comes from the body.
-func (s *Store) DecideRequest(ctx context.Context, account int64, host, turn string, id int64, op, why string) error {
-	why = strings.TrimSpace(why)
-	if id <= 0 || (op != "done" && op != "drop") || why == "" || len(why) > 1000 {
+// RequestDecision is what a turn says of the request of message ID.
+type RequestDecision struct {
+	ID      int64  `json:"id"`
+	Op      string `json:"op"`
+	Why     string `json:"why"`
+	Answer  int64  `json:"answer,omitempty"`  // the bot's message that answers it, of an op that takes one
+	Carrier string `json:"carrier,omitempty"` // the live bot that takes it, of an op that takes one
+	Old     bool   `json:"old,omitempty"`     // touch the request only if it is an old one whose end is unknown
+}
+
+func (in RequestDecision) checkClose() error {
+	if in.ID <= 0 || in.Why == "" || len(in.Why) > 1000 || in.Answer != 0 || in.Carrier != "" {
 		return bad("give done or drop, a positive message id and a reason of up to 1000 bytes")
 	}
-	_, err := s.outwardTurn(ctx, account, host, turn, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	return nil
+}
+
+// DecideRequest records a decision of the running carrier, or of any bot
+// about an old request (oldRequestOps), including the turn that made it.
+// Neither the account nor the bot comes from the body. already says that
+// the same decision about an old request took effect before.
+func (s *Store) DecideRequest(ctx context.Context, account int64, host, turn string, in RequestDecision) (already bool, err error) {
+	in.Why, in.Carrier = strings.TrimSpace(in.Why), strings.TrimSpace(in.Carrier)
+	op, old := oldRequestOps[in.Op]
+	carriers := in.Op == "done" || in.Op == "drop"
+	switch {
+	case old:
+		err = op.check(in)
+	case in.Old:
+		err = bad("%q does not settle an old request: only %s does", in.Op, oldRequestOpNames())
+	case carriers:
+		err = in.checkClose()
+	default:
+		err = bad("there is no request command %q", in.Op)
+	}
+	if err != nil {
+		return false, err
+	}
+	_, err = s.outwardTurn(ctx, account, host, turn, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		if old {
+			var handled bool
+			var err error
+			if handled, already, err = settleOldRequestTx(ctx, tx, account, t.ID, op, in, now); err != nil || handled {
+				return err
+			}
+		}
 		state := "done"
-		if op == "drop" {
+		if in.Op == "drop" {
 			state = "dropped"
 		}
-		return decideRequestTx(ctx, tx, account, id, t.BotID, state, "bot", t.ID, why, now)
+		return decideRequestTx(ctx, tx, account, in.ID, t.BotID, state, "bot", t.ID, in.Why, now)
 	})
-	return err
+	return already, err
 }
 
 // SeeRequestDrop records the owner's Got it without changing the

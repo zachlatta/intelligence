@@ -181,6 +181,7 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
       yours, or the turn that the end of your own run wakes, resume the goal. Without it that bot is woken. One that is not
       there is refused, and the goal goes on.
   intelligence bot request done|drop [--turn <id>] --id <message number> --why <text>|@<file>|-      (close a request of the owner's)
+      intelligence bot request -h has the commands for old requests whose end is unknown.
   intelligence bot quiet --turn <id> [--summary <text>]
   intelligence bot check --turn <id> --ask <title, topic or goal id> [--request <id>[,<id>...]] [--queue <host/owner/name> --mode off|shadow|land]
       [--actions <list> and the scope of a session request]
@@ -335,8 +336,23 @@ func currentBotTurn(getenv func(string) string) string {
 	return strings.TrimSpace(getenv("INTELLIGENCE_BOT_TURN_ID"))
 }
 
+// botTurnPath is the route of action for the turn named, or else the one that runs now.
+func botTurnPath(getenv func(string) string, turn, action string, inContainer bool) (string, error) {
+	id := strings.TrimSpace(turn)
+	if id == "" {
+		id = currentBotTurn(getenv)
+	}
+	if !botRefRe.MatchString(id) || !strings.Contains(id, "-") || len(id) != 36 {
+		return "", errors.New("--turn is the turn's id")
+	}
+	if inContainer {
+		return "/v2/bot-turns/" + id + action, nil // the agent socket's route for the turn
+	}
+	return "/api/bot-turns/" + id + action, nil
+}
+
 func botSubcommand(cmd string, rest []string) (string, []string) {
-	if len(rest) > 0 && slices.Contains([]string{"request", "file", "routine", "goal", "session", "runs", "queue", "proposals", "propose", "profile", "owner-rules"}, cmd) {
+	if len(rest) > 0 && slices.Contains([]string{"file", "routine", "goal", "session", "runs", "queue", "proposals", "propose", "profile", "owner-rules"}, cmd) {
 		return rest[0], rest[1:]
 	}
 	return "", rest
@@ -369,6 +385,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	}
 	if cmd == "comms" || cmd == "page" {
 		return botCommsCLI(c, cmd, rest, inContainer, stdin, usage)
+	}
+	if cmd == "request" {
+		return botRequestCLI(c, rest, inContainer, stdin)
 	}
 	sub, rest := botSubcommand(cmd, rest)
 	fs := flag.NewFlagSet("intelligence bot "+cmd, flag.ContinueOnError)
@@ -553,19 +572,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		return c.printJSON(c.do(method, path, t, body))
 	}
-	turnPath := func(action string) (string, error) {
-		id := strings.TrimSpace(*turn)
-		if id == "" {
-			id = currentBotTurn(getenv)
-		}
-		if !botRefRe.MatchString(id) || !strings.Contains(id, "-") || len(id) != 36 {
-			return "", errors.New("--turn is the turn's id")
-		}
-		if inContainer {
-			return "/v2/bot-turns/" + id + action, nil // the agent socket's route for the turn
-		}
-		return "/api/bot-turns/" + id + action, nil
-	}
+	turnPath := func(action string) (string, error) { return botTurnPath(getenv, *turn, action, inContainer) }
 	withKey := func(action string, body any) int {
 		p, err := turnPath(action)
 		if err != nil {
@@ -1132,8 +1139,6 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 				return code
 			},
 		})
-	case "request":
-		return runBotRequestCLI(sub, pos, *goalIDFlag, *why, readText, withKey, usage)
 	case "quiet":
 		return withKey("/quiet", map[string]string{"summary": *summary})
 	case "check":
@@ -1305,18 +1310,6 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return usage(fmt.Errorf("proposals %q: want approve, reject, edit or withdraw", sub))
 	}
 	return usage(fmt.Errorf("unknown command %q", cmd))
-}
-
-func runBotRequestCLI(sub string, pos []string, rawID, why string, readText func(string, string) (string, error), withKey func(string, any) int, usage func(error) int) int {
-	id, err := strconv.ParseInt(rawID, 10, 64)
-	if err != nil || id <= 0 || (sub != "done" && sub != "drop") || len(pos) != 0 {
-		return usage(errors.New("request needs done or drop and --id <message number>"))
-	}
-	reason, err := readText("--why", why)
-	if err != nil || strings.TrimSpace(reason) == "" {
-		return usage(errors.Join(errors.New("request needs --why <text>|@<file>|-"), err))
-	}
-	return withKey("/request", map[string]any{"op": sub, "id": id, "why": reason})
 }
 
 func (c agentTokenClient) printBotFileResult(op string, a agentTokenAnswer) int {

@@ -102,7 +102,8 @@ func triedAgainTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
 }
 
 // toBotTx sends text from bot b's turn to account's bot id, in thread beside its main chat, when that bot has
-// OwnerMain (else it reads the answer where it always did). It wants no answer.
+// OwnerMain (else it reads the answer where it always did). It wants no answer. What a turn says that ended before
+// a bot opened the request again is no work on it, and names no request.
 func toBotTx(ctx context.Context, tx pgx.Tx, b Bot, turn, id, thread, text string, m Message, now time.Time) (bool, error) {
 	a, err := loadBot(ctx, tx, b.Account, id, true)
 	if errors.Is(err, ErrNotFound) || err == nil && !a.OwnerMain {
@@ -110,6 +111,11 @@ func toBotTx(ctx context.Context, tx pgx.Tx, b Bot, turn, id, thread, text strin
 	}
 	if err != nil {
 		return false, err
+	}
+	if before, err := openedSinceTx(ctx, tx, m.askedID, turn); err != nil {
+		return false, err
+	} else if before {
+		m.askedID, m.reports = 0, false
 	}
 	if m.ThreadID, err = liveThreadTx(ctx, tx, a, thread); err != nil {
 		return false, err
@@ -266,11 +272,12 @@ var errRecoveryBusy = errors.New("request recovery is busy")
 
 // A carrier can close the request without locking the original bot.
 // Hold its row until recovery commits. Older, unrecorded messages and
-// undecided history keep the original recovery path.
+// undecided history keep the original recovery path. One that a bot has
+// settled wakes nobody, and tells the owner nothing, even if it is open.
 func lockRecoveryTx(ctx context.Context, tx pgx.Tx, asked int64) (bool, error) {
 	var state string
 	err := tx.QueryRow(ctx, `SELECT coalesce(
-   (SELECT state FROM bot_requests WHERE asked_message_id=$1 FOR UPDATE SKIP LOCKED),
+   (SELECT CASE WHEN settled_at IS NOT NULL THEN 'settled' ELSE state END FROM bot_requests WHERE asked_message_id=$1 FOR UPDATE SKIP LOCKED),
    CASE WHEN EXISTS (SELECT 1 FROM bot_requests WHERE asked_message_id=$1) THEN 'busy' ELSE '' END)`, asked).Scan(&state)
 	if err != nil {
 		return false, err
@@ -459,6 +466,10 @@ const runTold = "6 hours"
 
 const stoppedLauncher = `(t.status='canceled' AND coalesce(t.canceled_by LIKE 'account:%',false))`
 
+// openForRun is that request q waits for news of run r. The end of one from
+// before a bot opened q again is no news of it.
+const openForRun = `(q.state='open' AND NOT coalesce(` + openedSince + `r.finished_at,false))`
+
 // askedTurnOfRun is the turn, at work on something the owner asked for, that started run r (an alias of workflow_runs).
 // Use the same links and inclusive start time as the facts. A run has
 // one outcome key. Choose among open questions first, preferring the
@@ -474,8 +485,8 @@ const askedTurnOfRun = `SELECT t.id AS launch_id, t.bot_id, t.thread_id, l.asked
 				WHERE p.started_run_id = r.id) s
 			JOIN bot_turns t ON t.id = s.id
 			JOIN LATERAL public.bot_request_turn_links(NULL,t.id) l ON l.work_from<=s.at
-			LEFT JOIN bot_requests candidate ON candidate.asked_message_id=l.asked_message_id
-			ORDER BY coalesce(candidate.state='open',false) DESC,
+			LEFT JOIN bot_requests q ON q.asked_message_id=l.asked_message_id
+			ORDER BY coalesce(` + openForRun + `,false) DESC,
 				(l.asked_message_id=t.asked_message_id) DESC NULLS LAST,
 				l.asked_at DESC,l.asked_message_id DESC,t.id LIMIT 1`
 
@@ -506,12 +517,13 @@ const runOutcomeRows = `, untold AS MATERIALIZED (
     WHERE r.status IN ('succeeded','failed','canceled')
       AND NOT EXISTS (SELECT 1 FROM bot_run_outcomes o WHERE o.run_id=r.id)
 )
-SELECT r.id::text, r.title, r.status, ` + runWhy + `, r.finished_at, r.account_id, launcher.bot_id::text, launcher.thread_id::text, launcher.asked_message_id, launcher.goal_id IS NULL, r.owner_stop, r.owner_bot_id IS NULL
+SELECT r.id::text, r.title, r.status, ` + runWhy + `, r.finished_at, r.account_id, launcher.bot_id::text, launcher.thread_id::text, launcher.asked_message_id, launcher.goal_id IS NULL, r.owner_stop, r.owner_bot_id IS NULL,
+	coalesce(` + openedSince + `r.finished_at,false)
 FROM untold r CROSS JOIN LATERAL (` + askedTurnOfRun + `) launcher
 JOIN bots b ON b.id=launcher.bot_id AND b.deleted_at IS NULL AND b.status='active'
 LEFT JOIN bot_requests q ON q.asked_message_id=launcher.asked_message_id
 WHERE CASE WHEN r.owner_stop THEN b.owner_main AND (r.owner_bot_id IS NULL OR r.owner_bot_id=b.id)
-           ELSE NOT launcher.stopped AND (q.state='open' OR (q.state IS NULL OR r.owner_bot_id IS NULL) AND b.owner_main) END
+           ELSE NOT launcher.stopped AND (` + openForRun + ` OR (q.state IS NULL OR r.owner_bot_id IS NULL) AND b.owner_main) END
   AND (r.finished_at > $1::timestamptz - interval '` + runTold + `' OR q.state='open' AND NOT q.historical)
   AND NOT EXISTS (SELECT 1 FROM bot_archives v WHERE v.bot_id=b.id AND v.restored_at>=r.finished_at)
   AND NOT EXISTS (SELECT 1 FROM bot_run_wakes w WHERE w.run_id=r.id AND w.kind='ended' AND w.bot_id=b.id
@@ -530,6 +542,7 @@ func (e *Engine) tellRunOutcomes(ctx context.Context, older []string) error {
 		Asked       int64
 		Reports     bool
 		OwnerStop   bool
+		Before      bool // they ended before the request was opened again, and are told as runs of no request
 	}
 	type ended struct {
 		Run, Title, Status, Why string
@@ -539,7 +552,7 @@ func (e *Engine) tellRunOutcomes(ctx context.Context, older []string) error {
 	read := func(rows pgx.Rows, visit func(from, ended)) error {
 		var r ended
 		var k from
-		_, err := pgx.ForEachRow(rows, []any{&r.Run, &r.Title, &r.Status, &r.Why, &r.At, &k.Account, &k.Bot, &k.Thread, &k.Asked, &k.Reports, &k.OwnerStop, &r.Unowned}, func() error {
+		_, err := pgx.ForEachRow(rows, []any{&r.Run, &r.Title, &r.Status, &r.Why, &r.At, &k.Account, &k.Bot, &k.Thread, &k.Asked, &k.Reports, &k.OwnerStop, &r.Unowned, &k.Before}, func() error {
 			visit(k, r)
 			return nil
 		})
@@ -577,6 +590,10 @@ func (e *Engine) tellRunOutcomes(ctx context.Context, older []string) error {
 			for i, r := range list {
 				batch[i] = r.Run
 			}
+			// So that nobody opens it again between the check and the message.
+			if ok, err := holdOldRequestTx(ctx, tx, k.Asked); err != nil || !ok {
+				return nil, err
+			}
 			rows, err := tx.Query(ctx, runOutcomeBatch, now, engineBatch, batch)
 			if err != nil {
 				return nil, err
@@ -595,6 +612,9 @@ func (e *Engine) tellRunOutcomes(ctx context.Context, older []string) error {
 				k.Asked, k.Account).Scan(&state, &words)
 			if err != nil {
 				return nil, err
+			}
+			if k.Before {
+				k.Asked, k.Reports, state = 0, false, ""
 			}
 			var ids, says []string
 			for _, r := range fresh {
@@ -715,7 +735,7 @@ func (e *Engine) tellSilentEnds(ctx context.Context, ids []int64) error {
 		        SELECT 1 FROM bot_archives v WHERE v.bot_id=b.id AND v.restored_at>=last.finished_at)
 		    OR last.bot_id<>m.bot_id AND EXISTS (
 		        SELECT 1 FROM restored v WHERE v.id=m.id AND last.finished_at<=v.archived_at))
-		  AND NOT EXISTS (SELECT 1 FROM bot_requests d WHERE d.asked_message_id = m.id AND (d.ended_at IS NOT NULL OR d.alerted_at IS NOT NULL OR d.alert_suppressed_at IS NOT NULL
+		  AND NOT EXISTS (SELECT 1 FROM bot_requests d WHERE d.asked_message_id = m.id AND (d.ended_at IS NOT NULL OR d.settled_at IS NOT NULL OR d.alerted_at IS NOT NULL OR d.alert_suppressed_at IS NOT NULL
 		    OR d.state='open' AND NOT (m.id=ANY(coalesce($5::bigint[],'{}')))))
 		  AND NOT EXISTS (SELECT 1 FROM bot_followups f WHERE f.asked_message_id = m.id AND (f.closed_at IS NULL OR f.alerted_at IS NOT NULL))
 		  AND NOT EXISTS (SELECT 1 FROM bot_messages z JOIN bot_run_outcomes o ON o.message_id = z.id

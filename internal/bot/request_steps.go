@@ -80,7 +80,7 @@ func (e *Engine) tellSteps(ctx context.Context) error {
 	}
 	rows, err := e.Store.DB.Query(ctx, `WITH parts AS MATERIALIZED (SELECT * FROM bot_request_parts)
 		SELECT r.account_id, r.bot_id::text, r.asked_message_id FROM bot_requests r JOIN bots b ON b.id = r.bot_id AND b.deleted_at IS NULL
-		WHERE r.state = 'open' AND EXISTS (SELECT 1 FROM parts p WHERE p.asked_message_id = r.asked_message_id AND p.state IN ('live', 'failed', 'canceled')
+		WHERE r.state = 'open' AND r.settled_at IS NULL AND EXISTS (SELECT 1 FROM parts p WHERE p.asked_message_id = r.asked_message_id AND p.state IN ('live', 'failed', 'canceled')
 				AND p.at >= coalesce(r.steps_from, r.asked_at)
 				AND NOT EXISTS (SELECT 1 FROM bot_request_steps s WHERE s.asked_message_id = r.asked_message_id AND s.run_id = p.run_id AND s.kind = p.state AND s.at = p.at))
 			OR EXISTS (SELECT 1 FROM bot_request_steps s WHERE s.asked_message_id = r.asked_message_id AND s.push = 'due')
@@ -126,7 +126,8 @@ func tellStepsTx(ctx context.Context, tx pgx.Tx, account int64, bot string, aske
 	var thread, state string
 	var from time.Time
 	// Another writer may hold the request and want this bot (reconcileRequest): then a later pass tells.
-	err = tx.QueryRow(ctx, `SELECT r.state, coalesce(r.steps_from, r.asked_at),
+	// Of one that a bot settled (request_settle.go) nothing is told, though it can be open again.
+	err = tx.QueryRow(ctx, `SELECT CASE WHEN r.settled_at IS NULL THEN r.state ELSE 'settled' END, coalesce(r.steps_from, r.asked_at),
 			(SELECT CASE WHEN h.archived_at IS NULL AND NOT h.is_background THEN h.id::text ELSE '' END FROM bot_messages m JOIN bot_threads h ON h.id = m.thread_id WHERE m.id = r.asked_message_id)
 		FROM bot_requests r WHERE r.asked_message_id = $1 FOR NO KEY UPDATE OF r SKIP LOCKED`, asked).Scan(&state, &from, &thread)
 	if errors.Is(err, pgx.ErrNoRows) {

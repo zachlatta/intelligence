@@ -1772,7 +1772,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | the document of a Bot Chat MCP App, under a policy of its own that puts it in an opaque origin (`sandbox allow-scripts allow-forms`): `ui://intelligence/review`, or for the account that reviews PDW's requests the empty frame for `ui://pdw/mutation-review` (PDW's review app, below); 404 for any other |
 | `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` for `ui://intelligence/review`: its read-only `query`, with the card's own statements only. No other server's tools are relayed |
 | `GET /app-signin/pdw` | anyone | where PDW's sign-in returns to: a static page whose script finishes it in the browser; 404 while `PDW_REVIEW_ORIGIN` is unset (PDW's review app, below) |
-| `POST /api/bot-turns/{id}/request` `{"id", "op": "done"\|"drop", "why"}` | the turn's host | 200 `{"id"}`: the request of message `id`, which the turn's bot carries, is closed (Still open, below); 404 when another bot carries it, 409 when it has closed, is busy or, for `done`, was sent again |
+| `POST /api/bot-turns/{id}/request` `{"id", "op", "why", "answer"?, "carrier"?, "old"?}` | the turn's host | 200 `{"id"}`: `done` or `drop` closes the request of message `id`, which the turn's bot carries (Still open, below); 404 when another bot carries it, 409 when it has closed, is busy or, for `done`, was sent again. Any bot may settle an old request whose end is `unknown` (Old requests, below): then `"already": true` says that the same had been done before. With `"old": true` no other request is touched, whoever carries it, and `drop` is refused |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
 | `POST /api/bot-turns/{id}/checks` `{"ask", "requests"?, "access"?, "queue"?: {"repo", "mode"}}` | the turn's host | 201 a live check of what the turn is about to ask the owner about (Check before asking, above): `{"id", "needsOwner", "items", "ownerSaid", "questions"?, "next"}`; 404 a request that is not the account's |
 | `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?, "check"?}`, or `{"withdraw", "withdrawReason"?}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; `request` is the id of the proposal, permission request or run at its sign-off that a `decision` is about; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary, 1 urgent and 1 emergency a turn (429); `emergency` needs `allow_emergency_notices` (403) |
@@ -2351,6 +2351,21 @@ SELECT p.asked_message_id, p.run_id, p.title, p.state, p.at, s.kind AS told, s.t
 FROM bot_request_parts p LEFT JOIN bot_request_steps s ON s.asked_message_id = p.asked_message_id AND s.run_id = ANY(p.runs)
 LEFT JOIN bot_messages l ON l.id = s.message_id ORDER BY 1, p.at NULLS LAST, p.run_id, s.told_at;
 ```
+
+*Old requests* (`internal/bot/request_settle.go`; migration `..._bot_request_settled.sql`). The links do not show what
+became of each request of the first seven-day history. Any bot that has read one whose state is `unknown` settles it from its
+own turn, also when another bot carries it. Each way to do so is a file of its own, `request_settle_<op>.go`.
+
+`settled_by_turn_id`, `settled_at` and `settled_why` keep which turn did it, when and why. The same decision again, from
+any bot, changes nothing and answers `"already": true`, also when two bots make it one after the other. A different one is
+refused with a 409 that says what the request is now. Two at the very same moment: one wins, and the other is told to try again.
+
+No notice, wake or drop card follows, then or later. News from before a request was opened again does not touch, name or move
+it: the end of a run (told to its bot as that of a run nobody asked for), the answer of a turn that had ended, a failure not yet
+told, or a promise, which closes as `replaced`. Its parts have no line in the chat and no notice (*Steps of a request*, above),
+also when they started after it was opened again, and it takes no run from another request that shares its turn.
+
+A request in any other state keeps the rules above, and `drop` is for its carrier alone.
 
 **Kept promises** (`internal/bot/followups.go`; migration `20261227T1956_bot_followups.sql`). A bot that
 tells the owner it will come back later says so to the server as well, with `intelligence bot reply --later <time>`

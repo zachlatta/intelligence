@@ -98,7 +98,7 @@ const runChanges = ` FROM workflow_runs r JOIN bots b ON b.id = r.owner_bot_id A
 			AND NOT EXISTS (SELECT 1 FROM (` + askedTurnOfRun + `) t
 				LEFT JOIN bot_requests q ON q.asked_message_id=t.asked_message_id
 				WHERE t.bot_id=b.id AND CASE WHEN ` + ownerCanceledRun + ` THEN b.owner_main
-					ELSE NOT t.stopped AND (q.state='open' OR b.owner_main AND q.state IS NULL) END))
+					ELSE NOT t.stopped AND (` + openForRun + ` OR b.owner_main AND q.state IS NULL) END))
 	  AND NOT EXISTS (SELECT 1 FROM bot_run_wakes w WHERE w.run_id = r.id AND w.kind = c.kind AND w.event_id = c.event)`
 
 // wakeForRuns wakes each active bot for the changes of its runs that need it, once each.

@@ -68,7 +68,7 @@ func TestRequestDropByCarrierWithoutAnotherReply(t *testing.T) {
 	f.pass()
 	f.run(turn, "agent-b")
 	before := f.toldAlerts()
-	if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", turn, f.asked.ID, "drop", "Ferry service ended"); err != nil {
+	if err := f.decide(turn, f.asked.ID, "drop", "Ferry service ended"); err != nil {
 		t.Fatal(err)
 	}
 	f.says(turn, "")

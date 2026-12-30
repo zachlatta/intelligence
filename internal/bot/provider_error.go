@@ -498,7 +498,7 @@ func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
           SELECT 1 FROM bot_turns t CROSS JOIN LATERAL (`+turnQuestions+`) m
           WHERE t.id=$1 AND NOT EXISTS(SELECT 1 FROM bot_followups f WHERE f.asked_message_id=m.id
             AND (f.closed_at IS NULL OR f.alerted_at IS NOT NULL))
-          AND NOT EXISTS(SELECT 1 FROM bot_requests q WHERE q.asked_message_id=m.id AND q.ended_at IS NOT NULL)
+          AND NOT EXISTS(SELECT 1 FROM bot_requests q WHERE q.asked_message_id=m.id AND (q.ended_at IS NOT NULL OR `+openedSince+`t.finished_at))
           AND NOT EXISTS(SELECT 1 FROM public.bot_request_facts_for(ARRAY[m.id]) f WHERE f.owner_stopped_at IS NOT NULL))`, t.ID).Scan(&covered); err != nil {
 			return nil, err
 		}

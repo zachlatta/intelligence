@@ -206,9 +206,9 @@ func TestRequestExplicitDropWinsOverPendingRepeat(t *testing.T) {
  AND decision='open' AND repeat_id=$2 AND run_id=$3`, first, next.ID, runs[1]) != 1 {
 		t.Fatal("expected a pending repeat beside the live sibling")
 	}
-	err := f.s.DecideRequest(f.ctx, f.ann, "host-1", next.TurnID, first, "done", "Handled")
+	err := f.decide(next.TurnID, first, "done", "Handled")
 	wantStatus(t, err, 409)
-	if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", next.TurnID, first, "drop", "Plan withdrawn"); err != nil {
+	if err := f.decide(next.TurnID, first, "drop", "Plan withdrawn"); err != nil {
 		t.Fatal(err)
 	}
 	f.ends(runs[1], "succeeded", "")
@@ -230,7 +230,7 @@ func TestRequestRepeatWaitsForOtherWork(t *testing.T) {
 	}
 	f.run(next.TurnID, "agent-next")
 	first := f.count(`SELECT min(asked_message_id) FROM bot_requests`)
-	err := f.s.DecideRequest(f.ctx, f.ann, "host-1", next.TurnID, int64(first), "done", "Already handled")
+	err := f.decide(next.TurnID, int64(first), "done", "Already handled")
 	wantStatus(t, err, 409)
 	f.ends(runs[1], "succeeded", "")
 	f.pass()

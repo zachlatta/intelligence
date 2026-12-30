@@ -235,7 +235,9 @@ func turnPostTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, n Notice, now tim
 			return p, bad("this turn is not known to work for something the owner asked for: name their message with --asked <message id>, or give another reason")
 		}
 		var theirs, other string
-		err := tx.QueryRow(ctx, `SELECT CASE WHEN m.bot_id = $2 THEN 'yes' ELSE '' END, o.name FROM bot_messages m JOIN bots o ON o.id = m.bot_id
+		// An old request that was opened again with b is b's to answer.
+		err := tx.QueryRow(ctx, `SELECT CASE WHEN m.bot_id = $2 OR EXISTS (SELECT 1 FROM bot_requests q
+			WHERE q.asked_message_id = m.id AND q.state = 'open' AND q.opened_carrier_bot_id = $2) THEN 'yes' ELSE '' END, o.name FROM bot_messages m JOIN bots o ON o.id = m.bot_id
 			WHERE m.id = $1 AND m.account_id = $3 AND m.role = 'user' AND m.origin_class = 'owner'`, p.Asked, b.ID, b.Account).Scan(&theirs, &other)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):

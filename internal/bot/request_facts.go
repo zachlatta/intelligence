@@ -83,13 +83,16 @@ func (e *Engine) reconcileRequest(ctx context.Context, id int64) error {
 			return err
 		}
 		// A still-open historical row was live at backfill. If the
-		// archive skipped its lock, that later archive is a real end.
+		// archive skipped its lock, that later archive is a real end. One
+		// that a bot opened again has no end to tell of: once no bot is left
+		// to carry it, its end is unknown as before, with no drop to show.
 		_, err = tx.Exec(ctx, `UPDATE bot_requests r SET
-  state = CASE WHEN f.decision <> 'unknown' THEN f.decision WHEN b.deleted_at IS NOT NULL THEN 'dropped' ELSE 'open' END,
-  ended_by_kind = CASE WHEN f.decision='unknown' AND b.deleted_at IS NOT NULL THEN 'archive' ELSE f.ended_by_kind END,
-  ended_by_id = CASE WHEN f.decision='unknown' AND b.deleted_at IS NOT NULL THEN b.id::text ELSE f.ended_by_id END,
-  ended_at = CASE WHEN f.decision='unknown' THEN b.deleted_at ELSE f.ended_at END,
-  why = CASE WHEN f.ended_by_kind='archive' OR f.decision='unknown' AND b.deleted_at IS NOT NULL THEN 'Bot archived' ELSE r.why END,
+  state = CASE WHEN f.decision <> 'unknown' THEN f.decision WHEN r.opened_carrier_bot_id IS NOT NULL THEN 'unknown'
+    WHEN b.deleted_at IS NOT NULL THEN 'dropped' ELSE 'open' END,
+  ended_by_kind = CASE WHEN f.decision='unknown' AND b.deleted_at IS NOT NULL AND r.opened_carrier_bot_id IS NULL THEN 'archive' ELSE f.ended_by_kind END,
+  ended_by_id = CASE WHEN f.decision='unknown' AND b.deleted_at IS NOT NULL AND r.opened_carrier_bot_id IS NULL THEN b.id::text ELSE f.ended_by_id END,
+  ended_at = CASE WHEN f.decision='unknown' AND r.opened_carrier_bot_id IS NULL THEN b.deleted_at ELSE f.ended_at END,
+  why = CASE WHEN f.ended_by_kind='archive' OR f.decision='unknown' AND b.deleted_at IS NOT NULL AND r.opened_carrier_bot_id IS NULL THEN 'Bot archived' ELSE r.why END,
   carrier_bot_id = f.carrier_bot_id
  FROM public.bot_request_facts_for(ARRAY[$1::bigint], false) f, bots b
  WHERE f.asked_message_id = r.asked_message_id AND r.state = 'open' AND b.id=r.bot_id

@@ -57,7 +57,7 @@ func TestRequestClosedRunStillReachesOwnerBot(t *testing.T) {
 			}
 			switch name {
 			case "done", "drop":
-				if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", m.TurnID, m.ID, name, "Handled elsewhere"); err != nil {
+				if err := f.decide(m.TurnID, m.ID, name, "Handled elsewhere"); err != nil {
 					t.Fatal(err)
 				}
 			case "stopped turn":
@@ -188,7 +188,7 @@ func TestRequestDoneFromListBeforeRunEnds(t *testing.T) {
 	asked := int64(f.count(`SELECT asked_message_id FROM bot_open_requests WHERE run_id=$1`, run))
 	next, a := f.startChat("helper", "Another route", "agent-next")
 	has(t, "prior request", a.TurnPrompt, openRequestsHeader, "Paint the house")
-	if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", next.TurnID, asked, "done", "Separate work"); err != nil {
+	if err := f.decide(next.TurnID, asked, "done", "Separate work"); err != nil {
 		t.Fatal(err)
 	}
 	f.says(next.TurnID, "")
@@ -540,7 +540,7 @@ func TestRequestRunSkipsClosedOwnQuestion(t *testing.T) {
 				if err := f.s.DismissRequest(f.ctx, f.ann, "helper", own); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", first.TurnID, own, "done", "Handled separately"); err != nil {
+			} else if err := f.decide(first.TurnID, own, "done", "Handled separately"); err != nil {
 				t.Fatal(err)
 			}
 			f.says(first.TurnID, "Started.")

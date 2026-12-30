@@ -248,7 +248,7 @@ func TestRequestLaterMessageHidesFailureCard(t *testing.T) {
 			case "bot done", "bot drop":
 				f.pass()
 				f.run(next.TurnID, "agent-next")
-				if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", next.TurnID, next.ID, strings.TrimPrefix(how, "bot "), "Already checked"); err != nil {
+				if err := f.decide(next.TurnID, next.ID, strings.TrimPrefix(how, "bot "), "Already checked"); err != nil {
 					t.Fatal(err)
 				}
 				card("after bot decision", 0)

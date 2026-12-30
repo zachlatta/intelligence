@@ -67,7 +67,7 @@ func TestRequestCloseInGroupedRunWake(t *testing.T) {
 					fmt.Sprintf("intelligence bot request done --id %d --why <text>", id))
 				has(t, "current turn", a.TurnPrompt, line)
 			}
-			if err := f.s.DecideRequest(f.ctx, f.ann, "host-1", turn, int64(id), "done", "Both results checked"); err != nil {
+			if err := f.decide(turn, int64(id), "done", "Both results checked"); err != nil {
 				t.Fatal(err)
 			}
 			f.says(turn, "")

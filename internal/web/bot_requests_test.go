@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
 func TestRequestRoutes(t *testing.T) {
@@ -87,4 +88,75 @@ func TestRequestRoutes(t *testing.T) {
  WHERE r.ended_by_kind='owner' OR r.ended_by_id=$1 AND r.show_drop=(r.state='dropped')`, turn).Scan(&got); err != nil || got != "done/bot,dropped/bot/Here is the map.,dropped/owner" {
 		t.Fatalf("decisions: %q (%v)", got, err)
 	}
+}
+
+// oldRequests is old requests of bot guide's, whose end is unknown, and the turn of bot reader that has read them.
+type oldRequests struct {
+	t      *testing.T
+	h      http.Handler
+	d      dbtest.DB
+	key    string
+	old    []bot.Message
+	reader bot.Message // the message its turn runs for, a request of its own
+}
+
+func newOldRequests(t *testing.T) *oldRequests {
+	t.Helper()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	o := &oldRequests{t: t, h: h, d: d, key: keyOf(t, h, "host-1")}
+	post := func(slug, text string) bot.Message {
+		t.Helper()
+		rec := call(t, h, http.MethodPost, "/api/bots/"+slug+"/messages", fmt.Sprintf(`{"text":%q}`, text), sameOriginFetch)
+		if rec.Code != 201 {
+			t.Fatal(rec.Code, rec.Body)
+		}
+		var m bot.Message
+		decodeBotBody(t, rec.Body.Bytes(), &m)
+		return m
+	}
+	for _, slug := range []string{"guide", "reader"} {
+		if rec := call(t, h, http.MethodPost, "/api/bots", fmt.Sprintf(`{"slug":%q,"name":"Bot","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`, slug), sameOriginFetch); rec.Code != 201 {
+			t.Fatal(rec.Body)
+		}
+	}
+	o.old = []bot.Message{post("guide", "Find the route"), post("guide", "Nice view")}
+	o.exec(`UPDATE bot_turns SET status='canceled',finished_at=now(),settled_at=now()`)
+	o.exec(`UPDATE bot_requests SET state='unknown',historical=true`)
+	o.reader = post("reader", "Read the old notes")
+	if _, err := ts.srv.bots.StartTurn(t.Context(), ts.acct.ID, o.reader.TurnID, "host-1", "agent-a"); err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+func (o *oldRequests) exec(sql string, args ...any) {
+	o.t.Helper()
+	if _, err := o.d.Owner.Exec(o.t.Context(), sql, args...); err != nil {
+		o.t.Fatal(err)
+	}
+}
+
+// sends posts body to the reader's turn and wants code with want in the answer.
+func (o *oldRequests) sends(body string, code int, want string) {
+	o.t.Helper()
+	rec := call(o.t, anon(o.h), http.MethodPost, "/api/bot-turns/"+o.reader.TurnID+"/request", body, hostJSON(o.key))
+	if rec.Code != code || !strings.Contains(rec.Body.String(), want) {
+		o.t.Fatalf("%s: %d %s, want %d %s", body, rec.Code, rec.Body, code, want)
+	}
+}
+
+// settles posts body about request id twice: the second time it is so already.
+func (o *oldRequests) settles(id int64, body string) {
+	o.t.Helper()
+	o.sends(body, 200, fmt.Sprintf(`{"id":%d}`, id))
+	o.sends(body, 200, fmt.Sprintf(`{"id":%d,"already":true}`, id))
+}
+
+func TestRequestRouteRefusesWhatItDoesNotKnow(t *testing.T) {
+	t.Parallel()
+	o := newOldRequests(t)
+	o.sends(fmt.Sprintf(`{"op":"close","id":%d,"why":"x"}`, o.old[0].ID), 400, "no request command")
+	o.sends(fmt.Sprintf(`{"op":"drop","id":%d,"why":"x","old":true}`, o.reader.ID), 400, "does not settle an old request")
+	o.sends(fmt.Sprintf(`{"op":"done","id":%d,"why":"x","carier":"guide"}`, o.reader.ID), 400, "unknown field")
 }
