@@ -26,6 +26,48 @@ func TestReviewGoQuiet(t *testing.T) {
 	}
 }
 
+func TestReviewGoInterrupted(t *testing.T) {
+	t.Parallel()
+	// A timeout can end the package without a terminal event for the
+	// running test or its subtest. Another package may still be running.
+	const stream = `{"Action":"start","Package":"sample"}
+{"Action":"start","Package":"sample/other"}
+{"Action":"run","Package":"sample/other","Test":"TestRead"}
+{"Action":"output","Package":"sample/other","Test":"TestRead","Output":"other package\n"}
+{"Action":"run","Package":"sample","Test":"TestDone"}
+{"Action":"output","Package":"sample","Test":"TestDone","Output":"passing output\n"}
+{"Action":"pass","Package":"sample","Test":"TestDone"}
+{"Action":"run","Package":"sample","Test":"TestRead"}
+{"Action":"output","Package":"sample","Test":"TestRead","Output":"waiting for reader\n"}
+{"Action":"run","Package":"sample","Test":"TestRead/slow"}
+{"Action":"output","Package":"sample","Test":"TestRead/slow","Output":"panic: test timed out\n"}
+{"Action":"output","Package":"sample","Output":"FAIL\tsample\n"}
+{"Action":"fail","Package":"sample"}
+{"Action":"pass","Package":"sample/other","Test":"TestRead"}
+{"Action":"pass","Package":"sample/other"}
+`
+	var out bytes.Buffer
+	renderGo(strings.NewReader(stream), &out, &goEvidence{}, false)
+	got := out.String()
+	if strings.Count(got, "waiting for reader") != 1 || strings.Count(got, "panic: test timed out") != 1 ||
+		!strings.HasSuffix(got, "FAIL\tsample\n") || strings.Contains(got, "passing output") || strings.Contains(got, "other package") {
+		t.Fatalf("interrupted package output %q", got)
+	}
+}
+
+func TestReviewGoInterruptedEOF(t *testing.T) {
+	t.Parallel()
+	stream := `{"Action":"start","Package":"sample"}
+{"Action":"run","Package":"sample","Test":"TestRead"}
+{"Action":"output","Package":"sample","Test":"TestRead","Output":"` + strings.Repeat("x", 20<<10) + `fatal: reader stopped\n"}
+`
+	var out bytes.Buffer
+	renderGo(strings.NewReader(stream), &out, &goEvidence{}, false)
+	if out.Len() != (16<<10)+len("…") || !strings.HasSuffix(out.String(), "fatal: reader stopped\n") {
+		t.Fatalf("expected bounded fatal diagnostic at EOF, got %d bytes", out.Len())
+	}
+}
+
 func TestReviewTestEvidence(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

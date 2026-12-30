@@ -139,7 +139,14 @@ func goExit(err error, stderr io.Writer) int {
 // Plain Go callers still get package summaries and failure diagnostics, never
 // a verbose dump of passing tests. Keep a bounded tail for each active test.
 func renderGo(r io.Reader, out io.Writer, scan *goEvidence, verbose bool) {
-	logs := map[string]*tailBuffer{}
+	type logKey struct{ pkg, test string }
+	logs := map[logKey]*tailBuffer{}
+	finish := func(key logKey, failed bool) {
+		if log := logs[key]; failed && log != nil {
+			fmt.Fprint(out, log.String())
+		}
+		delete(logs, key)
+	}
 	lines := bufio.NewScanner(r)
 	lines.Buffer(nil, maxEvent)
 	for lines.Scan() {
@@ -154,7 +161,7 @@ func renderGo(r io.Reader, out io.Writer, scan *goEvidence, verbose bool) {
 			fmt.Fprint(out, e.Output)
 			continue
 		}
-		key := e.Package + "/" + e.Test
+		key := logKey{e.Package, e.Test}
 		switch e.Action {
 		case "output":
 			if e.Test == "" && (strings.HasPrefix(e.Output, "ok  \t"+e.Package+"\t") || strings.HasPrefix(e.Output, "?   \t"+e.Package+"\t")) {
@@ -171,11 +178,21 @@ func renderGo(r io.Reader, out io.Writer, scan *goEvidence, verbose bool) {
 				log.WriteString(e.Output)
 			}
 		case "fail", "pass", "skip":
-			if log := logs[key]; log != nil && e.Action == "fail" {
-				fmt.Fprint(out, log.String())
+			if e.Test == "" {
+				// A crash can end the package without ending its tests.
+				// Show their tails before the package summary.
+				for k := range logs {
+					if k.pkg == e.Package && k.test != "" {
+						finish(k, e.Action == "fail")
+					}
+				}
 			}
-			delete(logs, key)
+			finish(key, e.Action == "fail")
 		}
+	}
+	// An interrupted stream may have no package result either.
+	for key := range logs {
+		finish(key, true)
 	}
 	if lines.Err() != nil {
 		scan.state = "truncated"
