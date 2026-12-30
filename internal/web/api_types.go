@@ -275,6 +275,13 @@ type verifyDevboxResponse struct {
 	State    string `json:"state"`
 }
 
+// endDevboxResponse is POST /api/devboxes/{id}/end: the box as it is now, on its way out.
+type endDevboxResponse struct {
+	DevboxID string `json:"devboxId"`
+	HostName string `json:"hostName"`
+	State    string `json:"state"`
+}
+
 // The run page's stream (GET /api/workflow-runs/{id}/stream): what it sends, by event name.
 
 // runStreamRun is the run's state: "run" when it changes, and "done" when the stream ends.

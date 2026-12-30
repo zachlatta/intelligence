@@ -8,6 +8,7 @@ import {
   addDevboxRepo,
   approveDevboxProposal,
   denyDevboxProposal,
+  endDevbox,
   proposeDevbox,
   saveDevboxQuoteDefaults,
   verifyDevbox,
@@ -303,6 +304,19 @@ function historyHTML(b: DevboxView): string {
   return `<details class="dbx-history" data-history="${esc(b.id)}"><summary>History (${plural(b.events.length, "event")})</summary><ol>${rows.join("")}</ol></details>`;
 }
 
+// The owner's way to end a box before its limits do, and what an end that was asked for waits on.
+function endHTML(b: DevboxView): string {
+  const asked = t(b.end_requested_at);
+  if (asked !== null) {
+    if (!b.active || b.state !== "draining") return "";
+    const left = b.runs.length ? `Moving ${plural(b.runs.length, "run")} off it first.` : "Nothing is running on it any more.";
+    return `<p class="dbx-end meta">Ending, asked for ${live("", asked, "since", "{} ago")}. ${left}</p>`;
+  }
+  if (!b.active || (b.state !== "ready" && b.state !== "verifying" && b.state !== "draining")) return "";
+  return `<div class="dbx-end"><button type="button" class="btn sm danger dbx-end-btn" data-devbox-id="${esc(b.id)}" data-host="${esc(b.host_name)}" ` +
+    `data-runs="${b.runs.length}">End machine</button><span class="dbx-end-msg" role="status"></span></div>`;
+}
+
 export function boxHTML(b: DevboxView): string {
   const teardown = TEARING_DOWN.has(b.state) ? stepsHTML("teardown", TEARDOWN, teardownStatus(b), b.events) : "";
   const err = b.last_error ? `<p class="dbx-error" role="alert">${esc(b.last_error)}</p>` : "";
@@ -312,7 +326,7 @@ export function boxHTML(b: DevboxView): string {
     `<span class="meta">${esc(words(b.provider))}</span>${ageHTML(b)}${reasonHTML(b)}</div>` +
     stepsHTML("provision", PROVISION, provisionStatus(b), b.events) + teardown + nowHTML(b) + err +
     readinessHTML(b) + sshHTML(b) + reposHTML(b) +
-    metricsHTML(b) + workHTML(b) + timersHTML(b) + costHTML(b) + historyHTML(b) +
+    metricsHTML(b) + workHTML(b) + timersHTML(b) + costHTML(b) + endHTML(b) + historyHTML(b) +
     `</article>`;
 }
 
@@ -666,10 +680,31 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     }
   };
 
+  const endBox = async (btn: HTMLButtonElement): Promise<void> => {
+    const host = btn.dataset.host ?? "";
+    const runs = Number(btn.dataset.runs ?? "0");
+    const moves = runs > 0 ? ` Its ${plural(runs, "run")} will move to your own machines and go on there.` : "";
+    if (!confirm(`End ${host}?${moves} Then its disk is wiped and it goes back to the provider.`)) return;
+    const say = btn.parentElement?.querySelector<HTMLElement>(".dbx-end-msg");
+    btn.disabled = true;
+    if (say) say.textContent = "Ending…";
+    try {
+      await endDevbox(btn.dataset.devboxId ?? ""); // the stream then shows the box on its way out
+    } catch (err) {
+      btn.disabled = false;
+      if (say) say.textContent = err instanceof Error ? err.message : String(err);
+    }
+  };
+
   const onClick = async (ev: Event): Promise<void> => {
     const decision = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button.dbx-approve, button.dbx-deny");
     if (decision) {
       await decide(decision, decision.classList.contains("dbx-approve"));
+      return;
+    }
+    const end = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button.dbx-end-btn");
+    if (end) {
+      await endBox(end);
       return;
     }
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button.dbx-verify-btn");

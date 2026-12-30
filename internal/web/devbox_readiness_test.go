@@ -65,6 +65,33 @@ func TestDevboxAddRepoAndVerifyRoutes(t *testing.T) {
 	}
 }
 
+// Only the owner, signed in in a browser, ends a box, and the page then says that it is on its way out.
+func TestOnlyTheOwnerEndsADevbox(t *testing.T) {
+	t.Parallel()
+	f := newDevboxMonitorFixture(t)
+	f.exec(t, `UPDATE devbox_instances SET state = 'ready', ready_at = now() WHERE id = $1`, f.inst.ID)
+	path := "/api/devboxes/" + f.inst.ID + "/end"
+	bearer := map[string]string{"Authorization": "Bearer " + keyOf(t, f.h, "fleet-host-1")}
+	if rec := call(t, anon(f.h), http.MethodPost, path, `{}`, bearer); rec.Code != http.StatusForbidden {
+		t.Fatalf("a host key ends a box: %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, anon(f.h), http.MethodPost, path, `{}`, sameOriginFetch); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("signed out: %d %s", rec.Code, rec.Body)
+	}
+	rec := call(t, f.h, http.MethodPost, path, `{}`, sameOriginFetch)
+	var out endDevboxResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != http.StatusOK || err != nil || out.HostName != f.inst.HostName || out.State != "draining" {
+		t.Fatalf("end: %d %s", rec.Code, rec.Body)
+	}
+	var boxes devboxesPayload
+	if err := json.Unmarshal(get(t, f.h, "/api/devboxes", nil).Body.Bytes(), &boxes); err != nil || len(boxes.Boxes) != 1 || boxes.Boxes[0].EndRequestedAt == nil || boxes.Boxes[0].State != "draining" {
+		t.Fatalf("the page is told %+v (%v)", boxes.Boxes, err)
+	}
+	if rec := call(t, f.h, http.MethodPost, "/api/devboxes/no-such-box/end", `{}`, sameOriginFetch); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown box: %d, want 404", rec.Code)
+	}
+}
+
 func TestBrokerSyncIncludesGitOnlyForActiveEphemeralDevboxes(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)

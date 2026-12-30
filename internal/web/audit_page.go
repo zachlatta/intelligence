@@ -112,6 +112,7 @@ var auditWords = map[string][2]string{
 	"model_group.delete":                    {"deleted model group %s", "delete model group %s"},
 	"devbox_allowed_work.add":               {"let a workflow use devboxes by itself", "let a workflow use devboxes by itself"},
 	"devbox_allowed_work.remove":            {"stopped a workflow from using devboxes by itself", "stop a workflow from using devboxes"},
+	"devbox.end":                            {"ended devbox %s", "end devbox %s"},
 	"devbox.add_repo":                       {"added a repository to devbox %s", "add a repository to devbox %s"},
 	"devbox_proposal.approve":               {"approved a devbox", "approve a devbox"},
 	"devbox_proposal.deny":                  {"turned down a devbox", "turn down a devbox"},

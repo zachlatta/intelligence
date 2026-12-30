@@ -531,5 +531,9 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   pressure, click **Propose burst devbox** on `/hosts#devboxes` (or `POST /api/devbox/proposals`),
   with a short `reason` when nothing is waiting and no machine is full, and approve the proposal
   there; the box provisions on the server whether or not the page stays
-  open.
+  open. To end a box before its limits do, click **End machine** on its card (`POST
+  /api/devboxes/{id}/end`, the owner's browser only): it takes nothing new, the started V1 runs on it
+  go home as at a cap, with 15 minutes to save their work, and it is wiped and returned
+  (`end_requested_at`, `delete_reason` `manual`). A container (V2) run cannot move: the box waits for
+  it, at most until its own limits.
 

@@ -265,6 +265,47 @@ describe("hosts/devboxes.ts", () => {
     }
   });
 
+  test("End machine asks first, says what moves, and then shows the box on its way out", async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const origFetch = globalThis.fetch;
+    const origConfirm = globalThis.confirm;
+    let yes = false;
+    let refuse = true;
+    globalThis.confirm = (msg?: string) => { asked.push(String(msg)); return yes; };
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push(`${init?.method} ${String(url)}`);
+      if (refuse) return new Response("devbox is not active", { status: 409 });
+      return new Response(JSON.stringify({ devboxId: "11111111-0000-4000-8000-000000000001", hostName: "devbox-20261202-a1b2c3", state: "draining" }), { status: 200 });
+    }) as typeof fetch;
+    const press = async (): Promise<void> => {
+      section.querySelector<HTMLButtonElement>(".dbx-end-btn")!.click();
+      await new Promise((r) => setTimeout(r, 10));
+    };
+    try {
+      const runs = [{ id: "r1", title: "Fix it", status: "running" }, { id: "r2", title: "Test it", status: "running" }];
+      stream().emit("devboxes", payload([box({ state: "ready", runs })]));
+      await press();
+      expect(asked[0]).toContain("End devbox-20261202-a1b2c3? Its 2 runs will move to your own machines");
+      expect(calls).toHaveLength(0);
+      yes = true;
+      await press();
+      expect(calls).toEqual(["POST /api/devboxes/11111111-0000-4000-8000-000000000001/end"]);
+      expect(text(".dbx-end-msg")).toBe("devbox is not active");
+      refuse = false;
+      await press();
+      expect(section.querySelector<HTMLButtonElement>(".dbx-end-btn")!.disabled).toBe(true);
+      stream().emit("devboxes", payload([box({ state: "draining", end_requested_at: iso(-1), runs })]));
+      expect(section.querySelector(".dbx-end-btn")).toBeNull();
+      expect(text(".dbx-end")).toContain("Moving 2 runs off it first.");
+      stream().emit("devboxes", payload([box({ state: "provisioning" })]));
+      expect(section.querySelector(".dbx-end")).toBeNull();
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.confirm = origConfirm;
+    }
+  });
+
   test("a pending proposal shows its cost and reason, and Approve and Deny decide it", async () => {
     const calls: Array<{ url: string; method: string; body: string }> = [];
     const origFetch = globalThis.fetch;

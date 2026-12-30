@@ -10,6 +10,7 @@ import type {
   DevboxProposeDefaults,
   DevboxQuoteOverrides,
   DevboxSpendLimits,
+  EndDevboxResponse,
   ProposeDevboxRequest,
   ProposeDevboxResponse,
   SaveDevboxMaxActiveRequest,
@@ -35,6 +36,11 @@ export function verifyDevbox(idOrHost: string): Promise<VerifyDevboxResponse> {
     {},
     OPTS,
   );
+}
+
+/** Ends a box for its owner: its runs move to the account's own hosts, then it is wiped and returned. */
+export function endDevbox(id: string): Promise<EndDevboxResponse> {
+  return fetchJSON<EndDevboxResponse, Record<string, never>>("POST", `/api/devboxes/${encodeURIComponent(id)}/end`, {}, OPTS);
 }
 
 /** Lists a workflow on a repository as needing no login, so its runs may go to a box. */

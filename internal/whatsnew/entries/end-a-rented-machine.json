@@ -1,0 +1,8 @@
+{
+  "id": "end-a-rented-machine",
+  "released": "2026-12-30",
+  "title": "End a rented machine yourself, without losing its work",
+  "summary": "Each rented machine under Devboxes on the Hosts page (/hosts#devboxes) has an End machine button. It takes no new work, its running workflows are saved and go on on your own machines, and then it is wiped and returned. Until now a machine only ended when it was idle or reached its time or spending limit.",
+  "media": "end-a-rented-machine.png",
+  "mediaAlt": "A rented machine's card on the Hosts page with its two running workflows, timers and cost, and the End machine button below them."
+}

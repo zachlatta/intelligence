@@ -749,7 +749,8 @@ func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountI
 	// always acquired in strict deterministic order after AccountLockKey(accountID).
 	rows, err := tx.Query(ctx, `SELECT id, account_id, host_name, runtime, pool, provider, provider_instance_id,
 		hourly_usd, monthly_usd, state, created_at, ready_at, idle_since, idle_timeout_min,
-		hard_expires_at, spend_cap_usd, hard_cap_warned_at, jsonb_array_length(repos), final_upload_started_at IS NOT NULL
+		hard_expires_at, spend_cap_usd, hard_cap_warned_at, jsonb_array_length(repos), final_upload_started_at IS NOT NULL,
+		end_requested_at IS NOT NULL
 		FROM devbox_instances
 		WHERE account_id = $1 AND state NOT IN ('deleted', 'failed')
 		ORDER BY id`, accountID)
@@ -776,12 +777,13 @@ func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountI
 		hardCapWarnedAt    *time.Time
 		repoCount          int
 		lastUpload         bool
+		endRequested       bool
 	}
 	instances, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (instRow, error) {
 		var v instRow
 		err := row.Scan(&v.id, &v.accountID, &v.hostName, &v.runtime, &v.pool, &v.provider, &v.providerInstanceID,
 			&v.hourlyUSD, &v.monthlyUSD, &v.state, &v.createdAt, &v.readyAt, &v.idleSince, &v.idleTimeoutMin,
-			&v.hardExpiresAt, &v.spendCapUSD, &v.hardCapWarnedAt, &v.repoCount, &v.lastUpload)
+			&v.hardExpiresAt, &v.spendCapUSD, &v.hardCapWarnedAt, &v.repoCount, &v.lastUpload, &v.endRequested)
 		return v, err
 	})
 	if err != nil {
@@ -875,6 +877,27 @@ func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountI
 			continue
 		}
 
+		// The owner ends it (RequestEnd): as at a cap, once no container run is on it. Those cannot move to
+		// another host, so the box takes nothing new and lets them end first, at most until its own limits.
+		if inst.endRequested {
+			var containers int
+			if err := tx.QueryRow(ctx, `SELECT count(*)::int FROM workflow_runs
+				WHERE host = $1 AND runtime = 'container' AND status IN `+activeRunStatuses, inst.hostName).Scan(&containers); err != nil {
+				return nil, nil, nil, err
+			}
+			if containers == 0 {
+				ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.accountID, inst.id, inst.hostName, endedByOwner, inst.hardExpiresAt, r.wipeBudget(r.Providers[inst.provider]), now)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				runsToEnd = append(runsToEnd, ended...)
+				if td != nil {
+					boxesToTeardown = append(boxesToTeardown, *td)
+				}
+				continue
+			}
+		}
+
 		// Verifying: readiness gate runs in Phase 1.5; enforce initial provisioning timeout (for boxes
 		// that have never reached ready) plus spend/hard caps so an unready box cannot burn money.
 		if inst.state == "verifying" {
@@ -945,6 +968,10 @@ func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountI
 				boxesToTeardown = append(boxesToTeardown, *td)
 			}
 			continue
+		}
+
+		if inst.endRequested {
+			continue // it waits for its container runs, and stays closed to new work
 		}
 
 		// 15-minute warning before the hard-cap teardown (not the cap itself: the teardown starts
@@ -1027,7 +1054,7 @@ func hostActivityTx(ctx context.Context, tx pgx.Tx, hostName string) (activeRuns
 	return 0, busyAgents > 0, nil
 }
 
-// handleCapTeardownTx handles a hard-lifetime or spend-cap teardown for a devbox. For started V1
+// handleCapTeardownTx handles a hard-lifetime, spend-cap or owner's (endedByOwner) teardown for a devbox. For started V1
 // runs that have a worktree branch, it holds broker lease revocation and disk wiping while the box
 // saves each branch on the server (workflow.SaveDevboxWork, which asks again after a failure),
 // bounded by the wipe budget. Once every branch is saved (or its time is up), it returns the runs
@@ -1096,8 +1123,15 @@ func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, pushes 
 	// Bound evacuation by the wipe budget and never past hard_expires_at. A hard-cap teardown that
 	// started early for the last session upload ends it early too, so a save that hangs leaves a try.
 	evacDeadline := hardExpiresAt
-	if (reason == "spend_cap" || r.SessionUploads) && budget > 0 {
-		if d := start.Add(budget); d.Before(evacDeadline) {
+	limit := time.Duration(0)
+	switch {
+	case reason == endedByOwner:
+		limit = ownerEndSave
+	case reason == "spend_cap" || r.SessionUploads:
+		limit = budget
+	}
+	if limit > 0 {
+		if d := start.Add(limit); d.Before(evacDeadline) {
 			evacDeadline = d
 		}
 	}
@@ -1106,7 +1140,10 @@ func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, pushes 
 		holds = ""
 	}
 
-	const why = "devbox hit hard lifetime/spend cap"
+	why := "devbox hit hard lifetime/spend cap"
+	if reason == endedByOwner {
+		why = "its devbox was ended by the owner"
+	}
 	var ended []runToEnd
 	saving := 0
 	for _, sr := range started {

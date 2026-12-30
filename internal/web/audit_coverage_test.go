@@ -257,6 +257,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/devbox/proposals":                                {ExemptReason: "creates a pending devbox quote/proposal in devbox_proposals; approve/deny are audited"},
 	"POST /api/devbox/proposals/{id}/approve":                   {Trail: "audit_events"},
 	"POST /api/devbox/proposals/{id}/deny":                      {Trail: "audit_events"},
+	"POST /api/devboxes/{id}/end":                               {Trail: "audit_events"},
 	"POST /api/devbox/quote-defaults":                           {Trail: "audit_events"},
 	"PUT /api/devbox/spend-limits/{limit}":                      {Trail: "devbox_spend_limit_changes"},
 	"PUT /api/gate-reviews":                                     {Trail: "audit_events"},

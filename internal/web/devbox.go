@@ -27,6 +27,7 @@ func (a *app) devboxRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/devboxes/stream", a.read(a.devboxesStream))
 	mux.HandleFunc("POST /api/devboxes/{id}/repos", a.devboxAddRepoRoute)
 	mux.HandleFunc("POST /api/devboxes/{id}/verify", a.devboxVerifyRoute)
+	mux.HandleFunc("POST /api/devboxes/{id}/end", a.browserWrite(a.devboxEnd))
 	mux.HandleFunc("POST /api/devbox-images", a.hostWrite(a.devboxImageRegister))
 	mux.HandleFunc("POST /api/devbox-images/{version}/activate", a.hostWrite(a.devboxImageActivate))
 }
@@ -311,6 +312,23 @@ func (a *app) devboxVerify(accountID int64) http.HandlerFunc {
 			HostName: inst.HostName,
 			State:    inst.State,
 		})
+	}
+}
+
+// devboxEnd ends a burst devbox for its owner: its runs move to the account's own hosts, then it is wiped and
+// returned (devbox.Reconciler.RequestEnd). It answers as soon as that is recorded.
+func (a *app) devboxEnd(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if a.devboxRec == nil {
+			http.Error(w, "devbox autoscaling is not configured on this server", http.StatusServiceUnavailable)
+			return
+		}
+		inst, err := a.devboxRec.RequestEnd(r.Context(), v.acct.ID, v.acct.Username, r.PathValue("id"))
+		if err != nil {
+			devboxHTTPError(w, err)
+			return
+		}
+		writeJSON(w, endDevboxResponse{DevboxID: inst.ID, HostName: inst.HostName, State: inst.State})
 	}
 }
 

@@ -171,7 +171,8 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   Rescue, Install, Reboot, Unlock, Connect: each step's detail and time on hover) and teardown steps
   (Draining, Wiping, Deleting, Deleted), its CPU, memory and load (linking to `/resources`), its
   active runs, agents and burst-moved runs, its age, idle and hard-cap countdowns, its spend against
-  its cap, why it was torn down, its last error, and its history; and the month's devbox spend
+  its cap, why it was torn down, its last error, its history, and **End machine** (`POST
+  /api/devboxes/{id}/end`), which moves its runs off it, then wipes and returns it; and the month's devbox spend
   against the budget. The hard-cap warning, budget alerts and orphan-sweep alerts open it. Then a
   collapsible tree of hosts > workspaces (with their project, branch and diff stat) > agents (with their status; sub-agents indented; an ephemeral devbox marked **ephemeral**, and
   **draining** while it takes no new work ahead of teardown),

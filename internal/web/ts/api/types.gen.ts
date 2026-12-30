@@ -1247,6 +1247,12 @@ export interface VerifyDevboxResponse {
   state: string;
 }
 
+export interface EndDevboxResponse {
+  devboxId: string;
+  hostName: string;
+  state: string;
+}
+
 export interface DevboxesPayload {
   configured: boolean;
   month_spent_usd: number;
@@ -1299,6 +1305,7 @@ export interface DevboxView {
   idle_since?: string | null;
   idle_timeout_min: number;
   hard_expires_at: string;
+  end_requested_at?: string | null;
   spend_cap_usd: number;
   accrued_usd: number;
   hard_cap_warned_at?: string | null;
