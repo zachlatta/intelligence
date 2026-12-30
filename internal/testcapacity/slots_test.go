@@ -254,6 +254,7 @@ esac
 			"INTELLIGENCE_TEST_PG_EPHEMERAL=",
 			"INTELLIGENCE_TEST_PG_TMPFS_SIZE=",
 			"INTELLIGENCE_TEST_PG_CLEANUP=",
+			"INTELLIGENCE_TEST_SUITE=", // a full suite sets it, and gets a larger disk
 		)
 		cmd.Env = append(cmd.Env, extraEnv...)
 		if out, err := cmd.CombinedOutput(); err != nil {
