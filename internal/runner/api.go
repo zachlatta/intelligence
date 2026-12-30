@@ -189,8 +189,13 @@ func (a api) deriveLandToken(ctx context.Context, root, container string, push b
 // answer stands.
 func whileServerAway(ctx context.Context, ask func() error) error {
 	until := time.Now().Add(landTokenWait)
+	var said error
 	for wait := 500 * time.Millisecond; ; wait = min(2*wait, 8*time.Second) {
 		err := ask()
+		if err != nil && said != nil && ctx.Err() != nil {
+			return said // ctx cut the last ask short: what the server said before says more
+		}
+		said = err
 		if err == nil || !serverAway(err) || time.Now().Add(wait).After(until) || sleepFor(ctx, wait) != nil {
 			return err
 		}
