@@ -151,6 +151,12 @@ func TestTagLandingProof(t *testing.T) {
 	if err := proof(strings.Repeat("a", 40)); err == nil {
 		t.Error("a commit that never landed was taken")
 	}
+	// A V1 run's own push has a row as well, whether or not a land check passed before it.
+	g.released(g.target, "landed", &yes, "")
+	g.exec("UPDATE repo_land_requests SET direct_why='It pushed without asking to land.'")
+	if err := proof(g.target); err == nil || !strings.Contains(err.Error(), "No checked landing") {
+		t.Errorf("a V1 run's push with no passing land check: %v", err)
+	}
 	for name, tc := range map[string]struct {
 		status string
 		pushed *bool

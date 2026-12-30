@@ -55,7 +55,7 @@ func (g *lineRig) finishes(id string, landed, lacks []string) {
 	}
 }
 
-// Z1: a direct push is on record from the moment the run is told to make it, and Git's word at the finish does
+// A direct push is on record from the moment the run is told to make it, and Git's word at the finish does
 // for a report that never came.
 func TestLandingRecordedWithoutAReport(t *testing.T) {
 	t.Parallel()
@@ -105,7 +105,7 @@ func TestLandingRecordedWithoutAReport(t *testing.T) {
 	g.wantRows(failed, "uncertain/direct/"+g.heads[failed]+"/"+runner.WorkflowLandReason)
 }
 
-// Z2: a change that was on the branch already is reported as its run is told to, and has the reason of then.
+// A change that was on the branch already is reported as its run is told to, and has the reason of then.
 func TestLandingReportedAfterTheQueueFoundIt(t *testing.T) {
 	t.Parallel()
 	const reason = "The merge queue is stopped: a look first"
@@ -154,7 +154,7 @@ func TestLandingReportedAfterTheQueueFoundIt(t *testing.T) {
 	g.told(id, "Another landing brought it")
 }
 
-// Z3: what the queue landed is no landing of the run's own, whatever it reports and whether the queue still lands.
+// What the queue landed is no landing of the run's own, whatever it reports and whether the queue still lands.
 func TestLandingOfTheQueueReportedAgain(t *testing.T) {
 	t.Parallel()
 	for _, stopped := range []bool{false, true} {
