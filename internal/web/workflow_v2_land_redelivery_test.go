@@ -187,14 +187,18 @@ func TestV2LandRedeliveryControls(t *testing.T) {
 		t.Fatalf("never sent: %+v", q)
 	}
 
-	// A redelivered command's not-run answer: unbound (not from a receipt), uncertain; replayed from
-	// the first delivery's receipt, or that delivery's own and in it, failed.
+	// A redelivered command's not-run answer: unbound (not from a receipt), uncertain, and so is an older
+	// host's replay that does not say at which try it ended; replayed from the first delivery's receipt after its
+	// first try, or that delivery's own and in it, failed.
 	e := runs[3]
-	for i, from := range []string{"nowhere", "replayed", "settled"} {
-		replayed, settled := from == "replayed", from == "settled"
+	for i, from := range []string{"nowhere", "replayed, uncounted", "replayed", "settled"} {
+		replayed, settled, tries := strings.HasPrefix(from, "replayed"), from == "settled", 0
 		files := map[string]string{"e.txt": "e\n"}
 		if i > 0 {
 			files = nil
+		}
+		if from == "replayed" {
+			tries = 1
 		}
 		c = g.heldLand(e, "change e", files)
 		cmds, err := g.reg.Claim(ctx, "host-a", fleet.ClaimOptions{Replay: true}, time.Now())
@@ -204,10 +208,10 @@ func TestV2LandRedeliveryControls(t *testing.T) {
 		_ = json.Unmarshal(cmds[0].Args, &args)
 		rc := receiptFor(t, cmds[0])
 		rc.Branch, rc.Replayed, rc.Settled = "", replayed, settled
-		g.reportLand(cmds[0], runner.LandResult{Outcome: runner.LandNotRun, Sha: args.Sha, Protocol: runner.LandProtocol,
+		g.reportLand(cmds[0], runner.LandResult{Outcome: runner.LandNotRun, Sha: args.Sha, Protocol: runner.LandProtocol, Attempts: tries,
 			Detail: "nothing ran", Receipt: rc})
 		want := "uncertain"
-		if replayed || settled {
+		if tries == 1 || settled {
 			want = "failed"
 		}
 		if q := g.landRequest(c.ID); q.status != want {
