@@ -8,7 +8,8 @@ import java.util.UUID
 object UrlNormalizer {
     /**
      * Normalizes a user-entered Intelligence server URL to scheme + host (+ optional port),
-     * stripping trailing slashes. Returns null if invalid.
+     * stripping trailing slashes. Returns null if invalid, also for a port that cannot be: WebView and
+     * its cookie store end the app on one.
      */
     fun normalizeServerUrl(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()
@@ -24,6 +25,7 @@ object UrlNormalizer {
             if (scheme != "http" && scheme != "https") return null
             val host = uri.host ?: return null
             if (host.isBlank()) return null
+            if (uri.port != -1 && uri.port !in 1..65535) return null
             val port = if (uri.port != -1) ":${uri.port}" else ""
             "$scheme://$host$port"
         } catch (_: Exception) {
@@ -183,8 +185,9 @@ class AppPrefs(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    /** "" when there is none, or when an older version saved one that is not valid. */
     var serverUrl: String
-        get() = prefs.getString(KEY_SERVER_URL, "") ?: ""
+        get() = prefs.getString(KEY_SERVER_URL, "").orEmpty().takeIf { UrlNormalizer.normalizeServerUrl(it) != null }.orEmpty()
         set(value) {
             prefs.edit().putString(KEY_SERVER_URL, value).apply()
         }

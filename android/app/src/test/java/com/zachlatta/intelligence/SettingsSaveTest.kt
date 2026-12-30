@@ -96,4 +96,26 @@ class SettingsSaveTest {
         assertEquals("https://example.com", AppPrefs(app).serverUrl)
         assertNull(shadowOf(app).nextStartedService)
     }
+
+    /** WebView and its cookie store end the app on such an address, and Android then starts the service again. */
+    @Test
+    fun anImpossiblePortIsNotAServer() {
+        for (port in listOf("0", "65536", "99999")) {
+            val address = "https://example.com:$port"
+            assertNull(address, UrlNormalizer.normalizeServerUrl(address))
+            assertEquals(address, emptyList<String?>(), startsAfter { it.type(R.id.input_server_url, address) })
+        }
+        for (port in listOf("1", "8443", "65535")) {
+            assertEquals("https://example.com:$port", UrlNormalizer.normalizeServerUrl("https://example.com:$port"))
+        }
+        assertEquals("https://example.com", AppPrefs(app).serverUrl)
+    }
+
+    @Test
+    fun anImpossibleServerSavedByAnOlderVersionCountsAsNone() {
+        AppPrefs(app).serverUrl = "https://example.com:99999"
+        assertEquals("", AppPrefs(app).serverUrl)
+        NotificationStreamService.start(app)
+        assertNull("no service that would only crash", shadowOf(app).nextStartedService)
+    }
 }
