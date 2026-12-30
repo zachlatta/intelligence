@@ -3,14 +3,171 @@ package runner
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+// Run the container entry point in a separate process with the test socket.
+func TestReviewGoProcess(t *testing.T) {
+	if os.Getenv("TEST_REVIEW_GO") == "1" {
+		os.Exit(ReviewGo(t.Context(), flag.Args()))
+	}
+}
+
+func TestReviewGoFlags(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		defaults     string
+		args         []string
+		observe, raw bool
+	}{
+		{"-list=.", []string{"-list="}, true, false},
+		{"", []string{"--list="}, true, false},
+		{"", []string{"-list", ""}, true, false},
+		{"", []string{"--list", ""}, true, false},
+		{"", []string{"-list", ".", "-list="}, true, false},
+		{"", []string{"-list=", "--list", "Test"}, false, false},
+		{"-list=Test", nil, false, false},
+		{"", []string{"-run", "-json"}, true, false},
+		{"", []string{"-json", "--json=false"}, true, false},
+		{`"-ldflags=-s -json -w"`, nil, true, false},
+		{`'-ldflags=-s -w' "-json=True"`, nil, true, true},
+		{"-json=false", []string{"--json=T"}, true, true},
+		{"", []string{"-json=true"}, true, true},
+		{"", []string{"-json=t"}, true, true},
+		{"", []string{"-json=TRUE"}, true, true},
+	} {
+		observe, raw, _ := reviewGoFlags(tc.defaults, tc.args)
+		if observe != tc.observe || raw != tc.raw {
+			t.Errorf("GOFLAGS=%q args=%q: observe=%v raw=%v", tc.defaults, tc.args, observe, raw)
+		}
+	}
+}
+
+func TestReviewGoCommands(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.org/demo\n")
+	write("read_test.go", `package demo
+import "testing"
+func TestRead(t *testing.T){ t.Log("quiet output") }
+`)
+	// Like testgate and the capacity wrapper, resolve Go from the PATH
+	// inherited from go run. Neither launcher knows about the observer.
+	const launcher = `package main
+import ("os"; "os/exec")
+func main(){
+ c:=exec.Command("go",os.Args[1:]...)
+ c.Stdout,c.Stderr=os.Stdout,os.Stderr
+ if c.Run()!=nil { os.Exit(1) }
+}
+`
+	write("cmd/testgate/main.go", launcher)
+	write("cmd/testcapacity/main.go", launcher)
+	sock := filepath.Join(dir, "agent.sock")
+	listener, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reports := make(chan TestObservation, 4)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var obs TestObservation
+		if json.NewDecoder(r.Body).Decode(&obs) != nil {
+			t.Error("invalid report")
+		}
+		reports <- obs
+	})}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+	env := withEnv(os.Environ(), EnvAgentSock+"="+sock, EnvRunID+"=example", EnvWork+"="+dir, "GOWORK=off", "GOENV=off", "TEST_REVIEW_GO=1")
+	env, cleanup := reviewGoPath(&Config{Work: dir, Repo: "https://github.com/zachlatta/intelligence"}, env)
+	defer cleanup()
+	bin := strings.Split(envOf(env, "PATH"), ":")[0]
+	if filepath.Dir(bin) != dir {
+		t.Fatal("missing review wrapper")
+	}
+	shim := filepath.Join(bin, "go")
+	script, err := os.ReadFile(shim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Substitute the local binaries for the two container image paths.
+	local := strings.NewReplacer("/usr/local/bin/intelligence runner review-go", `"$TEST_BINARY" -test.run=^TestReviewGoProcess$ --`,
+		"/usr/local/go/bin/go", `"$REAL_GO"`).Replace(string(script))
+	if err := os.WriteFile(shim, []byte(local), 0700); err != nil {
+		t.Fatal(err)
+	}
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env = withEnv(env, "TEST_BINARY="+os.Args[0], "REAL_GO="+realGo)
+	for _, tc := range []struct {
+		name, defaults, mode string
+		args                 []string
+	}{
+		{"launchers", "-list=.", "json", []string{"run", "./cmd/testgate", "run", "./cmd/testcapacity", "test", "-list=", "-json"}},
+		{"clear explicit", "", "quiet", []string{"test", "-list", ".", "--list", ""}},
+		{"list", "", "list", []string{"test", "-list=Test"}},
+		{"inherited listing", "-list=Test", "list", []string{"test"}},
+		{"one", "", "json", []string{"test", "-json=1"}},
+		{"default", "-json", "json", []string{"test"}},
+		{"quoted", "'-ldflags=-s -w' \"-json=True\"", "json", []string{"test"}},
+		{"override", "-json", "quiet", []string{"test", "-json=0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), shim, append(tc.args, "-p=1", "-count=1", ".")...)
+			cmd.Dir, cmd.Env = dir, withEnv(env, "GOFLAGS="+tc.defaults)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			stdout, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("%v: %s", err, stderr.String())
+			}
+			var seen []TestObservation
+			for len(reports) > 0 {
+				seen = append(seen, <-reports)
+			}
+			if tc.mode == "list" {
+				if len(seen) != 0 || !bytes.Contains(stdout, []byte("TestRead")) {
+					t.Fatalf("listing: %d reports, %q", len(seen), stdout)
+				}
+				return
+			}
+			if len(seen) != 2 || seen[0].Report != nil || seen[0].Attempt != seen[1].Attempt || seen[1].Report == nil ||
+				len(seen[1].Report.Tests) != 1 || seen[1].Report.Tests[0].Result != "pass" {
+				t.Errorf("expected start and observed pass, got %+v", seen)
+			}
+			if tc.mode == "json" {
+				var s goEvidence
+				_, _ = s.Write(stdout)
+				if r := s.report(10); r.State != "complete" || len(r.Tests) != 1 {
+					t.Fatalf("expected Go JSON, got %q", stdout)
+				}
+			} else if !bytes.HasPrefix(stdout, []byte("ok  \t")) || bytes.Contains(stdout, []byte("quiet output")) {
+				t.Fatalf("expected quiet summary, got %q", stdout)
+			}
+		})
+	}
+}
 
 func TestReviewGoQuiet(t *testing.T) {
 	t.Parallel()

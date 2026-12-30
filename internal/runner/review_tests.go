@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -37,22 +39,86 @@ func reviewGoPath(c *Config, env []string) ([]string, func()) {
 		return env, noop
 	}
 	cleanup := func() { _ = os.RemoveAll(dir) }
+	// go run prepends GOROOT/bin to PATH. Restore the wrapper only for
+	// the repository's test launchers, including nested capacity calls.
+	const launch = `#!/bin/sh
+export PATH="${0%/*}:$PATH"
+exec "$@"
+`
 	const script = `#!/bin/sh
-if [ "$1" = test ] && [ -n "$INTELLIGENCE_AGENT_SOCK" ] && [ -n "$INTELLIGENCE_RUNNER_WORK" ]; then
-  for arg do
-    case "$arg" in
-      -c|-c=*|-list*|-bench*|-fuzz*|-args|-json=false|--*) exec /usr/local/go/bin/go "$@" ;;
-    esac
-  done
-  exec /usr/local/bin/intelligence runner review-go "$@"
+if [ -n "$INTELLIGENCE_AGENT_SOCK" ] && [ -n "$INTELLIGENCE_RUNNER_WORK" ]; then
+  case "$1:$2" in
+    run:./cmd/testcapacity|run:./cmd/testgate|run:./cmd/testshard)
+      shift
+      exec /usr/local/go/bin/go run -exec "\"${0%/*}/launch\"" "$@" ;;
+    test:*) exec /usr/local/bin/intelligence runner review-go "$@" ;;
+  esac
 fi
 exec /usr/local/go/bin/go "$@"
 `
-	if os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0700) != nil {
+	if os.WriteFile(filepath.Join(dir, "launch"), []byte(launch), 0700) != nil ||
+		os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0700) != nil {
 		cleanup()
 		return env, noop
 	}
 	return withEnv(env, "PATH="+dir+":"+envOf(env, "PATH")), cleanup
+}
+
+// GOFLAGS permits quotes around an entire field, with no escape processing.
+var goFlagFields = regexp.MustCompile(`'[^']*'|"[^"]*"|[^ \t\r\n]+`)
+
+func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool) {
+	flags := goFlagFields.FindAllString(defaults, -1)
+	for i, f := range flags {
+		if len(f) >= 2 && (f[0] == '"' || f[0] == '\'') && f[len(f)-1] == f[0] {
+			flags[i] = f[1 : len(f)-1]
+		}
+	}
+	// Go applies command-line flags after defaults. A later empty list
+	// selector clears a previous one and actually runs the tests.
+	list := ""
+	flags = append(flags, args...)
+	for i := 0; i < len(flags); i++ {
+		arg := flags[i]
+		if arg == "--" {
+			return false, false, false
+		}
+		if strings.HasPrefix(arg, "--") {
+			arg = arg[1:]
+		}
+		name, value, hasValue := strings.Cut(arg, "=")
+		switch name {
+		case "-c", "-args", "-bench", "-benchmem", "-benchtime", "-fuzz", "-fuzztime", "-fuzzminimizetime":
+			return false, false, false
+		case "-list", "-test.list":
+			if !hasValue {
+				i++
+				if i == len(flags) {
+					return false, false, false
+				}
+				value = flags[i]
+			}
+			list = value
+		case "-json", "-v", "-test.v":
+			on := true
+			if hasValue {
+				var err error
+				if on, err = strconv.ParseBool(value); err != nil {
+					return false, false, false
+				}
+			}
+			if name == "-json" {
+				raw = on
+			} else {
+				verbose = on
+			}
+		case "-run", "-skip", "-ldflags", "-gcflags", "-asmflags", "-tags", "-exec", "-toolexec":
+			if !hasValue {
+				i++ // a selector or build argument can itself look like a flag
+			}
+		}
+	}
+	return list == "", raw, verbose
 }
 
 // ReviewGo is called inside the run only. Remove our PATH entry before
@@ -89,11 +155,21 @@ func reviewTests(ctx context.Context, dir string, args, env []string, client *ht
 		defer res.Body.Close()
 		return res.StatusCode == 200
 	}
-	raw := slices.Contains(args, "-json") || slices.Contains(args, "-json=true")
-	verbose := slices.Contains(args, "-v") || slices.Contains(args, "-v=true")
-	enabled := send()
+	defaults := envOf(env, "GOFLAGS")
+	if defaults == "" && envOf(env, "GOENV") != "off" {
+		// Go also reads defaults saved by go env -w.
+		settings := exec.CommandContext(ctx, "go", "env", "GOFLAGS")
+		settings.Dir, settings.Env = dir, env
+		if b, err := settings.Output(); err == nil {
+			defaults = string(b)
+		}
+	}
+	observe, raw, verbose := reviewGoFlags(defaults, args[1:])
+	enabled := observe && send()
 	if enabled && !raw {
-		args = slices.Insert(args, 1, "-json")
+		// Override even an explicit -json=false internally. The caller
+		// still gets quiet text through renderGo.
+		args = append(slices.Clone(args), "-json")
 	}
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stderr = dir, env, os.Stdin, stderr
