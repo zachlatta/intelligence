@@ -1,9 +1,11 @@
 package workflow
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
@@ -13,8 +15,10 @@ func TestQuietLandNoticeStillChecksAgentText(t *testing.T) {
 	landing, sibling := g.add("first", "one", "a"), g.add("second", "two", "b")
 	g.exec("UPDATE workflow_runs SET step=0, paused_at=now() WHERE id=$1", sibling)
 	n := landNotice{account: 1, host: "builder", repo: "first", runID: landing, title: "ibk_" + strings.Repeat("a", 43), renamed: []string{"a.go → b.go"}}
-	if told, _, _ := NewEngine(g.p, nil).tellSiblings(t.Context(), n); told != 0 {
-		t.Error("accepted an unsafe notice")
+	told, _, err := NewEngine(g.p, nil).tellSiblings(t.Context(), n)
+	var refusal *Refusal
+	if told != 0 || !errors.As(err, &refusal) || refusal.Msg != agenttext.ErrCredential.Error() {
+		t.Errorf("told %d siblings, got %v, want no recipients and a credential refusal", told, err)
 	}
 	if g.one("SELECT count(*)::text FROM workflow_run_events WHERE run_id=$1 AND kind='land_notice'", sibling) != "0" {
 		t.Error("wrote an unsafe notice to run history")

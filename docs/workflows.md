@@ -3203,8 +3203,8 @@ Both moves post to `POST /api/workflow-runs/{id}/moves` as `{"move":"claim","del
 
 #### Sibling lands and stale branches
 
-When a run lands on its repository's main, Intelligence tells the other live runs on that repository
-at once, so their builders rebase during the build instead of finding a stale base at a gate
+When a run lands on its repository's main, Intelligence notifies active builders through their
+orchestrators so they can rebase during the build if needed
 (`internal/workflow/sibling_lands.go`). On 2026-12-06 a repo-wide rename landed while another run
 kept building on the old tree for 41 minutes; its Meets gate spent 25 minutes on the full test suite
 before sending it back only to rebase.
@@ -4515,7 +4515,8 @@ options while held (`workflow_run_held_commands`). The delivery timeout starts o
 If the run ends first, the command fails with the reason. A run that goes home from a burst
 devbox takes them along ([Moving a run off a burst devbox](architecture.md#moving-a-run-off-a-burst-devbox)).
 
-The host can report an agent as idle while a background command runs. When the command
+The host can report an agent as idle while a background command runs. A positive
+`agents.waiting_on` count for any agent in the run keeps its place. When a command
 finishes, the agent can start working independently. Its work counts as soon as the host
 reports it, even while a prompt is queued. This can take the host above its cap until work
 drains. The queue does not interrupt work already under way.
