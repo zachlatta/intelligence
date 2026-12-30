@@ -10,12 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/runcreds"
+	"github.com/zachlatta/intelligence/internal/subbroker"
 )
 
 // Create runs for minutes in one server process, and every deploy replaces that process. So the
@@ -226,24 +229,63 @@ func (r *Reconciler) createWith(ctx context.Context, inst *Instance, job createJ
 	if err != nil {
 		return createdRef{}, fmt.Errorf("the refused listings: %w", err)
 	}
+	var clientGatewayToken string
+	if inst.Runtime != RuntimeContainer && r.RunCreds != nil && len(r.GatewayProviders) > 0 {
+		if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+			_, err := runcreds.RevokeHostGatewaysTx(ctx, tx, inst.HostName, r.now())
+			return err
+		}); err != nil {
+			return createdRef{}, fmt.Errorf("revoking prior gateway tokens: %w", err)
+		}
+		ttl := job.hardUntil.Sub(r.now())
+		if ttl < time.Hour {
+			ttl = time.Hour
+		}
+		sec, _, err := r.RunCreds.MintClientGateway(ctx, inst.AccountID, runcreds.ClientGatewaySpec{
+			Name:      "devbox-" + inst.HostName,
+			Host:      inst.HostName,
+			Providers: r.GatewayProviders,
+			TTL:       ttl,
+		})
+		if err != nil {
+			return createdRef{}, fmt.Errorf("minting devbox client gateway token: %w", err)
+		}
+		clientGatewayToken = sec.Reveal()
+	}
 	ref, err := r.createAt(ctx, job.prov, inst, job.token, CreateReq{
-		DevboxID:          inst.ID,
-		HostName:          inst.HostName,
-		Runtime:           inst.Runtime,
-		Pool:              inst.Pool,
-		Spec:              job.spec,
-		HardExpiresAt:     job.hardUntil,
-		SpendCapUSD:       job.spendCap,
-		Skip:              skip,
-		RefreshSkip:       refreshSkip,
-		HostKey:           job.hostKey,
-		DeviceIDs:         ids,
-		SSHAuthorizedKeys: authKeys,
-		ClaudeModels:      models,
-		Resume:            job.resume,
-		OneListing:        job.again,
+		DevboxID:           inst.ID,
+		HostName:           inst.HostName,
+		Runtime:            inst.Runtime,
+		Pool:               inst.Pool,
+		Spec:               job.spec,
+		HardExpiresAt:      job.hardUntil,
+		SpendCapUSD:        job.spendCap,
+		Skip:               skip,
+		RefreshSkip:        refreshSkip,
+		HostKey:            job.hostKey,
+		ClientGatewayToken: clientGatewayToken,
+		DeviceIDs:          ids,
+		SSHAuthorizedKeys:  authKeys,
+		ClaudeModels:       models,
+		Resume:             job.resume,
+		OneListing:         job.again,
 	})
 	return createdRef{ref, len(authKeys) > 0}, err
+}
+
+// devboxLeaseProviders are the broker providers a V1/both devbox still needs local leases for:
+// every provider not already routed through Intelligence's gateway (empty when all are routed).
+func (r *Reconciler) devboxLeaseProviders() []string {
+	if len(r.GatewayProviders) == 0 {
+		return subbroker.Providers
+	}
+	out := make([]string, 0, len(subbroker.Providers))
+	for _, p := range subbroker.Providers {
+		if !slices.Contains(r.GatewayProviders, p) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // createAt asks prov to create the box req describes, recording its steps, its order and, once

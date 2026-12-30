@@ -819,6 +819,21 @@ func (s *Store) RevokeGateway(ctx context.Context, accountID int64, id string) e
 	return s.revokeGateway(ctx, accountID, "", id)
 }
 
+// RevokeHostGatewaysTx revokes every live gateway token bound to host (a devbox's teardown,
+// provisioning failure, or replacement before re-minting on resume). The run_credential_revoked
+// trigger notifies the gateway.
+func RevokeHostGatewaysTx(ctx context.Context, tx pgx.Tx, host string, now time.Time) (int64, error) {
+	if host == "" {
+		return 0, nil
+	}
+	tag, err := tx.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $2, revoke_result = 'ok'
+		WHERE host = $1 AND kind = 'gateway' AND revoked_at IS NULL`, host, now)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
 // RevokeHostGateway ends the account's gateway token id only if it is bound to host: a host's own
 // teardown of its gateway bearer (host-scoped, or derived from one of its runs' roots). Another
 // host's token is ErrNotFound.

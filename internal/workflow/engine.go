@@ -2859,7 +2859,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	return "", bad("unknown move %q: want next, back, skip, ask, done, fail, cancel, claim, steer, review or land.", m.Move)
 }
 
-const sameTurnReminder = "\n\nContinue in this same turn. Wait for sub-agents in the foreground; end your turn only after a successful ask or when the run is finished. Leave every gate to its instructions."
+const sameTurnReminder = "\n\nContinue in this same turn until the next wait. Leave every gate to its instructions."
 
 // archiveRun queues durable cleanup in the same transaction as the terminal move. Its
 // command's outcome is independent of the run's outcome and readable through archive_command.

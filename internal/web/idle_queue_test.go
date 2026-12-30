@@ -116,7 +116,7 @@ func TestIdleQueueDeployHolder(t *testing.T) {
 
 func TestIdleQueueEvidence(t *testing.T) {
 	t.Parallel()
-	for _, why := range []string{"worker", "command", "test line", "stale", "missing", "no minute", "no minute stale", "self-start", "reported progress", "login", "login resumed"} {
+	for _, why := range []string{"worker", "background", "command", "test line", "stale", "missing", "no minute", "no minute stale", "self-start", "reported progress", "login", "login resumed"} {
 		t.Run(why, func(t *testing.T) {
 			t.Parallel()
 			f := newBurstHost(t)
@@ -129,6 +129,12 @@ func TestIdleQueueEvidence(t *testing.T) {
 			switch why {
 			case "self-start":
 				f.showAgents(map[string]string{"orch": "running"})
+			case "background":
+				rep := wfReport()
+				rep.Paseo.Agents = []hostclient.Agent{{ID: "orch", WorkspaceID: "w-orch", Status: "idle", WaitingOn: 1}}
+				if ack := f.b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+					t.Fatal(ack.Error)
+				}
 			case "worker":
 				rep := wfReport()
 				rep.Paseo.Agents = []hostclient.Agent{{ID: "orch", WorkspaceID: "w-orch", Status: "idle"}, {ID: "child", ParentID: "orch", WorkspaceID: "other", Status: "initializing"}}
@@ -306,6 +312,7 @@ func TestIdleQueueWakeBeforeNextReport(t *testing.T) {
 	wf := fixedWorkflow(t, f.h)
 	run, other := f.going(wf, "idle"), f.going(wf, "other")
 	f.pauseRun(run)
+	setRun(t, f.d, run, "activity_waiting_on=$2", other)
 	f.showAgents(map[string]string{"idle": "idle", "other": "running"})
 	f.capRuns(2)
 	f.clock.Add(time.Second)
@@ -313,6 +320,7 @@ func TestIdleQueueWakeBeforeNextReport(t *testing.T) {
 		t.Fatal(msg)
 	}
 	f.message("idle")
+	f.pauseRun(run) // The new turn has yielded again but the report still predates it.
 	next := startRun(t, f.h, wf, "another run")
 	if f.status(next) != workflow.Queued {
 		t.Fatal("old report gave a just-woken run's place away")
@@ -446,6 +454,7 @@ func TestIdleQueueWake(t *testing.T) {
 					want = "Continue this workflow"
 				}
 			case "land":
+				setRun(t, f.d, run, "activity_waiting_on=$2", other)
 				if code, msg := moveAny(t, f.h, keyOf(t, f.h, "host-1"), other, map[string]any{"move": "landed", "landed": map[string]any{"base": landBase, "landed": landLanded, "files": 1}}); code != http.StatusOK {
 					t.Fatal(msg)
 				}

@@ -698,17 +698,26 @@ func TestWorkflowPromptsDenyRemovalAndPreserveScratch(t *testing.T) {
 
 // Monitor, ScheduleWakeup and CronCreate never wake an idle Paseo agent, and the host denies them
 // in workflow worktrees: every prompt says so and says how to wait instead, in the denial's words.
-func TestWorkflowPromptsSayToWaitInTheForeground(t *testing.T) {
+func TestWorkflowPromptsUseOneWorkerWait(t *testing.T) {
 	t.Parallel()
 	p := []string{mustOrchestratorPrompt(t, "task", Starting, Vars{Run: "r"})}
 	for i := range Starting.Steps {
 		p = append(p, mustStepMessage(t, Starting, i, Vars{Run: "r"}))
 	}
 	for i, prompt := range p {
-		for _, want := range []string{hostclient.WakeupRule, "Monitor", "ScheduleWakeup", "CronCreate", "wait in the foreground with one bounded loop"} {
+		for _, want := range []string{hostclient.WakeupRule, "Monitor", "ScheduleWakeup", "CronCreate", "paseo wait <id>", "run_in_background", "Antigravity", "Codex", "foreground", "interrupted", "paseo inspect", "without --paused"} {
 			if !strings.Contains(prompt, want) {
 				t.Errorf("prompt %d misses %q", i, want)
 			}
+		}
+		for _, old := range []string{"--timeout 600", "bounded loop", "Wait for sub-agents in the foreground", "End your turn only after"} {
+			if strings.Contains(prompt+sameTurnReminder, old) {
+				t.Errorf("prompt %d still says %q", i, old)
+			}
+		}
+		_, wait, ok := strings.Cut(prompt, "subscribe_agent")
+		if !ok || !strings.Contains(wait, "already idle") || !strings.Contains(wait, "guidance") || !strings.Contains(wait, "paseo wait <id>") || !strings.Contains(wait, "stale") {
+			t.Errorf("prompt %d lacks a subscription, immediate settlement, stale wake or fallback", i)
 		}
 	}
 }
@@ -832,14 +841,36 @@ func TestPublicRepositoryChecksReadEveryOutgoingCommit(t *testing.T) {
 	}
 }
 
+func TestSavedWorkerReuseIsAsynchronous(t *testing.T) {
+	t.Parallel()
+	const old = "Reuse with paseo send <id> <message> and wait in the foreground."
+	d := Definition{Orchestrator: Orchestrator{Instructions: old}, Steps: []Step{
+		{ID: "work", Title: "Work", Instructions: old}, {ID: "fix", Title: "Fix", Instructions: old},
+	}}
+	for _, prompt := range []string{mustOrchestratorPrompt(t, "Saved", d, Vars{}), mustStepMessage(t, d, 1, Vars{})} {
+		before, rule, ok := strings.Cut(prompt, "overrides older")
+		if !strings.Contains(before, old) || strings.Contains(rule, old) {
+			t.Fatal("saved instructions must precede the override")
+		}
+		if !ok || !strings.Contains(rule, "paseo send --no-wait <id>") ||
+			!strings.Contains(rule, "after every launch or reassignment") || !strings.Contains(rule, "subscribe_agent") ||
+			!strings.Contains(rule, "already idle") || !strings.Contains(rule, "Only if subscription fails") {
+			t.Errorf("missing async reuse, renewed subscription, immediate result or fallback in %q", rule)
+		}
+	}
+}
+
 func TestOrchestratorLifecycleForEveryDefinition(t *testing.T) {
 	t.Parallel()
-	for _, d := range []Definition{Starting, {Orchestrator: Orchestrator{Instructions: "Custom"}, Steps: []Step{{ID: "one", Title: "One"}}}} {
+	for _, d := range []Definition{Starting, {Orchestrator: Orchestrator{Instructions: "Always poll workers."}, Steps: []Step{{ID: "one", Title: "One"}}}} {
 		p := mustOrchestratorPrompt(t, "Saved", d, Vars{})
-		for _, want := range []string{"after next, skip or back", "same turn", "foreground", "only after a successful ask", "waiting on model quota", "do NOT ask Zach", "--exclude"} {
+		for _, want := range []string{"after next, skip or back", "same turn", "overrides older worker-wait instructions", "After a successful ask, end your turn", "waiting on model quota", "do NOT ask Zach", "--exclude"} {
 			if !strings.Contains(p, want) {
 				t.Errorf("missing lifecycle/quota rule %q", want)
 			}
+		}
+		if strings.Contains(p, "Refresh while a long wait continues") {
+			t.Error("status instruction still requests a polling loop")
 		}
 	}
 }

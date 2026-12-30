@@ -627,7 +627,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	} else {
 		fmt.Fprintf(&b, "%s\n\n", namesRule)
 	}
-	b.WriteString("Report current activity at the start and at each step change, and whenever you wait on an outside party or a long job for more than 10 minutes. Say what you are doing or waiting on in one plain sentence. " + plainStatusRule + " A line with a commit code, a run id, a plan label (M1, Part D, Phase 2B) or a source file name is refused. Never type clock times or the word since in the line. The status command records the time itself. For an external wait pass --waiting-on \"<who>\"; sign-off automatically shows waiting on Zach. When you stop to make room or are told to pause, add --paused and say what for with --waiting-on: the run id when it is for another run, else a few words; it ends by itself when you report again without it or move the run. Refresh while a long wait continues; do not leave an old line pretending to be current. Include an honest completion ETA as RFC3339 when known; omit --eta when unknown so the server can estimate from workflow history. Do not invent an ETA. This reports activity without advancing the run.\n\n")
+	b.WriteString("Report current activity at the start and at each step change, and whenever you wait on an outside party or a long job for more than 10 minutes. Say what you are doing or waiting on in one plain sentence. " + plainStatusRule + " A line with a commit code, a run id, a plan label (M1, Part D, Phase 2B) or a source file name is refused. Never type clock times or the word since in the line. The status command records the time itself. For an external wait pass --waiting-on \"<who>\"; sign-off automatically shows waiting on Zach. When you stop to make room or are told to pause, add --paused and say what for with --waiting-on: the run id when it is for another run, else a few words; it ends by itself when you report again without it or move the run. Update it when the situation changes. Include an honest completion ETA as RFC3339 when known; omit --eta when unknown so the server can estimate from workflow history. Do not invent an ETA. This reports activity without advancing the run.\n\n")
 	b.WriteString("Its steps:\n\n")
 	for i, s := range d.Steps {
 		fmt.Fprintf(&b, "%d. %s (%s, id %s)\n", i+1, s.Title, s.Kind, s.ID)
@@ -664,7 +664,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	if r := pdwRule(d, v.PDWAccess, v.PDWAwaiting); r != "" {
 		b.WriteString(r + "\n\n")
 	}
-	b.WriteString("Lifecycle: after next, skip or back, keep working in the same turn using the returned instructions. Wait for sub-agents in the foreground. End your turn only after a successful ask or after the run is finished, done, failed or canceled.\n\n")
+	b.WriteString("Lifecycle: after next, skip or back, start the returned step in this same turn. Stop when the run ends or Intelligence tells you to wait for a message.\n\n")
 	b.WriteString(ModelQuotaWaitRule + "\n\n")
 	startStep := v.StartStep
 	if startStep < 0 || startStep >= len(d.Steps) {
@@ -685,8 +685,16 @@ func StepMessage(d Definition, i int, v Vars) (string, error) {
 	if v.ReplyThread != nil && i == len(d.Steps)-1 {
 		text += "\n\n" + replyThreadStepRule(v.Run, *v.ReplyThread)
 	}
-	return agenttext.Checked(fmt.Sprintf("Step %d of %d: %s\n\n%s", i+1, len(d.Steps), s.Title, text))
+	return agenttext.Checked(fmt.Sprintf("Step %d of %d: %s\n\n%s\n\n%s", i+1, len(d.Steps), s.Title, text, workerWaitRule))
 }
+
+// Saved definitions can still demand a foreground polling loop. Scope the
+// exception to the orchestrator waiting for a worker, including after recovery.
+const workerWaitRule = "Orchestrator only (overrides older worker-wait instructions): reassign a worker with paseo send --no-wait <id> \"<message>\". " +
+	"Keep all required checks. Then, after every launch or reassignment, call Paseo's idempotent subscribe_agent with the worker's agentId to confirm or renew the subscription. " +
+	"Follow its guidance. If already idle with no pending work, closed or in error, inspect the result now. For active workers, report the wait without --paused and end your turn when nothing else is due. No polling or waiting updates. " +
+	"Only if subscription fails or is unavailable, run paseo wait <id> once without a timeout. Claude Code Bash (run_in_background=true) and Antigravity run_command can wake you on background completion. In Codex keep that one wait in the foreground with long yields. " +
+	"On wake, if interrupted or after compaction, verify the current step, worker and outcome against run records and any review ledger. Ignore stale notices. Use paseo inspect <id> and paseo logs <id> --tail 10 as needed. Restore only missing waits for active workers."
 
 // NoPullRequestRule is appended to every step (the first is in the orchestrator's prompt), so
 // saved workflows get it too. Landing said only "the way the repository's AGENTS.md says", and
@@ -746,7 +754,7 @@ Start a sub-agent in this workspace with the paseo CLI, for example:
 
   paseo run --no-wait --title "<what it does>" --provider claude/claude-opus-5-6 --mode bypassPermissions "<its task, with all the context it needs>"
 
-Then paseo wait <id> until it is done, and paseo logs <id> to read what it did. paseo send <id> "<message>" gives a sub-agent more work and keeps its context: use it when work comes back to a sub-agent that did it. A checker must be a fresh sub-agent that did none of the work. Archive sub-agents you are done with (paseo archive <id>).
+Follow the worker wait rule below. paseo send --no-wait <id> "<message>" gives a sub-agent more work and keeps its context: use it when work comes back to a sub-agent that did it. A checker must be a fresh sub-agent that did none of the work. Archive sub-agents you are done with (paseo archive <id>).
 
 Use frontier models, and spread the work across the plans: claude/claude-opus-5-6 and codex.`
 

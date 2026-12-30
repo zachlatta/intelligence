@@ -24,6 +24,10 @@ const waitedRunSQL = `SELECT 1 FROM workflow_runs w WHERE w.account_id = r.accou
   AND w.id = CASE WHEN lower(btrim(r.activity_waiting_on)) ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
    THEN btrim(r.activity_waiting_on)::uuid END`
 
+// A worker wait never sets paused_at. A deliberate pause ends when the
+// named run ends, even if the message announcing it was lost.
+const stillPausedSQL = `r.paused_at IS NOT NULL AND NOT EXISTS (` + waitedRunSQL + ` AND w.status IN ` + overStatuses + `)`
+
 // Startup retries and admission own their states. Recheck this predicate under
 // the row lock so another reconciler cannot change eligibility between the scan and delivery.
 // The watchdog reads Paseo agents, so it watches only paseo runs, and leaves alone a run waiting
@@ -76,22 +80,21 @@ func (e *Engine) ReconcileStalls(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-// idleSnapshot includes descendants even when workers use another workspace. UNION
-// (rather than UNION ALL) makes malformed parent cycles finite. An agent of the tree waiting for a
+// idleSnapshot includes workers in the workspace even if a restart lost a
+// parent link, and descendants in other workspaces. An agent of the tree waiting for a
 // working login (agent_interruptions) counts as pending: a nudge would fail on the same dead login
 // and spend the run's continuations, and login recovery resumes it once a login works.
 // A continuation no run waits on any more (settleContinuation) is not pending: its run has moved on.
 // The children of an orchestrator the host does not report (archived: parkedWake) count too.
-const idleSnapshot = `WITH RECURSIVE tree AS (
- SELECT a.* FROM agents a WHERE a.host=$1 AND (a.id=$2 OR (a.parent_id=$2 AND $2<>''))
- UNION
- SELECT a.* FROM agents a JOIN tree p ON a.host=p.host AND a.parent_id=p.id
+const idleSnapshot = `WITH tree AS (
+ SELECT a.* FROM workflow_runs r CROSS JOIN LATERAL (` + runMembersSQL + ` SELECT id FROM members) m
+ JOIN agents a ON a.host=$1 AND a.id=m.id WHERE r.id=$5 AND r.host=$1
  ) SELECT
  EXISTS(SELECT 1 FROM hosts h WHERE h.name=$1 AND h.connected AND h.status_error=''
    AND h.stream_id IS NOT NULL AND h.last_seen > $3::timestamptz-interval '1 minute'
    AND h.report_received_at > $3::timestamptz-interval '1 minute'),
  coalesce((SELECT status FROM tree WHERE id=$2),''),
- EXISTS(SELECT 1 FROM tree WHERE (id<>$2 AND status IN ('running','initializing')) OR attention_reason='permission')
+ EXISTS(SELECT 1 FROM tree WHERE waiting_on>0 OR (id<>$2 AND status NOT IN ('idle','closed','error')) OR attention_reason='permission')
  OR EXISTS(SELECT 1 FROM permission_resolutions p JOIN tree t ON p.host=t.host AND p.agent_id=t.id
    WHERE p.status IN ('pending','error','stuck') AND p.cleared_at IS NULL),
  EXISTS(SELECT 1 FROM commands c WHERE c.host=$1 AND c.status IN ('queued','sent','running')
@@ -245,7 +248,7 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 	}
 	var fresh, blocked, pending bool
 	var status, observation string
-	if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, now, r.WorkspaceID).Scan(&fresh, &status, &blocked, &pending, &observation); err != nil {
+	if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, now, r.WorkspaceID, r.ID).Scan(&fresh, &status, &blocked, &pending, &observation); err != nil {
 		return err
 	}
 	var previous string
@@ -253,7 +256,7 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 	var event *int64
 	var starting, paused bool
 	if err := tx.QueryRow(ctx, `SELECT idle_observation,idle_since,pending_command IS NOT NULL,
- r.paused_at IS NOT NULL AND NOT EXISTS (`+waitedRunSQL+` AND w.status IN `+overStatuses+`),
+ `+stillPausedSQL+`,
  (SELECT event_id FROM workflow_run_latest_transition WHERE run_id=$1) FROM workflow_runs r WHERE id=$1`, r.ID).Scan(&previous, &since, &starting, &paused, &event); err != nil {
 		return err
 	}
@@ -419,7 +422,7 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		var fresh, blocked, pending bool
 		var status, observation string
 		now := e.Now()
-		if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, now, r.WorkspaceID).Scan(&fresh, &status, &blocked, &pending, &observation); err != nil {
+		if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, now, r.WorkspaceID, r.ID).Scan(&fresh, &status, &blocked, &pending, &observation); err != nil {
 			return err
 		}
 		lost, err := undeliveredInputs(ctx, tx, r.ID, now)

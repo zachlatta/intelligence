@@ -17,6 +17,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/audit"
+	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/webpush"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -143,7 +144,12 @@ type Reconciler struct {
 	// SessionRelay: without that key, boxes send their session files through this server to a permanent
 	// host, wherever the account has one that collects them (sessionrelay.go).
 	SessionRelay bool
-	Now          func() time.Time
+	// RunCreds and GatewayProviders, when both are set, mint a host-scoped client gateway token
+	// for each V1/both devbox at provisioning (revoked on teardown or failure) and omit those
+	// providers from the devbox's broker_lease_hosts entry so traffic stays on the gateway.
+	RunCreds         *runcreds.Store
+	GatewayProviders []string
+	Now              func() time.Time
 
 	mu              sync.Mutex
 	lastOrphanSweep time.Time
@@ -479,6 +485,9 @@ func (r *Reconciler) failProvision(ctx context.Context, inst Instance, token str
 		}
 		now := r.now()
 		if err := endHostKeyTx(ctx, tx, inst.AccountID, inst.HostName, "devbox_provision_failed", now); err != nil {
+			return err
+		}
+		if _, err := runcreds.RevokeHostGatewaysTx(ctx, tx, inst.HostName, now); err != nil {
 			return err
 		}
 		if _, err := subbroker.RevokeHostTx(ctx, tx, inst.HostName, "teardown", now); err != nil {
@@ -868,9 +877,10 @@ func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountI
 					return nil, nil, nil, err
 				}
 				if inst.runtime != RuntimeContainer {
-					// Enable broker credential leasing immediately so the box receives provider tokens
-					// and RAM-backed git credentials before readiness checks run.
-					if err := subbroker.EnableDevboxTx(ctx, tx, inst.accountID, inst.hostName, now); err != nil {
+					// Enable broker credential leasing immediately so the box receives RAM-backed
+					// git credentials, PDW access, and any provider logins not routed through the
+					// gateway before readiness checks run.
+					if err := subbroker.EnableDevboxProvidersTx(ctx, tx, inst.accountID, inst.hostName, r.devboxLeaseProviders(), now); err != nil {
 						return nil, nil, nil, err
 					}
 				}
@@ -1188,7 +1198,10 @@ func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string
 	if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
 		return err
 	}
-	// its broker leases end as the teardown starts: the box's next sync wipes its RAM credentials
+	// its gateway tokens and broker leases end as the teardown starts
+	if _, err := runcreds.RevokeHostGatewaysTx(ctx, tx, hostName, now); err != nil {
+		return err
+	}
 	if _, err := subbroker.RevokeHostTx(ctx, tx, hostName, "teardown", now); err != nil {
 		return err
 	}
@@ -1327,6 +1340,9 @@ func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now t
 			return err
 		}
 		if err := endHostKeyTx(ctx, tx, 0, hostName, "devbox_deleted", now); err != nil {
+			return err
+		}
+		if _, err := runcreds.RevokeHostGatewaysTx(ctx, tx, hostName, now); err != nil {
 			return err
 		}
 		if _, err := subbroker.RevokeHostTx(ctx, tx, hostName, "teardown", now); err != nil {

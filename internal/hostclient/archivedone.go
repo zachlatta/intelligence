@@ -93,7 +93,7 @@ func otherWork(ag paseo.Agent) string {
 	switch {
 	case len(ag.PendingPermissions) > 0 || strings.EqualFold(ag.AttentionReason, "permission"):
 		return "it waits for a permission"
-	case ag.BackgroundWork.Count > 0 || ag.WaitingOn > 0:
+	case ag.BackgroundWork.Count > 0 || ag.WaitCount() > 0:
 		return "it has background work"
 	}
 	return ""

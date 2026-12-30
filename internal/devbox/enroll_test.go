@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/clientgw"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runcreds"
 )
 
 const (
@@ -427,5 +429,191 @@ func TestEnrollmentSendsPDWDirect(t *testing.T) {
 	}
 	if got := hostEnv(nil); got != base {
 		t.Errorf("no PDW: host.env %q", got)
+	}
+}
+
+// A V1 Paseo (or both) devbox enrolled when the gateway URL is configured gets HOST_GATEWAY_*
+// in host.env, Paseo provider wrappers for claude and codex, and client-gateway.{json,token}
+// (plus client-gateway-ca.crt when a gateway CA cert is configured). A container-only box gets
+// only HOST_RUNNER_GATEWAY_* and no V1 client gateway files.
+func TestEnrollmentPaseoGatewayWritesHostEnvAndClientToken(t *testing.T) {
+	t.Parallel()
+	e, err := devbox.NewEnrollment(testServerURL, testTSKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.User = "someone"
+	e.UID, e.GID = 1000, 1000
+	e.RunnerGatewayURL = "https://gw.example.com:8443"
+	e.RunnerGatewayProxy = "gw.example.com:3128"
+	e.RunnerGatewayAddrs = "192.0.2.10"
+	tok := "igt_" + strings.Repeat("B", 43)
+
+	files, err := e.Files(devbox.CreateReq{
+		HostName:           "devbox-20261230-gw1",
+		HostKey:            "ibk_testkey",
+		Runtime:            devbox.RuntimePaseo,
+		ClientGatewayToken: tok,
+	})
+	if err != nil {
+		t.Fatalf("Files: %v", err)
+	}
+	byPath := map[string]devbox.OverlayFile{}
+	for _, f := range files {
+		byPath[f.Path] = f
+	}
+	hostEnv := string(byPath["home/someone/.config/intelligence/host.env"].Data)
+	for _, want := range []string{
+		"HOST_GATEWAY_URL=https://gw.example.com:8443\n",
+		"HOST_GATEWAY_PROXY=gw.example.com:3128\n",
+		"HOST_GATEWAY_PROVIDERS=claude,codex\n",
+		"HOST_GATEWAY_AGENTS=on\n",
+	} {
+		if !strings.Contains(hostEnv, want) {
+			t.Errorf("host.env missing %q:\n%s", want, hostEnv)
+		}
+	}
+	if strings.Contains(hostEnv, "HOST_RUNNER=") {
+		t.Errorf("paseo host.env unexpectedly has HOST_RUNNER:\n%s", hostEnv)
+	}
+
+	tokFile, ok := byPath["home/someone/.config/intelligence/client-gateway.token"]
+	if !ok || tokFile.Mode != 0o600 || string(tokFile.Data) != tok+"\n" {
+		t.Fatalf("client-gateway.token = %+v (ok=%v)", tokFile, ok)
+	}
+	cfgFile, ok := byPath["home/someone/.config/intelligence/client-gateway.json"]
+	if !ok || cfgFile.Mode != 0o600 {
+		t.Fatalf("client-gateway.json = %+v (ok=%v)", cfgFile, ok)
+	}
+	var cfg clientgw.Config
+	if err := json.Unmarshal(cfgFile.Data, &cfg); err != nil {
+		t.Fatalf("parse client-gateway.json: %v", err)
+	}
+	if cfg.GatewayURL != "https://gw.example.com:8443" || cfg.Proxy != "gw.example.com:3128" || cfg.Off ||
+		strings.Join(cfg.Providers, ",") != "claude,codex" || cfg.GatewayCA != "" {
+		t.Errorf("client-gateway.json = %+v", cfg)
+	}
+
+	var paseo struct {
+		Agents struct {
+			Providers map[string]struct {
+				Command []string `json:"command"`
+			} `json:"providers"`
+		} `json:"agents"`
+	}
+	if err := json.Unmarshal(byPath["home/someone/.paseo/config.json"].Data, &paseo); err != nil {
+		t.Fatalf("parse paseo config: %v", err)
+	}
+	if got := strings.Join(paseo.Agents.Providers["claude"].Command, " "); got != "/home/someone/.local/bin/intelligence sandbox exec -- /usr/local/bin/claude" {
+		t.Errorf("paseo claude command = %q", got)
+	}
+	if got := strings.Join(paseo.Agents.Providers["codex"].Command, " "); got != "/home/someone/.local/bin/intelligence sandbox exec -- /usr/local/bin/codex" {
+		t.Errorf("paseo codex command = %q", got)
+	}
+
+	// Container-only box gets no V1 HOST_GATEWAY_* or client-gateway.* files.
+	cFiles, err := e.Files(devbox.CreateReq{
+		HostName:           "devbox-20261230-gw2",
+		HostKey:            "ibk_testkey",
+		Runtime:            devbox.RuntimeContainer,
+		ClientGatewayToken: tok,
+	})
+	if err != nil {
+		t.Fatalf("container Files: %v", err)
+	}
+	for _, f := range cFiles {
+		if strings.Contains(f.Path, "client-gateway") {
+			t.Errorf("container box unexpectedly got %s", f.Path)
+		}
+		if strings.HasSuffix(f.Path, "/host.env") && strings.Contains(string(f.Data), "HOST_GATEWAY_") {
+			t.Errorf("container box unexpectedly got HOST_GATEWAY_:\n%s", string(f.Data))
+		}
+	}
+
+	// Bad client gateway token fails without leaking the value.
+	if _, err := e.Files(devbox.CreateReq{
+		HostName:           "devbox-20261230-gw3",
+		HostKey:            "ibk_testkey",
+		Runtime:            devbox.RuntimePaseo,
+		ClientGatewayToken: "bad-secret-value",
+	}); err == nil || strings.Contains(err.Error(), "bad-secret-value") {
+		t.Fatalf("bad token: err = %v", err)
+	}
+}
+
+// End-to-end: when Reconciler has RunCreds and GatewayProviders (from DEVBOXES_RUNNER_GATEWAY_URL),
+// provisioning a V1 Paseo box mints a host-scoped client gateway token installed in the overlay,
+// skips local broker leases for gateway-routed providers when the box connects, and revokes the
+// gateway token on teardown.
+func TestProvisionedPaseoBoxMintsAndRevokesClientGatewayToken(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := t.Context()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	env := robotEnv()
+	env["DEVBOXES_RUNNER_GATEWAY_URL"] = "https://gw.example.com:8443"
+	env["DEVBOXES_RUNNER_GATEWAY_PROXY"] = "gw.example.com:3128"
+	p, err := devbox.RobotProviderFromEnv(func(k string) string { return env[k] }, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Robot = robot.client()
+	p.PollEvery, p.Now, p.Logf = time.Millisecond, func() time.Time { return testNow }, func(string, ...any) {}
+	creds := &runcreds.Store{DB: f.d.Owner, Now: func() time.Time { return testNow }}
+	rec := &devbox.Reconciler{
+		DB:               f.d.Owner,
+		Providers:        map[string]devbox.Provider{p.Name(): p},
+		RunCreds:         creds,
+		GatewayProviders: p.GatewayProviders(),
+		Now:              func() time.Time { return testNow },
+	}
+
+	const host = "devbox-20261230-gwbox"
+	inst, err := rec.Provision(ctx, f.accountID, host, approved(t, p), devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := strings.TrimSpace(string(box.overlay["home/zrl/.config/intelligence/client-gateway.token"]))
+	if !strings.HasPrefix(tok, "igt_") {
+		t.Fatalf("client-gateway.token = %q", tok)
+	}
+	if strings.Contains(box.installCmd, tok) {
+		t.Error("client gateway token reached the installer command line")
+	}
+
+	// Token is live in client_gateway_tokens for this host.
+	var live int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM derived_credentials
+		WHERE account_id = $1 AND host = $2 AND kind = 'gateway' AND revoked_at IS NULL`, f.accountID, host).Scan(&live); err != nil || live != 1 {
+		t.Fatalf("live gateway tokens = %d, %v; want 1", live, err)
+	}
+
+	// When the host connects, broker_lease_hosts skips gateway-routed claude+codex and leases only antigravity.
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $2 WHERE name = $1`, host, testNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var providers []string
+	var pdw bool
+	if err := f.d.Owner.QueryRow(ctx, `SELECT providers, pdw FROM broker_lease_hosts WHERE host = $1`, host).Scan(&providers, &pdw); err != nil {
+		t.Fatalf("broker_lease_hosts: %v", err)
+	}
+	if strings.Join(providers, ",") != "antigravity" || !pdw {
+		t.Errorf("broker_lease_hosts = providers:%v pdw:%v, want [antigravity] true", providers, pdw)
+	}
+
+	// Teardown revokes the box's client gateway token immediately.
+	if _, err := rec.RequestEnd(ctx, f.accountID, "owner", inst.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM derived_credentials
+		WHERE account_id = $1 AND host = $2 AND kind = 'gateway' AND revoked_at IS NULL`, f.accountID, host).Scan(&live); err != nil || live != 0 {
+		t.Fatalf("live gateway tokens after teardown = %d, %v; want 0", live, err)
 	}
 }

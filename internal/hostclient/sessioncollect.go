@@ -16,8 +16,9 @@ import (
 
 // SessionCopy is a devbox's session file that waits on the server for a permanent host.
 type SessionCopy struct {
-	ID    string `json:"id"`
-	BoxID string `json:"boxId"`
+	ID       string `json:"id"`
+	BoxID    string `json:"boxId"`
+	HostName string `json:"hostName,omitempty"`
 	SessionFile
 }
 
@@ -126,7 +127,7 @@ func plainFileError(err error) error {
 func (c *SessionCollector) collect(ctx context.Context, s SessionCopy) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	err := runner.SaveBoxSession(c.Dir, s.BoxID, s.Kind, s.Path, s.Bytes, s.SHA256, func() (io.ReadCloser, error) {
+	err := runner.SaveBoxSessionHost(c.Dir, s.BoxID, s.HostName, s.Kind, s.Path, s.Bytes, s.SHA256, func() (io.ReadCloser, error) {
 		res, err := c.Link.call(ctx, http.MethodGet, "/api/devbox-sessions/"+s.ID, "", nil, nil, 0)
 		if err != nil {
 			return nil, err

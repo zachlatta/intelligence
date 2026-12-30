@@ -158,6 +158,11 @@ func TestRunClaudeAgentsLaunchWithoutWakeupTools(t *testing.T) {
 	}
 	for i, req := range reqs {
 		cfg := req["config"].(map[string]any)
+		env, _ := req["env"].(map[string]any)
+		window, set := env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]
+		if set != (i < 2) || set && window != "150000" {
+			t.Errorf("request %d: Claude orchestrator compaction window = %v", i, window)
+		}
 		opts, _ := cfg["providerOptions"].(map[string]any)
 		var tools []string
 		for _, v := range func() []any { l, _ := opts["disallowedTools"].([]any); return l }() {

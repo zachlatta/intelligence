@@ -158,6 +158,10 @@ type CreateReq struct {
 	// host_keys. It exists only in this request: the provider installs it on the box (Enrollment)
 	// and never logs or keeps it.
 	HostKey string
+	// ClientGatewayToken is a host-scoped client gateway token ("igt_...") minted for a V1/both
+	// box so Paseo agents and interactive CLIs route through Intelligence's gateway instead of
+	// local leased credentials. Installed by Enrollment and never logged or kept.
+	ClientGatewayToken string
 	// DeviceIDs is the account's synthetic device (Reconciler.DeviceIDs), which the provider
 	// installs on the box (Enrollment) before its first boot. Zero: none.
 	DeviceIDs DeviceIDs

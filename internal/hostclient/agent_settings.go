@@ -15,9 +15,7 @@ import (
 
 // WakeupRule is why workflow worktrees deny Claude Code's wake-up tools (installAgentSettings).
 // Generated workflow instructions reuse it, so every agent is told how to wait instead.
-const WakeupRule = "Monitor, ScheduleWakeup and CronCreate are disabled for agents in a workflow: they never wake an idle Paseo agent, " +
-	"so a turn that ends waiting on one ends the work. Instead, wait in the foreground with one bounded loop on the cheapest status check " +
-	"(for example paseo wait <id> --timeout 600, repeated), and do not end your turn while work you started is still running."
+const WakeupRule = "Monitor, ScheduleWakeup and CronCreate are disabled. Workers keep their turn open until their work finishes."
 
 // wakeupTools are the Claude Code tools whose wake-up never reaches an idle Paseo agent.
 var wakeupTools = []string{"Monitor", "ScheduleWakeup", "CronCreate"}

@@ -413,6 +413,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		if a.devboxRec.Push == nil && a.push != nil {
 			a.devboxRec.Push = a.push
 		}
+		if a.devboxRec.RunCreds == nil {
+			a.devboxRec.RunCreds = a.runCreds
+		}
 		if a.devboxRec.Now == nil {
 			a.devboxRec.Now = cfg.Now
 		}

@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -31,7 +32,13 @@ const (
 	MaxBoxSessionBytes = maxTranscriptCopy
 	// MaxBoxSessionFiles is the most session files taken from one devbox.
 	MaxBoxSessionFiles = 4096
+	// BoxDeviceFile is the per-box marker file written beside a burst devbox's relayed session
+	// files (in its intelligence-run-<boxID> directory, or intelligence-run-<boxID>-<sessionID>
+	// for Antigravity) holding the originating devbox hostname so PDW preserves its device tag.
+	BoxDeviceFile = ".intelligence-device"
 )
+
+var boxHostNameRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // boxSessionDirs are the directories that a box's directory is made in, for the kinds whose files keep
 // their place below it.
@@ -146,11 +153,39 @@ func openChild(at *os.Root, name string, create bool) (*os.Root, error) {
 	return next, nil
 }
 
+// boxSessionRootDir is the per-box (or per-Antigravity-session) directory under dest where
+// BoxDeviceFile lives alongside the box's relayed session files.
+func boxSessionRootDir(boxID, kind, name string) (string, error) {
+	if !runIDRE.MatchString(boxID) {
+		return "", errors.New("a devbox's session file needs the box's id")
+	}
+	if kind == "antigravity" {
+		if !runIDRE.MatchString(name) {
+			return "", errBoxSessionName
+		}
+		return path.Join(AntigravityTranscriptRoot, AntigravitySessionDir(boxID, name)), nil
+	}
+	dir, ok := boxSessionDirs[kind]
+	if !ok {
+		return "", errBoxSessionName
+	}
+	return path.Join(dir, TranscriptPrefix(boxID)), nil
+}
+
 // SaveBoxSession writes a session file of devbox boxID, size bytes with SHA-256 sum that open reads,
 // into the transcript directory dest, and returns once it is on disk. A longer file already there
 // stays, also when it comes while this one is read, and the same one is not read again. It follows no
 // link below dest, and publishes nothing that did not arrive whole.
 func SaveBoxSession(dest, boxID, kind, name string, size int64, sum string, open func() (io.ReadCloser, error)) error {
+	return SaveBoxSessionHost(dest, boxID, "", kind, name, size, sum, open)
+}
+
+// SaveBoxSessionHost is SaveBoxSession that also records hostName (the originating burst devbox's
+// hostname, e.g. devbox-20261230-abc123) in BoxDeviceFile under the box's session directory when non-empty.
+func SaveBoxSessionHost(dest, boxID, hostName, kind, name string, size int64, sum string, open func() (io.ReadCloser, error)) error {
+	if hostName != "" && !boxHostNameRE.MatchString(hostName) {
+		return fmt.Errorf("invalid devbox host name %q", hostName)
+	}
 	to, err := BoxSessionPath(boxID, kind, name)
 	if err != nil {
 		return err
@@ -163,6 +198,21 @@ func SaveBoxSession(dest, boxID, kind, name string, size int64, sum string, open
 		return err
 	}
 	defer func() { _ = root.Close() }()
+	if hostName != "" {
+		boxDir, err := boxSessionRootDir(boxID, kind, name)
+		if err != nil {
+			return err
+		}
+		bdir, err := OpenDir(root, boxDir, true)
+		if err != nil {
+			return err
+		}
+		werr := writeBoxDevice(bdir, hostName)
+		_ = bdir.Close()
+		if werr != nil {
+			return werr
+		}
+	}
 	dir, err := OpenDir(root, path.Dir(to), true)
 	if err != nil {
 		return err
@@ -200,6 +250,41 @@ func SaveBoxSession(dest, boxID, kind, name string, size int64, sum string, open
 		return err
 	}
 	if err := dir.Rename(staged, file); err != nil {
+		return err
+	}
+	return syncIn(dir, ".")
+}
+
+// writeBoxDevice atomically writes hostName+"\n" to BoxDeviceFile in dir (mode 0600), refusing any
+// symlink or non-regular entry already at that name.
+func writeBoxDevice(dir *os.Root, hostName string) error {
+	want := hostName + "\n"
+	sum := sha256.Sum256([]byte(want))
+	hexSum := hex.EncodeToString(sum[:])
+	if st, err := dir.Lstat(BoxDeviceFile); err == nil {
+		if !st.Mode().IsRegular() {
+			return errors.New("something that is not a file has the device marker's place")
+		}
+		if st.Size() == int64(len(want)) && sameInRoot(dir, BoxDeviceFile, st.Size(), hexSum) {
+			return nil
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	staged := ".device-" + hex.EncodeToString(b[:])
+	defer func() { _ = dir.Remove(staged) }()
+	if _, _, err := writeInRoot(dir, ".", staged, strings.NewReader(want), int64(len(want))); err != nil {
+		return err
+	}
+	if err := syncIn(dir, staged); err != nil {
+		return err
+	}
+	if st, err := dir.Lstat(BoxDeviceFile); err == nil && !st.Mode().IsRegular() {
+		return errors.New("something that is not a file has the device marker's place")
+	}
+	if err := dir.Rename(staged, BoxDeviceFile); err != nil {
 		return err
 	}
 	return syncIn(dir, ".")

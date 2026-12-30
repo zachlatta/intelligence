@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/clientgw"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/webpush"
@@ -1073,6 +1074,69 @@ func TestHostConfigGateway(t *testing.T) {
 		if _, err := hostConfig(env(with(bad...)), h); err == nil {
 			t.Errorf("%v accepted", bad)
 		}
+	}
+}
+
+// hostGatewayProviders merges the host's client gateway setup (client-gateway.json) and its active
+// host gateway relay (HOST_GATEWAY_PROVIDERS when HOST_GATEWAY_AGENTS=on), so usage_sources.gateway
+// marks every provider routed through the gateway even when client-gateway.json covers only a
+// subset (e.g. antigravity in client-gateway.json, claude+codex in gateway.env).
+func TestHostGatewayProvidersIncludesRelayAndClient(t *testing.T) {
+	home := t.TempDir()
+	if got := hostGatewayProviders(home, nil); len(got) != 0 {
+		t.Fatalf("neither configured: got %v, want empty", got)
+	}
+
+	relayOn := &hostGateway{
+		Agents: true,
+		Spec:   hostclient.GatewayTokenSpec{Providers: []string{"claude", "codex"}},
+	}
+	if got := hostGatewayProviders(home, relayOn); !slices.Equal(got, []string{"claude", "codex"}) {
+		t.Fatalf("relay only: got %v, want [claude codex]", got)
+	}
+
+	relayOff := &hostGateway{
+		Agents: false,
+		Spec:   hostclient.GatewayTokenSpec{Providers: []string{"claude", "codex"}},
+	}
+	if got := hostGatewayProviders(home, relayOff); len(got) != 0 {
+		t.Fatalf("relay off: got %v, want empty", got)
+	}
+
+	// Add an antigravity-only client-gateway.json + token + CA (like a host that splits
+	// antigravity into client-gateway.json and claude,codex into gateway.env).
+	tok := "igt_" + strings.Repeat("A", 43)
+	if err := os.MkdirAll(filepath.Dir(clientgw.ConfigPath(home)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(clientgw.TokenPath(home), []byte(tok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := clientgw.WriteConfig(clientgw.ConfigPath(home), clientgw.Config{
+		GatewayURL: "https://gw.example.com:8443",
+		Providers:  []string{"antigravity"},
+		GatewayCA:  clientgw.CAPath(home),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := hostGatewayProviders(home, nil); !slices.Equal(got, []string{"antigravity"}) {
+		t.Fatalf("client only: got %v, want [antigravity]", got)
+	}
+	if got := hostGatewayProviders(home, relayOn); !slices.Equal(got, []string{"antigravity", "claude", "codex"}) {
+		t.Fatalf("client + relay on: got %v, want [antigravity claude codex]", got)
+	}
+	if got := hostGatewayProviders(home, relayOff); !slices.Equal(got, []string{"antigravity"}) {
+		t.Fatalf("client + relay off: got %v, want [antigravity]", got)
+	}
+
+	// Overlapping providers are deduplicated and sorted.
+	relayOverlap := &hostGateway{
+		Agents: true,
+		Spec:   hostclient.GatewayTokenSpec{Providers: []string{"codex", "antigravity", "claude"}},
+	}
+	if got := hostGatewayProviders(home, relayOverlap); !slices.Equal(got, []string{"antigravity", "claude", "codex"}) {
+		t.Fatalf("overlap: got %v, want [antigravity claude codex]", got)
 	}
 }
 

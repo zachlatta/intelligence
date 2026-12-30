@@ -24,6 +24,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 const (
@@ -216,7 +217,7 @@ func (r *relayRig) same() {
 func filesUnder(t *testing.T, dir string) (out []string) {
 	t.Helper()
 	if err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() {
+		if err == nil && !d.IsDir() && d.Name() != runner.BoxDeviceFile {
 			out = append(out, p)
 		}
 		return err
@@ -1446,5 +1447,30 @@ func TestRelayOfManySessions(t *testing.T) {
 	t.Logf("40 files, %d bytes; sealed %s bytes; sent in %s, collected in %s, a pass with nothing new %s", total, sealed, sent, collected, time.Since(start))
 	if n := len(filesUnder(t, r.homeDir)); n != 40 {
 		t.Errorf("%d files at home", n)
+	}
+}
+
+// Collected burst sessions preserve the originating devbox's hostname in .intelligence-device so
+// PDW attributes burst devbox spend to the devbox instead of the collector host.
+func TestSessionRelayPreservesBoxHostName(t *testing.T) {
+	t.Parallel()
+	r := newRelayRig(t)
+	r.collect(0)
+	for from := range relayFiles {
+		r.say(from, "hello\n")
+	}
+	r.pass()
+	r.collect(len(relayFiles))
+	r.same()
+	for _, marker := range []string{
+		".claude/projects/intelligence-run-" + r.id + "/" + runner.BoxDeviceFile,
+		".codex/sessions/intelligence-run-" + r.id + "/" + runner.BoxDeviceFile,
+		".pi/agent/sessions/intelligence-run-" + r.id + "/" + runner.BoxDeviceFile,
+		".intelligence/antigravity-sessions/intelligence-run-" + r.id + "-" + relaySession + "/" + runner.BoxDeviceFile,
+	} {
+		got, err := os.ReadFile(filepath.Join(r.homeDir, marker))
+		if err != nil || string(got) != relayBox+"\n" {
+			t.Errorf("%s = %q (%v), want %q", marker, got, err, relayBox+"\n")
+		}
 	}
 }

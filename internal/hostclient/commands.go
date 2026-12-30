@@ -1246,6 +1246,9 @@ func createAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.Dir,
 	env = withAgentEnv(base, env)
 	if a.Provider == "claude" {
 		env = withAgentEnv(promptcache.Env(promptCacheTTL(a.Labels)), env)
+		if labels := a.Labels; labels["intelligence.run"] != "" && labels["intelligence.role"] == "orchestrator" {
+			env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "150000"
+		}
 	}
 	if err := materializeImages(a.Cwd, a.Attachments); err != nil {
 		return CommandResult{}, err

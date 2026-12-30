@@ -418,14 +418,16 @@ func (s *SessionRelay) Collect(ctx context.Context, account int64, host string) 
 		account, host, now, now.Add(-collectorGone)); err != nil {
 		return nil, err
 	}
-	rows, err := s.DB.Query(ctx, `SELECT c.id::text, c.instance_id::text, c.kind, c.path, c.bytes, c.sha256
-		FROM burst_session_copies c JOIN burst_session_homes b ON b.instance_id = c.instance_id
+	rows, err := s.DB.Query(ctx, `SELECT c.id::text, c.instance_id::text, coalesce(d.host_name, ''), c.kind, c.path, c.bytes, c.sha256
+		FROM burst_session_copies c
+		JOIN burst_session_homes b ON b.instance_id = c.instance_id
+		LEFT JOIN devbox_instances d ON d.id = c.instance_id
 		WHERE coalesce(nullif(c.host, ''), b.host) = $2 AND c.account_id = $1 AND c.stored_at IS NOT NULL AND c.collected_at IS NULL ORDER BY c.stored_at, c.id LIMIT $3`, account, host, maxCollect)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (c hostclient.SessionCopy, err error) {
-		return c, row.Scan(&c.ID, &c.BoxID, &c.Kind, &c.Path, &c.Bytes, &c.SHA256)
+		return c, row.Scan(&c.ID, &c.BoxID, &c.HostName, &c.Kind, &c.Path, &c.Bytes, &c.SHA256)
 	})
 }
 
@@ -436,10 +438,12 @@ func copyFor(ctx context.Context, q rowQuerier, account int64, host, id string) 
 		return c, false, refuse(http.StatusNotFound, "no such session file waits")
 	}
 	var home string
-	err := q.QueryRow(ctx, `SELECT c.id::text, c.instance_id::text, c.kind, c.path, c.bytes, c.sha256, c.collected_at IS NOT NULL, coalesce(nullif(c.host, ''), b.host, '')
-		FROM burst_session_copies c LEFT JOIN burst_session_homes b ON b.instance_id = c.instance_id
+	err := q.QueryRow(ctx, `SELECT c.id::text, c.instance_id::text, coalesce(d.host_name, ''), c.kind, c.path, c.bytes, c.sha256, c.collected_at IS NOT NULL, coalesce(nullif(c.host, ''), b.host, '')
+		FROM burst_session_copies c
+		LEFT JOIN burst_session_homes b ON b.instance_id = c.instance_id
+		LEFT JOIN devbox_instances d ON d.id = c.instance_id
 		WHERE c.id = $1 AND c.account_id = $2 AND c.stored_at IS NOT NULL`, id, account).
-		Scan(&c.ID, &c.BoxID, &c.Kind, &c.Path, &c.Bytes, &c.SHA256, &collected, &home)
+		Scan(&c.ID, &c.BoxID, &c.HostName, &c.Kind, &c.Path, &c.Bytes, &c.SHA256, &collected, &home)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return c, false, refuse(http.StatusNotFound, "no such session file waits")
 	}

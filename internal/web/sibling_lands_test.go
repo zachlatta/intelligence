@@ -15,6 +15,91 @@ const (
 	landLanded = "2222222222222222222222222222222222222222"
 )
 
+// A land wakes only a run that can use it now. A gate hears nothing of an ordinary land and is woken for renamed files,
+// unless it is paused. A paused or stalled run, or one that waits on another live run, is never woken: it keeps its
+// state, and the notice goes into its own history.
+func TestSiblingLandDoesNotInterruptReviewOrUnrelatedWait(t *testing.T) {
+	t.Parallel()
+	f := newBurstHost(t)
+	wf := fixedWorkflow(t, f.h)
+	other := f.going(wf, "other")
+	review := f.going(wf, "checker-parent")
+	pausedReview := f.going(wf, "paused-checker-parent")
+	paused := f.going(wf, "paused")
+	waiter := f.going(wf, "waiter")
+	stuck := f.going(wf, "stuck")
+	setRun(t, f.d, review, "step=1")
+	setRun(t, f.d, pausedReview, "step=1, paused_at=now(), activity_waiting_on='room on the host'")
+	setRun(t, f.d, paused, "paused_at=now(), activity_waiting_on='room on the host'")
+	setRun(t, f.d, waiter, "activity_waiting_on=$2", review)
+	setRun(t, f.d, stuck, "status='stalled', error='inspect first'")
+	land := func(landed string, renamed ...string) (told string) {
+		t.Helper()
+		if code, msg := moveAny(t, f.h, keyOf(t, f.h, "host-1"), other, map[string]any{"move": "landed", "landed": map[string]any{"base": landBase, "landed": landed, "files": 1, "renamed": renamed}}); code != http.StatusOK {
+			t.Fatal(msg)
+		}
+		return needsValue[string](t, f.d, `SELECT text FROM workflow_run_events WHERE run_id = '`+other+`' AND kind = 'land_notice' ORDER BY id DESC LIMIT 1`)
+	}
+	history := func(landed string, want map[string]int) {
+		t.Helper()
+		for id, n := range want {
+			if got := countRows(t, f.d, "SELECT count(*) FROM workflow_run_events WHERE run_id=$1 AND kind='land_notice' AND strpos(text,$2)>0", id, landed[:12]); got != n {
+				t.Errorf("%s has %d notices of %s in history, want %d", id, got, landed[:12], n)
+			}
+		}
+	}
+	untouched := func() {
+		t.Helper()
+		if f.status(stuck) != workflow.Stalled || runField(t, f.h, waiter, "activity_waiting_on") != review {
+			t.Error("an unrelated land resumed a run")
+		}
+		if n := countRows(t, f.d, "SELECT count(*) FROM workflow_runs WHERE id IN ($1,$2) AND status='running' AND paused_at IS NOT NULL AND activity_waiting_on='room on the host'", paused, pausedReview); n != 2 {
+			t.Errorf("%d of 2 paused runs are still paused", n)
+		}
+		if n := countRows(t, f.d, "SELECT count(*) FROM workflow_runs WHERE resume_queued_at IS NOT NULL"); n != 0 {
+			t.Errorf("%d runs took a place in the queue", n)
+		}
+	}
+
+	recorded := func(told string, want map[string]bool) {
+		t.Helper()
+		for id, in := range want {
+			if strings.Contains(told, id) != in {
+				t.Errorf("the landing run's record names %s: %v, want %v: %q", id, !in, in, told)
+			}
+		}
+	}
+
+	recorded(land(landLanded), map[string]bool{review: false, pausedReview: false, paused: true, waiter: true, stuck: true})
+	if n := countRows(t, f.d, "SELECT count(*) FROM commands WHERE kind='send_message'"); n != 0 {
+		t.Errorf("sent %d unnecessary messages", n)
+	}
+	history(landLanded, map[string]int{review: 0, pausedReview: 0, paused: 1, waiter: 1, stuck: 1})
+	untouched()
+
+	moved := strings.Repeat("3", 40)
+	recorded(land(moved, "a.go → b.go"), map[string]bool{review: true, pausedReview: true, paused: true, waiter: true, stuck: true})
+	if n := countRows(t, f.d, "SELECT count(*) FROM commands WHERE kind='send_message'"); n != 1 || !strings.Contains(f.message("checker-parent"), "a.go → b.go") {
+		t.Errorf("a rename sent %d messages, want one, to the gate at work", n)
+	}
+	history(moved, map[string]int{review: 0, pausedReview: 1, paused: 1, waiter: 1, stuck: 1})
+	untouched()
+}
+
+func TestStalledRunStillHearsTheLandItWaitedFor(t *testing.T) {
+	t.Parallel()
+	f := newBurstHost(t)
+	wf := fixedWorkflow(t, f.h)
+	other, waiter := f.going(wf, "other"), f.going(wf, "waiter")
+	setRun(t, f.d, waiter, "status='stalled', error='idle', activity_waiting_on=$2", other)
+	if code, msg := moveAny(t, f.h, keyOf(t, f.h, "host-1"), other, map[string]any{"move": "landed", "landed": map[string]any{"base": landBase, "landed": landLanded, "files": 1}}); code != http.StatusOK {
+		t.Fatal(msg)
+	}
+	if f.status(waiter) != workflow.Running || !strings.Contains(f.message("waiter"), other) {
+		t.Fatal("cleared a wait without resuming its run")
+	}
+}
+
 // The 2026-12-06 case, replayed for V1 runs, which push to main themselves: one run lands a
 // rename on the repository while two others build on it. The landing run reports its push, and
 // Intelligence tells each other live run on that repository at once, with the landed range, how

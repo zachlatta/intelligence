@@ -218,7 +218,7 @@ func quotaSafety(ctx context.Context, tx pgx.Tx, r run, now time.Time, expectedS
 	q := r.Recovery
 	var fresh, blocked, pending bool
 	var status, observation string
-	if err := tx.QueryRow(ctx, idleSnapshot, r.Host, q.Old, now, r.WorkspaceID).Scan(&fresh, &status, &blocked, &pending, &observation); err != nil {
+	if err := tx.QueryRow(ctx, idleSnapshot, r.Host, q.Old, now, r.WorkspaceID, r.ID).Scan(&fresh, &status, &blocked, &pending, &observation); err != nil {
 		return "", err
 	}
 	if !fresh || blocked || pending || (q.Phase == "waiting" && status != "idle") {
