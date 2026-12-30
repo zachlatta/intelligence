@@ -123,6 +123,9 @@ func main() {
 	case "bot", "bots":
 		// bots: read with this host's key, changed with an agent approval token, and a turn's moves
 		os.Exit(cli.BotCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
+	case "bot-guard":
+		// asked before each shell command of a bot's own turn, and the review of the rule over past ones
+		os.Exit(cli.BotGuardCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "schedule", "schedules":
 		os.Exit(cli.ScheduleCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "hosts":
@@ -162,7 +165,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, runner, workflow, agent-token, bot, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, environment, clean-transcripts, vapid-keys, release-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, runner, workflow, agent-token, bot, bot-guard, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, environment, clean-transcripts, vapid-keys, release-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -1259,6 +1262,9 @@ func runHost(ctx context.Context) error {
 			DevboxKnownHostsFile: filepath.Join(home, ".config", "intelligence", hostclient.DevboxKnownHostsFileName)}}
 	// a public repository's workflow worktrees get commit hooks that run `intelligence commit-check`
 	b.Watcher.Visibility = hostclient.GitHubVisibility(&http.Client{Timeout: 15 * time.Second}, "https://github.com")
+	if exe, err := os.Executable(); err == nil {
+		b.Watcher.BotGuard = exe
+	}
 	if exe, err := os.Executable(); err == nil && home != "" {
 		b.Watcher.HostHooks = &hostclient.HostHooks{Dir: filepath.Join(home, ".config", "intelligence", "commit-hooks"),
 			Command: shellQuote(exe) + " commit-check"}

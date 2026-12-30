@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/botguard"
 	"github.com/zachlatta/intelligence/internal/promptcache"
 )
 
@@ -74,6 +75,9 @@ func cliExec(args []string, stderr io.Writer, client ClientRoute, leased LeasedR
 		fmt.Fprintln(stderr, "usage: intelligence sandbox exec -- <binary> [args...]")
 		return 2
 	}
+	if exe, err := os.Executable(); err == nil {
+		args = guardCodex(env, args, exe)
+	}
 	if leased != nil {
 		code, note, ran := leased(env, args)
 		if ran {
@@ -91,6 +95,15 @@ func cliExec(args []string, stderr io.Writer, client ClientRoute, leased LeasedR
 	err = syscall.Exec(path, args, env)
 	fmt.Fprintf(stderr, "sandbox exec: %s: %v\n", path, err)
 	return 126
+}
+
+// guardCodex is args with the reminder on outside changes (internal/botguard), for the Codex of a bot's own turn. The other
+// programs read theirs from the bot's folder (hostclient, installBotGuard).
+func guardCodex(env, args []string, exe string) []string {
+	if envValue(env, botguard.TurnEnv) == "" || filepath.Base(args[0]) != "codex" {
+		return args
+	}
+	return botguard.CodexArgs(args, exe)
 }
 
 // execPlan is the env and args the provider CLI runs with. An agent bound to a broker login waits

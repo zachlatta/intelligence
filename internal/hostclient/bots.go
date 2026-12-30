@@ -584,6 +584,11 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 func (w *Watcher) startBotTurnSteps(ctx context.Context, cmd Command, a BotTurnStartArgs, clock *botStartClock) (CommandResult, error) {
 	lane := botLane{a.BotID, a.LaneID}
 	dir, err := w.prepareBotDir(lane, a)
+	if err == nil && w.BotGuard != "" {
+		if err := installBotGuard(dir, w.BotGuard); err != nil {
+			log.Printf("bot %s: its turn starts without the reminder on outside changes: %v", a.BotID, err)
+		}
+	}
 	clock.lap(&clock.times.FilesMs)
 	if err != nil {
 		return CommandResult{}, err

@@ -26,13 +26,15 @@ type Watcher struct {
 	QueuePlanner *QueuePlanner
 	// FixedActions makes a workflow run's one retry or skill edit (fixed_action.go); nil: this host makes none.
 	FixedActions *FixedActions
-	Dial         func(ctx context.Context) (*paseo.Client, error)
-	RetryEvery   time.Duration // between dial attempts; default 5s
-	ConnectWait  time.Duration // max wait for Paseo to connect before failing a command; default 60s when Run is active
-	TurnPoll     time.Duration // between checks for a turn to end before archiving or parking; default 1s
-	StopQuiet    time.Duration // how long stop_run_agents looks on after its last interrupt; default 30s
-	StopLimit    time.Duration // the longest it looks in all; default 2m
-	Now          func() time.Time
+	// BotGuard is the intelligence binary that a bot turn's agent asks before each shell command (bot_guard.go); "": none.
+	BotGuard    string
+	Dial        func(ctx context.Context) (*paseo.Client, error)
+	RetryEvery  time.Duration // between dial attempts; default 5s
+	ConnectWait time.Duration // max wait for Paseo to connect before failing a command; default 60s when Run is active
+	TurnPoll    time.Duration // between checks for a turn to end before archiving or parking; default 1s
+	StopQuiet   time.Duration // how long stop_run_agents looks on after its last interrupt; default 30s
+	StopLimit   time.Duration // the longest it looks in all; default 2m
+	Now         func() time.Time
 	// Tags, when set, gives a workspace's tags (tags.go). It is asked once per workspace, and again
 	// only after it fails.
 	Tags func(workspaceID string) ([]string, error)

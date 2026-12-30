@@ -89,6 +89,8 @@ One binary, with these commands:
   the gateway relay (`HOST_GATEWAY_URL`, Configuration), and runs the provider CLI on the host. `intelligence sandbox
   cleanup` removes the sandbox containers (label `intelligence.sandbox`) and state
   (`~/.intelligence/sandboxes`) old sessions left; the host client runs it at every start.
+- `intelligence bot-guard check|review|hook`: the reminder that a bot's own turn changes no outside system by hand ([Bots](bots.md)): `check` says what
+  a turn would be told about one command, `review` puts past turns' commands through the rule with read-only SQL, and `hook` is what a turn's agent program asks.
 - `intelligence client install|exec|shim|on|off|status`: points the host's interactive Claude Code,
   Codex and Antigravity (`agy`), and T3 Code's instances, at the gateway with a client gateway token, without touching
   their own logins (Direct clients through the gateway, below). It needs no host key.

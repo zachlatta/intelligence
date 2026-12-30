@@ -1327,6 +1327,36 @@ turn settling asks for the next as soon as it is due:
   URL), before it reaches the network. Clone, fetch, pull, other remotes and the saving of its files work as ever. No other agent gets it: the host starts a
   run's agents, also of a run that a bot started, from its own env, and an `intelligence` command drops it as it starts. It is a reminder, not a wall: a remote
   with a push URL of its own gets by. A container bot has no such refusal: its git goes through its own gateway.
+- **A turn changes no outside system by hand** (`internal/botguard`): before each shell command the agent program of a turn on a host asks
+  `intelligence bot-guard hook`, which reads the command and refuses some, each in one sentence that names what to use.
+
+  | Refused | Use instead |
+  |---|---|
+  | `gh run rerun`, and the same by `gh api` | the fixed action `ci_retry` ([Fixed actions](workflows.md#fixed-actions)) |
+  | `gh workflow run`, and the same by `gh api` | the fixed action `workflow_start` |
+  | any other `gh api` with POST, PUT, PATCH or DELETE, a GraphQL mutation, and `gh` commands that change something (`gh pr merge`, `gh run cancel`) | a Factory Task |
+  | `systemctl` and `launchctl` that change a unit, a timer (`systemd-run --on-calendar` and the like, `crontab`) | a Factory Task |
+  | `docker` and `docker compose` restart, stop, start, kill, rm, update, up, down | a Factory Task |
+  | the owner's `coolify-tinker`, but for its help and dry runs, and `coolify-sql --write` | a Factory Task, or `coolify-sql` to read |
+  | a write to a production database with `psql` (or a helper script named for it that is given one), or the end of a backend | a Factory Task |
+  | `adb install` and `pm install` typed by hand | the bot's install script, which checks for the owner's yes, or a Factory Task |
+
+  It finds them inside `ssh <host> '...'`, `docker exec`, `bash -c`, loops, functions and heredocs that a shell or `psql` reads, and behind `sudo`, `env`, `timeout` and
+  variables. The same words in a brief, a message, a search or a comment are text, and run.
+  A script that the same command wrote is read as it is run: not at all by `bash -n` or for its `--help`, and only the arm, branch or function that its arguments choose.
+  - **Free**, always: reads, the bot's own files, shared skills, `pdw`, `intelligence`, git (but for the push above), a plain `systemd-run --user`, a unit or container that the same
+    command started, one with a name of its own for a test (`example-test-pg`), a local database and an app put on an emulator. What the reader is not sure of, it lets run.
+  - **Urgent safety is never held up:** `URGENT_SAFETY='<why>'` before the command lets it run, and stands in the turn's transcript.
+  - **A reminder, not a wall.** It sees what the agent types, not what a script or a program of its own does, so an install script works as ever. No credential is touched.
+  - **How each program asks.** Claude Code reads the hook from `.claude/settings.local.json` in the bot's folder and Antigravity from `.agents/hooks.json`; the host writes both before each turn,
+    beside whatever else they hold. Codex runs such a file only in a folder somebody trusted, so the provider wrapper (`intelligence sandbox exec`) gives it the hook as arguments, with the
+    trust of that one hook: a host whose Codex is not started through the wrapper, or a Codex that reckons a hook's hash in another way than 0.180 does, starts without it. The shell's `PATH` is not
+    used, since a login profile builds it anew. Nothing in the agent's environment changes, so no warm chat ends: Claude Code takes the hook up at once, the others when their agent is next started.
+  - **Only a turn's own agent.** The hook does nothing without the turn in its environment: a run's agents, also of a run that the bot started, and the owner's own sessions are never refused, nor is what an
+    `intelligence` command does. A container bot has none: its turns reach outside only through their gateway.
+  - **When it fails, the command runs:** no binary, an older one, a crash, a command that does not read as a script, or no answer in 10 seconds. It takes about 50 ms a command.
+  - **To check the rule** on what turns really ran, read-only: `intelligence bot-guard review --days 7` lists each command it would refuse and counts them, `--missed` those that it lets run though words of a
+    change stand in them, and `intelligence bot-guard check '<command>'` says it of one. What they print is private.
 - **Gateway attribution on Paseo.** In gateway mode (`HOST_GATEWAY_URL`), a Paseo bot's agent makes
   its model calls through the host's loopback relay, on a path of its lane: `/bot/<id>/anthropic`
   (Claude Code, in the agent's own env), `/bot/<id>/openai/backend-api/codex` (Codex) and

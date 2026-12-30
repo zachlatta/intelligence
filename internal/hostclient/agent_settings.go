@@ -34,18 +34,13 @@ const agentSettingsFile = ".claude/settings.local.json"
 // option. Settings already there are kept. Git ignores the file through the repository's
 // info/exclude, so no commit carries it.
 func installAgentSettings(dir string) error {
-	file := filepath.Join(dir, agentSettingsFile)
-	settings := map[string]any{}
-	raw, err := os.ReadFile(file)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-	case err != nil:
-		return err
-	default:
-		if err := json.Unmarshal(raw, &settings); err != nil || settings == nil {
-			return fmt.Errorf("%s is not a JSON object; left as it is: %v", agentSettingsFile, err)
-		}
+	if err := excludeFromGit(dir, "/"+agentSettingsFile); err != nil {
+		return fmt.Errorf("ignoring %s: %w", agentSettingsFile, err)
 	}
+	return editJSONFile(filepath.Join(dir, agentSettingsFile), denyWakeups)
+}
+
+func denyWakeups(settings map[string]any) error {
 	perms, ok := settings["permissions"].(map[string]any)
 	if !ok {
 		if settings["permissions"] != nil {
@@ -64,14 +59,31 @@ func installAgentSettings(dir string) error {
 	}
 	perms["deny"] = deny
 	settings["permissions"] = perms
-	body, err := json.MarshalIndent(settings, "", "  ")
+	return nil
+}
+
+// editJSONFile has edit change the JSON object in file, which it makes when there is none, and replaces the file at once if that
+// changed it. One that holds something else stays as it is.
+func editJSONFile(file string, edit func(map[string]any) error) error {
+	object := map[string]any{}
+	raw, err := os.ReadFile(file)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return err
+	default:
+		if err := json.Unmarshal(raw, &object); err != nil || object == nil {
+			return fmt.Errorf("%s is not a JSON object; left as it is: %v", filepath.Base(file), err)
+		}
+	}
+	if err := edit(object); err != nil {
+		return err
+	}
+	body, err := json.MarshalIndent(object, "", "  ")
 	if err != nil {
 		return err
 	}
 	body = append(body, '\n')
-	if err := excludeFromGit(dir, "/"+agentSettingsFile); err != nil {
-		return fmt.Errorf("ignoring %s: %w", agentSettingsFile, err)
-	}
 	if bytes.Equal(raw, body) {
 		return nil
 	}
