@@ -220,7 +220,16 @@ func (h *host) start(name string, argv []string, env ...string) *proc {
 		}
 	}()
 	go func() { p.Wait(); close(p.done) }()
-	h.t.Cleanup(func() { p.Process.Kill(); <-p.done })
+	h.t.Cleanup(func() {
+		p.Process.Kill()
+		<-p.done
+		// What it started may go on without it, and writes in the folder that the test then removes.
+		h.end(name, 0)
+		select {
+		case <-p.drained:
+		case <-time.After(10 * time.Second):
+		}
+	})
 	if err := w.Close(); err != nil {
 		h.t.Fatal(err)
 	}
