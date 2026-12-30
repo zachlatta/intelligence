@@ -99,7 +99,7 @@ class Chat:
         self.page.goto(f"{base_url}/bots/{slug}", wait_until="domcontentloaded")
         # a chat opened before shows its saved copy first, whose frames the live chat's replace
         self.page.wait_for_function("""() => !document.querySelector("[data-saved-card]")
-            && document.querySelector("[data-chat] iframe.mcp-app-frame") !== null""", timeout=15000)
+            && document.querySelector("[data-chat] iframe.mcp-app-frame") !== null""", timeout=45000)
 
     def card(self, i):
         frame = self.page.locator("[data-chat] iframe.mcp-app-frame").nth(i)

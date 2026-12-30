@@ -109,6 +109,8 @@ func Main(args []string, getenv func(string) string, stderr io.Writer) int {
 		cmd.Env = append(cmd.Env, "GOFLAGS="+strings.TrimSpace(flags+" -p=2"))
 		return limitedPackage(ctx, cmd, limit, stderr)
 	}
+	_ = suitePriority(ctx)                                 // without it the suite only runs beside the rest
+	cmd.Env = append(cmd.Env, "INTELLIGENCE_TEST_SUITE=1") // scripts/with-test-postgres: a database for all of it
 	return run(ctx, cmd, stderr, nil)
 }
 

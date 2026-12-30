@@ -27,11 +27,9 @@ Read `README.md` first (it links to the per-subsystem docs under `docs/`).
 - For an optional full native run, use `make test` (typecheck, gofmt, `go vet ./...`, `make lint` with its golangci-lint and nilaway
   wall `make lint-go`, and `go test ./...` against the warm tmpfs Postgres container, or a
   one-shot container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`). Use `make test-full` for an uncached `-count=1` run.
-  The one-shot container is capped at `INTELLIGENCE_TEST_PG_MEMORY` (default `6g`) and
-  `INTELLIGENCE_TEST_PG_MEMORY_SWAP` (memory plus swap, default `10g`). The warm container has no cap.
-  To raise the caps for a full suite, run
-  `INTELLIGENCE_TEST_PG_EPHEMERAL=1 INTELLIGENCE_TEST_PG_MEMORY=10g
-  INTELLIGENCE_TEST_PG_MEMORY_SWAP=21g make test`.
+  A full suite's one-shot container sizes its disk and memory by the host. One package's is capped at
+  `INTELLIGENCE_TEST_PG_MEMORY` (default `6g`) and `INTELLIGENCE_TEST_PG_MEMORY_SWAP` (memory plus swap,
+  default `10g`). The warm container has no cap.
 - One full suite runs at a time on a host. `make test`, `make test-full` and `make test-docker` take
   the host's full-suite lock themselves, with or without `TEST_DATABASE_URL`: never wrap them in a
   `flock`, and never set `INTELLIGENCE_TEST_CAPACITY_HELD`. For a custom full suite, use

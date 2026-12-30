@@ -66,7 +66,7 @@ with sync_playwright() as p:
         ctx = browser.new_context(viewport={"width": width, "height": height}, device_scale_factor=scale, color_scheme=scheme)
         ctx.add_cookies([{"name": cookie_name, "value": cookie_val, "domain": urlparse(base).hostname, "path": "/"}])
         page = ctx.new_page()
-        page.set_default_timeout(10000)
+        page.set_default_timeout(45000)  # a loaded machine; a wait ends as soon as it can
         page.on("pageerror", lambda e: errors.append(str(e)))
         return page
 

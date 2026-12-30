@@ -186,8 +186,11 @@ be made, the container gets an address of its own on Docker's default network.
 To limit how much of the host's memory the one-shot Postgres can use,
 `INTELLIGENCE_TEST_PG_MEMORY` sets Docker's `--memory` (default `6g`) and
 `INTELLIGENCE_TEST_PG_MEMORY_SWAP` sets `--memory-swap` (memory plus swap, default `10g`).
-The warm container has no cap. A full suite in a one-shot container may need more:
-`INTELLIGENCE_TEST_PG_EPHEMERAL=1 INTELLIGENCE_TEST_PG_MEMORY=10g INTELLIGENCE_TEST_PG_MEMORY_SWAP=21g make test`.
+The warm container has no cap. A full suite's own one-shot container (`INTELLIGENCE_TEST_SUITE=1`,
+which `scripts/with-test-capacity` sets) has the warm container's disk size, 4, 8 or 12 GB by the host's memory
+(`INTELLIGENCE_TEST_PG_TMPFS_SIZE` sets it), 6 GB of memory more than that, and eight times a
+container's usual CPU share. On Linux with a user manager the suite itself runs in a scope with ten times
+the CPU weight of the user's other work, so that its browser tests, which wait on a clock, pass on a busy host.
 
 Without Docker (a V2 run
 container, which is never given the host's socket), or with `INTELLIGENCE_TEST_PG_LOCAL=1`, it runs a

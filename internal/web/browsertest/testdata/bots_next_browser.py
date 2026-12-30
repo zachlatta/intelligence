@@ -40,7 +40,7 @@ else:
 PIXELS = b"".join(b"\0" + bytes([40, 120, 200]) * 24 for _ in range(16))
 PNG = b"\x89PNG\r\n\x1a\n" + b"".join(struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d)) for k, d in [
     (b"IHDR", struct.pack(">IIBBBBB", 24, 16, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress(PIXELS)), (b"IEND", b"")])
-expect.set_options(timeout=10000)
+expect.set_options(timeout=30000)  # for a loaded machine: it ends as soon as it is met
 ROOT = "/bots"  # where the app is
 OUT = os.environ.get("BOTS_NEXT_OUT")  # a directory for screenshots of a run
 

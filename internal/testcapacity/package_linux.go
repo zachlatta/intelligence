@@ -17,14 +17,31 @@ import (
 // scope. Joining by PID preserves argv, stdio, signals and lease FDs.
 // systemd collects the scope and its subgroups once they are empty.
 func packageScope(ctx context.Context) (string, error) {
+	return ownScope(ctx, "package", "DelegateControllers", "as", "1", "memory")
+}
+
+// suiteWeight is a full suite's CPU weight beside the user's other units, which have 100. Its browser tests
+// wait on a clock: on a busy host, next to every other agent's work, whole runs of it failed on that alone.
+const suiteWeight = "1000"
+
+// suitePriority puts this process and what it starts in a scope with suiteWeight. A host without a user
+// manager, or one that delegates no CPU control, runs the suite as before.
+func suitePriority(ctx context.Context) error {
+	_, err := ownScope(ctx, "suite", "CPUWeight", "t", suiteWeight)
+	return err
+}
+
+// ownScope moves this process to a new scope test-<kind>-<pid> with one property, in busctl's notation, and
+// returns its directory.
+func ownScope(ctx context.Context, kind string, property ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	pid := strconv.Itoa(os.Getpid())
-	unit := "test-package-" + pid + ".scope"
-	bus := exec.CommandContext(ctx, "busctl", "--user", "call", "org.freedesktop.systemd1",
+	unit := "test-" + kind + "-" + pid + ".scope"
+	args := append([]string{"--user", "call", "org.freedesktop.systemd1",
 		"/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit",
-		"ssa(sv)a(sa(sv))", unit, "fail", "3", "PIDs", "au", "1", pid,
-		"DelegateControllers", "as", "1", "memory", "CollectMode", "s", "inactive-or-failed", "0")
+		"ssa(sv)a(sa(sv))", unit, "fail", "3", "PIDs", "au", "1", pid}, property...)
+	bus := exec.CommandContext(ctx, "busctl", append(args, "CollectMode", "s", "inactive-or-failed", "0")...)
 	// Non-login shells may lack the runtime directory even with a live manager.
 	if os.Getenv("XDG_RUNTIME_DIR") == "" {
 		bus.Env = append(os.Environ(), fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d", os.Getuid()))

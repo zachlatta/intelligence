@@ -54,8 +54,9 @@ func TestTheNextServerTakesOver(t *testing.T) {
 	d := dbtest.New(t)
 	var working, most atomic.Int32
 	a := start(t, d.Owner, &working, &most)
-	wait(t, "the first leads", is(a, Leading))
+	wait(t, "the first leads and works", func() bool { return a.State() == Leading && working.Load() == 1 })
 	b := start(t, dbtest.Pool(t, d), &working, &most)
+	wait(t, "the second stands by", is(b, Standby))
 	time.Sleep(150 * time.Millisecond)
 	if b.State() != Standby || a.State() != Leading || working.Load() != 1 {
 		t.Fatalf("beside the first: %v, %v, %d working", a.State(), b.State(), working.Load())

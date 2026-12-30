@@ -184,7 +184,7 @@ func fakeDockerEnv(t *testing.T, subnet, port string) (env []string, state strin
 		"INTELLIGENCE_TEST_PG_NETWORK=fake", "INTELLIGENCE_TEST_PG_SUBNET="+subnet, "INTELLIGENCE_TEST_PG_PORT="+port,
 		"INTELLIGENCE_TEST_CAPACITY_HELD=1", "INTELLIGENCE_TEST_PG_LOCAL=", "INTELLIGENCE_TEST_PG_VIA_PORT=",
 		"INTELLIGENCE_TEST_PG_NAME=fake-warm", "INTELLIGENCE_TEST_PG_EPHEMERAL=", "INTELLIGENCE_TEST_PG_RESET=",
-		"INTELLIGENCE_TEST_PG_MEMORY=", "INTELLIGENCE_TEST_PG_MEMORY_SWAP=",
+		"INTELLIGENCE_TEST_PG_MEMORY=", "INTELLIGENCE_TEST_PG_MEMORY_SWAP=", "INTELLIGENCE_TEST_PG_TMPFS_SIZE=", "INTELLIGENCE_TEST_SUITE=",
 		"INTELLIGENCE_TEST_PG_CLEANUP="), state // set by a package limit; it stops containers after the script ends
 }
 
@@ -427,6 +427,40 @@ func waitForNoContainers(t *testing.T, state string) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("one-shot containers left behind: %v", left)
+		}
+	}
+}
+
+// Full suites in one-shot containers failed by the hundred on many CPUs, once their databases filled the 4 GB
+// that one package's tests fit in. A suite's gets the warm container's size, memory to match and CPU first.
+func TestWithTestPostgresGivesASuiteMoreRoom(t *testing.T) {
+	t.Parallel()
+	env, state, _ := newFakeDocker(t)
+	env = append(env, "INTELLIGENCE_TEST_PG_EPHEMERAL=1")
+	for _, c := range []struct {
+		name string
+		env  []string
+		want []string
+	}{
+		{"a package", nil, []string{"size=4g", "--memory=6g --memory-swap=10g"}},
+		{"a suite", []string{"INTELLIGENCE_TEST_SUITE=1", "INTELLIGENCE_TEST_PG_TMPFS_SIZE=12g"}, []string{"size=12g", "--cpu-shares=8192", "--memory=18g --memory-swap=24g"}},
+		{"a suite with its own limits", []string{"INTELLIGENCE_TEST_SUITE=1", "INTELLIGENCE_TEST_PG_TMPFS_SIZE=900m", "INTELLIGENCE_TEST_PG_MEMORY=3g"}, []string{"size=900m", "--memory=3g --memory-swap=10g"}},
+	} {
+		if err := os.Remove(filepath.Join(state, "log")); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		testDatabaseHosts(t, append(slices.Clone(env), c.env...), "true")
+		log, err := os.ReadFile(filepath.Join(state, "log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range c.want {
+			if !strings.Contains(string(log), want) {
+				t.Errorf("%s: docker was not given %s:\n%s", c.name, want, log)
+			}
+		}
+		if c.name == "a package" && strings.Contains(string(log), "cpu-shares") {
+			t.Errorf("a package's database goes before the rest:\n%s", log)
 		}
 	}
 }

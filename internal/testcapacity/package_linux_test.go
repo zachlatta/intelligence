@@ -211,3 +211,20 @@ func TestPackageInterrupt(t *testing.T) {
 		}, func() string { return "child survived interrupt" })
 	}
 }
+
+// A full suite goes before the user's other work for the CPU, and its database's script knows it is one. One
+// package's tests stay as they are.
+func TestASuiteGoesFirstForTheCPU(t *testing.T) {
+	requireDelegation(t)
+	if b, err := os.ReadFile(fmt.Sprintf("/sys/fs/cgroup/user.slice/user-%d.slice/user@%[1]d.service/app.slice/cgroup.subtree_control", os.Getuid())); err != nil || !strings.Contains(string(b), "cpu") {
+		t.Skip("the user manager controls no CPU here")
+	}
+	h := newHost(t)
+	show := `echo "suite=$INTELLIGENCE_TEST_SUITE weight=$(cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/cpu.weight")"`
+	s := h.start("suite", []string{"sh", "-c", show}, helperEnv+"="+asCommand)
+	s.wantSaid("suite=1 weight=" + suiteWeight)
+	<-s.done
+	one := h.start("package", []string{"--package", "sh", "-c", `echo "suite=[$INTELLIGENCE_TEST_SUITE]"`}, helperEnv+"="+asCommand, "INTELLIGENCE_TEST_SUITE=")
+	one.wantSaid("suite=[]")
+	<-one.done
+}

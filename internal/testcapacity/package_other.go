@@ -15,3 +15,5 @@ func limitedPackage(ctx context.Context, cmd *exec.Cmd, _ int64, stderr io.Write
 func packageWorker(context.Context, []string, io.Writer) int {
 	return 2
 }
+
+func suitePriority(context.Context) error { return nil }

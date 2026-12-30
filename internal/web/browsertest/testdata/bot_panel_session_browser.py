@@ -12,6 +12,11 @@ except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
 
+# A wait ends as soon as what it waits for is there. These limits are for a machine that runs a whole suite:
+# there, what takes a second alone took more than the 5 seconds that Playwright gives by itself.
+expect.set_options(timeout=30000)
+LIMIT = 45000  # of a load, a press or a response
+
 import glob, urllib.request
 CARD = '[data-chat] div.bot-mcp-card'
 def launch(playwright):
@@ -215,7 +220,7 @@ def explicit_decision(page, panel, mode, first, second, posts):
 def live_review(page, mode, first, second):
     posts = []
     page.on("request", lambda r: posts.append(r.method) if r.method == "POST" and "/embed/form/" in r.url else None)
-    page.set_default_timeout(10000)
+    page.set_default_timeout(LIMIT)
 
     def chat(tab):
         tab.goto(base_url + "/bots/inbox", wait_until="domcontentloaded")
@@ -460,7 +465,7 @@ def signoffs(browser, view, plan):
                               has_touch=phone, color_scheme=view.split("-")[1])
     ctx.add_cookies([session_cookie(base_url, username, password)])
     page = ctx.new_page()
-    page.set_default_timeout(12000)
+    page.set_default_timeout(LIMIT)
 
     def press(button):
         button.tap() if phone else button.click()
@@ -668,7 +673,7 @@ def navigation_probe(ctx, slug, run, version, second_origin):
     from urllib.parse import urlencode
     from playwright.sync_api import expect
     tab = ctx.new_page()
-    tab.set_default_timeout(12000)
+    tab.set_default_timeout(LIMIT)
     response = tab.goto(base_url + "/bots/" + slug, wait_until="domcontentloaded")
     assert "frame-ancestors 'self'" in response.headers["content-security-policy"]
     policy = tab.locator('meta[http-equiv="Content-Security-Policy"]').get_attribute("content")
@@ -825,18 +830,18 @@ with sync_playwright() as p:
     choices.locator(f'input[value="{left}"]').uncheck()
     assert choices.locator(f'input[value="{selected}"]').is_checked()
     choices.locator("[data-action=approve]").tap()
-    review.locator(".decided-line").get_by_text("Approved").wait_for(timeout=10000)
+    review.locator(".decided-line").get_by_text("Approved").wait_for(timeout=LIMIT)
     print("Only the checked bot changed")
 
     review, choices = open_chat("timing")
     choices.locator("[data-action=keep-model]").tap()
-    review.locator(".decided-line").wait_for(timeout=10000)
+    review.locator(".decided-line").wait_for(timeout=LIMIT)
     print("Kept the current model")
 
     review, choices = open_chat("editor")
     choices.locator("[data-action=approve]").tap()
     choices.locator("[data-action=undo]").tap()
-    review.locator(".decided-line").get_by_text("Undone").wait_for(timeout=10000)
+    review.locator(".decided-line").get_by_text("Undone").wait_for(timeout=LIMIT)
     print("Undid an applied workflow change")
 
     response = page.goto(base_url + "/bots/inbox", wait_until="domcontentloaded")

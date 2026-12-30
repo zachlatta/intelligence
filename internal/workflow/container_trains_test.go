@@ -1300,7 +1300,8 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 		r.exec(`UPDATE hosts SET last_seen = $1, report_received_at = $1`, r.now)
 		r.e.Now = time.Now
 		r.checkAndConfirmLand()
-		cfg := CoalesceConfig{TargetMinBatch: 3, MaxWait: 250 * time.Millisecond}
+		// Long enough that a busy machine gets to the look below before it is over.
+		cfg := CoalesceConfig{TargetMinBatch: 3, MaxWait: 3 * time.Second}
 		r.e.TrainCoalesce = &cfg
 		run1, sha1, _, _ := r.addV2Run("worker-a", nil, "")
 		if _, err := r.handV2Land("worker-a", run1, sha1, true); err != nil {
@@ -1316,7 +1317,7 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 				}
 			}()
 		}
-		// Immediately after handover, coalesce defers and schedules a wakeup after ~40ms.
+		// Immediately after handover, coalesce defers and schedules a wakeup.
 		if err := r.e.ReconcileLand(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -1325,7 +1326,7 @@ func TestContainerTrainTriageConflictPolicyMismatchAndUncertain(t *testing.T) {
 		}
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(30 * time.Second):
 			t.Fatal("expected coalesce wakeup timer to trigger advanceContainerTrain automatically")
 		}
 		if n := r.one(`SELECT count(*)::text FROM repo_merge_trains WHERE runtime='container' AND state='releasing'`); n != "1" {

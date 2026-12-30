@@ -124,7 +124,7 @@ with sync_playwright() as p:
         sys.exit(77)
     ctx = browser.new_context(**VIEW)
     ctx.add_cookies([{"name": main_cookie[0], "value": main_cookie[1], "url": base}])
-    ctx.set_default_timeout(20000)
+    ctx.set_default_timeout(45000)
     sent = []
     ctx.on("request", lambda r: sent.append(r.url) if r.method == "POST" and "/embed/" in r.url else None)
     page = ctx.new_page()
@@ -196,7 +196,7 @@ with sync_playwright() as p:
         check(code == 403 and headers.get("Set-Cookie") is None, f"a program posted: {code}")
     for signed_in in (False, True):
         apart = browser.new_context(**VIEW)
-        apart.set_default_timeout(20000)
+        apart.set_default_timeout(45000)
         if signed_in:
             name, value = sign_in()
             apart.add_cookies([{"name": name, "value": value, "url": base}])

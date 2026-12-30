@@ -32,9 +32,10 @@
 #
 # Set INTELLIGENCE_TEST_PG_EPHEMERAL=1 for a one-shot container removed on exit (e.g. CI).
 # For that container only, INTELLIGENCE_TEST_PG_MEMORY sets Docker's --memory (default 6g) and
-# INTELLIGENCE_TEST_PG_MEMORY_SWAP sets --memory-swap (memory plus swap, default 10g).
-# The warm container has no cap. A full suite in a one-shot container may need more, e.g.
-#   INTELLIGENCE_TEST_PG_EPHEMERAL=1 INTELLIGENCE_TEST_PG_MEMORY=10g INTELLIGENCE_TEST_PG_MEMORY_SWAP=21g make test
+# INTELLIGENCE_TEST_PG_MEMORY_SWAP sets --memory-swap (memory plus swap, default 10g). A full suite's own
+# (INTELLIGENCE_TEST_SUITE=1, from testcapacity) gets a disk as large as the warm container's, by the host's
+# memory, and 6g of memory more than that. INTELLIGENCE_TEST_PG_TMPFS_SIZE sets the disk.
+# The warm container has no cap.
 # Without Docker, or with INTELLIGENCE_TEST_PG_LOCAL=1, it runs a private local Postgres instead (below).
 # To start the wrapper, go run needs a writable temporary directory (GOTMPDIR,
 # otherwise TMPDIR or the system default). After startup, only local Postgres
@@ -239,10 +240,21 @@ pg_image=postgres:18-bookworm
 if [ "${INTELLIGENCE_TEST_PG_EPHEMERAL:-0}" = 1 ]; then
   name="intelligence-test-pg-$$"
   start_one_shot() {
+    local memory=6g swap=10g more=()
     pg_tmpfs_size="${INTELLIGENCE_TEST_PG_TMPFS_SIZE:-4g}"
-    start_container "$name" "$pg_image" 127.0.0.1::5432 10 \
-      --memory="${INTELLIGENCE_TEST_PG_MEMORY:-6g}" \
-      --memory-swap="${INTELLIGENCE_TEST_PG_MEMORY_SWAP:-10g}"
+    if [ "${INTELLIGENCE_TEST_SUITE:-}" = 1 ]; then
+      # A full suite on many CPUs has more databases at once than 4g holds, and needs its database's
+      # answers as soon as its own CPU time (testcapacity gives it that).
+      pg_tmpfs_size="$(warm_tmpfs_size)"
+      more=(--cpu-shares=8192)
+      case "$pg_tmpfs_size" in
+        *[!0-9g]*|*g?*) ;;
+        *g) memory="$(( ${pg_tmpfs_size%g} + 6 ))g" swap="$(( ${pg_tmpfs_size%g} + 12 ))g" ;;
+      esac
+    fi
+    start_container "$name" "$pg_image" 127.0.0.1::5432 10 ${more[@]+"${more[@]}"} \
+      --memory="${INTELLIGENCE_TEST_PG_MEMORY:-$memory}" \
+      --memory-swap="${INTELLIGENCE_TEST_PG_MEMORY_SWAP:-$swap}"
   }
   if [ -n "${INTELLIGENCE_TEST_PG_CLEANUP:-}" ]; then
     # Own the container outside the victim group from before creation
