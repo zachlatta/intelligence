@@ -27,6 +27,49 @@ def check(browser, width, scheme):
     page.goto(base + "/usage?days=7")
     expect(page.locator(".segmented .on")).to_have_text("7d")
     expect(page.locator("#login-history")).to_contain_text("Test task")
+    summary = page.locator("#plan-summary")
+    expect(summary).to_contain_text("18.5%")
+    expect(summary).to_contain_text("1 unknown")
+    if width < 600:
+        # Keep the amount and its unit on one line even for fractional values.
+        assert summary.locator(".plan-numbers small").evaluate("el => el.getClientRects().length === 1")
+    broken = page.locator(".login-alert.broken").first
+    expect(broken).to_be_in_viewport()
+    assert broken.bounding_box()["y"] < summary.bounding_box()["y"]
+    summary.get_by_text("By provider", exact=True).click()
+    expect(summary.locator("#fee-split")).to_contain_text("Claude")
+    summary.get_by_text("Edit fees", exact=True).click()
+    form = page.locator("#fee-form")
+    amounts = form.locator("[name=monthly]")
+    expect(amounts).to_have_count(2)
+    amounts.first.fill("-3")
+    assert not form.evaluate("f => f.checkValidity()")
+    amounts.first.fill("12.29")
+    amounts.last.fill("7")
+    form.locator("[name=currency]").last.fill("EUR")
+    form.locator("[name=renewal]").first.fill("2032-04-10")
+    assert form.evaluate("f => f.scrollWidth <= f.clientWidth")
+    save = form.get_by_role("button", name="Save", exact=True)
+    page.route("**/api/usage/fees", lambda r: r.fulfill(status=500), times=1)
+    save.click()
+    expect(form).to_contain_text("Could not save")
+    expect(amounts.first).to_have_value("12.29")
+    with page.expect_event("load"):
+        save.click()
+    expect(summary).to_contain_text("EUR 7 + $12.29")
+    page.reload()
+    summary.get_by_text("Edit fees", exact=True).click()
+    expect(amounts.first).to_have_value("12.29")
+    expect(form.locator("[name=renewal]").first).to_have_value("2032-04-10")
+    amounts.first.fill("")
+    amounts.last.fill("")
+    form.locator("[name=renewal]").first.fill("")
+    with page.expect_event("load"):
+        save.click()
+    expect(summary).to_contain_text("2 missing fees")
+    expect(form.locator("[name=renewal]").first).to_have_value("")
+    summary.get_by_text("API prices", exact=True).click()
+    expect(summary.locator("#hour-value")).to_contain_text("unknown")
     card = page.locator('.plan-card[data-account="user@example.com"]')
     local = page.locator('.plan-card[data-account="host-only@example.com"]')
     for item in ["login broken", "No matching saved login", "How to fix the login on host-1"]:
@@ -34,7 +77,7 @@ def check(browser, width, scheme):
     expect(local.locator(".repairs details")).to_have_count(1)
     expect(card.locator(".repairs details")).to_have_count(1)
     expect(local.locator(".repairs")).not_to_contain_text("user@example.com")
-    for item in ["login broken", "82% left", "Provider unavailable", "How to fix"]:
+    for item in ["login broken", "81.5% left", "Provider unavailable", "How to fix"]:
         expect(card).to_contain_text(item)
     page.locator('[data-act=reenroll]').click()
     box = page.locator("#enroll-claude")

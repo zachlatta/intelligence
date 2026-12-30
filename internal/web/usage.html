@@ -36,6 +36,32 @@
   .enroll code, .repairs code { user-select: all; white-space: pre-wrap; }
   .steps { padding-left: 1.25rem; font-size: 13px; }
   main summary { cursor: pointer; }
+  #plan-summary { padding: 1rem 1.1rem 0; font-size: 14px; }
+  .plan-numbers { display: grid; grid-template-columns: 1fr 1fr; gap: .85rem; }
+  .plan-numbers strong { display: block; font-size: clamp(18px, 3.6vw, 24px); font-variant-numeric: tabular-nums; line-height: 1.25; margin: .2rem 0; }
+  .plan-numbers small { font-size: 14px; font-weight: 500; white-space: nowrap; }
+  .plan-numbers small::before { content: "· "; }
+  .plan-numbers > div + div { border-left: 1px solid var(--line); padding-left: .85rem; }
+  #plan-summary p { margin: .45rem 0; }
+  #plan-summary .verdict { font-weight: 600; margin-top: .75rem; }
+  #plan-summary .meta { font-size: 13px; line-height: 1.45; }
+  .fee-actions { display: flex; flex-wrap: wrap; column-gap: 1rem; border-top: 1px solid var(--line); margin-top: .8rem; }
+  .fee-actions details { display: contents; }
+  .fee-actions summary { color: var(--accent); padding: .75rem 0; font-size: 13px; font-weight: 500; }
+  .fee-actions details > :not(summary) { order: 1; width: 100%; padding-bottom: .85rem; }
+  #fee-form [data-login] { display: grid; gap: .5rem; grid-template-columns: minmax(8rem,1fr) 7rem 6rem 10rem; align-items: center; padding: .65rem 0; border-bottom: 1px solid var(--line); }
+  #fee-form label { font-size: 12px; color: var(--muted); min-width: 0; }
+  #fee-form input { display: block; width: 100%; min-width: 0; margin-top: .25rem; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: .4rem; }
+  #fee-form button { margin-top: .65rem; }
+  @media (max-width: 42rem) {
+    #plan-summary { padding: .8rem .85rem 0; }
+    .plan-numbers { grid-template-columns: .88fr 1.12fr; }
+    .plan-numbers small::before { content: none; }
+    #fee-form [data-login] { grid-template-columns: 1fr .8fr minmax(8.7rem,1.5fr); }
+    #fee-form [data-login] > div { grid-column: 1/-1; }
+    #fee-form input { font-size: 16px; padding: .3rem; }
+    .fee-actions { column-gap: .65rem; }
+  }
   .repairs { font-size: 13px; color: var(--fg-2); }
   .repairs summary { color: var(--accent); padding: .45rem 0; }
   .repairs pre { white-space: pre-wrap; }
@@ -87,6 +113,45 @@
 {{if .BrokerOff}}<p class="banner">Login refresh is not configured. The server needs a secrets key to save or refresh logins.</p>{{end}}
 {{if .LoginError}}<p class="banner">Saved logins unavailable. Refresh status and leased hosts are unknown.</p>{{end}}
 <p id="progress" role="status"></p>
+{{if .SummaryError}}<p class="banner">Subscription summary unavailable.</p>
+{{else}}{{with .Summary}}{{if .Subscriptions}}
+<section class="card" id="plan-summary" aria-label="Subscription summary">
+  <div class="plan-numbers">
+    <div><span class="meta">Monthly fees</span>
+      <strong>{{.Amount}}</strong>
+      <span class="meta">{{if .Missing}}{{.Missing}} missing fee{{if ne .Missing 1}}s{{end}}{{else}}{{len .Subscriptions}} subscription{{if ne (len .Subscriptions) 1}}s{{end}}{{end}}</span>
+    </div>
+    <div><span class="meta">Weekly quota used</span>
+      <strong>{{.Used}}{{if .Left}} <small>{{.Left}} left</small>{{end}}</strong>
+      <span class="meta">{{if .Read}}Average of {{.Read}} fresh main weekly limit{{if ne .Read 1}}s{{end}}{{if .Unknown}} · {{end}}{{end}}{{if .Unknown}}{{.Unknown}} unknown{{end}}</span>
+    </div>
+  </div>
+  <p class="verdict{{if .Short}} warn{{end}}">{{.Verdict}}</p>
+  {{range .Warnings}}<p class="warn">{{.}}</p>{{end}}
+  <p class="meta">{{if .Rates}}{{.Rates}}.{{else}}24h and 7d rates unavailable.{{end}}
+    Assumes today’s share of work per provider, {{.Usable}} usable points per login and scheduled refills only.</p>
+  <div class="fee-actions">
+    <details name="plan-info"><summary>By provider</summary>
+      <div id="fee-split">{{range .Split}}<p>{{.}}</p>{{end}}</div>
+    </details>
+    <details name="plan-info" id="hour-value"><summary>API prices</summary><span class="meta" role="status"></span></details>
+    <details name="plan-info"><summary>Edit fees</summary>
+      <form id="fee-form" autocomplete="off">
+        <p class="meta">Enter a three-letter currency code. Leave a price or date blank if unknown.</p>
+        {{range .Subscriptions}}
+        <div data-login="{{.Login}}" data-provider="{{.Provider}}">
+          <div><b>{{index $.Names .Provider}}</b> · {{.Login}}</div>
+          <label>Monthly<input name="monthly" inputmode="decimal" pattern="[0-9]{1,9}([.][0-9]{1,2})?" title="Enter a monthly fee with up to two decimal places" value="{{.Monthly}}"></label>
+          <label>Currency<input name="currency" required pattern="[A-Za-z]{3}" maxlength="3" value="{{.Currency}}"></label>
+          <label>Renewal<input name="renewal" type="date" max="9999-12-31" value="{{.Renewal}}"></label>
+        </div>
+        {{end}}
+        <button class="btn primary" type="submit">Save</button> <span class="warn" role="status"></span>
+      </form>
+    </details>
+  </div>
+</section>
+{{end}}{{end}}{{end}}
 {{range .Cards}}
 <section class="card plan-card" data-provider="{{.Provider}}" data-account="{{.Account}}">
   <div class="plan-wrap">

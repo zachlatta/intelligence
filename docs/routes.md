@@ -226,6 +226,11 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   query and fragment, defaulting to `#credentials` for setup. Bookmarks for `#provider-claude`,
   `#provider-codex`, `#provider-antigravity`, `#hosts` and `#leases` work there too.
 - `GET /api/usage`: the logins and their windows, as JSON.
+- `PUT /api/usage/fees` saves a batch from **Edit fees** on Plans in a same-origin
+  owner browser session. Send `{"fees":[{"provider":"claude","login":"user@example.com","monthly":"12.50","currency":"USD","renewal":"2032-01-15"}]}`.
+  All fields are strings. An empty amount or date clears it. The currency is a three-letter
+  code. A successful change returns 204 and records `plan_fees.save` in the audit log.
+  An invalid entry (400) or a login outside the account's subscriptions (404) rejects the batch.
 - `GET /resources?hours=1` (1 to 2160; it was `/hosts`, which still sends a link with `hours` here), the Host monitoring tab: each host's CPU, memory,
   load, disk busy time and disk throughput charts, its load averages, disk I/O now and filesystems
   (used, free, total), its OOM kills and its agents ranked by CPU, with their most memory and

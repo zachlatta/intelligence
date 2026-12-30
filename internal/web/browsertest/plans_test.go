@@ -23,7 +23,7 @@ VALUES ('host-1','claude','user@example.com',true,'cswap',now(),now()),
 INSERT INTO usage_active (host,provider,account,since,until)
 VALUES ('host-1','claude','host-only@example.com',now()-interval '4 hours',now());
 INSERT INTO usage_readings (provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed)
-VALUES ('claude','user@example.com','7d',604800,18,now()+interval '3 hours',now()-interval '1 hour',now());
+VALUES ('claude','user@example.com','7d',604800,18.5,now()+interval '3 hours',now()-interval '1 hour',now());
 INSERT INTO broker_provider_logins(account_id,provider,login,plan,sealed,access_expires_at,enrolled_at,updated_at,last_refreshed_at,status,refresh_failures,last_error)
 SELECT account_id,'claude','user@example.com','Max','\x00',now()+interval '1 hour',now(),now(),now()-interval '3 hours','refresh_failing',2,'Provider unavailable'
 FROM host_keys WHERE host='host-1';

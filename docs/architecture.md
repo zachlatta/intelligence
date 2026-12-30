@@ -1145,6 +1145,24 @@ auth status for every login: `active`, `standby`, `expiring`, `broken`, `error` 
 its per-host slot, `auth_source` and `login_expires_at`, shown as badges on Plans and `/`).
 
 
+The Plans summary reads `plan_subscriptions` and account-local `plan_fees`. It includes enabled
+broker logins and local logins reported by a host within seven days. It excludes disabled
+providers and logins, anonymous defaults, free plans and inactive plans. Fees are optional,
+added separately for each currency. **API prices** reads `plan_hour_value` on demand for the
+previous complete hour of gateway requests. It uses the same calculation as
+`login_llm_usage_hourly.est_cost_usd` with bounds on the indexed request time. An unpriced
+request makes that login's hour unknown.
+
+The weekly percentage weights each fresh main `7d` window equally. Separate weekly groups
+warn at 90% used. The outlook compares changes over 24 hours and seven days in quota points
+per day. It ignores decreases until a scheduled reset or a fall of five points confirmed
+by the next run or a sustained final reading. The first observed balance is a baseline.
+Each provider gets its most recent day's fraction of the total rate at both speeds.
+The projection uses balances expiring soonest first, up to the broker reserve, over the
+next seven days. Replaying observed demand without early refills checks whether those
+refills were necessary. Login limits differ in size, so a point represents one percent
+of a login's weekly allowance and has no fixed token or dollar equivalent.
+
 ### Activity estimates
 
 The workflow status command records the activity timestamp. Activity lines contain no clock

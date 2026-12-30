@@ -1,0 +1,8 @@
+{
+  "id": "plan-summary",
+  "released": "2026-12-30",
+  "title": "See how long weekly quota could last",
+  "summary": "Open Plans to compare monthly fees with weekly quota and see which provider might run low before its next reset. Choose Edit fees to record prices and renewal dates for several logins at once.",
+  "media": "plan-summary.png",
+  "mediaAlt": "Plans shows monthly fees, the average weekly quota used and a projected shortfall before the next refill."
+}

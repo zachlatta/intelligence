@@ -222,15 +222,30 @@ type Point struct {
 // Series is one login's window over time: each run in the range as a step (its first and last
 // reading).
 type Series struct {
-	Provider string  `json:"provider"`
-	Account  string  `json:"account"`
-	Window   string  `json:"window"`
-	Points   []Point `json:"points"`
+	Provider string          `json:"provider"`
+	Account  string          `json:"account"`
+	Window   string          `json:"window"`
+	Points   []Point         `json:"points"`
+	Weekly   []WeeklyReading `json:"-"`
+}
+
+// WeeklyReading retains the run boundaries for distinguishing repeated
+// observations from a single suspect value in the chart's pair of points.
+type WeeklyReading struct {
+	First, Last, Reset time.Time
+	Used               float64
+	Count              int
 }
 
 func (r *Registry) UsageHistory(ctx context.Context, since time.Time) ([]Series, error) {
-	rows, err := r.p.Query(ctx, `SELECT provider, account, window_id, used_pct, first_observed, last_observed
-		FROM usage_readings WHERE last_observed >= $1 ORDER BY provider, account, window_id, first_observed`, since)
+	return r.PlanHistory(ctx, since, since)
+}
+
+// PlanHistory shares the chart read with a fixed lookback for weekly pace.
+func (r *Registry) PlanHistory(ctx context.Context, since, weeklySince time.Time) ([]Series, error) {
+	rows, err := r.p.Query(ctx, `SELECT provider, account, window_id, used_pct, first_observed, last_observed, resets_at, observations
+		FROM usage_readings WHERE last_observed >= $1 OR (window_id='7d' AND last_observed >= $2)
+		ORDER BY provider, account, window_id, first_observed`, since, weeklySince)
 	if err != nil {
 		return nil, err
 	}
@@ -240,14 +255,25 @@ func (r *Registry) UsageHistory(ctx context.Context, since time.Time) ([]Series,
 		var prov, acct, win string
 		var used float64
 		var first, last time.Time
-		if err := rows.Scan(&prov, &acct, &win, &used, &first, &last); err != nil {
+		var reset *time.Time
+		var count int
+		if err := rows.Scan(&prov, &acct, &win, &used, &first, &last, &reset, &count); err != nil {
 			return nil, err
 		}
 		if n := len(out); n == 0 || out[n-1].Provider != prov || out[n-1].Account != acct || out[n-1].Window != win {
 			out = append(out, Series{Provider: prov, Account: acct, Window: win})
 		}
 		s := &out[len(out)-1]
-		s.Points = append(s.Points, Point{first.UTC(), used}, Point{last.UTC(), used})
+		if !last.Before(since) {
+			s.Points = append(s.Points, Point{first.UTC(), used}, Point{last.UTC(), used})
+		}
+		if win == "7d" && !last.Before(weeklySince) {
+			run := WeeklyReading{First: first, Last: last, Used: used, Count: count}
+			if reset != nil {
+				run.Reset = *reset
+			}
+			s.Weekly = append(s.Weekly, run)
+		}
 	}
 	return out, rows.Err()
 }

@@ -1,6 +1,7 @@
+import { querySQL } from "./api/client";
+
 // Plans: enroll, refresh, turn off and on, and remove the subscription broker's
-// logins; lease to hosts; end leases. Every change goes through /api/broker/* (the page reads only
-// what the server rendered from SQL) and then reloads. No answer carries a token.
+// logins, manage leases and edit fees. Changes go through JSON routes and reload the page.
 
 // The server can't see a fragment on an old /credentials bookmark. Let the
 // browser carry it over, replacing the temporary flag without a history entry.
@@ -77,6 +78,62 @@ function enrollBox(provider: string): HTMLElement | null {
 function field(box: Element, name: string): HTMLInputElement | null {
   return box.querySelector<HTMLInputElement>(`[name="${name}"]`);
 }
+
+const fees = document.querySelector<HTMLFormElement>("#fee-form");
+fees?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const button = fees.querySelector("button")!;
+  if (button.disabled) return;
+  const status = fees.querySelector('[role="status"]')!;
+  const changes = Array.from(fees.querySelectorAll<HTMLElement>("[data-login]"))
+    .filter((row) => Array.from(row.querySelectorAll("input")).some((input) => input.value !== input.defaultValue))
+    .map((row) => ({
+      provider: row.dataset.provider,
+      login: row.dataset.login,
+      monthly: field(row, "monthly")!.value,
+      currency: field(row, "currency")!.value,
+      renewal: field(row, "renewal")!.value,
+    }));
+  if (!changes.length) {
+    status.textContent = "No changes to save.";
+    return;
+  }
+  button.disabled = true;
+  status.textContent = "Saving…";
+  try {
+    await api("PUT", "/api/usage/fees", { fees: changes });
+    location.reload();
+  } catch {
+    status.textContent = "Could not save fees. Check the entries and try again.";
+    button.disabled = false;
+  }
+});
+
+const value = document.querySelector<HTMLDetailsElement>("#hour-value");
+value?.addEventListener("toggle", async () => {
+  if (!value.open) return;
+  const status = value.querySelector("span")!;
+  status.textContent = "Checking API prices…";
+  try {
+    const { rows, truncated } = await querySQL(`SELECT provider, est_cost_usd FROM plan_subscriptions
+      LEFT JOIN plan_hour_value USING (provider,login) ORDER BY provider,login`);
+    if (truncated) throw new Error("Incomplete estimates");
+    const missing: string[] = [];
+    let total = 0;
+    for (const [provider, amount] of rows) {
+      if (!/^\d+(\.\d+)?$/.test(String(amount)) || !Number.isFinite(Number(amount))) missing.push(String(provider));
+      else total += Number(amount);
+    }
+    const priced = rows.length - missing.length;
+    const amount = total.toLocaleString("en-US", { style: "currency", currency: "USD",
+      maximumFractionDigits: missing.length || total < 0.01 ? 6 : 2 });
+    const estimate = !priced ? "unknown" : (missing.length ? "at least " : "about ") + amount;
+    const omitted = missing.length ? ` Excludes ${missing.length} login${missing.length === 1 ? "" : "s"} without prices or readings (${[...new Set(missing)].join(", ")}).` : "";
+    status.textContent = "Last full hour of gateway usage at API prices · " + estimate + "." + omitted;
+  } catch {
+    status.textContent = "API value unknown. Close and reopen to retry.";
+  }
+});
 
 // tickets of started browser sign-ins, by provider; kept only in this page
 const tickets = new Map<string, string>();

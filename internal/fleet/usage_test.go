@@ -387,6 +387,10 @@ func TestUsageHistoryAndWeeklyPeaks(t *testing.T) {
 	}
 	// each run in the range is a step: its first and last reading
 	pts := hist[0].Points
+	runs := hist[0].Weekly
+	if len(runs) != 2 || !runs[0].Reset.Equal(reset1) || runs[1].Count != 2 || !runs[1].Last.Equal(now) {
+		t.Fatalf("weekly runs: %+v", runs)
+	}
 	want := []Point{{now.Add(-50 * time.Hour), 95}, {now.Add(-50 * time.Hour), 95}, {now.Add(-time.Hour), 10}, {now, 10}}
 	if len(pts) != len(want) {
 		t.Fatalf("points = %+v", pts)

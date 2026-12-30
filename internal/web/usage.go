@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/plans/forecast"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/usage"
 )
@@ -67,7 +68,7 @@ func usagePage(cfg Config, v viewer) http.HandlerFunc {
 		if planErr != nil {
 			plans = fleet.PlansView{}
 		}
-		hist, histErr := v.reg.UsageHistory(ctx, from)
+		hist, histErr := v.reg.PlanHistory(ctx, from, now.Add(-forecast.Week))
 		if histErr != nil {
 			hist = nil
 		}
@@ -75,10 +76,13 @@ func usagePage(cfg Config, v viewer) http.HandlerFunc {
 		logins, loginErr := v.savedLogins(ctx)
 		leases, leaseErr := v.liveLeases(ctx)
 		hosts, hostErr := v.leaseHosts(ctx)
+		cards := planCards(plans, logins, hist, peaks, from, now)
+		subs, subErr := v.subscriptions(ctx)
 		var page bytes.Buffer
 		if err := usageTmpl.Execute(&page, map[string]any{
 			"Version": cfg.Version, "Short": short(cfg.Version), "Now": now, "Days": days,
-			"Cards": planCards(plans, logins, hist, peaks, from, now), "Problems": plans.Problems,
+			"Cards": cards, "Problems": plans.Problems,
+			"Summary": summarize(now, subs, cards, hist), "SummaryError": subErr != nil,
 			"BrokerOff": cfg.SecretBox == nil,
 			"Providers": credentialProviders(cfg, logins), "Leases": leases, "Hosts": hosts,
 			"AllProviders": subbroker.Providers, "Names": providerNames,
@@ -126,7 +130,7 @@ func planCards(plans fleet.PlansView, logins []credLogin, hist []fleet.Series, p
 		}
 		var mine []fleet.Series
 		for _, s := range hist {
-			if s.Provider == p.Provider && s.Account == p.Account {
+			if s.Provider == p.Provider && s.Account == p.Account && len(s.Points) > 0 {
 				mine = append(mine, s)
 			}
 		}

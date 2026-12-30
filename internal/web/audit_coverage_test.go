@@ -168,6 +168,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/workflow-prefills/{id}/dismiss":                     {ExemptReason: "ephemeral UI suggestion dismissal state"},
 
 	// --- Subscription broker & lease hosts ---
+	"PUT /api/usage/fees":                  {Trail: "audit_events"},
 	"POST /api/broker/logins":              {Trail: "audit_events"},
 	"POST /api/broker/leases/sync":         {ExemptReason: "high-frequency per-minute host credential sync poll (~1600/day)"},
 	"POST /api/host-pdw/api/tools/{tool}":  {ExemptReason: "a host's PDW reads, passed on by the read-only route; it changes nothing here or in PDW, which logs them"},

@@ -1,6 +1,70 @@
 import { expect, test } from "bun:test";
 import { installDom, loadTSModule, tick } from "./testutil/dom.ts";
 
+test("fee edits use one request and survive a failed save", async () => {
+  const dom = installDom({ html: `<form id="fee-form">
+    <div data-login="a" data-provider="claude"><input name="monthly"><input name="currency" value="USD"><input name="renewal"></div>
+    <div data-login="b" data-provider="codex"><input name="monthly" value="4"><input name="currency" value="EUR"><input name="renewal"></div>
+    <button>Save</button><span role="status"></span></form>` });
+  try {
+    const sent: unknown[] = [];
+    globalThis.fetch = (async (path: string, options: RequestInit) => {
+      sent.push([path, options.method, JSON.parse(String(options.body))]);
+      return new Response("private input", {status: 500});
+    }) as typeof fetch;
+    loadTSModule("credentials.ts");
+    const amounts = document.querySelectorAll<HTMLInputElement>("[name=monthly]");
+    amounts[0]!.value = "2.54";
+    amounts[1]!.value = "";
+    document.querySelector("button")!.click();
+    await tick();
+    expect(sent).toEqual([["/api/usage/fees","PUT",{fees:[
+      {provider:"claude",login:"a",monthly:"2.54",currency:"USD",renewal:""},
+      {provider:"codex",login:"b",monthly:"",currency:"EUR",renewal:""},
+    ]}]]);
+    expect(amounts[0]!.value).toBe("2.54");
+    expect(document.body.textContent).toContain("Could not save");
+    expect(document.body.textContent).not.toContain("private input");
+  } finally { await dom.cleanup(); }
+});
+
+test("gateway value is opt-in and identifies missing hours", async () => {
+  const dom = installDom({html: '<details id="hour-value"><summary>API prices</summary><span></span></details>'});
+  try {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return Response.json({rows:[["claude","14.35"],["codex",null]]});
+    }) as typeof fetch;
+    loadTSModule("credentials.ts");
+    expect(calls).toBe(0);
+    document.querySelector("summary")!.click();
+    await tick();
+    const text = document.body.textContent;
+    expect(text).toContain("at least $14.35");
+    expect(text).toContain("codex");
+    expect(text).not.toContain("spend");
+  } finally { await dom.cleanup(); }
+});
+
+test("missing, corrupt and truncated estimates are never displayed as zero", async () => {
+  for (const [response, expected] of [
+    [{rows:[["claude",""]]}, "unknown"],
+    [{rows:[["claude","2.00"]], truncated:true}, "unknown"],
+    [{rows:[["claude","0.003"],["codex",null]]}, "at least $0.003"],
+    [{rows:[["claude",1.25],["codex",3.5]]}, "about $4.75"],
+  ] as const) {
+    const dom = installDom({html: '<details id="hour-value"><summary>API prices</summary><span></span></details>'});
+    try {
+      globalThis.fetch = (async () => Response.json(response)) as typeof fetch;
+      loadTSModule("credentials.ts");
+      document.querySelector("summary")!.click();
+      await tick();
+      expect(document.body.textContent).toContain(expected);
+    } finally { await dom.cleanup(); }
+  }
+});
+
 async function failure(action: "finish" | "file", status: number, response: string, marked = true): Promise<string> {
   const dom = installDom({
     url: "https://intelligence.test/usage",
