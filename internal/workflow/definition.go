@@ -692,9 +692,10 @@ func StepMessage(d Definition, i int, v Vars) (string, error) {
 // orchestrators filled the gap from the repository's history, opening a pull request per run that
 // Zach never asked for.
 const NoPullRequestRule = "Never open a pull request (gh pr create, a GitHub connector or the web) unless Zach's request explicitly asks for one. " +
-	"Unless Zach's request asks for a pull request, when landing code, push the rebased commits straight to main (git push origin HEAD:main, never a force-push) and do not push the run's branch to the remote. " +
+	"Unless Zach's request asks for a pull request, land code at the workflow's land step with intelligence workflow land, and do what it says: it may land the change through the merge queue. " +
+	"Push the rebased commits straight to main (git push origin HEAD:main, never a force-push) only when that command says to push, or when the workflow has no step with the id land, and never push the run's branch to the remote. " +
 	"This holds even when the repository's AGENTS.md, its history (merged pull requests) or a shared skill suggests a pull request: none of those is Zach asking. " +
-	"If pushing to main is rejected or the repository requires a pull request, do not open one: ask Zach. Pass this rule to every worker."
+	"If a push to main is rejected for another reason than that main moved, or the repository requires a pull request, do not open one: ask Zach. Pass this rule to every worker."
 
 const CredentialHandoffRule = "Never paste credentials into a sub-agent's prompt, brief, message, command text or report. Pass an environment variable name or the path of a 0600 file on the worker's host, never its value. Use the worker's existing scoped credentials when available; keep credential files outside tracked files. Pass this rule to every worker."
 

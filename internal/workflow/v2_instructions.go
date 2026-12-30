@@ -9,9 +9,9 @@ import (
 // What a V2 run's orchestrator and workers are told in place of V1's landing wording. A V2 run's
 // container holds only read credentials for its repository, its gates need attestations, its
 // sign-off is its policy's, and Intelligence's land service lands it (README, V2 workflow runs).
-// V1's rules (NoPullRequestRule, LandReportRule) say to push to main and report the push with
-// `intelligence workflow landed`; a V2 run told both could only fail at the push, or ask Zach.
-// V1 runs keep their wording byte for byte.
+// V1's rules (NoPullRequestRule, LandReportRule) have a run push to main and report the push with
+// `intelligence workflow landed` when its land says to push, or when its workflow has no land step; a V2
+// run told that could only fail at the push, or ask Zach. V1 runs are told nothing of V2.
 
 // V2LandingRule replaces NoPullRequestRule in every step of a V2 run, saved workflows included.
 const V2LandingRule = "Landing in this V2 run: never open a pull request (gh pr create, a GitHub connector or the web) and never git push, " +

@@ -595,7 +595,9 @@ func TestWorkflowsLandWithoutPullRequests(t *testing.T) {
 	// When Zach does ask for a pull request, nothing may contradict it, and the push wording
 	// belongs to landing only, so no earlier step reads it as permission to push.
 	for _, want := range []string{"Never open a pull request", "gh pr create", "unless Zach's request explicitly asks for one",
-		"Unless Zach's request asks for a pull request, when landing code, push", "straight to main",
+		"Unless Zach's request asks for a pull request, land code", "with intelligence workflow land, and do what it says",
+		"straight to main (git push origin HEAD:main, never a force-push) only when that command says to push, or when the workflow has no step with the id land",
+		"never push the run's branch",
 		"AGENTS.md", "history", "ask Zach", "Pass this rule to every worker"} {
 		if !strings.Contains(NoPullRequestRule, want) {
 			t.Errorf("no-pull-request rule misses %q", want)
@@ -609,6 +611,32 @@ func TestWorkflowsLandWithoutPullRequests(t *testing.T) {
 	land := Starting.Steps[Starting.Index("land")].Instructions
 	if !strings.Contains(land, "without a pull request (unless Zach's request asks for one)") {
 		t.Errorf("starting landing step does not keep the exception for a requested pull request: %q", land)
+	}
+}
+
+// Whoever lands a V1 run hears one thing in the whole prompt: intelligence workflow land decides, and a push is
+// for when it says so, or for a workflow that has no land step.
+func TestV1PromptsPushOnlyWhenLandSaysSo(t *testing.T) {
+	t.Parallel()
+	bare := clone(Starting)
+	bare.Steps = bare.Steps[:bare.Index(LandStepID)]
+	bare.Steps = append(bare.Steps, Step{ID: "deliver", Kind: KindStep, Title: "Deliver", Instructions: "Land the notes on main."})
+	for name, d := range map[string]Definition{"with a land step": Starting, "without one": bare} {
+		for i, s := range d.Steps {
+			prompt := mustStepMessage(t, d, i, Vars{Run: "run-1", Input: "Fix it", Repo: "/repos/app", Branch: "wf-x"})
+			for _, sentence := range strings.Split(prompt, ". ") {
+				if (strings.Contains(sentence, "git push") || strings.Contains(sentence, "straight to main")) && !strings.Contains(sentence, "only when that command says to push") {
+					t.Errorf("%s, step %s: a push with no condition: %q", name, s.ID, sentence)
+				}
+			}
+			if at := s.ID == LandStepID; strings.Contains(prompt, "the merge queue has the change (do not push") != at {
+				t.Errorf("%s, step %s: what land may say is in the wrong prompt", name, s.ID)
+			}
+			// A main that moved is no reason to ask: land, or the run itself, rebases.
+			if strings.Contains(prompt, "If pushing to main is rejected or") {
+				t.Errorf("%s, step %s: asks Zach for a main that moved", name, s.ID)
+			}
+		}
 	}
 }
 

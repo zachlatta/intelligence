@@ -65,7 +65,7 @@ const BaseCheckRule = "Stale branches: before any full test run in this gate, th
 	"next and skip into this gate check the same. Pass this rule to the checker."
 
 // LandReportRule is appended to the land step at runtime, so saved workflows get it too.
-const LandReportRule = "Sibling runs: if this run pushes to the base branch itself (not through intelligence workflow land), note the base branch's commit just before the push " +
+const LandReportRule = "Sibling runs: if this run pushes to the base branch itself (the merge queue did not take its change), note the base branch's commit just before the push " +
 	"(git rev-parse origin/main after fetching) and, right after a successful push, report it from the worktree: " +
 	"intelligence workflow landed --run {{run}} --range <that commit>..<the pushed commit>. " +
 	"Intelligence then tells the other live runs on this repository at once, so their builders rebase during the build instead of finding a stale base at a gate. Pass this rule to the worker that pushes."

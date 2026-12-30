@@ -131,7 +131,7 @@ func (e *Engine) mayFinish(ctx context.Context, tx pgx.Tx, r run, m Move) error 
 		}
 	}
 	if f.Count > 0 && !answer.covers(f.Commits) {
-		land := "land them the way this run's instructions say, then report the push: intelligence workflow landed --run " + r.ID + " --range <base>..<pushed>"
+		land := "land them the way this run's instructions say, and report a push that this run made itself: intelligence workflow landed --run " + r.ID + " --range <base>..<pushed>"
 		if r.Runtime == RuntimeContainer {
 			land = "this workflow has no land step, so another run has to land them"
 			if r.Def.Index(LandStepID) >= 0 {

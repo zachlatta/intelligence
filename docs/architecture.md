@@ -609,14 +609,16 @@ The hierarchy is hosts > workspaces > agents:
 - Open runs per repository (The run queue): `repository_limit_holds` (each new run that its
   repository's limit held, or with the switch off would have held: from when, until when and why) and
   the view `repository_open_runs` (each repository's open runs, landings and limit now).
-- The land service (V2; nothing in V1 writes or reads it): `repo_land_requests` (each V2 run's ask
-  to land a commit: the lease's repository key, the step, the commit and the run's newest attested
+- Landings (V1 and V2): `repo_land_requests` (each change handed to the merge queue, with its `handover`
+  and `train_id`; each V2 run's ask to the land service; and each push that a V1 run makes itself, from when it is
+  told to push. `direct_why` is why one did not go through the queue: Workflows, Where a landing goes). It
+  has the commit to land: the lease's repository key, the step, the commit and the run's newest attested
   commit, its status `waiting`, `landing`, `landed`, `conflict`, `checks_failed`, `public_failed`,
   `failed`, `equivalent`, `uncertain`, `review_needed`, `patch_changed` or `canceled`, its lease and `run_container_land` command, the tries, whether
   it rechecked, the base and landed commits, the conflict text or failing checks' output, and whether
   it sent the run back to Build; and, since land receipts, whether this land pushed, the branch, the
   pushed range, the files, why it did not recheck, the checks' outcomes without their output, the
-  landed commit's deploy configuration and the host's receipt, NULL on older rows). At most one open
+  landed commit's deploy configuration and the host's receipt, NULL on older rows and where they do not apply). At most one open
   request per run.
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,

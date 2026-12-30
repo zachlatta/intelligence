@@ -126,7 +126,8 @@ The agents of a workflow run move it with these, on the run's host:
                                        behind; a stale branch at such a gate goes back to the build step for a rebase at once
                                        (next and skip carry the same check)
   landed    --run <id> --range <base>..<pushed>
-                                       after this run pushed to the base branch itself (not through land), in its worktree:
+                                       after this run pushed to the base branch itself, as land told it to or in a
+                                       workflow with no land step (never for what the merge queue landed), in its worktree:
                                        tells the other live runs on the repository what landed, so their builders rebase now
   landed    --run <id> --by <run id> | --nothing '<why>'
                                        for commits this run made and did not push: the run that landed them (its landing

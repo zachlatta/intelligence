@@ -1058,7 +1058,7 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   agent starts within a minute of quota's return.
 - **Instructions.** A V2 run's orchestrator and workers are told what V2 does, in every step's
   message, saved workflows (Factory Task) included (`internal/workflow/v2_instructions.go`). V1's
-  push rules (push the rebased commits straight to main; report the push with `landed`) are
+  landing rules (push to main when `land` says to, or with no land step; report the push with `landed`) are
   replaced by the V2 landing rule: never push or open a pull request (the container's repository
   credentials are read-only), land with `intelligence workflow land`, and read a visibility `gh`
   cannot (it has no login in the container) as public. Each gate adds what leaving it needs and that
@@ -1069,8 +1069,7 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   before it decided on. After a gate the land step lands only the reviewed HEAD, clean, and sends
   any edit back to build (`intelligence workflow back`; the first gate when there is no build step)
   for the gates to check and review the new commit, and a refused land back to the step it names;
-  with no gate before it, it commits everything and lands. V1 runs get the same text as before, byte
-  for byte.
+  with no gate before it, it commits everything and lands. V1 runs are told none of this.
   `TestV2FactoryTaskEndToEnd` runs the starting workflow's steps as a V2 workflow on a throwaway
   repository: build, the four gates, the sign-off and the land to main, with nobody asked.
 
@@ -1340,8 +1339,9 @@ is unchanged.
 A V2 run with a repository lands through Intelligence, not by pushing from its container (which
 holds only read tokens): the runs of one repository land one at a time, each rebased on what the
 last one pushed, and a run that cannot land goes back to its build step by itself instead of
-asking Zach. `internal/workflow/land.go` drives it, `internal/runner/land.go` lands. V1 runs push
-themselves (Approved changes and holds).
+asking Zach. `internal/workflow/land.go` drives it, `internal/runner/land.go` lands. While a
+repository's merge queue lands, it lands the changes of V1 and V2 runs alike, and the land service only
+those that go around it (Where a landing goes). A V1 run whose change goes around the queue pushes it itself.
 
 - **Asking.** At its step with id `land` (the Starting workflow's "Land and deploy"), the
   orchestrator keeps the reviewed HEAD, clean (with no gate before the step, it commits everything)
@@ -1368,7 +1368,8 @@ themselves (Approved changes and holds).
   gate before it, the newest commit with passing checks is `attested`, as before. Asking again only
   says where it stands; once landed at the same HEAD it says so. Entering a land step says this.
   `next`, `skip`, `done` or `back` out of the land step is refused (409) while its land is waiting
-  or landing. A V1 run's `land` lands nothing: it compares (Approved changes and holds).
+  or landing. A V1 run's `land` rebases and compares first (Approved changes and holds), then hands the
+  change to the merge queue, or says to push (Where a landing goes).
 - **Delivery.** A V2 run with a repository whose definition has a land step ends as succeeded
   (`done`, or `next` or `skip` at its last step), or leaves its land step (`next`, `skip` or
   `done`), only on the host's evidence that the land service delivered its work or it has none
@@ -1944,9 +1945,10 @@ with. A run:
    commit the same way and sends such files back to Do the work.
    Every step also carries `workflow.NoPullRequestRule`, so saved workflows get it too: never open
    a pull request unless Zach's request explicitly asks for one, whatever the repository's
-   AGENTS.md, its merged pull requests or a shared skill suggest. Unless he asks for one, landing
-   pushes the rebased commits straight to `main`; if that is rejected, the run asks Zach instead
-   of opening one.
+   AGENTS.md, its merged pull requests or a shared skill suggest. Unless he asks for one, the run lands at
+   its land step with `intelligence workflow land`, and pushes the rebased commits straight to `main` only
+   when that says to, or when its workflow has no land step. If the push is rejected though `main` did not
+   move, the run asks Zach instead of opening one.
 3. **The orchestrator moves through the steps.** It never does the work itself: it starts
    sub-agents for it (`paseo run` in its workspace, so they are its sub-agents), and decides when a
    step is done. Every agent of a run works unattended, so each starts in its provider's mode that
@@ -3058,8 +3060,9 @@ at once, so their builders rebase during the build instead of finding a stale ba
 kept building on the old tree for 41 minutes; its Meets gate spent 25 minutes on the full test suite
 before sending it back only to rebase.
 
-- **The land.** The V2 land service sees its own lands. A V1 run, which pushes itself, reports the
-  push from its worktree: `intelligence workflow landed --run <id> --range <base>..<pushed>` (the
+- **The land.** The V2 land service and the merge queue see their own lands, a V1 run's among the queue's. A V1
+  run that `land` told to push (Where a landing goes), or whose workflow has no land step, reports the push
+  from its worktree: `intelligence workflow landed --run <id> --range <base>..<pushed>` (the
   land step's rule says so; `{"move":"landed","landed":{"base","landed","files","renamed"}}`). A
   run's repository is its origin (an https, ssh or scp-like remote, as the land lease names it), or
   for a checkout with none its host and directory.

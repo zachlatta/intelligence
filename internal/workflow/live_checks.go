@@ -26,7 +26,7 @@ const LiveCheckRule = "Live check: once this run's code is on the base branch, b
 // LandedElsewhereRule is appended to a V1 run's land step: a V2 run's never speaks of landed, and its
 // refusal does when it applies.
 const LandedElsewhereRule = "Commits this run did not push: if another run landed them, name it: intelligence workflow landed --run {{run}} --by <run id>. " +
-	"If nothing was to land after all, say why: intelligence workflow landed --run {{run}} --nothing '<why>'. The run cannot finish while it has commits the base branch lacks and neither is said."
+	"If nothing was to land after all, say why: intelligence workflow landed --run {{run}} --nothing '<why>'. What the merge queue landed for this run needs neither. The run cannot finish while it has commits the base branch lacks and neither is said."
 
 // liveCheckNext reminds a run whose landing was just recorded.
 func liveCheckNext(r run) string {
