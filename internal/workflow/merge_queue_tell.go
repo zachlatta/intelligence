@@ -32,7 +32,6 @@ type releaseOutcome struct {
 	ToldRange                     string // what it was told to push before, by itself
 }
 
-// releaseToldRange is releaseOutcome.ToldRange of the request q.
 const releaseToldRange = `coalesce((SELECT d.land_range FROM repo_land_requests d WHERE d.run_id = q.run_id AND d.handover IS NULL AND d.status = 'uncertain' ORDER BY d.id DESC LIMIT 1),
 	(SELECT substring(u.text from '[0-9a-f]{40,64}\.\.[0-9a-f]{40,64}') FROM workflow_run_events u WHERE u.run_id = q.run_id AND u.kind IN ('land_reserved', 'land_unshared') ORDER BY u.id DESC LIMIT 1), '')`
 
