@@ -89,6 +89,26 @@ func OtherAccountCookie(t *testing.T, h http.Handler, username string) *http.Coo
 	return SessionFor(t, ts.Store, ExtraAccount(t, ts.DB, username))
 }
 
+func CookieOf(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == SessionCookie {
+			return c
+		}
+	}
+	t.Fatalf("no %s cookie in response", SessionCookie)
+	return nil
+}
+
+func SignInAs(t *testing.T, h http.Handler) *http.Cookie {
+	t.Helper()
+	rec := Call(t, Anon(h), http.MethodPost, "/api/session", `{"username":"someone","password":"`+Password+`"}`, SameOriginFetch)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("sign in: %d %s", rec.Code, rec.Body)
+	}
+	return CookieOf(t, rec)
+}
+
 func JSONQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

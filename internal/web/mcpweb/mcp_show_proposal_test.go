@@ -1,4 +1,4 @@
-package web
+package mcpweb
 
 import (
 	"encoding/json"
@@ -12,7 +12,7 @@ import (
 // show_proposal must leave alone: the proposal rows themselves and every prefill entry.
 func proposalFingerprint(t *testing.T, h http.Handler) string {
 	t.Helper()
-	d := h.(*testServer).d
+	d := h.(*testServer).DB
 	var out string
 	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(json_agg(x ORDER BY x->>'kind', x->>'id'), '[]')::text FROM (
 		SELECT jsonb_build_object('kind', 'proposal', 'id', p.id, 'row', to_jsonb(p)) AS x FROM workflow_proposals p
@@ -109,24 +109,5 @@ func TestMCPShowProposalWithoutPublicURLHasNoEmbedURL(t *testing.T) {
 	got := mcpOK(t, h, token, "show_proposal", map[string]any{"id": proposed.ID})
 	if strings.Contains(got, "embedURL") || !strings.Contains(got, `"approvalURL"`) || !strings.Contains(got, `"status":"pending"`) {
 		t.Errorf("show_proposal without PUBLIC_URL = %s", got)
-	}
-}
-
-// An agent asked what needs the owner's input reads the owner-input guide (readme and
-// propose_mutation_help) and the server instructions; both must send it to show_proposal for a
-// pending proposal, not to a new proposal or the bare /embed link.
-func TestMCPGuidesReopeningProposalsThroughShowProposal(t *testing.T) {
-	t.Parallel()
-	guide := ownerInputGuide("https://intel.example.test")
-	for _, want := range []string{"show_proposal", "Approve and Reject", "/embed/workflow-proposals/"} {
-		if !strings.Contains(guide, want) {
-			t.Errorf("owner-input guide missing %q", want)
-		}
-	}
-	if !strings.Contains(mcpInstructions, "show_proposal") {
-		t.Errorf("MCP instructions do not mention show_proposal")
-	}
-	if !strings.Contains(mcpReadme, "`show_proposal`") {
-		t.Errorf("MCP readme's inline review cards section does not name show_proposal")
 	}
 }

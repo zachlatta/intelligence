@@ -28,6 +28,11 @@ func SQLQuery(query string) string {
 	return string(b)
 }
 
+func SQLQueryLimit(query string, limit int) string {
+	b, _ := json.Marshal(map[string]any{"query": query, "limit": limit})
+	return string(b)
+}
+
 func SQLPost(t *testing.T, h http.Handler, body string) (int, SQLResult) {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/api/sql", bytes.NewBufferString(body))

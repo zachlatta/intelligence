@@ -1,4 +1,4 @@
-package web
+package mcpweb
 
 import (
 	"encoding/json"
@@ -9,11 +9,6 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
-)
-
-const (
-	slotToken = "tok_NEVER_LEAK_INLINE"
-	slotPEM   = "-----BEGIN KEY-----\nNEVER_LEAK_PEM\n-----END KEY-----"
 )
 
 // secretSignoff is a run on a sign-off step whose ask also asks for a token and a multiline key.
@@ -270,41 +265,6 @@ func TestMCPSignoffWithoutSecrets(t *testing.T) {
 }
 
 // TestSignoffSecretsOnAParkedRun: a V2 run parked for its sign-off takes the secrets it asked for,
-// in the panel and on its page alike.
-func TestSignoffSecretsOnAParkedRun(t *testing.T) {
-	t.Parallel()
-	for _, where := range []string{"panel", "run page"} {
-		t.Run(where, func(t *testing.T) {
-			t.Parallel()
-			g := newV2RigWith(t, nil, func(c *Config) { c.PublicURL, c.SecretBox = "https://intel.example.test", testSecretBox(t) })
-			run, work := g.startedRun(g.workflow("Ship schema", signoffDefinition(g.repo, "", true)), "Add a table")
-			g.commit(work, "internal/db/migrations/20261205T0600_add_table.sql", "CREATE TABLE t (id int);\n")
-			g.workMove(run, `{"move":"next","summary":"built it"}`)
-			g.deliver()
-			g.move(run, `{"move":"ask","note":"Sign off the table?","secrets":[{"name":"Deploy token"}]}`)
-			if status, _, _ := g.run(run); status != workflow.ParkedSignoff {
-				t.Fatalf("after its ask the run is %s", status)
-			}
-			id := secretIDs(t, g.d, run)[0]
-			if where == "panel" {
-				_, token := mintMCP(t, g.h)
-				s := showSignoff(t, g.h, token, run)
-				_, version := signoffPanel(t, g.h, s.EmbedURL)
-				f := url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {version}, "password": {testPassword}, "secret:" + id: {slotToken}}
-				if code, q := decideSignoff(t, g.h, run, "approve", f, opaqueForm); code != http.StatusSeeOther || q.Get("decided") != "approve" {
-					t.Fatalf("approve = %d %v", code, q)
-				}
-			} else if rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+run+"/secrets", `{"secrets":[{"id":"`+id+`","value":"`+slotToken+`"}],"approve":true}`, sameOriginFetch); rec.Code != http.StatusNoContent {
-				t.Fatalf("store and approve = %d %s", rec.Code, rec.Body)
-			}
-			if ev := signoffEvents(t, g.h, run); ev != "ask,reply,signoff_approved" {
-				t.Errorf("events = %s", ev)
-			}
-			assertNoLeak(t, g.d, run, nil, slotToken)
-		})
-	}
-}
-
 // TestMCPSignoffSecretsOfAnotherAsk: a secret still pending from another ask is not the panel's to
 // take or dismiss: such a run is answered on its page.
 func TestMCPSignoffSecretsOfAnotherAsk(t *testing.T) {

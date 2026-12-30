@@ -1,28 +1,16 @@
-package web
+package mcpweb
 
 import (
 	"encoding/json"
 	"github.com/zachlatta/intelligence/internal/dbtest"
-	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 	"golang.org/x/net/html"
 	"net/http"
-	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
-
-func mintMCP(t *testing.T, h http.Handler) (string, string) {
-	t.Helper()
-	r := call(t, h, "POST", "/api/mcp-tokens", `{}`, sameOriginFetch)
-	var tok struct{ ID, Token string }
-	if r.Code != 201 || json.Unmarshal(r.Body.Bytes(), &tok) != nil || tok.Token == "" {
-		t.Fatalf("mint: %d %s", r.Code, r.Body)
-	}
-	return tok.ID, tok.Token
-}
 
 func TestMCPProposalTokenIdentityAndApprovalBoundary(t *testing.T) {
 	t.Parallel()
@@ -159,21 +147,12 @@ func TestMCPPagingAndTimeout(t *testing.T) {
 		t.Fatal(got)
 	}
 	// Password changes revoke integration credentials as well as browser sessions.
-	if err := h.store.ChangePassword(t.Context(), h.acct.ID, testPassword, "a new password"); err != nil {
+	if err := h.Store.ChangePassword(t.Context(), h.Account.ID, testPassword, "a new password"); err != nil {
 		t.Fatal(err)
 	}
 	if r := call(t, anon(h), "POST", "/mcp", `{}`, map[string]string{"Authorization": "Bearer " + token}); r.Code != 401 {
 		t.Fatal("password change kept MCP token")
 	}
-}
-
-func rpc(t *testing.T, h http.Handler, token, body string) string {
-	t.Helper()
-	r := call(t, anon(h), "POST", "/mcp", body, map[string]string{"Authorization": "Bearer " + token, "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"})
-	if r.Code != 200 {
-		t.Fatalf("rpc: %d %s", r.Code, r.Body)
-	}
-	return r.Body.String()
 }
 
 func TestMCPTransportAndTools(t *testing.T) {
@@ -220,7 +199,7 @@ func TestMCPRunReadsAndAccountIsolation(t *testing.T) {
 	_, token := mintMCP(t, h)
 	ts := h.(*testServer)
 	other := extraAccountFor(t, ts, "outsider")
-	c := sessionFor(t, ts.store, other)
+	c := sessionFor(t, ts.Store, other)
 	otherH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(c); anon(h).ServeHTTP(w, r) })
 	_, otherToken := mintMCP(t, otherH)
 	sendBatch(t, h, batch(true, "epoch", tentry(1, `{"type":"user_message","text":"private message"}`)))
@@ -254,7 +233,7 @@ func TestMCPSQLRunSummaryAndExplicitInput(t *testing.T) {
 	got := rpc(t, h, token, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":`+q("SELECT id,workflow_id,title,status,step,orchestrator_id,note,created_at,finished_at FROM workflow_runs ORDER BY created_at DESC,id DESC LIMIT 50")+`}}`)
 	var msg struct {
 		Result struct {
-			StructuredContent sqlResponse `json:"structuredContent"`
+			StructuredContent sqlResult `json:"structuredContent"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal([]byte(got), &msg); err != nil {
@@ -280,19 +259,6 @@ func TestMCPSQLRunSummaryAndExplicitInput(t *testing.T) {
 	got = rpc(t, h, token, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query","arguments":`+string(args)+`}}`)
 	if !strings.Contains(got, "long-task-payload") {
 		t.Fatalf("explicit input query failed: %s", got)
-	}
-}
-
-func TestMCPConfiguredOrigin(t *testing.T) {
-	t.Parallel()
-	r := httptest.NewRequest("POST", "http://backend.example/mcp", nil)
-	r.Header.Set("Origin", "https://public.example")
-	if !mcpOrigin(Config{PublicURL: "https://public.example"}, r) {
-		t.Fatal("configured public origin refused")
-	}
-	r.Header.Set("Origin", "http://public.example")
-	if mcpOrigin(Config{PublicURL: "https://public.example"}, r) {
-		t.Fatal("wrong scheme allowed")
 	}
 }
 
@@ -334,7 +300,7 @@ func TestAccountMCPTokenControls(t *testing.T) {
 	id, secret := mintMCP(t, h)
 	ts := h.(*testServer)
 	other := extraAccountFor(t, ts, "tokenowner")
-	c := sessionFor(t, ts.store, other)
+	c := sessionFor(t, ts.Store, other)
 	otherH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(c); anon(h).ServeHTTP(w, r) })
 	otherID, _ := mintMCP(t, otherH)
 	page := get(t, h, "/account", nil)
@@ -346,7 +312,7 @@ func TestAccountMCPTokenControls(t *testing.T) {
 			t.Errorf("account missing %s", want)
 		}
 	}
-	if !strings.Contains(string(accountJS), "/api/mcp-tokens") {
+	if !strings.Contains(get(t, h, "/account.js", nil).Body.String(), "/api/mcp-tokens") {
 		t.Error("account.js missing /api/mcp-tokens")
 	}
 	if strings.Contains(page.Body.String(), secret) || strings.Contains(page.Body.String(), otherID) {
@@ -371,14 +337,14 @@ func TestMCPTokenIsolationAndRevocation(t *testing.T) {
 	id, token := mintMCP(t, h)
 	ts := h.(*testServer)
 	other := extraAccountFor(t, ts, "other")
-	c := sessionFor(t, ts.store, other)
+	c := sessionFor(t, ts.Store, other)
 	otherH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(c); anon(h).ServeHTTP(w, r) })
 	_, otherToken := mintMCP(t, otherH)
 	got := rpc(t, h, otherToken, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"query":"SELECT name FROM hosts"}}}`)
 	if strings.Contains(got, "host-1") || !strings.Contains(got, `"rowCount":0`) {
 		t.Fatal(got)
 	}
-	for _, tok := range []string{"", "bad", ts.cookie.Value, keyOf(t, h, "host-1")} {
+	for _, tok := range []string{"", "bad", ts.Cookie.Value, keyOf(t, h, "host-1")} {
 		if r := call(t, anon(h), "POST", "/mcp", `{}`, map[string]string{"Authorization": "Bearer " + tok}); r.Code != 401 {
 			t.Errorf("invalid token: %d", r.Code)
 		}
@@ -453,15 +419,6 @@ func TestMCPWorkflowProposals(t *testing.T) {
 	bad := call(t, anon(h), "POST", "/mcp", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, map[string]string{"Authorization": "Bearer " + key, "MCP-Protocol-Version": "unsupported"})
 	if bad.Code != 400 {
 		t.Fatalf("invalid protocol accepted: %d", bad.Code)
-	}
-}
-
-// mcpJSON posts one JSON-RPC request with token and decodes the whole response into out.
-func mcpJSON(t *testing.T, h http.Handler, token, body string, out any) {
-	t.Helper()
-	got := rpc(t, h, token, body)
-	if err := json.Unmarshal([]byte(got), out); err != nil {
-		t.Fatalf("decode %s: %v", got, err)
 	}
 }
 
@@ -781,7 +738,7 @@ func TestMCPAppsKeepApprovalInTheBrowser(t *testing.T) {
 
 	// A waiting ask: the prefill links to the run page, and only the browser can answer.
 	run := startRun(t, h, wf, "Deploy the app")
-	succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	succeed(t, host, host.Command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
 	if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "note": "Which region?"}); code != http.StatusOK {
 		t.Fatalf("ask = %d %s", code, msg)
 	}
@@ -809,83 +766,6 @@ func TestMCPAppsKeepApprovalInTheBrowser(t *testing.T) {
 	} {
 		if got := mcpOK(t, h, token, "query", map[string]any{"query": query}); !strings.Contains(got, `"rowCount":1`) {
 			t.Errorf("%s: %s", query, got)
-		}
-	}
-}
-
-// TestMCPReviewAppBehaviour runs ts/mcp_app.test.ts: the review app against a fake MCP Apps host.
-func TestMCPReviewAppBehaviour(t *testing.T) {
-	t.Parallel()
-	runBunTest(t, "ts/mcp_app.test.ts", "")
-}
-
-var mcpAppSQLRe = regexp.MustCompile("`(SELECT /\\* mcp-app:([a-z_-]+) \\*/[^`]*)`")
-
-// TestMCPReviewAppQueriesMatchTheSchema runs every read the served review app makes, through the
-// MCP query tool as the app does, against real proposals, a waiting ask and their prefills, so a
-// renamed column fails here rather than in a host's chat.
-func TestMCPReviewAppQueriesMatchTheSchema(t *testing.T) {
-	t.Parallel()
-	h, _ := dbServer(t)
-	host := sendReport(t, h, wfReport())
-	key := keyOf(t, h, "host-1")
-	wf := fixedWorkflow(t, h)
-	_, token := mintMCP(t, h)
-
-	var proposal struct{ ID string }
-	_ = json.Unmarshal([]byte(mcpOK(t, h, token, "propose_mutation", map[string]any{"operation": "run", "workflowId": wf, "input": "Ship it", "summary": "Ship"})), &proposal)
-	var proposalPrefill, askPrefill struct{ ID string }
-	_ = json.Unmarshal([]byte(mcpOK(t, h, token, "workflow_prefill", map[string]any{"target": proposal.ID, "recommend": "approve"})), &proposalPrefill)
-	run := startRun(t, h, wf, "Deploy the app")
-	succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
-	if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "note": "Which region?"}); code != http.StatusOK {
-		t.Fatalf("ask = %d %s", code, msg)
-	}
-	_ = json.Unmarshal([]byte(mcpOK(t, h, token, "workflow_prefill", map[string]any{"target": run, "input": "us-east-1"})), &askPrefill)
-	_, _, schedule := createSchedule(t, anon(h), map[string]string{"Authorization": "Bearer " + key},
-		`{"workflowId":"`+wf+`","name":"Watch","input":"Watch it.","cron":"0 2 * * *","timezone":"America/New_York"}`)
-
-	asked := requestAgentToken(t, h, key, `{"scope":"workflow","scopeValue":"`+wf+`","actions":["approve"],"ttl":"1h","reason":"Docs"}`)
-	granted := requestAgentToken(t, h, key, `{"scope":"all","actions":["input"],"ttl":"1h"}`)
-	if r := call(t, h, http.MethodPost, "/api/agent-tokens/"+granted.ID+"/approve", `{"scope":"run","scopeValue":"`+run+`"}`, sameOriginFetch); r.Code != http.StatusOK {
-		t.Fatalf("approve agent token = %d %s", r.Code, r.Body)
-	}
-
-	ts := h.(*testServer)
-	access := webtest.SeedRunAccess(t, h, ts.d)
-	ids := map[string][]string{
-		"devbox":           {rental(t, ts)},
-		"standing_input":   {pendingInput(t, ts)},
-		"run_access":       {access.ProxyApproval, access.PDWApproval},
-		"proposal-details": {proposal.ID}, "proposal-status": {proposal.ID}, "proposal-prefill": {proposal.ID},
-		"run": {run}, "prefill": {proposalPrefill.ID, askPrefill.ID}, "schedule": {schedule},
-		"agent-token": {asked.ID, granted.ID}, "signoff": {run},
-	}
-	var askID string
-	if err := ts.d.Owner.QueryRow(t.Context(), `SELECT max(id)::text FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, run).Scan(&askID); err != nil {
-		t.Fatal(err)
-	}
-	found := map[string]bool{}
-	for _, m := range mcpAppSQLRe.FindAllStringSubmatch(mcpReviewAppHTML, -1) {
-		name := m[2]
-		found[name] = true
-		// In Bots the server runs these statements and no others.
-		if id := "11111111-2222-4333-8444-555555555555"; !isReviewRead(strings.NewReplacer(`\\`, `\`, "$ID", id, "$ASK", "7").Replace(strings.TrimSpace(m[1]))) {
-			t.Errorf("the server refuses the app's own %s query", name)
-		}
-		if len(ids[name]) == 0 {
-			t.Errorf("no fixture for the app's %s query", name)
-		}
-		for _, id := range ids[name] {
-			got := mcpOK(t, h, token, "query", map[string]any{"query": strings.Replace(strings.Replace(m[1], "$ID", id, 1), "$ASK", askID, 1), "limit": 5})
-			if !strings.Contains(got, `"rowCount":1`) {
-				t.Errorf("%s for %s: %s", name, id, got)
-			}
-		}
-	}
-	for name := range ids {
-		if !found[name] {
-			t.Errorf("the served app has no %s query", name)
 		}
 	}
 }

@@ -4,124 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/signoff"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
-
-var signoffVersionAttrRe = regexp.MustCompile(`data-version="([0-9a-f-]{36}:[0-9]+)"`)
-
-type shownSignoff struct {
-	ID             string   `json:"id"`
-	Status         string   `json:"status"`
-	Kind           string   `json:"kind"`
-	StepTitle      string   `json:"stepTitle"`
-	NeedsDecision  bool     `json:"needsDecision"`
-	AskEventID     int64    `json:"askEventId"`
-	SecretsPending []string `json:"secretsPending"`
-	SignoffURL     string   `json:"signoffURL"`
-	EmbedURL       string   `json:"embedURL"`
-}
-
-func showSignoff(t *testing.T, h http.Handler, token, ref string) shownSignoff {
-	t.Helper()
-	got := mcpOK(t, h, token, "show_signoff", map[string]any{"id": ref})
-	var s shownSignoff
-	if err := json.Unmarshal([]byte(got), &s); err != nil {
-		t.Fatalf("show_signoff %s: %s %v", ref, got, err)
-	}
-	return s
-}
-
-// signoffPanel loads the signed panel at embedURL and returns its body and the version (the ask) it shows.
-func signoffPanel(t *testing.T, h http.Handler, embedURL string, cookies ...*http.Cookie) (string, string) {
-	t.Helper()
-	u, err := url.Parse(embedURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec := call(t, anon(h), "GET", u.RequestURI(), "", nil, cookies...)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET %s = %d %s", u.Path, rec.Code, rec.Body)
-	}
-	if len(rec.Result().Cookies()) != 0 {
-		t.Errorf("sign-off panel set cookies: %+v", rec.Result().Cookies())
-	}
-	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self'") {
-		t.Errorf("sign-off panel CSP = %q", csp)
-	}
-	body := rec.Body.String()
-	version := ""
-	if m := signoffVersionAttrRe.FindStringSubmatch(body); len(m) == 2 {
-		version = m[1]
-	}
-	return body, version
-}
-
-// decideSignoff posts the panel's form and returns the status and the redirect's query.
-func decideSignoff(t *testing.T, h http.Handler, run, action string, form url.Values, headers map[string]string, cookies ...*http.Cookie) (int, url.Values) {
-	t.Helper()
-	rec := call(t, anon(h), "POST", "/embed/form/signoffs/"+run+"/"+action, form.Encode(), headers, cookies...)
-	if rec.Code != http.StatusSeeOther {
-		return rec.Code, nil
-	}
-	loc, err := url.Parse(rec.Header().Get("Location"))
-	if err != nil || loc.Path != "/embed/signoffs/"+run {
-		t.Fatalf("decide %s redirect = %q", action, rec.Header().Get("Location"))
-	}
-	if len(rec.Result().Cookies()) != 0 {
-		t.Errorf("decide %s set cookies", action)
-	}
-	return rec.Code, loc.Query()
-}
-
-func signoffAttempts(t *testing.T, h http.Handler, run string) map[string]int {
-	t.Helper()
-	rows, err := h.(*testServer).d.Owner.Query(t.Context(), `SELECT action || ':' || outcome FROM signoff_inline_attempts WHERE run_id = $1 ORDER BY id`, run)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	out := map[string]int{}
-	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
-			t.Fatal(err)
-		}
-		out[s]++
-	}
-	return out
-}
-
-func runStatus(t *testing.T, h http.Handler, run string) string {
-	t.Helper()
-	var s string
-	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `SELECT status FROM workflow_runs WHERE id = $1`, run).Scan(&s); err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
-// v1SignoffWorkflow is a V1 workflow that builds, signs off (requireHumanSignoff as given) and lands.
-func v1SignoffWorkflow(t *testing.T, h http.Handler, repo string, required bool) string {
-	t.Helper()
-	return createWorkflow(t, h, workflow.Definition{
-		Host:    "host-1",
-		Trigger: workflow.TriggerManual,
-		Project: workflow.Project{Mode: workflow.ProjectFixed, Directory: repo},
-		Orchestrator: workflow.Orchestrator{
-			Provider: "claude", Model: "opus", Instructions: "Orchestrate.",
-		},
-		Steps: []workflow.Step{
-			{ID: "build", Kind: workflow.KindStep, Title: "Build", Instructions: "Build {{input}}."},
-			{ID: "signoff", Kind: workflow.KindSignoff, Title: "Zach's sign-off", Instructions: "Ask Zach to sign off.", RequireHumanSignoff: required},
-			{ID: "land", Kind: workflow.KindStep, Title: "Land", Instructions: "Land it."},
-		},
-	})
-}
 
 // TestMCPShowSignoffOrdinaryV1: a V1 run asks on a sign-off step without requireHumanSignoff (as the
 // Factory Task's sign-off does). show_signoff gives the chat a card whose signed panel shows the
@@ -310,11 +198,6 @@ func TestMCPShowSignoffOrdinaryV1(t *testing.T) {
 	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `SELECT count(DISTINCT ask_event_id) FROM signoff_inline_attempts WHERE run_id = $1 AND outcome IN ('approved', 'replied')`, run).Scan(&asks); err != nil || asks != 2 {
 		t.Errorf("decisions name %d asks (%v), want 2", asks, err)
 	}
-}
-
-func jsonNumber(n int64) string {
-	b, _ := json.Marshal(n)
-	return string(b)
 }
 
 // TestMCPShowSignoffRequiredV1: on a requireHumanSignoff step, an inline reply (with the password)
@@ -642,5 +525,41 @@ func TestMCPShowSignoffMarksAnApproveThatWaits(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestSignoffSecretsOnAParkedRun: a parked V2 sign-off asking for a secret wakes on approval,
+// in the panel and on its page alike.
+func TestSignoffSecretsOnAParkedRun(t *testing.T) {
+	t.Parallel()
+	for _, where := range []string{"panel", "run page"} {
+		t.Run(where, func(t *testing.T) {
+			t.Parallel()
+			g := newV2RigWith(t, nil, func(c *Config) { c.PublicURL, c.SecretBox = "https://intel.example.test", testSecretBox(t) })
+			run, work := g.startedRun(g.workflow("Ship schema", signoffDefinition(g.repo, "", true)), "Add a table")
+			g.commit(work, "internal/db/migrations/20261205T0600_add_table.sql", "CREATE TABLE t (id int);\n")
+			g.workMove(run, `{"move":"next","summary":"built it"}`)
+			g.deliver()
+			g.move(run, `{"move":"ask","note":"Sign off the table?","secrets":[{"name":"Deploy token"}]}`)
+			if status, _, _ := g.run(run); status != workflow.ParkedSignoff {
+				t.Fatalf("after its ask the run is %s", status)
+			}
+			id := secretIDs(t, g.d, run)[0]
+			if where == "panel" {
+				_, token := mintMCP(t, g.h)
+				s := showSignoff(t, g.h, token, run)
+				_, version := signoffPanel(t, g.h, s.EmbedURL)
+				f := url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {version}, "password": {testPassword}, "secret:" + id: {slotToken}}
+				if code, q := decideSignoff(t, g.h, run, "approve", f, opaqueForm); code != http.StatusSeeOther || q.Get("decided") != "approve" {
+					t.Fatalf("approve = %d %v", code, q)
+				}
+			} else if rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+run+"/secrets", `{"secrets":[{"id":"`+id+`","value":"`+slotToken+`"}],"approve":true}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+				t.Fatalf("store and approve = %d %s", rec.Code, rec.Body)
+			}
+			if ev := signoffEvents(t, g.h, run); ev != "ask,reply,signoff_approved" {
+				t.Errorf("events = %s", ev)
+			}
+			assertNoLeak(t, g.d, run, nil, slotToken)
+		})
 	}
 }

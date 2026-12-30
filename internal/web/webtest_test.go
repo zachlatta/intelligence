@@ -60,16 +60,43 @@ var (
 	demoText        = webtest.DemoText
 	demoTool        = webtest.DemoTool
 	seedRunPageDemo = webtest.SeedRunPageDemo
+
+	mintMCP           = webtest.MintMCP
+	rpc               = webtest.MCPRPC
+	mcpCall           = webtest.MCPCall
+	mcpOK             = webtest.MCPOK
+	mcpRefused        = webtest.MCPRefused
+	mcpJSON           = webtest.MCPJSON
+	mcpRaw            = webtest.MCPRaw
+	otherAccountToken = webtest.OtherAccountMCPToken
+	signoffWorkflow   = webtest.SignoffWorkflow
+	extractEmbedToken = webtest.ExtractEmbedToken
+	embedJSON         = webtest.EmbedJSON
+	opaqueForm        = webtest.OpaqueForm
+	showAgentToken    = webtest.ShowAgentToken
+	agentTokenPanel   = webtest.AgentTokenPanel
+	decideInline      = webtest.DecideInline
+	showSignoff       = webtest.ShowSignoff
+	signoffPanel      = webtest.SignoffPanel
+	decideSignoff     = webtest.DecideSignoff
+	signoffAttempts   = webtest.SignoffAttempts
+	runStatus         = webtest.RunStatus
+	v1SignoffWorkflow = webtest.V1SignoffWorkflow
+	jsonNumber        = webtest.JSONNumber
 )
 
 const (
 	streamWait   = webtest.StreamWait
 	testPassword = webtest.Password
+	slotToken    = webtest.SlotToken
+	slotPEM      = webtest.SlotPEM
 )
 
 type (
 	fakeSecretRequests = webtest.FakeSecretRequests
 	runPageDemo        = webtest.RunPageDemo
+	shownSignoff       = webtest.ShownSignoff
+	shownAgentToken    = webtest.ShownAgentToken
 )
 
 func needsValue[T any](t *testing.T, d dbtest.DB, sql string, args ...any) T {

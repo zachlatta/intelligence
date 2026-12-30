@@ -9,11 +9,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-func qlimit(query string, limit int) string {
-	b, _ := json.Marshal(map[string]any{"query": query, "limit": limit})
-	return string(b)
-}
-
 func TestMCPOnlySQLReadSurface(t *testing.T) {
 	t.Parallel()
 	want := map[string]bool{"readme": true, "schema_overview": true, "describe_table": true, "query": true,

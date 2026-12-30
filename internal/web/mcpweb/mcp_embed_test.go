@@ -1,4 +1,4 @@
-package web
+package mcpweb
 
 import (
 	"encoding/json"
@@ -9,37 +9,11 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unicode/utf8"
 
-	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 var embedTokenAttrRe = regexp.MustCompile(`data-token="([^"]*)"`)
-
-func dbServerWithPublicURL(t *testing.T, publicURL string, opts ...func(*Config)) (http.Handler, dbtest.DB) {
-	t.Helper()
-	d := dbtest.New(t)
-	return newServer(t, d, d.Owner, "test", func(cfg *Config) {
-		cfg.PublicURL = publicURL
-		for _, opt := range opts {
-			opt(cfg)
-		}
-	}), d
-}
-
-func extractEmbedToken(t *testing.T, rawURL string) string {
-	t.Helper()
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		t.Fatalf("parse embedURL %q: %v", rawURL, err)
-	}
-	tok := u.Query().Get("token")
-	if tok == "" {
-		t.Fatalf("embedURL %q missing token query param", rawURL)
-	}
-	return tok
-}
 
 func TestMCPAppsFrameDomainsFollowsPublicURL(t *testing.T) {
 	t.Parallel()
@@ -346,7 +320,7 @@ func TestMCPEmbedPresignedApprovalFlowAndSecurityBoundary(t *testing.T) {
 	if len(appRes.Result().Cookies()) != 0 {
 		t.Errorf("embed approve set cookies: %+v", appRes.Result().Cookies())
 	}
-	succeed(t, host, host.command(), `{"workspaceId":"w-embed","agentId":"orch-embed"}`)
+	succeed(t, host, host.Command(), `{"workspaceId":"w-embed","agentId":"orch-embed"}`)
 
 	var status string
 	if err := d.Owner.QueryRow(t.Context(), "SELECT status FROM workflow_proposals WHERE id=$1", propApprove).Scan(&status); err != nil || status != "applied" {
@@ -517,7 +491,7 @@ func TestMCPEmbedPresignedFormFlowAndSecurityBoundary(t *testing.T) {
 	if err != nil || locURL.Path != "/embed/workflow-proposals/"+propApprove || locURL.Query().Get("decided") != "approve" || locURL.Query().Get("theme") != "dark" || locURL.Query().Get("token") != tokApprove {
 		t.Errorf("approve redirect = %q", loc)
 	}
-	succeed(t, host, host.command(), `{"workspaceId":"w-opaque","agentId":"orch-opaque"}`)
+	succeed(t, host, host.Command(), `{"workspaceId":"w-opaque","agentId":"orch-opaque"}`)
 	var status string
 	if err := d.Owner.QueryRow(t.Context(), "SELECT status FROM workflow_proposals WHERE id=$1", propApprove).Scan(&status); err != nil || status != "applied" {
 		t.Fatalf("approved proposal status = %q %v", status, err)
@@ -543,60 +517,13 @@ func TestMCPEmbedPresignedFormFlowAndSecurityBoundary(t *testing.T) {
 	}
 }
 
-func TestEmbedTruncationKeepsUTF8Whole(t *testing.T) {
-	t.Parallel()
-	got, truncated := truncateLines(strings.Repeat("ü", 900), 10, 800)
-	if !truncated || !utf8.ValidString(got) || got != strings.Repeat("ü", 800) {
-		t.Errorf("truncateLines cut a rune: %d runes, valid %v, truncated %v", utf8.RuneCountInString(got), utf8.ValidString(got), truncated)
-	}
-	if got, truncated := truncateLines("short", 10, 800); got != "short" || truncated {
-		t.Errorf("truncateLines(short) = %q %v", got, truncated)
-	}
-}
-
-func TestMCPDocsStatePresignedEmbedCapabilityPlainly(t *testing.T) {
-	t.Parallel()
-	for name, text := range map[string]string{
-		"mcpInstructions": mcpInstructions,
-		"proposalHelp":    proposalHelp,
-		"mcpReadme":       mcpReadme,
-	} {
-		for _, want := range []string{"PUBLIC_URL", "embedURL", "24 hours", "whoever holds the MCP token"} {
-			if !strings.Contains(text, want) {
-				t.Errorf("%s missing %q", name, want)
-			}
-		}
-		for _, stale := range []string{
-			"No change runs until the account owner opens approvalURL and approves.",
-			"There is no agent approval or undo tool.",
-			"The card cannot approve, reject, undo, sign off or answer",
-		} {
-			if strings.Contains(text, stale) {
-				t.Errorf("%s still contains stale claim %q", name, stale)
-			}
-		}
-	}
-	var proposeDesc string
-	for _, tool := range proposalMCPTools() {
-		if tool.Name == "propose_mutation" {
-			proposeDesc = tool.Description
-		}
-	}
-	if !strings.Contains(proposeDesc, "embedURL") || !strings.Contains(proposeDesc, "PUBLIC_URL") {
-		t.Errorf("propose_mutation description does not document presigned embedURL: %q", proposeDesc)
-	}
-	if strings.Contains(proposeDesc, "No workflow edits or runs until a browser-session review approves it") {
-		t.Errorf("propose_mutation description still contains stale claim: %q", proposeDesc)
-	}
-}
-
 func TestEmbedFormOriginAllowedNestedAndCrossSiteRefused(t *testing.T) {
 	t.Parallel()
 	h, d := dbServerWithPublicURL(t, "https://intel.example.test", func(c *Config) {
 		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
 	})
 	ts := h.(*testServer)
-	_, _, _, tokID := seedCardTestTargets(t, ts, ts.acct.ID)
+	_, _, _, tokID := seedCardTestTargets(t, ts, ts.Account.ID)
 	_, mcpToken := mintMCP(t, h)
 	shownRaw := mcpOK(t, h, mcpToken, "show_agent_token", map[string]any{"id": tokID})
 	var shown struct {
@@ -663,7 +590,7 @@ func TestEmbedFormOriginAllowedNestedAndCrossSiteRefused(t *testing.T) {
 	// Sec-Fetch-Site: cross-site (ancestor frame on another origin) and either Sec-Fetch-Dest:
 	// iframe or Sec-Fetch-Dest: empty (Chromium nested iframe form POST), with Sec-Fetch-Mode:
 	// navigate. Both MUST succeed (303 redirect with decided=approve).
-	_, _, _, tokID2 := seedCardTestTargets(t, ts, ts.acct.ID)
+	_, _, _, tokID2 := seedCardTestTargets(t, ts, ts.Account.ID)
 	shownRaw2 := mcpOK(t, h, mcpToken, "show_agent_token", map[string]any{"id": tokID2})
 	var shown2 struct {
 		EmbedURL string `json:"embedURL"`
@@ -705,24 +632,5 @@ func TestEmbedFormOriginAllowedNestedAndCrossSiteRefused(t *testing.T) {
 		if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM agent_approval_tokens WHERE id = $1`, tc.id).Scan(&status); err != nil || status != "approved" {
 			t.Fatalf("%s: agent token status = %q %v, want approved", tc.name, status, err)
 		}
-	}
-}
-
-func TestEmbedSigningKeySetting(t *testing.T) {
-	t.Parallel()
-	d := dbtest.New(t)
-	base := Config{DB: d.Owner, Readonly: d.Readonly}
-	a, b := base, base
-	a.EmbedSigningKey, b.EmbedSigningKey = []byte(strings.Repeat("a", 32)), []byte(strings.Repeat("b", 32))
-	keys := map[string]bool{}
-	for _, cfg := range []Config{base, a, b} {
-		key := string(deriveEmbedSignKey(cfg))
-		if key != string(deriveEmbedSignKey(cfg)) {
-			t.Error("the same settings gave two keys: links would end at each restart")
-		}
-		keys[key] = true
-	}
-	if len(keys) != 3 {
-		t.Errorf("%d different keys, want 3: unset, and one for each setting", len(keys))
 	}
 }

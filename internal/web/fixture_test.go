@@ -105,6 +105,17 @@ func extraAccountFor(t *testing.T, h http.Handler, username string) accounts.Acc
 	return extraAccount(t, h.(*testServer).d, username)
 }
 
+func dbServerWithPublicURL(t *testing.T, publicURL string, opts ...func(*Config)) (http.Handler, dbtest.DB) {
+	t.Helper()
+	d := dbtest.New(t)
+	return newServer(t, d, d.Owner, "test", func(cfg *Config) {
+		cfg.PublicURL = publicURL
+		for _, opt := range opts {
+			opt(cfg)
+		}
+	}), d
+}
+
 func TestFixtureForReusesPasswordHash(t *testing.T) {
 	t.Parallel()
 	d1, d2 := dbtest.New(t), dbtest.New(t)

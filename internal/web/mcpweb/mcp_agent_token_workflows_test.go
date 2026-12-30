@@ -1,4 +1,4 @@
-package web
+package mcpweb
 
 import (
 	"net/http"
@@ -13,7 +13,7 @@ import (
 // agentTokenGrantRow is what was granted, as the table holds it.
 func agentTokenGrantRow(t *testing.T, h http.Handler, id string) (status, scope, actions, workflows, repos string) {
 	t.Helper()
-	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `SELECT status, coalesce(scope, ''), array_to_string(coalesce(actions, '{}'), ','),
+	if err := h.(*testServer).DB.Owner.QueryRow(t.Context(), `SELECT status, coalesce(scope, ''), array_to_string(coalesce(actions, '{}'), ','),
 		array_to_string(ARRAY(SELECT x::text FROM unnest(workflow_ids) x ORDER BY 1), ','), array_to_string(launch_repos, ',')
 		FROM agent_approval_tokens WHERE id = $1`, id).Scan(&status, &scope, &actions, &workflows, &repos); err != nil {
 		t.Fatal(err)

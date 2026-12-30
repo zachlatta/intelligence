@@ -1,4 +1,4 @@
-package web
+package mcpweb
 
 import (
 	"encoding/json"
@@ -10,77 +10,13 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// mcpCall calls one MCP tool and returns whether it failed (a tool error or a JSON-RPC error)
-// and the text the client reads.
-func mcpCall(t *testing.T, h http.Handler, token, name string, args any) (bool, string) {
-	t.Helper()
-	raw, err := json.Marshal(args)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := rpc(t, h, token, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+name+`","arguments":`+string(raw)+`}}`)
-	var out struct {
-		Result *struct {
-			IsError bool `json:"isError"`
-			Content []struct{ Text string }
-		}
-		Error *struct{ Message string }
-	}
-	if err := json.Unmarshal([]byte(got), &out); err != nil {
-		t.Fatalf("%s: %v %s", name, err, got)
-	}
-	if out.Error != nil {
-		return true, out.Error.Message
-	}
-	if out.Result == nil || len(out.Result.Content) == 0 {
-		t.Fatalf("%s: no result: %s", name, got)
-	}
-	return out.Result.IsError, out.Result.Content[0].Text
-}
-
-func mcpOK(t *testing.T, h http.Handler, token, name string, args any) string {
-	t.Helper()
-	failed, text := mcpCall(t, h, token, name, args)
-	if failed {
-		t.Fatalf("%s %v: %s", name, args, text)
-	}
-	return text
-}
-
-func mcpRefused(t *testing.T, h http.Handler, token, name string, args any, want string) {
-	t.Helper()
-	failed, text := mcpCall(t, h, token, name, args)
-	if !failed || !strings.Contains(text, want) {
-		t.Fatalf("%s %v = %v %q, want a refusal containing %q", name, args, failed, text, want)
-	}
-}
-
-func otherAccountToken(t *testing.T, h http.Handler, username string) string {
-	t.Helper()
-	ts := h.(*testServer)
-	c := sessionFor(t, ts.store, extraAccountFor(t, ts, username))
-	_, token := mintMCP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(c); anon(h).ServeHTTP(w, r) }))
-	return token
-}
-
-func signoffWorkflow(t *testing.T, h http.Handler) string {
-	t.Helper()
-	d := workflow.Starting
-	d.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
-	d.Steps = []workflow.Step{
-		{ID: "build", Kind: workflow.KindStep, Title: "Build", Instructions: "Do the work"},
-		{ID: "signoff", Kind: workflow.KindSignoff, Title: "Human sign-off", Instructions: "Ask for sign-off", RequireHumanSignoff: true},
-	}
-	return createWorkflow(t, h, d)
-}
-
 func TestMCPWorkflowInputSteersARunAsTheToken(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	host := sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 	run := startRun(t, h, fixedWorkflow(t, h), "Improve the help page")
-	succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	succeed(t, host, host.Command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
 	tokenID, token := mintMCP(t, h)
 	prefix := run[:8]
 
@@ -105,7 +41,7 @@ func TestMCPWorkflowInputSteersARunAsTheToken(t *testing.T) {
 	if out := mcpOK(t, h, token, "workflow_input", map[string]any{"runId": prefix, "text": first}); !strings.Contains(out, run) {
 		t.Fatalf("input result = %s", out)
 	}
-	cmd := host.command()
+	cmd := host.Command()
 	var args hostclient.AgentArgs
 	if err := json.Unmarshal(cmd.Args, &args); err != nil {
 		t.Fatal(err)
@@ -133,7 +69,7 @@ func TestMCPWorkflowInputSteersARunAsTheToken(t *testing.T) {
 	// A per-run limit stops a runaway client; it names the limit.
 	for i := 1; i < workflow.MaxMCPInputsPerRun; i++ {
 		mcpOK(t, h, token, "workflow_input", map[string]any{"runId": run, "text": "More guidance"})
-		succeed(t, host, host.command(), `{}`)
+		succeed(t, host, host.Command(), `{}`)
 	}
 	mcpRefused(t, h, token, "workflow_input", map[string]any{"runId": run, "text": "One too many"}, "rate limit")
 	var n int
@@ -147,7 +83,7 @@ func TestMCPWorkflowInputSteersARunAsTheToken(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/input", `{"text":"Human note"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
 		t.Fatalf("human input = %d %s", rec.Code, rec.Body)
 	}
-	succeed(t, host, host.command(), `{}`)
+	succeed(t, host, host.Command(), `{}`)
 
 	// A waiting ask is the human's: input never answers it.
 	if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "note": "Proceed?"}); code != http.StatusOK {
@@ -168,7 +104,7 @@ func TestMCPWorkflowInputIsRefusedDuringHumanSignoff(t *testing.T) {
 	h, d := dbServer(t)
 	host := sendReport(t, h, wfReport())
 	run := startRun(t, h, signoffWorkflow(t, h), "Ship the change")
-	succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	succeed(t, host, host.Command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET step=1 WHERE id=$1`, run); err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +218,7 @@ func TestMCPWorkflowPrefillOnAPendingRunProposal(t *testing.T) {
 		t.Fatal(err)
 	}
 	ts := h.(*testServer)
-	asBob := sessionFor(t, ts.store, extraAccountFor(t, ts, "carol"))
+	asBob := sessionFor(t, ts.Store, extraAccountFor(t, ts, "carol"))
 	dismiss := "/api/workflow-prefills/" + prefillID + "/dismiss"
 	if rec := call(t, h, http.MethodPost, dismiss, `{}`, sameOriginFetch, asBob); rec.Code != http.StatusNotFound {
 		t.Fatalf("another account dismissed: %d", rec.Code)
@@ -332,7 +268,7 @@ func TestMCPWorkflowPrefillDraftsAWaitingAskReply(t *testing.T) {
 	host := sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 	run := startRun(t, h, fixedWorkflow(t, h), "Deploy the app")
-	succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	succeed(t, host, host.Command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
 	tokenID, token := mintMCP(t, h)
 
 	mcpRefused(t, h, token, "workflow_prefill", map[string]any{"target": run, "input": "us-east-1"}, "waiting")
@@ -370,10 +306,4 @@ func TestMCPWorkflowPrefillDraftsAWaitingAskReply(t *testing.T) {
 	if strings.Contains(get(t, h, "/workflow-runs/"+run, nil).Body.String(), `id="ask-prefill"`) {
 		t.Fatal("answered ask still shows its prefill")
 	}
-}
-
-func TestRunAndProposalPrefillScripts(t *testing.T) {
-	t.Parallel()
-	runBunTest(t, "ts/workflows_run.test.ts", "prefill")
-	runBunTest(t, "ts/proposals.test.ts", "prefill")
 }

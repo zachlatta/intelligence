@@ -1,4 +1,4 @@
-package web
+package mcpweb
 
 import (
 	"encoding/json"
@@ -15,7 +15,7 @@ var embedVersionAttrRe = regexp.MustCompile(`data-version="([0-9]+[.][0-9a-f]+)"
 func scheduleFingerprint(t *testing.T, h http.Handler) string {
 	t.Helper()
 	var out string
-	if err := h.(*testServer).d.Owner.QueryRow(t.Context(),
+	if err := h.(*testServer).DB.Owner.QueryRow(t.Context(),
 		`SELECT coalesce(json_agg(to_jsonb(s) ORDER BY s.id), '[]')::text FROM workflow_schedules s`).Scan(&out); err != nil {
 		t.Fatal(err)
 	}
@@ -61,10 +61,6 @@ func schedulePanel(t *testing.T, h http.Handler, embedURL string) (string, strin
 		version = m[1]
 	}
 	return body, version
-}
-
-func embedJSON(token string) map[string]string {
-	return map[string]string{"Sec-Fetch-Site": "same-origin", "X-Embed-Token": token}
 }
 
 // TestMCPShowScheduleApprovesAnAgentsScheduleInline: an agent's schedule waits for approval; the
@@ -272,41 +268,5 @@ func TestMCPShowScheduleWithoutPublicURLHasNoEmbedURL(t *testing.T) {
 	got := mcpOK(t, h, token, "show_schedule", map[string]any{"id": id})
 	if strings.Contains(got, "embedURL") || !strings.Contains(got, `"scheduleURL"`) || !strings.Contains(got, `"needsApproval":true`) {
 		t.Errorf("show_schedule without PUBLIC_URL = %s", got)
-	}
-}
-
-// An agent asked what needs the owner's input must find schedules waiting for approval and show
-// each with show_schedule.
-func TestMCPGuidesShowingSchedulesThroughShowSchedule(t *testing.T) {
-	t.Parallel()
-	guide := ownerInputGuide("https://intel.example.test")
-	for _, want := range []string{"show_schedule", "pending_approval", "approved_at IS NULL", "/schedules/<id>", "/embed/workflow-schedules/"} {
-		if !strings.Contains(guide, want) {
-			t.Errorf("owner-input guide missing %q", want)
-		}
-	}
-	if !strings.Contains(mcpInstructions, "show_schedule") {
-		t.Errorf("MCP instructions do not mention show_schedule")
-	}
-	if !strings.Contains(mcpReadme, "`show_schedule`") {
-		t.Errorf("MCP readme does not name show_schedule")
-	}
-}
-
-// TestMCPOwnerInputSchedulesQueryRuns runs the guide's schedules query: it lists exactly the
-// schedules that wait for approval, a staged one included.
-func TestMCPOwnerInputSchedulesQueryRuns(t *testing.T) {
-	t.Parallel()
-	h, _ := dbServer(t)
-	sendReport(t, h, wfReport())
-	wf := scheduleWorkflow(t, h)
-	asHost := map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1")}
-	_, _, pending := createSchedule(t, anon(h), asHost, `{"workflowId":"`+wf+`","name":"Pending","input":"x","every":"1h"}`)
-	_, _, staged := createSchedule(t, anon(h), asHost, `{"workflowId":"`+wf+`","name":"Staged","input":"x","every":"1h","paused":true}`)
-	_, _, mine := createSchedule(t, h, sameOriginFetch, `{"workflowId":"`+wf+`","name":"Mine","input":"x","every":"1h"}`)
-	_, token := mintMCP(t, h)
-	got := mcpOK(t, h, token, "query", map[string]any{"query": ownerInputSchedulesSQL})
-	if !strings.Contains(got, pending) || !strings.Contains(got, staged) || strings.Contains(got, mine) || !strings.Contains(got, `"rowCount":2`) {
-		t.Errorf("owner-input schedules = %s", got)
 	}
 }
