@@ -266,7 +266,8 @@ func checkLandedBy(ctx context.Context, tx pgx.Tx, r run, by string, newest int6
 	err := tx.QueryRow(ctx, `SELECT r.repo, r.host, `+where+`, (SELECT max(l.at) FROM (
 			SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'landed'
 			UNION ALL SELECT q.finished_at FROM repo_land_requests q
-			WHERE q.run_id = r.id AND q.kind = 'land' AND q.status = 'landed' AND q.pushed IS DISTINCT FROM false) l
+			WHERE q.run_id = r.id AND q.kind = 'land' AND q.status = 'landed' AND q.pushed IS DISTINCT FROM false
+			  AND (q.handover IS NOT NULL OR r.runtime = 'container')) l -- a V1 run's own push counts by its report alone: one seen at its finish has that time
 			WHERE l.at >= greatest(me.created_at, to_timestamp($4::bigint + 1))) -- Git keeps whole seconds: one in the same second may be the later
 		FROM workflow_runs r, workflow_runs me WHERE r.id = $1 AND r.account_id = $2 AND me.id = $3`, by, r.Account, r.ID, newest).
 		Scan(&theirs.repo, &theirs.host, &theirs.origin, &landed)

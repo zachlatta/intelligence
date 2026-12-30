@@ -158,8 +158,8 @@ func (o releaseOutcome) words(with string) (what, text string) {
 		return "Left out of the release", left + "Nothing shows that the change is at fault. Run " + again + " again: it lands the ordinary way."
 	case strings.HasPrefix(detail, runner.PlanOnMain):
 		if o.ToldRange != "" {
-			return "Already on the base branch", left + "This run was told to push it before, so report that push: intelligence workflow landed --run " + o.RunID +
-				" --range " + o.ToldRange + ". Then carry on with the step."
+			return "Already on the base branch", left + "This run was told to push it before. Only if that push went through, report it: intelligence workflow landed --run " + o.RunID +
+				" --range " + o.ToldRange + ". If it was refused, report nothing: another landing brought the change. Then carry on with the step."
 		}
 		return "Already on the base branch", left + "Another landing brought it, as this run was not told to push it. Check that the base branch has what this run should deliver, " +
 			"name the run that landed it if it is another one (intelligence workflow landed --run " + o.RunID + " --by <run id>), and carry on with the step."

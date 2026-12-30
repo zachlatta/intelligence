@@ -93,7 +93,7 @@ func TestLandingRecordedWithoutAReport(t *testing.T) {
 	own := strings.Repeat("5", 40)
 	untold := g.signedV1()
 	g.finishes(untold, []string{own}, nil)
-	g.wantRows(untold, "landed/direct/"+own+"/"+landUntold)
+	g.wantRows(untold, "landed/direct/"+own+"/On the base branch as the run finished; nothing says who pushed it.")
 
 	// A run that ended with its push unknown stays on record as that.
 	failed := g.signedV1()
@@ -132,7 +132,7 @@ func TestLandingReportedAfterTheQueueFoundIt(t *testing.T) {
 			}
 			g.finish(g.one("SELECT train_id::text FROM repo_land_requests WHERE run_id=$1 AND handover IS NOT NULL", id), runner.ContainerTrainResult{Outcome: runner.TrainOutcomeNotRun,
 				Items: []runner.ContainerTrainItemResult{{RunID: id, Status: runner.PlanOnMain, Why: "main has all of it"}}})
-			g.told(id, "intelligence workflow landed --run "+id+" --range "+g.base+".."+g.heads[id])
+			g.told(id, "Only if that push went through, report it: intelligence workflow landed --run "+id+" --range "+g.base+".."+g.heads[id])
 			// The fence is as it was for any other range.
 			for _, r := range [][2]string{{g.base, strings.Repeat("6", 40)}, {strings.Repeat("6", 40), g.heads[id]}, {c.Base, c.Head}} {
 				if _, err := g.report(id, r[0], r[1]); err == nil {
@@ -227,5 +227,73 @@ func TestLandingHasOneRow(t *testing.T) {
 	}
 	if got := g.one("SELECT count(*) FILTER (WHERE pushed)||' '||count(*) FILTER (WHERE NOT pushed) FROM repo_land_requests WHERE landed_sha=$1 AND status='landed'", same); got != "1 1" {
 		t.Fatalf("pushed and not: %s", got)
+	}
+}
+
+// A report without a reservation is taken for what the queue found on the branch, and not for what it refused.
+func TestLandingReportedAfterAnotherRefusal(t *testing.T) {
+	t.Parallel()
+	g := newLineRig(t)
+	id := g.signedV1()
+	g.exec("UPDATE repo_queue_settings SET stopped=true,stopped_at=now(),stopped_reason='a look first'")
+	g.goes(id)
+	g.exec("UPDATE repo_queue_settings SET stopped=false,stopped_at=NULL,stopped_reason=''")
+	c := runner.LandCheck{Head: strings.Repeat("e", 40), Approved: g.heads[id], Base: strings.Repeat("b", 40), From: g.base, Moved: true, Branch: "main", Tested: true}
+	if msg, err := g.e.MoveRun(WithCallerAgentID(t.Context(), "orch-1"), "worker-a", id, Move{Move: "land", Check: &c}); err != nil || !strings.Contains(msg, "Queued") {
+		t.Fatalf("%q %v", msg, err)
+	}
+	g.finish(g.one("SELECT train_id::text FROM repo_land_requests WHERE run_id=$1 AND handover IS NOT NULL", id), runner.ContainerTrainResult{Outcome: runner.TrainOutcomeNotRun,
+		Items: []runner.ContainerTrainItemResult{{RunID: id, Status: runner.PlanChanged, Why: "the patch differs in f.go"}}})
+	if msg, err := g.report(id, g.base, g.heads[id]); err == nil || !strings.Contains(err.Error(), "No matching worktree push reservation") {
+		t.Fatalf("%q %v", msg, err)
+	}
+}
+
+// A landing seen only as its run finished may be far older than that, so it does not account for what another run
+// committed meanwhile. One that was reported does, and one that the queue made.
+func TestLandingSeenAtTheFinishDatesNothing(t *testing.T) {
+	t.Parallel()
+	g := newLineRig(t)
+	ctx := WithCallerAgentID(t.Context(), "orch-1")
+	// by has run id, with a commit of its own made at the time committed, name carrier for it, and finish.
+	by := func(id, carrier string, committed time.Time) (named, finished error) {
+		own := strings.Repeat("4", 40)
+		f := &FinishReport{Unlanded: runner.Unlanded{BaseRef: "origin/main", Head: own, Count: 1, Commits: []string{own}, Newest: committed.Unix(), Pushed: []string{}}}
+		_, named = g.e.MoveRun(ctx, "worker-a", id, Move{Move: "landed", By: carrier, Finish: f})
+		if _, err := g.e.RecordLiveCheck(ctx, "worker-a", id, LiveCheck{Done: "seen", Finish: f}); err != nil {
+			t.Fatal(err)
+		}
+		_, finished = g.e.MoveRun(ctx, "worker-a", id, Move{Move: "next", Finish: f})
+		return named, finished
+	}
+
+	unreported := g.signedV1()
+	g.around(unreported)
+	g.goes(unreported) // and pushes
+	later := g.signedV1()
+	g.wait(5 * time.Minute)
+	committed := g.now
+	g.wait(5 * time.Minute)
+	g.finishes(unreported, []string{g.heads[unreported]}, nil)
+	g.wait(time.Minute)
+	named, finished := by(later, unreported, committed)
+	if named == nil || !strings.Contains(named.Error(), "no landing recorded since this run's last commit") {
+		t.Errorf("the push is older than the commit it is named for: %v", named)
+	}
+	if finished == nil || !strings.Contains(finished.Error(), "not on origin/main") {
+		t.Errorf("finished with a commit that never landed: %v", finished)
+	}
+
+	for name, land := range map[string]func(string){
+		"reported": func(id string) { g.around(id); g.goes(id); g.landedV1(id) },
+		"queue":    func(id string) { g.queues(id); g.push(g.train(id), id) },
+	} {
+		id, carried := g.signedV1(), g.signedV1()
+		committed := g.now
+		g.wait(time.Minute)
+		land(id)
+		if named, finished := by(carried, id, committed); named != nil || finished != nil {
+			t.Errorf("%s: %v, %v", name, named, finished)
+		}
 	}
 }

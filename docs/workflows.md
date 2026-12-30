@@ -3739,12 +3739,12 @@ was at its land step before goes the same way.
 - **One landing, one row** (`internal/workflow/land_record.go`). The row of a V1 run's own push is written
   as the run is told to push, with that moment's reason: `uncertain`, as nobody follows the push. It becomes
   `landed` when the push is seen, whichever comes first: the run's report (`landed`), or Git's word on the
-  run's commits as it finishes. A push nobody told it to make gets its row then. `pushed` is false when another
+  run's commits as it finishes. A commit of its own that is there with no landing on record gets its row then. `pushed` is false when another
   run had put that very commit there, and NULL when nobody can say who did. A push that the branch does not
-  have at the finish is `canceled`. One of a run that failed or was canceled without a report stays
-  `uncertain`. A run that reports what the queue landed is told so, and adds nothing.
+  have at the finish is `canceled`. A row can stay `uncertain` after its run ended: the run failed or was
+  canceled without a report, or it succeeded and its checkout no longer shows that commit. A run that reports what the queue landed is told so, and adds nothing.
 - **Already on the base branch.** When the queue finds that, the message names the range the run was told to push
-  before, for it to report, or says that another landing brought the change. A report of a range that the
+  before, for it to report if that push went through, or says that another landing brought the change. A report of a range that the
   run was not told to push is refused while the queue lands, as before.
 - **When the queue stops, or no computer can take a release** for 20 minutes, a change that waits goes
   back to its run, which is told to land again. A release that was sent is still followed to its end.

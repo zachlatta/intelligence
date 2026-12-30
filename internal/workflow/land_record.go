@@ -22,6 +22,7 @@ import (
 const (
 	landUntold     = "It pushed without asking to land."
 	landToldBefore = "It was told to push before reasons were kept."
+	landUnknown    = "On the base branch as the run finished; nothing says who pushed it."
 )
 
 // onBranch says that the land request q has a landing: a release that failed after it landed is on the branch too.
@@ -185,7 +186,7 @@ func (e *Engine) settleFinish(ctx context.Context, tx pgx.Tx, r run, f FinishRep
 	at := slices.IndexFunc(there, known)
 	ownPush := slices.ContainsFunc(all, func(o ownLanding) bool { return o.Landed && !o.Queue })
 	if len(there) > 0 && !carried && (at > 0 || at < 0 && !ownPush) {
-		if err := e.settlePush(ctx, tx, r, LandReport{Landed: there[0]}, nil, seenAtFinish, landUntold); err != nil {
+		if err := e.settlePush(ctx, tx, r, LandReport{Landed: there[0]}, nil, seenAtFinish, landUnknown); err != nil {
 			return err
 		}
 		all = append(all, ownLanding{Landed: true, Head: there[0]})
