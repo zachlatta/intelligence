@@ -30,7 +30,7 @@ var webTests = []string{
 	"TestBrowserNetworkChanged", "TestBulkReplyBrowser", "TestCaptureAdmissionOverridesDemo",
 	"TestCaptureLowDiskQueueDemo", "TestCredentialsPageBrowser", "TestMCPAgentTokenBrowser",
 	"TestMCPAppBrowser", "TestMCPCreationCardsBrowser", "TestMCPEmbedApprovalBrowser", "TestMCPScheduleApprovalBrowser",
-	"TestMCPSignoffBrowser", "TestStrictPagesBrowser", "TestV2SignoffBrowser",
+	"TestMCPSignoffBrowser", "TestOwnerReviewBrowser", "TestStrictPagesBrowser", "TestV2SignoffBrowser",
 	"TestWaitingQueueDemoScreenshot", "TestWhatsNewShot", "TestWorkflowPrefillBrowser",
 }
 

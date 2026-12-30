@@ -1,0 +1,54 @@
+{{template "embedhead" .}}
+<body>
+<div id="embed" class="panel{{if .Compact}} compact{{end}}"{{if .Bots}} data-bots{{end}}
+ data-kind="request" data-version="{{.Version}}" data-state="ready"{{if ne .Status "pending"}} data-decided="{{.Status}}"{{end}}>
+{{if .NeedsProof}}{{template "needs-proof" .}}
+{{else}}
+{{template "framed-elsewhere" .}}
+<section class="substance">
+{{with .Rental}}
+  <div class="substance-head"><strong class="substance-wf">{{.Provider}} · {{.Spec.ProductID}} · {{.Spec.Location}}</strong>
+    <span class="substance-meta">${{.HourlyUSD}} per hour</span></div>
+  <dl class="facts">
+    <dt>Machine</dt><dd>{{.Spec.CPUs}} CPUs · {{.Spec.RAMGiB}} GiB RAM · {{.Spec.DiskGB}} GB disk</dd>
+    <dt>Work</dt><dd>{{.Runtime}} {{.Pool}}{{range .Repos}} · {{.Repo}} {{.Directory}}{{end}}{{range .QueuedRunIDs}} · Run {{.}}{{end}}</dd>
+    <dt>Reason</dt><dd>{{.TriggerReason}}</dd>
+  </dl>
+{{end}}
+{{if .Expires}}<p class="muted">Expires <time datetime="{{.Expires}}">{{.Expires}}</time></p>{{end}}
+</section>
+{{if ne .Status "pending"}}<p class="muted">{{.Status}}</p>
+{{else if .Changed}}<p class="muted">This request changed. Open it again to review the new terms.</p>
+{{else}}
+<form data-native id="accept" {{.Form "approve"}}>
+  {{template "requestFields" .}}
+  {{with .Rental}}
+  <p class="muted">Keep or lower these limits.</p>
+  <div class="row">
+    <label class="field">Spending cap ($)<input required type="number" min="{{.HourlyUSD}}" max="{{.SpendCapUSD}}" step="any" name="cap" value="{{.SpendCapUSD}}"></label>
+    <label class="field">Idle (minutes)<input required type="number" min="5" max="{{.IdleTimeoutMin}}" name="idle" value="{{.IdleTimeoutMin}}"></label>
+    <label class="field">Lifetime (minutes)<input required type="number" min="15" max="{{.HardLifetimeMin}}" name="lifetime" value="{{.HardLifetimeMin}}"></label>
+  </div>
+  <p class="muted">{{$.RetryNotice}}</p>
+  {{end}}
+</form>
+<div class="actions">
+  <button form="accept" type="submit" class="primary" data-action="approve" {{.Button "approve"}}>Approve</button>
+  <form data-native {{.Form .Decline}}>
+    {{template "requestFields" .}}
+    <button type="submit" data-action="{{.Decline}}" {{.Button .Decline}}>{{if eq .Decline "withdraw"}}Withdraw{{else}}Deny{{end}}</button>
+  </form>
+</div>
+{{end}}
+{{end}}
+<p id="err" class="error" role="alert"></p>
+</div>
+<script src="/embed/embed.js"></script>
+</body></html>
+
+{{define "requestFields"}}
+  <input type="hidden" name="token" value="{{.Token}}">
+  <input type="hidden" name="version" value="{{.Version}}">
+  <input type="hidden" name="theme" value="{{.Theme}}">
+  {{if .Compact}}<input type="hidden" name="compact" value="1">{{end}}
+{{end}}

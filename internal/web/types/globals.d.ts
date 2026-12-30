@@ -15,6 +15,11 @@ interface Window {
   webkitAudioContext?: typeof AudioContext;
 }
 
+declare module "*.txt" {
+  const text: string;
+  export default text;
+}
+
 /** A read of the review card, imported as text (ts/mcp_app.ts). */
 declare module "*.sql" {
   const text: string;

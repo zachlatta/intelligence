@@ -266,8 +266,8 @@ func TestBotMCPResourceAndToolsCall(t *testing.T) {
 		return call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", string(body), sameOriginFetch)
 	}
 	const noRow = "11111111-2222-4333-8444-555555555555"
-	if len(reviewReads) != 8 {
-		t.Errorf("the card has %d reads, want 8", len(reviewReads))
+	if len(reviewReads) != 8+len(requestTools) {
+		t.Errorf("the card has %d reads, want %d", len(reviewReads), 8+len(requestTools))
 	}
 	for name := range reviewReads {
 		b, err := reviewReadFiles.ReadFile("ts/mcp_reads/" + name + ".sql")

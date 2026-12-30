@@ -267,6 +267,10 @@ func refuseEmbedAuthHeader(w http.ResponseWriter, r *http.Request) bool {
 
 func (a *app) mcpEmbedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /embed/embed.js", mcpEmbedScript)
+	for _, kind := range []string{"devbox"} {
+		mux.HandleFunc("GET /embed/"+kind+"/{id}", a.requestPanel(kind))
+		mux.HandleFunc("POST /embed/form/"+kind+"/{id}/{action}", a.requestPanel(kind))
+	}
 	mux.HandleFunc("GET /embed/workflow-proposals/{id}", a.embedProposalPage)
 	for _, action := range []string{"approve", "reject"} {
 		mux.HandleFunc("POST /embed/api/workflow-proposals/{id}/"+action, a.embedDecideProposal(action))

@@ -535,6 +535,36 @@ describe("mcp review app", () => {
     }
   });
 
+  for (const kind of ["devbox"]) {
+    for (const first of ["status", "renewal"]) {
+      test(`${kind} replaces the signed version with ${first} first`, async () => {
+        const status = delayedRead();
+        const renewal = delayedRead();
+        const result = (version: string) => ({
+          structuredContent: { id: PROPOSAL, requestKind: kind, reviewURL: ORIGIN + "/hosts" },
+          _meta: { "intelligence/review": { embedURL: `${ORIGIN}/embed/${kind}/${PROPOSAL}?token=demo&version=${version}` } },
+        });
+        const row = (version: string) => sqlResult({ status: "pending", version });
+        const h = start(() => row("1"), ORIGIN);
+        await settle();
+        h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: result("1") });
+        await settle();
+        const frame = () => document.querySelector<HTMLIFrameElement>("iframe.embed-frame")!;
+        let reads = 0;
+        h.answer = (sql) => !sql ? renewal.promise : ++reads === 1 ? status.promise : row("2");
+        env!.window.dispatchEvent(new MessageEvent("message", {
+          origin: ORIGIN, source: frame().contentWindow as Window, data: { type: "intelligence:embed-changed" },
+        }) as never);
+        for (const step of [first, first === "status" ? "renewal" : "status"]) {
+          if (step === "status") status.resolve(row("2"));
+          else renewal.resolve(result("2"));
+          await settle();
+        }
+        expect(new URL(frame().src).searchParams.get("version")).toBe("2");
+      });
+    }
+  }
+
   test("show_schedule frames the signed schedule panel and follows approval live", async () => {
     let status = "pending_approval";
     let approvedAt: string | null = null;

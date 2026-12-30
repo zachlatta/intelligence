@@ -545,7 +545,7 @@ func TestMCPAppsToolsListAttachesTheReviewApp(t *testing.T) {
 	// query has no card of its own (no resourceUri) but is visible to the app as well as the model:
 	// the card reads its details and live status through it, and a host or proxy that only lets an
 	// app call tools marked for it would otherwise refuse those reads.
-	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI, "show_proposal": mcpReviewAppURI, "show_schedule": mcpReviewAppURI, "show_agent_token": mcpReviewAppURI, "show_signoff": mcpReviewAppURI, "query": ""}
+	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI, "show_proposal": mcpReviewAppURI, "show_devbox": mcpReviewAppURI, "show_schedule": mcpReviewAppURI, "show_agent_token": mcpReviewAppURI, "show_signoff": mcpReviewAppURI, "query": ""}
 	if len(withUI) != len(want) {
 		t.Fatalf("tools with a UI = %v, want %v", withUI, want)
 	}
@@ -854,13 +854,15 @@ func TestMCPReviewAppQueriesMatchTheSchema(t *testing.T) {
 		t.Fatalf("approve agent token = %d %s", r.Code, r.Body)
 	}
 
+	ts := h.(*testServer)
 	ids := map[string][]string{
+		"devbox":           {rental(t, ts)},
 		"proposal-details": {proposal.ID}, "proposal-status": {proposal.ID}, "proposal-prefill": {proposal.ID},
 		"run": {run}, "prefill": {proposalPrefill.ID, askPrefill.ID}, "schedule": {schedule},
 		"agent-token": {asked.ID, granted.ID}, "signoff": {run},
 	}
 	var askID string
-	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `SELECT max(id)::text FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, run).Scan(&askID); err != nil {
+	if err := ts.d.Owner.QueryRow(t.Context(), `SELECT max(id)::text FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, run).Scan(&askID); err != nil {
 		t.Fatal(err)
 	}
 	found := map[string]bool{}

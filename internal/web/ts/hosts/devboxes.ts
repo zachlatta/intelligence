@@ -29,6 +29,7 @@ import type {
   ProposeDevboxResponse,
 } from "../api/types.gen";
 import { esc, gb } from "../lib/format";
+import rentalRetry from "./rental-retry.txt" with { type: "text" };
 
 export interface DevboxesOptions {
   /** The clock, for tests; default Date.now. */
@@ -352,7 +353,7 @@ export function proposalHTML(p: DevboxProposalView): string {
     (spec?.limits ? `<p class="dbx-asked meta">Asked for ${esc(askedText(spec.limits))}</p>` : "") +
     (p.trigger_reason ? `<p class="dbx-reason">${esc(p.trigger_reason)}</p>` : "") +
     (repos.length ? `<p class="meta">Repositories: ${esc(repos.join(", "))}</p>` : "") +
-    `<p class="meta">If the provider will not sell it now, it is ordered again by itself for 3 hours, within the same limits.</p>` +
+    `<p class="meta">${esc(rentalRetry.trim())}</p>` +
     `<div class="dbx-actions"><button type="button" class="btn sm primary dbx-approve" data-proposal-id="${id}">Approve</button>` +
     `<button type="button" class="btn sm dbx-deny" data-proposal-id="${id}">Deny</button>` +
     `<span class="dbx-proposal-msg meta" role="status"></span></div>` +

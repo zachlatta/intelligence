@@ -334,7 +334,9 @@ describe("hosts/devboxes.ts", () => {
       expect(text(".dbx-proposal")).toContain("8c · 64 GB · $0.18/h");
       expect(text(".dbx-proposal")).toContain("2 runs queued on host-1 for 6m");
       expect(text(".dbx-proposal")).toContain("acme/app");
-      expect(text(".dbx-proposal")).toContain("ordered again by itself for 3 hours");
+      const notice = "If the provider will not sell it now, it is ordered again by itself for 3 hours, within the same limits.";
+      const approve = card!.querySelector(".dbx-approve")!;
+      expect(approve.closest(".dbx-actions")!.previousElementSibling?.textContent).toBe(notice);
       expect(text(".dbx-proposal [data-mode=\"until\"]")).toContain("27m");
 
       section.querySelector<HTMLButtonElement>(".dbx-approve")!.click();

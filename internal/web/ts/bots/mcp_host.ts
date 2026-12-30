@@ -160,6 +160,7 @@ function embedExpired(card: BotStreamCard, now: number): boolean {
 function reviewLink(raw: string, origin: string): boolean {
   if (!origin) return false;
   const u = new URL(raw, origin);
+  if (u.href === origin + "/hosts#devboxes") return true;
   return u.origin === origin && !u.username && !u.password && !u.search && (!u.hash || (u.pathname === "/agent-tokens" && UUID_RE.test(u.hash.slice(7)) && u.hash.startsWith("#token-"))) &&
     /^\/(?:workflow-proposals|schedules|workflow-runs|agent-tokens|agent-approval-tokens)(?:\/[\da-f-]{36})?$/.test(u.pathname);
 }

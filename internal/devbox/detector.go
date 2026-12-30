@@ -111,6 +111,8 @@ type ProposeOpts struct {
 
 // ApprovalOpts carries optional human-edited guardrails and repositories submitted when approving a proposal.
 type ApprovalOpts struct {
+	// ShownVersion binds a review card to one row and permits only lower limits.
+	ShownVersion    string
 	IdleTimeoutMin  *int
 	HardLifetimeMin *int
 	SpendCapUSD     *float64
@@ -945,7 +947,8 @@ func (d *Detector) checkListing(ctx context.Context, accountID int64, proposalID
 	var hardMin int
 	req := CreateReq{}
 	err := d.DB.QueryRow(ctx, `SELECT spec_json, hard_lifetime_min, spend_cap_usd FROM devbox_proposals
-		WHERE id = $1 AND account_id = $2 AND status = 'pending' AND expires_at > $3`, proposalID, accountID, now).
+		WHERE id = $1 AND account_id = $2 AND status = 'pending' AND expires_at > $3
+		  AND ($4 = '' OR xmin::text = $4)`, proposalID, accountID, now, opts.ShownVersion).
 		Scan(&specRaw, &hardMin, &req.SpendCapUSD)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -979,7 +982,8 @@ func (d *Detector) checkListing(ctx context.Context, accountID int64, proposalID
 	case !errors.Is(err, ErrSoldOut):
 		return fmt.Errorf("%w: %w", ErrAuctionUnreachable, err)
 	}
-	if _, uerr := d.DB.Exec(ctx, `UPDATE devbox_proposals SET status = 'superseded', decided_at = $2 WHERE id = $1 AND status = 'pending'`, proposalID, now); uerr != nil {
+	if _, uerr := d.DB.Exec(ctx, `UPDATE devbox_proposals SET status = 'superseded', decided_at = $2 WHERE id = $1 AND status = 'pending'
+		AND ($3 = '' OR xmin::text = $3)`, proposalID, now, opts.ShownVersion); uerr != nil {
 		return uerr
 	}
 	d.notifyProposalChanged(ctx, accountID)
@@ -997,8 +1001,7 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 	if err := d.checkListing(ctx, accountID, proposalID, opts); err != nil {
 		return Instance{}, err
 	}
-	now := d.now()
-
+	var now time.Time
 	var spec Spec
 	var runtime, pool string
 	var idleMin, hardMin int
@@ -1015,7 +1018,7 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 		var expiresAt time.Time
 		err := tx.QueryRow(ctx, `SELECT status, runtime, pool, spec_json, repos, idle_timeout_min, hard_lifetime_min, spend_cap_usd, expires_at
 			FROM devbox_proposals
-			WHERE id = $1 AND account_id = $2 FOR UPDATE`, proposalID, accountID).
+			WHERE id = $1 AND account_id = $2 AND ($3 = '' OR xmin::text = $3) FOR UPDATE`, proposalID, accountID, opts.ShownVersion).
 			Scan(&status, &runtime, &pool, &specRaw, &reposRaw, &idleMin, &hardMin, &spendCap, &expiresAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrProposalNotFound
@@ -1025,6 +1028,13 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 		}
 		if status != "pending" {
 			return ErrProposalNotPending
+		}
+		now = d.now()
+		if opts.ShownVersion != "" && (opts.Repos != nil ||
+			opts.IdleTimeoutMin != nil && *opts.IdleTimeoutMin > idleMin ||
+			opts.HardLifetimeMin != nil && *opts.HardLifetimeMin > hardMin ||
+			opts.SpendCapUSD != nil && !(*opts.SpendCapUSD <= spendCap)) {
+			return ErrInvalidCaps
 		}
 		if !now.Before(expiresAt) {
 			if _, err := tx.Exec(ctx, `UPDATE devbox_proposals SET status = 'expired' WHERE id = $1`, proposalID); err != nil {
@@ -1158,7 +1168,11 @@ func (d *Detector) Wait() {
 
 // DenyProposal marks a pending devbox proposal as denied without provisioning anything.
 func (d *Detector) DenyProposal(ctx context.Context, accountID int64, proposalID, decidedBy string) error {
-	now := d.now()
+	return d.DenyShownProposal(ctx, accountID, proposalID, decidedBy, "")
+}
+
+// DenyShownProposal checks the card's row version under the same lock as the decision.
+func (d *Detector) DenyShownProposal(ctx context.Context, accountID int64, proposalID, decidedBy, version string) error {
 	err := pgx.BeginFunc(ctx, d.DB, func(tx pgx.Tx) error {
 		if err := lockAccountTx(ctx, tx, accountID); err != nil {
 			return err
@@ -1166,8 +1180,8 @@ func (d *Detector) DenyProposal(ctx context.Context, accountID int64, proposalID
 		var status string
 		var expiresAt time.Time
 		err := tx.QueryRow(ctx, `SELECT status, expires_at
-			FROM devbox_proposals WHERE id = $1 AND account_id = $2 FOR UPDATE`,
-			proposalID, accountID).Scan(&status, &expiresAt)
+			FROM devbox_proposals WHERE id = $1 AND account_id = $2 AND ($3 = '' OR xmin::text = $3) FOR UPDATE`,
+			proposalID, accountID, version).Scan(&status, &expiresAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrProposalNotFound
 		}
@@ -1177,6 +1191,7 @@ func (d *Detector) DenyProposal(ctx context.Context, accountID int64, proposalID
 		if status != "pending" {
 			return ErrProposalNotPending
 		}
+		now := d.now()
 		if !now.Before(expiresAt) {
 			return ErrProposalExpired
 		}

@@ -529,7 +529,7 @@ function init(): void {
     postToParent(msg);
   }
 
-  if (rootEl.dataset.kind === "group") {
+  if (rootEl.dataset.kind === "group" || rootEl.dataset.kind === "request") {
     if (decided) postToParent({ type: "intelligence:embed-decided", decision: decided });
     else postReady();
     reportHeight();

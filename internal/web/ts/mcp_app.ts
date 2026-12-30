@@ -50,6 +50,7 @@ import RUN_SQL from "./mcp_reads/run.sql" with { type: "text" };
 import SIGNOFF_SQL from "./mcp_reads/signoff.sql" with { type: "text" };
 import PREFILL_SQL from "./mcp_reads/prefill.sql" with { type: "text" };
 import PROPOSAL_PREFILL_SQL from "./mcp_reads/proposal-prefill.sql" with { type: "text" };
+import DEVBOX_SQL from "./mcp_reads/devbox.sql" with { type: "text" };
 import SCHEDULE_SQL from "./mcp_reads/schedule.sql" with { type: "text" };
 import AGENT_TOKEN_SQL from "./mcp_reads/agent-token.sql" with { type: "text" };
 
@@ -70,8 +71,16 @@ type Obj = { [k: string]: Json };
 type Row = { [k: string]: Json };
 type Tone = "warn" | "ok" | "bad" | "info" | "muted";
 
+const requests = {
+  devbox: { title: "Dev box rental", query: DEVBOX_SQL },
+};
+type RequestKind = keyof typeof requests;
+function isRequest(kind: unknown): kind is RequestKind {
+  return typeof kind === "string" && Object.hasOwn(requests, kind);
+}
+
 interface Target {
-  kind: "proposal" | "ask" | "schedule" | "agent_token" | "signoff";
+  kind: RequestKind | "proposal" | "ask" | "schedule" | "agent_token" | "signoff";
   id: string; // proposal, run, workflow schedule or agent token request UUID
   blockedBy?: string; // of a question: why it is the owner's alone, as the server found, and what that means
   blockedMeaning?: string;
@@ -168,7 +177,7 @@ let initialized = false; // the host answered ui/initialize; nothing but it is s
 let compactMode = false; // true when hosted inside Intelligence Bot Chat
 // The tools this card's own tool might be (the tools whose results it renders), longest first, so
 // the prefix a host or proxy put before them is what is left.
-const CARD_TOOLS = ["propose_mutation", "workflow_prefill", "show_agent_token", "show_proposal", "show_schedule", "show_signoff"];
+const CARD_TOOLS = ["propose_mutation", "workflow_prefill", "show_agent_token", "show_proposal", "show_schedule", "show_devbox", "show_signoff"];
 let toolPrefix = ""; // what the host puts before this server's tool names ("" when nothing)
 
 // prefixOf is the prefix before one of CARD_TOOLS in name (a tool name as the host knows it), or "".
@@ -331,7 +340,10 @@ function onToolResult(result: Obj): void {
   const review = isObj(result._meta) ? result._meta["intelligence/review"] : undefined;
   const address = (isObj(review) && str(review.embedURL)) || str(sc.embedURL);
   const url = safeURL(str(sc.approvalURL) || str(sc.reviewURL) || str(sc.scheduleURL) || str(sc.agentTokenURL) || str(sc.signoffURL));
-  if (str(sc.signoffURL) && UUID_RE.test(str(sc.id))) {
+  if (isRequest(sc.requestKind) && UUID_RE.test(str(sc.id))) {
+    const id = str(sc.id);
+    state.target = { kind: sc.requestKind, id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(isObj(review) ? str(review.embedURL) : "", id, sc.requestKind) };
+  } else if (str(sc.signoffURL) && UUID_RE.test(str(sc.id))) {
     const id = str(sc.id);
     const ask = typeof sc.askEventId === "number" && Number.isSafeInteger(sc.askEventId) && sc.askEventId > 0 ? sc.askEventId : 0;
     const embed = ask ? safeEmbedURL(address, id, "signoffs") : "";
@@ -383,7 +395,7 @@ function safeURL(raw: string): string {
   }
 }
 
-function safeEmbedURL(raw: string, id: string, panel: "workflow-proposals" | "workflow-schedules" | "agent-tokens" | "signoffs" | "bot-groups" = "workflow-proposals"): string {
+function safeEmbedURL(raw: string, id: string, panel: RequestKind | "workflow-proposals" | "workflow-schedules" | "agent-tokens" | "signoffs" | "bot-groups" = "workflow-proposals"): string {
   if (!raw || !EMBED_ORIGIN) return "";
   try {
     const u = new URL(raw);
@@ -617,6 +629,7 @@ function runSQL(id: string): string {
 
 // targetSQL is the read for a target's details (full) or its status.
 function targetSQL(t: Target, full: boolean): string {
+  if (isRequest(t.kind)) return sql(requests[t.kind].query, t.id);
   switch (t.kind) {
     case "proposal": return proposalSQL(t.id, full);
     case "schedule": return sql(SCHEDULE_SQL, t.id);
@@ -784,7 +797,7 @@ async function readTarget(full = false): Promise<void> {
     const next = readRow(t, row);
     if (old && !next) {
       state.gone = true; // it was there: what was read of it stays on the card
-    } else if (full || t.kind === "schedule" || t.kind === "agent_token") {
+    } else if (full || isRequest(t.kind) || t.kind === "schedule" || t.kind === "agent_token") {
       state.details = state.status = next;
     } else if (next) {
       state.status = { ...state.status, ...next };
@@ -823,6 +836,7 @@ function stillWaits(): boolean {
   const t = state.target;
   const s = state.status;
   if (!t || !s) return true;
+  if (isRequest(t.kind)) return s.status === "pending";
   if (t.kind === "schedule") return scheduleNeedsApproval(s);
   if (t.kind === "agent_token") return str(s.effective_status) === "pending";
   if (t.kind === "signoff") return signoffWaits(t, s);
@@ -836,6 +850,7 @@ function settled(): boolean {
   const s = state.status;
   if (state.gone) return true;
   if (!t || !s) return false;
+  if (isRequest(t.kind)) return !stillWaits();
   if (t.kind === "schedule") return !scheduleNeedsApproval(s);
   if (t.kind === "agent_token") return AGENT_TOKEN_ENDED.has(str(s.effective_status));
   if (t.kind === "signoff") return !signoffWaits(t, s);
@@ -953,7 +968,7 @@ function clearEmbed(slot: Element | null, nextState: "idle" | "waiting" | "loadi
 function snapshot(t: Target, address: string): Shown {
   const d = state.details;
   const group = t.embedUrl.includes("/bot-groups/");
-  const keys = t.kind === "schedule" ? ["version_us", "input", "cron", "timezone", "overlap"] : t.kind === "proposal" ? ["revision", "content_hash"] : [];
+  const keys = isRequest(t.kind) ? ["version"] : t.kind === "schedule" ? ["version_us", "input", "cron", "timezone", "overlap"] : t.kind === "proposal" ? ["revision", "content_hash"] : [];
   return {
     address, group, lead: t.kind + ":" + t.id + ":" + t.ask, waiting: isPendingTarget(),
     version: d ? JSON.stringify(keys.map((k) => d[k] ?? null)) : "",
@@ -979,6 +994,8 @@ function whyReplace(t: Target | null, address: string): Reason | null {
     if (now.version !== shown.version) return "revision";
   }
   if (!address) return shown.group ? "members" : "gone";
+  // A live read can already have advanced while the frame still has the previous signature.
+  if (isRequest(t.kind) && new URL(address).searchParams.get("version") !== new URL(shown.address).searchParams.get("version")) return "revision";
   // A new address alone is no reason to load a panel again while its own is good.
   return address !== shown.address && (!embedFrame || addressEnded(shown.address)) ? "address" : null;
 }
@@ -1217,6 +1234,7 @@ function onEmbedMessage(raw: unknown): void {
       return;
     case "intelligence:embed-changed":
       notifyDecisionResult("reject");
+      if (state.target && isRequest(state.target.kind)) refreshAddress(state.target);
       if (panelDirty !== "none") return pressRefused(raw.kept === true);
       decidedHere();
       if (state.target?.embedUrl.includes("/bot-groups/")) return refreshGroup(state.target);
@@ -1231,6 +1249,14 @@ function onEmbedMessage(raw: unknown): void {
       embedFailed();
       return;
   }
+}
+
+// Bots asks its parent to hydrate the card again, keeping the query-only bridge intact.
+function refreshAddress(t: Target): void {
+  if (compactMode) return notify("intelligence/panel-activity", { renew: true });
+  void request("tools/call", { name: toolPrefix + "show_" + t.kind, arguments: { id: t.id } }).then((result) => {
+    if (state.target === t && isObj(result) && !result.isError) onToolResult(result);
+  }).catch(() => { /* the signed-in link remains available */ });
 }
 
 // pressRefused: the server recorded nothing of a press in a panel that the reader had changed. Its answer stays
@@ -1317,7 +1343,9 @@ function syncEmbed(slot: HTMLElement, t: Target | null, allowEmbed = true): bool
   // An agent token request's panel is framed only once the card has read the request, found it
   // waiting on the owner, and knows everything in it.
   let framed = false;
-  if (compactMode) {
+  if (t && isRequest(t.kind)) {
+    framed = allowEmbed && isPendingTarget();
+  } else if (compactMode) {
     framed = allowEmbed && !!t && !state.deferred && !!state.status && (isPendingTarget() || t.embedUrl.includes("token=b1.")) &&
       ((t.kind === "proposal") ||
         (t.kind === "schedule") ||
@@ -1367,7 +1395,7 @@ function loadEmbed(slot: HTMLElement, t: Target, wantURL: string): void {
   if (currentTheme) u.searchParams.set("theme", currentTheme);
   const frame = document.createElement("iframe");
   frame.className = "embed-frame pending";
-  frame.title = t.kind === "schedule" ? "Intelligence schedule approval" : t.kind === "agent_token" ? "Intelligence agent token decision" : t.kind === "signoff" ? (isQuestion(state.status) ? "Intelligence question" : "Intelligence sign-off") : "Intelligence proposal approval";
+  frame.title = isRequest(t.kind) ? requests[t.kind].title : t.kind === "schedule" ? "Intelligence schedule approval" : t.kind === "agent_token" ? "Intelligence agent token decision" : t.kind === "signoff" ? (isQuestion(state.status) ? "Intelligence question" : "Intelligence sign-off") : "Intelligence proposal approval";
   frame.src = u.toString();
   embedFrame = frame;
   slot.replaceChildren(...(wait ? [wait] : []), frame);
@@ -2745,6 +2773,20 @@ function render(): void {
     slot.addEventListener("pointerdown", () => {
       if (slot.classList.contains("settling") && isQuestion(state.status)) tellPanel("intelligence:embed-early");
     });
+  }
+  const request = state.target;
+  if (request && isRequest(request.kind)) {
+    shell.classList.toggle("compact", compactMode);
+    const head = el("header", "head");
+    const status = state.gone ? "Unavailable" : str(state.status?.status);
+    head.append(el("span", "kind", requests[request.kind].title), pill(status || "Checking…", isPendingTarget() ? "warn" : "muted"));
+    body.replaceChildren(head);
+    if (state.readError) body.append(el("p", "error", state.readError));
+    detailsSlot.replaceChildren(...openButton(request.url));
+    chatSlot.replaceChildren();
+    syncEmbed(embedSlot, request);
+    reportSize();
+    return;
   }
   if (compactMode) {
     renderCompact(shell, body, embedSlot, detailsSlot, chatSlot);

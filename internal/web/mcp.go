@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
@@ -159,6 +161,10 @@ func (a *app) mcp(w http.ResponseWriter, r *http.Request) {
 			a.mcpProposalCall(w, r, id, acct, "mcp:"+tokenID, p.Name, p.Arguments)
 			return
 		}
+		if kind, ok := strings.CutPrefix(p.Name, "show_"); ok && requestTools[kind] != "" {
+			a.requestCall(w, r, id, acct.ID, kind, p.Arguments)
+			return
+		}
 		if p.Name == "show_schedule" {
 			a.mcpScheduleCall(w, r, id, acct, p.Arguments)
 			return
@@ -286,12 +292,21 @@ func mcpTools() []mcpTool {
 	// the app may call it too (it shows no card itself).
 	query := tool("query", "Run one read-only SQL query as this account. Pass the SQL as query (or its alias sql, never both). Default 1000, maximum 10000 rows; 5-second default timeout. No writes or multiple statements.", map[string]any{"query": str("SQL; discover schema and columns first"), "sql": str("Alias for query; pass one or the other")})
 	query.Meta = mcpAppVisibleToolMeta()
-	return append([]mcpTool{
+	tools := []mcpTool{
 		tool("readme", "Start here: Intelligence SQL guide, relation map, example queries for runs, events, agents and transcripts, what needs owner input (pending proposals and waiting runs, with links), and reviewed workflow proposals. All app state reads use query; see propose_mutation_help for pre-approval and browser review.", map[string]any{}),
 		tool("schema_overview", "Find public tables and views with descriptions. Call describe_table for exact columns before writing SQL. Returns columns, rows, rowCount and truncated.", map[string]any{}),
 		tool("describe_table", "Describe exact columns of one public table or view (unqualified name).", map[string]any{"table": str("Public relation name")}, "table"),
 		query,
-	}, append(append(append(append(proposalMCPTools(), scheduleMCPTools()...), agentTokenMCPTools()...), signoffMCPTools()...), workflowMCPTools()...)...)
+	}
+	for _, kind := range slices.Sorted(maps.Keys(requestTools)) {
+		t := tool("show_"+kind, requestTools[kind], map[string]any{"id": str("Full request UUID")}, "id")
+		t.Meta = mcpUIToolMeta()
+		tools = append(tools, t)
+	}
+	for _, group := range [][]mcpTool{proposalMCPTools(), scheduleMCPTools(), agentTokenMCPTools(), signoffMCPTools(), workflowMCPTools()} {
+		tools = append(tools, group...)
+	}
+	return tools
 }
 
 func mcpQuery(name string, raw json.RawMessage) (string, []any, int, error) {

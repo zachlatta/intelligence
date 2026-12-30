@@ -62,6 +62,7 @@ var (
 		"workflow_prefill",
 		"show_proposal",
 		"show_schedule",
+		"show_devbox",
 		"show_agent_token",
 		"show_signoff",
 	}
@@ -557,6 +558,8 @@ func ReviewTargetFromResult(raw json.RawMessage) (kind, id string) {
 	}
 	idVal := strings.ToLower(str("id"))
 	switch {
+	case str("requestKind") == "devbox" && uuidRe.MatchString(idVal):
+		return str("requestKind"), idVal
 	case str("signoffURL") != "" && uuidRe.MatchString(idVal):
 		return "signoff", idVal
 	case str("agentTokenURL") != "" && uuidRe.MatchString(idVal):
@@ -607,6 +610,8 @@ func verifyAccountReviewTarget(ctx context.Context, tx pgx.Tx, account int64, ki
 		query = `SELECT 1 FROM workflow_proposals WHERE account_id = $1 AND id = $2::uuid`
 	case "signoff", "ask":
 		query = `SELECT 1 FROM workflow_runs WHERE account_id = $1 AND id = $2::uuid`
+	case "devbox":
+		query = `SELECT 1 FROM devbox_proposals WHERE account_id=$1 AND id=$2::uuid`
 	case "schedule":
 		query = `SELECT 1 FROM workflow_schedules WHERE account_id = $1 AND id = $2::uuid`
 	case "agent_token":

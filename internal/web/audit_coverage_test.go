@@ -264,6 +264,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/bot-gates/{id}/sql":                 {ExemptReason: "runs SQL under the account's read-only Postgres role"},
 
 	// --- Devboxes, spending limits, and images ---
+	"POST /embed/form/devbox/{id}/{action}":                     {Trail: "audit_events"},
 	"POST /api/devbox/proposals":                                {ExemptReason: "creates a pending devbox quote/proposal in devbox_proposals; approve/deny are audited"},
 	"POST /api/devbox/proposals/{id}/approve":                   {Trail: "audit_events"},
 	"POST /api/devbox/proposals/{id}/deny":                      {Trail: "audit_events"},

@@ -335,6 +335,15 @@ func (a *app) hydrateOneMCPApp(r *http.Request, acct accounts.Account, id, serve
 		if kind == "" || targetID == "" {
 			return botStreamCard{}, false, nil
 		}
+		if requestTools[kind] != "" {
+			result, address, err := a.showRequest(r, acct.ID, kind, targetID)
+			if err != nil {
+				return botStreamCard{}, false, lookupFailure(err)
+			}
+			c.StructuredContent, _ = json.Marshal(result)
+			c.setReviewAddress(address)
+			return c, true, nil
+		}
 		sc, ok, err := a.hydrateReviewTarget(r, acct.ID, kind, targetID, bot.StripEmbedURLs(toolResult))
 		if err != nil || !ok {
 			return botStreamCard{}, false, err
