@@ -31,8 +31,11 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   (Configuration, below); Antigravity's needs its CLI's Google OAuth client, which the
   credential file does not hold. A server without it (`BROKER_ANTIGRAVITY_CLIENT_ID` and
   `BROKER_ANTIGRAVITY_CLIENT_SECRET`) refuses to enroll an Antigravity login, whether from the
-  enroll command or a file pasted on the Credentials page, and that page says what to set: such a
-  login would fail at its first refresh, at once when its access token had under 15 minutes left.
+  enroll command or a file pasted under **Add a login** on Plans. The page says what to set.
+- **Plans** (`/usage`) reads broker metadata and plan usage through the same account's read-only
+  role. A card matches the provider and exact email ID in `usage_accounts.account` to
+  `broker_login_health.login`. A display name, slot or anonymous meter cannot establish a match.
+  Unmatched logins remain visible. Changes still use the signed-in `/api/broker/*` routes.
 - **Alerts.** `login_alerts` shows a broker login (host `broker`) as broken when it needs enrolling
   again, or is failing with its access token gone, and as expiring when its sign-in ends within 5
   days (Claude's refresh token lasts about 30 days: `refreshTokenExpiresAt`, else 30 days from
@@ -2559,4 +2562,3 @@ without a word is working; one that makes no call and burns no CPU is idle.
   keeps the host's surviving checkout), and a new orchestrator goes on from the current step. Any
   other state (starting, stopping, gateway down, no signal), a command in flight or a run with no
   placement is refused (409). V1 runs are untouched, and V1's watchdog still skips container runs.
-

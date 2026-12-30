@@ -78,6 +78,9 @@ func TestEveryPageSharesTheStylesheetAndTopBar(t *testing.T) {
 				t.Errorf("%s misses %q", p.path, want)
 			}
 		}
+		if strings.Contains(nav, "/credentials") || !strings.Contains(nav, `data-shortcut="5" data-kbd="⌘5" href="/usage"`) {
+			t.Errorf("%s should have just Plans on shortcut 5", p.path)
+		}
 		if strings.Count(nav, `aria-current="page"`) != 1 {
 			t.Errorf("%s should mark exactly one tab", p.path)
 		}

@@ -675,8 +675,11 @@ stopped once a working login is active, and asks for the fix.
   `{"note"}` (204; 404 outside the account; 400 for a bad note) and lets the waiting agents carry
   on. Dismiss on any note hides it in this browser only (`localStorage`), changing nothing about the
   login: that alert stays hidden until it ends, and a new incident or a new end of the sign-in shows.
-  A broken login also puts “⚠ Login broken” in the tab's title, until its note is dismissed. The Plans page lists the last
-  50 interrupted agents with what Intelligence did about each.
+  A broken login also puts “⚠ Login broken” in the tab's title, until its note is dismissed. On Plans
+  (`/usage`), each matching login keeps its host repair steps even after dismissal. **Sign in
+  again** opens setup for the saved login. Below the logins, Plans lists the last 50 interrupted
+  agents and what Intelligence did about each. Manage host access under `/usage#hosts` and
+  revoke individual leases under `/usage#leases`.
 
 The fix text and the command come from SQL functions (`login_fix`, `login_fix_command`,
 `login_fix_first_step`), so every note says the same. For a Claude login cswap manages (its email is
@@ -810,4 +813,3 @@ downloads that binary (at most once a minute), checks the sha256 and that the bi
 reports that version, replaces its own executable and re-executes itself. A deploy restarts the
 server, which drops every stream, so each host sees the new version within seconds. A host
 follows the server both forward and back, so a rollback rolls the hosts back too.
-

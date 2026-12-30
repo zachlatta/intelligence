@@ -92,7 +92,7 @@ describe("a page being left", () => {
   });
 
   test("probes for nothing but a plain click on a link to another page here", async () => {
-    page(`<a id="away" href="https://elsewhere.example/x">a</a><a id="hash" href="#part">b</a><a id="same" href="/hosts?x=1#part">c</a>
+    page(`<a id="away" href="https://elsewhere.example/x">a</a><a id="hash" href="#credentials">b</a><a id="same" href="/hosts?x=1#part">c</a>
       <a id="tab" href="/usage" target="_blank">d</a><a id="file" href="/usage" download>e</a><a id="mail" href="mailto:a@example.com">f</a>
       <a id="next" href="/usage">g</a><button id="button">h</button>`);
     for (const s of ["#away", "#hash", "#same", "#tab", "#file", "#mail", "#button"]) click(s);

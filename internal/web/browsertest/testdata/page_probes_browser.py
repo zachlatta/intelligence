@@ -57,8 +57,7 @@ def load(browser):
         page.on("response", lambda r: reports.append(r) if r.url.endswith("/api/page-loads") and "/usage" in (r.request.post_data or "") else None)
         goto(page, base + "/hosts")
         page.evaluate("""() => {
-          const link = document.createElement("a");
-          link.href = "/usage";
+          const link = document.querySelector('#nav-menu a[href="/usage"]');
           link.innerHTML = "<b id='open'>Plans</b>";
           document.body.prepend(link);
         }""")

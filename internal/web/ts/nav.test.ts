@@ -8,7 +8,7 @@ async function runForPlatform(platform: "MacIntel" | "Linux x86_64"): Promise<vo
       <div id="nav-sw">
         <button id="nav-sw-btn" aria-expanded="false">Menu</button>
         <div id="nav-menu" hidden>
-          <a href="/usage" data-shortcut="1" data-kbd="⌘1">Plans</a>
+          <a href="/usage" data-shortcut="5" data-kbd="⌘5">Plans</a>
           <a href="/hosts" data-shortcut="2" data-kbd="⌘2">Hosts</a>
           <a href="/workflows" data-shortcut="3" data-kbd="⌘3">Workflows</a>
         </div>
@@ -68,6 +68,9 @@ async function runForPlatform(platform: "MacIntel" | "Linux x86_64"): Promise<vo
     const prevented = fireKey(dom.document.body as unknown as Element, { metaKey: isMac, ctrlKey: !isMac });
     expect(prevented).toBe(true);
     expect(navTo).toBe("/hosts");
+
+    expect(fireKey(dom.document.body as unknown as Element, { key: "5", metaKey: isMac, ctrlKey: !isMac })).toBe(true);
+    expect(navTo).toBe("/usage");
 
     // Non-Mac updates kbd labels to Ctrl+N.
     if (!isMac) {

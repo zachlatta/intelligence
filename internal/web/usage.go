@@ -1,16 +1,20 @@
 package web
 
 import (
+	"bytes"
 	_ "embed"
 	"fmt"
 	"html/template"
 	"math"
 	"net/http"
+	"net/mail"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/usage"
 )
 
@@ -27,6 +31,8 @@ type datedPlan struct {
 }
 
 var usageFuncs = template.FuncMap{
+	"deref":         derefTime,
+	"hasProvider":   slices.Contains[[]string, string],
 	"ago":           ago,
 	"until":         until,
 	"pct":           pct,
@@ -40,11 +46,11 @@ var usageFuncs = template.FuncMap{
 	"hostAuthTitle": hostAuthTitle,
 }
 
-var usageTmpl = template.Must(template.Must(template.New("usage").Funcs(localFuncs).Funcs(usageFuncs).Parse(usageHTML)).Parse(planHTML + layoutHTML + modelGroupsHTML))
+var usageTmpl = template.Must(template.Must(template.New("usage").Funcs(localFuncs).Funcs(usageFuncs).Parse(usageHTML)).Parse(planHTML + layoutHTML + modelGroupsHTML + credentialsHTML))
 
 // usagePage shows every login's plan, a chart of each over the last ?days= (default 7), and how
 // much of each week each login used.
-func usagePage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
+func usagePage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		days := 7
 		if v := r.URL.Query().Get("days"); v != "" {
@@ -57,58 +63,110 @@ func usagePage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
 		}
 		now := cfg.Now()
 		from := now.Add(-time.Duration(days) * 24 * time.Hour)
-		plans, err := reg.Plans(r.Context())
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+		ctx := r.Context()
+		plans, planErr := v.reg.Plans(ctx)
+		if planErr != nil {
+			plans = fleet.PlansView{}
+		}
+		hist, histErr := v.reg.UsageHistory(ctx, from)
+		if histErr != nil {
+			hist = nil
+		}
+		peaks, peakErr := v.reg.WeeklyPeaks(ctx, now.Add(-time.Duration(max(days, 56))*24*time.Hour))
+		logins, loginErr := v.savedLogins(ctx)
+		leases, leaseErr := v.liveLeases(ctx)
+		hosts, hostErr := v.leaseHosts(ctx)
+		var page bytes.Buffer
+		if err := usageTmpl.Execute(&page, map[string]any{
+			"Version": cfg.Version, "Short": short(cfg.Version), "Now": now, "Days": days,
+			"Cards": planCards(plans, logins, hist, peaks, from, now), "Problems": plans.Problems,
+			"BrokerOff": cfg.SecretBox == nil,
+			"Providers": credentialProviders(cfg, logins), "Leases": leases, "Hosts": hosts,
+			"AllProviders": subbroker.Providers, "Names": providerNames,
+			"PlanError": planErr != nil, "HistoryError": histErr != nil, "PeakError": peakErr != nil,
+			"LoginError": loginErr != nil, "LeaseError": leaseErr != nil, "HostError": hostErr != nil,
+		}); err != nil {
+			http.Error(w, "Could not show plans.", http.StatusInternalServerError)
 			return
-		}
-		hist, err := reg.UsageHistory(r.Context(), from)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		peaks, err := reg.WeeklyPeaks(r.Context(), now.Add(-time.Duration(max(days, 56))*24*time.Hour))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		type card struct {
-			fleet.Plan
-			Chart       template.HTML
-			Legend      []legend
-			RecentPeaks []fleet.Cycle // the four newest weeks; the page folds the rest
-			OlderPeaks  []fleet.Cycle
-		}
-		var cards []card
-		for _, p := range plans.Plans {
-			c := card{Plan: p}
-			var mine []fleet.Series
-			for _, s := range hist {
-				if s.Provider == p.Provider && s.Account == p.Account {
-					mine = append(mine, s)
-				}
-			}
-			if len(mine) > 0 {
-				c.Chart = usageChart(mine, from, now)
-				for i, s := range mine {
-					c.Legend = append(c.Legend, legend{Window: s.Window, Color: chartColors[i%len(chartColors)]})
-				}
-			}
-			var own []fleet.Cycle
-			for _, pk := range peaks {
-				if pk.Provider == p.Provider && pk.Account == p.Account {
-					own = append(own, pk)
-				}
-			}
-			c.RecentPeaks, c.OlderPeaks = own[:min(4, len(own))], own[min(4, len(own)):]
-			cards = append(cards, c)
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = usageTmpl.Execute(w, map[string]any{
-			"Version": cfg.Version, "Short": short(cfg.Version), "Now": now, "Days": days,
-			"Cards": cards, "Problems": plans.Problems,
-		})
+		_, _ = page.WriteTo(w)
 	}
+}
+
+type planCard struct {
+	fleet.Plan
+	Saved       *credLogin
+	Chart       template.HTML
+	Legend      []legend
+	RecentPeaks []fleet.Cycle // the four newest weeks; the page folds the rest
+	OlderPeaks  []fleet.Cycle
+}
+
+// usage_accounts and broker_provider_logins each enforce uniqueness on
+// (provider, login) within the viewer. Only exact email IDs are shared.
+// A label, slot, hashed account ID or "default" is not a broker identity.
+func planCards(plans fleet.PlansView, logins []credLogin, hist []fleet.Series, peaks []fleet.Cycle, from, now time.Time) []planCard {
+	type key struct{ provider, login string }
+	matched := make(map[string]bool)
+	saved := make(map[key]*credLogin)
+	for i, l := range logins {
+		addr, err := mail.ParseAddress(l.Login)
+		if err == nil && addr.Address == l.Login && l.Login == subbroker.NormalizeLogin(l.Login) {
+			saved[key{l.Provider, l.Login}] = &logins[i]
+		}
+	}
+	var cards []planCard
+	for _, p := range plans.Plans {
+		k := key{p.Provider, p.Account}
+		c := planCard{Plan: p, Saved: saved[k]}
+		if c.Saved != nil {
+			matched[c.Saved.ID] = true
+		}
+		if c.Label == "" {
+			c.Label = p.Account
+		}
+		var mine []fleet.Series
+		for _, s := range hist {
+			if s.Provider == p.Provider && s.Account == p.Account {
+				mine = append(mine, s)
+			}
+		}
+		if len(mine) > 0 {
+			c.Chart = usageChart(mine, from, now)
+			for i, s := range mine {
+				c.Legend = append(c.Legend, legend{Window: s.Window, Color: chartColors[i%len(chartColors)]})
+			}
+		}
+		var own []fleet.Cycle
+		for _, pk := range peaks {
+			if pk.Provider == p.Provider && pk.Account == p.Account {
+				own = append(own, pk)
+			}
+		}
+		c.RecentPeaks, c.OlderPeaks = own[:min(4, len(own))], own[min(4, len(own)):]
+		cards = append(cards, c)
+	}
+
+	for i, l := range logins {
+		if !matched[l.ID] {
+			cards = append(cards, planCard{Plan: fleet.Plan{Provider: l.Provider, Account: l.Login, Label: l.Login, Plan: l.Plan}, Saved: &logins[i]})
+		}
+	}
+	slices.SortStableFunc(cards, func(a, b planCard) int { return a.priority() - b.priority() })
+	return cards
+}
+
+func (c planCard) priority() int {
+	for _, h := range c.Hosts {
+		if h.Status == "broken" || h.Status == "error" || h.Status == "expiring" {
+			return 0
+		}
+	}
+	if c.Saved != nil && c.Saved.Health != "ok" && c.Saved.Health != "disabled" {
+		return 0
+	}
+	return 1
 }
 
 func usageAPI(reg *fleet.Registry) http.HandlerFunc {
@@ -320,8 +378,12 @@ func hostAuthLabel(now time.Time, h fleet.PlanHost) string {
 		return name + " · stale"
 	case "active":
 		return name + " · active"
-	default:
+	case "standby":
 		return name + " · standby"
+	case "inactive":
+		return name + " · inactive"
+	default:
+		return name + " · status unknown"
 	}
 }
 

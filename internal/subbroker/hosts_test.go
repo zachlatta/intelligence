@@ -362,7 +362,7 @@ func TestLeaseHostPDWAccess(t *testing.T) {
 	}
 }
 
-// The Credentials page sends only {host, providers}: editing them keeps the host's PDW access.
+// The Plans page sends only {host, providers}: editing them keeps the host's PDW access.
 // Turning PDW access on with only {host, pdw} keeps the host's providers (its Antigravity lease
 // stays). A new host still gets the defaults.
 func TestSetLeaseHostKeepsWhatIsOmitted(t *testing.T) {
@@ -383,7 +383,7 @@ func TestSetLeaseHostKeepsWhatIsOmitted(t *testing.T) {
 	if _, err := f.broker.SetLeaseHost(ctx, f.acct, LeaseHost{Host: "linux-1", Kind: "host", Providers: all, PDW: &on}); err != nil {
 		t.Fatal(err)
 	}
-	// the Credentials page edits providers, sending no pdw
+	// the Plans page edits providers, sending no pdw
 	h, err := f.broker.SetLeaseHost(ctx, f.acct, LeaseHost{Host: "linux-1", Kind: "host", Providers: []string{Claude, Antigravity}})
 	read()
 	if err != nil || !pdw || h.PDW == nil || !*h.PDW {

@@ -17,7 +17,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/secretbox"
 )
 
-// Browser enrollment: a broker login signed in from the Credentials page, with the provider's own
+// Browser enrollment: a broker login signed in from the Plans page, with the provider's own
 // CLI OAuth client and PKCE, the way the CLI's "paste the code" sign-in works. StartEnroll gives
 // the provider's authorize URL and an opaque ticket (the PKCE verifier and state, sealed for the
 // account, valid 15 minutes, so the server keeps nothing between the two steps); the browser

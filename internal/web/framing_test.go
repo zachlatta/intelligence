@@ -171,7 +171,7 @@ func TestPagesAreFramedOnlyByThisSite(t *testing.T) {
 				csp, xfo = "frame-ancestors 'none'", "DENY"
 			}
 			want := http.StatusOK
-			if strings.HasPrefix(pattern, "/bots-next") {
+			if strings.HasPrefix(pattern, "/bots-next") || pattern == "/credentials" {
 				want = http.StatusFound
 			}
 			in := get(t, h, path, nil)

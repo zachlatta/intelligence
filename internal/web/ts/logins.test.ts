@@ -339,3 +339,23 @@ describe("logins.ts", () => {
     expect(got).toEqual({ title: "Hosts · Intelligence", notes: [], posts: [] });
   });
 });
+
+test("Plans distinguishes unreadable alert and history queries from empty results", async () => {
+  const dom = installDom({
+    url: "https://intelligence.test/usage",
+    html: '<body><main><section hidden><table id="login-history"><tbody></tbody></table></section></main></body>',
+  });
+  try {
+    Object.defineProperty(dom.document, "readyState", { configurable: true, value: "complete" });
+    const g = globalThis as Record<string, unknown>;
+    g.fetch = async () => ({ ok: false, status: 503, text: async () => "private diagnostic" });
+    loadTSModule("logins.ts");
+    await tick(10);
+    const page = dom.document.body.textContent;
+    expect(page).toContain("Login alerts unavailable");
+    expect(page).toContain("Agent history unavailable");
+    expect(page).not.toContain("private diagnostic");
+  } finally {
+    await dom.cleanup();
+  }
+});

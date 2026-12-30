@@ -736,9 +736,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/broker/leases/{id}/revoke", a.write(a.revokeBrokerLease))
 	mux.HandleFunc("POST /api/broker/hosts", a.write(a.setBrokerLeaseHost))
 	mux.HandleFunc("DELETE /api/broker/hosts/{host}", a.write(a.removeBrokerLeaseHost))
-	// the Credentials page: every broker login, its health and leases (reads are SQL)
+	// Plans includes the broker's logins and leases. Keep old bookmarks working.
 	mux.HandleFunc("GET /credentials.js", credentialsScript)
-	mux.HandleFunc("GET /credentials", a.page(func(v viewer) http.HandlerFunc { return credentialsPage(cfg, v) }))
+	mux.HandleFunc("GET /credentials", a.page(func(viewer) http.HandlerFunc { return credentialsRedirect }))
 	// the SSH targets page (linked from Account): V2 SSH targets, reviewed and registered through /api/ssh-targets
 	mux.HandleFunc("GET /ssh_targets.js", sshTargetsScript)
 	mux.HandleFunc("GET /ssh-targets", a.page(func(v viewer) http.HandlerFunc { return sshTargetsPage(cfg, v) }))
@@ -794,7 +794,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /logins.js", loginsScript)
 	mux.HandleFunc("GET /hostalerts.js", hostAlertsScript)
 	workflowDagRoutes(mux)
-	mux.HandleFunc("GET /usage", a.page(func(v viewer) http.HandlerFunc { return usagePage(cfg, v.reg) }))
+	mux.HandleFunc("GET /usage", a.page(func(v viewer) http.HandlerFunc { return usagePage(cfg, v) }))
 	mux.HandleFunc("GET /resources", a.page(func(v viewer) http.HandlerFunc { return hostResourcesPage(cfg, v.reg) }))
 	hosts := a.page(func(v viewer) http.HandlerFunc { return homePage(cfg, v) })
 	mux.HandleFunc("GET /hosts", func(w http.ResponseWriter, r *http.Request) {

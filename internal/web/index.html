@@ -232,7 +232,7 @@
 <div id="tree">
 {{if or .Plans.Plans .Plans.Problems}}
 <section class="plans card">
-  <div class="card-head"><h2>Plans</h2><a href="/usage">View usage history →</a></div>
+  <div class="card-head"><h2>Plans</h2><a href="/usage">View plans and logins →</a></div>
   {{range .Plans.Problems}}<p class="banner">{{.}}</p>{{end}}
   {{range .Plans.Plans}}<div class="plan">{{template "plan" (planAt $.Now .)}}</div>{{end}}
 </section>

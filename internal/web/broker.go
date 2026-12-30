@@ -220,7 +220,7 @@ func (a *app) revokeBrokerLeases(v viewer) http.HandlerFunc {
 	}
 }
 
-// The Credentials page's writes (signed in). Its reads are SQL: broker_login_health,
+// The Plans page's writes (signed in). Its reads are SQL: broker_login_health,
 // devbox_credential_leases and broker_lease_hosts. No answer carries a token.
 
 // brokerLoginAnswer answers a broker login: 200, or the error.

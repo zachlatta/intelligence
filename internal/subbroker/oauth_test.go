@@ -175,7 +175,7 @@ func TestBrowserEnrollAntigravityIsCLIOnly(t *testing.T) {
 
 // A browser-enrolled Claude login's file is what Claude Code itself writes after sign-in: the
 // CLI's scopes, the plan and rate-limit tier from the profile (api/oauth/profile), and the sign-in's
-// end from refresh_token_expires_in, so leases carry a plan and the Credentials page shows one.
+// end from refresh_token_expires_in, so leases carry a plan and the Plans page shows one.
 func TestBrowserEnrollClaudeReadsTheProfile(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 2, 20, 0, 0, 0, time.UTC)

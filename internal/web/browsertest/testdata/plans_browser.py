@@ -1,0 +1,116 @@
+"""Real pages on a throwaway database. Broker writes are intercepted in the browser."""
+import sys
+from urllib.parse import urlparse
+from playwright.sync_api import sync_playwright, expect
+
+base, name, value = sys.argv[1:4]
+
+
+def check(browser, width, scheme):
+    ctx = browser.new_context(viewport={"width": width, "height": 820}, color_scheme=scheme, has_touch=width < 600)
+    ctx.add_cookies([{"name": name, "value": value, "url": base}])
+    page = ctx.new_page()
+    page.set_default_timeout(5000)
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    for anchor in ["", "#hosts", "#leases", "#provider-claude", "#provider-antigravity"]:
+        page.goto(base + "/credentials?days=30" + anchor)
+        target = anchor or "#credentials"
+        expect(page).to_have_url(base + "/usage?days=30" + target)
+        expect(page.locator(target)).to_be_in_viewport()
+    page.goto(base + "/credentials")
+    expect(page).to_have_url(base + "/usage#credentials")
+    page.goto(base + "/credentials#enroll-claude")
+    expect(page.locator("#enroll-claude")).to_be_visible()
+    page.reload()
+    expect(page.locator("#enroll-claude")).to_be_visible()
+    page.goto(base + "/usage?days=7")
+    expect(page.locator(".segmented .on")).to_have_text("7d")
+    expect(page.locator("#login-history")).to_contain_text("Test task")
+    card = page.locator(".plan-card")
+    for item in ["login broken", "82% left", "Provider unavailable", "How to fix"]:
+        expect(card).to_contain_text(item)
+    page.locator('[data-act=reenroll]').click()
+    box = page.locator("#enroll-claude")
+    expect(box.locator("[name=login]")).to_have_value("user@example.com")
+    expect(box.locator("[name=file-login]")).to_have_value("user@example.com")
+    expect(box.locator("[data-step=finish]")).to_be_hidden()
+    box.locator("summary").click()
+    box.locator("[name=file]").fill("private input")
+    requests = []
+
+    def refuse(route):
+        requests.append(urlparse(route.request.url).path)
+        route.fulfill(status=400, json={"error": "private input"})
+
+    page.route("**/api/broker/**", refuse)
+    box.locator("[data-act=file]").click()
+    expect(box.locator("[name=file]")).to_have_value("")
+    expect(page.locator("#progress")).to_contain_text("failed")
+    assert page.evaluate("""document.querySelector('#progress').getBoundingClientRect().top >=
+                          document.querySelector('.topbar').getBoundingClientRect().bottom""")
+    assert "private input" not in page.content() + page.url
+    assert requests == ["/api/broker/enroll/file"]
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    wide = page.locator("main .table-wrap, main .card, main .row").evaluate_all(
+        "els => els.filter(e => e.scrollWidth > e.clientWidth + 1).map(e => e.id || e.className)")
+    assert not wide, wide
+    if width < 600:
+        # SVG text scales with the chart. Check actual painted size and bounds.
+        assert card.locator(".axis").evaluate_all("""axes => axes.length && axes.every(axis => {
+            const text = axis.getBoundingClientRect(), card = axis.closest('.card').getBoundingClientRect();
+            return text.height >= 10 && text.left >= card.left && text.right <= card.right;
+        })""")
+        small = page.locator('main button:visible, main .segmented a, main summary:visible, .hosts-providers label').evaluate_all(
+            "els => els.filter(e => e.getBoundingClientRect().height < 44).map(e => e.textContent)")
+        assert not small, small
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    page.locator("[data-act=remove]").click()
+    assert len(requests) == 1
+    if width == 1440 and scheme == "light":
+        # No network sign-in. Supply only a synthetic ticket, intercept the tab
+        # and exercise edits, refused submissions and the success reload.
+        page.evaluate("window.open = () => null")
+        page.route("**/api/broker/enroll/start", lambda r: r.fulfill(
+            json={"authorizeUrl": "https://example.com/", "ticket": "test-ticket"}))
+        box.locator("[data-act=start]").click()
+        code = box.locator("[name=code]")
+        code.fill("private input")
+        box.locator("[name=login]").fill("other@example.com")
+        expect(code).to_be_hidden()
+        expect(code).to_have_value("")
+        box.locator("[data-act=start]").click()
+        code.fill("private input")
+        box.locator("[data-act=finish]").click()
+        expect(page.locator("#progress")).to_contain_text("failed")
+        expect(code).to_have_value("")
+        assert requests[-1] == "/api/broker/enroll/finish"
+        assert "private input" not in page.content() + page.url + page.evaluate(
+            "JSON.stringify([localStorage, sessionStorage, history.state])")
+        page.route("**/api/broker/enroll/finish", lambda r: r.fulfill(status=201, json={}))
+        code.fill("new input")
+        with page.expect_event("load"):
+            box.locator("[data-act=finish]").click()
+        expect(page).to_have_url(base + "/usage?days=7")
+        expect(box).to_be_hidden()
+        expect(code).to_have_value("")
+        page.locator(".login-alert.broken").get_by_role("button", name="Dismiss").click()
+        page.reload()
+        expect(card).to_contain_text("How to fix")
+        expect(page.locator(".login-alert.broken")).to_have_count(0)
+    if width == 390 and scheme == "dark":
+        with page.expect_event("load"):
+            page.get_by_role("button", name="Mark fixed").click()
+        expect(card).not_to_contain_text("login broken")
+        expect(page.locator(".login-alert.broken")).to_have_count(0)
+    assert not errors, errors
+    ctx.close()
+    print(width, scheme, "passed")
+
+
+with sync_playwright() as p:
+    browser = p.chromium.launch()
+    for size in [1440, 390]:
+        for theme in ["light", "dark"]:
+            check(browser, size, theme)
+    browser.close()

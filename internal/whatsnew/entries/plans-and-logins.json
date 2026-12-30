@@ -1,0 +1,8 @@
+{
+  "id": "plans-and-logins",
+  "released": "2026-12-30",
+  "title": "Manage logins on Plans",
+  "summary": "Open Plans (⌘5) to check quota, see which hosts use each login and sign in again if a refresh fails. Add logins and manage host leases below the charts.",
+  "media": "plans-and-logins.png",
+  "mediaAlt": "Plans shows remaining weekly and five-hour quota, a failed refresh, the Sign in again button and the host using the login."
+}

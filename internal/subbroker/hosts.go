@@ -22,7 +22,7 @@ var ErrNoLease = errors.New("no such live lease in this account")
 
 // Host kinds the broker leases to on its own.
 const (
-	KindHost   = "host"   // a long-lived host, added by hand from the Credentials page
+	KindHost   = "host"   // a long-lived host, added by hand from the Plans page
 	KindDevbox = "devbox" // an ephemeral devbox, added when it turns ready
 )
 

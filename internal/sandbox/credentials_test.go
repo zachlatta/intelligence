@@ -44,7 +44,7 @@ func TestPrepareCredentialsFailsLoudWhenUnleased(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "codex", "someone@example.com")
 	_, err := PrepareCredentials([]string{"CODEX_HOME=" + dir, "INTELLIGENCE_CREDENTIALS_DIR=" + dir, "INTELLIGENCE_LOGIN=codex:someone@example.com"}, 200*time.Millisecond)
-	if err == nil || !strings.Contains(err.Error(), "codex:someone@example.com") || !strings.Contains(err.Error(), "not leased") {
+	if err == nil || !strings.Contains(err.Error(), "codex:someone@example.com") || !strings.Contains(err.Error(), "not leased") || !strings.Contains(err.Error(), "Plans") {
 		t.Fatalf("err %v", err)
 	}
 	// no login bound: nothing to wait for, nothing scrubbed

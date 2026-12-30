@@ -15,7 +15,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
-// The Credentials page's writes, signed in: enroll a login from a pasted credential file, refresh
+// The Plans page's writes, signed in: enroll a login from a pasted credential file, refresh
 // it now, turn it off and on, lease to a long-lived host on its own, end one lease, remove the
 // login. No answer ever carries a token; a host's key can do none of it.
 func TestBrokerManageRoutes(t *testing.T) {
@@ -109,9 +109,9 @@ func TestBrokerManageRoutes(t *testing.T) {
 	}
 }
 
-// The Credentials page lists every broker login by provider with its health and leases, and each
+// The Plans page lists every broker login by provider with its health and leases, and each
 // host with what it is leased; it shows no token.
-func TestCredentialsPage(t *testing.T) {
+func TestPlansCredentials(t *testing.T) {
 	t.Parallel()
 	h, d := dbServerWithSecrets(t, testSecretBox(t))
 	keyOf(t, h, "linux-1")
@@ -128,7 +128,7 @@ func TestCredentialsPage(t *testing.T) {
 		t.Fatalf("lease host: %d %s", rec.Code, rec.Body)
 	}
 	_ = d
-	rec := call(t, h, http.MethodGet, "/credentials", "", nil)
+	rec := call(t, h, http.MethodGet, "/usage", "", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("page: %d %s", rec.Code, rec.Body)
 	}
@@ -150,7 +150,7 @@ func TestCredentialsPage(t *testing.T) {
 }
 
 // A server without agy's Google OAuth client refuses an Antigravity upload (it would fail at its
-// first refresh) and its Credentials page says what to set; with the client, it takes it.
+// first refresh) and its Plans page says what to set; with the client, it takes it.
 func TestAntigravityUploadNeedsTheGoogleClient(t *testing.T) {
 	t.Parallel()
 	agy := `{"token":{"access_token":"up-agy","refresh_token":"up-agy-refresh","expiry":"` + time.Now().Add(50*time.Minute).Format(time.RFC3339) + `"}}`
@@ -161,7 +161,7 @@ func TestAntigravityUploadNeedsTheGoogleClient(t *testing.T) {
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "BROKER_ANTIGRAVITY_CLIENT_ID") || strings.Contains(rec.Body.String(), "up-agy") {
 		t.Fatalf("upload without the client: %d %s", rec.Code, rec.Body)
 	}
-	page := call(t, h, http.MethodGet, "/credentials", "", nil).Body.String()
+	page := call(t, h, http.MethodGet, "/usage", "", nil).Body.String()
 	if !strings.Contains(page, "cannot refresh Antigravity logins") {
 		t.Errorf("page does not say the server cannot refresh Antigravity")
 	}
@@ -174,12 +174,12 @@ func TestAntigravityUploadNeedsTheGoogleClient(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, "/api/broker/enroll/file", string(body), sameOriginFetch); rec.Code != http.StatusCreated {
 		t.Fatalf("upload with the client: %d %s", rec.Code, rec.Body)
 	}
-	if page := call(t, h, http.MethodGet, "/credentials", "", nil).Body.String(); strings.Contains(page, "cannot refresh Antigravity logins") {
+	if page := call(t, h, http.MethodGet, "/usage", "", nil).Body.String(); strings.Contains(page, "cannot refresh Antigravity logins") {
 		t.Errorf("page says the server cannot refresh Antigravity, with the client set")
 	}
 }
 
-// TestCredentialsPageBrowser serves the Credentials page with throwaway logins (two Claude, two
+// TestCredentialsPageBrowser serves the Plans page with throwaway logins (two Claude, two
 // Codex, one Antigravity, one of them failing to refresh), a long-lived host leased to on its own
 // and a devbox, then runs CREDENTIALS_SCRIPT (a browser driver) against it, for the What's New
 // demo: CREDENTIALS_SCRIPT=driver.py CREDENTIALS_OUT=dir go test -run TestCredentialsPageBrowser

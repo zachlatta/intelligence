@@ -51,7 +51,7 @@ func PrepareCredentials(env []string, wait time.Duration) ([]string, error) {
 			break
 		}
 		if !time.Now().Before(deadline) {
-			return nil, fmt.Errorf("login %s is not leased to this host: no credential file in %s after %s (is `intelligence host` syncing broker leases, and is the login enabled for this host on the Credentials page?)",
+			return nil, fmt.Errorf("login %s is not leased to this host: no credential file in %s after %s (is `intelligence host` syncing broker leases, and is the login enabled for this host on the Plans page?)",
 				login, dir, wait)
 		}
 		time.Sleep(min(250*time.Millisecond, time.Until(deadline)+time.Millisecond))

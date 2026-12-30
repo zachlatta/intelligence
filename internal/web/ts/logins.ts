@@ -86,6 +86,18 @@ function story(a: LoginAlert): string {
   return plural(a.interrupted, "agent turn", "agent turns") + " failed on it" + (parts.length ? ": " + parts.join(", ") + "." : ".");
 }
 
+function repair(a: LoginAlert, title: string): HTMLDetailsElement {
+  const how = el("details", "fix");
+  how.append(el("summary", "", title), el("p", "", a.fix));
+  if (a.command) {
+    const pre = el("pre", "cmd");
+    pre.append(el("code", "", a.command));
+    how.append(pre);
+  }
+  if (a.kind === "broken" && a.message) how.append(el("p", "said", (a.source === "meter" ? "The host's meter said: " : "The provider said: ") + a.message));
+  return how;
+}
+
 function note(a: LoginAlert): HTMLDivElement {
   const broken = a.kind === "broken";
   const box = el("div", "login-alert " + (broken ? "broken" : "expiring"));
@@ -101,15 +113,7 @@ function note(a: LoginAlert): HTMLDivElement {
   else what.append(". Renew it before then, or every agent using it stops.");
   const s = broken ? story(a) : "";
   if (s) what.append(el("span", "story", " " + s));
-  const how = el("details", "fix");
-  how.append(el("summary", "", "How to fix"), el("p", "", a.fix));
-  if (a.command) {
-    const pre = el("pre", "cmd");
-    pre.append(el("code", "", a.command));
-    how.append(pre);
-  }
-  if (broken && a.message) how.append(el("p", "said", (a.source === "meter" ? "The host's meter said: " : "The provider said: ") + a.message));
-  what.append(how);
+  what.append(repair(a, "How to fix"));
   box.append(what);
   const cmd = a.command;
   if (cmd) {
@@ -131,6 +135,7 @@ function note(a: LoginAlert): HTMLDivElement {
       fixed.disabled = true;
       try {
         await resolveLoginIncident(incidentId, "marked fixed from " + location.pathname);
+        if (document.getElementById("login-history")) location.reload();
         box.remove();
       } catch {
         fixed.disabled = false;
@@ -158,13 +163,26 @@ function note(a: LoginAlert): HTMLDivElement {
 
 const BROKEN_TITLE = "⚠ Login broken · ";
 
+function unavailable(message: string): void {
+  document.getElementById("login-history")?.closest("main")?.prepend(el("p", "banner", message));
+}
+
 async function alerts(): Promise<void> {
   const rows = await sql(`SELECT kind, incident_id, host, provider, login, label, reason, message, fix, command, first_step, source,
     since, expires_at, interrupted, waiting, recovered, stuck FROM login_alerts ORDER BY kind, since`);
-  if (!rows) return;
+  if (!rows) return unavailable("Login alerts unavailable.");
   const keys = ["kind", "incident_id", "host", "provider", "login", "label", "reason", "message", "fix", "command", "first_step",
     "source", "since", "expires_at", "interrupted", "waiting", "recovered", "stuck"];
   const all = rows.map((row) => Object.fromEntries(keys.map((k, i) => [k, row[i]])) as unknown as LoginAlert);
+  // Dismissing a banner doesn't repair the login. Keep host-specific
+  // instructions on its card, even after the banner has been hidden.
+  for (const card of document.querySelectorAll<HTMLElement>(".plan-card")) {
+    for (const a of all) {
+      if (a.source !== "broker" && a.login && a.login === card.dataset.account && a.provider === card.dataset.provider) {
+        card.querySelector(".repairs")?.append(repair(a, "How to fix the login on " + a.host));
+      }
+    }
+  }
   // An alert that ended is forgotten, so the same login failing again shows again.
   const kept = dismissed();
   const current = new Set(all.map(alertKey));
@@ -189,7 +207,8 @@ async function history(): Promise<void> {
   const rows = await sql(`SELECT x.at, x.host, x.provider, coalesce(nullif(i.login, ''), '?'), coalesce(nullif(x.title, ''), x.agent_id),
     x.model, x.status, x.outcome, x.run_id::text, x.agent_id, i.resolved_at
     FROM agent_interruptions x LEFT JOIN login_incidents i ON i.id = x.incident_id ORDER BY x.at DESC LIMIT 50`);
-  if (!rows || !rows.length) return;
+  if (!rows) return unavailable("Agent history unavailable.");
+  if (!rows.length) return;
   const body = table.querySelector("tbody") as HTMLTableSectionElement;
   for (const [at, host, provider, login, who, model, status, outcome, run, agent, fixed] of rows) {
     const tr = el("tr");
@@ -202,13 +221,17 @@ async function history(): Promise<void> {
     st.append(el("span", "badge " + (status === "waiting" ? "orange" : status === "gave_up" || status === "expired" ? "red" : ""), statusWords[status] || status));
     if (outcome) st.title = outcome;
     tr.append(el("td", "", when(at)), el("td", "", host), el("td", "mono", login + (fixed ? "" : " (broken)")), agentCell, st);
+    for (const cell of tr.cells) cell.dataset.label = body.closest("table")?.tHead?.rows[0]?.cells[cell.cellIndex]?.textContent ?? "";
     body.append(tr);
   }
   (table.closest("section") as HTMLElement).hidden = false;
 }
 
 async function run(): Promise<void> {
-  await Promise.all([alerts().catch(console.warn), history().catch(console.warn)]);
+  await Promise.all([
+    alerts().catch(() => unavailable("Login alerts unavailable.")),
+    history().catch(() => unavailable("Agent history unavailable.")),
+  ]);
 }
 
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", run);

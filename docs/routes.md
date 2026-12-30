@@ -216,9 +216,13 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   default), a new git worktree each run or the directory, archive on finish, a run limit, an end, and run once now.
   The prompt takes dictation as the new agent form does.
   Each of these pages sends its commands to the commands API and follows them through `/api/sql`.
-- `GET /usage?days=7` (1 to 365): every login with a chart of each window's used % over the days,
-  and its weekly peaks (the four newest, with older weeks folded). Above them, the agents a broken login stopped
-  (Broken logins and login recovery, above).
+- `GET /usage?days=7` opens Plans (⌘5). Choose 1 to 365 days of history. Each login shows
+  quota left, resets, host and refresh health, sign-in actions, a chart of usage by window and
+  weekly peaks (four recent weeks, with older weeks folded). Interrupted agents, login setup,
+  hosts, live leases and model groups follow.
+- `GET /credentials` redirects signed-in browsers to Plans. The browser keeps the original
+  query and fragment, defaulting to `#credentials` for setup. Bookmarks for `#provider-claude`,
+  `#provider-codex`, `#provider-antigravity`, `#hosts` and `#leases` work there too.
 - `GET /api/usage`: the logins and their windows, as JSON.
 - `GET /resources?hours=1` (1 to 2160; it was `/hosts`, which still sends a link with `hours` here), the Host monitoring tab: each host's CPU, memory,
   load, disk busy time and disk throughput charts, its load averages, disk I/O now and filesystems
@@ -709,7 +713,7 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/broker/leases/revoke` with `{"host", "reason"}` (`teardown` or `manual`, the
   default): signed-in session only. Ends every live lease of the host; `{"revoked": n}`.
 - `POST /api/broker/hosts` with `{"host", "providers", "leaseHours", "pdw"}`: signed-in session
-  only (the Credentials page's **Lease**). The broker leases the host those providers' logins on
+  only (**Lease to this host** on Plans under Hosts). The broker leases the host those providers' logins on
   its own and renews each lease before it ends (`broker_lease_hosts`); with `"pdw": true` the host
   also gets read-only PDW (Subscription broker's PDW access, above). A new host defaults
   to `["claude", "codex"]`, 24-hour leases and no PDW access; on a host already there, an omitted
@@ -802,4 +806,3 @@ mail credential is the read-only token of an email trigger's mailbox (above).
 Notes, step reports and transcripts render file-share images inline; other image origins and local
 paths remain placeholders. Existing local-path notes must be republished by an agent on the host
 that still holds the files; the server cannot recover them from a path alone.
-

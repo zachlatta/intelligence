@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Plans · Intelligence</title>
+<script src="/credentials.js" defer></script>
 <script src="/model-groups.js" defer></script>
 {{template "css"}}
 <style>
@@ -17,28 +18,87 @@
     background: var(--bg-subtle); cursor: pointer; user-select: none; }
   .more-peaks > summary:hover { color: var(--fg); }
   .more-peaks[open] > summary { border-bottom: 1px solid var(--line); }
+  main { overflow-wrap: anywhere; }
+  main [id] { scroll-margin-top: 4rem; }
+  main .badge { max-width: 100%; height: auto; min-height: 1.35rem; white-space: normal; line-height: 1.3; }
+  .saved-login { margin: .65rem 0; border-top: 1px solid var(--line); padding-top: .65rem; font-size: 13px; }
+  .acts, .enroll .row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+  .saved-login dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10rem,100%), 1fr)); gap: .6rem; margin: .5rem 0 .85rem; }
+  .saved-login dt { color: var(--muted); font-size: 12px; }
+  .saved-login dd { margin: .1rem 0 0; }
+  .prov-note { margin: .65rem 1.1rem; color: var(--muted); font-size: 13px; }
+  .warn { color: var(--red); }
+  .enroll { display: none; padding: .9rem 1.1rem; border-top: 1px solid var(--line); }
+  .enroll.open { display: block; }
+  .enroll .row { padding: .5rem 0; border: 0; }
+  .enroll .row[hidden] { display: none; }
+  .enroll input { min-width: 0; width: 100%; flex: 1 1 14rem; }
+  .enroll code, .repairs code { user-select: all; white-space: pre-wrap; }
+  .steps { padding-left: 1.25rem; font-size: 13px; }
+  main summary { cursor: pointer; }
+  .repairs { font-size: 13px; color: var(--fg-2); }
+  .repairs summary { color: var(--accent); padding: .45rem 0; }
+  .repairs pre { white-space: pre-wrap; }
+  #credentials { margin-top: 2rem; }
+  #credentials h2 { margin: 0; font-size: 1.2rem; }
+  #progress { position: sticky; top: calc(var(--topbar-h) + .5rem); z-index: 2; background: var(--panel); padding: .75rem; border: 1px solid var(--line); border-radius: var(--radius); }
+  #progress:empty { display: none; }
+  .hosts-providers label { display: inline-flex; align-items: center; gap: .3rem; margin-right: .6rem; }
+  main .table th { white-space: normal; }
+  @media (max-width: 52rem) {
+    .chart { overflow: visible; }
+    .chart .axis { font-size: clamp(12px, 40px - 4.8vw, 25px); }
+    .table:not(.peaks-table), .table:not(.peaks-table) :is(tbody,tr,td) { display: block; }
+    .table:not(.peaks-table) thead { display: none; }
+    .table:not(.peaks-table) tr { border-top: 1px solid var(--line); padding: .5rem 0; }
+    .table:not(.peaks-table) td { width: auto; text-align: left; white-space: normal; border: 0; padding: .2rem 1rem; }
+    .table td[data-label]::before { content: attr(data-label); display: inline-block; color: var(--muted); min-width: 6rem; margin-right: .35rem; }
+    .peaks-table { table-layout: fixed; }
+    .peaks-table :is(th,td):nth-child(n) { width: auto; padding: .5rem; }
+  }
+  @media (max-width: 40rem) {
+    #plans { align-items: center; }
+    #plans .actions { order: 1; width: 100%; display: grid; grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 40rem), (pointer: coarse) {
+    main :is(.btn, summary, select, input:not([type=checkbox])), .hosts-providers label, .login-alert :is(button,summary) { min-height: 44px; }
+    .segmented a { display: grid; place-items: center; min-height: 44px; min-width: 44px; }
+    .enroll input { font-size: 16px; }
+  }
 </style>
 </head>
 <body>
 {{template "top" "/usage"}}
 <main class="container page mid">
-<div class="page-head">
-  <div><h1>Plans</h1><p class="sub">How much of each login's windows was used over time, and its weekly peaks.</p></div>
-  <a class="btn sm" href="/credentials" title="The plan logins Intelligence holds and leases to hosts">Credentials</a>
+<div class="page-head" id="plans">
+  <h1>Plans</h1>
+  <div class="actions">
+    <a class="btn sm" href="#credentials">Add a login</a>
+    <a class="btn sm" href="#hosts">Hosts</a>
+    <a class="btn sm" href="#leases">Live leases</a>
+    <a class="btn sm" href="#model-groups">Model groups</a>
+  </div>
   <nav class="segmented" aria-label="Range">{{range $d := (list 1 7 30 90)}}<a href="/usage?days={{$d}}"{{if eq $d $.Days}} class="on"{{end}}>{{$d}}d</a>{{end}}</nav>
 </div>
 {{range .Problems}}<p class="banner">{{.}}</p>{{end}}
-{{template "modelgroups" "inline"}}
-<section class="card" hidden>
-  <div class="card-head"><h2>Agents stopped by a broken login</h2></div>
-  <div class="table-wrap"><table class="table" id="login-history">
-    <thead><tr><th>When</th><th>Host</th><th>Login</th><th>Agent</th><th>What Intelligence did</th></tr></thead>
-    <tbody></tbody>
-  </table></div>
-</section>
+{{if .PlanError}}<p class="banner">Plan readings unavailable.</p>{{end}}
+{{if .HistoryError}}<p class="banner">Usage history unavailable.</p>{{end}}
+{{if .PeakError}}<p class="banner">Weekly peaks unavailable.</p>{{end}}
+{{if .BrokerOff}}<p class="banner">Login refresh is not configured. The server needs a secrets key to save or refresh logins.</p>{{end}}
+{{if .LoginError}}<p class="banner">Saved logins unavailable. Refresh status and leased hosts are unknown.</p>{{end}}
+<p id="progress" role="status"></p>
 {{range .Cards}}
-<section class="card">
-  <div class="plan-wrap">{{template "plan" (planAt $.Now .Plan)}}</div>
+<section class="card plan-card" data-provider="{{.Provider}}" data-account="{{.Account}}">
+  <div class="plan-wrap">
+    {{template "plan" (planAt $.Now .Plan)}}
+    {{if not .Windows}}<p class="meta">Quota unknown. {{if $.PlanError}}Readings unavailable.{{else}}No reading yet.{{end}}</p>{{end}}
+    <div class="repairs"></div>
+    {{if .Saved}}
+      {{if or (ne .Label .Saved.Login) (and .Saved.Plan (ne .Saved.Plan .Plan.Plan))}}<p class="meta">Saved as {{.Saved.Login}} {{.Saved.Plan}}</p>{{end}}
+      {{template "saved-login" .Saved}}
+    {{else if $.LoginError}}<p class="meta">Saved login status unknown.</p>
+    {{else}}<p class="meta">No matching saved login. Refresh status unknown.</p>{{end}}
+  </div>
   {{if .Chart}}
   <div class="chart-wrap">
   {{.Chart}}
@@ -61,8 +121,17 @@
   {{end}}
 </section>
 {{else}}
-<p class="empty-state">No host has read any plan yet.</p>
+{{if not (or .PlanError .LoginError)}}<p class="empty-state">No host has read any plan yet. Add a login below.</p>{{end}}
 {{end}}
+<section class="card" hidden>
+  <div class="card-head"><h2>Agents stopped by a broken login</h2></div>
+  <div class="table-wrap"><table class="table" id="login-history">
+    <thead><tr><th>When</th><th>Host</th><th>Login</th><th>Agent</th><th>What Intelligence did</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+</section>
+{{template "credentials" .}}
+{{template "modelgroups" "inline"}}
 <footer title="{{.Version}}">version {{.Short}}</footer>
 </main>
 </body>
