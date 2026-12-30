@@ -213,7 +213,7 @@ func (d *Detector) proposeContainerPool(ctx context.Context, prov Provider, acco
 	if pp.NeedRAMGiB > quoteReq.MinRAMGiB {
 		quoteReq.MinRAMGiB = pp.NeedRAMGiB
 	}
-	if quoteReq.Skip, err = refusedListings(ctx, d.DB, prov.Name(), now); err != nil {
+	if quoteReq.Skip, err = refusedListings(ctx, d.DB, prov.Name(), now, false); err != nil {
 		return Proposal{}, false, err
 	}
 	spec, err := prov.Quote(ctx, quoteReq)

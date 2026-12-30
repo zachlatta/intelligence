@@ -92,8 +92,8 @@ func (r *Reconciler) notifyOrderPause(ctx context.Context, inst Instance, pauseI
 	if id == pauseID {
 		r.sendPushes(ctx, []pushItem{{accountID: inst.AccountID, msg: webpush.Message{
 			Title: "Hetzner refuses devbox orders",
-			Body: fmt.Sprintf("It refused several listings in a row, so the account needs something: look in Hetzner Robot (https://robot.hetzner.com). "+
-				"A long queue proposes no devbox for up to %d h.", int(math.Ceil(until.Sub(now).Hours()))),
+			Body: fmt.Sprintf("It refused several listings in a row. The account may have as many servers as Hetzner allows it: one that ends makes room within about an hour. "+
+				"A box you approved is ordered again by itself for 3 h; a long queue proposes no other for up to %d h. More is in Hetzner Robot (https://robot.hetzner.com).", int(math.Ceil(until.Sub(now).Hours()))),
 			URL: "/hosts#devboxes",
 			Tag: fmt.Sprintf("devbox-refused-%d", id),
 		}}})
@@ -106,10 +106,11 @@ const orderedSince = `EXISTS (SELECT 1 FROM devbox_instances o
 	WHERE o.provider = f.provider AND (o.provider_order_id <> '' OR o.provider_instance_id <> '')
 	AND (o.order_placed_at >= f.refused_at OR (o.order_placed_at IS NULL AND o.created_at > f.refused_at)))`
 
-// Quotes and orders skip both sold and refused listings until the cooldown ends.
-func refusedListings(ctx context.Context, q queryRunner, provider string, now time.Time) ([]string, error) {
+// Quotes and orders skip both sold and refused listings until the cooldown ends. An order that is placed again skips
+// only the sold ones (again): what was refused then was the account's order, for any listing.
+func refusedListings(ctx context.Context, q queryRunner, provider string, now time.Time, again bool) ([]string, error) {
 	rows, err := q.Query(ctx, `SELECT DISTINCT product_id FROM devbox_listing_refusals
-		WHERE provider = $1 AND retry_after > $2 ORDER BY product_id`, provider, now)
+		WHERE provider = $1 AND retry_after > $2 AND (code = $3 OR NOT $4) ORDER BY product_id`, provider, now, soldOutCode, again)
 	if err != nil {
 		return nil, err
 	}

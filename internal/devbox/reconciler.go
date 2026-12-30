@@ -88,6 +88,7 @@ type ProvisionOpts struct {
 	SpendCapUSD  float64       // default the account's limit per box; never above SpendLimits' ceiling
 	Repos        []RepoSpec    // repositories to clone and register before ready (ignored for container-only)
 	AutoApproved bool          // true when approved by guarded auto-approve (audited in devbox_instance_events)
+	Again        bool          // the provider would not sell the box of this approval before (orderAgain)
 }
 
 // Instance is a provisioned devbox row returned by Provision.
@@ -434,7 +435,7 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 		return Instance{}, createJob{}, err
 	}
 
-	return inst, createJob{prov: prov, spec: spec, hostKey: hostKey, spendCap: spendCap, hardUntil: hardExpires, token: token}, nil
+	return inst, createJob{prov: prov, spec: spec, hostKey: hostKey, spendCap: spendCap, hardUntil: hardExpires, token: token, again: opts.Again}, nil
 }
 
 // recordStep sets the box's provisioning step and adds it to its history, in one statement, while
@@ -466,9 +467,10 @@ func (r *Reconciler) failProvision(ctx context.Context, inst Instance, token str
 	return pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
 			SET state = 'failed', delete_reason = 'provision_failed', last_error = $2, create_lease_until = NULL,
-			    accrued_usd = CASE WHEN `+neverOrdered+` AND NOT $4 THEN 0 ELSE accrued_usd END
+			    accrued_usd = CASE WHEN `+neverOrdered+` AND NOT $4 THEN 0 ELSE accrued_usd END,
+			    not_sold_at = CASE WHEN `+neverOrdered+` AND $5 THEN $6::timestamptz END
 			WHERE id = $1 AND create_token = $3 AND state IN ('provisioning', 'bootstrapping')`, inst.ID, cause.Error(), token,
-			errors.Is(cause, ErrMaybeOrdered))
+			errors.Is(cause, ErrMaybeOrdered), notSold(cause), r.now())
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}

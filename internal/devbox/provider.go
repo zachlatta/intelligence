@@ -129,6 +129,8 @@ type CreateReq struct {
 	SpendCapUSD float64
 	// Skip are listings never to order (QuoteRequest.Skip).
 	Skip []string
+	// OneListing stops at the first listing that the provider refuses to sell, instead of trying others.
+	OneListing bool
 	// RefreshSkip reloads provider cooldowns before choosing each replacement.
 	RefreshSkip func(context.Context) ([]string, error)
 	// Resume is set when a Create for this box was interrupted (its server process restarted): go on

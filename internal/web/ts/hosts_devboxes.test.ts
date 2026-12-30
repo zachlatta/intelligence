@@ -324,6 +324,7 @@ describe("hosts/devboxes.ts", () => {
       expect(text(".dbx-proposal")).toContain("8c · 64 GB · $0.18/h");
       expect(text(".dbx-proposal")).toContain("2 runs queued on host-1 for 6m");
       expect(text(".dbx-proposal")).toContain("acme/app");
+      expect(text(".dbx-proposal")).toContain("ordered again by itself for 3 hours");
       expect(text(".dbx-proposal [data-mode=\"until\"]")).toContain("27m");
 
       section.querySelector<HTMLButtonElement>(".dbx-approve")!.click();

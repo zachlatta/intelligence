@@ -487,6 +487,11 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   Sold listings and 412 refusals share a limit of three replacements per approval. Both order
   outcomes put the listing on a 24-hour cooldown in `devbox_listing_refusals`. Only 412s count
   toward a pause in automatic proposals. The server verifies its lease before each order POST.
+  A box that a person approved and that nobody would sell (refused or sold out, `devbox_instances.not_sold_at`) is
+  ordered again by itself for three hours after the approval: 15 minutes later, then 30, then each hour, one listing at
+  a time (Robot takes 20 orders a day), within the same price, spend cap and times and the limits as they are then. Each
+  try is a box of its own; the last one is the proposal's (`internal/devbox/order_again.go`). Hetzner refuses every listing
+  while the account has as many servers as it may have, and for up to about an hour after one is canceled.
   The first recorded placement (`order_placed_at`) ends earlier pauses. A failed provision
   sends a notice only if its pause is still current. A clean shutdown before the first POST lets
   the next process start the order. Shutdown between unsuccessful attempts ends provisioning

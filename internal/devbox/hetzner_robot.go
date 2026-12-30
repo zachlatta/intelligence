@@ -784,6 +784,9 @@ func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (st
 		}
 	}
 	for range maxOrderReplacements {
+		if req.OneListing && lastRefusal != nil {
+			break
+		}
 		l, ok, err := p.pickEquivalent(ctx, req, tried)
 		if err != nil {
 			return RobotTransaction{}, listing{}, err

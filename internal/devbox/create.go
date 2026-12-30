@@ -63,6 +63,7 @@ type createJob struct {
 	hardUntil time.Time
 	token     string // this Create's create_token
 	resume    Resume
+	again     bool // the provider would not sell the box of this approval before (orderAgain)
 }
 
 // newHostKey mints a box's Intelligence host key and the hash host_keys keeps of it: the key
@@ -219,7 +220,7 @@ func (r *Reconciler) createWith(ctx context.Context, inst *Instance, job createJ
 		return createdRef{}, fmt.Errorf("the fleet's claude models: %w", err)
 	}
 	refreshSkip := func(ctx context.Context) ([]string, error) {
-		return refusedListings(ctx, r.DB, job.prov.Name(), r.now())
+		return refusedListings(ctx, r.DB, job.prov.Name(), r.now(), job.again)
 	}
 	skip, err := refreshSkip(ctx)
 	if err != nil {
@@ -240,6 +241,7 @@ func (r *Reconciler) createWith(ctx context.Context, inst *Instance, job createJ
 		SSHAuthorizedKeys: authKeys,
 		ClaudeModels:      models,
 		Resume:            job.resume,
+		OneListing:        job.again,
 	})
 	return createdRef{ref, len(authKeys) > 0}, err
 }
@@ -275,6 +277,9 @@ func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst *Instance
 	}
 	req.OnOrderRefused = func(ctx context.Context, refused *OrderRefusedError) error {
 		lastRefusal = refused
+		if req.OneListing { // the first try counted against the listing and the account
+			return nil
+		}
 		fctx, cancel := freshCtx(ctx)
 		defer cancel()
 		var err error

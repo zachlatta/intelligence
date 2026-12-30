@@ -279,6 +279,9 @@ func (d *Detector) Run(ctx context.Context) {
 		if _, err := d.Detect(bounded); err != nil && ctx.Err() == nil {
 			log.Printf("devbox detector: %v", err)
 		}
+		if err := d.orderAgain(bounded); err != nil && ctx.Err() == nil {
+			log.Printf("devbox detector: %v", err)
+		}
 		cancel()
 		select {
 		case <-ctx.Done():
@@ -601,7 +604,7 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 	if err != nil {
 		return Proposal{}, false, err
 	}
-	if quoteReq.Skip, err = refusedListings(ctx, d.DB, prov.Name(), now); err != nil {
+	if quoteReq.Skip, err = refusedListings(ctx, d.DB, prov.Name(), now, false); err != nil {
 		return Proposal{}, false, err
 	}
 	spec, err := prov.Quote(ctx, quoteReq)
@@ -964,7 +967,7 @@ func (d *Detector) checkListing(ctx context.Context, accountID int64, proposalID
 		req.SpendCapUSD = *opts.SpendCapUSD
 	}
 	req.HardExpiresAt = ComputeHardExpiresAt(now, time.Duration(hardMin)*time.Minute, req.SpendCapUSD, req.Spec.HourlyUSD)
-	if req.Skip, err = refusedListings(ctx, d.DB, req.Spec.Provider, now); err != nil {
+	if req.Skip, err = refusedListings(ctx, d.DB, req.Spec.Provider, now, false); err != nil {
 		return err
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -1142,32 +1145,8 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 		return Instance{}, ErrProposalNotPending
 	}
 
-	hostName := NewHostName(d.HostNamePrefix, now)
-	// Create (a Robot order and install, usually 5 to 10 min) runs on in the background, outside
-	// ctx: the caller is an HTTP request, and closing its tab must not cancel an approved box.
-	inst, err := d.Reconciler.StartProvision(ctx, accountID, hostName, spec, ProvisionOpts{
-		ProposalID:   proposalID,
-		Runtime:      runtime,
-		Pool:         pool,
-		IdleTimeout:  time.Duration(idleMin) * time.Minute,
-		HardLifetime: time.Duration(hardMin) * time.Minute,
-		SpendCapUSD:  spendCap,
-		Repos:        finalRepos,
-	}, func(_ Instance, _ error) {
-		// Provision recorded the outcome (provider id, or failed with last_error); show it.
-		nctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		d.notifyProposalChanged(nctx, accountID)
-	})
-	if err != nil {
-		d.notifyProposalChanged(ctx, accountID)
-		return Instance{}, err
-	}
-	if _, err := d.DB.Exec(ctx, `UPDATE devbox_proposals SET devbox_id = $2 WHERE id = $1`, proposalID, inst.ID); err != nil {
-		return inst, err
-	}
-	d.notifyProposalChanged(ctx, accountID)
-	return inst, nil
+	return d.provisionApproved(ctx, accountID, proposalID, approvedBox{spec: spec, runtime: runtime, pool: pool, idleMin: idleMin, hardMin: hardMin,
+		spendCap: spendCap, repos: finalRepos}, now)
 }
 
 // Wait is for tests: ApproveProposal returns before Create, which finishes on its own.
