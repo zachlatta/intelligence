@@ -39,6 +39,12 @@ func TestReviewGoFlags(t *testing.T) {
 		{"", []string{"./pkg", "-args", "-foo"}, false, false},
 		{"", []string{"./pkg", "--", "-json"}, false, false},
 		{"", []string{"-run", "-json"}, true, false},
+		{"", []string{"-json", "--test.run", "-json=false"}, true, true},
+		{"", []string{"-test.list=TestFoo"}, false, false},
+		{"", []string{"--test.list", "TestFoo", "-test.list="}, true, false},
+		{"", []string{"-test.bench", "."}, false, false},
+		{"", []string{"--test.fuzztime=1s"}, false, false},
+		{"", []string{"-test.short", "-buildvcs", "-test.paniconexit0", "-json"}, true, true},
 		{"", []string{"-C", "-json", "./..."}, true, false},
 		{"", []string{"-json", "--json=false"}, true, false},
 		{`"-ldflags=-s -json -w"`, nil, true, false},
@@ -51,6 +57,26 @@ func TestReviewGoFlags(t *testing.T) {
 		observe, raw, _, _ := reviewGoFlags(tc.defaults, tc.args)
 		if observe != tc.observe || raw != tc.raw {
 			t.Errorf("GOFLAGS=%q args=%q: observe=%v raw=%v", tc.defaults, tc.args, observe, raw)
+		}
+	}
+}
+
+func TestReviewGoFlagValues(t *testing.T) {
+	t.Parallel()
+	for _, name := range strings.Fields(`run skip count cpu parallel timeout shuffle blockprofile blockprofilerate
+		coverprofile cpuprofile memprofile memprofilerate mutexprofile mutexprofilefraction outputdir trace`) {
+		for _, prefix := range []string{"-", "-test.", "--test."} {
+			observe, raw, _, _ := reviewGoFlags("", []string{"-json", prefix + name, "-json=false"})
+			if !observe || !raw {
+				t.Errorf("%s%s value changed JSON mode", prefix, name)
+			}
+		}
+	}
+	for _, name := range strings.Fields(`o exec vet p asmflags compiler buildmode gcflags gccgoflags mod modfile overlay
+		installsuffix ldflags pgo pkgdir tags toolexec debug-actiongraph debug-runtime-trace debug-trace covermode coverpkg`) {
+		observe, raw, _, _ := reviewGoFlags("", []string{"-" + name, "-json"})
+		if !observe || raw {
+			t.Errorf("-%s value changed JSON mode", name)
 		}
 	}
 }
@@ -71,7 +97,7 @@ func TestReviewGoCommands(t *testing.T) {
 	write("go.mod", "module example.org/demo\n")
 	const readTest = `package demo
 import "testing"
-func TestRead(t *testing.T){ t.Log("quiet output") }
+func TestReviewGoQuiet(t *testing.T){ t.Log("quiet output") }
 `
 	write("read_test.go", readTest)
 	write("nested/read_test.go", readTest)
@@ -130,6 +156,13 @@ func main(){
 		args                 []string
 	}{
 		{"launchers", "-list=.", "json", []string{"run", "./cmd/testgate", "run", "./cmd/testcapacity", "test", "-list=", "-json"}},
+		{"repository capacity", "-p=2", "quiet", []string{"scripts/with-test-capacity", "--package", "go", "test", "-C", dir}},
+		{"saved JSON", "GOFLAGS=-json -count=1", "json", []string{"test"}},
+		{"saved listing", "GOFLAGS=-json -list=TestReviewGoQuiet", "list", []string{"test"}},
+		{"clear saved listing", "GOFLAGS=-list=TestFoo", "quiet", []string{"test", "-list="}},
+		{"skip value", "", "json", []string{"test", "-C", "nested", "-json", "-test.skip", "-json=false", "./..."}},
+		{"test listing", "", "list", []string{"test", "-test.list=TestReviewGoQuiet"}},
+		{"empty test listing", "", "quiet", []string{"test", "-test.list="}},
 		{"clear explicit", "", "quiet", []string{"test", "-list", ".", "--list", ""}},
 		{"list", "", "list", []string{"test", "-list=Test"}},
 		{"inherited listing", "-list=Test", "list", []string{"test"}},
@@ -149,8 +182,26 @@ func main(){
 			if args[len(args)-1] != "./..." {
 				args = append(args, ".")
 			}
-			cmd := exec.CommandContext(t.Context(), shim, append(args, "-p=1", "-count=1")...)
-			cmd.Dir, cmd.Env = dir, withEnv(env, "GOFLAGS="+tc.defaults)
+			binary, cwd := shim, dir
+			cmdEnv := withEnv(env, "GOFLAGS="+tc.defaults)
+			if strings.HasPrefix(tc.defaults, "GOFLAGS=") {
+				settings := filepath.Join(t.TempDir(), "goenv")
+				if err := os.WriteFile(settings, []byte(tc.defaults+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				cmdEnv = withEnv(withoutEnv(env, "GOFLAGS"), "GOENV="+settings)
+			}
+			capacity := args[0] == "scripts/with-test-capacity"
+			if capacity {
+				// Run the real launcher from the repository with a private package slot.
+				binary, cwd, args = args[0], "../..", args[1:]
+				locks := t.TempDir()
+				cmdEnv = withEnv(withoutEnv(cmdEnv, "INTELLIGENCE_TEST_CAPACITY_HELD"),
+					"INTELLIGENCE_TEST_CAPACITY_DIR="+locks, "INTELLIGENCE_TEST_LEGACY_LOCK="+filepath.Join(locks, "legacy"),
+					"INTELLIGENCE_TEST_SLOTS=2", "DBUS_SESSION_BUS_ADDRESS=unix:path="+filepath.Join(locks, "absent"))
+			}
+			cmd := exec.CommandContext(t.Context(), binary, append(args, "-p=1", "-count=1")...)
+			cmd.Dir, cmd.Env = cwd, cmdEnv
 			var stderr bytes.Buffer
 			cmd.Stderr = &stderr
 			stdout, err := cmd.Output()
@@ -161,8 +212,11 @@ func main(){
 			if err != nil {
 				t.Fatalf("%v: %s", err, stderr.String())
 			}
+			if capacity && !strings.Contains(stderr.String(), "test capacity acquired") {
+				t.Fatalf("capacity launcher bypassed: %s", stderr.String())
+			}
 			if tc.mode == "list" {
-				if len(seen) != 0 || !bytes.Contains(stdout, []byte("TestRead")) {
+				if len(seen) != 0 || !bytes.Contains(stdout, []byte("TestReviewGoQuiet")) {
 					t.Fatalf("listing: %d reports, %q", len(seen), stdout)
 				}
 				return
@@ -187,6 +241,7 @@ func main(){
 		{"test", "-list"}, {"test", "-skip"}, {"test", "-parallel"}, {"test", "-p"},
 		{"test", "-json=0", ".", "-run"},
 		{"test", "-C"}, {"test", "-C", "nested", "-run"},
+		{"test", "-test.skip"},
 	} {
 		arg := args[len(args)-1]
 		t.Run("missing "+arg, func(t *testing.T) {

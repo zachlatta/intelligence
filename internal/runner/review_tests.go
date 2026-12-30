@@ -84,16 +84,16 @@ func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool, 
 		if arg == "--" {
 			return false, false, false, 0
 		}
-		if strings.HasPrefix(arg, "--") {
-			arg = arg[1:]
+		if !strings.HasPrefix(arg, "-") {
+			continue
 		}
-		name, value, hasValue := strings.Cut(arg, "=")
+		name, value, hasValue := strings.Cut(strings.TrimPrefix(arg[1:], "-"), "=")
 		switch name {
-		case "-c", "-args", "-bench", "-benchmem", "-benchtime", "-fuzz", "-fuzztime", "-fuzzminimizetime":
+		case "c", "args":
 			return false, false, false, 0
-		case "-C", "-list", "-test.list":
+		case "C", "list", "test.list":
 			// Go consumes -C and its directory before parsing any other flags.
-			if name == "-C" && i != nDefaults {
+			if name == "C" && i != nDefaults {
 				return false, false, false, 0
 			}
 			if !hasValue {
@@ -103,12 +103,12 @@ func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool, 
 				}
 				value = flags[i]
 			}
-			if name == "-C" {
+			if name == "C" {
 				jsonAt = i - nDefaults + 1
 			} else {
 				list = value
 			}
-		case "-json", "-v", "-test.v":
+		case "json", "v", "test.v":
 			on := true
 			if hasValue {
 				var err error
@@ -116,7 +116,7 @@ func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool, 
 					return false, false, false, 0
 				}
 			}
-			if name == "-json" {
+			if name == "json" {
 				raw = on
 				if i >= nDefaults {
 					jsonAt = i - nDefaults + 1
@@ -124,9 +124,24 @@ func reviewGoFlags(defaults string, args []string) (observe, raw, verbose bool, 
 			} else {
 				verbose = on
 			}
-		case "-run", "-skip", "-ldflags", "-gcflags", "-asmflags", "-tags", "-exec", "-toolexec":
+		case "o", "exec", "vet", "p", "asmflags", "compiler", "buildmode", "gcflags", "gccgoflags",
+			"mod", "modfile", "overlay", "installsuffix", "ldflags", "pgo", "pkgdir", "tags", "toolexec",
+			"debug-actiongraph", "debug-runtime-trace", "debug-trace", "covermode", "coverpkg":
 			if !hasValue {
-				i++ // a selector or build argument can itself look like a flag
+				i++ // a build argument can itself look like a flag
+			}
+		default:
+			// Only flags forwarded to the test binary have test. aliases.
+			// As in cmd/go/internal/test, booleans never take a separate value.
+			switch strings.TrimPrefix(name, "test.") {
+			case "bench", "benchmem", "benchtime", "fuzz", "fuzztime", "fuzzminimizetime":
+				return false, false, false, 0
+			case "run", "skip", "count", "cpu", "parallel", "timeout", "shuffle", "blockprofile",
+				"blockprofilerate", "coverprofile", "cpuprofile", "memprofile", "memprofilerate",
+				"mutexprofile", "mutexprofilefraction", "outputdir", "trace":
+				if !hasValue {
+					i++
+				}
 			}
 		}
 	}
@@ -169,8 +184,8 @@ func reviewTests(ctx context.Context, dir string, args, env []string, client *ht
 	}
 	defaults := envOf(env, "GOFLAGS")
 	if defaults == "" && envOf(env, "GOENV") != "off" {
-		// Go also reads defaults saved by go env -w.
-		settings := exec.CommandContext(ctx, "go", "env", "GOFLAGS")
+		// A saved -json also affects go env. Request the plain flag string.
+		settings := exec.CommandContext(ctx, "go", "env", "-json=false", "GOFLAGS")
 		settings.Dir, settings.Env = dir, env
 		if b, err := settings.Output(); err == nil {
 			defaults = string(b)
