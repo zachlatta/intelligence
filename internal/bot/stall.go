@@ -91,6 +91,12 @@ func (e *Engine) checkStall(ctx context.Context, x running, now time.Time) (bool
 		if stopped {
 			handled = true
 			if len(check.Actions) > 0 {
+				// The command alone is not a handoff. Only after verification
+				// does this stop need its own notice, even on a retry whose
+				// original failure was already reported.
+				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET tool_handoff=true, retry_alerted_at=NULL WHERE id=$1`, t.ID); err != nil {
+					return nil, err
+				}
 				p, err := failTurnTx(ctx, tx, t.Account, t.ID, "Stopped after no progress. Check the saved actions and files before continuing. Do not repeat completed or uncertain actions.", now)
 				return addPending(nil, p), err
 			}

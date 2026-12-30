@@ -90,13 +90,14 @@ type Turn struct {
 	// past its limit and was stopped (time_limit.go).
 	LimitMinutes int  `json:"limitMinutes,omitempty"`
 	TimedOut     bool `json:"timedOut,omitempty"`
+	toolHandoff  bool // verified stop after tool use, distinct from a hard timeout
 }
 
 const turnColumns = `id::text, account_id, bot_id::text, thread_id::text, kind, model_class, routine_id::text, goal_id::text, goal_round, goal_phase, status, outcome, replied,
 	notify_count, host, provider, model, agent_id, summary, error, created_at, started_at, finished_at,
 	start_failures, ` + startDue + `, start_failed, start_uncertain, retry_of_turn_id::text, exclude_model,
 	from_owner, coalesce(asked_message_id, 0), reports, topic_id::text, reply_held_at IS NOT NULL AND NOT replied,
-	coalesce(turn_limit_minutes, 0), timed_out`
+	coalesce(turn_limit_minutes, 0), timed_out, tool_handoff IS TRUE`
 
 // startDue is when a queued turn's next start is due (NULL: at once). A topic's turn has it in a
 // column of its own: a server from before Channels, which must not start one, reads start_retry_at.
@@ -107,7 +108,7 @@ func scanTurn(row pgx.Row) (Turn, error) {
 	err := row.Scan(&t.ID, &t.Account, &t.BotID, &t.ThreadID, &t.Kind, &t.ModelClass, &t.RoutineID, &t.GoalID, &t.GoalRound, &t.GoalPhase, &t.Status, &t.Outcome, &t.Replied,
 		&t.NotifyCount, &t.Host, &t.Provider, &t.Model, &t.AgentID, &t.Summary, &t.Error, &t.CreatedAt, &t.StartedAt, &t.FinishedAt,
 		&t.StartFailures, &t.StartRetryAt, &t.StartFailed, &t.StartUncertain, &t.RetryOfTurnID, &t.ExcludeModel, &t.FromOwner, &t.AskedMessageID, &t.Reports, &t.TopicID, &t.Held,
-		&t.LimitMinutes, &t.TimedOut)
+		&t.LimitMinutes, &t.TimedOut, &t.toolHandoff)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}

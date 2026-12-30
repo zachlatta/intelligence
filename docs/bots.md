@@ -1272,6 +1272,12 @@ turn settling asks for the next as soon as it is due:
   the same verified stop can instead leave a failed turn with its original request open. Its
   `stall_command_id` points to the action list in `commands.args->'ifStalled'->'actions'`, including
   edits and any uncertain shell. Inspect that transcript and the collected files before continuing.
+  Once a stop with an action list has been requested, a later provider error cannot trigger an
+  automatic retry, even if the host refused the stop.
+  A confirmed tool handoff gets one ordinary notice for any input, including system messages and
+  routines. When the failure pauses a routine, the pause notice covers the handoff. The turn audit
+  shows `tool_handoff` and the disposition of that notice. Quiet hours defer delivery and restrictive
+  policies suppress it. The hard-timeout exception applies only at the actual time limit.
   An open shell requires a visible local agent with no surviving tool process. Pending permissions,
   questions, background work, new activity or a final answer block the stop.
   The usual limit still applies to work in progress. Explicit limits and goal rounds keep their own timing.

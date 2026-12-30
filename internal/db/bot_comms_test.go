@@ -53,7 +53,7 @@ func TestChannelsMigrationChangesNothingForABotAtWork(t *testing.T) {
 	exec(`INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, start_retry_at) SELECT 1, bot_id, id, 'message', '2026-12-24 09:00+00' FROM bot_threads`)
 	exec(`INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status, blocked_reason, created_by) SELECT 1, bot_id, id, 'Plan', 'Plan it', 'needs_input', 'Which?', 'owner' FROM bot_threads`)
 	status := `SELECT (to_jsonb(s) - '{allow_emergency_notices,avatar_shape,avatar_color,reflect_enabled,reflect_every_hours,last_reflected_at,last_reflect_turn_id,last_reflect_status,last_reflect_summary,last_reflect_at}'::text[])::text FROM bot_status s`
-	turns := `SELECT string_agg((to_jsonb(t) - '{topic_id,topic_due_at,emergency_notified,held_reply,reply_held_at,away,decision_sent_back_at,agent_wait_since,turn_limit_minutes,wrap_up_command_id,wrap_up_tried_at,wrap_up_at,timed_out,idle_topic_ids,held_command_id,context_tokens,context_window,context_low_at,replaced_agent_id,replaced_agent_host,replaced_archive_command_id,replaced_agent_archived_at,session_id,session_kept_at,session_not_kept,session_dropped_at,handoff_at,handoff_seq,stall_command_id,failure_event_id,start_event_id,failure_notice_state,failure_notice_recorded_at}'::text[])::text, E'\n' ORDER BY created_at, id) FROM bot_turns t`
+	turns := `SELECT string_agg((to_jsonb(t) - '{topic_id,topic_due_at,emergency_notified,held_reply,reply_held_at,away,decision_sent_back_at,agent_wait_since,turn_limit_minutes,wrap_up_command_id,wrap_up_tried_at,wrap_up_at,timed_out,idle_topic_ids,held_command_id,context_tokens,context_window,context_low_at,replaced_agent_id,replaced_agent_host,replaced_archive_command_id,replaced_agent_archived_at,session_id,session_kept_at,session_not_kept,session_dropped_at,handoff_at,handoff_seq,stall_command_id,tool_handoff,failure_event_id,start_event_id,failure_notice_state,failure_notice_recorded_at}'::text[])::text, E'\n' ORDER BY created_at, id) FROM bot_turns t`
 	// without the columns that this migration, the posts and the bot proposal groups after it add at the end
 	needs := `SELECT string_agg((to_jsonb(n) - '{link,post_id,post_bot_id,post_bot_name,post_title,post_body,asker_kind,asker_verified,asker_run_id,asker_host,asker_claimed,reason,operation,group_key,group_count,group_ids,post_request_id}'::text[])::text, E'\n' ORDER BY id) FROM needs_you n`
 	was := map[string]string{status: one(status), turns: one(turns), needs: one(needs)}
@@ -62,7 +62,7 @@ func TestChannelsMigrationChangesNothingForABotAtWork(t *testing.T) {
 	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "")); err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}
-	if one(`SELECT count(*)::text FROM bot_turns WHERE handoff_at IS NOT NULL OR handoff_seq IS NOT NULL OR stall_command_id IS NOT NULL`) != "0" {
+	if one(`SELECT count(*)::text FROM bot_turns WHERE handoff_at IS NOT NULL OR handoff_seq IS NOT NULL OR stall_command_id IS NOT NULL OR tool_handoff IS NOT NULL`) != "0" {
 		t.Error("upgrade checkpointed a turn")
 	}
 	if one(`SELECT count(*)::text FROM bot_turns WHERE failure_event_id IS NOT NULL OR start_event_id IS NOT NULL OR failure_notice_state IS NOT NULL OR failure_notice_recorded_at IS NOT NULL`) != "0" {

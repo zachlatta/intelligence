@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -316,13 +317,18 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 			}
 		}
 		if pausedNow {
-			if t.RetryOfTurnID != nil || t.TimedOut {
+			if t.RetryOfTurnID != nil || t.TimedOut || t.toolHandoff {
 				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
 					return nil, err
 				}
 			}
 			return p, nil
 		}
+	}
+	// A verified tool stop leaves no automatic recovery. Its notice is
+	// independent of who supplied the input, including routine work.
+	if t.toolHandoff {
+		return tryRetryFailedAlertTx(ctx, tx, account, t, why, false, UrgencyNormal, now)
 	}
 	if t.Kind == "goal" || t.GoalID != nil {
 		// Goals alert once through settleGoalTurnTx (and bot_goals.pause_alerted_at when paused).
@@ -506,7 +512,7 @@ func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 		if err := tx.QueryRow(ctx, `SELECT created_by=$2 FROM bot_turns WHERE id=$1`, t.ID, ownerCancelAuthor).Scan(&covered); err != nil {
 			return nil, err
 		}
-	} else if t.AskedMessageID != 0 {
+	} else if !t.toolHandoff && t.AskedMessageID != 0 {
 		if err := tx.QueryRow(ctx, `SELECT NOT EXISTS (
           SELECT 1 FROM bot_turns t CROSS JOIN LATERAL (`+turnQuestions+`) m
           WHERE t.id=$1 AND NOT EXISTS(SELECT 1 FROM bot_followups f WHERE f.asked_message_id=m.id
@@ -524,7 +530,7 @@ func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 	if err != nil {
 		return nil, err
 	}
-	if settled && t.TimedOut {
+	if settled && (t.TimedOut || t.toolHandoff) {
 		card = "" // its message has its answer, but the owner still hears that it was stopped, in a notice of no question
 	} else if settled {
 		_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at=$2 WHERE id=$1`, t.ID, now)
@@ -563,6 +569,10 @@ func retryFailedNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why stri
 	var body string
 	switch t.Kind {
 	case "message", "goal":
+		if t.toolHandoff {
+			title, body = b.Name+" stopped before finishing", detail
+			break
+		}
 		if t.RetryOfTurnID == nil {
 			if providerErr {
 				body = fmt.Sprintf("Your message was not answered because the model provider returned an error: %s", detail)
@@ -592,7 +602,9 @@ func retryFailedNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why stri
 				return nil, err
 			}
 		}
-		if name != "" {
+		if t.toolHandoff {
+			title, body = b.Name+": "+cmp.Or(name, "routine")+" stopped", detail
+		} else if name != "" {
 			title = b.Name + ": " + name + " failed"
 			if providerErr {
 				body = fmt.Sprintf("The routine %q failed on both tries because the model provider returned an error: %s", name, detail)
@@ -635,7 +647,7 @@ func (e *Engine) alertPendingFailures(ctx context.Context) error {
 		  AND finished_at > $1::timestamptz - interval '1 day'
 		  AND (settled_at IS NOT NULL OR kind <> 'goal' AND goal_id IS NULL)
 		  AND (
-		    retry_of_turn_id IS NOT NULL
+		    tool_handoff IS TRUE OR retry_of_turn_id IS NOT NULL
 		    OR timed_out AND kind NOT IN ('goal', 'reflect') AND goal_id IS NULL
 		    OR (NOT start_failed
 		        AND kind IN ('message', 'goal')
@@ -684,7 +696,7 @@ func (e *Engine) alertPendingFailures(ctx context.Context) error {
 					_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
 					return nil, err
 				}
-			} else if t.RetryOfTurnID == nil && !t.TimedOut {
+			} else if t.RetryOfTurnID == nil && !t.TimedOut && !t.toolHandoff {
 				unanswered, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
 				if err != nil {
 					return nil, err
