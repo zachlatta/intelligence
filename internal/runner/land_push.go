@@ -57,12 +57,7 @@ func (m *Manager) landRemote(ctx context.Context, r *run, dir string, push bool)
 	if err != nil || gu.Host == "" || (gu.Scheme != "https" && gu.Scheme != "http") {
 		return "", g, errors.New("this host has no gateway URL to push through")
 	}
-	var t GatewayToken
-	if push {
-		t, err = m.api.deriveLandToken(ctx, r.currentRoot(), r.st.Container, LandTokenTTL)
-	} else {
-		t, err = m.api.deriveRoutes(ctx, r.currentRoot(), r.st.Container, []string{"git"}, LandTokenTTL)
-	}
+	t, err := m.api.deriveLandToken(ctx, r.currentRoot(), r.st.Container, push)
 	if err != nil {
 		return "", g, fmt.Errorf("the land token: %w", err)
 	}
@@ -148,7 +143,7 @@ func copyPack(from *os.File, to string) error {
 // base branch is not where the commit is on any more, so nothing was pushed and the land may try again. record
 // is called right before the push. An error is from before any push.
 func (m *Manager) pushOffer(ctx context.Context, r *run, q LandRequest, setup ownLandSetup, offer LandResult, out string,
-	record func(base, landed string) error) (res LandResult, moved bool, err error) {
+	record func(branch, base, landed string) error) (res LandResult, moved bool, err error) {
 	dir, err := os.MkdirTemp(landReceiptDir(r), "push-")
 	if err != nil {
 		return res, false, err
@@ -194,7 +189,7 @@ func (m *Manager) pushOffer(ctx context.Context, r *run, q LandRequest, setup ow
 	if err := ctx.Err(); err != nil {
 		return res, false, err
 	}
-	if err := record(res.Base, landed); err != nil {
+	if err := record(res.Branch, res.Base, landed); err != nil {
 		return res, false, fmt.Errorf("recording the push: %w", err)
 	}
 	// Once it is sent it goes on when the host client is asked to stop, but not past the land's lease.
@@ -395,7 +390,7 @@ func checkOffer(ctx context.Context, env []string, repo string, q LandRequest, s
 // landOffered is pushOffer for a land in progress. A host client that took the land over from another does not
 // have setup yet.
 func (m *Manager) landOffered(ctx context.Context, r *run, q LandRequest, setup *ownLandSetup, offer LandResult, out string,
-	record func(base, landed string) error) (LandResult, bool, error) {
+	record func(branch, base, landed string) error) (LandResult, bool, error) {
 	if m.cfg.landPush != nil {
 		return m.cfg.landPush(ctx, q, offer)
 	}

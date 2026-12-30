@@ -326,9 +326,8 @@ func TestLandInterruptedDeliveryIsUncertain(t *testing.T) {
 	}
 }
 
-// An exec that fails after the land started (the engine lost the container, a deadline killed
-// it) is uncertain: the runner may have pushed. A runner that says it stopped before any push is
-// not run. Either way the token is gone.
+// A land that ends in the container without a commit made ready pushed nothing, however it ended (killed, a
+// result that is none): only the host pushes, and had not started to. It is the last word on every delivery.
 func TestLandExecFailuresAfterTheStart(t *testing.T) {
 	t.Parallel()
 	h := newLandHost(t, "https://github.com/acme/app")
@@ -336,7 +335,7 @@ func TestLandExecFailuresAfterTheStart(t *testing.T) {
 		return ExecResult{ExitCode: 137, Output: "killed"}, nil
 	}
 	res, err := h.m.Land(t.Context(), landReq(landCmd))
-	if err != nil || res.Outcome != LandUncertain || res.InFlight || res.Pushed {
+	if err != nil || res.Outcome != LandNotRun || !res.Receipt.Settled || !strings.Contains(res.Detail, "killed") {
 		t.Fatalf("killed land: %+v %v", res, err)
 	}
 	q := landReq(landCmd2)
@@ -349,15 +348,24 @@ func TestLandExecFailuresAfterTheStart(t *testing.T) {
 	if err != nil || res.Outcome != LandNotRun || !strings.Contains(res.Detail, "no route") {
 		t.Fatalf("not run: %+v %v", res, err)
 	}
-	// A runner that pushed and could not record its full result: exit 1, a compact uncertain record.
+	// A runner that could not record its full result: exit 1, a compact uncertain record.
 	q = landReq(landCmd2)
 	q.RequestID = 9
 	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
 		writeLand(t, out, LandResult{Outcome: LandUncertain, Sha: landSha, Protocol: LandProtocol, Detail: "could not record its result"})
 		return ExecResult{ExitCode: 1, Output: "intelligence runner land: file too large"}, nil
 	}
-	if res, err := h.m.Land(t.Context(), q); err != nil || res.Outcome != LandUncertain || res.Pushed {
+	if res, err := h.m.Land(t.Context(), q); err != nil || res.Outcome != LandNotRun || res.Pushed {
 		t.Fatalf("unrecorded land: %+v %v", res, err)
+	}
+	// One that contradicts itself.
+	q.RequestID = 10
+	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
+		writeLand(t, out, LandResult{Outcome: LandConflict, Sha: landSha, Protocol: LandProtocol, Attempts: 1, Pushed: true})
+		return ExecResult{}, nil
+	}
+	if res, err := h.m.Land(t.Context(), q); err != nil || res.Outcome != LandNotRun || res.Pushed {
+		t.Fatalf("a result that contradicts itself: %+v %v", res, err)
 	}
 	entries, _ := os.ReadDir(filepath.Join(h.dir, "io"))
 	if len(entries) != 0 {
@@ -445,7 +453,7 @@ func TestLandResultsThatAreNotLands(t *testing.T) {
 	}
 	q := landReq(landCmd)
 	q.Repo = ""
-	if res, err := h.m.Land(t.Context(), q); err != nil || res.Outcome != LandUncertain {
+	if res, err := h.m.Land(t.Context(), q); err != nil || res.Outcome != LandNotRun {
 		t.Fatalf("another commit's result: %+v %v", res, err)
 	}
 }

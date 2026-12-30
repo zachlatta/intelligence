@@ -15,9 +15,8 @@ import (
 	"time"
 )
 
-// overHTTP serves the rig's remote over smart HTTP. Every push reaches it, and the client gets report in
-// place of what it answered.
-func (g *landRig) overHTTP(report string) string {
+// overHTTP serves the rig's remote over smart HTTP. Each push goes to push, with what does one arrival of it.
+func (g *landRig) overHTTP(push func(w http.ResponseWriter, arrive func() *httptest.ResponseRecorder)) http.Handler {
 	g.t.Helper()
 	gitT(g.t, g.remote, "config", "http.receivepack", "true")
 	bin, err := exec.LookPath("git")
@@ -25,52 +24,7 @@ func (g *landRig) overHTTP(report string) string {
 		g.t.Fatal(err)
 	}
 	back := &cgi.Handler{Path: bin, Args: []string{"http-backend"}, Env: []string{"GIT_PROJECT_ROOT=" + filepath.Dir(g.remote), "GIT_HTTP_EXPORT_ALL=1", "REMOTE_USER=run"}}
-	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "git-receive-pack") {
-			back.ServeHTTP(w, r)
-			return
-		}
-		body, _ := io.ReadAll(r.Body)
-		r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(bytes.NewReader(body)), int64(len(body)), nil
-		rec := httptest.NewRecorder()
-		back.ServeHTTP(rec, r)
-		if len(body) <= 4 { // git asks whether it may push, and sends nothing yet
-			w.WriteHeader(rec.Code)
-			_, _ = w.Write(rec.Body.Bytes())
-			return
-		}
-		inner := "\x01"
-		for _, line := range strings.SplitAfter(report, "\n") {
-			if line != "" {
-				inner += fmt.Sprintf("%04x%s", len(line)+4, line)
-			}
-		}
-		inner += "0000"
-		w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
-		_, _ = fmt.Fprintf(w, "%04x%s0000", len(inner)+4, inner)
-	}))
-	g.t.Cleanup(hs.Close)
-	return hs.URL + "/" + filepath.Base(g.remote)
-}
-
-// pushedTwice serves the rig's remote over smart HTTP as a connection that broke does: each push arrives
-// twice, and the client hears only the second answer, which is git's own. together has the second arrive while
-// the first still holds the branch's lock.
-func (g *landRig) pushedTwice(together bool) string {
-	g.t.Helper()
-	gitT(g.t, g.remote, "config", "http.receivepack", "true")
-	if together {
-		hook := filepath.Join(g.remote, "hooks", "reference-transaction")
-		if err := os.WriteFile(hook, []byte("#!/bin/sh\n[ \"$1\" = prepared ] && { touch \"$PWD/holds\"; sleep 2; }\nexit 0\n"), 0o755); err != nil {
-			g.t.Fatal(err)
-		}
-	}
-	bin, err := exec.LookPath("git")
-	if err != nil {
-		g.t.Fatal(err)
-	}
-	back := &cgi.Handler{Path: bin, Args: []string{"http-backend"}, Env: []string{"GIT_PROJECT_ROOT=" + filepath.Dir(g.remote), "GIT_HTTP_EXPORT_ALL=1", "REMOTE_USER=run"}}
-	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "git-receive-pack") {
 			back.ServeHTTP(w, r)
 			return
@@ -83,29 +37,97 @@ func (g *landRig) pushedTwice(together bool) string {
 			back.ServeHTTP(rec, q)
 			return rec
 		}
-		if len(body) > 4 {
-			over := make(chan struct{})
-			go func() { arrive(); close(over) }()
-			if together {
-				for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-					if _, err := os.Stat(filepath.Join(g.remote, "holds")); err == nil {
-						break
-					}
+		if len(body) <= 4 { // git asks whether it may push, and sends nothing yet
+			passOn(w, arrive())
+			return
+		}
+		push(w, arrive)
+	})
+}
+
+func passOn(w http.ResponseWriter, rec *httptest.ResponseRecorder) {
+	for k, v := range rec.Header() {
+		w.Header()[k] = v
+	}
+	w.WriteHeader(rec.Code)
+	_, _ = w.Write(rec.Body.Bytes())
+}
+
+// hears has every push reach the rig's remote, and the client get report in place of what it answered.
+func (g *landRig) hears(report string) http.Handler {
+	g.t.Helper()
+	return g.overHTTP(func(w http.ResponseWriter, arrive func() *httptest.ResponseRecorder) {
+		arrive()
+		answerPush(w, report)
+	})
+}
+
+// answerPush writes report as a remote reports on a push.
+func answerPush(w http.ResponseWriter, report string) {
+	inner := "\x01"
+	for _, line := range strings.SplitAfter(report, "\n") {
+		if line != "" {
+			inner += fmt.Sprintf("%04x%s", len(line)+4, line)
+		}
+	}
+	inner += "0000"
+	w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+	_, _ = fmt.Fprintf(w, "%04x%s0000", len(inner)+4, inner)
+}
+
+// pushedTwice is a connection that broke: each push arrives twice, and the client hears only the second
+// answer, which is git's own. together has the second arrive while the first still holds the branch's lock.
+func (g *landRig) pushedTwice(together bool) http.Handler {
+	g.t.Helper()
+	if together {
+		hook := filepath.Join(g.remote, "hooks", "reference-transaction")
+		if err := os.WriteFile(hook, []byte("#!/bin/sh\n[ \"$1\" = prepared ] && { touch \"$PWD/holds\"; sleep 2; }\nexit 0\n"), 0o755); err != nil {
+			g.t.Fatal(err)
+		}
+	}
+	return g.overHTTP(func(w http.ResponseWriter, arrive func() *httptest.ResponseRecorder) {
+		over := make(chan struct{})
+		go func() { arrive(); close(over) }()
+		if together {
+			for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+				if _, err := os.Stat(filepath.Join(g.remote, "holds")); err == nil {
+					break
 				}
-			} else {
-				<-over
 			}
-			defer func() { <-over }()
+		} else {
+			<-over
 		}
-		rec := arrive()
-		for k, v := range rec.Header() {
-			w.Header()[k] = v
-		}
-		w.WriteHeader(rec.Code)
-		_, _ = w.Write(rec.Body.Bytes())
-	}))
+		defer func() { <-over }()
+		passOn(w, arrive())
+	})
+}
+
+// at serves h, and returns the rig's repository there.
+func (g *landRig) at(h http.Handler) string {
+	g.t.Helper()
+	hs := httptest.NewServer(h)
 	g.t.Cleanup(hs.Close)
 	return hs.URL + "/" + filepath.Base(g.remote)
+}
+
+// landsOver lands a commit that has to be rebased, its push going through h: from the container, for a host
+// from before hosts pushed, or from the host. h is called once all else is in place. moved says whether the branch has something of it.
+func (g *landRig) landsOver(host bool, h func() http.Handler) (res LandResult, moved bool) {
+	g.t.Helper()
+	files := map[string]string{"a.txt": "a\n"}
+	if !host {
+		sha := g.commit(g.clone, "add a", files)
+		before := g.moveMain("add b", map[string]string{"b.txt": "b\n"})
+		url := g.at(h())
+		res = g.land(sha, sha, func(o *LandOptions) { o.PushURL = url })
+		return res, g.remoteMain() != before
+	}
+	p := pushRigOn(g.t, g, "")
+	sha := g.commit(p.clone, "add a", files)
+	before := g.moveMain("add b", map[string]string{"b.txt": "b\n"})
+	p.throughGateway(g.t, h())
+	res = p.land(g.t, p.req(sha))
+	return res, g.remoteMain() != before
 }
 
 // uncertainOf says that res does not take the push for refused, and names the commit that the branch now has.
@@ -119,27 +141,26 @@ func (g *landRig) uncertainOf(res LandResult) {
 	}
 }
 
-func TestRunLandPushThatArrivedTwiceIsUncertain(t *testing.T) {
+func TestLandPushThatArrivedTwiceIsUncertain(t *testing.T) {
 	t.Parallel()
-	for _, together := range []bool{false, true} {
-		t.Run(fmt.Sprintf("together=%v", together), func(t *testing.T) {
-			t.Parallel()
-			g := newLandRig(t, landGates)
-			sha := g.commit(g.clone, "add a", map[string]string{"a.txt": "a\n"})
-			g.moveMain("add b", map[string]string{"b.txt": "b\n"})
-			before, url := g.remoteMain(), g.pushedTwice(together)
-			res := g.land(sha, sha, func(o *LandOptions) { o.PushURL = url })
-			if g.remoteMain() == before {
-				t.Fatal("the push did not arrive")
-			}
-			g.uncertainOf(res)
-		})
+	for _, host := range []bool{false, true} {
+		for _, together := range []bool{false, true} {
+			t.Run(fmt.Sprintf("host=%v/together=%v", host, together), func(t *testing.T) {
+				t.Parallel()
+				g := newLandRig(t, landGates)
+				res, moved := g.landsOver(host, func() http.Handler { return g.pushedTwice(together) })
+				if !moved {
+					t.Fatal("the push did not arrive")
+				}
+				g.uncertainOf(res)
+			})
+		}
 	}
 }
 
 // The remote moved the branch, and what came back does not say so. No such word is a refusal: the land is
 // uncertain, and names its commit. Not even a named refusal is, once the branch has the commit.
-func TestRunLandUnprovenAnswerIsUncertain(t *testing.T) {
+func TestLandUnprovenAnswerIsUncertain(t *testing.T) {
 	t.Parallel()
 	const ng = "unpack ok\nng refs/heads/main "
 	for name, report := range map[string]string{
@@ -157,19 +178,84 @@ func TestRunLandUnprovenAnswerIsUncertain(t *testing.T) {
 		"stale info":      ng + "stale info\n",
 		"a named refusal": ng + "pre-receive hook declined\n",
 	} {
+		for _, host := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/host=%v", name, host), func(t *testing.T) {
+				t.Parallel()
+				g := newLandRig(t, landGates)
+				res, moved := g.landsOver(host, func() http.Handler { return g.hears(report) })
+				if !moved {
+					t.Fatal("the fixture's push did not move the branch")
+				}
+				g.uncertainOf(res)
+			})
+		}
+	}
+}
+
+// What the remote refused by name, or git itself while the branch does not have the commit, was not pushed:
+// the first ends the land, the second is tried again. The branch may have moved on in between.
+func TestHostPushThatWasRefused(t *testing.T) {
+	t.Parallel()
+	const ng = "unpack ok\nng refs/heads/main "
+	for name, tc := range map[string]struct {
+		word    string // the remote's of the first push, which it does not take
+		moves   bool   // and something else lands
+		outcome string
+		tries   int
+	}{
+		"by a hook":                        {"pre-receive hook declined", false, LandPushFailed, 1},
+		"by a rule, as the branch moves":   {"push declined due to repository rule violations", true, LandPushFailed, 1},
+		"for the branch moved":             {"fetch first", true, LandLanded, 2},
+		"for the branch moved, it says":    {"fetch first", false, LandLanded, 2},
+		"for a reason that proves nothing": {"failure", false, LandUncertain, 1},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			g := newLandRig(t, landGates)
-			sha := g.commit(g.clone, "add a", map[string]string{"a.txt": "a\n"})
-			g.moveMain("add b", map[string]string{"b.txt": "b\n"})
-			before, url := g.remoteMain(), g.overHTTP(report)
-			res := g.land(sha, sha, func(o *LandOptions) { o.PushURL = url })
-			if g.remoteMain() == before {
-				t.Fatal("the fixture's push did not move the branch")
+			pushes := 0
+			h := g.overHTTP(func(w http.ResponseWriter, arrive func() *httptest.ResponseRecorder) {
+				if pushes++; pushes > 1 {
+					passOn(w, arrive())
+					return
+				}
+				if tc.moves {
+					g.moveMain("add c", map[string]string{"c.txt": "c\n"})
+				}
+				answerPush(w, ng+tc.word+"\n")
+			})
+			res, _ := g.landsOver(true, func() http.Handler { return h })
+			if res.Outcome != tc.outcome || res.Attempts != tc.tries || pushes != tc.tries || (res.Candidate != "") != (tc.outcome == LandUncertain) {
+				t.Fatalf("land %+v after %d pushes", res, pushes)
 			}
-			g.uncertainOf(res)
+			if tc.outcome == LandLanded && res.Landed != g.remoteMain() {
+				t.Fatalf("landed %s, and the branch is at %s", res.Landed, g.remoteMain())
+			}
 		})
 	}
+}
+
+// Nothing is proven by a branch that cannot be read: git's own rejection is no reason to push again then.
+func TestHostPushRejectedWithTheBranchUnread(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, landGates)
+	pushed := false
+	inner := g.overHTTP(func(w http.ResponseWriter, arrive func() *httptest.ResponseRecorder) {
+		arrive()
+		pushed = true
+		answerPush(w, "unpack ok\nng refs/heads/main fetch first\n")
+	})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if pushed {
+			http.Error(w, "away", http.StatusBadGateway)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	})
+	res, moved := g.landsOver(true, func() http.Handler { return h })
+	if !moved || res.Attempts != 1 {
+		t.Fatalf("moved %v: %+v", moved, res)
+	}
+	g.uncertainOf(res)
 }
 
 // Only a named decision of the remote is a refusal, as a whole: words around it, or another case, are not.

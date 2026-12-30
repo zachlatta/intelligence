@@ -226,7 +226,11 @@ func (l ownLandSetup) explain(res LandResult) LandResult {
 // passed at a gate before (q.Attested). A commit that leaves the file alone, or that puts one back (tried
 // is landAnyEnvironment), has its checks run as they always do.
 func (m *Manager) ownLandChecks(ctx context.Context, r *run, q LandRequest) (ownLandSetup, error) {
-	tried, shown, err := m.api.triedEnvironment(ctx, r, q.Sha, q.RequestID)
+	var tried, shown string
+	err := whileServerAway(ctx, func() (err error) {
+		tried, shown, err = m.api.triedEnvironment(ctx, r, q.Sha, q.RequestID)
+		return err
+	})
 	if err != nil {
 		return ownLandSetup{}, fmt.Errorf("asking the server for the commit's environment try: %w", err)
 	}

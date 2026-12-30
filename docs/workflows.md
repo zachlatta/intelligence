@@ -1435,7 +1435,8 @@ those that go around it (Where a landing goes). A V1 run whose change goes aroun
   routes, derived once there is something to push, living at most 30 minutes, and never given to a
   container (while the server is away, a 502, a 503 or a refused connection, the host asks for it again for
   up to two minutes, within the command's own time, and takes any other answer as it is; a token whose
-  answer was lost is only a hash at the server, which nobody can present); the broker mints a `land` token for it only while the run holds the lease. A file repository
+  answer was lost is only a hash at the server, which nobody can present; it asks so for the commit's
+  environment try and for a token to read the branch with, too); the broker mints a `land` token for it only while the run holds the lease. A file repository
   must have the same path on the host. A branch that moved, also while a check failed, has the commit
   made ready again, up to 5 tries with a jittered backoff. Only a push
   the remote reports moved the branch to the rebased commit is a land (`pushed`); a commit the
@@ -1456,9 +1457,13 @@ those that go around it (Where a landing goes). A V1 run whose change goes aroun
   later or overlapping one waits on the lock and reports the recorded result again (`replayed`),
   running nothing and minting no token; a start with no result (the host client stopped mid-land)
   waits for that land if it still runs in the container, or takes the result it left (Gate
-  attestations, Surviving a host client restart) and pushes the commit if that made one ready, and is `uncertain` when neither can be had, in
-  flight unless the land is known to have exited. The receipt says when the push starts: a land whose
-  host client stopped after that waits for that push to end and is `uncertain`. Nothing runs again. A receipt bound to another
+  attestations, Surviving a host client restart) and pushes the commit if that made one ready. The receipt
+  says when the push starts, and with what commit, on what base and to what branch. A land that ended in the
+  container before that, whatever it left, is `not_run`: only the host pushes, and it had not started to. One that
+  may still run there, or that an older host started, is `uncertain`. A land whose
+  host client stopped after that waits for that push to end and is `uncertain`, with that commit as its
+  `candidate`, so that it can be settled (An uncertain land, below); while that push may still run the host
+  records nothing and does not call its answer `settled`. Nothing runs again. A receipt bound to another
   command, commit or container, or unreadable, is uncertain too; a land granted for another container
   generation or repository runs nothing. The server says which delivery a command is (`attempt`,
   from `commands.attempts`): a redelivery to a host with no record of the run, another container

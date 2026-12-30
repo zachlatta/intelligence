@@ -168,26 +168,31 @@ func (a api) deriveGateway(ctx context.Context, root, container string, provider
 	return GatewayToken(g), err
 }
 
-// deriveLandToken derives a gateway token for one land: the git and land routes only, no
-// provider, living at most ttl. The gateway and the broker push with it only while the run holds
-// the repository's land lease.
-//
-// A server that restarts does not fail the land: a 502, a 503 and a refused connection are asked again
-// for landTokenWait at most, and never past ctx. Any other answer stands. Each ask may mint: a token
-// whose answer was lost is only a hash at the server, which nobody can present, and ends with its ttl.
-func (a api) deriveLandToken(ctx context.Context, root, container string, ttl time.Duration) (GatewayToken, error) {
+// deriveLandToken derives a gateway token for one land, living at most LandTokenTTL and for no provider: the
+// git route, to read, and for push the land route too. The gateway and the broker push with it only while the
+// run holds the repository's land lease. Each ask may mint: a token whose answer was lost is only a hash at the
+// server, which nobody can present, and ends with its time.
+func (a api) deriveLandToken(ctx context.Context, root, container string, push bool) (g GatewayToken, err error) {
+	routes := []string{"git"}
+	if push {
+		routes = append(routes, "land")
+	}
+	err = whileServerAway(ctx, func() error {
+		g, err = a.deriveRoutes(ctx, root, container, routes, LandTokenTTL)
+		return err
+	})
+	return g, err
+}
+
+// whileServerAway asks for what a land needs of the server. One that restarts does not fail the land: after a
+// 502, a 503 or a refused connection it asks again, for landTokenWait at most and never past ctx. Any other
+// answer stands.
+func whileServerAway(ctx context.Context, ask func() error) error {
 	until := time.Now().Add(landTokenWait)
 	for wait := 500 * time.Millisecond; ; wait = min(2*wait, 8*time.Second) {
-		g, err := a.deriveRoutes(ctx, root, container, []string{"git", "land"}, ttl)
-		if err == nil || !serverAway(err) || time.Now().Add(wait).After(until) {
-			return g, err
-		}
-		t := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return g, err
-		case <-t.C:
+		err := ask()
+		if err == nil || !serverAway(err) || time.Now().Add(wait).After(until) || sleepFor(ctx, wait) != nil {
+			return err
 		}
 	}
 }

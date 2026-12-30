@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/cgi"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -347,17 +346,10 @@ func TestHostGivesAnOlderContainerItsRunner(t *testing.T) {
 	}
 }
 
-// The push goes through the gateway, at the address the containers have for it, with a login that no
-// directory or command of the container ever has.
-func TestHostPushesThroughTheGateway(t *testing.T) {
-	t.Parallel()
-	backend := filepath.Join(gitT(t, t.TempDir(), "--exec-path"), "git-http-backend")
-	if _, err := os.Stat(backend); err != nil {
-		t.Skip("git has no http-backend here")
-	}
-	p := newPushRig(t, landGates)
-	gitT(t, p.g.remote, "config", "http.receivepack", "true")
-	var pushes atomic.Int32
+// throughGateway puts the rig's repository on record behind a gateway that serves it with h. The login has to
+// be the push's, and nowhere in the run's directory.
+func (p *pushRig) throughGateway(t *testing.T, h http.Handler) {
+	t.Helper()
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if want := "Basic " + base64.StdEncoding.EncodeToString([]byte("run:igt_landtoken")); r.Header.Get("Authorization") != want {
 			http.Error(w, "no", http.StatusForbidden)
@@ -366,12 +358,8 @@ func TestHostPushesThroughTheGateway(t *testing.T) {
 		if at := holds(t, "igt_landtoken", p.dir); len(at) > 0 {
 			t.Errorf("the push's login is in %v", at)
 		}
-		if strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
-			pushes.Add(1)
-		}
 		r.URL.Path = strings.Replace(r.URL.Path, "/git/acme/app.git", "/"+filepath.Base(p.g.remote), 1)
-		(&cgi.Handler{Path: backend, Env: []string{"GIT_PROJECT_ROOT=" + filepath.Dir(p.g.remote), "GIT_HTTP_EXPORT_ALL=1", "REMOTE_USER=run",
-			"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "HOME=" + filepath.Dir(p.g.remote)}}).ServeHTTP(w, r)
+		h.ServeHTTP(w, r)
 	}))
 	t.Cleanup(gw.Close)
 	_, port, _ := strings.Cut(strings.TrimPrefix(gw.URL, "http://"), ":")
@@ -383,6 +371,18 @@ func TestHostPushesThroughTheGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.restart(t)
+}
+
+// The push goes through the gateway, at the address the containers have for it, with a login that no
+// directory or command of the container ever has.
+func TestHostPushesThroughTheGateway(t *testing.T) {
+	t.Parallel()
+	p := newPushRig(t, landGates)
+	var pushes atomic.Int32
+	p.throughGateway(t, p.g.overHTTP(func(w http.ResponseWriter, arrive func() *httptest.ResponseRecorder) {
+		pushes.Add(1)
+		passOn(w, arrive())
+	}))
 	run := p.eng.exec
 	p.eng.exec = func(ctx context.Context, argv []string, out string) (ExecResult, error) {
 		if p.tokens.Load() != 0 {

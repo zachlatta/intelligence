@@ -564,7 +564,7 @@ exit 1
 		RunID: attemptTestRun, Sha: sha, RequestID: 12,
 		CommandID: attemptTestCmd1, Generation: &g, Repo: "https://github.com/acme/app",
 	})
-	if err != nil || res.Outcome != LandUncertain {
+	if err != nil || res.Outcome != LandNotRun {
 		t.Fatalf("failed land: %+v %v", res, err)
 	}
 	if strings.Contains(res.Detail, "igt_testlandtoken_0123456789abcdef") {

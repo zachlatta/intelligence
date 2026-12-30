@@ -14,6 +14,17 @@ import (
 	"time"
 )
 
+// readies has h's container make the commit ready, and the host push it itself.
+func (h *landHost) readies(t *testing.T) {
+	t.Helper()
+	h.cfg.landPush, h.cfg.GatewayURL = nil, "http://gateway.example.com"
+	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
+		writeLand(t, out, readyResult())
+		return ExecResult{}, nil
+	}
+	h.restart(t)
+}
+
 // answering puts h behind a server that gives the land token's route the answers in turn, the last one
 // again and again; 200 mints. It returns how often the route was asked.
 func (h *landHost) answering(t *testing.T, answers ...int) *atomic.Int32 {
@@ -42,11 +53,8 @@ func (h *landHost) answering(t *testing.T, answers ...int) *atomic.Int32 {
 func TestLandFirstAnswerIsSettled(t *testing.T) {
 	t.Parallel()
 	h := newLandHost(t, "https://github.com/acme/app")
+	h.readies(t)
 	asked := h.answering(t, http.StatusForbidden)
-	h.eng.exec = func(context.Context, []string, string) (ExecResult, error) {
-		t.Error("ran a land without its token")
-		return ExecResult{}, nil
-	}
 	first, err := h.m.Land(t.Context(), landReq(landCmd))
 	if err != nil || first.Outcome != LandNotRun || first.Receipt == nil || !first.Receipt.Settled || first.Receipt.Replayed {
 		t.Fatalf("first: %+v %+v %v", first, first.Receipt, err)
@@ -55,7 +63,7 @@ func TestLandFirstAnswerIsSettled(t *testing.T) {
 	q := landReq(landCmd)
 	q.Redelivery = true
 	again, err := h.m.Land(t.Context(), q)
-	if err != nil || again.Outcome != LandNotRun || !again.Receipt.Settled || !again.Receipt.Replayed || asked.Load() != 1 {
+	if err != nil || again.Outcome != LandNotRun || !again.Receipt.Settled || !again.Receipt.Replayed || asked.Load() != 1 || h.eng.execs.Load() != 1 {
 		t.Fatalf("again: %+v %+v %v (asked %d)", again, again.Receipt, err, asked.Load())
 	}
 }
@@ -120,17 +128,16 @@ func TestLandUnprovenAnswersAreNotSettled(t *testing.T) {
 // refused connection. Any other answer is the server's word and is not asked for twice.
 func TestLandTokenOutlastsAServerRestart(t *testing.T) {
 	t.Parallel()
-	h := newLandHost(t, "https://github.com/acme/app")
-	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
-		writeLand(t, out, pushedResult())
-		return ExecResult{}, nil
-	}
-	asked := h.answering(t, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusOK)
-	if res, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil || res.Outcome != LandLanded || asked.Load() != 3 {
-		t.Fatalf("after a restart: %+v %v (asked %d)", res, err, asked.Load())
+	p := newPushRig(t, landGates)
+	p.throughGateway(t, p.g.overHTTP(func(w http.ResponseWriter, arrive func() *httptest.ResponseRecorder) { passOn(w, arrive()) }))
+	sha := p.g.commit(p.clone, "add a", map[string]string{"a.txt": "a\n"})
+	asked := p.answering(t, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusOK)
+	if res := p.land(t, p.req(sha)); res.Outcome != LandLanded || res.Landed != p.g.remoteMain() || asked.Load() != 3 {
+		t.Fatalf("after a restart: %+v (asked %d)", res, asked.Load())
 	}
 	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError} {
 		h := newLandHost(t, "https://github.com/acme/app")
+		h.readies(t)
 		asked := h.answering(t, code, http.StatusOK)
 		if res, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil || res.Outcome != LandNotRun || asked.Load() != 1 {
 			t.Errorf("%d: %+v %v (asked %d)", code, res, err, asked.Load())
@@ -161,7 +168,7 @@ func TestLandTokenWait(t *testing.T) {
 			_ = srv.Serve(again)
 		}
 	}()
-	g, err := NewAPI("http://"+addr, key, nil).deriveLandToken(t.Context(), "irt_x", "c", time.Minute)
+	g, err := NewAPI("http://"+addr, key, nil).deriveLandToken(t.Context(), "irt_x", "c", true)
 	if lerr := <-up; lerr != nil {
 		t.Skipf("the port was taken: %v", lerr)
 	}
@@ -175,7 +182,7 @@ func TestLandTokenWait(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
 	defer cancel()
 	began := time.Now()
-	_, err = NewAPI(down.URL, key, nil).deriveLandToken(ctx, "irt_x", "c", time.Minute)
+	_, err = NewAPI(down.URL, key, nil).deriveLandToken(ctx, "irt_x", "c", true)
 	if err == nil || !strings.Contains(err.Error(), "502") || time.Since(began) > 5*time.Second {
 		t.Fatalf("a server that stays away: %v after %s", err, time.Since(began))
 	}
@@ -199,6 +206,141 @@ func TestLandUncertainPushNamesItsCommit(t *testing.T) {
 		change(&bad)
 		if LandEvidenceProblem(bad) == "" {
 			t.Errorf("%s: taken", name)
+		}
+	}
+}
+
+// Nor does a restart as the land asks for its commit's try, or as it looks whether the branch moved under a
+// check that failed: that failure would send the run back to its build.
+func TestLandOutlastsARestartBeforeItsPush(t *testing.T) {
+	t.Parallel()
+	for _, away := range []string{"/environment/tries/passed", "/gateway-tokens"} {
+		t.Run(away[1:], func(t *testing.T) {
+			t.Parallel()
+			p := newPushRig(t, landGates)
+			p.throughGateway(t, p.g.overHTTP(func(w http.ResponseWriter, arrive func() *httptest.ResponseRecorder) { passOn(w, arrive()) }))
+			var asked atomic.Int32
+			hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, away) && asked.Add(1) == 1 {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"token": "igt_landtoken", "expires_at": time.Now().Add(time.Hour)})
+			}))
+			t.Cleanup(hs.Close)
+			p.cfg.Server = hs.URL
+			p.restart(t)
+			p.edit = func(_ string, l *LandResult) {
+				if p.tries == 0 { // on a base that another land leaves behind
+					l.Outcome, l.Landed, l.Detail = LandChecksFailed, "", "a required check failed"
+					p.g.moveMain("add b", map[string]string{"b.txt": "b\n"})
+				}
+			}
+			sha := p.g.commit(p.clone, "add a", map[string]string{"a.txt": "a\n"})
+			if res := p.land(t, p.req(sha)); res.Outcome != LandLanded || res.Attempts != 2 || asked.Load() < 2 {
+				t.Fatalf("land %+v (asked %d)", res, asked.Load())
+			}
+		})
+	}
+}
+
+// pushing leaves the receipt of a host client that stopped while it pushed landPushd to branch.
+func (h *landHost) pushing(t *testing.T, branch string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(h.dir, "land"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b := LandReceipt{RequestID: 7, CommandID: landCmd, RunID: landHostRun, Container: "ir-x-g3", Generation: 3, Repo: "https://github.com/acme/app",
+		Sha: landSha, Attested: landSha}
+	if err := writeLandRecord(landRecordPath(filepath.Join(h.dir, "land"), 7), landRecord{Binding: b, State: landPushing, StartedAt: time.Now(),
+		Offer: true, Try: 2, Base: landBase, Landed: landPushd, Branch: branch}); err != nil {
+		t.Fatal(err)
+	}
+	h.eng.exec = func(context.Context, []string, string) (ExecResult, error) {
+		t.Error("it ran again")
+		return ExecResult{}, nil
+	}
+	h.restart(t)
+}
+
+// A push that a stopped host client left names its commit, what that is on and its branch, so that the branch
+// can be asked for it. The host vouches that no delivery pushes only once the push itself is over.
+func TestLandStoppedMidPushNamesItsCommit(t *testing.T) {
+	t.Parallel()
+	again := landReq(landCmd)
+	again.Redelivery = true
+	named := func(res LandResult, branch string) {
+		t.Helper()
+		if res.Outcome != LandUncertain || res.Candidate != landPushd || res.Base != landBase || res.Branch != branch || LandEvidenceProblem(res) != "" {
+			t.Fatalf("%+v: %s", res, LandEvidenceProblem(res))
+		}
+	}
+	for _, branch := range []string{"trunk", ""} { // "": of a host client from before it was kept
+		h := newLandHost(t, "https://github.com/acme/app")
+		h.pushing(t, branch)
+		for i := range 2 {
+			res, err := h.m.Land(t.Context(), again)
+			if err != nil || res.InFlight || !res.Receipt.Settled || res.Receipt.Replayed != (i == 1) {
+				t.Fatalf("%+v %+v %v", res, res.Receipt, err)
+			}
+			named(res, branch)
+		}
+	}
+
+	h := newLandHost(t, "https://github.com/acme/app")
+	h.pushing(t, "main")
+	unlock, err := lockFile(t.Context(), landPushLock(h.m.get(landHostRun), 7)) // its git still runs
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	res, err := h.m.Land(short, again)
+	if err != nil || !res.InFlight || res.Receipt.Settled {
+		t.Fatalf("beside its push: %+v %+v %v", res, res.Receipt, err)
+	}
+	named(res, "main")
+	unlock()
+	if res, err = h.m.Land(t.Context(), again); err != nil || res.InFlight || !res.Receipt.Settled {
+		t.Fatalf("once it is over: %+v %+v %v", res, res.Receipt, err)
+	}
+	named(res, "main")
+}
+
+// Only the host pushes, and says in the receipt when it starts. A land that ended in the container before
+// that pushed nothing on any delivery, however it ended. One that an older host started may have pushed.
+func TestLandThatDiedBeforeItsPushPushedNothing(t *testing.T) {
+	t.Parallel()
+	for _, offer := range []bool{true, false} {
+		for _, tracked := range []bool{true, false} { // whether the container ever had it
+			h := newLandHost(t, "https://github.com/acme/app")
+			h.pushing(t, "")
+			path := landRecordPath(filepath.Join(h.dir, "land"), 7)
+			rec, err := readLandRecord(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec.State, rec.Offer, rec.Base, rec.Landed = landStarted, offer, "", ""
+			if err := writeLandRecord(path, rec); err != nil {
+				t.Fatal(err)
+			}
+			if r := h.m.get(landHostRun); tracked {
+				if err := writeAttemptMeta(attemptMetaPath(r, attemptKindLand, landCmd), attemptMeta{Kind: attemptKindLand, CommandID: landCmd,
+					Container: "ir-x-g3", Sha: landSha, StartedAt: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			again := landReq(landCmd)
+			again.Redelivery = true
+			want := LandUncertain
+			if offer {
+				want = LandNotRun
+			}
+			for range 2 {
+				if res, err := h.m.Land(t.Context(), again); err != nil || res.Outcome != want || !res.Receipt.Settled {
+					t.Fatalf("offer %v, tracked %v: %+v %+v %v", offer, tracked, res, res.Receipt, err)
+				}
+			}
 		}
 	}
 }

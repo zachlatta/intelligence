@@ -142,6 +142,7 @@ func TestUncertainLandSettlesFromTheBranch(t *testing.T) {
 	}
 	for name, tc := range map[string]struct {
 		candidate string
+		inFlight  bool // the host's push may still run
 		unsettled bool // the host does not vouch for its receipt
 		set       func(*heldRig)
 		status    string
@@ -166,6 +167,7 @@ func TestUncertainLandSettlesFromTheBranch(t *testing.T) {
 		"its token still lives":        {candidate: rebased, set: func(g *heldRig) { g.token(g.now, g.now.Add(time.Hour)) }, status: landUncertain},
 		"its token ended a moment ago": {candidate: rebased, set: func(g *heldRig) { ended(g); g.now = g.now.Add(-time.Second) }, status: landUncertain},
 		"its token has no end":         {candidate: rebased, set: func(g *heldRig) { ended(g); g.exec("UPDATE derived_credentials SET expires_at=NULL") }, status: landUncertain},
+		"its push may still run":       {candidate: rebased, inFlight: true, unsettled: true, set: ended, status: landUncertain},
 		"the host does not vouch":      {candidate: rebased, unsettled: true, set: ended, status: landUncertain},
 		"the branch cannot be read":    {candidate: rebased, set: func(g *heldRig) { ended(g); g.unread = true }, status: landUncertain},
 		"the command is not over": {candidate: rebased, set: func(g *heldRig) {
@@ -177,7 +179,9 @@ func TestUncertainLandSettlesFromTheBranch(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			g := newHeldRig(t)
-			g.answer(uncertainPush(tc.candidate), !tc.unsettled)
+			l := uncertainPush(tc.candidate)
+			l.InFlight = tc.inFlight
+			g.answer(l, !tc.unsettled)
 			g.want(landUncertain, true)
 			tc.set(g)
 			g.settle()
