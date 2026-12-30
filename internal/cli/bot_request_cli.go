@@ -23,7 +23,7 @@ type requestOp struct {
 }
 
 var requestOps = map[string]requestOp{
-	"done": {help: "  request done [--turn <id>] --id <message number> --why <text>|@<file>|-\n      Close a request that this bot carries: it is done."},
+	"done": {help: "  request done [--turn <id>] --id <message number> --why <text>|@<file>|-\n      Close a request that this bot carries: it is done. Or, whichever bot carries it, an old one whose end is\n      unknown and that asked for nothing."},
 	"drop": {help: "  request drop [--turn <id>] --id <message number> --why <text>|@<file>|-\n      Close one it carries: it will not be done. The owner is shown why."},
 }
 

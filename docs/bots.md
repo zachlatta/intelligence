@@ -2356,6 +2356,8 @@ LEFT JOIN bot_messages l ON l.id = s.message_id ORDER BY 1, p.at NULLS LAST, p.r
 became of each request of the first seven-day history. Any bot that has read one whose state is `unknown` settles it from its
 own turn, also when another bot carries it. Each way to do so is a file of its own, `request_settle_<op>.go`.
 
+- `intelligence bot request done --id <n> --why <text>` closes one that asked for nothing.
+
 `settled_by_turn_id`, `settled_at` and `settled_why` keep which turn did it, when and why. The same decision again, from
 any bot, changes nothing and answers `"already": true`, also when two bots make it one after the other. A different one is
 refused with a 409 that says what the request is now. Two at the very same moment: one wins, and the other is told to try again.
