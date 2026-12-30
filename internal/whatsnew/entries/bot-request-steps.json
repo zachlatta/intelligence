@@ -1,0 +1,8 @@
+{
+  "id": "bot-request-steps",
+  "released": "2026-12-30",
+  "title": "A bot's chat keeps you posted while its runs land",
+  "summary": "Big requests are often split into a number of runs. The chat where you made the request, on Bots (/bots), now adds a small grey line whenever one of them goes live, fails or is canceled, with a count of the parts that are finished and those still under way. Work that was handed to another bot is counted as well. You get a phone notice only for a failure that no bot or run has picked up.",
+  "media": "bot-request-steps.png",
+  "mediaAlt": "A bot's chat: the owner asks for a garden page, the bot says it started the work, and a small grey line below says which two parts are live and that 2 of 3 parts are done and 1 is still open."
+}

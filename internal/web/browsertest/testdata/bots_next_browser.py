@@ -6421,6 +6421,13 @@ def quick_replies(browser):
         reader.held("the panel of answers")
         app.still()
         expect(panel.get_by_role("button")).to_have_count(3)
+        # a line of the server's own on how far a request is comes after the question, and answers nothing
+        step = f"Live: “Fix <b>the</b> gate {name}”. 1 of 2 parts done, 1 still open."
+        control("sql", q=f"""INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body)
+            SELECT account_id, bot_id, id, 'system', 'system', 'system:request-steps', '{step}' FROM bot_threads WHERE id = '{chief}'""")
+        control("wake", thread=chief)
+        expect(app.chat.locator('[data-role="system"]').last).to_have_text(step)
+        expect(panel.get_by_role("button")).to_have_count(3)
         check(app.scroller("b => b.scrollHeight - b.clientHeight - b.scrollTop") <= 2, "the answers hide the end of the question")
         shots(app, f"options-{name}")
         if name == "phone":

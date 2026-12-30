@@ -789,7 +789,9 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 	for i := range msgs {
 		msgs[i].Post = postOf[msgs[i].ID]
 		render := func(s string) string { return botMessageHTML(s, files) }
-		if msgs[i].Role == "bot" && !msgs[i].toBots {
+		if msgs[i].Role == "system" { // the server's own words, with titles that others wrote: plain text
+			msgs[i].HTML = "<p>" + html.EscapeString(msgs[i].Body) + "</p>"
+		} else if msgs[i].Role == "bot" && !msgs[i].toBots {
 			msgs[i].HTML = botReplyHTML(msgs[i].Body, render)
 		} else {
 			msgs[i].HTML = render(msgs[i].Body)

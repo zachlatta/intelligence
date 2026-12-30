@@ -41,6 +41,7 @@ describe("quick replies", () => {
     const yes = ["Tonight", "Tomorrow"];
     expect(offered(thread([mine(1), asks(2)]))).toEqual(yes);
     expect(offered(thread([asks(2), msg(3, { betweenBots: true })]))).toEqual(yes); // no word to the reader
+    expect(offered(thread([asks(2), msg(3, { role: "system", originClass: "system" })]))).toEqual(yes); // the server's, which answers nothing
     expect(offered(thread([asks(2), mine(3)]))).toEqual([]);
     expect(offered(thread([asks(2), msg(3)]))).toEqual([]);
     expect(offered(thread([asks(2)]), [{ threadId: TH }])).toEqual([]);

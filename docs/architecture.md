@@ -401,6 +401,9 @@ The hierarchy is hosts > workspaces > agents:
   `bot_pending_requests` (all that are open, which is `bot_open_requests` and `bot_requests_set_for_later` together),
   `bot_unseen_request_drops` (drops the owner has not seen) and `bot_request_run_stops` (stopped runs and quiet
   reasons): Bots, Still open, below;
+  `bot_request_steps` (what the owner was told of the parts of a request) and `bot_run_restarts` (new runs that do
+  a failed run's work again), with the view `bot_request_parts` (the runs that are its parts, and how each stands):
+  Bots, Steps of a request, below;
   `bot_followups` (each bot's promises to come back to the owner: Bots, Kept promises, below); `comms_channels`, `comms_topics`, `comms_messages`, `comms_reactions`, `comms_reads` and
   `bot_comms_settings`, with the views `comms_topic_status`, `comms_channel_status` and
   `comms_message_refs` (Bots, Channels, below); `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.

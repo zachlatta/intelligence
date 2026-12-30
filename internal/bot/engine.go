@@ -1138,6 +1138,9 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			if in.Other, err = loadOtherSide(ctx, tx, b, t, lane, false, nil, now, now, now); err != nil {
 				return nil, err
 			}
+			if in.Steps, err = stepNotesTx(ctx, tx, b, t, false, now); err != nil {
+				return nil, err
+			}
 		}
 		prompt := BuildPrompt
 		if decision {
@@ -1187,6 +1190,11 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			warmIn.OwnerRulesChanged = prevOwnerRulesHash != curOwnerRulesHash
 			if warmIn.Other, err = loadOtherSide(ctx, tx, b, t, lane, true, prevSeen, prevBeganAt, prevLastAt, now); err != nil {
 				return nil, err
+			}
+			if t.Kind != KindReflect {
+				if warmIn.Steps, err = stepNotesTx(ctx, tx, b, t, true, prevBeganAt); err != nil {
+					return nil, err
+				}
 			}
 			_, args.TurnPrompt = prompt(warmIn)
 		}

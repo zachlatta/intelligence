@@ -503,12 +503,13 @@ export interface QuickReplies {
 }
 
 /**
- * quickReplies are the answers to show as buttons: of the bot's newest message to the reader, while nothing came after it and
- * nothing is on its way there. A message with a card, or that is about a request, never has any: those are settled by their own buttons.
+ * quickReplies are the answers to show as buttons: of the bot's newest message to the reader, while nothing came after it (but
+ * the server's own lines, which answer nothing) and nothing is on its way there. A message with a card, or that is about a request, never
+ * has any: those are settled by their own buttons.
  */
 export function quickReplies(t: ThreadState | undefined, outbox: readonly OutMessage[]): QuickReplies | null {
   if (!t?.ready || t.windowed) return null;
-  const last = t.messages.findLast((m) => !m.ack && !m.betweenBots);
+  const last = t.messages.findLast((m) => !m.ack && !m.betweenBots && m.role !== "system");
   if (!last?.choices?.length || last.role !== "bot" || last.cards?.length) return null;
   if (outbox.some((o) => o.threadId === last.threadId)) return null;
   const post = last.post && ((t.bot?.posts ?? []).find((p) => p.id === last.post?.id) ?? last.post);

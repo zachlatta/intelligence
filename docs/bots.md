@@ -2101,7 +2101,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   first unread one or 0, and `latestId`, the bot's newest message), `message` (each message, oldest first,
   with its rendered `html`, `fromOwner` or its `sender`, `betweenBots` when the chat folds it (with what it is `about`), `waitedUntil`, when its turn started,
   the `goalId` whose round wrote it, the `choices` its question offers,
-  and hydrated `cards`; its id resumes the stream), `edited` and `removed` (a message already sent that the owner changed, or took back, while it waited), `cards` (updated
+  and hydrated `cards`; its id resumes the stream), `edited` and `removed` (a message already sent that the owner changed, or took back, while it waited, or a line on a request's steps that took in another), `cards` (updated
   inline cards for an already-streamed message, such as a Living Page card attached after workspace
   collection), `activity` (the running turn's live reply: its agent's newest `assistant_message`
   since the turn began, `text` and rendered `html`; `doing`, what it does now; and `steps`, its last
@@ -2174,6 +2174,64 @@ If an answer goes out while the drop is being updated, or no answer follows, Sti
 This sends no phone notice. The carrier's
 turn posts `{id, op, why}` to `/api/bot-turns/{id}/request`. Never mind posts `{id}` to
 `/api/bots/{id}/requests/dismiss` as the signed-in owner. Got it includes `"seen": true` on the same route.
+
+**Steps of a request** (`internal/bot/request_steps.go`; migration `20261230T0808_bot_request_steps.sql`). When
+what the owner asked for becomes runs, the server says in the chat where they asked, in one short line, that one
+of them went live, failed or was canceled for good, and how far the request is:
+`Live: “Fix the gate”. 2 of 5 parts done, 3 still open.` No turn runs for it.
+
+- *Parts* (`bot_request_parts`, a view; the function `bot_request_parts_for`). The runs that the request's turns
+  launched, whichever bot had them: the owner's message goes along through every hand-over. Each is followed to
+  the run that has its work now (`workflow_run_handoffs`: replaced, finished elsewhere, retried or continued;
+  and where it steered to), so a replacement takes its place and is counted once. A failed part that is resumed
+  or started again is open again. A turn that carried two requests makes its run a part of one, the one that
+  hears of its end.
+- *Started afresh.* A bot starts failed work again with an ordinary `intelligence bot runs launch`, which names
+  no run. The server records what it takes up (`bot_run_restarts`) in the engine's next pass, so later titles do
+  not matter. It looks for that for seven days after the failure. The new run counts as the failed part when a
+  turn that came of telling the bot of the failure launched it, it has the same workflow and repository, and it
+  has the same summary or, while one of the two has none, nearly the same input (trigram similarity of 0.8 or
+  more). It is one new run for one failure, the first launched. Any other run is a part of its own, and the
+  failed part stays failed.
+- *Live* is a verified landing, on the evidence that lets a run finish: a live check with a result, or the
+  deploy verified, since its last landing. A run that finished with its check still to do stays open, and is
+  live once somebody closes the check. A run with nothing to deploy is `done` when it finishes: it counts, and
+  has no line. So does one from before runs had to verify what they landed.
+- *One line for what comes together.* Steps gather for 15 seconds, at most a minute. For 10 minutes after it was
+  posted a line takes in further steps, as long as neither the owner nor a bot said anything after it. Open
+  pages see it change in place.
+- *A request with one run* gets no line when a bot tells the owner of the end. The server waits while the run
+  goes on, while a bot is yet to be told of the end, and while a turn that was told of it or came after it is at
+  work, whichever bot started the run. The line is posted only if all that ended and nothing was said. An only
+  run that failed and what may have taken it up are one piece of work here.
+- *A notice* goes out only for a part that failed and that nobody works on again: no run took it up, its bot was
+  told of the end (or was not within 2 minutes), no turn that was told of it or came after it waits or runs, and
+  the goal that started it does not go on. A goal paused with what it waits for (*A goal that waits*, under
+  Goals, above) goes on until 2 hours after that is over, as it does for its giver; any other pause does not.
+  Every run that came of telling the bot may be the same work under other words, so none of those may be open
+  either (`bot_run_wake_tree`: the turns that were told, their retries, whom they handed it to within 6 hours,
+  the rounds of their goal, and what these launched or proposed; after one of those runs fails or is canceled,
+  the same again; after one that succeeds, nothing more). If the new run is canceled or fails too, the notice
+  comes then, once. Quiet hours hold it, and a notify policy without ordinary notices drops it. When nothing of
+  the request goes on at all, the notice that it stopped without an answer (Still open, above) covers it, and
+  this one follows only if that did not come within 10 minutes.
+- *It is no answer.* The line is a message of the role `system`, by `system:request-steps`, with no turn. It
+  closes no request or promise, is never unread, and leaves the buttons of a question before it. Closed requests
+  get none. The bot that was asked has it in its next turn there, and in its next turn for that request
+  elsewhere.
+- *Titles* are the runs' summaries (`workflow_runs.task_summary`), at most 80 characters of three for each kind,
+  shown as plain text. A run without one is "a part without a title": its `title` can be made of its private
+  input.
+- *Once.* `bot_request_steps` has each step told, with its line, and whether its notice is `due`, `sent` or
+  `dropped`. A request that was open as this came tells only of steps since then (`bot_requests.steps_from`).
+
+To list the parts and lines of what is open:
+
+```sql
+SELECT p.asked_message_id, p.run_id, p.title, p.state, p.at, s.kind AS told, s.told_at, s.told_by, s.push, l.created_at AS line_at, l.body AS line
+FROM bot_request_parts p LEFT JOIN bot_request_steps s ON s.asked_message_id = p.asked_message_id AND s.run_id = ANY(p.runs)
+LEFT JOIN bot_messages l ON l.id = s.message_id ORDER BY 1, p.at NULLS LAST, p.run_id, s.told_at;
+```
 
 **Kept promises** (`internal/bot/followups.go`; migration `20261227T1956_bot_followups.sql`). A bot that
 tells the owner it will come back later says so to the server as well, with `intelligence bot reply --later <time>`

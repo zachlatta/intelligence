@@ -196,6 +196,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 		e.tellStalled(ctx),
 		e.alertPendingFailures(ctx),
 		e.requestPass(ctx),
+		e.tellSteps(ctx), // after what may close a request
 		webpush.CloseCards(ctx, e.Store.DB, e.Store.Push),
 		needshistory.Reconcile(ctx, e.Store.DB),
 		e.archiveOneTimeSessions(ctx),

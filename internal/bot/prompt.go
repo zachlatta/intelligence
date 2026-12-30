@@ -154,6 +154,7 @@ type PromptInput struct {
 	IdleTopics        idleTopics     // the bot's silent open topics, once a day (comms_idle.go)
 	OpenRequests      string
 	GiverNotices      []giverNotice // goals it gave other bots that wait, told once (goal_waits.go)
+	Steps             []Message     // the lines on its requests' steps that it is yet to be told (request_steps.go)
 
 	Reflect *ReflectDigest // a reflection's: what happened since the last one
 }
@@ -362,6 +363,7 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 	}
 	t.WriteString(in.LiveFacts)
 	t.WriteString(in.OpenRequests)
+	t.WriteString(in.stepsNote())
 	switch {
 	case tr.Kind == KindReflect:
 		in.writeReflection(&t)

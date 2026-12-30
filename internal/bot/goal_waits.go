@@ -99,6 +99,16 @@ var graceBefore = fmt.Sprintf(`$1::timestamptz - interval '%d seconds'`, int(wai
 // giverDue: the giver of goal g, in pause n, is to be woken for it as of $1.
 var giverDue = stillThatPause + fmt.Sprintf(` AND (g.giver_notice_since <= $1::timestamptz - interval '%d seconds' AND `, int(giverNoticeWait.Seconds())) + giverNoticeWaits + ` OR ` + waitOver + `)`
 
+// goalsWaitTx reports whether one of goals is paused for what its bot named and that is not over yet (waitOver), whoever gave it.
+func goalsWaitTx(ctx context.Context, tx pgx.Tx, goals []string, now time.Time) (bool, error) {
+	var waits bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals g CROSS JOIN LATERAL (
+			SELECT v.kind, v.decision, v.created_at FROM bot_goal_events v WHERE v.goal_id = g.id AND v.kind <> 'checkpoint' ORDER BY v.id DESC LIMIT 1) n
+		WHERE g.id = ANY($2::uuid[]) AND g.status = 'paused'
+		  AND CASE WHEN n.kind = 'paused' AND n.decision LIKE '`+waitsForPrefix+`%' THEN NOT `+waitOver+` ELSE false END)`, now, goals).Scan(&waits)
+	return waits, err
+}
+
 // dropGiverNoticeTx forgets goal's notice: its giver is told something newer.
 func dropGiverNoticeTx(ctx context.Context, tx pgx.Tx, goal string) error {
 	_, err := tx.Exec(ctx, `UPDATE bot_goals SET giver_notice_since = NULL WHERE id = $1::uuid AND giver_notice_since IS NOT NULL`, goal)
