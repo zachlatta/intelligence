@@ -55,7 +55,7 @@ const (
 // for. Its tokens are those of the land route alone: the broker's own GitHub tokens never leave the server.
 const heldLandSQL = `SELECT l.id::text, l.account_id, l.repo, coalesce(l.run_id, l.worker_run_id)::text, l.worker_run_id IS NOT NULL,
 	coalesce(nullif(btrim(r.task_summary), ''), r.title), r.host, l.acquired_at, l.expires_at,
-	coalesce(q.id, 0), coalesce(q.status, ''), coalesce(q.detail, ''), coalesce(q.sha, ''), coalesce(q.attested, ''), coalesce(q.base_sha, ''), coalesce(q.kind, ''),
+	coalesce(q.id, 0), coalesce(q.status, ''), coalesce(q.detail, ''), coalesce(q.sha, ''), coalesce(q.attested, ''), coalesce(q.base_sha, ''),
 	coalesce(q.command_id::text, ''), coalesce(c.status IN ('failed', 'expired', 'succeeded') AND c.finished_at IS NOT NULL, false), c.args, c.result,
 	p.possible, p.live
 	FROM repo_land_leases l
@@ -81,7 +81,7 @@ type HeldLand struct {
 	account          int64
 	request          int64
 	host             string
-	sha, base, kind  string
+	sha, base        string
 	attested         string
 	command          string
 	args, result     []byte
@@ -95,7 +95,7 @@ type HeldLand struct {
 func scanHeldLand(row pgx.CollectableRow) (HeldLand, error) {
 	var u HeldLand
 	if err := row.Scan(&u.Lease, &u.account, &u.Repo, &u.Run, &u.Worktree, &u.Title, &u.host, &u.Since, &u.Until, &u.request, &u.Status, &u.Detail,
-		&u.sha, &u.attested, &u.base, &u.kind, &u.command, &u.Over, &u.args, &u.result, &u.couldPush, &u.MayPush); err != nil {
+		&u.sha, &u.attested, &u.base, &u.command, &u.Over, &u.args, &u.result, &u.couldPush, &u.MayPush); err != nil {
 		return u, err
 	}
 	var res hostclient.CommandResult
