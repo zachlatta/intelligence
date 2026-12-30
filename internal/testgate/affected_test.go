@@ -312,6 +312,13 @@ type scanner struct{}
 type unrelated struct{}
 func (scanner) check() { read(source) }
 func (unrelated) check() {}
+type generic[T any] struct{}
+func (generic[T]) check() { read(source) }
+type wrapper struct { generic[string] }
+func scan[T any]() { generic[T]{}.check() }
+func TestGeneric(t *testing.T) { generic[int]{}.check() }
+func TestHelper(t *testing.T) { scan[bool]() }
+func TestWrapper(t *testing.T) { wrapper{}.check() }
 func TestMethod(t *testing.T) { scanner{}.check() }
 func TestUnrelated(t *testing.T) { unrelated{}.check() }
 func TestValue(t *testing.T) { _ = shared }
@@ -336,7 +343,7 @@ func TestContents(t *testing.T) {}
 			t.Error(err)
 			continue
 		}
-		want := []string{"TestConstant", "TestMethod", "TestUnknown", "TestValue", "TestVariable"}
+		want := []string{"TestConstant", "TestGeneric", "TestHelper", "TestMethod", "TestUnknown", "TestValue", "TestVariable", "TestWrapper"}
 		if got := plan.partial["./internal/contracts"]; !slices.Equal(got, want) {
 			t.Errorf("%s: readers %v, want %v", file, got, want)
 		}

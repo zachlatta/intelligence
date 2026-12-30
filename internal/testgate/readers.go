@@ -55,7 +55,7 @@ func localTypes(set *token.FileSet, files []*ast.File) *types.Info {
 func localMethod(obj types.Object, fallback string) string {
 	if fn, ok := obj.(*types.Func); ok {
 		if recv := fn.Signature().Recv(); recv != nil && !types.IsInterface(recv.Type()) {
-			return fn.FullName()
+			return fn.Origin().FullName()
 		}
 	}
 	return "." + fallback
