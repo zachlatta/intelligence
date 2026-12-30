@@ -30,6 +30,11 @@ type Rule struct {
 	and  string   // a literal every match holds as well
 	wide bool     // a match may go over several lines
 	re   *regexp.Regexp
+
+	// links are the kinds of link that Pattern matches (pairLinks), when a link could go on through all of a long text:
+	// each is then read only up to where the next of its kind starts (replace).
+	links          [][2]string
+	starts, linkRe []*regexp.Regexp
 }
 
 const (
@@ -73,30 +78,49 @@ const (
 	pairAtom = `\\+/|\\+u003[Dd]|'[A-Za-z0-9]|\[(?:[0-9A-Fa-f:.%]+|REDACTED)\]|\([^\s"\x60<>\\()&#]*\)`
 	pairText = `(?:[^\s"\x60<>\\'()\[\]|,;#]|` + pairAtom + `)`
 	// pairList goes on after a comma or the like up to the next &, unless a URL begins there or a query does.
-	pairList = `[|,;](?:[^\s"\x60<>\\'()\[\]&#?:]|:[^\s"\x60<>\\'()\[\]&#?/|,;]|` + pairAtom + `)*`
-	pairPart = `(?:` + pairText + `|` + pairList + pairAnd + `)*`
-	pairPre  = `(?:` + pairPart + `(?:` + pairList + `)?` + pairAnd + `)?`
+	pairList = `[|,;](?:[^\s"\x60<>\\'()\[\]&#?:]|:[^\s"\x60<>\\'()\[\]&#?/|,;]|` + pairAtom + `)*?`
+	pairPart = `(?:` + pairText + `|` + pairList + pairAnd + `)*?`
+	pairPre  = `(?:` + pairPart + `(?:` + pairList + `)??` + pairAnd + `)??`
 
 	// A token ends where its parameter does, and before what closes a sentence or a link around it. It never
 	// starts as a placeholder does ($VAR, {var}, <var>, Marker). In an encoded link an encoded & ends it too.
 	pairChar = `[A-Za-z0-9._~+/=:@!*-]`
 	pairLast = `[A-Za-z0-9_~+/=-]`
 
-	pairRaw = `/pair(?:\\*/)?(?:` + pairQuery + pairPre + `|(?:` + pairQuery + pairPart + `(?:` + pairList + `)?)?` + pairHash + pairPre + `)token` + pairEq
+	pairStart = `/pair(?:\\*/)?(?:` + pairQuery + `|` + pairHash + `)`
+	pairRaw   = `/pair(?:\\*/)?(?:` + pairQuery + pairPre + `|(?:` + pairQuery + pairPart + `(?:` + pairList + `)??)?` + pairHash + pairPre + `)token` + pairEq
 	// pairApp is the link within t3code://pair?pairingUrl=, which pairs whatever its path is.
 	pairApp = `/pair(?:\\*/)?` + pairQuery + pairPre + `pairingUrl` + pairEq
 	pairHex = `%[0-9A-Fa-f]{2}`
 )
 
+// pairLinks are the kinds of link, each by what starts one and the whole of it up to its token's end: as it is, and
+// URL-encoded once and twice.
+var pairLinks = [][2]string{
+	{pairStart, `(` + pairRaw + `)(?:` + pairChar + `|` + pairHex + `)*(?:` + pairLast + `|` + pairHex + `)` +
+		`|(` + pairApp + pairAppIn(`%`) + `)` + pairInValue(`%`) + `|(` + pairApp + pairAppIn(`%25`) + `)` + pairInValue(`%25`)},
+	{pairInStart(`%`), `(` + pairIn(`%`) + `)` + pairInValue(`%`)},
+	{pairInStart(`%25`), `(` + pairIn(`%25`) + `)` + pairInValue(`%25`)},
+}
+
 // pairIn is what pairRaw is, for a link URL-encoded in a parameter of another, once (pct is %) or twice (%25).
 // pairInValue is its token.
 func pairIn(pct string) string {
-	text := `(?:` + pairChar + `|` + pairInHex(pct) + `|\[REDACTED\])*`
-	pre := `(?:` + text + pct + `26)?`
-	first := `(?:` + pct + `3[Ff]` + pre + `|(?:` + pct + `3[Ff]` + text + `)?` + pct + `23` + pre + `)`
-	eq := `token(?:=|` + pct + `3[Dd])`
-	return `(?:/|` + pct + `2[Ff])pair(?:/|` + pct + `2[Ff])?` + first + eq +
-		`|` + pairApp + text + `(?:` + pct + `(?:3[Ff]|2[36]))` + eq
+	pre := `(?:` + pairInText(pct) + pct + `26)??`
+	first := `(?:` + pct + `3[Ff]` + pre + `|(?:` + pct + `3[Ff]` + pairInText(pct) + `)?` + pct + `23` + pre + `)`
+	return pairInPath(pct) + first + pairInEq(pct)
+}
+
+// pairAppIn is what stands between pairApp and its token.
+func pairAppIn(pct string) string {
+	return pairInText(pct) + `(?:` + pct + `(?:3[Ff]|2[36]))` + pairInEq(pct)
+}
+
+func pairInStart(pct string) string { return pairInPath(pct) + pct + `(?:3[Ff]|23)` }
+func pairInPath(pct string) string  { return `(?:/|` + pct + `2[Ff])pair(?:/|` + pct + `2[Ff])?` }
+func pairInEq(pct string) string    { return `token(?:=|` + pct + `3[Dd])` }
+func pairInText(pct string) string {
+	return `(?:` + pairChar + `|` + pairInHex(pct) + `|\[REDACTED\])*?`
 }
 
 // pairInHex is an encoded character of a parameter's value: not & or #, nor a space or a quote.
@@ -229,9 +253,8 @@ var Rules = []Rule{
 	},
 	{ // the token of a link that pairs a device with T3 Code
 		Name: pairingRule, Precise: true,
-		Pattern: `(` + pairRaw + `)(?:` + pairChar + `|` + pairHex + `)*(?:` + pairLast + `|` + pairHex + `)` +
-			`|(` + pairIn(`%`) + `)` + pairInValue(`%`) + `|(` + pairIn(`%25`) + `)` + pairInValue(`%25`),
-		repl: "${1}${2}${3}" + Marker, any: []string{"/pair", "2Fpair", "2fpair"}, and: "token",
+		Pattern: pairLinks[0][1] + `|` + pairLinks[1][1] + `|` + pairLinks[2][1],
+		repl:    "${1}${2}${3}${4}${5}" + Marker, any: []string{"/pair", "2Fpair", "2fpair"}, and: "token", links: pairLinks,
 	},
 	{
 		Name:    "url_credentials",
@@ -247,7 +270,11 @@ var Rules = []Rule{
 
 func init() {
 	for i := range Rules {
-		Rules[i].re = regexp.MustCompile(Rules[i].Pattern)
+		r := &Rules[i]
+		r.re = regexp.MustCompile(r.Pattern)
+		for _, l := range r.links {
+			r.starts, r.linkRe = append(r.starts, regexp.MustCompile(l[0])), append(r.linkRe, regexp.MustCompile(`^(?:`+l[1]+`)`))
+		}
 	}
 }
 
@@ -340,7 +367,7 @@ func (r *Rule) hideOnce(s string) (string, bool) {
 			continue
 		}
 		b.WriteString(s[done:w[0]])
-		b.WriteString(r.re.ReplaceAllString(part, r.repl))
+		b.WriteString(r.replace(part))
 		done = w[1]
 	}
 	if done == 0 {
@@ -348,6 +375,41 @@ func (r *Rule) hideOnce(s string) (string, bool) {
 	}
 	b.WriteString(s[done:])
 	return b.String(), true
+}
+
+// replace hides what r finds in s, in one pass over it. Of the links of a rule that has them each is read from its
+// start to the next one's of its kind: a pattern that looked on from each to the end of s would take time by the square of its
+// length, which text made to do so can have. A link that holds another in brackets is found by the whole
+// pattern, one a pass.
+func (r *Rule) replace(s string) string {
+	if r.links == nil {
+		return r.re.ReplaceAllString(s, r.repl)
+	}
+	was := s
+	for k, start := range r.starts {
+		at := start.FindAllStringIndex(s, -1)
+		if at == nil {
+			continue
+		}
+		var b strings.Builder
+		b.WriteString(s[:at[0][0]])
+		for i := range at {
+			end := len(s)
+			if i+1 < len(at) {
+				end = at[i+1][0]
+			}
+			b.WriteString(r.linkRe[k].ReplaceAllString(s[at[i][0]:end], r.repl))
+		}
+		s = b.String()
+	}
+	if s != was {
+		return s
+	}
+	m := r.re.FindStringSubmatchIndex(s)
+	if m == nil {
+		return s
+	}
+	return s[:m[0]] + string(r.re.ExpandString(nil, r.repl, s, m)) + s[m[1]:]
 }
 
 // All hides what any rule finds in s.

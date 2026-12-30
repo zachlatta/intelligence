@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -336,6 +337,9 @@ func TestPairingHidesOnlyTheToken(t *testing.T) {
 		"https://box.example.com/pair?a=x,y&host=http://[::1]:3773&label=desk(old)&token=%s&b=2",
 		`https:\/\/box.example.com\/pair?next=https:\/\/e.example.com\/x\u0026token=%s\u0026b=2`,
 		"https://box.example.com/pair?a=1&amp;b=2&amp;token=%s&amp;c=3",
+		"https://box.example.com/pair?a=(https://b.example.com/pair?b=1)&token=%s&c=3",
+		"https://box.example.com/pair?next=https%%3A%%2F%%2Fb.example.com%%2Fpair%%3Fb%%3D1&token=%s",
+		"https://box.example.com/pair?token=%s/pair?token=%s",
 	} {
 		args := func(v string) []any { return slices.Repeat([]any{v}, strings.Count(in, "%s")) }
 		text, want := fmt.Sprintf(in, args(tok)...), fmt.Sprintf(in, args(Marker)...)
@@ -354,6 +358,64 @@ func TestPairingHidesOnlyTheToken(t *testing.T) {
 		if got := Pairing(tc.in); tc.rule != "pairing_token" && got != tc.in {
 			t.Errorf("%s: Pairing changed it to %q", tc.name, got)
 		}
+	}
+}
+
+// pairRuns are made-up texts with no break in them, each a run of parts of links: a link that is read to the end of the
+// text for each part takes time by the square of its length.
+var pairRuns = map[string]struct{ head, part string }{
+	"web links":                    {"", "/pair?token=x&"},
+	"fragments":                    {"", "/pair#token=x&"},
+	"query, then fragment":         {"", "/pair?a=1#token=x&"},
+	"app links with no token":      {"", "t3code://pair?a=1&"},
+	"app links":                    {"", "t3code://pair?a=1&token=x&"},
+	"parameters":                   {"/pair?", "a=1&"},
+	"tokens":                       {"/pair?", "token=x&"},
+	"lists":                        {"/pair?", "a=1,b;c|"},
+	"links in a list":              {"", "/pair?a=1,b&token=x,"},
+	"brackets":                     {"/pair?a=", "(b)[::1]'c"},
+	"open brackets":                {"", "/pair?a=(b"},
+	"wrapped links":                {"", "/pair?pairingUrl=a%3Ftoken%3Dx&"},
+	"wrapped links with no token":  {"", "/pair?pairingUrl=a%3Fb%3D1&"},
+	"encoded links":                {"", "%2Fpair%3Ftoken%3Dx%26"},
+	"encoded links with no token":  {"", "%2Fpair%3Fa%3D1%26"},
+	"encoded twice":                {"", "%252Fpair%253Ftoken%253Dx%2526"},
+	"encoded links in links":       {"", "/pair?a=1/pair%3Ftoken%3Dx"},
+	"links encoded twice in links": {"", "/pair?a=1/pair%253Ftoken%253Dx"},
+	"twice in once":                {"", "/pair%3Fa/pair%253Ftoken%253Dx"},
+	"token values":                 {"/pair?token=", "x."},
+	"paths":                        {"", "/pair"},
+	"escaped slashes":              {"/pair", "\\/pair?a\\"},
+	"backslashes":                  {"/pair?a=1", "\\"},
+	"ampersands":                   {"/pair?a=1", "&"},
+}
+
+// Tool output is not to be trusted, and long: time to hide in it goes up only as its length does.
+func TestPairingTakesTimeByLength(t *testing.T) {
+	const size, most = 256 << 10, 15 * time.Second // about one second when it does
+	for name, run := range pairRuns {
+		t.Run(name, func(t *testing.T) {
+			text := run.head + strings.Repeat(run.part, size/len(run.part))
+			raw, err := json.Marshal(map[string]string{"text": text})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan time.Duration, 1)
+			go func() {
+				start := time.Now()
+				Pairing(text)
+				if _, _, err := JSON(raw); err != nil {
+					t.Error(err)
+				}
+				done <- time.Since(start)
+			}()
+			select {
+			case took := <-done:
+				t.Logf("%d KB twice in %s", size>>10, took)
+			case <-time.After(most):
+				t.Fatalf("not done with %d KB in %s", size>>10, most)
+			}
+		})
 	}
 }
 
@@ -404,6 +466,24 @@ func TestRulesMatchTheSameInPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
+	for name, run := range pairRuns { // counting is quick too
+		text := run.head + strings.Repeat(run.part, (64<<10)/len(run.part))
+		for i := range Rules {
+			if Rules[i].Name != pairingRule {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			var got bool
+			err := conn.QueryRow(ctx, "SELECT $1::text ~ $2::text", text, Rules[i].Postgres()).Scan(&got)
+			cancel()
+			if err != nil {
+				t.Fatalf("a run of %s: %v", name, err)
+			}
+			if want := Rules[i].re.MatchString(text); got != want {
+				t.Errorf("a run of %s: Postgres %v, Go %v", name, got, want)
+			}
+		}
+	}
 	for i := range Rules {
 		r := &Rules[i]
 		if !r.Precise {
@@ -446,7 +526,7 @@ func TestWindowsFindWhatTheWholeTextHolds(t *testing.T) {
 			got, hit := r.hide(text)
 			want := text
 			for r.re.MatchString(want) {
-				want = r.re.ReplaceAllString(want, r.repl)
+				want = r.replace(want)
 			}
 			if got != want || hit != r.re.MatchString(text) {
 				t.Fatalf("%s on %.200q: by words and whole differ", r.Name, text)
