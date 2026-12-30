@@ -1687,7 +1687,8 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   - *Before:* idle is counted anew. `finish` waits until the message is in the agent's timeline (at most 120 looks at an idle
     agent, one a second) and the agent has then been idle for 10 looks in a row, whatever follows the message: that may be the end of
     what it was at, before it begins on the message. If it works again, the 10 begin again. A steered message takes back nothing: an agent that
-    writes no more keeps the answer it had given, and a text that the message fell into is put together again. When a new agent takes over the turn (`session_failed`), it first gets what was steered into the one before.
+    writes no more keeps the answer it had given, and a text that the message
+    fell into is put together again, when Paseo gave its parts the same `messageId`; other texts stay apart. When a new agent takes over the turn (`session_failed`), it first gets what was steered into the one before.
   - *After*, or when the agent errored or closed, the container is gone, or the command is about to expire: the command fails with
     `notDelivered`, nothing is sent, and the server queues the message a turn. So does a wrap-up (`onlyIfRunning`) for an idle agent,
     which is told again 2 minutes later if its turn still runs.

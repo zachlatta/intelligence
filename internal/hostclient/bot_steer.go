@@ -5,10 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -112,46 +109,32 @@ func (l *liveBotTurn) summary(entries []paseo.TimelineEntry, turnID string) BotC
 	return summarizeBotTurn(l.whole(entries), turnID, false, l.isSteer)
 }
 
-// whole is entries with each text that a steered message fell into made whole again, in the entry that ends it.
+// whole is entries with each text that a steered message fell into made whole again, in the entry that ends it. Paseo gives
+// the parts of one text the same messageId, and would have put them together but for what came between; texts without one,
+// or with others, are apart.
 func (l *liveBotTurn) whole(entries []paseo.TimelineEntry) []paseo.TimelineEntry {
 	entries = slices.Clone(entries)
-	last := -1 // the text that only steered messages have followed
+	var id, before string // of the text that only steered messages have followed
 	for i, e := range entries {
 		if l.isSteer(e) {
 			continue
 		}
-		text, said := agentText(e)
-		if !said {
-			last = -1
+		var it struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+			ID   string `json:"messageId"`
+		}
+		if json.Unmarshal(e.Item, &it) != nil || it.Type != "assistant_message" {
+			id, before = "", ""
 			continue
 		}
-		if last >= 0 && last < i-1 && entries[last].TurnID == e.TurnID {
-			if before, _ := agentText(entries[last]); goesOn(before, text) {
-				entries[i].Item, _ = json.Marshal(map[string]string{"type": "assistant_message", "text": before + text})
-			}
+		if it.ID != "" && it.ID == id {
+			it.Text = before + it.Text
+			entries[i].Item, _ = json.Marshal(it)
 		}
-		last = i
+		id, before = it.ID, it.Text
 	}
 	return entries
-}
-
-func agentText(e paseo.TimelineEntry) (text string, said bool) {
-	var it struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	return it.Text, json.Unmarshal(e.Item, &it) == nil && it.Type == "assistant_message"
-}
-
-// goesOn is whether after is the rest of the text before, cut in the middle, and not a text of its own.
-func goesOn(before, after string) bool {
-	end, _ := utf8.DecodeLastRuneInString(before)
-	start, _ := utf8.DecodeRuneInString(after)
-	if word := strings.TrimSpace(after); strings.HasPrefix(word, "NO_REPLY") || strings.HasPrefix(word, "HEARTBEAT_OK") {
-		return false // the agent's word that it says no more
-	}
-	return before != "" && after != "" &&
-		(unicode.IsSpace(end) || unicode.IsSpace(start) || unicode.IsLower(start) || unicode.IsLetter(end) || unicode.IsDigit(end) || strings.ContainsRune(",;(-", end))
 }
 
 // messageID is the id that a message to the agent was sent with; message is false for any other entry.

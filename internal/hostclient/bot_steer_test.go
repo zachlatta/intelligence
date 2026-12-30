@@ -105,17 +105,17 @@ func TestTheRestOfAnAnswerIsNotTheAnswerToASteer(t *testing.T) {
 	t.Parallel()
 	const poll = 100 * time.Millisecond
 	f, w, agent := steeredTurn(t, poll)
-	f.d.Write(agent, paseotest.Message("assistant_message", "The shed is"))
+	f.d.Write(agent, part("msg-1", "The shed is"))
 	if _, err := f.steer(t, w, "s1", agent, "Also the pump.", ""); err != nil {
 		t.Fatal(err)
 	}
-	f.d.Write(agent, paseotest.Message("assistant_message", " tidy."))
-	for _, then := range []string{"The pump needs a part.", "The shed is tidy. The pump needs a part."} {
+	f.d.Write(agent, part("msg-1", " tidy."))
+	for i, then := range []string{"The pump needs a part.", "The shed is tidy. The pump needs a part."} {
 		f.d.MoveAgent(agent, "idle")
 		f.notFinished(t, 6*poll, "as the agent rests")
 		f.d.MoveAgent(agent, "running")
 		f.notFinished(t, 3*poll, "while it works on the follow-up")
-		f.d.Write(agent, paseotest.Message("assistant_message", then))
+		f.d.Write(agent, part(fmt.Sprintf("msg-%d", i+2), then))
 	}
 	f.d.MoveAgent(agent, "idle")
 	if got := f.finish(t); got.Answer != "The shed is tidy. The pump needs a part." || !slices.Equal(got.Steered, []string{"s1"}) {
@@ -142,9 +142,6 @@ func TestAnAnswerBeforeASteerIsKept(t *testing.T) {
 		"it replied":          {"The shed.", []map[string]any{replied}, "The shed.", []int64{42}, 0}, // before that reply, so not posted
 		"it replied and said": {"The shed.", []map[string]any{replied, said("All done.")}, "All done.", []int64{42}, 1},
 		"a new text":          {"The shed.", []map[string]any{said("The shed and the pump.")}, "The shed and the pump.", nil, 0},
-		"a text cut in two":   {"The shed is", []map[string]any{said(" tidy.")}, "The shed is tidy.", nil, 0},
-		"cut, then a tool":    {"The shed is ", []map[string]any{said("tidy."), paseotest.ToolCall("Bash", "completed")}, "The shed is tidy.", nil, 0},
-		"a quiet last word":   {"The shed is tidy ", []map[string]any{said("NO_REPLY")}, "NO_REPLY", nil, 0},
 		"text after a tool":   {"The shed is", []map[string]any{paseotest.ToolCall("Bash", "completed"), said("Tidy now.")}, "Tidy now.", nil, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -159,6 +156,57 @@ func TestAnAnswerBeforeASteerIsKept(t *testing.T) {
 			}
 			f.d.MoveAgent(agent, "idle")
 			if got := f.finish(t); got.Answer != tc.want || !slices.Equal(got.ReplyIDs, tc.ids) || got.RepliesBefore != tc.placed {
+				t.Errorf("finish = %+v, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// part is a text of the agent's, or a part of one, as Paseo has it for Claude and Codex.
+func part(id, text string) map[string]any {
+	m := paseotest.Message("assistant_message", text)
+	if id != "" {
+		m["messageId"] = id
+	}
+	return m
+}
+
+// Only the parts of one text, which have one messageId, are put together across steers. How texts look tells nothing.
+func TestOnlyPartsOfOneTextAreJoinedAcrossASteer(t *testing.T) {
+	t.Parallel()
+	type text struct{ id, text string }
+	const m, n = "msg-1", "msg-2"
+	for name, tc := range map[string]struct {
+		texts []text // a steer comes between each two
+		want  string
+	}{
+		"cut in two":                     {[]text{{m, "The shed is"}, {m, " tidy."}}, "The shed is tidy."},
+		"cut within a word":              {[]text{{m, "The sh"}, {m, "ED."}}, "The shED."},
+		"cut in three":                   {[]text{{m, "The shed"}, {m, " is"}, {m, " tidy."}}, "The shed is tidy."},
+		"cut, then another":              {[]text{{m, "The shed"}, {m, " is tidy"}, {n, "the pump too"}}, "the pump too"},
+		"after NO_REPLY":                 {[]text{{m, "NO_REPLY"}, {n, "**The pump** is broken."}}, "**The pump** is broken."},
+		"after HEARTBEAT_OK":             {[]text{{m, "HEARTBEAT_OK"}, {n, "The pump is broken."}}, "The pump is broken."},
+		"after a list":                   {[]text{{m, "- the shed\n- the gate"}, {n, "The pump is broken too."}}, "The pump is broken too."},
+		"a provider's error":             {[]text{{m, "The shed is tidy"}, {n, "API Error: 500"}}, "API Error: 500"},
+		"a quiet last word":              {[]text{{m, "The shed is tidy "}, {n, "NO_REPLY"}}, "NO_REPLY"},
+		"without ids, after NO_REPLY":    {[]text{{"", "NO_REPLY"}, {"", "The pump is broken."}}, "The pump is broken."},
+		"without ids, after a heartbeat": {[]text{{"", "HEARTBEAT_OK"}, {"", " the pump is broken."}}, "the pump is broken."},
+		"without ids, no full stop":      {[]text{{"", "The shed is"}, {"", " tidy."}}, "tidy."},
+		"one without an id":              {[]text{{m, "The shed is"}, {"", " tidy."}}, "tidy."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f, w, agent := steeredTurn(t, 10*time.Millisecond)
+			for i, x := range tc.texts {
+				if i > 0 {
+					if _, err := f.steer(t, w, fmt.Sprintf("s%d", i), agent, "Also the pump.", ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.d.Write(agent, part(x.id, x.text))
+			}
+			f.d.MoveAgent(agent, "idle")
+			if got := f.finish(t); got.Answer != tc.want || len(got.Steered) != len(tc.texts)-1 {
 				t.Errorf("finish = %+v, want %q", got, tc.want)
 			}
 		})
