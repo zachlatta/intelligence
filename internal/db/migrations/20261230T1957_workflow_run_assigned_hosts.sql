@@ -29,3 +29,20 @@ COMMENT ON COLUMN workflow_run_assigned_hosts.assigned_host IS
     'auto while any host with room may take the run (nobody named one, and none has begun it, also when it ended so), and for a V2 run for any host that is on none now; else the host it was named for or began on. Empty for a V2 run whose named host is no longer recorded';
 COMMENT ON COLUMN workflow_runs.host IS
     'The host the run is on, or whose queue it waits in, which the queue may change while nobody named one: workflow_run_assigned_hosts says whether it is assigned to this one or to auto. Empty for a V2 run not placed yet';
+
+-- Each queued run's place in the line of the host it is assigned to. The runs for auto wait in several
+-- hosts' queues, and V2's in the pool, but are one line, so each has a place of its own in it.
+CREATE VIEW workflow_run_assigned_queue WITH (security_invoker = true) AS
+SELECT q.run_id, q.account_id, q.assigned_host, q.title,
+       CASE WHEN q.assigned_host = 'auto'
+           THEN row_number() OVER (PARTITION BY q.account_id, q.assigned_host = 'auto' ORDER BY q.queue_tier, q.queued_at, q.run_id)
+           ELSE row_number() OVER (PARTITION BY q.account_id, coalesce(nullif(q.host, ''), q.assigned_host) ORDER BY q.queue_tier, q.queued_at, q.run_id)
+       END AS position,
+       q.queue_reason, q.queued_at, q.queue_tier, q.queue_priority_reason
+FROM (SELECT p.*, (SELECT a.assigned_host FROM workflow_run_assigned_hosts a WHERE a.run_id = p.run_id) AS assigned_host
+      FROM workflow_run_queue_priority p) q;
+
+COMMENT ON VIEW workflow_run_assigned_queue IS
+    'Queued workflow runs and due start retries, each with its place in the line of the host it is assigned to, as the pages show it (workflow_run_queue_priority has the place in each host''s own queue)';
+COMMENT ON COLUMN workflow_run_assigned_queue.position IS
+    'Its place, 1 first, by priority tier and then age: for auto among all runs any host may take; for a named host among all runs that wait there, so those any host may take that wait there count too';

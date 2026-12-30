@@ -253,7 +253,7 @@ type apiRunSummary struct {
 	Note              string     `json:"note,omitempty"`
 	Error             string     `json:"error,omitempty"`
 	QueueReason       string     `json:"queueReason,omitempty"`
-	QueuePosition     int        `json:"queuePosition,omitempty"`
+	QueuePosition     int        `json:"queuePosition,omitempty"` // in the line of AssignedHost
 	CurrentActivity   string     `json:"currentActivity,omitempty"`
 	ActivityUpdatedAt *time.Time `json:"activityUpdatedAt,omitempty"`
 	ActivityETA       *time.Time `json:"activityEta,omitempty"`

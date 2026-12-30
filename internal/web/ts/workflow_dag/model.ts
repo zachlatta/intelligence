@@ -72,7 +72,7 @@ export function rowsOf(res: SQLResult | null | undefined): Record<string, unknow
   });
 }
 
-export const NODES_SQL = "SELECT kind, id::text AS id, status, state, title, summary, workflow_name, coalesce((SELECT a.assigned_host FROM workflow_run_assigned_hosts a WHERE n.kind = 'run' AND a.run_id = n.id), n.host) AS host, repo, step, step_count, step_title, ask_kind, queue_reason, queue_position, current_activity, note, error, created_at, updated_at FROM workflow_graph_nodes n ORDER BY created_at, id";
+export const NODES_SQL = "SELECT n.kind, n.id::text AS id, n.status, n.state, n.title, n.summary, n.workflow_name, coalesce((SELECT a.assigned_host FROM workflow_run_assigned_hosts a WHERE n.kind = 'run' AND a.run_id = n.id), n.host) AS host, n.repo, n.step, n.step_count, n.step_title, n.ask_kind, n.queue_reason, coalesce(q.position, 0) AS queue_position, n.current_activity, n.note, n.error, n.created_at, n.updated_at FROM workflow_graph_nodes n LEFT JOIN workflow_run_assigned_queue q ON n.kind = 'run' AND q.run_id = n.id ORDER BY n.created_at, n.id";
 export const EDGES_SQL = "SELECT from_kind, from_id::text AS from_id, to_kind, to_id::text AS to_id, condition, state, from_status, from_title, from_workflow_name, coalesce((SELECT a.assigned_host FROM workflow_run_assigned_hosts a WHERE e.from_kind = 'run' AND a.run_id = e.from_id), e.from_host) AS from_host FROM workflow_graph_edges e ORDER BY to_id, from_id";
 
 const str = (v: unknown): string => (v === null || v === undefined ? "" : String(v));

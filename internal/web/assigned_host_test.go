@@ -1,6 +1,7 @@
 package web
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"regexp"
@@ -195,4 +196,109 @@ func TestARunSnapshotHasItsAssignedHost(t *testing.T) {
 	if !runSnapshotChanged(s, named) || runSnapshotChanged(s, s) {
 		t.Error("naming a run's machine is no change of its snapshot")
 	}
+}
+
+// inLine is run's place and the host it waits for, which the runs list, its own page and the workflow map
+// must all give alike.
+func (f *placementFleet) inLine(t *testing.T, run string) string {
+	t.Helper()
+	place := regexp.MustCompile(`\d+(?:st|nd|rd|th) in line for [a-z0-9-]+`)
+	list := call(t, f.h, http.MethodGet, "/workflows", "", nil).Body.String()
+	_, rows, _ := strings.Cut(list, `<div id="runs">`)
+	_, row, _ := strings.Cut(rows, "/workflow-runs/"+run)
+	row, _, _ = strings.Cut(row, "</tr>")
+	got := place.FindString(row)
+	if page := place.FindString(call(t, f.h, http.MethodGet, "/workflow-runs/"+run, "", nil).Body.String()); page != got {
+		t.Errorf("the list says %q, the run's page %q", got, page)
+	}
+	model, err := os.ReadFile("ts/workflow_dag/model.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := graphRows(t, f.h, string(regexp.MustCompile(`NODES_SQL = "([^"]+)"`).FindSubmatch(model)[1]))
+	n := graphNodeByID(nodes, run)
+	if at := ordinal(int(n["queue_position"].(float64))) + " in line for " + fmt.Sprint(n["host"]); at != got {
+		t.Errorf("the list says %q, the workflow map %q", got, at)
+	}
+	return got
+}
+
+func (f *placementFleet) wantLine(t *testing.T, want map[string]string) {
+	t.Helper()
+	for run, place := range want {
+		if got := f.inLine(t, run); got != place {
+			t.Errorf("%v is %q, want %q", runField(t, f.h, run, "title"), got, place)
+		}
+	}
+}
+
+// wantHead checks the queue banner of host: how many runs wait for it, and which of them goes first.
+func (f *placementFleet) wantHead(t *testing.T, host string, runs int, next string) {
+	t.Helper()
+	list := call(t, f.h, http.MethodGet, "/workflows", "", nil).Body.String()
+	m := regexp.MustCompile(`queue-head" data-host="` + host + `"><b>(\d+) runs? queued.*?/workflow-runs/([0-9a-f-]+)`).FindStringSubmatch(list)
+	if m == nil || m[1] != fmt.Sprint(runs) || m[2] != next {
+		t.Errorf("banner of %s = %q, want %d runs with %s next", host, m, runs, next)
+	}
+}
+
+// v2 queues a V2 run for any container host, or for the one it is named for.
+func (f *placementFleet) v2(t *testing.T, title, named string) string {
+	t.Helper()
+	var id string
+	if err := f.d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, host_auto, title, input, status, runtime, created_at, updated_at)
+		SELECT account_id, id, version, '', $2 = '', $3, $3, 'queued', 'container', $4, $4 FROM workflows WHERE id = $1 RETURNING id::text`,
+		f.wf, named, title, f.clock.Now()).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	ownerExec(t, f.d, `INSERT INTO run_placements (run_id, account_id, affinity, req_cpus, req_mem, req_disk, queued_at)
+		SELECT id, account_id, $2, 1, 1, 0, created_at FROM workflow_runs WHERE id = $1`, id, named)
+	f.clock.Add(time.Second)
+	return id
+}
+
+// Runs any machine may take wait in one line, by priority and then age, whichever hosts' queues they are
+// in. A run for one machine has its place among all that wait there.
+func TestRunsForAnyMachineHaveOnePlaceEach(t *testing.T) {
+	t.Parallel()
+	f := roomFleet(t)
+	f.loads(t, full, full, full)
+	start := func(title, host string) string {
+		run := f.startOn(t, f.wf, title, host)
+		f.clock.Add(time.Second)
+		return run
+	}
+	older := start("Older on host-a", "")
+	ownerExec(t, f.d, `UPDATE workflow_runs SET host = 'host-a' WHERE id = $1`, older)
+	container := f.v2(t, "V2 for any", "")
+	urgent := start("Urgent on host-b", "")
+	named := start("Named host-b", "host-b")
+	f.wantLine(t, map[string]string{older: "1st in line for auto", container: "2nd in line for auto", urgent: "3rd in line for auto", named: "2nd in line for host-b"})
+	f.wantHead(t, "auto", 3, older)
+
+	// Priority goes before age, also across hosts.
+	ownerExec(t, f.d, `UPDATE workflow_runs SET priority = 'immediate' WHERE id = $1`, urgent)
+	f.wantLine(t, map[string]string{urgent: "1st in line for auto", older: "2nd in line for auto", container: "3rd in line for auto", named: "2nd in line for host-b"})
+	f.wantHead(t, "auto", 3, urgent)
+	f.wantHead(t, "host-b", 1, named)
+	if list := call(t, f.h, http.MethodGet, "/workflows", "", nil).Body.String(); !strings.Contains(list, "(2nd in line, behind runs any machine may take)") {
+		t.Error("the banner of host-b does not say why its next run is 2nd in line")
+	}
+
+	// Named, a run leaves the line of auto and keeps its place on its machine; set back, it is in it again.
+	// (An immediate run would start there, whatever the load: one that landed goes first too, with room.)
+	ownerExec(t, f.d, `UPDATE workflow_runs SET priority = 'normal' WHERE id = $1`, urgent)
+	ownerExec(t, f.d, `INSERT INTO workflow_run_events (run_id, account_id, kind, text, at) SELECT id, account_id, 'landed', '', $2 FROM workflow_runs WHERE id = $1`, urgent, f.clock.Now())
+	f.moveTo(t, urgent, "host-b")
+	f.wantLine(t, map[string]string{urgent: "1st in line for host-b", named: "2nd in line for host-b", older: "1st in line for auto", container: "2nd in line for auto"})
+	f.wantHead(t, "host-b", 2, urgent)
+	f.wantHead(t, "auto", 2, older)
+	f.moveTo(t, urgent, "auto")
+	f.wantLine(t, map[string]string{urgent: "1st in line for auto", older: "2nd in line for auto", named: "2nd in line for host-b"})
+
+	// Each machine has its own line, and a V2 run named for one is in that.
+	other := start("Named host-c", "host-c")
+	pinned := f.v2(t, "V2 for host-c", "host-c")
+	f.wantLine(t, map[string]string{other: "1st in line for host-c", pinned: "2nd in line for host-c", container: "3rd in line for auto", named: "2nd in line for host-b"})
+	f.wantHead(t, "host-c", 2, other)
 }

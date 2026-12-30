@@ -1738,6 +1738,11 @@ run canceled before any host took it stays on `auto`. One that is not known to h
 workflow map, dependency lists, a bot's live facts ("no machine yet") and `assignedHost` in the workflow
 API show it. `workflow_runs.host`, and `host` in the API, is the host whose queue it waits in or
 that it is on, which placement goes by; `queue_reason` still says why that host has no room.
+A queued run's place in line comes from `workflow_run_assigned_queue` everywhere it is shown (also
+`queuePosition` in the workflow API). The runs for `auto` are one line, by priority tier and then age,
+whichever hosts' queues or V2 pool they wait in. A run for a named host has its place among all runs
+that wait there, those for `auto` in that host's queue included. The queue itself goes by each host's own order
+(`workflow_run_queue`), so a later run in the line of `auto` starts first when its host has room first.
 
 **One project, each host's own folder.** Hosts may keep a project in different places
 (`/srv/dev/example/app` on one, `/opt/dev/example/app` on another). It is the same project when both
@@ -1978,8 +1983,8 @@ pending run proposal as a node, and every dependency edge into one. Two views ho
 `starting`, `queued`, `ask`, `signoff`, `secret`, `waiting_bot` (waiting on the bot that owns it,
 not on Zach: Bot-owned runs), `stalled`, `waiting_dependency`,
 `dependency_blocked` or `proposal` — title, workflow, host, repository, step, step count and title,
-`ask_kind`, queue reason and position (`host` is the one whose queue a run waits in; the map shows
-its `assigned_host`), activity, the start of its note and error, and its
+`ask_kind`, queue reason and position (`host` and the position are of the queue a run waits in; the map shows
+its `assigned_host` and its place in that line), activity, the start of its note and error, and its
 summary) and
 `workflow_graph_edges` (`from_kind`/`from_id` upstream, `to_kind`/`to_id` downstream, `condition`,
 `state`, and the upstream's status, title, workflow and host, since a finished upstream is no longer

@@ -748,7 +748,7 @@ type runRow struct {
 	ID, Title, Input, Status, Host, Repo, Branch, Workflow, WorkflowID   string
 	WorkspaceID, WorkspaceTitle, Orchestrator, ProjectAgent, Note, Error string
 	QueueReason                                                          string
-	Position                                                             int // in its host's queue (workflow_run_queue_priority), 1 next; 0 not queued
+	Position                                                             int // in the line of AssignedHost (workflow_run_assigned_queue), 1 next; 0 not queued
 	LiveQueuePriorityReason                                              string
 	QueuePriorityReason                                                  string
 	ScheduleQueuePriority                                                string
@@ -884,7 +884,7 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  (SELECT a.assigned_host FROM workflow_run_assigned_hosts a WHERE a.run_id = r.id)
 	FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
  CROSS JOIN LATERAL (SELECT * FROM workflow_run_activity a WHERE a.run_id = r.id OFFSET 0) activity
-	LEFT JOIN workflow_run_queue_priority q ON q.run_id = r.id
+	LEFT JOIN workflow_run_assigned_queue q ON q.run_id = r.id
 	LEFT JOIN LATERAL (SELECT * FROM workflow_run_answer_status s WHERE s.id = r.id OFFSET 0) st ON true
 	LEFT JOIN workflow_api_keys ak ON ak.id = r.api_key_id
 	LEFT JOIN workflow_schedules sched ON sched.id = r.schedule_id ` + waitedRunJoin
@@ -1491,27 +1491,30 @@ func runStatusTabs(selected string) []runStatusTab {
 	return tabs
 }
 
-// queueHead is the run next in a host's queue (workflow_run_queue) and why it waits. The runs any host
-// may take are one line, whichever hosts' queues they wait in.
+// queueHead is the first run assigned to a host in its line (workflow_run_assigned_queue) and why it
+// waits. The runs any host may take are one line, whichever hosts' queues they wait in.
 type queueHead struct {
 	Host, RunID, Title, Reason string // Host is auto, or the one the runs are assigned to
 	Queued                     int    // runs assigned to Host in a queue, the head included
 	ResumeQueued               bool   // an answered waiting run, back in the queue
+	Position                   int    // over 1 when runs any host may take wait there before it
 }
 
-// readQueueHeads reads each host's queue head, so the Workflows page can say what holds the queue.
+// Place is the head's place in its line, as ordinal says it.
+func (h queueHead) Place() string { return ordinal(h.Position) }
+
+// readQueueHeads reads each line's head, so the Workflows page can say what holds the queue.
 func readQueueHeads(ctx context.Context, p *pgxpool.Pool) ([]queueHead, error) {
-	rows, err := p.Query(ctx, `SELECT DISTINCT ON (a.assigned_host) a.assigned_host, q.run_id::text, q.title, q.queue_reason,
-		(count(*) OVER (PARTITION BY a.assigned_host))::int, r.resume_queued_at IS NOT NULL
-		FROM workflow_run_queue q JOIN workflow_runs r ON r.id = q.run_id
-		JOIN workflow_run_assigned_hosts a ON a.run_id = q.run_id
-		ORDER BY a.assigned_host, q.position, r.created_at, r.id`)
+	rows, err := p.Query(ctx, `SELECT DISTINCT ON (q.assigned_host) q.assigned_host, q.run_id::text, q.title, q.queue_reason,
+		(count(*) OVER (PARTITION BY q.assigned_host))::int, r.resume_queued_at IS NOT NULL, q.position
+		FROM workflow_run_assigned_queue q JOIN workflow_runs r ON r.id = q.run_id
+		ORDER BY q.assigned_host, q.position`)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueHead, error) {
 		var h queueHead
-		err := row.Scan(&h.Host, &h.RunID, &h.Title, &h.Reason, &h.Queued, &h.ResumeQueued)
+		err := row.Scan(&h.Host, &h.RunID, &h.Title, &h.Reason, &h.Queued, &h.ResumeQueued, &h.Position)
 		return h, err
 	})
 }

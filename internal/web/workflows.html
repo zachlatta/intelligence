@@ -395,7 +395,7 @@
 <section id="active-runs" aria-label="In progress">
 <div class="sec-head"><h2 class="section-title">In progress</h2><span class="badge">{{with .Active}}{{len .}}{{else}}0{{end}}</span>
   {{if .StepCounts}}<div class="step-counts" aria-label="Runs at each step">{{range .StepCounts}}<span class="chip" data-step-count="{{.Label}}">{{.Label}} <b>{{.Count}}</b></span>{{end}}</div>{{end}}</div>
-{{range .QueueHeads}}<p class="banner note queue-head" data-host="{{.Host}}"><b>{{plural .Queued "run"}} queued on <span class="mono">{{.Host}}</span>.</b> Next: <a href="/workflow-runs/{{.RunID}}">{{.Title}}</a>{{if .ResumeQueued}} (first in queue, already began){{end}}. {{or .Reason "Checking its host for room"}}.</p>{{end}}
+{{range .QueueHeads}}<p class="banner note queue-head" data-host="{{.Host}}"><b>{{plural .Queued "run"}} queued on <span class="mono">{{.Host}}</span>.</b> Next: <a href="/workflow-runs/{{.RunID}}">{{.Title}}</a>{{if gt .Position 1}} ({{.Place}} in line, behind runs any machine may take){{else if .ResumeQueued}} (first in queue, already began){{end}}. {{or .Reason "Checking its host for room"}}.</p>{{end}}
 {{range .LongWaits}}<p class="banner note long-wait"><b>Waiting long:</b> <a href="/workflow-runs/{{.RunID}}">{{.Title}}</a> had begun, and has waited {{.For $.Now}} for room on <span class="mono">{{.Host}}</span> to go on. {{with .Reason}}{{localText .}}. {{end}}{{if .Told}}{{.Bot}}, the bot that owns it, was told.{{else if .Bot}}{{.Bot}}, the bot that owns it, is told next.{{else}}No bot owns it, so nobody was told: open it to start it now or cancel it.{{end}}</p>{{end}}
 {{if .Active}}<ul class="live-list">{{range .Active}}
   <li class="live">
