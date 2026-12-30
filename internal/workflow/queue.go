@@ -369,6 +369,8 @@ type capacity struct {
 	cores    map[string]workflowCPU // the measured CPU of each workflow with enough history (loadWorkflowCores)
 	runs     []hostRun
 	short    bool // the host is short of memory (shortOfMemory)
+	// roomLately is the most memory that was available in one of the host's last few minutes (roomMinutes), 0 without one.
+	roomLately int64
 	// The setup booking we locked and can reclaim for this admission, in bytes.
 	setupBooking int64
 	setupBusy    bool // another transaction holds the build, already counted in capacity

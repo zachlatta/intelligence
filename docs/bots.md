@@ -866,7 +866,7 @@ turn settling asks for the next as soon as it is due:
   just ran there (of a bot without `keep_host`). A lane's warm agent keeps its next turn only while its host is allowed, connected and not short of memory:
   one short of processors alone keeps it, since a new session elsewhere reads the whole conversation again.
   An agent that is still loaded keeps it as long as the host, as it is now, is within its limits on memory: it is in what the host uses
-  already, so neither its own start nor those of others count against it. One that Paseo has closed needs room for one more agent.
+  already, so neither its own start nor those of others count against it. One minute over the limit does not move it, three in a row do. One that Paseo has closed needs room for one more agent.
 
   A routine's gate, which is light, goes to its *good host* (`bot_routines.gate_good_host`), however
   full that is, and its turn follows it as above: a bot that may move for room does not take its

@@ -177,6 +177,10 @@ func (s signal) at(ms []recentMinute) (r reading, ok bool) {
 func (c *capacity) judge(ms []recentMinute) {
 	c.short = c.limits.shortOfMemory(ms)
 	c.swapGrowth = swapGrowth(ms)
+	c.roomLately = 0
+	for _, m := range ms[max(len(ms)-roomMinutes, 0):] {
+		c.roomLately = max(c.roomLately, m.MemAvailable)
+	}
 	c.pressure, c.pressureUnread, c.cpuPressure, c.signals = false, false, nil, nil
 	for _, m := range ms {
 		c.pressure = c.pressure || m.CPUPressure != nil

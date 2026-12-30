@@ -178,6 +178,16 @@ func TestAWarmAgentKeepsItsBotUntilItsHostIsShortOfMemory(t *testing.T) {
 		"no memory for one more":  {func(f *engineFixture) { f.loads(load{78, 10}, busier); f.turnsStart("host-1", 1) }, "host-1"},
 		"nor processors":          {func(f *engineFixture) { f.loads(load{78, 95}, busier); f.turnsStart("host-1", 1) }, "host-1"},
 		"many others start there": {func(f *engineFixture) { f.loads(load{60, 10}, busier); f.turnsStart("host-1", 9) }, "host-1"},
+		"over its limit for a minute": {func(f *engineFixture) {
+			f.clock.Add(time.Minute)
+			f.loads(load{90, 10}, busier)
+		}, "host-1"},
+		"over its limit for minutes": {func(f *engineFixture) {
+			for range 3 {
+				f.clock.Add(time.Minute)
+				f.loads(load{90, 10}, busier)
+			}
+		}, "host-2"},
 		"no memory for one more, and its agent is closed": {func(f *engineFixture) {
 			f.agent("agent-1", "closed", 0, "")
 			f.loads(load{78, 10}, busier)

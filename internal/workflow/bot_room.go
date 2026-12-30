@@ -81,12 +81,17 @@ func (e *Engine) BotRoomsTx(ctx context.Context, tx pgx.Tx, hosts []string) ([]B
 	return out, nil
 }
 
+// roomMinutes is how many of a host's last minutes holds looks at.
+const roomMinutes = 3
+
 // holds says whether the host keeps to its limits on memory as it is now. An agent that is loaded there is in what the host
 // uses already, so going on with it adds nothing, and what else starts there does not depend on it. Elsewhere it would be
-// loaded anew, and this one stays loaded until that is done.
+// loaded anew, and this one stays loaded until that is done. A minute says the least memory that was free in it, so one alone
+// may be a program that came and went: the host must have been over its limits in each of the last roomMinutes.
 func (c *capacity) holds() bool {
 	d := *c
 	d.runs = nil
+	d.m.MemMin = max(d.m.MemMin, d.roomLately)
 	return !c.short && d.fitsButForCPU(candidate{})
 }
 
