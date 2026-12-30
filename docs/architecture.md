@@ -1164,7 +1164,9 @@ The projection uses balances expiring soonest first, up to the broker reserve, o
 next seven days. Extra plans are each provider's weekly demand at either speed divided by
 the usable points of one plan, rounded up, less the plans it has now. Providers are listed
 with the first to run out first. One with enough for the week can still run out before a
-refill when its refills are badly spread: that needs no plan, and is not a warning. The
+refill when its refills are badly spread: that needs no plan, and is not a warning. One that
+uses more than its plans refill can still have enough left for the next seven days: it needs
+plans to keep that pace up afterwards. The
 count assumes extra plans of the same size as the current ones. Work held back by an empty
 plan never becomes use, so the real need can be higher. Replaying observed demand without
 early refills checks whether those refills were necessary; only one that was is a warning.

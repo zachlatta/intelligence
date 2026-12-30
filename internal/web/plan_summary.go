@@ -186,7 +186,15 @@ func weekNeed(n forecast.Need) string {
 		plans = "1 more plan"
 	}
 	if slow == 0 {
-		return "fits the slower pace over the week, but needs " + plans + " at the faster one."
+		text := "fits the slower pace over the week, but needs " + plans + " at the faster one"
+		if n.Fast.Short == 0 {
+			text += ", which uses more than its plans refill each week"
+		}
+		return text + "."
+	}
+	// Balances can cover the next 7 days at a pace the refills can't sustain.
+	if n.Slow.Short == 0 {
+		return "uses more than its plans refill each week and needs " + plans + " to keep up."
 	}
 	return "needs " + plans + " to keep going all week."
 }
@@ -205,9 +213,15 @@ func runOut(n forecast.Need) string {
 	first, last := inDuration(fast.After), inDuration(slow.After)
 	switch {
 	case fast.Short == 0:
-		return "What is left lasts the next 7 days, with the next refill " + refill(n.Refill) + "."
+		pace := "this pace"
+		if n.Slow.Extra == 0 {
+			pace = "the faster pace"
+		}
+		return "What is left covers the next 7 days, but " + pace + " cannot be kept up after that. The next refill is " + refill(n.Refill) + "."
 	case first == "now":
 		return "It is out now and refills " + refill(fast.Refill) + "."
+	case slow.Short == 0 && n.Slow.Extra > 0:
+		return "At the faster pace " + at(fast) + " At the slower pace what is left covers the next 7 days, but that pace cannot be kept up after that."
 	case slow.Short == 0:
 		return "At the faster pace " + at(fast) + " At the slower pace it lasts the next 7 days."
 	case slow.Refill != fast.Refill:
