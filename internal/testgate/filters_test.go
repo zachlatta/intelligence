@@ -84,6 +84,10 @@ func TestBotChatMCPAppBrowserRunner(t *testing.T) {}
 
 func TestLintOverridesInheritedFilters(t *testing.T) {
 	t.Parallel()
+	makeBin, err := exec.LookPath("make")
+	if err != nil {
+		t.Skip("make not in PATH (e.g. Docker Alpine test stage)")
+	}
 	data, err := os.ReadFile("../../Makefile")
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +114,7 @@ func TestNoMintedPrefixIsForgotten(t *testing.T) {}
 func TestOrdinary(t *testing.T) { t.Fatal("outside lint filter") }
 `)
 	}
-	cmd := exec.CommandContext(t.Context(), "make", "lint-tests", "LINT_FLAGS=-p=2 -v")
+	cmd := exec.CommandContext(t.Context(), makeBin, "lint-tests", "LINT_FLAGS=-p=2 -v")
 	cmd.Dir = f.root
 	cmd.Env = append(os.Environ(), "GOWORK=off", "GOENV=off", "INTELLIGENCE_NO_SKIP=1",
 		"GOFLAGS=-count=0 -run=TestOrdinary -skip=Test -list=.")
