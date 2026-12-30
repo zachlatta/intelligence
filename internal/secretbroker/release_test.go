@@ -1434,7 +1434,8 @@ func TestReleaseMainMovedDuringTheSend(t *testing.T) {
 		relGit(t, g.work, "push", "-q", g.remote, moved+":refs/heads/main")
 		return false
 	}
-	if r := g.push(g.sign(g.grant()), body); r.Outcome != ReleaseRefused || r.Code != codeGitHubRefused || !r.Revoked || g.main() != moved {
+	// Git speaks of where the ref is, which can also be a push's own doing: that is no decision by name.
+	if r := g.push(g.sign(g.grant()), body); r.Outcome != ReleaseUnknown || r.Code != codeUnknown || !r.Revoked || g.main() != moved {
 		t.Fatalf("%+v", r)
 	}
 }
@@ -1450,13 +1451,15 @@ func gitAnswers(text string) func(*releaseRig) {
 	}
 }
 
-// GitHub takes the push in and refuses the ref: that is certain, and its words are not passed on.
+// GitHub takes the push in and refuses the ref by a decision it names: that is certain, and its words are not
+// passed on.
 func TestReleaseRefusedByGitHub(t *testing.T) {
 	t.Parallel()
 	for name, line := range map[string]string{
-		"a reason":              pkt("ng refs/heads/main upstream-secret-detail\n"),
-		"no line end":           pkt("ng refs/heads/main upstream-secret-detail"),
-		"starts as ok does":     pkt("ng refs/heads/main ok upstream-secret-detail\n"),
+		"a hook":                pkt("ng refs/heads/main pre-receive hook declined\n"),
+		"no line end":           pkt("ng refs/heads/main pre-receive hook declined"),
+		"a protected branch":    pkt("ng refs/heads/main protected branch hook declined\n"),
+		"a rule":                pkt("ng refs/heads/main push declined due to repository rule violations\n"),
 		"the longest Git sends": longRefusal(65520),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1473,13 +1476,13 @@ func TestReleaseRefusedByGitHub(t *testing.T) {
 
 // longRefusal is a refusal of main in one packet of n bytes, its length included.
 func longRefusal(n int) string {
-	const text = "ng refs/heads/main "
+	const text = "ng refs/heads/main refusing to allow a GitHub App to create or update workflow "
 	return pkt(text + strings.Repeat("x", n-4-len(text)))
 }
 
 func TestReleaseUnknownResult(t *testing.T) {
 	t.Parallel()
-	unpacked, moved, refused := pkt("unpack ok\n"), pkt("ok refs/heads/main\n"), pkt("ng refs/heads/main declined\n")
+	unpacked, moved, refused := pkt("unpack ok\n"), pkt("ok refs/heads/main\n"), pkt("ng refs/heads/main hook declined\n")
 	for name, change := range map[string]func(*releaseRig){
 		"unpack failed, ref moved":   gitAnswers(pkt("unpack index-pack failed\n") + moved + "0000"),
 		"unpack failed, ref refused": gitAnswers(pkt("unpack index-pack failed\n") + refused + "0000"),
@@ -1490,19 +1493,26 @@ func TestReleaseUnknownResult(t *testing.T) {
 		"cut in the ref":             gitAnswers(unpacked + moved[:12]),
 		"nothing":                    gitAnswers(""),
 		"another ref":                gitAnswers(unpacked + pkt("ok refs/heads/next\n") + "0000"),
-		"another ref refused":        gitAnswers(unpacked + pkt("ng refs/heads/next declined\n") + "0000"),
+		"another ref refused":        gitAnswers(unpacked + pkt("ng refs/heads/next hook declined\n") + "0000"),
 		"a second ref":               gitAnswers(unpacked + moved + pkt("ok refs/heads/next\n") + "0000"),
 		"moved, then refused":        gitAnswers(unpacked + moved + refused + "0000"),
 		"refused, then moved":        gitAnswers(unpacked + refused + moved + "0000"),
 		"moved twice":                gitAnswers(unpacked + moved + moved + "0000"),
 		"more after the end":         gitAnswers(unpacked + moved + "0000" + refused),
 		"two ends":                   gitAnswers(unpacked + moved + "00000000"),
+		"already exists":             gitAnswers(unpacked + pkt("ng refs/heads/main reference already exists\n") + "0000"),
+		"a failure":                  gitAnswers(unpacked + pkt("ng refs/heads/main failure\n") + "0000"),
+		"a timeout":                  gitAnswers(unpacked + pkt("ng refs/heads/main timeout\n") + "0000"),
+		"a lock":                     gitAnswers(unpacked + pkt("ng refs/heads/main failed to update ref\n") + "0000"),
+		"a reason nobody knows":      gitAnswers(unpacked + pkt("ng refs/heads/main something else\n") + "0000"),
+		"words around a named one":   gitAnswers(unpacked + pkt("ng refs/heads/main timeout after hook declined\n") + "0000"),
+		"an empty reason":            gitAnswers(unpacked + pkt("ng refs/heads/main \n") + "0000"),
 		"refused without a reason":   gitAnswers(unpacked + pkt("ng refs/heads/main\n") + "0000"),
 		"refused as ok":              gitAnswers(unpacked + pkt("ng refs/heads/main ok\n") + "0000"),
 		"refused as ok, no line end": gitAnswers(unpacked + pkt("ng refs/heads/main ok") + "0000"),
 		"longer than Git sends":      gitAnswers(unpacked + longRefusal(65521) + "0000"),
 		"the longest length":         gitAnswers(unpacked + longRefusal(65535) + "0000"),
-		"two lines in one":           gitAnswers(unpacked + pkt("ng refs/heads/main declined\nok refs/heads/main\n") + "0000"),
+		"two lines in one":           gitAnswers(unpacked + pkt("ng refs/heads/main hook declined\nok refs/heads/main\n") + "0000"),
 		"answer lost":                func(g *releaseRig) { g.drop = true },
 		"push lost": func(g *releaseRig) {
 			g.onPush = func() bool { panic(http.ErrAbortHandler) }

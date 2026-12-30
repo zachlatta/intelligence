@@ -59,6 +59,8 @@ func (h queueHoldView) waitsFor(q queueRepoView) string {
 		return "It cannot be cleared while its host may still run it. Reload this page in a few minutes."
 	case h.MayPush:
 		return "It cannot be cleared while its permission to push may still be used. That is over in 35 minutes at most. Reload this page then."
+	case h.OtherBranch:
+		return "It cannot be cleared: its host's answer contradicts itself about the branch, so it is not known which one to look at."
 	case !q.Stopped:
 		return "Stop the queue first."
 	}

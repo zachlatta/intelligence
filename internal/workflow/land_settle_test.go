@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,7 @@ type heldRig struct {
 	has                      map[string]bool // what the branch has beside its tip
 	unread                   bool
 	reads                    int
+	branches                 []string // what was read
 }
 
 func newHeldRig(t *testing.T) *heldRig {
@@ -31,7 +33,8 @@ func newHeldRig(t *testing.T) *heldRig {
 	g.run, g.sha, _, _ = g.addV2Run("worker-a", nil, "")
 	g.lease = g.one(`INSERT INTO repo_land_leases(account_id,repo,run_id,release_lane,acquired_at,expires_at) VALUES(1,$1,$2,'app-lane',$3,$4) RETURNING id::text`,
 		g.k.repo, g.run, g.now, g.now.Add(landTTL))
-	args, _ := json.Marshal(hostclient.RunContainerLandArgs{RunID: g.run, Sha: g.sha, RequestID: 1, Repo: "https://" + g.k.repo})
+	gen := 3
+	args, _ := json.Marshal(hostclient.RunContainerLandArgs{RunID: g.run, Sha: g.sha, RequestID: 1, Repo: "https://" + g.k.repo, Generation: &gen})
 	g.command = g.one(`INSERT INTO commands(host,kind,args,status,attempts,created_at,sent_at,expires_at) VALUES('worker-a',$1,$2,'running',2,$3,$3,$4) RETURNING id::text`,
 		hostclient.RunContainerLandKind, args, g.now, g.now.Add(landTTL))
 	if err := g.p.QueryRow(t.Context(), `INSERT INTO repo_land_requests(account_id,run_id,repo,step,sha,status,lease_id,command_id,requested_at,started_at)
@@ -40,6 +43,7 @@ func newHeldRig(t *testing.T) *heldRig {
 	}
 	g.e.Delivery.Tip = func(_ context.Context, repo, branch, commit string) (BranchTip, error) {
 		g.reads++
+		g.branches = append(g.branches, branch)
 		if repo != g.k.repo || (branch != "" && branch != "main") {
 			t.Errorf("read %s of %s", branch, repo)
 		}
@@ -54,8 +58,17 @@ func newHeldRig(t *testing.T) *heldRig {
 // answer has the host answer the land with l, bound to it.
 func (g *heldRig) answer(l runner.LandResult, settled bool) {
 	g.t.Helper()
+	g.answerBent(l, settled, nil)
+}
+
+// answerBent is answer with something of the bound result changed by bend.
+func (g *heldRig) answerBent(l runner.LandResult, settled bool, bend func(*runner.LandResult)) {
+	g.t.Helper()
 	l.Sha, l.Protocol = g.sha, runner.LandProtocol
-	l.Receipt = &runner.LandReceipt{RequestID: g.request, CommandID: g.command, RunID: g.run, Repo: "https://" + g.k.repo, Branch: l.Branch, Sha: g.sha, Settled: settled}
+	l.Receipt = &runner.LandReceipt{RequestID: g.request, CommandID: g.command, RunID: g.run, Generation: 3, Repo: "https://" + g.k.repo, Branch: l.Branch, Sha: g.sha, Settled: settled}
+	if bend != nil {
+		bend(&l)
+	}
 	b, _ := json.Marshal(hostclient.CommandResult{RunContainer: &hostclient.RunContainerResult{Land: &l}})
 	if err := g.e.reg.UpdateCommand(g.t.Context(), "worker-a", hostclient.CommandUpdate{ID: g.command, Status: hostclient.CommandSucceeded, Result: b}, g.now); err != nil {
 		g.t.Fatal(err)
@@ -111,8 +124,12 @@ func TestLandDeliveredTwice(t *testing.T) {
 	}{
 		"nothing ran, and the host vouches for it": {notRun, true, landFailed, false},
 		"nothing ran, as an older host says":       {notRun, false, landUncertain, true},
-		"refused by the remote itself": {runner.LandResult{Outcome: runner.LandPushFailed, Attempts: 1,
-			Detail: "the remote refused the push, so nothing was pushed: !\tx:refs/heads/main\t[remote rejected] (hook declined)"}, true, landFailed, false},
+		"refused by the remote itself": {runner.LandResult{Outcome: runner.LandPushFailed, Attempts: 1, Refused: "[remote rejected] (hook declined)",
+			Detail: "the remote refused the push"}, true, landFailed, false},
+		"the branch moved before every push": {runner.LandResult{Outcome: runner.LandPushFailed, Attempts: 5, Refused: "moved",
+			Detail: "main moved before each of 5 pushes"}, true, landFailed, false},
+		"refused, as a host says that read no branch": {runner.LandResult{Outcome: runner.LandPushFailed, Attempts: 1,
+			Detail: "the remote refused the push, so nothing was pushed: !\tx:refs/heads/main\t[remote rejected] (hook declined)"}, true, landUncertain, true},
 		"the remote gave no word on the branch": {runner.LandResult{Outcome: runner.LandPushFailed, Attempts: 1,
 			Detail: "the remote refused the push, so nothing was pushed: !\tx:refs/heads/main\t[remote failure] (remote failed to report status)"}, true, landUncertain, true},
 		"the remote gave a reason that proves nothing": {runner.LandResult{Outcome: runner.LandPushFailed, Attempts: 1,
@@ -127,6 +144,29 @@ func TestLandDeliveredTwice(t *testing.T) {
 			g.want(tc.status, tc.held)
 		})
 	}
+}
+
+// A host that does not settle its answers went to another try without reading the branch: after one, it cannot
+// say that nothing was pushed. A first try's answer stands, and so does a landed commit.
+func TestOlderHostAnswersOnlyForItsFirstTry(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		tries   int
+		settled bool
+		status  string
+	}{{1, false, runner.LandConflict}, {2, false, landUncertain}, {2, true, runner.LandConflict}} {
+		t.Run(fmt.Sprintf("%d/%v", tc.tries, tc.settled), func(t *testing.T) {
+			t.Parallel()
+			g := newHeldRig(t)
+			g.answer(runner.LandResult{Outcome: runner.LandConflict, Attempts: tc.tries, Conflict: "a.txt"}, tc.settled)
+			g.want(tc.status, tc.status == landUncertain)
+		})
+	}
+	g := newHeldRig(t)
+	d, e := strings.Repeat("d", 40), strings.Repeat("e", 40)
+	g.answer(runner.LandResult{Outcome: runner.LandLanded, Attempts: 2, Base: d, Landed: e, Range: d + ".." + e, Pushed: true, Branch: "main",
+		RecheckSkipped: "it declares none"}, false)
+	g.want(landLanded, false)
 }
 
 // An uncertain land settles both ways from the branch, and only once nothing can push for it.
@@ -202,6 +242,122 @@ func TestUncertainLandSettlesFromTheBranch(t *testing.T) {
 				t.Errorf("settled %s times", n)
 			}
 		})
+	}
+}
+
+// Only an answer that judgeLand would take settles its land: one bound to anything else, that contradicts itself
+// or says that a delivery may still run, leaves the lease as it is, wherever the branch is.
+func TestUntrustedAnswerSettlesNothing(t *testing.T) {
+	t.Parallel()
+	const rebased = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	other := strings.Repeat("9", 40)
+	for name, tc := range map[string]struct {
+		bend    func(*runner.LandResult)
+		settles bool
+	}{
+		"as it should be":           {func(*runner.LandResult) {}, true},
+		"replayed, too":             {func(l *runner.LandResult) { l.Receipt.Replayed = true }, true},
+		"replayed by an older host": {func(l *runner.LandResult) { l.Receipt.Replayed, l.Receipt.Settled = true, false }, true},
+		"that, with no branch named": {func(l *runner.LandResult) {
+			l.Receipt.Replayed, l.Receipt.Settled, l.Branch, l.Receipt.Branch = true, false, "", ""
+		}, false},
+		"another repository":                  {func(l *runner.LandResult) { l.Receipt.Repo = "https://github.com/acme/other" }, false},
+		"no repository":                       {func(l *runner.LandResult) { l.Receipt.Repo = "" }, false},
+		"another request":                     {func(l *runner.LandResult) { l.Receipt.RequestID++ }, false},
+		"another command":                     {func(l *runner.LandResult) { l.Receipt.CommandID = "00000000-0000-4000-8000-000000000000" }, false},
+		"another run":                         {func(l *runner.LandResult) { l.Receipt.RunID = "00000000-0000-4000-8000-000000000000" }, false},
+		"another generation":                  {func(l *runner.LandResult) { l.Receipt.Generation = 2 }, false},
+		"another attestation":                 {func(l *runner.LandResult) { l.Receipt.Attested = other }, false},
+		"another commit":                      {func(l *runner.LandResult) { l.Receipt.Sha = other }, false},
+		"a result for another commit":         {func(l *runner.LandResult) { l.Sha = other }, false},
+		"no receipt":                          {func(l *runner.LandResult) { l.Receipt = nil }, false},
+		"an older protocol":                   {func(l *runner.LandResult) { l.Protocol = runner.LandProtocol - 1 }, false},
+		"its receipt on another branch":       {func(l *runner.LandResult) { l.Receipt.Branch = "release" }, false},
+		"only its receipt has a branch":       {func(l *runner.LandResult) { l.Branch = "" }, false},
+		"only its result has a branch":        {func(l *runner.LandResult) { l.Receipt.Branch = "" }, false},
+		"a branch that is none":               {func(l *runner.LandResult) { l.Branch, l.Receipt.Branch = "a..b", "a..b" }, false},
+		"a commit it may have pushed is none": {func(l *runner.LandResult) { l.Candidate = "main" }, false},
+		"an unknown outcome that pushed":      {func(l *runner.LandResult) { l.Pushed = true }, false},
+		"a land that is not complete": {func(l *runner.LandResult) {
+			l.Outcome, l.Candidate, l.Landed, l.Range, l.RecheckSkipped = runner.LandLanded, "", rebased, l.Base+".."+rebased, "none declared"
+		}, false},
+		"settled, and in flight":  {func(l *runner.LandResult) { l.InFlight = true }, false},
+		"replayed, and in flight": {func(l *runner.LandResult) { l.InFlight, l.Receipt.Replayed, l.Receipt.Settled = true, true, false }, false},
+	} {
+		for _, there := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/there=%v", name, there), func(t *testing.T) {
+				t.Parallel()
+				g := newHeldRig(t)
+				g.answerBent(uncertainPush(rebased), true, tc.bend)
+				g.want(landUncertain, true)
+				g.token(g.now, g.now.Add(time.Minute))
+				g.now = g.now.Add(time.Minute + landPushOver)
+				g.tip = strings.Repeat("d", 40) // the base it was pushed on
+				if there {
+					g.tip = rebased
+				}
+				g.settle()
+				switch {
+				case !tc.settles:
+					g.want(landUncertain, true)
+					if g.reads != 0 {
+						t.Errorf("it read %q", g.branches)
+					}
+				case there:
+					g.want(landLanded, false)
+				default:
+					g.want(landFailed, false)
+				}
+			})
+		}
+	}
+}
+
+// The base that an older host names after several tries may have the first one's commit: a branch that is still
+// there proves nothing then.
+func TestOlderReplayAfterSeveralTriesNeedsMoreThanItsBase(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		tries   int
+		settled bool
+		status  string
+	}{{1, false, landFailed}, {2, false, landUncertain}, {2, true, landFailed}} {
+		t.Run(fmt.Sprintf("%d/%v", tc.tries, tc.settled), func(t *testing.T) {
+			t.Parallel()
+			g := newHeldRig(t)
+			g.answerBent(uncertainPush(""), tc.settled, func(l *runner.LandResult) {
+				l.Base, l.Attempts, l.Branch, l.Receipt.Branch, l.Receipt.Replayed = strings.Repeat("d", 40), tc.tries, "main", "main", true
+			})
+			g.token(g.now, g.now.Add(time.Minute))
+			g.now, g.tip = g.now.Add(time.Minute+landPushOver), strings.Repeat("d", 40)
+			g.settle()
+			g.want(tc.status, tc.status == landUncertain)
+		})
+	}
+}
+
+// Nor is the owner shown, or asked to confirm, the default branch when the answer's branches contradict.
+func TestOwnerIsNotShownAnotherBranch(t *testing.T) {
+	t.Parallel()
+	g := newHeldRig(t)
+	g.answerBent(uncertainPush(strings.Repeat("e", 40)), true, func(l *runner.LandResult) { l.Receipt.Branch = "release" })
+	held, err := HeldLands(t.Context(), g.p, g.k.repo, g.now)
+	if err != nil || len(held) != 1 {
+		t.Fatalf("%+v %v", held, err)
+	}
+	if tip := g.e.HeldTip(t.Context(), held[0]); tip != "" {
+		t.Errorf("shown %s", tip)
+	}
+	if err := g.e.StopQueue(t.Context(), releaseOwner(), g.k.repo, true, "review"); err != nil {
+		t.Fatal(err)
+	}
+	c := QueueSettingsChange{Repo: g.k.repo, ResolveLease: g.lease, ObservedTip: g.tip, SendersDrained: true, Resolution: "looked at the branch"}
+	if err := g.e.SetQueue(t.Context(), releaseOwner(), c); err == nil || !strings.Contains(err.Error(), "contradict") {
+		t.Errorf("cleared: %v", err)
+	}
+	g.want(landUncertain, true)
+	if g.reads != 0 {
+		t.Errorf("read %q", g.branches)
 	}
 }
 

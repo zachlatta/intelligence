@@ -160,3 +160,17 @@ func TestGitHubTip(t *testing.T) {
 		t.Errorf("no default branch: %+v", got)
 	}
 }
+
+// A landing whose host's answer contradicts itself about the branch says so, not that the branch cannot be read.
+func TestQueueHoldOnAContradictoryBranch(t *testing.T) {
+	t.Parallel()
+	h, q := queueHoldView{}, queueRepoView{}
+	h.Status, h.Over, q.Stopped = "uncertain", true, true
+	if why := h.waitsFor(q); why != "" {
+		t.Fatalf("a branch that is known: %q", why)
+	}
+	h.OtherBranch = true
+	if why := h.CannotClear(q); !strings.Contains(why, "contradicts itself about the branch") {
+		t.Fatalf("%q", why)
+	}
+}

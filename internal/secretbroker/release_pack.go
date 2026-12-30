@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 // What a push to the release engine holds, read here and not taken from whoever sent it: the ref
@@ -82,8 +84,9 @@ func readPush(body []byte) (pushCommand, []byte, error) {
 
 // readReport reads Git's whole answer to a push of the one ref (report-status): whether the ref moved,
 // or was refused. Anything but the unpack line, that ref's one line, the flush and the end is an error,
-// since what then became of the ref is not known. So is a refusal whose reason is "ok": Git keeps that
-// word for a ref that moved.
+// since what then became of the ref is not known. So is a refusal for a reason that is no decision by
+// name (runner.NamedRefusal): one that speaks of a failure, a timeout or where the ref is can stand beside a
+// ref that moved.
 func readReport(body []byte, ref string) (moved bool, err error) {
 	line, rest, flush, err := pktLine(body)
 	if err != nil || flush || strings.TrimSuffix(string(line), "\n") != "unpack ok" {
@@ -97,7 +100,7 @@ func readReport(body []byte, ref string) (moved bool, err error) {
 	if text == "ok "+ref {
 		return true, nil
 	}
-	if why, refused := strings.CutPrefix(text, "ng "+ref+" "); !refused || why == "" || why == "ok" || strings.Contains(why, "\n") {
+	if why, refused := strings.CutPrefix(text, "ng "+ref+" "); !refused || !runner.NamedRefusal(why) || strings.Contains(why, "\n") {
 		return false, errReport
 	}
 	return false, nil

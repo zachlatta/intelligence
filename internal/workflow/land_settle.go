@@ -20,8 +20,9 @@ import (
 // settled here by what the branch holds, once nothing can push for it any more:
 //
 //   - its command is over;
-//   - the host settled its receipt (runner.LandReceipt.Settled, or a replay), so no delivery of it, late,
-//     queued or lost, runs anything on that host any more;
+//   - the host's answer is one judgeLand takes as it is: bound to this very land, and not contradicting itself;
+//   - the host settled its receipt (runner.LandReceipt.Settled, or a replay), and does not say that something of
+//     it may still run (InFlight), so no delivery of it, late, queued or lost, runs anything on that host any more;
 //   - every token its run could push with ended landPushOver ago. A push goes through the gateway, which
 //     takes it only with a live token of the land route; the land's process may still run, and cannot push.
 //
@@ -54,8 +55,8 @@ const (
 // for. Its tokens are those of the land route alone: the broker's own GitHub tokens never leave the server.
 const heldLandSQL = `SELECT l.id::text, l.account_id, l.repo, coalesce(l.run_id, l.worker_run_id)::text, l.worker_run_id IS NOT NULL,
 	coalesce(nullif(btrim(r.task_summary), ''), r.title), r.host, l.acquired_at, l.expires_at,
-	coalesce(q.id, 0), coalesce(q.status, ''), coalesce(q.detail, ''), coalesce(q.sha, ''), coalesce(q.base_sha, ''), coalesce(q.kind, ''),
-	coalesce(q.command_id::text, ''), coalesce(c.status IN ('failed', 'expired', 'succeeded') AND c.finished_at IS NOT NULL, false), c.result,
+	coalesce(q.id, 0), coalesce(q.status, ''), coalesce(q.detail, ''), coalesce(q.sha, ''), coalesce(q.attested, ''), coalesce(q.base_sha, ''), coalesce(q.kind, ''),
+	coalesce(q.command_id::text, ''), coalesce(c.status IN ('failed', 'expired', 'succeeded') AND c.finished_at IS NOT NULL, false), c.args, c.result,
 	p.possible, p.live
 	FROM repo_land_leases l
 	JOIN workflow_runs r ON r.id = coalesce(l.run_id, l.worker_run_id)
@@ -81,18 +82,20 @@ type HeldLand struct {
 	request          int64
 	host             string
 	sha, base, kind  string
+	attested         string
 	command          string
-	result           []byte
+	args, result     []byte
 	couldPush        bool // a token it could push with was live at some time since Since
 	candidate        string
-	branch           string
-	settledOnTheHost bool
+	branch           string // that it goes to, "" for the default one
+	OtherBranch      bool   // the answer's branches contradict each other: it is not known which
+	settledOnTheHost bool   // and the answer is one to settle by
 }
 
 func scanHeldLand(row pgx.CollectableRow) (HeldLand, error) {
 	var u HeldLand
 	if err := row.Scan(&u.Lease, &u.account, &u.Repo, &u.Run, &u.Worktree, &u.Title, &u.host, &u.Since, &u.Until, &u.request, &u.Status, &u.Detail,
-		&u.sha, &u.base, &u.kind, &u.command, &u.Over, &u.result, &u.couldPush, &u.MayPush); err != nil {
+		&u.sha, &u.attested, &u.base, &u.kind, &u.command, &u.Over, &u.args, &u.result, &u.couldPush, &u.MayPush); err != nil {
 		return u, err
 	}
 	var res hostclient.CommandResult
@@ -101,17 +104,30 @@ func scanHeldLand(row pgx.CollectableRow) (HeldLand, error) {
 	}
 	l := res.RunContainer.Land
 	rc := l.Receipt
-	if rc == nil || l.Sha != u.sha || rc.Sha != u.sha || rc.RequestID != u.request || rc.CommandID != u.command || rc.RunID != u.Run {
+	bound := rc != nil && l.Sha == u.sha && u.boundTo(*rc)
+	if l.Branch != "" || rc != nil && rc.Branch != "" {
+		if u.OtherBranch = !runner.ValidBranch(l.Branch) || rc != nil && (!bound || rc.Branch != l.Branch); u.OtherBranch {
+			return u, nil
+		}
+		u.branch = l.Branch
+	}
+	if !bound || l.Protocol < runner.LandProtocol || l.Outcome != runner.LandUncertain || runner.LandEvidenceProblem(*l) != "" {
 		return u, nil
 	}
-	u.settledOnTheHost = rc.Settled || rc.Replayed
-	if runner.LandEvidenceProblem(*l) == "" {
-		u.candidate = l.Candidate
-		if runner.ValidBranch(l.Branch) {
-			u.branch = l.Branch
-		}
+	u.candidate = l.Candidate
+	if !rc.Settled && l.Attempts != 1 {
+		u.base = "" // an older host's last try: its base may have an earlier one's commit
 	}
+	// An older host's replay may leave out that the run has a base branch of its own.
+	u.settledOnTheHost = !l.InFlight && (rc.Settled || rc.Replayed && u.branch != "")
 	return u, nil
+}
+
+// boundTo says that rc is of u's land (landBound).
+func (u HeldLand) boundTo(rc runner.LandReceipt) bool {
+	var args hostclient.RunContainerLandArgs
+	return json.Unmarshal(u.args, &args) == nil &&
+		landBound(rc, u.command, landRequest{ID: u.request, RunID: u.Run, Sha: u.sha, Attested: u.attested}, args)
 }
 
 // unknown says that u's land is over with an outcome nobody knows: the one kind that can be settled.
@@ -315,7 +331,7 @@ func (e *Engine) HeldTip(ctx context.Context, u HeldLand) string {
 		tip string
 		at  time.Time
 	}
-	if e.Delivery.Tip == nil || !u.unknown() {
+	if e.Delivery.Tip == nil || !u.unknown() || u.OtherBranch {
 		return ""
 	}
 	if r, ok := e.landTips.Load(u.Lease); ok && e.Now().Sub(r.(reading).at) < landTipStands {
@@ -343,6 +359,10 @@ func (e *Engine) clearHeldLand(ctx context.Context, actor QueueActor, k queueRep
 	u := held[0]
 	if u.MayPush {
 		return conflict("The push of this landing may still be accepted. Nothing was changed. Try again in a few minutes.")
+	}
+	if u.OtherBranch {
+		return conflict("The host's answer contradicts itself about the branch, so it is not known which one to look at. Nothing was changed. "+
+			"The branch is free at %s at the latest.", u.Until.UTC().Format(time.RFC3339))
 	}
 	if e.Delivery.Tip == nil {
 		return conflict("This server cannot read the branch. Nothing was changed.")

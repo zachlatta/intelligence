@@ -325,29 +325,36 @@ func (c TagCheckout) Publish(ctx context.Context, name, object, target string) T
 	if p, perr := readTagPush(out); perr == nil && err != nil && p.flag == "!" && p.refs == object+":"+tagRef(name) {
 		word = p.summary
 	}
-	o := c.Look(context.WithoutCancel(ctx), name, object, target)
+	o, read := c.look(context.WithoutCancel(ctx), name, object, target)
 	switch {
 	case o.Outcome == TagPublished && err != nil:
 		o.Detail += "; the push itself reported an error"
-	case o.Outcome != TagPublished && tagRefused(word, o.Outcome):
+	case o.Outcome != TagPublished && read && tagRefused(word, o.Outcome):
 		o.Outcome, o.Detail = TagRejected, "the remote rejected the push; "+o.Detail
 	}
 	return o
 }
 
 // tagRefused says that word, git's of a push with the flag '!', proves that the tag was not taken, after
-// origin was seen as saw. git's own [rejected] does so only beside what origin was seen to have (remoteRefused).
+// origin was read and seen as saw. git's own [rejected] does so only beside another object under the tag's name
+// (remoteRefused). What origin was not read for proves nothing.
 func tagRefused(word, saw string) bool {
 	return remoteRefused(word) || gitRejected(word) && saw != TagUnknown
 }
 
 // Look says what origin has of a tag whose push was allowed before. It only reads.
 func (c TagCheckout) Look(ctx context.Context, name, object, target string) TagOutcome {
+	o, _ := c.look(ctx, name, object, target)
+	return o
+}
+
+// look is Look, and whether origin could be read.
+func (c TagCheckout) look(ctx context.Context, name, object, target string) (o TagOutcome, read bool) {
 	r, err := c.Remote(ctx, name)
 	if err != nil {
-		return TagOutcome{Outcome: TagUnknown, Detail: "origin could not be read after the push: " + err.Error()}
+		return TagOutcome{Outcome: TagUnknown, Detail: "origin could not be read after the push: " + err.Error()}, false
 	}
-	o := TagOutcome{Object: r.Object, Target: r.Target}
+	o = TagOutcome{Object: r.Object, Target: r.Target}
 	switch {
 	case r.Object == "":
 		o.Outcome, o.Detail = TagUnknown, "origin does not show the tag"
@@ -356,5 +363,5 @@ func (c TagCheckout) Look(ctx context.Context, name, object, target string) TagO
 	default:
 		o.Outcome, o.Detail = TagMismatch, "origin has another object under the tag's name, which was left as it is"
 	}
-	return o
+	return o, true
 }

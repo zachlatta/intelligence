@@ -112,6 +112,10 @@ type landRecord struct {
 	// Base and Landed are, in landPushing, what is pushed and what it is on.
 	Base   string `json:"base,omitempty"`
 	Landed string `json:"landed,omitempty"`
+	// Proven: the host that wrote this goes on to another try only once the branch was read and did not have the
+	// last one's commit, so every try before Try is known to have pushed nothing. False from a host client from
+	// before that, which took git's rejection alone for it.
+	Proven bool `json:"proven,omitempty"`
 	// Digest seals the rest (landRecordDigest): a receipt that does not match it is damaged, and is
 	// trusted no more than one that cannot be read.
 	Digest string `json:"digest"`
@@ -119,6 +123,35 @@ type landRecord struct {
 
 // landRecordVersion is the receipt format this host writes and trusts.
 const landRecordVersion = 2
+
+// unprovenTries says that rec, of a land the host pushes that has no result yet, had a try before its last that
+// may have pushed.
+func (rec landRecord) unprovenTries() bool {
+	return rec.State != landFinished && rec.Offer && rec.Try > 1 && !rec.Proven
+}
+
+// olderAnswer is what the result l of an older host, or of an older runner that pushed by itself, still proves
+// after so many tries (0: it does not say). Whichever try landed, a landed commit is on the branch. That nothing was
+// pushed holds for a first try alone. And the base of a later one may have an earlier one's commit, so it is not
+// named: the server would take a branch still there for one that never got it (workflow, land_settle.go).
+func olderAnswer(l LandResult) LandResult {
+	first := l.Attempts == 1
+	switch {
+	case l.Outcome == LandLanded || l.Outcome == LandAlreadyLanded || first && l.Outcome != LandPushFailed:
+		return l
+	case l.Outcome == LandUncertain:
+		l.Base, l.Candidate = "", ""
+		return l
+	}
+	was := l
+	l = LandResult{Outcome: LandUncertain, Sha: was.Sha, Protocol: LandProtocol, Branch: was.Branch, Attempts: was.Attempts,
+		Detail: "an older version answered that nothing was pushed (" + was.Outcome + "), and did not read the branch after each push: " +
+			"it may have pushed. " + was.Detail}
+	if first {
+		l.Base = was.Base
+	}
+	return l
+}
 
 // landRecordDigest is the SHA-256 of rec's canonical JSON without its digest.
 func landRecordDigest(rec landRecord) string {
@@ -161,8 +194,18 @@ func readLandRecord(path string) (landRecord, error) {
 		return rec, errors.New("the receipt does not match its digest: it was damaged")
 	}
 	if rec.State == landFinished {
-		if why := replayProblem(rec); why != "" {
+		as := rec
+		if !rec.Proven && rec.Result.Outcome == LandPushFailed && rec.Result.Refused == "" {
+			known := *rec.Result
+			known.Refused = landMoved // an older host kept no proof: that is for olderAnswer, below
+			as.Result = &known
+		}
+		if why := replayProblem(as); why != "" {
 			return rec, errors.New("the receipt's result is not consistent: " + why)
+		}
+		if !rec.Proven {
+			l := olderAnswer(*rec.Result)
+			rec.Result = &l
 		}
 	}
 	return rec, nil
@@ -192,7 +235,7 @@ func replayProblem(rec landRecord) string {
 
 // writeLandRecord writes rec, durably, through a temporary file renamed into place.
 func writeLandRecord(path string, rec landRecord) error {
-	rec.Version = landRecordVersion
+	rec.Version, rec.Proven = landRecordVersion, true
 	if rec.Result != nil {
 		kept := *rec.Result
 		kept.Receipt = nil
@@ -394,6 +437,9 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	finishOutcome := func(started time.Time, outcome attemptOutcome, replayed bool) (LandResult, error) {
 		removeAttemptToken(ioDir, dirName)
 		l, lerr := ReadLandResult(out)
+		if !offered && lerr == nil && l.Attempts > 1 {
+			l = olderAnswer(l)
+		}
 		if offered && lerr == nil && outcome.ExitCode == 0 && l.Sha == q.Sha {
 			var res LandResult
 			var err error
@@ -673,7 +719,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		return finishOutcome(started, outcome, false)
 	}
 	rec, rerr := readLandRecord(path)
-	anew := rerr == nil && rec.Binding == b && rec.State == landChecking
+	anew := rerr == nil && rec.Binding == b && rec.State == landChecking && !rec.unprovenTries()
 	switch {
 	case anew:
 		try = max(rec.Try, 1)
@@ -690,7 +736,10 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	case rerr == nil && rec.State == landFinished && rec.Result != nil:
 		res := *rec.Result
 		rb := b
-		rb.Branch, rb.Replayed, rb.Settled = rec.Branch, true, true // the branch the receipt binds
+		if res.Outcome == LandUncertain {
+			res.Branch = cmp.Or(res.Branch, r.st.Base) // as finish has it, which an older host did not
+		}
+		rb.Branch, rb.Replayed, rb.Settled = res.Branch, true, true // the branch the receipt binds
 		res.Receipt = &rb
 		return res, nil
 	case rerr == nil && rec.State == landPushing:
@@ -710,6 +759,10 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		if res.Base = rec.Base; shaRE.MatchString(rec.Base) && shaRE.MatchString(rec.Landed) && rec.Landed != rec.Base {
 			res.Candidate = rec.Landed // every try before this one is known not to have arrived (pushEnded)
 		}
+		if rec.unprovenTries() {
+			res = olderAnswer(res)
+			res.Detail += ". So may a try before that one, which the older host client took for refused without reading the branch"
+		}
 		if inFlight {
 			// Not the last word: a later delivery waits for that push again.
 			rb := b
@@ -719,6 +772,18 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		}
 		cleanupAttempt(r, attemptKindLand, q.CommandID)
 		return finish(rec.StartedAt, res), nil
+	case rerr == nil && rec.unprovenTries():
+		// Nothing goes on from here, for an earlier try may have pushed. What the last one left in the container
+		// cannot push: it is stopped, or the next land stops it.
+		if err := m.terminateAttempt(ctx, r, attemptKindLand, q.CommandID, dirName); err != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return LandResult{}, ctx.Err()
+			}
+			m.cfg.Logf("runner: run %s: stopping land request %d in the container: %v", q.RunID, q.RequestID, err)
+		}
+		return finish(rec.StartedAt, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, Attempts: rec.Try,
+			Detail: fmt.Sprintf("an older host client stopped at try %d of this land, and had gone on from the try before without reading the branch: "+
+				"that one may have pushed, and nothing ran again", rec.Try)}), nil
 	case rerr == nil:
 		offered, try = rec.Offer, max(rec.Try, 1)
 		// Started and never finished: check whether the tracked attempt in the container already
@@ -811,9 +876,6 @@ func checkLandResult(l LandResult) LandResult {
 				l.RecheckSkipped = "an older runner did not record why it did not recheck"
 			}
 		}
-		if l.Outcome == LandPushFailed && strings.HasPrefix(l.Detail, "the push was refused") {
-			return bad("an older runner's refused push, which may have been cut short")
-		}
 	}
 	if why := LandEvidenceProblem(l); why != "" {
 		return bad(why)
@@ -861,8 +923,10 @@ func LandEvidenceProblem(l LandResult) string {
 		return "a " + l.Outcome + " result with a push, a range, files or a deploy"
 	case l.Outcome != LandLanded && l.Outcome != LandAlreadyLanded && l.Landed != "":
 		return "a " + l.Outcome + " result with a landed commit"
-	case l.Outcome == LandPushFailed && strings.HasPrefix(l.Detail, olderRefusal) && !olderRefusalProven(l.Detail):
-		return "a refused push that nothing shows was refused"
+	case l.Outcome == LandPushFailed && l.Refused != landMoved && !remoteRefused(l.Refused):
+		return "a failed push that nothing proves was refused"
+	case l.Outcome != LandPushFailed && l.Refused != "":
+		return "a " + l.Outcome + " result with a refused push"
 	case l.Candidate != "" && l.Outcome != LandUncertain:
 		return "a " + l.Outcome + " result with a commit it may have pushed"
 	case l.Candidate != "" && (!shaRE.MatchString(l.Candidate) || !shaRE.MatchString(l.Base) || l.Candidate == l.Base):

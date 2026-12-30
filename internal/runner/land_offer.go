@@ -316,14 +316,15 @@ func pushArgs(url, branch, base, landed string) []string {
 
 // pushEnded sets in res how git's push of landed ended, from what git said (out) and its error, and says
 // whether the land is over: not when the branch moved, which pushed nothing. Only a named decision of the
-// remote, or git's own rejection, proves that, and either only beside a new reading of the branch (arrived:
-// whether it has landed, and whether that is known). All else is uncertain.
+// remote, or git's own rejection, proves that, and either only beside a new reading of the branch that does not
+// have landed (arrived: whether it has, and whether that is known). All else is uncertain.
 func (res *LandResult) pushEnded(branch, landed, out string, err error, arrived func() (has, known bool)) (over bool) {
 	flag, summary, reported := pushStatus(out, "refs/heads/"+branch)
 	mine, named := reported && flag == '!' && gitRejected(summary), reported && flag == '!' && remoteRefused(summary)
 	if mine || named {
 		has, known := arrived()
-		mine, named = mine && known && !has, named && !has
+		absent := known && !has
+		mine, named = mine && absent, named && absent
 	}
 	switch {
 	case reported && (flag == ' ' || flag == '*'):
@@ -333,7 +334,7 @@ func (res *LandResult) pushEnded(branch, landed, out string, err error, arrived 
 	case mine:
 		return false // the branch moved, and nothing was pushed: try again
 	case named:
-		res.Outcome = LandPushFailed
+		res.Outcome, res.Refused = LandPushFailed, cleanOutput(summary)
 		res.Detail = "the remote refused the push " + cleanOutput(summary) + ", so nothing was pushed: " + lastLines(cleanOutput(out), 20)
 		return true
 	case reported && flag == '=':

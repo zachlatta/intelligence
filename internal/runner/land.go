@@ -112,6 +112,9 @@ type LandResult struct {
 	// Candidate (uncertain only) is the commit whose push had no clear outcome: Sha, rebased on Base. It is
 	// the only commit of this land that may be on the branch, every earlier try's push having been rejected.
 	Candidate string `json:"candidate,omitempty"`
+	// Refused (push_failed only) is what proves that no try pushed: git's words of the remote's named refusal,
+	// or landMoved. The branch was read after each push, and did not have the commit.
+	Refused string `json:"refused,omitempty"`
 	// Receipt binds the result to the request, command and target the host ran it for (host side).
 	Receipt *LandReceipt `json:"receipt,omitempty"`
 }
@@ -231,7 +234,7 @@ func landBackoff(attempt int) time.Duration {
 func failedMeanwhile(detail string) string { return "; on the last try " + detail }
 
 func (res *LandResult) gaveUp(branch string, tries int, failed string) {
-	res.Outcome = LandPushFailed
+	res.Outcome, res.Refused = LandPushFailed, landMoved
 	res.Detail = fmt.Sprintf("%s moved before each of %d pushes: landing gave up for now", branch, tries) + failed
 }
 
@@ -395,6 +398,9 @@ func landOnce(ctx context.Context, env, ownEnv []string, repo, own string, o Lan
 	return over, nil
 }
 
+// landMoved is LandResult.Refused when the branch moved before every push.
+const landMoved = "moved"
+
 // refusals are the whole reasons with which a remote decides not to take a push: git's receive-pack, and
 // GitHub. Any reason not here proves nothing.
 var refusals = []string{"pre-receive hook declined", "hook declined", "deletion prohibited", "shallow update not allowed",
@@ -411,10 +417,19 @@ const workflowRefusal = "refusing to allow a GitHub App to create or update work
 // git's own [rejected] is no exception: over HTTP it also stands for a remote that says "fetch first" or "stale
 // info". So a land reads the branch after either (pushArrived), and goes on to another try only once the branch
 // did not have the commit: every try before the last is known not to have arrived.
+//
+// The commits are not all that a decision is about, though: a hook or a rule can change between two arrivals. So
+// not even a named one is proof while the branch cannot be read (pushEnded, tagRefused).
 func remoteRefused(summary string) bool {
 	why, ok := strings.CutPrefix(summary, "[remote rejected] (")
 	why, end := strings.CutSuffix(why, ")")
-	return ok && end && (slices.Contains(refusals, why) || strings.HasPrefix(why, workflowRefusal))
+	return ok && end && NamedRefusal(why)
+}
+
+// NamedRefusal says that why, a remote's whole reason for a ref it did not take ("ng <ref> <why>"), is a decision
+// not to take it.
+func NamedRefusal(why string) bool {
+	return slices.Contains(refusals, why) || strings.HasPrefix(why, workflowRefusal)
 }
 
 // gitRejected says that summary is git's own refusal to send, for the ref is not where it was.
@@ -431,24 +446,6 @@ func pushArrived(ctx context.Context, env []string, repo, remote, branch, commit
 	_, err := git(ctx, env, repo, "merge-base", "--is-ancestor", commit, ref)
 	var no *exec.ExitError
 	return err == nil, err == nil || errors.As(err, &no) && no.ExitCode() == 1
-}
-
-// olderRefusal begins the detail of a refused push from a runner that took every '!' for a refusal.
-const olderRefusal = "the remote refused the push, so nothing was pushed: "
-
-// olderRefusalProven says that detail, of such a runner, has git's line on the branch, and that is a refusal.
-func olderRefusalProven(detail string) bool {
-	proven := false
-	for line := range strings.SplitSeq(detail, "\n") {
-		_, rest, _ := strings.Cut(line, "\t") // the flag, and what may stand before it
-		if refs, summary, ok := strings.Cut(rest, "\t"); ok && strings.Contains(refs, ":refs/heads/") {
-			if !remoteRefused(summary) {
-				return false
-			}
-			proven = true
-		}
-	}
-	return proven
 }
 
 // pushStatus is what `git push --porcelain` said about ref: its flag (' ' fast-forward, '*' new,

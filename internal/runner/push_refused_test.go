@@ -333,9 +333,22 @@ func TestOlderRunnersUnreportedPushProvesNothing(t *testing.T) {
 			t.Errorf("%s is taken as proof", why)
 		}
 	}
-	l.Detail = refused
-	l.Detail = strings.Replace(l.Detail, "[remote failure] (remote failed to report status)", "[remote rejected] (pre-receive hook declined)", 1)
-	if why := LandEvidenceProblem(l); why != "" {
-		t.Errorf("a real refusal: %s", why)
+	// What proves it is git's words beside a reading of the branch, or that the branch moved each time.
+	for refused, taken := range map[string]bool{"[remote rejected] (pre-receive hook declined)": true, landMoved: true,
+		"[remote rejected] (reference already exists)": false, "[rejected] (fetch first)": false, "said so": false} {
+		l.Refused = refused
+		if why := LandEvidenceProblem(l); (why == "") != taken {
+			t.Errorf("%s: %q", refused, why)
+		}
+		if got := checkLandResult(l); (got.Outcome == LandPushFailed) != taken {
+			t.Errorf("%s: the host takes it as %s", refused, got.Outcome)
+		}
+		if why := replayProblem(landRecord{Binding: LandReceipt{Sha: landSha}, Branch: "main", Result: &l}); (why == "") != taken {
+			t.Errorf("%s: a receipt of it: %q", refused, why)
+		}
+	}
+	l.Outcome, l.Refused = LandNotRun, landMoved
+	if LandEvidenceProblem(l) == "" {
+		t.Error("another outcome has a refusal")
 	}
 }

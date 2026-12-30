@@ -1028,6 +1028,12 @@ type landVerdict struct {
 // never landed, and never "nothing was pushed".
 func judgeLand(c fleet.Command, q landRequest, args hostclient.RunContainerLandArgs, l *runner.LandResult) landVerdict {
 	v := judgeLandResult(c, q, args, l)
+	// Nor may an earlier try of the same delivery have pushed. A host from before it settled its answers took git's
+	// rejection of a try alone for proof, without reading the branch.
+	if l != nil && l.Attempts > 1 && (l.Receipt == nil || !l.Receipt.Settled) && v.pushed != nil && !*v.pushed && v.status != landLanded {
+		return landVerdict{status: landUncertain, detail: fmt.Sprintf("an older host answers that nothing was pushed at try %d (%s), and does not "+
+			"vouch for the tries before it: one may have pushed", l.Attempts, strings.TrimSpace(v.detail))}
+	}
 	// A command the server sent more than once may have pushed on an earlier delivery. An answer
 	// that nothing was pushed holds only for a command never sent, or as the host's word on every
 	// delivery: a replay of its receipt, or an answer that it settled there (a command sent again while
@@ -1042,6 +1048,13 @@ func judgeLand(c fleet.Command, q landRequest, args hostclient.RunContainerLandA
 		}
 	}
 	return v
+}
+
+// landBound says that rc is of this very request and command, for the commit, container and repository the server
+// granted it for.
+func landBound(rc runner.LandReceipt, command string, q landRequest, args hostclient.RunContainerLandArgs) bool {
+	return rc.RequestID == q.ID && rc.CommandID == command && rc.RunID == q.RunID && rc.Sha == q.Sha && rc.Attested == q.Attested &&
+		(args.Generation == nil || rc.Generation == *args.Generation) && (args.Repo == "" || rc.Repo == args.Repo)
 }
 
 func judgeLandResult(c fleet.Command, q landRequest, args hostclient.RunContainerLandArgs, l *runner.LandResult) landVerdict {
@@ -1085,20 +1098,11 @@ func judgeLandResult(c fleet.Command, q landRequest, args hostclient.RunContaine
 			return landVerdict{status: runner.LandConflict, detail: l.Conflict, pushed: &no}
 		case runner.LandChecksFailed, runner.LandPublicFailed:
 			return landVerdict{status: l.Outcome, detail: failedChecksText(l), pushed: &no}
-		case runner.LandPushFailed:
-			if !strings.HasPrefix(l.Detail, "the push was refused") {
-				return landVerdict{status: landFailed, detail: l.Detail, pushed: &no}
-			}
 		}
+		// A failed push is unsure too: that host did not prove that it was refused.
 		return unsure(strings.TrimSpace(l.Detail + ": the land may or may not have pushed"))
 	}
-	rc := *l.Receipt
-	gen := rc.Generation
-	if args.Generation != nil {
-		gen = *args.Generation
-	}
-	if rc.RequestID != q.ID || rc.CommandID != c.ID || rc.RunID != q.RunID || rc.Sha != q.Sha || rc.Attested != q.Attested ||
-		rc.Generation != gen || (args.Repo != "" && rc.Repo != args.Repo) {
+	if !landBound(*l.Receipt, c.ID, q, args) {
 		return unsure("the host's result is bound to another request, command, commit, container or repository than this land's: " +
 			"the land may or may not have pushed")
 	}
