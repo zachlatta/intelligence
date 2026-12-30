@@ -334,6 +334,19 @@ is explicit. Bump a tool with `go get -modfile=tools/go.mod -tool <module>@<vers
 wall takes about 2 seconds on a 24-core host; after an exported change in a central package,
 about 15; cold (empty caches, as on a fresh runner), about 35.
 
+`make lint-go` and `go vet` run with `-trimpath` and the tests' compiler flags (`LINT_GOFLAGS` in the
+`Makefile`). Every V2 gate and land checks out a new folder, and without `-trimpath` Go's build cache
+keys a package by its folder, so each lint there compiled the whole repository and ran nilaway on it again. In a
+V2 container (4 CPUs, a busy host) the first lint of a run, usually the builder's `make preflight`, takes 8
+to 11 minutes, as little is cached yet. One of the same files in a new folder, such as the gate's after it,
+took over 4 minutes before and takes about 15 seconds now.
+After a change, only the changed packages and those that depend on them are checked again, wherever the
+first lint of it runs: an exported change in `internal/workflow` took about 4 minutes there. Run lint
+through `make`: a bare `go vet` or `golangci-lint` has other flags and fills the cache a second time.
+Go replays a cached `go vet` or nilaway finding with the path of the folder it was first found in, which
+may be a gate's that is gone: the file is the same one in yours.
+`TestLintReusesTheBuildCacheInANewFolder` (`internal/testcapacity`) keeps this.
+
 CI's `test` and `lint` jobs each keep Go's build cache, golangci-lint's and the modules between runs.
 Every two days the first green run on `main` saves a new entry from the newest before it, without what
 that one's run no longer used; every other run, a pull request's too, only reads. An entry is about

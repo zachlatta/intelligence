@@ -36,6 +36,14 @@ GO_TEST_FLAGS += -toolexec='env -u GOGC -u GOMEMLIMIT'
 # names this module's packages, so the standard library and the dependencies stay cached.
 GO_TEST_FLAGS += -gcflags='github.com/zachlatta/intelligence/...=-dwarf=false -l'
 
+# go vet, golangci-lint and nilaway read compiled packages. Every V2 gate and land checks a new folder,
+# and without -trimpath Go keys a package by its folder: each lint there compiled the whole repository
+# and ran nilaway on it again. These are GO_TEST_FLAGS' -trimpath and -gcflags, so lint also uses what
+# the tests compiled, and the tests what lint did. A caller's own GOFLAGS stay.
+LINT_GOFLAGS = GOFLAGS="$$(go env GOFLAGS) -trimpath '-gcflags=github.com/zachlatta/intelligence/...=-dwarf=false -l'"
+# Go replays a cached finding as it was first printed, with that folder's path.
+VET_FAILED = { echo "A path above may start with another checkout's folder, where Go first found it: the file is the same one here." >&2; exit 1; }
+
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
 # (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
@@ -108,7 +116,7 @@ test-go: $(WEB_DEPS) $(WEB_DIST)
 # tracks or would add, the ones that key the skip, so a file in an ignored folder fails nothing.
 fmt-vet: $(WEB_DIST)
 	@scripts/gofmt-check
-	go vet ./...
+	$(LINT_GOFLAGS) go vet ./... || $(VET_FAILED)
 
 # Forced uncached full run (pre-land / CI): identical flags plus -count=1, and every check runs
 # (INTELLIGENCE_NO_SKIP: scripts/skip-unchanged never skips; CI never skips either).
@@ -134,13 +142,14 @@ lint-tests:
 # nilaway checks this module's non-test code only (-include-pkgs, -exclude-test-files): a nil
 # panic in a test fails that test.
 # Measured on a 24-core host: warm ~1.5s + ~0.7s; after an exported edit in internal/workflow ~14s
-# + ~4s; cold (empty GOCACHE and lint cache, tools built too) ~29s + ~8s.
+# + ~4s; cold (empty GOCACHE and lint cache, tools built too) ~29s + ~8s. In a V2 container (4 CPUs, a
+# busy host) cold takes 8 to 11 minutes, and a new folder at the same commit 15s (LINT_GOFLAGS).
 GO_TOOL := go tool -modfile=tools/go.mod
 NILAWAY_FLAGS = -include-pkgs=$(shell go list -m) -exclude-test-files
 
 lint-go: $(WEB_DIST)
-	$(GO_TOOL) golangci-lint run ./...
-	go vet -vettool="$$($(GO_TOOL) -n nilaway)" $(NILAWAY_FLAGS) ./...
+	$(LINT_GOFLAGS) $(GO_TOOL) golangci-lint run ./...
+	$(LINT_GOFLAGS) go vet -vettool="$$($(LINT_GOFLAGS) $(GO_TOOL) -n nilaway)" $(NILAWAY_FLAGS) ./... || $(VET_FAILED)
 
 # Share the suite's cacheable flags and warm Postgres. Set package concurrency separately.
 # It needs one of the host's two slots, not the full-suite lock, unless PKG names every package.
