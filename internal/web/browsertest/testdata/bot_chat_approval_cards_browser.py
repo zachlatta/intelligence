@@ -229,6 +229,10 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
         tok_card.locator(".decided-line").get_by_text("Revoked").wait_for(timeout=10000)
 
     if section in ("all", "whole"):
+        from whole_card_reads import WholeCardReads
+
+        reads = WholeCardReads(ctx if section == "whole" else None, base_url)
+
         # 3. Requests with more than a few facts, at phone size (412x915): whole, with Approve, before any tap.
         page.goto(f"{base_url}/bots/whole-request-bot", wait_until="domcontentloaded")
         wait_live(page)
@@ -244,7 +248,7 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
             fr.wait_for(timeout=15000)
             fr.scroll_into_view_if_needed()
             cd = page.frame_locator("[data-chat] iframe.mcp-app-frame").nth(idx)
-            cd.locator("[data-whole]").wait_for(timeout=15000)
+            reads.wait(fr, cd.locator("[data-whole]"), timeout=15000)
             whole_text = cd.locator("[data-whole]").inner_text()
             check(sentinel in whole_text, f"phone {label} missing full content {sentinel!r}: {whole_text}")
             # M8: no full UUIDs in the whole request
@@ -300,7 +304,7 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
         fr_b.wait_for(timeout=15000)
         fr_b.scroll_into_view_if_needed()
         cd_b = page_blocked.frame_locator("[data-chat] iframe.mcp-app-frame").nth(0)
-        cd_b.locator(".embed-slot").get_by_role("button", name="Open in Intelligence").wait_for(timeout=10000)
+        reads.wait(fr_b, cd_b.locator(".embed-slot").get_by_role("button", name="Open in Intelligence"), timeout=10000)
         cd_b.get_by_role("button", name="Try again").wait_for(timeout=1000)
         print("M6: blocked embed fell back to Try again and Open in Intelligence")
         page_blocked.close()
@@ -316,7 +320,7 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
         fr_slow.wait_for(timeout=15000)
         fr_slow.scroll_into_view_if_needed()
         cd_slow = page_slow.frame_locator("[data-chat] iframe.mcp-app-frame").nth(1)
-        cd_slow.locator(".embed-wait").wait_for(timeout=15000)
+        reads.wait(fr_slow, cd_slow.locator(".embed-wait"), timeout=15000)
         # Reject dep_prop_id elsewhere while /embed/** is still hanging
         rej_req = urllib.request.Request(
             f"{base_url}/api/workflow-proposals/{dep_prop_id}/reject",
@@ -352,7 +356,7 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
             fr_s.wait_for(timeout=15000)
             fr_s.scroll_into_view_if_needed()
             cd_s = page.frame_locator("[data-chat] iframe.mcp-app-frame").nth(idx)
-            cd_s.locator(".decided-line").wait_for(timeout=15000)
+            reads.wait(fr_s, cd_s.locator(".decided-line"), timeout=15000)
             line_text = cd_s.locator(".decided-line").inner_text()
             at_text = cd_s.locator(".decided-at").inner_text().strip()
             check(want_text in line_text, f"M2 case {idx}: expected {want_text!r} in {line_text!r}")

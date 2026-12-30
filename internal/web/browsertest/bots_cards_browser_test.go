@@ -375,6 +375,19 @@ func seedApprovalCardsServer(t *testing.T) (watched *webtest.WatchedServer, args
 	return watched, args
 }
 
+func TestWholeCardReads(t *testing.T) {
+	t.Parallel()
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	skipped, out, err := runner.Run(t.Context(), filepath.Join("testdata", "whole_card_reads_test.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped {
+		t.Skip(out)
+	}
+	t.Log(out)
+}
+
 // TestBotChatApprovalCardsBrowser verifies all 4 approval card types (proposal, schedule, sign-off,
 // agent token) in Bot Chat at 412x915 and desktop: <=400px height before decision, side-by-side
 // Not now / Approve with Approve the only filled button, no full IDs / Z times / raw JSON outside
