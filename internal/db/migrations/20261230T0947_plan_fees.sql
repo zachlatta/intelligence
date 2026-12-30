@@ -50,3 +50,7 @@ LEFT JOIN LATERAL (
 WHERE g.started_at >= date_trunc('hour',now()) - interval '1 hour'
   AND g.started_at < date_trunc('hour',now())
 GROUP BY l.provider, l.login;
+
+COMMENT ON TABLE plan_fees IS 'What the owner entered on Plans for each subscription login: monthly fee and renewal date (null when unknown) and currency';
+COMMENT ON VIEW plan_subscriptions IS 'The subscription logins the Plans summary counts: enabled broker logins, and local logins a host reported within seven days (security_invoker: account rows only)';
+COMMENT ON VIEW plan_hour_value IS 'Each login''s gateway use in the last full hour at list API prices; null when any request has no price (security_invoker: account rows only)';

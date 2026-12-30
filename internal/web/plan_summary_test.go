@@ -117,8 +117,13 @@ func TestPlansSummaryPage(t *testing.T) {
 	if r := call(t, h, "PUT", feeRoute, sampleFees, sameOriginFetch); r.Code != 204 {
 		t.Fatal(r.Code)
 	}
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE provider_plan_settings SET enabled=true WHERE provider='muse';
+ INSERT INTO usage_accounts(provider,account,first_seen,last_seen) VALUES ('muse','muse@example.com',now(),now());
+ INSERT INTO usage_sources(host,provider,account,ok,received_at) VALUES ('host-1','muse','muse@example.com',true,now())`); err != nil {
+		t.Fatal(err)
+	}
 	page := html.UnescapeString(get(t, h, "/usage?days=1", nil).Body.String())
-	for _, want := range []string{"id=\"plan-summary\"", "EUR 8 + $12.34", "30%", "70% left", "1 unknown", "Not enough", "2032-03-04", "Average", "24h", "7d", "share"} {
+	for _, want := range []string{"id=\"plan-summary\"", "EUR 8 + $12.34", "30%", "70% left", "2 unknown", "<b>muse</b> · muse@example.com", "Not enough", "2032-03-04", "Average", "24h", "7d", "share"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("missing %q", want)
 		}

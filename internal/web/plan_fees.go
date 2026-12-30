@@ -30,13 +30,18 @@ var (
 	currencyFormat = regexp.MustCompile(`^[A-Z]{3}$`)
 )
 
+// savePlanFees: PUT /api/usage/fees saves the monthly fee, currency and renewal date of
+// each listed subscription, all or none.
 func (a *app) savePlanFees(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Fees []struct {
-				Provider, Login            string
-				Monthly, Currency, Renewal *string
-			}
+				Provider string  `json:"provider"`
+				Login    string  `json:"login"`
+				Monthly  *string `json:"monthly"`
+				Currency *string `json:"currency"`
+				Renewal  *string `json:"renewal"`
+			} `json:"fees"`
 		}
 		if !decodeJSON(w, r, &req) {
 			return
@@ -45,7 +50,7 @@ func (a *app) savePlanFees(v viewer) http.HandlerFunc {
 		// Validate identities through the same RLS-bound view used to render the form.
 		list, err := v.subscriptions(ctx)
 		if err != nil {
-			http.Error(w, "Subscriptions unavailable", 500)
+			http.Error(w, "Subscriptions unavailable", http.StatusInternalServerError)
 			return
 		}
 		available := map[[2]string]bool{}
@@ -53,26 +58,27 @@ func (a *app) savePlanFees(v viewer) http.HandlerFunc {
 			available[[2]string{s.Provider, s.Login}] = true
 		}
 		if len(req.Fees) == 0 {
-			http.Error(w, "No fees supplied", 400)
+			http.Error(w, "No fees supplied", http.StatusBadRequest)
 			return
 		}
 		for _, f := range req.Fees {
 			key := [2]string{f.Provider, f.Login}
 			if ok, found := available[key]; !found {
-				http.Error(w, "Unknown subscription", 404)
+				http.Error(w, "Unknown subscription", http.StatusNotFound)
 				return
 			} else if !ok {
-				http.Error(w, "Duplicate subscription", 400)
+				http.Error(w, "Duplicate subscription", http.StatusBadRequest)
 				return
 			}
 			available[key] = false
-			if f.Monthly == nil || f.Currency == nil || f.Renewal == nil || (*f.Monthly != "" && !monthlyFormat.MatchString(*f.Monthly)) || !currencyFormat.MatchString(strings.ToUpper(*f.Currency)) {
-				http.Error(w, "Check the monthly amount and currency", 400)
+			if f.Monthly == nil || f.Currency == nil || f.Renewal == nil ||
+				(*f.Monthly != "" && !monthlyFormat.MatchString(*f.Monthly)) || !currencyFormat.MatchString(strings.ToUpper(*f.Currency)) {
+				http.Error(w, "Check the monthly amount and currency", http.StatusBadRequest)
 				return
 			}
 			if *f.Renewal != "" {
 				if d, err := time.Parse(time.DateOnly, *f.Renewal); err != nil || d.Year() == 0 {
-					http.Error(w, "Invalid renewal date", 400)
+					http.Error(w, "Invalid renewal date", http.StatusBadRequest)
 					return
 				}
 			}
@@ -87,10 +93,16 @@ func (a *app) savePlanFees(v viewer) http.HandlerFunc {
 					return err
 				}
 			}
-			return audit.RecordTx(ctx, tx, audit.Entry{CreatedAt: a.cfg.Now(), AccountID: audit.AccountID(v.acct.ID), Action: "plan_fees.save", ObjectType: "plan_fees", Summary: map[string]any{"logins": len(req.Fees)}})
+			return audit.RecordTx(ctx, tx, audit.Entry{
+				CreatedAt:  a.cfg.Now(),
+				AccountID:  audit.AccountID(v.acct.ID),
+				Action:     "plan_fees.save",
+				ObjectType: "plan_fees",
+				Summary:    map[string]any{"logins": len(req.Fees)},
+			})
 		})
 		if err != nil {
-			http.Error(w, "Could not save fees", 500)
+			http.Error(w, "Could not save fees", http.StatusInternalServerError)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)

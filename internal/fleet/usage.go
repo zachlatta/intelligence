@@ -237,12 +237,9 @@ type WeeklyReading struct {
 	Count              int
 }
 
-func (r *Registry) UsageHistory(ctx context.Context, since time.Time) ([]Series, error) {
-	return r.PlanHistory(ctx, since, since)
-}
-
-// PlanHistory shares the chart read with a fixed lookback for weekly pace.
-func (r *Registry) PlanHistory(ctx context.Context, since, weeklySince time.Time) ([]Series, error) {
+// UsageHistory reads the charts' points since since and, in the same query, the
+// weekly runs since weeklySince for the forecast's pace.
+func (r *Registry) UsageHistory(ctx context.Context, since, weeklySince time.Time) ([]Series, error) {
 	rows, err := r.p.Query(ctx, `SELECT provider, account, window_id, used_pct, first_observed, last_observed, resets_at, observations
 		FROM usage_readings WHERE last_observed >= $1 OR (window_id='7d' AND last_observed >= $2)
 		ORDER BY provider, account, window_id, first_observed`, since, weeklySince)

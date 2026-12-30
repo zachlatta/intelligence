@@ -37,6 +37,7 @@ var usageFuncs = template.FuncMap{
 	"until":         until,
 	"pct":           pct,
 	"planMeter":     planMeter,
+	"providerName":  providerName,
 	"join":          strings.Join,
 	"short":         short,
 	"planAt":        func(now time.Time, p fleet.Plan) datedPlan { return datedPlan{Login: p, Now: now} },
@@ -68,7 +69,7 @@ func usagePage(cfg Config, v viewer) http.HandlerFunc {
 		if planErr != nil {
 			plans = fleet.PlansView{}
 		}
-		hist, histErr := v.reg.PlanHistory(ctx, from, now.Add(-forecast.Week))
+		hist, histErr := v.reg.UsageHistory(ctx, from, now.Add(-forecast.Week))
 		if histErr != nil {
 			hist = nil
 		}

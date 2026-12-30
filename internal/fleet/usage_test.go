@@ -378,7 +378,7 @@ func TestUsageHistoryAndWeeklyPeaks(t *testing.T) {
 	recordUsage(t, r, "host-1", claudeRead(now.Add(-50*time.Hour), ada(true, week(95, reset1))))
 	recordUsage(t, r, "host-1", claudeRead(now.Add(-time.Hour), ada(true, week(10, reset2))))
 	recordUsage(t, r, "host-1", claudeRead(now, ada(true, week(10, reset2))))
-	hist, err := r.UsageHistory(ctx, now.Add(-60*time.Hour))
+	hist, err := r.UsageHistory(ctx, now.Add(-60*time.Hour), now.Add(-60*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

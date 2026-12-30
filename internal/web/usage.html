@@ -140,7 +140,7 @@
         <p class="meta">Enter a three-letter currency code. Leave a price or date blank if unknown.</p>
         {{range .Subscriptions}}
         <div data-login="{{.Login}}" data-provider="{{.Provider}}">
-          <div><b>{{index $.Names .Provider}}</b> · {{.Login}}</div>
+          <div><b>{{providerName .Provider}}</b> · {{.Login}}</div>
           <label>Monthly<input name="monthly" inputmode="decimal" pattern="[0-9]{1,9}([.][0-9]{1,2})?" title="Enter a monthly fee with up to two decimal places" value="{{.Monthly}}"></label>
           <label>Currency<input name="currency" required pattern="[A-Za-z]{3}" maxlength="3" value="{{.Currency}}"></label>
           <label>Renewal<input name="renewal" type="date" max="9999-12-31" value="{{.Renewal}}"></label>

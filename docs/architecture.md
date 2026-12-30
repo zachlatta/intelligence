@@ -241,6 +241,9 @@ The hierarchy is hosts > workspaces > agents:
   view `host_capacity` (what of it is free now). Host capacity, below.
 - `usage_accounts`, `usage_readings`, `usage_active` and `usage_sources`: subscription plans' usage
   over time (below), with the views `usage_current`, `usage_pace`, `usage_cycles` and `usage_totals`.
+- `plan_fees` (what the owner says each subscription costs a month, its currency and renewal date),
+  with the views `plan_subscriptions` (the logins the Plans summary counts) and `plan_hour_value`
+  (each login's gateway use in the last full hour at API prices): Plans summary, below.
 - `accounts` (username, argon2id password hash, its role), `sessions` (signed-in browsers; a hash
   of each cookie's token, plus non-secret `id` UUID and `client_ip` for audit trails and session
   revocation via `DELETE /api/sessions/{id}`), `host_keys` (each host's account and a hash of its key),
@@ -1143,7 +1146,6 @@ window used before each reset, so how much of each week each login used), `usage
 (logins, and weeks of quota left across them, per provider), and `plan_host_auth` (each host's
 auth status for every login: `active`, `standby`, `expiring`, `broken`, `error` or `stale`, with
 its per-host slot, `auth_source` and `login_expires_at`, shown as badges on Plans and `/`).
-
 
 The Plans summary reads `plan_subscriptions` and account-local `plan_fees`. It includes enabled
 broker logins and local logins reported by a host within seven days. It excludes disabled
