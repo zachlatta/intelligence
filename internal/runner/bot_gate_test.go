@@ -319,3 +319,36 @@ func TestDockerExecStreams(t *testing.T) {
 		t.Fatalf("cut: %v", err)
 	}
 }
+
+// A gate gets none of its bot's kept sessions, keeps none, even if asked to, and leaves them where they are.
+func TestABotGateHasNoSession(t *testing.T) {
+	t.Parallel()
+	g := newGateRig(t)
+	kept := claudeSession()
+	kept.BotID = botOfTurn
+	from := filepath.Join(t.TempDir(), "home")
+	writeSession(t, filepath.Join(from, claudeFile), sessContent)
+	if err := g.m.sessions.keep(from, kept); err != nil {
+		t.Fatal(err)
+	}
+	spec, out, errb := g.gate(`cd "$HOME" && mkdir -p .claude/projects/-work-bot && echo planted > .claude/projects/-work-bot/` + sessID2 + `.jsonl && find . -type f`)
+	files := spec.Files
+	spec.Files = func(dir string) error {
+		own := kept
+		own.TurnID = testGate
+		if err := g.m.KeepBotSession(own); !errors.Is(err, ErrNoRun) {
+			t.Errorf("its session is to be kept: %v", err)
+		}
+		if err := g.m.PutBotSession(testGate, kept); !errors.Is(err, ErrNoRun) {
+			t.Errorf("it was given its bot's session: %v", err)
+		}
+		return files(dir)
+	}
+	res, err := g.m.RunBotGate(t.Context(), spec)
+	if err != nil || res.Code != 0 || strings.TrimSpace(out.String()) != "./.claude/projects/-work-bot/"+sessID2+".jsonl" {
+		t.Fatalf("gate = %+v (%v): %q %q", res, err, out, errb)
+	}
+	if got := filesUnder(t, g.m.sessions.dir); !g.m.sessions.has(kept) || len(got) != 2 {
+		t.Fatalf("kept after it: %v", got)
+	}
+}

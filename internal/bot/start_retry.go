@@ -613,6 +613,27 @@ func turnRunsTx(ctx context.Context, tx pgx.Tx, id string, c commandRow, now tim
 	return outagePassedTx(ctx, tx, id, now)
 }
 
+// endedStartTx records the agent of container turn t, from its start's result, if the turn's end came first, and reports
+// whether it had: nothing else of the turn changes, and what its end said of its session stands.
+func endedStartTx(ctx context.Context, tx pgx.Tx, t Turn, c commandRow, now time.Time) (bool, error) {
+	tag, err := tx.Exec(ctx, `UPDATE bot_turns SET agent_id = coalesce(nullif(agent_id, ''), $2), workspace_id = $3,
+			reused_agent = $4 AND session_break_reason = '', handoff_included = handoff_included AND NOT $4,
+			session_break_reason = CASE WHEN $4 OR $5 = '' THEN session_break_reason ELSE $5 END,
+			transcript_seq = CASE WHEN $4 THEN transcript_seq ELSE -1 END, start_delayed_since = NULL
+		WHERE id = $1 AND runtime = 'container' AND NOT start_failed AND (finished_at IS NOT NULL OR idle_since IS NOT NULL)`,
+		t.ID, caller.Clean(c.result.AgentID), c.result.WorkspaceID, c.result.Reused, clipText(c.result.ReuseSkipReason, 64))
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	if t.Status == TurnCanceled {
+		return true, nil
+	}
+	if err := oneTimeRanTx(ctx, tx, t.ID, now); err != nil {
+		return false, err
+	}
+	return true, outagePassedTx(ctx, tx, t.ID, now)
+}
+
 // RetryTurn has the account's turn turnID of the bot ref names, which failed, tried again. One that
 // could not start is the same turn, tried now and, if need be, for another while: its messages, or
 // its routine's instructions, are done once. One that ran and failed without a reply keeps its

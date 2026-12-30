@@ -75,15 +75,20 @@ func contextBreak(turns []contextUse, now time.Time) string {
 	return ""
 }
 
+// contextUsesTx is what the ended turns that match of (an SQL condition on bot_turns) say of their session, newest first.
+func contextUsesTx(ctx context.Context, tx pgx.Tx, of string, args ...any) ([]contextUse, error) {
+	rows, err := tx.Query(ctx, `SELECT coalesce(context_tokens, 0), coalesce(context_window, 0), finished_at, context_low_at IS NOT NULL FROM bot_turns
+		WHERE `+of+` AND finished_at IS NOT NULL ORDER BY finished_at DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[contextUse])
+}
+
 // contextBreakTx is contextBreak for agent on host, but "" while it or a sub-agent of it is at work: its work
 // is not done, and would end with it. It reads every turn of the session: a busy one has many in three hours.
 func contextBreakTx(ctx context.Context, tx pgx.Tx, host, agent string, now time.Time) (string, error) {
-	rows, err := tx.Query(ctx, `SELECT coalesce(context_tokens, 0), coalesce(context_window, 0), finished_at, context_low_at IS NOT NULL FROM bot_turns
-		WHERE host = $1 AND agent_id = $2 AND agent_id <> '' AND finished_at IS NOT NULL ORDER BY finished_at DESC`, host, agent)
-	if err != nil {
-		return "", err
-	}
-	turns, err := pgx.CollectRows(rows, pgx.RowToStructByPos[contextUse])
+	turns, err := contextUsesTx(ctx, tx, `host = $1 AND agent_id = $2 AND agent_id <> ''`, host, agent)
 	if err != nil {
 		return "", err
 	}

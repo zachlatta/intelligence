@@ -1301,7 +1301,8 @@ each CLI behaves behind it.
   | Claude session | Lifetime | Set by |
   | --- | --- | --- |
   | A bot's warm session on a Paseo host (chat, goal, a routine that shares it) | `1h` | the host's launch (`hostclient.botAgentEnv`) |
-  | A bot's isolated turn (`isolated_session`), and every container bot's turn, which has a container of its own | `5m` | the same |
+  | A container bot's turn whose session its host may keep for the next one | `1h` | the same, and the container's Paseo daemon for a session gone on with |
+  | A bot's isolated turn (`isolated_session`), and any container turn on a host that keeps no sessions (`hosts.bot_sessions`) | `5m` | the same |
   | The orchestrator of a one-step workflow started automatically by a schedule (V1 or V2) | `5m` | the host's launch (`hostclient.createAgent`) |
   | All other run orchestrators, including a schedule's **Run now** | `1h` | the same |
   | A run's project finder, an answer to a proposal question | `5m` | the same |
@@ -1342,8 +1343,8 @@ each CLI behaves behind it.
   ```
 
   A warm session (`isolated_session` false) writes for an hour, with some 5-minute writes from its
-  subagents; an isolated one writes only for 5 minutes, as does every container turn
-  (`t.runtime = 'container'`), whatever its `isolated_session`. **Rollout:** the server's migration
+  subagents; an isolated one writes only for 5 minutes. A container turn (`t.runtime = 'container'`) does as a warm
+  session, unless it is isolated or its host keeps no sessions. **Rollout:** the server's migration
   adds the columns and the hosts update themselves, but the gateway fills the columns only once it is
   released itself (a new `gateway-v<N>` tag, `deploy/gateway/README.md`). Until then new rows read 0
   in both.

@@ -92,7 +92,11 @@ func containerSpec(ctx context.Context, tx pgx.Tx, b Bot, provider string, ttl t
 }
 
 func (l ContainerLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (Dispatch, error) {
-	host, err := pickContainerHost(ctx, tx, s.Account, s.Bot.Host, "", s.Now)
+	prefer := ""
+	if s.Warm { // it has the lane's session
+		prefer = s.ReuseHost
+	}
+	host, err := pickContainerHost(ctx, tx, s.Account, s.Bot.Host, prefer, s.Now)
 	if err != nil {
 		return Dispatch{}, err
 	}
@@ -111,7 +115,10 @@ func (l ContainerLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec
 	if spec.ClaudeModels, err = fleet.ContainerClaudeModels(ctx, tx, s.Account, host, l.Version, s.Now); err != nil {
 		return Dispatch{}, err
 	}
-	// Each turn has a container of its own: no warm agent carries over.
+	// Each turn has a container of its own: no warm agent carries over, only its session (container_sessions.go).
+	if spec.Session, err = containerSession(ctx, tx, s, host); err != nil {
+		return Dispatch{}, err
+	}
 	s.Args.ReuseAgentID, s.Args.Container = "", spec
 	if s.Placed != nil {
 		s.Placed(host)
@@ -234,6 +241,9 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET idle_since = coalesce(idle_since, $2) WHERE id = $1`, t.ID, now); err != nil {
 			return err
 		}
+		if err := noteSessionTx(ctx, tx, t.ID, finish.Session, now); err != nil {
+			return err
+		}
 		if errText != "" && errText != hostclient.BotAgentErrored {
 			if alreadyDone {
 				return nil // the turn already succeeded via `bot done`
@@ -259,7 +269,7 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 			return err
 		}
 		answer = clipReply(answer)
-		if !needsFinalCheck(*t) || answer == "" {
+		if !mayAnswer(*t) || answer == "" {
 			return nil
 		}
 		if t.Kind == KindReflect {

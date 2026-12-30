@@ -99,8 +99,14 @@ func chatDuringGoal(b Bot) string {
 // uncollectedLane is the condition on a finished turn (alias a, or "") whose own folder still holds
 // what it changed, as of now (an SQL expression).
 func uncollectedLane(a, now string) string {
-	return strings.NewReplacer("~", a, "$now", now).Replace(`(~own_folder AND ~status IN ('succeeded', 'failed') AND ~collected_at IS NULL AND ~agent_id <> ''
+	return strings.NewReplacer("~", a, "$now", now).Replace(`(~own_folder AND ~status IN ('succeeded', 'failed') AND ~collected_at IS NULL AND ` + hadAgent("~") + `
 		AND ~finished_at > $now::timestamptz - interval '` + laneCollectWindow + `')`)
+}
+
+// hadAgent is the condition that a finished turn (alias a) had an agent, though one in a container may have ended before the
+// server knows which (endedStartTx).
+func hadAgent(a string) string {
+	return strings.ReplaceAll(`(~agent_id <> '' OR ~runtime = 'container' AND ~running_at IS NOT NULL)`, "~", a)
 }
 
 // blocksNextTurn is the condition on a turn a, as of now, that keeps the folder it works in: a is
@@ -112,7 +118,7 @@ func uncollectedLane(a, now string) string {
 func blocksNextTurn(now string) string {
 	return `(a.status IN ('starting', 'running') OR ` + uncollectedLane("a.", now) + `
 	OR NOT a.own_folder AND a.status IN ('succeeded', 'failed') AND (a.collect_command_id IS NOT NULL AND a.collected_at IS NULL
-		OR a.settled_at IS NULL AND a.agent_id <> '' AND a.finished_at > ` + now + `::timestamptz - interval '1 day'))`
+		OR a.settled_at IS NULL AND ` + hadAgent("a.") + ` AND a.finished_at > ` + now + `::timestamptz - interval '1 day'))`
 }
 
 // heldByWork is the condition that a turn a, as of now, has an agent and keeps the folder it works in

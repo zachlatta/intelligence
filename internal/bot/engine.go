@@ -34,7 +34,7 @@ const (
 	collectTTL       = 10 * time.Minute
 	gateTTL          = 5 * time.Minute
 	defaultSettle    = time.Second      // an agent stays idle this long before its turn is reconciled, so a trailing transcript entry arrives
-	doneWaitMax      = 2 * time.Minute  // upper limit settleTurn waits after `bot done` for a still-running agent (Paseo) or container watcher (FinishContainer) to deliver trailing final text
+	doneWaitMax      = 2 * time.Minute  // upper limit settleTurn waits after `bot done` for a still-running agent (Paseo) or container watcher (FinishContainer) to deliver trailing final text, and after a container turn's end for its start's result
 	steerGrace       = 10 * time.Second // an agent that got a steered follow-up has this long to pick it up before its turn may end
 	steerTTL         = 2 * time.Minute  // a steered follow-up's send_message lives this long
 	idlePoll         = time.Second      // how soon a pass looks again at an idle agent whose transcript, or newer status, has not arrived
@@ -85,7 +85,9 @@ type StartSpec struct {
 	// OnlyHost, when set, is the one host the turn may go to, if it may at all: the lane's last agent goes on there.
 	OnlyHost string
 	// Placed, when set, completes Args for host, where the turn starts: a launcher calls it once, last before it queues the start.
-	Placed     func(host string)
+	Placed func(host string)
+	// Session is what a turn in a container goes on with on ReuseHost, when Args.ReuseAgentID has it go on (container_sessions.go).
+	Session    *hostclient.BotSessionResume
 	Args       *hostclient.BotTurnStartArgs
 	ModelGroup string
 	PickModel  func(ctx context.Context, tx pgx.Tx, host string, fallback bool) error
@@ -1036,19 +1038,19 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		// The warm agent a turn continues: a chat turn, its thread's last chat turn's (so a routine,
 		// on another model or not, never takes a thread's agent away from it); a routine that is not
 		// isolated, its own last turn's. No lane takes another's: both may be at work at once.
-		var prevAgent, prevHost, prevProvider, prevModel, prevRulesHash, prevOwnerRulesHash, prevAgentStatus string
+		var prevTurn, prevAgent, prevHost, prevProvider, prevModel, prevRulesHash, prevOwnerRulesHash, prevAgentStatus string
 		var prevBeganAt, prevLastAt time.Time
 		var prevSeen *int64
 		var prevStopped bool // its last turn ended by stopping it (finished.go): the stop could reach the next turn's work
 		var prevBaseJSON, prevWroteJSON, prevEndJSON []byte
-		warm := `SELECT t.agent_id, t.host, t.provider, t.model, t.prompt_rules_hash, t.owner_rules_hash, t.base_files, t.written_files,
+		warm := `SELECT t.id::text, t.agent_id, t.host, t.provider, t.model, t.prompt_rules_hash, t.owner_rules_hash, t.base_files, t.written_files,
 				coalesce(t.end_files, 'null'::jsonb), coalesce(a.status, ''), coalesce(t.finished_at, t.created_at), coalesce(t.started_at, t.created_at),
 				coalesce(t.note_from_id, t.main_seen_id), EXISTS (SELECT 1 FROM commands c WHERE c.host = t.host AND c.kind = 'cancel_agent'
 					AND c.args->>'agentId' = t.agent_id AND c.created_at = t.finished_at)
 			FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id
-			WHERE t.id = (SELECT p.id FROM bot_turns p WHERE p.bot_id = $1 AND ` + b.sessionOf(lane) + ` AND p.agent_id <> '' AND p.status = 'succeeded'
+			WHERE t.id = (SELECT p.id FROM bot_turns p WHERE p.bot_id = $1 AND ` + b.warmFrom(lane) + ` AND p.agent_id <> '' AND p.status = 'succeeded'
 				AND NOT p.isolated_session AND p.runtime = $2 ORDER BY p.finished_at DESC LIMIT 1)`
-		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevOwnerRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON, &prevAgentStatus, &prevLastAt, &prevBeganAt, &prevSeen, &prevStopped)
+		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime).Scan(&prevTurn, &prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevOwnerRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON, &prevAgentStatus, &prevLastAt, &prevBeganAt, &prevSeen, &prevStopped)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
@@ -1068,6 +1070,14 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			if tooLarge, err = contextBreakTx(ctx, tx, prevHost, prevAgent, now); err != nil {
 				return nil, err
 			}
+		}
+		var kept *hostclient.BotSessionResume
+		var keptBreak string // why a turn in a container goes on with none, though its lane has had one
+		if b.Runtime == RuntimeContainer {
+			if kept, keptBreak, err = keptSessionTx(ctx, tx, b, lane, prevTurn, t, now); err != nil {
+				return nil, err
+			}
+			mayContinue = mayContinue && kept != nil
 		}
 		var hadPriorSession bool
 		chat := (t.Kind == "message" || t.Kind == "goal") && !args.IsolatedSession
@@ -1197,7 +1207,7 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		placed := b
 		placed.Host = cmp.Or(away, b.Host)
 		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: placed, Now: now, ReuseHost: prevHost, Args: &args, MainFolderBusy: mainBusy, Topic: t.Kind == KindComms, Before: before,
-			Lane: lane, Warm: args.ReuseAgentID != "" || mayContinue && group != ""}
+			Lane: lane, Session: kept, Warm: args.ReuseAgentID != "" || mayContinue && group != ""}
 		spec.AtWork = spec.Warm && prevAgentStatus == "running"
 		if spec.GateHost, err = gateRanOn(ctx, tx, t.ID); err != nil {
 			return nil, err
@@ -1228,7 +1238,7 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 				}
 			}
 			spec.ModelGroup = groupName
-			first, err := e.firstModels(ctx, tx, b, t, lane, fixed, group, groupName, prefer, args.IsolatedSession || tooLarge != "")
+			first, err := e.firstModels(ctx, tx, b, t, lane, fixed, group, groupName, prefer, args.IsolatedSession || tooLarge != "" || keptBreak == breakHighContextIdle || keptBreak == breakHighContextSustained)
 			if err != nil {
 				return nil, err
 			}
@@ -1333,14 +1343,16 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			return nil, err
 		}
 		breakReason := ""
-		if args.ReuseAgentID == "" {
+		if args.ReuseAgentID == "" && !args.Container.Resumes() {
 			switch {
 			case args.IsolatedSession:
 				breakReason = "isolated_session"
 			case t.RetryOfTurnID != nil:
 				breakReason = "provider_error_retry"
-			case b.Runtime == RuntimeContainer:
-				breakReason = "container_runtime"
+			case prevAgent == "" && b.Runtime == RuntimeContainer:
+				if breakReason, err = noSessionReasonTx(ctx, tx, b, lane, t.ID); err != nil {
+					return nil, err
+				}
 			case prevAgent == "":
 				if hadPriorSession {
 					breakReason = "prev_turn_failed"
@@ -1357,10 +1369,14 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 				breakReason = "rules_changed"
 			case tooLarge != "":
 				breakReason = tooLarge
+			case keptBreak != "":
+				breakReason = keptBreak
 			case prevHost != "" && d.Host != prevHost:
 				breakReason = "host_moved"
 			case prevProvider != args.Provider || prevModel != args.Model:
 				breakReason = "model_changed"
+			case b.Runtime == RuntimeContainer: // its host keeps none any more
+				breakReason = breakSessionNotKept
 			default:
 				breakReason = "new_session"
 			}
@@ -1643,6 +1659,13 @@ func (e *Engine) turnStarted(ctx context.Context, commandID string, c commandRow
 		if err := startingSteersTx(ctx, tx, t, commandID, agent, now); err != nil {
 			return nil, err
 		}
+		if started {
+			if ended, err := endedStartTx(ctx, tx, t, c, now); err != nil {
+				return nil, err
+			} else if ended {
+				return nil, publish(ctx, tx, t.Account, t.BotID)
+			}
+		}
 		switch {
 		case t.Status == TurnFailed && started:
 			if err := e.lateStartTx(ctx, tx, t, c, now); err != nil {
@@ -1748,6 +1771,9 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 			}
 		} else {
 			e.logf("bot %s turn %s: workspace sync %s: %s", t.BotID, t.ID, c.status, c.errText)
+		}
+		if err := sessionCollectedTx(ctx, tx, t, c, now); err != nil {
+			return nil, err
 		}
 		_, err = tx.Exec(ctx, `UPDATE bot_turns SET collected_at = $2, end_files = coalesce($3, end_files) WHERE id = $1`, t.ID, now, endFilesJSON)
 		return nil, err
@@ -2061,7 +2087,12 @@ func lastTurnAssistantMessage(ctx context.Context, tx pgx.Tx, t Turn) (string, e
 // non-quiet turn with an agent (except a topic turn that has already taken its final answer, which
 // posts its final answer once via finalAnswerInTopicTx).
 func needsFinalCheck(t Turn) bool {
-	if t.Outcome == "no_change" || t.AgentID == "" {
+	return t.AgentID != "" && mayAnswer(t)
+}
+
+// mayAnswer is needsFinalCheck for a turn known to have had an agent: a container's may end before the server knows which.
+func mayAnswer(t Turn) bool {
+	if t.Outcome == "no_change" {
 		return false
 	}
 	if t.Kind == KindComms {
@@ -2467,11 +2498,11 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 			}
 		}
 		var runtime, collect, lane string
-		var ownFolder bool
+		var ownFolder, atWork bool
 		var settled, idleSince *time.Time
 		var baseJSON []byte
-		if err := tx.QueryRow(ctx, `SELECT runtime, coalesce(collect_command_id::text, lane_collect_command_id::text, ''), lane_id::text, own_folder, settled_at, idle_since, base_files
-			FROM bot_turns WHERE id = $1`, t.ID).Scan(&runtime, &collect, &lane, &ownFolder, &settled, &idleSince, &baseJSON); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT runtime, coalesce(collect_command_id::text, lane_collect_command_id::text, ''), lane_id::text, own_folder, running_at IS NOT NULL, settled_at, idle_since, base_files
+			FROM bot_turns WHERE id = $1`, t.ID).Scan(&runtime, &collect, &lane, &ownFolder, &atWork, &settled, &idleSince, &baseJSON); err != nil {
 			return nil, err
 		}
 		if !ownFolder {
@@ -2489,6 +2520,15 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 		}
 		if t.Status != TurnSucceeded && t.Status != TurnFailed {
 			return nil, nil
+		}
+		// A container turn that was at work and ended before its start command's result came had an agent all the same.
+		ran := t.AgentID != "" || runtime == RuntimeContainer && atWork
+		if ran && t.AgentID == "" && t.FinishedAt != nil && now.Sub(*t.FinishedAt) < doneWaitMax {
+			// Its result says which agent the lane goes on with (endedStartTx): wait for it, but not for one that is lost.
+			if starting, err := startUnderWay(ctx, tx, t.ID, now); err != nil || starting {
+				e.wakeIn(min(doneWaitMax-now.Sub(*t.FinishedAt), idlePoll))
+				return nil, err
+			}
 		}
 		var out []pending
 		postedFinal := false
@@ -2651,7 +2691,7 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 		if err != nil {
 			return nil, err
 		}
-		if collect == "" && t.Host != "" && t.AgentID != "" {
+		if collect == "" && t.Host != "" && ran {
 			if err := e.queueCollect(ctx, tx, t, runtime, lane, baseJSON, now); err != nil {
 				return nil, err
 			}
@@ -2751,11 +2791,18 @@ func replyNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time)
 func (e *Engine) queueCollect(ctx context.Context, tx pgx.Tx, t Turn, runtime, lane string, baseJSON []byte, now time.Time) error {
 	base := map[string]string{}
 	_ = json.Unmarshal(baseJSON, &base)
+	var keep *hostclient.BotSessionKeep
+	if runtime == RuntimeContainer {
+		var err error
+		if keep, err = sessionToKeepTx(ctx, tx, t); err != nil {
+			return err
+		}
+	}
 	var d Dispatch
 	err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
 		var err error
 		d, err = e.launcher(runtime).CollectWorkspace(ctx, sp, CollectSpec{Account: t.Account, Host: t.Host, Now: now,
-			Args: hostclient.BotWorkspaceCollectArgs{BotID: t.BotID, TurnID: t.ID, LaneID: lane, Base: base}})
+			Args: hostclient.BotWorkspaceCollectArgs{BotID: t.BotID, TurnID: t.ID, LaneID: lane, Base: base, KeepSession: keep}})
 		return err
 	})
 	switch {
@@ -2780,14 +2827,8 @@ func (e *Engine) queueCollect(ctx context.Context, tx pgx.Tx, t Turn, runtime, l
 // container's creation; a start still under way leaves the turn for a later pass.
 func (e *Engine) removeCanceledContainer(ctx context.Context, tx pgx.Tx, account int64, t Turn, collect string, now time.Time) error {
 	if collect == "" {
-		var starting bool
-		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT c.status NOT IN ('succeeded', 'failed', 'expired') AND c.expires_at > $2
-				FROM commands c WHERE c.id = t.start_command_id), false)
-			FROM bot_turns t WHERE t.id = $1`, t.ID, now).Scan(&starting); err != nil {
+		if starting, err := startUnderWay(ctx, tx, t.ID, now); err != nil || starting {
 			return err
-		}
-		if starting {
-			return nil
 		}
 		var d Dispatch
 		err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
@@ -2806,6 +2847,14 @@ func (e *Engine) removeCanceledContainer(ctx context.Context, tx pgx.Tx, account
 	return err
 }
 
+// startUnderWay reports whether turn id's start command has yet to end, as of now.
+func startUnderWay(ctx context.Context, tx pgx.Tx, id string, now time.Time) (starting bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT coalesce((SELECT c.status NOT IN ('succeeded', 'failed', 'expired') AND c.expires_at > $2
+			FROM commands c WHERE c.id = t.start_command_id), false)
+		FROM bot_turns t WHERE t.id = $1`, id, now).Scan(&starting)
+	return starting, err
+}
+
 // loadBotAny is the account's bot id, deleted or not.
 func loadBotAny(ctx context.Context, q querier, account int64, id string) (Bot, error) {
 	return scanBot(q.QueryRow(ctx, `SELECT `+botColumns+` FROM bots b WHERE b.account_id = $1 AND b.id = $2::uuid`, account, id))
@@ -2818,7 +2867,8 @@ func (e *Engine) sweep(ctx context.Context) error {
 		return err
 	}
 	rows, err := e.Store.DB.Query(ctx, `SELECT c.id::text FROM commands c WHERE c.id IN (
-			SELECT start_command_id FROM bot_turns WHERE (status = 'starting' OR status = 'running' AND agent_id = '') AND start_command_id IS NOT NULL
+			SELECT start_command_id FROM bot_turns WHERE (status = 'starting' OR agent_id = '' AND (status = 'running'
+				OR runtime = 'container' AND settled_at IS NULL AND status IN ('succeeded', 'failed', 'canceled') AND finished_at > $1::timestamptz - interval '1 day')) AND start_command_id IS NOT NULL
 			UNION ALL SELECT collect_command_id FROM bot_turns WHERE collect_command_id IS NOT NULL AND collected_at IS NULL
 			UNION ALL SELECT lane_collect_command_id FROM bot_turns WHERE lane_collect_command_id IS NOT NULL AND collected_at IS NULL
 			UNION ALL SELECT gate_command_id FROM bot_routine_firings WHERE status = 'gating' AND gate_command_id IS NOT NULL

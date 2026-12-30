@@ -944,7 +944,8 @@ turn settling asks for the next as soon as it is due:
   deleted) on any of them: the fixed model if the bot has one, on a host that has it, else the turn
   cannot start (below). A bot's own `host` is kept whatever it reports. A turn that waits
   for a host asks nothing. The warm agent carries over only while the chosen provider and model
-  stay the same, and its context has not stayed large (Large sessions, below). `bot_turns` records the
+  stay the same, and its context has not stayed large (Large sessions, below); in a container, its session does (V2
+  container turns, below). `bot_turns` records the
   `runtime`, `provider`, `model`, `thinking`, `model_group_id` (when the group was asked, or the kept
   model came from it), `model_suggestion_id` (when the group was asked), `start_command_id`,
   `workspace_id` and whether it `reused_agent`; when it did not, why in `session_break_reason` and
@@ -1118,7 +1119,7 @@ turn settling asks for the next as soon as it is due:
   zone known, neither is given. Both are in the turn, not in the rules that `prompt_rules_hash` covers, and
   routines keep the zones of their own schedules. A chat
   turn's whole prompt (what a new agent gets: a first turn, a restart, a model switch, a host move, a
-  large session left or a container turn) ends with `## Recent conversation history`: the thread's
+  large session left, or a container turn that does not go on with its lane's session) ends with `## Recent conversation history`: the thread's
   newest 16 messages other
   than the turn's own, oldest first, within 16 KiB (each cut to 4,000 characters), each one whose
   turn failed marked `NOT ANSWERED`, and one whose turn was canceled marked to be left. A chat or
@@ -1408,14 +1409,54 @@ turn settling asks for the next as soon as it is due:
 whose runtime is `container` runs each turn in a V2 run container of its own (Run containers (V2):
 `runner.Manager`, keyed by the turn's id, so `ir-<turn12>-g0`), never in a directory on the host:
 
-- **Placing.** The turn goes to the bot's `host` when set, else the account's first container host
+- **Placing.** The turn goes to the bot's `host` when set, else to the host that keeps its lane's session
+  (Its session, below) while that one is available and may run bots, else to the account's first container host
   (`runtime` `container` or `both`, lifecycle `ready`, `host_availability` `available`; none: it
   stays queued) as `bot_turn_start` with `container`: the newest published runtime image (none:
   the turn cannot start, and is retried), a `generation` (how many starts of the turn failed before
   this one, so each has a container and credential of its own), the bot's providers, `claudeModels` (Run
   containers (V2): Claude models), and the gateway route `pdw` (full PDW write access;
   PDW's own review gate still governs mutations).
-  Container turns never reuse a warm agent.
+- **Its session** (`internal/bot/container_sessions.go`, `internal/hostclient/bot_sessions.go`,
+  `internal/runner/bot_sessions.go`). A turn goes on in the session of its lane's last turn, in a new container, with only
+  the turn's own prompt, as a warm agent does on a host. What goes from one container to the next is the provider's session
+  file, not the agent, so each container, credential and socket still serves one turn.
+  - *Kept.* When a turn that succeeded is collected, its host keeps the session once the container has stopped: for Claude
+    `.claude/projects/-work-bot/<session>.jsonl`, for Codex the session's rollout, for Antigravity
+    `.gemini/antigravity-cli/conversations/<session>.db` (and its `-wal`). Nothing else of the container's home is read: no
+    login, settings or environment, nor what a session keeps beside its file (Claude's saved long tool outputs and
+    sub-agents, Antigravity's artifacts), so an agent that wants one of those again runs its tool again. The agent wrote the
+    file, so it is taken as transcripts are: through no link, only a regular file with a single link, at most 64 MiB. It is
+    in `bot-sessions/<bot>/<lane>/` of the runner's state directory, which only the host's user can read and no container
+    has. An isolated turn's, or a reflection's, is not kept.
+  - *Given.* The next turn's start names the bot, lane, turn, provider, model and session id, all from the server; the host
+    gives out only what matches in every one, once. It writes the file into the new container before any agent runs there,
+    through no link and over no file, has the container's Paseo import the session, checks that it got that
+    session with its history, sets the bot's model, thinking and mode, and sends the turn's prompt. The rules for
+    when to start anew are a warm agent's: `rules_changed`, `rules_untracked`, `model_changed`, `isolated_session`,
+    `provider_error_retry`, `prev_turn_failed` (also when the lane's last turn was canceled), `host_moved` (its host is away or may
+    not run bots: the turn never waits for it) and Large sessions, above. The host says how many tokens the context has with
+    `finish`. A session whose size is not known is not kept (`context_unknown`), and a large one is left without waiting for a
+    handoff, as a container's agent leaves no transcript to make one of: the new session has the conversation's history.
+    There are a few of its own, which a turn on a host's Paseo never says: `runtime_changed` (the lane's last session was on a host's own
+    Paseo, as after a bot moves to containers), `main_chat_changed` (it was from before the main chat became the owner's alone, or stopped being so), `start_failed` (an earlier start of the same turn may have had the session), `routine_idle` (a routine's was
+    idle for an hour, as an agent that Paseo closes), `session_not_kept` and `session_expired`.
+  - *Order.* The start's result and `finish` may reach the server in either order. The answer is posted when `finish` comes. The
+    turn's container is collected, and the lane goes on, once the result has come too, or two minutes later without it.
+    A turn stopped at its limit (How long a turn may run, above) has failed: its container is collected in the same way and its session is not
+    kept, so the lane's next turn says `prev_turn_failed`. One that has ended is not touched by a limit while it waits.
+  - *Trouble.* Whatever is wrong with the session, the same turn starts a new agent with the whole prompt in the same
+    container, and `session_break_reason` says so: `session_missing`, `session_not_put`, `session_import_failed`,
+    `session_wrong`, `session_settings_failed` or `send_refused`. A session may also fail only at its first message. If the agent
+    called no tool by then and errored, never took the message, or its provider refused what the session holds, it is archived and a new one does the
+    turn (`session_failed`). An agent that called a tool is never followed by another in its turn.
+  - *Deleted.* When it is given to a turn, when its lane's next turn starts there without it, when a newer one takes its place, after 24
+    hours, and by a `bot_session_drop` when the bot is archived or leaves containers, or when its lane went on without it.
+  - *On record.* `bot_turns.session_id`, `context_tokens`, `session_kept_at`, `session_not_kept` (why) and
+    `session_dropped_at`. For example, how container turns began: `SELECT session_break_reason, count(*) FROM bot_turns
+    WHERE runtime = 'container' GROUP BY 1`.
+  - *Mixed versions.* The server asks only hosts whose client keeps sessions (`hosts.bot_sessions`); with an older host, or
+    an older server, each turn starts anew as before.
 - **In the container.** The host starts the container (its network fence, gateway relay and run
   credential as any V2 run's), writes the bot's files into `/work/bot` (`runner.BotWorkDir`, mode
   0700; apart from `/work/<repo>`, a checkout of the bot's `repo_url` when it has one, which must
@@ -1457,6 +1498,7 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
     `INTELLIGENCE_BOT_GATE_ID` (the command's id). The limits are a host gate's: 30 seconds, 1 MiB of
     stdout, 64 KiB of stderr, and only a valid verdict wakes the agent. The image is pulled and the
     container started before the 30 seconds begin.
+  - *No session.* It has a home of its own with no provider session in it, keeps none, and leaves its bot's as they are.
   - *Its files are not kept.* What a gate writes goes with its container. A gate that remembers what it
     has seen must read that from SQL, PDW or a file that a turn of the bot saved.
   - *Its credential* (`run_credentials.gate_command_id` and `gate_bot_id`), minted with
@@ -1472,13 +1514,13 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
     and that host's next start clears away the rest.
   - *Releases.* A host older than this refuses the command, and a secret broker older than this refuses
     its PDW calls. Both fail closed.
-- **Its end.** The host watches the agent: idle twice in a row, it reads the container's Paseo
+- **Its end.** The host looks at the agent every second: idle twice in a row (ten times, if it has said and done nothing), it reads the container's Paseo
   timeline in transcript order and posts `POST /api/bot-turns/{id}/finish` with the last text, the ids
   of the replies its tool calls show, in order (`replyIds`), and how many of them come before that text
   (`repliesBefore`), and the last texts of the agent's own turns before it when it began the later ones by itself (`earlier`, for
-  a quiet last word, as in Reconciling). The server keeps only the ids it recorded for the turn (a host's older client sends
+  a quiet last word, as in Reconciling), and, when the start asked, `session`: its provider's id and how many tokens its context has. The server keeps only the ids it recorded for the turn (a host's older client sends
   none, so nothing is posted after a reply; a host that gets a 400, as from an older server, sends
-  `finish` once more without `earlier`, then without the other two) and posts the final answer unless the turn kept quiet, the
+  `finish` once more without `session`, then without `earlier`, then without the other two) and posts the final answer unless the turn kept quiet, the
   answer is empty or `HEARTBEAT_OK` / `NO_REPLY`, or it is already among what the turn posted
   (ignoring spaces and line breaks) — including when the agent already ended itself with
   `intelligence bot done` (settling waits up to 2 minutes for `finish` before collecting the container,

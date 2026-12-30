@@ -186,6 +186,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 		e.settleFinished(ctx),
 		e.mendCut(ctx),
 		e.archiveReplaced(ctx), // after what may fail the turn that left one
+		e.dropSessions(ctx),
 		e.closeSettledAsks(ctx),
 		e.tendPosts(ctx),
 		e.endClosedQuestions(ctx),
