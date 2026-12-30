@@ -135,3 +135,88 @@ func EnrollHost(t *testing.T, h http.Handler, c *http.Cookie, host string) strin
 	}
 	return k.Key
 }
+
+func Move(t *testing.T, h http.Handler, key, run string, m map[string]string) (int, string) {
+	t.Helper()
+	return MoveAny(t, h, key, run, m)
+}
+
+func NamedWorkflow(t *testing.T, h http.Handler, name, repo string) string {
+	t.Helper()
+	d := workflow.Starting
+	d.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: repo}
+	rec := Call(t, h, http.MethodPost, "/api/workflows", WorkflowBody(t, name, d), SameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/workflows = %d %s", rec.Code, rec.Body)
+	}
+	var out struct{ ID string }
+	Decode(t, rec.Body.Bytes(), &out)
+	return out.ID
+}
+
+func ReadRun(t *testing.T, h http.Handler, run string) map[string]any {
+	t.Helper()
+	code, r := SQLPost(t, h, SQLQuery(`SELECT title, status, step, repo, branch, workspace_title, workspace_id, orchestrator_id, project_agent_id, note, error
+		FROM workflow_runs WHERE id = '`+run+`'`))
+	if code != http.StatusOK || len(r.Rows) != 1 {
+		t.Fatalf("run %s: %d %+v", run, code, r)
+	}
+	out := map[string]any{}
+	for i, c := range r.Columns {
+		out[c.Name] = r.Rows[0][i]
+	}
+	return out
+}
+
+func ScheduleStatus(t *testing.T, h http.Handler, id string) string {
+	t.Helper()
+	code, r := SQLPost(t, h, SQLQuery("SELECT status FROM workflow_schedule_status WHERE id = '"+id+"'"))
+	if code != http.StatusOK || len(r.Rows) != 1 {
+		t.Fatalf("workflow_schedule_status %s: %d %+v", id, code, r)
+	}
+	return r.Rows[0][0].(string)
+}
+
+func CommandsByKind(t *testing.T, b *Host, n int) map[string]hostclient.Command {
+	t.Helper()
+	out := map[string]hostclient.Command{}
+	for range n {
+		c := b.Command()
+		out[c.Kind] = c
+	}
+	return out
+}
+
+func NextMessage(t *testing.T, host *Host) hostclient.Command {
+	t.Helper()
+	for range 5 {
+		cmd := host.Command()
+		if cmd.Kind == hostclient.SendMessageKind {
+			return cmd
+		}
+		Succeed(t, host, cmd, `{}`)
+	}
+	t.Fatal("no send_message command")
+	return hostclient.Command{}
+}
+
+func AskingRun(t *testing.T, h http.Handler, b *Host, wf, agent string) string {
+	t.Helper()
+	id := StartRun(t, h, wf, "asks owner")
+	Succeed(t, b, b.Command(), `{"workspaceId":"w-`+agent+`","agentId":"`+agent+`"}`)
+	if code, msg := Move(t, h, KeyOf(t, h, "host-1"), id, map[string]string{"move": "ask", "note": "Need input"}); code != http.StatusOK {
+		t.Fatalf("ask = %d %s", code, msg)
+	}
+	Succeed(t, b, b.Command(), `{"workspaceId":"w-`+agent+`","agentId":"`+agent+`","archivedAgents":1,"parkedAgents":["`+agent+`"]}`)
+	return id
+}
+
+func ClaimAgentToken(t *testing.T, h http.Handler, key, id, secret string) (int, string) {
+	t.Helper()
+	rec := Call(t, h, http.MethodPost, "/api/agent-tokens/"+id+"/claim", `{"claimSecret":`+JSONQuote(secret)+`}`, HostJSON(key))
+	var out struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out.Token
+}

@@ -70,6 +70,43 @@ func MCPOK(t *testing.T, h http.Handler, token, name string, args any) string {
 	return text
 }
 
+func MCPRefused(t *testing.T, h http.Handler, token, name string, args any, want string) {
+	t.Helper()
+	failed, text := MCPCall(t, h, token, name, args)
+	if !failed || !strings.Contains(text, want) {
+		t.Fatalf("%s %v = %v %q, want a refusal containing %q", name, args, failed, text, want)
+	}
+}
+
+func MCPJSON(t *testing.T, h http.Handler, token, body string, out any) {
+	t.Helper()
+	got := MCPRPC(t, h, token, body)
+	if err := json.Unmarshal([]byte(got), out); err != nil {
+		t.Fatalf("decode MCP response %s: %v", got, err)
+	}
+}
+
+func OtherAccountMCPToken(t *testing.T, h http.Handler, username string) string {
+	t.Helper()
+	c := OtherAccountCookie(t, h, username)
+	_, token := MintMCP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.AddCookie(c)
+		Anon(h).ServeHTTP(w, r)
+	}))
+	return token
+}
+
+func SignoffWorkflow(t *testing.T, h http.Handler) string {
+	t.Helper()
+	d := workflow.Starting
+	d.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	d.Steps = []workflow.Step{
+		{ID: "build", Kind: workflow.KindStep, Title: "Build", Instructions: "Do the work"},
+		{ID: "signoff", Kind: workflow.KindSignoff, Title: "Human sign-off", Instructions: "Ask for sign-off", RequireHumanSignoff: true},
+	}
+	return CreateWorkflow(t, h, d)
+}
+
 func Succeed(t *testing.T, b *Host, cmd hostclient.Command, result string) {
 	t.Helper()
 	if ack := b.Call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{

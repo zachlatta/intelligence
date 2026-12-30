@@ -397,7 +397,7 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		demo.outliner.down.Store(v("down") != "")
 		return demo.outliner.URL, nil
 	case "pass": // the engine's next pass, which nothing here runs by itself
-		return "", demo.h.app.PassBots(ctx)
+		return "", demo.h.App.PassBots(ctx)
 	case "posts": // how the next posted messages fare
 		demo.slow.Store(number("slow"))
 		demo.refuse.Store(number("refuse"))

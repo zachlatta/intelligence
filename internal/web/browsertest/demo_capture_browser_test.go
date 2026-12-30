@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
-	"sync"
 	"testing"
 	"time"
 
@@ -22,23 +21,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-type demoClock struct {
-	mu sync.Mutex
-	t  time.Time
-}
-
-func (c *demoClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.t
-}
-
-func (c *demoClock) Add(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.t = c.t.Add(d)
-}
-
 // Captures a What's New screenshot from a local throwaway instance when WAITING_QUEUE_DEMO_SCRIPT is set.
 func TestWaitingQueueDemoScreenshot(t *testing.T) {
 	t.Parallel()
@@ -49,7 +31,7 @@ func TestWaitingQueueDemoScreenshot(t *testing.T) {
 	}
 	const gib = int64(1 << 30)
 	d := dbtest.New(t)
-	clock := &demoClock{t: time.Now().UTC().Truncate(time.Minute)}
+	clock := webtest.NewClock(time.Now().UTC().Truncate(time.Minute))
 	h := newServer(t, d, func(c *web.Config) {
 		c.QueueInterval = time.Hour
 		c.Now = clock.Now
