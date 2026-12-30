@@ -1458,6 +1458,15 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 	return logDecision(reason, admit)
 }
 
+// approvedCPUWait is how long a run that is approved, landing or watching its landing waits for a host that is
+// short of processors alone. What is left of it is short, and ends its hold on the host. A host kept busy by one
+// test suite after another never got calm, and approved work stood there for hours.
+const approvedCPUWait = 10 * time.Minute
+
+func (c *capacity) approvedGoesOn(rk queueRank, k candidate, now time.Time) bool {
+	return rk.Tier == tierApprovedWatch && now.Sub(k.Created) >= approvedCPUWait && !c.short && c.fitsButForCPU(k)
+}
+
 // logAdmissionStage logs why a run was admitted at stage (start, resume, retry...).
 func (e *Engine) logAdmissionStage(runID, host, stage, reason string) {
 	if reason == "" {
@@ -1760,8 +1769,11 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			continue
 		}
 		// Every tier after immediate (approved/landing/watch, scheduled, resumed, fairness, normal)
-		// obeys the full host capacity check.
+		// obeys the full host capacity check, the first of them not for long (approvedGoesOn).
 		reason, admit := c.fitsDecision(k, false)
+		if reason != "" && c.approvedGoesOn(rk, k, e.Now()) {
+			reason, admit = "", "short only of CPU, for which approved work waits "+shortDuration(approvedCPUWait)
+		}
 		if reason != "" {
 			reasons[r.ID] = reason
 			waits = append(waits, c.check(k, "", checkWaited))

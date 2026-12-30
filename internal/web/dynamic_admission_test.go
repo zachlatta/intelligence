@@ -309,3 +309,46 @@ func TestARecordThatFailsNeverStopsAStart(t *testing.T) {
 	f.pressed(1)
 	f.want("a host with room", run, workflow.StartingOrchestrator)
 }
+
+// Approved work waits for a busy host's processors for ten minutes and then goes on, since it soon ends. It still
+// waits for memory, and other runs wait as long as the host is busy.
+func TestApprovedWorkDoesNotWaitForTheProcessorsForLong(t *testing.T) {
+	t.Parallel()
+	f := newPressedHost(t, true)
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	wf := createWorkflow(t, f.h, def)
+	f.pressed(1)
+	f.going(wf, "orch-1")
+	f.pressed(60)
+	resumed := func(title string, approved bool) string {
+		t.Helper()
+		run := startRun(t, f.h, wf, title)
+		ownerExec(t, f.d, `UPDATE workflow_runs SET step = 1, workspace_id = 'w-' || left(id::text, 8), orchestrator_id = 'orch-' || left(id::text, 8), resume_queued_at = $2, resume_prompt = 'go on' WHERE id = $1`, run, f.clock.Now())
+		if approved {
+			ownerExec(t, f.d, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text) SELECT id, account_id, $2, 'signoff_approved', 1, 'Approved' FROM workflow_runs WHERE id = $1`, run, f.clock.Now())
+		}
+		return run
+	}
+	yes, no := resumed("Approved", true), resumed("Not approved", false)
+	for range 9 {
+		f.pressed(60)
+	}
+	f.want("approved, nine minutes on", yes, workflow.Queued)
+	// Short of memory too: it waits, however long that is.
+	for range 4 {
+		f.clock.Add(time.Minute)
+		cpu, peak, pressure, none := 95.0, 99.0, 60.0, 0.0
+		m := resources.Minute{Minute: f.clock.Now(), Samples: 12, CPUs: 8, CPUAvgPct: &cpu, CPUMaxPct: &peak, Load1: 9, MemTotal: uint64(64 * gib), MemAvailableMin: uint64(gib), PSICPUSome: &pressure, PSIMemSome: &none}
+		if ack := f.b.call(hostclient.Frame{Type: hostclient.HostFrame, Host: &resources.Report{Minutes: []resources.Minute{m}}}); ack.Error != "" {
+			t.Fatal(ack.Error)
+		}
+	}
+	f.want("approved, and no memory left", yes, workflow.Queued)
+	f.pressed(60)
+	f.pressed(60)
+	if got := f.status(yes); got == workflow.Queued {
+		t.Errorf("approved, and short only of processors: still queued (%s)", f.reason(yes))
+	}
+	f.want("not approved", no, workflow.Queued)
+}

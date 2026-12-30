@@ -4244,6 +4244,9 @@ else from `created_at`):
 2. `immediate`: runs of immediate priority.
 3. `approved_signoff`, `landing` or `watch`: runs whose sign-off was approved, that are landing, or
    whose change landed.
+   Such a run waits at most 10 minutes for a host that is short of processors alone (`approvedCPUWait`): what is
+   left of it is short, and a host kept busy by one test suite after another never gets calm. It still waits
+   for memory, disk and the host's own limit of runs.
 4. `scheduled`: runs a schedule started.
 5. `resumed`: runs that began and are back in the queue (answered, woken by the run they waited on,
    home from a devbox, or a start retry once an agent or workspace of theirs exists).
