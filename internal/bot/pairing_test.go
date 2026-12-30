@@ -197,6 +197,54 @@ func TestABotsReasonToStopAGoalIsToldWithoutPairingTokens(t *testing.T) {
 	}
 }
 
+// Why a request was closed or opened again, in each way a turn can say so, is kept without the token.
+func TestARequestsReasonIsKeptWithoutPairingTokens(t *testing.T) {
+	t.Parallel()
+	const link = "Paired with t3code://pair?token="
+	for _, c := range []struct {
+		op            string
+		old           bool
+		state, column string
+	}{
+		{"done", false, "done", "why"},
+		{"drop", false, "dropped", "why"},
+		{"done", true, "done", "settled_why"},
+		{"link", true, "done", "settled_why"},
+		{"open", true, "open", "settled_why"},
+	} {
+		name := "carrier's " + c.op
+		if c.old {
+			name = "old request's " + c.op
+		}
+		t.Run(name, func(t *testing.T) {
+			f := chief(t, true)
+			in := RequestDecision{Op: c.op, Why: " " + link + madeUpPair + "&label=desk "}
+			var turn string
+			if c.old {
+				turn, in.ID = f.reader(), f.oldRequest("chief", "Set up the desk").ID
+			} else {
+				m, _ := f.startChat("chief", "Set up the desk", "agent-c")
+				turn, in.ID = m.TurnID, m.ID
+			}
+			switch c.op {
+			case "link":
+				in.Answer = f.wrote("chief", "", "bot", "turn:1", "It is set up.", false)
+			case "open":
+				in.Carrier = "chief"
+			}
+			f.settlesRequest(turn, in, false)
+			f.noPairIn("after the decision")
+			want := link + redact.Marker + "&label=desk"
+			if got := f.str(`SELECT state || ': ' || `+c.column+` FROM bot_requests WHERE asked_message_id = $1`, in.ID); got != c.state+": "+want {
+				t.Errorf("kept %q, want %q", got, c.state+": "+want)
+			}
+			if got := f.str(`SELECT why FROM bot_requests WHERE asked_message_id = $1`, in.ID); c.op != "open" && got != want {
+				t.Errorf("why = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // Each way a bot's words get to its chat, none of which posts them twice for the token that was hidden.
 func TestABotsRepliesAreKeptWithoutPairingTokens(t *testing.T) {
 	t.Parallel()

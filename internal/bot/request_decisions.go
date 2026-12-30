@@ -33,7 +33,7 @@ func (in RequestDecision) checkClose() error {
 // Neither the account nor the bot comes from the body. already says that
 // the same decision about an old request took effect before.
 func (s *Store) DecideRequest(ctx context.Context, account int64, host, turn string, in RequestDecision) (already bool, err error) {
-	in.Why, in.Carrier = strings.TrimSpace(in.Why), strings.TrimSpace(in.Carrier)
+	in.Why, in.Carrier = hidePairing(strings.TrimSpace(in.Why)), strings.TrimSpace(in.Carrier)
 	op, old := oldRequestOps[in.Op]
 	carriers := in.Op == "done" || in.Op == "drop"
 	switch {
