@@ -344,3 +344,37 @@ func TestLandThatDiedBeforeItsPushPushedNothing(t *testing.T) {
 		}
 	}
 }
+
+// A land that nobody knows the end of names the run's own base branch when its receipt has none: the server
+// would ask the repository's default branch, which never had the commit, and take that for proof.
+func TestUnknownLandNamesTheRunsBranch(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{landPushing, landStarted} { // the second of an older host, whose container pushed
+		h := newLandHost(t, "https://github.com/acme/app")
+		h.pushing(t, "")
+		path := landRecordPath(filepath.Join(h.dir, "land"), 7)
+		rec, err := readLandRecord(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.State, rec.Offer = state, state == landPushing
+		if err := writeLandRecord(path, rec); err != nil {
+			t.Fatal(err)
+		}
+		st := state0("https://github.com/acme/app")
+		st.Base = "release"
+		b, _ := json.Marshal(st)
+		if err := os.WriteFile(filepath.Join(h.dir, "run.json"), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h.restart(t)
+		again := landReq(landCmd)
+		again.Redelivery = true
+		for range 2 {
+			res, err := h.m.Land(t.Context(), again)
+			if err != nil || res.Outcome != LandUncertain || res.Branch != "release" || !res.Receipt.Settled || LandEvidenceProblem(res) != "" {
+				t.Fatalf("%s: %+v %+v %v", state, res, res.Receipt, err)
+			}
+		}
+	}
+}

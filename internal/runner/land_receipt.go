@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -360,6 +361,9 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	out := filepath.Join(ioDir, dirName)
 	legacyDirName := fmt.Sprintf("land-%d-%s", q.RequestID, q.Sha)
 	finish := func(started time.Time, res LandResult) LandResult {
+		if res.Outcome == LandUncertain {
+			res.Branch = cmp.Or(res.Branch, r.st.Base) // else the server would ask the default branch for it
+		}
 		rb := b
 		if res.Branch != "" {
 			rb.Branch = res.Branch
@@ -700,7 +704,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return LandResult{}, ctx.Err()
 		}
-		res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: inFlight, Branch: rec.Branch, Attempts: rec.Try,
+		res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: inFlight, Branch: cmp.Or(rec.Branch, r.st.Base), Attempts: rec.Try,
 			Detail: fmt.Sprintf("an earlier delivery of this land was pushing %s when its host client stopped, and never recorded how that ended: "+
 				"it may have pushed, and nothing ran again", short(rec.Landed))}
 		if res.Base = rec.Base; shaRE.MatchString(rec.Base) && shaRE.MatchString(rec.Landed) && rec.Landed != rec.Base {
