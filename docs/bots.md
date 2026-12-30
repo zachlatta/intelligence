@@ -2384,6 +2384,14 @@ also when they started after it was opened again, and it takes no run from anoth
 
 A request in any other state keeps the rules above, and `drop` is for its carrier alone.
 
+- `intelligence bot request --file <path>|-` takes a JSON list of up to 500 of these, in at most 1 MiB, each as
+  `{"op", "id", "why", ...}` with what its command takes. It touches only old requests whose end is unknown: an item about any
+  other is refused, also when the turn's bot carries it, as is a `drop`. So a list that met a busy request can be sent again
+  later without closing what has become live work. The command reads the file where it runs, so a container turn names one of its
+  own, and posts each item by itself. One that is wrong stops no other. Each gets a line, such as `12 link: ok`,
+  `12 link: already so` or `12 link: refused: <why>`. It exits 0 when every request is as the list says, 1 when any item failed,
+  and 2, with nothing sent, when the file is no such list. When the server gives no answer, the rest are `not sent`.
+
 **Kept promises** (`internal/bot/followups.go`; migration `20261227T1956_bot_followups.sql`). A bot that
 tells the owner it will come back later says so to the server as well, with `intelligence bot reply --later <time>`
 (from now, as `45m` or `2h`, or an RFC 3339 time; from a minute to 30 days ahead; only in a turn that has a message of the

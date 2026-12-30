@@ -38,6 +38,7 @@ func requestHelp() string {
 	for _, name := range slices.Sorted(maps.Keys(requestOps)) {
 		lines = append(lines, requestOps[name].help)
 	}
+	lines = append(lines, requestListHelp)
 	return strings.Join(lines, "\n")
 }
 
@@ -52,6 +53,7 @@ func botRequestCLI(c agentTokenClient, args []string, inContainer bool, stdin io
 	}
 	fs := flag.NewFlagSet("intelligence bot request", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	file := fs.String("file", "", "")
 	turn, id, why := fs.String("turn", "", ""), fs.String("id", "", ""), fs.String("why", "", "")
 	extra := map[string]*string{}
 	for _, op := range requestOps {
@@ -79,6 +81,18 @@ func botRequestCLI(c agentTokenClient, args []string, inContainer bool, stdin io
 	}
 	stdinUsed := false
 	readText := func(name, raw string) (string, error) { return readTextFlag(name, raw, stdin, &stdinUsed) }
+	if given["file"] {
+		delete(given, "file")
+		delete(given, "turn")
+		if named || len(given) != 0 {
+			return usage(errors.New("--file has all that is said of each request in it: give only --file, and --turn if needed"))
+		}
+		list, err := readRequestList(*file, readText)
+		if err != nil {
+			return usage(err)
+		}
+		return c.requestList(path, list)
+	}
 	op, ok := requestOps[sub]
 	if !ok {
 		return usage(fmt.Errorf("request needs one of %s, and flags after it", strings.Join(slices.Sorted(maps.Keys(requestOps)), ", ")))
