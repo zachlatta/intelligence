@@ -1,4 +1,4 @@
-package web
+package browsertest
 
 import (
 	"bytes"
@@ -13,6 +13,8 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
+	"github.com/zachlatta/intelligence/internal/web"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/whatsnew"
 )
 
@@ -21,7 +23,7 @@ const maxDemo = 1536 << 10
 
 // TestWhatsNewShot is `make whatsnew-shot`: it captures a What's New demo from a local instance
 // with throwaway data, so no one draws a mock-up. It starts the server on its own test database,
-// signed in, with host-1 reporting a few workspaces and agents (wfReport) and the What's New
+// signed in, with host-1 reporting a few workspaces and agents (WorkflowReport) and the What's New
 // entries synced (the branch's new one too), devboxes on with the default monthly limit and a fake provider
 // that orders nothing, runs the SQL in
 // WHATSNEW_SHOT_SEED if set (more throwaway rows for the page to show), then loads
@@ -50,13 +52,13 @@ func TestWhatsNewShot(t *testing.T) {
 
 	d := dbtest.New(t)
 	fake := devbox.NewFakeProvider(devbox.ProviderHetznerAuction)
-	h := newServer(t, d, d.Owner, "v", func(c *Config) {
-		c.SecretBox = testSecretBox(t)
+	h := newServer(t, d, func(c *web.Config) {
+		c.SecretBox = webtest.SecretBox(t)
 		c.DevboxReconciler = &devbox.Reconciler{DB: d.Owner, Providers: map[string]devbox.Provider{fake.Name(): fake}, MonthlyBudgetUSD: devbox.DefaultMonthlyBudgetUSD}
 	})
-	rep := wfReport()
+	rep := webtest.WorkflowReport()
 	rep.Version = "v" // dbServer's, so no stale-client note crowds the demo
-	sendReport(t, h, rep)
+	webtest.SendReport(t, h, rep)
 	entries, err := whatsnew.Entries()
 	if err != nil {
 		t.Fatal(err)
@@ -74,10 +76,9 @@ func TestWhatsNewShot(t *testing.T) {
 		}
 	}
 
-	srv := serve(t, h)
-	c := h.cookie
+	srv := webtest.Serve(t, h)
 	script := filepath.Join("testdata", "whatsnew_shot.py")
-	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", script, srv.URL, c.Name, c.Value,
+	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", script, srv.URL, h.Cookie.Name, h.Cookie.Value,
 		page, out, strconv.Itoa(width), strconv.Itoa(height), os.Getenv("WHATSNEW_SHOT_SELECTOR"))
 	cmd.Env = os.Environ()
 	b, err := cmd.CombinedOutput()

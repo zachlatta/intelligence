@@ -101,7 +101,7 @@ func (f *fixture) host(packages ...string) []command {
 		return nil
 	}
 	tests := f.commands
-	if slices.Contains(packages, web) {
+	if slices.Contains(packages, browsers) {
 		f.wantDeps()
 		tests = tests[1:]
 	}
@@ -120,8 +120,6 @@ func (f *fixture) host(packages ...string) []command {
 		case gates:
 			run += "^(" + strings.Join(webDockerTests, "|") + ")$"
 			pkg = web
-		case web:
-			run += "^(" + strings.Join(webTests, "|") + ")$"
 		case runner:
 			run += "^(" + strings.Join(dockerTests, "|") + ")$"
 		}
@@ -184,7 +182,7 @@ func TestFixtureDiscoveryIgnoresExternalExcludes(t *testing.T) {
 			if files, err := dev.git("ls-files", "--others", "--exclude-standard"); err != nil || strings.Contains(files, asset) {
 				t.Fatalf("developer excludes ineffective: %q, %v", files, err)
 			}
-			f.host(web, browsers)
+			f.host(browsers)
 		})
 	}
 }
@@ -207,7 +205,7 @@ func TestHostBrowser(t *testing.T) {
 		f := repo(t)
 		f.write(file, "changed")
 		f.write("other/base.go", "changed")
-		f.host(web, browsers)
+		f.host(browsers)
 	}
 }
 
@@ -222,13 +220,13 @@ func TestHostRanges(t *testing.T) {
 	f.write("internal/web/base.go", "second")
 	f.git("commit", "-qam", "second")
 	f.write("internal/runner/base.go", "unstaged")
-	f.host(web, browsers, runner, gates)
+	f.host(browsers, runner, gates)
 	f.env["INTELLIGENCE_GATE_SHA"] = f.git("rev-parse", "HEAD")
-	f.host(web, browsers)
+	f.host(browsers)
 	f.env["INTELLIGENCE_GATE_BASE"] = "main"
-	f.host(web, browsers, runner, gates)
+	f.host(browsers, runner, gates)
 	f.env["INTELLIGENCE_LAND_BASE"] = first
-	f.host(web, browsers)
+	f.host(browsers)
 	f.env["INTELLIGENCE_LAND_RANGE"] = "main.." + first
 	f.host(runner, gates)
 }
@@ -240,10 +238,10 @@ func TestHostMovesAndStagedEdits(t *testing.T) {
 	f.write("internal/web/base.go", "edited")
 	f.git("add", ".")
 	f.write("internal/web/base.go", "package example")
-	f.host(web, browsers)
+	f.host(browsers)
 	f.git("mv", "internal/runner/base.go", "internal/web/moved.go")
 	f.git("commit", "-qam", "move")
-	f.host(web, browsers, runner, gates)
+	f.host(browsers, runner, gates)
 }
 
 func TestHostPostgres(t *testing.T) {
@@ -251,10 +249,10 @@ func TestHostPostgres(t *testing.T) {
 	f := repo(t)
 	f.write("internal/web/base.go", "changed")
 	f.env["TEST_DATABASE_URL"] = "existing"
-	f.host(web, browsers)
+	f.host(browsers)
 	delete(f.env, "TEST_DATABASE_URL")
 	f.v2()
-	for _, c := range f.host(web, browsers) {
+	for _, c := range f.host(browsers) {
 		if !slices.Contains(c.env, "INTELLIGENCE_TEST_PG_LOCAL=1") {
 			t.Fatalf("V2 with a broken Docker CLI needs local Postgres: %+v", c)
 		}
@@ -280,7 +278,7 @@ func TestUnknownCommittedChanges(t *testing.T) {
 				f.env["INTELLIGENCE_LAND_RANGE"] = "missing..HEAD"
 			}
 			f.docker = true
-			f.host(web, browsers, runner, gates)
+			f.host(browsers, runner, gates)
 			if !strings.Contains(f.log.String(), "both") || strings.Contains(f.log.String(), "./...") {
 				t.Fatalf("unexpected fallback: %s", f.log.String())
 			}
@@ -321,14 +319,14 @@ func TestHostBotGateCode(t *testing.T) {
 		"internal/runcreds/runcreds.go":              {gates},
 		"internal/secretbroker/broker.go":            {gates},
 		"internal/secretbroker/pdw.go":               {gates},
-		"internal/web/bot_containers.go":             {web, browsers, gates},
-		"internal/web/bot_transcript.go":             {web, browsers, gates},
-		"internal/web/bot_transcript_docker_test.go": {web, browsers, gates},
+		"internal/web/bot_containers.go":             {browsers, gates},
+		"internal/web/bot_transcript.go":             {browsers, gates},
+		"internal/web/bot_transcript_docker_test.go": {browsers, gates},
 		"internal/fleet/bot_transcript.go":           {gates},
 		"internal/hostclient/bot_transcript.go":      {gates},
-		"internal/web/bot_gate_docker_test.go":       {web, browsers, gates},
-		"internal/web/run_credentials.go":            {web, browsers, gates},
-		"internal/web/bots.go":                       {web, browsers},
+		"internal/web/bot_gate_docker_test.go":       {browsers, gates},
+		"internal/web/run_credentials.go":            {browsers, gates},
+		"internal/web/bots.go":                       {browsers},
 		"internal/secretbroker/workflow_pdw.go":      nil,
 		"internal/gateway/secrets.go":                nil,
 		"internal/hostclient/commands.go":            nil,

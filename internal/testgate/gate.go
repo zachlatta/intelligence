@@ -26,12 +26,10 @@ type command struct {
 }
 
 // TestHostSelectorsMatchDrivers checks these lists against the test sources.
+// All automated browser tests live in internal/web/browsertest; only the opt-in
+// V2 sign-off screenshot helper remains in internal/web until workflow fixtures move.
 var webTests = []string{
-	"TestBrowserNetworkChanged", "TestBulkReplyBrowser", "TestCaptureAdmissionOverridesDemo",
-	"TestCaptureLowDiskQueueDemo", "TestCredentialsPageBrowser", "TestMCPAgentTokenBrowser",
-	"TestMCPAppBrowser", "TestMCPCreationCardsBrowser", "TestMCPEmbedApprovalBrowser", "TestMCPScheduleApprovalBrowser",
-	"TestMCPSignoffBrowser", "TestOwnerReviewBrowser", "TestStrictPagesBrowser", "TestV2SignoffBrowser",
-	"TestWaitingQueueDemoScreenshot", "TestWhatsNewShot", "TestWorkflowPrefillBrowser",
+	"TestV2SignoffBrowser",
 }
 
 var dockerTests = []string{
@@ -100,10 +98,7 @@ func (g gate) check(flags []string) error {
 		if localPG {
 			env = append(env, "INTELLIGENCE_TEST_PG_LOCAL=1")
 		}
-		err = errors.Join(
-			g.goTest(flags, command{pkg: "web", env: env}, webTests),
-			g.goTest(flags, command{pkg: "web/browsertest", env: env}, nil),
-		)
+		err = g.goTest(flags, command{pkg: "web/browsertest", env: env}, nil)
 	}
 	docker := []string{"INTELLIGENCE_REQUIRE_RUNNER_DOCKER_TESTS=1"}
 	if runner {

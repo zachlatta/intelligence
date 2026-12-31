@@ -24,8 +24,8 @@ before starting checks, including checks in a separate environment.
    with `origin/main` or `main`. Local runs include staged, unstaged and untracked non-ignored
    files. Both sides of moves count.
    - Changes under `internal/web` or `internal/bot` require uv, offline Playwright and Chromium.
-     The check runs the browser tests in `internal/web` by name and all of the dedicated
-     `internal/web/browsertest` package. It verifies that a real driver passed in each package.
+     The check runs all of the dedicated `internal/web/browsertest` package and verifies that real
+     drivers passed there.
    - Changes under `internal/runner` run its real Docker tests (`dockerTests` in
      `internal/testgate/gate.go`) and `TestBotGateOnDocker` in `internal/web`. That last one also runs
      when the other code of a container bot's gate changes (`botGateCode`, same file). The check requires

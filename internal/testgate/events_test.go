@@ -15,30 +15,28 @@ func TestBrowserEvidence(t *testing.T) {
 	t.Parallel()
 	f := repo(t)
 	f.write("internal/web/base.go", "changed")
-	tests := f.host(web, browsers)
-	webPass := event("web", "TestBrowserNetworkChanged", "pass", "")
+	tests := f.host(browsers)
+	netPass := event("web/browsertest", "TestBrowserNetworkChanged", "pass", "")
 	auditPass := event("web/browsertest", "TestAuditBrowser", "pass", "")
-	for i, tc := range []struct{ pass, other string }{{webPass, auditPass}, {auditPass, webPass}} {
-		c := tests[i]
-		if err := c.verify(strings.NewReader(tc.pass), &bytes.Buffer{}); err != nil {
-			t.Fatal(err)
-		}
-		for _, in := range []string{strings.Replace(tc.pass, "pass", "skip", 1), tc.other} {
-			if err := c.verify(strings.NewReader(in), &bytes.Buffer{}); err == nil {
-				t.Fatal("accepted missing browser driver")
-			}
+	bothPass := netPass + auditPass
+	bt := tests[0]
+	if err := bt.verify(strings.NewReader(bothPass), &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range []string{netPass, auditPass, strings.Replace(bothPass, "pass", "skip", 1)} {
+		if err := bt.verify(strings.NewReader(in), &bytes.Buffer{}); err == nil {
+			t.Fatal("accepted missing browser driver")
 		}
 	}
-	c := tests[0]
 	for _, reason := range []string{"uv not available", "playwright/chromium unavailable", "no Chrome found"} {
-		in := webPass + event("web", "TestDemoBrowser", "output", reason) + event("web", "TestDemoBrowser", "skip", "")
-		if err := c.verify(strings.NewReader(in), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "TestDemoBrowser") {
+		in := bothPass + event("web/browsertest", "TestDemoBrowser", "output", reason) + event("web/browsertest", "TestDemoBrowser", "skip", "")
+		if err := bt.verify(strings.NewReader(in), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "TestDemoBrowser") {
 			t.Fatalf("accepted browser skip for %q: %v", reason, err)
 		}
 	}
 	for _, reason := range []string{"DEMO_OUT not set", "LOW_DISK_DEMO_OUT or DEMO_CHROME not set"} {
-		in := webPass + event("web", "TestCaptureLowDiskQueueDemo", "output", reason) + event("web", "TestCaptureLowDiskQueueDemo", "skip", "")
-		if err := c.verify(strings.NewReader(in), &bytes.Buffer{}); err != nil {
+		in := bothPass + event("web/browsertest", "TestCaptureLowDiskQueueDemo", "output", reason) + event("web/browsertest", "TestCaptureLowDiskQueueDemo", "skip", "")
+		if err := bt.verify(strings.NewReader(in), &bytes.Buffer{}); err != nil {
 			t.Fatal(err)
 		}
 	}

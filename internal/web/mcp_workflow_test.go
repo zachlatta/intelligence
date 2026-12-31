@@ -2,11 +2,7 @@ package web
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -380,65 +376,4 @@ func TestRunAndProposalPrefillScripts(t *testing.T) {
 	t.Parallel()
 	runBunTest(t, "ts/workflows_run.test.ts", "prefill")
 	runBunTest(t, "ts/proposals.test.ts", "prefill")
-}
-
-// TestWorkflowPrefillBrowser drives the standard pages in Chromium: an MCP client's prefill on a
-// run proposal is applied by the human, and its drafted ask reply is dismissed. Set
-// WORKFLOW_PREFILL_BROWSER_OUT to a directory for its screenshots; it skips without Playwright.
-func TestWorkflowPrefillBrowser(t *testing.T) {
-	t.Parallel()
-	out := os.Getenv("WORKFLOW_PREFILL_BROWSER_OUT")
-	if out == "" {
-		t.Skip("WORKFLOW_PREFILL_BROWSER_OUT not set")
-	}
-	if _, err := exec.LookPath("uv"); err != nil {
-		t.Skip("uv not available")
-	}
-	h, _ := dbServer(t)
-	host := sendReport(t, h, wfReport())
-	key := keyOf(t, h, "host-1")
-	d := workflow.Starting
-	d.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
-	rec := call(t, h, http.MethodPost, "/api/workflows", wfBody(t, "Reports app task", d), sameOriginFetch)
-	var wf struct{ ID string }
-	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &wf) != nil {
-		t.Fatalf("workflow: %d %s", rec.Code, rec.Body)
-	}
-	_, token := mintMCP(t, h)
-	var proposed struct{ ID string }
-	if err := json.Unmarshal([]byte(mcpOK(t, h, token, "propose_mutation", map[string]any{
-		"operation": "run", "workflowId": wf.ID, "summary": "CSV export", "input": "Add CSV export.",
-	})), &proposed); err != nil {
-		t.Fatal(err)
-	}
-	mcpOK(t, h, token, "workflow_prefill", map[string]any{
-		"target": proposed.ID, "summary": "Add CSV export to the reports page",
-		"input":     "Add CSV export to the reports page. Quote commas in values.",
-		"recommend": "approve", "note": "Small and self-contained; the reports page has tests.",
-	})
-	run := startRun(t, h, wf.ID, "Deploy the reports service")
-	succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
-	if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "note": "Which region should the reports service deploy to?"}); code != http.StatusOK {
-		t.Fatalf("ask = %d %s", code, msg)
-	}
-	mcpOK(t, h, token, "workflow_prefill", map[string]any{
-		"target": run, "input": "Use us-east-1, as production does.", "recommend": "answer", "note": "Production and its database are in us-east-1.",
-	})
-
-	srv := serve(t, h)
-	c := h.(*testServer).cookie
-	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", filepath.Join("testdata", "workflow_prefill_browser.py"),
-		srv.URL+"/workflow-proposals/"+proposed.ID, srv.URL+"/workflow-runs/"+run, c.Name, c.Value, out)
-	cmd.Env = os.Environ()
-	b, err := cmd.CombinedOutput()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 77 {
-			t.Skipf("playwright/chromium unavailable: %s", strings.TrimSpace(string(b)))
-		}
-		t.Fatalf("prefill browser check failed: %v\n%s", err, b)
-	}
-	if r := readRun(t, h, run); r["status"] != workflow.Waiting {
-		t.Fatalf("dismissing the prefill moved the run: %v", r)
-	}
 }

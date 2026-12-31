@@ -135,14 +135,6 @@ func TestHostSelectorsMatchDrivers(t *testing.T) {
 				if !ok || fn.Recv != nil || fn.Body == nil || !strings.HasPrefix(fn.Name.Name, "Test") {
 					continue
 				}
-				// These two tests exercise runner errors with a missing or stubbed
-				// uv or an empty offline cache. Neither starts a browser.
-				if tc.dir == "../web" {
-					switch fn.Name.Name {
-					case "TestAFailedBrowserTestSaysWhatItsServerDid", "TestBotChatMCPAppBrowserRunner":
-						continue
-					}
-				}
 				if tc.usesDriver(fn.Body) {
 					drivers = append(drivers, fn.Name.Name)
 				}
