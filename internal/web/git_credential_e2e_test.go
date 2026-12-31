@@ -276,9 +276,9 @@ func TestV2GitCredentialSameGenerationRotationEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
 	newManager := func() *runner.Manager {
-		eng := &fakeEngine{t: t, daemon: paseotest.New(t, e2eDaemonToken), specs: map[string]runner.ContainerSpec{},
-			stops: map[string]context.CancelFunc{}, dones: map[string]chan struct{}{}, runs: map[string]string{}}
-		nw := &fakeNetwork{created: map[string]int{}, removed: map[string]int{}}
+		eng := &fakeEngine{T: t, Daemon: paseotest.New(t, e2eDaemonToken), Specs: map[string]runner.ContainerSpec{},
+			Stops: map[string]context.CancelFunc{}, Dones: map[string]chan struct{}{}, Runs: map[string]string{}}
+		nw := &fakeNetwork{Created: map[string]int{}, Removed: map[string]int{}}
 		m, err := runner.NewManager(runner.HostConfig{
 			StateDir: stateDir, Server: srv.URL, Key: func() (string, error) { return key, nil },
 			Client: srv.Client(), Engine: eng, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),

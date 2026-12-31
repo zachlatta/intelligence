@@ -13,6 +13,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/schedule"
+	"github.com/zachlatta/intelligence/internal/scheduler"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/timing"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -51,15 +52,17 @@ func (t *TestApp) RunChanges() { t.app.changes.Run(t.app.cfg.Context) }
 // PassBots makes one pass of the engine that runs bots' turns and routines.
 func (t *TestApp) PassBots(ctx context.Context) error { return t.app.botEngine.Pass(ctx) }
 
-func (t *TestApp) Workflows() *workflow.Engine      { return t.app.wf }
-func (t *TestApp) Bots() *bot.Store                 { return t.app.bots }
-func (t *TestApp) BotEngine() *bot.Engine           { return t.app.botEngine }
-func (t *TestApp) Schedules() *schedule.Service     { return t.app.schedules }
-func (t *TestApp) RunCreds() *runcreds.Store        { return t.app.runCreds }
-func (t *TestApp) Accounts() *accounts.Store        { return t.app.store }
-func (t *TestApp) Registry() *fleet.Registry        { return t.app.reg }
-func (t *TestApp) Broker() *subbroker.Broker        { return t.app.broker }
-func (t *TestApp) Mail() *email.Service             { return t.app.mail }
-func (t *TestApp) DevboxDetector() *devbox.Detector { return t.app.devboxDet }
-func (t *TestApp) Now() time.Time                   { return t.app.now() }
-func (t *TestApp) BotTurnKey(turn string) string    { return botTurnKey(t.app.embedSignKey, turn) }
+func (t *TestApp) Workflows() *workflow.Engine        { return t.app.wf }
+func (t *TestApp) Bots() *bot.Store                   { return t.app.bots }
+func (t *TestApp) BotEngine() *bot.Engine             { return t.app.botEngine }
+func (t *TestApp) Schedules() *schedule.Service       { return t.app.schedules }
+func (t *TestApp) RunCreds() *runcreds.Store          { return t.app.runCreds }
+func (t *TestApp) Accounts() *accounts.Store          { return t.app.store }
+func (t *TestApp) Registry() *fleet.Registry          { return t.app.reg }
+func (t *TestApp) Broker() *subbroker.Broker          { return t.app.broker }
+func (t *TestApp) Mail() *email.Service               { return t.app.mail }
+func (t *TestApp) DevboxDetector() *devbox.Detector   { return t.app.devboxDet }
+func (t *TestApp) Scheduler() *scheduler.Scheduler    { return t.app.sched }
+func (t *TestApp) SetSecretRequests(s SecretRequests) { t.app.cfg.SecretRequests = s }
+func (t *TestApp) Now() time.Time                     { return t.app.now() }
+func (t *TestApp) BotTurnKey(turn string) string      { return botTurnKey(t.app.embedSignKey, turn) }

@@ -86,14 +86,14 @@ func (g *v2Rig) botSock(turn, method, path, body string) (int, string) {
 // gateway and the broker: the status, the body and a gateway refusal's error type.
 func (g *v2Rig) botPDW(container, tool, body string) (int, string, string) {
 	g.t.Helper()
-	g.eng.mu.Lock()
+	g.eng.Mu.Lock()
 	env := map[string]string{}
-	for _, kv := range g.eng.agentEnv[container] {
+	for _, kv := range g.eng.AgentEnv[container] {
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			env[k] = v
 		}
 	}
-	g.eng.mu.Unlock()
+	g.eng.Mu.Unlock()
 	if env["PDW_API_URL"] == "" {
 		g.t.Fatalf("container %s's agents have no PDW_API_URL", container)
 	}

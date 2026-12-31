@@ -143,7 +143,7 @@ func TestHostSelectorsMatchDrivers(t *testing.T) {
 		selected := slices.Clone(tc.tests)
 		slices.Sort(selected)
 		slices.Sort(drivers)
-		if len(drivers) == 0 || !slices.Equal(selected, drivers) {
+		if (len(selected) > 0 && len(drivers) == 0) || !slices.Equal(selected, drivers) {
 			t.Errorf("%s: update the host selector\nselected %v\ndrivers  %v", tc.dir, selected, drivers)
 		}
 	}

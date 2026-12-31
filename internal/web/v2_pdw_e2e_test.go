@@ -213,9 +213,9 @@ func newPDWRigWith(t *testing.T, host func(*runner.HostConfig), github *secretbr
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.eng.mu.Lock()
-	g.eng.gateway = true
-	g.eng.mu.Unlock()
+	g.eng.Mu.Lock()
+	g.eng.Gateway = true
+	g.eng.Mu.Unlock()
 	ch := &pdwChain{pdw: newFakePDWUpstream(t), admin: &secretbroker.Admin{DB: g.d.Owner}, sock: sock, answer: answer}
 	ch.broker = &secretbroker.Broker{DB: dbtest.SecretBroker(t, g.d), Box: box, GitHub: github,
 		PDW: secretbroker.NewPDWEngine(secretbroker.PDWConfig{URL: ch.pdw.srv.URL})}
@@ -246,10 +246,10 @@ func (g *v2Rig) container(run string) string {
 func (g *v2Rig) agentEnv(run string) map[string]string {
 	g.t.Helper()
 	name := g.container(run)
-	g.eng.mu.Lock()
-	defer g.eng.mu.Unlock()
+	g.eng.Mu.Lock()
+	defer g.eng.Mu.Unlock()
 	env := map[string]string{}
-	for _, kv := range g.eng.agentEnv[name] {
+	for _, kv := range g.eng.AgentEnv[name] {
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			env[k] = v
 		}
@@ -261,9 +261,9 @@ func (g *v2Rig) agentEnv(run string) map[string]string {
 func (g *v2Rig) runHome(run string) string {
 	g.t.Helper()
 	name := g.container(run)
-	g.eng.mu.Lock()
-	defer g.eng.mu.Unlock()
-	return filepath.Join(g.eng.hostEnv(g.eng.specs[name])[runner.EnvWork], "home")
+	g.eng.Mu.Lock()
+	defer g.eng.Mu.Unlock()
+	return filepath.Join(g.eng.HostEnv(g.eng.Specs[name])[runner.EnvWork], "home")
 }
 
 // pdwCall is one of run's agents calling a PDW tool with its pdw CLI: POST <PDW_API_URL>/api/tools/

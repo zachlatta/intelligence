@@ -160,9 +160,9 @@ func TestV2PDWWorkflowGetsThePDWRoute(t *testing.T) {
 	spec := func(run string) runner.ContainerSpec {
 		g.t.Helper()
 		eng := g.eng
-		eng.mu.Lock()
-		defer eng.mu.Unlock()
-		for _, s := range eng.specs {
+		eng.Mu.Lock()
+		defer eng.Mu.Unlock()
+		for _, s := range eng.Specs {
 			if s.Labels[runner.LabelRun] == run {
 				return s
 			}
