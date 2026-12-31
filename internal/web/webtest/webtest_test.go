@@ -2,11 +2,14 @@ package webtest
 
 import (
 	"context"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -15,6 +18,56 @@ import (
 
 func TestMain(m *testing.M) {
 	os.Exit(dbtest.RunWithTemplate(m))
+}
+
+func TestClockAdvancesAndSets(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	c := NewClock(start)
+	if !c.Now().Equal(start) {
+		t.Fatalf("Now = %v, want %v", c.Now(), start)
+	}
+	c.Add(5 * time.Minute)
+	if want := start.Add(5 * time.Minute); !c.Now().Equal(want) {
+		t.Fatalf("after Add: %v, want %v", c.Now(), want)
+	}
+	later := start.Add(2 * time.Hour)
+	c.Set(later)
+	if !c.Now().Equal(later) {
+		t.Fatalf("after Set: %v, want %v", c.Now(), later)
+	}
+}
+
+func TestHTTPAndSQLHelpers(t *testing.T) {
+	t.Parallel()
+	if got := SQLQuery("SELECT 1"); got != `{"query":"SELECT 1"}` {
+		t.Fatalf("SQLQuery = %s", got)
+	}
+	if got := JSONQuote("a\"b"); got != `"a\"b"` {
+		t.Fatalf("JSONQuote = %s", got)
+	}
+	rep := HostReport("host-2", "/w/other")
+	if rep.Name != "host-2" || len(rep.Paseo.Workspaces) != 1 || rep.Paseo.Workspaces[0].ProjectRoot != "/w/other" {
+		t.Fatalf("HostReport = %+v", rep)
+	}
+	var gotHeader, gotField string
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("X-Test")
+		if r.Method == http.MethodPost {
+			_ = r.ParseForm()
+			gotField = r.FormValue("k")
+		}
+		_, _ = w.Write([]byte("ok"))
+	})
+	if body := OKPage(t, h, "/demo"); body != "ok" {
+		t.Fatalf("OKPage = %q", body)
+	}
+	if rec := Get(t, h, "/demo", map[string]string{"X-Test": "v1"}); rec.Code != http.StatusOK || gotHeader != "v1" {
+		t.Fatalf("Get = %d header=%q", rec.Code, gotHeader)
+	}
+	if rec := PostForm(t, h, "/submit", url.Values{"k": {"val"}}, SameOriginFetch); rec.Code != http.StatusOK || gotField != "val" {
+		t.Fatalf("PostForm = %d field=%q", rec.Code, gotField)
+	}
 }
 
 // TestJoinHostFastMatchesEnrollment checks that Fixture.HostKey's single-transaction fast path

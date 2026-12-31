@@ -49,6 +49,7 @@ var allowedDBTestPackages = map[string]bool{
 	"internal/web":             true,
 	"internal/web/browsertest": true,
 	"internal/web/webtest":     true,
+	"internal/web/webtest/app": true,
 	"internal/webpush":         true,
 	"internal/whatsnew":        true,
 	"internal/workflow":        true,

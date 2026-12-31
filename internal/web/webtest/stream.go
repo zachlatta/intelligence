@@ -11,6 +11,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/resources"
 )
 
 // Host is a host's end of the stream. Drive it from one goroutine, reading
@@ -198,5 +199,43 @@ func (b *Host) Command() hostclient.Command {
 		if f.Type == hostclient.CommandFrame {
 			return *f.Command
 		}
+	}
+}
+
+func HostReport(host, root string) hostclient.Report {
+	rep := WorkflowReport()
+	rep.Name = host
+	rep.Paseo.Hostname = host
+	rep.Paseo.Workspaces = []hostclient.Workspace{{ID: "w-" + host, Name: "App", Directory: root, ProjectRoot: root}}
+	rep.Paseo.Agents = nil
+	return rep
+}
+
+func HostMinute(t *testing.T, b *Host, minute time.Time, cpus int, cpu float64, memTotal, memAvail uint64) {
+	t.Helper()
+	rep := resources.Report{Minutes: []resources.Minute{{
+		Minute:          minute,
+		Samples:         12,
+		CPUs:            cpus,
+		CPUAvgPct:       &cpu,
+		CPUMaxPct:       &cpu,
+		Load1:           1,
+		MemTotal:        memTotal,
+		MemAvailableMin: memAvail,
+	}}}
+	if ack := b.Call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+}
+
+func MemMinute(t *testing.T, b *Host, m time.Time, total, available int64) {
+	t.Helper()
+	cpu := 8.0
+	rep := resources.Report{Minutes: []resources.Minute{{
+		Minute: m, Samples: 12, CPUs: 8, CPUAvgPct: &cpu, Load1: 0.64,
+		MemTotal: uint64(total), MemAvailableMin: uint64(available),
+	}}}
+	if ack := b.Call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep}); ack.Error != "" {
+		t.Fatal(ack.Error)
 	}
 }

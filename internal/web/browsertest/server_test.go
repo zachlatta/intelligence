@@ -19,6 +19,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/web"
 	"github.com/zachlatta/intelligence/internal/web/webtest"
+	"github.com/zachlatta/intelligence/internal/web/webtest/app"
 )
 
 // maxBrowsers is how many browser tests run at once: TestBotsNextBrowser and TestChannelsBrowser
@@ -39,27 +40,16 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// testServer is the app on a test database, its account signed in. No background worker runs.
-type testServer struct {
-	*webtest.Server
-	app *web.TestApp
-}
+type testServer = app.Server
 
 func newServer(t *testing.T, d dbtest.DB, mod ...func(*web.Config)) *testServer {
 	t.Helper()
-	cfg := web.Config{Context: t.Context(), Version: "v", DB: d.Owner, Readonly: d.Readonly}
-	for _, m := range mod {
-		m(&cfg)
-	}
-	app := web.NewTestApp(cfg)
-	return &testServer{app: app, Server: &webtest.Server{Handler: app, DB: d, Fixture: webtest.FixtureFor(t, d), Changes: app.RunChanges}}
+	return app.NewServer(t, d, mod...)
 }
 
-// dbServer is a newServer on a new database.
 func dbServer(t *testing.T) (*testServer, dbtest.DB) {
 	t.Helper()
-	d := dbtest.New(t)
-	return newServer(t, d), d
+	return app.DBServer(t)
 }
 
 // TestOldPageProbesUntilTheNewPageArrives holds a page's answer back once the app has made it, as a
