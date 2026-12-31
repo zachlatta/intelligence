@@ -19,7 +19,7 @@ except Exception as exc:
     sys.exit(77)
 
 sys.dont_write_bytecode = True
-sys.path.append(str(Path(__file__).resolve().parents[2] / "testdata"))
+sys.path.append(str(Path(__file__).resolve().parent))
 from browser_help import page_navigation  # noqa: E402
 
 base, cookie_name, cookie_val, mode, out_dir = sys.argv[1:6]

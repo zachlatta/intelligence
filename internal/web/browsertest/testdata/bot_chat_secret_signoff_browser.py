@@ -25,7 +25,7 @@ except Exception as exc:
     sys.exit(77)
 
 sys.dont_write_bytecode = True
-sys.path.append(str(Path(__file__).resolve().parents[2] / "testdata"))
+sys.path.append(str(Path(__file__).resolve().parent))
 from browser_help import frame_fits, pictured  # noqa: E402
 
 base, username, password, secret_token, secret_pem, shots = sys.argv[1:7]

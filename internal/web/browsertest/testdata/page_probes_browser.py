@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "testdata"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from playwright.sync_api import Page, sync_playwright
 except Exception as exc:
