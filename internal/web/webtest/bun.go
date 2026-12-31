@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func repoRoot() (string, error) {
+func RepoRoot() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
 		return "", err
@@ -27,7 +27,7 @@ func repoRoot() (string, error) {
 }
 
 var pinnedBun = sync.OnceValues(func() (string, error) {
-	root, err := repoRoot()
+	root, err := RepoRoot()
 	if err != nil {
 		return "", err
 	}
@@ -56,7 +56,7 @@ func RequireBun(t *testing.T) string {
 func RunBunTest(t *testing.T, relPath, testNamePattern string) {
 	t.Helper()
 	bun := RequireBun(t)
-	root, err := repoRoot()
+	root, err := RepoRoot()
 	if err != nil {
 		t.Fatal(err)
 	}

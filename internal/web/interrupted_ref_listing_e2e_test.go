@@ -299,10 +299,10 @@ func newRefListingRig(t *testing.T, faults ...gitFault) *refListingRig {
 	}
 	gh := newFakeGitHub(t, app, faults...)
 	g, ch := newPDWRigWith(t, func(c *runner.HostConfig) { c.GatewayProxy = gh.proxy }, engine)
-	g.eng.mu.Lock()
-	g.eng.environ = append(loopbackGitEnv(), "GIT_SSL_CAINFO="+gh.caFile,
+	g.eng.Mu.Lock()
+	g.eng.Environ = append(loopbackGitEnv(), "GIT_SSL_CAINFO="+gh.caFile,
 		"PATH="+installGitCredentialShim(t)+string(os.PathListSeparator)+os.Getenv("PATH"))
-	g.eng.mu.Unlock()
+	g.eng.Mu.Unlock()
 
 	ctx := t.Context()
 	r := &refListingRig{v2Rig: g, ch: ch, app: app, github: gh, wf: g.workflow("Factory Task", v2GitHubDefinition())}
@@ -352,13 +352,13 @@ func (g *refListingRig) wantRetired(run string, gen int) {
 		WHERE c.run_id = $1 AND ($2 < 0 OR c.generation = $2) AND d.revoked_at IS NULL`, run, gen); n != 0 {
 		g.t.Errorf("%d derived credentials of generation %d are live", n, gen)
 	}
-	g.eng.mu.Lock()
-	for name, id := range g.eng.runs {
+	g.eng.Mu.Lock()
+	for name, id := range g.eng.Runs {
 		if id == run {
 			g.t.Errorf("container %s is still on the host", name)
 		}
 	}
-	g.eng.mu.Unlock()
+	g.eng.Mu.Unlock()
 	if _, err := os.Stat(g.runDir(run)); !os.IsNotExist(err) {
 		g.t.Errorf("the run's directory is still on the host (%v)", err)
 	}

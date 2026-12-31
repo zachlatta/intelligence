@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"encoding/json"
@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -15,39 +14,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
-
-// collected is the run's uploaded collect checkpoint: its head and file kinds ("" when none).
-func (g *v2Rig) collected(run string) (string, []string) {
-	g.t.Helper()
-	rows, err := g.d.Owner.Query(g.t.Context(), `SELECT head, kind FROM run_artifacts
-		WHERE run_id = $1 AND reason = 'collect' AND uploaded_at IS NOT NULL`, run)
-	if err != nil {
-		g.t.Fatal(err)
-	}
-	defer rows.Close()
-	head, kinds := "", []string{}
-	for rows.Next() {
-		var h, k string
-		if err := rows.Scan(&h, &k); err != nil {
-			g.t.Fatal(err)
-		}
-		head, kinds = h, append(kinds, k)
-	}
-	sort.Strings(kinds)
-	return head, kinds
-}
-
-// liveCredentials counts run's live run credentials and gateway tokens.
-func (g *v2Rig) liveCredentials(run string) (roots, gateway int) {
-	g.t.Helper()
-	if err := g.d.Owner.QueryRow(g.t.Context(), `SELECT
-		(SELECT count(*) FROM run_credentials WHERE run_id = $1 AND revoked_at IS NULL),
-		(SELECT count(*) FROM derived_credentials d JOIN run_credentials c ON c.id = d.run_credential_id WHERE c.run_id = $1 AND d.kind = 'gateway' AND d.revoked_at IS NULL)`,
-		run).Scan(&roots, &gateway); err != nil {
-		g.t.Fatal(err)
-	}
-	return roots, gateway
-}
 
 // Every end of a V2 run removes its container after a last checkpoint that keeps its final
 // commit and its uncommitted work, untracked files included: done, cancel and fail, and a
@@ -97,7 +63,7 @@ func TestV2RunEndsCollectTheLastCheckpoint(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				g.eng.stop(name, true)
+				g.eng.StopNow(name, true)
 			}
 			if kinds := g.deliver(); strings.Join(kinds, ",") != "run_container_remove" {
 				t.Fatalf("after %s host-a ran %v", end, kinds)

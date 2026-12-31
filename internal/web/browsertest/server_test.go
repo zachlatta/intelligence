@@ -4,6 +4,8 @@
 package browsertest
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -16,10 +18,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/web"
 	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/web/webtest/app"
+	"github.com/zachlatta/intelligence/internal/web/webtest/v2rig"
 )
 
 // maxBrowsers is how many browser tests run at once: TestBotsNextBrowser and TestChannelsBrowser
@@ -28,6 +32,10 @@ import (
 const maxBrowsers = 10
 
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "workflow" {
+		client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}} //nolint:gosec // tests only
+		os.Exit(cli.CLI(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, client))
+	}
 	flag.Parse()
 	if n, err := strconv.Atoi(flag.Lookup("test.parallel").Value.String()); err == nil && n > maxBrowsers {
 		if err := flag.Set("test.parallel", strconv.Itoa(maxBrowsers)); err != nil {
@@ -36,6 +44,7 @@ func TestMain(m *testing.M) {
 	}
 	webtest.UseBrowserHelp("../testdata")
 	code := dbtest.RunWithTemplate(m)
+	v2rig.CleanupTemplate()
 	closeSharedBotsPool()
 	os.Exit(code)
 }

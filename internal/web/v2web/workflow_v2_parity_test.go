@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"encoding/json"
@@ -13,76 +13,6 @@ import (
 // What V2 runs start with, as V1 runs do (README, V2 workflow runs): runs and run proposals that
 // wait on other runs, projects chosen by a map, and an orchestrator provider, model and thinking
 // chosen for one run (a schedule's, a retry's), each run on the rig's in-process container host.
-
-// startV2 starts a run of wf with the extra request fields and returns its id, or fails the test
-// with the answer when it is not 201.
-func (g *v2Rig) startV2(wf, input string, extra map[string]any) string {
-	g.t.Helper()
-	code, id, body := g.tryStartV2(wf, input, extra)
-	if code != http.StatusCreated {
-		g.t.Fatalf("start run: %d %s", code, body)
-	}
-	return id
-}
-
-func (g *v2Rig) tryStartV2(wf, input string, extra map[string]any) (int, string, string) {
-	g.t.Helper()
-	req := map[string]any{"workflowId": wf, "input": input}
-	for k, v := range extra {
-		req[k] = v
-	}
-	b, _ := json.Marshal(req)
-	rec := call(g.t, g.h, http.MethodPost, "/api/workflow-runs", string(b), sameOriginFetch)
-	var out struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
-	return rec.Code, out.ID, rec.Body.String()
-}
-
-// orchestrator is the agent id the run's container's daemon gave its newest orchestrator: the one
-// sockMove must name for the socket to accept a move.
-func (g *v2Rig) orchestrator(run string) string {
-	g.t.Helper()
-	var orch string
-	if err := g.d.Owner.QueryRow(g.t.Context(), `SELECT orchestrator_id FROM workflow_runs WHERE id = $1`, run).Scan(&orch); err != nil {
-		g.t.Fatal(err)
-	}
-	return orch
-}
-
-// launch places run and runs its container and orchestrator on host-a.
-func (g *v2Rig) launch(run string) {
-	g.t.Helper()
-	g.pass()
-	g.deliver()
-	if status, host, _ := g.run(run); status != workflow.Running || host != "host-a" {
-		g.t.Fatalf("launched run %s is %s on %q", run, status, host)
-	}
-}
-
-// end moves run's orchestrator through its steps to done, or fails it with why.
-func (g *v2Rig) end(run, why string) {
-	g.t.Helper()
-	orch := g.orchestrator(run)
-	moves := []string{`{"move":"next","summary":"built"}`, `{"move":"done","summary":"checked"}`}
-	if why != "" {
-		moves = []string{`{"move":"fail","why":"` + why + `"}`}
-	}
-	for _, m := range moves {
-		if code, msg := g.sockMove(run, orch, m); code != http.StatusOK {
-			g.t.Fatalf("%s: %d %s", m, code, msg)
-		}
-		g.deliver()
-	}
-}
-
-func (g *v2Rig) reconcileDeps() {
-	g.t.Helper()
-	if err := g.h.srv.wf.ReconcileDependencies(g.t.Context()); err != nil {
-		g.t.Fatal(err)
-	}
-}
 
 // containerCreates counts the containers ever asked for run, finder generations included: a run
 // started twice would have more than its generations.

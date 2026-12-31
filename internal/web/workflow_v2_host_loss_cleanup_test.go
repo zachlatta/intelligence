@@ -49,9 +49,9 @@ func newV2Host(t *testing.T, g *v2Rig, name string, srvURL string, clientHostCfg
 		t.Fatal(err)
 	}
 	daemon := paseotest.New(t, e2eDaemonToken)
-	eng := &fakeEngine{t: t, daemon: daemon, specs: map[string]runner.ContainerSpec{},
-		stops: map[string]context.CancelFunc{}, dones: map[string]chan struct{}{}, runs: map[string]string{}}
-	nw := &fakeNetwork{created: map[string]int{}, removed: map[string]int{}}
+	eng := &fakeEngine{T: t, Daemon: daemon, Specs: map[string]runner.ContainerSpec{},
+		Stops: map[string]context.CancelFunc{}, Dones: map[string]chan struct{}{}, Runs: map[string]string{}}
+	nw := &fakeNetwork{Created: map[string]int{}, Removed: map[string]int{}}
 	state, err := os.MkdirTemp("", "ir-"+name+"-")
 	if err != nil {
 		t.Fatal(err)

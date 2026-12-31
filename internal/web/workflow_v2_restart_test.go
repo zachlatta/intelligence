@@ -67,14 +67,14 @@ func TestV2GateHostRestartRedeliveryRejoinsAndDoesNotDuplicate(t *testing.T) {
 	gateStarted := make(chan struct{})
 	gateRelease := make(chan struct{})
 	var startOnce sync.Once
-	g.eng.mu.Lock()
-	g.eng.onAttemptStart = func(kind string) {
+	g.eng.Mu.Lock()
+	g.eng.OnAttemptStart = func(kind string) {
 		if kind == "gate" {
 			startOnce.Do(func() { close(gateStarted) })
 			<-gateRelease
 		}
 	}
-	g.eng.mu.Unlock()
+	g.eng.Mu.Unlock()
 
 	ctx1, cancel1 := context.WithCancel(ctx)
 	errCh := make(chan error, 1)
@@ -148,7 +148,7 @@ func TestV2GateHostRestartRedeliveryRejoinsAndDoesNotDuplicate(t *testing.T) {
 	}
 
 	// Only 1 in-container gate execution happened.
-	if n := g.eng.gates.Load(); n != 1 {
+	if n := g.eng.Gates.Load(); n != 1 {
 		t.Fatalf("gate executed %d times, want 1", n)
 	}
 	// Only 1 run_container_gate command row exists (did not burn maxGateAttempts).
@@ -203,8 +203,8 @@ func TestV2LandAndVerifyHostRestartRedeliveryRejoins(t *testing.T) {
 	verifyStarted := make(chan struct{})
 	verifyRelease := make(chan struct{})
 	var landOnce, verifyOnce sync.Once
-	g.eng.mu.Lock()
-	g.eng.onAttemptStart = func(kind string) {
+	g.eng.Mu.Lock()
+	g.eng.OnAttemptStart = func(kind string) {
 		switch kind {
 		case "land":
 			landOnce.Do(func() { close(landStarted) })
@@ -214,7 +214,7 @@ func TestV2LandAndVerifyHostRestartRedeliveryRejoins(t *testing.T) {
 			<-verifyRelease
 		}
 	}
-	g.eng.mu.Unlock()
+	g.eng.Mu.Unlock()
 
 	// Cancel host 1 mid-land.
 	ctx1, cancel1 := context.WithCancel(ctx)
@@ -264,8 +264,8 @@ func TestV2LandAndVerifyHostRestartRedeliveryRejoins(t *testing.T) {
 		t.Fatalf("rejoined land: %+v %v", gotLand.res, gotLand.err)
 	}
 	g.report(*replayedLand, &gotLand.res, "")
-	if g.eng.lands.Load() != 1 {
-		t.Fatalf("land executed %d times, want 1", g.eng.lands.Load())
+	if g.eng.Lands.Load() != 1 {
+		t.Fatalf("land executed %d times, want 1", g.eng.Lands.Load())
 	}
 	if st := g.landStatuses(); st["landed"] != 1 {
 		t.Fatalf("land status = %v", st)
@@ -328,8 +328,8 @@ func TestV2LandAndVerifyHostRestartRedeliveryRejoins(t *testing.T) {
 		t.Fatalf("rejoined verify: %+v %v", gotVerify.res, gotVerify.err)
 	}
 	g.report(*replayedVerify, &gotVerify.res, "")
-	if g.eng.verifies.Load() != 1 {
-		t.Fatalf("verify executed %d times, want 1", g.eng.verifies.Load())
+	if g.eng.Verifies.Load() != 1 {
+		t.Fatalf("verify executed %d times, want 1", g.eng.Verifies.Load())
 	}
 	if st := g.verificationStatuses(); st["verified"] != 1 {
 		t.Fatalf("verification status = %v", st)

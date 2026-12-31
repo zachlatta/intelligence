@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"bytes"
@@ -61,9 +61,9 @@ func TestRunContainerSecretFilesStayPrivate(t *testing.T) {
 	t.Parallel()
 	s3 := newFakeS3(t)
 	d := dbtest.New(t)
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.RunCheckpoints = s3.store(); c.SecretBox = testSecretBox(t) })
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.RunCheckpoints = s3.Store(); c.SecretBox = testSecretBox(t) })
 	publishTestImage(t, d, testImageDigest)
-	acct := h.fixture.acct
+	acct := h.Fixture.Account
 	key := keyOf(t, h, "host-a")
 	srv := httptest.NewServer(anon(h))
 	t.Cleanup(srv.Close)
@@ -102,16 +102,16 @@ func TestRunContainerSecretFilesStayPrivate(t *testing.T) {
 	e2eGit(t, root, "clone", "-q", "--bare", src, bare)
 	repo := (&url.URL{Scheme: "file", Path: bare}).String()
 
-	eng := &fakeEngine{t: t, daemon: paseotest.New(t, e2eDaemonToken), specs: map[string]runner.ContainerSpec{},
-		stops: map[string]context.CancelFunc{}, dones: map[string]chan struct{}{}, runs: map[string]string{}}
-	nw := &fakeNetwork{created: map[string]int{}, removed: map[string]int{}}
+	eng := &fakeEngine{T: t, Daemon: paseotest.New(t, e2eDaemonToken), Specs: map[string]runner.ContainerSpec{},
+		Stops: map[string]context.CancelFunc{}, Dones: map[string]chan struct{}{}, Runs: map[string]string{}}
+	nw := &fakeNetwork{Created: map[string]int{}, Removed: map[string]int{}}
 	state, err := os.MkdirTemp("", "ir")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
 	m, err := runner.NewManager(runner.HostConfig{StateDir: state, Server: srv.URL, Key: func() (string, error) { return key, nil },
-		Client: s3.srv.Client(), Engine: eng, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
+		Client: s3.Srv.Client(), Engine: eng, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
 		GitName: "Run", GitEmail: "run@example.com", ReadyTimeout: 30 * time.Second, Heartbeat: time.Hour, Logf: t.Logf})
 	if err != nil {
 		t.Fatal(err)
@@ -128,7 +128,7 @@ func TestRunContainerSecretFilesStayPrivate(t *testing.T) {
 	}
 
 	// The container's spec: the secret directory is in its /tmp tmpfs (no exec), nowhere else.
-	s := eng.specs[resA.Container]
+	s := eng.Specs[resA.Container]
 	if s.Env[runner.EnvSecretDir] != runner.SecretDir {
 		t.Fatalf("the container's %s is %q, want %s", runner.EnvSecretDir, s.Env[runner.EnvSecretDir], runner.SecretDir)
 	}
@@ -151,16 +151,14 @@ func TestRunContainerSecretFilesStayPrivate(t *testing.T) {
 	// An agent in a container: its environment as the runner started its Paseo daemon with, and
 	// `intelligence secret`. The stand-in tmpfs counts as in memory, as the real one is.
 	agent := func(container string) func(args ...string) (int, string) {
-		eng.mu.Lock()
+		eng.Mu.Lock()
 		env := map[string]string{}
-		for _, kv := range eng.agentEnv[container] {
+		for _, kv := range eng.AgentEnv[container] {
 			k, v, _ := strings.Cut(kv, "=")
 			env[k] = v
 		}
-		eng.mu.Unlock()
-		eng.tmpfsMu.Lock()
-		tmpRoot := eng.tmpfs[container]
-		eng.tmpfsMu.Unlock()
+		eng.Mu.Unlock()
+		tmpRoot := eng.TmpfsRoot(container)
 		opts := cli.SecretCLIOptions{RAMBacked: func(dir string) (bool, error) {
 			return strings.HasPrefix(dir, tmpRoot+"/"), nil
 		}}
@@ -178,9 +176,7 @@ func TestRunContainerSecretFilesStayPrivate(t *testing.T) {
 	}
 	runDir := func(run string) string { return filepath.Join(state, strings.ReplaceAll(run, "-", "")[:12]) }
 	secretDir := func(container string) string {
-		eng.tmpfsMu.Lock()
-		defer eng.tmpfsMu.Unlock()
-		return filepath.Join(eng.tmpfs[container], strings.TrimPrefix(runner.SecretDir, "/"))
+		return filepath.Join(eng.TmpfsRoot(container), strings.TrimPrefix(runner.SecretDir, "/"))
 	}
 	work := filepath.Join(runDir(runA), "work", "app")
 	ioDir := filepath.Join(runDir(runA), "io")
@@ -258,9 +254,9 @@ func TestRunContainerSecretFilesStayPrivate(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkpointed := func() (secret, work bool) {
-		s3.mu.Lock()
-		defer s3.mu.Unlock()
-		for _, b := range s3.objects {
+		s3.Mu.Lock()
+		defer s3.Mu.Unlock()
+		for _, b := range s3.Objects {
 			secret = secret || bytes.Contains(b, []byte(secretFileValueA)) || bytes.Contains(b, []byte(secretFileValueB))
 			work = work || bytes.Contains(b, []byte("half done"))
 		}
@@ -301,7 +297,7 @@ func TestRunContainerSecretFilesStayPrivate(t *testing.T) {
 
 	// Run A's container is lost with its volume and restarts from the checkpoint: the work comes
 	// back, the secret file does not (fetch it again).
-	eng.stop(resA.Container, true)
+	eng.StopNow(resA.Container, true)
 	if _, err := os.Stat(file); err == nil {
 		t.Fatal("the secret file outlived its container")
 	}

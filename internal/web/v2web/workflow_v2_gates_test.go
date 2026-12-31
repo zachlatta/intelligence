@@ -1,67 +1,14 @@
-package web
+package v2web
 
 import (
-	"context"
-	"encoding/json"
-	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
-	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
-
-// sockMove is an agent's `intelligence workflow` call through the run's agent socket in its
-// container: the host adds its key, and the run's HEAD and agents on moves that need them.
-func (g *v2Rig) sockMove(run, agent, body string) (int, string) {
-	g.t.Helper()
-	sock := filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12], "io", runner.AgentSockName)
-	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
-	}}}
-	req, err := http.NewRequestWithContext(g.t.Context(), http.MethodPost, "http://agent/api/workflow-runs/"+run+"/moves", strings.NewReader(body))
-	if err != nil {
-		g.t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if agent != "" {
-		req.Header.Set(workflow.AgentHeader, agent)
-	}
-	// What an agent might claim: the socket drops them all.
-	req.Header.Set(runner.HeadHeader, strings.Repeat("0", 40))
-	req.Header.Set(runner.AgentsHeader, runner.EncodeRunAgents([]runner.RunAgent{{ID: agent}}))
-	req.Header.Set(runner.AgentsAllHeader, runner.EncodeRunAgentsAll([]runner.RunAgent{{ID: agent}}))
-	req.Header.Set(runner.AheadHeader, "0")
-	req.Header.Set(runner.UncommittedHeader, "0")
-	req.Header.Set(runner.CommittedHeader, "1")
-	req.Header.Set(runner.LandedHeader, strings.Repeat("0", 40))
-	resp, err := c.Do(req)
-	if err != nil {
-		g.t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	b, _ := io.ReadAll(resp.Body)
-	var out struct {
-		Message string `json:"message"`
-	}
-	_ = json.Unmarshal(b, &out)
-	return resp.StatusCode, out.Message
-}
-
-// runAgent is an agent in the run's container's Paseo daemon, started by parent.
-func runAgent(id, parent string) map[string]any {
-	a := paseotest.Agent(id, "ws-run", "idle")
-	a["labels"] = map[string]any{}
-	if parent != "" {
-		a["labels"] = map[string]any{"paseo.parent-agent-id": parent}
-	}
-	return a
-}
 
 // A V2 run leaves a gate only with the runner's mechanical checks (.intelligence/gates.yaml, run
 // by the host in the run's container on a scratch checkout of the commit) passing at its current
@@ -316,7 +263,7 @@ func TestV2GateTellsWhenItsChecksFinish(t *testing.T) {
 				if _, err := g.d.Owner.Exec(ctx, `UPDATE workflow_runs SET stall_checked_at = NULL WHERE id = $1`, run); err != nil {
 					t.Fatal(err)
 				}
-				if err := g.h.srv.wf.ReconcileContainerStalls(ctx); err != nil {
+				if err := g.h.App.Workflows().ReconcileContainerStalls(ctx); err != nil {
 					t.Fatal(err)
 				}
 				return g.count(`SELECT count(*) FROM workflow_runs WHERE id = $1 AND stall_checked_at IS NOT NULL`, run)

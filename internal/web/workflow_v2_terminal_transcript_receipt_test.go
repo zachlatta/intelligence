@@ -549,9 +549,9 @@ func TestV2TerminalTranscriptReceiptMoveAndPinnedControls(t *testing.T) {
 				t.Fatal(err)
 			}
 			daemonB := paseotest.New(t, e2eDaemonToken)
-			engB := &fakeEngine{t: t, daemon: daemonB, specs: map[string]runner.ContainerSpec{},
-				stops: map[string]context.CancelFunc{}, dones: map[string]chan struct{}{}, runs: map[string]string{}}
-			nwB := &fakeNetwork{created: map[string]int{}, removed: map[string]int{}}
+			engB := &fakeEngine{T: t, Daemon: daemonB, Specs: map[string]runner.ContainerSpec{},
+				Stops: map[string]context.CancelFunc{}, Dones: map[string]chan struct{}{}, Runs: map[string]string{}}
+			nwB := &fakeNetwork{Created: map[string]int{}, Removed: map[string]int{}}
 			stateB, err := os.MkdirTemp("", "ir")
 			if err != nil {
 				t.Fatal(err)

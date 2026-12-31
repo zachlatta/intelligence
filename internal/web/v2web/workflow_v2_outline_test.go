@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"encoding/json"
@@ -126,10 +126,10 @@ func (g *v2Rig) leaks(run string) []string {
 	if n == 0 {
 		g.t.Fatalf("no commands for run %s", run)
 	}
-	g.eng.mu.Lock()
-	defer g.eng.mu.Unlock()
-	for name, s := range g.eng.specs {
-		if g.eng.runs[name] != run {
+	g.eng.Mu.Lock()
+	defer g.eng.Mu.Unlock()
+	for name, s := range g.eng.Specs {
+		if g.eng.Runs[name] != run {
 			continue
 		}
 		for _, m := range s.Mounts {

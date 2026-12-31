@@ -20,6 +20,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/gitcredential"
+	"github.com/zachlatta/intelligence/internal/web/webtest/v2rig"
 )
 
 func TestMain(m *testing.M) {
@@ -47,9 +48,7 @@ func TestMain(m *testing.M) {
 		}
 	}
 	code := dbtest.RunWithTemplate(m)
-	if v2BareTmplRoot != "" {
-		_ = os.RemoveAll(v2BareTmplRoot)
-	}
+	v2rig.CleanupTemplate()
 	if signoffTmplRoot != "" {
 		_ = os.RemoveAll(signoffTmplRoot)
 	}

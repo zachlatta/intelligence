@@ -82,12 +82,12 @@ func TestV2ResourcesReachTheContainerAndSurviveTheFinder(t *testing.T) {
 		t.Fatalf("after the project: %s", status)
 	}
 	g.createSizes(run, 2, 2.5, 6144)
-	g.eng.mu.Lock()
-	defer g.eng.mu.Unlock()
-	if len(g.eng.specs) == 0 {
+	g.eng.Mu.Lock()
+	defer g.eng.Mu.Unlock()
+	if len(g.eng.Specs) == 0 {
 		t.Fatal("no container ran")
 	}
-	for name, s := range g.eng.specs {
+	for name, s := range g.eng.Specs {
 		if s.CPUs != 2.5 || s.MemoryMB != 6144 {
 			t.Errorf("container %s ran with %v CPUs and %d MB", name, s.CPUs, s.MemoryMB)
 		}

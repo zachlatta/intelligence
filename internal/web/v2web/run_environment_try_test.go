@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"bytes"
@@ -91,11 +91,6 @@ func (g *v2Rig) retry(run, body string) string {
 	g.pass()
 	g.deliver()
 	return out.ID
-}
-
-func (g *v2Rig) page(run string) string {
-	g.t.Helper()
-	return call(g.t, g.h, http.MethodGet, "/workflow-runs/"+run, "", nil).Body.String()
 }
 
 // The whole way back from a bad file on the base branch. Every run fails its start, and says how to
@@ -226,7 +221,7 @@ func TestATryAndARepairRunAskForNoSecret(t *testing.T) {
 	const lists = "secrets: [{name: example/maps-key, why: the map tests call the live service}]\n"
 	g, _ := newEnvironmentRig(t, map[string]string{runner.EnvironmentFile: environmentYAML("64", lists)})
 	f := &fakeSecretRequests{}
-	g.h.srv.cfg.SecretRequests = f
+	g.h.App.SetSecretRequests(f)
 	routed := func(run string) int {
 		t.Helper()
 		return g.count(`SELECT count(*) FROM derived_credentials d JOIN run_credentials c ON c.id = d.run_credential_id
@@ -979,7 +974,7 @@ func TestAnApprovalWaitsUntilTheSetupFileIsRead(t *testing.T) {
 
 	// The checkpoint is lost. A later one is taken without anyone asking, but not at once.
 	g.loseCheckpoint(run)
-	wf := g.h.srv.wf
+	wf := g.h.App.Workflows()
 	waits("after a lost checkpoint", "the host restarted")
 	checkpoints := func() int { return g.checkpoints(run) }
 	if err := wf.ReconcileSignoffReviews(t.Context()); err != nil || checkpoints() != 1 {
@@ -1072,7 +1067,7 @@ func (g *v2Rig) loseCheckpoint(run string) {
 		WHERE kind = 'run_container_checkpoint' AND args->>'runId' = $1 AND status = 'queued' RETURNING id::text`, run).Scan(&id); err != nil {
 		g.t.Fatal(err)
 	}
-	if err := g.h.srv.wf.CommandUpdated(g.t.Context(), id); err != nil {
+	if err := g.h.App.Workflows().CommandUpdated(g.t.Context(), id); err != nil {
 		g.t.Fatal(err)
 	}
 }
@@ -1114,7 +1109,7 @@ func TestAnApprovalNeverWaitsForGood(t *testing.T) {
 			t.Fatalf("after %d more readings, an approval: %d %s", i, code, out)
 		}
 		g.anHourLater(run)
-		if err := g.h.srv.wf.ReconcileSignoffReviews(t.Context()); err != nil || g.checkpoints(run) != i+2 {
+		if err := g.h.App.Workflows().ReconcileSignoffReviews(t.Context()); err != nil || g.checkpoints(run) != i+2 {
 			t.Fatalf("%d checkpoints (%v), want %d", g.checkpoints(run), err, i+2)
 		}
 		g.loseCheckpoint(run)
@@ -1124,7 +1119,7 @@ func TestAnApprovalNeverWaitsForGood(t *testing.T) {
 		t.Fatalf("after them all: %s (%s) %s", state, reason, diff)
 	}
 	g.anHourLater(run)
-	if err := g.h.srv.wf.ReconcileSignoffReviews(t.Context()); err != nil || g.checkpoints(run) != 4 {
+	if err := g.h.App.Workflows().ReconcileSignoffReviews(t.Context()); err != nil || g.checkpoints(run) != 4 {
 		t.Fatalf("%d checkpoints (%v)", g.checkpoints(run), err)
 	}
 	card, _ := signoffPanel(t, g.h, showSignoff(t, g.h, token, run[:8]).EmbedURL)
@@ -1159,7 +1154,7 @@ func TestASilentHostDoesNotKeepAnApprovalWaiting(t *testing.T) {
 	g.move(run, `{"move":"ask","note":"Please look at it."}`)
 	for range 4 {
 		g.anHourLater(run)
-		if err := g.h.srv.wf.ReconcileSignoffReviews(t.Context()); err != nil {
+		if err := g.h.App.Workflows().ReconcileSignoffReviews(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1184,7 +1179,7 @@ func TestASetupFileToFixIsNotReadAgain(t *testing.T) {
 	before := g.checkpoints(run)
 	for range 5 {
 		g.anHourLater(run)
-		if err := g.h.srv.wf.ReconcileSignoffReviews(t.Context()); err != nil {
+		if err := g.h.App.Workflows().ReconcileSignoffReviews(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1222,7 +1217,7 @@ func TestALateFailedCheckpointPreservesAFixableSetupCause(t *testing.T) {
 		g.loseCheckpoint(run)
 		before := g.checkpoints(run)
 		g.anHourLater(run)
-		if err := g.h.srv.wf.ReconcileSignoffReviews(t.Context()); err != nil {
+		if err := g.h.App.Workflows().ReconcileSignoffReviews(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		state, reason, _, _ := g.setupRow(run)

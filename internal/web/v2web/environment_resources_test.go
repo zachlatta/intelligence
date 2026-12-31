@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"encoding/json"
@@ -60,7 +60,7 @@ func TestQueuedSizeFailureAlertsTheRunOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := g.start(wf, "Check a smaller setup")
-	if err := g.h.srv.sched.Pass(t.Context()); err != nil {
+	if err := g.h.App.Scheduler().Pass(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if status, host, _ := g.run(run); status != workflow.Failed || host != "" {

@@ -1,59 +1,12 @@
-package web
+package v2web
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
-
-// quotaGroup gives host-a's Claude logins usage (each login's used percentage; the first is the
-// active one, the others held) and makes a model group of their Opus models; it returns the
-// group's token.
-func (g *v2Rig) quotaGroup(used map[string]int, active string) string {
-	g.t.Helper()
-	exec := func(q string, args ...any) {
-		g.t.Helper()
-		if _, err := g.d.Owner.Exec(g.t.Context(), q, args...); err != nil {
-			g.t.Fatal(err)
-		}
-	}
-	exec(`UPDATE hosts SET providers = '[{"name":"claude","available":true,"models":[{"id":"claude-opus-5-5","label":"Claude Opus 5.5","thinking":["high"]}]}]'
-		WHERE name = 'host-a'`)
-	var members []any
-	slot := 0
-	for login, pct := range used {
-		slot++
-		exec(`INSERT INTO usage_accounts(provider,account,slot,first_seen,last_seen) VALUES('claude',$1,$2,now(),now())`, login, slot)
-		exec(`INSERT INTO usage_sources(host,provider,account,ok,received_at) VALUES('host-a','claude',$1,true,now())`, login)
-		exec(`INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed)
-			VALUES('claude',$1,'7d',604800,$2,now()+interval '1 day',now(),now())`, login, pct)
-		members = append(members, map[string]any{"provider": "claude", "model": "claude-opus-5-5", "thinking": "high",
-			"login": login, "longWindow": "7d", "enabled": true})
-	}
-	exec(`INSERT INTO usage_active(host,provider,account,since,until) VALUES('host-a','claude',$1,now(),now())`, active)
-	body, _ := json.Marshal(map[string]any{"name": "Opus", "members": members})
-	rec := call(g.t, g.h, http.MethodPost, "/api/model-groups", string(body), sameOriginFetch)
-	if rec.Code != http.StatusCreated {
-		g.t.Fatalf("model group: %d %s", rec.Code, rec.Body)
-	}
-	var mg workflow.ModelGroup
-	if err := json.Unmarshal(rec.Body.Bytes(), &mg); err != nil {
-		g.t.Fatal(err)
-	}
-	return mg.Token
-}
-
-func (g *v2Rig) count(q string, args ...any) int {
-	g.t.Helper()
-	var n int
-	if err := g.d.Owner.QueryRow(g.t.Context(), q, args...).Scan(&n); err != nil {
-		g.t.Fatal(err)
-	}
-	return n
-}
 
 // A V2 run's agents use the gateway's logins, not its host's: when its group's best model needs
 // the host's held login, Intelligence does not switch the shared host's login for it.
@@ -99,7 +52,7 @@ func TestV2ModelQuotaWaitResumesTheContainersOrchestrator(t *testing.T) {
 	}
 	reconcile := func() {
 		t.Helper()
-		if err := g.h.srv.wf.ReconcileModelWaits(ctx); err != nil {
+		if err := g.h.App.Workflows().ReconcileModelWaits(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}

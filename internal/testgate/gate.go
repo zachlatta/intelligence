@@ -26,11 +26,9 @@ type command struct {
 }
 
 // TestHostSelectorsMatchDrivers checks these lists against the test sources.
-// All automated browser tests live in internal/web/browsertest; only the opt-in
-// V2 sign-off screenshot helper remains in internal/web until workflow fixtures move.
-var webTests = []string{
-	"TestV2SignoffBrowser",
-}
+// All browser tests and opt-in browser demo helpers live in internal/web/browsertest;
+// internal/web must contain no browser drivers.
+var webTests []string
 
 var dockerTests = []string{
 	"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerRemovesOnlyAnUnusedImage",

@@ -1,0 +1,349 @@
+package v2web
+
+import (
+	"bytes"
+	"context"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/gitcredential"
+	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
+	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/runner/netfw"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
+	"github.com/zachlatta/intelligence/internal/web/webtest/v2rig"
+)
+
+// The V2 run container lifecycle against a real server: a host creates a run's container (network,
+// run credential, gateway token, agent socket, Paseo over its socket), checkpoints it at a move to
+// object storage, loses it mid-step with its volume, and recreates it at the next generation from
+// the checkpoint; removing it collects the last work and revokes its credentials.
+func TestRunContainerLifecycle(t *testing.T) {
+	t.Parallel()
+	s3 := newFakeS3(t)
+	gc := &fakeGitCreds{Err: &secretbroker.DeniedError{Reason: "github.com/acme/other is not granted to this run"}}
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.RunCheckpoints = s3.Store(); c.GitCredentials = gc })
+	publishTestImage(t, d, testImageDigest)
+	acct := h.Fixture.Account
+	key := keyOf(t, h, "host-a")
+	srv := httptest.NewServer(anon(h))
+	t.Cleanup(srv.Close)
+	var wf, runID string
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'task', 1, now(), now()) RETURNING id::text`, acct.ID).Scan(&wf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ($1, 1, $2, '{"steps":[]}'::jsonb, now())`, wf, acct.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
+		VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, acct.ID, wf).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The run's repository.
+	root := t.TempDir()
+	src, bare := filepath.Join(root, "src"), filepath.Join(root, "app.git")
+	e2eGit(t, root, "init", "-q", "-b", "main", src)
+	_ = os.WriteFile(filepath.Join(src, "README.md"), []byte("hello\n"), 0o644)
+	e2eGit(t, src, "add", ".")
+	e2eGit(t, src, "commit", "-q", "-m", "first")
+	e2eGit(t, root, "clone", "-q", "--bare", src, bare)
+	repo := (&url.URL{Scheme: "file", Path: bare}).String()
+
+	eng := &fakeEngine{T: t, Daemon: paseotest.New(t, e2eDaemonToken), Specs: map[string]runner.ContainerSpec{},
+		Stops: map[string]context.CancelFunc{}, Dones: map[string]chan struct{}{}, Runs: map[string]string{}}
+	nw := v2rig.NewFakeNetwork()
+	state, err := os.MkdirTemp("", "ir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	m, err := runner.NewManager(runner.HostConfig{StateDir: state, Server: srv.URL, Key: func() (string, error) { return key, nil },
+		Client: s3.Srv.Client(), Engine: eng, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
+		GatewayURL: "https://gateway.invalid:8443", GatewayProxy: "gateway.invalid:3128", GitName: "Run", GitEmail: "run@example.com", ReadyTimeout: 30 * time.Second,
+		Heartbeat: time.Hour, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	spec := runner.CreateSpec{RunID: runID, Generation: 0, Image: "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64),
+		Repo: repo, Branch: "wf-task-1", Providers: []string{"claude"}, CPUs: 2, MemoryMB: 4096}
+	ctx := t.Context()
+	res, err := m.Create(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := e2eGit(t, bare, "rev-parse", "main")
+	if res.Head != base || res.Base != "main" || res.Container != "ir-"+strings.ReplaceAll(runID, "-", "")[:12]+"-g0" {
+		t.Fatalf("created %+v", res)
+	}
+	phase := func() (string, int, string) {
+		var p, restored string
+		var g int
+		if err := d.Owner.QueryRow(ctx, `SELECT phase, generation, restored FROM run_containers WHERE run_id = $1`, runID).Scan(&p, &g, &restored); err != nil {
+			t.Fatal(err)
+		}
+		return p, g, restored
+	}
+	if p, g, _ := phase(); p != "ready" || g != 0 {
+		t.Fatalf("phase %s gen %d", p, g)
+	}
+	// The host samples the container's CPU for the stall watchdog.
+	if err := m.SampleUsage(ctx, runID); err != nil {
+		t.Fatal(err)
+	}
+	var sampled, running bool
+	if err := d.Owner.QueryRow(ctx, `SELECT cpu_sampled_at IS NOT NULL, running FROM run_containers WHERE run_id = $1`, runID).Scan(&sampled, &running); err != nil || !sampled || !running {
+		t.Fatalf("no CPU sample: %v %v %v", sampled, running, err)
+	}
+	// The host reports which session each agent of the run's daemon holds, archived agents
+	// included; an agent with no session yet is left out.
+	withSession := func(a map[string]any, session string) map[string]any {
+		a["persistence"] = map[string]any{"sessionId": session, "metadata": map[string]any{"never": "copied"}}
+		return a
+	}
+	archived := withSession(paseotest.Agent("sub-1", "ws", "closed"), "55555555-5555-4555-8555-555555555555")
+	archived["archivedAt"] = "2026-11-08T12:00:00.000Z"
+	eng.Daemon.SetAgents(withSession(paseotest.Agent("orch-1", "ws", "running"), "66666666-6666-4666-8666-666666666666"),
+		archived, paseotest.Agent("new-1", "ws", "running"))
+	if err := m.ReportAgentSessions(ctx, runID); err != nil {
+		t.Fatal(err)
+	}
+	var sessions string
+	if err := d.Owner.QueryRow(ctx, `SELECT string_agg(agent_id || ' ' || parent_id || ' ' || provider || ' ' || session_id || ' g' || generation, ',' ORDER BY agent_id)
+		FROM run_agent_sessions WHERE run_id = $1`, runID).Scan(&sessions); err != nil ||
+		sessions != "orch-1 parent-1 claude 66666666-6666-4666-8666-666666666666 g0,sub-1 parent-1 claude 55555555-5555-4555-8555-555555555555 g0" {
+		t.Fatalf("run_agent_sessions %q (%v)", sessions, err)
+	}
+	eng.Daemon.SetAgents()
+	// The container got a hardened spec, its own network and the gateway token, never the root.
+	s := eng.Specs[res.Container]
+	args := strings.Join(runner.DockerRunArgs(s), " ")
+	for _, want := range []string{"--cap-drop ALL", "--read-only", "--network ir-", "--memory 4096m", "intelligence.run=" + runID, "runner"} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("docker run args lack %q: %s", want, args)
+		}
+	}
+	// /tmp stays noexec (Docker's default for --tmpfs); Go builds and runs binaries on the work
+	// volume instead, so make preflight and make test work in the container.
+	if got := s.Env["GOTMPDIR"]; got != filepath.Join(runner.WorkDir, runner.GoTmpDir) {
+		t.Fatalf("GOTMPDIR is %q, want the work volume's %s", got, runner.GoTmpDir)
+	}
+	for _, tmp := range s.Tmpfs {
+		_, opts, _ := strings.Cut(tmp, ":")
+		if slices.Contains(strings.Split(opts, ","), "exec") {
+			t.Fatalf("a tmpfs allows exec: %s", tmp)
+		}
+	}
+	runDir := filepath.Join(state, strings.ReplaceAll(runID, "-", "")[:12])
+	gw, _ := os.ReadFile(filepath.Join(runDir, "io", runner.GatewayName))
+	if !strings.Contains(string(gw), `"igt_`) || strings.Contains(args, "irt_") || strings.Contains(args, "igt_") {
+		t.Fatal("the gateway token is not in io, or a token is in the container's spec")
+	}
+	if nw.Created[runID] != 1 {
+		t.Fatal("no run network")
+	}
+	// Paseo, multiplexed over the run's socket.
+	pc, err := m.Paseo(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pc.DaemonStatus(ctx); err != nil {
+		t.Fatalf("the run's daemon over its socket: %v", err)
+	}
+	// git-credential through the agent socket reaches the broker with the run's credential.
+	sock := filepath.Join(runDir, "io", runner.AgentSockName)
+	var gout, gerr bytes.Buffer
+	code := gitcredential.Run(ctx, []string{"get"}, func(k string) string {
+		return map[string]string{"INTELLIGENCE_AGENT_SOCK": sock}[k]
+	}, strings.NewReader("protocol=https\nhost=github.com\npath=acme/other.git\n\n"), &gout, &gerr, nil)
+	if code != 1 || !strings.Contains(gerr.String(), "not granted") || !strings.Contains(gout.String(), "quit=1") {
+		t.Fatalf("git-credential: %d %q %q", code, gout.String(), gerr.String())
+	}
+	if len(gc.Reqs) != 1 || !strings.HasPrefix(gc.Reqs[0].RunToken, "irt_") || gc.Reqs[0].ContainerID != res.Container || gc.Reqs[0].Host != "host-a" {
+		t.Fatalf("broker request %+v", len(gc.Reqs))
+	}
+
+	// The agent commits, the run moves on: a checkpoint.
+	work := filepath.Join(runDir, "work", "app")
+	_ = os.WriteFile(filepath.Join(work, "feature.go"), []byte("package app\n"), 0o644)
+	e2eGit(t, work, "add", "feature.go")
+	e2eGit(t, work, "commit", "-q", "-m", "feature")
+	_ = os.WriteFile(filepath.Join(work, "wip.txt"), []byte("half done\n"), 0o644)
+	checkpointed := e2eGit(t, work, "rev-parse", "HEAD")
+	step := 1
+	cp, err := m.Checkpoint(ctx, runID, "next", &step)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.CheckpointID == "" || cp.Head != checkpointed || cp.Files != 2 || s3.Count() != 2 {
+		t.Fatalf("checkpoint %+v, %d objects", cp, s3.Count())
+	}
+	// Work after the checkpoint is what a lost container loses.
+	_ = os.WriteFile(filepath.Join(work, "lost.txt"), []byte("x\n"), 0o644)
+	e2eGit(t, work, "add", "lost.txt")
+	e2eGit(t, work, "commit", "-q", "-m", "lost")
+
+	// Killed mid-step, with its volume: the host loses the container and its directory.
+	eng.StopNow(res.Container, true)
+	if err := os.RemoveAll(filepath.Join(runDir, "work")); err != nil {
+		t.Fatal(err)
+	}
+	spec.Generation = 1
+	res2, err := m.Create(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Head != checkpointed || res2.Restored != checkpointed {
+		t.Fatalf("recreated at %s (restored %s), want the checkpoint's %s", res2.Head, res2.Restored, checkpointed)
+	}
+	if b, err := os.ReadFile(filepath.Join(work, "wip.txt")); err != nil || string(b) != "half done\n" {
+		t.Fatal("the uncommitted work was not restored")
+	}
+	if p, g, restored := phase(); p != "ready" || g != 1 || restored != checkpointed {
+		t.Fatalf("after recreate: %s gen %d restored %s", p, g, restored)
+	}
+	// The old generation's credential is gone.
+	var live int
+	_ = d.Owner.QueryRow(ctx, `SELECT count(*) FROM run_credentials WHERE run_id = $1 AND revoked_at IS NULL`, runID).Scan(&live)
+	if live != 1 {
+		t.Fatalf("%d live run credentials", live)
+	}
+
+	// A late create of an older generation is refused before it touches the live container.
+	stale := spec
+	stale.Generation = 0
+	if _, err := m.Create(ctx, stale); err == nil || !strings.Contains(err.Error(), "newer container generation") {
+		t.Fatalf("a stale generation: %v", err)
+	}
+	if ok, _ := eng.Running(ctx, res2.Container); !ok {
+		t.Fatal("a stale create stopped the live container")
+	}
+
+	// Exec runs in the container's work directory.
+	if out, err := m.Exec(ctx, runID, []string{"git", "-C", "app", "rev-parse", "HEAD"}); err != nil || strings.TrimSpace(out.Output) != checkpointed {
+		t.Fatalf("exec: %+v %v", out, err)
+	}
+
+	// Removal collects the last work, revokes the credential and its gateway tokens and cleans up.
+	_ = os.WriteFile(filepath.Join(work, "final.txt"), []byte("final\n"), 0o644)
+	rm, err := m.Remove(ctx, runID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rm.Checkpoint == nil || rm.Checkpoint.CheckpointID == "" || rm.CheckpointError != "" {
+		t.Fatalf("remove %+v", rm)
+	}
+	var reasons []string
+	rows, _ := d.Owner.Query(ctx, `SELECT revoke_reason FROM run_credentials WHERE run_id = $1 AND generation = 1`, runID)
+	for rows.Next() {
+		var r string
+		_ = rows.Scan(&r)
+		reasons = append(reasons, r)
+	}
+	rows.Close()
+	if strings.Join(reasons, ",") != "container_exit" {
+		t.Fatalf("generation 1's credential: %v", reasons)
+	}
+	_ = d.Owner.QueryRow(ctx, `SELECT count(*) FROM derived_credentials dc JOIN run_credentials rc ON rc.id = dc.run_credential_id
+		WHERE rc.run_id = $1 AND dc.revoked_at IS NULL`, runID).Scan(&live)
+	if live != 0 {
+		t.Fatalf("%d gateway tokens still live", live)
+	}
+	if p, _, _ := phase(); p != "removed" {
+		t.Fatalf("phase %s", p)
+	}
+	if _, err := os.Stat(runDir); !os.IsNotExist(err) || nw.Removed[runID] == 0 {
+		t.Fatal("the run's directory or network is left")
+	}
+	var reasonsCP []string
+	rows, _ = d.Owner.Query(ctx, `SELECT DISTINCT reason FROM run_artifacts WHERE run_id = $1 AND uploaded_at IS NOT NULL ORDER BY 1`, runID)
+	for rows.Next() {
+		var r string
+		_ = rows.Scan(&r)
+		reasonsCP = append(reasonsCP, r)
+	}
+	rows.Close()
+	if strings.Join(reasonsCP, ",") != "collect,next" {
+		t.Fatalf("checkpoint reasons %v", reasonsCP)
+	}
+}
+
+// A V2 start whose host command runs out of time mid-clone is recorded as failed, not left
+// cloning, though its command's context had ended; the run's removal afterwards, with the manager
+// no longer holding the run, records it removed. Its credential is revoked and its network gone.
+func TestRunContainerStartOutOfTimeIsRecordedFailedThenRemoved(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(*Config) {})
+	publishTestImage(t, d, testImageDigest)
+	acct := h.Fixture.Account
+	key := keyOf(t, h, "host-a")
+	srv := httptest.NewServer(anon(h))
+	t.Cleanup(srv.Close)
+	var wf, runID string
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'task', 1, now(), now()) RETURNING id::text`, acct.ID).Scan(&wf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ($1, 1, $2, '{"steps":[]}'::jsonb, now())`, wf, acct.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
+		VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, acct.ID, wf).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	eng := &fakeEngine{T: t, Specs: map[string]runner.ContainerSpec{}, Stops: map[string]context.CancelFunc{}, Dones: map[string]chan struct{}{}, Runs: map[string]string{}}
+	nw := v2rig.NewFakeNetwork()
+	state, err := os.MkdirTemp("", "ir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	m, err := runner.NewManager(runner.HostConfig{StateDir: state, Server: srv.URL, Key: func() (string, error) { return key, nil },
+		Engine: slowCloneEngine{eng}, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
+		Heartbeat: time.Hour, StopGrace: time.Second, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	spec := runner.CreateSpec{RunID: runID, Generation: 0, Image: "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64),
+		Repo: "https://github.com/acme/app", Branch: "wf-task-1", Providers: []string{"claude"}, NoRestore: true}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond) // the host command's deadline, on a short clock
+	defer cancel()
+	if _, err := m.Create(ctx, spec); err == nil || !strings.Contains(err.Error(), "deadline exceeded") {
+		t.Fatalf("create: %v", err)
+	}
+	row := func() (string, string, bool) {
+		var phase, detail string
+		var removed bool
+		if err := d.Owner.QueryRow(t.Context(), `SELECT phase, detail, removed_at IS NOT NULL FROM run_containers WHERE run_id = $1`, runID).Scan(&phase, &detail, &removed); err != nil {
+			t.Fatal(err)
+		}
+		return phase, detail, removed
+	}
+	if phase, detail, removed := row(); phase != "failed" || !strings.Contains(detail, "deadline exceeded") || removed {
+		t.Fatalf("after the failed start: %s %q removed=%v", phase, detail, removed)
+	}
+	var live int
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_credentials WHERE run_id = $1 AND revoked_at IS NULL`, runID).Scan(&live); err != nil || live != 0 {
+		t.Fatalf("%d live run credentials (%v)", live, err)
+	}
+	if nw.Removed[runID] != 1 || len(eng.Runs) != 0 {
+		t.Fatalf("network removed %d, containers left %v", nw.Removed[runID], eng.Runs)
+	}
+	if _, err := m.Remove(t.Context(), runID, true); err != nil {
+		t.Fatal(err)
+	}
+	if phase, _, removed := row(); phase != "removed" || !removed {
+		t.Fatalf("after removal: %s removed=%v", phase, removed)
+	}
+}

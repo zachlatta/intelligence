@@ -234,10 +234,8 @@ func TestTwoServersAndARestartSendOneEndedRunDigest(t *testing.T) {
 	if got := f.notices(); len(got) != 1 {
 		t.Fatalf("want one digest, got %+v", got)
 	}
-	push.mu.Lock()
-	defer push.mu.Unlock()
-	if len(push.msgs) != 1 {
-		t.Fatalf("want one push, got %+v", push.msgs)
+	if msgs := push.Messages(); len(msgs) != 1 {
+		t.Fatalf("want one push, got %+v", msgs)
 	}
 }
 

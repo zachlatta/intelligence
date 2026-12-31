@@ -2,89 +2,15 @@ package web
 
 import (
 	"bytes"
-	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
-	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
-
-// fakeS3 is a bucket that takes presigned PUTs and serves GETs and HEADs, ignoring signatures.
-type fakeS3 struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-	srv     *httptest.Server
-}
-
-func newFakeS3(t *testing.T) *fakeS3 {
-	t.Helper()
-	f := &fakeS3{objects: map[string][]byte{}}
-	f.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := signedRequest(r, "test-secret"); err != nil {
-			_, _ = io.Copy(io.Discard, r.Body)
-			http.Error(w, "SignatureDoesNotMatch: "+err.Error(), http.StatusForbidden)
-			return
-		}
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		switch r.Method {
-		case http.MethodPut:
-			b, _ := io.ReadAll(r.Body)
-			f.objects[r.URL.Path] = b
-		case http.MethodGet, http.MethodHead:
-			b, ok := f.objects[r.URL.Path]
-			if !ok {
-				http.NotFound(w, r)
-				return
-			}
-			w.Header().Set("Content-Length", itoa(len(b)))
-			if r.Method == http.MethodGet {
-				_, _ = w.Write(b)
-			}
-		case http.MethodDelete:
-			delete(f.objects, r.URL.Path)
-		}
-	}))
-	t.Cleanup(f.srv.Close)
-	return f
-}
-
-func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
-
-func sha256Hex(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
-
-func (f *fakeS3) store() *devbox.ObjectStore {
-	return &devbox.ObjectStore{Endpoint: f.srv.URL, Region: "test", Bucket: "checkpoints", AccessKeyID: "AKIDTEST",
-		SecretAccessKey: "test-secret", HTTP: f.srv.Client()}
-}
-
-func (f *fakeS3) count() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.objects) }
-
-type fakeGitCreds struct {
-	mu   sync.Mutex
-	reqs []secretbroker.GitHubCredentialRequest
-	err  error
-}
-
-func (f *fakeGitCreds) GitHubCredential(_ context.Context, req secretbroker.GitHubCredentialRequest) (secretbroker.GitHubToken, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.reqs = append(f.reqs, req)
-	if f.err != nil {
-		return secretbroker.GitHubToken{}, f.err
-	}
-	return secretbroker.GitHubToken{Repo: req.Repo, Profile: "read", ExpiresAt: time.Now().Add(time.Hour)}, nil
-}
 
 // A host reports its run container's phases, checkpoints the run to object storage with presigned
 // URLs, and a new container generation restores the latest complete one; a stale generation,
@@ -256,11 +182,11 @@ func TestRunContainerRoutes(t *testing.T) {
 		Repo string `json:"repo"`
 	}
 	_ = json.Unmarshal(post("/api/v2/run-credentials/git-credential", `{"container_id":"`+c1+`","host":"github.com","path":"acme/app.git"}`, hdr(keyA, root), http.StatusOK), &tok)
-	if tok.Repo != "github.com/acme/app" || len(gc.reqs) != 1 || gc.reqs[0].Host != "host-a" || gc.reqs[0].ContainerID != c1 || gc.reqs[0].RunToken != root {
+	if tok.Repo != "github.com/acme/app" || len(gc.Reqs) != 1 || gc.Reqs[0].Host != "host-a" || gc.Reqs[0].ContainerID != c1 || gc.Reqs[0].RunToken != root {
 		t.Fatalf("broker got %+v", tok)
 	}
 	post("/api/v2/run-credentials/git-credential", `{"container_id":"`+c1+`","host":"gitlab.com","path":"acme/app"}`, hdr(keyA, root), http.StatusBadRequest)
-	gc.err = &secretbroker.DeniedError{Reason: "github.com/acme/other is not granted to this run"}
+	gc.Err = &secretbroker.DeniedError{Reason: "github.com/acme/other is not granted to this run"}
 	body := post("/api/v2/run-credentials/git-credential", `{"container_id":"`+c1+`","host":"github.com","path":"acme/other"}`, hdr(keyA, root), http.StatusForbidden)
 	if !strings.Contains(string(body), "not granted") {
 		t.Fatalf("refusal %s", body)

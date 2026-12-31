@@ -108,7 +108,7 @@ func TestV2LandRedeliveryAfterLostStateIsUncertain(t *testing.T) {
 			if msg := g.lastMessageTo(a.orch, "Landing %"); strings.Contains(msg, "pushed nothing") {
 				t.Fatalf("told %q", msg)
 			}
-			if n := g.eng.lands.Load(); n != 1 {
+			if n := g.eng.Lands.Load(); n != 1 {
 				t.Fatalf("%d land execs, want the first delivery's only", n)
 			}
 			if got := g.remoteGit("rev-list", "--count", before+"..main"); got != "1" {
@@ -142,7 +142,7 @@ func TestV2LandRedeliveryControls(t *testing.T) {
 	if q := g.landRequest(c.ID); q.status != "landed" || q.pushed == nil || !*q.pushed {
 		t.Fatalf("intact replay's request: %+v", q)
 	}
-	if n := g.eng.lands.Load(); n != 1 {
+	if n := g.eng.Lands.Load(); n != 1 {
 		t.Fatalf("%d land execs", n)
 	}
 
@@ -368,8 +368,8 @@ func TestV2LandDamagedReceiptIsUncertain(t *testing.T) {
 				t.Fatalf("reconcile: %v", err)
 			}
 			q := g.landRequest(c.ID)
-			if g.eng.lands.Load() != 1 {
-				t.Fatalf("%d land execs", g.eng.lands.Load())
+			if g.eng.Lands.Load() != 1 {
+				t.Fatalf("%d land execs", g.eng.Lands.Load())
 			}
 			if got := g.remoteGit("rev-list", "--count", before+"..main"); got != "1" {
 				t.Fatalf("main gained %s commits", got)

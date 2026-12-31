@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"encoding/base64"

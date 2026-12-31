@@ -1,31 +1,14 @@
-package web
+package v2web
 
 import (
-	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
-
-// orchestratorPrompt is the prompt of the newest orchestrator started in run's container.
-func (g *v2Rig) orchestratorPrompt(run string) string {
-	g.t.Helper()
-	var raw json.RawMessage
-	if err := g.d.Owner.QueryRow(g.t.Context(), `SELECT args FROM commands WHERE kind = 'create_workspace' AND args->>'runContainer' = $1
-		ORDER BY created_at DESC LIMIT 1`, run).Scan(&raw); err != nil {
-		g.t.Fatal(err)
-	}
-	var ws hostclient.CreateWorkspaceArgs
-	if err := json.Unmarshal(raw, &ws); err != nil || ws.Agent == nil {
-		g.t.Fatalf("create_workspace %s: %v", raw, err)
-	}
-	return ws.Agent.Prompt
-}
 
 // A V2 run past its first step whose container and checkout are gone is restored by Resume: its
 // next generation restores the last checkpoint (the reviewed HEAD and an untracked edit), the old

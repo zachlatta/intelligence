@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"context"
@@ -311,10 +311,10 @@ func TestRunEnvironmentRoutes(t *testing.T) {
 	publishTestImage(t, d, testImageDigest)
 	key := keyOf(t, h, "host-a")
 	var wf string
-	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'task', 1, now(), now()) RETURNING id::text`, h.fixture.acct.ID).Scan(&wf); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'task', 1, now(), now()) RETURNING id::text`, h.Fixture.Account.ID).Scan(&wf); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ($1, 1, $2, '{"steps":[]}'::jsonb, now())`, wf, h.fixture.acct.ID); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ($1, 1, $2, '{"steps":[]}'::jsonb, now())`, wf, h.Fixture.Account.ID); err != nil {
 		t.Fatal(err)
 	}
 	post := func(path, root string, body any, want int) map[string]any {
@@ -335,7 +335,7 @@ func TestRunEnvironmentRoutes(t *testing.T) {
 	var runs, roots [2]string
 	for i := range runs {
 		if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
-			VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, h.fixture.acct.ID, wf).Scan(&runs[i]); err != nil {
+			VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, h.Fixture.Account.ID, wf).Scan(&runs[i]); err != nil {
 			t.Fatal(err)
 		}
 		roots[i], _ = post("/api/v2/runs/"+runs[i]+"/credentials", "", map[string]any{"container_id": "c", "generation": 1, "image_digest": testImageDigest}, http.StatusCreated)["token"].(string)
