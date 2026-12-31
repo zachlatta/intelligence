@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
@@ -20,7 +20,7 @@ func TestPDWStandingReadRoutes(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	ts := h.(*testServer)
-	acct := ts.fixture.acct
+	acct := ts.Fixture.Account
 	key := keyOf(t, h, "host-a")
 	var wf string
 	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'Pilot', 1, now(), now()) RETURNING id::text`, acct.ID).Scan(&wf); err != nil {
@@ -72,7 +72,7 @@ func TestPDWStandingReadRoutes(t *testing.T) {
 	}
 	// Another account: its own (unset) PDW, never this one's grant.
 	other := extraAccountFor(t, h, "other")
-	otherCookie := sessionFor(t, ts.store, other)
+	otherCookie := sessionFor(t, ts.Store, other)
 	if rec := call(t, anon(h), http.MethodPost, path, body, sameOriginFetch, otherCookie); rec.Code != http.StatusConflict {
 		t.Fatalf("other account: %d %s", rec.Code, rec.Body)
 	}
@@ -135,7 +135,7 @@ func TestPDWStandingFullRoutes(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	ts := h.(*testServer)
-	acct := ts.fixture.acct
+	acct := ts.Fixture.Account
 	key := keyOf(t, h, "host-a")
 	const path = "/api/pdw/standing-read"
 	if _, err := (&secretbroker.Admin{DB: d.Owner}).CreateCatalog(t.Context(), acct.ID, acct.Username, secretbroker.CatalogEntry{Name: "pdw", Engine: "pdw"}); err != nil {
@@ -156,7 +156,7 @@ func TestPDWStandingFullRoutes(t *testing.T) {
 	}
 	allow := `{"access":"full","confirm":true,"review_token":"` + token("full_review_token") + `"}`
 	end := `{"access":"full","grant_id":"` + on.GrantID + `"}`
-	otherCookie := sessionFor(t, ts.store, extraAccountFor(t, h, "other"))
+	otherCookie := sessionFor(t, ts.Store, extraAccountFor(t, h, "other"))
 	refusals := func(method, body string, other int) {
 		t.Helper()
 		hostKey := http.StatusForbidden

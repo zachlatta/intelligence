@@ -49,7 +49,6 @@ var (
 	wfBody             = webtest.WorkflowBody
 	wfReport           = webtest.WorkflowReport
 	wsURL              = webtest.StreamURL
-	workflowCatalog    = webtest.WorkflowCatalog
 
 	addAudit            = webtest.AddAudit
 	fakeAssemblyAI      = webtest.FakeAssemblyAI
@@ -144,3 +143,10 @@ func setupRunningWorkflow(t *testing.T, h http.Handler, d dbtest.DB) (hostKey, r
 	t.Helper()
 	return setupRunningWorkflowWith(t, h, d, workflow.Step{ID: "do", Kind: workflow.KindStep, Title: "Do the work", Instructions: "work"})
 }
+
+var (
+	mustJSON                 = webtest.MustJSON
+	withStartingOrchestrator = webtest.WithStartingOrchestrator
+)
+
+type depPushRecorder = webtest.PushRecorder

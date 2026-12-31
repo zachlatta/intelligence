@@ -19,11 +19,10 @@ import (
 )
 
 type (
-	fakeEngine      = v2rig.FakeEngine
-	fakeNetwork     = v2rig.FakeNetwork
-	fakeGitCreds    = v2rig.FakeGitCreds
-	slowCloneEngine = v2rig.SlowCloneEngine
-	digestSpy       = v2rig.DigestSpy
+	fakeEngine   = v2rig.FakeEngine
+	fakeNetwork  = v2rig.FakeNetwork
+	fakeGitCreds = v2rig.FakeGitCreds
+	digestSpy    = v2rig.DigestSpy
 )
 
 const e2eDaemonToken = v2rig.E2EDaemonToken
@@ -54,7 +53,7 @@ func newFakeS3(t *testing.T) *fakeS3 {
 	t.Helper()
 	f := &fakeS3{objects: map[string][]byte{}}
 	f.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := v2rig.SignedRequest(r, "test-secret"); err != nil {
+		if err := signedRequest(r, "test-secret"); err != nil {
 			_, _ = io.Copy(io.Discard, r.Body)
 			http.Error(w, "SignatureDoesNotMatch: "+err.Error(), http.StatusForbidden)
 			return
@@ -168,4 +167,11 @@ func (g *v2Rig) startV2(wf, input string, extra map[string]any) string {
 func (g *v2Rig) tryStartV2(wf, input string, extra map[string]any) (int, string, string) {
 	return g.rig.TryStartV2(wf, input, extra)
 }
-func (g *v2Rig) reconcileDeps() { g.rig.ReconcileDeps() }
+func (g *v2Rig) reconcileDeps()                     { g.rig.ReconcileDeps() }
+func (g *v2Rig) restartedHost() *hostclient.Watcher { return g.rig.RestartedHost() }
+func (g *v2Rig) accepted(run, agent, body string) string {
+	return g.rig.Accepted(run, agent, body)
+}
+func (g *v2Rig) refused(run, agent, body string, step int, want ...string) string {
+	return g.rig.Refused(run, agent, body, step, want...)
+}

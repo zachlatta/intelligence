@@ -143,3 +143,19 @@ func allowOnBoxes(t *testing.T, d dbtest.DB, wf, host, dir string) {
 	webtest.Exec(t, d, `INSERT INTO devbox_allowed_work (account_id, workflow_id, repository) SELECT account_id, id, 'acme/app' FROM workflows WHERE id = $1
 		ON CONFLICT DO NOTHING`, wf)
 }
+
+var (
+	dialStream   = webtest.DialStream
+	failCommand  = webtest.FailCommand
+	otherAccount = webtest.OtherAccount
+	startRunOn   = webtest.StartRunOn
+)
+
+func runHost(t *testing.T, h http.Handler, run string) (string, bool) {
+	t.Helper()
+	code, r := sqlPost(t, h, q(`SELECT host, host_chosen FROM workflow_runs WHERE id = '`+run+`'`))
+	if code != http.StatusOK || len(r.Rows) != 1 {
+		t.Fatalf("run %s: %d %+v", run, code, r)
+	}
+	return r.Rows[0][0].(string), r.Rows[0][1].(bool)
+}

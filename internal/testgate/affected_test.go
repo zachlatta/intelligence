@@ -386,11 +386,12 @@ func TestAffectedMissingConsumer(t *testing.T) {
 func TestAffectedReaders(t *testing.T) {
 	t.Parallel()
 	for dir, checks := range map[string][]string{
-		"workflow": {"TestEveryStatusLineWeSuggestIsTaken"},
-		"runner":   {"TestTheReadmesGatesParse", "TestThisRepositorysGatesParse", "TestThisQueuesMigrationOnlyAdds", "TestRepositoryTrainChecks", "TestThisRepositorysQueueFile"},
-		"bot":      {"TestStripPanelAddresses", "TestTheRollbackStatementTurnsEveryBotOff"},
-		"db":       {"TestContractHoldsOnAFreshDatabase", "TestReleaseStatusReadOnlyContract", "TestOneQuestionIsOneRow", "TestShippedMigrationsAreWellNamed"},
-		"web":      {"TestAPITypesGen", "TestDocumentedAuditQueriesRun", "TestEveryChangingRouteIsAuditedOrExempt", "TestWriteRoutesAreUnderAPIOrMCP", "TestHandlersUseSharedRequireJSON", "TestPagesAreFramedOnlyByThisSite", "TestBotCardDecisionsAreCounted", "TestCharactersAreTheSameEverywhere", "TestV2SelfDeployVerificationUsesTheShippedConfig", "TestEveryCSSVariableIsDefined"},
+		"workflow":  {"TestEveryStatusLineWeSuggestIsTaken"},
+		"runner":    {"TestTheReadmesGatesParse", "TestThisRepositorysGatesParse", "TestThisQueuesMigrationOnlyAdds", "TestRepositoryTrainChecks", "TestThisRepositorysQueueFile"},
+		"bot":       {"TestStripPanelAddresses", "TestTheRollbackStatementTurnsEveryBotOff"},
+		"db":        {"TestContractHoldsOnAFreshDatabase", "TestReleaseStatusReadOnlyContract", "TestOneQuestionIsOneRow", "TestShippedMigrationsAreWellNamed"},
+		"web":       {"TestAPITypesGen", "TestDocumentedAuditQueriesRun", "TestEveryChangingRouteIsAuditedOrExempt", "TestWriteRoutesAreUnderAPIOrMCP", "TestHandlersUseSharedRequireJSON", "TestPagesAreFramedOnlyByThisSite", "TestBotCardDecisionsAreCounted", "TestCharactersAreTheSameEverywhere", "TestEveryCSSVariableIsDefined"},
+		"web/v2web": {"TestV2SelfDeployVerificationUsesTheShippedConfig"},
 	} {
 		p := PackageInfo{Dir: filepath.Join("..", dir)}
 		files, err := filepath.Glob(filepath.Join(p.Dir, "*_test.go"))

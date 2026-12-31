@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"encoding/json"
@@ -54,16 +54,6 @@ func (g *v2Rig) verificationStatuses() map[string]int {
 	return out
 }
 
-func (g *v2Rig) lastMessageTo(agent, like string) string {
-	g.t.Helper()
-	var text string
-	if err := g.d.Owner.QueryRow(g.t.Context(), `SELECT args->>'text' FROM commands WHERE kind = 'send_message' AND args->>'agentId' = $1
-		AND args->>'text' LIKE $2 ORDER BY created_at DESC, id DESC LIMIT 1`, agent, like).Scan(&text); err != nil {
-		g.t.Fatalf("no message like %q to %s: %v", like, agent, err)
-	}
-	return text
-}
-
 // deliverHolding plays host-a as deliver does, but claims and holds back every command of kind
 // hold, unrun; finish runs them.
 func (g *v2Rig) deliverHolding(hold string) (held []fleet.Command) {
@@ -102,7 +92,7 @@ func (g *v2Rig) finish(c fleet.Command) {
 	if err := g.reg.UpdateCommand(ctx, "host-a", u, time.Now()); err != nil {
 		g.t.Fatal(err)
 	}
-	if err := g.h.srv.wf.CommandUpdated(ctx, c.ID); err != nil {
+	if err := g.h.App.Workflows().CommandUpdated(ctx, c.ID); err != nil {
 		g.t.Fatal(err)
 	}
 }
@@ -194,7 +184,7 @@ func TestV2DeployVerificationTimesOutAndReports(t *testing.T) {
 // deploy_timeout, and the host's verify command lives that long and the margin, no longer.
 func TestV2SelfDeployVerificationUsesTheShippedConfig(t *testing.T) {
 	t.Parallel()
-	src, err := os.ReadFile(filepath.Join("..", "..", runner.GatesFile))
+	src, err := os.ReadFile(filepath.Join("..", "..", "..", runner.GatesFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +237,7 @@ func TestV2SelfDeployVerificationUsesTheShippedConfig(t *testing.T) {
 	if err := g.reg.UpdateCommand(ctx, "host-a", u, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.h.srv.wf.CommandUpdated(ctx, held[0].ID); err != nil {
+	if err := g.h.App.Workflows().CommandUpdated(ctx, held[0].ID); err != nil {
 		t.Fatal(err)
 	}
 	if told := g.lastMessageTo(r.orch, "The deploy of %"); !strings.Contains(told, "never reported it. The new version") || !strings.Contains(told, "the dump is stuck") {

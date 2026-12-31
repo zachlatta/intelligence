@@ -611,9 +611,9 @@ func TestBotCardGroupAtomicity(t *testing.T) {
 			if snapshot() != before || len(notices.snapshot()) != 0 {
 				t.Error("refused group left changes, events or notices")
 			}
-			push.mu.Lock()
-			defer push.mu.Unlock()
-			if len(push.msgs) != 0 {
+			push.Mu.Lock()
+			defer push.Mu.Unlock()
+			if len(push.Msgs) != 0 {
 				t.Error("refused group sent pushes")
 			}
 		})

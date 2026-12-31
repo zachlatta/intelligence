@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
@@ -52,7 +52,7 @@ func startValidationChain(t *testing.T) (*workflow.Engine, dbtest.DB, *fakeClock
 	t.Helper()
 	eng, d, _, acct, wfID, _, _ := depEngineFixture(t)
 	ctx := t.Context()
-	clock := &fakeClock{t: eng.Now()}
+	clock := newClock(eng.Now())
 	eng.Now = clock.Now
 	up, err := eng.StartRun(ctx, acct.ID, wfID, "Upstream", "")
 	if err != nil {
@@ -329,7 +329,7 @@ func mappedChain(t *testing.T, answer *atomic.Bool) (*workflow.Engine, dbtest.DB
 	)
 	eng, d, _, acct, wfID, _, _ := depEngineFixture(t)
 	ctx := t.Context()
-	clock := &fakeClock{t: eng.Now()}
+	clock := newClock(eng.Now())
 	eng.Now = clock.Now
 	eng.OutlineReadWait = 300 * time.Millisecond
 	if err := fleet.New(d.Owner).Record(ctx, hostclient.Report{Name: "host-1", CollectedAt: clock.Now(), Paseo: hostclient.PaseoStatus{

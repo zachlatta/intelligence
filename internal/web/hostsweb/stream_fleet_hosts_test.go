@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"context"
@@ -22,7 +22,7 @@ func TestHelloNamesTheAccountsHosts(t *testing.T) {
 	sendReport(t, h, rep)
 	otherAccount(t, h, d) // other-host, in another account
 
-	got := openStream(t, h, "host-1").hello.Hosts
+	got := openStream(t, h, "host-1").Hello.Hosts
 	for _, want := range []string{"host-1", "host-2", "host-b.local"} {
 		if !slices.Contains(got, want) {
 			t.Errorf("hello hosts %q lack %q", got, want)
@@ -53,18 +53,18 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 	ctx := t.Context()
 	var wf string
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflows (account_id, name, version, created_at, updated_at)
-		VALUES ($1, 'Task', 1, now(), now()) RETURNING id`, h.acct.ID).Scan(&wf); err != nil {
+		VALUES ($1, 'Task', 1, now(), now()) RETURNING id`, h.Fixture.Account.ID).Scan(&wf); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Owner.Exec(ctx, `INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at)
-		VALUES ($1, 1, $2, '{"trigger":"task"}', now())`, wf, h.acct.ID); err != nil {
+		VALUES ($1, 1, $2, '{"trigger":"task"}', now())`, wf, h.Fixture.Account.ID); err != nil {
 		t.Fatal(err)
 	}
 	runWith := func(status, age string) string {
 		t.Helper()
 		var id string
 		if err := d.Owner.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at)
-			VALUES ($1, $2, 1, 'host-1', 'Task', 'x', $3, now() - $4::interval, now()) RETURNING id::text`, h.acct.ID, wf, status, age).Scan(&id); err != nil {
+			VALUES ($1, $2, 1, 'host-1', 'Task', 'x', $3, now() - $4::interval, now()) RETURNING id::text`, h.Fixture.Account.ID, wf, status, age).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
 		return id
@@ -77,21 +77,21 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflow_proposals (account_id, proposer, operation, workflow_id, summary, input, status, host, created_at, expires_at, secret_slots)
 		VALUES ($1, 'host:host-1', 'run', $2, 'next', 'work', 'pending', 'host-1', now(), now() + interval '7 days',
 		'[{"name":"ledger/SLOT_KEY","purpose":"x"}]') RETURNING id::text`,
-		h.acct.ID, wf).Scan(&proposal); err != nil {
+		h.Fixture.Account.ID, wf).Scan(&proposal); err != nil {
 		t.Fatal(err)
 	}
 	// the secret catalog's names: an ask's or launch secret's, a slot's (above), a broker entry's
 	if _, err := d.Owner.Exec(ctx, `INSERT INTO workflow_run_secrets (run_id, account_id, name, source) VALUES ($1, $2, 'billing/API_KEY', 'launch')`,
-		recent, h.acct.ID); err != nil {
+		recent, h.Fixture.Account.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Owner.Exec(ctx, `INSERT INTO secret_events (account_id, kind, secret_name) VALUES ($1, 'fetch', 'vault/BROKER_TOKEN'), ($1, 'fetch', '')`,
-		h.acct.ID); err != nil {
+		h.Fixture.Account.ID); err != nil {
 		t.Fatal(err)
 	}
 
 	b := openStream(t, h, "host-1")
-	p := b.hello.Private
+	p := b.Hello.Private
 	if p == nil {
 		t.Fatal("hello has no private strings")
 	}
@@ -134,7 +134,7 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o := ob.hello.Private
+	o := ob.Hello.Private
 	if o != nil && (len(o.Repos) > 0 || has(o, "run", recent) || len(o.Secrets) > 0) {
 		t.Errorf("another account's hello = %+v", o)
 	}

@@ -309,7 +309,7 @@ func TestRunContainerStartOutOfTimeIsRecordedFailedThenRemoved(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
 	m, err := runner.NewManager(runner.HostConfig{StateDir: state, Server: srv.URL, Key: func() (string, error) { return key, nil },
-		Engine: slowCloneEngine{eng}, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
+		Engine: slowCloneEngine{FakeEngine: eng}, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
 		Heartbeat: time.Hour, StopGrace: time.Second, Logf: t.Logf})
 	if err != nil {
 		t.Fatal(err)

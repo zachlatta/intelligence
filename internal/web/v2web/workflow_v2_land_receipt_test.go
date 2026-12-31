@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"encoding/json"
@@ -50,7 +50,7 @@ func (g *v2Rig) report(c fleet.Command, res *hostclient.CommandResult, errText s
 	if err := g.reg.UpdateCommand(g.t.Context(), "host-a", u, time.Now()); err != nil {
 		g.t.Fatal(err)
 	}
-	if err := g.h.srv.wf.CommandUpdated(g.t.Context(), c.ID); err != nil {
+	if err := g.h.App.Workflows().CommandUpdated(g.t.Context(), c.ID); err != nil {
 		g.t.Fatal(err)
 	}
 }
@@ -294,7 +294,7 @@ func TestV2LandServerChecksTheReceipt(t *testing.T) {
 	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE repo_land_leases SET acquired_at = now() - interval '2 seconds', expires_at = now() - interval '1 second' WHERE released_at IS NULL`); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.h.srv.wf.ReconcileLand(t.Context()); err != nil {
+	if err := g.h.App.Workflows().ReconcileLand(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	held := g.deliverHolding(hostclient.RunContainerLandKind)
@@ -340,7 +340,7 @@ func TestV2LandExpiredCommandIsUncertain(t *testing.T) {
 	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE commands SET expires_at = now() - interval '1 second' WHERE id = $1`, c.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.h.srv.wf.ReconcileLand(t.Context()); err != nil {
+	if err := g.h.App.Workflows().ReconcileLand(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if q := g.landRequest(c.ID); q.status != "uncertain" {

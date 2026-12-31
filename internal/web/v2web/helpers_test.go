@@ -3,12 +3,12 @@ package v2web
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zachlatta/intelligence/internal/cli"
@@ -18,7 +18,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/scheduler"
-	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/web"
 	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/web/webtest/app"
@@ -46,11 +45,8 @@ type (
 	GitCredentials     = web.GitCredentials
 	SecretRequests     = web.SecretRequests
 	testServer         = app.Server
-	rawHost            = webtest.Host
-	fakeClock          = webtest.Clock
 	fakeEngine         = v2rig.FakeEngine
 	fakeNetwork        = v2rig.FakeNetwork
-	fakeS3             = v2rig.FakeS3
 	fakeGitCreds       = v2rig.FakeGitCreds
 	fakeSecretRequests = webtest.FakeSecretRequests
 	slowCloneEngine    = v2rig.SlowCloneEngine
@@ -64,51 +60,31 @@ const (
 
 var (
 	anon                     = webtest.Anon
-	assertNoLeak             = webtest.AssertNoLeak
 	call                     = webtest.Call
 	contains                 = v2rig.Contains
 	countRows                = webtest.CountRows
-	createSchedule           = webtest.CreateSchedule
-	createWorkflow           = webtest.CreateWorkflow
 	e2eGit                   = v2rig.E2EGit
-	get                      = webtest.Get
-	hostJSON                 = webtest.HostJSON
 	itoa                     = v2rig.Itoa
 	keyOf                    = webtest.KeyOf
 	mintMCP                  = webtest.MintMCP
-	move                     = webtest.Move
 	moveAny                  = webtest.MoveAny
 	mustJSON                 = webtest.MustJSON
-	needsExec                = webtest.Exec
 	newFakeS3                = v2rig.NewFakeS3
-	ownerExec                = webtest.Exec
 	publishTestImage         = v2rig.PublishTestImage
-	publishTestImageDigest   = v2rig.PublishTestImageDigest
 	q                        = webtest.SQLQuery
-	readRun                  = webtest.ReadRun
 	rowText                  = v2rig.RowText
 	runAgent                 = v2rig.RunAgent
-	runField                 = webtest.RunField
-	runGit                   = v2rig.RunGit
 	sameOriginFetch          = webtest.SameOriginFetch
-	scheduleStatus           = webtest.ScheduleStatus
-	scheduleWorkflow         = webtest.ScheduleWorkflow
-	secretIDs                = webtest.SecretIDs
-	sendReport               = webtest.SendReport
 	setupRunningWorkflowWith = webtest.SetupRunningWorkflowWith
-	sha256Hex                = v2rig.SHA256Hex
 	showSignoff              = webtest.ShowSignoff
 	signoffDefinition        = v2rig.SignoffDefinition
 	signoffPanel             = webtest.SignoffPanel
 	sqlPost                  = webtest.SQLPost
-	sqlString                = v2rig.SQLString
-	startRun                 = webtest.StartRun
-	succeed                  = webtest.Succeed
 	testImageDigest          = v2rig.TestImageDigest
 	testSecretBox            = webtest.SecretBox
 	v2Definition             = v2rig.Definition
 	wfBody                   = webtest.WorkflowBody
-	wfReport                 = webtest.WorkflowReport
+	writeFile                = v2rig.WriteFile
 )
 
 type v2Rig struct {
@@ -179,20 +155,16 @@ func (g *v2Rig) review(run string) (string, []string, int)    { return g.rig.Rev
 func (g *v2Rig) remoteGit(args ...string) string              { return g.rig.RemoteGit(args...) }
 func (g *v2Rig) deliverUntil(what string, done func() bool)   { g.rig.DeliverUntil(what, done) }
 func (g *v2Rig) landStatuses() map[string]int                 { return g.rig.LandStatuses() }
-func (g *v2Rig) sockPost(run, route, body string) (int, string) {
-	return g.rig.SockPost(run, route, body)
-}
-func (g *v2Rig) seenLive(run string)                     { g.rig.SeenLive(run) }
-func (g *v2Rig) keepsItsWork(run string)                 { g.rig.KeepsItsWork(run) }
-func (g *v2Rig) collected(run string) (string, []string) { return g.rig.Collected(run) }
-func (g *v2Rig) liveCredentials(run string) (int, int)   { return g.rig.LiveCredentials(run) }
-func (g *v2Rig) accepted(run, agent, body string) string { return g.rig.Accepted(run, agent, body) }
+func (g *v2Rig) seenLive(run string)                          { g.rig.SeenLive(run) }
+func (g *v2Rig) keepsItsWork(run string)                      { g.rig.KeepsItsWork(run) }
+func (g *v2Rig) collected(run string) (string, []string)      { return g.rig.Collected(run) }
+func (g *v2Rig) liveCredentials(run string) (int, int)        { return g.rig.LiveCredentials(run) }
+func (g *v2Rig) accepted(run, agent, body string) string      { return g.rig.Accepted(run, agent, body) }
 func (g *v2Rig) createArgs(run string) hostclient.RunContainerCreateArgs {
 	return g.rig.CreateArgs(run)
 }
 func (g *v2Rig) page(run string) string                  { return g.rig.Page(run) }
 func (g *v2Rig) launch(run string)                       { g.rig.Launch(run) }
-func (g *v2Rig) orchestrator(run string) string          { return g.rig.Orchestrator(run) }
 func (g *v2Rig) end(run, why string)                     { g.rig.End(run, why) }
 func (g *v2Rig) container(run string) string             { return g.rig.Container(run) }
 func (g *v2Rig) lastMessageTo(agent, like string) string { return g.rig.LastMessageTo(agent, like) }
@@ -206,7 +178,64 @@ func (g *v2Rig) startV2(wf, input string, extra map[string]any) string {
 func (g *v2Rig) tryStartV2(wf, input string, extra map[string]any) (int, string, string) {
 	return g.rig.TryStartV2(wf, input, extra)
 }
-func (g *v2Rig) reconcileDeps() { g.rig.ReconcileDeps() }
+func (g *v2Rig) reconcileDeps()                     { g.rig.ReconcileDeps() }
+func (g *v2Rig) restartedHost() *hostclient.Watcher { return g.rig.RestartedHost() }
+func (g *v2Rig) landRequests(run string) int        { return g.rig.LandRequests(run) }
+func (g *v2Rig) refused(run, agent, body string, step int, want ...string) string {
+	return g.rig.Refused(run, agent, body, step, want...)
+}
+
+func landRig(t *testing.T, n int) (*v2Rig, []landRun) {
+	t.Helper()
+	return landRigWith(t, n, "checks:\n"+
+		"  - {name: readme, run: test -f README.md}\n"+
+		"  - {name: public, run: '! git log --format=%B \"$INTELLIGENCE_LAND_RANGE\" | grep -q PRIVATE', public: true}\n")
+}
+
+func landRigWith(t *testing.T, n int, gates string) (*v2Rig, []landRun) {
+	t.Helper()
+	return landRigOn(t, n, gates, workflow.Step{ID: workflow.LandStepID, Kind: workflow.KindStep, Title: "Land and deploy", Instructions: "Land it."})
+}
+
+func landRigOn(t *testing.T, n int, gates string, last workflow.Step) (*v2Rig, []landRun) {
+	t.Helper()
+	g := newV2Rig(t)
+	ctx := t.Context()
+	seed := filepath.Join(t.TempDir(), "seed")
+	e2eGit(t, filepath.Dir(seed), "clone", "-q", g.repo, seed)
+	_ = os.MkdirAll(filepath.Join(seed, ".intelligence"), 0o755)
+	if err := os.WriteFile(filepath.Join(seed, runner.GatesFile), []byte(gates), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e2eGit(t, seed, "add", ".")
+	e2eGit(t, seed, "commit", "-q", "-m", "gates")
+	e2eGit(t, seed, "push", "-q", "origin", "HEAD:main")
+
+	d := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+	d.Steps = []workflow.Step{
+		{ID: "build", Kind: workflow.KindStep, Title: "Do the work", Instructions: "Do {{input}}."},
+		last,
+	}
+	wf := g.workflow("Landing", d)
+	var runs []landRun
+	for i := range n {
+		runs = append(runs, landRun{id: g.start(wf, fmt.Sprintf("Change %d", i))})
+	}
+	g.pass()
+	g.deliver()
+	var agents []map[string]any
+	for i := range runs {
+		r := &runs[i]
+		if err := g.d.Owner.QueryRow(ctx, `SELECT orchestrator_id FROM workflow_runs WHERE id = $1`, r.id).Scan(&r.orch); err != nil || r.orch == "" {
+			t.Fatalf("run %d: orchestrator %q (%v)", i, r.orch, err)
+		}
+		r.work = filepath.Join(g.state, strings.ReplaceAll(r.id, "-", "")[:12], "work", "app")
+		e2eGit(t, r.work, "pull", "-q", "--rebase", "origin", "main")
+		agents = append(agents, runAgent(r.orch, ""))
+	}
+	g.daemon.SetAgents(agents...)
+	return g, runs
+}
 
 type landRun struct {
 	id, work, orch string
@@ -233,13 +262,4 @@ func newServer(t *testing.T, d dbtest.DB, p *pgxpool.Pool, v string, opts ...fun
 func dbServer(t *testing.T) (http.Handler, dbtest.DB) {
 	t.Helper()
 	return app.DBServer(t)
-}
-
-func dbServerWithSecrets(t *testing.T, box *secretbox.Box) (http.Handler, dbtest.DB) {
-	t.Helper()
-	return app.DBServerWithSecrets(t, box)
-}
-
-func newClock(start time.Time) *fakeClock {
-	return webtest.NewClock(start)
 }

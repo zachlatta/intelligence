@@ -136,3 +136,33 @@ func keepOnline(c *fakeClock, cfg *Config) {
 	cfg.Now = c.Now
 	manualHeartbeats(cfg)
 }
+
+const (
+	agentA1        = webtest.AgentA1
+	docsAgentsPath = "/hosts/host-1/workspaces/w-docs/agents"
+	idlePath       = "/hosts/host-1/idle-workspaces"
+	newAgentPath   = webtest.NewAgentPath
+)
+
+type noticeRecorder = webtest.NoticeRecorder
+
+var (
+	dialStream      = webtest.DialStream
+	extraAccount    = webtest.ExtraAccount
+	hosts           = webtest.Hosts
+	sampleReport    = webtest.SampleReport
+	serve           = webtest.Serve
+	t0              = webtest.SampleTime
+	workflowCatalog = webtest.WorkflowCatalog
+)
+
+func reported(t *testing.T) *testServer {
+	t.Helper()
+	return app.Reported(t)
+}
+
+func ensureChanges(h http.Handler) {
+	if ts, ok := h.(*testServer); ok {
+		ts.StartChanges()
+	}
+}

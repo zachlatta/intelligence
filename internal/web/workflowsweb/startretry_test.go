@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
@@ -24,8 +24,8 @@ func TestStartRetryWaitsForDaemonAndCanBeCanceledOrSucceed(t *testing.T) {
 			def := workflow.Starting
 			def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
 			run := startRun(t, h, createWorkflow(t, h, def), "recover")
-			c := b.command()
-			if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandFailed, Error: "not connected to the Paseo daemon"}}); ack.Error != "" {
+			c := b.Command()
+			if ack := b.Call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandFailed, Error: "not connected to the Paseo daemon"}}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
 			var due time.Time
@@ -33,7 +33,7 @@ func TestStartRetryWaitsForDaemonAndCanBeCanceledOrSucceed(t *testing.T) {
 				t.Fatal(err)
 			}
 			rep.Paseo.Connected = false
-			if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+			if ack := b.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
 			e := workflow.NewEngine(db.Owner, func() time.Time { return due })
@@ -54,7 +54,7 @@ func TestStartRetryWaitsForDaemonAndCanBeCanceledOrSucceed(t *testing.T) {
 			}
 			rep.Paseo.Connected = true
 			rep.StartRetryKeys = false
-			if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+			if ack := b.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
 			if err := e.RetryStarts(t.Context()); err != nil {
@@ -67,7 +67,7 @@ func TestStartRetryWaitsForDaemonAndCanBeCanceledOrSucceed(t *testing.T) {
 				t.Fatal("retry sent to a host without creation-key support")
 			}
 			rep.StartRetryKeys = true
-			if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+			if ack := b.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
 			if err := e.RetryStarts(t.Context()); err != nil {
@@ -79,7 +79,7 @@ func TestStartRetryWaitsForDaemonAndCanBeCanceledOrSucceed(t *testing.T) {
 				}
 				return
 			}
-			next := b.command()
+			next := b.Command()
 			succeed(t, b, next, `{"workspaceId":"recovered","agentId":"orch"}`)
 			// A delayed report from an older delivery cannot replace the newer outcome.
 			succeed(t, b, c, `{"workspaceId":"old","agentId":"old"}`)
@@ -102,14 +102,14 @@ func TestWorkflowStartRetriesDurably(t *testing.T) {
 				def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
 			}
 			run := startRun(t, h, createWorkflow(t, h, def), "retry this")
-			cmd := b.command()
+			cmd := b.Command()
 			original := cmd.ID
 			for attempt := 0; attempt < 4; attempt++ {
 				var result json.RawMessage
 				if fixed && attempt == 0 {
 					result = json.RawMessage(`{"workspaceId":"partial"}`)
 				}
-				if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: cmd.ID, Status: hostclient.CommandFailed, Result: result, Error: "not connected to the Paseo daemon"}}); ack.Error != "" {
+				if ack := b.Call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: cmd.ID, Status: hostclient.CommandFailed, Result: result, Error: "not connected to the Paseo daemon"}}); ack.Error != "" {
 					t.Fatal(ack.Error)
 				}
 				r := readRun(t, h, run)
@@ -118,7 +118,7 @@ func TestWorkflowStartRetriesDurably(t *testing.T) {
 						t.Fatal(r)
 					}
 					if fixed {
-						cleanup := b.command()
+						cleanup := b.Command()
 						if cleanup.Kind != hostclient.ArchiveWorkspaceKind || !strings.Contains(string(cleanup.Args), "partial") {
 							t.Fatal(cleanup)
 						}
@@ -163,7 +163,7 @@ func TestWorkflowStartRetriesDurably(t *testing.T) {
 					}()
 				}
 				wg.Wait()
-				next := b.command()
+				next := b.Command()
 				if next.ID == cmd.ID || next.IdempotencyKey != original {
 					t.Fatalf("retry identity: %+v", next)
 				}
@@ -184,7 +184,7 @@ func TestStartRetryAfterWorktreeAddFailureUsesFreshSlugBranchAndKey(t *testing.T
 	run := startRun(t, h, createWorkflow(t, h, def), "Check Billing API contracts")
 	hex := strings.ReplaceAll(run, "-", "")[:12]
 
-	cmd := b.command()
+	cmd := b.Command()
 	var args0 hostclient.CreateWorkspaceArgs
 	if err := json.Unmarshal(cmd.Args, &args0); err != nil {
 		t.Fatal(err)
@@ -195,7 +195,7 @@ func TestStartRetryAfterWorktreeAddFailureUsesFreshSlugBranchAndKey(t *testing.T
 
 	// Simulate Paseo failing git worktree add with a path collision.
 	worktreeErr := "workspace.create.request: Git command failed: git worktree add /srv/paseo/worktrees/abcd1234/wf-example-6 -b " + args0.Branch + " --no-track refs/remotes/origin/main (exit code: 128, signal: none)\nfatal: '/srv/paseo/worktrees/abcd1234/wf-example-6' already exists"
-	if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{
+	if ack := b.Call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{
 		ID: cmd.ID, Status: hostclient.CommandFailed, Error: worktreeErr,
 	}}); ack.Error != "" {
 		t.Fatal(ack.Error)
@@ -209,7 +209,7 @@ func TestStartRetryAfterWorktreeAddFailureUsesFreshSlugBranchAndKey(t *testing.T
 		t.Fatal(err)
 	}
 
-	retry1 := b.command()
+	retry1 := b.Command()
 	if retry1.IdempotencyKey == cmd.ID || (cmd.IdempotencyKey != "" && retry1.IdempotencyKey == cmd.IdempotencyKey) {
 		t.Fatalf("worktree add failure retry reused failed idempotency key: retry1=%+v prev=%+v", retry1, cmd)
 	}

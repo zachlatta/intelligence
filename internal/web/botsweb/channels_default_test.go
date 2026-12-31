@@ -1,4 +1,4 @@
-package web
+package botsweb
 
 import (
 	"bytes"
@@ -20,7 +20,7 @@ func TestEveryWayToMakeABotLetsItIntoChannels(t *testing.T) {
 	h, d := dbServer(t)
 	sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
-	token := botToken(t, h, h.(*testServer).acct.ID, "create", "bot_edit")
+	token := botToken(t, h, h.(*testServer).Fixture.Account.ID, "create", "bot_edit")
 	letIn := func(slug string) bool {
 		t.Helper()
 		return needsValue[bool](t, d, `SELECT comms_wakes_enabled FROM bots WHERE slug = $1`, slug)

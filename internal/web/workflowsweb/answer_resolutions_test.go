@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"context"
@@ -151,7 +151,7 @@ func TestNotNeededNeedsAReasonAndLeavesTheView(t *testing.T) {
 	ts := h.(*testServer)
 	bob := extraAccountFor(t, ts, "other-reader")
 	for _, table := range []string{"workflow_run_answer_resolutions", "workflow_run_answer_status"} {
-		rec := call(t, h, "GET", "/api/sql?q=SELECT+count(*)+FROM+"+table, "", nil, sessionFor(t, ts.store, bob))
+		rec := call(t, h, "GET", "/api/sql?q=SELECT+count(*)+FROM+"+table, "", nil, sessionFor(t, ts.Store, bob))
 		if !strings.Contains(rec.Body.String(), `"rows":[[0]]`) {
 			t.Fatalf("cross-account read of %s: %s", table, rec.Body)
 		}

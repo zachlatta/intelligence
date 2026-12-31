@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"encoding/json"
@@ -20,17 +20,6 @@ import (
 // runDir is where host-a keeps r: run.json and the land receipts beside it, outside what the container mounts.
 func (g *v2Rig) runDir(r landRun) string {
 	return filepath.Join(g.state, strings.ReplaceAll(r.id, "-", "")[:12])
-}
-
-// restartedHost is a new host client on host-a's state directory: it knows only what is on disk.
-func (g *v2Rig) restartedHost() *hostclient.Watcher {
-	g.t.Helper()
-	m, err := runner.NewManager(g.cfg)
-	if err != nil {
-		g.t.Fatal(err)
-	}
-	g.t.Cleanup(m.Close)
-	return &hostclient.Watcher{RunContainers: m}
 }
 
 // pushUnheard lands r's change through its first delivery, whose result never reaches the server
@@ -180,7 +169,7 @@ func TestV2LandRedeliveryControls(t *testing.T) {
 	if _, err := g.d.Owner.Exec(ctx, `UPDATE commands SET created_at = now() - interval '2 seconds', expires_at = now() - interval '1 second' WHERE id = $1`, cmd); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.h.srv.wf.ReconcileLand(ctx); err != nil {
+	if err := g.h.App.Workflows().ReconcileLand(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if q := g.landRequest(cmd); q.status != "failed" || q.pushed == nil || *q.pushed {
@@ -364,7 +353,7 @@ func TestV2LandDamagedReceiptIsUncertain(t *testing.T) {
 				damageReceipt(t, path, func(r map[string]any) { r["files"] = -1 })
 			}
 			l := g.redeliver(c, g.restartedHost())
-			if err := g.h.srv.wf.ReconcileLand(t.Context()); err != nil {
+			if err := g.h.App.Workflows().ReconcileLand(t.Context()); err != nil {
 				t.Fatalf("reconcile: %v", err)
 			}
 			q := g.landRequest(c.ID)
@@ -434,7 +423,7 @@ func TestV2LandServerRejectsInconsistentReplays(t *testing.T) {
 			Checks: []runner.GateOutcome{{Name: "readme", Required: true, Result: runner.GatePass}}}
 		tc.mutate(&l)
 		g.reportLand(cmds[0], l)
-		if err := g.h.srv.wf.ReconcileLand(t.Context()); err != nil {
+		if err := g.h.App.Workflows().ReconcileLand(t.Context()); err != nil {
 			t.Fatalf("%s: reconcile: %v", tc.name, err)
 		}
 		q := g.landRequest(c.ID)

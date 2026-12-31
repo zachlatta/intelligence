@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"context"
@@ -24,8 +24,8 @@ func TestEachAccountSeesOnlyItsOwnHosts(t *testing.T) {
 	ts := h.(*testServer)
 	sendReport(t, h, sampleReport) // host-1, someone's
 	bob := extraAccountFor(t, ts, "bob")
-	asBob := sessionFor(t, ts.store, bob)
-	bobKey := joinHost(t, ts.store, bob, "bobs-host")
+	asBob := sessionFor(t, ts.Store, bob)
+	bobKey := joinHost(t, ts.Store, bob, "bobs-host")
 	b, _, err := dialStream(t, serve(t, h), "bobs-host", bobKey)
 	if err != nil {
 		t.Fatal(err)
@@ -34,10 +34,10 @@ func TestEachAccountSeesOnlyItsOwnHosts(t *testing.T) {
 		Workspaces: []hostclient.Workspace{{ID: "w-bob", Name: "Bob's secret project", Kind: "directory", Directory: "/w/bob"}},
 		Agents: []hostclient.Agent{{ID: "b0000000-0000-4000-8000-000000000001", WorkspaceID: "w-bob", Title: "Bob's agent",
 			Provider: "claude", Status: "idle", CreatedAt: t0}}}}
-	if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+	if ack := b.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
-	if ack := b.call(hostclient.Frame{Type: hostclient.UsageFrame, Usage: &usage.Report{CollectedAt: time.Now(), Sources: []usage.Source{{
+	if ack := b.Call(hostclient.Frame{Type: hostclient.UsageFrame, Usage: &usage.Report{CollectedAt: time.Now(), Sources: []usage.Source{{
 		Provider: "claude", Accounts: []usage.Account{{ID: "bob@example.com", Label: "bob@example.com", Active: true, ObservedAt: time.Now(),
 			Windows: []usage.Window{{ID: "7d", Seconds: 7 * 86400, UsedPct: 40}}}}}}}}); ack.Error != "" {
 		t.Fatal(ack.Error)

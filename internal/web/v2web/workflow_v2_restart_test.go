@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"context"
@@ -142,7 +142,7 @@ func TestV2GateHostRestartRedeliveryRejoinsAndDoesNotDuplicate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := g.h.srv.wf.CommandUpdated(ctx, cmd2.ID); err != nil {
+		if err := g.h.App.Workflows().CommandUpdated(ctx, cmd2.ID); err != nil {
 			t.Fatal(err)
 		}
 	}

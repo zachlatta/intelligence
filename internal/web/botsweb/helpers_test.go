@@ -105,3 +105,8 @@ func needsValue[T any](t *testing.T, d dbtest.DB, sql string, args ...any) T {
 	t.Helper()
 	return webtest.Value[T](t, d, sql, args...)
 }
+
+var (
+	mcpRefused = webtest.MCPRefused
+	runBunTest = webtest.RunBunTest
+)

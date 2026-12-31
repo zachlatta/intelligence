@@ -1,4 +1,4 @@
-package web
+package hostsweb
 
 import (
 	"net/http"
@@ -34,7 +34,7 @@ type catalogFleet struct {
 func newCatalogFleet(t *testing.T, catalogs map[string][]hostclient.Provider) *catalogFleet {
 	t.Helper()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	clock := newClock(time.Now().UTC().Truncate(time.Minute))
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
 	f := &catalogFleet{h: h, d: d, clock: clock, streams: map[string]*rawHost{}, catalogs: catalogs}
 	for host := range catalogs {
@@ -58,7 +58,7 @@ func (f *catalogFleet) load(t *testing.T, host string, cpu, mem float64) {
 	t.Helper()
 	b := f.streams[host]
 	rep := f.report(host)
-	if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+	if ack := b.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
 	hostMinute(t, b, f.clock.Now().Add(-time.Minute), cpu, mem)
@@ -137,7 +137,7 @@ func TestNamedHostRunWaitsForThePlansProvider(t *testing.T) {
 	if s := runField(t, f.h, run, "status"); s == "queued" {
 		t.Fatalf("run still queued once host-a reported antigravity: %v", runField(t, f.h, run, "queue_reason"))
 	}
-	if c := f.streams["host-a"].command(); c.Kind != hostclient.CreateWorkspaceKind {
+	if c := f.streams["host-a"].Command(); c.Kind != hostclient.CreateWorkspaceKind {
 		t.Fatalf("host-a got %s, want the run's workspace", c.Kind)
 	}
 }
@@ -152,7 +152,7 @@ func TestProviderDisabledStartErrorFailsANamedHostRunAtOnce(t *testing.T) {
 	f.load(t, "host-a", 1, 0.05)
 	run := startRun(t, f.h, f.wf, "Fix the login page")
 	b := f.streams["host-a"]
-	failCommand(t, b, b.command(), providerDisabled)
+	failCommand(t, b, b.Command(), providerDisabled)
 
 	if s := runField(t, f.h, run, "status"); s != "failed" {
 		t.Fatalf("run = %v, want failed at once (start_retry_at %v)", s, runField(t, f.h, run, "start_retry_at"))
@@ -200,7 +200,7 @@ func TestProviderDisabledStartErrorRePlacesAnAutoRun(t *testing.T) {
 		t.Fatalf("auto run on %s, want host-a (the workflow's own)", host)
 	}
 	a := f.streams["host-a"]
-	failCommand(t, a, a.command(), providerDisabled)
+	failCommand(t, a, a.Command(), providerDisabled)
 	f.load(t, "host-b", 1, 0.05) // a queue pass
 
 	if host, _ := runHost(t, f.h, run); host != "host-b" {
@@ -212,7 +212,7 @@ func TestProviderDisabledStartErrorRePlacesAnAutoRun(t *testing.T) {
 	if n := runField(t, f.h, run, "start_retries"); n != float64(0) {
 		t.Fatalf("start_retries = %v, want 0", n)
 	}
-	if c := f.streams["host-b"].command(); c.Kind != hostclient.CreateWorkspaceKind {
+	if c := f.streams["host-b"].Command(); c.Kind != hostclient.CreateWorkspaceKind {
 		t.Fatalf("host-b got %s, want the run's workspace", c.Kind)
 	}
 	code, r := sqlPost(t, f.h, q(`SELECT count(*) FROM commands WHERE host = 'host-a' AND kind = 'create_workspace'`))
@@ -232,27 +232,13 @@ func TestProviderDisabledStartErrorFailsAnAutoRunWithNowhereElse(t *testing.T) {
 		t.Fatalf("POST host auto = %d %s", code, run)
 	}
 	a := f.streams["host-a"]
-	failCommand(t, a, a.command(), "Provider 'antigravity' is not installed")
+	failCommand(t, a, a.Command(), "Provider 'antigravity' is not installed")
 	if s := runField(t, f.h, run, "status"); s != "failed" {
 		t.Fatalf("run = %v, want failed at once", s)
 	}
 	if reason, _ := runField(t, f.h, run, "error").(string); !strings.Contains(reason, "antigravity") || strings.Contains(reason, "\n") {
 		t.Fatalf("error = %q, want one line naming antigravity", reason)
 	}
-}
-
-// withStartingOrchestrator is ps with the starting workflow's orchestrator model (antigravity
-// gemini-4-neon-medium) in it, so a host reporting ps can start its runs.
-func withStartingOrchestrator(ps []hostclient.Provider) []hostclient.Provider {
-	o := workflow.Starting.Orchestrator
-	out := append([]hostclient.Provider(nil), ps...)
-	for i, p := range out {
-		if p.Name == o.Provider {
-			out[i].Models = append(append([]hostclient.Model(nil), p.Models...), hostclient.Model{ID: o.Model})
-			return out
-		}
-	}
-	return append(out, hostclient.Provider{Name: o.Provider, Available: true, Models: []hostclient.Model{{ID: o.Model}}})
 }
 
 // An auto run started by hand whose host refuses its provider is re-placed on a host that has it,
@@ -275,7 +261,7 @@ func TestProviderDisabledStartErrorRePlacesAnAutoRunStartedByHand(t *testing.T) 
 		t.Fatalf("start now = %d %s", rec.Code, rec.Body)
 	}
 	b := f.streams[host]
-	failCommand(t, b, b.command(), providerDisabled)
+	failCommand(t, b, b.Command(), providerDisabled)
 	f.load(t, other, 97, 0.5) // a queue pass
 
 	if got, _ := runHost(t, f.h, run); got != other {
@@ -284,7 +270,7 @@ func TestProviderDisabledStartErrorRePlacesAnAutoRunStartedByHand(t *testing.T) 
 	if s := runField(t, f.h, run, "status"); s == "queued" || s == "failed" {
 		t.Fatalf("re-placed run = %v (%v %v)", s, runField(t, f.h, run, "queue_reason"), runField(t, f.h, run, "error"))
 	}
-	if c := f.streams[other].command(); c.Kind != hostclient.CreateWorkspaceKind {
+	if c := f.streams[other].Command(); c.Kind != hostclient.CreateWorkspaceKind {
 		t.Fatalf("%s got %s, want the run's workspace", other, c.Kind)
 	}
 	code, r := sqlPost(t, f.h, q(`SELECT count(*) FROM commands WHERE host = '`+host+`' AND kind = 'create_workspace'`))
@@ -335,7 +321,7 @@ func TestNamedHostRunWaitsForTheHostsCatalog(t *testing.T) {
 	if s := runField(t, f.h, run, "status"); s == "queued" {
 		t.Fatalf("run still queued once host-a reported antigravity: %v", runField(t, f.h, run, "queue_reason"))
 	}
-	if c := f.streams["host-a"].command(); c.Kind != hostclient.CreateWorkspaceKind {
+	if c := f.streams["host-a"].Command(); c.Kind != hostclient.CreateWorkspaceKind {
 		t.Fatalf("host-a got %s, want the run's workspace", c.Kind)
 	}
 }
@@ -364,7 +350,7 @@ func TestProviderDisabledStartErrorDoesNotQueueAFinderForABoxWithoutItsChoices(t
 		t.Fatalf("POST host auto = %d %s", code, run)
 	}
 	a := f.streams["host-a"]
-	failCommand(t, a, a.command(), providerDisabled)
+	failCommand(t, a, a.Command(), providerDisabled)
 	if s := runField(t, f.h, run, "status"); s != "failed" {
 		t.Fatalf("run = %v (%v), want failed: no other host has its choices", s, runField(t, f.h, run, "queue_reason"))
 	}

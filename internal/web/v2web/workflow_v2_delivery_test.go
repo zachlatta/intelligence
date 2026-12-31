@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"net/http"
@@ -10,52 +10,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
-
-// writeFile writes body at path, making its directory.
-func writeFile(t *testing.T, path, body string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// landRequests is how many land requests run has.
-func (g *v2Rig) landRequests(run string) int {
-	g.t.Helper()
-	return g.count(`SELECT count(*) FROM repo_land_requests WHERE run_id = $1`, run)
-}
-
-// refused checks that move body on run is refused with a 409 whose text has every one of want, and
-// that the run is still running at step.
-func (g *v2Rig) refused(run, agent, body string, step int, want ...string) string {
-	g.t.Helper()
-	code, msg := g.sockMove(run, agent, body)
-	if code != http.StatusConflict {
-		g.t.Fatalf("%s: %d %s, want a refusal", body, code, msg)
-	}
-	for _, w := range want {
-		if !strings.Contains(msg, w) {
-			g.t.Fatalf("%s: the refusal lacks %q:\n%s", body, w, msg)
-		}
-	}
-	if status, _, at := g.run(run); status != workflow.Running || at != step {
-		g.t.Fatalf("after the refused %s the run is %s at step %d, want running at step %d", body, status, at, step)
-	}
-	return msg
-}
-
-// accepted makes move body on run through its agent socket and fails the test unless it is taken.
-func (g *v2Rig) accepted(run, agent, body string) string {
-	g.t.Helper()
-	code, msg := g.sockMove(run, agent, body)
-	if code != http.StatusOK {
-		g.t.Fatalf("%s: %d %s", body, code, msg)
-	}
-	return msg
-}
 
 // The delivery gap, on a disposable local server and a bare local repository: a V2 run of a
 // two-step workflow (work, land) that made a new commit may not end as succeeded until the land

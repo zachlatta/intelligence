@@ -435,14 +435,6 @@ func (g *v2Rig) seenLive(run string) {
 	}
 }
 
-// keepsItsWork says of run's commits that nothing was to land, as one with no land step does.
-func (g *v2Rig) keepsItsWork(run string) {
-	g.t.Helper()
-	if code, msg := g.sockMove(run, "", `{"move":"landed","nothing":"The work stays in the run."}`); code != http.StatusOK {
-		g.t.Fatalf("nothing to land: %d %s", code, msg)
-	}
-}
-
 func TestV2RunsKeepTheSameFinishRule(t *testing.T) {
 	t.Parallel()
 	g, runs := landRig(t, 6)

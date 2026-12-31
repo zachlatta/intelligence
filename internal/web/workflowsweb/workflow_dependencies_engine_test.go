@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"context"
@@ -306,7 +306,7 @@ func TestWorkflowDependencyFailedBlockedNotifyStartAnywayAndOnAnyFinish(t *testi
 	if gotPushes == 0 {
 		t.Fatalf("expected web push notification for blocked runB, got 0")
 	}
-	if len(notif.snapshot()) == 0 {
+	if len(notif.Snapshot()) == 0 {
 		t.Fatalf("expected PDW notification for blocked runB, got 0")
 	}
 
@@ -529,8 +529,8 @@ func TestWorkflowDependencyRejectedProposalAndStartTimeValidationFailure(t *test
 	push.mu.Lock()
 	gotP := len(push.msgs)
 	push.mu.Unlock()
-	if gotP == 0 || len(notif.snapshot()) == 0 {
-		t.Fatalf("expected push (%d) and PDW (%d) notifications for rejected proposal dependency", gotP, len(notif.snapshot()))
+	if gotP == 0 || len(notif.Snapshot()) == 0 {
+		t.Fatalf("expected push (%d) and PDW (%d) notifications for rejected proposal dependency", gotP, len(notif.Snapshot()))
 	}
 
 	depEnrollHost(t, store, acct, "host-2")

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"testing"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -387,6 +388,48 @@ func (g *Rig) ReconcileDeps() {
 	g.T.Helper()
 	if err := g.wf.ReconcileDependencies(g.T.Context()); err != nil {
 		g.T.Fatal(err)
+	}
+}
+
+func (g *Rig) RestartedHost() *hostclient.Watcher {
+	g.T.Helper()
+	m, err := runner.NewManager(g.Cfg)
+	if err != nil {
+		g.T.Fatal(err)
+	}
+	g.T.Cleanup(m.Close)
+	return &hostclient.Watcher{RunContainers: m}
+}
+
+func (g *Rig) LandRequests(run string) int {
+	g.T.Helper()
+	return g.Count(`SELECT count(*) FROM repo_land_requests WHERE run_id = $1`, run)
+}
+
+func (g *Rig) Refused(run, agent, body string, step int, want ...string) string {
+	g.T.Helper()
+	code, msg := g.SockMove(run, agent, body)
+	if code != http.StatusConflict {
+		g.T.Fatalf("%s: %d %s, want a refusal", body, code, msg)
+	}
+	for _, w := range want {
+		if !strings.Contains(msg, w) {
+			g.T.Fatalf("%s: the refusal lacks %q:\n%s", body, w, msg)
+		}
+	}
+	if status, _, at := g.Run(run); status != workflow.Running || at != step {
+		g.T.Fatalf("after the refused %s the run is %s at step %d, want running at step %d", body, status, at, step)
+	}
+	return msg
+}
+
+func WriteFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 

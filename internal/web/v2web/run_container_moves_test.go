@@ -1,4 +1,4 @@
-package web
+package v2web
 
 import (
 	"context"
@@ -126,13 +126,4 @@ func TestContainerRunMovesCheckpointAndEndRemoves(t *testing.T) {
 	if n := len(commandsOf(t, d, hostclient.ArchiveWorkspaceKind)); n != 0 {
 		t.Fatalf("a container run archived %d Paseo workspaces on its host", n)
 	}
-}
-
-func mustJSON(t *testing.T, v any) string {
-	t.Helper()
-	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
 }
