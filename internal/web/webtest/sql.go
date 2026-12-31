@@ -28,6 +28,11 @@ func SQLQuery(query string) string {
 	return string(b)
 }
 
+func SQLQueryLimit(query string, limit int) string {
+	b, _ := json.Marshal(map[string]any{"query": query, "limit": limit})
+	return string(b)
+}
+
 func SQLPost(t *testing.T, h http.Handler, body string) (int, SQLResult) {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/api/sql", bytes.NewBufferString(body))
@@ -63,4 +68,22 @@ func Hosts(t *testing.T, d dbtest.DB) []fleet.Host {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func CountRows(t *testing.T, d dbtest.DB, q string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := d.Owner.QueryRow(t.Context(), q, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func SQLQueryBody(t *testing.T, h http.Handler, query string) string {
+	t.Helper()
+	rec := Call(t, h, http.MethodPost, "/api/sql", SQLQuery(query), SameOriginFetch)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("%s: %d %s", query, rec.Code, rec.Body)
+	}
+	return rec.Body.String()
 }

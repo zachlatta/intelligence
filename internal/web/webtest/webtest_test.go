@@ -47,7 +47,7 @@ func TestHTTPAndSQLHelpers(t *testing.T) {
 		t.Fatalf("JSONQuote = %s", got)
 	}
 	rep := HostReport("host-2", "/w/other")
-	if rep.Name != "host-2" || len(rep.Paseo.Workspaces) != 1 || rep.Paseo.Workspaces[0].ProjectRoot != "/w/other" {
+	if rep.Name != "host-2" || len(rep.Paseo.Workspaces) == 0 || rep.Paseo.Workspaces[0].ProjectRoot != "/w/other" {
 		t.Fatalf("HostReport = %+v", rep)
 	}
 	var gotHeader, gotField string

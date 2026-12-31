@@ -1,7 +1,6 @@
 package web
 
 import (
-	"encoding/json"
 	"maps"
 	"net/http"
 	"net/url"
@@ -15,26 +14,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-var agentTokenVersionAttrRe = regexp.MustCompile(`data-version="([0-9a-f]{32})"`)
-
-type shownAgentToken struct {
-	ID            string `json:"id"`
-	Status        string `json:"status"`
-	NeedsDecision bool   `json:"needsDecision"`
-	AgentTokenURL string `json:"agentTokenURL"`
-	EmbedURL      string `json:"embedURL"`
-}
-
-func showAgentToken(t *testing.T, h http.Handler, token, ref string) shownAgentToken {
-	t.Helper()
-	got := mcpOK(t, h, token, "show_agent_token", map[string]any{"id": ref})
-	var s shownAgentToken
-	if err := json.Unmarshal([]byte(got), &s); err != nil {
-		t.Fatalf("show_agent_token %s: %s %v", ref, got, err)
-	}
-	return s
-}
-
 // agentTokenRows is every agent token row and inline attempt: what show_agent_token must leave alone.
 func agentTokenRows(t *testing.T, h http.Handler) string {
 	t.Helper()
@@ -44,51 +23,6 @@ func agentTokenRows(t *testing.T, h http.Handler) string {
 		t.Fatal(err)
 	}
 	return out
-}
-
-// agentTokenPanel loads the signed panel at embedURL and returns its body and the version it shows.
-func agentTokenPanel(t *testing.T, h http.Handler, embedURL string) (string, string) {
-	t.Helper()
-	u, err := url.Parse(embedURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec := call(t, anon(h), "GET", u.RequestURI(), "", nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET %s = %d %s", u.Path, rec.Code, rec.Body)
-	}
-	if len(rec.Result().Cookies()) != 0 {
-		t.Errorf("agent token panel set cookies: %+v", rec.Result().Cookies())
-	}
-	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self'") {
-		t.Errorf("agent token panel CSP = %q", csp)
-	}
-	body := rec.Body.String()
-	version := ""
-	if m := agentTokenVersionAttrRe.FindStringSubmatch(body); len(m) == 2 {
-		version = m[1]
-	}
-	return body, version
-}
-
-// opaqueForm is how a native form post arrives from a panel framed in T3 Code's sandbox.
-var opaqueForm = map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}
-
-// decideInline posts the panel's form and returns the status and the redirect's query.
-func decideInline(t *testing.T, h http.Handler, id, action string, form url.Values, headers map[string]string) (int, url.Values) {
-	t.Helper()
-	rec := call(t, anon(h), "POST", "/embed/form/agent-tokens/"+id+"/"+action, form.Encode(), headers)
-	if rec.Code != http.StatusSeeOther {
-		return rec.Code, nil
-	}
-	loc, err := url.Parse(rec.Header().Get("Location"))
-	if err != nil || loc.Path != "/embed/agent-tokens/"+id {
-		t.Fatalf("decide %s redirect = %q", action, rec.Header().Get("Location"))
-	}
-	if len(rec.Result().Cookies()) != 0 {
-		t.Errorf("decide %s set cookies", action)
-	}
-	return rec.Code, loc.Query()
 }
 
 func agentTokenState(t *testing.T, h http.Handler, id string) (status, scope, scopeValue, actions string, ttl int, via, by string) {
@@ -323,13 +257,6 @@ func otherWorkflow(t *testing.T, h http.Handler) string {
 }
 
 // mcpRaw is the raw JSON-RPC answer to method.
-func mcpRaw(t *testing.T, h http.Handler, token, method string, params any) string {
-	t.Helper()
-	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-	rec := call(t, anon(h), http.MethodPost, "/mcp", string(body), map[string]string{"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-	return rec.Body.String()
-}
-
 // TestAgentTokenInlineDenyNarrowRunAndStale: the owner denies inline; a request decided on
 // /agent-tokens while its panel was open is refused there as changed and the panel redraws it; an
 // "every run" request narrows to one run; an expired request and an expired grant show as such.

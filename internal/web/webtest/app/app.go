@@ -78,6 +78,17 @@ func Reported(t *testing.T) *Server {
 	return h
 }
 
+// DictationServer creates a DBServer configured with AssemblyAI dictation settings and host-1 reported.
+func DictationServer(t *testing.T, key, tokenURL string) *Server {
+	t.Helper()
+	h, _ := DBServer(t, func(c *web.Config) {
+		c.AssemblyAIKey = key
+		c.AssemblyAITokenURL = tokenURL
+	})
+	webtest.SendReport(t, h, webtest.SampleReport)
+	return h
+}
+
 // RentalServer creates a DBServer with a fake "sample" devbox reconciler/detector and origin set.
 func RentalServer(t *testing.T, origin string, mod ...func(*web.Config)) *Server {
 	t.Helper()
